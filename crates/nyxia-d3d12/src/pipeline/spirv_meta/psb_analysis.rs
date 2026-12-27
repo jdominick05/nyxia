@@ -404,7 +404,7 @@ fn analyze_psb_core(
     let heap_uvec4_members = collect_heap_uvec4_members(root_params);
     let root_desc_uvec4_members = collect_root_desc_uvec4_members(root_params);
     let root_const_scalar_members = collect_root_const_scalar_members(root_params);
-    let bvh_telemetry_pc_pair = find_bvh_telemetry_pc_members(
+    let mut bvh_telemetry = find_bvh_telemetry_pc_members(
         words,
         funcs,
         entry_ids,
@@ -421,11 +421,16 @@ fn analyze_psb_core(
     );
 
     // Structurally verify any `#934`/`#935` VA->BDA translation helper anchored exclusively to the
-    // 8 appended private `PushConstant` VA-table header dwords past all guest `root_params`.
+    // 8 appended private `PushConstant` VA-table header dwords past all guest `root_params`
+    // (optionally emitting `#1067` `F_va` telemetry increments at `{64, 68, 72}` when verified).
     let entry_id_set: HashSet<u32> = entry_ids.iter().copied().collect();
-    let va_helper_ids: HashSet<u32> = if let Some((pc_var, va_base)) =
+    let mut va_helper_ids: HashSet<u32> = if let Some((pc_var, va_base)) =
         find_va_table_pc_member_base(root_params, pc_vars, struct_members, int32_types, vec_types)
     {
+        let telem_for_va = bvh_telemetry
+            .as_ref()
+            .filter(|t| t.pc_var == pc_var)
+            .map(|t| (t.telem_lo, &t.atomic_fns));
         funcs
             .iter()
             .filter(|f| !entry_id_set.contains(&f.id))
@@ -435,13 +440,16 @@ fn analyze_psb_core(
                     f,
                     pc_var,
                     va_base,
+                    telem_for_va,
                     bool_types,
                     int32_types,
+                    int64_types,
                     vec_types,
                     struct_members,
                     ptr_types,
                     psb_ptr_types,
                     const_u32_words,
+                    const_u64_words,
                     const_false_ids,
                 )
             })
@@ -450,6 +458,15 @@ fn analyze_psb_core(
     } else {
         HashSet::new()
     };
+    // Fail-closed: if any non-`F_va` function tried to directly use `{64, 68, 72}` telemetry,
+    // reject both telemetry verification and any `F_va` helper that relied on it.
+    if let Some(ref telem) = bvh_telemetry
+        && !telem.fva_direct_telem_fns.is_subset(&va_helper_ids)
+    {
+        va_helper_ids.retain(|id| !telem.fva_direct_telem_fns.contains(id));
+        bvh_telemetry = None;
+    }
+    let bvh_telemetry_pc_pair = bvh_telemetry.as_ref().map(|t| (t.pc_var, t.telem_lo));
     let bvh_va_hook_ids: HashSet<u32> = if !va_helper_ids.is_empty() {
         funcs
             .iter()

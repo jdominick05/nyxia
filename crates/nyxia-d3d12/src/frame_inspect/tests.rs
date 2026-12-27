@@ -6147,12 +6147,22 @@ fn frame_inspect_bvh_telemetry_json_serialization() {
         invalid_nodes: 1,
         tri_bad_or_degenerate: 5,
         translate_invalid_nodes: 2,
+        box_inverted_bounds_rejected: 3,
+        box_hit_child_box: 6,
+        box_hit_child_tri: 7,
+        box_hit_child_instance: 8,
+        box_hit_child_other: 9,
+        box_nan_bounds_rejected: 11,
+        box_ray_bad_rejected: 12,
+        box_miss_slab: 13,
+        fva_all_read_misses: 17,
+        fva_wp_dropped_writes: 18,
+        fva_write_misses_unmapped: 19,
     };
+    let expected_bvh_json = "\"bvh_telemetry\": {\"box16_tests\":10,\"box32_tests\":20,\"tri_tests\":30,\"tri_hits\":4,\"box_hits\":15,\"invalid_nodes\":1,\"tri_bad_or_degenerate\":5,\"translate_invalid_nodes\":2,\"box_inverted_bounds_rejected\":3,\"box_hit_child_box\":6,\"box_hit_child_tri\":7,\"box_hit_child_instance\":8,\"box_hit_child_other\":9,\"box_nan_bounds_rejected\":11,\"box_ray_bad_rejected\":12,\"box_miss_slab\":13,\"fva_all_read_misses\":17,\"fva_read_misses_non_bvh\":15,\"fva_wp_dropped_writes\":18,\"fva_write_misses_unmapped\":19}";
     let json_bvh_only = serialize_report_json(&make_report(None, Some(bvh)));
     assert!(!json_bvh_only.contains("\"rt_timestamps\""));
-    assert!(json_bvh_only.contains(
-        "\"bvh_telemetry\": {\"box16_tests\":10,\"box32_tests\":20,\"tri_tests\":30,\"tri_hits\":4,\"box_hits\":15,\"invalid_nodes\":1,\"tri_bad_or_degenerate\":5,\"translate_invalid_nodes\":2}"
-    ));
+    assert!(json_bvh_only.contains(expected_bvh_json));
     assert!(json_bvh_only.ends_with("}\n}\n"));
 
     let json_both = serialize_report_json(&make_report(
@@ -6161,9 +6171,7 @@ fn frame_inspect_bvh_telemetry_json_serialization() {
     ));
     assert!(json_both.contains("\"rt_timestamps\": {"));
     assert!(json_both.contains("]},\n  \"bvh_telemetry\": {"));
-    assert!(json_both.contains(
-        "\"bvh_telemetry\": {\"box16_tests\":10,\"box32_tests\":20,\"tri_tests\":30,\"tri_hits\":4,\"box_hits\":15,\"invalid_nodes\":1,\"tri_bad_or_degenerate\":5,\"translate_invalid_nodes\":2}"
-    ));
+    assert!(json_both.contains(expected_bvh_json));
     assert!(json_both.ends_with("}\n}\n"));
 }
 

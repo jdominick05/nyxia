@@ -1303,6 +1303,10 @@ pub(super) struct Recording {
     /// `NYXIA_RT_DIAG_VALIDATE` is enabled (`#1016`). Cleared on `Reset` and `ClearState` so
     /// queue submission validates strictly the subranges touched by this submitted batch.
     pub(super) recorded_mutating_shadow_subranges: Vec<super::shadow_arena::MutatingShadowSubrange>,
+    /// Per-command-list bounded list of candidate TLAS root guest VAs harvested from active BVH
+    /// software traversal dispatches while `NYXIA_RT_DIAG_VALIDATE` is enabled (`#1067`).
+    /// Cleared on `Reset` and `ClearState`.
+    pub(super) recorded_traversal_roots: Vec<u64>,
     /// Last `ShadowArenaOwner::generation()` flushed to compute root descriptors on this
     /// recording (`#1015`). Cleared on `Reset` and `ClearState`.
     pub(super) last_shadow_generation: u64,

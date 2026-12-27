@@ -56,7 +56,7 @@ use gfx10_spv::spirv::{
 
 use crate::dxbc::{DxbcContainer, DxbcSignatureElement, parse_dxbc_psv0_mesh_info};
 use crate::dxil::parse_dxil_program_header_raw;
-use crate::pipeline::{FssmVaRewriteOutcome, rewrite_fssm_compute_va_table};
+use crate::pipeline::{FssmVaRewriteOutcome, rewrite_fssm_compute_va_table_with_telemetry};
 use crate::root_sig::{NyrsRootSignature, RootParamMeta};
 use crate::shader::{CompiledSpirv, InlineStaticSampler, ShaderBridgeError, ShaderCompileOptions};
 
@@ -777,7 +777,11 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
             record_fssm_emit_success(expected_stage, mode, strict_err.as_deref());
             if let Some(rs) = root_sig
                 && let FssmVaRewriteOutcome::Rewritten { words, .. } =
-                    rewrite_fssm_compute_va_table(&module.words, &rs.parameters)
+                    rewrite_fssm_compute_va_table_with_telemetry(
+                        &module.words,
+                        &rs.parameters,
+                        options.bvh_telemetry,
+                    )
             {
                 module.words = words;
             }

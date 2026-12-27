@@ -45,7 +45,9 @@ use super::entry::parse_compute_spirv_meta_with_roots;
 use super::parse::{ParsedSpirvModule, parse_spirv_module_for_meta};
 use super::provenance::ClauseSet;
 use super::psb_analysis::analyze_psb_with_site_plan;
-use super::va_table_guard::{count_guest_root_block_members, pointee_byte_size};
+use super::va_table_guard::{
+    count_guest_root_block_members, find_verified_telem_atomic_fns, pointee_byte_size,
+};
 
 /// Hard SPIR-V word-overhead ceiling for the shared `DontInline` VA->BDA helper (`#935`).
 pub const MAX_FSSM_VA_HELPER_WORDS: usize = 2000;
@@ -56,6 +58,8 @@ const EXEC_MODEL_GL_COMPUTE: u32 = 5;
 
 const OP_LINE: u32 = 8;
 const OP_MEMBER_NAME: u32 = 6;
+const OP_CAPABILITY: u32 = 17;
+const CAPABILITY_INT64: u32 = 11;
 const OP_TYPE_BOOL: u32 = 20;
 const OP_TYPE_INT: u32 = 21;
 const OP_TYPE_VECTOR: u32 = 23;
@@ -879,6 +883,114 @@ impl SpirvEditor {
         id
     }
 
+    fn ensure_u64_type(&mut self) -> u32 {
+        if let Some(id) = self.ty_u64 {
+            return id;
+        }
+        let has_int64_cap = self
+            .pre_annot
+            .iter()
+            .any(|inst| inst.opcode() == OP_CAPABILITY && inst.ops() == [CAPABILITY_INT64]);
+        if !has_int64_cap {
+            let insert_pos = self
+                .pre_annot
+                .iter()
+                .take_while(|inst| inst.opcode() == OP_CAPABILITY)
+                .count();
+            self.pre_annot.insert(
+                insert_pos,
+                RawInst::fresh(OP_CAPABILITY, &[CAPABILITY_INT64]),
+            );
+        }
+        let id = self.alloc();
+        self.types_consts_vars
+            .push(RawInst::fresh(OP_TYPE_INT, &[id, 64, 0]));
+        self.int_types.insert(id, (64, 0));
+        self.ty_u64 = Some(id);
+        id
+    }
+
+    fn ensure_ptr_psb_u32(&mut self) -> u32 {
+        let ty_u32 = self.ty_u32;
+        if let Some(&id) = self
+            .ptr_types
+            .iter()
+            .find_map(|(id, &(sc, p))| (sc == SC_PSB && p == ty_u32).then_some(id))
+        {
+            return id;
+        }
+        let id = self.alloc();
+        self.types_consts_vars
+            .push(RawInst::fresh(OP_TYPE_POINTER, &[id, SC_PSB, ty_u32]));
+        self.ptr_types.insert(id, (SC_PSB, ty_u32));
+        self.psb_ptr_types.insert(id);
+        id
+    }
+
+    /// Emit one `DontInline` `guarded_phys_atomic_helper(u64 addr, u32 val, bool allowed) -> u32`
+    /// matching Gantry's Device(1)/Relaxed(0) `OpAtomicIAdd` helper when the module does not
+    /// already contain one (e.g. non-BVH FSSM compute shaders with `NYXIA_RT_BVH_TELEMETRY=1`).
+    fn emit_telem_atomic_helper_fn(&mut self) -> u32 {
+        let ty_u32 = self.ty_u32;
+        let ty_u64 = self.ensure_u64_type();
+        let ty_bool = self.ty_bool;
+        let ptr_psb_u32 = self.ensure_ptr_psb_u32();
+        let c_u32_0 = self.get_u32_const(0);
+        let c_u32_1 = self.get_u32_const(1);
+
+        let ty_fn = self.alloc();
+        self.types_consts_vars.push(RawInst::fresh(
+            OP_TYPE_FUNCTION,
+            &[ty_fn, ty_u32, ty_u64, ty_u32, ty_bool],
+        ));
+
+        let fn_id = self.alloc();
+        let p_addr = self.alloc();
+        let p_val = self.alloc();
+        let p_allowed = self.alloc();
+        let lbl_entry = self.alloc();
+        let lbl_op = self.alloc();
+        let lbl_merge = self.alloc();
+        let ptr_id = self.alloc();
+        let old_id = self.alloc();
+        let res_id = self.alloc();
+
+        let body = vec![
+            RawInst::fresh(OP_LABEL, &[lbl_entry]),
+            RawInst::fresh(OP_SELECTION_MERGE, &[lbl_merge, 0]),
+            RawInst::fresh(OP_BRANCH_CONDITIONAL, &[p_allowed, lbl_op, lbl_merge]),
+            RawInst::fresh(OP_LABEL, &[lbl_op]),
+            RawInst::fresh(OP_CONVERT_U_TO_PTR, &[ptr_psb_u32, ptr_id, p_addr]),
+            RawInst::fresh(
+                OP_ATOMIC_I_ADD,
+                &[ty_u32, old_id, ptr_id, c_u32_1, c_u32_0, p_val],
+            ),
+            RawInst::fresh(OP_BRANCH, &[lbl_merge]),
+            RawInst::fresh(OP_LABEL, &[lbl_merge]),
+            RawInst::fresh(
+                OP_PHI,
+                &[ty_u32, res_id, old_id, lbl_op, c_u32_0, lbl_entry],
+            ),
+            RawInst::fresh(OP_RETURN_VALUE, &[res_id]),
+        ];
+
+        let raw_func = RawFunc {
+            header: RawInst::fresh(
+                OP_FUNCTION,
+                &[ty_u32, fn_id, FUNC_CONTROL_DONT_INLINE, ty_fn],
+            ),
+            params: vec![
+                RawInst::fresh(OP_FUNCTION_PARAMETER, &[ty_u64, p_addr]),
+                RawInst::fresh(OP_FUNCTION_PARAMETER, &[ty_u32, p_val]),
+                RawInst::fresh(OP_FUNCTION_PARAMETER, &[ty_bool, p_allowed]),
+            ],
+            body,
+            end: RawInst::fresh(OP_FUNCTION_END, &[]),
+        };
+        self.funcs.insert(0, raw_func);
+        fn_id
+    }
+
     fn get_u64_const(&mut self, val: u64) -> Option<u32> {
         let ty_u64 = self.ty_u64?;
         if let Some(&id) = self.u64_consts.get(&val) {
@@ -924,15 +1036,20 @@ impl SpirvEditor {
     }
 
     /// Augment the module's `PushConstant` `RootBlock` struct with 8 private `u32` VA-table header
-    /// members starting at `va_base` (`va_base_byte_offset`), shifting any trailing `sampler_table`
-    /// `uvec2` member from `va_base` to `va_base + 8`.
+    /// members starting at `va_base` (`va_base_byte_offset`), shifting any trailing `bvh_telemetry`
+    /// `u32[2]` and/or `sampler_table` `uvec2` members, and optionally appending fresh 2-dword
+    /// `bvh_telemetry` members when `want_telem` is `true` and none were emitted by Gantry.
+    ///
+    /// Returns `Some(telem_lo_member_idx)` on success (`Some(va_base + 8)` when telemetry members
+    /// are present, `None` otherwise).
     fn augment_push_constant_block(
         &mut self,
         pc_var: u32,
         push_type: u32,
         va_base: usize,
         va_base_byte_offset: u32,
-    ) -> Option<()> {
+        want_telem: bool,
+    ) -> Option<Option<usize>> {
         let need = VA_TABLE_SHADER_BINDING_DWORDS as usize;
         let is_u32 = |ty: u32| self.int_types.get(&ty) == Some(&(32, 0));
         let is_uvec2 = |ty: u32| {
@@ -973,10 +1090,17 @@ impl SpirvEditor {
             return None;
         }
 
+        let append_fresh_telem = want_telem && !has_trailing_telem;
+        let final_telem_count = if has_trailing_telem || append_fresh_telem {
+            telem_need
+        } else {
+            0
+        };
+
         // Build new member list for `OpTypeStruct %push_type ...`:
         // `[guest..., va_table[8], bvh_telemetry[2]?, sampler_table?]`.
         let mut new_members: Vec<u32> = Vec::with_capacity(
-            va_base + need + telem_offset_in_tail + usize::from(has_trailing_sampler),
+            va_base + need + final_telem_count + usize::from(has_trailing_sampler),
         );
         if !is_empty_root_dummy {
             new_members.extend_from_slice(&existing_members[..va_base]);
@@ -997,12 +1121,17 @@ impl SpirvEditor {
                 shifts.push((old_idx, new_idx, new_off));
             }
             va_end_byte_offset.checked_add((telem_need as u32) * 4)?
+        } else if append_fresh_telem {
+            for _ in 0..telem_need {
+                new_members.push(self.ty_u32);
+            }
+            va_end_byte_offset.checked_add((telem_need as u32) * 4)?
         } else {
             va_end_byte_offset
         };
         if has_trailing_sampler {
             let old_sampler_pos = va_base + telem_offset_in_tail;
-            let new_sampler_pos = va_base + need + telem_offset_in_tail;
+            let new_sampler_pos = va_base + need + final_telem_count;
             let old_idx = u32::try_from(old_sampler_pos).ok()?;
             let new_idx = u32::try_from(new_sampler_pos).ok()?;
             let new_sampler_off = after_telem_byte_offset.checked_next_multiple_of(8)?;
@@ -1098,12 +1227,59 @@ impl SpirvEditor {
             ));
             self.member_offsets.insert((push_type, member), off);
         }
-        Some(())
+        if append_fresh_telem {
+            for i in 0..telem_need {
+                let member = u32::try_from(va_base + need + i).ok()?;
+                let off = va_end_byte_offset.checked_add((i as u32) * 4)?;
+                self.annots.push(RawInst::fresh(
+                    OP_MEMBER_DECORATE,
+                    &[push_type, member, DECORATION_OFFSET, off],
+                ));
+                self.member_offsets.insert((push_type, member), off);
+            }
+        }
+        Some((final_telem_count > 0).then_some(va_base + need))
     }
 
     /// Emit the shared `DontInline` VA->BDA binary-search helper function (`F_va`), identical in
     /// structure to `#934` (`dxil/emit/va_translate.rs`), returning `(fn_id, helper_words_len)`.
-    fn emit_va_translate_helper_fn(&mut self, pc_var: u32, va_base: usize) -> Option<(u32, usize)> {
+    ///
+    /// When `fva_telem` is `None` (`NYXIA_RT_BVH_TELEMETRY=0`), emits zero extra instructions or
+    /// constants (100% byte-identical production SPIR-V). When `Some((telem_lo, atomic_fn))`,
+    /// emits guarded `telem_bda != 0 && !final_ok` atomic increments at `+64` (`fva_all_read_misses`),
+    /// `+68` (`fva_wp_dropped_writes`), and `+72` (`fva_write_misses_unmapped`).
+    fn emit_va_translate_helper_fn(
+        &mut self,
+        pc_var: u32,
+        va_base: usize,
+        fva_telem: Option<(usize, u32)>,
+    ) -> Option<(u32, usize)> {
+        let telem_consts = if let Some((telem_lo, atomic_fn)) = fva_telem {
+            let ty_u64 = self.ensure_u64_type();
+            let c_u64_0 = self.get_u64_const(0)?;
+            let c_u64_32 = self.get_u64_const(32)?;
+            let c_u64_read_miss =
+                self.get_u64_const(crate::rt_control::FVA_TELEMETRY_OFFSET_ALL_READ_MISSES)?;
+            let c_u64_wp_drop =
+                self.get_u64_const(crate::rt_control::FVA_TELEMETRY_OFFSET_WP_DROPPED_WRITES)?;
+            let c_u64_write_miss =
+                self.get_u64_const(crate::rt_control::FVA_TELEMETRY_OFFSET_WRITE_MISSES_UNMAPPED)?;
+            let m_telem_lo = self.get_u32_const(u32::try_from(telem_lo).ok()?);
+            let m_telem_hi = self.get_u32_const(u32::try_from(telem_lo + 1).ok()?);
+            Some((
+                atomic_fn,
+                ty_u64,
+                c_u64_0,
+                c_u64_32,
+                c_u64_read_miss,
+                c_u64_wp_drop,
+                c_u64_write_miss,
+                m_telem_lo,
+                m_telem_hi,
+            ))
+        } else {
+            None
+        };
         let c_u32_0 = self.get_u32_const(0);
         let c_u32_1 = self.get_u32_const(1);
         let c_u32_5 = self.get_u32_const(5);
@@ -1629,6 +1805,17 @@ impl SpirvEditor {
             OP_LOGICAL_AND,
             &[ty_bool, is_hit, in_bounds, not_write_denied],
         );
+        let wp_dropped = if telem_consts.is_some() {
+            let id = self.alloc();
+            push(
+                &mut body,
+                OP_LOGICAL_AND,
+                &[ty_bool, id, in_bounds, write_denied],
+            );
+            Some(id)
+        } else {
+            None
+        };
 
         let (hit_lo, hit_hi) = add64(self, &mut body, host_lo, host_hi, off_lo, off_hi);
         let sel_lo = self.alloc();
@@ -1679,6 +1866,24 @@ impl SpirvEditor {
                 lbl_after_loop,
             ],
         );
+        let m_wp_dropped = if let Some(wp_drop_id) = wp_dropped {
+            let id = self.alloc();
+            push(
+                &mut body,
+                OP_PHI,
+                &[
+                    ty_bool,
+                    id,
+                    wp_drop_id,
+                    lbl_check_cand,
+                    c_bool_false,
+                    lbl_after_loop,
+                ],
+            );
+            Some(id)
+        } else {
+            None
+        };
         push(&mut body, OP_BRANCH, &[lbl_exit]);
 
         // %exit
@@ -1709,6 +1914,103 @@ impl SpirvEditor {
                 lbl_entry,
             ],
         );
+        if let (
+            Some((
+                atomic_fn,
+                ty_u64,
+                c_u64_0,
+                c_u64_32,
+                c_u64_read_miss,
+                c_u64_wp_drop,
+                c_u64_write_miss,
+                m_telem_lo,
+                m_telem_hi,
+            )),
+            Some(m_wp_id),
+        ) = (telem_consts, m_wp_dropped)
+        {
+            let final_wp_dropped = self.alloc();
+            push(
+                &mut body,
+                OP_PHI,
+                &[
+                    ty_bool,
+                    final_wp_dropped,
+                    m_wp_id,
+                    lbl_cand_merge,
+                    c_bool_false,
+                    lbl_entry,
+                ],
+            );
+            let is_miss = self.alloc();
+            push(&mut body, OP_LOGICAL_NOT, &[ty_bool, is_miss, final_ok]);
+            let t_lo = load_pc_u32(self, &mut body, m_telem_lo);
+            let t_hi = load_pc_u32(self, &mut body, m_telem_hi);
+            let t_lo64 = self.alloc();
+            push(&mut body, OP_U_CONVERT, &[ty_u64, t_lo64, t_lo]);
+            let t_hi64 = self.alloc();
+            push(&mut body, OP_U_CONVERT, &[ty_u64, t_hi64, t_hi]);
+            let t_hi_sh = self.alloc();
+            push(
+                &mut body,
+                OP_SHIFT_LEFT_LOGICAL,
+                &[ty_u64, t_hi_sh, t_hi64, c_u64_32],
+            );
+            let telem_bda = self.alloc();
+            push(
+                &mut body,
+                OP_BITWISE_OR,
+                &[ty_u64, telem_bda, t_lo64, t_hi_sh],
+            );
+            let telem_nz = self.alloc();
+            push(
+                &mut body,
+                OP_I_NOT_EQUAL,
+                &[ty_bool, telem_nz, telem_bda, c_u64_0],
+            );
+            let do_inc = self.alloc();
+            push(
+                &mut body,
+                OP_LOGICAL_AND,
+                &[ty_bool, do_inc, telem_nz, is_miss],
+            );
+            let unmapped_off = self.alloc();
+            push(
+                &mut body,
+                OP_SELECT,
+                &[
+                    ty_u64,
+                    unmapped_off,
+                    p_is_write,
+                    c_u64_write_miss,
+                    c_u64_read_miss,
+                ],
+            );
+            let telem_off = self.alloc();
+            push(
+                &mut body,
+                OP_SELECT,
+                &[
+                    ty_u64,
+                    telem_off,
+                    final_wp_dropped,
+                    c_u64_wp_drop,
+                    unmapped_off,
+                ],
+            );
+            let telem_addr = self.alloc();
+            push(
+                &mut body,
+                OP_I_ADD,
+                &[ty_u64, telem_addr, telem_bda, telem_off],
+            );
+            let old_val = self.alloc();
+            push(
+                &mut body,
+                OP_FUNCTION_CALL,
+                &[ty_u32, old_val, atomic_fn, telem_addr, c_u32_1, do_inc],
+            );
+        }
         let res = self.alloc();
         push(
             &mut body,
@@ -2884,6 +3186,21 @@ pub fn rewrite_fssm_compute_va_table(
     words: &[u32],
     root_params: &[RootParamMeta],
 ) -> FssmVaRewriteOutcome {
+    rewrite_fssm_compute_va_table_with_telemetry(words, root_params, false)
+}
+
+/// Run the `#935` post-emission SPIR-V Guest-VA -> Host-BDA & `gantry_bvh_translate_va`
+/// translation pass on a compiled FSSM compute SPIR-V module, with opt-in `#1067` `F_va`
+/// miss/write-protect telemetry counter increments (`NYXIA_RT_BVH_TELEMETRY=1`).
+///
+/// When `bvh_telemetry` is `false`, output is 100% byte-identical to
+/// [`rewrite_fssm_compute_va_table`] (zero extra SPIR-V words).
+#[must_use]
+pub fn rewrite_fssm_compute_va_table_with_telemetry(
+    words: &[u32],
+    root_params: &[RootParamMeta],
+    bvh_telemetry: bool,
+) -> FssmVaRewriteOutcome {
     let Some(parsed) = parse_spirv_module_for_meta(words) else {
         return FssmVaRewriteOutcome::NoOp;
     };
@@ -3189,14 +3506,41 @@ pub fn rewrite_fssm_compute_va_table(
         return FssmVaRewriteOutcome::LeftUnrewritten;
     };
 
-    if editor
-        .augment_push_constant_block(pc_var, push_type, va_base, va_base_byte_offset)
-        .is_none()
-    {
+    let Some(telem_lo_opt) = editor.augment_push_constant_block(
+        pc_var,
+        push_type,
+        va_base,
+        va_base_byte_offset,
+        bvh_telemetry,
+    ) else {
         return FssmVaRewriteOutcome::LeftUnrewritten;
-    }
+    };
 
-    let Some((va_fn_id, helper_words)) = editor.emit_va_translate_helper_fn(pc_var, va_base) else {
+    let fva_telem = if bvh_telemetry {
+        let Some(telem_lo) = telem_lo_opt else {
+            return FssmVaRewriteOutcome::LeftUnrewritten;
+        };
+        let existing_atomic_fn = find_verified_telem_atomic_fns(
+            words,
+            &parsed.funcs,
+            &[main_entry_id],
+            &parsed.bool_types,
+            &parsed.int32_types,
+            &parsed.int64_types,
+            &parsed.psb_ptr_types,
+            &parsed.const_u32_words,
+        )
+        .into_iter()
+        .min();
+        let atomic_fn = existing_atomic_fn.unwrap_or_else(|| editor.emit_telem_atomic_helper_fn());
+        Some((telem_lo, atomic_fn))
+    } else {
+        None
+    };
+
+    let Some((va_fn_id, helper_words)) =
+        editor.emit_va_translate_helper_fn(pc_var, va_base, fva_telem)
+    else {
         return FssmVaRewriteOutcome::LeftUnrewritten;
     };
 
@@ -3336,6 +3680,7 @@ pub fn rewrite_fssm_compute_va_table(
         || verified.uses_unguarded_psb_bitcast
         || !verified.uses_va_translated_bda
         || (bvh_hook_fn_id.is_some() && !verified.uses_bvh_software_traversal)
+        || (bvh_telemetry && verified.bvh_telemetry_root_param.is_none())
     {
         return FssmVaRewriteOutcome::LeftUnrewritten;
     }

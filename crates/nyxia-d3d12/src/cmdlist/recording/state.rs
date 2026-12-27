@@ -2270,6 +2270,145 @@ impl Recording {
         Ok(())
     }
 
+    /// Harvest candidate TLAS root guest VAs bound by an active software BVH traversal compute
+    /// dispatch (`NYXIA_RT_DIAG_VALIDATE=1`, `#1067`), bounded at
+    /// [`crate::rt_control::MAX_TRAVERSAL_ROOTS`].
+    ///
+    /// Scans bound compute root SRVs (`RootParamMeta::Srv`) and table-bound RTAS descriptor views
+    /// (`Descriptor::Buffer(bv)` with `bv.address != 0 && bv.size == 0`, capped at 512 slots per
+    /// dispatch). Strictly no-op when `!self.compute_pso_uses_bvh_software_traversal` or already
+    /// at the per-list cap.
+    pub(in crate::cmdlist) fn harvest_traversal_roots_for_validate(&mut self) {
+        const MAX_TABLE_SLOTS_PER_DISPATCH: usize = 512;
+
+        if !self.compute_pso_uses_bvh_software_traversal
+            || self.recorded_traversal_roots.len() >= crate::rt_control::MAX_TRAVERSAL_ROOTS
+        {
+            return;
+        }
+        fn push_unique(roots: &mut Vec<u64>, va: u64) {
+            const MAX_CANONICAL_VA: u64 = 0x0001_0000_0000_0000;
+            if va != 0
+                && va < MAX_CANONICAL_VA
+                && roots.len() < crate::rt_control::MAX_TRAVERSAL_ROOTS
+                && !roots.contains(&va)
+            {
+                roots.push(va);
+            }
+        }
+
+        // 1. Bound compute root SRVs (`RootParamMeta::Srv`).
+        let params = self
+            .compute_root
+            .pso_params
+            .as_deref()
+            .unwrap_or(&self.compute_root.params);
+        for (&param, &guest_va) in &self.compute_root.descriptor_guest_vas {
+            if matches!(
+                params.get(param as usize),
+                Some(crate::root_sig::RootParamMeta::Srv { .. })
+            ) {
+                push_unique(&mut self.recorded_traversal_roots, guest_va);
+            }
+        }
+
+        // 2. Table-bound RTAS descriptor views (`Descriptor::Buffer(bv)` with `address != 0 && size == 0`,
+        //    plus `#1066` `buffer_view_meta` entries marked `is_rtas`).
+        let mut budget = MAX_TABLE_SLOTS_PER_DISPATCH;
+        for bound in self.compute_root.tables.values() {
+            if budget == 0
+                || self.recorded_traversal_roots.len() >= crate::rt_control::MAX_TRAVERSAL_ROOTS
+            {
+                break;
+            }
+            if bound.heap.desc.ty != crate::types::D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV {
+                continue;
+            }
+            {
+                let slots = bound.heap.slots.read().unwrap_or_else(|p| p.into_inner());
+                let cap = (bound.heap.desc.num_descriptors as usize).min(slots.len());
+                for range in &bound.ranges {
+                    if budget == 0
+                        || self.recorded_traversal_roots.len()
+                            >= crate::rt_control::MAX_TRAVERSAL_ROOTS
+                    {
+                        break;
+                    }
+                    let start = range.first as usize;
+                    let end = start.saturating_add(range.count as usize).min(cap);
+                    for slot in &slots[start..end] {
+                        if budget == 0
+                            || self.recorded_traversal_roots.len()
+                                >= crate::rt_control::MAX_TRAVERSAL_ROOTS
+                        {
+                            break;
+                        }
+                        budget -= 1;
+                        if let crate::heap::CpuDescriptorSlot::Shader(
+                            gantry_host_api::descriptor::Descriptor::Buffer(bv),
+                        ) = slot
+                            && bv.address != 0
+                            && bv.size == 0
+                        {
+                            push_unique(&mut self.recorded_traversal_roots, bv.address);
+                        }
+                    }
+                }
+            }
+            if self.recorded_traversal_roots.len() < crate::rt_control::MAX_TRAVERSAL_ROOTS {
+                let meta_map = bound
+                    .heap
+                    .buffer_view_meta
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner());
+                if !meta_map.is_empty() {
+                    let mut rtas_slots: Vec<(u32, u64)> = Vec::new();
+                    for range in &bound.ranges {
+                        let start = range.first;
+                        let end = start.saturating_add(range.count);
+                        for (&slot_idx, meta) in meta_map.iter() {
+                            if meta.is_rtas
+                                && meta.guest_va != 0
+                                && slot_idx >= start
+                                && slot_idx < end
+                            {
+                                rtas_slots.push((slot_idx, meta.guest_va));
+                            }
+                        }
+                    }
+                    rtas_slots.sort_unstable_by_key(|&(slot_idx, _)| slot_idx);
+                    for (_, va) in rtas_slots {
+                        push_unique(&mut self.recorded_traversal_roots, va);
+                    }
+                }
+            }
+        }
+
+        // 3. Bindless RTAS descriptor views recorded in the bound CBV/SRV/UAV heap's sparse
+        //    `buffer_view_meta` (`meta.is_rtas == true`, `#1066`).
+        if self.recorded_traversal_roots.len() < crate::rt_control::MAX_TRAVERSAL_ROOTS
+            && let Some(heap) = self.bound_cbv_srv_uav_heap.as_ref()
+            && heap.desc.ty == crate::types::D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+        {
+            let meta_map = heap
+                .buffer_view_meta
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            if !meta_map.is_empty() {
+                let mut rtas_slots: Vec<(u32, u64)> = meta_map
+                    .iter()
+                    .filter_map(|(&slot_idx, meta)| {
+                        (meta.is_rtas && meta.guest_va != 0).then_some((slot_idx, meta.guest_va))
+                    })
+                    .collect();
+                rtas_slots.sort_unstable_by_key(|&(slot_idx, _)| slot_idx);
+                for (_, va) in rtas_slots {
+                    push_unique(&mut self.recorded_traversal_roots, va);
+                }
+            }
+        }
+    }
+
     /// Inject the 64-bit counter-buffer BDA into the trailing 2-dword `#1019` `BvhTelemetry`
     /// root-constant slot for compute PSOs compiled with `BvhTelemetry::CountersAt`.
     ///

@@ -586,6 +586,7 @@ pub struct RtControlState {
     diag_shadow_ordinary_uav_enabled: AtomicBool,
     config: RwLock<Arc<RtControlConfig>>,
     bvh_validation: Mutex<super::bvh_validate::BvhValidationSnapshot>,
+    bvh_traversal_validation: Mutex<super::bvh_validate::BvhTraversalValidateSnapshot>,
 }
 
 impl RtControlState {
@@ -616,6 +617,9 @@ impl RtControlState {
             ),
             config: RwLock::new(cfg),
             bvh_validation: Mutex::new(super::bvh_validate::BvhValidationSnapshot::default()),
+            bvh_traversal_validation: Mutex::new(
+                super::bvh_validate::BvhTraversalValidateSnapshot::default(),
+            ),
         }
     }
 
@@ -709,6 +713,37 @@ impl RtControlState {
     pub fn bvh_validation_snapshot(&self) -> super::bvh_validate::BvhValidationSnapshot {
         *self
             .bvh_validation
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Merge a 4-stage BVH traversal validation delta into this device state and the
+    /// process-global accumulator (`#1067`).
+    pub fn record_bvh_traversal_validation(
+        &self,
+        delta: &super::bvh_validate::BvhTraversalValidateSnapshot,
+    ) {
+        if delta.is_empty() {
+            return;
+        }
+        {
+            let mut accum = self
+                .bvh_traversal_validation
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            accum.merge(delta);
+        }
+        super::bvh_validate::record_global_bvh_traversal_validation(delta);
+    }
+
+    /// Snapshot the accumulated [`super::bvh_validate::BvhTraversalValidateSnapshot`] on this
+    /// device (`#1067`).
+    #[must_use]
+    pub fn bvh_traversal_validation_snapshot(
+        &self,
+    ) -> super::bvh_validate::BvhTraversalValidateSnapshot {
+        *self
+            .bvh_traversal_validation
             .lock()
             .unwrap_or_else(|p| p.into_inner())
     }

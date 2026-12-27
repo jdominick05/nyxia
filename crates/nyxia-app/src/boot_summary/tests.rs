@@ -63,6 +63,7 @@ fn sample_summary(
         rt_timestamps: None,
         bvh_telemetry: None,
         bvh_validation: None,
+        bvh_traversal_validate: None,
         frame_time_stats: None,
     }
 }
@@ -2101,7 +2102,7 @@ fn bvh_telemetry_summary_round_trip_and_legacy_decode() {
     let legacy: BootProbeSummary = serde_json::from_str(&json).expect("decode legacy");
     assert_eq!(legacy.bvh_telemetry, None);
 
-    let mut populated = base;
+    let mut populated = base.clone();
     populated.bvh_telemetry = Some(BvhTelemetrySummary::from_snapshot(
         nyxia_d3d12::BvhTelemetrySnapshot {
             box16_tests: 12,
@@ -2112,6 +2113,17 @@ fn bvh_telemetry_summary_round_trip_and_legacy_decode() {
             invalid_nodes: 2,
             tri_bad_or_degenerate: 5,
             translate_invalid_nodes: 1,
+            box_inverted_bounds_rejected: 9,
+            box_hit_child_box: 10,
+            box_hit_child_tri: 11,
+            box_hit_child_instance: 13,
+            box_hit_child_other: 14,
+            box_nan_bounds_rejected: 15,
+            box_ray_bad_rejected: 16,
+            box_miss_slab: 17,
+            fva_all_read_misses: 20,
+            fva_wp_dropped_writes: 3,
+            fva_write_misses_unmapped: 4,
         },
     ));
     let pop_json = render_boot_summary_json(&populated).expect("serialize populated");
@@ -2125,17 +2137,45 @@ fn bvh_telemetry_summary_round_trip_and_legacy_decode() {
     assert_eq!(pop_val["bvh_telemetry"]["invalid_nodes"], 2);
     assert_eq!(pop_val["bvh_telemetry"]["tri_bad_or_degenerate"], 5);
     assert_eq!(pop_val["bvh_telemetry"]["translate_invalid_nodes"], 1);
+    assert_eq!(pop_val["bvh_telemetry"]["box_inverted_bounds_rejected"], 9);
+    assert_eq!(pop_val["bvh_telemetry"]["box_hit_child_box"], 10);
+    assert_eq!(pop_val["bvh_telemetry"]["box_hit_child_tri"], 11);
+    assert_eq!(pop_val["bvh_telemetry"]["box_hit_child_instance"], 13);
+    assert_eq!(pop_val["bvh_telemetry"]["box_hit_child_other"], 14);
+    assert_eq!(pop_val["bvh_telemetry"]["box_nan_bounds_rejected"], 15);
+    assert_eq!(pop_val["bvh_telemetry"]["box_ray_bad_rejected"], 16);
+    assert_eq!(pop_val["bvh_telemetry"]["box_miss_slab"], 17);
+    assert_eq!(pop_val["bvh_telemetry"]["fva_all_read_misses"], 20);
+    assert_eq!(pop_val["bvh_telemetry"]["fva_read_misses_non_bvh"], 19);
+    assert_eq!(pop_val["bvh_telemetry"]["fva_wp_dropped_writes"], 3);
+    assert_eq!(pop_val["bvh_telemetry"]["fva_write_misses_unmapped"], 4);
     let decoded: BootProbeSummary =
         serde_json::from_str(&pop_json).expect("round-trip bvh_telemetry");
     assert_eq!(decoded, populated);
 
-    // Legacy `bvh_telemetry` JSON lacking slots [6]/[7] still deserializes with both defaulting to 0.
+    // Legacy `bvh_telemetry` JSON lacking slots [6..20] still deserializes with all additive fields defaulting to 0.
     let mut legacy_6slot_val = pop_val;
     let obj = legacy_6slot_val["bvh_telemetry"]
         .as_object_mut()
         .expect("bvh_telemetry object");
-    obj.remove("tri_bad_or_degenerate");
-    obj.remove("translate_invalid_nodes");
+    for key in [
+        "tri_bad_or_degenerate",
+        "translate_invalid_nodes",
+        "box_inverted_bounds_rejected",
+        "box_hit_child_box",
+        "box_hit_child_tri",
+        "box_hit_child_instance",
+        "box_hit_child_other",
+        "box_nan_bounds_rejected",
+        "box_ray_bad_rejected",
+        "box_miss_slab",
+        "fva_all_read_misses",
+        "fva_read_misses_non_bvh",
+        "fva_wp_dropped_writes",
+        "fva_write_misses_unmapped",
+    ] {
+        obj.remove(key);
+    }
     let legacy_6slot: BootProbeSummary =
         serde_json::from_value(legacy_6slot_val).expect("decode 6-slot legacy bvh_telemetry");
     assert_eq!(
@@ -2147,10 +2187,39 @@ fn bvh_telemetry_summary_round_trip_and_legacy_decode() {
             tri_hits: 7,
             box_hits: 18,
             invalid_nodes: 2,
-            tri_bad_or_degenerate: 0,
-            translate_invalid_nodes: 0,
+            ..Default::default()
         })
     );
+
+    // `bvh_traversal_validate` is omitted when None and round-trips cleanly when Some.
+    let base_json = render_boot_summary_json(&base).expect("serialize base");
+    let base_val: serde_json::Value = serde_json::from_str(&base_json).expect("parse base");
+    assert!(base_val.get("bvh_traversal_validate").is_none());
+    let mut trav = base;
+    trav.bvh_traversal_validate = Some(BvhTraversalValidateSummary::from_snapshot(
+        &nyxia_d3d12::BvhTraversalValidateSnapshot {
+            tlas_roots_inspected: 2,
+            tlas_box32_nodes: 3,
+            tlas_child_tag_counts: [1, 2, 3, 4, 5, 6, 7, 8],
+            instance_nodes_inspected: 5,
+            unique_blas_reached: 4,
+            blas_reachable_tri_nodes: 12,
+            ..Default::default()
+        },
+    ));
+    let trav_json = render_boot_summary_json(&trav).expect("serialize trav");
+    let trav_val: serde_json::Value = serde_json::from_str(&trav_json).expect("parse trav");
+    assert_eq!(
+        trav_val["bvh_traversal_validate"]["tlas_roots_inspected"],
+        2
+    );
+    assert_eq!(
+        trav_val["bvh_traversal_validate"]["blas_reachable_tri_nodes"],
+        12
+    );
+    let trav_decoded: BootProbeSummary =
+        serde_json::from_str(&trav_json).expect("round-trip bvh_traversal_validate");
+    assert_eq!(trav_decoded, trav);
 }
 
 #[test]

@@ -946,6 +946,9 @@ fn execute_single_arg_dispatch(
                         );
                     }
                 }
+                if obj.state.rt_control.diag_validate_enabled() {
+                    rec.harvest_traversal_roots_for_validate();
+                }
                 rec.push_replay_op(ReplayOp::DispatchIndirect(final_addr));
                 rec.increment_active_segment_dispatch_count();
                 record_compute_indirect_capture(
@@ -1038,6 +1041,9 @@ fn execute_single_arg_dispatch(
                     true,
                     None,
                 );
+            }
+            if obj.state.rt_control.diag_validate_enabled() {
+                rec.harvest_traversal_roots_for_validate();
             }
             rec.push_replay_op(ReplayOp::DispatchIndirectEx(final_args));
             rec.increment_active_segment_dispatch_count();
@@ -1157,6 +1163,9 @@ fn execute_single_arg_dispatch(
                                     ),
                                 );
                             }
+                        }
+                        if obj.state.rt_control.diag_validate_enabled() {
+                            rec.harvest_traversal_roots_for_validate();
                         }
                         let actual_addr = if i == 0 { base_addr } else { entry_addr };
                         rec.push_replay_op(ReplayOp::DispatchIndirect(actual_addr));

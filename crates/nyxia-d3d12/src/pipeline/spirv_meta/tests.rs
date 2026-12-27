@@ -1678,10 +1678,14 @@ fn root_const_scalar_adversarial_cases_fail_closed() {
 }
 
 #[test]
-fn bvh_telemetry_va_table_guard_accepts_slots_0_through_7_and_rejects_oob_or_misaligned() {
+fn bvh_telemetry_va_table_guard_accepts_slots_0_through_15_chained_select_and_rejects_oob_or_bad_addend()
+ {
     const OP_TYPE_BOOL: u32 = 20;
+    const OP_CONSTANT_TRUE: u32 = 41;
+    const OP_CONSTANT_FALSE: u32 = 42;
     const OP_FUNCTION_PARAMETER: u32 = 55;
     const OP_FUNCTION_CALL: u32 = 57;
+    const OP_SELECT: u32 = 169;
     const OP_I_NOT_EQUAL: u32 = 171;
     const OP_ATOMIC_I_ADD: u32 = 234;
     const OP_PHI: u32 = 245;
@@ -1696,7 +1700,7 @@ fn bvh_telemetry_va_table_guard_accepts_slots_0_through_7_and_rejects_oob_or_mis
         register_space: 0,
     }];
 
-    let build_telem_module = |offset_bytes: u64| -> Vec<u32> {
+    let build_telem_module = |offset_bytes: u64, addend: u32| -> Vec<u32> {
         let mut w = vec![SPIRV_MAGIC, 0x0001_0500, 0, 120, 0];
         let main_fn = 1u32;
         let atomic_fn = 2u32;
@@ -1722,6 +1726,226 @@ fn bvh_telemetry_va_table_guard_accepts_slots_0_through_7_and_rejects_oob_or_mis
         let c_u64_32 = 34u32;
         let c_u64_off = 35u32;
         let pc_var = 36u32;
+        let c_u32_addend = 37u32;
+
+        emit_inst(&mut w, OP_CAPABILITY, &[CAP_SHADER]);
+        emit_inst(&mut w, OP_CAPABILITY, &[CAP_INT64]);
+        emit_inst(
+            &mut w,
+            OP_CAPABILITY,
+            &[CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES],
+        );
+        emit_inst(
+            &mut w,
+            OP_EXTENSION,
+            &emit_str_words("SPV_KHR_physical_storage_buffer"),
+        );
+        emit_inst(
+            &mut w,
+            OP_MEMORY_MODEL,
+            &[ADDR_MODEL_PHYSICAL_STORAGE_BUFFER64, MEM_MODEL_GLSL450],
+        );
+        let mut ep = vec![EXEC_MODEL_GL_COMPUTE, main_fn];
+        ep.extend(emit_str_words("main"));
+        ep.push(pc_var);
+        emit_inst(&mut w, OP_ENTRY_POINT, &ep);
+        emit_inst(
+            &mut w,
+            OP_EXECUTION_MODE,
+            &[main_fn, EXEC_MODE_LOCAL_SIZE, 1, 1, 1],
+        );
+
+        emit_inst(&mut w, OP_DECORATE, &[ty_root, DEC_BLOCK]);
+        emit_inst(&mut w, OP_MEMBER_DECORATE, &[ty_root, 0, DEC_OFFSET, 0]);
+        emit_inst(&mut w, OP_MEMBER_DECORATE, &[ty_root, 1, DEC_OFFSET, 16]);
+        emit_inst(&mut w, OP_MEMBER_DECORATE, &[ty_root, 2, DEC_OFFSET, 20]);
+
+        emit_inst(&mut w, OP_TYPE_VOID, &[ty_void]);
+        emit_inst(&mut w, OP_TYPE_BOOL, &[ty_bool]);
+        emit_inst(&mut w, OP_TYPE_INT, &[ty_u32, 32, 0]);
+        emit_inst(&mut w, OP_TYPE_INT, &[ty_u64, 64, 0]);
+        emit_inst(&mut w, OP_TYPE_VECTOR, &[ty_v4u32, ty_u32, 4]);
+        emit_inst(&mut w, OP_TYPE_STRUCT, &[ty_root, ty_v4u32, ty_u32, ty_u32]);
+        emit_inst(
+            &mut w,
+            OP_TYPE_POINTER,
+            &[ty_ptr_pc_root, SC_PUSH_CONSTANT, ty_root],
+        );
+        emit_inst(
+            &mut w,
+            OP_TYPE_POINTER,
+            &[ty_ptr_pc_u32, SC_PUSH_CONSTANT, ty_u32],
+        );
+        emit_inst(&mut w, OP_TYPE_POINTER, &[ty_ptr_psb_u32, SC_PSB, ty_u32]);
+        emit_inst(&mut w, OP_TYPE_FUNCTION, &[ty_fn_void, ty_void]);
+        emit_inst(
+            &mut w,
+            OP_TYPE_FUNCTION,
+            &[ty_fn_atomic, ty_u32, ty_u64, ty_u32, ty_bool],
+        );
+        emit_inst(&mut w, OP_TYPE_FUNCTION, &[ty_fn_helper, ty_void, ty_u64]);
+
+        emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c_u32_0, 0]);
+        emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c_u32_1, 1]);
+        emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c_u32_2, 2]);
+        emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c_u32_addend, addend]);
+        emit_inst(&mut w, OP_CONSTANT, &[ty_u64, c_u64_0, 0, 0]);
+        emit_inst(&mut w, OP_CONSTANT, &[ty_u64, c_u64_32, 32, 0]);
+        emit_inst(
+            &mut w,
+            OP_CONSTANT,
+            &[
+                ty_u64,
+                c_u64_off,
+                offset_bytes as u32,
+                (offset_bytes >> 32) as u32,
+            ],
+        );
+        emit_inst(
+            &mut w,
+            OP_VARIABLE,
+            &[ty_ptr_pc_root, pc_var, SC_PUSH_CONSTANT],
+        );
+
+        // DontInline guarded_phys_atomic_helper(u64 addr, u32 val, bool allowed) -> u32
+        emit_inst(
+            &mut w,
+            OP_FUNCTION,
+            &[ty_u32, atomic_fn, FUNC_CONTROL_DONT_INLINE, ty_fn_atomic],
+        );
+        emit_inst(&mut w, OP_FUNCTION_PARAMETER, &[ty_u64, 40]);
+        emit_inst(&mut w, OP_FUNCTION_PARAMETER, &[ty_u32, 41]);
+        emit_inst(&mut w, OP_FUNCTION_PARAMETER, &[ty_bool, 42]);
+        emit_inst(&mut w, OP_LABEL, &[43]);
+        emit_inst(&mut w, OP_SELECTION_MERGE, &[45, 0]);
+        emit_inst(&mut w, OP_BRANCH_CONDITIONAL, &[42, 44, 45]);
+        emit_inst(&mut w, OP_LABEL, &[44]);
+        emit_inst(&mut w, OP_CONVERT_U_TO_PTR, &[ty_ptr_psb_u32, 46, 40]);
+        emit_inst(
+            &mut w,
+            OP_ATOMIC_I_ADD,
+            &[ty_u32, 47, 46, c_u32_1, c_u32_0, 41],
+        );
+        emit_inst(&mut w, OP_BRANCH, &[45]);
+        emit_inst(&mut w, OP_LABEL, &[45]);
+        emit_inst(&mut w, OP_PHI, &[ty_u32, 48, 47, 44, c_u32_0, 43]);
+        emit_inst(&mut w, OP_RETURN_VALUE, &[48]);
+        emit_inst(&mut w, OP_FUNCTION_END, &[]);
+
+        // helper(u64 telem_bda) -> void
+        emit_inst(
+            &mut w,
+            OP_FUNCTION,
+            &[ty_void, helper_fn, FUNC_CONTROL_DONT_INLINE, ty_fn_helper],
+        );
+        emit_inst(&mut w, OP_FUNCTION_PARAMETER, &[ty_u64, 50]);
+        emit_inst(&mut w, OP_LABEL, &[51]);
+        emit_inst(&mut w, OP_I_NOT_EQUAL, &[ty_bool, 52, 50, c_u64_0]);
+        emit_inst(&mut w, OP_I_ADD, &[ty_u64, 53, 50, c_u64_off]);
+        emit_inst(
+            &mut w,
+            OP_FUNCTION_CALL,
+            &[ty_u32, 54, atomic_fn, 53, c_u32_addend, 52],
+        );
+        emit_inst(&mut w, OP_RETURN, &[]);
+        emit_inst(&mut w, OP_FUNCTION_END, &[]);
+
+        // main() -> load (telem_lo, telem_hi), assemble BDA, call helper(bda)
+        emit_inst(&mut w, OP_FUNCTION, &[ty_void, main_fn, 0, ty_fn_void]);
+        emit_inst(&mut w, OP_LABEL, &[60]);
+        emit_inst(
+            &mut w,
+            OP_ACCESS_CHAIN,
+            &[ty_ptr_pc_u32, 61, pc_var, c_u32_1],
+        );
+        emit_inst(&mut w, OP_LOAD, &[ty_u32, 62, 61]);
+        emit_inst(
+            &mut w,
+            OP_ACCESS_CHAIN,
+            &[ty_ptr_pc_u32, 63, pc_var, c_u32_2],
+        );
+        emit_inst(&mut w, OP_LOAD, &[ty_u32, 64, 63]);
+        emit_inst(&mut w, OP_U_CONVERT, &[ty_u64, 65, 62]);
+        emit_inst(&mut w, OP_U_CONVERT, &[ty_u64, 66, 64]);
+        emit_inst(&mut w, OP_SHIFT_LEFT_LOGICAL, &[ty_u64, 67, 66, c_u64_32]);
+        emit_inst(&mut w, OP_BITWISE_OR, &[ty_u64, 68, 65, 67]);
+        emit_inst(&mut w, OP_FUNCTION_CALL, &[ty_void, 69, helper_fn, 68]);
+        emit_inst(&mut w, OP_RETURN, &[]);
+        emit_inst(&mut w, OP_FUNCTION_END, &[]);
+
+        w
+    };
+
+    // All 16 Gantry `#236` BVH telemetry slots ({0..=60} step 4) must pass with addend == 1.
+    for valid_off in (0u64..=60).step_by(4) {
+        let spv = build_telem_module(valid_off, 1);
+        validate_spirv_if_available(&format!("bvh_telem_off_{valid_off}"), &spv);
+        let meta = parse_compute_spirv_meta_with_roots(&spv, Some(&params));
+        assert_eq!(
+            meta.bvh_telemetry_root_param,
+            Some(1),
+            "valid Gantry slot offset {valid_off} must pass va_table_guard: {meta:?}"
+        );
+        assert!(!meta.uses_unrooted_bda, "offset {valid_off}: {meta:?}");
+        assert!(
+            !meta.uses_unguarded_psb_bitcast,
+            "offset {valid_off}: {meta:?}"
+        );
+    }
+
+    // Misaligned offsets and slots >= 64 (including Nyxia F_va offsets 64/68/72 in a non-F_va
+    // helper!) MUST fail closed.
+    for invalid_off in [2u64, 26, 62, 64, 68, 72, 76, 80] {
+        let spv = build_telem_module(invalid_off, 1);
+        validate_spirv_if_available(&format!("bvh_telem_invalid_off_{invalid_off}"), &spv);
+        let meta = parse_compute_spirv_meta_with_roots(&spv, Some(&params));
+        assert_eq!(
+            meta.bvh_telemetry_root_param, None,
+            "out-of-bounds or misaligned Gantry telemetry offset {invalid_off} must fail closed: {meta:?}"
+        );
+    }
+
+    // Non-1 addend MUST fail closed even on a valid slot offset.
+    {
+        let spv = build_telem_module(16, 2);
+        validate_spirv_if_available("bvh_telem_bad_addend", &spv);
+        let meta = parse_compute_spirv_meta_with_roots(&spv, Some(&params));
+        assert_eq!(
+            meta.bvh_telemetry_root_param, None,
+            "non-1 telemetry atomic addend must fail closed: {meta:?}"
+        );
+    }
+
+    // Chained 3-deep `OpSelect` offset derivation (matching Gantry #236's box-outcome / child-tag
+    // selectors): valid when all leaves are in {0..=60} step 4, fail-closed when any leaf is >= 64.
+    let build_chained_select_module = |leaves: [u64; 4]| -> Vec<u32> {
+        let mut w = vec![SPIRV_MAGIC, 0x0001_0500, 0, 140, 0];
+        let main_fn = 1u32;
+        let atomic_fn = 2u32;
+        let helper_fn = 3u32;
+
+        let ty_void = 10u32;
+        let ty_bool = 11u32;
+        let ty_u32 = 12u32;
+        let ty_u64 = 13u32;
+        let ty_v4u32 = 14u32;
+        let ty_root = 15u32;
+        let ty_ptr_pc_root = 16u32;
+        let ty_ptr_pc_u32 = 17u32;
+        let ty_ptr_psb_u32 = 18u32;
+        let ty_fn_void = 19u32;
+        let ty_fn_atomic = 20u32;
+        let ty_fn_helper = 21u32;
+
+        let c_u32_0 = 30u32;
+        let c_u32_1 = 31u32;
+        let c_u32_2 = 32u32;
+        let c_u64_0 = 33u32;
+        let c_u64_32 = 34u32;
+        let c_true = 35u32;
+        let c_false = 36u32;
+        let c_leaf = [37u32, 38u32, 39u32, 40u32];
+        let pc_var = 41u32;
 
         emit_inst(&mut w, OP_CAPABILITY, &[CAP_SHADER]);
         emit_inst(&mut w, OP_CAPABILITY, &[CAP_INT64]);
@@ -1785,114 +2009,107 @@ fn bvh_telemetry_va_table_guard_accepts_slots_0_through_7_and_rejects_oob_or_mis
         emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c_u32_2, 2]);
         emit_inst(&mut w, OP_CONSTANT, &[ty_u64, c_u64_0, 0, 0]);
         emit_inst(&mut w, OP_CONSTANT, &[ty_u64, c_u64_32, 32, 0]);
-        emit_inst(
-            &mut w,
-            OP_CONSTANT,
-            &[
-                ty_u64,
-                c_u64_off,
-                offset_bytes as u32,
-                (offset_bytes >> 32) as u32,
-            ],
-        );
+        emit_inst(&mut w, OP_CONSTANT_TRUE, &[ty_bool, c_true]);
+        emit_inst(&mut w, OP_CONSTANT_FALSE, &[ty_bool, c_false]);
+        for (i, &lv) in leaves.iter().enumerate() {
+            emit_inst(
+                &mut w,
+                OP_CONSTANT,
+                &[ty_u64, c_leaf[i], lv as u32, (lv >> 32) as u32],
+            );
+        }
         emit_inst(
             &mut w,
             OP_VARIABLE,
             &[ty_ptr_pc_root, pc_var, SC_PUSH_CONSTANT],
         );
 
-        // DontInline guarded_phys_atomic_helper(u64 addr, u32 val, bool allowed) -> u32
+        // atomic_fn
         emit_inst(
             &mut w,
             OP_FUNCTION,
             &[ty_u32, atomic_fn, FUNC_CONTROL_DONT_INLINE, ty_fn_atomic],
         );
-        emit_inst(&mut w, OP_FUNCTION_PARAMETER, &[ty_u64, 40]);
-        emit_inst(&mut w, OP_FUNCTION_PARAMETER, &[ty_u32, 41]);
-        emit_inst(&mut w, OP_FUNCTION_PARAMETER, &[ty_bool, 42]);
-        emit_inst(&mut w, OP_LABEL, &[43]);
-        emit_inst(&mut w, OP_SELECTION_MERGE, &[45, 0]);
-        emit_inst(&mut w, OP_BRANCH_CONDITIONAL, &[42, 44, 45]);
-        emit_inst(&mut w, OP_LABEL, &[44]);
-        emit_inst(&mut w, OP_CONVERT_U_TO_PTR, &[ty_ptr_psb_u32, 46, 40]);
+        emit_inst(&mut w, OP_FUNCTION_PARAMETER, &[ty_u64, 50]);
+        emit_inst(&mut w, OP_FUNCTION_PARAMETER, &[ty_u32, 51]);
+        emit_inst(&mut w, OP_FUNCTION_PARAMETER, &[ty_bool, 52]);
+        emit_inst(&mut w, OP_LABEL, &[53]);
+        emit_inst(&mut w, OP_SELECTION_MERGE, &[55, 0]);
+        emit_inst(&mut w, OP_BRANCH_CONDITIONAL, &[52, 54, 55]);
+        emit_inst(&mut w, OP_LABEL, &[54]);
+        emit_inst(&mut w, OP_CONVERT_U_TO_PTR, &[ty_ptr_psb_u32, 56, 50]);
         emit_inst(
             &mut w,
             OP_ATOMIC_I_ADD,
-            &[ty_u32, 47, 46, c_u32_1, c_u32_0, 41],
+            &[ty_u32, 57, 56, c_u32_1, c_u32_0, 51],
         );
-        emit_inst(&mut w, OP_BRANCH, &[45]);
-        emit_inst(&mut w, OP_LABEL, &[45]);
-        emit_inst(&mut w, OP_PHI, &[ty_u32, 48, 47, 44, c_u32_0, 43]);
-        emit_inst(&mut w, OP_RETURN_VALUE, &[48]);
+        emit_inst(&mut w, OP_BRANCH, &[55]);
+        emit_inst(&mut w, OP_LABEL, &[55]);
+        emit_inst(&mut w, OP_PHI, &[ty_u32, 58, 57, 54, c_u32_0, 53]);
+        emit_inst(&mut w, OP_RETURN_VALUE, &[58]);
         emit_inst(&mut w, OP_FUNCTION_END, &[]);
 
-        // helper(u64 telem_bda) -> void
+        // helper(u64 telem_bda) -> 3-deep chained OpSelect
         emit_inst(
             &mut w,
             OP_FUNCTION,
             &[ty_void, helper_fn, FUNC_CONTROL_DONT_INLINE, ty_fn_helper],
         );
-        emit_inst(&mut w, OP_FUNCTION_PARAMETER, &[ty_u64, 50]);
-        emit_inst(&mut w, OP_LABEL, &[51]);
-        emit_inst(&mut w, OP_I_NOT_EQUAL, &[ty_bool, 52, 50, c_u64_0]);
-        emit_inst(&mut w, OP_I_ADD, &[ty_u64, 53, 50, c_u64_off]);
+        emit_inst(&mut w, OP_FUNCTION_PARAMETER, &[ty_u64, 60]);
+        emit_inst(&mut w, OP_LABEL, &[61]);
+        emit_inst(&mut w, OP_I_NOT_EQUAL, &[ty_bool, 62, 60, c_u64_0]);
+        emit_inst(
+            &mut w,
+            OP_SELECT,
+            &[ty_u64, 63, c_true, c_leaf[0], c_leaf[1]],
+        );
+        emit_inst(&mut w, OP_SELECT, &[ty_u64, 64, c_false, c_leaf[2], 63]);
+        emit_inst(&mut w, OP_SELECT, &[ty_u64, 65, 62, 64, c_leaf[3]]);
+        emit_inst(&mut w, OP_I_ADD, &[ty_u64, 66, 60, 65]);
         emit_inst(
             &mut w,
             OP_FUNCTION_CALL,
-            &[ty_u32, 54, atomic_fn, 53, c_u32_1, 52],
+            &[ty_u32, 67, atomic_fn, 66, c_u32_1, 62],
         );
         emit_inst(&mut w, OP_RETURN, &[]);
         emit_inst(&mut w, OP_FUNCTION_END, &[]);
 
-        // main() -> load (telem_lo, telem_hi), assemble BDA, call helper(bda)
+        // main
         emit_inst(&mut w, OP_FUNCTION, &[ty_void, main_fn, 0, ty_fn_void]);
-        emit_inst(&mut w, OP_LABEL, &[60]);
+        emit_inst(&mut w, OP_LABEL, &[70]);
         emit_inst(
             &mut w,
             OP_ACCESS_CHAIN,
-            &[ty_ptr_pc_u32, 61, pc_var, c_u32_1],
+            &[ty_ptr_pc_u32, 71, pc_var, c_u32_1],
         );
-        emit_inst(&mut w, OP_LOAD, &[ty_u32, 62, 61]);
+        emit_inst(&mut w, OP_LOAD, &[ty_u32, 72, 71]);
         emit_inst(
             &mut w,
             OP_ACCESS_CHAIN,
-            &[ty_ptr_pc_u32, 63, pc_var, c_u32_2],
+            &[ty_ptr_pc_u32, 73, pc_var, c_u32_2],
         );
-        emit_inst(&mut w, OP_LOAD, &[ty_u32, 64, 63]);
-        emit_inst(&mut w, OP_U_CONVERT, &[ty_u64, 65, 62]);
-        emit_inst(&mut w, OP_U_CONVERT, &[ty_u64, 66, 64]);
-        emit_inst(&mut w, OP_SHIFT_LEFT_LOGICAL, &[ty_u64, 67, 66, c_u64_32]);
-        emit_inst(&mut w, OP_BITWISE_OR, &[ty_u64, 68, 65, 67]);
-        emit_inst(&mut w, OP_FUNCTION_CALL, &[ty_void, 69, helper_fn, 68]);
+        emit_inst(&mut w, OP_LOAD, &[ty_u32, 74, 73]);
+        emit_inst(&mut w, OP_U_CONVERT, &[ty_u64, 75, 72]);
+        emit_inst(&mut w, OP_U_CONVERT, &[ty_u64, 76, 74]);
+        emit_inst(&mut w, OP_SHIFT_LEFT_LOGICAL, &[ty_u64, 77, 76, c_u64_32]);
+        emit_inst(&mut w, OP_BITWISE_OR, &[ty_u64, 78, 75, 77]);
+        emit_inst(&mut w, OP_FUNCTION_CALL, &[ty_void, 79, helper_fn, 78]);
         emit_inst(&mut w, OP_RETURN, &[]);
         emit_inst(&mut w, OP_FUNCTION_END, &[]);
-
         w
     };
 
-    for valid_off in [0u64, 4, 8, 12, 16, 20, 24, 28] {
-        let spv = build_telem_module(valid_off);
-        validate_spirv_if_available(&format!("bvh_telem_off_{valid_off}"), &spv);
-        let meta = parse_compute_spirv_meta_with_roots(&spv, Some(&params));
-        assert_eq!(
-            meta.bvh_telemetry_root_param,
-            Some(1),
-            "valid slot offset {valid_off} must pass va_table_guard: {meta:?}"
-        );
-        assert!(!meta.uses_unrooted_bda, "offset {valid_off}: {meta:?}");
-        assert!(
-            !meta.uses_unguarded_psb_bitcast,
-            "offset {valid_off}: {meta:?}"
-        );
-    }
+    let valid_chained = build_chained_select_module([36, 40, 44, 48]);
+    validate_spirv_if_available("bvh_telem_chained_select_valid", &valid_chained);
+    let m_ok = parse_compute_spirv_meta_with_roots(&valid_chained, Some(&params));
+    assert_eq!(m_ok.bvh_telemetry_root_param, Some(1), "{m_ok:?}");
+    assert!(!m_ok.uses_unrooted_bda);
 
-    for invalid_off in [2u64, 26, 32, 36] {
-        let spv = build_telem_module(invalid_off);
-        validate_spirv_if_available(&format!("bvh_telem_invalid_off_{invalid_off}"), &spv);
-        let meta = parse_compute_spirv_meta_with_roots(&spv, Some(&params));
-        assert_eq!(
-            meta.bvh_telemetry_root_param, None,
-            "out-of-bounds or misaligned telemetry offset {invalid_off} must fail closed: {meta:?}"
-        );
-    }
+    let invalid_chained = build_chained_select_module([36, 40, 44, 64]);
+    validate_spirv_if_available("bvh_telem_chained_select_invalid", &invalid_chained);
+    let m_bad = parse_compute_spirv_meta_with_roots(&invalid_chained, Some(&params));
+    assert_eq!(
+        m_bad.bvh_telemetry_root_param, None,
+        "chained OpSelect with leaf 64 in non-F_va helper must fail closed: {m_bad:?}"
+    );
 }

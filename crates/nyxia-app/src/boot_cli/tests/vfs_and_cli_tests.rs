@@ -711,6 +711,7 @@ fn boot_probe_summary_status_mapping_renders_all_terminal_states() {
         rt_timestamps: None,
         bvh_telemetry: None,
         bvh_validation: None,
+        bvh_traversal_validate: None,
         frame_time_stats: None,
     };
 

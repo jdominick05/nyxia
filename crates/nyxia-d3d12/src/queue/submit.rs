@@ -632,6 +632,57 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 }
             }
         }
+        // Opt-in 4-stage BVH traversal progression walker targets (`NYXIA_RT_DIAG_VALIDATE=1`,
+        // `#1067`): strictly zero work and zero fence waits when `diag_validate_enabled` is false.
+        struct PendingBvhTraversalValidateTarget {
+            rt_control: Arc<crate::rt_control::RtControlState>,
+            buffer_addrs: Arc<crate::cmdlist::BufferAddressRegistry>,
+            shadow_arena: Option<Arc<crate::cmdlist::ShadowArenaOwner>>,
+            va_query: Option<crate::exports::VirtualAllocationQueryCallback>,
+            memory_pinner: Option<Arc<dyn crate::exports::GuestMemoryPinner>>,
+            roots: Vec<u64>,
+        }
+        let mut bvh_traversal_validate_targets: Vec<PendingBvhTraversalValidateTarget> = Vec::new();
+        for cl in &validated_lists {
+            if !cl.state.rt_control.diag_validate_enabled() {
+                continue;
+            }
+            let list_roots = cl.state.snapshot_recorded_traversal_roots();
+            if list_roots.is_empty() {
+                continue;
+            }
+            let key = (
+                Arc::as_ptr(&cl.state.rt_control) as usize,
+                Arc::as_ptr(&cl.state.buffer_addrs) as usize,
+            );
+            let target = match bvh_traversal_validate_targets.iter_mut().find(|t| {
+                (
+                    Arc::as_ptr(&t.rt_control) as usize,
+                    Arc::as_ptr(&t.buffer_addrs) as usize,
+                ) == key
+            }) {
+                Some(t) => t,
+                None => {
+                    bvh_traversal_validate_targets.push(PendingBvhTraversalValidateTarget {
+                        rt_control: Arc::clone(&cl.state.rt_control),
+                        buffer_addrs: Arc::clone(&cl.state.buffer_addrs),
+                        shadow_arena: cl.state.shadow_arena().cloned(),
+                        va_query: cl.state.virtual_allocation_query(),
+                        memory_pinner: cl.state.memory_pinner(),
+                        roots: Vec::new(),
+                    });
+                    bvh_traversal_validate_targets.last_mut().expect("just pushed")
+                }
+            };
+            for root_va in list_roots {
+                if target.roots.len() >= crate::rt_control::MAX_TRAVERSAL_ROOTS {
+                    break;
+                }
+                if !target.roots.contains(&root_va) {
+                    target.roots.push(root_va);
+                }
+            }
+        }
         let needs_worker = !pending_bop_writes.is_empty()
             || !pending_uma_copies.is_empty()
             || !pending_query_resolves.is_empty();
@@ -639,6 +690,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             || any_va_uploads
             || any_rt_timestamps
             || any_diag_psb_uma_admitted
+            || !bvh_traversal_validate_targets.is_empty()
             || needs_worker
             || !pending_rbs.is_empty()
             || obj.state.upload_tracker.has_device_timeline()
@@ -831,7 +883,8 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     reaper.reap_completed();
                     obj.state.harvest_rt_timestamps();
                     obj.state.upload_tracker.reap_deferred(&*obj.state.host);
-                    if !bvh_validate_targets.is_empty() {
+                    if !bvh_validate_targets.is_empty() || !bvh_traversal_validate_targets.is_empty()
+                    {
                         match obj.state.host.wait_fence(reaper.fence(), ticket, None) {
                             Ok(()) => {
                                 let device_timeline = obj.state.upload_tracker.device_timeline();
@@ -847,6 +900,18 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                                         &target.subranges,
                                         &target.before_reads,
                                         &after_reads,
+                                    );
+                                }
+                                for target in bvh_traversal_validate_targets {
+                                    let _ = crate::rt_control::validate_and_record_traversal_roots(
+                                        &target.rt_control,
+                                        &*obj.state.host,
+                                        &target.buffer_addrs,
+                                        target.shadow_arena.as_deref(),
+                                        device_timeline.map(|v| &**v),
+                                        target.va_query.as_ref(),
+                                        target.memory_pinner.as_deref(),
+                                        &target.roots,
                                     );
                                 }
                             }

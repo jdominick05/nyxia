@@ -622,6 +622,7 @@ mod device_lost_shadow_diag_tests {
             invalid_nodes: 3,
             tri_bad_or_degenerate: 1,
             translate_invalid_nodes: 2,
+            ..Default::default()
         });
         let ring = ShadowDiagRingSnapshot {
             rt_dispatches: vec![ShadowRtDispatchDiagEntry {

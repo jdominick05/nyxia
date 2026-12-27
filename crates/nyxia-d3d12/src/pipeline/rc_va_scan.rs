@@ -462,6 +462,8 @@ impl<'a> ScanModule<'a> {
         }
 
         let va_end = guest_member_end.saturating_add(VA_TABLE_SHADER_BINDING_DWORDS as usize);
+        let telem_end =
+            va_end.saturating_add(crate::rt_control::BVH_TELEMETRY_BINDING_DWORDS as usize);
         let wp_mask = VA_ENTRY_FLAG_WRITE_PROTECTED as u32;
         let mut saw_va_pc_access = false;
         let mut saw_write_or_wp = false;
@@ -469,8 +471,25 @@ impl<'a> ScanModule<'a> {
         for inst in &f.insts {
             let ops = inst.ops(self.words);
             match inst.opcode {
-                OP_STORE | OP_COPY_MEMORY | OP_COPY_MEMORY_SIZED | OP_FUNCTION_CALL => {
+                OP_STORE | OP_COPY_MEMORY | OP_COPY_MEMORY_SIZED => {
                     return false;
+                }
+                OP_FUNCTION_CALL => {
+                    // Allow `#1067` `F_va` telemetry atomic helper calls `(u64, u32, bool) -> u32`
+                    // with constant addend `1` when `NYXIA_RT_BVH_TELEMETRY=1` is active.
+                    let is_telem_atomic_call = ops.len() == 6
+                        && self.is_u32(ops[0])
+                        && self.const_u32.get(&ops[4]) == Some(&1)
+                        && self.funcs.get(&ops[2]).is_some_and(|callee| {
+                            callee.params.len() == 3
+                                && self.is_u64(callee.params[0].0)
+                                && self.is_u32(callee.params[1].0)
+                                && self.bool_types.contains(&callee.params[2].0)
+                                && self.is_u32(callee.return_type)
+                        });
+                    if !is_telem_atomic_call {
+                        return false;
+                    }
                 }
                 op if is_atomic_op(op) => return false,
                 OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN
@@ -480,10 +499,11 @@ impl<'a> ScanModule<'a> {
                         return false;
                     };
                     let idx = member_idx as usize;
-                    if idx < guest_member_end || idx >= va_end {
+                    if idx >= guest_member_end && idx < va_end {
+                        saw_va_pc_access = true;
+                    } else if idx < va_end || idx >= telem_end {
                         return false;
                     }
-                    saw_va_pc_access = true;
                 }
                 OP_BITWISE_AND
                     if ops.len() == 4

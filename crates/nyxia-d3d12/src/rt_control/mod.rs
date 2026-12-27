@@ -11,15 +11,21 @@ mod tests;
 
 pub use bvh_telemetry::{
     BVH_TELEMETRY_BINDING_DWORDS, BVH_TELEMETRY_BUFFER_BYTES, BVH_TELEMETRY_COUNTER_COUNT,
-    BvhTelemetryBuffer, BvhTelemetrySnapshot, begin_bvh_telemetry_session,
-    snapshot_global_bvh_telemetry,
+    BvhTelemetryBuffer, BvhTelemetrySnapshot, FVA_TELEMETRY_OFFSET_ALL_READ_MISSES,
+    FVA_TELEMETRY_OFFSET_WP_DROPPED_WRITES, FVA_TELEMETRY_OFFSET_WRITE_MISSES_UNMAPPED,
+    GANTRY_BVH_TELEMETRY_BUFFER_BYTES, GANTRY_BVH_TELEMETRY_COUNTER_COUNT,
+    begin_bvh_telemetry_session, snapshot_global_bvh_telemetry,
+};
+pub use bvh_validate::{
+    BvhTraversalValidateSnapshot, BvhValidationSnapshot, GuestBvhReader, MAX_BLAS_NODES,
+    MAX_BLAS_WALKS, MAX_TLAS_NODES, MAX_TRAVERSAL_ROOTS, MAX_VALIDATE_READBACK_BYTES,
+    begin_bvh_validation_session, snapshot_global_bvh_traversal_validation,
+    snapshot_global_bvh_validation, validate_bvh_subrange, validate_bvh_subrange_with_extent,
+    walk_tlas_to_triangles,
 };
 pub(crate) use bvh_validate::{
     BvhValidationCaptureGuard, read_shadow_subranges, validate_and_record_subranges,
-};
-pub use bvh_validate::{
-    BvhValidationSnapshot, begin_bvh_validation_session, snapshot_global_bvh_validation,
-    validate_bvh_subrange, validate_bvh_subrange_with_extent,
+    validate_and_record_traversal_roots,
 };
 pub use config::{
     DIAG_PSB_UMA_MODE_ENV, DIAG_SHADOW_ANCHORS_ENV, DIAG_SHADOW_LOOP3_ENV,

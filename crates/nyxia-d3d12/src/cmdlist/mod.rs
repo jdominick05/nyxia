@@ -1016,6 +1016,16 @@ impl CommandListState {
             .clone()
     }
 
+    /// Snapshot candidate TLAS root guest VAs harvested from active BVH software traversal
+    /// dispatches on this command list since creation or last `Reset`/`ClearState` (`#1067`).
+    pub(crate) fn snapshot_recorded_traversal_roots(&self) -> Vec<u64> {
+        self.recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .recorded_traversal_roots
+            .clone()
+    }
+
     #[cfg(test)]
     pub(crate) fn set_diag_psb_uma_admitted_for_test(&self, admitted: bool) {
         self.recording
@@ -1823,6 +1833,7 @@ fn new_command_list_with_vtbl_and_allocator(
         graphics_pso_mutating_va_translated: false,
         diag_psb_uma_admitted_in_list: false,
         recorded_mutating_shadow_subranges: Vec::new(),
+        recorded_traversal_roots: Vec::new(),
         last_shadow_generation: 0,
         last_graphics_shadow_generation: 0,
         last_ia_shadow_generation: 0,
@@ -2136,6 +2147,7 @@ unsafe fn cmd_reset_inner(
             rec.graphics_pso_mutating_va_translated = false;
             rec.diag_psb_uma_admitted_in_list = false;
             rec.recorded_mutating_shadow_subranges.clear();
+            rec.recorded_traversal_roots.clear();
             rec.last_shadow_generation = 0;
             rec.last_graphics_shadow_generation = 0;
             rec.last_ia_shadow_generation = 0;
@@ -2280,6 +2292,7 @@ unsafe extern "win64" fn cmd_clear_state(this: *mut c_void, pso: *mut c_void) {
         rec.graphics_pso_mutating_va_translated = false;
         rec.diag_psb_uma_admitted_in_list = false;
         rec.recorded_mutating_shadow_subranges.clear();
+        rec.recorded_traversal_roots.clear();
         rec.last_shadow_generation = 0;
         rec.last_graphics_shadow_generation = 0;
         rec.last_ia_shadow_generation = 0;

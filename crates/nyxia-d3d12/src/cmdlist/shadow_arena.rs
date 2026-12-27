@@ -938,6 +938,16 @@ impl ShadowArenaEntry {
             .overlapping_shadow_ranges(start, end)
     }
 
+    /// Partition `[start, end)` (clamped to `[0, total_bytes]`) into contiguous ascending
+    /// `(sub_start, sub_end, owner)` spans according to this slab's [`SlabOwnershipMap`].
+    #[must_use]
+    pub fn partition_range(&self, start: u64, end: u64) -> Vec<(u64, u64, RangeOwner)> {
+        self.ownership
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .partition_range(start, end)
+    }
+
     /// Compatibility helper returning [`Self::overlapping_shadow_ranges`].
     #[must_use]
     pub fn overlapping_written_intervals(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
