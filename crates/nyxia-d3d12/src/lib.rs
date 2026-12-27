@@ -126,7 +126,7 @@ pub use rt_control::{
     parse_diag_psb_uma_mode, parse_rt_bvh_telemetry_enabled, parse_rt_diag_validate_enabled,
     rt_bvh_telemetry_env_enabled, rt_diag_validate_env_enabled, rt_timestamps_env_enabled,
     snapshot_global_bvh_telemetry, snapshot_global_bvh_validation, snapshot_global_rt_timestamps,
-    validate_bvh_subrange,
+    validate_bvh_subrange, validate_bvh_subrange_with_extent,
 };
 pub use session_host::{ResourceCounterSnapshot, SessionHostGpu, SessionHostResourceStats};
 pub use shader::{

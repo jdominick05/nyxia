@@ -2134,6 +2134,34 @@ fn bvh_validation_summary_json_roundtrip_and_legacy_decode() {
         serde_json::from_value(base_val).expect("legacy JSON without bvh_validation must decode");
     assert!(legacy_decoded.bvh_validation.is_none());
 
+    // Legacy summary with the pre-#1043 `bvh_validation` schema (missing the 7 taxonomy fields)
+    // still deserializes cleanly with all additive fields defaulting to 0.
+    let mut legacy_bvh_val: serde_json::Value = serde_json::from_str(&base_json).unwrap();
+    legacy_bvh_val["bvh_validation"] = serde_json::json!({
+        "subranges_checked": 2,
+        "subranges_unchecked": 1,
+        "mutated_bytes": 128,
+        "populated_granules": 3,
+        "nonzero_after_bytes": 96,
+        "box16_child_ptrs": 2,
+        "box32_child_ptrs": 1,
+        "tri_child_ptrs": 5,
+        "valid_child_ptrs": 7,
+        "invalid_child_ptrs": 1
+    });
+    let legacy_bvh: BootProbeSummary = serde_json::from_value(legacy_bvh_val)
+        .expect("legacy bvh_validation JSON without taxonomy fields must decode");
+    let legacy_bvh_summary = legacy_bvh.bvh_validation.expect("bvh_validation present");
+    assert_eq!(legacy_bvh_summary.valid_child_ptrs, 7);
+    assert_eq!(legacy_bvh_summary.invalid_child_ptrs, 1);
+    assert_eq!(legacy_bvh_summary.valid_box16_child_ptrs, 0);
+    assert_eq!(legacy_bvh_summary.valid_box32_child_ptrs, 0);
+    assert_eq!(legacy_bvh_summary.valid_tri_child_ptrs, 0);
+    assert_eq!(legacy_bvh_summary.invalid_unsupported_tag, 0);
+    assert_eq!(legacy_bvh_summary.invalid_outside_sampled_window, 0);
+    assert_eq!(legacy_bvh_summary.invalid_arithmetic_overflow, 0);
+    assert_eq!(legacy_bvh_summary.invalid_outside_allocation, 0);
+
     // Populated summary round-trips losslessly with schema_version preserved.
     let mut populated = base;
     populated.bvh_validation = Some(BvhValidationSummary::from_snapshot(
@@ -2143,11 +2171,18 @@ fn bvh_validation_summary_json_roundtrip_and_legacy_decode() {
             mutated_bytes: 256,
             populated_granules: 4,
             nonzero_after_bytes: 180,
-            box16_child_ptrs: 2,
-            box32_child_ptrs: 1,
-            tri_child_ptrs: 6,
+            box16_child_ptrs: 4,
+            box32_child_ptrs: 3,
+            tri_child_ptrs: 8,
             valid_child_ptrs: 8,
-            invalid_child_ptrs: 1,
+            valid_box16_child_ptrs: 2,
+            valid_box32_child_ptrs: 1,
+            valid_tri_child_ptrs: 5,
+            invalid_child_ptrs: 10,
+            invalid_unsupported_tag: 3,
+            invalid_outside_sampled_window: 4,
+            invalid_arithmetic_overflow: 1,
+            invalid_outside_allocation: 2,
         },
     ));
     let pop_json = render_boot_summary_json(&populated).expect("serialize populated");
@@ -2158,11 +2193,43 @@ fn bvh_validation_summary_json_roundtrip_and_legacy_decode() {
     assert_eq!(pop_val["bvh_validation"]["mutated_bytes"], 256);
     assert_eq!(pop_val["bvh_validation"]["populated_granules"], 4);
     assert_eq!(pop_val["bvh_validation"]["nonzero_after_bytes"], 180);
-    assert_eq!(pop_val["bvh_validation"]["box16_child_ptrs"], 2);
-    assert_eq!(pop_val["bvh_validation"]["box32_child_ptrs"], 1);
-    assert_eq!(pop_val["bvh_validation"]["tri_child_ptrs"], 6);
+    assert_eq!(pop_val["bvh_validation"]["box16_child_ptrs"], 4);
+    assert_eq!(pop_val["bvh_validation"]["box32_child_ptrs"], 3);
+    assert_eq!(pop_val["bvh_validation"]["tri_child_ptrs"], 8);
     assert_eq!(pop_val["bvh_validation"]["valid_child_ptrs"], 8);
-    assert_eq!(pop_val["bvh_validation"]["invalid_child_ptrs"], 1);
+    assert_eq!(pop_val["bvh_validation"]["valid_box16_child_ptrs"], 2);
+    assert_eq!(pop_val["bvh_validation"]["valid_box32_child_ptrs"], 1);
+    assert_eq!(pop_val["bvh_validation"]["valid_tri_child_ptrs"], 5);
+    assert_eq!(pop_val["bvh_validation"]["invalid_child_ptrs"], 10);
+    assert_eq!(pop_val["bvh_validation"]["invalid_unsupported_tag"], 3);
+    assert_eq!(
+        pop_val["bvh_validation"]["invalid_outside_sampled_window"],
+        4
+    );
+    assert_eq!(pop_val["bvh_validation"]["invalid_arithmetic_overflow"], 1);
+    assert_eq!(pop_val["bvh_validation"]["invalid_outside_allocation"], 2);
+    assert_eq!(
+        sorted_object_keys(&pop_val["bvh_validation"]),
+        vec![
+            "box16_child_ptrs",
+            "box32_child_ptrs",
+            "invalid_arithmetic_overflow",
+            "invalid_child_ptrs",
+            "invalid_outside_allocation",
+            "invalid_outside_sampled_window",
+            "invalid_unsupported_tag",
+            "mutated_bytes",
+            "nonzero_after_bytes",
+            "populated_granules",
+            "subranges_checked",
+            "subranges_unchecked",
+            "tri_child_ptrs",
+            "valid_box16_child_ptrs",
+            "valid_box32_child_ptrs",
+            "valid_child_ptrs",
+            "valid_tri_child_ptrs",
+        ]
+    );
 
     let roundtrip: BootProbeSummary =
         serde_json::from_str(&pop_json).expect("round-trip bvh_validation");
