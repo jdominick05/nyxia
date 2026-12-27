@@ -5898,8 +5898,28 @@ fn shadow_arena_loop1_bounded_vs_unclamped_and_loop2_rc_va_written_intervals() {
 
 #[test]
 fn shadow_arena_indirect_va_task_buffer_discovery_and_safety() {
-    use crate::exports::{GuestVirtualAllocation, VirtualAllocationQueryCallback};
+    use crate::exports::{
+        GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation, VirtualAllocationQueryCallback,
+    };
     use crate::pipeline::IndirectVaRootDesc;
+
+    struct DenyAllPinner;
+    impl GuestMemoryPinner for DenyAllPinner {
+        fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            None
+        }
+    }
+    struct DummyPin;
+    impl GuestMemoryPin for DummyPin {}
+    struct CountingAllowPinner {
+        pins: std::sync::atomic::AtomicUsize,
+    }
+    impl GuestMemoryPinner for CountingAllowPinner {
+        fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            self.pins.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(Box::new(DummyPin))
+        }
+    }
 
     let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
         .lock()
@@ -6084,8 +6104,10 @@ fn shadow_arena_indirect_va_task_buffer_discovery_and_safety() {
                 gx: 1,
                 gy: 1,
                 gz: 1,
-                workgroup_size_x: 2,
+                workgroup_size: [2, 1, 1],
+                is_indirect_dispatch: false,
                 va_query: Some(&va_query),
+                memory_pinner: None,
             }),
             &rec.compute_root,
             Some(shadow_arena.as_ref()),
@@ -6122,15 +6144,47 @@ fn shadow_arena_indirect_va_task_buffer_discovery_and_safety() {
                     gx: 1,
                     gy: 1,
                     gz: 1,
-                    workgroup_size_x: 2,
+                    workgroup_size: [2, 1, 1],
+                    is_indirect_dispatch: false,
                     va_query: None,
+                    memory_pinner: None,
                 }),
                 &rec.compute_root,
                 Some(shadow_arena.as_ref()),
             ),
             DiagComputePsbDecision::Admit { .. }
         ));
-        // With `va_query`, discovers `dst_a_slab` and `dst_b_slab` (through sparse alias!).
+        // When a `GuestMemoryPinner` denies pinning, zero guest reads occur.
+        let deny_pinner = DenyAllPinner;
+        assert!(matches!(
+            diag_compute_psb_shadow_decision(
+                true,
+                false,
+                false,
+                0,
+                false,
+                true,
+                &[],
+                Some(IndirectVaDispatchCtx {
+                    descs: &indirect_descs,
+                    gx: 1,
+                    gy: 1,
+                    gz: 1,
+                    workgroup_size: [2, 1, 1],
+                    is_indirect_dispatch: false,
+                    va_query: Some(&va_query),
+                    memory_pinner: Some(&deny_pinner),
+                }),
+                &rec.compute_root,
+                Some(shadow_arena.as_ref()),
+            ),
+            DiagComputePsbDecision::Admit { .. }
+        ));
+        // With `va_query` + allowing `GuestMemoryPinner`, discovers `dst_a_slab` and `dst_b_slab`
+        // (through sparse alias!).
+        let allow_pinner = CountingAllowPinner {
+            pins: std::sync::atomic::AtomicUsize::new(0),
+        };
         match diag_compute_psb_shadow_decision(
             true,
             false,
@@ -6144,8 +6198,10 @@ fn shadow_arena_indirect_va_task_buffer_discovery_and_safety() {
                 gx: 1,
                 gy: 1,
                 gz: 1,
-                workgroup_size_x: 2,
+                workgroup_size: [2, 1, 1],
+                is_indirect_dispatch: false,
                 va_query: Some(&va_query),
+                memory_pinner: Some(&allow_pinner),
             }),
             &rec.compute_root,
             Some(shadow_arena.as_ref()),
@@ -6154,6 +6210,65 @@ fn shadow_arena_indirect_va_task_buffer_discovery_and_safety() {
                 assert_eq!(ids, vec![dst_a_slab, dst_b_slab]);
             }
             _ => panic!("expected NeedsShadows for indirect-VA task destination slabs"),
+        }
+        assert_eq!(
+            allow_pinner.pins.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        // 2D workgroup `[2, 2, 1]` -> 4 threads -> discovers task 2 (`beyond_max_slab`) too!
+        match diag_compute_psb_shadow_decision(
+            true,
+            false,
+            false,
+            0,
+            false,
+            true,
+            &[],
+            Some(IndirectVaDispatchCtx {
+                descs: &indirect_descs,
+                gx: 1,
+                gy: 1,
+                gz: 1,
+                workgroup_size: [2, 2, 1],
+                is_indirect_dispatch: false,
+                va_query: Some(&va_query),
+                memory_pinner: Some(&allow_pinner),
+            }),
+            &rec.compute_root,
+            Some(shadow_arena.as_ref()),
+        ) {
+            DiagComputePsbDecision::NeedsShadows(ids) => {
+                assert_eq!(ids, vec![dst_a_slab, dst_b_slab, beyond_max_slab]);
+            }
+            _ => panic!("expected NeedsShadows including 2D workgroup task 2"),
+        }
+        // Single-arg `ExecuteIndirect(Dispatch)` passes `(max_command_count, 0, 0)` with
+        // `is_indirect_dispatch = true` and MUST discover all task destinations up to bound_size!
+        match diag_compute_psb_shadow_decision(
+            true,
+            false,
+            false,
+            0,
+            false,
+            true,
+            &[],
+            Some(IndirectVaDispatchCtx {
+                descs: &indirect_descs,
+                gx: 1,
+                gy: 0,
+                gz: 0,
+                workgroup_size: [2, 1, 1],
+                is_indirect_dispatch: true,
+                va_query: Some(&va_query),
+                memory_pinner: Some(&allow_pinner),
+            }),
+            &rec.compute_root,
+            Some(shadow_arena.as_ref()),
+        ) {
+            DiagComputePsbDecision::NeedsShadows(ids) => {
+                assert_eq!(ids, vec![dst_a_slab, dst_b_slab, beyond_max_slab]);
+            }
+            _ => panic!("expected NeedsShadows on single-arg ExecuteIndirect(Dispatch)"),
         }
     }
 

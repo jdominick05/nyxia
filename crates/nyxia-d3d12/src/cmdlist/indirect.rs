@@ -617,14 +617,21 @@ fn execute_single_arg_dispatch(
         return;
     }
     let diag_mode = obj.state.rt_control.diag_psb_uma_mode();
-    let Some(admitted) =
-        super::recording::admit_compute_psb_two_phase(obj, rec, diag_mode, max_command_count, 0, 0)
-    else {
+    let Some(admitted) = super::recording::admit_compute_psb_two_phase(
+        obj,
+        rec,
+        diag_mode,
+        max_command_count,
+        0,
+        0,
+        true,
+    ) else {
         return;
     };
     let mut rec = admitted.rec;
     let zero_unbound_params = admitted.zero_unbound_params;
     let use_shadow_safe_va_table = admitted.use_shadow_safe_va_table;
+    let mut pending_written = Some(admitted.pending_written);
     if rec.compute_pso_uses_va_translated_bda
         && let crate::rt_control::RtGateDecision::Skip {
             kind,
@@ -732,6 +739,9 @@ fn execute_single_arg_dispatch(
         }
         match res {
             Ok(()) => {
+                if let Some(pw) = pending_written.take() {
+                    pw.commit(obj.state.shadow_arena().map(Arc::as_ref));
+                }
                 rec.push_replay_op(ReplayOp::DispatchIndirect(final_addr));
                 rec.increment_active_segment_dispatch_count();
                 record_compute_indirect_capture(
@@ -790,6 +800,9 @@ fn execute_single_arg_dispatch(
 
     match res {
         Ok(()) => {
+            if let Some(pw) = pending_written.take() {
+                pw.commit(obj.state.shadow_arena().map(Arc::as_ref));
+            }
             if let Some(slot) = ts_slot {
                 rec.end_rt_dispatch_timestamp(
                     slot,
@@ -891,6 +904,9 @@ fn execute_single_arg_dispatch(
                 }
                 match entry_res {
                     Ok(()) => {
+                        if let Some(pw) = pending_written.take() {
+                            pw.commit(obj.state.shadow_arena().map(Arc::as_ref));
+                        }
                         let actual_addr = if i == 0 { base_addr } else { entry_addr };
                         rec.push_replay_op(ReplayOp::DispatchIndirect(actual_addr));
                         rec.increment_active_segment_dispatch_count();
