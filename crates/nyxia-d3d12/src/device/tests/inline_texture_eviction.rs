@@ -22,6 +22,8 @@ struct DestroyTrackingHost {
     destroyed_textures: Mutex<Vec<TextureId>>,
     destroyed_views: Mutex<Vec<TextureViewId>>,
     write_calls: Mutex<Vec<(DescriptorHeapId, u32, usize)>>,
+    write_descs: Mutex<Vec<(DescriptorHeapId, u32, Vec<Descriptor>)>>,
+    copy_calls: Mutex<Vec<Vec<DescriptorCopy>>>,
     write_hook: Mutex<Option<WriteDescriptorsHook>>,
 }
 
@@ -32,6 +34,8 @@ impl DestroyTrackingHost {
             destroyed_textures: Mutex::new(Vec::new()),
             destroyed_views: Mutex::new(Vec::new()),
             write_calls: Mutex::new(Vec::new()),
+            write_descs: Mutex::new(Vec::new()),
+            copy_calls: Mutex::new(Vec::new()),
             write_hook: Mutex::new(None),
         }
     }
@@ -55,7 +59,23 @@ impl DestroyTrackingHost {
     }
 
     fn take_write_calls(&self) -> Vec<(DescriptorHeapId, u32, usize)> {
+        self.write_descs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         std::mem::take(&mut *self.write_calls.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    fn take_write_descs(&self) -> Vec<(DescriptorHeapId, u32, Vec<Descriptor>)> {
+        self.write_calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        std::mem::take(&mut *self.write_descs.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    fn take_copy_calls(&self) -> Vec<Vec<DescriptorCopy>> {
+        std::mem::take(&mut *self.copy_calls.lock().unwrap_or_else(|p| p.into_inner()))
     }
 }
 
@@ -116,6 +136,10 @@ impl HostGpu for DestroyTrackingHost {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .push((heap, first, descriptors.len()));
+        self.write_descs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((heap, first, descriptors.to_vec()));
         let res = self.inner.write_descriptors(heap, first, descriptors);
         let hook = self
             .write_hook
@@ -129,6 +153,10 @@ impl HostGpu for DestroyTrackingHost {
     }
 
     fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+        self.copy_calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(copies.to_vec());
         self.inner.copy_descriptors(copies)
     }
 
@@ -974,4 +1002,234 @@ fn texture_addr_miss_breakdown_counts_all_categories() {
 
     host.destroy_texture(tex_no_uav);
     host.destroy_texture(bc_tex);
+}
+
+#[test]
+fn eviction_blocks_post_eviction_sync_copy_and_late_write_then_reap_clears_retired() {
+    use super::super::descriptors::{
+        DescriptorCopyChunk, copy_host_descriptor_chunks, write_shader_descriptor,
+    };
+    use crate::types::D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+
+    let raw = Arc::new(DestroyTrackingHost::new());
+    let host: Arc<dyn HostGpu> = Arc::clone(&raw) as Arc<dyn HostGpu>;
+    let dev = create_device_with_callbacks_and_origin(
+        Arc::clone(&host),
+        None,
+        None,
+        None,
+        None,
+        None,
+        DeviceOrigin::Xbox,
+    );
+    dev.state.set_inline_texture_limits(0, 1);
+
+    let make_tracked_heap = |count: u32| {
+        let entry = new_test_heap_entry(&host, count);
+        *entry.last_synced.lock().unwrap_or_else(|p| p.into_inner()) = vec![0u64; count as usize];
+        let _ = dev
+            .state
+            .descriptors
+            .insert(Arc::clone(&entry))
+            .expect("insert heap");
+        entry
+    };
+
+    let sync_heap = make_tracked_heap(4);
+    let copy_src_tok = make_tracked_heap(4);
+    let copy_src_direct = new_test_heap_entry(&host, 4);
+    let _ = dev
+        .state
+        .descriptors
+        .insert(Arc::clone(&copy_src_direct))
+        .expect("insert direct src");
+    let copy_dst = make_tracked_heap(4);
+    let late_dst = make_tracked_heap(4);
+    let reap_heap = make_tracked_heap(4);
+
+    let null_desc = Descriptor::Buffer(BufferView::raw(0, 0));
+    let null_slot = CpuDescriptorSlot::Shader(null_desc);
+
+    let desc = make_linear_rgba8_2d_desc(16, 16);
+    let (e1, _, _) = resolve_or_create_xbox_texture(
+        &dev.state,
+        &desc,
+        0x91_0000,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        false,
+    )
+    .expect("e1");
+    let v1 = make_view_for_tex(&*host, e1.texture_id);
+    let v1_desc = Descriptor::Texture(v1);
+    dev.state
+        .xbox_inline_textures
+        .register_view(e1.texture_id, v1);
+
+    assert!(write_shader_descriptor(&dev.state, &sync_heap, 0, v1_desc));
+    assert!(write_shader_descriptor(
+        &dev.state,
+        &copy_src_tok,
+        0,
+        v1_desc
+    ));
+    assert!(copy_src_direct.set_slot_tracked(0, CpuDescriptorSlot::Shader(v1_desc)));
+    assert!(write_shader_descriptor(&dev.state, &reap_heap, 0, v1_desc));
+
+    let v1_token = dev
+        .state
+        .descriptors
+        .intern_xbox_token(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, v1_desc, None)
+        .expect("intern v1");
+    let (v1_tok_id, v1_tok_gen, _) = crate::heap::decode_xbox_desc_token(v1_token).expect("decode");
+
+    let _ = raw.take_write_calls();
+    let _ = raw.take_copy_calls();
+
+    // Pin epoch and evict e1 via e2.
+    let epoch = dev.state.device_timeline.pin_recording_epoch();
+    let (_e2, _, _) = resolve_or_create_xbox_texture(
+        &dev.state,
+        &desc,
+        0x92_0000,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        false,
+    )
+    .expect("e2");
+
+    // Eviction must remain strictly CPU-only (zero host.write_descriptors calls on live heaps).
+    assert!(
+        raw.take_write_calls().is_empty(),
+        "eviction must not mutate live GPU heaps before timeline completion"
+    );
+    assert!(dev.state.descriptors.is_texture_view_retired(v1));
+    assert!(!dev.state.descriptors.is_token_live(
+        v1_tok_id,
+        v1_tok_gen,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+    ));
+    assert!(
+        dev.state
+            .descriptors
+            .intern_xbox_token(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, v1_desc, None)
+            .is_none(),
+        "retired view must never be re-interned"
+    );
+    // `reap_heap` mirror stays intact until reap-time scrub.
+    assert_eq!(
+        reap_heap.slots.read().unwrap_or_else(|p| p.into_inner())[0],
+        CpuDescriptorSlot::Shader(v1_desc)
+    );
+
+    // 1. Post-eviction `sync_heap_range` must NOT skip via `w1 == prev`: resolves dead token to null.
+    dev.state
+        .descriptors
+        .sync_heap_range(&*host, &sync_heap, 0, 1, "post_evict_test");
+    let sync_writes = raw.take_write_descs();
+    assert_eq!(
+        sync_writes,
+        vec![(sync_heap.host_heap_id().unwrap(), 0, vec![null_desc])],
+        "sync_heap_range must rewrite retired slot to null_desc"
+    );
+    assert_eq!(
+        sync_heap.slots.read().unwrap_or_else(|p| p.into_inner())[0],
+        null_slot
+    );
+    assert_eq!(
+        sync_heap
+            .last_synced
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())[0],
+        0
+    );
+
+    // 2. Post-eviction `CopyDescriptors` on direct mirror (Windows path) must write null_desc and
+    //    NOT invoke `host.copy_descriptors` with the retired view.
+    let direct_chunk = vec![DescriptorCopyChunk {
+        dst_entry: Arc::clone(&copy_dst),
+        dst_slot: 0,
+        src_entry: Arc::clone(&copy_src_direct),
+        src_slot: 0,
+        count: 1,
+    }];
+    assert!(copy_host_descriptor_chunks(
+        &*host,
+        &dev.state.descriptors,
+        DeviceOrigin::Windows,
+        &direct_chunk,
+        1
+    ));
+    assert!(
+        raw.take_copy_calls().is_empty(),
+        "CopyDescriptors must not call host.copy_descriptors for retired source slots"
+    );
+    assert_eq!(
+        raw.take_write_descs(),
+        vec![(copy_dst.host_heap_id().unwrap(), 0, vec![null_desc])]
+    );
+    assert_eq!(
+        copy_dst.slots.read().unwrap_or_else(|p| p.into_inner())[0],
+        null_slot
+    );
+
+    // 3. Post-eviction `CopyDescriptors` on Xbox token-backed heap must yield null_desc and never
+    //    re-intern a live Xbox token for v1.
+    let tok_chunk = vec![DescriptorCopyChunk {
+        dst_entry: Arc::clone(&copy_dst),
+        dst_slot: 1,
+        src_entry: Arc::clone(&copy_src_tok),
+        src_slot: 0,
+        count: 1,
+    }];
+    assert!(copy_host_descriptor_chunks(
+        &*host,
+        &dev.state.descriptors,
+        DeviceOrigin::Xbox,
+        &tok_chunk,
+        1
+    ));
+    assert_eq!(
+        copy_dst.slots.read().unwrap_or_else(|p| p.into_inner())[1],
+        null_slot
+    );
+    assert_eq!(
+        copy_src_tok.slots.read().unwrap_or_else(|p| p.into_inner())[0],
+        null_slot
+    );
+    assert!(
+        dev.state
+            .descriptors
+            .intern_xbox_token(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, v1_desc, None)
+            .is_none()
+    );
+
+    // 4. Late `write_shader_descriptor` with retired v1 must publish null_desc and skip interning.
+    let _ = raw.take_write_descs();
+    assert!(write_shader_descriptor(&dev.state, &late_dst, 0, v1_desc));
+    assert_eq!(
+        raw.take_write_descs(),
+        vec![(late_dst.host_heap_id().unwrap(), 0, vec![null_desc])]
+    );
+    assert_eq!(
+        late_dst.slots.read().unwrap_or_else(|p| p.into_inner())[0],
+        null_slot
+    );
+    assert_eq!(
+        late_dst
+            .last_synced
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())[0],
+        0
+    );
+
+    // 5. Reap scrubs untouched `reap_heap`, destroys v1 and e1, and clears retired_texture_views.
+    dev.state.device_timeline.release_recording_epoch(epoch);
+    assert_eq!(dev.state.reap_retired_inline_textures(), 1);
+    assert_eq!(
+        reap_heap.slots.read().unwrap_or_else(|p| p.into_inner())[0],
+        null_slot
+    );
+    assert!(raw.destroyed_views().contains(&v1));
+    assert!(raw.destroyed_textures().contains(&e1.texture_id));
+    assert!(!dev.state.descriptors.is_texture_view_retired(v1));
+    assert_eq!(dev.state.descriptors.retired_texture_view_count(), 0);
 }

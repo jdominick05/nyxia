@@ -24,10 +24,12 @@ pub(crate) use encoding::{
 pub use memory_heap::{
     ID3D12Heap, ID3D12HeapVtbl, MemoryHeapState, is_active_memory_heap, new_memory_heap,
 };
-pub(crate) use registry::RegistryInsertError;
 #[cfg(test)]
 pub(crate) use registry::new_test_heap_entry;
 pub use registry::{DeferredTextureViewReaper, DescriptorRegistry, ResolvedCpuDescriptor};
+pub(crate) use registry::{
+    RegistryInsertError, descriptor_texture_view_id, null_descriptor_for_heap,
+};
 #[allow(unused_imports)]
 pub(crate) use storage::CpuDescriptorSlotStorage;
 pub use storage::{BufferViewMeta, CpuDescriptorSlot, HeapEntry, UavTextureSubresource};
