@@ -792,9 +792,16 @@ impl DeferredBufferReaper {
             Action::QuiesceAndDestroy(entries) => {
                 let ok = if let Some(ref timeline) = self.timeline {
                     entries.iter().all(|e| {
-                        timeline
-                            .wait_tickets_bounded(&e.tickets, DEFAULT_TIMELINE_RECLAIM_TIMEOUT)
-                            .is_ok()
+                        !timeline.is_epoch_active_pinned(e.retire_epoch)
+                            && timeline
+                                .wait_tickets_bounded(&e.tickets, DEFAULT_TIMELINE_RECLAIM_TIMEOUT)
+                                .is_ok()
+                            && timeline
+                                .wait_epoch_submitted_bounded(
+                                    e.retire_epoch,
+                                    DEFAULT_TIMELINE_RECLAIM_TIMEOUT,
+                                )
+                                .is_ok()
                     })
                 } else {
                     host.wait_idle().is_ok()

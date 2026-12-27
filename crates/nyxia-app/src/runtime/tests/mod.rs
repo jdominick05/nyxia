@@ -3560,6 +3560,16 @@ fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mapping
             expected_pre_remap_uma,
         ]
     );
+    // Finish and release `cl_ptr` before calling `UpdatePageMappingsX`: `cl_ptr` recorded an
+    // `IASetVertexBuffers` binding referencing `pre_remap_uma_buf`, pinning an active
+    // `DeviceTimeline` recording epoch (`#1046`). Releasing the command list ends that recording
+    // epoch so `evict_overlapping_slabs` can destroy both host imports and drop their pins
+    // synchronously without risking a UAF on an open command list.
+    unsafe {
+        let xvt = &**(cl_ptr as *const *const ID3D12XboxGraphicsCommandListVtbl);
+        assert_eq!((xvt.close)(cl_ptr), S_OK);
+        assert_eq!((xvt.unknown.release)(cl_ptr), 0);
+    }
 
     // 3. `UpdatePageMappingsX` unmapping `gpu_va` (pages 0..2) WHILE `pre_remap_placed_ptr` IS
     //    STILL LIVE MUST evict BOTH the live placed `buffer-imported` backing and the overlapping
@@ -3696,6 +3706,20 @@ fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mapping
     let ResourceHandle::Buffer(placed_buf_id) = phys_res.state.inner.handle else {
         panic!("expected buffer");
     };
+    assert_eq!(
+        unsafe {
+            ((*(*dev_ptr.cast::<ID3D12Device>()).vtbl).create_command_list)(
+                dev_ptr,
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr,
+            )
+        },
+        S_OK
+    );
     unsafe {
         let xvt = &**(cl_ptr as *const *const ID3D12XboxGraphicsCommandListVtbl);
         (xvt.ia_set_vertex_buffers)(cl_ptr, 0, 1, &vb_view);
