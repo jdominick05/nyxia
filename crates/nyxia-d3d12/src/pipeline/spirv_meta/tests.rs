@@ -993,3 +993,686 @@ fn mutating_va_translated_tracked_separately_from_unknown_root() {
         assert!(!ro_meta.mutating_unknown_root);
     }
 }
+
+#[derive(Clone, Copy)]
+enum RootConstPsbMode {
+    GuardedUavPlusConst { use_copy_object: bool },
+    UnguardedUavPlusConst,
+    StandaloneConstPtr,
+    SelectUavOrConst,
+    PhiUavOrConst,
+    BitwiseOrUavWithConst,
+    BitwiseAndUavWithConst,
+    UavPlusTableLane0,
+    UavPlusResourceHeapLane0,
+    UavPlusSamplerHeapLane0,
+    UavPlusDescLane2,
+    UavPlusDescLane3,
+    UavPlusPrivateVaHeaderDword,
+}
+
+fn build_root_const_psb_module(
+    mode: RootConstPsbMode,
+    include_private_va_tail: bool,
+) -> (Vec<u32>, Vec<RootParamMeta>) {
+    const OP_TYPE_BOOL: u32 = 20;
+    const OP_COMPOSITE_CONSTRUCT: u32 = 80;
+    const OP_COPY_OBJECT: u32 = 83;
+    const OP_BITCAST: u32 = 124;
+    const OP_I_SUB: u32 = 130;
+    const OP_I_ADD_CARRY: u32 = 149;
+    const OP_LOGICAL_AND: u32 = 167;
+    const OP_SELECT: u32 = 169;
+    const OP_I_NOT_EQUAL: u32 = 171;
+    const OP_U_LESS_THAN_EQUAL: u32 = 178;
+    const OP_PHI: u32 = 245;
+    const OP_SELECTION_MERGE: u32 = 247;
+    const OP_BRANCH: u32 = 249;
+    const OP_BRANCH_CONDITIONAL: u32 = 250;
+
+    // Guest RootBlock layout:
+    //   member 0: Table (uvec2 @ 0)               -> param 0
+    //   member 1: Constants { dword_count: 2 }    -> param 1 (c0: u32 @ 8, c1: u32 @ 12)
+    //   member 2: Constants (c1)
+    //   member 3: Uav (uvec4 @ 16)                -> param 2
+    //   member 4: ResourceHeap (uvec4 @ 32)       -> param 3
+    //   member 5: SamplerHeap (uvec4 @ 48)        -> param 4
+    // Optional private tail (when `include_private_va_tail`):
+    //   members 6..14: 8 u32 VA-table header dwords @ 64..96
+    let params = vec![
+        RootParamMeta::Table {
+            shader_register: 0,
+            register_space: 0,
+            ranges: vec![TableRange::new(DescriptorKind::ShaderResourceView, 1)],
+        },
+        RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 2,
+        },
+        RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        },
+        RootParamMeta::ResourceHeap,
+        RootParamMeta::SamplerHeap,
+    ];
+
+    let mut w = vec![SPIRV_MAGIC, 0x0001_0500, 0, 300, 0];
+    let ty_void = 10u32;
+    let ty_bool = 13u32;
+    let ty_carry = 14u32;
+    let ty_u32 = 2u32;
+    let ty_v2u32 = 4u32;
+    let ty_v4u32 = 5u32;
+    let ty_root = 6u32;
+    let ty_ptr_pc_root = 7u32;
+    let ty_ptr_pc_v2 = 8u32;
+    let ty_ptr_pc_v4 = 9u32;
+    let ty_ptr_pc_u32 = 15u32;
+    let ty_ptr_psb_u32 = 11u32;
+    let ty_fn = 12u32;
+    let main_fn = 1u32;
+    let pc_var = 35u32;
+
+    emit_inst(&mut w, OP_CAPABILITY, &[CAP_SHADER]);
+    emit_inst(&mut w, OP_CAPABILITY, &[CAP_INT64]);
+    emit_inst(
+        &mut w,
+        OP_CAPABILITY,
+        &[CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES],
+    );
+    emit_inst(
+        &mut w,
+        OP_EXTENSION,
+        &emit_str_words("SPV_KHR_physical_storage_buffer"),
+    );
+    emit_inst(
+        &mut w,
+        OP_MEMORY_MODEL,
+        &[ADDR_MODEL_PHYSICAL_STORAGE_BUFFER64, MEM_MODEL_GLSL450],
+    );
+    let mut ep = vec![EXEC_MODEL_GL_COMPUTE, main_fn];
+    ep.extend(emit_str_words("main"));
+    ep.push(pc_var);
+    emit_inst(&mut w, OP_ENTRY_POINT, &ep);
+    emit_inst(
+        &mut w,
+        OP_EXECUTION_MODE,
+        &[main_fn, EXEC_MODE_LOCAL_SIZE, 1, 1, 1],
+    );
+
+    emit_inst(&mut w, OP_DECORATE, &[ty_root, DEC_BLOCK]);
+    emit_inst(&mut w, OP_MEMBER_DECORATE, &[ty_root, 0, DEC_OFFSET, 0]);
+    emit_inst(&mut w, OP_MEMBER_DECORATE, &[ty_root, 1, DEC_OFFSET, 8]);
+    emit_inst(&mut w, OP_MEMBER_DECORATE, &[ty_root, 2, DEC_OFFSET, 12]);
+    emit_inst(&mut w, OP_MEMBER_DECORATE, &[ty_root, 3, DEC_OFFSET, 16]);
+    emit_inst(&mut w, OP_MEMBER_DECORATE, &[ty_root, 4, DEC_OFFSET, 32]);
+    emit_inst(&mut w, OP_MEMBER_DECORATE, &[ty_root, 5, DEC_OFFSET, 48]);
+    if include_private_va_tail {
+        for i in 0..8u32 {
+            emit_inst(
+                &mut w,
+                OP_MEMBER_DECORATE,
+                &[ty_root, 6 + i, DEC_OFFSET, 64 + i * 4],
+            );
+        }
+    }
+
+    emit_inst(&mut w, OP_TYPE_VOID, &[ty_void]);
+    emit_inst(&mut w, OP_TYPE_BOOL, &[ty_bool]);
+    emit_inst(&mut w, OP_TYPE_INT, &[ty_u32, 32, 0]);
+    emit_inst(&mut w, OP_TYPE_VECTOR, &[ty_v2u32, ty_u32, 2]);
+    emit_inst(&mut w, OP_TYPE_VECTOR, &[ty_v4u32, ty_u32, 4]);
+    emit_inst(&mut w, OP_TYPE_STRUCT, &[ty_carry, ty_u32, ty_u32]);
+    let mut root_fields = vec![
+        ty_root, ty_v2u32, ty_u32, ty_u32, ty_v4u32, ty_v4u32, ty_v4u32,
+    ];
+    if include_private_va_tail {
+        root_fields.extend(std::iter::repeat_n(ty_u32, 8));
+    }
+    emit_inst(&mut w, OP_TYPE_STRUCT, &root_fields);
+    emit_inst(
+        &mut w,
+        OP_TYPE_POINTER,
+        &[ty_ptr_pc_root, SC_PUSH_CONSTANT, ty_root],
+    );
+    emit_inst(
+        &mut w,
+        OP_TYPE_POINTER,
+        &[ty_ptr_pc_v2, SC_PUSH_CONSTANT, ty_v2u32],
+    );
+    emit_inst(
+        &mut w,
+        OP_TYPE_POINTER,
+        &[ty_ptr_pc_v4, SC_PUSH_CONSTANT, ty_v4u32],
+    );
+    emit_inst(
+        &mut w,
+        OP_TYPE_POINTER,
+        &[ty_ptr_pc_u32, SC_PUSH_CONSTANT, ty_u32],
+    );
+    emit_inst(&mut w, OP_TYPE_POINTER, &[ty_ptr_psb_u32, SC_PSB, ty_u32]);
+    emit_inst(&mut w, OP_TYPE_FUNCTION, &[ty_fn, ty_void]);
+
+    // Constants 0..=6
+    let c0 = 20u32;
+    let c1 = 21u32;
+    let c2 = 22u32;
+    let c3 = 23u32;
+    let c4 = 24u32;
+    let c5 = 25u32;
+    let c6 = 26u32;
+    emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c0, 0]);
+    emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c1, 1]);
+    emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c2, 2]);
+    emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c3, 3]);
+    emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c4, 4]);
+    emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c5, 5]);
+    emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c6, 6]);
+
+    emit_inst(
+        &mut w,
+        OP_VARIABLE,
+        &[ty_ptr_pc_root, pc_var, SC_PUSH_CONSTANT],
+    );
+
+    emit_inst(&mut w, OP_FUNCTION, &[ty_void, main_fn, 0, ty_fn]);
+    emit_inst(&mut w, OP_LABEL, &[36]);
+
+    // Load root UAV (member 3, param index 2).
+    emit_inst(&mut w, OP_ACCESS_CHAIN, &[ty_ptr_pc_v4, 40, pc_var, c3]);
+    emit_inst(&mut w, OP_LOAD, &[ty_v4u32, 41, 40]);
+    emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, 42, 41, 0]); // uav_lo
+    emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, 43, 41, 1]); // uav_hi
+    emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, 44, 41, 2]); // uav_size
+
+    // Load root constant c0 (member 1) and c1 (member 2).
+    let raw_c0_ptr = 50u32;
+    emit_inst(
+        &mut w,
+        OP_ACCESS_CHAIN,
+        &[ty_ptr_pc_u32, raw_c0_ptr, pc_var, c1],
+    );
+    let c0_ptr = if matches!(
+        mode,
+        RootConstPsbMode::GuardedUavPlusConst {
+            use_copy_object: true
+        }
+    ) {
+        emit_inst(&mut w, OP_COPY_OBJECT, &[ty_ptr_pc_u32, 51, raw_c0_ptr]);
+        51u32
+    } else {
+        raw_c0_ptr
+    };
+    emit_inst(&mut w, OP_LOAD, &[ty_u32, 52, c0_ptr]); // rc0
+    emit_inst(&mut w, OP_ACCESS_CHAIN, &[ty_ptr_pc_u32, 53, pc_var, c2]);
+    emit_inst(&mut w, OP_LOAD, &[ty_u32, 54, 53]); // rc1
+
+    // Pick scalar source value to combine with uav_lo / test adversarially.
+    let offset_id = match mode {
+        RootConstPsbMode::UavPlusTableLane0 => {
+            emit_inst(&mut w, OP_ACCESS_CHAIN, &[ty_ptr_pc_v2, 60, pc_var, c0]);
+            emit_inst(&mut w, OP_LOAD, &[ty_v2u32, 61, 60]);
+            emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, 62, 61, 0]);
+            62u32
+        }
+        RootConstPsbMode::UavPlusResourceHeapLane0 => {
+            emit_inst(&mut w, OP_ACCESS_CHAIN, &[ty_ptr_pc_v4, 60, pc_var, c4]);
+            emit_inst(&mut w, OP_LOAD, &[ty_v4u32, 61, 60]);
+            emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, 62, 61, 0]);
+            62u32
+        }
+        RootConstPsbMode::UavPlusSamplerHeapLane0 => {
+            emit_inst(&mut w, OP_ACCESS_CHAIN, &[ty_ptr_pc_v4, 60, pc_var, c5]);
+            emit_inst(&mut w, OP_LOAD, &[ty_v4u32, 61, 60]);
+            emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, 62, 61, 0]);
+            62u32
+        }
+        RootConstPsbMode::UavPlusDescLane2 => {
+            emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, 62, 41, 2]);
+            62u32
+        }
+        RootConstPsbMode::UavPlusDescLane3 => {
+            emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, 62, 41, 3]);
+            62u32
+        }
+        RootConstPsbMode::UavPlusPrivateVaHeaderDword => {
+            emit_inst(&mut w, OP_ACCESS_CHAIN, &[ty_ptr_pc_u32, 60, pc_var, c6]);
+            emit_inst(&mut w, OP_LOAD, &[ty_u32, 62, 60]);
+            62u32
+        }
+        _ => 52u32, // rc0
+    };
+
+    // Exact #715 bounds check: (4 <= size) && (offset <= size - 4).
+    emit_inst(&mut w, OP_U_LESS_THAN_EQUAL, &[ty_bool, 70, c4, 44]);
+    emit_inst(&mut w, OP_I_SUB, &[ty_u32, 71, 44, c4]);
+    emit_inst(&mut w, OP_U_LESS_THAN_EQUAL, &[ty_bool, 72, offset_id, 71]);
+    emit_inst(&mut w, OP_LOGICAL_AND, &[ty_bool, 73, 70, 72]);
+
+    match mode {
+        RootConstPsbMode::UnguardedUavPlusConst => {
+            // No selection guard around the OpBitcast.
+            emit_inst(&mut w, OP_I_ADD_CARRY, &[ty_carry, 80, 42, offset_id]);
+            emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, 81, 80, 0]);
+            emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, 82, 80, 1]);
+            emit_inst(&mut w, OP_I_ADD, &[ty_u32, 83, 43, 82]);
+            emit_inst(&mut w, OP_COMPOSITE_CONSTRUCT, &[ty_v2u32, 84, 81, 83]);
+            emit_inst(&mut w, OP_BITCAST, &[ty_ptr_psb_u32, 85, 84]);
+            emit_inst(&mut w, OP_STORE, &[85, c1, MEM_ACCESS_ALIGNED, 4]);
+            emit_inst(&mut w, OP_RETURN, &[]);
+        }
+        RootConstPsbMode::PhiUavOrConst => {
+            emit_inst(&mut w, OP_I_NOT_EQUAL, &[ty_bool, 74, 54, c0]);
+            emit_inst(&mut w, OP_SELECTION_MERGE, &[92, 0]);
+            emit_inst(&mut w, OP_BRANCH_CONDITIONAL, &[74, 90, 91]);
+
+            emit_inst(&mut w, OP_LABEL, &[90]);
+            emit_inst(&mut w, OP_BRANCH, &[92]);
+
+            emit_inst(&mut w, OP_LABEL, &[91]);
+            emit_inst(&mut w, OP_BRANCH, &[92]);
+
+            emit_inst(&mut w, OP_LABEL, &[92]);
+            emit_inst(&mut w, OP_PHI, &[ty_u32, 80, 42, 90, 52, 91]);
+            emit_inst(&mut w, OP_COMPOSITE_CONSTRUCT, &[ty_v2u32, 84, 80, 43]);
+            emit_inst(&mut w, OP_BITCAST, &[ty_ptr_psb_u32, 85, 84]);
+            emit_inst(&mut w, OP_STORE, &[85, c1, MEM_ACCESS_ALIGNED, 4]);
+            emit_inst(&mut w, OP_RETURN, &[]);
+        }
+        _ => {
+            emit_inst(&mut w, OP_SELECTION_MERGE, &[92, 0]);
+            emit_inst(&mut w, OP_BRANCH_CONDITIONAL, &[73, 90, 92]);
+
+            emit_inst(&mut w, OP_LABEL, &[90]);
+            let vec_id = match mode {
+                RootConstPsbMode::StandaloneConstPtr => {
+                    emit_inst(&mut w, OP_COMPOSITE_CONSTRUCT, &[ty_v2u32, 84, 52, 54]);
+                    84u32
+                }
+                RootConstPsbMode::SelectUavOrConst => {
+                    emit_inst(&mut w, OP_I_NOT_EQUAL, &[ty_bool, 74, 54, c0]);
+                    emit_inst(&mut w, OP_SELECT, &[ty_u32, 80, 74, 42, 52]);
+                    emit_inst(&mut w, OP_COMPOSITE_CONSTRUCT, &[ty_v2u32, 84, 80, 43]);
+                    84u32
+                }
+                RootConstPsbMode::BitwiseOrUavWithConst => {
+                    emit_inst(&mut w, OP_BITWISE_OR, &[ty_u32, 80, 42, 52]);
+                    emit_inst(&mut w, OP_COMPOSITE_CONSTRUCT, &[ty_v2u32, 84, 80, 43]);
+                    84u32
+                }
+                RootConstPsbMode::BitwiseAndUavWithConst => {
+                    emit_inst(&mut w, OP_BITWISE_AND, &[ty_u32, 80, 42, 52]);
+                    emit_inst(&mut w, OP_COMPOSITE_CONSTRUCT, &[ty_v2u32, 84, 80, 43]);
+                    84u32
+                }
+                _ => {
+                    emit_inst(&mut w, OP_I_ADD_CARRY, &[ty_carry, 80, 42, offset_id]);
+                    emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, 81, 80, 0]);
+                    emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, 82, 80, 1]);
+                    emit_inst(&mut w, OP_I_ADD, &[ty_u32, 83, 43, 82]);
+                    emit_inst(&mut w, OP_COMPOSITE_CONSTRUCT, &[ty_v2u32, 84, 81, 83]);
+                    84u32
+                }
+            };
+            emit_inst(&mut w, OP_BITCAST, &[ty_ptr_psb_u32, 85, vec_id]);
+            emit_inst(&mut w, OP_STORE, &[85, c1, MEM_ACCESS_ALIGNED, 4]);
+            emit_inst(&mut w, OP_BRANCH, &[92]);
+
+            emit_inst(&mut w, OP_LABEL, &[92]);
+            emit_inst(&mut w, OP_RETURN, &[]);
+        }
+    }
+
+    emit_inst(&mut w, OP_FUNCTION_END, &[]);
+    (w, params)
+}
+
+#[test]
+fn root_const_scalar_offset_preserves_root_uav_provenance() {
+    // Positive 1: #715-bounds-checked root_uav + RootParamMeta::Constants offset.
+    // Positive 3: OpCopyObject on the RootParamMeta::Constants access chain pointer.
+    for (label, use_copy_object) in [
+        ("direct_const_scalar", false),
+        ("copy_object_const_scalar", true),
+    ] {
+        let (spv, params) = build_root_const_psb_module(
+            RootConstPsbMode::GuardedUavPlusConst { use_copy_object },
+            false,
+        );
+        validate_spirv_if_available(label, &spv);
+        let meta = parse_compute_spirv_meta_with_roots(&spv, Some(&params));
+        assert!(
+            !meta.uses_unrooted_bda,
+            "{label}: expected !uses_unrooted_bda, got {meta:?}"
+        );
+        assert!(
+            !meta.uses_unguarded_psb_bitcast,
+            "{label}: expected !uses_unguarded_psb_bitcast, got {meta:?}"
+        );
+        assert!(
+            meta.uses_guarded_mutating_psb_bitcast,
+            "{label}: expected uses_guarded_mutating_psb_bitcast, got {meta:?}"
+        );
+        assert_eq!(
+            meta.mutating_root_param_mask,
+            1u64 << 2,
+            "{label}: expected root UAV param 2 bit, got {meta:?}"
+        );
+        assert!(
+            !meta.mutating_unknown_root,
+            "{label}: RootParamMeta::Constants scalar offset must NOT poison mutating_unknown_root, got {meta:?}"
+        );
+        assert!(!meta.mutating_va_translated);
+
+        // `root_params == None` must still fail closed.
+        let no_roots = parse_compute_spirv_meta_with_roots(&spv, None);
+        assert!(
+            no_roots.mutating_unknown_root,
+            "{label}: root_params == None must fail closed"
+        );
+        assert_eq!(no_roots.mutating_root_param_mask, 0);
+    }
+}
+
+#[test]
+fn root_const_scalar_mixed_with_verified_va_atomic_write() {
+    const OP_TYPE_BOOL: u32 = 20;
+    const OP_COMPOSITE_CONSTRUCT: u32 = 80;
+    const OP_BITCAST: u32 = 124;
+    const OP_I_SUB: u32 = 130;
+    const OP_I_ADD_CARRY: u32 = 149;
+    const OP_LOGICAL_AND: u32 = 167;
+    const OP_U_LESS_THAN_EQUAL: u32 = 178;
+    const OP_ATOMIC_I_ADD: u32 = 234;
+    const OP_SELECTION_MERGE: u32 = 247;
+    const OP_BRANCH: u32 = 249;
+    const OP_BRANCH_CONDITIONAL: u32 = 250;
+    const SCOPE_DEVICE: u32 = 1;
+    const SEM_NONE: u32 = 0;
+
+    let params = vec![
+        RootParamMeta::Table {
+            shader_register: 0,
+            register_space: 0,
+            ranges: vec![TableRange::new(DescriptorKind::ShaderResourceView, 1)],
+        },
+        RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 1,
+        },
+        RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        },
+    ];
+
+    let mut w = vec![SPIRV_MAGIC, 0x0001_0500, 0, 260, 0];
+    let ty_void = 10u32;
+    let ty_bool = 13u32;
+    let ty_carry = 14u32;
+    let ty_u32 = 2u32;
+    let ty_u64 = 3u32;
+    let ty_v2u32 = 4u32;
+    let ty_v4u32 = 5u32;
+    let ty_root = 6u32;
+    let ty_ptr_pc_root = 7u32;
+    let ty_ptr_pc_v2 = 8u32;
+    let ty_ptr_pc_u32 = 15u32;
+    let ty_ptr_pc_v4 = 9u32;
+    let ty_ptr_psb_u32 = 11u32;
+    let ty_fn = 12u32;
+    let main_fn = 1u32;
+    let pc_var = 35u32;
+
+    emit_inst(&mut w, OP_CAPABILITY, &[CAP_SHADER]);
+    emit_inst(&mut w, OP_CAPABILITY, &[CAP_INT64]);
+    emit_inst(
+        &mut w,
+        OP_CAPABILITY,
+        &[CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES],
+    );
+    emit_inst(
+        &mut w,
+        OP_EXTENSION,
+        &emit_str_words("SPV_KHR_physical_storage_buffer"),
+    );
+    emit_inst(
+        &mut w,
+        OP_MEMORY_MODEL,
+        &[ADDR_MODEL_PHYSICAL_STORAGE_BUFFER64, MEM_MODEL_GLSL450],
+    );
+    let mut ep = vec![EXEC_MODEL_GL_COMPUTE, main_fn];
+    ep.extend(emit_str_words("main"));
+    ep.push(pc_var);
+    emit_inst(&mut w, OP_ENTRY_POINT, &ep);
+    emit_inst(
+        &mut w,
+        OP_EXECUTION_MODE,
+        &[main_fn, EXEC_MODE_LOCAL_SIZE, 1, 1, 1],
+    );
+    emit_inst(&mut w, OP_DECORATE, &[ty_root, DEC_BLOCK]);
+    emit_inst(&mut w, OP_MEMBER_DECORATE, &[ty_root, 0, DEC_OFFSET, 0]);
+    emit_inst(&mut w, OP_MEMBER_DECORATE, &[ty_root, 1, DEC_OFFSET, 8]);
+    emit_inst(&mut w, OP_MEMBER_DECORATE, &[ty_root, 2, DEC_OFFSET, 16]);
+
+    emit_inst(&mut w, OP_TYPE_VOID, &[ty_void]);
+    emit_inst(&mut w, OP_TYPE_BOOL, &[ty_bool]);
+    emit_inst(&mut w, OP_TYPE_INT, &[ty_u32, 32, 0]);
+    emit_inst(&mut w, OP_TYPE_INT, &[ty_u64, 64, 0]);
+    emit_inst(&mut w, OP_TYPE_VECTOR, &[ty_v2u32, ty_u32, 2]);
+    emit_inst(&mut w, OP_TYPE_VECTOR, &[ty_v4u32, ty_u32, 4]);
+    emit_inst(&mut w, OP_TYPE_STRUCT, &[ty_carry, ty_u32, ty_u32]);
+    emit_inst(
+        &mut w,
+        OP_TYPE_STRUCT,
+        &[ty_root, ty_v2u32, ty_u32, ty_v4u32],
+    );
+    emit_inst(
+        &mut w,
+        OP_TYPE_POINTER,
+        &[ty_ptr_pc_root, SC_PUSH_CONSTANT, ty_root],
+    );
+    emit_inst(
+        &mut w,
+        OP_TYPE_POINTER,
+        &[ty_ptr_pc_v2, SC_PUSH_CONSTANT, ty_v2u32],
+    );
+    emit_inst(
+        &mut w,
+        OP_TYPE_POINTER,
+        &[ty_ptr_pc_u32, SC_PUSH_CONSTANT, ty_u32],
+    );
+    emit_inst(
+        &mut w,
+        OP_TYPE_POINTER,
+        &[ty_ptr_pc_v4, SC_PUSH_CONSTANT, ty_v4u32],
+    );
+    emit_inst(&mut w, OP_TYPE_POINTER, &[ty_ptr_psb_u32, SC_PSB, ty_u32]);
+    emit_inst(&mut w, OP_TYPE_FUNCTION, &[ty_fn, ty_void]);
+
+    emit_inst(&mut w, OP_CONSTANT, &[ty_u32, 20, 0]); // c_u32_0
+    emit_inst(&mut w, OP_CONSTANT, &[ty_u32, 21, 1]); // c_u32_1
+    emit_inst(&mut w, OP_CONSTANT, &[ty_u32, 22, 2]); // c_u32_2
+    emit_inst(&mut w, OP_CONSTANT, &[ty_u32, 23, 4]); // c_u32_4
+    emit_inst(&mut w, OP_CONSTANT, &[ty_u32, 24, 8]); // c_u32_8
+    emit_inst(&mut w, OP_CONSTANT, &[ty_u32, 25, 32]); // c_u32_32
+    emit_inst(&mut w, OP_CONSTANT, &[ty_u32, 26, SCOPE_DEVICE]);
+    emit_inst(&mut w, OP_CONSTANT, &[ty_u32, 27, SEM_NONE]);
+    emit_inst(&mut w, OP_CONSTANT, &[ty_u64, 28, 4, 0]); // c_u64_4
+    emit_inst(&mut w, OP_CONSTANT, &[ty_u64, 29, 0x30, 0]); // c_u64_0x30
+
+    emit_inst(
+        &mut w,
+        OP_VARIABLE,
+        &[ty_ptr_pc_root, pc_var, SC_PUSH_CONSTANT],
+    );
+
+    emit_inst(&mut w, OP_FUNCTION, &[ty_void, main_fn, 0, ty_fn]);
+    emit_inst(&mut w, OP_LABEL, &[36]);
+
+    // 1-hop load a guest VA from Table (member 0), shift to force VA-table rewrite.
+    emit_inst(&mut w, OP_ACCESS_CHAIN, &[ty_ptr_pc_v2, 40, pc_var, 20]);
+    emit_inst(&mut w, OP_LOAD, &[ty_v2u32, 41, 40]);
+    emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, 42, 41, 0]);
+    emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, 43, 41, 1]);
+    emit_inst(&mut w, OP_U_CONVERT, &[ty_u64, 44, 42]);
+    emit_inst(&mut w, OP_U_CONVERT, &[ty_u64, 45, 43]);
+    emit_inst(&mut w, OP_SHIFT_LEFT_LOGICAL, &[ty_u64, 46, 45, 25]);
+    emit_inst(&mut w, OP_BITWISE_OR, &[ty_u64, 50, 46, 44]);
+
+    emit_inst(&mut w, OP_CONVERT_U_TO_PTR, &[ty_ptr_psb_u32, 60, 50]);
+    emit_inst(&mut w, OP_LOAD, &[ty_u32, 54, 60, MEM_ACCESS_ALIGNED, 4]);
+    emit_inst(&mut w, OP_I_ADD, &[ty_u64, 61, 50, 28]);
+    emit_inst(&mut w, OP_CONVERT_U_TO_PTR, &[ty_ptr_psb_u32, 62, 61]);
+    emit_inst(&mut w, OP_LOAD, &[ty_u32, 55, 62, MEM_ACCESS_ALIGNED, 4]);
+    emit_inst(&mut w, OP_U_CONVERT, &[ty_u64, 63, 54]);
+    emit_inst(&mut w, OP_U_CONVERT, &[ty_u64, 64, 55]);
+    emit_inst(&mut w, OP_SHIFT_LEFT_LOGICAL, &[ty_u64, 65, 64, 25]);
+    emit_inst(&mut w, OP_BITWISE_OR, &[ty_u64, 56, 65, 63]);
+    emit_inst(&mut w, OP_SHIFT_RIGHT_ARITHMETIC, &[ty_u64, 57, 56, 24]);
+    emit_inst(&mut w, OP_BITWISE_OR, &[ty_u64, 58, 57, 29]);
+
+    // Load scalar RootParamMeta::Constants (member 1, param 1).
+    emit_inst(&mut w, OP_ACCESS_CHAIN, &[ty_ptr_pc_u32, 66, pc_var, 21]);
+    emit_inst(&mut w, OP_LOAD, &[ty_u32, 67, 66]);
+
+    // Load BufferRooted root UAV (member 2, param 2).
+    emit_inst(&mut w, OP_ACCESS_CHAIN, &[ty_ptr_pc_v4, 70, pc_var, 22]);
+    emit_inst(&mut w, OP_LOAD, &[ty_v4u32, 71, 70]);
+    emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, 72, 71, 0]);
+    emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, 73, 71, 1]);
+    emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, 74, 71, 2]);
+
+    // #715 bounds check: (4 <= size) && (rc0 <= size - 4).
+    emit_inst(&mut w, OP_U_LESS_THAN_EQUAL, &[ty_bool, 80, 23, 74]);
+    emit_inst(&mut w, OP_I_SUB, &[ty_u32, 81, 74, 23]);
+    emit_inst(&mut w, OP_U_LESS_THAN_EQUAL, &[ty_bool, 82, 67, 81]);
+    emit_inst(&mut w, OP_LOGICAL_AND, &[ty_bool, 83, 80, 82]);
+    emit_inst(&mut w, OP_SELECTION_MERGE, &[92, 0]);
+    emit_inst(&mut w, OP_BRANCH_CONDITIONAL, &[83, 90, 92]);
+
+    emit_inst(&mut w, OP_LABEL, &[90]);
+    emit_inst(&mut w, OP_I_ADD_CARRY, &[ty_carry, 95, 72, 67]);
+    emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, 96, 95, 0]);
+    emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, 97, 95, 1]);
+    emit_inst(&mut w, OP_I_ADD, &[ty_u32, 98, 73, 97]);
+    emit_inst(&mut w, OP_COMPOSITE_CONSTRUCT, &[ty_v2u32, 100, 96, 98]);
+    emit_inst(&mut w, OP_BITCAST, &[ty_ptr_psb_u32, 101, 100]);
+    emit_inst(&mut w, OP_BITCAST, &[ty_ptr_psb_u32, 102, 58]);
+    emit_inst(&mut w, OP_ATOMIC_I_ADD, &[ty_u32, 103, 102, 26, 27, 21]);
+    emit_inst(&mut w, OP_STORE, &[101, 103, MEM_ACCESS_ALIGNED, 4]);
+    emit_inst(&mut w, OP_BRANCH, &[92]);
+
+    emit_inst(&mut w, OP_LABEL, &[92]);
+    emit_inst(&mut w, OP_RETURN, &[]);
+    emit_inst(&mut w, OP_FUNCTION_END, &[]);
+
+    validate_spirv_if_available("root_const_mixed_va_atomic", &w);
+    let rewritten = match rewrite_fssm_compute_va_table(&w, &params) {
+        FssmVaRewriteOutcome::Rewritten { words, .. } => words,
+        other => panic!("expected Rewritten, got {other:?}"),
+    };
+    validate_spirv_if_available("root_const_mixed_va_atomic_rewritten", &rewritten);
+    let meta = parse_compute_spirv_meta_with_roots(&rewritten, Some(&params));
+    assert!(meta.uses_va_translated_bda, "{meta:?}");
+    assert!(!meta.uses_unguarded_psb_bitcast, "{meta:?}");
+    assert!(meta.uses_guarded_mutating_psb_bitcast, "{meta:?}");
+    assert_eq!(meta.mutating_root_param_mask, 1u64 << 2, "{meta:?}");
+    assert!(meta.mutating_va_translated, "{meta:?}");
+    assert!(!meta.mutating_unknown_root, "{meta:?}");
+}
+
+#[test]
+fn root_const_scalar_adversarial_cases_fail_closed() {
+    // Negative 1: 64-bit pointer assembled solely from two RootParamMeta::Constants dwords.
+    let (standalone, params) =
+        build_root_const_psb_module(RootConstPsbMode::StandaloneConstPtr, false);
+    validate_spirv_if_available("standalone_const_ptr", &standalone);
+    let m1 = parse_compute_spirv_meta_with_roots(&standalone, Some(&params));
+    assert!(
+        m1.uses_unrooted_bda,
+        "standalone root-const pointer must set uses_unrooted_bda: {m1:?}"
+    );
+    assert!(
+        m1.mutating_unknown_root,
+        "standalone root-const pointer must set mutating_unknown_root: {m1:?}"
+    );
+
+    // Negative 2 & 3: OpSelect, OpPhi, OpBitwiseOr, OpBitwiseAnd mixing root UAV with root const.
+    for (label, mode) in [
+        ("select_uav_or_const", RootConstPsbMode::SelectUavOrConst),
+        ("phi_uav_or_const", RootConstPsbMode::PhiUavOrConst),
+        (
+            "bitwise_or_uav_with_const",
+            RootConstPsbMode::BitwiseOrUavWithConst,
+        ),
+        (
+            "bitwise_and_uav_with_const",
+            RootConstPsbMode::BitwiseAndUavWithConst,
+        ),
+    ] {
+        let (spv, params) = build_root_const_psb_module(mode, false);
+        validate_spirv_if_available(label, &spv);
+        let m = parse_compute_spirv_meta_with_roots(&spv, Some(&params));
+        assert!(
+            m.mutating_unknown_root,
+            "{label}: must remain mutating_unknown_root == true, got {m:?}"
+        );
+    }
+
+    // Negative 4: Table, ResourceHeap, SamplerHeap, desc uvec4 lane 2/3, appended private
+    // VA-table header dword must all stay mutating_unknown_root == true.
+    for (label, mode, private_tail) in [
+        (
+            "uav_plus_table_lane0",
+            RootConstPsbMode::UavPlusTableLane0,
+            false,
+        ),
+        (
+            "uav_plus_resource_heap_lane0",
+            RootConstPsbMode::UavPlusResourceHeapLane0,
+            false,
+        ),
+        (
+            "uav_plus_sampler_heap_lane0",
+            RootConstPsbMode::UavPlusSamplerHeapLane0,
+            false,
+        ),
+        (
+            "uav_plus_desc_lane2",
+            RootConstPsbMode::UavPlusDescLane2,
+            false,
+        ),
+        (
+            "uav_plus_desc_lane3",
+            RootConstPsbMode::UavPlusDescLane3,
+            false,
+        ),
+        (
+            "uav_plus_private_va_header_dword",
+            RootConstPsbMode::UavPlusPrivateVaHeaderDword,
+            true,
+        ),
+    ] {
+        let (spv, params) = build_root_const_psb_module(mode, private_tail);
+        validate_spirv_if_available(label, &spv);
+        let m = parse_compute_spirv_meta_with_roots(&spv, Some(&params));
+        assert!(
+            m.mutating_unknown_root,
+            "{label}: must remain mutating_unknown_root == true, got {m:?}"
+        );
+    }
+
+    // Negative 5: root_uav + RootParamMeta::Constants WITHOUT #715 bounds check.
+    let (unguarded, params) =
+        build_root_const_psb_module(RootConstPsbMode::UnguardedUavPlusConst, false);
+    validate_spirv_if_available("unguarded_uav_plus_const", &unguarded);
+    let m5 = parse_compute_spirv_meta_with_roots(&unguarded, Some(&params));
+    assert!(
+        m5.uses_unguarded_psb_bitcast,
+        "unguarded root_uav + root_const must set uses_unguarded_psb_bitcast: {m5:?}"
+    );
+}

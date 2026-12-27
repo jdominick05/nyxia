@@ -81,6 +81,43 @@ fn collect_root_desc_uvec4_members(root_params: Option<&[RootParamMeta]>) -> Has
     desc_members
 }
 
+/// Collect `PushConstant` `RootBlock` scalar `u32` member indices belonging to declared guest
+/// `RootParamMeta::Constants` entries.
+///
+/// Mirrors [`collect_heap_uvec4_members`] and [`collect_root_desc_uvec4_members`]'s exact
+/// `RootBlock::members()` cursor layout. Non-constant members (`Cbv`, `Srv`, `Uav`,
+/// `ResourceHeap`, `SamplerHeap`, `Table`), appended private members strictly past `cursor`
+/// (8-dword VA-table header, 2-dword BVH telemetry BDA, optional trailing static sampler table),
+/// and all members when `root_params` is `None` are omitted so loads from them fail closed to
+/// `unknown = true`.
+fn collect_root_const_scalar_members(root_params: Option<&[RootParamMeta]>) -> HashSet<usize> {
+    let mut const_members = HashSet::new();
+    let Some(params) = root_params else {
+        return const_members;
+    };
+    let mut cursor: usize = 0;
+    for param in params {
+        match param {
+            RootParamMeta::Constants { dword_count, .. } => {
+                let end = cursor.saturating_add(*dword_count as usize);
+                const_members.extend(cursor..end);
+                cursor = end;
+            }
+            RootParamMeta::Cbv { .. } | RootParamMeta::Srv { .. } | RootParamMeta::Uav { .. } => {
+                cursor = cursor.saturating_add(1);
+            }
+            RootParamMeta::ResourceHeap | RootParamMeta::SamplerHeap => {
+                cursor = cursor.saturating_add(1);
+            }
+            RootParamMeta::Table { ranges, .. } => {
+                let host_ranges = crate::root_sig::coalesce_host_table_ranges(ranges);
+                cursor = cursor.saturating_add(host_ranges.len());
+            }
+        }
+    }
+    const_members
+}
+
 /// Combined result of the entry-reachable SPIR-V `PhysicalStorageBuffer` analysis.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in super::super) struct SpirvPsbFlags {
@@ -366,6 +403,7 @@ fn analyze_psb_core(
 
     let heap_uvec4_members = collect_heap_uvec4_members(root_params);
     let root_desc_uvec4_members = collect_root_desc_uvec4_members(root_params);
+    let root_const_scalar_members = collect_root_const_scalar_members(root_params);
     let bvh_telemetry_pc_pair = find_bvh_telemetry_pc_members(
         words,
         funcs,
@@ -752,6 +790,8 @@ fn analyze_psb_core(
         .collect();
     let mut pc_desc_ptr_params_by_fn: Vec<HashMap<u32, u32>> =
         (0..funcs.len()).map(|_| HashMap::new()).collect();
+    let mut pc_const_scalar_ptrs_by_fn: Vec<HashSet<u32>> =
+        (0..funcs.len()).map(|_| HashSet::new()).collect();
     let mut pc_all_ptr_ids_by_fn: Vec<HashSet<u32>> =
         (0..funcs.len()).map(|_| HashSet::new()).collect();
     let mut val_types_by_fn: Vec<HashMap<u32, u32>> =
@@ -796,6 +836,7 @@ fn analyze_psb_core(
             let mut pc_vec_ptr_tiers: HashMap<u32, RootTier> = HashMap::new();
             let mut pc_desc_ptr_params: HashMap<u32, u32> = HashMap::new();
             let mut pc_desc_vec_ptr_params: HashMap<u32, u32> = HashMap::new();
+            let mut pc_const_scalar_ptrs: HashSet<u32> = HashSet::new();
             let mut pc_all_ptr_ids: HashSet<u32> = HashSet::new();
             let mut local_vars: HashMap<u32, Option<u32>> = HashMap::new();
             let mut local_stores: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -883,6 +924,15 @@ fn analyze_psb_core(
                                         {
                                             pc_ptr_tiers.insert(res_id, tier);
                                         }
+                                    } else if root_const_scalar_members
+                                        .contains(&(member_idx as usize))
+                                        && ops.len() == 4
+                                        && int32_types.contains_key(&member_ty)
+                                    {
+                                        // Declared 32-bit scalar guest `RootParamMeta::Constants`
+                                        // dword. Keep in `pc_all_ptr_ids` so any chained/nested
+                                        // access through this pointer still fails closed.
+                                        pc_const_scalar_ptrs.insert(res_id);
                                     }
                                     if let Some(&param_idx) =
                                         root_desc_uvec4_members.get(&(member_idx as usize))
@@ -988,6 +1038,9 @@ fn analyze_psb_core(
                                 }
                                 if let Some(&param_idx) = pc_desc_vec_ptr_params.get(&ops[2]) {
                                     pc_desc_vec_ptr_params.insert(res_id, param_idx);
+                                }
+                                if pc_const_scalar_ptrs.contains(&ops[2]) {
+                                    pc_const_scalar_ptrs.insert(res_id);
                                 }
                                 if pc_all_ptr_ids.contains(&ops[2]) {
                                     pc_all_ptr_ids.insert(res_id);
@@ -1574,6 +1627,7 @@ fn analyze_psb_core(
             va_guarded_convert_by_fn[idx] = va_guarded_convert_ids;
             local_vars_by_fn[idx] = local_vars.into_keys().collect();
             pc_desc_ptr_params_by_fn[idx] = pc_desc_ptr_params;
+            pc_const_scalar_ptrs_by_fn[idx] = pc_const_scalar_ptrs;
             pc_all_ptr_ids_by_fn[idx] = pc_all_ptr_ids;
             val_types_by_fn[idx] = val_types;
             carry_struct_vals_by_fn[idx] = carry_struct_vals;
@@ -1628,6 +1682,7 @@ fn analyze_psb_core(
             let va_guarded_convert_ids = &va_guarded_convert_by_fn[idx];
             let local_vars = &local_vars_by_fn[idx];
             let pc_desc_ptr_params = &pc_desc_ptr_params_by_fn[idx];
+            let pc_const_scalar_ptrs = &pc_const_scalar_ptrs_by_fn[idx];
             let pc_all_ptr_ids = &pc_all_ptr_ids_by_fn[idx];
             let val_types = &val_types_by_fn[idx];
             let carry_struct_vals = &carry_struct_vals_by_fn[idx];
@@ -1759,9 +1814,20 @@ fn analyze_psb_core(
                             } else if let Some(&param_idx) = pc_desc_ptr_params.get(&ptr) {
                                 changed |=
                                     merge_rp(&mut val_rps, ops[1], RootParamSet::root(param_idx));
+                            } else if pc_const_scalar_ptrs.contains(&ptr)
+                                && int32_types.contains_key(&ops[0])
+                                && !psb_ptr_types.contains(&ops[0])
+                            {
+                                // Declared 32-bit scalar guest `RootParamMeta::Constants` dword:
+                                // non-pointer scalar offset (identical to scalar loads from
+                                // SSBO/UBO or `GlobalInvocationId`), leaving
+                                // `RootParamSet::EMPTY`. Standalone root-constant pointers,
+                                // `OpPhi`/`OpSelect` mixes, and non-const bitwise mixes still
+                                // poison to `RootParamSet::UNKNOWN` in `poison_phase`.
                             } else if pc_all_ptr_ids.contains(&ptr) || pc_vars.contains_key(&ptr) {
-                                // Root constant, descriptor table, heap, static sampler table,
-                                // VA-table header, or descriptor vec4 lane > 1.
+                                // Untracked/non-scalar root constant, descriptor table, heap,
+                                // static sampler table, VA-table header, or descriptor vec4
+                                // lane > 1.
                                 changed |= merge_rp(&mut val_rps, ops[1], RootParamSet::UNKNOWN);
                             } else if psb_ptr_vals.contains(&ptr) && psb_ptr_types.contains(&ops[0])
                             {
