@@ -257,6 +257,13 @@ fn replay_ops_with_boundary_and_va(
                 in_pass = false;
                 op.replay(host, id)?;
             }
+            ReplayOp::CopyBuffer(copy)
+                if shadow_mode
+                    && let Some(sa) = shadow_arena
+                    && sa.has_any() =>
+            {
+                shadow_arena::emit_shadow_aware_buffer_copy(host, id, kind, *copy, Some(sa))?;
+            }
             ReplayOp::SetRootDescriptor(desc)
                 if shadow_mode
                     && !in_pass

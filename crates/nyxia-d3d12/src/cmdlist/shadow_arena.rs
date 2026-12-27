@@ -27,9 +27,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
-use gantry_host_api::command::{BufferCopy, BufferRange, CommandListKind, SubmitDesc};
-use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass};
-use gantry_host_api::{BufferId, GpuError, GpuResult, HostGpu};
+use gantry_host_api::command::{Barrier, BufferCopy, BufferRange, CommandListKind, SubmitDesc};
+use gantry_host_api::execution::{GlobalBarrier, MemoryAccess, SyncStages};
+use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass, ResourceState};
+use gantry_host_api::{BufferId, CommandListId, GpuError, GpuResult, HostGpu};
 
 use super::uma::{BufferAddressRegistry, ShadowEvictTarget};
 use crate::resource::{DeferredBufferReaper, DeviceTimeline};
@@ -821,6 +822,133 @@ impl ShadowEvictTarget for ShadowArenaCore {
     }
 }
 
+/// Planned host buffer-copy sequence produced by
+/// [`ShadowArenaOwner::plan_shadow_aware_buffer_copies`] (`#1054`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShadowAwareBufferCopyPlan {
+    /// Contiguous host [`BufferCopy`] sub-spans covering `[0 .. len)` in order.
+    pub copies: Vec<BufferCopy>,
+    /// `true` when `src_id` resolved to a live shadow entry.
+    pub src_shadowed: bool,
+    /// `true` when `dst_id` resolved to a live shadow entry.
+    pub dst_shadowed: bool,
+}
+
+#[inline]
+fn resolve_shadow_chunk_span(
+    entry: &ShadowArenaEntry,
+    offset: u64,
+) -> Option<(BufferId, u64, u64)> {
+    let chunk = entry.chunks.iter().find(|c| {
+        offset >= c.offset && c.offset.checked_add(c.size).is_some_and(|end| offset < end)
+    })?;
+    let off_in_chunk = offset - chunk.offset;
+    let avail = chunk.size - off_in_chunk;
+    Some((chunk.buffer_id, off_in_chunk, avail))
+}
+
+/// Execute `copy` on `cmd`, redirecting shadowed source and/or destination UMA slab buffers to
+/// their retained GPU-only shadow chunk buffer(s) with transfer visibility barriers (`#1054`).
+///
+/// When `shadow_arena` is `None`, has no active shadows, or neither endpoint is shadowed, emits
+/// the single original `host.copy_buffer(cmd, &copy)` directly with zero barriers and zero heap
+/// allocation.
+pub(crate) fn emit_shadow_aware_buffer_copy(
+    host: &dyn HostGpu,
+    cmd: CommandListId,
+    cmd_kind: CommandListKind,
+    copy: BufferCopy,
+    shadow_arena: Option<&ShadowArenaOwner>,
+) -> GpuResult<()> {
+    let Some(sa) = shadow_arena.filter(|sa| sa.has_any()) else {
+        return host.copy_buffer(cmd, &copy);
+    };
+    let plan = sa.plan_shadow_aware_buffer_copies(
+        copy.src.buffer,
+        copy.src.offset,
+        copy.dst_buffer,
+        copy.dst_offset,
+        copy.src.size,
+    )?;
+    if !plan.src_shadowed && !plan.dst_shadowed {
+        return host.copy_buffer(cmd, &copy);
+    }
+    if plan.src_shadowed && copy.src.size > 0 {
+        if host.features().global_barriers {
+            let gb = crate::enhanced_barriers::adapt_global_barrier_for_kind(
+                GlobalBarrier::new(
+                    SyncStages::ALL,
+                    MemoryAccess::ANY_WRITE,
+                    SyncStages::COPY,
+                    MemoryAccess::COPY_READ,
+                ),
+                cmd_kind,
+            );
+            host.global_barriers(cmd, &[gb])?;
+        } else {
+            let pre_state = if cmd_kind == CommandListKind::Copy {
+                ResourceState::Common
+            } else {
+                ResourceState::UnorderedAccess
+            };
+            let mut seen_bufs: Vec<BufferId> = Vec::new();
+            let mut barriers = Vec::new();
+            for sub in &plan.copies {
+                if !seen_bufs.contains(&sub.src.buffer) {
+                    seen_bufs.push(sub.src.buffer);
+                    barriers.push(Barrier::buffer(
+                        sub.src.buffer,
+                        pre_state,
+                        ResourceState::CopySource,
+                    ));
+                }
+            }
+            if !barriers.is_empty() {
+                host.barriers(cmd, &barriers)?;
+            }
+        }
+    }
+    for sub in &plan.copies {
+        host.copy_buffer(cmd, sub)?;
+    }
+    if plan.dst_shadowed && copy.src.size > 0 {
+        if host.features().global_barriers {
+            let gb = crate::enhanced_barriers::adapt_global_barrier_for_kind(
+                GlobalBarrier::new(
+                    SyncStages::COPY,
+                    MemoryAccess::COPY_WRITE,
+                    SyncStages::ALL,
+                    MemoryAccess::ANY_READ.union(MemoryAccess::ANY_WRITE),
+                ),
+                cmd_kind,
+            );
+            host.global_barriers(cmd, &[gb])?;
+        } else {
+            let post_state = if cmd_kind == CommandListKind::Copy {
+                ResourceState::Common
+            } else {
+                ResourceState::UnorderedAccess
+            };
+            let mut seen_bufs: Vec<BufferId> = Vec::new();
+            let mut barriers = Vec::new();
+            for sub in &plan.copies {
+                if !seen_bufs.contains(&sub.dst_buffer) {
+                    seen_bufs.push(sub.dst_buffer);
+                    barriers.push(Barrier::buffer(
+                        sub.dst_buffer,
+                        ResourceState::CopyDest,
+                        post_state,
+                    ));
+                }
+            }
+            if !barriers.is_empty() {
+                host.barriers(cmd, &barriers)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Device-scoped owner for retained GPU-only shadow arenas (`#1015`, `#1046`).
 pub struct ShadowArenaOwner {
     core: Arc<ShadowArenaCore>,
@@ -867,6 +995,95 @@ impl ShadowArenaOwner {
     pub fn with_device_timeline(self, timeline: Arc<DeviceTimeline>) -> Self {
         let _ = self.core.device_timeline.set(timeline);
         self
+    }
+
+    /// Access the device's [`BufferAddressRegistry`] paired with this shadow arena (`#1054`).
+    #[inline]
+    pub(crate) fn buffer_addrs(&self) -> &BufferAddressRegistry {
+        &self.core.buffer_addrs
+    }
+
+    /// Plan one or more host [`BufferCopy`] operations for copying `len` bytes from
+    /// `(src_id, src_off)` to `(dst_id, dst_off)`, splitting cleanly at both source and
+    /// destination shadow chunk boundaries whenever either side is shadowed (`#1054`).
+    ///
+    /// - When `!self.has_any()` or neither `src_id` nor `dst_id` has a live shadow entry, returns
+    ///   the single original `BufferCopy` with `src_shadowed == false && dst_shadowed == false`.
+    /// - Zero-length copies (`len == 0`) pass through as the single original `BufferCopy`.
+    /// - Fails closed with [`GpuError::OutOfRange`] if `offset + len` overflows or extends past a
+    ///   shadowed slab's live shadow chunks.
+    pub fn plan_shadow_aware_buffer_copies(
+        &self,
+        src_id: BufferId,
+        src_off: u64,
+        dst_id: BufferId,
+        dst_off: u64,
+        len: u64,
+    ) -> GpuResult<ShadowAwareBufferCopyPlan> {
+        let orig = BufferCopy::new(BufferRange::new(src_id, src_off, len), dst_id, dst_off);
+        if !self.has_any() || len == 0 {
+            return Ok(ShadowAwareBufferCopyPlan {
+                copies: vec![orig],
+                src_shadowed: false,
+                dst_shadowed: false,
+            });
+        }
+        let (src_shadow, dst_shadow) = {
+            let state = self
+                .core
+                .query
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            (
+                state.entries.get(&src_id).cloned(),
+                state.entries.get(&dst_id).cloned(),
+            )
+        };
+        if src_shadow.is_none() && dst_shadow.is_none() {
+            return Ok(ShadowAwareBufferCopyPlan {
+                copies: vec![orig],
+                src_shadowed: false,
+                dst_shadowed: false,
+            });
+        }
+        if src_off.checked_add(len).is_none() || dst_off.checked_add(len).is_none() {
+            return Err(GpuError::OutOfRange);
+        }
+        let mut copies = Vec::new();
+        let mut copied = 0u64;
+        while copied < len {
+            let rem = len - copied;
+            let cur_src_off = src_off + copied;
+            let cur_dst_off = dst_off + copied;
+            let (eff_src_id, eff_src_off, src_avail) = match src_shadow.as_deref() {
+                Some(entry) => {
+                    resolve_shadow_chunk_span(entry, cur_src_off).ok_or(GpuError::OutOfRange)?
+                }
+                None => (src_id, cur_src_off, rem),
+            };
+            let (eff_dst_id, eff_dst_off, dst_avail) = match dst_shadow.as_deref() {
+                Some(entry) => {
+                    resolve_shadow_chunk_span(entry, cur_dst_off).ok_or(GpuError::OutOfRange)?
+                }
+                None => (dst_id, cur_dst_off, rem),
+            };
+            let span = rem.min(src_avail).min(dst_avail);
+            if span == 0 {
+                return Err(GpuError::OutOfRange);
+            }
+            copies.push(BufferCopy::new(
+                BufferRange::new(eff_src_id, eff_src_off, span),
+                eff_dst_id,
+                eff_dst_off,
+            ));
+            copied += span;
+        }
+        Ok(ShadowAwareBufferCopyPlan {
+            copies,
+            src_shadowed: src_shadow.is_some(),
+            dst_shadowed: dst_shadow.is_some(),
+        })
     }
 
     /// Access the attached [`DeviceTimeline`], if wired.

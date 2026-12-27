@@ -261,7 +261,7 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
         .unwrap_or(&phase_root.params);
     let mut missing_shadows: Vec<gantry_host_api::BufferId> = Vec::new();
     let mut mutating_refs: Vec<(gantry_host_api::BufferId, u64, u64)> = Vec::new();
-    let mut shadow_only_refs: Vec<(gantry_host_api::BufferId, u64, u64)> = Vec::new();
+    let mut shadow_only_slabs: Vec<gantry_host_api::BufferId> = Vec::new();
     let mut zero_unbound_params: Vec<u32> = Vec::new();
     // Loop 1: route EVERY mutating UMA-slab root descriptor (`sparse_alias`, `xmem_alloc`,
     // `xmem_mapping`, `virtual_region`, AND `ImportedUmaSlab`-backed placed buffers) into
@@ -309,48 +309,49 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
             }
         }
     }
-    // Loop 2: for verified VA-translated mutating writes, require shadows for ALL remaining
-    // read-only UMA-slab root descriptors on the dispatch (including placed and `verified_bounded`)
-    // so VA-translated reads and writes targeting bound slabs hit GPU-only shadow chunks rather
-    // than live host-imported UMA memory (`#1036`). Keep read-only shadow allocations in
-    // `shadow_only_refs` (never `mutating_refs`) so read-only SRVs/CBVs are not pushed into
-    // `recorded_mutating_shadow_subranges` for `bvh_validate` (`#1050`).
-    if require_shadow_safe_va {
-        let mut uma_params: Vec<u32> = phase_root.uma_slab_descriptors.iter().copied().collect();
-        uma_params.sort_unstable();
-        for param in uma_params {
-            if param < 64 && (mutating_root_param_mask & (1u64 << param)) != 0 {
-                continue;
-            }
-            let Some(&(host_addr, size, buf_id_opt, _)) = phase_root.descriptors.get(&param) else {
-                continue;
-            };
-            let Some(slab_id) = buf_id_opt else {
-                return DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma");
-            };
-            let Some(sa) = shadow_arena else {
-                return DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma");
-            };
-            if !sa.has_current_shadow(slab_id) {
-                if !missing_shadows.contains(&slab_id) {
-                    missing_shadows.push(slab_id);
-                }
-                continue;
-            }
-            match sa.resolve_root_descriptor(slab_id, host_addr, size) {
-                Ok(_) => {
-                    if !shadow_only_refs
-                        .iter()
-                        .any(|&(s, a, z)| s == slab_id && a == host_addr && z == size)
+    // Loop 2 (`#1054`): for verified VA-translated mutating writes (`require_shadow_safe_va`),
+    // scan adjacent 32-bit compute root-constant pairs `(c[i], c[i+1])` as candidate little-endian
+    // 64-bit guest VAs (`0x1_0000 .. (1 << 48)`) against `BufferAddressRegistry` (resolving
+    // `sparse_aliases` too) and shadow any matching live `is_uma_slab` backing buffer so
+    // `build_va_table_snapshot_with_overrides` clears `VA_ENTRY_FLAG_WRITE_PROTECTED` on its
+    // GPU-only shadow chunks before dispatch. Read-only SRV/CBV UMA root descriptors are NO LONGER
+    // unconditionally shadowed here: `#1051` keeps unshadowed UMA slabs readable for
+    // `is_write == false` under `VA_ENTRY_FLAG_WRITE_PROTECTED` while already-shadowed slabs
+    // transparently redirect on read.
+    if require_shadow_safe_va && !phase_root.constants.is_empty() {
+        const MIN_CANDIDATE_GUEST_VA: u64 = 0x1_0000;
+        const MAX_CANDIDATE_GUEST_VA_EXCLUSIVE: u64 = 1u64 << 48;
+        if let Some(sa) = shadow_arena {
+            let buffer_addrs = sa.buffer_addrs();
+            let mut const_params: Vec<u32> = phase_root.constants.keys().copied().collect();
+            const_params.sort_unstable();
+            let mut seen_rc_slabs: Vec<gantry_host_api::BufferId> = Vec::new();
+            for param in const_params {
+                let Some(words) = phase_root.constants.get(&param) else {
+                    continue;
+                };
+                for pair in words.windows(2) {
+                    let candidate_va = u64::from(pair[0]) | (u64::from(pair[1]) << 32);
+                    if !(MIN_CANDIDATE_GUEST_VA..MAX_CANDIDATE_GUEST_VA_EXCLUSIVE)
+                        .contains(&candidate_va)
                     {
-                        shadow_only_refs.push((slab_id, host_addr, size));
+                        continue;
                     }
-                }
-                Err(super::super::shadow_arena::ShadowResolveError::CrossesChunkBoundary) => {
-                    return DiagComputePsbDecision::Skip("shadow_chunk_crossing");
-                }
-                Err(_) => {
-                    return DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma");
+                    let Some(slab_id) = buffer_addrs.resolve_uma_slab_id_for_va(candidate_va)
+                    else {
+                        continue;
+                    };
+                    if seen_rc_slabs.contains(&slab_id) {
+                        continue;
+                    }
+                    seen_rc_slabs.push(slab_id);
+                    if !sa.has_current_shadow(slab_id) {
+                        if !missing_shadows.contains(&slab_id) {
+                            missing_shadows.push(slab_id);
+                        }
+                    } else if !shadow_only_slabs.contains(&slab_id) {
+                        shadow_only_slabs.push(slab_id);
+                    }
                 }
             }
         }
@@ -358,7 +359,7 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
     if !missing_shadows.is_empty() {
         return DiagComputePsbDecision::NeedsShadows(missing_shadows);
     }
-    if mutating_refs.is_empty() && shadow_only_refs.is_empty() {
+    if mutating_refs.is_empty() && shadow_only_slabs.is_empty() {
         DiagComputePsbDecision::Admit {
             via_diag: has_unclamped_uma,
             zero_unbound_params,

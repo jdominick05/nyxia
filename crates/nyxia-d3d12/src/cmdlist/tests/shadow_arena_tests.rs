@@ -5,6 +5,7 @@ use crate::cmdlist::recording::{
     xbox_psb_bitcast_skip_reason,
 };
 use crate::cmdlist::roots::{
+    cmd_set_compute_root_32bit_constant, cmd_set_compute_root_32bit_constants,
     cmd_set_compute_root_constant_buffer_view, cmd_set_compute_root_shader_resource_view,
     cmd_set_compute_root_unordered_access_view,
 };
@@ -1611,6 +1612,7 @@ fn shadow_arena_mutating_va_translated_shadows_all_uma_and_binds_shadow_safe_va_
     let dev_buf = make_slab_buf(&*host, size);
     let dev_bda = host.buffer_address(dev_buf).unwrap();
     let ro_slab_buf = make_slab_buf(&*host, size);
+    let ro_slab_bda = host.buffer_address(ro_slab_buf).unwrap();
     let rw_slab_buf = make_slab_buf(&*host, size);
     let unshadowed_slab_buf = make_slab_buf(&*host, size);
     let unshadowed_slab_bda = host.buffer_address(unshadowed_slab_buf).unwrap();
@@ -1706,7 +1708,9 @@ fn shadow_arena_mutating_va_translated_shadows_all_uma_and_binds_shadow_safe_va_
             ),
             DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma")
         ));
-        // Phase 1 requires shadows for BOTH mutating (rw_slab_buf) AND read-only (ro_slab_buf).
+        // Phase 1 requires a shadow ONLY for mutating UAV (`rw_slab_buf`), NOT read-only SRV
+        // (`ro_slab_buf`): `#1051` + `#1054` keep unshadowed read-only UMA slabs readable via
+        // `VA_ENTRY_FLAG_WRITE_PROTECTED` without allocating gigabytes of shadow VRAM.
         match diag_compute_psb_shadow_decision(
             true,
             false,
@@ -1718,20 +1722,24 @@ fn shadow_arena_mutating_va_translated_shadows_all_uma_and_binds_shadow_safe_va_
             Some(shadow_arena.as_ref()),
         ) {
             DiagComputePsbDecision::NeedsShadows(ids) => {
-                assert!(ids.contains(&rw_slab_buf), "missing mutating UMA slab");
-                assert!(ids.contains(&ro_slab_buf), "missing read-only UMA slab");
+                assert_eq!(
+                    ids,
+                    vec![rw_slab_buf],
+                    "only mutating UMA slab needs shadow"
+                );
+                assert!(!ids.contains(&ro_slab_buf));
                 assert!(!ids.contains(&unshadowed_slab_buf));
             }
-            _ => panic!("expected NeedsShadows for both bound UMA slabs"),
+            _ => panic!("expected NeedsShadows for mutating UMA slab"),
         }
     }
 
-    // Dispatch: creates shadows for both bound UMA slabs, binds shadow-safe VA table.
+    // Dispatch: creates shadow ONLY for mutating UMA slab, binds shadow-safe VA table.
     unsafe {
         cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None);
     }
     assert_eq!(test_host.captured_dispatches.lock().unwrap().len(), 1);
-    assert!(shadow_arena.has_current_shadow(ro_slab_buf));
+    assert!(!shadow_arena.has_current_shadow(ro_slab_buf));
     assert!(shadow_arena.has_current_shadow(rw_slab_buf));
     assert!(!shadow_arena.has_current_shadow(unshadowed_slab_buf));
 
@@ -1744,7 +1752,6 @@ fn shadow_arena_mutating_va_translated_shadows_all_uma_and_binds_shadow_safe_va_
     let safe_snap = va_table
         .latest_shadow_safe_snapshot()
         .expect("shadow-safe snapshot");
-    let ro_shadow_bda = shadow_arena.get(ro_slab_buf).unwrap().chunks[0].shadow_bda;
     let rw_shadow_bda = shadow_arena.get(rw_slab_buf).unwrap().chunks[0].shadow_bda;
     assert!(matches!(
         safe_snap.lookup_guest_va(dev_va + 64, 4),
@@ -1752,12 +1759,24 @@ fn shadow_arena_mutating_va_translated_shadows_all_uma_and_binds_shadow_safe_va_
             if host_bda == dev_bda + 64
                 && (flags & crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
     ));
+    // Unshadowed read-only SRV slab stays readable (`host_bda == ro_slab_bda + 256`) and
+    // write-protected (`VA_ENTRY_FLAG_WRITE_PROTECTED != 0`, so writes route to `sink_sentinel`).
     assert!(matches!(
         safe_snap.lookup_guest_va(ro_slab_va + 256, 4),
         VaLookupResult::Hit { host_bda, flags, .. }
-            if host_bda == ro_shadow_bda + 256
-                && (flags & crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
+            if host_bda == ro_slab_bda + 256
+                && (flags & crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED != 0)
     ));
+    assert!(
+        safe_snap
+            .lookup_or_sentinel(ro_slab_va + 256, 4, false, 0x5000_0000, 0x6000_0000)
+            .1
+    );
+    assert!(
+        !safe_snap
+            .lookup_or_sentinel(ro_slab_va + 256, 4, true, 0x5000_0000, 0x6000_0000)
+            .1
+    );
     assert!(matches!(
         safe_snap.lookup_guest_va(rw_slab_va + 512, 4),
         VaLookupResult::Hit { host_bda, flags, .. }
@@ -1900,6 +1919,7 @@ fn shadow_arena_pure_va_translated_mutating_requires_shadows_and_shadow_safe_va_
     let dev_buf = make_slab_buf(&*host, size);
     let dev_bda = host.buffer_address(dev_buf).unwrap();
     let ro_slab_buf = make_slab_buf(&*host, size);
+    let ro_slab_bda = host.buffer_address(ro_slab_buf).unwrap();
     let unshadowed_slab_buf = make_slab_buf(&*host, size);
     let unshadowed_slab_bda = host.buffer_address(unshadowed_slab_buf).unwrap();
 
@@ -1950,8 +1970,9 @@ fn shadow_arena_pure_va_translated_mutating_requires_shadows_and_shadow_safe_va_
     }
 
     // Bind a read-only unclamped UMA slab on param 0; pure VA-translated mutating write
-    // (`uses_guarded_mutating == false, mutating_va_translated == true`) MUST still require
-    // shadowing param 0 and bind the shadow-safe VA table (never the normal VA table).
+    // (`uses_guarded_mutating == false, mutating_va_translated == true`) MUST bind the shadow-safe
+    // VA table (never the normal VA table) while keeping the read-only SRV unshadowed and
+    // write-protected (`#1051` + `#1054`).
     unsafe {
         cmd_set_compute_root_shader_resource_view(cl.as_void_ptr(), 0, ro_slab_va + 128);
     }
@@ -1980,10 +2001,13 @@ fn shadow_arena_pure_va_translated_mutating_requires_shadows_and_shadow_safe_va_
             &rec.compute_root,
             Some(shadow_arena.as_ref()),
         ) {
-            DiagComputePsbDecision::NeedsShadows(ids) => {
-                assert_eq!(ids, vec![ro_slab_buf]);
+            DiagComputePsbDecision::Admit {
+                use_shadow_safe_va_table,
+                ..
+            } => {
+                assert!(use_shadow_safe_va_table);
             }
-            _ => panic!("expected NeedsShadows for bound UMA slab on pure VA mutating shader"),
+            _ => panic!("expected Admit with shadow-safe VA table for read-only SRV"),
         }
     }
 
@@ -1991,14 +2015,13 @@ fn shadow_arena_pure_va_translated_mutating_requires_shadows_and_shadow_safe_va_
         cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None);
     }
     assert_eq!(test_host.captured_dispatches.lock().unwrap().len(), 1);
-    assert!(shadow_arena.has_current_shadow(ro_slab_buf));
+    assert!(!shadow_arena.has_current_shadow(ro_slab_buf));
     assert!(!shadow_arena.has_current_shadow(unshadowed_slab_buf));
     cl.state.commit_pending_va_table_uploads();
     assert!(va_table.current_va_table_binding().is_none());
     let safe_snap = va_table
         .latest_shadow_safe_snapshot()
         .expect("shadow-safe snapshot committed");
-    let ro_shadow_bda = shadow_arena.get(ro_slab_buf).unwrap().chunks[0].shadow_bda;
     assert!(matches!(
         safe_snap.lookup_guest_va(dev_va, 4),
         VaLookupResult::Hit { host_bda, flags, .. }
@@ -2008,9 +2031,19 @@ fn shadow_arena_pure_va_translated_mutating_requires_shadows_and_shadow_safe_va_
     assert!(matches!(
         safe_snap.lookup_guest_va(ro_slab_va + 128, 4),
         VaLookupResult::Hit { host_bda, flags, .. }
-            if host_bda == ro_shadow_bda + 128
-                && (flags & crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
+            if host_bda == ro_slab_bda + 128
+                && (flags & crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED != 0)
     ));
+    assert!(
+        safe_snap
+            .lookup_or_sentinel(ro_slab_va + 128, 4, false, 0x5000_0000, 0x6000_0000)
+            .1
+    );
+    assert!(
+        !safe_snap
+            .lookup_or_sentinel(ro_slab_va + 128, 4, true, 0x5000_0000, 0x6000_0000)
+            .1
+    );
     assert!(matches!(
         safe_snap.lookup_guest_va(unshadowed_slab_va, 4),
         VaLookupResult::Hit { host_bda, flags, .. }
@@ -4423,31 +4456,40 @@ fn shadow_arena_loop2_readonly_uma_not_recorded_in_mutating_subranges() {
         cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None);
     }
 
-    // All 4 UMA slabs were shadowed for `shadow_safe` VA-table visibility!
-    assert!(shadow_arena.has_current_shadow(cbv_slab));
-    assert!(shadow_arena.has_current_shadow(srv_slab));
+    // ONLY the mutating UAV (`uav_slab`) is shadowed; read-only CBV/SRV UMA slabs stay unshadowed
+    // (`#1054`) and read-only (`VA_ENTRY_FLAG_WRITE_PROTECTED`, `#1051`) in `shadow_safe` VA table.
+    assert!(!shadow_arena.has_current_shadow(cbv_slab));
+    assert!(!shadow_arena.has_current_shadow(srv_slab));
     assert!(shadow_arena.has_current_shadow(uav_slab));
-    assert!(shadow_arena.has_current_shadow(placed_srv_slab));
+    assert!(!shadow_arena.has_current_shadow(placed_srv_slab));
     cl.state.commit_pending_va_table_uploads();
     let safe_snap = va_table
         .latest_shadow_safe_snapshot()
         .expect("shadow-safe VA snapshot");
+    let uav_shadow_bda = shadow_arena.get(uav_slab).unwrap().chunks[0].shadow_bda;
+    assert!(matches!(
+        safe_snap.lookup_guest_va(uav_slab_va + 1024, 4),
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == uav_shadow_bda + 1024
+                && (flags & crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
+    ));
     for (va, buf) in [
         (cbv_slab_va + 256, cbv_slab),
         (srv_slab_va + 512, srv_slab),
-        (uav_slab_va + 1024, uav_slab),
         (placed_srv_slab_va + 2048, placed_srv_slab),
     ] {
         let off = va & 0xFFFF;
-        let expected_bda = shadow_arena.get(buf).unwrap().chunks[0].shadow_bda + off;
+        let expected_bda = host.buffer_address(buf).unwrap() + off;
         assert!(matches!(
             safe_snap.lookup_guest_va(va, 4),
-            VaLookupResult::Hit { host_bda, .. } if host_bda == expected_bda
+            VaLookupResult::Hit { host_bda, flags, .. }
+                if host_bda == expected_bda
+                    && (flags & crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED != 0)
         ));
     }
 
-    // ONLY Loop 1's mutating UAV (`uav_slab`) is recorded for `bvh_validate`; Loop 2's read-only
-    // CBV/SRV slabs (`cbv_slab`, `srv_slab`, `placed_srv_slab`) MUST NOT be recorded (`#1050`)!
+    // ONLY Loop 1's mutating UAV (`uav_slab`) is recorded for `bvh_validate`; read-only CBV/SRV
+    // slabs are neither shadowed nor recorded (`#1050`, `#1054`).
     let arena_subs = shadow_arena.recorded_mutating_subranges();
     assert_eq!(arena_subs.len(), 1);
     assert_eq!(arena_subs[0].slab_id, uav_slab);
@@ -4459,8 +4501,8 @@ fn shadow_arena_loop2_readonly_uma_not_recorded_in_mutating_subranges() {
         assert_eq!(rec.recorded_mutating_shadow_subranges[0].slab_offset, 1024);
     }
 
-    // Pure VA-translated mutating shader (`mutating_root_param_mask == 0`) with a read-only UMA SRV:
-    // shadows `pure_ro_slab` for VA-table visibility WITHOUT adding ANY entry to mutating subranges!
+    // Pure VA-translated mutating shader (`mutating_root_param_mask == 0`) with a read-only UMA SRV
+    // and NO root-constant VA: keeps `pure_ro_slab` unshadowed and leaves mutating subranges empty.
     {
         let mut rec = cl.state.recording.lock().unwrap();
         rec.compute_pso_uses_guarded_mutating_psb_bitcast = false;
@@ -4472,12 +4514,12 @@ fn shadow_arena_loop2_readonly_uma_not_recorded_in_mutating_subranges() {
         cmd_set_compute_root_shader_resource_view(cl.as_void_ptr(), 1, pure_ro_slab_va + 512);
         cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None);
     }
-    assert!(shadow_arena.has_current_shadow(pure_ro_slab));
+    assert!(!shadow_arena.has_current_shadow(pure_ro_slab));
     {
         let rec = cl.state.recording.lock().unwrap();
         assert!(
             rec.recorded_mutating_shadow_subranges.is_empty(),
-            "Loop 2 read-only shadow must never populate recorded_mutating_shadow_subranges"
+            "read-only SRV must never populate recorded_mutating_shadow_subranges"
         );
         match diag_compute_psb_shadow_decision(
             true,
@@ -4489,15 +4531,13 @@ fn shadow_arena_loop2_readonly_uma_not_recorded_in_mutating_subranges() {
             &rec.compute_root,
             Some(shadow_arena.as_ref()),
         ) {
-            DiagComputePsbDecision::AdmitShadow {
-                mutating_refs,
+            DiagComputePsbDecision::Admit {
                 use_shadow_safe_va_table,
                 ..
             } => {
-                assert!(mutating_refs.is_empty());
                 assert!(use_shadow_safe_va_table);
             }
-            _ => panic!("expected AdmitShadow with empty mutating_refs for read-only Loop 2"),
+            _ => panic!("expected Admit with shadow-safe VA table for read-only SRV"),
         }
     }
     // Arena-wide subranges remain strictly the 1 Loop 1 UAV (pure_ro_slab never added).
@@ -4615,4 +4655,610 @@ fn try_query_shadowed_guest_va_resolves_sparse_aliases_eviction_and_contention()
     buffer_addrs.remove_by_id(slab_buf);
     assert_eq!(try_query_shadowed_guest_va(dest_va + 128), Some(false));
     assert_eq!(try_query_shadowed_guest_va(backing_va + 4096), Some(false));
+}
+
+#[test]
+fn shadow_arena_root_constant_64bit_va_scan_shadows_direct_and_sparse_alias_slabs() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let (test_host, buffer_addrs, _reaper, shadow_arena, va_table, rt_control, cl) =
+        setup_shadow_harness(1024 * 1024);
+    let host: Arc<dyn HostGpu> = test_host.clone();
+    rt_control.set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
+
+    let size = 65536u64;
+    let direct_rc_slab_va = 0x2_1000_0000u64;
+    let sparse_backing_va = 0x2_2000_0000u64;
+    let sparse_dest_va = 0x2_3000_0000u64;
+    let dev_va = 0x2_4000_0000u64;
+    let ro_srv_slab_va = 0x2_5000_0000u64;
+    let already_shadowed_va = 0x2_6000_0000u64;
+
+    let direct_rc_slab = make_slab_buf(&*host, size);
+    let sparse_backing_slab = make_slab_buf(&*host, size);
+    let dev_buf = make_slab_buf(&*host, size);
+    let ro_srv_slab = make_slab_buf(&*host, size);
+    let ro_srv_bda = host.buffer_address(ro_srv_slab).unwrap();
+    let already_shadowed_slab = make_slab_buf(&*host, size);
+
+    buffer_addrs.insert_uma_slab(direct_rc_slab_va, size, direct_rc_slab);
+    buffer_addrs.insert_uma_slab(sparse_backing_va, size, sparse_backing_slab);
+    buffer_addrs.apply_page_mapping_ops(&[crate::exports::XboxPageMappingOp::Map {
+        dest_va: sparse_dest_va,
+        backing_va: sparse_backing_va,
+        byte_len: size,
+    }]);
+    buffer_addrs.insert(dev_va, size, dev_buf); // non-UMA device buffer
+    buffer_addrs.insert_uma_slab(ro_srv_slab_va, size, ro_srv_slab);
+    buffer_addrs.insert_uma_slab(already_shadowed_va, size, already_shadowed_slab);
+
+    // Pre-shadow `already_shadowed_slab` (simulating an earlier mutating pass) so we also verify
+    // that read-only SRVs referencing an ALREADY-shadowed slab still transparently redirect!
+    let pre_shadow = shadow_arena
+        .ensure_shadow(already_shadowed_slab)
+        .expect("pre-shadow");
+    let pre_shadow_bda = pre_shadow.entry.chunks[0].shadow_bda;
+
+    let (rs, pso) = make_dummy_compute_pipeline(
+        &host,
+        &cl.state.deferred_host_handle_reaper,
+        &[
+            gantry_host_api::pipeline::RootParameter::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 16,
+            },
+            gantry_host_api::pipeline::RootParameter::Srv {
+                shader_register: 0,
+                register_space: 0,
+            },
+            gantry_host_api::pipeline::RootParameter::Srv {
+                shader_register: 1,
+                register_space: 0,
+            },
+            gantry_host_api::pipeline::RootParameter::Constants {
+                shader_register: 1,
+                register_space: 0,
+                dword_count: 8,
+            },
+        ],
+    );
+    let root_params = vec![
+        RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 16,
+        },
+        RootParamMeta::Srv {
+            shader_register: 0,
+            register_space: 0,
+        },
+        RootParamMeta::Srv {
+            shader_register: 1,
+            register_space: 0,
+        },
+        RootParamMeta::Constants {
+            shader_register: 1,
+            register_space: 0,
+            dword_count: 8,
+        },
+    ];
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.retain_root_signature(&rs);
+        rec.compute_pso = Some(pso);
+        rec.compute_root.params = root_params.clone();
+        rec.compute_root.pso_params = Some(Arc::new(root_params));
+        rec.compute_pso_uses_va_translated_bda = true;
+        rec.compute_pso_va_table_root_param = Some(3);
+        rec.compute_pso_uses_unguarded_psb_bitcast = false;
+        rec.compute_pso_uses_guarded_mutating_psb_bitcast = false;
+        rec.compute_pso_mutating_root_param_mask = 0;
+        rec.compute_pso_mutating_unknown_root = false;
+        rec.compute_pso_mutating_va_translated = true;
+    }
+
+    // Build a 16-dword root-constant block containing:
+    // - PC[0..2]: non-VA small scalars (1, 0) & (0xFFFF, 0)
+    // - PC[2]: float 1.0f (0x3f800000)
+    // - PC[3..5] (ODD dword offset!): 64-bit guest VA into `direct_rc_slab_va + 0x120`
+    // - PC[5..7]: float/sentinel scalars (0x3f800000, 0xFFFF_FFFF)
+    // - PC[7..9]: 64-bit guest VA into `dev_va + 0x40` (non-UMA -> must NOT be shadowed!)
+    // - PC[9..11]: 64-bit guest VA into `sparse_dest_va + 0x340` (`sparse_alias` -> must shadow `sparse_backing_slab`!)
+    // - PC[11..13]: duplicate VA into `direct_rc_slab_va + 0x500` (deduplicated!)
+    // - PC[13..15]: unmapped high VA `0x7_DEAD_0000` (ignored cleanly!)
+    // - PC[15]: trailing scalar
+    let direct_target = direct_rc_slab_va + 0x120;
+    let direct_dup = direct_rc_slab_va + 0x500;
+    let dev_target = dev_va + 0x40;
+    let sparse_target = sparse_dest_va + 0x340;
+    let unmapped_va = 0x7_DEAD_0000u64;
+    let pc_words: [u32; 16] = [
+        1,
+        0,
+        0x3F80_0000,
+        direct_target as u32,
+        (direct_target >> 32) as u32,
+        0x3F80_0000,
+        u32::MAX,
+        dev_target as u32,
+        (dev_target >> 32) as u32,
+        sparse_target as u32,
+        (sparse_target >> 32) as u32,
+        direct_dup as u32,
+        (direct_dup >> 32) as u32,
+        unmapped_va as u32,
+        (unmapped_va >> 32) as u32,
+        42,
+    ];
+    unsafe {
+        cmd_set_compute_root_32bit_constants(
+            cl.as_void_ptr(),
+            0,
+            pc_words.len() as u32,
+            pc_words.as_ptr().cast(),
+            0,
+        );
+        // Also exercise single-word setter on an unrelated scalar word.
+        cmd_set_compute_root_32bit_constant(cl.as_void_ptr(), 0, 0xDEAD, 15);
+        // Bind read-only unshadowed SRV (param 1) and read-only already-shadowed SRV (param 2).
+        cmd_set_compute_root_shader_resource_view(cl.as_void_ptr(), 1, ro_srv_slab_va + 64);
+        cmd_set_compute_root_shader_resource_view(cl.as_void_ptr(), 2, already_shadowed_va + 128);
+    }
+
+    // First verify `mutating_va_translated == false` does NOT trigger root-constant shadowing.
+    {
+        let rec = cl.state.recording.lock().unwrap();
+        assert!(matches!(
+            diag_compute_psb_shadow_decision(
+                true,
+                false,
+                false,
+                0,
+                false,
+                false,
+                &rec.compute_root,
+                Some(shadow_arena.as_ref()),
+            ),
+            DiagComputePsbDecision::Admit {
+                use_shadow_safe_va_table: false,
+                ..
+            }
+        ));
+        // With `mutating_va_translated == true`, Phase 1 requests shadows for BOTH
+        // `direct_rc_slab` and `sparse_backing_slab` (deduplicated!), NOT `dev_buf` or `ro_srv_slab`.
+        match diag_compute_psb_shadow_decision(
+            true,
+            false,
+            false,
+            0,
+            false,
+            true,
+            &rec.compute_root,
+            Some(shadow_arena.as_ref()),
+        ) {
+            DiagComputePsbDecision::NeedsShadows(ids) => {
+                assert_eq!(ids, vec![direct_rc_slab, sparse_backing_slab]);
+            }
+            _ => panic!("expected NeedsShadows for direct + sparse_alias root-constant slabs"),
+        }
+    }
+
+    // Dispatch: shadows both root-constant target slabs BEFORE syncing `shadow_safe` VA table.
+    unsafe {
+        cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None);
+    }
+    assert_eq!(test_host.captured_dispatches.lock().unwrap().len(), 1);
+    assert!(shadow_arena.has_current_shadow(direct_rc_slab));
+    assert!(shadow_arena.has_current_shadow(sparse_backing_slab));
+    assert!(!shadow_arena.has_current_shadow(dev_buf));
+    assert!(!shadow_arena.has_current_shadow(ro_srv_slab));
+    assert!(shadow_arena.has_current_shadow(already_shadowed_slab));
+
+    // Verify root descriptors: unshadowed SRV (param 1) keeps original BDA, while already-shadowed
+    // SRV (param 2) transparently redirects to `pre_shadow_bda + 128`!
+    {
+        let roots = test_host.root_descriptor_calls.lock().unwrap();
+        let r1 = roots.iter().rfind(|r| r.parameter == 1).expect("ro srv");
+        let r2 = roots
+            .iter()
+            .rfind(|r| r.parameter == 2)
+            .expect("already shadowed srv");
+        assert_eq!(r1.address, ro_srv_bda + 64);
+        assert_eq!(r2.address, pre_shadow_bda + 128);
+    }
+
+    // Verify resulting `shadow_safe` VA table:
+    // - `direct_target` and `sparse_target` resolve to shadow BDAs with `WRITE_PROTECTED` CLEARED!
+    // - `ro_srv_slab_va` resolves to live `ro_srv_bda` with `WRITE_PROTECTED` SET (readable, write -> sink)!
+    // - `already_shadowed_va` resolves to `pre_shadow_bda` with `WRITE_PROTECTED` CLEARED!
+    cl.state.commit_pending_va_table_uploads();
+    let safe_snap = va_table
+        .latest_shadow_safe_snapshot()
+        .expect("shadow-safe VA snapshot");
+    let direct_shadow_bda = shadow_arena.get(direct_rc_slab).unwrap().chunks[0].shadow_bda;
+    let sparse_shadow_bda = shadow_arena.get(sparse_backing_slab).unwrap().chunks[0].shadow_bda;
+
+    assert!(matches!(
+        safe_snap.lookup_guest_va(direct_target, 4),
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == direct_shadow_bda + 0x120
+                && (flags & crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
+    ));
+    assert_eq!(
+        safe_snap
+            .lookup_or_sentinel(direct_target, 4, true, 0x5000_0000, 0x6000_0000)
+            .0,
+        direct_shadow_bda + 0x120
+    );
+    assert!(matches!(
+        safe_snap.lookup_guest_va(sparse_target, 4),
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == sparse_shadow_bda + 0x340
+                && (flags & crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
+    ));
+    assert_eq!(
+        safe_snap
+            .lookup_or_sentinel(sparse_target, 4, true, 0x5000_0000, 0x6000_0000)
+            .0,
+        sparse_shadow_bda + 0x340
+    );
+    assert!(matches!(
+        safe_snap.lookup_guest_va(ro_srv_slab_va + 64, 4),
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == ro_srv_bda + 64
+                && (flags & crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED != 0)
+    ));
+    assert!(
+        safe_snap
+            .lookup_or_sentinel(ro_srv_slab_va + 64, 4, false, 0x5000_0000, 0x6000_0000)
+            .1
+    );
+    assert!(
+        !safe_snap
+            .lookup_or_sentinel(ro_srv_slab_va + 64, 4, true, 0x5000_0000, 0x6000_0000)
+            .1
+    );
+    assert!(matches!(
+        safe_snap.lookup_guest_va(already_shadowed_va + 128, 4),
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == pre_shadow_bda + 128
+                && (flags & crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
+    ));
+}
+
+#[test]
+fn shadow_arena_copy_buffer_region_copy_resource_and_replay_routing() {
+    use crate::cmdlist::copy::{cmd_copy_buffer_region, cmd_copy_resource};
+    use crate::resource::{ResourceHandle, UploadTracker, new_resource_with_aliased_host_import};
+    use crate::types::{
+        D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
+        D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_NONE, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+    };
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let chunk_cap = 32 * 1024u64;
+    let slab_size = 80 * 1024u64; // 3 chunks: 32K, 32K, 16K
+    let (test_host, buffer_addrs, _reaper, shadow_arena, _va, rt_control, cl) =
+        setup_shadow_harness(chunk_cap);
+    let host: Arc<dyn HostGpu> = test_host.clone();
+
+    let slab_a_va = 0x2_8000_0000u64;
+    let slab_b_va = 0x2_9000_0000u64;
+    let raw_va = 0x2_A000_0000u64;
+    let raw2_va = 0x2_B000_0000u64;
+
+    let slab_a_buf = make_slab_buf(&*host, slab_size);
+    let slab_b_buf = make_slab_buf(&*host, slab_size);
+    let raw_buf = make_slab_buf(&*host, slab_size);
+    let raw2_buf = make_slab_buf(&*host, slab_size);
+
+    buffer_addrs.insert_uma_slab(slab_a_va, slab_size, slab_a_buf);
+    buffer_addrs.insert_uma_slab(slab_b_va, slab_size, slab_b_buf);
+    buffer_addrs.insert(raw_va, slab_size, raw_buf);
+    buffer_addrs.insert(raw2_va, slab_size, raw2_buf);
+
+    let shadow_a = shadow_arena
+        .ensure_shadow(slab_a_buf)
+        .expect("shadow slab_a")
+        .entry;
+    let shadow_b = shadow_arena
+        .ensure_shadow(slab_b_buf)
+        .expect("shadow slab_b")
+        .entry;
+    assert_eq!(shadow_a.chunks.len(), 3);
+    assert_eq!(shadow_b.chunks.len(), 3);
+
+    let tracker = Arc::new(UploadTracker::default());
+    let owner: Arc<dyn std::any::Any + Send + Sync> = Arc::new(());
+    let make_buf_res = |buf_id: BufferId, host_off: u64, width: u64, va: u64| {
+        let desc = D3D12_RESOURCE_DESC {
+            dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            alignment: 0,
+            width,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: DXGI_FORMAT_UNKNOWN,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        new_resource_with_aliased_host_import(
+            Arc::clone(&host),
+            ResourceHandle::Buffer(buf_id),
+            host_off,
+            desc,
+            D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+            D3D12_HEAP_FLAG_NONE,
+            MemoryClass::Upload,
+            va,
+            &tracker,
+            va as usize,
+            Arc::clone(&owner),
+        )
+    };
+
+    let slab_a_res = make_buf_res(slab_a_buf, 0, slab_size, slab_a_va);
+    let slab_b_res = make_buf_res(slab_b_buf, 0, slab_size, slab_b_va);
+    let raw_res = make_buf_res(raw_buf, 0, slab_size, raw_va);
+    let raw2_res = make_buf_res(raw2_buf, 0, slab_size, raw2_va);
+    let placed_a_res = make_buf_res(slab_a_buf, 28 * 1024, 12 * 1024, slab_a_va + 28 * 1024);
+    let placed_raw_res = make_buf_res(raw_buf, 4096, 12 * 1024, raw_va + 4096);
+
+    // 1. Default `Off` mode: zero redirection even when shadow entries exist.
+    rt_control.set_diag_psb_uma_mode(DiagPsbUmaMode::Off);
+    test_host.captured_buffer_copies.lock().unwrap().clear();
+    unsafe {
+        cmd_copy_buffer_region(
+            cl.as_void_ptr(),
+            slab_a_res.as_void_ptr(),
+            1024,
+            raw_res.as_void_ptr(),
+            2048,
+            4096,
+        );
+    }
+    {
+        let copies = test_host.captured_buffer_copies.lock().unwrap();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].src.buffer, raw_buf);
+        assert_eq!(copies[0].dst_buffer, slab_a_buf);
+    }
+
+    // Switch to `ShadowArena` mode.
+    rt_control.set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
+
+    // 2. Unshadowed -> unshadowed fast path stays a single direct copy.
+    test_host.captured_buffer_copies.lock().unwrap().clear();
+    unsafe {
+        cmd_copy_buffer_region(
+            cl.as_void_ptr(),
+            raw2_res.as_void_ptr(),
+            512,
+            raw_res.as_void_ptr(),
+            256,
+            8192,
+        );
+    }
+    {
+        let copies = test_host.captured_buffer_copies.lock().unwrap();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].src.buffer, raw_buf);
+        assert_eq!(copies[0].src.offset, 256);
+        assert_eq!(copies[0].dst_buffer, raw2_buf);
+        assert_eq!(copies[0].dst_offset, 512);
+        assert_eq!(copies[0].src.size, 8192);
+    }
+
+    // 3. Raw -> shadowed slab crossing ALL 3 chunks (offset 24K, len 48K -> 8K in c0, 32K in c1, 8K in c2).
+    test_host.captured_buffer_copies.lock().unwrap().clear();
+    unsafe {
+        cmd_copy_buffer_region(
+            cl.as_void_ptr(),
+            slab_a_res.as_void_ptr(),
+            24 * 1024,
+            raw_res.as_void_ptr(),
+            1024,
+            48 * 1024,
+        );
+    }
+    {
+        let copies = test_host.captured_buffer_copies.lock().unwrap();
+        assert_eq!(copies.len(), 3);
+        assert_eq!(copies[0].src.buffer, raw_buf);
+        assert_eq!(copies[0].src.offset, 1024);
+        assert_eq!(copies[0].src.size, 8 * 1024);
+        assert_eq!(copies[0].dst_buffer, shadow_a.chunks[0].buffer_id);
+        assert_eq!(copies[0].dst_offset, 24 * 1024);
+
+        assert_eq!(copies[1].src.buffer, raw_buf);
+        assert_eq!(copies[1].src.offset, 1024 + 8 * 1024);
+        assert_eq!(copies[1].src.size, 32 * 1024);
+        assert_eq!(copies[1].dst_buffer, shadow_a.chunks[1].buffer_id);
+        assert_eq!(copies[1].dst_offset, 0);
+
+        assert_eq!(copies[2].src.buffer, raw_buf);
+        assert_eq!(copies[2].src.offset, 1024 + 40 * 1024);
+        assert_eq!(copies[2].src.size, 8 * 1024);
+        assert_eq!(copies[2].dst_buffer, shadow_a.chunks[2].buffer_id);
+        assert_eq!(copies[2].dst_offset, 0);
+    }
+
+    // 4. Shadowed slab -> raw buffer crossing chunk 0 -> chunk 1 boundary (offset 28K, len 12K).
+    test_host.captured_buffer_copies.lock().unwrap().clear();
+    unsafe {
+        cmd_copy_buffer_region(
+            cl.as_void_ptr(),
+            raw_res.as_void_ptr(),
+            4096,
+            slab_a_res.as_void_ptr(),
+            28 * 1024,
+            12 * 1024,
+        );
+    }
+    {
+        let copies = test_host.captured_buffer_copies.lock().unwrap();
+        assert_eq!(copies.len(), 2);
+        assert_eq!(copies[0].src.buffer, shadow_a.chunks[0].buffer_id);
+        assert_eq!(copies[0].src.offset, 28 * 1024);
+        assert_eq!(copies[0].src.size, 4 * 1024);
+        assert_eq!(copies[0].dst_buffer, raw_buf);
+        assert_eq!(copies[0].dst_offset, 4096);
+
+        assert_eq!(copies[1].src.buffer, shadow_a.chunks[1].buffer_id);
+        assert_eq!(copies[1].src.offset, 0);
+        assert_eq!(copies[1].src.size, 8 * 1024);
+        assert_eq!(copies[1].dst_buffer, raw_buf);
+        assert_eq!(copies[1].dst_offset, 4096 + 4 * 1024);
+    }
+
+    // 5. Shadowed slab -> shadowed slab with mismatched chunk alignments:
+    //    src = slab_a[16K .. 56K) (splits at 32K -> 16K in c0, 24K in c1)
+    //    dst = slab_b[24K .. 64K) (splits at 32K -> 8K in c0, 32K in c1)
+    //    Combined spans: 8K (a.c0->b.c0), 8K (a.c0->b.c1), 24K (a.c1->b.c1)!
+    test_host.captured_buffer_copies.lock().unwrap().clear();
+    unsafe {
+        cmd_copy_buffer_region(
+            cl.as_void_ptr(),
+            slab_b_res.as_void_ptr(),
+            24 * 1024,
+            slab_a_res.as_void_ptr(),
+            16 * 1024,
+            40 * 1024,
+        );
+    }
+    {
+        let copies = test_host.captured_buffer_copies.lock().unwrap();
+        assert_eq!(copies.len(), 3);
+        assert_eq!(copies[0].src.buffer, shadow_a.chunks[0].buffer_id);
+        assert_eq!(copies[0].src.offset, 16 * 1024);
+        assert_eq!(copies[0].src.size, 8 * 1024);
+        assert_eq!(copies[0].dst_buffer, shadow_b.chunks[0].buffer_id);
+        assert_eq!(copies[0].dst_offset, 24 * 1024);
+
+        assert_eq!(copies[1].src.buffer, shadow_a.chunks[0].buffer_id);
+        assert_eq!(copies[1].src.offset, 24 * 1024);
+        assert_eq!(copies[1].src.size, 8 * 1024);
+        assert_eq!(copies[1].dst_buffer, shadow_b.chunks[1].buffer_id);
+        assert_eq!(copies[1].dst_offset, 0);
+
+        assert_eq!(copies[2].src.buffer, shadow_a.chunks[1].buffer_id);
+        assert_eq!(copies[2].src.offset, 0);
+        assert_eq!(copies[2].src.size, 24 * 1024);
+        assert_eq!(copies[2].dst_buffer, shadow_b.chunks[1].buffer_id);
+        assert_eq!(copies[2].dst_offset, 8 * 1024);
+    }
+
+    // 6. Buffer-to-buffer `cmd_copy_resource` (placed subresource on shadowed `slab_a` -> `placed_raw_res`
+    //    and `placed_raw_res` -> `placed_a_res`, crossing chunk 0 -> chunk 1!).
+    test_host.captured_buffer_copies.lock().unwrap().clear();
+    unsafe {
+        cmd_copy_resource(
+            cl.as_void_ptr(),
+            placed_raw_res.as_void_ptr(),
+            placed_a_res.as_void_ptr(),
+        );
+        cmd_copy_resource(
+            cl.as_void_ptr(),
+            placed_a_res.as_void_ptr(),
+            placed_raw_res.as_void_ptr(),
+        );
+    }
+    {
+        let copies = test_host.captured_buffer_copies.lock().unwrap();
+        assert_eq!(copies.len(), 4);
+        // CopyResource 1: shadow_a[28K..40K] -> raw[4K..16K]
+        assert_eq!(copies[0].src.buffer, shadow_a.chunks[0].buffer_id);
+        assert_eq!(copies[0].src.offset, 28 * 1024);
+        assert_eq!(copies[0].src.size, 4 * 1024);
+        assert_eq!(copies[0].dst_buffer, raw_buf);
+        assert_eq!(copies[0].dst_offset, 4096);
+        assert_eq!(copies[1].src.buffer, shadow_a.chunks[1].buffer_id);
+        assert_eq!(copies[1].src.offset, 0);
+        assert_eq!(copies[1].src.size, 8 * 1024);
+        assert_eq!(copies[1].dst_buffer, raw_buf);
+        assert_eq!(copies[1].dst_offset, 4096 + 4 * 1024);
+        // CopyResource 2: raw[4K..16K] -> shadow_a[28K..40K]
+        assert_eq!(copies[2].src.buffer, raw_buf);
+        assert_eq!(copies[2].src.offset, 4096);
+        assert_eq!(copies[2].src.size, 4 * 1024);
+        assert_eq!(copies[2].dst_buffer, shadow_a.chunks[0].buffer_id);
+        assert_eq!(copies[2].dst_offset, 28 * 1024);
+        assert_eq!(copies[3].src.buffer, raw_buf);
+        assert_eq!(copies[3].src.offset, 4096 + 4 * 1024);
+        assert_eq!(copies[3].src.size, 8 * 1024);
+        assert_eq!(copies[3].dst_buffer, shadow_a.chunks[1].buffer_id);
+        assert_eq!(copies[3].dst_offset, 0);
+    }
+
+    // 7. Out-of-range copy against a shadowed slab fails closed (`GpuError::OutOfRange`).
+    assert_eq!(
+        shadow_arena.plan_shadow_aware_buffer_copies(
+            slab_a_buf,
+            slab_size - 1024,
+            raw_buf,
+            0,
+            2048,
+        ),
+        Err(GpuError::OutOfRange)
+    );
+
+    // 8. Replay materialization (`replay_ops_with_boundary_and_va`) resolves `ReplayOp::CopyBuffer`
+    //    against live shadow chunks, and falls back to the raw buffer cleanly after eviction!
+    let orig_copy = gantry_host_api::command::BufferCopy::new(
+        gantry_host_api::command::BufferRange::new(slab_a_buf, 28 * 1024, 12 * 1024),
+        raw_buf,
+        0,
+    );
+    test_host.captured_buffer_copies.lock().unwrap().clear();
+    let replay_cl = host.create_command_list(CommandListKind::Graphics).unwrap();
+    replay_ops_with_boundary_and_va(
+        &*host,
+        replay_cl,
+        CommandListKind::Graphics,
+        &[ReplayOp::CopyBuffer(orig_copy)],
+        &mut None,
+        None,
+        None,
+        Some(shadow_arena.as_ref()),
+        true,
+    )
+    .expect("replay shadow copy ok");
+    host.destroy_command_list(replay_cl);
+    {
+        let copies = test_host.captured_buffer_copies.lock().unwrap();
+        assert_eq!(copies.len(), 2);
+        assert_eq!(copies[0].src.buffer, shadow_a.chunks[0].buffer_id);
+        assert_eq!(copies[1].src.buffer, shadow_a.chunks[1].buffer_id);
+    }
+
+    assert!(shadow_arena.evict_shadow(slab_a_buf));
+    test_host.captured_buffer_copies.lock().unwrap().clear();
+    let replay_cl2 = host.create_command_list(CommandListKind::Graphics).unwrap();
+    replay_ops_with_boundary_and_va(
+        &*host,
+        replay_cl2,
+        CommandListKind::Graphics,
+        &[ReplayOp::CopyBuffer(orig_copy)],
+        &mut None,
+        None,
+        None,
+        Some(shadow_arena.as_ref()),
+        true,
+    )
+    .expect("replay after eviction ok");
+    host.destroy_command_list(replay_cl2);
+    {
+        let copies = test_host.captured_buffer_copies.lock().unwrap();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0], orig_copy);
+    }
 }
