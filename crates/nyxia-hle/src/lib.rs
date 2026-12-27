@@ -100,8 +100,8 @@ pub use tls::{
 };
 pub mod trace;
 pub use trace::{
-    clear_hle_trace, hle_trace_stderr_enabled, recent_hle_calls, record_hle_call,
-    set_hle_trace_stderr,
+    clear_hle_trace, diag_elapsed_ms, hle_trace_stderr_enabled, init_diag_clock, recent_hle_calls,
+    record_hle_call, set_hle_trace_stderr,
 };
 pub use ucrt::register_ucrt_exports;
 pub use user32::{MSG, POINT, RECT, VirtualWindowManager, WNDCLASSEXW, register_user32_exports};

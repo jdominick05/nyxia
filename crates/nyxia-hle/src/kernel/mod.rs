@@ -765,6 +765,7 @@ impl KernelContext {
         storage: StorageRoot,
         gamesave_root: Option<PathBuf>,
     ) -> Arc<Self> {
+        crate::trace::init_diag_clock();
         let threads: Arc<dyn HostThread> = Arc::from(default_thread());
         let audio = Arc::new(
             RingBufferAudio::new(48_000, 2, 32_768).expect("valid 48kHz stereo ring buffer"),

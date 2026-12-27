@@ -51,20 +51,25 @@ pub(super) struct FrameMilestoneState {
     /// `compute_dispatches`, or recorded `ExecuteIndirect` draw/dispatch) has been observed,
     /// matching [`FrameSink`] / `TimeToFirst3dTracker` semantics.
     pub(super) has_3d: bool,
-    /// `true` once any RT activity (RT builder/traversal timestamps, `diag_psb_uma_admitted`,
-    /// `diag_shadow_admitted`, or `bvh_validation.subranges_checked`) has been observed.
+    /// `true` once any RT activity (RT builder/traversal timestamps, admitted traversal
+    /// dispatches, `diag_psb_uma_admitted`, `diag_shadow_admitted`, or
+    /// `bvh_validation.subranges_checked`) has been observed.
     pub(super) has_rt: bool,
+    /// `true` once any admitted `rt_bvh_traversal` dispatch has been observed
+    /// (`observed_rt_bvh_traversal_dispatches() > 0 || rt_timestamps.traversal_dispatches > 0`).
+    pub(super) has_rt_traversal: bool,
 }
 
 impl FrameMilestoneState {
-    /// Pure milestone classifier from plain-data snapshots (unit-testable without global state).
-    #[cfg(test)]
+    /// Pure milestone classifier from plain-data snapshots (used directly by both live
+    /// sampling and unit tests so production and test classification cannot diverge).
     #[must_use]
     pub(super) fn from_snapshots(
         milestones: &GpuExecutionMilestonesSnapshot,
         execute_indirect: &crate::trace::ExecuteIndirectTelemetrySnapshot,
         rt_timestamps: Option<&crate::rt_control::RtTimestampsSnapshot>,
         bvh_validation: Option<&crate::rt_control::BvhValidationSnapshot>,
+        observed_rt_bvh_traversal_dispatches: u64,
     ) -> Self {
         let has_3d = milestones.draw_calls > 0
             || milestones.mesh_draws_recorded > 0
@@ -73,12 +78,18 @@ impl FrameMilestoneState {
             || execute_indirect.draw_indexed.recorded > 0
             || execute_indirect.dispatch.recorded > 0
             || execute_indirect.dispatch_mesh.recorded > 0;
-        let has_rt = milestones.diag_psb_uma_admitted > 0
+        let has_rt_traversal = observed_rt_bvh_traversal_dispatches > 0
+            || rt_timestamps.is_some_and(|rt| rt.traversal_dispatches > 0);
+        let has_rt = has_rt_traversal
+            || milestones.diag_psb_uma_admitted > 0
             || milestones.diag_shadow_admitted > 0
-            || rt_timestamps
-                .is_some_and(|rt| rt.builder_dispatches > 0 || rt.traversal_dispatches > 0)
+            || rt_timestamps.is_some_and(|rt| rt.builder_dispatches > 0)
             || bvh_validation.is_some_and(|bv| bv.subranges_checked > 0);
-        Self { has_3d, has_rt }
+        Self {
+            has_3d,
+            has_rt,
+            has_rt_traversal,
+        }
     }
 }
 
@@ -87,6 +98,7 @@ pub(super) struct InspectStateMachine {
     phase: MachinePhase,
     frames_since_3d: Option<u64>,
     frames_since_rt: Option<u64>,
+    frames_since_rt_traversal: Option<u64>,
 }
 
 impl InspectStateMachine {
@@ -95,6 +107,7 @@ impl InspectStateMachine {
             phase: MachinePhase::Armed,
             frames_since_3d: None,
             frames_since_rt: None,
+            frames_since_rt_traversal: None,
         }
     }
 
@@ -104,6 +117,10 @@ impl InspectStateMachine {
 
     pub(super) const fn needs_rt_poll(&self) -> bool {
         matches!(self.phase, MachinePhase::Armed) && self.frames_since_rt.is_none()
+    }
+
+    pub(super) const fn needs_rt_traversal_poll(&self) -> bool {
+        matches!(self.phase, MachinePhase::Armed) && self.frames_since_rt_traversal.is_none()
     }
 
     pub(super) fn step(
@@ -125,6 +142,11 @@ impl InspectStateMachine {
                 } else if milestones.has_rt {
                     self.frames_since_rt = Some(0);
                 }
+                if let Some(count) = self.frames_since_rt_traversal.as_mut() {
+                    *count = count.saturating_add(1);
+                } else if milestones.has_rt_traversal {
+                    self.frames_since_rt_traversal = Some(0);
+                }
 
                 let frame_ready = config
                     .trigger_frame
@@ -135,7 +157,13 @@ impl InspectStateMachine {
                 let after_rt_ready = config
                     .trigger_after_rt_frames
                     .is_some_and(|target| self.frames_since_rt.is_some_and(|n| n >= target));
-                let non_file_ready = frame_ready || after_3d_ready || after_rt_ready;
+                let after_rt_traversal_ready = config
+                    .trigger_after_rt_traversal_frames
+                    .is_some_and(|target| {
+                        self.frames_since_rt_traversal.is_some_and(|n| n >= target)
+                    });
+                let non_file_ready =
+                    frame_ready || after_3d_ready || after_rt_ready || after_rt_traversal_ready;
                 let file_ready =
                     !non_file_ready && config.trigger_file.is_some() && poll_trigger_file();
                 if non_file_ready || file_ready {
@@ -183,11 +211,12 @@ pub(super) fn inspect_config() -> Option<&'static FrameInspectConfig> {
             PHASE.store(initial_phase, Ordering::Release);
             if let Some(ref c) = cfg {
                 emit_inspect_line(&format!(
-                    "[nyxia-d3d12] frame_inspect action=init trigger_frame={:?} trigger_file={} trigger_after_3d_frames={:?} trigger_after_rt_frames={:?} max_bytes={} png_targets={} exit_after_capture={} watch_tex_ids={} watch_desc_slots={} watch_psos={}",
+                    "[nyxia-d3d12] frame_inspect action=init trigger_frame={:?} trigger_file={} trigger_after_3d_frames={:?} trigger_after_rt_frames={:?} trigger_after_rt_traversal_frames={:?} max_bytes={} png_targets={} exit_after_capture={} watch_tex_ids={} watch_desc_slots={} watch_psos={}",
                     c.trigger_frame,
                     c.trigger_file.is_some(),
                     c.trigger_after_3d_frames,
                     c.trigger_after_rt_frames,
+                    c.trigger_after_rt_traversal_frames,
                     c.max_bytes,
                     c.png_targets,
                     c.exit_after_capture,
@@ -307,30 +336,55 @@ fn sample_live_frame_milestones(
     config: &FrameInspectConfig,
     needs_3d: bool,
     needs_rt: bool,
+    needs_rt_traversal: bool,
 ) -> FrameMilestoneState {
-    let has_3d = if needs_3d && config.trigger_after_3d_frames.is_some() {
-        crate::trace::observed_gpu_draw_and_dispatch_count() > 0
+    let poll_3d = needs_3d && config.trigger_after_3d_frames.is_some();
+    let poll_rt = needs_rt && config.trigger_after_rt_frames.is_some();
+    let poll_rt_traversal =
+        needs_rt_traversal && config.trigger_after_rt_traversal_frames.is_some();
+    if !poll_3d && !poll_rt && !poll_rt_traversal {
+        return FrameMilestoneState::default();
+    }
+
+    let milestones = if poll_3d || poll_rt {
+        crate::trace::snapshot_gpu_execution_milestones()
     } else {
-        false
+        GpuExecutionMilestonesSnapshot::default()
     };
-    let has_rt = if needs_rt && config.trigger_after_rt_frames.is_some() {
-        let gm = crate::trace::gpu_execution_milestones();
-        if gm.diag_psb_uma_admitted.load(Ordering::Relaxed) > 0
-            || gm.diag_shadow_admitted.load(Ordering::Relaxed) > 0
-        {
-            true
-        } else {
-            let rt_ts = crate::rt_control::snapshot_global_rt_timestamps();
-            if rt_ts.builder_dispatches > 0 || rt_ts.traversal_dispatches > 0 {
-                true
-            } else {
-                crate::rt_control::snapshot_global_bvh_validation().subranges_checked > 0
-            }
-        }
+    let execute_indirect = if poll_3d {
+        crate::trace::snapshot_execute_indirect_telemetry()
     } else {
-        false
+        crate::trace::ExecuteIndirectTelemetrySnapshot::default()
     };
-    FrameMilestoneState { has_3d, has_rt }
+    let observed_traversal = if poll_rt || poll_rt_traversal {
+        crate::rt_control::observed_rt_bvh_traversal_dispatches()
+    } else {
+        0
+    };
+    // Avoid harvesting global RT timestamp collectors or locking BVH validation when
+    // lock-free atomic counters already satisfy the active milestone trigger(s).
+    let rt_ts_needed = (poll_rt_traversal && observed_traversal == 0)
+        || (poll_rt
+            && observed_traversal == 0
+            && milestones.diag_psb_uma_admitted == 0
+            && milestones.diag_shadow_admitted == 0);
+    let rt_timestamps = rt_ts_needed.then(crate::rt_control::snapshot_global_rt_timestamps);
+    let bvh_val_needed = poll_rt
+        && observed_traversal == 0
+        && milestones.diag_psb_uma_admitted == 0
+        && milestones.diag_shadow_admitted == 0
+        && rt_timestamps
+            .as_ref()
+            .is_none_or(|rt| rt.builder_dispatches == 0 && rt.traversal_dispatches == 0);
+    let bvh_validation = bvh_val_needed.then(crate::rt_control::snapshot_global_bvh_validation);
+
+    FrameMilestoneState::from_snapshots(
+        &milestones,
+        &execute_indirect,
+        rt_timestamps.as_ref(),
+        bvh_validation.as_ref(),
+        observed_traversal,
+    )
 }
 
 fn on_frame_presented(
@@ -341,11 +395,15 @@ fn on_frame_presented(
     sink: Option<&FrameSink>,
 ) {
     let op_guard = INSPECT_OP_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let (needs_3d, needs_rt) = {
+    let (needs_3d, needs_rt, needs_rt_traversal) = {
         let st = STATE.lock().unwrap_or_else(|p| p.into_inner());
-        (st.needs_3d_poll(), st.needs_rt_poll())
+        (
+            st.needs_3d_poll(),
+            st.needs_rt_poll(),
+            st.needs_rt_traversal_poll(),
+        )
     };
-    let milestones = sample_live_frame_milestones(config, needs_3d, needs_rt);
+    let milestones = sample_live_frame_milestones(config, needs_3d, needs_rt, needs_rt_traversal);
     let action = {
         let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
         st.step(frame_index, config, milestones, || {

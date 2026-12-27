@@ -68,6 +68,11 @@ pub(crate) struct FrameInspectConfig {
     /// (RT builder/traversal timestamps, `diag_psb_uma_admitted`, `diag_shadow_admitted`, or
     /// `bvh_validation.subranges_checked`) is observed (`0` triggers immediately on that present).
     pub(crate) trigger_after_rt_frames: Option<u64>,
+    /// Optional RT traversal-milestone trigger: arm capture `N` presented frames after the first
+    /// admitted `rt_bvh_traversal` dispatch (`observed_rt_bvh_traversal_dispatches() > 0 ||
+    /// rt_timestamps.traversal_dispatches > 0`) is observed, ignoring builder-only (`rt_va_builder`)
+    /// activity (`0` triggers immediately on that present).
+    pub(crate) trigger_after_rt_traversal_frames: Option<u64>,
     pub(crate) max_bytes: u64,
     pub(crate) png_targets: usize,
     pub(crate) exit_after_capture: bool,
@@ -156,8 +161,9 @@ pub(crate) fn parse_watch_psos(raw: &str) -> Vec<u64> {
 ///
 /// Requires `NYXIA_FRAME_INSPECT_OUT` and at least one trigger
 /// (`NYXIA_FRAME_INSPECT_TRIGGER_FILE`, `NYXIA_FRAME_INSPECT_FRAME`,
-/// `NYXIA_FRAME_INSPECT_TRIGGER_AFTER_3D_FRAMES`, or
-/// `NYXIA_FRAME_INSPECT_TRIGGER_AFTER_RT_FRAMES`).
+/// `NYXIA_FRAME_INSPECT_TRIGGER_AFTER_3D_FRAMES`,
+/// `NYXIA_FRAME_INSPECT_TRIGGER_AFTER_RT_FRAMES`, or
+/// `NYXIA_FRAME_INSPECT_TRIGGER_AFTER_RT_TRAVERSAL_FRAMES`).
 pub(crate) fn parse_frame_inspect_config(
     get_env: impl Fn(&str) -> Option<String>,
 ) -> Option<FrameInspectConfig> {
@@ -173,11 +179,15 @@ pub(crate) fn parse_frame_inspect_config(
         .and_then(|v| v.trim().parse::<u64>().ok());
     let trigger_after_rt_frames = get_env("NYXIA_FRAME_INSPECT_TRIGGER_AFTER_RT_FRAMES")
         .and_then(|v| v.trim().parse::<u64>().ok());
+    let trigger_after_rt_traversal_frames =
+        get_env("NYXIA_FRAME_INSPECT_TRIGGER_AFTER_RT_TRAVERSAL_FRAMES")
+            .and_then(|v| v.trim().parse::<u64>().ok());
 
     if trigger_file.is_none()
         && trigger_frame.is_none()
         && trigger_after_3d_frames.is_none()
         && trigger_after_rt_frames.is_none()
+        && trigger_after_rt_traversal_frames.is_none()
     {
         return None;
     }
@@ -208,6 +218,7 @@ pub(crate) fn parse_frame_inspect_config(
         trigger_frame,
         trigger_after_3d_frames,
         trigger_after_rt_frames,
+        trigger_after_rt_traversal_frames,
         max_bytes,
         png_targets,
         exit_after_capture,

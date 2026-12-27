@@ -1,6 +1,8 @@
 //! Clean-room bounded HLE call-trace ring buffer with optional stderr echo.
 
 use std::collections::VecDeque;
+#[cfg(windows)]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -72,6 +74,64 @@ static HLE_CAPPED_TRACE_COUNTS: [AtomicUsize; HLE_TRACE_CATEGORY_COUNT] =
     [const { AtomicUsize::new(0) }; HLE_TRACE_CATEGORY_COUNT];
 static HLE_TRACE_START: OnceLock<Instant> = OnceLock::new();
 static HLE_TRACE_RING: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+
+#[cfg(windows)]
+static DIAG_CLOCK_START_MS: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(windows))]
+static DIAG_CLOCK_START: OnceLock<Instant> = OnceLock::new();
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetTickCount64() -> u64;
+}
+
+/// Eagerly initialize the shared process-wide monotonic diagnostic clock baseline used to emit
+/// correlated `t_ms=<u64>` timestamps across `[nyxia-veh]`, `[nyxia-xmem]`, and
+/// `[nyxia-kernel] worker_fault_recovery`.
+///
+/// Lock-free and allocation-free on Windows (`GetTickCount64` + `AtomicU64`), so it is safe to
+/// invoke from any context including VEH setup and `KernelContext` creation. Calling it multiple
+/// times preserves the earliest baseline so timestamps remain strictly monotonic across emitters.
+pub fn init_diag_clock() {
+    #[cfg(windows)]
+    {
+        // SAFETY: `GetTickCount64` is lock-free, allocation-free, and always safe on Windows.
+        let now = unsafe { GetTickCount64() }.max(1);
+        let _ = DIAG_CLOCK_START_MS.compare_exchange(0, now, Ordering::AcqRel, Ordering::Acquire);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = DIAG_CLOCK_START.get_or_init(Instant::now);
+    }
+}
+
+/// Return monotonic elapsed milliseconds since [`init_diag_clock`] (lazily initializing the shared
+/// baseline if not yet initialized).
+///
+/// Lock-free and allocation-free on Windows (`GetTickCount64` + `AtomicU64`), making it 100% safe
+/// to call directly inside Windows vectored exception handlers (`[nyxia-veh]`).
+#[inline]
+#[must_use]
+pub fn diag_elapsed_ms() -> u64 {
+    #[cfg(windows)]
+    {
+        // SAFETY: `GetTickCount64` is lock-free, allocation-free, and always safe on Windows.
+        let now = unsafe { GetTickCount64() }.max(1);
+        let start =
+            match DIAG_CLOCK_START_MS.compare_exchange(0, now, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => now,
+                Err(existing) => existing,
+            };
+        now.saturating_sub(start)
+    }
+    #[cfg(not(windows))]
+    {
+        let start = DIAG_CLOCK_START.get_or_init(Instant::now);
+        u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+}
 
 #[cfg(test)]
 pub(crate) fn lock_trace_for_test() -> std::sync::MutexGuard<'static, ()> {
@@ -386,5 +446,14 @@ mod tests {
 
         clear_hle_trace();
         set_hle_trace_stderr(prev);
+    }
+
+    #[test]
+    fn shared_diag_clock_is_monotonic_and_idempotent() {
+        init_diag_clock();
+        let t0 = diag_elapsed_ms();
+        init_diag_clock();
+        let t1 = diag_elapsed_ms();
+        assert!(t1 >= t0, "diag_elapsed_ms must be monotonic ({t1} < {t0})");
     }
 }

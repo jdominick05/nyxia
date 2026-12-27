@@ -147,63 +147,11 @@ fn snapshot_pre_stop_rt_diagnostics() -> PreStopRtDiagnostics {
     }
 }
 
-/// Build a privacy-safe [`BootProbeSummary`] from a completed `--launch` GUI session.
-#[cfg_attr(not(test), allow(dead_code))]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_launch_probe_summary(
-    timed_out: bool,
-    timeout_ms: Option<u64>,
-    elapsed_ms: u64,
-    runtime_state: &RuntimeState,
-    telemetry: &LaunchSessionTelemetry,
-    trace_hle: bool,
-    recent_calls_retained: usize,
-    frames_presented: u64,
-    nonblack_outcome: &FirstNonBlackFrameDumpOutcome,
-    late_outcome: &LateFrameDumpOutcome,
-    gpu_milestones: BootGpuMilestonesSummary,
-    host_resources: Option<HostResourcesSummary>,
-    fssm_shader_compilation: FssmShaderCompilationSummary,
-    upload_flush: UploadFlushSummary,
-    resource_memory_profile: ResourceMemoryProfileSummary,
-    execute_indirect: ExecuteIndirectSummary,
-    xbox_cmdlist_ext_slots: Vec<XboxExtSlotSummary>,
-    dstorage: DStorageSummary,
-    time_to_first_3d: Option<TimeToFirst3dSummary>,
-    phase_timers: Option<PhaseTimersSummary>,
-    frame_time_stats: Option<crate::boot_summary::FrameTimeStatsSummary>,
-) -> BootProbeSummary {
-    build_launch_probe_summary_with_rt(
-        timed_out,
-        timeout_ms,
-        elapsed_ms,
-        runtime_state,
-        telemetry,
-        trace_hle,
-        recent_calls_retained,
-        frames_presented,
-        nonblack_outcome,
-        late_outcome,
-        gpu_milestones,
-        host_resources,
-        fssm_shader_compilation,
-        upload_flush,
-        resource_memory_profile,
-        execute_indirect,
-        xbox_cmdlist_ext_slots,
-        dstorage,
-        time_to_first_3d,
-        phase_timers,
-        frame_time_stats,
-        PreStopRtDiagnostics::default(),
-    )
-}
-
 /// Build a privacy-safe [`BootProbeSummary`] from a completed `--launch` GUI session using
 /// pre-stop RT diagnostic snapshots (`rt_timestamps`, `bvh_telemetry`, `bvh_validation`) captured
 /// strictly before `SessionHostGpu` revocation.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_launch_probe_summary_with_rt(
+pub(crate) fn build_launch_probe_summary(
     timed_out: bool,
     timeout_ms: Option<u64>,
     elapsed_ms: u64,
@@ -476,7 +424,7 @@ pub(crate) fn finalize_cli_launch_on_close(win: &mut TitleWindowSession, timed_o
             let xbox_cmdlist_ext_slots =
                 xbox_ext_slot_summaries_from_stats(&pre.delta_xbox_ext_slots);
             let dstorage = DStorageSummary::from_snapshot(&pre.delta_dstorage);
-            let summary = build_launch_probe_summary_with_rt(
+            let summary = build_launch_probe_summary(
                 timed_out,
                 cli_state.timeout_ms,
                 pre.elapsed_ms,
@@ -587,7 +535,7 @@ mod tests {
             }),
             ..LaunchSessionTelemetry::default()
         };
-        let summary = build_launch_probe_summary_with_rt(
+        let summary = build_launch_probe_summary(
             false,
             cli_state.timeout_ms,
             pre.elapsed_ms,
@@ -699,7 +647,7 @@ mod tests {
         nyxia_d3d12::begin_bvh_validation_session();
         nyxia_d3d12::begin_bvh_telemetry_session();
 
-        let summary = build_launch_probe_summary_with_rt(
+        let summary = build_launch_probe_summary(
             true,
             cli_state.timeout_ms,
             pre.elapsed_ms,
@@ -745,7 +693,7 @@ mod tests {
         };
         telemetry.faults =
             crate::runtime::LaunchSession::merge_veh_faults(telemetry.faults, pre_stop_live_faults);
-        let summary = build_launch_probe_summary_with_rt(
+        let summary = build_launch_probe_summary(
             true,
             Some(5000),
             5005,
