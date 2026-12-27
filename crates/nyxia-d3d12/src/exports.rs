@@ -260,6 +260,11 @@ pub type BackingAliasResolver = Arc<dyn Fn(u64, u64) -> BackingAlias + Send + Sy
 ///
 /// The backing `buffer_id` is owned and retired by the allocator (never destroyed by
 /// `UmaAutoImporter` or individual aliased `ID3D12Resource` instances).
+///
+/// # Coherency precondition
+/// `base_va` **must** equal the persistently-mapped CPU pointer returned by
+/// `HostGpu::buffer_host_ptr(buffer_id)` so D3D12 `Map` calls returning `guest_va` directly are
+/// CPU/GPU coherent without copying.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RebarSlabBacking {
     /// Host GPU buffer handle backing the entire ReBAR slab.
@@ -425,6 +430,10 @@ impl D3D12RuntimeContext {
     }
 
     /// Install or replace the optional [`RebarBackingResolver`] on this context (`#1075`).
+    ///
+    /// **Snapshot semantics:** devices snapshot this callback at device creation time. Install
+    /// (or update) it before creating an `ID3D12Device`; later changes do not affect
+    /// already-created devices.
     pub fn set_rebar_resolver(&self, resolver: Option<RebarBackingResolver>) {
         *self
             .rebar_resolver
@@ -465,6 +474,10 @@ impl D3D12RuntimeContext {
 
     /// Install or replace the optional [`GuestAllocationOriginQueryCallback`] on this context
     /// (`#1075`).
+    ///
+    /// **Snapshot semantics:** devices snapshot this callback at device creation time. Install
+    /// (or update) it before creating an `ID3D12Device`; later changes do not affect
+    /// already-created devices.
     pub fn set_allocation_origin_query(&self, query: Option<GuestAllocationOriginQueryCallback>) {
         *self
             .allocation_origin_query

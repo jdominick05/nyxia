@@ -18,13 +18,15 @@ use crate::exports::{
     GuestMemoryPinner, GuestVirtualAllocation, RebarBackingResolver, RebarSlabBacking,
     VirtualAllocationQueryCallback,
 };
+use crate::host_handle::{OwnedComputePipeline, OwnedRootSignature};
 use crate::resource::{ActiveHostImportRegistry, DeferredBufferReaper, DeviceTimeline};
 use crate::root_sig::RootParamMeta;
+use crate::rt_control::RtControlState;
 use crate::trace::RebarTelemetry;
 use crate::types::{
-    D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-    DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+    D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 use gantry_host_api::device::Features;
 use gantry_host_api::mock::MockHost;
@@ -889,4 +891,197 @@ fn validate_rebar_slab_covers_rejects_invalid_and_partial_ranges() {
     let mut bad = slab;
     bad.gpu_bda = 0;
     assert_eq!(validate_rebar_slab_covers(bad, 0x1000_0000, 256), None);
+}
+
+#[test]
+fn compute_loop1_fails_closed_without_shadow_arena_and_two_phase_counts_bypass_once() {
+    let host = Arc::new(RebarCountingHost::new());
+    let host_dyn: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+    let slab_size = 64 * 1024u64;
+    let rebar_va = 0x6000_0000usize;
+    let rebar_slab = make_rebar_slab(&*host_dyn, rebar_va, slab_size as usize);
+    let uma_va = 0x6100_0000u64;
+    let uma_buf = make_rebar_slab(&*host_dyn, uma_va as usize, slab_size as usize).buffer_id;
+    let uma_bda = host_dyn.buffer_address(uma_buf).expect("uma bda");
+
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    assert!(buffer_addrs.insert_rebar_slab(
+        rebar_va as u64,
+        slab_size,
+        rebar_slab.buffer_id,
+        rebar_slab.gpu_bda,
+    ));
+    buffer_addrs.insert_uma_slab(uma_va, slab_size, uma_buf);
+
+    let telemetry = Arc::new(RebarTelemetry::new());
+    let timeline = Arc::new(DeviceTimeline::new());
+    let buf_reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+    let handle_reaper = Arc::new(DeferredHostHandleReaper::new());
+    let rt_control = Arc::new(RtControlState::with_config(
+        crate::rt_control::RtControlConfig::default(),
+    ));
+    rt_control.set_diag_psb_uma_mode(crate::rt_control::DiagPsbUmaMode::ShadowArena);
+    let shadow_arena = Arc::new(
+        ShadowArenaOwner::new(
+            Arc::clone(&host_dyn),
+            Arc::clone(&buffer_addrs),
+            Arc::clone(&buf_reaper),
+        )
+        .with_device_timeline(Arc::clone(&timeline))
+        .with_rebar_telemetry(Arc::clone(&telemetry)),
+    );
+
+    // 1. Loop 1 MUST fail closed when `shadow_arena` is `None` (even with `size != 0`).
+    let mut rebar_only_root = PhaseRootState::default();
+    rebar_only_root.params.push(RootParamMeta::Uav {
+        shader_register: 0,
+        register_space: 0,
+    });
+    rebar_only_root.set_descriptor(
+        0,
+        rebar_slab.gpu_bda,
+        256,
+        false,
+        false,
+        Some(rebar_slab.buffer_id),
+        None,
+    );
+    rebar_only_root.mark_rebar_coherent(0);
+    let (no_sa_dec, no_sa_bypasses) = diag_compute_psb_shadow_decision_with_rebar(
+        true,
+        false,
+        true,
+        1,
+        false,
+        false,
+        &[],
+        None,
+        true,
+        true,
+        &rebar_only_root,
+        None,
+    );
+    assert!(matches!(
+        no_sa_dec,
+        DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma")
+    ));
+    assert_eq!(no_sa_bypasses, 0);
+
+    // 2. Two-phase admission with ReBAR param 0 + unshadowed UMA param 1 must count
+    //    `rebar_shadow_bypasses` exactly once (not once in Phase 1 dry-run and once in Phase 2).
+    let descriptors = Arc::new(DescriptorRegistry::new());
+    let cl = new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
+        Arc::clone(&host_dyn),
+        Arc::clone(&descriptors),
+        Arc::clone(&buffer_addrs),
+        Arc::new(RwLock::new(HashMap::new())),
+        None,
+        None,
+        Arc::clone(&handle_reaper),
+        Some(Arc::clone(&timeline)),
+        None,
+        Arc::clone(&rt_control),
+        None,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("xbox cmdlist");
+    cl.state.set_shadow_arena(Arc::clone(&shadow_arena));
+
+    let rs_id = host_dyn
+        .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[
+            gantry_host_api::pipeline::RootParameter::Uav {
+                shader_register: 0,
+                register_space: 0,
+            },
+            gantry_host_api::pipeline::RootParameter::Uav {
+                shader_register: 1,
+                register_space: 0,
+            },
+        ]))
+        .expect("root sig");
+    let rs = Arc::new(OwnedRootSignature::new(
+        Arc::clone(&host_dyn),
+        rs_id,
+        Arc::clone(&handle_reaper),
+    ));
+    let spirv: [u32; 5] = [0x0723_0203, 0x0001_0500, 0, 1, 0];
+    let pso_id = host_dyn
+        .create_compute_pipeline(&gantry_host_api::pipeline::ComputePipelineDesc::new(
+            rs_id,
+            gantry_host_api::pipeline::ShaderDesc::new(
+                gantry_host_api::pipeline::ShaderStage::Compute,
+                gantry_host_api::pipeline::ShaderCode::Spirv(&spirv),
+                "main",
+            ),
+        ))
+        .expect("compute pso");
+    let pso = Arc::new(OwnedComputePipeline::new(
+        Arc::clone(&host_dyn),
+        pso_id,
+        Arc::clone(&handle_reaper),
+    ));
+
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.retain_root_signature(&rs);
+        rec.compute_pso = Some(pso);
+        rec.compute_pso_uses_unguarded_psb_bitcast = false;
+        rec.compute_pso_uses_guarded_mutating_psb_bitcast = true;
+        rec.compute_pso_mutating_root_param_mask = 0b11;
+        rec.compute_pso_mutating_unknown_root = false;
+        rec.compute_root.params = vec![
+            RootParamMeta::Uav {
+                shader_register: 0,
+                register_space: 0,
+            },
+            RootParamMeta::Uav {
+                shader_register: 1,
+                register_space: 0,
+            },
+        ];
+        rec.compute_root.set_descriptor(
+            0,
+            rebar_slab.gpu_bda,
+            256,
+            false,
+            false,
+            Some(rebar_slab.buffer_id),
+            None,
+        );
+        rec.compute_root.mark_rebar_coherent(0);
+        rec.compute_root
+            .set_descriptor(1, uma_bda, 256, true, true, Some(uma_buf), None);
+    }
+
+    assert!(!shadow_arena.has_current_shadow(uma_buf));
+    let rec = cl.state.recording.lock().unwrap();
+    let admitted = crate::cmdlist::recording::admit_compute_psb_two_phase(
+        &cl,
+        rec,
+        crate::rt_control::DiagPsbUmaMode::ShadowArena,
+        1,
+        1,
+        1,
+        false,
+    );
+    assert!(admitted.is_some());
+    assert!(shadow_arena.has_current_shadow(uma_buf));
+    assert!(!shadow_arena.has_current_shadow(rebar_slab.buffer_id));
+    assert_eq!(telemetry.snapshot().rebar_shadow_bypasses, 1);
+    drop(admitted);
+
+    // Second dispatch (now single-phase because `uma_buf` already has a shadow) increments by 1.
+    let rec = cl.state.recording.lock().unwrap();
+    let admitted2 = crate::cmdlist::recording::admit_compute_psb_two_phase(
+        &cl,
+        rec,
+        crate::rt_control::DiagPsbUmaMode::ShadowArena,
+        1,
+        1,
+        1,
+        false,
+    );
+    assert!(admitted2.is_some());
+    assert_eq!(telemetry.snapshot().rebar_shadow_bypasses, 2);
 }

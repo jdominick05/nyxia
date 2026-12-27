@@ -528,15 +528,20 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar(
                     rebar_bypasses,
                 );
             }
-            if let Some(sa) = shadow_arena {
-                let Some(buf_id) = buf_id_opt else {
-                    return (
-                        DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma"),
-                        rebar_bypasses,
-                    );
-                };
-                let valid_rebar_bounds = sa
-                    .buffer_addrs()
+            let Some(buf_id) = buf_id_opt else {
+                return (
+                    DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma"),
+                    rebar_bypasses,
+                );
+            };
+            let Some(sa) = shadow_arena else {
+                return (
+                    DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma"),
+                    rebar_bypasses,
+                );
+            };
+            let valid_rebar_bounds =
+                sa.buffer_addrs()
                     .lookup_backing_by_id(buf_id)
                     .is_some_and(|raw| {
                         let base_bda = if raw.rebar_gpu_bda != 0 {
@@ -552,12 +557,11 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar(
                                 .and_then(|off| off.checked_add(size))
                                 .is_some_and(|end| end <= raw.size)
                     });
-                if !valid_rebar_bounds {
-                    return (
-                        DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma"),
-                        rebar_bypasses,
-                    );
-                }
+            if !valid_rebar_bounds {
+                return (
+                    DiagComputePsbDecision::Skip("guarded_mutating_psb_unclamped_uma"),
+                    rebar_bypasses,
+                );
             }
             rebar_bypasses = rebar_bypasses.saturating_add(1);
             continue;
@@ -934,7 +938,10 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
         &rec.compute_root,
         sa.map(Arc::as_ref),
     );
-    if rebar_bypasses > 0
+    // Defer bypass telemetry on `NeedsShadows` so the Phase 1 dry-run and Phase 2 re-validation
+    // never double-count the same dispatch.
+    if !matches!(decision, DiagComputePsbDecision::NeedsShadows(_))
+        && rebar_bypasses > 0
         && let Some(sa) = sa
     {
         sa.rebar_telemetry().record_shadow_bypass(rebar_bypasses);
