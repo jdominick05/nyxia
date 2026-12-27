@@ -730,7 +730,7 @@ fn record_root_descriptor(
     if !kind.matches(meta) {
         return;
     }
-    let (addr, size, is_unclamped_uma, buffer_id, extent_meta, is_verified_bounded) =
+    let (addr, size, is_unclamped_uma, is_uma_slab, buffer_id, extent_meta, is_verified_bounded) =
         if let Some((buf_id, host_addr, rem, is_uma_slab)) = translated_covering {
             let base_bounded = placed_rem.map_or(rem, |logical_rem| rem.min(logical_rem));
             let is_unclamped_uma = is_uma_slab && placed_rem.is_none();
@@ -745,6 +745,7 @@ fn record_root_descriptor(
                 host_addr,
                 bounded,
                 is_unclamped_uma,
+                is_uma_slab,
                 Some(buf_id),
                 extent_meta,
                 is_verified_bounded,
@@ -811,6 +812,7 @@ fn record_root_descriptor(
                 host_addr,
                 bounded,
                 is_unclamped_uma,
+                is_uma_slab,
                 Some(buf_id),
                 extent_meta,
             );
@@ -862,6 +864,7 @@ fn record_root_descriptor(
                     host_addr,
                     bounded,
                     is_unclamped_uma,
+                    is_uma_slab,
                     buf_id,
                     extent_meta,
                 );
@@ -876,6 +879,7 @@ fn record_root_descriptor(
                 host_addr,
                 base_bounded,
                 is_unclamped_uma,
+                is_uma_slab,
                 buf_id,
                 extent_meta,
                 false,
@@ -886,6 +890,7 @@ fn record_root_descriptor(
         addr,
         size,
         is_unclamped_uma,
+        is_uma_slab,
         buffer_id,
         extent_meta,
     );
