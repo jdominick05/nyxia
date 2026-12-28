@@ -2925,7 +2925,7 @@ fn fssm_va_rewrite_fva_telemetry_zero_overhead_and_tamper_matrix() {
 
     for (label, idx, bad_off) in [
         ("fva_off_60", pos64, 60u32),
-        ("fva_off_76", pos68, 76u32),
+        ("fva_off_84", pos68, 84u32),
         ("fva_off_80", pos72, 80u32),
     ] {
         let mut tampered = on.words.clone();

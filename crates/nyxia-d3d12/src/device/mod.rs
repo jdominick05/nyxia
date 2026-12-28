@@ -808,45 +808,14 @@ impl DeviceState {
             && snap.fva_miss_sample_count > 0
             && self.bvh_telemetry.claim_miss_sample_log_once()
         {
-            self.log_fva_miss_samples(&snap);
-        }
-        Some(snap)
-    }
-
-    fn log_fva_miss_samples(&self, snap: &crate::rt_control::BvhTelemetrySnapshot) {
-        let vt = self
-            .va_table
-            .latest_shadow_safe_snapshot()
-            .or_else(|| self.va_table.latest_snapshot());
-        for (idx, sample) in snap.fva_miss_samples_slice().iter().enumerate() {
-            let in_reg = self.buffer_addrs.resolve(sample.guest_va).is_some();
-            let reg_wp = vt.as_ref().is_some_and(|table| {
-                matches!(
-                    table.lookup_guest_va(sample.guest_va, u64::from(sample.access_bytes)),
-                    crate::cmdlist::va_table::VaLookupResult::Hit { flags, .. }
-                        if (flags & crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED) != 0
-                )
-            });
-            let va_query = self
-                .virtual_allocation_query
-                .as_ref()
-                .and_then(|q| q(sample.guest_va as usize))
-                .map_or("unmapped", |info| {
-                    if !info.committed {
-                        "reserved"
-                    } else if info.is_physical {
-                        "committed_physical"
-                    } else {
-                        "committed_private"
-                    }
-                });
-            eprintln!(
-                "[nyxia-rt-validate] fva_miss_sample idx={idx} kind={} va=0x{:016x} access={} in_reg={in_reg} reg_wp={reg_wp} va_query={va_query}",
-                sample.kind_name(),
-                sample.guest_va,
-                sample.access_bytes,
+            log_classified_fva_miss_samples(
+                &snap,
+                &self.buffer_addrs,
+                &self.va_table,
+                self.virtual_allocation_query.as_ref(),
             );
         }
+        Some(snap)
     }
 
     /// Snapshot this device's ReBAR direct-aliasing and bypass telemetry counters (`#1075`).
@@ -943,6 +912,45 @@ impl DeviceState {
             crate::trace::record_usage_journal_loaded(loaded);
         }
         attached
+    }
+}
+
+fn log_classified_fva_miss_samples(
+    snap: &crate::rt_control::BvhTelemetrySnapshot,
+    buffer_addrs: &BufferAddressRegistry,
+    va_table: &GpuVaTableOwner,
+    virtual_allocation_query: Option<&crate::exports::VirtualAllocationQueryCallback>,
+) {
+    let vt = va_table
+        .latest_shadow_safe_snapshot()
+        .or_else(|| va_table.latest_snapshot());
+    for (idx, sample) in snap.fva_miss_samples_slice().iter().enumerate() {
+        let in_reg = buffer_addrs.resolve(sample.guest_va).is_some();
+        let reg_wp = vt.as_ref().is_some_and(|table| {
+            matches!(
+                table.lookup_guest_va(sample.guest_va, u64::from(sample.access_bytes)),
+                crate::cmdlist::va_table::VaLookupResult::Hit { flags, .. }
+                    if (flags & crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED) != 0
+            )
+        });
+        let (va_query, region_size) = virtual_allocation_query
+            .and_then(|q| q(sample.guest_va as usize))
+            .map_or(("unmapped", 0usize), |info| {
+                let kind = if !info.committed {
+                    "reserved"
+                } else if info.is_physical {
+                    "committed_physical"
+                } else {
+                    "committed_private"
+                };
+                (kind, info.region_size)
+            });
+        eprintln!(
+            "[nyxia-rt-validate] fva_miss_sample idx={idx} kind={} va=0x{:016x} access={} in_reg={in_reg} reg_wp={reg_wp} va_query={va_query} region_bytes={region_size}",
+            sample.kind_name(),
+            sample.guest_va,
+            sample.access_bytes,
+        );
     }
 }
 
@@ -1174,6 +1182,24 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_rebar(
     va_table.attach_shadow_arena(Arc::clone(&shadow_arena), Arc::clone(&rt_control));
     let rt_timestamps = crate::rt_control::RtTimestampCollector::new(Arc::clone(&host));
     let bvh_telemetry = crate::rt_control::BvhTelemetryBuffer::new(Arc::clone(&host));
+    {
+        let rt_control_weak = Arc::downgrade(&rt_control);
+        let buffer_addrs_weak = Arc::downgrade(&buffer_addrs);
+        let va_table_weak = Arc::downgrade(&va_table);
+        let va_query_clone = virtual_allocation_query.clone();
+        bvh_telemetry.set_miss_sample_logger(move |snap| {
+            let (Some(rc), Some(ba), Some(vt)) = (
+                rt_control_weak.upgrade(),
+                buffer_addrs_weak.upgrade(),
+                va_table_weak.upgrade(),
+            ) else {
+                return;
+            };
+            if rc.diag_validate_enabled() {
+                log_classified_fva_miss_samples(snap, &ba, &vt, va_query_clone.as_ref());
+            }
+        });
+    }
     if rt_control.bvh_telemetry_enabled() {
         let _ = bvh_telemetry.ensure_bda(true);
     }

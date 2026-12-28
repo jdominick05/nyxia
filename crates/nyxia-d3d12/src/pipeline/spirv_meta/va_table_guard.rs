@@ -580,7 +580,9 @@ pub(super) fn find_verified_fva_miss_sample_fns(
         }
 
         // Block 3 (%inner_merge): single unconditional branch to `%outer_merge`.
-        let inner_insts = &blocks[&inner_merge];
+        let Some(inner_insts) = blocks.get(&inner_merge) else {
+            continue;
+        };
         if inner_insts.len() != 1
             || inner_insts[0].opcode != OP_BRANCH
             || inner_insts[0].ops(words) != [outer_merge]
@@ -589,7 +591,9 @@ pub(super) fn find_verified_fva_miss_sample_fns(
         }
 
         // Block 4 (%outer_merge): single `OpReturnValue(const_u32(0))`.
-        let merge_insts = &blocks[&outer_merge];
+        let Some(merge_insts) = blocks.get(&outer_merge) else {
+            continue;
+        };
         if merge_insts.len() != 1 || merge_insts[0].opcode != OP_RETURN_VALUE {
             continue;
         }

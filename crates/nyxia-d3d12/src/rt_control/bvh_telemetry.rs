@@ -499,11 +499,14 @@ pub fn snapshot_global_bvh_telemetry() -> Option<BvhTelemetrySnapshot> {
 /// Device-scoped lazy owner for the 256-byte (`u32[64]`) software BVH + `F_va` telemetry buffer.
 ///
 /// Allocates **zero** host buffers when `bvh_telemetry_enabled` is false (default).
+type MissSampleLogger = Box<dyn Fn(&BvhTelemetrySnapshot) + Send + Sync>;
+
 pub struct BvhTelemetryBuffer {
     host: Arc<dyn HostGpu>,
     has_buffers: AtomicBool,
     cached_bda: AtomicU64,
     miss_samples_logged: AtomicBool,
+    miss_sample_logger: OnceLock<MissSampleLogger>,
     inner: Mutex<BufferInner>,
 }
 
@@ -528,6 +531,7 @@ impl BvhTelemetryBuffer {
             has_buffers: AtomicBool::new(false),
             cached_bda: AtomicU64::new(0),
             miss_samples_logged: AtomicBool::new(false),
+            miss_sample_logger: OnceLock::new(),
             inner: Mutex::new(BufferInner {
                 buffers: None,
                 init_failed: false,
@@ -540,6 +544,25 @@ impl BvhTelemetryBuffer {
             register_live_buffer(&arc);
         }
         arc
+    }
+
+    /// Register a one-shot callback invoked on readback when non-zero `F_va` miss samples are
+    /// observed (`#1140`), ensuring both direct and `snapshot_global_bvh_telemetry()` readbacks
+    /// emit classified diagnostics without retaining strong device cycles.
+    pub fn set_miss_sample_logger<F>(&self, logger: F)
+    where
+        F: Fn(&BvhTelemetrySnapshot) + Send + Sync + 'static,
+    {
+        let _ = self.miss_sample_logger.set(Box::new(logger));
+    }
+
+    fn maybe_log_miss_samples(&self, snap: &BvhTelemetrySnapshot) {
+        if snap.fva_miss_sample_count > 0
+            && let Some(logger) = self.miss_sample_logger.get()
+            && self.claim_miss_sample_log_once()
+        {
+            logger(snap);
+        }
     }
 
     /// Return `true` if host counter + staging buffers have been allocated.
@@ -607,16 +630,22 @@ impl BvhTelemetryBuffer {
         if !self.has_allocated_host_resources() {
             return None;
         }
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if inner.destroyed || inner.readback_wait_failed {
-            return None;
+        let snap = {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if inner.destroyed || inner.readback_wait_failed {
+                return None;
+            }
+            let bufs = inner.buffers.as_ref()?;
+            let outcome = readback_buffers(&*self.host, bufs);
+            if outcome.fence_wait_failed {
+                inner.readback_wait_failed = true;
+            }
+            outcome.snapshot
+        };
+        if let Some(ref s) = snap {
+            self.maybe_log_miss_samples(s);
         }
-        let bufs = inner.buffers.as_ref()?;
-        let outcome = readback_buffers(&*self.host, bufs);
-        if outcome.fence_wait_failed {
-            inner.readback_wait_failed = true;
-        }
-        outcome.snapshot
+        snap
     }
 
     /// Capture the final cumulative snapshot (when matching the current session epoch) and destroy
@@ -657,6 +686,7 @@ impl BvhTelemetryBuffer {
             }
         };
         if let Some(snap) = final_snap {
+            self.maybe_log_miss_samples(&snap);
             let mut global = global_bvh_telemetry()
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
