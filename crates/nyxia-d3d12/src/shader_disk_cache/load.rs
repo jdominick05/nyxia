@@ -24,9 +24,39 @@ use super::format::{
     parse_header_v5, parse_wal_header, sibling_shader_cache_wal_path,
 };
 
+/// Opt-in diagnostic environment variable that skips loading persisted `TAG_FAILED`
+/// negative-cache entries from both the base `.spvcache` file and its sibling `.wal` replay.
+pub(super) const DIAG_RETRY_NEGATIVE_SHADERS_ENV: &str = "NYXIA_DIAG_RETRY_NEGATIVE_SHADERS";
+
+/// Parse `NYXIA_DIAG_RETRY_NEGATIVE_SHADERS` using the crate's standard truthy rule.
+///
+/// Only `"1"`, `"true"`, `"yes"`, or `"on"` (whitespace-trimmed, ASCII case-insensitive) enable
+/// retry mode; unset or any other value defaults to `false`.
+pub(super) fn parse_retry_negative_shaders(raw: Option<&str>) -> bool {
+    raw.is_some_and(|text| {
+        matches!(
+            text.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+fn retry_negative_shaders_from_env() -> bool {
+    parse_retry_negative_shaders(
+        std::env::var(DIAG_RETRY_NEGATIVE_SHADERS_ENV)
+            .ok()
+            .as_deref(),
+    )
+}
+
 /// Load a persistent [`ShaderCache`] from `path` (plus any valid sibling `<path>.wal`),
 /// keeping entries from buckets whose v6 fingerprint matches the current build (and dropping
 /// BVH-flagged entries only when `bvh_epoch` mismatches `gfx10_spv::SPIRV_BVH_EPOCH`).
+///
+/// When `NYXIA_DIAG_RETRY_NEGATIVE_SHADERS=1` (or truthy) is set, persisted `TAG_FAILED` entries
+/// are still validated normally (so corrupt files still fail closed) but skipped from both the
+/// base cache and `.wal` replay while preserving all `TAG_COMPILED` and `TAG_EXCEEDED_BUDGET`
+/// entries.
 ///
 /// Falls back cleanly to an empty cache on any missing, corrupt, truncated,
 /// version-mismatched (including v1..=v5), all-buckets-mismatched, checksum-mismatched,
@@ -62,12 +92,13 @@ pub(crate) fn load_shader_cache_from_path_with_caps_and_fps(
     max_uncompressed_bytes: usize,
     expected_bucket_fps: [[u8; 32]; TRANSLATOR_BUCKET_COUNT],
 ) -> (ShaderCache, ShaderDiskCacheLoadOutcome) {
-    load_shader_cache_from_path_with_caps_and_fps_and_bvh_epoch(
+    load_shader_cache_from_path_with_caps_and_fps_and_bvh_epoch_and_retry(
         path,
         max_bytes,
         max_uncompressed_bytes,
         expected_bucket_fps,
         gfx10_spv::SPIRV_BVH_EPOCH,
+        retry_negative_shaders_from_env(),
     )
 }
 
@@ -77,6 +108,24 @@ pub(crate) fn load_shader_cache_from_path_with_caps_and_fps_and_bvh_epoch(
     max_uncompressed_bytes: usize,
     expected_bucket_fps: [[u8; 32]; TRANSLATOR_BUCKET_COUNT],
     expected_bvh_epoch: u32,
+) -> (ShaderCache, ShaderDiskCacheLoadOutcome) {
+    load_shader_cache_from_path_with_caps_and_fps_and_bvh_epoch_and_retry(
+        path,
+        max_bytes,
+        max_uncompressed_bytes,
+        expected_bucket_fps,
+        expected_bvh_epoch,
+        false,
+    )
+}
+
+pub(super) fn load_shader_cache_from_path_with_caps_and_fps_and_bvh_epoch_and_retry(
+    path: &Path,
+    max_bytes: usize,
+    max_uncompressed_bytes: usize,
+    expected_bucket_fps: [[u8; 32]; TRANSLATOR_BUCKET_COUNT],
+    expected_bvh_epoch: u32,
+    retry_negative: bool,
 ) -> (ShaderCache, ShaderDiskCacheLoadOutcome) {
     struct SpvCacheLoadTimerGuard(std::time::Instant);
     impl Drop for SpvCacheLoadTimerGuard {
@@ -166,6 +215,7 @@ pub(crate) fn load_shader_cache_from_path_with_caps_and_fps_and_bvh_epoch(
             expected_bvh_epoch,
             max_bytes,
             max_uncompressed_bytes,
+            retry_negative,
         ) {
             Ok(ok) => ok,
             Err((status, file_bytes)) => return status_outcome(status, file_bytes),
@@ -189,6 +239,7 @@ pub(crate) fn load_shader_cache_from_path_with_caps_and_fps_and_bvh_epoch(
             &expected_bucket_fps,
             expected_bvh_epoch,
             max_uncompressed_bytes,
+            retry_negative,
             &mut map,
             &mut counts,
         );
@@ -201,6 +252,13 @@ pub(crate) fn load_shader_cache_from_path_with_caps_and_fps_and_bvh_epoch(
             wal_state.wal_valid_len = replay.valid_len;
             wal_state.wal_needs_truncate = replay.needs_truncate;
         }
+    }
+
+    if retry_negative && counts.skipped_failed > 0 {
+        eprintln!(
+            "[nyxia-spvcache] {DIAG_RETRY_NEGATIVE_SHADERS_ENV}=1 skipped_failed={}",
+            counts.skipped_failed
+        );
     }
 
     let cache = ShaderCache::from_loaded_entries_with_wal(
@@ -229,6 +287,7 @@ struct EntryCounts {
     compiled: u64,
     exceeded_budget: u64,
     failed: u64,
+    skipped_failed: usize,
     loaded_by_bucket: [u64; TRANSLATOR_BUCKET_COUNT],
     dropped_by_bucket: [u64; TRANSLATOR_BUCKET_COUNT],
 }
@@ -261,6 +320,10 @@ impl EntryCounts {
     fn drop_entry(&mut self, bucket: TranslatorBucket) {
         let b = bucket.as_usize();
         self.dropped_by_bucket[b] = self.dropped_by_bucket[b].saturating_add(1);
+    }
+
+    fn skip_failed(&mut self) {
+        self.skipped_failed = self.skipped_failed.saturating_add(1);
     }
 }
 
@@ -299,6 +362,7 @@ fn replay_wal_file(
     expected_bucket_fps: &[[u8; 32]; TRANSLATOR_BUCKET_COUNT],
     expected_bvh_epoch: u32,
     max_uncompressed_bytes: usize,
+    retry_negative: bool,
     map: &mut HashMap<ShaderCacheKey, CachedShaderEntry>,
     counts: &mut EntryCounts,
 ) -> WalReplayResult {
@@ -449,6 +513,7 @@ fn replay_wal_file(
             max_uncompressed_bytes,
             &wal_matches,
             wal_bvh_epoch_matches,
+            retry_negative,
         ) else {
             return WalReplayResult {
                 valid_len: offset,
@@ -460,6 +525,9 @@ fn replay_wal_file(
             match entry {
                 DecodedEntry::Keep(e) => insert_counting(map, counts, key, e),
                 DecodedEntry::Drop(bucket) => counts.drop_entry(bucket),
+                // Skipping a WAL `TAG_FAILED` entry preserves any base `Compiled` or
+                // `ExceededBudget` entry for the same key.
+                DecodedEntry::SkipFailed => counts.skip_failed(),
             }
         }
         total_uncomp = next_total_uncomp;
@@ -516,6 +584,7 @@ fn decode_shader_cache_bytes_with_caps_and_bvh_epoch(
         expected_bvh_epoch,
         max_bytes,
         max_uncompressed_bytes,
+        false,
     ) {
         Ok((map, counts, base_generation, all_matched, file_bytes)) => {
             let wal_state = WalFileState {
@@ -558,6 +627,7 @@ type DecodedBase = (
 enum DecodedEntry {
     Keep(CachedShaderEntry),
     Drop(TranslatorBucket),
+    SkipFailed,
 }
 
 fn decode_base_bytes_with_caps(
@@ -566,6 +636,7 @@ fn decode_base_bytes_with_caps(
     expected_bvh_epoch: u32,
     max_bytes: usize,
     max_uncompressed_bytes: usize,
+    retry_negative: bool,
 ) -> Result<DecodedBase, (ShaderDiskCacheLoadStatus, u64)> {
     let file_bytes = bytes.len() as u64;
     if bytes.len() > max_bytes {
@@ -586,6 +657,7 @@ fn decode_base_bytes_with_caps(
         expected_bucket_fps,
         expected_bvh_epoch,
         max_uncompressed_bytes,
+        retry_negative,
     )
     .map_err(|status| (status, file_bytes))
 }
@@ -595,6 +667,7 @@ fn decode_v5_bytes_with_caps(
     expected_bucket_fps: &[[u8; 32]; TRANSLATOR_BUCKET_COUNT],
     expected_bvh_epoch: u32,
     max_uncompressed_bytes: usize,
+    retry_negative: bool,
 ) -> Result<DecodedBase, ShaderDiskCacheLoadStatus> {
     let file_bytes = bytes.len() as u64;
     let header = parse_header_v5(bytes)?;
@@ -710,6 +783,7 @@ fn decode_v5_bytes_with_caps(
                 max_uncompressed_bytes,
                 &bucket_matches,
                 bvh_epoch_matches,
+                retry_negative,
             ));
         }
     } else {
@@ -740,6 +814,7 @@ fn decode_v5_bytes_with_caps(
                             max_uncompressed_bytes,
                             matches_ref,
                             bvh_epoch_matches,
+                            retry_negative,
                         );
                         *slots_ref[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
                     }
@@ -773,6 +848,7 @@ fn decode_v5_bytes_with_caps(
                     insert_counting(&mut map, &mut counts, key, entry);
                 }
                 DecodedEntry::Drop(bucket) => counts.drop_entry(bucket),
+                DecodedEntry::SkipFailed => counts.skip_failed(),
             }
         }
     }
@@ -786,6 +862,7 @@ fn verify_and_decode_v5_chunk(
     max_uncompressed_bytes: usize,
     bucket_matches: &[bool; TRANSLATOR_BUCKET_COUNT],
     bvh_epoch_matches: bool,
+    retry_negative: bool,
 ) -> Result<Vec<(ShaderCacheKey, DecodedEntry)>, ShaderDiskCacheLoadStatus> {
     if dir.uncompressed_len > max_uncompressed_bytes as u64 {
         return Err(ShaderDiskCacheLoadStatus::Oversize);
@@ -804,6 +881,7 @@ fn verify_and_decode_v5_chunk(
         max_uncompressed_bytes,
         bucket_matches,
         bvh_epoch_matches,
+        retry_negative,
     )
 }
 
@@ -815,6 +893,7 @@ fn decode_chunk_entries(
     max_uncompressed_bytes: usize,
     bucket_matches: &[bool; TRANSLATOR_BUCKET_COUNT],
     bvh_epoch_matches: bool,
+    retry_negative: bool,
 ) -> Result<Vec<(ShaderCacheKey, DecodedEntry)>, ShaderDiskCacheLoadStatus> {
     let payload = decompress_bounded(
         compressed,
@@ -992,7 +1071,11 @@ fn decode_chunk_entries(
                     return Err(ShaderDiskCacheLoadStatus::Corrupt);
                 };
                 if keep {
-                    DecodedEntry::Keep(recover_failed_entry(bucket, is_bvh, kind, message))
+                    if retry_negative {
+                        DecodedEntry::SkipFailed
+                    } else {
+                        DecodedEntry::Keep(recover_failed_entry(bucket, is_bvh, kind, message))
+                    }
                 } else {
                     DecodedEntry::Drop(bucket)
                 }
