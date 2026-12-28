@@ -51,7 +51,15 @@ use nyxia_d3d12::types::{
 };
 
 /// Serialize tests that observe the process-wide `D3D12RuntimeContext` stack.
+///
+/// Lock ordering: always acquire `CONTEXT_TEST_LOCK` before `QUEUE_TEST_LOCK`
+/// when both are held; never acquire `CONTEXT_TEST_LOCK` while holding
+/// `QUEUE_TEST_LOCK`.
 static CONTEXT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// Serialize queue creation against drop/`is_active_queue` stale-pointer checks
+/// so sibling tests cannot allocate a new queue at a freed address in between.
+static QUEUE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 const TEST_QUEUE_DESC: D3D12_COMMAND_QUEUE_DESC = D3D12_COMMAND_QUEUE_DESC {
     ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -596,6 +604,7 @@ fn host_pair(faults: ReadbackFaults) -> (Arc<RecordingReadbackHost>, Arc<dyn Hos
 }
 
 fn make_queue(host: Arc<dyn HostGpu>) -> ComPtr<ID3D12CommandQueue> {
+    let _queue_lock = QUEUE_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     new_command_queue(host, Arc::new(UploadTracker::default()), TEST_QUEUE_DESC)
 }
 
@@ -1546,8 +1555,11 @@ fn present_x_publishes_frame_and_supports_headless_mode() {
     assert_eq!(hl_queue.presented_frame_count(), 1);
     assert_eq!(hl_host.total_readback_allocations(), 0);
 
-    drop(queue);
-    assert!(!is_active_queue(qp));
+    {
+        let _queue_lock = QUEUE_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        drop(queue);
+        assert!(!is_active_queue(qp));
+    }
     host.assert_balanced_handles();
     drop(hl_queue);
     hl_host.assert_balanced_handles();
@@ -1721,14 +1733,17 @@ fn present_x_rejects_invalid_arguments_without_incrementing_count() {
     let dropped_ptr = dropped_queue.as_void_ptr();
     let dropped_vtbl = dropped_queue.vtbl;
     assert!(is_active_queue(dropped_ptr));
-    drop(dropped_queue);
-    assert!(!is_active_queue(dropped_ptr));
-    // SAFETY: `dropped_vtbl` points to the static `QUEUE_VTBL`; `dropped_ptr` is rejected by
-    // `is_active_queue` before dereferencing.
-    assert_eq!(
-        unsafe { call_present_x(dropped_ptr, &*dropped_vtbl, 1, valid_plane_addr, 0) },
-        E_INVALIDARG
-    );
+    {
+        let _queue_lock = QUEUE_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        drop(dropped_queue);
+        assert!(!is_active_queue(dropped_ptr));
+        // SAFETY: `dropped_vtbl` points to the static `QUEUE_VTBL`; `dropped_ptr` is rejected by
+        // `is_active_queue` before dereferencing.
+        assert_eq!(
+            unsafe { call_present_x(dropped_ptr, &*dropped_vtbl, 1, valid_plane_addr, 0) },
+            E_INVALIDARG
+        );
+    }
     assert_eq!(sink.frame_count(), 0);
     assert_eq!(queue.presented_frame_count(), 0);
 }
@@ -1739,12 +1754,15 @@ fn present_x_on_xbox_origin_queue_publishes_frame() {
     let (host, dyn_host) = host_pair(ReadbackFaults::default());
     let sink = Arc::new(FrameSink::new());
     sink.enable_first_frame_capture();
-    let queue = new_command_queue_for_origin(
-        Arc::clone(&dyn_host),
-        Arc::new(UploadTracker::default()),
-        TEST_QUEUE_DESC,
-        DeviceOrigin::Xbox,
-    );
+    let queue = {
+        let _queue_lock = QUEUE_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        new_command_queue_for_origin(
+            Arc::clone(&dyn_host),
+            Arc::new(UploadTracker::default()),
+            TEST_QUEUE_DESC,
+            DeviceOrigin::Xbox,
+        )
+    };
     assert_eq!(queue.state.device_origin, DeviceOrigin::Xbox);
     queue.set_frame_sink(Some(Arc::clone(&sink)));
 
@@ -2851,12 +2869,15 @@ fn bench_present_x_4k_rgba8_readback_modes() {
     ) -> Option<nyxia_d3d12::dxgi::FrameSinkReadbackGuard>| {
         let sink = Arc::new(FrameSink::new());
         let _guard = configure(&sink);
-        let queue = new_command_queue_for_origin(
-            Arc::clone(&host),
-            Arc::clone(&tracker),
-            D3D12_COMMAND_QUEUE_DESC::default(),
-            DeviceOrigin::Xbox,
-        );
+        let queue = {
+            let _queue_lock = QUEUE_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            new_command_queue_for_origin(
+                Arc::clone(&host),
+                Arc::clone(&tracker),
+                D3D12_COMMAND_QUEUE_DESC::default(),
+                DeviceOrigin::Xbox,
+            )
+        };
         queue.set_frame_sink(Some(Arc::clone(&sink)));
         let vtbl = unsafe { &*queue.vtbl };
         let qp = queue.as_void_ptr();
