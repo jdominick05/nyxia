@@ -32,8 +32,22 @@ const PILL_UPDATE_INTERVAL: Duration = Duration::from_millis(50);
 /// Minimum elapsed guest `Present` stall duration before the compilation pill shifts into calm
 /// warm-amber stall feedback (`MM:SS` elapsed clock + reassurance sub-line).
 pub(crate) const COMPILATION_PILL_STALL_FEEDBACK_THRESHOLD: Duration = Duration::from_secs(3);
+/// Shared headline displayed by both the native GPU and egui fallback compilation pills.
+pub(crate) const COMPILATION_PILL_HEADLINE: &str = "Compiling shaders…";
+/// Shared stall reassurance sub-line displayed by both compilation pill renderers.
+pub(crate) const COMPILATION_PILL_STALL_NOTE: &str = "Large shader in progress…";
+/// Shared card fill RGBA8 used by both compilation pill renderers.
+pub(crate) const COMPILATION_PILL_FILL_RGBA: [u8; 4] = [13, 15, 19, 230];
+/// Shared hairline card border RGBA8 used by both compilation pill renderers.
+pub(crate) const COMPILATION_PILL_BORDER_RGBA: [u8; 4] = [255, 255, 255, 32];
+/// Shared detail counter text RGBA8 used by both compilation pill renderers.
+pub(crate) const COMPILATION_PILL_DETAIL_RGBA: [u8; 4] = [154, 166, 184, 255];
+/// Shared stall reassurance text RGBA8 used by both compilation pill renderers.
+pub(crate) const COMPILATION_PILL_STALL_NOTE_RGBA: [u8; 4] = [218, 192, 148, 255];
+/// Shared bottom shimmer track RGBA8 used by both compilation pill renderers.
+pub(crate) const COMPILATION_PILL_BAR_TRACK_RGBA: [u8; 4] = [255, 255, 255, 20];
 /// Calm Concept B warm amber used for stall feedback and warning telemetry values.
-const AMBER_WARN: [u8; 4] = [245, 158, 11, 255];
+pub(crate) const AMBER_WARN: [u8; 4] = [245, 158, 11, 255];
 
 /// Compute an integer physical-pixel UI scale factor from the swapchain's physical pixel extent.
 #[must_use]
@@ -1130,7 +1144,7 @@ pub(crate) fn rasterize_compilation_pill_layer(
     };
     let is_stalled = stalled_dur.is_some();
 
-    let headline = "Compiling shaders…";
+    let headline = COMPILATION_PILL_HEADLINE;
     let rate_text = if pill.active {
         format_pill_rate_suffix(pill.psos_per_sec)
             .map(|r| r.trim_start_matches("· ").trim().to_string())
@@ -1154,7 +1168,7 @@ pub(crate) fn rasterize_compilation_pill_layer(
         pill.created_in_burst,
         pill.total_created,
     );
-    let stall_note = is_stalled.then_some("Large shader in progress…");
+    let stall_note = is_stalled.then_some(COMPILATION_PILL_STALL_NOTE);
 
     let mut header_w = text_indent + measure_text_px(headline, scale);
     if let Some((ref badge, _)) = right_badge {
@@ -1184,12 +1198,12 @@ pub(crate) fn rasterize_compilation_pill_layer(
     let card_h = desired_h.min(surface_h.max(1));
     let pos_y = surface_h.saturating_sub(card_h.saturating_add(margin));
 
-    let fill = [13, 15, 19, 230];
-    let border = [255, 255, 255, 32];
+    let fill = COMPILATION_PILL_FILL_RGBA;
+    let border = COMPILATION_PILL_BORDER_RGBA;
     let headline_color = [242, 246, 250, 255];
-    let detail_color = [154, 166, 184, 255];
-    let stall_note_color = [218, 192, 148, 255];
-    let bar_track = [255, 255, 255, 20];
+    let detail_color = COMPILATION_PILL_DETAIL_RGBA;
+    let stall_note_color = COMPILATION_PILL_STALL_NOTE_RGBA;
+    let bar_track = COMPILATION_PILL_BAR_TRACK_RGBA;
     let accent_rgb = if is_stalled {
         AMBER_WARN
     } else {
