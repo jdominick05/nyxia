@@ -4036,15 +4036,23 @@ fn slot_lock_poison_recovery_and_concurrent_heap_lifecycle() {
                 };
                 assert_eq!(hr, S_OK);
                 let cpu = heap_cpu_handle(out);
-                assert!(
-                    device.state.descriptors.resolve_cpu_handle(cpu).is_some(),
-                    "fresh CPU handle must resolve"
-                );
+                let released_heap_id = device
+                    .state
+                    .descriptors
+                    .resolve_cpu_handle(cpu)
+                    .expect("fresh CPU handle must resolve")
+                    .heap_id;
                 assert_eq!(unsafe { com_release(out) }, 0);
-                assert!(
-                    device.state.descriptors.resolve_cpu_handle(cpu).is_none(),
-                    "destroyed CPU handle must not resolve"
-                );
+                // Under concurrent heap creation, the allocator may reuse the freed backing
+                // address for a different heap (documented CPU-handle ABA); only resolving to
+                // the released heap's own ID is invalid.
+                match device.state.descriptors.resolve_cpu_handle(cpu) {
+                    None => {}
+                    Some(resolved) => assert_ne!(
+                        resolved.heap_id, released_heap_id,
+                        "destroyed CPU handle must not resolve to released heap {released_heap_id:?}"
+                    ),
+                }
             }
         }));
     }

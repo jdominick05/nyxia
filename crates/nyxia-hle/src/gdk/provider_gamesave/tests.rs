@@ -532,21 +532,23 @@ fn corrupt_and_foreign_files_are_skipped_with_privacy_safe_diag() {
     )
     .unwrap();
 
-    {
+    let recent = {
         let _g = enter_gamesave_root(Some(dir.path().to_path_buf()));
         let (u, p) = open_provider(xuid, scid);
         let containers = list_containers(p);
+        let recent = crate::trace::recent_hle_calls(crate::trace::HLE_TRACE_CAPACITY);
         assert_eq!(containers.len(), 1);
         assert_eq!(containers[0].name, "good");
         assert_eq!(read_blob(p, "good", "b"), Ok(b"ok".to_vec()));
         close_provider_and_user(u, p);
-    }
+        recent
+    };
 
-    let recent = crate::trace::recent_hle_calls(64);
     crate::trace::set_hle_trace_stderr(prev_trace);
+    let current_thread = format!(" {:?}] ", std::thread::current().id());
     let skip_lines: Vec<&String> = recent
         .iter()
-        .filter(|l| l.contains("XGameSave persistence skip"))
+        .filter(|l| l.contains(&current_thread) && l.contains("XGameSave persistence skip"))
         .collect();
     assert!(
         skip_lines.len() >= 4,

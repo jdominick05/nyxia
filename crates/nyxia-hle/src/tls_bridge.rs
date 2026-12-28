@@ -772,8 +772,9 @@ mod tests {
         0xBBBB_BBBB_BBBB_BBBB,
     ];
 
-    static EXPECTED_HOST_TLS: std::sync::atomic::AtomicUsize =
-        std::sync::atomic::AtomicUsize::new(0);
+    std::thread_local! {
+        static EXPECTED_HOST_TLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     nyxia_guest_fn! {
     #[allow(clippy::too_many_arguments)]
@@ -797,7 +798,7 @@ mod tests {
                     mismatch |= 1u64 << i;
                 }
             }
-            let expected_host_tls = EXPECTED_HOST_TLS.load(std::sync::atomic::Ordering::SeqCst);
+            let expected_host_tls = EXPECTED_HOST_TLS.with(std::cell::Cell::get);
             let active_tls = unsafe { crate::tls::read_gs_tls_pointer() } as usize;
             if active_tls != expected_host_tls {
                 mismatch |= 1u64 << 63;
@@ -810,7 +811,7 @@ mod tests {
     fn trampoline_preserves_eleven_win64_words_on_tls_swap_path() {
         assert!(slot0_bridge_available());
         let host_ptr = unsafe { crate::tls::read_gs_tls_pointer() };
-        EXPECTED_HOST_TLS.store(host_ptr as usize, std::sync::atomic::Ordering::SeqCst);
+        EXPECTED_HOST_TLS.with(|tls| tls.set(host_ptr as usize));
         let mut guest_slot0 = 0x1122_3344_5566_7788u64;
         let mut guest_table = [(&raw mut guest_slot0).cast::<u8>()];
         let mut frame = Box::new(win64::ThreadTlsSwapFrame::new(
@@ -1195,7 +1196,7 @@ mod tests {
             if (cur_rsp & 0xF) != 0 {
                 mismatch |= 1u64 << 62;
             }
-            let expected_host_tls = EXPECTED_HOST_TLS.load(std::sync::atomic::Ordering::SeqCst);
+            let expected_host_tls = EXPECTED_HOST_TLS.with(std::cell::Cell::get);
             let active_tls = unsafe { crate::tls::read_gs_tls_pointer() } as usize;
             if active_tls != expected_host_tls {
                 mismatch |= 1u64 << 63;
@@ -1240,7 +1241,7 @@ mod tests {
             if (cur_rsp & 0xF) != 0 {
                 mismatch |= 1u64 << 62;
             }
-            let expected_host_tls = EXPECTED_HOST_TLS.load(std::sync::atomic::Ordering::SeqCst);
+            let expected_host_tls = EXPECTED_HOST_TLS.with(std::cell::Cell::get);
             let active_tls = unsafe { crate::tls::read_gs_tls_pointer() } as usize;
             if active_tls != expected_host_tls {
                 mismatch |= 1u64 << 63;
@@ -1253,7 +1254,7 @@ mod tests {
     fn trampoline_preserves_twelve_and_sixteen_win64_words_on_tls_swap_path() {
         assert!(slot0_bridge_available());
         let host_ptr = unsafe { crate::tls::read_gs_tls_pointer() };
-        EXPECTED_HOST_TLS.store(host_ptr as usize, std::sync::atomic::Ordering::SeqCst);
+        EXPECTED_HOST_TLS.with(|tls| tls.set(host_ptr as usize));
         let mut guest_slot0 = 0x1122_3344_5566_7788u64;
         let mut guest_table = [(&raw mut guest_slot0).cast::<u8>()];
         let mut frame = Box::new(win64::ThreadTlsSwapFrame::new(
