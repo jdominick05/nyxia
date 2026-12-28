@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-labelledby="nyxia-social-title nyxia-social-desc">
+  <title id="nyxia-social-title">Nyxia — Open-Source Xbox Series X|S Emulator</title>
+  <desc id="nyxia-social-desc">Minimalist 1280x640 social preview with the emerald hexagonal NX emblem, Nyxia wordmark, and subtle concentric hexagon geometry.</desc>
+  <defs>
+    <radialGradient id="s2b-glow" cx="22%" cy="50%" r="42%">
+      <stop offset="0%" stop-color="#10b981" stop-opacity="0.14"/>
+      <stop offset="60%" stop-color="#10b981" stop-opacity="0.02"/>
+      <stop offset="100%" stop-color="#10b981" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="s2b-rule" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="65%" stop-color="#10b981" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#10b981" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="0" y="0" width="1280" height="640" fill="#111316"/>
+  <rect x="0" y="0" width="1280" height="640" fill="url(#s2b-glow)"/>
+
+  <!-- Quiet concentric hex echo off right margin (matches README banner) -->
+  <g fill="none">
+    <polygon points="1168.00,30.00 1419.15,175.00 1419.15,465.00 1168.00,610.00 916.85,465.00 916.85,175.00" stroke="#f3f5f8" stroke-opacity="0.045" stroke-width="1.25"/>
+    <polygon points="1168.00,124.00 1337.74,222.00 1337.74,418.00 1168.00,516.00 998.26,418.00 998.26,222.00" stroke="#10b981" stroke-opacity="0.16" stroke-width="1.5"/>
+  </g>
+
+  <g transform="translate(116.00,200.00) scale(3.75000)">
+    <polygon points="32.00,4.00 56.25,18.00 56.25,46.00 32.00,60.00 7.75,46.00 7.75,18.00" fill="#10b981"/>
+    <polygon points="32.00,7.00 53.65,19.50 53.65,44.50 32.00,57.00 10.35,44.50 10.35,19.50" fill="#0d1412"/>
+    <path d="M 18.02 40.44 L 18.02 23.56 L 28.36 40.44 L 28.36 23.56"
+          fill="none" stroke="#f1f5f9" stroke-width="3.90" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M 35.20 23.56 L 46.27 40.44 M 46.27 23.56 L 35.20 40.44"
+          fill="none" stroke="#34d399" stroke-width="4.00" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <text x="406" y="314" fill="#f3f5f8" font-family="'Segoe UI', system-ui, -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif" font-size="118" font-weight="700" letter-spacing="-3">Nyxia</text>
+  <rect x="410" y="356" width="480" height="3" rx="1.5" fill="url(#s2b-rule)"/>
+  <text x="410" y="410" fill="#a0aab8" font-family="'Segoe UI', system-ui, -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif" font-size="32" font-weight="400">Open-source Xbox Series X|S emulator</text>
+</svg>
