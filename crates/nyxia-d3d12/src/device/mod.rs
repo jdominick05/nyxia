@@ -1193,11 +1193,13 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_rebar(
                 buffer_addrs_weak.upgrade(),
                 va_table_weak.upgrade(),
             ) else {
-                return;
+                return false;
             };
-            if rc.diag_validate_enabled() {
-                log_classified_fva_miss_samples(snap, &ba, &vt, va_query_clone.as_ref());
+            if !rc.diag_validate_enabled() {
+                return false;
             }
+            log_classified_fva_miss_samples(snap, &ba, &vt, va_query_clone.as_ref());
+            true
         });
     }
     if rt_control.bvh_telemetry_enabled() {

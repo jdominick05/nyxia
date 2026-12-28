@@ -134,11 +134,14 @@ fn emit_fva_miss_sample_helper(
     ptr_psb_u32: u32,
     c_u32_0: u32,
     c_u32_1: u32,
-    c_u32_8: u32,
+    c_u32_4: u32,
+    c_u32_28: u32,
     c_u64_4: u32,
     c_u64_8: u32,
-    c_u64_sample_cursor: u32,
-    c_u64_samples_base: u32,
+    c_u64_read_sample_cursor: u32,
+    c_u64_write_sample_cursor: u32,
+    c_u64_read_samples_base: u32,
+    c_u64_write_samples_base: u32,
 ) -> (u32, Vec<u32>) {
     let ty_fn = b.alloc();
     SpvBuilder::emit(
@@ -160,12 +163,16 @@ fn emit_fva_miss_sample_helper(
     let lbl_inner_merge = b.alloc();
     let lbl_merge = b.alloc();
 
+    let kind_bits = b.alloc();
+    let is_read_miss = b.alloc();
+    let cursor_off = b.alloc();
     let cursor_addr = b.alloc();
     let cursor_ptr = b.alloc();
     let slot = b.alloc();
     let in_ring = b.alloc();
     let slot64 = b.alloc();
     let slot_off = b.alloc();
+    let ring_base = b.alloc();
     let base_off = b.alloc();
     let base_addr = b.alloc();
     let ptr0 = b.alloc();
@@ -174,7 +181,7 @@ fn emit_fva_miss_sample_helper(
     let addr2 = b.alloc();
     let ptr2 = b.alloc();
 
-    let mut w: Vec<u32> = Vec::with_capacity(112);
+    let mut w: Vec<u32> = Vec::with_capacity(144);
     SpvBuilder::emit(
         &mut w,
         OP_FUNCTION,
@@ -195,12 +202,34 @@ fn emit_fva_miss_sample_helper(
         &[p_cond, lbl_do_sample, lbl_merge],
     );
 
-    // %do_sample: bump atomic cursor at `telem_bda + 80` and check `slot < 8`.
+    // %do_sample: partition into independent read (+80, slots 0..4) and write (+84, slots 4..8)
+    // sub-rings keyed on `kind_access >> 28 == FVA_MISS_KIND_NONZERO_READ_MISS (1)`.
     SpvBuilder::emit(&mut w, OP_LABEL, &[lbl_do_sample]);
     SpvBuilder::emit(
         &mut w,
+        OP_SHIFT_RIGHT_LOGICAL,
+        &[ty_u32, kind_bits, p_kind_access, c_u32_28],
+    );
+    SpvBuilder::emit(
+        &mut w,
+        OP_I_EQUAL,
+        &[ty_bool, is_read_miss, kind_bits, c_u32_1],
+    );
+    SpvBuilder::emit(
+        &mut w,
+        OP_SELECT,
+        &[
+            ty_u64,
+            cursor_off,
+            is_read_miss,
+            c_u64_read_sample_cursor,
+            c_u64_write_sample_cursor,
+        ],
+    );
+    SpvBuilder::emit(
+        &mut w,
         OP_I_ADD,
-        &[ty_u64, cursor_addr, p_telem_bda, c_u64_sample_cursor],
+        &[ty_u64, cursor_addr, p_telem_bda, cursor_off],
     );
     SpvBuilder::emit(
         &mut w,
@@ -212,7 +241,7 @@ fn emit_fva_miss_sample_helper(
         OP_ATOMIC_I_ADD,
         &[ty_u32, slot, cursor_ptr, c_u32_1, c_u32_0, c_u32_1],
     );
-    SpvBuilder::emit(&mut w, OP_U_LESS_THAN, &[ty_bool, in_ring, slot, c_u32_8]);
+    SpvBuilder::emit(&mut w, OP_U_LESS_THAN, &[ty_bool, in_ring, slot, c_u32_4]);
     SpvBuilder::emit(&mut w, OP_SELECTION_MERGE, &[lbl_inner_merge, 0]);
     SpvBuilder::emit(
         &mut w,
@@ -220,7 +249,8 @@ fn emit_fva_miss_sample_helper(
         &[in_ring, lbl_write_slot, lbl_inner_merge],
     );
 
-    // %write_slot: write `[va_lo, va_hi, kind_and_access]` at `telem_bda + 96 + (u64(slot) << 4)`.
+    // %write_slot: write `[va_lo, va_hi, kind_and_access]` at
+    // `telem_bda + select(is_read_miss, 96, 160) + (u64(slot) << 4)`.
     SpvBuilder::emit(&mut w, OP_LABEL, &[lbl_write_slot]);
     SpvBuilder::emit(&mut w, OP_U_CONVERT, &[ty_u64, slot64, slot]);
     SpvBuilder::emit(
@@ -230,9 +260,16 @@ fn emit_fva_miss_sample_helper(
     );
     SpvBuilder::emit(
         &mut w,
-        OP_I_ADD,
-        &[ty_u64, base_off, c_u64_samples_base, slot_off],
+        OP_SELECT,
+        &[
+            ty_u64,
+            ring_base,
+            is_read_miss,
+            c_u64_read_samples_base,
+            c_u64_write_samples_base,
+        ],
     );
+    SpvBuilder::emit(&mut w, OP_I_ADD, &[ty_u64, base_off, ring_base, slot_off]);
     SpvBuilder::emit(
         &mut w,
         OP_I_ADD,
@@ -338,11 +375,22 @@ pub(super) fn emit_va_translate_helper(
         );
         let c_u64_null_read_miss =
             emit_u64_c(b, crate::rt_control::FVA_TELEMETRY_OFFSET_NULL_READ_MISSES);
-        let c_u64_sample_cursor =
-            emit_u64_c(b, crate::rt_control::FVA_TELEMETRY_OFFSET_SAMPLE_CURSOR);
-        let c_u64_samples_base =
+        let c_u64_read_sample_cursor = emit_u64_c(
+            b,
+            crate::rt_control::FVA_TELEMETRY_OFFSET_READ_SAMPLE_CURSOR,
+        );
+        let c_u64_write_sample_cursor = emit_u64_c(
+            b,
+            crate::rt_control::FVA_TELEMETRY_OFFSET_WRITE_SAMPLE_CURSOR,
+        );
+        let c_u64_read_samples_base =
             emit_u64_c(b, crate::rt_control::FVA_TELEMETRY_OFFSET_SAMPLES_BASE);
-        let c_u32_8 = get_u32_c(b, crate::rt_control::FVA_TELEMETRY_SAMPLE_COUNT as u32);
+        let c_u64_write_samples_base = emit_u64_c(
+            b,
+            crate::rt_control::FVA_TELEMETRY_OFFSET_WRITE_SAMPLES_BASE,
+        );
+        let c_u32_4 = get_u32_c(b, crate::rt_control::FVA_TELEMETRY_SUBRING_COUNT as u32);
+        let c_u32_28 = get_u32_c(b, 28);
         let c_u32_kind_read = get_u32_c(
             b,
             u32::from(crate::rt_control::FVA_MISS_KIND_NONZERO_READ_MISS) << 28,
@@ -368,11 +416,14 @@ pub(super) fn emit_va_translate_helper(
             ptr_psb_u32,
             c_u32_0,
             c_u32_1,
-            c_u32_8,
+            c_u32_4,
+            c_u32_28,
             c_u64_4,
             c_u64_8,
-            c_u64_sample_cursor,
-            c_u64_samples_base,
+            c_u64_read_sample_cursor,
+            c_u64_write_sample_cursor,
+            c_u64_read_samples_base,
+            c_u64_write_samples_base,
         );
         let mut buf = Vec::with_capacity(atomic_words.len() + sample_words.len() + 760);
         buf.extend_from_slice(&atomic_words);

@@ -784,6 +784,19 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar_and_shifte
         && let Some(sa) = shadow_arena
     {
         let diag_validate = crate::rt_control::rt_diag_validate_env_enabled();
+        const LOOP3_DIAG_LIMIT: u32 = 24;
+        static LOOP3_DIAG_COUNT: std::sync::atomic::AtomicU32 =
+            std::sync::atomic::AtomicU32::new(0);
+        let claim_loop3_diag = || -> Option<u32> {
+            if !diag_validate {
+                return None;
+            }
+            if LOOP3_DIAG_COUNT.load(std::sync::atomic::Ordering::Relaxed) >= LOOP3_DIAG_LIMIT {
+                return None;
+            }
+            let prev = LOOP3_DIAG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            (prev < LOOP3_DIAG_LIMIT).then_some(prev + 1)
+        };
         let buffer_addrs = sa.buffer_addrs();
         let thread_task_cap = if ictx.is_indirect_dispatch {
             // Single-arg `ExecuteIndirect(Dispatch)` carries `(max_command_count, 0, 0)` because
@@ -820,10 +833,28 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar_and_shifte
             let Some(&(host_addr, bound_size, buf_id_opt, extent_meta)) =
                 phase_root.descriptors.get(&desc_param)
             else {
+                if let Some(occ) = claim_loop3_diag() {
+                    eprintln!(
+                        "[nyxia-rt-validate] loop3_diag occ={occ} desc_param={desc_param} stride={stride_bytes} indirect={} bail=missing_desc",
+                        ictx.is_indirect_dispatch,
+                    );
+                }
                 continue;
             };
             let max_tasks = thread_task_cap.min(bound_size / stride);
             if max_tasks == 0 {
+                if let Some(occ) = claim_loop3_diag() {
+                    eprintln!(
+                        "[nyxia-rt-validate] loop3_diag occ={occ} desc_param={desc_param} stride={stride_bytes} indirect={} bail=zero_tasks bound_size={bound_size} thread_cap={thread_task_cap} gx={} gy={} gz={} wg={}x{}x{}",
+                        ictx.is_indirect_dispatch,
+                        ictx.gx,
+                        ictx.gy,
+                        ictx.gz,
+                        ictx.workgroup_size[0],
+                        ictx.workgroup_size[1],
+                        ictx.workgroup_size[2],
+                    );
+                }
                 continue;
             }
             let Some(want_bytes) = max_tasks.checked_mul(stride) else {
@@ -875,6 +906,14 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar_and_shifte
                 }
             }
             let Some((guest_base_va, clamped_tasks, _pin)) = resolved_readable else {
+                if let Some(occ) = claim_loop3_diag() {
+                    eprintln!(
+                        "[nyxia-rt-validate] loop3_diag occ={occ} desc_param={desc_param} stride={stride_bytes} indirect={} bail=unreadable primary_va_nz={} fallback_va_nz={} bound_size={bound_size} max_tasks={max_tasks}",
+                        ictx.is_indirect_dispatch,
+                        primary_va.is_some_and(|va| va != 0),
+                        fallback_va.is_some_and(|va| va != 0),
+                    );
+                }
                 continue;
             };
             let Ok(base_ptr) = usize::try_from(guest_base_va) else {
@@ -893,6 +932,10 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar_and_shifte
                             .filter(|&id| sa.has_current_shadow(id))
                     })
                     .is_some();
+            let mut valid_vas: usize = 0;
+            let mut uma_hits: usize = 0;
+            let mut rebar_hits: usize = 0;
+            let mut promoted_ranges: usize = 0;
             let mut slab_cap_hit = false;
             let mut range_cap_hit = false;
             for task_idx in 0..(clamped_tasks as usize) {
@@ -917,14 +960,23 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar_and_shifte
                     {
                         continue;
                     }
+                    if diag_validate {
+                        valid_vas = valid_vas.saturating_add(1);
+                    }
                     let Some((slab_id, slab_off)) =
                         buffer_addrs.resolve_uma_slab_for_va(candidate_va)
                     else {
                         if buffer_addrs.is_rebar_va(candidate_va) {
                             rebar_bypasses = rebar_bypasses.saturating_add(1);
+                            if diag_validate {
+                                rebar_hits = rebar_hits.saturating_add(1);
+                            }
                         }
                         continue;
                     };
+                    if diag_validate {
+                        uma_hits = uma_hits.saturating_add(1);
+                    }
                     if !seen_indirect_slabs.contains(&slab_id) {
                         if seen_indirect_slabs.len() >= MAX_INDIRECT_VA_SLABS_PER_DISPATCH {
                             if diag_validate {
@@ -954,35 +1006,29 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar_and_shifte
                                         .map_or(chunk_rem, |r| r.min(chunk_rem));
                                 if bound > 0 {
                                     written_slab_ranges.push((slab_id, slab_off, bound));
+                                    if diag_validate {
+                                        promoted_ranges = promoted_ranges.saturating_add(1);
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-            if diag_validate && (shadowed_task_buf || task_cap_hit || slab_cap_hit || range_cap_hit)
-            {
-                static LOOP3_DIAG_COUNT: std::sync::atomic::AtomicU32 =
-                    std::sync::atomic::AtomicU32::new(0);
-                if LOOP3_DIAG_COUNT.load(std::sync::atomic::Ordering::Relaxed) < 16 {
-                    let prev = LOOP3_DIAG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if prev < 16 {
-                        eprintln!(
-                            "[nyxia-rt-validate] loop3_diag occ={} desc_param={} stride={} indirect={} tasks={} shadowed_task_buf={} task_cap_hit={} slab_cap_hit={} range_cap_hit={} slabs={} ranges={}",
-                            prev + 1,
-                            desc_param,
-                            stride_bytes,
-                            ictx.is_indirect_dispatch,
-                            clamped_tasks,
-                            shadowed_task_buf,
-                            task_cap_hit,
-                            slab_cap_hit,
-                            range_cap_hit,
-                            seen_indirect_slabs.len(),
-                            written_slab_ranges.len(),
-                        );
-                    }
-                }
+            if let Some(occ) = claim_loop3_diag() {
+                eprintln!(
+                    "[nyxia-rt-validate] loop3_diag occ={occ} desc_param={desc_param} stride={stride_bytes} indirect={} tasks={clamped_tasks} bound_size={bound_size} thread_cap={thread_task_cap} valid_vas={valid_vas} uma_hits={uma_hits} rebar_hits={rebar_hits} shadowed_task_buf={shadowed_task_buf} task_cap_hit={task_cap_hit} slab_cap_hit={slab_cap_hit} range_cap_hit={range_cap_hit} slabs={} promoted_ranges={promoted_ranges} ranges={} missing_shadows={} gx={} gy={} gz={} wg={}x{}x{}",
+                    ictx.is_indirect_dispatch,
+                    seen_indirect_slabs.len(),
+                    written_slab_ranges.len(),
+                    missing_shadows.len(),
+                    ictx.gx,
+                    ictx.gy,
+                    ictx.gz,
+                    ictx.workgroup_size[0],
+                    ictx.workgroup_size[1],
+                    ictx.workgroup_size[2],
+                );
             }
         }
     }

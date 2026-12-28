@@ -2123,7 +2123,10 @@ fn fva_miss_sample_helper_verifier_accepts_valid_and_rejects_bad_offset_or_missi
     const OP_FUNCTION_PARAMETER: u32 = 55;
     const OP_STORE: u32 = 62;
     const OP_U_CONVERT: u32 = 113;
+    const OP_SELECT: u32 = 169;
+    const OP_I_EQUAL: u32 = 170;
     const OP_U_LESS_THAN: u32 = 176;
+    const OP_SHIFT_RIGHT_LOGICAL: u32 = 194;
     const OP_SHIFT_LEFT_LOGICAL: u32 = 196;
     const OP_ATOMIC_I_ADD: u32 = 234;
     const OP_SELECTION_MERGE: u32 = 247;
@@ -2132,8 +2135,14 @@ fn fva_miss_sample_helper_verifier_accepts_valid_and_rejects_bad_offset_or_missi
     const OP_RETURN_VALUE: u32 = 254;
     const FUNC_CONTROL_DONT_INLINE: u32 = 2;
 
-    let build_module = |cursor_off: u64, ring_cap: u32, field2_off: u64, skip_ring_branch: bool| {
-        let mut w = vec![SPIRV_MAGIC, 0x0001_0500, 0, 140, 0];
+    let build_module = |cursor_read: u64,
+                        cursor_write: u64,
+                        ring_cap: u32,
+                        base_read: u64,
+                        base_write: u64,
+                        field2_off: u64,
+                        skip_ring_branch: bool| {
+        let mut w = vec![SPIRV_MAGIC, 0x0001_0500, 0, 160, 0];
         let ty_bool = 11u32;
         let ty_u32 = 12u32;
         let ty_u64 = 13u32;
@@ -2142,10 +2151,13 @@ fn fva_miss_sample_helper_verifier_accepts_valid_and_rejects_bad_offset_or_missi
         let c_u32_0 = 20u32;
         let c_u32_1 = 21u32;
         let c_u32_cap = 22u32;
-        let c_u64_4 = 23u32;
-        let c_u64_f2 = 24u32;
-        let c_u64_cursor = 25u32;
-        let c_u64_base = 26u32;
+        let c_u32_28 = 23u32;
+        let c_u64_4 = 24u32;
+        let c_u64_f2 = 25u32;
+        let c_u64_cur_r = 26u32;
+        let c_u64_cur_w = 27u32;
+        let c_u64_base_r = 28u32;
+        let c_u64_base_w = 29u32;
         let sample_fn = 30u32;
 
         emit_inst(&mut w, OP_TYPE_BOOL, &[ty_bool]);
@@ -2176,6 +2188,7 @@ fn fva_miss_sample_helper_verifier_accepts_valid_and_rejects_bad_offset_or_missi
         emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c_u32_0, 0]);
         emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c_u32_1, 1]);
         emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c_u32_cap, ring_cap]);
+        emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c_u32_28, 28]);
         emit_inst(&mut w, OP_CONSTANT, &[ty_u64, c_u64_4, 4, 0]);
         emit_inst(
             &mut w,
@@ -2192,12 +2205,41 @@ fn fva_miss_sample_helper_verifier_accepts_valid_and_rejects_bad_offset_or_missi
             OP_CONSTANT,
             &[
                 ty_u64,
-                c_u64_cursor,
-                cursor_off as u32,
-                (cursor_off >> 32) as u32,
+                c_u64_cur_r,
+                cursor_read as u32,
+                (cursor_read >> 32) as u32,
             ],
         );
-        emit_inst(&mut w, OP_CONSTANT, &[ty_u64, c_u64_base, 96, 0]);
+        emit_inst(
+            &mut w,
+            OP_CONSTANT,
+            &[
+                ty_u64,
+                c_u64_cur_w,
+                cursor_write as u32,
+                (cursor_write >> 32) as u32,
+            ],
+        );
+        emit_inst(
+            &mut w,
+            OP_CONSTANT,
+            &[
+                ty_u64,
+                c_u64_base_r,
+                base_read as u32,
+                (base_read >> 32) as u32,
+            ],
+        );
+        emit_inst(
+            &mut w,
+            OP_CONSTANT,
+            &[
+                ty_u64,
+                c_u64_base_w,
+                base_write as u32,
+                (base_write >> 32) as u32,
+            ],
+        );
 
         // sample_fn(u64 bda, u32 lo, u32 hi, u32 kind_access, bool cond) -> u32
         emit_inst(
@@ -2218,7 +2260,14 @@ fn fva_miss_sample_helper_verifier_accepts_valid_and_rejects_bad_offset_or_missi
 
         // %do_sample (51)
         emit_inst(&mut w, OP_LABEL, &[51]);
-        emit_inst(&mut w, OP_I_ADD, &[ty_u64, 60, 40, c_u64_cursor]);
+        emit_inst(&mut w, OP_SHIFT_RIGHT_LOGICAL, &[ty_u32, 57, 43, c_u32_28]);
+        emit_inst(&mut w, OP_I_EQUAL, &[ty_bool, 58, 57, c_u32_1]);
+        emit_inst(
+            &mut w,
+            OP_SELECT,
+            &[ty_u64, 59, 58, c_u64_cur_r, c_u64_cur_w],
+        );
+        emit_inst(&mut w, OP_I_ADD, &[ty_u64, 60, 40, 59]);
         emit_inst(&mut w, OP_CONVERT_U_TO_PTR, &[ty_ptr_psb_u32, 61, 60]);
         emit_inst(
             &mut w,
@@ -2234,7 +2283,12 @@ fn fva_miss_sample_helper_verifier_accepts_valid_and_rejects_bad_offset_or_missi
         emit_inst(&mut w, OP_LABEL, &[52]);
         emit_inst(&mut w, OP_U_CONVERT, &[ty_u64, 70, 62]);
         emit_inst(&mut w, OP_SHIFT_LEFT_LOGICAL, &[ty_u64, 71, 70, c_u64_4]);
-        emit_inst(&mut w, OP_I_ADD, &[ty_u64, 72, c_u64_base, 71]);
+        emit_inst(
+            &mut w,
+            OP_SELECT,
+            &[ty_u64, 69, 58, c_u64_base_r, c_u64_base_w],
+        );
+        emit_inst(&mut w, OP_I_ADD, &[ty_u64, 72, 69, 71]);
         emit_inst(&mut w, OP_I_ADD, &[ty_u64, 73, 40, 72]);
         emit_inst(&mut w, OP_CONVERT_U_TO_PTR, &[ty_ptr_psb_u32, 74, 73]);
         emit_inst(&mut w, OP_STORE, &[74, 41, 2, 4]);
@@ -2336,21 +2390,44 @@ fn fva_miss_sample_helper_verifier_accepts_valid_and_rejects_bad_offset_or_missi
         .is_empty()
     };
 
-    assert!(check(&build_module(80, 8, 8, false)), "valid sample helper");
     assert!(
-        !check(&build_module(84, 8, 8, false)),
-        "bad cursor offset must be rejected"
+        check(&build_module(80, 84, 4, 96, 160, 8, false)),
+        "valid split-ring sample helper"
     );
     assert!(
-        !check(&build_module(80, 9, 8, false)),
-        "oversized ring cap must be rejected"
+        !check(&build_module(84, 80, 4, 96, 160, 8, false)),
+        "swapped cursor offsets must be rejected"
     );
     assert!(
-        !check(&build_module(80, 8, 12, false)),
+        !check(&build_module(88, 84, 4, 96, 160, 8, false)),
+        "bad read cursor offset must be rejected"
+    );
+    assert!(
+        !check(&build_module(80, 88, 4, 96, 160, 8, false)),
+        "bad write cursor offset must be rejected"
+    );
+    assert!(
+        !check(&build_module(80, 84, 4, 160, 96, 8, false)),
+        "swapped sub-ring bases must be rejected"
+    );
+    assert!(
+        !check(&build_module(80, 84, 4, 96, 164, 8, false)),
+        "bad write sub-ring base must be rejected"
+    );
+    assert!(
+        !check(&build_module(80, 84, 5, 96, 160, 8, false)),
+        "oversized sub-ring cap (5) must be rejected"
+    );
+    assert!(
+        !check(&build_module(80, 84, 8, 96, 160, 8, false)),
+        "old unsplit cap (8) must be rejected"
+    );
+    assert!(
+        !check(&build_module(80, 84, 4, 96, 160, 12, false)),
         "bad field offset must be rejected"
     );
     assert!(
-        !check(&build_module(80, 8, 8, true)),
-        "missing slot < 8 guard branch must be rejected"
+        !check(&build_module(80, 84, 4, 96, 160, 8, true)),
+        "missing slot < 4 guard branch must be rejected"
     );
 }
