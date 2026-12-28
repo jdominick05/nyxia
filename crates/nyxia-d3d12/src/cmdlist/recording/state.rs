@@ -785,16 +785,32 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar_and_shifte
     {
         let diag_validate = crate::rt_control::rt_diag_validate_env_enabled();
         const LOOP3_DIAG_LIMIT: u32 = 24;
-        static LOOP3_DIAG_COUNT: std::sync::atomic::AtomicU32 =
+        static LOOP3_DIAG_ANOMALY_COUNT: std::sync::atomic::AtomicU32 =
             std::sync::atomic::AtomicU32::new(0);
-        let claim_loop3_diag = || -> Option<u32> {
+        static LOOP3_DIAG_SUCCESS_COUNT: std::sync::atomic::AtomicU32 =
+            std::sync::atomic::AtomicU32::new(0);
+        let claim_loop3_anomaly = || -> Option<u32> {
             if !diag_validate {
                 return None;
             }
-            if LOOP3_DIAG_COUNT.load(std::sync::atomic::Ordering::Relaxed) >= LOOP3_DIAG_LIMIT {
+            if LOOP3_DIAG_ANOMALY_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+                >= LOOP3_DIAG_LIMIT
+            {
                 return None;
             }
-            let prev = LOOP3_DIAG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let prev = LOOP3_DIAG_ANOMALY_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            (prev < LOOP3_DIAG_LIMIT).then_some(prev + 1)
+        };
+        let claim_loop3_success = || -> Option<u32> {
+            if !diag_validate {
+                return None;
+            }
+            if LOOP3_DIAG_SUCCESS_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+                >= LOOP3_DIAG_LIMIT
+            {
+                return None;
+            }
+            let prev = LOOP3_DIAG_SUCCESS_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             (prev < LOOP3_DIAG_LIMIT).then_some(prev + 1)
         };
         let buffer_addrs = sa.buffer_addrs();
@@ -833,7 +849,7 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar_and_shifte
             let Some(&(host_addr, bound_size, buf_id_opt, extent_meta)) =
                 phase_root.descriptors.get(&desc_param)
             else {
-                if let Some(occ) = claim_loop3_diag() {
+                if let Some(occ) = claim_loop3_anomaly() {
                     eprintln!(
                         "[nyxia-rt-validate] loop3_diag occ={occ} desc_param={desc_param} stride={stride_bytes} indirect={} bail=missing_desc",
                         ictx.is_indirect_dispatch,
@@ -843,7 +859,7 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar_and_shifte
             };
             let max_tasks = thread_task_cap.min(bound_size / stride);
             if max_tasks == 0 {
-                if let Some(occ) = claim_loop3_diag() {
+                if let Some(occ) = claim_loop3_anomaly() {
                     eprintln!(
                         "[nyxia-rt-validate] loop3_diag occ={occ} desc_param={desc_param} stride={stride_bytes} indirect={} bail=zero_tasks bound_size={bound_size} thread_cap={thread_task_cap} gx={} gy={} gz={} wg={}x{}x{}",
                         ictx.is_indirect_dispatch,
@@ -906,7 +922,7 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar_and_shifte
                 }
             }
             let Some((guest_base_va, clamped_tasks, _pin)) = resolved_readable else {
-                if let Some(occ) = claim_loop3_diag() {
+                if let Some(occ) = claim_loop3_anomaly() {
                     eprintln!(
                         "[nyxia-rt-validate] loop3_diag occ={occ} desc_param={desc_param} stride={stride_bytes} indirect={} bail=unreadable primary_va_nz={} fallback_va_nz={} bound_size={bound_size} max_tasks={max_tasks}",
                         ictx.is_indirect_dispatch,
@@ -1015,9 +1031,21 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar_and_shifte
                     }
                 }
             }
-            if let Some(occ) = claim_loop3_diag() {
+            let is_anomaly = shadowed_task_buf
+                || task_cap_hit
+                || slab_cap_hit
+                || range_cap_hit
+                || valid_vas == 0
+                || (uma_hits > 0 && promoted_ranges == 0 && missing_shadows.is_empty());
+            let occ_opt = if is_anomaly {
+                claim_loop3_anomaly()
+            } else {
+                claim_loop3_success()
+            };
+            if let Some(occ) = occ_opt {
                 eprintln!(
-                    "[nyxia-rt-validate] loop3_diag occ={occ} desc_param={desc_param} stride={stride_bytes} indirect={} tasks={clamped_tasks} bound_size={bound_size} thread_cap={thread_task_cap} valid_vas={valid_vas} uma_hits={uma_hits} rebar_hits={rebar_hits} shadowed_task_buf={shadowed_task_buf} task_cap_hit={task_cap_hit} slab_cap_hit={slab_cap_hit} range_cap_hit={range_cap_hit} slabs={} promoted_ranges={promoted_ranges} ranges={} missing_shadows={} gx={} gy={} gz={} wg={}x{}x{}",
+                    "[nyxia-rt-validate] loop3_diag kind={} occ={occ} desc_param={desc_param} stride={stride_bytes} indirect={} tasks={clamped_tasks} bound_size={bound_size} thread_cap={thread_task_cap} valid_vas={valid_vas} uma_hits={uma_hits} rebar_hits={rebar_hits} shadowed_task_buf={shadowed_task_buf} task_cap_hit={task_cap_hit} slab_cap_hit={slab_cap_hit} range_cap_hit={range_cap_hit} slabs={} promoted_ranges={promoted_ranges} ranges={} missing_shadows={} gx={} gy={} gz={} wg={}x{}x{}",
+                    if is_anomaly { "anomaly" } else { "ok" },
                     ictx.is_indirect_dispatch,
                     seen_indirect_slabs.len(),
                     written_slab_ranges.len(),

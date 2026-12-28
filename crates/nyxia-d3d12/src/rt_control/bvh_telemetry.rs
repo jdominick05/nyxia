@@ -320,15 +320,51 @@ impl BvhTelemetrySnapshot {
         } else {
             FVA_TELEMETRY_SAMPLE_COUNT
         };
+        // Preserve independent 4-read + 4-write capacity across multi-device merges so earlier
+        // write drops on one device cannot starve non-zero read miss samples from another device.
         let mut out_n = 0usize;
-        while out_n < self_n {
-            merged[out_n] = self.fva_miss_samples[out_n];
-            out_n += 1;
+        let mut read_n = 0usize;
+        let mut i = 0usize;
+        while i < self_n && read_n < FVA_TELEMETRY_SUBRING_COUNT {
+            if self.fva_miss_samples[i].kind == FVA_MISS_KIND_NONZERO_READ_MISS {
+                merged[out_n] = self.fva_miss_samples[i];
+                out_n += 1;
+                read_n += 1;
+            }
+            i += 1;
         }
         let mut j = 0usize;
-        while j < other_n && out_n < FVA_TELEMETRY_SAMPLE_COUNT {
-            merged[out_n] = other.fva_miss_samples[j];
-            out_n += 1;
+        while j < other_n && read_n < FVA_TELEMETRY_SUBRING_COUNT {
+            if other.fva_miss_samples[j].kind == FVA_MISS_KIND_NONZERO_READ_MISS {
+                merged[out_n] = other.fva_miss_samples[j];
+                out_n += 1;
+                read_n += 1;
+            }
+            j += 1;
+        }
+        let mut write_n = 0usize;
+        let mut i = 0usize;
+        while i < self_n
+            && write_n < FVA_TELEMETRY_SUBRING_COUNT
+            && out_n < FVA_TELEMETRY_SAMPLE_COUNT
+        {
+            if self.fva_miss_samples[i].kind != FVA_MISS_KIND_NONZERO_READ_MISS {
+                merged[out_n] = self.fva_miss_samples[i];
+                out_n += 1;
+                write_n += 1;
+            }
+            i += 1;
+        }
+        let mut j = 0usize;
+        while j < other_n
+            && write_n < FVA_TELEMETRY_SUBRING_COUNT
+            && out_n < FVA_TELEMETRY_SAMPLE_COUNT
+        {
+            if other.fva_miss_samples[j].kind != FVA_MISS_KIND_NONZERO_READ_MISS {
+                merged[out_n] = other.fva_miss_samples[j];
+                out_n += 1;
+                write_n += 1;
+            }
             j += 1;
         }
         Self {
