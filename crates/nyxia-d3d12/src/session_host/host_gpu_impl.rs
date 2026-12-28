@@ -924,7 +924,7 @@ impl HostGpu for SessionHostGpu {
     }
 
     unsafe fn import_host_buffer(&self, desc: &BufferDesc, host_ptr: usize) -> GpuResult<BufferId> {
-        let inner = self.require_inner("host_memory_import_alignment")?;
+        let inner = self.require_inner("import_host_buffer")?;
         // SAFETY: caller upholds `HostGpu::import_host_buffer` preconditions.
         let id = unsafe { inner.import_host_buffer(desc, host_ptr)? };
         self.track_resources(|t| {

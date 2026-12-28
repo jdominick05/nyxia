@@ -10,7 +10,7 @@
 //! each have their own allowance, so neither can use up the other's.
 
 use std::fmt::Write as _;
-use std::sync::PoisonError;
+use std::sync::{MutexGuard, PoisonError};
 
 use super::bvh_telemetry::{
     BVH_TELEMETRY_COUNTER_COUNT, BvhTelemetryBuffer, BvhTelemetrySnapshot, FvaMissSample,
@@ -81,6 +81,8 @@ pub(super) struct CounterSampler {
     batches: u64,
     /// Instrumented batches since the last sample that have no line of their own.
     unsampled: u64,
+    /// A capture started but its baseline could not be read; try once more.
+    retry_capture_baseline: bool,
 }
 
 impl Default for CounterSampler {
@@ -92,25 +94,93 @@ impl Default for CounterSampler {
             pending: 0,
             batches: 0,
             unsampled: 0,
+            retry_capture_baseline: false,
         }
     }
 }
 
-/// Permission to sample one submitted batch.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct SampleSlot {
+/// Permission to sample one submitted batch. Dropping it without calling [`SampleSlot::sample`]
+/// counts the batch as unsampled, whichever way the submit path was left.
+#[must_use]
+pub(crate) struct SampleSlot<'a> {
+    buffer: &'a BvhTelemetryBuffer,
     pub(crate) phase: &'static str,
-    batch: u64,
+    pub(crate) batch: u64,
+    read: bool,
+}
+
+impl Drop for SampleSlot<'_> {
+    fn drop(&mut self) {
+        if !self.read {
+            let mut sampler = self.buffer.sampler();
+            sampler.pending = sampler.pending.saturating_sub(1);
+            sampler.unsampled += 1;
+        }
+    }
+}
+
+impl SampleSlot<'_> {
+    /// Say that the batch could not be waited for; dropping the slot does the bookkeeping.
+    pub(crate) fn abandon(self) -> String {
+        format!(
+            "[nyxia-rt-validate] bvh_counter_delta phase={} batch={} unread=batch_wait_failed",
+            self.phase, self.batch
+        )
+    }
+
+    /// Read the counters after the batch has completed and describe what changed since the
+    /// previous sample.
+    pub(crate) fn sample(mut self, shaders: &[TelemetryShader]) -> String {
+        let Some(current) = self.buffer.readback() else {
+            return self.abandon();
+        };
+        self.read = true;
+        let mut sampler = self.buffer.sampler();
+        sampler.pending = sampler.pending.saturating_sub(1);
+        // Exact only when one shader could have produced the change: nothing unsampled or unread
+        // beside this batch and no later batch submitted while it was being read.
+        let exact = shaders.len() == 1
+            && sampler.unsampled == 0
+            && sampler.pending == 0
+            && sampler.batches == self.batch;
+        let line = format_counter_delta(
+            self.phase,
+            self.batch,
+            sampler.unsampled,
+            exact,
+            shaders,
+            &sampler.previous,
+            &current,
+        );
+        sampler.previous = current;
+        sampler.unsampled = 0;
+        line
+    }
 }
 
 impl BvhTelemetryBuffer {
+    fn sampler(&self) -> MutexGuard<'_, CounterSampler> {
+        self.sampler.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Slots not yet read or dropped, and batches without a line since the last sample.
+    #[cfg(test)]
+    pub(crate) fn sampler_backlog(&self) -> (u32, u64) {
+        let sampler = self.sampler();
+        (sampler.pending, sampler.unsampled)
+    }
+
     /// Count one instrumented batch and say whether it is to be sampled. `traversal` says
     /// whether one of its shaders runs software BVH traversal.
-    pub(crate) fn take_sample_slot(&self, traversal: bool) -> Option<SampleSlot> {
+    pub(crate) fn take_sample_slot(&self, traversal: bool) -> Option<SampleSlot<'_>> {
         if !self.has_allocated_host_resources() {
             return None;
         }
-        let mut sampler = self.sampler.lock().unwrap_or_else(PoisonError::into_inner);
+        let retry = std::mem::take(&mut self.sampler().retry_capture_baseline);
+        if retry && let Some(line) = self.read_capture_baseline() {
+            eprintln!("{line}");
+        }
+        let mut sampler = self.sampler();
         sampler.batches += 1;
         let kind = usize::from(traversal);
         let phase = if sampler.capture_left[kind] > 0 {
@@ -126,61 +196,32 @@ impl BvhTelemetryBuffer {
         };
         sampler.pending += 1;
         Some(SampleSlot {
+            buffer: self,
             phase,
             batch: sampler.batches,
+            read: false,
         })
     }
 
-    /// Note that the batch of `slot` could not be waited for, and describe that.
-    pub(crate) fn abandon_sample(&self, slot: SampleSlot) -> String {
-        {
-            let mut sampler = self.sampler.lock().unwrap_or_else(PoisonError::into_inner);
-            sampler.pending = sampler.pending.saturating_sub(1);
-            sampler.unsampled += 1;
-        }
-        format!(
-            "[nyxia-rt-validate] bvh_counter_delta phase={} batch={} unread=batch_wait_failed",
-            slot.phase, slot.batch
-        )
-    }
-
-    /// Read the counters after the batch of `slot` has completed and describe what changed since
-    /// the previous sample.
-    pub(crate) fn sample_batch(&self, slot: SampleSlot, shaders: &[TelemetryShader]) -> String {
-        let Some(current) = self.readback() else {
-            return self.abandon_sample(slot);
-        };
-        let mut sampler = self.sampler.lock().unwrap_or_else(PoisonError::into_inner);
-        sampler.pending = sampler.pending.saturating_sub(1);
-        // Exact only when one shader could have produced the change: nothing unsampled or unread
-        // beside this batch and no later batch submitted while it was being read.
-        let exact = shaders.len() == 1
-            && sampler.unsampled == 0
-            && sampler.pending == 0
-            && sampler.batches == slot.batch;
-        let line = format_counter_delta(
-            slot.phase,
-            slot.batch,
-            sampler.unsampled,
-            exact,
-            shaders,
-            &sampler.previous,
-            &current,
-        );
-        sampler.previous = current;
-        sampler.unsampled = 0;
-        line
-    }
-
-    /// Open the capture sampling window and take its baseline: everything counted so far.
+    /// Open the capture sampling window from a baseline of everything counted so far. Without a
+    /// baseline the window stays shut, and the next instrumented batch tries once more.
     pub(crate) fn begin_capture_sampling(&self) -> Option<String> {
         if !self.has_allocated_host_resources() {
             return None;
         }
-        let current = self.readback();
-        let mut sampler = self.sampler.lock().unwrap_or_else(PoisonError::into_inner);
+        // A window still open from an earlier capture must not run on into this one.
+        self.sampler().capture_left = [0; 2];
+        Some(self.read_capture_baseline().unwrap_or_else(|| {
+            self.sampler().retry_capture_baseline = true;
+            "[nyxia-rt-validate] bvh_counter_delta phase=capture_start unread=baseline_read_failed (retrying once at the next instrumented batch)".to_string()
+        }))
+    }
+
+    fn read_capture_baseline(&self) -> Option<String> {
+        let current = self.readback()?;
+        let mut sampler = self.sampler();
         sampler.capture_left = [CAPTURE_SAMPLE_BATCHES; 2];
-        let current = current?;
+        sampler.retry_capture_baseline = false;
         let line = format_counter_delta(
             "capture_start",
             sampler.batches,
@@ -335,13 +376,13 @@ mod tests {
         for _ in 0..SESSION_SAMPLE_BATCHES {
             let slot = buffer.take_sample_slot(true).expect("session window");
             assert_eq!(slot.phase, "session");
-            let line = buffer.sample_batch(slot, &[shader(1, true, 1)]);
+            let line = slot.sample(&[shader(1, true, 1)]);
             assert!(line.contains(" unsampled_batches=0 exact=true "), "{line}");
         }
         assert!(buffer.take_sample_slot(true).is_none());
         // Traversal batches leave the other allowance alone.
         let slot = buffer.take_sample_slot(false).expect("builder allowance");
-        let line = buffer.sample_batch(slot, &[shader(2, false, 1)]);
+        let line = slot.sample(&[shader(2, false, 1)]);
         assert!(line.contains(" unsampled_batches=1 exact=false "), "{line}");
         assert!(buffer.take_sample_slot(true).is_none());
         assert!(buffer.take_sample_slot(true).is_none());
@@ -352,7 +393,7 @@ mod tests {
         let slot = buffer.take_sample_slot(true).expect("capture window");
         assert_eq!(slot.phase, "capture");
         // Two shaders in one batch cannot be told apart.
-        let line = buffer.sample_batch(slot, &[shader(1, true, 1), shader(2, false, 3)]);
+        let line = slot.sample(&[shader(1, true, 1), shader(2, false, 3)]);
         assert!(
             line.contains(
                 "exact=false shaders=[0101010101010101:bvh:1,0202020202020202:non_bvh:3]"
@@ -363,6 +404,21 @@ mod tests {
         }
         assert!(buffer.take_sample_slot(true).is_none());
         assert!(buffer.take_sample_slot(false).is_some());
+        buffer.destroy_after_quiesce();
+    }
+
+    #[test]
+    fn a_dropped_slot_counts_as_unsampled_and_later_lines_are_exact_again() {
+        let buffer = BvhTelemetryBuffer::new_isolated(Arc::new(MockHost::new()));
+        buffer.ensure_bda(true).expect("telemetry buffer");
+        drop(buffer.take_sample_slot(true).expect("slot"));
+        assert_eq!(buffer.sampler_backlog(), (0, 1));
+        let slot = buffer.take_sample_slot(true).expect("slot");
+        let line = slot.sample(&[shader(1, true, 1)]);
+        assert!(line.contains(" unsampled_batches=1 exact=false "), "{line}");
+        let slot = buffer.take_sample_slot(true).expect("slot");
+        let line = slot.sample(&[shader(1, true, 1)]);
+        assert!(line.contains(" unsampled_batches=0 exact=true "), "{line}");
         buffer.destroy_after_quiesce();
     }
 

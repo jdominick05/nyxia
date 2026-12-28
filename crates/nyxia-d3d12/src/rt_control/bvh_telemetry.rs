@@ -9,6 +9,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use gantry_host_api::GpuError;
 use gantry_host_api::command::{Barrier, BufferCopy, BufferRange, CommandListKind, SubmitDesc};
 use gantry_host_api::execution::{GlobalBarrier, MemoryAccess, SyncStages};
 use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass, ResourceState};
@@ -455,17 +456,30 @@ struct AllocatedBuffers {
     bda: u64,
 }
 
+/// Fence waits one owner may give up on before it stops submitting. Each one leaves the handles of
+/// its unfinished copy allocated, so this bounds what a slow device can make the owner leak.
+pub(crate) const MAX_TIMED_OUT_WAITS: u32 = 4;
+
 struct BufferInner {
     buffers: Option<AllocatedBuffers>,
     init_failed: bool,
     readback_wait_failed: bool,
+    timed_out_waits: u32,
     destroyed: bool,
     session_epoch: u64,
 }
 
 struct ReadbackOutcome {
     snapshot: Option<BvhTelemetrySnapshot>,
-    fence_wait_failed: bool,
+    /// The copy was submitted and its wait failed, so it may still be in flight.
+    wait_error: Option<GpuError>,
+}
+
+/// Why [`allocate_zeroed_buffers`] produced no buffers.
+enum InitFailure {
+    /// The wait for the zeroing copy timed out; a later attempt may succeed.
+    TimedOut,
+    Lasting,
 }
 
 /// Global session tracking state (mirrors `GLOBAL_RT_TIMESTAMPS`).
@@ -596,6 +610,7 @@ impl BvhTelemetryBuffer {
                 buffers: None,
                 init_failed: false,
                 readback_wait_failed: false,
+                timed_out_waits: 0,
                 destroyed: false,
                 session_epoch: BVH_TELEMETRY_SESSION_EPOCH.load(Ordering::Acquire),
             }),
@@ -664,7 +679,7 @@ impl BvhTelemetryBuffer {
             return None;
         }
         match allocate_zeroed_buffers(&*self.host) {
-            Some(bufs) => {
+            Ok(bufs) => {
                 let bda = bufs.bda;
                 inner.buffers = Some(bufs);
                 inner.session_epoch = BVH_TELEMETRY_SESSION_EPOCH.load(Ordering::Acquire);
@@ -672,7 +687,12 @@ impl BvhTelemetryBuffer {
                 self.has_buffers.store(true, Ordering::Release);
                 Some(bda)
             }
-            None => {
+            Err(InitFailure::TimedOut) => {
+                inner.timed_out_waits += 1;
+                inner.init_failed = inner.timed_out_waits >= MAX_TIMED_OUT_WAITS;
+                None
+            }
+            Err(InitFailure::Lasting) => {
                 inner.init_failed = true;
                 None
             }
@@ -703,8 +723,8 @@ impl BvhTelemetryBuffer {
             }
             let bufs = inner.buffers.as_ref()?;
             let outcome = readback_buffers(&*self.host, bufs);
-            if outcome.fence_wait_failed {
-                inner.readback_wait_failed = true;
+            if let Some(error) = outcome.wait_error {
+                self.retire_unfinished_readback(&mut inner, error);
             }
             outcome.snapshot
         };
@@ -712,6 +732,22 @@ impl BvhTelemetryBuffer {
             self.maybe_log_miss_samples(s);
         }
         snap
+    }
+
+    /// After a readback wait failed: a timeout is temporary, so leave the staging buffer the copy
+    /// may still write and take a new one. Anything else, or too many timeouts, ends readback.
+    fn retire_unfinished_readback(&self, inner: &mut BufferInner, error: GpuError) {
+        if error == GpuError::Timeout {
+            inner.timed_out_waits += 1;
+            if inner.timed_out_waits < MAX_TIMED_OUT_WAITS
+                && let Some(bufs) = inner.buffers.as_mut()
+                && let Ok(staging_buf) = self.host.create_buffer(&staging_buffer_desc())
+            {
+                bufs.staging_buf = staging_buf;
+                return;
+            }
+        }
+        inner.readback_wait_failed = true;
     }
 
     /// Capture the final cumulative snapshot (when matching the current session epoch) and destroy
@@ -727,23 +763,23 @@ impl BvhTelemetryBuffer {
             let outcome = if inner.readback_wait_failed {
                 ReadbackOutcome {
                     snapshot: None,
-                    fence_wait_failed: true,
+                    wait_error: Some(GpuError::DeviceLost),
                 }
             } else {
                 inner.buffers.as_ref().map_or(
                     ReadbackOutcome {
                         snapshot: None,
-                        fence_wait_failed: false,
+                        wait_error: None,
                     },
                     |bufs| readback_buffers(&*self.host, bufs),
                 )
             };
-            if outcome.fence_wait_failed {
+            if outcome.wait_error.is_some() {
                 inner.readback_wait_failed = true;
             }
             let bufs = inner.buffers.take();
             self.has_buffers.store(false, Ordering::Release);
-            if outcome.fence_wait_failed {
+            if outcome.wait_error.is_some() {
                 // Fail closed: readback submission did not confirm completion; do not destroy
                 // `counter_buf` or `staging_buf` while the GPU may still touch them.
                 (None, inner.session_epoch, None)
@@ -792,7 +828,18 @@ impl Drop for BvhTelemetryBuffer {
     }
 }
 
-fn allocate_zeroed_buffers(host: &dyn HostGpu) -> Option<AllocatedBuffers> {
+fn staging_buffer_desc() -> BufferDesc {
+    BufferDesc::new(
+        BVH_TELEMETRY_BUFFER_BYTES,
+        BufferUsage {
+            copy_dest: true,
+            ..BufferUsage::default()
+        },
+    )
+    .in_memory(MemoryClass::Readback)
+}
+
+fn allocate_zeroed_buffers(host: &dyn HostGpu) -> Result<AllocatedBuffers, InitFailure> {
     let counter_desc = BufferDesc::new(
         BVH_TELEMETRY_BUFFER_BYTES,
         BufferUsage {
@@ -803,28 +850,22 @@ fn allocate_zeroed_buffers(host: &dyn HostGpu) -> Option<AllocatedBuffers> {
         },
     )
     .in_memory(MemoryClass::Device);
-    let counter_buf = host.create_buffer(&counter_desc).ok()?;
+    let counter_buf = host
+        .create_buffer(&counter_desc)
+        .map_err(|_| InitFailure::Lasting)?;
     let bda = match host.buffer_address(counter_buf) {
         Ok(addr) if addr != 0 && addr < MAX_BDA_EXCLUSIVE => addr,
         _ => {
             host.destroy_buffer(counter_buf);
-            return None;
+            return Err(InitFailure::Lasting);
         }
     };
 
-    let staging_desc = BufferDesc::new(
-        BVH_TELEMETRY_BUFFER_BYTES,
-        BufferUsage {
-            copy_dest: true,
-            ..BufferUsage::default()
-        },
-    )
-    .in_memory(MemoryClass::Readback);
-    let staging_buf = match host.create_buffer(&staging_desc) {
+    let staging_buf = match host.create_buffer(&staging_buffer_desc()) {
         Ok(id) => id,
         Err(_) => {
             host.destroy_buffer(counter_buf);
-            return None;
+            return Err(InitFailure::Lasting);
         }
     };
 
@@ -843,7 +884,7 @@ fn allocate_zeroed_buffers(host: &dyn HostGpu) -> Option<AllocatedBuffers> {
         Err(_) => {
             host.destroy_buffer(staging_buf);
             host.destroy_buffer(counter_buf);
-            return None;
+            return Err(InitFailure::Lasting);
         }
     };
     let zero_written = host
@@ -858,6 +899,7 @@ fn allocate_zeroed_buffers(host: &dyn HostGpu) -> Option<AllocatedBuffers> {
 
     let mut submitted_ok = false;
     let mut wait_ok = false;
+    let mut timed_out = false;
     let init_ok = zero_written && {
         match (
             host.create_command_list(CommandListKind::Compute),
@@ -893,9 +935,9 @@ fn allocate_zeroed_buffers(host: &dyn HostGpu) -> Option<AllocatedBuffers> {
                     let submit = SubmitDesc::new(&cmds).signalling(fence, 1);
                     if host.submit(&submit).is_ok() {
                         submitted_ok = true;
-                        wait_ok = host
-                            .wait_fence(fence, 1, Some(DIAG_READBACK_TIMEOUT_NS))
-                            .is_ok();
+                        let waited = host.wait_fence(fence, 1, Some(DIAG_READBACK_TIMEOUT_NS));
+                        wait_ok = waited.is_ok();
+                        timed_out = waited == Err(GpuError::Timeout);
                     }
                 }
                 if submitted_ok && !wait_ok {
@@ -921,17 +963,21 @@ fn allocate_zeroed_buffers(host: &dyn HostGpu) -> Option<AllocatedBuffers> {
     if submitted_ok && !wait_ok {
         // Fail closed: do NOT destroy zero_buf, staging_buf, or counter_buf while the
         // submitted init copy may still be in flight on the GPU.
-        return None;
+        return Err(if timed_out {
+            InitFailure::TimedOut
+        } else {
+            InitFailure::Lasting
+        });
     }
     host.destroy_buffer(zero_buf);
 
     if !init_ok {
         host.destroy_buffer(staging_buf);
         host.destroy_buffer(counter_buf);
-        return None;
+        return Err(InitFailure::Lasting);
     }
 
-    Some(AllocatedBuffers {
+    Ok(AllocatedBuffers {
         counter_buf,
         staging_buf,
         bda,
@@ -942,7 +988,7 @@ fn readback_buffers(host: &dyn HostGpu, bufs: &AllocatedBuffers) -> ReadbackOutc
     let Ok(cmd) = host.create_command_list(CommandListKind::Compute) else {
         return ReadbackOutcome {
             snapshot: None,
-            fence_wait_failed: false,
+            wait_error: None,
         };
     };
     let fence = match host.create_fence(0) {
@@ -951,7 +997,7 @@ fn readback_buffers(host: &dyn HostGpu, bufs: &AllocatedBuffers) -> ReadbackOutc
             host.destroy_command_list(cmd);
             return ReadbackOutcome {
                 snapshot: None,
-                fence_wait_failed: false,
+                wait_error: None,
             };
         }
     };
@@ -980,22 +1026,22 @@ fn readback_buffers(host: &dyn HostGpu, bufs: &AllocatedBuffers) -> ReadbackOutc
         && host.copy_buffer(cmd, &copy).is_ok()
         && host.end_command_list(cmd).is_ok();
     let mut submitted_ok = false;
-    let mut wait_ok = false;
+    let mut wait_error = None;
     if recorded {
         let cmds = [cmd];
         let submit = SubmitDesc::new(&cmds).signalling(fence, 1);
         if host.submit(&submit).is_ok() {
             submitted_ok = true;
-            wait_ok = host
+            wait_error = host
                 .wait_fence(fence, 1, Some(DIAG_READBACK_TIMEOUT_NS))
-                .is_ok();
+                .err();
         }
     }
-    if submitted_ok && !wait_ok {
+    if wait_error.is_some() {
         // Fail closed: readback submission did not confirm completion; do not destroy cmd or fence.
         return ReadbackOutcome {
             snapshot: None,
-            fence_wait_failed: true,
+            wait_error,
         };
     }
     host.destroy_command_list(cmd);
@@ -1003,7 +1049,7 @@ fn readback_buffers(host: &dyn HostGpu, bufs: &AllocatedBuffers) -> ReadbackOutc
     if !submitted_ok {
         return ReadbackOutcome {
             snapshot: None,
-            fence_wait_failed: false,
+            wait_error: None,
         };
     }
     let mut raw = [0u8; BVH_TELEMETRY_BUFFER_BYTES as usize];
@@ -1017,6 +1063,6 @@ fn readback_buffers(host: &dyn HostGpu, bufs: &AllocatedBuffers) -> ReadbackOutc
         .is_ok();
     ReadbackOutcome {
         snapshot: read_ok.then(|| BvhTelemetrySnapshot::from_le_bytes(&raw)),
-        fence_wait_failed: false,
+        wait_error: None,
     }
 }

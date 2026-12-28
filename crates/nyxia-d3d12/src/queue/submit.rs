@@ -974,9 +974,10 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
         }
         // Taken here so that only a batch that will be sampled changes how it is submitted.
         let traversal = telemetry_shaders.iter().any(|s| s.bvh);
+        // Dropping the slot on any early return below counts the batch as unsampled.
         let sample_slot = telemetry_buffer
             .as_ref()
-            .and_then(|buffer| Some((buffer, buffer.take_sample_slot(traversal)?)));
+            .and_then(|buffer| buffer.take_sample_slot(traversal));
         let needs_timeline = any_scratch
             || any_va_uploads
             || any_rt_timestamps
@@ -1304,14 +1305,14 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                         }
                     }
                     // A wait that times out loses this sample and changes nothing else.
-                    if let Some((buffer, slot)) = sample_slot {
+                    if let Some(slot) = sample_slot {
                         let line = match obj.state.host.wait_fence(
                             reaper.fence(),
                             ticket,
                             Some(crate::rt_control::DIAG_READBACK_TIMEOUT_NS),
                         ) {
-                            Ok(()) => buffer.sample_batch(slot, &telemetry_shaders),
-                            Err(_) => buffer.abandon_sample(slot),
+                            Ok(()) => slot.sample(&telemetry_shaders),
+                            Err(_) => slot.abandon(),
                         };
                         eprintln!("{line}");
                     }
