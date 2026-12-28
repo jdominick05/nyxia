@@ -169,7 +169,7 @@ pub struct TitleWindowSession {
     pub readback_guard: Option<nyxia_d3d12::dxgi::FrameSinkReadbackGuard>,
     pub native_surface: Option<NativePresentationSurface>,
     pub native_present_status: NativePresentStatus,
-    pub(crate) native_overlay_manager: crate::native_overlay::NativeOverlayManager,
+    pub(crate) unified_overlay: crate::unified_overlay::UnifiedOverlayHost,
     pub(crate) startup_pipeline_tracker: crate::game_window::StartupPipelineTracker,
     pub pending_screenshot: Option<PendingScreenshot>,
     pub last_surface_extent: Option<(u32, u32)>,
@@ -225,7 +225,7 @@ impl TitleWindowSession {
             readback_guard,
             native_surface,
             native_present_status: initial_status,
-            native_overlay_manager: crate::native_overlay::NativeOverlayManager::default(),
+            unified_overlay: crate::unified_overlay::UnifiedOverlayHost::new(),
             startup_pipeline_tracker: crate::game_window::StartupPipelineTracker::with_pso_baseline(
                 pso_baseline,
             ),

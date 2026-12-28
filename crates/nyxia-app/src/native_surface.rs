@@ -56,7 +56,8 @@ pub enum NativePresentStatus {
     /// Native Vulkan swapchain is visible and presenting with zero per-frame CPU readback.
     Active,
     /// Native Vulkan swapchain is visible and presenting with zero per-frame CPU readback while
-    /// compositing non-interactive overlays (F3 HUD and/or compilation pill) on the GPU.
+    /// compositing overlays (`F3` HUD, compilation pill, corner toasts, and/or `Shift+Tab`) on the
+    /// GPU.
     ActiveGpuOverlay,
     /// Session was created without a native window target (Linux/macOS, 3D/bench demo, or surface error).
     #[default]
@@ -136,7 +137,8 @@ pub struct ReadbackGateInputs {
     /// startup barrier screen, which keeps its own zero-readback `NativeStartup` status).
     pub compilation_indicator_active: bool,
     /// `true` once the native presenter's GPU overlay compositor pipeline succeeded and can
-    /// alpha-blend non-interactive overlays (F3 HUD and compilation pill) directly on the GPU.
+    /// alpha-blend all overlays (`F3` HUD, compilation pill, toasts, and `Shift+Tab`) directly on
+    /// the GPU.
     pub native_overlay_compositor_ready: bool,
     pub screenshot_pending: bool,
     pub session_uses_cpu_upscaler: bool,
@@ -193,7 +195,7 @@ pub const fn evaluate_native_present_gate(inputs: &ReadbackGateInputs) -> Native
             status: NativePresentStatus::ReadbackUpscaler,
         };
     }
-    if inputs.overlay_open {
+    if inputs.overlay_open && !inputs.native_overlay_compositor_ready {
         return NativePresentDecision {
             show_native_surface: false,
             hold_readback_guard: true,
@@ -207,7 +209,7 @@ pub const fn evaluate_native_present_gate(inputs: &ReadbackGateInputs) -> Native
             status: NativePresentStatus::ReadbackPerfHud,
         };
     }
-    if inputs.toast_active {
+    if inputs.toast_active && !inputs.native_overlay_compositor_ready {
         return NativePresentDecision {
             show_native_surface: false,
             hold_readback_guard: true,
@@ -237,7 +239,11 @@ pub const fn evaluate_native_present_gate(inputs: &ReadbackGateInputs) -> Native
             status: NativePresentStatus::ReadbackCompilationPill,
         };
     }
-    if inputs.perf_hud_visible || inputs.compilation_indicator_active {
+    if inputs.overlay_open
+        || inputs.perf_hud_visible
+        || inputs.toast_active
+        || inputs.compilation_indicator_active
+    {
         return NativePresentDecision {
             show_native_surface: true,
             hold_readback_guard: false,
@@ -1326,18 +1332,27 @@ mod tests {
     }
 
     #[test]
-    fn gate_uses_zero_readback_active_gpu_overlay_for_hud_and_pill_when_ready() {
+    fn gate_uses_zero_readback_active_gpu_overlay_for_all_overlays_when_ready() {
         assert_eq!(
             NativePresentStatus::ActiveGpuOverlay.label(),
             "Native Vulkan (GPU overlay)"
         );
         assert!(NativePresentStatus::ActiveGpuOverlay.is_native_active());
 
-        // HUD only, pill only, and HUD + pill all stay on zero-readback native present.
-        for (hud, pill) in [(true, false), (false, true), (true, true)] {
+        // Shift+Tab, F3 HUD, corner toasts, and compilation pill (individually or combined)
+        // all stay on zero-readback native present when the unified GPU compositor is ready.
+        for (overlay_open, perf_hud_visible, toast_active, compilation_indicator_active) in [
+            (true, false, false, false),
+            (false, true, false, false),
+            (false, false, true, false),
+            (false, false, false, true),
+            (true, true, true, true),
+        ] {
             let d = evaluate_native_present_gate(&ReadbackGateInputs {
-                perf_hud_visible: hud,
-                compilation_indicator_active: pill,
+                overlay_open,
+                perf_hud_visible,
+                toast_active,
+                compilation_indicator_active,
                 native_overlay_compositor_ready: true,
                 ..active_inputs()
             });
@@ -1347,7 +1362,7 @@ mod tests {
             assert!(d.status.is_native_active());
         }
 
-        // Neither HUD nor pill active -> plain Active even when overlay compositor is ready.
+        // No overlay active -> plain Active even when overlay compositor is ready.
         let clean = evaluate_native_present_gate(&ReadbackGateInputs {
             native_overlay_compositor_ready: true,
             ..active_inputs()
@@ -1356,33 +1371,13 @@ mod tests {
         assert!(!clean.hold_readback_guard);
         assert_eq!(clean.status, NativePresentStatus::Active);
 
-        // Precedence: overlay_open, toast_active, screenshot_pending, CPU upscaler, and startup
-        // checks MUST stay above the GPU overlay bypass!
-        let overlay = evaluate_native_present_gate(&ReadbackGateInputs {
-            overlay_open: true,
-            perf_hud_visible: true,
-            compilation_indicator_active: true,
-            native_overlay_compositor_ready: true,
-            ..active_inputs()
-        });
-        assert!(!overlay.show_native_surface);
-        assert!(overlay.hold_readback_guard);
-        assert_eq!(overlay.status, NativePresentStatus::ReadbackOverlay);
-
-        let toast = evaluate_native_present_gate(&ReadbackGateInputs {
-            toast_active: true,
-            perf_hud_visible: true,
-            compilation_indicator_active: true,
-            native_overlay_compositor_ready: true,
-            ..active_inputs()
-        });
-        assert!(!toast.show_native_surface);
-        assert!(toast.hold_readback_guard);
-        assert_eq!(toast.status, NativePresentStatus::ReadbackToast);
-
+        // Precedence: screenshot_pending, CPU upscaler, and startup checks stay above the GPU
+        // overlay bypass.
         let screenshot = evaluate_native_present_gate(&ReadbackGateInputs {
             screenshot_pending: true,
+            overlay_open: true,
             perf_hud_visible: true,
+            toast_active: true,
             compilation_indicator_active: true,
             native_overlay_compositor_ready: true,
             ..active_inputs()
@@ -1393,6 +1388,7 @@ mod tests {
 
         let upscaler = evaluate_native_present_gate(&ReadbackGateInputs {
             session_uses_cpu_upscaler: true,
+            overlay_open: true,
             perf_hud_visible: true,
             native_overlay_compositor_ready: true,
             ..active_inputs()
@@ -1404,7 +1400,9 @@ mod tests {
         let startup = evaluate_native_present_gate(&ReadbackGateInputs {
             frames_presented: 0,
             startup_compiling_pipelines: true,
+            overlay_open: true,
             perf_hud_visible: true,
+            toast_active: true,
             compilation_indicator_active: true,
             native_overlay_compositor_ready: true,
             ..active_inputs()
@@ -1414,7 +1412,19 @@ mod tests {
         assert_eq!(startup.status, NativePresentStatus::NativeStartup);
 
         // Fail closed: if overlay compositor drops to not-ready, gate immediately falls back
-        // to egui readback for HUD and compilation pill.
+        // to egui readback for Shift+Tab, F3 HUD, corner toasts, and compilation pill.
+        let overlay_fallback = evaluate_native_present_gate(&ReadbackGateInputs {
+            overlay_open: true,
+            native_overlay_compositor_ready: false,
+            ..active_inputs()
+        });
+        assert!(!overlay_fallback.show_native_surface);
+        assert!(overlay_fallback.hold_readback_guard);
+        assert_eq!(
+            overlay_fallback.status,
+            NativePresentStatus::ReadbackOverlay
+        );
+
         let hud_fallback = evaluate_native_present_gate(&ReadbackGateInputs {
             perf_hud_visible: true,
             native_overlay_compositor_ready: false,
@@ -1423,6 +1433,15 @@ mod tests {
         assert!(!hud_fallback.show_native_surface);
         assert!(hud_fallback.hold_readback_guard);
         assert_eq!(hud_fallback.status, NativePresentStatus::ReadbackPerfHud);
+
+        let toast_fallback = evaluate_native_present_gate(&ReadbackGateInputs {
+            toast_active: true,
+            native_overlay_compositor_ready: false,
+            ..active_inputs()
+        });
+        assert!(!toast_fallback.show_native_surface);
+        assert!(toast_fallback.hold_readback_guard);
+        assert_eq!(toast_fallback.status, NativePresentStatus::ReadbackToast);
 
         let pill_fallback = evaluate_native_present_gate(&ReadbackGateInputs {
             compilation_indicator_active: true,

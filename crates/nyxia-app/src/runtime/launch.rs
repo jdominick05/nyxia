@@ -659,7 +659,7 @@ impl LaunchSession {
     }
 
     /// Return `true` when the attached [`NativeSwapchainPresenter`] has an initialized GPU
-    /// overlay compositor ready to alpha-blend non-interactive HUD/pill layers directly onto the
+    /// overlay compositor ready to alpha-blend unified `egui` overlay meshes directly onto the
     /// swapchain.
     #[must_use]
     pub fn overlay_compositor_ready(&self) -> bool {
@@ -671,9 +671,12 @@ impl LaunchSession {
             .is_some_and(|presenter| presenter.overlay_compositor_ready())
     }
 
-    /// Push CPU-rasterized straight-alpha RGBA8 overlay layers to the attached
-    /// [`NativeSwapchainPresenter`], if any. Non-blocking.
-    pub fn set_overlay_layers(&self, layers: Vec<nyxia_d3d12::NativeOverlayLayer>) {
+    /// Append FIFO RGBA8 atlas texture deltas to the attached [`NativeSwapchainPresenter`], if any.
+    /// Non-blocking.
+    pub fn enqueue_overlay_atlas_updates(&self, updates: Vec<nyxia_d3d12::OverlayAtlasUpdate>) {
+        if updates.is_empty() {
+            return;
+        }
         if let Some(weak) = self
             .native_presenter
             .lock()
@@ -681,7 +684,21 @@ impl LaunchSession {
             .as_ref()
             && let Some(presenter) = weak.upgrade()
         {
-            presenter.set_overlay_layers(layers);
+            presenter.enqueue_overlay_atlas_updates(updates);
+        }
+    }
+
+    /// Replace the staged indexed-mesh overlay frame snapshot on the attached
+    /// [`NativeSwapchainPresenter`] (or `None` to hide overlays). Non-blocking.
+    pub fn set_overlay_mesh_frame(&self, frame: Option<nyxia_d3d12::OverlayMeshFrame>) {
+        if let Some(weak) = self
+            .native_presenter
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            && let Some(presenter) = weak.upgrade()
+        {
+            presenter.set_overlay_mesh_frame(frame);
         }
     }
 
