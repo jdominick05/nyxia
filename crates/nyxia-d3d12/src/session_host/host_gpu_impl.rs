@@ -982,4 +982,8 @@ impl HostGpu for SessionHostGpu {
     fn memory_budget_usage(&self) -> Option<MemoryBudgetUsage> {
         self.inner_arc().and_then(|h| h.memory_budget_usage())
     }
+
+    fn memory_stats(&self) -> Option<gantry_host_api::HostMemoryStats> {
+        self.inner_arc().and_then(|h| h.memory_stats())
+    }
 }

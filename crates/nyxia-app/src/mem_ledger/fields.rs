@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 
+use gantry_host_api::HostMemoryStats;
 use gantry_host_api::device::MemoryBudgetUsage;
 use nyxia_d3d12::SessionHostResourceStats;
 use nyxia_d3d12::mem_ledger::{D3d12MemorySnapshot, ShadowOriginWalk};
@@ -16,6 +17,8 @@ use crate::perf_hud::ProcessMemoryDetail;
 pub(super) struct LedgerInputs {
     pub(super) process: ProcessMemoryDetail,
     pub(super) vram: Option<MemoryBudgetUsage>,
+    /// Allocations tracked by the host itself, when it reports them.
+    pub(super) gpu: Option<HostMemoryStats>,
     pub(super) host: SessionHostResourceStats,
     pub(super) d3d12: D3d12MemorySnapshot,
     pub(super) guest: GuestMemoryLedgerSnapshot,
@@ -70,9 +73,10 @@ impl Sample {
 /// Counted:
 /// - guest private committed bytes (includes default-allocator `XMemAlloc`; excludes mapped
 ///   physical sections and external GPU-heap slabs),
-/// - host buffers, textures (an estimate), explicit heaps and descriptor heaps, less reserved
-///   resources, which hold no memory. Windows charges process commit for video memory, but the
-///   amount is driver-dependent and has not been verified here,
+/// - memory the host allocated from the driver (`gpu_allocated_bytes`). When the host does not
+///   report it: host buffers, textures (an estimate), explicit heaps and descriptor heaps, less
+///   reserved resources, which hold no memory. Windows charges process commit for video memory,
+///   but the amount is driver-dependent and has not been verified here,
 /// - retained texture baselines, buffer CPU shadows, pending bytecode and resolved SPIR-V.
 ///   Pending bytecode is taken as `pending_blob_unique_bytes`: pipelines holding equal bytecode
 ///   share one allocation,
@@ -84,13 +88,17 @@ impl Sample {
 /// `staging_*`) is still counted by the host totals.
 fn unexplained(i: &LedgerInputs) -> Option<i64> {
     let private = i.process.private_bytes?;
-    let host_gpu = i
-        .host
-        .allocated_buffers_live_bytes
-        .saturating_add(i.host.live_texture_estimated_bytes)
-        .saturating_add(i.host.live_heap_bytes)
-        .saturating_add(i.host.descriptor_heaps_live_bytes)
-        .saturating_sub(i.d3d12.resource_textures.reserved_bytes);
+    let host_gpu = i.gpu.map_or_else(
+        || {
+            i.host
+                .allocated_buffers_live_bytes
+                .saturating_add(i.host.live_texture_estimated_bytes)
+                .saturating_add(i.host.live_heap_bytes)
+                .saturating_add(i.host.descriptor_heaps_live_bytes)
+                .saturating_sub(i.d3d12.resource_textures.reserved_bytes)
+        },
+        |gpu| gpu.total_gpu_allocated_bytes(),
+    );
     let explained = [
         i.guest.private_committed_bytes,
         host_gpu,
@@ -111,8 +119,60 @@ fn unexplained(i: &LedgerInputs) -> Option<i64> {
     Some(clamp(private).saturating_sub(clamp(explained)))
 }
 
+/// Allocations and object counts tracked by the host. Only `gpu_allocated_bytes` is a total; the
+/// `gpu_image_*` and `gpu_buffer_*` sizes are part of it and imported memory is not.
+fn put_gpu(gpu: &HostMemoryStats, put: &mut impl FnMut(&str, u64)) {
+    put("gpu_allocated_bytes", gpu.total_gpu_allocated_bytes());
+    for (kind, stats) in [
+        ("device", &gpu.device),
+        ("upload", &gpu.upload),
+        ("readback", &gpu.readback),
+        ("device_host", &gpu.device_host_coherent),
+    ] {
+        put(&format!("gpu_{kind}_block_count"), stats.block_count);
+        put(&format!("gpu_{kind}_block_bytes"), stats.block_bytes);
+        put(&format!("gpu_{kind}_used_bytes"), stats.used_bytes);
+        put(
+            &format!("gpu_{kind}_requested_bytes"),
+            stats.bytes_requested,
+        );
+        put(&format!("gpu_{kind}_live_count"), stats.live_allocations);
+    }
+    for (name, value) in [
+        ("gpu_placed_heap_count", gpu.dedicated_or_placed_heap_count),
+        ("gpu_placed_heap_bytes", gpu.dedicated_or_placed_heap_bytes),
+        ("gpu_image_count", gpu.live_image_count),
+        (
+            "gpu_image_required_bytes",
+            gpu.live_image_requirements_bytes,
+        ),
+        ("gpu_buffer_count", gpu.live_buffer_count),
+        (
+            "gpu_buffer_required_bytes",
+            gpu.live_buffer_requirements_bytes,
+        ),
+        (
+            "gpu_buffer_staging_upload_bytes",
+            gpu.staging_and_upload_buffer_bytes,
+        ),
+        ("gpu_imported_count", gpu.imported_host_count),
+        ("gpu_imported_bytes", gpu.imported_host_bytes),
+        ("gpu_shader_module_count", gpu.cached_shader_modules),
+        (
+            "gpu_shader_module_source_bytes",
+            gpu.cached_shader_module_spirv_bytes,
+        ),
+        ("gpu_graphics_pipeline_count", gpu.live_graphics_pipelines),
+        ("gpu_compute_pipeline_count", gpu.live_compute_pipelines),
+        ("gpu_image_view_count", gpu.live_image_views),
+        ("gpu_sampler_count", gpu.live_samplers),
+    ] {
+        put(name, value);
+    }
+}
+
 pub(super) fn build_sample(t_ms: u64, i: &LedgerInputs) -> Sample {
-    let mut values: Vec<(String, u64)> = Vec::with_capacity(160);
+    let mut values: Vec<(String, u64)> = Vec::with_capacity(200);
     let mut put = |name: &str, value: u64| values.push((name.to_owned(), value));
     let process = [
         ("private_bytes", i.process.private_bytes),
@@ -128,6 +188,9 @@ pub(super) fn build_sample(t_ms: u64, i: &LedgerInputs) -> Sample {
         if let Some(value) = value {
             put(name, value);
         }
+    }
+    if let Some(gpu) = &i.gpu {
+        put_gpu(gpu, &mut put);
     }
 
     let g = &i.guest;

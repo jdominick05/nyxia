@@ -455,6 +455,13 @@ impl HostGpu for CountingMockHost {
         self.memory_budget_usage
     }
 
+    fn memory_stats(&self) -> Option<gantry_host_api::HostMemoryStats> {
+        Some(gantry_host_api::HostMemoryStats {
+            live_image_count: 7,
+            ..Default::default()
+        })
+    }
+
     fn fill_buffer(&self, _list: CommandListId, _fill: &BufferFill) -> GpuResult<()> {
         Ok(())
     }

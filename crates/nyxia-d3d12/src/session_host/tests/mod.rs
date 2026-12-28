@@ -204,8 +204,10 @@ fn session_host_memory_budget_usage_forwards_live_and_returns_none_after_revocat
     let session = SessionHostGpu::new(Arc::new(mock));
 
     assert_eq!(session.memory_budget_usage(), Some(expected));
+    assert_eq!(session.memory_stats().map(|s| s.live_image_count), Some(7));
     assert!(session.shutdown());
     assert_eq!(session.memory_budget_usage(), None);
+    assert_eq!(session.memory_stats(), None);
 
     // When the inner host reports `None` (extension unavailable), forwarding preserves `None`.
     let mut none_mock = CountingMockHost::new(

@@ -191,6 +191,7 @@ fn gather(host: Option<&Weak<SessionHostGpu>>, guest: Option<&GuestMemoryLedger>
     LedgerInputs {
         process: crate::perf_hud::query_process_memory_detail(),
         vram: host.as_ref().and_then(|h| h.memory_budget_usage()),
+        gpu: host.as_ref().and_then(|h| h.memory_stats()),
         host: host
             .as_ref()
             .map_or_else(Default::default, |h| h.resource_stats()),
