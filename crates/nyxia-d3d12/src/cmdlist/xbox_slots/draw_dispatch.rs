@@ -303,14 +303,20 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_148(
                 .map(Some),
             None => Some(None),
         };
-        if let Some(range_guard) = reserve_result {
+        if let Some(mut range_guard) = reserve_result {
             // SAFETY: `[usable_base .. usable_base + usable_size_usize)` is owned by
             // `cpu_backing` (which remains committed and CPU-accessible until after GPU completion
             // and `destroy_buffer`, or leaked on quiesce failure), non-physical, reserved in
             // `active_host_imports` against overlapping imports, and aligned to
             // `host_memory_import_alignment()`.
             match unsafe { obj.state.host.import_host_buffer(&buf_desc, usable_base) } {
-                Ok(buf_id) => imported_buf = Some((buf_id, range_guard)),
+                Ok(buf_id) => {
+                    // The aligned-heap fallback is emulator memory, not a guest import.
+                    if is_guest_alloc && let Some(guard) = range_guard.as_mut() {
+                        guard.mark_guest_import();
+                    }
+                    imported_buf = Some((buf_id, range_guard));
+                }
                 Err(_) => drop(range_guard),
             }
         }

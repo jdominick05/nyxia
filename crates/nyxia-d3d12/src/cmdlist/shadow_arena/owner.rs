@@ -17,6 +17,7 @@ use super::diag::{
     record_global_shadow_promotion,
 };
 use super::late_write::{LateWriteProbe, LateWriteQueue, LateWriteSource};
+use super::ledger::ShadowTileHistory;
 use super::ownership::{
     PromoteMode, RangeClassification, RangeOwner, SlabOwnershipMap, hash_page_bytes,
     merge_into_sorted_spans, normalize_spans, subtract_sorted_spans,
@@ -501,12 +502,10 @@ pub(super) struct ShadowArenaQueryState {
     /// `ShadowArenaCore` while registered in [`ACTIVE_SHADOW_ARENAS`] because
     /// [`ShadowArenaOwner::drop`] unregisters under the write lock before dropping `core`.
     buffer_addrs: Weak<BufferAddressRegistry>,
-    /// Ever-promoted tiles keyed by `(guest base, shadowed length)`, kept after an entry is
-    /// retired. A leaf lock: never held with `state` or an entry's `ownership`.
+    /// Ever-promoted tiles of published slabs, kept after an entry is retired. A leaf lock:
+    /// never held with `state` or an entry's `ownership`.
     pub(super) tile_history: Mutex<ShadowTileHistory>,
 }
-
-pub(super) type ShadowTileHistory = HashMap<(u64, u64), (GuestAllocationOrigin, Arc<TileBitmap>)>;
 
 impl ShadowArenaQueryState {
     fn new(buffer_addrs: Weak<BufferAddressRegistry>) -> Self {
@@ -1004,20 +1003,7 @@ impl ShadowArenaCore {
         }
 
         let entry_id = self.next_entry_id.fetch_add(1, Ordering::Relaxed);
-        let tiles = {
-            let mut history = self
-                .query
-                .tile_history
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let (_, bitmap) = history.entry((raw.base, eff_size)).or_insert_with(|| {
-                (
-                    GuestAllocationOrigin::Unknown,
-                    Arc::new(TileBitmap::new(raw.base, eff_size)),
-                )
-            });
-            TileRecord::attach(Arc::clone(bitmap))
-        };
+        let tiles = Arc::new(TileBitmap::new(raw.base, eff_size));
         let new_entry = Arc::new(ShadowArenaEntry {
             entry_id,
             slab_id,
@@ -1027,7 +1013,10 @@ impl ShadowArenaCore {
             slab_host_bda,
             chunks,
             total_bytes: eff_size,
-            ownership: Mutex::new(SlabOwnershipMap::new(eff_size).with_tile_record(tiles)),
+            ownership: Mutex::new(
+                SlabOwnershipMap::new(eff_size)
+                    .with_tile_record(TileRecord::attach(Arc::clone(&tiles))),
+            ),
             origin: OnceLock::new(),
         });
 
@@ -1099,15 +1088,11 @@ impl ShadowArenaCore {
                 .unwrap_or(GuestAllocationOrigin::Unknown);
             self.origin_stats.record(origin, entry.total_bytes);
             let _ = entry.origin.set(origin);
-            if let Some(slot) = self
-                .query
+            self.query
                 .tile_history
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .get_mut(&(entry.guest_base, entry.total_bytes))
-            {
-                slot.0 = origin;
-            }
+                .publish(origin, tiles);
             if outcome_refreshed {
                 crate::trace::record_diag_shadow_refresh();
             }

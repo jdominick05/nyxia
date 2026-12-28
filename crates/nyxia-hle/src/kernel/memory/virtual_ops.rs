@@ -973,6 +973,10 @@ impl KernelContext {
                     alloc_mut.is_placeholder = true;
                     alloc_mut.was_placeholder = false;
                     alloc_mut.is_physical = false;
+                    // A physical replace relabelled the charge; placeholders start as this origin.
+                    alloc_mut
+                        .charge
+                        .set_origin(VirtualAllocationOrigin::XMemVirtualAlloc);
                 }
                 guard
                     .page_mapping_aliases

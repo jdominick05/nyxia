@@ -50,6 +50,31 @@ const fn origin_index(origin: GuestAllocationOrigin) -> usize {
     }
 }
 
+/// Tiles ever promoted by published slabs, by origin.
+#[derive(Default)]
+pub(super) struct ShadowTileHistory {
+    /// Bitmaps that a live slab may still update.
+    live: Vec<(GuestAllocationOrigin, Arc<TileBitmap>)>,
+    /// Tiles of retired slabs, bounded by the guest address range they covered.
+    retired: [HashMap<u64, u32>; ORIGINS],
+}
+
+impl ShadowTileHistory {
+    /// Track a newly published slab and fold bitmaps whose slab is gone.
+    pub(super) fn publish(&mut self, origin: GuestAllocationOrigin, bitmap: Arc<TileBitmap>) {
+        let retired = &mut self.retired;
+        self.live.retain(|(origin, bitmap)| {
+            // No other handle exists, so nothing can mark further tiles.
+            let gone = Arc::strong_count(bitmap) == 1;
+            if gone {
+                bitmap.union_into(&mut retired[origin_index(*origin)]);
+            }
+            !gone
+        });
+        self.live.push((origin, bitmap));
+    }
+}
+
 #[derive(Default)]
 pub(super) struct WalkAccumulator {
     totals: [ShadowOriginWalk; ORIGINS],
@@ -91,14 +116,16 @@ impl WalkAccumulator {
             total.allocated_bytes = total.allocated_bytes.saturating_add(entry.total_bytes);
             total.shadow_owned_bytes = total.shadow_owned_bytes.saturating_add(owned);
         }
-        let history: Vec<(GuestAllocationOrigin, Arc<TileBitmap>)> = query
-            .tile_history
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .values()
-            .cloned()
-            .collect();
-        for (origin, bitmap) in history {
+        let live = {
+            let history = query.tile_history.lock().unwrap_or_else(|p| p.into_inner());
+            for (blocks, retired) in self.blocks.iter_mut().zip(&history.retired) {
+                for (block, mask) in retired {
+                    *blocks.entry(*block).or_insert(0) |= mask;
+                }
+            }
+            history.live.clone()
+        };
+        for (origin, bitmap) in live {
             bitmap.union_into(&mut self.blocks[origin_index(origin)]);
         }
     }
@@ -148,6 +175,35 @@ mod tests {
 
     use super::super::owner::ShadowArenaOwner;
     use super::*;
+
+    #[test]
+    fn tile_history_keeps_origins_and_folds_retired_slabs() {
+        let mut history = ShadowTileHistory::default();
+        let first = Arc::new(TileBitmap::new(0, BLOCK_BYTES));
+        first.mark(0, 1);
+        history.publish(GuestAllocationOrigin::VirtualAlloc, Arc::clone(&first));
+        // The same range published again under another origin keeps the first attribution.
+        let second = Arc::new(TileBitmap::new(0, BLOCK_BYTES));
+        history.publish(GuestAllocationOrigin::MemPhysical, Arc::clone(&second));
+        assert_eq!(history.live.len(), 2);
+
+        drop((first, second));
+        for _ in 0..8 {
+            history.publish(
+                GuestAllocationOrigin::MemPhysical,
+                Arc::new(TileBitmap::new(0, BLOCK_BYTES)),
+            );
+        }
+        assert_eq!(history.live.len(), 1);
+        let tiles = |origin| {
+            history.retired[origin_index(origin)]
+                .values()
+                .copied()
+                .sum::<u32>()
+        };
+        assert_eq!(tiles(GuestAllocationOrigin::VirtualAlloc), 1);
+        assert_eq!(tiles(GuestAllocationOrigin::MemPhysical), 0);
+    }
 
     #[test]
     fn walk_counts_live_slabs_and_keeps_promoted_tiles_after_retire() {

@@ -10,8 +10,8 @@ use nyxia_os::{
 use nyxia_vfs::{LooseDirVfs, TitleVfs};
 
 use super::{
-    KernelContext, MEM_COMMIT, MEM_DECOMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_RESERVE,
-    PAGE_READWRITE,
+    KernelContext, MEM_COMMIT, MEM_DECOMMIT, MEM_PHYSICAL, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE,
+    MEM_RESERVE, PAGE_READWRITE,
 };
 use crate::kernel::GuestMemoryLedgerSnapshot;
 
@@ -153,6 +153,25 @@ fn placeholder_replace_and_preserve_balance() {
     assert_eq!(ledger.snapshot().private_committed_bytes, G64);
     assert!(ctx.virtual_free(base, 0, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER));
     assert_eq!(ledger.snapshot(), GuestMemoryLedgerSnapshot::default());
+}
+
+#[test]
+fn placeholder_released_after_physical_use_counts_its_next_commit_as_virtual() {
+    let ctx = ledger_kernel();
+    let ledger = ctx.guest_memory_ledger();
+    let base = ctx.virtual_alloc_placeholder(0, G, 0);
+    assert_ne!(base, 0);
+    assert_eq!(
+        ctx.virtual_replace_placeholder(base, G, MEM_RESERVE | MEM_PHYSICAL, PAGE_READWRITE, 0),
+        base
+    );
+    assert!(ctx.virtual_free(base, 0, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER));
+    assert_eq!(
+        ctx.virtual_replace_placeholder(base, G, MEM_COMMIT, PAGE_READWRITE, 0),
+        base
+    );
+    assert_eq!(ledger.snapshot().xmem_virtual_alloc_committed_bytes, G64);
+    assert_eq!(ledger.snapshot().mem_physical_committed_bytes, 0);
 }
 
 #[test]
