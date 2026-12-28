@@ -2942,6 +2942,7 @@ impl Recording {
                 self.compute_pso_mutating_unknown_root = true;
                 self.compute_pso_mutating_va_translated = false;
                 self.compute_pso_mutating_root_const_va_pairs = Arc::from([]);
+                self.compute_pso_mutating_root_const_shifted_vas = Arc::from([]);
                 self.compute_pso_mutating_indirect_va_descs = Arc::from([]);
                 self.compute_root.pso_params = None;
             }

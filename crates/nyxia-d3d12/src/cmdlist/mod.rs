@@ -2694,6 +2694,7 @@ unsafe fn cmd_reset_inner(
             rec.compute_pso_mutating_unknown_root = true;
             rec.compute_pso_mutating_va_translated = false;
             rec.compute_pso_mutating_root_const_va_pairs = Arc::from([]);
+            rec.compute_pso_mutating_root_const_shifted_vas = Arc::from([]);
             rec.compute_pso_mutating_indirect_va_descs = Arc::from([]);
             rec.graphics_pso = None;
             rec.graphics_pso_uses_unrooted_bda = false;
