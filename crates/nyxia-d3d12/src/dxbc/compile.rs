@@ -161,11 +161,12 @@ pub fn compile_dxbc_to_spirv_with_root_options_meta(
                 options,
             );
         }
-        return crate::dxil::compile_dxil_to_spirv_with_container(
+        return crate::dxil::compile_dxil_to_spirv_with_container_options(
             &container,
             dxil_bytes,
             expected_stage,
             root_sig,
+            options.bvh_telemetry,
         );
     }
     if container.has_dxil && container.shader_bytes.is_none() {

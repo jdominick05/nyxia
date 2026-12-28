@@ -39,6 +39,8 @@ use crate::shader::ShaderBridgeError;
 use super::super::consts::*;
 use super::DxilEmitter;
 
+const OP_U_CONVERT: u16 = 113;
+const OP_CONVERT_U_TO_PTR: u16 = 120;
 const OP_LOGICAL_NOT: u16 = 168;
 
 /// Hard SPIR-V word-overhead ceiling for the shared `DontInline` VA->BDA helper (`#934`).
@@ -58,6 +60,72 @@ pub(in crate::dxil) struct VaTranslateHelperInfo {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn emit_telem_atomic_helper(
+    b: &mut SpvBuilder,
+    ty_bool: u32,
+    ty_u32: u32,
+    ty_u64: u32,
+    ptr_psb_u32: u32,
+    c_u32_0: u32,
+    c_u32_1: u32,
+) -> (u32, Vec<u32>) {
+    let ty_fn = b.alloc();
+    SpvBuilder::emit(
+        &mut b.types_consts,
+        OP_TYPE_FUNCTION,
+        &[ty_fn, ty_u32, ty_u64, ty_u32, ty_bool],
+    );
+
+    let fn_id = b.alloc();
+    let p_addr = b.alloc();
+    let p_val = b.alloc();
+    let p_allowed = b.alloc();
+    let lbl_entry = b.alloc();
+    let lbl_op = b.alloc();
+    let lbl_merge = b.alloc();
+    let ptr_id = b.alloc();
+    let old_id = b.alloc();
+    let res_id = b.alloc();
+
+    let mut w: Vec<u32> = Vec::with_capacity(48);
+    SpvBuilder::emit(
+        &mut w,
+        OP_FUNCTION,
+        &[ty_u32, fn_id, FUNC_CONTROL_DONT_INLINE, ty_fn],
+    );
+    SpvBuilder::emit(&mut w, OP_FUNCTION_PARAMETER, &[ty_u64, p_addr]);
+    SpvBuilder::emit(&mut w, OP_FUNCTION_PARAMETER, &[ty_u32, p_val]);
+    SpvBuilder::emit(&mut w, OP_FUNCTION_PARAMETER, &[ty_bool, p_allowed]);
+
+    SpvBuilder::emit(&mut w, OP_LABEL, &[lbl_entry]);
+    SpvBuilder::emit(&mut w, OP_SELECTION_MERGE, &[lbl_merge, 0]);
+    SpvBuilder::emit(
+        &mut w,
+        OP_BRANCH_CONDITIONAL,
+        &[p_allowed, lbl_op, lbl_merge],
+    );
+
+    SpvBuilder::emit(&mut w, OP_LABEL, &[lbl_op]);
+    SpvBuilder::emit(&mut w, OP_CONVERT_U_TO_PTR, &[ptr_psb_u32, ptr_id, p_addr]);
+    SpvBuilder::emit(
+        &mut w,
+        OP_ATOMIC_I_ADD,
+        &[ty_u32, old_id, ptr_id, c_u32_1, c_u32_0, p_val],
+    );
+    SpvBuilder::emit(&mut w, OP_BRANCH, &[lbl_merge]);
+
+    SpvBuilder::emit(&mut w, OP_LABEL, &[lbl_merge]);
+    SpvBuilder::emit(
+        &mut w,
+        OP_PHI,
+        &[ty_u32, res_id, old_id, lbl_op, c_u32_0, lbl_entry],
+    );
+    SpvBuilder::emit(&mut w, OP_RETURN_VALUE, &[res_id]);
+    SpvBuilder::emit(&mut w, OP_FUNCTION_END, &[]);
+    (fn_id, w)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_va_translate_helper(
     b: &mut SpvBuilder,
     u32_consts: &mut HashMap<u32, u32>,
@@ -66,6 +134,7 @@ pub(super) fn emit_va_translate_helper(
     ty_v2u32: u32,
     ty_v4u32: u32,
     ptr_psb_v4u32: u32,
+    ptr_psb_u32: u32,
     ptr_pc_u32: u32,
     var_pc: u32,
     carry_ty: u32,
@@ -73,6 +142,7 @@ pub(super) fn emit_va_translate_helper(
     c_bool_false: u32,
     c_bool_true: u32,
     va_table_member_base: usize,
+    bvh_telemetry_member_base: Option<usize>,
 ) -> Result<(VaTranslateHelperInfo, Vec<u32>), ShaderBridgeError> {
     let mut get_u32_c = |b: &mut SpvBuilder, val: u32| -> u32 {
         if let Some(&id) = u32_consts.get(&val) {
@@ -98,6 +168,59 @@ pub(super) fn emit_va_translate_helper(
     let m_zero_hi = get_u32_c(b, (va_table_member_base + 5) as u32);
     let m_sink_lo = get_u32_c(b, (va_table_member_base + 6) as u32);
     let m_sink_hi = get_u32_c(b, (va_table_member_base + 7) as u32);
+
+    // Optional `#1136` `F_va` telemetry state (strictly omitted when `bvh_telemetry == false` so
+    // default emission stays 100% byte-identical with zero `Int64` capability or extra IDs).
+    let (telem_state, mut w) = if let Some(telem_base) = bvh_telemetry_member_base {
+        debug_assert_eq!(
+            telem_base,
+            va_table_member_base
+                + crate::cmdlist::va_table::VA_TABLE_SHADER_BINDING_DWORDS as usize
+        );
+        let ty_u64 = b.alloc();
+        SpvBuilder::emit(&mut b.types_consts, OP_TYPE_INT, &[ty_u64, 64, 0]);
+        let emit_u64_c = |b: &mut SpvBuilder, val: u64| -> u32 {
+            let id = b.alloc();
+            SpvBuilder::emit(
+                &mut b.types_consts,
+                OP_CONSTANT,
+                &[ty_u64, id, val as u32, (val >> 32) as u32],
+            );
+            id
+        };
+        let c_u64_0 = emit_u64_c(b, 0);
+        let c_u64_32 = emit_u64_c(b, 32);
+        let c_u64_read_miss =
+            emit_u64_c(b, crate::rt_control::FVA_TELEMETRY_OFFSET_ALL_READ_MISSES);
+        let c_u64_wp_drop =
+            emit_u64_c(b, crate::rt_control::FVA_TELEMETRY_OFFSET_WP_DROPPED_WRITES);
+        let c_u64_write_miss = emit_u64_c(
+            b,
+            crate::rt_control::FVA_TELEMETRY_OFFSET_WRITE_MISSES_UNMAPPED,
+        );
+        let m_telem_lo = get_u32_c(b, telem_base as u32);
+        let m_telem_hi = get_u32_c(b, (telem_base + 1) as u32);
+        let (atomic_fn, atomic_words) =
+            emit_telem_atomic_helper(b, ty_bool, ty_u32, ty_u64, ptr_psb_u32, c_u32_0, c_u32_1);
+        let mut buf = Vec::with_capacity(atomic_words.len() + 720);
+        buf.extend_from_slice(&atomic_words);
+        (
+            Some((
+                atomic_fn,
+                ty_u64,
+                c_u64_0,
+                c_u64_32,
+                c_u64_read_miss,
+                c_u64_wp_drop,
+                c_u64_write_miss,
+                m_telem_lo,
+                m_telem_hi,
+            )),
+            buf,
+        )
+    } else {
+        (None, Vec::with_capacity(640))
+    };
 
     // Return struct type: `{ uvec2 translated_bda, bool is_valid }`.
     let ty_result = b.alloc();
@@ -127,8 +250,6 @@ pub(super) fn emit_va_translate_helper(
     let lbl_check_cand = b.alloc();
     let lbl_cand_merge = b.alloc();
     let lbl_exit = b.alloc();
-
-    let mut w: Vec<u32> = Vec::with_capacity(640);
 
     // Helper closures for pure 32-bit emulated 64-bit arithmetic.
     let add64 = |b: &mut SpvBuilder,
@@ -564,6 +685,17 @@ pub(super) fn emit_va_translate_helper(
         OP_LOGICAL_AND,
         &[ty_bool, is_hit, in_bounds, not_write_denied],
     );
+    let wp_dropped = if telem_state.is_some() {
+        let id = b.alloc();
+        SpvBuilder::emit(
+            &mut w,
+            OP_LOGICAL_AND,
+            &[ty_bool, id, in_bounds, write_denied],
+        );
+        Some(id)
+    } else {
+        None
+    };
 
     // hit_bda = host_bda_start + offset
     let (hit_lo, hit_hi) = add64(b, &mut w, host_lo, host_hi, off_lo, off_hi);
@@ -615,6 +747,24 @@ pub(super) fn emit_va_translate_helper(
             lbl_after_loop,
         ],
     );
+    let m_wp_dropped = if let Some(wp_drop_id) = wp_dropped {
+        let id = b.alloc();
+        SpvBuilder::emit(
+            &mut w,
+            OP_PHI,
+            &[
+                ty_bool,
+                id,
+                wp_drop_id,
+                lbl_check_cand,
+                c_bool_false,
+                lbl_after_loop,
+            ],
+        );
+        Some(id)
+    } else {
+        None
+    };
     SpvBuilder::emit(&mut w, OP_BRANCH, &[lbl_exit]);
 
     // %exit
@@ -645,6 +795,99 @@ pub(super) fn emit_va_translate_helper(
             lbl_entry,
         ],
     );
+    if let (
+        Some((
+            atomic_fn,
+            ty_u64,
+            c_u64_0,
+            c_u64_32,
+            c_u64_read_miss,
+            c_u64_wp_drop,
+            c_u64_write_miss,
+            m_telem_lo,
+            m_telem_hi,
+        )),
+        Some(m_wp_id),
+    ) = (telem_state, m_wp_dropped)
+    {
+        let final_wp_dropped = b.alloc();
+        SpvBuilder::emit(
+            &mut w,
+            OP_PHI,
+            &[
+                ty_bool,
+                final_wp_dropped,
+                m_wp_id,
+                lbl_cand_merge,
+                c_bool_false,
+                lbl_entry,
+            ],
+        );
+        let is_miss = b.alloc();
+        SpvBuilder::emit(&mut w, OP_LOGICAL_NOT, &[ty_bool, is_miss, final_ok]);
+        let t_lo = load_pc_u32(b, &mut w, m_telem_lo);
+        let t_hi = load_pc_u32(b, &mut w, m_telem_hi);
+        let t_lo64 = b.alloc();
+        SpvBuilder::emit(&mut w, OP_U_CONVERT, &[ty_u64, t_lo64, t_lo]);
+        let t_hi64 = b.alloc();
+        SpvBuilder::emit(&mut w, OP_U_CONVERT, &[ty_u64, t_hi64, t_hi]);
+        let t_hi_sh = b.alloc();
+        SpvBuilder::emit(
+            &mut w,
+            OP_SHIFT_LEFT_LOGICAL,
+            &[ty_u64, t_hi_sh, t_hi64, c_u64_32],
+        );
+        let telem_bda = b.alloc();
+        SpvBuilder::emit(&mut w, OP_BITWISE_OR, &[ty_u64, telem_bda, t_lo64, t_hi_sh]);
+        let telem_nz = b.alloc();
+        SpvBuilder::emit(
+            &mut w,
+            OP_I_NOT_EQUAL,
+            &[ty_bool, telem_nz, telem_bda, c_u64_0],
+        );
+        let do_inc = b.alloc();
+        SpvBuilder::emit(
+            &mut w,
+            OP_LOGICAL_AND,
+            &[ty_bool, do_inc, telem_nz, is_miss],
+        );
+        let unmapped_off = b.alloc();
+        SpvBuilder::emit(
+            &mut w,
+            OP_SELECT,
+            &[
+                ty_u64,
+                unmapped_off,
+                p_is_write,
+                c_u64_write_miss,
+                c_u64_read_miss,
+            ],
+        );
+        let telem_off = b.alloc();
+        SpvBuilder::emit(
+            &mut w,
+            OP_SELECT,
+            &[
+                ty_u64,
+                telem_off,
+                final_wp_dropped,
+                c_u64_wp_drop,
+                unmapped_off,
+            ],
+        );
+        let telem_addr = b.alloc();
+        SpvBuilder::emit(
+            &mut w,
+            OP_I_ADD,
+            &[ty_u64, telem_addr, telem_bda, telem_off],
+        );
+        let old_val = b.alloc();
+        SpvBuilder::emit(
+            &mut w,
+            OP_FUNCTION_CALL,
+            &[ty_u32, old_val, atomic_fn, telem_addr, c_u32_1, do_inc],
+        );
+    }
     let res = b.alloc();
     SpvBuilder::emit(
         &mut w,
