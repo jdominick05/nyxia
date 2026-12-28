@@ -12,7 +12,10 @@ use super::format::{
     WAL_CHUNK_HEADER_LEN, ZSTD_COMPRESSION_LEVEL, format_header_v5, format_wal_header,
     parse_header_v5,
 };
-use super::load::{intern_label_in, recover_failed_entry};
+use super::load::{
+    intern_label_in, load_shader_cache_from_path_with_caps_and_fps_and_bvh_epoch_and_retry,
+    parse_retry_negative_shaders, recover_failed_entry,
+};
 use super::save::compress_entries_bounded;
 use super::*;
 use crate::shader::{
@@ -1818,6 +1821,288 @@ fn v5_and_wal_round_trip_compressed_raw_and_incompressible_entries_byte_identica
     assert_eq!(&reencoded_base[..176], &base_bytes_1[..176]);
     assert_eq!(&reencoded_base[184..], &base_bytes_1[184..]);
     assert!(!wal_bytes_1.is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parse_retry_negative_shaders_matches_standard_truthy_values() {
+    for raw in [
+        None,
+        Some(""),
+        Some("   "),
+        Some("0"),
+        Some("false"),
+        Some("no"),
+        Some("off"),
+        Some("2"),
+    ] {
+        assert!(!parse_retry_negative_shaders(raw), "raw={raw:?}");
+    }
+    for raw in [
+        Some("1"),
+        Some(" 1 "),
+        Some("true"),
+        Some("TRUE"),
+        Some("yes"),
+        Some(" Yes\n"),
+        Some("on"),
+        Some("ON"),
+    ] {
+        assert!(parse_retry_negative_shaders(raw), "raw={raw:?}");
+    }
+}
+
+#[test]
+fn retry_negative_skips_base_and_wal_failed_entries_and_preserves_compiled_override() {
+    let dir = unique_temp_dir("retry-negative-base-wal");
+    let path = dir.join("retry.spvcache");
+    let wal_path = sibling_shader_cache_wal_path(&path);
+
+    let k_base_compiled: ShaderCacheKey = ([0x10; 32], 2u8);
+    let k_base_budget: ShaderCacheKey = ([0x11; 32], 0u8);
+    let k_base_failed: ShaderCacheKey = ([0x12; 32], 4u8);
+    let k_wal_compiled: ShaderCacheKey = ([0x20; 32], 2u8);
+    let k_wal_budget: ShaderCacheKey = ([0x21; 32], 1u8);
+    let k_wal_failed: ShaderCacheKey = ([0x22; 32], 4u8);
+
+    let base_entries = vec![
+        (
+            k_base_compiled,
+            make_compiled_entry(TranslatorBucket::Raw, 10),
+        ),
+        (
+            k_base_budget,
+            CachedShaderEntry::ExceededBudget {
+                bucket: TranslatorBucket::Raw,
+                is_bvh: false,
+                word_count: 2048,
+            },
+        ),
+        (
+            k_base_failed,
+            CachedShaderEntry::from_disk_failure(
+                TranslatorBucket::Raw,
+                false,
+                CachedShaderErrorKind::Unsupported,
+                "base failed entry".to_owned(),
+            ),
+        ),
+    ];
+    let (encoded, _) = encode_shader_cache_entries(
+        &base_entries,
+        SHADER_CACHE_BUCKET_FINGERPRINTS,
+        MAX_SHADER_CACHE_BYTES,
+    )
+    .expect("encode base");
+    fs::write(&path, &encoded).expect("write base");
+
+    let base_gen = parse_header_v5(&encoded)
+        .expect("parse base")
+        .base_generation;
+    let wal_items = vec![
+        (
+            k_wal_compiled,
+            make_compiled_entry(TranslatorBucket::Raw, 20),
+        ),
+        (
+            k_wal_budget,
+            CachedShaderEntry::ExceededBudget {
+                bucket: TranslatorBucket::Raw,
+                is_bvh: false,
+                word_count: 4096,
+            },
+        ),
+        (
+            k_wal_failed,
+            CachedShaderEntry::from_disk_failure(
+                TranslatorBucket::Raw,
+                false,
+                CachedShaderErrorKind::Malformed,
+                "wal failed entry".to_owned(),
+            ),
+        ),
+        // Overrides k_base_compiled with a Failed entry in normal mode; skipped in retry mode.
+        (
+            k_base_compiled,
+            CachedShaderEntry::from_disk_failure(
+                TranslatorBucket::Raw,
+                false,
+                CachedShaderErrorKind::Unsupported,
+                "wal failed override".to_owned(),
+            ),
+        ),
+    ];
+    let wal_refs: Vec<_> = wal_items.iter().collect();
+    let (wal_comp, wal_uncomp) = compress_entries_bounded(&wal_refs, MAX_SHADER_CACHE_BYTES)
+        .unwrap()
+        .unwrap();
+    let wal_hash = *blake3::hash(&wal_comp).as_bytes();
+    let wal_hdr = format_wal_header(
+        &SHADER_CACHE_BUCKET_FINGERPRINTS,
+        gfx10_spv::SPIRV_BVH_EPOCH,
+        base_gen,
+        wal_items.len() as u32,
+        wal_comp.len() as u64,
+        wal_uncomp,
+        &wal_hash,
+    );
+    let mut wal_bytes = Vec::new();
+    wal_bytes.extend_from_slice(&wal_hdr);
+    wal_bytes.extend_from_slice(&wal_comp);
+    fs::write(&wal_path, &wal_bytes).expect("write wal");
+
+    // Normal mode (`retry_negative = false`): all entries loaded, WAL Failed overrides base Compiled.
+    let (normal_cache, normal_outcome) =
+        load_shader_cache_from_path_with_caps_and_fps_and_bvh_epoch_and_retry(
+            &path,
+            MAX_SHADER_CACHE_BYTES,
+            MAX_SHADER_CACHE_UNCOMPRESSED_BYTES,
+            SHADER_CACHE_BUCKET_FINGERPRINTS,
+            gfx10_spv::SPIRV_BVH_EPOCH,
+            false,
+        );
+    assert_eq!(normal_outcome.status, ShaderDiskCacheLoadStatus::Loaded);
+    assert_eq!(normal_outcome.loaded_compiled, 1);
+    assert_eq!(normal_outcome.loaded_exceeded_budget, 2);
+    assert_eq!(normal_outcome.loaded_failed, 3);
+    assert_eq!(normal_cache.len(), 6);
+    let (_, normal_entries) = normal_cache.snapshot_entries_with_gen();
+    let normal_map: HashMap<_, _> = normal_entries.into_iter().collect();
+    assert!(matches!(
+        normal_map.get(&k_base_compiled),
+        Some(CachedShaderEntry::Failed { .. })
+    ));
+    assert!(matches!(
+        normal_map.get(&k_base_failed),
+        Some(CachedShaderEntry::Failed { .. })
+    ));
+    assert!(matches!(
+        normal_map.get(&k_wal_failed),
+        Some(CachedShaderEntry::Failed { .. })
+    ));
+
+    // Retry mode (`retry_negative = true`): all Compiled/ExceededBudget retained (including
+    // k_base_compiled), all Failed entries skipped from both base and WAL.
+    let (retry_cache, retry_outcome) =
+        load_shader_cache_from_path_with_caps_and_fps_and_bvh_epoch_and_retry(
+            &path,
+            MAX_SHADER_CACHE_BYTES,
+            MAX_SHADER_CACHE_UNCOMPRESSED_BYTES,
+            SHADER_CACHE_BUCKET_FINGERPRINTS,
+            gfx10_spv::SPIRV_BVH_EPOCH,
+            true,
+        );
+    assert_eq!(retry_outcome.status, ShaderDiskCacheLoadStatus::Loaded);
+    assert_eq!(retry_outcome.loaded_compiled, 2);
+    assert_eq!(retry_outcome.loaded_exceeded_budget, 2);
+    assert_eq!(retry_outcome.loaded_failed, 0);
+    assert_eq!(
+        retry_outcome.loaded_by_bucket[TranslatorBucket::Raw.as_usize()],
+        4
+    );
+    assert_eq!(
+        retry_outcome.dropped_by_bucket,
+        [0; TRANSLATOR_BUCKET_COUNT]
+    );
+    assert_eq!(retry_cache.len(), 4);
+
+    let (_, retry_entries) = retry_cache.snapshot_entries_with_gen();
+    let retry_map: HashMap<_, _> = retry_entries.into_iter().collect();
+    assert!(matches!(
+        retry_map.get(&k_base_compiled),
+        Some(CachedShaderEntry::Compiled { .. })
+    ));
+    assert!(matches!(
+        retry_map.get(&k_base_budget),
+        Some(CachedShaderEntry::ExceededBudget {
+            word_count: 2048,
+            ..
+        })
+    ));
+    assert!(matches!(
+        retry_map.get(&k_wal_compiled),
+        Some(CachedShaderEntry::Compiled { .. })
+    ));
+    assert!(matches!(
+        retry_map.get(&k_wal_budget),
+        Some(CachedShaderEntry::ExceededBudget {
+            word_count: 4096,
+            ..
+        })
+    ));
+    assert!(!retry_map.contains_key(&k_base_failed));
+    assert!(!retry_map.contains_key(&k_wal_failed));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn retry_negative_corrupt_failed_entry_still_fails_closed() {
+    let dir = unique_temp_dir("retry-negative-corrupt");
+    let path = dir.join("corrupt_failed.spvcache");
+
+    let valid_failed = vec![(
+        ([0x55; 32], 2u8),
+        CachedShaderEntry::from_disk_failure(
+            TranslatorBucket::Raw,
+            false,
+            CachedShaderErrorKind::Unsupported,
+            "ok".to_owned(),
+        ),
+    )];
+    let refs: Vec<_> = valid_failed.iter().collect();
+    let (comp, uncomp) = compress_entries_bounded(&refs, MAX_SHADER_CACHE_BYTES)
+        .unwrap()
+        .unwrap();
+    let valid_payload = zstd::bulk::decompress(&comp, uncomp as usize).expect("decompress");
+    // Entry layout for TAG_FAILED:
+    //   [0..32]  digest
+    //   [32]     stage
+    //   [33]     bucket_and_flags
+    //   [34]     tag (TAG_FAILED == 2)
+    //   [35]     error_kind
+    //   [36..40] msg_len (u32 LE)
+    //   [40..]   message UTF-8 bytes
+    let mut bad_kind = valid_payload.clone();
+    bad_kind[35] = 0xFF;
+
+    let mut bad_utf8 = valid_payload.clone();
+    bad_utf8[40] = 0xFF;
+    bad_utf8[41] = 0xFE;
+
+    let mut bad_len = valid_payload.clone();
+    bad_len[36..40].copy_from_slice(&9999u32.to_le_bytes());
+
+    for (label, payload) in [
+        ("bad_kind", bad_kind),
+        ("bad_utf8", bad_utf8),
+        ("bad_len", bad_len),
+    ] {
+        let bad_comp = zstd::bulk::compress(&payload, ZSTD_COMPRESSION_LEVEL).expect("compress");
+        let file = make_single_chunk_v5_bytes(
+            &SHADER_CACHE_BUCKET_FINGERPRINTS,
+            1,
+            &bad_comp,
+            payload.len() as u64,
+        );
+        fs::write(&path, &file).expect("write corrupt cache");
+        let (cache, outcome) =
+            load_shader_cache_from_path_with_caps_and_fps_and_bvh_epoch_and_retry(
+                &path,
+                MAX_SHADER_CACHE_BYTES,
+                MAX_SHADER_CACHE_UNCOMPRESSED_BYTES,
+                SHADER_CACHE_BUCKET_FINGERPRINTS,
+                gfx10_spv::SPIRV_BVH_EPOCH,
+                true,
+            );
+        assert_eq!(
+            outcome.status,
+            ShaderDiskCacheLoadStatus::Corrupt,
+            "case {label}"
+        );
+        assert!(cache.is_empty(), "case {label}");
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }
