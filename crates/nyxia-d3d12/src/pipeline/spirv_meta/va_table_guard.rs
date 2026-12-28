@@ -171,13 +171,15 @@ pub(super) fn find_va_table_pc_member_base(
     found
 }
 
-/// Structurally verified `#1019`/`#1067` trailing 2-dword software BVH + `F_va` telemetry
+/// Structurally verified `#1019`/`#1067`/`#1140` trailing 2-dword software BVH + `F_va` telemetry
 /// `PushConstant` metadata returned by [`find_bvh_telemetry_pc_members`].
 pub(super) struct VerifiedBvhTelemetryPc {
     pub(super) pc_var: u32,
     pub(super) telem_lo: usize,
     pub(super) atomic_fns: HashSet<u32>,
-    /// Functions that directly dereference `telem_bda + {64, 68, 72}` via `atomic_fns`.
+    pub(super) sample_fns: HashSet<u32>,
+    /// Functions that directly dereference `telem_bda + {64, 68, 72, 76}` via `atomic_fns` or
+    /// call `sample_fns` (`+80`, `+96..+224`).
     /// Callers MUST verify that every ID in this set is a structurally verified `F_va` helper
     /// (`is_verified_va_translate_helper`); otherwise telemetry verification fails closed.
     pub(super) fva_direct_telem_fns: HashSet<u32>,
@@ -264,6 +266,341 @@ pub(super) fn find_verified_telem_atomic_fns(
         }
     }
     telem_atomic_fns
+}
+
+/// Locate all structurally verified `DontInline` bounded `F_va` miss-sample helpers
+/// `(telem_bda: u64, va_lo: u32, va_hi: u32, kind_access: u32, cond: bool) -> u32` (`#1140`).
+///
+/// Strictly accepts only functions whose exact 5-block structured CFG guarantees:
+/// 1. All PSB accesses are dominated solely by the true edge of `cond` (`param4`).
+/// 2. The ONLY atomic op is a Device(1)/Relaxed(0) `OpAtomicIAdd(..., 1)` at
+///    `param0 + FVA_TELEMETRY_OFFSET_SAMPLE_CURSOR` (`+80`).
+/// 3. All `OpStore`s are dominated solely by the true edge of `slot < FVA_TELEMETRY_SAMPLE_COUNT`
+///    (`OpULessThan(slot, 8)`) AND write strictly `[param1, param2, param3]` to
+///    `param0 + FVA_TELEMETRY_OFFSET_SAMPLES_BASE + (u64(slot) << 4) + {0, 4, 8}`.
+/// 4. Returns constant `u32(0)` with zero extra side effects or calls.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn find_verified_fva_miss_sample_fns(
+    words: &[u32],
+    funcs: &[SpirvFunc],
+    entry_ids: &[u32],
+    bool_types: &HashSet<u32>,
+    int32_types: &HashMap<u32, u32>,
+    int64_types: &HashMap<u32, u32>,
+    psb_ptr_types: &HashSet<u32>,
+    const_u32_words: &HashMap<u32, (u32, u32)>,
+    const_u64_words: &HashMap<u32, (u32, u64)>,
+) -> HashSet<u32> {
+    let is_u32 = |ty: u32| int32_types.get(&ty) == Some(&0);
+    let is_u64 = |ty: u32| int64_types.get(&ty) == Some(&0);
+    let const_u32_val = |id: u32| -> Option<u32> {
+        let &(ty, raw) = const_u32_words.get(&id)?;
+        is_u32(ty).then_some(raw)
+    };
+    let const_u64_val = |id: u32| -> Option<u64> {
+        let &(ty, raw) = const_u64_words.get(&id)?;
+        is_u64(ty).then_some(raw)
+    };
+    let is_add_u64_const = |ops: &[u32], base: u32, expected: u64| -> bool {
+        ops.len() == 4
+            && is_u64(ops[0])
+            && ((ops[2] == base && const_u64_val(ops[3]) == Some(expected))
+                || (ops[3] == base && const_u64_val(ops[2]) == Some(expected)))
+    };
+
+    let mut out: HashSet<u32> = HashSet::new();
+    for f in funcs {
+        if entry_ids.contains(&f.id)
+            || (f.func_control & FUNC_CONTROL_DONT_INLINE) == 0
+            || f.params.len() != 5
+            || !is_u64(f.params[0].0)
+            || !is_u32(f.params[1].0)
+            || !is_u32(f.params[2].0)
+            || !is_u32(f.params[3].0)
+            || !bool_types.contains(&f.params[4].0)
+            || !is_u32(f.return_type)
+        {
+            continue;
+        }
+        let p_bda = f.params[0].1;
+        let p_va_lo = f.params[1].1;
+        let p_va_hi = f.params[2].1;
+        let p_kind_access = f.params[3].1;
+        let p_cond = f.params[4].1;
+
+        // Partition into exact basic blocks keyed by label ID.
+        let mut blocks: HashMap<u32, Vec<&SpirvFuncInst>> = HashMap::new();
+        let mut entry_lbl: Option<u32> = None;
+        let mut cur_lbl: Option<u32> = None;
+        let mut cfg_ok = true;
+        for inst in &f.insts {
+            let ops = inst.ops(words);
+            if inst.opcode == OP_LABEL {
+                if ops.len() != 1 || blocks.contains_key(&ops[0]) {
+                    cfg_ok = false;
+                    break;
+                }
+                if entry_lbl.is_none() {
+                    entry_lbl = Some(ops[0]);
+                }
+                blocks.insert(ops[0], Vec::new());
+                cur_lbl = Some(ops[0]);
+            } else if let Some(lbl) = cur_lbl {
+                blocks.get_mut(&lbl).expect("label inserted").push(inst);
+            } else {
+                cfg_ok = false;
+                break;
+            }
+        }
+        if !cfg_ok || blocks.len() != 5 {
+            continue;
+        }
+        let Some(entry_lbl) = entry_lbl else {
+            continue;
+        };
+
+        // Block 0 (%entry): `OpSelectionMerge %merge; OpBranchConditional %p_cond %do_sample %merge`.
+        let entry_insts = &blocks[&entry_lbl];
+        if entry_insts.len() != 2
+            || entry_insts[0].opcode != OP_SELECTION_MERGE
+            || entry_insts[1].opcode != OP_BRANCH_CONDITIONAL
+        {
+            continue;
+        }
+        let e_merge_ops = entry_insts[0].ops(words);
+        let e_br_ops = entry_insts[1].ops(words);
+        if e_merge_ops.len() != 2
+            || e_br_ops.len() != 3
+            || e_br_ops[0] != p_cond
+            || e_br_ops[2] != e_merge_ops[0]
+        {
+            continue;
+        }
+        let outer_merge = e_merge_ops[0];
+        let do_lbl = e_br_ops[1];
+        if do_lbl == outer_merge || do_lbl == entry_lbl || outer_merge == entry_lbl {
+            continue;
+        }
+
+        // Block 1 (%do_sample): cursor atomic at `+80`, `slot < 8`, nested selection.
+        let Some(do_insts) = blocks.get(&do_lbl) else {
+            continue;
+        };
+        let mut cursor_addr: Option<u32> = None;
+        let mut cursor_ptr: Option<u32> = None;
+        let mut slot_id: Option<u32> = None;
+        let mut in_ring_id: Option<u32> = None;
+        let mut inner_merge: Option<u32> = None;
+        let mut write_lbl: Option<u32> = None;
+        let mut do_ok = do_insts.len() == 6;
+        if do_ok {
+            for (idx, inst) in do_insts.iter().enumerate() {
+                let ops = inst.ops(words);
+                match (idx, inst.opcode) {
+                    (0, OP_I_ADD)
+                        if is_add_u64_const(
+                            ops,
+                            p_bda,
+                            crate::rt_control::FVA_TELEMETRY_OFFSET_SAMPLE_CURSOR,
+                        ) =>
+                    {
+                        cursor_addr = Some(ops[1]);
+                    }
+                    (1, OP_CONVERT_U_TO_PTR)
+                        if ops.len() == 3
+                            && psb_ptr_types.contains(&ops[0])
+                            && Some(ops[2]) == cursor_addr =>
+                    {
+                        cursor_ptr = Some(ops[1]);
+                    }
+                    (2, OP_ATOMIC_I_ADD)
+                        if ops.len() == 6
+                            && is_u32(ops[0])
+                            && Some(ops[2]) == cursor_ptr
+                            && const_u32_val(ops[3]) == Some(1)
+                            && const_u32_val(ops[4]) == Some(0)
+                            && const_u32_val(ops[5]) == Some(1) =>
+                    {
+                        slot_id = Some(ops[1]);
+                    }
+                    (3, OP_U_LESS_THAN)
+                        if ops.len() == 4
+                            && bool_types.contains(&ops[0])
+                            && Some(ops[2]) == slot_id
+                            && const_u32_val(ops[3])
+                                == Some(crate::rt_control::FVA_TELEMETRY_SAMPLE_COUNT as u32) =>
+                    {
+                        in_ring_id = Some(ops[1]);
+                    }
+                    (4, OP_SELECTION_MERGE) if ops.len() == 2 => {
+                        inner_merge = Some(ops[0]);
+                    }
+                    (5, OP_BRANCH_CONDITIONAL)
+                        if ops.len() == 3
+                            && Some(ops[0]) == in_ring_id
+                            && Some(ops[2]) == inner_merge =>
+                    {
+                        write_lbl = Some(ops[1]);
+                    }
+                    _ => {
+                        do_ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        let (Some(slot_id), Some(inner_merge), Some(write_lbl)) = (slot_id, inner_merge, write_lbl)
+        else {
+            continue;
+        };
+        if !do_ok
+            || inner_merge == entry_lbl
+            || inner_merge == do_lbl
+            || inner_merge == outer_merge
+            || write_lbl == entry_lbl
+            || write_lbl == do_lbl
+            || write_lbl == outer_merge
+            || write_lbl == inner_merge
+        {
+            continue;
+        }
+
+        // Block 2 (%write_slot): strictly writes `[va_lo, va_hi, kind_access]` at
+        // `p_bda + 96 + (u64(slot) << 4) + {0, 4, 8}`, then branches to `%inner_merge`.
+        let Some(write_insts) = blocks.get(&write_lbl) else {
+            continue;
+        };
+        let mut slot64: Option<u32> = None;
+        let mut slot_off: Option<u32> = None;
+        let mut base_off: Option<u32> = None;
+        let mut base_addr: Option<u32> = None;
+        let mut field_addrs: HashMap<u32, u64> = HashMap::new();
+        let mut field_ptrs: HashMap<u32, u64> = HashMap::new();
+        let mut stored_fields: u8 = 0;
+        let mut saw_branch = false;
+        let mut write_ok = true;
+        for inst in write_insts {
+            if saw_branch {
+                write_ok = false;
+                break;
+            }
+            let ops = inst.ops(words);
+            match inst.opcode {
+                OP_U_CONVERT
+                    if slot64.is_none()
+                        && ops.len() == 3
+                        && is_u64(ops[0])
+                        && ops[2] == slot_id =>
+                {
+                    slot64 = Some(ops[1]);
+                }
+                OP_SHIFT_LEFT_LOGICAL
+                    if slot_off.is_none()
+                        && ops.len() == 4
+                        && is_u64(ops[0])
+                        && Some(ops[2]) == slot64
+                        && const_u64_val(ops[3]) == Some(4) =>
+                {
+                    slot_off = Some(ops[1]);
+                }
+                OP_I_ADD if base_off.is_none() && slot_off.is_some() => {
+                    if is_add_u64_const(
+                        ops,
+                        slot_off.unwrap(),
+                        crate::rt_control::FVA_TELEMETRY_OFFSET_SAMPLES_BASE,
+                    ) {
+                        base_off = Some(ops[1]);
+                    } else {
+                        write_ok = false;
+                        break;
+                    }
+                }
+                OP_I_ADD if base_addr.is_none() && base_off.is_some() => {
+                    let off = base_off.unwrap();
+                    if ops.len() == 4
+                        && is_u64(ops[0])
+                        && ((ops[2] == p_bda && ops[3] == off)
+                            || (ops[3] == p_bda && ops[2] == off))
+                    {
+                        base_addr = Some(ops[1]);
+                        field_addrs.insert(ops[1], 0);
+                    } else {
+                        write_ok = false;
+                        break;
+                    }
+                }
+                OP_I_ADD if base_addr.is_some() => {
+                    let ba = base_addr.unwrap();
+                    if is_add_u64_const(ops, ba, 4) {
+                        field_addrs.insert(ops[1], 4);
+                    } else if is_add_u64_const(ops, ba, 8) {
+                        field_addrs.insert(ops[1], 8);
+                    } else {
+                        write_ok = false;
+                        break;
+                    }
+                }
+                OP_CONVERT_U_TO_PTR
+                    if ops.len() == 3
+                        && psb_ptr_types.contains(&ops[0])
+                        && let Some(&foff) = field_addrs.get(&ops[2]) =>
+                {
+                    field_ptrs.insert(ops[1], foff);
+                }
+                OP_STORE
+                    if ops.len() >= 2
+                        && let Some(&foff) = field_ptrs.get(&ops[0]) =>
+                {
+                    let (expected_val, bit) = match foff {
+                        0 => (p_va_lo, 1u8),
+                        4 => (p_va_hi, 2u8),
+                        8 => (p_kind_access, 4u8),
+                        _ => {
+                            write_ok = false;
+                            break;
+                        }
+                    };
+                    if ops[1] != expected_val || (stored_fields & bit) != 0 {
+                        write_ok = false;
+                        break;
+                    }
+                    stored_fields |= bit;
+                }
+                OP_BRANCH if ops.len() == 1 && ops[0] == inner_merge => {
+                    saw_branch = true;
+                }
+                _ => {
+                    write_ok = false;
+                    break;
+                }
+            }
+        }
+        if !write_ok || !saw_branch || stored_fields != 0b111 {
+            continue;
+        }
+
+        // Block 3 (%inner_merge): single unconditional branch to `%outer_merge`.
+        let inner_insts = &blocks[&inner_merge];
+        if inner_insts.len() != 1
+            || inner_insts[0].opcode != OP_BRANCH
+            || inner_insts[0].ops(words) != [outer_merge]
+        {
+            continue;
+        }
+
+        // Block 4 (%outer_merge): single `OpReturnValue(const_u32(0))`.
+        let merge_insts = &blocks[&outer_merge];
+        if merge_insts.len() != 1 || merge_insts[0].opcode != OP_RETURN_VALUE {
+            continue;
+        }
+        let ret_ops = merge_insts[0].ops(words);
+        if ret_ops.len() != 1 || const_u32_val(ret_ops[0]) != Some(0) {
+            continue;
+        }
+
+        out.insert(f.id);
+    }
+    out
 }
 
 /// Compute the fixpoint set of `u64` `OpSelect` result IDs in `insts` whose both arms are either
@@ -382,7 +719,8 @@ pub(super) fn find_bvh_telemetry_pc_members(
     let (pc_var, telem_lo) = candidate?;
     let telem_hi = telem_lo + 1;
 
-    // 2. Locate verified `DontInline` `guarded_phys_atomic_helper(u64, u32, bool) -> u32`.
+    // 2. Locate verified `DontInline` `guarded_phys_atomic_helper(u64, u32, bool) -> u32`
+    //    and optional `#1140` bounded `F_va` miss-sample helpers.
     let telem_atomic_fns = find_verified_telem_atomic_fns(
         words,
         funcs,
@@ -396,10 +734,22 @@ pub(super) fn find_bvh_telemetry_pc_members(
     if telem_atomic_fns.is_empty() {
         return None;
     }
+    let telem_sample_fns = find_verified_fva_miss_sample_fns(
+        words,
+        funcs,
+        entry_ids,
+        bool_types,
+        int32_types,
+        int64_types,
+        psb_ptr_types,
+        const_u32_words,
+        const_u64_words,
+    );
 
     // 3. Verify every access to `(pc_var, telem_lo)` and `(pc_var, telem_hi)` in every function
     //    only feeds `telem_bda = u64(lo) | (u64(hi) << 32)` either passed to a Gantry helper
-    //    (`{0..=60}` step 4) or used directly by a candidate `F_va` helper (`{64, 68, 72}`).
+    //    (`{0..=60}` step 4) or used directly by a candidate `F_va` helper (`{64, 68, 72, 76}`
+    //    plus verified `telem_sample_fns` at `+80`, `+96..+224`).
     let func_by_id: HashMap<u32, &SpirvFunc> = funcs.iter().map(|f| (f.id, f)).collect();
     let is_gantry_telem_off = |id: u32| -> bool {
         const_u64_val(id).is_some_and(|off| {
@@ -413,6 +763,7 @@ pub(super) fn find_bvh_telemetry_pc_members(
                 crate::rt_control::FVA_TELEMETRY_OFFSET_ALL_READ_MISSES
                     | crate::rt_control::FVA_TELEMETRY_OFFSET_WP_DROPPED_WRITES
                     | crate::rt_control::FVA_TELEMETRY_OFFSET_WRITE_MISSES_UNMAPPED
+                    | crate::rt_control::FVA_TELEMETRY_OFFSET_NULL_READ_MISSES
             )
         })
     };
@@ -562,6 +913,16 @@ pub(super) fn find_bvh_telemetry_pc_members(
                         }
                         saw_fva_direct_use = true;
                         saw_fva_atomic_call = true;
+                    } else if telem_sample_fns.contains(&callee_id) {
+                        if ops.len() != 8
+                            || !is_u32(ops[0])
+                            || !bda_vals.contains(&ops[3])
+                            || ops[4..8].iter().any(|id| tracked.contains(id))
+                        {
+                            return None;
+                        }
+                        saw_fva_direct_use = true;
+                        saw_fva_atomic_call = true;
                     } else {
                         let args = &ops[3..];
                         for (arg_idx, arg_id) in args.iter().enumerate() {
@@ -659,6 +1020,7 @@ pub(super) fn find_bvh_telemetry_pc_members(
         pc_var,
         telem_lo,
         atomic_fns: telem_atomic_fns,
+        sample_fns: telem_sample_fns,
         fva_direct_telem_fns,
     })
 }
@@ -691,15 +1053,16 @@ fn is_atomic_op(op: u32) -> bool {
 }
 
 /// Structurally verify whether `func` is a sound, read-only (modulo optional verified `#1067`
-/// `F_va` telemetry increments at `{64, 68, 72}`), `DontInline` VA->BDA binary-search translation
-/// helper anchored exclusively to `pc_var` members `[va_base .. va_base + 8)`.
+/// `F_va` telemetry increments at `{64, 68, 72, 76}` and `#1140` bounded miss-sample helper),
+/// `DontInline` VA->BDA binary-search translation helper anchored exclusively to `pc_var` members
+/// `[va_base .. va_base + 8)`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn is_verified_va_translate_helper(
     words: &[u32],
     func: &SpirvFunc,
     pc_var: u32,
     va_base: usize,
-    bvh_telem: Option<(usize, &HashSet<u32>)>,
+    bvh_telem: Option<(usize, &HashSet<u32>, &HashSet<u32>)>,
     bool_types: &HashSet<u32>,
     int32_types: &HashMap<u32, u32>,
     int64_types: &HashMap<u32, u32>,
@@ -762,6 +1125,7 @@ pub(super) fn is_verified_va_translate_helper(
     let mut telem_loaded_lo: HashSet<u32> = HashSet::new();
     let mut telem_loaded_hi: HashSet<u32> = HashSet::new();
     let mut telem_atomic_calls: Vec<(u32, u32)> = Vec::new(); // (addr_id, cond_id)
+    let mut telem_sample_calls: Vec<(u32, u32)> = Vec::new(); // (bda_id, cond_id)
     let mut psb_bitcasts: Vec<(u32, u32, u32)> = Vec::new(); // (ptr_ty, res_id, src_addr)
     let mut psb_loads: HashMap<u32, u32> = HashMap::new(); // res_id -> ptr_id
 
@@ -773,17 +1137,20 @@ pub(super) fn is_verified_va_translate_helper(
             }
             op if is_atomic_op(op) => return false,
             OP_FUNCTION_CALL => {
-                let Some((_, atomic_fns)) = bvh_telem else {
+                let Some((_, atomic_fns, sample_fns)) = bvh_telem else {
                     return false;
                 };
-                if ops.len() != 6
-                    || !is_u32(ops[0])
-                    || !atomic_fns.contains(&ops[2])
-                    || const_u32_val(ops[4]) != Some(1)
+                if ops.len() == 6
+                    && is_u32(ops[0])
+                    && atomic_fns.contains(&ops[2])
+                    && const_u32_val(ops[4]) == Some(1)
                 {
+                    telem_atomic_calls.push((ops[3], ops[5]));
+                } else if ops.len() == 8 && is_u32(ops[0]) && sample_fns.contains(&ops[2]) {
+                    telem_sample_calls.push((ops[3], ops[7]));
+                } else {
                     return false;
                 }
-                telem_atomic_calls.push((ops[3], ops[5]));
             }
             OP_LOOP_MERGE => has_loop_merge = true,
             OP_RETURN_VALUE => {
@@ -803,7 +1170,7 @@ pub(super) fn is_verified_va_translate_helper(
                     && member_idx < va_base + (VA_TABLE_SHADER_BINDING_DWORDS as usize)
                 {
                     pc_ptr_member.insert(ops[1], member_idx - va_base);
-                } else if let Some((telem_lo, _)) = bvh_telem
+                } else if let Some((telem_lo, _, _)) = bvh_telem
                     && (member_idx == telem_lo || member_idx == telem_lo + 1)
                 {
                     telem_pc_ptr.insert(ops[1], member_idx == telem_lo + 1);
@@ -897,10 +1264,11 @@ pub(super) fn is_verified_va_translate_helper(
         }
     }
 
-    // 2b. If any verified `F_va` telemetry atomic calls are present, prove each call targets
-    //     `telem_bda + {64, 68, 72}` (strictly from `(telem_lo, telem_hi)` push constants) and is
-    //     guarded by `telem_bda != 0` so `bda == 0` is a strict no-op.
-    if !telem_atomic_calls.is_empty() {
+    // 2b. If any verified `F_va` telemetry atomic or miss-sample calls are present, prove each
+    //     call targets `telem_bda` (strictly from `(telem_lo, telem_hi)` push constants; offsets
+    //     `{64, 68, 72, 76}` for atomic calls) and is guarded by `telem_bda != 0` so `bda == 0`
+    //     is a strict no-op.
+    if !telem_atomic_calls.is_empty() || !telem_sample_calls.is_empty() {
         let is_fva_telem_off = |id: u32| -> bool {
             const_u64_val(id).is_some_and(|off| {
                 matches!(
@@ -908,6 +1276,7 @@ pub(super) fn is_verified_va_translate_helper(
                     crate::rt_control::FVA_TELEMETRY_OFFSET_ALL_READ_MISSES
                         | crate::rt_control::FVA_TELEMETRY_OFFSET_WP_DROPPED_WRITES
                         | crate::rt_control::FVA_TELEMETRY_OFFSET_WRITE_MISSES_UNMAPPED
+                        | crate::rt_control::FVA_TELEMETRY_OFFSET_NULL_READ_MISSES
                 )
             })
         };
@@ -984,6 +1353,21 @@ pub(super) fn is_verified_va_translate_helper(
             } else {
                 return false;
             };
+            let cond_guarded = is_bda_nz(cond_id, bda_id)
+                || def_inst.get(&cond_id).is_some_and(|i| {
+                    let ops = i.ops(words);
+                    i.opcode == OP_LOGICAL_AND
+                        && ops.len() == 4
+                        && (is_bda_nz(ops[2], bda_id) || is_bda_nz(ops[3], bda_id))
+                });
+            if !cond_guarded {
+                return false;
+            }
+        }
+        for &(bda_id, cond_id) in &telem_sample_calls {
+            if !is_telem_bda(bda_id) {
+                return false;
+            }
             let cond_guarded = is_bda_nz(cond_id, bda_id)
                 || def_inst.get(&cond_id).is_some_and(|i| {
                     let ops = i.ops(words);

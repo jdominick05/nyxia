@@ -783,7 +783,7 @@ impl BvhTelemetryGuard<'_> {
                     .map(BvhTelemetrySummary::from_snapshot);
             }
         }
-        *self.out
+        self.out.clone()
     }
 }
 

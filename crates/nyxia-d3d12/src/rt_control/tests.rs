@@ -1436,7 +1436,7 @@ struct MockBvhTelemetryHost {
     fail_readback_wait_fence: AtomicBool,
     readback_cmds: Mutex<std::collections::HashSet<CommandListId>>,
     readback_fences: Mutex<std::collections::HashSet<FenceId>>,
-    inject_words: Mutex<Option<[u32; 20]>>,
+    inject_bytes: Mutex<Option<[u8; BVH_TELEMETRY_BUFFER_BYTES as usize]>>,
     last_counter_buf: Mutex<Option<BufferId>>,
     pending_readback_dst: Mutex<Option<(BufferId, u64)>>,
 }
@@ -1468,7 +1468,7 @@ impl MockBvhTelemetryHost {
             fail_readback_wait_fence: AtomicBool::new(false),
             readback_cmds: Mutex::new(std::collections::HashSet::new()),
             readback_fences: Mutex::new(std::collections::HashSet::new()),
-            inject_words: Mutex::new(None),
+            inject_bytes: Mutex::new(None),
             last_counter_buf: Mutex::new(None),
             pending_readback_dst: Mutex::new(None),
         })
@@ -1820,16 +1820,11 @@ impl HostGpu for MockBvhTelemetryHost {
         let res = self.inner.submit(submit);
         if res.is_ok()
             && let Some((dst, off)) = self.pending_readback_dst.lock().unwrap().take()
-            && let Some(words) = *self.inject_words.lock().unwrap()
+            && let Some(bytes) = *self.inject_bytes.lock().unwrap()
+            && let Ok(mut mapped) = self.inner.map_buffer(dst, off, BVH_TELEMETRY_BUFFER_BYTES)
         {
-            let mut bytes = [0u8; 80];
-            for (i, w) in words.into_iter().enumerate() {
-                bytes[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
-            }
-            if let Ok(mut mapped) = self.inner.map_buffer(dst, off, 80) {
-                let _ = mapped.write(0, &bytes);
-                self.inner.unmap_buffer(mapped);
-            }
+            let _ = mapped.write(0, &bytes);
+            self.inner.unmap_buffer(mapped);
         }
         res
     }
@@ -1979,12 +1974,43 @@ fn bvh_telemetry_buffer_lazy_alloc_bda_injection_and_readback() {
         &[(2, vec![bda as u32, (bda >> 32) as u32])]
     );
 
-    // Decode all 20 counter slots cleanly from GPU readback (Gantry [0..16] + Nyxia F_va [16..20]).
+    // Decode full 256-byte telemetry block: Gantry [0..16] + Nyxia F_va [16..20] + cursor [20]
+    // + 8 x 16-byte missed-VA samples [24..56] (#1140).
+    assert_eq!(BVH_TELEMETRY_BUFFER_BYTES, 256);
     let sample_words: [u32; 20] = [
-        11, 22, 33, 14, 19, 3, 7, 9, 41, 42, 43, 44, 45, 46, 47, 48, 25, 6, 8, 999,
+        11, 22, 33, 14, 19, 3, 7, 9, 41, 42, 43, 44, 45, 46, 47, 48, 25, 6, 8, 12,
     ];
-    *host.inject_words.lock().unwrap() = Some(sample_words);
+    let mut injected = [0u8; 256];
+    for (i, w) in sample_words.into_iter().enumerate() {
+        injected[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+    }
+    // Cursor reports 10 non-zero misses -> clamped to 8 valid ring slots.
+    injected[80..84].copy_from_slice(&10u32.to_le_bytes());
+    let sample0 = FvaMissSample {
+        guest_va: 0x0000_0001_2345_6780,
+        kind: FVA_MISS_KIND_NONZERO_READ_MISS,
+        access_bytes: 16,
+    };
+    let sample1 = FvaMissSample {
+        guest_va: 0x0000_0002_ABCD_EF00,
+        kind: FVA_MISS_KIND_WP_DROPPED_WRITE,
+        access_bytes: 4,
+    };
+    let write_sample = |buf: &mut [u8; 256], idx: usize, s: FvaMissSample| {
+        let base = 96 + idx * 16;
+        buf[base..base + 4].copy_from_slice(&(s.guest_va as u32).to_le_bytes());
+        buf[base + 4..base + 8].copy_from_slice(&((s.guest_va >> 32) as u32).to_le_bytes());
+        buf[base + 8..base + 12].copy_from_slice(
+            &FvaMissSample::pack_kind_and_access(s.kind, s.access_bytes).to_le_bytes(),
+        );
+    };
+    write_sample(&mut injected, 0, sample0);
+    write_sample(&mut injected, 1, sample1);
+    *host.inject_bytes.lock().unwrap() = Some(injected);
     let snap = buf.readback().expect("readback ok");
+    let mut expected_samples = [FvaMissSample::default(); FVA_TELEMETRY_SAMPLE_COUNT];
+    expected_samples[0] = sample0;
+    expected_samples[1] = sample1;
     assert_eq!(
         snap,
         BvhTelemetrySnapshot {
@@ -2007,12 +2033,17 @@ fn bvh_telemetry_buffer_lazy_alloc_bda_injection_and_readback() {
             fva_all_read_misses: 25,
             fva_wp_dropped_writes: 6,
             fva_write_misses_unmapped: 8,
+            fva_null_read_misses: 12,
+            fva_miss_sample_count: 8,
+            fva_miss_samples: expected_samples,
         }
     );
     assert_eq!(snap.fva_read_misses_non_bvh(), 16);
-    let mut expected_words = sample_words;
-    expected_words[19] = 0; // reserved slot always serializes as 0
-    assert_eq!(snap.to_words(), expected_words);
+    assert_eq!(snap.fva_nonzero_read_misses(), 13);
+    assert_eq!(snap.fva_miss_samples_slice().len(), 8);
+    assert_eq!(snap.fva_miss_samples_slice()[0], sample0);
+    assert_eq!(snap.fva_miss_samples_slice()[1], sample1);
+    assert_eq!(snap.to_words(), sample_words);
     assert!(!snap.is_zero());
     assert!(BvhTelemetrySnapshot::default().is_zero());
     assert!(
@@ -2043,17 +2074,34 @@ fn bvh_telemetry_buffer_lazy_alloc_bda_injection_and_readback() {
         }
         .is_zero()
     );
-    // `fva_read_misses_non_bvh` saturates at 0 if `translate_invalid_nodes > fva_all_read_misses`.
+    assert!(
+        !BvhTelemetrySnapshot {
+            fva_null_read_misses: 1,
+            ..Default::default()
+        }
+        .is_zero()
+    );
+    // `fva_read_misses_non_bvh` and `fva_nonzero_read_misses` saturate at 0.
     assert_eq!(
         BvhTelemetrySnapshot {
             translate_invalid_nodes: 10,
             fva_all_read_misses: 4,
+            fva_null_read_misses: 9,
             ..Default::default()
         }
         .fva_read_misses_non_bvh(),
         0
     );
-    let mut raw_le = [0u8; 80];
+    assert_eq!(
+        BvhTelemetrySnapshot {
+            fva_all_read_misses: 4,
+            fva_null_read_misses: 9,
+            ..Default::default()
+        }
+        .fva_nonzero_read_misses(),
+        0
+    );
+    let mut raw_le = [0u8; 256];
     raw_le[24..28].copy_from_slice(&0x1234_5678u32.to_le_bytes());
     raw_le[28..32].copy_from_slice(&0x9ABC_DEF0u32.to_le_bytes());
     raw_le[32..36].copy_from_slice(&0x0102_0304u32.to_le_bytes());
@@ -2061,6 +2109,17 @@ fn bvh_telemetry_buffer_lazy_alloc_bda_injection_and_readback() {
     raw_le[64..68].copy_from_slice(&0x1111_2222u32.to_le_bytes());
     raw_le[68..72].copy_from_slice(&0x3333_4444u32.to_le_bytes());
     raw_le[72..76].copy_from_slice(&0x5555_6666u32.to_le_bytes());
+    raw_le[76..80].copy_from_slice(&0x0000_2222u32.to_le_bytes());
+    raw_le[80..84].copy_from_slice(&1u32.to_le_bytes());
+    write_sample(
+        &mut raw_le,
+        0,
+        FvaMissSample {
+            guest_va: 0x0000_0003_DEAD_BEE0,
+            kind: FVA_MISS_KIND_UNMAPPED_WRITE_MISS,
+            access_bytes: 8,
+        },
+    );
     let from_bytes = BvhTelemetrySnapshot::from_le_bytes(&raw_le);
     assert_eq!(from_bytes.tri_bad_or_degenerate, 0x1234_5678);
     assert_eq!(from_bytes.translate_invalid_nodes, 0x9ABC_DEF0);
@@ -2069,22 +2128,42 @@ fn bvh_telemetry_buffer_lazy_alloc_bda_injection_and_readback() {
     assert_eq!(from_bytes.fva_all_read_misses, 0x1111_2222);
     assert_eq!(from_bytes.fva_wp_dropped_writes, 0x3333_4444);
     assert_eq!(from_bytes.fva_write_misses_unmapped, 0x5555_6666);
-    let added = snap.saturating_add(BvhTelemetrySnapshot {
+    assert_eq!(from_bytes.fva_null_read_misses, 0x0000_2222);
+    assert_eq!(from_bytes.fva_nonzero_read_misses(), 0x1111_0000);
+    assert_eq!(from_bytes.fva_miss_sample_count, 1);
+    assert_eq!(
+        from_bytes.fva_miss_samples[0].guest_va,
+        0x0000_0003_DEAD_BEE0
+    );
+    assert_eq!(
+        from_bytes.fva_miss_samples[0].kind,
+        FVA_MISS_KIND_UNMAPPED_WRITE_MISS
+    );
+    assert_eq!(from_bytes.fva_miss_samples[0].access_bytes, 8);
+    let mut other_snap = BvhTelemetrySnapshot {
         tri_bad_or_degenerate: u32::MAX - 2,
         translate_invalid_nodes: 4,
         box_inverted_bounds_rejected: u32::MAX - 5,
         fva_all_read_misses: 5,
         fva_wp_dropped_writes: u32::MAX,
         fva_write_misses_unmapped: 2,
+        fva_null_read_misses: 3,
+        fva_miss_sample_count: 1,
         ..Default::default()
-    });
+    };
+    other_snap.fva_miss_samples[0] = sample1;
+    let added = from_bytes.saturating_add(other_snap);
     assert_eq!(added.tri_bad_or_degenerate, u32::MAX);
-    assert_eq!(added.translate_invalid_nodes, 13);
+    assert_eq!(added.translate_invalid_nodes, 0x9ABC_DEF4);
     assert_eq!(added.box_inverted_bounds_rejected, u32::MAX);
-    assert_eq!(added.fva_all_read_misses, 30);
-    assert_eq!(added.fva_read_misses_non_bvh(), 17);
+    assert_eq!(added.fva_all_read_misses, 0x1111_2227);
+    assert_eq!(added.fva_null_read_misses, 0x0000_2225);
+    assert_eq!(added.fva_nonzero_read_misses(), 0x1111_0002);
     assert_eq!(added.fva_wp_dropped_writes, u32::MAX);
-    assert_eq!(added.fva_write_misses_unmapped, 10);
+    assert_eq!(added.fva_write_misses_unmapped, 0x5555_6668);
+    assert_eq!(added.fva_miss_sample_count, 2);
+    assert_eq!(added.fva_miss_samples[0], from_bytes.fva_miss_samples[0]);
+    assert_eq!(added.fva_miss_samples[1], sample1);
 
     // Readback failure returns None without panicking.
     host.fail_readback_copy.store(true, Ordering::Relaxed);

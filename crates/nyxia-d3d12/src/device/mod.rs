@@ -798,10 +798,55 @@ impl DeviceState {
         self.rt_timestamps.snapshot()
     }
 
-    /// Read back cumulative software BVH telemetry counters since device creation (`#1019`).
+    /// Read back cumulative software BVH telemetry counters since device creation (`#1019`),
+    /// logging classified non-zero `F_va` miss samples once when `NYXIA_RT_DIAG_VALIDATE=1`
+    /// (`#1140`).
     #[must_use]
     pub fn bvh_telemetry_snapshot(&self) -> Option<crate::rt_control::BvhTelemetrySnapshot> {
-        self.bvh_telemetry.readback()
+        let snap = self.bvh_telemetry.readback()?;
+        if self.rt_control.diag_validate_enabled()
+            && snap.fva_miss_sample_count > 0
+            && self.bvh_telemetry.claim_miss_sample_log_once()
+        {
+            self.log_fva_miss_samples(&snap);
+        }
+        Some(snap)
+    }
+
+    fn log_fva_miss_samples(&self, snap: &crate::rt_control::BvhTelemetrySnapshot) {
+        let vt = self
+            .va_table
+            .latest_shadow_safe_snapshot()
+            .or_else(|| self.va_table.latest_snapshot());
+        for (idx, sample) in snap.fva_miss_samples_slice().iter().enumerate() {
+            let in_reg = self.buffer_addrs.resolve(sample.guest_va).is_some();
+            let reg_wp = vt.as_ref().is_some_and(|table| {
+                matches!(
+                    table.lookup_guest_va(sample.guest_va, u64::from(sample.access_bytes)),
+                    crate::cmdlist::va_table::VaLookupResult::Hit { flags, .. }
+                        if (flags & crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED) != 0
+                )
+            });
+            let va_query = self
+                .virtual_allocation_query
+                .as_ref()
+                .and_then(|q| q(sample.guest_va as usize))
+                .map_or("unmapped", |info| {
+                    if !info.committed {
+                        "reserved"
+                    } else if info.is_physical {
+                        "committed_physical"
+                    } else {
+                        "committed_private"
+                    }
+                });
+            eprintln!(
+                "[nyxia-rt-validate] fva_miss_sample idx={idx} kind={} va=0x{:016x} access={} in_reg={in_reg} reg_wp={reg_wp} va_query={va_query}",
+                sample.kind_name(),
+                sample.guest_va,
+                sample.access_bytes,
+            );
+        }
     }
 
     /// Snapshot this device's ReBAR direct-aliasing and bypass telemetry counters (`#1075`).

@@ -828,8 +828,8 @@ fn dxil_fva_telemetry_enabled_validates_and_matches_guards_with_and_without_stat
         .filter(|i| i.op == OP_FUNCTION && (i.ops[2] & FUNC_CONTROL_DONT_INLINE) != 0)
         .count();
     assert_eq!(
-        dont_inline_count, 2,
-        "expected guarded_phys_atomic_helper and F_va"
+        dont_inline_count, 3,
+        "expected guarded_phys_atomic_helper, guarded_fva_miss_sample_helper, and F_va"
     );
     assert!(
         insts.iter().any(|i| i.op == OP_CONVERT_U_TO_PTR),

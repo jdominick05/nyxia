@@ -126,6 +126,142 @@ fn emit_telem_atomic_helper(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn emit_fva_miss_sample_helper(
+    b: &mut SpvBuilder,
+    ty_bool: u32,
+    ty_u32: u32,
+    ty_u64: u32,
+    ptr_psb_u32: u32,
+    c_u32_0: u32,
+    c_u32_1: u32,
+    c_u32_8: u32,
+    c_u64_4: u32,
+    c_u64_8: u32,
+    c_u64_sample_cursor: u32,
+    c_u64_samples_base: u32,
+) -> (u32, Vec<u32>) {
+    let ty_fn = b.alloc();
+    SpvBuilder::emit(
+        &mut b.types_consts,
+        OP_TYPE_FUNCTION,
+        &[ty_fn, ty_u32, ty_u64, ty_u32, ty_u32, ty_u32, ty_bool],
+    );
+
+    let fn_id = b.alloc();
+    let p_telem_bda = b.alloc();
+    let p_va_lo = b.alloc();
+    let p_va_hi = b.alloc();
+    let p_kind_access = b.alloc();
+    let p_cond = b.alloc();
+
+    let lbl_entry = b.alloc();
+    let lbl_do_sample = b.alloc();
+    let lbl_write_slot = b.alloc();
+    let lbl_inner_merge = b.alloc();
+    let lbl_merge = b.alloc();
+
+    let cursor_addr = b.alloc();
+    let cursor_ptr = b.alloc();
+    let slot = b.alloc();
+    let in_ring = b.alloc();
+    let slot64 = b.alloc();
+    let slot_off = b.alloc();
+    let base_off = b.alloc();
+    let base_addr = b.alloc();
+    let ptr0 = b.alloc();
+    let addr1 = b.alloc();
+    let ptr1 = b.alloc();
+    let addr2 = b.alloc();
+    let ptr2 = b.alloc();
+
+    let mut w: Vec<u32> = Vec::with_capacity(112);
+    SpvBuilder::emit(
+        &mut w,
+        OP_FUNCTION,
+        &[ty_u32, fn_id, FUNC_CONTROL_DONT_INLINE, ty_fn],
+    );
+    SpvBuilder::emit(&mut w, OP_FUNCTION_PARAMETER, &[ty_u64, p_telem_bda]);
+    SpvBuilder::emit(&mut w, OP_FUNCTION_PARAMETER, &[ty_u32, p_va_lo]);
+    SpvBuilder::emit(&mut w, OP_FUNCTION_PARAMETER, &[ty_u32, p_va_hi]);
+    SpvBuilder::emit(&mut w, OP_FUNCTION_PARAMETER, &[ty_u32, p_kind_access]);
+    SpvBuilder::emit(&mut w, OP_FUNCTION_PARAMETER, &[ty_bool, p_cond]);
+
+    // %entry: guard entire ring write with caller's `cond` (includes `telem_bda != 0`).
+    SpvBuilder::emit(&mut w, OP_LABEL, &[lbl_entry]);
+    SpvBuilder::emit(&mut w, OP_SELECTION_MERGE, &[lbl_merge, 0]);
+    SpvBuilder::emit(
+        &mut w,
+        OP_BRANCH_CONDITIONAL,
+        &[p_cond, lbl_do_sample, lbl_merge],
+    );
+
+    // %do_sample: bump atomic cursor at `telem_bda + 80` and check `slot < 8`.
+    SpvBuilder::emit(&mut w, OP_LABEL, &[lbl_do_sample]);
+    SpvBuilder::emit(
+        &mut w,
+        OP_I_ADD,
+        &[ty_u64, cursor_addr, p_telem_bda, c_u64_sample_cursor],
+    );
+    SpvBuilder::emit(
+        &mut w,
+        OP_CONVERT_U_TO_PTR,
+        &[ptr_psb_u32, cursor_ptr, cursor_addr],
+    );
+    SpvBuilder::emit(
+        &mut w,
+        OP_ATOMIC_I_ADD,
+        &[ty_u32, slot, cursor_ptr, c_u32_1, c_u32_0, c_u32_1],
+    );
+    SpvBuilder::emit(&mut w, OP_U_LESS_THAN, &[ty_bool, in_ring, slot, c_u32_8]);
+    SpvBuilder::emit(&mut w, OP_SELECTION_MERGE, &[lbl_inner_merge, 0]);
+    SpvBuilder::emit(
+        &mut w,
+        OP_BRANCH_CONDITIONAL,
+        &[in_ring, lbl_write_slot, lbl_inner_merge],
+    );
+
+    // %write_slot: write `[va_lo, va_hi, kind_and_access]` at `telem_bda + 96 + (u64(slot) << 4)`.
+    SpvBuilder::emit(&mut w, OP_LABEL, &[lbl_write_slot]);
+    SpvBuilder::emit(&mut w, OP_U_CONVERT, &[ty_u64, slot64, slot]);
+    SpvBuilder::emit(
+        &mut w,
+        OP_SHIFT_LEFT_LOGICAL,
+        &[ty_u64, slot_off, slot64, c_u64_4],
+    );
+    SpvBuilder::emit(
+        &mut w,
+        OP_I_ADD,
+        &[ty_u64, base_off, c_u64_samples_base, slot_off],
+    );
+    SpvBuilder::emit(
+        &mut w,
+        OP_I_ADD,
+        &[ty_u64, base_addr, p_telem_bda, base_off],
+    );
+    SpvBuilder::emit(&mut w, OP_CONVERT_U_TO_PTR, &[ptr_psb_u32, ptr0, base_addr]);
+    SpvBuilder::emit(&mut w, OP_STORE, &[ptr0, p_va_lo, MEM_ACCESS_ALIGNED, 4]);
+    SpvBuilder::emit(&mut w, OP_I_ADD, &[ty_u64, addr1, base_addr, c_u64_4]);
+    SpvBuilder::emit(&mut w, OP_CONVERT_U_TO_PTR, &[ptr_psb_u32, ptr1, addr1]);
+    SpvBuilder::emit(&mut w, OP_STORE, &[ptr1, p_va_hi, MEM_ACCESS_ALIGNED, 4]);
+    SpvBuilder::emit(&mut w, OP_I_ADD, &[ty_u64, addr2, base_addr, c_u64_8]);
+    SpvBuilder::emit(&mut w, OP_CONVERT_U_TO_PTR, &[ptr_psb_u32, ptr2, addr2]);
+    SpvBuilder::emit(
+        &mut w,
+        OP_STORE,
+        &[ptr2, p_kind_access, MEM_ACCESS_ALIGNED, 4],
+    );
+    SpvBuilder::emit(&mut w, OP_BRANCH, &[lbl_inner_merge]);
+
+    SpvBuilder::emit(&mut w, OP_LABEL, &[lbl_inner_merge]);
+    SpvBuilder::emit(&mut w, OP_BRANCH, &[lbl_merge]);
+
+    SpvBuilder::emit(&mut w, OP_LABEL, &[lbl_merge]);
+    SpvBuilder::emit(&mut w, OP_RETURN_VALUE, &[c_u32_0]);
+    SpvBuilder::emit(&mut w, OP_FUNCTION_END, &[]);
+    (fn_id, w)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_va_translate_helper(
     b: &mut SpvBuilder,
     u32_consts: &mut HashMap<u32, u32>,
@@ -189,6 +325,8 @@ pub(super) fn emit_va_translate_helper(
             id
         };
         let c_u64_0 = emit_u64_c(b, 0);
+        let c_u64_4 = emit_u64_c(b, 4);
+        let c_u64_8 = emit_u64_c(b, 8);
         let c_u64_32 = emit_u64_c(b, 32);
         let c_u64_read_miss =
             emit_u64_c(b, crate::rt_control::FVA_TELEMETRY_OFFSET_ALL_READ_MISSES);
@@ -198,21 +336,62 @@ pub(super) fn emit_va_translate_helper(
             b,
             crate::rt_control::FVA_TELEMETRY_OFFSET_WRITE_MISSES_UNMAPPED,
         );
+        let c_u64_null_read_miss =
+            emit_u64_c(b, crate::rt_control::FVA_TELEMETRY_OFFSET_NULL_READ_MISSES);
+        let c_u64_sample_cursor =
+            emit_u64_c(b, crate::rt_control::FVA_TELEMETRY_OFFSET_SAMPLE_CURSOR);
+        let c_u64_samples_base =
+            emit_u64_c(b, crate::rt_control::FVA_TELEMETRY_OFFSET_SAMPLES_BASE);
+        let c_u32_8 = get_u32_c(b, crate::rt_control::FVA_TELEMETRY_SAMPLE_COUNT as u32);
+        let c_u32_kind_read = get_u32_c(
+            b,
+            u32::from(crate::rt_control::FVA_MISS_KIND_NONZERO_READ_MISS) << 28,
+        );
+        let c_u32_kind_wp = get_u32_c(
+            b,
+            u32::from(crate::rt_control::FVA_MISS_KIND_WP_DROPPED_WRITE) << 28,
+        );
+        let c_u32_kind_write = get_u32_c(
+            b,
+            u32::from(crate::rt_control::FVA_MISS_KIND_UNMAPPED_WRITE_MISS) << 28,
+        );
+        let c_u32_access_mask = get_u32_c(b, 0x0fff_ffff);
         let m_telem_lo = get_u32_c(b, telem_base as u32);
         let m_telem_hi = get_u32_c(b, (telem_base + 1) as u32);
         let (atomic_fn, atomic_words) =
             emit_telem_atomic_helper(b, ty_bool, ty_u32, ty_u64, ptr_psb_u32, c_u32_0, c_u32_1);
-        let mut buf = Vec::with_capacity(atomic_words.len() + 720);
+        let (sample_fn, sample_words) = emit_fva_miss_sample_helper(
+            b,
+            ty_bool,
+            ty_u32,
+            ty_u64,
+            ptr_psb_u32,
+            c_u32_0,
+            c_u32_1,
+            c_u32_8,
+            c_u64_4,
+            c_u64_8,
+            c_u64_sample_cursor,
+            c_u64_samples_base,
+        );
+        let mut buf = Vec::with_capacity(atomic_words.len() + sample_words.len() + 760);
         buf.extend_from_slice(&atomic_words);
+        buf.extend_from_slice(&sample_words);
         (
             Some((
                 atomic_fn,
+                sample_fn,
                 ty_u64,
                 c_u64_0,
                 c_u64_32,
                 c_u64_read_miss,
                 c_u64_wp_drop,
                 c_u64_write_miss,
+                c_u64_null_read_miss,
+                c_u32_kind_read,
+                c_u32_kind_wp,
+                c_u32_kind_write,
+                c_u32_access_mask,
                 m_telem_lo,
                 m_telem_hi,
             )),
@@ -798,12 +977,18 @@ pub(super) fn emit_va_translate_helper(
     if let (
         Some((
             atomic_fn,
+            sample_fn,
             ty_u64,
             c_u64_0,
             c_u64_32,
             c_u64_read_miss,
             c_u64_wp_drop,
             c_u64_write_miss,
+            c_u64_null_read_miss,
+            c_u32_kind_read,
+            c_u32_kind_wp,
+            c_u32_kind_write,
+            c_u32_access_mask,
             m_telem_lo,
             m_telem_hi,
         )),
@@ -886,6 +1071,115 @@ pub(super) fn emit_va_translate_helper(
             &mut w,
             OP_FUNCTION_CALL,
             &[ty_u32, old_val, atomic_fn, telem_addr, c_u32_1, do_inc],
+        );
+
+        // `#1140`: count null-pointer read misses separately at `+76` while keeping `+64`
+        // backward-compatible for all read misses.
+        let not_write = b.alloc();
+        SpvBuilder::emit(&mut w, OP_LOGICAL_NOT, &[ty_bool, not_write, p_is_write]);
+        let is_null_va = b.alloc();
+        SpvBuilder::emit(&mut w, OP_LOGICAL_NOT, &[ty_bool, is_null_va, guest_nz]);
+        let is_null_read = b.alloc();
+        SpvBuilder::emit(
+            &mut w,
+            OP_LOGICAL_AND,
+            &[ty_bool, is_null_read, not_write, is_null_va],
+        );
+        let is_null_read_miss = b.alloc();
+        SpvBuilder::emit(
+            &mut w,
+            OP_LOGICAL_AND,
+            &[ty_bool, is_null_read_miss, is_miss, is_null_read],
+        );
+        let do_null_inc = b.alloc();
+        SpvBuilder::emit(
+            &mut w,
+            OP_LOGICAL_AND,
+            &[ty_bool, do_null_inc, telem_nz, is_null_read_miss],
+        );
+        let null_telem_addr = b.alloc();
+        SpvBuilder::emit(
+            &mut w,
+            OP_I_ADD,
+            &[ty_u64, null_telem_addr, telem_bda, c_u64_null_read_miss],
+        );
+        let old_null_val = b.alloc();
+        SpvBuilder::emit(
+            &mut w,
+            OP_FUNCTION_CALL,
+            &[
+                ty_u32,
+                old_null_val,
+                atomic_fn,
+                null_telem_addr,
+                c_u32_1,
+                do_null_inc,
+            ],
+        );
+
+        // `#1140`: capture up to 8 non-zero missed-VA samples in the bounded ring at `+96..+224`.
+        let is_nz_miss = b.alloc();
+        SpvBuilder::emit(
+            &mut w,
+            OP_LOGICAL_AND,
+            &[ty_bool, is_nz_miss, is_miss, guest_nz],
+        );
+        let do_sample = b.alloc();
+        SpvBuilder::emit(
+            &mut w,
+            OP_LOGICAL_AND,
+            &[ty_bool, do_sample, telem_nz, is_nz_miss],
+        );
+        let kind_unmapped = b.alloc();
+        SpvBuilder::emit(
+            &mut w,
+            OP_SELECT,
+            &[
+                ty_u32,
+                kind_unmapped,
+                p_is_write,
+                c_u32_kind_write,
+                c_u32_kind_read,
+            ],
+        );
+        let kind_shifted = b.alloc();
+        SpvBuilder::emit(
+            &mut w,
+            OP_SELECT,
+            &[
+                ty_u32,
+                kind_shifted,
+                final_wp_dropped,
+                c_u32_kind_wp,
+                kind_unmapped,
+            ],
+        );
+        let access_masked = b.alloc();
+        SpvBuilder::emit(
+            &mut w,
+            OP_BITWISE_AND,
+            &[ty_u32, access_masked, p_access_bytes, c_u32_access_mask],
+        );
+        let kind_access = b.alloc();
+        SpvBuilder::emit(
+            &mut w,
+            OP_BITWISE_OR,
+            &[ty_u32, kind_access, kind_shifted, access_masked],
+        );
+        let sample_ret = b.alloc();
+        SpvBuilder::emit(
+            &mut w,
+            OP_FUNCTION_CALL,
+            &[
+                ty_u32,
+                sample_ret,
+                sample_fn,
+                telem_bda,
+                guest_lo,
+                guest_hi,
+                kind_access,
+                do_sample,
+            ],
         );
     }
     let res = b.alloc();

@@ -2113,3 +2113,244 @@ fn bvh_telemetry_va_table_guard_accepts_slots_0_through_15_chained_select_and_re
         "chained OpSelect with leaf 64 in non-F_va helper must fail closed: {m_bad:?}"
     );
 }
+
+#[test]
+fn fva_miss_sample_helper_verifier_accepts_valid_and_rejects_bad_offset_or_missing_ring_guard() {
+    use std::collections::{HashMap, HashSet};
+
+    const STORAGE_CLASS_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
+    const OP_TYPE_BOOL: u32 = 20;
+    const OP_FUNCTION_PARAMETER: u32 = 55;
+    const OP_STORE: u32 = 62;
+    const OP_U_CONVERT: u32 = 113;
+    const OP_U_LESS_THAN: u32 = 176;
+    const OP_SHIFT_LEFT_LOGICAL: u32 = 196;
+    const OP_ATOMIC_I_ADD: u32 = 234;
+    const OP_SELECTION_MERGE: u32 = 247;
+    const OP_BRANCH: u32 = 249;
+    const OP_BRANCH_CONDITIONAL: u32 = 250;
+    const OP_RETURN_VALUE: u32 = 254;
+    const FUNC_CONTROL_DONT_INLINE: u32 = 2;
+
+    let build_module = |cursor_off: u64, ring_cap: u32, field2_off: u64, skip_ring_branch: bool| {
+        let mut w = vec![SPIRV_MAGIC, 0x0001_0500, 0, 140, 0];
+        let ty_bool = 11u32;
+        let ty_u32 = 12u32;
+        let ty_u64 = 13u32;
+        let ty_ptr_psb_u32 = 14u32;
+        let ty_fn_sample = 15u32;
+        let c_u32_0 = 20u32;
+        let c_u32_1 = 21u32;
+        let c_u32_cap = 22u32;
+        let c_u64_4 = 23u32;
+        let c_u64_f2 = 24u32;
+        let c_u64_cursor = 25u32;
+        let c_u64_base = 26u32;
+        let sample_fn = 30u32;
+
+        emit_inst(&mut w, OP_TYPE_BOOL, &[ty_bool]);
+        emit_inst(&mut w, OP_TYPE_INT, &[ty_u32, 32, 0]);
+        emit_inst(&mut w, OP_TYPE_INT, &[ty_u64, 64, 0]);
+        emit_inst(
+            &mut w,
+            OP_TYPE_POINTER,
+            &[
+                ty_ptr_psb_u32,
+                STORAGE_CLASS_PHYSICAL_STORAGE_BUFFER,
+                ty_u32,
+            ],
+        );
+        emit_inst(
+            &mut w,
+            OP_TYPE_FUNCTION,
+            &[
+                ty_fn_sample,
+                ty_u32,
+                ty_u64,
+                ty_u32,
+                ty_u32,
+                ty_u32,
+                ty_bool,
+            ],
+        );
+        emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c_u32_0, 0]);
+        emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c_u32_1, 1]);
+        emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c_u32_cap, ring_cap]);
+        emit_inst(&mut w, OP_CONSTANT, &[ty_u64, c_u64_4, 4, 0]);
+        emit_inst(
+            &mut w,
+            OP_CONSTANT,
+            &[
+                ty_u64,
+                c_u64_f2,
+                field2_off as u32,
+                (field2_off >> 32) as u32,
+            ],
+        );
+        emit_inst(
+            &mut w,
+            OP_CONSTANT,
+            &[
+                ty_u64,
+                c_u64_cursor,
+                cursor_off as u32,
+                (cursor_off >> 32) as u32,
+            ],
+        );
+        emit_inst(&mut w, OP_CONSTANT, &[ty_u64, c_u64_base, 96, 0]);
+
+        // sample_fn(u64 bda, u32 lo, u32 hi, u32 kind_access, bool cond) -> u32
+        emit_inst(
+            &mut w,
+            OP_FUNCTION,
+            &[ty_u32, sample_fn, FUNC_CONTROL_DONT_INLINE, ty_fn_sample],
+        );
+        emit_inst(&mut w, OP_FUNCTION_PARAMETER, &[ty_u64, 40]);
+        emit_inst(&mut w, OP_FUNCTION_PARAMETER, &[ty_u32, 41]);
+        emit_inst(&mut w, OP_FUNCTION_PARAMETER, &[ty_u32, 42]);
+        emit_inst(&mut w, OP_FUNCTION_PARAMETER, &[ty_u32, 43]);
+        emit_inst(&mut w, OP_FUNCTION_PARAMETER, &[ty_bool, 44]);
+
+        // %entry (50)
+        emit_inst(&mut w, OP_LABEL, &[50]);
+        emit_inst(&mut w, OP_SELECTION_MERGE, &[54, 0]);
+        emit_inst(&mut w, OP_BRANCH_CONDITIONAL, &[44, 51, 54]);
+
+        // %do_sample (51)
+        emit_inst(&mut w, OP_LABEL, &[51]);
+        emit_inst(&mut w, OP_I_ADD, &[ty_u64, 60, 40, c_u64_cursor]);
+        emit_inst(&mut w, OP_CONVERT_U_TO_PTR, &[ty_ptr_psb_u32, 61, 60]);
+        emit_inst(
+            &mut w,
+            OP_ATOMIC_I_ADD,
+            &[ty_u32, 62, 61, c_u32_1, c_u32_0, c_u32_1],
+        );
+        emit_inst(&mut w, OP_U_LESS_THAN, &[ty_bool, 63, 62, c_u32_cap]);
+        emit_inst(&mut w, OP_SELECTION_MERGE, &[53, 0]);
+        let ring_cond = if skip_ring_branch { 44 } else { 63 };
+        emit_inst(&mut w, OP_BRANCH_CONDITIONAL, &[ring_cond, 52, 53]);
+
+        // %write_slot (52)
+        emit_inst(&mut w, OP_LABEL, &[52]);
+        emit_inst(&mut w, OP_U_CONVERT, &[ty_u64, 70, 62]);
+        emit_inst(&mut w, OP_SHIFT_LEFT_LOGICAL, &[ty_u64, 71, 70, c_u64_4]);
+        emit_inst(&mut w, OP_I_ADD, &[ty_u64, 72, c_u64_base, 71]);
+        emit_inst(&mut w, OP_I_ADD, &[ty_u64, 73, 40, 72]);
+        emit_inst(&mut w, OP_CONVERT_U_TO_PTR, &[ty_ptr_psb_u32, 74, 73]);
+        emit_inst(&mut w, OP_STORE, &[74, 41, 2, 4]);
+        emit_inst(&mut w, OP_I_ADD, &[ty_u64, 75, 73, c_u64_4]);
+        emit_inst(&mut w, OP_CONVERT_U_TO_PTR, &[ty_ptr_psb_u32, 76, 75]);
+        emit_inst(&mut w, OP_STORE, &[76, 42, 2, 4]);
+        emit_inst(&mut w, OP_I_ADD, &[ty_u64, 77, 73, c_u64_f2]);
+        emit_inst(&mut w, OP_CONVERT_U_TO_PTR, &[ty_ptr_psb_u32, 78, 77]);
+        emit_inst(&mut w, OP_STORE, &[78, 43, 2, 4]);
+        emit_inst(&mut w, OP_BRANCH, &[53]);
+
+        // %inner_merge (53)
+        emit_inst(&mut w, OP_LABEL, &[53]);
+        emit_inst(&mut w, OP_BRANCH, &[54]);
+
+        // %merge (54)
+        emit_inst(&mut w, OP_LABEL, &[54]);
+        emit_inst(&mut w, OP_RETURN_VALUE, &[c_u32_0]);
+        emit_inst(&mut w, OP_FUNCTION_END, &[]);
+        w
+    };
+
+    let check = |words: &[u32]| -> bool {
+        let mut bool_types = HashSet::new();
+        let mut int32_types = HashMap::new();
+        let mut int64_types = HashMap::new();
+        let mut psb_ptr_types = HashSet::new();
+        let mut const_u32 = HashMap::new();
+        let mut const_u64 = HashMap::new();
+        let mut funcs = Vec::new();
+        let mut at = 5usize;
+        let mut cur: Option<super::parse::SpirvFunc> = None;
+        while at < words.len() {
+            let wc = (words[at] >> 16) as usize;
+            let op = words[at] & 0xFFFF;
+            let ops = &words[at + 1..at + wc];
+            match op {
+                OP_TYPE_BOOL => {
+                    bool_types.insert(ops[0]);
+                }
+                OP_TYPE_INT if ops[1] == 32 => {
+                    int32_types.insert(ops[0], ops[2]);
+                }
+                OP_TYPE_INT if ops[1] == 64 => {
+                    int64_types.insert(ops[0], ops[2]);
+                }
+                OP_TYPE_POINTER if ops[1] == STORAGE_CLASS_PHYSICAL_STORAGE_BUFFER => {
+                    psb_ptr_types.insert(ops[0]);
+                }
+                OP_CONSTANT if ops.len() == 3 && int32_types.contains_key(&ops[0]) => {
+                    const_u32.insert(ops[1], (ops[0], ops[2]));
+                }
+                OP_CONSTANT if ops.len() == 4 && int64_types.contains_key(&ops[0]) => {
+                    const_u64.insert(
+                        ops[1],
+                        (ops[0], u64::from(ops[2]) | (u64::from(ops[3]) << 32)),
+                    );
+                }
+                OP_FUNCTION => {
+                    cur = Some(super::parse::SpirvFunc {
+                        id: ops[1],
+                        return_type: ops[0],
+                        func_control: ops[2],
+                        params: Vec::new(),
+                        insts: Vec::new(),
+                    });
+                }
+                OP_FUNCTION_PARAMETER => {
+                    cur.as_mut().unwrap().params.push((ops[0], ops[1]));
+                }
+                OP_FUNCTION_END => {
+                    funcs.push(cur.take().unwrap());
+                }
+                _ if cur.is_some() => {
+                    cur.as_mut()
+                        .unwrap()
+                        .insts
+                        .push(super::parse::SpirvFuncInst {
+                            opcode: op,
+                            start: at,
+                            len: wc,
+                        });
+                }
+                _ => {}
+            }
+            at += wc;
+        }
+        !super::va_table_guard::find_verified_fva_miss_sample_fns(
+            words,
+            &funcs,
+            &[],
+            &bool_types,
+            &int32_types,
+            &int64_types,
+            &psb_ptr_types,
+            &const_u32,
+            &const_u64,
+        )
+        .is_empty()
+    };
+
+    assert!(check(&build_module(80, 8, 8, false)), "valid sample helper");
+    assert!(
+        !check(&build_module(84, 8, 8, false)),
+        "bad cursor offset must be rejected"
+    );
+    assert!(
+        !check(&build_module(80, 9, 8, false)),
+        "oversized ring cap must be rejected"
+    );
+    assert!(
+        !check(&build_module(80, 8, 12, false)),
+        "bad field offset must be rejected"
+    );
+    assert!(
+        !check(&build_module(80, 8, 8, true)),
+        "missing slot < 8 guard branch must be rejected"
+    );
+}

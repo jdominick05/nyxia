@@ -1,7 +1,7 @@
-//! Opt-in device-scoped `u32[20]` (`80` B) GPU counter buffer for Gantry software BVH
-//! telemetry (`BvhTelemetry::CountersAt`, `u32[16]` at `[0..16]`) plus Nyxia `F_va` VA-table
-//! translation miss/write-protect telemetry (`[16..20]`, `NYXIA_RT_BVH_TELEMETRY=1`, `#1019`,
-//! `#1067`).
+//! Opt-in device-scoped `u32[64]` (`256` B) GPU counter and bounded miss-sample buffer for
+//! Gantry software BVH telemetry (`BvhTelemetry::CountersAt`, `u32[16]` at `[0..16]`) plus Nyxia
+//! `F_va` VA-table translation miss/write-protect telemetry (`[16..20]`) and an 8-entry missed-VA
+//! sample ring (`[20..56]`, `NYXIA_RT_BVH_TELEMETRY=1`, `#1019`, `#1067`, `#1140`).
 //!
 //! Counters are **cumulative `u32` device-scope relaxed atomics since device creation** (they may
 //! wrap on very long runs). Zero host buffers are allocated unless `bvh_telemetry_enabled` is true.
@@ -18,10 +18,10 @@ use gantry_host_api::{BufferId, HostGpu};
 pub const GANTRY_BVH_TELEMETRY_COUNTER_COUNT: usize = 16;
 /// Byte size of upstream Gantry's `u32[16]` counter prefix (`64` bytes, offsets `{0..=60}` step 4).
 pub const GANTRY_BVH_TELEMETRY_BUFFER_BYTES: u64 = (GANTRY_BVH_TELEMETRY_COUNTER_COUNT * 4) as u64;
-/// Total number of `u32` counter slots in Nyxia's telemetry buffer (`16` Gantry + `4` Nyxia `F_va`).
+/// Total number of `u32` counter slots in Nyxia's telemetry prefix (`16` Gantry + `4` Nyxia `F_va`).
 pub const BVH_TELEMETRY_COUNTER_COUNT: usize = 20;
-/// Byte size of the `u32[20]` counter buffer (`80` bytes).
-pub const BVH_TELEMETRY_BUFFER_BYTES: u64 = (BVH_TELEMETRY_COUNTER_COUNT * 4) as u64;
+/// Byte size of the `u32[64]` telemetry buffer (`80` B counters + cursor + 8 x `16` B samples + pad).
+pub const BVH_TELEMETRY_BUFFER_BYTES: u64 = 256;
 /// Number of 32-bit root-constant dwords holding the 64-bit counter-buffer BDA (`[lo, hi]`).
 pub const BVH_TELEMETRY_BINDING_DWORDS: u32 = 2;
 
@@ -31,14 +31,73 @@ pub const FVA_TELEMETRY_OFFSET_ALL_READ_MISSES: u64 = 64;
 pub const FVA_TELEMETRY_OFFSET_WP_DROPPED_WRITES: u64 = 68;
 /// Byte offset (`+72`, slot `[18]`) for `F_va` unmapped write misses (`is_write == true`).
 pub const FVA_TELEMETRY_OFFSET_WRITE_MISSES_UNMAPPED: u64 = 72;
+/// Byte offset (`+76`, slot `[19]`) for `F_va` null-pointer read misses (`guest_va == 0`,
+/// `is_write == false`, subset of `fva_all_read_misses`, `#1140`).
+pub const FVA_TELEMETRY_OFFSET_NULL_READ_MISSES: u64 = 76;
+/// Byte offset (`+80`, slot `[20]`) for the atomic `u32` cursor counting non-zero `F_va` misses
+/// (only the first [`FVA_TELEMETRY_SAMPLE_COUNT`] entries are written into the ring, `#1140`).
+pub const FVA_TELEMETRY_OFFSET_SAMPLE_CURSOR: u64 = 80;
+/// Byte offset (`+96`, slot `[24]`) of the first `16`-byte [`FvaMissSample`] slot (`#1140`).
+pub const FVA_TELEMETRY_OFFSET_SAMPLES_BASE: u64 = 96;
+/// Maximum number of missed-VA samples retained in the bounded ring (`+96..+224`, `#1140`).
+pub const FVA_TELEMETRY_SAMPLE_COUNT: usize = 8;
+/// Byte stride of each missed-VA sample entry (`[va_lo, va_hi, kind_and_access, reserved]`).
+pub const FVA_TELEMETRY_SAMPLE_STRIDE: u64 = 16;
+
+/// Sample kind tag (`1`): non-zero unmapped `F_va` read miss (`is_write == false`).
+pub const FVA_MISS_KIND_NONZERO_READ_MISS: u8 = 1;
+/// Sample kind tag (`2`): `F_va` write dropped by `VA_ENTRY_FLAG_WRITE_PROTECTED`.
+pub const FVA_MISS_KIND_WP_DROPPED_WRITE: u8 = 2;
+/// Sample kind tag (`3`): unmapped `F_va` write miss (`is_write == true`).
+pub const FVA_MISS_KIND_UNMAPPED_WRITE_MISS: u8 = 3;
+
+/// One bounded non-zero `F_va` miss sample recorded by the opt-in telemetry buffer (`#1140`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FvaMissSample {
+    /// Offending 64-bit guest virtual address (always non-zero when populated by the GPU).
+    pub guest_va: u64,
+    /// Sample kind tag (`1 = NonzeroReadMiss`, `2 = WpDroppedWrite`, `3 = UnmappedWriteMiss`).
+    pub kind: u8,
+    /// Requested memory access width in bytes (`0..=0x0fff_ffff`).
+    pub access_bytes: u32,
+}
+
+impl FvaMissSample {
+    /// Pack `(kind, access_bytes)` into the sample's `+8` `u32` word (`(kind << 28) | access`).
+    #[inline]
+    #[must_use]
+    pub const fn pack_kind_and_access(kind: u8, access_bytes: u32) -> u32 {
+        ((kind as u32) << 28) | (access_bytes & 0x0fff_ffff)
+    }
+
+    /// Unpack `(kind, access_bytes)` from the sample's `+8` `u32` word.
+    #[inline]
+    #[must_use]
+    pub const fn unpack_kind_and_access(packed: u32) -> (u8, u32) {
+        ((packed >> 28) as u8, packed & 0x0fff_ffff)
+    }
+
+    /// Stable `snake_case` label for diagnostics and JSON serialization.
+    #[inline]
+    #[must_use]
+    pub const fn kind_name(self) -> &'static str {
+        match self.kind {
+            FVA_MISS_KIND_NONZERO_READ_MISS => "nonzero_read_miss",
+            FVA_MISS_KIND_WP_DROPPED_WRITE => "wp_dropped_write",
+            FVA_MISS_KIND_UNMAPPED_WRITE_MISS => "unmapped_write_miss",
+            _ => "unknown",
+        }
+    }
+}
 
 /// Maximum canonical 48-bit GPU virtual address allowed by Gantry.
 const MAX_BDA_EXCLUSIVE: u64 = 1u64 << 48;
 
-/// Decoded `u32[20]` (`80` B) software BVH + `F_va` telemetry counter block (`#1019`, `#1067`).
+/// Decoded `u32[64]` (`256` B) software BVH + `F_va` telemetry block (`#1019`, `#1067`, `#1140`).
 ///
 /// Slots `[0..16]` match upstream `gfx10-spv` `BvhTelemetry::CountersAt` (`gantry#236`);
-/// slots `[16..20]` hold Nyxia's `F_va` translation counters (`[19]` reserved `0`).
+/// slots `[16..20]` hold Nyxia's `F_va` translation counters (`[19]` = null read misses);
+/// slot `[20]` holds the sample cursor and `[24..56]` hold up to 8 non-zero missed-VA samples.
 /// Per-device counters are cumulative `u32` device-scope atomics since device creation and may wrap
 /// on very long runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -85,6 +144,13 @@ pub struct BvhTelemetrySnapshot {
     pub fva_wp_dropped_writes: u32,
     /// `F_va(..., is_write = true)` unmapped write misses (slot `[18]`, `+72`).
     pub fva_write_misses_unmapped: u32,
+    /// `F_va(0, is_write = false)` null-pointer read misses (slot `[19]`, `+76`, subset of
+    /// `fva_all_read_misses`, `#1140`).
+    pub fva_null_read_misses: u32,
+    /// Number of valid entries in [`Self::fva_miss_samples`] (`0..=FVA_TELEMETRY_SAMPLE_COUNT`).
+    pub fva_miss_sample_count: u32,
+    /// Bounded ring of the first non-zero `F_va` misses (slots `[24..56]`, `+96..+224`, `#1140`).
+    pub fva_miss_samples: [FvaMissSample; FVA_TELEMETRY_SAMPLE_COUNT],
 }
 
 impl BvhTelemetrySnapshot {
@@ -94,6 +160,22 @@ impl BvhTelemetrySnapshot {
     pub const fn fva_read_misses_non_bvh(self) -> u32 {
         self.fva_all_read_misses
             .saturating_sub(self.translate_invalid_nodes)
+    }
+
+    /// Derived non-zero `F_va` read misses (`fva_all_read_misses.saturating_sub(fva_null_read_misses)`).
+    #[inline]
+    #[must_use]
+    pub const fn fva_nonzero_read_misses(self) -> u32 {
+        self.fva_all_read_misses
+            .saturating_sub(self.fva_null_read_misses)
+    }
+
+    /// Slice of populated missed-VA samples (`0..=FVA_TELEMETRY_SAMPLE_COUNT`).
+    #[inline]
+    #[must_use]
+    pub fn fva_miss_samples_slice(&self) -> &[FvaMissSample] {
+        let n = (self.fva_miss_sample_count as usize).min(FVA_TELEMETRY_SAMPLE_COUNT);
+        &self.fva_miss_samples[..n]
     }
 
     /// Decode from 20 `u32` words in fixed Gantry (`[0..16]`) + Nyxia `F_va` (`[16..20]`) order.
@@ -120,10 +202,17 @@ impl BvhTelemetrySnapshot {
             fva_all_read_misses: words[16],
             fva_wp_dropped_writes: words[17],
             fva_write_misses_unmapped: words[18],
+            fva_null_read_misses: words[19],
+            fva_miss_sample_count: 0,
+            fva_miss_samples: [FvaMissSample {
+                guest_va: 0,
+                kind: 0,
+                access_bytes: 0,
+            }; FVA_TELEMETRY_SAMPLE_COUNT],
         }
     }
 
-    /// Decode from 80 little-endian bytes read back from the GPU counter buffer.
+    /// Decode from 256 little-endian bytes read back from the GPU telemetry buffer.
     #[inline]
     #[must_use]
     pub fn from_le_bytes(bytes: &[u8; BVH_TELEMETRY_BUFFER_BYTES as usize]) -> Self {
@@ -133,10 +222,48 @@ impl BvhTelemetrySnapshot {
             *word =
                 u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
         }
-        Self::from_words(words)
+        let mut snap = Self::from_words(words);
+        let cur_off = FVA_TELEMETRY_OFFSET_SAMPLE_CURSOR as usize;
+        let raw_cursor = u32::from_le_bytes([
+            bytes[cur_off],
+            bytes[cur_off + 1],
+            bytes[cur_off + 2],
+            bytes[cur_off + 3],
+        ]);
+        let sample_count = (raw_cursor as usize).min(FVA_TELEMETRY_SAMPLE_COUNT);
+        snap.fva_miss_sample_count = sample_count as u32;
+        for i in 0..sample_count {
+            let base = (FVA_TELEMETRY_OFFSET_SAMPLES_BASE
+                + (i as u64) * FVA_TELEMETRY_SAMPLE_STRIDE) as usize;
+            let va_lo = u32::from_le_bytes([
+                bytes[base],
+                bytes[base + 1],
+                bytes[base + 2],
+                bytes[base + 3],
+            ]);
+            let va_hi = u32::from_le_bytes([
+                bytes[base + 4],
+                bytes[base + 5],
+                bytes[base + 6],
+                bytes[base + 7],
+            ]);
+            let kind_access = u32::from_le_bytes([
+                bytes[base + 8],
+                bytes[base + 9],
+                bytes[base + 10],
+                bytes[base + 11],
+            ]);
+            let (kind, access_bytes) = FvaMissSample::unpack_kind_and_access(kind_access);
+            snap.fva_miss_samples[i] = FvaMissSample {
+                guest_va: u64::from(va_lo) | (u64::from(va_hi) << 32),
+                kind,
+                access_bytes,
+            };
+        }
+        snap
     }
 
-    /// Encode back to 20 `u32` words in fixed counter order (slot `[19]` reserved `0`).
+    /// Encode the 20 counter slots back to `u32[20]` in fixed counter order.
     #[inline]
     #[must_use]
     pub const fn to_words(self) -> [u32; BVH_TELEMETRY_COUNTER_COUNT] {
@@ -160,14 +287,41 @@ impl BvhTelemetrySnapshot {
             self.fva_all_read_misses,
             self.fva_wp_dropped_writes,
             self.fva_write_misses_unmapped,
-            0,
+            self.fva_null_read_misses,
         ]
     }
 
-    /// Accumulate two snapshots with saturating `u32` addition (for multi-device aggregation).
+    /// Accumulate two snapshots with saturating `u32` addition (for multi-device aggregation),
+    /// preserving up to [`FVA_TELEMETRY_SAMPLE_COUNT`] missed-VA samples in order.
     #[inline]
     #[must_use]
     pub const fn saturating_add(self, other: Self) -> Self {
+        let mut merged = [FvaMissSample {
+            guest_va: 0,
+            kind: 0,
+            access_bytes: 0,
+        }; FVA_TELEMETRY_SAMPLE_COUNT];
+        let self_n = if (self.fva_miss_sample_count as usize) < FVA_TELEMETRY_SAMPLE_COUNT {
+            self.fva_miss_sample_count as usize
+        } else {
+            FVA_TELEMETRY_SAMPLE_COUNT
+        };
+        let other_n = if (other.fva_miss_sample_count as usize) < FVA_TELEMETRY_SAMPLE_COUNT {
+            other.fva_miss_sample_count as usize
+        } else {
+            FVA_TELEMETRY_SAMPLE_COUNT
+        };
+        let mut out_n = 0usize;
+        while out_n < self_n {
+            merged[out_n] = self.fva_miss_samples[out_n];
+            out_n += 1;
+        }
+        let mut j = 0usize;
+        while j < other_n && out_n < FVA_TELEMETRY_SAMPLE_COUNT {
+            merged[out_n] = other.fva_miss_samples[j];
+            out_n += 1;
+            j += 1;
+        }
         Self {
             box16_tests: self.box16_tests.saturating_add(other.box16_tests),
             box32_tests: self.box32_tests.saturating_add(other.box32_tests),
@@ -212,10 +366,15 @@ impl BvhTelemetrySnapshot {
             fva_write_misses_unmapped: self
                 .fva_write_misses_unmapped
                 .saturating_add(other.fva_write_misses_unmapped),
+            fva_null_read_misses: self
+                .fva_null_read_misses
+                .saturating_add(other.fva_null_read_misses),
+            fva_miss_sample_count: out_n as u32,
+            fva_miss_samples: merged,
         }
     }
 
-    /// Return `true` when every counter slot is zero.
+    /// Return `true` when every counter slot and the sample count are zero.
     #[inline]
     #[must_use]
     pub const fn is_zero(self) -> bool {
@@ -238,6 +397,8 @@ impl BvhTelemetrySnapshot {
             && self.fva_all_read_misses == 0
             && self.fva_wp_dropped_writes == 0
             && self.fva_write_misses_unmapped == 0
+            && self.fva_null_read_misses == 0
+            && self.fva_miss_sample_count == 0
     }
 }
 
@@ -335,13 +496,14 @@ pub fn snapshot_global_bvh_telemetry() -> Option<BvhTelemetrySnapshot> {
     combined
 }
 
-/// Device-scoped lazy owner for the 80-byte (`u32[20]`) software BVH + `F_va` telemetry counter buffer.
+/// Device-scoped lazy owner for the 256-byte (`u32[64]`) software BVH + `F_va` telemetry buffer.
 ///
 /// Allocates **zero** host buffers when `bvh_telemetry_enabled` is false (default).
 pub struct BvhTelemetryBuffer {
     host: Arc<dyn HostGpu>,
     has_buffers: AtomicBool,
     cached_bda: AtomicU64,
+    miss_samples_logged: AtomicBool,
     inner: Mutex<BufferInner>,
 }
 
@@ -365,6 +527,7 @@ impl BvhTelemetryBuffer {
             host,
             has_buffers: AtomicBool::new(false),
             cached_bda: AtomicU64::new(0),
+            miss_samples_logged: AtomicBool::new(false),
             inner: Mutex::new(BufferInner {
                 buffers: None,
                 init_failed: false,
@@ -427,7 +590,15 @@ impl BvhTelemetryBuffer {
         }
     }
 
-    /// Read back the cumulative `u32[20]` counter block via a staging copy and fence wait.
+    /// Claim the one-shot diagnostic log token for printing non-zero `F_va` miss samples once
+    /// per device buffer under `NYXIA_RT_DIAG_VALIDATE=1` (`#1140`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn claim_miss_sample_log_once(&self) -> bool {
+        !self.miss_samples_logged.swap(true, Ordering::AcqRel)
+    }
+
+    /// Read back the cumulative `u32[64]` counter and miss-sample block via a staging copy and fence wait.
     ///
     /// Returns `None` if unallocated, destroyed, or any host operation fails (never fails a probe
     /// or `frame_inspect` capture).

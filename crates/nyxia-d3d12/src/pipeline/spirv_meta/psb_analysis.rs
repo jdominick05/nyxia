@@ -422,7 +422,8 @@ fn analyze_psb_core(
 
     // Structurally verify any `#934`/`#935` VA->BDA translation helper anchored exclusively to the
     // 8 appended private `PushConstant` VA-table header dwords past all guest `root_params`
-    // (optionally emitting `#1067` `F_va` telemetry increments at `{64, 68, 72}` when verified).
+    // (optionally emitting `#1067` `F_va` telemetry increments at `{64, 68, 72, 76}` and `#1140`
+    // bounded miss samples when verified).
     let entry_id_set: HashSet<u32> = entry_ids.iter().copied().collect();
     let mut va_helper_ids: HashSet<u32> = if let Some((pc_var, va_base)) =
         find_va_table_pc_member_base(root_params, pc_vars, struct_members, int32_types, vec_types)
@@ -430,7 +431,7 @@ fn analyze_psb_core(
         let telem_for_va = bvh_telemetry
             .as_ref()
             .filter(|t| t.pc_var == pc_var)
-            .map(|t| (t.telem_lo, &t.atomic_fns));
+            .map(|t| (t.telem_lo, &t.atomic_fns, &t.sample_fns));
         funcs
             .iter()
             .filter(|f| !entry_id_set.contains(&f.id))

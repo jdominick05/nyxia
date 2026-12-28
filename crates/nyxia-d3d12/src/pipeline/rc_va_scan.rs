@@ -513,7 +513,8 @@ impl<'a> ScanModule<'a> {
                 }
                 OP_FUNCTION_CALL => {
                     // Allow `#1067` `F_va` telemetry atomic helper calls `(u64, u32, bool) -> u32`
-                    // with constant addend `1` when `NYXIA_RT_BVH_TELEMETRY=1` is active.
+                    // with constant addend `1`, and `#1140` bounded miss-sample helper calls
+                    // `(u64, u32, u32, u32, bool) -> u32`, when `NYXIA_RT_BVH_TELEMETRY=1` is active.
                     let is_telem_atomic_call = ops.len() == 6
                         && self.is_u32(ops[0])
                         && self.const_u32.get(&ops[4]) == Some(&1)
@@ -524,7 +525,18 @@ impl<'a> ScanModule<'a> {
                                 && self.bool_types.contains(&callee.params[2].0)
                                 && self.is_u32(callee.return_type)
                         });
-                    if !is_telem_atomic_call {
+                    let is_telem_sample_call = ops.len() == 8
+                        && self.is_u32(ops[0])
+                        && self.funcs.get(&ops[2]).is_some_and(|callee| {
+                            callee.params.len() == 5
+                                && self.is_u64(callee.params[0].0)
+                                && self.is_u32(callee.params[1].0)
+                                && self.is_u32(callee.params[2].0)
+                                && self.is_u32(callee.params[3].0)
+                                && self.bool_types.contains(&callee.params[4].0)
+                                && self.is_u32(callee.return_type)
+                        });
+                    if !is_telem_atomic_call && !is_telem_sample_call {
                         return false;
                     }
                 }

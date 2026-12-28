@@ -2109,29 +2109,36 @@ fn bvh_telemetry_summary_round_trip_and_legacy_decode() {
     assert_eq!(legacy.bvh_telemetry, None);
 
     let mut populated = base.clone();
-    populated.bvh_telemetry = Some(BvhTelemetrySummary::from_snapshot(
-        nyxia_d3d12::BvhTelemetrySnapshot {
-            box16_tests: 12,
-            box32_tests: 34,
-            tri_tests: 56,
-            tri_hits: 7,
-            box_hits: 18,
-            invalid_nodes: 2,
-            tri_bad_or_degenerate: 5,
-            translate_invalid_nodes: 1,
-            box_inverted_bounds_rejected: 9,
-            box_hit_child_box: 10,
-            box_hit_child_tri: 11,
-            box_hit_child_instance: 13,
-            box_hit_child_other: 14,
-            box_nan_bounds_rejected: 15,
-            box_ray_bad_rejected: 16,
-            box_miss_slab: 17,
-            fva_all_read_misses: 20,
-            fva_wp_dropped_writes: 3,
-            fva_write_misses_unmapped: 4,
-        },
-    ));
+    let mut bvh_snap = nyxia_d3d12::BvhTelemetrySnapshot {
+        box16_tests: 12,
+        box32_tests: 34,
+        tri_tests: 56,
+        tri_hits: 7,
+        box_hits: 18,
+        invalid_nodes: 2,
+        tri_bad_or_degenerate: 5,
+        translate_invalid_nodes: 1,
+        box_inverted_bounds_rejected: 9,
+        box_hit_child_box: 10,
+        box_hit_child_tri: 11,
+        box_hit_child_instance: 13,
+        box_hit_child_other: 14,
+        box_nan_bounds_rejected: 15,
+        box_ray_bad_rejected: 16,
+        box_miss_slab: 17,
+        fva_all_read_misses: 20,
+        fva_wp_dropped_writes: 3,
+        fva_write_misses_unmapped: 4,
+        fva_null_read_misses: 12,
+        ..Default::default()
+    };
+    bvh_snap.fva_miss_sample_count = 1;
+    bvh_snap.fva_miss_samples[0] = nyxia_d3d12::FvaMissSample {
+        guest_va: 0x0000_0001_0020_0040,
+        kind: nyxia_d3d12::FVA_MISS_KIND_WP_DROPPED_WRITE,
+        access_bytes: 4,
+    };
+    populated.bvh_telemetry = Some(BvhTelemetrySummary::from_snapshot(bvh_snap));
     let pop_json = render_boot_summary_json(&populated).expect("serialize populated");
     let pop_val: serde_json::Value = serde_json::from_str(&pop_json).expect("parse populated");
     assert_eq!(pop_val["schema_version"], 1);
@@ -2152,14 +2159,26 @@ fn bvh_telemetry_summary_round_trip_and_legacy_decode() {
     assert_eq!(pop_val["bvh_telemetry"]["box_ray_bad_rejected"], 16);
     assert_eq!(pop_val["bvh_telemetry"]["box_miss_slab"], 17);
     assert_eq!(pop_val["bvh_telemetry"]["fva_all_read_misses"], 20);
+    assert_eq!(pop_val["bvh_telemetry"]["fva_null_read_misses"], 12);
+    assert_eq!(pop_val["bvh_telemetry"]["fva_nonzero_read_misses"], 8);
     assert_eq!(pop_val["bvh_telemetry"]["fva_read_misses_non_bvh"], 19);
     assert_eq!(pop_val["bvh_telemetry"]["fva_wp_dropped_writes"], 3);
     assert_eq!(pop_val["bvh_telemetry"]["fva_write_misses_unmapped"], 4);
+    assert_eq!(
+        pop_val["bvh_telemetry"]["fva_miss_samples"],
+        serde_json::json!([
+            {
+                "kind": "wp_dropped_write",
+                "guest_va": "0x0000000100200040",
+                "access_bytes": 4
+            }
+        ])
+    );
     let decoded: BootProbeSummary =
         serde_json::from_str(&pop_json).expect("round-trip bvh_telemetry");
     assert_eq!(decoded, populated);
 
-    // Legacy `bvh_telemetry` JSON lacking slots [6..20] still deserializes with all additive fields defaulting to 0.
+    // Legacy `bvh_telemetry` JSON lacking slots [6..20] and samples still deserializes cleanly.
     let mut legacy_6slot_val = pop_val;
     let obj = legacy_6slot_val["bvh_telemetry"]
         .as_object_mut()
@@ -2176,9 +2195,12 @@ fn bvh_telemetry_summary_round_trip_and_legacy_decode() {
         "box_ray_bad_rejected",
         "box_miss_slab",
         "fva_all_read_misses",
+        "fva_null_read_misses",
+        "fva_nonzero_read_misses",
         "fva_read_misses_non_bvh",
         "fva_wp_dropped_writes",
         "fva_write_misses_unmapped",
+        "fva_miss_samples",
     ] {
         obj.remove(key);
     }
