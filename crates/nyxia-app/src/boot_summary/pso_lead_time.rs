@@ -50,6 +50,10 @@ pub(crate) struct HeavyGateSummary {
     pub(crate) speculative_heavy_deferrals: u64,
     pub(crate) speculative_demand_yields: u64,
     pub(crate) demand_heavy_compiles: u64,
+    #[serde(default)]
+    pub(crate) journal_cold_miss_fallbacks: u64,
+    #[serde(default)]
+    pub(crate) warm_journal_heavy_parallel_hits: u64,
 }
 
 impl HeavyGateSummary {
@@ -62,6 +66,8 @@ impl HeavyGateSummary {
             speculative_heavy_deferrals: s.speculative_heavy_deferrals,
             speculative_demand_yields: s.speculative_demand_yields,
             demand_heavy_compiles: s.demand_heavy_compiles,
+            journal_cold_miss_fallbacks: s.journal_cold_miss_fallbacks,
+            warm_journal_heavy_parallel_hits: s.warm_journal_heavy_parallel_hits,
         }
     }
 }
