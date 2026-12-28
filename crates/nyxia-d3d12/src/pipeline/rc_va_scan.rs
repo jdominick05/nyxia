@@ -40,6 +40,7 @@ const OP_TYPE_POINTER: u32 = 32;
 const OP_CONSTANT_TRUE: u32 = 41;
 const OP_CONSTANT_FALSE: u32 = 42;
 const OP_CONSTANT: u32 = 43;
+const OP_CONSTANT_COMPOSITE: u32 = 44;
 const OP_CONSTANT_NULL: u32 = 46;
 const OP_FUNCTION: u32 = 54;
 const OP_FUNCTION_PARAMETER: u32 = 55;
@@ -68,6 +69,8 @@ const OP_I_SUB_BORROW: u32 = 150;
 const OP_U_MUL_EXTENDED: u32 = 151;
 const OP_S_MUL_EXTENDED: u32 = 152;
 const OP_SELECT: u32 = 169;
+const OP_I_EQUAL: u32 = 170;
+const OP_U_GREATER_THAN_EQUAL: u32 = 175;
 const OP_SHIFT_RIGHT_LOGICAL: u32 = 194;
 const OP_SHIFT_LEFT_LOGICAL: u32 = 196;
 const OP_BITWISE_OR: u32 = 197;
@@ -178,6 +181,8 @@ struct ScanModule<'a> {
     pc_vars: HashSet<u32>,
     const_u32: HashMap<u32, u32>,
     const_u64: HashMap<u32, u64>,
+    const_uvec2: HashMap<u32, (u32, u32)>,
+    const_true_ids: HashSet<u32>,
     const_false_ids: HashSet<u32>,
     funcs: HashMap<u32, FuncInfo>,
 }
@@ -244,6 +249,8 @@ fn parse_module(words: &[u32]) -> Option<ScanModule<'_>> {
     let mut pc_vars: HashSet<u32> = HashSet::new();
     let mut const_u32: HashMap<u32, u32> = HashMap::new();
     let mut const_u64: HashMap<u32, u64> = HashMap::new();
+    let mut const_uvec2: HashMap<u32, (u32, u32)> = HashMap::new();
+    let mut const_true_ids: HashSet<u32> = HashSet::new();
     let mut const_false_ids: HashSet<u32> = HashSet::new();
     let mut funcs: HashMap<u32, FuncInfo> = HashMap::new();
     let mut cur_func: Option<FuncInfo> = None;
@@ -310,6 +317,8 @@ fn parse_module(words: &[u32]) -> Option<ScanModule<'_>> {
                         | OP_U_MUL_EXTENDED
                         | OP_S_MUL_EXTENDED
                         | OP_SELECT
+                        | OP_I_EQUAL
+                        | OP_U_GREATER_THAN_EQUAL
                         | OP_SHIFT_RIGHT_LOGICAL
                         | OP_SHIFT_LEFT_LOGICAL
                         | OP_BITWISE_OR
@@ -366,17 +375,30 @@ fn parse_module(words: &[u32]) -> Option<ScanModule<'_>> {
                         const_u64.insert(ops[1], v);
                     }
                 }
+                OP_CONSTANT_COMPOSITE if ops.len() == 4 => {
+                    if let (Some(&c0), Some(&c1)) = (const_u32.get(&ops[2]), const_u32.get(&ops[3]))
+                    {
+                        const_uvec2.insert(ops[1], (c0, c1));
+                    }
+                }
                 OP_CONSTANT_NULL if ops.len() == 2 => {
                     if int32_types.contains_key(&ops[0]) {
                         const_u32.insert(ops[1], 0);
                     } else if int64_types.contains_key(&ops[0]) {
                         const_u64.insert(ops[1], 0);
+                    } else if vec_types
+                        .get(&ops[0])
+                        .is_some_and(|&(elem, count)| count == 2 && int32_types.contains_key(&elem))
+                    {
+                        const_uvec2.insert(ops[1], (0, 0));
                     }
                 }
                 OP_CONSTANT_FALSE if ops.len() >= 2 => {
                     const_false_ids.insert(ops[1]);
                 }
-                OP_CONSTANT_TRUE => {}
+                OP_CONSTANT_TRUE if ops.len() >= 2 => {
+                    const_true_ids.insert(ops[1]);
+                }
                 OP_VARIABLE if ops.len() >= 3 && ops[2] == STORAGE_CLASS_PUSH_CONSTANT => {
                     if let Some(&(sc, _)) = ptr_types.get(&ops[0])
                         && sc == STORAGE_CLASS_PUSH_CONSTANT
@@ -406,6 +428,8 @@ fn parse_module(words: &[u32]) -> Option<ScanModule<'_>> {
         pc_vars,
         const_u32,
         const_u64,
+        const_uvec2,
+        const_true_ids,
         const_false_ids,
         funcs,
     })
@@ -1504,6 +1528,153 @@ impl<'a> BackwardWalker<'a> {
         }
     }
 
+    /// Evaluate a bounded constant 32-bit integer SSA expression (handling emulated 64-bit shift
+    /// constant derivations such as `OpCompositeExtract(OpConstantComposite(shift, 0), 0)`,
+    /// `OpBitwiseAnd`, `OpISub`, `OpSelect`, etc.).
+    fn eval_const_u32(&self, fn_id: u32, id: u32, depth: usize) -> Option<u32> {
+        if depth >= 16 {
+            return None;
+        }
+        if let Some(&v) = self.module.const_u32.get(&id) {
+            return Some(v);
+        }
+        let f = self.module.funcs.get(&fn_id)?;
+        let def = f.defs.get(&id)?;
+        let ops = def.ops(self.module.words);
+        match def.opcode {
+            OP_COPY_OBJECT | OP_BITCAST if ops.len() == 3 && self.module.is_i32_or_u32(ops[0]) => {
+                self.eval_const_u32(fn_id, ops[2], depth + 1)
+            }
+            OP_COMPOSITE_EXTRACT if ops.len() == 4 && (ops[3] == 0 || ops[3] == 1) => {
+                let comp = self.unwrap_copy_bitcast(fn_id, ops[2]);
+                if let Some(&(c0, c1)) = self.module.const_uvec2.get(&comp) {
+                    return Some(if ops[3] == 0 { c0 } else { c1 });
+                }
+                let cd = f.defs.get(&comp)?;
+                let cops = cd.ops(self.module.words);
+                if cd.opcode == OP_COMPOSITE_CONSTRUCT && cops.len() == 4 {
+                    let elem = if ops[3] == 0 { cops[2] } else { cops[3] };
+                    self.eval_const_u32(fn_id, elem, depth + 1)
+                } else {
+                    None
+                }
+            }
+            OP_BITWISE_AND if ops.len() == 4 => Some(
+                self.eval_const_u32(fn_id, ops[2], depth + 1)?
+                    & self.eval_const_u32(fn_id, ops[3], depth + 1)?,
+            ),
+            OP_BITWISE_OR if ops.len() == 4 => Some(
+                self.eval_const_u32(fn_id, ops[2], depth + 1)?
+                    | self.eval_const_u32(fn_id, ops[3], depth + 1)?,
+            ),
+            OP_I_ADD if ops.len() == 4 => Some(
+                self.eval_const_u32(fn_id, ops[2], depth + 1)?
+                    .wrapping_add(self.eval_const_u32(fn_id, ops[3], depth + 1)?),
+            ),
+            OP_I_SUB if ops.len() == 4 => Some(
+                self.eval_const_u32(fn_id, ops[2], depth + 1)?
+                    .wrapping_sub(self.eval_const_u32(fn_id, ops[3], depth + 1)?),
+            ),
+            OP_SHIFT_LEFT_LOGICAL if ops.len() == 4 => {
+                let a = self.eval_const_u32(fn_id, ops[2], depth + 1)?;
+                let b = self.eval_const_u32(fn_id, ops[3], depth + 1)?;
+                (b < 32).then(|| a.wrapping_shl(b))
+            }
+            OP_SHIFT_RIGHT_LOGICAL if ops.len() == 4 => {
+                let a = self.eval_const_u32(fn_id, ops[2], depth + 1)?;
+                let b = self.eval_const_u32(fn_id, ops[3], depth + 1)?;
+                (b < 32).then(|| a.wrapping_shr(b))
+            }
+            OP_SELECT if ops.len() == 5 => {
+                let cond = self.eval_const_bool(fn_id, ops[2], depth + 1)?;
+                let chosen = if cond { ops[3] } else { ops[4] };
+                self.eval_const_u32(fn_id, chosen, depth + 1)
+            }
+            _ => None,
+        }
+    }
+
+    /// Evaluate a bounded constant boolean SSA expression (`OpIEqual`, `OpUGreaterThanEqual`).
+    fn eval_const_bool(&self, fn_id: u32, id: u32, depth: usize) -> Option<bool> {
+        if depth >= 16 {
+            return None;
+        }
+        if self.module.const_true_ids.contains(&id) {
+            return Some(true);
+        }
+        if self.module.const_false_ids.contains(&id) {
+            return Some(false);
+        }
+        let f = self.module.funcs.get(&fn_id)?;
+        let def = f.defs.get(&id)?;
+        let ops = def.ops(self.module.words);
+        match def.opcode {
+            OP_COPY_OBJECT if ops.len() == 3 => self.eval_const_bool(fn_id, ops[2], depth + 1),
+            OP_I_EQUAL if ops.len() == 4 => Some(
+                self.eval_const_u32(fn_id, ops[2], depth + 1)?
+                    == self.eval_const_u32(fn_id, ops[3], depth + 1)?,
+            ),
+            OP_U_GREATER_THAN_EQUAL if ops.len() == 4 => Some(
+                self.eval_const_u32(fn_id, ops[2], depth + 1)?
+                    >= self.eval_const_u32(fn_id, ops[3], depth + 1)?,
+            ),
+            _ => None,
+        }
+    }
+
+    /// Unwrap constant-folded `OpSelect`, zero-operand `OpBitwiseOr`, `OpCompositeExtract` of
+    /// `OpCompositeConstruct`, and `OpCopyObject`/`OpBitcast` wrappers produced by emulated
+    /// `v2uint` 64-bit shift lowering.
+    fn unwrap_emulated_u32(&self, fn_id: u32, mut id: u32) -> u32 {
+        let Some(f) = self.module.funcs.get(&fn_id) else {
+            return id;
+        };
+        for _ in 0..16 {
+            let Some(def) = f.defs.get(&id) else {
+                break;
+            };
+            let ops = def.ops(self.module.words);
+            match def.opcode {
+                OP_COPY_OBJECT | OP_BITCAST
+                    if ops.len() == 3 && self.module.is_i32_or_u32(ops[0]) =>
+                {
+                    id = ops[2];
+                }
+                OP_COMPOSITE_EXTRACT if ops.len() == 4 && (ops[3] == 0 || ops[3] == 1) => {
+                    let comp = self.unwrap_copy_bitcast(fn_id, ops[2]);
+                    if let Some(cd) = f.defs.get(&comp)
+                        && cd.opcode == OP_COMPOSITE_CONSTRUCT
+                    {
+                        let cops = cd.ops(self.module.words);
+                        if cops.len() == 4 {
+                            id = if ops[3] == 0 { cops[2] } else { cops[3] };
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                OP_SELECT if ops.len() == 5 => {
+                    if let Some(cond) = self.eval_const_bool(fn_id, ops[2], 0) {
+                        id = if cond { ops[3] } else { ops[4] };
+                    } else {
+                        break;
+                    }
+                }
+                OP_BITWISE_OR if ops.len() == 4 => {
+                    if self.eval_const_u32(fn_id, ops[2], 0) == Some(0) {
+                        id = ops[3];
+                    } else if self.eval_const_u32(fn_id, ops[3], 0) == Some(0) {
+                        id = ops[2];
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        id
+    }
+
     fn walk_shifted_u32(&mut self, fn_id: u32, raw_id: u32, shift_bits: u8) {
         let id = self.unwrap_copy_bitcast(fn_id, raw_id);
         if self.steps >= MAX_WALK_STEPS || !self.visited_shifted32.insert((fn_id, id, shift_bits)) {
@@ -1754,8 +1925,12 @@ impl<'a> BackwardWalker<'a> {
         }
 
         // 1c. Single-dword shifted 40-bit root-constant VA unpacked as
-        //     `lo = pc_u32 << s`, `hi = pc_u32 >> (32 - s)` with matching `s` in `1..=24` (`#1135`).
-        if let (Some(ld), Some(hd)) = (f.defs.get(&lo).copied(), f.defs.get(&hi).copied())
+        //     `lo = pc_u32 << s`, `hi = pc_u32 >> (32 - s)` with matching `s` in `1..=24` (`#1135`),
+        //     including DXIL emulated `v2uint` 64-bit shift wrappers (`OpSelect`/`OpBitwiseOr`
+        //     around `OpCompositeExtract(OpCompositeConstruct(pc_u32, 0), 0)`).
+        let sh_lo = self.unwrap_emulated_u32(fn_id, lo);
+        let sh_hi = self.unwrap_emulated_u32(fn_id, hi);
+        if let (Some(ld), Some(hd)) = (f.defs.get(&sh_lo).copied(), f.defs.get(&sh_hi).copied())
             && ld.opcode == OP_SHIFT_LEFT_LOGICAL
             && hd.opcode == OP_SHIFT_RIGHT_LOGICAL
         {
@@ -1765,13 +1940,13 @@ impl<'a> BackwardWalker<'a> {
                 && hops.len() == 4
                 && self.module.is_i32_or_u32(lops[0])
                 && self.module.is_i32_or_u32(hops[0])
-                && let Some(shift) = self.module.const_int_u64(lops[3])
+                && let Some(shift) = self.eval_const_u32(fn_id, lops[3], 0)
                 && (1..=24).contains(&shift)
-                && self.module.const_int_u64(hops[3]) == Some(32 - shift)
+                && self.eval_const_u32(fn_id, hops[3], 0) == Some(32 - shift)
             {
                 let shift_bits = shift as u8;
-                let base_lo = self.unwrap_copy_bitcast(fn_id, lops[2]);
-                let base_hi = self.unwrap_copy_bitcast(fn_id, hops[2]);
+                let base_lo = self.unwrap_emulated_u32(fn_id, lops[2]);
+                let base_hi = self.unwrap_emulated_u32(fn_id, hops[2]);
                 if base_lo == base_hi {
                     self.walk_shifted_u32(fn_id, base_lo, shift_bits);
                     return;
@@ -1873,10 +2048,14 @@ impl<'a> BackwardWalker<'a> {
                         {
                             let hs_ops = hi_sum.ops(self.module.words);
                             if hs_ops.len() == 4 {
-                                let before = self.out.len();
+                                let before = self.out.len()
+                                    + self.shifted_out.len()
+                                    + self.indirect_out.len();
                                 self.walk_pair32(fn_id, a_lo, hs_ops[2]);
                                 self.walk_pair32(fn_id, b_lo, hs_ops[3]);
-                                if self.out.len() == before {
+                                if self.out.len() + self.shifted_out.len() + self.indirect_out.len()
+                                    == before
+                                {
                                     // Fallback when one of the two adds had commuted operand order.
                                     self.walk_pair32(fn_id, a_lo, hs_ops[3]);
                                     self.walk_pair32(fn_id, b_lo, hs_ops[2]);
@@ -4257,6 +4436,189 @@ mod tests {
                     hi_dword: 3,
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn dxil_emulated_v2uint_shl8_with_phi_and_iaddcarry_detects_shifted_va() {
+        let root_params = [RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 6,
+        }];
+        let mut a = SpvAsm::new();
+        let main_fn = a.id();
+        a.emit_entry_main(main_fn);
+
+        let ty_void = a.id();
+        let ty_bool = a.id();
+        let ty_u32 = a.id();
+        let ty_uvec2 = a.id();
+        let ty_carry = a.id();
+        let ty_va_ret = a.id();
+        let ty_main_fn = a.id();
+        let ty_va_fn = a.id();
+        let ty_pc_struct = a.id();
+        let ptr_pc_struct = a.id();
+        let ptr_pc_u32 = a.id();
+        let pc_var = a.id();
+
+        a.emit(OP_TYPE_VOID, &[ty_void]);
+        a.emit(OP_TYPE_BOOL, &[ty_bool]);
+        a.emit(OP_TYPE_INT, &[ty_u32, 32, 0]);
+        a.emit(OP_TYPE_VECTOR, &[ty_uvec2, ty_u32, 2]);
+        a.emit(OP_TYPE_STRUCT, &[ty_carry, ty_u32, ty_u32]);
+        a.emit(OP_TYPE_STRUCT, &[ty_va_ret, ty_uvec2, ty_bool]);
+        a.emit(OP_TYPE_FUNCTION, &[ty_main_fn, ty_void]);
+        a.emit(
+            OP_TYPE_FUNCTION,
+            &[ty_va_fn, ty_va_ret, ty_uvec2, ty_u32, ty_bool],
+        );
+        let mut pc_ops = vec![ty_pc_struct];
+        pc_ops.extend(std::iter::repeat_n(
+            ty_u32,
+            6 + VA_TABLE_SHADER_BINDING_DWORDS as usize,
+        ));
+        a.emit(OP_TYPE_STRUCT, &pc_ops);
+        a.emit(
+            OP_TYPE_POINTER,
+            &[ptr_pc_struct, STORAGE_CLASS_PUSH_CONSTANT, ty_pc_struct],
+        );
+        a.emit(
+            OP_TYPE_POINTER,
+            &[ptr_pc_u32, STORAGE_CLASS_PUSH_CONSTANT, ty_u32],
+        );
+        a.emit(
+            OP_VARIABLE,
+            &[ptr_pc_struct, pc_var, STORAGE_CLASS_PUSH_CONSTANT],
+        );
+
+        let c_true = a.id();
+        let c0 = a.id();
+        let c3 = a.id();
+        let c4 = a.id();
+        let c6 = a.id();
+        let c8 = a.id();
+        let c31 = a.id();
+        let c32 = a.id();
+        let c63 = a.id();
+        let c_wp = a.id();
+        let c_shift_v2 = a.id();
+        let c_off_v2 = a.id();
+        a.emit(OP_CONSTANT_TRUE, &[ty_bool, c_true]);
+        a.emit(OP_CONSTANT, &[ty_u32, c0, 0]);
+        a.emit(OP_CONSTANT, &[ty_u32, c3, 3]);
+        a.emit(OP_CONSTANT, &[ty_u32, c4, 4]);
+        a.emit(OP_CONSTANT, &[ty_u32, c6, 6]);
+        a.emit(OP_CONSTANT, &[ty_u32, c8, 8]);
+        a.emit(OP_CONSTANT, &[ty_u32, c31, 31]);
+        a.emit(OP_CONSTANT, &[ty_u32, c32, 32]);
+        a.emit(OP_CONSTANT, &[ty_u32, c63, 63]);
+        a.emit(
+            OP_CONSTANT,
+            &[ty_u32, c_wp, VA_ENTRY_FLAG_WRITE_PROTECTED as u32],
+        );
+        a.emit(OP_CONSTANT_COMPOSITE, &[ty_uvec2, c_shift_v2, c8, c0]);
+        a.emit(OP_CONSTANT_COMPOSITE, &[ty_uvec2, c_off_v2, c4, c0]);
+
+        let va_fn = emit_va_helper_uvec2(
+            &mut a, ty_u32, ty_bool, ty_uvec2, ty_va_ret, ty_va_fn, ptr_pc_u32, pc_var, c6, c_wp,
+        );
+
+        let lbl_entry = a.id();
+        let lbl_loop = a.id();
+        a.emit(OP_FUNCTION, &[ty_void, main_fn, 0, ty_main_fn]);
+        a.emit(OP_LABEL, &[lbl_entry]);
+
+        // Load pc[3] and emit the exact `dxil/emit/alu.rs` emulated `v2uint` 64-bit `<< 8`.
+        let ac3 = a.id();
+        let pc3 = a.id();
+        a.emit(OP_ACCESS_CHAIN, &[ptr_pc_u32, ac3, pc_var, c3]);
+        a.emit(OP_LOAD, &[ty_u32, pc3, ac3]);
+
+        let zext = a.id();
+        let lo_a = a.id();
+        let hi_a = a.id();
+        let rhs_lo = a.id();
+        let s = a.id();
+        let s_lo = a.id();
+        let neg_s = a.id();
+        let inv = a.id();
+        let is_zero_lo = a.id();
+        let ge32 = a.id();
+        let lo_small = a.id();
+        let hi_shift = a.id();
+        let carry_raw = a.id();
+        let carry = a.id();
+        let hi_small = a.id();
+        let out_lo = a.id();
+        let out_hi = a.id();
+        let shifted = a.id();
+
+        a.emit(OP_COMPOSITE_CONSTRUCT, &[ty_uvec2, zext, pc3, c0]);
+        a.emit(OP_COMPOSITE_EXTRACT, &[ty_u32, lo_a, zext, 0]);
+        a.emit(OP_COMPOSITE_EXTRACT, &[ty_u32, hi_a, zext, 1]);
+        a.emit(OP_COMPOSITE_EXTRACT, &[ty_u32, rhs_lo, c_shift_v2, 0]);
+        a.emit(OP_BITWISE_AND, &[ty_u32, s, rhs_lo, c63]);
+        a.emit(OP_BITWISE_AND, &[ty_u32, s_lo, s, c31]);
+        a.emit(OP_I_SUB, &[ty_u32, neg_s, c32, s_lo]);
+        a.emit(OP_BITWISE_AND, &[ty_u32, inv, neg_s, c31]);
+        a.emit(OP_I_EQUAL, &[ty_bool, is_zero_lo, s_lo, c0]);
+        a.emit(OP_U_GREATER_THAN_EQUAL, &[ty_bool, ge32, s, c32]);
+        a.emit(OP_SHIFT_LEFT_LOGICAL, &[ty_u32, lo_small, lo_a, s_lo]);
+        a.emit(OP_SHIFT_LEFT_LOGICAL, &[ty_u32, hi_shift, hi_a, s_lo]);
+        a.emit(OP_SHIFT_RIGHT_LOGICAL, &[ty_u32, carry_raw, lo_a, inv]);
+        a.emit(OP_SELECT, &[ty_u32, carry, is_zero_lo, c0, carry_raw]);
+        a.emit(OP_BITWISE_OR, &[ty_u32, hi_small, hi_shift, carry]);
+        a.emit(OP_SELECT, &[ty_u32, out_lo, ge32, c0, lo_small]);
+        a.emit(OP_SELECT, &[ty_u32, out_hi, ge32, lo_small, hi_small]);
+        a.emit(OP_COMPOSITE_CONSTRUCT, &[ty_uvec2, shifted, out_lo, out_hi]);
+
+        // Loop phi + 64-bit OpIAddCarry byte offset + mutating F_va(..., true).
+        a.emit(OP_LABEL, &[lbl_loop]);
+        let phi_va = a.id();
+        let next_va = a.id();
+        a.emit(
+            OP_PHI,
+            &[ty_uvec2, phi_va, shifted, lbl_entry, next_va, lbl_loop],
+        );
+        let p_lo = a.id();
+        let p_hi = a.id();
+        let o_lo = a.id();
+        let o_hi = a.id();
+        let addc = a.id();
+        let sum_lo = a.id();
+        let sum_c = a.id();
+        let sum_hi0 = a.id();
+        let sum_hi = a.id();
+        a.emit(OP_COMPOSITE_EXTRACT, &[ty_u32, p_lo, phi_va, 0]);
+        a.emit(OP_COMPOSITE_EXTRACT, &[ty_u32, p_hi, phi_va, 1]);
+        a.emit(OP_COMPOSITE_EXTRACT, &[ty_u32, o_lo, c_off_v2, 0]);
+        a.emit(OP_COMPOSITE_EXTRACT, &[ty_u32, o_hi, c_off_v2, 1]);
+        a.emit(OP_I_ADD_CARRY, &[ty_carry, addc, p_lo, o_lo]);
+        a.emit(OP_COMPOSITE_EXTRACT, &[ty_u32, sum_lo, addc, 0]);
+        a.emit(OP_COMPOSITE_EXTRACT, &[ty_u32, sum_c, addc, 1]);
+        a.emit(OP_I_ADD, &[ty_u32, sum_hi0, p_hi, o_hi]);
+        a.emit(OP_I_ADD, &[ty_u32, sum_hi, sum_hi0, sum_c]);
+        a.emit(OP_COMPOSITE_CONSTRUCT, &[ty_uvec2, next_va, sum_lo, sum_hi]);
+        let call = a.id();
+        a.emit(
+            OP_FUNCTION_CALL,
+            &[ty_va_ret, call, va_fn, next_va, c4, c_true],
+        );
+        a.emit(OP_RETURN, &[]);
+        a.emit(OP_FUNCTION_END, &[]);
+
+        let words = a.finish();
+        let res = scan_mutating_va_sources(&words, &root_params);
+        assert!(res.root_const_va_pairs.is_empty());
+        assert_eq!(
+            res.root_const_shifted_vas,
+            vec![RootConstShiftedVa {
+                param: 0,
+                dword: 3,
+                shift_bits: 8,
+            }]
         );
     }
 }
