@@ -1197,12 +1197,19 @@ def _check_skipped_ops(
             details["frame_inspect_regressions"] = fi_regressions
 
         if regressions or fi_regressions:
-            names = sorted(list(regressions.keys()) + [f"frame_inspect.{k}" for k in fi_regressions])
+            combined = {
+                **regressions,
+                **{f"frame_inspect.{k}": v for k, v in fi_regressions.items()},
+            }
+            formatted = [
+                f"{name}: {combined[name]['baseline']} -> {combined[name]['candidate']}"
+                for name in sorted(combined.keys())
+            ]
             return _check(
                 "correctness.gpu.skipped_ops",
                 "Skipped GPU operations and deferred PSO errors",
                 Verdict.FAIL.value,
-                f"skip counter(s) regressed vs baseline: {', '.join(names)}",
+                f"skip counter(s) regressed vs baseline: {', '.join(formatted)}",
                 bundle=candidate,
                 baseline=baseline,
                 mode="baseline_delta",
@@ -2270,8 +2277,7 @@ def _check_rt_inverted_aabb_guard(
     blas_root_inv = _get_int(tv, "blas_root_inverted_aabb")
     blas_box_inv = _get_int(tv, "blas_box_inverted_aabb")
 
-    observed = {
-        "box_inverted_bounds_rejected": inv_rejected,
+    defect_observed = {
         "invalid_nodes": invalid_nodes,
         "translate_invalid_nodes": translate_invalid,
         "box_nan_bounds_rejected": nan_rejected,
@@ -2281,7 +2287,12 @@ def _check_rt_inverted_aabb_guard(
         "blas_root_inverted_aabb": blas_root_inv,
         "blas_box_inverted_aabb": blas_box_inv,
     }
-    nonzero = {k: v for k, v in observed.items() if v is not None and v > 0}
+    observed = {
+        "box_inverted_bounds_rejected": inv_rejected,
+        **defect_observed,
+    }
+    defect_nonzero = {k: v for k, v in defect_observed.items() if v is not None and v > 0}
+    defect_total = sum(defect_nonzero.values())
     missing = [k for k, v in observed.items() if v is None]
     has_inv_fp_risk = (
         (box_hits or 0) > 0
@@ -2299,17 +2310,25 @@ def _check_rt_inverted_aabb_guard(
     )
     details: dict[str, Any] = {
         "observed": observed,
+        "defects": defect_observed,
+        "defect_total": defect_total,
+        "box_inverted_bounds_rejected": inv_rejected,
         "missing_fields": missing,
         "box_hits": box_hits,
         "tri_tests": tri_tests,
         "inverted_aabb_false_positive_risk": has_inv_fp_risk,
     }
 
-    if nonzero or has_inv_fp_risk:
-        detail_str = ", ".join(f"{k}={v}" for k, v in sorted(nonzero.items()))
-        msg = f"inverted-AABB / invalid-node defect(s): {detail_str}"
+    if defect_nonzero or has_inv_fp_risk:
+        detail_str = ", ".join(f"{k}={v}" for k, v in sorted(defect_nonzero.items()))
+        if detail_str:
+            msg = f"inverted-AABB / invalid-node defect(s): {detail_str}"
+        else:
+            msg = "inverted-AABB false-positive risk detected"
         if has_inv_fp_risk:
             msg += " [inverted_aabb_false_positive_risk]"
+        if inv_rejected is not None and inv_rejected > 0:
+            msg += f" (box_inverted_bounds_rejected={inv_rejected} tracked separately)"
         return _check(
             "correctness.rt.bvh.inverted_aabb_guard",
             "RT BVH inverted-AABB and invalid-node guard",
@@ -2319,9 +2338,9 @@ def _check_rt_inverted_aabb_guard(
             baseline=baseline,
             evidence_sources=sources,
             metric=MetricDelta(
-                value=sum(nonzero.values()),
+                value=defect_total,
                 baseline=0,
-                delta=sum(nonzero.values()),
+                delta=defect_total,
                 unit="events",
                 threshold_fail=1,
             ),
@@ -2340,11 +2359,18 @@ def _check_rt_inverted_aabb_guard(
             details=details,
         )
 
+    if inv_rejected is not None and inv_rejected > 0:
+        pass_msg = (
+            f"zero inverted-AABB / invalid-node defects "
+            f"(box_inverted_bounds_rejected={inv_rejected} defensive rejection(s) tracked separately)"
+        )
+    else:
+        pass_msg = "zero inverted-AABB rejections and invalid BVH nodes"
     return _check(
         "correctness.rt.bvh.inverted_aabb_guard",
         "RT BVH inverted-AABB and invalid-node guard",
         Verdict.PASS.value,
-        "zero inverted-AABB rejections and invalid BVH nodes",
+        pass_msg,
         bundle=candidate,
         baseline=baseline,
         evidence_sources=sources,

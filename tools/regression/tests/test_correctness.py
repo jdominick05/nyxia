@@ -487,6 +487,9 @@ class TestCorrectnessChecks(unittest.TestCase):
             )
             reg_check = _by_id(evaluate(cand, baseline=base))["correctness.gpu.skipped_ops"]
             self.assertEqual(reg_check.verdict, Verdict.FAIL.value)
+            self.assertIn("inline_va_draws_skipped: 2 -> 3", reg_check.message)
+            self.assertIn("pso_deferred_create_errors: 0 -> 1", reg_check.message)
+            self.assertIn("frame_inspect.inline_va_draws: 2 -> 3", reg_check.message)
 
     def test_13_shadow_overshoot_writes_and_coherence_fail(self) -> None:
         with tempfile.TemporaryDirectory(prefix="nyxia-corr-shadow-") as tmp:
@@ -635,6 +638,70 @@ class TestCorrectnessChecks(unittest.TestCase):
             inv_b = _by_id(evaluate(b_high_rej))["correctness.rt.bvh.inverted_aabb_guard"]
             self.assertEqual(inv_b.verdict, Verdict.FAIL.value)
             self.assertTrue(inv_b.details["inverted_aabb_false_positive_risk"])
+            self.assertEqual(inv_b.details["defect_total"], 0)
+            self.assertEqual(inv_b.details["box_inverted_bounds_rejected"], 100000)
+
+            # Case C: rising defensive box_inverted_bounds_rejected alone with healthy tri_tests
+            # and zero actual defects must PASS and keep defect_total=0.
+            b_base_def = _make_loaded_bundle(
+                tmp,
+                "inv_def_base",
+                summary=_full_healthy_summary(
+                    bvh_telemetry={"box_inverted_bounds_rejected": 10}
+                ),
+            )
+            b_def_only = _make_loaded_bundle(
+                tmp,
+                "inv_def_only",
+                summary=_full_healthy_summary(
+                    bvh_telemetry={"box_inverted_bounds_rejected": 5000}
+                ),
+            )
+            inv_c = _by_id(evaluate(b_def_only, baseline=b_base_def))[
+                "correctness.rt.bvh.inverted_aabb_guard"
+            ]
+            self.assertEqual(inv_c.verdict, Verdict.PASS.value)
+            self.assertFalse(inv_c.details["inverted_aabb_false_positive_risk"])
+            self.assertEqual(inv_c.details["defect_total"], 0)
+            self.assertEqual(inv_c.details["box_inverted_bounds_rejected"], 5000)
+            self.assertEqual(inv_c.metric.value, 0)
+
+            # Case D: genuine tlas_box_inverted_aabb defect still FAILs without inflating
+            # defect_total by box_inverted_bounds_rejected.
+            b_real_defect = _make_loaded_bundle(
+                tmp,
+                "inv_real_defect",
+                summary=_full_healthy_summary(
+                    bvh_telemetry={
+                        "box_inverted_bounds_rejected": 50,
+                        "invalid_nodes": 1,
+                    },
+                    bvh_traversal_validate={"tlas_box_inverted_aabb": 2},
+                ),
+            )
+            inv_d = _by_id(evaluate(b_real_defect))["correctness.rt.bvh.inverted_aabb_guard"]
+            self.assertEqual(inv_d.verdict, Verdict.FAIL.value)
+            self.assertEqual(inv_d.details["defect_total"], 3)
+            self.assertEqual(inv_d.details["box_inverted_bounds_rejected"], 50)
+            self.assertEqual(inv_d.metric.value, 3)
+
+            # Case E: pre-f7dea24 risk (box_hits > 0, box_inverted_bounds_rejected == 0,
+            # invalid_nodes > 0) still FAILs with inverted_aabb_false_positive_risk.
+            b_pre_fix = _make_loaded_bundle(
+                tmp,
+                "inv_pre_fix",
+                summary=_full_healthy_summary(
+                    bvh_telemetry={
+                        "box_hits": 100,
+                        "box_inverted_bounds_rejected": 0,
+                        "invalid_nodes": 1,
+                    }
+                ),
+            )
+            inv_e = _by_id(evaluate(b_pre_fix))["correctness.rt.bvh.inverted_aabb_guard"]
+            self.assertEqual(inv_e.verdict, Verdict.FAIL.value)
+            self.assertTrue(inv_e.details["inverted_aabb_false_positive_risk"])
+            self.assertEqual(inv_e.details["defect_total"], 1)
 
     def test_18_missing_optional_rt_and_shadow_sections_return_unknown(self) -> None:
         with tempfile.TemporaryDirectory(prefix="nyxia-corr-optmiss-") as tmp:
