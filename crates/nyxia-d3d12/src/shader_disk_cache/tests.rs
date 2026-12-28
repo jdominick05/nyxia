@@ -1028,11 +1028,11 @@ fn v6_cross_build_retention_bvh_only_bump_and_compiler_epoch_invalidation() {
 }
 
 #[test]
-fn v6_pinned_gantry_epochs_invalidate_only_bvh_entries_from_epoch_3_to_4() {
+fn v6_pinned_gantry_epochs_invalidate_only_bvh_entries_from_epoch_3_to_5() {
     assert_eq!(gfx10_spv::SPIRV_COMPILER_EPOCH, 3);
-    assert_eq!(gfx10_spv::SPIRV_BVH_EPOCH, 4);
+    assert_eq!(gfx10_spv::SPIRV_BVH_EPOCH, 5);
 
-    let dir = unique_temp_dir("bvh-epoch-3-to-4");
+    let dir = unique_temp_dir("bvh-epoch-3-to-5");
     let path = dir.join("upgrade.spvcache");
     let entries = vec![
         (
