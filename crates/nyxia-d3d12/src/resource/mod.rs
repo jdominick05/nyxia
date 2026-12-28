@@ -959,17 +959,48 @@ impl ResourceInner {
                     .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                         count.checked_sub(1)
                     });
-            // Honor `pWrittenRange` on coherent zero-copy imported buffers (`#1066`):
-            // `None` invalidates `[0, desc.width)`, `End <= Begin` skips invalidation.
+            let sa_opt = self.shadow_arena.as_ref().and_then(Weak::upgrade);
             let size = usize::try_from(self.desc.width).unwrap_or(usize::MAX);
-            if let Some(span) = normalize_written_range(written_range, size) {
-                let start_u64 = span.start as u64;
-                let len_u64 = (span.end - span.start) as u64;
-                if let Some(host_off) = self.host_buffer_offset.checked_add(start_u64) {
-                    self.notify_shadow_cpu_write(buf_id, host_off, len_u64, Some(start_u64));
+            match written_range {
+                Some(r) => {
+                    // Honor explicit `pWrittenRange`: `End <= Begin` skips invalidation.
+                    if let Some(span) = normalize_written_range(Some(r), size) {
+                        let start_u64 = span.start as u64;
+                        let len_u64 = (span.end - span.start) as u64;
+                        if let Some(host_off) = self.host_buffer_offset.checked_add(start_u64) {
+                            self.notify_shadow_cpu_write(
+                                buf_id,
+                                host_off,
+                                len_u64,
+                                Some(start_u64),
+                            );
+                        }
+                    }
+                }
+                None => {
+                    // On `Unmap(None)` for coherent zero-copy imported slabs (`#1095`), avoid
+                    // invalidating every GPU-owned `S_shadow` range in a shared UMA slab when
+                    // 4 KiB page hashing is wired; `advance_reconcile_epoch()` below triggers
+                    // selective invalidation of only modified sub-pages. Fall back to full-range
+                    // invalidation only when guest-RAM hashing is unavailable.
+                    if let Some(sa) = sa_opt.as_deref()
+                        && !sa.can_hash_guest_memory()
+                        && let Some(span) = normalize_written_range(None, size)
+                    {
+                        let start_u64 = span.start as u64;
+                        let len_u64 = (span.end - span.start) as u64;
+                        if let Some(host_off) = self.host_buffer_offset.checked_add(start_u64) {
+                            self.notify_shadow_cpu_write(
+                                buf_id,
+                                host_off,
+                                len_u64,
+                                Some(start_u64),
+                            );
+                        }
+                    }
                 }
             }
-            if let Some(sa) = self.shadow_arena.as_ref().and_then(Weak::upgrade) {
+            if let Some(sa) = sa_opt {
                 sa.advance_reconcile_epoch();
             }
             return;
@@ -981,18 +1012,26 @@ impl ResourceInner {
                         count.checked_sub(1)
                     });
             sync.record_dirty_upload();
-            if let Some(span) = normalize_written_range(written_range, sync.size) {
+            let started = Instant::now();
+            let flush_res = self.flush_upload_detailed();
+            let flushed_dirty = matches!(&flush_res, Ok(outcome) if outcome.buffers > 0);
+            let explicit_span =
+                written_range.and_then(|r| normalize_written_range(Some(r), sync.size));
+            if let Some(ref span) = explicit_span {
                 let start_u64 = span.start as u64;
                 let len_u64 = (span.end - span.start) as u64;
                 if let Some(host_off) = self.host_buffer_offset.checked_add(start_u64) {
                     self.notify_shadow_cpu_write(buf_id, host_off, len_u64, Some(start_u64));
                 }
             }
-            if let Some(sa) = self.shadow_arena.as_ref().and_then(Weak::upgrade) {
+            // Skip invalidating `ShadowArena` on clean `Unmap(None)` (`skipped_clean`) so
+            // untouched GPU-owned `S_shadow` ranges stay resident (`#1095`).
+            if (explicit_span.is_some() || flushed_dirty)
+                && let Some(sa) = self.shadow_arena.as_ref().and_then(Weak::upgrade)
+            {
                 sa.advance_reconcile_epoch();
             }
-            let started = Instant::now();
-            if let Ok(outcome) = self.flush_upload_detailed()
+            if let Ok(outcome) = flush_res
                 && (outcome.buffers > 0 || outcome.skipped_clean > 0)
             {
                 let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);

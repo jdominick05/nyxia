@@ -812,6 +812,15 @@ impl DeviceState {
         self.shadow_arena.origin_stats_snapshot()
     }
 
+    /// Snapshot this device's `ShadowArena` range-ownership and pre-submit copy flush telemetry
+    /// counters (`#1066`, `#1095`).
+    #[must_use]
+    pub fn shadow_ownership_telemetry_snapshot(
+        &self,
+    ) -> crate::cmdlist::shadow_arena::ShadowOwnershipTelemetry {
+        self.shadow_arena.ownership_telemetry()
+    }
+
     /// Snapshot this device's inline Xbox texture cache residency counters (`#1083`).
     #[must_use]
     pub fn inline_texture_residency_snapshot(

@@ -906,6 +906,32 @@ impl ShadowSlabsByOriginSummary {
     }
 }
 
+/// Privacy-safe summary of `ShadowArena` range-ownership and pre-submit copy flush counters
+/// (`#1066`, `#1095`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ShadowOwnershipSummary {
+    pub(crate) promotions: u64,
+    pub(crate) gap_copies: u64,
+    pub(crate) cpu_invalidations: u64,
+    pub(crate) coherent_page_invalidations: u64,
+    pub(crate) pre_submit_flushes: u64,
+    pub(crate) pre_submit_copy_bytes: u64,
+}
+
+impl ShadowOwnershipSummary {
+    /// Convert a [`nyxia_d3d12::ShadowOwnershipTelemetry`] snapshot into its JSON summary form.
+    pub(crate) const fn from_snapshot(snap: nyxia_d3d12::ShadowOwnershipTelemetry) -> Self {
+        Self {
+            promotions: snap.promotions,
+            gap_copies: snap.gap_copies,
+            cpu_invalidations: snap.cpu_invalidations,
+            coherent_page_invalidations: snap.coherent_page_invalidations,
+            pre_submit_flushes: snap.pre_submit_flushes,
+            pre_submit_copy_bytes: snap.pre_submit_copy_bytes,
+        }
+    }
+}
+
 /// Format a concise `stderr` summary for ReBAR D3D12 counters (`#1078`).
 pub(crate) fn format_rebar_d3d12_stderr_line(s: RebarD3d12Summary) -> String {
     format!(

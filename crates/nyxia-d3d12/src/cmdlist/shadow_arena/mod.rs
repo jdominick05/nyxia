@@ -72,7 +72,6 @@ pub(crate) const PAGE_HASH_UNTRACKED: u64 = 0;
 
 pub(crate) use copy_plan::emit_shadow_aware_buffer_copy;
 pub use copy_plan::{ResolvedShadowBuffer, ShadowAwareBufferCopyPlan};
-pub use diag::ShadowOwnershipTelemetry;
 #[cfg(test)]
 pub(crate) use diag::{
     ShadowCopyPlanDiagEntry, ShadowRtDispatchDiagEntry, clear_shadow_diag_ring_for_test,
@@ -81,6 +80,7 @@ pub(crate) use diag::{
     ShadowDiagRingSnapshot, has_shadow_diag_ring_entries, record_shadow_rt_dispatch_diag,
     snapshot_shadow_diag_ring,
 };
+pub use diag::{ShadowOwnershipTelemetry, snapshot_global_shadow_ownership_telemetry};
 pub(crate) use owner::push_or_merge_mutating_subrange;
 pub use owner::{
     MutatingShadowSubrange, ShadowArenaEnsureOutcome, ShadowArenaEntry, ShadowArenaOwner,

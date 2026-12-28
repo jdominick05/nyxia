@@ -7153,8 +7153,16 @@ mod issue_1038_tests {
             (xvt.set_compute_root_unordered_access_view)(cl.as_void_ptr(), 0, slab_va + 512);
             (xvt.dispatch)(cl.as_void_ptr(), 1, 1, 1);
             assert_eq!((xvt.close)(cl.as_void_ptr()), crate::com::S_OK);
-            // Arm wait_fence failure after recording (and its immediate shadow initial-fill copy)
-            // so this test exercises the post-submit BVH-validation wait_fence path (#1038, #1046).
+            // Flush queued `#1095` pre-submit copy before arming `fail_wait_fence` so this test
+            // exercises the post-submit BVH-validation `wait_fence` path (#1038, #1046, #1095).
+            cl.state
+                .shadow_arena()
+                .expect("shadow arena")
+                .flush_pending_pre_submit_copies(&*host, |copy_cmd, _| {
+                    host.destroy_command_list(copy_cmd);
+                    Ok(())
+                })
+                .expect("flush pre-submit");
             *host_impl.fail_wait_fence.lock().unwrap() = Some(GpuError::DeviceLost);
             let ptrs: [*mut c_void; 1] = [cl.as_void_ptr()];
             queue_execute_command_lists(queue.as_void_ptr(), 1, ptrs.as_ptr());
@@ -7333,6 +7341,16 @@ mod issue_1038_tests {
             (xvt.set_compute_root_unordered_access_view)(cl.as_void_ptr(), 0, slab_va + 512);
             (xvt.dispatch)(cl.as_void_ptr(), 1, 1, 1);
             assert_eq!((xvt.close)(cl.as_void_ptr()), crate::com::S_OK);
+            // Flush queued `#1095` pre-submit copy first so we isolate the pre-submit `wait_idle`
+            // `DeviceLost` abort path without submitting the recorded command list (#1038, #1095).
+            cl.state
+                .shadow_arena()
+                .expect("shadow arena")
+                .flush_pending_pre_submit_copies(&*host, |copy_cmd, _| {
+                    host.destroy_command_list(copy_cmd);
+                    Ok(())
+                })
+                .expect("flush pre-submit");
             submits_before_exec = host_impl.submit_count.load(Ordering::Acquire);
             assert_eq!(
                 submits_before_exec, 0,

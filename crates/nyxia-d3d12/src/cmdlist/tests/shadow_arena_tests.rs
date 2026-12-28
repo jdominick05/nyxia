@@ -316,11 +316,26 @@ fn shadow_arena_two_phase_admission_one_way_fill_and_subrange_cap() {
     assert_ne!(chunk.shadow_bda, slab_bda);
     assert_eq!(entry.total_bytes, slab_size);
 
-    // One-way lazy in-band gap fills (`slab -> shadow` ONLY, never `shadow -> slab`!):
-    // UAV param 1 promoted `[1024..slab_size)` and SRV param 0 (`Mixed`) promoted gap `[256..1024)`.
+    // Under `#1095`, recording queues the two gap-copy spans (`[256..1024)` + `[1024..slab_size)`)
+    // instead of emitting in-band copies into the unsubmitted command list. Flushing before submit
+    // emits the exact two one-way `slab -> shadow` copies (`shadow -> slab` is never emitted!).
+    assert!(
+        test_host.captured_buffer_copies.lock().unwrap().is_empty(),
+        "recording must NOT emit in-band copy_buffer into unsubmitted cmdlist (#1095)"
+    );
+    assert!(shadow_arena.has_pending_pre_submit_copies());
+    shadow_arena
+        .flush_pending_pre_submit_copies(&*host, |copy_cmd, _| {
+            host.destroy_command_list(copy_cmd);
+            Ok(())
+        })
+        .expect("flush pre-submit copies");
+    assert!(!shadow_arena.has_pending_pre_submit_copies());
     {
         let copies = test_host.captured_buffer_copies.lock().unwrap();
-        assert_eq!(copies.len(), 2);
+        // `flush_pending_pre_submit_copies` coalesces adjacent `[256..1024)` + `[1024..slab_size)`
+        // into one single copy `[256..slab_size)` (`#1095`).
+        assert_eq!(copies.len(), 1);
         assert!(
             copies
                 .iter()
@@ -343,7 +358,7 @@ fn shadow_arena_two_phase_admission_one_way_fill_and_subrange_cap() {
     unsafe {
         cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None);
     }
-    assert_eq!(test_host.captured_buffer_copies.lock().unwrap().len(), 2);
+    assert_eq!(test_host.captured_buffer_copies.lock().unwrap().len(), 1);
 
     // Guest slab source bytes remain completely untouched.
     {
@@ -1315,9 +1330,19 @@ fn shadow_arena_cross_submission_coherence_preserves_gpu_writes() {
     let shadow_buf = entry.chunks[0].buffer_id;
     let shadow_bda = entry.chunks[0].shadow_bda;
     sim_mem.insert(shadow_buf, vec![0u8; slab_size as usize]);
+    // Under `#1095`, recording queues the promotion gap copies for pre-submit flush.
+    assert!(test_host.captured_buffer_copies.lock().unwrap().is_empty());
+    shadow_arena
+        .flush_pending_pre_submit_copies(&*host, |copy_cmd, _| {
+            host.destroy_command_list(copy_cmd);
+            Ok(())
+        })
+        .expect("flush submission 1 pre-submit copies");
     {
         let copies = test_host.captured_buffer_copies.lock().unwrap();
-        assert_eq!(copies.len(), 2);
+        // `flush_pending_pre_submit_copies` coalesces adjacent `[512..1024)` + `[1024..slab_size)`
+        // into one single copy `[512..slab_size)` (`#1095`).
+        assert_eq!(copies.len(), 1);
         for c in copies.iter() {
             let src_bytes = sim_mem.get(&c.src.buffer).unwrap()
                 [c.src.offset as usize..(c.src.offset + c.src.size) as usize]
@@ -1386,8 +1411,8 @@ fn shadow_arena_cross_submission_coherence_preserves_gpu_writes() {
         cmd_dispatch_inner(cl2.as_void_ptr(), 1, 1, 1, None);
     }
 
-    // In-band gap fills ran ONLY on Submission 1 (ZERO extra copies on Submission 2, no overwrite!).
-    assert_eq!(test_host.captured_buffer_copies.lock().unwrap().len(), 2);
+    // Pre-submit gap fill ran ONLY on Submission 1 (ZERO extra copies on Submission 2, no overwrite!).
+    assert_eq!(test_host.captured_buffer_copies.lock().unwrap().len(), 1);
     let delta = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before);
     assert_eq!(delta.diag_shadow_slabs_created, 1);
     assert_eq!(delta.diag_shadow_refreshes, 0);
@@ -3526,15 +3551,16 @@ fn shadow_arena_bounded_wait_timeout_and_submit_error_fail_closed() {
     assert!(owner.get(slab_buf).is_none());
     assert!(!owner.has_any());
 
-    // Case B: lazy allocation succeeds cleanly with zero fence waits, and an in-band
-    // `promote_range_to_shadow` `copy_buffer` failure fails closed without marking `Owner::Shadow`!
+    // Case B: lazy allocation succeeds cleanly with zero fence waits, and an immediate in-band
+    // `promote_range_to_shadow_immediate` `copy_buffer` failure fails closed without marking
+    // `Owner::Shadow` (`#1095`).
     let entry = owner.ensure_shadow(slab_buf).expect("lazy shadow").entry;
     assert!(entry.shadow_ranges_snapshot().is_empty());
     let cmd = host.create_command_list(CommandListKind::Compute).unwrap();
     host.begin_command_list(cmd).unwrap();
     *hook_host.copy_buffer_error.lock().unwrap() = Some(GpuError::DeviceLost);
     let err_copy = owner
-        .promote_range_to_shadow(
+        .promote_range_to_shadow_immediate(
             &*host,
             cmd,
             CommandListKind::Compute,
@@ -3868,7 +3894,10 @@ fn shadow_arena_dup_in_batch_preserves_gpu_writes_without_double_initial_fill() 
         .expect("shadow live")
         .chunks[0]
         .shadow_bda;
-    assert_eq!(hook_host.copied_buffers.lock().unwrap().len(), 1);
+    // Under `#1095`, recording queues the single promotion copy for pre-submit flush instead of
+    // emitting it inside the unsubmitted recording command list.
+    assert_eq!(hook_host.copied_buffers.lock().unwrap().len(), 0);
+    assert!(dev.state.shadow_arena.has_pending_pre_submit_copies());
 
     // Create a real command queue and execute `[CL, CL]` in a single batch (`dup_in_batch`).
     let queue = crate::queue::new_command_queue_for_origin(
@@ -3891,13 +3920,14 @@ fn shadow_arena_dup_in_batch_preserves_gpu_writes_without_double_initial_fill() 
         ((*queue.vtbl).execute_command_lists)(queue.as_void_ptr(), 2, batch.as_ptr());
     }
 
-    // ZERO initial-fill copies during ExecuteCommandLists([CL, CL])! Index 1's replay targets the
+    // Exactly ONE pre-submit copy executes before `[CL, CL]`! Index 1's replay targets the
     // exact same shadow BDA without overwriting index 0's GPU writes.
     assert_eq!(
         hook_host.copied_buffers.lock().unwrap().len(),
-        0,
-        "ExecuteCommandLists([CL, CL]) must emit zero initial-fill copies"
+        1,
+        "ExecuteCommandLists([CL, CL]) must flush the single queued pre-submit copy once (#1095)"
     );
+    assert!(!dev.state.shadow_arena.has_pending_pre_submit_copies());
     assert_eq!(
         hook_host.dispatches.lock().unwrap().len(),
         1,
@@ -9439,10 +9469,11 @@ fn shadow_arena_cap_merge_copies_gaps_under_read_modify_write_and_full_overwrite
     //     `[12000..12100)` skips pre-copy, BUT the absorbed guest gap `[4000..4200)` MUST be
     //     copied `guest -> shadow` split cleanly at chunk boundary 4096:
     //     `[4000..4096)` -> chunk 0 @ 4000 (96 B) and `[4096..4200)` -> chunk 1 @ 0 (104 B)!
+    //     Use `promote_range_to_shadow_immediate` to assert exact in-band copy emission (`#1095`).
     test_host.captured_buffer_copies.lock().unwrap().clear();
     assert!(
         shadow_arena
-            .promote_range_to_shadow(
+            .promote_range_to_shadow_immediate(
                 &*host,
                 cmd,
                 CommandListKind::Compute,
@@ -9484,7 +9515,7 @@ fn shadow_arena_cap_merge_copies_gaps_under_read_modify_write_and_full_overwrite
     test_host.captured_buffer_copies.lock().unwrap().clear();
     assert!(
         shadow_arena
-            .promote_range_to_shadow(
+            .promote_range_to_shadow_immediate(
                 &*host,
                 cmd,
                 CommandListKind::Compute,
@@ -9547,7 +9578,7 @@ fn shadow_arena_cap_merge_copies_gaps_under_read_modify_write_and_full_overwrite
     test_host.captured_buffer_copies.lock().unwrap().clear();
     assert!(
         shadow_arena
-            .promote_range_to_shadow(
+            .promote_range_to_shadow_immediate(
                 &*host,
                 cmd,
                 CommandListKind::Compute,
@@ -9615,7 +9646,7 @@ fn shadow_arena_cap_merge_copies_gaps_under_read_modify_write_and_full_overwrite
         big_host.captured_buffer_copies.lock().unwrap().clear();
         assert!(
             big_sa
-                .promote_range_to_shadow(
+                .promote_range_to_shadow_immediate(
                     &*bhost,
                     big_cmd,
                     CommandListKind::Compute,
@@ -10117,7 +10148,7 @@ fn shadow_arena_boundary_expand_reconciles_prior_coherent_cpu_write_before_rebas
     test_host.captured_buffer_copies.lock().unwrap().clear();
     assert!(
         shadow_arena
-            .promote_range_to_shadow(
+            .promote_range_to_shadow_immediate(
                 &*host,
                 cmd,
                 CommandListKind::Compute,
@@ -10388,7 +10419,7 @@ fn shadow_arena_cap_merge_reconciles_prior_coherent_cpu_write_before_rebaselinin
     guest_ram2[4150] = 0x9D;
     test_host.captured_buffer_copies.lock().unwrap().clear();
     assert!(
-        sa2.promote_range_to_shadow(
+        sa2.promote_range_to_shadow_immediate(
             &*host,
             cmd,
             CommandListKind::Compute,
@@ -10885,7 +10916,7 @@ fn shadow_arena_1072_pre_copy_and_post_copy_barriers_in_band_gap_copy() {
     spy.take_events();
 
     assert!(
-        sa.promote_range_to_shadow(
+        sa.promote_range_to_shadow_immediate(
             &*host,
             cmd,
             CommandListKind::Compute,
@@ -12521,21 +12552,15 @@ fn shadow_arena_1091_mixed_indirect_arg_breaks_pass_promotes_and_reuses() {
                         && b.after == ResourceState::UnorderedAccess
             )
         })
-        .expect("Mixed promote must restore IndirectArgument->UA before gap copy");
-    let copy_pos = mixed_evs
-        .iter()
-        .position(|e| {
-            matches!(
-                e,
-                ShadowOrderEvent::Copy(c)
-                    if c.src.buffer == slab_buf
-                        && c.src.offset == 4096
-                        && c.src.size == 8
-                        && c.dst_buffer == shadow_buf
-                        && c.dst_offset == 4096
-            )
-        })
-        .expect("Mixed indirect arg must emit guest->shadow gap copy for [4096..4104)");
+        .expect("Mixed promote must restore IndirectArgument->UA");
+    // Under `#1095`, recording queues `[4096..4104)` for pre-submit flush rather than emitting an
+    // in-band copy inside the unsubmitted command list.
+    assert!(
+        !mixed_evs
+            .iter()
+            .any(|e| matches!(e, ShadowOrderEvent::Copy(_))),
+        "Mixed indirect arg must NOT emit in-band copy into unsubmitted recording cmd (#1095): {mixed_evs:?}"
+    );
     let reenter_pos = mixed_evs
         .iter()
         .rposition(|e| {
@@ -12547,10 +12572,31 @@ fn shadow_arena_1091_mixed_indirect_arg_breaks_pass_promotes_and_reuses() {
                         && b.after == ResourceState::IndirectArgument
             )
         })
-        .expect("Mixed promote must re-transition UA->IndirectArgument after gap copy");
+        .expect("Mixed promote must re-transition UA->IndirectArgument");
     assert!(
-        restore_pos < copy_pos && copy_pos < reenter_pos,
-        "expected restore < copy < reenter ordering: {mixed_evs:?}"
+        restore_pos < reenter_pos,
+        "expected restore < reenter ordering: {mixed_evs:?}"
+    );
+    assert!(sa.has_pending_pre_submit_copies());
+    sa.flush_pending_pre_submit_copies(&*host, |copy_cmd, _| {
+        host.destroy_command_list(copy_cmd);
+        Ok(())
+    })
+    .expect("flush mixed indirect gap copy");
+    let flush_evs = spy.take_events();
+    assert!(
+        flush_evs.iter().any(|e| {
+            matches!(
+                e,
+                ShadowOrderEvent::Copy(c)
+                    if c.src.buffer == slab_buf
+                        && c.src.offset == 4096
+                        && c.src.size == 8
+                        && c.dst_buffer == shadow_buf
+                        && c.dst_offset == 4096
+            )
+        }),
+        "pre-submit flush must emit guest->shadow gap copy for [4096..4104): {flush_evs:?}"
     );
     assert!(mixed_evs.iter().any(|e| {
         matches!(e, ShadowOrderEvent::DrawIndirect(args) if args.address == shadow_bda + 4088)
@@ -12620,5 +12666,668 @@ fn shadow_arena_1091_mixed_indirect_arg_breaks_pass_promotes_and_reuses() {
             )
         }),
         "Close must not emit a duplicate restore barrier after dispatch already restored: {close_evs:?}"
+    );
+}
+
+#[test]
+fn shadow_arena_1095_presubmit_flush_ordering_single_and_multi_cl_batches() {
+    use crate::cmdlist::cmd_close;
+    use crate::cmdlist::new_command_list_with_reaper_and_timeline;
+    use crate::heap::BufferViewMeta;
+    use crate::queue::new_command_queue;
+    use crate::resource::{UploadTracker, new_resource};
+    use crate::types::{
+        D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_HEAP_FLAG_NONE,
+        D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_UPLOAD,
+    };
+    use gantry_host_api::descriptor::BufferView;
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let spy = Arc::new(ShadowOrderSpyHost::new());
+    spy.reported_fence_value.store(0, Ordering::Release);
+    let host: Arc<dyn HostGpu> = spy.clone();
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let timeline = Arc::new(DeviceTimeline::new());
+    let reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+    let handle_reaper = Arc::new(DeferredHostHandleReaper::new_detached());
+    let shadow_arena = Arc::new(
+        ShadowArenaOwner::new(
+            Arc::clone(&host),
+            Arc::clone(&buffer_addrs),
+            Arc::clone(&reaper),
+        )
+        .with_device_timeline(Arc::clone(&timeline)),
+    );
+    let va_table = Arc::new(GpuVaTableOwner::new(
+        Arc::clone(&host),
+        Arc::clone(&buffer_addrs),
+        Arc::clone(&reaper),
+    ));
+    let rt_control = Arc::new(RtControlState::with_config(RtControlConfig::default()));
+    va_table.attach_shadow_arena(Arc::clone(&shadow_arena), Arc::clone(&rt_control));
+    let descriptors = Arc::new(DescriptorRegistry::new());
+    let tracker = Arc::new(UploadTracker::with_device_reapers(
+        &host,
+        None,
+        Arc::clone(&timeline),
+        Arc::clone(&reaper),
+    ));
+    tracker.attach_shadow_arena(&shadow_arena);
+
+    let slab_size = 64 * 1024u64;
+    let slab_buf = make_slab_buf(&*host, slab_size);
+    let slab_bda = host.buffer_address(slab_buf).unwrap();
+    let slab_va = 0x7_A000_0000u64;
+    buffer_addrs.insert_uma_slab(slab_va, slab_size, slab_buf);
+    let entry = shadow_arena.ensure_shadow(slab_buf).expect("shadow").entry;
+    let shadow_buf = entry.chunks[0].buffer_id;
+    let shadow_bda = entry.chunks[0].shadow_bda;
+
+    // Create a shader-visible CBV_SRV_UAV heap holding a view of `[0..4096)` initially at guest BDA.
+    let (host_heap, heap_entry) = make_test_sv_heap(&host, &handle_reaper, 4);
+    heap_entry.slots.write().unwrap()[0] =
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(slab_bda, 4096)));
+    heap_entry.set_buffer_view_meta(
+        0,
+        Some(BufferViewMeta {
+            slab_id: Some(slab_buf),
+            slab_offset: 0,
+            size: 4096,
+            stride: 0,
+            format: None,
+            is_uav: true,
+            is_rtas: false,
+            guest_va: slab_va,
+            guest_host_bda: slab_bda,
+            currently_shadow: false,
+        }),
+    );
+
+    // Record CL[0] (earlier in batch, references heap) and CL[1] (later in batch, promotes [0..4096)).
+    let cl0 = new_command_list_with_reaper_and_timeline(
+        Arc::clone(&host),
+        Arc::clone(&descriptors),
+        Arc::clone(&buffer_addrs),
+        Arc::clone(&handle_reaper),
+        Some(Arc::clone(&timeline)),
+        Some(Arc::clone(&va_table)),
+        Arc::clone(&rt_control),
+        None,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("cl0");
+    let cl1 = new_command_list_with_reaper_and_timeline(
+        Arc::clone(&host),
+        Arc::clone(&descriptors),
+        Arc::clone(&buffer_addrs),
+        Arc::clone(&handle_reaper),
+        Some(Arc::clone(&timeline)),
+        Some(Arc::clone(&va_table)),
+        Arc::clone(&rt_control),
+        None,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("cl1");
+    cl0.state.ensure_empty_graphics_segment_for_test();
+    cl1.state.ensure_empty_graphics_segment_for_test();
+    cl0.state
+        .recording
+        .lock()
+        .unwrap()
+        .retained_cbv_srv_uav_heaps
+        .push(Arc::clone(&heap_entry));
+    let cl0_id = host.create_command_list(CommandListKind::Graphics).unwrap();
+    let cl1_id = host.create_command_list(CommandListKind::Graphics).unwrap();
+    host.begin_command_list(cl0_id).unwrap();
+    host.begin_command_list(cl1_id).unwrap();
+
+    // `promote_range_to_shadow` on CL[1] must NOT emit copy_buffer into CL[1], and MUST queue a
+    // pending pre-submit copy while marking `[0..4096)` as `AllShadow`.
+    spy.take_events();
+    assert!(
+        shadow_arena
+            .promote_range_to_shadow(
+                &*host,
+                cl1_id,
+                CommandListKind::Graphics,
+                slab_buf,
+                0,
+                4096,
+                PromoteMode::ReadModifyWrite,
+            )
+            .expect("promote CL[1]")
+    );
+    assert!(
+        spy.take_events().is_empty(),
+        "promote_range_to_shadow must NOT emit copy_buffer into unsubmitted recording cmd"
+    );
+    assert!(shadow_arena.has_pending_pre_submit_copies());
+    assert_eq!(
+        entry.classify_range(0, 4096),
+        RangeClassification::AllShadow
+    );
+
+    // CL[0] observing `AllShadow` skips queueing a duplicate copy.
+    assert!(
+        !shadow_arena
+            .promote_range_to_shadow(
+                &*host,
+                cl0_id,
+                CommandListKind::Graphics,
+                slab_buf,
+                0,
+                4096,
+                PromoteMode::ReadModifyWrite,
+            )
+            .expect("promote CL[0]")
+    );
+    assert_eq!(shadow_arena.pending_pre_submit_copy_count(), 1);
+
+    assert_eq!(unsafe { cmd_close(cl0.as_void_ptr()) }, S_OK);
+    assert_eq!(unsafe { cmd_close(cl1.as_void_ptr()) }, S_OK);
+    let _ = host.end_command_list(cl0_id);
+    let _ = host.end_command_list(cl1_id);
+    host.destroy_command_list(cl0_id);
+    host.destroy_command_list(cl1_id);
+
+    let queue = new_command_queue(
+        Arc::clone(&host),
+        Arc::clone(&tracker),
+        D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            priority: 0,
+            flags: 0,
+            node_mask: 0,
+        },
+    );
+    let batch = [cl0.as_void_ptr(), cl1.as_void_ptr()];
+    unsafe {
+        ((*queue.vtbl).execute_command_lists)(queue.as_void_ptr(), 2, batch.as_ptr());
+    }
+
+    assert!(!shadow_arena.has_pending_pre_submit_copies());
+    let tel = shadow_arena.ownership_telemetry();
+    assert_eq!(tel.pre_submit_flushes, 1);
+    assert_eq!(tel.pre_submit_copy_bytes, 4096);
+
+    let evs = spy.take_events();
+    let copy_pos = evs
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                ShadowOrderEvent::Copy(c)
+                    if c.src.buffer == slab_buf
+                        && c.src.offset == 0
+                        && c.src.size == 4096
+                        && c.dst_buffer == shadow_buf
+                        && c.dst_offset == 0
+            )
+        })
+        .expect("pre-submit copy must be emitted");
+    let pre_submit_pos = evs
+        .iter()
+        .position(|e| matches!(e, ShadowOrderEvent::Submit(1)))
+        .expect("pre-submit copy command list must be submitted");
+    let wait_pos = evs
+        .iter()
+        .position(|e| matches!(e, ShadowOrderEvent::WaitFence(1)))
+        .expect("pre-submit copy command list must be waited");
+    let desc_patch_pos = evs
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                ShadowOrderEvent::WriteDescriptorBda(h, 0, bda)
+                    if *h == host_heap && *bda == shadow_bda
+            )
+        })
+        .expect("descriptor heap must be patched to S_shadow");
+    let batch_submit_pos = evs
+        .iter()
+        .position(|e| matches!(e, ShadowOrderEvent::Submit(2)))
+        .expect("batch [CL0, CL1] must be submitted");
+
+    assert!(
+        copy_pos < pre_submit_pos
+            && pre_submit_pos < wait_pos
+            && wait_pos < desc_patch_pos
+            && desc_patch_pos < batch_submit_pos,
+        "required order: copy -> pre_submit -> wait -> desc_patch -> batch_submit; got {evs:?}"
+    );
+
+    // Also verify single-CL submission WITHOUT any descriptor heaps still flushes pending copies
+    // strictly before `host.submit(ids)`.
+    let cl_no_heap = new_command_list_with_reaper_and_timeline(
+        Arc::clone(&host),
+        Arc::clone(&descriptors),
+        Arc::clone(&buffer_addrs),
+        Arc::clone(&handle_reaper),
+        Some(Arc::clone(&timeline)),
+        Some(Arc::clone(&va_table)),
+        Arc::clone(&rt_control),
+        None,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("cl_no_heap");
+    cl_no_heap.state.ensure_empty_graphics_segment_for_test();
+    let cl_nh_id = host.create_command_list(CommandListKind::Graphics).unwrap();
+    host.begin_command_list(cl_nh_id).unwrap();
+    assert!(
+        shadow_arena
+            .promote_range_to_shadow(
+                &*host,
+                cl_nh_id,
+                CommandListKind::Graphics,
+                slab_buf,
+                8192,
+                4096,
+                PromoteMode::ReadModifyWrite,
+            )
+            .expect("promote no-heap")
+    );
+    let _ = host.end_command_list(cl_nh_id);
+    host.destroy_command_list(cl_nh_id);
+    assert_eq!(unsafe { cmd_close(cl_no_heap.as_void_ptr()) }, S_OK);
+    spy.take_events();
+    let single = [cl_no_heap.as_void_ptr()];
+    unsafe {
+        ((*queue.vtbl).execute_command_lists)(queue.as_void_ptr(), 1, single.as_ptr());
+    }
+    let evs2 = spy.take_events();
+    let copy2 = evs2
+        .iter()
+        .position(|e| {
+            matches!(e, ShadowOrderEvent::Copy(c) if c.src.offset == 8192 && c.src.size == 4096)
+        })
+        .expect("no-heap pre-submit copy");
+    let sub2_pre = evs2
+        .iter()
+        .position(|e| matches!(e, ShadowOrderEvent::Submit(1)))
+        .expect("no-heap pre-submit");
+    assert!(copy2 < sub2_pre);
+    assert_eq!(shadow_arena.ownership_telemetry().pre_submit_flushes, 2);
+    assert_eq!(
+        shadow_arena.ownership_telemetry().pre_submit_copy_bytes,
+        8192
+    );
+
+    drop(new_resource(
+        Arc::clone(&host),
+        ResourceHandle::Buffer(slab_buf),
+        D3D12_RESOURCE_DESC::buffer(slab_size, 0),
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_UPLOAD),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Upload,
+        slab_va,
+        &tracker,
+    ));
+}
+
+#[test]
+fn shadow_arena_1095_concurrent_queue_serialization_retired_slab_and_fail_closed() {
+    use std::sync::Barrier as StdBarrier;
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let hook_host = Arc::new(ShadowHookHost::new());
+    let host: Arc<dyn HostGpu> = hook_host.clone();
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let timeline = Arc::new(DeviceTimeline::new());
+    let reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+    let sa = Arc::new(
+        ShadowArenaOwner::new(
+            Arc::clone(&host),
+            Arc::clone(&buffer_addrs),
+            Arc::clone(&reaper),
+        )
+        .with_device_timeline(Arc::clone(&timeline)),
+    );
+
+    let slab_size = 16 * 1024u64;
+    let slab_buf = make_slab_buf(&*host, slab_size);
+    buffer_addrs.insert_uma_slab(0x7_B000_0000, slab_size, slab_buf);
+    let _entry = sa.ensure_shadow(slab_buf).expect("shadow").entry;
+    let rec_cmd = host.create_command_list(CommandListKind::Compute).unwrap();
+    host.begin_command_list(rec_cmd).unwrap();
+
+    // 1. Concurrent queue serialization: Queue 2 must block until Queue 1's in-flight pre-submit
+    //    flush finishes even though `pending_pre_submit_copies` was already drained.
+    assert!(
+        sa.promote_range_to_shadow(
+            &*host,
+            rec_cmd,
+            CommandListKind::Compute,
+            slab_buf,
+            0,
+            4096,
+            PromoteMode::ReadModifyWrite,
+        )
+        .expect("promote")
+    );
+    let q1_entered = Arc::new(StdBarrier::new(2));
+    let q1_release = Arc::new(StdBarrier::new(2));
+    let q1_done = Arc::new(AtomicBool::new(false));
+    let q2_finished_after_q1 = Arc::new(AtomicBool::new(false));
+
+    let sa1 = Arc::clone(&sa);
+    let host1 = Arc::clone(&host);
+    let entered1 = Arc::clone(&q1_entered);
+    let release1 = Arc::clone(&q1_release);
+    let done1 = Arc::clone(&q1_done);
+    let t1 = std::thread::spawn(move || {
+        sa1.flush_pending_pre_submit_copies(&*host1, |cmd, _timeout| {
+            entered1.wait();
+            release1.wait();
+            done1.store(true, Ordering::Release);
+            host1.destroy_command_list(cmd);
+            Ok(())
+        })
+        .expect("q1 flush");
+    });
+
+    q1_entered.wait();
+    // Queue 1 drained the Vec, yet `has_pending_pre_submit_copies()` MUST remain `true`!
+    assert!(sa.has_pending_pre_submit_copies());
+
+    let sa2 = Arc::clone(&sa);
+    let host2 = Arc::clone(&host);
+    let done2 = Arc::clone(&q1_done);
+    let order_ok = Arc::clone(&q2_finished_after_q1);
+    let t2 = std::thread::spawn(move || {
+        let res = sa2
+            .flush_pending_pre_submit_copies(&*host2, |cmd, _timeout| {
+                host2.destroy_command_list(cmd);
+                Ok(())
+            })
+            .expect("q2 flush");
+        assert_eq!(res, 0);
+        order_ok.store(done2.load(Ordering::Acquire), Ordering::Release);
+    });
+
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    assert!(!q1_done.load(Ordering::Acquire));
+    q1_release.wait();
+    t1.join().unwrap();
+    t2.join().unwrap();
+    assert!(
+        q2_finished_after_q1.load(Ordering::Acquire),
+        "Queue 2 must wait until Queue 1 completes its in-flight pre-submit copy flush"
+    );
+    assert!(!sa.has_pending_pre_submit_copies());
+
+    // 2. Retired/evicted slab safety: draining a span whose `entry_id` was evicted skips cleanly.
+    assert!(
+        sa.promote_range_to_shadow(
+            &*host,
+            rec_cmd,
+            CommandListKind::Compute,
+            slab_buf,
+            4096,
+            4096,
+            PromoteMode::ReadModifyWrite,
+        )
+        .expect("promote evicted")
+    );
+    assert!(sa.has_pending_pre_submit_copies());
+    assert!(sa.evict_shadow(slab_buf));
+    let flushes_before = sa.ownership_telemetry().pre_submit_flushes;
+    let flushed_bytes = sa
+        .flush_pending_pre_submit_copies(&*host, |cmd, _| {
+            host.destroy_command_list(cmd);
+            panic!("retired slab copy must not submit");
+        })
+        .expect("retired skip");
+    assert_eq!(flushed_bytes, 0);
+    assert!(!sa.has_pending_pre_submit_copies());
+    assert_eq!(sa.ownership_telemetry().pre_submit_flushes, flushes_before);
+
+    // 3. Fail-closed on non-DeviceLost error re-queues live spans accurately.
+    let _entry2 = sa.ensure_shadow(slab_buf).expect("re-ensure").entry;
+    assert!(
+        sa.promote_range_to_shadow(
+            &*host,
+            rec_cmd,
+            CommandListKind::Compute,
+            slab_buf,
+            0,
+            4096,
+            PromoteMode::ReadModifyWrite,
+        )
+        .expect("promote retry")
+    );
+    let err = sa
+        .flush_pending_pre_submit_copies(&*host, |cmd, _| {
+            host.destroy_command_list(cmd);
+            Err(GpuError::Timeout)
+        })
+        .unwrap_err();
+    assert_eq!(err, GpuError::Timeout);
+    assert_eq!(sa.pending_pre_submit_copy_count(), 1);
+    let retry_bytes = sa
+        .flush_pending_pre_submit_copies(&*host, |cmd, _| {
+            host.destroy_command_list(cmd);
+            Ok(())
+        })
+        .expect("retry succeeds");
+    assert_eq!(retry_bytes, 4096);
+    assert_eq!(sa.pending_pre_submit_copy_count(), 0);
+
+    // 4. Fail-closed on DeviceLost drops pending count cleanly and returns DeviceLost.
+    assert!(
+        sa.promote_range_to_shadow(
+            &*host,
+            rec_cmd,
+            CommandListKind::Compute,
+            slab_buf,
+            8192,
+            4096,
+            PromoteMode::ReadModifyWrite,
+        )
+        .expect("promote device lost")
+    );
+    let err_dl = sa
+        .flush_pending_pre_submit_copies(&*host, |cmd, _| {
+            host.destroy_command_list(cmd);
+            Err(GpuError::DeviceLost)
+        })
+        .unwrap_err();
+    assert_eq!(err_dl, GpuError::DeviceLost);
+    assert_eq!(sa.pending_pre_submit_copy_count(), 0);
+
+    host.end_command_list(rec_cmd).unwrap();
+    host.destroy_command_list(rec_cmd);
+}
+
+#[test]
+fn shadow_arena_1095_unmap_none_preserves_untouched_shadow_ranges() {
+    use crate::exports::{GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation};
+    use crate::resource::{
+        ActiveHostImportRegistry, GuestVaSync, UploadTracker,
+        new_resource_with_external_host_import_and_drop_hook, new_resource_with_guest_va_sync,
+    };
+    use crate::types::{
+        D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_UPLOAD, D3D12_RANGE,
+    };
+
+    struct OkPin;
+    impl GuestMemoryPin for OkPin {}
+    struct TestPinner;
+    impl GuestMemoryPinner for TestPinner {
+        fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            Some(Box::new(OkPin))
+        }
+    }
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let (test_host, buffer_addrs, _reaper, _shadow_arena, _va, _rt_control, _cl) =
+        setup_shadow_harness(1024 * 1024);
+    let host: Arc<dyn HostGpu> = test_host.clone();
+
+    let slab_size = 16 * 1024u64;
+    let mut guest_mem = vec![0x33u8; slab_size as usize];
+    let guest_base = guest_mem.as_mut_ptr() as u64;
+    let va_query: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr| {
+        let addr_u64 = addr as u64;
+        if (guest_base..guest_base + slab_size).contains(&addr_u64) {
+            Some(GuestVirtualAllocation {
+                allocation_base: guest_base as usize,
+                allocation_size: slab_size as usize,
+                region_base: guest_base as usize,
+                region_size: slab_size as usize,
+                committed: true,
+                protection: 0x04,
+                is_physical: false,
+            })
+        } else {
+            None
+        }
+    });
+    let shadow_arena_hashed = Arc::new(
+        ShadowArenaOwner::new(
+            Arc::clone(&host),
+            Arc::clone(&buffer_addrs),
+            Arc::new(DeferredBufferReaper::new_detached()),
+        )
+        .with_guest_memory_hooks(Some(Arc::clone(&va_query)), Some(Arc::new(TestPinner))),
+    );
+    let tracker = Arc::new(UploadTracker::default());
+    tracker.attach_shadow_arena(&shadow_arena_hashed);
+
+    let slab_buf = make_slab_buf(&*host, slab_size);
+    buffer_addrs.insert_uma_slab(guest_base, slab_size, slab_buf);
+    let entry = shadow_arena_hashed
+        .ensure_shadow(slab_buf)
+        .expect("shadow")
+        .entry;
+
+    let active_imports = Arc::new(ActiveHostImportRegistry::default());
+    let import_range = active_imports
+        .try_reserve(guest_base as usize, slab_size as usize)
+        .expect("reserve import range");
+    let imported_res = new_resource_with_external_host_import_and_drop_hook(
+        Arc::clone(&host),
+        ResourceHandle::Buffer(slab_buf),
+        D3D12_RESOURCE_DESC::buffer(slab_size, 0),
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_UPLOAD),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Upload,
+        guest_base,
+        &tracker,
+        guest_base as usize,
+        Box::new(OkPin),
+        import_range,
+        None,
+    );
+
+    // 1. Imported buffer with hashable guest memory: `Unmap(None)` MUST NOT nuke untouched
+    //    `S_shadow` ranges, while selective page hashing detects only modified 4 KiB page 1.
+    shadow_arena_hashed.record_gpu_written_range(slab_buf, 0, slab_size);
+    assert_eq!(entry.shadow_ranges_snapshot(), vec![(0, slab_size)]);
+    let mut ptr: *mut c_void = std::ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            ((*imported_res.vtbl).map)(imported_res.as_void_ptr(), 0, std::ptr::null(), &mut ptr),
+            crate::com::S_OK
+        );
+        ((*imported_res.vtbl).unmap)(imported_res.as_void_ptr(), 0, std::ptr::null());
+    }
+    assert_eq!(entry.shadow_ranges_snapshot(), vec![(0, slab_size)]);
+    assert_eq!(shadow_arena_hashed.reconcile_coherent_cpu_writes(), 0);
+
+    // Mutate a byte in page 1 only, then `Unmap(None)`: reconcile invalidates ONLY page 1.
+    guest_mem[4096 + 16] ^= 0xFF;
+    unsafe {
+        assert_eq!(
+            ((*imported_res.vtbl).map)(imported_res.as_void_ptr(), 0, std::ptr::null(), &mut ptr),
+            crate::com::S_OK
+        );
+        ((*imported_res.vtbl).unmap)(imported_res.as_void_ptr(), 0, std::ptr::null());
+    }
+    assert_eq!(shadow_arena_hashed.reconcile_coherent_cpu_writes(), 1);
+    assert_eq!(
+        entry.shadow_ranges_snapshot(),
+        vec![(0, 4096), (8192, slab_size)]
+    );
+
+    // Explicit `Unmap(Some([0..4096)))` still invalidates immediately.
+    unsafe {
+        assert_eq!(
+            ((*imported_res.vtbl).map)(imported_res.as_void_ptr(), 0, std::ptr::null(), &mut ptr),
+            crate::com::S_OK
+        );
+        let written = D3D12_RANGE {
+            begin: 0,
+            end: 4096,
+        };
+        ((*imported_res.vtbl).unmap)(imported_res.as_void_ptr(), 0, &written);
+    }
+    assert_eq!(entry.shadow_ranges_snapshot(), vec![(8192, slab_size)]);
+
+    // 2. Clean `Unmap(None)` on `guest_va_sync` skips invalidating `ShadowArena`.
+    let sync_buf = make_slab_buf(&*host, slab_size);
+    let mut sync_mem = vec![0x55u8; slab_size as usize];
+    let sync_va = sync_mem.as_mut_ptr() as u64;
+    buffer_addrs.insert_uma_slab(sync_va, slab_size, sync_buf);
+    let sync_entry = shadow_arena_hashed
+        .ensure_shadow(sync_buf)
+        .expect("sync shadow")
+        .entry;
+    let sync_query: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr| {
+        let addr_u64 = addr as u64;
+        if (sync_va..sync_va + slab_size).contains(&addr_u64) {
+            Some(GuestVirtualAllocation {
+                allocation_base: sync_va as usize,
+                allocation_size: slab_size as usize,
+                region_base: sync_va as usize,
+                region_size: slab_size as usize,
+                committed: true,
+                protection: 0x04,
+                is_physical: false,
+            })
+        } else {
+            None
+        }
+    });
+    let sync = GuestVaSync::with_transient_pinner(
+        sync_va as usize,
+        slab_size as usize,
+        sync_query,
+        Some(Arc::new(TestPinner)),
+    );
+    let sync_res = new_resource_with_guest_va_sync(
+        Arc::clone(&host),
+        ResourceHandle::Buffer(sync_buf),
+        D3D12_RESOURCE_DESC::buffer(slab_size, 0),
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_UPLOAD),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Upload,
+        sync_va,
+        &tracker,
+        sync,
+    );
+    // Initial flush captures baseline snapshot, then mark `[0..8192)` as Shadow-owned.
+    let _ = sync_res.state.inner.flush_upload_detailed();
+    shadow_arena_hashed.record_gpu_written_range(sync_buf, 0, 8192);
+    assert_eq!(sync_entry.shadow_ranges_snapshot(), vec![(0, 8192)]);
+    unsafe {
+        assert_eq!(
+            ((*sync_res.vtbl).map)(sync_res.as_void_ptr(), 0, std::ptr::null(), &mut ptr),
+            crate::com::S_OK
+        );
+        ((*sync_res.vtbl).unmap)(sync_res.as_void_ptr(), 0, std::ptr::null());
+    }
+    assert_eq!(
+        sync_entry.shadow_ranges_snapshot(),
+        vec![(0, 8192)],
+        "clean Unmap(None) on guest_va_sync must preserve untouched Shadow range"
     );
 }
