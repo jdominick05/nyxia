@@ -2654,6 +2654,42 @@ impl NyxiaApp {
 
         ui.add_space(18.0);
 
+        section_heading(ui, palette, "Discord status", None);
+        grouped_card(ui, palette, |ui| {
+            ui.label(
+                theme::text_body("Discord Rich Presence")
+                    .strong()
+                    .color(palette.text_primary),
+            );
+            ui.label(
+                theme::text_caption(
+                    "Show launcher and running title status in Discord. Only the title from MicrosoftGame.config is ever sent — never folder names, paths, or profile data. Applies immediately.",
+                )
+                .color(palette.text_muted),
+            );
+            ui.add_space(6.0);
+            theme::segmented_frame(palette).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for mode in crate::config::DiscordPresenceMode::ALL {
+                        let selected = self.config.discord_presence == mode;
+                        if ui
+                            .add(
+                                theme::animated_segment_button(mode.label(), selected, palette)
+                                    .small(),
+                            )
+                            .clicked()
+                            && !selected
+                        {
+                            self.set_discord_presence_mode(mode);
+                        }
+                    }
+                });
+            });
+        });
+
+        ui.add_space(18.0);
+
         section_heading(ui, palette, "Updates", None);
         self.render_version_updates_card(ui, palette);
     }

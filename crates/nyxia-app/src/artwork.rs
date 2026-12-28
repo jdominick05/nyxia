@@ -211,8 +211,7 @@ pub fn extract_embedded_art(entry: &LibraryEntry) -> Option<DecodedArt> {
     extract_embedded_art_from_vfs(vfs_box.as_ref())
 }
 
-fn extract_embedded_art_from_vfs(vfs: &dyn TitleVfs) -> Option<DecodedArt> {
-    // 1. Check MicrosoftGame.config (root or 1 level deep) for ShellVisuals assets.
+fn find_microsoft_game_config_paths(vfs: &dyn TitleVfs) -> Vec<String> {
     let mut config_candidates = vec!["MicrosoftGame.config".to_string()];
     if let Ok(root_entries) = vfs.read_dir("") {
         for child in root_entries {
@@ -227,6 +226,30 @@ fn extract_embedded_art_from_vfs(vfs: &dyn TitleVfs) -> Option<DecodedArt> {
             }
         }
     }
+    config_candidates
+}
+
+/// Extract the publisher-supplied `<ShellVisuals DefaultDisplayName="...">` from
+/// `MicrosoftGame.config` inside `vfs`, checking the root and one directory level deep.
+///
+/// Returns `None` when the file is absent, the attribute is missing or blank, or the value is an
+/// unresolved `ms-resource:` reference. Never falls back to folder or file names.
+#[must_use]
+pub fn extract_default_display_name_from_vfs(vfs: &dyn TitleVfs) -> Option<String> {
+    for cfg_path in find_microsoft_game_config_paths(vfs) {
+        if let Some(bytes) = read_vfs_bounded(vfs, &cfg_path, 512 * 1024)
+            && let Ok(xml) = std::str::from_utf8(&bytes)
+            && let Some(name) = parse_shell_visuals_default_display_name(xml)
+        {
+            return Some(name);
+        }
+    }
+    None
+}
+
+fn extract_embedded_art_from_vfs(vfs: &dyn TitleVfs) -> Option<DecodedArt> {
+    // 1. Check MicrosoftGame.config (root or 1 level deep) for ShellVisuals assets.
+    let config_candidates = find_microsoft_game_config_paths(vfs);
 
     for cfg_path in config_candidates {
         if let Some(bytes) = read_vfs_bounded(vfs, &cfg_path, 512 * 1024)
@@ -351,6 +374,59 @@ pub fn parse_shell_visuals_art_paths(xml: &str) -> Vec<String> {
             out.push(val.trim().to_string());
         }
     }
+    out
+}
+
+/// Extract `DefaultDisplayName` from `<ShellVisuals ...>` in `MicrosoftGame.config`.
+///
+/// Unescapes standard XML attribute entities and rejects empty values or unresolved
+/// `ms-resource:` references so callers never publish raw resource keys.
+#[must_use]
+pub fn parse_shell_visuals_default_display_name(xml: &str) -> Option<String> {
+    let lower = xml.to_ascii_lowercase();
+    let start = lower.find("<shellvisuals")?;
+    let rest = &xml[start..];
+    let end = rest.find('>').unwrap_or(rest.len());
+    let tag = &rest[..end];
+    let raw = extract_xml_attr_ci(tag, "DefaultDisplayName")?;
+    let unescaped = unescape_basic_xml_entities(&raw);
+    let trimmed = unescaped.trim();
+    if trimmed.is_empty() || trimmed.to_ascii_lowercase().starts_with("ms-resource:") {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn unescape_basic_xml_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp..];
+        if let Some(tail) = after.strip_prefix("&amp;") {
+            out.push('&');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&quot;") {
+            out.push('"');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&apos;") {
+            out.push('\'');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&lt;") {
+            out.push('<');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&gt;") {
+            out.push('>');
+            rest = tail;
+        } else {
+            out.push('&');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
     out
 }
 
@@ -1671,6 +1747,66 @@ mod tests {
         let preserved =
             resolve_local_or_embedded_art(&cache_dir, &custom_entry).expect("preserved custom art");
         assert_eq!((preserved.width, preserved.height), (160, 160));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_shell_visuals_default_display_name_handles_entities_and_rejects_ms_resource() {
+        let xml = r#"<Game><ShellVisuals DefaultDisplayName="Sample &amp; Homebrew Quest &apos;II&apos;" Square150x150Logo="a.png"/></Game>"#;
+        assert_eq!(
+            parse_shell_visuals_default_display_name(xml).as_deref(),
+            Some("Sample & Homebrew Quest 'II'")
+        );
+        let lower_xml = r#"<game><shellvisuals defaultdisplayname='Synthetic Drift' /></game>"#;
+        assert_eq!(
+            parse_shell_visuals_default_display_name(lower_xml).as_deref(),
+            Some("Synthetic Drift")
+        );
+        let ms_res =
+            r#"<Game><ShellVisuals DefaultDisplayName="ms-resource:DisplayName" /></Game>"#;
+        assert!(parse_shell_visuals_default_display_name(ms_res).is_none());
+        let ms_res_upper =
+            r#"<Game><ShellVisuals DefaultDisplayName="  MS-RESOURCE://Title/Name  " /></Game>"#;
+        assert!(parse_shell_visuals_default_display_name(ms_res_upper).is_none());
+        let blank = r#"<Game><ShellVisuals DefaultDisplayName="   " /></Game>"#;
+        assert!(parse_shell_visuals_default_display_name(blank).is_none());
+        let missing = r#"<Game><ShellVisuals StoreLogo="logo.png" /></Game>"#;
+        assert!(parse_shell_visuals_default_display_name(missing).is_none());
+    }
+
+    #[test]
+    fn extract_default_display_name_from_vfs_reads_root_and_nested_config() {
+        let root = std::env::temp_dir().join(format!(
+            "nyxia-display-name-vfs-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let nested = root.join("Content");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(
+            nested.join("MicrosoftGame.config"),
+            br#"<Game><ShellVisuals DefaultDisplayName="Nested Homebrew" /></Game>"#,
+        )
+        .unwrap();
+
+        let vfs = LooseDirVfs::open(&root).unwrap();
+        assert_eq!(
+            extract_default_display_name_from_vfs(&vfs).as_deref(),
+            Some("Nested Homebrew")
+        );
+
+        // Root config takes priority when present.
+        fs::write(
+            root.join("MicrosoftGame.config"),
+            br#"<Game><ShellVisuals DefaultDisplayName="Root Homebrew" /></Game>"#,
+        )
+        .unwrap();
+        let vfs2 = LooseDirVfs::open(&root).unwrap();
+        assert_eq!(
+            extract_default_display_name_from_vfs(&vfs2).as_deref(),
+            Some("Root Homebrew")
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
