@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -726,6 +728,213 @@ class TestCorrectnessChecks(unittest.TestCase):
             fc = classify_gpu_faults(bundle, parsed)
             self.assertEqual(fc.verdict, Verdict.FAIL.value)
             self.assertEqual(fc.details["sub_class"], "runtime_vk_fault_unconfirmed")
+
+    def test_22_tlas_builder_overlap_early_defect_not_masked_by_later_clean_snapshot(self) -> None:
+        stderr = (
+            "[nyxia-rt-validate] tlas_builder_overlap overlap=3 outside=0 builder_subranges=4\n"
+            "[nyxia-rt-validate] tlas_builder_overlap overlap=0 outside=2 builder_subranges=4\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="nyxia-corr-ovmask-") as tmp:
+            bundle = _make_loaded_bundle(
+                tmp,
+                "ov_masked",
+                summary=_full_healthy_summary(),
+                stderr_text=stderr,
+            )
+            ov = _by_id(evaluate(bundle))["correctness.rt.bvh.tlas_builder_overlap"]
+            self.assertEqual(ov.verdict, Verdict.FAIL.value)
+            self.assertEqual(ov.details["total_overlap"], 3)
+            self.assertEqual(ov.details["max_overlap"], 3)
+            self.assertEqual(ov.details["overlap_snapshot_count"], 1)
+            self.assertEqual(ov.details["snapshot_count"], 2)
+            self.assertEqual(ov.details["total_outside"], 2)
+
+            # Baseline delta compares aggregated outside counts, not unrelated last snapshots.
+            base = _make_loaded_bundle(
+                tmp,
+                "ov_base",
+                summary=_full_healthy_summary(),
+                stderr_text=(
+                    "[nyxia-rt-validate] tlas_builder_overlap overlap=0 outside=1 builder_subranges=4\n"
+                ),
+            )
+            cand = _make_loaded_bundle(
+                tmp,
+                "ov_cand_outside",
+                summary=_full_healthy_summary(),
+                stderr_text=(
+                    "[nyxia-rt-validate] tlas_builder_overlap overlap=0 outside=2 builder_subranges=4\n"
+                    "[nyxia-rt-validate] tlas_builder_overlap overlap=0 outside=0 builder_subranges=4\n"
+                ),
+            )
+            ov_delta = _by_id(evaluate(cand, baseline=base))["correctness.rt.bvh.tlas_builder_overlap"]
+            self.assertEqual(ov_delta.verdict, Verdict.FAIL.value)
+            self.assertEqual(ov_delta.details["baseline_outside"], 1)
+            self.assertEqual(ov_delta.details["total_outside"], 2)
+
+    def test_23_vk_fault_addr_redacted_in_sanitized_output(self) -> None:
+        addr_stderr = (
+            '[vk-fault] site=submit res=ERROR_DEVICE_LOST desc="GPU page fault detected" '
+            "addrs=1 vendors=0 vendor_bin=0\n"
+            "[vk-fault]   addr[0]: type=READ_INVALID reported=0x0000007ff8123450 precision=0x1000\n"
+        )
+        desc_stderr = (
+            '[vk-fault] site=submit res=ERROR_DEVICE_LOST desc="fault near 0xdeadbeef1234" '
+            "addrs=0 vendors=0 vendor_bin=0\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="nyxia-corr-priv-") as tmp:
+            b_addr = _make_loaded_bundle(
+                tmp, "vk_fault_addr_priv", summary=_full_healthy_summary(), stderr_text=addr_stderr
+            )
+            fc_addr = _by_id(evaluate(b_addr))["correctness.gpu.fault_classification"]
+            self.assertEqual(fc_addr.verdict, Verdict.FAIL.value)
+            self.assertEqual(fc_addr.details["vk_fault_addr_count"], 1)
+            self.assertEqual(fc_addr.details["first_vk_fault_addr"]["type"], "READ_INVALID")
+            self.assertTrue(fc_addr.details["first_vk_fault_addr"]["has_reported"])
+            self.assertTrue(fc_addr.details["first_vk_fault_addr"]["has_precision"])
+            sanitized_addr = json.dumps(fc_addr.to_dict(privacy_mode="sanitized"))
+            self.assertIsNone(re.search(r"0x[0-9a-fA-F]+", sanitized_addr), sanitized_addr)
+
+            b_desc = _make_loaded_bundle(
+                tmp, "vk_fault_desc_priv", summary=_full_healthy_summary(), stderr_text=desc_stderr
+            )
+            fc_desc = _by_id(evaluate(b_desc))["correctness.gpu.fault_classification"]
+            self.assertEqual(fc_desc.verdict, Verdict.FAIL.value)
+            sanitized_desc = json.dumps(fc_desc.to_dict(privacy_mode="sanitized"))
+            self.assertIsNone(re.search(r"0x[0-9a-fA-F]+", sanitized_desc), sanitized_desc)
+
+    def test_24_timeout_and_post_done_non_teardown_device_lost_fail(self) -> None:
+        copy_submit_stderr = (
+            "[nyxia-d3d12] ID3D12CommandQueue::ExecuteCommandLists submit failed: "
+            "queue={type=2, priority=0, flags=0x0, node_mask=0x1}, command_lists=1, "
+            "segments=1, error=DeviceLost (device lost)\n"
+        )
+        copy_begin_stderr = (
+            "[nyxia-d3d12] ID3D12CommandQueue::Signal begin_command_list failed: "
+            "queue={type=2, priority=0, flags=0x0, node_mask=0x1}, fence_value=200, "
+            "command_lists=0, segments=0, error=DeviceLost (device lost)\n"
+        )
+        post_done_compute_submit = (
+            "[nyxia-d3d12] frame_inspect action=init trigger_frame=Some(100) exit_after_capture=true\n"
+            "[nyxia-d3d12] frame_inspect action=done start_frame=100 end_frame=100\n"
+            "[nyxia-d3d12] ID3D12CommandQueue::ExecuteCommandLists submit failed: "
+            "queue={type=3, priority=0, flags=0x0, node_mask=0x1}, command_lists=1, "
+            "segments=1, error=DeviceLost (device lost)\n"
+        )
+        post_done_copy_submit = (
+            "[nyxia-d3d12] frame_inspect action=init trigger_frame=Some(100) exit_after_capture=true\n"
+            "[nyxia-d3d12] frame_inspect action=done start_frame=100 end_frame=100\n"
+            "[nyxia-d3d12] ID3D12CommandQueue::ExecuteCommandLists submit failed: "
+            "queue={type=2, priority=0, flags=0x0, node_mask=0x1}, command_lists=1, "
+            "segments=1, error=DeviceLost (device lost)\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="nyxia-corr-to-") as tmp:
+            for name, status, stderr in (
+                ("to_copy_submit", "TIMEOUT", copy_submit_stderr),
+                ("to_copy_begin", "TIMEOUT", copy_begin_stderr),
+                ("pd_compute_submit", "EXITED", post_done_compute_submit),
+                ("pd_copy_submit", "EXITED", post_done_copy_submit),
+            ):
+                b = _make_loaded_bundle(
+                    tmp,
+                    name,
+                    summary=_full_healthy_summary(status=status),
+                    stderr_text=stderr,
+                )
+                fc = _by_id(evaluate(b))["correctness.gpu.fault_classification"]
+                self.assertEqual(fc.verdict, Verdict.FAIL.value, f"{name} must FAIL, got {fc.verdict}")
+
+    def test_25_missing_and_negative_telemetry_never_pass(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nyxia-corr-failclosed-") as tmp:
+            # Missing gpu_milestones counters -> fault_classification UNKNOWN (not PASS).
+            s_no_ms = make_synthetic_summary(status="EXITED", elapsed_ms=1000)
+            s_no_ms["gpu_milestones"] = {}
+            b_no_ms = _make_loaded_bundle(
+                tmp,
+                "no_ms",
+                summary=s_no_ms,
+                stderr_text=_HEALTHY_STDERR,
+            )
+            fc = _by_id(evaluate(b_no_ms))["correctness.gpu.fault_classification"]
+            self.assertEqual(fc.verdict, Verdict.UNKNOWN.value)
+            self.assertEqual(fc.details["classification"], "missing_telemetry")
+
+            # Empty bvh_telemetry and bvh_traversal_validate -> inverted_aabb_guard UNKNOWN.
+            s_empty_bvh = _full_healthy_summary()
+            s_empty_bvh["bvh_telemetry"] = {}
+            s_empty_bvh["bvh_traversal_validate"] = {}
+            b_empty_bvh = _make_loaded_bundle(
+                tmp,
+                "empty_bvh",
+                summary=s_empty_bvh,
+                stderr_text=_HEALTHY_STDERR,
+            )
+            inv = _by_id(evaluate(b_empty_bvh))["correctness.rt.bvh.inverted_aabb_guard"]
+            self.assertEqual(inv.verdict, Verdict.UNKNOWN.value)
+
+            # bvh_telemetry all zero with bvh_traversal_validate missing -> inverted_aabb_guard UNKNOWN.
+            s_no_tv = _full_healthy_summary()
+            s_no_tv.pop("bvh_traversal_validate", None)
+            b_no_tv = _make_loaded_bundle(
+                tmp,
+                "no_tv",
+                summary=s_no_tv,
+                stderr_text=_HEALTHY_STDERR,
+            )
+            inv_no_tv = _by_id(evaluate(b_no_tv))["correctness.rt.bvh.inverted_aabb_guard"]
+            self.assertEqual(inv_no_tv.verdict, Verdict.UNKNOWN.value)
+
+            # Negative counter alone -> UNKNOWN (never PASS).
+            b_neg = _make_loaded_bundle(
+                tmp,
+                "neg_counter",
+                summary=_full_healthy_summary(
+                    gpu_milestones={
+                        "cmdlist_close_errors": -1,
+                        "cmdlist_reset_errors": 0,
+                        "diag_psb_uma_gpu_faults": -1,
+                    }
+                ),
+                stderr_text=_HEALTHY_STDERR,
+            )
+            c_neg = _by_id(evaluate(b_neg))
+            self.assertEqual(c_neg["correctness.gpu.cmdlist_errors"].verdict, Verdict.UNKNOWN.value)
+            self.assertEqual(c_neg["correctness.gpu.fault_classification"].verdict, Verdict.UNKNOWN.value)
+
+            # Negative sibling must never mask a positive defect.
+            b_neg_pos = _make_loaded_bundle(
+                tmp,
+                "neg_plus_pos",
+                summary=_full_healthy_summary(
+                    gpu_milestones={"cmdlist_close_errors": -1, "cmdlist_reset_errors": 1}
+                ),
+                stderr_text=_HEALTHY_STDERR,
+            )
+            c_np = _by_id(evaluate(b_neg_pos))
+            self.assertEqual(c_np["correctness.gpu.cmdlist_errors"].verdict, Verdict.FAIL.value)
+
+    def test_26_config_coercion_safe_and_bool_string_parsed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nyxia-corr-cfg-") as tmp:
+            base = _make_loaded_bundle(
+                tmp,
+                "cfg_base",
+                summary=_full_healthy_summary(bvh_traversal_validate={"tlas_roots_inspected": 0}),
+                stderr_text=_HEALTHY_STDERR,
+            )
+            # Non-numeric config values must not raise ValueError.
+            bad_cfg = {
+                "shutdown_bp_window_ms": "not-an-int",
+                "skip_allow_delta": "oops",
+                "ownership_warn_ratio": "nan",
+                "min_tri_hit_ratio": "bad",
+                "tri_bad_fail_pct": "invalid",
+                "require_rt": "false",
+            }
+            checks_false = _by_id(evaluate(base, baseline=base, config=bad_cfg))
+            self.assertEqual(checks_false["correctness.rt.bvh.tlas_roots"].verdict, Verdict.UNKNOWN.value)
+
+            checks_true = _by_id(evaluate(base, baseline=base, config={"require_rt": "true"}))
+            self.assertEqual(checks_true["correctness.rt.bvh.tlas_roots"].verdict, Verdict.FAIL.value)
 
 
 if __name__ == "__main__":

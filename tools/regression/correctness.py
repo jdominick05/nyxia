@@ -162,6 +162,8 @@ _TLAS_OVERLAP_RE = re.compile(
 def _as_int(value: Any) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int):
         return None
+    if value < 0:
+        return None
     return value
 
 
@@ -176,6 +178,63 @@ def _get_int(mapping: dict[str, Any] | None, key: str) -> int | None:
     if mapping is None:
         return None
     return _as_int(mapping.get(key))
+
+
+_HEX_ADDR_RE = re.compile(r"\b0x[0-9a-fA-F]+\b")
+
+
+def _redact_hex_addrs(text: str) -> str:
+    return _HEX_ADDR_RE.sub("<redacted-addr>", text)
+
+
+def _cfg_int(cfg: dict[str, Any], key: str, default: int, *, min_value: int = 0) -> int:
+    raw = cfg.get(key)
+    if raw is None or isinstance(raw, bool):
+        return default
+    if isinstance(raw, int):
+        return raw if raw >= min_value else default
+    if isinstance(raw, str):
+        try:
+            val = int(raw.strip())
+        except ValueError:
+            return default
+        return val if val >= min_value else default
+    return default
+
+
+def _cfg_float(cfg: dict[str, Any], key: str, default: float, *, min_value: float = 0.0) -> float:
+    raw = cfg.get(key)
+    if raw is None or isinstance(raw, bool):
+        return default
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+    elif isinstance(raw, str):
+        try:
+            val = float(raw.strip())
+        except ValueError:
+            return default
+    else:
+        return default
+    if val != val or val in (float("inf"), float("-inf")) or val < min_value:
+        return default
+    return val
+
+
+def _cfg_bool(cfg: dict[str, Any], key: str, default: bool = False) -> bool:
+    raw = cfg.get(key)
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, int):
+        return raw != 0
+    if isinstance(raw, str):
+        norm = raw.strip().lower()
+        if norm in ("1", "true", "yes", "on"):
+            return True
+        if norm in ("0", "false", "no", "off", ""):
+            return False
+    return default
 
 
 def _san(text: str) -> str:
@@ -573,11 +632,8 @@ def _all_in_tail_shutdown_window(
             return False
         if ev.get("queue_type") != 2:
             return False
-        if status != "TIMEOUT" and ev.get("stage") not in _TEARDOWN_SAFE_STAGES:
+        if ev.get("stage") not in _TEARDOWN_SAFE_STAGES:
             return False
-
-    if status == "TIMEOUT":
-        return True
 
     if status != "EXITED" or elapsed_ms is None:
         return False
@@ -605,7 +661,7 @@ def classify_gpu_faults(
 ) -> CheckResult:
     """Classify GPU faults and ``DeviceLost`` events using deterministic priority rules."""
     cfg = _cfg(config)
-    window_ms = int(cfg.get("shutdown_bp_window_ms", DEFAULT_SHUTDOWN_BP_WINDOW_MS))
+    window_ms = _cfg_int(cfg, "shutdown_bp_window_ms", DEFAULT_SHUTDOWN_BP_WINDOW_MS)
 
     summary = bundle.summary if isinstance(bundle.summary, dict) else None
     has_summary = summary is not None
@@ -678,27 +734,48 @@ def classify_gpu_faults(
             "cannot classify GPU faults: both summary.json and stderr.log are missing",
         )
 
-    # Step 1: Vulkan GPU page fault address record -> FAIL.
+    # Step 1: Vulkan GPU page fault address record -> FAIL (omit raw guest addresses).
     if has_vk_fault_addr:
         first_addr = parsed_log["vk_fault_addrs"][0]
+        safe_addr = {
+            "line_idx": first_addr.get("line_idx"),
+            "index": first_addr.get("index"),
+            "type": first_addr.get("type"),
+            "has_reported": bool(first_addr.get("reported")),
+            "has_precision": bool(first_addr.get("precision")),
+        }
         return _emit(
             Verdict.FAIL.value,
             "genuine_vk_fault",
             "runtime_gpu_page_fault",
-            f"GPU page fault detected in stderr.log ({first_addr['type']} reported={first_addr['reported']})",
-            {"first_vk_fault_addr": first_addr},
+            (
+                f"GPU page fault detected in stderr.log "
+                f"(type={first_addr['type']}, addrs={len(parsed_log['vk_fault_addrs'])})"
+            ),
+            {"first_vk_fault_addr": safe_addr},
         )
 
     # Step 2: Any non-informational [vk-fault] line -> FAIL (even if summary reports EXITED!).
     if has_vk_fault:
         first_vf = next(vf for vf in parsed_log["vk_faults"] if not vf.get("informational"))
-        desc = first_vf.get("desc") or first_vf.get("site")
+        desc = _redact_hex_addrs(first_vf["desc"]) if first_vf.get("desc") else None
+        safe_vf = {
+            "line_idx": first_vf.get("line_idx"),
+            "site": first_vf.get("site"),
+            "res": first_vf.get("res"),
+            "desc": desc,
+            "addrs": first_vf.get("addrs"),
+            "vendors": first_vf.get("vendors"),
+            "vendor_bin": first_vf.get("vendor_bin"),
+            "informational": first_vf.get("informational"),
+        }
+        label = desc or first_vf.get("site")
         return _emit(
             Verdict.FAIL.value,
             "genuine_vk_fault",
             "runtime_vk_fault",
-            f"Vulkan device fault logged in stderr.log ({desc})",
-            {"first_vk_fault": first_vf},
+            f"Vulkan device fault logged in stderr.log ({label})",
+            {"first_vk_fault": safe_vf},
         )
 
     has_dl = bool(dl_events) or (shadow_diag is not None)
@@ -796,15 +873,18 @@ def classify_gpu_faults(
                     "runtime_device_lost_pre_done",
                     f"DeviceLost occurred before frame_inspect action=done (line {fi_done_line_idx})",
                 )
-            has_direct_runtime_dl = any(
-                ev.get("stage") in _RUNTIME_ONLY_STAGES or ev.get("queue_type") == 0
+            has_non_teardown_dl = any(
+                ev.get("stage") in _RUNTIME_ONLY_STAGES
+                or ev.get("resubmitted") is True
+                or ev.get("queue_type") != 2
+                or ev.get("stage") not in _TEARDOWN_SAFE_STAGES
                 for ev in dl_events
             )
             if (
                 all(idx > fi_done_line_idx for idx in dl_line_indices)
                 and fi_exit_after_capture is True
                 and counters_clean
-                and not has_direct_runtime_dl
+                and not has_non_teardown_dl
             ):
                 return _emit(
                     Verdict.WARN.value,
@@ -872,7 +952,29 @@ def classify_gpu_faults(
             "cannot verify submission completion or PSB faults: summary.json is missing",
         )
 
-    # Step 10: Clean run with both summary and stderr present and zero faults.
+    # Step 10: Require core gpu_milestones counters before claiming PASS.
+    missing_milestones = [
+        name
+        for name, val in (
+            ("command_list_submissions", submitted),
+            ("completed_gpu_submissions", completed),
+            ("diag_psb_uma_gpu_faults", psb_faults),
+        )
+        if val is None
+    ]
+    if missing_milestones:
+        return _emit(
+            Verdict.UNKNOWN.value,
+            "missing_telemetry",
+            "missing_gpu_milestones",
+            (
+                "cannot prove zero GPU faults: missing or invalid summary.json "
+                f"gpu_milestones field(s): {', '.join(missing_milestones)}"
+            ),
+            {"missing_fields": missing_milestones},
+        )
+
+    # Clean run with both summary and stderr present, required counters valid, and zero faults.
     return _emit(
         Verdict.PASS.value,
         "none",
@@ -925,7 +1027,7 @@ def _check_submissions_completed(
             details={"submitted": submitted, "completed": completed},
         )
     if submitted == 0:
-        verdict = Verdict.FAIL.value if cfg.get("require_nonzero_submissions") else Verdict.WARN.value
+        verdict = Verdict.FAIL.value if _cfg_bool(cfg, "require_nonzero_submissions") else Verdict.WARN.value
         return _check(
             "correctness.gpu.submissions_completed",
             "GPU command list submissions completed",
@@ -959,20 +1061,17 @@ def _check_pair_zero(
 ) -> CheckResult:
     milestones = _get_dict(candidate.summary, "gpu_milestones")
     values = {k: _get_int(milestones, k) for k in keys}
+    negative = {
+        k: milestones.get(k)
+        for k in keys
+        if milestones is not None
+        and not isinstance(milestones.get(k), bool)
+        and isinstance(milestones.get(k), int)
+        and milestones.get(k) < 0
+    }
     missing = [k for k, v in values.items() if v is None]
-    if missing:
-        return _check(
-            check_id,
-            name,
-            Verdict.UNKNOWN.value,
-            f"missing gpu_milestones field(s): {', '.join(missing)}",
-            bundle=candidate,
-            baseline=baseline,
-            evidence_sources=["summary.json"],
-            details={"observed": values, "missing_fields": missing},
-        )
-    total = sum(v for v in values.values() if v is not None)
     nonzero = {k: v for k, v in values.items() if v is not None and v > 0}
+    total = sum(v for v in values.values() if v is not None)
     metric = MetricDelta(value=total, baseline=0, delta=total, unit="count", threshold_fail=1)
     if nonzero:
         detail_str = ", ".join(f"{k}={v}" for k, v in nonzero.items())
@@ -985,7 +1084,26 @@ def _check_pair_zero(
             baseline=baseline,
             evidence_sources=["summary.json"],
             metric=metric,
-            details={"observed": values, "nonzero": nonzero},
+            details={"observed": values, "nonzero": nonzero, "missing_fields": missing},
+        )
+    if missing:
+        msg = (
+            f"invalid negative gpu_milestones field(s): {', '.join(sorted(negative))}"
+            if negative
+            else f"missing gpu_milestones field(s): {', '.join(missing)}"
+        )
+        det: dict[str, Any] = {"observed": values, "missing_fields": missing}
+        if negative:
+            det["invalid_negative_fields"] = negative
+        return _check(
+            check_id,
+            name,
+            Verdict.UNKNOWN.value,
+            msg,
+            bundle=candidate,
+            baseline=baseline,
+            evidence_sources=["summary.json"],
+            details=det,
         )
     return _check(
         check_id,
@@ -1036,7 +1154,7 @@ def _check_skipped_ops(
             details={"observed": observed, "missing_fields": missing},
         )
 
-    allow_delta = int(cfg.get("skip_allow_delta", DEFAULT_SKIP_ALLOW_DELTA))
+    allow_delta = _cfg_int(cfg, "skip_allow_delta", DEFAULT_SKIP_ALLOW_DELTA)
     total_skips = sum(present.values())
     fi_observed = (
         {k: _get_int(cand_fi_skips, k) for k in _FRAME_INSPECT_SKIP_KEYS}
@@ -1123,7 +1241,7 @@ def _check_skipped_ops(
         details["frame_inspect_nonzero"] = fi_nonzero
 
     if nonzero or fi_nonzero:
-        verdict = Verdict.FAIL.value if cfg.get("strict_skips") else Verdict.WARN.value
+        verdict = Verdict.FAIL.value if _cfg_bool(cfg, "strict_skips") else Verdict.WARN.value
         items = [f"{k}={v}" for k, v in sorted(nonzero.items())] + [
             f"frame_inspect.{k}={v}" for k, v in sorted(fi_nonzero.items())
         ]
@@ -1232,7 +1350,7 @@ def _check_shadow_descriptor_coherence(
             if observed[k] is not None and base_obs[k] is not None and observed[k] > base_obs[k]
         }
         if regressions:
-            verdict = Verdict.WARN.value if cfg.get("shadow_fallback_warn_only") else Verdict.FAIL.value
+            verdict = Verdict.WARN.value if _cfg_bool(cfg, "shadow_fallback_warn_only") else Verdict.FAIL.value
             return _check(
                 "correctness.shadow.descriptor_coherence",
                 "ShadowArena descriptor and copy-source coherence",
@@ -1271,7 +1389,7 @@ def _check_shadow_descriptor_coherence(
     # Without baseline.
     fb_nonzero = (guest_fb is not None and guest_fb > 0) or (hybrid_splits is not None and hybrid_splits > 0)
     if fb_nonzero:
-        verdict = Verdict.WARN.value if cfg.get("shadow_fallback_warn_only") else Verdict.FAIL.value
+        verdict = Verdict.WARN.value if _cfg_bool(cfg, "shadow_fallback_warn_only") else Verdict.FAIL.value
         return _check(
             "correctness.shadow.descriptor_coherence",
             "ShadowArena descriptor and copy-source coherence",
@@ -1295,7 +1413,7 @@ def _check_shadow_descriptor_coherence(
             details={"observed": observed, "missing_fields": missing},
         )
     if cpu_inv is not None and cpu_inv > 0:
-        verdict = Verdict.FAIL.value if cfg.get("strict_shadow") else Verdict.WARN.value
+        verdict = Verdict.FAIL.value if _cfg_bool(cfg, "strict_shadow") else Verdict.WARN.value
         return _check(
             "correctness.shadow.descriptor_coherence",
             "ShadowArena descriptor and copy-source coherence",
@@ -1371,7 +1489,7 @@ def _check_shadow_ownership_transitions(
         base_obs = {k: _get_int(base_own, k) for k in _SHADOW_OWNERSHIP_KEYS}
         base_prom = base_obs["promotions"]
         base_cpu_inv = base_obs["cpu_invalidations"]
-        warn_ratio = float(cfg.get("ownership_warn_ratio", DEFAULT_OWNERSHIP_WARN_RATIO))
+        warn_ratio = _cfg_float(cfg, "ownership_warn_ratio", DEFAULT_OWNERSHIP_WARN_RATIO)
 
         if base_prom is not None and base_prom > 0 and promotions == 0:
             return _check(
@@ -1434,7 +1552,7 @@ def _check_shadow_ownership_transitions(
         )
 
     if cpu_inv > 0:
-        verdict = Verdict.FAIL.value if cfg.get("strict_shadow") else Verdict.WARN.value
+        verdict = Verdict.FAIL.value if _cfg_bool(cfg, "strict_shadow") else Verdict.WARN.value
         return _check(
             "correctness.shadow.ownership_transitions",
             "ShadowArena ownership transitions",
@@ -1493,7 +1611,7 @@ def _check_va_translation_misses(
             details={"observed": observed, "missing_fields": missing},
         )
 
-    allow_wp_drop = bool(cfg.get("allow_wp_dropped_writes", False))
+    allow_wp_drop = _cfg_bool(cfg, "allow_wp_dropped_writes", False)
     hard_nonzero = {
         k: v
         for k, v in present.items()
@@ -1653,7 +1771,7 @@ def _check_rt_tlas_roots(
                 details={"tlas_roots_inspected": inspected, "defects": defects, "regressions": regressions},
             )
     if inspected == 0:
-        verdict = Verdict.FAIL.value if cfg.get("require_rt") else Verdict.UNKNOWN.value
+        verdict = Verdict.FAIL.value if _cfg_bool(cfg, "require_rt") else Verdict.UNKNOWN.value
         return _check(
             "correctness.rt.bvh.tlas_roots",
             "RT BVH TLAS root validity",
@@ -1735,7 +1853,7 @@ def _check_rt_instance_validity(
             details={"instance_nodes_inspected": inspected, "defects": defects, "missing_fields": missing},
         )
     if inspected == 0:
-        verdict = Verdict.FAIL.value if cfg.get("require_rt") else Verdict.UNKNOWN.value
+        verdict = Verdict.FAIL.value if _cfg_bool(cfg, "require_rt") else Verdict.UNKNOWN.value
         return _check(
             "correctness.rt.bvh.instance_validity",
             "RT BVH InstanceNode validity",
@@ -1820,7 +1938,7 @@ def _check_rt_blas_reachability(
             details={"unique_blas_reached": unique_blas, "blas_reachable_tri_nodes": tri_nodes},
         )
     if unique_blas == 0 or tri_nodes == 0:
-        expected_rt = bool(cfg.get("require_rt")) or (tlas_inspected or 0) > 0 or (inst_inspected or 0) > 0
+        expected_rt = _cfg_bool(cfg, "require_rt") or (tlas_inspected or 0) > 0 or (inst_inspected or 0) > 0
         verdict = Verdict.FAIL.value if expected_rt else Verdict.UNKNOWN.value
         return _check(
             "correctness.rt.bvh.blas_reachability",
@@ -1936,7 +2054,7 @@ def _check_rt_box_hits_guard(
             details=details,
         )
 
-    verdict = Verdict.FAIL.value if cfg.get("require_rt") else Verdict.UNKNOWN.value
+    verdict = Verdict.FAIL.value if _cfg_bool(cfg, "require_rt") else Verdict.UNKNOWN.value
     return _check(
         "correctness.rt.bvh.box_hits_not_sufficient_guard",
         "RT BVH box-hits-not-sufficient guard",
@@ -2019,7 +2137,7 @@ def _check_rt_triangle_intersections(
         )
 
     if tri_tests == 0 or tri_hits == 0:
-        active = bool(cfg.get("require_rt")) or (box_hits or 0) > 0 or (box_hit_child_tri or 0) > 0
+        active = _cfg_bool(cfg, "require_rt") or (box_hits or 0) > 0 or (box_hit_child_tri or 0) > 0
         if base_tri_hits is not None and base_tri_hits > 0:
             active = True
         verdict = Verdict.FAIL.value if active else Verdict.UNKNOWN.value
@@ -2036,7 +2154,7 @@ def _check_rt_triangle_intersections(
         )
 
     # Baseline drop check.
-    min_ratio = float(cfg.get("min_tri_hit_ratio", DEFAULT_MIN_TRI_HIT_RATIO))
+    min_ratio = _cfg_float(cfg, "min_tri_hit_ratio", DEFAULT_MIN_TRI_HIT_RATIO)
     if base_tri_hits is not None and base_tri_hits > 0 and tri_hits < base_tri_hits * min_ratio:
         return _check(
             "correctness.rt.bvh.triangle_intersections",
@@ -2053,7 +2171,7 @@ def _check_rt_triangle_intersections(
 
     # Bad/degenerate triangle check.
     if tri_bad is not None and tri_bad > 0:
-        fail_pct = float(cfg.get("tri_bad_fail_pct", DEFAULT_TRI_BAD_FAIL_PCT))
+        fail_pct = _cfg_float(cfg, "tri_bad_fail_pct", DEFAULT_TRI_BAD_FAIL_PCT)
         ratio = tri_bad / tri_tests
         details["tri_bad_ratio"] = ratio
         regressed_bad = base_tri_bad is not None and tri_bad > base_tri_bad
@@ -2164,6 +2282,7 @@ def _check_rt_inverted_aabb_guard(
         "blas_box_inverted_aabb": blas_box_inv,
     }
     nonzero = {k: v for k, v in observed.items() if v is not None and v > 0}
+    missing = [k for k, v in observed.items() if v is None]
     has_inv_fp_risk = (
         (box_hits or 0) > 0
         and (
@@ -2180,6 +2299,7 @@ def _check_rt_inverted_aabb_guard(
     )
     details: dict[str, Any] = {
         "observed": observed,
+        "missing_fields": missing,
         "box_hits": box_hits,
         "tri_tests": tri_tests,
         "inverted_aabb_false_positive_risk": has_inv_fp_risk,
@@ -2205,6 +2325,18 @@ def _check_rt_inverted_aabb_guard(
                 unit="events",
                 threshold_fail=1,
             ),
+            details=details,
+        )
+
+    if missing:
+        return _check(
+            "correctness.rt.bvh.inverted_aabb_guard",
+            "RT BVH inverted-AABB and invalid-node guard",
+            Verdict.UNKNOWN.value,
+            f"inverted-AABB / invalid-node counter(s) missing or invalid: {', '.join(missing)}",
+            bundle=candidate,
+            baseline=baseline,
+            evidence_sources=sources,
             details=details,
         )
 
@@ -2334,41 +2466,62 @@ def _check_tlas_builder_overlap(
         )
 
     last = snapshots[-1]
-    overlap = last["overlap"]
-    outside = last["outside"]
-    base_snaps = list((base_parsed_log or {}).get("tlas_builder_overlap") or [])
-    base_outside = base_snaps[-1]["outside"] if base_snaps else None
-    details = {"last_snapshot": last, "snapshot_count": len(snapshots), "baseline_outside": base_outside}
+    total_overlap = sum(s["overlap"] for s in snapshots)
+    max_overlap = max(s["overlap"] for s in snapshots)
+    overlap_snapshots = sum(1 for s in snapshots if s["overlap"] > 0)
+    total_outside = sum(s["outside"] for s in snapshots)
+    max_outside = max(s["outside"] for s in snapshots)
 
-    if overlap > 0:
+    base_snaps = list((base_parsed_log or {}).get("tlas_builder_overlap") or [])
+    base_total_outside = sum(s["outside"] for s in base_snaps) if base_snaps else None
+    details = {
+        "last_snapshot": last,
+        "snapshot_count": len(snapshots),
+        "total_overlap": total_overlap,
+        "max_overlap": max_overlap,
+        "overlap_snapshot_count": overlap_snapshots,
+        "total_outside": total_outside,
+        "max_outside": max_outside,
+        "baseline_outside": base_total_outside,
+        "baseline_snapshot_count": len(base_snaps),
+    }
+
+    if total_overlap > 0:
         return _check(
             "correctness.rt.bvh.tlas_builder_overlap",
             "RT BVH TLAS builder overlap",
             Verdict.FAIL.value,
-            f"tlas_builder_overlap reported overlap={overlap} (outside={outside})",
+            (
+                f"tlas_builder_overlap reported total_overlap={total_overlap} "
+                f"(max={max_overlap} across {overlap_snapshots}/{len(snapshots)} snapshot(s), "
+                f"total_outside={total_outside})"
+            ),
             bundle=candidate,
             baseline=baseline,
             evidence_sources=["stderr.log"],
             details=details,
         )
-    if base_outside is not None and outside > base_outside:
+    if base_total_outside is not None and total_outside > base_total_outside:
         return _check(
             "correctness.rt.bvh.tlas_builder_overlap",
             "RT BVH TLAS builder overlap",
             Verdict.FAIL.value,
-            f"tlas_builder_overlap outside regressed ({base_outside} -> {outside})",
+            f"tlas_builder_overlap total outside regressed ({base_total_outside} -> {total_outside})",
             bundle=candidate,
             baseline=baseline,
             mode="baseline_delta",
             evidence_sources=["stderr.log"],
             details=details,
         )
-    if outside > 0 and base_outside is None:
+    if total_outside > 0 and base_total_outside is None:
         return _check(
             "correctness.rt.bvh.tlas_builder_overlap",
             "RT BVH TLAS builder overlap",
             Verdict.WARN.value,
-            f"tlas_builder_overlap overlap=0 outside={outside} without baseline",
+            (
+                f"tlas_builder_overlap total_overlap=0 total_outside={total_outside} "
+                f"across {len(snapshots)} snapshot(s) without baseline"
+            ),
             bundle=candidate,
             evidence_sources=["stderr.log"],
             details=details,
@@ -2377,10 +2530,10 @@ def _check_tlas_builder_overlap(
         "correctness.rt.bvh.tlas_builder_overlap",
         "RT BVH TLAS builder overlap",
         Verdict.PASS.value,
-        f"tlas_builder_overlap overlap=0 outside={outside}",
+        f"tlas_builder_overlap total_overlap=0 total_outside={total_outside} across {len(snapshots)} snapshot(s)",
         bundle=candidate,
         baseline=baseline,
-        mode="baseline_delta" if base_outside is not None else "absolute",
+        mode="baseline_delta" if base_total_outside is not None else "absolute",
         evidence_sources=["stderr.log"],
         details=details,
     )
