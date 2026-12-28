@@ -173,6 +173,12 @@ def _make_rich_frame_inspect(
     hdr_nan: int = 0,
     include_sentinel_scratch: bool = True,
     include_unused_swap_depth: bool = True,
+    graphics_kind: str = "graphics",
+    present_reads_presented: bool = False,
+    include_shadow_and_gi: bool = False,
+    gi_nan: int = 0,
+    shadow_active: bool = True,
+    include_r8_mask_color: bool = False,
 ) -> dict[str, Any]:
     """Build a realistic multi-pass frame_inspect dict with configurable ID shifts."""
     o = id_offset
@@ -184,6 +190,11 @@ def _make_rich_frame_inspect(
     t_gb2 = 33 + o
     t_hdr = 41 + o
     t_comp = 51 + o
+    t_r8_mask = 55 + o
+    t_shadow_sq = 61 + o
+    t_shadow_rect = 62 + o
+    t_gi_hdr = 71 + o
+    t_gi_int = 72 + o
     t_scratch = 90 + o
 
     def _patch(max_v: float, *, nan_c: int = 0, nz: float = 100.0) -> dict[str, Any]:
@@ -375,10 +386,116 @@ def _make_rich_frame_inspect(
             }
         )
 
+    if include_r8_mask_color:
+        targets.append(
+            {
+                "tex_id": t_r8_mask,
+                "role": "color",
+                "width": _W,
+                "height": _H,
+                "sample_count": 1,
+                "format": "R8Unorm",
+                "tracked_state": "uav",
+                "skip_reason": None,
+                "patches": [_patch(0.5)],
+                "depth_summary": None,
+                "integer_summary": None,
+                "png_file": None,
+                "png_skip_reason": None,
+            }
+        )
+
+    if include_shadow_and_gi:
+        sh_max = 0.85 if shadow_active else 0.0
+        targets.extend(
+            [
+                {
+                    "tex_id": t_shadow_sq,
+                    "role": "depth",
+                    "width": 512,
+                    "height": 512,
+                    "sample_count": 1,
+                    "format": "D16Unorm",
+                    "tracked_state": "depth_write",
+                    "skip_reason": None,
+                    "patches": [],
+                    "depth_summary": {
+                        "kind": "depth",
+                        "pixel_count": 256,
+                        "min_depth": 0.0,
+                        "max_depth": sh_max,
+                        "center_depth": 0.5 * sh_max,
+                        "non_clear_vs_0_pct": 50.0 if shadow_active else 0.0,
+                        "non_clear_vs_1_pct": 100.0,
+                        "nan_count": 0,
+                        "inf_count": 0,
+                    },
+                    "integer_summary": None,
+                    "png_file": None,
+                    "png_skip_reason": None,
+                },
+                {
+                    "tex_id": t_shadow_rect,
+                    "role": "depth",
+                    "width": 512,
+                    "height": 1024,
+                    "sample_count": 1,
+                    "format": "D16Unorm",
+                    "tracked_state": "depth_write",
+                    "skip_reason": None,
+                    "patches": [],
+                    "depth_summary": {
+                        "kind": "depth",
+                        "pixel_count": 256,
+                        "min_depth": 0.0,
+                        "max_depth": sh_max,
+                        "center_depth": 0.5 * sh_max,
+                        "non_clear_vs_0_pct": 50.0 if shadow_active else 0.0,
+                        "non_clear_vs_1_pct": 100.0,
+                        "nan_count": 0,
+                        "inf_count": 0,
+                    },
+                    "integer_summary": None,
+                    "png_file": None,
+                    "png_skip_reason": None,
+                },
+                {
+                    "tex_id": t_gi_hdr,
+                    "role": "hdr_color",
+                    "width": 256,
+                    "height": 256,
+                    "sample_count": 1,
+                    "format": "R16G16B16A16Float",
+                    "tracked_state": "uav",
+                    "skip_reason": None,
+                    "patches": [_patch(0.6 if shadow_active else 0.0, nan_c=gi_nan)],
+                    "depth_summary": None,
+                    "integer_summary": None,
+                    "png_file": None,
+                    "png_skip_reason": None,
+                },
+                {
+                    "tex_id": t_gi_int,
+                    "role": "integer",
+                    "width": 128,
+                    "height": 128,
+                    "sample_count": 1,
+                    "format": "R32Uint",
+                    "tracked_state": "uav",
+                    "skip_reason": None,
+                    "patches": [],
+                    "depth_summary": None,
+                    "integer_summary": {"nonzero_count": 42 if shadow_active else 0},
+                    "png_file": None,
+                    "png_skip_reason": None,
+                },
+            ]
+        )
+
     passes: list[dict[str, Any]] = [
         {
             "pass_ordinal": 0,
-            "kind": "graphics",
+            "kind": graphics_kind,
             "submission_index": 0,
             "rtvs": [
                 {"tex_id": t_gb0, "width": _W, "height": _H, "format": "R8G8B8A8Unorm"},
@@ -388,8 +505,8 @@ def _make_rich_frame_inspect(
             "dsv": {"tex_id": t_main_depth, "width": _W, "height": _H, "format": "D32FloatS8Uint"},
             "writes": [t_main_depth, t_gb0, t_gb1, t_gb2],
             "reads": [],
-            "draw_count": 48,
-            "indirect_count": 0,
+            "draw_count": 32,
+            "indirect_count": 16,
             "dispatch_count": 0,
         }
     ]
@@ -401,11 +518,13 @@ def _make_rich_frame_inspect(
     ]
 
     if not truncated:
+        pres_writes = [] if present_reads_presented else [t_pres]
+        pres_reads = [t_pres] if present_reads_presented else [t_comp]
         passes.extend(
             [
                 {
                     "pass_ordinal": 1,
-                    "kind": "graphics",
+                    "kind": graphics_kind,
                     "submission_index": 0,
                     "rtvs": [
                         {"tex_id": t_hdr, "width": _W, "height": _H, "format": "R16G16B16A16Float"}
@@ -419,7 +538,7 @@ def _make_rich_frame_inspect(
                 },
                 {
                     "pass_ordinal": 2,
-                    "kind": "graphics",
+                    "kind": graphics_kind,
                     "submission_index": 0,
                     "rtvs": [{"tex_id": t_comp, "width": _W, "height": _H, "format": "R8G8B8A8Unorm"}],
                     "dsv": None,
@@ -435,14 +554,57 @@ def _make_rich_frame_inspect(
                     "submission_index": 0,
                     "rtvs": [],
                     "dsv": None,
-                    "writes": [t_pres],
-                    "reads": [t_comp],
+                    "writes": pres_writes,
+                    "reads": pres_reads,
                     "draw_count": 0,
                     "indirect_count": 0,
                     "dispatch_count": 0,
                 },
             ]
         )
+        if include_r8_mask_color:
+            passes.append(
+                {
+                    "pass_ordinal": 4,
+                    "kind": "compute",
+                    "submission_index": 0,
+                    "rtvs": [],
+                    "dsv": None,
+                    "writes": [t_r8_mask],
+                    "reads": [t_hdr],
+                    "draw_count": 0,
+                    "indirect_count": 0,
+                    "dispatch_count": 1,
+                }
+            )
+            passes.append(
+                {
+                    "pass_ordinal": 5,
+                    "kind": "clear",
+                    "submission_index": 0,
+                    "rtvs": [],
+                    "dsv": None,
+                    "writes": [t_r8_mask],
+                    "reads": [],
+                    "draw_count": 0,
+                    "indirect_count": 0,
+                    "dispatch_count": 0,
+                }
+            )
+            passes.append(
+                {
+                    "pass_ordinal": 6,
+                    "kind": "copy",
+                    "submission_index": 0,
+                    "rtvs": [],
+                    "dsv": None,
+                    "writes": [t_r8_mask],
+                    "reads": [t_comp],
+                    "draw_count": 0,
+                    "indirect_count": 0,
+                    "dispatch_count": 0,
+                }
+            )
         graph[0]["consumers"] = [1]
         graph[1]["consumers"] = [1]
         graph[2]["consumers"] = [1]
@@ -807,6 +969,292 @@ class TestVisualRegressionAnalyzer(unittest.TestCase):
                     f"{res.id} unexpectedly passed with no evidence",
                 )
                 self.assertEqual(res.verdict, Verdict.UNKNOWN.value, f"{res.id}: {res.verdict}")
+
+    def test_semantic_matching_real_producer_and_fixture_vocabularies(self) -> None:
+        # Real frame_inspect producer vocabulary: graphics_pass, compute, clear, copy, present.
+        fi_real = _make_rich_frame_inspect(
+            graphics_kind="graphics_pass",
+            present_reads_presented=True,
+            include_shadow_and_gi=True,
+            include_r8_mask_color=True,
+        )
+        m_real = reg_visual.match_semantic_targets(fi_real)
+        self.assertTrue(m_real["presented"]["matched"])
+        self.assertEqual(m_real["presented"]["source"], "role+present_pass")
+        self.assertTrue(m_real["main_depth"]["matched"])
+        self.assertEqual(m_real["main_depth"]["dsv_draws"], 48)
+        self.assertTrue(m_real["gbuffer_mrt"]["matched"])
+        self.assertEqual(m_real["gbuffer_mrt"]["count"], 3)
+        self.assertTrue(m_real["hdr_scene"]["matched"])
+        self.assertEqual(m_real["hdr_scene"]["rtv_draws"], 12)
+        self.assertTrue(m_real["hdr_scene"]["feeds_ldr"])
+        # RGB LDR format must outrank single-channel R8Unorm mask in compositor_ldr.
+        self.assertEqual(m_real["compositor_ldr"][0]["format"], "R8G8B8A8Unorm")
+        self.assertTrue(m_real["tonemapped_ldr"])
+        self.assertEqual(m_real["tonemapped_ldr"][0]["format"], "R8G8B8A8Unorm")
+        # Includes inactive non-screen-aspect unused swap depth (320x288, span=0) + 2 active shadows.
+        self.assertEqual(m_real["shadow_maps"]["count"], 3)
+        self.assertEqual(m_real["shadow_maps"]["active_count"], 2)
+        self.assertEqual(m_real["shadow_maps"]["buckets"], {"512x1024": 1, "512x512": 1})
+        self.assertEqual(m_real["gi_probes"]["count"], 2)
+        self.assertEqual(m_real["gi_probes"]["active_count"], 2)
+        self.assertEqual(m_real["gi_probes"]["nan_total"], 0)
+
+        # Synthetic fixtures.py vocabulary: draw, present.
+        fi_syn = make_synthetic_frame_inspect()
+        m_syn = reg_visual.match_semantic_targets(fi_syn)
+        self.assertTrue(m_syn["main_depth"]["matched"])
+        self.assertEqual(m_syn["main_depth"]["dsv_draws"], 42)
+        self.assertTrue(m_syn["hdr_scene"]["matched"])
+        self.assertEqual(m_syn["hdr_scene"]["rtv_draws"], 1)
+
+    def test_d10_warns_on_shadow_gi_and_mrt_regressions(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nyxia-reg-vis-d10-") as tmp:
+            root = Path(tmp)
+            pres_png, depth_png = _make_good_scene_bytes()
+            base_fi = _make_rich_frame_inspect(
+                graphics_kind="graphics_pass",
+                present_reads_presented=True,
+                include_shadow_and_gi=True,
+                shadow_active=True,
+                gi_nan=0,
+            )
+            cand_fi = _make_rich_frame_inspect(
+                graphics_kind="graphics_pass",
+                present_reads_presented=True,
+                include_shadow_and_gi=True,
+                shadow_active=False,
+                gi_nan=64,
+            )
+            base = _load_temp_bundle(root, "base", fi=base_fi, pres_png=pres_png, depth_png=depth_png)
+            cand = _load_temp_bundle(root, "cand", fi=cand_fi, pres_png=pres_png, depth_png=depth_png)
+            d10 = _by_id(reg_visual.evaluate(cand, base))["visual.shadow_and_gbuffer_health"]
+            self.assertEqual(d10.verdict, Verdict.WARN.value)
+            joined = " ".join(d10.details["warnings"])
+            self.assertIn("active shadow maps dropped", joined)
+            self.assertIn("active GI probe atlases dropped", joined)
+            self.assertIn("GI probe NaN count increased", joined)
+
+    def test_d5_and_d6_png_only_fallbacks(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nyxia-reg-vis-pngonly-") as tmp:
+            root = Path(tmp)
+            pres_png, good_depth_png = _make_good_scene_bytes()
+            flat_depth_png = make_synthetic_rgba_bytes(_W, _H, lambda x, y: (200, 200, 200, 255))
+            black_hdr_png = make_synthetic_rgba_bytes(_W, _H, lambda x, y: (0, 0, 0, 255))
+
+            def _strip_stats(fi: dict[str, Any], hdr_png_name: str) -> dict[str, Any]:
+                for t in fi["targets"]:
+                    if t.get("role") == "depth":
+                        t["depth_summary"] = None
+                    elif t.get("role") == "hdr_color" and t.get("format") == "R16G16B16A16Float":
+                        t["patches"] = []
+                        t["png_file"] = hdr_png_name
+                return fi
+
+            ok_fi = _strip_stats(_make_rich_frame_inspect(graphics_kind="graphics_pass"), "tex41_hdr.png")
+            ok_dir = make_synthetic_bundle(
+                root / "ok",
+                frame_inspect=ok_fi,
+                pngs={
+                    "frame_inspect/tex4_presented.png": pres_png,
+                    "frame_inspect/tex21_depth.png": good_depth_png,
+                    "frame_inspect/tex41_hdr.png": pres_png,
+                },
+            )
+            ok_by = _by_id(reg_visual.evaluate(load_bundle(ok_dir)))
+            self.assertEqual(ok_by["visual.collapsed_main_depth"].verdict, Verdict.PASS.value)
+            self.assertEqual(ok_by["visual.empty_or_nan_hdr_scene"].verdict, Verdict.PASS.value)
+            self.assertEqual(ok_by["visual.empty_or_nan_hdr_scene"].details["source"], "png")
+
+            bad_fi = _strip_stats(_make_rich_frame_inspect(graphics_kind="graphics_pass"), "tex41_hdr.png")
+            bad_dir = make_synthetic_bundle(
+                root / "bad",
+                frame_inspect=bad_fi,
+                pngs={
+                    "frame_inspect/tex4_presented.png": pres_png,
+                    "frame_inspect/tex21_depth.png": flat_depth_png,
+                    "frame_inspect/tex41_hdr.png": black_hdr_png,
+                },
+            )
+            bad_by = _by_id(reg_visual.evaluate(load_bundle(bad_dir)))
+            self.assertEqual(bad_by["visual.collapsed_main_depth"].verdict, Verdict.FAIL.value)
+            self.assertEqual(bad_by["visual.empty_or_nan_hdr_scene"].verdict, Verdict.FAIL.value)
+
+    def test_d11_differing_resolution_and_aspect_ratio_does_not_crash(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nyxia-reg-vis-aspect-") as tmp:
+            root = Path(tmp)
+            cand_pres, cand_depth = _make_good_scene_bytes(width=320, height=180)
+            base_pres, base_depth = _make_good_scene_bytes(width=320, height=256)
+            fi_c = _make_rich_frame_inspect(graphics_kind="graphics_pass")
+            fi_b = _make_rich_frame_inspect(graphics_kind="graphics_pass")
+            for t in fi_c["targets"]:
+                if t["role"] in ("presented", "depth", "color", "hdr_color") and t["width"] == _W:
+                    t["width"], t["height"] = 320, 180
+            for t in fi_b["targets"]:
+                if t["role"] in ("presented", "depth", "color", "hdr_color") and t["width"] == _W:
+                    t["width"], t["height"] = 320, 256
+            cand = _load_temp_bundle(root, "cand", fi=fi_c, pres_png=cand_pres, depth_png=cand_depth)
+            base = _load_temp_bundle(root, "base", fi=fi_b, pres_png=base_pres, depth_png=base_depth)
+            results = reg_visual.evaluate(cand, base, config={"profile": "live_dynamic"})
+            by_id = _by_id(results)
+            self.assertEqual(len(by_id), 11)
+            self.assertIn(
+                by_id["visual.baseline_perceptual_diff"].verdict,
+                (Verdict.PASS.value, Verdict.WARN.value, Verdict.FAIL.value),
+            )
+
+    def test_numpy_and_stdlib_parity_for_spikes_and_periodicity(self) -> None:
+        # Build a >65536-pixel buffer with a single bright/depth spike pixel.
+        w, h = 320, 256  # 81920 pixels > 65536 old stdlib stride threshold
+        buf = bytearray(w * h * 4)
+        spike_idx = (137 * w + 211) * 4
+        buf[spike_idx] = 127
+        buf[spike_idx + 1] = 0
+        buf[spike_idx + 2] = 0
+        buf[spike_idx + 3] = 255
+        raw = bytes(buf)
+
+        with mock.patch.object(reg_visual, "_HAS_NUMPY", False), mock.patch.object(
+            reg_visual, "_HAS_PIL", False
+        ):
+            d_std = reg_visual._extract_depth_plane_stats(w, h, raw)
+            mx_std = reg_visual._extract_rgb_max_from_png(w, h, raw)
+        self.assertAlmostEqual(d_std["span"], 127 / 255.0, places=5)
+        self.assertAlmostEqual(mx_std, 127 / 255.0, places=5)
+
+        if reg_visual._HAS_NUMPY and reg_visual._np is not None:
+            d_np = reg_visual._extract_depth_plane_stats(w, h, raw)
+            mx_np = reg_visual._extract_rgb_max_from_png(w, h, raw)
+            self.assertAlmostEqual(d_np["span"], d_std["span"], places=5)
+            self.assertAlmostEqual(mx_np, mx_std, places=5)
+
+            # Verify SSIM and periodicity crop match between numpy and stdlib on 512x512 scene.
+            pres_a, _ = _make_good_scene_bytes(width=512, height=512, shift_x=0)
+            pres_b, _ = _make_good_scene_bytes(width=512, height=512, shift_x=4)
+            from visual_check import decode_rgba_png as _dec
+
+            wa, ha, rgba_a = _dec(pres_a)
+            wb, hb, rgba_b = _dec(pres_b)
+            stats_np = reg_visual.analyze_rgba_image(wa, ha, rgba_a)
+            kw, kh, lum_a_np = reg_visual._rgba_to_lum_grid(wa, ha, rgba_a, 160, 160)
+            _, _, lum_b_np = reg_visual._rgba_to_lum_grid(wb, hb, rgba_b, 160, 160)
+            ssim_np = reg_visual._ssim_2d(lum_a_np, lum_b_np, kw, kh)
+            with mock.patch.object(reg_visual, "_HAS_NUMPY", False), mock.patch.object(
+                reg_visual, "_HAS_PIL", False
+            ):
+                stats_std = reg_visual.analyze_rgba_image(wa, ha, rgba_a)
+                kw_s, kh_s, lum_a_std = reg_visual._rgba_to_lum_grid(wa, ha, rgba_a, 160, 160)
+                _, _, lum_b_std = reg_visual._rgba_to_lum_grid(wb, hb, rgba_b, 160, 160)
+                ssim_std = reg_visual._ssim_2d(lum_a_std, lum_b_std, kw_s, kh_s)
+            self.assertAlmostEqual(
+                stats_np["periodicity"]["spike_64"],
+                stats_std["periodicity"]["spike_64"],
+                places=4,
+            )
+            self.assertAlmostEqual(ssim_np, ssim_std, places=4)
+
+    def test_malformed_frame_inspect_degrades_without_crashing(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nyxia-reg-vis-badfi-") as tmp:
+            root = Path(tmp)
+            bad_fi: dict[str, Any] = {
+                "truncated": False,
+                "skip_counter_deltas": {"unavailable_pso_draws": "not-an-int"},
+                "graph": [
+                    {"tex_id": 21, "producers": ["oops", True, 0], "consumers": ["bad"]},
+                    {"tex_id": {"unhashable": 1}, "producers": [0], "consumers": []},
+                    "not-a-dict",
+                ],
+                "passes": [
+                    {
+                        "pass_ordinal": True,
+                        "kind": "graphics_pass",
+                        "draw_count": "many",
+                        "indirect_count": {},
+                        "rtvs": "bad",
+                        "dsv": {"tex_id": 21},
+                        "writes": [21, {"bad": 1}],
+                        "reads": "bad",
+                    }
+                ],
+                "targets": [
+                    {
+                        "tex_id": 21,
+                        "role": "depth",
+                        "width": "wide",
+                        "height": 144,
+                        "format": "D32Float",
+                        "depth_summary": {
+                            "min_depth": 0.1,
+                            "max_depth": 0.9,
+                            "nan_count": "bad",
+                            "inf_count": None,
+                            "pixel_count": "lots",
+                        },
+                        "patches": "bad",
+                    },
+                    {
+                        "tex_id": {"unhashable": 2},
+                        "role": "hdr_color",
+                        "width": 160,
+                        "height": 144,
+                        "format": "R16G16B16A16Float",
+                    },
+                ],
+            }
+            bundle = load_bundle(make_synthetic_bundle(root / "bad", frame_inspect=bad_fi, pngs={}))
+            results = reg_visual.evaluate(bundle)
+            self.assertEqual(len(results), 10)
+            by_id = _by_id(results)
+            self.assertEqual(by_id["visual.periodic_dither_64x64"].verdict, Verdict.UNKNOWN.value)
+
+    def test_no_frame_inspect_fallback_ignores_depth_png(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nyxia-reg-vis-fallback-") as tmp:
+            root = Path(tmp)
+            _, depth_png = _make_good_scene_bytes()
+            green_png = make_synthetic_rgba_bytes(_W, _H, lambda x, y: (0, 140, 0, 255))
+
+            # Only a depth PNG inside frame_inspect/: must NOT be treated as presented.
+            only_depth_dir = make_synthetic_bundle(
+                root / "only_depth",
+                frame_inspect=None,
+                pngs={"frame_inspect/tex21_depth.png": depth_png},
+            )
+            only_depth_by = _by_id(reg_visual.evaluate(load_bundle(only_depth_dir)))
+            for cid in (
+                "visual.periodic_dither_64x64",
+                "visual.uniform_or_channel_collapse",
+                "visual.empty_or_near_black_present",
+                "visual.checkerboard_16x9",
+            ):
+                self.assertEqual(only_depth_by[cid].verdict, Verdict.UNKNOWN.value, cid)
+
+            # Both depth and presented PNG present: must pick presented (fails D2 on solid green).
+            both_dir = make_synthetic_bundle(
+                root / "both",
+                frame_inspect=None,
+                pngs={
+                    "frame_inspect/tex21_depth.png": depth_png,
+                    "frame_inspect/tex4_presented.png": green_png,
+                },
+            )
+            both_by = _by_id(reg_visual.evaluate(load_bundle(both_dir)))
+            self.assertEqual(
+                both_by["visual.uniform_or_channel_collapse"].verdict, Verdict.FAIL.value
+            )
+
+            # last_frame.png fallback works when no tex*_presented.png is present.
+            last_dir = make_synthetic_bundle(
+                root / "last",
+                frame_inspect=None,
+                pngs={
+                    "frame_inspect/tex21_depth.png": depth_png,
+                    "last_frame.png": green_png,
+                },
+            )
+            last_by = _by_id(reg_visual.evaluate(load_bundle(last_dir)))
+            self.assertEqual(
+                last_by["visual.uniform_or_channel_collapse"].verdict, Verdict.FAIL.value
+            )
 
 
 if __name__ == "__main__":

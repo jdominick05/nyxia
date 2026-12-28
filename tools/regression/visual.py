@@ -10,7 +10,7 @@ from __future__ import annotations
 import math
 import statistics
 import sys
-from collections import deque
+from collections import Counter, deque
 from pathlib import Path
 from typing import Any
 
@@ -52,6 +52,8 @@ _HDR_RGB_FORMATS = frozenset(
 _LDR_COLOR_PREFIXES = ("R8G8B8A8Unorm", "B8G8R8A8Unorm", "R10G10B10A2Unorm")
 _PERIODS = (8, 16, 32, 64, 128)
 _LAG_OFFSETS = (1, 2, 4, 8, 9, 16, 32, 64, 128)
+_GRAPHICS_PASS_KINDS = frozenset({"graphics_pass", "graphics", "draw"})
+_PERIODICITY_CROP_MAX = 256
 _EPS = 1e-6
 
 PROFILE_THRESHOLDS: dict[str, dict[str, float | None]] = {
@@ -80,7 +82,39 @@ PROFILE_THRESHOLDS: dict[str, dict[str, float | None]] = {
 
 
 # ---------------------------------------------------------------------------
-# Format / Geometry Helpers
+# Safe Coercion / Format / Geometry Helpers
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
+def _is_valid_id(value: Any) -> bool:
+    if value is None or isinstance(value, bool):
+        return False
+    try:
+        hash(value)
+    except TypeError:
+        return False
+    return True
 
 
 def _is_ldr_format(fmt: str) -> bool:
@@ -104,7 +138,7 @@ def _depth_summary_values(target: dict[str, Any]) -> dict[str, float | int] | No
         return None
     min_d = ds.get("min_depth")
     max_d = ds.get("max_depth")
-    if min_d is None or max_d is None:
+    if min_d is None or max_d is None or isinstance(min_d, bool) or isinstance(max_d, bool):
         return None
     try:
         min_f = float(min_d)
@@ -114,8 +148,8 @@ def _depth_summary_values(target: dict[str, Any]) -> dict[str, float | int] | No
     center_d = ds.get("center_depth")
     nc0 = ds.get("non_clear_vs_0_pct", 0.0)
     nc1 = ds.get("non_clear_vs_1_pct", 0.0)
-    nan_c = int(ds.get("nan_count", 0) or 0)
-    inf_c = int(ds.get("inf_count", 0) or 0)
+    nan_c = _safe_int(ds.get("nan_count", 0))
+    inf_c = _safe_int(ds.get("inf_count", 0))
     finite_span = (
         abs(max_f - min_f) if (math.isfinite(min_f) and math.isfinite(max_f)) else 0.0
     )
@@ -123,12 +157,12 @@ def _depth_summary_values(target: dict[str, Any]) -> dict[str, float | int] | No
         "min_depth": min_f,
         "max_depth": max_f,
         "span": finite_span,
-        "center_depth": float(center_d) if center_d is not None else min_f,
-        "non_clear_vs_0_pct": float(nc0 or 0.0),
-        "non_clear_vs_1_pct": float(nc1 or 0.0),
+        "center_depth": _safe_float(center_d, min_f) if center_d is not None else min_f,
+        "non_clear_vs_0_pct": _safe_float(nc0, 0.0),
+        "non_clear_vs_1_pct": _safe_float(nc1, 0.0),
         "nan_count": nan_c,
         "inf_count": inf_c,
-        "pixel_count": int(ds.get("pixel_count", 0) or 0),
+        "pixel_count": _safe_int(ds.get("pixel_count", 0)),
     }
 
 
@@ -150,18 +184,26 @@ def _color_patch_summary(target: dict[str, Any]) -> dict[str, Any] | None:
         if not isinstance(stats, dict) or stats.get("kind") != "color":
             continue
         valid_patches += 1
-        pixel_count += int(stats.get("pixel_count", 0) or 0)
-        nan_count += int(stats.get("nan_count", 0) or 0)
-        inf_count += int(stats.get("inf_count", 0) or 0)
-        nonzero_pct_max = max(nonzero_pct_max, float(stats.get("nonzero_pct", 0.0) or 0.0))
+        pixel_count += _safe_int(stats.get("pixel_count", 0))
+        nan_count += _safe_int(stats.get("nan_count", 0))
+        inf_count += _safe_int(stats.get("inf_count", 0))
+        nonzero_pct_max = max(nonzero_pct_max, _safe_float(stats.get("nonzero_pct", 0.0)))
         mx = stats.get("max")
         if isinstance(mx, list) and len(mx) >= 3:
-            rgb_vals = [float(v) for v in mx[:3] if isinstance(v, (int, float)) and math.isfinite(float(v))]
+            rgb_vals = [
+                float(v)
+                for v in mx[:3]
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+            ]
             if rgb_vals:
                 max_rgb = max(max_rgb, max(rgb_vals))
         mn = stats.get("mean")
         if isinstance(mn, list) and len(mn) >= 3:
-            rgb_vals = [float(v) for v in mn[:3] if isinstance(v, (int, float)) and math.isfinite(float(v))]
+            rgb_vals = [
+                float(v)
+                for v in mn[:3]
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+            ]
             if rgb_vals:
                 mean_rgb_max_patch = max(mean_rgb_max_patch, max(rgb_vals))
     if valid_patches == 0:
@@ -182,8 +224,8 @@ def _target_nan_inf(target: dict[str, Any]) -> tuple[int, int]:
     inf_c = 0
     ds = target.get("depth_summary")
     if isinstance(ds, dict):
-        nan_c += int(ds.get("nan_count", 0) or 0)
-        inf_c += int(ds.get("inf_count", 0) or 0)
+        nan_c += _safe_int(ds.get("nan_count", 0))
+        inf_c += _safe_int(ds.get("inf_count", 0))
     patches = target.get("patches")
     if isinstance(patches, list):
         for patch in patches:
@@ -191,8 +233,8 @@ def _target_nan_inf(target: dict[str, Any]) -> tuple[int, int]:
                 continue
             stats = patch.get("stats")
             if isinstance(stats, dict):
-                nan_c += int(stats.get("nan_count", 0) or 0)
-                inf_c += int(stats.get("inf_count", 0) or 0)
+                nan_c += _safe_int(stats.get("nan_count", 0))
+                inf_c += _safe_int(stats.get("inf_count", 0))
     return nan_c, inf_c
 
 
@@ -207,8 +249,8 @@ def _public_target_summary(
         "matched": True,
         "confidence": confidence,
         "source": source,
-        "width": int(target.get("width", 0) or 0),
-        "height": int(target.get("height", 0) or 0),
+        "width": _safe_int(target.get("width", 0)),
+        "height": _safe_int(target.get("height", 0)),
         "format": str(target.get("format", "unknown")),
         "role": str(target.get("role", "unknown")),
         "has_png": bool(target.get("png_file")),
@@ -235,9 +277,9 @@ def _resolve_targets(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Classify frame targets semantically and return ``(public_summary, internal_refs)``."""
     truncated = bool(frame_inspect.get("truncated", False))
-    raw_targets = frame_inspect.get("targets") or []
-    raw_passes = frame_inspect.get("passes") or []
-    raw_graph = frame_inspect.get("graph") or []
+    raw_targets = _safe_list(frame_inspect.get("targets"))
+    raw_passes = _safe_list(frame_inspect.get("passes"))
+    raw_graph = _safe_list(frame_inspect.get("graph"))
 
     targets_by_id: dict[Any, dict[str, Any]] = {}
     targets_list: list[dict[str, Any]] = []
@@ -245,7 +287,7 @@ def _resolve_targets(
         if not isinstance(t, dict):
             continue
         tid = t.get("tex_id")
-        if tid is not None:
+        if _is_valid_id(tid):
             targets_by_id[tid] = t
         targets_list.append(t)
 
@@ -255,10 +297,20 @@ def _resolve_targets(
         if not isinstance(entry, dict):
             continue
         tid = entry.get("tex_id")
-        if tid is None:
+        if not _is_valid_id(tid):
             continue
-        producers.setdefault(tid, set()).update(int(p) for p in (entry.get("producers") or []))
-        consumers.setdefault(tid, set()).update(int(c) for c in (entry.get("consumers") or []))
+        for p_ord in _safe_list(entry.get("producers")):
+            if not isinstance(p_ord, bool):
+                try:
+                    producers.setdefault(tid, set()).add(int(p_ord))
+                except (TypeError, ValueError):
+                    continue
+        for c_ord in _safe_list(entry.get("consumers")):
+            if not isinstance(c_ord, bool):
+                try:
+                    consumers.setdefault(tid, set()).add(int(c_ord))
+                except (TypeError, ValueError):
+                    continue
 
     dsv_draws: dict[Any, int] = {}
     dsv_passes: dict[Any, int] = {}
@@ -271,31 +323,36 @@ def _resolve_targets(
     for p in raw_passes:
         if not isinstance(p, dict):
             continue
-        pord = p.get("pass_ordinal")
-        if isinstance(pord, int):
+        raw_pord = p.get("pass_ordinal")
+        pord = raw_pord if (isinstance(raw_pord, int) and not isinstance(raw_pord, bool)) else None
+        if pord is not None:
             passes_by_ord[pord] = p
         kind = str(p.get("kind", ""))
-        draws = int(p.get("draw_count", 0) or 0) + int(p.get("indirect_count", 0) or 0)
-        for wid in p.get("writes") or []:
-            if isinstance(pord, int):
+        draws = _safe_int(p.get("draw_count", 0)) + _safe_int(p.get("indirect_count", 0))
+        writes = _safe_list(p.get("writes"))
+        reads = _safe_list(p.get("reads"))
+        for wid in writes:
+            if pord is not None and _is_valid_id(wid):
                 producers.setdefault(wid, set()).add(pord)
-        for rid in p.get("reads") or []:
-            if isinstance(pord, int):
+        for rid in reads:
+            if pord is not None and _is_valid_id(rid):
                 consumers.setdefault(rid, set()).add(pord)
         if kind == "present":
-            for rid in p.get("reads") or []:
-                present_read_ids.add(rid)
+            for rid in reads:
+                if _is_valid_id(rid):
+                    present_read_ids.add(rid)
         if kind == "compute":
-            for wid in p.get("writes") or []:
-                cs_writes[wid] = cs_writes.get(wid, 0) + 1
-        if kind in ("graphics", "draw"):
+            for wid in writes:
+                if _is_valid_id(wid):
+                    cs_writes[wid] = cs_writes.get(wid, 0) + 1
+        if kind in _GRAPHICS_PASS_KINDS:
             dsv = p.get("dsv")
-            if isinstance(dsv, dict) and dsv.get("tex_id") is not None:
+            if isinstance(dsv, dict) and _is_valid_id(dsv.get("tex_id")):
                 dtid = dsv["tex_id"]
                 dsv_draws[dtid] = dsv_draws.get(dtid, 0) + draws
                 dsv_passes[dtid] = dsv_passes.get(dtid, 0) + 1
-            for rtv in p.get("rtvs") or []:
-                if isinstance(rtv, dict) and rtv.get("tex_id") is not None:
+            for rtv in _safe_list(p.get("rtvs")):
+                if isinstance(rtv, dict) and _is_valid_id(rtv.get("tex_id")):
                     rtid = rtv["tex_id"]
                     rtv_draws[rtid] = rtv_draws.get(rtid, 0) + draws
                     rtv_passes[rtid] = rtv_passes.get(rtid, 0) + 1
@@ -306,26 +363,30 @@ def _resolve_targets(
     pres_candidates = [
         t
         for t in targets_list
-        if t.get("role") == "presented" or t.get("tex_id") in present_read_ids
+        if t.get("role") == "presented"
+        or (_is_valid_id(t.get("tex_id")) and t.get("tex_id") in present_read_ids)
     ]
     if pres_candidates:
         pres_candidates.sort(
             key=lambda t: (
                 t.get("role") == "presented",
-                t.get("tex_id") in present_read_ids,
+                _is_valid_id(t.get("tex_id")) and t.get("tex_id") in present_read_ids,
                 bool(t.get("png_file")),
-                int(t.get("width", 0) or 0) * int(t.get("height", 0) or 0),
+                _safe_int(t.get("width", 0)) * _safe_int(t.get("height", 0)),
             ),
             reverse=True,
         )
         presented_t = pres_candidates[0]
         in_role = presented_t.get("role") == "presented"
-        in_pass = presented_t.get("tex_id") in present_read_ids
+        in_pass = (
+            _is_valid_id(presented_t.get("tex_id"))
+            and presented_t.get("tex_id") in present_read_ids
+        )
         presented_source = (
             "role+present_pass" if (in_role and in_pass) else ("role" if in_role else "present_pass")
         )
     pres_res = (
-        (int(presented_t.get("width", 0) or 0), int(presented_t.get("height", 0) or 0))
+        (_safe_int(presented_t.get("width", 0)), _safe_int(presented_t.get("height", 0)))
         if presented_t is not None
         else None
     )
@@ -335,18 +396,22 @@ def _resolve_targets(
     main_depth_conf = "high"
     depth_candidates = [t for t in targets_list if t.get("role") == "depth"]
     if depth_candidates:
-        any_dsv_draws = any(dsv_draws.get(t.get("tex_id"), 0) > 0 for t in depth_candidates)
+        any_dsv_draws = any(
+            dsv_draws.get(t.get("tex_id"), 0) > 0
+            for t in depth_candidates
+            if _is_valid_id(t.get("tex_id"))
+        )
 
         def _depth_rank(t: dict[str, Any]) -> tuple[Any, ...]:
-            tid = t.get("tex_id")
-            w = int(t.get("width", 0) or 0)
-            h = int(t.get("height", 0) or 0)
+            tid = t.get("tex_id") if _is_valid_id(t.get("tex_id")) else None
+            w = _safe_int(t.get("width", 0))
+            h = _safe_int(t.get("height", 0))
             fmt = str(t.get("format", ""))
             dsum = _depth_summary_values(t)
             span = float(dsum["span"]) if dsum is not None else 0.0
-            dd = dsv_draws.get(tid, 0)
-            cons = len(consumers.get(tid, ()))
-            dp = dsv_passes.get(tid, 0)
+            dd = dsv_draws.get(tid, 0) if tid is not None else 0
+            cons = len(consumers.get(tid, ())) if tid is not None else 0
+            dp = dsv_passes.get(tid, 0) if tid is not None else 0
             if truncated and not any_dsv_draws:
                 return (
                     fmt in _DEPTH_HIGH_FORMATS,
@@ -369,16 +434,22 @@ def _resolve_targets(
 
         depth_candidates.sort(key=_depth_rank, reverse=True)
         main_depth_t = depth_candidates[0]
+        md_tid = main_depth_t.get("tex_id") if _is_valid_id(main_depth_t.get("tex_id")) else None
         if truncated and not any_dsv_draws:
             main_depth_conf = "degraded_truncated"
-        elif dsv_draws.get(main_depth_t.get("tex_id"), 0) == 0 and len(
-            consumers.get(main_depth_t.get("tex_id"), ())
-        ) == 0:
+        elif (
+            md_tid is None
+            or (dsv_draws.get(md_tid, 0) == 0 and len(consumers.get(md_tid, ())) == 0)
+        ):
             main_depth_conf = "low_no_activity"
 
-    main_depth_id = main_depth_t.get("tex_id") if main_depth_t is not None else None
+    main_depth_id = (
+        main_depth_t.get("tex_id")
+        if main_depth_t is not None and _is_valid_id(main_depth_t.get("tex_id"))
+        else None
+    )
     render_res = (
-        (int(main_depth_t.get("width", 0) or 0), int(main_depth_t.get("height", 0) or 0))
+        (_safe_int(main_depth_t.get("width", 0)), _safe_int(main_depth_t.get("height", 0)))
         if main_depth_t is not None
         else pres_res
     )
@@ -386,20 +457,30 @@ def _resolve_targets(
     # 3. gbuffer_mrt (multi-RTV group, preferring >= 3 RTVs written alongside main_depth)
     mrt_groups: dict[tuple[Any, ...], dict[str, Any]] = {}
     for p in raw_passes:
-        if not isinstance(p, dict) or str(p.get("kind", "")) not in ("graphics", "draw"):
+        if not isinstance(p, dict) or str(p.get("kind", "")) not in _GRAPHICS_PASS_KINDS:
             continue
-        rtvs = [r for r in (p.get("rtvs") or []) if isinstance(r, dict) and r.get("tex_id") is not None]
+        rtvs = [
+            r
+            for r in _safe_list(p.get("rtvs"))
+            if isinstance(r, dict) and _is_valid_id(r.get("tex_id"))
+        ]
         if len(rtvs) < 2:
             continue
-        key = tuple(sorted(r["tex_id"] for r in rtvs))
-        weight = max(int(p.get("draw_count", 0) or 0) + int(p.get("indirect_count", 0) or 0), 1)
+        try:
+            key = tuple(sorted(r["tex_id"] for r in rtvs))
+        except TypeError:
+            key = tuple(sorted((str(type(r["tex_id"]).__name__), str(r["tex_id"])) for r in rtvs))
+        weight = max(_safe_int(p.get("draw_count", 0)) + _safe_int(p.get("indirect_count", 0)), 1)
         dsv = p.get("dsv")
-        uses_main_depth = isinstance(dsv, dict) and dsv.get("tex_id") == main_depth_id
+        uses_main_depth = (
+            isinstance(dsv, dict) and _is_valid_id(dsv.get("tex_id")) and dsv.get("tex_id") == main_depth_id
+        )
         entry = mrt_groups.get(key)
         if entry is None:
-            dims = {(int(r.get("width", 0) or 0), int(r.get("height", 0) or 0)) for r in rtvs}
+            dims = {(_safe_int(r.get("width", 0)), _safe_int(r.get("height", 0))) for r in rtvs}
             mrt_groups[key] = {
-                "ids": key,
+                "ids": tuple(r["tex_id"] for r in rtvs),
+                "unique_ids": {r["tex_id"] for r in rtvs},
                 "rtvs": rtvs,
                 "weight": weight,
                 "uniform_dims": len(dims) == 1,
@@ -418,38 +499,42 @@ def _resolve_targets(
             key=lambda g: (
                 g["all_render_res"],
                 g["uses_main_depth"],
-                len(g["ids"]) >= 3,
+                len(g["unique_ids"]) >= 3,
                 g["uniform_dims"],
-                len(g["ids"]),
+                len(g["unique_ids"]),
                 g["weight"],
             ),
             reverse=True,
         )
         best_group = ranked_groups[0]
-        gbuffer_ids = set(best_group["ids"])
-        for tid in best_group["ids"]:
+        gbuffer_ids = set(best_group["unique_ids"])
+        for tid in best_group["unique_ids"]:
             tgt = targets_by_id.get(tid)
             if tgt is not None:
                 gbuffer_targets.append(tgt)
         gbuffer_targets.sort(
             key=lambda t: (
                 str(t.get("format", "")),
-                int(t.get("width", 0) or 0),
-                int(t.get("height", 0) or 0),
+                _safe_int(t.get("width", 0)),
+                _safe_int(t.get("height", 0)),
             )
         )
 
     # 4. hdr_scene (singleton pre-tonemap HDR color buffer)
     def _feeds_ldr(tid: Any) -> bool:
+        if not _is_valid_id(tid):
+            return False
         for pord in consumers.get(tid, ()):
             p = passes_by_ord.get(pord)
             if not isinstance(p, dict):
                 continue
-            for wid in p.get("writes") or []:
+            for wid in _safe_list(p.get("writes")):
+                if not _is_valid_id(wid):
+                    continue
                 wt = targets_by_id.get(wid)
                 if not isinstance(wt, dict):
                     continue
-                wdims = (int(wt.get("width", 0) or 0), int(wt.get("height", 0) or 0))
+                wdims = (_safe_int(wt.get("width", 0)), _safe_int(wt.get("height", 0)))
                 if (
                     wt.get("role") in ("color", "presented")
                     or _is_ldr_format(str(wt.get("format", "")))
@@ -461,18 +546,18 @@ def _resolve_targets(
         t
         for t in targets_list
         if (t.get("role") == "hdr_color" or str(t.get("format", "")) in _HDR_RGB_FORMATS)
-        and t.get("tex_id") not in gbuffer_ids
+        and not (_is_valid_id(t.get("tex_id")) and t.get("tex_id") in gbuffer_ids)
     ]
     hdr_scene_t: dict[str, Any] | None = None
     hdr_scene_conf = "high"
     fallback_hdr_targets: list[dict[str, Any]] = []
     if hdr_candidates:
         def _hdr_rank(t: dict[str, Any]) -> tuple[Any, ...]:
-            tid = t.get("tex_id")
-            w = int(t.get("width", 0) or 0)
-            h = int(t.get("height", 0) or 0)
+            tid = t.get("tex_id") if _is_valid_id(t.get("tex_id")) else None
+            w = _safe_int(t.get("width", 0))
+            h = _safe_int(t.get("height", 0))
             fmt = str(t.get("format", ""))
-            activity = rtv_draws.get(tid, 0) + cs_writes.get(tid, 0)
+            activity = (rtv_draws.get(tid, 0) + cs_writes.get(tid, 0)) if tid is not None else 0
             return (
                 fmt in _HDR_RGB_FORMATS,
                 (w, h) in {render_res, pres_res},
@@ -480,21 +565,23 @@ def _resolve_targets(
                 activity > 0,
                 _feeds_ldr(tid),
                 activity,
-                len(consumers.get(tid, ())),
+                len(consumers.get(tid, ())) if tid is not None else 0,
                 w * h,
             )
 
         hdr_candidates.sort(key=_hdr_rank, reverse=True)
         top_hdr = hdr_candidates[0]
-        top_tid = top_hdr.get("tex_id")
-        top_activity = rtv_draws.get(top_tid, 0) + cs_writes.get(top_tid, 0)
+        top_tid = top_hdr.get("tex_id") if _is_valid_id(top_hdr.get("tex_id")) else None
+        top_activity = (
+            (rtv_draws.get(top_tid, 0) + cs_writes.get(top_tid, 0)) if top_tid is not None else 0
+        )
         if truncated and top_activity == 0:
             hdr_scene_conf = "degraded_truncated"
             fallback_hdr_targets = [
                 t
                 for t in hdr_candidates
                 if str(t.get("format", "")) in _HDR_RGB_FORMATS
-                and (int(t.get("width", 0) or 0), int(t.get("height", 0) or 0))
+                and (_safe_int(t.get("width", 0)), _safe_int(t.get("height", 0)))
                 in {render_res, pres_res}
             ]
             # Leave hdr_scene unmatched when truncated with no active producer evidence.
@@ -507,30 +594,44 @@ def _resolve_targets(
         hdr_scene_conf = "degraded_truncated"
 
     # Secondary render-res HDR RGB targets (for NaN/Inf scanning)
-    matched_hdr_id = hdr_scene_t.get("tex_id") if hdr_scene_t is not None else None
+    matched_hdr_id = (
+        hdr_scene_t.get("tex_id")
+        if hdr_scene_t is not None and _is_valid_id(hdr_scene_t.get("tex_id"))
+        else None
+    )
     secondary_hdr_targets = [
         t
         for t in hdr_candidates
-        if t.get("tex_id") != matched_hdr_id
+        if (t.get("tex_id") if _is_valid_id(t.get("tex_id")) else None) != matched_hdr_id
         and str(t.get("format", "")) in _HDR_RGB_FORMATS
-        and (int(t.get("width", 0) or 0), int(t.get("height", 0) or 0)) in {render_res, pres_res}
+        and (_safe_int(t.get("width", 0)), _safe_int(t.get("height", 0))) in {render_res, pres_res}
     ]
 
     # 5. tonemapped_ldr / compositor_ldr
     hdr_consumer_passes = consumers.get(matched_hdr_id, set()) if matched_hdr_id is not None else set()
+    pres_tid = (
+        presented_t.get("tex_id")
+        if presented_t is not None and _is_valid_id(presented_t.get("tex_id"))
+        else None
+    )
     ldr_candidates = [
         t
         for t in targets_list
         if t.get("role") == "color"
-        and t.get("tex_id") != (presented_t.get("tex_id") if presented_t else None)
-        and t.get("tex_id") not in gbuffer_ids
-        and (int(t.get("width", 0) or 0), int(t.get("height", 0) or 0)) in {render_res, pres_res}
+        and (t.get("tex_id") if _is_valid_id(t.get("tex_id")) else None) != pres_tid
+        and not (_is_valid_id(t.get("tex_id")) and t.get("tex_id") in gbuffer_ids)
+        and (_safe_int(t.get("width", 0)), _safe_int(t.get("height", 0))) in {render_res, pres_res}
     ]
     ldr_candidates.sort(
         key=lambda t: (
-            rtv_passes.get(t.get("tex_id"), 0) + cs_writes.get(t.get("tex_id"), 0),
-            rtv_draws.get(t.get("tex_id"), 0),
-            len(consumers.get(t.get("tex_id"), ())),
+            _is_ldr_format(str(t.get("format", ""))),
+            (
+                rtv_passes.get(t.get("tex_id"), 0) + cs_writes.get(t.get("tex_id"), 0)
+                if _is_valid_id(t.get("tex_id"))
+                else 0
+            ),
+            rtv_draws.get(t.get("tex_id"), 0) if _is_valid_id(t.get("tex_id")) else 0,
+            len(consumers.get(t.get("tex_id"), ())) if _is_valid_id(t.get("tex_id")) else 0,
         ),
         reverse=True,
     )
@@ -538,7 +639,8 @@ def _resolve_targets(
     tonemapped_ldr_targets = [
         t
         for t in ldr_candidates
-        if producers.get(t.get("tex_id"), set()) & hdr_consumer_passes
+        if _is_valid_id(t.get("tex_id"))
+        and (producers.get(t.get("tex_id"), set()) & hdr_consumer_passes)
     ]
 
     # 6. shadow_maps
@@ -546,10 +648,11 @@ def _resolve_targets(
     shadow_active: list[dict[str, Any]] = []
     shadow_buckets: dict[str, int] = {}
     for t in targets_list:
-        if t.get("role") != "depth" or t.get("tex_id") == main_depth_id:
+        tid = t.get("tex_id") if _is_valid_id(t.get("tex_id")) else None
+        if t.get("role") != "depth" or (tid is not None and tid == main_depth_id):
             continue
-        w = int(t.get("width", 0) or 0)
-        h = int(t.get("height", 0) or 0)
+        w = _safe_int(t.get("width", 0))
+        h = _safe_int(t.get("height", 0))
         fmt = str(t.get("format", ""))
         if min(w, h) < 256:
             continue
@@ -564,7 +667,7 @@ def _resolve_targets(
         shadow_candidates.append(t)
         dsum = _depth_summary_values(t)
         span = float(dsum["span"]) if dsum is not None else 0.0
-        if dsv_draws.get(t.get("tex_id"), 0) > 0 or span > 1e-5:
+        if (tid is not None and dsv_draws.get(tid, 0) > 0) or span > 1e-5:
             shadow_active.append(t)
             bkey = f"{min(w, h)}x{max(w, h)}"
             shadow_buckets[bkey] = shadow_buckets.get(bkey, 0) + 1
@@ -576,8 +679,8 @@ def _resolve_targets(
     for t in targets_list:
         if t.get("role") not in ("hdr_color", "integer"):
             continue
-        w = int(t.get("width", 0) or 0)
-        h = int(t.get("height", 0) or 0)
+        w = _safe_int(t.get("width", 0))
+        h = _safe_int(t.get("height", 0))
         if _is_pow2_square(w, h) and 64 <= w <= 2048:
             gi_probes.append(t)
             nan_c, _ = _target_nan_inf(t)
@@ -585,20 +688,22 @@ def _resolve_targets(
             ps = _color_patch_summary(t)
             isum = t.get("integer_summary")
             if (ps is not None and ps["max_rgb"] > 1e-4) or (
-                isinstance(isum, dict) and int(isum.get("nonzero_count", 0) or 0) > 0
+                isinstance(isum, dict) and _safe_int(isum.get("nonzero_count", 0)) > 0
             ):
                 gi_active += 1
 
     # Unmatched / other targets (e.g. sentinel-NaN scratch buffers)
     primary_ids: set[Any] = set(gbuffer_ids)
     for t in (presented_t, main_depth_t, hdr_scene_t):
-        if t is not None and t.get("tex_id") is not None:
+        if t is not None and _is_valid_id(t.get("tex_id")):
             primary_ids.add(t.get("tex_id"))
     for grp in (secondary_hdr_targets, shadow_candidates, gi_probes, compositor_ldr_targets):
         for t in grp:
-            if t.get("tex_id") is not None:
+            if _is_valid_id(t.get("tex_id")):
                 primary_ids.add(t.get("tex_id"))
-    other_targets = [t for t in targets_list if t.get("tex_id") not in primary_ids]
+    other_targets = [
+        t for t in targets_list if not (_is_valid_id(t.get("tex_id")) and t.get("tex_id") in primary_ids)
+    ]
     other_nan_total = 0
     other_inf_total = 0
     for t in other_targets:
@@ -619,8 +724,8 @@ def _resolve_targets(
                 confidence=main_depth_conf,
                 source="role+depth_rank",
                 extra={
-                    "dsv_draws": dsv_draws.get(main_depth_t.get("tex_id"), 0),
-                    "consumers": len(consumers.get(main_depth_t.get("tex_id"), ())),
+                    "dsv_draws": dsv_draws.get(main_depth_id, 0) if main_depth_id is not None else 0,
+                    "consumers": len(consumers.get(main_depth_id, ())) if main_depth_id is not None else 0,
                 },
             )
             if main_depth_t is not None
@@ -631,8 +736,8 @@ def _resolve_targets(
                 "matched": True,
                 "confidence": "high",
                 "count": len(gbuffer_targets),
-                "width": int(gbuffer_targets[0].get("width", 0) or 0),
-                "height": int(gbuffer_targets[0].get("height", 0) or 0),
+                "width": _safe_int(gbuffer_targets[0].get("width", 0)),
+                "height": _safe_int(gbuffer_targets[0].get("height", 0)),
                 "formats": [str(t.get("format", "")) for t in gbuffer_targets],
             }
             if gbuffer_targets
@@ -644,10 +749,10 @@ def _resolve_targets(
                 confidence=hdr_scene_conf,
                 source="role+pass_graph",
                 extra={
-                    "rtv_draws": rtv_draws.get(hdr_scene_t.get("tex_id"), 0),
-                    "cs_writes": cs_writes.get(hdr_scene_t.get("tex_id"), 0),
-                    "consumers": len(consumers.get(hdr_scene_t.get("tex_id"), ())),
-                    "feeds_ldr": _feeds_ldr(hdr_scene_t.get("tex_id")),
+                    "rtv_draws": rtv_draws.get(matched_hdr_id, 0) if matched_hdr_id is not None else 0,
+                    "cs_writes": cs_writes.get(matched_hdr_id, 0) if matched_hdr_id is not None else 0,
+                    "consumers": len(consumers.get(matched_hdr_id, ())) if matched_hdr_id is not None else 0,
+                    "feeds_ldr": _feeds_ldr(matched_hdr_id),
                 },
             )
             if hdr_scene_t is not None
@@ -660,8 +765,8 @@ def _resolve_targets(
             _public_target_summary(
                 t,
                 extra={
-                    "rtv_passes": rtv_passes.get(t.get("tex_id"), 0),
-                    "cs_writes": cs_writes.get(t.get("tex_id"), 0),
+                    "rtv_passes": rtv_passes.get(t.get("tex_id"), 0) if _is_valid_id(t.get("tex_id")) else 0,
+                    "cs_writes": cs_writes.get(t.get("tex_id"), 0) if _is_valid_id(t.get("tex_id")) else 0,
                 },
             )
             for t in tonemapped_ldr_targets
@@ -670,8 +775,8 @@ def _resolve_targets(
             _public_target_summary(
                 t,
                 extra={
-                    "rtv_passes": rtv_passes.get(t.get("tex_id"), 0),
-                    "cs_writes": cs_writes.get(t.get("tex_id"), 0),
+                    "rtv_passes": rtv_passes.get(t.get("tex_id"), 0) if _is_valid_id(t.get("tex_id")) else 0,
+                    "cs_writes": cs_writes.get(t.get("tex_id"), 0) if _is_valid_id(t.get("tex_id")) else 0,
                 },
             )
             for t in compositor_ldr_targets
@@ -945,9 +1050,10 @@ def _analyze_rgba_numpy(width: int, height: int, rgba: bytes) -> dict[str, Any]:
     )
     uniq128_rgb = int(np.unique(packed).size)
 
-    # Full-res center crop (<= 1024x1024) for periodicity/dither/1px-checkerboard
-    crop_h = min(ah, 1024)
-    crop_w = min(aw, 1024)
+    # Full-res center crop (<= _PERIODICITY_CROP_MAX) for periodicity/dither/1px-checkerboard
+    # Matches the stdlib path so numpy and stdlib emit identical D1/D4 verdicts.
+    crop_h = min(ah, _PERIODICITY_CROP_MAX)
+    crop_w = min(aw, _PERIODICITY_CROP_MAX)
     rcy = (ah - crop_h) // 2
     rcx = (aw - crop_w) // 2
     crop_rgb = act_rgb[rcy : rcy + crop_h, rcx : rcx + crop_w, :]
@@ -960,16 +1066,6 @@ def _analyze_rgba_numpy(width: int, height: int, rgba: bytes) -> dict[str, Any]:
     lag_x: dict[int, float] = {}
     lag_y: dict[int, float] = {}
     offsets = set(_LAG_OFFSETS)
-    for k in (
-        round(aw / 16),
-        round(aw / 32),
-        2 * round(aw / 16),
-        round(ah / 9),
-        round(ah / 18),
-        2 * round(ah / 9),
-    ):
-        if k > 0:
-            offsets.add(int(k))
 
     def _ac_x(arr2: Any, k: int) -> float | None:
         if k <= 0 or arr2.shape[1] <= k + 1:
@@ -1298,9 +1394,9 @@ def _analyze_rgba_stdlib(width: int, height: int, rgba: bytes) -> dict[str, Any]
             uniq_colors.add((mv[off] << 16) | (mv[off + 1] << 8) | mv[off + 2])
     uniq128_rgb = len(uniq_colors)
 
-    # Full-res center crop (<= 256x256 in stdlib) for periodicity & 1-2px checkerboard
-    crop_h = min(ah, 256)
-    crop_w = min(aw, 256)
+    # Full-res center crop (<= _PERIODICITY_CROP_MAX) for periodicity & 1-2px checkerboard
+    crop_h = min(ah, _PERIODICITY_CROP_MAX)
+    crop_w = min(aw, _PERIODICITY_CROP_MAX)
     rcy = ay0 + (ah - crop_h) // 2
     rcx = (aw - crop_w) // 2
     crop_ch: list[list[float]] = [[], [], []]
@@ -1525,38 +1621,32 @@ def _extract_depth_plane_stats(width: int, height: int, rgba: bytes) -> dict[str
             "nc0_pct": float(_np.mean(d > 1e-4) * 100.0),
             "nc1_pct": float(_np.mean(d < 1.0 - 1e-4) * 100.0),
         }
-    mv = memoryview(rgba)
-    step = 1 if n <= 65536 else max(1, n // 32768)
+    # Exact full-scan histogram over 8-bit red channel (matches numpy path exactly).
+    raw = rgba if isinstance(rgba, bytes) else bytes(rgba)
+    hist = Counter(raw[0::4])
     inv255 = 1.0 / 255.0
-    dmin = 1.0
-    dmax = 0.0
+    dmin = min(hist) * inv255
+    dmax = max(hist) * inv255
     dsum = 0.0
     dsq = 0.0
     nc0 = 0
     nc1 = 0
-    cnt = 0
-    for i in range(0, n, step):
-        v = mv[i * 4] * inv255
-        if v < dmin:
-            dmin = v
-        if v > dmax:
-            dmax = v
-        dsum += v
-        dsq += v * v
+    for byte_val, cnt in hist.items():
+        v = byte_val * inv255
+        dsum += v * cnt
+        dsq += v * v * cnt
         if v > 1e-4:
-            nc0 += 1
+            nc0 += cnt
         if v < 1.0 - 1e-4:
-            nc1 += 1
-        cnt += 1
-    cnt = max(1, cnt)
-    mean = dsum / cnt
+            nc1 += cnt
+    mean = dsum / n
     return {
         "min": dmin,
         "max": dmax,
         "span": dmax - dmin,
-        "std": math.sqrt(max(0.0, dsq / cnt - mean * mean)),
-        "nc0_pct": (nc0 / cnt) * 100.0,
-        "nc1_pct": (nc1 / cnt) * 100.0,
+        "std": math.sqrt(max(0.0, dsq / n - mean * mean)),
+        "nc0_pct": (nc0 / n) * 100.0,
+        "nc1_pct": (nc1 / n) * 100.0,
     }
 
 
@@ -1567,19 +1657,9 @@ def _extract_rgb_max_from_png(width: int, height: int, rgba: bytes) -> float:
     if _HAS_NUMPY and _np is not None:
         arr = _np.frombuffer(rgba, dtype=_np.uint8).reshape((height, width, 4))[:, :, :3]
         return float(arr.max()) / 255.0
-    mv = memoryview(rgba)
-    step = 1 if n <= 65536 else max(1, n // 32768)
-    mx = 0
-    for i in range(0, n, step):
-        off = i * 4
-        r, g, b = mv[off], mv[off + 1], mv[off + 2]
-        if r > mx:
-            mx = r
-        if g > mx:
-            mx = g
-        if b > mx:
-            mx = b
-    return mx / 255.0
+    # Exact full-scan RGB max via C-accelerated byte slicing (matches numpy path exactly).
+    raw = rgba if isinstance(rgba, bytes) else bytes(rgba)
+    return max(max(raw[0::4]), max(raw[1::4]), max(raw[2::4])) / 255.0
 
 
 def _rgba_to_lum_grid(
@@ -1590,8 +1670,8 @@ def _rgba_to_lum_grid(
     dh = max(1, int(round(height * scale)))
     if _HAS_NUMPY and _np is not None:
         arr = _np.frombuffer(rgba, dtype=_np.uint8).reshape((height, width, 4))
-        ys = _np.linspace(0, height - 1, dh).astype(_np.int32)
-        xs = _np.linspace(0, width - 1, dw).astype(_np.int32)
+        ys = _np.minimum(height - 1, ((_np.arange(dh) + 0.5) * height / dh).astype(_np.int32))
+        xs = _np.minimum(width - 1, ((_np.arange(dw) + 0.5) * width / dw).astype(_np.int32))
         sub = arr[ys[:, None], xs[None, :], :3].astype(_np.float32) * _np.float32(1.0 / 255.0)
         lum = sub[:, :, 0] * 0.2126 + sub[:, :, 1] * 0.7152 + sub[:, :, 2] * 0.0722
         return dw, dh, lum.ravel().tolist()
@@ -1876,16 +1956,17 @@ def _ssim_2d(
         np = _np
         a = np.asarray(img_a, dtype=np.float32).reshape((h, w))
         b = np.asarray(img_b, dtype=np.float32).reshape((h, w))
-        k = np.asarray(_gaussian_1d_kernel(11, 1.5), dtype=np.float32)
+        # Separable 7-tap Gaussian window (sigma=1.2), matching the pure-stdlib path.
+        k = np.asarray(_gaussian_1d_kernel(7, 1.2), dtype=np.float32)
 
         def _blur(arr: Any) -> Any:
-            pad_h = np.pad(arr, ((0, 0), (5, 5)), mode="edge")
+            pad_h = np.pad(arr, ((0, 0), (3, 3)), mode="edge")
             tmp = np.zeros_like(arr)
-            for i in range(11):
+            for i in range(7):
                 tmp += k[i] * pad_h[:, i : i + w]
-            pad_v = np.pad(tmp, ((5, 5), (0, 0)), mode="edge")
+            pad_v = np.pad(tmp, ((3, 3), (0, 0)), mode="edge")
             out = np.zeros_like(arr)
-            for i in range(11):
+            for i in range(7):
                 out += k[i] * pad_v[i : i + h, :]
             return out
 
@@ -1967,15 +2048,15 @@ def _compute_perceptual_diff(
     fine_max_h = 540 if (_HAS_NUMPY and _np is not None) else 135
 
     fw, fh, c_fine = _rgba_to_lum_grid(cw, ch, cbytes, min(cw, fine_max_w), min(ch, fine_max_h))
-    _, _, b_fine = _rgba_to_lum_grid(bw, bh, bbytes, fw, fh)
-    if len(b_fine) != len(c_fine):
-        b_fine = _downsample_grid_stdlib(b_fine, bw, bh, fw, fh)
+    bfw, bfh, b_fine = _rgba_to_lum_grid(bw, bh, bbytes, fw, fh)
+    if bfw != fw or bfh != fh:
+        b_fine = _downsample_grid_stdlib(b_fine, bfw, bfh, fw, fh)
     ssim_fine = _ssim_2d(c_fine, b_fine, fw, fh)
 
     kw, kh, c_coarse = _rgba_to_lum_grid(cw, ch, cbytes, min(cw, 240), min(ch, 135))
-    _, _, b_coarse = _rgba_to_lum_grid(bw, bh, bbytes, kw, kh)
-    if len(b_coarse) != len(c_coarse):
-        b_coarse = _downsample_grid_stdlib(b_coarse, bw, bh, kw, kh)
+    bkw, bkh, b_coarse = _rgba_to_lum_grid(bw, bh, bbytes, kw, kh)
+    if bkw != kw or bkh != kh:
+        b_coarse = _downsample_grid_stdlib(b_coarse, bkw, bkh, kw, kh)
     ssim_coarse = _ssim_2d(c_coarse, b_coarse, kw, kh)
 
     c_hist = cand_stats["lum_hist"]
@@ -2000,15 +2081,29 @@ def _compute_perceptual_diff(
 # D1-D11 Evaluation
 
 
+_NON_PRESENTED_TOKENS = ("_depth", "depth.", "gbuffer", "shadow", "_hdr", "hdr_scene")
+
+
 def _fallback_presented_rgba(bundle: CaptureBundle) -> tuple[int, int, bytes] | None:
     """When frame_inspect is absent, look for an obvious presented PNG in the bundle."""
+    # Match basename only so directory prefixes like "frame_inspect/" never pick depth/scratch PNGs.
+    candidates: list[tuple[int, str, Path]] = []
     for key, path in sorted(bundle.png_paths.items()):
-        lower = key.lower()
-        if "presented" in lower or "last_frame" in lower or "frame_" in lower:
-            try:
-                return load_rgba_image(path)
-            except (OSError, PngError, ValueError):
-                continue
+        name = Path(key).name.lower()
+        if any(tok in name for tok in _NON_PRESENTED_TOKENS):
+            continue
+        if "presented" in name:
+            candidates.append((0, key, path))
+        elif "last_frame" in name:
+            candidates.append((1, key, path))
+        elif "first_nonblack_frame" in name:
+            candidates.append((2, key, path))
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    for _, _, path in candidates:
+        try:
+            return load_rgba_image(path)
+        except (OSError, PngError, ValueError):
+            continue
     return None
 
 
@@ -2362,9 +2457,9 @@ def _eval_d5_main_depth(
 
     # Check warm-up skip heuristic only when there are truly no draws and no variance evidence.
     fi = bundle.frame_inspect or {}
-    skip_deltas = fi.get("skip_counter_deltas") or {}
-    unavail_draws = int(skip_deltas.get("unavailable_pso_draws", 0) or 0)
-    total_draws = int(internal["main_depth_dsv_draws"])
+    skip_deltas = fi.get("skip_counter_deltas")
+    unavail_draws = _safe_int(skip_deltas.get("unavailable_pso_draws", 0)) if isinstance(skip_deltas, dict) else 0
+    total_draws = _safe_int(internal["main_depth_dsv_draws"])
     if unavail_draws > 0 and total_draws > 0 and unavail_draws > total_draws:
         return CheckResult(
             id="visual.collapsed_main_depth",
@@ -2403,8 +2498,8 @@ def _eval_d5_main_depth(
 
     metric_span = span_json if span_json is not None else (span_png or 0.0)
     details: dict[str, Any] = {
-        "width": int(main_depth.get("width", 0) or 0),
-        "height": int(main_depth.get("height", 0) or 0),
+        "width": _safe_int(main_depth.get("width", 0)),
+        "height": _safe_int(main_depth.get("height", 0)),
         "format": str(main_depth.get("format", "")),
         "nan_count": nan_count,
         "inf_count": inf_count,
@@ -2532,8 +2627,8 @@ def _eval_d6_hdr_scene(
     details: dict[str, Any] = {
         "confidence": conf,
         "format": str(hdr_t.get("format", "")),
-        "width": int(hdr_t.get("width", 0) or 0),
-        "height": int(hdr_t.get("height", 0) or 0),
+        "width": _safe_int(hdr_t.get("width", 0)),
+        "height": _safe_int(hdr_t.get("height", 0)),
         "max_rgb": max_rgb,
         "nan_count": nan_count,
         "inf_count": inf_count,
@@ -2931,8 +3026,8 @@ def _eval_d10_shadow_gbuffer_health(
     shadow_cands = internal["shadow_candidates"]
     shadow_active = internal["shadow_active"]
     for st in shadow_cands:
-        w = int(st.get("width", 0) or 0)
-        h = int(st.get("height", 0) or 0)
+        w = _safe_int(st.get("width", 0))
+        h = _safe_int(st.get("height", 0))
         if max(w, h) >= 1024:
             dsum = _depth_summary_values(st)
             if dsum is not None and dsum["span"] < 1e-4:
