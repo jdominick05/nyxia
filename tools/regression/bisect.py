@@ -4,6 +4,10 @@ Clean-room, Python 3 stdlib-only bisection engine for linear first-parent and
 general DAG git histories, with optional independent dependency bisection via
 ephemeral Cargo ``[patch]`` overrides, strict golden-cache isolation, atomic
 resumable state persistence, and sanitized JSON/Markdown reporting.
+
+Direct isolated invocation (supported alongside ``tools/regression.py``):
+    python3 -I tools/regression/bisect.py --help
+    python3 -I tools/regression/bisect.py --repo <DIR> --good <SHA> --bad <SHA> --dry-run
 """
 
 from __future__ import annotations
@@ -16,6 +20,8 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
+import tempfile
 import time
 import uuid
 from contextlib import contextmanager
@@ -23,21 +29,41 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Protocol, Sequence, runtime_checkable
 
-from .bundle import check_bundle_completeness, load_bundle
-from .contracts import (
-    PRIVACY_MODE_LOCAL,
-    PRIVACY_MODE_SANITIZED,
-    SCHEMA_VERSION,
-    VALID_PRIVACY_MODES,
-    CaptureBundle,
-    Verdict,
-    _sanitize_value,
-    combine_verdicts,
-    sanitize_text,
-    sha256_file,
-    utc_now_iso,
-    write_json_atomic,
-)
+if __package__ in (None, ""):
+    _TOOLS_DIR = str(Path(__file__).resolve().parent.parent)
+    if _TOOLS_DIR not in sys.path:
+        sys.path.insert(0, _TOOLS_DIR)
+    from regression.bundle import check_bundle_completeness, load_bundle
+    from regression.contracts import (
+        PRIVACY_MODE_LOCAL,
+        PRIVACY_MODE_SANITIZED,
+        SCHEMA_VERSION,
+        VALID_PRIVACY_MODES,
+        CaptureBundle,
+        Verdict,
+        _sanitize_value,
+        combine_verdicts,
+        sanitize_text,
+        sha256_file,
+        utc_now_iso,
+        write_json_atomic,
+    )
+else:
+    from .bundle import check_bundle_completeness, load_bundle
+    from .contracts import (
+        PRIVACY_MODE_LOCAL,
+        PRIVACY_MODE_SANITIZED,
+        SCHEMA_VERSION,
+        VALID_PRIVACY_MODES,
+        CaptureBundle,
+        Verdict,
+        _sanitize_value,
+        combine_verdicts,
+        sanitize_text,
+        sha256_file,
+        utc_now_iso,
+        write_json_atomic,
+    )
 
 UNTESTED = "UNTESTED"
 
@@ -2244,7 +2270,9 @@ def run_bisect_from_args(
 
     output_dir = Path(args.output_dir) if args.output_dir else None
     work_dir = Path(args.work_dir) if args.work_dir else (
-        (output_dir / "work") if output_dir is not None else (Path(args.repo) / ".bisect-work")
+        (output_dir / "work")
+        if output_dir is not None
+        else (Path(tempfile.gettempdir()) / "nyxia-bisect-work")
     )
 
     config = BisectConfig(
@@ -2305,7 +2333,11 @@ def run_bisect_from_args(
         )
     else:
         assert cmd is not None
-        if mode == "dep" and builder is not None:
+        if mode == "dep":
+            if builder is None:
+                raise BisectError(
+                    "dep mode execution requires a builder (--build, --immutable-dir, or --dep-url)"
+                )
             if not config.host_rev or not config.dep_url or not config.dep_crates:
                 raise BisectError(
                     "dep mode with builder requires --host-rev, --dep-url, and --dep-crate"

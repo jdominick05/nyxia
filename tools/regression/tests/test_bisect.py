@@ -849,6 +849,62 @@ class TestWorktreeAndReporting(unittest.TestCase):
             local_state_text = (out_loc / "bisect-state.json").read_text(encoding="utf-8")
             self.assertIn("alice", local_state_text)
 
+    def test_direct_isolated_script_entrypoint_and_dep_builder_guard(self) -> None:
+        bisect_script = Path(__file__).resolve().parent.parent / "bisect.py"
+        help_proc = subprocess.run(
+            [sys.executable, "-B", "-I", str(bisect_script), "--help"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(help_proc.returncode, 0, msg=help_proc.stderr)
+        self.assertIn("--bisect-dep", help_proc.stdout)
+
+        with tempfile.TemporaryDirectory(prefix="nyxia-bisect-subproc-") as tmp:
+            root = Path(tmp)
+            repo, shas = _make_linear_repo(root, count=3)
+            out_dir = root / "out-dry"
+            dry_proc = subprocess.run(
+                [
+                    sys.executable, "-B", "-I", str(bisect_script),
+                    "--repo", str(repo),
+                    "--good", shas[0],
+                    "--bad", shas[-1],
+                    "--dry-run",
+                    "--output-dir", str(out_dir),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(dry_proc.returncode, 0, msg=dry_proc.stderr)
+            report = json.loads((out_dir / "bisect-report.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["status"], "DRY_RUN")
+            self.assertEqual(len(report["trials"]), 3)
+            # Default work_dir never pollutes the repo checkout.
+            self.assertFalse((repo / ".bisect-work").exists())
+
+            # Dep-mode execution without a builder fails closed (rc=2).
+            dep_repo = _init_temp_repo(root, name="dep-nobuilder")
+            dep_shas = [
+                _commit_file(dep_repo, "lib.rs", f"const X: u32 = {i};\n", f"d{i}")
+                for i in range(2)
+            ]
+            rc_err = bisect_main(
+                [
+                    "--repo", str(repo),
+                    "--good", dep_shas[0],
+                    "--bad", dep_shas[-1],
+                    "--bisect-dep",
+                    "--dep-repo", str(dep_repo),
+                    "--",
+                    sys.executable, "-I", "-c", "raise SystemExit(0)",
+                ]
+            )
+            self.assertEqual(rc_err, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
