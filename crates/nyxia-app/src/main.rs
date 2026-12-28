@@ -271,6 +271,8 @@ fn main() -> Result<()> {
     nyxia_d3d12::init_renderdoc_capture_hook();
     let d3d12_trace_enabled = boot_summary::apply_d3d12_trace_env(cli.trace_d3d12);
     install_bcpack_tables_from_env();
+    // Skipped work and the shader input capture are reported once on the way out.
+    let _exit_reports = ExitReports;
 
     if cli.smoke {
         return smoke::run_smoke(cli.device, cli.validation);
@@ -416,6 +418,16 @@ fn main() -> Result<()> {
     }
 
     run_gui(cli.pipeline_cache, cli.shader_cache, cli.save_dir, None)
+}
+
+/// Prints the skipped-work table, and flushes the shader input capture when one is active.
+struct ExitReports;
+
+impl Drop for ExitReports {
+    fn drop(&mut self) {
+        nyxia_d3d12::skip_ledger::report_skipped_work();
+        nyxia_d3d12::shader_capture::report_process_shader_capture();
+    }
 }
 
 pub(crate) fn write_report_and_flush<W: std::io::Write>(

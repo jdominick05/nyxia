@@ -15,6 +15,8 @@ use crate::pipeline::{
 };
 use crate::root_sig::{ID3D12RootSignature, NyrsRootSignature, RootParamMeta};
 use crate::shader::{ParamWidthsSpec, ShaderCompileOptions};
+use crate::shader_capture::CapturePipelineKind;
+use crate::skip_ledger::PipelineIdentity;
 use crate::trace::{
     GuestPsoCreateTimer, PsoDiagEvent, PsoFailureCategory, PsoHostErrDetail, PsoStageKind,
     PsoStreamRejectDetail, PsoTraceStage, classify_host_pipeline_error, d3d12_trace_enabled,
@@ -633,6 +635,15 @@ pub(super) unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
     // overrides, otherwise at first bind or in a prewarm job.
     let vs_digest = raw_bytecode_digest(vs_bytes);
     let ps_digest = ps_bytes.map(raw_bytecode_digest);
+    let identity = {
+        let rs_meta = NyrsRootSignature {
+            parameters: rs.state.parameters.clone(),
+            static_samplers: rs.state.static_samplers.clone(),
+        };
+        let mut stages = vec![(ShaderStage::Vertex, vs_digest)];
+        stages.extend(ps_digest.map(|digest| (ShaderStage::Fragment, digest)));
+        PipelineIdentity::new(CapturePipelineKind::Graphics, &rs_meta, &stages)
+    };
     let key = GraphicsPsoCanonicalKey::new(
         rs.state.id,
         vs_digest,
@@ -666,6 +677,19 @@ pub(super) unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
                 blend0_enabled,
                 write_mask0,
             };
+            let rs_meta = NyrsRootSignature {
+                parameters: rs.state.parameters.clone(),
+                static_samplers: rs.state.static_samplers.clone(),
+            };
+            let stages = [
+                (ShaderStage::Vertex, vs_bytes),
+                (ShaderStage::Fragment, ps_bytes.unwrap_or_default()),
+            ];
+            dev.state.shader_cache.record_pipeline(
+                CapturePipelineKind::Graphics,
+                &rs_meta,
+                &stages[..1 + usize::from(ps_bytes.is_some())],
+            );
             let pending = PendingGraphicsTranslation {
                 mem_charge: PendingBlobCharge::new(
                     BlobLedger::process(),
@@ -676,10 +700,7 @@ pub(super) unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
                 ps_bytes: ps_digest
                     .zip(ps_bytes)
                     .map(|(digest, bytes)| SharedBytecode::intern(digest, bytes)),
-                rs_meta: NyrsRootSignature {
-                    parameters: rs.state.parameters.clone(),
-                    static_samplers: rs.state.static_samplers.clone(),
-                },
+                rs_meta,
                 render_targets: render_targets.clone(),
                 ctx: GraphicsMaterializerContext {
                     shader_cache: Arc::clone(&dev.state.shader_cache),
@@ -786,7 +807,8 @@ pub(super) unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
                     });
                 }
             }
-            return xbox_unavailable_or_fail(dev, fail_stage, ordinal, err_name);
+            return xbox_unavailable_or_fail(dev, fail_stage, ordinal, err_name)
+                .inspect(|pso| pso.state.set_identity(identity));
         }
     }
 
@@ -836,11 +858,13 @@ pub(super) unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
     // SPIR-V-derived guard flags are known here only when translation already ran; a deferred
     // PSO resolves them inside its single-flight leader and `SetPipelineState` reads them back
     // from the template at bind, never from the constructor's placeholder defaults.
-    Ok(new_graphics_pipeline_with_shared_template(
+    let pso = new_graphics_pipeline_with_shared_template(
         Arc::clone(&dev.state.host),
         template,
         rs.state.parameters.clone(),
-    ))
+    );
+    pso.state.set_identity(identity);
+    Ok(pso)
 }
 
 /// On a cold paired graphics/mesh PSO, peek the producer stage's parameter
@@ -1047,6 +1071,15 @@ pub(super) unsafe fn create_mesh_pipeline_state_object_with_budget_slot(
     // otherwise at first bind or in a prewarm job.
     let ms_digest = raw_bytecode_digest(ms_bytes);
     let ps_digest = ps_bytes.map(raw_bytecode_digest);
+    let identity = {
+        let rs_meta = NyrsRootSignature {
+            parameters: rs.state.parameters.clone(),
+            static_samplers: rs.state.static_samplers.clone(),
+        };
+        let mut stages = vec![(ShaderStage::Mesh, ms_digest)];
+        stages.extend(ps_digest.map(|digest| (ShaderStage::Fragment, digest)));
+        PipelineIdentity::new(CapturePipelineKind::Mesh, &rs_meta, &stages)
+    };
     let key = MeshPsoCanonicalKey::new(
         rs.state.id,
         ms_digest,
@@ -1077,6 +1110,19 @@ pub(super) unsafe fn create_mesh_pipeline_state_object_with_budget_slot(
                 blend0_enabled,
                 write_mask0,
             };
+            let rs_meta = NyrsRootSignature {
+                parameters: rs.state.parameters.clone(),
+                static_samplers: rs.state.static_samplers.clone(),
+            };
+            let stages = [
+                (ShaderStage::Mesh, ms_bytes),
+                (ShaderStage::Fragment, ps_bytes.unwrap_or_default()),
+            ];
+            dev.state.shader_cache.record_pipeline(
+                CapturePipelineKind::Mesh,
+                &rs_meta,
+                &stages[..1 + usize::from(ps_bytes.is_some())],
+            );
             let pending = PendingMeshTranslation {
                 mem_charge: PendingBlobCharge::new(
                     BlobLedger::process(),
@@ -1087,10 +1133,7 @@ pub(super) unsafe fn create_mesh_pipeline_state_object_with_budget_slot(
                 ps_bytes: ps_digest
                     .zip(ps_bytes)
                     .map(|(digest, bytes)| SharedBytecode::intern(digest, bytes)),
-                rs_meta: NyrsRootSignature {
-                    parameters: rs.state.parameters.clone(),
-                    static_samplers: rs.state.static_samplers.clone(),
-                },
+                rs_meta,
                 render_targets: render_targets.clone(),
                 ctx: MeshMaterializerContext {
                     shader_cache: Arc::clone(&dev.state.shader_cache),
@@ -1179,7 +1222,8 @@ pub(super) unsafe fn create_mesh_pipeline_state_object_with_budget_slot(
                     });
                 }
             }
-            return xbox_unavailable_or_fail(dev, PsoTraceStage::Mesh, ordinal, err_name);
+            return xbox_unavailable_or_fail(dev, PsoTraceStage::Mesh, ordinal, err_name)
+                .inspect(|pso| pso.state.set_identity(identity));
         }
     }
 
@@ -1241,11 +1285,13 @@ pub(super) unsafe fn create_mesh_pipeline_state_object_with_budget_slot(
     // SPIR-V-derived guard flags are known here only when translation already ran; a deferred
     // PSO resolves them inside its single-flight leader and `SetPipelineState` reads them back
     // from the template at bind, never from the constructor's placeholder defaults.
-    Ok(new_mesh_pipeline_with_shared_template(
+    let pso = new_mesh_pipeline_with_shared_template(
         Arc::clone(&dev.state.host),
         template,
         rs.state.parameters.clone(),
-    ))
+    );
+    pso.state.set_identity(identity);
+    Ok(pso)
 }
 
 nyxia_guest_fn! {

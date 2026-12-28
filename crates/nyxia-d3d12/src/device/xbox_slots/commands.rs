@@ -122,6 +122,12 @@ unsafe fn xbox_create_command_list_x_inner(
     command_list
         .state
         .set_bvh_telemetry(Arc::clone(&dev.state.bvh_telemetry));
+    command_list
+        .state
+        .set_skip_textures(crate::cmdlist::SkipTextures {
+            views: Arc::downgrade(&dev.state.deferred_texture_reaper),
+            addresses: Arc::clone(&dev.state.texture_addrs),
+        });
     let mapped_riid: Option<GUID> = match riid_copy {
         Some(guid) if guid == IID_ID3D12_XBOX_GRAPHICS_COMMAND_LIST => {
             Some(IID_ID3D12GRAPHICS_COMMAND_LIST)

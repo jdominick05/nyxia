@@ -306,6 +306,16 @@ impl DeferredTextureReaper {
             .push(view_id);
     }
 
+    /// The texture a tracked child view was created over. A linear search, for diagnostics.
+    pub(crate) fn texture_of_view(&self, view_id: TextureViewId) -> Option<TextureId> {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner
+            .child_views
+            .iter()
+            .find(|(_, views)| views.contains(&view_id))
+            .map(|(&texture_id, _)| texture_id)
+    }
+
     /// Quiesce `host`, scrub all tracked child views of currently retired textures out of live
     /// descriptor heaps and Xbox descriptor tokens, and destroy those retired textures + free
     /// their guest allocations while keeping this reaper **open** for future retirements.

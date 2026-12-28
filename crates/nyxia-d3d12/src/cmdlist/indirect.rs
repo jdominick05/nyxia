@@ -9,6 +9,7 @@ use gantry_host_api::resource::{BufferUsage, GpuAddress};
 use gantry_host_api::{BufferId, CommandListId, GpuError, GpuResult, HostGpu};
 
 use super::recording::BoundGraphicsPso;
+use super::recording::SkippedCall;
 use crate::command_signature::{
     ID3D12CommandSignature, IndirectArgumentDesc, XBOX_EXT_105_ARGS_BYTES,
     is_live_command_signature,
@@ -427,6 +428,19 @@ fn execute_single_arg_graphics(
             crate::trace::record_mesh_draw_skipped();
         }
         trace_unavailable_pso_skipped("indirect_draw", info.ordinal, info.stage, info.reason);
+        rec.note_skip(
+            &obj.state,
+            false,
+            SkippedCall::Indirect {
+                max_commands: max_command_count,
+                byte_stride,
+                buffer: arg.buf_id,
+                offset: arg.host_offset,
+                cpu_visible: arg.inner.memory_class.is_host_visible(),
+                count_buffer: count.is_some(),
+            },
+            info,
+        );
         if crate::frame_inspect::is_capturing() {
             rec.record_frame_inspect_skip("unavailable_pso_draws", info.ordinal, info.reason);
         }
@@ -896,6 +910,19 @@ fn execute_single_arg_dispatch(
     if let Some(info) = rec.unavailable_compute_pso {
         record_unavailable_pso_dispatch_skipped();
         trace_unavailable_pso_skipped("indirect_dispatch", info.ordinal, info.stage, info.reason);
+        rec.note_skip(
+            &obj.state,
+            true,
+            SkippedCall::Indirect {
+                max_commands: max_command_count,
+                byte_stride,
+                buffer: arg.buf_id,
+                offset: arg.host_offset,
+                cpu_visible: arg.inner.memory_class.is_host_visible(),
+                count_buffer: count.is_some(),
+            },
+            info,
+        );
         if crate::frame_inspect::is_capturing() {
             rec.record_frame_inspect_skip("unavailable_pso_dispatches", info.ordinal, info.reason);
         }
@@ -1573,6 +1600,19 @@ fn execute_multi_arg_cpu_expanded(
                     info.stage,
                     info.reason,
                 );
+                rec.note_skip(
+                    &obj.state,
+                    true,
+                    SkippedCall::Indirect {
+                        max_commands: max_command_count,
+                        byte_stride,
+                        buffer: arg_buf_id,
+                        offset: arg_host_off,
+                        cpu_visible: true,
+                        count_buffer: false,
+                    },
+                    info,
+                );
                 if crate::frame_inspect::is_capturing() {
                     rec.record_frame_inspect_skip(
                         "unavailable_pso_dispatches",
@@ -1682,6 +1722,19 @@ fn execute_multi_arg_cpu_expanded(
                     info.ordinal,
                     info.stage,
                     info.reason,
+                );
+                rec.note_skip(
+                    &obj.state,
+                    false,
+                    SkippedCall::Indirect {
+                        max_commands: max_command_count,
+                        byte_stride,
+                        buffer: arg_buf_id,
+                        offset: arg_host_off,
+                        cpu_visible: true,
+                        count_buffer: false,
+                    },
+                    info,
                 );
                 if crate::frame_inspect::is_capturing() {
                     rec.record_frame_inspect_skip(

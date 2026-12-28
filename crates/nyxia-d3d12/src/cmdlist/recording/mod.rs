@@ -1,6 +1,9 @@
 //! Command-list recording state, segments, replay log, and lazy root flushing.
 
 mod draw_dispatch;
+mod skips;
+pub(in crate::cmdlist) use skips::SkippedCall;
+pub(crate) use skips::{Bindings, PendingTable, SkipTextures};
 mod state;
 
 pub(crate) use state::recheck_loop3_late_writes;
@@ -545,6 +548,10 @@ pub(super) struct PhaseRootState {
     /// while preserving full `unbounded_psb_bitcast` and slab-bounds validation.
     pub(super) rebar_coherent_descriptors: HashSet<u32>,
     pub(super) tables: HashMap<u32, BoundTable>,
+    /// Heap and first slot of tables the host could not bind, such as unbounded ranges; kept
+    /// only so that the skipped-work log can still look at their slots. An entry is the latest
+    /// bind of its parameter, so it takes precedence over the one in `tables`.
+    pub(super) unbound_tables: HashMap<u32, (Arc<HeapEntry>, u32)>,
     pub(super) dirty: bool,
 }
 
@@ -560,6 +567,7 @@ impl PhaseRootState {
         self.verified_bounded_descriptors.clear();
         self.rebar_coherent_descriptors.clear();
         self.tables.clear();
+        self.unbound_tables.clear();
         self.dirty = false;
     }
 
@@ -1422,6 +1430,8 @@ pub(super) struct Recording {
     pub(super) retained_cbv_srv_uav_heaps: Vec<Arc<HeapEntry>>,
     pub(super) unavailable_compute_pso: Option<UnavailablePsoInfo>,
     pub(super) unavailable_graphics_pso: Option<UnavailablePsoInfo>,
+    /// Bound pipeline identities and the skips waiting for submission.
+    pub(super) skips: crate::skip_ledger::ListSkips,
     pub(super) bound_graphics_variant: Option<GraphicsPipelineId>,
     pub(super) topology: Option<PrimitiveTopology>,
     pub(super) raw_topology: D3D_PRIMITIVE_TOPOLOGY,

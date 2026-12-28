@@ -1,0 +1,829 @@
+//! Synthetic inputs only: hand-assembled words and clean-room containers.
+
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use flate2::Compression;
+use flate2::write::ZlibEncoder;
+use gantry_host_api::pipeline::ShaderStage;
+use gfx10_spv::spirv::{BvhFloatMode, F32DenormMode};
+
+use super::record::{Capture, CapturePipelineKind, InputRecord};
+use super::*;
+use crate::root_sig::{NyrsRootSignature, RootParamMeta};
+use crate::shader::{
+    NyxsShaderPackage, ParamWidthsSpec, ShaderCache, ShaderCompileOptions, stage_key,
+};
+
+const DXIL_CS: &[u8] = include_bytes!("../../tests/fixtures/fill_cs_6_0.dxil");
+const DXIL_PS: &[u8] = include_bytes!("../../tests/fixtures/tri_ps_6_0.dxil");
+/// `s_nop` x3, `s_endpgm`.
+const NOBC_NOP: [u32; 4] = [0xbf80_0000, 0xbf80_0000, 0xbf80_0000, 0xbf81_0000];
+/// An encoding no GFX10.3 instruction uses, after one `s_nop`.
+const NOBC_BAD: [u32; 3] = [0xbf80_0000, 0xffff_ffff, 0xbf81_0000];
+/// `image_bvh_intersect_ray v[12:15], v[1:11], s[8:11]`, `s_endpgm`.
+const NOBC_BVH: [u32; 3] = [0xf198_9f01, 0x0002_0c01, 0xbf81_0000];
+
+/// A `NYXS` compute package holding only `s_endpgm`.
+fn nyxs_compute() -> Vec<u8> {
+    NyxsShaderPackage {
+        stage: ShaderStage::Compute,
+        workgroup: [1, 1, 1],
+        code: 0xbf81_0000u32.to_le_bytes().to_vec(),
+        inputs: Vec::new(),
+        exports: Vec::new(),
+        root_shapes: Vec::new(),
+        sgpr_bindings: Vec::new(),
+        initialized_sgprs: None,
+        lds_dwords: 0,
+        wave64: false,
+        has_static_samplers: false,
+    }
+    .encode()
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "nyxia-shader-capture-{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn spirv_blob(tag: u32) -> Vec<u8> {
+    [crate::shader::SPIRV_MAGIC, 0x0001_0600, 0, 1, 0, tag]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect()
+}
+
+fn dxbc_container(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+    let header = 32 + chunks.len() * 4;
+    let mut body = Vec::new();
+    let mut offsets = Vec::new();
+    for &(tag, data) in chunks {
+        offsets.push((header + body.len()) as u32);
+        body.extend_from_slice(tag);
+        body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        body.extend_from_slice(data);
+    }
+    let mut out = b"DXBC".to_vec();
+    out.extend_from_slice(&[0u8; 16]);
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&((header + body.len()) as u32).to_le_bytes());
+    out.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+    for offset in offsets {
+        out.extend_from_slice(&offset.to_le_bytes());
+    }
+    out.extend_from_slice(&body);
+    out
+}
+
+/// SM5 `cs_5_0` with an empty body (`dcl_thread_group 1, 1, 1; ret`).
+fn sm5_compute() -> Vec<u8> {
+    let tokens: [u32; 7] = [0x0005_0050, 7, 0x9B | (4 << 24), 1, 1, 1, 0x3E | (1 << 24)];
+    let shex: Vec<u8> = tokens.iter().flat_map(|w| w.to_le_bytes()).collect();
+    dxbc_container(&[(b"SHEX", &shex)])
+}
+
+fn nobc_compute(isa_words: &[u32]) -> Vec<u8> {
+    let isa: Vec<u8> = isa_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    // Compute stages carry their `NUM_THREAD_X` in the header, so it extends to 0x140 bytes.
+    let code_off = 0x140;
+    let code_end = code_off + isa.len();
+    let mut fssm = vec![0u8; code_end];
+    fssm[0x00..0x04].copy_from_slice(&crate::nobc_fssm::FSSM_MAGIC);
+    fssm[0x04..0x08].copy_from_slice(&crate::nobc_fssm::FSSM_VERSION.to_le_bytes());
+    fssm[0x08..0x0C].copy_from_slice(&((code_end - 16) as u32).to_le_bytes());
+    fssm[0x10..0x14].copy_from_slice(&3u32.to_le_bytes());
+    fssm[0xC0..0xC4].copy_from_slice(&(code_off as u32).to_le_bytes());
+    fssm[0xC8..0xCC].copy_from_slice(&(isa.len() as u32).to_le_bytes());
+    fssm[0xE8..0xEC].copy_from_slice(&(code_end as u32).to_le_bytes());
+    fssm[0x13C..0x140].copy_from_slice(&1u32.to_le_bytes());
+    fssm[code_off..].copy_from_slice(&isa);
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&fssm).expect("zlib write");
+    let compressed = enc.finish().expect("zlib finish");
+
+    let mut xbch = vec![0u8; crate::nobc_fssm::XBCH_HEADER_BYTES + compressed.len()];
+    xbch[0x00..0x04].copy_from_slice(&crate::nobc_fssm::XBCH_MAGIC);
+    xbch[0x04..0x08].copy_from_slice(&crate::nobc_fssm::XBCH_VERSION.to_le_bytes());
+    xbch[0x08..0x0C].copy_from_slice(&(compressed.len() as u32).to_le_bytes());
+    xbch[0x10..0x14].copy_from_slice(&(fssm.len() as u32).to_le_bytes());
+    xbch[crate::nobc_fssm::XBCH_HEADER_BYTES..].copy_from_slice(&compressed);
+
+    let magic = crate::nobc_fssm::NOBC_MAGIC;
+    let total = 24 + magic.len() + xbch.len();
+    let mut dxil = Vec::with_capacity(total);
+    dxil.extend_from_slice(&((5u32 << 16) | (6 << 4)).to_le_bytes());
+    dxil.extend_from_slice(&(total.div_ceil(4) as u32).to_le_bytes());
+    dxil.extend_from_slice(b"DXIL");
+    dxil.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+    dxil.extend_from_slice(&16u32.to_le_bytes());
+    dxil.extend_from_slice(&(magic.len() as u32).to_le_bytes());
+    dxil.extend_from_slice(&magic);
+    dxil.extend_from_slice(&xbch);
+    dxbc_container(&[(b"DXIL", &dxil)])
+}
+
+fn root_sig() -> NyrsRootSignature {
+    NyrsRootSignature {
+        parameters: vec![
+            RootParamMeta::Uav {
+                shader_register: 0,
+                register_space: 0,
+            },
+            RootParamMeta::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 4,
+            },
+        ],
+        static_samplers: Vec::new(),
+    }
+}
+
+struct Request {
+    bytes: Vec<u8>,
+    stage: ShaderStage,
+    root_sig: Option<NyrsRootSignature>,
+    options: ShaderCompileOptions,
+    max_words: usize,
+}
+
+fn request(bytes: Vec<u8>, stage: ShaderStage) -> Request {
+    Request {
+        bytes,
+        stage,
+        root_sig: None,
+        options: ShaderCompileOptions::default(),
+        max_words: 1_000_000,
+    }
+}
+
+fn rooted(bytes: Vec<u8>, stage: ShaderStage, options: ShaderCompileOptions) -> Request {
+    Request {
+        root_sig: Some(root_sig()),
+        options,
+        ..request(bytes, stage)
+    }
+}
+
+/// Raw SPIR-V, `NYXS`, SM5 DXBC, DXIL, console compute with and without options and with a
+/// BVH instruction, a failure and a module over its word budget.
+fn requests() -> Vec<Request> {
+    let telemetry = ShaderCompileOptions {
+        bvh_telemetry: true,
+        f32_denorm_mode: F32DenormMode::HardwareFtz32,
+        ..ShaderCompileOptions::default()
+    };
+    vec![
+        request(spirv_blob(1), ShaderStage::Vertex),
+        request(nyxs_compute(), ShaderStage::Compute),
+        request(sm5_compute(), ShaderStage::Compute),
+        rooted(
+            nobc_compute(&NOBC_BVH),
+            ShaderStage::Compute,
+            ShaderCompileOptions::default(),
+        ),
+        rooted(
+            DXIL_CS.to_vec(),
+            ShaderStage::Compute,
+            ShaderCompileOptions::default(),
+        ),
+        rooted(
+            DXIL_PS.to_vec(),
+            ShaderStage::Fragment,
+            ShaderCompileOptions::default(),
+        ),
+        rooted(nobc_compute(&NOBC_NOP), ShaderStage::Compute, telemetry),
+        rooted(
+            nobc_compute(&NOBC_NOP),
+            ShaderStage::Compute,
+            ShaderCompileOptions::default(),
+        ),
+        request(b"not a shader".to_vec(), ShaderStage::Compute),
+        Request {
+            max_words: 4,
+            ..request(spirv_blob(2), ShaderStage::Compute)
+        },
+    ]
+}
+
+fn drive(cache: &ShaderCache, requests: &[Request]) {
+    for r in requests {
+        let _ = cache.get_or_compile_with_root_options_and_budget(
+            &r.bytes,
+            r.stage,
+            r.root_sig.as_ref(),
+            r.options,
+            r.max_words,
+        );
+    }
+}
+
+fn capturing_cache(dir: &Path) -> (ShaderCache, Arc<ShaderCapture>) {
+    open_capturing(dir, ShaderCaptureLimits::default())
+}
+
+fn open_capturing(dir: &Path, limits: ShaderCaptureLimits) -> (ShaderCache, Arc<ShaderCapture>) {
+    let capture = ShaderCapture::open(dir, limits).expect("open capture");
+    let mut cache = ShaderCache::new_uncaptured();
+    cache.set_capture(Some(Arc::clone(&capture)));
+    (cache, capture)
+}
+
+/// Inputs with no usable translation among [`requests`]: a garbage blob, the BVH shader whose
+/// registers the root signature does not bind, and a module over its word budget.
+const REFUSED_REQUESTS: u64 = 3;
+
+#[test]
+fn a_warm_launch_captures_everything_and_a_second_one_writes_nothing() {
+    let dir = TempDir::new("warm");
+    let requests = requests();
+    let cache_path = dir.0.join("live.spvcache");
+    let cold = ShaderCache::new_uncaptured();
+    drive(&cold, &requests);
+    cold.save_to_path(&cache_path).expect("save");
+
+    let captured = dir.0.join("captured");
+    let capture = ShaderCapture::open(&captured, ShaderCaptureLimits::default()).expect("open");
+    let (mut warm, _) = ShaderCache::load_from_path(&cache_path);
+    warm.set_capture(Some(Arc::clone(&capture)));
+    drive(&warm, &requests);
+    drive(&warm, &requests);
+    assert_eq!(warm.misses(), 0);
+    let summary = capture.flush();
+    assert_eq!(summary.captured, requests.len() as u64);
+    assert_eq!(summary.refused, REFUSED_REQUESTS);
+    // A refused input arrives on both lanes, so whichever lands second is the duplicate.
+    assert!(summary.duplicates >= requests.len() as u64 - REFUSED_REQUESTS);
+    assert_eq!(summary.inputs_missing, 0);
+
+    let read = Capture::read(&captured).expect("read");
+    assert_eq!(read.inputs.len(), requests.len());
+    assert_eq!(read.refusals.len() as u64, REFUSED_REQUESTS);
+    assert!(read.refusals.keys().all(|id| read.inputs.contains_key(id)));
+    // Each record alone re-derives the key the launch used.
+    for input in read.inputs.values() {
+        let record = &input.record;
+        let bytes = read.load_blob(&record.blob).expect("blob");
+        let root_sig = record
+            .root_sig
+            .as_deref()
+            .map(|r| NyrsRootSignature::decode(r).expect("root signature"));
+        let key = ShaderCache::cache_key(&bytes, record.stage, root_sig.as_ref(), record.options);
+        assert_eq!(key, (record.cache_digest, stage_key(record.stage)));
+    }
+    let budget = read
+        .refusals
+        .values()
+        .find(|r| r.over_budget)
+        .expect("over budget");
+    assert_eq!(budget.words, 6);
+
+    let size = read.total_bytes;
+    let second = ShaderCapture::open(&captured, ShaderCaptureLimits::default()).expect("open");
+    let (mut next, _) = ShaderCache::load_from_path(&cache_path);
+    next.set_capture(Some(Arc::clone(&second)));
+    drive(&next, &requests);
+    let summary = second.flush();
+    assert_eq!((summary.captured, summary.refused), (0, 0));
+    assert_eq!(Capture::read(&captured).expect("read").total_bytes, size);
+}
+
+#[test]
+fn a_refusal_from_a_reloaded_entry_keeps_the_code_offset() {
+    let dir = TempDir::new("offset");
+    let bad = [rooted(
+        nobc_compute(&NOBC_BAD),
+        ShaderStage::Compute,
+        ShaderCompileOptions::default(),
+    )];
+    let cache_path = dir.0.join("live.spvcache");
+    let cold = ShaderCache::new_uncaptured();
+    drive(&cold, &bad);
+    cold.save_to_path(&cache_path).expect("save");
+
+    let captured = dir.0.join("captured");
+    let capture = ShaderCapture::open(&captured, ShaderCaptureLimits::default()).expect("open");
+    let (mut warm, _) = ShaderCache::load_from_path(&cache_path);
+    warm.set_capture(Some(Arc::clone(&capture)));
+    drive(&warm, &bad);
+    assert_eq!(capture.flush().refused, 1);
+    let read = Capture::read(&captured).expect("read");
+    let reason = &read.refusals.values().next().expect("refusal").reason;
+    assert!(reason.contains("GFX10 code at 0x4"), "{reason}");
+}
+
+#[test]
+fn blobs_too_short_for_a_key_and_broken_containers_are_captured_with_reasons() {
+    let dir = TempDir::new("broken");
+    let (cache, capture) = capturing_cache(&dir.0);
+    let mut truncated = sm5_compute();
+    truncated.truncate(24);
+    drive(
+        &cache,
+        &[
+            request(vec![1, 2], ShaderStage::Compute),
+            request(truncated, ShaderStage::Compute),
+        ],
+    );
+    assert_eq!(capture.flush().refused, 2);
+    let read = Capture::read(&dir.0).expect("read");
+    for (id, refusal) in &read.refusals {
+        assert!(!refusal.reason.is_empty());
+        assert!(read.load_blob(&read.inputs[id].record.blob).is_some());
+    }
+}
+
+#[test]
+fn a_translator_panic_is_recorded_with_its_input() {
+    let dir = TempDir::new("panic");
+    let (cache, capture) = capturing_cache(&dir.0);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        cache.get_or_compile_with_translator(
+            &spirv_blob(9),
+            ShaderStage::Compute,
+            None,
+            ShaderCompileOptions::default(),
+            0,
+            |_| panic!("synthetic translator panic"),
+        )
+    }));
+    assert!(outcome.is_err());
+    assert_eq!(capture.flush().refused, 1);
+}
+
+#[test]
+fn every_option_survives_the_record_encoding() {
+    let options = ShaderCompileOptions {
+        force_sampler_table: true,
+        inline_sampler_base_offset: Some(3),
+        param_widths: Some(ParamWidthsSpec::from_rows([(1, 3, 1)]).expect("rows")),
+        fssm_bvh_software_guest_va: true,
+        force_bvh_stub: true,
+        bvh_float_mode: BvhFloatMode::NativeFloatPreserve,
+        bvh_telemetry: true,
+        f32_denorm_mode: F32DenormMode::HardwareFtz32,
+    };
+    let dir = TempDir::new("options");
+    let (cache, capture) = capturing_cache(&dir.0);
+    let input = rooted(sm5_compute(), ShaderStage::Compute, options);
+    drive(&cache, std::slice::from_ref(&input));
+    capture.flush();
+
+    let read = Capture::read(&dir.0).expect("read");
+    let record: &InputRecord = &read.inputs.values().next().expect("one input").record;
+    assert_eq!(record.options, options);
+    assert_eq!(record.stage, ShaderStage::Compute);
+    assert_eq!(record.max_words, 1_000_000);
+    assert_eq!(record.root_sig, Some(root_sig().encode()));
+    assert_eq!(read.load_blob(&record.blob), Some(input.bytes));
+}
+
+#[test]
+fn pipelines_record_their_shaders_once() {
+    let dir = TempDir::new("pipelines");
+    let (cache, capture) = capturing_cache(&dir.0);
+    let (vs, ps) = (spirv_blob(1), spirv_blob(2));
+    for _ in 0..3 {
+        cache.record_pipeline(
+            CapturePipelineKind::Graphics,
+            &root_sig(),
+            &[(ShaderStage::Vertex, &vs), (ShaderStage::Fragment, &ps)],
+        );
+    }
+    assert_eq!(capture.flush().pipelines, 1);
+    let read = Capture::read(&dir.0).expect("read");
+    let pipeline = read.pipelines.values().next().expect("one pipeline");
+    assert_eq!(pipeline.kind, CapturePipelineKind::Graphics);
+    assert_eq!(pipeline.stages[1].1, *blake3::hash(&ps).as_bytes());
+    // Shaders that are never translated are still on disk.
+    assert_eq!(read.load_blob(&pipeline.stages[0].1), Some(vs));
+}
+
+#[test]
+fn losses_are_counted_and_persisted_but_never_take_a_refusal() {
+    let dir = TempDir::new("limit");
+    let (cache, capture) = open_capturing(
+        &dir.0,
+        ShaderCaptureLimits {
+            max_disk_bytes: 64,
+            ..ShaderCaptureLimits::default()
+        },
+    );
+    drive(&cache, &[request(spirv_blob(1), ShaderStage::Vertex)]);
+    let summary = capture.flush();
+    assert_eq!(summary.captured, 0);
+    assert_eq!(summary.dropped_disk_limit, 1);
+    assert_eq!(summary.inputs_missing, 1);
+    let read = Capture::read(&dir.0).expect("read");
+    assert!(read.inputs.is_empty());
+    assert_eq!(read.stats.last().expect("stats").dropped_disk, 1);
+    assert_eq!(read.stats.last().expect("stats").dropped_keys.len(), 1);
+
+    // The same full directory still takes a refusal, input and all.
+    drive(&cache, &[request(b"junk".to_vec(), ShaderStage::Compute)]);
+    assert_eq!(capture.flush().refused, 1);
+    let read = Capture::read(&dir.0).expect("read");
+    assert_eq!((read.inputs.len(), read.refusals.len()), (1, 1));
+
+    // A queue with no room for a second input drops it, counts it and keeps every refusal.
+    let dir = TempDir::new("queue");
+    let (cache, capture) = open_capturing(
+        &dir.0,
+        ShaderCaptureLimits {
+            max_queued_bytes: 0,
+            ..ShaderCaptureLimits::default()
+        },
+    );
+    for tag in 0..64u32 {
+        drive(
+            &cache,
+            &[
+                request(spirv_blob(tag), ShaderStage::Vertex),
+                request(format!("junk {tag:04}").into_bytes(), ShaderStage::Compute),
+            ],
+        );
+    }
+    let summary = capture.flush();
+    assert_eq!(summary.refused, 64);
+    // A dropped input that was also refused is written by the refusal, so it is not missing.
+    assert!(
+        summary.inputs_missing <= summary.dropped_queue.min(64),
+        "{summary}"
+    );
+    let read = Capture::read(&dir.0).expect("read");
+    assert_eq!(read.refusals.len(), 64);
+}
+
+#[test]
+fn damaged_segments_keep_every_intact_record() {
+    let dir = TempDir::new("damage");
+    let both = [
+        request(spirv_blob(1), ShaderStage::Vertex),
+        request(spirv_blob(2), ShaderStage::Vertex),
+    ];
+    let (cache, capture) = capturing_cache(&dir.0);
+    drive(&cache, &both);
+    capture.flush();
+    let segment = fs::read_dir(&dir.0)
+        .expect("list")
+        .next()
+        .expect("segment")
+        .expect("entry")
+        .path();
+
+    // A torn tail, as left by a killed process.
+    let mut bytes = fs::read(&segment).expect("read");
+    bytes.extend_from_slice(b"NREC\x02\xff");
+    fs::write(&segment, &bytes).expect("write");
+    let read = Capture::read(&dir.0).expect("read");
+    assert_eq!(read.inputs.len(), 2);
+    assert_eq!(read.truncated_segments, 1);
+
+    // One flipped byte in the first record (a blob) costs only that record.
+    bytes[52 + 41 + 40] ^= 0xff;
+    fs::write(&segment, &bytes).expect("write");
+    let read = Capture::read(&dir.0).expect("read");
+    assert_eq!(read.corrupt_records, 1);
+    assert_eq!(read.inputs.len(), 2);
+    let readable = |read: &Capture| {
+        read.inputs
+            .values()
+            .filter(|input| read.load_blob(&input.record.blob).is_some())
+            .count()
+    };
+    assert_eq!(readable(&read), 1);
+
+    // The lost blob is captured again by the next launch.
+    let (next, second) = capturing_cache(&dir.0);
+    drive(&next, &both);
+    second.flush();
+    assert_eq!(readable(&Capture::read(&dir.0).expect("read")), 2);
+}
+
+#[test]
+fn directories_inside_a_git_working_tree_are_refused() {
+    let dir = TempDir::new("git");
+    // A linked worktree has a `.git` file rather than a directory.
+    fs::write(dir.0.join(".git"), "gitdir: elsewhere").expect("write");
+    for inside in [dir.0.clone(), dir.0.join("nested").join("capture")] {
+        assert!(matches!(
+            ShaderCapture::open(&inside, ShaderCaptureLimits::default()),
+            Err(ShaderCaptureError::InsideGitTree)
+        ));
+    }
+    assert!(!dir.0.join("nested").exists(), "refusal creates nothing");
+}
+
+/// Open a capture whose writer has finished indexing the directory.
+fn ready(dir: &Path, limits: ShaderCaptureLimits) -> (ShaderCache, Arc<ShaderCapture>) {
+    let (cache, capture) = open_capturing(dir, limits);
+    capture.flush();
+    (cache, capture)
+}
+
+#[test]
+fn writes_that_fail_are_not_counted_as_captured_and_are_retried() {
+    let dir = TempDir::new("retry");
+    let captured = dir.0.join("captured");
+    let (cache, capture) = ready(&captured, ShaderCaptureLimits::default());
+    let (vs, ps) = (spirv_blob(1), spirv_blob(2));
+    let rs = root_sig();
+    let record = |stages: &[(ShaderStage, &[u8])]| {
+        cache.record_pipeline(CapturePipelineKind::Graphics, &rs, stages);
+    };
+    // Every write fails while the directory is gone.
+    fs::remove_dir_all(&captured).expect("remove");
+    record(&[(ShaderStage::Vertex, &vs)]);
+    record(&[(ShaderStage::Vertex, &vs), (ShaderStage::Fragment, &ps)]);
+    drive(&cache, &[request(b"junk".to_vec(), ShaderStage::Compute)]);
+    let summary = capture.flush();
+    assert_eq!((summary.pipelines, summary.refused), (0, 0), "{summary}");
+    // Both pipelines, the refusal and the refused input itself.
+    assert!(summary.records_without_bytes >= 3, "{summary}");
+    assert!(summary.write_errors > 0 && !summary.complete(), "{summary}");
+
+    // The refusal is written without being requested again; the pipelines once their shaders
+    // arrive, by either route.
+    fs::create_dir_all(&captured).expect("restore");
+    let summary = capture.flush();
+    assert_eq!(summary.refused, 1, "{summary}");
+    assert_eq!(summary.refused_with_bytes, 1, "{summary}");
+    assert!(!summary.complete(), "{summary}");
+    record(&[(ShaderStage::Vertex, &vs)]);
+    drive(&cache, &[request(ps.clone(), ShaderStage::Fragment)]);
+    let summary = capture.flush();
+    assert_eq!(summary.pipelines, 2, "{summary}");
+    assert_eq!(summary.missing_bytes(), 0, "{summary}");
+    assert!(summary.complete(), "{summary}");
+    let read = Capture::read(&captured).expect("read");
+    assert_eq!(super::writer::records_without_bytes(&read), 0);
+    assert_eq!(read.pipelines.len(), 2);
+}
+
+#[test]
+fn a_pipeline_without_its_shader_on_disk_is_not_counted() {
+    let dir = TempDir::new("dangling");
+    let (cache, capture) = ready(
+        &dir.0,
+        ShaderCaptureLimits {
+            max_disk_bytes: 64,
+            ..ShaderCaptureLimits::default()
+        },
+    );
+    let vs = spirv_blob(1);
+    let ps = spirv_blob(2);
+    let rs = root_sig();
+    cache.record_pipeline(
+        CapturePipelineKind::Graphics,
+        &rs,
+        &[(ShaderStage::Vertex, &vs)],
+    );
+    cache.record_pipeline(
+        CapturePipelineKind::Graphics,
+        &rs,
+        &[(ShaderStage::Vertex, &vs), (ShaderStage::Fragment, &ps)],
+    );
+    let summary = capture.flush();
+    assert_eq!(summary.pipelines, 0, "{summary}");
+    assert_eq!(summary.records_without_bytes, 2, "{summary}");
+    assert!(!summary.complete(), "{summary}");
+    assert!(Capture::read(&dir.0).expect("read").pipelines.is_empty());
+}
+
+#[test]
+fn statistics_stay_small_however_much_is_dropped() {
+    let dir = TempDir::new("stats");
+    let (cache, capture) = ready(
+        &dir.0,
+        ShaderCaptureLimits {
+            max_disk_bytes: 64,
+            ..ShaderCaptureLimits::default()
+        },
+    );
+    const DROPPED: u32 = 600;
+    for tag in 0..DROPPED {
+        drive(&cache, &[request(spirv_blob(tag), ShaderStage::Vertex)]);
+    }
+    let summary = capture.flush();
+    assert_eq!(summary.inputs_missing, u64::from(DROPPED), "{summary}");
+    let read = Capture::read(&dir.0).expect("read");
+    let last = read.stats.last().expect("stats");
+    assert_eq!(last.dropped_disk, u64::from(DROPPED));
+    assert_eq!(last.dropped_keys.len(), DROPPED as usize);
+    // One full list and a few counter records, not a list per loss.
+    assert!(
+        read.total_bytes < 3 * 33 * u64::from(DROPPED),
+        "{}",
+        read.total_bytes
+    );
+}
+
+#[test]
+fn a_stuck_writer_is_reported_and_never_as_complete() {
+    let dir = TempDir::new("stuck");
+    let (cache, capture) = ready(
+        &dir.0,
+        ShaderCaptureLimits {
+            flush_stall_timeout: std::time::Duration::from_millis(100),
+            ..ShaderCaptureLimits::default()
+        },
+    );
+    capture.pause(true);
+    drive(&cache, &[request(spirv_blob(1), ShaderStage::Vertex)]);
+    let summary = capture.flush();
+    assert!(summary.flush_timed_out && !summary.complete(), "{summary}");
+    assert!(
+        summary.queued_messages >= 1 && summary.queued_bytes > 0,
+        "{summary}"
+    );
+    let line = final_line(&summary);
+    assert!(
+        line.contains("final complete=no (gave up waiting"),
+        "{line}"
+    );
+
+    capture.pause(false);
+    let summary = capture.flush();
+    assert!(summary.complete(), "{summary}");
+    let line = final_line(&summary);
+    assert!(
+        line.contains("final complete=yes requests=1 unique_inputs=1 refused_with_bytes=0"),
+        "{line}"
+    );
+    assert!(
+        line.contains("missing_bytes=0 dropped=0 bytes_on_disk="),
+        "{line}"
+    );
+}
+
+#[test]
+fn a_warm_launch_does_not_queue_pipelines_it_already_has() {
+    let dir = TempDir::new("seeded");
+    let vs = spirv_blob(1);
+    let rs = root_sig();
+    let record = |cache: &ShaderCache| {
+        cache.record_pipeline(
+            CapturePipelineKind::Graphics,
+            &rs,
+            &[(ShaderStage::Vertex, &vs)],
+        );
+    };
+    let (cache, capture) = ready(&dir.0, ShaderCaptureLimits::default());
+    record(&cache);
+    capture.flush();
+    let (next, second) = ready(&dir.0, ShaderCaptureLimits::default());
+    second.pause(true);
+    record(&next);
+    assert_eq!(second.summary().queued_messages, 0);
+    second.pause(false);
+}
+
+#[test]
+fn records_left_without_their_bytes_on_disk_are_found_and_repaired() {
+    let dir = TempDir::new("repair");
+    let vs = spirv_blob(1);
+    let rs = root_sig();
+    let junk = [request(b"junk".to_vec(), ShaderStage::Compute)];
+    let record = |cache: &ShaderCache| {
+        cache.record_pipeline(
+            CapturePipelineKind::Graphics,
+            &rs,
+            &[(ShaderStage::Vertex, &vs)],
+        );
+    };
+    let (cache, capture) = ready(&dir.0, ShaderCaptureLimits::default());
+    record(&cache);
+    drive(&cache, &junk);
+    assert!(capture.flush().complete());
+
+    // Damage every blob record.
+    let segment = fs::read_dir(&dir.0)
+        .expect("list")
+        .next()
+        .expect("segment")
+        .expect("entry")
+        .path();
+    let mut bytes = fs::read(&segment).expect("read");
+    let mut offset = 52;
+    while offset + 41 <= bytes.len() {
+        let len = u32::from_le_bytes(bytes[offset + 5..offset + 9].try_into().expect("len"));
+        if bytes[offset + 4] == 1 {
+            bytes[offset + 41 + 32] ^= 0xff;
+        }
+        offset += 41 + len as usize;
+    }
+    fs::write(&segment, &bytes).expect("write");
+
+    let (next, second) = ready(&dir.0, ShaderCaptureLimits::default());
+    let summary = second.flush();
+    assert_eq!(summary.records_without_bytes, 2, "{summary}");
+    assert!(!summary.complete(), "{summary}");
+    let line = final_line(&summary);
+    assert!(line.contains("final complete=no "), "{line}");
+
+    record(&next);
+    drive(&next, &junk);
+    let summary = second.flush();
+    assert_eq!(summary.records_without_bytes, 0, "{summary}");
+    assert!(summary.complete(), "{summary}");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_junction_into_a_git_working_tree_is_refused() {
+    let dir = TempDir::new("junction");
+    let repo = dir.0.join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("mkdir");
+    fs::create_dir_all(repo.join("inside")).expect("mkdir");
+    let link = dir.0.join("link");
+    // Junctions, unlike symbolic links, need no privilege.
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(repo.join("inside"))
+        .output()
+        .expect("mklink");
+    assert!(made.status.success(), "{made:?}");
+    assert!(matches!(
+        ShaderCapture::open(&link.join("captured"), ShaderCaptureLimits::default()),
+        Err(ShaderCaptureError::InsideGitTree)
+    ));
+    assert!(!repo.join("inside").join("captured").exists());
+    fs::remove_dir(&link).expect("remove junction");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_into_a_git_working_tree_is_refused() {
+    let dir = TempDir::new("link");
+    let repo = dir.0.join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("mkdir");
+    fs::create_dir_all(repo.join("inside")).expect("mkdir");
+    let link = dir.0.join("link");
+    std::os::unix::fs::symlink(repo.join("inside"), &link).expect("symlink");
+    assert!(matches!(
+        ShaderCapture::open(&link.join("captured"), ShaderCaptureLimits::default()),
+        Err(ShaderCaptureError::InsideGitTree)
+    ));
+}
+
+#[test]
+fn a_pipeline_dropped_once_and_captured_later_leaves_the_capture_complete() {
+    let dir = TempDir::new("redrop");
+    let (cache, capture) = ready(
+        &dir.0,
+        ShaderCaptureLimits {
+            max_queued_bytes: 0,
+            ..ShaderCaptureLimits::default()
+        },
+    );
+    let rs = root_sig();
+    let record = |tag: u32| {
+        let vs = spirv_blob(tag);
+        cache.record_pipeline(
+            CapturePipelineKind::Graphics,
+            &rs,
+            &[(ShaderStage::Vertex, &vs)],
+        );
+    };
+    // With no queue budget, the second pipeline finds the first one still waiting.
+    capture.pause(true);
+    record(1);
+    record(2);
+    assert_eq!(capture.summary().dropped_pipelines, 1);
+    capture.pause(false);
+    let summary = capture.flush();
+    assert_eq!(summary.pipelines_missing, 1, "{summary}");
+    assert!(!summary.complete(), "{summary}");
+
+    record(2);
+    let summary = capture.flush();
+    assert_eq!(summary.dropped_pipelines, 1, "{summary}");
+    assert_eq!(
+        (summary.pipelines, summary.pipelines_missing),
+        (2, 0),
+        "{summary}"
+    );
+    assert!(summary.complete(), "{summary}");
+}

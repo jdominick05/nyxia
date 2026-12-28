@@ -1,0 +1,98 @@
+# Offline shader cache rebuild
+
+Goal: after one launch with capture on, a later translator or Gantry change can be checked against
+every captured shader, and the `.spvcache` rebuilt, on the CPU alone.
+
+## Capture
+
+`NYXIA_SHADER_CAPTURE_DIR=<private directory>` turns capture on. Unset or empty: off, and the only
+cost is one `Option` test per translation request and pipeline creation. A directory inside a git
+working tree is refused, because captured inputs are title data.
+
+It hooks the single funnel every translation passes, `ShaderCache::get_or_compile_with_translator`,
+before the cache lookup, so cache hits are captured like misses; and pipeline creation, so shaders
+of pipelines that are never translated are kept too. None of it is in `TRANSLATOR_FILES`: capture
+changes no fingerprint, cache key or cache format.
+
+### What enters a cache key
+
+| Input | Where it is kept |
+| --- | --- |
+| Raw shader bytes (DXBC, DXIL, NOBC, NYXS, SPIR-V) | blob record |
+| Stage | input record |
+| Root-signature parameters and static samplers | input record |
+| `ShaderCompileOptions`, all eight fields (sampler table, inline sampler base, parameter widths, BVH software guest VA, BVH stub, BVH float mode, BVH telemetry, f32 denormal mode) | input record |
+| `NYXIA_FORCE_BVH_STUB` of the process | input record |
+| Word budget (decides compiled or over budget) | input record |
+| Translator fingerprint and BVH epoch of the capturing build | segment header |
+
+Host float features and the BVH float, denormal and telemetry environment variables reach the
+translator only through `ShaderCompileOptions`. Rewrites applied per pipeline after the cache
+lookup (VA tables and similar) are not part of a key.
+
+### Format
+
+One append-only segment per process, `capture-*.nyxcap`: a 52-byte header (magic `NYXCAP`, format
+version, fingerprint, epochs) and records `NREC`, kind, length, BLAKE3 of kind, length and payload,
+payload. Kinds: blob (zstd), input, pipeline (root signature and stage digests), writer statistics,
+refusal (reason text, including the code offset, or the over-budget word count). Readers skip
+unknown kinds and damaged records; a torn tail costs only the record being written.
+
+### Threading and limits
+
+A request for an already captured input costs one set lookup. A new input is copied once into a
+queue bounded at 256 MiB and 65536 messages, and no guest or render thread waits for the disk. A
+background thread compresses and writes. A request that does not fit is dropped, counted and
+retried on the next request. Creating a pipeline that is new to the registry also hashes each of
+its stages once. The directory is capped at 4 GiB. Refused inputs (no usable translation) take
+their own lane: written first, never dropped by the queue or the disk limit, and retried by the
+writer when a write fails. A pipeline record is written only once every shader of it is on disk.
+
+Statistics records exceed the disk limit so that losses stay visible: at most one every five
+seconds with the counters alone, and the list of missing keys only at a flush or close.
+
+At exit the writer drains the queue, however long that takes while it makes progress (giving up
+after 60 s without any), then re-reads the directory to check that every pipeline and refusal has
+its bytes. The last line says so:
+
+```text
+[nyxia-shader-capture] final complete=yes requests=N unique_inputs=N refused_with_bytes=N
+missing_bytes=0 dropped=N bytes_on_disk=N (...)
+```
+
+`unique_inputs`, `refused_with_bytes` and `bytes_on_disk` describe the whole directory; the other
+counts this process. `dropped` counts every drop and failed write, including ones a later attempt
+made up for; `missing_bytes` and `complete` are what decide whether the capture can be used. What
+the queue holds when a process is killed is lost without being counted: its last progress line,
+printed whenever the writer goes idle, is then the best record.
+
+## Skipped-work attribution
+
+Draws and dispatches under an unavailable pipeline are skipped and were only counted. `skip_ledger`
+now says which: pipeline (the identity of its capture pipeline record), stage, shader digests with
+the translator's full refusal reason, skip reason, recorded, direct, indirect and submitted counts,
+and first and last `frame / ExecuteCommandLists number / render passes / replay-op position`.
+
+Each row also lists its distinct calls: group, vertex or index counts, or for `ExecuteIndirect` the
+argument buffer and, when the CPU can read it, its first command at recording time. For dispatches
+it lists what the compute root signature had bound:
+
+- `uav:` root UAVs, and the UAV slots of descriptor tables with buffer or texture identity, address
+  and size. Tables are read when the list is submitted, after descriptor synchronisation, so that
+  copies and token writes made after recording are seen. The walk follows the ranges the guest
+  declared (the host ranges have lost their view kinds), including unbounded ranges the host cannot
+  bind (marked `unsynced` on Xbox: nothing synchronises their slots and the log writes no host
+  descriptors), and prints one line per range with its declared, scanned, written and listed counts;
+- `root:` every root parameter, because a shader may write through an address held in a root
+  constant or a root buffer;
+- `origin:` the kind of guest memory behind each root view, classified at submission, outside the
+  recording lock, with the classes frame inspect uses.
+
+Calls, bindings and tables are taken from the first 64 skips of a row, and the latest bind of a root
+parameter is the one shown. Lists and slot scans are capped per row, and a row says when one was cut. Resources a shader reaches through
+a descriptor heap it indexes itself are not known on the CPU. The lines are for the local log: they
+carry GPU addresses and root values, so they do not belong in a public report.
+
+It is always on and prints `[nyxia-skip]` lines: one block when a pipeline is first skipped and one
+when it is first submitted, the
+table each time the submitted total doubles, and the table again on a clean exit.

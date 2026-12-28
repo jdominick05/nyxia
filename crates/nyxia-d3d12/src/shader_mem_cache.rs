@@ -19,6 +19,7 @@ use crate::shader::{
     TranslatorBucket, classify_shader_bucket, compile_shader_blob_with_root_options_meta,
     stage_key,
 };
+use crate::shader_capture::{CapturePipelineKind, Refusal, ShaderCapture};
 use crate::shader_word_store::SpirvWordStore;
 
 /// Cache key `(blake3_digest, stage_tag)` used by [`ShaderCache`] and disk persistence.
@@ -693,6 +694,47 @@ impl Drop for InFlightTranslateGuard<'_> {
     }
 }
 
+/// One translation request, as the capture stores it.
+#[derive(Clone, Copy)]
+struct CapturedRequest<'a> {
+    key: ShaderCacheKey,
+    bytes: &'a [u8],
+    stage: ShaderStage,
+    root_sig: Option<&'a crate::root_sig::NyrsRootSignature>,
+    options: ShaderCompileOptions,
+    max_words: usize,
+}
+
+impl CapturedRequest<'_> {
+    fn refuse(&self, capture: &ShaderCapture, over_budget: bool, words: u64, reason: String) {
+        capture.record_refusal(
+            &self.key,
+            self.bytes,
+            self.stage,
+            self.root_sig,
+            &self.options,
+            self.max_words,
+            Refusal {
+                over_budget,
+                words,
+                reason,
+            },
+        );
+    }
+}
+
+/// Records a translator panic while it unwinds, so the input that caused it is not lost.
+struct PanicRefusal<'a>(&'a ShaderCapture, CapturedRequest<'a>);
+
+impl Drop for PanicRefusal<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.1
+                .refuse(self.0, false, 0, "translator panicked".to_owned());
+        }
+    }
+}
+
 /// In-memory BLAKE3-keyed cache of compiled SPIR-V modules and deterministic rejections.
 ///
 /// Lock ordering invariant: `self.in_flight` -> `self.modules` -> `self.delta_queue`.
@@ -713,6 +755,8 @@ pub struct ShaderCache {
     loaded_failed: u64,
     dirty_gen: AtomicU64,
     saved_gen: AtomicU64,
+    /// Opt-in translation input capture; `None` unless it was requested.
+    capture: Option<Arc<ShaderCapture>>,
 }
 
 impl ShaderCache {
@@ -741,6 +785,14 @@ impl ShaderCache {
     /// Create an empty shader cache.
     pub fn new() -> Self {
         Self {
+            capture: crate::shader_capture::process_shader_capture(),
+            ..Self::new_uncaptured()
+        }
+    }
+
+    /// An empty cache that never captures, for the offline rebuild.
+    pub(crate) fn new_uncaptured() -> Self {
+        Self {
             modules: RwLock::new(HashMap::new()),
             in_flight: Mutex::new(HashMap::new()),
             delta_queue: Mutex::new(Vec::new()),
@@ -755,7 +807,36 @@ impl ShaderCache {
             loaded_failed: 0,
             dirty_gen: AtomicU64::new(0),
             saved_gen: AtomicU64::new(0),
+            capture: None,
         }
+    }
+
+    /// Replace the capture sink (`None` turns capture off for this cache).
+    pub fn set_capture(&mut self, capture: Option<Arc<ShaderCapture>>) {
+        self.capture = capture;
+    }
+
+    /// Record which shaders a guest pipeline is translated from, when capture is on.
+    pub(crate) fn record_pipeline(
+        &self,
+        kind: CapturePipelineKind,
+        root_sig: &crate::root_sig::NyrsRootSignature,
+        stages: &[(ShaderStage, &[u8])],
+    ) {
+        if let Some(capture) = &self.capture {
+            capture.record_pipeline(kind, root_sig, stages);
+        }
+    }
+
+    /// The key a translation request resolves to under this build.
+    #[cfg(test)]
+    pub(crate) fn cache_key(
+        bytes: &[u8],
+        expected_stage: ShaderStage,
+        root_sig: Option<&crate::root_sig::NyrsRootSignature>,
+        options: ShaderCompileOptions,
+    ) -> ShaderCacheKey {
+        Self::make_cache_key_with_bvh(bytes, expected_stage, root_sig, options).0
     }
 
     #[cfg(test)]
@@ -796,6 +877,7 @@ impl ShaderCache {
             loaded_failed,
             dirty_gen: AtomicU64::new(0),
             saved_gen: AtomicU64::new(0),
+            capture: crate::shader_capture::process_shader_capture(),
         }
     }
 
@@ -1368,12 +1450,112 @@ impl ShaderCache {
         F: FnOnce(ShaderCompileOptions) -> Result<CompiledSpirv, ShaderBridgeError>,
     {
         if bytes.len() < 4 {
-            return Err(ShaderBridgeError::Malformed(
-                "shader blob shorter than 4 bytes",
-            ));
+            let err = ShaderBridgeError::Malformed("shader blob shorter than 4 bytes");
+            crate::skip_ledger::note_refusal(bytes, || err.to_string());
+            if let Some(capture) = &self.capture {
+                // Too short to have a cache key; its digest stands in.
+                let key = (*blake3::hash(bytes).as_bytes(), stage_key(expected_stage));
+                capture.record_input(&key, bytes, expected_stage, root_sig, &options, max_words);
+                CapturedRequest {
+                    key,
+                    bytes,
+                    stage: expected_stage,
+                    root_sig,
+                    options,
+                    max_words,
+                }
+                .refuse(capture, false, 0, err.to_string());
+            }
+            return Err(err);
         }
         let (key, norm_options, is_bvh) =
             Self::make_cache_key_with_bvh(bytes, expected_stage, root_sig, options);
+        let Some(capture) = &self.capture else {
+            let result = self.resolve_keyed(key, norm_options, is_bvh, bytes, max_words, translate);
+            self.note_skip_reason(&key, bytes, max_words, &result);
+            return result;
+        };
+        let request = CapturedRequest {
+            key,
+            bytes,
+            stage: expected_stage,
+            root_sig,
+            options,
+            max_words,
+        };
+        // Hits and misses alike, so a warm launch captures everything too.
+        capture.record_input(&key, bytes, expected_stage, root_sig, &options, max_words);
+        let panic_refusal = PanicRefusal(capture, request);
+        let result = self.resolve_keyed(key, norm_options, is_bvh, bytes, max_words, translate);
+        drop(panic_refusal);
+        self.note_skip_reason(&key, bytes, max_words, &result);
+        match &result {
+            Err(err) if !capture.knows_refusal(&key, &options, max_words) => {
+                let reason = self
+                    .failure_message(&key)
+                    .unwrap_or_else(|| err.to_string());
+                request.refuse(capture, false, 0, reason);
+            }
+            Err(_) => {}
+            Ok(res) => {
+                if let Some(words) = res.exceeded_budget_words {
+                    let reason =
+                        format!("{words} SPIR-V words exceed the budget of {max_words} words");
+                    request.refuse(capture, true, words as u64, reason);
+                }
+            }
+        }
+        result
+    }
+
+    /// Tell the skipped-work table why this shader has no usable translation.
+    fn note_skip_reason(
+        &self,
+        key: &ShaderCacheKey,
+        bytes: &[u8],
+        max_words: usize,
+        result: &Result<ShaderCompileResult, ShaderBridgeError>,
+    ) {
+        match result {
+            Err(err) => crate::skip_ledger::note_refusal(bytes, || {
+                self.failure_message(key).unwrap_or_else(|| err.to_string())
+            }),
+            Ok(res) => {
+                if let Some(words) = res.exceeded_budget_words {
+                    crate::skip_ledger::note_refusal(bytes, || {
+                        format!("{words} SPIR-V words exceed the budget of {max_words} words")
+                    });
+                }
+            }
+        }
+    }
+
+    /// The stored failure message of `key`, which keeps the code offset that an entry reloaded
+    /// from disk no longer reconstructs.
+    fn failure_message(&self, key: &ShaderCacheKey) -> Option<String> {
+        match self
+            .modules
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+        {
+            Some(CachedShaderEntry::Failed { message, .. }) => Some(message.clone()),
+            _ => None,
+        }
+    }
+
+    fn resolve_keyed<F>(
+        &self,
+        key: ShaderCacheKey,
+        norm_options: ShaderCompileOptions,
+        is_bvh: bool,
+        bytes: &[u8],
+        max_words: usize,
+        translate: F,
+    ) -> Result<ShaderCompileResult, ShaderBridgeError>
+    where
+        F: FnOnce(ShaderCompileOptions) -> Result<CompiledSpirv, ShaderBridgeError>,
+    {
         let bucket = classify_shader_bucket(bytes);
         let in_flight_key = (key, max_words);
 
