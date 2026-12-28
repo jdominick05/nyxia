@@ -1386,6 +1386,7 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
                         buffer_residency: wave67_outcomes.buffer_residency.unwrap_or_default(),
                     }
                 }),
+                shadow_ownership: None,
             };
             if let Some(path) = opts.summary_json {
                 write_summary_json(path, &summary)?;

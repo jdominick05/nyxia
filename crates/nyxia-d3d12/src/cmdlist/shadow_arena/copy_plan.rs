@@ -295,9 +295,11 @@ impl ShadowArenaOwner {
         for copy in &copies {
             host.copy_buffer(cmd, copy)?;
         }
+        let emitted_count = copies.len() as u64;
         self.core
             .gap_copies
-            .fetch_add(copies.len() as u64, Ordering::Relaxed);
+            .fetch_add(emitted_count, Ordering::Relaxed);
+        super::diag::record_global_shadow_gap_copies(emitted_count);
 
         // Post-copy visibility barrier.
         if host.features().global_barriers {

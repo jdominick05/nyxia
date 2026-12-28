@@ -56,6 +56,7 @@ pub struct CliLaunchState {
     baseline_xbox_ext_slots: Vec<nyxia_d3d12::cmdlist::XboxExtSlotStat>,
     baseline_dstorage: nyxia_hle::dstorage::DStorageTelemetrySnapshot,
     baseline_d3d12_telemetry: nyxia_d3d12::trace::D3D12TelemetrySummary,
+    baseline_shadow_ownership: nyxia_d3d12::ShadowOwnershipTelemetry,
     frame_time_tracker: Option<Arc<crate::boot_summary::FrameTimeStatsTracker>>,
     finalized: bool,
 }
@@ -121,6 +122,7 @@ impl CliLaunchState {
             baseline_xbox_ext_slots: nyxia_d3d12::cmdlist::snapshot_xbox_cmdlist_ext_slot_stats(),
             baseline_dstorage: nyxia_hle::dstorage::dstorage_telemetry_snapshot(),
             baseline_d3d12_telemetry: nyxia_d3d12::trace::snapshot_global_d3d12_telemetry_summary(),
+            baseline_shadow_ownership: nyxia_d3d12::snapshot_global_shadow_ownership_telemetry(),
             frame_time_tracker,
             finalized: false,
         }
@@ -164,6 +166,7 @@ pub(crate) struct PreStopRebarTelemetry {
     pub(crate) rebar_d3d12: Option<RebarD3d12Summary>,
     pub(crate) shadow_slabs_by_origin: Option<ShadowSlabsByOriginSummary>,
     pub(crate) vram_residency: Option<crate::boot_summary::VramResidencySummary>,
+    pub(crate) shadow_ownership: Option<crate::boot_summary::ShadowOwnershipSummary>,
 }
 
 const fn merge_rebar_allocator_summaries(
@@ -292,6 +295,7 @@ pub(crate) fn build_launch_probe_summary(
         rebar_d3d12: rebar_telemetry.rebar_d3d12,
         shadow_slabs_by_origin: rebar_telemetry.shadow_slabs_by_origin,
         vram_residency: rebar_telemetry.vram_residency,
+        shadow_ownership: rebar_telemetry.shadow_ownership,
     }
 }
 
@@ -320,6 +324,7 @@ struct PreStopLaunchSnapshot {
     rebar_allocator: RebarAllocatorSummary,
     rebar_d3d12: RebarD3d12Summary,
     shadow_slabs_by_origin: ShadowSlabsByOriginSummary,
+    shadow_ownership: crate::boot_summary::ShadowOwnershipSummary,
     inline_textures: crate::boot_summary::InlineTextureResidencySummary,
     veh_faults: crate::boot_summary::BootFaultSummary,
     frame_time_stats: Option<crate::boot_summary::FrameTimeStatsSummary>,
@@ -354,6 +359,10 @@ fn snapshot_pre_stop_launch_metrics_with(
             .shadow_slabs_by_origin
             .saturating_sub(cli_state.baseline_d3d12_telemetry.shadow_slabs_by_origin),
     );
+    let shadow_ownership = crate::boot_summary::ShadowOwnershipSummary::from_snapshot(
+        nyxia_d3d12::snapshot_global_shadow_ownership_telemetry()
+            .saturating_sub(cli_state.baseline_shadow_ownership),
+    );
     let inline_textures = crate::boot_summary::InlineTextureResidencySummary::from_snapshot(
         after_d3d12_telemetry
             .inline_textures
@@ -387,6 +396,7 @@ fn snapshot_pre_stop_launch_metrics_with(
         rebar_allocator,
         rebar_d3d12,
         shadow_slabs_by_origin,
+        shadow_ownership,
         inline_textures,
         veh_faults,
         frame_time_stats,
@@ -506,6 +516,7 @@ pub(crate) fn finalize_cli_launch_on_close(win: &mut TitleWindowSession, timed_o
                 inline_textures: pre.inline_textures,
                 buffer_residency,
             }),
+            shadow_ownership: Some(pre.shadow_ownership),
         };
         if let Some(summary_path) = cli_state.probe_summary_json.as_deref() {
             // Read post-flush telemetry and merge both pre-stop and post-teardown live VEH
@@ -669,6 +680,7 @@ mod tests {
                 rebar_d3d12: Some(pre.rebar_d3d12),
                 shadow_slabs_by_origin: Some(pre.shadow_slabs_by_origin),
                 vram_residency: None,
+                shadow_ownership: Some(pre.shadow_ownership),
             },
         );
         assert_eq!(
@@ -796,6 +808,7 @@ mod tests {
                 rebar_d3d12: Some(pre.rebar_d3d12),
                 shadow_slabs_by_origin: Some(pre.shadow_slabs_by_origin),
                 vram_residency: None,
+                shadow_ownership: Some(pre.shadow_ownership),
             },
         );
         assert_eq!(summary.rt_timestamps, expected_rt.rt_timestamps);
@@ -949,6 +962,7 @@ mod tests {
                 rebar_d3d12: Some(pre.rebar_d3d12),
                 shadow_slabs_by_origin: Some(pre.shadow_slabs_by_origin),
                 vram_residency: None,
+                shadow_ownership: Some(pre.shadow_ownership),
             },
         );
 

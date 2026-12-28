@@ -11,10 +11,14 @@ use gantry_host_api::command::CommandListKind;
 use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass};
 use gantry_host_api::{BufferId, CommandListId, GpuError, GpuResult, HostGpu};
 
-use super::diag::ShadowOwnershipTelemetry;
+use super::diag::{
+    ShadowOwnershipTelemetry, record_global_shadow_coherent_page_invalidations,
+    record_global_shadow_cpu_invalidation, record_global_shadow_pre_submit_flush,
+    record_global_shadow_promotion,
+};
 use super::ownership::{
     PromoteMode, RangeClassification, RangeOwner, SlabOwnershipMap, hash_page_bytes,
-    merge_into_sorted_spans, subtract_sorted_spans,
+    merge_into_sorted_spans, normalize_spans, subtract_sorted_spans,
 };
 use super::{
     DEFAULT_SHADOW_INITIAL_FILL_TIMEOUT, MAX_RECORDED_MUTATING_SHADOW_SUBRANGE_BYTES,
@@ -534,6 +538,16 @@ struct SlabInFlight {
     cv: Condvar,
 }
 
+/// Deferred `S_guest -> S_shadow` promotion gap copy queued at record time and flushed strictly
+/// before `reconcile_heaps_for_submit` and `CL[0]` in `ExecuteCommandLists` (`#1095`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingShadowCopy {
+    slab_id: BufferId,
+    entry_id: u64,
+    start: u64,
+    end: u64,
+}
+
 pub(super) struct ShadowArenaCore {
     host: Arc<dyn HostGpu>,
     buffer_addrs: Arc<BufferAddressRegistry>,
@@ -558,11 +572,29 @@ pub(super) struct ShadowArenaCore {
     pub(super) reconcile_epoch: AtomicU64,
     /// Last `reconcile_epoch` reconciled by `ShadowArenaOwner::reconcile_coherent_cpu_writes`.
     pub(super) last_reconciled_epoch: AtomicU64,
-    /// Diagnostic telemetry counters (never alter `summary.json` schema).
+    /// Diagnostic telemetry counters (exposed via `summary.json` and `device_lost_shadow_diag`).
     promotions: AtomicU64,
     pub(super) gap_copies: AtomicU64,
     cpu_invalidations: AtomicU64,
     pub(super) coherent_page_invalidations: AtomicU64,
+    pre_submit_flushes: AtomicU64,
+    pre_submit_copy_bytes: AtomicU64,
+    /// Leaf queue of deferred `S_guest -> S_shadow` gap copies awaiting pre-submit flush (`#1095`).
+    ///
+    /// Lock order: strict leaf mutex (may be acquired inside `entry.ownership.lock()` or
+    /// `pre_submit_flush_gate`, NEVER acquires any other lock, NEVER held across host calls).
+    pending_pre_submit_copies: Mutex<Vec<PendingShadowCopy>>,
+    /// Count of queued plus currently in-flight (drained and awaiting GPU fence completion)
+    /// pre-submit shadow copies (`#1095`). Incremented on enqueue while holding `entry.ownership`
+    /// and decremented strictly after `submit_and_wait` finishes (or retired entries are dropped)
+    /// inside `pre_submit_flush_gate`, preventing concurrent queues from bypassing an in-flight
+    /// pre-submit copy via an unlocked fast-path check.
+    pending_or_in_flight_pre_submit_copies: AtomicUsize,
+    /// Serializes pre-submit copy flushes across concurrent queues (`#1095`).
+    ///
+    /// Lock order: strictly outermost — NEVER acquired while holding `ShadowArena` state,
+    /// `entry.ownership`, `heap_reconcile_gate`, `queue.timeline`, or command-list `rec` locks.
+    pre_submit_flush_gate: Mutex<()>,
     pub(super) query: Arc<ShadowArenaQueryState>,
     /// Per-slab single-flight map coordinating concurrent creations of the same `slab_id` without
     /// serializing distinct slabs or holding locks across GPU allocations.
@@ -1005,6 +1037,11 @@ impl ShadowArenaOwner {
             gap_copies: AtomicU64::new(0),
             cpu_invalidations: AtomicU64::new(0),
             coherent_page_invalidations: AtomicU64::new(0),
+            pre_submit_flushes: AtomicU64::new(0),
+            pre_submit_copy_bytes: AtomicU64::new(0),
+            pending_pre_submit_copies: Mutex::new(Vec::new()),
+            pending_or_in_flight_pre_submit_copies: AtomicUsize::new(0),
+            pre_submit_flush_gate: Mutex::new(()),
             query,
             in_flight: Mutex::new(HashMap::new()),
             heap_reconcile_gate: RwLock::new(()),
@@ -1095,7 +1132,7 @@ impl ShadowArenaOwner {
         self.core.origin_stats.snapshot()
     }
 
-    /// Snapshot internal range-ownership telemetry counters (`#1066`).
+    /// Snapshot internal range-ownership telemetry counters (`#1066`, `#1095`).
     #[must_use]
     pub fn ownership_telemetry(&self) -> ShadowOwnershipTelemetry {
         ShadowOwnershipTelemetry {
@@ -1106,6 +1143,207 @@ impl ShadowArenaOwner {
                 .core
                 .coherent_page_invalidations
                 .load(Ordering::Relaxed),
+            pre_submit_flushes: self.core.pre_submit_flushes.load(Ordering::Relaxed),
+            pre_submit_copy_bytes: self.core.pre_submit_copy_bytes.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Return `true` iff both guest virtual-allocation query and memory pinner hooks are wired so
+    /// 4 KiB coherent page hashing can safely detect modified sub-pages (`#1095`).
+    #[inline]
+    pub(crate) fn can_hash_guest_memory(&self) -> bool {
+        self.core.can_hash_guest_memory()
+    }
+
+    /// Lock-free check returning `true` when any pre-submit `S_guest -> S_shadow` promotion copy
+    /// is queued or currently in flight (`#1095`).
+    #[inline]
+    #[must_use]
+    pub fn has_pending_pre_submit_copies(&self) -> bool {
+        self.core
+            .pending_or_in_flight_pre_submit_copies
+            .load(Ordering::Acquire)
+            != 0
+    }
+
+    /// Number of queued plus in-flight pre-submit `S_guest -> S_shadow` copies (`#1095`).
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) fn pending_pre_submit_copy_count(&self) -> usize {
+        self.core
+            .pending_or_in_flight_pre_submit_copies
+            .load(Ordering::Acquire)
+    }
+
+    /// Flush all queued pre-submit `S_guest -> S_shadow` promotion gap copies on a dedicated
+    /// `CommandListKind::Copy` command list and wait for GPU completion strictly before
+    /// `reconcile_heaps_for_submit` and `CL[0]` (`#1095`).
+    ///
+    /// Serialized across concurrent queues by `pre_submit_flush_gate`. The `submit_and_wait`
+    /// callback owns `cmd` and is responsible for calling `host.destroy_command_list(cmd)` on
+    /// completion (and on pre-submit failure / `DeviceLost`, matching `reconcile_heaps_for_submit`).
+    ///
+    /// On any error before `submit_and_wait`, or on a non-`DeviceLost` error returned from
+    /// `submit_and_wait`, all drained live spans are re-queued so no promotion copy is ever lost.
+    pub fn flush_pending_pre_submit_copies(
+        &self,
+        host: &dyn HostGpu,
+        submit_and_wait: impl FnOnce(CommandListId, Duration) -> GpuResult<()>,
+    ) -> GpuResult<u64> {
+        // Fast path: safe because `pending_or_in_flight_pre_submit_copies` stays non-zero until
+        // after `submit_and_wait` finishes inside `pre_submit_flush_gate`, so Queue 2 cannot
+        // bypass Queue 1's in-flight pre-submit copy.
+        if self
+            .core
+            .pending_or_in_flight_pre_submit_copies
+            .load(Ordering::Acquire)
+            == 0
+        {
+            return Ok(0);
+        }
+        let _flush_gate = self
+            .core
+            .pre_submit_flush_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let drained: Vec<PendingShadowCopy> = {
+            let mut q = self
+                .core
+                .pending_pre_submit_copies
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut *q)
+        };
+        if drained.is_empty() {
+            return Ok(0);
+        }
+        let drained_count = drained.len();
+
+        let mut live_items: Vec<PendingShadowCopy> = Vec::with_capacity(drained_count);
+        let mut grouped: Vec<(BufferId, Arc<ShadowArenaEntry>, Vec<(u64, u64)>)> = Vec::new();
+        for item in drained {
+            let Some(entry) = self.get(item.slab_id) else {
+                continue;
+            };
+            if entry.entry_id != item.entry_id {
+                continue;
+            }
+            let s = item.start.min(entry.total_bytes);
+            let e = item.end.min(entry.total_bytes);
+            if s >= e {
+                continue;
+            }
+            live_items.push(PendingShadowCopy {
+                slab_id: item.slab_id,
+                entry_id: item.entry_id,
+                start: s,
+                end: e,
+            });
+            if let Some((_, _, spans)) = grouped
+                .iter_mut()
+                .find(|(id, ent, _)| *id == item.slab_id && ent.entry_id == item.entry_id)
+            {
+                spans.push((s, e));
+            } else {
+                grouped.push((item.slab_id, entry, vec![(s, e)]));
+            }
+        }
+        let live_count = live_items.len();
+        let retired_count = drained_count - live_count;
+
+        if grouped.is_empty() {
+            self.core
+                .pending_or_in_flight_pre_submit_copies
+                .fetch_sub(drained_count, Ordering::AcqRel);
+            return Ok(0);
+        }
+
+        let mut total_copy_bytes = 0u64;
+        for (_, _, spans) in &mut grouped {
+            normalize_spans(spans);
+            for &(s, e) in spans.iter() {
+                total_copy_bytes = total_copy_bytes.saturating_add(e - s);
+            }
+        }
+
+        let requeue_live = |live: Vec<PendingShadowCopy>| {
+            let mut q = self
+                .core
+                .pending_pre_submit_copies
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            q.extend(live);
+            drop(q);
+            if retired_count > 0 {
+                self.core
+                    .pending_or_in_flight_pre_submit_copies
+                    .fetch_sub(retired_count, Ordering::AcqRel);
+            }
+        };
+
+        let epoch_pin = CopyEpochPinGuard::pin(self.core.device_timeline.get().map(Arc::as_ref));
+        let cmd = match host.create_command_list(CommandListKind::Copy) {
+            Ok(c) => c,
+            Err(err) => {
+                drop(epoch_pin);
+                requeue_live(live_items);
+                return Err(err);
+            }
+        };
+        if let Err(err) = host.begin_command_list(cmd) {
+            host.destroy_command_list(cmd);
+            drop(epoch_pin);
+            requeue_live(live_items);
+            return Err(err);
+        }
+        for (slab_id, entry, spans) in &grouped {
+            if let Err(err) = self.emit_in_band_guest_to_shadow_copies(
+                host,
+                cmd,
+                CommandListKind::Copy,
+                *slab_id,
+                entry,
+                spans,
+            ) {
+                let _ = host.end_command_list(cmd);
+                host.destroy_command_list(cmd);
+                drop(epoch_pin);
+                requeue_live(live_items);
+                return Err(err);
+            }
+        }
+        if let Err(err) = host.end_command_list(cmd) {
+            host.destroy_command_list(cmd);
+            drop(epoch_pin);
+            requeue_live(live_items);
+            return Err(err);
+        }
+        drop(epoch_pin);
+
+        let timeout = self.configured_initial_fill_timeout();
+        match submit_and_wait(cmd, timeout) {
+            Ok(()) => {
+                self.core.pre_submit_flushes.fetch_add(1, Ordering::Relaxed);
+                self.core
+                    .pre_submit_copy_bytes
+                    .fetch_add(total_copy_bytes, Ordering::Relaxed);
+                record_global_shadow_pre_submit_flush(total_copy_bytes);
+                self.core
+                    .pending_or_in_flight_pre_submit_copies
+                    .fetch_sub(drained_count, Ordering::AcqRel);
+                Ok(total_copy_bytes)
+            }
+            Err(err) => {
+                if matches!(err, GpuError::DeviceLost) {
+                    self.core
+                        .pending_or_in_flight_pre_submit_copies
+                        .fetch_sub(drained_count, Ordering::AcqRel);
+                } else {
+                    requeue_live(live_items);
+                }
+                Err(err)
+            }
         }
     }
 
@@ -1132,7 +1370,15 @@ impl ShadowArenaOwner {
     }
 
     /// Promote `[start, start + len)` on shadowed slab `slab_id` from `Guest` to `Shadow`
-    /// (`#1066`, `#1070`).
+    /// (`#1066`, `#1070`, `#1095`).
+    ///
+    /// Instead of emitting `vkCmdCopyBuffer(S_guest -> S_shadow)` into the unsubmitted recording
+    /// `cmd` (which risks reading uninitialized `S_shadow` VRAM or reverse-overwriting GPU writes
+    /// across parallel command lists or descriptor-heap reconciliation), this queues all required
+    /// `promote_gaps + cap_merge_gaps` into `pending_pre_submit_copies` while still holding
+    /// `entry.ownership.lock()` right when ownership commits. `ExecuteCommandLists` drains and
+    /// GPU-waits them via [`Self::flush_pending_pre_submit_copies`] strictly before
+    /// `reconcile_heaps_for_submit` and `CL[0]`.
     #[allow(clippy::too_many_arguments)]
     pub fn promote_range_to_shadow(
         &self,
@@ -1143,6 +1389,42 @@ impl ShadowArenaOwner {
         start: u64,
         len: u64,
         mode: PromoteMode,
+    ) -> GpuResult<bool> {
+        self.promote_range_to_shadow_inner(host, cmd, cmd_kind, slab_id, start, len, mode, false)
+    }
+
+    /// Promote `[start, start + len)` on shadowed slab `slab_id` from `Guest` to `Shadow`,
+    /// emitting `guest -> shadow` gap copies **immediately** into `cmd` (`#1095`).
+    ///
+    /// Intended strictly for pre-submit command lists that are submitted and fence-waited before
+    /// any consumer command list or descriptor patch observes `Owner::Shadow` (specifically
+    /// `reconcile_heaps_for_submit`'s `gap_cmd`). Recording/replay call sites MUST use
+    /// [`Self::promote_range_to_shadow`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn promote_range_to_shadow_immediate(
+        &self,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+        cmd_kind: CommandListKind,
+        slab_id: BufferId,
+        start: u64,
+        len: u64,
+        mode: PromoteMode,
+    ) -> GpuResult<bool> {
+        self.promote_range_to_shadow_inner(host, cmd, cmd_kind, slab_id, start, len, mode, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn promote_range_to_shadow_inner(
+        &self,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+        cmd_kind: CommandListKind,
+        slab_id: BufferId,
+        start: u64,
+        len: u64,
+        mode: PromoteMode,
+        emit_immediately: bool,
     ) -> GpuResult<bool> {
         if !self.has_any() || len == 0 {
             return Ok(false);
@@ -1208,29 +1490,79 @@ impl ShadowArenaOwner {
                 } else {
                     let mut needed_copies = plan.promote_gaps;
                     needed_copies.extend(plan.cap_merge_gaps);
-                    let missing_copies = subtract_sorted_spans(&mut needed_copies, &copied_spans);
                     let missing_subpages: Vec<(u64, u64)> = plan
                         .subpages_to_hash
                         .into_iter()
                         .filter(|sub| !precomputed_subpages.contains_key(sub))
                         .collect();
 
-                    if missing_copies.is_empty() && missing_subpages.is_empty() {
-                        break map.promote(clamped_start, clamped_end, &mut |sub_s, sub_e| {
-                            precomputed_subpages
-                                .get(&(sub_s, sub_e))
-                                .copied()
-                                .or_else(|| {
-                                    verified_boundaries
-                                        .get(&(sub_s, sub_e))
-                                        .map(|&(_, cur_h)| cur_h)
-                                })
-                                .unwrap_or(PAGE_HASH_UNTRACKED)
-                        });
-                    }
-                    PromoteWork::CopyAndHash {
-                        missing_copies,
-                        missing_subpages,
+                    if emit_immediately {
+                        let missing_copies =
+                            subtract_sorted_spans(&mut needed_copies, &copied_spans);
+                        if missing_copies.is_empty() && missing_subpages.is_empty() {
+                            break map.promote(clamped_start, clamped_end, &mut |sub_s, sub_e| {
+                                precomputed_subpages
+                                    .get(&(sub_s, sub_e))
+                                    .copied()
+                                    .or_else(|| {
+                                        verified_boundaries
+                                            .get(&(sub_s, sub_e))
+                                            .map(|&(_, cur_h)| cur_h)
+                                    })
+                                    .unwrap_or(PAGE_HASH_UNTRACKED)
+                            });
+                        }
+                        PromoteWork::CopyAndHash {
+                            missing_copies,
+                            missing_subpages,
+                        }
+                    } else if missing_subpages.is_empty() {
+                        normalize_spans(&mut needed_copies);
+                        let did_change =
+                            map.promote(clamped_start, clamped_end, &mut |sub_s, sub_e| {
+                                precomputed_subpages
+                                    .get(&(sub_s, sub_e))
+                                    .copied()
+                                    .or_else(|| {
+                                        verified_boundaries
+                                            .get(&(sub_s, sub_e))
+                                            .map(|&(_, cur_h)| cur_h)
+                                    })
+                                    .unwrap_or(PAGE_HASH_UNTRACKED)
+                            });
+                        // Enqueue required pre-submit copies while still holding `entry.ownership`
+                        // so zero threads/queues can observe `Owner::Shadow` before the spans are
+                        // visible in `pending_pre_submit_copies` (`#1095`).
+                        if did_change && !needed_copies.is_empty() {
+                            let mut q = self
+                                .core
+                                .pending_pre_submit_copies
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner());
+                            let mut added = 0usize;
+                            for &(gs, ge) in &needed_copies {
+                                if gs < ge {
+                                    q.push(PendingShadowCopy {
+                                        slab_id,
+                                        entry_id: entry.entry_id,
+                                        start: gs,
+                                        end: ge,
+                                    });
+                                    added += 1;
+                                }
+                            }
+                            if added > 0 {
+                                self.core
+                                    .pending_or_in_flight_pre_submit_copies
+                                    .fetch_add(added, Ordering::Release);
+                            }
+                        }
+                        break did_change;
+                    } else {
+                        PromoteWork::CopyAndHash {
+                            missing_copies: Vec::new(),
+                            missing_subpages,
+                        }
                     }
                 }
             };
@@ -1257,6 +1589,7 @@ impl ShadowArenaOwner {
                             self.core
                                 .coherent_page_invalidations
                                 .fetch_add(inv, Ordering::Relaxed);
+                            record_global_shadow_coherent_page_invalidations(inv);
                             self.core.generation.fetch_add(1, Ordering::AcqRel);
                         }
                     }
@@ -1288,6 +1621,7 @@ impl ShadowArenaOwner {
 
         if changed {
             self.core.promotions.fetch_add(1, Ordering::Relaxed);
+            record_global_shadow_promotion();
             self.core.generation.fetch_add(1, Ordering::AcqRel);
             self.core.reconcile_epoch.fetch_add(1, Ordering::AcqRel);
         }
@@ -1372,6 +1706,7 @@ impl ShadowArenaOwner {
         };
         if changed {
             self.core.cpu_invalidations.fetch_add(1, Ordering::Relaxed);
+            record_global_shadow_cpu_invalidation();
             self.core.generation.fetch_add(1, Ordering::AcqRel);
         }
         changed
@@ -1512,6 +1847,7 @@ impl ShadowArenaOwner {
                             self.core
                                 .coherent_page_invalidations
                                 .fetch_add(inv, Ordering::Relaxed);
+                            record_global_shadow_coherent_page_invalidations(inv);
                             self.core.generation.fetch_add(1, Ordering::AcqRel);
                         }
                     }
@@ -1528,6 +1864,7 @@ impl ShadowArenaOwner {
         };
         if changed {
             self.core.promotions.fetch_add(1, Ordering::Relaxed);
+            record_global_shadow_promotion();
             self.core.generation.fetch_add(1, Ordering::AcqRel);
             self.core.reconcile_epoch.fetch_add(1, Ordering::AcqRel);
         }

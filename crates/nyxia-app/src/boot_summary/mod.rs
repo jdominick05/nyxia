@@ -48,9 +48,9 @@ pub(crate) use self::resources::{
 pub(crate) use self::telemetry::{
     BvhTelemetrySummary, BvhTraversalValidateSummary, BvhValidationSummary, PipelineCacheSummary,
     RebarAllocatorSummary, RebarD3d12Summary, RtTimestampPsoSummary, RtTimestampsSummary,
-    ShaderCacheSummary, ShadowOriginBucketSummary, ShadowSlabsByOriginSummary,
-    VkPipelineFeedbackSummary, Wave67StderrTelemetry, emit_rebar_telemetry_stderr,
-    emit_wave67_telemetry_stderr, format_rebar_d3d12_stderr_line,
+    ShaderCacheSummary, ShadowOriginBucketSummary, ShadowOwnershipSummary,
+    ShadowSlabsByOriginSummary, VkPipelineFeedbackSummary, Wave67StderrTelemetry,
+    emit_rebar_telemetry_stderr, emit_wave67_telemetry_stderr, format_rebar_d3d12_stderr_line,
     format_rebar_telemetry_stderr_lines, format_wave67_telemetry_stderr_lines,
 };
 #[allow(unused_imports)]

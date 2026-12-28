@@ -105,6 +105,7 @@ pub(super) enum QueueDiagStage {
     Replay,
     ReaperFailed,
     BvhValidateWait,
+    ShadowPreSubmitFlush,
     ShadowDescReconcileWait,
     Submit,
 }
@@ -119,6 +120,7 @@ impl QueueDiagStage {
             QueueDiagStage::Replay => "replay",
             QueueDiagStage::ReaperFailed => "reaper_failed",
             QueueDiagStage::BvhValidateWait => "bvh_validate_wait",
+            QueueDiagStage::ShadowPreSubmitFlush => "shadow_pre_submit_flush",
             QueueDiagStage::ShadowDescReconcileWait => "shadow_desc_reconcile_wait",
             QueueDiagStage::Submit => "submit",
         }
@@ -408,12 +410,19 @@ pub(super) fn format_device_lost_shadow_diag(
     milestones: &crate::trace::GpuExecutionMilestonesSnapshot,
     bvh: Option<crate::rt_control::BvhTelemetrySnapshot>,
     ring: &crate::cmdlist::shadow_arena::ShadowDiagRingSnapshot,
+    ownership: crate::cmdlist::shadow_arena::ShadowOwnershipTelemetry,
 ) -> String {
     let mut out = format!(
-        "[nyxia-d3d12] device_lost_shadow_diag diag_shadow_copy_src_shadow_hits={} diag_shadow_copy_src_guest_fallbacks={} diag_shadow_copy_hybrid_splits={}",
+        "[nyxia-d3d12] device_lost_shadow_diag diag_shadow_copy_src_shadow_hits={} diag_shadow_copy_src_guest_fallbacks={} diag_shadow_copy_hybrid_splits={} ownership={{promotions={},gap_copies={},cpu_invalidations={},coherent_page_invalidations={},pre_submit_flushes={},pre_submit_copy_bytes={}}}",
         milestones.diag_shadow_copy_src_shadow_hits,
         milestones.diag_shadow_copy_src_guest_fallbacks,
         milestones.diag_shadow_copy_hybrid_splits,
+        ownership.promotions,
+        ownership.gap_copies,
+        ownership.cpu_invalidations,
+        ownership.coherent_page_invalidations,
+        ownership.pre_submit_flushes,
+        ownership.pre_submit_copy_bytes,
     );
     match bvh {
         Some(b) => {
@@ -485,6 +494,7 @@ where
         crate::trace::GpuExecutionMilestonesSnapshot,
         Option<crate::rt_control::BvhTelemetrySnapshot>,
         crate::cmdlist::shadow_arena::ShadowDiagRingSnapshot,
+        crate::cmdlist::shadow_arena::ShadowOwnershipTelemetry,
     ),
     E: FnMut(&str),
 {
@@ -494,8 +504,8 @@ where
     if guard.swap(true, Ordering::AcqRel) {
         return false;
     }
-    let (milestones, bvh, ring) = capture();
-    let line = format_device_lost_shadow_diag(&milestones, bvh, &ring);
+    let (milestones, bvh, ring, ownership) = capture();
+    let line = format_device_lost_shadow_diag(&milestones, bvh, &ring, ownership);
     emit(&line);
     true
 }
@@ -526,6 +536,7 @@ fn maybe_emit_device_lost_shadow_diag(error: &GpuError) {
                 crate::trace::snapshot_gpu_execution_milestones(),
                 crate::rt_control::snapshot_global_bvh_telemetry(),
                 crate::cmdlist::shadow_arena::snapshot_shadow_diag_ring(),
+                crate::cmdlist::shadow_arena::snapshot_global_shadow_ownership_telemetry(),
             )
         },
         emit_queue_diag_line,
@@ -644,11 +655,20 @@ mod device_lost_shadow_diag_tests {
             }],
         };
 
+        let ownership = crate::cmdlist::shadow_arena::ShadowOwnershipTelemetry {
+            promotions: 7,
+            gap_copies: 9,
+            cpu_invalidations: 3,
+            coherent_page_invalidations: 5,
+            pre_submit_flushes: 4,
+            pre_submit_copy_bytes: 16384,
+        };
+
         // Non-DeviceLost errors never trigger the one-shot shadow dump.
         assert!(!emit_device_lost_shadow_diag_once_with(
             &guard,
             &GpuError::Timeout,
-            || (milestones, bvh, ring.clone()),
+            || (milestones, bvh, ring.clone(), ownership),
             |s| lines.push(s.to_string()),
         ));
         assert!(lines.is_empty());
@@ -658,7 +678,7 @@ mod device_lost_shadow_diag_tests {
         assert!(emit_device_lost_shadow_diag_once_with(
             &guard,
             &GpuError::DeviceLost,
-            || (milestones, bvh, ring.clone()),
+            || (milestones, bvh, ring.clone(), ownership),
             |s| lines.push(s.to_string()),
         ));
         assert_eq!(lines.len(), 1);
@@ -667,6 +687,9 @@ mod device_lost_shadow_diag_tests {
         assert!(line.contains("diag_shadow_copy_src_shadow_hits=11"));
         assert!(line.contains("diag_shadow_copy_src_guest_fallbacks=4"));
         assert!(line.contains("diag_shadow_copy_hybrid_splits=2"));
+        assert!(line.contains(
+            "ownership={promotions=7,gap_copies=9,cpu_invalidations=3,coherent_page_invalidations=5,pre_submit_flushes=4,pre_submit_copy_bytes=16384}"
+        ));
         assert!(line.contains(
             "bvh={box16=100,box32=200,tri=300,tri_hits=40,box_hits=50,invalid=3,tri_bad=1,translate_invalid=2}"
         ));
@@ -685,7 +708,7 @@ mod device_lost_shadow_diag_tests {
             &GpuError::DeviceLost,
             || {
                 captured_second = true;
-                (milestones, None, ring.clone())
+                (milestones, None, ring.clone(), ownership)
             },
             |s| lines.push(s.to_string()),
         ));

@@ -69,6 +69,7 @@ fn sample_summary(
         rebar_d3d12: None,
         shadow_slabs_by_origin: None,
         vram_residency: None,
+        shadow_ownership: None,
     }
 }
 

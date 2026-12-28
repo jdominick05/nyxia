@@ -16,7 +16,7 @@ use super::resources::{
 use super::telemetry::{
     BvhTelemetrySummary, BvhTraversalValidateSummary, BvhValidationSummary, PipelineCacheSummary,
     RebarAllocatorSummary, RebarD3d12Summary, RtTimestampsSummary, ShaderCacheSummary,
-    ShadowSlabsByOriginSummary, VkPipelineFeedbackSummary,
+    ShadowOwnershipSummary, ShadowSlabsByOriginSummary, VkPipelineFeedbackSummary,
 };
 use super::timeline::{PhaseTimersSummary, TimeToFirst3dSummary};
 
@@ -167,6 +167,9 @@ pub(crate) struct BootProbeSummary {
     /// descriptor heaps (`#1083`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) vram_residency: Option<VramResidencySummary>,
+    /// `ShadowArena` range-ownership and pre-submit copy flush telemetry (`#1095`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) shadow_ownership: Option<ShadowOwnershipSummary>,
 }
 
 impl BootProbeSummary {
@@ -227,6 +230,7 @@ impl BootProbeSummary {
             rebar_d3d12: None,
             shadow_slabs_by_origin: None,
             vram_residency: None,
+            shadow_ownership: None,
         }
     }
 }

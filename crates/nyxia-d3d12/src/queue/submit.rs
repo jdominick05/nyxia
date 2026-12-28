@@ -194,6 +194,100 @@ fn submit_ids_possibly_chunked(
     Ok(())
 }
 
+/// Submit one pre-submit copy command list on `obj`'s timeline fence and wait bounded for GPU
+/// completion (`#1084`, `#1095`).
+///
+/// Takes ownership of `cmd` and destroys it on completion, pre-submit error, or `DeviceLost`
+/// (leaving `cmd` alive on non-`DeviceLost` wait failure while the GPU may still execute it).
+fn submit_and_wait_queue_copy_cmd(
+    obj: &ID3D12CommandQueue,
+    cmd: CommandListId,
+    timeout: std::time::Duration,
+) -> Result<(usize, u64), GpuError> {
+    let mut tl_guard = obj.state.timeline.lock().unwrap_or_else(|p| p.into_inner());
+    if tl_guard.is_none() {
+        let fence = match obj.state.host.create_fence(0) {
+            Ok(f) => f,
+            Err(error) => {
+                drop(tl_guard);
+                obj.state.host.destroy_command_list(cmd);
+                return Err(error);
+            }
+        };
+        let reaper = Arc::new(ScratchBufferReaper::new(Arc::clone(&obj.state.host), fence));
+        if let Some(device_timeline) = obj.state.upload_tracker.device_timeline() {
+            device_timeline.register_queue(&reaper);
+        }
+        *tl_guard = Some(QueueTimeline {
+            reaper,
+            next_ticket: 1,
+            last_worker_ticket: 0,
+            worker: None,
+        });
+        obj.state.has_timeline.store(true, Ordering::Release);
+    }
+    let Some(tl) = tl_guard.as_mut() else {
+        drop(tl_guard);
+        obj.state.host.destroy_command_list(cmd);
+        return Err(GpuError::InvalidHandle);
+    };
+    if tl.reaper.is_failed() {
+        drop(tl_guard);
+        obj.state.host.destroy_command_list(cmd);
+        return Err(GpuError::DeviceLost);
+    }
+    let ticket = tl.next_ticket;
+    let fence = tl.reaper.fence();
+    let submit_res = obj
+        .state
+        .host
+        .submit(&SubmitDesc::new(&[cmd]).signalling(fence, ticket));
+    if let Err(error) = submit_res {
+        if matches!(error, GpuError::DeviceLost) {
+            tl.reaper.mark_failed_with_reason(true);
+            if let Some(device_timeline) = obj.state.upload_tracker.device_timeline() {
+                device_timeline.mark_queue_failed();
+            }
+        }
+        drop(tl_guard);
+        obj.state.host.destroy_command_list(cmd);
+        return Err(error);
+    }
+    tl.next_ticket = tl.next_ticket.saturating_add(1);
+    tl.reaper.record_submitted(ticket);
+    let reaper = Arc::clone(&tl.reaper);
+    let reaper_key = Arc::as_ptr(&reaper) as usize;
+    drop(tl_guard);
+    match reaper.wait_for_ticket_gpu(ticket, timeout) {
+        Ok(()) => {
+            obj.state.host.destroy_command_list(cmd);
+            Ok((reaper_key, ticket))
+        }
+        Err(error) => {
+            if matches!(error, GpuError::DeviceLost) {
+                reaper.mark_failed_with_reason(true);
+                if let Some(device_timeline) = obj.state.upload_tracker.device_timeline() {
+                    device_timeline.mark_queue_failed();
+                }
+                obj.state.host.destroy_command_list(cmd);
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Mark `obj`'s queue timeline reaper and shared device timeline as failed after `DeviceLost`.
+fn mark_queue_device_lost(obj: &ID3D12CommandQueue) {
+    let tl_guard = obj.state.timeline.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(tl) = tl_guard.as_ref() {
+        tl.reaper.mark_failed_with_reason(true);
+    }
+    drop(tl_guard);
+    if let Some(device_timeline) = obj.state.upload_tracker.device_timeline() {
+        device_timeline.mark_queue_failed();
+    }
+}
+
 nyxia_guest_fn! {
 /// Xbox `ID3D12CommandQueue::SuspendX` handler (vtable slot `23`, discovery index `4`,
 /// byte offset `0xB8`).
@@ -433,6 +527,31 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             });
         let mut referenced_shadow_heaps: Vec<Arc<crate::heap::HeapEntry>> = Vec::new();
         if let Some(sa) = batch_shadow_arena.as_deref() {
+            // Flush all deferred `S_guest -> S_shadow` promotion gap copies strictly BEFORE
+            // `reconcile_heaps_for_submit` and `host.submit(ids)` so neither descriptor patching
+            // nor earlier command lists in a batch can ever observe uninitialized `S_shadow` VRAM
+            // (`#1095`). Runs unconditionally even when `collected` is empty.
+            if let Err(error) =
+                sa.flush_pending_pre_submit_copies(&*obj.state.host, |copy_cmd, timeout| {
+                    submit_and_wait_queue_copy_cmd(obj, copy_cmd, timeout).map(|_| ())
+                })
+            {
+                if matches!(error, GpuError::DeviceLost) {
+                    mark_queue_device_lost(obj);
+                }
+                destroy_pending_replays(pending_replays);
+                report_queue_diag_failure(
+                    QueueDiagOperation::ExecuteCommandLists,
+                    QueueDiagStage::ShadowPreSubmitFlush,
+                    obj.state.desc,
+                    num_command_lists,
+                    ids.len(),
+                    None,
+                    Some(any_resubmitted),
+                    &error,
+                );
+                return;
+            }
             let sa_has_any = sa.has_any();
             let mut collected: Vec<Arc<crate::heap::HeapEntry>> = Vec::new();
             let mut any_patched = false;
@@ -451,104 +570,10 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     &*obj.state.host,
                     &collected,
                     sa,
-                    |gap_cmd, timeout| {
-                        let mut tl_guard = obj
-                            .state
-                            .timeline
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner());
-                        if tl_guard.is_none() {
-                            let fence = match obj.state.host.create_fence(0) {
-                                Ok(f) => f,
-                                Err(error) => {
-                                    drop(tl_guard);
-                                    obj.state.host.destroy_command_list(gap_cmd);
-                                    return Err(error);
-                                }
-                            };
-                            let reaper =
-                                Arc::new(ScratchBufferReaper::new(Arc::clone(&obj.state.host), fence));
-                            if let Some(device_timeline) = obj.state.upload_tracker.device_timeline()
-                            {
-                                device_timeline.register_queue(&reaper);
-                            }
-                            *tl_guard = Some(QueueTimeline {
-                                reaper,
-                                next_ticket: 1,
-                                last_worker_ticket: 0,
-                                worker: None,
-                            });
-                            obj.state.has_timeline.store(true, Ordering::Release);
-                        }
-                        let Some(tl) = tl_guard.as_mut() else {
-                            drop(tl_guard);
-                            obj.state.host.destroy_command_list(gap_cmd);
-                            return Err(GpuError::InvalidHandle);
-                        };
-                        if tl.reaper.is_failed() {
-                            drop(tl_guard);
-                            obj.state.host.destroy_command_list(gap_cmd);
-                            return Err(GpuError::DeviceLost);
-                        }
-                        let gap_ticket = tl.next_ticket;
-                        let fence = tl.reaper.fence();
-                        let submit_res = obj
-                            .state
-                            .host
-                            .submit(&SubmitDesc::new(&[gap_cmd]).signalling(fence, gap_ticket));
-                        if let Err(error) = submit_res {
-                            let is_device_lost = matches!(error, GpuError::DeviceLost);
-                            if is_device_lost {
-                                tl.reaper.mark_failed_with_reason(true);
-                                if let Some(device_timeline) =
-                                    obj.state.upload_tracker.device_timeline()
-                                {
-                                    device_timeline.mark_queue_failed();
-                                }
-                            }
-                            drop(tl_guard);
-                            obj.state.host.destroy_command_list(gap_cmd);
-                            return Err(error);
-                        }
-                        tl.next_ticket = tl.next_ticket.saturating_add(1);
-                        tl.reaper.record_submitted(gap_ticket);
-                        let reaper = Arc::clone(&tl.reaper);
-                        let reaper_key = Arc::as_ptr(&reaper) as usize;
-                        drop(tl_guard);
-                        let wait_res = reaper.wait_for_ticket_gpu(gap_ticket, timeout);
-                        match wait_res {
-                            Ok(()) => {
-                                obj.state.host.destroy_command_list(gap_cmd);
-                                Ok((reaper_key, gap_ticket))
-                            }
-                            Err(error) => {
-                                let is_device_lost = matches!(error, GpuError::DeviceLost);
-                                if is_device_lost {
-                                    if let Some(device_timeline) =
-                                        obj.state.upload_tracker.device_timeline()
-                                    {
-                                        device_timeline.mark_queue_failed();
-                                    }
-                                    obj.state.host.destroy_command_list(gap_cmd);
-                                }
-                                Err(error)
-                            }
-                        }
-                    },
+                    |gap_cmd, timeout| submit_and_wait_queue_copy_cmd(obj, gap_cmd, timeout),
                 );
                 if outcome == crate::cmdlist::shadow_arena::SubmitHeapReconcileOutcome::DeviceLost {
-                    let tl_guard = obj
-                        .state
-                        .timeline
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner());
-                    if let Some(tl) = tl_guard.as_ref() {
-                        tl.reaper.mark_failed_with_reason(true);
-                    }
-                    drop(tl_guard);
-                    if let Some(device_timeline) = obj.state.upload_tracker.device_timeline() {
-                        device_timeline.mark_queue_failed();
-                    }
+                    mark_queue_device_lost(obj);
                     destroy_pending_replays(pending_replays);
                     report_queue_diag_failure(
                         QueueDiagOperation::ExecuteCommandLists,

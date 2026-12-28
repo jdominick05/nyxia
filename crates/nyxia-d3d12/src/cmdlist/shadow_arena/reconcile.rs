@@ -379,7 +379,7 @@ where
                         }
                     };
                     let prev_gap_copies = shadow_arena.ownership_telemetry().gap_copies;
-                    match shadow_arena.promote_range_to_shadow(
+                    match shadow_arena.promote_range_to_shadow_immediate(
                         host,
                         cmd,
                         CommandListKind::Copy,
@@ -795,6 +795,9 @@ impl ShadowArenaOwner {
             self.core
                 .coherent_page_invalidations
                 .fetch_add(total_invalidated_subpages, Ordering::Relaxed);
+            super::diag::record_global_shadow_coherent_page_invalidations(
+                total_invalidated_subpages,
+            );
             self.core.generation.fetch_add(1, Ordering::AcqRel);
         }
         total_invalidated_subpages
