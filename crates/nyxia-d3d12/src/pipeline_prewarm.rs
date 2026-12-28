@@ -485,8 +485,6 @@ impl HeavyCompileGate {
                 started_at: now,
                 fallback_tripped: false,
             });
-            inner.warm_journal_heavy_parallel_hits =
-                inner.warm_journal_heavy_parallel_hits.saturating_add(1);
             Some(token)
         } else {
             None
@@ -498,6 +496,7 @@ impl HeavyCompileGate {
             warm_token,
             started_at: Some(now),
             reserved_bytes: job_reserve,
+            led_compile: false,
         })
     }
 
@@ -505,6 +504,7 @@ impl HeavyCompileGate {
         &self,
         inner: &mut HeavyGateInner,
         elapsed: Duration,
+        was_warm_bypass: bool,
         already_tripped: bool,
     ) {
         let warm_hit_max = Duration::from_millis(self.config.warm_hit_max_ms);
@@ -528,6 +528,10 @@ impl HeavyCompileGate {
                 }
             }
         } else {
+            if was_warm_bypass {
+                inner.warm_journal_heavy_parallel_hits =
+                    inner.warm_journal_heavy_parallel_hits.saturating_add(1);
+            }
             match inner.warm_probe_state {
                 WarmProbeState::Unverified => {
                     inner.warm_probe_state = WarmProbeState::VerifiedWarm;
@@ -594,6 +598,10 @@ pub(crate) struct PrewarmSlotGuard {
     warm_token: Option<u64>,
     started_at: Option<Instant>,
     reserved_bytes: u64,
+    /// Set to `true` only when the job actually ran and led its single-flight compile
+    /// (`FlightRole::Led`), preventing no-op `Hit`/`Waited`/error/discarded slots from certifying
+    /// `VerifiedWarm` or advancing `ColdFallback` recovery.
+    led_compile: bool,
 }
 
 impl PrewarmSlotGuard {
@@ -605,7 +613,13 @@ impl PrewarmSlotGuard {
             warm_token: None,
             started_at: None,
             reserved_bytes: 0,
+            led_compile: false,
         }
+    }
+
+    /// Record that the guarded prewarm job actually ran and led its compile (`FlightRole::Led`).
+    pub(crate) fn mark_compile_led(&mut self) {
+        self.led_compile = true;
     }
 }
 
@@ -625,6 +639,7 @@ impl Drop for PrewarmSlotGuard {
                     .reserved_speculative_bytes
                     .saturating_sub(self.reserved_bytes);
             }
+            let was_warm_bypass = self.warm_token.is_some();
             let already_tripped = if let Some(token) = self.warm_token.take() {
                 inner
                     .in_flight_warm_heavy
@@ -635,11 +650,17 @@ impl Drop for PrewarmSlotGuard {
             } else {
                 false
             };
-            if self.is_heavy
+            if self.led_compile
+                && self.is_heavy
                 && !self.is_speculative
                 && let Some(elapsed) = elapsed
             {
-                gate.record_journal_heavy_completion_locked(&mut inner, elapsed, already_tripped);
+                gate.record_journal_heavy_completion_locked(
+                    &mut inner,
+                    elapsed,
+                    was_warm_bypass,
+                    already_tripped,
+                );
             }
         }
         gate.notify_waiters();
@@ -1285,14 +1306,17 @@ impl Shared {
         }
     }
 
-    fn run_job(&self, job: PrewarmTarget) {
+    fn run_job(&self, job: PrewarmTarget, slot: &mut PrewarmSlotGuard) {
         let started = std::time::Instant::now();
         let outcome =
             std::panic::catch_unwind(AssertUnwindSafe(|| job.run(&self.host, &self.reaper)));
         let busy_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         crate::trace::record_pso_prewarm_worker_busy_us(busy_us);
         match outcome {
-            Ok(Ok(FlightRole::Led)) => crate::trace::record_pso_prewarm_completed(),
+            Ok(Ok(FlightRole::Led)) => {
+                slot.mark_compile_led();
+                crate::trace::record_pso_prewarm_completed();
+            }
             Ok(Ok(FlightRole::Hit | FlightRole::Waited)) => {
                 crate::trace::record_pso_prewarm_deduped_or_already_ready();
             }
@@ -1304,8 +1328,8 @@ impl Shared {
     }
 
     fn worker_loop(&self) {
-        while let Some((job, _in_flight, _slot)) = self.next_job() {
-            self.run_job(job);
+        while let Some((job, _in_flight, mut slot)) = self.next_job() {
+            self.run_job(job, &mut slot);
         }
     }
 }
@@ -2858,10 +2882,15 @@ SwapTotal:       4194304 kB
             light_speculative_reserve_bytes: 128 * MIB,
             min_avail_phys_bytes: 6 * GIB,
             min_avail_commit_bytes: 8 * GIB,
-            warm_hit_max_ms: 80,
-            warm_recovery_hit_max_ms: 40,
+            warm_hit_max_ms: 240,
+            warm_recovery_hit_max_ms: 120,
             warm_recovery_consecutive_hits: 3,
         }
+    }
+
+    fn complete_led(mut guard: PrewarmSlotGuard) {
+        guard.mark_compile_led();
+        drop(guard);
     }
 
     #[test]
@@ -2885,8 +2914,8 @@ SwapTotal:       4194304 kB
         );
         assert_eq!(gate.snapshot().reserved_peak_bytes, 2 * GIB);
 
-        // Probe #1 finishes fast (< warm_hit_max_ms) -> transitions to VerifiedWarm.
-        drop(probe);
+        // Probe #1 leads a fast compile (< warm_hit_max_ms) -> transitions to VerifiedWarm.
+        complete_led(probe);
         assert_eq!(gate.snapshot().journal_cold_miss_fallbacks, 0);
 
         // Now even with tight headroom (cannot fit a 2 GiB reserve) and heavy_max_inflight=1 pool,
@@ -2900,11 +2929,15 @@ SwapTotal:       4194304 kB
         let g3 = gate
             .try_acquire_prewarm_slot(true, false, tight)
             .expect("warm #3 runs in parallel");
+        // Parallel warm hits are counted on led completion, not on acquire.
+        assert_eq!(gate.snapshot().warm_journal_heavy_parallel_hits, 0);
+        complete_led(g1);
+        complete_led(g2);
+        complete_led(g3);
         let mid = gate.snapshot();
         assert_eq!(mid.reserved_peak_bytes, 2 * GIB);
         assert_eq!(mid.warm_journal_heavy_parallel_hits, 3);
         assert_eq!(mid.speculative_memory_deferrals, 0);
-        drop((g1, g2, g3));
 
         // End-to-end pool test: with heavy_max_inflight=1 and tight memory, 2 journal heavy jobs
         // run concurrently once the gate is VerifiedWarm.
@@ -2912,7 +2945,7 @@ SwapTotal:       4194304 kB
         let probe_guard = pool_gate
             .try_acquire_prewarm_slot(true, false, ample)
             .expect("seed warm probe");
-        drop(probe_guard);
+        complete_led(probe_guard);
 
         let barrier = Arc::new(std::sync::Barrier::new(2));
         let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2952,17 +2985,87 @@ SwapTotal:       4194304 kB
     }
 
     #[test]
+    fn warm_probe_non_led_outcomes_do_not_certify_warmth_or_advance_recovery() {
+        let fx = Fixture::new();
+        let gate = Arc::new(HeavyCompileGate::new(warm_probe_test_config(1)));
+        let ample = Some(snapshot(9 * GIB, Some(16 * GIB)));
+        let tight = Some(snapshot(7 * GIB, Some(16 * GIB)));
+
+        // Discarded slot (never marked led) must leave gate Unverified.
+        drop(
+            gate.try_acquire_prewarm_slot(true, false, ample)
+                .expect("discarded slot"),
+        );
+        assert_eq!(
+            gate.try_acquire_prewarm_slot(true, false, tight).err(),
+            Some(DeferReason::MemoryHeadroom),
+            "discarded slot must not certify VerifiedWarm"
+        );
+
+        // End-to-end fast Hit (template already materialized before run_job) must NOT certify
+        // VerifiedWarm.
+        let already_ready = Arc::new(fx.compute(99, None));
+        let _ = already_ready
+            .get_or_create_owned(&fx.host_arc, &fx.reaper)
+            .expect("pre-materialize");
+        let pool = PipelinePrewarmPool::new_with_probe_and_gate(
+            Arc::clone(&fx.host_arc),
+            Arc::clone(&fx.reaper),
+            PrewarmConfig {
+                threads: 1,
+                queue_capacity: 8,
+            },
+            Arc::clone(&gate),
+            fixed_probe(ample),
+            Duration::ZERO,
+            Duration::from_millis(10),
+        );
+        let mut slot = gate
+            .try_acquire_prewarm_slot(true, false, ample)
+            .expect("probe slot for fast Hit");
+        pool.shared
+            .run_job(PrewarmTarget::Compute(already_ready), &mut slot);
+        drop(slot);
+        assert_eq!(
+            gate.try_acquire_prewarm_slot(true, false, tight).err(),
+            Some(DeferReason::MemoryHeadroom),
+            "fast Hit must not certify VerifiedWarm"
+        );
+
+        // Enter ColdFallback via a genuine slow Led compile.
+        let slow = gate
+            .try_acquire_prewarm_slot(true, false, ample)
+            .expect("slow probe");
+        std::thread::sleep(Duration::from_millis(280));
+        complete_led(slow);
+        assert_eq!(gate.snapshot().journal_cold_miss_fallbacks, 1);
+
+        // 5 non-led drops in ColdFallback must NOT advance recovery.
+        for _ in 0..5 {
+            drop(
+                gate.try_acquire_prewarm_slot(true, false, ample)
+                    .expect("non-led drop in ColdFallback"),
+            );
+        }
+        assert_eq!(
+            gate.try_acquire_prewarm_slot(true, false, tight).err(),
+            Some(DeferReason::MemoryHeadroom),
+            "non-led drops must not recover VerifiedWarm from ColdFallback"
+        );
+    }
+
+    #[test]
     fn warm_probe_unverified_slow_miss_enters_cold_fallback() {
         let gate = Arc::new(HeavyCompileGate::new(warm_probe_test_config(1)));
         let ample = Some(snapshot(9 * GIB, Some(16 * GIB)));
         let tight = Some(snapshot(7 * GIB, Some(16 * GIB)));
 
-        // Slow probe #1 (>= 80 ms) trips ColdFallback and increments journal_cold_miss_fallbacks.
+        // Slow probe #1 (>= 240 ms) trips ColdFallback and increments journal_cold_miss_fallbacks.
         let probe = gate
             .try_acquire_prewarm_slot(true, false, ample)
             .expect("probe #1 acquires");
-        std::thread::sleep(Duration::from_millis(100));
-        drop(probe);
+        std::thread::sleep(Duration::from_millis(280));
+        complete_led(probe);
         assert_eq!(gate.snapshot().journal_cold_miss_fallbacks, 1);
 
         // Tight headroom cannot satisfy the 2 GiB reserve in ColdFallback -> MemoryHeadroom.
@@ -2989,17 +3092,17 @@ SwapTotal:       4194304 kB
         let tight = Some(snapshot(7 * GIB, Some(16 * GIB)));
 
         // Verify warm cache first.
-        drop(
+        complete_led(
             gate.try_acquire_prewarm_slot(true, false, ample)
                 .expect("fast probe"),
         );
 
-        // Start one warm-mode journal heavy job and let it run past warm_hit_max_ms (80 ms).
+        // Start one warm-mode journal heavy job and let it run past warm_hit_max_ms (240 ms).
         let slow_warm = gate
             .try_acquire_prewarm_slot(true, false, tight)
             .expect("warm job acquires");
-        assert_eq!(gate.snapshot().warm_journal_heavy_parallel_hits, 1);
-        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(gate.snapshot().warm_journal_heavy_parallel_hits, 0);
+        std::thread::sleep(Duration::from_millis(280));
 
         // While slow_warm is still in-flight, the next journal heavy job immediately detects it,
         // trips ColdFallback, increments journal_cold_miss_fallbacks, and defers.
@@ -3013,9 +3116,11 @@ SwapTotal:       4194304 kB
             Some(DeferReason::HeavySaturated)
         );
 
-        // Dropping the slow warm job must NOT double-increment journal_cold_miss_fallbacks.
-        drop(slow_warm);
+        // Completing the slow warm job must NOT double-increment journal_cold_miss_fallbacks and
+        // must NOT count as a warm parallel hit.
+        complete_led(slow_warm);
         assert_eq!(gate.snapshot().journal_cold_miss_fallbacks, 1);
+        assert_eq!(gate.snapshot().warm_journal_heavy_parallel_hits, 0);
 
         // Gate remains in ColdFallback: tight memory defers on the 2 GiB reserve.
         assert_eq!(
@@ -3034,13 +3139,13 @@ SwapTotal:       4194304 kB
         let slow = gate
             .try_acquire_prewarm_slot(true, false, ample)
             .expect("probe");
-        std::thread::sleep(Duration::from_millis(100));
-        drop(slow);
+        std::thread::sleep(Duration::from_millis(280));
+        complete_led(slow);
         assert_eq!(gate.snapshot().journal_cold_miss_fallbacks, 1);
 
         // 2 fast hits are not enough to recover.
         for _ in 0..2 {
-            drop(
+            complete_led(
                 gate.try_acquire_prewarm_slot(true, false, ample)
                     .expect("fast recovery hit"),
             );
@@ -3055,13 +3160,13 @@ SwapTotal:       4194304 kB
         let slow_reset = gate
             .try_acquire_prewarm_slot(true, false, ample)
             .expect("slow reset hit");
-        std::thread::sleep(Duration::from_millis(100));
-        drop(slow_reset);
+        std::thread::sleep(Duration::from_millis(280));
+        complete_led(slow_reset);
         assert_eq!(gate.snapshot().journal_cold_miss_fallbacks, 1);
 
         // After reset, 2 fast hits still aren't enough.
         for _ in 0..2 {
-            drop(
+            complete_led(
                 gate.try_acquire_prewarm_slot(true, false, ample)
                     .expect("post-reset fast hit"),
             );
@@ -3072,17 +3177,17 @@ SwapTotal:       4194304 kB
             "reset streak must still be ColdFallback after 2 fast hits"
         );
 
-        // A mid-range hit (between recovery 40 ms and slow 80 ms) also resets the streak.
+        // A mid-range hit (between recovery 120 ms and slow 240 ms) also resets the streak.
         let mid_hit = gate
             .try_acquire_prewarm_slot(true, false, ample)
             .expect("mid hit");
-        std::thread::sleep(Duration::from_millis(55));
-        drop(mid_hit);
+        std::thread::sleep(Duration::from_millis(170));
+        complete_led(mid_hit);
         assert_eq!(gate.snapshot().journal_cold_miss_fallbacks, 1);
 
         // 3 consecutive fast hits now recover VerifiedWarm.
         for _ in 0..3 {
-            drop(
+            complete_led(
                 gate.try_acquire_prewarm_slot(true, false, ample)
                     .expect("recovery fast hit"),
             );
@@ -3093,8 +3198,9 @@ SwapTotal:       4194304 kB
         let g2 = gate
             .try_acquire_prewarm_slot(true, false, tight)
             .expect("recovered warm #2");
+        complete_led(g1);
+        complete_led(g2);
         assert_eq!(gate.snapshot().warm_journal_heavy_parallel_hits, 2);
-        drop((g1, g2));
     }
 
     #[test]
@@ -3103,8 +3209,8 @@ SwapTotal:       4194304 kB
         let ample = Some(snapshot(9 * GIB, Some(16 * GIB)));
         let tight = Some(snapshot(7 * GIB, Some(16 * GIB)));
 
-        // Enter VerifiedWarm via a fast journal probe.
-        drop(
+        // Enter VerifiedWarm via a fast led journal probe.
+        complete_led(
             gate.try_acquire_prewarm_slot(true, false, ample)
                 .expect("fast probe"),
         );
@@ -3127,7 +3233,7 @@ SwapTotal:       4194304 kB
         let warm_during_light_demand = gate
             .try_acquire_prewarm_slot(true, false, tight)
             .expect("journal heavy unaffected by light demand");
-        drop(warm_during_light_demand);
+        complete_led(warm_during_light_demand);
         drop(light_demand);
 
         // Speculative heavy still requires the 2 GiB reserve on tight headroom.
@@ -3149,7 +3255,7 @@ SwapTotal:       4194304 kB
         // With heavy_max_inflight=4 in VerifiedWarm, two speculative heavy jobs still contend on
         // the atomic 2 GiB reservation.
         let gate4 = Arc::new(HeavyCompileGate::new(warm_probe_test_config(4)));
-        drop(
+        complete_led(
             gate4
                 .try_acquire_prewarm_slot(true, false, ample)
                 .expect("fast probe 4"),
@@ -3171,8 +3277,8 @@ SwapTotal:       4194304 kB
         let gate = Arc::new(HeavyCompileGate::new(warm_probe_test_config(2)));
         let ample = Some(snapshot(16 * GIB, Some(16 * GIB)));
 
-        // Enter VerifiedWarm via a fast journal probe.
-        drop(
+        // Enter VerifiedWarm via a fast led journal probe.
+        complete_led(
             gate.try_acquire_prewarm_slot(true, false, ample)
                 .expect("fast probe"),
         );
