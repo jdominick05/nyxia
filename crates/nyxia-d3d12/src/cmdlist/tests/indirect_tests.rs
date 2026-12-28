@@ -6014,3 +6014,1291 @@ fn execute_indirect_xbox_rectlist_binds_native_variant_for_draw_and_draw_indexed
         "expected DrawIndexedIndirect call, got {indexed_calls:?}"
     );
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum IndirectShadowEvent {
+    BeginPass,
+    EndPass,
+    Barrier {
+        buf: BufferId,
+        before: gantry_host_api::resource::ResourceState,
+        after: gantry_host_api::resource::ResourceState,
+        in_pass: bool,
+    },
+    CopyBuffer {
+        dst: BufferId,
+        in_pass: bool,
+    },
+    CopyBufferToTexture {
+        buffer: BufferId,
+        offset: u64,
+        in_pass: bool,
+    },
+    Draw {
+        in_pass: bool,
+    },
+    DrawIndirect {
+        args: IndirectArgs,
+        in_pass: bool,
+    },
+    DrawIndexedIndirect {
+        args: IndirectArgs,
+        in_pass: bool,
+    },
+    Dispatch {
+        in_pass: bool,
+    },
+    DispatchIndirect {
+        address: GpuAddress,
+        in_pass: bool,
+    },
+    DispatchIndirectEx {
+        args: IndirectArgs,
+        in_pass: bool,
+    },
+    EndCommandList,
+}
+
+struct IndirectBarrierSpyHost {
+    inner: MockHost,
+    features: Features,
+    in_pass: AtomicBool,
+    events: Mutex<Vec<IndirectShadowEvent>>,
+}
+
+impl IndirectBarrierSpyHost {
+    fn new() -> Self {
+        let inner = MockHost::new();
+        let mut features = *inner.features();
+        features.indirect_draws = true;
+        features.indirect_dispatch_multi = true;
+        features.indirect_dispatch_count = true;
+        Self {
+            inner,
+            features,
+            in_pass: AtomicBool::new(false),
+            events: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take_events(&self) -> Vec<IndirectShadowEvent> {
+        std::mem::take(&mut *self.events.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    fn push(&self, ev: IndirectShadowEvent) {
+        self.events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(ev);
+    }
+}
+
+impl HostGpu for IndirectBarrierSpyHost {
+    fn adapter_info(&self) -> &AdapterInfo {
+        self.inner.adapter_info()
+    }
+    fn device_info(&self) -> DeviceInfo {
+        self.inner.device_info()
+    }
+    fn features(&self) -> &Features {
+        &self.features
+    }
+    fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+        self.inner.create_buffer(desc)
+    }
+    fn destroy_buffer(&self, buffer: BufferId) {
+        self.inner.destroy_buffer(buffer);
+    }
+    fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
+        self.inner.buffer_desc(buffer)
+    }
+    fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
+        self.inner.buffer_address(buffer)
+    }
+    fn map_buffer(&self, buffer: BufferId, offset: u64, size: u64) -> GpuResult<MappedRange<'_>> {
+        self.inner.map_buffer(buffer, offset, size)
+    }
+    fn unmap_buffer(&self, range: MappedRange<'_>) {
+        self.inner.unmap_buffer(range);
+    }
+    fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+        self.inner.create_texture(desc)
+    }
+    fn destroy_texture(&self, texture: TextureId) {
+        self.inner.destroy_texture(texture);
+    }
+    fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
+        self.inner.texture_desc(texture)
+    }
+    fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+        self.inner.create_texture_view(desc)
+    }
+    fn destroy_texture_view(&self, view: TextureViewId) {
+        self.inner.destroy_texture_view(view);
+    }
+    fn create_descriptor_heap(
+        &self,
+        desc: &gantry_host_api::descriptor::DescriptorHeapDesc,
+    ) -> GpuResult<gantry_host_api::DescriptorHeapId> {
+        self.inner.create_descriptor_heap(desc)
+    }
+    fn destroy_descriptor_heap(&self, heap: gantry_host_api::DescriptorHeapId) {
+        self.inner.destroy_descriptor_heap(heap);
+    }
+    fn write_descriptors(
+        &self,
+        heap: gantry_host_api::DescriptorHeapId,
+        first: u32,
+        descriptors: &[gantry_host_api::descriptor::Descriptor],
+    ) -> GpuResult<()> {
+        self.inner.write_descriptors(heap, first, descriptors)
+    }
+    fn copy_descriptors(
+        &self,
+        copies: &[gantry_host_api::descriptor::DescriptorCopy],
+    ) -> GpuResult<()> {
+        self.inner.copy_descriptors(copies)
+    }
+    fn descriptors_written(&self, range: gantry_host_api::descriptor::DescriptorRange) {
+        self.inner.descriptors_written(range);
+    }
+    fn create_root_signature(&self, desc: &RootSignatureDesc<'_>) -> GpuResult<RootSignatureId> {
+        self.inner.create_root_signature(desc)
+    }
+    fn destroy_root_signature(&self, sig: RootSignatureId) {
+        self.inner.destroy_root_signature(sig);
+    }
+    fn create_compute_pipeline(
+        &self,
+        desc: &ComputePipelineDesc<'_>,
+    ) -> GpuResult<ComputePipelineId> {
+        self.inner.create_compute_pipeline(desc)
+    }
+    fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
+        self.inner.destroy_compute_pipeline(pipeline);
+    }
+    fn create_graphics_pipeline(
+        &self,
+        desc: &GraphicsPipelineDesc<'_>,
+    ) -> GpuResult<GraphicsPipelineId> {
+        self.inner.create_graphics_pipeline(desc)
+    }
+    fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
+        self.inner.destroy_graphics_pipeline(pipeline);
+    }
+    fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+        self.inner.create_command_list(kind)
+    }
+    fn destroy_command_list(&self, list: CommandListId) {
+        self.inner.destroy_command_list(list);
+    }
+    fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.reset_command_list(list)
+    }
+    fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        self.in_pass.store(false, Ordering::Release);
+        self.inner.begin_command_list(list)
+    }
+    fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        self.push(IndirectShadowEvent::EndCommandList);
+        self.inner.end_command_list(list)
+    }
+    fn barriers(
+        &self,
+        list: CommandListId,
+        barriers: &[gantry_host_api::command::Barrier],
+    ) -> GpuResult<()> {
+        let in_pass = self.in_pass.load(Ordering::Acquire);
+        for b in barriers {
+            if let gantry_host_api::command::BarrierTarget::Buffer(buf) = b.target {
+                self.push(IndirectShadowEvent::Barrier {
+                    buf,
+                    before: b.before,
+                    after: b.after,
+                    in_pass,
+                });
+            }
+        }
+        self.inner.barriers(list, barriers)
+    }
+    fn copy_buffer(
+        &self,
+        list: CommandListId,
+        copy: &gantry_host_api::command::BufferCopy,
+    ) -> GpuResult<()> {
+        self.push(IndirectShadowEvent::CopyBuffer {
+            dst: copy.dst_buffer,
+            in_pass: self.in_pass.load(Ordering::Acquire),
+        });
+        self.inner.copy_buffer(list, copy)
+    }
+    fn copy_texture(
+        &self,
+        list: CommandListId,
+        copy: &gantry_host_api::command::TextureCopy,
+    ) -> GpuResult<()> {
+        self.inner.copy_texture(list, copy)
+    }
+    fn copy_buffer_to_texture(
+        &self,
+        list: CommandListId,
+        copy: &gantry_host_api::command::BufferTextureCopy,
+    ) -> GpuResult<()> {
+        self.push(IndirectShadowEvent::CopyBufferToTexture {
+            buffer: copy.buffer,
+            offset: copy.buffer_offset,
+            in_pass: self.in_pass.load(Ordering::Acquire),
+        });
+        self.inner.copy_buffer_to_texture(list, copy)
+    }
+    fn copy_texture_to_buffer(
+        &self,
+        list: CommandListId,
+        copy: &gantry_host_api::command::BufferTextureCopy,
+    ) -> GpuResult<()> {
+        self.inner.copy_texture_to_buffer(list, copy)
+    }
+    fn clear_render_target(
+        &self,
+        list: CommandListId,
+        view: TextureViewId,
+        color: [f32; 4],
+    ) -> GpuResult<()> {
+        self.inner.clear_render_target(list, view, color)
+    }
+    fn clear_depth_stencil(
+        &self,
+        list: CommandListId,
+        view: TextureViewId,
+        depth: f32,
+        stencil: u8,
+    ) -> GpuResult<()> {
+        self.inner.clear_depth_stencil(list, view, depth, stencil)
+    }
+    fn begin_render_pass(
+        &self,
+        list: CommandListId,
+        desc: &gantry_host_api::command::RenderPassDesc<'_>,
+    ) -> GpuResult<()> {
+        self.in_pass.store(true, Ordering::Release);
+        self.push(IndirectShadowEvent::BeginPass);
+        self.inner.begin_render_pass(list, desc)
+    }
+    fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+        self.in_pass.store(false, Ordering::Release);
+        self.push(IndirectShadowEvent::EndPass);
+        self.inner.end_render_pass(list)
+    }
+    fn bind_graphics_pipeline(
+        &self,
+        list: CommandListId,
+        pipeline: GraphicsPipelineId,
+    ) -> GpuResult<()> {
+        self.inner.bind_graphics_pipeline(list, pipeline)
+    }
+    fn bind_compute_pipeline(
+        &self,
+        list: CommandListId,
+        pipeline: ComputePipelineId,
+    ) -> GpuResult<()> {
+        self.inner.bind_compute_pipeline(list, pipeline)
+    }
+    fn set_root_constants(
+        &self,
+        list: CommandListId,
+        constants: RootConstants<'_>,
+    ) -> GpuResult<()> {
+        self.inner.set_root_constants(list, constants)
+    }
+    fn set_root_descriptor(
+        &self,
+        list: CommandListId,
+        descriptor: RootDescriptor,
+    ) -> GpuResult<()> {
+        self.inner.set_root_descriptor(list, descriptor)
+    }
+    fn set_descriptor_table(
+        &self,
+        list: CommandListId,
+        table: gantry_host_api::command::DescriptorTable<'_>,
+    ) -> GpuResult<()> {
+        self.inner.set_descriptor_table(list, table)
+    }
+    fn set_viewports(
+        &self,
+        list: CommandListId,
+        viewports: &[gantry_host_api::command::Viewport],
+    ) -> GpuResult<()> {
+        self.inner.set_viewports(list, viewports)
+    }
+    fn set_scissors(
+        &self,
+        list: CommandListId,
+        scissors: &[gantry_host_api::command::ScissorRect],
+    ) -> GpuResult<()> {
+        self.inner.set_scissors(list, scissors)
+    }
+    fn set_vertex_buffers(
+        &self,
+        list: CommandListId,
+        first_slot: u32,
+        views: &[VertexBufferView],
+    ) -> GpuResult<()> {
+        self.inner.set_vertex_buffers(list, first_slot, views)
+    }
+    fn set_index_buffer(&self, list: CommandListId, view: IndexBufferView) -> GpuResult<()> {
+        self.inner.set_index_buffer(list, view)
+    }
+    fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+        self.push(IndirectShadowEvent::Draw {
+            in_pass: self.in_pass.load(Ordering::Acquire),
+        });
+        self.inner.draw(list, args)
+    }
+    fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+        self.inner.draw_indexed(list, args)
+    }
+    fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+        self.push(IndirectShadowEvent::Dispatch {
+            in_pass: self.in_pass.load(Ordering::Acquire),
+        });
+        self.inner.dispatch(list, args)
+    }
+    fn draw_indirect(&self, _list: CommandListId, args: IndirectArgs) -> GpuResult<()> {
+        self.push(IndirectShadowEvent::DrawIndirect {
+            args,
+            in_pass: self.in_pass.load(Ordering::Acquire),
+        });
+        Ok(())
+    }
+    fn draw_indexed_indirect(&self, _list: CommandListId, args: IndirectArgs) -> GpuResult<()> {
+        self.push(IndirectShadowEvent::DrawIndexedIndirect {
+            args,
+            in_pass: self.in_pass.load(Ordering::Acquire),
+        });
+        Ok(())
+    }
+    fn dispatch_indirect(&self, _list: CommandListId, address: GpuAddress) -> GpuResult<()> {
+        self.push(IndirectShadowEvent::DispatchIndirect {
+            address,
+            in_pass: self.in_pass.load(Ordering::Acquire),
+        });
+        Ok(())
+    }
+    fn dispatch_indirect_ex(&self, _list: CommandListId, args: IndirectArgs) -> GpuResult<()> {
+        self.push(IndirectShadowEvent::DispatchIndirectEx {
+            args,
+            in_pass: self.in_pass.load(Ordering::Acquire),
+        });
+        Ok(())
+    }
+    fn create_fence(&self, initial_value: u64) -> GpuResult<gantry_host_api::FenceId> {
+        self.inner.create_fence(initial_value)
+    }
+    fn destroy_fence(&self, fence: gantry_host_api::FenceId) {
+        self.inner.destroy_fence(fence);
+    }
+    fn fence_value(&self, fence: gantry_host_api::FenceId) -> GpuResult<u64> {
+        self.inner.fence_value(fence)
+    }
+    fn submit(&self, desc: &gantry_host_api::command::SubmitDesc<'_>) -> GpuResult<()> {
+        self.inner.submit(desc)
+    }
+    fn wait_fence(
+        &self,
+        fence: gantry_host_api::FenceId,
+        value: u64,
+        timeout_ns: Option<u64>,
+    ) -> GpuResult<()> {
+        self.inner.wait_fence(fence, value, timeout_ns)
+    }
+    fn wait_idle(&self) -> GpuResult<()> {
+        self.inner.wait_idle()
+    }
+    fn create_swapchain(
+        &self,
+        desc: &gantry_host_api::swapchain::SwapchainDesc,
+    ) -> GpuResult<gantry_host_api::SwapchainId> {
+        self.inner.create_swapchain(desc)
+    }
+    fn destroy_swapchain(&self, swapchain: gantry_host_api::SwapchainId) {
+        self.inner.destroy_swapchain(swapchain);
+    }
+    fn swapchain_info(
+        &self,
+        swapchain: gantry_host_api::SwapchainId,
+    ) -> GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+        self.inner.swapchain_info(swapchain)
+    }
+    fn acquire_next_image(
+        &self,
+        swapchain: gantry_host_api::SwapchainId,
+        timeout_ns: Option<u64>,
+    ) -> GpuResult<gantry_host_api::swapchain::AcquiredImage> {
+        self.inner.acquire_next_image(swapchain, timeout_ns)
+    }
+    fn present(
+        &self,
+        swapchain: gantry_host_api::SwapchainId,
+        image: gantry_host_api::swapchain::AcquiredImage,
+    ) -> GpuResult<gantry_host_api::swapchain::PresentResult> {
+        self.inner.present(swapchain, image)
+    }
+    fn resize_swapchain(
+        &self,
+        swapchain: gantry_host_api::SwapchainId,
+        width: u32,
+        height: u32,
+    ) -> GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+        self.inner.resize_swapchain(swapchain, width, height)
+    }
+}
+
+fn setup_shadow_indirect_fixture(
+    spy: &Arc<IndirectBarrierSpyHost>,
+    root_params: &[gantry_host_api::pipeline::RootParameter],
+    slab_va: u64,
+    slab_size: u64,
+) -> (
+    ComPtr<ID3D12GraphicsCommandList>,
+    Arc<crate::cmdlist::shadow_arena::ShadowArenaOwner>,
+    BufferId,
+    BufferId,
+    GpuAddress,
+    ComPtr<ID3D12Resource>,
+    *mut c_void,
+) {
+    use crate::cmdlist::new_xbox_command_list_with_uma_allocator_reaper_and_timeline;
+    use crate::cmdlist::shadow_arena::ShadowArenaOwner;
+    use crate::host_handle::DeferredHostHandleReaper;
+    use crate::resource::{DeferredBufferReaper, DeviceTimeline};
+    use crate::rt_control::{DiagPsbUmaMode, RtControlConfig, RtControlState};
+    use gantry_host_api::command::Viewport;
+    use std::collections::HashMap;
+    use std::sync::RwLock;
+
+    let host: Arc<dyn HostGpu> = Arc::clone(spy) as Arc<dyn HostGpu>;
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let descriptors = Arc::new(DescriptorRegistry::new());
+    let timeline = Arc::new(DeviceTimeline::new());
+    let reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+    let handle_reaper = Arc::new(DeferredHostHandleReaper::new());
+    let rt_control = Arc::new(RtControlState::with_config(RtControlConfig::default()));
+    rt_control.set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
+    let sa = Arc::new(
+        ShadowArenaOwner::new(
+            Arc::clone(&host),
+            Arc::clone(&buffer_addrs),
+            Arc::clone(&reaper),
+        )
+        .with_device_timeline(Arc::clone(&timeline)),
+    );
+    let cl = new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
+        Arc::clone(&host),
+        descriptors,
+        Arc::clone(&buffer_addrs),
+        Arc::new(RwLock::new(HashMap::new())),
+        None,
+        None,
+        Arc::clone(&handle_reaper),
+        Some(Arc::clone(&timeline)),
+        None,
+        Arc::clone(&rt_control),
+        None,
+        0,
+        std::ptr::null_mut(),
+    )
+    .expect("xbox cmdlist");
+    cl.state.set_shadow_arena(Arc::clone(&sa));
+
+    let slab_buf = host
+        .create_buffer(
+            &BufferDesc::new(
+                slab_size,
+                BufferUsage {
+                    copy_source: true,
+                    copy_dest: true,
+                    vertex: true,
+                    index: true,
+                    constant: true,
+                    shader_read: true,
+                    unordered_access: true,
+                    indirect: true,
+                },
+            )
+            .in_memory(MemoryClass::Upload),
+        )
+        .expect("slab buf");
+    buffer_addrs.insert_uma_slab(slab_va, slab_size, slab_buf);
+    let entry = sa.ensure_shadow(slab_buf).expect("shadow").entry;
+    let shadow_buf = entry.chunks[0].buffer_id;
+    let shadow_bda = entry.chunks[0].shadow_bda;
+    sa.record_gpu_written_range(slab_buf, 0, 4096);
+
+    let gfx_rs_id = host
+        .create_root_signature(&RootSignatureDesc::new(root_params))
+        .expect("gfx rs");
+    let spirv: [u32; 5] = [0x0723_0203, 0x0001_0500, 0, 1, 0];
+    let gfx_tmpl = Arc::new(GraphicsPipelineTemplate::new(
+        gfx_rs_id,
+        Arc::new(spirv.to_vec()),
+        Arc::new(spirv.to_vec()),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        None,
+        Default::default(),
+        Default::default(),
+        1,
+        PrimitiveTopology::TriangleList,
+        None,
+        None,
+        crate::pipeline::GraphicsVariantCache::new(),
+        None,
+    ));
+    let _gfx_pso_id = gfx_tmpl
+        .get_or_create_owned(&host, &handle_reaper, PrimitiveTopology::TriangleList)
+        .expect("gfx pso")
+        .id();
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.graphics_pso = Some(BoundGraphicsPso::Vertex(gfx_tmpl));
+        rec.bound_graphics_variant = None;
+        rec.viewports.push(Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 64.0,
+            height: 64.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        });
+    }
+
+    let tracker = UploadTracker::default();
+    let slab_res = new_resource(
+        Arc::clone(&host),
+        ResourceHandle::Buffer(slab_buf),
+        D3D12_RESOURCE_DESC::buffer(slab_size, 0),
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_UPLOAD),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Upload,
+        slab_va,
+        &tracker,
+    );
+    let sig_dev = create_device(Arc::clone(&host));
+    let draw_sig = make_cmdsig(
+        &sig_dev,
+        16,
+        &[arg_simple(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW)],
+        std::ptr::null_mut(),
+    );
+    (cl, sa, slab_buf, shadow_buf, shadow_bda, slab_res, draw_sig)
+}
+
+fn verify_shadow_chunk_state_machine(
+    events: &[IndirectShadowEvent],
+    shadow_buf: BufferId,
+    shadow_bda: GpuAddress,
+) {
+    use gantry_host_api::resource::ResourceState;
+    let mut state = ResourceState::UnorderedAccess;
+    for ev in events {
+        match ev {
+            IndirectShadowEvent::Barrier {
+                buf,
+                before,
+                after,
+                in_pass,
+            } if *buf == shadow_buf => {
+                assert!(
+                    !in_pass,
+                    "shadow chunk barrier must never execute inside a render pass: {ev:?}"
+                );
+                assert_eq!(
+                    *before, state,
+                    "barrier before-state mismatch (expected {state:?}): {ev:?} in {events:#?}"
+                );
+                state = *after;
+            }
+            IndirectShadowEvent::CopyBuffer { dst, in_pass } if *dst == shadow_buf => {
+                assert!(!in_pass, "copy into shadow chunk inside render pass");
+                assert_eq!(
+                    state,
+                    ResourceState::CopyDest,
+                    "shadow chunk must be CopyDest during gap copy, got {state:?}"
+                );
+            }
+            IndirectShadowEvent::CopyBufferToTexture {
+                buffer, in_pass, ..
+            } if *buffer == shadow_buf => {
+                assert!(!in_pass, "buf->tex copy inside render pass");
+                assert_eq!(
+                    state,
+                    ResourceState::CopySource,
+                    "shadow chunk must be CopySource during CopyBufferToTexture, got {state:?}"
+                );
+            }
+            IndirectShadowEvent::DrawIndirect { args, .. }
+            | IndirectShadowEvent::DrawIndexedIndirect { args, .. } => {
+                if args.address >= shadow_bda {
+                    assert_eq!(
+                        state,
+                        ResourceState::IndirectArgument,
+                        "indirect draw must see IndirectArgument state, got {state:?}"
+                    );
+                }
+            }
+            IndirectShadowEvent::DispatchIndirect { address, .. } => {
+                if *address >= shadow_bda {
+                    assert_eq!(
+                        state,
+                        ResourceState::IndirectArgument,
+                        "dispatch_indirect must see IndirectArgument state, got {state:?}"
+                    );
+                }
+            }
+            IndirectShadowEvent::DispatchIndirectEx { args, .. } => {
+                if args.address >= shadow_bda || args.count_address.is_some_and(|c| c >= shadow_bda)
+                {
+                    assert_eq!(
+                        state,
+                        ResourceState::IndirectArgument,
+                        "dispatch_indirect_ex must see IndirectArgument state, got {state:?}"
+                    );
+                }
+            }
+            IndirectShadowEvent::Dispatch { .. } => {
+                assert_eq!(
+                    state,
+                    ResourceState::UnorderedAccess,
+                    "dispatch must see UnorderedAccess state, got {state:?}"
+                );
+            }
+            IndirectShadowEvent::EndCommandList => {
+                assert_eq!(
+                    state,
+                    ResourceState::UnorderedAccess,
+                    "shadow chunk must return to UnorderedAccess before end_command_list, got {state:?}"
+                );
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(state, ResourceState::UnorderedAccess);
+}
+
+#[test]
+fn shadow_arena_1096_copy_buffer_to_texture_restores_indirect_chunk_and_returns_to_uav() {
+    use crate::cmdlist::cmd_close;
+    use crate::cmdlist::copy::cmd_copy_texture_region;
+    use crate::cmdlist::indirect::cmd_execute_indirect;
+    use gantry_host_api::resource::{ResourceState, TextureUsage};
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _indirect_guard = INDIRECT_TELEMETRY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+
+    let spy = Arc::new(IndirectBarrierSpyHost::new());
+    let host: Arc<dyn HostGpu> = Arc::clone(&spy) as Arc<dyn HostGpu>;
+    let (cl, _sa, _slab_buf, shadow_buf, shadow_bda, slab_res, draw_sig) =
+        setup_shadow_indirect_fixture(&spy, &[], 0x7_8000_0000, 64 * 1024);
+
+    let tex_id = host
+        .create_texture(&TextureDesc::texture_2d(
+            4,
+            4,
+            gantry_host_api::resource::Format::R8G8B8A8Unorm,
+            TextureUsage {
+                copy_dest: true,
+                ..TextureUsage::NONE
+            },
+        ))
+        .expect("dst tex");
+    let tracker = UploadTracker::default();
+    let tex_res = new_resource(
+        Arc::clone(&host),
+        ResourceHandle::Texture {
+            id: tex_id,
+            format: gantry_host_api::resource::Format::R8G8B8A8Unorm,
+        },
+        D3D12_RESOURCE_DESC::texture_2d(DXGI_FORMAT_R8G8B8A8_UNORM, 4, 4, 1),
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Device,
+        0,
+        &tracker,
+    );
+
+    let make_copy_locs = |src_off: u64| {
+        let dst = D3D12_TEXTURE_COPY_LOCATION::subresource(tex_res.as_void_ptr(), 0);
+        let src = D3D12_TEXTURE_COPY_LOCATION::placed_footprint(
+            slab_res.as_void_ptr(),
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                offset: src_off,
+                format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                width: 4,
+                height: 4,
+                depth: 1,
+                row_pitch: 256,
+            },
+        );
+        (dst, src)
+    };
+
+    spy.take_events();
+    // 1. AllShadow indirect draw transitions chunk -> IndirectArgument.
+    unsafe {
+        cmd_execute_indirect(
+            cl.as_void_ptr(),
+            draw_sig,
+            1,
+            slab_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+    }
+    // 2. CopyTextureRegion (buf -> tex) from AllShadow range [0..1024).
+    let (dst_loc, src_all_shadow) = make_copy_locs(0);
+    unsafe {
+        cmd_copy_texture_region(
+            cl.as_void_ptr(),
+            &dst_loc,
+            0,
+            0,
+            0,
+            &src_all_shadow,
+            std::ptr::null(),
+        );
+    }
+    assert!(
+        cl.state
+            .recording
+            .lock()
+            .unwrap()
+            .shadow_chunks_in_indirect_state
+            .is_empty(),
+        "CopyBufferToTexture must restore shadow chunk out of IndirectArgument tracking"
+    );
+    // 3. Second AllShadow indirect draw must re-transition UA -> IndirectArgument.
+    unsafe {
+        cmd_execute_indirect(
+            cl.as_void_ptr(),
+            draw_sig,
+            1,
+            slab_res.as_void_ptr(),
+            16,
+            std::ptr::null_mut(),
+            0,
+        );
+    }
+    // 4. CopyTextureRegion (buf -> tex) from Mixed range [3584..4608) must restore
+    //    IndirectArgument -> UA BEFORE the gap copy_buffer into shadow_buf!
+    let (dst_loc2, src_mixed) = make_copy_locs(3584);
+    unsafe {
+        cmd_copy_texture_region(
+            cl.as_void_ptr(),
+            &dst_loc2,
+            0,
+            0,
+            0,
+            &src_mixed,
+            std::ptr::null(),
+        );
+    }
+    let hr = unsafe { cmd_close(cl.as_void_ptr()) };
+    let last_err = cl.state.recording.lock().unwrap().last_error;
+    assert_eq!(hr, S_OK, "cmd_close failed: last_error={last_err:?}");
+
+    let events = spy.take_events();
+    verify_shadow_chunk_state_machine(&events, shadow_buf, shadow_bda);
+    let copy_sources: Vec<BufferId> = events
+        .iter()
+        .filter_map(|e| match e {
+            IndirectShadowEvent::CopyBufferToTexture { buffer, .. } => Some(*buffer),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(copy_sources, vec![shadow_buf, shadow_buf]);
+    let ua_to_ind = events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                IndirectShadowEvent::Barrier {
+                    buf,
+                    before: ResourceState::UnorderedAccess,
+                    after: ResourceState::IndirectArgument,
+                    ..
+                } if *buf == shadow_buf
+            )
+        })
+        .count();
+    assert_eq!(
+        ua_to_ind, 2,
+        "expected UA->IndirectArgument for both indirect draws separated by CopyBufferToTexture: {events:#?}"
+    );
+    let gap_copies = events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                IndirectShadowEvent::CopyBuffer { dst, .. } if *dst == shadow_buf
+            )
+        })
+        .count();
+    assert!(
+        gap_copies >= 1,
+        "expected Mixed buf->tex copy to promote gaps into shadow_buf"
+    );
+    unsafe { com_release(draw_sig) };
+}
+
+#[test]
+fn shadow_arena_1096_graphics_root_uav_without_promotion_restores_indirect_chunk() {
+    use crate::cmdlist::cmd_close;
+    use crate::cmdlist::draws::cmd_draw_instanced;
+    use crate::cmdlist::indirect::cmd_execute_indirect;
+    use gantry_host_api::resource::ResourceState;
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _indirect_guard = INDIRECT_TELEMETRY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+
+    let spy = Arc::new(IndirectBarrierSpyHost::new());
+    let slab_va = 0x7_8100_0000u64;
+    let (cl, sa, slab_buf, shadow_buf, shadow_bda, slab_res, draw_sig) =
+        setup_shadow_indirect_fixture(
+            &spy,
+            &[gantry_host_api::pipeline::RootParameter::Uav {
+                shader_register: 0,
+                register_space: 0,
+            }],
+            slab_va,
+            64 * 1024,
+        );
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.graphics_root.bound = true;
+        rec.graphics_root.params.push(RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        });
+    }
+
+    spy.take_events();
+    // 1. Two consecutive AllShadow indirect draws with NO root UAV bound: 1 pass, 1 barrier.
+    unsafe {
+        cmd_execute_indirect(
+            cl.as_void_ptr(),
+            draw_sig,
+            1,
+            slab_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        cmd_execute_indirect(
+            cl.as_void_ptr(),
+            draw_sig,
+            1,
+            slab_res.as_void_ptr(),
+            16,
+            std::ptr::null_mut(),
+            0,
+        );
+    }
+    let steady_evs = spy.take_events();
+    assert_eq!(
+        steady_evs
+            .iter()
+            .filter(|e| matches!(e, IndirectShadowEvent::BeginPass))
+            .count(),
+        1,
+        "steady-state AllShadow indirect draws must stay in 1 render pass"
+    );
+    assert_eq!(
+        steady_evs
+            .iter()
+            .filter(|e| matches!(e, IndirectShadowEvent::EndPass))
+            .count(),
+        0,
+        "steady-state AllShadow indirect draws must not split render pass"
+    );
+
+    // 2. Bind an ALREADY-AllShadow root UAV (zero promotions!) and draw:
+    //    must end the pass, restore shadow_buf IndirectArgument -> UnorderedAccess, and clear tracking.
+    let slab_host_bda = spy.buffer_address(slab_buf).expect("slab_host_bda");
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.graphics_root
+            .descriptors
+            .insert(0, (slab_host_bda, 256, Some(slab_buf), None));
+        rec.graphics_root.dirty = true;
+    }
+    unsafe {
+        cmd_draw_instanced(cl.as_void_ptr(), 3, 1, 0, 0);
+    }
+    assert!(
+        cl.state
+            .recording
+            .lock()
+            .unwrap()
+            .shadow_chunks_in_indirect_state
+            .is_empty(),
+        "graphics root UAV without promotion must clear indirect tracking"
+    );
+    let uav_evs = spy.take_events();
+    assert!(
+        uav_evs.iter().any(|e| matches!(
+            e,
+            IndirectShadowEvent::Barrier {
+                buf,
+                before: ResourceState::IndirectArgument,
+                after: ResourceState::UnorderedAccess,
+                in_pass: false,
+            } if *buf == shadow_buf
+        )),
+        "expected IndirectArgument->UA restore before AllShadow graphics root UAV draw: {uav_evs:#?}"
+    );
+    assert!(
+        uav_evs
+            .iter()
+            .any(|e| matches!(e, IndirectShadowEvent::Draw { in_pass: true }))
+    );
+
+    // 3. Clear root UAV and run another AllShadow indirect draw: must re-emit UA->IndirectArgument!
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.graphics_root.descriptors.clear();
+        rec.graphics_root.dirty = true;
+    }
+    unsafe {
+        cmd_execute_indirect(
+            cl.as_void_ptr(),
+            draw_sig,
+            1,
+            slab_res.as_void_ptr(),
+            32,
+            std::ptr::null_mut(),
+            0,
+        );
+    }
+    let after_evs = spy.take_events();
+    assert!(
+        after_evs.iter().any(|e| matches!(
+            e,
+            IndirectShadowEvent::Barrier {
+                buf,
+                before: ResourceState::UnorderedAccess,
+                after: ResourceState::IndirectArgument,
+                in_pass: false,
+            } if *buf == shadow_buf
+        )),
+        "expected subsequent indirect draw to re-emit UA->IndirectArgument: {after_evs:#?}"
+    );
+
+    // 4. Outside a render pass (`!in_pass`), prepare_graphics_shadow_state with a bound
+    //    bindless heap must also restore tracked indirect chunks without needing root_promotions.
+    {
+        use crate::heap::{OwnedHeapBacking, try_alloc_descriptor_heap_storage};
+        use crate::types::{
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        };
+        use gantry_host_api::descriptor::{DescriptorHeapDesc, DescriptorKind};
+        use std::collections::HashMap;
+        use std::sync::RwLock;
+        use std::sync::atomic::AtomicU64;
+
+        let host: Arc<dyn HostGpu> = Arc::clone(&spy) as Arc<dyn HostGpu>;
+        let heap_id = host
+            .create_descriptor_heap(&DescriptorHeapDesc::new(
+                DescriptorKind::ShaderResourceView,
+                8,
+            ))
+            .expect("heap");
+        let (storage, slots) = try_alloc_descriptor_heap_storage(8).expect("storage");
+        let handle_reaper = Arc::new(crate::host_handle::DeferredHostHandleReaper::new_detached());
+        let heap_entry = Arc::new(crate::heap::HeapEntry {
+            desc: D3D12_DESCRIPTOR_HEAP_DESC {
+                ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                num_descriptors: 8,
+                flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                node_mask: 0,
+            },
+            host_heap: Some(Arc::new(crate::host_handle::OwnedDescriptorHeap::new(
+                Arc::clone(&host),
+                heap_id,
+                handle_reaper,
+            ))),
+            cpu_backing: crate::heap::HeapCpuBacking::Owned(OwnedHeapBacking::Heap(storage)),
+            slots: RwLock::new(slots),
+            texture_view_slots: RwLock::new(HashMap::new()),
+            uav_subresources: RwLock::new(HashMap::new()),
+            buffer_view_meta: RwLock::new(HashMap::new()),
+            last_reconciled_shadow_gen: AtomicU64::new(0),
+            last_synced: Mutex::new(Vec::new()),
+            com_ptr: AtomicUsize::new(0),
+        });
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.end_pass_if_active(&*host);
+        rec.bound_cbv_srv_uav_heap = Some(heap_entry);
+        rec.prepare_graphics_shadow_state(&*host, Some(&*sa), true)
+            .expect("prepare_graphics_shadow_state outside pass");
+        assert!(
+            rec.shadow_chunks_in_indirect_state.is_empty(),
+            "outside-pass graphics draw with bindless heap must restore indirect chunks"
+        );
+    }
+
+    let hr = unsafe { cmd_close(cl.as_void_ptr()) };
+    let last_err = cl.state.recording.lock().unwrap().last_error;
+    assert_eq!(hr, S_OK, "cmd_close failed: last_error={last_err:?}");
+    let mut all_evs = steady_evs;
+    all_evs.extend(uav_evs);
+    all_evs.extend(after_evs);
+    all_evs.extend(spy.take_events());
+    verify_shadow_chunk_state_machine(&all_evs, shadow_buf, shadow_bda);
+    unsafe { com_release(draw_sig) };
+}
+
+#[test]
+fn shadow_arena_1096_replay_indirect_barrier_symmetry_and_no_duplicates() {
+    use crate::cmdlist::recording::ReplayOp;
+    use crate::cmdlist::replay_ops_with_boundary_and_va;
+    use crate::cmdlist::shadow_arena::ShadowArenaOwner;
+    use crate::resource::{DeferredBufferReaper, DeviceTimeline};
+    use gantry_host_api::command::{BufferTextureCopy, Extent3, Rect, TextureSubresource};
+    use gantry_host_api::resource::{ResourceState, TextureAspect, TextureUsage};
+
+    let spy = Arc::new(IndirectBarrierSpyHost::new());
+    let host: Arc<dyn HostGpu> = Arc::clone(&spy) as Arc<dyn HostGpu>;
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let timeline = Arc::new(DeviceTimeline::new());
+    let reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+    let sa = ShadowArenaOwner::new(
+        Arc::clone(&host),
+        Arc::clone(&buffer_addrs),
+        Arc::clone(&reaper),
+    )
+    .with_device_timeline(Arc::clone(&timeline));
+
+    let slab_size = 64 * 1024u64;
+    let slab_va = 0x7_8200_0000u64;
+    let slab_buf = host
+        .create_buffer(
+            &BufferDesc::new(
+                slab_size,
+                BufferUsage {
+                    copy_source: true,
+                    copy_dest: true,
+                    vertex: true,
+                    index: true,
+                    constant: true,
+                    shader_read: true,
+                    unordered_access: true,
+                    indirect: true,
+                },
+            )
+            .in_memory(MemoryClass::Upload),
+        )
+        .expect("slab buf");
+    let slab_bda = host.buffer_address(slab_buf).expect("slab bda");
+    buffer_addrs.insert_uma_slab(slab_va, slab_size, slab_buf);
+    let entry = sa.ensure_shadow(slab_buf).expect("shadow").entry;
+    let shadow_buf = entry.chunks[0].buffer_id;
+    let shadow_bda = entry.chunks[0].shadow_bda;
+    sa.record_gpu_written_range(slab_buf, 0, 4096);
+
+    let tex_id = host
+        .create_texture(&TextureDesc::texture_2d(
+            4,
+            4,
+            gantry_host_api::resource::Format::R8G8B8A8Unorm,
+            TextureUsage {
+                copy_dest: true,
+                ..TextureUsage::NONE
+            },
+        ))
+        .expect("tex");
+
+    let area = Some(Rect {
+        x: 0,
+        y: 0,
+        width: 16,
+        height: 16,
+    });
+    let gfx_ops = vec![
+        ReplayOp::BeginRenderPass {
+            colors: Vec::new(),
+            depth: None,
+            area,
+        },
+        ReplayOp::DrawIndirect(IndirectArgs::draws(slab_bda, 1)),
+        ReplayOp::DrawIndexedIndirect(IndirectArgs::indexed_draws(slab_bda + 64, 1)),
+        ReplayOp::EndRenderPass,
+        ReplayOp::BeginRenderPass {
+            colors: Vec::new(),
+            depth: None,
+            area,
+        },
+        ReplayOp::DrawIndirect(IndirectArgs::draws(slab_bda + 128, 1)),
+        ReplayOp::EndRenderPass,
+        ReplayOp::CopyBufferToTexture(BufferTextureCopy {
+            buffer: slab_buf,
+            buffer_offset: 0,
+            row_pitch: 256,
+            slice_pitch: 1024,
+            texture: TextureSubresource::whole(tex_id, TextureAspect::Color),
+            extent: Extent3::texture_2d(4, 4),
+        }),
+        ReplayOp::BeginRenderPass {
+            colors: Vec::new(),
+            depth: None,
+            area,
+        },
+        ReplayOp::DrawIndirect(IndirectArgs::draws(slab_bda + 192, 1)),
+        ReplayOp::EndRenderPass,
+    ];
+
+    let gfx_cmd = host
+        .create_command_list(CommandListKind::Graphics)
+        .expect("gfx cmd");
+    spy.take_events();
+    replay_ops_with_boundary_and_va(
+        &*host,
+        gfx_cmd,
+        CommandListKind::Graphics,
+        &gfx_ops,
+        &mut None,
+        None,
+        None,
+        Some(&sa),
+        true,
+        false,
+    )
+    .expect("gfx replay");
+    let gfx_events = spy.take_events();
+    verify_shadow_chunk_state_machine(&gfx_events, shadow_buf, shadow_bda);
+
+    // Every indirect draw op must have redirected to shadow_bda.
+    let draw_ind_addrs: Vec<u64> = gfx_events
+        .iter()
+        .filter_map(|e| match e {
+            IndirectShadowEvent::DrawIndirect { args, .. } => Some(args.address),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        draw_ind_addrs,
+        vec![shadow_bda, shadow_bda + 128, shadow_bda + 192]
+    );
+    let draw_idx_addrs: Vec<u64> = gfx_events
+        .iter()
+        .filter_map(|e| match e {
+            IndirectShadowEvent::DrawIndexedIndirect { args, .. } => Some(args.address),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(draw_idx_addrs, vec![shadow_bda + 64]);
+
+    // Across the two consecutive render passes with no intervening copy/dispatch,
+    // only ONE UA->IndirectArgument barrier should be emitted (before pass 1).
+    let copy_idx = gfx_events
+        .iter()
+        .position(|e| matches!(e, IndirectShadowEvent::CopyBufferToTexture { .. }))
+        .expect("copy event");
+    let ua_to_ind_before_copy = gfx_events[..copy_idx]
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                IndirectShadowEvent::Barrier {
+                    buf,
+                    before: ResourceState::UnorderedAccess,
+                    after: ResourceState::IndirectArgument,
+                    ..
+                } if *buf == shadow_buf
+            )
+        })
+        .count();
+    assert_eq!(
+        ua_to_ind_before_copy, 1,
+        "consecutive indirect render passes must share one UA->IndirectArgument transition: {gfx_events:#?}"
+    );
+    host.destroy_command_list(gfx_cmd);
+
+    // Compute replay: DispatchIndirectEx (AllShadow arg + count on same chunk),
+    // Dispatch (must restore to UA first), DispatchIndirect, then DispatchIndirectEx
+    // with AllShadow arg [0..16) and Mixed count [4094..4098) on the same chunk.
+    let cs_rs = host
+        .create_root_signature(&RootSignatureDesc::new(&[]))
+        .expect("cs rs");
+    let cs_spirv = [0x0723_0203u32, 0x0001_0300, 0, 1, 0];
+    let cs_pso = host
+        .create_compute_pipeline(&ComputePipelineDesc::new(
+            cs_rs,
+            gantry_host_api::pipeline::ShaderDesc::new(
+                ShaderStage::Compute,
+                gantry_host_api::pipeline::ShaderCode::Spirv(&cs_spirv),
+                "main",
+            ),
+        ))
+        .expect("cs pso");
+    let cmp_cmd = host
+        .create_command_list(CommandListKind::Compute)
+        .expect("cmp cmd");
+    let cmp_ops = vec![
+        ReplayOp::BindComputePipeline(cs_pso),
+        ReplayOp::DispatchIndirectEx(
+            IndirectArgs::dispatches(slab_bda + 256, 2, 16).counted_by(slab_bda + 512),
+        ),
+        ReplayOp::Dispatch(DispatchArgs::new(1, 1, 1)),
+        ReplayOp::DispatchIndirect(slab_bda + 576),
+        ReplayOp::DispatchIndirectEx(
+            IndirectArgs::dispatches(slab_bda, 1, 16).counted_by(slab_bda + 4094),
+        ),
+    ];
+    spy.take_events();
+    replay_ops_with_boundary_and_va(
+        &*host,
+        cmp_cmd,
+        CommandListKind::Compute,
+        &cmp_ops,
+        &mut None,
+        None,
+        None,
+        Some(&sa),
+        true,
+        false,
+    )
+    .expect("compute replay");
+    let cmp_events = spy.take_events();
+    verify_shadow_chunk_state_machine(&cmp_events, shadow_buf, shadow_bda);
+    let disp_ex_args: Vec<IndirectArgs> = cmp_events
+        .iter()
+        .filter_map(|e| match e {
+            IndirectShadowEvent::DispatchIndirectEx { args, .. } => Some(*args),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(disp_ex_args.len(), 2);
+    assert_eq!(disp_ex_args[0].address, shadow_bda + 256);
+    assert_eq!(disp_ex_args[0].count_address, Some(shadow_bda + 512));
+    assert_eq!(disp_ex_args[1].address, shadow_bda);
+    assert_eq!(disp_ex_args[1].count_address, Some(shadow_bda + 4094));
+    assert!(
+        cmp_events.iter().any(|e| matches!(
+            e,
+            IndirectShadowEvent::CopyBuffer { dst, .. } if *dst == shadow_buf
+        )),
+        "expected Mixed count promotion gap copy into shadow_buf: {cmp_events:#?}"
+    );
+    host.destroy_command_list(cmp_cmd);
+}

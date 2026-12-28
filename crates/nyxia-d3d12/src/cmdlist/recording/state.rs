@@ -1939,6 +1939,7 @@ impl Recording {
             .map(Vec::as_slice)
             .unwrap_or(&self.graphics_root.params);
         let mut root_promotions: Vec<(gantry_host_api::BufferId, u64, u64)> = Vec::new();
+        let mut restore_indirect_chunks: Vec<BufferId> = Vec::new();
         for (&param, &(address, size, buf_id_opt, _)) in &self.graphics_root.descriptors {
             let Some(buf_id) = buf_id_opt else {
                 continue;
@@ -1952,18 +1953,25 @@ impl Recording {
             let is_uav = matches!(
                 active_params.get(param as usize),
                 Some(crate::root_sig::RootParamMeta::Uav { .. })
-            );
+            ) || (param < 64
+                && (self.graphics_pso_mutating_root_param_mask & (1u64 << param)) != 0);
             let end = slab_off.saturating_add(size);
             let class = entry.classify_range(slab_off, end);
             let needs_shadow =
                 is_uav || class != super::super::shadow_arena::RangeClassification::AllGuest;
             if needs_shadow {
-                match entry.resolve_range(slab_off, size) {
-                    Ok(_) => {}
+                let chunk_buf = match entry.resolve_range(slab_off, size) {
+                    Ok((_, _, chunk_buf)) => chunk_buf,
                     Err(super::super::shadow_arena::ShadowResolveError::CrossesChunkBoundary) => {
                         return Err("shadow_chunk_crossing");
                     }
                     Err(_) => return Err("invalid_shadow_offset"),
+                };
+                if is_uav
+                    && self.is_shadow_chunk_in_indirect_state(chunk_buf)
+                    && !restore_indirect_chunks.contains(&chunk_buf)
+                {
+                    restore_indirect_chunks.push(chunk_buf);
                 }
                 if class != super::super::shadow_arena::RangeClassification::AllShadow {
                     root_promotions.push((buf_id, slab_off, size));
@@ -1996,15 +2004,32 @@ impl Recording {
             }
         }
 
-        if !root_promotions.is_empty() || ia_needs_copy_outside_pass {
+        let needs_restore_all = !root_promotions.is_empty()
+            || ia_needs_copy_outside_pass
+            || (!self.in_pass
+                && !self.shadow_chunks_in_indirect_state.is_empty()
+                && (!self.graphics_root.tables.is_empty()
+                    || self.bound_cbv_srv_uav_heap.is_some()));
+        if needs_restore_all || !restore_indirect_chunks.is_empty() {
             self.end_pass_if_active(host);
             let Some(cmd) = self.ensure_segment_kind(host, CommandListKind::Graphics) else {
                 return Err("ensure_segment_failed");
             };
-            if let Err(e) = self.restore_shadow_indirect_chunks_to_uav(host, cmd) {
-                let reason = crate::trace::classify_host_pipeline_error(&e);
-                self.record_err_for("ShadowRestoreIndirectChunks", Err(e));
-                return Err(reason);
+            if needs_restore_all {
+                if let Err(e) = self.restore_shadow_indirect_chunks_to_uav(host, cmd) {
+                    let reason = crate::trace::classify_host_pipeline_error(&e);
+                    self.record_err_for("ShadowRestoreIndirectChunks", Err(e));
+                    return Err(reason);
+                }
+            } else {
+                for chunk_buf in restore_indirect_chunks {
+                    if let Err(e) = self.restore_shadow_chunk_indirect_to_uav(host, cmd, chunk_buf)
+                    {
+                        let reason = crate::trace::classify_host_pipeline_error(&e);
+                        self.record_err_for("ShadowRestoreIndirectChunks", Err(e));
+                        return Err(reason);
+                    }
+                }
             }
             for (buf_id, slab_off, size) in root_promotions {
                 if let Err(e) = sa.promote_range_to_shadow(
