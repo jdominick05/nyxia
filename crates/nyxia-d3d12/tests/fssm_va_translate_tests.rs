@@ -3301,4 +3301,15 @@ fn a_sampled_ray_records_the_node_bytes_at_the_translated_address() {
     assert_eq!(step.guest_address, GUEST + 2 * 64);
     assert_eq!(step.resolved_address, None);
     assert_eq!(step.node_words, None);
+    // The failed translation left a miss sample, and it names the shader as the ray does.
+    let samples_at = nyxia_d3d12::rt_control::FVA_TELEMETRY_OFFSET_SAMPLES_BASE;
+    let slots = (nyxia_d3d12::rt_control::BVH_TELEMETRY_BUFFER_BYTES - samples_at) / 16;
+    let miss_tags: std::collections::BTreeSet<u32> = (0..slots)
+        .filter_map(|slot| {
+            let at = TELEMETRY + samples_at + 16 * slot + 12;
+            memory.get(&at).copied().filter(|&tag| tag != 0)
+        })
+        .collect();
+    assert_ne!(step.shader_tag, 0);
+    assert_eq!(miss_tags.into_iter().collect::<Vec<_>>(), [step.shader_tag]);
 }

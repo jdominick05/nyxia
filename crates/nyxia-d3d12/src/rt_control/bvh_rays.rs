@@ -145,38 +145,49 @@ impl NodeOwner {
 pub enum RootRelation {
     /// The descriptor's base is a known root.
     BaseIsRoot(TraversalRootOrigin),
-    /// The base is not a root, but lies this many bytes past one.
-    BasePastRoot(u64),
-    /// No known root is at or shortly before the base.
-    Unrelated,
+    /// No root is the base. Signed bytes from the root nearest the base to the base and to the
+    /// first node's address.
+    Nearest {
+        base: i64,
+        node: i64,
+    },
     NoRootsKnown,
 }
 
-/// A base this far past a root is still taken to belong to it.
-const ROOT_REACH_BYTES: u64 = 1 << 28;
-
-/// Relate `base` to `roots`.
-pub(crate) fn relate_to_roots(base: u64, roots: &[(u64, TraversalRootOrigin)]) -> RootRelation {
-    if roots.is_empty() {
-        return RootRelation::NoRootsKnown;
-    }
+/// Relate a base and the address of the first node to `roots`.
+pub(crate) fn relate_to_roots(
+    base: u64,
+    node: u64,
+    roots: &[(u64, TraversalRootOrigin)],
+) -> RootRelation {
     if let Some(&(_, origin)) = roots.iter().find(|(root, _)| *root == base) {
         return RootRelation::BaseIsRoot(origin);
     }
-    roots
+    let Some(&(nearest, _)) = roots
         .iter()
-        .filter_map(|&(root, _)| base.checked_sub(root))
-        .filter(|&past| past < ROOT_REACH_BYTES)
-        .min()
-        .map_or(RootRelation::Unrelated, RootRelation::BasePastRoot)
+        .min_by_key(|(root, _)| (root.abs_diff(base), *root))
+    else {
+        return RootRelation::NoRootsKnown;
+    };
+    // Guest addresses are 48-bit, so their differences fit.
+    let from = |address: u64| address.wrapping_sub(nearest).cast_signed();
+    RootRelation::Nearest {
+        base: from(base),
+        node: from(node),
+    }
 }
 
 impl std::fmt::Display for RootRelation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::BaseIsRoot(origin) => write!(f, "base_is_root:{}", origin.as_str()),
-            Self::BasePastRoot(past) => write!(f, "base_is_root+0x{past:x}"),
-            Self::Unrelated => f.write_str("unrelated"),
+            Self::Nearest { base, node } => {
+                let signed = |d: i64| {
+                    let sign = if d < 0 { '-' } else { '+' };
+                    format!("root{sign}0x{:x}", d.unsigned_abs())
+                };
+                write!(f, "base={},node={}", signed(*base), signed(*node))
+            }
             Self::NoRootsKnown => f.write_str("no_roots_known"),
         }
     }
@@ -787,8 +798,8 @@ impl BvhTelemetryBuffer {
                 stride: state.stride,
                 ray: ray.ray,
                 owner: first.map_or(NodeOwner::Unknown, |s| self.node_owner(s.guest_address)),
-                root: first.map_or(RootRelation::Unrelated, |s| {
-                    relate_to_roots(s.base_address(), &roots)
+                root: first.map_or(RootRelation::NoRootsKnown, |s| {
+                    relate_to_roots(s.base_address(), s.guest_address, &roots)
                 }),
                 steps: ray.steps,
                 torn: ray.torn,
@@ -971,12 +982,12 @@ mod tests {
         unread.direction = [f32::NAN, 0.0, 1.0];
         unread.node_words = None;
         unread.resolved_address = None;
-        let mut torn = record(Vec::new(), RootRelation::Unrelated);
+        let mut torn = record(Vec::new(), RootRelation::NoRootsKnown);
         torn.torn = vec![0, 1];
         let s = summarize(
             &[
                 good,
-                record(vec![broken], RootRelation::Unrelated),
+                record(vec![broken], RootRelation::NoRootsKnown),
                 record(vec![unread], RootRelation::NoRootsKnown),
                 torn,
             ],
@@ -1001,21 +1012,32 @@ mod tests {
     }
 
     #[test]
-    fn a_base_is_related_to_the_nearest_root_before_it() {
+    fn a_base_is_related_to_the_nearest_root_on_either_side() {
         let roots = [
             (0x1000, TraversalRootOrigin::RootSrv),
             (0x4000, TraversalRootOrigin::TableRtas),
         ];
         assert_eq!(
-            relate_to_roots(0x4000, &roots),
+            relate_to_roots(0x4000, 0x4080, &roots),
             RootRelation::BaseIsRoot(TraversalRootOrigin::TableRtas)
         );
+        let below = relate_to_roots(0x800, 0x880, &roots);
         assert_eq!(
-            relate_to_roots(0x4100, &roots),
-            RootRelation::BasePastRoot(0x100)
+            below,
+            RootRelation::Nearest {
+                base: -0x800,
+                node: -0x780
+            }
         );
-        assert_eq!(relate_to_roots(0x800, &roots), RootRelation::Unrelated);
-        assert_eq!(relate_to_roots(0x800, &[]), RootRelation::NoRootsKnown);
+        assert_eq!(below.to_string(), "base=root-0x800,node=root-0x780");
+        assert_eq!(
+            relate_to_roots(0x4100, 0x4180, &roots).to_string(),
+            "base=root+0x100,node=root+0x180"
+        );
+        assert_eq!(
+            relate_to_roots(0x800, 0x880, &[]),
+            RootRelation::NoRootsKnown
+        );
     }
 
     #[test]

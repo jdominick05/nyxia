@@ -660,8 +660,11 @@ pub(crate) fn try_query_shadow_owned_va(va: u64, len: u64) -> Option<bool> {
             {
                 let start = candidate - entry.guest_base;
                 let end = start.saturating_add(len).min(entry.total_bytes);
-                if start < end && entry.classify_range(start, end) != RangeClassification::AllGuest
-                {
+                let Ok(ownership) = entry.ownership.try_lock() else {
+                    saw_contended = true;
+                    continue;
+                };
+                if start < end && ownership.classify(start, end) != RangeClassification::AllGuest {
                     return Some(true);
                 }
             }

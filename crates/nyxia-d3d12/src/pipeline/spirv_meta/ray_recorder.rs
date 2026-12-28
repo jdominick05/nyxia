@@ -13,8 +13,8 @@ use std::sync::OnceLock;
 use gfx10_spv::io::Io;
 use gfx10_spv::ir;
 use gfx10_spv::spirv::{
-    BvhAddressMode, BvhMode, BvhSpec, BvhTelemetry, EmitOptions, RootBlock, RootShape, SgprBinding,
-    emit_compute_root_with,
+    BvhAddressMode, BvhFloatMode, BvhMode, BvhSpec, BvhTelemetry, EmitOptions, RootBlock,
+    RootShape, SgprBinding, emit_compute_root_with,
 };
 
 const OP_EXT_INST_IMPORT: u16 = 11;
@@ -290,8 +290,19 @@ fn canned_module(telemetry: BvhTelemetry) -> Option<Vec<u32>> {
         0,
     ]);
     isa.push(0xBF81_0000);
+    emit_traversal(&isa, false, BvhFloatMode::CheckedPortable, telemetry)
+}
+
+/// A traversal program compiled with the options of an FSSM compute shader that bear on what the
+/// recorder looks like.
+fn emit_traversal(
+    isa: &[u32],
+    wave64: bool,
+    float_mode: BvhFloatMode,
+    telemetry: BvhTelemetry,
+) -> Option<Vec<u32>> {
     let bytes: Vec<u8> = isa.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let program = ir::build(&bytes, false, 256).ok()?;
+    let program = ir::build(&bytes, wave64, 256).ok()?;
     let root =
         RootBlock::layout(&[RootShape::Constants(4), RootShape::Constants(2)], false).ok()?;
     let bindings: Vec<(u8, SgprBinding)> = (0..4)
@@ -308,6 +319,7 @@ fn canned_module(telemetry: BvhTelemetry) -> Option<Vec<u32>> {
     let options = EmitOptions::default()
         .with_bvh_mode(BvhMode::Software(BvhSpec::rdna2_public_spec()))
         .with_bvh_address_mode(BvhAddressMode::GuestVaHook)
+        .with_bvh_float_mode(float_mode)
         .with_bvh_telemetry(telemetry);
     let io = Io {
         inputs: Vec::new(),
@@ -485,6 +497,93 @@ mod tests {
             at += count;
         }
         assert!(tampered > 60, "{tampered}");
+    }
+
+    /// `sites` intersect instructions of one encoding: a 32 or 64-bit node pointer, 16 or 32-bit
+    /// directions, and sequential or scattered (NSA) address registers.
+    fn intersect_isa(wide: bool, a16: bool, nsa: bool, sites: u32) -> Vec<u32> {
+        let operands: u32 = match (wide, a16) {
+            (false, false) => 11,
+            (false, true) => 8,
+            (true, false) => 12,
+            (true, true) => 9,
+        };
+        let registers: Vec<u32> = (0..operands)
+            .map(|i| if nsa { 2 + 2 * i } else { 1 + i })
+            .collect();
+        // v_mov_b32 v[r], 0
+        let mut isa: Vec<u32> = registers.iter().map(|&r| 0x7E00_0280 | (r << 17)).collect();
+        let op: u32 = if wide { 0xE7 } else { 0xE6 };
+        let extra_words = if nsa {
+            (operands - 1).div_ceil(4).min(3)
+        } else {
+            0
+        };
+        for site in 0..sites {
+            let w0 = 0xF000_0000
+                | ((op & 0x7F) << 18)
+                | (1 << 15)
+                | (1 << 12)
+                | (0xF << 8)
+                | (extra_words << 1)
+                | (op >> 7);
+            let vdata = 32 + 4 * site;
+            isa.extend([w0, (u32::from(a16) << 30) | (vdata << 8) | registers[0]]);
+            let mut extra = vec![0u32; extra_words as usize];
+            for (i, &r) in registers.iter().skip(1).enumerate() {
+                if let Some(word) = extra.get_mut(i / 4) {
+                    *word |= r << (8 * (i % 4));
+                }
+            }
+            isa.extend(extra);
+        }
+        isa.push(0xBF81_0000);
+        isa
+    }
+
+    /// A refused traversal module is not measured at all, so every shape a title's shader can
+    /// take has to be recognised, not only the one the reference was built from.
+    #[test]
+    fn every_traversal_shape_keeps_one_recognised_recorder_and_is_rewritten() {
+        use crate::pipeline::FssmVaRewriteOutcome;
+        use crate::root_sig::RootParamMeta;
+
+        let params = [RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 4,
+        }];
+        let mut shapes = 0u32;
+        for bits in 0..16u32 {
+            let [wide, a16, nsa, wave64] = std::array::from_fn(|i| bits & (1 << i) != 0);
+            for float_mode in [
+                BvhFloatMode::CheckedPortable,
+                BvhFloatMode::NativeFloatPreserve,
+            ] {
+                for sites in [1, 3] {
+                    let shape = format!(
+                        "wide={wide} a16={a16} nsa={nsa} wave64={wave64} {float_mode:?} sites={sites}"
+                    );
+                    let isa = intersect_isa(wide, a16, nsa, sites);
+                    let words = emit_traversal(&isa, wave64, float_mode, sampling())
+                        .unwrap_or_else(|| panic!("compile {shape}"));
+                    assert_eq!(matching_ray_recorders(&words).len(), 1, "{shape}");
+                    assert!(
+                        matches!(
+                            super::super::rewrite_fssm_compute_va_table_tagged(
+                                &words,
+                                &params,
+                                Some(7)
+                            ),
+                            FssmVaRewriteOutcome::Rewritten { .. }
+                        ),
+                        "{shape}"
+                    );
+                    shapes += 1;
+                }
+            }
+        }
+        assert_eq!(shapes, 64);
     }
 
     #[test]
