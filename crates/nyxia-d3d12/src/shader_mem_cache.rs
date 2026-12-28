@@ -256,6 +256,38 @@ pub struct ShaderCacheStats {
     pub in_memory_uncompressed_bytes: u64,
 }
 
+/// Materialized snapshot of one compiled SPIR-V entry held in [`ShaderCache`].
+#[derive(Clone, Debug)]
+pub struct ShaderCacheCompiledSnapshot {
+    /// BLAKE3 digest component of the [`ShaderCacheKey`].
+    pub digest: [u8; 32],
+    /// Serialized stage tag (`0` = vertex, `1` = fragment, `2` = compute, `3` = task, `4` = mesh).
+    pub stage_tag: u8,
+    /// Effective translator bucket that produced this entry.
+    pub bucket: TranslatorBucket,
+    /// Whether this entry was flagged as BVH-capable in the cache.
+    pub is_bvh: bool,
+    /// Logical SPIR-V word count.
+    pub word_count: usize,
+    /// Optional required subgroup size emitted during translation.
+    pub required_subgroup_size: Option<u32>,
+    /// Materialized SPIR-V words (shares the live `Arc` when resident or uncompressed).
+    pub words: Arc<Vec<u32>>,
+}
+
+/// Deterministic point-in-time snapshot of [`ShaderCache`] entries for offline diagnostics.
+#[derive(Clone, Debug, Default)]
+pub struct ShaderCacheEntriesSnapshot {
+    /// Compiled entries sorted deterministically by `(stage_tag, digest)`.
+    pub compiled: Vec<ShaderCacheCompiledSnapshot>,
+    /// Compiled entries whose in-memory payload failed to materialize.
+    pub materialize_failed: u64,
+    /// Negative `ExceededBudget` entries currently held in memory.
+    pub exceeded_budget: u64,
+    /// Negative `Failed` entries currently held in memory.
+    pub failed: u64,
+}
+
 /// Result of resolving a shader blob through [`ShaderCache`].
 pub struct ShaderCompileResult {
     /// Compiled or cached SPIR-V words (empty when `exceeded_budget_words` is `Some`).
@@ -877,6 +909,76 @@ impl ShaderCache {
     #[must_use]
     pub fn in_flight_compiles(&self) -> u64 {
         self.in_flight_compiles.load(Ordering::Acquire)
+    }
+
+    /// Capture a deterministic sorted snapshot of all compiled entries and summary counts.
+    ///
+    /// Releases the internal `modules` read lock before decompressing zstd-backed payloads so
+    /// concurrent cache readers are never blocked during materialization.
+    #[must_use]
+    pub fn compiled_entries_snapshot(&self) -> ShaderCacheEntriesSnapshot {
+        let mut pending = Vec::new();
+        let mut exceeded_budget = 0u64;
+        let mut failed = 0u64;
+        {
+            let guard = self.modules.read().unwrap_or_else(|p| p.into_inner());
+            for (&(digest, stage_tag), entry) in guard.iter() {
+                match entry {
+                    CachedShaderEntry::Compiled {
+                        bucket,
+                        is_bvh,
+                        words,
+                        required_subgroup_size,
+                        ..
+                    } => {
+                        pending.push((
+                            stage_tag,
+                            digest,
+                            *bucket,
+                            *is_bvh,
+                            words.word_count(),
+                            *required_subgroup_size,
+                            words.clone(),
+                        ));
+                    }
+                    CachedShaderEntry::ExceededBudget { .. } => {
+                        exceeded_budget = exceeded_budget.saturating_add(1);
+                    }
+                    CachedShaderEntry::Failed { .. } => {
+                        failed = failed.saturating_add(1);
+                    }
+                }
+            }
+        }
+        pending.sort_by_key(|(stage_tag, digest, ..)| (*stage_tag, *digest));
+
+        let mut compiled = Vec::with_capacity(pending.len());
+        let mut materialize_failed = 0u64;
+        for (stage_tag, digest, bucket, is_bvh, word_count, required_subgroup_size, store) in
+            pending
+        {
+            match store.materialize() {
+                Ok(words) => compiled.push(ShaderCacheCompiledSnapshot {
+                    digest,
+                    stage_tag,
+                    bucket,
+                    is_bvh,
+                    word_count,
+                    required_subgroup_size,
+                    words,
+                }),
+                Err(_) => {
+                    materialize_failed = materialize_failed.saturating_add(1);
+                }
+            }
+        }
+
+        ShaderCacheEntriesSnapshot {
+            compiled,
+            materialize_failed,
+            exceeded_budget,
+            failed,
+        }
     }
 
     /// Capture a point-in-time snapshot of all cache telemetry counters.
@@ -2494,5 +2596,102 @@ mod tests {
             stats_after.in_memory_uncompressed_bytes,
             stats.in_memory_uncompressed_bytes
         );
+    }
+
+    #[test]
+    fn compiled_entries_snapshot_is_sorted_counts_negatives_and_round_trips_v6_disk_cache() {
+        let dir =
+            std::env::temp_dir().join(format!("nyxia-shader-snapshot-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache_path = dir.join("test.spvcache");
+
+        let cache = ShaderCache::new();
+        let vs_words = vec![SPIRV_MAGIC, 0x0001_0600, 10, 1, 0];
+        let ps_words = vec![SPIRV_MAGIC, 0x0001_0600, 20, 1, 0];
+        let cs_words = large_repetitive_spirv_words(2048, 30);
+        let vs_blob = words_to_le_bytes(&vs_words);
+        let ps_blob = words_to_le_bytes(&ps_words);
+        let cs_blob = words_to_le_bytes(&cs_words);
+
+        cache
+            .get_or_compile_with_root_info(&cs_blob, ShaderStage::Compute, None)
+            .expect("compile compute");
+        cache
+            .get_or_compile_with_root_info(&ps_blob, ShaderStage::Fragment, None)
+            .expect("compile fragment");
+        cache
+            .get_or_compile_with_root_info(&vs_blob, ShaderStage::Vertex, None)
+            .expect("compile vertex");
+
+        // Add one ExceededBudget entry and one Failed entry.
+        let mut big_words = vec![SPIRV_MAGIC, 0x0001_0600, 40, 1, 0];
+        big_words.resize(64, 0x0001_0000);
+        let big_blob = words_to_le_bytes(&big_words);
+        let over = cache
+            .get_or_compile_with_root_info_and_budget(&big_blob, ShaderStage::Compute, None, 16)
+            .expect("exceeded budget result");
+        assert!(over.exceeded_budget_words.is_some());
+
+        let bad_blob = vec![0xDE, 0xAD, 0xBE, 0xEF];
+        assert!(
+            cache
+                .get_or_compile_with_root_info(&bad_blob, ShaderStage::Compute, None)
+                .is_err()
+        );
+
+        let save = cache.save_to_path(&cache_path).expect("save v6 cache");
+        assert!(save.saved);
+
+        let (reloaded, outcome) = ShaderCache::load_from_path(&cache_path);
+        assert_eq!(
+            outcome.status,
+            crate::shader_disk_cache::ShaderDiskCacheLoadStatus::Loaded
+        );
+        assert_eq!(outcome.loaded_compiled, 3);
+        assert_eq!(outcome.loaded_exceeded_budget, 1);
+        assert_eq!(outcome.loaded_failed, 1);
+        assert_eq!(
+            outcome.dropped_by_bucket,
+            [0; crate::TRANSLATOR_BUCKET_COUNT]
+        );
+
+        let snap = reloaded.compiled_entries_snapshot();
+        assert_eq!(snap.compiled.len(), 3);
+        assert_eq!(snap.materialize_failed, 0);
+        assert_eq!(snap.exceeded_budget, 1);
+        assert_eq!(snap.failed, 1);
+        // Sorted deterministically by (stage_tag, digest): Vertex(0), Fragment(1), Compute(2).
+        assert_eq!(snap.compiled[0].stage_tag, stage_key(ShaderStage::Vertex));
+        assert_eq!(*snap.compiled[0].words, vs_words);
+        assert_eq!(snap.compiled[1].stage_tag, stage_key(ShaderStage::Fragment));
+        assert_eq!(*snap.compiled[1].words, ps_words);
+        assert_eq!(snap.compiled[2].stage_tag, stage_key(ShaderStage::Compute));
+        assert_eq!(snap.compiled[2].word_count, 2048);
+        assert_eq!(*snap.compiled[2].words, cs_words);
+
+        // Corrupt zstd entry is counted as materialize_failed without panicking.
+        let mut corrupt_map = HashMap::new();
+        corrupt_map.insert(
+            ([0xAA; 32], stage_key(ShaderStage::Compute)),
+            CachedShaderEntry::Compiled {
+                bucket: TranslatorBucket::Raw,
+                is_bvh: false,
+                words: SpirvWordStore::Zstd {
+                    compressed: Arc::from(b"not-valid-zstd".as_slice()),
+                    word_count: 1024,
+                    live: Default::default(),
+                },
+                required_subgroup_size: None,
+                inline_static_samplers: Arc::new(Vec::new()),
+                param_widths: CachedShaderEntry::new_param_widths_slot(None),
+            },
+        );
+        let corrupt_cache = ShaderCache::from_loaded_entries(corrupt_map, 1, 0, 0);
+        let corrupt_snap = corrupt_cache.compiled_entries_snapshot();
+        assert!(corrupt_snap.compiled.is_empty());
+        assert_eq!(corrupt_snap.materialize_failed, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

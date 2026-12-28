@@ -27,6 +27,7 @@ mod native_surface;
 mod overlay;
 mod perf_hud;
 mod pipeline_cache;
+mod pipeline_mem_diag;
 mod runtime;
 mod save_slots;
 mod save_storage;
@@ -130,9 +131,10 @@ struct Cli {
     #[arg(long = "boot-probe", value_name = "PATH")]
     boot_probe: Option<PathBuf>,
 
-    /// Boot probe stage for --boot-probe (defaults to map).
-    #[arg(long, value_enum, value_name = "STAGE")]
-    stage: Option<boot_cli::BootStage>,
+    /// Boot probe stage for --boot-probe (map, init, entry; defaults to map) or stage filter
+    /// for --pipeline-mem-diag (compute, graphics, all; defaults to all).
+    #[arg(long, value_name = "STAGE")]
+    stage: Option<String>,
 
     /// Guest execution timeout in milliseconds for --boot-probe (defaults to 5000) or --launch.
     #[arg(long = "timeout-ms", value_name = "N")]
@@ -208,6 +210,22 @@ struct Cli {
     /// Fail --scan-dxil with a non-zero exit code on regressions vs. --baseline-json (assumes the same input corpus).
     #[arg(long = "fail-on-regression")]
     fail_on_regression: bool,
+
+    /// Run offline per-pipeline memory attribution against a v6 Nyxia shader disk cache (NYXSPVC\0).
+    #[arg(long = "pipeline-mem-diag", value_name = "SPVCACHE")]
+    pipeline_mem_diag: Option<PathBuf>,
+
+    /// Cap the number of compiled entries replayed during --pipeline-mem-diag.
+    #[arg(long = "max-pipelines", value_name = "N")]
+    max_pipelines: Option<usize>,
+
+    /// Number of created pipelines per memory checkpoint batch during --pipeline-mem-diag (defaults to 16).
+    #[arg(long = "batch-size", value_name = "N")]
+    batch_size: Option<usize>,
+
+    /// Destroy all created pipelines and root signatures before the final --pipeline-mem-diag checkpoint.
+    #[arg(long = "destroy-pipelines-at-end")]
+    destroy_pipelines_at_end: bool,
 }
 
 const BCPACK_TABLES_DIR_ENV: &str = "NYXIA_BCPACK_TABLES_DIR";
@@ -307,7 +325,7 @@ fn main() -> Result<()> {
     }
 
     if let Some(path) = cli.boot_probe {
-        let stage = cli.stage.unwrap_or(boot_cli::BootStage::Map);
+        let stage = parse_boot_stage_arg(cli.stage.as_deref())?.unwrap_or(boot_cli::BootStage::Map);
         let timeout_ms = cli.timeout_ms.unwrap_or(5000);
         let verbosity = if cli.quiet {
             boot_summary::BootVerbosity::Quiet
@@ -352,6 +370,27 @@ fn main() -> Result<()> {
         );
     }
 
+    if let Some(spvcache_path) = cli.pipeline_mem_diag {
+        let stage_filter = match cli.stage.as_deref() {
+            Some(raw) => pipeline_mem_diag::StageFilter::parse(raw)?,
+            None => pipeline_mem_diag::StageFilter::All,
+        };
+        let batch_size = cli
+            .batch_size
+            .unwrap_or(pipeline_mem_diag::DEFAULT_BATCH_SIZE);
+        return pipeline_mem_diag::run_pipeline_mem_diag_cli(
+            &spvcache_path,
+            cli.pipeline_cache.as_deref(),
+            cli.device,
+            cli.validation,
+            stage_filter,
+            cli.max_pipelines,
+            batch_size,
+            cli.destroy_pipelines_at_end,
+            cli.json_report.as_deref(),
+        );
+    }
+
     if let Some(path) = cli.launch {
         let dump_frame_at = parse_dump_frame_at_args(&cli.dump_frame_at)?;
         let launch_request = game_window::LaunchRequest {
@@ -386,6 +425,15 @@ pub(crate) fn write_report_and_flush<W: std::io::Write>(
     out.flush()
 }
 
+fn parse_boot_stage_arg(raw: Option<&str>) -> Result<Option<boot_cli::BootStage>> {
+    match raw {
+        Some(value) => <boot_cli::BootStage as clap::ValueEnum>::from_str(value, false)
+            .map(Some)
+            .map_err(|_| anyhow::anyhow!("--stage for --boot-probe must be map, init, or entry")),
+        None => Ok(None),
+    }
+}
+
 fn validate_cli(cli: &Cli) -> Result<()> {
     let modes = u8::from(cli.smoke)
         + u8::from(cli.homebrew_demo)
@@ -397,10 +445,11 @@ fn validate_cli(cli: &Cli) -> Result<()> {
         + u8::from(cli.dry_run_boot.is_some())
         + u8::from(cli.boot_probe.is_some())
         + u8::from(cli.scan_dxil.is_some())
+        + u8::from(cli.pipeline_mem_diag.is_some())
         + u8::from(cli.launch.is_some());
     if modes > 1 {
         bail!(
-            "--smoke, --homebrew-demo, --homebrew-3d-demo, --bench, --export-bench, --dump-ui-png, --audit-imports, --dry-run-boot, --boot-probe, --scan-dxil, and --launch are mutually exclusive"
+            "--smoke, --homebrew-demo, --homebrew-3d-demo, --bench, --export-bench, --dump-ui-png, --audit-imports, --dry-run-boot, --boot-probe, --scan-dxil, --pipeline-mem-diag, and --launch are mutually exclusive"
         );
     }
 
@@ -419,11 +468,12 @@ fn validate_cli(cli: &Cli) -> Result<()> {
         && !cli.homebrew_3d_demo
         && !cli.bench
         && cli.boot_probe.is_none()
+        && cli.pipeline_mem_diag.is_none()
         && cli.launch.is_none()
         && (cli.device.is_some() || cli.validation)
     {
         bail!(
-            "--device and --validation require --smoke, --homebrew-demo, --homebrew-3d-demo, --bench, --boot-probe, or --launch"
+            "--device and --validation require --smoke, --homebrew-demo, --homebrew-3d-demo, --bench, --boot-probe, --pipeline-mem-diag, or --launch"
         );
     }
 
@@ -435,14 +485,44 @@ fn validate_cli(cli: &Cli) -> Result<()> {
         bail!("--dump-dir requires --bench");
     }
 
-    if cli.json_report.is_some() && !cli.bench && cli.scan_dxil.is_none() {
-        bail!("--json-report requires --bench or --scan-dxil");
+    if cli.json_report.is_some()
+        && !cli.bench
+        && cli.scan_dxil.is_none()
+        && cli.pipeline_mem_diag.is_none()
+    {
+        bail!("--json-report requires --bench, --scan-dxil, or --pipeline-mem-diag");
     }
 
-    if cli.scan_dxil.is_some()
+    if (cli.scan_dxil.is_some() || cli.pipeline_mem_diag.is_some())
         && let Some(path) = &cli.json_report
     {
         validate_file_path(path, "--json-report")?;
+    }
+
+    if let Some(path) = &cli.pipeline_mem_diag {
+        validate_file_path(path, "--pipeline-mem-diag")?;
+    }
+
+    if let Some(n) = cli.max_pipelines {
+        if cli.pipeline_mem_diag.is_none() {
+            bail!("--max-pipelines requires --pipeline-mem-diag");
+        }
+        if n == 0 {
+            bail!("--max-pipelines must be greater than 0");
+        }
+    }
+
+    if let Some(n) = cli.batch_size {
+        if cli.pipeline_mem_diag.is_none() {
+            bail!("--batch-size requires --pipeline-mem-diag");
+        }
+        if n == 0 {
+            bail!("--batch-size must be greater than 0");
+        }
+    }
+
+    if cli.destroy_pipelines_at_end && cli.pipeline_mem_diag.is_none() {
+        bail!("--destroy-pipelines-at-end requires --pipeline-mem-diag");
     }
 
     if cli.spirv_val && cli.scan_dxil.is_none() {
@@ -478,8 +558,14 @@ fn validate_cli(cli: &Cli) -> Result<()> {
         bail!("--entry requires --dry-run-boot, --boot-probe, or --launch");
     }
 
-    if cli.stage.is_some() && cli.boot_probe.is_none() {
-        bail!("--stage requires --boot-probe");
+    if let Some(raw_stage) = cli.stage.as_deref() {
+        if cli.boot_probe.is_some() {
+            let _ = parse_boot_stage_arg(Some(raw_stage))?;
+        } else if cli.pipeline_mem_diag.is_some() {
+            let _ = pipeline_mem_diag::StageFilter::parse(raw_stage)?;
+        } else {
+            bail!("--stage requires --boot-probe or --pipeline-mem-diag");
+        }
     }
 
     if let Some(ms) = cli.timeout_ms {
@@ -560,9 +646,13 @@ fn validate_cli(cli: &Cli) -> Result<()> {
         }
     }
 
-    if cli.pipeline_cache.is_some() && modes > 0 && cli.boot_probe.is_none() && cli.launch.is_none()
+    if cli.pipeline_cache.is_some()
+        && modes > 0
+        && cli.boot_probe.is_none()
+        && cli.pipeline_mem_diag.is_none()
+        && cli.launch.is_none()
     {
-        bail!("--pipeline-cache requires --boot-probe, --launch, or GUI mode");
+        bail!("--pipeline-cache requires --boot-probe, --pipeline-mem-diag, --launch, or GUI mode");
     }
 
     if let Some(path) = &cli.pipeline_cache {
@@ -769,7 +859,7 @@ mod tests {
             "bin/game.exe",
         ]);
         assert!(validate_cli(&cli).is_ok());
-        assert_eq!(cli.stage, Some(boot_cli::BootStage::Entry));
+        assert_eq!(cli.stage.as_deref(), Some("entry"));
         assert_eq!(cli.timeout_ms, Some(2500));
     }
 
@@ -1051,7 +1141,7 @@ mod tests {
         let cli = Cli::parse_from(["nyxia-app", "--json-report", "out.json"]);
         assert_eq!(
             validate_cli(&cli).unwrap_err().to_string(),
-            "--json-report requires --bench or --scan-dxil"
+            "--json-report requires --bench, --scan-dxil, or --pipeline-mem-diag"
         );
         let cli = Cli::parse_from(["nyxia-app", "--bench", "--json-report", "out.json"]);
         assert!(validate_cli(&cli).is_ok());
@@ -1622,7 +1712,7 @@ mod tests {
             let cli = Cli::parse_from(args);
             assert_eq!(
                 validate_cli(&cli).unwrap_err().to_string(),
-                "--pipeline-cache requires --boot-probe, --launch, or GUI mode"
+                "--pipeline-cache requires --boot-probe, --pipeline-mem-diag, --launch, or GUI mode"
             );
         }
 
@@ -1991,6 +2081,104 @@ mod tests {
             &*events.borrow(),
             &["write:report".to_string(), "flush".to_string()]
         );
+    }
+
+    #[test]
+    fn cli_validates_pipeline_mem_diag_flags_and_mutual_exclusion() {
+        // Standalone mode-specific flags rejected without --pipeline-mem-diag.
+        for args in [
+            vec!["nyxia-app", "--max-pipelines", "10"],
+            vec!["nyxia-app", "--batch-size", "4"],
+            vec!["nyxia-app", "--destroy-pipelines-at-end"],
+        ] {
+            let cli = Cli::parse_from(args);
+            assert!(validate_cli(&cli).is_err());
+        }
+
+        // Zero caps rejected.
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--pipeline-mem-diag",
+            "cache.spvcache",
+            "--max-pipelines",
+            "0",
+        ]);
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--max-pipelines must be greater than 0"
+        );
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--pipeline-mem-diag",
+            "cache.spvcache",
+            "--batch-size",
+            "0",
+        ]);
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--batch-size must be greater than 0"
+        );
+
+        // Invalid --stage value rejected for each mode.
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--pipeline-mem-diag",
+            "cache.spvcache",
+            "--stage",
+            "entry",
+        ]);
+        assert!(validate_cli(&cli).is_err());
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--boot-probe",
+            "title.szvd",
+            "--stage",
+            "compute",
+        ]);
+        assert!(validate_cli(&cli).is_err());
+
+        // Mutually exclusive with every other mode.
+        for other in [
+            vec!["--smoke"],
+            vec!["--bench"],
+            vec!["--scan-dxil", "in.szvd"],
+            vec!["--boot-probe", "title.szvd"],
+            vec!["--launch", "title.szvd"],
+            vec!["--dump-ui-png", "out"],
+        ] {
+            let mut args = vec!["nyxia-app", "--pipeline-mem-diag", "cache.spvcache"];
+            args.extend(other);
+            let cli = Cli::parse_from(args);
+            assert!(validate_cli(&cli).is_err());
+        }
+
+        // Full valid invocation succeeds.
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--pipeline-mem-diag",
+            "cache.spvcache",
+            "--pipeline-cache",
+            "vk.bin",
+            "--device",
+            "0",
+            "--validation",
+            "--stage",
+            "compute",
+            "--max-pipelines",
+            "50",
+            "--batch-size",
+            "8",
+            "--destroy-pipelines-at-end",
+            "--json-report",
+            "report.json",
+        ]);
+        assert!(validate_cli(&cli).is_ok());
+        assert_eq!(cli.stage.as_deref(), Some("compute"));
+        assert_eq!(cli.max_pipelines, Some(50));
+        assert_eq!(cli.batch_size, Some(8));
+        assert!(cli.destroy_pipelines_at_end);
+        assert!(cli.validation);
+        assert_eq!(cli.device, Some(0));
     }
 }
 
