@@ -27,6 +27,7 @@ use gantry_host_api::swapchain::SwapchainInfo;
 use gantry_host_api::swapchain::{PresentMode, SurfaceTarget, SwapchainDesc};
 use gantry_host_api::{HostGpu, SwapchainId, TextureId, TextureViewId};
 
+mod mesh_overlay;
 mod overlay;
 mod present;
 mod shaders;
@@ -34,9 +35,16 @@ mod swapchain;
 #[cfg(test)]
 mod tests;
 
+use mesh_overlay::OverlayMeshCompositorState;
+pub use mesh_overlay::{
+    MAX_OVERLAY_MESH_DRAWS, OverlayAtlasUpdate, OverlayMeshDraw, OverlayMeshFrame,
+    OverlayTextureId, OverlayVertex,
+};
 use overlay::OverlayCompositorState;
 use shaders::BlitPipelineState;
-pub(crate) use shaders::{blit_fragment_spirv, blit_vertex_spirv};
+pub(crate) use shaders::{
+    blit_fragment_spirv, blit_vertex_spirv, overlay_mesh_fragment_spirv, overlay_mesh_vertex_spirv,
+};
 #[allow(unused_imports)]
 pub(crate) use swapchain::timestamp_delta_to_ms;
 use swapchain::{NO_GPU_FRAME_MS_BITS, PresenterCmdRing, TimestampQueryRing};
@@ -201,6 +209,7 @@ struct PresenterInner {
     swapchain_views: Vec<(TextureId, TextureViewId)>,
     blit: Option<BlitPipelineState>,
     overlay: Option<OverlayCompositorState>,
+    mesh_overlay: Option<OverlayMeshCompositorState>,
     retained_frame: Option<RetainedFrame>,
     last_retained_refresh: Option<Instant>,
     needs_resize: bool,
@@ -216,6 +225,9 @@ pub struct NativeSwapchainPresenter {
     inner: Mutex<PresenterInner>,
     overlay_staging: Mutex<Vec<NativeOverlayLayer>>,
     overlay_compositor_ready: AtomicBool,
+    overlay_mesh_staging: Mutex<Option<OverlayMeshFrame>>,
+    overlay_atlas_queue: Mutex<Vec<OverlayAtlasUpdate>>,
+    overlay_mesh_compositor_ready: AtomicBool,
     resize_pending: AtomicBool,
     pending_extent: AtomicU64,
     last_gpu_frame_ms_bits: AtomicU32,
@@ -258,6 +270,9 @@ impl Drop for NativeSwapchainPresenter {
         self.clear_swapchain_views(&mut inner);
         if let Some(overlay) = inner.overlay.take() {
             overlay.destroy(&self.host);
+        }
+        if let Some(mesh_overlay) = inner.mesh_overlay.take() {
+            mesh_overlay.destroy(&self.host);
         }
         if let Some(blit) = inner.blit.take() {
             blit.destroy(&self.host);

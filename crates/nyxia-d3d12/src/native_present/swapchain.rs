@@ -460,12 +460,16 @@ impl NativeSwapchainPresenter {
                 swapchain_views: Vec::new(),
                 blit: None,
                 overlay,
+                mesh_overlay: None,
                 retained_frame: None,
                 last_retained_refresh: None,
                 needs_resize: false,
             }),
             overlay_staging: Mutex::new(Vec::new()),
             overlay_compositor_ready: AtomicBool::new(overlay_ready),
+            overlay_mesh_staging: Mutex::new(None),
+            overlay_atlas_queue: Mutex::new(Vec::new()),
+            overlay_mesh_compositor_ready: AtomicBool::new(overlay_ready),
             resize_pending: AtomicBool::new(false),
             pending_extent: AtomicU64::new(0),
             last_gpu_frame_ms_bits: AtomicU32::new(NO_GPU_FRAME_MS_BITS),
@@ -530,6 +534,9 @@ impl NativeSwapchainPresenter {
         if let Some(ref mut overlay) = inner.overlay {
             overlay.force_reap_all_after_idle(&self.host);
         }
+        if let Some(ref mut mesh_overlay) = inner.mesh_overlay {
+            mesh_overlay.force_reap_all_after_idle(&self.host);
+        }
         self.clear_retained_frame(inner);
         self.clear_swapchain_views(inner);
         let new_info = self.host.resize_swapchain(inner.swapchain, width, height)?;
@@ -551,6 +558,18 @@ impl NativeSwapchainPresenter {
             inner.overlay = new_overlay;
             self.overlay_compositor_ready
                 .store(ready, Ordering::Release);
+            if let Some(ref mut mesh_overlay) = inner.mesh_overlay {
+                if mesh_overlay
+                    .recreate_pipeline_for_format(&self.host, new_info.format)
+                    .is_err()
+                {
+                    self.overlay_mesh_compositor_ready
+                        .store(false, Ordering::Release);
+                }
+            } else {
+                self.overlay_mesh_compositor_ready
+                    .store(ready, Ordering::Release);
+            }
         }
         Ok(())
     }
