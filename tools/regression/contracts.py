@@ -111,9 +111,20 @@ _WIN_DRIVE_PATH_RE = re.compile(
     _DRIVE + _WIN_SEP + _PATH_TAIL,
     re.IGNORECASE,
 )
+_UNC_PATH_RE = re.compile(
+    re.escape(_BACKSLASH) + r"{2}[A-Za-z0-9._-]+" + re.escape(_BACKSLASH) + _PATH_TAIL,
+)
 _POSIX_USER_HOME_RE = re.compile(
     r"(?<![\w.-])" + _SLASH + r"(?:home" + _SLASH + r"[A-Za-z0-9._-]+|Users" + _SLASH + r"[A-Za-z0-9._-]*)" + _PATH_TAIL
 )
+
+
+def _validate_schema_version(value: Any, label: str) -> int:
+    if type(value) is not int or value != SCHEMA_VERSION:
+        raise ValueError(
+            f"unsupported {label} schema_version: got {value!r}, expected {SCHEMA_VERSION}"
+        )
+    return value
 
 
 def sanitize_text(text: str, privacy_mode: str = PRIVACY_MODE_SANITIZED) -> str:
@@ -122,7 +133,8 @@ def sanitize_text(text: str, privacy_mode: str = PRIVACY_MODE_SANITIZED) -> str:
         return text
     if privacy_mode != PRIVACY_MODE_SANITIZED:
         raise ValueError(f"invalid privacy_mode: {privacy_mode!r}")
-    redacted = _WIN_DRIVE_PATH_RE.sub("<redacted-path>", text)
+    redacted = _UNC_PATH_RE.sub("<redacted-path>", text)
+    redacted = _WIN_DRIVE_PATH_RE.sub("<redacted-path>", redacted)
     redacted = _POSIX_USER_HOME_RE.sub("<redacted-path>", redacted)
     return redacted
 
@@ -135,7 +147,12 @@ def _sanitize_value(value: Any, privacy_mode: str) -> Any:
     if isinstance(value, list):
         return [_sanitize_value(item, privacy_mode) for item in value]
     if isinstance(value, dict):
-        return {k: _sanitize_value(v, privacy_mode) for k, v in value.items()}
+        return {
+            (sanitize_text(k, privacy_mode=privacy_mode) if isinstance(k, str) else k): _sanitize_value(
+                v, privacy_mode
+            )
+            for k, v in value.items()
+        }
     return value
 
 
@@ -417,11 +434,19 @@ class ComparisonReport:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ComparisonReport:
+        schema_version = _validate_schema_version(data.get("schema_version"), "ComparisonReport")
         checks = [CheckResult.from_dict(item) for item in (data.get("checks") or [])]
+        stored_verdict = normalize_verdict(data.get("verdict", Verdict.UNKNOWN.value))
+        computed_verdict = combine_verdicts(c.verdict for c in checks)
+        if VERDICT_PRECEDENCE[stored_verdict] < VERDICT_PRECEDENCE[computed_verdict]:
+            raise ValueError(
+                f"ComparisonReport verdict {stored_verdict!r} is weaker than contained checks "
+                f"({computed_verdict!r})"
+            )
         return cls(
-            schema_version=int(data.get("schema_version", SCHEMA_VERSION)),
+            schema_version=schema_version,
             generated_utc=str(data.get("generated_utc", "")),
-            verdict=str(data.get("verdict", Verdict.UNKNOWN.value)),
+            verdict=stored_verdict,
             privacy_mode=str(data.get("privacy_mode", PRIVACY_MODE_SANITIZED)),
             baseline=dict(data["baseline"]) if isinstance(data.get("baseline"), dict) else None,
             candidate=dict(data.get("candidate") or {}),
@@ -503,15 +528,18 @@ class BaselineManifest:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> BaselineManifest:
-        raw_entries = data.get("entries") or {}
+        schema_version = _validate_schema_version(data.get("schema_version"), "BaselineManifest")
+        raw_entries = data.get("entries")
+        if raw_entries is None:
+            raw_entries = {}
         if not isinstance(raw_entries, dict):
             raise ValueError("baseline manifest 'entries' must be a JSON object")
-        entries = {
-            str(key): BaselineEntry.from_dict(value)
-            for key, value in raw_entries.items()
-            if isinstance(value, dict)
-        }
+        entries: dict[str, BaselineEntry] = {}
+        for key, value in raw_entries.items():
+            if not isinstance(value, dict):
+                raise ValueError(f"baseline manifest entry {key!r} must be a JSON object")
+            entries[str(key)] = BaselineEntry.from_dict(value)
         return cls(
-            schema_version=int(data.get("schema_version", SCHEMA_VERSION)),
+            schema_version=schema_version,
             entries=entries,
         )

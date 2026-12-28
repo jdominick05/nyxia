@@ -269,6 +269,103 @@ class TestBundleAndFixtures(unittest.TestCase):
         self.assertTrue(fi["truncated"])
         self.assertFalse(make_synthetic_frame_inspect()["truncated"])
 
+    def test_stderr_only_bundle_never_passes_by_default(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nyxia-reg-stderr-only-") as tmp:
+            bundle_dir = Path(tmp) / "stderr_only"
+            bundle_dir.mkdir()
+            (bundle_dir / "stderr.log").write_text("[nyxia-app] boot ok\n", encoding="utf-8")
+            bundle = load_bundle(bundle_dir)
+            checks = check_bundle_completeness(bundle)
+            self.assertEqual(combine_verdicts(c.verdict for c in checks), Verdict.INCONCLUSIVE.value)
+
+    def test_empty_json_object_and_empty_stderr_never_pass(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nyxia-reg-empty-content-") as tmp:
+            bundle_dir = Path(tmp) / "empty_content"
+            bundle_dir.mkdir()
+            (bundle_dir / "summary.json").write_text("{}", encoding="utf-8")
+            (bundle_dir / "stderr.log").write_text("", encoding="utf-8")
+            bundle = load_bundle(bundle_dir)
+            self.assertIsNone(bundle.summary)
+            self.assertTrue(bundle.load_errors)
+            checks = check_bundle_completeness(bundle, require_summary=True, require_stderr=True)
+            self.assertEqual(combine_verdicts(c.verdict for c in checks), Verdict.FAIL.value)
+
+            # Empty stderr alone with valid summary fails require_stderr.
+            valid_dir = make_synthetic_bundle(Path(tmp) / "empty_stderr", stderr_text="   \n")
+            b2 = load_bundle(valid_dir)
+            c2 = check_bundle_completeness(b2, require_summary=True, require_stderr=True)
+            self.assertEqual(combine_verdicts(c.verdict for c in c2), Verdict.INCONCLUSIVE.value)
+
+    def test_wrong_schema_version_artifacts_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nyxia-reg-bad-schema-") as tmp:
+            for bad_sv in (999, "1", True, None):
+                sub = Path(tmp) / f"sv_{type(bad_sv).__name__}_{bad_sv}"
+                bad_summary = make_synthetic_summary()
+                if bad_sv is None:
+                    bad_summary.pop("schema_version", None)
+                else:
+                    bad_summary["schema_version"] = bad_sv
+                make_synthetic_bundle(sub, summary=bad_summary, frame_inspect=None, pngs={})
+                bundle = load_bundle(sub)
+                self.assertIsNone(bundle.summary)
+                self.assertTrue(bundle.load_errors)
+                checks = check_bundle_completeness(bundle)
+                self.assertEqual(combine_verdicts(c.verdict for c in checks), Verdict.FAIL.value)
+
+    def test_duplicate_json_keys_and_strict_from_dict(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nyxia-reg-dup-") as tmp:
+            sub = Path(tmp) / "dup_json"
+            sub.mkdir()
+            (sub / "summary.json").write_text(
+                '{"schema_version": 1, "status": "EXITED", "status": "FAULTED"}',
+                encoding="utf-8",
+            )
+            bundle = load_bundle(sub)
+            self.assertIsNone(bundle.summary)
+            self.assertTrue(any("duplicate JSON key" in e for e in bundle.load_errors))
+
+        with self.assertRaises(ValueError):
+            ComparisonReport.from_dict({"schema_version": 999, "verdict": "PASS", "checks": []})
+        with self.assertRaises(ValueError):
+            ComparisonReport.from_dict(
+                {
+                    "schema_version": 1,
+                    "verdict": "PASS",
+                    "checks": [
+                        {
+                            "id": "x",
+                            "domain": "correctness",
+                            "name": "x",
+                            "verdict": "FAIL",
+                            "message": "bad",
+                        }
+                    ],
+                }
+            )
+        with self.assertRaises(ValueError):
+            BaselineManifest.from_dict({"schema_version": "1", "entries": {}})
+        with self.assertRaises(ValueError):
+            BaselineManifest.from_dict({"schema_version": 1, "entries": {"bad": "not-a-dict"}})
+
+    def test_sanitize_unc_path_and_dict_keys(self) -> None:
+        unc = chr(92) * 2 + "fileserver" + chr(92) + "share" + chr(92) + "dir"
+        self.assertEqual(sanitize_text(unc), "<redacted-path>")
+        report = ComparisonReport.build(
+            candidate={"bundle_id": "c"},
+            checks=[
+                CheckResult(
+                    id="c1",
+                    domain="harness",
+                    name="c1",
+                    verdict=Verdict.PASS.value,
+                    message="ok",
+                    details={unc: "val"},
+                )
+            ],
+        )
+        serialized = report.to_dict()
+        self.assertIn("<redacted-path>", serialized["checks"][0]["details"])
+
 
 if __name__ == "__main__":
     unittest.main()

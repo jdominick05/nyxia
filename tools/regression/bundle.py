@@ -14,22 +14,70 @@ from .contracts import (
 )
 
 DEFAULT_STDERR_LIMIT_BYTES = 16 * 1024 * 1024
+DEFAULT_JSON_LIMIT_BYTES = 64 * 1024 * 1024
 
 
-def _read_json_dict(path: Path, rel_label: str, load_errors: list[str]) -> dict[str, Any] | None:
+def _strict_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key}")
+        out[key] = value
+    return out
+
+
+def _read_json_dict(
+    path: Path,
+    rel_label: str,
+    load_errors: list[str],
+    *,
+    limit_bytes: int = DEFAULT_JSON_LIMIT_BYTES,
+    require_schema_version: bool = False,
+    allow_empty: bool = False,
+) -> dict[str, Any] | None:
+    try:
+        file_size = path.stat().st_size
+    except OSError as exc:
+        load_errors.append(f"failed to stat {rel_label}: {type(exc).__name__}")
+        return None
+    if limit_bytes > 0 and file_size > limit_bytes:
+        load_errors.append(
+            f"JSON artifact {rel_label} exceeds size limit ({file_size} > {limit_bytes} bytes)"
+        )
+        return None
     try:
         raw = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         load_errors.append(f"failed to read {rel_label}: {type(exc).__name__}")
         return None
     try:
-        parsed = json.loads(raw)
+        parsed = json.loads(raw, object_pairs_hook=_strict_object_pairs_hook)
     except json.JSONDecodeError as exc:
         load_errors.append(f"invalid JSON in {rel_label}: line {exc.lineno} col {exc.colno}")
+        return None
+    except ValueError as exc:
+        load_errors.append(f"invalid JSON in {rel_label}: {exc}")
         return None
     if not isinstance(parsed, dict):
         load_errors.append(f"invalid JSON root in {rel_label}: expected object")
         return None
+    if not allow_empty and not parsed:
+        load_errors.append(f"empty JSON object in {rel_label}")
+        return None
+    if require_schema_version:
+        sv = parsed.get("schema_version")
+        if type(sv) is not int or sv != SCHEMA_VERSION:
+            load_errors.append(
+                f"unsupported schema_version in {rel_label}: got {sv!r}, expected {SCHEMA_VERSION}"
+            )
+            return None
+    elif "schema_version" in parsed:
+        sv = parsed.get("schema_version")
+        if type(sv) is not int or sv != SCHEMA_VERSION:
+            load_errors.append(
+                f"unsupported schema_version in {rel_label}: got {sv!r}, expected {SCHEMA_VERSION}"
+            )
+            return None
     return parsed
 
 
@@ -164,7 +212,9 @@ def load_bundle(
     summary_path = path / "summary.json"
     if summary_path.is_file():
         artifacts["summary_json"] = "summary.json"
-        summary = _read_json_dict(summary_path, "summary.json", load_errors)
+        summary = _read_json_dict(
+            summary_path, "summary.json", load_errors, require_schema_version=True
+        )
     else:
         missing_artifacts.append("summary.json")
 
@@ -175,10 +225,17 @@ def load_bundle(
     fi_root = path / "frame_inspect.json"
     if fi_nested.is_file():
         artifacts["frame_inspect_json"] = "frame_inspect/frame_inspect.json"
-        frame_inspect = _read_json_dict(fi_nested, "frame_inspect/frame_inspect.json", load_errors)
+        frame_inspect = _read_json_dict(
+            fi_nested,
+            "frame_inspect/frame_inspect.json",
+            load_errors,
+            require_schema_version=True,
+        )
     elif fi_root.is_file():
         artifacts["frame_inspect_json"] = "frame_inspect.json"
-        frame_inspect = _read_json_dict(fi_root, "frame_inspect.json", load_errors)
+        frame_inspect = _read_json_dict(
+            fi_root, "frame_inspect.json", load_errors, require_schema_version=True
+        )
     else:
         missing_artifacts.append("frame_inspect.json")
         if has_fi_dir and not any(fi_dir.iterdir()):
@@ -188,13 +245,17 @@ def load_bundle(
     bench_path = path / "bench_report.json"
     if bench_path.is_file():
         artifacts["bench_report_json"] = "bench_report.json"
-        bench_report = _read_json_dict(bench_path, "bench_report.json", load_errors)
+        bench_report = _read_json_dict(
+            bench_path, "bench_report.json", load_errors, require_schema_version=True
+        )
 
     run_meta: dict[str, Any] | None = None
     run_meta_path = path / "run_meta.json"
     if run_meta_path.is_file():
         artifacts["run_meta_json"] = "run_meta.json"
-        run_meta = _read_json_dict(run_meta_path, "run_meta.json", load_errors)
+        run_meta = _read_json_dict(
+            run_meta_path, "run_meta.json", load_errors, require_schema_version=False
+        )
 
     stderr_text: str | None = None
     stderr_file = path / "stderr.log"
@@ -299,13 +360,48 @@ def check_bundle_completeness(
             )
         )
 
-    has_any_primary = (
-        bundle.summary is not None
-        or bundle.frame_inspect is not None
-        or bundle.bench_report is not None
-        or bundle.stderr_text is not None
-        or bool(bundle.png_paths)
-    )
+    has_summary = isinstance(bundle.summary, dict) and bool(bundle.summary)
+    has_frame_inspect = isinstance(bundle.frame_inspect, dict) and bool(bundle.frame_inspect)
+    has_bench_report = isinstance(bundle.bench_report, dict) and bool(bundle.bench_report)
+    has_stderr_nonempty = isinstance(bundle.stderr_text, str) and bool(bundle.stderr_text.strip())
+
+    # Catch programmatically constructed bundles with empty dict or wrong schema_version.
+    for label, payload in (
+        ("summary.json", bundle.summary),
+        ("frame_inspect.json", bundle.frame_inspect),
+        ("bench_report.json", bundle.bench_report),
+    ):
+        if payload is not None:
+            if not isinstance(payload, dict) or not payload:
+                results.append(
+                    CheckResult(
+                        id=f"bundle.completeness.empty_{label.replace('.', '_')}",
+                        domain="harness",
+                        name=f"Non-empty artifact: {label}",
+                        verdict=Verdict.FAIL.value,
+                        message=f"artifact {label} is empty",
+                        evidence=evidence_base,
+                    )
+                )
+            else:
+                sv = payload.get("schema_version")
+                if type(sv) is not int or sv != SCHEMA_VERSION:
+                    results.append(
+                        CheckResult(
+                            id=f"bundle.completeness.schema_{label.replace('.', '_')}",
+                            domain="harness",
+                            name=f"Schema version valid: {label}",
+                            verdict=Verdict.FAIL.value,
+                            message=(
+                                f"artifact {label} has unsupported schema_version {sv!r} "
+                                f"(expected {SCHEMA_VERSION})"
+                            ),
+                            evidence=evidence_base,
+                        )
+                    )
+
+    has_structured_telemetry = has_summary or has_frame_inspect or has_bench_report
+    has_any_primary = has_structured_telemetry or has_stderr_nonempty or bool(bundle.png_paths)
     if not has_any_primary:
         results.append(
             CheckResult(
@@ -314,6 +410,21 @@ def check_bundle_completeness(
                 name="Bundle has artifacts",
                 verdict=Verdict.INCONCLUSIVE.value,
                 message="capture bundle contains no readable primary artifacts",
+                evidence=evidence_base,
+                details={"missing_artifacts": list(bundle.missing_artifacts)},
+            )
+        )
+    elif not has_structured_telemetry:
+        results.append(
+            CheckResult(
+                id="bundle.completeness.missing_primary_telemetry",
+                domain="harness",
+                name="Primary structured telemetry present",
+                verdict=Verdict.INCONCLUSIVE.value,
+                message=(
+                    "capture bundle lacks structured telemetry "
+                    "(summary.json, frame_inspect.json, or bench_report.json)"
+                ),
                 evidence=evidence_base,
                 details={"missing_artifacts": list(bundle.missing_artifacts)},
             )
@@ -332,14 +443,9 @@ def check_bundle_completeness(
         )
 
     required_checks = [
-        ("summary", require_summary, bundle.summary is not None, "summary.json"),
-        (
-            "frame_inspect",
-            require_frame_inspect,
-            bundle.frame_inspect is not None,
-            "frame_inspect.json",
-        ),
-        ("stderr", require_stderr, bundle.stderr_text is not None, "stderr.log"),
+        ("summary", require_summary, has_summary, "summary.json"),
+        ("frame_inspect", require_frame_inspect, has_frame_inspect, "frame_inspect.json"),
+        ("stderr", require_stderr, has_stderr_nonempty, "stderr.log"),
         ("pngs", require_pngs, bool(bundle.png_paths), "PNG exports"),
     ]
     for key, required, present, label in required_checks:
