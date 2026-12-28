@@ -33,13 +33,14 @@ use crate::device::{
     exceeds_host_spirv_word_budget, peek_paired_ps_param_widths, synthesize_empty_fragment_spirv,
 };
 use crate::host_handle::OwnedRootSignature;
-use crate::mem_ledger::{PendingBlobCharge, SpirvCharge};
+use crate::mem_ledger::PendingBlobCharge;
 use crate::pipeline::{
     FssmVaRewriteOutcome, GraphicsSpirvMeta, MeshVaTableMeta, augment_fragment_va_table_push_block,
     parse_graphics_spirv_meta_with_roots, parse_mesh_spirv_va_meta, rewrite_fssm_mesh_va_table,
 };
 use crate::root_sig::NyrsRootSignature;
 use crate::shader::{ParamWidthsSpec, ShaderCompileOptions};
+use crate::spirv_module::SpirvModule;
 use crate::trace::{
     PsoDiagEvent, PsoFailureCategory, PsoPhaseTimer, PsoStageKind, PsoTraceStage,
     classify_host_pipeline_error, classify_shader_bridge_error, d3d12_trace_enabled,
@@ -68,17 +69,15 @@ pub(crate) struct PendingMeshTranslation {
 /// SPIR-V-derived guard flags a mesh template needs to create (and later bind) its host
 /// pipeline.
 pub struct ResolvedMesh {
-    /// Memory ledger count of the retained words. Declared before them: see `mem_ledger`.
-    pub(crate) _mem_charge: SpirvCharge,
     /// Effective (post-augmentation) host root signature.
     pub root_signature: RootSignatureId,
     /// Owner of the effective root signature (augmented, or the base owner), kept alive until the
     /// host pipeline created from it is gone.
     pub owned_root_signature: Option<Arc<OwnedRootSignature>>,
-    /// Compiled mesh shader SPIR-V words.
-    pub ms_words: Arc<Vec<u32>>,
-    /// Compiled (render-target adapted, or synthesized) fragment shader SPIR-V words.
-    pub ps_words: Arc<Vec<u32>>,
+    /// Compiled mesh shader SPIR-V words, released once the host pipeline exists.
+    pub(crate) ms_words: SpirvModule,
+    /// Compiled (render-target adapted, or synthesized) fragment shader SPIR-V words, likewise.
+    pub(crate) ps_words: SpirvModule,
     /// Required subgroup size for the mesh stage, if any.
     pub ms_subgroup_size: Option<u32>,
     /// Required subgroup size for the fragment stage, if any.
@@ -411,6 +410,13 @@ pub(crate) fn translate_mesh(
         !rs_meta.static_samplers.is_empty() || !combined_inline_samplers.is_empty();
 
     let ms_subgroup_size = ms_compiled.required_subgroup_size;
+    // Each stage's cached module, to recognize after the rewrites below whether it survived.
+    let ms_cached = ms_compiled
+        .store
+        .map(|store| (Arc::clone(&ms_compiled.words), store));
+    let ps_cached = ps_compiled
+        .as_ref()
+        .and_then(|c| c.store.clone().map(|store| (Arc::clone(&c.words), store)));
     let ms_words = ms_compiled.words;
     let ps_absent = ps_bytes.is_none();
     let (ps_subgroup_size, ps_words) = match ps_compiled {
@@ -525,11 +531,10 @@ pub(crate) fn translate_mesh(
     let meta =
         parse_graphics_spirv_meta_with_roots(&[&ms_words, &ps_words], Some(&rs_meta.parameters));
     Ok(ResolvedMesh {
-        _mem_charge: pending.mem_charge.resolved(&[&ms_words, &ps_words]),
         root_signature: effective_root_signature,
         owned_root_signature: augmented_root_signature.or_else(|| base_owner.cloned()),
-        ms_words,
-        ps_words,
+        ms_words: SpirvModule::from_stage(&pending.mem_charge, ms_words, ms_cached),
+        ps_words: SpirvModule::from_stage(&pending.mem_charge, ps_words, ps_cached),
         ms_subgroup_size,
         ps_subgroup_size,
         meta: Some(meta),

@@ -4056,8 +4056,8 @@ fn deferred_mesh_translation_matches_eager_for_paired_ps_rt_adaptation_and_depth
                 .expect("materialize");
             let r = tmpl.resolved().expect("resolved");
             words.push((
-                r.ms_words.to_vec(),
-                r.ps_words.to_vec(),
+                r.ms_words.words().expect("ms words").to_vec(),
+                r.ps_words.words().expect("ps words").to_vec(),
                 r.ms_subgroup_size,
                 r.ps_subgroup_size,
                 r.meta,
@@ -4515,8 +4515,8 @@ fn deferred_graphics_matches_eager_for_rt_adapt_and_depth_only() {
             .expect("materialize");
             let r = tmpl.resolved().expect("resolved");
             words.push((
-                r.vs_words.to_vec(),
-                r.ps_words.to_vec(),
+                r.vs_words.words().expect("vs words").to_vec(),
+                r.ps_words.words().expect("ps words").to_vec(),
                 r.vs_subgroup_size,
                 r.ps_subgroup_size,
                 r.meta,

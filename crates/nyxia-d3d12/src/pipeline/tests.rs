@@ -11,8 +11,13 @@ use gantry_host_api::{
     ComputePipelineId, GpuError, GpuResult, GraphicsPipelineId, HostGpu, RootSignatureId,
 };
 
+use crate::compute_translation::raw_bytecode_digest;
+use crate::graphics_translation::{GraphicsMaterializerContext, PendingGraphicsTranslation};
 use crate::host_handle::{DeferredHostHandleReaper, OwnedRootSignature};
+use crate::mem_ledger::{BlobLedger, PendingBlobCharge};
+use crate::root_sig::NyrsRootSignature;
 use crate::root_sig::RootParamMeta;
+use crate::spirv_module::large_spirv;
 use crate::trace::PsoTraceStage;
 use gantry_host_api::command::{
     Barrier, BufferCopy, BufferTextureCopy, CommandListKind, DescriptorTable, DispatchArgs,
@@ -5052,4 +5057,159 @@ fn mutating_psb_root_param_dataflow_covers_all_cases() {
     assert_eq!(GraphicsSpirvMeta::default().mutating_root_param_mask, 0);
     assert!(GraphicsSpirvMeta::default().mutating_unknown_root);
     assert!(!GraphicsSpirvMeta::default().mutating_va_translated);
+}
+
+/// A graphics template that translates its own large raw SPIR-V stages, counting in `ledger`.
+fn pending_graphics(
+    host: &Arc<dyn HostGpu>,
+    ledger: &Arc<BlobLedger>,
+) -> Arc<GraphicsPipelineTemplate> {
+    let rs = host
+        .create_root_signature(&RootSignatureDesc::new(&[]))
+        .expect("root signature");
+    let bytes = |tag| -> Vec<u8> {
+        large_spirv(tag)
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect()
+    };
+    let (vs_bytes, ps_bytes) = (bytes(1), bytes(2));
+    let vs_digest = raw_bytecode_digest(&vs_bytes);
+    let ps_digest = raw_bytecode_digest(&ps_bytes);
+    let render_targets = vec![RenderTargetState::new(Format::R8G8B8A8Unorm)];
+    let pending = PendingGraphicsTranslation {
+        mem_charge: PendingBlobCharge::new(
+            ledger,
+            (vs_digest, vs_bytes.len()),
+            Some((ps_digest, ps_bytes.len())),
+        ),
+        vs_bytes: vs_bytes.as_slice().into(),
+        ps_bytes: Some(ps_bytes.as_slice().into()),
+        rs_meta: NyrsRootSignature {
+            parameters: Vec::new(),
+            static_samplers: Vec::new(),
+        },
+        render_targets: render_targets.clone(),
+        ctx: GraphicsMaterializerContext {
+            shader_cache: Arc::new(crate::shader::ShaderCache::new()),
+            host: Arc::clone(host),
+            reaper: Arc::new(DeferredHostHandleReaper::new_detached()),
+            inline_sampler_root_sigs: Arc::default(),
+        },
+    };
+    Arc::new(GraphicsPipelineTemplate::new_pending(
+        rs,
+        Some(Arc::new(OwnedRootSignature::new_detached(
+            Arc::clone(host),
+            rs,
+        ))),
+        pending,
+        vs_digest,
+        Some(ps_digest),
+        GraphicsPipelineState {
+            vertices: Vec::new(),
+            per_instance_slots: Vec::new(),
+            render_targets,
+            depth_format: None,
+            depth: DepthState::default(),
+            raster: RasterState::default(),
+            sample_count: 1,
+            base_topology: PrimitiveTopology::TriangleList,
+        },
+        0,
+        None,
+        crate::frame_inspect::PsoInspectMeta {
+            ordinal: None,
+            stage: "graphics",
+            depth_test: None,
+            depth_write: None,
+            blend0_enabled: None,
+            write_mask0: None,
+        },
+    ))
+}
+
+#[test]
+fn graphics_words_are_released_and_reloaded_for_later_topology_variants() {
+    let host = Arc::new(RecordingPipelineHost::new());
+    let host_arc: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+    let reaper = Arc::new(DeferredHostHandleReaper::new_detached());
+    let ledger = Arc::new(BlobLedger::default());
+    let template = pending_graphics(&host_arc, &ledger);
+    let (resolved, _) = template.resolve(MaterializeKind::Eager).expect("translate");
+    let vs_weak = resolved.vs_words.resident().expect("resident");
+    let ps_weak = resolved.ps_words.resident().expect("resident");
+    let wrap = || {
+        new_graphics_pipeline_with_shared_template(
+            Arc::clone(&host_arc),
+            Arc::clone(&template),
+            Vec::new(),
+        )
+    };
+    let before = wrap();
+    let create = |topology| template.get_or_create_owned(&host_arc, &reaper, topology);
+
+    // A failed create keeps the words for the retry.
+    host.fail_plain.store(true, Ordering::Relaxed);
+    assert!(create(PrimitiveTopology::TriangleList).is_err());
+    assert!(vs_weak.upgrade().is_some() && ps_weak.upgrade().is_some());
+    assert_eq!(ledger.release_stats().released_words, 0);
+    host.fail_plain.store(false, Ordering::Relaxed);
+    create(PrimitiveTopology::TriangleList).expect("base variant");
+    assert!(vs_weak.upgrade().is_none() && ps_weak.upgrade().is_none());
+    assert_eq!(ledger.bytes().2, 0);
+    assert_eq!(
+        wrap().state.graphics_guard_flags(),
+        before.state.graphics_guard_flags()
+    );
+    let stats = ledger.release_stats();
+    assert_eq!((stats.released_words, stats.reload_count), (8192, 0));
+
+    // A later variant gets the words back, also across a failed attempt.
+    host.fail_plain.store(true, Ordering::Relaxed);
+    assert!(create(PrimitiveTopology::LineList).is_err());
+    host.fail_plain.store(false, Ordering::Relaxed);
+    create(PrimitiveTopology::LineList).expect("variant after release");
+    let stats = ledger.release_stats();
+    assert_eq!((stats.reload_count, stats.reloaded_words), (4, 16384));
+    assert_eq!(stats.released_words, 8192);
+    assert_eq!(*template.vs_words().expect("reload"), large_spirv(1));
+    assert_eq!(*template.ps_words().expect("reload"), large_spirv(2));
+    assert_eq!(ledger.bytes().2, 0);
+}
+
+#[test]
+fn graphics_racing_variants_from_prewarm_and_demand_all_materialize() {
+    let host_arc: Arc<dyn HostGpu> = Arc::new(RecordingPipelineHost::new());
+    let reaper = Arc::new(DeferredHostHandleReaper::new_detached());
+    let ledger = Arc::new(BlobLedger::default());
+    let template = pending_graphics(&host_arc, &ledger);
+    let topologies = [
+        PrimitiveTopology::TriangleList,
+        PrimitiveTopology::TriangleStrip,
+        PrimitiveTopology::LineList,
+        PrimitiveTopology::PointList,
+    ];
+    let barrier = std::sync::Barrier::new(topologies.len() * 2);
+    std::thread::scope(|scope| {
+        for (i, topology) in topologies.iter().cycle().take(8).enumerate() {
+            let (template, host_arc, reaper, barrier) = (&template, &host_arc, &reaper, &barrier);
+            let kind = if i < 4 {
+                MaterializeKind::Demand
+            } else {
+                MaterializeKind::Prewarm
+            };
+            scope.spawn(move || {
+                barrier.wait();
+                template
+                    .materialize_owned(host_arc, reaper, *topology, kind)
+                    .expect("materialize");
+            });
+        }
+    });
+    assert_eq!(template.variants.materialized_len(), topologies.len());
+    let resolved = template.resolved().expect("resolved");
+    assert!(resolved.vs_words.resident().is_none() && resolved.ps_words.resident().is_none());
+    assert_eq!(ledger.release_stats().released_words, 8192);
+    assert_eq!(ledger.bytes().2, 0);
 }

@@ -22,11 +22,12 @@ use gantry_host_api::{GpuError, GpuResult, HostGpu, RootSignatureId};
 
 use crate::bytecode_intern::SharedBytecode;
 use crate::host_handle::{DeferredHostHandleReaper, OwnedRootSignature};
-use crate::mem_ledger::{PendingBlobCharge, SpirvCharge};
+use crate::mem_ledger::PendingBlobCharge;
 use crate::pipeline::{ComputeSpirvMeta, parse_compute_spirv_meta_with_roots};
 use crate::pipeline_usage::root_signature_content_digest;
 use crate::root_sig::NyrsRootSignature;
 use crate::shader::{InlineStaticSampler, ShaderCache, ShaderCompileOptions};
+use crate::spirv_module::SpirvModule;
 use crate::trace::{
     PsoDiagEvent, PsoFailureCategory, PsoPhaseTimer, PsoStageKind, PsoTraceStage,
     classify_host_pipeline_error, classify_shader_bridge_error, d3d12_trace_enabled,
@@ -136,15 +137,13 @@ pub(crate) struct PendingComputeTranslation {
 /// Translation output: the effective host root signature, compiled words and SPIR-V-derived
 /// metadata a compute template needs to create (and later bind) its host pipeline.
 pub struct ResolvedCompute {
-    /// Memory ledger count of the retained words. Declared before them: see `mem_ledger`.
-    pub(crate) _mem_charge: SpirvCharge,
     /// Effective (post-augmentation) host root signature.
     pub root_signature: RootSignatureId,
     /// Owner of the effective root signature (augmented, or the base owner), kept alive until the
     /// host pipeline created from it is gone.
     pub owned_root_signature: Option<Arc<OwnedRootSignature>>,
-    /// Compiled compute shader SPIR-V words.
-    pub cs_words: Arc<Vec<u32>>,
+    /// Compiled compute shader SPIR-V words, released once the host pipeline exists.
+    pub(crate) cs_words: SpirvModule,
     /// Required subgroup size for the compute stage, if any.
     pub cs_subgroup_size: Option<u32>,
     /// SPIR-V-derived workgroup size and BDA/PSB guard flags; `None` only for templates wrapping
@@ -351,10 +350,13 @@ pub(crate) fn translate_compute(
         };
     let owned_root_signature = augmented_rs.or_else(|| base_owner.cloned());
     Ok(ResolvedCompute {
-        _mem_charge: pending.mem_charge.resolved(&[&compiled.words]),
         root_signature: effective_root_signature,
         owned_root_signature,
-        cs_words: Arc::clone(&compiled.words),
+        cs_words: SpirvModule::translated(
+            &pending.mem_charge,
+            Arc::clone(&compiled.words),
+            compiled.store,
+        ),
         cs_subgroup_size: compiled.required_subgroup_size,
         meta: Some(meta),
         mutating_root_const_va_pairs: Some(mutating_root_const_va_pairs),

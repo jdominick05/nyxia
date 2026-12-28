@@ -4,7 +4,9 @@
 //! invalidate persistent `.spvcache` files.
 
 use std::io::Read;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Instant;
 
 #[cfg(doc)]
 use crate::shader::ShaderCache;
@@ -17,6 +19,17 @@ const SPIRV_ZSTD_LEVEL: i32 = 1;
 
 /// Scratch buffer size used while streaming decompressed SPIR-V bytes.
 const DECOMPRESS_SCRATCH_BYTES: usize = 16 * 1024;
+
+static DECOMPRESS_COUNT: AtomicU64 = AtomicU64::new(0);
+static DECOMPRESS_US: AtomicU64 = AtomicU64::new(0);
+
+/// `(count, microseconds)` of every module decompression in this process.
+pub(crate) fn decompression_totals() -> (u64, u64) {
+    (
+        DECOMPRESS_COUNT.load(Ordering::Relaxed),
+        DECOMPRESS_US.load(Ordering::Relaxed),
+    )
+}
 
 /// Weak memo of one compressed module's words, so hits share the vector a pipeline still holds
 /// instead of decompressing another copy. Clones of a store share the memo. It never keeps words
@@ -104,6 +117,7 @@ impl SpirvWordStore {
                 if let Some(words) = live.get() {
                     return Ok(words);
                 }
+                let started = Instant::now();
                 let expected_bytes = word_count
                     .checked_mul(4)
                     .ok_or("SPIR-V word count overflow")?;
@@ -165,6 +179,11 @@ impl SpirvWordStore {
                 for chunk in decoded.chunks_exact(4) {
                     words.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
                 }
+                DECOMPRESS_COUNT.fetch_add(1, Ordering::Relaxed);
+                DECOMPRESS_US.fetch_add(
+                    u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                    Ordering::Relaxed,
+                );
                 Ok(live.publish(Arc::new(words)))
             }
         }

@@ -114,6 +114,10 @@ fn unexplained_subtracts_only_commit_counted_categories() {
     inputs.d3d12.texture_baseline_tiled_bytes = 2 * MIB;
     inputs.d3d12.pending_blob_unique_bytes = MIB;
     inputs.d3d12.resolved_spirv_bytes = MIB;
+    inputs.d3d12.spirv_release.private_compressed_bytes = 6 * MIB;
+    // Counters, not memory.
+    inputs.d3d12.spirv_release.released_words = 1000 * MIB;
+    inputs.d3d12.spirv_release.reloaded_words = 1000 * MIB;
     inputs.buffer_cpu_shadow_bytes = 5 * MIB;
     // Compressed modules and unshared raw words are extra memory; shared raw words are not.
     inputs.d3d12.shader_cache.compressed_bytes = 2 * MIB;
@@ -132,13 +136,15 @@ fn unexplained_subtracts_only_commit_counted_categories() {
     inputs.d3d12.shadow_arena.unknown.allocated_bytes = 1000 * MIB;
 
     let sample = build_sample(7, &inputs);
-    assert_eq!(sample.unexplained_bytes, Some(47 * MIB as i64));
+    assert_eq!(sample.unexplained_bytes, Some(41 * MIB as i64));
     let line = sample.line();
     assert!(
-        line.starts_with("[nyxia-mem] t_ms=7 unexplained_mb=47 private_mb=100 "),
+        line.starts_with("[nyxia-mem] t_ms=7 unexplained_mb=41 private_mb=100 "),
         "{line}"
     );
     assert!(line.contains(" shadow_unknown_allocated_mb=1000"), "{line}");
+    assert!(line.contains(" spirv_private_compressed_mb=6"), "{line}");
+    assert!(line.contains(" spirv_released_words="), "{line}");
     assert!(!line.contains("ws_mb"), "{line}");
     let summary = sample.to_summary();
     assert_eq!(summary.values["imported_guest_bytes"], 1000 * MIB);

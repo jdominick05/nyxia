@@ -39,7 +39,6 @@ use crate::graphics_pso_registry::spirv_digest;
 use crate::host_handle::{
     DeferredHostHandleReaper, OwnedComputePipeline, OwnedGraphicsPipeline, OwnedRootSignature,
 };
-use crate::mem_ledger::{BlobLedger, SpirvCharge};
 use crate::mesh_translation::{PendingMeshTranslation, ResolvedMesh, translate_mesh};
 use crate::pipeline::{
     ComputeSpirvMeta, GraphicsSpirvMeta, MaterializeKind, create_host_mesh_pipeline_timed,
@@ -51,6 +50,7 @@ use crate::pipeline_lead_time::{
 };
 use crate::pipeline_prewarm::HeavyCompileGate;
 use crate::pipeline_usage::{UsageDigestBuilder, UsageStage, UsageTracker, note_usage_event};
+use crate::spirv_module::SpirvModule;
 use crate::trace::{
     HostCreateInflightGuard, PsoPhaseTimer, PsoStageKind, PsoTraceStage,
     trace_slow_pipeline_if_enabled,
@@ -276,11 +276,10 @@ impl MeshPipelineTemplate {
         let ms_raw_digest = spirv_digest(&ms_words);
         let ps_raw_digest = Some(spirv_digest(&ps_words));
         let resolved = Arc::new(ResolvedMesh {
-            _mem_charge: SpirvCharge::new(BlobLedger::process(), &[&ms_words, &ps_words]),
             root_signature,
             owned_root_signature: owned_root_signature.clone(),
-            ms_words,
-            ps_words,
+            ms_words: SpirvModule::pinned(ms_words),
+            ps_words: SpirvModule::pinned(ps_words),
             ms_subgroup_size,
             ps_subgroup_size,
             meta: None,
@@ -505,16 +504,17 @@ impl MeshPipelineTemplate {
         self.resolved().and_then(|r| r.va_table_meta)
     }
 
-    /// Compiled mesh-shader SPIR-V words, once resolved.
+    /// Compiled mesh-shader SPIR-V words, once resolved. Decompressed if already released.
     #[must_use]
     pub fn ms_words(&self) -> Option<Arc<Vec<u32>>> {
-        self.resolved().map(|r| Arc::clone(&r.ms_words))
+        self.resolved().and_then(|r| r.ms_words.words().ok())
     }
 
     /// Compiled (adapted or synthesized) fragment-shader SPIR-V words, once resolved.
+    /// Decompressed if already released.
     #[must_use]
     pub fn ps_words(&self) -> Option<Arc<Vec<u32>>> {
-        self.resolved().map(|r| Arc::clone(&r.ps_words))
+        self.resolved().and_then(|r| r.ps_words.words().ok())
     }
 
     /// Effective (possibly inline-sampler augmented) host root signature, once resolved.
@@ -721,8 +721,8 @@ impl MeshPipelineTemplate {
                     let words = u32::try_from(
                         resolved
                             .ms_words
-                            .len()
-                            .saturating_add(resolved.ps_words.len()),
+                            .word_count()
+                            .saturating_add(resolved.ps_words.word_count()),
                     )
                     .unwrap_or(u32::MAX);
                     t.meta.record_compiled(
@@ -770,6 +770,13 @@ impl MeshPipelineTemplate {
                         usage.notify_urgent_flush();
                     }
                 }
+                // The waiters are already awake; only the leader pays for the release.
+                if *role == FlightRole::Led
+                    && let Some(resolved) = self.resolved()
+                {
+                    resolved.ms_words.release();
+                    resolved.ps_words.release();
+                }
             }
             Err(_) => {
                 if let (Some(t), Some(_)) = (self.telemetry.as_ref(), claimed_first_bind) {
@@ -787,19 +794,13 @@ impl MeshPipelineTemplate {
         resolved: &ResolvedMesh,
         kind: MaterializeKind,
     ) -> GpuResult<(GraphicsPipelineId, u64)> {
+        let ms_words = resolved.ms_words.words()?;
+        let ps_words = resolved.ps_words.words()?;
         let desc = MeshPipelineDesc {
             root_signature: resolved.root_signature,
             task: None,
-            mesh: ShaderDesc::new(
-                ShaderStage::Mesh,
-                ShaderCode::Spirv(&resolved.ms_words),
-                "main",
-            ),
-            fragment: ShaderDesc::new(
-                ShaderStage::Fragment,
-                ShaderCode::Spirv(&resolved.ps_words),
-                "main",
-            ),
+            mesh: ShaderDesc::new(ShaderStage::Mesh, ShaderCode::Spirv(&ms_words), "main"),
+            fragment: ShaderDesc::new(ShaderStage::Fragment, ShaderCode::Spirv(&ps_words), "main"),
             render_targets: &self.render_targets,
             depth_format: self.depth_format,
             depth: self.depth,
@@ -943,10 +944,9 @@ impl ComputePipelineTemplate {
     ) -> Self {
         let cs_raw_digest = spirv_digest(&cs_words);
         let resolved = Arc::new(ResolvedCompute {
-            _mem_charge: SpirvCharge::new(BlobLedger::process(), &[&cs_words]),
             root_signature,
             owned_root_signature: owned_root_signature.clone(),
-            cs_words,
+            cs_words: SpirvModule::pinned(cs_words),
             cs_subgroup_size,
             meta: None,
             mutating_root_const_va_pairs: None,
@@ -1174,10 +1174,10 @@ impl ComputePipelineTemplate {
         self.cs_raw_digest
     }
 
-    /// Compiled SPIR-V words, once resolved.
+    /// Compiled SPIR-V words, once resolved. Decompressed if already released.
     #[must_use]
     pub fn cs_words(&self) -> Option<Arc<Vec<u32>>> {
-        self.resolved().map(|r| Arc::clone(&r.cs_words))
+        self.resolved().and_then(|r| r.cs_words.words().ok())
     }
 
     /// Owner of the effective root signature (augmented or base), once resolved.
@@ -1328,7 +1328,7 @@ impl ComputePipelineTemplate {
                         note_fresh_deferred_failure(kind, PsoTraceStage::Compute, err);
                     })?;
                 if let Some(t) = self.telemetry.as_ref() {
-                    let words = u32::try_from(resolved.cs_words.len()).unwrap_or(u32::MAX);
+                    let words = u32::try_from(resolved.cs_words.word_count()).unwrap_or(u32::MAX);
                     t.meta.record_compiled(
                         words,
                         resolved.translate_us,
@@ -1378,6 +1378,12 @@ impl ComputePipelineTemplate {
                 }
             }
         }
+        // The waiters are already awake; only the leader pays for the release.
+        if matches!(&result, Ok((_, FlightRole::Led)))
+            && let Some(resolved) = self.resolved()
+        {
+            resolved.cs_words.release();
+        }
         result
     }
 
@@ -1389,13 +1395,10 @@ impl ComputePipelineTemplate {
         kind: MaterializeKind,
     ) -> GpuResult<(ComputePipelineId, u64)> {
         let trace_kind = kind.to_trace_kind();
+        let cs_words = resolved.cs_words.words()?;
         let mut desc = ComputePipelineDesc::new(
             resolved.root_signature,
-            ShaderDesc::new(
-                ShaderStage::Compute,
-                ShaderCode::Spirv(&resolved.cs_words),
-                "main",
-            ),
+            ShaderDesc::new(ShaderStage::Compute, ShaderCode::Spirv(&cs_words), "main"),
         );
         if let Some(size) = resolved.cs_subgroup_size {
             desc = desc.with_subgroup_size(size);
@@ -1412,7 +1415,7 @@ impl ComputePipelineTemplate {
         trace_slow_pipeline_if_enabled(
             PsoStageKind::Compute,
             trace_kind,
-            resolved.cs_words.len(),
+            cs_words.len(),
             resolved.translate_us,
             host_create_us,
             entry_inflight_total,
@@ -1435,11 +1438,15 @@ pub(crate) mod tests {
 
     use gantry_host_api::pipeline::RootSignatureDesc;
 
+    use crate::compute_translation::ComputeMaterializerContext;
+    use crate::mem_ledger::{BlobLedger, PendingBlobCharge};
     use crate::pipeline::ComputeSpirvMeta;
     use crate::pipeline::{
         PipelineKind, new_compute_pipeline_with_shared_template,
         new_mesh_pipeline_with_shared_template, tests::RecordingPipelineHost,
     };
+    use crate::root_sig::NyrsRootSignature;
+    use crate::spirv_module::large_spirv;
 
     const SPIRV_MAGIC: u32 = 0x0723_0203;
 
@@ -1991,5 +1998,235 @@ pub(crate) mod tests {
         assert!(delta.host_create_us_by_kind[prewarm_idx][compute_idx] >= 15_000);
         assert!(delta.host_create_us_by_kind[demand_idx][compute_idx] >= 15_000);
         assert_eq!(fx.host.compute_create_markers().len(), 2);
+    }
+
+    fn spirv_bytes(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    fn materializer(fx: &Fixture) -> ComputeMaterializerContext {
+        ComputeMaterializerContext {
+            shader_cache: Arc::new(crate::shader::ShaderCache::new()),
+            host: Arc::clone(&fx.host_arc),
+            reaper: Arc::clone(&fx.reaper),
+            inline_sampler_root_sigs: Arc::default(),
+        }
+    }
+
+    fn empty_root_layout() -> NyrsRootSignature {
+        NyrsRootSignature {
+            parameters: Vec::new(),
+            static_samplers: Vec::new(),
+        }
+    }
+
+    /// A compute template that translates `words` itself, counting in `ledger`.
+    fn pending_compute(
+        fx: &Fixture,
+        ledger: &Arc<BlobLedger>,
+        words: &[u32],
+    ) -> Arc<ComputePipelineTemplate> {
+        let bytes = spirv_bytes(words);
+        let digest = raw_bytecode_digest(&bytes);
+        let pending = PendingComputeTranslation {
+            mem_charge: PendingBlobCharge::new(ledger, (digest, bytes.len()), None),
+            raw_bytecode: bytes.as_slice().into(),
+            rs_meta: empty_root_layout(),
+            ctx: materializer(fx),
+        };
+        Arc::new(ComputePipelineTemplate::new_pending(
+            fx.rs,
+            Some(fx.rs_owner()),
+            pending,
+            digest,
+            0,
+            None,
+        ))
+    }
+
+    fn wrap_compute(
+        fx: &Fixture,
+        template: &Arc<ComputePipelineTemplate>,
+    ) -> crate::com::ComPtr<crate::pipeline::ID3D12PipelineState> {
+        new_compute_pipeline_with_shared_template(
+            Arc::clone(&fx.host_arc),
+            Arc::clone(template),
+            Vec::new(),
+            template.resolved_meta().unwrap_or_default(),
+        )
+    }
+
+    #[test]
+    fn compute_words_are_freed_and_a_later_pso_is_identical() {
+        let fx = Fixture::new();
+        let ledger = Arc::new(BlobLedger::default());
+        let words = large_spirv(1);
+        let template = pending_compute(&fx, &ledger, &words);
+        let (resolved, _) = template.resolve(MaterializeKind::Eager).expect("translate");
+        let weak = resolved.cs_words.resident().expect("resident");
+        assert!(ledger.bytes().2 > 0);
+        let before = wrap_compute(&fx, &template);
+
+        let owned = template
+            .get_or_create_owned(&fx.host_arc, &fx.reaper)
+            .expect("materialize");
+        assert!(weak.upgrade().is_none(), "nothing keeps the words");
+        assert_eq!(ledger.bytes().2, 0);
+
+        let after = wrap_compute(&fx, &template);
+        assert_eq!(after.state.workgroup_size, [4, 5, 6]);
+        assert_eq!(after.state.workgroup_size, before.state.workgroup_size);
+        assert_eq!(
+            after.state.graphics_guard_flags(),
+            before.state.graphics_guard_flags()
+        );
+        assert_eq!(
+            after.state.compute_shader_digest(),
+            before.state.compute_shader_digest()
+        );
+        let again = template
+            .get_or_create_owned(&fx.host_arc, &fx.reaper)
+            .expect("hit");
+        assert!(Arc::ptr_eq(&owned, &again));
+        let stats = ledger.release_stats();
+        assert_eq!((stats.released_words, stats.reload_count), (4096, 0));
+        assert_eq!(
+            stats.private_compressed_bytes, 0,
+            "the shader cache owns the only copy"
+        );
+
+        assert_eq!(*template.cs_words().expect("reload"), words);
+        assert_eq!(ledger.release_stats().reload_count, 1);
+    }
+
+    #[test]
+    fn compute_failed_create_keeps_the_words_for_the_retry() {
+        let fx = Fixture::new();
+        let ledger = Arc::new(BlobLedger::default());
+        let template = pending_compute(&fx, &ledger, &large_spirv(2));
+        fx.host.fail_compute.store(true, Ordering::SeqCst);
+        assert!(
+            template
+                .get_or_create_owned(&fx.host_arc, &fx.reaper)
+                .is_err()
+        );
+        let resolved = template.resolved().expect("translated");
+        let weak = resolved.cs_words.resident().expect("kept for the retry");
+        assert_eq!(ledger.release_stats().released_words, 0);
+
+        fx.host.fail_compute.store(false, Ordering::SeqCst);
+        template
+            .get_or_create_owned(&fx.host_arc, &fx.reaper)
+            .expect("retry");
+        assert!(weak.upgrade().is_none());
+        assert_eq!(ledger.release_stats().reload_count, 0);
+    }
+
+    #[test]
+    fn compute_racing_prewarm_and_demand_release_once() {
+        let fx = Fixture::new();
+        let ledger = Arc::new(BlobLedger::default());
+        let template = pending_compute(&fx, &ledger, &large_spirv(3));
+        let barrier = std::sync::Barrier::new(THREADS);
+        std::thread::scope(|scope| {
+            for i in 0..THREADS {
+                let (template, fx, barrier) = (&template, &fx, &barrier);
+                let kind = if i % 2 == 0 {
+                    MaterializeKind::Demand
+                } else {
+                    MaterializeKind::Prewarm
+                };
+                scope.spawn(move || {
+                    barrier.wait();
+                    template
+                        .materialize_owned(&fx.host_arc, &fx.reaper, kind)
+                        .expect("materialize");
+                });
+            }
+        });
+        assert_eq!(fx.host.compute_create_markers().len(), 1);
+        assert!(
+            template
+                .resolved()
+                .expect("resolved")
+                .cs_words
+                .resident()
+                .is_none()
+        );
+        let stats = ledger.release_stats();
+        assert_eq!((stats.released_words, stats.reload_count), (4096, 0));
+        assert_eq!(ledger.bytes().2, 0);
+    }
+
+    #[test]
+    fn mesh_words_are_freed_and_a_later_pso_is_identical() {
+        let fx = Fixture::new();
+        let ledger = Arc::new(BlobLedger::default());
+        let (ms, ps) = (large_spirv(4), large_spirv(5));
+        let (ms_bytes, ps_bytes) = (spirv_bytes(&ms), spirv_bytes(&ps));
+        let ms_digest = raw_bytecode_digest(&ms_bytes);
+        let ps_digest = raw_bytecode_digest(&ps_bytes);
+        let render_targets = vec![RenderTargetState::new(Format::R8G8B8A8Unorm)];
+        let pending = PendingMeshTranslation {
+            mem_charge: PendingBlobCharge::new(
+                &ledger,
+                (ms_digest, ms_bytes.len()),
+                Some((ps_digest, ps_bytes.len())),
+            ),
+            ms_bytes: ms_bytes.as_slice().into(),
+            ps_bytes: Some(ps_bytes.as_slice().into()),
+            rs_meta: empty_root_layout(),
+            render_targets: render_targets.clone(),
+            ctx: materializer(&fx),
+        };
+        let template = Arc::new(MeshPipelineTemplate::new_pending(
+            fx.rs,
+            Some(fx.rs_owner()),
+            pending,
+            ms_digest,
+            Some(ps_digest),
+            MeshPipelineState {
+                render_targets,
+                depth_format: None,
+                depth: DepthState::default(),
+                raster: RasterState::default(),
+                sample_count: 1,
+            },
+            0,
+            None,
+            None,
+        ));
+        let (resolved, _) = template.resolve(MaterializeKind::Eager).expect("translate");
+        let ms_weak = resolved.ms_words.resident().expect("resident");
+        let ps_weak = resolved.ps_words.resident().expect("resident");
+        let wrap = || {
+            new_mesh_pipeline_with_shared_template(
+                Arc::clone(&fx.host_arc),
+                Arc::clone(&template),
+                Vec::new(),
+            )
+        };
+        let before = wrap();
+
+        template
+            .get_or_create_owned(&fx.host_arc, &fx.reaper)
+            .expect("materialize");
+        assert!(ms_weak.upgrade().is_none() && ps_weak.upgrade().is_none());
+        assert_eq!(ledger.bytes().2, 0);
+
+        let after = wrap();
+        assert_eq!(
+            after.state.graphics_guard_flags(),
+            before.state.graphics_guard_flags()
+        );
+        assert_eq!(
+            after.state.mesh_va_table_meta(),
+            before.state.mesh_va_table_meta()
+        );
+        let stats = ledger.release_stats();
+        assert_eq!((stats.released_words, stats.reload_count), (8192, 0));
+        assert_eq!(stats.private_compressed_bytes, 0);
+        assert_eq!(*template.ms_words().expect("reload"), ms);
+        assert_eq!(*template.ps_words().expect("reload"), ps);
     }
 }

@@ -14,9 +14,10 @@ use crate::device::InlineTextureCache;
 use crate::exports::VirtualAllocationQueryCallback;
 use crate::heap::{DeferredTextureViewReaper, DescriptorRegistry};
 use crate::resource::{DeferredBufferReaper, DeferredTextureReaper, XboxTextureStagingReaper};
+use crate::shader_word_store::decompression_totals;
 
 use super::baselines::BaselineCounters;
-use super::blobs::BlobLedger;
+use super::blobs::{BlobLedger, SpirvReleaseStats};
 use super::intervals::union_len;
 use super::objects::{PendingFreeWalk, ShaderCacheWalk, ViewWalk, walk_shader_caches};
 use super::overlap::{self, InlineOverlapWalk};
@@ -192,6 +193,11 @@ pub struct D3d12MemorySnapshot {
     pub pending_blob_unique_bytes: u64,
     /// SPIR-V words held by resolved pipelines, counted once per allocation.
     pub resolved_spirv_bytes: u64,
+    /// Words dropped after materialization, and what getting them back cost.
+    pub spirv_release: SpirvReleaseStats,
+    /// Every decompression of a stored module, including shader cache hits and saves.
+    pub spirv_decompress_count: u64,
+    pub spirv_decompress_us: u64,
     /// Guest memory currently imported as host buffers. Already part of guest committed memory.
     pub imported_guest_bytes: u64,
     pub inline_textures: InlineTextureWalk,
@@ -211,7 +217,11 @@ pub fn snapshot_memory_ledger() -> D3d12MemorySnapshot {
         devices.iter().map(DeviceProbe::clone_weak).collect()
     };
     let (pending, pending_unique, spirv) = BlobLedger::process().bytes();
+    let (spirv_decompress_count, spirv_decompress_us) = decompression_totals();
     let mut out = D3d12MemorySnapshot {
+        spirv_release: BlobLedger::process().release_stats(),
+        spirv_decompress_count,
+        spirv_decompress_us,
         pending_blob_bytes: pending,
         pending_blob_unique_bytes: pending_unique,
         resolved_spirv_bytes: spirv,

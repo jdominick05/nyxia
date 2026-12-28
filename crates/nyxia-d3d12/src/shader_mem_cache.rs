@@ -275,6 +275,9 @@ pub struct ShaderCompileResult {
     /// When `Some(word_count)`, the module exceeded the requested host SPIR-V word budget
     /// (`words` is intentionally empty to avoid retaining or allocating oversized modules).
     pub exceeded_budget_words: Option<usize>,
+    /// The cache's in-memory store of exactly `words`, so a holder can drop them and get them
+    /// back without a second copy. `None` when `words` is empty.
+    pub(crate) store: Option<SpirvWordStore>,
 }
 
 impl ShaderCompileResult {
@@ -294,6 +297,7 @@ enum InFlightOutcome {
     Pending,
     Compiled {
         words: Arc<Vec<u32>>,
+        store: SpirvWordStore,
         required_subgroup_size: Option<u32>,
         inline_static_samplers: Arc<Vec<InlineStaticSampler>>,
         param_widths_slot: ParamWidthsSlot,
@@ -341,12 +345,14 @@ impl InFlightSlot {
                 }
                 InFlightOutcome::Compiled {
                     words,
+                    store,
                     required_subgroup_size,
                     inline_static_samplers,
                     param_widths_slot,
                 } => {
                     return Ok(ShaderCompileResult {
                         words: Arc::clone(words),
+                        store: Some(store.clone()),
                         required_subgroup_size: *required_subgroup_size,
                         inline_static_samplers: Arc::clone(inline_static_samplers),
                         param_widths: param_widths_slot.get().copied(),
@@ -363,6 +369,7 @@ impl InFlightSlot {
                 } => {
                     return Ok(ShaderCompileResult {
                         words: Arc::new(Vec::new()),
+                        store: None,
                         required_subgroup_size: *required_subgroup_size,
                         inline_static_samplers: Arc::clone(inline_static_samplers),
                         param_widths: *param_widths,
@@ -423,6 +430,7 @@ impl LeaderGuard<'_> {
         let raw_words = Arc::new(compiled.words);
         // Compress outside `in_flight` and `modules` locks.
         let stored_words = SpirvWordStore::from_words(Arc::clone(&raw_words));
+        let result_store = stored_words.clone();
         let param_widths_slot = CachedShaderEntry::new_param_widths_slot(compiled.param_widths);
         let new_entry = CachedShaderEntry::Compiled {
             bucket: self.bucket,
@@ -483,12 +491,14 @@ impl LeaderGuard<'_> {
         // Leader keeps its original `Arc<Vec<u32>>` for its own result and waiters.
         self.slot.resolve(InFlightOutcome::Compiled {
             words: Arc::clone(&raw_words),
+            store: result_store.clone(),
             required_subgroup_size,
             inline_static_samplers: Arc::clone(&inline_static_samplers),
             param_widths_slot: Arc::clone(&slot_ref),
         });
         ShaderCompileResult {
             words: raw_words,
+            store: Some(result_store),
             required_subgroup_size,
             inline_static_samplers,
             param_widths: slot_ref.get().copied(),
@@ -550,6 +560,7 @@ impl LeaderGuard<'_> {
         });
         ShaderCompileResult {
             words: Arc::new(Vec::new()),
+            store: None,
             required_subgroup_size,
             inline_static_samplers,
             param_widths,
@@ -991,6 +1002,7 @@ impl ShaderCache {
                     self.budget_hits.fetch_add(1, Ordering::Relaxed);
                     return Some(CachedLookupState::Ready(Ok(ShaderCompileResult {
                         words: Arc::new(Vec::new()),
+                        store: None,
                         required_subgroup_size: *required_subgroup_size,
                         inline_static_samplers: Arc::clone(inline_static_samplers),
                         param_widths: pw_val,
@@ -1013,6 +1025,7 @@ impl ShaderCache {
                     self.budget_hits.fetch_add(1, Ordering::Relaxed);
                     return Some(CachedLookupState::Ready(Ok(ShaderCompileResult {
                         words: Arc::new(Vec::new()),
+                        store: None,
                         required_subgroup_size: None,
                         inline_static_samplers: Arc::new(Vec::new()),
                         param_widths: None,
@@ -1060,6 +1073,7 @@ impl ShaderCache {
                     self.hits.fetch_add(1, Ordering::Relaxed);
                     Some(Ok(ShaderCompileResult {
                         words,
+                        store: Some(store),
                         required_subgroup_size,
                         inline_static_samplers,
                         param_widths: param_widths_slot.get().copied(),

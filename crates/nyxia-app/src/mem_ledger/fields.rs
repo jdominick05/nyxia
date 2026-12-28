@@ -80,6 +80,7 @@ impl Sample {
 /// - retained texture baselines, buffer CPU shadows, pending bytecode and resolved SPIR-V.
 ///   Pending bytecode is taken as `pending_blob_unique_bytes`: pipelines holding equal bytecode
 ///   share one allocation,
+/// - compressed copies of released SPIR-V that the shader cache does not own,
 /// - shader cache modules in RAM: compressed payloads, and raw words no resolved pipeline shares.
 ///
 /// Not counted, to avoid counting twice or counting memory that is not private commit: imported
@@ -107,6 +108,7 @@ fn unexplained(i: &LedgerInputs) -> Option<i64> {
         i.buffer_cpu_shadow_bytes,
         i.d3d12.pending_blob_unique_bytes,
         i.d3d12.resolved_spirv_bytes,
+        i.d3d12.spirv_release.private_compressed_bytes,
         i.d3d12.shader_cache.compressed_bytes,
         i.d3d12
             .shader_cache
@@ -256,6 +258,17 @@ pub(super) fn build_sample(t_ms: u64, i: &LedgerInputs) -> Sample {
         ("pending_blob_bytes", d.pending_blob_bytes),
         ("pending_blob_unique_bytes", d.pending_blob_unique_bytes),
         ("resolved_spirv_bytes", d.resolved_spirv_bytes),
+        ("spirv_released_words", d.spirv_release.released_words),
+        ("spirv_reloaded_words", d.spirv_release.reloaded_words),
+        ("spirv_reload_count", d.spirv_release.reload_count),
+        ("spirv_reload_us", d.spirv_release.reload_us),
+        ("spirv_release_us", d.spirv_release.release_us),
+        (
+            "spirv_private_compressed_bytes",
+            d.spirv_release.private_compressed_bytes,
+        ),
+        ("spirv_decompress_count", d.spirv_decompress_count),
+        ("spirv_decompress_us", d.spirv_decompress_us),
         ("inline_tex_count", inline.entries),
         ("inline_tex_distinct_va_count", inline.distinct_guest_va),
         ("inline_tex_estimated_bytes", inline.estimated_bytes),
