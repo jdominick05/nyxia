@@ -489,6 +489,10 @@ pub struct DeviceState {
     /// Bounded background prewarm pool (workers spawn lazily on the first accepted job and are
     /// joined when the device state drops).
     pub(crate) prewarm: crate::pipeline_prewarm::PipelinePrewarmPool,
+    /// Device-scoped PSO creation-to-first-bind lead-time telemetry tracker (#1099).
+    pub(crate) lead_time: Arc<crate::pipeline_lead_time::PsoLeadTimeTracker>,
+    /// Shared demand-aware heavy-shader concurrency and memory-reservation gate (#1099).
+    pub(crate) heavy_gate: Arc<crate::pipeline_prewarm::HeavyCompileGate>,
     /// `true` when `NYXIA_PREWARM_MESH=1` asks every newly created canonical mesh PSO to be
     /// prewarmed in the background (A/B experiment hook; the default is demand-only).
     pub(crate) prewarm_mesh: AtomicBool,
@@ -532,6 +536,7 @@ impl Drop for DeviceState {
         // Stop and join the prewarm workers first: they hold only the host and the reaper, and any
         // template they release must retire into the reaper before it is drained below.
         self.prewarm.shutdown();
+        crate::pipeline_lead_time::retire_global_lead_time_tracker(&self.lead_time);
         let this = self.com_this.load(Ordering::Acquire);
         if this != 0 {
             device_registry::unregister_device(this as *mut c_void);
@@ -887,8 +892,9 @@ impl DeviceState {
             return false;
         }
         let loaded = journal.loaded_entries() as u64;
-        let attached = self.usage_journal.set(journal).is_ok();
+        let attached = self.usage_journal.set(Arc::clone(&journal)).is_ok();
         if attached {
+            self.lead_time.attach_usage_journal(&journal);
             crate::trace::record_usage_journal_loaded(loaded);
         }
         attached
@@ -1086,10 +1092,15 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_rebar(
         Arc::clone(&xbox_inline_textures) as Arc<dyn DeferredInlineTextureReaper>;
     upload_tracker.attach_inline_texture_reaper(&inline_reaper_hook);
     let deferred_host_handle_reaper = Arc::new(DeferredHostHandleReaper::new());
-    let prewarm = crate::pipeline_prewarm::PipelinePrewarmPool::new(
+    let heavy_gate = Arc::new(crate::pipeline_prewarm::HeavyCompileGate::from_env());
+    let lead_time = Arc::new(crate::pipeline_lead_time::PsoLeadTimeTracker::from_env());
+    lead_time.attach_heavy_gate(&heavy_gate);
+    crate::pipeline_lead_time::register_global_lead_time_tracker(&lead_time);
+    let prewarm = crate::pipeline_prewarm::PipelinePrewarmPool::new_with_gate(
         Arc::clone(&host),
         Arc::clone(&deferred_host_handle_reaper),
         crate::pipeline_prewarm::PrewarmConfig::from_env(),
+        Arc::clone(&heavy_gate),
     );
     let prewarm_cold_compute_mode = crate::pipeline_prewarm::encode_cold_compute_mode(
         crate::pipeline_prewarm::parse_prewarm_cold_compute(
@@ -1164,6 +1175,8 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_rebar(
             mesh_pso_registry: crate::canonical_registry::CanonicalRegistry::default(),
             compute_pso_registry: crate::canonical_registry::CanonicalRegistry::default(),
             prewarm,
+            lead_time,
+            heavy_gate,
             prewarm_mesh: AtomicBool::new(crate::pipeline_prewarm::parse_prewarm_mesh(
                 std::env::var("NYXIA_PREWARM_MESH").ok().as_deref(),
             )),

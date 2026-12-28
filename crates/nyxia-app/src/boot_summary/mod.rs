@@ -6,6 +6,7 @@ mod execute_indirect;
 mod frame_times;
 mod io;
 mod probe;
+mod pso_lead_time;
 mod render;
 mod resources;
 mod telemetry;
@@ -34,6 +35,11 @@ pub(crate) use self::frame_times::{
 };
 pub(crate) use self::io::{ends_with_path_separator, write_bytes_atomic, write_summary_json};
 pub(crate) use self::probe::{BootProbeSummary, FrameAtDumpSummary};
+#[allow(unused_imports)]
+pub(crate) use self::pso_lead_time::{
+    HeavyGateSummary, LeadTimePercentilesSummary, PsoLeadTimeSummary, PsoStageCountsSummary,
+    SlowFirstBindSummary,
+};
 #[allow(unused_imports)]
 pub(crate) use self::render::{
     apply_d3d12_trace_env, d3d12_trace_env_assignment, quiet_summary_line,

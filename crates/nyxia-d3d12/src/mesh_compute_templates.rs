@@ -41,10 +41,14 @@ use crate::host_handle::{
 };
 use crate::mesh_translation::{PendingMeshTranslation, ResolvedMesh, translate_mesh};
 use crate::pipeline::{
-    ComputeSpirvMeta, GraphicsSpirvMeta, MaterializeKind, create_host_mesh_pipeline,
+    ComputeSpirvMeta, GraphicsSpirvMeta, MaterializeKind, create_host_mesh_pipeline_timed,
     note_fresh_deferred_failure,
 };
 use crate::pipeline_flight::{FlightRole, SingleFlightMap, is_deterministic_pipeline_error};
+use crate::pipeline_lead_time::{
+    DemandBlockScope, LeadTimeStage, PsoLeadTimeTracker, TemplateTelemetry, is_slow_compile_us,
+};
+use crate::pipeline_prewarm::HeavyCompileGate;
 use crate::pipeline_usage::{UsageDigestBuilder, UsageStage, UsageTracker, note_usage_event};
 use crate::trace::{
     HostCreateInflightGuard, PsoPhaseTimer, PsoStageKind, PsoTraceStage,
@@ -240,6 +244,10 @@ pub struct MeshPipelineTemplate {
     registry_guard: Option<MeshPsoRegistryGuard>,
     /// Persistent usage-history identity (canonical templates created with a journal attached).
     usage: Option<UsageTracker>,
+    /// Total raw guest stage bytecode bytes known before translation (MS + optional PS).
+    raw_bytecode_bytes: u32,
+    /// Lead-time and heavy-compile-gate handles (attached on canonical registration).
+    telemetry: Option<TemplateTelemetry>,
     /// Owner supplied at construction: the base root signature for a pending template, the
     /// effective one for a born-resolved template. Dropping strictly after `flight`.
     pub owned_root_signature: Option<Arc<OwnedRootSignature>>,
@@ -298,6 +306,8 @@ impl MeshPipelineTemplate {
             bound: AtomicBool::new(false),
             registry_guard: None,
             usage: None,
+            raw_bytecode_bytes: 0,
+            telemetry: None,
             owned_root_signature,
         }
     }
@@ -323,6 +333,13 @@ impl MeshPipelineTemplate {
             ps_raw_digest,
             pending.ps_bytes.as_deref().map(raw_bytecode_digest)
         );
+        let raw_bytecode_bytes = u32::try_from(
+            pending
+                .ms_bytes
+                .len()
+                .saturating_add(pending.ps_bytes.as_ref().map_or(0, |p| p.len())),
+        )
+        .unwrap_or(u32::MAX);
         Self {
             flight: SingleFlightMap::new(),
             resolve_flight: SingleFlightMap::new(),
@@ -341,8 +358,15 @@ impl MeshPipelineTemplate {
             bound: AtomicBool::new(false),
             registry_guard: None,
             usage: None,
+            raw_bytecode_bytes,
+            telemetry: None,
             owned_root_signature: base_owner,
         }
+    }
+
+    #[must_use]
+    pub(crate) fn raw_bytecode_bytes(&self) -> u32 {
+        self.raw_bytecode_bytes
     }
 
     /// Wrap an already created host mesh pipeline (for callers and tests that hold an existing
@@ -388,24 +412,45 @@ impl MeshPipelineTemplate {
     /// [`Self::intern`], additionally attaching a persistent usage identity to a newly
     /// registered canonical template when a journal is supplied and the base root signature
     /// carries a content digest.
+    #[cfg(test)]
     pub(crate) fn intern_with_usage(
         self,
         registry: &CanonicalRegistry<MeshPsoCanonicalKey, Self>,
         journal: Option<&Arc<crate::pipeline_usage::PipelineUsageJournal>>,
     ) -> (Arc<Self>, bool) {
+        self.intern_with_telemetry(registry, journal, None, None)
+    }
+
+    pub(crate) fn intern_with_telemetry(
+        self,
+        registry: &CanonicalRegistry<MeshPsoCanonicalKey, Self>,
+        journal: Option<&Arc<crate::pipeline_usage::PipelineUsageJournal>>,
+        lead_time: Option<&Arc<PsoLeadTimeTracker>>,
+        heavy_gate: Option<&Arc<HeavyCompileGate>>,
+    ) -> (Arc<Self>, bool) {
         let key = MeshPsoCanonicalKey::from_template(&self);
         let usage_key = journal.map(|_| key.clone());
         let journal = journal.cloned();
+        let lead_time = lead_time.cloned();
+        let heavy_gate = heavy_gate.cloned();
+        let fallback_digest = key.ms_raw_digest;
         registry.intern(key, self, move |t, guard| {
             t.set_registry_guard(guard);
+            let mut key_digest = fallback_digest;
             if let (Some(journal), Some(usage_key), Some(rs)) =
                 (journal, usage_key, t.root_signature_content_digest())
             {
-                t.usage = Some(UsageTracker::new(
-                    &journal,
-                    usage_key.usage_digest(&rs),
-                    UsageStage::Mesh,
-                ));
+                key_digest = usage_key.usage_digest(&rs);
+                t.usage = Some(UsageTracker::new(&journal, key_digest, UsageStage::Mesh));
+            }
+            if let (Some(tracker), Some(gate)) = (lead_time, heavy_gate) {
+                let meta =
+                    tracker.register_created(LeadTimeStage::Mesh, key_digest, t.raw_bytecode_bytes);
+                t.telemetry = Some(TemplateTelemetry {
+                    tracker,
+                    meta,
+                    heavy_gate: gate,
+                });
             }
         })
     }
@@ -624,49 +669,113 @@ impl MeshPipelineTemplate {
             return Err(err);
         }
         let started = Instant::now();
-        let result = self.flight.get_or_materialize((), || {
-            let (resolved, _) = self.resolve(kind)?;
-            let (owner_host, owner_reaper) = match resolved
-                .owned_root_signature
+        let claimed_first_bind = if kind == MaterializeKind::Demand {
+            self.telemetry
                 .as_ref()
-                .or(self.owned_root_signature.as_ref())
-            {
-                Some(rs_owner) => (rs_owner.host(), rs_owner.reaper()),
-                None => (fallback_host, fallback_reaper),
-            };
-            let id = self
-                .create_host_pipeline(host, &resolved, kind)
-                .inspect_err(|err| {
+                .and_then(|t| t.meta.try_claim_first_bind(&t.tracker))
+        } else {
+            None
+        };
+        let blocked = std::cell::Cell::new(false);
+        let guest_wait_us = std::cell::Cell::new(0u64);
+        let result = self.flight.get_or_materialize_with_block_hook(
+            (),
+            |is_leader| {
+                (kind == MaterializeKind::Demand).then(|| {
+                    DemandBlockScope::enter(
+                        self.telemetry.as_ref(),
+                        self.raw_bytecode_bytes,
+                        is_leader,
+                        &blocked,
+                        &guest_wait_us,
+                    )
+                })
+            },
+            || {
+                let (resolved, _) = self.resolve(kind)?;
+                let (owner_host, owner_reaper) = match resolved
+                    .owned_root_signature
+                    .as_ref()
+                    .or(self.owned_root_signature.as_ref())
+                {
+                    Some(rs_owner) => (rs_owner.host(), rs_owner.reaper()),
+                    None => (fallback_host, fallback_reaper),
+                };
+                let (id, host_create_us) = self
+                    .create_host_pipeline_timed(host, &resolved, kind)
+                    .inspect_err(|err| {
                     note_fresh_deferred_failure(kind, PsoTraceStage::Mesh, err);
                 })?;
-            let meta = self
-                .inspect_meta
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .take();
-            if let Some(meta) = meta {
-                crate::frame_inspect::register_graphics_pso_if_enabled(owner_host, id, meta);
-            }
-            Ok(Arc::new(OwnedGraphicsPipeline::new(
-                Arc::clone(owner_host),
-                id,
-                Arc::clone(owner_reaper),
-            )))
-        });
+                if let Some(t) = self.telemetry.as_ref() {
+                    let words = u32::try_from(
+                        resolved
+                            .ms_words
+                            .len()
+                            .saturating_add(resolved.ps_words.len()),
+                    )
+                    .unwrap_or(u32::MAX);
+                    t.meta.record_compiled(
+                        words,
+                        resolved.translate_us,
+                        host_create_us,
+                        kind.to_lead_time_kind(),
+                    );
+                }
+                let meta = self
+                    .inspect_meta
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take();
+                if let Some(meta) = meta {
+                    crate::frame_inspect::register_graphics_pso_if_enabled(owner_host, id, meta);
+                }
+                Ok(Arc::new(OwnedGraphicsPipeline::new(
+                    Arc::clone(owner_host),
+                    id,
+                    Arc::clone(owner_reaper),
+                )))
+            },
+        );
         record_demand_stall(kind, started, &result);
-        if let Ok((_, role)) = &result {
-            self.note_usage(kind, *role);
+        match &result {
+            Ok((_, role)) => {
+                if let (Some(t), Some(claimed)) = (self.telemetry.as_ref(), claimed_first_bind) {
+                    t.meta.finish_first_bind(
+                        &t.tracker,
+                        claimed,
+                        blocked.get(),
+                        guest_wait_us.get(),
+                    );
+                }
+                self.note_usage(kind, *role);
+                if kind == MaterializeKind::Demand
+                    && *role != FlightRole::Hit
+                    && let Some(t) = self.telemetry.as_ref()
+                {
+                    let (_, translate_us, driver_us, _) = t.meta.compiled_info();
+                    if is_slow_compile_us(translate_us, driver_us)
+                        && let Some(usage) = self.usage.as_ref()
+                    {
+                        usage.notify_urgent_flush();
+                    }
+                }
+            }
+            Err(_) => {
+                if let (Some(t), Some(_)) = (self.telemetry.as_ref(), claimed_first_bind) {
+                    t.meta.release_first_bind_claim();
+                }
+            }
         }
         result
     }
 
-    /// Create the host pipeline (never called with any lock held).
-    fn create_host_pipeline(
+    /// Create the host pipeline (never called with any lock held), returning `(id, host_create_us)`.
+    fn create_host_pipeline_timed(
         &self,
         host: &dyn HostGpu,
         resolved: &ResolvedMesh,
         kind: MaterializeKind,
-    ) -> GpuResult<GraphicsPipelineId> {
+    ) -> GpuResult<(GraphicsPipelineId, u64)> {
         let desc = MeshPipelineDesc {
             root_signature: resolved.root_signature,
             task: None,
@@ -686,7 +795,7 @@ impl MeshPipelineTemplate {
             raster: self.raster,
             sample_count: self.sample_count,
         };
-        create_host_mesh_pipeline(
+        create_host_mesh_pipeline_timed(
             host,
             &desc,
             resolved.ms_subgroup_size,
@@ -800,6 +909,10 @@ pub struct ComputePipelineTemplate {
     registry_guard: Option<ComputePsoRegistryGuard>,
     /// Persistent usage-history identity (canonical templates created with a journal attached).
     usage: Option<UsageTracker>,
+    /// Total raw guest stage bytecode bytes known before translation.
+    raw_bytecode_bytes: u32,
+    /// Lead-time and heavy-compile-gate handles (attached on canonical registration).
+    telemetry: Option<TemplateTelemetry>,
     /// Owner supplied at construction: the base root signature for a pending template, the
     /// effective one for a born-resolved template. Dropping strictly after `flight`.
     pub owned_root_signature: Option<Arc<OwnedRootSignature>>,
@@ -840,6 +953,8 @@ impl ComputePipelineTemplate {
             bound: AtomicBool::new(false),
             registry_guard: None,
             usage: None,
+            raw_bytecode_bytes: 0,
+            telemetry: None,
             owned_root_signature,
         }
     }
@@ -857,6 +972,7 @@ impl ComputePipelineTemplate {
         inspect_ordinal: Option<u64>,
     ) -> Self {
         debug_assert_eq!(cs_raw_digest, raw_bytecode_digest(&pending.raw_bytecode));
+        let raw_bytecode_bytes = u32::try_from(pending.raw_bytecode.len()).unwrap_or(u32::MAX);
         Self {
             flight: SingleFlightMap::new(),
             resolve_flight: SingleFlightMap::new(),
@@ -868,8 +984,22 @@ impl ComputePipelineTemplate {
             bound: AtomicBool::new(false),
             registry_guard: None,
             usage: None,
+            raw_bytecode_bytes,
+            telemetry: None,
             owned_root_signature: base_owner,
         }
+    }
+
+    #[must_use]
+    pub(crate) fn raw_bytecode_bytes(&self) -> u32 {
+        self.raw_bytecode_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_telemetry(mut self, telemetry: TemplateTelemetry) -> Self {
+        self.raw_bytecode_bytes = telemetry.meta.raw_bytecode_bytes();
+        self.telemetry = Some(telemetry);
+        self
     }
 
     /// Wrap an already created host compute pipeline. The template is born materialized and
@@ -909,24 +1039,48 @@ impl ComputePipelineTemplate {
     /// [`Self::intern`], additionally attaching a persistent usage identity to a newly
     /// registered canonical template when a journal is supplied and the base root signature
     /// carries a content digest.
+    #[cfg(test)]
     pub(crate) fn intern_with_usage(
         self,
         registry: &CanonicalRegistry<ComputePsoCanonicalKey, Self>,
         journal: Option<&Arc<crate::pipeline_usage::PipelineUsageJournal>>,
     ) -> (Arc<Self>, bool) {
+        self.intern_with_telemetry(registry, journal, None, None)
+    }
+
+    pub(crate) fn intern_with_telemetry(
+        self,
+        registry: &CanonicalRegistry<ComputePsoCanonicalKey, Self>,
+        journal: Option<&Arc<crate::pipeline_usage::PipelineUsageJournal>>,
+        lead_time: Option<&Arc<PsoLeadTimeTracker>>,
+        heavy_gate: Option<&Arc<HeavyCompileGate>>,
+    ) -> (Arc<Self>, bool) {
         let key = ComputePsoCanonicalKey::from_template(&self);
         let usage_key = journal.map(|_| key.clone());
         let journal = journal.cloned();
+        let lead_time = lead_time.cloned();
+        let heavy_gate = heavy_gate.cloned();
+        let fallback_digest = key.cs_raw_digest;
         registry.intern(key, self, move |t, guard| {
             t.set_registry_guard(guard);
+            let mut key_digest = fallback_digest;
             if let (Some(journal), Some(usage_key), Some(rs)) =
                 (journal, usage_key, t.root_signature_content_digest())
             {
-                t.usage = Some(UsageTracker::new(
-                    &journal,
-                    usage_key.usage_digest(&rs),
-                    UsageStage::Compute,
-                ));
+                key_digest = usage_key.usage_digest(&rs);
+                t.usage = Some(UsageTracker::new(&journal, key_digest, UsageStage::Compute));
+            }
+            if let (Some(tracker), Some(gate)) = (lead_time, heavy_gate) {
+                let meta = tracker.register_created(
+                    LeadTimeStage::Compute,
+                    key_digest,
+                    t.raw_bytecode_bytes,
+                );
+                t.telemetry = Some(TemplateTelemetry {
+                    tracker,
+                    meta,
+                    heavy_gate: gate,
+                });
             }
         })
     }
@@ -1113,46 +1267,104 @@ impl ComputePipelineTemplate {
             return Err(err);
         }
         let started = Instant::now();
-        let result = self.flight.get_or_materialize((), || {
-            let (resolved, _) = self.resolve(kind)?;
-            let (owner_host, owner_reaper) = match resolved
-                .owned_root_signature
+        let claimed_first_bind = if kind == MaterializeKind::Demand {
+            self.telemetry
                 .as_ref()
-                .or(self.owned_root_signature.as_ref())
-            {
-                Some(rs_owner) => (rs_owner.host(), rs_owner.reaper()),
-                None => (host, reaper),
-            };
-            let id = self
-                .create_host_pipeline(host.as_ref(), &resolved, kind)
-                .inspect_err(|err| {
-                    note_fresh_deferred_failure(kind, PsoTraceStage::Compute, err);
-                })?;
-            crate::frame_inspect::register_compute_pso_if_enabled(
-                owner_host,
-                id,
-                self.inspect_ordinal,
-            );
-            Ok(Arc::new(OwnedComputePipeline::new(
-                Arc::clone(owner_host),
-                id,
-                Arc::clone(owner_reaper),
-            )))
-        });
+                .and_then(|t| t.meta.try_claim_first_bind(&t.tracker))
+        } else {
+            None
+        };
+        let blocked = std::cell::Cell::new(false);
+        let guest_wait_us = std::cell::Cell::new(0u64);
+        let result = self.flight.get_or_materialize_with_block_hook(
+            (),
+            |is_leader| {
+                (kind == MaterializeKind::Demand).then(|| {
+                    DemandBlockScope::enter(
+                        self.telemetry.as_ref(),
+                        self.raw_bytecode_bytes,
+                        is_leader,
+                        &blocked,
+                        &guest_wait_us,
+                    )
+                })
+            },
+            || {
+                let (resolved, _) = self.resolve(kind)?;
+                let (owner_host, owner_reaper) = match resolved
+                    .owned_root_signature
+                    .as_ref()
+                    .or(self.owned_root_signature.as_ref())
+                {
+                    Some(rs_owner) => (rs_owner.host(), rs_owner.reaper()),
+                    None => (host, reaper),
+                };
+                let (id, host_create_us) = self
+                    .create_host_pipeline_timed(host.as_ref(), &resolved, kind)
+                    .inspect_err(|err| {
+                        note_fresh_deferred_failure(kind, PsoTraceStage::Compute, err);
+                    })?;
+                if let Some(t) = self.telemetry.as_ref() {
+                    let words = u32::try_from(resolved.cs_words.len()).unwrap_or(u32::MAX);
+                    t.meta.record_compiled(
+                        words,
+                        resolved.translate_us,
+                        host_create_us,
+                        kind.to_lead_time_kind(),
+                    );
+                }
+                crate::frame_inspect::register_compute_pso_if_enabled(
+                    owner_host,
+                    id,
+                    self.inspect_ordinal,
+                );
+                Ok(Arc::new(OwnedComputePipeline::new(
+                    Arc::clone(owner_host),
+                    id,
+                    Arc::clone(owner_reaper),
+                )))
+            },
+        );
         record_demand_stall(kind, started, &result);
-        if let Ok((_, role)) = &result {
-            self.note_usage(kind, *role);
+        match &result {
+            Ok((_, role)) => {
+                if let (Some(t), Some(claimed)) = (self.telemetry.as_ref(), claimed_first_bind) {
+                    t.meta.finish_first_bind(
+                        &t.tracker,
+                        claimed,
+                        blocked.get(),
+                        guest_wait_us.get(),
+                    );
+                }
+                self.note_usage(kind, *role);
+                if kind == MaterializeKind::Demand
+                    && *role != FlightRole::Hit
+                    && let Some(t) = self.telemetry.as_ref()
+                {
+                    let (_, translate_us, driver_us, _) = t.meta.compiled_info();
+                    if is_slow_compile_us(translate_us, driver_us)
+                        && let Some(usage) = self.usage.as_ref()
+                    {
+                        usage.notify_urgent_flush();
+                    }
+                }
+            }
+            Err(_) => {
+                if let (Some(t), Some(_)) = (self.telemetry.as_ref(), claimed_first_bind) {
+                    t.meta.release_first_bind_claim();
+                }
+            }
         }
         result
     }
 
-    /// Create the host pipeline (never called with any lock held).
-    fn create_host_pipeline(
+    /// Create the host pipeline (never called with any lock held), returning `(id, host_create_us)`.
+    fn create_host_pipeline_timed(
         &self,
         host: &dyn HostGpu,
         resolved: &ResolvedCompute,
         kind: MaterializeKind,
-    ) -> GpuResult<ComputePipelineId> {
+    ) -> GpuResult<(ComputePipelineId, u64)> {
         let trace_kind = kind.to_trace_kind();
         let mut desc = ComputePipelineDesc::new(
             resolved.root_signature,
@@ -1166,12 +1378,13 @@ impl ComputePipelineTemplate {
             desc = desc.with_subgroup_size(size);
         }
         let host_timer = PsoPhaseTimer::host_create_for_kind(PsoStageKind::Compute, trace_kind);
+        let wall_started = Instant::now();
         let inflight = HostCreateInflightGuard::new(PsoStageKind::Compute);
         let entry_inflight_total = inflight.entry_inflight_total();
         let entry_inflight_stage = inflight.entry_inflight_stage();
         let result = host.create_compute_pipeline(&desc);
         drop(inflight);
-        let host_create_us = host_timer.elapsed_us();
+        let host_create_us = u64::try_from(wall_started.elapsed().as_micros()).unwrap_or(u64::MAX);
         host_timer.stop();
         trace_slow_pipeline_if_enabled(
             PsoStageKind::Compute,
@@ -1185,7 +1398,7 @@ impl ComputePipelineTemplate {
         if result.is_ok() {
             crate::trace::record_pso_materialized_for_kind(PsoStageKind::Compute, trace_kind);
         }
-        result
+        result.map(|id| (id, host_create_us))
     }
 }
 

@@ -909,6 +909,7 @@ fn wave67_telemetry_json_roundtrip_includes_all_fields_and_seven_execute_indirec
         shadow_slabs_by_origin: None,
         vram_residency: None,
         shadow_ownership: None,
+        pso_lead_time: None,
     };
 
     let json = serde_json::to_string_pretty(&summary).expect("serialize summary");

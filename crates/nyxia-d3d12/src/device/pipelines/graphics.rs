@@ -701,9 +701,12 @@ pub(super) unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
             );
             // A racing create may still win the intern; `intern_with_usage` re-checks under its
             // lock.
-            dev.state
-                .graphics_pso_registry
-                .intern_with_usage(candidate, dev.state.usage_journal())
+            dev.state.graphics_pso_registry.intern_with_telemetry(
+                candidate,
+                dev.state.usage_journal(),
+                Some(&dev.state.lead_time),
+                Some(&dev.state.heavy_gate),
+            )
         }
     };
 
@@ -1098,7 +1101,12 @@ pub(super) unsafe fn create_mesh_pipeline_state_object_with_budget_slot(
                 Some(inspect_meta),
             );
             // A racing create may still win the intern; `intern` re-checks under its lock.
-            candidate.intern_with_usage(&dev.state.mesh_pso_registry, dev.state.usage_journal())
+            candidate.intern_with_telemetry(
+                &dev.state.mesh_pso_registry,
+                dev.state.usage_journal(),
+                Some(&dev.state.lead_time),
+                Some(&dev.state.heavy_gate),
+            )
         }
     };
 

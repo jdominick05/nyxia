@@ -47,6 +47,7 @@ pub mod native_present;
 pub mod nobc_fssm;
 pub mod pipeline;
 pub(crate) mod pipeline_flight;
+pub mod pipeline_lead_time;
 pub(crate) mod pipeline_prewarm;
 pub mod pipeline_usage;
 mod placement;
@@ -109,6 +110,11 @@ pub use nobc_fssm::{
     fssm_f32_denorm_mode_override, fssm_force_bvh_stub_enabled, parse_bvh_float_mode,
     parse_f32_denorm_mode_override, parse_force_bvh_stub, resolve_bvh_float_mode,
     resolve_f32_denorm_mode,
+};
+pub use pipeline_lead_time::{
+    DEFAULT_HEAVY_BYTECODE_BYTES, FirstBindRecord, HeavyGateSnapshot, LeadTimeMaterializeKind,
+    LeadTimePercentilesMs, LeadTimeStage, PsoLeadTimeSnapshot, SLOW_DEMAND_COMPILE_US, StageCounts,
+    begin_pso_lead_time_session, snapshot_global_pso_lead_time,
 };
 pub use pipeline_usage::{
     MAX_USAGE_ENTRIES, MAX_USAGE_FILE_BYTES, PipelineUsageJournal, PipelineUsageKey,

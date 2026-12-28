@@ -26,6 +26,8 @@ use gantry_host_api::pipeline::{
 use gantry_host_api::resource::Format;
 
 use crate::pipeline::GraphicsPipelineTemplate;
+use crate::pipeline_lead_time::{LeadTimeStage, PsoLeadTimeTracker, TemplateTelemetry};
+use crate::pipeline_prewarm::HeavyCompileGate;
 use crate::pipeline_usage::{PipelineUsageJournal, UsageDigestBuilder, UsageStage, UsageTracker};
 
 /// BLAKE3 digest of SPIR-V words (little-endian byte order).
@@ -221,10 +223,21 @@ impl GraphicsPsoRegistry {
     /// [`Self::intern`], additionally attaching a persistent usage identity to a newly
     /// registered canonical template when a journal is supplied and the base root signature
     /// carries a content digest.
+    #[cfg(test)]
     pub(crate) fn intern_with_usage(
+        &self,
+        candidate: GraphicsPipelineTemplate,
+        journal: Option<&Arc<PipelineUsageJournal>>,
+    ) -> (Arc<GraphicsPipelineTemplate>, bool) {
+        self.intern_with_telemetry(candidate, journal, None, None)
+    }
+
+    pub(crate) fn intern_with_telemetry(
         &self,
         mut candidate: GraphicsPipelineTemplate,
         journal: Option<&Arc<PipelineUsageJournal>>,
+        lead_time: Option<&Arc<PsoLeadTimeTracker>>,
+        heavy_gate: Option<&Arc<HeavyCompileGate>>,
     ) -> (Arc<GraphicsPipelineTemplate>, bool) {
         let key = Arc::new(GraphicsPsoCanonicalKey::from_template(&candidate));
         let mut map = self.map.lock().unwrap_or_else(|p| p.into_inner());
@@ -238,12 +251,26 @@ impl GraphicsPsoRegistry {
                 map: Arc::downgrade(&self.map),
                 key: Arc::clone(&key),
             });
+        let mut key_digest = key.vs_raw_digest;
         if let (Some(journal), Some(rs)) = (journal, candidate.root_signature_content_digest()) {
+            key_digest = key.usage_digest(&rs);
             candidate.variants.set_usage_tracker(UsageTracker::new(
                 journal,
-                key.usage_digest(&rs),
+                key_digest,
                 UsageStage::Graphics,
             ));
+        }
+        if let (Some(tracker), Some(gate)) = (lead_time, heavy_gate) {
+            let meta = tracker.register_created(
+                LeadTimeStage::Graphics,
+                key_digest,
+                candidate.raw_bytecode_bytes(),
+            );
+            candidate.set_telemetry(TemplateTelemetry {
+                tracker: Arc::clone(tracker),
+                meta,
+                heavy_gate: Arc::clone(gate),
+            });
         }
         let shared = Arc::new(candidate);
         map.insert(key, Arc::downgrade(&shared));

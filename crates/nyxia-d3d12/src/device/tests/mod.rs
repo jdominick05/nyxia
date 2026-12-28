@@ -2458,6 +2458,10 @@ fn resolve_or_auto_import_xbox_host_address_reports_granular_miss_reasons() {
                     queue_capacity: 8,
                 },
             ),
+            lead_time: Arc::new(crate::pipeline_lead_time::PsoLeadTimeTracker::default()),
+            heavy_gate: Arc::new(crate::pipeline_prewarm::HeavyCompileGate::new(
+                crate::pipeline_prewarm::HeavyCompileGateConfig::default(),
+            )),
             prewarm_mesh: std::sync::atomic::AtomicBool::new(false),
             prewarm_cold_compute: std::sync::atomic::AtomicU8::new(
                 crate::pipeline_prewarm::COLD_COMPUTE_FORCE_OFF,

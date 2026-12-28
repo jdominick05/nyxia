@@ -48,6 +48,7 @@ use crate::host_handle::DeferredHostHandleReaper;
 use crate::mesh_compute_templates::{ComputePipelineTemplate, MeshPipelineTemplate};
 use crate::pipeline::{GraphicsPipelineTemplate, MaterializeKind};
 use crate::pipeline_flight::FlightRole;
+use crate::pipeline_lead_time::{HeavyGateSnapshot, parse_heavy_bytecode_bytes};
 
 /// Default bounded queue capacity (jobs waiting for a worker).
 pub(crate) const DEFAULT_QUEUE_CAPACITY: usize = 4096;
@@ -78,6 +79,388 @@ pub(crate) const COLD_COMPUTE_FORCE_OFF: u8 = 1;
 /// Tri-state `NYXIA_PREWARM_COLD_COMPUTE` mode: explicitly enabled.
 pub(crate) const COLD_COMPUTE_FORCE_ON: u8 = 2;
 
+/// Default estimated compiler working-set reservation for a speculative heavy prewarm job (2 GiB).
+const DEFAULT_SPECULATIVE_HEAVY_RESERVE_MB: u64 = 2048;
+/// Estimated compiler working-set reservation for a speculative light prewarm job (128 MiB).
+const SPECULATIVE_LIGHT_RESERVE_BYTES: u64 = 128 * 1024 * 1024;
+/// Default available physical RAM floor that must remain AFTER subtracting speculative reservations.
+const DEFAULT_SPECULATIVE_MIN_AVAIL_PHYS_MB: u64 = 6144;
+/// Default available commit floor that must remain AFTER subtracting speculative reservations.
+const DEFAULT_SPECULATIVE_MIN_AVAIL_COMMIT_MB: u64 = 8192;
+const MIB: u64 = 1024 * 1024;
+
+/// Configuration for [`HeavyCompileGate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HeavyCompileGateConfig {
+    /// Raw stage bytecode byte threshold classifying a PSO as heavy.
+    pub(crate) heavy_bytecode_threshold_bytes: u64,
+    /// Maximum combined in-flight heavy compiles (`demand_heavy + prewarm_heavy`) before
+    /// deferring prewarm heavy jobs.
+    pub(crate) heavy_max_inflight: usize,
+    /// Memory reservation bytes charged per heavy prewarm/speculative job.
+    pub(crate) heavy_reserve_bytes: u64,
+    /// Memory reservation bytes charged per light speculative job.
+    pub(crate) light_speculative_reserve_bytes: u64,
+    /// Minimum available physical RAM that must remain AFTER subtracting reservations.
+    pub(crate) min_avail_phys_bytes: u64,
+    /// Minimum available commit headroom (Windows) that must remain AFTER subtracting reservations.
+    pub(crate) min_avail_commit_bytes: u64,
+}
+
+impl Default for HeavyCompileGateConfig {
+    fn default() -> Self {
+        Self {
+            heavy_bytecode_threshold_bytes: crate::pipeline_lead_time::DEFAULT_HEAVY_BYTECODE_BYTES,
+            heavy_max_inflight: default_heavy_max_inflight_for_ram(None),
+            heavy_reserve_bytes: DEFAULT_SPECULATIVE_HEAVY_RESERVE_MB * MIB,
+            light_speculative_reserve_bytes: SPECULATIVE_LIGHT_RESERVE_BYTES,
+            min_avail_phys_bytes: DEFAULT_SPECULATIVE_MIN_AVAIL_PHYS_MB * MIB,
+            min_avail_commit_bytes: DEFAULT_SPECULATIVE_MIN_AVAIL_COMMIT_MB * MIB,
+        }
+    }
+}
+
+/// RAM-tiered default for `NYXIA_PREWARM_HEAVY_MAX_INFLIGHT`:
+/// `<= 36 GiB -> 1`, `<= 64 GiB -> 2`, `> 64 GiB -> 4` (unknown RAM -> `2`).
+#[must_use]
+pub(crate) fn default_heavy_max_inflight_for_ram(total_ram_bytes: Option<u64>) -> usize {
+    match total_ram_bytes {
+        Some(bytes) if bytes <= RAM_TIER_MID_BYTES => 1,
+        Some(bytes) if bytes <= RAM_TIER_HIGH_BYTES => 2,
+        Some(_) => 4,
+        None => 2,
+    }
+}
+
+/// Parse `NYXIA_PREWARM_HEAVY_MAX_INFLIGHT` (clamped `1..=16`; unset falls back to RAM tier).
+#[must_use]
+pub(crate) fn parse_heavy_max_inflight(raw: Option<&str>, total_ram_bytes: Option<u64>) -> usize {
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
+        .map_or_else(
+            || default_heavy_max_inflight_for_ram(total_ram_bytes),
+            |v| v.clamp(1, MAX_THREADS),
+        )
+}
+
+fn parse_mib_env(raw: Option<&str>, default_mib: u64) -> u64 {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(default_mib)
+        .saturating_mul(MIB)
+}
+
+impl HeavyCompileGateConfig {
+    /// Read gate settings from environment variables.
+    #[must_use]
+    pub(crate) fn from_env() -> Self {
+        let total_ram_bytes = probe_system_memory().map(|s| s.total_phys_bytes);
+        Self {
+            heavy_bytecode_threshold_bytes: parse_heavy_bytecode_bytes(
+                std::env::var("NYXIA_PREWARM_HEAVY_BYTECODE_BYTES")
+                    .ok()
+                    .as_deref(),
+            ),
+            heavy_max_inflight: parse_heavy_max_inflight(
+                std::env::var("NYXIA_PREWARM_HEAVY_MAX_INFLIGHT")
+                    .ok()
+                    .as_deref(),
+                total_ram_bytes,
+            ),
+            heavy_reserve_bytes: parse_mib_env(
+                std::env::var("NYXIA_PREWARM_SPECULATIVE_RESERVE_MB")
+                    .ok()
+                    .as_deref(),
+                DEFAULT_SPECULATIVE_HEAVY_RESERVE_MB,
+            ),
+            light_speculative_reserve_bytes: SPECULATIVE_LIGHT_RESERVE_BYTES,
+            min_avail_phys_bytes: parse_mib_env(
+                std::env::var("NYXIA_PREWARM_SPECULATIVE_MIN_AVAIL_PHYS_MB")
+                    .ok()
+                    .as_deref(),
+                DEFAULT_SPECULATIVE_MIN_AVAIL_PHYS_MB,
+            ),
+            min_avail_commit_bytes: parse_mib_env(
+                std::env::var("NYXIA_PREWARM_SPECULATIVE_MIN_AVAIL_COMMIT_MB")
+                    .ok()
+                    .as_deref(),
+                DEFAULT_SPECULATIVE_MIN_AVAIL_COMMIT_MB,
+            ),
+        }
+    }
+}
+
+/// Reason a prewarm candidate was deferred by [`HeavyCompileGate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeferReason {
+    /// A synchronous guest-blocking demand compile is active (strict demand priority).
+    DemandYield,
+    /// Combined heavy compiles (`demand_heavy + prewarm_heavy`) reached `heavy_max_inflight`.
+    HeavySaturated,
+    /// Available physical/commit memory minus active speculative reservations is below floor.
+    MemoryHeadroom,
+}
+
+#[derive(Default)]
+struct HeavyGateInner {
+    demand_any_inflight: usize,
+    demand_heavy_inflight: usize,
+    prewarm_heavy_inflight: usize,
+    reserved_speculative_bytes: u64,
+    reserved_peak_bytes: u64,
+    speculative_memory_deferrals: u64,
+    speculative_heavy_deferrals: u64,
+    speculative_demand_yields: u64,
+    demand_heavy_compiles: u64,
+}
+
+/// Demand-aware concurrency cap, strict demand priority, and atomic memory reservation gate
+/// shared by [`PipelinePrewarmPool`] and synchronous `Demand` compilation paths.
+pub(crate) struct HeavyCompileGate {
+    config: HeavyCompileGateConfig,
+    inner: Mutex<HeavyGateInner>,
+    cv: Condvar,
+    wake_cb: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl HeavyCompileGate {
+    #[must_use]
+    pub(crate) fn new(config: HeavyCompileGateConfig) -> Self {
+        Self {
+            config,
+            inner: Mutex::new(HeavyGateInner::default()),
+            cv: Condvar::new(),
+            wake_cb: Mutex::new(None),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn from_env() -> Self {
+        Self::new(HeavyCompileGateConfig::from_env())
+    }
+
+    #[inline]
+    pub(crate) fn is_heavy(&self, raw_bytecode_bytes: u32) -> bool {
+        u64::from(raw_bytecode_bytes) >= self.config.heavy_bytecode_threshold_bytes
+    }
+
+    /// Register a callback invoked (outside `inner`) whenever a demand or prewarm guard drops,
+    /// waking parked prewarm workers immediately instead of waiting for the throttle poll timer.
+    pub(crate) fn register_wake(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        *self.wake_cb.lock().unwrap_or_else(|p| p.into_inner()) = Some(cb);
+    }
+
+    fn notify_waiters(&self) {
+        self.cv.notify_all();
+        let cb = self
+            .wake_cb
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
+    /// Register an active synchronous `Demand` compile or wait.
+    ///
+    /// **Never blocks** on speculative or prewarm work (zero deadlock risk).
+    pub(crate) fn acquire_demand_guard(
+        self: &Arc<Self>,
+        raw_bytecode_bytes: u32,
+        count_heavy_compile: bool,
+    ) -> DemandCompileGuard {
+        let is_heavy = self.is_heavy(raw_bytecode_bytes);
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            inner.demand_any_inflight = inner.demand_any_inflight.saturating_add(1);
+            if is_heavy {
+                inner.demand_heavy_inflight = inner.demand_heavy_inflight.saturating_add(1);
+                if count_heavy_compile {
+                    inner.demand_heavy_compiles = inner.demand_heavy_compiles.saturating_add(1);
+                }
+            }
+        }
+        DemandCompileGuard {
+            gate: Arc::clone(self),
+            is_heavy,
+        }
+    }
+
+    /// Fast, probe-free check used while scanning the prewarm queue under the queue lock.
+    pub(crate) fn peek_deferral(
+        &self,
+        is_heavy: bool,
+        is_speculative: bool,
+    ) -> Option<DeferReason> {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if (is_speculative && inner.demand_any_inflight > 0)
+            || (is_heavy && inner.demand_heavy_inflight > 0)
+        {
+            return Some(DeferReason::DemandYield);
+        }
+        if is_heavy
+            && inner
+                .demand_heavy_inflight
+                .saturating_add(inner.prewarm_heavy_inflight)
+                >= self.config.heavy_max_inflight
+        {
+            return Some(DeferReason::HeavySaturated);
+        }
+        None
+    }
+
+    pub(crate) fn record_deferral(&self, reason: DeferReason) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        match reason {
+            DeferReason::DemandYield => {
+                inner.speculative_demand_yields = inner.speculative_demand_yields.saturating_add(1);
+            }
+            DeferReason::HeavySaturated => {
+                inner.speculative_heavy_deferrals =
+                    inner.speculative_heavy_deferrals.saturating_add(1);
+            }
+            DeferReason::MemoryHeadroom => {
+                inner.speculative_memory_deferrals =
+                    inner.speculative_memory_deferrals.saturating_add(1);
+            }
+        }
+    }
+
+    /// Atomically verify demand priority, heavy concurrency cap, and memory headroom (using a
+    /// freshly sampled OS snapshot supplied by the caller outside all locks), then reserve the
+    /// job's working-set bytes and heavy slot under `inner`.
+    pub(crate) fn try_acquire_prewarm_slot(
+        self: &Arc<Self>,
+        is_heavy: bool,
+        is_speculative: bool,
+        snapshot: Option<SystemMemorySnapshot>,
+    ) -> Result<PrewarmSlotGuard, DeferReason> {
+        let job_reserve = if is_heavy {
+            self.config.heavy_reserve_bytes
+        } else if is_speculative {
+            self.config.light_speculative_reserve_bytes
+        } else {
+            0
+        };
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if (is_speculative && inner.demand_any_inflight > 0)
+            || (is_heavy && inner.demand_heavy_inflight > 0)
+        {
+            inner.speculative_demand_yields = inner.speculative_demand_yields.saturating_add(1);
+            return Err(DeferReason::DemandYield);
+        }
+        if is_heavy
+            && inner
+                .demand_heavy_inflight
+                .saturating_add(inner.prewarm_heavy_inflight)
+                >= self.config.heavy_max_inflight
+        {
+            inner.speculative_heavy_deferrals = inner.speculative_heavy_deferrals.saturating_add(1);
+            return Err(DeferReason::HeavySaturated);
+        }
+        if job_reserve > 0
+            && let Some(snap) = snapshot
+        {
+            let total_reserved = inner.reserved_speculative_bytes.saturating_add(job_reserve);
+            let phys_ok = snap.avail_phys_bytes.saturating_sub(total_reserved)
+                >= self.config.min_avail_phys_bytes;
+            let commit_ok = snap.avail_commit_bytes.is_none_or(|c| {
+                c.saturating_sub(total_reserved) >= self.config.min_avail_commit_bytes
+            });
+            if !phys_ok || !commit_ok {
+                inner.speculative_memory_deferrals =
+                    inner.speculative_memory_deferrals.saturating_add(1);
+                return Err(DeferReason::MemoryHeadroom);
+            }
+        }
+        if is_heavy {
+            inner.prewarm_heavy_inflight = inner.prewarm_heavy_inflight.saturating_add(1);
+        }
+        if job_reserve > 0 {
+            inner.reserved_speculative_bytes =
+                inner.reserved_speculative_bytes.saturating_add(job_reserve);
+            inner.reserved_peak_bytes = inner
+                .reserved_peak_bytes
+                .max(inner.reserved_speculative_bytes);
+        }
+        Ok(PrewarmSlotGuard {
+            gate: Some(Arc::clone(self)),
+            is_heavy,
+            reserved_bytes: job_reserve,
+        })
+    }
+
+    /// Plain-data snapshot of gate counters and peak reservation.
+    #[must_use]
+    pub(crate) fn snapshot(&self) -> HeavyGateSnapshot {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        HeavyGateSnapshot {
+            heavy_bytecode_threshold_bytes: self.config.heavy_bytecode_threshold_bytes,
+            heavy_max_inflight: self.config.heavy_max_inflight,
+            reserved_peak_bytes: inner.reserved_peak_bytes,
+            speculative_memory_deferrals: inner.speculative_memory_deferrals,
+            speculative_heavy_deferrals: inner.speculative_heavy_deferrals,
+            speculative_demand_yields: inner.speculative_demand_yields,
+            demand_heavy_compiles: inner.demand_heavy_compiles,
+        }
+    }
+}
+
+/// RAII guard for an active synchronous `Demand` compile/wait.
+pub(crate) struct DemandCompileGuard {
+    gate: Arc<HeavyCompileGate>,
+    is_heavy: bool,
+}
+
+impl Drop for DemandCompileGuard {
+    fn drop(&mut self) {
+        {
+            let mut inner = self.gate.inner.lock().unwrap_or_else(|p| p.into_inner());
+            inner.demand_any_inflight = inner.demand_any_inflight.saturating_sub(1);
+            if self.is_heavy {
+                inner.demand_heavy_inflight = inner.demand_heavy_inflight.saturating_sub(1);
+            }
+        }
+        self.gate.notify_waiters();
+    }
+}
+
+/// RAII guard releasing a prewarm worker's heavy slot and speculative memory reservation on drop.
+pub(crate) struct PrewarmSlotGuard {
+    gate: Option<Arc<HeavyCompileGate>>,
+    is_heavy: bool,
+    reserved_bytes: u64,
+}
+
+impl PrewarmSlotGuard {
+    const fn noop() -> Self {
+        Self {
+            gate: None,
+            is_heavy: false,
+            reserved_bytes: 0,
+        }
+    }
+}
+
+impl Drop for PrewarmSlotGuard {
+    fn drop(&mut self) {
+        let Some(gate) = self.gate.take() else {
+            return;
+        };
+        {
+            let mut inner = gate.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if self.is_heavy {
+                inner.prewarm_heavy_inflight = inner.prewarm_heavy_inflight.saturating_sub(1);
+            }
+            if self.reserved_bytes > 0 {
+                inner.reserved_speculative_bytes = inner
+                    .reserved_speculative_bytes
+                    .saturating_sub(self.reserved_bytes);
+            }
+        }
+        gate.notify_waiters();
+    }
+}
+
 /// What a prewarm job materializes.
 ///
 /// The graphics and compute variants are produced by the usage-history prewarm source (#765);
@@ -93,6 +476,15 @@ pub(crate) enum PrewarmTarget {
 }
 
 impl PrewarmTarget {
+    /// Total raw stage bytecode size known before translation.
+    fn raw_bytecode_bytes(&self) -> u32 {
+        match self {
+            Self::Graphics(t, _) => t.raw_bytecode_bytes(),
+            Self::Mesh(t) => t.raw_bytecode_bytes(),
+            Self::Compute(t) => t.raw_bytecode_bytes(),
+        }
+    }
+
     /// Whether the host pipeline already exists (nothing to compile).
     fn is_ready(&self) -> bool {
         match self {
@@ -493,6 +885,16 @@ impl MemoryProbeCache {
         guard.last_snapshot = snapshot;
         snapshot
     }
+
+    /// Bypass the rate-limit cache and take a fresh OS memory probe (used before reserving
+    /// heavy or speculative prewarm work so concurrent workers cannot stampede one cached sample).
+    fn sample_fresh(&self) -> Option<SystemMemorySnapshot> {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let snapshot = (self.probe)();
+        guard.last_sampled = Some(Instant::now());
+        guard.last_snapshot = snapshot;
+        snapshot
+    }
 }
 
 /// RAII guard guaranteeing `Queue::in_flight` is decremented even on unexpected unwinds.
@@ -504,10 +906,16 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
+struct PrewarmJob {
+    target: PrewarmTarget,
+    raw_bytecode_bytes: u32,
+    is_speculative: bool,
+}
+
 struct Queue {
     /// Pending jobs ordered by `(rank, seq)`: the first entry runs next, the last is the first
     /// eviction candidate.
-    jobs: BTreeMap<(u32, u64), PrewarmTarget>,
+    jobs: BTreeMap<(u32, u64), PrewarmJob>,
     next_seq: u64,
     in_flight: usize,
     shutdown: bool,
@@ -515,13 +923,15 @@ struct Queue {
 
 struct Shared {
     queue: Mutex<Queue>,
-    /// Signalled when a job is queued, an in-flight job completes, or shutdown begins.
+    /// Signalled when a job is queued, an in-flight job completes, a gate guard drops, or
+    /// shutdown begins.
     work: Condvar,
     /// Signalled when the queue drains and no job is running (test synchronization).
     idle: Condvar,
     memory_probe: MemoryProbeCache,
     throttle_poll_interval: Duration,
     configured_threads: usize,
+    heavy_gate: Arc<HeavyCompileGate>,
     host: Arc<dyn HostGpu>,
     reaper: Arc<DeferredHostHandleReaper>,
     capacity: usize,
@@ -532,9 +942,10 @@ impl Shared {
         self.queue.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Block until a job is available and memory headroom allows dequeuing it (returning the job
-    /// paired with a panic-safe `in_flight` guard), or shutdown begins (returning `None`).
-    fn next_job(&self) -> Option<(PrewarmTarget, InFlightGuard<'_>)> {
+    /// Block until an eligible job is available and memory headroom/gate checks allow dequeuing
+    /// it (returning the job paired with panic-safe `in_flight` and `PrewarmSlotGuard` guards), or
+    /// shutdown begins (returning `None`).
+    fn next_job(&self) -> Option<(PrewarmTarget, InFlightGuard<'_>, PrewarmSlotGuard)> {
         loop {
             {
                 let mut q = self.lock();
@@ -551,28 +962,130 @@ impl Shared {
             let limit = effective_worker_limit(snapshot, self.configured_threads);
             crate::trace::record_pso_prewarm_effective_limit(limit as u64);
 
-            let mut q = self.lock();
-            if q.shutdown {
-                return None;
+            let mut skip_heavy = false;
+            let mut skip_speculative = false;
+            let mut peek_defer_to_record: Option<DeferReason> = None;
+            let mut gate_defer_recorded = false;
+
+            loop {
+                let candidate = {
+                    let q = self.lock();
+                    if q.shutdown {
+                        return None;
+                    }
+                    if q.jobs.is_empty() {
+                        None
+                    } else if q.in_flight >= limit {
+                        // Throttled: `in_flight >= limit` (including `limit == 0` critical pause).
+                        crate::trace::record_pso_prewarm_throttled_wait();
+                        let _ = self
+                            .work
+                            .wait_timeout(q, self.throttle_poll_interval)
+                            .unwrap_or_else(|p| p.into_inner());
+                        break;
+                    } else {
+                        let mut chosen = None;
+                        for (&key, job) in &q.jobs {
+                            let is_heavy = self.heavy_gate.is_heavy(job.raw_bytecode_bytes);
+                            let is_spec = job.is_speculative;
+                            if (skip_heavy && is_heavy) || (skip_speculative && is_spec) {
+                                continue;
+                            }
+                            if let Some(reason) = self.heavy_gate.peek_deferral(is_heavy, is_spec) {
+                                peek_defer_to_record.get_or_insert(reason);
+                                continue;
+                            }
+                            chosen = Some((key, is_heavy, is_spec));
+                            break;
+                        }
+                        if chosen.is_none() {
+                            if !gate_defer_recorded && let Some(reason) = peek_defer_to_record {
+                                self.heavy_gate.record_deferral(reason);
+                            }
+                            let _ = self
+                                .work
+                                .wait_timeout(q, self.throttle_poll_interval)
+                                .unwrap_or_else(|p| p.into_inner());
+                            break;
+                        }
+                        chosen
+                    }
+                };
+
+                let Some((key, is_heavy, is_spec)) = candidate else {
+                    break;
+                };
+
+                if !is_heavy && !is_spec {
+                    let mut q = self.lock();
+                    if q.shutdown {
+                        return None;
+                    }
+                    if q.in_flight >= limit {
+                        break;
+                    }
+                    if let Some(job) = q.jobs.remove(&key) {
+                        q.in_flight += 1;
+                        let active = q.in_flight as u64;
+                        let guard = InFlightGuard(self);
+                        drop(q);
+                        crate::trace::record_pso_prewarm_active_workers(active);
+                        return Some((job.target, guard, PrewarmSlotGuard::noop()));
+                    }
+                    continue;
+                }
+
+                // Heavy or speculative job: take a fresh OS memory probe outside all locks, then
+                // check+reserve atomically under the gate mutex (zero TOCTOU stampede).
+                let fresh = self.memory_probe.sample_fresh();
+                match self
+                    .heavy_gate
+                    .try_acquire_prewarm_slot(is_heavy, is_spec, fresh)
+                {
+                    Ok(slot_guard) => {
+                        let mut q = self.lock();
+                        if q.shutdown {
+                            drop(slot_guard);
+                            return None;
+                        }
+                        if q.in_flight >= limit {
+                            drop(slot_guard);
+                            break;
+                        }
+                        if let Some(job) = q.jobs.remove(&key) {
+                            q.in_flight += 1;
+                            let active = q.in_flight as u64;
+                            let guard = InFlightGuard(self);
+                            drop(q);
+                            crate::trace::record_pso_prewarm_active_workers(active);
+                            return Some((job.target, guard, slot_guard));
+                        }
+                        // Another worker popped `key`; release slot reservation and rescan.
+                        drop(slot_guard);
+                    }
+                    Err(DeferReason::HeavySaturated) => {
+                        gate_defer_recorded = true;
+                        skip_heavy = true;
+                    }
+                    Err(DeferReason::DemandYield) => {
+                        gate_defer_recorded = true;
+                        if is_heavy {
+                            skip_heavy = true;
+                        }
+                        if is_spec {
+                            skip_speculative = true;
+                        }
+                    }
+                    Err(DeferReason::MemoryHeadroom) => {
+                        gate_defer_recorded = true;
+                        if is_heavy {
+                            skip_heavy = true;
+                        } else if is_spec {
+                            skip_speculative = true;
+                        }
+                    }
+                }
             }
-            if q.jobs.is_empty() {
-                continue;
-            }
-            if q.in_flight < limit {
-                let (_, job) = q.jobs.pop_first().expect("checked non-empty");
-                q.in_flight += 1;
-                let active = q.in_flight as u64;
-                let guard = InFlightGuard(self);
-                drop(q);
-                crate::trace::record_pso_prewarm_active_workers(active);
-                return Some((job, guard));
-            }
-            // Throttled: `in_flight >= limit` (including `limit == 0` critical pause).
-            crate::trace::record_pso_prewarm_throttled_wait();
-            let _ = self
-                .work
-                .wait_timeout(q, self.throttle_poll_interval)
-                .unwrap_or_else(|p| p.into_inner());
         }
     }
 
@@ -606,7 +1119,7 @@ impl Shared {
     }
 
     fn worker_loop(&self) {
-        while let Some((job, _in_flight)) = self.next_job() {
+        while let Some((job, _in_flight, _slot)) = self.next_job() {
             self.run_job(job);
         }
     }
@@ -623,21 +1136,34 @@ pub(crate) struct PipelinePrewarmPool {
 impl PipelinePrewarmPool {
     /// Create a pool materializing through `host` and retiring through `reaper`. No thread is
     /// spawned until the first job is accepted.
+    #[cfg(test)]
     pub(crate) fn new(
         host: Arc<dyn HostGpu>,
         reaper: Arc<DeferredHostHandleReaper>,
         config: PrewarmConfig,
     ) -> Self {
-        Self::new_with_probe(
+        Self::new_with_gate(host, reaper, config, Arc::new(HeavyCompileGate::from_env()))
+    }
+
+    /// Create a pool sharing an explicit [`HeavyCompileGate`] with synchronous demand compiles.
+    pub(crate) fn new_with_gate(
+        host: Arc<dyn HostGpu>,
+        reaper: Arc<DeferredHostHandleReaper>,
+        config: PrewarmConfig,
+        heavy_gate: Arc<HeavyCompileGate>,
+    ) -> Self {
+        Self::new_with_probe_and_gate(
             host,
             reaper,
             config,
+            heavy_gate,
             Arc::new(probe_system_memory),
             DEFAULT_MEMORY_PROBE_INTERVAL,
             DEFAULT_THROTTLE_POLL_INTERVAL,
         )
     }
 
+    #[cfg(test)]
     fn new_with_probe(
         host: Arc<dyn HostGpu>,
         reaper: Arc<DeferredHostHandleReaper>,
@@ -646,25 +1172,53 @@ impl PipelinePrewarmPool {
         probe_interval: Duration,
         throttle_poll_interval: Duration,
     ) -> Self {
+        Self::new_with_probe_and_gate(
+            host,
+            reaper,
+            config,
+            Arc::new(HeavyCompileGate::new(HeavyCompileGateConfig::default())),
+            memory_probe,
+            probe_interval,
+            throttle_poll_interval,
+        )
+    }
+
+    fn new_with_probe_and_gate(
+        host: Arc<dyn HostGpu>,
+        reaper: Arc<DeferredHostHandleReaper>,
+        config: PrewarmConfig,
+        heavy_gate: Arc<HeavyCompileGate>,
+        memory_probe: MemoryProbeFn,
+        probe_interval: Duration,
+        throttle_poll_interval: Duration,
+    ) -> Self {
         crate::trace::record_pso_prewarm_worker_count(config.threads as u64);
         crate::trace::record_pso_prewarm_effective_limit(config.threads as u64);
-        Self {
-            shared: Arc::new(Shared {
-                queue: Mutex::new(Queue {
-                    jobs: BTreeMap::new(),
-                    next_seq: 0,
-                    in_flight: 0,
-                    shutdown: false,
-                }),
-                work: Condvar::new(),
-                idle: Condvar::new(),
-                memory_probe: MemoryProbeCache::new(memory_probe, probe_interval),
-                throttle_poll_interval,
-                configured_threads: config.threads,
-                host,
-                reaper,
-                capacity: config.queue_capacity.max(1),
+        let shared = Arc::new(Shared {
+            queue: Mutex::new(Queue {
+                jobs: BTreeMap::new(),
+                next_seq: 0,
+                in_flight: 0,
+                shutdown: false,
             }),
+            work: Condvar::new(),
+            idle: Condvar::new(),
+            memory_probe: MemoryProbeCache::new(memory_probe, probe_interval),
+            throttle_poll_interval,
+            configured_threads: config.threads,
+            heavy_gate: Arc::clone(&heavy_gate),
+            host,
+            reaper,
+            capacity: config.queue_capacity.max(1),
+        });
+        let weak_shared = Arc::downgrade(&shared);
+        heavy_gate.register_wake(Arc::new(move || {
+            if let Some(s) = weak_shared.upgrade() {
+                s.work.notify_all();
+            }
+        }));
+        Self {
+            shared,
             threads: config.threads,
             workers_started: AtomicBool::new(false),
             workers: Mutex::new(Vec::new()),
@@ -688,6 +1242,29 @@ impl PipelinePrewarmPool {
     ///
     /// Never blocks and never compiles on the caller's thread.
     pub(crate) fn enqueue(&self, rank: u32, target: PrewarmTarget) -> EnqueueOutcome {
+        let raw_bytecode_bytes = target.raw_bytecode_bytes();
+        let is_speculative = rank == RANK_BACKGROUND;
+        self.enqueue_internal(rank, target, raw_bytecode_bytes, is_speculative)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enqueue_with_meta(
+        &self,
+        rank: u32,
+        target: PrewarmTarget,
+        raw_bytecode_bytes: u32,
+        is_speculative: bool,
+    ) -> EnqueueOutcome {
+        self.enqueue_internal(rank, target, raw_bytecode_bytes, is_speculative)
+    }
+
+    fn enqueue_internal(
+        &self,
+        rank: u32,
+        target: PrewarmTarget,
+        raw_bytecode_bytes: u32,
+        is_speculative: bool,
+    ) -> EnqueueOutcome {
         if target.is_ready() {
             crate::trace::record_pso_prewarm_deduped_or_already_ready();
             return EnqueueOutcome::AlreadyReady;
@@ -711,7 +1288,7 @@ impl PipelinePrewarmPool {
                 // Evict the lowest-priority job only for a strictly better newcomer.
                 let worst_rank = q.jobs.last_key_value().map(|((r, _), _)| *r);
                 if worst_rank.is_some_and(|worst| rank < worst) {
-                    evicted = q.jobs.pop_last().map(|(_, job)| job);
+                    evicted = q.jobs.pop_last().map(|(_, job)| job.target);
                     outcome = EnqueueOutcome::QueuedEvictedWorse;
                 } else {
                     drop(q);
@@ -719,7 +1296,14 @@ impl PipelinePrewarmPool {
                     return EnqueueOutcome::Dropped;
                 }
             }
-            q.jobs.insert((rank, seq), target);
+            q.jobs.insert(
+                (rank, seq),
+                PrewarmJob {
+                    target,
+                    raw_bytecode_bytes,
+                    is_speculative,
+                },
+            );
             let depth = q.jobs.len() as u64;
             (outcome, evicted, depth)
         };
@@ -790,7 +1374,11 @@ impl PipelinePrewarmPool {
     /// Pop the next job without any worker (deterministic ordering tests).
     #[cfg(test)]
     pub(crate) fn pop_next_for_test(&self) -> Option<PrewarmTarget> {
-        self.shared.lock().jobs.pop_first().map(|(_, job)| job)
+        self.shared
+            .lock()
+            .jobs
+            .pop_first()
+            .map(|(_, job)| job.target)
     }
 
     /// Block until the queue is empty and no job is running, or `timeout` elapses.
@@ -1462,7 +2050,14 @@ SwapTotal:       4194304 kB
                 .into_iter()
                 .enumerate()
             {
-                q.jobs.insert((rank, seq as u64), compute_job(&fx, marker));
+                q.jobs.insert(
+                    (rank, seq as u64),
+                    PrewarmJob {
+                        target: compute_job(&fx, marker),
+                        raw_bytecode_bytes: 0,
+                        is_speculative: false,
+                    },
+                );
             }
         }
         let mut order = Vec::new();
@@ -1832,5 +2427,239 @@ SwapTotal:       4194304 kB
         // Configured gauge matches the pool we created (unless another parallel test overwrote it
         // after `new`, so just verify it is non-zero).
         assert!(delta.prewarm_worker_count > 0);
+    }
+
+    #[test]
+    fn first_bind_blocked_guest_distinguishes_ready_prewarm_demand_and_inflight_waiter() {
+        use crate::pipeline_lead_time::{
+            LeadTimeMaterializeKind, LeadTimeStage, PsoLeadTimeConfig, PsoLeadTimeTracker,
+            TemplateTelemetry,
+        };
+
+        let fx = Fixture::new();
+        let tracker = Arc::new(PsoLeadTimeTracker::new(PsoLeadTimeConfig::default()));
+        let gate = Arc::new(HeavyCompileGate::new(HeavyCompileGateConfig::default()));
+        tracker.attach_heavy_gate(&gate);
+        let pool = PipelinePrewarmPool::new_with_probe_and_gate(
+            Arc::clone(&fx.host_arc),
+            Arc::clone(&fx.reaper),
+            PrewarmConfig {
+                threads: 2,
+                queue_capacity: 16,
+            },
+            Arc::clone(&gate),
+            fixed_probe(Some(normal_snapshot())),
+            Duration::ZERO,
+            Duration::from_millis(10),
+        );
+
+        let make_compute = |marker: u32, raw_bytes: u32| {
+            let meta =
+                tracker.register_created(LeadTimeStage::Compute, [marker as u8; 32], raw_bytes);
+            Arc::new(fx.compute(marker, None).with_telemetry(TemplateTelemetry {
+                tracker: Arc::clone(&tracker),
+                meta,
+                heavy_gate: Arc::clone(&gate),
+            }))
+        };
+
+        // 1. Prewarm completes before first bind -> blocked_guest == false.
+        let t_ready = make_compute(1, 512);
+        assert_eq!(
+            pool.enqueue(0, PrewarmTarget::Compute(Arc::clone(&t_ready))),
+            EnqueueOutcome::Queued
+        );
+        assert!(pool.wait_idle(TIMEOUT));
+        t_ready
+            .get_or_create_owned(&fx.host_arc, &fx.reaper)
+            .expect("ready hit");
+
+        // 2. Pure demand compile -> blocked_guest == true.
+        let t_demand = make_compute(2, 512);
+        t_demand
+            .get_or_create_owned(&fx.host_arc, &fx.reaper)
+            .expect("demand compile");
+
+        // 3. Coalesced demand waiter joining an in-flight prewarm -> blocked_guest == true.
+        let compile_gate = Gate::new();
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let entered_tx = Mutex::new(entered_tx);
+        let hook_gate = Arc::clone(&compile_gate);
+        *fx.host.compute_create_hook.lock().unwrap() = Some(Arc::new(move |marker| {
+            if marker == 3 {
+                let _ = entered_tx.lock().unwrap().send(());
+                hook_gate.wait();
+            }
+        }));
+        let t_wait = make_compute(3, 512);
+        assert_eq!(
+            pool.enqueue(0, PrewarmTarget::Compute(Arc::clone(&t_wait))),
+            EnqueueOutcome::Queued
+        );
+        entered_rx
+            .recv_timeout(TIMEOUT)
+            .expect("prewarm entered marker 3");
+        let waiter = {
+            let t = Arc::clone(&t_wait);
+            let h = Arc::clone(&fx.host_arc);
+            let r = Arc::clone(&fx.reaper);
+            std::thread::spawn(move || t.get_or_create_owned(&h, &r).expect("waiter ok"))
+        };
+        // Give the waiter thread a moment to join the in-flight slot before releasing the compile.
+        std::thread::sleep(Duration::from_millis(25));
+        compile_gate.release();
+        waiter.join().unwrap();
+        assert!(pool.wait_idle(TIMEOUT));
+
+        let snap = tracker.snapshot();
+        assert_eq!(snap.first_bound_by_stage.compute, 3);
+        assert_eq!(
+            snap.prewarm_ready_hits, 1,
+            "only the already-ready prewarm hit"
+        );
+        assert_eq!(
+            snap.blocked_guest_count, 2,
+            "both pure demand and in-flight prewarm waiter must report blocked_guest=true"
+        );
+        let by_seq: std::collections::HashMap<u64, _> = snap
+            .top_slow_first_binds
+            .iter()
+            .map(|r| (r.create_seq, r))
+            .collect();
+        assert!(!by_seq[&1].blocked_guest);
+        assert_eq!(
+            by_seq[&1].materialize_kind,
+            LeadTimeMaterializeKind::Prewarm
+        );
+        assert!(by_seq[&2].blocked_guest);
+        assert_eq!(by_seq[&2].materialize_kind, LeadTimeMaterializeKind::Demand);
+        assert!(by_seq[&3].blocked_guest);
+        assert_eq!(
+            by_seq[&3].materialize_kind,
+            LeadTimeMaterializeKind::Prewarm
+        );
+    }
+
+    #[test]
+    fn heavy_gate_respects_demand_priority_light_bypass_and_heavy_cap() {
+        let fx = Fixture::new();
+        let cfg = HeavyCompileGateConfig {
+            heavy_bytecode_threshold_bytes: 32_768,
+            heavy_max_inflight: 1,
+            heavy_reserve_bytes: 512 * MIB,
+            light_speculative_reserve_bytes: 64 * MIB,
+            min_avail_phys_bytes: 4 * GIB,
+            min_avail_commit_bytes: 4 * GIB,
+        };
+        let gate = Arc::new(HeavyCompileGate::new(cfg));
+        let (done_tx, done_rx) = mpsc::channel::<u32>();
+        let done_tx = Mutex::new(done_tx);
+        *fx.host.compute_create_hook.lock().unwrap() = Some(Arc::new(move |marker| {
+            let _ = done_tx.lock().unwrap().send(marker);
+        }));
+        let pool = PipelinePrewarmPool::new_with_probe_and_gate(
+            Arc::clone(&fx.host_arc),
+            Arc::clone(&fx.reaper),
+            PrewarmConfig {
+                threads: 2,
+                queue_capacity: 16,
+            },
+            Arc::clone(&gate),
+            fixed_probe(Some(snapshot(16 * GIB, Some(16 * GIB)))),
+            Duration::ZERO,
+            Duration::from_millis(20),
+        );
+
+        // Hold a synchronous heavy demand compile: speculative heavy MUST yield, while a light
+        // journal-ranked job runs immediately.
+        let demand_guard = gate.acquire_demand_guard(40_000, true);
+        assert_eq!(
+            pool.enqueue_with_meta(RANK_BACKGROUND, compute_job(&fx, 10), 40_000, true),
+            EnqueueOutcome::Queued
+        );
+        assert_eq!(
+            pool.enqueue_with_meta(0, compute_job(&fx, 11), 40_000, false),
+            EnqueueOutcome::Queued
+        );
+        assert_eq!(
+            pool.enqueue_with_meta(1, compute_job(&fx, 12), 1024, false),
+            EnqueueOutcome::Queued
+        );
+        assert_eq!(
+            done_rx
+                .recv_timeout(TIMEOUT)
+                .expect("light job bypassed heavy cap"),
+            12
+        );
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "heavy prewarm jobs must wait while demand heavy holds the slot"
+        );
+        let mid_snap = gate.snapshot();
+        assert_eq!(mid_snap.demand_heavy_compiles, 1);
+        assert!(mid_snap.speculative_demand_yields > 0);
+
+        // Dropping demand guard wakes workers promptly to run the deferred heavy jobs.
+        drop(demand_guard);
+        let mut finished = vec![
+            done_rx.recv_timeout(TIMEOUT).expect("first heavy resumed"),
+            done_rx.recv_timeout(TIMEOUT).expect("second heavy resumed"),
+        ];
+        finished.sort_unstable();
+        assert_eq!(finished, vec![10, 11]);
+        assert!(pool.wait_idle(TIMEOUT));
+    }
+
+    #[test]
+    fn heavy_gate_atomic_memory_reservation_prevents_two_worker_stampede() {
+        let cfg = HeavyCompileGateConfig {
+            heavy_bytecode_threshold_bytes: 32_768,
+            heavy_max_inflight: 4,
+            heavy_reserve_bytes: 2 * GIB,
+            light_speculative_reserve_bytes: 128 * MIB,
+            min_avail_phys_bytes: 6 * GIB,
+            min_avail_commit_bytes: 8 * GIB,
+        };
+        let gate = Arc::new(HeavyCompileGate::new(cfg));
+        // Only enough headroom for ONE 2 GiB reservation above the 6 GiB floor (9 - 2 = 7 >= 6,
+        // but 9 - 4 = 5 < 6).
+        let snap = Some(snapshot(9 * GIB, Some(16 * GIB)));
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let outcomes: Vec<_> = (0..2)
+            .map(|_| {
+                let g = Arc::clone(&gate);
+                let b = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    b.wait();
+                    g.try_acquire_prewarm_slot(true, true, snap)
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect();
+
+        let acquired = outcomes.iter().filter(|r| r.is_ok()).count();
+        let deferred = outcomes
+            .iter()
+            .filter(|r| matches!(r, Err(DeferReason::MemoryHeadroom)))
+            .count();
+        assert_eq!(
+            acquired, 1,
+            "only one worker may reserve 2 GiB out of 3 GiB headroom"
+        );
+        assert_eq!(deferred, 1, "second worker must defer atomically");
+
+        let g_snap = gate.snapshot();
+        assert_eq!(g_snap.reserved_peak_bytes, 2 * GIB);
+        assert_eq!(g_snap.speculative_memory_deferrals, 1);
+
+        // Dropping the held guard releases the reservation cleanly so the next job succeeds.
+        drop(outcomes);
+        let retry = gate
+            .try_acquire_prewarm_slot(true, true, snap)
+            .expect("reservation released on drop");
+        drop(retry);
+        assert_eq!(gate.snapshot().reserved_peak_bytes, 2 * GIB);
     }
 }

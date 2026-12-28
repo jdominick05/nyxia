@@ -1387,6 +1387,8 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
                     }
                 }),
                 shadow_ownership: None,
+                pso_lead_time: nyxia_d3d12::snapshot_global_pso_lead_time()
+                    .map(|s| crate::boot_summary::PsoLeadTimeSummary::from_snapshot(&s)),
             };
             if let Some(path) = opts.summary_json {
                 write_summary_json(path, &summary)?;
