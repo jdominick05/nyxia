@@ -427,7 +427,8 @@ fn snapshot_pre_stop_launch_metrics(
 /// dumps, and write `--probe-summary-json` when configured.
 ///
 /// Safe to invoke from window close, `Shift+Tab -> Return to library`, `--timeout-ms` expiry,
-/// or `NyxiaApp::drop`; subsequent calls on an already-finalized session are no-ops.
+/// an exit-after-capture request, or `NyxiaApp::drop`; subsequent calls on an already-finalized
+/// session are no-ops.
 pub(crate) fn finalize_cli_launch_on_close(win: &mut TitleWindowSession, timed_out: bool) {
     let Some(cli_state) = win.launch_cli.as_mut() else {
         win.session.stop();

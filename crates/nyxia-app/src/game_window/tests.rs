@@ -16,6 +16,7 @@ use crate::config::MouseReleaseShortcut;
 use crate::input_mapping::{BindableKey, InputMapping};
 use crate::runtime::{LaunchSessionTelemetry, RuntimeState};
 
+use super::frame::capture_exit_requested;
 use super::launch::{PreStopRebarTelemetry, PreStopRtDiagnostics, build_launch_probe_summary};
 use super::pill::{
     COMPILATION_PILL_FADE_DURATION, COMPILATION_PILL_IDLE_GRACE, CompilationPillState,
@@ -1662,4 +1663,16 @@ fn resolve_slot0_gamepad_input_handles_unfocused_diag_pulse_and_overlay_guard() 
     let released =
         resolve_slot0_gamepad_input(true, false, false, false, hw, kb).expect("live slot 0");
     assert_eq!(released.buttons, BTN_B);
+}
+
+#[test]
+fn capture_exit_closes_only_cli_launches_that_requested_exit() {
+    let sink = nyxia_d3d12::FrameSink::new();
+    assert!(!capture_exit_requested(true, &sink));
+    sink.request_stop();
+    assert!(!capture_exit_requested(true, &sink), "plain stop");
+
+    sink.request_exit();
+    assert!(capture_exit_requested(true, &sink));
+    assert!(!capture_exit_requested(false, &sink), "GUI launch");
 }
