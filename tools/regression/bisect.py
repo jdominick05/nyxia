@@ -8,6 +8,7 @@ resumable state persistence, and sanitized JSON/Markdown reporting.
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -71,6 +72,7 @@ CACHE_SUFFIXES: tuple[str, ...] = (
 DEFAULT_EXE_NAME = "nyxia-app.exe"
 
 _HEX_REV_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+_CMD_PLACEHOLDER_RE = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
 _CARGO_LOCK_PKG_SPLIT_RE = re.compile(r"(?m)^\[\[package\]\]\s*$")
 _CARGO_LOCK_NAME_RE = re.compile(r'(?m)^name\s*=\s*"([^"]+)"')
 _CARGO_LOCK_SOURCE_RE = re.compile(r'(?m)^source\s*=\s*"git\+([^"]+)"')
@@ -316,6 +318,11 @@ def enumerate_commits(
     Validates that ``good`` is a strict ancestor of ``bad`` (rejecting inverted
     or unrelated ranges with ``BisectError``). Uses ``--first-parent`` by
     default, with root-commit fallback when ``good`` has no parent.
+
+    Note: when ``first_parent=False``, candidates are ordered with
+    ``--ancestry-path --topo-order``. Binary search assumes monotonicity along
+    that linear order, which may not hold across parallel branches in general
+    merge DAGs.
     """
     repo_path = Path(repo)
     if not repo_path.is_dir():
@@ -655,8 +662,9 @@ class WorktreeBuilder:
     """Builds candidate commits in isolated detached git worktrees.
 
     Preserves exact lowercase executable basenames (e.g. ``nyxia-app.exe``)
-    inside ``<immutable_dir>/<host7>-<dep7>/<exe_name>`` subdirectories and
-    guarantees worktree removal and ``git worktree prune`` in ``finally``.
+    inside ``<immutable_dir>/<host_sha>-<dep_sha>/<exe_name>`` subdirectories
+    (keyed by full lowercase SHAs to prevent prefix collisions) and guarantees
+    worktree removal and ``git worktree prune`` in ``finally``.
     """
 
     def __init__(
@@ -693,9 +701,9 @@ class WorktreeBuilder:
     def immutable_binary_path(self, host_sha: str, dep_sha: str | None = None) -> Path | None:
         if self.immutable_dir is None:
             return None
-        host7 = host_sha[:7].lower()
-        dep7 = dep_sha[:7].lower() if dep_sha else "nodep"
-        return self.immutable_dir / f"{host7}-{dep7}" / self.exe_name
+        host_key = host_sha.strip().lower()
+        dep_key = dep_sha.strip().lower() if dep_sha else "nodep"
+        return self.immutable_dir / f"{host_key}-{dep_key}" / self.exe_name
 
     def check_immutable_cache(self, host_sha: str, dep_sha: str | None = None) -> Path | None:
         if self.no_immutable_cache:
@@ -799,10 +807,22 @@ class WorktreeBuilder:
         dep_crates: Mapping[str, str] | Sequence[str] | None = None,
     ) -> BuildResult:
         """Return cached binary path or build inside isolated detached worktree(s)."""
-        effective_host = host_rev or host_sha
-        effective_dep = dep_sha
+        effective_host = (host_rev or host_sha or "").strip()
+        if bisect_dep and not effective_host:
+            raise BisectError("bisect_dep=True requires host_rev or host_sha")
+        if effective_host and len(effective_host) != 40 and self.repo.is_dir():
+            effective_host = resolve_commit(self.repo, effective_host)
+        else:
+            effective_host = effective_host.lower()
+
+        effective_dep = dep_sha.strip() if dep_sha is not None else None
         if not bisect_dep and effective_dep is None:
             effective_dep = extract_dep_pin(self.repo, effective_host, self.dep_name)
+        if effective_dep is not None:
+            if bisect_dep and dep_repo is not None and len(effective_dep) != 40 and Path(dep_repo).is_dir():
+                effective_dep = resolve_commit(dep_repo, effective_dep)
+            else:
+                effective_dep = effective_dep.lower()
 
         cached = self.check_immutable_cache(effective_host, effective_dep)
         if cached is not None:
@@ -924,7 +944,14 @@ class CommandExecutor:
         cache_sandbox: CacheSandbox | None = None,
         trial_root: Path | str | None = None,
         verdict_json_name: str | None = None,
+        bisect_dep: bool = False,
+        host_rev: str | None = None,
+        dep_repo: Path | str | None = None,
+        dep_url: str | None = None,
+        dep_crates: Mapping[str, str] | Sequence[str] | None = None,
     ) -> None:
+        if bisect_dep and builder is not None and not (host_rev and host_rev.strip()):
+            raise BisectError("CommandExecutor with bisect_dep=True and builder requires host_rev")
         self.command = command
         self.timeout_secs = float(timeout_secs)
         self.cwd = Path(cwd) if cwd is not None else None
@@ -933,10 +960,25 @@ class CommandExecutor:
         self.cache_sandbox = cache_sandbox
         self.trial_root = Path(trial_root) if trial_root is not None else None
         self.verdict_json_name = verdict_json_name
+        self.bisect_dep = bool(bisect_dep)
+        self.host_rev = host_rev
+        self.dep_repo = Path(dep_repo) if dep_repo is not None else None
+        self.dep_url = dep_url
+        if isinstance(dep_crates, Mapping):
+            self.dep_crates: dict[str, str] | list[str] | None = dict(dep_crates)
+        elif dep_crates is not None:
+            self.dep_crates = list(dep_crates)
+        else:
+            self.dep_crates = None
 
     def _format_cmd(self, mapping: dict[str, str]) -> list[str]:
         parts = shlex.split(self.command) if isinstance(self.command, str) else list(self.command)
-        return [part.format_map(mapping) for part in parts]
+
+        def _replace(match: re.Match[str]) -> str:
+            key = match.group(1)
+            return mapping[key] if key in mapping else match.group(0)
+
+        return [_CMD_PLACEHOLDER_RE.sub(_replace, part) for part in parts]
 
     def _read_verdict_json(self, path: Path) -> tuple[str, str, dict[str, Any]] | None:
         if not path.is_file():
@@ -1000,10 +1042,24 @@ class CommandExecutor:
                 cache_warmth=cache_warmth,
             )
         elapsed = time.monotonic() - start
+        exit_verdict = map_command_exit_code(proc.returncode)
         if verdict_json_path is not None:
             parsed = self._read_verdict_json(verdict_json_path)
             if parsed is not None:
                 v, reason, metrics = parsed
+                if v != exit_verdict:
+                    return TrialOutcome(
+                        verdict=Verdict.INCONCLUSIVE.value,
+                        reason=(
+                            f"verdict mismatch: json={v} vs exit={exit_verdict} "
+                            f"(rc={proc.returncode})"
+                        ),
+                        exit_code=proc.returncode,
+                        duration_secs=elapsed,
+                        build_source=build_source,
+                        cache_warmth=cache_warmth,
+                        metrics=metrics,
+                    )
                 return TrialOutcome(
                     verdict=v,
                     reason=reason or f"verdict JSON ({v})",
@@ -1013,9 +1069,8 @@ class CommandExecutor:
                     cache_warmth=cache_warmth,
                     metrics=metrics,
                 )
-        verdict = map_command_exit_code(proc.returncode)
         return TrialOutcome(
-            verdict=verdict,
+            verdict=exit_verdict,
             reason=f"command exit code {proc.returncode}",
             exit_code=proc.returncode,
             duration_secs=elapsed,
@@ -1027,7 +1082,18 @@ class CommandExecutor:
         build_source = "command"
         exe_path = ""
         if self.builder is not None:
-            build_res = self.builder.build(commit.sha, commit.dep_sha)
+            if self.bisect_dep:
+                build_res = self.builder.build(
+                    self.host_rev or "",
+                    commit.sha,
+                    bisect_dep=True,
+                    host_rev=self.host_rev,
+                    dep_repo=self.dep_repo,
+                    dep_url=self.dep_url,
+                    dep_crates=self.dep_crates,
+                )
+            else:
+                build_res = self.builder.build(commit.sha, commit.dep_sha)
             if not build_res.success or build_res.binary_path is None:
                 return TrialOutcome(
                     verdict=Verdict.BUILD_ERROR.value,
@@ -1046,6 +1112,7 @@ class CommandExecutor:
         verdict_json_path = (
             trial_dir / self.verdict_json_name if self.verdict_json_name else None
         )
+        effective_dep_sha = commit.sha if self.bisect_dep else (commit.dep_sha or "")
 
         if self.cache_sandbox is not None:
             cache_warmth = self.cache_sandbox.cache_mode
@@ -1053,7 +1120,8 @@ class CommandExecutor:
                 mapping = {
                     "sha": commit.sha,
                     "short_sha": commit.short_sha,
-                    "dep_sha": commit.dep_sha or "",
+                    "dep_sha": effective_dep_sha,
+                    "host_rev": self.host_rev or "",
                     "index": str(commit.index),
                     "exe": exe_path,
                     "trial_dir": str(trial_dir),
@@ -1072,7 +1140,8 @@ class CommandExecutor:
         mapping = {
             "sha": commit.sha,
             "short_sha": commit.short_sha,
-            "dep_sha": commit.dep_sha or "",
+            "dep_sha": effective_dep_sha,
+            "host_rev": self.host_rev or "",
             "index": str(commit.index),
             "exe": exe_path,
             "trial_dir": str(trial_dir),
@@ -1435,13 +1504,24 @@ class BisectSession:
             raise BisectError("bisect state contains fewer than 2 candidates")
         states = [CandidateState.from_dict(item) for item in raw_candidates]
         stored_manifest = dict(data.get("golden_cache_manifest") or {})
+        target_repo = (
+            config.dep_repo
+            if (config.mode == "dep" and config.dep_repo is not None)
+            else config.repo
+        )
+        resolved_good = resolve_commit(target_repo, config.good)
+        resolved_bad = resolve_commit(target_repo, config.bad)
         expected_fp = config.compute_fingerprint(
-            states[0].commit.sha,
-            states[-1].commit.sha,
+            resolved_good,
+            resolved_bad,
             stored_manifest,
         )
         stored_fp = str(data.get("config_fingerprint", ""))
-        if stored_fp != expected_fp:
+        if (
+            stored_fp != expected_fp
+            or resolved_good != states[0].commit.sha
+            or resolved_bad != states[-1].commit.sha
+        ):
             raise StateConfigMismatchError(
                 "config_fingerprint mismatch on resume; refusing to continue stale state"
             )
@@ -1493,7 +1573,7 @@ class BisectSession:
             "candidates": [s.to_dict() for s in self.states],
             "updated_at_utc": utc_now_iso(),
         }
-        write_json_atomic(self.state_path, payload)
+        write_json_atomic(self.state_path, _sanitize_value(payload, self.config.privacy_mode))
 
     def _run_with_retries(self, state: CandidateState) -> TrialOutcome:
         """Run one logical evaluation with retry-on-INCONCLUSIVE and confirmation."""
@@ -1592,23 +1672,58 @@ class BisectSession:
         center = (self.lo_index + self.hi_index) // 2
         return min(candidates, key=lambda i: (abs(i - center), i))
 
+    def _dry_run_cache_hit(self, commit: CommitInfo) -> bool:
+        """Check immutable binary cache for a dry-run candidate without executing trials."""
+        builder = getattr(self.executor, "builder", None)
+        if self.config.mode == "dep":
+            raw_host = self.config.host_rev or getattr(self.executor, "host_rev", None)
+            if not raw_host:
+                return False
+            host_sha = raw_host.strip()
+            if len(host_sha) != 40 and self.config.repo.is_dir():
+                try:
+                    host_sha = resolve_commit(self.config.repo, host_sha)
+                except BisectError:
+                    host_sha = host_sha.lower()
+            else:
+                host_sha = host_sha.lower()
+            dep_sha: str | None = commit.sha
+        else:
+            host_sha = commit.sha
+            dep_sha = commit.dep_sha
+
+        if isinstance(builder, WorktreeBuilder):
+            return builder.check_immutable_cache(host_sha, dep_sha) is not None
+        if self.config.immutable_dir is not None:
+            dep_key = dep_sha.strip().lower() if dep_sha else "nodep"
+            candidate = (
+                self.config.immutable_dir
+                / f"{host_sha.strip().lower()}-{dep_key}"
+                / self.config.exe_name
+            )
+            return candidate.is_file()
+        return False
+
     def run(self) -> dict[str, Any]:
         """Execute bisection (or dry-run plan) and return a v1 ``bisect-report.json`` dict."""
         if self.config.dry_run:
             self.status = "DRY_RUN"
             for state in self.states:
-                outcome = self.executor.run_trial(state.commit)
+                cached_hit = self._dry_run_cache_hit(state.commit)
                 state.attempts.append(
                     TrialAttempt(
                         attempt=1,
                         verdict=Verdict.INCONCLUSIVE.value,
-                        build_source=outcome.build_source,
-                        cache_warmth=outcome.cache_warmth,
-                        reason=outcome.reason or "dry-run plan only",
-                        metrics=dict(outcome.metrics),
+                        build_source="immutable_cache" if cached_hit else "dry_run",
+                        cache_warmth="not_applicable",
+                        reason="dry-run plan only",
+                        metrics={
+                            "cached_binary": cached_hit,
+                            "changed_files_count": len(state.commit.changed_files),
+                        },
                     )
                 )
-                state.reason = outcome.reason or "dry-run plan only"
+                state.reason = "dry-run plan only"
             self.persist_state()
             return self.build_report()
 
@@ -1954,6 +2069,316 @@ def render_bisect_markdown(
     return sanitize_text(rendered, privacy_mode=privacy_mode)
 
 
+def add_bisect_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    """Attach bisection CLI arguments to ``parser`` (reusable by Stage 3 CLI)."""
+    parser.add_argument("--repo", default=".", help="Path to the host git repository.")
+    parser.add_argument("--good", required=True, help="Known-good commit revision.")
+    parser.add_argument("--bad", required=True, help="Known-bad commit revision.")
+    parser.add_argument(
+        "--mode",
+        choices=sorted(VALID_BISECT_MODES),
+        default="repo",
+        help="Bisection mode: 'repo' (host repo) or 'dep' (dependency repo).",
+    )
+    parser.add_argument(
+        "--bisect-dep",
+        action="store_true",
+        help="Shorthand for --mode dep.",
+    )
+    order_group = parser.add_mutually_exclusive_group()
+    order_group.add_argument(
+        "--first-parent",
+        dest="first_parent",
+        action="store_true",
+        default=True,
+        help="Enumerate commits along --first-parent (default).",
+    )
+    order_group.add_argument(
+        "--dag",
+        dest="first_parent",
+        action="store_false",
+        help="Enumerate full ancestry-path DAG in topo order.",
+    )
+    parser.add_argument("--pathspec", default=None, help="Optional git pathspec filter.")
+    parser.add_argument("--dep-repo", default=None, help="Path to dependency git repository.")
+    parser.add_argument("--dep-name", default="gantry", help="Dependency name for pin extraction.")
+    parser.add_argument("--dep-url", default=None, help="Dependency git URL for Cargo [patch].")
+    parser.add_argument(
+        "--dep-crate",
+        dest="dep_crates",
+        action="append",
+        default=[],
+        help="Dependency crate to patch (repeatable).",
+    )
+    parser.add_argument("--host-rev", default=None, help="Pinned host revision in dep mode.")
+    parser.add_argument(
+        "--assume-endpoints",
+        action="store_true",
+        help="Skip live verification of good/bad endpoint commits.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Plan candidates and check immutable cache hits without executing trials.",
+    )
+    parser.add_argument("--resume", action="store_true", help="Resume from persisted state file.")
+    parser.add_argument("--state-path", default=None, help="Override path to bisect-state.json.")
+    parser.add_argument("--output-dir", default=None, help="Directory for state and reports.")
+    parser.add_argument("--work-dir", default=None, help="Scratch directory for worktrees/trials.")
+    parser.add_argument("--target-dir", default=None, help="Shared CARGO_TARGET_DIR for builds.")
+    parser.add_argument("--immutable-dir", default=None, help="Immutable binary cache directory.")
+    parser.add_argument(
+        "--populate-immutable",
+        action="store_true",
+        help="Copy built binaries into --immutable-dir atomically.",
+    )
+    parser.add_argument(
+        "--no-immutable-cache",
+        action="store_true",
+        help="Bypass immutable binary cache lookups.",
+    )
+    parser.add_argument(
+        "--allow-fetch",
+        action="store_true",
+        help="Omit --offline when running cargo build.",
+    )
+    parser.add_argument("--exe-name", default=DEFAULT_EXE_NAME, help="Built executable basename.")
+    parser.add_argument("--package", default="nyxia-app", help="Cargo package name to build.")
+    parser.add_argument(
+        "--cache-mode",
+        choices=sorted(VALID_CACHE_MODES),
+        default="cold",
+        help="Per-trial cache isolation mode.",
+    )
+    parser.add_argument(
+        "--golden-cache-dir",
+        default=None,
+        help="Read-only golden cache directory for --cache-mode copy-golden.",
+    )
+    parser.add_argument(
+        "--retries-inconclusive",
+        type=int,
+        default=0,
+        help="Number of retries for INCONCLUSIVE verdicts only.",
+    )
+    parser.add_argument(
+        "--confirm-transitions",
+        type=int,
+        default=1,
+        help="Number of confirmation runs per candidate.",
+    )
+    parser.add_argument(
+        "--max-trials",
+        type=int,
+        default=None,
+        help="Stop with INCOMPLETE after this many trials.",
+    )
+    parser.add_argument(
+        "--privacy-mode",
+        choices=sorted(VALID_PRIVACY_MODES),
+        default=PRIVACY_MODE_SANITIZED,
+        help="Output redaction mode (default: sanitized).",
+    )
+    parser.add_argument("--predicate-id", default="", help="Identifier stored in state fingerprint.")
+    parser.add_argument(
+        "--timeout-secs",
+        type=float,
+        default=180.0,
+        help="Per-trial predicate subprocess timeout in seconds.",
+    )
+    parser.add_argument(
+        "--verdict-json-name",
+        default=None,
+        help="Expected verdict JSON filename inside each trial directory.",
+    )
+    parser.add_argument(
+        "--build",
+        action="store_true",
+        help="Build each candidate in an isolated detached worktree before running the command.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print the full report JSON to stdout.",
+    )
+    parser.add_argument(
+        "--cmd",
+        default=None,
+        help="Predicate command string (alternative to trailing -- <cmd...>).",
+    )
+    parser.add_argument(
+        "command",
+        nargs=argparse.REMAINDER,
+        help="Predicate command arguments after '--'.",
+    )
+    return parser
+
+
+def build_bisect_parser() -> argparse.ArgumentParser:
+    """Build a standalone ``ArgumentParser`` for local regression bisection."""
+    parser = argparse.ArgumentParser(
+        prog="bisect",
+        description="Run automated local regression bisection with worktree and cache isolation.",
+    )
+    return add_bisect_arguments(parser)
+
+
+def run_bisect_from_args(
+    args: argparse.Namespace,
+    *,
+    build_fn: Callable[[Path, Path | None, dict[str, str], list[str]], BuildResult] | None = None,
+) -> dict[str, Any]:
+    """Build config/builder/executor from parsed CLI args and run bisection."""
+    mode = "dep" if getattr(args, "bisect_dep", False) else args.mode
+    if mode == "dep" and not args.dep_repo:
+        raise BisectError("--dep-repo is required in dep mode")
+
+    trailing = list(args.command or [])
+    if trailing and trailing[0] == "--":
+        trailing = trailing[1:]
+    if trailing and args.cmd:
+        raise BisectError("specify either --cmd or trailing -- <command...>, not both")
+    cmd: Sequence[str] | str | None = trailing if trailing else args.cmd
+    if not args.dry_run and not cmd:
+        raise BisectError("predicate command is required unless --dry-run is set")
+
+    output_dir = Path(args.output_dir) if args.output_dir else None
+    work_dir = Path(args.work_dir) if args.work_dir else (
+        (output_dir / "work") if output_dir is not None else (Path(args.repo) / ".bisect-work")
+    )
+
+    config = BisectConfig(
+        repo=args.repo,
+        good=args.good,
+        bad=args.bad,
+        mode=mode,
+        first_parent=bool(args.first_parent),
+        pathspec=args.pathspec,
+        dep_repo=args.dep_repo,
+        dep_name=args.dep_name,
+        dep_url=args.dep_url,
+        dep_crates=list(args.dep_crates or []),
+        host_rev=args.host_rev,
+        assume_endpoints=bool(args.assume_endpoints),
+        dry_run=bool(args.dry_run),
+        retries_inconclusive=args.retries_inconclusive,
+        confirm_transitions=args.confirm_transitions,
+        max_trials=args.max_trials,
+        cache_mode=args.cache_mode,
+        golden_cache_dir=args.golden_cache_dir,
+        immutable_dir=args.immutable_dir,
+        exe_name=args.exe_name,
+        privacy_mode=args.privacy_mode,
+        predicate_id=args.predicate_id,
+        output_dir=output_dir,
+    )
+
+    use_builder = bool(args.build or args.immutable_dir or (mode == "dep" and args.dep_url))
+    builder: WorktreeBuilder | None = None
+    if use_builder:
+        builder = WorktreeBuilder(
+            config.repo,
+            work_dir,
+            target_dir=args.target_dir,
+            immutable_dir=config.immutable_dir,
+            exe_name=config.exe_name,
+            dep_name=config.dep_name,
+            package=args.package,
+            populate_immutable=bool(args.populate_immutable),
+            no_immutable_cache=bool(args.no_immutable_cache),
+            allow_fetch=bool(args.allow_fetch),
+            build_fn=build_fn,
+        )
+
+    cache_sandbox: CacheSandbox | None = None
+    if not config.dry_run and (config.cache_mode == "copy-golden" or config.golden_cache_dir is not None):
+        cache_sandbox = CacheSandbox(
+            cache_mode=config.cache_mode,
+            golden_cache_dir=config.golden_cache_dir,
+        )
+
+    executor: TrialExecutor
+    if config.dry_run:
+        executor = DryRunExecutor(
+            builder=builder,
+            host_rev=config.host_rev if mode == "dep" else None,
+        )
+    else:
+        assert cmd is not None
+        if mode == "dep" and builder is not None:
+            if not config.host_rev or not config.dep_url or not config.dep_crates:
+                raise BisectError(
+                    "dep mode with builder requires --host-rev, --dep-url, and --dep-crate"
+                )
+        executor = CommandExecutor(
+            cmd,
+            timeout_secs=args.timeout_secs,
+            builder=builder,
+            cache_sandbox=cache_sandbox,
+            trial_root=work_dir / "trials",
+            verdict_json_name=args.verdict_json_name,
+            bisect_dep=(mode == "dep"),
+            host_rev=config.host_rev if mode == "dep" else None,
+            dep_repo=config.dep_repo if mode == "dep" else None,
+            dep_url=config.dep_url if mode == "dep" else None,
+            dep_crates=config.dep_crates if mode == "dep" else None,
+        )
+
+    report = run_bisect(
+        config,
+        executor,
+        cache_sandbox=cache_sandbox,
+        state_path=args.state_path,
+        resume=bool(args.resume),
+    )
+
+    if output_dir is not None:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        write_json_atomic(output_dir / "bisect-report.json", report)
+        md = render_bisect_markdown(report, privacy_mode=config.privacy_mode)
+        (output_dir / "bisect-report.md").write_text(md, encoding="utf-8", newline="\n")
+
+    return report
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    build_fn: Callable[[Path, Path | None, dict[str, str], list[str]], BuildResult] | None = None,
+) -> int:
+    """CLI entry point for repo-mode and dep-mode regression bisection.
+
+    Exit codes: ``0`` for ``EXACT_CULPRIT`` / ``DRY_RUN``, ``3`` for
+    ``NARROWED_RANGE`` / ``INCOMPLETE``, ``2`` for ``ENDPOINT_INVALID`` or
+    configuration/runtime errors.
+    """
+    import sys
+
+    parser = build_bisect_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    try:
+        report = run_bisect_from_args(args, build_fn=build_fn)
+    except (BisectError, ValueError) as exc:
+        print(f"bisect: error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(render_bisect_markdown(report, privacy_mode=report.get("privacy_mode", PRIVACY_MODE_SANITIZED)))
+
+    status = str(report.get("status", ""))
+    if status in ("EXACT_CULPRIT", "DRY_RUN"):
+        return 0
+    if status in ("NARROWED_RANGE", "INCOMPLETE"):
+        return 3
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+
 __all__ = [
     "BISECT_VERDICTS",
     "BisectConfig",
@@ -1978,6 +2403,8 @@ __all__ = [
     "VALID_CACHE_MODES",
     "WorktreeBuilder",
     "ArchiveExecutor",
+    "add_bisect_arguments",
+    "build_bisect_parser",
     "coerce_bisect_verdict",
     "commit_changed_files",
     "commit_subject",
@@ -1985,9 +2412,11 @@ __all__ = [
     "enumerate_commits",
     "extract_dep_pin",
     "is_ancestor",
+    "main",
     "map_command_exit_code",
     "render_bisect_markdown",
     "resolve_commit",
     "run_bisect",
+    "run_bisect_from_args",
     "write_dep_patch_config",
 ]
