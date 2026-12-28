@@ -6703,7 +6703,7 @@ fn shadow_arena_1096_copy_buffer_to_texture_restores_indirect_chunk_and_returns_
 
     let spy = Arc::new(IndirectBarrierSpyHost::new());
     let host: Arc<dyn HostGpu> = Arc::clone(&spy) as Arc<dyn HostGpu>;
-    let (cl, _sa, _slab_buf, shadow_buf, shadow_bda, slab_res, draw_sig) =
+    let (cl, sa, _slab_buf, shadow_buf, shadow_bda, slab_res, draw_sig) =
         setup_shadow_indirect_fixture(&spy, &[], 0x7_8000_0000, 64 * 1024);
 
     let tex_id = host
@@ -6841,7 +6841,21 @@ fn shadow_arena_1096_copy_buffer_to_texture_restores_indirect_chunk_and_returns_
         ua_to_ind, 2,
         "expected UA->IndirectArgument for both indirect draws separated by CopyBufferToTexture: {events:#?}"
     );
-    let gap_copies = events
+    // Under `#1095`/`#1098`, recording-time `promote_range_to_shadow` defers gap copies into
+    // `pending_pre_submit_copies` instead of emitting them into the unsubmitted command list.
+    assert!(
+        sa.has_pending_pre_submit_copies(),
+        "expected Mixed buf->tex copy to enqueue pending pre-submit gap copies"
+    );
+    let flushed = sa
+        .flush_pending_pre_submit_copies(&*host, |cmd, _| {
+            host.destroy_command_list(cmd);
+            Ok(())
+        })
+        .expect("flush pending pre-submit copies");
+    assert!(flushed >= 1, "expected flushed pre-submit gap copies");
+    let flush_events = spy.take_events();
+    let gap_copies = flush_events
         .iter()
         .filter(|e| {
             matches!(
@@ -6852,7 +6866,7 @@ fn shadow_arena_1096_copy_buffer_to_texture_restores_indirect_chunk_and_returns_
         .count();
     assert!(
         gap_copies >= 1,
-        "expected Mixed buf->tex copy to promote gaps into shadow_buf"
+        "expected Mixed buf->tex copy to promote gaps into shadow_buf on pre-submit flush: {flush_events:#?}"
     );
     unsafe { com_release(draw_sig) };
 }
@@ -7293,12 +7307,26 @@ fn shadow_arena_1096_replay_indirect_barrier_symmetry_and_no_duplicates() {
     assert_eq!(disp_ex_args[0].count_address, Some(shadow_bda + 512));
     assert_eq!(disp_ex_args[1].address, shadow_bda);
     assert_eq!(disp_ex_args[1].count_address, Some(shadow_bda + 4094));
+    // Under `#1095`/`#1098`, replay `promote_range_to_shadow` defers gap copies into
+    // `pending_pre_submit_copies` flushed before submission.
     assert!(
-        cmp_events.iter().any(|e| matches!(
+        sa.has_pending_pre_submit_copies(),
+        "expected Mixed count promotion to enqueue pending pre-submit gap copy"
+    );
+    let flushed = sa
+        .flush_pending_pre_submit_copies(&*host, |cmd, _| {
+            host.destroy_command_list(cmd);
+            Ok(())
+        })
+        .expect("flush pending pre-submit copies");
+    assert!(flushed >= 1, "expected flushed pre-submit gap copy");
+    let flush_events = spy.take_events();
+    assert!(
+        flush_events.iter().any(|e| matches!(
             e,
             IndirectShadowEvent::CopyBuffer { dst, .. } if *dst == shadow_buf
         )),
-        "expected Mixed count promotion gap copy into shadow_buf: {cmp_events:#?}"
+        "expected Mixed count promotion gap copy into shadow_buf on pre-submit flush: {flush_events:#?}"
     );
     host.destroy_command_list(cmp_cmd);
 }
