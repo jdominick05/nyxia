@@ -955,11 +955,35 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
         let needs_worker = !pending_bop_writes.is_empty()
             || !pending_uma_copies.is_empty()
             || !pending_query_resolves.is_empty();
+        // Instrumented shaders of this batch, for the counter deltas
+        // (`NYXIA_RT_BVH_TELEMETRY=1`); nothing is read when telemetry is off.
+        let mut telemetry_shaders = Vec::new();
+        let mut telemetry_buffer = None;
+        for cl in &validated_lists {
+            if !cl.state.rt_control.bvh_telemetry_enabled() {
+                continue;
+            }
+            let shaders = cl.state.telemetry_shaders();
+            if shaders.is_empty() {
+                continue;
+            }
+            telemetry_buffer = telemetry_buffer.or_else(|| cl.state.bvh_telemetry().cloned());
+            for shader in shaders {
+                crate::rt_control::add_telemetry_shader(&mut telemetry_shaders, shader);
+            }
+        }
+        // Taken here so that only a batch that will be sampled changes how it is submitted.
+        let traversal = telemetry_shaders.iter().any(|s| s.bvh);
+        // Dropping the slot on any early return below counts the batch as unsampled.
+        let sample_slot = telemetry_buffer
+            .as_ref()
+            .and_then(|buffer| buffer.take_sample_slot(traversal));
         let needs_timeline = any_scratch
             || any_va_uploads
             || any_rt_timestamps
             || any_diag_psb_uma_admitted
             || !bvh_traversal_validate_targets.is_empty()
+            || sample_slot.is_some()
             || !referenced_shadow_heaps.is_empty()
             || needs_worker
             || !pending_rbs.is_empty()
@@ -1279,6 +1303,18 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                                 return;
                             }
                         }
+                    }
+                    // A wait that times out loses this sample and changes nothing else.
+                    if let Some(slot) = sample_slot {
+                        let line = match obj.state.host.wait_fence(
+                            reaper.fence(),
+                            ticket,
+                            Some(crate::rt_control::DIAG_READBACK_TIMEOUT_NS),
+                        ) {
+                            Ok(()) => slot.sample(&telemetry_shaders),
+                            Err(_) => slot.abandon(),
+                        };
+                        eprintln!("{line}");
                     }
                     crate::trace::record_completed_gpu_submission();
                     trace_queue_submit_ok(

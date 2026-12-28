@@ -2778,6 +2778,7 @@ impl Recording {
             roots: &mut Vec<u64>,
             va: u64,
             origin: crate::rt_control::TraversalRootOrigin,
+            digest: Option<[u8; 32]>,
         ) {
             const MAX_CANONICAL_VA: u64 = 0x0001_0000_0000_0000;
             if va != 0
@@ -2787,8 +2788,13 @@ impl Recording {
             {
                 roots.push(va);
                 crate::rt_control::record_traversal_root_origin(va, origin);
+                if let Some(digest) = digest {
+                    crate::rt_control::record_traversal_root_pso(va, digest);
+                }
             }
         }
+
+        let digest = self.compute_pso_shader_digest;
 
         // 1. Bound compute root SRVs (`RootParamMeta::Srv`).
         let params = self
@@ -2805,6 +2811,7 @@ impl Recording {
                     &mut self.recorded_traversal_roots,
                     guest_va,
                     crate::rt_control::TraversalRootOrigin::RootSrv,
+                    digest,
                 );
             }
         }
@@ -2851,6 +2858,7 @@ impl Recording {
                                 &mut self.recorded_traversal_roots,
                                 bv.address,
                                 crate::rt_control::TraversalRootOrigin::TableRtas,
+                                digest,
                             );
                         }
                     }
@@ -2883,6 +2891,7 @@ impl Recording {
                             &mut self.recorded_traversal_roots,
                             va,
                             crate::rt_control::TraversalRootOrigin::TableRtas,
+                            digest,
                         );
                     }
                 }
@@ -2912,6 +2921,7 @@ impl Recording {
                         &mut self.recorded_traversal_roots,
                         va,
                         crate::rt_control::TraversalRootOrigin::BindlessRtas,
+                        digest,
                     );
                 }
             }
@@ -2938,6 +2948,16 @@ impl Recording {
         } else {
             0
         };
+        if bda != 0 {
+            crate::rt_control::add_telemetry_shader(
+                &mut self.telemetry_shaders,
+                crate::rt_control::TelemetryShader {
+                    digest: self.compute_pso_shader_digest,
+                    bvh: self.compute_pso_uses_bvh_software_traversal,
+                    calls: 1,
+                },
+            );
+        }
         let dwords = [bda as u32, (bda >> 32) as u32];
         match host.set_root_constants(cmd, RootConstants::new(telem_param, &dwords)) {
             Ok(()) => {

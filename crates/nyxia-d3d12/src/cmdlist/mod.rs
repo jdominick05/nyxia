@@ -1590,6 +1590,15 @@ impl CommandListState {
             .clone()
     }
 
+    /// Instrumented shaders dispatched by this list (`NYXIA_RT_BVH_TELEMETRY=1`).
+    pub(crate) fn telemetry_shaders(&self) -> Vec<crate::rt_control::TelemetryShader> {
+        self.recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .telemetry_shaders
+            .clone()
+    }
+
     /// Snapshot candidate TLAS root guest VAs harvested from active BVH software traversal
     /// dispatches on this command list since creation or last `Reset`/`ClearState` (`#1067`).
     pub(crate) fn snapshot_recorded_traversal_roots(&self) -> Vec<u64> {
@@ -2414,6 +2423,7 @@ fn new_command_list_with_vtbl_and_allocator(
         diag_psb_uma_admitted_in_list: false,
         recorded_mutating_shadow_subranges: Vec::new(),
         recorded_traversal_roots: Vec::new(),
+        telemetry_shaders: Vec::new(),
         last_shadow_generation: 0,
         last_graphics_shadow_generation: 0,
         last_ia_shadow_generation: 0,
@@ -2744,6 +2754,7 @@ unsafe fn cmd_reset_inner(
             rec.diag_psb_uma_admitted_in_list = false;
             rec.recorded_mutating_shadow_subranges.clear();
             rec.recorded_traversal_roots.clear();
+            rec.telemetry_shaders.clear();
             rec.last_shadow_generation = 0;
             rec.last_graphics_shadow_generation = 0;
             rec.last_ia_shadow_generation = 0;

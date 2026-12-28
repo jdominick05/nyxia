@@ -28,6 +28,10 @@ pub const RT_BVH_TELEMETRY_ENV: &str = "NYXIA_RT_BVH_TELEMETRY";
 /// (`1`/`true`/`yes`/`on`; default `false`, `#1016`).
 pub const RT_DIAG_VALIDATE_ENV: &str = "NYXIA_RT_DIAG_VALIDATE";
 
+/// Longest wait for any GPU readback submitted by the RT diagnostics. On expiry the sample is
+/// lost and the handles of the unfinished copy are kept.
+pub(crate) const DIAG_READBACK_TIMEOUT_NS: u64 = 5_000_000_000;
+
 /// Environment variable selecting the opt-in safe PSB-UMA diagnostic execution mode (`#1009`, `#1015`).
 ///
 /// Recognized values: `"verified_extent"`, `"shadow_arena"`. `"off"`, empty/unset, or any

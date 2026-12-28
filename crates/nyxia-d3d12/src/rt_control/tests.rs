@@ -1434,6 +1434,10 @@ struct MockBvhTelemetryHost {
     fail_barrier: AtomicBool,
     fail_init_wait_fence: AtomicBool,
     fail_readback_wait_fence: AtomicBool,
+    /// Failed waits report `DeviceLost` instead of `Timeout`.
+    wait_fails_device_lost: AtomicBool,
+    fail_create_fence: AtomicBool,
+    fail_guest_submit: AtomicBool,
     readback_cmds: Mutex<std::collections::HashSet<CommandListId>>,
     readback_fences: Mutex<std::collections::HashSet<FenceId>>,
     inject_bytes: Mutex<Option<[u8; BVH_TELEMETRY_BUFFER_BYTES as usize]>>,
@@ -1466,6 +1470,9 @@ impl MockBvhTelemetryHost {
             fail_barrier: AtomicBool::new(false),
             fail_init_wait_fence: AtomicBool::new(false),
             fail_readback_wait_fence: AtomicBool::new(false),
+            wait_fails_device_lost: AtomicBool::new(false),
+            fail_create_fence: AtomicBool::new(false),
+            fail_guest_submit: AtomicBool::new(false),
             readback_cmds: Mutex::new(std::collections::HashSet::new()),
             readback_fences: Mutex::new(std::collections::HashSet::new()),
             inject_bytes: Mutex::new(None),
@@ -1788,6 +1795,9 @@ impl HostGpu for MockBvhTelemetryHost {
         self.inner.resolve_queries(list, range, destination)
     }
     fn create_fence(&self, initial: u64) -> GpuResult<FenceId> {
+        if self.fail_create_fence.load(Ordering::Relaxed) {
+            return Err(GpuError::OutOfMemory);
+        }
         self.inner.create_fence(initial)
     }
     fn destroy_fence(&self, id: FenceId) {
@@ -1800,11 +1810,16 @@ impl HostGpu for MockBvhTelemetryHost {
     }
     fn wait_fence(&self, id: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
         let is_readback = self.readback_fences.lock().unwrap().contains(&id);
+        let error = if self.wait_fails_device_lost.load(Ordering::Relaxed) {
+            GpuError::DeviceLost
+        } else {
+            GpuError::Timeout
+        };
         if is_readback && self.fail_readback_wait_fence.load(Ordering::Relaxed) {
-            return Err(GpuError::Timeout);
+            return Err(error);
         }
         if !is_readback && self.fail_init_wait_fence.load(Ordering::Relaxed) {
-            return Err(GpuError::Timeout);
+            return Err(error);
         }
         self.inner.wait_fence(id, value, timeout_ns)
     }
@@ -1814,6 +1829,9 @@ impl HostGpu for MockBvhTelemetryHost {
             let rb_cmds = self.readback_cmds.lock().unwrap();
             submit.command_lists.iter().any(|c| rb_cmds.contains(c))
         };
+        if !has_readback && self.fail_guest_submit.load(Ordering::Relaxed) {
+            return Err(GpuError::OutOfMemory);
+        }
         if has_readback && let Some(sig) = submit.signal {
             self.readback_fences.lock().unwrap().insert(sig.fence);
         }
@@ -2408,6 +2426,9 @@ fn bvh_telemetry_fail_closed_on_wait_fence_and_surviving_cmdlist_lifetime() {
     let host_init_fail = MockBvhTelemetryHost::new_with_global_barriers(true);
     host_init_fail
         .fail_init_wait_fence
+        .store(true, Ordering::Relaxed);
+    host_init_fail
+        .wait_fails_device_lost
         .store(true, Ordering::Relaxed);
     let init_fail_buf =
         BvhTelemetryBuffer::new_isolated(Arc::clone(&host_init_fail) as Arc<dyn HostGpu>);
@@ -3845,4 +3866,357 @@ fn bvh_traversal_validate_mock_host_harvests_roots_and_zero_overhead_when_off() 
     assert_eq!(snap.unique_blas_reached, 1);
     assert_eq!(snap.blas_reachable_tri_nodes, 1);
     assert_eq!(snapshot_global_bvh_traversal_validation(), snap);
+}
+
+struct TelemetrySubmitSetup {
+    host: Arc<MockBvhTelemetryHost>,
+    host_dyn: Arc<dyn HostGpu>,
+    dev: crate::com::ComPtr<crate::device::ID3D12Device>,
+    root_signature: crate::com::ComPtr<crate::root_sig::ID3D12RootSignature>,
+    pso: crate::com::ComPtr<crate::pipeline::ID3D12PipelineState>,
+}
+
+/// A device with telemetry on, and a compute PSO whose metadata names a telemetry root parameter.
+fn telemetry_submit_setup() -> TelemetrySubmitSetup {
+    let host = MockBvhTelemetryHost::new_with_global_barriers(true);
+    let host_dyn: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+    let dev = crate::device::create_device(Arc::clone(&host_dyn));
+    dev.state.set_rt_control(RtControlConfig {
+        bvh_telemetry_enabled: true,
+        ..Default::default()
+    });
+    assert!(dev.state.bvh_telemetry.has_allocated_host_resources());
+
+    // The telemetry root parameter the PSO metadata names, as two root constants.
+    let rs_id = host_dyn
+        .create_root_signature(&RootSignatureDesc::new(&[
+            gantry_host_api::pipeline::RootParameter::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 2,
+            },
+        ]))
+        .expect("rs");
+    let root_signature = crate::root_sig::new_root_signature(
+        Arc::clone(&host_dyn),
+        rs_id,
+        vec![crate::root_sig::RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 2,
+        }],
+        Vec::new(),
+    );
+    let pso_id = host_dyn
+        .create_compute_pipeline(&ComputePipelineDesc::new(
+            rs_id,
+            ShaderDesc::new(
+                ShaderStage::Compute,
+                ShaderCode::Spirv(&[0x0723_0203]),
+                "main",
+            ),
+        ))
+        .expect("pso");
+    let pso = new_compute_pipeline_with_meta(
+        Arc::clone(&host_dyn),
+        pso_id,
+        ComputeSpirvMeta {
+            bvh_telemetry_root_param: Some(0),
+            ..ComputeSpirvMeta::default()
+        },
+    );
+
+    TelemetrySubmitSetup {
+        host,
+        host_dyn,
+        dev,
+        root_signature,
+        pso,
+    }
+}
+
+#[test]
+fn submit_samples_counters_only_for_instrumented_batches_and_clear_state_keeps_them() {
+    use crate::queue::new_command_queue_for_device;
+    use crate::resource::UploadTracker;
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let TelemetrySubmitSetup {
+        host,
+        host_dyn,
+        dev,
+        root_signature,
+        pso,
+    } = telemetry_submit_setup();
+    let telemetry_on = || RtControlConfig {
+        bvh_telemetry_enabled: true,
+        ..Default::default()
+    };
+    let buffer = Arc::clone(&dev.state.bvh_telemetry);
+
+    let cmd_obj = new_command_list(
+        Arc::clone(&host_dyn),
+        Arc::new(DescriptorRegistry::new()),
+        Arc::new(BufferAddressRegistry::default()),
+        D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        pso.as_void_ptr(),
+    )
+    .expect("cmdlist");
+    cmd_obj.state.set_bvh_telemetry(Arc::clone(&buffer));
+    let vtbl = unsafe { &*(*cmd_obj.as_ptr()).vtbl };
+    unsafe {
+        (vtbl.set_compute_root_signature)(cmd_obj.as_void_ptr(), root_signature.as_void_ptr());
+    }
+
+    // Telemetry off on the list: nothing is remembered.
+    unsafe { (vtbl.dispatch)(cmd_obj.as_void_ptr(), 1, 1, 1) };
+    assert!(cmd_obj.state.telemetry_shaders().is_empty());
+
+    cmd_obj.state.rt_control.set_config(telemetry_on());
+    unsafe {
+        (vtbl.dispatch)(cmd_obj.as_void_ptr(), 1, 1, 1);
+        (vtbl.dispatch)(cmd_obj.as_void_ptr(), 1, 1, 1);
+        (vtbl.clear_state)(cmd_obj.as_void_ptr(), std::ptr::null_mut());
+    }
+    let shaders = cmd_obj.state.telemetry_shaders();
+    assert_eq!(shaders.len(), 1, "ClearState keeps recorded dispatches");
+    assert_eq!(shaders[0].calls, 2);
+
+    let queue = new_command_queue_for_device(
+        Arc::clone(&host_dyn),
+        Arc::new(UploadTracker::with_dirty_page_tracker(None)),
+        Arc::new(DescriptorRegistry::new()),
+        crate::types::D3D12_COMMAND_QUEUE_DESC::default(),
+        crate::device::DeviceOrigin::Xbox,
+        None,
+        None,
+        None,
+    );
+    let waits_and_submits = host.submits.load(Ordering::Relaxed);
+    unsafe {
+        assert_eq!(
+            (vtbl.close)(cmd_obj.as_void_ptr()),
+            S_OK,
+            "{:?}",
+            cmd_obj.state.last_recorded_error_op()
+        );
+        let lists = [cmd_obj.as_void_ptr()];
+        ((*queue.vtbl).execute_command_lists)(queue.as_void_ptr(), 1, lists.as_ptr());
+    }
+    // The guest batch plus one counter readback.
+    assert_eq!(host.submits.load(Ordering::Relaxed), waits_and_submits + 2);
+    assert!(
+        (0..16).all(|_| buffer.take_sample_slot(true).is_some()),
+        "a builder-only batch leaves the traversal allowance whole"
+    );
+    let next = buffer.take_sample_slot(false).expect("session window");
+    assert_eq!(next.batch, 18);
+    drop(next);
+
+    unsafe {
+        (vtbl.reset)(
+            cmd_obj.as_void_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert!(cmd_obj.state.telemetry_shaders().is_empty());
+}
+
+#[test]
+fn a_submit_that_returns_early_gives_its_sample_slot_back() {
+    use crate::queue::new_command_queue_for_device;
+    use crate::resource::UploadTracker;
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let TelemetrySubmitSetup {
+        host,
+        host_dyn,
+        dev,
+        root_signature,
+        pso,
+    } = telemetry_submit_setup();
+    let buffer = Arc::clone(&dev.state.bvh_telemetry);
+    let queue = new_command_queue_for_device(
+        Arc::clone(&host_dyn),
+        Arc::new(UploadTracker::with_dirty_page_tracker(None)),
+        Arc::new(DescriptorRegistry::new()),
+        crate::types::D3D12_COMMAND_QUEUE_DESC::default(),
+        crate::device::DeviceOrigin::Xbox,
+        None,
+        None,
+        None,
+    );
+    let submit_one_dispatch = || {
+        let cmd_obj = new_command_list(
+            Arc::clone(&host_dyn),
+            Arc::new(DescriptorRegistry::new()),
+            Arc::new(BufferAddressRegistry::default()),
+            D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            pso.as_void_ptr(),
+        )
+        .expect("cmdlist");
+        cmd_obj.state.set_bvh_telemetry(Arc::clone(&buffer));
+        cmd_obj.state.rt_control.set_config(RtControlConfig {
+            bvh_telemetry_enabled: true,
+            ..Default::default()
+        });
+        let vtbl = unsafe { &*(*cmd_obj.as_ptr()).vtbl };
+        unsafe {
+            (vtbl.set_compute_root_signature)(cmd_obj.as_void_ptr(), root_signature.as_void_ptr());
+            (vtbl.dispatch)(cmd_obj.as_void_ptr(), 1, 1, 1);
+            assert_eq!((vtbl.close)(cmd_obj.as_void_ptr()), S_OK);
+            let lists = [cmd_obj.as_void_ptr()];
+            ((*queue.vtbl).execute_command_lists)(queue.as_void_ptr(), 1, lists.as_ptr());
+        }
+    };
+
+    // The queue has no timeline yet, so its fence cannot be created.
+    host.fail_create_fence.store(true, Ordering::Relaxed);
+    submit_one_dispatch();
+    host.fail_create_fence.store(false, Ordering::Relaxed);
+    assert_eq!(buffer.sampler_backlog(), (0, 1));
+
+    // The guest submit itself fails.
+    host.fail_guest_submit.store(true, Ordering::Relaxed);
+    submit_one_dispatch();
+    host.fail_guest_submit.store(false, Ordering::Relaxed);
+    assert_eq!(buffer.sampler_backlog(), (0, 2));
+
+    // The next batch is sampled, and the one after it is exact again.
+    submit_one_dispatch();
+    assert_eq!(buffer.sampler_backlog(), (0, 0));
+    let shader = crate::rt_control::TelemetryShader {
+        digest: None,
+        bvh: false,
+        calls: 1,
+    };
+    let line = buffer
+        .take_sample_slot(false)
+        .expect("slot")
+        .sample(&[shader]);
+    assert!(line.contains(" unsampled_batches=0 exact=true "), "{line}");
+}
+
+#[test]
+fn a_readback_timeout_is_temporary_and_its_leak_is_bounded() {
+    let host = MockBvhTelemetryHost::new_with_global_barriers(true);
+    let buf = BvhTelemetryBuffer::new_isolated(Arc::clone(&host) as Arc<dyn HostGpu>);
+    assert!(buf.ensure_bda(true).is_some());
+    let count = |counter: &AtomicUsize| counter.load(Ordering::Relaxed);
+    let destroyed = || {
+        (
+            count(&host.destroyed_buffers),
+            count(&host.destroyed_cmd_lists),
+            count(&host.destroyed_fences),
+        )
+    };
+    let after_init = destroyed();
+
+    host.fail_readback_wait_fence.store(true, Ordering::Relaxed);
+    assert_eq!(buf.readback(), None);
+    assert_eq!(destroyed(), after_init, "the copy may still be in flight");
+    assert_eq!(count(&host.created_buffers), 4, "a fresh staging buffer");
+    host.fail_readback_wait_fence
+        .store(false, Ordering::Relaxed);
+    assert!(buf.readback().is_some(), "a timeout does not latch");
+
+    // Every further timeout leaks one more set of handles, until readback stops for good.
+    host.fail_readback_wait_fence.store(true, Ordering::Relaxed);
+    for _ in 1..super::bvh_telemetry::MAX_TIMED_OUT_WAITS {
+        assert_eq!(buf.readback(), None);
+    }
+    assert_eq!(
+        count(&host.created_buffers),
+        3 + super::bvh_telemetry::MAX_TIMED_OUT_WAITS as usize - 1
+    );
+    host.fail_readback_wait_fence
+        .store(false, Ordering::Relaxed);
+    let submits = count_submits(&host);
+    assert_eq!(buf.readback(), None);
+    assert_eq!(count_submits(&host), submits, "latched: nothing submitted");
+    buf.destroy_after_quiesce();
+
+    // A lost device latches on the first failed wait.
+    let lost = MockBvhTelemetryHost::new_with_global_barriers(true);
+    let buf = BvhTelemetryBuffer::new_isolated(Arc::clone(&lost) as Arc<dyn HostGpu>);
+    assert!(buf.ensure_bda(true).is_some());
+    lost.wait_fails_device_lost.store(true, Ordering::Relaxed);
+    lost.fail_readback_wait_fence.store(true, Ordering::Relaxed);
+    assert_eq!(buf.readback(), None);
+    lost.fail_readback_wait_fence
+        .store(false, Ordering::Relaxed);
+    let submits = count_submits(&lost);
+    assert_eq!(buf.readback(), None);
+    assert_eq!(count_submits(&lost), submits);
+    assert_eq!(count(&lost.created_buffers), 3);
+}
+
+fn count_submits(host: &MockBvhTelemetryHost) -> u64 {
+    u64::try_from(host.submits.load(Ordering::Relaxed)).expect("small count")
+}
+
+#[test]
+fn a_timeout_while_zeroing_the_counters_can_be_retried_a_bounded_number_of_times() {
+    let host = MockBvhTelemetryHost::new_with_global_barriers(true);
+    let buf = BvhTelemetryBuffer::new_isolated(Arc::clone(&host) as Arc<dyn HostGpu>);
+    host.fail_init_wait_fence.store(true, Ordering::Relaxed);
+    assert_eq!(buf.ensure_bda(true), None);
+    host.fail_init_wait_fence.store(false, Ordering::Relaxed);
+    assert!(buf.ensure_bda(true).is_some(), "a timeout does not latch");
+    assert_eq!(
+        host.destroyed_buffers.load(Ordering::Relaxed),
+        1,
+        "only the second attempt's zero buffer"
+    );
+
+    let host = MockBvhTelemetryHost::new_with_global_barriers(true);
+    let buf = BvhTelemetryBuffer::new_isolated(Arc::clone(&host) as Arc<dyn HostGpu>);
+    host.fail_init_wait_fence.store(true, Ordering::Relaxed);
+    for _ in 0..super::bvh_telemetry::MAX_TIMED_OUT_WAITS + 2 {
+        assert_eq!(buf.ensure_bda(true), None);
+    }
+    assert_eq!(
+        count_submits(&host),
+        u64::from(super::bvh_telemetry::MAX_TIMED_OUT_WAITS)
+    );
+}
+
+#[test]
+fn capture_sampling_waits_for_a_baseline_it_can_read() {
+    let shader = crate::rt_control::TelemetryShader {
+        digest: None,
+        bvh: true,
+        calls: 1,
+    };
+    let host = MockBvhTelemetryHost::new_with_global_barriers(true);
+    let buf = BvhTelemetryBuffer::new_isolated(Arc::clone(&host) as Arc<dyn HostGpu>);
+    assert!(buf.ensure_bda(true).is_some());
+    host.fail_readback_wait_fence.store(true, Ordering::Relaxed);
+    let line = buf.begin_capture_sampling().expect("one line");
+    assert!(
+        line.contains("phase=capture_start unread=baseline_read_failed"),
+        "{line}"
+    );
+    host.fail_readback_wait_fence
+        .store(false, Ordering::Relaxed);
+    // The retry at the next batch reads the baseline and opens the window.
+    let slot = buf.take_sample_slot(true).expect("slot");
+    assert_eq!(slot.phase, "capture");
+    assert!(slot.sample(&[shader]).contains(" exact=true "));
+
+    // A retry that fails too leaves the window shut and is not repeated.
+    let host = MockBvhTelemetryHost::new_with_global_barriers(true);
+    let buf = BvhTelemetryBuffer::new_isolated(Arc::clone(&host) as Arc<dyn HostGpu>);
+    assert!(buf.ensure_bda(true).is_some());
+    host.fail_readback_wait_fence.store(true, Ordering::Relaxed);
+    assert!(buf.begin_capture_sampling().is_some());
+    assert_eq!(buf.take_sample_slot(true).expect("slot").phase, "session");
+    let submits = count_submits(&host);
+    assert_eq!(buf.take_sample_slot(true).expect("slot").phase, "session");
+    assert_eq!(count_submits(&host), submits);
 }

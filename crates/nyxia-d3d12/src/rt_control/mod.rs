@@ -1,6 +1,7 @@
 //! Incremental RT bringup stage gating, PSO allow/deny filtering, opt-in internal per-pass
 //! GPU timestamp ring (`#937`), and opt-in bounded BVH shadow-subrange validator (`#1016`).
 
+mod bvh_counter_delta;
 mod bvh_telemetry;
 mod bvh_validate;
 mod config;
@@ -9,6 +10,9 @@ mod timestamps;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use bvh_counter_delta::{
+    TelemetryShader, add_telemetry_shader, begin_bvh_counter_capture_window,
+};
 pub use bvh_telemetry::{
     BVH_TELEMETRY_BINDING_DWORDS, BVH_TELEMETRY_BUFFER_BYTES, BVH_TELEMETRY_COUNTER_COUNT,
     BvhTelemetryBuffer, BvhTelemetrySnapshot, FVA_MISS_KIND_NONZERO_READ_MISS,
@@ -31,11 +35,13 @@ pub use bvh_validate::{
     walk_tlas_to_triangles,
 };
 pub(crate) use bvh_validate::{
-    BvhValidationCaptureGuard, read_shadow_subranges, record_recent_builder_subranges,
-    record_recent_builder_subranges_from_rt_builder, record_tlas_builder_overlap_with_rt_builders,
-    record_traversal_root_origin, validate_and_record_subranges,
+    BvhValidationCaptureGuard, arm_capture_root_dump, read_shadow_subranges,
+    record_recent_builder_subranges, record_recent_builder_subranges_from_rt_builder,
+    record_tlas_builder_overlap_with_rt_builders, record_traversal_root_origin,
+    record_traversal_root_pso, take_capture_root_dump_request, validate_and_record_subranges,
     validate_and_record_traversal_roots_with_overlap,
 };
+pub(crate) use config::DIAG_READBACK_TIMEOUT_NS;
 pub use config::{
     DIAG_PSB_UMA_MODE_ENV, DIAG_SHADOW_ANCHORS_ENV, DIAG_SHADOW_LOOP3_ENV,
     DIAG_SHADOW_ORDINARY_UAV_ENV, DiagPsbUmaMode, RT_ALLOW_PSO_ENV, RT_BVH_TELEMETRY_ENV,
