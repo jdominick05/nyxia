@@ -225,7 +225,7 @@ impl LeadTimePercentilesMs {
     }
 }
 
-/// Snapshot of [`crate::pipeline_prewarm::HeavyCompileGate`] state and counters.
+/// Snapshot of `HeavyCompileGate` state and counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HeavyGateSnapshot {
     pub heavy_bytecode_threshold_bytes: u64,
@@ -1057,7 +1057,9 @@ pub fn begin_pso_lead_time_session() {
 pub(crate) fn register_global_lead_time_tracker(tracker: &Arc<PsoLeadTimeTracker>) {
     let mut g = global_lead_time().lock().unwrap_or_else(|p| p.into_inner());
     tracker.set_session_epoch(g.epoch);
-    g.live.retain(|w| w.strong_count() > 0);
+    let tracker_ptr = Arc::as_ptr(tracker);
+    g.live
+        .retain(|w| w.strong_count() > 0 && !std::ptr::eq(w.as_ptr(), tracker_ptr));
     g.live.push(Arc::downgrade(tracker));
 }
 
@@ -1066,7 +1068,9 @@ pub(crate) fn retire_global_lead_time_tracker(tracker: &PsoLeadTimeTracker) {
     let snap = tracker.snapshot_raw();
     let tracker_epoch = tracker.session_epoch();
     let mut g = global_lead_time().lock().unwrap_or_else(|p| p.into_inner());
-    g.live.retain(|w| w.strong_count() > 0);
+    let tracker_ptr = tracker as *const PsoLeadTimeTracker;
+    g.live
+        .retain(|w| w.strong_count() > 0 && !std::ptr::eq(w.as_ptr(), tracker_ptr));
     if tracker_epoch == g.epoch {
         match g.retired.as_mut() {
             Some(acc) => acc.merge_from(snap),

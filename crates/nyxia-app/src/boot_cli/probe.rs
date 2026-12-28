@@ -331,6 +331,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
         nyxia_d3d12::begin_rt_timestamps_session();
         nyxia_d3d12::begin_bvh_telemetry_session();
         nyxia_d3d12::begin_bvh_validation_session();
+        nyxia_d3d12::begin_pso_lead_time_session();
     }
     let mut rt_timestamps_guard = super::summary::RtTimestampsGuard {
         enabled: capture_telemetry,
