@@ -107,6 +107,7 @@ pub struct FrameSink {
     has_present_observer: AtomicBool,
     cv: Condvar,
     stop_requested: AtomicBool,
+    exit_requested: AtomicBool,
     readback_demand: AtomicU8,
 }
 
@@ -143,6 +144,7 @@ impl FrameSink {
             has_present_observer: AtomicBool::new(false),
             cv: Condvar::new(),
             stop_requested: AtomicBool::new(false),
+            exit_requested: AtomicBool::new(false),
             readback_demand: AtomicU8::new(0),
         }
     }
@@ -506,6 +508,21 @@ impl FrameSink {
     #[must_use]
     pub fn is_stop_requested(&self) -> bool {
         self.stop_requested.load(Ordering::Acquire)
+    }
+
+    /// [`Self::request_stop`], and additionally ask the host to close the session and exit
+    /// (the `*_EXIT_AFTER_CAPTURE` hooks).
+    pub fn request_exit(&self) {
+        // Stored first so an observer of the stop never misses that an exit was asked for.
+        self.exit_requested.store(true, Ordering::Release);
+        self.request_stop();
+    }
+
+    /// Returns `true` if [`FrameSink::request_exit`] has been called. A plain
+    /// [`FrameSink::request_stop`] (such as after a guest exit) does not set this.
+    #[must_use]
+    pub fn is_exit_requested(&self) -> bool {
+        self.exit_requested.load(Ordering::Acquire)
     }
 
     /// Publish a newly presented frame and wake any waiting consumers.

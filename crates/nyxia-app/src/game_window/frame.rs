@@ -6,7 +6,7 @@ use egui::{
     Color32, ColorImage, CursorGrab, Image, Key, Margin, ScrollArea, ViewportBuilder,
     ViewportCommand, WindowLevel,
 };
-use nyxia_d3d12::dxgi::PresentedFrame;
+use nyxia_d3d12::dxgi::{FrameSink, PresentedFrame};
 use nyxia_d3d12::fssm_emit_counters;
 use nyxia_d3d12::trace::snapshot_gpu_execution_milestones;
 use nyxia_os::{GamepadState, MAX_GAMEPAD_SLOTS};
@@ -65,6 +65,13 @@ pub struct LaunchViewportEnv<'a> {
     pub hw_slots: &'a [GamepadState; MAX_GAMEPAD_SLOTS],
 }
 
+/// Whether a `*_EXIT_AFTER_CAPTURE` request should close this window and exit the app.
+///
+/// Only `--launch` sessions qualify, and a plain stop (such as a guest exit) never does.
+pub(super) fn capture_exit_requested(is_cli_launch: bool, frame_sink: &FrameSink) -> bool {
+    is_cli_launch && frame_sink.is_exit_requested()
+}
+
 /// Render all popped-out game window viewports with chrome-free surfaces, overlays, and HUDs.
 pub fn show_launch_viewports(
     ctx: &egui::Context,
@@ -91,6 +98,7 @@ pub fn show_launch_viewports(
     for (idx, win) in title_windows.iter_mut().enumerate() {
         let mut close_requested = false;
         let mut timed_out = false;
+        let mut capture_exit = false;
         let mut return_to_library = false;
         let mut restart_title = false;
         let vp_title = format!("Nyxia — {}", win.session.title_name);
@@ -122,6 +130,12 @@ pub fn show_launch_viewports(
                 } else {
                     vp_ctx.request_repaint_after(remaining.min(Duration::from_millis(25)));
                 }
+            }
+            if capture_exit_requested(win.launch_cli.is_some(), &win.session.frame_sink) {
+                close_requested = true;
+                capture_exit = true;
+                // The capture ended the run, even if the deadline has also passed since.
+                timed_out = false;
             }
 
             // Record window geometry while windowed (not fullscreen)
@@ -937,7 +951,7 @@ pub fn show_launch_viewports(
             win.readback_guard = None;
             if win.launch_cli.is_some() {
                 finalize_cli_launch_on_close(win, timed_out);
-                if timed_out {
+                if timed_out || capture_exit {
                     outcome.exit_app = true;
                 }
             } else {

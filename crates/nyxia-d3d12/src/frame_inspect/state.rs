@@ -468,7 +468,7 @@ fn on_frame_presented(
             if config.exit_after_capture
                 && let Some(s) = sink
             {
-                s.request_stop();
+                s.request_exit();
             }
         }
     }

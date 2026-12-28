@@ -22,8 +22,9 @@
 //! - `NYXIA_RENDERDOC_CAPTURE_TRIGGER_FILE=<path>` enables deterministic on-demand single-frame
 //!   capture via a sentinel file polled only while `Idle` and only when configured (standalone or
 //!   alongside frame/draw thresholds).
-//! - `NYXIA_RENDERDOC_EXIT_AFTER_CAPTURE` calls [`FrameSink::request_stop`], which is a no-op
-//!   on the no-sink branch of `CommandQueueState::present_resource`.
+//! - `NYXIA_RENDERDOC_EXIT_AFTER_CAPTURE` calls [`FrameSink::request_exit`] (stop presenting,
+//!   and a `--launch` window closes and exits), which is a no-op on the no-sink branch of
+//!   `CommandQueueState::present_resource`.
 //! - Completion logs emit at most the sanitized capture file basename (`file=<basename>`),
 //!   never a full host directory path or sentinel file path.
 //! - On non-Windows targets, or when no trigger env var is set, this hook is a zero-cost
@@ -118,7 +119,7 @@ pub(crate) struct RenderDocCaptureConfig {
     pub(crate) trigger_file: Option<String>,
     /// Optional capture file path template forwarded to `SetCaptureFilePathTemplate`.
     pub(crate) capture_path_template: Option<String>,
-    /// Whether to request [`FrameSink::request_stop`] after a successful capture ends.
+    /// Whether to call [`FrameSink::request_exit`] after a successful capture ends.
     pub(crate) exit_after_capture: bool,
 }
 
@@ -496,7 +497,7 @@ fn drive_frame_present(
     wait_idle: impl FnOnce(),
     start_capture: impl FnOnce(CaptureTarget),
     end_capture: impl FnOnce(CaptureTarget) -> EndCaptureResult,
-    request_stop: impl FnOnce(),
+    request_exit: impl FnOnce(),
     emit: impl FnOnce(String),
 ) {
     // Serialize state transitions together with Start/End FFI calls so concurrent presents
@@ -538,7 +539,7 @@ fn drive_frame_present(
                 result.ok, result.num_captures
             ));
             if result.ok && config.exit_after_capture {
-                request_stop();
+                request_exit();
             }
         }
     }
@@ -773,7 +774,7 @@ pub(crate) fn on_frame_presented(
         },
         || {
             if let Some(s) = sink {
-                s.request_stop();
+                s.request_exit();
             }
         },
         |line| emit_renderdoc_line(&line),

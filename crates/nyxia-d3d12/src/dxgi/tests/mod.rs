@@ -687,3 +687,17 @@ fn frame_sink_present_observer_covers_both_paths_and_is_opt_in() {
     assert!(seen.lock().unwrap().is_empty());
     assert_eq!(sink.frame_count(), 7);
 }
+
+#[test]
+fn frame_sink_request_exit_sets_stop_and_exit_but_request_stop_only_stops() {
+    let stopped = FrameSink::new();
+    assert!(!stopped.is_exit_requested());
+    stopped.request_stop();
+    assert!(stopped.is_stop_requested());
+    assert!(!stopped.is_exit_requested());
+
+    let exiting = FrameSink::new();
+    exiting.request_exit();
+    assert!(exiting.is_stop_requested());
+    assert!(exiting.is_exit_requested());
+}
