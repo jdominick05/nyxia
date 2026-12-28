@@ -518,3 +518,121 @@ fn mesh_overlay_represent_last_frame_and_error_recovery_preserve_guest_presentat
     assert_eq!(host.live_root_sigs.load(Ordering::Acquire), 0);
     assert_eq!(host.live_heaps.load(Ordering::Acquire), 0);
 }
+
+#[test]
+fn mesh_overlay_discard_rolls_back_staged_atlas_and_srgb_target_fails_closed() {
+    use super::super::mesh_overlay::OverlayMeshCompositorState;
+
+    let host = StubSwapchainHost::new(true);
+    let host_dyn: Arc<dyn HostGpu> = host.clone();
+    assert!(
+        matches!(
+            OverlayMeshCompositorState::try_new(&host_dyn, Format::B8G8R8A8UnormSrgb),
+            Err(gantry_host_api::GpuError::Unsupported(
+                "srgb overlay target"
+            ))
+        ),
+        "sRGB overlay destination must fail closed"
+    );
+
+    let presenter = NativeSwapchainPresenter::new(
+        host.clone(),
+        SurfaceTarget::win32(0x1000, 0x2000),
+        1280,
+        720,
+        PresentMode::Fifo,
+    )
+    .expect("create presenter");
+
+    let tex_id = OverlayTextureId(42);
+    presenter.enqueue_overlay_atlas_updates(vec![OverlayAtlasUpdate::SetFull {
+        id: tex_id,
+        width: 16,
+        height: 16,
+        rgba8: solid_rgba(16, 16, [255, 255, 255, 255]),
+    }]);
+    presenter.set_overlay_mesh_frame(Some(make_quad_frame(
+        1,
+        tex_id,
+        ScissorRect {
+            x: 0,
+            y: 0,
+            width: 120,
+            height: 70,
+        },
+        [255, 255, 255, 255],
+    )));
+
+    let src_direct = make_src_tex(&host, 1280, 720, Format::B8G8R8A8Unorm, true);
+    let src_blit = make_src_tex(&host, 1920, 1080, Format::R8G8B8A8Unorm, true);
+    presenter
+        .present_texture(
+            src_direct,
+            1280,
+            720,
+            Format::B8G8R8A8Unorm,
+            ResourceState::Common,
+        )
+        .expect("prime mesh compositor");
+
+    // Enqueue a SetSubRect delta on `tex_id` (zero view creations inside `prepare_mesh_overlays`),
+    // then fail `prepare_blit`'s source view creation so `discard_prepared_mesh_overlays` runs and
+    // re-queues the unsubmitted delta without mutating live atlas state.
+    let uploads_before = host.copy_buffer_to_texture_calls.load(Ordering::Acquire);
+    presenter.enqueue_overlay_atlas_updates(vec![OverlayAtlasUpdate::SetSubRect {
+        id: tex_id,
+        x: 0,
+        y: 0,
+        width: 4,
+        height: 4,
+        rgba8: solid_rgba(4, 4, [10, 20, 30, 255]),
+    }]);
+    host.fail_next_view_create.store(true, Ordering::Release);
+    assert!(
+        presenter
+            .present_texture(
+                src_blit,
+                1920,
+                1080,
+                Format::R8G8B8A8Unorm,
+                ResourceState::Common,
+            )
+            .is_err(),
+        "prepare_blit must fail when src view creation fails"
+    );
+    assert!(
+        presenter.overlay_mesh_compositor_ready(),
+        "guest prepare_blit failure must not disable mesh overlay compositor"
+    );
+    assert_eq!(
+        host.copy_buffer_to_texture_calls.load(Ordering::Acquire),
+        uploads_before,
+        "failed frame must not have submitted the atlas upload"
+    );
+
+    // Next successful present must replay the restored SetSubRect delta!
+    presenter
+        .present_texture(
+            src_direct,
+            1280,
+            720,
+            Format::B8G8R8A8Unorm,
+            ResourceState::Common,
+        )
+        .expect("subsequent present succeeds");
+    assert_eq!(
+        host.copy_buffer_to_texture_calls.load(Ordering::Acquire),
+        uploads_before + 1,
+        "restored atlas delta must be uploaded on the next successful present"
+    );
+
+    host.destroy_texture(src_direct);
+    host.destroy_texture(src_blit);
+    drop(presenter);
+    assert_eq!(host.live_textures.load(Ordering::Acquire), 0);
+    assert_eq!(host.live_views.load(Ordering::Acquire), 0);
+    assert_eq!(host.live_buffers.load(Ordering::Acquire), 0);
+    assert_eq!(host.live_pipelines.load(Ordering::Acquire), 0);
+    assert_eq!(host.live_root_sigs.load(Ordering::Acquire), 0);
+    assert_eq!(host.live_heaps.load(Ordering::Acquire), 0);
+}

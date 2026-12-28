@@ -229,13 +229,15 @@ fn overlay_mesh_spirv_matches_gantry_root_and_descriptor_abi() {
         let members = &structs[&block_ty];
         assert_eq!(
             members.len(),
-            4,
-            "{name} push block must have 4 members (32 bytes)"
+            6,
+            "{name} push block must have 6 members (4 u32 constants + 2 uvec2 tables = 32 bytes)"
         );
         assert_eq!(offsets.get(&(block_ty, 0)), Some(&0));
-        assert_eq!(offsets.get(&(block_ty, 1)), Some(&8));
-        assert_eq!(offsets.get(&(block_ty, 2)), Some(&16));
-        assert_eq!(offsets.get(&(block_ty, 3)), Some(&24));
+        assert_eq!(offsets.get(&(block_ty, 1)), Some(&4));
+        assert_eq!(offsets.get(&(block_ty, 2)), Some(&8));
+        assert_eq!(offsets.get(&(block_ty, 3)), Some(&12));
+        assert_eq!(offsets.get(&(block_ty, 4)), Some(&16));
+        assert_eq!(offsets.get(&(block_ty, 5)), Some(&24));
 
         if expected_model == EXEC_MODEL_FRAGMENT {
             let mut pairs: Vec<(u32, u32)> = sets

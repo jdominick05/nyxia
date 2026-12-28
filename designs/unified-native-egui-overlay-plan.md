@@ -69,9 +69,10 @@ and `windows-visual`, and safe against regressions, the work lands in two phases
 Indices are packed `u32` (`IndexFormat::Uint32`, `PrimitiveTopology::TriangleList`).
 
 ### 3.2 Root Signature & Push-Constant Layout (`VkHost` ABI)
-- Parameter `0`: `RootParameter::Constants { shader_register: 0, register_space: 0, dword_count: 4 }` -> byte offsets `0..16`:
-  - `offset 0` (`vec2<f32>`): `screen_scale = [2.0 / screen_w_pts, 2.0 / screen_h_pts]`
-  - `offset 8` (`u32`): `flags` (`bit 0`: `1` when destination format is sRGB, `0` for `UNORM`)
+- Parameter `0`: `RootParameter::Constants { shader_register: 0, register_space: 0, dword_count: 4 }` -> byte offsets `0..16` (declared as 4 scalar `u32` members matching Gantry `RootLayout::members()`):
+  - `offset 0` (`u32`, bitcast to `f32`): `scale_x = 2.0 / screen_w_pts`
+  - `offset 4` (`u32`, bitcast to `f32`): `scale_y = 2.0 / screen_h_pts`
+  - `offset 8` (`u32`): `flags = 0`
   - `offset 12` (`u32`): `reserved = 0`
 - Parameter `1`: `RootParameter::Table { shader_register: 0, register_space: 0, ranges: &[SRV(1)] }` -> byte offsets `16..24` (`uvec2 srv_table_addr`)
 - Static sampler `s0` (`Filter::Linear`, `mip_filter: Nearest`, `AddressMode::Clamp`) -> byte offsets `24..32` (`uvec2 sampler_table_addr`)
@@ -80,8 +81,8 @@ Total push-constant block size: `32` bytes (`8` dwords), matching Gantry `vkhost
 
 Vertex NDC transform:
 ```text
-ndc_x = pos.x * screen_scale.x - 1.0
-ndc_y = pos.y * screen_scale.y - 1.0
+ndc_x = pos.x * scale_x - 1.0
+ndc_y = pos.y * scale_y - 1.0
 gl_Position = vec4(ndc_x, ndc_y, 0.0, 1.0)
 ```
 With Vulkan top-left origin (`OriginUpperLeft`), `(0, 0)` maps to `(-1, -1)` (top-left) and
@@ -102,8 +103,8 @@ With Vulkan top-left origin (`OriginUpperLeft`), `(0, 0)` maps to `(-1, -1)` (to
       BlendOp::Add,
   )
   ```
-  - On `Format::B8G8R8A8Unorm` (`PREFERRED_FORMAT`, `flags == 0`): `dst_out = src + dst * (1 - src.a)` in sRGB-encoded space, matching `egui_glow` and `headless_png.rs` bit-for-bit without dark halos around antialiased glyphs.
-  - On sRGB swapchains (`dst_format.is_srgb()`, `flags == 1`): the fragment shader converts `out.rgb` from sRGB to linear using exact branchless IEC 61966-2-1 (`c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)`) prior to hardware linear blending and sRGB encode.
+  - On `Format::B8G8R8A8Unorm` (`PREFERRED_FORMAT`): `dst_out = src + dst * (1 - src.a)` in sRGB-encoded space, matching `egui_glow` and `headless_png.rs` bit-for-bit without dark halos around antialiased glyphs.
+  - On sRGB swapchains (`dst_format.is_srgb()`): `OverlayMeshCompositorState::create_pipeline` fails closed with `GpuError::Unsupported("srgb overlay target")` so `overlay_mesh_compositor_ready` drops to `false` and falls back to `eframe` rather than applying an inaccurate linear premultiply.
 
 ## 4. Dedicated `egui::Context` Lifecycle (Phase 2 Design)
 

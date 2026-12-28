@@ -691,9 +691,9 @@ fn vk_overlay_compositor_blends_straight_alpha_with_zero_validation_errors() {
     assert!((out[off_idx + 2] as i32 - 40).abs() <= 1);
 
     // BGRA8 pixel inside overlay (12, 12): straight-alpha blend with a = 128/255:
-    // R â‰ˆ 240*(128/255) + 40*(127/255) â‰ˆ 140
-    // G â‰ˆ  20*(128/255) + 100*(127/255) â‰ˆ 60
-    // B â‰ˆ   0*(128/255) + 200*(127/255) â‰ˆ 100
+    // R ≈ 240*(128/255) + 40*(127/255) ≈ 140
+    // G ≈  20*(128/255) + 100*(127/255) ≈ 60
+    // B ≈   0*(128/255) + 200*(127/255) ≈ 100
     let in_idx = ((12 * dst_w + 12) * 4) as usize;
     assert!(
         (out[in_idx] as i32 - 100).abs() <= 2,
@@ -1105,9 +1105,9 @@ fn vk_mesh_overlay_compositor_blends_premultiplied_alpha_with_zero_validation_er
 
     // Quad covering (8..24, 8..24) with premultiplied sRGBA8 vertex color [120, 10, 0, 128].
     // Inside the patched white center (12..20, 12..20), premultiplied blend yields:
-    //   R â‰ˆ 120 + 40*(127/255) â‰ˆ 140
-    //   G â‰ˆ  10 + 100*(127/255) â‰ˆ 60
-    //   B â‰ˆ   0 + 200*(127/255) â‰ˆ 100
+    //   R ≈ 120 + 40*(127/255) ≈ 140
+    //   G ≈  10 + 100*(127/255) ≈ 60
+    //   B ≈   0 + 200*(127/255) ≈ 100
     let col = [120u8, 10, 0, 128];
     let verts = [
         OverlayVertex {
@@ -1397,7 +1397,7 @@ fn vk_mesh_overlay_compositor_blends_premultiplied_alpha_with_zero_validation_er
     assert!((out[trans_idx + 1] as i32 - 100).abs() <= 1);
     assert!((out[trans_idx + 2] as i32 - 40).abs() <= 1);
 
-    // Inside patched white center (16, 16): premultiplied over -> [Bâ‰ˆ100, Gâ‰ˆ60, Râ‰ˆ140].
+    // Inside patched white center (16, 16): premultiplied over -> [B≈100, G≈60, R≈140].
     let in_idx = ((16 * dst_w + 16) * 4) as usize;
     assert!(
         (out[in_idx] as i32 - 100).abs() <= 2,

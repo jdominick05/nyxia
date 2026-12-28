@@ -1538,19 +1538,41 @@ impl NativeSwapchainPresenter {
             }
 
             if ov.has_draws() {
-                if retained.is_none() && self.host.features().global_barriers {
-                    self.host
-                        .global_barriers(
-                            cmd,
-                            &[GlobalBarrier::new(
-                                SyncStages::RENDER_TARGET,
-                                MemoryAccess::RENDER_TARGET_WRITE,
-                                SyncStages::RENDER_TARGET,
-                                MemoryAccess::RENDER_TARGET_READ
-                                    | MemoryAccess::RENDER_TARGET_WRITE,
-                            )],
-                        )
-                        .map_err(RecordError::Overlay)?;
+                if retained.is_none() {
+                    if self.host.features().global_barriers {
+                        self.host
+                            .global_barriers(
+                                cmd,
+                                &[GlobalBarrier::new(
+                                    SyncStages::RENDER_TARGET,
+                                    MemoryAccess::RENDER_TARGET_WRITE,
+                                    SyncStages::RENDER_TARGET,
+                                    MemoryAccess::RENDER_TARGET_READ
+                                        | MemoryAccess::RENDER_TARGET_WRITE,
+                                )],
+                            )
+                            .map_err(RecordError::Overlay)?;
+                    } else {
+                        self.host
+                            .barriers(
+                                cmd,
+                                &[
+                                    Barrier::texture(
+                                        blit.dst_tex,
+                                        whole,
+                                        ResourceState::RenderTarget,
+                                        ResourceState::Common,
+                                    ),
+                                    Barrier::texture(
+                                        blit.dst_tex,
+                                        whole,
+                                        ResourceState::Common,
+                                        ResourceState::RenderTarget,
+                                    ),
+                                ],
+                            )
+                            .map_err(RecordError::Overlay)?;
+                    }
                 }
                 let ov_colors = [ColorAttachment::load(blit.dst_view)];
                 let ov_pass = RenderPassDesc {

@@ -271,6 +271,9 @@ impl OverlayMeshCompositorState {
         root_sig: RootSignatureId,
         dst_format: Format,
     ) -> GpuResult<GraphicsPipelineId> {
+        if dst_format.is_srgb() {
+            return Err(GpuError::Unsupported("srgb overlay target"));
+        }
         let vs_words = overlay_mesh_vertex_spirv();
         let ps_words = overlay_mesh_fragment_spirv();
         let vertices = [
@@ -517,6 +520,10 @@ pub(super) struct PreparedMeshOverlayFrame {
     pub(super) atlas_transitions: Vec<PreparedAtlasTextureTransition>,
     pub(super) atlas_copies: Vec<BufferTextureCopy>,
     pub(super) draws: Vec<PreparedMeshDrawCall>,
+    staged_atlases: HashMap<OverlayTextureId, OverlayAtlasTexGpu>,
+    staged_freed_atlases: Vec<OverlayTextureId>,
+    atlas_retire_fences: Vec<(FenceId, u64)>,
+    consumed_atlas_updates: Vec<OverlayAtlasUpdate>,
     staged_geom: Option<OverlayGeomBuf>,
     staged_geom_retire_fences: Vec<(FenceId, u64)>,
     overflow_upload_buf: Option<BufferId>,
@@ -591,18 +598,36 @@ impl NativeSwapchainPresenter {
         inner: &mut PresenterInner,
         prepared: Option<PreparedMeshOverlayFrame>,
     ) {
-        let Some(p) = prepared else {
+        let Some(mut p) = prepared else {
             return;
         };
-        if let Some(buf) = p.overflow_upload_buf {
+        if let Some(buf) = p.overflow_upload_buf.take() {
             self.host.destroy_buffer(buf);
         }
-        if let Some(geom) = p.staged_geom {
+        for (_, staged) in p.staged_atlases.drain() {
+            self.host.destroy_texture_view(staged.view);
+            self.host.destroy_texture(staged.texture);
+            if let Some(ref mut mesh) = inner.mesh_overlay {
+                mesh.free_slots.push(staged.heap_slot);
+            }
+        }
+        if let Some(geom) = p.staged_geom.take() {
             if let Some(ref mut mesh) = inner.mesh_overlay {
                 mesh.recycle_geom_buf(&self.host, geom);
             } else {
                 self.host.destroy_buffer(geom.buffer);
             }
+        }
+        if !p.consumed_atlas_updates.is_empty()
+            && self.overlay_mesh_compositor_ready.load(Ordering::Acquire)
+        {
+            let mut queue = self
+                .overlay_atlas_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut restored = p.consumed_atlas_updates;
+            restored.append(&mut *queue);
+            *queue = restored;
         }
     }
 
@@ -614,6 +639,10 @@ impl NativeSwapchainPresenter {
         signal_value: u64,
     ) {
         let Some(ref mut mesh) = inner.mesh_overlay else {
+            for (_, staged) in prepared.staged_atlases {
+                self.host.destroy_texture_view(staged.view);
+                self.host.destroy_texture(staged.texture);
+            }
             if let Some(buf) = prepared.overflow_upload_buf {
                 self.host.destroy_buffer(buf);
             }
@@ -622,6 +651,35 @@ impl NativeSwapchainPresenter {
             }
             return;
         };
+        for (id, mut staged) in prepared.staged_atlases {
+            staged.state = ResourceState::ShaderResource;
+            if let Some(old) = mesh.atlases.insert(id, staged) {
+                mesh.retire_resource(
+                    &self.host,
+                    RetiredMeshResource {
+                        texture: Some(old.texture),
+                        view: Some(old.view),
+                        heap_slot: Some(old.heap_slot),
+                        buffer: None,
+                        wait_fences: prepared.atlas_retire_fences.clone(),
+                    },
+                );
+            }
+        }
+        for id in prepared.staged_freed_atlases {
+            if let Some(old) = mesh.atlases.remove(&id) {
+                mesh.retire_resource(
+                    &self.host,
+                    RetiredMeshResource {
+                        texture: Some(old.texture),
+                        view: Some(old.view),
+                        heap_slot: Some(old.heap_slot),
+                        buffer: None,
+                        wait_fences: prepared.atlas_retire_fences.clone(),
+                    },
+                );
+            }
+        }
         for tr in prepared.atlas_transitions {
             if let Some(atlas) = mesh.atlases.get_mut(&tr.id)
                 && atlas.texture == tr.texture
@@ -730,7 +788,7 @@ impl NativeSwapchainPresenter {
         match self.try_prepare_mesh_overlays(
             inner,
             frame,
-            &atlas_updates,
+            atlas_updates,
             ring_index,
             dst_w,
             dst_h,
@@ -751,7 +809,7 @@ impl NativeSwapchainPresenter {
         &self,
         inner: &mut PresenterInner,
         frame: &OverlayMeshFrame,
-        atlas_updates: &[OverlayAtlasUpdate],
+        atlas_updates: Vec<OverlayAtlasUpdate>,
         ring_index: Option<usize>,
         dst_w: u32,
         dst_h: u32,
@@ -772,22 +830,39 @@ impl NativeSwapchainPresenter {
             mesh.recreate_pipeline_for_format(&self.host, dst_fmt)?;
         }
 
-        // 1. Apply FIFO atlas delta updates and collect staging upload descriptors.
-        struct PendingCopy<'a> {
+        // 1. Stage FIFO atlas delta updates WITHOUT mutating `mesh.atlases` until commit so any
+        //    pre-submit failure discards staged textures cleanly and restores unconsumed deltas.
+        struct PendingCopy {
             texture: TextureId,
             x: u32,
             y: u32,
             width: u32,
             height: u32,
-            rgba8: &'a [u8],
+            rgba8: Arc<[u8]>,
             buf_offset: u64,
         }
 
-        let mut pending_copies: Vec<PendingCopy<'_>> = Vec::new();
+        let mut staged_atlases: HashMap<OverlayTextureId, OverlayAtlasTexGpu> = HashMap::new();
+        let mut staged_freed_atlases: Vec<OverlayTextureId> = Vec::new();
+        let mut pending_copies: Vec<PendingCopy> = Vec::new();
         let mut touched_textures: Vec<PreparedAtlasTextureTransition> = Vec::new();
         let mut total_upload_bytes: u64 = 0;
 
-        for update in atlas_updates {
+        let cleanup_staged = |host: &Arc<dyn HostGpu>,
+                              mesh: &mut OverlayMeshCompositorState,
+                              staged: &mut HashMap<OverlayTextureId, OverlayAtlasTexGpu>,
+                              overflow: &mut Option<BufferId>| {
+            if let Some(buf) = overflow.take() {
+                host.destroy_buffer(buf);
+            }
+            for (_, tex) in staged.drain() {
+                host.destroy_texture_view(tex.view);
+                host.destroy_texture(tex.texture);
+                mesh.free_slots.push(tex.heap_slot);
+            }
+        };
+
+        for update in &atlas_updates {
             match update {
                 OverlayAtlasUpdate::SetFull {
                     id,
@@ -818,7 +893,14 @@ impl NativeSwapchainPresenter {
                     )
                     .in_memory(MemoryClass::Device)
                     .starting_in(ResourceState::Undefined);
-                    let texture = self.host.create_texture(&tex_desc)?;
+                    let texture = match self.host.create_texture(&tex_desc) {
+                        Ok(t) => t,
+                        Err(err) => {
+                            let mut none = None;
+                            cleanup_staged(&self.host, mesh, &mut staged_atlases, &mut none);
+                            return Err(err);
+                        }
+                    };
                     let view = match self.host.create_texture_view(&TextureViewDesc::level_zero(
                         texture,
                         Format::R8G8B8A8Unorm,
@@ -826,6 +908,8 @@ impl NativeSwapchainPresenter {
                         Ok(v) => v,
                         Err(err) => {
                             self.host.destroy_texture(texture);
+                            let mut none = None;
+                            cleanup_staged(&self.host, mesh, &mut staged_atlases, &mut none);
                             return Err(err);
                         }
                     };
@@ -834,6 +918,8 @@ impl NativeSwapchainPresenter {
                         Err(err) => {
                             self.host.destroy_texture_view(view);
                             self.host.destroy_texture(texture);
+                            let mut none = None;
+                            cleanup_staged(&self.host, mesh, &mut staged_atlases, &mut none);
                             return Err(err);
                         }
                     };
@@ -845,6 +931,8 @@ impl NativeSwapchainPresenter {
                         mesh.free_slots.push(heap_slot);
                         self.host.destroy_texture_view(view);
                         self.host.destroy_texture(texture);
+                        let mut none = None;
+                        cleanup_staged(&self.host, mesh, &mut staged_atlases, &mut none);
                         return Err(err);
                     }
                     self.host.descriptors_written(DescriptorRange {
@@ -853,7 +941,8 @@ impl NativeSwapchainPresenter {
                         count: 1,
                     });
 
-                    if let Some(old) = mesh.atlases.insert(
+                    staged_freed_atlases.retain(|fid| fid != id);
+                    if let Some(prev_staged) = staged_atlases.insert(
                         *id,
                         OverlayAtlasTexGpu {
                             texture,
@@ -864,26 +953,33 @@ impl NativeSwapchainPresenter {
                             state: ResourceState::Undefined,
                         },
                     ) {
-                        // Drop any earlier queued copies targeting the superseded texture.
-                        pending_copies.retain(|c| c.texture != old.texture);
-                        touched_textures.retain(|t| t.texture != old.texture);
-                        mesh.retire_resource(
-                            &self.host,
-                            RetiredMeshResource {
-                                texture: Some(old.texture),
-                                view: Some(old.view),
-                                heap_slot: Some(old.heap_slot),
-                                buffer: None,
-                                wait_fences: in_flight_fences.to_vec(),
-                            },
-                        );
+                        // Previous staged texture in the same batch was never submitted to GPU.
+                        pending_copies.retain(|c| c.texture != prev_staged.texture);
+                        touched_textures.retain(|t| t.texture != prev_staged.texture);
+                        self.host.destroy_texture_view(prev_staged.view);
+                        self.host.destroy_texture(prev_staged.texture);
+                        mesh.free_slots.push(prev_staged.heap_slot);
+                    } else if let Some(prev_live) = mesh.atlases.get(id) {
+                        pending_copies.retain(|c| c.texture != prev_live.texture);
+                        touched_textures.retain(|t| t.texture != prev_live.texture);
                     }
 
-                    let offset = align_up_u64(total_upload_bytes, OVERLAY_MESH_UPLOAD_ALIGN)
-                        .ok_or(GpuError::OutOfRange)?;
-                    total_upload_bytes = offset
-                        .checked_add(rgba8.len() as u64)
-                        .ok_or(GpuError::OutOfRange)?;
+                    let offset = match align_up_u64(total_upload_bytes, OVERLAY_MESH_UPLOAD_ALIGN) {
+                        Some(o) => o,
+                        None => {
+                            let mut none = None;
+                            cleanup_staged(&self.host, mesh, &mut staged_atlases, &mut none);
+                            return Err(GpuError::OutOfRange);
+                        }
+                    };
+                    total_upload_bytes = match offset.checked_add(rgba8.len() as u64) {
+                        Some(b) => b,
+                        None => {
+                            let mut none = None;
+                            cleanup_staged(&self.host, mesh, &mut staged_atlases, &mut none);
+                            return Err(GpuError::OutOfRange);
+                        }
+                    };
                     touched_textures.push(PreparedAtlasTextureTransition {
                         id: *id,
                         texture,
@@ -895,7 +991,7 @@ impl NativeSwapchainPresenter {
                         y: 0,
                         width: *width,
                         height: *height,
-                        rgba8,
+                        rgba8: Arc::clone(rgba8),
                         buf_offset: offset,
                     });
                 }
@@ -907,7 +1003,12 @@ impl NativeSwapchainPresenter {
                     height,
                     rgba8,
                 } => {
-                    let Some(atlas) = mesh.atlases.get(id) else {
+                    let atlas = staged_atlases.get(id).or_else(|| {
+                        (!staged_freed_atlases.contains(id))
+                            .then(|| mesh.atlases.get(id))
+                            .flatten()
+                    });
+                    let Some(atlas) = atlas else {
                         continue;
                     };
                     let expected = (*width as usize)
@@ -923,11 +1024,22 @@ impl NativeSwapchainPresenter {
                     {
                         continue;
                     }
-                    let offset = align_up_u64(total_upload_bytes, OVERLAY_MESH_UPLOAD_ALIGN)
-                        .ok_or(GpuError::OutOfRange)?;
-                    total_upload_bytes = offset
-                        .checked_add(rgba8.len() as u64)
-                        .ok_or(GpuError::OutOfRange)?;
+                    let offset = match align_up_u64(total_upload_bytes, OVERLAY_MESH_UPLOAD_ALIGN) {
+                        Some(o) => o,
+                        None => {
+                            let mut none = None;
+                            cleanup_staged(&self.host, mesh, &mut staged_atlases, &mut none);
+                            return Err(GpuError::OutOfRange);
+                        }
+                    };
+                    total_upload_bytes = match offset.checked_add(rgba8.len() as u64) {
+                        Some(b) => b,
+                        None => {
+                            let mut none = None;
+                            cleanup_staged(&self.host, mesh, &mut staged_atlases, &mut none);
+                            return Err(GpuError::OutOfRange);
+                        }
+                    };
                     if !touched_textures.iter().any(|t| t.texture == atlas.texture) {
                         touched_textures.push(PreparedAtlasTextureTransition {
                             id: *id,
@@ -941,24 +1053,24 @@ impl NativeSwapchainPresenter {
                         y: *y,
                         width: *width,
                         height: *height,
-                        rgba8,
+                        rgba8: Arc::clone(rgba8),
                         buf_offset: offset,
                     });
                 }
                 OverlayAtlasUpdate::Free { id } => {
-                    if let Some(old) = mesh.atlases.remove(id) {
-                        pending_copies.retain(|c| c.texture != old.texture);
-                        touched_textures.retain(|t| t.texture != old.texture);
-                        mesh.retire_resource(
-                            &self.host,
-                            RetiredMeshResource {
-                                texture: Some(old.texture),
-                                view: Some(old.view),
-                                heap_slot: Some(old.heap_slot),
-                                buffer: None,
-                                wait_fences: in_flight_fences.to_vec(),
-                            },
-                        );
+                    if let Some(prev_staged) = staged_atlases.remove(id) {
+                        pending_copies.retain(|c| c.texture != prev_staged.texture);
+                        touched_textures.retain(|t| t.texture != prev_staged.texture);
+                        self.host.destroy_texture_view(prev_staged.view);
+                        self.host.destroy_texture(prev_staged.texture);
+                        mesh.free_slots.push(prev_staged.heap_slot);
+                    }
+                    if let Some(live) = mesh.atlases.get(id) {
+                        pending_copies.retain(|c| c.texture != live.texture);
+                        touched_textures.retain(|t| t.texture != live.texture);
+                        if !staged_freed_atlases.contains(id) {
+                            staged_freed_atlases.push(*id);
+                        }
                     }
                 }
             }
@@ -971,12 +1083,31 @@ impl NativeSwapchainPresenter {
             // Re-pack offsets tightly in case superseded copies were retained out.
             let mut packed_bytes: u64 = 0;
             for c in &mut pending_copies {
-                let off = align_up_u64(packed_bytes, OVERLAY_MESH_UPLOAD_ALIGN)
-                    .ok_or(GpuError::OutOfRange)?;
+                let off = match align_up_u64(packed_bytes, OVERLAY_MESH_UPLOAD_ALIGN) {
+                    Some(o) => o,
+                    None => {
+                        cleanup_staged(
+                            &self.host,
+                            mesh,
+                            &mut staged_atlases,
+                            &mut overflow_upload_buf,
+                        );
+                        return Err(GpuError::OutOfRange);
+                    }
+                };
                 c.buf_offset = off;
-                packed_bytes = off
-                    .checked_add(c.rgba8.len() as u64)
-                    .ok_or(GpuError::OutOfRange)?;
+                packed_bytes = match off.checked_add(c.rgba8.len() as u64) {
+                    Some(b) => b,
+                    None => {
+                        cleanup_staged(
+                            &self.host,
+                            mesh,
+                            &mut staged_atlases,
+                            &mut overflow_upload_buf,
+                        );
+                        return Err(GpuError::OutOfRange);
+                    }
+                };
             }
 
             let upload_buf = if let Some(idx) = ring_index {
@@ -996,7 +1127,18 @@ impl NativeSwapchainPresenter {
                         },
                     )
                     .in_memory(MemoryClass::Upload);
-                    let buffer = self.host.create_buffer(&desc)?;
+                    let buffer = match self.host.create_buffer(&desc) {
+                        Ok(b) => b,
+                        Err(err) => {
+                            cleanup_staged(
+                                &self.host,
+                                mesh,
+                                &mut staged_atlases,
+                                &mut overflow_upload_buf,
+                            );
+                            return Err(err);
+                        }
+                    };
                     if let Some(old) = mesh.ring_upload_bufs[idx].replace(OverlayMeshUploadBuf {
                         buffer,
                         capacity: alloc_bytes,
@@ -1019,7 +1161,18 @@ impl NativeSwapchainPresenter {
                     },
                 )
                 .in_memory(MemoryClass::Upload);
-                let buffer = self.host.create_buffer(&desc)?;
+                let buffer = match self.host.create_buffer(&desc) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        cleanup_staged(
+                            &self.host,
+                            mesh,
+                            &mut staged_atlases,
+                            &mut overflow_upload_buf,
+                        );
+                        return Err(err);
+                    }
+                };
                 overflow_upload_buf = Some(buffer);
                 buffer
             };
@@ -1027,15 +1180,18 @@ impl NativeSwapchainPresenter {
             let mut mapped = match self.host.map_buffer(upload_buf, 0, packed_bytes) {
                 Ok(m) => m,
                 Err(err) => {
-                    if let Some(buf) = overflow_upload_buf.take() {
-                        self.host.destroy_buffer(buf);
-                    }
+                    cleanup_staged(
+                        &self.host,
+                        mesh,
+                        &mut staged_atlases,
+                        &mut overflow_upload_buf,
+                    );
                     return Err(err);
                 }
             };
             let mut write_err = None;
             for copy in &pending_copies {
-                if let Err(err) = mapped.write(copy.buf_offset, copy.rgba8) {
+                if let Err(err) = mapped.write(copy.buf_offset, &copy.rgba8) {
                     write_err = Some(err);
                     break;
                 }
@@ -1053,14 +1209,17 @@ impl NativeSwapchainPresenter {
             }
             self.host.unmap_buffer(mapped);
             if let Some(err) = write_err {
-                if let Some(buf) = overflow_upload_buf.take() {
-                    self.host.destroy_buffer(buf);
-                }
+                cleanup_staged(
+                    &self.host,
+                    mesh,
+                    &mut staged_atlases,
+                    &mut overflow_upload_buf,
+                );
                 return Err(err);
             }
         }
 
-        // 3. Validate and collect clipped draw calls referencing live atlas textures.
+        // 3. Validate and collect clipped draw calls referencing staged or live atlas textures.
         let total_indices = frame.indices.len() as u64;
         let mut draws = Vec::with_capacity(frame.draws.len().min(MAX_OVERLAY_MESH_DRAWS));
         for draw in frame.draws.iter().take(MAX_OVERLAY_MESH_DRAWS) {
@@ -1071,7 +1230,12 @@ impl NativeSwapchainPresenter {
             if end_idx > total_indices {
                 continue;
             }
-            let Some(atlas) = mesh.atlases.get(&draw.texture_id) else {
+            let atlas = staged_atlases.get(&draw.texture_id).or_else(|| {
+                (!staged_freed_atlases.contains(&draw.texture_id))
+                    .then(|| mesh.atlases.get(&draw.texture_id))
+                    .flatten()
+            });
+            let Some(atlas) = atlas else {
                 continue;
             };
             let Some(scissor) = clamp_mesh_scissor(draw.scissor, dst_w, dst_h) else {
@@ -1085,10 +1249,13 @@ impl NativeSwapchainPresenter {
                 base_vertex: draw.base_vertex,
             });
         }
-        if draws.is_empty() && atlas_copies.is_empty() {
-            if let Some(buf) = overflow_upload_buf.take() {
-                self.host.destroy_buffer(buf);
-            }
+        if draws.is_empty() && atlas_copies.is_empty() && staged_freed_atlases.is_empty() {
+            cleanup_staged(
+                &self.host,
+                mesh,
+                &mut staged_atlases,
+                &mut overflow_upload_buf,
+            );
             return Ok(None);
         }
 
@@ -1096,11 +1263,31 @@ impl NativeSwapchainPresenter {
         let v_bytes = vertices_as_bytes(&frame.vertices);
         let i_bytes = indices_as_bytes(&frame.indices);
         let vertex_bytes = v_bytes.len() as u64;
-        let index_offset = align_up_u64(vertex_bytes, 4).ok_or(GpuError::OutOfRange)?;
+        let index_offset = match align_up_u64(vertex_bytes, 4) {
+            Some(o) => o,
+            None => {
+                cleanup_staged(
+                    &self.host,
+                    mesh,
+                    &mut staged_atlases,
+                    &mut overflow_upload_buf,
+                );
+                return Err(GpuError::OutOfRange);
+            }
+        };
         let index_bytes = i_bytes.len() as u64;
-        let geom_total_bytes = index_offset
-            .checked_add(index_bytes)
-            .ok_or(GpuError::OutOfRange)?;
+        let geom_total_bytes = match index_offset.checked_add(index_bytes) {
+            Some(b) => b,
+            None => {
+                cleanup_staged(
+                    &self.host,
+                    mesh,
+                    &mut staged_atlases,
+                    &mut overflow_upload_buf,
+                );
+                return Err(GpuError::OutOfRange);
+            }
+        };
 
         let reuse_current = mesh.current_geom.as_ref().is_some_and(|g| {
             g.generation == frame.generation
@@ -1137,9 +1324,12 @@ impl NativeSwapchainPresenter {
                 let buffer = match self.host.create_buffer(&desc) {
                     Ok(b) => b,
                     Err(err) => {
-                        if let Some(buf) = overflow_upload_buf.take() {
-                            self.host.destroy_buffer(buf);
-                        }
+                        cleanup_staged(
+                            &self.host,
+                            mesh,
+                            &mut staged_atlases,
+                            &mut overflow_upload_buf,
+                        );
                         return Err(err);
                     }
                 };
@@ -1157,9 +1347,12 @@ impl NativeSwapchainPresenter {
                 Ok(m) => m,
                 Err(err) => {
                     mesh.recycle_geom_buf(&self.host, geom);
-                    if let Some(buf) = overflow_upload_buf.take() {
-                        self.host.destroy_buffer(buf);
-                    }
+                    cleanup_staged(
+                        &self.host,
+                        mesh,
+                        &mut staged_atlases,
+                        &mut overflow_upload_buf,
+                    );
                     return Err(err);
                 }
             };
@@ -1169,9 +1362,12 @@ impl NativeSwapchainPresenter {
             self.host.unmap_buffer(mapped);
             if let Err(err) = write_res {
                 mesh.recycle_geom_buf(&self.host, geom);
-                if let Some(buf) = overflow_upload_buf.take() {
-                    self.host.destroy_buffer(buf);
-                }
+                cleanup_staged(
+                    &self.host,
+                    mesh,
+                    &mut staged_atlases,
+                    &mut overflow_upload_buf,
+                );
                 return Err(err);
             }
             geom.generation = frame.generation;
@@ -1184,8 +1380,7 @@ impl NativeSwapchainPresenter {
 
         let scale_x = 2.0f32 / frame.screen_size_points[0];
         let scale_y = 2.0f32 / frame.screen_size_points[1];
-        let flags = u32::from(dst_fmt.is_srgb());
-        let push_constants = [scale_x.to_bits(), scale_y.to_bits(), flags, 0];
+        let push_constants = [scale_x.to_bits(), scale_y.to_bits(), 0, 0];
 
         Ok(Some(PreparedMeshOverlayFrame {
             pipeline: mesh.pipeline,
@@ -1206,6 +1401,10 @@ impl NativeSwapchainPresenter {
             atlas_transitions: touched_textures,
             atlas_copies,
             draws,
+            staged_atlases,
+            staged_freed_atlases,
+            atlas_retire_fences: in_flight_fences.to_vec(),
+            consumed_atlas_updates: atlas_updates,
             staged_geom,
             staged_geom_retire_fences,
             overflow_upload_buf,
