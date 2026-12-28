@@ -89,7 +89,7 @@ use super::super::{
     new_command_list, new_xbox_command_list,
 };
 
-pub(super) static INDIRECT_TELEMETRY_TEST_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static INDIRECT_TELEMETRY_TEST_LOCK: Mutex<()> = Mutex::new(());
 static VK_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// Safe COM `Release` that captures the function pointer before calling so freed memory is never

@@ -1,4 +1,4 @@
-mod indirect_tests;
+pub(crate) mod indirect_tests;
 mod pointer_validation_tests;
 mod rebar_tests;
 mod root_bounds_tests;

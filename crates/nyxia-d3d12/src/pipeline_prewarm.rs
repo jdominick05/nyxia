@@ -1141,6 +1141,9 @@ struct Shared {
     host: Arc<dyn HostGpu>,
     reaper: Arc<DeferredHostHandleReaper>,
     capacity: usize,
+    /// Last worker limit sampled by this pool (the telemetry gauge is process-global).
+    #[cfg(test)]
+    last_effective_limit: std::sync::atomic::AtomicUsize,
 }
 
 impl Shared {
@@ -1167,6 +1170,9 @@ impl Shared {
             let snapshot = self.memory_probe.sample();
             let limit = effective_worker_limit(snapshot, self.configured_threads);
             crate::trace::record_pso_prewarm_effective_limit(limit as u64);
+            #[cfg(test)]
+            self.last_effective_limit
+                .store(limit, std::sync::atomic::Ordering::SeqCst);
 
             let mut skip_heavy = false;
             let mut skip_speculative = false;
@@ -1419,6 +1425,8 @@ impl PipelinePrewarmPool {
             host,
             reaper,
             capacity: config.queue_capacity.max(1),
+            #[cfg(test)]
+            last_effective_limit: std::sync::atomic::AtomicUsize::new(config.threads),
         });
         let weak_shared = Arc::downgrade(&shared);
         heavy_gate.register_wake(Arc::new(move || {
@@ -1572,6 +1580,25 @@ impl PipelinePrewarmPool {
     #[cfg(test)]
     pub(crate) fn queue_len(&self) -> usize {
         self.shared.lock().jobs.len()
+    }
+
+    /// Wait until this pool's last sampled worker limit equals `expected`.
+    #[cfg(test)]
+    pub(crate) fn wait_effective_limit(&self, expected: usize, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let limit = self
+                .shared
+                .last_effective_limit
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if limit == expected {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// Number of live worker threads.
@@ -1803,6 +1830,15 @@ SwapTotal:       4194304 kB
         assert_eq!(calls.load(Ordering::SeqCst), 1, "cached within interval");
     }
 
+    /// Releases the current gate on drop.
+    struct ReleaseGateOnDrop(Arc<Mutex<Arc<Gate>>>);
+
+    impl Drop for ReleaseGateOnDrop {
+        fn drop(&mut self) {
+            self.0.lock().unwrap_or_else(|p| p.into_inner()).release();
+        }
+    }
+
     #[test]
     fn live_throttle_transitions_4_to_2_to_1_to_0_to_4_and_demand_unaffected() {
         let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
@@ -1836,6 +1872,9 @@ SwapTotal:       4194304 kB
             Duration::ZERO,
             Duration::from_millis(15),
         );
+        // Declared after `pool` so a failed assertion unblocks its workers before the pool joins
+        // them, instead of hanging the suite.
+        let _release_on_unwind = ReleaseGateOnDrop(Arc::clone(&active_gate));
 
         let reset_gate = || {
             let new_gate = Gate::new();
@@ -1856,12 +1895,7 @@ SwapTotal:       4194304 kB
                 .recv_timeout(TIMEOUT)
                 .expect("all 4 workers entered under normal headroom");
         }
-        assert_eq!(
-            crate::trace::snapshot_gpu_execution_milestones()
-                .pso
-                .prewarm_effective_limit,
-            4
-        );
+        assert!(pool.wait_effective_limit(4, TIMEOUT));
         active_gate.lock().unwrap().release();
         assert!(pool.wait_idle(TIMEOUT));
 
@@ -1884,12 +1918,7 @@ SwapTotal:       4194304 kB
             "third worker must stay throttled at limit=2"
         );
         assert_eq!(pool.queue_len(), 2);
-        assert_eq!(
-            crate::trace::snapshot_gpu_execution_milestones()
-                .pso
-                .prewarm_effective_limit,
-            2
-        );
+        assert!(pool.wait_effective_limit(2, TIMEOUT));
         gate2.release();
         assert!(pool.wait_idle(TIMEOUT));
         for _ in 0..2 {
@@ -1915,12 +1944,7 @@ SwapTotal:       4194304 kB
             "second worker must stay throttled at limit=1"
         );
         assert_eq!(pool.queue_len(), 3);
-        assert_eq!(
-            crate::trace::snapshot_gpu_execution_milestones()
-                .pso
-                .prewarm_effective_limit,
-            1
-        );
+        assert!(pool.wait_effective_limit(1, TIMEOUT));
         gate3.release();
         assert!(pool.wait_idle(TIMEOUT));
         for _ in 0..3 {
@@ -1949,7 +1973,7 @@ SwapTotal:       4194304 kB
         );
         assert_eq!(pool.queue_len(), 2);
         let snap_paused = crate::trace::snapshot_gpu_execution_milestones().pso;
-        assert_eq!(snap_paused.prewarm_effective_limit, 0);
+        assert!(pool.wait_effective_limit(0, TIMEOUT));
         assert!(
             snap_paused.prewarm_throttled_waits > waits_before,
             "throttled_waits must increment while parked at 0"
@@ -1968,12 +1992,7 @@ SwapTotal:       4194304 kB
                 .recv_timeout(TIMEOUT)
                 .expect("queued jobs resume after memory recovers");
         }
-        assert_eq!(
-            crate::trace::snapshot_gpu_execution_milestones()
-                .pso
-                .prewarm_effective_limit,
-            4
-        );
+        assert!(pool.wait_effective_limit(4, TIMEOUT));
         gate4.release();
         assert!(pool.wait_idle(TIMEOUT));
     }

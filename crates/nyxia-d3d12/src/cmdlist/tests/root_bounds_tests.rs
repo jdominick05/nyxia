@@ -537,6 +537,9 @@ fn xbox_guarded_mutating_psb_bitcast_gate_matrix_and_provenance_reset() {
     let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
+    let _indirect_guard = super::indirect_tests::INDIRECT_TELEMETRY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
 
     const PAGE_READWRITE: u32 = 0x04;
     const GUEST_VA_SYNC_SIZE: usize = 16 * 1024;
