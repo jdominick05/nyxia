@@ -70,10 +70,27 @@ printed whenever the writer goes idle, is then the best record.
 
 Draws and dispatches under an unavailable pipeline are skipped and were only counted. `skip_ledger`
 now says which: pipeline (the identity of its capture pipeline record), stage, shader digests with
-the translator's full refusal reason, skip reason, recorded and submitted counts, first and last
-`frame / ExecuteCommandLists number / pass / replay-op position`, and for dispatches the UAVs bound
-through the compute root signature (opaque resource numbers and sizes; resources reached through
-descriptor heaps indexed by the shader are not known on the CPU).
+the translator's full refusal reason, skip reason, recorded, direct, indirect and submitted counts,
+and first and last `frame / ExecuteCommandLists number / render passes / replay-op position`.
 
-It is always on and prints `[nyxia-skip]` lines: one block when a pipeline is first skipped, the
+Each row also lists its distinct calls: group, vertex or index counts, or for `ExecuteIndirect` the
+argument buffer and, when the CPU can read it, its first command at recording time. For dispatches
+it lists what the compute root signature had bound:
+
+- `uav:` root UAVs, and the UAV slots of descriptor tables with buffer or texture identity, address
+  and size. Tables are read when the list is submitted, after descriptor synchronisation, so that
+  copies and token writes made after recording are seen. The walk follows the ranges the guest
+  declared (the host ranges have lost their view kinds), including unbounded ranges the host cannot
+  bind, and prints one line per range with its declared, scanned, written and listed counts;
+- `root:` every root parameter, because a shader may write through an address held in a root
+  constant or a root buffer;
+- `origin:` the kind of guest memory behind each root view, classified at submission, outside the
+  recording lock, with the classes frame inspect uses.
+
+Lists and slot scans are capped, and a row says when one was cut. Resources a shader reaches through
+a descriptor heap it indexes itself are not known on the CPU. The lines are for the local log: they
+carry GPU addresses and root values, so they do not belong in a public report.
+
+It is always on and prints `[nyxia-skip]` lines: one block when a pipeline is first skipped and one
+when it is first submitted, the
 table each time the submitted total doubles, and the table again on a clean exit.

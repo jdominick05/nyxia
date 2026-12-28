@@ -2,7 +2,8 @@
 //! why, how often, where in the frame and which resources a skipped dispatch would have written.
 //!
 //! Always on: it runs only when a skip happens, apart from one identity per pipeline created.
-//! Output is digests, translator reasons and opaque resource numbers, never shader contents.
+//! Output is local log lines: digests, translator reasons, resource numbers, and for dispatches
+//! GPU addresses and root values. Never shader contents.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -11,6 +12,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use gantry_host_api::pipeline::ShaderStage;
 
+use crate::cmdlist::{Bindings, PendingTable};
 use crate::root_sig::NyrsRootSignature;
 use crate::shader_capture::{CapturePipelineKind, pipeline_record_id};
 
@@ -20,10 +22,14 @@ const MAX_ROWS: usize = 128;
 const MAX_FIRST_SKIP_LINES: usize = 32;
 /// Refused shaders whose reason is remembered.
 const MAX_REFUSALS: usize = 1024;
-/// Distinct written resources listed per row.
-pub(crate) const MAX_WRITES_PER_ROW: usize = 16;
-/// Skips of one row whose bindings are walked for written resources.
-const MAX_WRITE_SCANS_PER_ROW: u64 = 64;
+/// Lines about written resources per row.
+pub(crate) const MAX_WRITES_PER_ROW: usize = 64;
+/// Root parameters listed per skipped call and per row.
+pub(crate) const MAX_ROOTS_PER_ROW: usize = 32;
+/// Distinct calls listed per row.
+const MAX_CALLS_PER_ROW: usize = 8;
+/// Skips of one row whose call and bindings are looked at.
+const MAX_DETAILED_SKIPS_PER_ROW: u64 = 64;
 
 /// What identifies a guest pipeline across launches. `hash` equals the identity of its pipeline
 /// record in the shader input capture.
@@ -49,8 +55,10 @@ impl PipelineIdentity {
 /// Where in a command list a skip was recorded.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ListPosition {
-    /// Render pass number within the list, when the skip was inside one.
-    pub(crate) pass: Option<u32>,
+    /// Render passes begun in the list before the skip.
+    pub(crate) passes: u32,
+    /// Whether the last of them was still open.
+    pub(crate) in_pass: bool,
     /// Replayed operations recorded before the skip.
     pub(crate) op: usize,
 }
@@ -73,12 +81,24 @@ pub(crate) struct SkipRow {
     pub(crate) reason: &'static str,
     /// Skips recorded into command lists.
     pub(crate) recorded: u64,
+    /// How many of them were `ExecuteIndirect` calls.
+    pub(crate) indirect: u64,
     /// Skips in submitted lists, counted once per submission.
     pub(crate) submitted: u64,
     pub(crate) first: Option<SubmittedPosition>,
     pub(crate) last: Option<SubmittedPosition>,
-    /// Resources a skipped dispatch had bound for writing, as far as the CPU knows them.
+    /// Distinct skipped calls with their counts.
+    pub(crate) calls: Vec<String>,
+    /// Resources skipped dispatches had bound for writing, as far as the CPU knows them.
     pub(crate) writes: Vec<String>,
+    /// Bound root parameters of skipped dispatches.
+    pub(crate) roots: Vec<String>,
+    /// What kind of guest memory the root view addresses point into.
+    pub(crate) origins: Vec<String>,
+    /// Whether a skip had descriptor tables, which are read at submission.
+    pub(crate) has_tables: bool,
+    /// Which of the lists above are incomplete.
+    pub(crate) cut: bool,
 }
 
 /// Skips of one command list, waiting for its submission.
@@ -89,13 +109,36 @@ pub(crate) struct ListSkips {
     pub(crate) graphics: Option<Arc<PipelineIdentity>>,
     /// `(row, count, first position)`, one element per row.
     pub(crate) pending: Vec<(usize, u64, ListPosition)>,
+    /// `(row, guest address)` of root views, classified when the list is submitted.
+    pub(crate) addresses: Vec<(usize, u64)>,
+    /// `(row, table)` of skipped dispatches, whose UAV slots are read when the list is
+    /// submitted and the descriptors are the ones the GPU would have seen.
+    pub(crate) tables: Vec<(usize, PendingTable)>,
 }
 
 impl ListSkips {
-    pub(crate) fn add(&mut self, row: usize, at: ListPosition) {
+    /// Count a skip; `at` is only worked out for the first one of a row in this list.
+    pub(crate) fn add(&mut self, row: usize, at: impl FnOnce() -> ListPosition) {
         match self.pending.iter_mut().find(|(r, ..)| *r == row) {
             Some((_, count, _)) => *count += 1,
-            None => self.pending.push((row, 1, at)),
+            None => self.pending.push((row, 1, at())),
+        }
+    }
+
+    pub(crate) fn add_table(&mut self, row: usize, table: PendingTable) {
+        if self.tables.len() < MAX_ROOTS_PER_ROW
+            && !self
+                .tables
+                .iter()
+                .any(|(r, t)| *r == row && t.same_binding(&table))
+        {
+            self.tables.push((row, table));
+        }
+    }
+
+    pub(crate) fn add_address(&mut self, row: usize, guest_va: u64) {
+        if self.addresses.len() < MAX_ROOTS_PER_ROW && !self.addresses.contains(&(row, guest_va)) {
+            self.addresses.push((row, guest_va));
         }
     }
 }
@@ -142,12 +185,22 @@ pub(crate) fn any_skip() -> bool {
     ANY_SKIP.load(Ordering::Acquire)
 }
 
-/// Count one recorded skip. Returns its row, and whether its written resources are still wanted.
+/// What [`record`] wants done with a skip.
+pub(crate) struct Recorded {
+    pub(crate) row: usize,
+    /// Look at the call and its bindings.
+    pub(crate) wants_details: bool,
+    /// The first skip of this row: [`announce`] it once the details are in.
+    pub(crate) first: bool,
+}
+
+/// Count one recorded skip. `None` when the table is full.
 pub(crate) fn record(
     pipeline: Option<&Arc<PipelineIdentity>>,
     stage: &'static str,
     reason: &'static str,
-) -> Option<(usize, bool)> {
+    indirect: bool,
+) -> Option<Recorded> {
     ANY_SKIP.store(true, Ordering::Release);
     let mut ledger = ledger();
     let hash = pipeline.map(|p| p.hash);
@@ -162,16 +215,18 @@ pub(crate) fn record(
                 stage,
                 reason,
                 recorded: 0,
+                indirect: 0,
                 submitted: 0,
                 first: None,
                 last: None,
+                calls: Vec::new(),
                 writes: Vec::new(),
+                roots: Vec::new(),
+                origins: Vec::new(),
+                has_tables: false,
+                cut: false,
             });
-            let index = ledger.rows.len() - 1;
-            if index < MAX_FIRST_SKIP_LINES {
-                eprintln!("{}", describe(&ledger, &ledger.rows[index], "first skip"));
-            }
-            index
+            ledger.rows.len() - 1
         }
         None => {
             ledger.unlisted += 1;
@@ -180,34 +235,104 @@ pub(crate) fn record(
     };
     let row = &mut ledger.rows[index];
     row.recorded += 1;
-    Some((index, row.recorded <= MAX_WRITE_SCANS_PER_ROW))
+    row.indirect += u64::from(indirect);
+    Some(Recorded {
+        row: index,
+        wants_details: row.recorded <= MAX_DETAILED_SKIPS_PER_ROW,
+        first: row.recorded == 1 && index < MAX_FIRST_SKIP_LINES,
+    })
 }
 
-/// Add resources a skipped dispatch had bound for writing.
-pub(crate) fn add_writes(row: usize, writes: Vec<String>) {
-    if let Some(row) = ledger().rows.get_mut(row) {
-        for write in writes {
-            if row.writes.len() < MAX_WRITES_PER_ROW && !row.writes.contains(&write) {
-                row.writes.push(write);
+/// Add what one skipped call was and had bound.
+pub(crate) fn add_details(row: usize, call: String, bindings: Bindings, has_tables: bool) {
+    let mut ledger = ledger();
+    let Some(row) = ledger.rows.get_mut(row) else {
+        return;
+    };
+    row.has_tables |= has_tables;
+    let mut cut = bindings.cut;
+    let mut merge = |into: &mut Vec<String>, from: Vec<String>, limit: usize| {
+        for line in from {
+            if into.contains(&line) {
+                continue;
+            }
+            if into.len() < limit {
+                into.push(line);
+            } else {
+                cut = true;
             }
         }
+    };
+    merge(&mut row.calls, vec![call], MAX_CALLS_PER_ROW);
+    merge(&mut row.writes, bindings.writes, MAX_WRITES_PER_ROW);
+    merge(&mut row.roots, bindings.roots, MAX_ROOTS_PER_ROW);
+    row.cut |= cut;
+}
+
+/// Add what the descriptor tables of skipped dispatches point at.
+pub(crate) fn add_table_writes(row: usize, lines: Vec<String>) {
+    let mut ledger = ledger();
+    let Some(row) = ledger.rows.get_mut(row) else {
+        return;
+    };
+    for line in lines {
+        if row.writes.contains(&line) {
+            continue;
+        }
+        if row.writes.len() < MAX_WRITES_PER_ROW {
+            row.writes.push(line);
+        } else {
+            row.cut = true;
+        }
+    }
+}
+
+/// Add what the guest memory behind one root view address is.
+pub(crate) fn add_origin(row: usize, line: String) {
+    let mut ledger = ledger();
+    if let Some(row) = ledger.rows.get_mut(row)
+        && !row.origins.contains(&line)
+    {
+        if row.origins.len() < MAX_ROOTS_PER_ROW {
+            row.origins.push(line);
+        } else {
+            row.cut = true;
+        }
+    }
+}
+
+/// Print a row when it is first skipped, before any submission is known.
+pub(crate) fn announce(row: usize) {
+    let ledger = ledger();
+    if let Some(row) = ledger.rows.get(row) {
+        eprint!("{}", describe(&ledger, row, "first skip"));
     }
 }
 
 /// Stamp the skips of one submitted command list.
 pub(crate) fn submitted(pending: &[(usize, u64, ListPosition)], frame: u64, submission: u64) {
     let mut ledger = ledger();
-    for &(row, count, at) in pending {
-        if let Some(row) = ledger.rows.get_mut(row) {
+    let mut newly_submitted = Vec::new();
+    for &(index, count, at) in pending {
+        if let Some(row) = ledger.rows.get_mut(index) {
             let position = SubmittedPosition {
                 frame,
                 submission,
                 at,
             };
+            if row.first.is_none() && index < MAX_FIRST_SKIP_LINES {
+                newly_submitted.push(index);
+            }
             row.submitted += count;
             row.first.get_or_insert(position);
             row.last = Some(position);
         }
+    }
+    // The first skip line is printed before the descriptor tables can be read.
+    for index in newly_submitted {
+        let row = &ledger.rows[index];
+        eprint!("{}", describe(&ledger, row, "first submission"));
+        eprint!("{}", counts(row));
     }
     // A launch that is killed never reaches the exit report, so the table is also printed each
     // time the submitted total doubles.
@@ -237,39 +362,84 @@ fn stage_name(stage: ShaderStage) -> &'static str {
 
 fn position(at: Option<SubmittedPosition>) -> String {
     at.map_or_else(
-        || "not-submitted".to_owned(),
+        || "not submitted yet".to_owned(),
         |p| {
-            let pass = p.at.pass.map_or_else(|| "-".to_owned(), |v| v.to_string());
+            // Dispatches are never inside a render pass: the number says how far the list was.
+            let pass = if p.at.in_pass {
+                format!("in-pass:{}", p.at.passes)
+            } else {
+                format!("after-passes:{}", p.at.passes)
+            };
             format!(
-                "frame:{} submission:{} pass:{pass} op:{}",
+                "frame:{} submission:{} {pass} op:{}",
                 p.frame, p.submission, p.at.op
             )
         },
     )
 }
 
-/// One row with its shaders and, for dispatches, the written resources.
+/// One row with its shaders, calls and, for dispatches, bindings.
 fn describe(ledger: &Ledger, row: &SkipRow, label: &str) -> String {
     let pipeline = row
         .pipeline
         .as_ref()
         .map_or_else(|| "unknown".to_owned(), |p| hex(&p.hash));
     let mut out = format!(
-        "[nyxia-skip] {label} pipeline={pipeline} stage={} reason=\"{}\"",
+        "[nyxia-skip] {label} pipeline={pipeline} stage={} reason=\"{}\"\n",
         row.stage, row.reason
     );
     for (stage, digest) in row.pipeline.iter().flat_map(|p| &p.stages) {
-        let _ = write!(
+        // No refusal: this stage translated, and the pipeline failed for another reason.
+        let refusal = ledger
+            .refusals
+            .get(digest)
+            .map_or_else(|| "none".to_owned(), |r| format!("\"{r}\""));
+        let _ = writeln!(
             out,
-            "\n[nyxia-skip]   shader {}={}",
+            "[nyxia-skip]   shader {}={} refusal={refusal}",
             stage_name(*stage),
             hex(digest)
         );
-        if let Some(refusal) = ledger.refusals.get(digest) {
-            let _ = write!(out, " refusal=\"{refusal}\"");
+    }
+    for call in &row.calls {
+        let _ = writeln!(out, "[nyxia-skip]   call: {call}");
+    }
+    if row.stage == "compute" {
+        let tables_unread = row.has_tables && row.submitted == 0;
+        if tables_unread {
+            out.push_str("[nyxia-skip]   uav: descriptor tables are read at submission\n");
+        } else if row.writes.is_empty() {
+            out.push_str("[nyxia-skip]   uav: none known on the CPU\n");
+        }
+        for write in &row.writes {
+            let _ = writeln!(out, "[nyxia-skip]   uav: {write}");
+        }
+        if row.roots.is_empty() {
+            out.push_str("[nyxia-skip]   root: nothing bound\n");
+        }
+        for root in &row.roots {
+            let _ = writeln!(out, "[nyxia-skip]   root: {root}");
+        }
+        for origin in &row.origins {
+            let _ = writeln!(out, "[nyxia-skip]   origin: {origin}");
         }
     }
+    if row.cut {
+        out.push_str("[nyxia-skip]   lists cut: more calls, slots or parameters exist\n");
+    }
     out
+}
+
+fn counts(row: &SkipRow) -> String {
+    format!(
+        "[nyxia-skip]   recorded={} direct={} indirect={} submitted={} first=[{}] last=[{}]\n",
+        row.recorded,
+        row.recorded - row.indirect,
+        row.indirect,
+        row.submitted,
+        position(row.first),
+        position(row.last)
+    )
 }
 
 fn table(ledger: &Ledger) -> String {
@@ -280,23 +450,8 @@ fn table(ledger: &Ledger) -> String {
         ledger.unlisted
     );
     for row in &ledger.rows {
-        let _ = writeln!(out, "{}", describe(ledger, row, "row"));
-        let _ = writeln!(
-            out,
-            "[nyxia-skip]   recorded={} submitted={} first=[{}] last=[{}]",
-            row.recorded,
-            row.submitted,
-            position(row.first),
-            position(row.last)
-        );
-        if row.stage == "compute" {
-            let writes = if row.writes.is_empty() {
-                "none known on the CPU".to_owned()
-            } else {
-                row.writes.join("; ")
-            };
-            let _ = writeln!(out, "[nyxia-skip]   writes: {writes}");
-        }
+        out.push_str(&describe(ledger, row, "row"));
+        out.push_str(&counts(row));
     }
     out
 }

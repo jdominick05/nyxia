@@ -286,6 +286,7 @@ pub(super) fn record_root_table(
         start_slot,
         ranges,
     ) else {
+        phase.unbound_tables.insert(param_index, (heap, start_slot));
         return;
     };
     let xbox_ranges = obj.state.is_xbox.then(|| desc_ranges.clone());

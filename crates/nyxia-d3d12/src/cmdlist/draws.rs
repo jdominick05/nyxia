@@ -1,6 +1,7 @@
 //! Pipeline binds, IA/OM/RS state, `RECTLIST`/`QUADLIST` lowering, and draw/dispatch handlers.
 
 use super::recording::BoundGraphicsPso;
+use super::recording::SkippedCall;
 use crate::heap::CpuDescriptorSlot;
 use crate::pipeline::{ID3D12PipelineState, PipelineKind};
 use crate::resource::DirtyState;
@@ -448,7 +449,10 @@ pub(super) unsafe extern "win64" fn cmd_draw_instanced(
     if let Some(info) = rec.unavailable_graphics_pso {
         crate::trace::record_unavailable_pso_draw_skipped();
         crate::trace::trace_unavailable_pso_skipped("draw", info.ordinal, info.stage, info.reason);
-        rec.note_skip(false, info);
+        rec.note_skip(&obj.state, false, SkippedCall::Draw {
+ vertices: vertex_count_per_instance,
+ instances: instance_count,
+ }, info);
         if crate::frame_inspect::is_capturing() {
             rec.record_frame_inspect_skip("unavailable_pso_draws", info.ordinal, info.reason);
         }
@@ -646,7 +650,10 @@ pub(super) unsafe extern "win64" fn cmd_draw_indexed_instanced(
             info.stage,
             info.reason,
         );
-        rec.note_skip(false, info);
+        rec.note_skip(&obj.state, false, SkippedCall::DrawIndexed {
+ indices: index_count_per_instance,
+ instances: instance_count,
+ }, info);
         if crate::frame_inspect::is_capturing() {
             rec.record_frame_inspect_skip("unavailable_pso_draws", info.ordinal, info.reason);
         }
@@ -886,7 +893,15 @@ pub(super) unsafe fn cmd_dispatch_inner(
             info.stage,
             info.reason,
         );
-        rec.note_skip(true, info);
+        rec.note_skip(
+            &obj.state,
+            true,
+            SkippedCall::Dispatch {
+                groups: [x, y, z],
+                flags: dispatch_x_flags,
+            },
+            info,
+        );
         if crate::frame_inspect::is_capturing() {
             rec.record_frame_inspect_skip("unavailable_pso_dispatches", info.ordinal, info.reason);
         }

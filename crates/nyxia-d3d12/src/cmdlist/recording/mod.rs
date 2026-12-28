@@ -2,6 +2,8 @@
 
 mod draw_dispatch;
 mod skips;
+pub(in crate::cmdlist) use skips::SkippedCall;
+pub(crate) use skips::{Bindings, PendingTable, SkipTextures};
 mod state;
 
 pub(crate) use state::recheck_loop3_late_writes;
@@ -546,6 +548,9 @@ pub(super) struct PhaseRootState {
     /// while preserving full `unbounded_psb_bitcast` and slab-bounds validation.
     pub(super) rebar_coherent_descriptors: HashSet<u32>,
     pub(super) tables: HashMap<u32, BoundTable>,
+    /// Heap and first slot of tables the host could not bind, such as unbounded ranges; kept
+    /// only so that the skipped-work log can still look at their slots.
+    pub(super) unbound_tables: HashMap<u32, (Arc<HeapEntry>, u32)>,
     pub(super) dirty: bool,
 }
 
@@ -561,6 +566,7 @@ impl PhaseRootState {
         self.verified_bounded_descriptors.clear();
         self.rebar_coherent_descriptors.clear();
         self.tables.clear();
+        self.unbound_tables.clear();
         self.dirty = false;
     }
 

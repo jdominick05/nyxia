@@ -787,3 +787,43 @@ fn a_link_into_a_git_working_tree_is_refused() {
         Err(ShaderCaptureError::InsideGitTree)
     ));
 }
+
+#[test]
+fn a_pipeline_dropped_once_and_captured_later_leaves_the_capture_complete() {
+    let dir = TempDir::new("redrop");
+    let (cache, capture) = ready(
+        &dir.0,
+        ShaderCaptureLimits {
+            max_queued_bytes: 0,
+            ..ShaderCaptureLimits::default()
+        },
+    );
+    let rs = root_sig();
+    let record = |tag: u32| {
+        let vs = spirv_blob(tag);
+        cache.record_pipeline(
+            CapturePipelineKind::Graphics,
+            &rs,
+            &[(ShaderStage::Vertex, &vs)],
+        );
+    };
+    // With no queue budget, the second pipeline finds the first one still waiting.
+    capture.pause(true);
+    record(1);
+    record(2);
+    assert_eq!(capture.summary().dropped_pipelines, 1);
+    capture.pause(false);
+    let summary = capture.flush();
+    assert_eq!(summary.pipelines_missing, 1, "{summary}");
+    assert!(!summary.complete(), "{summary}");
+
+    record(2);
+    let summary = capture.flush();
+    assert_eq!(summary.dropped_pipelines, 1, "{summary}");
+    assert_eq!(
+        (summary.pipelines, summary.pipelines_missing),
+        (2, 0),
+        "{summary}"
+    );
+    assert!(summary.complete(), "{summary}");
+}

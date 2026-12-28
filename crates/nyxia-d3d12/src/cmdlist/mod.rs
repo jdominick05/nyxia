@@ -96,6 +96,7 @@ pub(crate) use readback::{
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use recording::COMPUTE_SEGMENT_MAX_DISPATCHES;
 pub(crate) use recording::recheck_loop3_late_writes;
+pub(crate) use recording::{Bindings, PendingTable, SkipTextures};
 pub(crate) use recording::{PendingBottomOfPipeWrite, PendingGuestUmaCopy, ReplayOp};
 pub(crate) use shadow_arena::walk_shadow_arenas;
 pub use shadow_arena::{
@@ -1151,6 +1152,8 @@ pub struct CommandListState {
     pub rt_control: Arc<crate::rt_control::RtControlState>,
     /// Optional device-scoped internal RT GPU timestamp collector (`#937`).
     pub rt_timestamps: Option<Arc<crate::rt_control::RtTimestampCollector>>,
+    /// Where the skipped-work log finds the texture behind a view.
+    skip_textures: std::sync::OnceLock<SkipTextures>,
     /// Device-scoped retained GPU-only shadow arena owner (`#1015`), attached by `DeviceState`.
     shadow_arena: std::sync::OnceLock<Arc<ShadowArenaOwner>>,
     /// Device-scoped lazy `u32[8]` software BVH telemetry counter buffer (`#1019`), attached by
@@ -2476,6 +2479,7 @@ fn new_command_list_with_vtbl_and_allocator(
             va_table,
             rt_control,
             rt_timestamps,
+            skip_textures: std::sync::OnceLock::new(),
             shadow_arena: std::sync::OnceLock::new(),
             bvh_telemetry: std::sync::OnceLock::new(),
             is_xbox,

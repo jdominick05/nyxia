@@ -100,6 +100,8 @@ pub struct ShaderCaptureSummary {
     pub unique_inputs: u64,
     /// Refused inputs in the directory whose shader bytes are there too.
     pub refused_with_bytes: u64,
+    /// Pipelines dropped at the queue limit and not written by a later attempt.
+    pub pipelines_missing: u64,
     /// Pipelines and refusals whose bytes are not on disk. After [`ShaderCapture::flush`] this
     /// is checked against the files themselves.
     pub records_without_bytes: u64,
@@ -117,7 +119,7 @@ impl ShaderCaptureSummary {
     /// Shaders that should be on disk and are not.
     #[must_use]
     pub fn missing_bytes(&self) -> u64 {
-        self.inputs_missing + self.records_without_bytes
+        self.inputs_missing + self.pipelines_missing + self.records_without_bytes
     }
 
     /// Everything dropped or failed, whether or not a later attempt made up for it.
@@ -126,10 +128,11 @@ impl ShaderCaptureSummary {
         self.dropped_queue + self.dropped_pipelines + self.dropped_disk_limit + self.write_errors
     }
 
-    /// Whether everything this process saw is on disk. Meaningful after a flush.
+    /// Whether everything this process saw is on disk now, whatever was dropped on the way.
+    /// Meaningful after a flush.
     #[must_use]
     pub fn complete(&self) -> bool {
-        !self.flush_timed_out && self.missing_bytes() == 0 && self.dropped_pipelines == 0
+        !self.flush_timed_out && self.missing_bytes() == 0
     }
 }
 
@@ -140,7 +143,8 @@ impl std::fmt::Display for ShaderCaptureSummary {
             "requests={} unique_inputs={} refused_with_bytes={} missing_bytes={} dropped={} \
              bytes_on_disk={} (captured={} refused={} duplicates={} pipelines={} \
              dropped_queue={} dropped_pipelines={} dropped_disk_limit={} write_errors={} \
-             inputs_missing={} records_without_bytes={} queued_messages={} queued_bytes={})",
+             inputs_missing={} pipelines_missing={} records_without_bytes={} queued_messages={} \
+             queued_bytes={})",
             self.requests,
             self.unique_inputs,
             self.refused_with_bytes,
@@ -156,6 +160,7 @@ impl std::fmt::Display for ShaderCaptureSummary {
             self.dropped_disk_limit,
             self.write_errors,
             self.inputs_missing,
+            self.pipelines_missing,
             self.records_without_bytes,
             self.queued_messages,
             self.queued_bytes,
@@ -183,6 +188,8 @@ struct Shared {
     seen_pipelines: Mutex<HashSet<[u8; 32]>>,
     seen_blobs: Mutex<HashSet<[u8; 32]>>,
     missing: Mutex<HashSet<([u8; 32], u8)>>,
+    /// Pipeline records dropped before they reached the writer.
+    missing_pipelines: Mutex<HashSet<[u8; 32]>>,
     queued_bytes: AtomicUsize,
     captured: AtomicU64,
     duplicates: AtomicU64,
@@ -232,6 +239,7 @@ impl Shared {
             dropped_disk_limit: self.dropped_disk.load(Ordering::Relaxed),
             write_errors: self.write_errors.load(Ordering::Relaxed),
             inputs_missing: lock(&self.missing).len() as u64,
+            pipelines_missing: lock(&self.missing_pipelines).len() as u64,
             refused: self.refused.load(Ordering::Relaxed),
         }
     }
@@ -519,6 +527,7 @@ impl ShaderCapture {
             self.shared
                 .dropped_pipelines
                 .fetch_add(1, Ordering::Relaxed);
+            lock(&self.shared.missing_pipelines).insert(id);
             lock(&self.shared.seen_pipelines).remove(&id);
             let mut seen = lock(&self.shared.seen_blobs);
             for digest in digests {
@@ -661,6 +670,7 @@ impl Writer {
                 if record.stages.iter().all(|(_, b)| self.blobs.contains(b)) {
                     self.pipelines.insert(*id);
                     seen_pipelines.insert(*id);
+                    lock(&self.shared.missing_pipelines).remove(id);
                 }
             }
         }
@@ -979,6 +989,8 @@ impl Writer {
                 lost = Some(loss);
             }
         }
+        // From here the writer accounts for it, as pending or written.
+        lock(&self.shared.missing_pipelines).remove(&id);
         if self.pipelines.contains(&id) {
             return;
         }
