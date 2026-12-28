@@ -36,6 +36,11 @@ const TRANSLATOR_FILES: &[(&str, SourceBucket)] = &[
     ("src/dxbc/tests.rs", SourceBucket::DxbcSm45),
     // DxilHeader: DXIL program header parser shared by DXIL and NOBC/FSSM.
     ("src/dxil/mod.rs", SourceBucket::DxilHeader),
+    // Telemetry values compiled into both DXIL and FSSM modules.
+    (
+        "src/rt_control/telemetry_layout.rs",
+        SourceBucket::DxilHeader,
+    ),
     // Dxil: DXIL bitcode parser, IR, lowering, CFG, console ALU/mem, and scanner.
     ("src/dxil/audit.rs", SourceBucket::Dxil),
     ("src/dxil/bitcode", SourceBucket::Dxil),

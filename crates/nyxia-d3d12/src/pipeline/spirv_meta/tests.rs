@@ -2390,45 +2390,108 @@ fn fva_miss_sample_helper_verifier_accepts_valid_and_rejects_bad_offset_or_missi
         .is_empty()
     };
 
+    use crate::rt_control::{
+        FVA_SAMPLE_BUCKETS, FVA_TELEMETRY_SUBRING_COUNT, FvaSamplePath, FvaSampleRings,
+    };
+    let cap = u32::try_from(FVA_TELEMETRY_SUBRING_COUNT).expect("slots");
+    let module = |r: FvaSampleRings, cap: u32, field2: u64, skip: bool| {
+        build_module(
+            r.read_cursor,
+            r.write_cursor,
+            cap,
+            r.read_base,
+            r.write_base,
+            field2,
+            skip,
+        )
+    };
+    for path in FvaSamplePath::ALL {
+        for bucket in 0..FVA_SAMPLE_BUCKETS {
+            assert!(
+                check(&module(path.rings(bucket), cap, 8, false)),
+                "{path:?} bucket {bucket}"
+            );
+        }
+    }
+    let good = FvaSamplePath::Dxil.rings(0);
+    for (label, other) in [
+        ("another bucket", FvaSamplePath::Dxil.rings(1)),
+        ("another path", FvaSamplePath::Fssm.rings(0)),
+    ] {
+        for (field, mixed) in [
+            (
+                "read base",
+                FvaSampleRings {
+                    read_base: other.read_base,
+                    ..good
+                },
+            ),
+            (
+                "write base",
+                FvaSampleRings {
+                    write_base: other.write_base,
+                    ..good
+                },
+            ),
+            (
+                "write cursor",
+                FvaSampleRings {
+                    write_cursor: other.write_cursor,
+                    ..good
+                },
+            ),
+        ] {
+            assert!(
+                !check(&module(mixed, cap, 8, false)),
+                "{field} of {label} must be rejected"
+            );
+        }
+    }
+    for (label, bad) in [
+        (
+            "swapped cursors",
+            FvaSampleRings {
+                read_cursor: good.write_cursor,
+                write_cursor: good.read_cursor,
+                ..good
+            },
+        ),
+        (
+            "swapped bases",
+            FvaSampleRings {
+                read_base: good.write_base,
+                write_base: good.read_base,
+                ..good
+            },
+        ),
+        (
+            "base off by a word",
+            FvaSampleRings {
+                write_base: good.write_base + 4,
+                ..good
+            },
+        ),
+        (
+            "cursor on a counter",
+            FvaSampleRings {
+                read_cursor: 64,
+                ..good
+            },
+        ),
+    ] {
+        assert!(!check(&module(bad, cap, 8, false)), "{label}");
+    }
     assert!(
-        check(&build_module(80, 84, 4, 96, 160, 8, false)),
-        "valid split-ring sample helper"
+        !check(&module(good, cap + 1, 8, false)),
+        "one slot too many must be rejected"
     );
     assert!(
-        !check(&build_module(84, 80, 4, 96, 160, 8, false)),
-        "swapped cursor offsets must be rejected"
-    );
-    assert!(
-        !check(&build_module(88, 84, 4, 96, 160, 8, false)),
-        "bad read cursor offset must be rejected"
-    );
-    assert!(
-        !check(&build_module(80, 88, 4, 96, 160, 8, false)),
-        "bad write cursor offset must be rejected"
-    );
-    assert!(
-        !check(&build_module(80, 84, 4, 160, 96, 8, false)),
-        "swapped sub-ring bases must be rejected"
-    );
-    assert!(
-        !check(&build_module(80, 84, 4, 96, 164, 8, false)),
-        "bad write sub-ring base must be rejected"
-    );
-    assert!(
-        !check(&build_module(80, 84, 5, 96, 160, 8, false)),
-        "oversized sub-ring cap (5) must be rejected"
-    );
-    assert!(
-        !check(&build_module(80, 84, 8, 96, 160, 8, false)),
-        "old unsplit cap (8) must be rejected"
-    );
-    assert!(
-        !check(&build_module(80, 84, 4, 96, 160, 12, false)),
+        !check(&module(good, cap, 12, false)),
         "bad field offset must be rejected"
     );
     assert!(
-        !check(&build_module(80, 84, 4, 96, 160, 8, true)),
-        "missing slot < 4 guard branch must be rejected"
+        !check(&module(good, cap, 8, true)),
+        "missing ring guard branch must be rejected"
     );
 }
 

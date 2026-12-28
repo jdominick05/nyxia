@@ -669,7 +669,7 @@ pub(crate) struct FvaPathMissesSummary {
 ///
 /// Slots `[0..16]` match upstream `gfx10-spv` `BvhTelemetry::CountersAt` (`gantry#236`);
 /// slots `[16..20]` report Nyxia `F_va` read/null/write misses and write-protect drops alongside
-/// derived `fva_nonzero_read_misses` / `fva_read_misses_non_bvh` and up to 16 non-zero missed-VA
+/// derived `fva_nonzero_read_misses` / `fva_read_misses_non_bvh` and up to 128 non-zero missed-VA
 /// samples when recorded. Per-device counters are cumulative `u32` device-scope atomics since
 /// device creation and may wrap on very long runs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

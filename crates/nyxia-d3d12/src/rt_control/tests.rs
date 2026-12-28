@@ -1992,21 +1992,17 @@ fn bvh_telemetry_buffer_lazy_alloc_bda_injection_and_readback() {
         &[(2, vec![bda as u32, (bda >> 32) as u32])]
     );
 
-    // Decode full 384-byte telemetry block: Gantry [0..16] + Nyxia F_va [16..20]
-    // + DXIL cursors [20..22] + FSSM cursors [22..24] + DXIL samples [24..56]
-    // + FSSM samples [56..88] (#1140, #1143).
-    assert_eq!(BVH_TELEMETRY_BUFFER_BYTES, 384);
+    // Decode a full counter block: Gantry [0..16] + Nyxia F_va [16..20] + the sample cursors and
+    // rings of both paths (#1140, #1143).
+    assert_eq!(BVH_TELEMETRY_BUFFER_BYTES, 2400);
+    const BLOCK: usize = BVH_TELEMETRY_BUFFER_BYTES as usize;
     let sample_words: [u32; 20] = [
         11, 22, 33, 14, 19, 3, 7, 9, 41, 42, 43, 44, 45, 46, 47, 48, 25, 6, 8, 12,
     ];
-    let mut injected = [0u8; 384];
+    let mut injected = [0u8; BLOCK];
     for (i, w) in sample_words.into_iter().enumerate() {
         injected[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
     }
-    // Independent sub-ring cursors: read cursor = 1000, write cursor = 384 -> clamped to
-    // 4 read + 4 write = 8 total samples without write drops starving read misses (#1143).
-    injected[80..84].copy_from_slice(&1000u32.to_le_bytes());
-    injected[84..88].copy_from_slice(&384u32.to_le_bytes());
     let sample_r0 = FvaMissSample {
         path: crate::rt_control::FvaSamplePath::Dxil,
         guest_va: 0x0000_0001_2345_6780,
@@ -2021,7 +2017,7 @@ fn bvh_telemetry_buffer_lazy_alloc_bda_injection_and_readback() {
         kind: FVA_MISS_KIND_NONZERO_READ_MISS,
         access_bytes: 8,
         site: 22,
-        shader_tag: 0xA000_0002,
+        shader_tag: 0xA000_0011,
     };
     let sample_w0 = FvaMissSample {
         path: crate::rt_control::FvaSamplePath::Dxil,
@@ -2037,7 +2033,7 @@ fn bvh_telemetry_buffer_lazy_alloc_bda_injection_and_readback() {
         kind: FVA_MISS_KIND_UNMAPPED_WRITE_MISS,
         access_bytes: 16,
         site: 44,
-        shader_tag: 0xA000_0004,
+        shader_tag: 0xA000_0013,
     };
     let fssm_read = FvaMissSample {
         path: crate::rt_control::FvaSamplePath::Fssm,
@@ -2048,8 +2044,24 @@ fn bvh_telemetry_buffer_lazy_alloc_bda_injection_and_readback() {
         path: crate::rt_control::FvaSamplePath::Fssm,
         ..sample_w0
     };
-    let write_sample_at = |buf: &mut [u8; 384], base_off: usize, idx: usize, s: FvaMissSample| {
-        let base = base_off + idx * 16;
+    // A second DXIL shader, in another bucket.
+    let other_shader = FvaMissSample {
+        shader_tag: 0xA000_0005,
+        ..sample_r0
+    };
+    // Put a sample in slot `slot` of its ring and say the ring's cursor reached `cursor`.
+    let write_sample_at = |buf: &mut [u8; BLOCK], slot: usize, cursor: u32, s: FvaMissSample| {
+        let rings = s
+            .path
+            .rings(crate::rt_control::fva_sample_bucket(s.shader_tag));
+        let (cursor_at, base) = if s.kind == FVA_MISS_KIND_NONZERO_READ_MISS {
+            (rings.read_cursor, rings.read_base)
+        } else {
+            (rings.write_cursor, rings.write_base)
+        };
+        let cursor_at = cursor_at as usize;
+        buf[cursor_at..cursor_at + 4].copy_from_slice(&cursor.to_le_bytes());
+        let base = base as usize + slot * 16;
         buf[base..base + 4].copy_from_slice(&(s.guest_va as u32).to_le_bytes());
         buf[base + 4..base + 8].copy_from_slice(&((s.guest_va >> 32) as u32).to_le_bytes());
         buf[base + 8..base + 12].copy_from_slice(
@@ -2057,23 +2069,27 @@ fn bvh_telemetry_buffer_lazy_alloc_bda_injection_and_readback() {
         );
         buf[base + 12..base + 16].copy_from_slice(&s.shader_tag.to_le_bytes());
     };
-    write_sample_at(&mut injected, 96, 0, sample_r0);
-    write_sample_at(&mut injected, 96, 1, sample_r1);
-    write_sample_at(&mut injected, 160, 0, sample_w0);
-    write_sample_at(&mut injected, 160, 1, sample_w1);
-    injected[88..92].copy_from_slice(&1u32.to_le_bytes());
-    injected[92..96].copy_from_slice(&1u32.to_le_bytes());
-    write_sample_at(&mut injected, 224, 0, fssm_read);
-    write_sample_at(&mut injected, 288, 0, fssm_write);
+    // Cursors past the two slots of a ring clamp without starving any other ring.
+    write_sample_at(&mut injected, 0, 1000, sample_r0);
+    write_sample_at(&mut injected, 1, 1000, sample_r1);
+    write_sample_at(&mut injected, 0, 1, other_shader);
+    write_sample_at(&mut injected, 0, 384, sample_w0);
+    write_sample_at(&mut injected, 1, 384, sample_w1);
+    write_sample_at(&mut injected, 0, 1, fssm_read);
+    write_sample_at(&mut injected, 0, 1, fssm_write);
     *host.inject_bytes.lock().unwrap() = Some(injected);
     let snap = buf.readback().expect("readback ok");
     let mut expected_samples = [FvaMissSample::default(); FVA_TELEMETRY_SAMPLE_COUNT];
-    expected_samples[0] = sample_r0;
-    expected_samples[1] = sample_r1;
-    expected_samples[4] = sample_w0;
-    expected_samples[5] = sample_w1;
-    expected_samples[8] = fssm_read;
-    expected_samples[9] = fssm_write;
+    let expected = [
+        sample_r0,
+        sample_r1,
+        other_shader,
+        sample_w0,
+        sample_w1,
+        fssm_read,
+        fssm_write,
+    ];
+    expected_samples[..expected.len()].copy_from_slice(&expected);
     assert_eq!(
         snap,
         BvhTelemetrySnapshot {
@@ -2097,10 +2113,10 @@ fn bvh_telemetry_buffer_lazy_alloc_bda_injection_and_readback() {
             fva_wp_dropped_writes: 6,
             fva_write_misses_unmapped: 8,
             fva_null_read_misses: 12,
-            fva_miss_sample_count: 10,
+            fva_miss_sample_count: 7,
             fva_miss_samples: expected_samples,
             fva_path_misses: crate::rt_control::FvaPathMisses {
-                dxil_read: 1000,
+                dxil_read: 1001,
                 dxil_write: 384,
                 fssm_read: 1,
                 fssm_write: 1,
@@ -2109,11 +2125,11 @@ fn bvh_telemetry_buffer_lazy_alloc_bda_injection_and_readback() {
     );
     assert_eq!(snap.fva_read_misses_non_bvh(), 16);
     assert_eq!(snap.fva_nonzero_read_misses(), 13);
-    assert_eq!(snap.fva_miss_samples_slice().len(), 10);
-    assert_eq!(snap.fva_miss_samples_slice()[8], fssm_read);
-    assert_eq!(snap.fva_miss_samples_slice()[9], fssm_write);
-    // Full DXIL rings on one side of a merge leave the FSSM rings their own room.
+    assert_eq!(snap.fva_miss_samples_slice(), expected);
+    // A merge fills each ring to its own capacity: the two full DXIL rings take nothing more, the
+    // others take the second copy.
     let merged = snap.saturating_add(snap);
+    assert_eq!(merged.fva_miss_sample_count, 10);
     assert_eq!(
         merged
             .fva_miss_samples_slice()
@@ -2122,13 +2138,8 @@ fn bvh_telemetry_buffer_lazy_alloc_bda_injection_and_readback() {
             .count(),
         4
     );
-    assert_eq!(merged.fva_miss_sample_count, 12);
-    assert_eq!(merged.fva_path_misses.dxil_read, 2000);
+    assert_eq!(merged.fva_path_misses.dxil_read, 2002);
     assert_eq!(merged.fva_path_misses.fssm_write, 2);
-    assert_eq!(snap.fva_miss_samples_slice()[0], sample_r0);
-    assert_eq!(snap.fva_miss_samples_slice()[1], sample_r1);
-    assert_eq!(snap.fva_miss_samples_slice()[4], sample_w0);
-    assert_eq!(snap.fva_miss_samples_slice()[5], sample_w1);
     let sample1 = sample_w0;
     assert_eq!(snap.to_words(), sample_words);
     assert!(!snap.is_zero());
@@ -2188,7 +2199,7 @@ fn bvh_telemetry_buffer_lazy_alloc_bda_injection_and_readback() {
         .fva_nonzero_read_misses(),
         0
     );
-    let mut raw_le = [0u8; 384];
+    let mut raw_le = [0u8; BLOCK];
     raw_le[24..28].copy_from_slice(&0x1234_5678u32.to_le_bytes());
     raw_le[28..32].copy_from_slice(&0x9ABC_DEF0u32.to_le_bytes());
     raw_le[32..36].copy_from_slice(&0x0102_0304u32.to_le_bytes());
@@ -2197,11 +2208,10 @@ fn bvh_telemetry_buffer_lazy_alloc_bda_injection_and_readback() {
     raw_le[68..72].copy_from_slice(&0x3333_4444u32.to_le_bytes());
     raw_le[72..76].copy_from_slice(&0x5555_6666u32.to_le_bytes());
     raw_le[76..80].copy_from_slice(&0x0000_2222u32.to_le_bytes());
-    raw_le[84..88].copy_from_slice(&1u32.to_le_bytes());
     write_sample_at(
         &mut raw_le,
-        160,
         0,
+        1,
         FvaMissSample {
             path: crate::rt_control::FvaSamplePath::Dxil,
             guest_va: 0x0000_0003_DEAD_BEE0,
@@ -2268,9 +2278,8 @@ fn bvh_telemetry_buffer_lazy_alloc_bda_injection_and_readback() {
     host.fail_readback_copy.store(false, Ordering::Relaxed);
     let logger_buf = BvhTelemetryBuffer::new_isolated(Arc::clone(&host) as Arc<dyn HostGpu>);
     assert!(logger_buf.ensure_bda(true).is_some());
-    let mut one_shot_raw = [0u8; 384];
-    one_shot_raw[80..84].copy_from_slice(&1u32.to_le_bytes());
-    write_sample_at(&mut one_shot_raw, 96, 0, sample_r0);
+    let mut one_shot_raw = [0u8; BLOCK];
+    write_sample_at(&mut one_shot_raw, 0, 1, sample_r0);
     *host.inject_bytes.lock().unwrap() = Some(one_shot_raw);
     let allow_log = Arc::new(AtomicBool::new(false));
     let log_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -4275,9 +4284,7 @@ fn capture_sampling_waits_for_a_baseline_it_can_read() {
 
 #[test]
 fn a_capture_empties_the_miss_sample_rings_so_it_gets_its_own() {
-    use crate::rt_control::{
-        FVA_MISS_KIND_NONZERO_READ_MISS, FVA_TELEMETRY_OFFSET_SAMPLES_BASE, FvaMissSample,
-    };
+    use crate::rt_control::{FVA_MISS_KIND_NONZERO_READ_MISS, FvaMissSample, FvaSamplePath};
 
     let host = MockBvhTelemetryHost::new_with_global_barriers(true);
     let buf = BvhTelemetryBuffer::new_isolated(Arc::clone(&host) as Arc<dyn HostGpu>);
@@ -4293,8 +4300,9 @@ fn a_capture_empties_the_miss_sample_rings_so_it_gets_its_own() {
         block[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     };
     put(64, 9);
-    put(80, 1);
-    let slot = FVA_TELEMETRY_OFFSET_SAMPLES_BASE as usize;
+    let rings = FvaSamplePath::Fssm.rings(crate::rt_control::fva_sample_bucket(tag));
+    put(rings.read_cursor as usize, 1);
+    let slot = rings.read_base as usize;
     put(slot, 0x40);
     put(
         slot + 8,

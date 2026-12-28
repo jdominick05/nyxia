@@ -1042,7 +1042,8 @@ impl SpirvEditor {
     /// Emit the FSSM path's missed-VA sample writer: the DXIL one instruction for instruction
     /// (`va_table_guard` matches it exactly), writing to the FSSM rings.
     fn emit_fva_miss_sample_helper_fn(&mut self, shader_tag: u32) -> Option<u32> {
-        let rings = crate::rt_control::FvaSamplePath::Fssm.rings();
+        let rings = crate::rt_control::FvaSamplePath::Fssm
+            .rings(crate::rt_control::fva_sample_bucket(shader_tag));
         let ty_u64 = self.ensure_u64_type();
         let ptr_psb_u32 = self.ensure_ptr_psb_u32();
         let ty_u32 = self.ty_u32;

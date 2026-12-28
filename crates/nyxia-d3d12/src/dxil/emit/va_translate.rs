@@ -138,7 +138,7 @@ fn emit_fva_miss_sample_helper(
     ptr_psb_u32: u32,
     c_u32_0: u32,
     c_u32_1: u32,
-    c_u32_4: u32,
+    c_u32_slots: u32,
     c_u32_28: u32,
     c_u64_4: u32,
     c_u64_8: u32,
@@ -249,7 +249,11 @@ fn emit_fva_miss_sample_helper(
         OP_ATOMIC_I_ADD,
         &[ty_u32, slot, cursor_ptr, c_u32_1, c_u32_0, c_u32_1],
     );
-    SpvBuilder::emit(&mut w, OP_U_LESS_THAN, &[ty_bool, in_ring, slot, c_u32_4]);
+    SpvBuilder::emit(
+        &mut w,
+        OP_U_LESS_THAN,
+        &[ty_bool, in_ring, slot, c_u32_slots],
+    );
     SpvBuilder::emit(&mut w, OP_SELECTION_MERGE, &[lbl_inner_merge, 0]);
     SpvBuilder::emit(
         &mut w,
@@ -390,21 +394,13 @@ pub(super) fn emit_va_translate_helper(
         );
         let c_u64_null_read_miss =
             emit_u64_c(b, crate::rt_control::FVA_TELEMETRY_OFFSET_NULL_READ_MISSES);
-        let c_u64_read_sample_cursor = emit_u64_c(
-            b,
-            crate::rt_control::FVA_TELEMETRY_OFFSET_READ_SAMPLE_CURSOR,
-        );
-        let c_u64_write_sample_cursor = emit_u64_c(
-            b,
-            crate::rt_control::FVA_TELEMETRY_OFFSET_WRITE_SAMPLE_CURSOR,
-        );
-        let c_u64_read_samples_base =
-            emit_u64_c(b, crate::rt_control::FVA_TELEMETRY_OFFSET_SAMPLES_BASE);
-        let c_u64_write_samples_base = emit_u64_c(
-            b,
-            crate::rt_control::FVA_TELEMETRY_OFFSET_WRITE_SAMPLES_BASE,
-        );
-        let c_u32_4 = get_u32_c(b, crate::rt_control::FVA_TELEMETRY_SUBRING_COUNT as u32);
+        let rings = crate::rt_control::FvaSamplePath::Dxil
+            .rings(crate::rt_control::fva_sample_bucket(shader_tag));
+        let c_u64_read_sample_cursor = emit_u64_c(b, rings.read_cursor);
+        let c_u64_write_sample_cursor = emit_u64_c(b, rings.write_cursor);
+        let c_u64_read_samples_base = emit_u64_c(b, rings.read_base);
+        let c_u64_write_samples_base = emit_u64_c(b, rings.write_base);
+        let c_u32_slots = get_u32_c(b, crate::rt_control::FVA_TELEMETRY_SUBRING_COUNT as u32);
         let c_u32_28 = get_u32_c(b, 28);
         let c_u32_kind_read = get_u32_c(
             b,
@@ -434,7 +430,7 @@ pub(super) fn emit_va_translate_helper(
             ptr_psb_u32,
             c_u32_0,
             c_u32_1,
-            c_u32_4,
+            c_u32_slots,
             c_u32_28,
             c_u64_4,
             c_u64_8,

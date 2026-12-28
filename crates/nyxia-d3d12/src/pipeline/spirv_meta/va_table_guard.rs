@@ -393,8 +393,8 @@ pub(super) fn find_verified_fva_miss_sample_fns(
         }
 
         // Block 1 (%do_sample): `is_read = (kind_access >> 28) == 1`, cursor atomic at
-        // `select(is_read, read_cursor, write_cursor)` of one translation path (DXIL `80`/`84`,
-        // FSSM `88`/`92`), `slot < 4`, nested selection.
+        // `select(is_read, read_cursor, write_cursor)` of one bucket of one translation path,
+        // `slot < FVA_TELEMETRY_SUBRING_COUNT`, nested selection.
         let Some(do_insts) = blocks.get(&do_lbl) else {
             continue;
         };
@@ -444,7 +444,10 @@ pub(super) fn find_verified_fva_miss_sample_fns(
                         let cursors = (const_u64_val(ops[3]), const_u64_val(ops[4]));
                         rings = crate::rt_control::FvaSamplePath::ALL
                             .into_iter()
-                            .map(crate::rt_control::FvaSamplePath::rings)
+                            .flat_map(|path| {
+                                (0..crate::rt_control::FVA_SAMPLE_BUCKETS)
+                                    .map(move |bucket| path.rings(bucket))
+                            })
                             .find(|r| cursors == (Some(r.read_cursor), Some(r.write_cursor)));
                         if rings.is_none() {
                             do_ok = false;
