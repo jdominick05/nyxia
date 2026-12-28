@@ -876,6 +876,13 @@ def classify_gpu_faults(
                     "runtime_device_lost_pre_done",
                     f"DeviceLost occurred before frame_inspect action=done (line {fi_done_line_idx})",
                 )
+            # Strictly after frame_inspect action=done with exit_after_capture=true and clean
+            # counters (completed == submitted, psb_faults == 0, zero [vk-fault]):
+            # - direct/copy flush_uploads and Signal teardown stages are expected during exit.
+            # - copy-queue (type=2) ExecuteCommandLists submit (resubmitted=false) can also log
+            #   after summary.json has already been snapshotted at action=done (or on pre-counter
+            #   lazy timeline-init failure); any pre-snapshot submit failure leaves
+            #   completed < submitted and fails earlier at Step 4 (runtime_submission_lost).
             has_non_teardown_dl = any(
                 ev.get("stage") in ("reaper_failed", "replay")
                 or ev.get("resubmitted") is True

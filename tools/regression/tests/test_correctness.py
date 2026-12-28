@@ -1132,12 +1132,14 @@ class TestCorrectnessChecks(unittest.TestCase):
 
             incomplete_summary = _full_healthy_summary()
             incomplete_summary["gpu_milestones"]["completed_gpu_submissions"] = 199
-            b_inc = _make_loaded_bundle(
-                tmp, "pd_q0_incomplete", summary=incomplete_summary, stderr_text=pd_flush_only
-            )
-            fc_inc = _by_id(evaluate(b_inc))["correctness.gpu.fault_classification"]
-            self.assertEqual(fc_inc.verdict, Verdict.FAIL.value)
-            self.assertEqual(fc_inc.details["sub_class"], "runtime_submission_lost")
+            for name, stderr in (
+                ("pd_q0_incomplete", pd_flush_only),
+                ("pd_q2_exec_submit_incomplete", pd_copy_submit),
+            ):
+                b_inc = _make_loaded_bundle(tmp, name, summary=incomplete_summary, stderr_text=stderr)
+                fc_inc = _by_id(evaluate(b_inc))["correctness.gpu.fault_classification"]
+                self.assertEqual(fc_inc.verdict, Verdict.FAIL.value, f"{name}: {fc_inc.message}")
+                self.assertEqual(fc_inc.details["sub_class"], "runtime_submission_lost", name)
 
 
 if __name__ == "__main__":
