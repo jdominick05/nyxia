@@ -719,6 +719,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_texture_region(
                 }
             };
             let mut exec_copy = copy;
+            let mut src_shadow_chunk = None;
             let shadow_mode = obj.state.rt_control.diag_psb_uma_mode()
                 == crate::rt_control::DiagPsbUmaMode::ShadowArena;
             if !is_b4g4r4a4_staging
@@ -734,6 +735,20 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_texture_region(
                 let cmd_kind = rec
                     .active_segment()
                     .map_or(CommandListKind::Graphics, |s| s.kind);
+                if cmd_kind != CommandListKind::Copy
+                    && span > 0
+                    && let Some(entry) = sa.get(copy.buffer)
+                    && let Some(end) = copy.buffer_offset.checked_add(span)
+                    && end <= entry.total_bytes
+                    && entry.classify_range(copy.buffer_offset, end)
+                        != super::super::shadow_arena::RangeClassification::AllGuest
+                    && let Ok((_, _, chunk_buf)) = entry.resolve_range(copy.buffer_offset, span)
+                    && let Err(e) =
+                        rec.restore_shadow_chunk_indirect_to_uav(&*obj.state.host, cmd, chunk_buf)
+                {
+                    rec.record_err_for("CopyTextureRegion", Err(e));
+                    return;
+                }
                 match sa.resolve_read_buffer(
                     &*obj.state.host,
                     cmd,
@@ -743,14 +758,26 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_texture_region(
                     span,
                 ) {
                     Ok(Some(resolved)) if resolved.is_shadow => {
+                        if let Err(e) = rec.restore_shadow_chunk_indirect_to_uav(
+                            &*obj.state.host,
+                            cmd,
+                            resolved.buffer_id,
+                        ) {
+                            rec.record_err_for("CopyTextureRegion", Err(e));
+                            return;
+                        }
                         let barrier = gantry_host_api::command::Barrier::buffer(
                             resolved.buffer_id,
                             ResourceState::UnorderedAccess,
                             ResourceState::CopySource,
                         );
-                        let _ = obj.state.host.barriers(cmd, &[barrier]);
+                        if let Err(e) = obj.state.host.barriers(cmd, &[barrier]) {
+                            rec.record_err_for("CopyTextureRegion", Err(e));
+                            return;
+                        }
                         exec_copy.buffer = resolved.buffer_id;
                         exec_copy.buffer_offset = resolved.offset;
+                        src_shadow_chunk = Some(resolved.buffer_id);
                     }
                     Ok(_) => {}
                     Err(e) => {
@@ -760,6 +787,16 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_texture_region(
                 }
             }
             let r = obj.state.host.copy_buffer_to_texture(cmd, &exec_copy);
+            if let Some(chunk_buf) = src_shadow_chunk {
+                let to_uav = gantry_host_api::command::Barrier::buffer(
+                    chunk_buf,
+                    ResourceState::CopySource,
+                    ResourceState::UnorderedAccess,
+                );
+                if let Err(e) = obj.state.host.barriers(cmd, &[to_uav]) {
+                    rec.record_err_for("CopyTextureRegion", Err(e));
+                }
+            }
             rec.record_op_for(
                 "CopyTextureRegion",
                 r,

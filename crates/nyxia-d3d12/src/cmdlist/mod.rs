@@ -289,80 +289,260 @@ pub(crate) fn replay_ops_with_boundary(
     )
 }
 
-/// Resolve a recorded indirect argument or count buffer BDA against live [`ShadowArenaOwner`]
-/// state during replay (`#1072`).
+fn restore_replay_indirect_chunk(
+    host: &dyn HostGpu,
+    cmd: CommandListId,
+    indirect_chunks: &mut Vec<BufferId>,
+    buf_id: BufferId,
+) -> GpuResult<()> {
+    let Some(pos) = indirect_chunks.iter().position(|&id| id == buf_id) else {
+        return Ok(());
+    };
+    let barrier = gantry_host_api::command::Barrier::buffer(
+        buf_id,
+        gantry_host_api::resource::ResourceState::IndirectArgument,
+        gantry_host_api::resource::ResourceState::UnorderedAccess,
+    );
+    host.barriers(cmd, &[barrier])?;
+    indirect_chunks.swap_remove(pos);
+    Ok(())
+}
+
+fn restore_all_replay_indirect_chunks(
+    host: &dyn HostGpu,
+    cmd: CommandListId,
+    indirect_chunks: &mut Vec<BufferId>,
+) -> GpuResult<()> {
+    if indirect_chunks.is_empty() {
+        return Ok(());
+    }
+    let barriers: Vec<gantry_host_api::command::Barrier> = indirect_chunks
+        .iter()
+        .map(|&buf_id| {
+            gantry_host_api::command::Barrier::buffer(
+                buf_id,
+                gantry_host_api::resource::ResourceState::IndirectArgument,
+                gantry_host_api::resource::ResourceState::UnorderedAccess,
+            )
+        })
+        .collect();
+    host.barriers(cmd, &barriers)?;
+    indirect_chunks.clear();
+    Ok(())
+}
+
+fn collect_pass_indirect_shadow_chunks(
+    sa: &ShadowArenaOwner,
+    ops_in_pass: &[ReplayOp],
+    already_indirect: &[BufferId],
+) -> Vec<BufferId> {
+    let mut to_transition = Vec::new();
+    let mut push_addr = |address: u64, span: u64| {
+        let Some((_slab_id, slab_off, entry)) = sa.find_by_slab_bda(address) else {
+            return;
+        };
+        let end = slab_off.saturating_add(span);
+        if entry.classify_range(slab_off, end) != RangeClassification::AllShadow {
+            return;
+        }
+        if let Ok((_, _, chunk_buf)) = entry.resolve_range(slab_off, span)
+            && !already_indirect.contains(&chunk_buf)
+            && !to_transition.contains(&chunk_buf)
+        {
+            to_transition.push(chunk_buf);
+        }
+    };
+    for op in ops_in_pass {
+        match op {
+            ReplayOp::EndRenderPass => break,
+            ReplayOp::DrawIndirect(args)
+            | ReplayOp::DrawIndexedIndirect(args)
+            | ReplayOp::DrawMeshTasksIndirect(args) => {
+                let default_stride = match op {
+                    ReplayOp::DrawIndexedIndirect(_) => 20u32,
+                    ReplayOp::DrawIndirect(_) => 16u32,
+                    _ => 12u32,
+                };
+                let arg_span = u64::from(args.count.max(1))
+                    .saturating_mul(u64::from(args.stride.max(default_stride)));
+                push_addr(args.address, arg_span);
+                if let Some(cnt_addr) = args.count_address {
+                    push_addr(cnt_addr, 4);
+                }
+            }
+            _ => {}
+        }
+    }
+    to_transition
+}
+
+struct PlannedReplayIndirect {
+    orig_addr: u64,
+    slab_id: BufferId,
+    slab_off: u64,
+    span: u64,
+    chunk_buf: BufferId,
+    shadow_bda: u64,
+    needs_promote: bool,
+}
+
+fn plan_replay_indirect_addr(
+    sa: &ShadowArenaOwner,
+    address: u64,
+    span: u64,
+) -> GpuResult<Option<PlannedReplayIndirect>> {
+    let Some((slab_id, slab_off, entry)) = sa.find_by_slab_bda(address) else {
+        return Ok(None);
+    };
+    let end = slab_off.saturating_add(span);
+    match entry.classify_range(slab_off, end) {
+        RangeClassification::AllGuest => Ok(None),
+        class @ (RangeClassification::AllShadow | RangeClassification::Mixed) => {
+            let (shadow_bda, _, chunk_buf) = match entry.resolve_range(slab_off, span) {
+                Ok(r) => r,
+                Err(ShadowResolveError::CrossesChunkBoundary) => return Err(GpuError::OutOfRange),
+                Err(_) => return Err(GpuError::InvalidHandle),
+            };
+            Ok(Some(PlannedReplayIndirect {
+                orig_addr: address,
+                slab_id,
+                slab_off,
+                span,
+                chunk_buf,
+                shadow_bda,
+                needs_promote: class == RangeClassification::Mixed,
+            }))
+        }
+    }
+}
+
+/// Resolve recorded indirect argument and optional count buffer BDAs against live
+/// [`ShadowArenaOwner`] state during replay (`#1072`, `#1096`).
 ///
 /// - Never returns an unpromoted `S_shadow` BDA when `allow_promote == false` (inside an active
 ///   render pass) or after a concurrent CPU invalidation.
-/// - When `allow_promote == true` and the span is `Mixed`, promotes gaps in-band and verifies
-///   `AllShadow` before redirecting.
-fn resolve_indirect_addr_for_replay(
+/// - When `allow_promote == true`, promotes all `Mixed` ranges first (restoring any chunk already
+///   in `indirect_chunks` to `UnorderedAccess` before gap copies), then transitions each
+///   newly-needed unique `AllShadow` chunk once from `UnorderedAccess -> IndirectArgument`.
+/// - When `allow_promote == false`, only redirects `AllShadow` ranges whose chunk was already
+///   pre-transitioned into `IndirectArgument` before `BeginRenderPass`.
+#[allow(clippy::too_many_arguments)]
+fn resolve_indirect_args_for_replay(
     host: &dyn HostGpu,
     cmd: CommandListId,
     kind: CommandListKind,
     sa: &ShadowArenaOwner,
-    address: u64,
-    span: u64,
+    arg_address: u64,
+    arg_span: u64,
+    count_address: Option<u64>,
     allow_promote: bool,
-) -> GpuResult<u64> {
-    let Some((slab_id, slab_off, entry)) = sa.find_by_slab_bda(address) else {
-        return Ok(address);
+    indirect_chunks: &mut Vec<BufferId>,
+) -> GpuResult<(u64, Option<u64>)> {
+    let arg_plan = plan_replay_indirect_addr(sa, arg_address, arg_span)?;
+    let count_plan = match count_address {
+        Some(addr) => plan_replay_indirect_addr(sa, addr, 4)?,
+        None => None,
     };
-    let end = slab_off.saturating_add(span);
-    match entry.classify_range(slab_off, end) {
-        RangeClassification::AllGuest => Ok(address),
-        RangeClassification::AllShadow => match entry.resolve_range(slab_off, span) {
-            Ok((shadow_bda, _, chunk_buf)) => {
-                if allow_promote {
-                    let barrier = gantry_host_api::command::Barrier::buffer(
-                        chunk_buf,
-                        gantry_host_api::resource::ResourceState::UnorderedAccess,
-                        gantry_host_api::resource::ResourceState::IndirectArgument,
-                    );
-                    host.barriers(cmd, &[barrier])?;
-                }
-                Ok(shadow_bda)
+
+    if !allow_promote {
+        let eff_arg = match arg_plan {
+            Some(p) if !p.needs_promote && indirect_chunks.contains(&p.chunk_buf) => p.shadow_bda,
+            _ => arg_address,
+        };
+        let eff_cnt = match (count_address, count_plan) {
+            (Some(_), Some(p)) if !p.needs_promote && indirect_chunks.contains(&p.chunk_buf) => {
+                Some(p.shadow_bda)
             }
-            Err(ShadowResolveError::CrossesChunkBoundary) => Err(GpuError::OutOfRange),
-            Err(_) => Err(GpuError::InvalidHandle),
-        },
-        RangeClassification::Mixed => {
-            if !allow_promote {
-                return Ok(address);
-            }
-            match entry.resolve_range(slab_off, span) {
-                Ok(_) => {}
-                Err(ShadowResolveError::CrossesChunkBoundary) => return Err(GpuError::OutOfRange),
-                Err(_) => return Err(GpuError::InvalidHandle),
-            }
-            let _ = sa.promote_range_to_shadow(
-                host,
-                cmd,
-                kind,
-                slab_id,
-                slab_off,
-                span,
-                PromoteMode::ReadModifyWrite,
-            )?;
-            if entry.classify_range(slab_off, end) == RangeClassification::AllShadow {
-                match entry.resolve_range(slab_off, span) {
-                    Ok((shadow_bda, _, chunk_buf)) => {
-                        let barrier = gantry_host_api::command::Barrier::buffer(
-                            chunk_buf,
-                            gantry_host_api::resource::ResourceState::UnorderedAccess,
-                            gantry_host_api::resource::ResourceState::IndirectArgument,
-                        );
-                        host.barriers(cmd, &[barrier])?;
-                        Ok(shadow_bda)
-                    }
-                    Err(ShadowResolveError::CrossesChunkBoundary) => Err(GpuError::OutOfRange),
-                    Err(_) => Err(GpuError::InvalidHandle),
-                }
-            } else {
-                Ok(address)
-            }
-        }
+            (Some(addr), _) => Some(addr),
+            (None, _) => None,
+        };
+        return Ok((eff_arg, eff_cnt));
     }
+
+    // Phase 1: promote all `Mixed` ranges before emitting any `UnorderedAccess -> IndirectArgument`
+    // barrier, restoring any chunk currently in `IndirectArgument` first.
+    let mut arg_active = arg_plan.as_ref().is_some_and(|p| !p.needs_promote);
+    if let Some(p) = arg_plan.as_ref()
+        && p.needs_promote
+    {
+        restore_replay_indirect_chunk(host, cmd, indirect_chunks, p.chunk_buf)?;
+        let _ = sa.promote_range_to_shadow(
+            host,
+            cmd,
+            kind,
+            p.slab_id,
+            p.slab_off,
+            p.span,
+            PromoteMode::ReadModifyWrite,
+        )?;
+        arg_active = sa.get(p.slab_id).is_some_and(|e| {
+            e.classify_range(p.slab_off, p.slab_off.saturating_add(p.span))
+                == RangeClassification::AllShadow
+        });
+    }
+    let mut count_active = count_plan.as_ref().is_some_and(|p| !p.needs_promote);
+    if let Some(p) = count_plan.as_ref()
+        && p.needs_promote
+    {
+        restore_replay_indirect_chunk(host, cmd, indirect_chunks, p.chunk_buf)?;
+        let _ = sa.promote_range_to_shadow(
+            host,
+            cmd,
+            kind,
+            p.slab_id,
+            p.slab_off,
+            p.span,
+            PromoteMode::ReadModifyWrite,
+        )?;
+        count_active = sa.get(p.slab_id).is_some_and(|e| {
+            e.classify_range(p.slab_off, p.slab_off.saturating_add(p.span))
+                == RangeClassification::AllShadow
+        });
+    }
+
+    // Phase 2: transition each newly-needed unique shadow chunk once to `IndirectArgument`.
+    let mut to_transition = Vec::new();
+    if arg_active
+        && let Some(p) = arg_plan.as_ref()
+        && !indirect_chunks.contains(&p.chunk_buf)
+        && !to_transition.contains(&p.chunk_buf)
+    {
+        to_transition.push(p.chunk_buf);
+    }
+    if count_active
+        && let Some(p) = count_plan.as_ref()
+        && !indirect_chunks.contains(&p.chunk_buf)
+        && !to_transition.contains(&p.chunk_buf)
+    {
+        to_transition.push(p.chunk_buf);
+    }
+    if !to_transition.is_empty() {
+        let barriers: Vec<gantry_host_api::command::Barrier> = to_transition
+            .iter()
+            .map(|&buf_id| {
+                gantry_host_api::command::Barrier::buffer(
+                    buf_id,
+                    gantry_host_api::resource::ResourceState::UnorderedAccess,
+                    gantry_host_api::resource::ResourceState::IndirectArgument,
+                )
+            })
+            .collect();
+        host.barriers(cmd, &barriers)?;
+        indirect_chunks.extend(to_transition);
+    }
+
+    let eff_arg = match arg_plan {
+        Some(p) if arg_active => p.shadow_bda,
+        Some(p) => p.orig_addr,
+        None => arg_address,
+    };
+    let eff_cnt = match (count_address, count_plan) {
+        (Some(_), Some(p)) if count_active => Some(p.shadow_bda),
+        (Some(_), Some(p)) => Some(p.orig_addr),
+        (Some(addr), None) => Some(addr),
+        (None, _) => None,
+    };
+    Ok((eff_arg, eff_cnt))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -387,12 +567,34 @@ fn replay_ops_with_boundary_and_va(
         let _ = sa.reconcile_coherent_cpu_writes();
     }
     let mut in_pass = false;
-    for op in ops {
+    let mut indirect_chunks: Vec<BufferId> = Vec::new();
+    for (op_idx, op) in ops.iter().enumerate() {
         if let Some(inj) = injector.as_mut() {
             inj.before_replay(id, op)?;
         }
         match op {
             ReplayOp::BeginRenderPass { .. } => {
+                if let Some(sa) = active_sa {
+                    let to_transition = collect_pass_indirect_shadow_chunks(
+                        sa,
+                        &ops[op_idx + 1..],
+                        &indirect_chunks,
+                    );
+                    if !to_transition.is_empty() {
+                        let barriers: Vec<gantry_host_api::command::Barrier> = to_transition
+                            .iter()
+                            .map(|&buf_id| {
+                                gantry_host_api::command::Barrier::buffer(
+                                    buf_id,
+                                    gantry_host_api::resource::ResourceState::UnorderedAccess,
+                                    gantry_host_api::resource::ResourceState::IndirectArgument,
+                                )
+                            })
+                            .collect();
+                        host.barriers(id, &barriers)?;
+                        indirect_chunks.extend(to_transition);
+                    }
+                }
                 in_pass = true;
                 op.replay(host, id)?;
             }
@@ -400,7 +602,37 @@ fn replay_ops_with_boundary_and_va(
                 in_pass = false;
                 op.replay(host, id)?;
             }
+            ReplayOp::Barriers(barriers) => {
+                if !in_pass
+                    && !indirect_chunks.is_empty()
+                    && barriers.iter().any(|b| {
+                        matches!(
+                            b.target,
+                            gantry_host_api::command::BarrierTarget::Buffer(buf_id)
+                                if indirect_chunks.contains(&buf_id)
+                        )
+                    })
+                {
+                    restore_all_replay_indirect_chunks(host, id, &mut indirect_chunks)?;
+                }
+                op.replay(host, id)?;
+            }
+            ReplayOp::GlobalBarriers(_) => {
+                if !in_pass && !indirect_chunks.is_empty() {
+                    restore_all_replay_indirect_chunks(host, id, &mut indirect_chunks)?;
+                }
+                op.replay(host, id)?;
+            }
+            ReplayOp::Dispatch(_) => {
+                if !in_pass && !indirect_chunks.is_empty() {
+                    restore_all_replay_indirect_chunks(host, id, &mut indirect_chunks)?;
+                }
+                op.replay(host, id)?;
+            }
             ReplayOp::CopyBuffer(copy) if let Some(sa) = active_sa => {
+                if !in_pass && kind != CommandListKind::Copy && !indirect_chunks.is_empty() {
+                    restore_all_replay_indirect_chunks(host, id, &mut indirect_chunks)?;
+                }
                 shadow_arena::emit_shadow_aware_buffer_copy(
                     host,
                     id,
@@ -416,11 +648,30 @@ fn replay_ops_with_boundary_and_va(
                 let slice = u64::from(copy.slice_pitch)
                     .max(u64::from(copy.row_pitch).saturating_mul(height));
                 let span = slice.saturating_mul(depth);
+                if kind != CommandListKind::Copy
+                    && span > 0
+                    && !indirect_chunks.is_empty()
+                    && let Some(entry) = sa.get(copy.buffer)
+                    && let Some(end) = copy.buffer_offset.checked_add(span)
+                    && end <= entry.total_bytes
+                    && entry.classify_range(copy.buffer_offset, end)
+                        != RangeClassification::AllGuest
+                    && let Ok((_, _, chunk_buf)) = entry.resolve_range(copy.buffer_offset, span)
+                {
+                    restore_replay_indirect_chunk(host, id, &mut indirect_chunks, chunk_buf)?;
+                }
                 let mut exec_copy = *copy;
+                let mut src_shadow_chunk = None;
                 if let Some(resolved) =
                     sa.resolve_read_buffer(host, id, kind, copy.buffer, copy.buffer_offset, span)?
                     && resolved.is_shadow
                 {
+                    restore_replay_indirect_chunk(
+                        host,
+                        id,
+                        &mut indirect_chunks,
+                        resolved.buffer_id,
+                    )?;
                     let barrier = gantry_host_api::command::Barrier::buffer(
                         resolved.buffer_id,
                         gantry_host_api::resource::ResourceState::UnorderedAccess,
@@ -429,8 +680,18 @@ fn replay_ops_with_boundary_and_va(
                     host.barriers(id, &[barrier])?;
                     exec_copy.buffer = resolved.buffer_id;
                     exec_copy.buffer_offset = resolved.offset;
+                    src_shadow_chunk = Some(resolved.buffer_id);
                 }
-                host.copy_buffer_to_texture(id, &exec_copy)?;
+                let copy_res = host.copy_buffer_to_texture(id, &exec_copy);
+                if let Some(chunk_buf) = src_shadow_chunk {
+                    let to_uav = gantry_host_api::command::Barrier::buffer(
+                        chunk_buf,
+                        gantry_host_api::resource::ResourceState::CopySource,
+                        gantry_host_api::resource::ResourceState::UnorderedAccess,
+                    );
+                    let _ = host.barriers(id, &[to_uav]);
+                }
+                copy_res?;
             }
             ReplayOp::CopyTextureToBuffer(copy) if !in_pass && let Some(sa) = active_sa => {
                 let height = u64::from(copy.extent.height.max(1));
@@ -445,6 +706,9 @@ fn replay_ops_with_boundary_and_va(
                     && let Ok((chunk_buf, off_in_chunk, _)) =
                         entry.resolve_chunk_range(copy.buffer_offset, span)
                 {
+                    if kind != CommandListKind::Copy && !indirect_chunks.is_empty() {
+                        restore_all_replay_indirect_chunks(host, id, &mut indirect_chunks)?;
+                    }
                     let _ = sa.promote_range_to_shadow(
                         host,
                         id,
@@ -476,6 +740,9 @@ fn replay_ops_with_boundary_and_va(
             }
             ReplayOp::FillBuffer(fill) if !in_pass && let Some(sa) = active_sa => {
                 if let Some(entry) = sa.get(fill.buffer) {
+                    if kind != CommandListKind::Copy && !indirect_chunks.is_empty() {
+                        restore_all_replay_indirect_chunks(host, id, &mut indirect_chunks)?;
+                    }
                     let _ = sa.promote_range_to_shadow(
                         host,
                         id,
@@ -520,6 +787,15 @@ fn replay_ops_with_boundary_and_va(
             {
                 let mut resolved_views = Vec::with_capacity(views.len());
                 for vb in views {
+                    if !indirect_chunks.is_empty()
+                        && let Some(entry) = sa.get(vb.buffer)
+                        && let Some(end) = vb.offset.checked_add(vb.size)
+                        && end <= entry.total_bytes
+                        && entry.classify_range(vb.offset, end) == RangeClassification::Mixed
+                        && let Ok((_, _, chunk_buf)) = entry.resolve_range(vb.offset, vb.size)
+                    {
+                        restore_replay_indirect_chunk(host, id, &mut indirect_chunks, chunk_buf)?;
+                    }
                     if let Some(resolved) =
                         sa.resolve_read_buffer(host, id, kind, vb.buffer, vb.offset, vb.size)?
                     {
@@ -536,6 +812,15 @@ fn replay_ops_with_boundary_and_va(
                 host.set_vertex_buffers(id, *first_slot, &resolved_views)?;
             }
             ReplayOp::SetIndexBuffer(ib) if !in_pass && let Some(sa) = active_sa => {
+                if !indirect_chunks.is_empty()
+                    && let Some(entry) = sa.get(ib.buffer)
+                    && let Some(end) = ib.offset.checked_add(ib.size)
+                    && end <= entry.total_bytes
+                    && entry.classify_range(ib.offset, end) == RangeClassification::Mixed
+                    && let Ok((_, _, chunk_buf)) = entry.resolve_range(ib.offset, ib.size)
+                {
+                    restore_replay_indirect_chunk(host, id, &mut indirect_chunks, chunk_buf)?;
+                }
                 if let Some(resolved) =
                     sa.resolve_read_buffer(host, id, kind, ib.buffer, ib.offset, ib.size)?
                 {
@@ -554,6 +839,22 @@ fn replay_ops_with_boundary_and_va(
                 if let Some((slab_id, slab_off, entry)) = sa.find_by_slab_bda(desc.address) {
                     let end = slab_off.saturating_add(desc.size);
                     let mut class = entry.classify_range(slab_off, end);
+                    if !in_pass && !indirect_chunks.is_empty() {
+                        match entry.resolve_range(slab_off, desc.size) {
+                            Ok((_, _, chunk_buf)) => {
+                                restore_replay_indirect_chunk(
+                                    host,
+                                    id,
+                                    &mut indirect_chunks,
+                                    chunk_buf,
+                                )?;
+                            }
+                            Err(ShadowResolveError::CrossesChunkBoundary) => {
+                                return Err(GpuError::OutOfRange);
+                            }
+                            Err(_) => return Err(GpuError::InvalidHandle),
+                        }
+                    }
                     if class != RangeClassification::AllShadow && !in_pass {
                         match entry.resolve_range(slab_off, desc.size) {
                             Ok(_) => {}
@@ -625,13 +926,19 @@ fn replay_ops_with_boundary_and_va(
                         }
                         RangeClassification::Mixed => {
                             if !in_pass {
-                                match entry.resolve_range(slab_off, desc.size) {
-                                    Ok(_) => {}
+                                let chunk_buf = match entry.resolve_range(slab_off, desc.size) {
+                                    Ok((_, _, chunk_buf)) => chunk_buf,
                                     Err(ShadowResolveError::CrossesChunkBoundary) => {
                                         return Err(GpuError::OutOfRange);
                                     }
                                     Err(_) => return Err(GpuError::InvalidHandle),
-                                }
+                                };
+                                restore_replay_indirect_chunk(
+                                    host,
+                                    id,
+                                    &mut indirect_chunks,
+                                    chunk_buf,
+                                )?;
                                 let _ = sa.promote_range_to_shadow(
                                     host,
                                     id,
@@ -675,28 +982,42 @@ fn replay_ops_with_boundary_and_va(
                 }
             }
             ReplayOp::DispatchIndirect(address) if !in_pass && let Some(sa) = active_sa => {
-                let eff_addr =
-                    resolve_indirect_addr_for_replay(host, id, kind, sa, *address, 12, true)?;
+                if !indirect_chunks.is_empty() {
+                    restore_all_replay_indirect_chunks(host, id, &mut indirect_chunks)?;
+                }
+                let (eff_addr, _) = resolve_indirect_args_for_replay(
+                    host,
+                    id,
+                    kind,
+                    sa,
+                    *address,
+                    12,
+                    None,
+                    true,
+                    &mut indirect_chunks,
+                )?;
                 host.dispatch_indirect(id, eff_addr)?;
             }
             ReplayOp::DispatchIndirectEx(args) if !in_pass && let Some(sa) = active_sa => {
+                if !indirect_chunks.is_empty() {
+                    restore_all_replay_indirect_chunks(host, id, &mut indirect_chunks)?;
+                }
                 let arg_span =
                     u64::from(args.count.max(1)).saturating_mul(u64::from(args.stride.max(12)));
-                let mut eff_args = *args;
-                eff_args.address = resolve_indirect_addr_for_replay(
+                let (eff_arg, eff_cnt) = resolve_indirect_args_for_replay(
                     host,
                     id,
                     kind,
                     sa,
                     args.address,
                     arg_span,
+                    args.count_address,
                     true,
+                    &mut indirect_chunks,
                 )?;
-                if let Some(cnt_addr) = args.count_address {
-                    eff_args.count_address = Some(resolve_indirect_addr_for_replay(
-                        host, id, kind, sa, cnt_addr, 4, true,
-                    )?);
-                }
+                let mut eff_args = *args;
+                eff_args.address = eff_arg;
+                eff_args.count_address = eff_cnt;
                 host.dispatch_indirect_ex(id, eff_args)?;
             }
             ReplayOp::DrawIndirect(args)
@@ -711,21 +1032,20 @@ fn replay_ops_with_boundary_and_va(
                 };
                 let arg_span = u64::from(args.count.max(1))
                     .saturating_mul(u64::from(args.stride.max(default_stride)));
-                let mut eff_args = *args;
-                eff_args.address = resolve_indirect_addr_for_replay(
+                let (eff_arg, eff_cnt) = resolve_indirect_args_for_replay(
                     host,
                     id,
                     kind,
                     sa,
                     args.address,
                     arg_span,
+                    args.count_address,
                     !in_pass,
+                    &mut indirect_chunks,
                 )?;
-                if let Some(cnt_addr) = args.count_address {
-                    eff_args.count_address = Some(resolve_indirect_addr_for_replay(
-                        host, id, kind, sa, cnt_addr, 4, !in_pass,
-                    )?);
-                }
+                let mut eff_args = *args;
+                eff_args.address = eff_arg;
+                eff_args.count_address = eff_cnt;
                 match op {
                     ReplayOp::DrawIndirect(_) => host.draw_indirect(id, eff_args)?,
                     ReplayOp::DrawIndexedIndirect(_) => host.draw_indexed_indirect(id, eff_args)?,
@@ -767,6 +1087,9 @@ fn replay_ops_with_boundary_and_va(
         if let Some(inj) = injector.as_mut() {
             inj.after_replay(id, op)?;
         }
+    }
+    if kind != CommandListKind::Copy && !indirect_chunks.is_empty() {
+        restore_all_replay_indirect_chunks(host, id, &mut indirect_chunks)?;
     }
     host.end_command_list(id)?;
     Ok(())
