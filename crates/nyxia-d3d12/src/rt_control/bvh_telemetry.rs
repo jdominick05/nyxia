@@ -34,15 +34,29 @@ pub const FVA_TELEMETRY_OFFSET_WRITE_MISSES_UNMAPPED: u64 = 72;
 /// Byte offset (`+76`, slot `[19]`) for `F_va` null-pointer read misses (`guest_va == 0`,
 /// `is_write == false`, subset of `fva_all_read_misses`, `#1140`).
 pub const FVA_TELEMETRY_OFFSET_NULL_READ_MISSES: u64 = 76;
-/// Byte offset (`+80`, slot `[20]`) for the atomic `u32` cursor counting non-zero `F_va` misses
-/// (only the first [`FVA_TELEMETRY_SAMPLE_COUNT`] entries are written into the ring, `#1140`).
-pub const FVA_TELEMETRY_OFFSET_SAMPLE_CURSOR: u64 = 80;
-/// Byte offset (`+96`, slot `[24]`) of the first `16`-byte [`FvaMissSample`] slot (`#1140`).
-pub const FVA_TELEMETRY_OFFSET_SAMPLES_BASE: u64 = 96;
-/// Maximum number of missed-VA samples retained in the bounded ring (`+96..+224`, `#1140`).
-pub const FVA_TELEMETRY_SAMPLE_COUNT: usize = 8;
+/// Byte offset (`+80`, slot `[20]`) for the atomic `u32` cursor counting non-zero `F_va` read
+/// misses (only the first [`FVA_TELEMETRY_SUBRING_COUNT`] entries are written into slots `0..4`,
+/// `#1140`, `#1143`).
+pub const FVA_TELEMETRY_OFFSET_READ_SAMPLE_CURSOR: u64 = 80;
+/// Backwards-compatible alias for [`FVA_TELEMETRY_OFFSET_READ_SAMPLE_CURSOR`] (`+80`).
+pub const FVA_TELEMETRY_OFFSET_SAMPLE_CURSOR: u64 = FVA_TELEMETRY_OFFSET_READ_SAMPLE_CURSOR;
+/// Byte offset (`+84`, slot `[21]`) for the atomic `u32` cursor counting non-zero `F_va` write
+/// misses and write-protected drops (only the first [`FVA_TELEMETRY_SUBRING_COUNT`] entries are
+/// written into slots `4..8`, `#1143`).
+pub const FVA_TELEMETRY_OFFSET_WRITE_SAMPLE_CURSOR: u64 = 84;
+/// Number of missed-VA sample slots in each independent read/write sub-ring (`4` read + `4` write).
+pub const FVA_TELEMETRY_SUBRING_COUNT: usize = 4;
 /// Byte stride of each missed-VA sample entry (`[va_lo, va_hi, kind_and_access, reserved]`).
 pub const FVA_TELEMETRY_SAMPLE_STRIDE: u64 = 16;
+/// Byte offset (`+96`, slot `[24]`) of the first read `16`-byte [`FvaMissSample`] slot
+/// (`+96..+160`, `#1140`, `#1143`).
+pub const FVA_TELEMETRY_OFFSET_SAMPLES_BASE: u64 = 96;
+/// Byte offset (`+160`, slot `[40]`) of the first write `16`-byte [`FvaMissSample`] slot
+/// (`+160..+224`, `#1143`).
+pub const FVA_TELEMETRY_OFFSET_WRITE_SAMPLES_BASE: u64 = FVA_TELEMETRY_OFFSET_SAMPLES_BASE
+    + (FVA_TELEMETRY_SUBRING_COUNT as u64) * FVA_TELEMETRY_SAMPLE_STRIDE;
+/// Maximum total number of missed-VA samples retained across both sub-rings (`+96..+224`, `#1140`).
+pub const FVA_TELEMETRY_SAMPLE_COUNT: usize = FVA_TELEMETRY_SUBRING_COUNT * 2;
 
 /// Sample kind tag (`1`): non-zero unmapped `F_va` read miss (`is_write == false`).
 pub const FVA_MISS_KIND_NONZERO_READ_MISS: u8 = 1;
@@ -97,7 +111,8 @@ const MAX_BDA_EXCLUSIVE: u64 = 1u64 << 48;
 ///
 /// Slots `[0..16]` match upstream `gfx10-spv` `BvhTelemetry::CountersAt` (`gantry#236`);
 /// slots `[16..20]` hold Nyxia's `F_va` translation counters (`[19]` = null read misses);
-/// slot `[20]` holds the sample cursor and `[24..56]` hold up to 8 non-zero missed-VA samples.
+/// slot `[20]` holds the read-miss sample cursor, slot `[21]` holds the write-miss/drop sample
+/// cursor, and `[24..40]` / `[40..56]` hold up to 4 read and 4 write non-zero missed-VA samples.
 /// Per-device counters are cumulative `u32` device-scope atomics since device creation and may wrap
 /// on very long runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -223,43 +238,37 @@ impl BvhTelemetrySnapshot {
                 u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
         }
         let mut snap = Self::from_words(words);
-        let cur_off = FVA_TELEMETRY_OFFSET_SAMPLE_CURSOR as usize;
-        let raw_cursor = u32::from_le_bytes([
-            bytes[cur_off],
-            bytes[cur_off + 1],
-            bytes[cur_off + 2],
-            bytes[cur_off + 3],
-        ]);
-        let sample_count = (raw_cursor as usize).min(FVA_TELEMETRY_SAMPLE_COUNT);
-        snap.fva_miss_sample_count = sample_count as u32;
-        for i in 0..sample_count {
-            let base = (FVA_TELEMETRY_OFFSET_SAMPLES_BASE
-                + (i as u64) * FVA_TELEMETRY_SAMPLE_STRIDE) as usize;
-            let va_lo = u32::from_le_bytes([
-                bytes[base],
-                bytes[base + 1],
-                bytes[base + 2],
-                bytes[base + 3],
-            ]);
-            let va_hi = u32::from_le_bytes([
-                bytes[base + 4],
-                bytes[base + 5],
-                bytes[base + 6],
-                bytes[base + 7],
-            ]);
-            let kind_access = u32::from_le_bytes([
-                bytes[base + 8],
-                bytes[base + 9],
-                bytes[base + 10],
-                bytes[base + 11],
-            ]);
-            let (kind, access_bytes) = FvaMissSample::unpack_kind_and_access(kind_access);
-            snap.fva_miss_samples[i] = FvaMissSample {
+        let read_u32 = |off: usize| -> u32 {
+            u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+        };
+        let decode_sample = |base: usize| -> FvaMissSample {
+            let va_lo = read_u32(base);
+            let va_hi = read_u32(base + 4);
+            let (kind, access_bytes) = FvaMissSample::unpack_kind_and_access(read_u32(base + 8));
+            FvaMissSample {
                 guest_va: u64::from(va_lo) | (u64::from(va_hi) << 32),
                 kind,
                 access_bytes,
-            };
+            }
+        };
+        let read_count = (read_u32(FVA_TELEMETRY_OFFSET_READ_SAMPLE_CURSOR as usize) as usize)
+            .min(FVA_TELEMETRY_SUBRING_COUNT);
+        let write_count = (read_u32(FVA_TELEMETRY_OFFSET_WRITE_SAMPLE_CURSOR as usize) as usize)
+            .min(FVA_TELEMETRY_SUBRING_COUNT);
+        let mut out_idx = 0usize;
+        for i in 0..read_count {
+            let base = (FVA_TELEMETRY_OFFSET_SAMPLES_BASE
+                + (i as u64) * FVA_TELEMETRY_SAMPLE_STRIDE) as usize;
+            snap.fva_miss_samples[out_idx] = decode_sample(base);
+            out_idx += 1;
         }
+        for i in 0..write_count {
+            let base = (FVA_TELEMETRY_OFFSET_WRITE_SAMPLES_BASE
+                + (i as u64) * FVA_TELEMETRY_SAMPLE_STRIDE) as usize;
+            snap.fva_miss_samples[out_idx] = decode_sample(base);
+            out_idx += 1;
+        }
+        snap.fva_miss_sample_count = out_idx as u32;
         snap
     }
 
@@ -311,15 +320,51 @@ impl BvhTelemetrySnapshot {
         } else {
             FVA_TELEMETRY_SAMPLE_COUNT
         };
+        // Preserve independent 4-read + 4-write capacity across multi-device merges so earlier
+        // write drops on one device cannot starve non-zero read miss samples from another device.
         let mut out_n = 0usize;
-        while out_n < self_n {
-            merged[out_n] = self.fva_miss_samples[out_n];
-            out_n += 1;
+        let mut read_n = 0usize;
+        let mut i = 0usize;
+        while i < self_n && read_n < FVA_TELEMETRY_SUBRING_COUNT {
+            if self.fva_miss_samples[i].kind == FVA_MISS_KIND_NONZERO_READ_MISS {
+                merged[out_n] = self.fva_miss_samples[i];
+                out_n += 1;
+                read_n += 1;
+            }
+            i += 1;
         }
         let mut j = 0usize;
-        while j < other_n && out_n < FVA_TELEMETRY_SAMPLE_COUNT {
-            merged[out_n] = other.fva_miss_samples[j];
-            out_n += 1;
+        while j < other_n && read_n < FVA_TELEMETRY_SUBRING_COUNT {
+            if other.fva_miss_samples[j].kind == FVA_MISS_KIND_NONZERO_READ_MISS {
+                merged[out_n] = other.fva_miss_samples[j];
+                out_n += 1;
+                read_n += 1;
+            }
+            j += 1;
+        }
+        let mut write_n = 0usize;
+        let mut i = 0usize;
+        while i < self_n
+            && write_n < FVA_TELEMETRY_SUBRING_COUNT
+            && out_n < FVA_TELEMETRY_SAMPLE_COUNT
+        {
+            if self.fva_miss_samples[i].kind != FVA_MISS_KIND_NONZERO_READ_MISS {
+                merged[out_n] = self.fva_miss_samples[i];
+                out_n += 1;
+                write_n += 1;
+            }
+            i += 1;
+        }
+        let mut j = 0usize;
+        while j < other_n
+            && write_n < FVA_TELEMETRY_SUBRING_COUNT
+            && out_n < FVA_TELEMETRY_SAMPLE_COUNT
+        {
+            if other.fva_miss_samples[j].kind != FVA_MISS_KIND_NONZERO_READ_MISS {
+                merged[out_n] = other.fva_miss_samples[j];
+                out_n += 1;
+                write_n += 1;
+            }
             j += 1;
         }
         Self {
@@ -499,7 +544,7 @@ pub fn snapshot_global_bvh_telemetry() -> Option<BvhTelemetrySnapshot> {
 /// Device-scoped lazy owner for the 256-byte (`u32[64]`) software BVH + `F_va` telemetry buffer.
 ///
 /// Allocates **zero** host buffers when `bvh_telemetry_enabled` is false (default).
-type MissSampleLogger = Box<dyn Fn(&BvhTelemetrySnapshot) + Send + Sync>;
+type MissSampleLogger = Box<dyn Fn(&BvhTelemetrySnapshot) -> bool + Send + Sync>;
 
 pub struct BvhTelemetryBuffer {
     host: Arc<dyn HostGpu>,
@@ -549,19 +594,25 @@ impl BvhTelemetryBuffer {
     /// Register a one-shot callback invoked on readback when non-zero `F_va` miss samples are
     /// observed (`#1140`), ensuring both direct and `snapshot_global_bvh_telemetry()` readbacks
     /// emit classified diagnostics without retaining strong device cycles.
+    ///
+    /// The callback returns `true` when it actually emitted diagnostics (consuming the one-shot
+    /// token), or `false` when suppressed (e.g. `NYXIA_RT_DIAG_VALIDATE` disabled) so the token
+    /// is not burned by a non-diagnostic readback (`#1143`).
     pub fn set_miss_sample_logger<F>(&self, logger: F)
     where
-        F: Fn(&BvhTelemetrySnapshot) + Send + Sync + 'static,
+        F: Fn(&BvhTelemetrySnapshot) -> bool + Send + Sync + 'static,
     {
         let _ = self.miss_sample_logger.set(Box::new(logger));
     }
 
     fn maybe_log_miss_samples(&self, snap: &BvhTelemetrySnapshot) {
         if snap.fva_miss_sample_count > 0
+            && !self.miss_samples_logged.load(Ordering::Acquire)
             && let Some(logger) = self.miss_sample_logger.get()
             && self.claim_miss_sample_log_once()
+            && !logger(snap)
         {
-            logger(snap);
+            self.miss_samples_logged.store(false, Ordering::Release);
         }
     }
 

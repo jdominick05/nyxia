@@ -269,16 +269,19 @@ pub(super) fn find_verified_telem_atomic_fns(
 }
 
 /// Locate all structurally verified `DontInline` bounded `F_va` miss-sample helpers
-/// `(telem_bda: u64, va_lo: u32, va_hi: u32, kind_access: u32, cond: bool) -> u32` (`#1140`).
+/// `(telem_bda: u64, va_lo: u32, va_hi: u32, kind_access: u32, cond: bool) -> u32`
+/// (`#1140`, `#1143`).
 ///
 /// Strictly accepts only functions whose exact 5-block structured CFG guarantees:
 /// 1. All PSB accesses are dominated solely by the true edge of `cond` (`param4`).
-/// 2. The ONLY atomic op is a Device(1)/Relaxed(0) `OpAtomicIAdd(..., 1)` at
-///    `param0 + FVA_TELEMETRY_OFFSET_SAMPLE_CURSOR` (`+80`).
-/// 3. All `OpStore`s are dominated solely by the true edge of `slot < FVA_TELEMETRY_SAMPLE_COUNT`
-///    (`OpULessThan(slot, 8)`) AND write strictly `[param1, param2, param3]` to
-///    `param0 + FVA_TELEMETRY_OFFSET_SAMPLES_BASE + (u64(slot) << 4) + {0, 4, 8}`.
-/// 4. Returns constant `u32(0)` with zero extra side effects or calls.
+/// 2. Sub-ring selection is `is_read = ((param3 >> 28) == 1)`.
+/// 3. The ONLY atomic op is a Device(1)/Relaxed(0) `OpAtomicIAdd(..., 1)` at
+///    `param0 + select(is_read, 80, 84)`.
+/// 4. All `OpStore`s are dominated solely by the true edge of `slot < FVA_TELEMETRY_SUBRING_COUNT`
+///    (`OpULessThan(slot, 4)`) AND write strictly `[param1, param2, param3]` to
+///    `param0 + select(is_read, 96, 160) + (u64(slot) << 4) + {0, 4, 8}`, keeping reads in
+///    `[96, 160)` and writes in `[160, 224)` (`<= 256`).
+/// 5. Returns constant `u32(0)` with zero extra side effects or calls.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn find_verified_fva_miss_sample_fns(
     words: &[u32],
@@ -346,7 +349,11 @@ pub(super) fn find_verified_fva_miss_sample_fns(
                 blocks.insert(ops[0], Vec::new());
                 cur_lbl = Some(ops[0]);
             } else if let Some(lbl) = cur_lbl {
-                blocks.get_mut(&lbl).expect("label inserted").push(inst);
+                let Some(block_insts) = blocks.get_mut(&lbl) else {
+                    cfg_ok = false;
+                    break;
+                };
+                block_insts.push(inst);
             } else {
                 cfg_ok = false;
                 break;
@@ -360,7 +367,9 @@ pub(super) fn find_verified_fva_miss_sample_fns(
         };
 
         // Block 0 (%entry): `OpSelectionMerge %merge; OpBranchConditional %p_cond %do_sample %merge`.
-        let entry_insts = &blocks[&entry_lbl];
+        let Some(entry_insts) = blocks.get(&entry_lbl) else {
+            continue;
+        };
         if entry_insts.len() != 2
             || entry_insts[0].opcode != OP_SELECTION_MERGE
             || entry_insts[1].opcode != OP_BRANCH_CONDITIONAL
@@ -382,38 +391,82 @@ pub(super) fn find_verified_fva_miss_sample_fns(
             continue;
         }
 
-        // Block 1 (%do_sample): cursor atomic at `+80`, `slot < 8`, nested selection.
+        // Block 1 (%do_sample): `is_read = (kind_access >> 28) == 1`, cursor atomic at
+        // `select(is_read, 80, 84)`, `slot < 4`, nested selection.
         let Some(do_insts) = blocks.get(&do_lbl) else {
             continue;
         };
+        let mut kind_bits: Option<u32> = None;
+        let mut is_read_id: Option<u32> = None;
+        let mut cursor_off: Option<u32> = None;
         let mut cursor_addr: Option<u32> = None;
         let mut cursor_ptr: Option<u32> = None;
         let mut slot_id: Option<u32> = None;
         let mut in_ring_id: Option<u32> = None;
         let mut inner_merge: Option<u32> = None;
         let mut write_lbl: Option<u32> = None;
-        let mut do_ok = do_insts.len() == 6;
+        let mut do_ok = do_insts.len() == 9;
         if do_ok {
             for (idx, inst) in do_insts.iter().enumerate() {
                 let ops = inst.ops(words);
                 match (idx, inst.opcode) {
-                    (0, OP_I_ADD)
-                        if is_add_u64_const(
-                            ops,
-                            p_bda,
-                            crate::rt_control::FVA_TELEMETRY_OFFSET_SAMPLE_CURSOR,
-                        ) =>
+                    (0, OP_SHIFT_RIGHT_LOGICAL)
+                        if ops.len() == 4
+                            && is_u32(ops[0])
+                            && ops[2] == p_kind_access
+                            && const_u32_val(ops[3]) == Some(28) =>
+                    {
+                        kind_bits = Some(ops[1]);
+                    }
+                    (1, OP_I_EQUAL)
+                        if ops.len() == 4
+                            && bool_types.contains(&ops[0])
+                            && let Some(kb) = kind_bits
+                            && ((ops[2] == kb
+                                && const_u32_val(ops[3])
+                                    == Some(u32::from(
+                                        crate::rt_control::FVA_MISS_KIND_NONZERO_READ_MISS,
+                                    )))
+                                || (ops[3] == kb
+                                    && const_u32_val(ops[2])
+                                        == Some(u32::from(
+                                            crate::rt_control::FVA_MISS_KIND_NONZERO_READ_MISS,
+                                        )))) =>
+                    {
+                        is_read_id = Some(ops[1]);
+                    }
+                    (2, OP_SELECT)
+                        if ops.len() == 5
+                            && is_u64(ops[0])
+                            && Some(ops[2]) == is_read_id
+                            && const_u64_val(ops[3])
+                                == Some(
+                                    crate::rt_control::FVA_TELEMETRY_OFFSET_READ_SAMPLE_CURSOR,
+                                )
+                            && const_u64_val(ops[4])
+                                == Some(
+                                    crate::rt_control::FVA_TELEMETRY_OFFSET_WRITE_SAMPLE_CURSOR,
+                                ) =>
+                    {
+                        cursor_off = Some(ops[1]);
+                    }
+                    (3, OP_I_ADD)
+                        if ops.len() == 4
+                            && is_u64(ops[0])
+                            && let Some(co) = cursor_off
+                            && ((ops[2] == p_bda && ops[3] == co)
+                                || (ops[3] == p_bda && ops[2] == co)) =>
                     {
                         cursor_addr = Some(ops[1]);
                     }
-                    (1, OP_CONVERT_U_TO_PTR)
+                    (4, OP_CONVERT_U_TO_PTR)
                         if ops.len() == 3
                             && psb_ptr_types.contains(&ops[0])
                             && Some(ops[2]) == cursor_addr =>
                     {
                         cursor_ptr = Some(ops[1]);
                     }
-                    (2, OP_ATOMIC_I_ADD)
+                    (5, OP_ATOMIC_I_ADD)
                         if ops.len() == 6
                             && is_u32(ops[0])
                             && Some(ops[2]) == cursor_ptr
@@ -423,19 +476,19 @@ pub(super) fn find_verified_fva_miss_sample_fns(
                     {
                         slot_id = Some(ops[1]);
                     }
-                    (3, OP_U_LESS_THAN)
+                    (6, OP_U_LESS_THAN)
                         if ops.len() == 4
                             && bool_types.contains(&ops[0])
                             && Some(ops[2]) == slot_id
                             && const_u32_val(ops[3])
-                                == Some(crate::rt_control::FVA_TELEMETRY_SAMPLE_COUNT as u32) =>
+                                == Some(crate::rt_control::FVA_TELEMETRY_SUBRING_COUNT as u32) =>
                     {
                         in_ring_id = Some(ops[1]);
                     }
-                    (4, OP_SELECTION_MERGE) if ops.len() == 2 => {
+                    (7, OP_SELECTION_MERGE) if ops.len() == 2 => {
                         inner_merge = Some(ops[0]);
                     }
-                    (5, OP_BRANCH_CONDITIONAL)
+                    (8, OP_BRANCH_CONDITIONAL)
                         if ops.len() == 3
                             && Some(ops[0]) == in_ring_id
                             && Some(ops[2]) == inner_merge =>
@@ -449,7 +502,8 @@ pub(super) fn find_verified_fva_miss_sample_fns(
                 }
             }
         }
-        let (Some(slot_id), Some(inner_merge), Some(write_lbl)) = (slot_id, inner_merge, write_lbl)
+        let (Some(is_read_id), Some(slot_id), Some(inner_merge), Some(write_lbl)) =
+            (is_read_id, slot_id, inner_merge, write_lbl)
         else {
             continue;
         };
@@ -466,12 +520,14 @@ pub(super) fn find_verified_fva_miss_sample_fns(
         }
 
         // Block 2 (%write_slot): strictly writes `[va_lo, va_hi, kind_access]` at
-        // `p_bda + 96 + (u64(slot) << 4) + {0, 4, 8}`, then branches to `%inner_merge`.
+        // `p_bda + select(is_read, 96, 160) + (u64(slot) << 4) + {0, 4, 8}`, then branches to
+        // `%inner_merge`.
         let Some(write_insts) = blocks.get(&write_lbl) else {
             continue;
         };
         let mut slot64: Option<u32> = None;
         let mut slot_off: Option<u32> = None;
+        let mut ring_base: Option<u32> = None;
         let mut base_off: Option<u32> = None;
         let mut base_addr: Option<u32> = None;
         let mut field_addrs: HashMap<u32, u64> = HashMap::new();
@@ -503,12 +559,28 @@ pub(super) fn find_verified_fva_miss_sample_fns(
                 {
                     slot_off = Some(ops[1]);
                 }
-                OP_I_ADD if base_off.is_none() && slot_off.is_some() => {
-                    if is_add_u64_const(
-                        ops,
-                        slot_off.unwrap(),
-                        crate::rt_control::FVA_TELEMETRY_OFFSET_SAMPLES_BASE,
-                    ) {
+                OP_SELECT
+                    if ring_base.is_none()
+                        && slot_off.is_some()
+                        && ops.len() == 5
+                        && is_u64(ops[0])
+                        && ops[2] == is_read_id
+                        && const_u64_val(ops[3])
+                            == Some(crate::rt_control::FVA_TELEMETRY_OFFSET_SAMPLES_BASE)
+                        && const_u64_val(ops[4])
+                            == Some(crate::rt_control::FVA_TELEMETRY_OFFSET_WRITE_SAMPLES_BASE) =>
+                {
+                    ring_base = Some(ops[1]);
+                }
+                OP_I_ADD
+                    if base_off.is_none()
+                        && let Some(rb) = ring_base
+                        && let Some(so) = slot_off =>
+                {
+                    if ops.len() == 4
+                        && is_u64(ops[0])
+                        && ((ops[2] == rb && ops[3] == so) || (ops[3] == rb && ops[2] == so))
+                    {
                         base_off = Some(ops[1]);
                     } else {
                         write_ok = false;
