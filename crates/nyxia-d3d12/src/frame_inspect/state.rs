@@ -267,19 +267,40 @@ pub(crate) fn should_record_indirect_capture() -> bool {
     }
 }
 
+#[cfg(test)]
+static CAPTURING_PHASE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+struct RestorePhase(u8);
+
+#[cfg(test)]
+impl Drop for RestorePhase {
+    fn drop(&mut self) {
+        PHASE.store(self.0, Ordering::Release);
+    }
+}
+
 /// Test helper temporarily entering `PHASE_CAPTURING` under a process-wide mutex and restoring
 /// the previous phase on drop (including across panics).
 #[cfg(test)]
 pub(crate) fn with_capturing_phase_for_test<R>(f: impl FnOnce() -> R) -> R {
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
-    struct RestorePhase(u8);
-    impl Drop for RestorePhase {
-        fn drop(&mut self) {
-            PHASE.store(self.0, Ordering::Release);
-        }
-    }
-    let _lock = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _lock = CAPTURING_PHASE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     let prev = PHASE.swap(PHASE_CAPTURING, Ordering::AcqRel);
+    let _restore = RestorePhase(prev);
+    f()
+}
+
+/// Test helper temporarily forcing `PHASE_OFF` under the same process-wide mutex as
+/// `with_capturing_phase_for_test`, preventing parallel tests from flipping `PHASE` to
+/// `PHASE_CAPTURING` mid-assertion.
+#[cfg(test)]
+pub(crate) fn with_non_capturing_phase_for_test<R>(f: impl FnOnce() -> R) -> R {
+    let _lock = CAPTURING_PHASE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let prev = PHASE.swap(PHASE_OFF, Ordering::AcqRel);
     let _restore = RestorePhase(prev);
     f()
 }

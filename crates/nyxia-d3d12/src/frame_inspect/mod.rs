@@ -61,11 +61,11 @@ pub(crate) use registry::{
     register_compute_pso_if_enabled, register_graphics_pso_if_enabled,
     register_shader_view_if_enabled, register_texture_if_enabled, register_texture_view_if_enabled,
 };
-#[cfg(test)]
-pub(crate) use state::with_capturing_phase_for_test;
 #[allow(unused_imports)]
 pub(crate) use state::{compute_skip_counter_deltas, consume_trigger_file};
 pub(crate) use state::{notify_frame_presented, should_record_indirect_capture};
+#[cfg(test)]
+pub(crate) use state::{with_capturing_phase_for_test, with_non_capturing_phase_for_test};
 
 // Internal re-exports consumed by `boundary.rs` and `tests.rs` via `super::`.
 use harvest::ActiveCapture;

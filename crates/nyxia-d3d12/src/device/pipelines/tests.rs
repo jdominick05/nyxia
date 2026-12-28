@@ -1864,7 +1864,10 @@ fn create_pipeline_state_ms_only_depth_only_and_reject_splits() {
     let _indirect_guard = crate::cmdlist::tests::indirect_tests::INDIRECT_TELEMETRY_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let ms_dxbc = build_mesh_dxbc_for_pso(true);
+    // Use test-unique shader blobs so earlier tests that also exercise
+    // `build_mesh_dxbc_for_pso` cannot pre-populate the process-global unique
+    // MS/AS hash sets before `before = snapshot_gpu_execution_milestones()`.
+    let ms_dxbc = build_dxil_kind_dxbc_for_pso(13, true, 0xC0DE_1860);
     let ps_bytes = {
         let rs_empty = NyrsRootSignature {
             parameters: Vec::new(),
@@ -1879,7 +1882,7 @@ fn create_pipeline_state_ms_only_depth_only_and_reject_splits() {
     };
     let vs_bytes = minimal_spirv_bytes();
     let cs_bytes = minimal_spirv_bytes();
-    let as_bytes = b"synthetic-amp-shader-blob".to_vec();
+    let as_bytes = b"synthetic-amp-shader-blob-ms-only-split".to_vec();
 
     // Host WITH mesh_shaders + depth_bounds enabled.
     let host = Arc::new(PipelineRecordingHost::with_mesh_features(true, true));

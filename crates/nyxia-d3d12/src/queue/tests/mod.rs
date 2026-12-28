@@ -4486,22 +4486,36 @@ fn execute_command_lists_materializes_all_query_types_and_resubmits() {
         out
     };
 
-    let wait_for = |pred: &dyn Fn() -> bool| {
-        for _ in 0..400 {
-            if pred() {
+    let wait_cpu_work_idle = || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let pending = {
+                let guard = queue
+                    .state
+                    .timeline
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                guard.as_ref().and_then(|tl| tl.reaper.pending_cpu_work())
+            };
+            if pending == Some(0) {
                 return true;
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        false
     };
     let list_ptrs = [cl.as_void_ptr()];
     unsafe { queue_execute_command_lists(queue.as_void_ptr(), 1, list_ptrs.as_ptr()) };
-    assert!(wait_for(&|| {
-        let cur = read_buf();
-        u64::from_le_bytes(cur[0..8].try_into().unwrap()) == 1_000_000
-            && cur[120..136].iter().all(|&b| b == 0)
-    }));
+    // Wait for the background completion worker to finish `execute_query_resolves`
+    // before mapping `buf_id` on the test thread; polling `host.map_buffer`
+    // concurrently races with `write_readback_bytes` on `MockHost`'s single
+    // active mapping slot and can also observe torn `t2`/`t3` writes.
+    assert!(
+        wait_cpu_work_idle(),
+        "first query resolve submission did not finish in time"
+    );
     let first = read_buf();
     assert_eq!(
         u64::from_le_bytes(first[0..8].try_into().unwrap()),
@@ -4518,10 +4532,10 @@ fn execute_command_lists_materializes_all_query_types_and_resubmits() {
 
     // Resubmitting advances timestamp ticks monotonically.
     unsafe { queue_execute_command_lists(queue.as_void_ptr(), 1, list_ptrs.as_ptr()) };
-    assert!(wait_for(&|| {
-        let cur = read_buf();
-        u64::from_le_bytes(cur[16..24].try_into().unwrap()) > t1
-    }));
+    assert!(
+        wait_cpu_work_idle(),
+        "second query resolve submission did not finish in time"
+    );
     let second = read_buf();
     let t2 = u64::from_le_bytes(second[16..24].try_into().unwrap());
     let t3 = u64::from_le_bytes(second[24..32].try_into().unwrap());

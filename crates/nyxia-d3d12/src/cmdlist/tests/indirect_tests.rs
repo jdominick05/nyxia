@@ -785,6 +785,9 @@ fn arg_simple(ty: u32) -> D3D12_INDIRECT_ARGUMENT_DESC {
 
 #[test]
 fn execute_indirect_single_arg_draw_draw_indexed_mesh_and_replay() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     let _guard = INDIRECT_TELEMETRY_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
@@ -3526,6 +3529,12 @@ fn pixel_at(pixels: &[u8], x: usize, y: usize, width: usize) -> [u8; 4] {
 #[test]
 fn vk_execute_indirect_draw_renders_expected_pixels() {
     let _guard = VK_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _telemetry_guard = INDIRECT_TELEMETRY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     let Some(host) = try_create_vk_host() else {
         return;
     };
@@ -3559,6 +3568,12 @@ fn vk_execute_indirect_draw_renders_expected_pixels() {
 #[test]
 fn vk_execute_indirect_draw_indexed_renders_expected_geometry() {
     let _guard = VK_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _telemetry_guard = INDIRECT_TELEMETRY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     let Some(host) = try_create_vk_host() else {
         return;
     };
@@ -3589,6 +3604,12 @@ fn vk_execute_indirect_draw_indexed_renders_expected_geometry() {
 #[test]
 fn vk_execute_indirect_count_buffer_respects_zero_and_one() {
     let _guard = VK_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _telemetry_guard = INDIRECT_TELEMETRY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     let Some(host) = try_create_vk_host() else {
         return;
     };
@@ -4034,6 +4055,12 @@ unsafe fn run_vk_indirect_dispatch(
 #[test]
 fn vk_execute_indirect_dispatch_writes_expected_uav_output() {
     let _guard = VK_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _telemetry_guard = INDIRECT_TELEMETRY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     let Some(host) = try_create_vk_host() else {
         return;
     };
@@ -5491,32 +5518,34 @@ fn execute_indirect_records_frame_inspect_single_and_multi_arg_captures_only_whi
     }
 
     // When NOT capturing: ExecuteIndirect records zero indirect captures (zero overhead).
-    unsafe {
-        cmd_execute_indirect(
-            cl.as_void_ptr(),
-            single_sig.as_void_ptr(),
-            1,
-            arg_res.as_void_ptr(),
-            0,
-            std::ptr::null_mut(),
-            0,
+    crate::frame_inspect::with_non_capturing_phase_for_test(|| {
+        unsafe {
+            cmd_execute_indirect(
+                cl.as_void_ptr(),
+                single_sig.as_void_ptr(),
+                1,
+                arg_res.as_void_ptr(),
+                0,
+                std::ptr::null_mut(),
+                0,
+            );
+            cmd_execute_indirect(
+                cl.as_void_ptr(),
+                multi_sig.as_void_ptr(),
+                1,
+                arg_res.as_void_ptr(),
+                32,
+                std::ptr::null_mut(),
+                0,
+            );
+        }
+        assert!(
+            cl.state
+                .snapshot_indirect_captures_for_frame_inspect()
+                .is_empty(),
+            "must not allocate or snapshot indirect captures when not capturing"
         );
-        cmd_execute_indirect(
-            cl.as_void_ptr(),
-            multi_sig.as_void_ptr(),
-            1,
-            arg_res.as_void_ptr(),
-            32,
-            std::ptr::null_mut(),
-            0,
-        );
-    }
-    assert!(
-        cl.state
-            .snapshot_indirect_captures_for_frame_inspect()
-            .is_empty(),
-        "must not allocate or snapshot indirect captures when not capturing"
-    );
+    });
 
     // When capturing: single-arg captures GpuBuffer metadata and multi-arg snapshots CPU tuples.
     let captured = crate::frame_inspect::with_capturing_phase_for_test(|| {
@@ -5680,22 +5709,24 @@ fn execute_indirect_compute_records_single_ex_fallback_and_multi_arg_zero_group_
     }
 
     // Must record nothing when not capturing.
-    unsafe {
-        cmd_execute_indirect(
-            cl.as_void_ptr(),
-            single_sig.as_void_ptr(),
-            1,
-            arg_res.as_void_ptr(),
-            0,
-            std::ptr::null_mut(),
-            0,
+    crate::frame_inspect::with_non_capturing_phase_for_test(|| {
+        unsafe {
+            cmd_execute_indirect(
+                cl.as_void_ptr(),
+                single_sig.as_void_ptr(),
+                1,
+                arg_res.as_void_ptr(),
+                0,
+                std::ptr::null_mut(),
+                0,
+            );
+        }
+        assert!(
+            cl.state
+                .snapshot_indirect_captures_for_frame_inspect()
+                .is_empty()
         );
-    }
-    assert!(
-        cl.state
-            .snapshot_indirect_captures_for_frame_inspect()
-            .is_empty()
-    );
+    });
 
     let captured = crate::frame_inspect::with_capturing_phase_for_test(|| {
         // 1. Single-arg DispatchIndirect.
@@ -5810,6 +5841,12 @@ fn execute_indirect_compute_records_single_ex_fallback_and_multi_arg_zero_group_
 
 #[test]
 fn execute_indirect_xbox_rectlist_binds_native_variant_for_draw_and_draw_indexed() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _guard = INDIRECT_TELEMETRY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     let host_impl = Arc::new(IndirectRecordingHost::with_rect_list());
     let host: Arc<dyn HostGpu> = Arc::clone(&host_impl) as Arc<dyn HostGpu>;
     let dev = create_device(Arc::clone(&host));
@@ -7084,6 +7121,12 @@ fn shadow_arena_1096_graphics_root_uav_without_promotion_restores_indirect_chunk
 
 #[test]
 fn shadow_arena_1096_replay_indirect_barrier_symmetry_and_no_duplicates() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _guard = INDIRECT_TELEMETRY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     use crate::cmdlist::recording::ReplayOp;
     use crate::cmdlist::replay_ops_with_boundary_and_va;
     use crate::cmdlist::shadow_arena::ShadowArenaOwner;
@@ -7420,6 +7463,12 @@ fn build_test_mesh_ext_unrooted_psb_spirv() -> Vec<u32> {
 
 #[test]
 fn xbox_mesh_va_table_admits_single_and_multi_arg_indirect_and_fails_closed() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _guard = INDIRECT_TELEMETRY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     use crate::cmdlist::BufferAddressRegistry;
     use crate::cmdlist::draws::cmd_set_pipeline_state;
     use crate::cmdlist::indirect::cmd_execute_indirect;
