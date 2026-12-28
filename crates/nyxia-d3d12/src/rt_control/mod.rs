@@ -24,7 +24,11 @@ pub use bvh_telemetry::{
     FVA_TELEMETRY_OFFSET_WRITE_SAMPLES_BASE, FVA_TELEMETRY_SAMPLE_COUNT,
     FVA_TELEMETRY_SAMPLE_STRIDE, FVA_TELEMETRY_SUBRING_COUNT, FvaMissSample,
     GANTRY_BVH_TELEMETRY_BUFFER_BYTES, GANTRY_BVH_TELEMETRY_COUNTER_COUNT,
-    begin_bvh_telemetry_session, snapshot_global_bvh_telemetry,
+    begin_bvh_telemetry_session, resolve_shader_tag, snapshot_global_bvh_telemetry,
+};
+pub(crate) use bvh_telemetry::{
+    FVA_SAMPLE_ACCESS_MASK, FVA_SAMPLE_SITE_MAX, FVA_SAMPLE_SITE_SHIFT, register_shader_tag,
+    shader_sample_tag,
 };
 pub use bvh_validate::{
     BvhTraversalValidateSnapshot, BvhValidationSnapshot, GuestBvhReader, MAX_BLAS_NODES,

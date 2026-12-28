@@ -6,6 +6,7 @@
 //! Counters are **cumulative `u32` device-scope relaxed atomics since device creation** (they may
 //! wrap on very long runs). Zero host buffers are allocated unless `bvh_telemetry_enabled` is true.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -13,7 +14,7 @@ use gantry_host_api::GpuError;
 use gantry_host_api::command::{Barrier, BufferCopy, BufferRange, CommandListKind, SubmitDesc};
 use gantry_host_api::execution::{GlobalBarrier, MemoryAccess, SyncStages};
 use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass, ResourceState};
-use gantry_host_api::{BufferId, HostGpu};
+use gantry_host_api::{BufferId, CommandListId, HostGpu};
 
 use super::config::DIAG_READBACK_TIMEOUT_NS;
 
@@ -68,6 +69,67 @@ pub const FVA_MISS_KIND_WP_DROPPED_WRITE: u8 = 2;
 /// Sample kind tag (`3`): unmapped `F_va` write miss (`is_write == true`).
 pub const FVA_MISS_KIND_UNMAPPED_WRITE_MISS: u8 = 3;
 
+/// A sample's `+8` word is `kind(31..28) | site(27..12) | access_bytes(11..0)`; `+12` holds the
+/// shader tag. `+224..256` is unused, and later regions go past the 256-byte block.
+pub(crate) const FVA_SAMPLE_SITE_SHIFT: u32 = 12;
+/// Access widths are at most 64 bytes, so twelve bits hold them.
+pub(crate) const FVA_SAMPLE_ACCESS_MASK: u32 = (1 << FVA_SAMPLE_SITE_SHIFT) - 1;
+/// Largest recordable site index; a module with more sites reports this for the rest.
+pub(crate) const FVA_SAMPLE_SITE_MAX: u32 = 0xFFFF;
+
+/// The 32-bit tag a shader's samples carry: the first four bytes of the BLAKE3 digest of its
+/// guest bytecode, so `{:08x}` of the tag starts the `pso_hash` the logs print.
+///
+/// The value is compiled into telemetry shaders, but this file is not part of the shader cache's
+/// translator hash: a change to the derivation has to come with a translator change.
+#[must_use]
+pub(crate) fn shader_sample_tag(bytecode: &[u8]) -> u32 {
+    tag_of_digest(&crate::compute_translation::raw_bytecode_digest(bytecode))
+}
+
+fn tag_of_digest(digest: &[u8; 32]) -> u32 {
+    u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]])
+}
+
+/// Most shader tags remembered per process.
+const MAX_SHADER_TAGS: usize = 4096;
+
+/// Digest per tag; `None` once two different shaders have used the same tag.
+static SHADER_TAGS: OnceLock<Mutex<HashMap<u32, Option<[u8; 32]>>>> = OnceLock::new();
+
+/// Remember a dispatched instrumented shader so its samples can be named.
+pub(crate) fn register_shader_tag(digest: [u8; 32]) {
+    let mut tags = SHADER_TAGS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let tag = tag_of_digest(&digest);
+    match tags.get(&tag) {
+        Some(Some(seen)) if *seen != digest => {
+            tags.insert(tag, None);
+        }
+        Some(_) => {}
+        None if tags.len() < MAX_SHADER_TAGS => {
+            tags.insert(tag, Some(digest));
+        }
+        None => {}
+    }
+}
+
+/// The `pso_hash` prefix a sample tag stands for, or `unknown` / `ambiguous`.
+#[must_use]
+pub fn resolve_shader_tag(tag: u32) -> String {
+    let tags = SHADER_TAGS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    match tags.get(&tag) {
+        Some(Some(digest)) => super::config::format_pso_hash_prefix(*digest),
+        Some(None) => "ambiguous".to_string(),
+        None => "unknown".to_string(),
+    }
+}
+
 /// One bounded non-zero `F_va` miss sample recorded by the opt-in telemetry buffer (`#1140`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FvaMissSample {
@@ -75,23 +137,34 @@ pub struct FvaMissSample {
     pub guest_va: u64,
     /// Sample kind tag (`1 = NonzeroReadMiss`, `2 = WpDroppedWrite`, `3 = UnmappedWriteMiss`).
     pub kind: u8,
-    /// Requested memory access width in bytes (`0..=0x0fff_ffff`).
+    /// Requested memory access width in bytes (`0..=0xfff`).
     pub access_bytes: u32,
+    /// Which VA-translated access of the shader made it: the site number on the `va_sites` line
+    /// printed when the module was translated.
+    pub site: u32,
+    /// First four digest bytes of the shader that made it; see [`resolve_shader_tag`].
+    pub shader_tag: u32,
 }
 
 impl FvaMissSample {
-    /// Pack `(kind, access_bytes)` into the sample's `+8` `u32` word (`(kind << 28) | access`).
+    /// Pack `(kind, site, access_bytes)` into the sample's `+8` `u32` word.
     #[inline]
     #[must_use]
-    pub const fn pack_kind_and_access(kind: u8, access_bytes: u32) -> u32 {
-        ((kind as u32) << 28) | (access_bytes & 0x0fff_ffff)
+    pub const fn pack_kind_site_access(kind: u8, site: u32, access_bytes: u32) -> u32 {
+        ((kind as u32) << 28)
+            | ((site & FVA_SAMPLE_SITE_MAX) << FVA_SAMPLE_SITE_SHIFT)
+            | (access_bytes & FVA_SAMPLE_ACCESS_MASK)
     }
 
-    /// Unpack `(kind, access_bytes)` from the sample's `+8` `u32` word.
+    /// Unpack `(kind, site, access_bytes)` from the sample's `+8` `u32` word.
     #[inline]
     #[must_use]
-    pub const fn unpack_kind_and_access(packed: u32) -> (u8, u32) {
-        ((packed >> 28) as u8, packed & 0x0fff_ffff)
+    pub const fn unpack_kind_site_access(packed: u32) -> (u8, u32, u32) {
+        (
+            (packed >> 28) as u8,
+            (packed >> FVA_SAMPLE_SITE_SHIFT) & FVA_SAMPLE_SITE_MAX,
+            packed & FVA_SAMPLE_ACCESS_MASK,
+        )
     }
 
     /// Stable `snake_case` label for diagnostics and JSON serialization.
@@ -226,6 +299,8 @@ impl BvhTelemetrySnapshot {
                 guest_va: 0,
                 kind: 0,
                 access_bytes: 0,
+                site: 0,
+                shader_tag: 0,
             }; FVA_TELEMETRY_SAMPLE_COUNT],
         }
     }
@@ -247,11 +322,14 @@ impl BvhTelemetrySnapshot {
         let decode_sample = |base: usize| -> FvaMissSample {
             let va_lo = read_u32(base);
             let va_hi = read_u32(base + 4);
-            let (kind, access_bytes) = FvaMissSample::unpack_kind_and_access(read_u32(base + 8));
+            let (kind, site, access_bytes) =
+                FvaMissSample::unpack_kind_site_access(read_u32(base + 8));
             FvaMissSample {
                 guest_va: u64::from(va_lo) | (u64::from(va_hi) << 32),
                 kind,
                 access_bytes,
+                site,
+                shader_tag: read_u32(base + 12),
             }
         };
         let read_count = (read_u32(FVA_TELEMETRY_OFFSET_READ_SAMPLE_CURSOR as usize) as usize)
@@ -312,6 +390,8 @@ impl BvhTelemetrySnapshot {
             guest_va: 0,
             kind: 0,
             access_bytes: 0,
+            site: 0,
+            shader_tag: 0,
         }; FVA_TELEMETRY_SAMPLE_COUNT];
         let self_n = if (self.fva_miss_sample_count as usize) < FVA_TELEMETRY_SAMPLE_COUNT {
             self.fva_miss_sample_count as usize
@@ -713,6 +793,16 @@ impl BvhTelemetryBuffer {
     /// or `frame_inspect` capture).
     #[must_use]
     pub fn readback(&self) -> Option<BvhTelemetrySnapshot> {
+        self.readback_with(false)
+    }
+
+    /// [`Self::readback`], then empty the miss-sample rings in the same submission so they fill
+    /// again. The returned snapshot holds the samples from before.
+    pub(super) fn readback_and_rearm(&self) -> Option<BvhTelemetrySnapshot> {
+        self.readback_with(true)
+    }
+
+    fn readback_with(&self, rearm: bool) -> Option<BvhTelemetrySnapshot> {
         if !self.has_allocated_host_resources() {
             return None;
         }
@@ -722,7 +812,7 @@ impl BvhTelemetryBuffer {
                 return None;
             }
             let bufs = inner.buffers.as_ref()?;
-            let outcome = readback_buffers(&*self.host, bufs);
+            let outcome = readback_buffers(&*self.host, bufs, rearm);
             if let Some(error) = outcome.wait_error {
                 self.retire_unfinished_readback(&mut inner, error);
             }
@@ -730,6 +820,10 @@ impl BvhTelemetryBuffer {
         };
         if let Some(ref s) = snap {
             self.maybe_log_miss_samples(s);
+            if rearm {
+                // The refilled rings are new samples and get their own log lines.
+                self.miss_samples_logged.store(false, Ordering::Release);
+            }
         }
         snap
     }
@@ -771,7 +865,7 @@ impl BvhTelemetryBuffer {
                         snapshot: None,
                         wait_error: None,
                     },
-                    |bufs| readback_buffers(&*self.host, bufs),
+                    |bufs| readback_buffers(&*self.host, bufs, false),
                 )
             };
             if outcome.wait_error.is_some() {
@@ -984,7 +1078,85 @@ fn allocate_zeroed_buffers(host: &dyn HostGpu) -> Result<AllocatedBuffers, InitF
     })
 }
 
-fn readback_buffers(host: &dyn HostGpu, bufs: &AllocatedBuffers) -> ReadbackOutcome {
+/// Bytes the re-arm zeroes: both sample cursors and both rings.
+const REARM_OFFSET: u64 = FVA_TELEMETRY_OFFSET_READ_SAMPLE_CURSOR;
+const REARM_BYTES: u64 = FVA_TELEMETRY_OFFSET_WRITE_SAMPLES_BASE
+    + (FVA_TELEMETRY_SUBRING_COUNT as u64) * FVA_TELEMETRY_SAMPLE_STRIDE
+    - REARM_OFFSET;
+
+/// A zero-filled upload buffer for the re-arm copy, or `None` if the host cannot provide one.
+fn create_rearm_source(host: &dyn HostGpu) -> Option<BufferId> {
+    let desc = BufferDesc::new(
+        REARM_BYTES,
+        BufferUsage {
+            copy_source: true,
+            ..BufferUsage::default()
+        },
+    )
+    .in_memory(MemoryClass::Upload);
+    let buffer = host.create_buffer(&desc).ok()?;
+    let written = host
+        .map_buffer(buffer, 0, REARM_BYTES)
+        .and_then(|mut mapped| {
+            let result = mapped.write(0, &[0u8; REARM_BYTES as usize]);
+            host.unmap_buffer(mapped);
+            result
+        });
+    if written.is_err() {
+        host.destroy_buffer(buffer);
+        return None;
+    }
+    Some(buffer)
+}
+
+/// Record the zeroing of the sample rings, after the copy that read them.
+fn record_rearm(
+    host: &dyn HostGpu,
+    cmd: CommandListId,
+    counter_buf: BufferId,
+    zeros: BufferId,
+) -> bool {
+    let barrier = |before: ResourceState,
+                   after: ResourceState,
+                   sync: [SyncStages; 2],
+                   access: [MemoryAccess; 2]| {
+        if host.features().global_barriers {
+            host.global_barriers(
+                cmd,
+                &[GlobalBarrier::new(sync[0], access[0], sync[1], access[1])],
+            )
+        } else {
+            host.barriers(cmd, &[Barrier::buffer(counter_buf, before, after)])
+        }
+        .is_ok()
+    };
+    barrier(
+        ResourceState::CopySource,
+        ResourceState::CopyDest,
+        [SyncStages::COPY, SyncStages::COPY],
+        [MemoryAccess::COPY_READ, MemoryAccess::COPY_WRITE],
+    ) && host
+        .copy_buffer(
+            cmd,
+            &BufferCopy {
+                src: BufferRange::new(zeros, 0, REARM_BYTES),
+                dst_buffer: counter_buf,
+                dst_offset: REARM_OFFSET,
+            },
+        )
+        .is_ok()
+        && barrier(
+            ResourceState::CopyDest,
+            ResourceState::UnorderedAccess,
+            [SyncStages::COPY, SyncStages::COMPUTE_SHADING],
+            [
+                MemoryAccess::COPY_WRITE,
+                MemoryAccess::SHADER_READ | MemoryAccess::SHADER_WRITE,
+            ],
+        )
+}
+
+fn readback_buffers(host: &dyn HostGpu, bufs: &AllocatedBuffers, rearm: bool) -> ReadbackOutcome {
     let Ok(cmd) = host.create_command_list(CommandListKind::Compute) else {
         return ReadbackOutcome {
             snapshot: None,
@@ -1006,6 +1178,12 @@ fn readback_buffers(host: &dyn HostGpu, bufs: &AllocatedBuffers) -> ReadbackOutc
         dst_buffer: bufs.staging_buf,
         dst_offset: 0,
     };
+    // Without a zero source the read still happens; the rings just keep their old samples.
+    let zeros = if rearm {
+        create_rearm_source(host)
+    } else {
+        None
+    };
     let recorded = host.begin_command_list(cmd).is_ok()
         && if host.features().global_barriers {
             let barrier = [GlobalBarrier::new(
@@ -1024,6 +1202,7 @@ fn readback_buffers(host: &dyn HostGpu, bufs: &AllocatedBuffers) -> ReadbackOutc
             host.barriers(cmd, &barrier).is_ok()
         }
         && host.copy_buffer(cmd, &copy).is_ok()
+        && zeros.is_none_or(|zeros| record_rearm(host, cmd, bufs.counter_buf, zeros))
         && host.end_command_list(cmd).is_ok();
     let mut submitted_ok = false;
     let mut wait_error = None;
@@ -1046,6 +1225,10 @@ fn readback_buffers(host: &dyn HostGpu, bufs: &AllocatedBuffers) -> ReadbackOutc
     }
     host.destroy_command_list(cmd);
     host.destroy_fence(fence);
+    // Kept above when the wait failed: the copy may still be reading it.
+    if let Some(zeros) = zeros {
+        host.destroy_buffer(zeros);
+    }
     if !submitted_ok {
         return ReadbackOutcome {
             snapshot: None,

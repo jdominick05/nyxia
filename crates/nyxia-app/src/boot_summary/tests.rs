@@ -2162,6 +2162,8 @@ fn bvh_telemetry_summary_round_trip_and_legacy_decode() {
         guest_va: 0x0000_0001_0020_0040,
         kind: nyxia_d3d12::FVA_MISS_KIND_WP_DROPPED_WRITE,
         access_bytes: 4,
+        site: 2,
+        shader_tag: 0x0BAD_F00D,
     };
     populated.bvh_telemetry = Some(BvhTelemetrySummary::from_snapshot(bvh_snap));
     let pop_json = render_boot_summary_json(&populated).expect("serialize populated");
@@ -2195,7 +2197,10 @@ fn bvh_telemetry_summary_round_trip_and_legacy_decode() {
             {
                 "kind": "wp_dropped_write",
                 "guest_va": "0x0000000100200040",
-                "access_bytes": 4
+                "access_bytes": 4,
+                "shader_tag": "0badf00d",
+                "pso_hash": "unknown",
+                "site": 2
             }
         ])
     );

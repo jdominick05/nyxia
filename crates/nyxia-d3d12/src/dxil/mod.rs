@@ -242,7 +242,7 @@ pub(crate) fn compile_dxil_to_spirv_with_container(
         dxil_bytes,
         expected_stage,
         root_sig,
-        false,
+        None,
     )
 }
 
@@ -251,7 +251,7 @@ pub(crate) fn compile_dxil_to_spirv_with_container_options(
     dxil_bytes: &[u8],
     expected_stage: ShaderStage,
     root_sig: Option<&NyrsRootSignature>,
-    bvh_telemetry: bool,
+    telemetry_tag: Option<u32>,
 ) -> Result<CompiledSpirv, ShaderBridgeError> {
     let (header, bitcode) = parse_dxil_program_header(dxil_bytes)?;
     // Explicitly fail closed for standard LLVM DXIL mesh/amplification shaders;
@@ -269,15 +269,15 @@ pub(crate) fn compile_dxil_to_spirv_with_container_options(
     let mut module = parse_dxil_bitcode(header, bitcode)?;
     let mut inlined = inline_entry_calls(&module)?;
     let cfg_meta = crate::dxil_cfg::normalize_cfg(&mut module.types, &mut inlined)?;
-    let emit_bvh_telemetry =
-        bvh_telemetry && expected_stage == ShaderStage::Compute && root_sig.is_some();
+    let telemetry_tag =
+        telemetry_tag.filter(|_| expected_stage == ShaderStage::Compute && root_sig.is_some());
     let words = emit_dxil_spirv(
         container,
         &module,
         &inlined,
         &cfg_meta,
         root_sig,
-        emit_bvh_telemetry,
+        telemetry_tag,
     )?;
     Ok(CompiledSpirv {
         words,

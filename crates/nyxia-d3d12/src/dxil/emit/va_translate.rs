@@ -31,6 +31,7 @@
 //!   the returned `bool` and skip the atomic (returning `0`) when `false`.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 use crate::cmdlist::va_table::{VA_ENTRY_FLAG_WRITE_PROTECTED, VA_SENTINEL_OFFSET_MASK_16};
 use crate::dxbc::SpvBuilder;
@@ -57,7 +58,13 @@ pub(in crate::dxil) struct VaTranslateHelperInfo {
     pub(super) c_bool_true: u32,
     /// Exact SPIR-V word count of the emitted helper function body.
     pub(super) helper_words_len: usize,
+    /// The module's sample tag, when the helper records miss samples. Its helper then takes the
+    /// call site's index as a fourth argument ([`DxilEmitter::number_va_sites`]).
+    pub(super) shader_tag: Option<u32>,
 }
+
+/// Most sites listed in one `va_sites` line.
+const MAX_LOGGED_VA_SITES: usize = 64;
 
 #[allow(clippy::too_many_arguments)]
 fn emit_telem_atomic_helper(
@@ -142,6 +149,8 @@ fn emit_fva_miss_sample_helper(
     c_u64_write_sample_cursor: u32,
     c_u64_read_samples_base: u32,
     c_u64_write_samples_base: u32,
+    c_u64_12: u32,
+    c_u32_shader_tag: u32,
 ) -> (u32, Vec<u32>) {
     let ty_fn = b.alloc();
     SpvBuilder::emit(
@@ -180,8 +189,10 @@ fn emit_fva_miss_sample_helper(
     let ptr1 = b.alloc();
     let addr2 = b.alloc();
     let ptr2 = b.alloc();
+    let addr3 = b.alloc();
+    let ptr3 = b.alloc();
 
-    let mut w: Vec<u32> = Vec::with_capacity(144);
+    let mut w: Vec<u32> = Vec::with_capacity(160);
     SpvBuilder::emit(
         &mut w,
         OP_FUNCTION,
@@ -249,7 +260,7 @@ fn emit_fva_miss_sample_helper(
         &[in_ring, lbl_write_slot, lbl_inner_merge],
     );
 
-    // %write_slot: write `[va_lo, va_hi, kind_and_access]` at
+    // %write_slot: write `[va_lo, va_hi, kind_site_access, shader_tag]` at
     // `telem_bda + select(is_read_miss, 96, 160) + (u64(slot) << 4)`.
     SpvBuilder::emit(&mut w, OP_LABEL, &[lbl_write_slot]);
     SpvBuilder::emit(&mut w, OP_U_CONVERT, &[ty_u64, slot64, slot]);
@@ -287,6 +298,13 @@ fn emit_fva_miss_sample_helper(
         OP_STORE,
         &[ptr2, p_kind_access, MEM_ACCESS_ALIGNED, 4],
     );
+    SpvBuilder::emit(&mut w, OP_I_ADD, &[ty_u64, addr3, base_addr, c_u64_12]);
+    SpvBuilder::emit(&mut w, OP_CONVERT_U_TO_PTR, &[ptr_psb_u32, ptr3, addr3]);
+    SpvBuilder::emit(
+        &mut w,
+        OP_STORE,
+        &[ptr3, c_u32_shader_tag, MEM_ACCESS_ALIGNED, 4],
+    );
     SpvBuilder::emit(&mut w, OP_BRANCH, &[lbl_inner_merge]);
 
     SpvBuilder::emit(&mut w, OP_LABEL, &[lbl_inner_merge]);
@@ -315,7 +333,7 @@ pub(super) fn emit_va_translate_helper(
     c_bool_false: u32,
     c_bool_true: u32,
     va_table_member_base: usize,
-    bvh_telemetry_member_base: Option<usize>,
+    telemetry: Option<(usize, u32)>,
 ) -> Result<(VaTranslateHelperInfo, Vec<u32>), ShaderBridgeError> {
     let mut get_u32_c = |b: &mut SpvBuilder, val: u32| -> u32 {
         if let Some(&id) = u32_consts.get(&val) {
@@ -344,7 +362,7 @@ pub(super) fn emit_va_translate_helper(
 
     // Optional `#1136` `F_va` telemetry state (strictly omitted when `bvh_telemetry == false` so
     // default emission stays 100% byte-identical with zero `Int64` capability or extra IDs).
-    let (telem_state, mut w) = if let Some(telem_base) = bvh_telemetry_member_base {
+    let (telem_state, mut w) = if let Some((telem_base, shader_tag)) = telemetry {
         debug_assert_eq!(
             telem_base,
             va_table_member_base
@@ -403,7 +421,10 @@ pub(super) fn emit_va_translate_helper(
             b,
             u32::from(crate::rt_control::FVA_MISS_KIND_UNMAPPED_WRITE_MISS) << 28,
         );
-        let c_u32_access_mask = get_u32_c(b, 0x0fff_ffff);
+        let c_u32_access_mask = get_u32_c(b, crate::rt_control::FVA_SAMPLE_ACCESS_MASK);
+        let c_u32_site_shift = get_u32_c(b, crate::rt_control::FVA_SAMPLE_SITE_SHIFT);
+        let c_u32_shader_tag = get_u32_c(b, shader_tag);
+        let c_u64_12 = emit_u64_c(b, 12);
         let m_telem_lo = get_u32_c(b, telem_base as u32);
         let m_telem_hi = get_u32_c(b, (telem_base + 1) as u32);
         let (atomic_fn, atomic_words) =
@@ -424,6 +445,8 @@ pub(super) fn emit_va_translate_helper(
             c_u64_write_sample_cursor,
             c_u64_read_samples_base,
             c_u64_write_samples_base,
+            c_u64_12,
+            c_u32_shader_tag,
         );
         let mut buf = Vec::with_capacity(atomic_words.len() + sample_words.len() + 760);
         buf.extend_from_slice(&atomic_words);
@@ -443,6 +466,7 @@ pub(super) fn emit_va_translate_helper(
                 c_u32_kind_wp,
                 c_u32_kind_write,
                 c_u32_access_mask,
+                c_u32_site_shift,
                 m_telem_lo,
                 m_telem_hi,
             )),
@@ -459,18 +483,20 @@ pub(super) fn emit_va_translate_helper(
         OP_TYPE_STRUCT,
         &[ty_result, ty_v2u32, ty_bool],
     );
-    // Function type: `(uvec2 guest_va, u32 access_bytes, bool is_write) -> ty_result`.
+    // Function type: `(uvec2 guest_va, u32 access_bytes, bool is_write) -> ty_result`, with a
+    // trailing `u32 site` when the helper records miss samples.
     let ty_fn = b.alloc();
-    SpvBuilder::emit(
-        &mut b.types_consts,
-        OP_TYPE_FUNCTION,
-        &[ty_fn, ty_result, ty_v2u32, ty_u32, ty_bool],
-    );
+    let mut fn_type = vec![ty_fn, ty_result, ty_v2u32, ty_u32, ty_bool];
+    if telemetry.is_some() {
+        fn_type.push(ty_u32);
+    }
+    SpvBuilder::emit(&mut b.types_consts, OP_TYPE_FUNCTION, &fn_type);
 
     let fn_id = b.alloc();
     let p_guest_va = b.alloc();
     let p_access_bytes = b.alloc();
     let p_is_write = b.alloc();
+    let p_site = telemetry.map(|_| b.alloc());
 
     let lbl_entry = b.alloc();
     let lbl_loop_hdr = b.alloc();
@@ -557,6 +583,9 @@ pub(super) fn emit_va_translate_helper(
     SpvBuilder::emit(&mut w, OP_FUNCTION_PARAMETER, &[ty_v2u32, p_guest_va]);
     SpvBuilder::emit(&mut w, OP_FUNCTION_PARAMETER, &[ty_u32, p_access_bytes]);
     SpvBuilder::emit(&mut w, OP_FUNCTION_PARAMETER, &[ty_bool, p_is_write]);
+    if let Some(p_site) = p_site {
+        SpvBuilder::emit(&mut w, OP_FUNCTION_PARAMETER, &[ty_u32, p_site]);
+    }
 
     // %entry: load VA-table header push constants, compute sentinel fallback, guard loop entry.
     SpvBuilder::emit(&mut w, OP_LABEL, &[lbl_entry]);
@@ -1040,6 +1069,7 @@ pub(super) fn emit_va_translate_helper(
             c_u32_kind_wp,
             c_u32_kind_write,
             c_u32_access_mask,
+            c_u32_site_shift,
             m_telem_lo,
             m_telem_hi,
         )),
@@ -1211,11 +1241,28 @@ pub(super) fn emit_va_translate_helper(
             OP_BITWISE_AND,
             &[ty_u32, access_masked, p_access_bytes, c_u32_access_mask],
         );
+        let kind_bytes = b.alloc();
+        SpvBuilder::emit(
+            &mut w,
+            OP_BITWISE_OR,
+            &[ty_u32, kind_bytes, kind_shifted, access_masked],
+        );
+        let site_shifted = b.alloc();
+        SpvBuilder::emit(
+            &mut w,
+            OP_SHIFT_LEFT_LOGICAL,
+            &[
+                ty_u32,
+                site_shifted,
+                p_site.expect("telemetry helpers take a site"),
+                c_u32_site_shift,
+            ],
+        );
         let kind_access = b.alloc();
         SpvBuilder::emit(
             &mut w,
             OP_BITWISE_OR,
-            &[ty_u32, kind_access, kind_shifted, access_masked],
+            &[ty_u32, kind_access, kind_bytes, site_shifted],
         );
         let sample_ret = b.alloc();
         SpvBuilder::emit(
@@ -1255,12 +1302,79 @@ pub(super) fn emit_va_translate_helper(
             ty_result,
             c_bool_true,
             helper_words_len,
+            shader_tag: telemetry.map(|(_, tag)| tag),
         },
         w,
     ))
 }
 
 impl<'a, 'b> DxilEmitter<'a, 'b> {
+    /// Append a site index to every call of a sampling VA helper in `main`: 1 for the first call
+    /// in the finished module, 2 for the second, and so on (saturating at
+    /// [`crate::rt_control::FVA_SAMPLE_SITE_MAX`]). Call sites are emitted with three arguments, so
+    /// this runs once, on the assembled body. Prints one `va_sites` line naming each site's width,
+    /// direction and DXIL basic block, keyed by the tag its samples carry.
+    pub(super) fn number_va_sites(&mut self) {
+        let Some(helper) = self.va_helper else {
+            return;
+        };
+        let Some(shader_tag) = helper.shader_tag else {
+            return;
+        };
+        let body = std::mem::take(&mut self.b.body);
+        let mut out = body[..helper.helper_words_len].to_vec();
+        let mut listed = String::new();
+        let mut sites = 0usize;
+        let mut block = 0usize;
+        let mut at = helper.helper_words_len;
+        while at < body.len() {
+            let head = body[at];
+            let words = (head >> 16) as usize;
+            let op = head & 0xFFFF;
+            if words == 0 || at + words > body.len() {
+                break;
+            }
+            let inst = &body[at..at + words];
+            at += words;
+            if op == u32::from(OP_LABEL)
+                && let Some(index) = self.bb_lbls.iter().position(|&label| label == inst[1])
+            {
+                block = index;
+            }
+            if !(op == u32::from(OP_FUNCTION_CALL) && words == 7 && inst[3] == helper.fn_id) {
+                out.extend_from_slice(inst);
+                continue;
+            }
+            sites += 1;
+            let site = u32::try_from(sites)
+                .unwrap_or(u32::MAX)
+                .min(crate::rt_control::FVA_SAMPLE_SITE_MAX);
+            if sites <= MAX_LOGGED_VA_SITES {
+                let bytes = self
+                    .u32_consts
+                    .iter()
+                    .find_map(|(&value, &id)| (id == inst[5]).then_some(value))
+                    .unwrap_or(0);
+                let direction = if inst[6] == helper.c_bool_true {
+                    'w'
+                } else {
+                    'r'
+                };
+                let _ = write!(listed, " {sites}:{direction}{bytes}@bb{block}");
+            }
+            out.push(((words as u32 + 1) << 16) | u32::from(OP_FUNCTION_CALL));
+            out.extend_from_slice(&inst[1..]);
+            out.push(self.get_u32_const(site));
+        }
+        out.extend_from_slice(&body[at..]);
+        self.b.body = out;
+        if sites > 0 {
+            eprintln!(
+                "[nyxia-rt-validate] va_sites shader_tag={shader_tag:08x} count={sites}{listed}"
+            );
+        }
+    }
+
     /// Translate a 64-bit guest VA (`uvec2`) through the shared `DontInline` VA->BDA helper
     /// (when enabled for this module), returning `(translated_bda_uvec2, Option<is_valid_bool>)`.
     ///

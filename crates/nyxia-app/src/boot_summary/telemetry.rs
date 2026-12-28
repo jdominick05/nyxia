@@ -641,6 +641,15 @@ pub(crate) struct FvaMissSampleSummary {
     pub(crate) guest_va: String,
     /// Requested memory access width in bytes.
     pub(crate) access_bytes: u32,
+    /// Tag of the shader that made the access, as eight hex digits.
+    #[serde(default)]
+    pub(crate) shader_tag: String,
+    /// `pso_hash` prefix that tag resolves to, or `unknown` / `ambiguous`.
+    #[serde(default)]
+    pub(crate) pso_hash: String,
+    /// Site number on the module's `va_sites` line.
+    #[serde(default)]
+    pub(crate) site: u32,
 }
 
 /// Opt-in cumulative software BVH + `F_va` telemetry counters since device creation
@@ -751,6 +760,9 @@ impl BvhTelemetrySummary {
                     kind: s.kind_name().to_string(),
                     guest_va: format!("0x{:016x}", s.guest_va),
                     access_bytes: s.access_bytes,
+                    shader_tag: format!("{:08x}", s.shader_tag),
+                    pso_hash: nyxia_d3d12::resolve_shader_tag(s.shader_tag),
+                    site: s.site,
                 })
                 .collect(),
         }

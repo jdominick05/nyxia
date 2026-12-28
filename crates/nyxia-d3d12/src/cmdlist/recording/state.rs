@@ -2949,6 +2949,9 @@ impl Recording {
             0
         };
         if bda != 0 {
+            if let Some(digest) = self.compute_pso_shader_digest {
+                crate::rt_control::register_shader_tag(digest);
+            }
             crate::rt_control::add_telemetry_shader(
                 &mut self.telemetry_shaders,
                 crate::rt_control::TelemetryShader {

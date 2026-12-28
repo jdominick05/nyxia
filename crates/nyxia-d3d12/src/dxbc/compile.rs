@@ -166,7 +166,9 @@ pub fn compile_dxbc_to_spirv_with_root_options_meta(
             dxil_bytes,
             expected_stage,
             root_sig,
-            options.bvh_telemetry,
+            options
+                .bvh_telemetry
+                .then(|| crate::rt_control::shader_sample_tag(bytes)),
         );
     }
     if container.has_dxil && container.shader_bytes.is_none() {

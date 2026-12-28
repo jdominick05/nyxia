@@ -2011,29 +2011,38 @@ fn bvh_telemetry_buffer_lazy_alloc_bda_injection_and_readback() {
         guest_va: 0x0000_0001_2345_6780,
         kind: FVA_MISS_KIND_NONZERO_READ_MISS,
         access_bytes: 16,
+        site: 11,
+        shader_tag: 0xA000_0001,
     };
     let sample_r1 = FvaMissSample {
         guest_va: 0x0000_0001_2345_6790,
         kind: FVA_MISS_KIND_NONZERO_READ_MISS,
         access_bytes: 8,
+        site: 22,
+        shader_tag: 0xA000_0002,
     };
     let sample_w0 = FvaMissSample {
         guest_va: 0x0000_0002_ABCD_EF00,
         kind: FVA_MISS_KIND_WP_DROPPED_WRITE,
         access_bytes: 4,
+        site: 33,
+        shader_tag: 0xA000_0003,
     };
     let sample_w1 = FvaMissSample {
         guest_va: 0x0000_0002_ABCD_EF10,
         kind: FVA_MISS_KIND_UNMAPPED_WRITE_MISS,
         access_bytes: 16,
+        site: 44,
+        shader_tag: 0xA000_0004,
     };
     let write_sample_at = |buf: &mut [u8; 256], base_off: usize, idx: usize, s: FvaMissSample| {
         let base = base_off + idx * 16;
         buf[base..base + 4].copy_from_slice(&(s.guest_va as u32).to_le_bytes());
         buf[base + 4..base + 8].copy_from_slice(&((s.guest_va >> 32) as u32).to_le_bytes());
         buf[base + 8..base + 12].copy_from_slice(
-            &FvaMissSample::pack_kind_and_access(s.kind, s.access_bytes).to_le_bytes(),
+            &FvaMissSample::pack_kind_site_access(s.kind, s.site, s.access_bytes).to_le_bytes(),
         );
+        buf[base + 12..base + 16].copy_from_slice(&s.shader_tag.to_le_bytes());
     };
     write_sample_at(&mut injected, 96, 0, sample_r0);
     write_sample_at(&mut injected, 96, 1, sample_r1);
@@ -2157,6 +2166,8 @@ fn bvh_telemetry_buffer_lazy_alloc_bda_injection_and_readback() {
             guest_va: 0x0000_0003_DEAD_BEE0,
             kind: FVA_MISS_KIND_UNMAPPED_WRITE_MISS,
             access_bytes: 8,
+            site: 55,
+            shader_tag: 0xA000_0005,
         },
     );
     let from_bytes = BvhTelemetrySnapshot::from_le_bytes(&raw_le);
@@ -4219,4 +4230,117 @@ fn capture_sampling_waits_for_a_baseline_it_can_read() {
     let submits = count_submits(&host);
     assert_eq!(buf.take_sample_slot(true).expect("slot").phase, "session");
     assert_eq!(count_submits(&host), submits);
+}
+
+#[test]
+fn a_capture_empties_the_miss_sample_rings_so_it_gets_its_own() {
+    use crate::rt_control::{
+        FVA_MISS_KIND_NONZERO_READ_MISS, FVA_TELEMETRY_OFFSET_SAMPLES_BASE, FvaMissSample,
+    };
+
+    let host = MockBvhTelemetryHost::new_with_global_barriers(true);
+    let buf = BvhTelemetryBuffer::new_isolated(Arc::clone(&host) as Arc<dyn HostGpu>);
+    assert!(buf.ensure_bda(true).is_some());
+    let counter_buf = host.last_counter_buf.lock().unwrap().expect("counter");
+
+    let digest = [0x5Cu8; 32];
+    crate::rt_control::register_shader_tag(digest);
+    let tag = 0x5C5C_5C5C;
+    // What a shader's first read miss leaves behind: a cursor, one slot and a total.
+    let mut block = [0u8; BVH_TELEMETRY_BUFFER_BYTES as usize];
+    let mut put = |offset: usize, value: u32| {
+        block[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    put(64, 9);
+    put(80, 1);
+    let slot = FVA_TELEMETRY_OFFSET_SAMPLES_BASE as usize;
+    put(slot, 0x40);
+    put(
+        slot + 8,
+        FvaMissSample::pack_kind_site_access(FVA_MISS_KIND_NONZERO_READ_MISS, 300, 4),
+    );
+    put(slot + 12, tag);
+    let gpu_writes = || {
+        let dyn_host: &dyn HostGpu = host.as_ref();
+        let upload = dyn_host
+            .create_buffer(
+                &BufferDesc::new(
+                    BVH_TELEMETRY_BUFFER_BYTES,
+                    gantry_host_api::resource::BufferUsage {
+                        copy_source: true,
+                        ..Default::default()
+                    },
+                )
+                .in_memory(MemoryClass::Upload),
+            )
+            .expect("upload");
+        let mut mapped = dyn_host
+            .map_buffer(upload, 0, BVH_TELEMETRY_BUFFER_BYTES)
+            .expect("map");
+        mapped.write(0, &block).expect("write");
+        dyn_host.unmap_buffer(mapped);
+        let cmd = dyn_host
+            .create_command_list(CommandListKind::Compute)
+            .expect("cmd");
+        dyn_host.begin_command_list(cmd).expect("begin");
+        dyn_host
+            .copy_buffer(
+                cmd,
+                &BufferCopy {
+                    src: gantry_host_api::command::BufferRange::new(
+                        upload,
+                        0,
+                        BVH_TELEMETRY_BUFFER_BYTES,
+                    ),
+                    dst_buffer: counter_buf,
+                    dst_offset: 0,
+                },
+            )
+            .expect("copy");
+        dyn_host.end_command_list(cmd).expect("end");
+        dyn_host.submit(&SubmitDesc::new(&[cmd])).expect("submit");
+    };
+
+    gpu_writes();
+    let line = buf.begin_capture_sampling().expect("baseline");
+    let named = format!(
+        "nonzero_read_miss:4:null+0x40:tag=5c5c5c5c:pso_hash={}:site=300",
+        "5c".repeat(8)
+    );
+    assert!(line.contains(&named), "{line}");
+
+    let after = buf.readback().expect("readback");
+    assert!(after.fva_miss_samples_slice().is_empty(), "rings emptied");
+    assert_eq!(after.fva_all_read_misses, 9, "counters are kept");
+
+    // The same miss again is a new sample of the capture.
+    gpu_writes();
+    let slot = buf.take_sample_slot(true).expect("capture slot");
+    assert!(slot.sample(&[]).contains(&named));
+    let sample = buf.readback().expect("readback").fva_miss_samples[0];
+    assert_eq!(
+        (sample.shader_tag, sample.site, sample.access_bytes),
+        (tag, 300, 4)
+    );
+}
+
+#[test]
+fn shader_tags_resolve_to_the_pso_hash_and_report_collisions() {
+    let mut digest = [0xE1u8; 32];
+    assert_eq!(
+        crate::rt_control::resolve_shader_tag(0xE1E1_E1E1),
+        "unknown"
+    );
+    crate::rt_control::register_shader_tag(digest);
+    crate::rt_control::register_shader_tag(digest);
+    assert_eq!(
+        crate::rt_control::resolve_shader_tag(0xE1E1_E1E1),
+        "e1".repeat(8)
+    );
+    digest[31] = 0;
+    crate::rt_control::register_shader_tag(digest);
+    assert_eq!(
+        crate::rt_control::resolve_shader_tag(0xE1E1_E1E1),
+        "ambiguous"
+    );
 }

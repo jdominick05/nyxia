@@ -1142,7 +1142,14 @@ pub(crate) fn serialize_report_json(report: &FrameInspectReport) -> String {
                 let va_hex = format!("0x{:016x}", sample.guest_va);
                 out.push_str(",\"guest_va\":");
                 push_json_escaped(&mut out, &va_hex);
-                let _ = write!(out, ",\"access_bytes\":{}}}", sample.access_bytes);
+                let _ = write!(
+                    out,
+                    ",\"access_bytes\":{},\"shader_tag\":\"{:08x}\",\"pso_hash\":\"{}\",\"site\":{}}}",
+                    sample.access_bytes,
+                    sample.shader_tag,
+                    crate::rt_control::resolve_shader_tag(sample.shader_tag),
+                    sample.site
+                );
             }
             out.push(']');
         }

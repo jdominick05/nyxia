@@ -1047,3 +1047,122 @@ fn dxil_fva_telemetry_skipped_for_non_va_and_unrooted_compute() {
     let meta_unrooted = parse_compute_spirv_meta_with_roots(&spv_unrooted_on, None);
     assert_eq!(meta_unrooted.bvh_telemetry_root_param, None);
 }
+
+/// Digests of the telemetry-off SPIR-V taken from the translator as it was before samples carried
+/// a shader tag and a site index. A deliberate change to untelemetered emission updates them.
+#[test]
+fn dxil_telemetry_off_spirv_is_unchanged_by_sample_tags() {
+    let rs = uav_root_sig();
+    let rs_sampler = uav_root_sig_with_static_sampler();
+    for (name, dxbc, rs, expected) in [
+        (
+            "va_uav",
+            build_minimal_va_dxbc(),
+            Some(&rs),
+            "e1866dea78d04da4f0e717e3b0fa4ef611abf68b9accdbee43ab385deb0f5cc6",
+        ),
+        (
+            "va_uav_sampler",
+            build_minimal_va_dxbc(),
+            Some(&rs_sampler),
+            "a3b28d7ab04d9b6c37c87a63d39ed84c3ce1428f41a66802bd08b96dbd6cc01d",
+        ),
+        (
+            "va_no_root",
+            build_const_va_no_root_dxbc(),
+            None,
+            "d7d426956bf93bfacbcd1ece990efb7a43ea3938a6e66f985f001cce25367993",
+        ),
+        (
+            "no_va",
+            build_non_va_compute_dxbc(),
+            Some(&rs),
+            "12990c21147265e52001d6254ea3c6f30a4d419a05eeb82629cfdd9cd8f48db8",
+        ),
+    ] {
+        let words = compile_shader_blob_with_root_options_meta(
+            &dxbc,
+            ShaderStage::Compute,
+            rs,
+            ShaderCompileOptions::default(),
+        )
+        .expect("compile")
+        .words;
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(blake3::hash(&bytes).to_hex().as_str(), expected, "{name}");
+    }
+}
+
+#[test]
+fn dxil_fva_samples_carry_the_shader_tag_and_numbered_call_sites() {
+    const OP_CONSTANT: u16 = 43;
+    const OP_FUNCTION_CALL: u16 = 57;
+    const OP_STORE: u16 = 62;
+
+    let dxbc = build_minimal_va_dxbc();
+    let rs = uav_root_sig();
+    let compile = |telemetry: bool| {
+        compile_shader_blob_with_root_options_meta(
+            &dxbc,
+            ShaderStage::Compute,
+            Some(&rs),
+            ShaderCompileOptions {
+                bvh_telemetry: telemetry,
+                ..ShaderCompileOptions::default()
+            },
+        )
+        .expect("compile")
+        .words
+    };
+    let spv = compile(true);
+    validate_spirv_vulkan13(&spv);
+    let insts = iter_spv(&spv);
+    let constants: HashMap<u32, u32> = insts
+        .iter()
+        .filter(|i| i.op == OP_CONSTANT && i.ops.len() == 3)
+        .map(|i| (i.ops[1], i.ops[2]))
+        .collect();
+
+    let tag = crate::rt_control::shader_sample_tag(&dxbc);
+    assert_eq!(
+        format!("{tag:08x}"),
+        blake3::hash(&dxbc).to_hex()[..8],
+        "the tag starts the printed pso_hash"
+    );
+    assert_eq!(
+        insts
+            .iter()
+            .filter(|i| i.op == OP_STORE && constants.get(&i.ops[1]) == Some(&tag))
+            .count(),
+        1,
+        "the sample helper stores the tag"
+    );
+
+    // Calls of the four-argument helper number its sites from 1 in module order.
+    let sites: Vec<u32> = insts
+        .iter()
+        .filter(|i| i.op == OP_FUNCTION_CALL && i.ops.len() == 7)
+        .map(|i| constants[&i.ops[6]])
+        .collect();
+    assert!(!sites.is_empty());
+    assert_eq!(sites, (1..=sites.len() as u32).collect::<Vec<_>>());
+
+    // The verifiers still recognise both helpers: the analysis result matches the untelemetered
+    // module in everything but the telemetry parameter.
+    let on = parse_compute_spirv_meta_with_roots(&spv, Some(&rs.parameters));
+    let off = parse_compute_spirv_meta_with_roots(&compile(false), Some(&rs.parameters));
+    assert_eq!(on.bvh_telemetry_root_param, Some(2));
+    assert_eq!(on.uses_va_translated_bda, off.uses_va_translated_bda);
+    assert_eq!(on.mutating_va_translated, off.mutating_va_translated);
+    assert_eq!(on.uses_unrooted_bda, off.uses_unrooted_bda);
+    assert_eq!(
+        on.uses_unguarded_psb_bitcast,
+        off.uses_unguarded_psb_bitcast
+    );
+    assert_eq!(
+        on.uses_guarded_mutating_psb_bitcast,
+        off.uses_guarded_mutating_psb_bitcast
+    );
+    assert_eq!(on.mutating_root_param_mask, off.mutating_root_param_mask);
+    assert_eq!(on.mutating_unknown_root, off.mutating_unknown_root);
+}

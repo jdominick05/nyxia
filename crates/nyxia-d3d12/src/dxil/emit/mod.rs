@@ -266,10 +266,10 @@ pub(super) fn emit_dxil_spirv(
     func: &LlvmFunction,
     cfg_meta: &NormalizedCfgMeta,
     root_sig: Option<&NyrsRootSignature>,
-    bvh_telemetry: bool,
+    telemetry_tag: Option<u32>,
 ) -> Result<Vec<u32>, ShaderBridgeError> {
     let mut emitter =
-        DxilEmitter::init(container, module, func, cfg_meta, root_sig, bvh_telemetry)?;
+        DxilEmitter::init(container, module, func, cfg_meta, root_sig, telemetry_tag)?;
     emitter.verify_ssa_dominance()?;
     emitter.preallocate_phis();
     emitter.emit_blocks()?;

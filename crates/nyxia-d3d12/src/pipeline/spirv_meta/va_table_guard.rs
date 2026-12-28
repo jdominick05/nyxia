@@ -607,6 +607,8 @@ pub(super) fn find_verified_fva_miss_sample_fns(
                         field_addrs.insert(ops[1], 4);
                     } else if is_add_u64_const(ops, ba, 8) {
                         field_addrs.insert(ops[1], 8);
+                    } else if is_add_u64_const(ops, ba, 12) {
+                        field_addrs.insert(ops[1], 12);
                     } else {
                         write_ok = false;
                         break;
@@ -627,6 +629,8 @@ pub(super) fn find_verified_fva_miss_sample_fns(
                         0 => (p_va_lo, 1u8),
                         4 => (p_va_hi, 2u8),
                         8 => (p_kind_access, 4u8),
+                        // The shader tag: a constant in the slot's last word.
+                        12 if const_u32_val(ops[1]).is_some() => (ops[1], 8u8),
                         _ => {
                             write_ok = false;
                             break;
@@ -647,7 +651,7 @@ pub(super) fn find_verified_fva_miss_sample_fns(
                 }
             }
         }
-        if !write_ok || !saw_branch || stored_fields != 0b111 {
+        if !write_ok || !saw_branch || stored_fields & 0b111 != 0b111 {
             continue;
         }
 
@@ -1171,11 +1175,13 @@ pub(super) fn is_verified_va_translate_helper(
         is_u64(ty).then_some(raw)
     };
 
-    // 1. Function control & exact signature: `DontInline` `(uvec2, u32, bool) -> { uvec2, bool }`.
+    // 1. Function control & exact signature: `DontInline` `(uvec2, u32, bool) -> { uvec2, bool }`,
+    //    plus a trailing `u32` call-site index only alongside verified telemetry.
     if (func.func_control & FUNC_CONTROL_DONT_INLINE) == 0 {
         return false;
     }
-    if func.params.len() != 3 {
+    let takes_site = func.params.len() == 4 && bvh_telem.is_some() && is_u32(func.params[3].0);
+    if func.params.len() != 3 && !takes_site {
         return false;
     }
     let (p0_ty, p_guest_va) = func.params[0];
@@ -2493,7 +2499,8 @@ pub(super) fn collect_va_guarded_bitcasts_in_caller(
         }
 
         match inst.opcode {
-            OP_FUNCTION_CALL if ops.len() == 6 && va_helper_ids.contains(&ops[2]) => {
+            // Six operands, or seven with the call-site index of a sampling helper.
+            OP_FUNCTION_CALL if matches!(ops.len(), 6 | 7) && va_helper_ids.contains(&ops[2]) => {
                 let res_id = ops[1];
                 let access_id = ops[4];
                 let write_id = ops[5];

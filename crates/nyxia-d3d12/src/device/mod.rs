@@ -946,10 +946,13 @@ fn log_classified_fva_miss_samples(
                 (kind, info.region_size)
             });
         eprintln!(
-            "[nyxia-rt-validate] fva_miss_sample idx={idx} kind={} va=0x{:016x} access={} in_reg={in_reg} reg_wp={reg_wp} va_query={va_query} region_bytes={region_size}",
+            "[nyxia-rt-validate] fva_miss_sample idx={idx} kind={} va=0x{:016x} access={} shader_tag={:08x} pso_hash={} site={} in_reg={in_reg} reg_wp={reg_wp} va_query={va_query} region_bytes={region_size}",
             sample.kind_name(),
             sample.guest_va,
             sample.access_bytes,
+            sample.shader_tag,
+            crate::rt_control::resolve_shader_tag(sample.shader_tag),
+            sample.site,
         );
     }
 }

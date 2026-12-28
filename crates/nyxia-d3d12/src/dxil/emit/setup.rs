@@ -27,7 +27,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
         func: &'a LlvmFunction,
         cfg_meta: &NormalizedCfgMeta,
         root_sig: Option<&NyrsRootSignature>,
-        bvh_telemetry: bool,
+        telemetry_tag: Option<u32>,
     ) -> Result<Self, ShaderBridgeError> {
         let mut b = SpvBuilder::new();
         let mut emitted_caps: std::collections::HashSet<u32> = std::collections::HashSet::new();
@@ -230,7 +230,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
         }
         let uses_va_table =
             module.header.stage == ShaderStage::Compute && uses_unrooted_console_mem;
-        let emit_fva_telemetry = bvh_telemetry
+        let emit_fva_telemetry = telemetry_tag.is_some()
             && uses_va_table
             && module.header.stage == ShaderStage::Compute
             && root_sig.is_some();
@@ -503,7 +503,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                 c_bool_false,
                 t_id,
                 va_base,
-                root.bvh_telemetry_member_base,
+                root.bvh_telemetry_member_base.zip(telemetry_tag),
             )?;
             (Some(info), words)
         } else {
