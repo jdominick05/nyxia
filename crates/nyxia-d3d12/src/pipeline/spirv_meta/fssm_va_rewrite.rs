@@ -3616,6 +3616,10 @@ fn rewrite_compute_module(
     let bvh_hook_fn_id =
         find_default_bvh_va_hook(words, &parsed, main_entry_id, &site_plan.reachable_fns);
 
+    if site_plan.foreign_recorder_address {
+        return FssmVaRewriteOutcome::LeftUnrewritten;
+    }
+
     // 100% no-op fast path for all already-rooted FSSM shaders without `gantry_bvh_translate_va`.
     if !flags.uses_unrooted_bda && bvh_hook_fn_id.is_none() {
         return FssmVaRewriteOutcome::NoOp;

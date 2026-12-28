@@ -3,9 +3,11 @@ use std::collections::{HashMap, HashSet};
 use super::bounds_guard::has_unguarded_psb_bitcast;
 use super::parse::SpirvFunc;
 use super::provenance::{AddrOrigin, ClauseSet, RootTier};
-use super::ray_recorder::{matching_ray_recorders, with_hook_addresses};
+use super::ray_recorder::{
+    matching_ray_recorders, recorders_write_through_telemetry, with_hook_addresses,
+};
 use super::va_table_guard::{
-    collect_va_guarded_bitcasts_in_caller, find_bvh_telemetry_pc_members,
+    collect_va_guarded_bitcasts_in_caller, find_bvh_telemetry_pc_members, find_bvh_telemetry_slot,
     find_va_table_pc_member_base, is_verified_bvh_va_hook, is_verified_va_translate_helper,
 };
 use crate::root_sig::RootParamMeta;
@@ -154,6 +156,8 @@ pub(super) struct PsbSitePlan {
     pub(super) param_sink_sites: HashMap<u32, Vec<(u32, ClauseSet)>>,
     /// Outgoing `OpFunctionCall` instructions `(inst_start_word, callee_id, arg_origins)` per function.
     pub(super) call_sites: HashMap<u32, Vec<(usize, u32, Vec<AddrOrigin>)>>,
+    /// A ray recorder is handed something other than the telemetry address; no rewrite helps.
+    pub(super) foreign_recorder_address: bool,
 }
 
 /// Interprocedural 2-tier SSA provenance and reachability check over SPIR-V functions determining:
@@ -530,7 +534,18 @@ fn analyze_psb_core(
     if build_site_plan {
         recorder_hooks.extend(memory_free_hooks(funcs, int32_types, int64_types));
     }
-    let recorder_ids = with_hook_addresses(words, &matched_recorders, &recorder_hooks);
+    // A recorder also writes through its first argument: a module that hands one anything but the
+    // telemetry address is refused outright.
+    let foreign_recorder_address = !recorders_write_through_telemetry(
+        words,
+        &matched_recorders,
+        find_bvh_telemetry_slot(root_params, pc_vars, struct_members, int32_types, vec_types),
+    );
+    let recorder_ids = if foreign_recorder_address {
+        HashSet::new()
+    } else {
+        with_hook_addresses(words, &matched_recorders, &recorder_hooks)
+    };
     // Verified functions, whose bodies the guest-address passes leave alone.
     let is_opaque = |id: u32| {
         va_helper_ids.contains(&id) || bvh_va_hook_ids.contains(&id) || recorder_ids.contains(&id)
@@ -2732,11 +2747,12 @@ fn analyze_psb_core(
         }
     }
 
-    let uses_unrooted_bda = entry_ids.iter().any(|entry_id| {
-        fn_index
-            .get(entry_id)
-            .is_some_and(|&idx| summaries[idx].unrooted)
-    });
+    let uses_unrooted_bda = foreign_recorder_address
+        || entry_ids.iter().any(|entry_id| {
+            fn_index
+                .get(entry_id)
+                .is_some_and(|&idx| summaries[idx].unrooted)
+        });
 
     // Exact DFS reachability over the call graph from `entry_ids`:
     // - `uses_unguarded_psb_bitcast`: any reachable unguarded bitcast OR untracked/escaping
@@ -2849,7 +2865,10 @@ fn analyze_psb_core(
                 }
             }
         }
-        let mut plan = PsbSitePlan::default();
+        let mut plan = PsbSitePlan {
+            foreign_recorder_address,
+            ..PsbSitePlan::default()
+        };
         for (idx, func) in funcs.iter().enumerate() {
             if !reachable[idx] {
                 continue;

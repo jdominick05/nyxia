@@ -36,6 +36,11 @@ const OP_FUNCTION_CALL: u16 = 57;
 const OP_VARIABLE: u16 = 59;
 const OP_LOAD: u16 = 61;
 const OP_STORE: u16 = 62;
+const OP_ACCESS_CHAIN: u16 = 65;
+const OP_IN_BOUNDS_ACCESS_CHAIN: u16 = 66;
+const OP_U_CONVERT: u16 = 113;
+const OP_SHIFT_LEFT_LOGICAL: u16 = 196;
+const OP_BITWISE_OR: u16 = 197;
 const OP_COMPOSITE_EXTRACT: u16 = 81;
 const OP_PHI: u16 = 245;
 const OP_SELECTION_MERGE: u16 = 247;
@@ -46,6 +51,8 @@ const OP_RETURN: u16 = 253;
 const OP_ATOMIC_LOAD: u16 = 227;
 const OP_ATOMIC_I_ADD: u16 = 234;
 
+/// Position of the telemetry address among the recorder's arguments.
+const RECORDER_ARG_TELEMETRY: usize = 0;
 /// Position of the translated node address among the recorder's arguments.
 const RECORDER_ARG_RESOLVED: usize = 6;
 /// The recorder's parameter count.
@@ -378,8 +385,8 @@ fn is_hook_result(
 }
 
 /// The functions of a module whose bodies are the reference recorder. What their callers pass is
-/// checked separately: the telemetry address by `va_table_guard`, the node address by
-/// [`with_hook_addresses`].
+/// checked separately: the telemetry address by [`recorders_write_through_telemetry`], the node
+/// address by [`with_hook_addresses`].
 pub(crate) fn matching_ray_recorders(words: &[u32]) -> HashSet<u32> {
     let none = HashSet::new();
     let Some(insts) = instructions(words) else {
@@ -398,6 +405,154 @@ pub(crate) fn matching_ray_recorders(words: &[u32]) -> HashSet<u32> {
         .filter(|(_, body)| canonical(body, &g).is_some_and(|c| matches_reference(&c, reference)))
         .map(|(id, _)| id)
         .collect()
+}
+
+/// A function as far as following the telemetry address needs it.
+struct Body<'a, 'b> {
+    id: u32,
+    params: Vec<u32>,
+    insts: &'b [Inst<'a>],
+}
+
+fn bodies<'a, 'b>(insts: &'b [Inst<'a>]) -> Vec<Body<'a, 'b>> {
+    let mut out = Vec::new();
+    let mut start = None;
+    for (i, inst) in insts.iter().enumerate() {
+        match inst.op {
+            OP_FUNCTION => start = Some(i),
+            OP_FUNCTION_END => {
+                let Some(from) = start.take() else { continue };
+                let body = &insts[from..i];
+                let Some(&id) = body[0].ops.get(1) else {
+                    continue;
+                };
+                out.push(Body {
+                    id,
+                    params: body[1..]
+                        .iter()
+                        .take_while(|p| p.op == OP_FUNCTION_PARAMETER)
+                        .filter_map(|p| p.ops.get(1).copied())
+                        .collect(),
+                    insts: body,
+                });
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The values of `body` that are the telemetry address: the two push-constant words of `slot`
+/// joined into 64 bits, or a parameter in `from_callers`.
+fn telemetry_addresses(
+    body: &Body<'_, '_>,
+    g: &Globals,
+    slot: (u32, usize),
+    from_callers: &HashSet<(u32, usize)>,
+) -> HashSet<u32> {
+    let (push_constants, member) = slot;
+    let constant = |id: u32| g.constants.get(&id).map(|(_, value)| *value);
+    let is_u64 = |ty: u32| g.types.get(&ty).is_some_and(|t| t == "i64:0");
+    // Which half of the address an id holds or points at: 0 low, 1 high.
+    let mut pointers = HashMap::<u32, u64>::new();
+    let mut words = HashMap::<u32, u64>::new();
+    let mut wide = HashMap::<u32, u64>::new();
+    let mut shifted = HashSet::<u32>::new();
+    let mut addresses: HashSet<u32> = body
+        .params
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| from_callers.contains(&(body.id, *i)))
+        .map(|(_, &id)| id)
+        .collect();
+    for inst in body.insts {
+        let ops = inst.ops;
+        match inst.op {
+            OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN
+                if ops.len() == 4 && ops[2] == push_constants =>
+            {
+                if let Some(half) = constant(ops[3]).and_then(|m| m.checked_sub(member as u64))
+                    && half < 2
+                {
+                    pointers.insert(ops[1], half);
+                }
+            }
+            OP_LOAD if ops.len() >= 3 => {
+                if let Some(&half) = pointers.get(&ops[2]) {
+                    words.insert(ops[1], half);
+                }
+            }
+            OP_U_CONVERT if ops.len() == 3 && is_u64(ops[0]) => {
+                if let Some(&half) = words.get(&ops[2]) {
+                    wide.insert(ops[1], half);
+                }
+            }
+            OP_SHIFT_LEFT_LOGICAL
+                if ops.len() == 4
+                    && wide.get(&ops[2]) == Some(&1)
+                    && constant(ops[3]) == Some(32) =>
+            {
+                shifted.insert(ops[1]);
+            }
+            OP_BITWISE_OR if ops.len() == 4 => {
+                let joins =
+                    |low: u32, high: u32| wide.get(&low) == Some(&0) && shifted.contains(&high);
+                if joins(ops[2], ops[3]) || joins(ops[3], ops[2]) {
+                    addresses.insert(ops[1]);
+                }
+            }
+            _ => {}
+        }
+    }
+    addresses
+}
+
+/// Whether every call of a recorder in `matched` passes, as the address it writes through, the
+/// telemetry address: built from the push-constant words at `slot` (variable, first member), here
+/// or by every caller of the helpers it was passed down through.
+pub(super) fn recorders_write_through_telemetry(
+    words: &[u32],
+    matched: &HashSet<u32>,
+    slot: Option<(u32, usize)>,
+) -> bool {
+    if matched.is_empty() {
+        return true;
+    }
+    let (Some(insts), Some(slot)) = (instructions(words), slot) else {
+        return false;
+    };
+    let g = globals(&insts);
+    let bodies = bodies(&insts);
+    // Parameters every call fills with the address. Grown from none, so that nothing vouches for
+    // itself.
+    let mut from_callers = HashSet::<(u32, usize)>::new();
+    loop {
+        // (callee, argument position) to whether every call so far passes the address.
+        let mut passed = HashMap::<(u32, usize), bool>::new();
+        let mut recorders_ok = true;
+        for body in &bodies {
+            let addresses = telemetry_addresses(body, &g, slot, &from_callers);
+            for call in body.insts.iter().filter(|i| i.op == OP_FUNCTION_CALL) {
+                let Some(&callee) = call.ops.get(2) else {
+                    return false;
+                };
+                let arguments = &call.ops[3..];
+                for (i, argument) in arguments.iter().enumerate() {
+                    *passed.entry((callee, i)).or_insert(true) &= addresses.contains(argument);
+                }
+                if matched.contains(&callee) {
+                    recorders_ok &= arguments
+                        .get(RECORDER_ARG_TELEMETRY)
+                        .is_some_and(|a| addresses.contains(a));
+                }
+            }
+        }
+        let before = from_callers.len();
+        from_callers.extend(passed.into_iter().filter(|&(_, all)| all).map(|(at, _)| at));
+        if from_callers.len() == before {
+            return recorders_ok;
+        }
+    }
 }
 
 /// The recorders of `matched` whose every call passes a result of one of `hooks`, or zero, as the
@@ -497,6 +652,102 @@ mod tests {
             at += count;
         }
         assert!(tampered > 60, "{tampered}");
+    }
+
+    /// Word offsets of the calls in `words`, with the function each is in.
+    fn calls(words: &[u32]) -> Vec<(usize, u32)> {
+        let (mut at, mut function) = (5usize, 0u32);
+        let mut out = Vec::new();
+        while at < words.len() {
+            match (words[at] & 0xFFFF) as u16 {
+                OP_FUNCTION => function = words[at + 2],
+                OP_FUNCTION_CALL => out.push((at, function)),
+                _ => {}
+            }
+            at += (words[at] >> 16) as usize;
+        }
+        out
+    }
+
+    /// The recorder writes through its first argument, so a module that hands it a guest address
+    /// must not be accepted, whether the recorder's caller does it or a caller further up.
+    #[test]
+    fn a_guest_address_given_to_the_recorder_refuses_the_module() {
+        use crate::pipeline::{FssmVaRewriteOutcome, parse_compute_spirv_meta_with_roots};
+        use crate::root_sig::RootParamMeta;
+
+        let params = [RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 4,
+        }];
+        let rewrite = |words: &[u32]| {
+            super::super::rewrite_fssm_compute_va_table_tagged(words, &params, Some(7))
+        };
+        let raw = canned_module(sampling()).expect("compile");
+        let FssmVaRewriteOutcome::Rewritten { words: good, .. } = rewrite(&raw) else {
+            panic!("the untouched module is rewritten");
+        };
+        assert!(!parse_compute_spirv_meta_with_roots(&good, Some(&params)).uses_unrooted_bda);
+
+        for module in [&raw, &good] {
+            let recorder = *matching_ray_recorders(module)
+                .iter()
+                .next()
+                .expect("recorder");
+            // An OpFunctionCall is [opcode, type, result, callee, arguments...].
+            let (at, helper) = calls(module)
+                .into_iter()
+                .find(|&(at, _)| module[at + 3] == recorder)
+                .expect("recorder call");
+            let arguments = |at: usize, words: &[u32]| (words[at] >> 16) as usize - 4;
+
+            // The recorder's caller passes the node's guest address (its sixth argument).
+            let mut direct = module.clone();
+            direct[at + 4] = module[at + 4 + 5];
+            assert_ne!(direct[at + 4], module[at + 4]);
+
+            // Or the helper's own caller does: every 64-bit argument it passes besides the
+            // telemetry address is the guest's.
+            let insts = instructions(module).expect("well formed");
+            let params_of_helper = bodies(&insts)
+                .into_iter()
+                .find(|b| b.id == helper)
+                .expect("helper")
+                .params;
+            let position = params_of_helper
+                .iter()
+                .position(|&p| p == module[at + 4])
+                .expect("the telemetry address is a parameter of the helper");
+            let (outer, _) = calls(module)
+                .into_iter()
+                .find(|&(at, _)| module[at + 3] == helper)
+                .expect("helper call");
+            let g = globals(&insts);
+            let ty = |id: u32| {
+                insts
+                    .iter()
+                    .find(|i| i.op == OP_FUNCTION_PARAMETER && i.ops[1] == id)
+                    .and_then(|i| g.types.get(&i.ops[0]))
+                    .cloned()
+            };
+            let guest = (0..arguments(outer, module))
+                .find(|&i| i != position && ty(params_of_helper[i]).as_deref() == Some("i64:0"))
+                .expect("another 64-bit argument");
+            let mut through_helper = module.clone();
+            through_helper[outer + 4 + position] = module[outer + 4 + guest];
+
+            for (name, tampered) in [("direct", direct), ("through a helper", through_helper)] {
+                assert!(
+                    matches!(rewrite(&tampered), FssmVaRewriteOutcome::LeftUnrewritten),
+                    "{name}"
+                );
+                assert!(
+                    parse_compute_spirv_meta_with_roots(&tampered, Some(&params)).uses_unrooted_bda,
+                    "{name}"
+                );
+            }
+        }
     }
 
     /// `sites` intersect instructions of one encoding: a 32 or 64-bit node pointer, 16 or 32-bit

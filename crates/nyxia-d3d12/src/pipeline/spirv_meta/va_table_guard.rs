@@ -716,6 +716,58 @@ fn collect_select_telem_offsets(
     allowed
 }
 
+/// The push-constant variable and first member of the two telemetry address words, which follow the
+/// guest root parameters and, after the address rewrite, the VA table binding.
+pub(super) fn find_bvh_telemetry_slot(
+    root_params: Option<&[RootParamMeta]>,
+    pc_vars: &HashMap<u32, u32>,
+    struct_members: &HashMap<u32, Vec<u32>>,
+    int32_types: &HashMap<u32, u32>,
+    vec_types: &HashMap<u32, (u32, u32)>,
+) -> Option<(u32, usize)> {
+    let params = root_params?;
+    let guest_end = count_guest_root_block_members(params);
+    let va_need = VA_TABLE_SHADER_BINDING_DWORDS as usize;
+    let telem_need = crate::rt_control::BVH_TELEMETRY_BINDING_DWORDS as usize;
+    let is_u32 = |ty: u32| int32_types.get(&ty) == Some(&0);
+    let is_uvec2 = |ty: u32| {
+        vec_types
+            .get(&ty)
+            .is_some_and(|&(elem, count)| count == 2 && is_u32(elem))
+    };
+    let mut candidate: Option<(u32, usize)> = None;
+    for (&pc_var, &st_ty) in pc_vars {
+        let Some(members) = struct_members.get(&st_ty) else {
+            continue;
+        };
+        let trailing_ok = |idx: usize| -> bool {
+            members.len() == idx || (members.len() == idx + 1 && is_uvec2(members[idx]))
+        };
+        let telem_lo = if members.len() >= guest_end + telem_need
+            && members[guest_end..guest_end + telem_need]
+                .iter()
+                .all(|&m| is_u32(m))
+            && trailing_ok(guest_end + telem_need)
+        {
+            guest_end
+        } else if members.len() >= guest_end + va_need + telem_need
+            && members[guest_end..guest_end + va_need + telem_need]
+                .iter()
+                .all(|&m| is_u32(m))
+            && trailing_ok(guest_end + va_need + telem_need)
+        {
+            guest_end + va_need
+        } else {
+            continue;
+        };
+        if candidate.is_some() {
+            return None;
+        }
+        candidate = Some((pc_var, telem_lo));
+    }
+    candidate
+}
+
 /// Locate AND structurally verify the dedicated trailing 2-dword `#1019`/`#1067` software BVH +
 /// `F_va` telemetry counter-BDA pair `(pc_var, telem_lo_member_idx)` strictly past all guest
 /// `root_params` (and past the 8-dword private VA-table header when present, before any optional
@@ -750,17 +802,8 @@ pub(super) fn find_bvh_telemetry_pc_members(
     const_u64_words: &HashMap<u32, (u32, u64)>,
     ray_recorders: &HashSet<u32>,
 ) -> Option<VerifiedBvhTelemetryPc> {
-    let params = root_params?;
-    let guest_end = count_guest_root_block_members(params);
-    let va_need = VA_TABLE_SHADER_BINDING_DWORDS as usize;
-    let telem_need = crate::rt_control::BVH_TELEMETRY_BINDING_DWORDS as usize;
     let is_u32 = |ty: u32| int32_types.get(&ty) == Some(&0);
     let is_u64 = |ty: u32| int64_types.get(&ty) == Some(&0);
-    let is_uvec2 = |ty: u32| {
-        vec_types
-            .get(&ty)
-            .is_some_and(|&(elem, count)| count == 2 && is_u32(elem))
-    };
     let const_u32_val = |id: u32| -> Option<u32> {
         let &(ty, raw) = const_u32_words.get(&id)?;
         is_u32(ty).then_some(raw)
@@ -771,37 +814,8 @@ pub(super) fn find_bvh_telemetry_pc_members(
     };
 
     // 1. Candidate structural slot strictly past guest params.
-    let mut candidate: Option<(u32, usize)> = None;
-    for (&pc_var, &st_ty) in pc_vars {
-        let Some(members) = struct_members.get(&st_ty) else {
-            continue;
-        };
-        let trailing_ok = |idx: usize| -> bool {
-            members.len() == idx || (members.len() == idx + 1 && is_uvec2(members[idx]))
-        };
-        let telem_lo = if members.len() >= guest_end + telem_need
-            && members[guest_end..guest_end + telem_need]
-                .iter()
-                .all(|&m| is_u32(m))
-            && trailing_ok(guest_end + telem_need)
-        {
-            guest_end
-        } else if members.len() >= guest_end + va_need + telem_need
-            && members[guest_end..guest_end + va_need + telem_need]
-                .iter()
-                .all(|&m| is_u32(m))
-            && trailing_ok(guest_end + va_need + telem_need)
-        {
-            guest_end + va_need
-        } else {
-            continue;
-        };
-        if candidate.is_some() {
-            return None;
-        }
-        candidate = Some((pc_var, telem_lo));
-    }
-    let (pc_var, telem_lo) = candidate?;
+    let (pc_var, telem_lo) =
+        find_bvh_telemetry_slot(root_params, pc_vars, struct_members, int32_types, vec_types)?;
     let telem_hi = telem_lo + 1;
 
     // 2. Locate verified `DontInline` `guarded_phys_atomic_helper(u64, u32, bool) -> u32`
