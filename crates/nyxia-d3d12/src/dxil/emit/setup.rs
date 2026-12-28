@@ -18,6 +18,8 @@ use super::DxilEmitter;
 use super::descriptors::{build_root_block_with_va_table, emit_descriptor_arrays};
 use super::va_translate::emit_va_translate_helper;
 
+const CAP_INT64: u32 = 11;
+
 impl<'a, 'b> DxilEmitter<'a, 'b> {
     pub(super) fn init(
         container: &'a DxbcContainer<'b>,
@@ -25,6 +27,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
         func: &'a LlvmFunction,
         cfg_meta: &NormalizedCfgMeta,
         root_sig: Option<&NyrsRootSignature>,
+        bvh_telemetry: bool,
     ) -> Result<Self, ShaderBridgeError> {
         let mut b = SpvBuilder::new();
         let mut emitted_caps: std::collections::HashSet<u32> = std::collections::HashSet::new();
@@ -227,6 +230,10 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
         }
         let uses_va_table =
             module.header.stage == ShaderStage::Compute && uses_unrooted_console_mem;
+        let emit_fva_telemetry = bvh_telemetry
+            && uses_va_table
+            && module.header.stage == ShaderStage::Compute
+            && root_sig.is_some();
         let va_pass_started = uses_va_table.then(std::time::Instant::now);
 
         let mut iface_vars = Vec::new();
@@ -387,6 +394,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
             use_psb64,
             root_sig,
             uses_va_table,
+            emit_fva_telemetry,
             &mut iface_vars,
         );
         let main_fn = b.alloc();
@@ -476,6 +484,9 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
             let t_id = b.alloc();
             SpvBuilder::emit(&mut b.types_consts, OP_CONSTANT_TRUE, &[ty_bool, t_id]);
             c_bool_true = Some(t_id);
+            if root.bvh_telemetry_member_base.is_some() {
+                ensure_cap(&mut b, &mut emitted_caps, CAP_INT64);
+            }
             let (info, words) = emit_va_translate_helper(
                 &mut b,
                 &mut u32_consts,
@@ -484,6 +495,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                 ty_v2u32,
                 ty_v4u32,
                 ptr_psb_v4u32,
+                ptr_psb_u32,
                 p_pc_u32,
                 root.var_pc,
                 carry_id,
@@ -491,6 +503,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                 c_bool_false,
                 t_id,
                 va_base,
+                root.bvh_telemetry_member_base,
             )?;
             (Some(info), words)
         } else {

@@ -25,7 +25,9 @@ mod setup;
 mod va_translate;
 
 #[cfg(test)]
-pub(super) use descriptors::{build_root_block, populate_root_table_push_sources};
+pub(super) use descriptors::{
+    build_root_block, build_root_block_with_va_table, populate_root_table_push_sources,
+};
 
 pub(super) struct DxilEmitter<'a, 'b> {
     pub(super) container: &'a DxbcContainer<'b>,
@@ -264,8 +266,10 @@ pub(super) fn emit_dxil_spirv(
     func: &LlvmFunction,
     cfg_meta: &NormalizedCfgMeta,
     root_sig: Option<&NyrsRootSignature>,
+    bvh_telemetry: bool,
 ) -> Result<Vec<u32>, ShaderBridgeError> {
-    let mut emitter = DxilEmitter::init(container, module, func, cfg_meta, root_sig)?;
+    let mut emitter =
+        DxilEmitter::init(container, module, func, cfg_meta, root_sig, bvh_telemetry)?;
     emitter.verify_ssa_dominance()?;
     emitter.preallocate_phis();
     emitter.emit_blocks()?;

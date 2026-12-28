@@ -215,7 +215,8 @@ pub(in crate::dxil) struct RootBlockState {
     pub(in crate::dxil) sampler_sources: HashMap<(u32, u32), SamplerSource>,
     pub(super) resource_heap_member: Option<usize>,
     pub(super) sampler_heap_member: Option<usize>,
-    pub(super) va_table_member_base: Option<usize>,
+    pub(in crate::dxil) va_table_member_base: Option<usize>,
+    pub(in crate::dxil) bvh_telemetry_member_base: Option<usize>,
     pub(super) ptr_pc_v2u32: u32,
     pub(super) ptr_pc_v4u32: u32,
     pub(super) var_pc: u32,
@@ -232,7 +233,7 @@ pub(in crate::dxil) fn build_root_block(
     iface_vars: &mut Vec<u32>,
 ) -> RootBlockState {
     build_root_block_with_va_table(
-        b, ty_u32, ty_v2u32, ty_v4u32, use_psb64, root_sig, false, iface_vars,
+        b, ty_u32, ty_v2u32, ty_v4u32, use_psb64, root_sig, false, false, iface_vars,
     )
 }
 
@@ -245,6 +246,7 @@ pub(in crate::dxil) fn build_root_block_with_va_table(
     use_psb64: bool,
     root_sig: Option<&NyrsRootSignature>,
     uses_va_table: bool,
+    emit_fva_telemetry: bool,
     iface_vars: &mut Vec<u32>,
 ) -> RootBlockState {
     // PushConstant RootBlock layout
@@ -257,6 +259,7 @@ pub(in crate::dxil) fn build_root_block_with_va_table(
     let mut resource_heap_member: Option<usize> = None;
     let mut sampler_heap_member: Option<usize> = None;
     let mut va_table_member_base: Option<usize> = None;
+    let mut bvh_telemetry_member_base: Option<usize> = None;
     let mut at_dwords = 0u32;
 
     if let Some(rs) = root_sig {
@@ -375,6 +378,15 @@ pub(in crate::dxil) fn build_root_block_with_va_table(
             at_dwords += 1;
         }
         va_table_member_base = Some(base_member_idx);
+        if emit_fva_telemetry {
+            let telem_base_member_idx = pc_member_types.len();
+            for _ in 0..crate::rt_control::BVH_TELEMETRY_BINDING_DWORDS {
+                pc_member_types.push(ty_u32);
+                pc_member_offsets.push(at_dwords * 4);
+                at_dwords += 1;
+            }
+            bvh_telemetry_member_base = Some(telem_base_member_idx);
+        }
     }
     if let Some(rs) = root_sig
         && !rs.static_samplers.is_empty()
@@ -447,6 +459,7 @@ pub(in crate::dxil) fn build_root_block_with_va_table(
         resource_heap_member,
         sampler_heap_member,
         va_table_member_base,
+        bvh_telemetry_member_base,
         ptr_pc_v2u32,
         ptr_pc_v4u32,
         var_pc,
