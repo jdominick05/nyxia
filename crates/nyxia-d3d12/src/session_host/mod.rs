@@ -24,6 +24,9 @@ use counters::ResourceTracker;
 pub(crate) use counters::estimate_texture_bytes;
 pub use counters::{ResourceCounterSnapshot, SessionHostResourceStats};
 
+/// Most `session_host closed` lines printed per session.
+const MAX_CLOSED_CALL_LINES: u64 = 8;
+
 static NEXT_SESSION_HOST_TOKEN: AtomicU64 = AtomicU64::new(0x5345_5353_0000_0001);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -66,6 +69,9 @@ pub struct SessionHostGpu {
     resources: Mutex<ResourceTracker>,
     pipeline_creations: Arc<AtomicU64>,
     in_flight_compiles: Arc<AtomicU64>,
+    /// Print a line when a call is refused after shutdown (diagnostic runs only).
+    log_closed_calls: AtomicBool,
+    refused_after_close: AtomicU64,
 }
 
 impl SessionHostGpu {
@@ -88,6 +94,12 @@ impl SessionHostGpu {
             resources: Mutex::new(ResourceTracker::default()),
             pipeline_creations: Arc::new(AtomicU64::new(0)),
             in_flight_compiles: Arc::new(AtomicU64::new(0)),
+            log_closed_calls: AtomicBool::new(
+                crate::rt_control::rt_diag_validate_env_enabled()
+                    || crate::rt_control::rt_bvh_telemetry_env_enabled()
+                    || crate::frame_inspect::is_enabled(),
+            ),
+            refused_after_close: AtomicU64::new(0),
         }
     }
 
@@ -258,7 +270,29 @@ impl SessionHostGpu {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    fn require_inner(&self) -> GpuResult<Arc<dyn HostGpu>> {
-        self.inner_arc().ok_or(GpuError::DeviceLost)
+    fn require_inner(&self, call: &'static str) -> GpuResult<Arc<dyn HostGpu>> {
+        self.inner_arc().ok_or_else(|| {
+            if let Some(line) = self.closed_call_line(call) {
+                eprintln!("{line}");
+            }
+            GpuError::DeviceLost
+        })
+    }
+
+    /// The line for a call this wrapper refuses because the session is closed, or `None` when
+    /// diagnostics are off or the line budget is spent. Only reached once the inner host is gone,
+    /// so a `DeviceLost` the inner host returns itself never produces it.
+    fn closed_call_line(&self, call: &'static str) -> Option<String> {
+        if !self.log_closed_calls.load(Ordering::Relaxed) {
+            return None;
+        }
+        let refused = self.refused_after_close.fetch_add(1, Ordering::Relaxed) + 1;
+        (refused <= MAX_CLOSED_CALL_LINES).then(|| {
+            format!(
+                "[nyxia-d3d12] session_host closed: call refused call={call} refused={refused} \
+                 (the session was already shut down; this DeviceLost comes from the session \
+                 wrapper, not from the GPU)"
+            )
+        })
     }
 }

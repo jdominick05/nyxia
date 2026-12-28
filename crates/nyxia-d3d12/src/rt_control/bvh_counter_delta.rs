@@ -1,0 +1,360 @@
+//! Per-submit software BVH and `F_va` counter deltas (`NYXIA_RT_BVH_TELEMETRY=1`), attributed to
+//! the instrumented shaders of the sampled batch.
+//!
+//! The counters are device-wide, so attribution comes from reading them after a batch has
+//! completed: nothing is added to the recorded command lists, and ordering inside a batch is left
+//! as the title recorded it. Sampling a batch makes its submit wait for completion, so only the
+//! first [`SESSION_SAMPLE_BATCHES`] instrumented batches and the first
+//! [`CAPTURE_SAMPLE_BATCHES`] after a frame capture starts are sampled.
+
+use std::fmt::Write as _;
+use std::sync::PoisonError;
+
+use super::bvh_telemetry::{
+    BVH_TELEMETRY_COUNTER_COUNT, BvhTelemetryBuffer, BvhTelemetrySnapshot, FvaMissSample,
+    live_bvh_telemetry_buffers,
+};
+
+/// Instrumented batches sampled from the start of a device.
+pub(crate) const SESSION_SAMPLE_BATCHES: u32 = 16;
+/// Instrumented batches sampled after a frame capture starts.
+pub(crate) const CAPTURE_SAMPLE_BATCHES: u32 = 32;
+/// Most distinct shaders remembered per command list and per batch.
+const MAX_TELEMETRY_SHADERS: usize = 16;
+
+/// Names of the counter words, in [`BvhTelemetrySnapshot::to_words`] order.
+const COUNTER_NAMES: [&str; BVH_TELEMETRY_COUNTER_COUNT] = [
+    "box16_tests",
+    "box32_tests",
+    "tri_tests",
+    "tri_hits",
+    "box_hits",
+    "invalid_nodes",
+    "tri_bad_or_degenerate",
+    "translate_invalid_nodes",
+    "box_inverted_bounds",
+    "box_hit_child_box",
+    "box_hit_child_tri",
+    "box_hit_child_instance",
+    "box_hit_child_other",
+    "box_nan_bounds",
+    "box_ray_bad",
+    "box_miss_slab",
+    "fva_read_misses",
+    "fva_wp_dropped_writes",
+    "fva_write_misses",
+    "fva_null_read_misses",
+];
+
+/// One telemetry-instrumented compute shader and how many dispatch calls used it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TelemetryShader {
+    pub(crate) digest: Option<[u8; 32]>,
+    /// Whether the shader runs software BVH traversal.
+    pub(crate) bvh: bool,
+    pub(crate) calls: u32,
+}
+
+/// Merge `shader` into a bounded per-list or per-batch set.
+pub(crate) fn add_telemetry_shader(shaders: &mut Vec<TelemetryShader>, shader: TelemetryShader) {
+    if let Some(seen) = shaders
+        .iter_mut()
+        .find(|s| s.digest == shader.digest && s.bvh == shader.bvh)
+    {
+        seen.calls = seen.calls.saturating_add(shader.calls);
+    } else if shaders.len() < MAX_TELEMETRY_SHADERS {
+        shaders.push(shader);
+    }
+}
+
+/// Sampling position of one device's counters.
+pub(super) struct CounterSampler {
+    previous: BvhTelemetrySnapshot,
+    session_left: u32,
+    capture_left: u32,
+    /// Instrumented batches submitted so far.
+    batches: u64,
+    /// Instrumented batches since the last sample that have no line of their own.
+    unsampled: u64,
+}
+
+impl Default for CounterSampler {
+    fn default() -> Self {
+        Self {
+            previous: BvhTelemetrySnapshot::default(),
+            session_left: SESSION_SAMPLE_BATCHES,
+            capture_left: 0,
+            batches: 0,
+            unsampled: 0,
+        }
+    }
+}
+
+/// Permission to sample one submitted batch.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SampleSlot {
+    pub(crate) phase: &'static str,
+    batch: u64,
+}
+
+impl BvhTelemetryBuffer {
+    /// Count one instrumented batch and say whether it is to be sampled.
+    pub(crate) fn take_sample_slot(&self) -> Option<SampleSlot> {
+        if !self.has_allocated_host_resources() {
+            return None;
+        }
+        let mut sampler = self.sampler.lock().unwrap_or_else(PoisonError::into_inner);
+        sampler.batches += 1;
+        let phase = if sampler.capture_left > 0 {
+            sampler.capture_left -= 1;
+            sampler.session_left = sampler.session_left.saturating_sub(1);
+            "capture"
+        } else if sampler.session_left > 0 {
+            sampler.session_left -= 1;
+            "session"
+        } else {
+            sampler.unsampled += 1;
+            return None;
+        };
+        Some(SampleSlot {
+            phase,
+            batch: sampler.batches,
+        })
+    }
+
+    /// Note that the batch of `slot` could not be waited for, and describe that.
+    pub(crate) fn abandon_sample(&self, slot: SampleSlot) -> String {
+        self.sampler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .unsampled += 1;
+        format!(
+            "[nyxia-rt-validate] bvh_counter_delta phase={} batch={} unread=batch_wait_failed",
+            slot.phase, slot.batch
+        )
+    }
+
+    /// Read the counters after the batch of `slot` has completed and describe what changed since
+    /// the previous sample.
+    pub(crate) fn sample_batch(&self, slot: SampleSlot, shaders: &[TelemetryShader]) -> String {
+        let Some(current) = self.readback() else {
+            return self.abandon_sample(slot);
+        };
+        let mut sampler = self.sampler.lock().unwrap_or_else(PoisonError::into_inner);
+        // Exact only when one shader could have produced the change: nothing unsampled before
+        // this batch and no later batch submitted while it was being read.
+        let exact = shaders.len() == 1 && sampler.unsampled == 0 && sampler.batches == slot.batch;
+        let line = format_counter_delta(
+            slot.phase,
+            slot.batch,
+            sampler.unsampled,
+            exact,
+            shaders,
+            &sampler.previous,
+            &current,
+        );
+        sampler.previous = current;
+        sampler.unsampled = 0;
+        line
+    }
+
+    /// Open the capture sampling window and take its baseline: everything counted so far.
+    pub(crate) fn begin_capture_sampling(&self) -> Option<String> {
+        if !self.has_allocated_host_resources() {
+            return None;
+        }
+        let current = self.readback();
+        let mut sampler = self.sampler.lock().unwrap_or_else(PoisonError::into_inner);
+        sampler.capture_left = CAPTURE_SAMPLE_BATCHES;
+        let current = current?;
+        let line = format_counter_delta(
+            "capture_start",
+            sampler.batches,
+            sampler.unsampled,
+            false,
+            &[],
+            &sampler.previous,
+            &current,
+        );
+        sampler.previous = current;
+        sampler.unsampled = 0;
+        Some(line)
+    }
+}
+
+/// Open the capture sampling window on every live device and print the baselines.
+pub(crate) fn begin_bvh_counter_capture_window() {
+    for buffer in live_bvh_telemetry_buffers() {
+        if let Some(line) = buffer.begin_capture_sampling() {
+            eprintln!("{line}");
+        }
+    }
+}
+
+fn format_miss_sample(sample: &FvaMissSample) -> String {
+    // Near-null addresses are offsets from a null base; others are reduced to page offsets.
+    let place = if sample.guest_va < 0x1_0000 {
+        format!("null+0x{:x}", sample.guest_va)
+    } else {
+        format!("va_low12=0x{:03x}", sample.guest_va & 0xFFF)
+    };
+    format!("{}:{}:{place}", sample.kind_name(), sample.access_bytes)
+}
+
+/// One `bvh_counter_delta` line: the change of every counter between two snapshots, running box
+/// totals, and miss samples the previous snapshot did not hold.
+fn format_counter_delta(
+    phase: &str,
+    batch: u64,
+    unsampled: u64,
+    exact: bool,
+    shaders: &[TelemetryShader],
+    previous: &BvhTelemetrySnapshot,
+    current: &BvhTelemetrySnapshot,
+) -> String {
+    let shaders = shaders
+        .iter()
+        .map(|s| {
+            let hash = s.digest.map_or_else(
+                || "unknown".to_string(),
+                super::config::format_pso_hash_prefix,
+            );
+            let kind = if s.bvh { "bvh" } else { "non_bvh" };
+            format!("{hash}:{kind}:{}", s.calls)
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut line = format!(
+        "[nyxia-rt-validate] bvh_counter_delta phase={phase} batch={batch} unsampled_batches={unsampled} exact={exact} shaders=[{shaders}]"
+    );
+    let (before, after) = (previous.to_words(), current.to_words());
+    for (name, (before, after)) in COUNTER_NAMES.iter().zip(before.iter().zip(after)) {
+        let _ = write!(line, " {name}={}", after.wrapping_sub(*before));
+    }
+    let _ = write!(
+        line,
+        " total_box_tests={} total_box_hits={}",
+        u64::from(current.box16_tests) + u64::from(current.box32_tests),
+        current.box_hits
+    );
+    let new_samples = current
+        .fva_miss_samples_slice()
+        .iter()
+        .filter(|s| !previous.fva_miss_samples_slice().contains(s))
+        .map(format_miss_sample)
+        .collect::<Vec<_>>()
+        .join(",");
+    let _ = write!(line, " new_miss_samples=[{new_samples}]");
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use gantry_host_api::mock::MockHost;
+
+    use super::*;
+    use crate::rt_control::FVA_MISS_KIND_NONZERO_READ_MISS;
+
+    fn shader(byte: u8, bvh: bool, calls: u32) -> TelemetryShader {
+        TelemetryShader {
+            digest: Some([byte; 32]),
+            bvh,
+            calls,
+        }
+    }
+
+    #[test]
+    fn delta_line_names_shaders_counter_changes_and_new_miss_samples() {
+        let previous = BvhTelemetrySnapshot {
+            box32_tests: 100,
+            fva_all_read_misses: 7,
+            ..BvhTelemetrySnapshot::default()
+        };
+        let mut current = BvhTelemetrySnapshot {
+            box32_tests: 140,
+            box_miss_slab: 40,
+            fva_all_read_misses: 50,
+            fva_null_read_misses: 3,
+            fva_miss_sample_count: 2,
+            ..BvhTelemetrySnapshot::default()
+        };
+        current.fva_miss_samples[0] = FvaMissSample {
+            guest_va: 0x40,
+            kind: FVA_MISS_KIND_NONZERO_READ_MISS,
+            access_bytes: 4,
+        };
+        current.fva_miss_samples[1] = FvaMissSample {
+            guest_va: 0x7_1234_5678,
+            kind: FVA_MISS_KIND_NONZERO_READ_MISS,
+            access_bytes: 8,
+        };
+        let line = format_counter_delta(
+            "capture",
+            9,
+            0,
+            true,
+            &[shader(0xAB, true, 2)],
+            &previous,
+            &current,
+        );
+        assert!(line.starts_with(
+            "[nyxia-rt-validate] bvh_counter_delta phase=capture batch=9 unsampled_batches=0 exact=true shaders=[abababababababab:bvh:2] box16_tests=0 box32_tests=40 "
+        ));
+        assert!(line.contains(" box_miss_slab=40 fva_read_misses=43 "));
+        assert!(line.contains(" fva_null_read_misses=3 total_box_tests=140 total_box_hits=0 "));
+        assert!(line.ends_with(
+            "new_miss_samples=[nonzero_read_miss:4:null+0x40,nonzero_read_miss:8:va_low12=0x678]"
+        ));
+        assert!(!line.contains("12345678"), "no raw guest address");
+    }
+
+    #[test]
+    fn sampling_is_bounded_and_reports_unsampled_batches() {
+        let host = Arc::new(MockHost::new());
+        let buffer = BvhTelemetryBuffer::new_isolated(host);
+        assert!(buffer.take_sample_slot().is_none(), "nothing allocated");
+        assert!(buffer.begin_capture_sampling().is_none());
+        buffer.ensure_bda(true).expect("telemetry buffer");
+
+        for _ in 0..SESSION_SAMPLE_BATCHES {
+            let slot = buffer.take_sample_slot().expect("session window");
+            assert_eq!(slot.phase, "session");
+            let line = buffer.sample_batch(slot, &[shader(1, true, 1)]);
+            assert!(line.contains(" unsampled_batches=0 exact=true "), "{line}");
+        }
+        assert!(buffer.take_sample_slot().is_none());
+        assert!(buffer.take_sample_slot().is_none());
+
+        let baseline = buffer.begin_capture_sampling().expect("baseline");
+        assert!(baseline.contains("phase=capture_start"));
+        assert!(baseline.contains(" unsampled_batches=2 exact=false shaders=[] "));
+        let slot = buffer.take_sample_slot().expect("capture window");
+        assert_eq!(slot.phase, "capture");
+        // Two shaders in one batch cannot be told apart.
+        let line = buffer.sample_batch(slot, &[shader(1, true, 1), shader(2, false, 3)]);
+        assert!(
+            line.contains(
+                "exact=false shaders=[0101010101010101:bvh:1,0202020202020202:non_bvh:3]"
+            )
+        );
+        for _ in 1..CAPTURE_SAMPLE_BATCHES {
+            assert!(buffer.take_sample_slot().is_some());
+        }
+        assert!(buffer.take_sample_slot().is_none());
+        buffer.destroy_after_quiesce();
+    }
+
+    #[test]
+    fn shader_set_merges_calls_and_is_bounded() {
+        let mut shaders = Vec::new();
+        add_telemetry_shader(&mut shaders, shader(1, true, 1));
+        add_telemetry_shader(&mut shaders, shader(1, true, 2));
+        assert_eq!(shaders, vec![shader(1, true, 3)]);
+        for byte in 2..40 {
+            add_telemetry_shader(&mut shaders, shader(byte, false, 1));
+        }
+        assert_eq!(shaders.len(), MAX_TELEMETRY_SHADERS);
+    }
+}

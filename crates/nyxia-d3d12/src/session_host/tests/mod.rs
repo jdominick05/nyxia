@@ -28,7 +28,9 @@ use gantry_host_api::{
     TextureViewId,
 };
 
-use super::{ResourceCounterSnapshot, SessionHostGpu, SessionHostResourceStats};
+use super::{
+    MAX_CLOSED_CALL_LINES, ResourceCounterSnapshot, SessionHostGpu, SessionHostResourceStats,
+};
 
 mod mocks;
 use mocks::{CountingMockHost, TrackingHostEvent, TrackingMockHost};
@@ -1912,4 +1914,38 @@ fn live_image_views_balance_across_view_and_texture_destroy() {
     session.destroy_texture_view(c);
     session.destroy_texture(second);
     assert_eq!(session.resource_stats().live_image_views, 0);
+}
+
+#[test]
+fn closed_session_refusals_are_named_and_bounded_only_in_diagnostic_runs() {
+    use gantry_host_api::mock::MockHost;
+    use std::sync::atomic::Ordering;
+
+    let session = SessionHostGpu::new(Arc::new(MockHost::new()) as Arc<dyn HostGpu>);
+    session.log_closed_calls.store(false, Ordering::Relaxed);
+    assert!(session.closed_call_line("dispatch").is_none());
+
+    session.log_closed_calls.store(true, Ordering::Relaxed);
+    // While the session is open, errors come from the inner host and are never counted here.
+    assert!(
+        session
+            .buffer_address(gantry_host_api::BufferId::new(u32::MAX, u32::MAX))
+            .is_err()
+    );
+    assert_eq!(session.refused_after_close.load(Ordering::Relaxed), 0);
+
+    session.shutdown();
+    // The returned error is unchanged.
+    assert!(matches!(session.wait_idle(), Err(GpuError::DeviceLost)));
+    assert_eq!(session.refused_after_close.load(Ordering::Relaxed), 1);
+
+    let line = session.closed_call_line("submit").expect("within budget");
+    assert!(
+        line.starts_with("[nyxia-d3d12] session_host closed: call refused call=submit refused=2 ")
+    );
+    assert!(line.contains("not from the GPU"));
+    for _ in 2..MAX_CLOSED_CALL_LINES {
+        assert!(session.closed_call_line("submit").is_some());
+    }
+    assert!(session.closed_call_line("submit").is_none());
 }

@@ -3846,3 +3846,124 @@ fn bvh_traversal_validate_mock_host_harvests_roots_and_zero_overhead_when_off() 
     assert_eq!(snap.blas_reachable_tri_nodes, 1);
     assert_eq!(snapshot_global_bvh_traversal_validation(), snap);
 }
+
+#[test]
+fn submit_samples_counters_only_for_instrumented_batches_and_clear_state_keeps_them() {
+    use crate::queue::new_command_queue_for_device;
+    use crate::resource::UploadTracker;
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let host = MockBvhTelemetryHost::new_with_global_barriers(true);
+    let host_dyn: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+    let dev = crate::device::create_device(Arc::clone(&host_dyn));
+    let telemetry_on = || RtControlConfig {
+        bvh_telemetry_enabled: true,
+        ..Default::default()
+    };
+    dev.state.set_rt_control(telemetry_on());
+    let buffer = Arc::clone(&dev.state.bvh_telemetry);
+    assert!(buffer.has_allocated_host_resources());
+
+    // The telemetry root parameter the PSO metadata names, as two root constants.
+    let rs_id = host_dyn
+        .create_root_signature(&RootSignatureDesc::new(&[
+            gantry_host_api::pipeline::RootParameter::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 2,
+            },
+        ]))
+        .expect("rs");
+    let root_signature = crate::root_sig::new_root_signature(
+        Arc::clone(&host_dyn),
+        rs_id,
+        vec![crate::root_sig::RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 2,
+        }],
+        Vec::new(),
+    );
+    let pso_id = host_dyn
+        .create_compute_pipeline(&ComputePipelineDesc::new(
+            rs_id,
+            ShaderDesc::new(
+                ShaderStage::Compute,
+                ShaderCode::Spirv(&[0x0723_0203]),
+                "main",
+            ),
+        ))
+        .expect("pso");
+    let pso = new_compute_pipeline_with_meta(
+        Arc::clone(&host_dyn),
+        pso_id,
+        ComputeSpirvMeta {
+            bvh_telemetry_root_param: Some(0),
+            ..ComputeSpirvMeta::default()
+        },
+    );
+    let cmd_obj = new_command_list(
+        Arc::clone(&host_dyn),
+        Arc::new(DescriptorRegistry::new()),
+        Arc::new(BufferAddressRegistry::default()),
+        D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        pso.as_void_ptr(),
+    )
+    .expect("cmdlist");
+    cmd_obj.state.set_bvh_telemetry(Arc::clone(&buffer));
+    let vtbl = unsafe { &*(*cmd_obj.as_ptr()).vtbl };
+    unsafe {
+        (vtbl.set_compute_root_signature)(cmd_obj.as_void_ptr(), root_signature.as_void_ptr());
+    }
+
+    // Telemetry off on the list: nothing is remembered.
+    unsafe { (vtbl.dispatch)(cmd_obj.as_void_ptr(), 1, 1, 1) };
+    assert!(cmd_obj.state.telemetry_shaders().is_empty());
+
+    cmd_obj.state.rt_control.set_config(telemetry_on());
+    unsafe {
+        (vtbl.dispatch)(cmd_obj.as_void_ptr(), 1, 1, 1);
+        (vtbl.dispatch)(cmd_obj.as_void_ptr(), 1, 1, 1);
+        (vtbl.clear_state)(cmd_obj.as_void_ptr(), std::ptr::null_mut());
+    }
+    let shaders = cmd_obj.state.telemetry_shaders();
+    assert_eq!(shaders.len(), 1, "ClearState keeps recorded dispatches");
+    assert_eq!(shaders[0].calls, 2);
+
+    let queue = new_command_queue_for_device(
+        Arc::clone(&host_dyn),
+        Arc::new(UploadTracker::with_dirty_page_tracker(None)),
+        Arc::new(DescriptorRegistry::new()),
+        crate::types::D3D12_COMMAND_QUEUE_DESC::default(),
+        crate::device::DeviceOrigin::Xbox,
+        None,
+        None,
+        None,
+    );
+    let waits_and_submits = host.submits.load(Ordering::Relaxed);
+    unsafe {
+        assert_eq!(
+            (vtbl.close)(cmd_obj.as_void_ptr()),
+            S_OK,
+            "{:?}",
+            cmd_obj.state.last_recorded_error_op()
+        );
+        let lists = [cmd_obj.as_void_ptr()];
+        ((*queue.vtbl).execute_command_lists)(queue.as_void_ptr(), 1, lists.as_ptr());
+    }
+    // The guest batch plus one counter readback.
+    assert_eq!(host.submits.load(Ordering::Relaxed), waits_and_submits + 2);
+    let next = buffer.take_sample_slot().expect("session window");
+    assert!(format!("{next:?}").contains("batch: 2"), "{next:?}");
+
+    unsafe {
+        (vtbl.reset)(
+            cmd_obj.as_void_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert!(cmd_obj.state.telemetry_shaders().is_empty());
+}

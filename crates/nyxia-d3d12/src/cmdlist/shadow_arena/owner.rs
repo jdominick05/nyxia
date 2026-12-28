@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gantry_host_api::command::CommandListKind;
 use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass};
@@ -1074,19 +1074,7 @@ impl ShadowArenaCore {
         let (installed, outcome_created, outcome_refreshed, entry) = pub_outcome?;
         if installed {
             crate::trace::record_diag_shadow_slab_created(entry.total_bytes);
-            let origin = self
-                .allocation_origin_query
-                .get()
-                .and_then(|q| usize::try_from(entry.guest_base).ok().and_then(|va| q(va)))
-                .or_else(|| {
-                    self.virtual_allocation_query.get().and_then(|q| {
-                        let va = usize::try_from(entry.guest_base).ok()?;
-                        q(va)
-                            .filter(|info| info.is_physical)
-                            .map(|_| GuestAllocationOrigin::MemPhysical)
-                    })
-                })
-                .unwrap_or(GuestAllocationOrigin::Unknown);
+            let origin = self.classify_guest_origin(entry.guest_base);
             self.origin_stats.record(origin, entry.total_bytes);
             let _ = entry.origin.set(origin);
             self.query
@@ -1103,6 +1091,24 @@ impl ShadowArenaCore {
             refreshed: outcome_refreshed,
             entry,
         })
+    }
+}
+
+impl ShadowArenaCore {
+    /// Guest allocator that owns `guest_base`, `Unknown` without a query callback.
+    fn classify_guest_origin(&self, guest_base: u64) -> GuestAllocationOrigin {
+        self.allocation_origin_query
+            .get()
+            .and_then(|q| usize::try_from(guest_base).ok().and_then(|va| q(va)))
+            .or_else(|| {
+                self.virtual_allocation_query.get().and_then(|q| {
+                    let va = usize::try_from(guest_base).ok()?;
+                    q(va)
+                        .filter(|info| info.is_physical)
+                        .map(|_| GuestAllocationOrigin::MemPhysical)
+                })
+            })
+            .unwrap_or(GuestAllocationOrigin::Unknown)
     }
 }
 
@@ -1123,6 +1129,9 @@ pub struct ShadowArenaOwner {
 /// recorded segments.
 pub const MAX_SUBMIT_SCAN_SHADOW_BYTES: u64 = 1 << 30;
 
+/// Most slabs per device whose memory refusal is printed (`NYXIA_RT_DIAG_VALIDATE=1`).
+const MAX_MEMORY_REFUSAL_LINES: usize = 16;
+
 struct SubmitScanState {
     /// Command lists currently holding scan records.
     lists: Arc<AtomicUsize>,
@@ -1131,6 +1140,11 @@ struct SubmitScanState {
     /// `(slab, entry_id, bytes)` of the shadows submit-time scans created.
     shadows: Mutex<Vec<(BufferId, u64, u64)>>,
     byte_bound: AtomicU64,
+    /// Origin of the `uptime_ms` field of memory refusal lines.
+    created: Instant,
+    log_refusals: AtomicBool,
+    /// Slabs whose refusal has been printed, one line each.
+    refusals_logged: Mutex<Vec<BufferId>>,
 }
 
 impl ShadowArenaOwner {
@@ -1185,6 +1199,9 @@ impl ShadowArenaOwner {
             promotion_generation: AtomicU64::new(0),
             shadows: Mutex::new(Vec::new()),
             byte_bound: AtomicU64::new(MAX_SUBMIT_SCAN_SHADOW_BYTES),
+            created: Instant::now(),
+            log_refusals: AtomicBool::new(crate::rt_control::rt_diag_validate_env_enabled()),
+            refusals_logged: Mutex::new(Vec::new()),
         };
         Self { core, submit_scan }
     }
@@ -2444,6 +2461,7 @@ impl ShadowArenaOwner {
             .buffer_addrs
             .lookup_backing_by_id(slab_id)
             .ok_or(GpuError::InvalidHandle)?;
+        let guest_base = raw.base;
         let bytes = raw.size.min(self.core.host.buffer_desc(slab_id)?.size);
         // Leaf gate: held across `ensure_shadow` so two queues cannot both pass the bound.
         let mut owned = self
@@ -2455,7 +2473,12 @@ impl ShadowArenaOwner {
             self.get(id).is_some_and(|entry| entry.entry_id == entry_id)
         });
         let live: u64 = owned.iter().map(|&(_, _, bytes)| bytes).sum();
-        if live.saturating_add(bytes) > self.submit_scan.byte_bound.load(Ordering::Relaxed) {
+        let bound = self.submit_scan.byte_bound.load(Ordering::Relaxed);
+        if live.saturating_add(bytes) > bound {
+            drop(owned);
+            if let Some(line) = self.memory_refusal_line(slab_id, guest_base, bytes, live, bound) {
+                eprintln!("{line}");
+            }
             return Ok(None);
         }
         let outcome = self.ensure_shadow(slab_id)?;
@@ -2464,6 +2487,43 @@ impl ShadowArenaOwner {
         }
         owned.push((slab_id, outcome.entry.entry_id, outcome.entry.total_bytes));
         Ok(Some(outcome.entry.total_bytes))
+    }
+
+    /// The line describing a slab the submit-time scan refused for memory, or `None` when
+    /// diagnostics are off, the slab was already reported or the line budget is spent. Carries no
+    /// address or handle.
+    fn memory_refusal_line(
+        &self,
+        slab_id: BufferId,
+        guest_base: u64,
+        slab_bytes: u64,
+        live_bytes: u64,
+        bound_bytes: u64,
+    ) -> Option<String> {
+        if !self.submit_scan.log_refusals.load(Ordering::Relaxed) {
+            return None;
+        }
+        let index = {
+            let mut logged = self
+                .submit_scan
+                .refusals_logged
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if logged.len() >= MAX_MEMORY_REFUSAL_LINES || logged.contains(&slab_id) {
+                return None;
+            }
+            logged.push(slab_id);
+            logged.len() - 1
+        };
+        let origin = self.core.classify_guest_origin(guest_base);
+        // `has_current_shadow` was false, so any entry here is an outdated one.
+        let stale_shadow = self.get(slab_id).is_some();
+        Some(format!(
+            "[nyxia-rt-validate] submit_scan_memory_refusal idx={index} slab_bytes={slab_bytes} origin={} had_stale_shadow={stale_shadow} live_scan_shadow_bytes={live_bytes} bound_bytes={bound_bytes} traversal_dispatches={} uptime_ms={}",
+            origin.as_str(),
+            crate::rt_control::observed_rt_bvh_traversal_dispatches(),
+            self.submit_scan.created.elapsed().as_millis(),
+        ))
     }
 
     #[cfg(test)]
@@ -2807,6 +2867,80 @@ impl Drop for ShadowArenaOwner {
 mod tests {
     use super::*;
     use gantry_host_api::mock::MockHost;
+
+    #[test]
+    fn submit_scan_memory_refusal_line_reports_each_slab_once_without_addresses() {
+        let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+        let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+        let owner = ShadowArenaOwner::new(
+            Arc::clone(&host),
+            Arc::clone(&buffer_addrs),
+            Arc::new(DeferredBufferReaper::new_detached()),
+        )
+        .with_allocation_origin_query(Some(Arc::new(|_| {
+            Some(GuestAllocationOrigin::XMemGraphics)
+        })));
+        let slab_size: u64 = 256 * 1024;
+        let slab_va = 0x6_1234_0000_u64;
+        let slab_buf = host
+            .create_buffer(
+                &BufferDesc::new(
+                    slab_size,
+                    BufferUsage {
+                        copy_source: true,
+                        ..BufferUsage::NONE
+                    },
+                )
+                .in_memory(MemoryClass::Upload),
+            )
+            .expect("create slab");
+        buffer_addrs.insert_uma_slab(slab_va, slab_size, slab_buf);
+        owner.set_submit_scan_shadow_byte_bound_for_test(slab_size - 1);
+
+        owner
+            .submit_scan
+            .log_refusals
+            .store(false, Ordering::Relaxed);
+        assert!(
+            owner
+                .memory_refusal_line(slab_buf, slab_va, slab_size, 0, 1)
+                .is_none()
+        );
+        owner
+            .submit_scan
+            .log_refusals
+            .store(true, Ordering::Relaxed);
+        let line = owner
+            .memory_refusal_line(slab_buf, slab_va, slab_size, 4096, slab_size - 1)
+            .expect("first refusal of a slab");
+        assert!(line.starts_with(
+            "[nyxia-rt-validate] submit_scan_memory_refusal idx=0 slab_bytes=262144 origin=xmem_graphics had_stale_shadow=false live_scan_shadow_bytes=4096 bound_bytes=262143 traversal_dispatches="
+        ));
+        assert!(line.contains(" uptime_ms="));
+        assert!(!line.contains("612340000") && !line.contains("0x"));
+        // The refusal itself is unchanged and the slab is reported once.
+        assert_eq!(owner.ensure_shadow_for_submit_scan(slab_buf), Ok(None));
+        assert!(
+            owner
+                .memory_refusal_line(slab_buf, slab_va, slab_size, 0, 1)
+                .is_none()
+        );
+
+        for index in 1..MAX_MEMORY_REFUSAL_LINES as u32 {
+            assert!(
+                owner
+                    .memory_refusal_line(BufferId::new(1000 + index, 0), slab_va, 1, 0, 0)
+                    .is_some()
+            );
+        }
+        assert!(
+            owner
+                .memory_refusal_line(BufferId::new(5000, 0), slab_va, 1, 0, 0)
+                .is_none(),
+            "line budget"
+        );
+        host.destroy_buffer(slab_buf);
+    }
 
     #[test]
     fn record_mutating_subrange_captures_remaining_allocation_len() {

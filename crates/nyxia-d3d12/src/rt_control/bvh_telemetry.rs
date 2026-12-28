@@ -14,6 +14,8 @@ use gantry_host_api::execution::{GlobalBarrier, MemoryAccess, SyncStages};
 use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass, ResourceState};
 use gantry_host_api::{BufferId, HostGpu};
 
+use super::config::DIAG_READBACK_TIMEOUT_NS;
+
 /// Number of `u32` counter slots written by upstream Gantry `BvhTelemetry::CountersAt` (`[0..16]`).
 pub const GANTRY_BVH_TELEMETRY_COUNTER_COUNT: usize = 16;
 /// Byte size of upstream Gantry's `u32[16]` counter prefix (`64` bytes, offsets `{0..=60}` step 4).
@@ -486,6 +488,16 @@ fn live_bvh_telemetry() -> &'static Mutex<Vec<Weak<BvhTelemetryBuffer>>> {
     LIVE_BVH_TELEMETRY.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+/// Every registered telemetry buffer that is still alive.
+pub(super) fn live_bvh_telemetry_buffers() -> Vec<Arc<BvhTelemetryBuffer>> {
+    live_bvh_telemetry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .filter_map(Weak::upgrade)
+        .collect()
+}
+
 fn register_live_buffer(buf: &Arc<BvhTelemetryBuffer>) {
     let mut reg = live_bvh_telemetry()
         .lock()
@@ -553,6 +565,8 @@ pub struct BvhTelemetryBuffer {
     miss_samples_logged: AtomicBool,
     miss_sample_logger: OnceLock<MissSampleLogger>,
     inner: Mutex<BufferInner>,
+    /// Position of the per-submit counter deltas.
+    pub(super) sampler: Mutex<super::bvh_counter_delta::CounterSampler>,
 }
 
 impl BvhTelemetryBuffer {
@@ -577,6 +591,7 @@ impl BvhTelemetryBuffer {
             cached_bda: AtomicU64::new(0),
             miss_samples_logged: AtomicBool::new(false),
             miss_sample_logger: OnceLock::new(),
+            sampler: Mutex::default(),
             inner: Mutex::new(BufferInner {
                 buffers: None,
                 init_failed: false,
@@ -878,7 +893,9 @@ fn allocate_zeroed_buffers(host: &dyn HostGpu) -> Option<AllocatedBuffers> {
                     let submit = SubmitDesc::new(&cmds).signalling(fence, 1);
                     if host.submit(&submit).is_ok() {
                         submitted_ok = true;
-                        wait_ok = host.wait_fence(fence, 1, None).is_ok();
+                        wait_ok = host
+                            .wait_fence(fence, 1, Some(DIAG_READBACK_TIMEOUT_NS))
+                            .is_ok();
                     }
                 }
                 if submitted_ok && !wait_ok {
@@ -969,7 +986,9 @@ fn readback_buffers(host: &dyn HostGpu, bufs: &AllocatedBuffers) -> ReadbackOutc
         let submit = SubmitDesc::new(&cmds).signalling(fence, 1);
         if host.submit(&submit).is_ok() {
             submitted_ok = true;
-            wait_ok = host.wait_fence(fence, 1, None).is_ok();
+            wait_ok = host
+                .wait_fence(fence, 1, Some(DIAG_READBACK_TIMEOUT_NS))
+                .is_ok();
         }
     }
     if submitted_ok && !wait_ok {

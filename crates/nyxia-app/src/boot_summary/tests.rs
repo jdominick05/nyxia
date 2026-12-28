@@ -2342,6 +2342,7 @@ fn bvh_validation_summary_json_roundtrip_and_legacy_decode() {
             invalid_outside_sampled_window: 4,
             invalid_arithmetic_overflow: 1,
             invalid_outside_allocation: 2,
+            header_subranges: 0,
         },
     ));
     let pop_json = render_boot_summary_json(&populated).expect("serialize populated");
@@ -2372,6 +2373,7 @@ fn bvh_validation_summary_json_roundtrip_and_legacy_decode() {
         vec![
             "box16_child_ptrs",
             "box32_child_ptrs",
+            "header_subranges",
             "invalid_arithmetic_overflow",
             "invalid_child_ptrs",
             "invalid_outside_allocation",

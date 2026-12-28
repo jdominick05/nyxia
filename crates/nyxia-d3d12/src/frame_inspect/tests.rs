@@ -6232,9 +6232,10 @@ fn frame_inspect_bvh_validation_json_omitted_and_emitted() {
         invalid_outside_sampled_window: 2,
         invalid_arithmetic_overflow: 1,
         invalid_outside_allocation: 1,
+        header_subranges: 0,
     });
     let only_bvh = serialize_report_json(&report);
-    assert!(only_bvh.contains("\"bvh_validation\": {\"subranges_checked\":2,\"subranges_unchecked\":1,\"mutated_bytes\":128,\"populated_granules\":3,\"nonzero_after_bytes\":96,\"box16_child_ptrs\":4,\"box32_child_ptrs\":2,\"tri_child_ptrs\":5,\"valid_child_ptrs\":10,\"valid_box16_child_ptrs\":4,\"valid_box32_child_ptrs\":1,\"valid_tri_child_ptrs\":5,\"invalid_child_ptrs\":5,\"invalid_unsupported_tag\":1,\"invalid_outside_sampled_window\":2,\"invalid_arithmetic_overflow\":1,\"invalid_outside_allocation\":1}"));
+    assert!(only_bvh.contains("\"bvh_validation\": {\"subranges_checked\":2,\"subranges_unchecked\":1,\"mutated_bytes\":128,\"populated_granules\":3,\"nonzero_after_bytes\":96,\"box16_child_ptrs\":4,\"box32_child_ptrs\":2,\"tri_child_ptrs\":5,\"valid_child_ptrs\":10,\"valid_box16_child_ptrs\":4,\"valid_box32_child_ptrs\":1,\"valid_tri_child_ptrs\":5,\"invalid_child_ptrs\":5,\"invalid_unsupported_tag\":1,\"invalid_outside_sampled_window\":2,\"invalid_arithmetic_overflow\":1,\"invalid_outside_allocation\":1,\"header_subranges\":0}"));
     assert!(only_bvh.contains("],\n  \"bvh_validation\": {"));
 
     // Emitted cleanly alongside `rt_timestamps` with a valid JSON comma separator.

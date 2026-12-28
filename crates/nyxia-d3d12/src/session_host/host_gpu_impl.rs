@@ -66,7 +66,7 @@ impl HostGpu for SessionHostGpu {
     // ── buffers ─────────────────────────────────────────────────────────────
 
     fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
-        let id = self.require_inner()?.create_buffer(desc)?;
+        let id = self.require_inner("create_buffer")?.create_buffer(desc)?;
         self.track_resources(|t| {
             t.insert_buffer(id, desc.size, BufferResidencyKind::Allocated);
         });
@@ -83,19 +83,20 @@ impl HostGpu for SessionHostGpu {
     }
 
     fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
-        self.require_inner()?.buffer_desc(buffer)
+        self.require_inner("buffer_desc")?.buffer_desc(buffer)
     }
 
     fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
-        self.require_inner()?.buffer_address(buffer)
+        self.require_inner("buffer_address")?.buffer_address(buffer)
     }
 
     fn buffer_host_ptr(&self, buffer: BufferId) -> GpuResult<*mut u8> {
-        self.require_inner()?.buffer_host_ptr(buffer)
+        self.require_inner("buffer_host_ptr")?
+            .buffer_host_ptr(buffer)
     }
 
     fn map_buffer(&self, buffer: BufferId, offset: u64, size: u64) -> GpuResult<MappedRange<'_>> {
-        let inner = self.require_inner()?;
+        let inner = self.require_inner("map_buffer")?;
         let inner_range = inner.map_buffer(buffer, offset, size)?;
         let key = MappingKey {
             buffer: inner_range.buffer(),
@@ -178,7 +179,7 @@ impl HostGpu for SessionHostGpu {
     // ── textures and views ───────────────────────────────────────────────────
 
     fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
-        let id = self.require_inner()?.create_texture(desc)?;
+        let id = self.require_inner("create_texture")?.create_texture(desc)?;
         let estimated_bytes = estimate_texture_bytes(desc);
         self.track_resources(|t| {
             ResourceTracker::insert_sized(
@@ -209,11 +210,13 @@ impl HostGpu for SessionHostGpu {
     }
 
     fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
-        self.require_inner()?.texture_desc(texture)
+        self.require_inner("texture_desc")?.texture_desc(texture)
     }
 
     fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
-        let id = self.require_inner()?.create_texture_view(desc)?;
+        let id = self
+            .require_inner("create_texture_view")?
+            .create_texture_view(desc)?;
         self.track_resources(|t| {
             ResourceTracker::insert_handle(&mut t.texture_views, &mut t.stats.texture_views, id);
             t.insert_image_view(desc.texture, id);
@@ -238,7 +241,9 @@ impl HostGpu for SessionHostGpu {
     // ── descriptors ──────────────────────────────────────────────────────────
 
     fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
-        let id = self.require_inner()?.create_descriptor_heap(desc)?;
+        let id = self
+            .require_inner("create_descriptor_heap")?
+            .create_descriptor_heap(desc)?;
         let stride = if desc.kind.is_sampler() { 16u64 } else { 32u64 };
         let estimated_bytes = u64::from(desc.count).saturating_mul(stride);
         self.track_resources(|t| {
@@ -262,12 +267,13 @@ impl HostGpu for SessionHostGpu {
         first: u32,
         descriptors: &[Descriptor],
     ) -> GpuResult<()> {
-        self.require_inner()?
+        self.require_inner("write_descriptors")?
             .write_descriptors(heap, first, descriptors)
     }
 
     fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
-        self.require_inner()?.copy_descriptors(copies)
+        self.require_inner("copy_descriptors")?
+            .copy_descriptors(copies)
     }
 
     fn descriptors_written(&self, range: DescriptorRange) {
@@ -279,7 +285,9 @@ impl HostGpu for SessionHostGpu {
     // ── pipelines ────────────────────────────────────────────────────────────
 
     fn create_root_signature(&self, desc: &RootSignatureDesc<'_>) -> GpuResult<RootSignatureId> {
-        let id = self.require_inner()?.create_root_signature(desc)?;
+        let id = self
+            .require_inner("create_root_signature")?
+            .create_root_signature(desc)?;
         self.track_resources(|t| {
             ResourceTracker::insert_handle(
                 &mut t.root_signatures,
@@ -307,7 +315,7 @@ impl HostGpu for SessionHostGpu {
         &self,
         desc: &GraphicsPipelineDesc<'_>,
     ) -> GpuResult<GraphicsPipelineId> {
-        let inner = self.require_inner()?;
+        let inner = self.require_inner("create_graphics_pipeline")?;
         let _in_flight = InFlightCompileGuard::enter(&self.in_flight_compiles);
         let id = inner.create_graphics_pipeline(desc)?;
         self.pipeline_creations.fetch_add(1, Ordering::Release);
@@ -338,7 +346,7 @@ impl HostGpu for SessionHostGpu {
         &self,
         desc: &ComputePipelineDesc<'_>,
     ) -> GpuResult<ComputePipelineId> {
-        let inner = self.require_inner()?;
+        let inner = self.require_inner("create_compute_pipeline")?;
         let _in_flight = InFlightCompileGuard::enter(&self.in_flight_compiles);
         let id = inner.create_compute_pipeline(desc)?;
         self.pipeline_creations.fetch_add(1, Ordering::Release);
@@ -368,7 +376,9 @@ impl HostGpu for SessionHostGpu {
     // ── command lists ────────────────────────────────────────────────────────
 
     fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
-        let id = self.require_inner()?.create_command_list(kind)?;
+        let id = self
+            .require_inner("create_command_list")?
+            .create_command_list(kind)?;
         self.track_resources(|t| {
             ResourceTracker::insert_handle(&mut t.command_lists, &mut t.stats.command_lists, id);
         });
@@ -389,27 +399,30 @@ impl HostGpu for SessionHostGpu {
     }
 
     fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
-        self.require_inner()?.begin_command_list(list)
+        self.require_inner("begin_command_list")?
+            .begin_command_list(list)
     }
 
     fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
-        self.require_inner()?.end_command_list(list)
+        self.require_inner("end_command_list")?
+            .end_command_list(list)
     }
 
     fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
-        self.require_inner()?.reset_command_list(list)
+        self.require_inner("reset_command_list")?
+            .reset_command_list(list)
     }
 
     fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
-        self.require_inner()?.barriers(list, barriers)
+        self.require_inner("barriers")?.barriers(list, barriers)
     }
 
     fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
-        self.require_inner()?.copy_buffer(list, copy)
+        self.require_inner("copy_buffer")?.copy_buffer(list, copy)
     }
 
     fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
-        self.require_inner()?.copy_texture(list, copy)
+        self.require_inner("copy_texture")?.copy_texture(list, copy)
     }
 
     fn copy_buffer_to_texture(
@@ -417,7 +430,8 @@ impl HostGpu for SessionHostGpu {
         list: CommandListId,
         copy: &BufferTextureCopy,
     ) -> GpuResult<()> {
-        self.require_inner()?.copy_buffer_to_texture(list, copy)
+        self.require_inner("copy_buffer_to_texture")?
+            .copy_buffer_to_texture(list, copy)
     }
 
     fn copy_texture_to_buffer(
@@ -425,7 +439,8 @@ impl HostGpu for SessionHostGpu {
         list: CommandListId,
         copy: &BufferTextureCopy,
     ) -> GpuResult<()> {
-        self.require_inner()?.copy_texture_to_buffer(list, copy)
+        self.require_inner("copy_texture_to_buffer")?
+            .copy_texture_to_buffer(list, copy)
     }
 
     fn clear_render_target(
@@ -434,7 +449,8 @@ impl HostGpu for SessionHostGpu {
         view: TextureViewId,
         color: [f32; 4],
     ) -> GpuResult<()> {
-        self.require_inner()?.clear_render_target(list, view, color)
+        self.require_inner("clear_render_target")?
+            .clear_render_target(list, view, color)
     }
 
     fn clear_depth_stencil(
@@ -444,24 +460,27 @@ impl HostGpu for SessionHostGpu {
         depth: f32,
         stencil: u8,
     ) -> GpuResult<()> {
-        self.require_inner()?
+        self.require_inner("clear_depth_stencil")?
             .clear_depth_stencil(list, view, depth, stencil)
     }
 
     fn begin_render_pass(&self, list: CommandListId, desc: &RenderPassDesc<'_>) -> GpuResult<()> {
-        self.require_inner()?.begin_render_pass(list, desc)
+        self.require_inner("begin_render_pass")?
+            .begin_render_pass(list, desc)
     }
 
     fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
-        self.require_inner()?.end_render_pass(list)
+        self.require_inner("end_render_pass")?.end_render_pass(list)
     }
 
     fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
-        self.require_inner()?.set_viewports(list, viewports)
+        self.require_inner("set_viewports")?
+            .set_viewports(list, viewports)
     }
 
     fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
-        self.require_inner()?.set_scissors(list, scissors)
+        self.require_inner("set_scissors")?
+            .set_scissors(list, scissors)
     }
 
     fn bind_graphics_pipeline(
@@ -469,7 +488,8 @@ impl HostGpu for SessionHostGpu {
         list: CommandListId,
         pipeline: GraphicsPipelineId,
     ) -> GpuResult<()> {
-        self.require_inner()?.bind_graphics_pipeline(list, pipeline)
+        self.require_inner("bind_graphics_pipeline")?
+            .bind_graphics_pipeline(list, pipeline)
     }
 
     fn bind_compute_pipeline(
@@ -477,7 +497,8 @@ impl HostGpu for SessionHostGpu {
         list: CommandListId,
         pipeline: ComputePipelineId,
     ) -> GpuResult<()> {
-        self.require_inner()?.bind_compute_pipeline(list, pipeline)
+        self.require_inner("bind_compute_pipeline")?
+            .bind_compute_pipeline(list, pipeline)
     }
 
     fn set_root_constants(
@@ -485,7 +506,8 @@ impl HostGpu for SessionHostGpu {
         list: CommandListId,
         constants: RootConstants<'_>,
     ) -> GpuResult<()> {
-        self.require_inner()?.set_root_constants(list, constants)
+        self.require_inner("set_root_constants")?
+            .set_root_constants(list, constants)
     }
 
     fn set_root_descriptor(
@@ -493,7 +515,8 @@ impl HostGpu for SessionHostGpu {
         list: CommandListId,
         descriptor: RootDescriptor,
     ) -> GpuResult<()> {
-        self.require_inner()?.set_root_descriptor(list, descriptor)
+        self.require_inner("set_root_descriptor")?
+            .set_root_descriptor(list, descriptor)
     }
 
     fn set_descriptor_table(
@@ -501,7 +524,8 @@ impl HostGpu for SessionHostGpu {
         list: CommandListId,
         table: DescriptorTable<'_>,
     ) -> GpuResult<()> {
-        self.require_inner()?.set_descriptor_table(list, table)
+        self.require_inner("set_descriptor_table")?
+            .set_descriptor_table(list, table)
     }
 
     fn set_vertex_buffers(
@@ -510,30 +534,33 @@ impl HostGpu for SessionHostGpu {
         first_slot: u32,
         views: &[VertexBufferView],
     ) -> GpuResult<()> {
-        self.require_inner()?
+        self.require_inner("set_vertex_buffers")?
             .set_vertex_buffers(list, first_slot, views)
     }
 
     fn set_index_buffer(&self, list: CommandListId, view: IndexBufferView) -> GpuResult<()> {
-        self.require_inner()?.set_index_buffer(list, view)
+        self.require_inner("set_index_buffer")?
+            .set_index_buffer(list, view)
     }
 
     fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
-        self.require_inner()?.draw(list, args)
+        self.require_inner("draw")?.draw(list, args)
     }
 
     fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
-        self.require_inner()?.draw_indexed(list, args)
+        self.require_inner("draw_indexed")?.draw_indexed(list, args)
     }
 
     fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
-        self.require_inner()?.dispatch(list, args)
+        self.require_inner("dispatch")?.dispatch(list, args)
     }
 
     // ── fences and submission ────────────────────────────────────────────────
 
     fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
-        let id = self.require_inner()?.create_fence(initial_value)?;
+        let id = self
+            .require_inner("create_fence")?
+            .create_fence(initial_value)?;
         self.track_resources(|t| {
             ResourceTracker::insert_handle(&mut t.fences, &mut t.stats.fences, id);
         });
@@ -550,29 +577,32 @@ impl HostGpu for SessionHostGpu {
     }
 
     fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
-        self.require_inner()?.fence_value(fence)
+        self.require_inner("fence_value")?.fence_value(fence)
     }
 
     fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
-        self.require_inner()?.submit(desc)
+        self.require_inner("submit")?.submit(desc)
     }
 
     fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
-        self.require_inner()?.wait_fence(fence, value, timeout_ns)
+        self.require_inner("wait_fence")?
+            .wait_fence(fence, value, timeout_ns)
     }
 
     fn signal_fence(&self, fence: FenceId, value: u64) -> GpuResult<()> {
-        self.require_inner()?.signal_fence(fence, value)
+        self.require_inner("signal_fence")?
+            .signal_fence(fence, value)
     }
 
     fn wait_idle(&self) -> GpuResult<()> {
-        self.require_inner()?.wait_idle()
+        self.require_inner("wait_idle")?.wait_idle()
     }
 
     // ── swapchain ────────────────────────────────────────────────────────────
 
     fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
-        self.require_inner()?.create_swapchain(desc)
+        self.require_inner("create_swapchain")?
+            .create_swapchain(desc)
     }
 
     fn destroy_swapchain(&self, swapchain: SwapchainId) {
@@ -582,7 +612,8 @@ impl HostGpu for SessionHostGpu {
     }
 
     fn swapchain_info(&self, swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
-        self.require_inner()?.swapchain_info(swapchain)
+        self.require_inner("swapchain_info")?
+            .swapchain_info(swapchain)
     }
 
     fn acquire_next_image(
@@ -590,12 +621,12 @@ impl HostGpu for SessionHostGpu {
         swapchain: SwapchainId,
         timeout_ns: Option<u64>,
     ) -> GpuResult<AcquiredImage> {
-        self.require_inner()?
+        self.require_inner("acquire_next_image")?
             .acquire_next_image(swapchain, timeout_ns)
     }
 
     fn present(&self, swapchain: SwapchainId, image: AcquiredImage) -> GpuResult<PresentResult> {
-        self.require_inner()?.present(swapchain, image)
+        self.require_inner("present")?.present(swapchain, image)
     }
 
     fn resize_swapchain(
@@ -604,28 +635,32 @@ impl HostGpu for SessionHostGpu {
         width: u32,
         height: u32,
     ) -> GpuResult<SwapchainInfo> {
-        self.require_inner()?
+        self.require_inner("resize_swapchain")?
             .resize_swapchain(swapchain, width, height)
     }
 
     // ── indirect draws (RFC 0009) ────────────────────────────────────────────
 
     fn draw_indirect(&self, list: CommandListId, args: IndirectArgs) -> GpuResult<()> {
-        self.require_inner()?.draw_indirect(list, args)
+        self.require_inner("draw_indirect")?
+            .draw_indirect(list, args)
     }
 
     fn draw_indexed_indirect(&self, list: CommandListId, args: IndirectArgs) -> GpuResult<()> {
-        self.require_inner()?.draw_indexed_indirect(list, args)
+        self.require_inner("draw_indexed_indirect")?
+            .draw_indexed_indirect(list, args)
     }
 
     fn dispatch_indirect(&self, list: CommandListId, address: GpuAddress) -> GpuResult<()> {
-        self.require_inner()?.dispatch_indirect(list, address)
+        self.require_inner("dispatch_indirect")?
+            .dispatch_indirect(list, address)
     }
 
     // ── queries and timestamps (RFC 0009) ────────────────────────────────────
 
     fn create_query_heap(&self, desc: &QueryHeapDesc) -> GpuResult<QueryHeapId> {
-        self.require_inner()?.create_query_heap(desc)
+        self.require_inner("create_query_heap")?
+            .create_query_heap(desc)
     }
 
     fn destroy_query_heap(&self, heap: QueryHeapId) {
@@ -635,15 +670,18 @@ impl HostGpu for SessionHostGpu {
     }
 
     fn reset_queries(&self, list: CommandListId, range: QueryRange) -> GpuResult<()> {
-        self.require_inner()?.reset_queries(list, range)
+        self.require_inner("reset_queries")?
+            .reset_queries(list, range)
     }
 
     fn begin_query(&self, list: CommandListId, heap: QueryHeapId, index: u32) -> GpuResult<()> {
-        self.require_inner()?.begin_query(list, heap, index)
+        self.require_inner("begin_query")?
+            .begin_query(list, heap, index)
     }
 
     fn end_query(&self, list: CommandListId, heap: QueryHeapId, index: u32) -> GpuResult<()> {
-        self.require_inner()?.end_query(list, heap, index)
+        self.require_inner("end_query")?
+            .end_query(list, heap, index)
     }
 
     fn resolve_queries(
@@ -652,18 +690,19 @@ impl HostGpu for SessionHostGpu {
         range: QueryRange,
         destination: GpuAddress,
     ) -> GpuResult<()> {
-        self.require_inner()?
+        self.require_inner("resolve_queries")?
             .resolve_queries(list, range, destination)
     }
 
     fn write_timestamp(&self, list: CommandListId, heap: QueryHeapId, index: u32) -> GpuResult<()> {
-        self.require_inner()?.write_timestamp(list, heap, index)
+        self.require_inner("write_timestamp")?
+            .write_timestamp(list, heap, index)
     }
 
     // ── mesh shaders (RFC 0009 / RFC 0014) ───────────────────────────────────
 
     fn create_mesh_pipeline(&self, desc: &MeshPipelineDesc<'_>) -> GpuResult<GraphicsPipelineId> {
-        let inner = self.require_inner()?;
+        let inner = self.require_inner("create_mesh_pipeline")?;
         let _in_flight = InFlightCompileGuard::enter(&self.in_flight_compiles);
         let id = inner.create_mesh_pipeline(desc)?;
         self.pipeline_creations.fetch_add(1, Ordering::Release);
@@ -678,14 +717,15 @@ impl HostGpu for SessionHostGpu {
     }
 
     fn draw_mesh_tasks(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
-        self.require_inner()?.draw_mesh_tasks(list, args)
+        self.require_inner("draw_mesh_tasks")?
+            .draw_mesh_tasks(list, args)
     }
 
     fn create_mesh_pipeline_ex(
         &self,
         desc: &MeshPipelineDescEx<'_>,
     ) -> GpuResult<GraphicsPipelineId> {
-        let inner = self.require_inner()?;
+        let inner = self.require_inner("create_mesh_pipeline_ex")?;
         let _in_flight = InFlightCompileGuard::enter(&self.in_flight_compiles);
         let id = inner.create_mesh_pipeline_ex(desc)?;
         self.pipeline_creations.fetch_add(1, Ordering::Release);
@@ -700,13 +740,16 @@ impl HostGpu for SessionHostGpu {
     }
 
     fn draw_mesh_tasks_indirect(&self, list: CommandListId, args: IndirectArgs) -> GpuResult<()> {
-        self.require_inner()?.draw_mesh_tasks_indirect(list, args)
+        self.require_inner("draw_mesh_tasks_indirect")?
+            .draw_mesh_tasks_indirect(list, args)
     }
 
     // ── sparse resources (RFC 0009) ──────────────────────────────────────────
 
     fn create_reserved_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
-        let id = self.require_inner()?.create_reserved_buffer(desc)?;
+        let id = self
+            .require_inner("create_reserved_buffer")?
+            .create_reserved_buffer(desc)?;
         self.track_resources(|t| {
             t.insert_buffer(id, desc.size, BufferResidencyKind::Allocated);
         });
@@ -714,7 +757,9 @@ impl HostGpu for SessionHostGpu {
     }
 
     fn create_reserved_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
-        let id = self.require_inner()?.create_reserved_texture(desc)?;
+        let id = self
+            .require_inner("create_reserved_texture")?
+            .create_reserved_texture(desc)?;
         let estimated_bytes = estimate_texture_bytes(desc);
         self.track_resources(|t| {
             ResourceTracker::insert_sized(
@@ -730,7 +775,8 @@ impl HostGpu for SessionHostGpu {
     }
 
     fn create_tile_pool(&self, desc: &TilePoolDesc) -> GpuResult<TilePoolId> {
-        self.require_inner()?.create_tile_pool(desc)
+        self.require_inner("create_tile_pool")?
+            .create_tile_pool(desc)
     }
 
     fn destroy_tile_pool(&self, pool: TilePoolId) {
@@ -740,29 +786,31 @@ impl HostGpu for SessionHostGpu {
     }
 
     fn update_tile_mappings(&self, mappings: &[TileMapping]) -> GpuResult<()> {
-        self.require_inner()?.update_tile_mappings(mappings)
+        self.require_inner("update_tile_mappings")?
+            .update_tile_mappings(mappings)
     }
 
     // ── global barriers (RFC 0010) ───────────────────────────────────────────
 
     fn global_barriers(&self, list: CommandListId, barriers: &[GlobalBarrier]) -> GpuResult<()> {
-        self.require_inner()?.global_barriers(list, barriers)
+        self.require_inner("global_barriers")?
+            .global_barriers(list, barriers)
     }
 
     // ── memory commands (RFC 0010) ───────────────────────────────────────────
 
     fn copy_memory(&self, list: CommandListId, copy: MemoryCopy) -> GpuResult<()> {
-        self.require_inner()?.copy_memory(list, copy)
+        self.require_inner("copy_memory")?.copy_memory(list, copy)
     }
 
     fn write_value(&self, list: CommandListId, write: ValueWrite) -> GpuResult<()> {
-        self.require_inner()?.write_value(list, write)
+        self.require_inner("write_value")?.write_value(list, write)
     }
 
     // ── value waits (RFC 0010) ───────────────────────────────────────────────
 
     fn wait_value(&self, list: CommandListId, wait: ValueWait) -> GpuResult<()> {
-        self.require_inner()?.wait_value(list, wait)
+        self.require_inner("wait_value")?.wait_value(list, wait)
     }
 
     // ── selective depth/stencil clears ──────────────────────────────────────
@@ -774,7 +822,7 @@ impl HostGpu for SessionHostGpu {
         depth: Option<f32>,
         stencil: Option<u8>,
     ) -> GpuResult<()> {
-        self.require_inner()?
+        self.require_inner("clear_depth_stencil_planes")?
             .clear_depth_stencil_planes(list, view, depth, stencil)
     }
 
@@ -784,7 +832,9 @@ impl HostGpu for SessionHostGpu {
         &self,
         desc: &RootSignatureDescEx<'_>,
     ) -> GpuResult<RootSignatureId> {
-        let id = self.require_inner()?.create_root_signature_ex(desc)?;
+        let id = self
+            .require_inner("create_root_signature_ex")?
+            .create_root_signature_ex(desc)?;
         self.track_resources(|t| {
             ResourceTracker::insert_handle(
                 &mut t.root_signatures,
@@ -802,13 +852,15 @@ impl HostGpu for SessionHostGpu {
         list: CommandListId,
         heaps: &[DescriptorHeapId],
     ) -> GpuResult<()> {
-        self.require_inner()?.set_descriptor_heaps(list, heaps)
+        self.require_inner("set_descriptor_heaps")?
+            .set_descriptor_heaps(list, heaps)
     }
 
     // ── stencil reference ────────────────────────────────────────────────────
 
     fn set_stencil_reference(&self, list: CommandListId, reference: u32) -> GpuResult<()> {
-        self.require_inner()?.set_stencil_reference(list, reference)
+        self.require_inner("set_stencil_reference")?
+            .set_stencil_reference(list, reference)
     }
 
     // ── depth bounds ─────────────────────────────────────────────────────────
@@ -819,7 +871,7 @@ impl HostGpu for SessionHostGpu {
         min_depth: f32,
         max_depth: f32,
     ) -> GpuResult<()> {
-        self.require_inner()?
+        self.require_inner("set_depth_bounds")?
             .set_depth_bounds(list, min_depth, max_depth)
     }
 
@@ -829,7 +881,7 @@ impl HostGpu for SessionHostGpu {
         &self,
         desc: &GraphicsPipelineDescEx<'_>,
     ) -> GpuResult<GraphicsPipelineId> {
-        let inner = self.require_inner()?;
+        let inner = self.require_inner("create_graphics_pipeline_ex")?;
         let _in_flight = InFlightCompileGuard::enter(&self.in_flight_compiles);
         let id = inner.create_graphics_pipeline_ex(desc)?;
         self.pipeline_creations.fetch_add(1, Ordering::Release);
@@ -846,7 +898,8 @@ impl HostGpu for SessionHostGpu {
     // ── blend factor, sparse render targets, multi/counted indirect dispatch ──
 
     fn set_blend_factor(&self, list: CommandListId, factor: [f32; 4]) -> GpuResult<()> {
-        self.require_inner()?.set_blend_factor(list, factor)
+        self.require_inner("set_blend_factor")?
+            .set_blend_factor(list, factor)
     }
 
     fn begin_render_pass_ex(
@@ -854,11 +907,13 @@ impl HostGpu for SessionHostGpu {
         list: CommandListId,
         desc: &RenderPassDescEx<'_>,
     ) -> GpuResult<()> {
-        self.require_inner()?.begin_render_pass_ex(list, desc)
+        self.require_inner("begin_render_pass_ex")?
+            .begin_render_pass_ex(list, desc)
     }
 
     fn dispatch_indirect_ex(&self, list: CommandListId, args: IndirectArgs) -> GpuResult<()> {
-        self.require_inner()?.dispatch_indirect_ex(list, args)
+        self.require_inner("dispatch_indirect_ex")?
+            .dispatch_indirect_ex(list, args)
     }
 
     // ── host memory import ───────────────────────────────────────────────────
@@ -869,7 +924,7 @@ impl HostGpu for SessionHostGpu {
     }
 
     unsafe fn import_host_buffer(&self, desc: &BufferDesc, host_ptr: usize) -> GpuResult<BufferId> {
-        let inner = self.require_inner()?;
+        let inner = self.require_inner("host_memory_import_alignment")?;
         // SAFETY: caller upholds `HostGpu::import_host_buffer` preconditions.
         let id = unsafe { inner.import_host_buffer(desc, host_ptr)? };
         self.track_resources(|t| {
@@ -881,15 +936,17 @@ impl HostGpu for SessionHostGpu {
     // ── placed resources & aliased heaps (RFC 0021) ──────────────────────────
 
     fn buffer_memory_requirements(&self, desc: &BufferDesc) -> GpuResult<MemoryRequirements> {
-        self.require_inner()?.buffer_memory_requirements(desc)
+        self.require_inner("buffer_memory_requirements")?
+            .buffer_memory_requirements(desc)
     }
 
     fn texture_memory_requirements(&self, desc: &TextureDesc) -> GpuResult<MemoryRequirements> {
-        self.require_inner()?.texture_memory_requirements(desc)
+        self.require_inner("texture_memory_requirements")?
+            .texture_memory_requirements(desc)
     }
 
     fn create_heap(&self, desc: &MemoryHeapDesc) -> GpuResult<HeapId> {
-        let id = self.require_inner()?.create_heap(desc)?;
+        let id = self.require_inner("create_heap")?.create_heap(desc)?;
         self.track_resources(|t| {
             ResourceTracker::insert_sized(
                 &mut t.heaps,
@@ -924,7 +981,7 @@ impl HostGpu for SessionHostGpu {
         desc: &BufferDesc,
     ) -> GpuResult<BufferId> {
         let id = self
-            .require_inner()?
+            .require_inner("create_placed_buffer")?
             .create_placed_buffer(heap, offset, desc)?;
         // Placed buffers share backing memory with `heap` (already counted in `live_heap_bytes`).
         self.track_resources(|t| {
@@ -940,7 +997,7 @@ impl HostGpu for SessionHostGpu {
         desc: &TextureDesc,
     ) -> GpuResult<TextureId> {
         let id = self
-            .require_inner()?
+            .require_inner("create_placed_texture")?
             .create_placed_texture(heap, offset, desc)?;
         // Placed textures share backing memory with `heap` (already counted in `live_heap_bytes`).
         self.track_resources(|t| {
@@ -959,11 +1016,12 @@ impl HostGpu for SessionHostGpu {
     // ── transfer clears and resolve ──────────────────────────────────────────
 
     fn resolve_texture(&self, list: CommandListId, resolve: &TextureResolve) -> GpuResult<()> {
-        self.require_inner()?.resolve_texture(list, resolve)
+        self.require_inner("resolve_texture")?
+            .resolve_texture(list, resolve)
     }
 
     fn fill_buffer(&self, list: CommandListId, fill: &BufferFill) -> GpuResult<()> {
-        self.require_inner()?.fill_buffer(list, fill)
+        self.require_inner("fill_buffer")?.fill_buffer(list, fill)
     }
 
     fn clear_color_texture(
@@ -973,7 +1031,7 @@ impl HostGpu for SessionHostGpu {
         subresource: SubresourceRange,
         color: ClearColor,
     ) -> GpuResult<()> {
-        self.require_inner()?
+        self.require_inner("clear_color_texture")?
             .clear_color_texture(list, texture, subresource, color)
     }
 

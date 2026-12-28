@@ -857,6 +857,7 @@ fn recording_draw_diag_info_snapshots_bound_state() {
         compute_pso_bvh_telemetry_root_param: None,
         recorded_rt_timestamps: Vec::new(),
         recorded_traversal_roots: Vec::new(),
+        telemetry_shaders: Vec::new(),
         pending_va_table_uploads: Vec::new(),
         loop3_scans: Default::default(),
         oldest_va_table_shadow_generation: None,

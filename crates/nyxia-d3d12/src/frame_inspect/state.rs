@@ -455,6 +455,8 @@ fn on_frame_presented(
             active.begin_bvh_validation_capture();
             *ACTIVE_CAPTURE.lock().unwrap_or_else(|p| p.into_inner()) = Some(active);
             PHASE.store(PHASE_CAPTURING, Ordering::Release);
+            crate::rt_control::arm_capture_root_dump();
+            crate::rt_control::begin_bvh_counter_capture_window();
             drop(op_guard);
             emit_inspect_line(&format!(
                 "[nyxia-d3d12] frame_inspect action=start frame_index={frame_index}"
@@ -472,6 +474,13 @@ fn on_frame_presented(
             // Release INSPECT_OP_LOCK before GPU readback wait_fence and PNG/JSON file I/O
             // so concurrent present threads never stall behind capture finalization.
             drop(op_guard);
+            if crate::rt_control::take_capture_root_dump_request()
+                && crate::rt_control::rt_diag_validate_env_enabled()
+            {
+                emit_inspect_line(
+                    "[nyxia-rt-validate] tlas_root_dump phase=capture not_taken (no submit with traversal roots during the capture)",
+                );
+            }
             if let Some(cap) = cap {
                 let report = finalize_capture(host, config, cap, end_frame, presented_tex);
                 emit_inspect_line(&format!(

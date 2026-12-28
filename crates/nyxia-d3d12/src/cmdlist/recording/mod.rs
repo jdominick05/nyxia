@@ -1393,6 +1393,10 @@ pub(super) struct Recording {
     /// software traversal dispatches while `NYXIA_RT_DIAG_VALIDATE` is enabled (`#1067`).
     /// Cleared on `Reset` and `ClearState`.
     pub(super) recorded_traversal_roots: Vec<u64>,
+    /// Telemetry-instrumented compute shaders this list dispatches, recorded while
+    /// `NYXIA_RT_BVH_TELEMETRY` is active. Cleared by `Reset` only, because `ClearState` keeps the
+    /// recorded dispatches.
+    pub(super) telemetry_shaders: Vec<crate::rt_control::TelemetryShader>,
     /// Last `ShadowArenaOwner::generation()` flushed to compute root descriptors on this
     /// recording (`#1015`). Cleared on `Reset` and `ClearState`.
     pub(super) last_shadow_generation: u64,

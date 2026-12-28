@@ -428,6 +428,9 @@ pub(crate) struct BvhValidationSummary {
     /// Supported-tag child pointers extending genuinely past the remaining allocation extent.
     #[serde(default)]
     pub(crate) invalid_outside_allocation: u64,
+    /// Subranges recognised as headers and not walked.
+    #[serde(default)]
+    pub(crate) header_subranges: u64,
 }
 
 impl BvhValidationSummary {
@@ -451,6 +454,7 @@ impl BvhValidationSummary {
             invalid_outside_sampled_window: snap.invalid_outside_sampled_window,
             invalid_arithmetic_overflow: snap.invalid_arithmetic_overflow,
             invalid_outside_allocation: snap.invalid_outside_allocation,
+            header_subranges: snap.header_subranges,
         }
     }
 }
@@ -537,6 +541,8 @@ pub(crate) struct BvhTraversalValidateSummary {
     pub(crate) tlas_root_zeroed: u64,
     #[serde(default)]
     pub(crate) tlas_root_inverted_aabb: u64,
+    #[serde(default)]
+    pub(crate) tlas_root_header: u64,
     // Stage 2: TLAS Internal
     #[serde(default)]
     pub(crate) tlas_box16_nodes: u64,
@@ -573,6 +579,8 @@ pub(crate) struct BvhTraversalValidateSummary {
     #[serde(default)]
     pub(crate) blas_root_inverted_aabb: u64,
     #[serde(default)]
+    pub(crate) blas_root_header: u64,
+    #[serde(default)]
     pub(crate) blas_box_inverted_aabb: u64,
     #[serde(default)]
     pub(crate) blas_child_unmapped: u64,
@@ -595,6 +603,7 @@ impl BvhTraversalValidateSummary {
             tlas_root_unmapped: snap.tlas_root_unmapped,
             tlas_root_zeroed: snap.tlas_root_zeroed,
             tlas_root_inverted_aabb: snap.tlas_root_inverted_aabb,
+            tlas_root_header: snap.tlas_root_header,
             tlas_box16_nodes: snap.tlas_box16_nodes,
             tlas_box32_nodes: snap.tlas_box32_nodes,
             tlas_box_inverted_aabb: snap.tlas_box_inverted_aabb,
@@ -611,6 +620,7 @@ impl BvhTraversalValidateSummary {
             instance_blas_zeroed: snap.instance_blas_zeroed,
             unique_blas_reached: snap.unique_blas_reached,
             blas_root_inverted_aabb: snap.blas_root_inverted_aabb,
+            blas_root_header: snap.blas_root_header,
             blas_box_inverted_aabb: snap.blas_box_inverted_aabb,
             blas_child_unmapped: snap.blas_child_unmapped,
             blas_child_zeroed: snap.blas_child_zeroed,
