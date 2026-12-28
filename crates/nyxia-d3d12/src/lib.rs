@@ -170,3 +170,4 @@ pub use shader_disk_cache::{
     inspect_shader_cache_header, load_shader_cache_from_path, save_shader_cache_to_path,
     sibling_shader_cache_path, sibling_shader_cache_wal_path,
 };
+pub use shader_mem_cache::{ShaderCacheCompiledSnapshot, ShaderCacheEntriesSnapshot};
