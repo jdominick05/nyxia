@@ -40,6 +40,18 @@ pub(super) enum RecordedQueryOp {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RecordedCmdEvent {
+    WriteTimestamp(u32),
+    ResolveQueries,
+    CopyTexture { src: TextureId, dst: TextureId },
+    CopyBufferToTexture,
+    BeginRenderPass(LoadOp),
+    EndRenderPass,
+    Draw,
+    DrawIndexed(u32),
+}
+
 /// Test stub wrapping [`MockHost`] with a working single-plane swapchain and call counters.
 pub(super) struct StubSwapchainHost {
     mock: MockHost,
@@ -51,6 +63,8 @@ pub(super) struct StubSwapchainHost {
     pub(super) copy_texture_calls: AtomicU32,
     pub(super) copy_buffer_to_texture_calls: AtomicU32,
     pub(super) draw_calls: AtomicU32,
+    pub(super) draw_indexed_calls: AtomicU32,
+    pub(super) create_buffer_calls: AtomicU32,
     pub(super) acquire_calls: AtomicU32,
     pub(super) present_calls: AtomicU32,
     pub(super) resize_calls: AtomicU32,
@@ -84,6 +98,9 @@ pub(super) struct StubSwapchainHost {
     pub(super) created_texture_formats: Mutex<Vec<Format>>,
     pub(super) recorded_barriers: Mutex<Vec<(TextureId, ResourceState, ResourceState)>>,
     pub(super) recorded_texture_copies: Mutex<Vec<(TextureId, TextureId)>>,
+    pub(super) recorded_buffer_to_texture_copies:
+        Mutex<Vec<gantry_host_api::command::BufferTextureCopy>>,
+    pub(super) recorded_cmd_events: Mutex<Vec<RecordedCmdEvent>>,
     pub(super) recorded_render_pass_loads: Mutex<Vec<LoadOp>>,
     pub(super) recorded_blend_states: Mutex<Vec<BlendState>>,
     pub(super) recorded_viewports: Mutex<Vec<Viewport>>,
@@ -145,6 +162,8 @@ impl StubSwapchainHost {
             copy_texture_calls: AtomicU32::new(0),
             copy_buffer_to_texture_calls: AtomicU32::new(0),
             draw_calls: AtomicU32::new(0),
+            draw_indexed_calls: AtomicU32::new(0),
+            create_buffer_calls: AtomicU32::new(0),
             acquire_calls: AtomicU32::new(0),
             present_calls: AtomicU32::new(0),
             resize_calls: AtomicU32::new(0),
@@ -178,6 +197,8 @@ impl StubSwapchainHost {
             created_texture_formats: Mutex::new(Vec::new()),
             recorded_barriers: Mutex::new(Vec::new()),
             recorded_texture_copies: Mutex::new(Vec::new()),
+            recorded_buffer_to_texture_copies: Mutex::new(Vec::new()),
+            recorded_cmd_events: Mutex::new(Vec::new()),
             recorded_render_pass_loads: Mutex::new(Vec::new()),
             recorded_blend_states: Mutex::new(Vec::new()),
             recorded_viewports: Mutex::new(Vec::new()),
@@ -229,6 +250,7 @@ impl HostGpu for StubSwapchainHost {
         }
         let id = self.mock.create_buffer(desc)?;
         let addr = self.mock.buffer_address(id)?;
+        self.create_buffer_calls.fetch_add(1, Ordering::AcqRel);
         self.live_buffers.fetch_add(1, Ordering::AcqRel);
         self.state
             .lock()
@@ -426,6 +448,13 @@ impl HostGpu for StubSwapchainHost {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .push((copy.src.texture, copy.dst.texture));
+        self.recorded_cmd_events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(RecordedCmdEvent::CopyTexture {
+                src: copy.src.texture,
+                dst: copy.dst.texture,
+            });
         self.mock.copy_texture(list, copy)
     }
     fn copy_buffer_to_texture(
@@ -438,6 +467,14 @@ impl HostGpu for StubSwapchainHost {
         }
         self.copy_buffer_to_texture_calls
             .fetch_add(1, Ordering::AcqRel);
+        self.recorded_buffer_to_texture_copies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(*copy);
+        self.recorded_cmd_events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(RecordedCmdEvent::CopyBufferToTexture);
         self.mock.copy_buffer_to_texture(list, copy)
     }
     fn copy_texture_to_buffer(
@@ -470,6 +507,10 @@ impl HostGpu for StubSwapchainHost {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .push(c.load);
+            self.recorded_cmd_events
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(RecordedCmdEvent::BeginRenderPass(c.load));
         }
         self.state
             .lock()
@@ -479,6 +520,10 @@ impl HostGpu for StubSwapchainHost {
         self.mock.begin_render_pass(list, desc)
     }
     fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+        self.recorded_cmd_events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(RecordedCmdEvent::EndRenderPass);
         self.state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -552,6 +597,10 @@ impl HostGpu for StubSwapchainHost {
     }
     fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
         self.draw_calls.fetch_add(1, Ordering::AcqRel);
+        self.recorded_cmd_events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(RecordedCmdEvent::Draw);
         self.mock.draw(list, args)
     }
     fn draw_indexed(
@@ -559,6 +608,11 @@ impl HostGpu for StubSwapchainHost {
         list: CommandListId,
         args: gantry_host_api::command::DrawIndexedArgs,
     ) -> GpuResult<()> {
+        self.draw_indexed_calls.fetch_add(1, Ordering::AcqRel);
+        self.recorded_cmd_events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(RecordedCmdEvent::DrawIndexed(args.index_count));
         self.mock.draw_indexed(list, args)
     }
     fn dispatch(
@@ -824,6 +878,11 @@ impl HostGpu for StubSwapchainHost {
         }
         st.recorded_query_ops
             .push(RecordedQueryOp::WriteTimestamp { heap, index });
+        drop(st);
+        self.recorded_cmd_events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(RecordedCmdEvent::WriteTimestamp(index));
         Ok(())
     }
     fn resolve_queries(
@@ -873,6 +932,10 @@ impl HostGpu for StubSwapchainHost {
             let pair = st.pending_timestamp_pairs.pop_front();
             (buf_id, offset, pair)
         };
+        self.recorded_cmd_events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(RecordedCmdEvent::ResolveQueries);
         if let Some((t0, t1)) = pair {
             let mut bytes = [0u8; 16];
             bytes[0..8].copy_from_slice(&t0.to_le_bytes());

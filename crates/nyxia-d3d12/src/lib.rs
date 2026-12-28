@@ -104,8 +104,9 @@ pub use frame_inspect::{
     is_capturing as is_frame_inspect_capturing, is_enabled as is_frame_inspect_enabled,
 };
 pub use native_present::{
-    MAX_NATIVE_OVERLAY_LAYERS, NativeOverlayLayer, NativeSwapchainPresenter,
-    compute_letterbox_viewport,
+    MAX_NATIVE_OVERLAY_LAYERS, MAX_OVERLAY_MESH_DRAWS, NativeOverlayLayer,
+    NativeSwapchainPresenter, OverlayAtlasUpdate, OverlayMeshDraw, OverlayMeshFrame,
+    OverlayTextureId, OverlayVertex, compute_letterbox_viewport,
 };
 pub use nobc_fssm::{
     FssmEmitCounters, fssm_bvh_float_mode_requested, fssm_emit_counters,
