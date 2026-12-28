@@ -14,6 +14,7 @@ mod guest_abi;
 
 pub mod allocator;
 pub mod blob;
+pub(crate) mod bytecode_intern;
 pub(crate) mod canonical_registry;
 pub mod cmdlist;
 pub mod com;

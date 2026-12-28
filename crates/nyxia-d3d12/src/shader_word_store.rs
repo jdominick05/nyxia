@@ -4,7 +4,7 @@
 //! invalidate persistent `.spvcache` files.
 
 use std::io::Read;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 #[cfg(doc)]
 use crate::shader::ShaderCache;
@@ -18,6 +18,33 @@ const SPIRV_ZSTD_LEVEL: i32 = 1;
 /// Scratch buffer size used while streaming decompressed SPIR-V bytes.
 const DECOMPRESS_SCRATCH_BYTES: usize = 16 * 1024;
 
+/// Weak memo of one compressed module's words, so hits share the vector a pipeline still holds
+/// instead of decompressing another copy. Clones of a store share the memo. It never keeps words
+/// alive, and its lock covers only the pointer, never decompression.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LiveWords(Arc<Mutex<Weak<Vec<u32>>>>);
+
+impl LiveWords {
+    fn seeded(words: &Arc<Vec<u32>>) -> Self {
+        Self(Arc::new(Mutex::new(Arc::downgrade(words))))
+    }
+
+    fn get(&self) -> Option<Arc<Vec<u32>>> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).upgrade()
+    }
+
+    /// Record freshly decompressed words. If another thread recorded live words first, return
+    /// those and discard `words`.
+    fn publish(&self, words: Arc<Vec<u32>>) -> Arc<Vec<u32>> {
+        let mut slot = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(live) = slot.upgrade() {
+            return live;
+        }
+        *slot = Arc::downgrade(&words);
+        words
+    }
+}
+
 /// In-memory representation of a cached compiled SPIR-V module.
 ///
 /// Modules smaller than [`SPIRV_ZSTD_THRESHOLD_BYTES`] or modules that do not shrink under
@@ -28,6 +55,7 @@ pub(crate) enum SpirvWordStore {
     Zstd {
         compressed: Arc<[u8]>,
         word_count: usize,
+        live: LiveWords,
     },
 }
 
@@ -54,6 +82,7 @@ impl SpirvWordStore {
             Ok(compressed) if compressed.len() < byte_len => Self::Zstd {
                 compressed: Arc::from(compressed.into_boxed_slice()),
                 word_count: words.len(),
+                live: LiveWords::seeded(&words),
             },
             _ => Self::Raw(words),
         }
@@ -61,7 +90,8 @@ impl SpirvWordStore {
 
     /// Materialize the SPIR-V words as an `Arc<Vec<u32>>`.
     ///
-    /// For [`Self::Zstd`], validates the exact decompressed byte length (`word_count * 4`),
+    /// For [`Self::Zstd`], returns the words another holder still has when there are any.
+    /// Otherwise it validates the exact decompressed byte length (`word_count * 4`),
     /// rejects trailing frame bytes, and decodes explicit little-endian `u32` words.
     pub(crate) fn materialize(&self) -> Result<Arc<Vec<u32>>, &'static str> {
         match self {
@@ -69,7 +99,11 @@ impl SpirvWordStore {
             Self::Zstd {
                 compressed,
                 word_count,
+                live,
             } => {
+                if let Some(words) = live.get() {
+                    return Ok(words);
+                }
                 let expected_bytes = word_count
                     .checked_mul(4)
                     .ok_or("SPIR-V word count overflow")?;
@@ -131,7 +165,7 @@ impl SpirvWordStore {
                 for chunk in decoded.chunks_exact(4) {
                     words.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
                 }
-                Ok(Arc::new(words))
+                Ok(live.publish(Arc::new(words)))
             }
         }
     }
@@ -239,11 +273,63 @@ mod tests {
     }
 
     #[test]
+    fn zstd_hits_share_live_words_and_free_them_after_the_last_drop() {
+        let original = Arc::new(repetitive_words(4096, 3));
+        let expected = (*original).clone();
+        let store = SpirvWordStore::from_words(Arc::clone(&original));
+        assert!(store.is_compressed());
+
+        // The words the store was built from are reused while their holder lives.
+        let first = store.materialize().expect("first hit");
+        assert!(Arc::ptr_eq(&first, &original));
+        let built_from = Arc::downgrade(&original);
+        drop((original, first));
+        assert!(
+            built_from.upgrade().is_none(),
+            "the memo must not keep words"
+        );
+
+        // With no holder left, two live hits (one through a cloned store) share one copy.
+        let a = store.materialize().expect("decompress");
+        let b = store.clone().materialize().expect("shared hit");
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(*a, expected);
+
+        let decoded = Arc::downgrade(&a);
+        drop((a, b));
+        assert!(decoded.upgrade().is_none(), "the memo must not keep words");
+        assert_eq!(*store.materialize().expect("later hit"), expected);
+    }
+
+    #[test]
+    fn racing_zstd_hits_settle_on_one_copy() {
+        let expected = repetitive_words(16 * 1024, 4);
+        let store = SpirvWordStore::from_words(Arc::new(expected.clone()));
+        let barrier = std::sync::Barrier::new(8);
+        for _ in 0..16 {
+            let results: Vec<_> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..8)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            barrier.wait();
+                            store.materialize().expect("racing hit")
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            assert!(results.iter().all(|w| Arc::ptr_eq(w, &results[0])));
+            assert_eq!(*results[0], expected);
+        }
+    }
+
+    #[test]
     fn corrupt_or_mismatched_zstd_store_fails_closed() {
         // Garbage frame bytes.
         let garbage = SpirvWordStore::Zstd {
             compressed: Arc::from(b"not-valid-zstd".as_slice()),
             word_count: 1024,
+            live: LiveWords::default(),
         };
         assert!(garbage.materialize().is_err());
 
@@ -254,12 +340,14 @@ mod tests {
         let too_many = SpirvWordStore::Zstd {
             compressed: Arc::clone(&compressed),
             word_count: 1025,
+            live: LiveWords::default(),
         };
         assert!(too_many.materialize().is_err());
 
         let too_few = SpirvWordStore::Zstd {
             compressed: Arc::clone(&compressed),
             word_count: 1023,
+            live: LiveWords::default(),
         };
         assert!(too_few.materialize().is_err());
 
@@ -269,6 +357,7 @@ mod tests {
         let trailing = SpirvWordStore::Zstd {
             compressed: Arc::from(with_trailing.into_boxed_slice()),
             word_count: 1024,
+            live: LiveWords::default(),
         };
         assert!(trailing.materialize().is_err());
     }

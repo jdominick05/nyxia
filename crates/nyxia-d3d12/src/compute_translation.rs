@@ -20,6 +20,7 @@ use std::time::Instant;
 use gantry_host_api::pipeline::ShaderStage;
 use gantry_host_api::{GpuError, GpuResult, HostGpu, RootSignatureId};
 
+use crate::bytecode_intern::SharedBytecode;
 use crate::host_handle::{DeferredHostHandleReaper, OwnedRootSignature};
 use crate::mem_ledger::{PendingBlobCharge, SpirvCharge};
 use crate::pipeline::{ComputeSpirvMeta, parse_compute_spirv_meta_with_roots};
@@ -123,7 +124,7 @@ pub(crate) struct ComputeMaterializerContext {
 /// Everything required to translate a compute shader after `CreateComputePipelineState` returned.
 pub(crate) struct PendingComputeTranslation {
     /// Owned copy of the guest bytecode (the guest slice cannot outlive `Create*`).
-    pub(crate) raw_bytecode: Arc<[u8]>,
+    pub(crate) raw_bytecode: SharedBytecode,
     /// Base (pre-augmentation) root-signature layout the shader is translated against.
     pub(crate) rs_meta: NyrsRootSignature,
     /// Captured device context.
