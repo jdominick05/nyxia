@@ -14,6 +14,7 @@
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -55,6 +56,9 @@ const DEFAULT_RECONNECT_INITIAL: Duration = Duration::from_secs(15);
 const DEFAULT_RECONNECT_MAX: Duration = Duration::from_secs(60);
 /// Periodic connection liveness probe cadence while idle so mid-game Discord restarts recover.
 const DEFAULT_PING_INTERVAL: Duration = Duration::from_secs(15);
+/// Per-operation IPC read/write timeout so a stalled Discord client can never wedge the worker.
+#[cfg(any(windows, target_os = "linux"))]
+const DEFAULT_IPC_IO_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Current Unix timestamp in whole seconds (used for `timestamps.start`).
 #[must_use]
@@ -353,18 +357,411 @@ impl<T: Read + Write + Send> IpcStream for T {}
 /// Factory that connects to the local Discord IPC endpoint (pipes `0..=9`).
 pub type IpcConnector = Box<dyn FnMut() -> io::Result<Box<dyn IpcStream>> + Send>;
 
+/// Cross-platform cancellation signal used to interrupt an in-flight blocking IPC read/write
+/// immediately when the user switches Rich Presence `Off` or closes Nyxia while Discord is hung.
+struct IpcCancelSignal {
+    cancelled: AtomicBool,
+    #[cfg(windows)]
+    event: windows_sys::Win32::Foundation::HANDLE,
+    #[cfg(target_os = "linux")]
+    shutdown_hook: Mutex<Option<Box<dyn Fn() + Send>>>,
+}
+
+// SAFETY: Win32 event handles (`SetEvent`, `ResetEvent`, `WaitForMultipleObjects`, `CloseHandle`)
+// are explicitly thread-safe, and on non-Windows targets all fields are `Send + Sync`.
+unsafe impl Send for IpcCancelSignal {}
+unsafe impl Sync for IpcCancelSignal {}
+
+impl IpcCancelSignal {
+    fn new() -> Self {
+        #[cfg(windows)]
+        let event = unsafe { win_ipc::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        Self {
+            cancelled: AtomicBool::new(false),
+            #[cfg(windows)]
+            event,
+            #[cfg(target_os = "linux")]
+            shutdown_hook: Mutex::new(None),
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn trigger(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        #[cfg(windows)]
+        if !self.event.is_null() {
+            // SAFETY: `self.event` is a valid manual-reset Win32 event owned by `self`.
+            unsafe {
+                win_ipc::SetEvent(self.event);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(hook) = self
+            .shutdown_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            hook();
+        }
+    }
+
+    fn reset(&self) {
+        self.cancelled.store(false, Ordering::Release);
+        #[cfg(windows)]
+        if !self.event.is_null() {
+            // SAFETY: `self.event` is a valid manual-reset Win32 event owned by `self`.
+            unsafe {
+                win_ipc::ResetEvent(self.event);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_shutdown_hook(&self, hook: Option<Box<dyn Fn() + Send>>) {
+        let mut slot = self.shutdown_hook.lock().unwrap_or_else(|p| p.into_inner());
+        *slot = hook;
+        if self.is_cancelled()
+            && let Some(h) = slot.as_ref()
+        {
+            h();
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn clear_hook(&self) {}
+
+    #[cfg(target_os = "linux")]
+    fn clear_hook(&self) {
+        self.set_shutdown_hook(None);
+    }
+}
+
 #[cfg(windows)]
-fn default_ipc_connector() -> IpcConnector {
-    Box::new(|| {
+impl Drop for IpcCancelSignal {
+    fn drop(&mut self) {
+        if !self.event.is_null() {
+            // SAFETY: `self.event` was created by `CreateEventW` and is owned exclusively by `self`.
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.event);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod win_ipc {
+    use std::ffi::c_void;
+    use std::io::{self, Read, Write};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED,
+        ERROR_PIPE_NOT_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+        WAIT_TIMEOUT,
+    };
+
+    use super::IpcCancelSignal;
+
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+
+    #[repr(C)]
+    pub(super) struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: HANDLE,
+    }
+
+    impl Overlapped {
+        fn with_event(h_event: HANDLE) -> Self {
+            Self {
+                internal: 0,
+                internal_high: 0,
+                offset: 0,
+                offset_high: 0,
+                h_event,
+            }
+        }
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub(super) fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: HANDLE,
+        ) -> HANDLE;
+        pub(super) fn CreateEventW(
+            lp_event_attributes: *const c_void,
+            b_manual_reset: i32,
+            b_initial_state: i32,
+            lp_name: *const u16,
+        ) -> HANDLE;
+        pub(super) fn SetEvent(h_event: HANDLE) -> i32;
+        pub(super) fn ResetEvent(h_event: HANDLE) -> i32;
+        fn WaitForMultipleObjects(
+            n_count: u32,
+            lp_handles: *const HANDLE,
+            b_wait_all: i32,
+            dw_milliseconds: u32,
+        ) -> u32;
+        fn ReadFile(
+            h_file: HANDLE,
+            lp_buffer: *mut c_void,
+            n_number_of_bytes_to_read: u32,
+            lp_number_of_bytes_read: *mut u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+        fn WriteFile(
+            h_file: HANDLE,
+            lp_buffer: *const u8,
+            n_number_of_bytes_to_write: u32,
+            lp_number_of_bytes_written: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> i32;
+        fn GetOverlappedResult(
+            h_file: HANDLE,
+            lp_overlapped: *const Overlapped,
+            lp_number_of_bytes_transferred: *mut u32,
+            b_wait: i32,
+        ) -> i32;
+        fn CancelIoEx(h_file: HANDLE, lp_overlapped: *const Overlapped) -> i32;
+    }
+
+    /// Named-pipe client using Win32 `FILE_FLAG_OVERLAPPED` I/O with bounded per-operation
+    /// timeouts and immediate cancellation via [`IpcCancelSignal`].
+    pub(super) struct WindowsOverlappedPipe {
+        pipe: HANDLE,
+        io_event: HANDLE,
+        io_timeout: Duration,
+        cancel: Arc<IpcCancelSignal>,
+    }
+
+    // SAFETY: Win32 file and event handles are safe to move across threads; `WindowsOverlappedPipe`
+    // is never accessed concurrently from multiple threads (`&mut self` for Read/Write).
+    unsafe impl Send for WindowsOverlappedPipe {}
+
+    impl WindowsOverlappedPipe {
+        pub(super) fn connect_path(
+            path: &str,
+            io_timeout: Duration,
+            cancel: Arc<IpcCancelSignal>,
+        ) -> io::Result<Self> {
+            let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+            // SAFETY: `wide` is NUL-terminated UTF-16 valid for the call.
+            let pipe = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    0,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED,
+                    std::ptr::null_mut(),
+                )
+            };
+            if pipe == INVALID_HANDLE_VALUE || pipe.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: Creating an unnamed manual-reset event requires no external pointers.
+            let io_event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            if io_event.is_null() {
+                let err = io::Error::last_os_error();
+                // SAFETY: `pipe` was just opened by `CreateFileW`.
+                unsafe {
+                    CloseHandle(pipe);
+                }
+                return Err(err);
+            }
+            Ok(Self {
+                pipe,
+                io_event,
+                io_timeout,
+                cancel,
+            })
+        }
+
+        fn wait_pending(&self, overlapped: &mut Overlapped, is_read: bool) -> io::Result<usize> {
+            let timeout_ms = u32::try_from(self.io_timeout.as_millis()).unwrap_or(u32::MAX - 1);
+            let mut handles = [self.io_event, std::ptr::null_mut()];
+            let count = if !self.cancel.event.is_null() {
+                handles[1] = self.cancel.event;
+                2
+            } else {
+                1
+            };
+            // SAFETY: `handles[..count]` are valid waitable event handles alive for this call.
+            let wait_res =
+                unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, timeout_ms) };
+            let mut transferred: u32 = 0;
+            if wait_res == WAIT_OBJECT_0 {
+                // SAFETY: `self.pipe` and `overlapped` are valid; `bWait = 1` ensures completion.
+                let ok = unsafe { GetOverlappedResult(self.pipe, overlapped, &mut transferred, 1) };
+                if ok != 0 {
+                    return Ok(transferred as usize);
+                }
+                let err_code = unsafe { GetLastError() };
+                if is_read
+                    && (err_code == ERROR_BROKEN_PIPE || err_code == ERROR_PIPE_NOT_CONNECTED)
+                {
+                    return Ok(0);
+                }
+                return Err(io::Error::from_raw_os_error(err_code as i32));
+            }
+
+            // Timeout, cancellation, or wait failure: cancel this specific overlapped request and
+            // wait for kernel completion via `GetOverlappedResult(..., TRUE)` BEFORE returning so
+            // the kernel never writes to stack `overlapped` or caller's buffer after return.
+            // SAFETY: `self.pipe` and `overlapped` remain live until `GetOverlappedResult` returns.
+            unsafe {
+                let _ = CancelIoEx(self.pipe, overlapped);
+                let _ = GetOverlappedResult(self.pipe, overlapped, &mut transferred, 1);
+            }
+            if wait_res == WAIT_OBJECT_0 + 1 || self.cancel.is_cancelled() {
+                Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Discord IPC cancelled",
+                ))
+            } else if wait_res == WAIT_TIMEOUT {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Discord IPC operation timed out",
+                ))
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+    }
+
+    impl Read for WindowsOverlappedPipe {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            if self.cancel.is_cancelled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Discord IPC cancelled",
+                ));
+            }
+            let to_read = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+            // SAFETY: `self.io_event` is a valid manual-reset event owned by `self`.
+            unsafe {
+                ResetEvent(self.io_event);
+            }
+            let mut overlapped = Overlapped::with_event(self.io_event);
+            let mut read_bytes: u32 = 0;
+            // SAFETY: `buf` and `overlapped` remain pinned on stack until synchronous completion
+            // or `wait_pending` finishes `GetOverlappedResult(..., TRUE)`.
+            let ok = unsafe {
+                ReadFile(
+                    self.pipe,
+                    buf.as_mut_ptr().cast::<c_void>(),
+                    to_read,
+                    &mut read_bytes,
+                    &mut overlapped,
+                )
+            };
+            if ok != 0 {
+                return Ok(read_bytes as usize);
+            }
+            let err_code = unsafe { GetLastError() };
+            match err_code {
+                ERROR_IO_PENDING => self.wait_pending(&mut overlapped, true),
+                ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED => Ok(0),
+                ERROR_OPERATION_ABORTED => Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Discord IPC read aborted",
+                )),
+                _ => Err(io::Error::from_raw_os_error(err_code as i32)),
+            }
+        }
+    }
+
+    impl Write for WindowsOverlappedPipe {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            if self.cancel.is_cancelled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Discord IPC cancelled",
+                ));
+            }
+            let to_write = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+            // SAFETY: `self.io_event` is a valid manual-reset event owned by `self`.
+            unsafe {
+                ResetEvent(self.io_event);
+            }
+            let mut overlapped = Overlapped::with_event(self.io_event);
+            let mut written_bytes: u32 = 0;
+            // SAFETY: `buf` and `overlapped` remain pinned on stack until synchronous completion
+            // or `wait_pending` finishes `GetOverlappedResult(..., TRUE)`.
+            let ok = unsafe {
+                WriteFile(
+                    self.pipe,
+                    buf.as_ptr(),
+                    to_write,
+                    &mut written_bytes,
+                    (&raw mut overlapped).cast::<c_void>(),
+                )
+            };
+            if ok != 0 {
+                return Ok(written_bytes as usize);
+            }
+            let err_code = unsafe { GetLastError() };
+            match err_code {
+                ERROR_IO_PENDING => self.wait_pending(&mut overlapped, false),
+                ERROR_OPERATION_ABORTED => Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Discord IPC write aborted",
+                )),
+                _ => Err(io::Error::from_raw_os_error(err_code as i32)),
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Drop for WindowsOverlappedPipe {
+        fn drop(&mut self) {
+            // SAFETY: Both handles were created by this struct and are not shared.
+            unsafe {
+                CloseHandle(self.io_event);
+                CloseHandle(self.pipe);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn default_ipc_connector(cancel: Arc<IpcCancelSignal>) -> IpcConnector {
+    Box::new(move || {
         let mut last_err = io::Error::new(io::ErrorKind::NotFound, "Discord IPC pipe not found");
         for idx in 0..10u8 {
             let path = format!(r"\\?\pipe\discord-ipc-{idx}");
-            match std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-            {
-                Ok(file) => return Ok(Box::new(file)),
+            match win_ipc::WindowsOverlappedPipe::connect_path(
+                &path,
+                DEFAULT_IPC_IO_TIMEOUT,
+                Arc::clone(&cancel),
+            ) {
+                Ok(pipe) => return Ok(Box::new(pipe)),
                 Err(err) => last_err = err,
             }
         }
@@ -373,8 +770,9 @@ fn default_ipc_connector() -> IpcConnector {
 }
 
 #[cfg(target_os = "linux")]
-fn default_ipc_connector() -> IpcConnector {
-    Box::new(|| {
+fn default_ipc_connector(cancel: Arc<IpcCancelSignal>) -> IpcConnector {
+    use std::net::Shutdown;
+    Box::new(move || {
         let mut dirs: Vec<std::path::PathBuf> = Vec::new();
         for key in ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"] {
             if let Some(val) = std::env::var_os(key)
@@ -398,8 +796,13 @@ fn default_ipc_connector() -> IpcConnector {
                 let path = dir.join(format!("discord-ipc-{idx}"));
                 match std::os::unix::net::UnixStream::connect(&path) {
                     Ok(stream) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+                        let _ = stream.set_read_timeout(Some(DEFAULT_IPC_IO_TIMEOUT));
+                        let _ = stream.set_write_timeout(Some(DEFAULT_IPC_IO_TIMEOUT));
+                        if let Ok(cloned) = stream.try_clone() {
+                            cancel.set_shutdown_hook(Some(Box::new(move || {
+                                let _ = cloned.shutdown(Shutdown::Both);
+                            })));
+                        }
                         return Ok(Box::new(stream));
                     }
                     Err(err) => last_err = err,
@@ -411,7 +814,7 @@ fn default_ipc_connector() -> IpcConnector {
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-fn default_ipc_connector() -> IpcConnector {
+fn default_ipc_connector(_cancel: Arc<IpcCancelSignal>) -> IpcConnector {
     Box::new(|| {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -447,6 +850,7 @@ struct SharedState {
     desired: PresenceState,
     launcher_started_at_unix: u64,
     shutdown: bool,
+    in_io: bool,
     finished: bool,
     revision: u64,
 }
@@ -456,6 +860,7 @@ struct SharedState {
 /// Dropping the handle requests a best-effort activity clear and joins the worker thread.
 pub struct DiscordPresenceHandle {
     shared: Arc<(Mutex<SharedState>, Condvar)>,
+    cancel: Arc<IpcCancelSignal>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -466,22 +871,46 @@ impl DiscordPresenceHandle {
     /// opening any pipe or socket until the mode is switched on.
     #[must_use]
     pub fn spawn(initial_mode: DiscordPresenceMode, launcher_started_at_unix: u64) -> Self {
-        Self::spawn_with_connector(
+        let cancel = Arc::new(IpcCancelSignal::new());
+        let connector = default_ipc_connector(Arc::clone(&cancel));
+        Self::spawn_with_connector_and_cancel(
             initial_mode,
             launcher_started_at_unix,
             DISCORD_APPLICATION_ID.to_string(),
             version::display_version().to_string(),
-            default_ipc_connector(),
+            connector,
+            cancel,
             WorkerTiming::default(),
         )
     }
 
+    #[cfg(test)]
     fn spawn_with_connector(
         initial_mode: DiscordPresenceMode,
         launcher_started_at_unix: u64,
         client_id: String,
         version_label: String,
         connector: IpcConnector,
+        timing: WorkerTiming,
+    ) -> Self {
+        Self::spawn_with_connector_and_cancel(
+            initial_mode,
+            launcher_started_at_unix,
+            client_id,
+            version_label,
+            connector,
+            Arc::new(IpcCancelSignal::new()),
+            timing,
+        )
+    }
+
+    fn spawn_with_connector_and_cancel(
+        initial_mode: DiscordPresenceMode,
+        launcher_started_at_unix: u64,
+        client_id: String,
+        version_label: String,
+        connector: IpcConnector,
+        cancel: Arc<IpcCancelSignal>,
         timing: WorkerTiming,
     ) -> Self {
         let shared = Arc::new((
@@ -492,17 +921,20 @@ impl DiscordPresenceHandle {
                 },
                 launcher_started_at_unix,
                 shutdown: false,
+                in_io: false,
                 finished: false,
                 revision: 1,
             }),
             Condvar::new(),
         ));
         let shared_bg = Arc::clone(&shared);
+        let cancel_bg = Arc::clone(&cancel);
         let worker = thread::Builder::new()
             .name("nyxia-discord-rpc".to_string())
             .spawn(move || {
                 run_worker_loop(
                     Arc::clone(&shared_bg),
+                    cancel_bg,
                     client_id,
                     version_label,
                     connector,
@@ -510,11 +942,16 @@ impl DiscordPresenceHandle {
                 );
                 let (lock, cvar) = &*shared_bg;
                 let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
+                st.in_io = false;
                 st.finished = true;
                 cvar.notify_all();
             })
             .ok();
-        Self { shared, worker }
+        Self {
+            shared,
+            cancel,
+            worker,
+        }
     }
 
     /// Update the live privacy mode without restarting the application. Non-blocking.
@@ -524,7 +961,12 @@ impl DiscordPresenceHandle {
         if st.mode != mode {
             st.mode = mode;
             st.revision = st.revision.wrapping_add(1);
-            cvar.notify_one();
+            // If the worker is currently blocked inside an IPC read/write against a stalled peer,
+            // interrupt it immediately so switching to `Off` takes effect right away.
+            if mode == DiscordPresenceMode::Off && st.in_io {
+                self.cancel.trigger();
+            }
+            cvar.notify_all();
         }
     }
 
@@ -543,14 +985,17 @@ impl DiscordPresenceHandle {
 impl Drop for DiscordPresenceHandle {
     fn drop(&mut self) {
         let (lock, cvar) = &*self.shared;
-        let deadline = Instant::now() + Duration::from_millis(300);
+        // Phase 1 (100 ms): let an idle/healthy worker wake up and send its best-effort
+        // `activity: null` clear frame cleanly before cancelling in-flight I/O.
+        let grace_deadline = Instant::now() + Duration::from_millis(100);
+        let hard_deadline = grace_deadline + Duration::from_millis(300);
         let worker_finished = {
             let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
             st.shutdown = true;
             st.revision = st.revision.wrapping_add(1);
             cvar.notify_all();
             while !st.finished {
-                let remaining = deadline.saturating_duration_since(Instant::now());
+                let remaining = grace_deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     break;
                 }
@@ -558,6 +1003,21 @@ impl Drop for DiscordPresenceHandle {
                     .wait_timeout(st, remaining)
                     .unwrap_or_else(|p| p.into_inner());
                 st = guard;
+            }
+            // Phase 2: worker did not finish in grace window (e.g. wedged in I/O on a hung Discord
+            // peer) — trigger OS cancellation (`CancelIoEx` / `Shutdown::Both`) and wait briefly.
+            if !st.finished {
+                self.cancel.trigger();
+                while !st.finished {
+                    let remaining = hard_deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let (guard, _) = cvar
+                        .wait_timeout(st, remaining)
+                        .unwrap_or_else(|p| p.into_inner());
+                    st = guard;
+                }
             }
             st.finished
         };
@@ -620,7 +1080,8 @@ fn send_set_activity_and_await_reply(
             }
         }
     }
-    SendOutcome::Accepted
+    // Fail closed when the peer never acknowledged our nonce so dedupe does not suppress retries.
+    SendOutcome::TransportError
 }
 
 struct RateLimiter {
@@ -669,8 +1130,29 @@ impl RateLimiter {
     }
 }
 
+struct InIoGuard<'a> {
+    shared: &'a (Mutex<SharedState>, Condvar),
+}
+
+impl<'a> InIoGuard<'a> {
+    fn enter(shared: &'a (Mutex<SharedState>, Condvar)) -> Self {
+        let mut st = shared.0.lock().unwrap_or_else(|p| p.into_inner());
+        st.in_io = true;
+        drop(st);
+        Self { shared }
+    }
+}
+
+impl Drop for InIoGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.shared.0.lock().unwrap_or_else(|p| p.into_inner());
+        st.in_io = false;
+    }
+}
+
 fn run_worker_loop(
     shared: Arc<(Mutex<SharedState>, Condvar)>,
+    cancel: Arc<IpcCancelSignal>,
     client_id: String,
     version_label: String,
     mut connector: IpcConnector,
@@ -705,8 +1187,10 @@ fn run_worker_loop(
             if let Some(mut stream) = conn.take() {
                 let clear_payload =
                     build_set_activity_payload(pid, nonce, None, &version_label, false);
+                let _io = InIoGuard::enter(&shared);
                 let _ = write_ipc_frame(stream.as_mut(), OP_FRAME, &clear_payload);
             }
+            cancel.clear_hook();
             return;
         }
 
@@ -718,8 +1202,10 @@ fn run_worker_loop(
                 let clear_payload =
                     build_set_activity_payload(pid, nonce, None, &version_label, false);
                 nonce = nonce.wrapping_add(1);
+                let _io = InIoGuard::enter(&shared);
                 let _ = write_ipc_frame(stream.as_mut(), OP_FRAME, &clear_payload);
             }
+            cancel.clear_hook();
             last_sent = None;
             next_reconnect_at = None;
             backoff = timing.reconnect_initial;
@@ -736,26 +1222,49 @@ fn run_worker_loop(
                 wait_for_change(&shared, seen_rev, Some(when.saturating_duration_since(now)));
                 continue;
             }
-            match connector() {
-                Ok(mut stream) => {
-                    if perform_handshake(stream.as_mut(), &client_id).is_ok() {
-                        conn = Some(stream);
-                        last_sent = None;
-                        include_extended_fields = true;
-                        next_reconnect_at = None;
-                        backoff = timing.reconnect_initial;
-                        last_io_at = Instant::now();
-                    } else {
-                        schedule_reconnect(
-                            &mut next_reconnect_at,
-                            &mut backoff,
-                            timing.reconnect_max,
-                            &mut logged_unavailable,
-                        );
+            // Reset cancellation under the state lock only when still active so a concurrent
+            // `set_mode(Off)` or `Drop` can never have its cancel signal lost.
+            let still_active = {
+                let st = shared.0.lock().unwrap_or_else(|p| p.into_inner());
+                if !st.shutdown && st.mode != DiscordPresenceMode::Off {
+                    cancel.reset();
+                    true
+                } else {
+                    false
+                }
+            };
+            if !still_active {
+                continue;
+            }
+            let handshake_result = {
+                let _io = InIoGuard::enter(&shared);
+                connector().and_then(|mut stream| {
+                    perform_handshake(stream.as_mut(), &client_id)?;
+                    Ok(stream)
+                })
+            };
+            match handshake_result {
+                Ok(stream) => {
+                    // Recheck mode/shutdown right after handshake so toggling `Off` while
+                    // handshaking never publishes a stale pre-Off activity.
+                    let aborted = {
+                        let st = shared.0.lock().unwrap_or_else(|p| p.into_inner());
+                        st.shutdown || st.mode == DiscordPresenceMode::Off
+                    };
+                    if aborted {
+                        drop(stream);
+                        cancel.clear_hook();
                         continue;
                     }
+                    conn = Some(stream);
+                    last_sent = None;
+                    include_extended_fields = true;
+                    next_reconnect_at = None;
+                    backoff = timing.reconnect_initial;
+                    last_io_at = Instant::now();
                 }
                 Err(_) => {
+                    cancel.clear_hook();
                     schedule_reconnect(
                         &mut next_reconnect_at,
                         &mut backoff,
@@ -775,19 +1284,30 @@ fn run_worker_loop(
                 wait_for_change(&shared, seen_rev, Some(wait));
                 continue;
             }
+            // Re-verify mode/shutdown right before writing `SET_ACTIVITY`.
+            let stale_or_stopping = {
+                let st = shared.0.lock().unwrap_or_else(|p| p.into_inner());
+                st.shutdown || st.mode == DiscordPresenceMode::Off || st.revision != seen_rev
+            };
+            if stale_or_stopping {
+                continue;
+            }
             let Some(stream) = conn.as_mut() else {
                 continue;
             };
             let cur_nonce = nonce;
             nonce = nonce.wrapping_add(1);
-            let outcome = send_set_activity_and_await_reply(
-                stream.as_mut(),
-                pid,
-                cur_nonce,
-                effective.as_ref(),
-                &version_label,
-                include_extended_fields,
-            );
+            let outcome = {
+                let _io = InIoGuard::enter(&shared);
+                send_set_activity_and_await_reply(
+                    stream.as_mut(),
+                    pid,
+                    cur_nonce,
+                    effective.as_ref(),
+                    &version_label,
+                    include_extended_fields,
+                )
+            };
             match outcome {
                 SendOutcome::Accepted => {
                     rate_limiter.record_sent(Instant::now());
@@ -801,21 +1321,29 @@ fn run_worker_loop(
                     include_extended_fields = false;
                     let retry_nonce = nonce;
                     nonce = nonce.wrapping_add(1);
-                    match send_set_activity_and_await_reply(
-                        stream.as_mut(),
-                        pid,
-                        retry_nonce,
-                        effective.as_ref(),
-                        &version_label,
-                        false,
-                    ) {
-                        SendOutcome::Accepted | SendOutcome::RejectedByDiscord => {
+                    let retry_outcome = {
+                        let _io = InIoGuard::enter(&shared);
+                        send_set_activity_and_await_reply(
+                            stream.as_mut(),
+                            pid,
+                            retry_nonce,
+                            effective.as_ref(),
+                            &version_label,
+                            false,
+                        )
+                    };
+                    match retry_outcome {
+                        SendOutcome::Accepted => {
                             rate_limiter.record_sent(Instant::now());
                             last_sent = Some(effective);
                             last_io_at = Instant::now();
                         }
-                        SendOutcome::TransportError => {
+                        SendOutcome::RejectedByDiscord | SendOutcome::TransportError => {
+                            // Do not mark rejected/unacknowledged updates as delivered; drop and
+                            // reconnect on the normal backoff schedule.
+                            rate_limiter.record_sent(Instant::now());
                             conn = None;
+                            cancel.clear_hook();
                             last_sent = None;
                             schedule_reconnect(
                                 &mut next_reconnect_at,
@@ -826,13 +1354,9 @@ fn run_worker_loop(
                         }
                     }
                 }
-                SendOutcome::RejectedByDiscord => {
-                    rate_limiter.record_sent(Instant::now());
-                    last_sent = Some(effective);
-                    last_io_at = Instant::now();
-                }
-                SendOutcome::TransportError => {
+                SendOutcome::RejectedByDiscord | SendOutcome::TransportError => {
                     conn = None;
+                    cancel.clear_hook();
                     last_sent = None;
                     schedule_reconnect(
                         &mut next_reconnect_at,
@@ -850,13 +1374,16 @@ fn run_worker_loop(
         // restarts reconnect cleanly and unread pongs never fill the OS pipe buffer.
         let elapsed_since_io = Instant::now().saturating_duration_since(last_io_at);
         if elapsed_since_io >= timing.ping_interval {
-            let alive = conn
-                .as_mut()
-                .is_some_and(|stream| probe_connection_liveness(stream.as_mut()));
+            let alive = {
+                let _io = InIoGuard::enter(&shared);
+                conn.as_mut()
+                    .is_some_and(|stream| probe_connection_liveness(stream.as_mut()))
+            };
             if alive {
                 last_io_at = Instant::now();
             } else {
                 conn = None;
+                cancel.clear_hook();
                 last_sent = None;
                 schedule_reconnect(
                     &mut next_reconnect_at,
@@ -894,7 +1421,8 @@ fn probe_connection_liveness(stream: &mut dyn IpcStream) -> bool {
             _ => {}
         }
     }
-    true
+    // Fail closed if the peer never echoed `OP_PONG`.
+    false
 }
 
 fn schedule_reconnect(
@@ -1388,5 +1916,224 @@ mod tests {
                 .delay_until_allowed(t0 + Duration::from_secs(20))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn missing_ack_and_missing_pong_fail_closed() {
+        // 1. Peer sends 8 unrelated OP_FRAMEs with mismatched nonces -> TransportError (not Accepted).
+        let (mut client, mut server) = make_pipe_pair(64);
+        let server_thread = thread::spawn(move || {
+            let _ = read_ipc_frame(&mut server);
+            for i in 0..8 {
+                let _ = write_ipc_frame(
+                    &mut server,
+                    OP_FRAME,
+                    &json!({"cmd": "SET_ACTIVITY", "evt": null, "nonce": format!("other-{i}")}),
+                );
+            }
+        });
+        let outcome = send_set_activity_and_await_reply(
+            &mut client,
+            4242,
+            99,
+            Some(&PresenceState::Launcher {
+                started_at_unix: 1000,
+            }),
+            "v0.1.0",
+            true,
+        );
+        server_thread.join().unwrap();
+        assert!(matches!(outcome, SendOutcome::TransportError));
+
+        // 2. Peer answers OP_PING with 8 non-PONG frames -> probe_connection_liveness returns false.
+        let (mut client2, mut server2) = make_pipe_pair(64);
+        let server_thread2 = thread::spawn(move || {
+            let _ = read_ipc_frame(&mut server2);
+            for i in 0..8 {
+                let _ = write_ipc_frame(
+                    &mut server2,
+                    OP_FRAME,
+                    &json!({"cmd": "DISPATCH", "evt": "NOOP", "seq": i}),
+                );
+            }
+        });
+        assert!(!probe_connection_liveness(&mut client2));
+        server_thread2.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_overlapped_pipe_times_out_and_cancels_stalled_peer() {
+        use std::ffi::c_void;
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+
+        const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+        const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
+        const PIPE_WAIT: u32 = 0x0000_0000;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateNamedPipeW(
+                lp_name: *const u16,
+                dw_open_mode: u32,
+                dw_pipe_mode: u32,
+                n_max_instances: u32,
+                n_out_buffer_size: u32,
+                n_in_buffer_size: u32,
+                n_default_time_out: u32,
+                lp_security_attributes: *const c_void,
+            ) -> HANDLE;
+            fn ConnectNamedPipe(h_named_pipe: HANDLE, lp_overlapped: *mut c_void) -> i32;
+        }
+
+        let pipe_name = format!(r"\\?\pipe\nyxia-test-discord-stall-{}", std::process::id());
+        let wide: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
+
+        // Spawn a silent/stalled pipe server that pre-creates both instances before signalling
+        // readiness so sequential client connects never race `CreateNamedPipeW`.
+        let server_wide = wide.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+        let server_thread = thread::spawn(move || {
+            let mut handles = Vec::new();
+            for _ in 0..2 {
+                // SAFETY: `server_wide` is NUL-terminated UTF-16 valid for the call.
+                let h = unsafe {
+                    CreateNamedPipeW(
+                        server_wide.as_ptr(),
+                        PIPE_ACCESS_DUPLEX,
+                        PIPE_TYPE_BYTE | PIPE_WAIT,
+                        4,
+                        4096,
+                        4096,
+                        0,
+                        std::ptr::null(),
+                    )
+                };
+                assert_ne!(h, INVALID_HANDLE_VALUE);
+                handles.push(h);
+            }
+            let _ = ready_tx.send(());
+            for &h in &handles {
+                // SAFETY: `h` is a valid named pipe server handle.
+                unsafe {
+                    let _ = ConnectNamedPipe(h, std::ptr::null_mut());
+                }
+            }
+            let _ = stop_rx.recv_timeout(Duration::from_secs(5));
+            for h in handles {
+                // SAFETY: Each handle was created by `CreateNamedPipeW` in this thread.
+                unsafe {
+                    CloseHandle(h);
+                }
+            }
+        });
+
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // 1. Bounded read timeout unblocks a stalled peer without hanging forever.
+        let cancel1 = Arc::new(IpcCancelSignal::new());
+        let mut pipe1 = win_ipc::WindowsOverlappedPipe::connect_path(
+            &pipe_name,
+            Duration::from_millis(120),
+            cancel1,
+        )
+        .expect("connect to stalled named pipe");
+        let start = Instant::now();
+        let mut buf = [0u8; 8];
+        let err = pipe1
+            .read(&mut buf)
+            .expect_err("stalled peer must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "bounded timeout must return promptly"
+        );
+        drop(pipe1);
+
+        // 2. Cancelling while a long overlapped read is in flight aborts immediately via CancelIoEx.
+        let cancel2 = Arc::new(IpcCancelSignal::new());
+        let mut pipe2 = win_ipc::WindowsOverlappedPipe::connect_path(
+            &pipe_name,
+            Duration::from_secs(10),
+            Arc::clone(&cancel2),
+        )
+        .expect("connect second client to stalled named pipe");
+        let cancel_trigger = Arc::clone(&cancel2);
+        let killer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            cancel_trigger.trigger();
+        });
+        let cancel_start = Instant::now();
+        let err2 = pipe2
+            .read(&mut buf)
+            .expect_err("cancelled overlapped read must return Interrupted");
+        killer.join().unwrap();
+        assert_eq!(err2.kind(), io::ErrorKind::Interrupted);
+        assert!(
+            cancel_start.elapsed() < Duration::from_secs(2),
+            "CancelIoEx must interrupt a 10s read immediately"
+        );
+        drop(pipe2);
+
+        let _ = stop_tx.send(());
+        server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn worker_does_not_publish_pre_off_activity_if_toggled_off_during_handshake() {
+        let received_activities = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let recv_bg = Arc::clone(&received_activities);
+        let (hs_seen_tx, hs_seen_rx) = std::sync::mpsc::channel();
+        let (release_ready_tx, release_ready_rx) = std::sync::mpsc::channel();
+        let hs_seen_tx = Arc::new(Mutex::new(Some(hs_seen_tx)));
+        let release_ready_rx = Arc::new(Mutex::new(Some(release_ready_rx)));
+
+        let handle = DiscordPresenceHandle::spawn_with_connector(
+            DiscordPresenceMode::ShowTitle,
+            5000,
+            DISCORD_APPLICATION_ID.to_string(),
+            "v0.1.0".to_string(),
+            Box::new(move || {
+                let (client, mut server) = make_pipe_pair(64);
+                let recv = Arc::clone(&recv_bg);
+                let tx = hs_seen_tx.lock().unwrap().take();
+                let rx = release_ready_rx.lock().unwrap().take();
+                thread::spawn(move || {
+                    if read_ipc_frame(&mut server).is_err() {
+                        return;
+                    }
+                    if let Some(tx) = tx {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = rx {
+                        let _ = rx.recv_timeout(Duration::from_secs(2));
+                    }
+                    let _ = write_ipc_frame(
+                        &mut server,
+                        OP_FRAME,
+                        &json!({"cmd": "DISPATCH", "evt": "READY", "data": {}}),
+                    );
+                    while let Ok((op, frame)) = read_ipc_frame(&mut server) {
+                        if op == OP_FRAME && frame["cmd"] == "SET_ACTIVITY" {
+                            recv.lock().unwrap().push(frame["args"]["activity"].clone());
+                        }
+                    }
+                });
+                Ok(Box::new(client))
+            }),
+            fast_timing(),
+        );
+
+        // Wait until worker is inside `perform_handshake`, toggle Off, then let READY arrive.
+        hs_seen_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        handle.set_mode(DiscordPresenceMode::Off);
+        let _ = release_ready_tx.send(());
+        thread::sleep(Duration::from_millis(60));
+        assert!(
+            received_activities.lock().unwrap().is_empty(),
+            "toggling Off during handshake must not send a stale pre-Off SET_ACTIVITY"
+        );
+        drop(handle);
     }
 }
