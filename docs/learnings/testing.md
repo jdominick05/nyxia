@@ -5,7 +5,7 @@ Verified against `main` (`.github/workflows/`, `tools/`, `crates/nyxia-app/`, `c
 ## CI Jobs & Known Coverage Gaps
 
 - **No clippy job in CI.** CI runs `rustfmt`, `rustdoc` (`RUSTDOCFLAGS="-D warnings"`), `cargo check --all-targets`, `cargo test`, `linux-lavapipe`, and `privacy`. `cargo check`/`test` allow warnings; filter warnings to changed files before attributing pre-existing ones.
-- **`windows-check` only aggregates.** The work runs in parallel in `windows-tests` and `windows-visual`. Branch protection requires the `windows-check` name, so keep that job and list any new Windows job in its `needs`. Only `main` writes build caches; a PR that changes `Cargo.lock` or the toolchain builds cold.
+- **`windows-check` only aggregates.** The work runs in parallel in `windows-tests` and `windows-visual`. Branch protection requires the `windows-check` name, so keep that job and list any new Windows job in its `needs`. Only `main` writes build caches; PR runs restore the latest matching one.
 - **No `spirv-tools` in CI.** See [shaders.md](shaders.md#spir-v-validation) — `spirv-val` runs only if installed locally.
 - **`linux-lavapipe` ignored tests filter.** Only `--test vk_bridge_e2e -- --ignored` runs under Lavapipe in CI. Any new `#[ignore]` GPU test in another binary (e.g. `dxil_*_tests.rs`) will not execute in CI unless added explicitly to `.github/workflows/ci.yml`.
 - **Windows-only dead-code warnings on Linux.** Helpers such as `CREATE_NO_WINDOW_FLAG` (`updater.rs`) and winmm helpers in `nyxia-os` audio warn as unused on Linux; verify them via `windows-check` rather than deleting or suppressing prematurely.
