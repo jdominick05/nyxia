@@ -387,6 +387,33 @@ impl GameWindowConfig {
     }
 }
 
+/// Discord Rich Presence privacy and visibility mode persisted in `nyxia-config.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DiscordPresenceMode {
+    /// Publish the launcher card and running game's `DefaultDisplayName` (default).
+    #[default]
+    ShowTitle,
+    /// Publish only the Nyxia launcher card; never emit a game title.
+    NyxiaOnly,
+    /// Disabled; clears any active presence and opens no Discord IPC connection.
+    Off,
+}
+
+impl DiscordPresenceMode {
+    /// All supported modes in Settings UI display order.
+    pub const ALL: [Self; 3] = [Self::ShowTitle, Self::NyxiaOnly, Self::Off];
+
+    /// Human-readable label shown in Settings.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ShowTitle => "Show game title",
+            Self::NyxiaOnly => "Show Nyxia only",
+            Self::Off => "Off",
+        }
+    }
+}
+
 /// Library display layout mode (`List` or `Grid`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum LibraryViewMode {
@@ -464,6 +491,9 @@ pub struct NyxiaConfig {
     /// Persistent game save storage root and named save slot configuration.
     #[serde(default)]
     pub game_saves: GameSaveConfig,
+    /// Discord Rich Presence mode (`ShowTitle`, `NyxiaOnly`, or `Off`).
+    #[serde(default)]
+    pub discord_presence: DiscordPresenceMode,
 }
 
 impl Default for NyxiaConfig {
@@ -494,6 +524,7 @@ impl Default for NyxiaConfig {
             game_window: GameWindowConfig::default(),
             user_profile: UserProfileConfig::default(),
             game_saves: GameSaveConfig::default(),
+            discord_presence: DiscordPresenceMode::default(),
         }
     }
 }
@@ -712,6 +743,7 @@ mod tests {
                 ],
                 active_slot_id: "slot-1".to_string(),
             },
+            discord_presence: DiscordPresenceMode::NyxiaOnly,
         };
         save_config(&path, &cfg).expect("save config");
         let (loaded, status) = load_config(&path);
@@ -955,5 +987,21 @@ mod tests {
         .expect("parse with default");
         with_default.normalize();
         assert_eq!(with_default.game_saves.active_slot_id, DEFAULT_SAVE_SLOT_ID);
+    }
+
+    #[test]
+    fn discord_presence_mode_defaults_to_show_title_and_round_trips() {
+        let missing: NyxiaConfig = serde_json::from_str("{}").expect("parse empty config");
+        assert_eq!(missing.discord_presence, DiscordPresenceMode::ShowTitle);
+
+        for mode in DiscordPresenceMode::ALL {
+            let cfg = NyxiaConfig {
+                discord_presence: mode,
+                ..NyxiaConfig::default()
+            };
+            let json = serde_json::to_string(&cfg).expect("serialize config");
+            let parsed: NyxiaConfig = serde_json::from_str(&json).expect("deserialize config");
+            assert_eq!(parsed.discord_presence, mode);
+        }
     }
 }

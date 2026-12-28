@@ -85,6 +85,16 @@ impl NyxiaApp {
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
+        let launcher_started_at_unix = crate::discord_presence::current_unix_timestamp();
+        let is_automated_probe = launch_request
+            .as_ref()
+            .is_some_and(|r| r.probe_summary_json.is_some());
+        let discord_presence = (!is_automated_probe).then(|| {
+            crate::discord_presence::DiscordPresenceHandle::spawn(
+                config.discord_presence,
+                launcher_started_at_unix,
+            )
+        });
 
         Self {
             active_tab: Tab::Library,
@@ -155,6 +165,8 @@ impl NyxiaApp {
             controls_feedback: None,
             gamepad_poller: HostGamepadPoller::new(),
             window_chrome: super::chrome::WindowChromeState::default(),
+            discord_presence,
+            launcher_started_at_unix,
         }
     }
 
@@ -287,6 +299,8 @@ impl NyxiaApp {
             controls_feedback: None,
             gamepad_poller: HostGamepadPoller::new(),
             window_chrome: super::chrome::WindowChromeState::default(),
+            discord_presence: None,
+            launcher_started_at_unix: 0,
         }
     }
 
@@ -441,6 +455,7 @@ impl NyxiaApp {
             if let Some(req) = self.pending_launch.take() {
                 self.start_launch_request(req);
             }
+            self.sync_discord_presence();
         }
 
         let palette = self.palette();
@@ -595,6 +610,67 @@ impl NyxiaApp {
         }
     }
 
+    pub(super) fn set_discord_presence_mode(&mut self, mode: config::DiscordPresenceMode) {
+        if self.config.discord_presence != mode {
+            self.config.discord_presence = mode;
+            if let Some(handle) = &self.discord_presence {
+                handle.set_mode(mode);
+            }
+            if !self.deterministic {
+                self.persist_config();
+            }
+        }
+    }
+
+    pub(super) fn sync_discord_presence(&self) {
+        let Some(handle) = &self.discord_presence else {
+            return;
+        };
+        let desired = self.compute_discord_presence_state();
+        handle.set_state(desired);
+    }
+
+    pub(super) fn compute_discord_presence_state(&self) -> crate::discord_presence::PresenceState {
+        use crate::discord_presence::PresenceState;
+        use crate::runtime::RuntimeState;
+
+        for win in self.title_windows.iter().rev() {
+            let state = win
+                .session
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            match state {
+                RuntimeState::Running { .. } => {
+                    let title = win.session.presence_title();
+                    let started_at_unix = win.session.session_started_at_unix();
+                    if win.session.frame_sink.frame_count() > 0 {
+                        return PresenceState::Running {
+                            title,
+                            started_at_unix,
+                        };
+                    }
+                    return PresenceState::Loading {
+                        title,
+                        started_at_unix,
+                    };
+                }
+                RuntimeState::Starting => {
+                    return PresenceState::Loading {
+                        title: win.session.presence_title(),
+                        started_at_unix: win.session.session_started_at_unix(),
+                    };
+                }
+                RuntimeState::Diagnostics(_) | RuntimeState::Failed(_) | RuntimeState::Stopped => {}
+            }
+        }
+
+        PresenceState::Launcher {
+            started_at_unix: self.launcher_started_at_unix,
+        }
+    }
+
     pub(super) fn set_theme(&mut self, ctx: &egui::Context, new_theme: ThemeId) {
         if self.config.theme != new_theme {
             self.config.theme = new_theme;
@@ -630,6 +706,8 @@ impl Drop for NyxiaApp {
         for entry in self.pending_surface_destroys.drain(..) {
             entry.wait_and_destroy(Duration::from_secs(2));
         }
+        // Explicitly drop Rich Presence last so the worker sends its best-effort clear before exit.
+        self.discord_presence.take();
     }
 }
 

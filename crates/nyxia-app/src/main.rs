@@ -13,6 +13,7 @@ mod boot_cli;
 mod boot_summary;
 mod config;
 mod demo3d;
+mod discord_presence;
 mod dxil_scan_cli;
 mod ffx_ffi;
 mod game_window;
