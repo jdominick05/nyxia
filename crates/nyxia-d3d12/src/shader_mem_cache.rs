@@ -829,7 +829,6 @@ impl ShaderCache {
     }
 
     /// The key a translation request resolves to under this build.
-    #[cfg(test)]
     pub(crate) fn cache_key(
         bytes: &[u8],
         expected_stage: ShaderStage,
@@ -1532,7 +1531,7 @@ impl ShaderCache {
 
     /// The stored failure message of `key`, which keeps the code offset that an entry reloaded
     /// from disk no longer reconstructs.
-    fn failure_message(&self, key: &ShaderCacheKey) -> Option<String> {
+    pub(crate) fn failure_message(&self, key: &ShaderCacheKey) -> Option<String> {
         match self
             .modules
             .read()

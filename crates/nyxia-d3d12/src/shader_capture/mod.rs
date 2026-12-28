@@ -11,8 +11,7 @@
 //!
 //! This module is deliberately outside `TRANSLATOR_FILES` in `build.rs`.
 
-// Parts of the read side serve only the offline rebuild.
-#[cfg_attr(not(test), allow(dead_code))]
+mod rebuild;
 mod record;
 #[cfg(test)]
 mod tests;
@@ -21,6 +20,10 @@ mod writer;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
+pub use rebuild::{
+    RebuildCacheWritten, RebuildCaptureInfo, RebuildEntry, RebuildError, RebuildOptions,
+    RebuildReport, RebuildStatus, RebuildVariants, SpirvValidator, rebuild_shader_cache,
+};
 pub use record::SHADER_CAPTURE_FORMAT_VERSION;
 pub(crate) use record::{CapturePipelineKind, pipeline_record_id};
 pub(crate) use writer::Refusal;
@@ -28,6 +31,11 @@ pub use writer::{
     SHADER_CAPTURE_MAX_DISK_BYTES, ShaderCapture, ShaderCaptureError, ShaderCaptureLimits,
     ShaderCaptureSummary,
 };
+
+/// `gfx10-spv` compiler epoch of this build.
+pub const COMPILER_EPOCH: u32 = gfx10_spv::SPIRV_COMPILER_EPOCH;
+/// `gfx10-spv` BVH epoch of this build.
+pub const BVH_EPOCH: u32 = gfx10_spv::SPIRV_BVH_EPOCH;
 
 /// Environment variable naming the private capture directory. Unset or empty turns capture off.
 pub const SHADER_CAPTURE_DIR_ENV: &str = "NYXIA_SHADER_CAPTURE_DIR";
