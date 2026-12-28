@@ -558,7 +558,8 @@ pub fn begin_bvh_validation_session() {
     TLAS_ROOTS_OUTSIDE_BUILDER_UAVS.store(0, Ordering::Release);
     TLAS_OVERLAP_TRACE_COUNT.store(0, Ordering::Release);
     RECENT_BUILDER_RANGES_DROPPED.store(0, Ordering::Release);
-    TLAS_HEX_DUMP_EMITTED.store(false, Ordering::Release);
+    TLAS_ROOT_HEX_DUMP_EMITTED.store(false, Ordering::Release);
+    TLAS_INSTANCE_HEX_DUMP_EMITTED.store(false, Ordering::Release);
     recent_builder_ranges()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -1217,6 +1218,16 @@ enum BoxNodeKind {
     Box32,
 }
 
+impl BoxNodeKind {
+    #[inline]
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Box16 => "box16",
+            Self::Box32 => "box32",
+        }
+    }
+}
+
 /// Classify whether a 128-byte candidate starting at granule `node_gran` (relative to `bvh_base`)
 /// is a `box32` node, a `box16` node, or neither (e.g., an acceleration-structure header).
 ///
@@ -1278,6 +1289,9 @@ fn classify_root_box_candidate(buf: &[u8; 128], node_gran: u64) -> Option<BoxNod
     }
 }
 
+/// Maximum 64-byte-aligned offset from a BVH base accepted when probing header root pointers.
+const MAX_BVH_HEADER_ROOT_OFFSET: u64 = 16 * 1024 * 1024;
+
 /// Resolve whether `bvh_base` starts directly with a root `box32`/`box16` node or with a
 /// 128-byte (or GPURT-style) header preceding the root box node.
 ///
@@ -1288,17 +1302,40 @@ fn resolve_bvh_root_node(
     reader: &mut dyn GuestBvhReader,
 ) -> (u64, BoxNodeKind, [u8; 128]) {
     if let Some(kind) = classify_root_box_candidate(&first_128, 0) {
-        return (bvh_base, kind, first_128);
+        // Avoid misclassifying a zero-prefix header whose `w[1]` holds a box16/box32 root pointer
+        // as a direct root box node when its inferred slot-1 AABB bounds are completely zero.
+        let header_like_w1 = read_u32_le_at(&first_128, 0x00) == 0
+            && read_u32_le_at(&first_128, 0x08) == 0
+            && read_u32_le_at(&first_128, 0x0C) == 0
+            && matches!(read_u32_le_at(&first_128, 0x04) & 7, 4 | 5)
+            && match kind {
+                BoxNodeKind::Box16 => read_box16_bounds(&first_128, 1) == [0.0; 6],
+                BoxNodeKind::Box32 => read_box32_bounds(&first_128, 1) == [0.0; 6],
+            };
+        if !header_like_w1 {
+            return (bvh_base, kind, first_128);
+        }
     }
-    // Header probe: check candidate internal-node offsets from standard 128-byte / GPURT headers
-    // (header fields at +0x28 / +0x30 if 64-byte aligned in 64..=4096, then fixed 128 and 256).
-    let mut candidates = [0u64; 4];
+    // Header probe: extract up to 6 unique 64-byte-aligned candidate offsets in 64..=16 MiB:
+    //   1. `w[1]` at +0x04 if encoded as a box16/box32 pointer ((w1 & 7) in 4..=5)
+    //   2. header u32 offsets at +0x28 and +0x30
+    //   3. fixed fallbacks 128 and 256
+    let mut candidates = [0u64; 6];
     let mut cand_len = 0usize;
+    let w1 = read_u32_le_at(&first_128, 0x04);
+    if ((w1 & 7) == 4 || (w1 & 7) == 5)
+        && let Some(off) = u64::from(w1 >> 3).checked_mul(64)
+        && (64..=MAX_BVH_HEADER_ROOT_OFFSET).contains(&off)
+    {
+        candidates[cand_len] = off;
+        cand_len += 1;
+    }
     for hdr_off in [0x28usize, 0x30usize] {
         let off = u64::from(read_u32_le_at(&first_128, hdr_off));
-        if (64..=4096).contains(&off)
+        if (64..=MAX_BVH_HEADER_ROOT_OFFSET).contains(&off)
             && off.is_multiple_of(64)
             && !candidates[..cand_len].contains(&off)
+            && cand_len < candidates.len()
         {
             candidates[cand_len] = off;
             cand_len += 1;
@@ -2020,7 +2057,8 @@ static TLAS_ROOTS_OVERLAPPING_BUILDER_UAVS: AtomicU64 = AtomicU64::new(0);
 static TLAS_ROOTS_OUTSIDE_BUILDER_UAVS: AtomicU64 = AtomicU64::new(0);
 static TLAS_OVERLAP_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 static RECENT_BUILDER_RANGES_DROPPED: AtomicU64 = AtomicU64::new(0);
-static TLAS_HEX_DUMP_EMITTED: AtomicBool = AtomicBool::new(false);
+static TLAS_ROOT_HEX_DUMP_EMITTED: AtomicBool = AtomicBool::new(false);
+static TLAS_INSTANCE_HEX_DUMP_EMITTED: AtomicBool = AtomicBool::new(false);
 const MAX_TLAS_OVERLAP_TRACE_LINES: u64 = 16;
 const MAX_RECENT_BUILDER_RANGES: usize = 4096;
 const MAX_RECORDED_TRAVERSAL_ROOT_ORIGINS: usize = 4096;
@@ -2115,6 +2153,23 @@ fn format_tlas_root_dump_line(
     let words = format_words32_hex(bytes);
     format!(
         "[nyxia-rt-validate] tlas_root_dump idx={idx} origin={origin_str} va_aligned64={va_aligned64} va_low12=0x{va_low12:03x} overlap={overlap} mapped={mapped} shadow={shadow} words32=[{words}]"
+    )
+}
+
+/// Format one clean-room `[nyxia-rt-validate] tlas_root_box_dump` line.
+/// Emits only the relative offset from the BVH base and box kind — never raw guest VAs or raw host pointers.
+#[must_use]
+fn format_tlas_root_box_dump_line(
+    idx: usize,
+    rel_off: u64,
+    kind: BoxNodeKind,
+    mapped: bool,
+    bytes: &[u8; 128],
+) -> String {
+    let kind_str = kind.as_str();
+    let words = format_words32_hex(bytes);
+    format!(
+        "[nyxia-rt-validate] tlas_root_box_dump idx={idx} rel_off=0x{rel_off:x} kind={kind_str} mapped={mapped} words32=[{words}]"
     )
 }
 
@@ -2501,10 +2556,12 @@ fn record_tlas_builder_overlap_inner(
     delta
 }
 
-/// Collect one-shot bounded TLAS root and tag-6 `InstanceNode` hex-dump lines (`#1118`).
+/// Collect one-shot bounded TLAS root, resolved root box, and tag-6 `InstanceNode` hex-dump
+/// lines (`#1118`).
 ///
-/// Returns an empty `Vec` (and does NOT consume the one-shot flag) when `!diag_enabled` or when
-/// `roots` contains no canonical non-zero guest VAs.
+/// Root/root-box and instance dumps use independent one-shot flags so an early submit without
+/// tag-6 instances does not suppress `tlas_instance_dump` on later submits. Neither flag is
+/// consumed when `!diag_enabled` or when `roots` contains no canonical non-zero guest VAs.
 #[allow(clippy::too_many_arguments)]
 fn try_collect_tlas_hex_dumps(
     diag_enabled: bool,
@@ -2519,46 +2576,73 @@ fn try_collect_tlas_hex_dumps(
     let has_canonical_root = roots
         .iter()
         .any(|&va| va != 0 && va < MAX_CANONICAL_VA_EXCLUSIVE);
-    let emit_dump =
-        diag_enabled && has_canonical_root && !TLAS_HEX_DUMP_EMITTED.swap(true, Ordering::AcqRel);
-    if !emit_dump {
+    let emit_root_dump = diag_enabled
+        && has_canonical_root
+        && !TLAS_ROOT_HEX_DUMP_EMITTED.swap(true, Ordering::AcqRel);
+    let want_instance_dump = diag_enabled
+        && has_canonical_root
+        && !TLAS_INSTANCE_HEX_DUMP_EMITTED.load(Ordering::Acquire);
+    if !emit_root_dump && !want_instance_dump {
         return (
             walk_tlas_to_triangles_inner(roots, reader, None),
             Vec::new(),
         );
     }
 
-    let recent_for_owner = recent_builder_va_ranges_for_owner(owner);
     let mut lines: Vec<String> = Vec::new();
-    let mut seen_roots: HashSet<u64> = HashSet::new();
-    for &root_va in roots {
-        if root_va == 0 || root_va >= MAX_CANONICAL_VA_EXCLUSIVE || !seen_roots.insert(root_va) {
-            continue;
+    if emit_root_dump {
+        let recent_for_owner = recent_builder_va_ranges_for_owner(owner);
+        let mut seen_roots: HashSet<u64> = HashSet::new();
+        for &root_va in roots {
+            if root_va == 0 || root_va >= MAX_CANONICAL_VA_EXCLUSIVE || !seen_roots.insert(root_va)
+            {
+                continue;
+            }
+            let idx = seen_roots.len() - 1;
+            if idx >= MAX_HEX_DUMP_ROOTS {
+                break;
+            }
+            let mut buf = [0u8; 128];
+            let mapped = reader.read_bytes(root_va, &mut buf);
+            let origin = lookup_traversal_root_origin(root_va);
+            let overlap = root_overlaps_builder_ranges(
+                buffer_addrs,
+                builder_subranges,
+                rt_builder_subranges,
+                &recent_for_owner,
+                root_va,
+            );
+            let shadow = is_va_range_shadowed(buffer_addrs, shadow_arena, root_va, 128);
+            lines.push(format_tlas_root_dump_line(
+                idx, origin, root_va, overlap, mapped, shadow, &buf,
+            ));
+            if mapped && buf.iter().any(|&b| b != 0) {
+                let (root_node_va, root_kind, root_box_bytes) =
+                    resolve_bvh_root_node(root_va, buf, reader);
+                if root_node_va != root_va {
+                    let rel_off = root_node_va.saturating_sub(root_va);
+                    lines.push(format_tlas_root_box_dump_line(
+                        idx,
+                        rel_off,
+                        root_kind,
+                        true,
+                        &root_box_bytes,
+                    ));
+                }
+            }
         }
-        let idx = seen_roots.len() - 1;
-        if idx >= MAX_HEX_DUMP_ROOTS {
-            break;
-        }
-        let mut buf = [0u8; 128];
-        let mapped = reader.read_bytes(root_va, &mut buf);
-        let origin = lookup_traversal_root_origin(root_va);
-        let overlap = root_overlaps_builder_ranges(
-            buffer_addrs,
-            builder_subranges,
-            rt_builder_subranges,
-            &recent_for_owner,
-            root_va,
-        );
-        let shadow = is_va_range_shadowed(buffer_addrs, shadow_arena, root_va, 128);
-        lines.push(format_tlas_root_dump_line(
-            idx, origin, root_va, overlap, mapped, shadow, &buf,
-        ));
     }
 
     let mut inst_dumps: Vec<([u8; 128], bool)> = Vec::new();
-    let snap = walk_tlas_to_triangles_inner(roots, reader, Some(&mut inst_dumps));
-    for (idx, (bytes, mapped)) in inst_dumps.iter().enumerate() {
-        lines.push(format_tlas_instance_dump_line(idx, *mapped, bytes));
+    let snap = if want_instance_dump {
+        walk_tlas_to_triangles_inner(roots, reader, Some(&mut inst_dumps))
+    } else {
+        walk_tlas_to_triangles_inner(roots, reader, None)
+    };
+    if !inst_dumps.is_empty() && !TLAS_INSTANCE_HEX_DUMP_EMITTED.swap(true, Ordering::AcqRel) {
+        for (idx, (bytes, mapped)) in inst_dumps.iter().enumerate() {
+            lines.push(format_tlas_instance_dump_line(idx, *mapped, bytes));
+        }
     }
     (snap, lines)
 }
@@ -4013,5 +4097,181 @@ mod tests {
         );
         assert_eq!(lines_after_reset.len(), 2);
         assert!(lines_after_reset[0].contains("origin=unknown"));
+    }
+
+    #[test]
+    fn resolve_bvh_root_node_follows_w1_and_large_header_offsets_up_to_16_mib() {
+        let mut reader = MapGuestReader::new();
+        let unit = [-10.0, -10.0, -10.0, 10.0, 10.0, 10.0];
+
+        // Synthetic RDNA2 header where `w[1]` encodes a Box32 root at +0x5000
+        // (`(0x5000 >> 3) | 5`) and `w[12]` (+0x30) is also `0x5000`, pointing to
+        // Box32 -> tag-6 InstanceNode -> BLAS -> valid Triangle leaf.
+        let tlas_va = 0xA_2000_0000u64;
+        let blas_va = 0xB_2000_0000u64;
+        let root_box_off = 0x5000usize;
+        let inst_off = root_box_off + 128; // granule 322
+        let mut tlas = vec![0u8; inst_off + 128];
+        write_u32(&mut tlas, 0x00, 1); // non-zero word so header isn't treated as empty
+        write_u32(&mut tlas, 0x04, ((root_box_off as u32) >> 3) | 5); // w[1] Box32 ptr
+        write_u32(&mut tlas, 0x10, 1); // subnormal as f32 so header itself is not a box node
+        write_u32(&mut tlas, 0x30, root_box_off as u32); // w[12] (+0x30) = 0x5000
+        tlas[root_box_off..root_box_off + 128].copy_from_slice(&make_box32([
+            (encode_ptr((inst_off / 64) as u32, 6), unit),
+            (u32::MAX, [0.0; 6]),
+            (u32::MAX, [0.0; 6]),
+            (u32::MAX, [0.0; 6]),
+        ]));
+        tlas[inst_off..inst_off + 128].copy_from_slice(&make_instance_node(
+            identity_3x4(),
+            0xFF,
+            blas_va,
+        ));
+
+        let mut blas = vec![0u8; 256];
+        blas[0..64].copy_from_slice(&make_box16([
+            (encode_ptr(1, 0), unit), // Triangle leaf @ +64
+            (u32::MAX, [0.0; 6]),
+            (u32::MAX, [0.0; 6]),
+            (u32::MAX, [0.0; 6]),
+        ]));
+        blas[64..128].copy_from_slice(&make_triangle_node(
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ));
+
+        reader.insert(tlas_va, tlas);
+        reader.insert(blas_va, blas);
+
+        let snap = walk_tlas_to_triangles(&[tlas_va], &mut reader);
+        assert_eq!(snap.tlas_roots_inspected, 1);
+        assert!(snap.tlas_box32_nodes >= 1);
+        assert_eq!(snap.instance_nodes_inspected, 1);
+        assert_eq!(snap.unique_blas_reached, 1);
+        assert_eq!(snap.blas_reachable_tri_nodes, 1);
+
+        // Verify `w[1]` alone (with +0x28/+0x30 zeroed) resolves a Box16 root at +0x6000.
+        let mut w1_only_hdr = [0u8; 128];
+        write_u32(&mut w1_only_hdr, 0x04, (0x6000u32 >> 3) | 4);
+        write_u32(&mut w1_only_hdr, 0x10, 1);
+        let box16_va = 0xC_2000_0000u64;
+        let mut box16_region = vec![0u8; 0x6000 + 128];
+        box16_region[..128].copy_from_slice(&w1_only_hdr);
+        box16_region[0x6000..0x6040].copy_from_slice(&make_box16([
+            (encode_ptr((0x6040u32) / 64, 0), unit),
+            (u32::MAX, [0.0; 6]),
+            (u32::MAX, [0.0; 6]),
+            (u32::MAX, [0.0; 6]),
+        ]));
+        reader.insert(box16_va, box16_region);
+        let (resolved_va, resolved_kind, _) =
+            resolve_bvh_root_node(box16_va, w1_only_hdr, &mut reader);
+        assert_eq!(resolved_va, box16_va + 0x6000);
+        assert!(resolved_kind == BoxNodeKind::Box16);
+    }
+
+    #[test]
+    fn tlas_root_box_dump_and_split_one_shot_flags_allow_later_instance_dump() {
+        let _guard = GLOBAL_BVH_VALIDATION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        begin_bvh_validation_session();
+
+        let buffer_addrs = std::sync::Arc::new(crate::cmdlist::BufferAddressRegistry::default());
+        let mut reader = MapGuestReader::new();
+        let unit = [-10.0, -10.0, -10.0, 10.0, 10.0, 10.0];
+
+        // Root 1: headered Box32 at +0x5000 with zero tag-6 instances (empty children).
+        let root1_va = 0xA_3456_7840u64;
+        let root_box_off = 0x5000usize;
+        let mut root1 = vec![0u8; root_box_off + 128];
+        write_u32(&mut root1, 0x04, ((root_box_off as u32) >> 3) | 5);
+        write_u32(&mut root1, 0x10, 1);
+        write_u32(&mut root1, 0x30, root_box_off as u32);
+        root1[root_box_off..root_box_off + 128].copy_from_slice(&make_box32([
+            (u32::MAX, [0.0; 6]),
+            (u32::MAX, [0.0; 6]),
+            (u32::MAX, [0.0; 6]),
+            (u32::MAX, [0.0; 6]),
+        ]));
+        reader.insert(root1_va, root1);
+
+        // Root 2: headered Box32 at +0x5000 with one tag-6 InstanceNode.
+        let root2_va = 0xA_4567_8940u64;
+        let blas_va = 0xB_4567_8900u64;
+        let inst_off = root_box_off + 128;
+        let mut root2 = vec![0u8; inst_off + 128];
+        write_u32(&mut root2, 0x04, ((root_box_off as u32) >> 3) | 5);
+        write_u32(&mut root2, 0x10, 1);
+        write_u32(&mut root2, 0x30, root_box_off as u32);
+        root2[root_box_off..root_box_off + 128].copy_from_slice(&make_box32([
+            (encode_ptr((inst_off / 64) as u32, 6), unit),
+            (u32::MAX, [0.0; 6]),
+            (u32::MAX, [0.0; 6]),
+            (u32::MAX, [0.0; 6]),
+        ]));
+        root2[inst_off..inst_off + 128].copy_from_slice(&make_instance_node(
+            identity_3x4(),
+            0xFF,
+            blas_va,
+        ));
+        reader.insert(root2_va, root2);
+
+        // Call 1: emits `tlas_root_dump` + `tlas_root_box_dump`, zero `tlas_instance_dump`.
+        let (_snap1, lines1) = try_collect_tlas_hex_dumps(
+            true,
+            Some(&buffer_addrs),
+            &buffer_addrs,
+            None,
+            &[],
+            &[],
+            &[root1_va],
+            &mut reader,
+        );
+        assert_eq!(lines1.len(), 2);
+        assert!(lines1[0].starts_with("[nyxia-rt-validate] tlas_root_dump idx=0 "));
+        assert!(lines1[1].starts_with(
+            "[nyxia-rt-validate] tlas_root_box_dump idx=0 rel_off=0x5000 kind=box32 mapped=true words32=["
+        ));
+        assert!(
+            !lines1[1].contains("a34567840") && !lines1[1].contains("a3456c840"),
+            "tlas_root_box_dump must never log raw guest VAs"
+        );
+        assert_eq!(
+            lines1[1].matches("0x").count(),
+            33, // 1 for rel_off + 32 hex words
+        );
+        assert!(lines1.iter().all(|l| !l.contains("tlas_instance_dump")));
+
+        // Call 2: emits `tlas_instance_dump`, zero duplicate `tlas_root_dump` / `tlas_root_box_dump`.
+        let (_snap2, lines2) = try_collect_tlas_hex_dumps(
+            true,
+            Some(&buffer_addrs),
+            &buffer_addrs,
+            None,
+            &[],
+            &[],
+            &[root2_va],
+            &mut reader,
+        );
+        assert_eq!(lines2.len(), 1);
+        assert!(lines2[0].starts_with(
+            "[nyxia-rt-validate] tlas_instance_dump idx=0 tag=6 mapped=true words32=["
+        ));
+        assert_eq!(lines2[0].matches("0x").count(), 32);
+
+        // Call 3: emits neither.
+        let (_snap3, lines3) = try_collect_tlas_hex_dumps(
+            true,
+            Some(&buffer_addrs),
+            &buffer_addrs,
+            None,
+            &[],
+            &[],
+            &[root2_va],
+            &mut reader,
+        );
+        assert!(lines3.is_empty());
     }
 }
