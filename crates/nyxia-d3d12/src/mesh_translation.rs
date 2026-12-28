@@ -26,12 +26,16 @@ use gantry_host_api::{GpuError, GpuResult, RootSignatureId};
 pub(crate) use crate::compute_translation::ComputeMaterializerContext as MeshMaterializerContext;
 use crate::compute_translation::{
     COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR, get_or_create_augmented_root_signature_in,
+    get_or_create_augmented_root_signature_with_force_in,
 };
 use crate::device::{
     exceeds_host_spirv_word_budget, peek_paired_ps_param_widths, synthesize_empty_fragment_spirv,
 };
 use crate::host_handle::OwnedRootSignature;
-use crate::pipeline::{GraphicsSpirvMeta, parse_graphics_spirv_meta_with_roots};
+use crate::pipeline::{
+    FssmVaRewriteOutcome, GraphicsSpirvMeta, MeshVaTableMeta, parse_graphics_spirv_meta_with_roots,
+    parse_mesh_spirv_va_meta, rewrite_fssm_mesh_va_table,
+};
 use crate::root_sig::NyrsRootSignature;
 use crate::shader::{ParamWidthsSpec, ShaderCompileOptions};
 use crate::trace::{
@@ -76,6 +80,9 @@ pub struct ResolvedMesh {
     /// BDA/PSB guard flags over both stages; `None` only for templates wrapping caller-supplied
     /// words or pre-created host pipelines, whose COM object scans them instead.
     pub meta: Option<GraphicsSpirvMeta>,
+    /// Verified `#934`/`#935` VA-table rewrite metadata for the mesh stage; `None` only for
+    /// templates wrapping caller-supplied words or pre-created host pipelines.
+    pub va_table_meta: Option<MeshVaTableMeta>,
     /// `true` when the mesh translation was served from the shader cache.
     pub ms_cache_hit: bool,
     /// `true` when the pixel translation was served from the shader cache (`false` when absent).
@@ -413,7 +420,7 @@ pub(crate) fn translate_mesh(
     let translate_us = translate_timer.elapsed_us();
     translate_timer.stop();
 
-    let (effective_root_signature, augmented_root_signature) =
+    let (mut effective_root_signature, mut augmented_root_signature) =
         match get_or_create_augmented_root_signature_in(
             &ctx.host,
             &ctx.reaper,
@@ -448,7 +455,7 @@ pub(crate) fn translate_mesh(
         }
     };
 
-    let (ms_words, ps_words) = match crate::spirv_mesh_compact::compact_mesh_fragment_interface(
+    let (mut ms_words, ps_words) = match crate::spirv_mesh_compact::compact_mesh_fragment_interface(
         &ms_words, &ps_words, ps_absent,
     ) {
         (std::borrow::Cow::Borrowed(_), std::borrow::Cow::Borrowed(_)) => (ms_words, ps_words),
@@ -464,6 +471,46 @@ pub(crate) fn translate_mesh(
         ),
     };
 
+    let mut va_table_meta = MeshVaTableMeta::default();
+    if let FssmVaRewriteOutcome::Rewritten { words, .. } =
+        rewrite_fssm_mesh_va_table(&ms_words, &rs_meta.parameters)
+        && !exceeds_host_spirv_word_budget(words.len(), max_spirv_words)
+    {
+        let rewritten_va_meta = parse_mesh_spirv_va_meta(&words, &rs_meta.parameters);
+        if rewritten_va_meta.uses_va_translated_bda
+            && rewritten_va_meta.va_table_root_param.is_some()
+        {
+            let (va_rs_meta, _va_param) = rs_meta.with_appended_va_table_param();
+            let (va_root_sig, va_augmented_rs) =
+                match get_or_create_augmented_root_signature_with_force_in(
+                    &ctx.host,
+                    &ctx.reaper,
+                    &ctx.inline_sampler_root_sigs,
+                    base_root_signature,
+                    &va_rs_meta,
+                    &combined_inline_samplers,
+                    true,
+                ) {
+                    Ok(resolved) => resolved,
+                    Err(err) => {
+                        emit_diag(
+                            ordinal,
+                            ms_started,
+                            PsoTraceStage::Mesh,
+                            ms_cache_hit,
+                            PsoFailureCategory::HostPipelineError,
+                            classify_host_pipeline_error(&err),
+                        );
+                        return Err(err);
+                    }
+                };
+            effective_root_signature = va_root_sig;
+            augmented_root_signature = va_augmented_rs;
+            ms_words = Arc::new(words);
+            va_table_meta = rewritten_va_meta;
+        }
+    }
+
     let meta =
         parse_graphics_spirv_meta_with_roots(&[&ms_words, &ps_words], Some(&rs_meta.parameters));
     Ok(ResolvedMesh {
@@ -474,6 +521,7 @@ pub(crate) fn translate_mesh(
         ms_subgroup_size,
         ps_subgroup_size,
         meta: Some(meta),
+        va_table_meta: Some(va_table_meta),
         ms_cache_hit,
         ps_cache_hit,
         ms_duration_us,

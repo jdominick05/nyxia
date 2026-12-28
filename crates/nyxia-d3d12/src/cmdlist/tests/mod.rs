@@ -872,6 +872,8 @@ fn recording_draw_diag_info_snapshots_bound_state() {
         compute_pso_mutating_indirect_va_descs: Arc::from([]),
         graphics_pso: None,
         graphics_pso_uses_unrooted_bda: false,
+        graphics_pso_uses_va_translated_bda: false,
+        graphics_pso_va_table_root_param: None,
         graphics_pso_uses_unguarded_psb_bitcast: false,
         graphics_pso_uses_guarded_mutating_psb_bitcast: false,
         graphics_pso_uses_unbounded_psb_bitcast: false,

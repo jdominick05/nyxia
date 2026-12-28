@@ -17,11 +17,11 @@ use crate::types::{
 };
 use gantry_host_api::command::{
     CommandListKind, DispatchArgs, DrawArgs, DrawIndexedArgs, IndexBufferView, IndexFormat,
-    ScissorRect, VertexBufferView, Viewport,
+    RootConstants, ScissorRect, VertexBufferView, Viewport,
 };
 use gantry_host_api::pipeline::{PrimitiveTopology, VertexElement, VertexFormat};
 use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass, ResourceState};
-use gantry_host_api::{BufferId, GpuError, GpuResult, HostGpu, TextureId};
+use gantry_host_api::{BufferId, CommandListId, GpuError, GpuResult, HostGpu, TextureId};
 use std::ffi::c_void;
 use std::mem::align_of;
 use std::sync::Arc;
@@ -30,6 +30,120 @@ use super::barriers::{mark_dual_range_dirty, sync_dual_range_storage_to_depth};
 use super::recording::ReplayOp;
 use super::roots::{MAX_VERTEX_BUFFER_SLOTS, MAX_VIEWPORTS_PER_PIPELINE, ffi_array};
 use super::{CommandListState, ID3D12GraphicsCommandList, ffi_read_aligned};
+
+pub(super) struct PreparedMeshVaTableBinding {
+    param: u32,
+    binding: super::va_table::VaTableBinding,
+    shadow_safe: bool,
+}
+
+/// Synchronize the GPU VA->BDA table snapshot for a VA-translated mesh draw **before** opening
+/// the render pass so any required `copy_buffer` + global visibility barrier executes strictly
+/// outside a Vulkan render pass.
+///
+/// Returns `Ok(None)` when the active graphics PSO is not a VA-translated mesh PSO.
+/// Fails closed when `va_owner` or `graphics_pso_va_table_root_param` is missing, when segment
+/// creation fails, or when uploading the VA table snapshot returns a host error.
+pub(super) fn prepare_va_table_for_mesh_draw(
+    rec: &mut super::recording::Recording,
+    va_owner: Option<&Arc<super::va_table::GpuVaTableOwner>>,
+    buffer_addrs: &super::uma::BufferAddressRegistry,
+    host: &dyn HostGpu,
+    shadow_safe: bool,
+) -> Result<Option<PreparedMeshVaTableBinding>, &'static str> {
+    if !rec
+        .graphics_pso
+        .as_ref()
+        .is_some_and(BoundGraphicsPso::is_mesh)
+        || !rec.graphics_pso_uses_va_translated_bda
+    {
+        return Ok(None);
+    }
+    let (Some(va_owner), Some(va_param)) = (va_owner, rec.graphics_pso_va_table_root_param) else {
+        return Err("missing_va_table_owner");
+    };
+    va_owner.reconcile_shadow_before_sync();
+    let current_gen = buffer_addrs.mutation_generation();
+    let current_shadow_gen = va_owner.active_shadow_generation();
+    let cached = if shadow_safe {
+        rec.last_shadow_safe_va_table_binding
+    } else {
+        rec.last_va_table_binding
+    };
+    let binding = if let Some(last) = cached
+        && last.mutation_generation == current_gen
+        && last.shadow_generation == current_shadow_gen
+    {
+        last
+    } else {
+        // Upload copies and visibility barriers must execute outside an active render pass.
+        rec.end_pass_if_active(host);
+        let Some(sync_cmd) = rec.ensure_segment_kind(host, CommandListKind::Graphics) else {
+            return Err("ensure_segment_failed");
+        };
+        let upload_res = if shadow_safe {
+            va_owner.sync_shadow_safe_snapshot_with_copy(sync_cmd, CommandListKind::Graphics)
+        } else {
+            va_owner.sync_snapshot_with_copy(sync_cmd, CommandListKind::Graphics)
+        };
+        let upload = match upload_res {
+            Ok(upload) => upload,
+            Err(e) => {
+                let reason = crate::trace::classify_host_pipeline_error(&e);
+                rec.record_err_for("SyncVaTable", Err(e));
+                return Err(reason);
+            }
+        };
+        let binding = upload.binding;
+        if upload.uploaded_new_version {
+            rec.pending_va_table_uploads.push(upload);
+        }
+        if shadow_safe {
+            rec.last_shadow_safe_va_table_binding = Some(binding);
+        } else {
+            rec.last_va_table_binding = Some(binding);
+        }
+        binding
+    };
+    Ok(Some(PreparedMeshVaTableBinding {
+        param: va_param,
+        binding,
+        shadow_safe,
+    }))
+}
+
+/// Push the 8-dword `VaTableHeader` root constants for a previously prepared mesh VA table
+/// binding onto the active graphics segment `cmd`, skipping redundant pushes for the same
+/// `(cmd, va_param, version)` on the same bound PSO.
+pub(super) fn bind_prepared_va_table_for_mesh_draw(
+    rec: &mut super::recording::Recording,
+    host: &dyn HostGpu,
+    cmd: CommandListId,
+    prepared: Option<PreparedMeshVaTableBinding>,
+) -> Result<(), &'static str> {
+    let Some(prepared) = prepared else {
+        return Ok(());
+    };
+    let state_key = (cmd, prepared.param, prepared.binding.header.version);
+    if rec.bound_va_table_state != Some(state_key) {
+        let dwords = prepared.binding.header.to_shader_dwords();
+        match host.set_root_constants(cmd, RootConstants::new(prepared.param, &dwords)) {
+            Ok(()) => {
+                rec.push_replay_op(ReplayOp::SetVaTableRootConstants {
+                    parameter: prepared.param,
+                    shadow_safe: prepared.shadow_safe,
+                });
+                rec.bound_va_table_state = Some(state_key);
+            }
+            Err(e) => {
+                let reason = crate::trace::classify_host_pipeline_error(&e);
+                rec.record_err_for("BindVaTableRootConstants", Err(e));
+                return Err(reason);
+            }
+        }
+    }
+    Ok(())
+}
 
 pub(super) enum TopoLowerOutcome {
     Handled(GpuResult<()>),
@@ -1385,6 +1499,8 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             // placeholders.
             let guard_meta = pso.state.graphics_guard_flags();
             rec.graphics_pso_uses_unrooted_bda = guard_meta.uses_unrooted_bda;
+            rec.graphics_pso_uses_va_translated_bda = false;
+            rec.graphics_pso_va_table_root_param = None;
             rec.graphics_pso_uses_unguarded_psb_bitcast = guard_meta.uses_unguarded_psb_bitcast;
             rec.graphics_pso_uses_guarded_mutating_psb_bitcast =
                 guard_meta.uses_guarded_mutating_psb_bitcast;
@@ -1394,6 +1510,7 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             rec.graphics_pso_mutating_va_translated = guard_meta.mutating_va_translated;
             if pso_changed {
                 rec.graphics_pso = Some(BoundGraphicsPso::Vertex(Arc::clone(tmpl)));
+                rec.bound_va_table_state = None;
             }
             rec.retain_graphics_pipeline(tmpl);
             if let Some(rs_owner) = pso.state.owned_root_signature.as_ref() {
@@ -1457,7 +1574,10 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             // deferred mesh PSO's flags come from its single-flight translation, which completed
             // before `prepared_mesh` could succeed, never from construction-time placeholders.
             let guard_meta = pso.state.graphics_guard_flags();
+            let va_meta = pso.state.mesh_va_table_meta();
             rec.graphics_pso_uses_unrooted_bda = guard_meta.uses_unrooted_bda;
+            rec.graphics_pso_uses_va_translated_bda = va_meta.uses_va_translated_bda;
+            rec.graphics_pso_va_table_root_param = va_meta.va_table_root_param;
             rec.graphics_pso_uses_unguarded_psb_bitcast = guard_meta.uses_unguarded_psb_bitcast;
             rec.graphics_pso_uses_guarded_mutating_psb_bitcast =
                 guard_meta.uses_guarded_mutating_psb_bitcast;
@@ -1467,6 +1587,7 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             rec.graphics_pso_mutating_va_translated = guard_meta.mutating_va_translated;
             if pso_changed {
                 rec.graphics_pso = Some(BoundGraphicsPso::Mesh(Arc::clone(mesh)));
+                rec.bound_va_table_state = None;
             }
             rec.retain_mesh_pipeline(mesh);
             if let Some(rs_owner) = pso.state.owned_root_signature.as_ref() {

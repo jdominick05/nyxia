@@ -282,6 +282,7 @@ impl MeshPipelineTemplate {
             ms_subgroup_size,
             ps_subgroup_size,
             meta: None,
+            va_table_meta: None,
             ms_cache_hit: false,
             ps_cache_hit: false,
             ms_duration_us: None,
@@ -492,6 +493,14 @@ impl MeshPipelineTemplate {
     #[must_use]
     pub fn resolved_meta(&self) -> Option<GraphicsSpirvMeta> {
         self.resolved().and_then(|r| r.meta)
+    }
+
+    /// Verified `#934`/`#935` VA-table metadata of the translated mesh stage, when this template
+    /// translated its own shaders. `None` before translation and for templates wrapping
+    /// caller-supplied words or pre-created host pipelines (the COM object carries those).
+    #[must_use]
+    pub fn resolved_va_table_meta(&self) -> Option<crate::pipeline::MeshVaTableMeta> {
+        self.resolved().and_then(|r| r.va_table_meta)
     }
 
     /// Compiled mesh-shader SPIR-V words, once resolved.

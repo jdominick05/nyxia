@@ -190,6 +190,23 @@ impl PipelineState {
         }
     }
 
+    /// Verified `#934`/`#935` VA-table metadata to apply when this mesh PSO is bound.
+    ///
+    /// Prefers the mesh template's resolved metadata (for deferred Xbox PSOs) and falls back to
+    /// the metadata scanned into this COM object.
+    #[must_use]
+    pub(crate) fn mesh_va_table_meta(&self) -> super::MeshVaTableMeta {
+        if let PipelineKind::Mesh(template) = &self.kind
+            && let Some(va_meta) = template.resolved_va_table_meta()
+        {
+            return va_meta;
+        }
+        super::MeshVaTableMeta {
+            uses_va_translated_bda: self.uses_va_translated_bda,
+            va_table_root_param: self.va_table_root_param,
+        }
+    }
+
     /// BDA/PSB guard flags to apply when this graphics-family PSO is bound.
     ///
     /// A graphics or mesh template that translated its own shaders (eagerly, or lazily on
@@ -602,17 +619,27 @@ pub(crate) fn new_mesh_pipeline_with_shared_template(
     // A template that already translated carries its own scanned flags; a deferred (pending)
     // template has none yet and keeps `false` placeholders here, because `SetPipelineState`
     // reads the resolved flags back from the template (`PipelineState::graphics_guard_flags`).
-    let meta = match template.resolved() {
-        Some(resolved) => match resolved.meta {
-            Some(meta) => meta,
-            None => parse_graphics_spirv_meta_with_roots(
-                &[&resolved.ms_words, &resolved.ps_words],
-                Some(&root_params),
-            ),
-        },
-        None => GraphicsSpirvMeta::default(),
+    let (meta, va_meta) = match template.resolved() {
+        Some(resolved) => {
+            let meta = match resolved.meta {
+                Some(meta) => meta,
+                None => parse_graphics_spirv_meta_with_roots(
+                    &[&resolved.ms_words, &resolved.ps_words],
+                    Some(&root_params),
+                ),
+            };
+            let va_meta = match resolved.va_table_meta {
+                Some(va_meta) => va_meta,
+                None => super::parse_mesh_spirv_va_meta(&resolved.ms_words, &root_params),
+            };
+            (meta, va_meta)
+        }
+        None => (
+            GraphicsSpirvMeta::default(),
+            super::MeshVaTableMeta::default(),
+        ),
     };
-    new_mesh_pipeline_with_flags(host, template, meta, root_params)
+    new_mesh_pipeline_with_flags(host, template, meta, va_meta, root_params)
 }
 
 fn new_mesh_pipeline_from_shared_template(
@@ -623,13 +650,15 @@ fn new_mesh_pipeline_from_shared_template(
     root_params: Vec<RootParamMeta>,
 ) -> ComPtr<ID3D12PipelineState> {
     let meta = parse_graphics_spirv_meta_with_roots(&[ms_words, ps_words], Some(&root_params));
-    new_mesh_pipeline_with_flags(host, mesh, meta, root_params)
+    let va_meta = super::parse_mesh_spirv_va_meta(ms_words, &root_params);
+    new_mesh_pipeline_with_flags(host, mesh, meta, va_meta, root_params)
 }
 
 fn new_mesh_pipeline_with_flags(
     host: Arc<dyn HostGpu>,
     mesh: Arc<MeshPipelineTemplate>,
     meta: GraphicsSpirvMeta,
+    va_meta: super::MeshVaTableMeta,
     root_params: Vec<RootParamMeta>,
 ) -> ComPtr<ID3D12PipelineState> {
     let (uses_unguarded_psb_bitcast, uses_guarded_mutating_psb_bitcast, uses_unbounded_psb_bitcast) =
@@ -656,10 +685,10 @@ fn new_mesh_pipeline_with_flags(
             root_params: Some(Arc::new(root_params)),
             workgroup_size: [1, 1, 1],
             uses_unrooted_bda: meta.uses_unrooted_bda,
-            uses_va_translated_bda: false,
+            uses_va_translated_bda: va_meta.uses_va_translated_bda,
             uses_bvh_software_traversal: false,
             compute_shader_digest_override: None,
-            va_table_root_param: None,
+            va_table_root_param: va_meta.va_table_root_param,
             bvh_telemetry_root_param: None,
             uses_unguarded_psb_bitcast,
             uses_guarded_mutating_psb_bitcast,
