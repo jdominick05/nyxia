@@ -1,6 +1,7 @@
 //! `ID3D12Resource` COM object and sound `Map`/`Unmap` shadow-buffer staging.
 
 mod buffer_reaper;
+mod cpu_shadow;
 mod dual_depth_uav;
 pub(crate) mod gfx10_swizzle;
 mod reaper;
@@ -42,6 +43,8 @@ pub(crate) use buffer_reaper::{
     DEFAULT_TIMELINE_RECLAIM_TIMEOUT, RetiredBuffer, TimelineTicketSnapshot,
     destroy_retired_buffer, fail_closed_retired_buffer,
 };
+pub(crate) use cpu_shadow::CpuShadowIndex;
+use cpu_shadow::ShadowCell;
 pub use dual_depth_uav::{
     DirtyState, DualDepthUavRegistry, DualDepthUavState, DualPlaneCompanions, PlaneSync,
     SubresourceSync,
@@ -156,7 +159,10 @@ pub struct ResourceInner {
     /// (`0` for aliased subrange views where `owns_host_buffer == false`).
     pub(super) tracked_live_bytes: u64,
     /// Safe heap-allocated shadow buffer for `Map`/`Unmap` (no lifetime-transmutation UB).
-    shadow: Mutex<Option<ShadowBuffer>>,
+    /// `Arc` so [`CpuShadowIndex`] can reference the cell weakly (`#1147`).
+    shadow: Arc<ShadowCell>,
+    /// Index holding this resource's shadow, set only for committed `Upload` buffers (`#1147`).
+    cpu_shadow_index: OnceLock<Weak<CpuShadowIndex>>,
     /// Active direct-map count for a zero-copy imported buffer.
     imported_map_count: AtomicU32,
     /// Optional guest allocation retained for exact-once release on drop.
@@ -282,6 +288,33 @@ impl ResourceInner {
     #[inline]
     pub(crate) fn mark_unexposed_for_immediate_drop(&self) {
         self.skip_deferred_reap.store(true, Ordering::Release);
+    }
+
+    /// Publish this buffer's `Map` shadow to record-time readers (`#1147`).
+    ///
+    /// Only committed resources may call this: placed `Upload` resources can alias one another in
+    /// a heap, so one shadow would miss another's writes. Imported, guest-VA-synced, aliased and
+    /// UAV-capable (GPU-writable) buffers are ineligible as well.
+    pub(super) fn register_committed_cpu_shadow(&self) {
+        let ResourceHandle::Buffer(buf_id) = self.handle else {
+            return;
+        };
+        if self.memory_class != MemoryClass::Upload
+            || self.is_imported()
+            || self.evictable_external_host_import.is_some()
+            || self.guest_va_sync.is_some()
+            || !self.owns_host_buffer
+            || self.host_buffer_offset != 0
+            || (self.desc.flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0
+        {
+            return;
+        }
+        let Some(sa) = self.shadow_arena.as_ref().and_then(Weak::upgrade) else {
+            return;
+        };
+        let index = sa.cpu_shadows();
+        index.register(buf_id, &self.shadow);
+        let _ = self.cpu_shadow_index.set(Arc::downgrade(index));
     }
 
     fn is_imported(&self) -> bool {
@@ -1139,12 +1172,15 @@ impl ResourceInner {
 
 impl Drop for ResourceInner {
     fn drop(&mut self) {
-        if let Some(shadow) = self
-            .shadow
-            .get_mut()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
+        if let ResourceHandle::Buffer(id) = self.handle
+            && let Some(index) = self.cpu_shadow_index.get().and_then(Weak::upgrade)
         {
+            index.unregister(id, &self.shadow);
+        }
+        // Take first so the guard is released before the backing is freed here (never by a
+        // reader that still holds the cell).
+        let taken = self.shadow.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(shadow) = taken {
             crate::trace::resource_memory_profile()
                 .record_buffer_cpu_shadow_free(shadow.backing.len() as u64);
         }

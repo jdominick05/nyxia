@@ -3,7 +3,7 @@
 use std::ffi::c_void;
 use std::mem::align_of;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use gantry_host_api::command::{
     Barrier, BufferTextureCopy, CommandListKind, Extent3, Offset3, SubmitDesc, TextureSubresource,
@@ -497,7 +497,7 @@ pub(crate) fn new_resource_with_guest_allocation_and_xbox_texture_backing(
     on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
     deferred_texture_reaper: Arc<DeferredTextureReaper>,
 ) -> ComPtr<ID3D12Resource> {
-    new_resource_inner(
+    let resource = new_resource_inner(
         host,
         handle,
         desc,
@@ -520,7 +520,10 @@ pub(crate) fn new_resource_with_guest_allocation_and_xbox_texture_backing(
         None,
         on_drop,
         deferred_texture_reaper,
-    )
+    );
+    // Only the committed-resource creation paths come through here (`#1147`).
+    resource.state.inner.register_committed_cpu_shadow();
+    resource
 }
 
 /// Create an `ID3D12Resource` COM object backed by a non-owning external host-memory import
@@ -784,7 +787,8 @@ pub(crate) fn new_guest_va_sync_buffer_inner_with_drop_hook(
         gpu_address,
         reserved: false,
         tracked_live_bytes,
-        shadow: Mutex::new(None),
+        shadow: Arc::new(Mutex::new(None)),
+        cpu_shadow_index: OnceLock::new(),
         imported_map_count: AtomicU32::new(0),
         guest_allocation: None,
         external_host_import_addr: None,
@@ -930,7 +934,8 @@ fn new_resource_inner(
         gpu_address,
         reserved,
         tracked_live_bytes,
-        shadow: Mutex::new(None),
+        shadow: Arc::new(Mutex::new(None)),
+        cpu_shadow_index: OnceLock::new(),
         imported_map_count: AtomicU32::new(0),
         guest_allocation,
         external_host_import_addr,

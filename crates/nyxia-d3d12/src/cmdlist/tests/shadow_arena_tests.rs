@@ -6246,6 +6246,7 @@ fn shadow_arena_indirect_va_task_buffer_discovery_and_safety() {
                 is_indirect_dispatch: false,
                 va_query: Some(&va_query),
                 memory_pinner: None,
+                owner: None,
             }),
             true,
             true,
@@ -6288,6 +6289,7 @@ fn shadow_arena_indirect_va_task_buffer_discovery_and_safety() {
                     is_indirect_dispatch: false,
                     va_query: None,
                     memory_pinner: None,
+                    owner: None,
                 }),
                 true,
                 true,
@@ -6316,6 +6318,7 @@ fn shadow_arena_indirect_va_task_buffer_discovery_and_safety() {
                     is_indirect_dispatch: false,
                     va_query: Some(&va_query),
                     memory_pinner: Some(&deny_pinner),
+                    owner: None,
                 }),
                 true,
                 true,
@@ -6346,6 +6349,7 @@ fn shadow_arena_indirect_va_task_buffer_discovery_and_safety() {
                 is_indirect_dispatch: false,
                 va_query: Some(&va_query),
                 memory_pinner: Some(&allow_pinner),
+                owner: None,
             }),
             true,
             true,
@@ -6379,6 +6383,7 @@ fn shadow_arena_indirect_va_task_buffer_discovery_and_safety() {
                 is_indirect_dispatch: false,
                 va_query: Some(&va_query),
                 memory_pinner: Some(&allow_pinner),
+                owner: None,
             }),
             true,
             true,
@@ -6409,6 +6414,7 @@ fn shadow_arena_indirect_va_task_buffer_discovery_and_safety() {
                 is_indirect_dispatch: true,
                 va_query: Some(&va_query),
                 memory_pinner: Some(&allow_pinner),
+                owner: None,
             }),
             true,
             true,
@@ -7307,6 +7313,7 @@ fn shadow_arena_loop3_toggle_disables_indirect_va_task_scanning() {
                     is_indirect_dispatch: false,
                     va_query: Some(&va_query),
                     memory_pinner: None,
+                    owner: None,
                 }),
                 false,
                 true,
@@ -13934,6 +13941,7 @@ fn shadow_arena_loop3_host_visible_upload_ring_buffer_host_ptr_and_map_fallback(
             is_indirect_dispatch: false,
             va_query: None,
             memory_pinner: None,
+            owner: None,
         };
 
         // Pass 1: discovers `[dst_a_slab, dst_b_slab]` and requests shadows (`NeedsShadows`).
@@ -14138,6 +14146,7 @@ fn shadow_arena_read_host_visible_buffer_bytes_fail_closed_and_pin_denial() {
                 is_indirect_dispatch: false,
                 va_query: None,
                 memory_pinner: None,
+                owner: None,
             }),
             true,
             true,
@@ -14197,6 +14206,7 @@ fn shadow_arena_read_host_visible_buffer_bytes_fail_closed_and_pin_denial() {
                 is_indirect_dispatch: false,
                 va_query: Some(&va_query),
                 memory_pinner: Some(&deny_pinner),
+                owner: None,
             }),
             true,
             true,
@@ -14212,4 +14222,504 @@ fn shadow_arena_read_host_visible_buffer_bytes_fail_closed_and_pin_denial() {
     host.destroy_buffer(dev_buf);
     host.destroy_buffer(up_buf);
     host.destroy_buffer(dst_slab);
+}
+
+/// Device-backed fixture for the committed `Upload` CPU shadow tests (`#1147`).
+struct CommittedUploadFixture {
+    host: Arc<dyn HostGpu>,
+    dev: ComPtr<crate::device::ID3D12Device>,
+}
+
+const UPLOAD_RING_BYTES: u64 = 64 * 1024;
+const UPLOAD_SLAB_BYTES: u64 = 64 * 1024;
+
+impl CommittedUploadFixture {
+    fn new() -> Self {
+        let host: Arc<dyn HostGpu> = Arc::new(gantry_host_api::mock::MockHost::new());
+        let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe {
+            crate::device::d3d12_create_device(
+                &host,
+                0,
+                &crate::com::IID_ID3D12DEVICE,
+                &mut dev_ptr,
+            )
+        };
+        assert_eq!(hr, S_OK);
+        let dev = unsafe { ComPtr::from_raw_owned(dev_ptr as *mut crate::device::ID3D12Device) };
+        Self { host, dev }
+    }
+
+    fn arena(&self) -> &Arc<ShadowArenaOwner> {
+        &self.dev.state.shadow_arena
+    }
+
+    fn uma_slab(&self, va: u64) -> BufferId {
+        let slab = make_slab_buf(&*self.host, UPLOAD_SLAB_BYTES);
+        self.dev
+            .state
+            .buffer_addrs
+            .insert_uma_slab(va, UPLOAD_SLAB_BYTES, slab);
+        slab
+    }
+
+    /// A committed `D3D12_HEAP_TYPE_UPLOAD` buffer of [`UPLOAD_RING_BYTES`], mapped persistently.
+    fn mapped_upload(
+        &self,
+    ) -> (
+        ComPtr<crate::resource::ID3D12Resource>,
+        BufferId,
+        u64,
+        *mut u8,
+    ) {
+        let props = crate::types::D3D12_HEAP_PROPERTIES::new(crate::types::D3D12_HEAP_TYPE_UPLOAD);
+        let desc = crate::types::D3D12_RESOURCE_DESC {
+            dimension: crate::types::D3D12_RESOURCE_DIMENSION_BUFFER,
+            alignment: 0,
+            width: UPLOAD_RING_BYTES,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 0,
+            sample_desc: crate::types::DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: crate::types::D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            flags: 0,
+        };
+        let mut res_ptr: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe {
+            ((*self.dev.vtbl).create_committed_resource)(
+                self.dev.as_void_ptr(),
+                &props,
+                crate::types::D3D12_HEAP_FLAG_NONE,
+                &desc,
+                crate::types::D3D12_RESOURCE_STATE_GENERIC_READ,
+                std::ptr::null(),
+                &crate::com::IID_ID3D12RESOURCE,
+                &mut res_ptr,
+            )
+        };
+        assert_eq!(hr, S_OK);
+        let res =
+            unsafe { ComPtr::from_raw_owned(res_ptr as *mut crate::resource::ID3D12Resource) };
+        let ResourceHandle::Buffer(buf_id) = res.state.inner.handle else {
+            panic!("upload buffer handle");
+        };
+        let gpu_va = res.state.inner.gpu_address;
+        let mut mapped: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe { ((*res.vtbl).map)(res.as_void_ptr(), 0, std::ptr::null(), &mut mapped) };
+        assert_eq!(hr, S_OK);
+        (res, buf_id, gpu_va, mapped.cast::<u8>())
+    }
+}
+
+/// Write `va` at `offset` through a mapped pointer, as a guest would.
+fn store_va(mapped: *mut u8, offset: u64, va: u64) {
+    let bytes = va.to_le_bytes();
+    // SAFETY: every caller stays inside its live `UPLOAD_RING_BYTES` mapping.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.add(offset as usize), 8) };
+}
+
+fn upload_task_descs() -> [crate::pipeline::IndirectVaRootDesc; 2] {
+    [0, 8].map(|va_field_offset| crate::pipeline::IndirectVaRootDesc {
+        desc_param: 0,
+        stride_bytes: 40,
+        va_field_offset,
+    })
+}
+
+fn upload_task_decision(
+    arena: &ShadowArenaOwner,
+    buf_id: BufferId,
+    address: u64,
+    bound_size: u64,
+) -> DiagComputePsbDecision {
+    let descs = upload_task_descs();
+    let mut root = PhaseRootState::default();
+    root.params = vec![RootParamMeta::Srv {
+        shader_register: 0,
+        register_space: 0,
+    }];
+    root.pso_params = Some(Arc::new(root.params.clone()));
+    root.descriptors
+        .insert(0, (address, bound_size, Some(buf_id), None));
+    root.descriptor_guest_vas.insert(0, address);
+    diag_compute_psb_shadow_decision(
+        true,
+        false,
+        false,
+        0,
+        false,
+        true,
+        &[],
+        Some(IndirectVaDispatchCtx {
+            descs: &descs,
+            gx: 1,
+            gy: 1,
+            gz: 1,
+            workgroup_size: [2, 1, 1],
+            is_indirect_dispatch: false,
+            va_query: None,
+            memory_pinner: None,
+            owner: None,
+        }),
+        true,
+        true,
+        &root,
+        Some(arena),
+    )
+}
+
+#[test]
+fn shadow_arena_loop3_reads_mapped_committed_upload_shadow_before_host_flush() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let fx = CommittedUploadFixture::new();
+    let dst_a_va = 0x3_C100_0000u64;
+    let dst_b_va = 0x3_C200_0000u64;
+    let host_only_va = 0x3_C300_0000u64;
+    let dst_a = fx.uma_slab(dst_a_va);
+    let dst_b = fx.uma_slab(dst_b_va);
+    let host_only = fx.uma_slab(host_only_va);
+    let (res, buf_id, gpu_va, mapped) = fx.mapped_upload();
+
+    let ring_offset = 640u64;
+    store_va(mapped, ring_offset, dst_a_va + 0x100);
+    store_va(mapped, ring_offset + 8, dst_b_va + 0x200);
+    let address = gpu_va + ring_offset;
+    let bound = UPLOAD_RING_BYTES - ring_offset;
+
+    // Neither `Unmap` nor a submission happened, so the host buffer is still zero.
+    assert_eq!(
+        fx.arena()
+            .read_host_visible_buffer_bytes(buf_id, ring_offset, 80),
+        Some(vec![0u8; 80])
+    );
+    match upload_task_decision(fx.arena(), buf_id, address, bound) {
+        DiagComputePsbDecision::NeedsShadows(ids) => assert_eq!(ids, vec![dst_a, dst_b]),
+        _ => panic!("expected NeedsShadows from the mapped CPU shadow"),
+    }
+    fx.arena().ensure_shadow(dst_a).unwrap();
+    fx.arena().ensure_shadow(dst_b).unwrap();
+    match upload_task_decision(fx.arena(), buf_id, address, bound) {
+        DiagComputePsbDecision::AdmitShadow {
+            pending_written, ..
+        } => assert_eq!(
+            pending_written.slab_ranges(),
+            &[
+                (dst_a, 0x100, UPLOAD_SLAB_BYTES - 0x100),
+                (dst_b, 0x200, UPLOAD_SLAB_BYTES - 0x200),
+            ][..]
+        ),
+        _ => panic!("expected AdmitShadow from the mapped CPU shadow"),
+    }
+
+    // Unmapped with an empty written range: the shadow was never flushed, so the host buffer is
+    // what the GPU sees and Loop 3 must read it instead.
+    let empty = crate::types::D3D12_RANGE { begin: 0, end: 0 };
+    unsafe { ((*res.vtbl).unmap)(res.as_void_ptr(), 0, &empty) };
+    assert_eq!(fx.arena().cpu_shadow_len(buf_id), None);
+    assert_eq!(
+        fx.arena().read_cpu_shadow_bytes(buf_id, ring_offset, 80),
+        None
+    );
+    let mut host_map = fx.host.map_buffer(buf_id, ring_offset, 8).unwrap();
+    host_map
+        .write(0, &(host_only_va + 0x300).to_le_bytes())
+        .unwrap();
+    fx.host.unmap_buffer(host_map);
+    match upload_task_decision(fx.arena(), buf_id, address, bound) {
+        DiagComputePsbDecision::NeedsShadows(ids) => assert_eq!(ids, vec![host_only]),
+        _ => panic!("expected the host buffer fallback after Unmap"),
+    }
+}
+
+#[test]
+fn shadow_arena_cpu_shadow_reads_fail_closed_and_drop_unregisters() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let fx = CommittedUploadFixture::new();
+    let dst_va = 0x3_C400_0000u64;
+    let dst = fx.uma_slab(dst_va);
+    let (res, buf_id, gpu_va, mapped) = fx.mapped_upload();
+    let arena = Arc::clone(fx.arena());
+
+    assert_eq!(arena.cpu_shadow_len(buf_id), Some(UPLOAD_RING_BYTES));
+    assert!(arena.read_cpu_shadow_bytes(buf_id, 0, 8).is_some());
+    for (offset, len) in [
+        (0, 0),
+        (0, 16 * 1024 * 1024 + 1),
+        (UPLOAD_RING_BYTES, 1),
+        (UPLOAD_RING_BYTES - 7, 8),
+        (u64::MAX, 8),
+    ] {
+        assert_eq!(arena.read_cpu_shadow_bytes(buf_id, offset, len), None);
+    }
+
+    // A footprint past the end of the buffer clamps the task count instead of dropping the read.
+    let tail = UPLOAD_RING_BYTES - 40;
+    store_va(mapped, tail, dst_va + 0x40);
+    match upload_task_decision(&arena, buf_id, gpu_va + tail, UPLOAD_RING_BYTES) {
+        DiagComputePsbDecision::NeedsShadows(ids) => assert_eq!(ids, vec![dst]),
+        _ => panic!("expected the clamped tail task"),
+    }
+
+    drop(res);
+    assert!(!arena.cpu_shadows().contains(buf_id));
+    assert_eq!(arena.cpu_shadow_len(buf_id), None);
+    assert_eq!(arena.read_cpu_shadow_bytes(buf_id, 0, 8), None);
+}
+
+#[test]
+fn shadow_arena_late_write_probe_finds_bytes_written_after_dispatch() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let fx = CommittedUploadFixture::new();
+    let dev_this = fx.dev.as_void_ptr();
+    let dst_va = 0x3_C500_0000u64;
+    let _dst = fx.uma_slab(dst_va);
+    let (_res, _buf_id, gpu_va, mapped) = fx.mapped_upload();
+    fx.arena().force_loop3_diag_for_test();
+    fx.dev
+        .state
+        .rt_control
+        .set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
+
+    let mut alloc_ptr: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe {
+        ((*fx.dev.vtbl).create_command_allocator)(
+            dev_this,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            &crate::com::IID_ID3D12COMMAND_ALLOCATOR,
+            &mut alloc_ptr,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    let mut list_ptr: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe {
+        ((*fx.dev.vtbl).create_command_list)(
+            dev_this,
+            0,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            alloc_ptr,
+            std::ptr::null_mut(),
+            &crate::com::IID_ID3D12GRAPHICS_COMMAND_LIST,
+            &mut list_ptr,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    let cl = unsafe {
+        ComPtr::from_raw_owned(list_ptr as *mut crate::cmdlist::ID3D12GraphicsCommandList)
+    };
+
+    let host_params = [
+        gantry_host_api::pipeline::RootParameter::Srv {
+            shader_register: 0,
+            register_space: 0,
+        },
+        gantry_host_api::pipeline::RootParameter::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 8,
+        },
+    ];
+    let (rs, pso) = make_dummy_compute_pipeline(
+        &fx.host,
+        &cl.state.deferred_host_handle_reaper,
+        &host_params,
+    );
+    let root_params = vec![
+        RootParamMeta::Srv {
+            shader_register: 0,
+            register_space: 0,
+        },
+        RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 8,
+        },
+    ];
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.is_xbox = true;
+        rec.retain_root_signature(&rs);
+        rec.compute_pso = Some(pso);
+        rec.compute_workgroup_size = [2, 1, 1];
+        rec.compute_root.params = root_params.clone();
+        rec.compute_root.pso_params = Some(Arc::new(root_params));
+        rec.compute_pso_uses_va_translated_bda = true;
+        rec.compute_pso_va_table_root_param = Some(1);
+        rec.compute_pso_mutating_unknown_root = false;
+        rec.compute_pso_mutating_va_translated = true;
+        rec.compute_pso_mutating_indirect_va_descs = Arc::from(upload_task_descs());
+    }
+    let dispatch_at = |offset: u64| unsafe {
+        cmd_set_compute_root_shader_resource_view(cl.as_void_ptr(), 0, gpu_va + offset);
+        cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None);
+    };
+    let list_key = cl.as_void_ptr() as usize;
+    let no_inline = |_: usize, _: BufferId, _: u64, _: u64| None;
+
+    // Zero at `Dispatch()`: queued once, and unrelated submissions neither read nor drop it.
+    dispatch_at(640);
+    assert_eq!(fx.arena().pending_late_write_probes(), 1);
+    store_va(mapped, 640, dst_va + 0x100);
+    assert!(fx.arena().recheck_late_writes(&[0], no_inline).is_empty());
+    let lines = fx.arena().recheck_late_writes(&[list_key], no_inline);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    for field in [
+        "kind=late_write",
+        "src=cpu_shadow",
+        "submits_after=2",
+        "at_owner_submit=true",
+        "valid_vas=1",
+    ] {
+        assert!(lines[0].contains(field), "{field} missing in {}", lines[0]);
+    }
+    assert_eq!(fx.arena().pending_late_write_probes(), 0);
+
+    // The same through `ExecuteCommandLists`.
+    dispatch_at(1280);
+    assert_eq!(fx.arena().pending_late_write_probes(), 1);
+    store_va(mapped, 1280, dst_va + 0x200);
+    assert_eq!(unsafe { ((*cl.vtbl).close)(cl.as_void_ptr()) }, S_OK);
+    let queue_desc = crate::types::D3D12_COMMAND_QUEUE_DESC {
+        ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+        priority: 0,
+        flags: 0,
+        node_mask: 0,
+    };
+    let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe {
+        ((*fx.dev.vtbl).create_command_queue)(
+            dev_this,
+            &queue_desc,
+            &crate::com::IID_ID3D12COMMAND_QUEUE,
+            &mut queue_ptr,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    let queue =
+        unsafe { ComPtr::from_raw_owned(queue_ptr as *mut crate::queue::ID3D12CommandQueue) };
+    let lists = [cl.as_void_ptr()];
+    unsafe {
+        ((*queue.vtbl).execute_command_lists)(queue.as_void_ptr(), 1, lists.as_ptr());
+    }
+    assert_eq!(fx.arena().pending_late_write_probes(), 0);
+}
+
+#[test]
+fn shadow_arena_late_write_probe_queue_is_bounded_and_expires_once() {
+    use crate::cmdlist::shadow_arena::{
+        LATE_WRITE_SUBMIT_LIMIT, LateWriteProbe, LateWriteSource, MAX_LATE_WRITE_PROBES,
+    };
+
+    // Device creation writes process-global PSO gauges that milestone tests assert.
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let fx = CommittedUploadFixture::new();
+    let (_res, buf_id, _gpu_va, _mapped) = fx.mapped_upload();
+    fx.arena().force_loop3_diag_for_test();
+    let probe = |offset: u64| LateWriteProbe {
+        list_key: 1,
+        source: LateWriteSource::CpuShadow { id: buf_id, offset },
+        scan_len: 40,
+        stride: 40,
+        field_offsets: vec![0],
+        va_range: (0x1_0000, 1 << 48),
+    };
+    fx.arena().queue_late_write_probe(probe(0));
+    fx.arena().queue_late_write_probe(probe(0));
+    assert_eq!(fx.arena().pending_late_write_probes(), 1);
+
+    let no_inline = |_: usize, _: BufferId, _: u64, _: u64| None;
+    for _ in 1..LATE_WRITE_SUBMIT_LIMIT {
+        assert!(fx.arena().recheck_late_writes(&[1], no_inline).is_empty());
+    }
+    let lines = fx.arena().recheck_late_writes(&[1], no_inline);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("kind=still_zero"), "{}", lines[0]);
+    assert!(
+        lines[0].contains("zero_at_owner_submit=true"),
+        "{}",
+        lines[0]
+    );
+    assert!(fx.arena().recheck_late_writes(&[1], no_inline).is_empty());
+
+    for offset in 0..u64::from(MAX_LATE_WRITE_PROBES) + 8 {
+        fx.arena().queue_late_write_probe(probe(offset * 40));
+    }
+    assert_eq!(
+        fx.arena().pending_late_write_probes(),
+        MAX_LATE_WRITE_PROBES as usize
+    );
+}
+
+#[test]
+fn shadow_arena_loop3_reads_inline_upload_chunk_cpu_memory_before_close() {
+    use crate::cmdlist::xbox_slots::xbox_cmdlist_ext_slot_148;
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let (test_host, buffer_addrs, _reaper, shadow_arena, _va, rt_control, cl) =
+        setup_shadow_harness(1024 * 1024);
+    let host: Arc<dyn HostGpu> = test_host.clone();
+    rt_control.set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
+    let dst_va = 0x3_C600_0000u64;
+    let dst = make_slab_buf(&*host, UPLOAD_SLAB_BYTES);
+    buffer_addrs.insert_uma_slab(dst_va, UPLOAD_SLAB_BYTES, dst);
+
+    let chunk = unsafe { xbox_cmdlist_ext_slot_148(cl.as_void_ptr(), 80, 256) };
+    assert!(!chunk.is_null());
+    store_va(chunk, 0, dst_va + 0x100);
+
+    let host_params = [
+        gantry_host_api::pipeline::RootParameter::Srv {
+            shader_register: 0,
+            register_space: 0,
+        },
+        gantry_host_api::pipeline::RootParameter::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 8,
+        },
+    ];
+    let (rs, pso) =
+        make_dummy_compute_pipeline(&host, &cl.state.deferred_host_handle_reaper, &host_params);
+    let root_params = vec![
+        RootParamMeta::Srv {
+            shader_register: 0,
+            register_space: 0,
+        },
+        RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 8,
+        },
+    ];
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.retain_root_signature(&rs);
+        rec.compute_pso = Some(pso);
+        rec.compute_workgroup_size = [2, 1, 1];
+        rec.compute_root.params = root_params.clone();
+        rec.compute_root.pso_params = Some(Arc::new(root_params));
+        rec.compute_pso_uses_va_translated_bda = true;
+        rec.compute_pso_va_table_root_param = Some(1);
+        rec.compute_pso_mutating_unknown_root = false;
+        rec.compute_pso_mutating_va_translated = true;
+        rec.compute_pso_mutating_indirect_va_descs = Arc::from(upload_task_descs());
+    }
+    unsafe {
+        cmd_set_compute_root_shader_resource_view(cl.as_void_ptr(), 0, chunk as u64);
+        cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None);
+    }
+    assert!(shadow_arena.has_current_shadow(dst));
 }

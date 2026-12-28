@@ -16,6 +16,7 @@ use super::diag::{
     record_global_shadow_cpu_invalidation, record_global_shadow_pre_submit_flush,
     record_global_shadow_promotion,
 };
+use super::late_write::{LateWriteProbe, LateWriteQueue, LateWriteSource};
 use super::ownership::{
     PromoteMode, RangeClassification, RangeOwner, SlabOwnershipMap, hash_page_bytes,
     merge_into_sorted_spans, normalize_spans, subtract_sorted_spans,
@@ -29,7 +30,9 @@ use crate::exports::{
     GuestAllocationOrigin, GuestAllocationOriginQueryCallback, GuestMemoryPinner,
     VirtualAllocationQueryCallback,
 };
-use crate::resource::{DeferredBufferReaper, DeviceTimeline, is_committed_readable_guest_range};
+use crate::resource::{
+    CpuShadowIndex, DeferredBufferReaper, DeviceTimeline, is_committed_readable_guest_range,
+};
 use crate::trace::{RebarTelemetry, ShadowSlabOriginSnapshot, ShadowSlabOriginStats};
 
 /// One GPU-only (`MemoryClass::Device`) chunk backing part or all of a shadowed UMA slab.
@@ -682,6 +685,10 @@ pub(super) struct ShadowArenaCore {
     /// `HEAP_SHADOW_TICKETS` (dropped immediately) -> `heap.slots` -> `heap.buffer_view_meta`.
     /// Never acquired while holding `queue.timeline`, `heap.slots`, or `heap.buffer_view_meta`.
     heap_reconcile_gate: RwLock<()>,
+    /// CPU `Map` shadows of committed `Upload` buffers, read by Loop 3 (`#1147`).
+    cpu_shadows: Arc<CpuShadowIndex>,
+    /// Diagnostic submit-time recheck queue for Loop 3 (`#1147`).
+    late_writes: LateWriteQueue,
 }
 
 struct SingleFlightGuard<'a> {
@@ -1122,6 +1129,8 @@ impl ShadowArenaOwner {
             query,
             in_flight: Mutex::new(HashMap::new()),
             heap_reconcile_gate: RwLock::new(()),
+            cpu_shadows: Arc::default(),
+            late_writes: LateWriteQueue::default(),
         });
         let weak_evict: Weak<dyn ShadowEvictTarget> =
             Arc::downgrade(&core) as Weak<dyn ShadowEvictTarget>;
@@ -1422,6 +1431,100 @@ impl ShadowArenaOwner {
                 Err(err)
             }
         }
+    }
+
+    /// Index of the CPU `Map` shadows registered by committed `Upload` buffers (`#1147`).
+    #[inline]
+    pub(crate) fn cpu_shadows(&self) -> &Arc<CpuShadowIndex> {
+        &self.core.cpu_shadows
+    }
+
+    /// Byte length of the CPU shadow of `id` while it is mapped (`#1147`).
+    #[inline]
+    pub(crate) fn cpu_shadow_len(&self, id: BufferId) -> Option<u64> {
+        self.core.cpu_shadows.mapped_len(id)
+    }
+
+    /// Snapshot `[offset, offset + len)` of the mapped CPU shadow of `id` without holding any
+    /// `ShadowArena` lock, failing closed like [`Self::read_host_visible_buffer_bytes`]
+    /// (`#1147`).
+    #[inline]
+    pub(crate) fn read_cpu_shadow_bytes(
+        &self,
+        id: BufferId,
+        offset: u64,
+        len: u64,
+    ) -> Option<Vec<u8>> {
+        self.core.cpu_shadows.read(id, offset, len)
+    }
+
+    /// Whether a test enabled Loop 3 diagnostics for this arena.
+    #[inline]
+    pub(crate) fn loop3_diag_forced(&self) -> bool {
+        self.core.late_writes.forced()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_loop3_diag_for_test(&self) {
+        self.core.late_writes.force_for_test();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_late_write_probes(&self) -> usize {
+        self.core.late_writes.len()
+    }
+
+    /// Queue a task-buffer range for the submit-time recheck (`#1147`).
+    pub(crate) fn queue_late_write_probe(&self, probe: LateWriteProbe) {
+        self.core.late_writes.push(probe);
+    }
+
+    /// Account one `ExecuteCommandLists` of the lists identified by `batch`, rescan due probes
+    /// through the reader that served them, and return the diagnostic lines (`#1147`).
+    ///
+    /// `read_inline(list_key, id, offset, len)` reads inline upload chunk CPU memory of a list in
+    /// `batch`.
+    pub(crate) fn recheck_late_writes(
+        &self,
+        batch: &[usize],
+        read_inline: impl Fn(usize, BufferId, u64, u64) -> Option<Vec<u8>>,
+    ) -> Vec<String> {
+        self.core.late_writes.recheck(batch, |probe| {
+            let len = probe.scan_len;
+            match probe.source {
+                // An `Unmap` since record time has flushed to the host buffer.
+                LateWriteSource::CpuShadow { id, offset } => self
+                    .read_cpu_shadow_bytes(id, offset, len)
+                    .or_else(|| self.read_host_visible_buffer_bytes(id, offset, len)),
+                LateWriteSource::GuestRam { va } => self.read_guest_task_bytes(va, len),
+                LateWriteSource::InlineCpu { id, offset } => {
+                    read_inline(probe.list_key, id, offset, len)
+                        .or_else(|| self.read_host_visible_buffer_bytes(id, offset, len))
+                }
+                LateWriteSource::HostBuf { id, offset } => {
+                    self.read_host_visible_buffer_bytes(id, offset, len)
+                }
+            }
+        })
+    }
+
+    /// Pinned, readability-checked copy of guest memory for the late-write recheck.
+    fn read_guest_task_bytes(&self, va: u64, len: u64) -> Option<Vec<u8>> {
+        let query = self.core.virtual_allocation_query.get()?;
+        let ptr = usize::try_from(va).ok()?;
+        let len_usize = usize::try_from(len).ok()?;
+        let _pin = match self.core.memory_pinner.get() {
+            Some(pinner) => Some(pinner.pin_readable(ptr, len_usize)?),
+            None => None,
+        };
+        if !is_committed_readable_guest_range(query, va, len) {
+            return None;
+        }
+        let mut out = vec![0u8; len_usize];
+        // SAFETY: the range was verified committed and readable under `_pin` (when a pinner is
+        // wired), and `out` is a distinct allocation of `len_usize` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(ptr as *const u8, out.as_mut_ptr(), len_usize) };
+        Some(out)
     }
 
     /// Access the device's [`BufferAddressRegistry`] paired with this shadow arena (`#1054`).

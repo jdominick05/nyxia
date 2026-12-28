@@ -1,5 +1,6 @@
 //! Recording state retention, epoch tracking, root flushing, and segment/pass lifecycle.
 
+use crate::cmdlist::shadow_arena::{LateWriteProbe, LateWriteSource, head16_hex, nonzero_bytes};
 use crate::host_handle::{OwnedComputePipeline, OwnedDescriptorHeap, OwnedRootSignature};
 use crate::pipeline::{GraphicsPipelineTemplate, UnavailablePsoInfo};
 use crate::trace::PsoTraceStage;
@@ -12,8 +13,8 @@ use gantry_host_api::{BufferId, CommandListId, DescriptorHeapId, GpuError, GpuRe
 use std::sync::Arc;
 
 use super::{
-    BoundGraphicsPso, BoundTable, COMPUTE_SEGMENT_MAX_DISPATCHES, PhaseRootState, Recording,
-    ReplayOp, Segment,
+    BoundGraphicsPso, BoundTable, COMPUTE_SEGMENT_MAX_DISPATCHES, InlineUploadBacking,
+    InlineUploadBlock, PhaseRootState, Recording, ReplayOp, Segment,
 };
 
 /// Derive a non-empty [`Rect`] render area for an attachment-less render pass from
@@ -202,6 +203,17 @@ pub(in crate::cmdlist) struct IndirectVaDispatchCtx<'a> {
     pub(in crate::cmdlist) is_indirect_dispatch: bool,
     pub(in crate::cmdlist) va_query: Option<&'a crate::exports::VirtualAllocationQueryCallback>,
     pub(in crate::cmdlist) memory_pinner: Option<&'a dyn crate::exports::GuestMemoryPinner>,
+    /// The recording command list, absent for bare predicate evaluation (`#1147`).
+    pub(in crate::cmdlist) owner: Option<IndirectVaOwner<'a>>,
+}
+
+/// Recording command list behind a dispatch (`#1147`). The caller holds its recording lock, which
+/// keeps every inline upload chunk alive.
+#[derive(Clone, Copy)]
+pub(in crate::cmdlist) struct IndirectVaOwner<'a> {
+    /// Identity of the command list; compared, never dereferenced.
+    pub(in crate::cmdlist) list_key: usize,
+    pub(in crate::cmdlist) inline_blocks: &'a [InlineUploadBlock],
 }
 
 /// Deferred GPU-written shadow ranges collected during compute admission and promoted in-band
@@ -770,11 +782,13 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar_and_shifte
         }
     }
     // Loop 3 (`#1060`, `#1062`, `#1145`): for SPIR-V-proven indirect-VA root-descriptor task buffers,
-    // safely read up to a bounded task count from CPU-readable guest memory backing each proven
-    // root descriptor (pinning when a `GuestMemoryPinner` is wired and verifying committed
-    // readability before reading any byte), falling back to a live host-visible buffer read (for
-    // committed `Upload` ring buffers whose registered address is a host BDA rather than a guest
-    // `VirtualAlloc` VA), and shadow any live `is_uma_slab` destination VAs.
+    // safely read up to a bounded task count from each proven root descriptor and shadow any live
+    // `is_uma_slab` destination VAs. Sources, newest first (`#1147`): the CPU shadow of a mapped
+    // committed `Upload` buffer (newer than its host buffer until submit, and tried first because
+    // a host BDA may numerically collide with a committed guest VA); CPU-readable guest memory
+    // (pinned when a `GuestMemoryPinner` is wired, committed readability verified before reading
+    // any byte); the CPU memory of this list's inline upload chunk; and a live host-visible
+    // buffer read.
     // Gated by `NYXIA_DIAG_SHADOW_LOOP3` (default `true`) for clean A/B isolation.
     if require_shadow_safe_va
         && shadow_loop3_enabled
@@ -792,13 +806,15 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar_and_shifte
                 guest_base_va: u64,
                 _pin: Option<Box<dyn crate::exports::GuestMemoryPin>>,
             },
-            HostBuf {
+            Copied {
+                source: LateWriteSource,
                 bytes: Vec<u8>,
                 tasks: u64,
                 buf_id: gantry_host_api::BufferId,
             },
         }
-        let diag_validate = crate::rt_control::rt_diag_validate_env_enabled();
+        let diag_validate =
+            crate::rt_control::rt_diag_validate_env_enabled() || sa.loop3_diag_forced();
         const LOOP3_DIAG_LIMIT: u32 = 24;
         static LOOP3_DIAG_ANOMALY_COUNT: std::sync::atomic::AtomicU32 =
             std::sync::atomic::AtomicU32::new(0);
@@ -903,9 +919,29 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar_and_shifte
                 let off = host_addr.checked_sub(buf_bda)?;
                 raw.base.checked_add(off)
             });
-            let mut task_data: Option<TaskBytes> = None;
+            let mut task_data: Option<TaskBytes> = buf_id_opt.and_then(|buf_id| {
+                let len = sa.cpu_shadow_len(buf_id)?;
+                let off = host_addr.checked_sub(sa.host_buffer_address(buf_id)?)?;
+                let avail = len.checked_sub(off)?.min(bound_size);
+                let tasks = (avail / stride).min(max_tasks);
+                if tasks == 0 {
+                    return None;
+                }
+                let bytes = sa.read_cpu_shadow_bytes(buf_id, off, tasks.checked_mul(stride)?)?;
+                Some(TaskBytes::Copied {
+                    source: LateWriteSource::CpuShadow {
+                        id: buf_id,
+                        offset: off,
+                    },
+                    bytes,
+                    tasks,
+                    buf_id,
+                })
+            });
             let mut guest_pin_denied = false;
-            if let Some(query) = ictx.va_query {
+            if task_data.is_none()
+                && let Some(query) = ictx.va_query
+            {
                 for cand in [primary_va, fallback_va].into_iter().flatten() {
                     let prefix =
                         crate::resource::committed_readable_prefix_len(query, cand, want_bytes)
@@ -945,6 +981,35 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar_and_shifte
                     }
                 }
             }
+            let inline_block = buf_id_opt.and_then(|buf_id| {
+                ictx.owner?
+                    .inline_blocks
+                    .iter()
+                    .find(|block| block.buf_id == buf_id)
+            });
+            if task_data.is_none()
+                && let Some(block) = inline_block
+            {
+                task_data = (|| {
+                    let buf_id = block.buf_id;
+                    let off = host_addr.checked_sub(sa.host_buffer_address(buf_id)?)?;
+                    let avail = block.usable_size.checked_sub(off)?.min(bound_size);
+                    let tasks = (avail / stride).min(max_tasks);
+                    if tasks == 0 {
+                        return None;
+                    }
+                    let bytes = block.copy_cpu_bytes(off, tasks.checked_mul(stride)?)?;
+                    Some(TaskBytes::Copied {
+                        source: LateWriteSource::InlineCpu {
+                            id: buf_id,
+                            offset: off,
+                        },
+                        bytes,
+                        tasks,
+                        buf_id,
+                    })
+                })();
+            }
             if task_data.is_none()
                 && let Some(buf_id) = buf_id_opt
                 && !(guest_pin_denied
@@ -965,7 +1030,11 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar_and_shifte
                     }
                     let scan_bytes = tasks.checked_mul(stride)?;
                     let bytes = sa.read_host_visible_buffer_bytes(buf_id, off, scan_bytes)?;
-                    Some(TaskBytes::HostBuf {
+                    Some(TaskBytes::Copied {
+                        source: LateWriteSource::HostBuf {
+                            id: buf_id,
+                            offset: off,
+                        },
                         bytes,
                         tasks,
                         buf_id,
@@ -1004,12 +1073,13 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar_and_shifte
                             .is_some();
                     ("guest_ram", *tasks, *scan_len, shadowed)
                 }
-                TaskBytes::HostBuf {
+                TaskBytes::Copied {
+                    source,
                     bytes,
                     tasks,
                     buf_id,
                 } => (
-                    "host_buf",
+                    source.label(),
                     *tasks,
                     bytes.len(),
                     diag_validate && sa.has_current_shadow(*buf_id),
@@ -1043,7 +1113,7 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar_and_shifte
                                     .read_unaligned()
                             }
                         }
-                        TaskBytes::HostBuf { bytes, .. } => {
+                        TaskBytes::Copied { bytes, .. } => {
                             let start = task_base + field_off;
                             let Ok(arr) = <[u8; 8]>::try_from(&bytes[start..start + 8]) else {
                                 continue;
@@ -1112,6 +1182,45 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar_and_shifte
                     }
                 }
             }
+            // Diagnostics only (`#1147`): show what was scanned when no field held a VA, and
+            // queue the range for a submit-time rescan. Neither affects the decision.
+            let mut zero_detail = String::new();
+            if diag_validate && valid_vas == 0 {
+                let (source, scanned) = match &task_data {
+                    TaskBytes::GuestRam {
+                        base_ptr,
+                        scan_len,
+                        guest_base_va,
+                        ..
+                    } => {
+                        // SAFETY: the same verified, pinned `[base_ptr .. base_ptr + scan_len)`
+                        // range as the field reads above.
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts(*base_ptr as *const u8, *scan_len)
+                        };
+                        let source = LateWriteSource::GuestRam { va: *guest_base_va };
+                        (source, std::borrow::Cow::Borrowed(bytes))
+                    }
+                    TaskBytes::Copied { source, bytes, .. } => {
+                        (*source, std::borrow::Cow::Borrowed(bytes.as_slice()))
+                    }
+                };
+                zero_detail = format!(
+                    " head16={} nz_bytes={}",
+                    head16_hex(&scanned),
+                    nonzero_bytes(&scanned)
+                );
+                if let Some(owner) = ictx.owner {
+                    sa.queue_late_write_probe(LateWriteProbe {
+                        list_key: owner.list_key,
+                        source,
+                        scan_len: scan_len as u64,
+                        stride: stride_usize,
+                        field_offsets: group.iter().map(|d| d.va_field_offset as usize).collect(),
+                        va_range: (MIN_CANDIDATE_GUEST_VA, MAX_CANDIDATE_GUEST_VA_EXCLUSIVE),
+                    });
+                }
+            }
             let is_anomaly = shadowed_task_buf
                 || task_cap_hit
                 || slab_cap_hit
@@ -1124,8 +1233,19 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar_and_shifte
                 claim_loop3_success()
             };
             if let Some(occ) = occ_opt {
+                // `inline_*` chunks have a CPU-pointer VA; `gva_eq_bda` marks a D3D12 resource.
+                let bind = match inline_block.map(|block| &block.backing) {
+                    Some(InlineUploadBacking::Imported { .. }) => "inline_imported",
+                    Some(InlineUploadBacking::GuestVaSync { .. }) => "inline_guest_va_sync",
+                    Some(InlineUploadBacking::HostUploadFallback { .. }) => "inline_fallback",
+                    None if buf_id_opt.is_some_and(|id| sa.cpu_shadows().contains(id)) => {
+                        "resource_shadow"
+                    }
+                    None => "other",
+                };
+                let gva_eq_bda = primary_va == Some(host_addr);
                 eprintln!(
-                    "[nyxia-rt-validate] loop3_diag kind={} src={src_label} occ={occ} desc_param={desc_param} stride={stride_bytes} indirect={} tasks={clamped_tasks} bound_size={bound_size} thread_cap={thread_task_cap} valid_vas={valid_vas} uma_hits={uma_hits} rebar_hits={rebar_hits} shadowed_task_buf={shadowed_task_buf} task_cap_hit={task_cap_hit} slab_cap_hit={slab_cap_hit} range_cap_hit={range_cap_hit} slabs={} promoted_ranges={promoted_ranges} ranges={} missing_shadows={} gx={} gy={} gz={} wg={}x{}x{}",
+                    "[nyxia-rt-validate] loop3_diag kind={} src={src_label} occ={occ} desc_param={desc_param} stride={stride_bytes} indirect={} tasks={clamped_tasks} bound_size={bound_size} thread_cap={thread_task_cap} valid_vas={valid_vas} uma_hits={uma_hits} rebar_hits={rebar_hits} shadowed_task_buf={shadowed_task_buf} task_cap_hit={task_cap_hit} slab_cap_hit={slab_cap_hit} range_cap_hit={range_cap_hit} slabs={} promoted_ranges={promoted_ranges} ranges={} missing_shadows={} gx={} gy={} gz={} wg={}x{}x{} bind={bind} gva_eq_bda={gva_eq_bda}{zero_detail}",
                     if is_anomaly { "anomaly" } else { "ok" },
                     ictx.is_indirect_dispatch,
                     seen_indirect_slabs.len(),
@@ -1178,6 +1298,45 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar_and_shifte
     (decision, rebar_bypasses)
 }
 
+/// Rescan due Loop 3 late-write probes for the lists about to be submitted and print the
+/// results (`#1147`). Diagnostics only; call before upload flushing.
+///
+/// # Safety
+///
+/// Every non-null pointer in `command_lists` must be a live `ID3D12GraphicsCommandList`, and the
+/// caller must hold no recording lock.
+pub(crate) unsafe fn recheck_loop3_late_writes(
+    sa: &crate::cmdlist::ShadowArenaOwner,
+    command_lists: &[*mut std::ffi::c_void],
+) {
+    let lists: Vec<&crate::cmdlist::ID3D12GraphicsCommandList> = command_lists
+        .iter()
+        // SAFETY: Caller guarantees each non-null pointer is a live command list.
+        .filter_map(|&ptr| unsafe { crate::cmdlist::ID3D12GraphicsCommandList::from_raw(ptr) })
+        .collect();
+    let keys: Vec<usize> = lists
+        .iter()
+        .map(|&list| std::ptr::from_ref(list) as usize)
+        .collect();
+    let lines = sa.recheck_late_writes(&keys, |key, buf_id, offset, len| {
+        let list = lists
+            .iter()
+            .find(|&&list| std::ptr::from_ref(list) as usize == key)?;
+        let rec = list
+            .state
+            .recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        rec.inline_upload_blocks
+            .iter()
+            .find(|block| block.buf_id == buf_id)?
+            .copy_cpu_bytes(offset, len)
+    });
+    for line in lines {
+        eprintln!("{line}");
+    }
+}
+
 /// Two-phase compute PSB-bitcast admission guard shared by `Dispatch`/`DispatchX` and
 /// `ExecuteIndirect(Dispatch)` (`#923`, `#1009`, `#1015`, `#1036`).
 ///
@@ -1224,6 +1383,10 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
         is_indirect_dispatch,
         va_query: va_query.as_ref(),
         memory_pinner: memory_pinner.as_deref(),
+        owner: Some(IndirectVaOwner {
+            list_key: std::ptr::from_ref(obj) as usize,
+            inline_blocks: &rec.inline_upload_blocks,
+        }),
     });
     let (decision, rebar_bypasses) = diag_compute_psb_shadow_decision_with_rebar_and_shifted(
         rec.is_xbox,
@@ -1381,6 +1544,10 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
                 is_indirect_dispatch,
                 va_query: va_query_p2.as_ref(),
                 memory_pinner: memory_pinner_p2.as_deref(),
+                owner: Some(IndirectVaOwner {
+                    list_key: std::ptr::from_ref(obj) as usize,
+                    inline_blocks: &rec.inline_upload_blocks,
+                }),
             });
             // Phase 2: strictly single re-validation (never loops).
             let (p2_decision, p2_rebar_bypasses) =
