@@ -594,6 +594,7 @@ def run_compare(
     checks: list[CheckResult] = []
     notes: list[str] = []
 
+    check_fi_dir = "visual" in selected_domains or require_frame_inspect
     checks.extend(
         check_bundle_completeness(
             candidate,
@@ -601,6 +602,7 @@ def run_compare(
             require_frame_inspect=require_frame_inspect,
             require_stderr=require_stderr,
             require_pngs=require_pngs,
+            check_frame_inspect_dir=check_fi_dir,
         )
     )
 
@@ -624,7 +626,12 @@ def run_compare(
                 baseline_id=entry.id,
                 privacy_mode=mode,
             )
-            checks.extend(check_bundle_completeness(baseline))
+            checks.extend(
+                check_bundle_completeness(
+                    baseline,
+                    check_frame_inspect_dir=check_fi_dir,
+                )
+            )
         else:
             baseline_meta = {
                 "id": entry.id,
@@ -636,7 +643,12 @@ def run_compare(
         base_path = Path(baseline_dir)
         baseline = load_bundle(base_path)
         baseline_meta = _bundle_report_meta(baseline, privacy_mode=mode)
-        checks.extend(check_bundle_completeness(baseline))
+        checks.extend(
+            check_bundle_completeness(
+                baseline,
+                check_frame_inspect_dir=check_fi_dir,
+            )
+        )
 
     merged_thresholds = _merge_thresholds(baseline_thresholds, thresholds)
 

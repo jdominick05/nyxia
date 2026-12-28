@@ -257,6 +257,8 @@ class TestBundleAndFixtures(unittest.TestCase):
             self.assertIn("frame_inspect_dir_empty", bundle.missing_artifacts)
             checks = check_bundle_completeness(bundle)
             self.assertEqual(combine_verdicts(c.verdict for c in checks), Verdict.INCONCLUSIVE.value)
+            checks_scoped = check_bundle_completeness(bundle, check_frame_inspect_dir=False)
+            self.assertEqual(combine_verdicts(c.verdict for c in checks_scoped), Verdict.PASS.value)
 
     def test_fixture_overrides_do_not_mutate_defaults(self) -> None:
         s1 = make_synthetic_summary(faults={"guest_faults": 3})

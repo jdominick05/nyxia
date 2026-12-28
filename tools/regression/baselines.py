@@ -311,6 +311,20 @@ def _compute_bundle_digests(capture_dir: Path, bundle: CaptureBundle) -> dict[st
             raise BaselineError(
                 f"failed to digest artifact {norm_rel}: {type(exc).__name__}"
             ) from exc
+    for rel_name in sorted(bundle.png_paths.keys()):
+        norm_rel = str(rel_name).replace("\\", "/")
+        rel_path = Path(norm_rel)
+        if rel_path.is_absolute() or ".." in rel_path.parts:
+            raise BaselineError(f"refusing unsafe PNG path in bundle: {norm_rel!r}")
+        file_path = capture_dir / rel_path
+        if not file_path.is_file():
+            raise BaselineError(f"expected bundle PNG missing during digesting: {norm_rel}")
+        try:
+            digests[norm_rel] = sha256_file(file_path)
+        except OSError as exc:
+            raise BaselineError(
+                f"failed to digest PNG artifact {norm_rel}: {type(exc).__name__}"
+            ) from exc
     return digests
 
 

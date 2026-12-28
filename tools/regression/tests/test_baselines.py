@@ -161,6 +161,11 @@ class TestBaselineLifecycleAndGuards(unittest.TestCase):
                 "frame_inspect/frame_inspect.json",
                 "stderr.log",
                 "bench_report.json",
+                "frame_inspect/tex10_presented.png",
+                "frame_inspect/tex20_depth.png",
+                "frame_inspect/tex30_gbuffer.png",
+                "frame_inspect/tex40_hdr_scene.png",
+                "frame_inspect/tex50_compositor.png",
             ]
             self.assertEqual(sorted(entry.digests.keys()), sorted(expected_files))
             for rel in expected_files:
@@ -190,7 +195,7 @@ class TestBaselineLifecycleAndGuards(unittest.TestCase):
 
             integrity = verify_baseline_integrity(got)
             self.assertEqual(combine_verdicts(c.verdict for c in integrity), Verdict.PASS.value)
-            self.assertEqual(len(integrity), 4)
+            self.assertEqual(len(integrity), 9)
 
     def test_immutability_requires_both_force_and_approve(self) -> None:
         with tempfile.TemporaryDirectory(prefix="nyxia-reg-base-imm-") as tmp:
@@ -392,6 +397,47 @@ class TestBaselineLifecycleAndGuards(unittest.TestCase):
             self.assertEqual(
                 combine_verdicts(c.verdict for c in missing_res),
                 Verdict.FAIL.value,
+            )
+
+    def test_verify_integrity_detects_tampered_and_deleted_pngs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nyxia-reg-base-png-") as tmp:
+            root = Path(tmp)
+            cap = make_synthetic_bundle(root / "cap_png")
+            # Include a root-level PNG alongside frame_inspect/*.png exports.
+            root_png = cap / "last_frame.png"
+            root_png.write_bytes(b"\x89PNG\r\n\x1a\nroot-golden")
+            manifest_path = root / "baselines.json"
+            entry = register_baseline(manifest_path, "png-integrity-1", cap)
+
+            self.assertIn("last_frame.png", entry.digests)
+            self.assertIn("frame_inspect/tex10_presented.png", entry.digests)
+            self.assertEqual(
+                entry.digests["last_frame.png"],
+                sha256_file(root_png),
+            )
+            self.assertEqual(
+                entry.digests["frame_inspect/tex10_presented.png"],
+                sha256_file(cap / "frame_inspect/tex10_presented.png"),
+            )
+
+            # Tamper with a golden frame_inspect PNG and delete the root PNG.
+            (cap / "frame_inspect/tex10_presented.png").write_bytes(b"\x89PNG\r\n\x1a\ntampered")
+            root_png.unlink()
+
+            results = {c.evidence["artifact"]: c for c in verify_baseline_integrity(entry)}
+            self.assertEqual(
+                results["frame_inspect/tex10_presented.png"].verdict,
+                Verdict.FAIL.value,
+            )
+            self.assertIn(
+                "tampered",
+                results["frame_inspect/tex10_presented.png"].message,
+            )
+            self.assertEqual(results["last_frame.png"].verdict, Verdict.FAIL.value)
+            self.assertIn("missing", results["last_frame.png"].message)
+            self.assertEqual(
+                results["frame_inspect/tex20_depth.png"].verdict,
+                Verdict.PASS.value,
             )
 
     def test_rejects_missing_corrupt_empty_and_invalid_inputs(self) -> None:

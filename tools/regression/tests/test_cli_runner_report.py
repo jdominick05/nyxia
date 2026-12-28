@@ -638,6 +638,44 @@ class CliEndToEndTests(unittest.TestCase):
                 self.assertNotIn(win_path, text)
             self.assertIn("&lt;tag&gt;", out_html.read_text(encoding="utf-8"))
 
+    def test_empty_frame_inspect_dir_scoped_by_domain(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_dir = runner.make_full_synthetic_bundle(root / "base")
+            cand_dir = make_synthetic_bundle(
+                root / "cand_empty_fi",
+                summary=runner._full_synthetic_summary(),
+                frame_inspect=None,
+                pngs={},
+            )
+            (cand_dir / "frame_inspect").mkdir()
+
+            perf_rep = runner.run_compare(
+                cand_dir,
+                baseline_dir=base_dir,
+                domains=("perf",),
+            )
+            self.assertIn(
+                perf_rep.verdict,
+                (Verdict.PASS.value, Verdict.WARN.value),
+                msg=f"perf report unexpectedly {perf_rep.verdict}: "
+                f"{[c.id + ':' + c.verdict for c in perf_rep.checks]}",
+            )
+
+            vis_rep = runner.run_compare(
+                cand_dir,
+                baseline_dir=base_dir,
+                domains=("visual",),
+            )
+            self.assertEqual(vis_rep.verdict, Verdict.INCONCLUSIVE.value)
+            self.assertTrue(
+                any(
+                    c.id == "bundle.completeness.empty_frame_inspect"
+                    and c.verdict == Verdict.INCONCLUSIVE.value
+                    for c in vis_rep.checks
+                )
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

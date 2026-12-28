@@ -339,6 +339,7 @@ def check_bundle_completeness(
     require_frame_inspect: bool = False,
     require_stderr: bool = False,
     require_pngs: bool = False,
+    check_frame_inspect_dir: bool = True,
 ) -> list[CheckResult]:
     """Validate artifact presence and integrity for ``bundle``.
 
@@ -430,7 +431,7 @@ def check_bundle_completeness(
             )
         )
 
-    if "frame_inspect_dir_empty" in bundle.missing_artifacts:
+    if check_frame_inspect_dir and "frame_inspect_dir_empty" in bundle.missing_artifacts:
         results.append(
             CheckResult(
                 id="bundle.completeness.empty_frame_inspect",
