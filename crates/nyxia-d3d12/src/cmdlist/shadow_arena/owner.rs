@@ -1446,6 +1446,82 @@ impl ShadowArenaOwner {
             .filter(|&bda| bda != 0)
     }
 
+    /// Query the byte size of a live buffer on the paired host GPU (`#1145`).
+    #[inline]
+    pub(crate) fn host_buffer_size(&self, id: BufferId) -> Option<u64> {
+        self.core.host.buffer_desc(id).ok().map(|desc| desc.size)
+    }
+
+    /// Safely read `[offset, offset + len)` bytes from a live host-visible buffer without holding
+    /// any `ShadowArena` lock (`#1145`).
+    ///
+    /// Prefers [`HostGpu::buffer_host_ptr`] so persistently-mapped `Upload` ring buffers remain
+    /// readable without colliding with the exclusive [`HostGpu::map_buffer`] slot, and falls back
+    /// to `map_buffer` / `read` / `unmap_buffer` only when `buffer_host_ptr` returns
+    /// [`GpuError::Unsupported`]. Fails closed to `None` for non-host-visible (`Device`) buffers,
+    /// empty/oversized/out-of-bounds reads, null pointers, or host errors.
+    pub(crate) fn read_host_visible_buffer_bytes(
+        &self,
+        id: BufferId,
+        offset: u64,
+        len: u64,
+    ) -> Option<Vec<u8>> {
+        /// Defensive upper bound matching `MAX_INDIRECT_VA_TASKS * MAX_INDIRECT_VA_STRIDE_BYTES`.
+        const MAX_HOST_TASK_READ_BYTES: u64 = 16 * 1024 * 1024;
+        if len == 0 || len > MAX_HOST_TASK_READ_BYTES {
+            return None;
+        }
+        let _epoch_pin = CopyEpochPinGuard::pin(self.core.device_timeline.get().map(Arc::as_ref));
+        let desc = self.core.host.buffer_desc(id).ok()?;
+        if !desc.memory.is_host_visible() {
+            return None;
+        }
+        let end = offset.checked_add(len)?;
+        if end > desc.size {
+            return None;
+        }
+        let (Ok(offset_usize), Ok(len_usize)) = (usize::try_from(offset), usize::try_from(len))
+        else {
+            return None;
+        };
+        if len_usize > isize::MAX as usize
+            || offset_usize
+                .checked_add(len_usize)
+                .is_none_or(|e| e > isize::MAX as usize)
+        {
+            return None;
+        }
+        match self.core.host.buffer_host_ptr(id) {
+            Ok(base_ptr) => {
+                if base_ptr.is_null() {
+                    return None;
+                }
+                let mut out = vec![0u8; len_usize];
+                // SAFETY: `buffer_desc` confirmed `id` is live, host-visible, and
+                // `offset + len <= desc.size`; `buffer_host_ptr` guarantees the returned pointer
+                // remains valid until `destroy_buffer` (guarded against `DeferredBufferReaper` by
+                // `_epoch_pin`); and `len_usize` matches `out`'s allocation with non-overlapping
+                // destination.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        base_ptr.add(offset_usize),
+                        out.as_mut_ptr(),
+                        len_usize,
+                    );
+                }
+                Some(out)
+            }
+            Err(GpuError::Unsupported(_)) => {
+                let mut mapped = self.core.host.map_buffer(id, offset, len).ok()?;
+                let mut out = vec![0u8; len_usize];
+                let read_ok = mapped.read(0, &mut out).is_ok();
+                self.core.host.unmap_buffer(mapped);
+                read_ok.then_some(out)
+            }
+            Err(_) => None,
+        }
+    }
+
     /// Promote `[start, start + len)` on shadowed slab `slab_id` from `Guest` to `Shadow`
     /// (`#1066`, `#1070`, `#1095`).
     ///
