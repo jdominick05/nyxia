@@ -13837,3 +13837,379 @@ fn shadow_arena_reconcile_before_promote_preserves_promoted_range_writable() {
     host.end_command_list(cmd).unwrap();
     host.destroy_command_list(cmd);
 }
+
+#[test]
+fn shadow_arena_loop3_host_visible_upload_ring_buffer_host_ptr_and_map_fallback() {
+    use crate::pipeline::IndirectVaRootDesc;
+
+    fn run_case(host: Arc<dyn HostGpu>, hold_persistent_map: bool) {
+        let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+        let timeline = Arc::new(DeviceTimeline::new());
+        let buf_reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+        let shadow_arena = Arc::new(
+            ShadowArenaOwner::new(
+                Arc::clone(&host),
+                Arc::clone(&buffer_addrs),
+                Arc::clone(&buf_reaper),
+            )
+            .with_device_timeline(Arc::clone(&timeline)),
+        );
+
+        let ring_size: u64 = 256 * 1024;
+        let ring_offset: u64 = 640;
+        let slab_size: u64 = 64 * 1024;
+        let dst_a_va = 0x3_8100_0000u64;
+        let dst_b_va = 0x3_9100_0000u64;
+        let beyond_va = 0x3_A100_0000u64;
+
+        let task_buf = make_slab_buf(&*host, ring_size);
+        let task_bda = host.buffer_address(task_buf).expect("task bda");
+        let dst_a_slab = make_slab_buf(&*host, slab_size);
+        let dst_b_slab = make_slab_buf(&*host, slab_size);
+        let beyond_slab = make_slab_buf(&*host, slab_size);
+
+        // Committed D3D12_HEAP_TYPE_UPLOAD buffers register their host BDA (`is_uma_slab == false`),
+        // not a Win32 VirtualAlloc VA.
+        buffer_addrs.insert(task_bda, ring_size, task_buf);
+        buffer_addrs.insert_uma_slab(dst_a_va, slab_size, dst_a_slab);
+        buffer_addrs.insert_uma_slab(dst_b_va, slab_size, dst_b_slab);
+        buffer_addrs.insert_uma_slab(beyond_va, slab_size, beyond_slab);
+
+        // Write 3 x 40-byte tasks at non-zero `ring_offset = 640`.
+        // Dispatch covers 2 tasks (`gx = 1, wg = [2, 1, 1]`), so task 2 (`beyond_va`) must be ignored.
+        let mut mapped = host
+            .map_buffer(task_buf, 0, ring_size)
+            .expect("map upload ring");
+        mapped
+            .write(ring_offset, &(dst_a_va + 0x100).to_le_bytes())
+            .unwrap();
+        mapped
+            .write(ring_offset + 8, &(dst_b_va + 0x200).to_le_bytes())
+            .unwrap();
+        mapped
+            .write(ring_offset + 40 + 8, &0u64.to_le_bytes())
+            .unwrap();
+        mapped
+            .write(ring_offset + 80, &(beyond_va + 0x80).to_le_bytes())
+            .unwrap();
+        let _kept_map = if hold_persistent_map {
+            // Keep the exclusive `map_buffer` slot occupied to prove `buffer_host_ptr` reads
+            // succeed on persistently-mapped `Upload` rings without `already mapped` failure.
+            Some(mapped)
+        } else {
+            host.unmap_buffer(mapped);
+            None
+        };
+
+        let indirect_descs = [
+            IndirectVaRootDesc {
+                desc_param: 0,
+                stride_bytes: 40,
+                va_field_offset: 0,
+            },
+            IndirectVaRootDesc {
+                desc_param: 0,
+                stride_bytes: 40,
+                va_field_offset: 8,
+            },
+        ];
+        let mut root = PhaseRootState::default();
+        root.params = vec![RootParamMeta::Srv {
+            shader_register: 0,
+            register_space: 0,
+        }];
+        root.pso_params = Some(Arc::new(root.params.clone()));
+        let sub_addr = task_bda + ring_offset;
+        let sub_size = ring_size - ring_offset;
+        root.descriptors
+            .insert(0, (sub_addr, sub_size, Some(task_buf), None));
+        root.descriptor_guest_vas.insert(0, sub_addr);
+
+        let ictx = IndirectVaDispatchCtx {
+            descs: &indirect_descs,
+            gx: 1,
+            gy: 1,
+            gz: 1,
+            workgroup_size: [2, 1, 1],
+            is_indirect_dispatch: false,
+            va_query: None,
+            memory_pinner: None,
+        };
+
+        // Pass 1: discovers `[dst_a_slab, dst_b_slab]` and requests shadows (`NeedsShadows`).
+        match diag_compute_psb_shadow_decision(
+            true,
+            false,
+            false,
+            0,
+            false,
+            true,
+            &[],
+            Some(ictx),
+            true,
+            true,
+            &root,
+            Some(shadow_arena.as_ref()),
+        ) {
+            DiagComputePsbDecision::NeedsShadows(ids) => {
+                assert_eq!(ids, vec![dst_a_slab, dst_b_slab]);
+            }
+            _ => panic!("expected NeedsShadows for host-visible upload ring buffer"),
+        }
+
+        shadow_arena.ensure_shadow(dst_a_slab).unwrap();
+        shadow_arena.ensure_shadow(dst_b_slab).unwrap();
+
+        // Pass 2: returns `AdmitShadow` with exact slab-relative `written_slab_ranges`.
+        match diag_compute_psb_shadow_decision(
+            true,
+            false,
+            false,
+            0,
+            false,
+            true,
+            &[],
+            Some(ictx),
+            true,
+            true,
+            &root,
+            Some(shadow_arena.as_ref()),
+        ) {
+            DiagComputePsbDecision::AdmitShadow {
+                pending_written,
+                use_shadow_safe_va_table,
+                ..
+            } => {
+                assert!(use_shadow_safe_va_table);
+                assert_eq!(
+                    pending_written.slab_ranges(),
+                    &[
+                        (dst_a_slab, 0x100, slab_size - 0x100),
+                        (dst_b_slab, 0x200, slab_size - 0x200),
+                    ][..]
+                );
+            }
+            _ => panic!("expected AdmitShadow for host-visible upload ring buffer"),
+        }
+        assert!(!shadow_arena.has_current_shadow(beyond_slab));
+
+        drop(_kept_map);
+        host.destroy_buffer(task_buf);
+        host.destroy_buffer(dst_a_slab);
+        host.destroy_buffer(dst_b_slab);
+        host.destroy_buffer(beyond_slab);
+    }
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+
+    // `MockHost` implements `buffer_host_ptr` (tested with an open persistent `map_buffer` window).
+    run_case(Arc::new(gantry_host_api::mock::MockHost::new()), true);
+    // `ReplayTestHost` leaves `buffer_host_ptr` unimplemented (`Unsupported`), exercising the
+    // `map_buffer` / `read` / `unmap_buffer` fallback path.
+    run_case(
+        Arc::new(ReplayTestHost::new().with_max_buffer_bytes(1024 * 1024)),
+        false,
+    );
+}
+
+#[test]
+fn shadow_arena_read_host_visible_buffer_bytes_fail_closed_and_pin_denial() {
+    use crate::exports::{
+        GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation, VirtualAllocationQueryCallback,
+    };
+    use crate::pipeline::IndirectVaRootDesc;
+
+    struct DenyAllPinner;
+    impl GuestMemoryPinner for DenyAllPinner {
+        fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            None
+        }
+    }
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let host: Arc<dyn HostGpu> = Arc::new(gantry_host_api::mock::MockHost::new());
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let timeline = Arc::new(DeviceTimeline::new());
+    let buf_reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+    let shadow_arena = Arc::new(
+        ShadowArenaOwner::new(
+            Arc::clone(&host),
+            Arc::clone(&buffer_addrs),
+            Arc::clone(&buf_reaper),
+        )
+        .with_device_timeline(Arc::clone(&timeline)),
+    );
+
+    let buf_size = 4096u64;
+    let usage = BufferUsage {
+        shader_read: true,
+        unordered_access: true,
+        copy_source: true,
+        copy_dest: true,
+        ..BufferUsage::NONE
+    };
+    let dev_buf = host
+        .create_buffer(&BufferDesc::new(buf_size, usage).in_memory(MemoryClass::Device))
+        .expect("create device buffer");
+    let up_buf = host
+        .create_buffer(&BufferDesc::new(buf_size, usage).in_memory(MemoryClass::Upload))
+        .expect("create upload buffer");
+    let dst_va = 0x3_B200_0000u64;
+    let dst_slab = make_slab_buf(&*host, 64 * 1024);
+    buffer_addrs.insert_uma_slab(dst_va, 64 * 1024, dst_slab);
+
+    // Populate `up_buf` at offset 128.
+    let mut mapped = host.map_buffer(up_buf, 0, buf_size).unwrap();
+    mapped.write(128, &(dst_va + 0x40).to_le_bytes()).unwrap();
+    host.unmap_buffer(mapped);
+
+    // Device-local buffer MUST fail closed (`None`).
+    assert!(
+        shadow_arena
+            .read_host_visible_buffer_bytes(dev_buf, 0, 8)
+            .is_none()
+    );
+    // Zero, oversized, OOB, and overflowing reads MUST fail closed (`None`).
+    assert!(
+        shadow_arena
+            .read_host_visible_buffer_bytes(up_buf, 0, 0)
+            .is_none()
+    );
+    assert!(
+        shadow_arena
+            .read_host_visible_buffer_bytes(up_buf, 0, 16 * 1024 * 1024 + 1)
+            .is_none()
+    );
+    assert!(
+        shadow_arena
+            .read_host_visible_buffer_bytes(up_buf, buf_size, 1)
+            .is_none()
+    );
+    assert!(
+        shadow_arena
+            .read_host_visible_buffer_bytes(up_buf, buf_size - 4, 8)
+            .is_none()
+    );
+    assert!(
+        shadow_arena
+            .read_host_visible_buffer_bytes(up_buf, u64::MAX - 3, 8)
+            .is_none()
+    );
+    // Valid non-zero offset read returns exact bytes.
+    assert_eq!(
+        shadow_arena.read_host_visible_buffer_bytes(up_buf, 128, 8),
+        Some((dst_va + 0x40).to_le_bytes().to_vec())
+    );
+
+    // Loop 3 with a `MemoryClass::Device` task buffer fails closed to `Admit` without crashing.
+    let dev_bda = host.buffer_address(dev_buf).unwrap();
+    let indirect_descs = [IndirectVaRootDesc {
+        desc_param: 0,
+        stride_bytes: 40,
+        va_field_offset: 0,
+    }];
+    let mut root = PhaseRootState::default();
+    root.params = vec![RootParamMeta::Srv {
+        shader_register: 0,
+        register_space: 0,
+    }];
+    root.pso_params = Some(Arc::new(root.params.clone()));
+    root.descriptors
+        .insert(0, (dev_bda, buf_size, Some(dev_buf), None));
+    assert!(matches!(
+        diag_compute_psb_shadow_decision(
+            true,
+            false,
+            false,
+            0,
+            false,
+            true,
+            &[],
+            Some(IndirectVaDispatchCtx {
+                descs: &indirect_descs,
+                gx: 1,
+                gy: 1,
+                gz: 1,
+                workgroup_size: [1, 1, 1],
+                is_indirect_dispatch: false,
+                va_query: None,
+                memory_pinner: None,
+            }),
+            true,
+            true,
+            &root,
+            Some(shadow_arena.as_ref()),
+        ),
+        DiagComputePsbDecision::Admit {
+            use_shadow_safe_va_table: true,
+            ..
+        }
+    ));
+
+    // When `GuestMemoryPinner` denies pinning a guest-backed `is_uma_slab` task buffer, Loop 3
+    // must NOT bypass the denial via `read_host_visible_buffer_bytes`.
+    let up_bda = host.buffer_address(up_buf).unwrap();
+    let guest_task_va = 0x3_C200_0000u64;
+    buffer_addrs.insert_uma_slab(guest_task_va, buf_size, up_buf);
+    let mut root_uma = PhaseRootState::default();
+    root_uma.params = root.params.clone();
+    root_uma.pso_params = root.pso_params.clone();
+    root_uma
+        .descriptors
+        .insert(0, (up_bda + 128, buf_size - 128, Some(up_buf), None));
+    root_uma.descriptor_guest_vas.insert(0, guest_task_va + 128);
+    let va_query: VirtualAllocationQueryCallback = Arc::new(move |addr: usize| {
+        let addr_u64 = addr as u64;
+        if (guest_task_va..guest_task_va + buf_size).contains(&addr_u64) {
+            Some(GuestVirtualAllocation {
+                allocation_base: guest_task_va as usize,
+                allocation_size: buf_size as usize,
+                region_base: guest_task_va as usize,
+                region_size: buf_size as usize,
+                protection: 0x04,
+                committed: true,
+                is_physical: false,
+            })
+        } else {
+            None
+        }
+    });
+    let deny_pinner = DenyAllPinner;
+    assert!(matches!(
+        diag_compute_psb_shadow_decision(
+            true,
+            false,
+            false,
+            0,
+            false,
+            true,
+            &[],
+            Some(IndirectVaDispatchCtx {
+                descs: &indirect_descs,
+                gx: 1,
+                gy: 1,
+                gz: 1,
+                workgroup_size: [1, 1, 1],
+                is_indirect_dispatch: false,
+                va_query: Some(&va_query),
+                memory_pinner: Some(&deny_pinner),
+            }),
+            true,
+            true,
+            &root_uma,
+            Some(shadow_arena.as_ref()),
+        ),
+        DiagComputePsbDecision::Admit {
+            use_shadow_safe_va_table: true,
+            ..
+        }
+    ));
+
+    host.destroy_buffer(dev_buf);
+    host.destroy_buffer(up_buf);
+    host.destroy_buffer(dst_slab);
+}

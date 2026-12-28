@@ -769,10 +769,12 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar_and_shifte
             resolve_candidate_va(candidate_va);
         }
     }
-    // Loop 3 (`#1060`, `#1062`): for SPIR-V-proven indirect-VA root-descriptor task buffers,
+    // Loop 3 (`#1060`, `#1062`, `#1145`): for SPIR-V-proven indirect-VA root-descriptor task buffers,
     // safely read up to a bounded task count from CPU-readable guest memory backing each proven
     // root descriptor (pinning when a `GuestMemoryPinner` is wired and verifying committed
-    // readability before reading any byte) and shadow any live `is_uma_slab` destination VAs.
+    // readability before reading any byte), falling back to a live host-visible buffer read (for
+    // committed `Upload` ring buffers whose registered address is a host BDA rather than a guest
+    // `VirtualAlloc` VA), and shadow any live `is_uma_slab` destination VAs.
     // Gated by `NYXIA_DIAG_SHADOW_LOOP3` (default `true`) for clean A/B isolation.
     if require_shadow_safe_va
         && shadow_loop3_enabled
@@ -780,9 +782,22 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar_and_shifte
         && !ictx.descs.is_empty()
         && ictx.gx > 0
         && (ictx.is_indirect_dispatch || (ictx.gy > 0 && ictx.gz > 0))
-        && let Some(query) = ictx.va_query
         && let Some(sa) = shadow_arena
     {
+        enum TaskBytes {
+            GuestRam {
+                base_ptr: usize,
+                tasks: u64,
+                scan_len: usize,
+                guest_base_va: u64,
+                _pin: Option<Box<dyn crate::exports::GuestMemoryPin>>,
+            },
+            HostBuf {
+                bytes: Vec<u8>,
+                tasks: u64,
+                buf_id: gantry_host_api::BufferId,
+            },
+        }
         let diag_validate = crate::rt_control::rt_diag_validate_env_enabled();
         const LOOP3_DIAG_LIMIT: u32 = 24;
         static LOOP3_DIAG_ANOMALY_COUNT: std::sync::atomic::AtomicU32 =
@@ -817,7 +832,7 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar_and_shifte
         let thread_task_cap = if ictx.is_indirect_dispatch {
             // Single-arg `ExecuteIndirect(Dispatch)` carries `(max_command_count, 0, 0)` because
             // the GPU-written dispatch grid is unknown at record time; scan up to the defensive
-            // task cap clamped by `bound_size / stride` and the committed readable prefix.
+            // task cap clamped by `bound_size / stride` and the readable prefix / buffer size.
             MAX_INDIRECT_VA_TASKS
         } else {
             let wg_threads = u64::from(ictx.workgroup_size[0].max(1))
@@ -888,66 +903,119 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar_and_shifte
                 let off = host_addr.checked_sub(buf_bda)?;
                 raw.base.checked_add(off)
             });
-            let mut resolved_readable: Option<(
-                u64,
-                u64,
-                Option<Box<dyn crate::exports::GuestMemoryPin>>,
-            )> = None;
-            for cand in [primary_va, fallback_va].into_iter().flatten() {
-                let prefix =
-                    crate::resource::committed_readable_prefix_len(query, cand, want_bytes) as u64;
-                let tasks = (prefix / stride).min(max_tasks);
-                if tasks == 0 {
-                    continue;
-                }
-                let scan_bytes = tasks * stride;
-                let (Ok(cand_ptr), Ok(scan_len)) =
-                    (usize::try_from(cand), usize::try_from(scan_bytes))
-                else {
-                    continue;
-                };
-                // Pin before re-verifying committed readability when a `GuestMemoryPinner` is
-                // wired so a concurrent guest `VirtualFree` cannot unmap the task buffer mid-read.
-                let pin = if let Some(pinner) = ictx.memory_pinner {
-                    match pinner.pin_readable(cand_ptr, scan_len) {
-                        Some(p) => Some(p),
-                        None => continue,
+            let mut task_data: Option<TaskBytes> = None;
+            let mut guest_pin_denied = false;
+            if let Some(query) = ictx.va_query {
+                for cand in [primary_va, fallback_va].into_iter().flatten() {
+                    let prefix =
+                        crate::resource::committed_readable_prefix_len(query, cand, want_bytes)
+                            as u64;
+                    let tasks = (prefix / stride).min(max_tasks);
+                    if tasks == 0 {
+                        continue;
                     }
-                } else {
-                    None
-                };
-                if crate::resource::is_committed_readable_guest_range(query, cand, scan_bytes) {
-                    resolved_readable = Some((cand, tasks, pin));
-                    break;
+                    let scan_bytes = tasks * stride;
+                    let (Ok(cand_ptr), Ok(scan_len)) =
+                        (usize::try_from(cand), usize::try_from(scan_bytes))
+                    else {
+                        continue;
+                    };
+                    // Pin before re-verifying committed readability when a `GuestMemoryPinner` is
+                    // wired so a concurrent guest `VirtualFree` cannot unmap the task buffer mid-read.
+                    let pin = if let Some(pinner) = ictx.memory_pinner {
+                        match pinner.pin_readable(cand_ptr, scan_len) {
+                            Some(p) => Some(p),
+                            None => {
+                                guest_pin_denied = true;
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    if crate::resource::is_committed_readable_guest_range(query, cand, scan_bytes) {
+                        task_data = Some(TaskBytes::GuestRam {
+                            base_ptr: cand_ptr,
+                            tasks,
+                            scan_len,
+                            guest_base_va: cand,
+                            _pin: pin,
+                        });
+                        break;
+                    }
                 }
             }
-            let Some((guest_base_va, clamped_tasks, _pin)) = resolved_readable else {
+            if task_data.is_none()
+                && let Some(buf_id) = buf_id_opt
+                && !(guest_pin_denied
+                    && buffer_addrs
+                        .lookup_backing_by_id(buf_id)
+                        .is_some_and(|raw| raw.is_uma_slab))
+            {
+                task_data = (|| {
+                    let buf_bda = sa.host_buffer_address(buf_id)?;
+                    let off = host_addr.checked_sub(buf_bda)?;
+                    let avail = sa
+                        .host_buffer_size(buf_id)?
+                        .checked_sub(off)?
+                        .min(bound_size);
+                    let tasks = (avail / stride).min(max_tasks);
+                    if tasks == 0 {
+                        return None;
+                    }
+                    let scan_bytes = tasks.checked_mul(stride)?;
+                    let bytes = sa.read_host_visible_buffer_bytes(buf_id, off, scan_bytes)?;
+                    Some(TaskBytes::HostBuf {
+                        bytes,
+                        tasks,
+                        buf_id,
+                    })
+                })();
+            }
+            let Some(task_data) = task_data else {
                 if let Some(occ) = claim_loop3_anomaly() {
                     eprintln!(
-                        "[nyxia-rt-validate] loop3_diag occ={occ} desc_param={desc_param} stride={stride_bytes} indirect={} bail=unreadable primary_va_nz={} fallback_va_nz={} bound_size={bound_size} max_tasks={max_tasks}",
+                        "[nyxia-rt-validate] loop3_diag occ={occ} desc_param={desc_param} stride={stride_bytes} indirect={} bail=unreadable has_va_query={} primary_va_nz={} fallback_va_nz={} bound_size={bound_size} max_tasks={max_tasks}",
                         ictx.is_indirect_dispatch,
+                        ictx.va_query.is_some(),
                         primary_va.is_some_and(|va| va != 0),
                         fallback_va.is_some_and(|va| va != 0),
                     );
                 }
                 continue;
             };
-            let Ok(base_ptr) = usize::try_from(guest_base_va) else {
-                continue;
-            };
             let stride_usize = stride_bytes as usize;
-            let scan_len = (clamped_tasks as usize).saturating_mul(stride_usize);
-            let task_cap_hit = diag_validate && clamped_tasks >= MAX_INDIRECT_VA_TASKS;
-            let shadowed_task_buf = diag_validate
-                && buf_id_opt
-                    .filter(|&id| sa.has_current_shadow(id))
-                    .or_else(|| {
-                        buffer_addrs
-                            .resolve_uma_slab_for_va(guest_base_va)
-                            .map(|(id, _)| id)
+            let (src_label, clamped_tasks, scan_len, shadowed_task_buf) = match &task_data {
+                TaskBytes::GuestRam {
+                    tasks,
+                    scan_len,
+                    guest_base_va,
+                    ..
+                } => {
+                    let shadowed = diag_validate
+                        && buf_id_opt
                             .filter(|&id| sa.has_current_shadow(id))
-                    })
-                    .is_some();
+                            .or_else(|| {
+                                buffer_addrs
+                                    .resolve_uma_slab_for_va(*guest_base_va)
+                                    .map(|(id, _)| id)
+                                    .filter(|&id| sa.has_current_shadow(id))
+                            })
+                            .is_some();
+                    ("guest_ram", *tasks, *scan_len, shadowed)
+                }
+                TaskBytes::HostBuf {
+                    bytes,
+                    tasks,
+                    buf_id,
+                } => (
+                    "host_buf",
+                    *tasks,
+                    bytes.len(),
+                    diag_validate && sa.has_current_shadow(*buf_id),
+                ),
+            };
+            let task_cap_hit = diag_validate && clamped_tasks >= MAX_INDIRECT_VA_TASKS;
             let mut valid_vas: usize = 0;
             let mut uma_hits: usize = 0;
             let mut rebar_hits: usize = 0;
@@ -963,12 +1031,25 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar_and_shifte
                     {
                         continue;
                     }
-                    // SAFETY: `is_committed_readable_guest_range` (re-verified under `_pin` when a
-                    // `GuestMemoryPinner` is present) confirmed that
-                    // `[guest_base_va .. guest_base_va + scan_len)` is committed, CPU-readable,
-                    // and bounded by `isize::MAX`, and `task_base + field_off + 8 <= scan_len`.
-                    let raw_bytes = unsafe {
-                        ((base_ptr + task_base + field_off) as *const [u8; 8]).read_unaligned()
+                    let raw_bytes: [u8; 8] = match &task_data {
+                        TaskBytes::GuestRam { base_ptr, .. } => {
+                            // SAFETY: `is_committed_readable_guest_range` (re-verified under `_pin`
+                            // when a `GuestMemoryPinner` is present) confirmed that
+                            // `[guest_base_va .. guest_base_va + scan_len)` is committed,
+                            // CPU-readable, and bounded by `isize::MAX`, and
+                            // `task_base + field_off + 8 <= scan_len`.
+                            unsafe {
+                                ((base_ptr + task_base + field_off) as *const [u8; 8])
+                                    .read_unaligned()
+                            }
+                        }
+                        TaskBytes::HostBuf { bytes, .. } => {
+                            let start = task_base + field_off;
+                            let Ok(arr) = <[u8; 8]>::try_from(&bytes[start..start + 8]) else {
+                                continue;
+                            };
+                            arr
+                        }
                     };
                     let candidate_va = u64::from_le_bytes(raw_bytes);
                     if !(MIN_CANDIDATE_GUEST_VA..MAX_CANDIDATE_GUEST_VA_EXCLUSIVE)
@@ -1044,7 +1125,7 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar_and_shifte
             };
             if let Some(occ) = occ_opt {
                 eprintln!(
-                    "[nyxia-rt-validate] loop3_diag kind={} occ={occ} desc_param={desc_param} stride={stride_bytes} indirect={} tasks={clamped_tasks} bound_size={bound_size} thread_cap={thread_task_cap} valid_vas={valid_vas} uma_hits={uma_hits} rebar_hits={rebar_hits} shadowed_task_buf={shadowed_task_buf} task_cap_hit={task_cap_hit} slab_cap_hit={slab_cap_hit} range_cap_hit={range_cap_hit} slabs={} promoted_ranges={promoted_ranges} ranges={} missing_shadows={} gx={} gy={} gz={} wg={}x{}x{}",
+                    "[nyxia-rt-validate] loop3_diag kind={} src={src_label} occ={occ} desc_param={desc_param} stride={stride_bytes} indirect={} tasks={clamped_tasks} bound_size={bound_size} thread_cap={thread_task_cap} valid_vas={valid_vas} uma_hits={uma_hits} rebar_hits={rebar_hits} shadowed_task_buf={shadowed_task_buf} task_cap_hit={task_cap_hit} slab_cap_hit={slab_cap_hit} range_cap_hit={range_cap_hit} slabs={} promoted_ranges={promoted_ranges} ranges={} missing_shadows={} gx={} gy={} gz={} wg={}x{}x{}",
                     if is_anomaly { "anomaly" } else { "ok" },
                     ictx.is_indirect_dispatch,
                     seen_indirect_slabs.len(),
