@@ -47,7 +47,7 @@ struct ActiveMapping {
 /// is called:
 /// - metadata getters (`adapter_info`, `features`, `device_info`) return cached
 ///   snapshots without failing or panicking;
-/// - `host_memory_import_alignment` and `memory_budget_usage` return `None`;
+/// - `host_memory_import_alignment`, `memory_budget_usage` and `memory_stats` return `None`;
 /// - `destroy_*` and `descriptors_written` become no-ops;
 /// - every `GpuResult<T>` method returns `Err(GpuError::DeviceLost)`;
 /// - [`resource_stats`](Self::resource_stats) continues returning the final

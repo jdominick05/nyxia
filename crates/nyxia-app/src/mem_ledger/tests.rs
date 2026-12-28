@@ -3,6 +3,8 @@
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use gantry_host_api::{HostMemoryStats, MemoryKindStats};
+
 use super::MemLedger;
 use super::fields::{LedgerInputs, build_sample};
 
@@ -60,6 +62,39 @@ fn stop_abandons_a_blocked_sample() {
     ledger.stop();
     assert!(!ledger.is_running());
     drop(release_tx);
+}
+
+#[test]
+fn unexplained_uses_host_allocations_instead_of_estimates_when_reported() {
+    const MIB: u64 = 1 << 20;
+    let mut inputs = LedgerInputs::default();
+    inputs.process.private_bytes = Some(100 * MIB);
+    inputs.host.live_texture_estimated_bytes = 20 * MIB;
+    let line = build_sample(0, &inputs).line();
+    assert!(line.contains(" unexplained_mb=80 "), "{line}");
+    assert!(!line.contains("gpu_"), "{line}");
+
+    inputs.gpu = Some(HostMemoryStats {
+        device: MemoryKindStats {
+            live_allocations: 3,
+            bytes_requested: 25 * MIB,
+            block_count: 1,
+            block_bytes: 32 * MIB,
+            used_bytes: 28 * MIB,
+        },
+        dedicated_or_placed_heap_bytes: 8 * MIB,
+        live_image_requirements_bytes: 24 * MIB,
+        imported_host_bytes: 1000 * MIB,
+        cached_shader_modules: 5,
+        ..HostMemoryStats::default()
+    });
+    let sample = build_sample(0, &inputs);
+    // 32 MiB of blocks plus 8 MiB of placed heaps; image sizes and imports are not added.
+    assert_eq!(sample.unexplained_bytes, Some(60 * MIB as i64));
+    let values = sample.to_summary().values;
+    assert_eq!(values["gpu_allocated_bytes"], 40 * MIB);
+    assert_eq!(values["gpu_device_used_bytes"], 28 * MIB);
+    assert_eq!(values["gpu_shader_module_count"], 5);
 }
 
 #[test]

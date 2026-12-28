@@ -354,6 +354,9 @@ impl HostGpu for TrackedPresenterHost {
     fn memory_budget_usage(&self) -> Option<gantry_host_api::device::MemoryBudgetUsage> {
         self.inner.memory_budget_usage()
     }
+    fn memory_stats(&self) -> Option<gantry_host_api::HostMemoryStats> {
+        self.inner.memory_stats()
+    }
     fn create_buffer(
         &self,
         desc: &gantry_host_api::resource::BufferDesc,
