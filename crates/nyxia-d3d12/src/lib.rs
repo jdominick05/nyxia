@@ -62,6 +62,7 @@ pub mod rt_control;
 pub mod session_host;
 pub mod shader;
 pub mod shader_cache;
+pub mod shader_capture;
 pub mod shader_disk_cache;
 mod shader_mem_cache;
 pub(crate) mod shader_word_store;

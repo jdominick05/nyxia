@@ -12,6 +12,7 @@ use crate::pipeline::{
     new_compute_pipeline_with_shared_template,
 };
 use crate::root_sig::{ID3D12RootSignature, NyrsRootSignature};
+use crate::shader_capture::CapturePipelineKind;
 use crate::trace::{
     GuestPsoCreateTimer, PsoDiagEvent, PsoFailureCategory, PsoStageKind, PsoTraceStage,
     classify_host_pipeline_error, d3d12_trace_enabled, next_pso_ordinal, record_pso_created,
@@ -20,6 +21,7 @@ use crate::trace::{
 };
 use crate::types::D3D12_COMPUTE_PIPELINE_STATE_DESC;
 use gantry_host_api::RootSignatureId;
+use gantry_host_api::pipeline::ShaderStage;
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -102,6 +104,11 @@ pub(in crate::device) unsafe fn create_compute_pipeline_state_object_with_budget
     let (template, is_new_canonical) = match dev.state.compute_pso_registry.get(&key) {
         Some(existing) => (existing, false),
         None => {
+            dev.state.shader_cache.record_pipeline(
+                CapturePipelineKind::Compute,
+                rs_meta,
+                &[(ShaderStage::Compute, cs_bytes)],
+            );
             let pending = PendingComputeTranslation {
                 mem_charge: PendingBlobCharge::new(
                     BlobLedger::process(),

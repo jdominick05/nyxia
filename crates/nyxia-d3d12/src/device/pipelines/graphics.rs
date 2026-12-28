@@ -15,6 +15,7 @@ use crate::pipeline::{
 };
 use crate::root_sig::{ID3D12RootSignature, NyrsRootSignature, RootParamMeta};
 use crate::shader::{ParamWidthsSpec, ShaderCompileOptions};
+use crate::shader_capture::CapturePipelineKind;
 use crate::trace::{
     GuestPsoCreateTimer, PsoDiagEvent, PsoFailureCategory, PsoHostErrDetail, PsoStageKind,
     PsoStreamRejectDetail, PsoTraceStage, classify_host_pipeline_error, d3d12_trace_enabled,
@@ -666,6 +667,19 @@ pub(super) unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
                 blend0_enabled,
                 write_mask0,
             };
+            let rs_meta = NyrsRootSignature {
+                parameters: rs.state.parameters.clone(),
+                static_samplers: rs.state.static_samplers.clone(),
+            };
+            let stages = [
+                (ShaderStage::Vertex, vs_bytes),
+                (ShaderStage::Fragment, ps_bytes.unwrap_or_default()),
+            ];
+            dev.state.shader_cache.record_pipeline(
+                CapturePipelineKind::Graphics,
+                &rs_meta,
+                &stages[..1 + usize::from(ps_bytes.is_some())],
+            );
             let pending = PendingGraphicsTranslation {
                 mem_charge: PendingBlobCharge::new(
                     BlobLedger::process(),
@@ -676,10 +690,7 @@ pub(super) unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
                 ps_bytes: ps_digest
                     .zip(ps_bytes)
                     .map(|(digest, bytes)| SharedBytecode::intern(digest, bytes)),
-                rs_meta: NyrsRootSignature {
-                    parameters: rs.state.parameters.clone(),
-                    static_samplers: rs.state.static_samplers.clone(),
-                },
+                rs_meta,
                 render_targets: render_targets.clone(),
                 ctx: GraphicsMaterializerContext {
                     shader_cache: Arc::clone(&dev.state.shader_cache),
@@ -1077,6 +1088,19 @@ pub(super) unsafe fn create_mesh_pipeline_state_object_with_budget_slot(
                 blend0_enabled,
                 write_mask0,
             };
+            let rs_meta = NyrsRootSignature {
+                parameters: rs.state.parameters.clone(),
+                static_samplers: rs.state.static_samplers.clone(),
+            };
+            let stages = [
+                (ShaderStage::Mesh, ms_bytes),
+                (ShaderStage::Fragment, ps_bytes.unwrap_or_default()),
+            ];
+            dev.state.shader_cache.record_pipeline(
+                CapturePipelineKind::Mesh,
+                &rs_meta,
+                &stages[..1 + usize::from(ps_bytes.is_some())],
+            );
             let pending = PendingMeshTranslation {
                 mem_charge: PendingBlobCharge::new(
                     BlobLedger::process(),
@@ -1087,10 +1111,7 @@ pub(super) unsafe fn create_mesh_pipeline_state_object_with_budget_slot(
                 ps_bytes: ps_digest
                     .zip(ps_bytes)
                     .map(|(digest, bytes)| SharedBytecode::intern(digest, bytes)),
-                rs_meta: NyrsRootSignature {
-                    parameters: rs.state.parameters.clone(),
-                    static_samplers: rs.state.static_samplers.clone(),
-                },
+                rs_meta,
                 render_targets: render_targets.clone(),
                 ctx: MeshMaterializerContext {
                     shader_cache: Arc::clone(&dev.state.shader_cache),

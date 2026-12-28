@@ -252,6 +252,8 @@ fn main() -> Result<()> {
     nyxia_d3d12::init_renderdoc_capture_hook();
     let d3d12_trace_enabled = boot_summary::apply_d3d12_trace_env(cli.trace_d3d12);
     install_bcpack_tables_from_env();
+    // Every mode that translates shaders may capture them; report once on the way out.
+    let _capture_report = ShaderCaptureReport;
 
     if cli.smoke {
         return smoke::run_smoke(cli.device, cli.validation);
@@ -376,6 +378,15 @@ fn main() -> Result<()> {
     }
 
     run_gui(cli.pipeline_cache, cli.shader_cache, cli.save_dir, None)
+}
+
+/// Flushes the shader input capture, when one is active, and prints its counts.
+struct ShaderCaptureReport;
+
+impl Drop for ShaderCaptureReport {
+    fn drop(&mut self) {
+        nyxia_d3d12::shader_capture::report_process_shader_capture();
+    }
 }
 
 pub(crate) fn write_report_and_flush<W: std::io::Write>(

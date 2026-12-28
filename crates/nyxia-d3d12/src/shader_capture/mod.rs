@@ -1,0 +1,61 @@
+//! Opt-in capture of shader translation inputs, and the offline rebuild of the shader cache
+//! from them.
+//!
+//! `NYXIA_SHADER_CAPTURE_DIR` names a private directory. When it is set, every request that
+//! reaches [`ShaderCache`](crate::shader::ShaderCache) — translated or served from the cache —
+//! is stored once, with everything that enters its cache key. Inputs without a usable
+//! translation keep the reason, and every guest pipeline keeps its shaders.
+//!
+//! Captured inputs are title data: the directory is refused inside a git working tree, and
+//! nothing but counts and digests is ever printed.
+//!
+//! This module is deliberately outside `TRANSLATOR_FILES` in `build.rs`.
+
+// Parts of the read side serve only the offline rebuild.
+#[cfg_attr(not(test), allow(dead_code))]
+mod record;
+#[cfg(test)]
+mod tests;
+mod writer;
+
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+
+pub(crate) use record::CapturePipelineKind;
+pub use record::SHADER_CAPTURE_FORMAT_VERSION;
+pub(crate) use writer::Refusal;
+pub use writer::{
+    SHADER_CAPTURE_MAX_DISK_BYTES, ShaderCapture, ShaderCaptureError, ShaderCaptureLimits,
+    ShaderCaptureSummary,
+};
+
+/// Environment variable naming the private capture directory. Unset or empty turns capture off.
+pub const SHADER_CAPTURE_DIR_ENV: &str = "NYXIA_SHADER_CAPTURE_DIR";
+
+static PROCESS_CAPTURE: OnceLock<Option<Arc<ShaderCapture>>> = OnceLock::new();
+
+/// The capture named by [`SHADER_CAPTURE_DIR_ENV`], opened on first use.
+pub(crate) fn process_shader_capture() -> Option<Arc<ShaderCapture>> {
+    PROCESS_CAPTURE
+        .get_or_init(|| {
+            let dir = std::env::var_os(SHADER_CAPTURE_DIR_ENV).filter(|d| !d.is_empty())?;
+            match ShaderCapture::open(Path::new(&dir), ShaderCaptureLimits::default()) {
+                Ok(capture) => {
+                    eprintln!("[nyxia-shader-capture] capture enabled");
+                    Some(capture)
+                }
+                Err(err) => {
+                    eprintln!("[nyxia-shader-capture] capture disabled: {err}");
+                    None
+                }
+            }
+        })
+        .clone()
+}
+
+/// Flush the process capture, if one was opened, and print its final counts.
+pub fn report_process_shader_capture() {
+    if let Some(Some(capture)) = PROCESS_CAPTURE.get() {
+        eprintln!("[nyxia-shader-capture] final {}", capture.flush());
+    }
+}
