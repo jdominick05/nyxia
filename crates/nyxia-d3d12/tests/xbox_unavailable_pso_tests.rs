@@ -1711,7 +1711,7 @@ fn skipped_dispatches_name_table_uavs_root_parameters_and_counts() {
             "uav: param1 table range1 uav slot 3: texture#",
             "uav: param2 root-uav u5,space0 guest-address=0x",
             "uav: param4 table range0 from heap slot 40: declared=unbounded scanned=24 written=5 \
-             listed=5",
+             listed=5 unsynced",
             "uav: param4 table range0 uav slot 0: buffer address=0x",
             "uav: param5 table range0 from heap slot 5: declared=40 scanned=40 written=40 \
              listed=16 (cut)",

@@ -174,7 +174,8 @@ pub(crate) struct PendingTable {
     first: u32,
     /// The ranges the guest declared: the host ranges have lost their view kinds.
     ranges: Vec<TableRange>,
-    /// False for a table the host could not bind, whose slots nothing has synchronised.
+    /// False for a table the host could not bind. Nothing synchronises its slots, and a log line
+    /// must not write host descriptors, so they are shown as they are.
     bound: bool,
 }
 
@@ -209,20 +210,16 @@ impl PendingTable {
                 let present = declared.min(slots - start);
                 let scan = present.min(budget);
                 budget -= scan;
-                if !self.bound && list.is_xbox {
-                    // Both fit in `u32`: they are bounded by the heap's descriptor count.
-                    list.descriptors.sync_heap_range(
-                        &*list.host,
-                        &self.heap,
-                        start as u32,
-                        scan as u32,
-                        "table",
-                    );
-                }
                 let written = read_slots(&self.heap, start, scan);
                 let listed = written.len().min(MAX_SLOTS_PER_RANGE);
                 let cut = if scan < present || listed < written.len() {
                     " (cut)"
+                } else {
+                    ""
+                };
+                // Guest tokens written after the descriptors were last synchronised are missed.
+                let synced = if !self.bound && list.is_xbox {
+                    " unsynced"
                 } else {
                     ""
                 };
@@ -233,7 +230,7 @@ impl PendingTable {
                 };
                 lines.push(format!(
                     "param{} table range{number} from heap slot {start}: declared={declared} \
-                     scanned={scan} written={} listed={listed}{cut}",
+                     scanned={scan} written={} listed={listed}{cut}{synced}",
                     self.param,
                     written.len()
                 ));

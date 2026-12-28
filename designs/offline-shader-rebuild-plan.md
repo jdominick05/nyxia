@@ -81,7 +81,8 @@ it lists what the compute root signature had bound:
   and size. Tables are read when the list is submitted, after descriptor synchronisation, so that
   copies and token writes made after recording are seen. The walk follows the ranges the guest
   declared (the host ranges have lost their view kinds), including unbounded ranges the host cannot
-  bind, and prints one line per range with its declared, scanned, written and listed counts;
+  bind (marked `unsynced` on Xbox: nothing synchronises their slots and the log writes no host
+  descriptors), and prints one line per range with its declared, scanned, written and listed counts;
 - `root:` every root parameter, because a shader may write through an address held in a root
   constant or a root buffer;
 - `origin:` the kind of guest memory behind each root view, classified at submission, outside the
