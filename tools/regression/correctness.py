@@ -89,6 +89,9 @@ _TEARDOWN_SAFE_STAGES = frozenset(
 )
 
 _RUNTIME_ONLY_STAGES = frozenset({"reaper_failed", "flush_uploads", "replay"})
+_POST_DONE_TEARDOWN_STAGES = _TEARDOWN_SAFE_STAGES | frozenset({"flush_uploads"})
+_POST_DONE_SIGNAL_STAGES = _TEARDOWN_SAFE_STAGES | frozenset({"end_command_list", "submit"})
+_POST_DONE_TEARDOWN_QUEUE_TYPES = frozenset({0, 2})
 
 _TRUNCATION_MARKER = "...[truncated by regression bundle loader]..."
 
@@ -873,11 +876,26 @@ def classify_gpu_faults(
                     "runtime_device_lost_pre_done",
                     f"DeviceLost occurred before frame_inspect action=done (line {fi_done_line_idx})",
                 )
+            # Strictly after frame_inspect action=done with exit_after_capture=true and clean
+            # counters (completed == submitted, psb_faults == 0, zero [vk-fault]):
+            # - direct/copy flush_uploads and Signal teardown stages are expected during exit.
+            # - copy-queue (type=2) ExecuteCommandLists submit (resubmitted=false) can also log
+            #   after summary.json has already been snapshotted at action=done (or on pre-counter
+            #   lazy timeline-init failure); any pre-snapshot submit failure leaves
+            #   completed < submitted and fails earlier at Step 4 (runtime_submission_lost).
             has_non_teardown_dl = any(
-                ev.get("stage") in _RUNTIME_ONLY_STAGES
+                ev.get("stage") in ("reaper_failed", "replay")
                 or ev.get("resubmitted") is True
-                or ev.get("queue_type") != 2
-                or ev.get("stage") not in _TEARDOWN_SAFE_STAGES
+                or ev.get("queue_type") not in _POST_DONE_TEARDOWN_QUEUE_TYPES
+                or not (
+                    ev.get("stage") in _POST_DONE_TEARDOWN_STAGES
+                    or (ev.get("op") == "Signal" and ev.get("stage") in _POST_DONE_SIGNAL_STAGES)
+                    or (
+                        ev.get("queue_type") == 2
+                        and ev.get("op") == "ExecuteCommandLists"
+                        and ev.get("stage") == "submit"
+                    )
+                )
                 for ev in dl_events
             )
             if (
