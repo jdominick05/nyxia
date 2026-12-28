@@ -33,8 +33,8 @@ use crate::device::{
 };
 use crate::host_handle::OwnedRootSignature;
 use crate::pipeline::{
-    FssmVaRewriteOutcome, GraphicsSpirvMeta, MeshVaTableMeta, parse_graphics_spirv_meta_with_roots,
-    parse_mesh_spirv_va_meta, rewrite_fssm_mesh_va_table,
+    FssmVaRewriteOutcome, GraphicsSpirvMeta, MeshVaTableMeta, augment_fragment_va_table_push_block,
+    parse_graphics_spirv_meta_with_roots, parse_mesh_spirv_va_meta, rewrite_fssm_mesh_va_table,
 };
 use crate::root_sig::NyrsRootSignature;
 use crate::shader::{ParamWidthsSpec, ShaderCompileOptions};
@@ -455,21 +455,22 @@ pub(crate) fn translate_mesh(
         }
     };
 
-    let (mut ms_words, ps_words) = match crate::spirv_mesh_compact::compact_mesh_fragment_interface(
-        &ms_words, &ps_words, ps_absent,
-    ) {
-        (std::borrow::Cow::Borrowed(_), std::borrow::Cow::Borrowed(_)) => (ms_words, ps_words),
-        (ms_out, ps_out) => (
-            match ms_out {
-                std::borrow::Cow::Borrowed(_) => ms_words,
-                std::borrow::Cow::Owned(compacted) => Arc::new(compacted),
-            },
-            match ps_out {
-                std::borrow::Cow::Borrowed(_) => ps_words,
-                std::borrow::Cow::Owned(compacted) => Arc::new(compacted),
-            },
-        ),
-    };
+    let (mut ms_words, mut ps_words) =
+        match crate::spirv_mesh_compact::compact_mesh_fragment_interface(
+            &ms_words, &ps_words, ps_absent,
+        ) {
+            (std::borrow::Cow::Borrowed(_), std::borrow::Cow::Borrowed(_)) => (ms_words, ps_words),
+            (ms_out, ps_out) => (
+                match ms_out {
+                    std::borrow::Cow::Borrowed(_) => ms_words,
+                    std::borrow::Cow::Owned(compacted) => Arc::new(compacted),
+                },
+                match ps_out {
+                    std::borrow::Cow::Borrowed(_) => ps_words,
+                    std::borrow::Cow::Owned(compacted) => Arc::new(compacted),
+                },
+            ),
+        };
 
     let mut va_table_meta = MeshVaTableMeta::default();
     if let FssmVaRewriteOutcome::Rewritten { words, .. } =
@@ -479,6 +480,9 @@ pub(crate) fn translate_mesh(
         let rewritten_va_meta = parse_mesh_spirv_va_meta(&words, &rs_meta.parameters);
         if rewritten_va_meta.uses_va_translated_bda
             && rewritten_va_meta.va_table_root_param.is_some()
+            && let Some(ps_aug_words) =
+                augment_fragment_va_table_push_block(&ps_words, &rs_meta.parameters)
+            && !exceeds_host_spirv_word_budget(ps_aug_words.len(), max_spirv_words)
         {
             let (va_rs_meta, _va_param) = rs_meta.with_appended_va_table_param();
             let (va_root_sig, va_augmented_rs) =
@@ -507,6 +511,7 @@ pub(crate) fn translate_mesh(
             effective_root_signature = va_root_sig;
             augmented_root_signature = va_augmented_rs;
             ms_words = Arc::new(words);
+            ps_words = Arc::new(ps_aug_words);
             va_table_meta = rewritten_va_meta;
         }
     }

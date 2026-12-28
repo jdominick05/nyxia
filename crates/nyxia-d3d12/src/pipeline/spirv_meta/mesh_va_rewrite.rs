@@ -16,14 +16,39 @@ use super::entry::parse_graphics_spirv_meta_with_roots;
 use super::fssm_va_rewrite::{FssmVaRewriteOutcome, rewrite_fssm_compute_va_table};
 use super::parse::parse_spirv_module_for_meta;
 use super::psb_analysis::analyze_psb_in_entries;
+use super::va_table_guard::count_guest_root_block_members;
+use crate::cmdlist::va_table::VA_TABLE_SHADER_BINDING_DWORDS;
 use crate::root_sig::RootParamMeta;
 
 const SPIRV_MAGIC: u32 = 0x0723_0203;
 const SPIRV_HEADER_WORDS: usize = 5;
+const OP_MEMBER_NAME: u32 = 6;
 const OP_ENTRY_POINT: u32 = 15;
+const OP_TYPE_INT: u32 = 21;
+const OP_TYPE_VECTOR: u32 = 23;
+const OP_TYPE_ARRAY: u32 = 28;
+const OP_TYPE_RUNTIME_ARRAY: u32 = 29;
+const OP_TYPE_STRUCT: u32 = 30;
+const OP_TYPE_POINTER: u32 = 32;
+const OP_CONSTANT: u32 = 43;
 const OP_FUNCTION: u32 = 54;
+const OP_VARIABLE: u32 = 59;
+const OP_ACCESS_CHAIN: u32 = 65;
+const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
+const OP_DECORATE: u32 = 71;
+const OP_MEMBER_DECORATE: u32 = 72;
+const OP_DECORATION_GROUP: u32 = 73;
+const OP_GROUP_DECORATE: u32 = 74;
+const OP_GROUP_MEMBER_DECORATE: u32 = 75;
+const OP_DECORATE_ID: u32 = 332;
+const OP_DECORATE_STRING: u32 = 5632;
+const OP_MEMBER_DECORATE_STRING: u32 = 5633;
+const EXEC_MODEL_FRAGMENT: u32 = 4;
 const EXEC_MODEL_GL_COMPUTE: u32 = 5;
 const EXEC_MODEL_MESH_EXT: u32 = 5365;
+const SC_PUSH_CONSTANT: u32 = 9;
+const DEC_BLOCK: u32 = 2;
+const DEC_OFFSET: u32 = 35;
 
 /// Verified VA-table metadata extracted from a `MeshEXT` (`5365`) SPIR-V module.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -227,6 +252,418 @@ pub fn rewrite_fssm_mesh_va_table(
             }
         }
     }
+}
+
+/// Compute the byte offset where the appended 8-dword private VA-table root constants begin past
+/// all guest `root_params`, matching `gantry_host::vkhost::roots::root_layout` and
+/// `fssm_va_rewrite::compute_guest_root_block_byte_end`.
+fn compute_guest_root_block_byte_end(root_params: &[RootParamMeta]) -> Option<u32> {
+    let mut dwords = 0u32;
+    for param in root_params {
+        match param {
+            RootParamMeta::Constants { dword_count, .. } => {
+                if *dword_count == 0 {
+                    return None;
+                }
+                dwords = dwords.checked_add(*dword_count)?;
+            }
+            RootParamMeta::Cbv { .. }
+            | RootParamMeta::Srv { .. }
+            | RootParamMeta::Uav { .. }
+            | RootParamMeta::ResourceHeap
+            | RootParamMeta::SamplerHeap => {
+                dwords = dwords.checked_next_multiple_of(4)?.checked_add(4)?;
+            }
+            RootParamMeta::Table { ranges, .. } => {
+                let host_ranges = crate::root_sig::coalesce_host_table_ranges(ranges);
+                if host_ranges.is_empty() {
+                    return None;
+                }
+                let r_dwords = u32::try_from(host_ranges.len()).ok()?.checked_mul(2)?;
+                dwords = dwords.checked_next_multiple_of(2)?.checked_add(r_dwords)?;
+            }
+        }
+    }
+    dwords.checked_mul(4)
+}
+
+fn is_annotation_op(op: u32) -> bool {
+    matches!(
+        op,
+        OP_DECORATE
+            | OP_MEMBER_DECORATE
+            | OP_DECORATION_GROUP
+            | OP_GROUP_DECORATE
+            | OP_GROUP_MEMBER_DECORATE
+            | OP_DECORATE_ID
+            | OP_DECORATE_STRING
+            | OP_MEMBER_DECORATE_STRING
+    )
+}
+
+/// Augment a paired `Fragment` (`4`) SPIR-V module's `PushConstant` `RootBlock` struct with the 8
+/// private `u32` `#934`/`#935` VA-table header members strictly past all guest `root_params` (and
+/// before any optional trailing `sampler_table` `uvec2`, shifting its member index, `Offset`
+/// decoration, `OpMemberName`, and `OpAccessChain` index constant).
+///
+/// Vulkan / Gantry validate **both** `MeshEXT` and `Fragment` push-constant blocks against the
+/// pipeline's augmented `RootSignature`; without this companion patch every rewritten mesh PSO
+/// fails pipeline creation with `"shader root fields do not match the root signature"`.
+///
+/// Intentionally lives outside `TRANSLATOR_FILES` so persistent v6 `.spvcache` fingerprints stay
+/// unchanged. Fails closed (`None`) on malformed SPIR-V or any ambiguous/unsupported push-block
+/// shape so the caller leaves the pipeline unrewritten.
+#[must_use]
+pub fn augment_fragment_va_table_push_block(
+    words: &[u32],
+    root_params: &[RootParamMeta],
+) -> Option<Vec<u32>> {
+    if words.len() < SPIRV_HEADER_WORDS || words[0] != SPIRV_MAGIC {
+        return None;
+    }
+    // Require a unique `"main"` Fragment entry point so we only rewrite paired mesh-PSO fragment
+    // modules.
+    find_unique_main_entry_exec_model_offset(words, EXEC_MODEL_FRAGMENT, u32::MAX)?;
+
+    let va_base = count_guest_root_block_members(root_params);
+    let va_base_byte_offset = compute_guest_root_block_byte_end(root_params)?;
+    let need = VA_TABLE_SHADER_BINDING_DWORDS as usize;
+    let va_end_byte_offset = va_base_byte_offset.checked_add((need as u32) * 4)?;
+
+    // Parse instruction boundaries once.
+    let mut insts: Vec<(usize, usize)> = Vec::new();
+    let mut idx = SPIRV_HEADER_WORDS;
+    while idx < words.len() {
+        let word = words[idx];
+        let wc = (word >> 16) as usize;
+        if wc == 0 || idx + wc > words.len() {
+            return None;
+        }
+        insts.push((idx, idx + wc));
+        idx += wc;
+    }
+
+    let mut first_fn_idx: Option<usize> = None;
+    let mut last_annot_idx: Option<usize> = None;
+    let mut int_types: std::collections::HashMap<u32, (u32, u32)> =
+        std::collections::HashMap::new();
+    let mut vec_types: std::collections::HashMap<u32, (u32, u32)> =
+        std::collections::HashMap::new();
+    let mut struct_members: std::collections::HashMap<u32, (usize, Vec<u32>)> =
+        std::collections::HashMap::new();
+    let mut ptr_types: std::collections::HashMap<u32, (u32, u32)> =
+        std::collections::HashMap::new();
+    let mut block_structs: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut pc_vars: Vec<(u32, u32)> = Vec::new();
+    let mut const_u32_vals: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut existing_u32_ty: Option<u32> = None;
+
+    for (pos, &(start, end)) in insts.iter().enumerate() {
+        let op = words[start] & 0xFFFF;
+        let ops = &words[start + 1..end];
+        if op == OP_FUNCTION {
+            first_fn_idx = Some(pos);
+            break;
+        }
+        if is_annotation_op(op) {
+            last_annot_idx = Some(pos);
+        }
+        match op {
+            OP_DECORATE if ops.len() >= 2 && ops[1] == DEC_BLOCK => {
+                block_structs.insert(ops[0]);
+            }
+            OP_TYPE_INT if ops.len() == 3 => {
+                int_types.insert(ops[0], (ops[1], ops[2]));
+                if ops[1] == 32 && ops[2] == 0 && existing_u32_ty.is_none() {
+                    existing_u32_ty = Some(ops[0]);
+                }
+            }
+            OP_TYPE_VECTOR if ops.len() == 3 => {
+                vec_types.insert(ops[0], (ops[1], ops[2]));
+            }
+            OP_TYPE_STRUCT if !ops.is_empty() => {
+                struct_members.insert(ops[0], (pos, ops[1..].to_vec()));
+            }
+            OP_TYPE_POINTER if ops.len() == 3 => {
+                ptr_types.insert(ops[0], (ops[1], ops[2]));
+            }
+            OP_VARIABLE if ops.len() >= 3 && ops[2] == SC_PUSH_CONSTANT => {
+                pc_vars.push((ops[1], ops[0]));
+            }
+            OP_CONSTANT if ops.len() == 3 => {
+                if let Some(&(32, 0)) = int_types.get(&ops[0]) {
+                    const_u32_vals.insert(ops[1], ops[2]);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let first_fn_idx = first_fn_idx?;
+    let last_annot_idx = last_annot_idx?;
+    let [(pc_var, pc_ptr_ty)] = pc_vars.as_slice() else {
+        return None;
+    };
+    let (pc_var, pc_ptr_ty) = (*pc_var, *pc_ptr_ty);
+    let &(SC_PUSH_CONSTANT, push_type) = ptr_types.get(&pc_ptr_ty)? else {
+        return None;
+    };
+    if !block_structs.contains(&push_type) {
+        return None;
+    }
+    let (push_struct_inst_idx, existing_members) = struct_members.get(&push_type)?.clone();
+
+    // Refuse to mutate `push_type` in place if anything outside `PushConstant` pointers uses it.
+    let mut pc_ptr_type_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    for (&ptr_id, &(sc, pointee)) in &ptr_types {
+        if pointee == push_type {
+            if sc != SC_PUSH_CONSTANT {
+                return None;
+            }
+            pc_ptr_type_ids.insert(ptr_id);
+        }
+    }
+    for &(start, end) in &insts[..first_fn_idx] {
+        let op = words[start] & 0xFFFF;
+        let ops = &words[start + 1..end];
+        match op {
+            OP_TYPE_STRUCT if ops.first() != Some(&push_type) => {
+                if ops[1..].contains(&push_type) {
+                    return None;
+                }
+            }
+            OP_TYPE_ARRAY | OP_TYPE_RUNTIME_ARRAY if ops.len() >= 2 && ops[1] == push_type => {
+                return None;
+            }
+            OP_GROUP_DECORATE | OP_GROUP_MEMBER_DECORATE if ops[1..].contains(&push_type) => {
+                return None;
+            }
+            OP_VARIABLE if ops.len() >= 3 && pc_ptr_type_ids.contains(&ops[0]) => {
+                if ops[1] != pc_var || ops[2] != SC_PUSH_CONSTANT {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let is_u32 = |ty: u32| int_types.get(&ty) == Some(&(32, 0));
+    let is_uvec2 = |ty: u32| {
+        vec_types
+            .get(&ty)
+            .is_some_and(|&(elem, count)| count == 2 && is_u32(elem))
+    };
+
+    let has_trailing_sampler =
+        existing_members.len() == va_base + 1 && is_uvec2(existing_members[va_base]);
+    let is_empty_root_dummy =
+        va_base == 0 && existing_members.len() == 1 && is_u32(existing_members[0]);
+    if !has_trailing_sampler && !is_empty_root_dummy && existing_members.len() != va_base {
+        return None;
+    }
+
+    // Verify member decorations and (when shifting `sampler_table`) confirm its existing offset
+    // matches `align_up(va_base_byte_offset, 8)`.
+    let old_sampler_idx = u32::try_from(va_base).ok()?;
+    let new_sampler_idx = u32::try_from(va_base + need).ok()?;
+    let expected_old_sampler_off = if has_trailing_sampler {
+        Some(va_base_byte_offset.checked_next_multiple_of(8)?)
+    } else {
+        None
+    };
+    let new_sampler_off = if has_trailing_sampler {
+        Some(va_end_byte_offset.checked_next_multiple_of(8)?)
+    } else {
+        None
+    };
+
+    let mut seen_old_sampler_off: Option<u32> = None;
+    for &(start, end) in &insts[..first_fn_idx] {
+        let op = words[start] & 0xFFFF;
+        let ops = &words[start + 1..end];
+        if op == OP_MEMBER_DECORATE && ops.len() >= 3 && ops[0] == push_type {
+            let member = ops[1];
+            if (member as usize) >= existing_members.len() {
+                return None;
+            }
+            if has_trailing_sampler && member == old_sampler_idx && ops[2] == DEC_OFFSET {
+                if ops.len() != 4 || seen_old_sampler_off.is_some() {
+                    return None;
+                }
+                seen_old_sampler_off = Some(ops[3]);
+            }
+        }
+    }
+    if has_trailing_sampler && seen_old_sampler_off != expected_old_sampler_off {
+        return None;
+    }
+
+    // Inspect function bodies: refuse direct/unsupported uses of `pc_var` when replacing the
+    // empty-root dummy or shifting a trailing `sampler_table`.
+    let mut access_chain_insts_to_rewrite: Vec<usize> = Vec::new();
+    for (pos, &(start, end)) in insts.iter().enumerate().skip(first_fn_idx) {
+        let op = words[start] & 0xFFFF;
+        let ops = &words[start + 1..end];
+        let touches_pc_var = ops.contains(&pc_var);
+        let touches_pc_ptr_ty = ops.first().is_some_and(|id| pc_ptr_type_ids.contains(id));
+        if touches_pc_ptr_ty {
+            return None;
+        }
+        if !touches_pc_var {
+            continue;
+        }
+        if is_empty_root_dummy {
+            return None;
+        }
+        if has_trailing_sampler {
+            if !matches!(op, OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN)
+                || ops.len() < 4
+                || ops[2] != pc_var
+            {
+                return None;
+            }
+            let &member_idx = const_u32_vals.get(&ops[3])?;
+            if member_idx > old_sampler_idx {
+                return None;
+            }
+            if member_idx == old_sampler_idx {
+                access_chain_insts_to_rewrite.push(pos);
+            }
+        }
+    }
+
+    // Allocate any needed fresh IDs (`u32` type, `OpConstant u32 (va_base + 8)`).
+    let mut next_id = words[3];
+    let mut alloc_id = || -> Option<u32> {
+        let id = next_id;
+        next_id = next_id.checked_add(1)?;
+        Some(id)
+    };
+    let (ty_u32, emit_ty_u32) = match existing_u32_ty {
+        Some(id) => (id, false),
+        None => (alloc_id()?, true),
+    };
+    let (new_sampler_const_id, emit_new_sampler_const) =
+        if !access_chain_insts_to_rewrite.is_empty() {
+            match const_u32_vals
+                .iter()
+                .find_map(|(&id, &val)| (val == new_sampler_idx).then_some(id))
+            {
+                Some(existing) => (Some(existing), false),
+                None => (Some(alloc_id()?), true),
+            }
+        } else {
+            (None, false)
+        };
+
+    // Build the new member list for `OpTypeStruct %push_type`:
+    // `[guest..., va_table[8], sampler_table?]`.
+    let mut new_members: Vec<u32> =
+        Vec::with_capacity(va_base + need + usize::from(has_trailing_sampler));
+    if !is_empty_root_dummy {
+        new_members.extend_from_slice(&existing_members[..va_base]);
+    }
+    for _ in 0..need {
+        new_members.push(ty_u32);
+    }
+    if has_trailing_sampler {
+        new_members.push(existing_members[va_base]);
+    }
+
+    // Rebuild the SPIR-V word stream cleanly in one pass.
+    let mut out = Vec::with_capacity(words.len() + need * 5 + 8);
+    out.extend_from_slice(&words[..SPIRV_HEADER_WORDS]);
+    out[3] = next_id;
+
+    let rewrite_set: std::collections::HashSet<usize> =
+        access_chain_insts_to_rewrite.into_iter().collect();
+
+    for (pos, &(start, end)) in insts.iter().enumerate() {
+        let op = words[start] & 0xFFFF;
+        let ops = &words[start + 1..end];
+
+        if emit_ty_u32 && pos == push_struct_inst_idx {
+            out.push((4u32 << 16) | OP_TYPE_INT);
+            out.push(ty_u32);
+            out.push(32);
+            out.push(0);
+        }
+        if emit_new_sampler_const
+            && pos == first_fn_idx
+            && let Some(const_id) = new_sampler_const_id
+        {
+            out.push((4u32 << 16) | OP_CONSTANT);
+            out.push(ty_u32);
+            out.push(const_id);
+            out.push(new_sampler_idx);
+        }
+
+        if is_empty_root_dummy
+            && ((op == OP_MEMBER_DECORATE
+                && ops.len() == 4
+                && ops[0] == push_type
+                && ops[1] == 0
+                && ops[2] == DEC_OFFSET)
+                || (op == OP_MEMBER_NAME && ops.len() >= 2 && ops[0] == push_type && ops[1] == 0))
+        {
+            // Drop stale decoration/name of replaced dummy member 0.
+        } else if pos == push_struct_inst_idx {
+            let wc = u32::try_from(2 + new_members.len()).ok()?;
+            out.push((wc << 16) | OP_TYPE_STRUCT);
+            out.push(push_type);
+            out.extend_from_slice(&new_members);
+        } else if has_trailing_sampler
+            && op == OP_MEMBER_DECORATE
+            && ops.len() >= 3
+            && ops[0] == push_type
+            && ops[1] == old_sampler_idx
+        {
+            out.push(words[start]);
+            out.push(ops[0]);
+            out.push(new_sampler_idx);
+            out.push(ops[2]);
+            if ops[2] == DEC_OFFSET {
+                out.push(new_sampler_off?);
+            } else {
+                out.extend_from_slice(&ops[3..]);
+            }
+        } else if has_trailing_sampler
+            && matches!(op, OP_MEMBER_NAME | OP_MEMBER_DECORATE_STRING)
+            && ops.len() >= 2
+            && ops[0] == push_type
+            && ops[1] == old_sampler_idx
+        {
+            out.push(words[start]);
+            out.push(ops[0]);
+            out.push(new_sampler_idx);
+            out.extend_from_slice(&ops[2..]);
+        } else if rewrite_set.contains(&pos)
+            && let Some(const_id) = new_sampler_const_id
+        {
+            out.push(words[start]);
+            out.push(ops[0]);
+            out.push(ops[1]);
+            out.push(ops[2]);
+            out.push(const_id);
+            out.extend_from_slice(&ops[4..]);
+        } else {
+            out.extend_from_slice(&words[start..end]);
+        }
+
+        if pos == last_annot_idx {
+            for i in 0..need {
+                let member = u32::try_from(va_base + i).ok()?;
+                let off = va_base_byte_offset.checked_add((i as u32) * 4)?;
+                out.push((5u32 << 16) | OP_MEMBER_DECORATE);
+                out.push(push_type);
+                out.push(member);
+                out.push(DEC_OFFSET);
+                out.push(off);
+            }
+        }
+    }
+
+    Some(out)
 }
 
 #[cfg(test)]
@@ -600,5 +1037,588 @@ mod tests {
             rewrite_fssm_mesh_va_table(&spv, &params),
             FssmVaRewriteOutcome::NoOp
         );
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ExpectedMember {
+        U32,
+        UVec2,
+        UVec4,
+    }
+
+    /// Mirror of `gantry_host::vkhost::roots::RootLayout::members()` for exact regression checks
+    /// against `MeshPipelineDesc` / `Fragment` root-field validation.
+    fn expected_root_layout_members(
+        root_params: &[RootParamMeta],
+        has_sampler_table: bool,
+    ) -> Vec<(u32, ExpectedMember)> {
+        let mut out = Vec::new();
+        let mut at = 0u32;
+        for param in root_params {
+            match param {
+                RootParamMeta::Constants { dword_count, .. } => {
+                    for d in 0..*dword_count {
+                        out.push((4 * (at + d), ExpectedMember::U32));
+                    }
+                    at += *dword_count;
+                }
+                RootParamMeta::Cbv { .. }
+                | RootParamMeta::Srv { .. }
+                | RootParamMeta::Uav { .. }
+                | RootParamMeta::ResourceHeap
+                | RootParamMeta::SamplerHeap => {
+                    at = at.next_multiple_of(4);
+                    out.push((4 * at, ExpectedMember::UVec4));
+                    at += 4;
+                }
+                RootParamMeta::Table { ranges, .. } => {
+                    let host_ranges = crate::root_sig::coalesce_host_table_ranges(ranges);
+                    at = at.next_multiple_of(2);
+                    for i in 0..host_ranges.len() as u32 {
+                        out.push((4 * (at + 2 * i), ExpectedMember::UVec2));
+                    }
+                    at += 2 * host_ranges.len() as u32;
+                }
+            }
+        }
+        if has_sampler_table {
+            at = at.next_multiple_of(2);
+            out.push((4 * at, ExpectedMember::UVec2));
+        }
+        if out.is_empty() {
+            out.push((0, ExpectedMember::U32));
+        }
+        out
+    }
+
+    /// Mirror of `gantry_host::vkhost::shaders::scan` push-block extraction.
+    fn extract_push_block_members(words: &[u32]) -> Vec<Option<Vec<(u32, ExpectedMember)>>> {
+        let mut int_types = std::collections::HashMap::new();
+        let mut vec_types = std::collections::HashMap::new();
+        let mut structs = std::collections::HashMap::new();
+        let mut ptrs = std::collections::HashMap::new();
+        let mut blocks = std::collections::HashSet::new();
+        let mut offsets = std::collections::HashMap::new();
+        let mut pc_vars = Vec::new();
+        let mut idx = SPIRV_HEADER_WORDS;
+        while idx < words.len() {
+            let wc = (words[idx] >> 16) as usize;
+            let op = words[idx] & 0xFFFF;
+            let ops = &words[idx + 1..idx + wc];
+            match op {
+                OP_FUNCTION => break,
+                OP_TYPE_INT => {
+                    int_types.insert(ops[0], (ops[1], ops[2]));
+                }
+                OP_TYPE_VECTOR => {
+                    vec_types.insert(ops[0], (ops[1], ops[2]));
+                }
+                OP_TYPE_STRUCT => {
+                    structs.insert(ops[0], ops[1..].to_vec());
+                }
+                OP_TYPE_POINTER => {
+                    ptrs.insert(ops[0], (ops[1], ops[2]));
+                }
+                OP_DECORATE if ops.len() >= 2 && ops[1] == DEC_BLOCK => {
+                    blocks.insert(ops[0]);
+                }
+                OP_MEMBER_DECORATE if ops.len() == 4 && ops[2] == DEC_OFFSET => {
+                    offsets.insert((ops[0], ops[1]), ops[3]);
+                }
+                OP_VARIABLE if ops.len() >= 3 && ops[2] == SC_PUSH_CONSTANT => {
+                    pc_vars.push(ops[0]);
+                }
+                _ => {}
+            }
+            idx += wc;
+        }
+        let classify = |ty: u32| -> Option<ExpectedMember> {
+            if int_types.get(&ty) == Some(&(32, 0)) {
+                return Some(ExpectedMember::U32);
+            }
+            let &(elem, count) = vec_types.get(&ty)?;
+            if int_types.get(&elem) != Some(&(32, 0)) {
+                return None;
+            }
+            match count {
+                2 => Some(ExpectedMember::UVec2),
+                4 => Some(ExpectedMember::UVec4),
+                _ => None,
+            }
+        };
+        pc_vars
+            .into_iter()
+            .map(|ptr_ty| {
+                let &(SC_PUSH_CONSTANT, block) = ptrs.get(&ptr_ty)? else {
+                    return None;
+                };
+                if !blocks.contains(&block) {
+                    return None;
+                }
+                let members = structs.get(&block)?;
+                members
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &ty)| Some((*offsets.get(&(block, i as u32))?, classify(ty)?)))
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Build a minimal valid `Fragment` SPIR-V 1.3 module whose `PushConstant` block matches
+    /// `root_params` (+ optional trailing `sampler_table` `uvec2`). When `has_sampler_table` is
+    /// true, emits an `OpAccessChain` loading `sampler_table` AND reuses that same `OpConstant`
+    /// in an unrelated `OpIAdd` to prove the constant value is never mutated in place.
+    fn build_fragment_with_push_block(
+        root_params: &[RootParamMeta],
+        has_sampler_table: bool,
+        with_member_name: bool,
+    ) -> Vec<u32> {
+        let members = expected_root_layout_members(root_params, has_sampler_table);
+        let guest_member_count = count_guest_root_block_members(root_params);
+        let mut w = vec![SPIRV_MAGIC, 0x0001_0300, 0, 128, 0];
+        const OP_EXECUTION_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
+        const OP_I_ADD: u32 = 128;
+        emit_inst(&mut w, OP_CAPABILITY, &[CAP_SHADER]);
+        emit_inst(
+            &mut w,
+            OP_MEMORY_MODEL,
+            &[0 /* Logical */, MEM_MODEL_GLSL450],
+        );
+        let main_fn = 1u32;
+        let mut ep = vec![EXEC_MODEL_FRAGMENT, main_fn];
+        ep.extend(emit_str_words("main"));
+        emit_inst(&mut w, OP_ENTRY_POINT, &ep);
+        emit_inst(
+            &mut w,
+            OP_EXECUTION_MODE,
+            &[main_fn, OP_EXECUTION_MODE_ORIGIN_UPPER_LEFT],
+        );
+
+        let ty_root = 6u32;
+        if with_member_name && has_sampler_table {
+            let mut mn = vec![ty_root, guest_member_count as u32];
+            mn.extend(emit_str_words("sampler_table"));
+            emit_inst(&mut w, OP_MEMBER_NAME, &mn);
+        }
+        emit_inst(&mut w, OP_DECORATE, &[ty_root, DEC_BLOCK]);
+        for (i, &(off, _)) in members.iter().enumerate() {
+            emit_inst(
+                &mut w,
+                OP_MEMBER_DECORATE,
+                &[ty_root, i as u32, DEC_OFFSET, off],
+            );
+        }
+
+        let ty_void = 10u32;
+        let ty_fn = 11u32;
+        let ty_u32 = 12u32;
+        let ty_v2 = 13u32;
+        let ty_v4 = 14u32;
+        let ty_ptr_root = 15u32;
+        let ty_ptr_v2 = 16u32;
+        emit_inst(&mut w, OP_TYPE_VOID, &[ty_void]);
+        emit_inst(&mut w, OP_TYPE_FUNCTION, &[ty_fn, ty_void]);
+        emit_inst(&mut w, OP_TYPE_INT, &[ty_u32, 32, 0]);
+        emit_inst(&mut w, OP_TYPE_VECTOR, &[ty_v2, ty_u32, 2]);
+        emit_inst(&mut w, OP_TYPE_VECTOR, &[ty_v4, ty_u32, 4]);
+        let mut st_ops = vec![ty_root];
+        for &(_, kind) in &members {
+            st_ops.push(match kind {
+                ExpectedMember::U32 => ty_u32,
+                ExpectedMember::UVec2 => ty_v2,
+                ExpectedMember::UVec4 => ty_v4,
+            });
+        }
+        emit_inst(&mut w, OP_TYPE_STRUCT, &st_ops);
+        emit_inst(
+            &mut w,
+            OP_TYPE_POINTER,
+            &[ty_ptr_root, SC_PUSH_CONSTANT, ty_root],
+        );
+        emit_inst(
+            &mut w,
+            OP_TYPE_POINTER,
+            &[ty_ptr_v2, SC_PUSH_CONSTANT, ty_v2],
+        );
+
+        let c_sampler_idx = 20u32;
+        if has_sampler_table {
+            emit_inst(
+                &mut w,
+                OP_CONSTANT,
+                &[ty_u32, c_sampler_idx, guest_member_count as u32],
+            );
+        }
+        let pc_var = 30u32;
+        emit_inst(
+            &mut w,
+            OP_VARIABLE,
+            &[ty_ptr_root, pc_var, SC_PUSH_CONSTANT],
+        );
+
+        emit_inst(&mut w, OP_FUNCTION, &[ty_void, main_fn, 0, ty_fn]);
+        emit_inst(&mut w, OP_LABEL, &[40]);
+        if has_sampler_table {
+            emit_inst(
+                &mut w,
+                OP_ACCESS_CHAIN,
+                &[ty_ptr_v2, 41, pc_var, c_sampler_idx],
+            );
+            emit_inst(&mut w, OP_LOAD, &[ty_v2, 42, 41]);
+            // Reuse `c_sampler_idx` in an unrelated instruction to verify we never mutate it.
+            emit_inst(
+                &mut w,
+                OP_I_ADD,
+                &[ty_u32, 43, c_sampler_idx, c_sampler_idx],
+            );
+        }
+        emit_inst(&mut w, OP_RETURN, &[]);
+        emit_inst(&mut w, OP_FUNCTION_END, &[]);
+        w
+    }
+
+    #[test]
+    fn mesh_and_fragment_va_rewrite_match_augmented_root_layout_members() {
+        let params = sample_root_params();
+        let rs_meta = crate::root_sig::NyrsRootSignature {
+            parameters: params.clone(),
+            static_samplers: Vec::new(),
+        };
+        let (va_rs_meta, va_param) = rs_meta.with_appended_va_table_param();
+        assert_eq!(va_param, params.len() as u32);
+        let expected = expected_root_layout_members(&va_rs_meta.parameters, false);
+
+        // Mesh stage rewritten by `rewrite_fssm_mesh_va_table`.
+        let ms_in = build_unrooted_psb_module(EXEC_MODEL_MESH_EXT, false, false);
+        let FssmVaRewriteOutcome::Rewritten { words: ms_out, .. } =
+            rewrite_fssm_mesh_va_table(&ms_in, &params)
+        else {
+            panic!("expected mesh rewrite");
+        };
+        assert_eq!(
+            extract_push_block_members(&ms_out),
+            vec![Some(expected.clone())]
+        );
+
+        // Paired fragment stage BEFORE augmentation mismatches `va_rs_meta` (reproduces Pass 8 bug).
+        let ps_in = build_fragment_with_push_block(&params, false, false);
+        assert_ne!(
+            extract_push_block_members(&ps_in),
+            vec![Some(expected.clone())]
+        );
+
+        // Paired fragment stage AFTER augmentation matches `va_rs_meta` member-for-member.
+        let ps_out = augment_fragment_va_table_push_block(&ps_in, &params)
+            .expect("fragment va-table push-block augmentation");
+        assert_eq!(
+            extract_push_block_members(&ps_out),
+            vec![Some(expected.clone())]
+        );
+        validate_spirv_if_available("augmented_fragment_no_sampler", &ps_out);
+
+        // Synthesized empty fragment shader (depth-only mesh PSO) matches `va_rs_meta` too.
+        let empty_ps_in = crate::device::synthesize_empty_fragment_spirv(&rs_meta, false);
+        let empty_ps_out = augment_fragment_va_table_push_block(&empty_ps_in, &params)
+            .expect("empty fragment va-table push-block augmentation");
+        assert_eq!(
+            extract_push_block_members(&empty_ps_out),
+            vec![Some(expected)]
+        );
+        validate_spirv_if_available("augmented_empty_fragment", &empty_ps_out);
+    }
+
+    #[test]
+    fn fragment_va_push_block_shifts_trailing_sampler_table_and_preserves_const() {
+        // Odd dword count (`Constants(1)`) exercises alignment padding before `sampler_table`:
+        // guest `[0]`, va_table `[4..32]`, sampler_table aligned from `8` -> `40`.
+        let params = vec![RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 1,
+        }];
+        let rs_meta = crate::root_sig::NyrsRootSignature {
+            parameters: params.clone(),
+            static_samplers: Vec::new(),
+        };
+        let (va_rs_meta, _) = rs_meta.with_appended_va_table_param();
+        let expected = expected_root_layout_members(&va_rs_meta.parameters, true);
+
+        let ps_in = build_fragment_with_push_block(&params, true, true);
+        let ps_out = augment_fragment_va_table_push_block(&ps_in, &params)
+            .expect("fragment augmentation with odd-aligned sampler_table");
+        assert_eq!(
+            extract_push_block_members(&ps_out),
+            vec![Some(expected.clone())]
+        );
+        validate_spirv_if_available("augmented_fragment_odd_sampler", &ps_out);
+
+        // Verify the original `OpConstant` (ID 20) still holds `1`, the `OpAccessChain` uses a
+        // fresh constant holding `9` (`1 + 8`), and `OpMemberName` shifted to member `9`.
+        const OP_I_ADD: u32 = 128;
+        let mut idx = SPIRV_HEADER_WORDS;
+        let mut consts = std::collections::HashMap::new();
+        let mut ac_idx_id = None;
+        let mut add_uses_20 = false;
+        let mut member_name_idx = None;
+        while idx < ps_out.len() {
+            let wc = (ps_out[idx] >> 16) as usize;
+            let op = ps_out[idx] & 0xFFFF;
+            let ops = &ps_out[idx + 1..idx + wc];
+            match op {
+                OP_CONSTANT if ops.len() == 3 => {
+                    consts.insert(ops[1], ops[2]);
+                }
+                OP_ACCESS_CHAIN if ops.len() >= 4 => {
+                    ac_idx_id = Some(ops[3]);
+                }
+                OP_I_ADD if ops.len() == 4 => {
+                    add_uses_20 = ops[2] == 20 && ops[3] == 20;
+                }
+                OP_MEMBER_NAME if ops.len() >= 2 && ops[0] == 6 => {
+                    member_name_idx = Some(ops[1]);
+                }
+                _ => {}
+            }
+            idx += wc;
+        }
+        assert_eq!(consts.get(&20), Some(&1));
+        let new_ac_id = ac_idx_id.expect("access chain");
+        assert_ne!(new_ac_id, 20);
+        assert_eq!(consts.get(&new_ac_id), Some(&9));
+        assert!(add_uses_20);
+        assert_eq!(member_name_idx, Some(9));
+
+        // Synthesized empty fragment with trailing sampler table also matches.
+        let empty_ps_in = crate::device::synthesize_empty_fragment_spirv(&rs_meta, true);
+        let empty_ps_out = augment_fragment_va_table_push_block(&empty_ps_in, &params)
+            .expect("empty fragment with sampler table");
+        assert_eq!(
+            extract_push_block_members(&empty_ps_out),
+            vec![Some(expected)]
+        );
+        validate_spirv_if_available("augmented_empty_fragment_sampler", &empty_ps_out);
+    }
+
+    #[test]
+    fn fragment_va_push_block_handles_empty_root_sig_with_and_without_sampler_table() {
+        let rs_meta = crate::root_sig::NyrsRootSignature {
+            parameters: Vec::new(),
+            static_samplers: Vec::new(),
+        };
+        let (va_rs_meta, _) = rs_meta.with_appended_va_table_param();
+
+        for has_sampler in [false, true] {
+            let expected = expected_root_layout_members(&va_rs_meta.parameters, has_sampler);
+            let ps_in = build_fragment_with_push_block(&[], has_sampler, has_sampler);
+            let ps_out = augment_fragment_va_table_push_block(&ps_in, &[])
+                .expect("empty root sig fragment augmentation");
+            assert_eq!(extract_push_block_members(&ps_out), vec![Some(expected)]);
+            validate_spirv_if_available(
+                if has_sampler {
+                    "augmented_empty_rs_sampler"
+                } else {
+                    "augmented_empty_rs_no_sampler"
+                },
+                &ps_out,
+            );
+        }
+    }
+
+    #[test]
+    fn fragment_va_push_block_fails_closed_on_invalid_shapes() {
+        let params = sample_root_params();
+        assert!(augment_fragment_va_table_push_block(&[0u32; 3], &params).is_none());
+
+        // Mismatched root params length (struct has 2 guest members, root_params has 1).
+        let ps = build_fragment_with_push_block(&params, false, false);
+        assert!(augment_fragment_va_table_push_block(&ps, &params[..1]).is_none());
+
+        // Wrong existing `sampler_table` offset decoration.
+        let one_const = vec![RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 1,
+        }];
+        let mut bad_off = build_fragment_with_push_block(&one_const, true, false);
+        let mut idx = SPIRV_HEADER_WORDS;
+        while idx < bad_off.len() {
+            let wc = (bad_off[idx] >> 16) as usize;
+            if (bad_off[idx] & 0xFFFF) == OP_MEMBER_DECORATE
+                && wc == 5
+                && bad_off[idx + 1] == 6
+                && bad_off[idx + 2] == 1
+                && bad_off[idx + 3] == DEC_OFFSET
+            {
+                bad_off[idx + 4] = 4; // should be 8
+            }
+            idx += wc;
+        }
+        assert!(augment_fragment_va_table_push_block(&bad_off, &one_const).is_none());
+
+        // Non-PushConstant `OpTypePointer` aliasing `push_type`.
+        let mut shared_ptr = build_fragment_with_push_block(&params, false, false);
+        let mut idx = SPIRV_HEADER_WORDS;
+        while idx < shared_ptr.len() {
+            let wc = (shared_ptr[idx] >> 16) as usize;
+            if (shared_ptr[idx] & 0xFFFF) == OP_TYPE_POINTER
+                && shared_ptr[idx + 2] == SC_PUSH_CONSTANT
+                && shared_ptr[idx + 3] == 6
+            {
+                let mut extra = Vec::new();
+                emit_inst(&mut extra, OP_TYPE_POINTER, &[99, 2 /* Uniform */, 6]);
+                shared_ptr.splice(idx..idx, extra);
+                break;
+            }
+            idx += wc;
+        }
+        assert!(augment_fragment_va_table_push_block(&shared_ptr, &params).is_none());
+
+        // Whole-struct `OpLoad` on `pc_var` when shifting `sampler_table`.
+        let mut whole_load = build_fragment_with_push_block(&one_const, true, false);
+        let mut idx = SPIRV_HEADER_WORDS;
+        while idx < whole_load.len() {
+            let wc = (whole_load[idx] >> 16) as usize;
+            if (whole_load[idx] & 0xFFFF) == OP_RETURN {
+                let mut extra = Vec::new();
+                emit_inst(&mut extra, OP_LOAD, &[6, 98, 30]);
+                whole_load.splice(idx..idx, extra);
+                break;
+            }
+            idx += wc;
+        }
+        assert!(augment_fragment_va_table_push_block(&whole_load, &one_const).is_none());
+    }
+
+    fn spirv_words_to_bytes(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn translate_mesh_rewrites_both_mesh_and_fragment_to_match_augmented_root_sig() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        use gantry_host_api::HostGpu;
+        use gantry_host_api::mock::MockHost;
+        use gantry_host_api::pipeline::RenderTargetState;
+        use gantry_host_api::resource::Format;
+
+        use crate::host_handle::DeferredHostHandleReaper;
+        use crate::mesh_translation::{
+            MeshMaterializerContext, PendingMeshTranslation, translate_mesh,
+        };
+        use crate::root_sig::NyrsRootSignature;
+        use crate::shader::ShaderCache;
+
+        let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+        let reaper = Arc::new(DeferredHostHandleReaper::new_detached());
+        let cache = Arc::new(ShaderCache::new());
+        let inline_rs_cache = Arc::new(Mutex::new(HashMap::new()));
+
+        let params = sample_root_params();
+        let rs_meta = NyrsRootSignature {
+            parameters: params.clone(),
+            static_samplers: Vec::new(),
+        };
+        let (va_rs_meta, va_param_idx) = rs_meta.with_appended_va_table_param();
+        let expected_va_members = expected_root_layout_members(&va_rs_meta.parameters, false);
+        let base_rs = rs_meta.create_on_host(&*host).expect("base root sig");
+
+        let ms_in = build_unrooted_psb_module(EXEC_MODEL_MESH_EXT, false, false);
+        let ps_in = build_fragment_with_push_block(&params, false, false);
+        let ms_bytes: Arc<[u8]> = Arc::from(spirv_words_to_bytes(&ms_in));
+        let ps_bytes: Arc<[u8]> = Arc::from(spirv_words_to_bytes(&ps_in));
+
+        let ctx = MeshMaterializerContext {
+            shader_cache: Arc::clone(&cache),
+            host: Arc::clone(&host),
+            reaper: Arc::clone(&reaper),
+            inline_sampler_root_sigs: Arc::clone(&inline_rs_cache),
+        };
+        let rts = vec![RenderTargetState::new(Format::R8G8B8A8Unorm)];
+
+        // Case 1: paired unrooted MeshEXT + Fragment.
+        let paired = translate_mesh(
+            &PendingMeshTranslation {
+                ms_bytes: Arc::clone(&ms_bytes),
+                ps_bytes: Some(Arc::clone(&ps_bytes)),
+                rs_meta: rs_meta.clone(),
+                render_targets: rts.clone(),
+                ctx: ctx.clone(),
+            },
+            base_rs,
+            None,
+            0,
+            None,
+        )
+        .expect("translate paired mesh PSO");
+        assert_ne!(paired.root_signature, base_rs);
+        assert!(paired.owned_root_signature.is_some());
+        let paired_va = paired.va_table_meta.expect("va_table_meta");
+        assert!(paired_va.uses_va_translated_bda);
+        assert_eq!(paired_va.va_table_root_param, Some(va_param_idx));
+        assert_eq!(
+            extract_push_block_members(&paired.ms_words),
+            vec![Some(expected_va_members.clone())]
+        );
+        assert_eq!(
+            extract_push_block_members(&paired.ps_words),
+            vec![Some(expected_va_members.clone())]
+        );
+        validate_spirv_if_available("translate_mesh_paired_ms", &paired.ms_words);
+        validate_spirv_if_available("translate_mesh_paired_ps", &paired.ps_words);
+
+        // Case 2: depth-only unrooted MeshEXT (synthesized empty Fragment stage).
+        let depth_only = translate_mesh(
+            &PendingMeshTranslation {
+                ms_bytes: Arc::clone(&ms_bytes),
+                ps_bytes: None,
+                rs_meta: rs_meta.clone(),
+                render_targets: Vec::new(),
+                ctx: ctx.clone(),
+            },
+            base_rs,
+            None,
+            0,
+            None,
+        )
+        .expect("translate depth-only mesh PSO");
+        assert_ne!(depth_only.root_signature, base_rs);
+        let depth_va = depth_only.va_table_meta.expect("va_table_meta");
+        assert!(depth_va.uses_va_translated_bda);
+        assert_eq!(depth_va.va_table_root_param, Some(va_param_idx));
+        assert_eq!(
+            extract_push_block_members(&depth_only.ms_words),
+            vec![Some(expected_va_members.clone())]
+        );
+        assert_eq!(
+            extract_push_block_members(&depth_only.ps_words),
+            vec![Some(expected_va_members)]
+        );
+        validate_spirv_if_available("translate_mesh_depth_only_ps", &depth_only.ps_words);
+
+        // Case 3: fail-closed when the paired fragment push block cannot be augmented.
+        let bad_ps = build_fragment_with_push_block(&params[..1], false, false);
+        let failed_closed = translate_mesh(
+            &PendingMeshTranslation {
+                ms_bytes,
+                ps_bytes: Some(Arc::from(spirv_words_to_bytes(&bad_ps))),
+                rs_meta,
+                render_targets: rts,
+                ctx,
+            },
+            base_rs,
+            None,
+            0,
+            None,
+        )
+        .expect("translate_mesh should fail closed without error");
+        assert_eq!(failed_closed.root_signature, base_rs);
+        let failed_va = failed_closed.va_table_meta.expect("va_table_meta");
+        assert!(!failed_va.uses_va_translated_bda);
+        assert_eq!(failed_va.va_table_root_param, None);
+        assert_eq!(*failed_closed.ms_words, ms_in);
+        assert_eq!(*failed_closed.ps_words, bad_ps);
     }
 }

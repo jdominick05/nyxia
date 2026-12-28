@@ -22,7 +22,10 @@ pub use fssm_va_rewrite::{
     FssmVaRewriteOutcome, FssmVaRewriteStats, MAX_FSSM_VA_HELPER_WORDS,
     rewrite_fssm_compute_va_table, rewrite_fssm_compute_va_table_with_telemetry,
 };
-pub use mesh_va_rewrite::{MeshVaTableMeta, parse_mesh_spirv_va_meta, rewrite_fssm_mesh_va_table};
+pub use mesh_va_rewrite::{
+    MeshVaTableMeta, augment_fragment_va_table_push_block, parse_mesh_spirv_va_meta,
+    rewrite_fssm_mesh_va_table,
+};
 #[allow(unused_imports)]
 pub(super) use provenance::{AddrOrigin, ClauseSet, ParamClause};
 #[allow(unused_imports)]

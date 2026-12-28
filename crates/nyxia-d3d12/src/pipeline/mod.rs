@@ -14,8 +14,8 @@ pub(crate) use rc_va_scan::{IndirectVaRootDesc, RootConstVaPair, scan_mutating_v
 use spirv_meta::{AddrOrigin, ClauseSet, ParamClause, SpirvPsbFlags};
 pub use spirv_meta::{
     ComputeSpirvMeta, FssmVaRewriteOutcome, FssmVaRewriteStats, GraphicsSpirvMeta,
-    MAX_FSSM_VA_HELPER_WORDS, MeshVaTableMeta, parse_compute_spirv_meta,
-    parse_compute_spirv_meta_with_roots, parse_mesh_spirv_va_meta,
+    MAX_FSSM_VA_HELPER_WORDS, MeshVaTableMeta, augment_fragment_va_table_push_block,
+    parse_compute_spirv_meta, parse_compute_spirv_meta_with_roots, parse_mesh_spirv_va_meta,
     parse_spirv_unbounded_psb_bitcast, parse_spirv_unrooted_bda, rewrite_fssm_compute_va_table,
     rewrite_fssm_compute_va_table_with_telemetry, rewrite_fssm_mesh_va_table,
 };
