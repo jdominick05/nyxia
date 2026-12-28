@@ -13,6 +13,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # Nothing in CI reads debug info. Without it, builds link faster and caches stay small.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
 jobs:
   linux-check:
     name: linux-check
@@ -26,6 +30,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: false
+          # Only main writes caches, so PR runs do not evict them from the 10 GB quota.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check workspace formatting
         run: cargo fmt --all -- --check
       - name: Check rustdoc links and warnings
@@ -37,27 +43,57 @@ jobs:
       - name: Run regression infrastructure self-test
         run: python3 -I tools/regression.py --self-test
 
-  windows-check:
-    name: windows-check
+  windows-tests:
+    name: windows-tests
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: false
-      - name: Check all workspace targets
-        run: cargo check --workspace --all-targets
+          # Only main writes caches, so PR runs do not evict them from the 10 GB quota.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Also compiles every target that `cargo check --all-targets` would (no benches exist).
       - name: Run workspace tests (Windows MSVC)
         run: cargo test --workspace
-      - name: Run regression infrastructure self-test
-        run: python -I tools/regression.py --self-test
+
+  windows-visual:
+    name: windows-visual
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: false
+          # Only main writes caches, so PR runs do not evict them from the 10 GB quota.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run headless UI visual PNG regression gate (Windows)
         run: |
           cargo run --release -p nyxia-app -- --dump-ui-png target/visual-actual
           python -I tools/visual_check.py --self-test
           python -I tools/visual_check.py --golden-dir tests/golden --actual-dir target/visual-actual --diff-dir target/visual-diffs --max-delta 2 --max-mean-delta 0.25
+      - name: Run regression infrastructure self-test
+        run: python -I tools/regression.py --self-test
+
+  # Required status check: passes only when both parallel Windows jobs succeed.
+  windows-check:
+    name: windows-check
+    if: always()
+    needs: [windows-tests, windows-visual]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require both Windows jobs
+        env:
+          TESTS: ${{ needs.windows-tests.result }}
+          VISUAL: ${{ needs.windows-visual.result }}
+        run: |
+          echo "windows-tests=$TESTS windows-visual=$VISUAL"
+          test "$TESTS" = success && test "$VISUAL" = success
 
   linux-lavapipe:
     name: linux-lavapipe
@@ -69,6 +105,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: false
+          # Only main writes caches, so PR runs do not evict them from the 10 GB quota.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install Mesa lavapipe and Vulkan validation layers
         run: |
           sudo apt-get update
