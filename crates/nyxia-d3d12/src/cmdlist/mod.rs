@@ -2431,6 +2431,7 @@ fn new_command_list_with_vtbl_and_allocator(
         shadow_chunks_in_indirect_state: Vec::new(),
         unavailable_compute_pso: None,
         unavailable_graphics_pso: None,
+        skips: Default::default(),
         bound_graphics_variant: None,
         topology: None,
         raw_topology: 0,
@@ -2789,6 +2790,7 @@ unsafe fn cmd_reset_inner(
             rec.ext_slot_131_accepted = 0;
             rec.ext_slot_132_accepted = 0;
             rec.local_skip_events.clear();
+            rec.skips = Default::default();
             rec.local_indirect_captures.clear();
             obj.state.zero_inline_header_scratch();
         }

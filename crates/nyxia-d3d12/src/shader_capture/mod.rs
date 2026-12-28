@@ -21,8 +21,8 @@ mod writer;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-pub(crate) use record::CapturePipelineKind;
 pub use record::SHADER_CAPTURE_FORMAT_VERSION;
+pub(crate) use record::{CapturePipelineKind, pipeline_record_id};
 pub(crate) use writer::Refusal;
 pub use writer::{
     SHADER_CAPTURE_MAX_DISK_BYTES, ShaderCapture, ShaderCaptureError, ShaderCaptureLimits,

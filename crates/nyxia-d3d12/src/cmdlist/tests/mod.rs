@@ -895,6 +895,7 @@ fn recording_draw_diag_info_snapshots_bound_state() {
         retained_cbv_srv_uav_heaps: Vec::new(),
         unavailable_compute_pso: None,
         unavailable_graphics_pso: None,
+        skips: Default::default(),
         bound_graphics_variant: None,
         topology: None,
         raw_topology: 0,

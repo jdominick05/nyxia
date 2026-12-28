@@ -49,3 +49,15 @@ also hashes each of its stages once. Refused inputs (no usable translation) take
 queue or the disk limit.
 
 What the queue still holds when the process is killed is lost without being counted.
+
+## Skipped-work attribution
+
+Draws and dispatches under an unavailable pipeline are skipped and were only counted. `skip_ledger`
+now says which: pipeline (the identity of its capture pipeline record), stage, shader digests with
+the translator's full refusal reason, skip reason, recorded and submitted counts, first and last
+`frame / ExecuteCommandLists number / pass / replay-op position`, and for dispatches the UAVs bound
+through the compute root signature (opaque resource numbers and sizes; resources reached through
+descriptor heaps indexed by the shader are not known on the CPU).
+
+It is always on and prints `[nyxia-skip]` lines: one block when a pipeline is first skipped, the
+table each time the submitted total doubles, and the table again on a clean exit.

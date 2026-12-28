@@ -40,21 +40,23 @@ use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, Sw
 use nyxia_d3d12::cmdlist::ID3D12XboxGraphicsCommandListVtbl;
 use nyxia_d3d12::com::{
     E_FAIL, E_INVALIDARG, E_NOTIMPL, E_POINTER, GUID, HRESULT, IID_ID3D12COMMAND_ALLOCATOR,
-    IID_ID3D12COMMAND_SIGNATURE, IID_ID3D12DESCRIPTOR_HEAP, IID_ID3D12DEVICE11,
-    IID_ID3D12GRAPHICS_COMMAND_LIST, IID_ID3D12PIPELINE_STATE, IID_ID3D12RESOURCE,
-    IID_ID3D12ROOT_SIGNATURE, IUnknownVtbl, S_OK,
+    IID_ID3D12COMMAND_QUEUE, IID_ID3D12COMMAND_SIGNATURE, IID_ID3D12DESCRIPTOR_HEAP,
+    IID_ID3D12DEVICE11, IID_ID3D12GRAPHICS_COMMAND_LIST, IID_ID3D12PIPELINE_STATE,
+    IID_ID3D12RESOURCE, IID_ID3D12ROOT_SIGNATURE, IUnknownVtbl, S_OK,
 };
 use nyxia_d3d12::device::{ID3D12Device, ID3D12DeviceVtbl};
 use nyxia_d3d12::heap::ID3D12DescriptorHeap;
 use nyxia_d3d12::pipeline::{
     ID3D12PipelineState, PipelineKind, PipelineState, UnavailablePsoInfo, new_unavailable_pipeline,
 };
+use nyxia_d3d12::queue::ID3D12CommandQueue;
+use nyxia_d3d12::resource::ID3D12Resource;
 use nyxia_d3d12::root_sig::{NyrsRootSignature, RootParamMeta};
 use nyxia_d3d12::trace::{PsoTraceStage, guid_to_bytes, snapshot_gpu_execution_milestones};
 use nyxia_d3d12::types::{
-    D3D12_BLEND_DESC, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_SIGNATURE_DESC,
-    D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_DEPTH_STENCIL_DESC, D3D12_DESCRIPTOR_HEAP_DESC,
-    D3D12_DESCRIPTOR_HEAP_FLAG_NONE, D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+    D3D12_BLEND_DESC, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC,
+    D3D12_COMMAND_SIGNATURE_DESC, D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_DEPTH_STENCIL_DESC,
+    D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
     D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_UPLOAD, D3D12_INDIRECT_ARGUMENT_CONSTANT,
     D3D12_INDIRECT_ARGUMENT_DESC, D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
@@ -1186,6 +1188,116 @@ fn pipeline_state_layout_invariants_and_strict_windows_vs_xbox_origin_fallback()
         let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
         assert_eq!(delta.unavailable_psos_created, 7);
         assert_eq!(delta.total_successful_psos(), 0);
+    });
+}
+
+#[test]
+fn skipped_work_is_attributed_to_its_pipeline_shader_and_submission() {
+    let _lock = TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    with_device(true, |_host, dev_ptr, cs_rs, _gfx_rs| {
+        // The default path: the shader is translated, and refused, at first bind.
+        unsafe { &*(dev_ptr as *const ID3D12Device) }
+            .state
+            .set_eager_pipelines(false);
+        let dvt = unsafe { &*(*(dev_ptr as *const ID3D12Device)).vtbl };
+        let junk = *b"skip attribution: not a shader";
+        let mut pso: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (dvt.create_compute_pipeline_state)(
+                    dev_ptr,
+                    &make_cs_desc(cs_rs, &junk),
+                    &IID_ID3D12PIPELINE_STATE,
+                    &mut pso,
+                )
+            },
+            S_OK
+        );
+        let mut alloc: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (dvt.create_command_allocator)(
+                    dev_ptr,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    &IID_ID3D12COMMAND_ALLOCATOR,
+                    &mut alloc,
+                )
+            },
+            S_OK
+        );
+        let mut cl: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (dvt.create_command_list)(
+                    dev_ptr,
+                    0,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    alloc,
+                    std::ptr::null_mut(),
+                    &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                    &mut cl,
+                )
+            },
+            S_OK
+        );
+        let buffer = create_upload_buffer(dev_ptr, dvt, &[0u8; 256]);
+        let rvt = unsafe { &*(*(buffer as *const ID3D12Resource)).vtbl };
+        let va = unsafe { (rvt.get_gpu_virtual_address)(buffer) };
+        let queue_desc = D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        };
+        let mut queue: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (dvt.create_command_queue)(
+                    dev_ptr,
+                    &queue_desc,
+                    &IID_ID3D12COMMAND_QUEUE,
+                    &mut queue,
+                )
+            },
+            S_OK
+        );
+
+        let cl_vt = unsafe { &**(cl as *const *const ID3D12XboxGraphicsCommandListVtbl) };
+        unsafe {
+            (cl_vt.set_compute_root_signature)(cl, cs_rs);
+            (cl_vt.set_compute_root_unordered_access_view)(cl, 1, va);
+            (cl_vt.set_pipeline_state)(cl, pso);
+            (cl_vt.dispatch)(cl, 1, 1, 1);
+            (cl_vt.dispatch)(cl, 1, 1, 1);
+            assert_eq!((cl_vt.close)(cl), S_OK);
+            let qvt = &*(*(queue as *const ID3D12CommandQueue)).vtbl;
+            (qvt.execute_command_lists)(queue, 1, [cl].as_ptr());
+        }
+
+        let table = nyxia_d3d12::skip_ledger::skipped_work_table().expect("table");
+        let digest: String = blake3::hash(&junk).to_hex().to_string();
+        let row = table
+            .split("[nyxia-skip] row ")
+            .find(|row| row.contains(&digest))
+            .expect("row of the refused shader");
+        assert!(row.contains("stage=compute"), "{row}");
+        assert!(
+            row.contains(&format!("shader compute={digest} refusal=\"")),
+            "{row}"
+        );
+        assert!(
+            row.contains("recorded=2 submitted=2 first=[frame:0 submission:"),
+            "{row}"
+        );
+        assert!(row.contains(" pass:- op:"), "{row}");
+        assert!(row.contains("writes: root u0,space0: buffer#"), "{row}");
+
+        unsafe {
+            com_release(queue);
+            com_release(cl);
+            com_release(alloc);
+            com_release(buffer);
+            com_release(pso);
+        }
     });
 }
 

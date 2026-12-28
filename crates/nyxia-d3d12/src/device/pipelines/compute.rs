@@ -13,6 +13,7 @@ use crate::pipeline::{
 };
 use crate::root_sig::{ID3D12RootSignature, NyrsRootSignature};
 use crate::shader_capture::CapturePipelineKind;
+use crate::skip_ledger::PipelineIdentity;
 use crate::trace::{
     GuestPsoCreateTimer, PsoDiagEvent, PsoFailureCategory, PsoStageKind, PsoTraceStage,
     classify_host_pipeline_error, d3d12_trace_enabled, next_pso_ordinal, record_pso_created,
@@ -98,6 +99,11 @@ pub(in crate::device) unsafe fn create_compute_pipeline_state_object_with_budget
     // Windows-origin devices and the eager override, otherwise at first bind or in a prewarm job.
     let cs_raw_digest = raw_bytecode_digest(cs_bytes);
     let key = ComputePsoCanonicalKey::new(root_signature, cs_raw_digest, max_spirv_words);
+    let identity = PipelineIdentity::new(
+        CapturePipelineKind::Compute,
+        rs_meta,
+        &[(ShaderStage::Compute, cs_raw_digest)],
+    );
     // Canonical dedup: identical raw compute PSOs over the same base root signature share one
     // template (and its host pipeline). The registry lock covers only the map operation, never
     // a translation or a host pipeline create.
@@ -178,7 +184,8 @@ pub(in crate::device) unsafe fn create_compute_pipeline_state_object_with_budget
                     ok_count,
                 });
             }
-            return xbox_unavailable_or_fail(dev, PsoTraceStage::Compute, ordinal, err_name);
+            return xbox_unavailable_or_fail(dev, PsoTraceStage::Compute, ordinal, err_name)
+                .inspect(|pso| pso.state.set_identity(identity));
         }
     }
 
@@ -240,12 +247,14 @@ pub(in crate::device) unsafe fn create_compute_pipeline_state_object_with_budget
     // resolves it inside its single-flight leader and `PipelineState::compute_meta` reads it back
     // from the template at bind, never from these placeholder defaults.
     let compute_meta = template.resolved_meta().unwrap_or_default();
-    Ok(new_compute_pipeline_with_shared_template(
+    let pso = new_compute_pipeline_with_shared_template(
         Arc::clone(&dev.state.host),
         template,
         rs_meta.parameters.clone(),
         compute_meta,
-    ))
+    );
+    pso.state.set_identity(identity);
+    Ok(pso)
 }
 
 nyxia_guest_fn! {

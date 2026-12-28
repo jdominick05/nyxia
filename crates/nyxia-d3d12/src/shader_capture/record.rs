@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use gantry_host_api::pipeline::ShaderStage;
 use gfx10_spv::spirv::{BvhFloatMode, F32DenormMode};
 
+use crate::root_sig::NyrsRootSignature;
 use crate::shader::{ParamWidthsSpec, ShaderCompileOptions, stage_key};
 
 /// Version of the capture segment format.
@@ -266,6 +267,20 @@ pub(super) struct PipelineRecord {
     pub(super) root_sig: Vec<u8>,
     /// `(stage, blob digest)` in translation order.
     pub(super) stages: Vec<(ShaderStage, [u8; 32])>,
+}
+
+/// The identity a pipeline record has in the capture.
+pub(crate) fn pipeline_record_id(
+    kind: CapturePipelineKind,
+    root_sig: &NyrsRootSignature,
+    stages: &[(ShaderStage, [u8; 32])],
+) -> [u8; 32] {
+    PipelineRecord {
+        kind,
+        root_sig: root_sig.encode(),
+        stages: stages.to_vec(),
+    }
+    .id()
 }
 
 impl PipelineRecord {

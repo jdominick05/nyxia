@@ -427,6 +427,7 @@ fn execute_single_arg_graphics(
             crate::trace::record_mesh_draw_skipped();
         }
         trace_unavailable_pso_skipped("indirect_draw", info.ordinal, info.stage, info.reason);
+        rec.note_skip(false, info);
         if crate::frame_inspect::is_capturing() {
             rec.record_frame_inspect_skip("unavailable_pso_draws", info.ordinal, info.reason);
         }
@@ -896,6 +897,7 @@ fn execute_single_arg_dispatch(
     if let Some(info) = rec.unavailable_compute_pso {
         record_unavailable_pso_dispatch_skipped();
         trace_unavailable_pso_skipped("indirect_dispatch", info.ordinal, info.stage, info.reason);
+        rec.note_skip(true, info);
         if crate::frame_inspect::is_capturing() {
             rec.record_frame_inspect_skip("unavailable_pso_dispatches", info.ordinal, info.reason);
         }
@@ -1573,6 +1575,7 @@ fn execute_multi_arg_cpu_expanded(
                     info.stage,
                     info.reason,
                 );
+                rec.note_skip(true, info);
                 if crate::frame_inspect::is_capturing() {
                     rec.record_frame_inspect_skip(
                         "unavailable_pso_dispatches",
@@ -1683,6 +1686,7 @@ fn execute_multi_arg_cpu_expanded(
                     info.stage,
                     info.reason,
                 );
+                rec.note_skip(false, info);
                 if crate::frame_inspect::is_capturing() {
                     rec.record_frame_inspect_skip(
                         "unavailable_pso_draws",

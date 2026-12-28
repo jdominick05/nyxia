@@ -1,7 +1,9 @@
 //! `ID3D12PipelineState` COM object state, vtable wiring, and constructors.
 
+use crate::skip_ledger::PipelineIdentity;
 use std::ffi::c_void;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
 
 use gantry_host_api::{ComputePipelineId, HostGpu};
@@ -31,6 +33,8 @@ pub struct PipelineState {
     /// (`vmovaps xmm0, [rdx + 0x10]` / `[rdx + 0x20]`) always read valid, aligned
     /// zeroed memory.
     pub(super) inline_header_pad: [AtomicU64; 4],
+    /// Which guest pipeline this is, for skipped-work attribution.
+    pub(super) identity: OnceLock<Arc<PipelineIdentity>>,
     /// Host GPU handle.
     pub host: Arc<dyn HostGpu>,
     /// Pipeline handle/template.
@@ -123,6 +127,15 @@ const fn normalize_mutating_root_provenance(
 }
 
 impl PipelineState {
+    /// Set once, by the create call that made this object.
+    pub(crate) fn set_identity(&self, identity: Arc<PipelineIdentity>) {
+        let _ = self.identity.set(identity);
+    }
+
+    pub(crate) fn identity(&self) -> Option<&Arc<PipelineIdentity>> {
+        self.identity.get()
+    }
+
     /// SPIR-V-derived compute metadata (workgroup size and BDA/PSB guard flags) to apply when
     /// this PSO is bound.
     ///
@@ -331,6 +344,7 @@ pub fn new_compute_pipeline_with_meta(
         &PSO_VTBL,
         PipelineState {
             inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
+            identity: OnceLock::new(),
             host,
             kind: PipelineKind::Compute(Arc::new(ComputePipelineTemplate::from_materialized(
                 owned_compute,
@@ -469,6 +483,7 @@ pub(crate) fn new_compute_pipeline_with_shared_template(
         &PSO_VTBL,
         PipelineState {
             inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
+            identity: OnceLock::new(),
             host,
             kind: PipelineKind::Compute(template),
             owned_root_signature,
@@ -522,6 +537,7 @@ pub fn new_graphics_pipeline(
         &PSO_VTBL,
         PipelineState {
             inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
+            identity: OnceLock::new(),
             host,
             kind: PipelineKind::Graphics(Arc::new(template)),
             owned_root_signature,
@@ -594,6 +610,7 @@ pub(crate) fn new_graphics_pipeline_with_shared_template(
         &PSO_VTBL,
         PipelineState {
             inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
+            identity: OnceLock::new(),
             host,
             kind: PipelineKind::Graphics(template),
             owned_root_signature,
@@ -709,6 +726,7 @@ fn new_mesh_pipeline_with_flags(
         &PSO_VTBL,
         PipelineState {
             inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
+            identity: OnceLock::new(),
             host,
             kind: PipelineKind::Mesh(mesh),
             owned_root_signature,
@@ -742,6 +760,7 @@ pub fn new_unavailable_pipeline(
         &PSO_VTBL,
         PipelineState {
             inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
+            identity: OnceLock::new(),
             host,
             kind: PipelineKind::Unavailable(info),
             owned_root_signature: None,

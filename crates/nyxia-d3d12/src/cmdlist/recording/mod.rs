@@ -1,6 +1,7 @@
 //! Command-list recording state, segments, replay log, and lazy root flushing.
 
 mod draw_dispatch;
+mod skips;
 mod state;
 
 pub(crate) use state::recheck_loop3_late_writes;
@@ -1422,6 +1423,8 @@ pub(super) struct Recording {
     pub(super) retained_cbv_srv_uav_heaps: Vec<Arc<HeapEntry>>,
     pub(super) unavailable_compute_pso: Option<UnavailablePsoInfo>,
     pub(super) unavailable_graphics_pso: Option<UnavailablePsoInfo>,
+    /// Bound pipeline identities and the skips waiting for submission.
+    pub(super) skips: crate::skip_ledger::ListSkips,
     pub(super) bound_graphics_variant: Option<GraphicsPipelineId>,
     pub(super) topology: Option<PrimitiveTopology>,
     pub(super) raw_topology: D3D_PRIMITIVE_TOPOLOGY,

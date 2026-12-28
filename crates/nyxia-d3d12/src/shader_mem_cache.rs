@@ -1349,6 +1349,7 @@ impl ShaderCache {
     {
         if bytes.len() < 4 {
             let err = ShaderBridgeError::Malformed("shader blob shorter than 4 bytes");
+            crate::skip_ledger::note_refusal(bytes, || err.to_string());
             if let Some(capture) = &self.capture {
                 // Too short to have a cache key; its digest stands in.
                 CapturedRequest {
@@ -1366,7 +1367,9 @@ impl ShaderCache {
         let (key, norm_options, is_bvh) =
             Self::make_cache_key_with_bvh(bytes, expected_stage, root_sig, options);
         let Some(capture) = &self.capture else {
-            return self.resolve_keyed(key, norm_options, is_bvh, bytes, max_words, translate);
+            let result = self.resolve_keyed(key, norm_options, is_bvh, bytes, max_words, translate);
+            self.note_skip_reason(&key, bytes, max_words, &result);
+            return result;
         };
         let request = CapturedRequest {
             key,
@@ -1381,6 +1384,7 @@ impl ShaderCache {
         let panic_refusal = PanicRefusal(capture, request);
         let result = self.resolve_keyed(key, norm_options, is_bvh, bytes, max_words, translate);
         drop(panic_refusal);
+        self.note_skip_reason(&key, bytes, max_words, &result);
         match &result {
             Err(err) if !capture.knows_refusal(&key, &options, max_words) => {
                 let reason = self
@@ -1398,6 +1402,28 @@ impl ShaderCache {
             }
         }
         result
+    }
+
+    /// Tell the skipped-work table why this shader has no usable translation.
+    fn note_skip_reason(
+        &self,
+        key: &ShaderCacheKey,
+        bytes: &[u8],
+        max_words: usize,
+        result: &Result<ShaderCompileResult, ShaderBridgeError>,
+    ) {
+        match result {
+            Err(err) => crate::skip_ledger::note_refusal(bytes, || {
+                self.failure_message(key).unwrap_or_else(|| err.to_string())
+            }),
+            Ok(res) => {
+                if let Some(words) = res.exceeded_budget_words {
+                    crate::skip_ledger::note_refusal(bytes, || {
+                        format!("{words} SPIR-V words exceed the budget of {max_words} words")
+                    });
+                }
+            }
+        }
     }
 
     /// The stored failure message of `key`, which keeps the code offset that an entry reloaded

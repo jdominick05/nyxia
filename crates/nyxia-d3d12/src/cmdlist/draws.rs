@@ -448,6 +448,7 @@ pub(super) unsafe extern "win64" fn cmd_draw_instanced(
     if let Some(info) = rec.unavailable_graphics_pso {
         crate::trace::record_unavailable_pso_draw_skipped();
         crate::trace::trace_unavailable_pso_skipped("draw", info.ordinal, info.stage, info.reason);
+        rec.note_skip(false, info);
         if crate::frame_inspect::is_capturing() {
             rec.record_frame_inspect_skip("unavailable_pso_draws", info.ordinal, info.reason);
         }
@@ -645,6 +646,7 @@ pub(super) unsafe extern "win64" fn cmd_draw_indexed_instanced(
             info.stage,
             info.reason,
         );
+        rec.note_skip(false, info);
         if crate::frame_inspect::is_capturing() {
             rec.record_frame_inspect_skip("unavailable_pso_draws", info.ordinal, info.reason);
         }
@@ -884,6 +886,7 @@ pub(super) unsafe fn cmd_dispatch_inner(
             info.stage,
             info.reason,
         );
+        rec.note_skip(true, info);
         if crate::frame_inspect::is_capturing() {
             rec.record_frame_inspect_skip("unavailable_pso_dispatches", info.ordinal, info.reason);
         }
@@ -1372,6 +1375,9 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
+    if !rec.closed {
+        rec.note_bound_identity(&pso.state);
+    }
     match &pso.state.kind {
         PipelineKind::Compute(tmpl) => {
             if rec.closed {
