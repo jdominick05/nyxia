@@ -1003,6 +1003,101 @@ class TestCorrectnessChecks(unittest.TestCase):
             checks_true = _by_id(evaluate(base, baseline=base, config={"require_rt": "true"}))
             self.assertEqual(checks_true["correctness.rt.bvh.tlas_roots"].verdict, Verdict.FAIL.value)
 
+    def test_27_post_done_direct_queue_teardown_warns_and_preserves_guards(self) -> None:
+        pd_flush_and_signal = (
+            "[nyxia-d3d12] frame_inspect action=init trigger_frame=Some(100) exit_after_capture=true\n"
+            "[nyxia-d3d12] frame_inspect action=done start_frame=100 end_frame=100\n"
+            "[nyxia-d3d12] ID3D12CommandQueue::ExecuteCommandLists flush_uploads failed: "
+            "queue={type=0, priority=0, flags=0x0, node_mask=0x1}, command_lists=1, "
+            "segments=0, error=DeviceLost (device lost)\n"
+            "[nyxia-d3d12] ID3D12CommandQueue::Signal signal failed: "
+            "queue={type=0, priority=0, flags=0x0, node_mask=0x1}, fence_value=201, "
+            "command_lists=0, segments=0, error=DeviceLost (device lost)\n"
+        )
+        pd_flush_only = (
+            "[nyxia-d3d12] frame_inspect action=init trigger_frame=Some(100) exit_after_capture=true\n"
+            "[nyxia-d3d12] frame_inspect action=done start_frame=100 end_frame=100\n"
+            "[nyxia-d3d12] ID3D12CommandQueue::ExecuteCommandLists flush_uploads failed: "
+            "queue={type=0, priority=0, flags=0x0, node_mask=0x1}, command_lists=1, "
+            "segments=0, error=DeviceLost (device lost)\n"
+        )
+        pd_signal_only = (
+            "[nyxia-d3d12] frame_inspect action=init trigger_frame=Some(100) exit_after_capture=true\n"
+            "[nyxia-d3d12] frame_inspect action=done start_frame=100 end_frame=100\n"
+            "[nyxia-d3d12] ID3D12CommandQueue::Signal signal failed: "
+            "queue={type=0, priority=0, flags=0x0, node_mask=0x1}, fence_value=201, "
+            "command_lists=0, segments=0, error=DeviceLost (device lost)\n"
+        )
+        pre_done_flush = (
+            "[nyxia-d3d12] frame_inspect action=init trigger_frame=Some(100) exit_after_capture=true\n"
+            "[nyxia-d3d12] ID3D12CommandQueue::ExecuteCommandLists flush_uploads failed: "
+            "queue={type=0, priority=0, flags=0x0, node_mask=0x1}, command_lists=1, "
+            "segments=0, error=DeviceLost (device lost)\n"
+            "[nyxia-d3d12] frame_inspect action=done start_frame=100 end_frame=100\n"
+        )
+        pd_replay = (
+            "[nyxia-d3d12] frame_inspect action=init trigger_frame=Some(100) exit_after_capture=true\n"
+            "[nyxia-d3d12] frame_inspect action=done start_frame=100 end_frame=100\n"
+            "[nyxia-d3d12] ID3D12CommandQueue::ExecuteCommandLists replay failed: "
+            "queue={type=0, priority=0, flags=0x0, node_mask=0x1}, command_lists=1, "
+            "segments=1, error=DeviceLost (device lost)\n"
+        )
+        pd_reaper = (
+            "[nyxia-d3d12] frame_inspect action=init trigger_frame=Some(100) exit_after_capture=true\n"
+            "[nyxia-d3d12] frame_inspect action=done start_frame=100 end_frame=100\n"
+            "[nyxia-d3d12] ID3D12CommandQueue::ExecuteCommandLists reaper_failed failed: "
+            "queue={type=0, priority=0, flags=0x0, node_mask=0x1}, command_lists=1, "
+            "segments=1, error=DeviceLost (device lost)\n"
+        )
+        pd_resubmitted = (
+            "[nyxia-d3d12] frame_inspect action=init trigger_frame=Some(100) exit_after_capture=true\n"
+            "[nyxia-d3d12] frame_inspect action=done start_frame=100 end_frame=100\n"
+            "[nyxia-d3d12] ID3D12CommandQueue::ExecuteCommandLists flush_uploads failed: "
+            "queue={type=0, priority=0, flags=0x0, node_mask=0x1}, command_lists=1, "
+            "segments=0, resubmitted=true, error=DeviceLost (device lost)\n"
+        )
+        pd_no_exit = (
+            "[nyxia-d3d12] frame_inspect action=init trigger_frame=Some(100) exit_after_capture=false\n"
+            "[nyxia-d3d12] frame_inspect action=done start_frame=100 end_frame=100\n"
+            "[nyxia-d3d12] ID3D12CommandQueue::ExecuteCommandLists flush_uploads failed: "
+            "queue={type=0, priority=0, flags=0x0, node_mask=0x1}, command_lists=1, "
+            "segments=0, error=DeviceLost (device lost)\n"
+        )
+        tail_direct_flush = (
+            "[nyxia-kernel] worker_fault_recovery t_ms=98500 tid=42 code=0x80000003 rva=unknown\n"
+            "[nyxia-d3d12] ID3D12CommandQueue::ExecuteCommandLists flush_uploads failed: "
+            "queue={type=0, priority=0, flags=0x0, node_mask=0x1}, command_lists=1, "
+            "segments=0, error=DeviceLost (device lost)\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="nyxia-corr-pdq0-") as tmp:
+            for name, stderr in (
+                ("pd_q0_both", pd_flush_and_signal),
+                ("pd_q0_flush", pd_flush_only),
+                ("pd_q0_signal", pd_signal_only),
+            ):
+                b = _make_loaded_bundle(tmp, name, summary=_full_healthy_summary(), stderr_text=stderr)
+                fc = _by_id(evaluate(b))["correctness.gpu.fault_classification"]
+                self.assertEqual(fc.verdict, Verdict.WARN.value, f"{name}: {fc.message}")
+                self.assertEqual(fc.details["classification"], "teardown_device_lost", name)
+
+            for name, status, elapsed_ms, stderr, expected_sub in (
+                ("pre_q0_flush", "EXITED", 10000, pre_done_flush, "runtime_device_lost_pre_done"),
+                ("pd_q0_replay", "EXITED", 10000, pd_replay, "runtime_device_lost_post_done_unverified"),
+                ("pd_q0_reaper", "EXITED", 10000, pd_reaper, "reaper_or_resubmit_failed"),
+                ("pd_q0_resubmit", "EXITED", 10000, pd_resubmitted, "reaper_or_resubmit_failed"),
+                ("pd_q0_no_exit", "EXITED", 10000, pd_no_exit, "runtime_device_lost_post_done_unverified"),
+                ("tail_q0_flush", "EXITED", 100000, tail_direct_flush, "runtime_device_lost_active"),
+            ):
+                b = _make_loaded_bundle(
+                    tmp,
+                    name,
+                    summary=_full_healthy_summary(status=status, elapsed_ms=elapsed_ms),
+                    stderr_text=stderr,
+                )
+                fc = _by_id(evaluate(b))["correctness.gpu.fault_classification"]
+                self.assertEqual(fc.verdict, Verdict.FAIL.value, f"{name}: {fc.message}")
+                self.assertEqual(fc.details["sub_class"], expected_sub, name)
+
 
 if __name__ == "__main__":
     unittest.main()

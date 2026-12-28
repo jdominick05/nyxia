@@ -89,6 +89,8 @@ _TEARDOWN_SAFE_STAGES = frozenset(
 )
 
 _RUNTIME_ONLY_STAGES = frozenset({"reaper_failed", "flush_uploads", "replay"})
+_POST_DONE_TEARDOWN_STAGES = _TEARDOWN_SAFE_STAGES | frozenset({"flush_uploads", "signal"})
+_POST_DONE_TEARDOWN_QUEUE_TYPES = frozenset({0, 2})
 
 _TRUNCATION_MARKER = "...[truncated by regression bundle loader]..."
 
@@ -874,10 +876,10 @@ def classify_gpu_faults(
                     f"DeviceLost occurred before frame_inspect action=done (line {fi_done_line_idx})",
                 )
             has_non_teardown_dl = any(
-                ev.get("stage") in _RUNTIME_ONLY_STAGES
+                ev.get("stage") in ("reaper_failed", "replay")
                 or ev.get("resubmitted") is True
-                or ev.get("queue_type") != 2
-                or ev.get("stage") not in _TEARDOWN_SAFE_STAGES
+                or ev.get("queue_type") not in _POST_DONE_TEARDOWN_QUEUE_TYPES
+                or ev.get("stage") not in _POST_DONE_TEARDOWN_STAGES
                 for ev in dl_events
             )
             if (
