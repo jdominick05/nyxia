@@ -5,7 +5,20 @@ use nyxia_d3d12::nyxia_guest_fn_ptr;
 use std::ffi::c_void;
 use std::mem::{align_of, offset_of, size_of};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// Serializes all tests in this binary that create `ID3D12CommandQueue` instances.
+///
+/// Live queues are tracked in a process-wide address-keyed registry (`ACTIVE_QUEUES`). Several
+/// tests drop a queue and immediately assert that the stale raw pointer is refused; if a sibling
+/// parallel test allocates a new queue at the freed heap address in between, the stale-pointer
+/// assertion flakes. Every queue-creating test in this file must hold this lock for its full
+/// duration.
+static QUEUE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_queue_test() -> MutexGuard<'static, ()> {
+    QUEUE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 use gantry_host_api::HostGpu;
 use gantry_host_api::mock::MockHost;
@@ -125,6 +138,7 @@ unsafe fn com_release(ptr: *mut c_void) -> u32 {
 
 #[test]
 fn queue_vtable_layout_offsets_and_non_null_handlers() {
+    let _queue_lock = lock_queue_test();
     assert_eq!(PUBLIC_QUEUE_SLOT_COUNT, 19);
     assert_eq!(XBOX_QUEUE_EXT_BASE_SLOT, 19);
     assert_eq!(XBOX_QUEUE_EXT_SLOT_COUNT, 32);
@@ -206,6 +220,7 @@ fn queue_vtable_layout_offsets_and_non_null_handlers() {
 
 #[test]
 fn queue_query_interface_refcount_and_lifecycle() {
+    let _queue_lock = lock_queue_test();
     let queue = create_test_queue();
     let qp = queue.as_void_ptr();
     let raw = unsafe { *(qp as *const *const usize) };
@@ -278,6 +293,7 @@ fn queue_query_interface_refcount_and_lifecycle() {
 
 #[test]
 fn queue_get_desc_round_trip() {
+    let _queue_lock = lock_queue_test();
     let desc = non_default_desc();
     let desc2 = D3D12_COMMAND_QUEUE_DESC {
         ty: 2,
@@ -384,6 +400,7 @@ fn queue_get_desc_round_trip() {
 
 #[test]
 fn queue_existing_handlers_preserve_mock_behavior() {
+    let _queue_lock = lock_queue_test();
     let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
     let dev = create_device(Arc::clone(&host));
     let dp = dev.as_void_ptr();
@@ -506,6 +523,7 @@ fn queue_existing_handlers_preserve_mock_behavior() {
 
 #[test]
 fn queue_object_stubs_do_not_dereference_or_write() {
+    let _queue_lock = lock_queue_test();
     let queue = create_test_queue();
     let qp = queue.as_void_ptr();
     let raw = unsafe { *(qp as *const *const usize) };
@@ -603,6 +621,7 @@ fn queue_object_stubs_do_not_dereference_or_write() {
 
 #[test]
 fn queue_get_device_stub_validates_out_pointer() {
+    let _queue_lock = lock_queue_test();
     let queue = create_test_queue();
     let qp = queue.as_void_ptr();
     let raw = unsafe { *(qp as *const *const usize) };
@@ -655,6 +674,7 @@ fn queue_get_device_stub_validates_out_pointer() {
 
 #[test]
 fn queue_void_noops_ignore_arguments() {
+    let _queue_lock = lock_queue_test();
     let queue = create_test_queue();
     let qp = queue.as_void_ptr();
     let raw = unsafe { *(qp as *const *const usize) };
@@ -785,6 +805,7 @@ fn queue_void_noops_ignore_arguments() {
 
 #[test]
 fn queue_timestamp_frequency_and_clock_calibration() {
+    let _queue_lock = lock_queue_test();
     let queue = create_test_queue();
     let qp = queue.as_void_ptr();
     let raw = unsafe { *(qp as *const *const usize) };
@@ -947,6 +968,7 @@ fn queue_timestamp_frequency_and_clock_calibration() {
 
 #[test]
 fn queue_discovery_tail_is_safe_e_notimpl() {
+    let _queue_lock = lock_queue_test();
     let queue = create_test_queue();
     let qp = queue.as_void_ptr();
     let raw = unsafe { *(qp as *const *const usize) };
@@ -1018,6 +1040,7 @@ fn queue_trace_child_mode() {
     if std::env::var_os("NYXIA_QUEUE_TRACE_CHILD_MODE").is_none() {
         return;
     }
+    let _queue_lock = lock_queue_test();
 
     let queue = create_test_queue();
     let qp = queue.as_void_ptr();
@@ -1164,6 +1187,7 @@ fn create_xbox_test_queue(desc: D3D12_COMMAND_QUEUE_DESC) -> ComPtr<ID3D12Comman
 
 #[test]
 fn xbox_queue_vtable_layout_and_discovery_bindings() {
+    let _queue_lock = lock_queue_test();
     assert_eq!(XBOX_QUEUE_SIGNAL_SLOT, 16);
     assert_eq!(XBOX_QUEUE_WAIT_SLOT, 17);
     assert_eq!(XBOX_QUEUE_GET_TIMESTAMP_FREQUENCY_SLOT, 18);
@@ -1228,6 +1252,7 @@ fn xbox_queue_vtable_layout_and_discovery_bindings() {
 
 #[test]
 fn xbox_queue_slot18_writes_only_eight_bytes_preserving_adjacent_sentinel() {
+    let _queue_lock = lock_queue_test();
     let queue = create_xbox_test_queue(non_default_desc());
     let qp = queue.as_void_ptr();
     let raw = unsafe { *(qp as *const *const usize) };
@@ -1258,6 +1283,7 @@ fn xbox_queue_slot18_writes_only_eight_bytes_preserving_adjacent_sentinel() {
 
 #[test]
 fn xbox_queue_slot19_clock_calibration_writes_both_timestamps() {
+    let _queue_lock = lock_queue_test();
     let queue = create_xbox_test_queue(non_default_desc());
     let qp = queue.as_void_ptr();
     let raw = unsafe { *(qp as *const *const usize) };
@@ -1290,6 +1316,7 @@ fn xbox_queue_slot19_clock_calibration_writes_both_timestamps() {
 
 #[test]
 fn xbox_queue_slot20_get_desc_dual_convention_sret_and_refusals() {
+    let _queue_lock = lock_queue_test();
     let desc = non_default_desc();
     let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
     let tracker = Arc::new(UploadTracker::default());
@@ -1372,6 +1399,7 @@ fn xbox_queue_slot20_get_desc_dual_convention_sret_and_refusals() {
 
 #[test]
 fn xbox_queue_unbound_tail_returns_notimpl_safely() {
+    let _queue_lock = lock_queue_test();
     let queue = create_xbox_test_queue(non_default_desc());
     let qp = queue.as_void_ptr();
     let raw = unsafe { *(qp as *const *const usize) };
@@ -1409,6 +1437,7 @@ fn xbox_queue_unbound_tail_returns_notimpl_safely() {
 
 #[test]
 fn xbox_queue_suspend_x_and_resume_x_validate_active_queue() {
+    let _queue_lock = lock_queue_test();
     let queue = create_xbox_test_queue(non_default_desc());
     let qp = queue.as_void_ptr();
     let raw = unsafe { *(qp as *const *const usize) };
@@ -1443,6 +1472,7 @@ fn xbox_queue_suspend_x_and_resume_x_validate_active_queue() {
 
 #[test]
 fn xbox_queue_signal_and_wait_slots_16_17() {
+    let _queue_lock = lock_queue_test();
     let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
     let dev = create_device(Arc::clone(&host));
     let dp = dev.as_void_ptr();
@@ -1512,6 +1542,7 @@ fn xbox_queue_signal_and_wait_slots_16_17() {
 
 #[test]
 fn xbox_queue_execute_command_lists_x_slot_35() {
+    let _queue_lock = lock_queue_test();
     let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
     let dev = create_device(Arc::clone(&host));
     let dp = dev.as_void_ptr();
@@ -1643,6 +1674,7 @@ fn xbox_queue_execute_command_lists_x_trace_child_mode() {
     if std::env::var_os("NYXIA_XBOX_EXEC_X_TRACE_CHILD_MODE").is_none() {
         return;
     }
+    let _queue_lock = lock_queue_test();
 
     let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
     let dev = create_device(Arc::clone(&host));
@@ -1804,6 +1836,7 @@ fn xbox_queue_execute_command_lists_x_trace_child_process() {
 
 #[test]
 fn windows_queue_slots_16_17_35_remain_unchanged() {
+    let _queue_lock = lock_queue_test();
     let queue = create_test_queue();
     assert_eq!(queue.state.device_origin, DeviceOrigin::Windows);
     let qp = queue.as_void_ptr();
@@ -1840,6 +1873,7 @@ fn windows_queue_slots_16_17_35_remain_unchanged() {
 
 #[test]
 fn device_create_command_queue_selects_vtable_by_origin() {
+    let _queue_lock = lock_queue_test();
     let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
     let ctx = D3D12RuntimeContext::new(host, Arc::new(FrameSink::new()), None);
     let _guard = ctx.enter();
