@@ -987,6 +987,12 @@ pub(super) unsafe fn cmd_dispatch_inner(
     let active_sa = shadow_mode
         .then(|| obj.state.shadow_arena().map(Arc::as_ref))
         .flatten();
+    // Reconcile any pending coherent CPU writes (e.g. from Unmap/submit) before promoting this
+    // dispatch's destination ranges so the post-promotion VA-table sync does not re-hash and
+    // immediately revert a just-promoted page (#1139).
+    if let Some(sa) = active_sa {
+        let _ = sa.reconcile_coherent_cpu_writes();
+    }
     if let Err(e) =
         pending_written.promote_in_band(&*obj.state.host, cmd, CommandListKind::Compute, active_sa)
     {
