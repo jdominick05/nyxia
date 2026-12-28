@@ -605,10 +605,20 @@ impl NativeSwapchainPresenter {
             self.host.destroy_buffer(buf);
         }
         for (_, staged) in p.staged_atlases.drain() {
-            self.host.destroy_texture_view(staged.view);
-            self.host.destroy_texture(staged.texture);
             if let Some(ref mut mesh) = inner.mesh_overlay {
-                mesh.free_slots.push(staged.heap_slot);
+                mesh.retire_resource(
+                    &self.host,
+                    RetiredMeshResource {
+                        texture: Some(staged.texture),
+                        view: Some(staged.view),
+                        heap_slot: Some(staged.heap_slot),
+                        buffer: None,
+                        wait_fences: p.atlas_retire_fences.clone(),
+                    },
+                );
+            } else {
+                self.host.destroy_texture_view(staged.view);
+                self.host.destroy_texture(staged.texture);
             }
         }
         if let Some(geom) = p.staged_geom.take() {
@@ -743,7 +753,7 @@ impl NativeSwapchainPresenter {
                         view: Some(old.view),
                         heap_slot: Some(old.heap_slot),
                         buffer: None,
-                        wait_fences: in_flight_fences.clone(),
+                        wait_fences: in_flight_fences.to_vec(),
                     },
                 );
             }
@@ -856,9 +866,16 @@ impl NativeSwapchainPresenter {
                 host.destroy_buffer(buf);
             }
             for (_, tex) in staged.drain() {
-                host.destroy_texture_view(tex.view);
-                host.destroy_texture(tex.texture);
-                mesh.free_slots.push(tex.heap_slot);
+                mesh.retire_resource(
+                    host,
+                    RetiredMeshResource {
+                        texture: Some(tex.texture),
+                        view: Some(tex.view),
+                        heap_slot: Some(tex.heap_slot),
+                        buffer: None,
+                        wait_fences: in_flight_fences.to_vec(),
+                    },
+                );
             }
         };
 
@@ -953,12 +970,20 @@ impl NativeSwapchainPresenter {
                             state: ResourceState::Undefined,
                         },
                     ) {
-                        // Previous staged texture in the same batch was never submitted to GPU.
+                        // Previous staged texture in the same batch was never submitted to GPU;
+                        // retire behind in-flight fences because its SRV descriptor was published.
                         pending_copies.retain(|c| c.texture != prev_staged.texture);
                         touched_textures.retain(|t| t.texture != prev_staged.texture);
-                        self.host.destroy_texture_view(prev_staged.view);
-                        self.host.destroy_texture(prev_staged.texture);
-                        mesh.free_slots.push(prev_staged.heap_slot);
+                        mesh.retire_resource(
+                            &self.host,
+                            RetiredMeshResource {
+                                texture: Some(prev_staged.texture),
+                                view: Some(prev_staged.view),
+                                heap_slot: Some(prev_staged.heap_slot),
+                                buffer: None,
+                                wait_fences: in_flight_fences.to_vec(),
+                            },
+                        );
                     } else if let Some(prev_live) = mesh.atlases.get(id) {
                         pending_copies.retain(|c| c.texture != prev_live.texture);
                         touched_textures.retain(|t| t.texture != prev_live.texture);

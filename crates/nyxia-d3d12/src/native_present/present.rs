@@ -100,8 +100,36 @@ impl PreparedOverlayWork {
                 Ok(())
             }
             Self::Mesh(ov) => {
+                let whole = SubresourceRange::whole(TextureAspect::Color, 1, 1);
+                let mut written: Vec<TextureId> = Vec::new();
                 for copy in &ov.atlas_copies {
+                    let tex = copy.texture.texture;
+                    if written.contains(&tex) {
+                        if host.features().global_barriers {
+                            host.global_barriers(
+                                cmd,
+                                &[GlobalBarrier::new(
+                                    SyncStages::COPY,
+                                    MemoryAccess::COPY_WRITE,
+                                    SyncStages::COPY,
+                                    MemoryAccess::COPY_WRITE,
+                                )],
+                            )?;
+                        } else {
+                            host.barriers(
+                                cmd,
+                                &[Barrier::texture(
+                                    tex,
+                                    whole,
+                                    ResourceState::CopyDest,
+                                    ResourceState::CopyDest,
+                                )],
+                            )?;
+                        }
+                        written.clear();
+                    }
                     host.copy_buffer_to_texture(cmd, copy)?;
+                    written.push(tex);
                 }
                 Ok(())
             }

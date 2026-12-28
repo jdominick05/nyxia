@@ -1212,6 +1212,30 @@ fn vk_mesh_overlay_compositor_blends_premultiplied_alpha_with_zero_validation_er
         },
     )
     .expect("upload full atlas");
+    if host.features().global_barriers {
+        use gantry_host_api::execution::{GlobalBarrier, MemoryAccess, SyncStages};
+        host.global_barriers(
+            cmd,
+            &[GlobalBarrier::new(
+                SyncStages::COPY,
+                MemoryAccess::COPY_WRITE,
+                SyncStages::COPY,
+                MemoryAccess::COPY_WRITE,
+            )],
+        )
+        .expect("copy waw barrier");
+    } else {
+        host.barriers(
+            cmd,
+            &[Barrier::texture(
+                atlas_tex,
+                whole,
+                ResourceState::CopyDest,
+                ResourceState::CopyDest,
+            )],
+        )
+        .expect("copy waw texture barrier");
+    }
     host.copy_buffer_to_texture(
         cmd,
         &BufferTextureCopy {
