@@ -89,7 +89,8 @@ _TEARDOWN_SAFE_STAGES = frozenset(
 )
 
 _RUNTIME_ONLY_STAGES = frozenset({"reaper_failed", "flush_uploads", "replay"})
-_POST_DONE_TEARDOWN_STAGES = _TEARDOWN_SAFE_STAGES | frozenset({"flush_uploads", "signal"})
+_POST_DONE_TEARDOWN_STAGES = _TEARDOWN_SAFE_STAGES | frozenset({"flush_uploads"})
+_POST_DONE_SIGNAL_STAGES = _TEARDOWN_SAFE_STAGES | frozenset({"end_command_list", "submit"})
 _POST_DONE_TEARDOWN_QUEUE_TYPES = frozenset({0, 2})
 
 _TRUNCATION_MARKER = "...[truncated by regression bundle loader]..."
@@ -879,7 +880,10 @@ def classify_gpu_faults(
                 ev.get("stage") in ("reaper_failed", "replay")
                 or ev.get("resubmitted") is True
                 or ev.get("queue_type") not in _POST_DONE_TEARDOWN_QUEUE_TYPES
-                or ev.get("stage") not in _POST_DONE_TEARDOWN_STAGES
+                or not (
+                    ev.get("stage") in _POST_DONE_TEARDOWN_STAGES
+                    or (ev.get("op") == "Signal" and ev.get("stage") in _POST_DONE_SIGNAL_STAGES)
+                )
                 for ev in dl_events
             )
             if (
