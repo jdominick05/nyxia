@@ -958,6 +958,13 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
                 rec.diag_psb_uma_admitted_in_list = true;
                 crate::trace::record_diag_psb_uma_admitted();
             }
+            if obj.state.rt_control.diag_validate_enabled()
+                && rec.compute_pso_uses_va_translated_bda
+                && !rec.compute_pso_uses_bvh_software_traversal
+                && let Some(sa) = sa
+            {
+                record_rt_builder_ranges_on_arena(sa, &[], &pending_written);
+            }
             Some(AdmittedComputePsb {
                 rec,
                 zero_unbound_params,
@@ -977,6 +984,11 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
             crate::trace::record_diag_shadow_admitted();
             if let Some(sa) = sa {
                 let record_per_list = obj.state.rt_control.diag_validate_enabled();
+                let is_rt_va_builder = rec.compute_pso_uses_va_translated_bda
+                    && !rec.compute_pso_uses_bvh_software_traversal;
+                if record_per_list && is_rt_va_builder {
+                    record_rt_builder_ranges_on_arena(sa, &mutating_refs, &pending_written);
+                }
                 for (slab_id, orig_addr, bound_size, _is_bounded) in mutating_refs {
                     pending_written
                         .bounded_host_ranges
@@ -1098,6 +1110,12 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
                         rec.diag_psb_uma_admitted_in_list = true;
                         crate::trace::record_diag_psb_uma_admitted();
                     }
+                    if obj.state.rt_control.diag_validate_enabled()
+                        && rec.compute_pso_uses_va_translated_bda
+                        && !rec.compute_pso_uses_bvh_software_traversal
+                    {
+                        record_rt_builder_ranges_on_arena(&sa, &[], &pending_written);
+                    }
                     Some(AdmittedComputePsb {
                         rec,
                         zero_unbound_params,
@@ -1116,6 +1134,11 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
                     crate::trace::record_diag_psb_uma_admitted();
                     crate::trace::record_diag_shadow_admitted();
                     let record_per_list = obj.state.rt_control.diag_validate_enabled();
+                    let is_rt_va_builder = rec.compute_pso_uses_va_translated_bda
+                        && !rec.compute_pso_uses_bvh_software_traversal;
+                    if record_per_list && is_rt_va_builder {
+                        record_rt_builder_ranges_on_arena(&sa, &mutating_refs, &pending_written);
+                    }
                     for (slab_id, orig_addr, bound_size, _is_bounded) in mutating_refs {
                         pending_written
                             .bounded_host_ranges
@@ -1159,6 +1182,22 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
                 }
             }
         }
+    }
+}
+
+fn record_rt_builder_ranges_on_arena(
+    sa: &super::super::shadow_arena::ShadowArenaOwner,
+    mutating_refs: &[(gantry_host_api::BufferId, u64, u64, bool)],
+    pending_written: &PendingShadowWrittenIntervals,
+) {
+    for &(slab_id, orig_addr, bound_size, _is_bounded) in mutating_refs {
+        sa.record_rt_builder_host_range(slab_id, orig_addr, bound_size);
+    }
+    for &(slab_id, orig_addr, bound_size) in &pending_written.bounded_host_ranges {
+        sa.record_rt_builder_host_range(slab_id, orig_addr, bound_size);
+    }
+    for &(slab_id, slab_off, len) in &pending_written.slab_ranges {
+        sa.record_rt_builder_slab_range(slab_id, slab_off, len);
     }
 }
 
@@ -2441,7 +2480,11 @@ impl Recording {
         {
             return;
         }
-        fn push_unique(roots: &mut Vec<u64>, va: u64) {
+        fn push_unique(
+            roots: &mut Vec<u64>,
+            va: u64,
+            origin: crate::rt_control::TraversalRootOrigin,
+        ) {
             const MAX_CANONICAL_VA: u64 = 0x0001_0000_0000_0000;
             if va != 0
                 && va < MAX_CANONICAL_VA
@@ -2449,6 +2492,7 @@ impl Recording {
                 && !roots.contains(&va)
             {
                 roots.push(va);
+                crate::rt_control::record_traversal_root_origin(va, origin);
             }
         }
 
@@ -2463,7 +2507,11 @@ impl Recording {
                 params.get(param as usize),
                 Some(crate::root_sig::RootParamMeta::Srv { .. })
             ) {
-                push_unique(&mut self.recorded_traversal_roots, guest_va);
+                push_unique(
+                    &mut self.recorded_traversal_roots,
+                    guest_va,
+                    crate::rt_control::TraversalRootOrigin::RootSrv,
+                );
             }
         }
 
@@ -2505,7 +2553,11 @@ impl Recording {
                             && bv.address != 0
                             && bv.size == 0
                         {
-                            push_unique(&mut self.recorded_traversal_roots, bv.address);
+                            push_unique(
+                                &mut self.recorded_traversal_roots,
+                                bv.address,
+                                crate::rt_control::TraversalRootOrigin::TableRtas,
+                            );
                         }
                     }
                 }
@@ -2533,7 +2585,11 @@ impl Recording {
                     }
                     rtas_slots.sort_unstable_by_key(|&(slot_idx, _)| slot_idx);
                     for (_, va) in rtas_slots {
-                        push_unique(&mut self.recorded_traversal_roots, va);
+                        push_unique(
+                            &mut self.recorded_traversal_roots,
+                            va,
+                            crate::rt_control::TraversalRootOrigin::TableRtas,
+                        );
                     }
                 }
             }
@@ -2558,7 +2614,11 @@ impl Recording {
                     .collect();
                 rtas_slots.sort_unstable_by_key(|&(slot_idx, _)| slot_idx);
                 for (_, va) in rtas_slots {
-                    push_unique(&mut self.recorded_traversal_roots, va);
+                    push_unique(
+                        &mut self.recorded_traversal_roots,
+                        va,
+                        crate::rt_control::TraversalRootOrigin::BindlessRtas,
+                    );
                 }
             }
         }

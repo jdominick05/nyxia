@@ -22,7 +22,7 @@ use super::ownership::{
 };
 use super::{
     DEFAULT_SHADOW_INITIAL_FILL_TIMEOUT, MAX_RECORDED_MUTATING_SHADOW_SUBRANGE_BYTES,
-    MAX_RECORDED_MUTATING_SHADOW_SUBRANGES, PAGE_HASH_UNTRACKED,
+    MAX_RECORDED_MUTATING_SHADOW_SUBRANGES, MAX_RECORDED_RT_BUILDER_SUBRANGES, PAGE_HASH_UNTRACKED,
 };
 use crate::cmdlist::uma::{BufferAddressRegistry, ShadowEvictTarget};
 use crate::exports::{
@@ -335,6 +335,78 @@ pub(crate) fn push_or_merge_mutating_subrange(
     }
 }
 
+/// Lightweight coalesced `(slab_id, entry_id, slab_offset, len)` span recorded for
+/// `rt_va_builder` dispatches when `NYXIA_RT_DIAG_VALIDATE=1` so `tlas_builder_overlap` never
+/// silently truncates at [`MAX_RECORDED_MUTATING_SHADOW_SUBRANGES`] (`#1118`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RtBuilderSubrange {
+    pub(crate) slab_id: BufferId,
+    pub(crate) entry_id: u64,
+    pub(crate) slab_offset: u64,
+    pub(crate) len: u64,
+}
+
+/// Insert `sub` into a coalesced [`RtBuilderSubrange`] list capped at
+/// [`MAX_RECORDED_RT_BUILDER_SUBRANGES`].
+///
+/// Overlapping or directly adjacent spans sharing `(slab_id, entry_id)` are merged transitively.
+/// When a new disjoint span would exceed the cap, `*dropped` is incremented so truncation is never
+/// silent (`#1118`).
+pub(crate) fn push_or_merge_rt_builder_subrange(
+    list: &mut Vec<RtBuilderSubrange>,
+    dropped: &mut u64,
+    sub: RtBuilderSubrange,
+) {
+    if sub.len == 0 {
+        return;
+    }
+    let mut new_start = sub.slab_offset;
+    let mut new_end = sub.slab_offset.saturating_add(sub.len);
+    if new_end <= new_start {
+        return;
+    }
+    let mut merged_idx: Option<usize> = None;
+    let mut i = 0;
+    while i < list.len() {
+        let ex = list[i];
+        if ex.slab_id == sub.slab_id && ex.entry_id == sub.entry_id {
+            let ex_start = ex.slab_offset;
+            let ex_end = ex.slab_offset.saturating_add(ex.len);
+            if ex_end >= new_start && new_end >= ex_start {
+                new_start = new_start.min(ex_start);
+                new_end = new_end.max(ex_end);
+                if merged_idx.is_none() {
+                    merged_idx = Some(i);
+                    i += 1;
+                } else {
+                    list.swap_remove(i);
+                }
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if let Some(idx) = merged_idx {
+        list[idx] = RtBuilderSubrange {
+            slab_id: sub.slab_id,
+            entry_id: sub.entry_id,
+            slab_offset: new_start,
+            len: new_end - new_start,
+        };
+        return;
+    }
+    if list.len() < MAX_RECORDED_RT_BUILDER_SUBRANGES {
+        list.push(RtBuilderSubrange {
+            slab_id: sub.slab_id,
+            entry_id: sub.entry_id,
+            slab_offset: new_start,
+            len: new_end - new_start,
+        });
+    } else {
+        *dropped = dropped.saturating_add(1);
+    }
+}
+
 /// Outcome returned by [`ShadowArenaOwner::ensure_shadow`].
 #[derive(Clone, Debug)]
 pub struct ShadowArenaEnsureOutcome {
@@ -403,6 +475,8 @@ pub fn verify_synthetic_canary_span(
 pub(super) struct ShadowArenaState {
     pub(super) entries: HashMap<BufferId, Arc<ShadowArenaEntry>>,
     mutating_subranges: Vec<MutatingShadowSubrange>,
+    rt_builder_subranges: Vec<RtBuilderSubrange>,
+    rt_builder_subranges_dropped: u64,
     retired_for_drop: bool,
 }
 
@@ -699,6 +773,7 @@ impl ShadowArenaCore {
             let mut state = self.query.state.lock().unwrap_or_else(|p| p.into_inner());
             let old = state.entries.remove(&slab_id);
             if old.is_some() {
+                state.rt_builder_subranges.retain(|r| r.slab_id != slab_id);
                 self.query
                     .live_slab_count
                     .store(state.entries.len(), Ordering::Release);
@@ -734,6 +809,8 @@ impl ShadowArenaCore {
                 }
             }
             state.mutating_subranges.clear();
+            state.rt_builder_subranges.clear();
+            state.rt_builder_subranges_dropped = 0;
             self.query.live_slab_count.store(0, Ordering::Release);
             self.query.has_shadows.store(false, Ordering::Release);
             self.generation.fetch_add(1, Ordering::AcqRel);
@@ -2270,6 +2347,108 @@ impl ShadowArenaOwner {
         state.mutating_subranges.clone()
     }
 
+    /// Record an `rt_va_builder` host-address range into the dedicated coalesced builder-overlap
+    /// tracker (`#1118`). Callers must invoke this strictly when `NYXIA_RT_DIAG_VALIDATE=1`.
+    pub(crate) fn record_rt_builder_host_range(
+        &self,
+        slab_id: BufferId,
+        orig_host_addr: u64,
+        bound_size: u64,
+    ) {
+        if bound_size == 0 || !self.has_any() {
+            return;
+        }
+        let mut state = self
+            .core
+            .query
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = state.entries.get(&slab_id) else {
+            return;
+        };
+        let Some(slab_offset) = orig_host_addr.checked_sub(entry.slab_host_bda) else {
+            return;
+        };
+        let max_len = entry
+            .slab_size
+            .min(entry.total_bytes)
+            .saturating_sub(slab_offset);
+        let len = bound_size.min(max_len);
+        if len == 0 {
+            return;
+        }
+        let sub = RtBuilderSubrange {
+            slab_id,
+            entry_id: entry.entry_id,
+            slab_offset,
+            len,
+        };
+        let ShadowArenaState {
+            rt_builder_subranges,
+            rt_builder_subranges_dropped,
+            ..
+        } = &mut *state;
+        push_or_merge_rt_builder_subrange(rt_builder_subranges, rt_builder_subranges_dropped, sub);
+    }
+
+    /// Record an `rt_va_builder` slab-relative range into the dedicated coalesced builder-overlap
+    /// tracker (`#1118`). Callers must invoke this strictly when `NYXIA_RT_DIAG_VALIDATE=1`.
+    pub(crate) fn record_rt_builder_slab_range(
+        &self,
+        slab_id: BufferId,
+        slab_offset: u64,
+        len: u64,
+    ) {
+        if len == 0 || !self.has_any() {
+            return;
+        }
+        let mut state = self
+            .core
+            .query
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = state.entries.get(&slab_id) else {
+            return;
+        };
+        let max_len = entry
+            .slab_size
+            .min(entry.total_bytes)
+            .saturating_sub(slab_offset);
+        let clamped_len = len.min(max_len);
+        if clamped_len == 0 {
+            return;
+        }
+        let sub = RtBuilderSubrange {
+            slab_id,
+            entry_id: entry.entry_id,
+            slab_offset,
+            len: clamped_len,
+        };
+        let ShadowArenaState {
+            rt_builder_subranges,
+            rt_builder_subranges_dropped,
+            ..
+        } = &mut *state;
+        push_or_merge_rt_builder_subrange(rt_builder_subranges, rt_builder_subranges_dropped, sub);
+    }
+
+    /// Snapshot the dedicated coalesced `rt_va_builder` subranges and dropped count (`#1118`).
+    #[must_use]
+    pub(crate) fn snapshot_rt_builder_subranges(&self) -> (Vec<RtBuilderSubrange>, u64) {
+        let state = self
+            .core
+            .query
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        (
+            state.rt_builder_subranges.clone(),
+            state.rt_builder_subranges_dropped,
+        )
+    }
+
     /// Retire every retained shadow chunk buffer into [`DeferredBufferReaper`] so
     /// `DeviceState::drop` destroys them under its single `wait_idle()` quiesce pass.
     pub(crate) fn retire_all_for_device_drop(&self) {
@@ -2371,6 +2550,75 @@ mod tests {
         assert_eq!(recorded[0], sub_diff_alloc);
         assert_eq!(recorded[1], sub_clamped);
         assert_eq!(recorded[2], sub_small);
+
+        host.destroy_buffer(slab_buf);
+    }
+
+    #[test]
+    fn rt_builder_subranges_exceed_16_coalesce_and_report_drops() {
+        let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+        let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+        let reaper = Arc::new(DeferredBufferReaper::new_detached());
+        let owner = ShadowArenaOwner::new(
+            Arc::clone(&host),
+            Arc::clone(&buffer_addrs),
+            Arc::clone(&reaper),
+        );
+
+        let slab_size: u64 = 1024 * 1024;
+        let slab_buf = host
+            .create_buffer(
+                &BufferDesc::new(
+                    slab_size,
+                    BufferUsage {
+                        shader_read: true,
+                        unordered_access: true,
+                        copy_source: true,
+                        copy_dest: true,
+                        ..BufferUsage::NONE
+                    },
+                )
+                .in_memory(MemoryClass::Upload),
+            )
+            .expect("create slab");
+        let slab_bda = host.buffer_address(slab_buf).expect("slab bda");
+        buffer_addrs.insert_uma_slab(0x5000_0000, slab_size, slab_buf);
+        owner.ensure_shadow(slab_buf).expect("ensure shadow");
+
+        // Record 40 disjoint `rt_va_builder` subranges (stride 8192, len 1024) — must NOT truncate
+        // at MAX_RECORDED_MUTATING_SHADOW_SUBRANGES (16).
+        for i in 0..40u64 {
+            owner.record_rt_builder_host_range(slab_buf, slab_bda + i * 8192, 1024);
+        }
+        // Adjacent + bridging ranges coalesce transitively into one span for i=0 and i=1.
+        owner.record_rt_builder_slab_range(slab_buf, 1024, 7168);
+
+        let (subs, dropped) = owner.snapshot_rt_builder_subranges();
+        assert_eq!(dropped, 0);
+        assert_eq!(subs.len(), 39);
+        assert_eq!(subs[0].slab_offset, 0);
+        assert_eq!(subs[0].len, 9216);
+
+        // Exceeding MAX_RECORDED_RT_BUILDER_SUBRANGES increments `dropped` explicitly.
+        let mut capped_list = Vec::new();
+        let mut cap_dropped = 0u64;
+        for i in 0..(MAX_RECORDED_RT_BUILDER_SUBRANGES as u64 + 5) {
+            push_or_merge_rt_builder_subrange(
+                &mut capped_list,
+                &mut cap_dropped,
+                RtBuilderSubrange {
+                    slab_id: slab_buf,
+                    entry_id: 1,
+                    slab_offset: i * 16,
+                    len: 4,
+                },
+            );
+        }
+        assert_eq!(capped_list.len(), MAX_RECORDED_RT_BUILDER_SUBRANGES);
+        assert_eq!(cap_dropped, 5);
 
         host.destroy_buffer(slab_buf);
     }

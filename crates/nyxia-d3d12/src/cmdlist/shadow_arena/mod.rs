@@ -40,6 +40,10 @@ use std::time::Duration;
 /// (`#1016`).
 pub const MAX_RECORDED_MUTATING_SHADOW_SUBRANGES: usize = 16;
 
+/// Generous hard cap on coalesced `rt_va_builder` UAV subranges retained per device/session for
+/// `tlas_builder_overlap` diagnostics (`#1118`).
+pub const MAX_RECORDED_RT_BUILDER_SUBRANGES: usize = 4096;
+
 /// Maximum byte length recorded per admitted mutating shadow subrange (`#1016`).
 pub const MAX_RECORDED_MUTATING_SHADOW_SUBRANGE_BYTES: u64 = 65_536;
 
@@ -81,12 +85,12 @@ pub(crate) use diag::{
     snapshot_shadow_diag_ring,
 };
 pub use diag::{ShadowOwnershipTelemetry, snapshot_global_shadow_ownership_telemetry};
-pub(crate) use owner::push_or_merge_mutating_subrange;
 pub use owner::{
     MutatingShadowSubrange, ShadowArenaEnsureOutcome, ShadowArenaEntry, ShadowArenaOwner,
     ShadowChunk, ShadowResolveError, ShadowVaOverride, SyntheticCanaryCheck,
     try_query_shadowed_guest_va, verify_synthetic_canary_span,
 };
+pub(crate) use owner::{RtBuilderSubrange, push_or_merge_mutating_subrange};
 #[cfg(test)]
 pub(crate) use ownership::hash_page_bytes;
 pub use ownership::{
