@@ -22,7 +22,7 @@
 //!   `#1019`).
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use gantry_host_api::command::{BufferCopy, BufferRange, CommandListKind, SubmitDesc};
@@ -30,6 +30,7 @@ use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass};
 use gantry_host_api::{BufferId, HostGpu};
 use gfx10_spv::spirv::BvhSpec;
 
+use crate::cmdlist::shadow_arena::RtBuilderSubrange;
 use crate::cmdlist::{
     MAX_RECORDED_MUTATING_SHADOW_SUBRANGE_BYTES, MAX_RECORDED_MUTATING_SHADOW_SUBRANGES,
     MutatingShadowSubrange,
@@ -556,7 +557,13 @@ pub fn begin_bvh_validation_session() {
     TLAS_ROOTS_OVERLAPPING_BUILDER_UAVS.store(0, Ordering::Release);
     TLAS_ROOTS_OUTSIDE_BUILDER_UAVS.store(0, Ordering::Release);
     TLAS_OVERLAP_TRACE_COUNT.store(0, Ordering::Release);
+    RECENT_BUILDER_RANGES_DROPPED.store(0, Ordering::Release);
+    TLAS_HEX_DUMP_EMITTED.store(false, Ordering::Release);
     recent_builder_ranges()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clear();
+    traversal_root_origins()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .clear();
@@ -1345,6 +1352,14 @@ pub fn walk_tlas_to_triangles(
     roots: &[u64],
     reader: &mut dyn GuestBvhReader,
 ) -> BvhTraversalValidateSnapshot {
+    walk_tlas_to_triangles_inner(roots, reader, None)
+}
+
+fn walk_tlas_to_triangles_inner(
+    roots: &[u64],
+    reader: &mut dyn GuestBvhReader,
+    mut instance_dumps: Option<&mut Vec<([u8; 128], bool)>>,
+) -> BvhTraversalValidateSnapshot {
     let mut snap = BvhTraversalValidateSnapshot::default();
     let mut seen_roots: HashSet<u64> = HashSet::new();
     let mut seen_blas: HashSet<u64> = HashSet::new();
@@ -1474,7 +1489,13 @@ pub fn walk_tlas_to_triangles(
                         snap.instance_nodes_inspected =
                             snap.instance_nodes_inspected.saturating_add(1);
                         let mut inst_buf = [0u8; 128];
-                        if !reader.read_bytes(child_va, &mut inst_buf) {
+                        let inst_mapped = reader.read_bytes(child_va, &mut inst_buf);
+                        if let Some(dumps) = instance_dumps.as_deref_mut()
+                            && dumps.len() < MAX_HEX_DUMP_INSTANCES
+                        {
+                            dumps.push((inst_buf, inst_mapped));
+                        }
+                        if !inst_mapped {
                             snap.instance_node_unmapped =
                                 snap.instance_node_unmapped.saturating_add(1);
                             continue;
@@ -1998,8 +2019,139 @@ pub struct TlasBuilderOverlapSnapshot {
 static TLAS_ROOTS_OVERLAPPING_BUILDER_UAVS: AtomicU64 = AtomicU64::new(0);
 static TLAS_ROOTS_OUTSIDE_BUILDER_UAVS: AtomicU64 = AtomicU64::new(0);
 static TLAS_OVERLAP_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
+static RECENT_BUILDER_RANGES_DROPPED: AtomicU64 = AtomicU64::new(0);
+static TLAS_HEX_DUMP_EMITTED: AtomicBool = AtomicBool::new(false);
 const MAX_TLAS_OVERLAP_TRACE_LINES: u64 = 16;
-const MAX_RECENT_BUILDER_RANGES: usize = 256;
+const MAX_RECENT_BUILDER_RANGES: usize = 4096;
+const MAX_RECORDED_TRAVERSAL_ROOT_ORIGINS: usize = 4096;
+const MAX_HEX_DUMP_ROOTS: usize = 3;
+const MAX_HEX_DUMP_INSTANCES: usize = 3;
+
+/// Harvest source for a candidate TLAS root guest VA (`#1118`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TraversalRootOrigin {
+    /// Bound compute root SRV (`RootParamMeta::Srv`).
+    RootSrv,
+    /// Table-bound RTAS descriptor view (`Descriptor::Buffer` with `size == 0` or `is_rtas`).
+    TableRtas,
+    /// Bindless RTAS descriptor view from the bound CBV/SRV/UAV heap's `buffer_view_meta`.
+    BindlessRtas,
+}
+
+impl TraversalRootOrigin {
+    /// Stable static label emitted in `[nyxia-rt-validate] tlas_root_dump` lines.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RootSrv => "root_srv",
+            Self::TableRtas => "table_rtas",
+            Self::BindlessRtas => "bindless_rtas",
+        }
+    }
+}
+
+static TRAVERSAL_ROOT_ORIGINS: OnceLock<Mutex<HashMap<u64, TraversalRootOrigin>>> = OnceLock::new();
+
+fn traversal_root_origins() -> &'static Mutex<HashMap<u64, TraversalRootOrigin>> {
+    TRAVERSAL_ROOT_ORIGINS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Record the first observed harvest origin for a candidate TLAS root guest VA (`#1118`).
+/// Callers must invoke this strictly when `NYXIA_RT_DIAG_VALIDATE=1`.
+pub(crate) fn record_traversal_root_origin(va: u64, origin: TraversalRootOrigin) {
+    if va == 0 || va >= MAX_CANONICAL_VA_EXCLUSIVE {
+        return;
+    }
+    let mut map = traversal_root_origins()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if !map.contains_key(&va) && map.len() < MAX_RECORDED_TRAVERSAL_ROOT_ORIGINS {
+        map.insert(va, origin);
+    }
+}
+
+/// Look up the recorded harvest origin for a candidate TLAS root guest VA (`#1118`).
+#[must_use]
+pub(crate) fn lookup_traversal_root_origin(va: u64) -> Option<TraversalRootOrigin> {
+    TRAVERSAL_ROOT_ORIGINS.get().and_then(|m| {
+        m.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&va)
+            .copied()
+    })
+}
+
+/// Format 128 bytes as 32 lowercase 8-digit little-endian hex words (`0x00000000, ...`).
+#[must_use]
+fn format_words32_hex(bytes: &[u8; 128]) -> String {
+    let mut out = String::with_capacity(32 * 12);
+    for i in 0..32 {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let word = read_u32_le_at(bytes, i * 4);
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "0x{word:08x}");
+    }
+    out
+}
+
+/// Format one clean-room `[nyxia-rt-validate] tlas_root_dump` line (`#1118`).
+/// Emits only alignment and low-12-bit offset — never raw guest VAs or raw host pointers.
+#[must_use]
+fn format_tlas_root_dump_line(
+    idx: usize,
+    origin: Option<TraversalRootOrigin>,
+    root_va: u64,
+    overlap: bool,
+    mapped: bool,
+    shadow: bool,
+    bytes: &[u8; 128],
+) -> String {
+    let origin_str = origin.map_or("unknown", TraversalRootOrigin::as_str);
+    let va_aligned64 = root_va.is_multiple_of(64);
+    let va_low12 = root_va & 0xFFF;
+    let words = format_words32_hex(bytes);
+    format!(
+        "[nyxia-rt-validate] tlas_root_dump idx={idx} origin={origin_str} va_aligned64={va_aligned64} va_low12=0x{va_low12:03x} overlap={overlap} mapped={mapped} shadow={shadow} words32=[{words}]"
+    )
+}
+
+/// Format one clean-room `[nyxia-rt-validate] tlas_instance_dump` line (`#1118`).
+#[must_use]
+fn format_tlas_instance_dump_line(idx: usize, mapped: bool, bytes: &[u8; 128]) -> String {
+    let words = format_words32_hex(bytes);
+    format!(
+        "[nyxia-rt-validate] tlas_instance_dump idx={idx} tag=6 mapped={mapped} words32=[{words}]"
+    )
+}
+
+/// Return `true` when `[guest_va, guest_va + len)` overlaps a live `RangeOwner::Shadow` interval
+/// on `shadow_arena`.
+fn is_va_range_shadowed(
+    buffer_addrs: &crate::cmdlist::BufferAddressRegistry,
+    shadow_arena: Option<&crate::cmdlist::ShadowArenaOwner>,
+    guest_va: u64,
+    len: u64,
+) -> bool {
+    let Some(sa) = shadow_arena.filter(|sa| sa.has_any()) else {
+        return false;
+    };
+    let Some((slab_id, slab_off, _rem)) = buffer_addrs.resolve_covering(guest_va, 1) else {
+        return false;
+    };
+    let Some(entry) = sa.get(slab_id) else {
+        return false;
+    };
+    let slab_end = slab_off.saturating_add(len).min(entry.total_bytes);
+    if slab_end <= slab_off {
+        return false;
+    }
+    !entry
+        .overlapping_shadow_ranges(slab_off, slab_end)
+        .is_empty()
+}
 
 #[derive(Clone)]
 struct RecentBuilderRange {
@@ -2017,6 +2169,49 @@ fn recent_builder_ranges() -> &'static Mutex<std::collections::VecDeque<RecentBu
     RECENT_BUILDER_RANGES.get_or_init(|| Mutex::new(std::collections::VecDeque::new()))
 }
 
+fn insert_recent_builder_va_ranges(
+    buffer_addrs: &std::sync::Arc<crate::cmdlist::BufferAddressRegistry>,
+    new_ranges: Vec<(u64, u64)>,
+) {
+    if new_ranges.is_empty() {
+        return;
+    }
+    let owner_weak = std::sync::Arc::downgrade(buffer_addrs);
+    let mut ring = recent_builder_ranges()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    ring.retain(|r| r.owner.strong_count() > 0);
+    for (mut new_start, mut new_end) in new_ranges {
+        if new_end <= new_start {
+            continue;
+        }
+        // Coalesce overlapping or directly adjacent ranges belonging to the same device so large
+        // compute submissions do not consume ring slots redundantly (`#1118`).
+        let mut i = 0;
+        while i < ring.len() {
+            if std::sync::Weak::ptr_eq(&ring[i].owner, &owner_weak)
+                && ring[i].end_va >= new_start
+                && new_end >= ring[i].base_va
+            {
+                new_start = new_start.min(ring[i].base_va);
+                new_end = new_end.max(ring[i].end_va);
+                ring.remove(i);
+                continue;
+            }
+            i += 1;
+        }
+        if ring.len() >= MAX_RECENT_BUILDER_RANGES {
+            ring.pop_front();
+            RECENT_BUILDER_RANGES_DROPPED.fetch_add(1, Ordering::AcqRel);
+        }
+        ring.push_back(RecentBuilderRange {
+            owner: owner_weak.clone(),
+            base_va: new_start,
+            end_va: new_end,
+        });
+    }
+}
+
 /// Record builder mutating shadow subranges into the bounded cross-submit `(base_va, end_va)`
 /// ring so subsequent submissions tracing TLAS roots still see recent builder UAV ranges (`#1091`).
 pub(crate) fn record_recent_builder_subranges(
@@ -2026,7 +2221,6 @@ pub(crate) fn record_recent_builder_subranges(
     if builder_subranges.is_empty() {
         return;
     }
-    let owner_weak = std::sync::Arc::downgrade(buffer_addrs);
     let mut new_ranges: Vec<(u64, u64)> = Vec::new();
     for sub in builder_subranges {
         let span = sub.allocation_len.max(sub.len);
@@ -2042,30 +2236,33 @@ pub(crate) fn record_recent_builder_subranges(
             new_ranges.push((base_va, end_va));
         }
     }
-    if new_ranges.is_empty() {
+    insert_recent_builder_va_ranges(buffer_addrs, new_ranges);
+}
+
+/// Record coalesced `rt_va_builder` UAV subranges into the cross-submit `(base_va, end_va)` ring
+/// (`#1118`).
+pub(crate) fn record_recent_builder_subranges_from_rt_builder(
+    buffer_addrs: &std::sync::Arc<crate::cmdlist::BufferAddressRegistry>,
+    rt_builder_subranges: &[RtBuilderSubrange],
+) {
+    if rt_builder_subranges.is_empty() {
         return;
     }
-    let mut ring = recent_builder_ranges()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    ring.retain(|r| r.owner.strong_count() > 0);
-    for (base_va, end_va) in new_ranges {
-        if let Some(pos) = ring.iter().position(|r| {
-            std::sync::Weak::ptr_eq(&r.owner, &owner_weak)
-                && r.base_va == base_va
-                && r.end_va == end_va
-        }) {
-            ring.remove(pos);
+    let mut new_ranges: Vec<(u64, u64)> = Vec::new();
+    for sub in rt_builder_subranges {
+        if sub.len == 0 {
+            continue;
         }
-        if ring.len() >= MAX_RECENT_BUILDER_RANGES {
-            ring.pop_front();
+        let Some(raw) = buffer_addrs.lookup_backing_by_id(sub.slab_id) else {
+            continue;
+        };
+        let base_va = raw.base.saturating_add(sub.slab_offset);
+        let end_va = base_va.saturating_add(sub.len);
+        if end_va > base_va && !new_ranges.contains(&(base_va, end_va)) {
+            new_ranges.push((base_va, end_va));
         }
-        ring.push_back(RecentBuilderRange {
-            owner: owner_weak.clone(),
-            base_va,
-            end_va,
-        });
     }
+    insert_recent_builder_va_ranges(buffer_addrs, new_ranges);
 }
 
 /// Return a snapshot of the process-global TLAS-root vs builder-UAV overlap counters (`#1084`).
@@ -2111,14 +2308,86 @@ pub(crate) fn count_effective_builder_subranges_for_test(
     count
 }
 
+fn root_overlaps_builder_ranges(
+    buffer_addrs: &crate::cmdlist::BufferAddressRegistry,
+    builder_subranges: &[MutatingShadowSubrange],
+    rt_builder_subranges: &[RtBuilderSubrange],
+    recent_for_owner: &[(u64, u64)],
+    root_va: u64,
+) -> bool {
+    let resolved = buffer_addrs.resolve_covering(root_va, 1);
+    let overlaps_same_submit = resolved.is_some_and(|(slab_id, slab_off, _)| {
+        builder_subranges.iter().any(|sub| {
+            if sub.slab_id != slab_id {
+                return false;
+            }
+            let span = sub.allocation_len.max(sub.len);
+            slab_off >= sub.slab_offset && slab_off < sub.slab_offset.saturating_add(span)
+        }) || rt_builder_subranges.iter().any(|sub| {
+            sub.slab_id == slab_id
+                && slab_off >= sub.slab_offset
+                && slab_off < sub.slab_offset.saturating_add(sub.len)
+        })
+    });
+    let overlaps_recent = recent_for_owner
+        .iter()
+        .any(|&(base_va, end_va)| root_va >= base_va && root_va < end_va);
+    overlaps_same_submit || overlaps_recent
+}
+
+fn recent_builder_va_ranges_for_owner(
+    owner: Option<&std::sync::Arc<crate::cmdlist::BufferAddressRegistry>>,
+) -> Vec<(u64, u64)> {
+    let Some(owner_arc) = owner else {
+        return Vec::new();
+    };
+    let owner_weak = std::sync::Arc::downgrade(owner_arc);
+    let mut ring = recent_builder_ranges()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    ring.retain(|r| r.owner.strong_count() > 0);
+    ring.iter()
+        .filter(|r| std::sync::Weak::ptr_eq(&r.owner, &owner_weak))
+        .map(|r| (r.base_va, r.end_va))
+        .collect()
+}
+
+/// Compare harvested candidate TLAS root guest VAs against the batch's recorded mutating shadow
+/// subranges, dedicated `rt_va_builder` UAV subranges, and recent cross-submit builder ranges
+/// (`#1084`, `#1091`, `#1118`).
+pub(crate) fn record_tlas_builder_overlap_with_rt_builders(
+    buffer_addrs: &std::sync::Arc<crate::cmdlist::BufferAddressRegistry>,
+    builder_subranges: &[MutatingShadowSubrange],
+    rt_builder_subranges: &[RtBuilderSubrange],
+    rt_builder_dropped: u64,
+    roots: &[u64],
+) -> TlasBuilderOverlapSnapshot {
+    record_tlas_builder_overlap_inner(
+        Some(buffer_addrs),
+        buffer_addrs,
+        builder_subranges,
+        rt_builder_subranges,
+        rt_builder_dropped,
+        roots,
+    )
+}
+
 /// Compare harvested candidate TLAS root guest VAs against both the batch's recorded mutating
 /// shadow subranges and recent cross-submit builder ranges for `buffer_addrs` (`#1084`, `#1091`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn record_tlas_builder_overlap_for_device(
     buffer_addrs: &std::sync::Arc<crate::cmdlist::BufferAddressRegistry>,
     builder_subranges: &[MutatingShadowSubrange],
     roots: &[u64],
 ) -> TlasBuilderOverlapSnapshot {
-    record_tlas_builder_overlap_inner(Some(buffer_addrs), buffer_addrs, builder_subranges, roots)
+    record_tlas_builder_overlap_inner(
+        Some(buffer_addrs),
+        buffer_addrs,
+        builder_subranges,
+        &[],
+        0,
+        roots,
+    )
 }
 
 /// Compare harvested candidate TLAS root guest VAs against the batch's recorded mutating shadow
@@ -2129,33 +2398,34 @@ pub(crate) fn record_tlas_builder_overlap(
     builder_subranges: &[MutatingShadowSubrange],
     roots: &[u64],
 ) -> TlasBuilderOverlapSnapshot {
-    record_tlas_builder_overlap_inner(None, buffer_addrs, builder_subranges, roots)
+    record_tlas_builder_overlap_inner(None, buffer_addrs, builder_subranges, &[], 0, roots)
 }
 
 fn record_tlas_builder_overlap_inner(
     owner: Option<&std::sync::Arc<crate::cmdlist::BufferAddressRegistry>>,
     buffer_addrs: &crate::cmdlist::BufferAddressRegistry,
     builder_subranges: &[MutatingShadowSubrange],
+    rt_builder_subranges: &[RtBuilderSubrange],
+    rt_builder_dropped: u64,
     roots: &[u64],
 ) -> TlasBuilderOverlapSnapshot {
     let mut delta = TlasBuilderOverlapSnapshot::default();
     if roots.is_empty() {
         return delta;
     }
-    let recent_for_owner: Vec<(u64, u64)> = if let Some(owner_arc) = owner {
-        let owner_weak = std::sync::Arc::downgrade(owner_arc);
-        let mut ring = recent_builder_ranges()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        ring.retain(|r| r.owner.strong_count() > 0);
-        ring.iter()
-            .filter(|r| std::sync::Weak::ptr_eq(&r.owner, &owner_weak))
-            .map(|r| (r.base_va, r.end_va))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let recent_for_owner = recent_builder_va_ranges_for_owner(owner);
     let mut effective_builder_subranges = builder_subranges.len();
+    for rt_sub in rt_builder_subranges {
+        let already_in_same_submit = builder_subranges.iter().any(|sub| {
+            let span = sub.allocation_len.max(sub.len);
+            sub.slab_id == rt_sub.slab_id
+                && sub.slab_offset == rt_sub.slab_offset
+                && span == rt_sub.len
+        });
+        if !already_in_same_submit {
+            effective_builder_subranges = effective_builder_subranges.saturating_add(1);
+        }
+    }
     for &(base_va, end_va) in &recent_for_owner {
         let already_in_same_submit = builder_subranges.iter().any(|sub| {
             let span = sub.allocation_len.max(sub.len);
@@ -2167,6 +2437,17 @@ fn record_tlas_builder_overlap_inner(
                             .base
                             .saturating_add(sub.slab_offset)
                             .saturating_add(span)
+                            == end_va
+                })
+        }) || rt_builder_subranges.iter().any(|sub| {
+            buffer_addrs
+                .lookup_backing_by_id(sub.slab_id)
+                .is_some_and(|raw| {
+                    raw.base.saturating_add(sub.slab_offset) == base_va
+                        && raw
+                            .base
+                            .saturating_add(sub.slab_offset)
+                            .saturating_add(sub.len)
                             == end_va
                 })
         });
@@ -2182,20 +2463,13 @@ fn record_tlas_builder_overlap_inner(
         if seen.len() > MAX_TRAVERSAL_ROOTS {
             break;
         }
-        let resolved = buffer_addrs.resolve_covering(root_va, 1);
-        let overlaps_same_submit = resolved.is_some_and(|(slab_id, slab_off, _)| {
-            builder_subranges.iter().any(|sub| {
-                if sub.slab_id != slab_id {
-                    return false;
-                }
-                let span = sub.allocation_len.max(sub.len);
-                slab_off >= sub.slab_offset && slab_off < sub.slab_offset.saturating_add(span)
-            })
-        });
-        let overlaps_recent = recent_for_owner
-            .iter()
-            .any(|&(base_va, end_va)| root_va >= base_va && root_va < end_va);
-        if overlaps_same_submit || overlaps_recent {
+        if root_overlaps_builder_ranges(
+            buffer_addrs,
+            builder_subranges,
+            rt_builder_subranges,
+            &recent_for_owner,
+            root_va,
+        ) {
             delta.tlas_roots_overlapping_builder_uavs =
                 delta.tlas_roots_overlapping_builder_uavs.saturating_add(1);
         } else {
@@ -2211,31 +2485,99 @@ fn record_tlas_builder_overlap_inner(
         TLAS_ROOTS_OUTSIDE_BUILDER_UAVS
             .fetch_add(delta.tlas_roots_outside_builder_uavs, Ordering::AcqRel);
     }
+    let dropped =
+        rt_builder_dropped.saturating_add(RECENT_BUILDER_RANGES_DROPPED.load(Ordering::Acquire));
     if (delta.tlas_roots_overlapping_builder_uavs > 0 || delta.tlas_roots_outside_builder_uavs > 0)
         && TLAS_OVERLAP_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) < MAX_TLAS_OVERLAP_TRACE_LINES
     {
         eprintln!(
-            "[nyxia-rt-validate] tlas_builder_overlap overlap={} outside={} builder_subranges={}",
+            "[nyxia-rt-validate] tlas_builder_overlap overlap={} outside={} builder_subranges={} dropped={}",
             delta.tlas_roots_overlapping_builder_uavs,
             delta.tlas_roots_outside_builder_uavs,
             effective_builder_subranges,
+            dropped,
         );
     }
     delta
 }
 
-/// Run the opt-in post-submit 4-stage `TLAS -> InstanceNode -> BLAS -> Triangle` walker over
-/// harvested candidate TLAS roots and record the aggregate result into `rt_control` and the
-/// process-global accumulator (`#1067`).
+/// Collect one-shot bounded TLAS root and tag-6 `InstanceNode` hex-dump lines (`#1118`).
+///
+/// Returns an empty `Vec` (and does NOT consume the one-shot flag) when `!diag_enabled` or when
+/// `roots` contains no canonical non-zero guest VAs.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn validate_and_record_traversal_roots(
+fn try_collect_tlas_hex_dumps(
+    diag_enabled: bool,
+    owner: Option<&std::sync::Arc<crate::cmdlist::BufferAddressRegistry>>,
+    buffer_addrs: &crate::cmdlist::BufferAddressRegistry,
+    shadow_arena: Option<&crate::cmdlist::ShadowArenaOwner>,
+    builder_subranges: &[MutatingShadowSubrange],
+    rt_builder_subranges: &[RtBuilderSubrange],
+    roots: &[u64],
+    reader: &mut dyn GuestBvhReader,
+) -> (BvhTraversalValidateSnapshot, Vec<String>) {
+    let has_canonical_root = roots
+        .iter()
+        .any(|&va| va != 0 && va < MAX_CANONICAL_VA_EXCLUSIVE);
+    let emit_dump =
+        diag_enabled && has_canonical_root && !TLAS_HEX_DUMP_EMITTED.swap(true, Ordering::AcqRel);
+    if !emit_dump {
+        return (
+            walk_tlas_to_triangles_inner(roots, reader, None),
+            Vec::new(),
+        );
+    }
+
+    let recent_for_owner = recent_builder_va_ranges_for_owner(owner);
+    let mut lines: Vec<String> = Vec::new();
+    let mut seen_roots: HashSet<u64> = HashSet::new();
+    for &root_va in roots {
+        if root_va == 0 || root_va >= MAX_CANONICAL_VA_EXCLUSIVE || !seen_roots.insert(root_va) {
+            continue;
+        }
+        let idx = seen_roots.len() - 1;
+        if idx >= MAX_HEX_DUMP_ROOTS {
+            break;
+        }
+        let mut buf = [0u8; 128];
+        let mapped = reader.read_bytes(root_va, &mut buf);
+        let origin = lookup_traversal_root_origin(root_va);
+        let overlap = root_overlaps_builder_ranges(
+            buffer_addrs,
+            builder_subranges,
+            rt_builder_subranges,
+            &recent_for_owner,
+            root_va,
+        );
+        let shadow = is_va_range_shadowed(buffer_addrs, shadow_arena, root_va, 128);
+        lines.push(format_tlas_root_dump_line(
+            idx, origin, root_va, overlap, mapped, shadow, &buf,
+        ));
+    }
+
+    let mut inst_dumps: Vec<([u8; 128], bool)> = Vec::new();
+    let snap = walk_tlas_to_triangles_inner(roots, reader, Some(&mut inst_dumps));
+    for (idx, (bytes, mapped)) in inst_dumps.iter().enumerate() {
+        lines.push(format_tlas_instance_dump_line(idx, *mapped, bytes));
+    }
+    (snap, lines)
+}
+
+/// Run the opt-in post-submit 4-stage `TLAS -> InstanceNode -> BLAS -> Triangle` walker over
+/// harvested candidate TLAS roots, optionally emitting the one-shot 128 B root and tag-6
+/// `InstanceNode` hex dump (`#1067`, `#1118`), and record the aggregate result into `rt_control`
+/// and the process-global accumulator.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_and_record_traversal_roots_with_overlap(
     rt_control: &RtControlState,
     host: &dyn HostGpu,
-    buffer_addrs: &crate::cmdlist::BufferAddressRegistry,
+    buffer_addrs: &std::sync::Arc<crate::cmdlist::BufferAddressRegistry>,
     shadow_arena: Option<&crate::cmdlist::ShadowArenaOwner>,
     device_timeline: Option<&crate::resource::DeviceTimeline>,
     va_query: Option<&crate::exports::VirtualAllocationQueryCallback>,
     memory_pinner: Option<&dyn crate::exports::GuestMemoryPinner>,
+    builder_subranges: &[MutatingShadowSubrange],
+    rt_builder_subranges: &[RtBuilderSubrange],
     roots: &[u64],
 ) -> BvhTraversalValidateSnapshot {
     if roots.is_empty() {
@@ -2249,7 +2591,19 @@ pub(crate) fn validate_and_record_traversal_roots(
         va_query,
         memory_pinner,
     );
-    let snap = walk_tlas_to_triangles(roots, &mut reader);
+    let (snap, dump_lines) = try_collect_tlas_hex_dumps(
+        rt_control.diag_validate_enabled(),
+        Some(buffer_addrs),
+        buffer_addrs,
+        shadow_arena,
+        builder_subranges,
+        rt_builder_subranges,
+        roots,
+        &mut reader,
+    );
+    for line in dump_lines {
+        eprintln!("{line}");
+    }
     if !snap.is_empty() {
         rt_control.record_bvh_traversal_validation(&snap);
     }
@@ -3471,5 +3825,193 @@ mod tests {
         );
         host.destroy_buffer(chunk_buf);
         host.destroy_buffer(slab_buf);
+    }
+
+    #[test]
+    fn tlas_builder_overlap_retains_over_16_rt_builder_subranges_after_non_rt_subranges() {
+        use crate::cmdlist::shadow_arena::push_or_merge_mutating_subrange;
+        use crate::cmdlist::{BufferAddressRegistry, ShadowArenaOwner};
+        use crate::resource::{DeferredBufferReaper, DeviceTimeline};
+        use std::sync::Arc;
+
+        let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let _guard = GLOBAL_BVH_VALIDATION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        begin_bvh_validation_session();
+
+        let host: Arc<dyn HostGpu> = Arc::new(gantry_host_api::mock::MockHost::new());
+        let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+        let timeline = Arc::new(DeviceTimeline::new());
+        let reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+        let shadow_arena = Arc::new(
+            ShadowArenaOwner::new(
+                Arc::clone(&host),
+                Arc::clone(&buffer_addrs),
+                Arc::clone(&reaper),
+            )
+            .with_device_timeline(Arc::clone(&timeline)),
+        );
+
+        let slab_size = 512 * 1024u64;
+        let slab_buf = host
+            .create_buffer(
+                &BufferDesc::new(
+                    slab_size,
+                    BufferUsage {
+                        shader_read: true,
+                        unordered_access: true,
+                        copy_source: true,
+                        copy_dest: true,
+                        ..BufferUsage::NONE
+                    },
+                )
+                .in_memory(MemoryClass::Upload),
+            )
+            .expect("create slab");
+        let slab_bda = host.buffer_address(slab_buf).expect("slab bda");
+        let slab_va = 0x7_9000_0000u64;
+        buffer_addrs.insert_uma_slab(slab_va, slab_size, slab_buf);
+        shadow_arena.ensure_shadow(slab_buf).expect("ensure shadow");
+
+        // Fill general mutating subrange list with 16 non-RT dispatches (hitting the 16 cap).
+        let mut non_rt_subs = Vec::new();
+        for i in 0..(MAX_RECORDED_MUTATING_SHADOW_SUBRANGES as u64) {
+            if let Some(sub) =
+                shadow_arena.record_and_resolve_mutating_subrange(slab_buf, slab_bda + i * 256, 64)
+            {
+                push_or_merge_mutating_subrange(&mut non_rt_subs, sub);
+            }
+        }
+        assert_eq!(non_rt_subs.len(), MAX_RECORDED_MUTATING_SHADOW_SUBRANGES);
+
+        // Record 40 disjoint `rt_va_builder` subranges well beyond index 16.
+        for i in 0..40u64 {
+            let off = 16 * 1024 + i * 8192;
+            shadow_arena.record_rt_builder_host_range(slab_buf, slab_bda + off, 1024);
+        }
+
+        let (rt_subs, rt_dropped) = shadow_arena.snapshot_rt_builder_subranges();
+        assert_eq!(rt_subs.len(), 40);
+        assert_eq!(rt_dropped, 0);
+
+        // TLAS root inside `rt_va_builder` subrange #35 must report overlap == 1 instead of
+        // silently missing due to the 16-entry readback sampling cap!
+        let target_root = slab_va + 16 * 1024 + 35 * 8192 + 128;
+        record_recent_builder_subranges_from_rt_builder(&buffer_addrs, &rt_subs);
+        let delta = record_tlas_builder_overlap_with_rt_builders(
+            &buffer_addrs,
+            &non_rt_subs,
+            &rt_subs,
+            rt_dropped,
+            &[target_root],
+        );
+        assert_eq!(delta.tlas_roots_overlapping_builder_uavs, 1);
+        assert_eq!(delta.tlas_roots_outside_builder_uavs, 0);
+
+        buffer_addrs.remove_by_id(slab_buf);
+        shadow_arena.retire_all_for_device_drop();
+        reaper.drain_live(&*host);
+        host.destroy_buffer(slab_buf);
+    }
+
+    #[test]
+    fn tlas_hex_dump_formats_32_words_respects_one_shot_resets_and_skips_when_disabled() {
+        let _guard = GLOBAL_BVH_VALIDATION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        begin_bvh_validation_session();
+
+        let buffer_addrs = std::sync::Arc::new(crate::cmdlist::BufferAddressRegistry::default());
+        let mut reader = MapGuestReader::new();
+        let unit = [-10.0, -10.0, -10.0, 10.0, 10.0, 10.0];
+        let tlas_va = 0xA_1234_5640u64;
+        let blas_va = 0xB_0000_0000u64;
+        let mut tlas = vec![0u8; 512];
+        tlas[0..128].copy_from_slice(&make_box32([
+            (encode_ptr(2, 6), unit), // InstanceNode @ +128
+            (u32::MAX, [0.0; 6]),
+            (u32::MAX, [0.0; 6]),
+            (u32::MAX, [0.0; 6]),
+        ]));
+        tlas[128..256].copy_from_slice(&make_instance_node(identity_3x4(), 0xFF, blas_va));
+        reader.insert(tlas_va, tlas);
+        record_traversal_root_origin(tlas_va, TraversalRootOrigin::TableRtas);
+        // First origin wins.
+        record_traversal_root_origin(tlas_va, TraversalRootOrigin::RootSrv);
+        assert_eq!(
+            lookup_traversal_root_origin(tlas_va),
+            Some(TraversalRootOrigin::TableRtas)
+        );
+
+        // Disabled -> zero dump lines and must NOT consume the one-shot guard.
+        let (_snap_off, lines_off) = try_collect_tlas_hex_dumps(
+            false,
+            Some(&buffer_addrs),
+            &buffer_addrs,
+            None,
+            &[],
+            &[],
+            &[tlas_va],
+            &mut reader,
+        );
+        assert!(lines_off.is_empty());
+
+        // First enabled call -> emits 1 root dump + 1 tag-6 instance dump, each with 32 hex words.
+        let (_snap_on, lines_on) = try_collect_tlas_hex_dumps(
+            true,
+            Some(&buffer_addrs),
+            &buffer_addrs,
+            None,
+            &[],
+            &[],
+            &[tlas_va],
+            &mut reader,
+        );
+        assert_eq!(lines_on.len(), 2);
+        assert!(lines_on[0].starts_with("[nyxia-rt-validate] tlas_root_dump idx=0 origin=table_rtas va_aligned64=true va_low12=0x640 overlap=false mapped=true shadow=false words32=["));
+        assert!(
+            !lines_on[0].contains("a12345640"),
+            "must never log raw guest VA"
+        );
+        assert_eq!(
+            lines_on[0].matches("0x").count(),
+            33, // 1 for va_low12 + 32 words
+        );
+        assert!(lines_on[1].starts_with(
+            "[nyxia-rt-validate] tlas_instance_dump idx=0 tag=6 mapped=true words32=["
+        ));
+        assert_eq!(lines_on[1].matches("0x").count(), 32);
+
+        // Second enabled call -> one-shot guard suppresses further dumps.
+        let (_snap_dup, lines_dup) = try_collect_tlas_hex_dumps(
+            true,
+            Some(&buffer_addrs),
+            &buffer_addrs,
+            None,
+            &[],
+            &[],
+            &[tlas_va],
+            &mut reader,
+        );
+        assert!(lines_dup.is_empty());
+
+        // Session reset clears both the one-shot guard and recorded origins.
+        begin_bvh_validation_session();
+        assert_eq!(lookup_traversal_root_origin(tlas_va), None);
+        let (_snap_after_reset, lines_after_reset) = try_collect_tlas_hex_dumps(
+            true,
+            Some(&buffer_addrs),
+            &buffer_addrs,
+            None,
+            &[],
+            &[],
+            &[tlas_va],
+            &mut reader,
+        );
+        assert_eq!(lines_after_reset.len(), 2);
+        assert!(lines_after_reset[0].contains("origin=unknown"));
     }
 }

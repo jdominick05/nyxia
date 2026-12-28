@@ -1101,6 +1101,14 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                                         target.shadow_arena.buffer_addrs_arc(),
                                         &target.subranges,
                                     );
+                                    let (rt_subs, _rt_dropped) =
+                                        target.shadow_arena.snapshot_rt_builder_subranges();
+                                    if !rt_subs.is_empty() {
+                                        crate::rt_control::record_recent_builder_subranges_from_rt_builder(
+                                            target.shadow_arena.buffer_addrs_arc(),
+                                            &rt_subs,
+                                        );
+                                    }
                                     let after_reads = crate::rt_control::read_shadow_subranges(
                                         &*obj.state.host,
                                         &target.shadow_arena,
@@ -1115,12 +1123,26 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                                     );
                                 }
                                 for target in bvh_traversal_validate_targets {
-                                    let _ = crate::rt_control::record_tlas_builder_overlap_for_device(
+                                    let (rt_subs, rt_dropped) = target
+                                        .shadow_arena
+                                        .as_deref()
+                                        .map_or((Vec::new(), 0), |sa| {
+                                            sa.snapshot_rt_builder_subranges()
+                                        });
+                                    if !rt_subs.is_empty() {
+                                        crate::rt_control::record_recent_builder_subranges_from_rt_builder(
+                                            &target.buffer_addrs,
+                                            &rt_subs,
+                                        );
+                                    }
+                                    let _ = crate::rt_control::record_tlas_builder_overlap_with_rt_builders(
                                         &target.buffer_addrs,
                                         &builder_subs,
+                                        &rt_subs,
+                                        rt_dropped,
                                         &target.roots,
                                     );
-                                    let _ = crate::rt_control::validate_and_record_traversal_roots(
+                                    let _ = crate::rt_control::validate_and_record_traversal_roots_with_overlap(
                                         &target.rt_control,
                                         &*obj.state.host,
                                         &target.buffer_addrs,
@@ -1128,6 +1150,8 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                                         device_timeline.map(|v| &**v),
                                         target.va_query.as_ref(),
                                         target.memory_pinner.as_deref(),
+                                        &builder_subs,
+                                        &rt_subs,
                                         &target.roots,
                                     );
                                 }
