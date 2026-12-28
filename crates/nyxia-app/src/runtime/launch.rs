@@ -672,10 +672,14 @@ impl LaunchSession {
     }
 
     /// Append FIFO RGBA8 atlas texture deltas to the attached [`NativeSwapchainPresenter`], if any.
-    /// Non-blocking.
-    pub fn enqueue_overlay_atlas_updates(&self, updates: Vec<nyxia_d3d12::OverlayAtlasUpdate>) {
+    /// Non-blocking. Returns `true` when `updates` was empty or delivered to an attached live
+    /// presenter, and `false` if no live presenter was attached to receive the batch.
+    pub fn enqueue_overlay_atlas_updates(
+        &self,
+        updates: Vec<nyxia_d3d12::OverlayAtlasUpdate>,
+    ) -> bool {
         if updates.is_empty() {
-            return;
+            return true;
         }
         if let Some(weak) = self
             .native_presenter
@@ -685,7 +689,9 @@ impl LaunchSession {
             && let Some(presenter) = weak.upgrade()
         {
             presenter.enqueue_overlay_atlas_updates(updates);
+            return true;
         }
+        false
     }
 
     /// Replace the staged indexed-mesh overlay frame snapshot on the attached

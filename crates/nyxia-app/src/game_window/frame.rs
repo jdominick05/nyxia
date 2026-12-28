@@ -724,6 +724,7 @@ pub fn show_launch_viewports(
             let use_native_overlay = pre_gate.show_native_surface && native_overlay_extent.is_some();
             let overlay_open_before = win.game_window.overlay.open;
             let perf_level_before = env.game_window_cfg.perf_overlay;
+            let toast_count_before = win.game_window.toast.as_ref().map(|t| t.expires_at);
 
             if use_native_overlay {
                 let (surf_w, surf_h) = native_overlay_extent.expect("checked Some above");
@@ -863,7 +864,6 @@ pub fn show_launch_viewports(
             // Handle F12 / overlay screenshot action (one-shot readback when in zero-readback
             // native mode; always captures the clean guest frame prior to overlay compositing).
             let mut save_frame_now: Option<&PresentedFrame> = None;
-            let toast_count_before = win.game_window.toast.as_ref().map(|t| t.expires_at);
             if take_screenshot_now {
                 if win.readback_guard.is_none() {
                     // Continuous readback is currently off: arm temporary readback until a fresh frame arrives.
@@ -970,14 +970,23 @@ pub fn show_launch_viewports(
                 let mut overlay_changed = false;
                 if let Some(step) = native_overlay_step {
                     overlay_changed = step.changed;
-                    if !step.atlas_updates.is_empty() {
-                        win.session.enqueue_overlay_atlas_updates(step.atlas_updates);
-                    }
-                    if let Some(frame_opt) = step.frame_update {
-                        win.session.set_overlay_mesh_frame(frame_opt);
-                    }
-                    if step.needs_repaint || ui_state_mutated {
+                    let atlas_delivered = if !step.atlas_updates.is_empty() {
+                        win.session.enqueue_overlay_atlas_updates(step.atlas_updates)
+                    } else {
+                        true
+                    };
+                    if !atlas_delivered {
+                        // Presenter detached concurrently between pre-gate and delivery; reset the
+                        // dedicated egui context so re-entry re-emits fresh SetFull atlas uploads.
+                        let _ = win.unified_overlay.reset_for_gate_flip(Some(vp_ctx));
                         vp_ctx.request_repaint();
+                    } else {
+                        if let Some(frame_opt) = step.frame_update {
+                            win.session.set_overlay_mesh_frame(frame_opt);
+                        }
+                        if step.needs_repaint || ui_state_mutated {
+                            vp_ctx.request_repaint();
+                        }
                     }
                 } else {
                     // Transitioned from readback -> native surface on this frame; repaint
@@ -1005,12 +1014,24 @@ pub fn show_launch_viewports(
                 win.game_window.last_native_represent_at = None;
                 // Readback / startup / fallback path: clear any staged GPU overlay mesh and render
                 // the single-source egui widgets on `vp_ctx`.
-                if let Some(clear_frame) = win.unified_overlay.clear_if_active(Some(vp_ctx)) {
-                    win.session.set_overlay_mesh_frame(clear_frame);
-                }
-                let frees = win.unified_overlay.take_pending_frees();
-                if !frees.is_empty() {
-                    win.session.enqueue_overlay_atlas_updates(frees);
+                if native_overlay_step.is_some() {
+                    // Same-frame gate flip (e.g. toggling display mode / native Vulkan off from
+                    // Shift+Tab) happened after the dedicated egui context already consumed its
+                    // `textures_delta`. Reset the host and free old atlas IDs so switching back to
+                    // native presentation re-uploads fresh atlases instead of skipping draws.
+                    let frees = win.unified_overlay.reset_for_gate_flip(Some(vp_ctx));
+                    win.session.set_overlay_mesh_frame(None);
+                    if !frees.is_empty() {
+                        let _ = win.session.enqueue_overlay_atlas_updates(frees);
+                    }
+                } else {
+                    if let Some(clear_frame) = win.unified_overlay.clear_if_active(Some(vp_ctx)) {
+                        win.session.set_overlay_mesh_frame(clear_frame);
+                    }
+                    let frees = win.unified_overlay.take_pending_frees();
+                    if !frees.is_empty() {
+                        let _ = win.session.enqueue_overlay_atlas_updates(frees);
+                    }
                 }
                 if use_native_overlay {
                     // Native surface was toggled off mid-frame (e.g. from Shift+Tab); repaint

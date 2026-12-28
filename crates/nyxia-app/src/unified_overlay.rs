@@ -5,7 +5,7 @@
 //! Keeping a dedicated `egui::Context` avoids interfering with `eframe`'s main viewport painting
 //! while sharing the exact same `overlay::*` and `perf_hud::*` widgets as the readback fallback.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -140,6 +140,42 @@ impl UnifiedOverlayHost {
             .drain(..)
             .map(|id| OverlayAtlasUpdate::Free { id })
             .collect()
+    }
+
+    /// Reset the dedicated `egui::Context` after a same-frame gate flip or dropped atlas delivery
+    /// (for example, toggling display mode / native presentation off from `Shift+Tab` during a pass
+    /// that already consumed `textures_delta`).
+    ///
+    /// Returns `Free` updates for every previously allocated atlas ID so the presenter releases any
+    /// live GPU textures, while preserving monotonic `next_texture_id` and `generation` counters so
+    /// re-entering native presentation re-emits fresh `SetFull` atlas uploads with zero stale IDs.
+    pub(crate) fn reset_for_gate_flip(
+        &mut self,
+        vp_ctx: Option<&egui::Context>,
+    ) -> Vec<OverlayAtlasUpdate> {
+        self.reset_cursor_if_needed(vp_ctx);
+        let mut seen = HashSet::new();
+        let mut frees = Vec::new();
+        for id in self
+            .texture_ids
+            .values()
+            .copied()
+            .chain(self.pending_frees.drain(..))
+        {
+            if seen.insert(id) {
+                frees.push(OverlayAtlasUpdate::Free { id });
+            }
+        }
+        self.ctx = egui::Context::default();
+        self.applied_palette_key = None;
+        self.texture_ids.clear();
+        self.last_frame_hash = None;
+        self.has_active_frame = false;
+        self.was_interactive = false;
+        self.last_non_interactive_key = None;
+        self.last_hud_tick = None;
+        self.last_pill_tick = None;
+        frees
     }
 
     /// Step the dedicated overlay context using input cloned from `vp_ctx` (the parent `eframe`
@@ -1108,5 +1144,117 @@ mod tests {
             collect_copy_text_commands(&cmds),
             vec!["hello overlay".to_string()]
         );
+    }
+
+    #[test]
+    fn reset_for_gate_flip_reemits_fresh_atlases_with_valid_draw_ids() {
+        let mut host = UnifiedOverlayHost::new();
+        let palette = ThemeId::EmeraldDark.palette();
+        let hist = FrameTimeHistory::new(60);
+        let hw_slots = [GamepadState::default(); MAX_GAMEPAD_SLOTS];
+        let input_mapping = InputMapping::default();
+        let logs = Vec::new();
+        let params = sample_overlay_params(&hw_slots, &input_mapping, &logs);
+        let mut overlay = OverlayState::default();
+        overlay.open = true;
+        let now = Instant::now();
+
+        // Pass 1 emits initial SetFull atlas updates + draws, then simulate a same-frame gate flip
+        // (e.g. toggling native presentation off from Shift+Tab) that drops pass 1 before delivery.
+        let dropped = host.run_raw_pass(
+            raw_input_for(1280.0, 720.0, 0.0, Vec::new()),
+            1.0,
+            UnifiedOverlayInputs {
+                now,
+                session_id: 1,
+                surface_w: 1280,
+                surface_h: 720,
+                palette: &palette,
+                overlay_state: &mut overlay,
+                overlay_params: &params,
+                perf_level: PerfOverlayLevel::Off,
+                frame_history: &hist,
+                perf_snap: None,
+                compilation_pill: None,
+                frame_stall: None,
+                toast: None,
+            },
+        );
+        let dropped_set_ids: HashSet<OverlayTextureId> = dropped
+            .atlas_updates
+            .iter()
+            .filter_map(|u| match u {
+                OverlayAtlasUpdate::SetFull { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !dropped_set_ids.is_empty(),
+            "first pass must emit initial SetFull atlas uploads"
+        );
+        let first_gen = host.generation;
+
+        // Reset on the dropped-step gate flip: returns Frees for the old IDs without reusing them.
+        let frees = host.reset_for_gate_flip(None);
+        let freed_ids: HashSet<OverlayTextureId> = frees
+            .iter()
+            .filter_map(|u| match u {
+                OverlayAtlasUpdate::Free { id } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(freed_ids, dropped_set_ids);
+
+        // Re-entering native presentation on later frames (allowing egui Area layout to settle)
+        // must emit fresh SetFull uploads with strictly newer monotonic IDs so a simulated
+        // presenter has every texture referenced by the recovered frame's draws.
+        let mut live_atlases = HashSet::new();
+        let mut recovered_frame = None;
+        for pass in 0..4u32 {
+            let recovered = host.run_raw_pass(
+                raw_input_for(1280.0, 720.0, 0.032 + f64::from(pass) * 0.016, Vec::new()),
+                1.0,
+                UnifiedOverlayInputs {
+                    now: now + Duration::from_millis(32 + u64::from(pass) * 16),
+                    session_id: 1,
+                    surface_w: 1280,
+                    surface_h: 720,
+                    palette: &palette,
+                    overlay_state: &mut overlay,
+                    overlay_params: &params,
+                    perf_level: PerfOverlayLevel::Off,
+                    frame_history: &hist,
+                    perf_snap: None,
+                    compilation_pill: None,
+                    frame_stall: None,
+                    toast: None,
+                },
+            );
+            for upd in &recovered.atlas_updates {
+                if let OverlayAtlasUpdate::SetFull { id, .. } = upd {
+                    assert!(
+                        !dropped_set_ids.contains(id),
+                        "re-emitted atlas IDs must stay monotonic and never reuse dropped IDs"
+                    );
+                    live_atlases.insert(*id);
+                }
+            }
+            if let Some(Some(frame)) = recovered.frame_update {
+                recovered_frame = Some(frame);
+            }
+        }
+        assert!(
+            !live_atlases.is_empty(),
+            "passes after reset_for_gate_flip must re-emit SetFull atlas uploads"
+        );
+        let recovered_frame = recovered_frame.expect("recovered passes must emit a mesh frame");
+        assert!(recovered_frame.generation > first_gen);
+        assert!(!recovered_frame.draws.is_empty());
+        for draw in recovered_frame.draws.iter() {
+            assert!(
+                live_atlases.contains(&draw.texture_id),
+                "every recovered draw must reference a freshly uploaded atlas texture"
+            );
+        }
     }
 }
