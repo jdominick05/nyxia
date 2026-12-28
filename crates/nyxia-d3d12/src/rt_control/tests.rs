@@ -3955,8 +3955,12 @@ fn submit_samples_counters_only_for_instrumented_batches_and_clear_state_keeps_t
     }
     // The guest batch plus one counter readback.
     assert_eq!(host.submits.load(Ordering::Relaxed), waits_and_submits + 2);
-    let next = buffer.take_sample_slot().expect("session window");
-    assert!(format!("{next:?}").contains("batch: 2"), "{next:?}");
+    assert!(
+        (0..16).all(|_| buffer.take_sample_slot(true).is_some()),
+        "a builder-only batch leaves the traversal allowance whole"
+    );
+    let next = buffer.take_sample_slot(false).expect("session window");
+    assert!(format!("{next:?}").contains("batch: 18"), "{next:?}");
 
     unsafe {
         (vtbl.reset)(

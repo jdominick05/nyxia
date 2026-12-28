@@ -972,12 +972,17 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 crate::rt_control::add_telemetry_shader(&mut telemetry_shaders, shader);
             }
         }
+        // Taken here so that only a batch that will be sampled changes how it is submitted.
+        let traversal = telemetry_shaders.iter().any(|s| s.bvh);
+        let sample_slot = telemetry_buffer
+            .as_ref()
+            .and_then(|buffer| Some((buffer, buffer.take_sample_slot(traversal)?)));
         let needs_timeline = any_scratch
             || any_va_uploads
             || any_rt_timestamps
             || any_diag_psb_uma_admitted
             || !bvh_traversal_validate_targets.is_empty()
-            || !telemetry_shaders.is_empty()
+            || sample_slot.is_some()
             || !referenced_shadow_heaps.is_empty()
             || needs_worker
             || !pending_rbs.is_empty()
@@ -1299,9 +1304,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                         }
                     }
                     // A wait that times out loses this sample and changes nothing else.
-                    if let Some(buffer) = &telemetry_buffer
-                        && let Some(slot) = buffer.take_sample_slot()
-                    {
+                    if let Some((buffer, slot)) = sample_slot {
                         let line = match obj.state.host.wait_fence(
                             reaper.fence(),
                             ticket,

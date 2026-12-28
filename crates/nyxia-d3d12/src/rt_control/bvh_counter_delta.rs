@@ -5,7 +5,9 @@
 //! completed: nothing is added to the recorded command lists, and ordering inside a batch is left
 //! as the title recorded it. Sampling a batch makes its submit wait for completion, so only the
 //! first [`SESSION_SAMPLE_BATCHES`] instrumented batches and the first
-//! [`CAPTURE_SAMPLE_BATCHES`] after a frame capture starts are sampled.
+//! [`CAPTURE_SAMPLE_BATCHES`] after a frame capture starts are sampled. Batches with a traversal
+//! shader and batches without one (address-rewritten builders, which only count missed reads)
+//! each have their own allowance, so neither can use up the other's.
 
 use std::fmt::Write as _;
 use std::sync::PoisonError;
@@ -15,9 +17,9 @@ use super::bvh_telemetry::{
     live_bvh_telemetry_buffers,
 };
 
-/// Instrumented batches sampled from the start of a device.
+/// Instrumented batches of each kind sampled from the start of a device.
 pub(crate) const SESSION_SAMPLE_BATCHES: u32 = 16;
-/// Instrumented batches sampled after a frame capture starts.
+/// Instrumented batches of each kind sampled after a frame capture starts.
 pub(crate) const CAPTURE_SAMPLE_BATCHES: u32 = 32;
 /// Most distinct shaders remembered per command list and per batch.
 const MAX_TELEMETRY_SHADERS: usize = 16;
@@ -70,8 +72,11 @@ pub(crate) fn add_telemetry_shader(shaders: &mut Vec<TelemetryShader>, shader: T
 /// Sampling position of one device's counters.
 pub(super) struct CounterSampler {
     previous: BvhTelemetrySnapshot,
-    session_left: u32,
-    capture_left: u32,
+    /// Remaining samples, indexed by "the batch has a traversal shader".
+    session_left: [u32; 2],
+    capture_left: [u32; 2],
+    /// Slots handed out whose batch has not been read yet.
+    pending: u32,
     /// Instrumented batches submitted so far.
     batches: u64,
     /// Instrumented batches since the last sample that have no line of their own.
@@ -82,8 +87,9 @@ impl Default for CounterSampler {
     fn default() -> Self {
         Self {
             previous: BvhTelemetrySnapshot::default(),
-            session_left: SESSION_SAMPLE_BATCHES,
-            capture_left: 0,
+            session_left: [SESSION_SAMPLE_BATCHES; 2],
+            capture_left: [0; 2],
+            pending: 0,
             batches: 0,
             unsampled: 0,
         }
@@ -98,24 +104,27 @@ pub(crate) struct SampleSlot {
 }
 
 impl BvhTelemetryBuffer {
-    /// Count one instrumented batch and say whether it is to be sampled.
-    pub(crate) fn take_sample_slot(&self) -> Option<SampleSlot> {
+    /// Count one instrumented batch and say whether it is to be sampled. `traversal` says
+    /// whether one of its shaders runs software BVH traversal.
+    pub(crate) fn take_sample_slot(&self, traversal: bool) -> Option<SampleSlot> {
         if !self.has_allocated_host_resources() {
             return None;
         }
         let mut sampler = self.sampler.lock().unwrap_or_else(PoisonError::into_inner);
         sampler.batches += 1;
-        let phase = if sampler.capture_left > 0 {
-            sampler.capture_left -= 1;
-            sampler.session_left = sampler.session_left.saturating_sub(1);
+        let kind = usize::from(traversal);
+        let phase = if sampler.capture_left[kind] > 0 {
+            sampler.capture_left[kind] -= 1;
+            sampler.session_left[kind] = sampler.session_left[kind].saturating_sub(1);
             "capture"
-        } else if sampler.session_left > 0 {
-            sampler.session_left -= 1;
+        } else if sampler.session_left[kind] > 0 {
+            sampler.session_left[kind] -= 1;
             "session"
         } else {
             sampler.unsampled += 1;
             return None;
         };
+        sampler.pending += 1;
         Some(SampleSlot {
             phase,
             batch: sampler.batches,
@@ -124,10 +133,11 @@ impl BvhTelemetryBuffer {
 
     /// Note that the batch of `slot` could not be waited for, and describe that.
     pub(crate) fn abandon_sample(&self, slot: SampleSlot) -> String {
-        self.sampler
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .unsampled += 1;
+        {
+            let mut sampler = self.sampler.lock().unwrap_or_else(PoisonError::into_inner);
+            sampler.pending = sampler.pending.saturating_sub(1);
+            sampler.unsampled += 1;
+        }
         format!(
             "[nyxia-rt-validate] bvh_counter_delta phase={} batch={} unread=batch_wait_failed",
             slot.phase, slot.batch
@@ -141,9 +151,13 @@ impl BvhTelemetryBuffer {
             return self.abandon_sample(slot);
         };
         let mut sampler = self.sampler.lock().unwrap_or_else(PoisonError::into_inner);
-        // Exact only when one shader could have produced the change: nothing unsampled before
-        // this batch and no later batch submitted while it was being read.
-        let exact = shaders.len() == 1 && sampler.unsampled == 0 && sampler.batches == slot.batch;
+        sampler.pending = sampler.pending.saturating_sub(1);
+        // Exact only when one shader could have produced the change: nothing unsampled or unread
+        // beside this batch and no later batch submitted while it was being read.
+        let exact = shaders.len() == 1
+            && sampler.unsampled == 0
+            && sampler.pending == 0
+            && sampler.batches == slot.batch;
         let line = format_counter_delta(
             slot.phase,
             slot.batch,
@@ -165,7 +179,7 @@ impl BvhTelemetryBuffer {
         }
         let current = self.readback();
         let mut sampler = self.sampler.lock().unwrap_or_else(PoisonError::into_inner);
-        sampler.capture_left = CAPTURE_SAMPLE_BATCHES;
+        sampler.capture_left = [CAPTURE_SAMPLE_BATCHES; 2];
         let current = current?;
         let line = format_counter_delta(
             "capture_start",
@@ -314,23 +328,28 @@ mod tests {
     fn sampling_is_bounded_and_reports_unsampled_batches() {
         let host = Arc::new(MockHost::new());
         let buffer = BvhTelemetryBuffer::new_isolated(host);
-        assert!(buffer.take_sample_slot().is_none(), "nothing allocated");
+        assert!(buffer.take_sample_slot(true).is_none(), "nothing allocated");
         assert!(buffer.begin_capture_sampling().is_none());
         buffer.ensure_bda(true).expect("telemetry buffer");
 
         for _ in 0..SESSION_SAMPLE_BATCHES {
-            let slot = buffer.take_sample_slot().expect("session window");
+            let slot = buffer.take_sample_slot(true).expect("session window");
             assert_eq!(slot.phase, "session");
             let line = buffer.sample_batch(slot, &[shader(1, true, 1)]);
             assert!(line.contains(" unsampled_batches=0 exact=true "), "{line}");
         }
-        assert!(buffer.take_sample_slot().is_none());
-        assert!(buffer.take_sample_slot().is_none());
+        assert!(buffer.take_sample_slot(true).is_none());
+        // Traversal batches leave the other allowance alone.
+        let slot = buffer.take_sample_slot(false).expect("builder allowance");
+        let line = buffer.sample_batch(slot, &[shader(2, false, 1)]);
+        assert!(line.contains(" unsampled_batches=1 exact=false "), "{line}");
+        assert!(buffer.take_sample_slot(true).is_none());
+        assert!(buffer.take_sample_slot(true).is_none());
 
         let baseline = buffer.begin_capture_sampling().expect("baseline");
         assert!(baseline.contains("phase=capture_start"));
         assert!(baseline.contains(" unsampled_batches=2 exact=false shaders=[] "));
-        let slot = buffer.take_sample_slot().expect("capture window");
+        let slot = buffer.take_sample_slot(true).expect("capture window");
         assert_eq!(slot.phase, "capture");
         // Two shaders in one batch cannot be told apart.
         let line = buffer.sample_batch(slot, &[shader(1, true, 1), shader(2, false, 3)]);
@@ -340,9 +359,10 @@ mod tests {
             )
         );
         for _ in 1..CAPTURE_SAMPLE_BATCHES {
-            assert!(buffer.take_sample_slot().is_some());
+            assert!(buffer.take_sample_slot(true).is_some());
         }
-        assert!(buffer.take_sample_slot().is_none());
+        assert!(buffer.take_sample_slot(true).is_none());
+        assert!(buffer.take_sample_slot(false).is_some());
         buffer.destroy_after_quiesce();
     }
 
