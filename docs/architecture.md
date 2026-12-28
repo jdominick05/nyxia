@@ -1,6 +1,6 @@
 # Nyxia Architecture
 
-Nyxia is a clean-room `AGPL-3.0-or-later` Xbox Series X|S (Gen9) emulator workspace built in Rust on top of the MIT-licensed [Gantry](https://github.com/jdominick05/gantry) GPU core (pinned in `Cargo.toml` / `Cargo.lock` at `43722bb66936eb0f77f7170782d6e627800e1740`).
+Nyxia is a clean-room `AGPL-3.0-or-later` Xbox Series X|S (Gen9) emulator workspace built in Rust on top of the MIT-licensed [Gantry](https://github.com/jdominick05/gantry) GPU core (pinned in `Cargo.toml` / `Cargo.lock` at `af840949b69e0e730ed4ad0874affe050855827f`).
 
 See [README.md](../README.md) for the player-facing overview, [docs/compatibility.md](compatibility.md) for compatibility status, and [docs/roadmap.md](roadmap.md) for upcoming milestones.
 

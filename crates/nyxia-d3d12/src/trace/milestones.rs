@@ -11,6 +11,36 @@ use super::{d3d12_trace_enabled, take_saturating_trace_budget};
 /// Hard upper bound on in-memory distinct shader digest sets tracked for mesh/amplification PSOs.
 pub const MAX_MESH_PSO_HASH_SET_LEN: usize = 65_536;
 
+/// Totals of the `ShadowArena` submit-time Loop 3 scan (`#1157`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShadowSubmitScanCounts {
+    /// Task-buffer records read again.
+    pub scans: u64,
+    /// Candidate guest VAs those reads held.
+    pub addresses_found: u64,
+    /// Destination ranges moved from guest to shadow ownership.
+    pub ranges_promoted: u64,
+    /// Command lists replayed because of a submit-time scan.
+    pub lists_replayed: u64,
+    /// Records that still held no address, for example because GPU work in flight had not
+    /// written the buffer.
+    pub still_zero: u64,
+    /// Destinations refused by a memory, slab or range bound.
+    pub refusals: u64,
+    /// The part of `refusals` caused by the shadow memory bound.
+    pub memory_refusals: u64,
+    /// Command lists replayed because their VA table predated a submit-time promotion.
+    pub stale_lists: u64,
+    /// Scan records dropped by the per-list bound.
+    pub records_dropped: u64,
+    /// Unreadable buffers and failed shadow allocations, promotions, copies or replays.
+    pub failures: u64,
+    /// Shadow bytes newly allocated.
+    pub bytes_allocated: u64,
+    /// CPU microseconds spent, including the promotion copy wait.
+    pub cpu_us: u64,
+}
+
 /// Thread-safe atomic counters for GPU execution milestones.
 ///
 /// Always active (independent of `NYXIA_TRACE_D3D12`) so `--probe-summary-json` reports accurate
@@ -77,6 +107,31 @@ pub struct GpuExecutionMilestones {
     /// Shadow-aware buffer copies whose `src` split across BOTH `S_shadow` and live guest memory
     /// (`plan.src_shadowed && plan.src_guest_fallback && len > 0`, `#1064`).
     pub diag_shadow_copy_hybrid_splits: AtomicU64,
+    /// Task-buffer records read again. (`#1157`)
+    pub diag_shadow_submit_scan_scans: AtomicU64,
+    /// Candidate guest VAs those reads held. (`#1157`)
+    pub diag_shadow_submit_scan_addresses_found: AtomicU64,
+    /// Destination ranges moved from guest to shadow ownership. (`#1157`)
+    pub diag_shadow_submit_scan_ranges_promoted: AtomicU64,
+    /// Command lists replayed because of a submit-time scan. (`#1157`)
+    pub diag_shadow_submit_scan_lists_replayed: AtomicU64,
+    /// Records that still held no address, for example because GPU work in flight had not
+    /// written the buffer. (`#1157`)
+    pub diag_shadow_submit_scan_still_zero: AtomicU64,
+    /// Destinations refused by a memory, slab or range bound. (`#1157`)
+    pub diag_shadow_submit_scan_refusals: AtomicU64,
+    /// The part of `refusals` caused by the shadow memory bound. (`#1157`)
+    pub diag_shadow_submit_scan_memory_refusals: AtomicU64,
+    /// Command lists replayed because their VA table predated a submit-time promotion. (`#1157`)
+    pub diag_shadow_submit_scan_stale_lists: AtomicU64,
+    /// Scan records dropped by the per-list bound. (`#1157`)
+    pub diag_shadow_submit_scan_records_dropped: AtomicU64,
+    /// Unreadable buffers and failed shadow allocations, promotions, copies or replays. (`#1157`)
+    pub diag_shadow_submit_scan_failures: AtomicU64,
+    /// Shadow bytes newly allocated. (`#1157`)
+    pub diag_shadow_submit_scan_bytes_allocated: AtomicU64,
+    /// CPU microseconds spent, including the promotion copy wait. (`#1157`)
+    pub diag_shadow_submit_scan_cpu_us: AtomicU64,
     pub rt_stage_gated_dispatches_skipped: AtomicU64,
     pub pso_stream_rejects: AtomicU64,
     pub pso_stream_rejects_mesh_stage: AtomicU64,
@@ -143,6 +198,31 @@ pub struct GpuExecutionMilestonesSnapshot {
     pub diag_shadow_copy_src_shadow_hits: u64,
     pub diag_shadow_copy_src_guest_fallbacks: u64,
     pub diag_shadow_copy_hybrid_splits: u64,
+    /// Task-buffer records read again. (`#1157`)
+    pub diag_shadow_submit_scan_scans: u64,
+    /// Candidate guest VAs those reads held. (`#1157`)
+    pub diag_shadow_submit_scan_addresses_found: u64,
+    /// Destination ranges moved from guest to shadow ownership. (`#1157`)
+    pub diag_shadow_submit_scan_ranges_promoted: u64,
+    /// Command lists replayed because of a submit-time scan. (`#1157`)
+    pub diag_shadow_submit_scan_lists_replayed: u64,
+    /// Records that still held no address, for example because GPU work in flight had not
+    /// written the buffer. (`#1157`)
+    pub diag_shadow_submit_scan_still_zero: u64,
+    /// Destinations refused by a memory, slab or range bound. (`#1157`)
+    pub diag_shadow_submit_scan_refusals: u64,
+    /// The part of `refusals` caused by the shadow memory bound. (`#1157`)
+    pub diag_shadow_submit_scan_memory_refusals: u64,
+    /// Command lists replayed because their VA table predated a submit-time promotion. (`#1157`)
+    pub diag_shadow_submit_scan_stale_lists: u64,
+    /// Scan records dropped by the per-list bound. (`#1157`)
+    pub diag_shadow_submit_scan_records_dropped: u64,
+    /// Unreadable buffers and failed shadow allocations, promotions, copies or replays. (`#1157`)
+    pub diag_shadow_submit_scan_failures: u64,
+    /// Shadow bytes newly allocated. (`#1157`)
+    pub diag_shadow_submit_scan_bytes_allocated: u64,
+    /// CPU microseconds spent, including the promotion copy wait. (`#1157`)
+    pub diag_shadow_submit_scan_cpu_us: u64,
     pub rt_stage_gated_dispatches_skipped: u64,
     pub pso_stream_rejects: u64,
     pub pso_stream_rejects_mesh_stage: u64,
@@ -286,6 +366,42 @@ impl GpuExecutionMilestonesSnapshot {
             diag_shadow_copy_hybrid_splits: self
                 .diag_shadow_copy_hybrid_splits
                 .saturating_sub(baseline.diag_shadow_copy_hybrid_splits),
+            diag_shadow_submit_scan_scans: self
+                .diag_shadow_submit_scan_scans
+                .saturating_sub(baseline.diag_shadow_submit_scan_scans),
+            diag_shadow_submit_scan_addresses_found: self
+                .diag_shadow_submit_scan_addresses_found
+                .saturating_sub(baseline.diag_shadow_submit_scan_addresses_found),
+            diag_shadow_submit_scan_ranges_promoted: self
+                .diag_shadow_submit_scan_ranges_promoted
+                .saturating_sub(baseline.diag_shadow_submit_scan_ranges_promoted),
+            diag_shadow_submit_scan_lists_replayed: self
+                .diag_shadow_submit_scan_lists_replayed
+                .saturating_sub(baseline.diag_shadow_submit_scan_lists_replayed),
+            diag_shadow_submit_scan_still_zero: self
+                .diag_shadow_submit_scan_still_zero
+                .saturating_sub(baseline.diag_shadow_submit_scan_still_zero),
+            diag_shadow_submit_scan_refusals: self
+                .diag_shadow_submit_scan_refusals
+                .saturating_sub(baseline.diag_shadow_submit_scan_refusals),
+            diag_shadow_submit_scan_memory_refusals: self
+                .diag_shadow_submit_scan_memory_refusals
+                .saturating_sub(baseline.diag_shadow_submit_scan_memory_refusals),
+            diag_shadow_submit_scan_stale_lists: self
+                .diag_shadow_submit_scan_stale_lists
+                .saturating_sub(baseline.diag_shadow_submit_scan_stale_lists),
+            diag_shadow_submit_scan_records_dropped: self
+                .diag_shadow_submit_scan_records_dropped
+                .saturating_sub(baseline.diag_shadow_submit_scan_records_dropped),
+            diag_shadow_submit_scan_failures: self
+                .diag_shadow_submit_scan_failures
+                .saturating_sub(baseline.diag_shadow_submit_scan_failures),
+            diag_shadow_submit_scan_bytes_allocated: self
+                .diag_shadow_submit_scan_bytes_allocated
+                .saturating_sub(baseline.diag_shadow_submit_scan_bytes_allocated),
+            diag_shadow_submit_scan_cpu_us: self
+                .diag_shadow_submit_scan_cpu_us
+                .saturating_sub(baseline.diag_shadow_submit_scan_cpu_us),
             rt_stage_gated_dispatches_skipped: self
                 .rt_stage_gated_dispatches_skipped
                 .saturating_sub(baseline.rt_stage_gated_dispatches_skipped),
@@ -367,6 +483,18 @@ impl GpuExecutionMilestones {
             diag_shadow_copy_src_shadow_hits: AtomicU64::new(0),
             diag_shadow_copy_src_guest_fallbacks: AtomicU64::new(0),
             diag_shadow_copy_hybrid_splits: AtomicU64::new(0),
+            diag_shadow_submit_scan_scans: AtomicU64::new(0),
+            diag_shadow_submit_scan_addresses_found: AtomicU64::new(0),
+            diag_shadow_submit_scan_ranges_promoted: AtomicU64::new(0),
+            diag_shadow_submit_scan_lists_replayed: AtomicU64::new(0),
+            diag_shadow_submit_scan_still_zero: AtomicU64::new(0),
+            diag_shadow_submit_scan_refusals: AtomicU64::new(0),
+            diag_shadow_submit_scan_memory_refusals: AtomicU64::new(0),
+            diag_shadow_submit_scan_stale_lists: AtomicU64::new(0),
+            diag_shadow_submit_scan_records_dropped: AtomicU64::new(0),
+            diag_shadow_submit_scan_failures: AtomicU64::new(0),
+            diag_shadow_submit_scan_bytes_allocated: AtomicU64::new(0),
+            diag_shadow_submit_scan_cpu_us: AtomicU64::new(0),
             rt_stage_gated_dispatches_skipped: AtomicU64::new(0),
             pso_stream_rejects: AtomicU64::new(0),
             pso_stream_rejects_mesh_stage: AtomicU64::new(0),
@@ -446,6 +574,42 @@ impl GpuExecutionMilestones {
             diag_shadow_copy_hybrid_splits: self
                 .diag_shadow_copy_hybrid_splits
                 .load(Ordering::Acquire),
+            diag_shadow_submit_scan_scans: self
+                .diag_shadow_submit_scan_scans
+                .load(Ordering::Acquire),
+            diag_shadow_submit_scan_addresses_found: self
+                .diag_shadow_submit_scan_addresses_found
+                .load(Ordering::Acquire),
+            diag_shadow_submit_scan_ranges_promoted: self
+                .diag_shadow_submit_scan_ranges_promoted
+                .load(Ordering::Acquire),
+            diag_shadow_submit_scan_lists_replayed: self
+                .diag_shadow_submit_scan_lists_replayed
+                .load(Ordering::Acquire),
+            diag_shadow_submit_scan_still_zero: self
+                .diag_shadow_submit_scan_still_zero
+                .load(Ordering::Acquire),
+            diag_shadow_submit_scan_refusals: self
+                .diag_shadow_submit_scan_refusals
+                .load(Ordering::Acquire),
+            diag_shadow_submit_scan_memory_refusals: self
+                .diag_shadow_submit_scan_memory_refusals
+                .load(Ordering::Acquire),
+            diag_shadow_submit_scan_stale_lists: self
+                .diag_shadow_submit_scan_stale_lists
+                .load(Ordering::Acquire),
+            diag_shadow_submit_scan_records_dropped: self
+                .diag_shadow_submit_scan_records_dropped
+                .load(Ordering::Acquire),
+            diag_shadow_submit_scan_failures: self
+                .diag_shadow_submit_scan_failures
+                .load(Ordering::Acquire),
+            diag_shadow_submit_scan_bytes_allocated: self
+                .diag_shadow_submit_scan_bytes_allocated
+                .load(Ordering::Acquire),
+            diag_shadow_submit_scan_cpu_us: self
+                .diag_shadow_submit_scan_cpu_us
+                .load(Ordering::Acquire),
             rt_stage_gated_dispatches_skipped: self
                 .rt_stage_gated_dispatches_skipped
                 .load(Ordering::Acquire),
@@ -522,6 +686,30 @@ impl GpuExecutionMilestones {
         self.diag_shadow_copy_src_guest_fallbacks
             .store(0, Ordering::Release);
         self.diag_shadow_copy_hybrid_splits
+            .store(0, Ordering::Release);
+        self.diag_shadow_submit_scan_scans
+            .store(0, Ordering::Release);
+        self.diag_shadow_submit_scan_addresses_found
+            .store(0, Ordering::Release);
+        self.diag_shadow_submit_scan_ranges_promoted
+            .store(0, Ordering::Release);
+        self.diag_shadow_submit_scan_lists_replayed
+            .store(0, Ordering::Release);
+        self.diag_shadow_submit_scan_still_zero
+            .store(0, Ordering::Release);
+        self.diag_shadow_submit_scan_refusals
+            .store(0, Ordering::Release);
+        self.diag_shadow_submit_scan_memory_refusals
+            .store(0, Ordering::Release);
+        self.diag_shadow_submit_scan_stale_lists
+            .store(0, Ordering::Release);
+        self.diag_shadow_submit_scan_records_dropped
+            .store(0, Ordering::Release);
+        self.diag_shadow_submit_scan_failures
+            .store(0, Ordering::Release);
+        self.diag_shadow_submit_scan_bytes_allocated
+            .store(0, Ordering::Release);
+        self.diag_shadow_submit_scan_cpu_us
             .store(0, Ordering::Release);
         self.rt_stage_gated_dispatches_skipped
             .store(0, Ordering::Release);
@@ -879,6 +1067,67 @@ pub fn record_diag_shadow_refresh() {
     GPU_MILESTONES
         .diag_shadow_refreshes
         .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Add one submit-time Loop 3 scan's totals (`#1157`).
+pub fn record_diag_shadow_submit_scan(counts: &ShadowSubmitScanCounts) {
+    for (counter, value) in [
+        (&GPU_MILESTONES.diag_shadow_submit_scan_scans, counts.scans),
+        (
+            &GPU_MILESTONES.diag_shadow_submit_scan_addresses_found,
+            counts.addresses_found,
+        ),
+        (
+            &GPU_MILESTONES.diag_shadow_submit_scan_ranges_promoted,
+            counts.ranges_promoted,
+        ),
+        (
+            &GPU_MILESTONES.diag_shadow_submit_scan_lists_replayed,
+            counts.lists_replayed,
+        ),
+        (
+            &GPU_MILESTONES.diag_shadow_submit_scan_still_zero,
+            counts.still_zero,
+        ),
+        (
+            &GPU_MILESTONES.diag_shadow_submit_scan_refusals,
+            counts.refusals,
+        ),
+        (
+            &GPU_MILESTONES.diag_shadow_submit_scan_memory_refusals,
+            counts.memory_refusals,
+        ),
+        (
+            &GPU_MILESTONES.diag_shadow_submit_scan_stale_lists,
+            counts.stale_lists,
+        ),
+        (
+            &GPU_MILESTONES.diag_shadow_submit_scan_records_dropped,
+            counts.records_dropped,
+        ),
+        (
+            &GPU_MILESTONES.diag_shadow_submit_scan_failures,
+            counts.failures,
+        ),
+        (
+            &GPU_MILESTONES.diag_shadow_submit_scan_bytes_allocated,
+            counts.bytes_allocated,
+        ),
+        (
+            &GPU_MILESTONES.diag_shadow_submit_scan_cpu_us,
+            counts.cpu_us,
+        ),
+    ] {
+        counter.fetch_add(value, Ordering::Relaxed);
+    }
+}
+
+/// Count one scan record dropped by the per-list bound (`#1157`).
+pub fn record_diag_shadow_submit_scan_dropped() {
+    record_diag_shadow_submit_scan(&ShadowSubmitScanCounts {
+        records_dropped: 1,
+        ..ShadowSubmitScanCounts::default()
+    });
 }
 
 /// Increment `diag_shadow_overshoot_writes` (`#1015`, synthetic bounded verification only).

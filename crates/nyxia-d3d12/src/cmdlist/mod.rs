@@ -1259,6 +1259,34 @@ impl CommandListState {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn pending_va_table_upload_versions_for_test(&self) -> Vec<u64> {
+        self.recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pending_va_table_uploads
+            .iter()
+            .map(|upload| upload.binding.header.version)
+            .collect()
+    }
+
+    /// Drop what only the originally recorded segments could publish, after their replacement
+    /// by replayed segments was submitted: their VA-table copies never ran, and their RT
+    /// timestamp slots have no replay operation to write them (`#1157`).
+    pub(crate) fn discard_recorded_uploads_after_replay(&self) {
+        let (uploads, timestamps) = {
+            let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+            (
+                std::mem::take(&mut guard.pending_va_table_uploads),
+                std::mem::take(&mut guard.recorded_rt_timestamps),
+            )
+        };
+        drop(uploads);
+        if let Some(collector) = self.rt_timestamps.as_ref() {
+            collector.release_unsubmitted_slots(&timestamps);
+        }
+    }
+
     /// Return whether this command list carries recorded internal RT GPU timestamp slots
     /// awaiting submission fence tracking (`#937`).
     pub(crate) fn has_recorded_rt_timestamps(&self) -> bool {
@@ -2358,6 +2386,8 @@ fn new_command_list_with_vtbl_and_allocator(
         compute_pso_bvh_telemetry_root_param: None,
         recorded_rt_timestamps: Vec::new(),
         pending_va_table_uploads: Vec::new(),
+        loop3_scans: Default::default(),
+        oldest_va_table_shadow_generation: None,
         last_va_table_binding: None,
         last_shadow_safe_va_table_binding: None,
         bound_va_table_state: None,
@@ -2663,6 +2693,8 @@ unsafe fn cmd_reset_inner(
         rec.pending_query_resolves.clear();
         rec.bound_table_ranges.clear();
         rec.pending_va_table_uploads.clear();
+        rec.loop3_scans.clear();
+        rec.oldest_va_table_shadow_generation = None;
         rec.last_va_table_binding = None;
         rec.last_shadow_safe_va_table_binding = None;
         rec.bound_va_table_state = None;

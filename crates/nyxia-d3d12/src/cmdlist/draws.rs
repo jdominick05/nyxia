@@ -134,6 +134,7 @@ pub(super) fn bind_prepared_va_table_for_mesh_draw(
                     shadow_safe: prepared.shadow_safe,
                 });
                 rec.bound_va_table_state = Some(state_key);
+                rec.note_va_table_bound(prepared.binding.shadow_generation);
             }
             Err(e) => {
                 let reason = crate::trace::classify_host_pipeline_error(&e);
@@ -1053,10 +1054,7 @@ pub(super) unsafe fn cmd_dispatch_inner(
     match &r {
         Ok(()) => {
             let active_sa = obj.state.shadow_arena().map(Arc::as_ref);
-            pending_written.commit(
-                active_sa,
-                obj.state.rt_control.diag_shadow_anchors_enabled(),
-            );
+            pending_written.commit(&mut rec, active_sa);
             if shadow_mode && (rec.compute_pso_uses_va_translated_bda || admitted_via_shadow) {
                 let kind = if rec.compute_pso_uses_va_translated_bda {
                     crate::rt_control::RtPassKind::from_bvh_flag(

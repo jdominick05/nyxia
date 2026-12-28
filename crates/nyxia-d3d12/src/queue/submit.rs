@@ -409,11 +409,12 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
     }
     // Reconcile coherent zero-copy UMA CPU writes over active `Shadow` 4 KiB pages at submit
     // boundary (`#1066`, zero-cost atomic fast path when no shadows exist).
-    if let Some(sa) = obj
+    let submit_arena = obj
         .state
         .upload_tracker
         .shadow_arena()
-        .and_then(|w| w.upgrade())
+        .and_then(|w| w.upgrade());
+    if let Some(sa) = submit_arena.as_deref()
         && sa.has_any()
     {
         sa.advance_reconcile_epoch();
@@ -421,21 +422,54 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
     }
     // SAFETY: Caller passes `num_command_lists` valid `ID3D12GraphicsCommandList` pointers.
     let slice = unsafe { std::slice::from_raw_parts(command_lists, num_command_lists as usize) };
+    // Submit-time Loop 3 scan (`#1157`), before any list is materialized. One atomic load when
+    // no list holds a scan record.
+    let mut submit_scan = None;
+    if let Some(sa) = submit_arena.as_deref() {
+        // SAFETY: Caller passes valid command-list pointers, and no recording, timeline or
+        // heap-gate lock is held here.
+        let scanned = unsafe {
+            crate::cmdlist::shadow_arena::run_submit_scans(sa, slice, |copy_cmd, timeout| {
+                submit_and_wait_queue_copy_cmd(obj, copy_cmd, timeout).map(|_| ())
+            })
+        };
+        match scanned {
+            Ok(batch) => submit_scan = batch,
+            Err(error) => {
+                mark_queue_device_lost(obj);
+                report_queue_diag_failure(
+                    QueueDiagOperation::ExecuteCommandLists,
+                    QueueDiagStage::ShadowPreSubmitFlush,
+                    obj.state.desc,
+                    num_command_lists,
+                    0,
+                    None,
+                    None,
+                    &error,
+                );
+                return;
+            }
+        }
+    }
     let mut ids = Vec::new();
     let mut validated_lists: Vec<&ID3D12GraphicsCommandList> = Vec::with_capacity(slice.len());
+    // Whether each validated list runs replayed segments instead of its recorded ones.
+    let mut replayed: Vec<bool> = Vec::with_capacity(slice.len());
     let mut pending_replays: Vec<(
         &ID3D12GraphicsCommandList,
         Vec<gantry_host_api::CommandListId>,
     )> = Vec::new();
     let mut pending_replay_va_uploads: Vec<crate::cmdlist::VaTableUpload> = Vec::new();
     let mut pending_replay_epochs: Vec<crate::cmdlist::ReplayEpochPinGuard> = Vec::new();
-    let mut any_resubmitted = false;
+    let mut any_resubmitted;
+    // Lists replayed only because of the submit-time Loop 3 scan.
+    let mut scan_replays;
     // Frame-inspector pass-boundary sample groups per validated list (aligned with
     // `validated_lists`); any group still pending when this function returns without having been
     // harvested (failed materialize/submit) is discarded together with its staging buffers.
     let mut boundary_groups: Vec<Option<u64>> = Vec::with_capacity(slice.len());
-    let mut boundary_guard =
-        crate::frame_inspect::PendingBoundaryGuard::new(Arc::clone(&obj.state.host));    let destroy_pending_replays = |pending: Vec<(
+    let mut boundary_guard;
+    let destroy_pending_replays = |pending: Vec<(
         &ID3D12GraphicsCommandList,
         Vec<gantry_host_api::CommandListId>,
     )>| {
@@ -445,65 +479,102 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             }
         }
     };
-    for (idx, &ptr) in slice.iter().enumerate() {
-        // SAFETY: Valid `ID3D12GraphicsCommandList` pointer.
-        let Some(cl) = (unsafe { ID3D12GraphicsCommandList::from_raw(ptr) }) else {
-            destroy_pending_replays(pending_replays);
-            crate::trace::trace_queue_cmdlist_skipped(
-                "null_or_invalid_cmdlist",
-                idx as u32,
-                num_command_lists,
-            );
-            return;
-        };
-        let Some((segs, resubmitted)) = cl.state.collect_closed_segments_with_resubmit() else {
-            destroy_pending_replays(pending_replays);
-            crate::trace::trace_queue_cmdlist_skipped("not_closed", idx as u32, num_command_lists);
-            return;
-        };
-        let dup_in_batch = validated_lists.iter().any(|prev| std::ptr::eq(*prev, cl));
-        let needs_resubmit_replay = resubmitted || dup_in_batch;
-        // Watched frame captures replay every list so the inspector can inject pass-boundary
-        // copies (`NYXIA_FRAME_INSPECT_WATCH_TEX_IDS`); a no-op when the watch list is empty.
-        let needs_replay = needs_resubmit_replay
-            || (crate::frame_inspect::is_capturing()
-                && crate::frame_inspect::has_watched_textures());
-        any_resubmitted |= needs_resubmit_replay;
-        validated_lists.push(cl);
-        if needs_replay {
-            match cl.state.materialize_replay_segments_for_submit_with_va() {
-                Ok((replay_ids, boundary_group, replay_va_uploads, replay_epoch_guard)) => {
-                    pending_replay_va_uploads.extend(replay_va_uploads);
-                    pending_replay_epochs.push(replay_epoch_guard);
-                    boundary_groups.push(boundary_group);
-                    if let Some(group) = boundary_group {
-                        boundary_guard.push(group);
+    // Runs a second time only after a replay failure undid this call's submit-time promotions.
+    'materialize: loop {
+        ids.clear();
+        validated_lists.clear();
+        replayed.clear();
+        pending_replay_va_uploads.clear();
+        pending_replay_epochs.clear();
+        boundary_groups.clear();
+        any_resubmitted = false;
+        scan_replays = 0u64;
+        boundary_guard =
+            crate::frame_inspect::PendingBoundaryGuard::new(Arc::clone(&obj.state.host));
+        for (idx, &ptr) in slice.iter().enumerate() {
+            // SAFETY: Valid `ID3D12GraphicsCommandList` pointer.
+            let Some(cl) = (unsafe { ID3D12GraphicsCommandList::from_raw(ptr) }) else {
+                destroy_pending_replays(pending_replays);
+                crate::trace::trace_queue_cmdlist_skipped(
+                    "null_or_invalid_cmdlist",
+                    idx as u32,
+                    num_command_lists,
+                );
+                return;
+            };
+            let Some((segs, resubmitted)) = cl.state.collect_closed_segments_with_resubmit() else {
+                destroy_pending_replays(pending_replays);
+                crate::trace::trace_queue_cmdlist_skipped(
+                    "not_closed",
+                    idx as u32,
+                    num_command_lists,
+                );
+                return;
+            };
+            let dup_in_batch = validated_lists.iter().any(|prev| std::ptr::eq(*prev, cl));
+            let needs_resubmit_replay = resubmitted || dup_in_batch;
+            // Watched frame captures replay every list so the inspector can inject pass-boundary
+            // copies (`NYXIA_FRAME_INSPECT_WATCH_TEX_IDS`); a no-op when the watch list is empty.
+            let scan_replay = submit_scan
+                .as_ref()
+                .is_some_and(|scan| scan.forces_replay(idx));
+            scan_replays += u64::from(scan_replay && !needs_resubmit_replay);
+            let needs_replay = needs_resubmit_replay
+                || scan_replay
+                || (crate::frame_inspect::is_capturing()
+                    && crate::frame_inspect::has_watched_textures());
+            any_resubmitted |= needs_resubmit_replay;
+            validated_lists.push(cl);
+            replayed.push(needs_replay);
+            if needs_replay {
+                match cl.state.materialize_replay_segments_for_submit_with_va() {
+                    Ok((replay_ids, boundary_group, replay_va_uploads, replay_epoch_guard)) => {
+                        pending_replay_va_uploads.extend(replay_va_uploads);
+                        pending_replay_epochs.push(replay_epoch_guard);
+                        boundary_groups.push(boundary_group);
+                        if let Some(group) = boundary_group {
+                            boundary_guard.push(group);
+                        }
+                        if !replay_ids.is_empty() {
+                            ids.extend(replay_ids.iter().copied());
+                            pending_replays.push((cl, replay_ids));
+                        }
                     }
-                    if !replay_ids.is_empty() {
-                        ids.extend(replay_ids.iter().copied());
-                        pending_replays.push((cl, replay_ids));
+                    Err(error) => {
+                        let segments_so_far = ids.len();
+                        destroy_pending_replays(std::mem::take(&mut pending_replays));
+                        // Undo the submit-time step and submit what would have run without it.
+                        if let Some(scan) = submit_scan.take()
+                            && let Some(sa) = submit_arena.as_deref()
+                        {
+                            scan.revert(sa);
+                            continue 'materialize;
+                        }
+                        report_queue_diag_failure(
+                            QueueDiagOperation::ExecuteCommandLists,
+                            QueueDiagStage::Replay,
+                            obj.state.desc,
+                            num_command_lists,
+                            segments_so_far,
+                            None,
+                            Some(true),
+                            &error,
+                        );
+                        return;
                     }
                 }
-                Err(error) => {
-                    let segments_so_far = ids.len();
-                    destroy_pending_replays(pending_replays);
-                    report_queue_diag_failure(
-                        QueueDiagOperation::ExecuteCommandLists,
-                        QueueDiagStage::Replay,
-                        obj.state.desc,
-                        num_command_lists,
-                        segments_so_far,
-                        None,
-                        Some(true),
-                        &error,
-                    );
-                    return;
-                }
+            } else {
+                boundary_groups.push(None);
+                ids.extend(segs);
             }
-        } else {
-            boundary_groups.push(None);
-            ids.extend(segs);
         }
+        break;
+    }
+    if scan_replays > 0 {
+        crate::trace::record_diag_shadow_submit_scan(&crate::trace::ShadowSubmitScanCounts {
+            lists_replayed: scan_replays,
+            ..crate::trace::ShadowSubmitScanCounts::default()
+        });
     }
     if !ids.is_empty() {
         if obj.state.device_origin == DeviceOrigin::Xbox {
@@ -1024,10 +1095,12 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                         );
                     }
                     drop(_reconcile_read_guard);
-                    for cl in &validated_lists {
+                    for (cl, &was_replayed) in validated_lists.iter().zip(&replayed) {
                         cl.state
                             .transition_recording_epoch_to_submitted(&tl.reaper, ticket);
-                        cl.state.commit_rt_timestamps_for_submit(&tl.reaper, ticket);
+                        if !was_replayed {
+                            cl.state.commit_rt_timestamps_for_submit(&tl.reaper, ticket);
+                        }
                     }
                     for replay_epoch in pending_replay_epochs.drain(..) {
                         replay_epoch.transition_to_submitted(&tl.reaper, ticket);
@@ -1035,8 +1108,17 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     // Publish any device-local VA->BDA table uploads strictly AFTER
                     // `HostGpu::submit` succeeds and the submission ticket is recorded (`#933`
                     // / `#934`).
-                    for cl in &validated_lists {
-                        cl.state.commit_pending_va_table_uploads();
+                    for (cl, &was_replayed) in validated_lists.iter().zip(&replayed) {
+                        if !was_replayed {
+                            cl.state.commit_pending_va_table_uploads();
+                        }
+                    }
+                    // Only after every submitted recorded segment has published: a list twice
+                    // in one batch runs both its recorded segments and a replay.
+                    for (cl, &was_replayed) in validated_lists.iter().zip(&replayed) {
+                        if was_replayed {
+                            cl.state.discard_recorded_uploads_after_replay();
+                        }
                     }
                     for upload in pending_replay_va_uploads {
                         upload.commit_after_submit();
@@ -1259,7 +1341,11 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 // accepted by the host, in batch order, so unsubmitted/reset/failed command lists
                 // never corrupt the state observed by `Unmap` or `flush_all_mapped`.
                 for (list_idx, cl) in validated_lists.iter().enumerate() {
-                    cl.state.commit_pending_va_table_uploads();
+                    if replayed[list_idx] {
+                        cl.state.discard_recorded_uploads_after_replay();
+                    } else {
+                        cl.state.commit_pending_va_table_uploads();
+                    }
                     cl.state.apply_xbox_texture_state_transitions();
                     cl.state.apply_texture_state_transitions();
                     if crate::frame_inspect::is_capturing() {

@@ -1128,10 +1128,7 @@ fn execute_single_arg_dispatch(
             Ok(()) => {
                 if let Some(pw) = pending_written.take() {
                     let active_sa = obj.state.shadow_arena().map(Arc::as_ref);
-                    pw.commit(
-                        active_sa,
-                        obj.state.rt_control.diag_shadow_anchors_enabled(),
-                    );
+                    pw.commit(&mut rec, active_sa);
                     if shadow_mode
                         && (rec.compute_pso_uses_va_translated_bda || admitted_via_shadow)
                     {
@@ -1222,10 +1219,7 @@ fn execute_single_arg_dispatch(
         Ok(()) => {
             if let Some(pw) = pending_written.take() {
                 let active_sa = obj.state.shadow_arena().map(Arc::as_ref);
-                pw.commit(
-                    active_sa,
-                    obj.state.rt_control.diag_shadow_anchors_enabled(),
-                );
+                pw.commit(&mut rec, active_sa);
                 if shadow_mode && (rec.compute_pso_uses_va_translated_bda || admitted_via_shadow) {
                     let kind = if rec.compute_pso_uses_va_translated_bda {
                         crate::rt_control::RtPassKind::from_bvh_flag(
@@ -1362,10 +1356,7 @@ fn execute_single_arg_dispatch(
                     Ok(()) => {
                         if let Some(pw) = pending_written.take() {
                             let active_sa = obj.state.shadow_arena().map(Arc::as_ref);
-                            pw.commit(
-                                active_sa,
-                                obj.state.rt_control.diag_shadow_anchors_enabled(),
-                            );
+                            pw.commit(&mut rec, active_sa);
                             if shadow_mode
                                 && (rec.compute_pso_uses_va_translated_bda || admitted_via_shadow)
                             {

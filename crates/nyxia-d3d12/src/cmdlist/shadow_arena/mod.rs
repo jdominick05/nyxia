@@ -13,6 +13,9 @@
 //!     shadow chunks`) with pre-copy and post-copy visibility barriers before promoting.
 //!   - [`PromoteMode::FullOverwrite`] skips pre-copy (`CopyBuffer` dst, full `ClearUAV`) while
 //!     still copying any `max_ranges` cap-merge gaps.
+//! - Destinations named by a task buffer only after `Dispatch()` are promoted at
+//!   `ExecuteCommandLists` by the submit-time scan (`#1157`), which replays the affected lists and
+//!   bounds the shadow memory it allocates ([`MAX_SUBMIT_SCAN_SHADOW_BYTES`]).
 //! - **Shadow writes are NEVER copied back to live guest CPU memory.**
 //! - Explicit API CPU writes (`Unmap`, `GuestVaSync` / `ShadowBacking` upload flushes,
 //!   `write_readback_bytes`, deferred `PendingGuestUmaCopy`) call
@@ -29,12 +32,14 @@
 //!   `DeferredBufferReaper` timeline (never destroying live GPU buffers synchronously).
 
 mod copy_plan;
+pub(in crate::cmdlist) mod deferred_scan;
 mod diag;
 mod late_write;
 mod ledger;
 mod owner;
 mod ownership;
 mod reconcile;
+mod submit_scan;
 
 use std::time::Duration;
 
@@ -94,6 +99,7 @@ pub(crate) use late_write::{
 };
 pub(crate) use ledger::walk_shadow_arenas;
 pub use ledger::{ShadowArenaWalk, ShadowOriginWalk};
+pub use owner::MAX_SUBMIT_SCAN_SHADOW_BYTES;
 pub use owner::{
     MutatingShadowSubrange, ShadowArenaEnsureOutcome, ShadowArenaEntry, ShadowArenaOwner,
     ShadowChunk, ShadowResolveError, ShadowVaOverride, SyntheticCanaryCheck,
@@ -111,3 +117,4 @@ pub(crate) use reconcile::{
     SubmitHeapReconcileOutcome, reconcile_heaps_for_shadow, reconcile_heaps_for_submit,
     record_heap_submit_ticket,
 };
+pub(crate) use submit_scan::run_submit_scans;

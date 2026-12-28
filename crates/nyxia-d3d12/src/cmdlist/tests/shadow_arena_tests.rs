@@ -3015,6 +3015,19 @@ struct ShadowHookHost {
     create_buffer_hook: Mutex<Option<Box<dyn FnMut() + Send>>>,
     create_buffer_error: Mutex<Option<GpuError>>,
     copy_buffer_error: Mutex<Option<GpuError>>,
+    events: Mutex<Vec<HookEvent>>,
+    /// Sizes `buffer_desc` reports in place of the real ones.
+    size_overrides: Mutex<HashMap<BufferId, u64>>,
+    /// Fail the next `end_command_list` of a non-copy list.
+    fail_next_direct_end: AtomicBool,
+}
+
+/// Host calls in order, for submit-time scan tests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HookEvent {
+    Copy(CommandListId, BufferCopy),
+    Dispatch(CommandListId),
+    Submit(Vec<CommandListId>),
 }
 
 impl ShadowHookHost {
@@ -3039,7 +3052,14 @@ impl ShadowHookHost {
             create_buffer_hook: Mutex::new(None),
             create_buffer_error: Mutex::new(None),
             copy_buffer_error: Mutex::new(None),
+            events: Mutex::new(Vec::new()),
+            size_overrides: Mutex::new(HashMap::new()),
+            fail_next_direct_end: AtomicBool::new(false),
         }
+    }
+
+    fn push_event(&self, event: HookEvent) {
+        self.events.lock().unwrap().push(event);
     }
 }
 
@@ -3069,7 +3089,11 @@ impl HostGpu for ShadowHookHost {
         self.inner.destroy_buffer(buffer);
     }
     fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
-        self.inner.buffer_desc(buffer)
+        let mut desc = self.inner.buffer_desc(buffer)?;
+        if let Some(&size) = self.size_overrides.lock().unwrap().get(&buffer) {
+            desc.size = size;
+        }
+        Ok(desc)
     }
     fn buffer_address(&self, buffer: BufferId) -> GpuResult<gantry_host_api::resource::GpuAddress> {
         if let Some(&addr) = self.bda_overrides.lock().unwrap().get(&buffer) {
@@ -3180,6 +3204,15 @@ impl HostGpu for ShadowHookHost {
         if let Some(err) = self.end_cmd_error.lock().unwrap().take() {
             return Err(err);
         }
+        let is_copy = self
+            .created_cmd_kinds
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|&(id, kind)| id == list && kind == CommandListKind::Copy);
+        if !is_copy && self.fail_next_direct_end.swap(false, Ordering::AcqRel) {
+            return Err(GpuError::OutOfMemory);
+        }
         self.inner.end_command_list(list)
     }
     fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
@@ -3193,6 +3226,7 @@ impl HostGpu for ShadowHookHost {
             return Err(err);
         }
         self.copied_buffers.lock().unwrap().push(*copy);
+        self.push_event(HookEvent::Copy(list, *copy));
         self.inner.copy_buffer(list, copy)
     }
     fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
@@ -3321,7 +3355,16 @@ impl HostGpu for ShadowHookHost {
     }
     fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
         self.dispatches.lock().unwrap().push((list, args));
+        self.push_event(HookEvent::Dispatch(list));
         self.inner.dispatch(list, args)
+    }
+    fn dispatch_indirect(
+        &self,
+        list: CommandListId,
+        _address: gantry_host_api::resource::GpuAddress,
+    ) -> GpuResult<()> {
+        self.push_event(HookEvent::Dispatch(list));
+        Ok(())
     }
     fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
         self.inner.create_fence(initial_value)
@@ -3340,6 +3383,7 @@ impl HostGpu for ShadowHookHost {
         if let Some(err) = self.submit_error.lock().unwrap().take() {
             return Err(err);
         }
+        self.push_event(HookEvent::Submit(desc.command_lists.to_vec()));
         self.inner.submit(desc)
     }
     fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
@@ -14235,7 +14279,10 @@ const UPLOAD_SLAB_BYTES: u64 = 64 * 1024;
 
 impl CommittedUploadFixture {
     fn new() -> Self {
-        let host: Arc<dyn HostGpu> = Arc::new(gantry_host_api::mock::MockHost::new());
+        Self::with_host(Arc::new(gantry_host_api::mock::MockHost::new()))
+    }
+
+    fn with_host(host: Arc<dyn HostGpu>) -> Self {
         let mut dev_ptr: *mut c_void = std::ptr::null_mut();
         let hr = unsafe {
             crate::device::d3d12_create_device(
@@ -14740,4 +14787,736 @@ fn shadow_arena_loop3_reads_inline_upload_chunk_cpu_memory_before_close() {
         cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None);
     }
     assert!(shadow_arena.has_current_shadow(dst));
+}
+
+/// A device on [`ShadowHookHost`] with a mapped task ring and a queue (`#1157`).
+struct SubmitScanFixture {
+    hook: Arc<ShadowHookHost>,
+    fx: CommittedUploadFixture,
+    queue: ComPtr<crate::queue::ID3D12CommandQueue>,
+    ring: ComPtr<crate::resource::ID3D12Resource>,
+    ring_va: u64,
+    mapped: *mut u8,
+}
+
+type TestList = ComPtr<crate::cmdlist::ID3D12GraphicsCommandList>;
+
+/// Ring offset of the task buffer every list here binds.
+const TASKS_AT: u64 = 640;
+
+impl SubmitScanFixture {
+    fn new() -> Self {
+        let hook = Arc::new(ShadowHookHost::new());
+        let fx = CommittedUploadFixture::with_host(hook.clone());
+        fx.dev
+            .state
+            .rt_control
+            .set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
+        let (ring, _, ring_va, mapped) = fx.mapped_upload();
+        let desc = crate::types::D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            priority: 0,
+            flags: 0,
+            node_mask: 0,
+        };
+        let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe {
+            ((*fx.dev.vtbl).create_command_queue)(
+                fx.dev.as_void_ptr(),
+                &desc,
+                &crate::com::IID_ID3D12COMMAND_QUEUE,
+                &mut queue_ptr,
+            )
+        };
+        assert_eq!(hr, S_OK);
+        let queue =
+            unsafe { ComPtr::from_raw_owned(queue_ptr as *mut crate::queue::ID3D12CommandQueue) };
+        Self {
+            hook,
+            fx,
+            queue,
+            ring,
+            ring_va,
+            mapped,
+        }
+    }
+
+    /// Store a destination VA in task `task` of the bound task buffer.
+    fn fill(&self, task: u64, va: u64) {
+        let _keep_mapped = &self.ring;
+        store_va(self.mapped, TASKS_AT + task * 40, va);
+    }
+
+    /// An open list with a VA-translated compute PSO that writes through its task buffer.
+    fn list(&self) -> TestList {
+        let dev = self.fx.dev.as_void_ptr();
+        let mut alloc_ptr: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe {
+            ((*self.fx.dev.vtbl).create_command_allocator)(
+                dev,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                &crate::com::IID_ID3D12COMMAND_ALLOCATOR,
+                &mut alloc_ptr,
+            )
+        };
+        assert_eq!(hr, S_OK);
+        let mut list_ptr: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe {
+            ((*self.fx.dev.vtbl).create_command_list)(
+                dev,
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                alloc_ptr,
+                std::ptr::null_mut(),
+                &crate::com::IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut list_ptr,
+            )
+        };
+        assert_eq!(hr, S_OK);
+        let cl = unsafe {
+            ComPtr::from_raw_owned(list_ptr as *mut crate::cmdlist::ID3D12GraphicsCommandList)
+        };
+        self.bind(&cl);
+        cl
+    }
+
+    fn bind(&self, cl: &TestList) {
+        let host_params = [
+            gantry_host_api::pipeline::RootParameter::Srv {
+                shader_register: 0,
+                register_space: 0,
+            },
+            gantry_host_api::pipeline::RootParameter::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 8,
+            },
+        ];
+        let (rs, pso) = make_dummy_compute_pipeline(
+            &self.fx.host,
+            &cl.state.deferred_host_handle_reaper,
+            &host_params,
+        );
+        let root_params = vec![
+            RootParamMeta::Srv {
+                shader_register: 0,
+                register_space: 0,
+            },
+            RootParamMeta::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 8,
+            },
+        ];
+        {
+            let mut rec = cl.state.recording.lock().unwrap();
+            rec.is_xbox = true;
+            rec.retain_root_signature(&rs);
+            rec.compute_pso = Some(pso);
+            rec.compute_workgroup_size = [2, 1, 1];
+            rec.compute_root.params = root_params.clone();
+            rec.compute_root.pso_params = Some(Arc::new(root_params));
+            rec.compute_pso_uses_va_translated_bda = true;
+            rec.compute_pso_va_table_root_param = Some(1);
+            rec.compute_pso_mutating_unknown_root = false;
+            rec.compute_pso_mutating_va_translated = true;
+            rec.compute_pso_mutating_indirect_va_descs = Arc::from(upload_task_descs());
+        }
+        unsafe {
+            cmd_set_compute_root_shader_resource_view(cl.as_void_ptr(), 0, self.ring_va + TASKS_AT);
+        }
+    }
+
+    fn close(cl: &TestList) {
+        assert_eq!(unsafe { ((*cl.vtbl).close)(cl.as_void_ptr()) }, S_OK);
+    }
+
+    /// A closed list holding one dispatch.
+    fn dispatched_list(&self) -> TestList {
+        let cl = self.list();
+        unsafe { cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None) };
+        Self::close(&cl);
+        cl
+    }
+
+    /// The recorded host segments of a closed list.
+    fn segments(cl: &TestList) -> Vec<CommandListId> {
+        cl.state.collect_closed_segments().unwrap()
+    }
+
+    /// Record a raw buffer copy on the list's current segment, as `CopyBufferRegion` does.
+    fn record_copy(&self, cl: &TestList, src: BufferId, src_off: u64, dst: BufferId, dst_off: u64) {
+        let copy = BufferCopy::new(
+            gantry_host_api::command::BufferRange::new(src, src_off, 16),
+            dst,
+            dst_off,
+        );
+        let mut rec = cl.state.recording.lock().unwrap();
+        let id = rec.segments.last().unwrap().id;
+        let result = self.fx.host.copy_buffer(id, &copy);
+        assert_eq!(result, Ok(()));
+        rec.record_op(
+            result,
+            crate::cmdlist::recording::ReplayOp::CopyBuffer(copy),
+        );
+    }
+
+    /// `ExecuteCommandLists`, returning the host calls it made.
+    fn execute(&self, lists: &[&TestList]) -> Vec<HookEvent> {
+        self.hook.events.lock().unwrap().clear();
+        let raw: Vec<*mut c_void> = lists.iter().map(|l| l.as_void_ptr()).collect();
+        unsafe {
+            ((*self.queue.vtbl).execute_command_lists)(
+                self.queue.as_void_ptr(),
+                raw.len() as u32,
+                raw.as_ptr(),
+            );
+        }
+        self.hook.events.lock().unwrap().clone()
+    }
+
+    fn shadow_chunk(&self, slab: BufferId) -> (BufferId, u64) {
+        let entry = self.fx.arena().get(slab).expect("shadow entry");
+        (entry.chunks[0].buffer_id, entry.chunks[0].shadow_bda)
+    }
+
+    fn shadowed_ranges(&self, slab: BufferId) -> usize {
+        self.fx
+            .arena()
+            .get(slab)
+            .map_or(0, |e| e.shadow_ranges_snapshot().len())
+    }
+}
+
+/// The lists of the batch itself: the last submission of `events`.
+fn batch_of(events: &[HookEvent]) -> Vec<CommandListId> {
+    events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            HookEvent::Submit(ids) => Some(ids.clone()),
+            _ => None,
+        })
+        .expect("batch submitted")
+}
+
+fn scan_delta(
+    before: &crate::trace::GpuExecutionMilestonesSnapshot,
+) -> crate::trace::GpuExecutionMilestonesSnapshot {
+    crate::trace::snapshot_gpu_execution_milestones().saturating_sub(*before)
+}
+
+/// The host address the committed shadow-safe VA table translates a write to `va` to.
+fn translated(cl: &TestList, va: u64) -> Option<u64> {
+    let snapshot = cl
+        .state
+        .va_table
+        .as_ref()
+        .and_then(|t| t.latest_shadow_safe_snapshot())?;
+    let (bda, hit, _) = snapshot.lookup_or_sentinel(va, 4, true, 0, 0);
+    hit.then_some(bda)
+}
+
+#[test]
+fn shadow_arena_submit_scan_promotes_task_buffer_filled_after_dispatch() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let fx = SubmitScanFixture::new();
+    let dst_va = 0x3_D100_0000u64;
+    let dst = fx.fx.uma_slab(dst_va);
+    let src = make_slab_buf(&*fx.fx.host, 64);
+
+    let cl = fx.list();
+    // An earlier write into the destination, then the dispatch that writes it too.
+    fx.record_copy(&cl, src, 0, dst, 0x100);
+    unsafe { cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None) };
+    SubmitScanFixture::close(&cl);
+    let original = SubmitScanFixture::segments(&cl);
+    assert!(!fx.fx.arena().has_current_shadow(dst));
+    let original_versions = cl.state.pending_va_table_upload_versions_for_test();
+    assert_eq!(original_versions.len(), 1);
+
+    fx.fill(0, dst_va + 0x100);
+    let before = crate::trace::snapshot_gpu_execution_milestones();
+    let events = fx.execute(&[&cl]);
+
+    let (chunk, chunk_bda) = fx.shadow_chunk(dst);
+    assert!(fx.shadowed_ranges(dst) > 0);
+    let batch = batch_of(&events);
+    assert!(
+        original.iter().all(|id| !batch.contains(id)),
+        "the recorded segments must not run"
+    );
+    let submit_of = |list: CommandListId| {
+        events
+            .iter()
+            .position(|e| matches!(e, HookEvent::Submit(ids) if ids.contains(&list)))
+            .expect("list submitted")
+    };
+    let (gap_list, gap_at) = events
+        .iter()
+        .enumerate()
+        .find_map(|(i, e)| match e {
+            HookEvent::Copy(list, c) if c.src.buffer == dst && c.dst_buffer == chunk => {
+                Some((*list, i))
+            }
+            _ => None,
+        })
+        .expect("promotion copy");
+    let earlier_write = events
+        .iter()
+        .position(|e| {
+            matches!(e, HookEvent::Copy(list, c)
+                if batch.contains(list) && c.src.buffer == src && c.dst_buffer == chunk
+                    && c.dst_offset == 0x100)
+        })
+        .expect("earlier write replayed into the shadow");
+    let dispatch = events
+        .iter()
+        .position(|e| matches!(e, HookEvent::Dispatch(list) if batch.contains(list)))
+        .expect("replayed dispatch");
+    assert!(gap_at < submit_of(gap_list));
+    assert!(submit_of(gap_list) < submit_of(batch[0]));
+    assert!(earlier_write < dispatch);
+
+    assert_eq!(translated(&cl, dst_va + 0x100), Some(chunk_bda + 0x100));
+    let table = cl.state.va_table.as_ref().unwrap();
+    let published = table.published_versions_for_test();
+    assert_eq!(published.len(), 1, "{published:?}");
+    assert!(!published.contains(&original_versions[0]));
+    assert!(
+        cl.state
+            .pending_va_table_upload_versions_for_test()
+            .is_empty()
+    );
+
+    let delta = scan_delta(&before);
+    assert_eq!(delta.diag_shadow_submit_scan_scans, 1);
+    assert_eq!(delta.diag_shadow_submit_scan_addresses_found, 1);
+    assert_eq!(delta.diag_shadow_submit_scan_ranges_promoted, 1);
+    assert_eq!(delta.diag_shadow_submit_scan_lists_replayed, 1);
+    assert_eq!(delta.diag_shadow_submit_scan_still_zero, 0);
+    assert_eq!(delta.diag_shadow_submit_scan_failures, 0);
+    assert_eq!(
+        delta.diag_shadow_submit_scan_bytes_allocated,
+        UPLOAD_SLAB_BYTES
+    );
+
+    // A stable resubmit replays as every resubmit does, and promotes nothing.
+    let before = crate::trace::snapshot_gpu_execution_milestones();
+    fx.execute(&[&cl]);
+    let delta = scan_delta(&before);
+    assert_eq!(delta.diag_shadow_submit_scan_scans, 1);
+    assert_eq!(delta.diag_shadow_submit_scan_ranges_promoted, 0);
+    assert_eq!(delta.diag_shadow_submit_scan_lists_replayed, 0);
+    assert_eq!(delta.diag_shadow_submit_scan_bytes_allocated, 0);
+
+    // A list recorded now sees the shadow and runs as recorded.
+    let next = fx.dispatched_list();
+    let before = crate::trace::snapshot_gpu_execution_milestones();
+    let events = fx.execute(&[&next]);
+    assert_eq!(batch_of(&events), SubmitScanFixture::segments(&next));
+    let delta = scan_delta(&before);
+    assert_eq!(delta.diag_shadow_submit_scan_ranges_promoted, 0);
+    assert_eq!(delta.diag_shadow_submit_scan_lists_replayed, 0);
+
+    // The same list again after the task buffer changed.
+    let dst_b_va = 0x3_D140_0000u64;
+    let dst_b = fx.fx.uma_slab(dst_b_va);
+    fx.fill(1, dst_b_va + 0x200);
+    let before = crate::trace::snapshot_gpu_execution_milestones();
+    fx.execute(&[&next]);
+    let delta = scan_delta(&before);
+    assert_eq!(delta.diag_shadow_submit_scan_ranges_promoted, 1);
+    assert_eq!(
+        translated(&next, dst_b_va + 0x200),
+        Some(fx.shadow_chunk(dst_b).1 + 0x200)
+    );
+}
+
+#[test]
+fn shadow_arena_submit_scan_replays_only_affected_and_stale_lists() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let fx = SubmitScanFixture::new();
+    let dst_va = 0x3_D200_0000u64;
+    let dst = fx.fx.uma_slab(dst_va);
+    let a = make_slab_buf(&*fx.fx.host, 64);
+    let b = make_slab_buf(&*fx.fx.host, 64);
+
+    // Recorded before anything is shadowed: a reader of the destination, an unrelated list, the
+    // owning list, and a second frame of it.
+    let reader = fx.list();
+    fx.record_copy(&reader, dst, 0x100, b, 0);
+    SubmitScanFixture::close(&reader);
+    let unrelated = fx.list();
+    fx.record_copy(&unrelated, a, 0, b, 16);
+    SubmitScanFixture::close(&unrelated);
+    let owner = fx.dispatched_list();
+    let next_frame = fx.dispatched_list();
+
+    fx.fill(0, dst_va + 0x100);
+    let before = crate::trace::snapshot_gpu_execution_milestones();
+    let events = fx.execute(&[&reader, &unrelated, &owner]);
+    let batch = batch_of(&events);
+    let ran = |cl: &TestList| {
+        SubmitScanFixture::segments(cl)
+            .iter()
+            .any(|id| batch.contains(id))
+    };
+    assert!(!ran(&reader));
+    assert!(ran(&unrelated));
+    assert!(!ran(&owner));
+    assert_eq!(
+        scan_delta(&before).diag_shadow_submit_scan_lists_replayed,
+        2
+    );
+    let (chunk, _) = fx.shadow_chunk(dst);
+    assert!(events.iter().any(|e| matches!(e, HookEvent::Copy(list, c)
+        if batch.first() == Some(list) && c.src.buffer == chunk && c.dst_buffer == b)));
+
+    // Recorded before the promotion, submitted after it: its VA table is out of date.
+    let before = crate::trace::snapshot_gpu_execution_milestones();
+    let events = fx.execute(&[&next_frame]);
+    assert_ne!(batch_of(&events), SubmitScanFixture::segments(&next_frame));
+    let delta = scan_delta(&before);
+    assert_eq!(delta.diag_shadow_submit_scan_ranges_promoted, 0);
+    assert_eq!(delta.diag_shadow_submit_scan_lists_replayed, 1);
+
+    // Reset drops the records.
+    assert_eq!(fx.fx.arena().lists_with_submit_scans(), 2);
+    let hr = unsafe {
+        ((*owner.vtbl).reset)(
+            owner.as_void_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(hr, S_OK);
+    assert_eq!(fx.fx.arena().lists_with_submit_scans(), 1);
+    drop(next_frame);
+    assert_eq!(fx.fx.arena().lists_with_submit_scans(), 0);
+}
+
+#[test]
+fn shadow_arena_submit_scan_replays_later_batch_with_older_va_table_and_no_record() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let fx = SubmitScanFixture::new();
+    let dst_va = 0x3_D240_0000u64;
+    let dst = fx.fx.uma_slab(dst_va);
+    // Two lists that bind a VA table and hold no scan record.
+    let without_record = || {
+        let cl = fx.dispatched_list();
+        let mut rec = cl.state.recording.lock().unwrap();
+        assert!(rec.oldest_va_table_shadow_generation.is_some());
+        rec.loop3_scans.clear();
+        drop(rec);
+        cl
+    };
+    let before_promotion = without_record();
+
+    // With nothing promoted yet such a list runs as recorded.
+    let unpromoted = without_record();
+    let events = fx.execute(&[&unpromoted]);
+    assert_eq!(batch_of(&events), SubmitScanFixture::segments(&unpromoted));
+
+    let owner = fx.dispatched_list();
+    fx.fill(0, dst_va + 0x100);
+    fx.execute(&[&owner]);
+    assert!(fx.shadowed_ranges(dst) > 0);
+    drop(owner);
+    assert_eq!(fx.fx.arena().lists_with_submit_scans(), 0);
+
+    let before = crate::trace::snapshot_gpu_execution_milestones();
+    let events = fx.execute(&[&before_promotion]);
+    assert_ne!(
+        batch_of(&events),
+        SubmitScanFixture::segments(&before_promotion)
+    );
+    let delta = scan_delta(&before);
+    assert_eq!(delta.diag_shadow_submit_scan_stale_lists, 1);
+    assert_eq!(delta.diag_shadow_submit_scan_lists_replayed, 1);
+
+    // Recorded after the promotion: its table is current.
+    let current = without_record();
+    let events = fx.execute(&[&current]);
+    assert_eq!(batch_of(&events), SubmitScanFixture::segments(&current));
+}
+
+#[test]
+fn shadow_arena_submit_scan_still_zero_submits_recorded_segments() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let fx = SubmitScanFixture::new();
+    let dst = fx.fx.uma_slab(0x3_D300_0000);
+    let cl = fx.dispatched_list();
+    let original = cl.state.pending_va_table_upload_versions_for_test();
+    // Recorded before any table is published, so it carries its own upload.
+    let twice = fx.dispatched_list();
+
+    let before = crate::trace::snapshot_gpu_execution_milestones();
+    let events = fx.execute(&[&cl]);
+    assert_eq!(batch_of(&events), SubmitScanFixture::segments(&cl));
+    assert!(!fx.fx.arena().has_current_shadow(dst));
+    assert_eq!(
+        cl.state
+            .va_table
+            .as_ref()
+            .unwrap()
+            .published_versions_for_test(),
+        original
+    );
+    let delta = scan_delta(&before);
+    assert_eq!(delta.diag_shadow_submit_scan_scans, 1);
+    assert_eq!(delta.diag_shadow_submit_scan_still_zero, 1);
+    assert_eq!(delta.diag_shadow_submit_scan_lists_replayed, 0);
+    assert_eq!(delta.diag_shadow_submit_scan_bytes_allocated, 0);
+
+    // Twice in one batch: the recorded segments run, so their upload is still published.
+    let versions = twice.state.pending_va_table_upload_versions_for_test();
+    assert_eq!(versions.len(), 1);
+    fx.execute(&[&twice, &twice]);
+    let published = twice
+        .state
+        .va_table
+        .as_ref()
+        .unwrap()
+        .published_versions_for_test();
+    assert!(published.contains(&versions[0]), "{published:?}");
+}
+
+#[test]
+fn shadow_arena_submit_scan_execute_indirect_dispatch() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _indirect_guard = super::indirect_tests::INDIRECT_TELEMETRY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let fx = SubmitScanFixture::new();
+    let dst_va = 0x3_D400_0000u64;
+    let dst = fx.fx.uma_slab(dst_va);
+    let dev = fx.fx.dev.as_void_ptr();
+
+    let arg_desc = crate::types::D3D12_INDIRECT_ARGUMENT_DESC {
+        ty: crate::types::D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+        data: unsafe { std::mem::zeroed() },
+    };
+    let sig_desc = crate::types::D3D12_COMMAND_SIGNATURE_DESC {
+        byte_stride: 12,
+        num_argument_descs: 1,
+        p_argument_descs: &arg_desc,
+        node_mask: 0,
+    };
+    let mut sig: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe {
+        ((*fx.fx.dev.vtbl).create_command_signature)(
+            dev,
+            &sig_desc,
+            std::ptr::null_mut(),
+            &crate::com::IID_ID3D12COMMAND_SIGNATURE,
+            &mut sig,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    let props = crate::types::D3D12_HEAP_PROPERTIES::new(crate::types::D3D12_HEAP_TYPE_DEFAULT);
+    let buf_desc = crate::types::D3D12_RESOURCE_DESC {
+        dimension: crate::types::D3D12_RESOURCE_DIMENSION_BUFFER,
+        alignment: 0,
+        width: 256,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 0,
+        sample_desc: crate::types::DXGI_SAMPLE_DESC {
+            count: 1,
+            quality: 0,
+        },
+        layout: crate::types::D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        flags: 0,
+    };
+    let mut arg_ptr: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe {
+        ((*fx.fx.dev.vtbl).create_committed_resource)(
+            dev,
+            &props,
+            crate::types::D3D12_HEAP_FLAG_NONE,
+            &buf_desc,
+            crate::types::D3D12_RESOURCE_STATE_COMMON,
+            std::ptr::null(),
+            &crate::com::IID_ID3D12RESOURCE,
+            &mut arg_ptr,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    let _args = unsafe { ComPtr::from_raw_owned(arg_ptr as *mut crate::resource::ID3D12Resource) };
+
+    let cl = fx.list();
+    unsafe {
+        ((*cl.vtbl).execute_indirect)(
+            cl.as_void_ptr(),
+            sig,
+            1,
+            arg_ptr,
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+    }
+    SubmitScanFixture::close(&cl);
+    assert_eq!(fx.fx.arena().lists_with_submit_scans(), 1);
+
+    fx.fill(0, dst_va + 0x80);
+    let events = fx.execute(&[&cl]);
+    let batch = batch_of(&events);
+    assert!(
+        SubmitScanFixture::segments(&cl)
+            .iter()
+            .all(|id| !batch.contains(id))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, HookEvent::Dispatch(list) if batch.contains(list)))
+    );
+    assert_eq!(
+        translated(&cl, dst_va + 0x80),
+        Some(fx.shadow_chunk(dst).1 + 0x80)
+    );
+}
+
+#[test]
+fn shadow_arena_submit_scan_allocation_bound_and_failures_fall_back() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let fx = SubmitScanFixture::new();
+    let dst_va = 0x3_D500_0000u64;
+    let dst = fx.fx.uma_slab(dst_va);
+    fx.fill(0, 0);
+
+    // Shadow allocation fails.
+    let cl = fx.dispatched_list();
+    fx.fill(0, dst_va + 0x100);
+    *fx.hook.create_buffer_error.lock().unwrap() = Some(GpuError::OutOfMemory);
+    let before = crate::trace::snapshot_gpu_execution_milestones();
+    let events = fx.execute(&[&cl]);
+    assert_eq!(batch_of(&events), SubmitScanFixture::segments(&cl));
+    assert!(!fx.fx.arena().has_current_shadow(dst));
+    assert_eq!(scan_delta(&before).diag_shadow_submit_scan_failures, 1);
+
+    // The bound refuses the slab.
+    fx.fill(0, 0);
+    let cl = fx.dispatched_list();
+    fx.fill(0, dst_va + 0x100);
+    fx.fx
+        .arena()
+        .set_submit_scan_shadow_byte_bound_for_test(UPLOAD_SLAB_BYTES - 1);
+    let before = crate::trace::snapshot_gpu_execution_milestones();
+    let events = fx.execute(&[&cl]);
+    assert_eq!(batch_of(&events), SubmitScanFixture::segments(&cl));
+    let delta = scan_delta(&before);
+    assert_eq!(delta.diag_shadow_submit_scan_refusals, 1);
+    assert_eq!(delta.diag_shadow_submit_scan_memory_refusals, 1);
+    assert_eq!(delta.diag_shadow_submit_scan_bytes_allocated, 0);
+    assert!(!fx.fx.arena().has_current_shadow(dst));
+
+    // The bound covers the total: room for one of two new slabs.
+    let other_va = 0x3_D540_0000u64;
+    let other = fx.fx.uma_slab(other_va);
+    fx.fill(0, 0);
+    let cl = fx.dispatched_list();
+    fx.fill(0, dst_va + 0x100);
+    fx.fill(1, other_va + 0x100);
+    fx.fx
+        .arena()
+        .set_submit_scan_shadow_byte_bound_for_test(UPLOAD_SLAB_BYTES);
+    let before = crate::trace::snapshot_gpu_execution_milestones();
+    fx.execute(&[&cl]);
+    let delta = scan_delta(&before);
+    assert_eq!(
+        delta.diag_shadow_submit_scan_bytes_allocated,
+        UPLOAD_SLAB_BYTES
+    );
+    assert_eq!(delta.diag_shadow_submit_scan_refusals, 1);
+    assert_eq!(delta.diag_shadow_submit_scan_memory_refusals, 1);
+    assert!(fx.fx.arena().has_current_shadow(dst));
+    assert!(!fx.fx.arena().has_current_shadow(other));
+}
+
+#[test]
+fn shadow_arena_submit_scan_allocates_the_whole_slab_and_refuses_2_gib() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let fx = SubmitScanFixture::new();
+    const MIB_16: u64 = 16 << 20;
+    const GIB_2: u64 = 2 << 30;
+    let small_va = 0x3_D600_0000u64;
+    let large_va = 0x4_0000_0000u64;
+    let small = make_slab_buf(&*fx.fx.host, MIB_16);
+    fx.fx
+        .dev
+        .state
+        .buffer_addrs
+        .insert_uma_slab(small_va, MIB_16, small);
+    // A 2 GiB registration; only its reported size matters, since no shadow may be created.
+    let large = make_slab_buf(&*fx.fx.host, 64 * 1024);
+    fx.hook.size_overrides.lock().unwrap().insert(large, GIB_2);
+    fx.fx
+        .dev
+        .state
+        .buffer_addrs
+        .insert_uma_slab(large_va, GIB_2, large);
+
+    let cl = fx.dispatched_list();
+    fx.fill(0, small_va + 0x100);
+    fx.fill(1, large_va + 0x100);
+    let before = crate::trace::snapshot_gpu_execution_milestones();
+    fx.execute(&[&cl]);
+    let delta = scan_delta(&before);
+    assert_eq!(delta.diag_shadow_submit_scan_bytes_allocated, MIB_16);
+    assert_eq!(delta.diag_shadow_submit_scan_refusals, 1);
+    assert_eq!(delta.diag_shadow_submit_scan_memory_refusals, 1);
+    assert!(!fx.fx.arena().has_current_shadow(large));
+}
+
+#[test]
+fn shadow_arena_submit_scan_replay_failure_restores_guest_ownership() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let fx = SubmitScanFixture::new();
+    let dst_va = 0x3_D700_0000u64;
+    let dst = fx.fx.uma_slab(dst_va);
+    let cl = fx.dispatched_list();
+    let original = cl.state.pending_va_table_upload_versions_for_test();
+    fx.fill(0, dst_va + 0x100);
+
+    fx.hook.fail_next_direct_end.store(true, Ordering::Release);
+    let before = crate::trace::snapshot_gpu_execution_milestones();
+    let events = fx.execute(&[&cl]);
+    assert!(!fx.hook.fail_next_direct_end.load(Ordering::Acquire));
+    assert_eq!(batch_of(&events), SubmitScanFixture::segments(&cl));
+    assert_eq!(fx.shadowed_ranges(dst), 0);
+    assert_eq!(
+        cl.state
+            .va_table
+            .as_ref()
+            .unwrap()
+            .published_versions_for_test(),
+        original
+    );
+    let delta = scan_delta(&before);
+    assert_eq!(delta.diag_shadow_submit_scan_failures, 1);
+    assert_eq!(delta.diag_shadow_submit_scan_lists_replayed, 0);
+
+    // The queue still works, and the next submission promotes.
+    fx.execute(&[&cl]);
+    assert!(fx.shadowed_ranges(dst) > 0);
 }

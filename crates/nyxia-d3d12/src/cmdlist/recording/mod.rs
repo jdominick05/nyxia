@@ -1309,6 +1309,12 @@ pub(super) struct Recording {
     /// Committed strictly after `HostGpu::submit` succeeds; dropped (retiring unsubmitted buffers
     /// without publishing) on `Reset` or `Drop`.
     pub(super) pending_va_table_uploads: Vec<super::va_table::VaTableUpload>,
+    /// Loop 3 task buffers to read again at submit (`#1157`). Cleared on `Reset` only:
+    /// `ClearState` keeps the dispatches already recorded.
+    pub(super) loop3_scans: super::shadow_arena::deferred_scan::Loop3ScanLog,
+    /// Lowest shadow generation among the VA tables bound by this recording, so a submission can
+    /// tell that a later promotion is missing from one of them (`#1157`). Cleared on `Reset` only.
+    pub(super) oldest_va_table_shadow_generation: Option<u64>,
     /// Last VA->BDA table binding synchronized during this recording, reused across multiple
     /// dispatches within the same open list while `BufferAddressRegistry::mutation_generation()`
     /// is unchanged.
