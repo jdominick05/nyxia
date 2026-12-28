@@ -760,6 +760,10 @@ impl BvhTelemetryBuffer {
             state.generation = generation;
             state.stride = stride;
             state.kept = false;
+        } else {
+            eprintln!(
+                "[nyxia-rt-validate] bvh_ray_arm_failed generation={generation} (a capture tries again after its next sampled batch)"
+            );
         }
     }
 
@@ -821,6 +825,12 @@ impl BvhTelemetryBuffer {
             return Vec::new();
         }
         let mut state = self.ray_state();
+        if phase == "capture" && state.kept {
+            // The last arming did not happen. Without one the rest of the capture has no rays.
+            let stride = stride_for(state.last_asked);
+            self.arm_rays(&mut state, stride);
+            return Vec::new();
+        }
         let (lines, asked) = self.keep_rays(&mut state, phase, batch);
         if phase == "capture" && asked > 0 {
             self.arm_rays(&mut state, stride_for(asked));
@@ -1189,6 +1199,10 @@ mod tests {
         assert_eq!(rays[2].torn, [1]);
         assert_eq!(rays[2].steps.len(), 1);
         assert_eq!(summarize(&rays, 0, 0, 0).torn_steps, 1);
+        // An arming that did not happen is made after the next sampled batch.
+        buf.ray_state().kept = true;
+        assert!(buf.sample_rays("capture", 7).is_empty());
+        assert_eq!(header(&buf), armed(4, 3));
         // The next capture reports its own rays beside the session's.
         buf.rearm_rays_for_capture(9);
         assert_eq!(buf.final_rays().0.len(), 2);

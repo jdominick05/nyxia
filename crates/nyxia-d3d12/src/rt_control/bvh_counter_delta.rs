@@ -21,6 +21,11 @@ use super::bvh_telemetry::{
 pub(crate) const SESSION_SAMPLE_BATCHES: u32 = 16;
 /// Instrumented batches of each kind sampled after a frame capture starts.
 pub(crate) const CAPTURE_SAMPLE_BATCHES: u32 = 32;
+/// Reads of a capture's baseline tried before its window is given up. Each can wait the whole
+/// readback timeout, and readback ends for good after
+/// [`MAX_TIMED_OUT_WAITS`](super::bvh_telemetry::MAX_TIMED_OUT_WAITS) of those, so this stays
+/// below it.
+pub(crate) const CAPTURE_BASELINE_ATTEMPTS: u32 = 3;
 /// Most distinct shaders remembered per command list and per batch.
 const MAX_TELEMETRY_SHADERS: usize = 16;
 
@@ -81,8 +86,9 @@ pub(super) struct CounterSampler {
     batches: u64,
     /// Instrumented batches since the last sample that have no line of their own.
     unsampled: u64,
-    /// A capture started but its baseline could not be read; try once more.
-    retry_capture_baseline: bool,
+    /// Failed reads of the current capture's baseline while another is due at the next
+    /// instrumented batch; 0 when none is.
+    failed_baselines: u32,
 }
 
 impl Default for CounterSampler {
@@ -94,7 +100,7 @@ impl Default for CounterSampler {
             pending: 0,
             batches: 0,
             unsampled: 0,
-            retry_capture_baseline: false,
+            failed_baselines: 0,
         }
     }
 }
@@ -190,8 +196,12 @@ impl BvhTelemetryBuffer {
         if !self.has_allocated_host_resources() {
             return None;
         }
-        let retry = std::mem::take(&mut self.sampler().retry_capture_baseline);
-        if retry && let Some(line) = self.read_capture_baseline() {
+        // Taken while it is tried, so that only one submitting thread tries it.
+        let failed = std::mem::take(&mut self.sampler().failed_baselines);
+        if failed > 0 {
+            let line = self
+                .read_capture_baseline()
+                .unwrap_or_else(|| self.note_failed_baseline(failed + 1));
             eprintln!("{line}");
         }
         let mut sampler = self.sampler();
@@ -218,17 +228,36 @@ impl BvhTelemetryBuffer {
     }
 
     /// Open the capture sampling window from a baseline of everything counted so far. Without a
-    /// baseline the window stays shut, and the next instrumented batch tries once more.
+    /// baseline the window stays shut, and the following instrumented batches try again, up to
+    /// [`CAPTURE_BASELINE_ATTEMPTS`] reads in all.
     pub(crate) fn begin_capture_sampling(&self) -> Option<String> {
         if !self.has_allocated_host_resources() {
             return None;
         }
         // A window still open from an earlier capture must not run on into this one.
-        self.sampler().capture_left = [0; 2];
-        Some(self.read_capture_baseline().unwrap_or_else(|| {
-            self.sampler().retry_capture_baseline = true;
-            "[nyxia-rt-validate] bvh_counter_delta phase=capture_start unread=baseline_read_failed (retrying once at the next instrumented batch)".to_string()
-        }))
+        {
+            let mut sampler = self.sampler();
+            sampler.capture_left = [0; 2];
+            sampler.failed_baselines = 0;
+        }
+        Some(
+            self.read_capture_baseline()
+                .unwrap_or_else(|| self.note_failed_baseline(1)),
+        )
+    }
+
+    /// Record that read number `attempt` of a capture's baseline failed, and describe what
+    /// happens next.
+    fn note_failed_baseline(&self, attempt: u32) -> String {
+        let line = format!(
+            "[nyxia-rt-validate] bvh_counter_delta phase=capture_start unread=baseline_read_failed attempt={attempt}/{CAPTURE_BASELINE_ATTEMPTS}"
+        );
+        if attempt < CAPTURE_BASELINE_ATTEMPTS {
+            self.sampler().failed_baselines = attempt;
+            format!("{line} (retrying at the next instrumented batch)")
+        } else {
+            format!("{line} gave_up: this capture gets no counter window and no new rays")
+        }
     }
 
     fn read_capture_baseline(&self) -> Option<String> {
@@ -236,7 +265,7 @@ impl BvhTelemetryBuffer {
         let current = self.readback_and_rearm()?;
         let mut sampler = self.sampler();
         sampler.capture_left = [CAPTURE_SAMPLE_BATCHES; 2];
-        sampler.retry_capture_baseline = false;
+        sampler.failed_baselines = 0;
         let line = format_counter_delta(
             "capture_start",
             sampler.batches,

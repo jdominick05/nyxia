@@ -4274,17 +4274,43 @@ fn capture_sampling_waits_for_a_baseline_it_can_read() {
     let slot = buf.take_sample_slot(true).expect("slot");
     assert_eq!(slot.phase, "capture");
     assert!(slot.sample(&[shader]).contains(" exact=true "));
+}
 
-    // A retry that fails too leaves the window shut and is not repeated.
+/// `failures` baseline reads time out in a row, starting with the one at capture start. Returns
+/// the buffer and host after the last of them.
+fn fail_capture_baselines(failures: u32) -> (Arc<BvhTelemetryBuffer>, Arc<MockBvhTelemetryHost>) {
     let host = MockBvhTelemetryHost::new_with_global_barriers(true);
     let buf = BvhTelemetryBuffer::new_isolated(Arc::clone(&host) as Arc<dyn HostGpu>);
     assert!(buf.ensure_bda(true).is_some());
     host.fail_readback_wait_fence.store(true, Ordering::Relaxed);
-    assert!(buf.begin_capture_sampling().is_some());
-    assert_eq!(buf.take_sample_slot(true).expect("slot").phase, "session");
+    let line = buf.begin_capture_sampling().expect("one line");
+    assert!(line.contains("attempt=1/3 (retrying"), "{line}");
+    for _ in 1..failures {
+        // The batch that retries is not part of a window that did not open.
+        assert_eq!(buf.take_sample_slot(true).expect("slot").phase, "session");
+    }
+    (buf, host)
+}
+
+#[test]
+fn two_baseline_failures_in_a_row_still_open_the_window() {
+    let (buf, host) = fail_capture_baselines(2);
+    host.fail_readback_wait_fence
+        .store(false, Ordering::Relaxed);
+    assert_eq!(buf.take_sample_slot(true).expect("slot").phase, "capture");
+}
+
+#[test]
+fn three_baseline_failures_in_a_row_give_the_capture_up() {
+    let (buf, host) = fail_capture_baselines(3);
+    host.fail_readback_wait_fence
+        .store(false, Ordering::Relaxed);
     let submits = count_submits(&host);
     assert_eq!(buf.take_sample_slot(true).expect("slot").phase, "session");
-    assert_eq!(count_submits(&host), submits);
+    assert_eq!(count_submits(&host), submits, "no fourth read");
+    // Readback itself still works, so the next capture opens.
+    assert!(buf.begin_capture_sampling().is_some());
+    assert_eq!(buf.take_sample_slot(true).expect("slot").phase, "capture");
 }
 
 #[test]
