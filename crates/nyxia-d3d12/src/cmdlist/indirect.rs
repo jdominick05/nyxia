@@ -639,6 +639,25 @@ fn execute_single_arg_graphics(
             }
         }
     }
+    let prepared_va = if terminal == IndirectArgumentDesc::DispatchMesh {
+        let va_shadow_safe = shadow_mode && rec.graphics_pso_mutating_va_translated;
+        match super::draws::prepare_va_table_for_mesh_draw(
+            &mut rec,
+            obj.state.va_table.as_ref(),
+            &obj.state.buffer_addrs,
+            host,
+            va_shadow_safe,
+        ) {
+            Ok(prepared) => prepared,
+            Err(reason) => {
+                crate::trace::record_mesh_draw_skipped();
+                reject_indirect(action_kind, reason, max_command_count, has_count_buffer);
+                return;
+            }
+        }
+    } else {
+        None
+    };
     let Some(cmd) = rec.ensure_pass_open(host) else {
         if terminal == IndirectArgumentDesc::DispatchMesh {
             crate::trace::record_mesh_draw_skipped();
@@ -657,6 +676,13 @@ fn execute_single_arg_graphics(
         if terminal == IndirectArgumentDesc::DispatchMesh {
             crate::trace::record_mesh_draw_skipped();
         }
+        reject_indirect(action_kind, reason, max_command_count, has_count_buffer);
+        return;
+    }
+    if let Err(reason) =
+        super::draws::bind_prepared_va_table_for_mesh_draw(&mut rec, host, cmd, prepared_va)
+    {
+        crate::trace::record_mesh_draw_skipped();
         reject_indirect(action_kind, reason, max_command_count, has_count_buffer);
         return;
     }
@@ -2227,6 +2253,21 @@ fn execute_multi_arg_cpu_expanded(
                         reject_indirect(action_kind, reason, max_command_count, false);
                         return;
                     }
+                    let va_shadow_safe = shadow_mode && rec.graphics_pso_mutating_va_translated;
+                    let prepared_va = match super::draws::prepare_va_table_for_mesh_draw(
+                        &mut rec,
+                        obj.state.va_table.as_ref(),
+                        &obj.state.buffer_addrs,
+                        host,
+                        va_shadow_safe,
+                    ) {
+                        Ok(prepared) => prepared,
+                        Err(reason) => {
+                            crate::trace::record_mesh_draw_skipped();
+                            reject_indirect(action_kind, reason, max_command_count, false);
+                            return;
+                        }
+                    };
                     let Some(cmd) = rec.ensure_pass_open(host) else {
                         crate::trace::record_mesh_draw_skipped();
                         reject_indirect(
@@ -2242,6 +2283,16 @@ fn execute_multi_arg_cpu_expanded(
                         cmd,
                         active_shadow,
                         shadow_mode,
+                    ) {
+                        crate::trace::record_mesh_draw_skipped();
+                        reject_indirect(action_kind, reason, max_command_count, false);
+                        return;
+                    }
+                    if let Err(reason) = super::draws::bind_prepared_va_table_for_mesh_draw(
+                        &mut rec,
+                        host,
+                        cmd,
+                        prepared_va,
                     ) {
                         crate::trace::record_mesh_draw_skipped();
                         reject_indirect(action_kind, reason, max_command_count, false);

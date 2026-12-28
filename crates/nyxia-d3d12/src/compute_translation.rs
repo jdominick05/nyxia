@@ -78,7 +78,7 @@ pub(crate) fn get_or_create_augmented_root_signature_in(
 /// Same as [`get_or_create_augmented_root_signature_in`], with `force_augment = true` when
 /// `rs_meta` has already been augmented (e.g. with the appended `#934` VA-table root parameter)
 /// and therefore differs from `base_id` even when `inline_samplers` is empty.
-fn get_or_create_augmented_root_signature_with_force_in(
+pub(crate) fn get_or_create_augmented_root_signature_with_force_in(
     host: &Arc<dyn HostGpu>,
     reaper: &Arc<DeferredHostHandleReaper>,
     cache: &InlineSamplerRootSigCache,

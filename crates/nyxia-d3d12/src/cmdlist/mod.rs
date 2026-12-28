@@ -2369,6 +2369,8 @@ fn new_command_list_with_vtbl_and_allocator(
         compute_pso_mutating_indirect_va_descs: Arc::from([]),
         graphics_pso: None,
         graphics_pso_uses_unrooted_bda: false,
+        graphics_pso_uses_va_translated_bda: false,
+        graphics_pso_va_table_root_param: None,
         graphics_pso_uses_unguarded_psb_bitcast: false,
         graphics_pso_uses_guarded_mutating_psb_bitcast: false,
         graphics_pso_uses_unbounded_psb_bitcast: false,
@@ -2694,6 +2696,8 @@ unsafe fn cmd_reset_inner(
             rec.compute_pso_mutating_indirect_va_descs = Arc::from([]);
             rec.graphics_pso = None;
             rec.graphics_pso_uses_unrooted_bda = false;
+            rec.graphics_pso_uses_va_translated_bda = false;
+            rec.graphics_pso_va_table_root_param = None;
             rec.graphics_pso_uses_unguarded_psb_bitcast = false;
             rec.graphics_pso_uses_guarded_mutating_psb_bitcast = false;
             rec.graphics_pso_uses_unbounded_psb_bitcast = false;
@@ -2841,6 +2845,8 @@ unsafe extern "win64" fn cmd_clear_state(this: *mut c_void, pso: *mut c_void) {
         rec.compute_pso_mutating_indirect_va_descs = Arc::from([]);
         rec.graphics_pso = None;
         rec.graphics_pso_uses_unrooted_bda = false;
+        rec.graphics_pso_uses_va_translated_bda = false;
+        rec.graphics_pso_va_table_root_param = None;
         rec.graphics_pso_uses_unguarded_psb_bitcast = false;
         rec.graphics_pso_uses_guarded_mutating_psb_bitcast = false;
         rec.graphics_pso_uses_unbounded_psb_bitcast = false;

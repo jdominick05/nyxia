@@ -1330,6 +1330,12 @@ pub(super) struct Recording {
     /// Whether `graphics_pso`'s vertex/mesh or fragment `"main"` entry converts unrooted addresses
     /// to `PhysicalStorageBuffer`.
     pub(super) graphics_pso_uses_unrooted_bda: bool,
+    /// Whether `graphics_pso` is a mesh PSO structurally proven guarded by the `#934`/`#935`
+    /// VA->BDA translation helper requiring host VA-table sync + private root-constant binding.
+    pub(super) graphics_pso_uses_va_translated_bda: bool,
+    /// Appended private root-parameter index carrying the 8-dword `VaTableHeader` push-constant
+    /// payload when `graphics_pso_uses_va_translated_bda` is `true`.
+    pub(super) graphics_pso_va_table_root_param: Option<u32>,
     /// Whether `graphics_pso` has an unguarded / untracked / non-converged non-PSB -> PSB bitcast.
     pub(super) graphics_pso_uses_unguarded_psb_bitcast: bool,
     /// Whether `!graphics_pso_uses_unguarded_psb_bitcast` and a `#715`-guarded PSB bitcast reaches

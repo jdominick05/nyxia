@@ -7330,3 +7330,549 @@ fn shadow_arena_1096_replay_indirect_barrier_symmetry_and_no_duplicates() {
     );
     host.destroy_command_list(cmp_cmd);
 }
+
+fn build_test_mesh_ext_unrooted_psb_spirv() -> Vec<u32> {
+    fn emit_inst(dst: &mut Vec<u32>, op: u32, ops: &[u32]) {
+        dst.push((((ops.len() + 1) as u32) << 16) | (op & 0xFFFF));
+        dst.extend_from_slice(ops);
+    }
+    fn emit_str_words(s: &str) -> Vec<u32> {
+        let mut bytes = s.as_bytes().to_vec();
+        bytes.push(0);
+        while !bytes.len().is_multiple_of(4) {
+            bytes.push(0);
+        }
+        let (chunks, remainder) = bytes.as_chunks::<4>();
+        debug_assert!(remainder.is_empty());
+        chunks.iter().map(|&c| u32::from_le_bytes(c)).collect()
+    }
+
+    let mut w = vec![0x0723_0203u32, 0x0001_0400, 0, 64, 0];
+    emit_inst(&mut w, 17 /* OpCapability */, &[1 /* Shader */]);
+    emit_inst(&mut w, 17 /* OpCapability */, &[11 /* Int64 */]);
+    emit_inst(
+        &mut w,
+        17, /* OpCapability */
+        &[5347 /* PhysicalStorageBufferAddresses */],
+    );
+    emit_inst(
+        &mut w,
+        17, /* OpCapability */
+        &[5283 /* MeshShadingEXT */],
+    );
+    emit_inst(&mut w, 10, &emit_str_words("SPV_EXT_mesh_shader"));
+    emit_inst(
+        &mut w,
+        10,
+        &emit_str_words("SPV_KHR_physical_storage_buffer"),
+    );
+    emit_inst(&mut w, 14, &[5348, 1]);
+
+    let main_fn = 1u32;
+    let pc_var = 35u32;
+    let mut ep = vec![5365 /* MeshEXT */, main_fn];
+    ep.extend(emit_str_words("main"));
+    ep.push(pc_var);
+    emit_inst(&mut w, 15 /* OpEntryPoint */, &ep);
+    emit_inst(&mut w, 16, &[main_fn, 17 /* LocalSize */, 1, 1, 1]);
+    emit_inst(&mut w, 16, &[main_fn, 26 /* OutputVertices */, 3]);
+    emit_inst(&mut w, 16, &[main_fn, 5270 /* OutputPrimitivesEXT */, 1]);
+    emit_inst(&mut w, 16, &[main_fn, 5298 /* OutputTrianglesEXT */]);
+
+    let ty_root = 6u32;
+    emit_inst(&mut w, 71, &[ty_root, 2 /* Block */]);
+    emit_inst(&mut w, 72, &[ty_root, 0, 35 /* Offset */, 0]);
+    emit_inst(&mut w, 72, &[ty_root, 1, 35 /* Offset */, 16]);
+
+    emit_inst(&mut w, 19, &[10]); // void
+    emit_inst(&mut w, 21, &[13, 32, 0]); // u32
+    emit_inst(&mut w, 21, &[14, 64, 0]); // u64
+    emit_inst(&mut w, 23, &[15, 13, 2]); // uvec2
+    emit_inst(&mut w, 23, &[16, 13, 4]); // uvec4
+    emit_inst(&mut w, 30, &[ty_root, 15, 16]); // root struct
+    emit_inst(&mut w, 32, &[7, 9, ty_root]); // ptr PushConstant root
+    emit_inst(&mut w, 32, &[9, 9, 16]); // ptr PushConstant uvec4
+    emit_inst(&mut w, 32, &[17, 5349, 13]); // ptr PSB u32
+    emit_inst(&mut w, 33, &[12, 10]); // fn() -> void
+    emit_inst(&mut w, 43, &[13, 20, 1]); // u32(1)
+    emit_inst(&mut w, 43, &[14, 21, 32, 0]); // u64(32)
+    emit_inst(&mut w, 59, &[7, pc_var, 9]); // PushConstant var
+
+    emit_inst(&mut w, 54, &[10, main_fn, 0, 12]);
+    emit_inst(&mut w, 248, &[40]);
+    emit_inst(&mut w, 65, &[9, 41, pc_var, 20]); // &root.desc
+    emit_inst(&mut w, 61, &[16, 42, 41]); // desc
+    emit_inst(&mut w, 81, &[13, 43, 42, 0]); // lo
+    emit_inst(&mut w, 81, &[13, 44, 42, 1]); // hi
+    emit_inst(&mut w, 113, &[14, 45, 43]); // lo64
+    emit_inst(&mut w, 113, &[14, 46, 44]); // hi64
+    emit_inst(&mut w, 196, &[14, 47, 46, 21]); // hi64 << 32
+    emit_inst(&mut w, 197, &[14, 48, 45, 47]); // root_addr
+    emit_inst(&mut w, 120, &[17, 49, 48]); // root_ptr
+    emit_inst(&mut w, 61, &[13, 50, 49, 2, 4]); // second-order va word
+    emit_inst(&mut w, 113, &[14, 51, 50]); // unrooted u64
+    emit_inst(&mut w, 120, &[17, 52, 51]); // unrooted ptr
+    emit_inst(&mut w, 61, &[13, 53, 52, 2, 4]); // unrooted load
+    emit_inst(&mut w, 253, &[]);
+    emit_inst(&mut w, 56, &[]);
+    w
+}
+
+#[test]
+fn xbox_mesh_va_table_admits_single_and_multi_arg_indirect_and_fails_closed() {
+    use crate::cmdlist::BufferAddressRegistry;
+    use crate::cmdlist::draws::cmd_set_pipeline_state;
+    use crate::cmdlist::indirect::cmd_execute_indirect;
+    use crate::cmdlist::roots::cmd_set_graphics_root_signature;
+    use crate::cmdlist::va_table::{GpuVaTableOwner, VA_TABLE_SHADER_BINDING_DWORDS};
+    use crate::cmdlist::{
+        new_xbox_command_list, new_xbox_command_list_with_uma_allocator_reaper_and_timeline,
+    };
+    use crate::pipeline::{
+        FssmVaRewriteOutcome, MeshPipelineTemplate, new_mesh_pipeline_with_root_params,
+        rewrite_fssm_mesh_va_table,
+    };
+    use crate::resource::{DeferredBufferReaper, DeviceTimeline};
+    use crate::root_sig::{NyrsRootSignature, RootParamMeta, new_root_signature};
+    use crate::rt_control::{RtControlConfig, RtControlState};
+    use crate::trace::snapshot_gpu_execution_milestones;
+    use crate::types::{
+        D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_UPLOAD,
+        D3D12_RESOURCE_DESC, DXGI_SAMPLE_DESC,
+    };
+    use gantry_host_api::descriptor::DescriptorKind;
+    use gantry_host_api::pipeline::{DepthState, RasterState, RenderTargetState, TableRange};
+
+    let host_impl = Arc::new(IndirectRecordingHost::new());
+    let host: Arc<dyn HostGpu> = host_impl.clone();
+    let descriptors = Arc::new(DescriptorRegistry::new());
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let timeline = Arc::new(DeviceTimeline::new());
+    let buf_reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+    let tracker = UploadTracker::with_dirty_page_tracker(None);
+    let va_owner = Arc::new(GpuVaTableOwner::new(
+        Arc::clone(&host),
+        Arc::clone(&buffer_addrs),
+        Arc::clone(&buf_reaper),
+    ));
+
+    let root_params = vec![
+        RootParamMeta::Table {
+            shader_register: 0,
+            register_space: 0,
+            ranges: vec![TableRange::new(DescriptorKind::ConstantBufferView, 4)],
+        },
+        RootParamMeta::Srv {
+            shader_register: 0,
+            register_space: 0,
+        },
+    ];
+    let rs_meta = NyrsRootSignature {
+        parameters: root_params.clone(),
+        static_samplers: Vec::new(),
+    };
+    let rs_id = rs_meta.create_on_host(&*host).expect("rs");
+    let rs_com = new_root_signature(
+        Arc::clone(&host),
+        rs_id,
+        rs_meta.parameters.clone(),
+        rs_meta.static_samplers.clone(),
+    );
+    let (va_rs_meta, va_param_idx) = rs_meta.with_appended_va_table_param();
+    assert_eq!(va_param_idx, root_params.len() as u32);
+    let va_rs_id = va_rs_meta
+        .create_augmented_on_host(&*host, &[])
+        .expect("va rs");
+
+    let unrewritten_ms = build_test_mesh_ext_unrooted_psb_spirv();
+    let FssmVaRewriteOutcome::Rewritten {
+        words: rewritten_ms,
+        ..
+    } = rewrite_fssm_mesh_va_table(&unrewritten_ms, &root_params)
+    else {
+        panic!("expected mesh SPIR-V to rewrite cleanly");
+    };
+    let empty_ps = vec![0x0723_0203u32, 0x0001_0300, 0, 1, 0];
+
+    let make_mock_mesh_pso =
+        |pso_rs_id: RootSignatureId, ms_words: &[u32], params: Vec<RootParamMeta>| {
+            let pipe_id = host
+                .create_graphics_pipeline(&GraphicsPipelineDesc {
+                    root_signature: pso_rs_id,
+                    vertex: gantry_host_api::pipeline::ShaderDesc::new(
+                        ShaderStage::Vertex,
+                        gantry_host_api::pipeline::ShaderCode::Spirv(&[0x0723_0203]),
+                        "main",
+                    ),
+                    fragment: gantry_host_api::pipeline::ShaderDesc::new(
+                        ShaderStage::Fragment,
+                        gantry_host_api::pipeline::ShaderCode::Spirv(&empty_ps),
+                        "main",
+                    ),
+                    vertices: &[],
+                    topology: PrimitiveTopology::TriangleList,
+                    render_targets: &[RenderTargetState::new(
+                        gantry_host_api::resource::Format::R8G8B8A8Unorm,
+                    )],
+                    depth_format: None,
+                    depth: DepthState::default(),
+                    raster: RasterState::default(),
+                    sample_count: 1,
+                })
+                .expect("mock mesh pipe");
+            new_mesh_pipeline_with_root_params(
+                Arc::clone(&host),
+                MeshPipelineTemplate::from_materialized(
+                    pso_rs_id,
+                    Arc::new(crate::host_handle::OwnedGraphicsPipeline::new_detached(
+                        Arc::clone(&host),
+                        pipe_id,
+                    )),
+                    Some(Arc::new(
+                        crate::host_handle::OwnedRootSignature::new_detached(
+                            Arc::clone(&host),
+                            pso_rs_id,
+                        ),
+                    )),
+                ),
+                ms_words,
+                &empty_ps,
+                params,
+            )
+        };
+    let unrooted_mesh_pso = make_mock_mesh_pso(rs_id, &unrewritten_ms, root_params.clone());
+    let va_mesh_pso = make_mock_mesh_pso(va_rs_id, &rewritten_ms, root_params.clone());
+    assert!(
+        va_mesh_pso
+            .state
+            .mesh_va_table_meta()
+            .uses_va_translated_bda
+    );
+    assert_eq!(
+        va_mesh_pso.state.mesh_va_table_meta().va_table_root_param,
+        Some(va_param_idx)
+    );
+    assert!(!va_mesh_pso.state.graphics_guard_flags().uses_unrooted_bda);
+    assert!(
+        unrooted_mesh_pso
+            .state
+            .graphics_guard_flags()
+            .uses_unrooted_bda
+    );
+
+    let rtv_tex = host
+        .create_texture(&TextureDesc::texture_2d(
+            8,
+            8,
+            gantry_host_api::resource::Format::R8G8B8A8Unorm,
+            gantry_host_api::resource::TextureUsage {
+                render_target: true,
+                ..gantry_host_api::resource::TextureUsage::NONE
+            },
+        ))
+        .expect("rtv tex");
+    let rtv_view = host
+        .create_texture_view(&TextureViewDesc {
+            texture: rtv_tex,
+            format: gantry_host_api::resource::Format::R8G8B8A8Unorm,
+            dimension: gantry_host_api::resource::TextureViewDimension::D2,
+            aspect: gantry_host_api::resource::TextureAspect::Color,
+            base_mip: 0,
+            mip_count: 1,
+            base_layer: 0,
+            layer_count: 1,
+        })
+        .expect("rtv view");
+
+    let arg_buf_id = host
+        .create_buffer(
+            &BufferDesc::new(
+                256,
+                BufferUsage {
+                    indirect: true,
+                    shader_read: true,
+                    ..BufferUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Upload),
+        )
+        .expect("arg buf");
+    {
+        let mut mapped = host.map_buffer(arg_buf_id, 0, 256).expect("map arg");
+        let words: [u32; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        mapped.write(0, &bytes).expect("write arg");
+        host.unmap_buffer(mapped);
+    }
+    let arg_res = new_resource(
+        Arc::clone(&host),
+        ResourceHandle::Buffer(arg_buf_id),
+        D3D12_RESOURCE_DESC {
+            dimension: crate::types::D3D12_RESOURCE_DIMENSION_BUFFER,
+            alignment: 0,
+            width: 256,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 0,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: crate::types::D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            flags: 0,
+        },
+        D3D12_HEAP_PROPERTIES {
+            ty: D3D12_HEAP_TYPE_UPLOAD,
+            ..Default::default()
+        },
+        0,
+        MemoryClass::Upload,
+        0,
+        &tracker,
+    );
+
+    let sig_dev = create_device(Arc::clone(&host));
+    let sig_single_mesh = new_command_signature(
+        sig_dev.clone(),
+        ValidatedCommandSignature {
+            byte_stride: 12,
+            node_mask: 0,
+            arguments: vec![IndirectArgumentDesc::DispatchMesh],
+            root_signature: None,
+        },
+    );
+    let multi_rs_params = vec![
+        RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 1,
+        },
+        RootParamMeta::Srv {
+            shader_register: 0,
+            register_space: 0,
+        },
+    ];
+    let multi_rs_meta = NyrsRootSignature {
+        parameters: multi_rs_params.clone(),
+        static_samplers: Vec::new(),
+    };
+    let (multi_va_rs_meta, multi_va_param_idx) = multi_rs_meta.with_appended_va_table_param();
+    let multi_va_rs_id = multi_va_rs_meta
+        .create_augmented_on_host(&*host, &[])
+        .expect("multi va rs");
+    let FssmVaRewriteOutcome::Rewritten {
+        words: multi_rewritten_ms,
+        ..
+    } = rewrite_fssm_mesh_va_table(&unrewritten_ms, &multi_rs_params)
+    else {
+        panic!("expected multi mesh SPIR-V to rewrite cleanly");
+    };
+    let multi_va_mesh_pso =
+        make_mock_mesh_pso(multi_va_rs_id, &multi_rewritten_ms, multi_rs_params);
+    let sig_multi_mesh = new_command_signature(
+        sig_dev,
+        ValidatedCommandSignature {
+            byte_stride: 16,
+            node_mask: 0,
+            arguments: vec![
+                IndirectArgumentDesc::Constant {
+                    root_parameter_index: 0,
+                    dest_offset_in_32bit_values: 0,
+                    num_32bit_values_to_set: 1,
+                },
+                IndirectArgumentDesc::DispatchMesh,
+            ],
+            root_signature: Some(new_root_signature(
+                Arc::clone(&host),
+                rs_id,
+                multi_rs_meta.parameters,
+                multi_rs_meta.static_samplers,
+            )),
+        },
+    );
+
+    // 1. Live GpuVaTableOwner on Xbox command list.
+    let xbox_cl = new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
+        Arc::clone(&host),
+        Arc::clone(&descriptors),
+        Arc::clone(&buffer_addrs),
+        Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+        None,
+        None,
+        Arc::new(crate::host_handle::DeferredHostHandleReaper::new_detached()),
+        None,
+        Some(Arc::clone(&va_owner)),
+        Arc::new(RtControlState::with_config(RtControlConfig::default())),
+        None,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("xbox cl with va");
+    let xbox_ptr = xbox_cl.as_void_ptr();
+    xbox_cl
+        .state
+        .recording
+        .lock()
+        .unwrap()
+        .bound_rtvs
+        .push(rtv_view);
+
+    // 1a. Unrewritten mesh PSO still fail-closed skips both single-arg and multi-arg DispatchMesh.
+    let before_skip = snapshot_gpu_execution_milestones();
+    unsafe {
+        cmd_set_graphics_root_signature(xbox_ptr, rs_com.as_void_ptr());
+        cmd_set_pipeline_state(xbox_ptr, unrooted_mesh_pso.as_void_ptr());
+        cmd_execute_indirect(
+            xbox_ptr,
+            sig_single_mesh.as_void_ptr(),
+            1,
+            arg_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        cmd_execute_indirect(
+            xbox_ptr,
+            sig_multi_mesh.as_void_ptr(),
+            1,
+            arg_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+    }
+    let skip_calls = host_impl.take_calls();
+    assert!(
+        skip_calls.is_empty(),
+        "unrewritten unrooted mesh PSO must emit zero host calls: {skip_calls:?}"
+    );
+    let skip_delta = snapshot_gpu_execution_milestones().saturating_sub(before_skip);
+    assert_eq!(skip_delta.inline_va_draws_skipped, 2);
+    assert_eq!(skip_delta.mesh_draws_skipped, 2);
+
+    // 1b. Rewritten VA-table mesh PSO binds 8-dword VaTableHeader push constants and admits both
+    //     single-arg and multi-arg ExecuteIndirect(DispatchMesh)!
+    let before_ok = snapshot_gpu_execution_milestones();
+    unsafe {
+        cmd_set_pipeline_state(xbox_ptr, va_mesh_pso.as_void_ptr());
+        cmd_execute_indirect(
+            xbox_ptr,
+            sig_single_mesh.as_void_ptr(),
+            1,
+            arg_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        cmd_set_pipeline_state(xbox_ptr, multi_va_mesh_pso.as_void_ptr());
+        cmd_execute_indirect(
+            xbox_ptr,
+            sig_multi_mesh.as_void_ptr(),
+            2,
+            arg_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+    }
+    let ok_calls = host_impl.take_calls();
+    let va_pushes: Vec<(u32, usize)> = ok_calls
+        .iter()
+        .filter_map(|c| match c {
+            RecordedIndirectCall::SetRootConstants(_, param, data)
+                if data.len() == VA_TABLE_SHADER_BINDING_DWORDS as usize =>
+            {
+                Some((*param, data.len()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        va_pushes
+            .iter()
+            .any(|&(p, len)| p == va_param_idx && len == VA_TABLE_SHADER_BINDING_DWORDS as usize),
+        "expected single-arg mesh VA-table push at param {va_param_idx}: {ok_calls:?}"
+    );
+    assert!(
+        va_pushes
+            .iter()
+            .any(|&(p, len)| p == multi_va_param_idx
+                && len == VA_TABLE_SHADER_BINDING_DWORDS as usize),
+        "expected multi-arg mesh VA-table push at param {multi_va_param_idx}: {ok_calls:?}"
+    );
+    assert_eq!(
+        ok_calls
+            .iter()
+            .filter(|c| matches!(c, RecordedIndirectCall::DrawMeshTasksIndirect(..)))
+            .count(),
+        1,
+        "expected single-arg indirect mesh draw to be admitted: {ok_calls:?}"
+    );
+    assert_eq!(
+        ok_calls
+            .iter()
+            .filter(|c| matches!(c, RecordedIndirectCall::DrawMeshTasks(..)))
+            .count(),
+        2,
+        "expected both multi-arg DispatchMesh draws to be admitted: {ok_calls:?}"
+    );
+    let ok_delta = snapshot_gpu_execution_milestones().saturating_sub(before_ok);
+    assert_eq!(ok_delta.inline_va_draws_skipped, 0);
+    assert_eq!(ok_delta.mesh_draws_skipped, 0);
+    assert!(xbox_cl.state.last_recorded_error_op().is_none());
+
+    // 2. Without a live GpuVaTableOwner, VA-table mesh PSO fails closed and skips both draws!
+    let no_va_cl = new_xbox_command_list(
+        Arc::clone(&host),
+        Arc::clone(&descriptors),
+        Arc::clone(&buffer_addrs),
+        Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("no va xbox cl");
+    let no_va_ptr = no_va_cl.as_void_ptr();
+    no_va_cl
+        .state
+        .recording
+        .lock()
+        .unwrap()
+        .bound_rtvs
+        .push(rtv_view);
+    let before_nova = snapshot_gpu_execution_milestones();
+    unsafe {
+        cmd_set_graphics_root_signature(no_va_ptr, rs_com.as_void_ptr());
+        cmd_set_pipeline_state(no_va_ptr, va_mesh_pso.as_void_ptr());
+        cmd_execute_indirect(
+            no_va_ptr,
+            sig_single_mesh.as_void_ptr(),
+            1,
+            arg_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        cmd_set_pipeline_state(no_va_ptr, multi_va_mesh_pso.as_void_ptr());
+        cmd_execute_indirect(
+            no_va_ptr,
+            sig_multi_mesh.as_void_ptr(),
+            1,
+            arg_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+    }
+    let nova_calls = host_impl.take_calls();
+    assert!(
+        !nova_calls.iter().any(|c| matches!(
+            c,
+            RecordedIndirectCall::DrawMeshTasks(..)
+                | RecordedIndirectCall::DrawMeshTasksIndirect(..)
+        )),
+        "missing VA table owner must fail closed without recording mesh draws: {nova_calls:?}"
+    );
+    let nova_delta = snapshot_gpu_execution_milestones().saturating_sub(before_nova);
+    assert_eq!(nova_delta.mesh_draws_skipped, 2);
+}
