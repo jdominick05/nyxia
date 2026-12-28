@@ -9,7 +9,7 @@ use gantry_host_api::resource::MemoryClass;
 use gantry_host_api::{HostGpu, TextureId, TextureViewId};
 
 use crate::heap::DescriptorRegistry;
-use crate::mem_ledger::InlineLedgerEntry;
+use crate::mem_ledger::{InlineCacheLedger, InlineKeyFields, InlineLedgerEntry};
 use crate::resource::{
     DeferredInlineTextureReaper, DeviceTimeline, TimelineTicketSnapshot, XboxTextureGuestBacking,
     compute_xbox_texture_layout,
@@ -275,15 +275,15 @@ impl InlineTextureCache {
             .len()
     }
 
-    /// Append every live cached entry to `out` for the memory ledger. Retired textures awaiting
-    /// reclamation are not listed; the residency telemetry already counts them.
+    /// Append every live cached entry to `out` for the memory ledger, and return the counts of
+    /// its views and of the retired textures, which are not listed.
     /// `views_in_slots` must have been gathered before the call, so only the cache lock is held
     /// here; `out` is reserved outside it.
     pub(crate) fn collect_ledger_entries(
         &self,
         views_in_slots: &HashSet<TextureViewId>,
         out: &mut Vec<InlineLedgerEntry>,
-    ) {
+    ) -> InlineCacheLedger {
         let len = self
             .inner
             .lock()
@@ -292,8 +292,31 @@ impl InlineTextureCache {
             .len();
         out.reserve(len);
         let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut ledger = InlineCacheLedger {
+            unindexed_views: inner.unindexed_views.len() as u64,
+            retired_textures: inner.pending_retired.len() as u64,
+            ..InlineCacheLedger::default()
+        };
+        for pending in &inner.pending_retired {
+            ledger.retired_views += pending.view_ids.len() as u64;
+            ledger.retired_estimated_bytes += pending.estimated_bytes;
+        }
         out.extend(inner.entries.iter().map(|(key, cached)| {
+            ledger.live_views += cached.cached_views.len() as u64;
+            if ledger.query.is_none() {
+                ledger.query = cached.backing.as_ref().map(|b| b.query.clone());
+            }
             InlineLedgerEntry {
+                key: InlineKeyFields {
+                    dimension: key.dimension,
+                    width: key.width,
+                    height: key.height,
+                    depth_or_array: key.depth_or_array,
+                    mip_levels: key.mip_levels,
+                    format: key.format,
+                    layout: key.layout,
+                },
+                unreadable: false,
                 guest_va: key.guest_va,
                 guest_len: cached
                     .backing
@@ -308,6 +331,7 @@ impl InlineTextureCache {
                     .any(|view| views_in_slots.contains(view)),
             }
         }));
+        ledger
     }
 
     /// Look up `key` by exact match (keeping `unordered_access` distinct so SRV upload-tracking

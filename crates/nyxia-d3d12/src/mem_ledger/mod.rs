@@ -7,6 +7,8 @@
 mod baselines;
 mod blobs;
 mod intervals;
+mod objects;
+mod overlap;
 mod resource_textures;
 mod snapshot;
 mod tiles;
@@ -18,10 +20,15 @@ pub use crate::cmdlist::{ShadowArenaWalk, ShadowOriginWalk};
 
 pub(crate) use self::baselines::{BaselineCounters, TrackedBytes};
 pub(crate) use self::blobs::{BlobLedger, PendingBlobCharge, SpirvCharge};
+pub(crate) use self::objects::register_shader_cache;
+pub use self::objects::{PendingFreeWalk, ShaderCacheWalk, ViewWalk};
+pub use self::overlap::{InlineOverlapWalk, KeyFieldDiffs, OverlapClass};
 pub use self::resource_textures::ResourceTextureWalk;
 pub(crate) use self::resource_textures::{
     ResourceTextureLedger, ResourceTextureTicket, TextureClass, TextureRecord,
 };
 pub use self::snapshot::{D3d12MemorySnapshot, InlineTextureWalk, snapshot_memory_ledger};
-pub(crate) use self::snapshot::{DeviceProbe, InlineLedgerEntry, register_device};
+pub(crate) use self::snapshot::{
+    DeviceProbe, InlineCacheLedger, InlineKeyFields, InlineLedgerEntry, register_device,
+};
 pub(crate) use self::tiles::{TILE_BYTES, TILES_PER_BLOCK, TileBitmap, TileRecord};

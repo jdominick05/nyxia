@@ -286,6 +286,12 @@ impl DeferredTextureReaper {
         inner.max_retired_count = max_count;
     }
 
+    /// Live shader views registered over this device's resource textures (memory ledger).
+    pub(crate) fn child_view_count(&self) -> u64 {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.child_views.values().map(|v| v.len() as u64).sum()
+    }
+
     /// Record a shader-visible SRV/UAV child [`TextureViewId`] created over `texture_id` so
     /// live reclamation can scrub it from live descriptor heaps before destroying `texture_id`.
     pub(crate) fn register_child_view(&self, texture_id: TextureId, view_id: TextureViewId) {

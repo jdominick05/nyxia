@@ -42,6 +42,16 @@ struct RecordingEpochs {
     in_flight: Vec<(u64, Weak<ScratchBufferReaper>, u64)>,
 }
 
+/// A non-blocking read of the device's queues, for the late-write diagnostic (`#1157`).
+/// `None` means a value could not be read without waiting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct InflightSample {
+    /// Submitted but incomplete timeline tickets, summed over all queues.
+    pub(crate) tickets: Option<u64>,
+    /// Completion-worker items with guest or mapped memory still to write, over all queues.
+    pub(crate) cpu_pending: Option<u64>,
+}
+
 /// Tracks monotonic submission tickets and active recording/unsubmitted command-list epochs
 /// across all live command queues belonging to one device.
 #[derive(Default)]
@@ -83,6 +93,34 @@ impl DeviceTimeline {
         }) {
             let _ = ptr;
             queues.push(Arc::downgrade(reaper));
+        }
+    }
+
+    /// Read how far behind the queues are. Never waits on a lock or fence and changes no state.
+    /// The queues are read one after another, so the sample is not atomic across them.
+    pub(crate) fn inflight_sample(&self) -> InflightSample {
+        if self.any_queue_failed() {
+            return InflightSample::default();
+        }
+        let queues: Vec<Arc<ScratchBufferReaper>> = match self.queues.try_lock() {
+            Ok(queues) => queues.iter().filter_map(Weak::upgrade).collect(),
+            Err(std::sync::TryLockError::Poisoned(p)) => {
+                p.into_inner().iter().filter_map(Weak::upgrade).collect()
+            }
+            Err(std::sync::TryLockError::WouldBlock) => return InflightSample::default(),
+        };
+        let mut tickets = Some(0u64);
+        let mut cpu_pending = Some(0u64);
+        for queue in &queues {
+            // Tickets first: a worker item is queued after its ticket is submitted.
+            tickets = tickets.zip(queue.inflight_tickets()).map(|(a, b)| a + b);
+            cpu_pending = cpu_pending
+                .zip(queue.pending_cpu_work())
+                .map(|(a, b)| a + b);
+        }
+        InflightSample {
+            tickets,
+            cpu_pending,
         }
     }
 

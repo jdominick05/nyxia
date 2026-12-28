@@ -41,7 +41,7 @@ pub use buffer_reaper::{
     DeferredBufferReaper, DeviceTimeline,
 };
 pub(crate) use buffer_reaper::{
-    DEFAULT_TIMELINE_RECLAIM_TIMEOUT, RetiredBuffer, TimelineTicketSnapshot,
+    DEFAULT_TIMELINE_RECLAIM_TIMEOUT, InflightSample, RetiredBuffer, TimelineTicketSnapshot,
     destroy_retired_buffer, fail_closed_retired_buffer,
 };
 pub(crate) use cpu_shadow::CpuShadowIndex;

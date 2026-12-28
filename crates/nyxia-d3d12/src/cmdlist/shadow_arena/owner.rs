@@ -33,7 +33,8 @@ use crate::exports::{
 };
 use crate::mem_ledger::{TileBitmap, TileRecord};
 use crate::resource::{
-    CpuShadowIndex, DeferredBufferReaper, DeviceTimeline, is_committed_readable_guest_range,
+    CpuShadowIndex, DeferredBufferReaper, DeviceTimeline, InflightSample,
+    is_committed_readable_guest_range,
 };
 use crate::trace::{RebarTelemetry, ShadowSlabOriginSnapshot, ShadowSlabOriginStats};
 
@@ -1504,7 +1505,15 @@ impl ShadowArenaOwner {
 
     /// Queue a task-buffer range for the submit-time recheck (`#1147`).
     pub(crate) fn queue_late_write_probe(&self, probe: LateWriteProbe) {
-        self.core.late_writes.push(probe);
+        self.core.late_writes.push(probe, self.inflight_sample());
+    }
+
+    fn inflight_sample(&self) -> InflightSample {
+        self.core
+            .device_timeline
+            .get()
+            .map(|timeline| timeline.inflight_sample())
+            .unwrap_or_default()
     }
 
     /// Account one `ExecuteCommandLists` of the lists identified by `batch`, rescan due probes
@@ -1517,7 +1526,8 @@ impl ShadowArenaOwner {
         batch: &[usize],
         read_inline: impl Fn(usize, BufferId, u64, u64) -> Option<Vec<u8>>,
     ) -> Vec<String> {
-        self.core.late_writes.recheck(batch, |probe| {
+        let now = self.inflight_sample();
+        self.core.late_writes.recheck(batch, now, |probe| {
             let len = probe.scan_len;
             match probe.source {
                 // An `Unmap` since record time has flushed to the host buffer.

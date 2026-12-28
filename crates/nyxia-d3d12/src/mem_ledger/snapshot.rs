@@ -7,13 +7,19 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, Weak};
 
+use gantry_host_api::resource::Format;
+
 use crate::cmdlist::{ShadowArenaWalk, walk_shadow_arenas};
 use crate::device::InlineTextureCache;
-use crate::heap::DescriptorRegistry;
+use crate::exports::VirtualAllocationQueryCallback;
+use crate::heap::{DeferredTextureViewReaper, DescriptorRegistry};
+use crate::resource::{DeferredBufferReaper, DeferredTextureReaper, XboxTextureStagingReaper};
 
 use super::baselines::BaselineCounters;
 use super::blobs::BlobLedger;
 use super::intervals::union_len;
+use super::objects::{PendingFreeWalk, ShaderCacheWalk, ViewWalk, walk_shader_caches};
+use super::overlap::{self, InlineOverlapWalk};
 use super::resource_textures::{self, ResourceTextureLedger, ResourceTextureWalk};
 
 /// Weak handles to the state of one device.
@@ -23,6 +29,10 @@ pub(crate) struct DeviceProbe {
     pub(crate) resource_textures: Weak<ResourceTextureLedger>,
     pub(crate) baselines: Weak<BaselineCounters>,
     pub(crate) imported_guest_bytes: Weak<AtomicU64>,
+    pub(crate) buffer_reaper: Weak<DeferredBufferReaper>,
+    pub(crate) texture_reaper: Weak<DeferredTextureReaper>,
+    pub(crate) view_reaper: Weak<DeferredTextureViewReaper>,
+    pub(crate) staging_reaper: Weak<XboxTextureStagingReaper>,
 }
 
 impl DeviceProbe {
@@ -41,6 +51,10 @@ impl DeviceProbe {
             resource_textures: Weak::clone(&self.resource_textures),
             baselines: Weak::clone(&self.baselines),
             imported_guest_bytes: Weak::clone(&self.imported_guest_bytes),
+            buffer_reaper: Weak::clone(&self.buffer_reaper),
+            texture_reaper: Weak::clone(&self.texture_reaper),
+            view_reaper: Weak::clone(&self.view_reaper),
+            staging_reaper: Weak::clone(&self.staging_reaper),
         }
     }
 }
@@ -65,6 +79,34 @@ pub(crate) struct InlineLedgerEntry {
     pub(crate) unordered_access: bool,
     /// Whether any of the entry's cached views is in a descriptor slot.
     pub(crate) in_descriptor: bool,
+    /// The rest of the cache key, for classifying entries that share a guest address.
+    pub(crate) key: InlineKeyFields,
+    /// The guest range was not committed and readable when sampled.
+    pub(crate) unreadable: bool,
+}
+
+/// Inline cache key fields other than the guest address and UAV flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InlineKeyFields {
+    pub(crate) dimension: u32,
+    pub(crate) width: u64,
+    pub(crate) height: u32,
+    pub(crate) depth_or_array: u16,
+    pub(crate) mip_levels: u16,
+    pub(crate) format: Format,
+    pub(crate) layout: u32,
+}
+
+/// What one inline cache holds besides the entries copied out of it.
+#[derive(Default)]
+pub(crate) struct InlineCacheLedger {
+    pub(crate) live_views: u64,
+    pub(crate) unindexed_views: u64,
+    pub(crate) retired_views: u64,
+    pub(crate) retired_textures: u64,
+    pub(crate) retired_estimated_bytes: u64,
+    /// Page query of the entries' guest backings, to run outside the cache lock.
+    pub(crate) query: Option<VirtualAllocationQueryCallback>,
 }
 
 /// Aggregate of the inline Xbox texture cache. Byte figures are estimates.
@@ -87,6 +129,10 @@ pub struct InlineTextureWalk {
     pub tiled_bytes: u64,
     pub unordered_access_entries: u64,
     pub unordered_access_bytes: u64,
+    /// Entries whose guest range is not committed and readable (stale or speculative).
+    pub unreadable_entries: u64,
+    pub unreadable_bytes: u64,
+    pub overlap: InlineOverlapWalk,
 }
 
 pub(super) fn aggregate_inline(entries: &[InlineLedgerEntry]) -> InlineTextureWalk {
@@ -120,7 +166,12 @@ pub(super) fn aggregate_inline(entries: &[InlineLedgerEntry]) -> InlineTextureWa
             walk.unordered_access_entries += 1;
             walk.unordered_access_bytes = walk.unordered_access_bytes.saturating_add(bytes);
         }
+        if entry.unreadable {
+            walk.unreadable_entries += 1;
+            walk.unreadable_bytes = walk.unreadable_bytes.saturating_add(bytes);
+        }
     }
+    walk.overlap = overlap::classify(entries);
     addresses.sort_unstable();
     addresses.dedup();
     walk.distinct_guest_va = addresses.len() as u64;
@@ -146,6 +197,9 @@ pub struct D3d12MemorySnapshot {
     pub inline_textures: InlineTextureWalk,
     pub resource_textures: ResourceTextureWalk,
     pub shadow_arena: ShadowArenaWalk,
+    pub shader_cache: ShaderCacheWalk,
+    pub views: ViewWalk,
+    pub pending_free: PendingFreeWalk,
 }
 
 /// Read the counters and walk every live device. Call only when sampling.
@@ -161,6 +215,7 @@ pub fn snapshot_memory_ledger() -> D3d12MemorySnapshot {
         pending_blob_bytes: pending,
         pending_blob_unique_bytes: pending_unique,
         resolved_spirv_bytes: spirv,
+        shader_cache: walk_shader_caches(),
         ..D3d12MemorySnapshot::default()
     };
     let mut inline = Vec::new();
@@ -182,11 +237,59 @@ pub fn snapshot_memory_ledger() -> D3d12MemorySnapshot {
                 .descriptors
                 .upgrade()
                 .map_or_else(HashSet::new, |d| d.texture_views_in_slots());
-            cache.collect_ledger_entries(&bound, &mut inline);
+            let start = inline.len();
+            let ledger = cache.collect_ledger_entries(&bound, &mut inline);
+            // The cache lock is released: page queries only see the copies.
+            if let Some(query) = &ledger.query {
+                overlap::mark_unreadable(&mut inline[start..], query);
+            }
+            add_inline_cache(&ledger, &mut out.views, &mut out.pending_free);
         }
+        add_device_objects(device, &mut out.views, &mut out.pending_free);
     }
     out.inline_textures = aggregate_inline(&inline);
     out.resource_textures = resource_textures::aggregate(&textures);
     out.shadow_arena = walk_shadow_arenas();
     out
+}
+
+fn add_inline_cache(
+    cache: &InlineCacheLedger,
+    views: &mut ViewWalk,
+    pending: &mut PendingFreeWalk,
+) {
+    views.inline_live += cache.live_views;
+    views.inline_unindexed += cache.unindexed_views;
+    views.inline_retired += cache.retired_views;
+    pending.inline_textures += cache.retired_textures;
+    pending.inline_texture_bytes += cache.retired_estimated_bytes;
+}
+
+/// Read one device's token table and deferred queues, one lock at a time.
+fn add_device_objects(device: &DeviceProbe, views: &mut ViewWalk, pending: &mut PendingFreeWalk) {
+    if let Some(descriptors) = device.descriptors.upgrade() {
+        let (live, texture_view, slots) = descriptors.token_counts();
+        views.tokens_live += live;
+        views.tokens_texture_view += texture_view;
+        views.token_slots += slots;
+    }
+    if let Some(reaper) = device.buffer_reaper.upgrade() {
+        pending.buffers += reaper.pending_count() as u64;
+        pending.buffer_bytes += reaper.pending_bytes();
+    }
+    if let Some(reaper) = device.texture_reaper.upgrade() {
+        pending.textures += reaper.pending_count() as u64;
+        pending.texture_bytes += reaper.pending_bytes();
+        views.resource_child += reaper.child_view_count();
+    }
+    if let Some(reaper) = device.view_reaper.upgrade() {
+        pending.image_views += reaper.pending_count() as u64;
+    }
+    if let Some(reaper) = device.staging_reaper.upgrade() {
+        let (inflight, inflight_bytes, pooled, pooled_bytes) = reaper.ledger_counts();
+        pending.staging_inflight += inflight;
+        pending.staging_inflight_bytes += inflight_bytes;
+        pending.staging_pooled += pooled;
+        pending.staging_pooled_bytes += pooled_bytes;
+    }
 }

@@ -14565,11 +14565,22 @@ fn shadow_arena_late_write_probe_finds_bytes_written_after_dispatch() {
     let list_key = cl.as_void_ptr() as usize;
     let no_inline = |_: usize, _: BufferId, _: u64, _: u64| None;
 
+    // A queue with two tickets outstanding at record time.
+    let fence = fx.host.create_fence(0).expect("fence");
+    let busy = Arc::new(crate::queue::ScratchBufferReaper::new(
+        Arc::clone(&fx.host),
+        fence,
+    ));
+    fx.dev.state.device_timeline.register_queue(&busy);
+    busy.record_submitted(2);
+
     // Zero at `Dispatch()`: queued once, and unrelated submissions neither read nor drop it.
     dispatch_at(640);
     assert_eq!(fx.arena().pending_late_write_probes(), 1);
     store_va(mapped, 640, dst_va + 0x100);
+    fx.host.signal_fence(fence, 2).expect("signal");
     assert!(fx.arena().recheck_late_writes(&[0], no_inline).is_empty());
+    busy.record_submitted(3);
     let lines = fx.arena().recheck_late_writes(&[list_key], no_inline);
     assert_eq!(lines.len(), 1, "{lines:?}");
     for field in [
@@ -14578,10 +14589,17 @@ fn shadow_arena_late_write_probe_finds_bytes_written_after_dispatch() {
         "submits_after=2",
         "at_owner_submit=true",
         "valid_vas=1",
+        "inflight_at_record=2",
+        "inflight_at_owner_submit=1",
+        "min_inflight=0",
+        "cpu_pending_at_record=0",
+        "cpu_pending_at_owner_submit=0",
     ] {
         assert!(lines[0].contains(field), "{field} missing in {}", lines[0]);
     }
     assert_eq!(fx.arena().pending_late_write_probes(), 0);
+
+    fx.host.signal_fence(fence, 3).expect("signal");
 
     // The same through `ExecuteCommandLists`.
     dispatch_at(1280);

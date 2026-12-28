@@ -203,6 +203,7 @@ impl HostGpu for SessionHostGpu {
                     &mut t.stats.live_texture_estimated_bytes,
                     texture,
                 );
+                t.remove_image_views_of(texture);
             });
         }
     }
@@ -215,6 +216,7 @@ impl HostGpu for SessionHostGpu {
         let id = self.require_inner()?.create_texture_view(desc)?;
         self.track_resources(|t| {
             ResourceTracker::insert_handle(&mut t.texture_views, &mut t.stats.texture_views, id);
+            t.insert_image_view(desc.texture, id);
         });
         Ok(id)
     }
@@ -228,6 +230,7 @@ impl HostGpu for SessionHostGpu {
                     &mut t.stats.texture_views,
                     view,
                 );
+                t.remove_image_view(view);
             });
         }
     }

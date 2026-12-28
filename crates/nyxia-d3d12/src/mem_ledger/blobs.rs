@@ -61,6 +61,16 @@ impl BlobLedger {
             self.spirv_bytes.load(Ordering::Relaxed),
         )
     }
+
+    /// Bytes of those `(allocation address, bytes)` vectors that resolved pipelines also hold.
+    pub(super) fn resolved_bytes_of(&self, words: &[(usize, u64)]) -> u64 {
+        let held = self.spirv_sets.lock().unwrap_or_else(|p| p.into_inner());
+        words
+            .iter()
+            .filter(|(key, _)| held.contains_key(key))
+            .map(|&(_, bytes)| bytes)
+            .sum()
+    }
 }
 
 /// Bytecode retained by one pending translation. The default charge counts nothing.
