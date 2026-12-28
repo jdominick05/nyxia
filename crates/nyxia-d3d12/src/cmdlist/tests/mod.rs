@@ -869,6 +869,7 @@ fn recording_draw_diag_info_snapshots_bound_state() {
         compute_pso_mutating_unknown_root: true,
         compute_pso_mutating_va_translated: false,
         compute_pso_mutating_root_const_va_pairs: Arc::from([]),
+        compute_pso_mutating_root_const_shifted_vas: Arc::from([]),
         compute_pso_mutating_indirect_va_descs: Arc::from([]),
         graphics_pso: None,
         graphics_pso_uses_unrooted_bda: false,

@@ -13331,3 +13331,304 @@ fn shadow_arena_1095_unmap_none_preserves_untouched_shadow_ranges() {
         "clean Unmap(None) on guest_va_sync must preserve untouched Shadow range"
     );
 }
+
+#[test]
+fn shadow_arena_loop2_shifted40_root_constant_shadows_and_clears_wp_and_clear_state() {
+    use crate::cmdlist::draws::cmd_set_pipeline_state;
+    use crate::cmdlist::recording::diag_compute_psb_shadow_decision_with_shifted;
+    use crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED;
+    use crate::pipeline::{
+        ComputePipelineTemplate, ComputeSpirvMeta, RootConstShiftedVa,
+        new_compute_pipeline_with_shared_template,
+    };
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let (test_host, buffer_addrs, _reaper, shadow_arena, va_table, rt_control, cl) =
+        setup_shadow_harness(1024 * 1024);
+    let host: Arc<dyn HostGpu> = test_host.clone();
+    rt_control.set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
+
+    // Minimal compute SPIR-V:
+    // - param 0 = Constants(2 dwords):
+    //   PC[0] = u64(PC[0]) << 8 -> F_va(..., true)   (mutating shifted 40-bit VA)
+    //   PC[1] = u64(PC[1]) << 8 -> F_va(..., false)  (read-only shifted 40-bit VA -> excluded)
+    // - private VA-table header at PC[2..10]
+    let mut words: Vec<u32> = vec![0x0723_0203, 0x0001_0500, 0, 80, 0];
+    let mut emit = |op: u32, ops: &[u32]| {
+        words.push((((ops.len() + 1) as u32) << 16) | (op & 0xFFFF));
+        words.extend_from_slice(ops);
+    };
+    emit(17, &[1]); // OpCapability Shader
+    emit(14, &[0, 1]); // OpMemoryModel Logical GLSL450
+    emit(15, &[5, 22, 0x6E69_616D, 0]); // OpEntryPoint GLCompute %22 "main"
+    emit(19, &[1]); // void
+    emit(20, &[2]); // bool
+    emit(21, &[3, 32, 0]); // u32
+    emit(21, &[4, 64, 0]); // u64
+    emit(23, &[5, 3, 2]); // uvec2
+    emit(30, &[6, 5, 2]); // { uvec2, bool }
+    emit(33, &[7, 6, 5, 3, 2]); // fn(uvec2, u32, bool) -> { uvec2, bool }
+    emit(33, &[8, 1]); // fn() -> void
+    emit(30, &[9, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3]); // RootBlock: 2 guest + 8 VA
+    emit(32, &[10, 9, 9]); // ptr PushConstant RootBlock
+    emit(32, &[11, 9, 3]); // ptr PushConstant u32
+    emit(59, &[10, 12, 9]); // %12 = OpVariable PushConstant
+    emit(42, &[2, 13]); // false
+    emit(41, &[2, 14]); // true
+    emit(43, &[3, 15, 0]); // 0u32
+    emit(43, &[3, 16, 1]); // 1u32
+    emit(43, &[3, 17, 2]); // 2u32
+    emit(43, &[3, 18, 4]); // 4u32
+    emit(43, &[3, 19, VA_ENTRY_FLAG_WRITE_PROTECTED as u32]); // 16u32
+    emit(43, &[4, 20, 8, 0]); // 8u64
+    emit(43, &[4, 21, 32, 0]); // 32u64
+    // VA helper %23(uvec2, u32, bool) -> { uvec2, bool }
+    emit(54, &[6, 23, 2, 7]);
+    emit(55, &[5, 24]);
+    emit(55, &[3, 25]);
+    emit(55, &[2, 26]);
+    emit(248, &[27]);
+    emit(65, &[11, 28, 12, 17]); // AC(pc, 2)
+    emit(61, &[3, 29, 28]);
+    emit(199, &[3, 30, 29, 19]); // & 16
+    emit(80, &[6, 31, 24, 26]);
+    emit(254, &[31]);
+    emit(56, &[]);
+    // main %22()
+    emit(54, &[1, 22, 0, 8]);
+    emit(248, &[32]);
+    // Mutating: u64(PC[0]) << 8 -> split -> F_va(..., true)
+    emit(65, &[11, 33, 12, 15]);
+    emit(61, &[3, 34, 33]);
+    emit(113, &[4, 35, 34]);
+    emit(196, &[4, 36, 35, 20]);
+    emit(113, &[3, 37, 36]);
+    emit(194, &[4, 38, 36, 21]);
+    emit(113, &[3, 39, 38]);
+    emit(80, &[5, 40, 37, 39]);
+    emit(57, &[6, 41, 23, 40, 18, 14]);
+    // Read-only: u64(PC[1]) << 8 -> split -> F_va(..., false)
+    emit(65, &[11, 42, 12, 16]);
+    emit(61, &[3, 43, 42]);
+    emit(113, &[4, 44, 43]);
+    emit(196, &[4, 45, 44, 20]);
+    emit(113, &[3, 46, 45]);
+    emit(194, &[4, 47, 45, 21]);
+    emit(113, &[3, 48, 47]);
+    emit(80, &[5, 49, 46, 48]);
+    emit(57, &[6, 50, 23, 49, 18, 13]);
+    emit(253, &[]);
+    emit(56, &[]);
+
+    let rs_desc = gantry_host_api::pipeline::RootSignatureDesc::new(&[
+        gantry_host_api::pipeline::RootParameter::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 2,
+        },
+        gantry_host_api::pipeline::RootParameter::Constants {
+            shader_register: 1,
+            register_space: 0,
+            dword_count: 8,
+        },
+    ]);
+    let rs_id = host.create_root_signature(&rs_desc).expect("root sig");
+    let rs_owner = Arc::new(OwnedRootSignature::new(
+        Arc::clone(&host),
+        rs_id,
+        Arc::clone(&cl.state.deferred_host_handle_reaper),
+    ));
+    let root_params = vec![RootParamMeta::Constants {
+        shader_register: 0,
+        register_space: 0,
+        dword_count: 2,
+    }];
+    let meta = ComputeSpirvMeta {
+        uses_va_translated_bda: true,
+        va_table_root_param: Some(1),
+        mutating_unknown_root: false,
+        mutating_va_translated: true,
+        ..ComputeSpirvMeta::default()
+    };
+    let tmpl = Arc::new(ComputePipelineTemplate::new(
+        rs_id,
+        Arc::new(words),
+        None,
+        None,
+        Some(Arc::clone(&rs_owner)),
+    ));
+    let pso = new_compute_pipeline_with_shared_template(
+        Arc::clone(&host),
+        tmpl,
+        root_params.clone(),
+        meta,
+    );
+    let expected = [RootConstShiftedVa {
+        param: 0,
+        dword: 0,
+        shift_bits: 8,
+    }];
+    assert_eq!(
+        pso.state.compute_mutating_root_const_shifted_vas().as_ref(),
+        &expected
+    );
+
+    // 256-byte-aligned 40-bit guest VAs (above 4 GiB so the high byte is non-zero).
+    let size = 65536u64;
+    let wr_va = 0x2_E000_0100u64;
+    let ro_va = 0x2_F000_0100u64;
+    let wr_slab = make_slab_buf(&*host, size);
+    let ro_slab = make_slab_buf(&*host, size);
+    buffer_addrs.insert_uma_slab(0x2_E000_0000u64, size, wr_slab);
+    buffer_addrs.insert_uma_slab(0x2_F000_0000u64, size, ro_slab);
+
+    unsafe {
+        cmd_set_pipeline_state(cl.as_void_ptr(), pso.as_void_ptr());
+    }
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        assert_eq!(
+            rec.compute_pso_mutating_root_const_shifted_vas.as_ref(),
+            &expected
+        );
+        rec.compute_root.params = root_params;
+    }
+
+    let consts = [(wr_va >> 8) as u32, (ro_va >> 8) as u32];
+    unsafe {
+        cmd_set_compute_root_32bit_constants(
+            cl.as_void_ptr(),
+            0,
+            consts.len() as u32,
+            consts.as_ptr().cast(),
+            0,
+        );
+    }
+
+    // Reject out-of-range shift_bits (0 and 25) and confirm valid shift_bits=8 requests only wr_slab.
+    {
+        let rec = cl.state.recording.lock().unwrap();
+        assert!(matches!(
+            diag_compute_psb_shadow_decision_with_shifted(
+                true,
+                false,
+                false,
+                0,
+                false,
+                true,
+                &[],
+                &[
+                    RootConstShiftedVa {
+                        param: 0,
+                        dword: 0,
+                        shift_bits: 0,
+                    },
+                    RootConstShiftedVa {
+                        param: 0,
+                        dword: 0,
+                        shift_bits: 25,
+                    },
+                ],
+                None,
+                true,
+                true,
+                &rec.compute_root,
+                Some(shadow_arena.as_ref()),
+            ),
+            DiagComputePsbDecision::Admit {
+                use_shadow_safe_va_table: true,
+                ..
+            }
+        ));
+        match diag_compute_psb_shadow_decision_with_shifted(
+            true,
+            false,
+            false,
+            0,
+            false,
+            true,
+            &[],
+            &expected,
+            None,
+            true,
+            true,
+            &rec.compute_root,
+            Some(shadow_arena.as_ref()),
+        ) {
+            DiagComputePsbDecision::NeedsShadows(ids) => assert_eq!(ids, vec![wr_slab]),
+            _ => panic!("expected NeedsShadows([wr_slab]) for shifted 40-bit root constant"),
+        }
+    }
+
+    // Dispatch creates shadow for wr_slab (never ro_slab) and clears WP on the shadow chunk.
+    unsafe {
+        cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None);
+    }
+    assert!(shadow_arena.has_current_shadow(wr_slab));
+    assert!(!shadow_arena.has_current_shadow(ro_slab));
+    {
+        let rec = cl.state.recording.lock().unwrap();
+        match diag_compute_psb_shadow_decision_with_shifted(
+            true,
+            false,
+            false,
+            0,
+            false,
+            true,
+            &[],
+            &expected,
+            None,
+            true,
+            true,
+            &rec.compute_root,
+            Some(shadow_arena.as_ref()),
+        ) {
+            DiagComputePsbDecision::AdmitShadow {
+                use_shadow_safe_va_table: true,
+                pending_written,
+                ..
+            } => {
+                assert_eq!(pending_written.slab_ranges().len(), 1);
+                assert_eq!(pending_written.slab_ranges()[0].0, wr_slab);
+                assert_eq!(pending_written.slab_ranges()[0].1, 0x100);
+            }
+            _ => {
+                panic!("expected AdmitShadow with pending written_slab_ranges for shadowed wr_slab")
+            }
+        }
+    }
+
+    cl.state.commit_pending_va_table_uploads();
+    let safe_snap = va_table
+        .latest_shadow_safe_snapshot()
+        .expect("shadow-safe VA snapshot");
+    let shadow_bda = shadow_arena.get(wr_slab).expect("shadow").chunks[0].shadow_bda;
+    let ro_bda = host.buffer_address(ro_slab).expect("ro_slab host BDA");
+    assert!(matches!(
+        safe_snap.lookup_guest_va(wr_va, 4),
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == shadow_bda + 0x100
+                && (flags & VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
+    ));
+    assert!(matches!(
+        safe_snap.lookup_guest_va(ro_va, 4),
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == ro_bda + 0x100
+                && (flags & VA_ENTRY_FLAG_WRITE_PROTECTED != 0)
+    ));
+
+    // ClearState clears `compute_pso_mutating_root_const_shifted_vas`.
+    unsafe {
+        crate::cmdlist::cmd_clear_state(cl.as_void_ptr(), std::ptr::null_mut());
+    }
+    assert!(
+        cl.state
+            .recording
+            .lock()
+            .unwrap()
+            .compute_pso_mutating_root_const_shifted_vas
+            .is_empty()
+    );
+}

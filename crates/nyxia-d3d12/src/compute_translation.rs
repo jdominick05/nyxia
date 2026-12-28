@@ -145,9 +145,13 @@ pub struct ResolvedCompute {
     /// pre-created host pipelines, whose COM object carries the metadata instead.
     pub meta: Option<ComputeSpirvMeta>,
     /// SPIR-V-proven root-constant `(param, dword)` pairs whose assembled 64-bit guest VA reaches a
-    /// mutating `F_va(..., is_write != false)` call (`#1058`); `None` only for synthetic templates
+    /// mutating `F_va(..., is_write != false)` call (`#1058`). `None` only for synthetic templates
     /// that did not run `translate_compute`.
     pub(crate) mutating_root_const_va_pairs: Option<Arc<[crate::pipeline::RootConstVaPair]>>,
+    /// SPIR-V-proven single-dword shifted 40-bit root-constant VAs (`va >> shift_bits`) reaching a
+    /// mutating `F_va(..., is_write != false)` call (`#1135`). `None` only for synthetic templates
+    /// that did not run `translate_compute`.
+    pub(crate) mutating_root_const_shifted_vas: Option<Arc<[crate::pipeline::RootConstShiftedVa]>>,
     /// SPIR-V-proven root-descriptor structured task buffers whose 64-bit guest VA fields reach a
     /// mutating `F_va(..., is_write != false)` call (`#1060`); `None` only for synthetic templates
     /// that did not run `translate_compute`.
@@ -273,19 +277,34 @@ pub(crate) fn translate_compute(
     translate_timer.stop();
     let meta =
         parse_compute_spirv_meta_with_roots(&compiled.words, Some(&pending.rs_meta.parameters));
-    let (mutating_root_const_va_pairs, mutating_indirect_va_descs): (
-        Arc<[crate::pipeline::RootConstVaPair]>,
-        Arc<[crate::pipeline::IndirectVaRootDesc]>,
-    ) = if meta.mutating_va_translated {
-        let scanned =
-            crate::pipeline::scan_mutating_va_sources(&compiled.words, &pending.rs_meta.parameters);
-        (
-            Arc::from(scanned.root_const_va_pairs),
-            Arc::from(scanned.indirect_va_descs),
-        )
-    } else {
-        (Arc::from([]), Arc::from([]))
-    };
+    let scanned = meta.mutating_va_translated.then(|| {
+        crate::pipeline::scan_mutating_va_sources(&compiled.words, &pending.rs_meta.parameters)
+    });
+    let (mutating_root_const_va_pairs, mutating_root_const_shifted_vas, mutating_indirect_va_descs) =
+        match scanned {
+            Some(s) => (
+                Arc::<[crate::pipeline::RootConstVaPair]>::from(s.root_const_va_pairs),
+                Arc::<[crate::pipeline::RootConstShiftedVa]>::from(s.root_const_shifted_vas),
+                Arc::<[crate::pipeline::IndirectVaRootDesc]>::from(s.indirect_va_descs),
+            ),
+            None => (Arc::from([]), Arc::from([]), Arc::from([])),
+        };
+    if crate::rt_control::rt_diag_validate_env_enabled()
+        && (meta.mutating_va_translated || meta.uses_bvh_software_traversal)
+    {
+        let digest =
+            crate::rt_control::format_pso_hash_prefix(raw_bytecode_digest(&pending.raw_bytecode));
+        eprintln!(
+            "[rt-pso-map] digest={digest} words={} bvh_sw={} mut_va={} rc_pairs={} rc_shifted={} indirect_descs={} telem_param={:?}",
+            compiled.words.len(),
+            meta.uses_bvh_software_traversal,
+            meta.mutating_va_translated,
+            mutating_root_const_va_pairs.len(),
+            mutating_root_const_shifted_vas.len(),
+            mutating_indirect_va_descs.len(),
+            meta.bvh_telemetry_root_param,
+        );
+    }
     let (va_rs_meta, force_augment) =
         if meta.uses_va_translated_bda || meta.bvh_telemetry_root_param.is_some() {
             let mut aug = pending.rs_meta.clone();
@@ -332,6 +351,7 @@ pub(crate) fn translate_compute(
         cs_subgroup_size: compiled.required_subgroup_size,
         meta: Some(meta),
         mutating_root_const_va_pairs: Some(mutating_root_const_va_pairs),
+        mutating_root_const_shifted_vas: Some(mutating_root_const_shifted_vas),
         mutating_indirect_va_descs: Some(mutating_indirect_va_descs),
         cache_hit: compiled.cache_hit,
         translate_us,

@@ -261,6 +261,11 @@ impl PendingShadowWrittenIntervals {
         _anchors_enabled: bool,
     ) {
     }
+
+    #[cfg(test)]
+    pub(in crate::cmdlist) fn slab_ranges(&self) -> &[(gantry_host_api::BufferId, u64, u64)] {
+        &self.slab_ranges
+    }
 }
 
 /// Resolve the tightest trustworthy logical extent for a VA-translated write target
@@ -383,6 +388,7 @@ pub(in crate::cmdlist) struct AdmittedComputePsb<'a> {
 /// Evaluate the pure `shadow_arena` compute admission predicate under `rec` without allocating
 /// buffers or emitting host commands (`#1015`, `#1036`, `#1058`, `#1060`, `#1062`, `#1064`,
 /// `#1075`).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
     is_xbox: bool,
@@ -398,7 +404,7 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
     phase_root: &PhaseRootState,
     shadow_arena: Option<&super::super::shadow_arena::ShadowArenaOwner>,
 ) -> DiagComputePsbDecision {
-    diag_compute_psb_shadow_decision_with_rebar(
+    diag_compute_psb_shadow_decision_with_rebar_and_shifted(
         is_xbox,
         uses_unguarded,
         uses_guarded_mutating,
@@ -406,6 +412,43 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
         mutating_unknown_root,
         mutating_va_translated,
         mutating_root_const_va_pairs,
+        &[],
+        indirect_ctx,
+        shadow_loop3_enabled,
+        shadow_ordinary_uav_enabled,
+        phase_root,
+        shadow_arena,
+    )
+    .0
+}
+
+/// Same as [`diag_compute_psb_shadow_decision`], also taking proven single-dword shifted 40-bit
+/// root-constant VAs (`#1135`).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_shifted(
+    is_xbox: bool,
+    uses_unguarded: bool,
+    uses_guarded_mutating: bool,
+    mutating_root_param_mask: u64,
+    mutating_unknown_root: bool,
+    mutating_va_translated: bool,
+    mutating_root_const_va_pairs: &[crate::pipeline::RootConstVaPair],
+    mutating_root_const_shifted_vas: &[crate::pipeline::RootConstShiftedVa],
+    indirect_ctx: Option<IndirectVaDispatchCtx<'_>>,
+    shadow_loop3_enabled: bool,
+    shadow_ordinary_uav_enabled: bool,
+    phase_root: &PhaseRootState,
+    shadow_arena: Option<&super::super::shadow_arena::ShadowArenaOwner>,
+) -> DiagComputePsbDecision {
+    diag_compute_psb_shadow_decision_with_rebar_and_shifted(
+        is_xbox,
+        uses_unguarded,
+        uses_guarded_mutating,
+        mutating_root_param_mask,
+        mutating_unknown_root,
+        mutating_va_translated,
+        mutating_root_const_va_pairs,
+        mutating_root_const_shifted_vas,
         indirect_ctx,
         shadow_loop3_enabled,
         shadow_ordinary_uav_enabled,
@@ -417,6 +460,7 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision(
 
 /// Same as [`diag_compute_psb_shadow_decision`], also returning the number of ReBAR-coherent
 /// `ShadowArena` bypasses observed during admission (`#1075`).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar(
     is_xbox: bool,
@@ -426,6 +470,41 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar(
     mutating_unknown_root: bool,
     mutating_va_translated: bool,
     mutating_root_const_va_pairs: &[crate::pipeline::RootConstVaPair],
+    indirect_ctx: Option<IndirectVaDispatchCtx<'_>>,
+    shadow_loop3_enabled: bool,
+    shadow_ordinary_uav_enabled: bool,
+    phase_root: &PhaseRootState,
+    shadow_arena: Option<&super::super::shadow_arena::ShadowArenaOwner>,
+) -> (DiagComputePsbDecision, u64) {
+    diag_compute_psb_shadow_decision_with_rebar_and_shifted(
+        is_xbox,
+        uses_unguarded,
+        uses_guarded_mutating,
+        mutating_root_param_mask,
+        mutating_unknown_root,
+        mutating_va_translated,
+        mutating_root_const_va_pairs,
+        &[],
+        indirect_ctx,
+        shadow_loop3_enabled,
+        shadow_ordinary_uav_enabled,
+        phase_root,
+        shadow_arena,
+    )
+}
+
+/// Same as [`diag_compute_psb_shadow_decision_with_rebar`], also resolving proven single-dword
+/// shifted 40-bit root-constant VAs (`#1135`) in Loop 2.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar_and_shifted(
+    is_xbox: bool,
+    uses_unguarded: bool,
+    uses_guarded_mutating: bool,
+    mutating_root_param_mask: u64,
+    mutating_unknown_root: bool,
+    mutating_va_translated: bool,
+    mutating_root_const_va_pairs: &[crate::pipeline::RootConstVaPair],
+    mutating_root_const_shifted_vas: &[crate::pipeline::RootConstShiftedVa],
     indirect_ctx: Option<IndirectVaDispatchCtx<'_>>,
     shadow_loop3_enabled: bool,
     shadow_ordinary_uav_enabled: bool,
@@ -607,46 +686,32 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar(
             }
         }
     }
-    // Loop 2 (`#1058`, `#1060`): for verified VA-translated mutating writes
+    // Loop 2 (`#1058`, `#1060`, `#1135`): for verified VA-translated mutating writes
     // (`require_shadow_safe_va`), resolve ONLY the SPIR-V-proven `mutating_root_const_va_pairs`
-    // `(lo, hi)` root-constant slots as little-endian 64-bit guest VAs
-    // (`0x1_0000 .. (1 << 48)`) against `BufferAddressRegistry` (resolving `sparse_aliases` too)
-    // and shadow any matching live `is_uma_slab` backing buffer so
-    // `build_va_table_snapshot_with_overrides` clears `VA_ENTRY_FLAG_WRITE_PROTECTED` on its
-    // GPU-only shadow chunks before dispatch. Read-only root-constant VA pairs (`is_write == false`),
-    // adjacent non-pointer scalar pairs, and read-only SRV/CBV UMA root descriptors stay unshadowed
-    // and readable under `VA_ENTRY_FLAG_WRITE_PROTECTED` (`#1051`, `#1058`).
+    // `(lo, hi)` root-constant slots and single-dword shifted 40-bit `mutating_root_const_shifted_vas`
+    // (`va >> shift_bits`) as 64-bit guest VAs (`0x1_0000 .. (1 << 48)`) against
+    // `BufferAddressRegistry` (resolving `sparse_aliases` too) and shadow any matching live
+    // `is_uma_slab` backing buffer so `build_va_table_snapshot_with_overrides` clears
+    // `VA_ENTRY_FLAG_WRITE_PROTECTED` on its GPU-only shadow chunks before dispatch. Read-only
+    // root-constant VA pairs/shifted VAs (`is_write == false`), adjacent non-pointer scalar pairs,
+    // and read-only SRV/CBV UMA root descriptors stay unshadowed and readable under
+    // `VA_ENTRY_FLAG_WRITE_PROTECTED` (`#1051`, `#1058`, `#1135`).
     if require_shadow_safe_va
-        && !mutating_root_const_va_pairs.is_empty()
+        && (!mutating_root_const_va_pairs.is_empty() || !mutating_root_const_shifted_vas.is_empty())
         && !phase_root.constants.is_empty()
         && let Some(sa) = shadow_arena
     {
         let buffer_addrs = sa.buffer_addrs();
-        for pair in mutating_root_const_va_pairs {
-            let Some(lo) = phase_root
-                .constants
-                .get(&pair.lo_param)
-                .and_then(|words| words.get(pair.lo_dword as usize))
-            else {
-                continue;
-            };
-            let Some(hi) = phase_root
-                .constants
-                .get(&pair.hi_param)
-                .and_then(|words| words.get(pair.hi_dword as usize))
-            else {
-                continue;
-            };
-            let candidate_va = u64::from(*lo) | (u64::from(*hi) << 32);
+        let mut resolve_candidate_va = |candidate_va: u64| {
             if !(MIN_CANDIDATE_GUEST_VA..MAX_CANDIDATE_GUEST_VA_EXCLUSIVE).contains(&candidate_va) {
-                continue;
+                return;
             }
             let Some((slab_id, slab_off)) = buffer_addrs.resolve_uma_slab_for_va(candidate_va)
             else {
                 if buffer_addrs.is_rebar_va(candidate_va) {
                     rebar_bypasses = rebar_bypasses.saturating_add(1);
                 }
-                continue;
+                return;
             };
             if !sa.has_current_shadow(slab_id) {
                 if !missing_shadows.contains(&slab_id) {
@@ -667,6 +732,41 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar(
                     }
                 }
             }
+        };
+        for pair in mutating_root_const_va_pairs {
+            let Some(lo) = phase_root
+                .constants
+                .get(&pair.lo_param)
+                .and_then(|words| words.get(pair.lo_dword as usize))
+            else {
+                continue;
+            };
+            let Some(hi) = phase_root
+                .constants
+                .get(&pair.hi_param)
+                .and_then(|words| words.get(pair.hi_dword as usize))
+            else {
+                continue;
+            };
+            let candidate_va = u64::from(*lo) | (u64::from(*hi) << 32);
+            resolve_candidate_va(candidate_va);
+        }
+        for entry in mutating_root_const_shifted_vas {
+            if !(1..=24).contains(&entry.shift_bits) {
+                continue;
+            }
+            let Some(word) = phase_root
+                .constants
+                .get(&entry.param)
+                .and_then(|words| words.get(entry.dword as usize))
+            else {
+                continue;
+            };
+            let Some(candidate_va) = u64::from(*word).checked_shl(u32::from(entry.shift_bits))
+            else {
+                continue;
+            };
+            resolve_candidate_va(candidate_va);
         }
     }
     // Loop 3 (`#1060`, `#1062`): for SPIR-V-proven indirect-VA root-descriptor task buffers,
@@ -925,7 +1025,7 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
         va_query: va_query.as_ref(),
         memory_pinner: memory_pinner.as_deref(),
     });
-    let (decision, rebar_bypasses) = diag_compute_psb_shadow_decision_with_rebar(
+    let (decision, rebar_bypasses) = diag_compute_psb_shadow_decision_with_rebar_and_shifted(
         rec.is_xbox,
         rec.compute_pso_uses_unguarded_psb_bitcast,
         rec.compute_pso_uses_guarded_mutating_psb_bitcast,
@@ -933,6 +1033,7 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
         rec.compute_pso_mutating_unknown_root,
         rec.compute_pso_mutating_va_translated,
         &rec.compute_pso_mutating_root_const_va_pairs,
+        &rec.compute_pso_mutating_root_const_shifted_vas,
         indirect_ctx,
         loop3_enabled,
         ordinary_uav_enabled,
@@ -1082,20 +1183,22 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
                 memory_pinner: memory_pinner_p2.as_deref(),
             });
             // Phase 2: strictly single re-validation (never loops).
-            let (p2_decision, p2_rebar_bypasses) = diag_compute_psb_shadow_decision_with_rebar(
-                rec.is_xbox,
-                rec.compute_pso_uses_unguarded_psb_bitcast,
-                rec.compute_pso_uses_guarded_mutating_psb_bitcast,
-                rec.compute_pso_mutating_root_param_mask,
-                rec.compute_pso_mutating_unknown_root,
-                rec.compute_pso_mutating_va_translated,
-                &rec.compute_pso_mutating_root_const_va_pairs,
-                indirect_ctx_p2,
-                loop3_enabled,
-                ordinary_uav_enabled,
-                &rec.compute_root,
-                Some(sa.as_ref()),
-            );
+            let (p2_decision, p2_rebar_bypasses) =
+                diag_compute_psb_shadow_decision_with_rebar_and_shifted(
+                    rec.is_xbox,
+                    rec.compute_pso_uses_unguarded_psb_bitcast,
+                    rec.compute_pso_uses_guarded_mutating_psb_bitcast,
+                    rec.compute_pso_mutating_root_param_mask,
+                    rec.compute_pso_mutating_unknown_root,
+                    rec.compute_pso_mutating_va_translated,
+                    &rec.compute_pso_mutating_root_const_va_pairs,
+                    &rec.compute_pso_mutating_root_const_shifted_vas,
+                    indirect_ctx_p2,
+                    loop3_enabled,
+                    ordinary_uav_enabled,
+                    &rec.compute_root,
+                    Some(sa.as_ref()),
+                );
             if p2_rebar_bypasses > 0 {
                 sa.rebar_telemetry().record_shadow_bypass(p2_rebar_bypasses);
             }
@@ -2811,6 +2914,7 @@ impl Recording {
             self.compute_pso_mutating_unknown_root = true;
             self.compute_pso_mutating_va_translated = false;
             self.compute_pso_mutating_root_const_va_pairs = Arc::from([]);
+            self.compute_pso_mutating_root_const_shifted_vas = Arc::from([]);
             self.compute_pso_mutating_indirect_va_descs = Arc::from([]);
             self.compute_root.pso_params = None;
         }

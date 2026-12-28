@@ -1425,6 +1425,8 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             rec.compute_pso_mutating_va_translated = meta.mutating_va_translated;
             rec.compute_pso_mutating_root_const_va_pairs =
                 pso.state.compute_mutating_root_const_va_pairs();
+            rec.compute_pso_mutating_root_const_shifted_vas =
+                pso.state.compute_mutating_root_const_shifted_vas();
             rec.compute_pso_mutating_indirect_va_descs =
                 pso.state.compute_mutating_indirect_va_descs();
             let changed = rec.compute_pso.as_ref().map(|p| p.id()) != Some(id);

@@ -4,12 +4,12 @@ mod draw_dispatch;
 mod state;
 
 pub(in crate::cmdlist) use state::{
-    DiagComputePsbDecision, admit_compute_psb_two_phase, diag_compute_psb_shadow_decision,
-    resolve_and_patch_psb_skip_extents,
+    DiagComputePsbDecision, admit_compute_psb_two_phase,
+    diag_compute_psb_shadow_decision_with_shifted, resolve_and_patch_psb_skip_extents,
 };
 #[cfg(test)]
 pub(in crate::cmdlist) use state::{
-    IndirectVaDispatchCtx, derive_attachmentless_render_area,
+    IndirectVaDispatchCtx, derive_attachmentless_render_area, diag_compute_psb_shadow_decision,
     diag_compute_psb_shadow_decision_with_rebar, diag_xbox_psb_bitcast_skip_reason,
     xbox_psb_bitcast_skip_reason,
 };
@@ -1323,6 +1323,10 @@ pub(super) struct Recording {
     /// SPIR-V-proven root-constant `(param, dword)` pairs for `compute_pso` whose assembled 64-bit
     /// guest VA reaches a mutating `F_va(..., is_write != false)` call (`#1058`).
     pub(super) compute_pso_mutating_root_const_va_pairs: Arc<[crate::pipeline::RootConstVaPair]>,
+    /// SPIR-V-proven single-dword shifted 40-bit root-constant VAs (`va >> shift_bits`) for
+    /// `compute_pso` reaching a mutating `F_va(..., is_write != false)` call (`#1135`).
+    pub(super) compute_pso_mutating_root_const_shifted_vas:
+        Arc<[crate::pipeline::RootConstShiftedVa]>,
     /// SPIR-V-proven root-descriptor structured task buffers for `compute_pso` whose 64-bit guest
     /// VA fields reach a mutating `F_va(..., is_write != false)` call (`#1060`).
     pub(super) compute_pso_mutating_indirect_va_descs: Arc<[crate::pipeline::IndirectVaRootDesc]>,

@@ -1610,7 +1610,7 @@ fn execute_multi_arg_cpu_expanded(
             if rec.compute_pso_uses_unguarded_psb_bitcast || !sig_updates_root_descriptors {
                 let diag_mode = obj.state.rt_control.diag_psb_uma_mode();
                 let early_skip = if diag_mode == crate::rt_control::DiagPsbUmaMode::ShadowArena {
-                    match super::recording::diag_compute_psb_shadow_decision(
+                    match super::recording::diag_compute_psb_shadow_decision_with_shifted(
                         rec.is_xbox,
                         rec.compute_pso_uses_unguarded_psb_bitcast,
                         rec.compute_pso_uses_guarded_mutating_psb_bitcast,
@@ -1618,6 +1618,7 @@ fn execute_multi_arg_cpu_expanded(
                         rec.compute_pso_mutating_unknown_root,
                         rec.compute_pso_mutating_va_translated,
                         &rec.compute_pso_mutating_root_const_va_pairs,
+                        &rec.compute_pso_mutating_root_const_shifted_vas,
                         None,
                         obj.state.rt_control.diag_shadow_loop3_enabled(),
                         obj.state.rt_control.diag_shadow_ordinary_uav_enabled(),
