@@ -56,7 +56,7 @@ use gfx10_spv::spirv::{
 
 use crate::dxbc::{DxbcContainer, DxbcSignatureElement, parse_dxbc_psv0_mesh_info};
 use crate::dxil::parse_dxil_program_header_raw;
-use crate::pipeline::{FssmVaRewriteOutcome, rewrite_fssm_compute_va_table_with_telemetry};
+use crate::pipeline::{FssmVaRewriteOutcome, rewrite_fssm_compute_va_table_tagged};
 use crate::root_sig::{NyrsRootSignature, RootParamMeta};
 use crate::shader::{CompiledSpirv, InlineStaticSampler, ShaderBridgeError, ShaderCompileOptions};
 
@@ -276,6 +276,28 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
     expected_stage: ShaderStage,
     root_sig: Option<&NyrsRootSignature>,
     options: ShaderCompileOptions,
+) -> Result<CompiledSpirv, ShaderBridgeError> {
+    // Only the DXBC bridge holds the whole container the tag is a digest of; without it the miss
+    // samples of a telemetry module say `unknown`.
+    compile_nobc_fssm_to_spirv_tagged(
+        container,
+        dxil_bytes,
+        expected_stage,
+        root_sig,
+        options,
+        options.bvh_telemetry.then_some(0),
+    )
+}
+
+/// [`compile_nobc_fssm_to_spirv_with_options_meta`] with the telemetry shader tag: `None` with
+/// telemetry off, else [`crate::rt_control::shader_sample_tag`] of the guest bytecode.
+pub(crate) fn compile_nobc_fssm_to_spirv_tagged(
+    container: &DxbcContainer<'_>,
+    dxil_bytes: &[u8],
+    expected_stage: ShaderStage,
+    root_sig: Option<&NyrsRootSignature>,
+    options: ShaderCompileOptions,
+    telemetry_tag: Option<u32>,
 ) -> Result<CompiledSpirv, ShaderBridgeError> {
     let unpacked =
         unpack_nobc_fssm_with_diag_ctx(dxil_bytes, MAX_FSSM_UNCOMPRESSED_BYTES, root_sig)?;
@@ -777,10 +799,10 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
             record_fssm_emit_success(expected_stage, mode, strict_err.as_deref());
             if let Some(rs) = root_sig
                 && let FssmVaRewriteOutcome::Rewritten { words, .. } =
-                    rewrite_fssm_compute_va_table_with_telemetry(
+                    rewrite_fssm_compute_va_table_tagged(
                         &module.words,
                         &rs.parameters,
-                        options.bvh_telemetry,
+                        telemetry_tag,
                     )
             {
                 module.words = words;

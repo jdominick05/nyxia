@@ -18,6 +18,7 @@ pub use entry::{
     parse_spirv_unrooted_bda,
 };
 pub(crate) use entry::{parse_graphics_spirv_meta_with_roots, sanitize_workgroup_size};
+pub(crate) use fssm_va_rewrite::rewrite_fssm_compute_va_table_tagged;
 pub use fssm_va_rewrite::{
     FssmVaRewriteOutcome, FssmVaRewriteStats, MAX_FSSM_VA_HELPER_WORDS,
     rewrite_fssm_compute_va_table, rewrite_fssm_compute_va_table_with_telemetry,

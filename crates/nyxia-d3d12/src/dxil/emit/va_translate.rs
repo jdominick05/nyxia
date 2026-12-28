@@ -30,6 +30,7 @@
 //!   Callers of loads/stores dereference the returned BDA directly; callers of atomics MUST check
 //!   the returned `bool` and skip the atomic (returning `0`) when `false`.
 
+use crate::rt_control::{MAX_LOGGED_VA_SITES, va_site_lines};
 use std::collections::HashMap;
 
 use crate::cmdlist::va_table::{VA_ENTRY_FLAG_WRITE_PROTECTED, VA_SENTINEL_OFFSET_MASK_16};
@@ -60,31 +61,6 @@ pub(in crate::dxil) struct VaTranslateHelperInfo {
     /// The module's sample tag, when the helper records miss samples. Its helper then takes the
     /// call site's index as a fourth argument ([`DxilEmitter::number_va_sites`]).
     pub(super) shader_tag: Option<u32>,
-}
-
-/// Sites listed on one `va_sites` line, and across all of a module's lines.
-const VA_SITES_PER_LINE: usize = 64;
-const MAX_LOGGED_VA_SITES: usize = 1024;
-
-/// The `va_sites` lines of one module: `entries[n]` describes site `n + 1`, and `count` includes
-/// any sites past the logged ones.
-fn va_site_lines(shader_tag: u32, count: usize, entries: &[String]) -> Vec<String> {
-    let truncated = if count > entries.len() {
-        " truncated=true"
-    } else {
-        ""
-    };
-    entries
-        .chunks(VA_SITES_PER_LINE)
-        .enumerate()
-        .map(|(line, chunk)| {
-            format!(
-                "[nyxia-rt-validate] va_sites shader_tag={shader_tag:08x} count={count} first={}{truncated} {}",
-                line * VA_SITES_PER_LINE + 1,
-                chunk.join(" ")
-            )
-        })
-        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1389,7 +1365,12 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
         }
         out.extend_from_slice(&body[at..]);
         self.b.body = out;
-        for line in va_site_lines(shader_tag, sites, &listed) {
+        for line in va_site_lines(
+            crate::rt_control::FvaSamplePath::Dxil,
+            shader_tag,
+            sites,
+            &listed,
+        ) {
             eprintln!("{line}");
         }
     }
@@ -1442,26 +1423,5 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
         );
         self.va_callsite_words = self.va_callsite_words.saturating_add(17);
         (host_bda, Some(is_valid))
-    }
-}
-
-#[cfg(test)]
-mod va_site_line_tests {
-    use super::*;
-
-    #[test]
-    fn every_logged_site_is_listed_and_the_rest_are_marked() {
-        assert!(va_site_lines(1, 0, &[]).is_empty());
-        let entries: Vec<String> = (1..=130).map(|n| format!("{n}:r4@bb0")).collect();
-        let lines = va_site_lines(0xAB, 130, &entries);
-        assert_eq!(lines.len(), 3);
-        assert!(lines[0].contains(" shader_tag=000000ab count=130 first=1 1:r4@bb0 "));
-        assert!(
-            lines[2].ends_with(" first=129 129:r4@bb0 130:r4@bb0"),
-            "{}",
-            lines[2]
-        );
-        let cut = va_site_lines(0xAB, MAX_LOGGED_VA_SITES + 1, &entries);
-        assert!(cut[0].contains(" first=1 truncated=true 1:r4@bb0 "));
     }
 }

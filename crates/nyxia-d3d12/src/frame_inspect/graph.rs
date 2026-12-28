@@ -1130,6 +1130,12 @@ pub(crate) fn serialize_report_json(report: &FrameInspectReport) -> String {
             bvh_telem.fva_wp_dropped_writes,
             bvh_telem.fva_write_misses_unmapped,
         );
+        let misses = bvh_telem.fva_path_misses;
+        let _ = write!(
+            out,
+            ",\"fva_path_misses\":{{\"dxil_read\":{},\"dxil_write\":{},\"fssm_read\":{},\"fssm_write\":{}}}",
+            misses.dxil_read, misses.dxil_write, misses.fssm_read, misses.fssm_write,
+        );
         let samples = bvh_telem.fva_miss_samples_slice();
         if !samples.is_empty() {
             out.push_str(",\"fva_miss_samples\":[");
@@ -1137,7 +1143,7 @@ pub(crate) fn serialize_report_json(report: &FrameInspectReport) -> String {
                 if si > 0 {
                     out.push(',');
                 }
-                out.push_str("{\"kind\":");
+                let _ = write!(out, "{{\"path\":\"{}\",\"kind\":", sample.path.name());
                 push_json_escaped(&mut out, sample.kind_name());
                 let va_hex = format!("0x{:016x}", sample.guest_va);
                 out.push_str(",\"guest_va\":");

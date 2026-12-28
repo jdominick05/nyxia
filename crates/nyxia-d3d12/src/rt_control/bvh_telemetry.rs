@@ -1,7 +1,8 @@
-//! Opt-in device-scoped `u32[64]` (`256` B) GPU counter and bounded miss-sample buffer for
+//! Opt-in device-scoped `u32[96]` (`384` B) GPU counter and bounded miss-sample buffer for
 //! Gantry software BVH telemetry (`BvhTelemetry::CountersAt`, `u32[16]` at `[0..16]`) plus Nyxia
-//! `F_va` VA-table translation miss/write-protect telemetry (`[16..20]`) and an 8-entry missed-VA
-//! sample ring (`[20..56]`, `NYXIA_RT_BVH_TELEMETRY=1`, `#1019`, `#1067`, `#1140`).
+//! `F_va` VA-table translation miss/write-protect telemetry (`[16..20]`) and missed-VA sample
+//! rings for DXIL and FSSM shaders (`[20..88]`, `NYXIA_RT_BVH_TELEMETRY=1`, `#1019`, `#1067`,
+//! `#1140`).
 //!
 //! Counters are **cumulative `u32` device-scope relaxed atomics since device creation** (they may
 //! wrap on very long runs). Zero host buffers are allocated unless `bvh_telemetry_enabled` is true.
@@ -24,8 +25,8 @@ pub const GANTRY_BVH_TELEMETRY_COUNTER_COUNT: usize = 16;
 pub const GANTRY_BVH_TELEMETRY_BUFFER_BYTES: u64 = (GANTRY_BVH_TELEMETRY_COUNTER_COUNT * 4) as u64;
 /// Total number of `u32` counter slots in Nyxia's telemetry prefix (`16` Gantry + `4` Nyxia `F_va`).
 pub const BVH_TELEMETRY_COUNTER_COUNT: usize = 20;
-/// Byte size of the `u32[64]` telemetry buffer (`80` B counters + cursor + 8 x `16` B samples + pad).
-pub const BVH_TELEMETRY_BUFFER_BYTES: u64 = 256;
+/// Byte size of the `u32[96]` counter block (`80` B counters + cursors + 16 x `16` B samples + pad).
+pub const BVH_TELEMETRY_BUFFER_BYTES: u64 = 384;
 /// Number of 32-bit root-constant dwords holding the 64-bit counter-buffer BDA (`[lo, hi]`).
 pub const BVH_TELEMETRY_BINDING_DWORDS: u32 = 2;
 
@@ -59,8 +60,84 @@ pub const FVA_TELEMETRY_OFFSET_SAMPLES_BASE: u64 = 96;
 /// (`+160..+224`, `#1143`).
 pub const FVA_TELEMETRY_OFFSET_WRITE_SAMPLES_BASE: u64 = FVA_TELEMETRY_OFFSET_SAMPLES_BASE
     + (FVA_TELEMETRY_SUBRING_COUNT as u64) * FVA_TELEMETRY_SAMPLE_STRIDE;
-/// Maximum total number of missed-VA samples retained across both sub-rings (`+96..+224`, `#1140`).
-pub const FVA_TELEMETRY_SAMPLE_COUNT: usize = FVA_TELEMETRY_SUBRING_COUNT * 2;
+/// Byte offset (`+88`) of the read-miss cursor of FSSM-rewritten shaders, which have rings of their
+/// own so that neither translation path can fill the other's samples.
+pub const FVA_TELEMETRY_OFFSET_FSSM_READ_SAMPLE_CURSOR: u64 = 88;
+/// Byte offset (`+92`) of the FSSM write-miss/drop cursor.
+pub const FVA_TELEMETRY_OFFSET_FSSM_WRITE_SAMPLE_CURSOR: u64 = 92;
+/// Byte offset (`+224`) of the first FSSM read sample slot (`+224..+288`).
+pub const FVA_TELEMETRY_OFFSET_FSSM_SAMPLES_BASE: u64 = 224;
+/// Byte offset (`+288`) of the first FSSM write sample slot (`+288..+352`).
+pub const FVA_TELEMETRY_OFFSET_FSSM_WRITE_SAMPLES_BASE: u64 = FVA_TELEMETRY_OFFSET_FSSM_SAMPLES_BASE
+    + (FVA_TELEMETRY_SUBRING_COUNT as u64) * FVA_TELEMETRY_SAMPLE_STRIDE;
+/// Maximum total number of missed-VA samples retained across the four rings (`#1140`).
+pub const FVA_TELEMETRY_SAMPLE_COUNT: usize = FVA_TELEMETRY_SUBRING_COUNT * 4;
+
+/// Which translator's shader recorded a miss sample. It follows from the ring the sample is in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FvaSamplePath {
+    /// A shader translated from DXIL.
+    #[default]
+    Dxil,
+    /// A compute shader rewritten by the FSSM VA pass, including the software BVH traversal.
+    Fssm,
+}
+
+/// Where one path's cursors and rings sit in the counter block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FvaSampleRings {
+    pub(crate) read_cursor: u64,
+    pub(crate) write_cursor: u64,
+    pub(crate) read_base: u64,
+    pub(crate) write_base: u64,
+}
+
+impl FvaSamplePath {
+    /// Both paths, in the order their samples are decoded.
+    pub const ALL: [Self; 2] = [Self::Dxil, Self::Fssm];
+
+    /// Stable label for diagnostics and JSON.
+    #[inline]
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Dxil => "dxil",
+            Self::Fssm => "fssm",
+        }
+    }
+
+    pub(crate) const fn rings(self) -> FvaSampleRings {
+        match self {
+            Self::Dxil => FvaSampleRings {
+                read_cursor: FVA_TELEMETRY_OFFSET_READ_SAMPLE_CURSOR,
+                write_cursor: FVA_TELEMETRY_OFFSET_WRITE_SAMPLE_CURSOR,
+                read_base: FVA_TELEMETRY_OFFSET_SAMPLES_BASE,
+                write_base: FVA_TELEMETRY_OFFSET_WRITE_SAMPLES_BASE,
+            },
+            Self::Fssm => FvaSampleRings {
+                read_cursor: FVA_TELEMETRY_OFFSET_FSSM_READ_SAMPLE_CURSOR,
+                write_cursor: FVA_TELEMETRY_OFFSET_FSSM_WRITE_SAMPLE_CURSOR,
+                read_base: FVA_TELEMETRY_OFFSET_FSSM_SAMPLES_BASE,
+                write_base: FVA_TELEMETRY_OFFSET_FSSM_WRITE_SAMPLES_BASE,
+            },
+        }
+    }
+}
+
+/// Non-zero `F_va` misses per translation path since the sample rings were last emptied. These are
+/// the ring cursors, which count every such miss whether or not a slot was left for it. Writes
+/// include dropped write-protected ones.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FvaPathMisses {
+    /// DXIL read misses.
+    pub dxil_read: u32,
+    /// DXIL write misses and drops.
+    pub dxil_write: u32,
+    /// FSSM read misses.
+    pub fssm_read: u32,
+    /// FSSM write misses and drops.
+    pub fssm_write: u32,
+}
 
 /// Sample kind tag (`1`): non-zero unmapped `F_va` read miss (`is_write == false`).
 pub const FVA_MISS_KIND_NONZERO_READ_MISS: u8 = 1;
@@ -70,7 +147,7 @@ pub const FVA_MISS_KIND_WP_DROPPED_WRITE: u8 = 2;
 pub const FVA_MISS_KIND_UNMAPPED_WRITE_MISS: u8 = 3;
 
 /// A sample's `+8` word is `kind(31..28) | site(27..12) | access_bytes(11..0)`; `+12` holds the
-/// shader tag. `+224..256` is unused, and later regions go past the 256-byte block.
+/// shader tag. `+352..384` is unused, and later regions go past the counter block.
 pub(crate) const FVA_SAMPLE_SITE_SHIFT: u32 = 12;
 /// Access widths are at most 64 bytes, so twelve bits hold them.
 pub(crate) const FVA_SAMPLE_ACCESS_MASK: u32 = (1 << FVA_SAMPLE_SITE_SHIFT) - 1;
@@ -133,6 +210,8 @@ pub fn resolve_shader_tag(tag: u32) -> String {
 /// One bounded non-zero `F_va` miss sample recorded by the opt-in telemetry buffer (`#1140`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FvaMissSample {
+    /// Which translator's shader recorded it.
+    pub path: FvaSamplePath,
     /// Offending 64-bit guest virtual address (always non-zero when populated by the GPU).
     pub guest_va: u64,
     /// Sample kind tag (`1 = NonzeroReadMiss`, `2 = WpDroppedWrite`, `3 = UnmappedWriteMiss`).
@@ -183,12 +262,12 @@ impl FvaMissSample {
 /// Maximum canonical 48-bit GPU virtual address allowed by Gantry.
 const MAX_BDA_EXCLUSIVE: u64 = 1u64 << 48;
 
-/// Decoded `u32[64]` (`256` B) software BVH + `F_va` telemetry block (`#1019`, `#1067`, `#1140`).
+/// Decoded `u32[96]` (`384` B) software BVH + `F_va` telemetry block (`#1019`, `#1067`, `#1140`).
 ///
 /// Slots `[0..16]` match upstream `gfx10-spv` `BvhTelemetry::CountersAt` (`gantry#236`);
 /// slots `[16..20]` hold Nyxia's `F_va` translation counters (`[19]` = null read misses);
-/// slot `[20]` holds the read-miss sample cursor, slot `[21]` holds the write-miss/drop sample
-/// cursor, and `[24..40]` / `[40..56]` hold up to 4 read and 4 write non-zero missed-VA samples.
+/// slots `[20..24]` hold the DXIL and FSSM read and write sample cursors, `[24..56]` holds up to
+/// 4 read and 4 write non-zero DXIL missed-VA samples, and `[56..88]` the same for FSSM.
 /// Per-device counters are cumulative `u32` device-scope atomics since device creation and may wrap
 /// on very long runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -240,8 +319,10 @@ pub struct BvhTelemetrySnapshot {
     pub fva_null_read_misses: u32,
     /// Number of valid entries in [`Self::fva_miss_samples`] (`0..=FVA_TELEMETRY_SAMPLE_COUNT`).
     pub fva_miss_sample_count: u32,
-    /// Bounded ring of the first non-zero `F_va` misses (slots `[24..56]`, `+96..+224`, `#1140`).
+    /// Bounded rings of the first non-zero `F_va` misses of each path (`+96..+352`, `#1140`).
     pub fva_miss_samples: [FvaMissSample; FVA_TELEMETRY_SAMPLE_COUNT],
+    /// Non-zero misses per path since the rings were last emptied.
+    pub fva_path_misses: FvaPathMisses,
 }
 
 impl BvhTelemetrySnapshot {
@@ -295,7 +376,14 @@ impl BvhTelemetrySnapshot {
             fva_write_misses_unmapped: words[18],
             fva_null_read_misses: words[19],
             fva_miss_sample_count: 0,
+            fva_path_misses: FvaPathMisses {
+                dxil_read: 0,
+                dxil_write: 0,
+                fssm_read: 0,
+                fssm_write: 0,
+            },
             fva_miss_samples: [FvaMissSample {
+                path: FvaSamplePath::Dxil,
                 guest_va: 0,
                 kind: 0,
                 access_bytes: 0,
@@ -305,7 +393,7 @@ impl BvhTelemetrySnapshot {
         }
     }
 
-    /// Decode from 256 little-endian bytes read back from the GPU telemetry buffer.
+    /// Decode from 384 little-endian bytes read back from the GPU telemetry buffer.
     #[inline]
     #[must_use]
     pub fn from_le_bytes(bytes: &[u8; BVH_TELEMETRY_BUFFER_BYTES as usize]) -> Self {
@@ -319,12 +407,13 @@ impl BvhTelemetrySnapshot {
         let read_u32 = |off: usize| -> u32 {
             u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
         };
-        let decode_sample = |base: usize| -> FvaMissSample {
+        let decode_sample = |path: FvaSamplePath, base: usize| -> FvaMissSample {
             let va_lo = read_u32(base);
             let va_hi = read_u32(base + 4);
             let (kind, site, access_bytes) =
                 FvaMissSample::unpack_kind_site_access(read_u32(base + 8));
             FvaMissSample {
+                path,
                 guest_va: u64::from(va_lo) | (u64::from(va_hi) << 32),
                 kind,
                 access_bytes,
@@ -332,23 +421,32 @@ impl BvhTelemetrySnapshot {
                 shader_tag: read_u32(base + 12),
             }
         };
-        let read_count = (read_u32(FVA_TELEMETRY_OFFSET_READ_SAMPLE_CURSOR as usize) as usize)
-            .min(FVA_TELEMETRY_SUBRING_COUNT);
-        let write_count = (read_u32(FVA_TELEMETRY_OFFSET_WRITE_SAMPLE_CURSOR as usize) as usize)
-            .min(FVA_TELEMETRY_SUBRING_COUNT);
         let mut out_idx = 0usize;
-        for i in 0..read_count {
-            let base = (FVA_TELEMETRY_OFFSET_SAMPLES_BASE
-                + (i as u64) * FVA_TELEMETRY_SAMPLE_STRIDE) as usize;
-            snap.fva_miss_samples[out_idx] = decode_sample(base);
-            out_idx += 1;
+        let mut cursors = [[0u32; 2]; 2];
+        for (path_idx, path) in FvaSamplePath::ALL.into_iter().enumerate() {
+            let rings = path.rings();
+            for (class, (cursor_off, ring_off)) in [
+                (rings.read_cursor, rings.read_base),
+                (rings.write_cursor, rings.write_base),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let cursor = read_u32(cursor_off as usize);
+                cursors[path_idx][class] = cursor;
+                for i in 0..(cursor as usize).min(FVA_TELEMETRY_SUBRING_COUNT) {
+                    let base = (ring_off + (i as u64) * FVA_TELEMETRY_SAMPLE_STRIDE) as usize;
+                    snap.fva_miss_samples[out_idx] = decode_sample(path, base);
+                    out_idx += 1;
+                }
+            }
         }
-        for i in 0..write_count {
-            let base = (FVA_TELEMETRY_OFFSET_WRITE_SAMPLES_BASE
-                + (i as u64) * FVA_TELEMETRY_SAMPLE_STRIDE) as usize;
-            snap.fva_miss_samples[out_idx] = decode_sample(base);
-            out_idx += 1;
-        }
+        snap.fva_path_misses = FvaPathMisses {
+            dxil_read: cursors[0][0],
+            dxil_write: cursors[0][1],
+            fssm_read: cursors[1][0],
+            fssm_write: cursors[1][1],
+        };
         snap.fva_miss_sample_count = out_idx as u32;
         snap
     }
@@ -387,6 +485,7 @@ impl BvhTelemetrySnapshot {
     #[must_use]
     pub const fn saturating_add(self, other: Self) -> Self {
         let mut merged = [FvaMissSample {
+            path: FvaSamplePath::Dxil,
             guest_va: 0,
             kind: 0,
             access_bytes: 0,
@@ -403,52 +502,31 @@ impl BvhTelemetrySnapshot {
         } else {
             FVA_TELEMETRY_SAMPLE_COUNT
         };
-        // Preserve independent 4-read + 4-write capacity across multi-device merges so earlier
-        // write drops on one device cannot starve non-zero read miss samples from another device.
+        // Each path keeps its own 4-read + 4-write capacity across multi-device merges, so one
+        // ring's samples cannot starve another's.
         let mut out_n = 0usize;
-        let mut read_n = 0usize;
-        let mut i = 0usize;
-        while i < self_n && read_n < FVA_TELEMETRY_SUBRING_COUNT {
-            if self.fva_miss_samples[i].kind == FVA_MISS_KIND_NONZERO_READ_MISS {
-                merged[out_n] = self.fva_miss_samples[i];
-                out_n += 1;
-                read_n += 1;
+        let mut group = 0usize;
+        while group < 4 {
+            let path = FvaSamplePath::ALL[group / 2];
+            let reads = group % 2 == 0;
+            let mut taken = 0usize;
+            let mut i = 0usize;
+            while i < self_n + other_n && taken < FVA_TELEMETRY_SUBRING_COUNT {
+                let sample = if i < self_n {
+                    self.fva_miss_samples[i]
+                } else {
+                    other.fva_miss_samples[i - self_n]
+                };
+                if sample.path as u8 == path as u8
+                    && (sample.kind == FVA_MISS_KIND_NONZERO_READ_MISS) == reads
+                {
+                    merged[out_n] = sample;
+                    out_n += 1;
+                    taken += 1;
+                }
+                i += 1;
             }
-            i += 1;
-        }
-        let mut j = 0usize;
-        while j < other_n && read_n < FVA_TELEMETRY_SUBRING_COUNT {
-            if other.fva_miss_samples[j].kind == FVA_MISS_KIND_NONZERO_READ_MISS {
-                merged[out_n] = other.fva_miss_samples[j];
-                out_n += 1;
-                read_n += 1;
-            }
-            j += 1;
-        }
-        let mut write_n = 0usize;
-        let mut i = 0usize;
-        while i < self_n
-            && write_n < FVA_TELEMETRY_SUBRING_COUNT
-            && out_n < FVA_TELEMETRY_SAMPLE_COUNT
-        {
-            if self.fva_miss_samples[i].kind != FVA_MISS_KIND_NONZERO_READ_MISS {
-                merged[out_n] = self.fva_miss_samples[i];
-                out_n += 1;
-                write_n += 1;
-            }
-            i += 1;
-        }
-        let mut j = 0usize;
-        while j < other_n
-            && write_n < FVA_TELEMETRY_SUBRING_COUNT
-            && out_n < FVA_TELEMETRY_SAMPLE_COUNT
-        {
-            if other.fva_miss_samples[j].kind != FVA_MISS_KIND_NONZERO_READ_MISS {
-                merged[out_n] = other.fva_miss_samples[j];
-                out_n += 1;
-                write_n += 1;
-            }
-            j += 1;
+            group += 1;
         }
         Self {
             box16_tests: self.box16_tests.saturating_add(other.box16_tests),
@@ -499,6 +577,24 @@ impl BvhTelemetrySnapshot {
                 .saturating_add(other.fva_null_read_misses),
             fva_miss_sample_count: out_n as u32,
             fva_miss_samples: merged,
+            fva_path_misses: FvaPathMisses {
+                dxil_read: self
+                    .fva_path_misses
+                    .dxil_read
+                    .saturating_add(other.fva_path_misses.dxil_read),
+                dxil_write: self
+                    .fva_path_misses
+                    .dxil_write
+                    .saturating_add(other.fva_path_misses.dxil_write),
+                fssm_read: self
+                    .fva_path_misses
+                    .fssm_read
+                    .saturating_add(other.fva_path_misses.fssm_read),
+                fssm_write: self
+                    .fva_path_misses
+                    .fssm_write
+                    .saturating_add(other.fva_path_misses.fssm_write),
+            },
         }
     }
 
@@ -1078,9 +1174,9 @@ fn allocate_zeroed_buffers(host: &dyn HostGpu) -> Result<AllocatedBuffers, InitF
     })
 }
 
-/// Bytes the re-arm zeroes: both sample cursors and both rings.
+/// Bytes the re-arm zeroes: every sample cursor and ring.
 const REARM_OFFSET: u64 = FVA_TELEMETRY_OFFSET_READ_SAMPLE_CURSOR;
-const REARM_BYTES: u64 = FVA_TELEMETRY_OFFSET_WRITE_SAMPLES_BASE
+const REARM_BYTES: u64 = FVA_TELEMETRY_OFFSET_FSSM_WRITE_SAMPLES_BASE
     + (FVA_TELEMETRY_SUBRING_COUNT as u64) * FVA_TELEMETRY_SAMPLE_STRIDE
     - REARM_OFFSET;
 

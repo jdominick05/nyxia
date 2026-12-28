@@ -635,6 +635,9 @@ impl BvhTraversalValidateSummary {
 /// `bvh_telemetry.fva_miss_samples` when populated (`#1140`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct FvaMissSampleSummary {
+    /// Which translator's shader recorded it (`"dxil"` or `"fssm"`).
+    #[serde(default)]
+    pub(crate) path: String,
     /// Sample kind (`"nonzero_read_miss"`, `"wp_dropped_write"`, or `"unmapped_write_miss"`).
     pub(crate) kind: String,
     /// Offending 64-bit guest virtual address formatted as `0x{:016x}`.
@@ -652,12 +655,21 @@ pub(crate) struct FvaMissSampleSummary {
     pub(crate) site: u32,
 }
 
+/// Non-zero `F_va` misses per translation path since the sample rings were last emptied.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FvaPathMissesSummary {
+    pub(crate) dxil_read: u32,
+    pub(crate) dxil_write: u32,
+    pub(crate) fssm_read: u32,
+    pub(crate) fssm_write: u32,
+}
+
 /// Opt-in cumulative software BVH + `F_va` telemetry counters since device creation
 /// (`NYXIA_RT_BVH_TELEMETRY=1`, `#1019`, `#1067`, `#1140`).
 ///
 /// Slots `[0..16]` match upstream `gfx10-spv` `BvhTelemetry::CountersAt` (`gantry#236`);
 /// slots `[16..20]` report Nyxia `F_va` read/null/write misses and write-protect drops alongside
-/// derived `fva_nonzero_read_misses` / `fva_read_misses_non_bvh` and up to 8 non-zero missed-VA
+/// derived `fva_nonzero_read_misses` / `fva_read_misses_non_bvh` and up to 16 non-zero missed-VA
 /// samples when recorded. Per-device counters are cumulative `u32` device-scope atomics since
 /// device creation and may wrap on very long runs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -722,6 +734,9 @@ pub(crate) struct BvhTelemetrySummary {
     /// `F_va(..., is_write = true)` unmapped write misses.
     #[serde(default)]
     pub(crate) fva_write_misses_unmapped: u32,
+    /// Non-zero misses per translation path.
+    #[serde(default)]
+    pub(crate) fva_path_misses: FvaPathMissesSummary,
     /// Bounded sample ring of the first non-zero `F_va` misses (omitted when empty).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) fva_miss_samples: Vec<FvaMissSampleSummary>,
@@ -753,10 +768,17 @@ impl BvhTelemetrySummary {
             fva_read_misses_non_bvh: snap.fva_read_misses_non_bvh(),
             fva_wp_dropped_writes: snap.fva_wp_dropped_writes,
             fva_write_misses_unmapped: snap.fva_write_misses_unmapped,
+            fva_path_misses: FvaPathMissesSummary {
+                dxil_read: snap.fva_path_misses.dxil_read,
+                dxil_write: snap.fva_path_misses.dxil_write,
+                fssm_read: snap.fva_path_misses.fssm_read,
+                fssm_write: snap.fva_path_misses.fssm_write,
+            },
             fva_miss_samples: snap
                 .fva_miss_samples_slice()
                 .iter()
                 .map(|s| FvaMissSampleSummary {
+                    path: s.path.name().to_string(),
                     kind: s.kind_name().to_string(),
                     guest_va: format!("0x{:016x}", s.guest_va),
                     access_bytes: s.access_bytes,

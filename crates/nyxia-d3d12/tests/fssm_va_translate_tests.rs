@@ -542,8 +542,9 @@ fn unrooted_fssm_global_load_store_atomic_and_sload_rewrite_and_validate() {
 //    & subword CAS RMW loop (`global_load_ubyte` / `global_store_byte`)
 // ---------------------------------------------------------------------------
 
-#[test]
-fn mixed_rooted_and_exec_predicated_unrooted_clones_shared_helpers_and_handles_subword_cas() {
+/// A shader whose rooted and unrooted accesses share `gfx10-spv` memory helpers, so the VA
+/// rewrite has to clone them.
+fn mixed_rooted_and_unrooted_module() -> (Vec<u32>, NyrsRootSignature) {
     // Narrow EXEC on v0 < 2 so `global_load_dword` and `global_store_dword` call `gfx10-spv`'s
     // `guarded_load_helper` / `guarded_store_helper` — the SAME helpers called by rooted MUBUF!
     let mut isa = Vec::new();
@@ -604,9 +605,15 @@ fn mixed_rooted_and_exec_predicated_unrooted_clones_shared_helpers_and_handles_s
         EmitOptions::default(),
     )
     .expect("raw emit");
+    (raw_mod.words, rs)
+}
+
+#[test]
+fn mixed_rooted_and_exec_predicated_unrooted_clones_shared_helpers_and_handles_subword_cas() {
+    let (raw_words, rs) = mixed_rooted_and_unrooted_module();
 
     let FssmVaRewriteOutcome::Rewritten { words, stats } =
-        rewrite_fssm_compute_va_table(&raw_mod.words, &rs.parameters)
+        rewrite_fssm_compute_va_table(&raw_words, &rs.parameters)
     else {
         panic!("expected mixed rooted+unrooted shader to rewrite cleanly");
     };
@@ -2937,4 +2944,193 @@ fn fssm_va_rewrite_fva_telemetry_zero_overhead_and_tamper_matrix() {
             "{label}: tampering F_va telemetry offset to {bad_off} must fail closed: {m:?}"
         );
     }
+}
+
+/// A VA builder with a plain load, a store, an atomic add and a compare-and-swap, all unrooted.
+fn unrooted_builder_isa() -> Vec<u32> {
+    let mut isa = Vec::new();
+    isa.push(0x7E02_0280); // v_mov_b32 v1, 0
+    isa.extend_from_slice(&enc_mubuf_load(2, 1, 0, 0));
+    isa.extend_from_slice(&enc_mubuf_load(3, 1, 0, 4));
+    isa.extend_from_slice(&enc_global_load_dword(4, 2, 0));
+    isa.extend_from_slice(&enc_global_store_dword(2, 4, 4));
+    isa.extend_from_slice(&enc_global_atomic_add(5, 2, 4));
+    isa.push(0x7E10_0280); // v_mov_b32 v8, 0
+    isa.push(0x7E12_0280); // v_mov_b32 v9, 0
+    isa.extend_from_slice(&enc_global_atomic_cmpswap(6, 2, 8));
+    isa.push(S_ENDPGM);
+    isa
+}
+
+/// Digests of the VA rewrite's output with telemetry off, taken before FSSM miss samples existed.
+/// A change here means shaders compiled without telemetry are no longer what they were.
+#[test]
+fn fssm_telemetry_off_spirv_is_unchanged_by_miss_samples() {
+    let digest = |words: &[u32]| blake3::hash(&words_to_bytes(words)).to_hex().to_string();
+    let rewritten = |words: &[u32], params: &[RootParamMeta]| match rewrite_fssm_compute_va_table(
+        words, params,
+    ) {
+        FssmVaRewriteOutcome::Rewritten { words, .. } => words,
+        other => panic!("expected a rewrite, got {other:?}"),
+    };
+    let mut got: Vec<(&str, String)> = Vec::new();
+    for (name, sampler, chain) in [
+        ("synthetic", false, false),
+        ("synthetic_sampler_chain", true, true),
+        ("synthetic_chain", false, true),
+    ] {
+        let (words, params) = build_synthetic_psb_module(sampler, chain, false);
+        got.push((name, digest(&rewritten(&words, &params))));
+    }
+    let (raw, rs) = mixed_rooted_and_unrooted_module();
+    got.push(("split_clone", digest(&rewritten(&raw, &rs.parameters))));
+
+    let rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }],
+        static_samplers: Vec::new(),
+    };
+    for (name, isa) in [
+        ("builder", unrooted_builder_isa()),
+        ("bvh64", build_bvh64_fssm_isa()),
+    ] {
+        let (dxbc, dxil) = build_fssm_compute_dxbc(&isa, 1, 4, &[(0, 4, 0, 0)]);
+        let container = parse_dxbc_container(&dxbc).expect("parse");
+        let compiled = compile_nobc_fssm_to_spirv_with_meta(
+            &container,
+            &dxil,
+            ShaderStage::Compute,
+            Some(&rs),
+        )
+        .expect("compile");
+        got.push((name, digest(&compiled.words)));
+    }
+
+    let want = [
+        (
+            "synthetic",
+            "cca0625afce5d072087f4381c6db1861441cdabbe69abf76d9b42cf1529b27c4",
+        ),
+        (
+            "synthetic_sampler_chain",
+            "68f2beb8348ad57a2df6b5f5c7b2c6c13c63f162d70d2348d1a65077e6c5e202",
+        ),
+        (
+            "synthetic_chain",
+            "13dcc1a6065536b52b543c4e8b33e5a611b3bc5fbc3ebe36452c379004b9a691",
+        ),
+        (
+            "split_clone",
+            "5f817fd560e97b851e2a6fe6c947b6e41af83bb4b82f6ab9559b4c0b799854b3",
+        ),
+        (
+            "builder",
+            "e41f91b5ccb3473c9ade1d0a9c9a21de3fcd8ceb42e6040f5c0b7c03e92886ad",
+        ),
+        (
+            "bvh64",
+            "98b01069a5fa3e0ed43604d9d025b6b4c528d4cb7c52090b20097a76f5133c8a",
+        ),
+    ];
+    let got: Vec<(&str, &str)> = got.iter().map(|(n, d)| (*n, d.as_str())).collect();
+    assert_eq!(got, want);
+}
+
+/// Every `OpFunctionCall` of the translate helper in a telemetry module carries its site constant,
+/// numbered from one in module order, and the miss sample writer carries the shader tag.
+#[test]
+fn fssm_miss_samples_carry_the_shader_tag_and_numbered_call_sites() {
+    let rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }],
+        static_samplers: Vec::new(),
+    };
+    let on = ShaderCompileOptions {
+        bvh_telemetry: true,
+        ..ShaderCompileOptions::default()
+    };
+    for (name, isa, min_sites) in [
+        // The atomic add goes through a `gfx10-spv` helper shaped like a counter helper.
+        ("builder", unrooted_builder_isa(), 4),
+        ("bvh64", build_bvh64_fssm_isa(), 1),
+    ] {
+        let (dxbc, _) = build_fssm_compute_dxbc(&isa, 1, 4, &[(0, 4, 0, 0)]);
+        let tag_of = blake3::hash(&dxbc);
+        let tag = u32::from_be_bytes(tag_of.as_bytes()[..4].try_into().expect("four bytes"));
+        let module = nyxia_d3d12::dxbc::compile_dxbc_to_spirv_with_root_options_meta(
+            &dxbc,
+            ShaderStage::Compute,
+            Some(&rs),
+            on,
+        )
+        .expect("telemetry compile")
+        .words;
+        validate_spirv_if_available(name, &module);
+        let meta = parse_compute_spirv_meta_with_roots(&module, Some(&rs.parameters));
+        assert!(!meta.uses_unrooted_bda, "{name}: {meta:?}");
+        assert!(!meta.uses_unguarded_psb_bitcast, "{name}: {meta:?}");
+        assert!(meta.uses_va_translated_bda, "{name}: {meta:?}");
+        assert!(meta.bvh_telemetry_root_param.is_some(), "{name}: {meta:?}");
+
+        let insts = instructions(&module);
+        let constants: std::collections::HashMap<u32, u32> = insts
+            .iter()
+            .filter(|(op, ops)| *op == OP_CONSTANT && ops.len() == 3)
+            .map(|(_, ops)| (ops[1], ops[2]))
+            .collect();
+        assert!(constants.values().any(|&v| v == tag), "{name}: shader tag");
+        // The translate helper is the one function taking `(uvec2, u32, bool, u32)`.
+        let calls: Vec<&[u32]> = insts
+            .iter()
+            .filter(|(op, ops)| *op == OP_FUNCTION_CALL && ops.len() == 7)
+            .map(|(_, ops)| ops.as_slice())
+            .collect();
+        let helper = calls.first().expect("a site-numbered call")[2];
+        let sites: Vec<u32> = calls
+            .iter()
+            .filter(|ops| ops[2] == helper)
+            .map(|ops| constants[&ops[6]])
+            .collect();
+        assert!(sites.len() >= min_sites, "{name}: {sites:?}");
+        let count = u32::try_from(sites.len()).expect("site count");
+        assert_eq!(sites, (1..=count).collect::<Vec<_>>(), "{name}");
+        assert!(
+            !insts
+                .iter()
+                .any(|(op, ops)| *op == OP_FUNCTION_CALL && ops.len() == 6 && ops[2] == helper),
+            "{name}: a call without its site"
+        );
+
+        // Without telemetry nothing is added to the BVH or builder module.
+        let off = nyxia_d3d12::dxbc::compile_dxbc_to_spirv_with_root_options_meta(
+            &dxbc,
+            ShaderStage::Compute,
+            Some(&rs),
+            ShaderCompileOptions::default(),
+        )
+        .expect("default compile")
+        .words;
+        let off_meta = parse_compute_spirv_meta_with_roots(&off, Some(&rs.parameters));
+        assert_eq!(off_meta.bvh_telemetry_root_param, None);
+        assert_eq!(
+            meta.uses_bvh_software_traversal,
+            off_meta.uses_bvh_software_traversal
+        );
+    }
+}
+
+/// `(opcode, operands)` of every instruction in a module.
+fn instructions(words: &[u32]) -> Vec<(u32, Vec<u32>)> {
+    let mut out = Vec::new();
+    let mut pos = 5usize;
+    while pos < words.len() {
+        let count = (words[pos] >> 16) as usize;
+        out.push((words[pos] & 0xFFFF, words[pos + 1..pos + count].to_vec()));
+        pos += count;
+    }
+    out
 }

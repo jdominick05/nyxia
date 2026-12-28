@@ -481,6 +481,7 @@ fn analyze_psb_core(
                     int64_types,
                     vec_types,
                     psb_ptr_types,
+                    const_u32_words,
                     const_u64_words,
                     const_false_ids,
                 )

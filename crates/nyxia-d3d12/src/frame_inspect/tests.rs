@@ -6161,21 +6161,23 @@ fn frame_inspect_bvh_telemetry_json_serialization() {
         fva_null_read_misses: 6,
         ..Default::default()
     };
-    let expected_bvh_json = "\"bvh_telemetry\": {\"box16_tests\":10,\"box32_tests\":20,\"tri_tests\":30,\"tri_hits\":4,\"box_hits\":15,\"invalid_nodes\":1,\"tri_bad_or_degenerate\":5,\"translate_invalid_nodes\":2,\"box_inverted_bounds_rejected\":3,\"box_hit_child_box\":6,\"box_hit_child_tri\":7,\"box_hit_child_instance\":8,\"box_hit_child_other\":9,\"box_nan_bounds_rejected\":11,\"box_ray_bad_rejected\":12,\"box_miss_slab\":13,\"fva_all_read_misses\":17,\"fva_null_read_misses\":6,\"fva_nonzero_read_misses\":11,\"fva_read_misses_non_bvh\":15,\"fva_wp_dropped_writes\":18,\"fva_write_misses_unmapped\":19}";
+    let expected_bvh_json = "\"bvh_telemetry\": {\"box16_tests\":10,\"box32_tests\":20,\"tri_tests\":30,\"tri_hits\":4,\"box_hits\":15,\"invalid_nodes\":1,\"tri_bad_or_degenerate\":5,\"translate_invalid_nodes\":2,\"box_inverted_bounds_rejected\":3,\"box_hit_child_box\":6,\"box_hit_child_tri\":7,\"box_hit_child_instance\":8,\"box_hit_child_other\":9,\"box_nan_bounds_rejected\":11,\"box_ray_bad_rejected\":12,\"box_miss_slab\":13,\"fva_all_read_misses\":17,\"fva_null_read_misses\":6,\"fva_nonzero_read_misses\":11,\"fva_read_misses_non_bvh\":15,\"fva_wp_dropped_writes\":18,\"fva_write_misses_unmapped\":19,\"fva_path_misses\":{\"dxil_read\":0,\"dxil_write\":0,\"fssm_read\":0,\"fssm_write\":0}}";
     let json_bvh_only = serialize_report_json(&make_report(None, Some(bvh)));
     assert!(!json_bvh_only.contains("\"rt_timestamps\""));
     assert!(json_bvh_only.contains(expected_bvh_json));
     assert!(json_bvh_only.ends_with("}\n}\n"));
 
+    bvh.fva_path_misses.fssm_read = 21;
     bvh.fva_miss_sample_count = 1;
     bvh.fva_miss_samples[0] = crate::rt_control::FvaMissSample {
+        path: crate::rt_control::FvaSamplePath::Dxil,
         guest_va: 0x0000_0001_0020_0040,
         kind: crate::rt_control::FVA_MISS_KIND_NONZERO_READ_MISS,
         access_bytes: 16,
         site: 5,
         shader_tag: 0x0BAD_F00D,
     };
-    let expected_bvh_with_samples = "\"bvh_telemetry\": {\"box16_tests\":10,\"box32_tests\":20,\"tri_tests\":30,\"tri_hits\":4,\"box_hits\":15,\"invalid_nodes\":1,\"tri_bad_or_degenerate\":5,\"translate_invalid_nodes\":2,\"box_inverted_bounds_rejected\":3,\"box_hit_child_box\":6,\"box_hit_child_tri\":7,\"box_hit_child_instance\":8,\"box_hit_child_other\":9,\"box_nan_bounds_rejected\":11,\"box_ray_bad_rejected\":12,\"box_miss_slab\":13,\"fva_all_read_misses\":17,\"fva_null_read_misses\":6,\"fva_nonzero_read_misses\":11,\"fva_read_misses_non_bvh\":15,\"fva_wp_dropped_writes\":18,\"fva_write_misses_unmapped\":19,\"fva_miss_samples\":[{\"kind\":\"nonzero_read_miss\",\"guest_va\":\"0x0000000100200040\",\"access_bytes\":16,\"shader_tag\":\"0badf00d\",\"pso_hash\":\"unknown\",\"site\":5}]}";
+    let expected_bvh_with_samples = "\"bvh_telemetry\": {\"box16_tests\":10,\"box32_tests\":20,\"tri_tests\":30,\"tri_hits\":4,\"box_hits\":15,\"invalid_nodes\":1,\"tri_bad_or_degenerate\":5,\"translate_invalid_nodes\":2,\"box_inverted_bounds_rejected\":3,\"box_hit_child_box\":6,\"box_hit_child_tri\":7,\"box_hit_child_instance\":8,\"box_hit_child_other\":9,\"box_nan_bounds_rejected\":11,\"box_ray_bad_rejected\":12,\"box_miss_slab\":13,\"fva_all_read_misses\":17,\"fva_null_read_misses\":6,\"fva_nonzero_read_misses\":11,\"fva_read_misses_non_bvh\":15,\"fva_wp_dropped_writes\":18,\"fva_write_misses_unmapped\":19,\"fva_path_misses\":{\"dxil_read\":0,\"dxil_write\":0,\"fssm_read\":21,\"fssm_write\":0},\"fva_miss_samples\":[{\"path\":\"dxil\",\"kind\":\"nonzero_read_miss\",\"guest_va\":\"0x0000000100200040\",\"access_bytes\":16,\"shader_tag\":\"0badf00d\",\"pso_hash\":\"unknown\",\"site\":5}]}";
     let json_both = serialize_report_json(&make_report(
         Some(crate::rt_control::RtTimestampsSnapshot::default()),
         Some(bvh),

@@ -6,6 +6,7 @@ mod bvh_telemetry;
 mod bvh_validate;
 mod config;
 mod timestamps;
+mod va_sites;
 
 #[cfg(test)]
 mod tests;
@@ -17,18 +18,20 @@ pub use bvh_telemetry::{
     BVH_TELEMETRY_BINDING_DWORDS, BVH_TELEMETRY_BUFFER_BYTES, BVH_TELEMETRY_COUNTER_COUNT,
     BvhTelemetryBuffer, BvhTelemetrySnapshot, FVA_MISS_KIND_NONZERO_READ_MISS,
     FVA_MISS_KIND_UNMAPPED_WRITE_MISS, FVA_MISS_KIND_WP_DROPPED_WRITE,
-    FVA_TELEMETRY_OFFSET_ALL_READ_MISSES, FVA_TELEMETRY_OFFSET_NULL_READ_MISSES,
+    FVA_TELEMETRY_OFFSET_ALL_READ_MISSES, FVA_TELEMETRY_OFFSET_FSSM_READ_SAMPLE_CURSOR,
+    FVA_TELEMETRY_OFFSET_FSSM_SAMPLES_BASE, FVA_TELEMETRY_OFFSET_FSSM_WRITE_SAMPLE_CURSOR,
+    FVA_TELEMETRY_OFFSET_FSSM_WRITE_SAMPLES_BASE, FVA_TELEMETRY_OFFSET_NULL_READ_MISSES,
     FVA_TELEMETRY_OFFSET_READ_SAMPLE_CURSOR, FVA_TELEMETRY_OFFSET_SAMPLE_CURSOR,
     FVA_TELEMETRY_OFFSET_SAMPLES_BASE, FVA_TELEMETRY_OFFSET_WP_DROPPED_WRITES,
     FVA_TELEMETRY_OFFSET_WRITE_MISSES_UNMAPPED, FVA_TELEMETRY_OFFSET_WRITE_SAMPLE_CURSOR,
     FVA_TELEMETRY_OFFSET_WRITE_SAMPLES_BASE, FVA_TELEMETRY_SAMPLE_COUNT,
-    FVA_TELEMETRY_SAMPLE_STRIDE, FVA_TELEMETRY_SUBRING_COUNT, FvaMissSample,
-    GANTRY_BVH_TELEMETRY_BUFFER_BYTES, GANTRY_BVH_TELEMETRY_COUNTER_COUNT,
+    FVA_TELEMETRY_SAMPLE_STRIDE, FVA_TELEMETRY_SUBRING_COUNT, FvaMissSample, FvaPathMisses,
+    FvaSamplePath, GANTRY_BVH_TELEMETRY_BUFFER_BYTES, GANTRY_BVH_TELEMETRY_COUNTER_COUNT,
     begin_bvh_telemetry_session, resolve_shader_tag, snapshot_global_bvh_telemetry,
 };
 pub(crate) use bvh_telemetry::{
-    FVA_SAMPLE_ACCESS_MASK, FVA_SAMPLE_SITE_MAX, FVA_SAMPLE_SITE_SHIFT, register_shader_tag,
-    shader_sample_tag,
+    FVA_SAMPLE_ACCESS_MASK, FVA_SAMPLE_SITE_MAX, FVA_SAMPLE_SITE_SHIFT, FvaSampleRings,
+    register_shader_tag, shader_sample_tag,
 };
 pub use bvh_validate::{
     BvhTraversalValidateSnapshot, BvhValidationSnapshot, GuestBvhReader, MAX_BLAS_NODES,
@@ -69,3 +72,4 @@ pub use timestamps::{
     RtTimestampDispatchTag, RtTimestampPsoStats, RtTimestampsSnapshot, begin_rt_timestamps_session,
     snapshot_global_rt_timestamps, timestamp_delta_to_ms_f64,
 };
+pub(crate) use va_sites::{MAX_LOGGED_VA_SITES, va_site_lines};

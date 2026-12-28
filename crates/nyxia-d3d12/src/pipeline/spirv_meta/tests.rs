@@ -2431,3 +2431,79 @@ fn fva_miss_sample_helper_verifier_accepts_valid_and_rejects_bad_offset_or_missi
         "missing slot < 4 guard branch must be rejected"
     );
 }
+
+/// The dispatch-time scan for guest addresses a shader writes through has to reach the same
+/// answer for an FSSM module whether or not it counts and samples misses.
+#[test]
+fn fssm_miss_samples_leave_the_mutating_va_scan_unchanged() {
+    use gfx10_spv::io::Io;
+    use gfx10_spv::ir;
+    use gfx10_spv::spirv::{
+        EmitOptions, RootBlock, RootShape, SgprBinding, emit_compute_root_with,
+    };
+
+    let mut isa: Vec<u32> = vec![
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0x7E04_0200, // v_mov_b32 v2, s0
+        0x7E06_0201, // v_mov_b32 v3, s1
+    ];
+    // global_load_dword v4, v[2:3]; global_store_dword v[2:3], v4 offset:4;
+    // global_atomic_add v5, v[2:3], v4 glc; s_endpgm
+    isa.extend_from_slice(&[0xDC30_8000, 0x047D_0002]);
+    isa.extend_from_slice(&[0xDC70_8004, 0x007D_0402]);
+    isa.extend_from_slice(&[0xDCC9_8000, 0x057D_0402]);
+    isa.push(0xBF81_0000);
+    let bytes: Vec<u8> = isa.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+    let params = vec![RootParamMeta::Constants {
+        shader_register: 0,
+        register_space: 0,
+        dword_count: 2,
+    }];
+    let program = ir::build(&bytes, false, 256).expect("ir::build");
+    let root = RootBlock::layout(&[RootShape::Constants(2)], false).expect("root");
+    let raw = emit_compute_root_with(
+        &program,
+        &Io {
+            inputs: Vec::new(),
+            interps: Vec::new(),
+            exports: Vec::new(),
+            initialized_sgprs: None,
+        },
+        &root,
+        &[
+            (0, SgprBinding::Constant { field: 0, dword: 0 }),
+            (1, SgprBinding::Constant { field: 0, dword: 1 }),
+        ],
+        [1, 1, 1],
+        0,
+        EmitOptions::default(),
+    )
+    .expect("raw emit");
+    let rewritten =
+        |tag| match super::rewrite_fssm_compute_va_table_tagged(&raw.words, &params, tag) {
+            FssmVaRewriteOutcome::Rewritten { words, .. } => words,
+            other => panic!("expected a rewrite with tag {tag:?}, got {other:?}"),
+        };
+    let (off, on) = (rewritten(None), rewritten(Some(0x0BAD_F00D)));
+    assert_ne!(off, on);
+
+    let scan_off = crate::pipeline::scan_mutating_va_sources(&off, &params);
+    let scan_on = crate::pipeline::scan_mutating_va_sources(&on, &params);
+    assert_eq!(scan_on.root_const_va_pairs.len(), 1, "{scan_on:?}");
+    assert_eq!(scan_off, scan_on);
+    let off_meta = parse_compute_spirv_meta_with_roots(&off, Some(&params));
+    let on_meta = parse_compute_spirv_meta_with_roots(&on, Some(&params));
+    assert_eq!(
+        off_meta.mutating_va_translated,
+        on_meta.mutating_va_translated
+    );
+    assert_eq!(
+        off_meta.mutating_unknown_root,
+        on_meta.mutating_unknown_root
+    );
+    assert_eq!(
+        off_meta.mutating_root_param_mask,
+        on_meta.mutating_root_param_mask
+    );
+}

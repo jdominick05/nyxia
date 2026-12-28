@@ -393,13 +393,15 @@ pub(super) fn find_verified_fva_miss_sample_fns(
         }
 
         // Block 1 (%do_sample): `is_read = (kind_access >> 28) == 1`, cursor atomic at
-        // `select(is_read, 80, 84)`, `slot < 4`, nested selection.
+        // `select(is_read, read_cursor, write_cursor)` of one translation path (DXIL `80`/`84`,
+        // FSSM `88`/`92`), `slot < 4`, nested selection.
         let Some(do_insts) = blocks.get(&do_lbl) else {
             continue;
         };
         let mut kind_bits: Option<u32> = None;
         let mut is_read_id: Option<u32> = None;
         let mut cursor_off: Option<u32> = None;
+        let mut rings: Option<crate::rt_control::FvaSampleRings> = None;
         let mut cursor_addr: Option<u32> = None;
         let mut cursor_ptr: Option<u32> = None;
         let mut slot_id: Option<u32> = None;
@@ -437,18 +439,17 @@ pub(super) fn find_verified_fva_miss_sample_fns(
                         is_read_id = Some(ops[1]);
                     }
                     (2, OP_SELECT)
-                        if ops.len() == 5
-                            && is_u64(ops[0])
-                            && Some(ops[2]) == is_read_id
-                            && const_u64_val(ops[3])
-                                == Some(
-                                    crate::rt_control::FVA_TELEMETRY_OFFSET_READ_SAMPLE_CURSOR,
-                                )
-                            && const_u64_val(ops[4])
-                                == Some(
-                                    crate::rt_control::FVA_TELEMETRY_OFFSET_WRITE_SAMPLE_CURSOR,
-                                ) =>
+                        if ops.len() == 5 && is_u64(ops[0]) && Some(ops[2]) == is_read_id =>
                     {
+                        let cursors = (const_u64_val(ops[3]), const_u64_val(ops[4]));
+                        rings = crate::rt_control::FvaSamplePath::ALL
+                            .into_iter()
+                            .map(crate::rt_control::FvaSamplePath::rings)
+                            .find(|r| cursors == (Some(r.read_cursor), Some(r.write_cursor)));
+                        if rings.is_none() {
+                            do_ok = false;
+                            break;
+                        }
                         cursor_off = Some(ops[1]);
                     }
                     (3, OP_I_ADD)
@@ -503,8 +504,8 @@ pub(super) fn find_verified_fva_miss_sample_fns(
                 }
             }
         }
-        let (Some(is_read_id), Some(slot_id), Some(inner_merge), Some(write_lbl)) =
-            (is_read_id, slot_id, inner_merge, write_lbl)
+        let (Some(is_read_id), Some(rings), Some(slot_id), Some(inner_merge), Some(write_lbl)) =
+            (is_read_id, rings, slot_id, inner_merge, write_lbl)
         else {
             continue;
         };
@@ -521,8 +522,9 @@ pub(super) fn find_verified_fva_miss_sample_fns(
         }
 
         // Block 2 (%write_slot): strictly writes `[va_lo, va_hi, kind_access]` at
-        // `p_bda + select(is_read, 96, 160) + (u64(slot) << 4) + {0, 4, 8}`, optionally a
-        // constant at `+12`, then branches to `%inner_merge`.
+        // `p_bda + select(is_read, read_base, write_base) + (u64(slot) << 4) + {0, 4, 8}` of the
+        // same path as the cursors, optionally a constant at `+12`, then branches to
+        // `%inner_merge`.
         let Some(write_insts) = blocks.get(&write_lbl) else {
             continue;
         };
@@ -566,10 +568,8 @@ pub(super) fn find_verified_fva_miss_sample_fns(
                         && ops.len() == 5
                         && is_u64(ops[0])
                         && ops[2] == is_read_id
-                        && const_u64_val(ops[3])
-                            == Some(crate::rt_control::FVA_TELEMETRY_OFFSET_SAMPLES_BASE)
-                        && const_u64_val(ops[4])
-                            == Some(crate::rt_control::FVA_TELEMETRY_OFFSET_WRITE_SAMPLES_BASE) =>
+                        && const_u64_val(ops[3]) == Some(rings.read_base)
+                        && const_u64_val(ops[4]) == Some(rings.write_base) =>
                 {
                     ring_base = Some(ops[1]);
                 }
@@ -2153,6 +2153,7 @@ pub(super) fn is_verified_bvh_va_hook(
     int64_types: &HashMap<u32, u32>,
     vec_types: &HashMap<u32, (u32, u32)>,
     psb_ptr_types: &HashSet<u32>,
+    const_u32_words: &HashMap<u32, (u32, u32)>,
     const_u64_words: &HashMap<u32, (u32, u64)>,
     const_false_ids: &HashSet<u32>,
 ) -> bool {
@@ -2201,7 +2202,13 @@ pub(super) fn is_verified_bvh_va_hook(
                 }
             }
             OP_FUNCTION_CALL => {
-                if ops.len() != 6 || !va_helper_ids.contains(&ops[2]) {
+                // A telemetry helper takes its call site too, which has to be a constant.
+                let site_ok = ops.len() == 6
+                    || (ops.len() == 7
+                        && const_u32_words
+                            .get(&ops[6])
+                            .is_some_and(|&(ty, _)| is_u32(ty)));
+                if !site_ok || !va_helper_ids.contains(&ops[2]) {
                     return false;
                 }
                 va_calls.push((ops[1], ops[3], ops[4], ops[5]));

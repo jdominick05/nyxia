@@ -924,6 +924,11 @@ fn log_classified_fva_miss_samples(
     let vt = va_table
         .latest_shadow_safe_snapshot()
         .or_else(|| va_table.latest_snapshot());
+    let misses = snap.fva_path_misses;
+    eprintln!(
+        "[nyxia-rt-validate] fva_path_misses dxil_read={} dxil_write={} fssm_read={} fssm_write={}",
+        misses.dxil_read, misses.dxil_write, misses.fssm_read, misses.fssm_write,
+    );
     for (idx, sample) in snap.fva_miss_samples_slice().iter().enumerate() {
         let in_reg = buffer_addrs.resolve(sample.guest_va).is_some();
         let reg_wp = vt.as_ref().is_some_and(|table| {
@@ -946,7 +951,8 @@ fn log_classified_fva_miss_samples(
                 (kind, info.region_size)
             });
         eprintln!(
-            "[nyxia-rt-validate] fva_miss_sample idx={idx} kind={} va=0x{:016x} access={} shader_tag={:08x} pso_hash={} site={} in_reg={in_reg} reg_wp={reg_wp} va_query={va_query} region_bytes={region_size}",
+            "[nyxia-rt-validate] fva_miss_sample idx={idx} path={} kind={} va=0x{:016x} access={} shader_tag={:08x} pso_hash={} site={} in_reg={in_reg} reg_wp={reg_wp} va_query={va_query} region_bytes={region_size}",
+            sample.path.name(),
             sample.kind_name(),
             sample.guest_va,
             sample.access_bytes,

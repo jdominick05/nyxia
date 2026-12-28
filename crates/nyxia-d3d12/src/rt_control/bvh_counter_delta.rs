@@ -256,7 +256,8 @@ fn format_miss_sample(sample: &FvaMissSample) -> String {
         format!("va_low12=0x{:03x}", sample.guest_va & 0xFFF)
     };
     format!(
-        "{}:{}:{place}:tag={:08x}:pso_hash={}:site={}",
+        "{}:{}:{}:{place}:tag={:08x}:pso_hash={}:site={}",
+        sample.path.name(),
         sample.kind_name(),
         sample.access_bytes,
         sample.shader_tag,
@@ -309,6 +310,12 @@ fn format_counter_delta(
         .collect::<Vec<_>>()
         .join(",");
     let _ = write!(line, " new_miss_samples=[{new_samples}]");
+    let misses = current.fva_path_misses;
+    let _ = write!(
+        line,
+        " path_misses_since_rearm=[dxil_read={},dxil_write={},fssm_read={},fssm_write={}]",
+        misses.dxil_read, misses.dxil_write, misses.fssm_read, misses.fssm_write
+    );
     line
 }
 
@@ -345,13 +352,16 @@ mod tests {
             ..BvhTelemetrySnapshot::default()
         };
         current.fva_miss_samples[0] = FvaMissSample {
+            path: crate::rt_control::FvaSamplePath::Dxil,
             guest_va: 0x40,
             kind: FVA_MISS_KIND_NONZERO_READ_MISS,
             access_bytes: 4,
             site: 3,
             shader_tag: 0x0BAD_F00D,
         };
+        current.fva_path_misses.fssm_read = 12;
         current.fva_miss_samples[1] = FvaMissSample {
+            path: crate::rt_control::FvaSamplePath::Fssm,
             guest_va: 0x7_1234_5678,
             kind: FVA_MISS_KIND_NONZERO_READ_MISS,
             access_bytes: 8,
@@ -373,7 +383,7 @@ mod tests {
         assert!(line.contains(" box_miss_slab=40 fva_read_misses=43 "));
         assert!(line.contains(" fva_null_read_misses=3 total_box_tests=140 total_box_hits=0 "));
         assert!(line.ends_with(
-            "new_miss_samples=[nonzero_read_miss:4:null+0x40:tag=0badf00d:pso_hash=unknown:site=3,nonzero_read_miss:8:va_low12=0x678:tag=0badf00d:pso_hash=unknown:site=7]"
+            "new_miss_samples=[dxil:nonzero_read_miss:4:null+0x40:tag=0badf00d:pso_hash=unknown:site=3,fssm:nonzero_read_miss:8:va_low12=0x678:tag=0badf00d:pso_hash=unknown:site=7] path_misses_since_rearm=[dxil_read=0,dxil_write=0,fssm_read=12,fssm_write=0]"
         ), "{line}");
         assert!(!line.contains("12345678"), "no raw guest address");
     }

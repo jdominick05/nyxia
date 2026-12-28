@@ -153,12 +153,15 @@ pub fn compile_dxbc_to_spirv_with_root_options_meta(
     let container = parse_dxbc_container(bytes)?;
     if let Some(dxil_bytes) = container.dxil_bytes {
         if crate::nobc_fssm::is_nobc_dxil(dxil_bytes) {
-            return crate::nobc_fssm::compile_nobc_fssm_to_spirv_with_options_meta(
+            return crate::nobc_fssm::compile_nobc_fssm_to_spirv_tagged(
                 &container,
                 dxil_bytes,
                 expected_stage,
                 root_sig,
                 options,
+                options
+                    .bvh_telemetry
+                    .then(|| crate::rt_control::shader_sample_tag(bytes)),
             );
         }
         return crate::dxil::compile_dxil_to_spirv_with_container_options(
