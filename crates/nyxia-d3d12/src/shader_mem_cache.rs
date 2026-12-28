@@ -1352,8 +1352,10 @@ impl ShaderCache {
             crate::skip_ledger::note_refusal(bytes, || err.to_string());
             if let Some(capture) = &self.capture {
                 // Too short to have a cache key; its digest stands in.
+                let key = (*blake3::hash(bytes).as_bytes(), stage_key(expected_stage));
+                capture.record_input(&key, bytes, expected_stage, root_sig, &options, max_words);
                 CapturedRequest {
-                    key: (*blake3::hash(bytes).as_bytes(), stage_key(expected_stage)),
+                    key,
                     bytes,
                     stage: expected_stage,
                     root_sig,

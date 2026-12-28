@@ -53,9 +53,21 @@ pub(crate) fn process_shader_capture() -> Option<Arc<ShaderCapture>> {
         .clone()
 }
 
+/// The last line of a capture: whether it is complete, then the counts.
+fn final_line(summary: &ShaderCaptureSummary) -> String {
+    let verdict = if summary.flush_timed_out {
+        "complete=no (gave up waiting for the writer; what is still queued is lost on exit)"
+    } else if summary.complete() {
+        "complete=yes"
+    } else {
+        "complete=no"
+    };
+    format!("[nyxia-shader-capture] final {verdict} {summary}")
+}
+
 /// Flush the process capture, if one was opened, and print its final counts.
 pub fn report_process_shader_capture() {
     if let Some(Some(capture)) = PROCESS_CAPTURE.get() {
-        eprintln!("[nyxia-shader-capture] final {}", capture.flush());
+        eprintln!("{}", final_line(&capture.flush()));
     }
 }

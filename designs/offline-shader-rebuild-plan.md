@@ -40,15 +40,31 @@ unknown kinds and damaged records; a torn tail costs only the record being writt
 
 ### Threading and limits
 
-A request for an already captured input costs one set lookup. A new input is copied once into a queue
-bounded at 256 MiB and 8192 messages, and never wait for the disk. A background thread compresses
-and writes. A request that does not fit is dropped, counted and retried on the next request; the
-exit summary names how many distinct inputs are still missing. The directory is capped at 4 GiB.
-Creating a pipeline that is new to the registry
-also hashes each of its stages once. Refused inputs (no usable translation) take their own lane: written first, never dropped by the
-queue or the disk limit.
+A request for an already captured input costs one set lookup. A new input is copied once into a
+queue bounded at 256 MiB and 65536 messages, and no guest or render thread waits for the disk. A
+background thread compresses and writes. A request that does not fit is dropped, counted and
+retried on the next request. Creating a pipeline that is new to the registry also hashes each of
+its stages once. The directory is capped at 4 GiB. Refused inputs (no usable translation) take
+their own lane: written first, never dropped by the queue or the disk limit, and retried by the
+writer when a write fails. A pipeline record is written only once every shader of it is on disk.
 
-What the queue still holds when the process is killed is lost without being counted.
+Statistics records exceed the disk limit so that losses stay visible: at most one every five
+seconds with the counters alone, and the list of missing keys only at a flush or close.
+
+At exit the writer drains the queue, however long that takes while it makes progress (giving up
+after 60 s without any), then re-reads the directory to check that every pipeline and refusal has
+its bytes. The last line says so:
+
+```text
+[nyxia-shader-capture] final complete=yes requests=N unique_inputs=N refused_with_bytes=N
+missing_bytes=0 dropped=N bytes_on_disk=N (...)
+```
+
+`unique_inputs`, `refused_with_bytes` and `bytes_on_disk` describe the whole directory; the other
+counts this process. `dropped` counts every drop and failed write, including ones a later attempt
+made up for; `missing_bytes` and `complete` are what decide whether the capture can be used. What
+the queue holds when a process is killed is lost without being counted: its last progress line,
+printed whenever the writer goes idle, is then the best record.
 
 ## Skipped-work attribution
 

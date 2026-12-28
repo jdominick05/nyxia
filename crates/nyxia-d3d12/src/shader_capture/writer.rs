@@ -1,14 +1,14 @@
 //! The capture sink: a bounded queue into one background writer thread, with a second lane for
 //! refused inputs that is written first and never dropped.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gantry_host_api::pipeline::ShaderStage;
 
@@ -22,11 +22,16 @@ use crate::shader::{ShaderCacheKey, ShaderCompileOptions, stage_key};
 /// Default ceiling for the total size of a capture directory.
 pub const SHADER_CAPTURE_MAX_DISK_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_QUEUED_BYTES: usize = 256 * 1024 * 1024;
-const MAX_QUEUED_MESSAGES: usize = 8192;
+/// Memory is bounded by the byte budget; this only bounds the bookkeeping of a burst.
+const MAX_QUEUED_MESSAGES: usize = 64 * 1024;
 /// Upper bound on the dropped keys listed in one statistics record.
 const MAX_LISTED_DROPS: usize = 16 * 1024;
 const IDLE_STATS_INTERVAL: Duration = Duration::from_secs(1);
-const FLUSH_TIMEOUT: Duration = Duration::from_secs(60);
+/// A final wait gives up after this long without the writer finishing anything.
+const FLUSH_STALL_TIMEOUT: Duration = Duration::from_secs(60);
+const FLUSH_PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
+/// Shortest time between two statistics records written before the end.
+const STATS_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Bounds of one capture.
 #[derive(Clone, Copy, Debug)]
@@ -35,6 +40,8 @@ pub struct ShaderCaptureLimits {
     pub max_disk_bytes: u64,
     /// Shader bytes that may wait for the writer.
     pub max_queued_bytes: usize,
+    /// How long [`ShaderCapture::flush`] waits while the writer makes no progress.
+    pub flush_stall_timeout: Duration,
 }
 
 impl Default for ShaderCaptureLimits {
@@ -42,6 +49,7 @@ impl Default for ShaderCaptureLimits {
         Self {
             max_disk_bytes: SHADER_CAPTURE_MAX_DISK_BYTES,
             max_queued_bytes: MAX_QUEUED_BYTES,
+            flush_stall_timeout: FLUSH_STALL_TIMEOUT,
         }
     }
 }
@@ -68,6 +76,8 @@ pub(crate) struct Refusal {
 /// Point-in-time counters of a capture.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ShaderCaptureSummary {
+    /// Translation requests seen by this process.
+    pub requests: u64,
     /// Inputs written by this process.
     pub captured: u64,
     /// Requests for an input that was already captured.
@@ -80,29 +90,75 @@ pub struct ShaderCaptureSummary {
     pub dropped_pipelines: u64,
     /// Records dropped at the disk limit.
     pub dropped_disk_limit: u64,
-    /// Records lost to write errors.
+    /// Failed writes.
     pub write_errors: u64,
     /// Distinct inputs that were dropped and not captured by a later request.
     pub inputs_missing: u64,
     /// Refusals written: inputs without a usable translation.
     pub refused: u64,
+    /// Distinct inputs in the directory, earlier launches included.
+    pub unique_inputs: u64,
+    /// Refused inputs in the directory whose shader bytes are there too.
+    pub refused_with_bytes: u64,
+    /// Pipelines and refusals whose bytes are not on disk. After [`ShaderCapture::flush`] this
+    /// is checked against the files themselves.
+    pub records_without_bytes: u64,
+    /// Size of the directory.
+    pub bytes_on_disk: u64,
+    /// Messages still waiting for the writer.
+    pub queued_messages: u64,
+    /// Shader bytes still waiting for the writer.
+    pub queued_bytes: u64,
+    /// The last [`ShaderCapture::flush`] gave up before the writer finished.
+    pub flush_timed_out: bool,
+}
+
+impl ShaderCaptureSummary {
+    /// Shaders that should be on disk and are not.
+    #[must_use]
+    pub fn missing_bytes(&self) -> u64 {
+        self.inputs_missing + self.records_without_bytes
+    }
+
+    /// Everything dropped or failed, whether or not a later attempt made up for it.
+    #[must_use]
+    pub fn dropped(&self) -> u64 {
+        self.dropped_queue + self.dropped_pipelines + self.dropped_disk_limit + self.write_errors
+    }
+
+    /// Whether everything this process saw is on disk. Meaningful after a flush.
+    #[must_use]
+    pub fn complete(&self) -> bool {
+        !self.flush_timed_out && self.missing_bytes() == 0 && self.dropped_pipelines == 0
+    }
 }
 
 impl std::fmt::Display for ShaderCaptureSummary {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "captured={} refused={} duplicates={} pipelines={} dropped_queue={} \
-             dropped_disk_limit={} write_errors={} inputs_missing={} dropped_pipelines={}",
+            "requests={} unique_inputs={} refused_with_bytes={} missing_bytes={} dropped={} \
+             bytes_on_disk={} (captured={} refused={} duplicates={} pipelines={} \
+             dropped_queue={} dropped_pipelines={} dropped_disk_limit={} write_errors={} \
+             inputs_missing={} records_without_bytes={} queued_messages={} queued_bytes={})",
+            self.requests,
+            self.unique_inputs,
+            self.refused_with_bytes,
+            self.missing_bytes(),
+            self.dropped(),
+            self.bytes_on_disk,
             self.captured,
             self.refused,
             self.duplicates,
             self.pipelines,
             self.dropped_queue,
+            self.dropped_pipelines,
             self.dropped_disk_limit,
             self.write_errors,
             self.inputs_missing,
-            self.dropped_pipelines,
+            self.records_without_bytes,
+            self.queued_messages,
+            self.queued_bytes,
         )
     }
 }
@@ -136,6 +192,17 @@ struct Shared {
     dropped_disk: AtomicU64,
     write_errors: AtomicU64,
     refused: AtomicU64,
+    requests: AtomicU64,
+    /// Gauges kept by the writer.
+    unique_inputs: AtomicU64,
+    refused_with_bytes: AtomicU64,
+    records_without_bytes: AtomicU64,
+    bytes_on_disk: AtomicU64,
+    /// Messages the writer has finished, to tell a slow final wait from a stuck one.
+    processed: AtomicU64,
+    /// Holds the writer still, to test a stuck one.
+    #[cfg(test)]
+    paused: std::sync::atomic::AtomicBool,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -144,7 +211,19 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Shared {
     fn summary(&self) -> ShaderCaptureSummary {
+        let queued_messages = {
+            let queue = lock(&self.queue);
+            (queue.priority.len() + queue.normal.len()) as u64
+        };
         ShaderCaptureSummary {
+            requests: self.requests.load(Ordering::Relaxed),
+            unique_inputs: self.unique_inputs.load(Ordering::Relaxed),
+            refused_with_bytes: self.refused_with_bytes.load(Ordering::Relaxed),
+            records_without_bytes: self.records_without_bytes.load(Ordering::Relaxed),
+            bytes_on_disk: self.bytes_on_disk.load(Ordering::Relaxed),
+            queued_messages,
+            queued_bytes: self.queued_bytes.load(Ordering::Relaxed) as u64,
+            flush_timed_out: false,
             captured: self.captured.load(Ordering::Relaxed),
             duplicates: self.duplicates.load(Ordering::Relaxed),
             pipelines: self.pipelines.load(Ordering::Relaxed),
@@ -178,6 +257,15 @@ impl Shared {
     fn pop(&self) -> Result<Option<Message>, Closed> {
         let mut queue = lock(&self.queue);
         loop {
+            #[cfg(test)]
+            if self.paused.load(Ordering::Acquire) && !queue.closed {
+                queue = self
+                    .ready
+                    .wait_timeout(queue, Duration::from_millis(5))
+                    .unwrap_or_else(|p| p.into_inner())
+                    .0;
+                continue;
+            }
             if let Some(message) = queue.priority.pop_front() {
                 return Ok(Some(message));
             }
@@ -265,6 +353,7 @@ fn input_record(
 pub struct ShaderCapture {
     shared: Arc<Shared>,
     max_queued_bytes: usize,
+    flush_stall_timeout: Duration,
 }
 
 impl Drop for ShaderCapture {
@@ -274,8 +363,14 @@ impl Drop for ShaderCapture {
     }
 }
 
-/// Refuse a directory inside a git working tree, looking at the nearest existing ancestor
-/// before anything is created.
+fn in_git_tree(path: &Path) -> bool {
+    path.ancestors()
+        .any(|a| a.join(".git").exists() || a.file_name().is_some_and(|name| name == ".git"))
+}
+
+/// Refuse a directory inside a git working tree: before anything is created, looking at the
+/// nearest existing ancestor, and again on the canonical path of the created directory, which is
+/// the one returned.
 fn resolve_capture_dir(dir: &Path) -> Result<PathBuf, ShaderCaptureError> {
     let absolute = std::path::absolute(dir)?;
     let mut existing = absolute.as_path();
@@ -285,19 +380,19 @@ fn resolve_capture_dir(dir: &Path) -> Result<PathBuf, ShaderCaptureError> {
             None => break,
         }
     }
-    let resolved = fs::canonicalize(existing)?;
-    let in_tree = resolved
-        .ancestors()
-        .any(|a| a.join(".git").exists() || a.file_name().is_some_and(|name| name == ".git"));
-    // `..` after a missing component could step into a tree the check above never saw.
+    // `..` after a missing component could step into a tree the first check never saw.
     let climbs = absolute
         .strip_prefix(existing)
         .is_ok_and(|rest| rest.components().any(|c| c.as_os_str() == ".."));
-    if in_tree || climbs {
+    if in_git_tree(&fs::canonicalize(existing)?) || climbs {
         return Err(ShaderCaptureError::InsideGitTree);
     }
     fs::create_dir_all(&absolute)?;
-    Ok(absolute)
+    let canonical = fs::canonicalize(&absolute)?;
+    if in_git_tree(&canonical) {
+        return Err(ShaderCaptureError::InsideGitTree);
+    }
+    Ok(canonical)
 }
 
 impl ShaderCapture {
@@ -312,6 +407,7 @@ impl ShaderCapture {
         Ok(Arc::new(Self {
             shared,
             max_queued_bytes: limits.max_queued_bytes,
+            flush_stall_timeout: limits.flush_stall_timeout,
         }))
     }
 
@@ -325,6 +421,7 @@ impl ShaderCapture {
         options: &ShaderCompileOptions,
         max_words: usize,
     ) {
+        self.shared.requests.fetch_add(1, Ordering::Relaxed);
         let key = seen_key(cache_key, options, max_words);
         if !lock(&self.shared.seen).insert(key) {
             self.shared.duplicates.fetch_add(1, Ordering::Relaxed);
@@ -370,7 +467,11 @@ impl ShaderCapture {
         refusal: Refusal,
     ) {
         let key = seen_key(cache_key, options, max_words);
-        if bytes.len() > MAX_SHADER_BYTES || !lock(&self.shared.seen_refusals).insert(key) {
+        if !lock(&self.shared.seen_refusals).insert(key) {
+            return;
+        }
+        if bytes.len() > MAX_SHADER_BYTES {
+            self.shared.drop_input(&key, &self.shared.dropped_queue);
             return;
         }
         self.shared.push_priority(Message::Refusal {
@@ -432,7 +533,9 @@ impl ShaderCapture {
         self.shared.summary()
     }
 
-    /// Wait until everything queued so far is on disk. Blocks; for teardown only.
+    /// Wait until everything queued so far is on disk, then check the files. Blocks for as long
+    /// as the writer makes progress; for teardown only. A summary with `flush_timed_out` set
+    /// says what was still queued.
     pub fn flush(&self) -> ShaderCaptureSummary {
         let (done, wait) = sync_channel(1);
         // Not subject to the queue limit, and behind everything queued so far.
@@ -440,8 +543,48 @@ impl ShaderCapture {
             .normal
             .push_back(Message::Flush(done));
         self.shared.ready.notify_one();
-        let _ = wait.recv_timeout(FLUSH_TIMEOUT);
-        self.summary()
+
+        let step = FLUSH_PROGRESS_INTERVAL.min(self.flush_stall_timeout);
+        let mut processed = self.shared.processed.load(Ordering::Relaxed);
+        let mut stalled = Duration::ZERO;
+        let mut reported = Instant::now();
+        let timed_out = loop {
+            match wait.recv_timeout(step) {
+                Ok(()) => break false,
+                Err(RecvTimeoutError::Disconnected) => break true,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            let now = self.shared.processed.load(Ordering::Relaxed);
+            stalled = if now == processed {
+                stalled + step
+            } else {
+                Duration::ZERO
+            };
+            processed = now;
+            if stalled >= self.flush_stall_timeout {
+                break true;
+            }
+            if reported.elapsed() >= FLUSH_PROGRESS_INTERVAL {
+                reported = Instant::now();
+                let summary = self.summary();
+                eprintln!(
+                    "[nyxia-shader-capture] still writing: {} messages, {} MiB queued",
+                    summary.queued_messages,
+                    summary.queued_bytes / (1024 * 1024)
+                );
+            }
+        };
+        ShaderCaptureSummary {
+            flush_timed_out: timed_out,
+            ..self.summary()
+        }
+    }
+
+    /// Hold the writer still, or let it run again.
+    #[cfg(test)]
+    pub(super) fn pause(&self, paused: bool) {
+        self.shared.paused.store(paused, Ordering::Release);
+        self.shared.ready.notify_all();
     }
 }
 
@@ -450,13 +593,19 @@ struct Segment {
     len: u64,
 }
 
+/// A refusal whose write failed, kept to be tried again.
+struct FailedRefusal {
+    key: SeenKey,
+    record: InputRecord,
+    bytes: Vec<u8>,
+    refusal: Refusal,
+}
+
 struct Writer {
     dir: PathBuf,
     max_disk_bytes: u64,
     shared: Arc<Shared>,
     segment: Option<Segment>,
-    /// Set after a write error that could not be rolled back.
-    dead: bool,
     disk_bytes: u64,
     disk_limit_reported: bool,
     blobs: HashSet<[u8; 32]>,
@@ -465,7 +614,13 @@ struct Writer {
     /// Counters in the last progress line.
     reported: (u64, u64, u64, u64),
     pipelines: HashSet<[u8; 32]>,
+    /// Pipelines not written because a shader of theirs is not on disk (yet).
+    pending_pipelines: BTreeMap<[u8; 32], PipelineRecord>,
+    failed_refusals: Vec<FailedRefusal>,
+    /// Records in the files whose shader bytes are not there, at the last check.
+    dangling: u64,
     written_stats: StatsRecord,
+    stats_written_at: Option<Instant>,
 }
 
 impl Writer {
@@ -475,7 +630,6 @@ impl Writer {
             max_disk_bytes: limits.max_disk_bytes,
             shared,
             segment: None,
-            dead: false,
             disk_bytes: 0,
             disk_limit_reported: false,
             blobs: HashSet::new(),
@@ -483,7 +637,11 @@ impl Writer {
             refusals: HashSet::new(),
             reported: (0, 0, 0, 0),
             pipelines: HashSet::new(),
+            pending_pipelines: BTreeMap::new(),
+            failed_refusals: Vec::new(),
+            dangling: 0,
             written_stats: StatsRecord::default(),
+            stats_written_at: None,
         }
     }
 
@@ -493,9 +651,19 @@ impl Writer {
             return;
         };
         self.disk_bytes = capture.total_bytes;
+        self.dangling = records_without_bytes(&capture);
         self.blobs.extend(capture.blobs.keys().copied());
-        self.pipelines.extend(capture.pipelines.keys().copied());
         lock(&self.shared.seen_blobs).extend(self.blobs.iter().copied());
+        {
+            // Only complete pipelines: the others are recorded again.
+            let mut seen_pipelines = lock(&self.shared.seen_pipelines);
+            for (id, record) in &capture.pipelines {
+                if record.stages.iter().all(|(_, b)| self.blobs.contains(b)) {
+                    self.pipelines.insert(*id);
+                    seen_pipelines.insert(*id);
+                }
+            }
+        }
         let mut seen_refusals = lock(&self.shared.seen_refusals);
         let mut seen = lock(&self.shared.seen);
         for (id, input) in &capture.inputs {
@@ -520,8 +688,10 @@ impl Writer {
 
     fn run(mut self) {
         self.load_existing();
+        self.publish();
         loop {
-            match self.shared.pop() {
+            let message = self.shared.pop();
+            match message {
                 Ok(Some(Message::Input { key, record, bytes })) => {
                     let len = bytes.len();
                     self.write_input(key, record, &bytes, Limit::Disk);
@@ -532,26 +702,83 @@ impl Writer {
                     record,
                     bytes,
                     refusal,
-                })) => self.write_refusal(key, record, &bytes, refusal),
+                })) => self.write_refusal(FailedRefusal {
+                    key,
+                    record,
+                    bytes,
+                    refusal,
+                }),
                 Ok(Some(Message::Pipeline { record, blobs })) => {
                     let len: usize = blobs.iter().map(|(_, bytes)| bytes.len()).sum();
-                    self.write_pipeline(&record, &blobs);
+                    self.write_pipeline(record, &blobs);
                     self.shared.queued_bytes.fetch_sub(len, Ordering::AcqRel);
                 }
                 Ok(Some(Message::Flush(done))) => {
-                    self.write_stats(true);
-                    if let Some(segment) = &self.segment {
-                        let _ = segment.file.sync_data();
-                    }
+                    self.finish();
                     let _ = done.send(());
                 }
                 // A launch that is killed never reaches the final summary.
-                Ok(None) => self.report_progress(),
+                Ok(None) => {
+                    self.retry_failed();
+                    self.publish();
+                    self.report_progress();
+                }
                 Err(Closed) => break,
             }
             self.write_stats(false);
+            self.publish();
+            self.shared.processed.fetch_add(1, Ordering::Relaxed);
         }
+        self.finish();
+    }
+
+    /// Retry what failed, make the segment durable and check the directory itself: every
+    /// pipeline and refusal on disk must have its shader bytes there.
+    fn finish(&mut self) {
+        self.retry_failed();
         self.write_stats(true);
+        if let Some(segment) = &self.segment {
+            let _ = segment.file.sync_data();
+        }
+        match Capture::read(&self.dir) {
+            Ok(capture) => {
+                self.disk_bytes = capture.total_bytes;
+                self.dangling = records_without_bytes(&capture);
+            }
+            // Nothing can be vouched for.
+            Err(_) => {
+                self.dangling = (self.pipelines.len() + self.refusals.len()).max(1) as u64;
+            }
+        }
+        self.publish();
+    }
+
+    /// Update the gauges the summary reads.
+    fn publish(&self) {
+        let shared = &self.shared;
+        shared
+            .unique_inputs
+            .store(self.inputs.len() as u64, Ordering::Relaxed);
+        shared
+            .refused_with_bytes
+            .store(self.refusals.len() as u64, Ordering::Relaxed);
+        let unwritten = (self.pending_pipelines.len() + self.failed_refusals.len()) as u64;
+        shared
+            .records_without_bytes
+            .store(unwritten + self.dangling, Ordering::Relaxed);
+        shared
+            .bytes_on_disk
+            .store(self.disk_bytes, Ordering::Relaxed);
+    }
+
+    fn retry_failed(&mut self) {
+        for failed in std::mem::take(&mut self.failed_refusals) {
+            self.write_refusal(failed);
+        }
+        let pending: Vec<[u8; 32]> = self.pending_pipelines.keys().copied().collect();
+        for id in pending {
+            let _ = self.complete_pipeline(id);
+        }
     }
 
     /// Print the counters once the queue has gone idle after they changed.
@@ -561,7 +788,7 @@ impl Writer {
             summary.captured,
             summary.refused,
             summary.pipelines,
-            summary.inputs_missing,
+            summary.missing_bytes(),
         );
         if changed != self.reported {
             self.reported = changed;
@@ -606,10 +833,13 @@ impl Writer {
             return Err(io::ErrorKind::NotFound.into());
         };
         if let Err(err) = segment.file.write_all(framed) {
-            // Records after a torn one would be unreadable: cut it off or stop writing.
+            // Records after a torn one would be unreadable: cut it off, or leave this segment
+            // to the reader and start another.
             let rolled_back = segment.file.set_len(segment.len).is_ok()
                 && io::Seek::seek(&mut segment.file, io::SeekFrom::Start(segment.len)).is_ok();
-            self.dead |= !rolled_back;
+            if !rolled_back {
+                self.segment = None;
+            }
             return Err(err);
         }
         segment.len += framed.len() as u64;
@@ -619,9 +849,6 @@ impl Writer {
 
     /// Append `framed`, within the disk limit unless it belongs to a refusal.
     fn append_limited(&mut self, framed: &[u8], limit: Limit) -> Result<(), Loss> {
-        if self.dead {
-            return Err(Loss::WriteError);
-        }
         if limit == Limit::Disk
             && self.disk_bytes.saturating_add(framed.len() as u64) > self.max_disk_bytes
         {
@@ -637,7 +864,7 @@ impl Writer {
         }
         self.append(framed).map_err(|_| {
             if self.shared.write_errors.load(Ordering::Relaxed) == 0 {
-                eprintln!("[nyxia-shader-capture] warning: write failed; losses are counted");
+                eprintln!("[nyxia-shader-capture] warning: write failed; it is counted");
             }
             Loss::WriteError
         })
@@ -697,99 +924,167 @@ impl Writer {
         }
     }
 
-    fn write_refusal(&mut self, key: SeenKey, record: InputRecord, bytes: &[u8], refusal: Refusal) {
-        let Some(input) = self.write_input(key, record, bytes, Limit::None) else {
-            return;
-        };
-        if self.refusals.contains(&input) {
-            return;
-        }
-        let payload = RefusalRecord {
-            input,
-            over_budget: refusal.over_budget,
-            words: refusal.words,
-            reason: refusal.reason,
-        }
-        .encode();
-        let framed = record::frame_record(record::KIND_REFUSAL, &payload);
-        match self.append_limited(&framed, Limit::None) {
-            Ok(()) => {
-                self.refusals.insert(input);
-                self.shared.refused.fetch_add(1, Ordering::Relaxed);
+    /// Write a refusal with its input. A failure releases the shared mark and is retried here:
+    /// the translator may never be asked about this shader again.
+    fn write_refusal(&mut self, failed: FailedRefusal) {
+        let FailedRefusal {
+            key,
+            record,
+            bytes,
+            refusal,
+        } = &failed;
+        let written = self
+            .write_input(*key, record.clone(), bytes, Limit::None)
+            .is_some_and(|input| {
+                if self.refusals.contains(&input) {
+                    return true;
+                }
+                let payload = RefusalRecord {
+                    input,
+                    over_budget: refusal.over_budget,
+                    words: refusal.words,
+                    reason: refusal.reason.clone(),
+                }
+                .encode();
+                let framed = record::frame_record(record::KIND_REFUSAL, &payload);
+                match self.append_limited(&framed, Limit::None) {
+                    Ok(()) => {
+                        self.refusals.insert(input);
+                        self.shared.refused.fetch_add(1, Ordering::Relaxed);
+                        true
+                    }
+                    Err(loss) => {
+                        self.count_loss(key, &loss);
+                        false
+                    }
+                }
+            });
+        if written {
+            lock(&self.shared.seen_refusals).insert(*key);
+        } else {
+            lock(&self.shared.seen_refusals).remove(key);
+            if !self.failed_refusals.iter().any(|f| f.key == *key) {
+                self.failed_refusals.push(failed);
             }
-            Err(loss) => self.count_loss(&key, &loss),
         }
     }
 
-    fn write_pipeline(&mut self, record: &PipelineRecord, blobs: &[([u8; 32], Vec<u8>)]) {
+    fn write_pipeline(&mut self, record: PipelineRecord, blobs: &[([u8; 32], Vec<u8>)]) {
         let id = record.id();
-        let result = blobs
-            .iter()
-            .try_for_each(|(digest, bytes)| self.write_blob(*digest, bytes, Limit::Disk))
-            .and_then(|()| {
-                if self.pipelines.contains(&id) {
-                    return Ok(());
-                }
-                self.append_limited(
-                    &record::frame_record(record::KIND_PIPELINE, &record.encode()),
-                    Limit::Disk,
-                )?;
-                self.pipelines.insert(id);
-                self.shared.pipelines.fetch_add(1, Ordering::Relaxed);
-                Ok(())
-            });
-        match result {
-            Ok(()) => {}
-            Err(Loss::DiskLimit) => {
+        let mut lost = None;
+        for (digest, bytes) in blobs {
+            if let Err(loss) = self.write_blob(*digest, bytes, Limit::Disk) {
+                // Let a later pipeline or input carry these bytes again.
+                lock(&self.shared.seen_blobs).remove(digest);
+                lost = Some(loss);
+            }
+        }
+        if self.pipelines.contains(&id) {
+            return;
+        }
+        self.pending_pipelines.insert(id, record);
+        if let Err(loss) = self.complete_pipeline(id) {
+            lost = Some(loss);
+        }
+        if self.pending_pipelines.contains_key(&id) {
+            lock(&self.shared.seen_pipelines).remove(&id);
+        }
+        match lost {
+            Some(Loss::DiskLimit) => {
                 self.shared.dropped_disk.fetch_add(1, Ordering::Relaxed);
             }
-            Err(Loss::WriteError) => {
+            Some(Loss::WriteError) => {
                 self.shared.write_errors.fetch_add(1, Ordering::Relaxed);
             }
+            None => {}
         }
     }
 
-    /// Persist the counters whenever a loss changed them, and at every flush. Statistics may
-    /// exceed the disk limit: they are how a loss stays visible.
-    fn write_stats(&mut self, flush: bool) {
+    /// Write a pending pipeline once all of its shaders are on disk.
+    fn complete_pipeline(&mut self, id: [u8; 32]) -> Result<(), Loss> {
+        let Some(record) = self.pending_pipelines.get(&id) else {
+            return Ok(());
+        };
+        if !record.stages.iter().all(|(_, b)| self.blobs.contains(b)) {
+            return Ok(());
+        }
+        let framed = record::frame_record(record::KIND_PIPELINE, &record.encode());
+        self.append_limited(&framed, Limit::Disk)?;
+        self.pending_pipelines.remove(&id);
+        self.pipelines.insert(id);
+        lock(&self.shared.seen_pipelines).insert(id);
+        self.shared.pipelines.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Persist the counters: at every flush in full, and before that at most once per
+    /// [`STATS_INTERVAL`] and without the list of dropped keys, so statistics stay small whatever
+    /// is lost. They may exceed the disk limit: they are how a loss stays visible.
+    fn write_stats(&mut self, last: bool) {
         let summary = self.shared.summary();
-        let stats = StatsRecord {
+        let mut stats = StatsRecord {
             captured: summary.captured,
             duplicates: summary.duplicates,
             dropped_queue: summary.dropped_queue,
             dropped_disk: summary.dropped_disk_limit,
             write_errors: summary.write_errors,
             dropped_pipelines: summary.dropped_pipelines,
-            dropped_keys: lock(&self.shared.missing)
+            dropped_keys: Vec::new(),
+        };
+        let losses = |s: &StatsRecord| {
+            (
+                s.dropped_queue,
+                s.dropped_disk,
+                s.write_errors,
+                s.dropped_pipelines,
+            )
+        };
+        if last {
+            stats.dropped_keys = lock(&self.shared.missing)
                 .iter()
                 .copied()
                 .take(MAX_LISTED_DROPS)
-                .collect(),
-        };
-        let losses = (
-            stats.dropped_queue,
-            stats.dropped_disk,
-            stats.write_errors,
-            stats.dropped_pipelines,
-        );
-        let written = &self.written_stats;
-        let losses_changed = losses
-            != (
-                written.dropped_queue,
-                written.dropped_disk,
-                written.write_errors,
-                written.dropped_pipelines,
-            );
-        let worth_writing = losses_changed || (flush && stats != *written);
+                .collect();
+            if stats == self.written_stats {
+                return;
+            }
+        } else if losses(&stats) == losses(&self.written_stats)
+            || self
+                .stats_written_at
+                .is_some_and(|at| at.elapsed() < STATS_INTERVAL)
+        {
+            return;
+        }
         // A process that translated nothing leaves no segment behind.
-        if self.dead || !worth_writing || (self.segment.is_none() && losses == (0, 0, 0, 0)) {
+        if self.segment.is_none() && losses(&stats) == (0, 0, 0, 0) {
             return;
         }
         let framed = record::frame_record(record::KIND_STATS, &stats.encode());
         if self.append(&framed).is_ok() {
             self.written_stats = stats;
+            self.stats_written_at = Some(Instant::now());
         }
     }
+}
+
+/// Pipelines and refusals of an index whose shader bytes it does not hold.
+pub(super) fn records_without_bytes(capture: &Capture) -> u64 {
+    let pipelines = capture
+        .pipelines
+        .values()
+        .filter(|p| !p.stages.iter().all(|(_, b)| capture.blobs.contains_key(b)))
+        .count();
+    let refusals = capture
+        .refusals
+        .keys()
+        .filter(|input| {
+            !capture
+                .inputs
+                .get(*input)
+                .is_some_and(|i| capture.blobs.contains_key(&i.record.blob))
+        })
+        .count();
+    (pipelines + refusals) as u64
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

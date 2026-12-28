@@ -534,3 +534,256 @@ fn directories_inside_a_git_working_tree_are_refused() {
     }
     assert!(!dir.0.join("nested").exists(), "refusal creates nothing");
 }
+
+/// Open a capture whose writer has finished indexing the directory.
+fn ready(dir: &Path, limits: ShaderCaptureLimits) -> (ShaderCache, Arc<ShaderCapture>) {
+    let (cache, capture) = open_capturing(dir, limits);
+    capture.flush();
+    (cache, capture)
+}
+
+#[test]
+fn writes_that_fail_are_not_counted_as_captured_and_are_retried() {
+    let dir = TempDir::new("retry");
+    let captured = dir.0.join("captured");
+    let (cache, capture) = ready(&captured, ShaderCaptureLimits::default());
+    let (vs, ps) = (spirv_blob(1), spirv_blob(2));
+    let rs = root_sig();
+    let record = |stages: &[(ShaderStage, &[u8])]| {
+        cache.record_pipeline(CapturePipelineKind::Graphics, &rs, stages);
+    };
+    // Every write fails while the directory is gone.
+    fs::remove_dir_all(&captured).expect("remove");
+    record(&[(ShaderStage::Vertex, &vs)]);
+    record(&[(ShaderStage::Vertex, &vs), (ShaderStage::Fragment, &ps)]);
+    drive(&cache, &[request(b"junk".to_vec(), ShaderStage::Compute)]);
+    let summary = capture.flush();
+    assert_eq!((summary.pipelines, summary.refused), (0, 0), "{summary}");
+    // Both pipelines, the refusal and the refused input itself.
+    assert!(summary.records_without_bytes >= 3, "{summary}");
+    assert!(summary.write_errors > 0 && !summary.complete(), "{summary}");
+
+    // The refusal is written without being requested again; the pipelines once their shaders
+    // arrive, by either route.
+    fs::create_dir_all(&captured).expect("restore");
+    let summary = capture.flush();
+    assert_eq!(summary.refused, 1, "{summary}");
+    assert_eq!(summary.refused_with_bytes, 1, "{summary}");
+    assert!(!summary.complete(), "{summary}");
+    record(&[(ShaderStage::Vertex, &vs)]);
+    drive(&cache, &[request(ps.clone(), ShaderStage::Fragment)]);
+    let summary = capture.flush();
+    assert_eq!(summary.pipelines, 2, "{summary}");
+    assert_eq!(summary.missing_bytes(), 0, "{summary}");
+    assert!(summary.complete(), "{summary}");
+    let read = Capture::read(&captured).expect("read");
+    assert_eq!(super::writer::records_without_bytes(&read), 0);
+    assert_eq!(read.pipelines.len(), 2);
+}
+
+#[test]
+fn a_pipeline_without_its_shader_on_disk_is_not_counted() {
+    let dir = TempDir::new("dangling");
+    let (cache, capture) = ready(
+        &dir.0,
+        ShaderCaptureLimits {
+            max_disk_bytes: 64,
+            ..ShaderCaptureLimits::default()
+        },
+    );
+    let vs = spirv_blob(1);
+    let ps = spirv_blob(2);
+    let rs = root_sig();
+    cache.record_pipeline(
+        CapturePipelineKind::Graphics,
+        &rs,
+        &[(ShaderStage::Vertex, &vs)],
+    );
+    cache.record_pipeline(
+        CapturePipelineKind::Graphics,
+        &rs,
+        &[(ShaderStage::Vertex, &vs), (ShaderStage::Fragment, &ps)],
+    );
+    let summary = capture.flush();
+    assert_eq!(summary.pipelines, 0, "{summary}");
+    assert_eq!(summary.records_without_bytes, 2, "{summary}");
+    assert!(!summary.complete(), "{summary}");
+    assert!(Capture::read(&dir.0).expect("read").pipelines.is_empty());
+}
+
+#[test]
+fn statistics_stay_small_however_much_is_dropped() {
+    let dir = TempDir::new("stats");
+    let (cache, capture) = ready(
+        &dir.0,
+        ShaderCaptureLimits {
+            max_disk_bytes: 64,
+            ..ShaderCaptureLimits::default()
+        },
+    );
+    const DROPPED: u32 = 600;
+    for tag in 0..DROPPED {
+        drive(&cache, &[request(spirv_blob(tag), ShaderStage::Vertex)]);
+    }
+    let summary = capture.flush();
+    assert_eq!(summary.inputs_missing, u64::from(DROPPED), "{summary}");
+    let read = Capture::read(&dir.0).expect("read");
+    let last = read.stats.last().expect("stats");
+    assert_eq!(last.dropped_disk, u64::from(DROPPED));
+    assert_eq!(last.dropped_keys.len(), DROPPED as usize);
+    // One full list and a few counter records, not a list per loss.
+    assert!(
+        read.total_bytes < 3 * 33 * u64::from(DROPPED),
+        "{}",
+        read.total_bytes
+    );
+}
+
+#[test]
+fn a_stuck_writer_is_reported_and_never_as_complete() {
+    let dir = TempDir::new("stuck");
+    let (cache, capture) = ready(
+        &dir.0,
+        ShaderCaptureLimits {
+            flush_stall_timeout: std::time::Duration::from_millis(100),
+            ..ShaderCaptureLimits::default()
+        },
+    );
+    capture.pause(true);
+    drive(&cache, &[request(spirv_blob(1), ShaderStage::Vertex)]);
+    let summary = capture.flush();
+    assert!(summary.flush_timed_out && !summary.complete(), "{summary}");
+    assert!(
+        summary.queued_messages >= 1 && summary.queued_bytes > 0,
+        "{summary}"
+    );
+    let line = final_line(&summary);
+    assert!(
+        line.contains("final complete=no (gave up waiting"),
+        "{line}"
+    );
+
+    capture.pause(false);
+    let summary = capture.flush();
+    assert!(summary.complete(), "{summary}");
+    let line = final_line(&summary);
+    assert!(
+        line.contains("final complete=yes requests=1 unique_inputs=1 refused_with_bytes=0"),
+        "{line}"
+    );
+    assert!(
+        line.contains("missing_bytes=0 dropped=0 bytes_on_disk="),
+        "{line}"
+    );
+}
+
+#[test]
+fn a_warm_launch_does_not_queue_pipelines_it_already_has() {
+    let dir = TempDir::new("seeded");
+    let vs = spirv_blob(1);
+    let rs = root_sig();
+    let record = |cache: &ShaderCache| {
+        cache.record_pipeline(
+            CapturePipelineKind::Graphics,
+            &rs,
+            &[(ShaderStage::Vertex, &vs)],
+        );
+    };
+    let (cache, capture) = ready(&dir.0, ShaderCaptureLimits::default());
+    record(&cache);
+    capture.flush();
+    let (next, second) = ready(&dir.0, ShaderCaptureLimits::default());
+    second.pause(true);
+    record(&next);
+    assert_eq!(second.summary().queued_messages, 0);
+    second.pause(false);
+}
+
+#[test]
+fn records_left_without_their_bytes_on_disk_are_found_and_repaired() {
+    let dir = TempDir::new("repair");
+    let vs = spirv_blob(1);
+    let rs = root_sig();
+    let junk = [request(b"junk".to_vec(), ShaderStage::Compute)];
+    let record = |cache: &ShaderCache| {
+        cache.record_pipeline(
+            CapturePipelineKind::Graphics,
+            &rs,
+            &[(ShaderStage::Vertex, &vs)],
+        );
+    };
+    let (cache, capture) = ready(&dir.0, ShaderCaptureLimits::default());
+    record(&cache);
+    drive(&cache, &junk);
+    assert!(capture.flush().complete());
+
+    // Damage every blob record.
+    let segment = fs::read_dir(&dir.0)
+        .expect("list")
+        .next()
+        .expect("segment")
+        .expect("entry")
+        .path();
+    let mut bytes = fs::read(&segment).expect("read");
+    let mut offset = 52;
+    while offset + 41 <= bytes.len() {
+        let len = u32::from_le_bytes(bytes[offset + 5..offset + 9].try_into().expect("len"));
+        if bytes[offset + 4] == 1 {
+            bytes[offset + 41 + 32] ^= 0xff;
+        }
+        offset += 41 + len as usize;
+    }
+    fs::write(&segment, &bytes).expect("write");
+
+    let (next, second) = ready(&dir.0, ShaderCaptureLimits::default());
+    let summary = second.flush();
+    assert_eq!(summary.records_without_bytes, 2, "{summary}");
+    assert!(!summary.complete(), "{summary}");
+    let line = final_line(&summary);
+    assert!(line.contains("final complete=no "), "{line}");
+
+    record(&next);
+    drive(&next, &junk);
+    let summary = second.flush();
+    assert_eq!(summary.records_without_bytes, 0, "{summary}");
+    assert!(summary.complete(), "{summary}");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_junction_into_a_git_working_tree_is_refused() {
+    let dir = TempDir::new("junction");
+    let repo = dir.0.join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("mkdir");
+    fs::create_dir_all(repo.join("inside")).expect("mkdir");
+    let link = dir.0.join("link");
+    // Junctions, unlike symbolic links, need no privilege.
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(repo.join("inside"))
+        .output()
+        .expect("mklink");
+    assert!(made.status.success(), "{made:?}");
+    assert!(matches!(
+        ShaderCapture::open(&link.join("captured"), ShaderCaptureLimits::default()),
+        Err(ShaderCaptureError::InsideGitTree)
+    ));
+    assert!(!repo.join("inside").join("captured").exists());
+    fs::remove_dir(&link).expect("remove junction");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_into_a_git_working_tree_is_refused() {
+    let dir = TempDir::new("link");
+    let repo = dir.0.join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("mkdir");
+    fs::create_dir_all(repo.join("inside")).expect("mkdir");
+    let link = dir.0.join("link");
+    std::os::unix::fs::symlink(repo.join("inside"), &link).expect("symlink");
+    assert!(matches!(
+        ShaderCapture::open(&link.join("captured"), ShaderCaptureLimits::default()),
+        Err(ShaderCaptureError::InsideGitTree)
+    ));
+}
