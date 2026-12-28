@@ -219,6 +219,42 @@ pub(crate) struct BootGpuMilestonesSummary {
     /// (`#1064`).
     #[serde(default)]
     pub(crate) diag_shadow_copy_hybrid_splits: u64,
+    /// Submit-time Loop 3 scan: scans (`#1157`).
+    #[serde(default)]
+    pub(crate) diag_shadow_submit_scan_scans: u64,
+    /// Submit-time Loop 3 scan: addresses found (`#1157`).
+    #[serde(default)]
+    pub(crate) diag_shadow_submit_scan_addresses_found: u64,
+    /// Submit-time Loop 3 scan: ranges promoted (`#1157`).
+    #[serde(default)]
+    pub(crate) diag_shadow_submit_scan_ranges_promoted: u64,
+    /// Submit-time Loop 3 scan: lists replayed (`#1157`).
+    #[serde(default)]
+    pub(crate) diag_shadow_submit_scan_lists_replayed: u64,
+    /// Submit-time Loop 3 scan: still zero (`#1157`).
+    #[serde(default)]
+    pub(crate) diag_shadow_submit_scan_still_zero: u64,
+    /// Submit-time Loop 3 scan: refusals (`#1157`).
+    #[serde(default)]
+    pub(crate) diag_shadow_submit_scan_refusals: u64,
+    /// The part of `refusals` caused by the shadow memory bound. (`#1157`)
+    #[serde(default)]
+    pub(crate) diag_shadow_submit_scan_memory_refusals: u64,
+    /// Command lists replayed because their VA table predated a submit-time promotion. (`#1157`)
+    #[serde(default)]
+    pub(crate) diag_shadow_submit_scan_stale_lists: u64,
+    /// Submit-time Loop 3 scan: records dropped (`#1157`).
+    #[serde(default)]
+    pub(crate) diag_shadow_submit_scan_records_dropped: u64,
+    /// Submit-time Loop 3 scan: failures (`#1157`).
+    #[serde(default)]
+    pub(crate) diag_shadow_submit_scan_failures: u64,
+    /// Submit-time Loop 3 scan: bytes allocated (`#1157`).
+    #[serde(default)]
+    pub(crate) diag_shadow_submit_scan_bytes_allocated: u64,
+    /// Submit-time Loop 3 scan: cpu us (`#1157`).
+    #[serde(default)]
+    pub(crate) diag_shadow_submit_scan_cpu_us: u64,
     /// Number of VA-translated compute dispatches cleanly skipped by `NYXIA_RT_STAGE` /
     /// `NYXIA_RT_ALLOW_PSO` / `NYXIA_RT_DENY_PSO`.
     #[serde(default)]

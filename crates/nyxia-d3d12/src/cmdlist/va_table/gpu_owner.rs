@@ -73,6 +73,9 @@ struct GpuVaTableOwnerState {
     shadow_safe_active_binding: Option<VaTableBinding>,
     shadow_safe_active_storage: Option<TableStorageKind>,
     shadow_safe_latest_snapshot: Option<Arc<VaTableSnapshot>>,
+    /// Versions published by `VaTableUpload::commit_after_submit`.
+    #[cfg(test)]
+    published_versions: Vec<u64>,
     next_version: u64,
     retired_for_drop: bool,
 }
@@ -150,6 +153,10 @@ impl VaTableUpload {
                 && slot_binding
                     .is_none_or(|cur| pending.binding.header.version > cur.header.version);
             if should_publish {
+                #[cfg(test)]
+                state
+                    .published_versions
+                    .push(pending.binding.header.version);
                 if let Some(prev) = slot_binding.replace(pending.binding) {
                     to_retire.push((prev.table_buffer, prev.table_byte_size));
                 }
@@ -312,6 +319,15 @@ impl GpuVaTableOwner {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .shadow_safe_active_binding
+    }
+
+    #[cfg(test)]
+    pub(crate) fn published_versions_for_test(&self) -> Vec<u64> {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .published_versions
+            .clone()
     }
 
     /// Return the latest committed snapshot build and fragmentation telemetry, if any.

@@ -1115,6 +1115,22 @@ impl ShadowEvictTarget for ShadowArenaCore {
 /// Device-scoped owner for retained GPU-only shadow arenas (`#1015`, `#1046`, `#1066`).
 pub struct ShadowArenaOwner {
     pub(super) core: Arc<ShadowArenaCore>,
+    submit_scan: SubmitScanState,
+}
+
+/// Bound on live shadow bytes that submit-time Loop 3 scans may allocate per device (`#1157`).
+/// A larger slab, or one that would push the total past this, is refused and its list keeps the
+/// recorded segments.
+pub const MAX_SUBMIT_SCAN_SHADOW_BYTES: u64 = 1 << 30;
+
+struct SubmitScanState {
+    /// Command lists currently holding scan records.
+    lists: Arc<AtomicUsize>,
+    /// Generation reached by the latest submit-time promotion.
+    promotion_generation: AtomicU64,
+    /// `(slab, entry_id, bytes)` of the shadows submit-time scans created.
+    shadows: Mutex<Vec<(BufferId, u64, u64)>>,
+    byte_bound: AtomicU64,
 }
 
 impl ShadowArenaOwner {
@@ -1164,7 +1180,13 @@ impl ShadowArenaOwner {
         let weak_evict: Weak<dyn ShadowEvictTarget> =
             Arc::downgrade(&core) as Weak<dyn ShadowEvictTarget>;
         buffer_addrs.attach_shadow_evict_hook(weak_evict);
-        Self { core }
+        let submit_scan = SubmitScanState {
+            lists: Arc::default(),
+            promotion_generation: AtomicU64::new(0),
+            shadows: Mutex::new(Vec::new()),
+            byte_bound: AtomicU64::new(MAX_SUBMIT_SCAN_SHADOW_BYTES),
+        };
+        Self { core, submit_scan }
     }
 
     /// Acquire a shared read guard preventing Phase D in-place descriptor heap patches while a
@@ -1684,7 +1706,8 @@ impl ShadowArenaOwner {
         len: u64,
         mode: PromoteMode,
     ) -> GpuResult<bool> {
-        self.promote_range_to_shadow_inner(host, cmd, cmd_kind, slab_id, start, len, mode, false)
+        let _ = (cmd, cmd_kind);
+        self.promote_range_to_shadow_inner(host, None, slab_id, start, len, mode)
     }
 
     /// Promote `[start, start + len)` on shadowed slab `slab_id` from `Guest` to `Shadow`,
@@ -1705,20 +1728,37 @@ impl ShadowArenaOwner {
         len: u64,
         mode: PromoteMode,
     ) -> GpuResult<bool> {
-        self.promote_range_to_shadow_inner(host, cmd, cmd_kind, slab_id, start, len, mode, true)
+        self.promote_range_to_shadow_inner(host, Some((cmd, cmd_kind)), slab_id, start, len, mode)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// [`Self::promote_range_to_shadow`] for the submit-time scan (`#1157`), which has no command
+    /// list: gap copies are queued for the pre-submit flush.
+    pub(super) fn promote_range_to_shadow_at_submit(
+        &self,
+        slab_id: BufferId,
+        start: u64,
+        len: u64,
+    ) -> GpuResult<bool> {
+        self.promote_range_to_shadow_inner(
+            &*self.core.host,
+            None,
+            slab_id,
+            start,
+            len,
+            PromoteMode::ReadModifyWrite,
+        )
+    }
+
+    /// `immediate` names the command list that receives the gap copies now; `None` queues them for
+    /// the pre-submit flush.
     fn promote_range_to_shadow_inner(
         &self,
         host: &dyn HostGpu,
-        cmd: CommandListId,
-        cmd_kind: CommandListKind,
+        immediate: Option<(CommandListId, CommandListKind)>,
         slab_id: BufferId,
         start: u64,
         len: u64,
         mode: PromoteMode,
-        emit_immediately: bool,
     ) -> GpuResult<bool> {
         if !self.has_any() || len == 0 {
             return Ok(false);
@@ -1790,7 +1830,7 @@ impl ShadowArenaOwner {
                         .filter(|sub| !precomputed_subpages.contains_key(sub))
                         .collect();
 
-                    if emit_immediately {
+                    if immediate.is_some() {
                         let missing_copies =
                             subtract_sorted_spans(&mut needed_copies, &copied_spans);
                         if missing_copies.is_empty() && missing_subpages.is_empty() {
@@ -1892,7 +1932,9 @@ impl ShadowArenaOwner {
                     missing_copies,
                     missing_subpages,
                 } => {
-                    if !missing_copies.is_empty() {
+                    if let Some((cmd, cmd_kind)) = immediate
+                        && !missing_copies.is_empty()
+                    {
                         self.emit_in_band_guest_to_shadow_copies(
                             host,
                             cmd,
@@ -2383,6 +2425,78 @@ impl ShadowArenaOwner {
     /// Ensure a retained GPU-only shadow arena exists for `slab_id` with lazy chunk allocation.
     pub fn ensure_shadow(&self, slab_id: BufferId) -> GpuResult<ShadowArenaEnsureOutcome> {
         self.ensure_shadow_with_timeout(slab_id, self.configured_initial_fill_timeout())
+    }
+
+    /// [`Self::ensure_shadow`] for the submit-time scan (`#1157`), bounded by
+    /// [`MAX_SUBMIT_SCAN_SHADOW_BYTES`] over the live shadows such scans created. A shadow covers
+    /// its whole slab, so the slab size is checked before anything is allocated.
+    ///
+    /// Returns the bytes newly allocated, or `None` when the bound refused the slab.
+    pub(super) fn ensure_shadow_for_submit_scan(
+        &self,
+        slab_id: BufferId,
+    ) -> GpuResult<Option<u64>> {
+        if self.has_current_shadow(slab_id) {
+            return Ok(Some(0));
+        }
+        let raw = self
+            .core
+            .buffer_addrs
+            .lookup_backing_by_id(slab_id)
+            .ok_or(GpuError::InvalidHandle)?;
+        let bytes = raw.size.min(self.core.host.buffer_desc(slab_id)?.size);
+        // Leaf gate: held across `ensure_shadow` so two queues cannot both pass the bound.
+        let mut owned = self
+            .submit_scan
+            .shadows
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        owned.retain(|&(id, entry_id, _)| {
+            self.get(id).is_some_and(|entry| entry.entry_id == entry_id)
+        });
+        let live: u64 = owned.iter().map(|&(_, _, bytes)| bytes).sum();
+        if live.saturating_add(bytes) > self.submit_scan.byte_bound.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let outcome = self.ensure_shadow(slab_id)?;
+        if !outcome.created_new {
+            return Ok(Some(0));
+        }
+        owned.push((slab_id, outcome.entry.entry_id, outcome.entry.total_bytes));
+        Ok(Some(outcome.entry.total_bytes))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_submit_scan_shadow_byte_bound_for_test(&self, bytes: u64) {
+        self.submit_scan.byte_bound.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Command lists that currently hold submit-time scan records.
+    #[inline]
+    pub(crate) fn lists_with_submit_scans(&self) -> usize {
+        self.submit_scan.lists.load(Ordering::Acquire)
+    }
+
+    pub(in crate::cmdlist) fn submit_scan_list_counter(&self) -> &Arc<AtomicUsize> {
+        &self.submit_scan.lists
+    }
+
+    /// Remember the generation reached by a submit-time promotion, so lists recorded before it
+    /// (whose VA tables predate it) are replayed when they arrive.
+    pub(super) fn note_submit_scan_promotion(&self) {
+        self.submit_scan
+            .promotion_generation
+            .fetch_max(self.generation(), Ordering::AcqRel);
+    }
+
+    pub(super) fn submit_scan_promotion_generation(&self) -> u64 {
+        self.submit_scan
+            .promotion_generation
+            .load(Ordering::Acquire)
+    }
+
+    pub(super) fn host(&self) -> &dyn HostGpu {
+        &*self.core.host
     }
 
     /// Same as [`Self::ensure_shadow`] with an explicit timeout parameter.

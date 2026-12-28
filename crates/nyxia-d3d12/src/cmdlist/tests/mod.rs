@@ -858,6 +858,8 @@ fn recording_draw_diag_info_snapshots_bound_state() {
         recorded_rt_timestamps: Vec::new(),
         recorded_traversal_roots: Vec::new(),
         pending_va_table_uploads: Vec::new(),
+        loop3_scans: Default::default(),
+        oldest_va_table_shadow_generation: None,
         last_va_table_binding: None,
         last_shadow_safe_va_table_binding: None,
         bound_va_table_state: None,
