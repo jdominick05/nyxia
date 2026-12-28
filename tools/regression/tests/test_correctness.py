@@ -888,11 +888,11 @@ class TestCorrectnessChecks(unittest.TestCase):
             "queue={type=3, priority=0, flags=0x0, node_mask=0x1}, command_lists=1, "
             "segments=1, error=DeviceLost (device lost)\n"
         )
-        post_done_copy_submit = (
+        post_done_direct_submit = (
             "[nyxia-d3d12] frame_inspect action=init trigger_frame=Some(100) exit_after_capture=true\n"
             "[nyxia-d3d12] frame_inspect action=done start_frame=100 end_frame=100\n"
             "[nyxia-d3d12] ID3D12CommandQueue::ExecuteCommandLists submit failed: "
-            "queue={type=2, priority=0, flags=0x0, node_mask=0x1}, command_lists=1, "
+            "queue={type=0, priority=0, flags=0x0, node_mask=0x1}, command_lists=1, "
             "segments=1, error=DeviceLost (device lost)\n"
         )
         with tempfile.TemporaryDirectory(prefix="nyxia-corr-to-") as tmp:
@@ -900,7 +900,7 @@ class TestCorrectnessChecks(unittest.TestCase):
                 ("to_copy_submit", "TIMEOUT", copy_submit_stderr),
                 ("to_copy_begin", "TIMEOUT", copy_begin_stderr),
                 ("pd_compute_submit", "EXITED", post_done_compute_submit),
-                ("pd_copy_submit", "EXITED", post_done_copy_submit),
+                ("pd_direct_submit", "EXITED", post_done_direct_submit),
             ):
                 b = _make_loaded_bundle(
                     tmp,
@@ -1035,6 +1035,13 @@ class TestCorrectnessChecks(unittest.TestCase):
             "queue={type=0, priority=0, flags=0x0, node_mask=0x1}, fence_value=201, "
             "command_lists=1, segments=1, error=DeviceLost (device lost)\n"
         )
+        pd_copy_submit = (
+            "[nyxia-d3d12] frame_inspect action=init trigger_frame=Some(100) exit_after_capture=true\n"
+            "[nyxia-d3d12] frame_inspect action=done start_frame=100 end_frame=100\n"
+            "[nyxia-d3d12] ID3D12CommandQueue::ExecuteCommandLists submit failed: "
+            "queue={type=2, priority=0, flags=0x1, node_mask=0x0}, command_lists=1, "
+            "segments=1, resubmitted=false, error=DeviceLost (device lost)\n"
+        )
         pd_exec_submit = (
             "[nyxia-d3d12] frame_inspect action=init trigger_frame=Some(100) exit_after_capture=true\n"
             "[nyxia-d3d12] frame_inspect action=done start_frame=100 end_frame=100\n"
@@ -1096,6 +1103,7 @@ class TestCorrectnessChecks(unittest.TestCase):
                 ("pd_q0_flush", pd_flush_only),
                 ("pd_q0_signal_submit", pd_signal_submit),
                 ("pd_q0_signal_end", pd_signal_end),
+                ("pd_q2_exec_submit", pd_copy_submit),
             ):
                 b = _make_loaded_bundle(tmp, name, summary=_full_healthy_summary(), stderr_text=stderr)
                 fc = _by_id(evaluate(b))["correctness.gpu.fault_classification"]

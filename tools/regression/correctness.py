@@ -883,6 +883,11 @@ def classify_gpu_faults(
                 or not (
                     ev.get("stage") in _POST_DONE_TEARDOWN_STAGES
                     or (ev.get("op") == "Signal" and ev.get("stage") in _POST_DONE_SIGNAL_STAGES)
+                    or (
+                        ev.get("queue_type") == 2
+                        and ev.get("op") == "ExecuteCommandLists"
+                        and ev.get("stage") == "submit"
+                    )
                 )
                 for ev in dl_events
             )
