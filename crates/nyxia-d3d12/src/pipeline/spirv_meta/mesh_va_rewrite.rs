@@ -1561,15 +1561,21 @@ mod tests {
         assert!(paired_va.uses_va_translated_bda);
         assert_eq!(paired_va.va_table_root_param, Some(va_param_idx));
         assert_eq!(
-            extract_push_block_members(&paired.ms_words),
+            extract_push_block_members(&paired.ms_words.words().expect("words")),
             vec![Some(expected_va_members.clone())]
         );
         assert_eq!(
-            extract_push_block_members(&paired.ps_words),
+            extract_push_block_members(&paired.ps_words.words().expect("words")),
             vec![Some(expected_va_members.clone())]
         );
-        validate_spirv_if_available("translate_mesh_paired_ms", &paired.ms_words);
-        validate_spirv_if_available("translate_mesh_paired_ps", &paired.ps_words);
+        validate_spirv_if_available(
+            "translate_mesh_paired_ms",
+            &paired.ms_words.words().expect("words"),
+        );
+        validate_spirv_if_available(
+            "translate_mesh_paired_ps",
+            &paired.ps_words.words().expect("words"),
+        );
 
         // Case 2: depth-only unrooted MeshEXT (synthesized empty Fragment stage).
         let depth_only = translate_mesh(
@@ -1592,14 +1598,17 @@ mod tests {
         assert!(depth_va.uses_va_translated_bda);
         assert_eq!(depth_va.va_table_root_param, Some(va_param_idx));
         assert_eq!(
-            extract_push_block_members(&depth_only.ms_words),
+            extract_push_block_members(&depth_only.ms_words.words().expect("words")),
             vec![Some(expected_va_members.clone())]
         );
         assert_eq!(
-            extract_push_block_members(&depth_only.ps_words),
+            extract_push_block_members(&depth_only.ps_words.words().expect("words")),
             vec![Some(expected_va_members)]
         );
-        validate_spirv_if_available("translate_mesh_depth_only_ps", &depth_only.ps_words);
+        validate_spirv_if_available(
+            "translate_mesh_depth_only_ps",
+            &depth_only.ps_words.words().expect("words"),
+        );
 
         // Case 3: fail-closed when the paired fragment push block cannot be augmented.
         let bad_ps = build_fragment_with_push_block(&params[..1], false, false);
@@ -1622,7 +1631,7 @@ mod tests {
         let failed_va = failed_closed.va_table_meta.expect("va_table_meta");
         assert!(!failed_va.uses_va_translated_bda);
         assert_eq!(failed_va.va_table_root_param, None);
-        assert_eq!(*failed_closed.ms_words, ms_in);
-        assert_eq!(*failed_closed.ps_words, bad_ps);
+        assert_eq!(*failed_closed.ms_words.words().expect("words"), ms_in);
+        assert_eq!(*failed_closed.ps_words.words().expect("words"), bad_ps);
     }
 }

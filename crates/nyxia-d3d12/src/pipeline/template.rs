@@ -21,13 +21,13 @@ use crate::graphics_translation::{
     PendingGraphicsTranslation, ResolvedGraphics, translate_graphics_with_stage,
 };
 use crate::host_handle::{DeferredHostHandleReaper, OwnedGraphicsPipeline, OwnedRootSignature};
-use crate::mem_ledger::{BlobLedger, SpirvCharge};
 use crate::mesh_compute_templates::{ComputePipelineTemplate, MeshPipelineTemplate};
 use crate::pipeline_flight::{FlightRole, SingleFlightMap, is_deterministic_pipeline_error};
 use crate::pipeline_lead_time::{
     DemandBlockScope, LeadTimeMaterializeKind, TemplateTelemetry, is_slow_compile_us,
 };
 use crate::pipeline_usage::{UsageTracker, note_usage_event, topology_code};
+use crate::spirv_module::SpirvModule;
 use crate::trace::{
     HostCreateInflightGuard, PsoMaterializeKind, PsoPhaseTimer, PsoStageKind, PsoTraceStage,
     record_vertex_subgroup_fallback, trace_pso_vertex_subgroup_fallback,
@@ -454,11 +454,10 @@ impl GraphicsPipelineTemplate {
         let vs_raw_digest = spirv_digest(&vs_words);
         let ps_raw_digest = Some(spirv_digest(&ps_words));
         let resolved = Arc::new(ResolvedGraphics {
-            _mem_charge: SpirvCharge::new(BlobLedger::process(), &[&vs_words, &ps_words]),
             root_signature,
             owned_root_signature: owned_root_signature.clone(),
-            vs_words,
-            ps_words,
+            vs_words: SpirvModule::pinned(vs_words),
+            ps_words: SpirvModule::pinned(ps_words),
             vs_subgroup_size: vertex_subgroup_size,
             ps_subgroup_size: fragment_subgroup_size,
             meta: None,
@@ -609,16 +608,17 @@ impl GraphicsPipelineTemplate {
         }
     }
 
-    /// Compiled vertex-shader SPIR-V words, once resolved.
+    /// Compiled vertex-shader SPIR-V words, once resolved. Decompressed if already released.
     #[must_use]
     pub fn vs_words(&self) -> Option<Arc<Vec<u32>>> {
-        self.resolved().map(|r| Arc::clone(&r.vs_words))
+        self.resolved().and_then(|r| r.vs_words.words().ok())
     }
 
     /// Compiled (adapted or synthesized) fragment-shader SPIR-V words, once resolved.
+    /// Decompressed if already released.
     #[must_use]
     pub fn ps_words(&self) -> Option<Arc<Vec<u32>>> {
-        self.resolved().map(|r| Arc::clone(&r.ps_words))
+        self.resolved().and_then(|r| r.ps_words.words().ok())
     }
 
     /// Effective (possibly inline-sampler augmented) host root signature, once resolved.
@@ -861,8 +861,8 @@ impl GraphicsPipelineTemplate {
                     let words = u32::try_from(
                         resolved
                             .vs_words
-                            .len()
-                            .saturating_add(resolved.ps_words.len()),
+                            .word_count()
+                            .saturating_add(resolved.ps_words.word_count()),
                     )
                     .unwrap_or(u32::MAX);
                     t.meta.record_compiled(
@@ -909,6 +909,14 @@ impl GraphicsPipelineTemplate {
                         usage.notify_urgent_flush();
                     }
                 }
+                // The waiters are already awake; only the leader pays for the release. A later
+                // topology variant decompresses the words again.
+                if *role == FlightRole::Led
+                    && let Some(resolved) = self.resolved()
+                {
+                    resolved.vs_words.release();
+                    resolved.ps_words.release();
+                }
             }
             Err(_) => {
                 if let (Some(t), Some(_)) = (self.telemetry.as_ref(), claimed_first_bind) {
@@ -949,18 +957,12 @@ impl GraphicsPipelineTemplate {
         } else {
             resolved.vs_subgroup_size
         };
+        let vs_words = resolved.vs_words.words()?;
+        let ps_words = resolved.ps_words.words()?;
         let desc = GraphicsPipelineDesc {
             root_signature: resolved.root_signature,
-            vertex: ShaderDesc::new(
-                ShaderStage::Vertex,
-                ShaderCode::Spirv(&resolved.vs_words),
-                "main",
-            ),
-            fragment: ShaderDesc::new(
-                ShaderStage::Fragment,
-                ShaderCode::Spirv(&resolved.ps_words),
-                "main",
-            ),
+            vertex: ShaderDesc::new(ShaderStage::Vertex, ShaderCode::Spirv(&vs_words), "main"),
+            fragment: ShaderDesc::new(ShaderStage::Fragment, ShaderCode::Spirv(&ps_words), "main"),
             vertices: &self.vertices,
             topology,
             render_targets: &self.render_targets,

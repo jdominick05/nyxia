@@ -33,10 +33,11 @@ use crate::device::{
     exceeds_host_spirv_word_budget, peek_paired_ps_param_widths, synthesize_empty_fragment_spirv,
 };
 use crate::host_handle::OwnedRootSignature;
-use crate::mem_ledger::{PendingBlobCharge, SpirvCharge};
+use crate::mem_ledger::PendingBlobCharge;
 use crate::pipeline::{GraphicsSpirvMeta, parse_graphics_spirv_meta_with_roots};
 use crate::root_sig::NyrsRootSignature;
 use crate::shader::{ParamWidthsSpec, ShaderCompileOptions};
+use crate::spirv_module::SpirvModule;
 use crate::trace::{
     PsoDiagEvent, PsoFailureCategory, PsoPhaseTimer, PsoStageKind, PsoTraceStage,
     classify_host_pipeline_error, classify_shader_bridge_error, d3d12_trace_enabled,
@@ -65,17 +66,15 @@ pub(crate) struct PendingGraphicsTranslation {
 /// SPIR-V-derived guard flags a graphics template needs to create (and later bind) its host
 /// pipeline variants.
 pub struct ResolvedGraphics {
-    /// Memory ledger count of the retained words. Declared before them: see `mem_ledger`.
-    pub(crate) _mem_charge: SpirvCharge,
     /// Effective (post-augmentation) host root signature.
     pub root_signature: RootSignatureId,
     /// Owner of the effective root signature (augmented, or the base owner), kept alive until the
     /// host pipelines created from it are gone.
     pub owned_root_signature: Option<Arc<OwnedRootSignature>>,
-    /// Compiled vertex shader SPIR-V words.
-    pub vs_words: Arc<Vec<u32>>,
-    /// Compiled (render-target adapted, or synthesized) fragment shader SPIR-V words.
-    pub ps_words: Arc<Vec<u32>>,
+    /// Compiled vertex shader SPIR-V words, released once a host pipeline exists.
+    pub(crate) vs_words: SpirvModule,
+    /// Compiled (render-target adapted, or synthesized) fragment shader SPIR-V words, likewise.
+    pub(crate) ps_words: SpirvModule,
     /// Required subgroup size for the vertex stage, if any.
     pub vs_subgroup_size: Option<u32>,
     /// Required subgroup size for the fragment stage, if any.
@@ -459,6 +458,13 @@ pub(crate) fn translate_graphics_with_stage(
         !rs_meta.static_samplers.is_empty() || !combined_inline_samplers.is_empty();
 
     let vs_subgroup_size = vs_compiled.required_subgroup_size;
+    // Each stage's cached module, to recognize after the rewrites below whether it survived.
+    let vs_cached = vs_compiled
+        .store
+        .map(|store| (Arc::clone(&vs_compiled.words), store));
+    let ps_cached = ps_compiled
+        .as_ref()
+        .and_then(|c| c.store.clone().map(|store| (Arc::clone(&c.words), store)));
     let vs_words = vs_compiled.words;
     let ps_absent = ps_bytes.is_none();
     let (ps_subgroup_size, ps_words) = match ps_compiled {
@@ -528,11 +534,10 @@ pub(crate) fn translate_graphics_with_stage(
     let meta =
         parse_graphics_spirv_meta_with_roots(&[&vs_words, &ps_words], Some(&rs_meta.parameters));
     Ok(ResolvedGraphics {
-        _mem_charge: pending.mem_charge.resolved(&[&vs_words, &ps_words]),
         root_signature: effective_root_signature,
         owned_root_signature: augmented_root_signature.or_else(|| base_owner.cloned()),
-        vs_words,
-        ps_words,
+        vs_words: SpirvModule::from_stage(&pending.mem_charge, vs_words, vs_cached),
+        ps_words: SpirvModule::from_stage(&pending.mem_charge, ps_words, ps_cached),
         vs_subgroup_size,
         ps_subgroup_size,
         meta: Some(meta),

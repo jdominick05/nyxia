@@ -502,10 +502,11 @@ pub fn new_graphics_pipeline(
     let meta = match template.resolved() {
         Some(resolved) => match resolved.meta {
             Some(meta) => meta,
-            None => parse_graphics_spirv_meta_with_roots(
-                &[&resolved.vs_words, &resolved.ps_words],
-                None,
-            ),
+            // Only born-resolved templates lack it, and their words are never released.
+            None => match (resolved.vs_words.words(), resolved.ps_words.words()) {
+                (Ok(vs), Ok(ps)) => parse_graphics_spirv_meta_with_roots(&[&vs, &ps], None),
+                _ => GraphicsSpirvMeta::default(),
+            },
         },
         None => GraphicsSpirvMeta::default(),
     };
@@ -571,10 +572,13 @@ pub(crate) fn new_graphics_pipeline_with_shared_template(
     let meta = match template.resolved() {
         Some(resolved) => match resolved.meta {
             Some(meta) => meta,
-            None => parse_graphics_spirv_meta_with_roots(
-                &[&resolved.vs_words, &resolved.ps_words],
-                Some(&root_params),
-            ),
+            // Only born-resolved templates lack it, and their words are never released.
+            None => match (resolved.vs_words.words(), resolved.ps_words.words()) {
+                (Ok(vs), Ok(ps)) => {
+                    parse_graphics_spirv_meta_with_roots(&[&vs, &ps], Some(&root_params))
+                }
+                _ => GraphicsSpirvMeta::default(),
+            },
         },
         None => GraphicsSpirvMeta::default(),
     };
@@ -641,16 +645,22 @@ pub(crate) fn new_mesh_pipeline_with_shared_template(
     // reads the resolved flags back from the template (`PipelineState::graphics_guard_flags`).
     let (meta, va_meta) = match template.resolved() {
         Some(resolved) => {
+            // Only born-resolved templates lack these, and their words are never released.
             let meta = match resolved.meta {
                 Some(meta) => meta,
-                None => parse_graphics_spirv_meta_with_roots(
-                    &[&resolved.ms_words, &resolved.ps_words],
-                    Some(&root_params),
-                ),
+                None => match (resolved.ms_words.words(), resolved.ps_words.words()) {
+                    (Ok(ms), Ok(ps)) => {
+                        parse_graphics_spirv_meta_with_roots(&[&ms, &ps], Some(&root_params))
+                    }
+                    _ => GraphicsSpirvMeta::default(),
+                },
             };
             let va_meta = match resolved.va_table_meta {
                 Some(va_meta) => va_meta,
-                None => super::parse_mesh_spirv_va_meta(&resolved.ms_words, &root_params),
+                None => resolved.ms_words.words().map_or_else(
+                    |_| super::MeshVaTableMeta::default(),
+                    |ms| super::parse_mesh_spirv_va_meta(&ms, &root_params),
+                ),
             };
             (meta, va_meta)
         }

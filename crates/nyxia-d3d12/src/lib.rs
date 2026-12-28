@@ -66,6 +66,7 @@ pub mod shader_disk_cache;
 mod shader_mem_cache;
 pub(crate) mod shader_word_store;
 pub(crate) mod spirv_mesh_compact;
+pub(crate) mod spirv_module;
 pub(crate) mod spirv_rt_adapt;
 pub mod trace;
 pub mod types;
