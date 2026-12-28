@@ -17,6 +17,7 @@ use gantry_host_api::execution::{GlobalBarrier, MemoryAccess, SyncStages};
 use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass, ResourceState};
 use gantry_host_api::{BufferId, CommandListId, HostGpu};
 
+use super::bvh_rays::{FIRST_GENERATION, RAY_REGION_OFFSET, TELEMETRY_ALLOC_BYTES, arm_plan};
 use super::config::DIAG_READBACK_TIMEOUT_NS;
 pub use super::telemetry_layout::*;
 pub(crate) use super::telemetry_layout::{
@@ -137,7 +138,7 @@ const MAX_BDA_EXCLUSIVE: u64 = 1u64 << 48;
 ///
 /// Slots `[0..16]` match upstream `gfx10-spv` `BvhTelemetry::CountersAt` (`gantry#236`);
 /// slots `[16..20]` hold Nyxia's `F_va` translation counters (`[19]` = null read misses);
-/// the rest holds the sample cursors and rings laid out in [`super::telemetry_layout`].
+/// the rest holds the sample cursors and rings laid out in `rt_control::telemetry_layout`.
 /// Per-device counters are cumulative `u32` device-scope atomics since device creation and may wrap
 /// on very long runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -501,6 +502,8 @@ impl BvhTelemetrySnapshot {
 struct AllocatedBuffers {
     counter_buf: BufferId,
     staging_buf: BufferId,
+    /// Readback buffer for the ray sample region, made when it is first read.
+    ray_staging: Option<BufferId>,
     bda: u64,
 }
 
@@ -536,6 +539,10 @@ struct GlobalBvhTelemetryState {
     epoch: u64,
     /// Cumulative snapshot folded from devices already torn down during the current session.
     retired: Option<BvhTelemetrySnapshot>,
+    /// Sampled rays of those devices.
+    retired_rays: Vec<super::bvh_rays::BvhRayRecord>,
+    retired_rays_dropped: u64,
+    retired_any: bool,
 }
 
 static BVH_TELEMETRY_SESSION_EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -577,6 +584,22 @@ pub fn begin_bvh_telemetry_session() {
     global.epoch = global.epoch.wrapping_add(1).max(1);
     BVH_TELEMETRY_SESSION_EPOCH.store(global.epoch, Ordering::Release);
     global.retired = None;
+    global.retired_rays.clear();
+    global.retired_rays_dropped = 0;
+    global.retired_any = false;
+}
+
+/// Rays of devices torn down in this session: the rays, how many were dropped, and whether any
+/// device had telemetry.
+pub(super) fn retired_bvh_rays() -> (Vec<super::bvh_rays::BvhRayRecord>, u64, bool) {
+    let global = global_bvh_telemetry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    (
+        global.retired_rays.clone(),
+        global.retired_rays_dropped,
+        global.retired_any,
+    )
 }
 
 /// Read back and aggregate cumulative BVH telemetry counters across all live allocated device
@@ -629,6 +652,10 @@ pub struct BvhTelemetryBuffer {
     inner: Mutex<BufferInner>,
     /// Position of the per-submit counter deltas.
     pub(super) sampler: Mutex<super::bvh_counter_delta::CounterSampler>,
+    /// Arming and kept rays of the sample region.
+    pub(super) rays: Mutex<super::bvh_rays::RayState>,
+    /// Who holds a sampled node's bytes.
+    pub(super) addresses: OnceLock<Weak<crate::cmdlist::BufferAddressRegistry>>,
 }
 
 impl BvhTelemetryBuffer {
@@ -654,6 +681,8 @@ impl BvhTelemetryBuffer {
             miss_samples_logged: AtomicBool::new(false),
             miss_sample_logger: OnceLock::new(),
             sampler: Mutex::default(),
+            rays: Mutex::default(),
+            addresses: OnceLock::new(),
             inner: Mutex::new(BufferInner {
                 buffers: None,
                 init_failed: false,
@@ -796,6 +825,37 @@ impl BvhTelemetryBuffer {
         snap
     }
 
+    /// Run `use_buffers` with the host, the telemetry buffer and the ray staging buffer. A failed
+    /// wait ends readback, or after a timeout drops the staging buffer that may still be written.
+    pub(super) fn with_ray_buffers<T>(
+        &self,
+        use_buffers: impl FnOnce(
+            &dyn HostGpu,
+            BufferId,
+            &mut Option<BufferId>,
+        ) -> Result<Option<T>, GpuError>,
+    ) -> Option<T> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.destroyed || inner.readback_wait_failed {
+            return None;
+        }
+        let bufs = inner.buffers.as_mut()?;
+        match use_buffers(&*self.host, bufs.counter_buf, &mut bufs.ray_staging) {
+            Ok(value) => value,
+            Err(error) => {
+                bufs.ray_staging = None;
+                if error == GpuError::Timeout {
+                    inner.timed_out_waits += 1;
+                    if inner.timed_out_waits < MAX_TIMED_OUT_WAITS {
+                        return None;
+                    }
+                }
+                inner.readback_wait_failed = true;
+                None
+            }
+        }
+    }
+
     /// After a readback wait failed: a timeout is temporary, so leave the staging buffer the copy
     /// may still write and take a new one. Anything else, or too many timeouts, ends readback.
     fn retire_unfinished_readback(&self, inner: &mut BufferInner, error: GpuError) {
@@ -815,6 +875,23 @@ impl BvhTelemetryBuffer {
     /// Capture the final cumulative snapshot (when matching the current session epoch) and destroy
     /// host buffers after the owning device has quiesced via `wait_idle()`.
     pub fn destroy_after_quiesce(&self) {
+        let allocated = self.has_allocated_host_resources();
+        let (rays, rays_dropped) = self.final_rays();
+        if allocated {
+            let session = self
+                .inner
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .session_epoch;
+            let mut global = global_bvh_telemetry()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if global.epoch == session {
+                global.retired_rays.extend(rays);
+                global.retired_rays_dropped += rays_dropped;
+                global.retired_any = true;
+            }
+        }
         let (final_snap, epoch, to_destroy) = {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             if inner.destroyed {
@@ -864,6 +941,9 @@ impl BvhTelemetryBuffer {
         if let Some(bufs) = to_destroy {
             self.host.destroy_buffer(bufs.counter_buf);
             self.host.destroy_buffer(bufs.staging_buf);
+            if let Some(staging) = bufs.ray_staging {
+                self.host.destroy_buffer(staging);
+            }
         }
     }
 
@@ -903,7 +983,7 @@ fn staging_buffer_desc() -> BufferDesc {
 
 fn allocate_zeroed_buffers(host: &dyn HostGpu) -> Result<AllocatedBuffers, InitFailure> {
     let counter_desc = BufferDesc::new(
-        BVH_TELEMETRY_BUFFER_BYTES,
+        TELEMETRY_ALLOC_BYTES,
         BufferUsage {
             unordered_access: true,
             copy_source: true,
@@ -932,9 +1012,10 @@ fn allocate_zeroed_buffers(host: &dyn HostGpu) -> Result<AllocatedBuffers, InitF
     };
 
     // Zero-initialize via an Upload staging copy + fence wait so both `VkHost` and `MockHost`
-    // start from `[0u32; 20]` regardless of `transfer_clears_and_resolve`.
+    // start from zero regardless of `transfer_clears_and_resolve`. Nothing is running against a
+    // new buffer, so the sample region's header is armed by the same copy.
     let zero_desc = BufferDesc::new(
-        BVH_TELEMETRY_BUFFER_BYTES,
+        TELEMETRY_ALLOC_BYTES,
         BufferUsage {
             copy_source: true,
             ..BufferUsage::default()
@@ -950,10 +1031,14 @@ fn allocate_zeroed_buffers(host: &dyn HostGpu) -> Result<AllocatedBuffers, InitF
         }
     };
     let zero_written = host
-        .map_buffer(zero_buf, 0, BVH_TELEMETRY_BUFFER_BYTES)
+        .map_buffer(zero_buf, 0, TELEMETRY_ALLOC_BYTES)
         .and_then(|mut mapped| {
-            let zeros = [0u8; BVH_TELEMETRY_BUFFER_BYTES as usize];
-            let r = mapped.write(0, &zeros);
+            let mut initial = vec![0u8; TELEMETRY_ALLOC_BYTES as usize];
+            if let Some((header, _)) = arm_plan(FIRST_GENERATION, 0) {
+                let at = RAY_REGION_OFFSET as usize;
+                initial[at..at + header.len()].copy_from_slice(&header);
+            }
+            let r = mapped.write(0, &initial);
             host.unmap_buffer(mapped);
             r
         })
@@ -969,7 +1054,7 @@ fn allocate_zeroed_buffers(host: &dyn HostGpu) -> Result<AllocatedBuffers, InitF
         ) {
             (Ok(cmd), Ok(fence)) => {
                 let copy = BufferCopy {
-                    src: BufferRange::new(zero_buf, 0, BVH_TELEMETRY_BUFFER_BYTES),
+                    src: BufferRange::new(zero_buf, 0, TELEMETRY_ALLOC_BYTES),
                     dst_buffer: counter_buf,
                     dst_offset: 0,
                 };
@@ -1042,6 +1127,7 @@ fn allocate_zeroed_buffers(host: &dyn HostGpu) -> Result<AllocatedBuffers, InitF
     Ok(AllocatedBuffers {
         counter_buf,
         staging_buf,
+        ray_staging: None,
         bda,
     })
 }

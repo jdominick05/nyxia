@@ -740,9 +740,81 @@ pub(crate) struct BvhTelemetrySummary {
     /// Bounded sample ring of the first non-zero `F_va` misses (omitted when empty).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) fva_miss_samples: Vec<FvaMissSampleSummary>,
+    /// The sampled rays as a whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) rays: Option<BvhRaysSummary>,
+}
+
+/// What the sampled BVH rays say: are they plausible, is the root the same and sensible, is the
+/// node data there.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BvhRaysSummary {
+    /// `no_rays`, `yes`, `some_bad` or `no`.
+    pub(crate) rays_plausible: String,
+    /// `no_rays`, `same_known_root`, `same_root_unconfirmed` or `varies`.
+    pub(crate) root_check: String,
+    /// `no_rays`, `present`, `partly` or `missing`.
+    pub(crate) node_data: String,
+    pub(crate) rays_sampled: u32,
+    pub(crate) rays_dropped: u64,
+    pub(crate) torn_steps: u32,
+    pub(crate) bad_direction: u32,
+    pub(crate) zero_extent: u32,
+    pub(crate) first_node_unread: u32,
+    pub(crate) first_node_all_zero: u32,
+    pub(crate) distinct_first_node_pointers: u32,
+    /// The most common first node pointers with their ray counts.
+    pub(crate) first_node_pointers: Vec<(String, u32)>,
+    pub(crate) distinct_bases: u32,
+    pub(crate) base_is_known_root: u32,
+    pub(crate) known_roots: u32,
+    pub(crate) first_node_owner_guest: u32,
+    pub(crate) first_node_owner_shadow: u32,
+    pub(crate) first_node_owner_unmapped: u32,
+    /// Recorded steps per ray to the number of rays with that many.
+    pub(crate) steps_histogram: std::collections::BTreeMap<u32, u32>,
+    pub(crate) unrewritten_bvh_modules: u64,
+}
+
+impl BvhRaysSummary {
+    pub(crate) fn from_summary(s: nyxia_d3d12::BvhRaySummary) -> Self {
+        Self {
+            rays_plausible: s.rays_plausible.to_string(),
+            root_check: s.root_check.to_string(),
+            node_data: s.node_data.to_string(),
+            rays_sampled: s.rays_sampled,
+            rays_dropped: s.rays_dropped,
+            torn_steps: s.torn_steps,
+            bad_direction: s.bad_direction,
+            zero_extent: s.zero_extent,
+            first_node_unread: s.first_node_unread,
+            first_node_all_zero: s.first_node_all_zero,
+            distinct_first_node_pointers: s.distinct_first_node_pointers,
+            first_node_pointers: s
+                .first_node_pointers
+                .into_iter()
+                .map(|(pointer, rays)| (format!("0x{pointer:x}"), rays))
+                .collect(),
+            distinct_bases: s.distinct_bases,
+            base_is_known_root: s.base_is_known_root,
+            known_roots: s.known_roots,
+            first_node_owner_guest: s.first_node_owner_guest,
+            first_node_owner_shadow: s.first_node_owner_shadow,
+            first_node_owner_unmapped: s.first_node_owner_unmapped,
+            steps_histogram: s.steps_histogram,
+            unrewritten_bvh_modules: s.unrewritten_bvh_modules,
+        }
+    }
 }
 
 impl BvhTelemetrySummary {
+    /// Add the sampled rays of the session.
+    pub(crate) fn with_sampled_rays(mut self) -> Self {
+        self.rays = nyxia_d3d12::snapshot_global_bvh_rays()
+            .map(|report| BvhRaysSummary::from_summary(report.summary));
+        self
+    }
+
     /// Convert from a `nyxia_d3d12::BvhTelemetrySnapshot`.
     pub(crate) fn from_snapshot(snap: nyxia_d3d12::BvhTelemetrySnapshot) -> Self {
         Self {
@@ -787,6 +859,7 @@ impl BvhTelemetrySummary {
                     site: s.site,
                 })
                 .collect(),
+            rays: None,
         }
     }
 }

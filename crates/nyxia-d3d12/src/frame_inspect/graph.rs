@@ -364,6 +364,8 @@ pub(crate) struct FrameInspectReport {
     /// `NYXIA_RT_BVH_TELEMETRY=1` is active (`#1019`). Counters are `u32` device-scope atomics
     /// and may wrap on very long runs.
     pub(crate) bvh_telemetry: Option<crate::rt_control::BvhTelemetrySnapshot>,
+    /// Sampled rays of the session and of this capture, with `NYXIA_RT_BVH_TELEMETRY=1`.
+    pub(crate) bvh_rays: Option<Vec<crate::rt_control::BvhRayRecord>>,
     /// Opt-in bounded BVH shadow-subrange validation summary when `NYXIA_RT_DIAG_VALIDATE=1` is
     /// active (`#1016`).
     pub(crate) bvh_validation: Option<crate::rt_control::BvhValidationSnapshot>,
@@ -1101,6 +1103,13 @@ pub(crate) fn serialize_report_json(report: &FrameInspectReport) -> String {
             out.push('}');
         }
         out.push_str("]}");
+    }
+    if let Some(ref rays) = report.bvh_rays {
+        let _ = write!(
+            out,
+            ",\n  \"bvh_rays\": {}",
+            crate::rt_control::rays_json(rays)
+        );
     }
     if let Some(ref bvh_telem) = report.bvh_telemetry {
         out.push_str(",\n  \"bvh_telemetry\": {");

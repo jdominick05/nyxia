@@ -78,6 +78,10 @@ const TRANSLATOR_FILES: &[(&str, SourceBucket)] = &[
         SourceBucket::NobcFssm,
     ),
     (
+        "src/pipeline/spirv_meta/ray_recorder.rs",
+        SourceBucket::NobcFssm,
+    ),
+    (
         "src/pipeline/spirv_meta/va_table_guard.rs",
         SourceBucket::NobcFssm,
     ),

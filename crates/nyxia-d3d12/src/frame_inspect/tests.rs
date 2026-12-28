@@ -1082,6 +1082,7 @@ fn producer_consumer_graph_and_json_escape_non_finite_floats() {
         buffer_samples: Vec::new(),
         rt_timestamps: None,
         bvh_telemetry: None,
+        bvh_rays: None,
         bvh_validation: None,
     };
     let json = serialize_report_json(&report);
@@ -2789,6 +2790,7 @@ fn guarded_psb_skip_event_json_and_table_buffer_scan_are_redacted_and_bounded() 
         buffer_samples: Vec::new(),
         rt_timestamps: None,
         bvh_telemetry: None,
+        bvh_rays: None,
         bvh_validation: None,
     };
     let json = serialize_report_json(&report);
@@ -3578,6 +3580,7 @@ fn report_with(
         buffer_samples: Vec::new(),
         rt_timestamps: None,
         bvh_telemetry: None,
+        bvh_rays: None,
         bvh_validation: None,
     }
 }
@@ -5654,6 +5657,7 @@ fn compute_pso_hash_emitted_on_dispatch_and_indirect_and_omitted_when_absent_or_
         buffer_samples: Vec::new(),
         rt_timestamps: None,
         bvh_telemetry: None,
+        bvh_rays: None,
         bvh_validation: None,
     };
     let json = serialize_report_json(&report);
@@ -6128,6 +6132,7 @@ fn frame_inspect_bvh_telemetry_json_serialization() {
         buffer_samples: Vec::new(),
         rt_timestamps,
         bvh_telemetry,
+        bvh_rays: None,
         bvh_validation: None,
     };
 
@@ -6208,6 +6213,7 @@ fn frame_inspect_bvh_validation_json_omitted_and_emitted() {
         buffer_samples: Vec::new(),
         rt_timestamps: None,
         bvh_telemetry: None,
+        bvh_rays: None,
         bvh_validation: None,
     };
 

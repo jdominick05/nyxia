@@ -1,6 +1,9 @@
 //! Clean-room unit, SPIR-V validation, and negative tamper-matrix tests for `#935` (`N-RT-5`):
 //! post-emission FSSM SPIR-V Guest-VA -> Host-BDA & `gantry_bvh_translate_va` translation pass.
 
+#[path = "support/spirv_interp.rs"]
+mod spirv_interp;
+
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 
@@ -3133,4 +3136,169 @@ fn instructions(words: &[u32]) -> Vec<(u32, Vec<u32>)> {
         pos += count;
     }
     out
+}
+
+/// The sampled ray's node words are the node's own bytes at the translated address. A recorder
+/// whose reads had been translated a second time would read zeros from the miss sentinel instead.
+#[test]
+fn a_sampled_ray_records_the_node_bytes_at_the_translated_address() {
+    use gfx10_spv::spirv::bvh_samples as samples;
+    use nyxia_d3d12::cmdlist::va_table::VaTableEntry;
+    use std::collections::BTreeMap;
+
+    let rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }],
+        static_samplers: Vec::new(),
+    };
+    let (dxbc, _) = build_fssm_compute_dxbc(&build_bvh64_fssm_isa(), 1, 4, &[(0, 4, 0, 0)]);
+    let words = nyxia_d3d12::dxbc::compile_dxbc_to_spirv_with_root_options_meta(
+        &dxbc,
+        ShaderStage::Compute,
+        Some(&rs),
+        ShaderCompileOptions {
+            bvh_telemetry: true,
+            ..ShaderCompileOptions::default()
+        },
+    )
+    .expect("compile")
+    .words;
+    validate_spirv_if_available("bvh64_ray_samples", &words);
+    let meta = parse_compute_spirv_meta_with_roots(&words, Some(&rs.parameters));
+    assert!(meta.uses_va_translated_bda, "rewritten: {meta:?}");
+    assert!(meta.uses_bvh_software_traversal, "{meta:?}");
+    assert!(!meta.uses_unrooted_bda, "{meta:?}");
+
+    // Guest and host addresses differ, so only one translation finds the node.
+    const GUEST: u64 = 0x0000_0009_0000_0000;
+    const HOST: u64 = 0x0000_0020_0000_0000;
+    const UAV: u64 = 0x0000_0001_0000_0000;
+    const TABLE: u64 = 0x0000_0002_0000_0000;
+    const ZERO: u64 = 0x0000_0003_0000_0000;
+    const SINK: u64 = 0x0000_0003_8000_0000;
+    const TELEMETRY: u64 = 0x0000_0004_0000_0000;
+    let region = TELEMETRY + u64::from(nyxia_d3d12::rt_control::BVH_RAY_SAMPLE_OFFSET);
+
+    let mut memory = BTreeMap::new();
+    let mut put = |address: u64, values: &[u32]| {
+        for (i, &value) in (0u64..).zip(values) {
+            memory.insert(address + 4 * i, value);
+        }
+    };
+    let entry = VaTableEntry {
+        guest_va_start: GUEST,
+        byte_len: 0x1000,
+        host_bda_start: HOST,
+        flags: 0,
+    };
+    let entry_words: Vec<u32> = entry
+        .to_le_bytes()
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    put(TABLE, &entry_words);
+    // A box32 node two granules into the structure: four children and bounds.
+    let node: Vec<u32> = (0..32u32).map(|i| 0x4000_0000 + i * 0x0001_0101).collect();
+    put(HOST + 2 * 64, &node);
+    // The T# (base, size in nodes, type 8), then node pointer, extent, origin, direction and
+    // inverse direction, as the shader loads them from its buffer.
+    let base_40 = GUEST >> 8;
+    put(
+        UAV,
+        &[base_40 as u32, ((base_40 >> 32) as u32) & 0xFF, 15, 8 << 28],
+    );
+    let node_pointer = (2u32 << 3) | 5;
+    let ray = [
+        100.0f32,
+        0.5,
+        0.25,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        f32::INFINITY,
+        f32::INFINITY,
+        1.0,
+    ];
+    let mut ray_words = vec![node_pointer, 0];
+    ray_words.extend(ray.map(f32::to_bits));
+    put(UAV + 16, &ray_words);
+    put(region, &samples::header(1, 16, 1).expect("generation 1"));
+
+    // Root UAV, then the VA table binding, then the telemetry address, at the offsets the module
+    // declares for them.
+    let push: [u32; 14] = [
+        UAV as u32,
+        (UAV >> 32) as u32,
+        4096,
+        0,
+        TABLE as u32,
+        (TABLE >> 32) as u32,
+        1,
+        0,
+        ZERO as u32,
+        (ZERO >> 32) as u32,
+        SINK as u32,
+        (SINK >> 32) as u32,
+        TELEMETRY as u32,
+        (TELEMETRY >> 32) as u32,
+    ];
+    let loaded = spirv_interp::run(&words, &push, &mut memory);
+    assert!(
+        !loaded.iter().any(|&a| (GUEST..GUEST + 0x1000).contains(&a)),
+        "no load may use a guest address"
+    );
+
+    let bytes: Vec<u8> = (0..u64::from(samples::REGION_BYTES / 4))
+        .flat_map(|i| {
+            memory
+                .get(&(region + 4 * i))
+                .copied()
+                .unwrap_or(0)
+                .to_le_bytes()
+        })
+        .collect();
+    assert_eq!(samples::asked_count(&bytes), Ok(1));
+    let rays = samples::decode(&bytes, 1).expect("decode");
+    assert_eq!(rays.len(), 1, "{rays:?}");
+    assert!(rays[0].torn.is_empty(), "{rays:?}");
+    let step = &rays[0].steps[0];
+    assert_eq!(step.node_pointer, u64::from(node_pointer));
+    assert_eq!(step.base_address(), GUEST);
+    assert_eq!(step.guest_address, GUEST + 2 * 64);
+    assert_eq!(step.resolved_address, Some(HOST + 2 * 64));
+    assert_eq!(
+        step.node_words.map(|w| w.to_vec()),
+        Some(node[..16].to_vec())
+    );
+
+    // With no table entry for the node the translation fails: nothing is read, and the record
+    // says so instead of showing an empty node.
+    for (i, word) in (0u64..).zip(samples::header(2, 16, 1).expect("generation 2")) {
+        memory.insert(region + 4 * i, word);
+    }
+    let mut unmapped = push;
+    unmapped[6] = 0;
+    let loaded = spirv_interp::run(&words, &unmapped, &mut memory);
+    assert!(
+        !loaded
+            .iter()
+            .any(|&a| (GUEST..GUEST + 0x1000).contains(&a) || (HOST..HOST + 0x1000).contains(&a))
+    );
+    let bytes: Vec<u8> = (0..u64::from(samples::REGION_BYTES / 4))
+        .flat_map(|i| {
+            memory
+                .get(&(region + 4 * i))
+                .copied()
+                .unwrap_or(0)
+                .to_le_bytes()
+        })
+        .collect();
+    let rays = samples::decode(&bytes, 2).expect("decode");
+    let step = &rays[0].steps[0];
+    assert_eq!(step.guest_address, GUEST + 2 * 64);
+    assert_eq!(step.resolved_address, None);
+    assert_eq!(step.node_words, None);
 }

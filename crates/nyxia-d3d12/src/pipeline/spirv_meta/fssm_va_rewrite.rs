@@ -3559,6 +3559,22 @@ pub(crate) fn rewrite_fssm_compute_va_table_tagged(
     root_params: &[RootParamMeta],
     telemetry_tag: Option<u32>,
 ) -> FssmVaRewriteOutcome {
+    let outcome = rewrite_compute_module(words, root_params, telemetry_tag);
+    // A refused traversal module takes its rays and its effects with it: say so.
+    if matches!(outcome, FssmVaRewriteOutcome::LeftUnrewritten)
+        && parse_spirv_module_for_meta(words)
+            .is_some_and(|m| m.op_names.values().any(|n| n == BVH_TRANSLATE_VA_NAME))
+    {
+        crate::rt_control::note_unrewritten_bvh_module(telemetry_tag);
+    }
+    outcome
+}
+
+fn rewrite_compute_module(
+    words: &[u32],
+    root_params: &[RootParamMeta],
+    telemetry_tag: Option<u32>,
+) -> FssmVaRewriteOutcome {
     let bvh_telemetry = telemetry_tag.is_some();
     let Some(parsed) = parse_spirv_module_for_meta(words) else {
         return FssmVaRewriteOutcome::NoOp;

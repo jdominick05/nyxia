@@ -1191,6 +1191,7 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_rebar(
     va_table.attach_shadow_arena(Arc::clone(&shadow_arena), Arc::clone(&rt_control));
     let rt_timestamps = crate::rt_control::RtTimestampCollector::new(Arc::clone(&host));
     let bvh_telemetry = crate::rt_control::BvhTelemetryBuffer::new(Arc::clone(&host));
+    bvh_telemetry.set_address_tables(Arc::downgrade(&buffer_addrs));
     {
         let rt_control_weak = Arc::downgrade(&rt_control);
         let buffer_addrs_weak = Arc::downgrade(&buffer_addrs);

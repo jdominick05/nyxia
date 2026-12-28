@@ -154,8 +154,22 @@ impl SampleSlot<'_> {
         );
         sampler.previous = current;
         sampler.unsampled = 0;
-        line
+        drop(sampler);
+        if shaders.iter().any(|s| s.bvh) {
+            with_lines(line, self.buffer.sample_rays(self.phase, self.batch))
+        } else {
+            line
+        }
     }
+}
+
+/// `first` followed by `more`, one per line.
+fn with_lines(first: String, more: Vec<String>) -> String {
+    more.into_iter().fold(first, |mut text, line| {
+        text.push('\n');
+        text.push_str(&line);
+        text
+    })
 }
 
 impl BvhTelemetryBuffer {
@@ -235,7 +249,10 @@ impl BvhTelemetryBuffer {
         sampler.previous = current;
         sampler.previous.fva_miss_sample_count = 0;
         sampler.unsampled = 0;
-        Some(line)
+        let batch = sampler.batches;
+        drop(sampler);
+        // The capture gets its own rays too.
+        Some(with_lines(line, self.rearm_rays_for_capture(batch)))
     }
 }
 

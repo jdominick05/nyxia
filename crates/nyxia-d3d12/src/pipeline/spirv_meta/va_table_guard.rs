@@ -748,6 +748,7 @@ pub(super) fn find_bvh_telemetry_pc_members(
     psb_ptr_types: &HashSet<u32>,
     const_u32_words: &HashMap<u32, (u32, u32)>,
     const_u64_words: &HashMap<u32, (u32, u64)>,
+    ray_recorders: &HashSet<u32>,
 ) -> Option<VerifiedBvhTelemetryPc> {
     let params = root_params?;
     let guest_end = count_guest_root_block_members(params);
@@ -1007,6 +1008,14 @@ pub(super) fn find_bvh_telemetry_pc_members(
                         }
                         saw_fva_direct_use = true;
                         saw_fva_atomic_call = true;
+                    } else if ray_recorders.contains(&callee_id) {
+                        // A matched recorder takes the address first and nowhere else.
+                        let args = &ops[3..];
+                        if !args.first().is_some_and(|id| bda_vals.contains(id))
+                            || args[1..].iter().any(|id| tracked.contains(id))
+                        {
+                            return None;
+                        }
                     } else {
                         let args = &ops[3..];
                         for (arg_idx, arg_id) in args.iter().enumerate() {
@@ -1092,6 +1101,13 @@ pub(super) fn find_bvh_telemetry_pc_members(
                 {
                     saw_atomic_call = true;
                 }
+                OP_FUNCTION_CALL
+                    if uses_param
+                        && !uses_addr
+                        && ops.len() > 3
+                        && ray_recorders.contains(&ops[2])
+                        && ops[3] == param_id
+                        && !ops[4..].contains(&param_id) => {}
                 _ => return None,
             }
         }

@@ -754,9 +754,12 @@ pub(crate) fn compile_nobc_fssm_to_spirv_tagged(
                 let (aug_block, telem_field) = root_block_with_bvh_telemetry(&root_block)?;
                 (
                     aug_block,
-                    BvhTelemetry::CountersAt {
+                    BvhTelemetry::CountersAndRaySamplesAt {
                         field: telem_field,
                         lo_dword: 0,
+                        sample_offset: crate::rt_control::BVH_RAY_SAMPLE_OFFSET,
+                        // The same tag as this module's miss samples.
+                        shader_tag: telemetry_tag.unwrap_or(0),
                     },
                 )
             } else {

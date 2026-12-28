@@ -2,6 +2,7 @@
 //! GPU timestamp ring (`#937`), and opt-in bounded BVH shadow-subrange validator (`#1016`).
 
 mod bvh_counter_delta;
+pub(crate) mod bvh_rays;
 mod bvh_telemetry;
 mod bvh_validate;
 mod config;
@@ -14,6 +15,12 @@ mod tests;
 
 pub(crate) use bvh_counter_delta::{
     TelemetryShader, add_telemetry_shader, begin_bvh_counter_capture_window,
+};
+pub(crate) use bvh_rays::note_unrewritten_bvh_module;
+pub(crate) use bvh_rays::rays_json;
+pub use bvh_rays::{
+    BvhRayRecord, BvhRayReport, BvhRaySummary, NodeOwner, RootRelation, snapshot_global_bvh_rays,
+    unrewritten_bvh_modules,
 };
 pub use bvh_telemetry::{
     BVH_RAY_SAMPLE_OFFSET, BVH_TELEMETRY_BINDING_DWORDS, BVH_TELEMETRY_BUFFER_BYTES,

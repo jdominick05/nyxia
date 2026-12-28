@@ -2221,6 +2221,17 @@ pub(crate) fn record_traversal_root_origin(va: u64, origin: TraversalRootOrigin)
     }
 }
 
+/// Every candidate TLAS root recorded so far (`NYXIA_RT_DIAG_VALIDATE=1`), with its origin.
+pub(super) fn known_traversal_roots() -> Vec<(u64, TraversalRootOrigin)> {
+    TRAVERSAL_ROOT_ORIGINS.get().map_or_else(Vec::new, |m| {
+        m.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|(&va, &origin)| (va, origin))
+            .collect()
+    })
+}
+
 /// Look up the recorded harvest origin for a candidate TLAS root guest VA (`#1118`).
 #[must_use]
 pub(crate) fn lookup_traversal_root_origin(va: u64) -> Option<TraversalRootOrigin> {

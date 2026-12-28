@@ -623,6 +623,53 @@ pub fn try_query_shadowed_guest_va(va: u64) -> Option<bool> {
     if saw_contended { None } else { Some(false) }
 }
 
+/// Whether a live shadow arena owns any byte of `[va, va + len)`, following sparse aliases:
+/// `None` when a table was busy. Never blocks on an arena.
+#[must_use]
+pub(crate) fn try_query_shadow_owned_va(va: u64, len: u64) -> Option<bool> {
+    let Some(registry) = ACTIVE_SHADOW_ARENAS.get() else {
+        return Some(false);
+    };
+    let Ok(guard) = registry.try_read() else {
+        return None;
+    };
+    let mut saw_contended = false;
+    for query in guard.iter().filter_map(Weak::upgrade) {
+        if !query.has_shadows.load(Ordering::Acquire) {
+            continue;
+        }
+        let Ok(state) = query.state.try_lock() else {
+            saw_contended = true;
+            continue;
+        };
+        let alias = match query.buffer_addrs.upgrade() {
+            Some(addresses) => match addresses.try_translate_lookup_va(va) {
+                Some(backing) => backing,
+                None => {
+                    saw_contended = true;
+                    None
+                }
+            },
+            None => None,
+        };
+        for candidate in [Some(va), alias].into_iter().flatten() {
+            for entry in state
+                .entries
+                .values()
+                .filter(|entry| entry_contains_va(entry, candidate))
+            {
+                let start = candidate - entry.guest_base;
+                let end = start.saturating_add(len).min(entry.total_bytes);
+                if start < end && entry.classify_range(start, end) != RangeClassification::AllGuest
+                {
+                    return Some(true);
+                }
+            }
+        }
+    }
+    (!saw_contended).then_some(false)
+}
+
 struct SlabInFlightState {
     done: bool,
     result: Option<Result<(), GpuError>>,

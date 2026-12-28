@@ -7,6 +7,7 @@ mod mesh_va_rewrite;
 mod parse;
 mod provenance;
 mod psb_analysis;
+mod ray_recorder;
 mod va_table_guard;
 
 #[cfg(test)]

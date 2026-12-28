@@ -1495,7 +1495,9 @@ impl HostGpu for MockBvhTelemetryHost {
     fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
         self.created_buffers.fetch_add(1, Ordering::Relaxed);
         let id = self.inner.create_buffer(desc)?;
-        if desc.memory == MemoryClass::Device && desc.size == BVH_TELEMETRY_BUFFER_BYTES {
+        if desc.memory == MemoryClass::Device
+            && desc.size == crate::rt_control::bvh_rays::TELEMETRY_ALLOC_BYTES
+        {
             *self.last_counter_buf.lock().unwrap() = Some(id);
         }
         Ok(id)
@@ -1629,7 +1631,10 @@ impl HostGpu for MockBvhTelemetryHost {
                 src: copy.src.buffer,
                 dst: copy.dst_buffer,
             });
-            if *self.last_counter_buf.lock().unwrap() == Some(copy.src.buffer) {
+            // The counter block starts the buffer; the ray sample region is copied separately.
+            if *self.last_counter_buf.lock().unwrap() == Some(copy.src.buffer)
+                && copy.src.offset == 0
+            {
                 self.readback_cmds.lock().unwrap().insert(list);
                 *self.pending_readback_dst.lock().unwrap() =
                     Some((copy.dst_buffer, copy.dst_offset));

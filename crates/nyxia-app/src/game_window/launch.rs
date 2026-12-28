@@ -144,8 +144,9 @@ fn snapshot_pre_stop_rt_diagnostics() -> PreStopRtDiagnostics {
     let rt_snap = nyxia_d3d12::snapshot_global_rt_timestamps();
     let rt_timestamps = (!rt_snap.is_empty() || nyxia_d3d12::rt_timestamps_env_enabled())
         .then(|| crate::boot_summary::RtTimestampsSummary::from_snapshot(&rt_snap));
-    let bvh_telemetry = nyxia_d3d12::snapshot_global_bvh_telemetry()
-        .map(crate::boot_summary::BvhTelemetrySummary::from_snapshot);
+    let bvh_telemetry = nyxia_d3d12::snapshot_global_bvh_telemetry().map(|snap| {
+        crate::boot_summary::BvhTelemetrySummary::from_snapshot(snap).with_sampled_rays()
+    });
     let bvh_val_snap = nyxia_d3d12::snapshot_global_bvh_validation();
     let bvh_validation = (!bvh_val_snap.is_empty() || nyxia_d3d12::rt_diag_validate_env_enabled())
         .then(|| crate::boot_summary::BvhValidationSummary::from_snapshot(&bvh_val_snap));
