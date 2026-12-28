@@ -95,6 +95,7 @@ pub(crate) use readback::{
 };
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use recording::COMPUTE_SEGMENT_MAX_DISPATCHES;
+pub(crate) use recording::recheck_loop3_late_writes;
 pub(crate) use recording::{PendingBottomOfPipeWrite, PendingGuestUmaCopy, ReplayOp};
 pub use shadow_arena::{
     DEFAULT_SHADOW_INITIAL_FILL_TIMEOUT, MAX_OWNERSHIP_RANGES,

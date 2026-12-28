@@ -3,6 +3,7 @@
 mod draw_dispatch;
 mod state;
 
+pub(crate) use state::recheck_loop3_late_writes;
 pub(in crate::cmdlist) use state::{
     DiagComputePsbDecision, admit_compute_psb_two_phase,
     diag_compute_psb_shadow_decision_with_shifted, resolve_and_patch_psb_skip_extents,
@@ -1114,6 +1115,24 @@ impl InlineUploadBlock {
         // committed, CPU-writable `[usable_base .. usable_base + usable_size)` chunk.
         unsafe { ptr.write_bytes(0, size_usize) };
         Some(ptr)
+    }
+
+    /// Snapshot `[offset, offset + len)` of this chunk's CPU memory, which is newer than a
+    /// non-imported host buffer until `Close()` or submit (`#1147`).
+    pub(super) fn copy_cpu_bytes(&self, offset: u64, len: u64) -> Option<Vec<u8>> {
+        if len == 0 || offset.checked_add(len)? > self.usable_size {
+            return None;
+        }
+        let src = self
+            .usable_base
+            .checked_add(usize::try_from(offset).ok()?)?;
+        let len = usize::try_from(len).ok()?;
+        let mut out = vec![0u8; len];
+        // SAFETY: `[src .. src + len)` lies inside `[usable_base .. usable_base + usable_size)`,
+        // which `backing` keeps committed while `self` is borrowed, and `out` is a distinct
+        // allocation. The guest may write concurrently, so the result is only a snapshot.
+        unsafe { std::ptr::copy_nonoverlapping(src as *const u8, out.as_mut_ptr(), len) };
+        Some(out)
     }
 
     /// Flush CPU writes into the host `Upload` buffer on `Close()` for non-imported fallbacks.

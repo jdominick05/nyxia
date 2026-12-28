@@ -376,6 +376,23 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
     if num_command_lists == 0 || command_lists.is_null() {
         return;
     }
+    // Diagnostic-only Loop 3 late-write rescan, before the upload flush (`#1147`).
+    if crate::cmdlist::shadow_arena::late_write_probes_pending()
+        && let Some(sa) = obj
+            .state
+            .upload_tracker
+            .shadow_arena()
+            .and_then(|w| w.upgrade())
+    {
+        // SAFETY: Caller passes `num_command_lists` valid `ID3D12GraphicsCommandList` pointers,
+        // and no recording lock is held here.
+        unsafe {
+            crate::cmdlist::recheck_loop3_late_writes(
+                &sa,
+                std::slice::from_raw_parts(command_lists, num_command_lists as usize),
+            );
+        }
+    }
     // Flush any persistently-mapped Upload buffers before submitting GPU work.
     if let Err(error) = obj.state.upload_tracker.flush_all_mapped() {
         report_queue_diag_failure(
