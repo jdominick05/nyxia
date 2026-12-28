@@ -10,7 +10,6 @@ Runs with Python 3 standard library only and works under ``-I`` (isolated mode).
 
 from __future__ import annotations
 
-import importlib
 import sys
 import unittest
 from pathlib import Path
@@ -19,6 +18,8 @@ from typing import Sequence
 _TOOLS_DIR = Path(__file__).resolve().parent
 if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
+
+from regression.cli import main as cli_main  # noqa: E402
 
 EXIT_PASS = 0
 EXIT_FAIL = 1
@@ -48,23 +49,9 @@ def run_self_test(*, verbosity: int = 2) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
-
     if args and args[0] == "--self-test":
         return run_self_test()
-
-    try:
-        regression_cli = importlib.import_module("regression.cli")
-    except ModuleNotFoundError as exc:
-        if exc.name in ("regression.cli", "cli"):
-            print(
-                "regression.py: full CLI (regression.cli) is not yet installed; "
-                "use --self-test in Stage 1.",
-                file=sys.stderr,
-            )
-            return EXIT_ERROR
-        raise
-
-    return int(regression_cli.main(args))
+    return int(cli_main(args))
 
 
 if __name__ == "__main__":
