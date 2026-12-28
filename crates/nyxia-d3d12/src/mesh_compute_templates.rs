@@ -947,6 +947,7 @@ impl ComputePipelineTemplate {
             cs_subgroup_size,
             meta: None,
             mutating_root_const_va_pairs: None,
+            mutating_root_const_shifted_vas: None,
             mutating_indirect_va_descs: None,
             cache_hit: false,
             translate_us: 0,
@@ -1141,6 +1142,16 @@ impl ComputePipelineTemplate {
     ) -> Option<Arc<[crate::pipeline::RootConstVaPair]>> {
         self.resolved()
             .and_then(|r| r.mutating_root_const_va_pairs.clone())
+    }
+
+    /// SPIR-V-proven mutating single-dword shifted 40-bit root-constant VAs derived from the
+    /// translated compute module (`#1135`), when this template translated its own shader.
+    #[must_use]
+    pub(crate) fn resolved_mutating_root_const_shifted_vas(
+        &self,
+    ) -> Option<Arc<[crate::pipeline::RootConstShiftedVa]>> {
+        self.resolved()
+            .and_then(|r| r.mutating_root_const_shifted_vas.clone())
     }
 
     /// SPIR-V-proven mutating indirect-VA root-descriptor task buffers derived from the translated

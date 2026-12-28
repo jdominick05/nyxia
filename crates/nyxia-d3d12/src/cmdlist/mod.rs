@@ -2366,6 +2366,7 @@ fn new_command_list_with_vtbl_and_allocator(
         compute_pso_mutating_unknown_root: true,
         compute_pso_mutating_va_translated: false,
         compute_pso_mutating_root_const_va_pairs: Arc::from([]),
+        compute_pso_mutating_root_const_shifted_vas: Arc::from([]),
         compute_pso_mutating_indirect_va_descs: Arc::from([]),
         graphics_pso: None,
         graphics_pso_uses_unrooted_bda: false,
@@ -2693,6 +2694,7 @@ unsafe fn cmd_reset_inner(
             rec.compute_pso_mutating_unknown_root = true;
             rec.compute_pso_mutating_va_translated = false;
             rec.compute_pso_mutating_root_const_va_pairs = Arc::from([]);
+            rec.compute_pso_mutating_root_const_shifted_vas = Arc::from([]);
             rec.compute_pso_mutating_indirect_va_descs = Arc::from([]);
             rec.graphics_pso = None;
             rec.graphics_pso_uses_unrooted_bda = false;
@@ -2842,6 +2844,7 @@ unsafe extern "win64" fn cmd_clear_state(this: *mut c_void, pso: *mut c_void) {
         rec.compute_pso_mutating_unknown_root = true;
         rec.compute_pso_mutating_va_translated = false;
         rec.compute_pso_mutating_root_const_va_pairs = Arc::from([]);
+        rec.compute_pso_mutating_root_const_shifted_vas = Arc::from([]);
         rec.compute_pso_mutating_indirect_va_descs = Arc::from([]);
         rec.graphics_pso = None;
         rec.graphics_pso_uses_unrooted_bda = false;
