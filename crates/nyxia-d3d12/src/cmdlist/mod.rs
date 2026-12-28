@@ -1063,7 +1063,7 @@ fn replay_ops_with_boundary_and_va(
                     return Err(GpuError::InvalidHandle);
                 };
                 let use_shadow_safe = *shadow_safe && shadow_mode;
-                let binding = if let Some(uploads) = pending_va_uploads.as_deref_mut() {
+                let binding = if !in_pass && let Some(uploads) = pending_va_uploads.as_deref_mut() {
                     let upload = if use_shadow_safe {
                         owner.sync_shadow_safe_snapshot_with_copy(id, kind)?
                     } else {
