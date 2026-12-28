@@ -1178,6 +1178,9 @@ fn gpu_execution_milestones_snapshot_delta_and_reset() {
 
 #[test]
 fn mesh_milestone_counters_split_rejects_and_hash_dedup() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     assert_eq!(PsoTraceStage::Mesh.as_str(), "mesh");
     assert_eq!(MAX_MESH_PSO_HASH_SET_LEN, 65_536);
 
