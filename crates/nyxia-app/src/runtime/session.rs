@@ -192,6 +192,12 @@ impl super::LaunchSession {
         merge_boot_fault_summaries(stored, live)
     }
 
+    /// The memory ledger section, when `NYXIA_MEM_LEDGER=1` sampled this session.
+    #[must_use]
+    pub(crate) fn memory_ledger_summary(&self) -> Option<crate::boot_summary::MemoryLedgerSummary> {
+        self.cache_savers.mem_ledger().summary()
+    }
+
     /// Snapshot privacy-safe runtime telemetry, merging live VEH fault counts element-wise via
     /// `.max(...)` so timed-out or stalled `--launch` sessions never underreport faults.
     #[must_use]
@@ -895,6 +901,7 @@ where
         .unwrap_or_else(|p| p.into_inner())
         .gpu_initialized = true;
     let session_host = Arc::new(SessionHostGpu::new(raw_host));
+    cache_savers.mem_ledger().attach_host(&session_host);
     // Populate shared cache savers BEFORE publishing `session_host_slot` so any `stop()` that
     // observes the host also observes both savers and the feedback callback.
     if let Some(mut saver) = pipeline_cache_saver {
@@ -1047,6 +1054,7 @@ where
         }
     };
     *kernel_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::downgrade(&kernel));
+    cache_savers.mem_ledger().attach_guest(&kernel);
     let session_host_for_rebar: Arc<dyn HostGpu> = Arc::clone(&session_host) as Arc<dyn HostGpu>;
     if let Some(alloc) =
         super::rebar::maybe_install_rebar_allocator(&session_host_for_rebar, &kernel)
@@ -1187,7 +1195,10 @@ where
     // SAFETY: Entry point is a valid Win64 function inside the loaded PE32+ image;
     // `call_entry_u64_catching_faults` installs the landing pad for `ExitProcess` and
     // unhandled guest-fault recovery, passing `entry_base` in RCX per Win64 convention.
-    match unsafe { loaded.call_entry_u64_catching_faults(entry_base) } {
+    let entry_outcome = unsafe { loaded.call_entry_u64_catching_faults(entry_base) };
+    // Final memory sample while the guest's memory and the host are still live.
+    cache_savers.mem_ledger().stop();
+    match entry_outcome {
         Ok(GuestEntryOutcome::Exited(code)) => {
             let faults = snapshot_veh_faults();
             let worker_fault_count = kernel.worker_fault_count();

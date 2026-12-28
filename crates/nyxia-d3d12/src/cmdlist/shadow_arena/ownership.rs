@@ -5,6 +5,7 @@ use super::{
     MAX_HASHED_PAGES_PER_RANGE, MAX_OWNERSHIP_RANGES, OWNERSHIP_HASH_PAGE_BYTES,
     PAGE_HASH_UNTRACKED,
 };
+use crate::mem_ledger::TileRecord;
 
 /// Fast, dependency-free 64-bit hash over a 4 KiB guest-RAM page (never returns `0`).
 #[inline]
@@ -235,6 +236,8 @@ pub struct SlabOwnershipMap {
     max_ranges: usize,
     invalidation_seq: u64,
     ranges: Vec<ShadowRange>,
+    /// Ever-promoted tile history for the memory ledger (`#1155`); not ownership state.
+    tiles: TileRecord,
 }
 
 impl SlabOwnershipMap {
@@ -254,6 +257,7 @@ impl SlabOwnershipMap {
             max_ranges: max_ranges.max(1),
             invalidation_seq: 0,
             ranges: Vec::new(),
+            tiles: TileRecord::default(),
         }
     }
 
@@ -738,6 +742,19 @@ impl SlabOwnershipMap {
         out
     }
 
+    /// Record every later promotion in `tiles`.
+    pub(crate) fn with_tile_record(mut self, tiles: TileRecord) -> Self {
+        self.tiles = tiles;
+        self
+    }
+
+    /// Bytes currently owned by `Shadow`.
+    pub(crate) fn shadow_owned_bytes(&self) -> u64 {
+        self.ranges.iter().fold(0, |acc, r| {
+            acc.saturating_add(r.end.saturating_sub(r.start))
+        })
+    }
+
     /// Promote `[start, end)` to [`RangeOwner::Shadow`], coalescing overlapping/adjacent ranges
     /// and preserving existing clamped sub-page hashes while computing hashes via
     /// `subrange_hasher(sub_start, sub_end)` for every newly covered page or boundary page whose
@@ -790,6 +807,7 @@ impl SlabOwnershipMap {
             merge_end += 1;
         }
 
+        self.tiles.mark(merged_start, merged_end);
         let first_page = merged_start / OWNERSHIP_HASH_PAGE_BYTES;
         let last_page_excl = merged_end.div_ceil(OWNERSHIP_HASH_PAGE_BYTES);
         let page_count = usize::try_from(last_page_excl.saturating_sub(first_page))
@@ -893,6 +911,8 @@ impl SlabOwnershipMap {
             }
             left.end = new_end;
             left.guest_page_hashes = merged_hashes;
+            // A cap merge also promotes the gap between the two ranges.
+            self.tiles.mark(new_start, new_end);
         }
         true
     }

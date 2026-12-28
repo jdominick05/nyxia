@@ -1,0 +1,102 @@
+//! Sampler lifecycle, `unexplained` accounting and line format.
+
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use super::MemLedger;
+use super::fields::{LedgerInputs, build_sample};
+
+#[test]
+fn default_ledger_is_disabled_and_has_no_thread() {
+    let ledger = MemLedger::default();
+    assert!(!ledger.is_running());
+    ledger.stop();
+    assert_eq!(ledger.summary(), None);
+    // The variable is not set by the test suite, so the environment constructor is disabled too.
+    if std::env::var_os("NYXIA_MEM_LEDGER").is_none() {
+        assert!(!MemLedger::from_env(Instant::now()).is_running());
+    }
+}
+
+#[test]
+fn sampler_emits_at_start_takes_a_final_sample_and_stops_promptly() {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let (first_tx, first_rx) = mpsc::channel();
+    let sink = Arc::clone(&lines);
+    // An interval far longer than the test: only the start and stop samples can happen.
+    let ledger = MemLedger::start(Instant::now(), Duration::from_secs(3600), move |line| {
+        sink.lock().unwrap().push(line.to_owned());
+        let _ = first_tx.send(());
+    });
+    first_rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("first sample");
+    let stopping = Instant::now();
+    ledger.stop();
+    ledger.stop();
+    assert!(stopping.elapsed() < Duration::from_secs(60));
+    assert!(!ledger.is_running());
+
+    let lines = lines.lock().unwrap();
+    assert_eq!(lines.len(), 2);
+    assert!(
+        lines
+            .iter()
+            .all(|line| line.starts_with("[nyxia-mem] t_ms="))
+    );
+    let summary = ledger.summary().expect("summary");
+    assert_eq!(summary.samples, 2);
+    assert!(summary.peak_private.t_ms <= summary.final_sample.t_ms);
+}
+
+#[test]
+fn stop_abandons_a_blocked_sample() {
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    // The sink blocks like a walk waiting on a lock that a hung thread never releases.
+    let ledger = MemLedger::start(Instant::now(), Duration::from_secs(3600), move |_| {
+        let _ = release_rx.lock().unwrap().recv();
+    });
+    ledger.stop();
+    assert!(!ledger.is_running());
+    drop(release_tx);
+}
+
+#[test]
+fn unexplained_subtracts_only_commit_counted_categories() {
+    const MIB: u64 = 1 << 20;
+    let mut inputs = LedgerInputs::default();
+    assert_eq!(build_sample(0, &inputs).unexplained_bytes, None);
+
+    inputs.process.private_bytes = Some(100 * MIB);
+    inputs.guest.private_committed_bytes = 10 * MIB;
+    inputs.host.allocated_buffers_live_bytes = 20 * MIB;
+    inputs.host.live_texture_estimated_bytes = 8 * MIB;
+    inputs.host.live_heap_bytes = 4 * MIB;
+    inputs.host.descriptor_heaps_live_bytes = MIB;
+    inputs.d3d12.resource_textures.reserved_bytes = 3 * MIB;
+    inputs.d3d12.texture_baseline_linear_bytes = MIB;
+    inputs.d3d12.texture_baseline_tiled_bytes = 2 * MIB;
+    inputs.d3d12.pending_blob_bytes = MIB;
+    inputs.d3d12.resolved_spirv_bytes = MIB;
+    inputs.buffer_cpu_shadow_bytes = 5 * MIB;
+    // Already covered elsewhere or not private commit: none of these may be subtracted.
+    inputs.d3d12.imported_guest_bytes = 1000 * MIB;
+    inputs.d3d12.pending_blob_unique_bytes = 1000 * MIB;
+    inputs.guest.mem_physical_committed_bytes = 1000 * MIB;
+    inputs.sections.committed_bytes = 1000 * MIB;
+    inputs.d3d12.shadow_arena.unknown.allocated_bytes = 1000 * MIB;
+
+    let sample = build_sample(7, &inputs);
+    assert_eq!(sample.unexplained_bytes, Some(50 * MIB as i64));
+    let line = sample.line();
+    assert!(
+        line.starts_with("[nyxia-mem] t_ms=7 unexplained_mb=50 private_mb=100 "),
+        "{line}"
+    );
+    assert!(line.contains(" shadow_unknown_allocated_mb=1000"), "{line}");
+    assert!(!line.contains("ws_mb"), "{line}");
+    let summary = sample.to_summary();
+    assert_eq!(summary.values["imported_guest_bytes"], 1000 * MIB);
+    assert_eq!(summary.values["res_tex_count"], 0);
+}

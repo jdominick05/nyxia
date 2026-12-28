@@ -365,6 +365,8 @@ pub(super) struct MappedPlaceholderView {
     pub(super) len: usize,
     pub(super) section: Arc<PhysicalSection>,
     pub(super) section_offset: u64,
+    /// Counts the mapped bytes for exactly as long as this view is tracked.
+    _charge: crate::ledger::SectionCharge,
 }
 
 pub(super) struct PlaceholderReservation {
@@ -615,10 +617,12 @@ impl PlaceholderReservation {
             return Err(OsError::Io(err));
         }
 
+        let charge = section.charge_view(len);
         self.mapped_views.insert(
             start,
             MappedPlaceholderView {
                 len,
+                _charge: charge,
                 section,
                 section_offset,
             },

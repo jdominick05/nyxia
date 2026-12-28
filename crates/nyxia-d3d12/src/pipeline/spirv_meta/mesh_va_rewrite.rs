@@ -1541,6 +1541,7 @@ mod tests {
         // Case 1: paired unrooted MeshEXT + Fragment.
         let paired = translate_mesh(
             &PendingMeshTranslation {
+                mem_charge: Default::default(),
                 ms_bytes: Arc::clone(&ms_bytes),
                 ps_bytes: Some(Arc::clone(&ps_bytes)),
                 rs_meta: rs_meta.clone(),
@@ -1572,6 +1573,7 @@ mod tests {
         // Case 2: depth-only unrooted MeshEXT (synthesized empty Fragment stage).
         let depth_only = translate_mesh(
             &PendingMeshTranslation {
+                mem_charge: Default::default(),
                 ms_bytes: Arc::clone(&ms_bytes),
                 ps_bytes: None,
                 rs_meta: rs_meta.clone(),
@@ -1602,6 +1604,7 @@ mod tests {
         let bad_ps = build_fragment_with_push_block(&params[..1], false, false);
         let failed_closed = translate_mesh(
             &PendingMeshTranslation {
+                mem_charge: Default::default(),
                 ms_bytes,
                 ps_bytes: Some(Arc::from(spirv_words_to_bytes(&bad_ps))),
                 rs_meta,

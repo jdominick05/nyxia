@@ -5,6 +5,7 @@ use nyxia_os::VirtualRegion;
 
 use super::allocation::{GuestAllocation, HostReservation};
 use super::backing::BackingAliasTable;
+use super::ledger::GuestMemoryLedger;
 use super::types::VirtualAllocationOrigin;
 
 #[derive(Debug, Clone, Copy)]
@@ -13,6 +14,8 @@ pub(in crate::kernel) struct PinnedRange {
     pub(in crate::kernel) start: usize,
     pub(in crate::kernel) end: usize,
     pub(in crate::kernel) writable: bool,
+    /// Held for the lifetime of a zero-copy import rather than a short read or write.
+    pub(in crate::kernel) import: bool,
 }
 
 #[derive(Debug, Default)]
@@ -22,6 +25,7 @@ pub(in crate::kernel) struct VirtualMemoryState {
     pub(in crate::kernel) pinned_ranges: Vec<PinnedRange>,
     pub(super) next_pin_id: u64,
     pub(super) page_mapping_aliases: BackingAliasTable,
+    pub(super) ledger: Arc<GuestMemoryLedger>,
 }
 
 impl VirtualMemoryState {
@@ -84,7 +88,23 @@ impl VirtualMemoryState {
                 piece_count: 1,
             },
         );
+        self.insert_allocation(piece);
+    }
+
+    /// Track `piece` and start counting its committed bytes.
+    pub(super) fn insert_allocation(&mut self, mut piece: GuestAllocation) {
+        piece.attach_charge(Arc::clone(&self.ledger));
         self.allocations.insert(piece.region.base(), piece);
+    }
+
+    /// Count a release or decommit of `[start, end)` that a pin is about to reject.
+    pub(super) fn note_rejected_free(&self, start: usize, end: usize) {
+        let import_pinned = self
+            .pinned_ranges
+            .iter()
+            .any(|pin| pin.import && start < pin.end && pin.start < end);
+        self.ledger
+            .record_rejected_free(import_pinned, end.saturating_sub(start));
     }
 
     pub(super) fn remove_piece_and_release_if_last(

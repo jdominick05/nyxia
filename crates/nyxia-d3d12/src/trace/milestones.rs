@@ -1038,8 +1038,7 @@ fn sub_live_saturating(live: &AtomicU64, bytes: u64) {
 ///   subrange views where `owns_host_buffer == false` so shared slabs are never double-counted),
 ///   reserved resource counts, and host-side CPU shadow allocations (`ResourceInner::shadow`
 ///   allocated lazily on first `Map` and `GuestVaSync::last_flushed` diff snapshots;
-///   `texture_cpu_shadow_*` is reserved for future `XboxTextureGuestBacking::last_flushed`
-///   accounting).
+///   `texture_cpu_shadow_*` covers the retained CPU baselines of `XboxTextureGuestBacking`).
 /// - [`crate::SessionHostResourceStats`] tracks host-layer `HostGpu` handle/heap residency.
 ///   The two layers measure overlapping memory from different angles and **must not be summed**.
 /// - Placed vs committed resource counts are intentionally deferred to a follow-up slice to avoid

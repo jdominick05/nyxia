@@ -27,6 +27,7 @@ use super::batch::{PreparedTextureUpload, SubresourceStagingPlan};
 use super::layout::{XboxTextureLayout, has_any_nonzero_byte, lcm_u64};
 use super::staging::XboxTextureStagingReaper;
 use crate::exports::{GuestMemoryPin, GuestMemoryPinner, VirtualAllocationQueryCallback};
+use crate::mem_ledger::TrackedBytes;
 use crate::types::{
     D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, DXGI_FORMAT,
     DXGI_FORMAT_B4G4R4A4_UNORM, dxgi_format_block_info, unpack_b4g4r4a4_to_b8g8r8a8,
@@ -49,7 +50,7 @@ pub(in super::super) enum TiledSubresourceBaseline {
 
 /// Raw tiled guest baseline for zero-detile clean checks on mapped/ever-mapped tiled textures.
 pub(in super::super) struct TiledRawBaseline {
-    pub(in super::super) bytes: Vec<u8>,
+    pub(in super::super) bytes: TrackedBytes,
     pub(in super::super) sub_states: Vec<TiledSubresourceBaseline>,
 }
 
@@ -75,7 +76,7 @@ pub(in super::super) struct PreparedSubresourceSnapshot {
 
 pub(in super::super) struct XboxTextureUploadState {
     last_submitted_value: u64,
-    pub(in super::super) last_flushed: Option<Vec<u8>>,
+    pub(in super::super) last_flushed: Option<TrackedBytes>,
     pub(in super::super) raw_tiled_baseline: Option<TiledRawBaseline>,
     /// Subresource indices of a tiled texture that were all-zero (or unreadable) at creation time
     /// and await async population (e.g. DirectStorage streaming).
@@ -186,6 +187,11 @@ impl XboxTextureGuestBacking {
     ) -> Self {
         self.memory_pinner = memory_pinner;
         self
+    }
+
+    /// A zeroed retained CPU baseline counted on this backing's reaper.
+    fn new_baseline(&self, len: usize) -> TrackedBytes {
+        TrackedBytes::zeroed(len, self.reaper.baselines(), self.layout.is_tiled())
     }
 
     /// Attach the owning [`super::super::UploadTracker`]'s dormant-reactivation flag.
@@ -935,9 +941,11 @@ impl XboxTextureGuestBacking {
         }
         if !is_tiled {
             let snap_len = self.layout.total_size;
-            let prev = st.last_flushed.get_or_insert_with(|| vec![0u8; snap_len]);
+            let prev = st
+                .last_flushed
+                .get_or_insert_with(|| self.new_baseline(snap_len));
             if prev.len() != snap_len {
-                *prev = vec![0u8; snap_len];
+                *prev = self.new_baseline(snap_len);
             }
             for snap in snapshots {
                 let sub = &self.layout.subresources[snap.sub_idx];
@@ -968,7 +976,7 @@ impl XboxTextureGuestBacking {
                             TiledSubresourceBaseline::UnuploadedZero
                         };
                         TiledRawBaseline {
-                            bytes: vec![0u8; total_size],
+                            bytes: self.new_baseline(total_size),
                             sub_states: vec![init_state; sub_count],
                         }
                     });
@@ -980,7 +988,7 @@ impl XboxTextureGuestBacking {
                             TiledSubresourceBaseline::UnuploadedZero
                         };
                         *baseline = TiledRawBaseline {
-                            bytes: vec![0u8; total_size],
+                            bytes: self.new_baseline(total_size),
                             sub_states: vec![init_state; sub_count],
                         };
                     }
@@ -1024,9 +1032,9 @@ impl XboxTextureGuestBacking {
                     }
                     let prev = st
                         .last_flushed
-                        .get_or_insert_with(|| vec![0u8; logical_total]);
+                        .get_or_insert_with(|| self.new_baseline(logical_total));
                     if prev.len() != logical_total {
-                        *prev = vec![0u8; logical_total];
+                        *prev = self.new_baseline(logical_total);
                     }
                     prev[sub.logical_offset..sub.logical_offset + sub.logical_size]
                         .copy_from_slice(&snap.detiled);
@@ -1207,9 +1215,11 @@ impl XboxTextureGuestBacking {
             // is committed, readable, bounded by `isize::MAX`, and pinned (when wired) for `pin`.
             let guest_bytes =
                 unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
-            let prev = st.last_flushed.get_or_insert_with(|| vec![0u8; snap_len]);
+            let prev = st
+                .last_flushed
+                .get_or_insert_with(|| self.new_baseline(snap_len));
             if prev.len() != snap_len {
-                *prev = vec![0u8; snap_len];
+                *prev = self.new_baseline(snap_len);
             }
             for plan in &plans {
                 let sub = &self.layout.subresources[plan.sub_idx];

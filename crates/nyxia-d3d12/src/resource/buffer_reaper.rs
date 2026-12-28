@@ -1615,7 +1615,13 @@ mod tests {
         let submits_after_fail = host.submits.load(Ordering::Acquire);
         tracker.flush_all_mapped().unwrap();
         assert_eq!(host.submits.load(Ordering::Acquire), submits_after_fail + 1);
+        // Memory ledger: linear baselines survive the failed submit and die with their backings.
+        let baselines = Arc::clone(tracker.staging_reaper().baselines());
+        let linear = 3 * b1.layout.total_size as u64;
+        assert_eq!(baselines.bytes(), (linear, 0));
         drop((r1, r2, r3));
+        drop((b1, b2, b3));
+        assert_eq!(baselines.bytes(), (0, 0));
 
         // Byte budget defers excess background pending_tiled discovery without deferring mapped.
         let tiled_rd = D3D12_RESOURCE_DESC {
@@ -2470,7 +2476,7 @@ mod tests {
             Arc::clone(tracker.staging_reaper()),
         ));
         backing.ever_mapped.store(true, Ordering::Release);
-        let _res = new_resource_with_xbox_texture_backing(
+        let res = new_resource_with_xbox_texture_backing(
             Arc::clone(&host_dyn),
             ResourceHandle::Texture {
                 id: tex_id,
@@ -2581,6 +2587,13 @@ mod tests {
         let detiles_after_shrink = backing.detile_count();
         assert_eq!(backing.upload_dirty_subresources(&host_dyn).unwrap(), 0);
         assert_eq!(backing.detile_count(), detiles_after_shrink);
+
+        // Memory ledger: the raw tiled baseline is counted until the backing drops.
+        let baselines = Arc::clone(tracker.staging_reaper().baselines());
+        assert_eq!(baselines.bytes(), (0, layout.total_size as u64));
+        drop(res);
+        drop(backing);
+        assert_eq!(baselines.bytes(), (0, 0));
     }
 
     #[test]

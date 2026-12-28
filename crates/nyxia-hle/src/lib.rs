@@ -78,6 +78,7 @@ pub use kernel::{
     active_unhandled_exception_filter_state, register_kernel_exports,
     run_guest_entry_catching_faults, translate_guest_path,
 };
+pub use kernel::{GuestMemoryLedger, GuestMemoryLedgerSnapshot, detached_guest_memory_snapshot};
 pub use loader::{LoadOptions, LoadedImage, PeLoader};
 pub use media::register_media_exports;
 pub use modules::{

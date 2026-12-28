@@ -4,6 +4,7 @@ use crate::com::{ComPtr, E_INVALIDARG, E_POINTER, GUID, HRESULT};
 use crate::compute_translation::{
     ComputeMaterializerContext, PendingComputeTranslation, raw_bytecode_digest,
 };
+use crate::mem_ledger::{BlobLedger, PendingBlobCharge};
 use crate::mesh_compute_templates::ComputePsoCanonicalKey;
 use crate::pipeline::{
     ComputePipelineTemplate, ID3D12PipelineState, MaterializeKind,
@@ -101,6 +102,11 @@ pub(in crate::device) unsafe fn create_compute_pipeline_state_object_with_budget
         Some(existing) => (existing, false),
         None => {
             let pending = PendingComputeTranslation {
+                mem_charge: PendingBlobCharge::new(
+                    BlobLedger::process(),
+                    (cs_raw_digest, cs_bytes.len()),
+                    None,
+                ),
                 raw_bytecode: Arc::from(cs_bytes),
                 rs_meta: rs_meta.clone(),
                 ctx: ComputeMaterializerContext {

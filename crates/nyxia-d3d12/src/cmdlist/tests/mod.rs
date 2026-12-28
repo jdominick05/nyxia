@@ -9899,6 +9899,7 @@ fn pending_compute_pso(
         static_samplers: Vec::new(),
     };
     let pending = PendingComputeTranslation {
+        mem_charge: Default::default(),
         raw_bytecode: Arc::from(bytes),
         rs_meta: rs_meta.clone(),
         ctx: ComputeMaterializerContext {
@@ -10227,6 +10228,7 @@ fn pending_mesh_pso(
         Format::R8G8B8A8Unorm,
     )];
     let pending = PendingMeshTranslation {
+        mem_charge: Default::default(),
         ms_bytes: Arc::from(ms_bytes),
         ps_bytes: ps_bytes.map(Arc::from),
         rs_meta: rs_meta.clone(),
@@ -10561,6 +10563,7 @@ fn pending_graphics_pso(
         Format::R8G8B8A8Unorm,
     )];
     let pending = crate::graphics_translation::PendingGraphicsTranslation {
+        mem_charge: Default::default(),
         vs_bytes: Arc::from(vs_bytes),
         ps_bytes: ps_bytes.map(Arc::from),
         rs_meta: rs_meta.clone(),

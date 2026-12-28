@@ -4224,7 +4224,8 @@ fn in_place_linear_upload_exactness_error_invalidation_and_b4g4r4a4_parity() {
             .lock()
             .unwrap()
             .last_flushed
-            .clone()
+            .as_deref()
+            .map(<[u8]>::to_vec)
             .unwrap();
         assert_eq!(saved_frame1, guest);
 

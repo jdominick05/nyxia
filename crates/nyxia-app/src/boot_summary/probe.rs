@@ -173,6 +173,9 @@ pub(crate) struct BootProbeSummary {
     /// PSO creation-to-first-bind lead-time and heavy-gate telemetry (`#1099`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pso_lead_time: Option<super::pso_lead_time::PsoLeadTimeSummary>,
+    /// Memory ledger final and peak-private-commit samples (`NYXIA_MEM_LEDGER=1`, `#1155`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) memory_ledger: Option<super::mem_ledger::MemoryLedgerSummary>,
 }
 
 impl BootProbeSummary {
@@ -235,6 +238,7 @@ impl BootProbeSummary {
             vram_residency: None,
             shadow_ownership: None,
             pso_lead_time: None,
+            memory_ledger: None,
         }
     }
 }

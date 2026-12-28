@@ -800,6 +800,7 @@ pub(crate) fn new_guest_va_sync_buffer_inner_with_drop_hook(
         aliased_host_import_owner: None,
         guest_va_sync: Some(guest_va_sync),
         xbox_texture_backing: None,
+        _mem_ticket: None,
         dual_depth_uav: None,
         tracked_texture_state: Mutex::new(GpuResourceState::Common),
         dirty_page_tracker: upload_tracker.dirty_page_tracker(),
@@ -924,6 +925,17 @@ fn new_resource_inner(
             super::estimate_d3d12_texture_bytes(&desc, format)
         }
     };
+    let mem_ticket = (reserved || matches!(handle, ResourceHandle::Texture { .. })).then(|| {
+        upload_tracker
+            .resource_textures
+            .track(super::texture_ledger_record(
+                &desc,
+                reserved,
+                gpu_address,
+                xbox_texture_backing.as_deref(),
+                tracked_live_bytes,
+            ))
+    });
     let inner = Arc::new(ResourceInner {
         host,
         handle,
@@ -947,6 +959,7 @@ fn new_resource_inner(
         aliased_host_import_owner,
         guest_va_sync,
         xbox_texture_backing,
+        _mem_ticket: mem_ticket,
         dual_depth_uav,
         tracked_texture_state: Mutex::new(GpuResourceState::Common),
         dirty_page_tracker: upload_tracker.dirty_page_tracker(),

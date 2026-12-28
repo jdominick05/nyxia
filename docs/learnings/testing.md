@@ -36,6 +36,12 @@ Verified against `main` (`.github/workflows/`, `tools/`, `crates/nyxia-app/`, `c
 - **Bench shaders bypass `nyxia-d3d12` COM.** `create_page_pipeline` (`bench.rs`) calls `compile_dxil_to_spirv` directly and builds Gantry `RootParameter`s by hand — wire new binding kinds manually there. Most bench shaders are procedural (`build_bench_*`); the SM 6.6 page embeds `crates/nyxia-app/shaders/dxil_sm66_bench.dxil` via `include_bytes!` with no build/CI `.hlsl` recompilation.
 - **Post-shutdown boot-probe snapshots.** `SessionHostShutdownGuard::shutdown_now` moves the host out of the guard; capture post-shutdown metrics via a retained `Arc` or out-param before/at shutdown.
 
+## Memory Ledger (`#1155`)
+
+- **Run with `NYXIA_MEM_LEDGER=1`.** `--launch` and `--boot-probe` sessions print one `[nyxia-mem]` stderr line every 2 s (flushed, so a killed run keeps its data) and add `memory_ledger` (final sample and the sample at peak private bytes) to `summary.json`. Unset, there is no thread and no walk. Zero values are omitted from the line but present in the summary.
+- **Reading it.** `*_estimated_*` texture figures are format/extent estimates, not driver allocations. `unexplained_mb` subtracts only the commit-counted categories listed on `unexplained` in `crates/nyxia-app/src/mem_ledger/fields.rs`; imported guest memory, section views, `ShadowArena` chunks and the `inline_tex_*`/`res_tex_*` walks are breakdowns of memory already counted or not private, so never add them to it.
+- **Testing counters.** Production totals are process-global or per device; balance tests use their own instances (`BlobLedger`, `BaselineCounters`, `ResourceTextureLedger`, a per-context `GuestMemoryLedger`, a static `SectionLedger`). Do not assert deltas on the process-wide ones.
+
 ## Releases & Portable Archives
 
 - **Release tags do not bump `Cargo.toml`.** `.github/workflows/release.yml` injects the git tag via `NYXIA_RELEASE_TAG`. Tag releases directly without editing `[workspace.package] version` unless policy changes.

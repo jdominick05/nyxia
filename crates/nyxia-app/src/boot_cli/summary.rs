@@ -209,6 +209,8 @@ pub(crate) struct BootProbeFacts {
 /// the shutdown `stderr` formatters so they render the exact delta window without reconstruction.
 #[derive(Debug, Default)]
 pub(super) struct Wave67ProbeOutcomes {
+    /// The probe's memory ledger; disabled unless `NYXIA_MEM_LEDGER=1`.
+    pub(super) mem_ledger: std::sync::Arc<crate::mem_ledger::MemLedger>,
     pub(super) upload_flush: UploadFlushSummary,
     pub(super) resource_memory_profile: ResourceMemoryProfileSummary,
     pub(super) execute_indirect: ExecuteIndirectSummary,

@@ -326,6 +326,8 @@ impl UploadFlushOutcome {
 #[derive(Clone, Default)]
 pub struct ActiveHostImportRegistry {
     ranges: Arc<Mutex<BTreeMap<usize, usize>>>,
+    /// Bytes of live reservations marked as importing guest memory (diagnostics only).
+    guest_bytes: Arc<AtomicU64>,
 }
 
 impl ActiveHostImportRegistry {
@@ -347,6 +349,8 @@ impl ActiveHostImportRegistry {
         Some(HostImportRangeGuard {
             ranges: Arc::clone(&self.ranges),
             base,
+            guest_bytes: Arc::clone(&self.guest_bytes),
+            marked_guest_bytes: 0,
         })
     }
 
@@ -409,8 +413,15 @@ impl ActiveHostImportRegistry {
             HostImportRangeGuard {
                 ranges: Arc::clone(&self.ranges),
                 base: start,
+                guest_bytes: Arc::clone(&self.guest_bytes),
+                marked_guest_bytes: 0,
             },
         ))
+    }
+
+    /// Weak handle to the live imported guest byte counter for the memory ledger.
+    pub(crate) fn guest_import_counter(&self) -> Weak<AtomicU64> {
+        Arc::downgrade(&self.guest_bytes)
     }
 }
 
@@ -421,10 +432,34 @@ impl ActiveHostImportRegistry {
 pub struct HostImportRangeGuard {
     ranges: Arc<Mutex<BTreeMap<usize, usize>>>,
     base: usize,
+    guest_bytes: Arc<AtomicU64>,
+    marked_guest_bytes: u64,
+}
+
+impl HostImportRangeGuard {
+    /// Count this reservation as imported guest memory until the guard is released. Reservations
+    /// that import emulator-owned memory are left unmarked.
+    pub(crate) fn mark_guest_import(&mut self) {
+        if self.marked_guest_bytes != 0 {
+            return;
+        }
+        let end = {
+            let ranges = self.ranges.lock().unwrap_or_else(|p| p.into_inner());
+            ranges.get(&self.base).copied()
+        };
+        let Some(end) = end else {
+            return;
+        };
+        self.marked_guest_bytes = end.saturating_sub(self.base) as u64;
+        self.guest_bytes
+            .fetch_add(self.marked_guest_bytes, Ordering::Relaxed);
+    }
 }
 
 impl Drop for HostImportRangeGuard {
     fn drop(&mut self) {
+        self.guest_bytes
+            .fetch_sub(self.marked_guest_bytes, Ordering::Relaxed);
         let mut ranges = self.ranges.lock().unwrap_or_else(|p| p.into_inner());
         ranges.remove(&self.base);
     }
@@ -892,6 +927,8 @@ pub struct UploadTracker {
     dormant_uploads: Mutex<Vec<Weak<ResourceInner>>>,
     dormant_dirty: Arc<AtomicBool>,
     inline_xbox_textures: Mutex<Vec<(Weak<XboxTextureGuestBacking>, Weak<dyn HostGpu>)>>,
+    /// Data-only records of the live resource textures (memory ledger).
+    pub(crate) resource_textures: Arc<crate::mem_ledger::ResourceTextureLedger>,
     staging_reaper: Arc<XboxTextureStagingReaper>,
     host: Weak<dyn HostGpu>,
     device_timeline: Option<Arc<DeviceTimeline>>,
@@ -928,6 +965,7 @@ impl UploadTracker {
             dormant_dirty: Arc::new(AtomicBool::new(false)),
             inline_xbox_textures: Mutex::new(Vec::new()),
             staging_reaper: Arc::new(XboxTextureStagingReaper::new_shared(None)),
+            resource_textures: Arc::default(),
             host: Weak::<gantry_host_api::mock::MockHost>::new(),
             device_timeline: None,
             deferred_buffer_reaper: Arc::new(DeferredBufferReaper::new_detached()),
@@ -976,6 +1014,7 @@ impl UploadTracker {
             staging_reaper: Arc::new(XboxTextureStagingReaper::new_shared(Some(Arc::downgrade(
                 host,
             )))),
+            resource_textures: Arc::default(),
             host: Arc::downgrade(host),
             device_timeline: Some(device_timeline),
             deferred_buffer_reaper,

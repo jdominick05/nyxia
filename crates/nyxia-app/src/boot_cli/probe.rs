@@ -274,6 +274,8 @@ fn run_boot_probe_with_facts_and_dump_inner(
         nyxia_hle::clear_hle_trace();
     }
     let _trace_guard = HleTraceStderrGuard::new(trace_hle);
+    let mem_ledger = crate::mem_ledger::MemLedger::from_env(session_started_at);
+    wave67_outcomes.mem_ledger = Arc::clone(&mem_ledger);
     let status: BootProbeStatus;
     let mut exit_code: Option<i32> = None;
     let mut fault_exception_code: Option<u32> = None;
@@ -303,6 +305,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
         ),
         None => KernelContext::new(Arc::clone(&vfs), Arc::clone(&memory), clock),
     };
+    mem_ledger.attach_guest(&ctx);
     let manager = ctx.modules();
     for &(module, symbol, addr) in d3d12_export_table() {
         manager.register_export(module, symbol, addr);
@@ -484,6 +487,9 @@ fn run_boot_probe_with_facts_and_dump_inner(
     let shader_cache_slot: Arc<std::sync::Mutex<Option<ShaderCacheSummary>>> =
         Arc::new(std::sync::Mutex::new(None));
     let session_host_for_stats = session_host.clone();
+    if let Some(host) = &session_host {
+        mem_ledger.attach_host(host);
+    }
     let mut session_host_guard = SessionHostShutdownGuard {
         host: session_host,
         renderdoc_target_guard,
@@ -493,6 +499,8 @@ fn run_boot_probe_with_facts_and_dump_inner(
         shader_cache_out: Some(Arc::clone(&shader_cache_slot)),
         quiesce: true,
     };
+    // Declared after the host guard so that error returns sample before the host shuts down.
+    let _mem_ledger_stop = mem_ledger.stop_on_drop();
     let mut host_resources_guard = HostResourcesSnapshotGuard {
         host: session_host_for_stats,
         out: host_resources_outcome,
@@ -776,6 +784,8 @@ fn run_boot_probe_with_facts_and_dump_inner(
                         );
                     }
                 }
+                // Final memory sample before any module or host teardown.
+                mem_ledger.stop();
                 let worker_fault_count = ctx.worker_fault_count();
                 if worker_fault_count > 0 {
                     if let Some(wf) = ctx.first_worker_fault() {
@@ -852,6 +862,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
                 let worker_ctx = Arc::clone(&ctx);
                 let worker_d3d = d3d_ctx.clone();
                 let worker_entry_path = entry_path.clone();
+                let worker_mem_ledger = Arc::clone(&mem_ledger);
                 let worker_szvd_display = path.display().to_string();
                 let handle = match std::thread::Builder::new()
                     .name("nyxia-guest-entry".to_string())
@@ -921,7 +932,11 @@ fn run_boot_probe_with_facts_and_dump_inner(
                         // `call_entry_u64_catching_faults` installs the `run_guest_entry_catching_faults`
                         // landing pad for `ExitProcess` and opt-in unhandled guest-fault recovery, and
                         // passes `entry_base` in RCX per Win64 entry convention.
-                        let res = match unsafe { entry_image.call_entry_u64_catching_faults(entry_base) } {
+                        let entry_outcome =
+                            unsafe { entry_image.call_entry_u64_catching_faults(entry_base) };
+                        // Final memory sample before any module or host teardown.
+                        worker_mem_ledger.stop();
+                        let res = match entry_outcome {
                             Ok(GuestEntryOutcome::Exited(code)) => {
                                 let thread_summary = if worker_ctx.worker_fault_count() > 0 {
                                     let summary = worker_ctx.handles().try_thread_summary();
@@ -980,7 +995,10 @@ fn run_boot_probe_with_facts_and_dump_inner(
 
                 #[cfg(test)]
                 let timeout_started = std::time::Instant::now();
-                match rx.recv_timeout(Duration::from_millis(timeout_ms)) {
+                let received = rx.recv_timeout(Duration::from_millis(timeout_ms));
+                // A timed-out guest is still running; sample before the host shuts down.
+                mem_ledger.stop();
+                match received {
                     Ok(Ok(EntryWorkerOutcome::Exited {
                         entry_va,
                         pdata_count,
@@ -1185,6 +1203,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
             BootFaultSummary::default()
         }
     };
+    mem_ledger.stop();
     let gpu_milestones = milestones_guard.finalize();
     let host_resources = host_resources_guard.finalize();
     let vk_pipeline_feedback = vk_pipeline_feedback_guard.finalize();
@@ -1390,6 +1409,7 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
                 shadow_ownership: None,
                 pso_lead_time: nyxia_d3d12::snapshot_global_pso_lead_time()
                     .map(|s| crate::boot_summary::PsoLeadTimeSummary::from_snapshot(&s)),
+                memory_ledger: wave67_outcomes.mem_ledger.summary(),
             };
             if let Some(path) = opts.summary_json {
                 write_summary_json(path, &summary)?;
@@ -1492,6 +1512,7 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
                     buffer_residency: wave67_outcomes.buffer_residency.unwrap_or_default(),
                 }
             });
+            summary.memory_ledger = wave67_outcomes.mem_ledger.summary();
             let mut err = err;
             if let Some(dump_err) = &dump_outcome.error {
                 err = err.context(format!("non-fatal --dump-first-frame error: {dump_err}"));

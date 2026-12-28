@@ -488,7 +488,10 @@ unsafe fn xbox_create_placed_resource_x_inner(
                                 // for the lifetime of the imported buffer (or until evicted by
                                 // `UpdatePageMappingsX` for a previously static `MEM_PHYSICAL` range).
                                 if let Some(pin) = dev.state.memory_pinner.as_ref().and_then(|p| {
-                                    p.pin_readable(effective_va as usize, import_size as usize)
+                                    p.pin_import_readable(
+                                        effective_va as usize,
+                                        import_size as usize,
+                                    )
                                 }) {
                                     // Post-pin ABA guard: verify `effective_va` did not become an
                                     // `UpdatePageMappingsX` destination just before `pin` was acquired.
@@ -522,6 +525,8 @@ unsafe fn xbox_create_placed_resource_x_inner(
                                             )
                                         } {
                                             Ok(buf_id) => {
+                                                let mut range_guard = range_guard;
+                                                range_guard.mark_guest_import();
                                                 dev.state.buffer_addrs.insert(
                                                     effective_va,
                                                     rd.width,

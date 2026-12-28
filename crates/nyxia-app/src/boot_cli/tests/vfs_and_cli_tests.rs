@@ -719,6 +719,7 @@ fn boot_probe_summary_status_mapping_renders_all_terminal_states() {
         vram_residency: None,
         shadow_ownership: None,
         pso_lead_time: None,
+        memory_ledger: None,
     };
 
     let init = build(

@@ -21,6 +21,7 @@ use gantry_host_api::pipeline::ShaderStage;
 use gantry_host_api::{GpuError, GpuResult, HostGpu, RootSignatureId};
 
 use crate::host_handle::{DeferredHostHandleReaper, OwnedRootSignature};
+use crate::mem_ledger::{PendingBlobCharge, SpirvCharge};
 use crate::pipeline::{ComputeSpirvMeta, parse_compute_spirv_meta_with_roots};
 use crate::pipeline_usage::root_signature_content_digest;
 use crate::root_sig::NyrsRootSignature;
@@ -127,11 +128,15 @@ pub(crate) struct PendingComputeTranslation {
     pub(crate) rs_meta: NyrsRootSignature,
     /// Captured device context.
     pub(crate) ctx: ComputeMaterializerContext,
+    /// Memory ledger count of the retained bytecode.
+    pub(crate) mem_charge: PendingBlobCharge,
 }
 
 /// Translation output: the effective host root signature, compiled words and SPIR-V-derived
 /// metadata a compute template needs to create (and later bind) its host pipeline.
 pub struct ResolvedCompute {
+    /// Memory ledger count of the retained words. Declared before them: see `mem_ledger`.
+    pub(crate) _mem_charge: SpirvCharge,
     /// Effective (post-augmentation) host root signature.
     pub root_signature: RootSignatureId,
     /// Owner of the effective root signature (augmented, or the base owner), kept alive until the
@@ -345,6 +350,7 @@ pub(crate) fn translate_compute(
         };
     let owned_root_signature = augmented_rs.or_else(|| base_owner.cloned());
     Ok(ResolvedCompute {
+        _mem_charge: pending.mem_charge.resolved(&[&compiled.words]),
         root_signature: effective_root_signature,
         owned_root_signature,
         cs_words: Arc::clone(&compiled.words),

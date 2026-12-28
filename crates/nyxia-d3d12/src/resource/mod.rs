@@ -24,6 +24,7 @@ use gantry_host_api::{BufferId, GpuResult, HostGpu, TextureId};
 
 use crate::com::{E_FAIL, E_INVALIDARG, HRESULT, S_OK};
 use crate::exports::{DirtyPagePoll, DirtyPageTracker, GuestMemoryPin};
+use crate::mem_ledger::{TextureClass, TextureRecord};
 pub use crate::trace::{
     ResourceMemoryProfile, ResourceMemoryProfileSnapshot, format_resource_memory_profile_summary,
     reset_resource_memory_profile, resource_memory_profile, resource_memory_profile_snapshot,
@@ -191,6 +192,8 @@ pub struct ResourceInner {
     guest_va_sync: Option<GuestVaSync>,
     /// Optional guest UMA backing metadata for Xbox placed or committed color textures.
     pub(crate) xbox_texture_backing: Option<Arc<XboxTextureGuestBacking>>,
+    /// Memory ledger record of a texture or reserved resource; dropped with the resource.
+    _mem_ticket: Option<crate::mem_ledger::ResourceTextureTicket>,
     /// Optional dual depth+UAV companion state for Xbox-origin slot-133 depth+UAV resources.
     pub dual_depth_uav: Option<Arc<DualDepthUavState>>,
     /// Tracked subresource-0 layout/state for texture resources (initialized from creation state
@@ -256,6 +259,37 @@ pub(super) fn estimate_d3d12_texture_bytes(desc: &D3D12_RESOURCE_DESC, format: F
     .with_mips(mips);
     tex_desc.sample_count = desc.sample_desc.count.max(1);
     crate::session_host::estimate_texture_bytes(&tex_desc)
+}
+
+/// Describe a live texture (or reserved) resource for the memory ledger. Flags pick one texture
+/// class in the order depth, render target, UAV; anything else is sampled only.
+fn texture_ledger_record(
+    desc: &D3D12_RESOURCE_DESC,
+    reserved: bool,
+    gpu_address: D3D12_GPU_VIRTUAL_ADDRESS,
+    backing: Option<&XboxTextureGuestBacking>,
+    estimated_bytes: u64,
+) -> TextureRecord {
+    let class = if reserved {
+        TextureClass::Reserved
+    } else if desc.flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL != 0 {
+        TextureClass::DepthStencil
+    } else if desc.flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET != 0 {
+        TextureClass::RenderTarget
+    } else if desc.flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS != 0 {
+        TextureClass::UnorderedAccess
+    } else {
+        TextureClass::SampledOnly
+    };
+    let guest_range = match backing {
+        Some(backing) => Some((backing.base_addr as u64, backing.layout.total_size as u64)),
+        None => (gpu_address != 0).then_some((gpu_address, estimated_bytes)),
+    };
+    TextureRecord {
+        class,
+        guest_range,
+        estimated_bytes,
+    }
 }
 
 impl ResourceInner {

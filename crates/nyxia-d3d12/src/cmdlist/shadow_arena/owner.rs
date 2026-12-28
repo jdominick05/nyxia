@@ -30,6 +30,7 @@ use crate::exports::{
     GuestAllocationOrigin, GuestAllocationOriginQueryCallback, GuestMemoryPinner,
     VirtualAllocationQueryCallback,
 };
+use crate::mem_ledger::{TileBitmap, TileRecord};
 use crate::resource::{
     CpuShadowIndex, DeferredBufferReaper, DeviceTimeline, is_committed_readable_guest_range,
 };
@@ -70,6 +71,8 @@ pub struct ShadowArenaEntry {
     /// Authoritative range-level CPU/GPU ownership map over `[0, total_bytes)` (`#1066`).
     /// Starts 100% [`RangeOwner::Guest`] (empty `shadow_ranges`) on lazy creation or refresh.
     pub(super) ownership: Mutex<SlabOwnershipMap>,
+    /// Guest allocation origin, classified once after the entry is published.
+    pub(super) origin: OnceLock<GuestAllocationOrigin>,
 }
 
 /// Error returned when resolving a root descriptor against [`ShadowArenaOwner`].
@@ -498,7 +501,12 @@ pub(super) struct ShadowArenaQueryState {
     /// `ShadowArenaCore` while registered in [`ACTIVE_SHADOW_ARENAS`] because
     /// [`ShadowArenaOwner::drop`] unregisters under the write lock before dropping `core`.
     buffer_addrs: Weak<BufferAddressRegistry>,
+    /// Ever-promoted tiles keyed by `(guest base, shadowed length)`, kept after an entry is
+    /// retired. A leaf lock: never held with `state` or an entry's `ownership`.
+    pub(super) tile_history: Mutex<ShadowTileHistory>,
 }
+
+pub(super) type ShadowTileHistory = HashMap<(u64, u64), (GuestAllocationOrigin, Arc<TileBitmap>)>;
 
 impl ShadowArenaQueryState {
     fn new(buffer_addrs: Weak<BufferAddressRegistry>) -> Self {
@@ -507,6 +515,7 @@ impl ShadowArenaQueryState {
             live_slab_count: AtomicUsize::new(0),
             state: Mutex::new(ShadowArenaState::default()),
             buffer_addrs,
+            tile_history: Mutex::default(),
         }
     }
 }
@@ -525,6 +534,15 @@ static ACTIVE_SHADOW_ARENAS: OnceLock<RwLock<Vec<Weak<ShadowArenaQueryState>>>> 
 
 fn active_shadow_arenas() -> &'static RwLock<Vec<Weak<ShadowArenaQueryState>>> {
     ACTIVE_SHADOW_ARENAS.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+/// Every live device's query state, for the memory ledger walk.
+pub(super) fn live_shadow_arena_queries() -> Vec<Arc<ShadowArenaQueryState>> {
+    let Some(registry) = ACTIVE_SHADOW_ARENAS.get() else {
+        return Vec::new();
+    };
+    let guard = registry.read().unwrap_or_else(|p| p.into_inner());
+    guard.iter().filter_map(Weak::upgrade).collect()
 }
 
 fn register_active_shadow_arena(query: &Arc<ShadowArenaQueryState>) {
@@ -986,6 +1004,20 @@ impl ShadowArenaCore {
         }
 
         let entry_id = self.next_entry_id.fetch_add(1, Ordering::Relaxed);
+        let tiles = {
+            let mut history = self
+                .query
+                .tile_history
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let (_, bitmap) = history.entry((raw.base, eff_size)).or_insert_with(|| {
+                (
+                    GuestAllocationOrigin::Unknown,
+                    Arc::new(TileBitmap::new(raw.base, eff_size)),
+                )
+            });
+            TileRecord::attach(Arc::clone(bitmap))
+        };
         let new_entry = Arc::new(ShadowArenaEntry {
             entry_id,
             slab_id,
@@ -995,7 +1027,8 @@ impl ShadowArenaCore {
             slab_host_bda,
             chunks,
             total_bytes: eff_size,
-            ownership: Mutex::new(SlabOwnershipMap::new(eff_size)),
+            ownership: Mutex::new(SlabOwnershipMap::new(eff_size).with_tile_record(tiles)),
+            origin: OnceLock::new(),
         });
 
         let mut to_retire: Vec<(BufferId, u64)> = Vec::new();
@@ -1065,6 +1098,16 @@ impl ShadowArenaCore {
                 })
                 .unwrap_or(GuestAllocationOrigin::Unknown);
             self.origin_stats.record(origin, entry.total_bytes);
+            let _ = entry.origin.set(origin);
+            if let Some(slot) = self
+                .query
+                .tile_history
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get_mut(&(entry.guest_base, entry.total_bytes))
+            {
+                slot.0 = origin;
+            }
             if outcome_refreshed {
                 crate::trace::record_diag_shadow_refresh();
             }

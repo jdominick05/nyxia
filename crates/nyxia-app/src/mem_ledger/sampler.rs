@@ -1,0 +1,203 @@
+//! The background sampler thread and the weak handles it reads through.
+
+use std::io::Write as _;
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use gantry_host_api::HostGpu;
+use nyxia_d3d12::SessionHostGpu;
+use nyxia_hle::{GuestMemoryLedger, KernelContext};
+
+use crate::boot_summary::MemoryLedgerSummary;
+
+use super::fields::{LedgerInputs, Sample, build_sample};
+
+const ENV_VAR: &str = "NYXIA_MEM_LEDGER";
+const INTERVAL: Duration = Duration::from_secs(2);
+/// How long `stop` waits for the final sample. A walk can block on a lock held by a hung guest
+/// thread, and the ledger must never keep a timed-out session from ending.
+const STOP_WAIT: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct State {
+    stop: bool,
+    host: Option<Weak<SessionHostGpu>>,
+    /// Plain counters; holds nothing of the kernel context.
+    guest: Option<Arc<GuestMemoryLedger>>,
+    samples: u64,
+    last: Option<Sample>,
+    peak_private: Option<Sample>,
+}
+
+#[derive(Default)]
+struct Shared {
+    state: Mutex<State>,
+    wake: Condvar,
+}
+
+impl Shared {
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+/// Stops a [`MemLedger`] when dropped.
+pub(crate) struct StopOnDrop(Arc<MemLedger>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+/// Per-session memory ledger. The default value is disabled: no thread and no walks.
+#[derive(Default)]
+pub(crate) struct MemLedger {
+    shared: Arc<Shared>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl MemLedger {
+    /// Start sampling when `NYXIA_MEM_LEDGER=1`; `t_ms` counts from `session_started_at`.
+    pub(crate) fn from_env(session_started_at: Instant) -> Arc<Self> {
+        let enabled = std::env::var(ENV_VAR).is_ok_and(|v| v == "1");
+        Arc::new(if enabled {
+            Self::start(session_started_at, INTERVAL, |line| {
+                let mut err = std::io::stderr().lock();
+                let _ = writeln!(err, "{line}");
+                let _ = err.flush();
+            })
+        } else {
+            Self::default()
+        })
+    }
+
+    pub(super) fn start(
+        session_started_at: Instant,
+        interval: Duration,
+        emit: impl Fn(&str) + Send + 'static,
+    ) -> Self {
+        let shared = Arc::new(Shared::default());
+        let worker = Arc::clone(&shared);
+        let thread = std::thread::Builder::new()
+            .name("nyxia-mem-ledger".to_string())
+            .spawn(move || run(&worker, session_started_at, interval, &emit))
+            .ok();
+        Self {
+            shared,
+            thread: Mutex::new(thread),
+        }
+    }
+
+    pub(crate) fn attach_host(&self, host: &Arc<SessionHostGpu>) {
+        self.shared.state().host = Some(Arc::downgrade(host));
+    }
+
+    pub(crate) fn attach_guest(&self, kernel: &KernelContext) {
+        self.shared.state().guest = Some(kernel.guest_memory_ledger());
+    }
+
+    /// Take a final sample and join the thread. Call before the session is torn down; later
+    /// calls do nothing. A sample still blocked after [`STOP_WAIT`] is abandoned.
+    pub(crate) fn stop(&self) {
+        let thread = self.thread.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(thread) = thread {
+            self.shared.state().stop = true;
+            self.shared.wake.notify_all();
+            let deadline = Instant::now() + STOP_WAIT;
+            while !thread.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            // An unfinished thread is detached rather than joined.
+            if thread.is_finished() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// [`Self::stop`] when the returned guard is dropped.
+    pub(crate) fn stop_on_drop(self: &Arc<Self>) -> StopOnDrop {
+        StopOnDrop(Arc::clone(self))
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_running(&self) -> bool {
+        self.thread
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
+    }
+
+    /// The `summary.json` section, or `None` when disabled or nothing was sampled.
+    pub(crate) fn summary(&self) -> Option<MemoryLedgerSummary> {
+        let state = self.shared.state();
+        let last = state.last.as_ref()?;
+        Some(MemoryLedgerSummary {
+            samples: state.samples,
+            final_sample: last.to_summary(),
+            peak_private: state.peak_private.as_ref().unwrap_or(last).to_summary(),
+        })
+    }
+}
+
+impl std::fmt::Debug for MemLedger {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemLedger").finish_non_exhaustive()
+    }
+}
+
+impl Drop for MemLedger {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn run(shared: &Shared, started: Instant, interval: Duration, emit: &dyn Fn(&str)) {
+    loop {
+        // A stop requested before this sample makes it the final one.
+        let (stopping, host, guest) = {
+            let state = shared.state();
+            (state.stop, state.host.clone(), state.guest.clone())
+        };
+        let t_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let inputs = gather(host.as_ref(), guest.as_deref());
+        let sample = build_sample(t_ms, &inputs);
+        emit(&sample.line());
+        let mut state = shared.state();
+        state.samples += 1;
+        if state
+            .peak_private
+            .as_ref()
+            .is_none_or(|peak| sample.private_bytes >= peak.private_bytes)
+        {
+            state.peak_private = Some(sample.clone());
+        }
+        state.last = Some(sample);
+        if stopping {
+            break;
+        }
+        let _unused = shared
+            .wake
+            .wait_timeout_while(state, interval, |state| !state.stop)
+            .unwrap_or_else(|p| p.into_inner());
+    }
+}
+
+/// Read every source. No lock of this module is held, and the host is only upgraded here.
+fn gather(host: Option<&Weak<SessionHostGpu>>, guest: Option<&GuestMemoryLedger>) -> LedgerInputs {
+    let host = host.and_then(Weak::upgrade);
+    let detached = nyxia_hle::detached_guest_memory_snapshot();
+    LedgerInputs {
+        process: crate::perf_hud::query_process_memory_detail(),
+        vram: host.as_ref().and_then(|h| h.memory_budget_usage()),
+        host: host
+            .as_ref()
+            .map_or_else(Default::default, |h| h.resource_stats()),
+        d3d12: nyxia_d3d12::mem_ledger::snapshot_memory_ledger(),
+        guest: guest.map_or(detached, |g| g.snapshot().saturating_add(detached)),
+        sections: nyxia_os::section_ledger_snapshot(),
+        buffer_cpu_shadow_bytes: nyxia_d3d12::trace::resource_memory_profile_snapshot()
+            .buffer_cpu_shadow_bytes,
+    }
+}

@@ -2285,7 +2285,8 @@ impl UmaAutoImporter {
             let touches_physical = self.virtual_allocation_query.as_ref().is_some_and(|query| {
                 range_touches_physical_allocation(query, clamped_start, clamped_size)
             });
-            let Some(pin) = pinner.pin_readable(clamped_start_usize, clamped_size_usize) else {
+            let Some(pin) = pinner.pin_import_readable(clamped_start_usize, clamped_size_usize)
+            else {
                 drop(range_guard);
                 return Err("pin_failed");
             };
@@ -2308,6 +2309,8 @@ impl UmaAutoImporter {
             // multiples of `host_memory_import_alignment()`.
             match unsafe { self.host.import_host_buffer(&desc, clamped_start_usize) } {
                 Ok(buf_id) => {
+                    let mut range_guard = range_guard;
+                    range_guard.mark_guest_import();
                     imported.push(ImportedUmaSlab {
                         base: clamped_start,
                         size: clamped_size,
@@ -2437,7 +2440,12 @@ impl UmaAutoImporter {
         let use_transient_pin =
             force_transient_pin || range_touches_physical_allocation(query, fb_start, fb_size);
         // Pin readable BEFORE reading guest RAM or constructing `GuestVaSync`.
-        let Some(pin) = pinner.pin_readable(fb_start_usize, fb_size_usize) else {
+        let pinned = if use_transient_pin {
+            pinner.pin_readable(fb_start_usize, fb_size_usize)
+        } else {
+            pinner.pin_import_readable(fb_start_usize, fb_size_usize)
+        };
+        let Some(pin) = pinned else {
             return Err("pin_failed");
         };
         if !is_committed_readable_guest_range(query, fb_start, fb_size) {

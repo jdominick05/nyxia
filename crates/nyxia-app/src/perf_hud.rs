@@ -217,78 +217,137 @@ pub struct SystemMemorySnapshot {
     pub system_ram_total_bytes: Option<u64>,
 }
 
+/// `PROCESS_MEMORY_COUNTERS`.
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct ProcessMemoryCounters {
+    cb: u32,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+}
+
+#[cfg(windows)]
+fn windows_process_memory_counters() -> Option<ProcessMemoryCounters> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut std::ffi::c_void,
+            ppsmem_counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+
+    let mut pmc = ProcessMemoryCounters {
+        cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+        ..ProcessMemoryCounters::default()
+    };
+    // SAFETY: `pmc.cb` is initialized to the exact size of `PROCESS_MEMORY_COUNTERS`.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) } != 0;
+    ok.then_some(pmc)
+}
+
+#[cfg(windows)]
+fn windows_memory_status() -> Option<windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX>
+{
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    let mut status = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        dwMemoryLoad: 0,
+        ullTotalPhys: 0,
+        ullAvailPhys: 0,
+        ullTotalPageFile: 0,
+        ullAvailPageFile: 0,
+        ullTotalVirtual: 0,
+        ullAvailVirtual: 0,
+        ullAvailExtendedVirtual: 0,
+    };
+    // SAFETY: `status.dwLength` is initialized to the exact struct size as required by Win32.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
+    ok.then_some(status)
+}
+
+/// Process and system memory figures; unavailable values are `None`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProcessMemoryDetail {
+    /// Private commit charge (Windows `PagefileUsage`; Linux anonymous RSS plus swap).
+    pub private_bytes: Option<u64>,
+    pub working_set_bytes: Option<u64>,
+    /// Peak private commit charge (Windows only).
+    pub peak_private_bytes: Option<u64>,
+    pub peak_working_set_bytes: Option<u64>,
+    pub system_available_bytes: Option<u64>,
+    /// Commit the process can still charge before allocations fail.
+    pub commit_available_bytes: Option<u64>,
+}
+
+/// Query [`ProcessMemoryDetail`].
+#[must_use]
+pub fn query_process_memory_detail() -> ProcessMemoryDetail {
+    #[cfg(windows)]
+    {
+        let pmc = windows_process_memory_counters();
+        let status = windows_memory_status();
+        ProcessMemoryDetail {
+            private_bytes: pmc.as_ref().map(|p| p.pagefile_usage as u64),
+            working_set_bytes: pmc.as_ref().map(|p| p.working_set_size as u64),
+            peak_private_bytes: pmc.as_ref().map(|p| p.peak_pagefile_usage as u64),
+            peak_working_set_bytes: pmc.as_ref().map(|p| p.peak_working_set_size as u64),
+            system_available_bytes: status.as_ref().map(|s| s.ullAvailPhys),
+            commit_available_bytes: status.as_ref().map(|s| s.ullAvailPageFile),
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").ok();
+        let meminfo = std::fs::read_to_string("/proc/meminfo").ok();
+        let field = |text: &Option<String>, key: &str| {
+            text.as_deref()?
+                .lines()
+                .find_map(|line| line.strip_prefix(key))
+                .and_then(parse_proc_kib_to_bytes)
+        };
+        ProcessMemoryDetail {
+            private_bytes: status.as_deref().and_then(parse_proc_status_commit_bytes),
+            working_set_bytes: field(&status, "VmRSS:"),
+            peak_private_bytes: None,
+            peak_working_set_bytes: field(&status, "VmHWM:"),
+            system_available_bytes: field(&meminfo, "MemAvailable:"),
+            commit_available_bytes: field(&meminfo, "CommitLimit:")
+                .zip(field(&meminfo, "Committed_AS:"))
+                .map(|(limit, used)| limit.saturating_sub(used)),
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        ProcessMemoryDetail::default()
+    }
+}
+
 /// Query host system and process RAM usage without adding new crates.
 #[must_use]
 pub fn query_memory_snapshot() -> SystemMemorySnapshot {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-
-        #[repr(C)]
-        struct ProcessMemoryCounters {
-            cb: u32,
-            page_fault_count: u32,
-            peak_working_set_size: usize,
-            working_set_size: usize,
-            quota_peak_paged_pool_usage: usize,
-            quota_paged_pool_usage: usize,
-            quota_peak_non_paged_pool_usage: usize,
-            quota_non_paged_pool_usage: usize,
-            pagefile_usage: usize,
-            peak_pagefile_usage: usize,
-        }
-
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GetCurrentProcess() -> *mut std::ffi::c_void;
-            fn K32GetProcessMemoryInfo(
-                process: *mut std::ffi::c_void,
-                ppsmem_counters: *mut ProcessMemoryCounters,
-                cb: u32,
-            ) -> i32;
-        }
-
-        let mut status = MEMORYSTATUSEX {
-            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
-            dwMemoryLoad: 0,
-            ullTotalPhys: 0,
-            ullAvailPhys: 0,
-            ullTotalPageFile: 0,
-            ullAvailPageFile: 0,
-            ullTotalVirtual: 0,
-            ullAvailVirtual: 0,
-            ullAvailExtendedVirtual: 0,
-        };
-        // SAFETY: `status.dwLength` is initialized to the exact struct size as required by Win32.
-        let ok = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
-        let (used, total) = if ok && status.ullTotalPhys > 0 {
-            (
+        let (used, total) = match windows_memory_status() {
+            Some(status) if status.ullTotalPhys > 0 => (
                 Some(status.ullTotalPhys.saturating_sub(status.ullAvailPhys)),
                 Some(status.ullTotalPhys),
-            )
-        } else {
-            (None, None)
+            ),
+            _ => (None, None),
         };
-
-        let mut pmc = ProcessMemoryCounters {
-            cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
-            page_fault_count: 0,
-            peak_working_set_size: 0,
-            working_set_size: 0,
-            quota_peak_paged_pool_usage: 0,
-            quota_paged_pool_usage: 0,
-            quota_peak_non_paged_pool_usage: 0,
-            quota_non_paged_pool_usage: 0,
-            pagefile_usage: 0,
-            peak_pagefile_usage: 0,
-        };
-        // SAFETY: `pmc.cb` is initialized to the exact size of `PROCESS_MEMORY_COUNTERS`.
-        let proc_ok =
-            unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) } != 0;
-        let process_ram_bytes = proc_ok.then_some(pmc.working_set_size as u64);
-
         SystemMemorySnapshot {
-            process_ram_bytes,
+            process_ram_bytes: windows_process_memory_counters()
+                .map(|pmc| pmc.working_set_size as u64),
             system_ram_used_bytes: used,
             system_ram_total_bytes: total,
         }
@@ -387,45 +446,7 @@ fn parse_proc_status_commit_bytes(status: &str) -> Option<u64> {
 pub fn query_host_commit_bytes() -> Option<u64> {
     #[cfg(windows)]
     {
-        #[repr(C)]
-        struct ProcessMemoryCounters {
-            cb: u32,
-            page_fault_count: u32,
-            peak_working_set_size: usize,
-            working_set_size: usize,
-            quota_peak_paged_pool_usage: usize,
-            quota_paged_pool_usage: usize,
-            quota_peak_non_paged_pool_usage: usize,
-            quota_non_paged_pool_usage: usize,
-            pagefile_usage: usize,
-            peak_pagefile_usage: usize,
-        }
-
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GetCurrentProcess() -> *mut std::ffi::c_void;
-            fn K32GetProcessMemoryInfo(
-                process: *mut std::ffi::c_void,
-                ppsmem_counters: *mut ProcessMemoryCounters,
-                cb: u32,
-            ) -> i32;
-        }
-
-        let mut pmc = ProcessMemoryCounters {
-            cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
-            page_fault_count: 0,
-            peak_working_set_size: 0,
-            working_set_size: 0,
-            quota_peak_paged_pool_usage: 0,
-            quota_paged_pool_usage: 0,
-            quota_peak_non_paged_pool_usage: 0,
-            quota_non_paged_pool_usage: 0,
-            pagefile_usage: 0,
-            peak_pagefile_usage: 0,
-        };
-        // SAFETY: `pmc.cb` is initialized to the exact size of `PROCESS_MEMORY_COUNTERS`.
-        let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) } != 0;
-        ok.then_some(pmc.pagefile_usage as u64)
+        windows_process_memory_counters().map(|pmc| pmc.pagefile_usage as u64)
     }
     #[cfg(target_os = "linux")]
     {
