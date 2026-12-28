@@ -31,7 +31,7 @@ const HUD_UPDATE_INTERVAL: Duration = Duration::from_millis(100);
 const PILL_UPDATE_INTERVAL: Duration = Duration::from_millis(50);
 /// Minimum elapsed guest `Present` stall duration before the compilation pill shifts into calm
 /// warm-amber stall feedback (`MM:SS` elapsed clock + reassurance sub-line).
-const COMPILATION_PILL_STALL_FEEDBACK_THRESHOLD: Duration = Duration::from_secs(3);
+pub(crate) const COMPILATION_PILL_STALL_FEEDBACK_THRESHOLD: Duration = Duration::from_secs(3);
 /// Calm Concept B warm amber used for stall feedback and warning telemetry values.
 const AMBER_WARN: [u8; 4] = [245, 158, 11, 255];
 
@@ -1111,7 +1111,7 @@ pub(crate) fn rasterize_compilation_pill_layer(
 
     let dark = palette.for_dark_overlay();
     let scale = overlay_pixel_scale(surface_w, surface_h);
-    let corner_r = 6 * scale;
+    let corner_r = 0;
     let border_px = if scale >= 3 { 2 } else { 1 };
     let pad_x = 12 * scale;
     let pad_top = 8 * scale;
@@ -1213,16 +1213,18 @@ pub(crate) fn rasterize_compilation_pill_layer(
     let right_x = (card_w.saturating_sub(pad_x)) as i32;
     let mut cur_y = pad_top as i32;
 
-    // Pulsing AA glow dot optically centered against cap height (rows 0..=6)
-    let dot_cx = left_x as f32 + (dot_d as f32) * 0.5;
-    let dot_cy = cur_y as f32 + ((7 * scale) as f32) * 0.5;
-    canvas.fill_glow_dot(
-        dot_cx,
-        dot_cy,
-        (2.5 * scale as f32).max(1.5),
-        (5.6 * scale as f32).max(3.2),
+    // Pulsing square pixel-art indicator optically centered against cap height (rows 0..=6)
+    let dot_y = cur_y + ((7 * scale).saturating_sub(dot_d) / 2) as i32;
+    let halo_color = [accent_rgb[0], accent_rgb[1], accent_rgb[2], halo_alpha];
+    canvas.fill_rect(left_x, dot_y, dot_d as i32, dot_d as i32, halo_color);
+    let core_d = (4 * scale).min(dot_d).max(1);
+    let core_inset = ((dot_d.saturating_sub(core_d)) / 2) as i32;
+    canvas.fill_rect(
+        left_x + core_inset,
+        dot_y + core_inset,
+        core_d as i32,
+        core_d as i32,
         dot_color,
-        halo_alpha,
     );
 
     let text_x = left_x + text_indent as i32;
@@ -1240,11 +1242,11 @@ pub(crate) fn rasterize_compilation_pill_layer(
         canvas.draw_text(text_x, cur_y, note, scale, stall_note_color);
     }
 
-    // Concept B `2px * scale` bottom-edge sweeping shimmer track inset cleanly inside the corners.
-    let bar_inset_x = corner_r.min(card_w / 3);
+    // Sharp pixel-art `2px * scale` bottom-edge sweeping shimmer track inset inside the border.
+    let bar_inset_x = border_px.min(card_w / 3);
     let bar_w = card_w.saturating_sub(bar_inset_x * 2).max(1) as i32;
     let bar_y = card_h.saturating_sub(border_px + bar_h) as i32;
-    let bar_r = (bar_h as f32 * 0.5).max(1.0);
+    let bar_r = 0.0;
     let (s, e) = indeterminate_sweep_span(time_secs, 0.34);
     canvas.draw_shimmer_track(
         bar_inset_x as i32,
@@ -1729,6 +1731,20 @@ mod tests {
         let max_alpha =
             |l: &NativeOverlayLayer| l.rgba8.chunks_exact(4).map(|p| p[3]).max().unwrap_or(0);
         assert!(max_alpha(&full) >= 200);
+        // #1080: sharp pixel-art card corners must be opaque (no rounded transparent corner cutouts).
+        for (cx, cy) in [
+            (0, 0),
+            (full.width - 1, 0),
+            (0, full.height - 1),
+            (full.width - 1, full.height - 1),
+        ] {
+            let idx = ((cy * full.width + cx) * 4 + 3) as usize;
+            assert!(
+                full.rgba8[idx] >= 200,
+                "compilation pill corner ({cx}, {cy}) must be opaque, got alpha {}",
+                full.rgba8[idx]
+            );
+        }
         assert!(max_alpha(&half) <= 130 && max_alpha(&half) >= 100);
         assert_ne!(
             full.rgba8, moved.rgba8,

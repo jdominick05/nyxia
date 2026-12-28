@@ -387,19 +387,19 @@ fn scale_color_alpha(color: Color32, alpha: f32) -> Color32 {
     color.gamma_multiply(alpha.clamp(0.0, 1.0))
 }
 
-/// Paint a slim rounded activity bar, either sweeping across `sweep_span` (indeterminate)
-/// or filled solidly across the full track when `sweep_span` is `None`.
-fn paint_activity_bar(
+/// Paint a slim activity bar with an explicit corner radius, either sweeping across `sweep_span`
+/// (indeterminate) or filled solidly across the full track when `sweep_span` is `None`.
+fn paint_activity_bar_with_radius(
     ui: &mut egui::Ui,
     width: f32,
     height: f32,
+    radius: CornerRadius,
     track_color: Color32,
     fill_color: Color32,
     sweep_span: Option<(f32, f32)>,
 ) {
     let (rect, _resp) =
         ui.allocate_exact_size(Vec2::new(width.max(1.0), height.max(1.0)), Sense::hover());
-    let radius = CornerRadius::same(((height * 0.5).ceil() as u8).max(1));
     let painter = ui.painter();
     painter.rect_filled(rect, radius, track_color);
     let fill_rect = match sweep_span {
@@ -416,6 +416,28 @@ fn paint_activity_bar(
     if fill_rect.width() > 0.0 {
         painter.rect_filled(fill_rect, radius, fill_color);
     }
+}
+
+/// Paint a slim rounded activity bar, either sweeping across `sweep_span` (indeterminate)
+/// or filled solidly across the full track when `sweep_span` is `None`.
+fn paint_activity_bar(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    track_color: Color32,
+    fill_color: Color32,
+    sweep_span: Option<(f32, f32)>,
+) {
+    let radius = CornerRadius::same(((height * 0.5).ceil() as u8).max(1));
+    paint_activity_bar_with_radius(
+        ui,
+        width,
+        height,
+        radius,
+        track_color,
+        fill_color,
+        sweep_span,
+    );
 }
 
 /// Live progress snapshot displayed by [`render_startup_pipeline_screen`].
@@ -2304,11 +2326,24 @@ pub fn compilation_pill_detail_lines(
 /// palette and `"Compiling shaders…"` headline throughout its entire display life (including
 /// fade-out). The numeric lines reflect completed creations (`prepared`/`created`), kept on
 /// separate lines and omitted whenever a counter's burst delta is zero.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn render_compilation_pill(
     ctx: &egui::Context,
     session_id: u64,
     palette: &ThemePalette,
     pill: &CompilationPillState,
+) {
+    render_compilation_pill_with_stall(ctx, session_id, palette, pill, None);
+}
+
+/// Render the live bottom-left shader compilation pill with optional frame-stall feedback
+/// matching `native_overlay::rasterize_compilation_pill_layer`.
+pub(crate) fn render_compilation_pill_with_stall(
+    ctx: &egui::Context,
+    session_id: u64,
+    palette: &ThemePalette,
+    pill: &CompilationPillState,
+    frame_stall: Option<Duration>,
 ) {
     let alpha = pill.fade_alpha.clamp(0.0, 1.0);
     if alpha <= 0.0 {
@@ -2321,15 +2356,29 @@ pub(crate) fn render_compilation_pill(
         .interactable(false)
         .anchor(Align2::LEFT_BOTTOM, Vec2::new(16.0, -16.0))
         .show(ctx, |ui| {
-            render_compilation_pill_card(ui, palette, pill, time_secs);
+            render_compilation_pill_card_with_stall(ui, palette, pill, frame_stall, time_secs);
         });
 }
 
-/// Render the calm Concept B compilation pill card body inside `ui`.
+/// Render the sharp pixel-art compilation pill card body inside `ui`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn render_compilation_pill_card(
     ui: &mut egui::Ui,
     palette: &ThemePalette,
     pill: &CompilationPillState,
+    time_secs: f64,
+) {
+    render_compilation_pill_card_with_stall(ui, palette, pill, None, time_secs);
+}
+
+/// Render the sharp pixel-art compilation pill card body inside `ui`, matching
+/// `native_overlay::rasterize_compilation_pill_layer` (sharp corners, square pulsing indicator,
+/// monospace typography, sharp sweeping progress track, and amber stall feedback).
+pub(crate) fn render_compilation_pill_card_with_stall(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    pill: &CompilationPillState,
+    frame_stall: Option<Duration>,
     time_secs: f64,
 ) {
     let alpha = pill.fade_alpha.clamp(0.0, 1.0);
@@ -2338,37 +2387,54 @@ pub(crate) fn render_compilation_pill_card(
     }
 
     let dark = palette.for_dark_overlay();
-    let fill_base = Color32::from_rgba_unmultiplied(13, 15, 19, 232);
-    let border_base = Color32::from_rgba_unmultiplied(255, 255, 255, 28);
+    let stalled_dur = if pill.active {
+        frame_stall
+            .filter(|&d| d >= crate::native_overlay::COMPILATION_PILL_STALL_FEEDBACK_THRESHOLD)
+    } else {
+        None
+    };
+    let is_stalled = stalled_dur.is_some();
+    let amber_warn = Color32::from_rgb(245, 158, 11);
+
+    let fill_base = Color32::from_rgba_unmultiplied(13, 15, 19, 230);
+    let border_base = Color32::from_rgba_unmultiplied(255, 255, 255, 32);
     let headline_base = dark.text_primary;
-    let detail_base = Color32::from_rgb(148, 158, 174);
-    let bar_fill_base = dark.accent;
-    let bar_track_base = Color32::from_rgba_unmultiplied(255, 255, 255, 22);
+    let detail_base = Color32::from_rgb(154, 166, 184);
+    let stall_note_base = Color32::from_rgb(218, 192, 148);
+    let accent_bright_base = if is_stalled {
+        amber_warn
+    } else {
+        dark.accent_bright
+    };
+    let bar_fill_base = if is_stalled { amber_warn } else { dark.accent };
+    let bar_track_base = Color32::from_rgba_unmultiplied(255, 255, 255, 20);
 
     let fill = scale_color_alpha(fill_base, alpha);
     let border = scale_color_alpha(border_base, alpha);
     let headline_color = scale_color_alpha(headline_base, alpha);
     let detail_color = scale_color_alpha(detail_base, alpha);
+    let stall_note_color = scale_color_alpha(stall_note_base, alpha);
     let bar_fill = scale_color_alpha(bar_fill_base, alpha);
     let bar_track = scale_color_alpha(bar_track_base, alpha);
 
     let pulse = 0.55 + 0.45 * (0.5 + 0.5 * (time_secs * 5.0).sin()) as f32;
-    let dot_color = scale_color_alpha(dark.accent_bright, alpha * pulse);
-    let halo_color = scale_color_alpha(dark.accent_bright, alpha * pulse * 0.25);
-    let rate_color = scale_color_alpha(dark.accent_bright, alpha);
+    let dot_color = scale_color_alpha(accent_bright_base, alpha * pulse);
+    let halo_color = scale_color_alpha(accent_bright_base, alpha * pulse * 0.25);
+    let badge_color = scale_color_alpha(accent_bright_base, alpha);
     let headline = "Compiling shaders…";
-    let rate_suffix = if pill.active {
-        format_pill_rate_suffix(pill.psos_per_sec)
+    let right_badge = if pill.active {
+        format_pill_rate_suffix(pill.psos_per_sec).or_else(|| stalled_dur.map(format_elapsed_mm_ss))
     } else {
         None
     };
+    let stall_note = is_stalled.then_some("Large shader in progress…");
     let sweep = Some(indeterminate_sweep_span(time_secs, 0.34));
 
     let pill_inner_w = COMPILATION_PILL_MIN_WIDTH.max(268.0);
     egui::Frame::NONE
         .fill(fill)
         .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(9))
+        .corner_radius(CornerRadius::ZERO)
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.vertical(|ui| {
@@ -2378,18 +2444,20 @@ pub(crate) fn render_compilation_pill_card(
                     ui.set_width(pill_inner_w);
                     ui.spacing_mut().item_spacing.x = 7.0;
                     let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                    let center = dot_rect.center();
-                    ui.painter().circle_filled(center, 5.0, halo_color);
-                    ui.painter().circle_filled(center, 3.0, dot_color);
+                    let core_rect = Rect::from_center_size(dot_rect.center(), Vec2::splat(6.0));
+                    ui.painter()
+                        .rect_filled(dot_rect, CornerRadius::ZERO, halo_color);
+                    ui.painter()
+                        .rect_filled(core_rect, CornerRadius::ZERO, dot_color);
                     ui.label(
                         egui::RichText::new(headline)
-                            .font(FontId::proportional(12.0))
+                            .font(FontId::monospace(12.0))
                             .strong()
                             .color(headline_color),
                     );
-                    if let Some(rate) = rate_suffix {
+                    if let Some(badge) = right_badge {
                         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(theme::text_mono_value(rate).strong().color(rate_color));
+                            ui.label(theme::text_mono_value(badge).strong().color(badge_color));
                         });
                     }
                 });
@@ -2404,8 +2472,22 @@ pub(crate) fn render_compilation_pill_card(
                         ui.label(theme::text_mono_caption(line).color(detail_color));
                     });
                 }
+                if let Some(note) = stall_note {
+                    ui.horizontal(|ui| {
+                        ui.add_space(17.0);
+                        ui.label(theme::text_mono_caption(note).color(stall_note_color));
+                    });
+                }
                 ui.add_space(3.0);
-                paint_activity_bar(ui, pill_inner_w, 3.0, bar_track, bar_fill, sweep);
+                paint_activity_bar_with_radius(
+                    ui,
+                    pill_inner_w,
+                    3.0,
+                    CornerRadius::ZERO,
+                    bar_track,
+                    bar_fill,
+                    sweep,
+                );
             });
         });
 }
@@ -2831,6 +2913,76 @@ mod tests {
         assert!(
             max_shape_w >= COMPILATION_PILL_MIN_WIDTH && max_shape_w < 600.0,
             "unexpected pill width: {max_shape_w}"
+        );
+
+        // #1080: egui fallback pill must use sharp pixel-art styling (zero corner radius on
+        // card, square indicator dot, and progress bar; zero circular shapes).
+        fn assert_sharp_pixel_art_shapes(shape: &egui::Shape, rect_count: &mut usize) {
+            match shape {
+                egui::Shape::Rect(r) => {
+                    *rect_count += 1;
+                    assert_eq!(
+                        r.corner_radius,
+                        CornerRadius::ZERO,
+                        "compilation pill rect must have sharp corners: {:?}",
+                        r.corner_radius
+                    );
+                }
+                egui::Shape::Circle(c) => {
+                    panic!("compilation pill must use square pixel indicator, found circle: {c:?}");
+                }
+                egui::Shape::Vec(children) => {
+                    for child in children {
+                        assert_sharp_pixel_art_shapes(child, rect_count);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut rect_count = 0usize;
+        for clipped in &active_out.shapes {
+            assert_sharp_pixel_art_shapes(&clipped.shape, &mut rect_count);
+        }
+        assert!(
+            rect_count >= 4,
+            "expected card, square dot halo/core, and progress track/fill rects (found {rect_count})"
+        );
+
+        // Stall feedback on the egui fallback path matches the native overlay treatment.
+        let stalled_pill = CompilationPillState {
+            psos_per_sec: None,
+            ..active_pill
+        };
+        let mut stall_warm = ctx.run_pass(raw_input.clone(), |c| {
+            render_compilation_pill_with_stall(
+                c,
+                99,
+                &dark,
+                &stalled_pill,
+                Some(Duration::from_secs(14)),
+            );
+        });
+        stall_warm.textures_delta.clear();
+        let mut stall_out = ctx.run_pass(raw_input.clone(), |c| {
+            render_compilation_pill_with_stall(
+                c,
+                99,
+                &dark,
+                &stalled_pill,
+                Some(Duration::from_secs(14)),
+            );
+        });
+        stall_out.textures_delta.clear();
+        let mut stall_texts = Vec::new();
+        let mut stall_rects = 0usize;
+        for clipped in &stall_out.shapes {
+            collect_shape_texts(&clipped.shape, &mut stall_texts);
+            assert_sharp_pixel_art_shapes(&clipped.shape, &mut stall_rects);
+        }
+        let stall_joined = stall_texts.join("\n");
+        assert!(
+            stall_joined.contains("Large shader in progress…") && stall_joined.contains("00:14"),
+            "missing stall reassurance/elapsed badge:\n{stall_joined}"
         );
 
         // Fading pill mid-fade (both dark and light themes): keeps the same calm dark-slate

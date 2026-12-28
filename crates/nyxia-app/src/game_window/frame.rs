@@ -19,8 +19,9 @@ use crate::native_surface::{
     evaluate_native_present_gate,
 };
 use crate::overlay::{
-    self, OverlayParams, StartupPipelineProgress, ToastNotification, render_compilation_pill,
-    render_in_game_overlay, render_startup_pipeline_screen, render_toast,
+    self, OverlayParams, StartupPipelineProgress, ToastNotification,
+    render_compilation_pill_with_stall, render_in_game_overlay, render_startup_pipeline_screen,
+    render_toast,
 };
 use crate::perf_hud::{
     PerfHudSnapshot, fssm_counters_delta, query_memory_snapshot, render_perf_hud,
@@ -888,7 +889,16 @@ pub fn show_launch_viewports(
                     );
                 }
                 if let Some(pill) = compilation_pill {
-                    render_compilation_pill(vp_ctx, win.session_id, palette, &pill);
+                    let frame_stall = win
+                        .startup_pipeline_tracker
+                        .time_since_last_frame_advance(tracker_now);
+                    render_compilation_pill_with_stall(
+                        vp_ctx,
+                        win.session_id,
+                        palette,
+                        &pill,
+                        frame_stall,
+                    );
                     vp_ctx.request_repaint_after(Duration::from_millis(66));
                 }
             }
