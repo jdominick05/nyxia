@@ -61,6 +61,9 @@ pub(crate) fn format_usage_journal_load_diagnostic(
 /// Default interval between background usage journal checkpoint writes.
 pub(crate) const USAGE_JOURNAL_CHECKPOINT_INTERVAL: Duration = SHADER_CACHE_CHECKPOINT_INTERVAL;
 
+/// Short coalesce debounce applied after a slow (`>=1s`) demand compile requests an urgent flush.
+pub(crate) const USAGE_JOURNAL_URGENT_DEBOUNCE: Duration = Duration::from_millis(250);
+
 /// Atomically persist the journal when something changed since the last checkpoint.
 ///
 /// Returns `Ok(true)` when a file was written. A failed write re-marks the journal dirty so the
@@ -122,7 +125,23 @@ impl UsageJournalSaver {
     where
         W: FnMut(&str) + Send + 'static,
     {
+        Self::with_intervals(path, journal, interval, USAGE_JOURNAL_URGENT_DEBOUNCE, warn)
+    }
+
+    /// Construct a saver with explicit periodic checkpoint and urgent slow-demand debounce
+    /// intervals (also used by unit tests).
+    pub(crate) fn with_intervals<W>(
+        path: PathBuf,
+        journal: Arc<nyxia_d3d12::PipelineUsageJournal>,
+        interval: Duration,
+        urgent_debounce: Duration,
+        warn: W,
+    ) -> Self
+    where
+        W: FnMut(&str) + Send + 'static,
+    {
         let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
+        journal.register_urgent_flush_signal(Arc::clone(&stop_signal));
         let bg_path = path.clone();
         let bg_journal = Arc::clone(&journal);
         let bg_stop = Arc::clone(&stop_signal);
@@ -135,12 +154,37 @@ impl UsageJournalSaver {
                     if *stopped {
                         break;
                     }
+                    if bg_journal.has_urgent_flush() {
+                        let (guard, _) = cvar
+                            .wait_timeout(stopped, urgent_debounce)
+                            .unwrap_or_else(|p| p.into_inner());
+                        stopped = guard;
+                        if *stopped {
+                            break;
+                        }
+                        bg_journal.clear_urgent_flush();
+                        drop(stopped);
+                        match checkpoint_usage_journal(&bg_path, &bg_journal) {
+                            Ok(true) => bg_journal.record_slow_demand_flush(),
+                            Ok(false) => {}
+                            Err(_) => {
+                                eprintln!(
+                                    "[nyxia-pipeline-usage] warning: urgent checkpoint save failed"
+                                );
+                            }
+                        }
+                        stopped = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        continue;
+                    }
                     let (guard, wait_res) = cvar
                         .wait_timeout(stopped, interval)
                         .unwrap_or_else(|p| p.into_inner());
                     stopped = guard;
                     if *stopped {
                         break;
+                    }
+                    if bg_journal.has_urgent_flush() {
+                        continue;
                     }
                     if !wait_res.timed_out() || !bg_journal.is_dirty() {
                         continue;
@@ -164,6 +208,7 @@ impl UsageJournalSaver {
     }
 
     fn stop_checkpoint_thread(&mut self) {
+        self.journal.clear_urgent_flush_signal();
         let (lock, cvar) = &*self.stop_signal;
         *lock.lock().unwrap_or_else(|p| p.into_inner()) = true;
         cvar.notify_all();
@@ -448,6 +493,40 @@ mod usage_journal_tests {
         );
         assert!(slots.flush_and_wait(None, Duration::from_secs(20)));
         assert!(path.is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn urgent_slow_demand_flush_persists_quickly_in_v2_format() {
+        let dir = unique_temp_dir("urgent");
+        let path = dir.join("u.pipeline_usage.bin");
+        let journal = Arc::new(nyxia_d3d12::PipelineUsageJournal::empty(16));
+        let saver = UsageJournalSaver::with_intervals(
+            path.clone(),
+            Arc::clone(&journal),
+            Duration::from_secs(30),
+            Duration::from_millis(50),
+            |_| {},
+        );
+        let started = std::time::Instant::now();
+        assert!(journal.record_bind(key(42), UsageStage::Compute));
+        journal.notify_urgent_flush();
+
+        let deadline = started + Duration::from_secs(2);
+        while journal.slow_demand_flushes() == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(journal.slow_demand_flushes(), 1);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "urgent slow-demand flush must complete well before the 30s periodic interval"
+        );
+        let decoded = nyxia_d3d12::decode_usage_file(&fs::read(&path).unwrap())
+            .expect("saved file must stay valid pipeline_usage.bin v2 format");
+        assert_eq!(decoded.entries.len(), 1);
+        assert_eq!(decoded.entries[0].key.digest, [42; 32]);
+        assert!(!journal.is_dirty());
+        drop(saver);
         let _ = fs::remove_dir_all(&dir);
     }
 }

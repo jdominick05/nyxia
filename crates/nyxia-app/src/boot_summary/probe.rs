@@ -170,6 +170,9 @@ pub(crate) struct BootProbeSummary {
     /// `ShadowArena` range-ownership and pre-submit copy flush telemetry (`#1095`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) shadow_ownership: Option<ShadowOwnershipSummary>,
+    /// PSO creation-to-first-bind lead-time and heavy-gate telemetry (`#1099`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pso_lead_time: Option<super::pso_lead_time::PsoLeadTimeSummary>,
 }
 
 impl BootProbeSummary {
@@ -231,6 +234,7 @@ impl BootProbeSummary {
             shadow_slabs_by_origin: None,
             vram_residency: None,
             shadow_ownership: None,
+            pso_lead_time: None,
         }
     }
 }

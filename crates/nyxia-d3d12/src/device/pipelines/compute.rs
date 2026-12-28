@@ -119,7 +119,12 @@ pub(in crate::device) unsafe fn create_compute_pipeline_state_object_with_budget
                 ordinal,
             );
             // A racing create may still win the intern; `intern` re-checks under its lock.
-            candidate.intern_with_usage(&dev.state.compute_pso_registry, dev.state.usage_journal())
+            candidate.intern_with_telemetry(
+                &dev.state.compute_pso_registry,
+                dev.state.usage_journal(),
+                Some(&dev.state.lead_time),
+                Some(&dev.state.heavy_gate),
+            )
         }
     };
 

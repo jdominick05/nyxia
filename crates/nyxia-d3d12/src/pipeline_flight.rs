@@ -212,6 +212,24 @@ impl<K: Eq + Hash + Clone, V: Clone> SingleFlightMap<K, V> {
     where
         F: FnOnce() -> GpuResult<V>,
     {
+        self.get_or_materialize_with_block_hook(key, |_| (), create)
+    }
+
+    /// Like [`Self::get_or_materialize`], invoking `on_block(is_leader)` only when the caller
+    /// must either wait on an in-flight compile (`is_leader == false`) or run `create` itself
+    /// (`is_leader == true`). The returned RAII guard is held strictly for the blocking wait or
+    /// compile (including on panic or error) and is **never** called on ready hits or latched
+    /// failures.
+    pub(crate) fn get_or_materialize_with_block_hook<F, B, G>(
+        &self,
+        key: K,
+        on_block: B,
+        create: F,
+    ) -> GpuResult<(V, FlightRole)>
+    where
+        F: FnOnce() -> GpuResult<V>,
+        B: FnOnce(bool) -> G,
+    {
         let slot = {
             let mut state = self.lock_state();
             if let Some(value) = state.ready.get(&key) {
@@ -223,12 +241,14 @@ impl<K: Eq + Hash + Clone, V: Clone> SingleFlightMap<K, V> {
             if let Some(slot) = state.in_flight.get(&key) {
                 let slot = Arc::clone(slot);
                 drop(state);
+                let _block_guard = on_block(false);
                 return slot.wait().map(|value| (value, FlightRole::Waited));
             }
             let slot = Arc::new(InFlightSlot::new());
             state.in_flight.insert(key.clone(), Arc::clone(&slot));
             slot
         };
+        let _block_guard = on_block(true);
         let leader = LeaderGuard {
             map: self,
             key,

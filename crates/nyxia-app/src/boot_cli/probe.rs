@@ -331,6 +331,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
         nyxia_d3d12::begin_rt_timestamps_session();
         nyxia_d3d12::begin_bvh_telemetry_session();
         nyxia_d3d12::begin_bvh_validation_session();
+        nyxia_d3d12::begin_pso_lead_time_session();
     }
     let mut rt_timestamps_guard = super::summary::RtTimestampsGuard {
         enabled: capture_telemetry,
@@ -1387,6 +1388,8 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
                     }
                 }),
                 shadow_ownership: None,
+                pso_lead_time: nyxia_d3d12::snapshot_global_pso_lead_time()
+                    .map(|s| crate::boot_summary::PsoLeadTimeSummary::from_snapshot(&s)),
             };
             if let Some(path) = opts.summary_json {
                 write_summary_json(path, &summary)?;

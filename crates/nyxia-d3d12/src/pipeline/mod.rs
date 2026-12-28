@@ -35,7 +35,8 @@ pub(crate) use state::{
 #[allow(unused_imports)]
 pub(crate) use template::{CreatedGraphicsPipeline, create_host_graphics_pipeline};
 pub(crate) use template::{
-    GraphicsPipelineState, MaterializeKind, create_host_mesh_pipeline, note_fresh_deferred_failure,
+    GraphicsPipelineState, MaterializeKind, create_host_mesh_pipeline_timed,
+    note_fresh_deferred_failure,
 };
 pub use template::{
     GraphicsPipelineTemplate, GraphicsVariantCache, ID3D12PipelineStateVtbl, PipelineKind,

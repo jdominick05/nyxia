@@ -104,6 +104,7 @@ impl CliLaunchState {
         nyxia_d3d12::begin_rt_timestamps_session();
         nyxia_d3d12::begin_bvh_validation_session();
         nyxia_d3d12::begin_bvh_telemetry_session();
+        nyxia_d3d12::begin_pso_lead_time_session();
 
         Self {
             timeout_ms: req.timeout_ms,
@@ -136,6 +137,7 @@ pub(crate) struct PreStopRtDiagnostics {
     pub(crate) bvh_telemetry: Option<crate::boot_summary::BvhTelemetrySummary>,
     pub(crate) bvh_validation: Option<crate::boot_summary::BvhValidationSummary>,
     pub(crate) bvh_traversal_validate: Option<crate::boot_summary::BvhTraversalValidateSummary>,
+    pub(crate) pso_lead_time: Option<crate::boot_summary::PsoLeadTimeSummary>,
 }
 
 fn snapshot_pre_stop_rt_diagnostics() -> PreStopRtDiagnostics {
@@ -151,11 +153,14 @@ fn snapshot_pre_stop_rt_diagnostics() -> PreStopRtDiagnostics {
     let bvh_traversal_validate = (!bvh_trav_snap.is_empty()
         || nyxia_d3d12::rt_diag_validate_env_enabled())
     .then(|| crate::boot_summary::BvhTraversalValidateSummary::from_snapshot(&bvh_trav_snap));
+    let pso_lead_time = nyxia_d3d12::snapshot_global_pso_lead_time()
+        .map(|s| crate::boot_summary::PsoLeadTimeSummary::from_snapshot(&s));
     PreStopRtDiagnostics {
         rt_timestamps,
         bvh_telemetry,
         bvh_validation,
         bvh_traversal_validate,
+        pso_lead_time,
     }
 }
 
@@ -296,6 +301,7 @@ pub(crate) fn build_launch_probe_summary(
         shadow_slabs_by_origin: rebar_telemetry.shadow_slabs_by_origin,
         vram_residency: rebar_telemetry.vram_residency,
         shadow_ownership: rebar_telemetry.shadow_ownership,
+        pso_lead_time: rt_diagnostics.pso_lead_time,
     }
 }
 
@@ -775,10 +781,12 @@ mod tests {
                 blas_reachable_tri_nodes: 3,
                 ..Default::default()
             }),
+            pso_lead_time: None,
         };
         nyxia_d3d12::begin_rt_timestamps_session();
         nyxia_d3d12::begin_bvh_validation_session();
         nyxia_d3d12::begin_bvh_telemetry_session();
+        nyxia_d3d12::begin_pso_lead_time_session();
 
         let summary = build_launch_probe_summary(
             true,

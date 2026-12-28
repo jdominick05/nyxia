@@ -61,7 +61,7 @@ use std::fmt::Debug;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use gantry_host_api::pipeline::PrimitiveTopology;
 
@@ -576,6 +576,9 @@ impl UsageSlot {
     }
 }
 
+/// Shared stop/urgent-flush wakeup signal registered by the background journal saver.
+pub type UrgentFlushSignal = Arc<(Mutex<bool>, Condvar)>;
+
 /// Process-wide usage history: the loaded baseline (prewarm source) plus this session's
 /// observations (recorder).
 pub struct PipelineUsageJournal {
@@ -587,6 +590,9 @@ pub struct PipelineUsageJournal {
     next_seq: AtomicU32,
     slots: Mutex<HashMap<PipelineUsageKey, Arc<UsageSlot>>>,
     dirty: AtomicBool,
+    urgent_flush_pending: AtomicBool,
+    urgent_flush_signal: Mutex<Option<UrgentFlushSignal>>,
+    slow_demand_flushes: AtomicU64,
 }
 
 impl Debug for PipelineUsageJournal {
@@ -627,6 +633,9 @@ impl PipelineUsageJournal {
             next_seq: AtomicU32::new(0),
             slots: Mutex::new(HashMap::new()),
             dirty: AtomicBool::new(false),
+            urgent_flush_pending: AtomicBool::new(false),
+            urgent_flush_signal: Mutex::new(None),
+            slow_demand_flushes: AtomicU64::new(0),
         }
     }
 
@@ -711,6 +720,68 @@ impl PipelineUsageJournal {
     /// `true` could lose a bind that a racing checkpoint's `swap(false)` + snapshot did not see.
     pub fn mark_dirty(&self) {
         self.dirty.store(true, Ordering::Release);
+    }
+
+    /// Register the background saver's `(stop_mutex, condvar)` signal so slow (`>=1s`) demand
+    /// compiles can trigger an immediate debounced checkpoint write without waiting for the
+    /// periodic 30s interval.
+    pub fn register_urgent_flush_signal(&self, signal: UrgentFlushSignal) {
+        *self
+            .urgent_flush_signal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(signal);
+        if self.urgent_flush_pending.load(Ordering::Acquire) {
+            self.wake_urgent_flush_listener();
+        }
+    }
+
+    /// Detach the background saver's signal on teardown.
+    pub fn clear_urgent_flush_signal(&self) {
+        *self
+            .urgent_flush_signal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    /// Request an urgent debounced flush (e.g. after a `>=1s` demand compile).
+    pub fn notify_urgent_flush(&self) {
+        self.urgent_flush_pending.store(true, Ordering::Release);
+        self.wake_urgent_flush_listener();
+    }
+
+    fn wake_urgent_flush_listener(&self) {
+        let signal = self
+            .urgent_flush_signal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(sig) = signal {
+            let (lock, cvar) = &*sig;
+            let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            cvar.notify_all();
+        }
+    }
+
+    /// Whether an urgent flush has been requested and not yet serviced.
+    #[must_use]
+    pub fn has_urgent_flush(&self) -> bool {
+        self.urgent_flush_pending.load(Ordering::Acquire)
+    }
+
+    /// Clear the urgent-flush flag before performing the debounced checkpoint write.
+    pub fn clear_urgent_flush(&self) {
+        self.urgent_flush_pending.store(false, Ordering::Release);
+    }
+
+    /// Record one completed urgent flush triggered by a slow (`>=1s`) demand compile.
+    pub fn record_slow_demand_flush(&self) {
+        self.slow_demand_flushes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Number of completed urgent flushes triggered by slow (`>=1s`) demand compiles.
+    #[must_use]
+    pub fn slow_demand_flushes(&self) -> u64 {
+        self.slow_demand_flushes.load(Ordering::Relaxed)
     }
 
     /// Record one bind of `key` directly (callers without a template: diagnostics and tests).
@@ -864,6 +935,11 @@ impl UsageTracker {
         if let Some(slot) = self.slot(variant) {
             slot.note_bind(&self.journal);
         }
+    }
+
+    /// Request an urgent debounced checkpoint flush of the attached usage journal.
+    pub(crate) fn notify_urgent_flush(&self) {
+        self.journal.notify_urgent_flush();
     }
 
     /// Record a demand compile (the caller stalled on a host create) of `variant`.

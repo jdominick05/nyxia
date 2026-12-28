@@ -23,6 +23,9 @@ use crate::graphics_translation::{
 use crate::host_handle::{DeferredHostHandleReaper, OwnedGraphicsPipeline, OwnedRootSignature};
 use crate::mesh_compute_templates::{ComputePipelineTemplate, MeshPipelineTemplate};
 use crate::pipeline_flight::{FlightRole, SingleFlightMap, is_deterministic_pipeline_error};
+use crate::pipeline_lead_time::{
+    DemandBlockScope, LeadTimeMaterializeKind, TemplateTelemetry, is_slow_compile_us,
+};
 use crate::pipeline_usage::{UsageTracker, note_usage_event, topology_code};
 use crate::trace::{
     HostCreateInflightGuard, PsoMaterializeKind, PsoPhaseTimer, PsoStageKind, PsoTraceStage,
@@ -142,6 +145,10 @@ pub struct GraphicsPipelineTemplate {
     /// Exact failing stage of a translation error (`0` = none, `1` = vertex, `2` = pixel), used
     /// by eager Xbox-origin `UnavailablePsoInfo` reporting.
     failed_stage: AtomicU8,
+    /// Total raw guest stage bytecode bytes known before translation (VS + optional PS).
+    raw_bytecode_bytes: u32,
+    /// Lead-time and heavy-compile-gate handles (attached on canonical registration).
+    telemetry: Option<TemplateTelemetry>,
     /// Owner supplied at construction: the base root signature for a pending template, the
     /// effective one for a born-resolved template. Dropping strictly after `variants` and
     /// `resolve_flight`.
@@ -161,6 +168,8 @@ pub(crate) struct CreatedGraphicsPipeline {
     /// `GpuError::Unsupported("subgroup size")` and succeeded on retry without
     /// `vertex_subgroup_size`.
     pub(crate) vertex_subgroup_fallback_used: bool,
+    /// Wall-clock duration of the host pipeline create call(s) in microseconds.
+    pub(crate) host_create_us: u64,
 }
 
 /// Create a host graphics pipeline, using [`HostGpu::create_graphics_pipeline_ex`]
@@ -214,11 +223,13 @@ pub(crate) fn create_host_graphics_pipeline(
     };
 
     let host_timer = PsoPhaseTimer::host_create_for_kind(PsoStageKind::Graphics, trace_kind);
+    let wall_started = Instant::now();
     let result = match attempt(vertex_subgroup_size, fragment_subgroup_size) {
         Ok(id) => Ok(CreatedGraphicsPipeline {
             id,
             effective_vertex_subgroup_size: vertex_subgroup_size,
             vertex_subgroup_fallback_used: false,
+            host_create_us: 0,
         }),
         Err(GpuError::Unsupported("subgroup size")) if vertex_subgroup_size.is_some() => {
             // Retry once with `vertex_subgroup_size = None`, preserving
@@ -231,12 +242,17 @@ pub(crate) fn create_host_graphics_pipeline(
                 id,
                 effective_vertex_subgroup_size: None,
                 vertex_subgroup_fallback_used: true,
+                host_create_us: 0,
             })
         }
         Err(err) => Err(err),
     };
-    let host_create_us = host_timer.elapsed_us();
+    let host_create_us = u64::try_from(wall_started.elapsed().as_micros()).unwrap_or(u64::MAX);
     host_timer.stop();
+    let result = result.map(|mut created| {
+        created.host_create_us = host_create_us;
+        created
+    });
     let spirv_words =
         shader_code_words(desc.vertex.code).saturating_add(shader_code_words(desc.fragment.code));
     trace_slow_pipeline_if_enabled(
@@ -274,6 +290,15 @@ impl MaterializeKind {
             Self::Eager => PsoMaterializeKind::Eager,
             Self::Demand => PsoMaterializeKind::Demand,
             Self::Prewarm => PsoMaterializeKind::Prewarm,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn to_lead_time_kind(self) -> LeadTimeMaterializeKind {
+        match self {
+            Self::Eager => LeadTimeMaterializeKind::Eager,
+            Self::Demand => LeadTimeMaterializeKind::Demand,
+            Self::Prewarm => LeadTimeMaterializeKind::Prewarm,
         }
     }
 }
@@ -460,6 +485,8 @@ impl GraphicsPipelineTemplate {
             base_topology,
             vertex_subgroup_fallback: AtomicBool::new(false),
             failed_stage: AtomicU8::new(FAILED_STAGE_NONE),
+            raw_bytecode_bytes: 0,
+            telemetry: None,
             owned_root_signature,
         }
     }
@@ -485,6 +512,13 @@ impl GraphicsPipelineTemplate {
             ps_raw_digest,
             pending.ps_bytes.as_deref().map(raw_bytecode_digest)
         );
+        let raw_bytecode_bytes = u32::try_from(
+            pending
+                .vs_bytes
+                .len()
+                .saturating_add(pending.ps_bytes.as_ref().map_or(0, |p| p.len())),
+        )
+        .unwrap_or(u32::MAX);
         Self {
             variants: GraphicsVariantCache::new().with_inspect_meta(inspect_meta),
             resolve_flight: SingleFlightMap::new(),
@@ -504,8 +538,19 @@ impl GraphicsPipelineTemplate {
             base_topology: state.base_topology,
             vertex_subgroup_fallback: AtomicBool::new(false),
             failed_stage: AtomicU8::new(FAILED_STAGE_NONE),
+            raw_bytecode_bytes,
+            telemetry: None,
             owned_root_signature: base_owner,
         }
+    }
+
+    #[must_use]
+    pub(crate) fn raw_bytecode_bytes(&self) -> u32 {
+        self.raw_bytecode_bytes
+    }
+
+    pub(crate) fn set_telemetry(&mut self, telemetry: TemplateTelemetry) {
+        self.telemetry = Some(telemetry);
     }
 
     /// Base (pre-augmentation) root signature id (part of the canonical key).
@@ -773,26 +818,66 @@ impl GraphicsPipelineTemplate {
             return Err(err);
         }
         let started = Instant::now();
-        let result = self.variants.flights.get_or_materialize(topology, || {
-            let (resolved, _) = self.resolve(kind)?;
-            let (owner_host, owner_reaper) = match resolved
-                .owned_root_signature
+        let claimed_first_bind = if kind == MaterializeKind::Demand {
+            self.telemetry
                 .as_ref()
-                .or(self.owned_root_signature.as_ref())
-            {
-                Some(rs_owner) => (rs_owner.host(), rs_owner.reaper()),
-                None => (fallback_host, fallback_reaper),
-            };
-            let created = self
-                .create_variant(host, &resolved, topology, kind)
-                .inspect_err(|err| note_fresh_deferred_failure(kind, PsoTraceStage::Vertex, err))?;
-            self.variants.register_materialized(owner_host, created.id);
-            Ok(Arc::new(OwnedGraphicsPipeline::new(
-                Arc::clone(owner_host),
-                created.id,
-                Arc::clone(owner_reaper),
-            )))
-        });
+                .and_then(|t| t.meta.try_claim_first_bind(&t.tracker))
+        } else {
+            None
+        };
+        let blocked = std::cell::Cell::new(false);
+        let guest_wait_us = std::cell::Cell::new(0u64);
+        let result = self.variants.flights.get_or_materialize_with_block_hook(
+            topology,
+            |is_leader| {
+                (kind == MaterializeKind::Demand).then(|| {
+                    DemandBlockScope::enter(
+                        self.telemetry.as_ref(),
+                        self.raw_bytecode_bytes,
+                        is_leader,
+                        &blocked,
+                        &guest_wait_us,
+                    )
+                })
+            },
+            || {
+                let (resolved, _) = self.resolve(kind)?;
+                let (owner_host, owner_reaper) = match resolved
+                    .owned_root_signature
+                    .as_ref()
+                    .or(self.owned_root_signature.as_ref())
+                {
+                    Some(rs_owner) => (rs_owner.host(), rs_owner.reaper()),
+                    None => (fallback_host, fallback_reaper),
+                };
+                let created = self
+                    .create_variant(host, &resolved, topology, kind)
+                    .inspect_err(|err| {
+                        note_fresh_deferred_failure(kind, PsoTraceStage::Vertex, err);
+                    })?;
+                if let Some(t) = self.telemetry.as_ref() {
+                    let words = u32::try_from(
+                        resolved
+                            .vs_words
+                            .len()
+                            .saturating_add(resolved.ps_words.len()),
+                    )
+                    .unwrap_or(u32::MAX);
+                    t.meta.record_compiled(
+                        words,
+                        resolved.translate_us,
+                        created.host_create_us,
+                        kind.to_lead_time_kind(),
+                    );
+                }
+                self.variants.register_materialized(owner_host, created.id);
+                Ok(Arc::new(OwnedGraphicsPipeline::new(
+                    Arc::clone(owner_host),
+                    created.id,
+                    Arc::clone(owner_reaper),
+                )))
+            },
+        );
         // Record the caller-observed stall before propagating, so failed host compiles (and
         // waits on a failed shared compile) are measured too. Cache hits never stall.
         if kind == MaterializeKind::Demand && !matches!(&result, Ok((_, FlightRole::Hit))) {
@@ -800,8 +885,34 @@ impl GraphicsPipelineTemplate {
                 u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
             );
         }
-        if let Ok((_, role)) = &result {
-            self.note_usage(topology, kind, *role);
+        match &result {
+            Ok((_, role)) => {
+                if let (Some(t), Some(claimed)) = (self.telemetry.as_ref(), claimed_first_bind) {
+                    t.meta.finish_first_bind(
+                        &t.tracker,
+                        claimed,
+                        blocked.get(),
+                        guest_wait_us.get(),
+                    );
+                }
+                self.note_usage(topology, kind, *role);
+                if kind == MaterializeKind::Demand
+                    && *role != FlightRole::Hit
+                    && let Some(t) = self.telemetry.as_ref()
+                {
+                    let (_, translate_us, driver_us, _) = t.meta.compiled_info();
+                    if is_slow_compile_us(translate_us, driver_us)
+                        && let Some(usage) = self.variants.usage_tracker()
+                    {
+                        usage.notify_urgent_flush();
+                    }
+                }
+            }
+            Err(_) => {
+                if let (Some(t), Some(_)) = (self.telemetry.as_ref(), claimed_first_bind) {
+                    t.meta.release_first_bind_claim();
+                }
+            }
         }
         result
     }
@@ -887,14 +998,14 @@ pub struct UnavailablePsoInfo {
 /// Create a host mesh pipeline, calling [`HostGpu::create_mesh_pipeline_ex`] when
 /// either stage requests an explicit subgroup size or any extended field differs
 /// from [`MeshPipelineDescEx::new`]'s defaults.
-pub(crate) fn create_host_mesh_pipeline(
+pub(crate) fn create_host_mesh_pipeline_timed(
     host: &dyn HostGpu,
     desc: &MeshPipelineDesc<'_>,
     mesh_subgroup_size: Option<u32>,
     fragment_subgroup_size: Option<u32>,
     kind: MaterializeKind,
     translate_us: u64,
-) -> GpuResult<GraphicsPipelineId> {
+) -> GpuResult<(GraphicsPipelineId, u64)> {
     let trace_kind = kind.to_trace_kind();
     let mut ex = MeshPipelineDescEx::new(*desc);
     if let Some(size) = mesh_subgroup_size {
@@ -908,6 +1019,7 @@ pub(crate) fn create_host_mesh_pipeline(
         && ex.depth_bias == gantry_host_api::pipeline::DepthBias::NONE
         && ex.render_target_slots.is_none();
     let host_timer = PsoPhaseTimer::host_create_for_kind(PsoStageKind::Mesh, trace_kind);
+    let wall_started = Instant::now();
     let inflight = HostCreateInflightGuard::new(PsoStageKind::Mesh);
     let entry_inflight_total = inflight.entry_inflight_total();
     let entry_inflight_stage = inflight.entry_inflight_stage();
@@ -917,7 +1029,7 @@ pub(crate) fn create_host_mesh_pipeline(
         host.create_mesh_pipeline_ex(&ex)
     };
     drop(inflight);
-    let host_create_us = host_timer.elapsed_us();
+    let host_create_us = u64::try_from(wall_started.elapsed().as_micros()).unwrap_or(u64::MAX);
     host_timer.stop();
     let spirv_words = desc
         .task
@@ -936,7 +1048,7 @@ pub(crate) fn create_host_mesh_pipeline(
     if result.is_ok() {
         crate::trace::record_pso_materialized_for_kind(PsoStageKind::Mesh, trace_kind);
     }
-    result
+    result.map(|id| (id, host_create_us))
 }
 
 /// Pipeline kind stored in [`PipelineState`].

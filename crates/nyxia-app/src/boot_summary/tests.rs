@@ -70,6 +70,7 @@ fn sample_summary(
         shadow_slabs_by_origin: None,
         vram_residency: None,
         shadow_ownership: None,
+        pso_lead_time: None,
     }
 }
 
@@ -2565,4 +2566,102 @@ fn vram_residency_summary_serialization_and_legacy_deserialization() {
     assert_eq!(partial.inline_textures.created, 3);
     assert_eq!(partial.inline_textures.evicted_count, 0);
     assert_eq!(partial.buffer_residency.imported_host_buffers_live_count, 0);
+}
+
+#[test]
+fn pso_lead_time_summary_round_trips_and_omits_when_none() {
+    let base = sample_summary(
+        BootStage::Entry,
+        BootProbeStatus::Exited,
+        Some(0),
+        Some("a.exe"),
+    );
+    let base_json = serde_json::to_value(&base).expect("serialize base");
+    assert!(base_json.get("pso_lead_time").is_none());
+
+    let mut summary = base;
+    summary.pso_lead_time = Some(PsoLeadTimeSummary {
+        created_by_stage: PsoStageCountsSummary {
+            graphics: 10,
+            mesh: 4,
+            compute: 20,
+        },
+        created_heavy_by_stage: PsoStageCountsSummary {
+            graphics: 1,
+            mesh: 2,
+            compute: 3,
+        },
+        first_bound_by_stage: PsoStageCountsSummary {
+            graphics: 8,
+            mesh: 3,
+            compute: 18,
+        },
+        first_bound_heavy_by_stage: PsoStageCountsSummary {
+            graphics: 1,
+            mesh: 1,
+            compute: 2,
+        },
+        blocked_guest_count: 5,
+        blocked_guest_heavy_count: 2,
+        blocked_guest_us_total: 2_500_000,
+        prewarm_ready_hits: 24,
+        demand_wall_lead_ms: LeadTimePercentilesSummary {
+            count: 29,
+            min: 0.5,
+            p50: 12.0,
+            p95: 90.0,
+            max: 250.0,
+        },
+        demand_adj_lead_ms: LeadTimePercentilesSummary {
+            count: 29,
+            min: 0.5,
+            p50: 10.0,
+            p95: 75.0,
+            max: 200.0,
+        },
+        slow_demand_wall_lead_ms: LeadTimePercentilesSummary {
+            count: 2,
+            min: 50.0,
+            p50: 50.0,
+            p95: 250.0,
+            max: 250.0,
+        },
+        slow_demand_adj_lead_ms: LeadTimePercentilesSummary {
+            count: 2,
+            min: 40.0,
+            p50: 40.0,
+            p95: 200.0,
+            max: 200.0,
+        },
+        heavy_gate: HeavyGateSummary {
+            heavy_bytecode_threshold_bytes: 32_768,
+            heavy_max_inflight: 2,
+            reserved_peak_bytes: 2 * 1024 * 1024 * 1024,
+            speculative_memory_deferrals: 3,
+            speculative_heavy_deferrals: 4,
+            speculative_demand_yields: 5,
+            demand_heavy_compiles: 2,
+        },
+        slow_demand_journal_flushes: 1,
+        top_slow_first_binds: vec![SlowFirstBindSummary {
+            stage: "compute".to_string(),
+            key_prefix: "0123456789abcdef".to_string(),
+            create_seq: 7,
+            first_bind_seq: 3,
+            raw_bytecode_bytes: 40_000,
+            spirv_words: 300_000,
+            translate_us: 200_000,
+            driver_compile_us: 1_100_000,
+            wall_lead_us: 50_000,
+            stall_adjusted_lead_us: 40_000,
+            blocked_guest: true,
+            guest_wait_us: 1_300_000,
+            materialize_kind: "demand".to_string(),
+        }],
+    });
+    let json = serde_json::to_string(&summary).expect("serialize pso_lead_time");
+    let decoded: BootProbeSummary = serde_json::from_str(&json).expect("decode pso_lead_time");
+    assert_eq!(decoded.pso_lead_time, summary.pso_lead_time);
+    let legacy: BootProbeSummary = serde_json::from_value(base_json).expect("legacy decode");
+    assert_eq!(legacy.pso_lead_time, None);
 }
