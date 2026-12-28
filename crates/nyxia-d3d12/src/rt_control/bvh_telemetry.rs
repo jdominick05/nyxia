@@ -50,7 +50,7 @@ pub const FVA_TELEMETRY_OFFSET_SAMPLE_CURSOR: u64 = FVA_TELEMETRY_OFFSET_READ_SA
 pub const FVA_TELEMETRY_OFFSET_WRITE_SAMPLE_CURSOR: u64 = 84;
 /// Number of missed-VA sample slots in each independent read/write sub-ring (`4` read + `4` write).
 pub const FVA_TELEMETRY_SUBRING_COUNT: usize = 4;
-/// Byte stride of each missed-VA sample entry (`[va_lo, va_hi, kind_and_access, reserved]`).
+/// Byte stride of each missed-VA sample entry (`[va_lo, va_hi, kind_site_access, shader_tag]`).
 pub const FVA_TELEMETRY_SAMPLE_STRIDE: u64 = 16;
 /// Byte offset (`+96`, slot `[24]`) of the first read `16`-byte [`FvaMissSample`] slot
 /// (`+96..+160`, `#1140`, `#1143`).

@@ -279,7 +279,8 @@ pub(super) fn find_verified_telem_atomic_fns(
 ///    `param0 + select(is_read, 80, 84)`.
 /// 4. All `OpStore`s are dominated solely by the true edge of `slot < FVA_TELEMETRY_SUBRING_COUNT`
 ///    (`OpULessThan(slot, 4)`) AND write strictly `[param1, param2, param3]` to
-///    `param0 + select(is_read, 96, 160) + (u64(slot) << 4) + {0, 4, 8}`, keeping reads in
+///    `param0 + select(is_read, 96, 160) + (u64(slot) << 4) + {0, 4, 8}`, plus optionally one
+///    constant (the shader tag) at `+12`, keeping reads in
 ///    `[96, 160)` and writes in `[160, 224)` (`<= 256`).
 /// 5. Returns constant `u32(0)` with zero extra side effects or calls.
 #[allow(clippy::too_many_arguments)]
@@ -520,8 +521,8 @@ pub(super) fn find_verified_fva_miss_sample_fns(
         }
 
         // Block 2 (%write_slot): strictly writes `[va_lo, va_hi, kind_access]` at
-        // `p_bda + select(is_read, 96, 160) + (u64(slot) << 4) + {0, 4, 8}`, then branches to
-        // `%inner_merge`.
+        // `p_bda + select(is_read, 96, 160) + (u64(slot) << 4) + {0, 4, 8}`, optionally a
+        // constant at `+12`, then branches to `%inner_merge`.
         let Some(write_insts) = blocks.get(&write_lbl) else {
             continue;
         };

@@ -31,7 +31,6 @@
 //!   the returned `bool` and skip the atomic (returning `0`) when `false`.
 
 use std::collections::HashMap;
-use std::fmt::Write as _;
 
 use crate::cmdlist::va_table::{VA_ENTRY_FLAG_WRITE_PROTECTED, VA_SENTINEL_OFFSET_MASK_16};
 use crate::dxbc::SpvBuilder;
@@ -63,8 +62,30 @@ pub(in crate::dxil) struct VaTranslateHelperInfo {
     pub(super) shader_tag: Option<u32>,
 }
 
-/// Most sites listed in one `va_sites` line.
-const MAX_LOGGED_VA_SITES: usize = 64;
+/// Sites listed on one `va_sites` line, and across all of a module's lines.
+const VA_SITES_PER_LINE: usize = 64;
+const MAX_LOGGED_VA_SITES: usize = 1024;
+
+/// The `va_sites` lines of one module: `entries[n]` describes site `n + 1`, and `count` includes
+/// any sites past the logged ones.
+fn va_site_lines(shader_tag: u32, count: usize, entries: &[String]) -> Vec<String> {
+    let truncated = if count > entries.len() {
+        " truncated=true"
+    } else {
+        ""
+    };
+    entries
+        .chunks(VA_SITES_PER_LINE)
+        .enumerate()
+        .map(|(line, chunk)| {
+            format!(
+                "[nyxia-rt-validate] va_sites shader_tag={shader_tag:08x} count={count} first={}{truncated} {}",
+                line * VA_SITES_PER_LINE + 1,
+                chunk.join(" ")
+            )
+        })
+        .collect()
+}
 
 #[allow(clippy::too_many_arguments)]
 fn emit_telem_atomic_helper(
@@ -1312,7 +1333,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
     /// Append a site index to every call of a sampling VA helper in `main`: 1 for the first call
     /// in the finished module, 2 for the second, and so on (saturating at
     /// [`crate::rt_control::FVA_SAMPLE_SITE_MAX`]). Call sites are emitted with three arguments, so
-    /// this runs once, on the assembled body. Prints one `va_sites` line naming each site's width,
+    /// this runs once, on the assembled body. Prints `va_sites` lines naming each site's width,
     /// direction and DXIL basic block, keyed by the tag its samples carry.
     pub(super) fn number_va_sites(&mut self) {
         let Some(helper) = self.va_helper else {
@@ -1323,7 +1344,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
         };
         let body = std::mem::take(&mut self.b.body);
         let mut out = body[..helper.helper_words_len].to_vec();
-        let mut listed = String::new();
+        let mut listed: Vec<String> = Vec::new();
         let mut sites = 0usize;
         let mut block = 0usize;
         let mut at = helper.helper_words_len;
@@ -1360,7 +1381,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                 } else {
                     'r'
                 };
-                let _ = write!(listed, " {sites}:{direction}{bytes}@bb{block}");
+                listed.push(format!("{sites}:{direction}{bytes}@bb{block}"));
             }
             out.push(((words as u32 + 1) << 16) | u32::from(OP_FUNCTION_CALL));
             out.extend_from_slice(&inst[1..]);
@@ -1368,10 +1389,8 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
         }
         out.extend_from_slice(&body[at..]);
         self.b.body = out;
-        if sites > 0 {
-            eprintln!(
-                "[nyxia-rt-validate] va_sites shader_tag={shader_tag:08x} count={sites}{listed}"
-            );
+        for line in va_site_lines(shader_tag, sites, &listed) {
+            eprintln!("{line}");
         }
     }
 
@@ -1423,5 +1442,26 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
         );
         self.va_callsite_words = self.va_callsite_words.saturating_add(17);
         (host_bda, Some(is_valid))
+    }
+}
+
+#[cfg(test)]
+mod va_site_line_tests {
+    use super::*;
+
+    #[test]
+    fn every_logged_site_is_listed_and_the_rest_are_marked() {
+        assert!(va_site_lines(1, 0, &[]).is_empty());
+        let entries: Vec<String> = (1..=130).map(|n| format!("{n}:r4@bb0")).collect();
+        let lines = va_site_lines(0xAB, 130, &entries);
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains(" shader_tag=000000ab count=130 first=1 1:r4@bb0 "));
+        assert!(
+            lines[2].ends_with(" first=129 129:r4@bb0 130:r4@bb0"),
+            "{}",
+            lines[2]
+        );
+        let cut = va_site_lines(0xAB, MAX_LOGGED_VA_SITES + 1, &entries);
+        assert!(cut[0].contains(" first=1 truncated=true 1:r4@bb0 "));
     }
 }
