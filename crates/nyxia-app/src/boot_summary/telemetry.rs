@@ -621,14 +621,27 @@ impl BvhTraversalValidateSummary {
     }
 }
 
+/// One serialized non-zero `F_va` missed-VA sample entry emitted under
+/// `bvh_telemetry.fva_miss_samples` when populated (`#1140`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FvaMissSampleSummary {
+    /// Sample kind (`"nonzero_read_miss"`, `"wp_dropped_write"`, or `"unmapped_write_miss"`).
+    pub(crate) kind: String,
+    /// Offending 64-bit guest virtual address formatted as `0x{:016x}`.
+    pub(crate) guest_va: String,
+    /// Requested memory access width in bytes.
+    pub(crate) access_bytes: u32,
+}
+
 /// Opt-in cumulative software BVH + `F_va` telemetry counters since device creation
-/// (`NYXIA_RT_BVH_TELEMETRY=1`, `#1019`, `#1067`).
+/// (`NYXIA_RT_BVH_TELEMETRY=1`, `#1019`, `#1067`, `#1140`).
 ///
 /// Slots `[0..16]` match upstream `gfx10-spv` `BvhTelemetry::CountersAt` (`gantry#236`);
-/// slots `[16..19]` report Nyxia `F_va` read/write misses and write-protect drops alongside
-/// derived `fva_read_misses_non_bvh`. Per-device counters are cumulative `u32` device-scope
-/// atomics since device creation and may wrap on very long runs.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// slots `[16..20]` report Nyxia `F_va` read/null/write misses and write-protect drops alongside
+/// derived `fva_nonzero_read_misses` / `fva_read_misses_non_bvh` and up to 8 non-zero missed-VA
+/// samples when recorded. Per-device counters are cumulative `u32` device-scope atomics since
+/// device creation and may wrap on very long runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct BvhTelemetrySummary {
     /// Non-empty `box16` child slab tests (empty `u32::MAX` slots skipped).
     pub(crate) box16_tests: u32,
@@ -675,6 +688,12 @@ pub(crate) struct BvhTelemetrySummary {
     /// Total `F_va(..., is_write = false)` unmapped read misses across BVH and non-BVH shaders.
     #[serde(default)]
     pub(crate) fva_all_read_misses: u32,
+    /// `F_va(0, is_write = false)` null-pointer read misses (subset of `fva_all_read_misses`).
+    #[serde(default)]
+    pub(crate) fva_null_read_misses: u32,
+    /// Derived non-zero `F_va` read misses (`fva_all_read_misses.saturating_sub(fva_null_read_misses)`).
+    #[serde(default)]
+    pub(crate) fva_nonzero_read_misses: u32,
     /// Derived non-BVH `F_va` read misses (`fva_all_read_misses.saturating_sub(translate_invalid_nodes)`).
     #[serde(default)]
     pub(crate) fva_read_misses_non_bvh: u32,
@@ -684,11 +703,14 @@ pub(crate) struct BvhTelemetrySummary {
     /// `F_va(..., is_write = true)` unmapped write misses.
     #[serde(default)]
     pub(crate) fva_write_misses_unmapped: u32,
+    /// Bounded sample ring of the first non-zero `F_va` misses (omitted when empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) fva_miss_samples: Vec<FvaMissSampleSummary>,
 }
 
 impl BvhTelemetrySummary {
     /// Convert from a `nyxia_d3d12::BvhTelemetrySnapshot`.
-    pub(crate) const fn from_snapshot(snap: nyxia_d3d12::BvhTelemetrySnapshot) -> Self {
+    pub(crate) fn from_snapshot(snap: nyxia_d3d12::BvhTelemetrySnapshot) -> Self {
         Self {
             box16_tests: snap.box16_tests,
             box32_tests: snap.box32_tests,
@@ -707,9 +729,20 @@ impl BvhTelemetrySummary {
             box_ray_bad_rejected: snap.box_ray_bad_rejected,
             box_miss_slab: snap.box_miss_slab,
             fva_all_read_misses: snap.fva_all_read_misses,
+            fva_null_read_misses: snap.fva_null_read_misses,
+            fva_nonzero_read_misses: snap.fva_nonzero_read_misses(),
             fva_read_misses_non_bvh: snap.fva_read_misses_non_bvh(),
             fva_wp_dropped_writes: snap.fva_wp_dropped_writes,
             fva_write_misses_unmapped: snap.fva_write_misses_unmapped,
+            fva_miss_samples: snap
+                .fva_miss_samples_slice()
+                .iter()
+                .map(|s| FvaMissSampleSummary {
+                    kind: s.kind_name().to_string(),
+                    guest_va: format!("0x{:016x}", s.guest_va),
+                    access_bytes: s.access_bytes,
+                })
+                .collect(),
         }
     }
 }

@@ -1106,7 +1106,7 @@ pub(crate) fn serialize_report_json(report: &FrameInspectReport) -> String {
         out.push_str(",\n  \"bvh_telemetry\": {");
         let _ = write!(
             out,
-            "\"box16_tests\":{},\"box32_tests\":{},\"tri_tests\":{},\"tri_hits\":{},\"box_hits\":{},\"invalid_nodes\":{},\"tri_bad_or_degenerate\":{},\"translate_invalid_nodes\":{},\"box_inverted_bounds_rejected\":{},\"box_hit_child_box\":{},\"box_hit_child_tri\":{},\"box_hit_child_instance\":{},\"box_hit_child_other\":{},\"box_nan_bounds_rejected\":{},\"box_ray_bad_rejected\":{},\"box_miss_slab\":{},\"fva_all_read_misses\":{},\"fva_read_misses_non_bvh\":{},\"fva_wp_dropped_writes\":{},\"fva_write_misses_unmapped\":{}",
+            "\"box16_tests\":{},\"box32_tests\":{},\"tri_tests\":{},\"tri_hits\":{},\"box_hits\":{},\"invalid_nodes\":{},\"tri_bad_or_degenerate\":{},\"translate_invalid_nodes\":{},\"box_inverted_bounds_rejected\":{},\"box_hit_child_box\":{},\"box_hit_child_tri\":{},\"box_hit_child_instance\":{},\"box_hit_child_other\":{},\"box_nan_bounds_rejected\":{},\"box_ray_bad_rejected\":{},\"box_miss_slab\":{},\"fva_all_read_misses\":{},\"fva_null_read_misses\":{},\"fva_nonzero_read_misses\":{},\"fva_read_misses_non_bvh\":{},\"fva_wp_dropped_writes\":{},\"fva_write_misses_unmapped\":{}",
             bvh_telem.box16_tests,
             bvh_telem.box32_tests,
             bvh_telem.tri_tests,
@@ -1124,10 +1124,28 @@ pub(crate) fn serialize_report_json(report: &FrameInspectReport) -> String {
             bvh_telem.box_ray_bad_rejected,
             bvh_telem.box_miss_slab,
             bvh_telem.fva_all_read_misses,
+            bvh_telem.fva_null_read_misses,
+            bvh_telem.fva_nonzero_read_misses(),
             bvh_telem.fva_read_misses_non_bvh(),
             bvh_telem.fva_wp_dropped_writes,
             bvh_telem.fva_write_misses_unmapped,
         );
+        let samples = bvh_telem.fva_miss_samples_slice();
+        if !samples.is_empty() {
+            out.push_str(",\"fva_miss_samples\":[");
+            for (si, sample) in samples.iter().enumerate() {
+                if si > 0 {
+                    out.push(',');
+                }
+                out.push_str("{\"kind\":");
+                push_json_escaped(&mut out, sample.kind_name());
+                let va_hex = format!("0x{:016x}", sample.guest_va);
+                out.push_str(",\"guest_va\":");
+                push_json_escaped(&mut out, &va_hex);
+                let _ = write!(out, ",\"access_bytes\":{}}}", sample.access_bytes);
+            }
+            out.push(']');
+        }
         out.push('}');
     }
     if let Some(ref bvh_val) = report.bvh_validation {
