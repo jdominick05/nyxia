@@ -230,7 +230,7 @@ fn compute_template_releases_pending_bytes_on_success_and_failure() {
         let digest = raw_bytecode_digest(bytes);
         let pending = PendingComputeTranslation {
             mem_charge: PendingBlobCharge::new(&ledger, (digest, bytes.len()), None),
-            raw_bytecode: Arc::from(bytes),
+            raw_bytecode: bytes.into(),
             rs_meta: crate::root_sig::NyrsRootSignature {
                 parameters: Vec::new(),
                 static_samplers: Vec::new(),

@@ -2241,6 +2241,7 @@ mod tests {
                     words: SpirvWordStore::Zstd {
                         compressed: Arc::from(b"corrupt-zstd-frame".as_slice()),
                         word_count: 2048,
+                        live: Default::default(),
                     },
                     required_subgroup_size: None,
                     inline_static_samplers: Arc::new(Vec::new()),
@@ -2290,6 +2291,7 @@ mod tests {
                     words: SpirvWordStore::Zstd {
                         compressed: Arc::from(b"corrupt-zstd-payload".as_slice()),
                         word_count: expected_words.len(),
+                        live: Default::default(),
                     },
                     required_subgroup_size: None,
                     inline_static_samplers: Arc::new(Vec::new()),
@@ -2399,6 +2401,32 @@ mod tests {
             .expect("compressed cache hit");
         assert!(hit.cache_hit);
         assert_eq!(*hit.words, expected_words);
+    }
+
+    #[test]
+    fn hits_on_a_compressed_module_share_words_only_while_someone_holds_them() {
+        let cache = ShaderCache::new();
+        let words = large_repetitive_spirv_words(2048, 21);
+        let blob = words_to_le_bytes(&words);
+        let get = || {
+            cache
+                .get_or_compile_with_root_info(&blob, ShaderStage::Compute, None)
+                .expect("compile or hit")
+        };
+
+        let leader = get();
+        let first_hit = get();
+        assert!(first_hit.cache_hit);
+        assert!(Arc::ptr_eq(&leader.words, &first_hit.words));
+        let released = Arc::downgrade(&leader.words);
+        drop((leader, first_hit));
+        assert!(released.upgrade().is_none());
+
+        let a = get();
+        let b = get();
+        assert!(a.cache_hit && b.cache_hit);
+        assert!(Arc::ptr_eq(&a.words, &b.words));
+        assert_eq!(*a.words, words);
     }
 
     #[test]

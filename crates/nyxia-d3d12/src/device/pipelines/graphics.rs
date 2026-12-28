@@ -1,5 +1,6 @@
 //! Graphics and mesh pipeline-state validation, input-layout resolution, and creation.
 
+use crate::bytecode_intern::SharedBytecode;
 use crate::com::{ComPtr, E_INVALIDARG, E_POINTER, GUID, HRESULT};
 use crate::compute_translation::raw_bytecode_digest;
 use crate::graphics_pso_registry::GraphicsPsoCanonicalKey;
@@ -671,8 +672,10 @@ pub(super) unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
                     (vs_digest, vs_bytes.len()),
                     ps_digest.zip(ps_bytes.map(<[u8]>::len)),
                 ),
-                vs_bytes: Arc::from(vs_bytes),
-                ps_bytes: ps_bytes.map(Arc::from),
+                vs_bytes: SharedBytecode::intern(vs_digest, vs_bytes),
+                ps_bytes: ps_digest
+                    .zip(ps_bytes)
+                    .map(|(digest, bytes)| SharedBytecode::intern(digest, bytes)),
                 rs_meta: NyrsRootSignature {
                     parameters: rs.state.parameters.clone(),
                     static_samplers: rs.state.static_samplers.clone(),
@@ -1080,8 +1083,10 @@ pub(super) unsafe fn create_mesh_pipeline_state_object_with_budget_slot(
                     (ms_digest, ms_bytes.len()),
                     ps_digest.zip(ps_bytes.map(<[u8]>::len)),
                 ),
-                ms_bytes: Arc::from(ms_bytes),
-                ps_bytes: ps_bytes.map(Arc::from),
+                ms_bytes: SharedBytecode::intern(ms_digest, ms_bytes),
+                ps_bytes: ps_digest
+                    .zip(ps_bytes)
+                    .map(|(digest, bytes)| SharedBytecode::intern(digest, bytes)),
                 rs_meta: NyrsRootSignature {
                     parameters: rs.state.parameters.clone(),
                     static_samplers: rs.state.static_samplers.clone(),

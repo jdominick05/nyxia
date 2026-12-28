@@ -77,12 +77,12 @@ fn unexplained_subtracts_only_commit_counted_categories() {
     inputs.d3d12.resource_textures.reserved_bytes = 3 * MIB;
     inputs.d3d12.texture_baseline_linear_bytes = MIB;
     inputs.d3d12.texture_baseline_tiled_bytes = 2 * MIB;
-    inputs.d3d12.pending_blob_bytes = MIB;
+    inputs.d3d12.pending_blob_unique_bytes = MIB;
     inputs.d3d12.resolved_spirv_bytes = MIB;
     inputs.buffer_cpu_shadow_bytes = 5 * MIB;
     // Already covered elsewhere or not private commit: none of these may be subtracted.
     inputs.d3d12.imported_guest_bytes = 1000 * MIB;
-    inputs.d3d12.pending_blob_unique_bytes = 1000 * MIB;
+    inputs.d3d12.pending_blob_bytes = 1000 * MIB;
     inputs.guest.mem_physical_committed_bytes = 1000 * MIB;
     inputs.sections.committed_bytes = 1000 * MIB;
     inputs.d3d12.shadow_arena.unknown.allocated_bytes = 1000 * MIB;

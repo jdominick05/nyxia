@@ -24,6 +24,7 @@ use std::time::Instant;
 use gantry_host_api::pipeline::{RenderTargetState, ShaderStage};
 use gantry_host_api::{GpuError, GpuResult, RootSignatureId};
 
+use crate::bytecode_intern::SharedBytecode;
 pub(crate) use crate::compute_translation::ComputeMaterializerContext as GraphicsMaterializerContext;
 use crate::compute_translation::{
     COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR, get_or_create_augmented_root_signature_in,
@@ -46,10 +47,10 @@ use crate::trace::{
 /// `CreateGraphicsPipelineState` / `CreatePipelineState` returned.
 pub(crate) struct PendingGraphicsTranslation {
     /// Owned copy of the guest vertex-shader bytecode (the guest slice cannot outlive `Create*`).
-    pub(crate) vs_bytes: Arc<[u8]>,
+    pub(crate) vs_bytes: SharedBytecode,
     /// Owned copy of the guest pixel-shader bytecode; `None` for depth-only pipelines whose
     /// fragment stage is synthesized.
-    pub(crate) ps_bytes: Option<Arc<[u8]>>,
+    pub(crate) ps_bytes: Option<SharedBytecode>,
     /// Base (pre-augmentation) root-signature layout the shaders are translated against.
     pub(crate) rs_meta: NyrsRootSignature,
     /// Validated render-target states, needed to adapt fragment outputs after translation.

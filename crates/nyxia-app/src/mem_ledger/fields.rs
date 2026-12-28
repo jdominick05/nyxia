@@ -74,6 +74,8 @@ impl Sample {
 ///   resources, which hold no memory. Windows charges process commit for video memory, but the
 ///   amount is driver-dependent and has not been verified here,
 /// - retained texture baselines, buffer CPU shadows, pending bytecode and resolved SPIR-V.
+///   Pending bytecode is taken as `pending_blob_unique_bytes`: pipelines holding equal bytecode
+///   share one allocation.
 ///
 /// Not counted, to avoid counting twice or counting memory that is not private commit: imported
 /// guest memory (already guest committed), physical sections (section commit), and `ShadowArena`
@@ -93,7 +95,7 @@ fn unexplained(i: &LedgerInputs) -> Option<i64> {
         i.d3d12.texture_baseline_linear_bytes,
         i.d3d12.texture_baseline_tiled_bytes,
         i.buffer_cpu_shadow_bytes,
-        i.d3d12.pending_blob_bytes,
+        i.d3d12.pending_blob_unique_bytes,
         i.d3d12.resolved_spirv_bytes,
     ]
     .into_iter()

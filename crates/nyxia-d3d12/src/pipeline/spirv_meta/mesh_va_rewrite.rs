@@ -1504,6 +1504,7 @@ mod tests {
         use gantry_host_api::pipeline::RenderTargetState;
         use gantry_host_api::resource::Format;
 
+        use crate::bytecode_intern::SharedBytecode;
         use crate::host_handle::DeferredHostHandleReaper;
         use crate::mesh_translation::{
             MeshMaterializerContext, PendingMeshTranslation, translate_mesh,
@@ -1527,8 +1528,8 @@ mod tests {
 
         let ms_in = build_unrooted_psb_module(EXEC_MODEL_MESH_EXT, false, false);
         let ps_in = build_fragment_with_push_block(&params, false, false);
-        let ms_bytes: Arc<[u8]> = Arc::from(spirv_words_to_bytes(&ms_in));
-        let ps_bytes: Arc<[u8]> = Arc::from(spirv_words_to_bytes(&ps_in));
+        let ms_bytes = SharedBytecode::from(&spirv_words_to_bytes(&ms_in)[..]);
+        let ps_bytes = SharedBytecode::from(&spirv_words_to_bytes(&ps_in)[..]);
 
         let ctx = MeshMaterializerContext {
             shader_cache: Arc::clone(&cache),
@@ -1542,8 +1543,8 @@ mod tests {
         let paired = translate_mesh(
             &PendingMeshTranslation {
                 mem_charge: Default::default(),
-                ms_bytes: Arc::clone(&ms_bytes),
-                ps_bytes: Some(Arc::clone(&ps_bytes)),
+                ms_bytes: ms_bytes.clone(),
+                ps_bytes: Some(ps_bytes.clone()),
                 rs_meta: rs_meta.clone(),
                 render_targets: rts.clone(),
                 ctx: ctx.clone(),
@@ -1574,7 +1575,7 @@ mod tests {
         let depth_only = translate_mesh(
             &PendingMeshTranslation {
                 mem_charge: Default::default(),
-                ms_bytes: Arc::clone(&ms_bytes),
+                ms_bytes: ms_bytes.clone(),
                 ps_bytes: None,
                 rs_meta: rs_meta.clone(),
                 render_targets: Vec::new(),
@@ -1606,7 +1607,7 @@ mod tests {
             &PendingMeshTranslation {
                 mem_charge: Default::default(),
                 ms_bytes,
-                ps_bytes: Some(Arc::from(spirv_words_to_bytes(&bad_ps))),
+                ps_bytes: Some(spirv_words_to_bytes(&bad_ps)[..].into()),
                 rs_meta,
                 render_targets: rts,
                 ctx,

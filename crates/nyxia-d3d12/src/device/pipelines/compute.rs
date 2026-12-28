@@ -1,5 +1,6 @@
 //! Compute pipeline-state validation and creation (`CreateComputePipelineState`).
 
+use crate::bytecode_intern::SharedBytecode;
 use crate::com::{ComPtr, E_INVALIDARG, E_POINTER, GUID, HRESULT};
 use crate::compute_translation::{
     ComputeMaterializerContext, PendingComputeTranslation, raw_bytecode_digest,
@@ -107,7 +108,7 @@ pub(in crate::device) unsafe fn create_compute_pipeline_state_object_with_budget
                     (cs_raw_digest, cs_bytes.len()),
                     None,
                 ),
-                raw_bytecode: Arc::from(cs_bytes),
+                raw_bytecode: SharedBytecode::intern(cs_raw_digest, cs_bytes),
                 rs_meta: rs_meta.clone(),
                 ctx: ComputeMaterializerContext {
                     shader_cache: Arc::clone(&dev.state.shader_cache),
