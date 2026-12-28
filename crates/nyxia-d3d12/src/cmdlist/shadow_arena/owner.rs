@@ -640,7 +640,7 @@ pub(super) struct ShadowArenaCore {
     next_entry_id: AtomicU64,
     /// Retained timeout setting (kept for API compatibility; lazy allocation does not wait).
     initial_fill_timeout_ns: AtomicU64,
-    /// Monotonic epoch bumped on submission, fence completion, explicit unmap, or promotion so
+    /// Monotonic epoch bumped on submission, fence completion, or explicit unmap so
     /// `ShadowArenaOwner::reconcile_coherent_cpu_writes` deduplicates redundant back-to-back
     /// dispatch polls within the same CPU epoch.
     pub(super) reconcile_epoch: AtomicU64,
@@ -1700,7 +1700,6 @@ impl ShadowArenaOwner {
             self.core.promotions.fetch_add(1, Ordering::Relaxed);
             record_global_shadow_promotion();
             self.core.generation.fetch_add(1, Ordering::AcqRel);
-            self.core.reconcile_epoch.fetch_add(1, Ordering::AcqRel);
         }
         Ok(changed)
     }
@@ -1943,7 +1942,6 @@ impl ShadowArenaOwner {
             self.core.promotions.fetch_add(1, Ordering::Relaxed);
             record_global_shadow_promotion();
             self.core.generation.fetch_add(1, Ordering::AcqRel);
-            self.core.reconcile_epoch.fetch_add(1, Ordering::AcqRel);
         }
     }
 

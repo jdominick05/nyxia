@@ -13632,3 +13632,208 @@ fn shadow_arena_loop2_shifted40_root_constant_shadows_and_clears_wp_and_clear_st
             .is_empty()
     );
 }
+
+#[test]
+fn shadow_arena_reconcile_before_promote_preserves_promoted_range_writable() {
+    use crate::cmdlist::shadow_arena::PromoteMode;
+    use crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED;
+    use crate::exports::{GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation};
+
+    struct OkPin;
+    impl GuestMemoryPin for OkPin {}
+    struct TestPinner;
+    impl GuestMemoryPinner for TestPinner {
+        fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            Some(Box::new(OkPin))
+        }
+    }
+
+    let test_host = Arc::new(ReplayTestHost::new());
+    let host: Arc<dyn HostGpu> = test_host.clone();
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let timeline = Arc::new(DeviceTimeline::new());
+    let reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+
+    let slab_size = 3 * 4096u64;
+    let mut guest_ram = vec![0x33u8; slab_size as usize];
+    let base_va = guest_ram.as_mut_ptr() as u64;
+    let va_query: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr| {
+        let addr_u64 = addr as u64;
+        if (base_va..base_va + slab_size).contains(&addr_u64) {
+            Some(GuestVirtualAllocation {
+                allocation_base: base_va as usize,
+                allocation_size: slab_size as usize,
+                region_base: base_va as usize,
+                region_size: slab_size as usize,
+                committed: true,
+                protection: 0x04, // PAGE_READWRITE
+                is_physical: false,
+            })
+        } else {
+            None
+        }
+    });
+
+    let shadow_arena = Arc::new(
+        ShadowArenaOwner::new(
+            Arc::clone(&host),
+            Arc::clone(&buffer_addrs),
+            Arc::clone(&reaper),
+        )
+        .with_device_timeline(Arc::clone(&timeline))
+        .with_guest_memory_hooks(Some(va_query), Some(Arc::new(TestPinner))),
+    );
+    let va_table = Arc::new(GpuVaTableOwner::new(
+        Arc::clone(&host),
+        Arc::clone(&buffer_addrs),
+        Arc::clone(&reaper),
+    ));
+    let rt_control = Arc::new(RtControlState::with_config(RtControlConfig::default()));
+    rt_control.set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
+    va_table.attach_shadow_arena(Arc::clone(&shadow_arena), Arc::clone(&rt_control));
+
+    let slab_buf = make_slab_buf(&*host, slab_size);
+    let slab_bda = host.buffer_address(slab_buf).unwrap();
+    buffer_addrs.insert_uma_slab(base_va, slab_size, slab_buf);
+    let entry = shadow_arena.ensure_shadow(slab_buf).expect("shadow").entry;
+    let shadow_bda = entry.chunks[0].shadow_bda;
+
+    let cmd = host.create_command_list(CommandListKind::Compute).unwrap();
+    host.begin_command_list(cmd).unwrap();
+
+    // Seed page 0 [0..4096) as Shadow-owned and sync baseline epoch.
+    assert!(
+        shadow_arena
+            .promote_range_to_shadow(
+                &*host,
+                cmd,
+                CommandListKind::Compute,
+                slab_buf,
+                0,
+                4096,
+                PromoteMode::ReadModifyWrite,
+            )
+            .expect("promote page 0")
+    );
+    assert_eq!(shadow_arena.reconcile_coherent_cpu_writes(), 0);
+    assert_eq!(entry.shadow_ranges_snapshot(), vec![(0, 4096)]);
+
+    // Simulate a prior coherent CPU write on unrelated page 0 signaled by Unmap/submit.
+    guest_ram[16] ^= 0xFF;
+    shadow_arena.advance_reconcile_epoch();
+
+    // Step 1 (draws.rs / indirect.rs): reconcile coherent CPU writes BEFORE promote_in_band().
+    assert_eq!(shadow_arena.reconcile_coherent_cpu_writes(), 1);
+    assert!(entry.shadow_ranges_snapshot().is_empty());
+
+    // Step 2: promote this dispatch's destination range on page 1 [4096..8192).
+    // Must bump generation (for VA-table rebuild) without bumping reconcile_epoch (#1139).
+    let gen_before_promote = shadow_arena.generation();
+    assert!(
+        shadow_arena
+            .promote_range_to_shadow(
+                &*host,
+                cmd,
+                CommandListKind::Compute,
+                slab_buf,
+                4096,
+                4096,
+                PromoteMode::ReadModifyWrite,
+            )
+            .expect("promote page 1")
+    );
+    assert!(shadow_arena.generation() > gen_before_promote);
+    assert_eq!(entry.shadow_ranges_snapshot(), vec![(4096, 8192)]);
+
+    // Step 3: concurrent guest CPU write touches another byte on the SAME 4 KiB page 1.
+    guest_ram[4096 + 3000] ^= 0xAA;
+
+    // Step 4: immediate sync_and_bind_va_table_for_compute path (reconcile_shadow_before_sync +
+    // sync_shadow_safe_snapshot) MUST NOT revert the just-promoted page 1.
+    va_table.reconcile_shadow_before_sync();
+    va_table.sync_shadow_safe_snapshot().expect("va sync 1");
+    let snap1 = va_table.latest_shadow_safe_snapshot().unwrap();
+    assert_eq!(entry.shadow_ranges_snapshot(), vec![(4096, 8192)]);
+    assert_eq!(
+        shadow_arena
+            .ownership_telemetry()
+            .coherent_page_invalidations,
+        1
+    );
+    assert!(matches!(
+        snap1.lookup_guest_va(base_va, 4),
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == slab_bda
+                && (flags & VA_ENTRY_FLAG_WRITE_PROTECTED != 0)
+    ));
+    assert!(matches!(
+        snap1.lookup_guest_va(base_va + 4096, 4),
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == shadow_bda + 4096
+                && (flags & VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
+    ));
+
+    // A later explicit epoch advance (Unmap/submit) DOES detect the write and reverts page 1.
+    shadow_arena.advance_reconcile_epoch();
+    va_table.reconcile_shadow_before_sync();
+    va_table.sync_shadow_safe_snapshot().expect("va sync 2");
+    let snap2 = va_table.latest_shadow_safe_snapshot().unwrap();
+    assert!(entry.shadow_ranges_snapshot().is_empty());
+    assert_eq!(
+        shadow_arena
+            .ownership_telemetry()
+            .coherent_page_invalidations,
+        2
+    );
+    assert!(matches!(
+        snap2.lookup_guest_va(base_va + 4096, 4),
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == slab_bda + 4096
+                && (flags & VA_ENTRY_FLAG_WRITE_PROTECTED != 0)
+    ));
+
+    // Same contract for `record_gpu_written_range` on page 2 [8192..12288).
+    let gen_before_record = shadow_arena.generation();
+    shadow_arena.record_gpu_written_range(slab_buf, 8192, 4096);
+    assert!(shadow_arena.generation() > gen_before_record);
+    assert_eq!(entry.shadow_ranges_snapshot(), vec![(8192, 12288)]);
+
+    guest_ram[8192 + 512] ^= 0x55;
+    va_table.reconcile_shadow_before_sync();
+    va_table.sync_shadow_safe_snapshot().expect("va sync 3");
+    let snap3 = va_table.latest_shadow_safe_snapshot().unwrap();
+    assert_eq!(entry.shadow_ranges_snapshot(), vec![(8192, 12288)]);
+    assert_eq!(
+        shadow_arena
+            .ownership_telemetry()
+            .coherent_page_invalidations,
+        2
+    );
+    assert!(matches!(
+        snap3.lookup_guest_va(base_va + 8192, 4),
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == shadow_bda + 8192
+                && (flags & VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
+    ));
+
+    shadow_arena.advance_reconcile_epoch();
+    va_table.reconcile_shadow_before_sync();
+    va_table.sync_shadow_safe_snapshot().expect("va sync 4");
+    let snap4 = va_table.latest_shadow_safe_snapshot().unwrap();
+    assert!(entry.shadow_ranges_snapshot().is_empty());
+    assert_eq!(
+        shadow_arena
+            .ownership_telemetry()
+            .coherent_page_invalidations,
+        3
+    );
+    assert!(matches!(
+        snap4.lookup_guest_va(base_va + 8192, 4),
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == slab_bda + 8192
+                && (flags & VA_ENTRY_FLAG_WRITE_PROTECTED != 0)
+    ));
+
+    host.end_command_list(cmd).unwrap();
+    host.destroy_command_list(cmd);
+}

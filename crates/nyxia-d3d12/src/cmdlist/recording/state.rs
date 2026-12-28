@@ -783,6 +783,7 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar_and_shifte
         && let Some(query) = ictx.va_query
         && let Some(sa) = shadow_arena
     {
+        let diag_validate = crate::rt_control::rt_diag_validate_env_enabled();
         let buffer_addrs = sa.buffer_addrs();
         let thread_task_cap = if ictx.is_indirect_dispatch {
             // Single-arg `ExecuteIndirect(Dispatch)` carries `(max_command_count, 0, 0)` because
@@ -881,6 +882,19 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar_and_shifte
             };
             let stride_usize = stride_bytes as usize;
             let scan_len = (clamped_tasks as usize).saturating_mul(stride_usize);
+            let task_cap_hit = diag_validate && clamped_tasks >= MAX_INDIRECT_VA_TASKS;
+            let shadowed_task_buf = diag_validate
+                && buf_id_opt
+                    .filter(|&id| sa.has_current_shadow(id))
+                    .or_else(|| {
+                        buffer_addrs
+                            .resolve_uma_slab_for_va(guest_base_va)
+                            .map(|(id, _)| id)
+                            .filter(|&id| sa.has_current_shadow(id))
+                    })
+                    .is_some();
+            let mut slab_cap_hit = false;
+            let mut range_cap_hit = false;
             for task_idx in 0..(clamped_tasks as usize) {
                 let task_base = task_idx * stride_usize;
                 for desc in group {
@@ -913,6 +927,9 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar_and_shifte
                     };
                     if !seen_indirect_slabs.contains(&slab_id) {
                         if seen_indirect_slabs.len() >= MAX_INDIRECT_VA_SLABS_PER_DISPATCH {
+                            if diag_validate {
+                                slab_cap_hit = true;
+                            }
                             continue;
                         }
                         seen_indirect_slabs.push(slab_id);
@@ -925,17 +942,45 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar_and_shifte
                         if !shadow_only_slabs.contains(&slab_id) {
                             shadow_only_slabs.push(slab_id);
                         }
-                        if missing_shadows.is_empty()
-                            && written_slab_ranges.len() < MAX_INDIRECT_WRITTEN_RANGES
-                            && let Some(entry) = sa.get(slab_id)
-                        {
-                            let chunk_rem = entry.chunk_remaining(slab_off);
-                            let bound = resolve_va_write_logical_extent(buffer_addrs, candidate_va)
-                                .map_or(chunk_rem, |r| r.min(chunk_rem));
-                            if bound > 0 {
-                                written_slab_ranges.push((slab_id, slab_off, bound));
+                        if missing_shadows.is_empty() {
+                            if written_slab_ranges.len() >= MAX_INDIRECT_WRITTEN_RANGES {
+                                if diag_validate {
+                                    range_cap_hit = true;
+                                }
+                            } else if let Some(entry) = sa.get(slab_id) {
+                                let chunk_rem = entry.chunk_remaining(slab_off);
+                                let bound =
+                                    resolve_va_write_logical_extent(buffer_addrs, candidate_va)
+                                        .map_or(chunk_rem, |r| r.min(chunk_rem));
+                                if bound > 0 {
+                                    written_slab_ranges.push((slab_id, slab_off, bound));
+                                }
                             }
                         }
+                    }
+                }
+            }
+            if diag_validate && (shadowed_task_buf || task_cap_hit || slab_cap_hit || range_cap_hit)
+            {
+                static LOOP3_DIAG_COUNT: std::sync::atomic::AtomicU32 =
+                    std::sync::atomic::AtomicU32::new(0);
+                if LOOP3_DIAG_COUNT.load(std::sync::atomic::Ordering::Relaxed) < 16 {
+                    let prev = LOOP3_DIAG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if prev < 16 {
+                        eprintln!(
+                            "[nyxia-rt-validate] loop3_diag occ={} desc_param={} stride={} indirect={} tasks={} shadowed_task_buf={} task_cap_hit={} slab_cap_hit={} range_cap_hit={} slabs={} ranges={}",
+                            prev + 1,
+                            desc_param,
+                            stride_bytes,
+                            ictx.is_indirect_dispatch,
+                            clamped_tasks,
+                            shadowed_task_buf,
+                            task_cap_hit,
+                            slab_cap_hit,
+                            range_cap_hit,
+                            seen_indirect_slabs.len(),
+                            written_slab_ranges.len(),
+                        );
                     }
                 }
             }
