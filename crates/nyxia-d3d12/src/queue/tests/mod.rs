@@ -8189,3 +8189,37 @@ mod issue_1038_tests {
         drop(guest_ram);
     }
 }
+
+#[test]
+fn completion_worker_reports_cpu_work_until_it_is_done() {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use gantry_host_api::HostGpu;
+    use gantry_host_api::mock::MockHost;
+
+    use super::completion::{CompletionWorkItem, QueueCompletionWorker, ScratchBufferReaper};
+
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let fence = host.create_fence(0).expect("fence");
+    let reaper = Arc::new(ScratchBufferReaper::new(Arc::clone(&host), fence));
+    let mut worker = QueueCompletionWorker::new(&reaper).expect("worker");
+    let item = |fence_value, has_shared_readbacks| CompletionWorkItem {
+        fence_value,
+        uma_copies: Vec::new(),
+        query_resolves: Vec::new(),
+        bop_writes: Vec::new(),
+        has_shared_readbacks,
+    };
+    worker.enqueue(item(1, true));
+    // Nothing to write on the CPU: not counted.
+    worker.enqueue(item(1, false));
+    assert_eq!(reaper.pending_cpu_work(), Some(1));
+    host.signal_fence(fence, 1).expect("signal");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while reaper.pending_cpu_work() != Some(0) {
+        assert!(Instant::now() < deadline, "worker never finished");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    worker.shutdown_and_join();
+}

@@ -75,11 +75,13 @@ impl Sample {
 ///   amount is driver-dependent and has not been verified here,
 /// - retained texture baselines, buffer CPU shadows, pending bytecode and resolved SPIR-V.
 ///   Pending bytecode is taken as `pending_blob_unique_bytes`: pipelines holding equal bytecode
-///   share one allocation.
+///   share one allocation,
+/// - shader cache modules in RAM: compressed payloads, and raw words no resolved pipeline shares.
 ///
 /// Not counted, to avoid counting twice or counting memory that is not private commit: imported
 /// guest memory (already guest committed), physical sections (section commit), and `ShadowArena`
-/// (already in host buffers).
+/// (already in host buffers). Memory waiting to be freed (`pending_free_*`, `inline_tex_retired_*`,
+/// `staging_*`) is still counted by the host totals.
 fn unexplained(i: &LedgerInputs) -> Option<i64> {
     let private = i.process.private_bytes?;
     let host_gpu = i
@@ -97,6 +99,11 @@ fn unexplained(i: &LedgerInputs) -> Option<i64> {
         i.buffer_cpu_shadow_bytes,
         i.d3d12.pending_blob_unique_bytes,
         i.d3d12.resolved_spirv_bytes,
+        i.d3d12.shader_cache.compressed_bytes,
+        i.d3d12
+            .shader_cache
+            .raw_bytes
+            .saturating_sub(i.d3d12.shader_cache.raw_in_resolved_spirv_bytes),
     ]
     .into_iter()
     .fold(0u64, u64::saturating_add);
@@ -105,7 +112,7 @@ fn unexplained(i: &LedgerInputs) -> Option<i64> {
 }
 
 pub(super) fn build_sample(t_ms: u64, i: &LedgerInputs) -> Sample {
-    let mut values: Vec<(String, u64)> = Vec::with_capacity(96);
+    let mut values: Vec<(String, u64)> = Vec::with_capacity(160);
     let mut put = |name: &str, value: u64| values.push((name.to_owned(), value));
     let process = [
         ("private_bytes", i.process.private_bytes),
@@ -127,6 +134,9 @@ pub(super) fn build_sample(t_ms: u64, i: &LedgerInputs) -> Sample {
     let d = &i.d3d12;
     let h = &i.host;
     let inline = &d.inline_textures;
+    let overlap = &inline.overlap;
+    let differs = &overlap.same_address_differs;
+    let (cache, views, pending) = (&d.shader_cache, &d.views, &d.pending_free);
     let res = &d.resource_textures;
     for (name, value) in [
         ("guest_private_committed_bytes", g.private_committed_bytes),
@@ -200,6 +210,81 @@ pub(super) fn build_sample(t_ms: u64, i: &LedgerInputs) -> Sample {
             "inline_tex_uav_estimated_bytes",
             inline.unordered_access_bytes,
         ),
+        (
+            "inline_tex_same_va_differs_dimension_count",
+            differs.dimension,
+        ),
+        ("inline_tex_same_va_differs_width_count", differs.width),
+        ("inline_tex_same_va_differs_height_count", differs.height),
+        (
+            "inline_tex_same_va_differs_depth_or_array_count",
+            differs.depth_or_array,
+        ),
+        ("inline_tex_same_va_differs_mips_count", differs.mip_levels),
+        ("inline_tex_same_va_differs_format_count", differs.format),
+        ("inline_tex_same_va_differs_layout_count", differs.layout),
+        (
+            "inline_tex_same_va_differs_uav_count",
+            differs.unordered_access,
+        ),
+        ("inline_tex_same_va_count", overlap.same_address.count),
+        (
+            "inline_tex_same_va_estimated_bytes",
+            overlap.same_address.estimated_bytes,
+        ),
+        ("inline_tex_inside_count", overlap.inside.count),
+        (
+            "inline_tex_inside_estimated_bytes",
+            overlap.inside.estimated_bytes,
+        ),
+        ("inline_tex_partial_count", overlap.partial.count),
+        (
+            "inline_tex_partial_estimated_bytes",
+            overlap.partial.estimated_bytes,
+        ),
+        ("inline_tex_container_count", overlap.container.count),
+        (
+            "inline_tex_container_estimated_bytes",
+            overlap.container.estimated_bytes,
+        ),
+        ("inline_tex_unreadable_count", inline.unreadable_entries),
+        (
+            "inline_tex_unreadable_estimated_bytes",
+            inline.unreadable_bytes,
+        ),
+        ("shader_cache_module_count", cache.modules),
+        ("shader_cache_compressed_bytes", cache.compressed_bytes),
+        ("shader_cache_raw_bytes", cache.raw_bytes),
+        (
+            "shader_cache_raw_in_resolved_spirv_bytes",
+            cache.raw_in_resolved_spirv_bytes,
+        ),
+        ("host_texture_count", h.textures.live),
+        ("host_image_view_count", h.live_image_views),
+        ("xbox_inline_view_count", views.inline_live),
+        ("xbox_inline_unindexed_view_count", views.inline_unindexed),
+        ("xbox_inline_retired_view_count", views.inline_retired),
+        ("resource_child_view_count", views.resource_child),
+        ("desc_token_live_count", views.tokens_live),
+        ("desc_token_texture_view_count", views.tokens_texture_view),
+        ("desc_token_slot_count", views.token_slots),
+        ("pending_free_buffer_count", pending.buffers),
+        ("pending_free_buffer_bytes", pending.buffer_bytes),
+        ("pending_free_texture_count", pending.textures),
+        (
+            "pending_free_texture_estimated_bytes",
+            pending.texture_bytes,
+        ),
+        ("pending_free_image_view_count", pending.image_views),
+        ("inline_tex_retired_count", pending.inline_textures),
+        (
+            "inline_tex_retired_estimated_bytes",
+            pending.inline_texture_bytes,
+        ),
+        ("staging_inflight_count", pending.staging_inflight),
+        ("staging_inflight_bytes", pending.staging_inflight_bytes),
+        ("staging_pooled_count", pending.staging_pooled),
+        ("staging_pooled_bytes", pending.staging_pooled_bytes),
         ("res_tex_count", res.count),
         ("res_tex_estimated_bytes", res.estimated_bytes),
         ("res_tex_guest_range_bytes", res.guest_range_bytes),

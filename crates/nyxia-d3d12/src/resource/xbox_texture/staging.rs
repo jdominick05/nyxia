@@ -128,6 +128,17 @@ impl XboxTextureStagingReaper {
         &self.baselines
     }
 
+    /// `(in-flight buffers, their bytes, pooled buffers, their bytes)` for the memory ledger.
+    pub(crate) fn ledger_counts(&self) -> (u64, u64, u64, u64) {
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        (
+            st.pending_staging.len() as u64,
+            st.pending_bytes,
+            st.pooled_staging.len() as u64,
+            st.pooled_bytes,
+        )
+    }
+
     #[inline]
     pub(crate) const fn is_shared(&self) -> bool {
         self.shared

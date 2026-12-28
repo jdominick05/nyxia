@@ -1205,27 +1205,34 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_rebar(
     if rt_control.bvh_telemetry_enabled() {
         let _ = bvh_telemetry.ensure_bda(true);
     }
+    let deferred_view_reaper = Arc::new(DeferredTextureViewReaper::new());
     crate::mem_ledger::register_device(crate::mem_ledger::DeviceProbe {
         descriptors: Arc::downgrade(&descriptors),
         inline_textures: Arc::downgrade(&xbox_inline_textures),
         resource_textures: Arc::downgrade(&upload_tracker.resource_textures),
         baselines: Arc::downgrade(upload_tracker.staging_reaper().baselines()),
         imported_guest_bytes: active_host_imports.guest_import_counter(),
+        buffer_reaper: Arc::downgrade(&deferred_buffer_reaper),
+        texture_reaper: Arc::downgrade(&deferred_texture_reaper),
+        view_reaper: Arc::downgrade(&deferred_view_reaper),
+        staging_reaper: Arc::downgrade(upload_tracker.staging_reaper()),
     });
+    let shader_cache = shader_cache.unwrap_or_else(|| Arc::new(ShaderCache::new()));
+    crate::mem_ledger::register_shader_cache(&shader_cache);
     let dev = ComObject::new(
         vtbl,
         DeviceState {
             xbox_inline_null_cbv_va: AtomicU64::new(0),
             xbox_out_of_line_flags: std::array::from_fn(|i| AtomicU32::new(u32::from(i == 0))),
             host,
-            shader_cache: shader_cache.unwrap_or_else(|| Arc::new(ShaderCache::new())),
+            shader_cache,
             descriptors,
             upload_tracker,
             buffer_addrs,
             texture_addrs: Arc::new(TextureAddressRegistry::default()),
             dual_depth_uav_textures: Arc::new(RwLock::new(HashMap::new())),
             xbox_inline_textures,
-            deferred_view_reaper: Arc::new(DeferredTextureViewReaper::new()),
+            deferred_view_reaper,
             deferred_texture_reaper,
             device_timeline,
             deferred_buffer_reaper,

@@ -87,6 +87,9 @@ pub struct SessionHostResourceStats {
     pub descriptor_heaps_live_count: u64,
     /// Estimated live descriptor heap backing bytes (`16` B/sampler slot, `32` B/view slot) (`#1083`).
     pub descriptor_heaps_live_bytes: u64,
+    /// Image views that are still alive on the host. Unlike `texture_views.live`, this also
+    /// drops the views a `destroy_texture` releases with their texture.
+    pub live_image_views: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,6 +104,8 @@ pub(super) struct ResourceTracker {
     pub(super) buffers: HashMap<BufferId, (u64, BufferResidencyKind)>,
     pub(super) textures: HashMap<TextureId, u64>,
     pub(super) texture_views: HashSet<TextureViewId>,
+    image_view_textures: HashMap<TextureViewId, TextureId>,
+    image_views_by_texture: HashMap<TextureId, HashSet<TextureViewId>>,
     pub(super) command_lists: HashSet<CommandListId>,
     pub(super) graphics_pipelines: HashSet<GraphicsPipelineId>,
     pub(super) compute_pipelines: HashSet<ComputePipelineId>,
@@ -112,6 +117,42 @@ pub(super) struct ResourceTracker {
 }
 
 impl ResourceTracker {
+    pub(super) fn insert_image_view(&mut self, texture: TextureId, view: TextureViewId) {
+        self.remove_image_view(view);
+        self.image_view_textures.insert(view, texture);
+        self.image_views_by_texture
+            .entry(texture)
+            .or_default()
+            .insert(view);
+        self.stats.live_image_views = self.image_view_textures.len() as u64;
+    }
+
+    pub(super) fn remove_image_view(&mut self, view: TextureViewId) {
+        let Some(texture) = self.image_view_textures.remove(&view) else {
+            return;
+        };
+        if let Some(views) = self.image_views_by_texture.get_mut(&texture) {
+            views.remove(&view);
+            if views.is_empty() {
+                self.image_views_by_texture.remove(&texture);
+            }
+        }
+        self.stats.live_image_views = self.image_view_textures.len() as u64;
+    }
+
+    /// Forget the views a host releases together with `texture`.
+    pub(super) fn remove_image_views_of(&mut self, texture: TextureId) {
+        for view in self
+            .image_views_by_texture
+            .remove(&texture)
+            .into_iter()
+            .flatten()
+        {
+            self.image_view_textures.remove(&view);
+        }
+        self.stats.live_image_views = self.image_view_textures.len() as u64;
+    }
+
     pub(super) fn insert_buffer(&mut self, id: BufferId, bytes: u64, kind: BufferResidencyKind) {
         if let Some((prev_bytes, prev_kind)) = self.buffers.insert(id, (bytes, kind)) {
             self.stats.live_buffer_bytes = self

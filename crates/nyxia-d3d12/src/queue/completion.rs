@@ -282,6 +282,16 @@ pub(super) struct CompletionWorkItem {
     pub(super) has_shared_readbacks: bool,
 }
 
+impl CompletionWorkItem {
+    /// Whether the worker writes guest or mapped memory for this item.
+    fn writes_cpu(&self) -> bool {
+        self.has_shared_readbacks
+            || !self.uma_copies.is_empty()
+            || !self.query_resolves.is_empty()
+            || !self.bop_writes.is_empty()
+    }
+}
+
 struct QueueCompletionInner {
     queue: VecDeque<CompletionWorkItem>,
     shutdown: bool,
@@ -301,6 +311,8 @@ pub(crate) struct ScratchBufferReaper {
     pending_count: AtomicUsize,
     /// Highest ticket confirmed accepted by `HostGpu::submit` on `fence`.
     last_submitted_ticket: AtomicU64,
+    /// Completion-worker items that still have guest or mapped memory to write (diagnostics).
+    cpu_work: AtomicUsize,
     /// Set once a `wait_fence` / `fence_value` failure or shutdown abort prevents confirming
     /// completion; blocks destroying `fence` and any potentially in-flight buffers.
     failed: AtomicBool,
@@ -392,6 +404,7 @@ impl ScratchBufferReaper {
             pending: Mutex::new(Vec::new()),
             pending_count: AtomicUsize::new(0),
             last_submitted_ticket: AtomicU64::new(0),
+            cpu_work: AtomicUsize::new(0),
             failed: AtomicBool::new(false),
             diag_psb_uma_failed_gpu_fault: AtomicBool::new(false),
             diag_psb_uma_tickets: Mutex::new(VecDeque::new()),
@@ -544,6 +557,30 @@ impl ScratchBufferReaper {
 
     pub(crate) fn last_submitted_ticket(&self) -> u64 {
         self.last_submitted_ticket.load(Ordering::Acquire)
+    }
+
+    /// Submitted tickets the fence has not reached. Unlike [`Self::is_ticket_completed`] this
+    /// never blocks, retires nothing and latches no failure; `None` when it cannot tell.
+    pub(crate) fn inflight_tickets(&self) -> Option<u64> {
+        if self.is_failed() {
+            return None;
+        }
+        let drained_clean = match self.drained_clean.try_read() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        if *drained_clean {
+            return Some(0);
+        }
+        // Fence before counter, so a racing submit can only raise the result.
+        let completed = self.host.fence_value(self.fence).ok()?;
+        Some(self.last_submitted_ticket().saturating_sub(completed))
+    }
+
+    /// Completion-worker items with CPU-side writes outstanding; `None` once the queue failed.
+    pub(crate) fn pending_cpu_work(&self) -> Option<u64> {
+        (!self.is_failed()).then(|| self.cpu_work.load(Ordering::Acquire) as u64)
     }
 
     /// Non-blockingly test whether `ticket` has completed on this queue's timeline fence.
@@ -852,6 +889,7 @@ impl ScratchBufferReaper {
 }
 
 pub(super) struct QueueCompletionWorker {
+    reaper: Arc<ScratchBufferReaper>,
     shared: Arc<(Mutex<QueueCompletionInner>, Condvar)>,
     thread: Option<JoinHandle<()>>,
 }
@@ -988,6 +1026,7 @@ impl QueueCompletionWorker {
                         crate::cmdlist::drop_b4g4r4a4_readbacks_for_fence(&worker_host, fence);
                         break;
                     }
+                    let writes_cpu = item.writes_cpu();
                     if item.has_shared_readbacks {
                         crate::cmdlist::flush_b4g4r4a4_readbacks_for_fence(
                             &worker_host,
@@ -1005,16 +1044,23 @@ impl QueueCompletionWorker {
                     if !item.bop_writes.is_empty() {
                         execute_bop_writes(&item.bop_writes);
                     }
+                    if writes_cpu {
+                        worker_reaper.cpu_work.fetch_sub(1, Ordering::AcqRel);
+                    }
                 }
             })
             .map_err(|_| GpuError::InvalidArgument("failed to spawn queue completion thread"))?;
         Ok(Self {
+            reaper: Arc::clone(reaper),
             shared,
             thread: Some(thread),
         })
     }
 
     pub(super) fn enqueue(&self, item: CompletionWorkItem) {
+        if item.writes_cpu() {
+            self.reaper.cpu_work.fetch_add(1, Ordering::AcqRel);
+        }
         let (lock, cvar) = &*self.shared;
         let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
         guard.queue.push_back(item);

@@ -512,6 +512,18 @@ fn eviction_purges_cached_views_and_unregisters_upload_tracker() {
     .expect("e2");
     assert_ne!(e1.texture_id, e2.texture_id);
 
+    // Memory ledger: the view and its texture move to the retired counts until the reap.
+    let counts = dev
+        .state
+        .xbox_inline_textures
+        .collect_ledger_entries(&in_slots, &mut Vec::new());
+    assert_eq!((counts.live_views, counts.retired_views), (0, 1));
+    assert_eq!(
+        (counts.retired_textures, counts.retired_estimated_bytes),
+        (1, 1024)
+    );
+    assert!(counts.query.is_some());
+
     // View must be purged from live cache AND upload_tracker entry unregistered immediately.
     assert_eq!(
         dev.state
@@ -532,6 +544,18 @@ fn eviction_purges_cached_views_and_unregisters_upload_tracker() {
     assert_eq!(dev.state.reap_retired_inline_textures(), 1);
     assert!(raw.destroyed_views().contains(&v1));
     assert!(raw.destroyed_textures().contains(&e1.texture_id));
+    let counts = dev
+        .state
+        .xbox_inline_textures
+        .collect_ledger_entries(&in_slots, &mut Vec::new());
+    assert_eq!(
+        (
+            counts.live_views,
+            counts.retired_views,
+            counts.retired_textures
+        ),
+        (0, 0, 0)
+    );
 }
 
 #[test]

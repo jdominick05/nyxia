@@ -8,11 +8,38 @@ use crate::cmdlist::shadow_arena::SlabOwnershipMap;
 use crate::resource::ActiveHostImportRegistry;
 
 use super::intervals::union_len;
+use super::objects::walk_caches;
+use super::overlap::{classify, mark_unreadable};
 use super::resource_textures::aggregate;
 use super::snapshot::aggregate_inline;
 use super::*;
 
 const TILE: u64 = TILE_BYTES;
+
+fn key_fields() -> InlineKeyFields {
+    InlineKeyFields {
+        dimension: 3,
+        width: 64,
+        height: 64,
+        depth_or_array: 1,
+        mip_levels: 1,
+        format: gantry_host_api::resource::Format::R8G8B8A8Unorm,
+        layout: 0,
+    }
+}
+
+fn ranged(guest_va: u64, len: u64, estimated_bytes: u64) -> InlineLedgerEntry {
+    InlineLedgerEntry {
+        guest_va,
+        guest_len: Some(len),
+        estimated_bytes,
+        linear: false,
+        unordered_access: false,
+        in_descriptor: false,
+        key: key_fields(),
+        unreadable: false,
+    }
+}
 
 #[test]
 fn interval_union_handles_overlap_touching_duplicates_and_containment() {
@@ -185,6 +212,8 @@ fn inline_aggregate_splits_bound_tiling_and_uav() {
         linear,
         unordered_access,
         in_descriptor,
+        key: key_fields(),
+        unreadable: false,
     };
     let walk = aggregate_inline(&[
         entry(0x1000, Some(0x100), true, false, true),
@@ -251,7 +280,208 @@ fn compute_template_releases_pending_bytes_on_success_and_failure() {
         let (pending_total, pending_unique, words) = ledger.bytes();
         assert_eq!((pending_total, pending_unique), (0, 0));
         assert_eq!(words > 0, succeeds);
+        let caches = [Arc::clone(&cache)];
+        let held = walk_caches(&caches, &ledger);
+        assert_eq!((held.modules, held.compressed_bytes), (1, 0));
+        assert_eq!(held.raw_in_resolved_spirv_bytes, words);
         drop((resolved, template));
         assert_eq!(ledger.bytes(), (0, 0, 0));
+        let released = walk_caches(&caches, &ledger);
+        assert_eq!(released.raw_bytes, held.raw_bytes);
+        assert_eq!(released.raw_in_resolved_spirv_bytes, 0);
     }
+}
+
+#[test]
+fn overlap_classes_count_each_entry_once_in_priority_order() {
+    let mut other_format = ranged(0x1000, 0x1000, 2);
+    other_format.key.format = gantry_host_api::resource::Format::R8Unorm;
+    let mut uav = ranged(0x1000, 0x100, 4);
+    uav.unordered_access = true;
+    let entries = [
+        // Same address, although one range holds the other.
+        ranged(0x1000, 0x1000, 1),
+        other_format,
+        uav,
+        // Inside the first range.
+        ranged(0x1800, 0x100, 8),
+        // Crosses the end of the first range, then crossed by the next one.
+        ranged(0x1f00, 0x200, 16),
+        ranged(0x2000, 0x200, 32),
+        // Holds one range and crosses nothing.
+        ranged(0x3000, 0x1000, 64),
+        ranged(0x3800, 0x100, 128),
+        // Touching is not overlapping.
+        ranged(0x4000, 0x100, 256),
+        ranged(0x4100, 0x100, 512),
+    ];
+    let walk = classify(&entries);
+    let class = |c: OverlapClass| (c.count, c.estimated_bytes);
+    assert_eq!(class(walk.same_address), (3, 7));
+    assert_eq!(class(walk.inside), (2, 8 + 128));
+    assert_eq!(class(walk.partial), (2, 16 + 32));
+    assert_eq!(class(walk.container), (1, 64));
+    assert_eq!(
+        walk.same_address_differs,
+        KeyFieldDiffs {
+            format: 3,
+            unordered_access: 3,
+            ..KeyFieldDiffs::default()
+        }
+    );
+    // An entry without a range still shares an address.
+    let mut bare = ranged(0x9000, 0, 1);
+    bare.guest_len = None;
+    let walk = classify(&[bare, bare]);
+    assert_eq!(class(walk.same_address), (2, 2));
+    assert_eq!(walk.same_address_differs, KeyFieldDiffs::default());
+    assert_eq!(classify(&[]), InlineOverlapWalk::default());
+}
+
+#[test]
+fn overlap_classes_match_a_pairwise_reference() {
+    let mut seed = 0x1234_5678_9abc_def0u64;
+    let mut next = |below: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % below
+    };
+    for _ in 0..300 {
+        let entries: Vec<_> = (0..2 + next(14))
+            .map(|_| ranged(1 + next(40), 1 + next(12), 1))
+            .collect();
+        let mut expected = [0u64; 4];
+        for (i, a) in entries.iter().enumerate() {
+            let (start, end) = (a.guest_va, a.guest_va + a.guest_len.unwrap());
+            let others: Vec<_> = entries
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| i != j)
+                .map(|(_, b)| (b.guest_va, b.guest_va + b.guest_len.unwrap()))
+                .collect();
+            let class = if others.iter().any(|&(s, _)| s == start) {
+                0
+            } else if others.iter().any(|&(s, e)| s < start && e >= end) {
+                1
+            } else if others
+                .iter()
+                .any(|&(s, e)| (s < start && e > start) || (s < end && e > end && s > start))
+            {
+                2
+            } else if others.iter().any(|&(s, e)| s > start && e <= end) {
+                3
+            } else {
+                continue;
+            };
+            expected[class] += 1;
+        }
+        let walk = classify(&entries);
+        assert_eq!(
+            [
+                walk.same_address.count,
+                walk.inside.count,
+                walk.partial.count,
+                walk.container.count
+            ],
+            expected,
+            "{entries:?}"
+        );
+    }
+}
+
+#[test]
+fn unreadable_ranges_are_flagged_with_one_query_per_page_run() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::exports::{GuestVirtualAllocation, VirtualAllocationQueryCallback};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    // Committed and readable, then reserved only, then nothing.
+    let query: VirtualAllocationQueryCallback = Arc::new(move |addr| {
+        counted.fetch_add(1, Ordering::Relaxed);
+        let (region_base, committed) = match addr {
+            0x1_0000..0x2_0000 => (0x1_0000, true),
+            0x2_0000..0x3_0000 => (0x2_0000, false),
+            _ => return None,
+        };
+        Some(GuestVirtualAllocation {
+            allocation_base: 0x1_0000,
+            allocation_size: 0x2_0000,
+            region_base,
+            region_size: 0x1_0000,
+            committed,
+            protection: 0x04,
+            is_physical: false,
+        })
+    });
+    let mut entries = vec![ranged(0x1_0000, 0x100, 1); 100];
+    entries.push(ranged(0x1_ff00, 0x200, 2)); // runs into the reserved pages
+    entries.push(ranged(0x2_0000, 0x100, 4));
+    entries.push(ranged(0x4_0000, 0x100, 8)); // no allocation
+    mark_unreadable(&mut entries, &query);
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+    let walk = aggregate_inline(&entries);
+    assert_eq!((walk.unreadable_entries, walk.unreadable_bytes), (3, 14));
+}
+
+#[test]
+fn token_counts_balance_across_view_invalidation() {
+    use std::collections::HashSet;
+
+    use gantry_host_api::TextureViewId;
+    use gantry_host_api::descriptor::Descriptor;
+
+    use crate::heap::DescriptorRegistry;
+    use crate::types::D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+
+    let registry = DescriptorRegistry::new();
+    let views = [TextureViewId::new(1, 1), TextureViewId::new(2, 1)];
+    for view in views.iter().chain(&views) {
+        registry.intern_xbox_token(
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            Descriptor::Texture(*view),
+            None,
+        );
+    }
+    assert_eq!(registry.token_counts(), (2, 2, 2));
+    registry.invalidate_texture_view_tokens(&HashSet::from(views));
+    assert_eq!(registry.token_counts(), (0, 0, 2));
+}
+
+#[test]
+fn inflight_sample_follows_submitted_tickets_without_changing_the_queue() {
+    use gantry_host_api::HostGpu;
+    use gantry_host_api::mock::MockHost;
+
+    use crate::queue::ScratchBufferReaper;
+    use crate::resource::{DeviceTimeline, InflightSample};
+
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let timeline = DeviceTimeline::new();
+    let sample = |tickets, cpu_pending| InflightSample {
+        tickets: Some(tickets),
+        cpu_pending: Some(cpu_pending),
+    };
+    assert_eq!(timeline.inflight_sample(), sample(0, 0));
+    let queues: Vec<_> = [3u64, 1]
+        .into_iter()
+        .map(|submitted| {
+            let fence = host.create_fence(0).expect("fence");
+            let reaper = Arc::new(ScratchBufferReaper::new(Arc::clone(&host), fence));
+            timeline.register_queue(&reaper);
+            reaper.record_submitted(submitted);
+            (fence, reaper)
+        })
+        .collect();
+    assert_eq!(timeline.inflight_sample(), sample(4, 0));
+    host.signal_fence(queues[0].0, 2).expect("signal");
+    assert_eq!(timeline.inflight_sample(), sample(2, 0));
+    host.signal_fence(queues[0].0, 3).expect("signal");
+    host.signal_fence(queues[1].0, 1).expect("signal");
+    assert_eq!(timeline.inflight_sample(), sample(0, 0));
+    // A failed queue makes the sample unknown rather than zero.
+    timeline.mark_queue_failed();
+    assert_eq!(timeline.inflight_sample(), InflightSample::default());
 }

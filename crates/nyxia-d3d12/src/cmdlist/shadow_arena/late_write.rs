@@ -1,5 +1,8 @@
 //! Diagnostic-only submit-time recheck of indirect-VA task buffers that held no VA when Loop 3
 //! scanned them at `Dispatch()` record time (`#1147`). Never changes admission.
+//!
+//! Each line also says how far behind the queues were (`#1157`); see `docs/learnings/testing.md`
+//! for how to read those fields.
 
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
@@ -7,6 +10,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use gantry_host_api::BufferId;
+
+use crate::resource::InflightSample;
 
 /// Cap on queued probes, per arena and (as a lifetime total) per process.
 pub(crate) const MAX_LATE_WRITE_PROBES: u32 = 24;
@@ -91,6 +96,14 @@ struct PendingProbe {
     submits_after: u32,
     owner_submitted: bool,
     zero_at_owner_submit: bool,
+    at_record: InflightSample,
+    at_owner_submit: Option<InflightSample>,
+    /// Lowest ticket count seen from record up to and including the owner submit.
+    min_inflight: Option<u64>,
+}
+
+fn count_text(count: Option<u64>) -> String {
+    count.map_or_else(|| "unknown".to_owned(), |n| n.to_string())
 }
 
 /// Bounded per-arena probe queue.
@@ -135,7 +148,7 @@ impl LateWriteQueue {
 
     /// Queue `probe` unless an equal one is pending (Loop 3 runs once per admission phase) or a
     /// cap is reached.
-    pub(super) fn push(&self, probe: LateWriteProbe) {
+    pub(super) fn push(&self, probe: LateWriteProbe, at_record: InflightSample) {
         let mut pending = self.pending();
         if pending.len() >= MAX_LATE_WRITE_PROBES as usize
             || pending.iter().any(|p| p.probe == probe)
@@ -156,6 +169,9 @@ impl LateWriteQueue {
             submits_after: 0,
             owner_submitted: false,
             zero_at_owner_submit: false,
+            at_record,
+            at_owner_submit: None,
+            min_inflight: at_record.tickets,
         });
         PENDING_PROBES.fetch_add(1, Ordering::Relaxed);
     }
@@ -167,6 +183,7 @@ impl LateWriteQueue {
     pub(super) fn recheck(
         &self,
         batch: &[usize],
+        now: InflightSample,
         read: impl Fn(&LateWriteProbe) -> Option<Vec<u8>>,
     ) -> Vec<String> {
         let _gate = self.recheck_gate.lock().unwrap_or_else(|p| p.into_inner());
@@ -176,6 +193,15 @@ impl LateWriteQueue {
         for mut entry in work {
             entry.submits_after += 1;
             let at_owner_submit = !entry.owner_submitted && batch.contains(&entry.probe.list_key);
+            if !entry.owner_submitted {
+                entry.min_inflight = match (entry.min_inflight, now.tickets) {
+                    (Some(low), Some(tickets)) => Some(low.min(tickets)),
+                    (low, tickets) => low.or(tickets),
+                };
+            }
+            if at_owner_submit {
+                entry.at_owner_submit = Some(now);
+            }
             entry.owner_submitted |= at_owner_submit;
             let expired = entry.submits_after >= LATE_WRITE_SUBMIT_LIMIT;
             if !entry.owner_submitted && !expired {
@@ -199,13 +225,22 @@ impl LateWriteQueue {
             };
             let bytes = bytes.unwrap_or_default();
             lines.push(format!(
-                "[nyxia-rt-validate] loop3_diag kind={kind} src={} submits_after={} owner_submitted={} at_owner_submit={at_owner_submit} zero_at_owner_submit={} valid_vas={valid_vas} head16={} nz_bytes={}",
+                "[nyxia-rt-validate] loop3_diag kind={kind} src={} submits_after={} owner_submitted={} at_owner_submit={at_owner_submit} zero_at_owner_submit={} valid_vas={valid_vas} head16={} nz_bytes={} inflight_at_record={} inflight_at_owner_submit={} min_inflight={} cpu_pending_at_record={} cpu_pending_at_owner_submit={}",
                 entry.probe.source.label(),
                 entry.submits_after,
                 entry.owner_submitted,
                 entry.zero_at_owner_submit,
                 head16_hex(&bytes),
                 nonzero_bytes(&bytes),
+                count_text(entry.at_record.tickets),
+                entry
+                    .at_owner_submit
+                    .map_or_else(|| "na".to_owned(), |s| count_text(s.tickets)),
+                count_text(entry.min_inflight),
+                count_text(entry.at_record.cpu_pending),
+                entry
+                    .at_owner_submit
+                    .map_or_else(|| "na".to_owned(), |s| count_text(s.cpu_pending)),
             ));
             PENDING_PROBES.fetch_sub(1, Ordering::Relaxed);
         }

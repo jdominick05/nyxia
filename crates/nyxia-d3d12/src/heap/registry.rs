@@ -398,6 +398,18 @@ impl DescriptorRegistry {
         views
     }
 
+    /// `(live tokens, live tokens referring to a texture view, token table length)` for the
+    /// memory ledger.
+    pub(crate) fn token_counts(&self) -> (u64, u64, u64) {
+        let table = self.tokens.read().unwrap_or_else(|p| p.into_inner());
+        (
+            // `dedup` holds exactly the records that have not been invalidated.
+            table.dedup.len() as u64,
+            table.view_to_tokens.values().map(|t| t.len() as u64).sum(),
+            table.records.len() as u64,
+        )
+    }
+
     /// Create an empty descriptor registry (heap IDs start at `1`).
     pub fn new() -> Self {
         Self {

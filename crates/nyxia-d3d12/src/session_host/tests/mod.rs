@@ -1869,3 +1869,45 @@ fn session_host_buffer_and_descriptor_heap_residency_split() {
     assert_eq!(s3.descriptor_heaps_live_count, 0);
     assert_eq!(s3.descriptor_heaps_live_bytes, 0);
 }
+
+#[test]
+fn live_image_views_balance_across_view_and_texture_destroy() {
+    use gantry_host_api::mock::MockHost;
+    use gantry_host_api::resource::{Format, TextureDimension, TextureUsage};
+
+    let session = SessionHostGpu::new(Arc::new(MockHost::new()) as Arc<dyn HostGpu>);
+    let desc = TextureDesc {
+        dimension: TextureDimension::D2,
+        format: Format::R8G8B8A8Unorm,
+        width: 8,
+        height: 8,
+        depth: 1,
+        array_layers: 1,
+        mip_levels: 1,
+        sample_count: 1,
+        usage: TextureUsage {
+            sampled: true,
+            ..TextureUsage::default()
+        },
+        memory: MemoryClass::Device,
+        initial_state: ResourceState::Common,
+    };
+    let first = session.create_texture(&desc).unwrap();
+    let second = session.create_texture(&desc).unwrap();
+    let view = |texture| {
+        session
+            .create_texture_view(&TextureViewDesc::level_zero(texture, Format::R8G8B8A8Unorm))
+            .unwrap()
+    };
+    let (a, _b, c) = (view(first), view(first), view(second));
+    assert_eq!(session.resource_stats().live_image_views, 3);
+    session.destroy_texture_view(a);
+    assert_eq!(session.resource_stats().live_image_views, 2);
+    // Releases the remaining view of `first` with it; the older counter still lists it.
+    session.destroy_texture(first);
+    assert_eq!(session.resource_stats().live_image_views, 1);
+    assert_eq!(session.resource_stats().texture_views.live, 2);
+    session.destroy_texture_view(c);
+    session.destroy_texture(second);
+    assert_eq!(session.resource_stats().live_image_views, 0);
+}

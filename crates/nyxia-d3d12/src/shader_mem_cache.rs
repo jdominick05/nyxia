@@ -672,6 +672,22 @@ pub struct ShaderCache {
     saved_gen: AtomicU64,
 }
 
+impl ShaderCache {
+    /// Visit the storage of every compiled module held in memory (memory ledger).
+    pub(crate) fn for_each_compiled_store(&self, mut visit: impl FnMut(&SpirvWordStore)) {
+        for entry in self
+            .modules
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+        {
+            if let CachedShaderEntry::Compiled { words, .. } = entry {
+                visit(words);
+            }
+        }
+    }
+}
+
 impl Default for ShaderCache {
     fn default() -> Self {
         Self::new()
