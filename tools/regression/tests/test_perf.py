@@ -672,6 +672,227 @@ class TestPerfRegression(unittest.TestCase):
         )
         self.assertEqual(blob1, blob2)
 
+    def test_multisample_concurrency_no_cross_pairing(self) -> None:
+        base = _make_bundle("base", _make_warm_summary())
+        # Alone: WARN (peak=1 < baseline 4 - 1, but prewarm_completed=10 < 50).
+        run_a = _make_bundle(
+            "run-a",
+            _make_warm_summary(
+                gpu_milestones={"pso_prewarm_enqueued": 10, "pso_prewarm_completed": 10},
+                vk_pipeline_feedback={"vk_create_peak_in_flight_total": 1},
+            ),
+        )
+        # Alone: PASS (peak=4, prewarm_completed=1600).
+        run_b = _make_bundle(
+            "run-b",
+            _make_warm_summary(
+                gpu_milestones={"pso_prewarm_enqueued": 1600, "pso_prewarm_completed": 1600},
+                vk_pipeline_feedback={"vk_create_peak_in_flight_total": 4},
+            ),
+        )
+        self.assertEqual(
+            _by_id(evaluate(run_a, base))["perf.compile.concurrency_collapse"].verdict,
+            Verdict.WARN.value,
+        )
+        self.assertEqual(
+            _by_id(evaluate(run_b, base))["perf.compile.concurrency_collapse"].verdict,
+            Verdict.PASS.value,
+        )
+
+        for pair in ([run_a, run_b], [run_b, run_a]):
+            check = _by_id(evaluate_multi_sample(pair, [base]))["perf.compile.concurrency_collapse"]
+            self.assertEqual(check.verdict, Verdict.WARN.value)
+            self.assertEqual(check.metric.value, 1)
+            self.assertEqual(check.details["pso_prewarm_completed"], 10)
+
+        # A genuinely serialized run still FAILs with its own prewarm_completed count.
+        run_fail = _make_bundle(
+            "run-fail",
+            _make_warm_summary(
+                gpu_milestones={"pso_prewarm_enqueued": 1600, "pso_prewarm_completed": 1600},
+                vk_pipeline_feedback={"vk_create_peak_in_flight_total": 1},
+            ),
+        )
+        fail_check = _by_id(evaluate_multi_sample([run_b, run_fail], [base]))[
+            "perf.compile.concurrency_collapse"
+        ]
+        self.assertEqual(fail_check.verdict, Verdict.FAIL.value)
+        self.assertEqual(fail_check.metric.value, 1)
+        self.assertEqual(fail_check.details["pso_prewarm_completed"], 1600)
+
+    def test_multisample_inline_textures_no_cross_pairing(self) -> None:
+        base = _make_bundle("base", _make_warm_summary())
+        # Alone: PASS (3.8 GiB <= 4 GiB budget).
+        run_a = _make_bundle(
+            "it-a",
+            _make_warm_summary(
+                vram_residency={
+                    "inline_textures": {
+                        "budget_bytes": 4 * _GIB,
+                        "live_estimated_bytes": int(3.8 * _GIB),
+                        "peak_live_estimated_bytes": int(3.8 * _GIB),
+                    }
+                }
+            ),
+        )
+        # Alone: PASS (5.5 GiB <= 6 GiB budget).
+        run_b = _make_bundle(
+            "it-b",
+            _make_warm_summary(
+                vram_residency={
+                    "inline_textures": {
+                        "budget_bytes": 6 * _GIB,
+                        "live_estimated_bytes": int(5.5 * _GIB),
+                        "peak_live_estimated_bytes": int(5.5 * _GIB),
+                    }
+                }
+            ),
+        )
+        self.assertEqual(
+            _by_id(evaluate(run_a, base))["perf.memory.inline_textures_unbounded"].verdict,
+            Verdict.PASS.value,
+        )
+        self.assertEqual(
+            _by_id(evaluate(run_b, base))["perf.memory.inline_textures_unbounded"].verdict,
+            Verdict.PASS.value,
+        )
+        joint = _by_id(evaluate_multi_sample([run_a, run_b], [base]))[
+            "perf.memory.inline_textures_unbounded"
+        ]
+        self.assertEqual(joint.verdict, Verdict.PASS.value)
+
+        # When one run genuinely breaches its own budget cap, FAIL reports that run's values.
+        run_fail = _make_bundle(
+            "it-fail",
+            _make_warm_summary(
+                vram_residency={
+                    "inline_textures": {
+                        "budget_bytes": 6 * _GIB,
+                        "live_estimated_bytes": 8 * _GIB,
+                        "peak_live_estimated_bytes": 8 * _GIB,
+                    }
+                }
+            ),
+        )
+        joint_fail = _by_id(evaluate_multi_sample([run_a, run_fail], [base]))[
+            "perf.memory.inline_textures_unbounded"
+        ]
+        self.assertEqual(joint_fail.verdict, Verdict.FAIL.value)
+        self.assertEqual(joint_fail.metric.value, 8 * _GIB)
+        self.assertEqual(joint_fail.metric.baseline, 6 * _GIB)
+
+    def test_multisample_prewarm_ratio_no_cross_pairing(self) -> None:
+        base = _make_bundle("base", _make_warm_summary())
+        low_enq = _make_bundle(
+            "pw-low",
+            _make_warm_summary(
+                gpu_milestones={
+                    "pso_prewarm_enqueued": 10,
+                    "pso_prewarm_completed": 5,
+                    "pso_prewarm_dropped": 0,
+                    "pso_prewarm_failed": 0,
+                }
+            ),
+        )
+        healthy = _make_bundle(
+            "pw-ok",
+            _make_warm_summary(
+                gpu_milestones={
+                    "pso_prewarm_enqueued": 200,
+                    "pso_prewarm_completed": 199,
+                    "pso_prewarm_dropped": 0,
+                    "pso_prewarm_failed": 0,
+                }
+            ),
+        )
+        joint = _by_id(evaluate_multi_sample([low_enq, healthy], [base]))[
+            "perf.prewarm.completion_ratio"
+        ]
+        self.assertEqual(joint.verdict, Verdict.PASS.value)
+        self.assertAlmostEqual(joint.metric.value, 199 / 200)
+
+    def test_retention_missing_aux_fields_unknown_not_pass(self) -> None:
+        summary = _make_warm_summary(
+            shader_cache={"loaded_compiled": 100, "hits": 160, "misses": 40},
+        )
+        summary["pipeline_cache"] = {"driver_retained_data": False}
+        cand = _make_bundle("ret-missing-aux", summary)
+        self.assertEqual(classify_regime(cand)["cache_regime"], "partially_warm")
+        idx = _by_id(evaluate(cand, None))
+        self.assertEqual(idx["perf.cache.driver_retained_data"].verdict, Verdict.UNKNOWN.value)
+
+    def test_effective_peak_commit_uses_max_of_all_sources(self) -> None:
+        cand = _make_bundle(
+            "os-lower",
+            _make_warm_summary(
+                frame_time_stats={"peak_host_commit_bytes": 28 * _GIB},
+                time_to_first_3d={"first_nonblack_frame_host_commit_bytes": 28 * _GIB},
+                process_memory={"peak_host_commit_bytes_os": 20 * _GIB},
+            ),
+        )
+        self.assertEqual(extract_metrics(cand)["effective_peak_host_commit_bytes"], 28 * _GIB)
+
+    def test_unknown_and_cold_regime_emit_stable_check_ids(self) -> None:
+        stable_ids = (
+            "perf.heavy_gate.warm_deferrals",
+            "perf.heavy_gate.demand_heavy_compiles",
+            "perf.pso.blocked_guest_heavy_count",
+            "perf.cache.shader_cache_hit_rate",
+        )
+        s_unknown = _make_warm_summary()
+        s_unknown.pop("pipeline_cache", None)
+        s_unknown.pop("shader_cache", None)
+        s_unknown.pop("vk_pipeline_feedback", None)
+        unk_bundle = _make_bundle("unk", s_unknown)
+        self.assertEqual(classify_regime(unk_bundle)["cache_regime"], "unknown")
+        unk_idx = _by_id(evaluate(unk_bundle, None))
+        for cid in stable_ids:
+            self.assertIn(cid, unk_idx)
+            self.assertEqual(unk_idx[cid].verdict, Verdict.UNKNOWN.value)
+
+        cold = _make_bundle(
+            "cold",
+            _make_warm_summary(
+                pipeline_cache={
+                    "load_outcome": "missing",
+                    "supplied_bytes": 0,
+                    "driver_retained_data": False,
+                },
+                shader_cache={"loaded_compiled": 0, "hits": 10, "misses": 190},
+                vk_pipeline_feedback={
+                    "feedback_cache_hit_graphics": 5,
+                    "feedback_cache_miss_graphics": 195,
+                    "feedback_cache_hit_compute": 0,
+                    "feedback_cache_miss_compute": 0,
+                },
+            ),
+        )
+        cold_idx = _by_id(evaluate(cold, cold))
+        for cid in stable_ids:
+            self.assertIn(cid, cold_idx)
+            self.assertEqual(cold_idx[cid].verdict, Verdict.PASS.value)
+
+    def test_config_expected_statuses_string_and_invalid_threshold_fail_closed(self) -> None:
+        base = _make_bundle("base", _make_warm_summary())
+        cand = _make_bundle("cand", _make_warm_summary())
+
+        checks_str = evaluate(cand, base, config={"expected_statuses": "EXITED"})
+        idx_str = _by_id(checks_str)
+        self.assertEqual(idx_str["perf.workload.integrity"].verdict, Verdict.PASS.value)
+
+        checks_bad_thresh = evaluate(
+            cand,
+            base,
+            config={"thresholds": {"steady_state_p50_ms": {"warn_abs": "not-a-number"}}},
+        )
+        self.assertEqual(len(checks_bad_thresh), 1)
+        self.assertEqual(checks_bad_thresh[0].id, "perf.config.valid")
+        self.assertEqual(checks_bad_thresh[0].verdict, Verdict.INCONCLUSIVE.value)
+
+        checks_bad_map = evaluate(cand, base, config={"thresholds": "invalid"})
+        self.assertEqual(checks_bad_map[0].id, "perf.config.valid")
+        self.assertEqual(checks_bad_map[0].verdict, Verdict.INCONCLUSIVE.value)
+
 
 if __name__ == "__main__":
     unittest.main()

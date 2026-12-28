@@ -22,7 +22,7 @@ import math
 import statistics
 from typing import Any
 
-from .contracts import CaptureBundle, CheckResult, MetricDelta, Verdict
+from .contracts import VERDICT_PRECEDENCE, CaptureBundle, CheckResult, MetricDelta, Verdict
 
 DOMAIN = "perf"
 
@@ -178,16 +178,82 @@ def _merge_config(overrides: dict[str, Any] | None) -> dict[str, Any]:
     if not overrides:
         return merged
     for key, value in overrides.items():
-        if key == "thresholds" and isinstance(value, dict):
-            target = merged["thresholds"]
-            for metric_key, spec in value.items():
-                if isinstance(spec, dict):
-                    base_spec = dict(target.get(metric_key, {}))
-                    base_spec.update(spec)
-                    target[metric_key] = base_spec
+        if key == "thresholds":
+            if isinstance(value, dict):
+                target = merged["thresholds"]
+                for metric_key, spec in value.items():
+                    if isinstance(spec, dict):
+                        base_spec = dict(target.get(metric_key, {}))
+                        base_spec.update(spec)
+                        target[metric_key] = base_spec
+                    else:
+                        target[metric_key] = spec
+            else:
+                merged["thresholds"] = value
+        elif key == "expected_statuses" and isinstance(value, str):
+            merged["expected_statuses"] = (value,) if value else ()
         else:
             merged[key] = value
     return merged
+
+
+def _is_finite_number(value: Any) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(float(value))
+    )
+
+
+def _validate_config(cfg: dict[str, Any]) -> list[str]:
+    errors: list[str] = []
+    for key, default_val in DEFAULT_CONFIG.items():
+        if key in ("thresholds", "expected_statuses"):
+            continue
+        if isinstance(default_val, (int, float)) and not isinstance(default_val, bool):
+            val = cfg.get(key)
+            if not _is_finite_number(val):
+                errors.append(f"{key} must be a finite number (got {val!r})")
+
+    expected = cfg.get("expected_statuses")
+    if isinstance(expected, str):
+        pass
+    elif isinstance(expected, (list, tuple, set, frozenset)):
+        if not all(isinstance(item, str) for item in expected):
+            errors.append(f"expected_statuses entries must be strings (got {expected!r})")
+    else:
+        errors.append(f"expected_statuses must be a string or sequence of strings (got {expected!r})")
+
+    for opt_int_key in ("min_draw_calls", "min_inline_textures"):
+        val = cfg.get(opt_int_key)
+        if val is not None and (isinstance(val, bool) or not isinstance(val, int)):
+            errors.append(f"{opt_int_key} must be an integer or None (got {val!r})")
+
+    thresholds = cfg.get("thresholds")
+    if not isinstance(thresholds, dict):
+        errors.append(f"thresholds must be a mapping (got {thresholds!r})")
+    else:
+        for metric_key, spec in thresholds.items():
+            if not isinstance(spec, dict):
+                errors.append(f"thresholds.{metric_key} must be a mapping (got {spec!r})")
+                continue
+            for field_name in ("warn_abs", "warn_pct", "fail_abs", "fail_pct"):
+                val = spec.get(field_name)
+                if not _is_finite_number(val):
+                    errors.append(
+                        f"thresholds.{metric_key}.{field_name} must be a finite number (got {val!r})"
+                    )
+    return errors
+
+
+def _pick_worst_candidate(
+    outcomes: list[tuple[str, tuple[float, ...], CheckResult]],
+) -> CheckResult:
+    best = max(
+        outcomes,
+        key=lambda item: (VERDICT_PRECEDENCE[item[0]], item[1]),
+    )
+    return best[2]
 
 
 def _as_dict(value: Any) -> dict[str, Any] | None:
@@ -419,13 +485,10 @@ def extract_metrics(bundle: CaptureBundle) -> dict[str, float | int | bool | Non
     if os_peak_commit is None:
         os_peak_commit = _as_int(_get_path(fts, "peak_host_commit_bytes_os"))
 
-    effective_peak_commit: int | None = None
-    if os_peak_commit is not None:
-        effective_peak_commit = os_peak_commit
-    else:
-        candidates_commit = [c for c in (sampled_commit, first_nb_commit) if c is not None]
-        if candidates_commit:
-            effective_peak_commit = max(candidates_commit)
+    candidates_commit = [
+        c for c in (os_peak_commit, sampled_commit, first_nb_commit) if c is not None
+    ]
+    effective_peak_commit: int | None = max(candidates_commit) if candidates_commit else None
 
     commit_clipped: bool | None = None
     if sampled_commit is not None and first_nb_commit is not None:
@@ -780,7 +843,8 @@ def _check_workload_integrity(
         reasons.append("missing_summary")
         return reasons
 
-    expected_statuses = tuple(cfg["expected_statuses"])
+    raw_expected = cfg["expected_statuses"]
+    expected_statuses = (raw_expected,) if isinstance(raw_expected, str) else tuple(raw_expected)
     status = summary.get("status")
     if isinstance(status, str) and expected_statuses and status not in expected_statuses:
         reasons.append(f"unexpected_status:{status}")
@@ -834,362 +898,619 @@ def _eval_class_a_invariants(
     results: list[CheckResult] = []
     cache_regime = cand_regimes[0]["cache_regime"]
 
-    # 1. Pipeline cache retention (Class A).
+    # 1. Pipeline cache retention (Class A, evaluated per candidate).
     ret_vals = [m["pipeline_cache_driver_retained_data"] for m in cand_metrics_list]
-    if all(v is None for v in ret_vals):
-        results.append(
-            CheckResult(
-                id="perf.cache.driver_retained_data",
-                domain=DOMAIN,
-                name="VkPipelineCache driver retention",
-                verdict=Verdict.UNKNOWN.value,
-                message="pipeline_cache.driver_retained_data is missing",
-                details={"stability_class": "A"},
+    ret_outcomes: list[tuple[str, tuple[float, ...], CheckResult]] = []
+    for m, reg in zip(cand_metrics_list, cand_regimes):
+        ret = m["pipeline_cache_driver_retained_data"]
+        cand_regime = reg["cache_regime"]
+        sig = reg["signals"]
+        load_outcome = sig["pipeline_cache_load_outcome"]
+        supplied = sig["pipeline_cache_supplied_bytes"]
+        if ret is None:
+            ret_outcomes.append(
+                (
+                    Verdict.UNKNOWN.value,
+                    (0.0,),
+                    CheckResult(
+                        id="perf.cache.driver_retained_data",
+                        domain=DOMAIN,
+                        name="VkPipelineCache driver retention",
+                        verdict=Verdict.UNKNOWN.value,
+                        message="pipeline_cache.driver_retained_data is missing",
+                        details={"stability_class": "A", "cache_regime": cache_regime, "values": ret_vals},
+                    ),
+                )
             )
-        )
-    elif cache_regime == "cold":
-        results.append(
-            CheckResult(
-                id="perf.cache.driver_retained_data",
-                domain=DOMAIN,
-                name="VkPipelineCache driver retention",
-                verdict=Verdict.PASS.value,
-                message="cold cache regime; driver retention not required",
-                details={"stability_class": "A", "cache_regime": cache_regime},
+        elif cand_regime == "cold":
+            ret_outcomes.append(
+                (
+                    Verdict.PASS.value,
+                    (0.0,),
+                    CheckResult(
+                        id="perf.cache.driver_retained_data",
+                        domain=DOMAIN,
+                        name="VkPipelineCache driver retention",
+                        verdict=Verdict.PASS.value,
+                        message="cold cache regime; driver retention not required",
+                        details={"stability_class": "A", "cache_regime": cache_regime},
+                    ),
+                )
             )
-        )
-    else:
-        any_loaded_rejected = False
-        for m, reg in zip(cand_metrics_list, cand_regimes):
-            sig = reg["signals"]
+        elif ret is False:
             loaded_and_nonempty = (
-                sig["pipeline_cache_load_outcome"] == "loaded"
-                and isinstance(sig["pipeline_cache_supplied_bytes"], int)
-                and sig["pipeline_cache_supplied_bytes"] > 0
+                load_outcome == "loaded"
+                and isinstance(supplied, int)
+                and supplied > 0
             )
-            if m["pipeline_cache_driver_retained_data"] is False and (
-                cache_regime == "fully_warm" or loaded_and_nonempty
-            ):
-                any_loaded_rejected = True
-        if any_loaded_rejected:
-            results.append(
-                CheckResult(
-                    id="perf.cache.driver_retained_data",
-                    domain=DOMAIN,
-                    name="VkPipelineCache driver retention",
-                    verdict=Verdict.FAIL.value,
-                    message="warm pipeline cache was not retained by driver",
-                    details={"stability_class": "A", "cache_regime": cache_regime, "values": ret_vals},
+            confirmed_not_loaded = (
+                load_outcome == "missing"
+                or (isinstance(supplied, int) and supplied == 0)
+            )
+            if cand_regime == "fully_warm" or loaded_and_nonempty:
+                ret_outcomes.append(
+                    (
+                        Verdict.FAIL.value,
+                        (float(supplied) if isinstance(supplied, int) else 0.0,),
+                        CheckResult(
+                            id="perf.cache.driver_retained_data",
+                            domain=DOMAIN,
+                            name="VkPipelineCache driver retention",
+                            verdict=Verdict.FAIL.value,
+                            message="warm pipeline cache was not retained by driver",
+                            details={"stability_class": "A", "cache_regime": cache_regime, "values": ret_vals},
+                        ),
+                    )
+                )
+            elif not confirmed_not_loaded and (load_outcome is None or supplied is None):
+                ret_outcomes.append(
+                    (
+                        Verdict.UNKNOWN.value,
+                        (1.0,),
+                        CheckResult(
+                            id="perf.cache.driver_retained_data",
+                            domain=DOMAIN,
+                            name="VkPipelineCache driver retention",
+                            verdict=Verdict.UNKNOWN.value,
+                            message=(
+                                "driver_retained_data is false with missing load_outcome/supplied_bytes; "
+                                "cannot confirm whether warm cache data was loaded"
+                            ),
+                            details={"stability_class": "A", "cache_regime": cache_regime, "values": ret_vals},
+                        ),
+                    )
+                )
+            else:
+                ret_outcomes.append(
+                    (
+                        Verdict.PASS.value,
+                        (0.0,),
+                        CheckResult(
+                            id="perf.cache.driver_retained_data",
+                            domain=DOMAIN,
+                            name="VkPipelineCache driver retention",
+                            verdict=Verdict.PASS.value,
+                            message="pipeline cache retention invariant satisfied",
+                            details={"stability_class": "A", "cache_regime": cache_regime, "values": ret_vals},
+                        ),
+                    )
+                )
+        else:
+            ret_outcomes.append(
+                (
+                    Verdict.PASS.value,
+                    (0.0,),
+                    CheckResult(
+                        id="perf.cache.driver_retained_data",
+                        domain=DOMAIN,
+                        name="VkPipelineCache driver retention",
+                        verdict=Verdict.PASS.value,
+                        message="pipeline cache retention invariant satisfied",
+                        details={"stability_class": "A", "cache_regime": cache_regime, "values": ret_vals},
+                    ),
+                )
+            )
+    results.append(_pick_worst_candidate(ret_outcomes))
+
+    # 2. HeavyCompileGate warm deferrals (Class A, evaluated per candidate).
+    base_parallel = [
+        float(m["warm_journal_heavy_parallel_hits"])
+        for m in base_metrics_list
+        if m["warm_journal_heavy_parallel_hits"] is not None
+    ]
+    base_ph_med = _median_and_mad(base_parallel)[0] if base_parallel else None
+    mem_fail = int(cfg["heavy_gate_mem_deferrals_fail"])
+    mem_warn = int(cfg["heavy_gate_mem_deferrals_warn"])
+    heavy_fail = int(cfg["heavy_gate_heavy_deferrals_fail"])
+    heavy_warn = int(cfg["heavy_gate_heavy_deferrals_warn"])
+    cold_fb_fail = int(cfg["heavy_gate_cold_miss_fail"])
+    cold_fb_warn = int(cfg["heavy_gate_cold_miss_warn"])
+    min_ph_base = float(cfg["heavy_gate_parallel_hits_min_base"])
+    ph_fail_drop = float(cfg["heavy_gate_parallel_hits_fail_drop"])
+    ph_warn_drop = float(cfg["heavy_gate_parallel_hits_warn_drop"])
+
+    hg_outcomes: list[tuple[str, tuple[float, ...], CheckResult]] = []
+    for m, reg in zip(cand_metrics_list, cand_regimes):
+        cand_regime = reg["cache_regime"]
+        mem_d = m["speculative_memory_deferrals"]
+        heavy_d = m["speculative_heavy_deferrals"]
+        cold_fb = m["journal_cold_miss_fallbacks"]
+        ph = m["warm_journal_heavy_parallel_hits"]
+        if cand_regime == "unknown":
+            hg_outcomes.append(
+                (
+                    Verdict.UNKNOWN.value,
+                    (1.0, 0.0, 0.0),
+                    CheckResult(
+                        id="perf.heavy_gate.warm_deferrals",
+                        domain=DOMAIN,
+                        name="HeavyCompileGate warm deferrals",
+                        verdict=Verdict.UNKNOWN.value,
+                        message="deferral invariant cannot be classified on unknown cache regime",
+                        details={"stability_class": "A", "cache_regime": cand_regime},
+                    ),
+                )
+            )
+        elif cand_regime != "fully_warm":
+            hg_outcomes.append(
+                (
+                    Verdict.PASS.value,
+                    (0.0, 0.0, 0.0),
+                    CheckResult(
+                        id="perf.heavy_gate.warm_deferrals",
+                        domain=DOMAIN,
+                        name="HeavyCompileGate warm deferrals",
+                        verdict=Verdict.PASS.value,
+                        message=f"deferral invariant only enforced on fully_warm runs (got {cand_regime})",
+                        details={"stability_class": "A", "cache_regime": cand_regime},
+                    ),
+                )
+            )
+        elif mem_d is None and heavy_d is None:
+            hg_outcomes.append(
+                (
+                    Verdict.UNKNOWN.value,
+                    (0.0, 0.0, 0.0),
+                    CheckResult(
+                        id="perf.heavy_gate.warm_deferrals",
+                        domain=DOMAIN,
+                        name="HeavyCompileGate warm deferrals",
+                        verdict=Verdict.UNKNOWN.value,
+                        message="pso_lead_time.heavy_gate deferral counters are missing",
+                        details={"stability_class": "A"},
+                    ),
                 )
             )
         else:
-            results.append(
-                CheckResult(
-                    id="perf.cache.driver_retained_data",
-                    domain=DOMAIN,
-                    name="VkPipelineCache driver retention",
-                    verdict=Verdict.PASS.value,
-                    message="pipeline cache retention invariant satisfied",
-                    details={"stability_class": "A", "cache_regime": cache_regime, "values": ret_vals},
+            mem_v = int(mem_d) if mem_d is not None else 0
+            heavy_v = int(heavy_d) if heavy_d is not None else 0
+            cold_fb_v = int(cold_fb) if cold_fb is not None else 0
+            verdict = Verdict.PASS.value
+            issues: list[str] = []
+            if mem_d is not None:
+                if mem_v > mem_fail:
+                    verdict = Verdict.FAIL.value
+                    issues.append(f"speculative_memory_deferrals={mem_v}>{mem_fail}")
+                elif mem_v > mem_warn:
+                    verdict = Verdict.WARN.value if verdict == Verdict.PASS.value else verdict
+                    issues.append(f"speculative_memory_deferrals={mem_v}>{mem_warn}")
+            if heavy_d is not None:
+                if heavy_v > heavy_fail:
+                    verdict = Verdict.FAIL.value
+                    issues.append(f"speculative_heavy_deferrals={heavy_v}>{heavy_fail}")
+                elif heavy_v > heavy_warn:
+                    verdict = Verdict.WARN.value if verdict == Verdict.PASS.value else verdict
+                    issues.append(f"speculative_heavy_deferrals={heavy_v}>{heavy_warn}")
+            if cold_fb is not None:
+                if cold_fb_v > cold_fb_fail:
+                    verdict = Verdict.FAIL.value
+                    issues.append(f"journal_cold_miss_fallbacks={cold_fb_v}>{cold_fb_fail}")
+                elif cold_fb_v > cold_fb_warn:
+                    verdict = Verdict.WARN.value if verdict == Verdict.PASS.value else verdict
+                    issues.append(f"journal_cold_miss_fallbacks={cold_fb_v}>{cold_fb_warn}")
+            if base_ph_med is not None and ph is not None and base_ph_med > min_ph_base:
+                ph_v = int(ph)
+                if ph_v == 0 or ph_v < base_ph_med * (1.0 - ph_fail_drop):
+                    verdict = Verdict.FAIL.value
+                    issues.append(f"warm_journal_heavy_parallel_hits={ph_v} vs baseline={base_ph_med:.1f}")
+                elif ph_v < base_ph_med * (1.0 - ph_warn_drop):
+                    verdict = Verdict.WARN.value if verdict == Verdict.PASS.value else verdict
+                    issues.append(f"warm_journal_heavy_parallel_hits={ph_v} vs baseline={base_ph_med:.1f}")
+            hg_outcomes.append(
+                (
+                    verdict,
+                    (float(len(issues)), float(max(mem_v, heavy_v)), float(cold_fb_v)),
+                    CheckResult(
+                        id="perf.heavy_gate.warm_deferrals",
+                        domain=DOMAIN,
+                        name="HeavyCompileGate warm deferrals",
+                        verdict=verdict,
+                        message=("; ".join(issues) if issues else "warm HeavyCompileGate deferrals within bounds"),
+                        metric=_make_metric(
+                            max(mem_v, heavy_v),
+                            None,
+                            unit="count",
+                            threshold_warn=max(mem_warn, heavy_warn),
+                            threshold_fail=max(mem_fail, heavy_fail),
+                        ),
+                        details={
+                            "stability_class": "A",
+                            "max_memory_deferrals": mem_v if mem_d is not None else None,
+                            "max_heavy_deferrals": heavy_v if heavy_d is not None else None,
+                            "max_journal_cold_miss_fallbacks": cold_fb_v if cold_fb is not None else None,
+                            "min_warm_journal_heavy_parallel_hits": int(ph) if ph is not None else None,
+                        },
+                    ),
                 )
             )
+    results.append(_pick_worst_candidate(hg_outcomes))
 
-    # 2. HeavyCompileGate warm deferrals (Class A).
-    mem_defs = [m["speculative_memory_deferrals"] for m in cand_metrics_list if m["speculative_memory_deferrals"] is not None]
-    heavy_defs = [m["speculative_heavy_deferrals"] for m in cand_metrics_list if m["speculative_heavy_deferrals"] is not None]
-    cold_fallbacks = [m["journal_cold_miss_fallbacks"] for m in cand_metrics_list if m["journal_cold_miss_fallbacks"] is not None]
-    parallel_hits = [m["warm_journal_heavy_parallel_hits"] for m in cand_metrics_list if m["warm_journal_heavy_parallel_hits"] is not None]
-    base_parallel = [float(m["warm_journal_heavy_parallel_hits"]) for m in base_metrics_list if m["warm_journal_heavy_parallel_hits"] is not None]
-
-    if not mem_defs and not heavy_defs:
-        results.append(
-            CheckResult(
-                id="perf.heavy_gate.warm_deferrals",
-                domain=DOMAIN,
-                name="HeavyCompileGate warm deferrals",
-                verdict=Verdict.UNKNOWN.value,
-                message="pso_lead_time.heavy_gate deferral counters are missing",
-                details={"stability_class": "A"},
+    # 3. Heavy demand compiles explosion (Class A on fully_warm, evaluated per candidate).
+    base_demand_heavy = [
+        float(m["demand_heavy_compiles"])
+        for m in base_metrics_list
+        if m["demand_heavy_compiles"] is not None
+    ]
+    base_dh_med = _median_and_mad(base_demand_heavy)[0] if base_demand_heavy else None
+    dh_outcomes: list[tuple[str, tuple[float, ...], CheckResult]] = []
+    for m, reg in zip(cand_metrics_list, cand_regimes):
+        cand_regime = reg["cache_regime"]
+        dh = m["demand_heavy_compiles"]
+        if cand_regime == "unknown":
+            dh_outcomes.append(
+                (
+                    Verdict.UNKNOWN.value,
+                    (1.0,),
+                    CheckResult(
+                        id="perf.heavy_gate.demand_heavy_compiles",
+                        domain=DOMAIN,
+                        name="Heavy demand compile count",
+                        verdict=Verdict.UNKNOWN.value,
+                        message="demand_heavy_compiles cannot be classified on unknown cache regime",
+                        details={"stability_class": "A", "cache_regime": cand_regime},
+                    ),
+                )
             )
-        )
-    elif cache_regime != "fully_warm":
-        results.append(
-            CheckResult(
-                id="perf.heavy_gate.warm_deferrals",
-                domain=DOMAIN,
-                name="HeavyCompileGate warm deferrals",
-                verdict=Verdict.PASS.value,
-                message=f"deferral invariant only enforced on fully_warm runs (got {cache_regime})",
-                details={"stability_class": "A", "cache_regime": cache_regime},
+        elif cand_regime != "fully_warm":
+            dh_outcomes.append(
+                (
+                    Verdict.PASS.value,
+                    (0.0,),
+                    CheckResult(
+                        id="perf.heavy_gate.demand_heavy_compiles",
+                        domain=DOMAIN,
+                        name="Heavy demand compile count",
+                        verdict=Verdict.PASS.value,
+                        message=f"demand_heavy_compiles invariant only enforced on fully_warm runs (got {cand_regime})",
+                        details={"stability_class": "A", "cache_regime": cand_regime},
+                    ),
+                )
             )
-        )
-    else:
-        max_mem = max(int(v) for v in mem_defs) if mem_defs else 0
-        max_heavy = max(int(v) for v in heavy_defs) if heavy_defs else 0
-        max_cold_fb = max(int(v) for v in cold_fallbacks) if cold_fallbacks else 0
-        mem_fail = int(cfg["heavy_gate_mem_deferrals_fail"])
-        mem_warn = int(cfg["heavy_gate_mem_deferrals_warn"])
-        heavy_fail = int(cfg["heavy_gate_heavy_deferrals_fail"])
-        heavy_warn = int(cfg["heavy_gate_heavy_deferrals_warn"])
-        cold_fb_fail = int(cfg["heavy_gate_cold_miss_fail"])
-        cold_fb_warn = int(cfg["heavy_gate_cold_miss_warn"])
-
-        verdict = Verdict.PASS.value
-        issues: list[str] = []
-        if max_mem > mem_fail:
-            verdict = Verdict.FAIL.value
-            issues.append(f"speculative_memory_deferrals={max_mem}>{mem_fail}")
-        elif max_mem > mem_warn:
-            verdict = Verdict.WARN.value if verdict == Verdict.PASS.value else verdict
-            issues.append(f"speculative_memory_deferrals={max_mem}>{mem_warn}")
-        if max_heavy > heavy_fail:
-            verdict = Verdict.FAIL.value
-            issues.append(f"speculative_heavy_deferrals={max_heavy}>{heavy_fail}")
-        elif max_heavy > heavy_warn:
-            verdict = Verdict.WARN.value if verdict == Verdict.PASS.value else verdict
-            issues.append(f"speculative_heavy_deferrals={max_heavy}>{heavy_warn}")
-        if max_cold_fb > cold_fb_fail:
-            verdict = Verdict.FAIL.value
-            issues.append(f"journal_cold_miss_fallbacks={max_cold_fb}>{cold_fb_fail}")
-        elif max_cold_fb > cold_fb_warn:
-            verdict = Verdict.WARN.value if verdict == Verdict.PASS.value else verdict
-            issues.append(f"journal_cold_miss_fallbacks={max_cold_fb}>{cold_fb_warn}")
-
-        if base_parallel and parallel_hits:
-            base_ph_med, _ = _median_and_mad(base_parallel)
-            min_ph = min(int(v) for v in parallel_hits)
-            if base_ph_med > float(cfg["heavy_gate_parallel_hits_min_base"]):
-                if min_ph == 0 or min_ph < base_ph_med * (1.0 - float(cfg["heavy_gate_parallel_hits_fail_drop"])):
+        elif dh is None:
+            dh_outcomes.append(
+                (
+                    Verdict.UNKNOWN.value,
+                    (0.0,),
+                    CheckResult(
+                        id="perf.heavy_gate.demand_heavy_compiles",
+                        domain=DOMAIN,
+                        name="Heavy demand compile count",
+                        verdict=Verdict.UNKNOWN.value,
+                        message="pso_lead_time.heavy_gate.demand_heavy_compiles is missing",
+                        details={"stability_class": "A"},
+                    ),
+                )
+            )
+        else:
+            dh_i = int(dh)
+            if base_dh_med is not None:
+                fail_bound = max(
+                    float(cfg["heavy_gate_demand_heavy_fail_floor"]),
+                    base_dh_med * float(cfg["heavy_gate_demand_heavy_fail_ratio"]),
+                )
+                warn_bound = base_dh_med + float(cfg["heavy_gate_demand_heavy_warn_delta"])
+                if float(dh_i) > fail_bound:
                     verdict = Verdict.FAIL.value
-                    issues.append(f"warm_journal_heavy_parallel_hits={min_ph} vs baseline={base_ph_med:.1f}")
-                elif min_ph < base_ph_med * (1.0 - float(cfg["heavy_gate_parallel_hits_warn_drop"])):
-                    verdict = Verdict.WARN.value if verdict == Verdict.PASS.value else verdict
-                    issues.append(f"warm_journal_heavy_parallel_hits={min_ph} vs baseline={base_ph_med:.1f}")
+                    msg = f"demand_heavy_compiles exploded: {dh_i} > {fail_bound:.1f} (baseline={base_dh_med:.1f})"
+                elif float(dh_i) > warn_bound:
+                    verdict = Verdict.WARN.value
+                    msg = f"demand_heavy_compiles elevated: {dh_i} > {warn_bound:.1f} (baseline={base_dh_med:.1f})"
+                else:
+                    verdict = Verdict.PASS.value
+                    msg = f"demand_heavy_compiles within bounds ({dh_i} vs baseline={base_dh_med:.1f})"
+                dh_outcomes.append(
+                    (
+                        verdict,
+                        (float(dh_i),),
+                        CheckResult(
+                            id="perf.heavy_gate.demand_heavy_compiles",
+                            domain=DOMAIN,
+                            name="Heavy demand compile count",
+                            verdict=verdict,
+                            message=msg,
+                            metric=_make_metric(
+                                dh_i,
+                                base_dh_med,
+                                unit="count",
+                                threshold_warn=warn_bound,
+                                threshold_fail=fail_bound,
+                            ),
+                            details={"stability_class": "A", "delta_pct": _delta_pct(float(dh_i), base_dh_med)},
+                        ),
+                    )
+                )
+            else:
+                no_base_fail = int(cfg["heavy_gate_demand_heavy_no_base_fail"])
+                verdict = Verdict.FAIL.value if dh_i > no_base_fail else Verdict.PASS.value
+                dh_outcomes.append(
+                    (
+                        verdict,
+                        (float(dh_i),),
+                        CheckResult(
+                            id="perf.heavy_gate.demand_heavy_compiles",
+                            domain=DOMAIN,
+                            name="Heavy demand compile count",
+                            verdict=verdict,
+                            message=f"demand_heavy_compiles={dh_i} (no baseline; fail>{no_base_fail})",
+                            metric=_make_metric(dh_i, None, unit="count", threshold_fail=no_base_fail),
+                            details={"stability_class": "A"},
+                        ),
+                    )
+                )
+    results.append(_pick_worst_candidate(dh_outcomes))
 
-        results.append(
-            CheckResult(
-                id="perf.heavy_gate.warm_deferrals",
-                domain=DOMAIN,
-                name="HeavyCompileGate warm deferrals",
-                verdict=verdict,
-                message=("; ".join(issues) if issues else "warm HeavyCompileGate deferrals within bounds"),
-                metric=_make_metric(
-                    max(max_mem, max_heavy),
-                    None,
-                    unit="count",
-                    threshold_warn=max(mem_warn, heavy_warn),
-                    threshold_fail=max(mem_fail, heavy_fail),
-                ),
-                details={
-                    "stability_class": "A",
-                    "max_memory_deferrals": max_mem if mem_defs else None,
-                    "max_heavy_deferrals": max_heavy if heavy_defs else None,
-                    "max_journal_cold_miss_fallbacks": max_cold_fb if cold_fallbacks else None,
-                    "min_warm_journal_heavy_parallel_hits": min(int(v) for v in parallel_hits)
-                    if parallel_hits
-                    else None,
-                },
+    # 4. Blocked guest heavy compile count (Class A on fully_warm, evaluated per candidate).
+    base_bg_heavy = [
+        float(m["blocked_guest_heavy_count"])
+        for m in base_metrics_list
+        if m["blocked_guest_heavy_count"] is not None
+    ]
+    base_bgh_med = _median_and_mad(base_bg_heavy)[0] if base_bg_heavy else None
+    bgh_outcomes: list[tuple[str, tuple[float, ...], CheckResult]] = []
+    for m, reg in zip(cand_metrics_list, cand_regimes):
+        cand_regime = reg["cache_regime"]
+        bgh = m["blocked_guest_heavy_count"]
+        if cand_regime == "unknown":
+            bgh_outcomes.append(
+                (
+                    Verdict.UNKNOWN.value,
+                    (1.0,),
+                    CheckResult(
+                        id="perf.pso.blocked_guest_heavy_count",
+                        domain=DOMAIN,
+                        name="Guest-blocked heavy PSO compiles",
+                        verdict=Verdict.UNKNOWN.value,
+                        message="blocked_guest_heavy_count cannot be classified on unknown cache regime",
+                        details={"stability_class": "A", "cache_regime": cand_regime},
+                    ),
+                )
             )
-        )
-
-    # 3. Heavy demand compiles explosion (Class A on fully_warm).
-    demand_heavy = [m["demand_heavy_compiles"] for m in cand_metrics_list if m["demand_heavy_compiles"] is not None]
-    base_demand_heavy = [float(m["demand_heavy_compiles"]) for m in base_metrics_list if m["demand_heavy_compiles"] is not None]
-    if not demand_heavy:
-        results.append(
-            CheckResult(
-                id="perf.heavy_gate.demand_heavy_compiles",
-                domain=DOMAIN,
-                name="Heavy demand compile count",
-                verdict=Verdict.UNKNOWN.value,
-                message="pso_lead_time.heavy_gate.demand_heavy_compiles is missing",
-                details={"stability_class": "A"},
+        elif cand_regime != "fully_warm":
+            bgh_outcomes.append(
+                (
+                    Verdict.PASS.value,
+                    (0.0,),
+                    CheckResult(
+                        id="perf.pso.blocked_guest_heavy_count",
+                        domain=DOMAIN,
+                        name="Guest-blocked heavy PSO compiles",
+                        verdict=Verdict.PASS.value,
+                        message=f"blocked_guest_heavy_count only enforced on fully_warm runs (got {cand_regime})",
+                        details={"stability_class": "A", "cache_regime": cand_regime},
+                    ),
+                )
             )
-        )
-    elif cache_regime == "fully_warm":
-        max_dh = max(int(v) for v in demand_heavy)
-        if base_demand_heavy:
-            base_dh_med, _ = _median_and_mad(base_demand_heavy)
+        elif bgh is None:
+            bgh_outcomes.append(
+                (
+                    Verdict.UNKNOWN.value,
+                    (0.0,),
+                    CheckResult(
+                        id="perf.pso.blocked_guest_heavy_count",
+                        domain=DOMAIN,
+                        name="Guest-blocked heavy PSO compiles",
+                        verdict=Verdict.UNKNOWN.value,
+                        message="pso_lead_time.blocked_guest_heavy_count is missing",
+                        details={"stability_class": "A"},
+                    ),
+                )
+            )
+        elif base_bgh_med is None:
+            bgh_outcomes.append(
+                (
+                    Verdict.UNKNOWN.value,
+                    (0.0,),
+                    CheckResult(
+                        id="perf.pso.blocked_guest_heavy_count",
+                        domain=DOMAIN,
+                        name="Guest-blocked heavy PSO compiles",
+                        verdict=Verdict.UNKNOWN.value,
+                        message="no baseline sample available for blocked_guest_heavy_count",
+                        metric=_make_metric(int(bgh), None, unit="count"),
+                        details={"stability_class": "A"},
+                    ),
+                )
+            )
+        else:
+            bgh_i = int(bgh)
             fail_bound = max(
-                float(cfg["heavy_gate_demand_heavy_fail_floor"]),
-                base_dh_med * float(cfg["heavy_gate_demand_heavy_fail_ratio"]),
+                float(cfg["blocked_guest_heavy_fail_floor"]),
+                base_bgh_med * float(cfg["blocked_guest_heavy_fail_ratio"]),
             )
-            warn_bound = base_dh_med + float(cfg["heavy_gate_demand_heavy_warn_delta"])
-            if float(max_dh) > fail_bound:
+            warn_bound = base_bgh_med + float(cfg["blocked_guest_heavy_warn_delta"])
+            if float(bgh_i) > fail_bound:
                 verdict = Verdict.FAIL.value
-                msg = f"demand_heavy_compiles exploded: {max_dh} > {fail_bound:.1f} (baseline={base_dh_med:.1f})"
-            elif float(max_dh) > warn_bound:
+                msg = f"blocked_guest_heavy_count regressed: {bgh_i} > {fail_bound:.1f}"
+            elif float(bgh_i) > warn_bound:
                 verdict = Verdict.WARN.value
-                msg = f"demand_heavy_compiles elevated: {max_dh} > {warn_bound:.1f} (baseline={base_dh_med:.1f})"
+                msg = f"blocked_guest_heavy_count elevated: {bgh_i} > {warn_bound:.1f}"
             else:
                 verdict = Verdict.PASS.value
-                msg = f"demand_heavy_compiles within bounds ({max_dh} vs baseline={base_dh_med:.1f})"
-            results.append(
+                msg = f"blocked_guest_heavy_count within bounds ({bgh_i} vs baseline={base_bgh_med:.1f})"
+            bgh_outcomes.append(
+                (
+                    verdict,
+                    (float(bgh_i),),
+                    CheckResult(
+                        id="perf.pso.blocked_guest_heavy_count",
+                        domain=DOMAIN,
+                        name="Guest-blocked heavy PSO compiles",
+                        verdict=verdict,
+                        message=msg,
+                        metric=_make_metric(
+                            bgh_i,
+                            base_bgh_med,
+                            unit="count",
+                            threshold_warn=warn_bound,
+                            threshold_fail=fail_bound,
+                        ),
+                        details={"stability_class": "A", "delta_pct": _delta_pct(float(bgh_i), base_bgh_med)},
+                    ),
+                )
+            )
+    results.append(_pick_worst_candidate(bgh_outcomes))
+
+    # 5. Vulkan pipeline create concurrency collapse (Class A, evaluated per candidate).
+    base_peak = [
+        float(m["vk_create_peak_in_flight_total"])
+        for m in base_metrics_list
+        if m["vk_create_peak_in_flight_total"] is not None
+    ]
+    base_peak_med = _median_and_mad(base_peak)[0] if base_peak else None
+    min_pw_req = int(cfg["concurrency_min_prewarm_completed"])
+    conc_outcomes: list[tuple[str, tuple[float, ...], CheckResult]] = []
+    for m in cand_metrics_list:
+        peak = m["vk_create_peak_in_flight_total"]
+        if peak is None:
+            conc_outcomes.append(
+                (
+                    Verdict.UNKNOWN.value,
+                    (0.0, 0.0),
+                    CheckResult(
+                        id="perf.compile.concurrency_collapse",
+                        domain=DOMAIN,
+                        name="Vulkan pipeline create concurrency",
+                        verdict=Verdict.UNKNOWN.value,
+                        message="vk_pipeline_feedback.vk_create_peak_in_flight_total is missing",
+                        details={"stability_class": "A"},
+                    ),
+                )
+            )
+            continue
+        peak_i = int(peak)
+        pw_comp = m["pso_prewarm_completed"]
+        pw_comp_i = int(pw_comp) if pw_comp is not None else 0
+        if pw_comp_i >= min_pw_req and peak_i <= 1:
+            conc_outcomes.append(
+                (
+                    Verdict.FAIL.value,
+                    (float(-peak_i), float(pw_comp_i)),
+                    CheckResult(
+                        id="perf.compile.concurrency_collapse",
+                        domain=DOMAIN,
+                        name="Vulkan pipeline create concurrency",
+                        verdict=Verdict.FAIL.value,
+                        message=(
+                            f"pipeline creation serialized: peak_in_flight={peak_i} "
+                            f"with pso_prewarm_completed={pw_comp_i}"
+                        ),
+                        metric=_make_metric(peak_i, base_peak_med, unit="threads", threshold_fail=1),
+                        details={"stability_class": "A", "pso_prewarm_completed": pw_comp_i},
+                    ),
+                )
+            )
+        elif base_peak_med is not None and base_peak_med >= 3.0 and float(peak_i) < base_peak_med - 1.0:
+            conc_outcomes.append(
+                (
+                    Verdict.WARN.value,
+                    (float(-peak_i), float(pw_comp_i)),
+                    CheckResult(
+                        id="perf.compile.concurrency_collapse",
+                        domain=DOMAIN,
+                        name="Vulkan pipeline create concurrency",
+                        verdict=Verdict.WARN.value,
+                        message=f"peak_in_flight dropped: {peak_i} vs baseline={base_peak_med:.1f}",
+                        metric=_make_metric(
+                            peak_i,
+                            base_peak_med,
+                            unit="threads",
+                            threshold_warn=base_peak_med - 1.0,
+                            threshold_fail=1,
+                        ),
+                        details={"stability_class": "A", "pso_prewarm_completed": pw_comp_i},
+                    ),
+                )
+            )
+        else:
+            conc_outcomes.append(
+                (
+                    Verdict.PASS.value,
+                    (float(-peak_i), float(pw_comp_i)),
+                    CheckResult(
+                        id="perf.compile.concurrency_collapse",
+                        domain=DOMAIN,
+                        name="Vulkan pipeline create concurrency",
+                        verdict=Verdict.PASS.value,
+                        message=f"pipeline creation concurrency healthy (peak_in_flight={peak_i})",
+                        metric=_make_metric(peak_i, base_peak_med, unit="threads", threshold_fail=1),
+                        details={"stability_class": "A", "pso_prewarm_completed": pw_comp_i},
+                    ),
+                )
+            )
+    results.append(_pick_worst_candidate(conc_outcomes))
+
+    # 6. Prewarm completion ratio (Class A when enqueued >= threshold, evaluated per candidate).
+    min_enq = int(cfg["prewarm_min_enqueued"])
+    ratio_warn = float(cfg["prewarm_ratio_warn"])
+    ratio_fail = float(cfg["prewarm_ratio_fail"])
+    pw_outcomes: list[tuple[str, tuple[float, ...], CheckResult]] = []
+    for m in cand_metrics_list:
+        ratio = m["prewarm_completion_ratio"]
+        enq = m["pso_prewarm_enqueued"]
+        if ratio is None or enq is None or int(enq) < min_enq:
+            continue
+        ratio_f = float(ratio)
+        drop_i = int(m["pso_prewarm_dropped"]) if m["pso_prewarm_dropped"] is not None else 0
+        fail_i = int(m["pso_prewarm_failed"]) if m["pso_prewarm_failed"] is not None else 0
+        if drop_i > 0 or fail_i > 0 or ratio_f < ratio_fail:
+            verdict = Verdict.FAIL.value
+            msg = f"prewarm health failure: ratio={ratio_f:.3f}, dropped={drop_i}, failed={fail_i}"
+        elif ratio_f < ratio_warn:
+            verdict = Verdict.WARN.value
+            msg = f"prewarm completion below target: ratio={ratio_f:.3f}"
+        else:
+            verdict = Verdict.PASS.value
+            msg = f"prewarm completion healthy: ratio={ratio_f:.3f}"
+        pw_outcomes.append(
+            (
+                verdict,
+                (float(drop_i + fail_i), -ratio_f),
                 CheckResult(
-                    id="perf.heavy_gate.demand_heavy_compiles",
+                    id="perf.prewarm.completion_ratio",
                     domain=DOMAIN,
-                    name="Heavy demand compile count",
+                    name="PSO prewarm completion ratio",
                     verdict=verdict,
                     message=msg,
-                    metric=_make_metric(max_dh, base_dh_med, unit="count", threshold_warn=warn_bound, threshold_fail=fail_bound),
-                    details={"stability_class": "A", "delta_pct": _delta_pct(float(max_dh), base_dh_med)},
-                )
-            )
-        else:
-            no_base_fail = int(cfg["heavy_gate_demand_heavy_no_base_fail"])
-            verdict = Verdict.FAIL.value if max_dh > no_base_fail else Verdict.PASS.value
-            results.append(
-                CheckResult(
-                    id="perf.heavy_gate.demand_heavy_compiles",
-                    domain=DOMAIN,
-                    name="Heavy demand compile count",
-                    verdict=verdict,
-                    message=f"demand_heavy_compiles={max_dh} (no baseline; fail>{no_base_fail})",
-                    metric=_make_metric(max_dh, None, unit="count", threshold_fail=no_base_fail),
-                    details={"stability_class": "A"},
-                )
-            )
-
-    # 4. Blocked guest heavy compile count (Class A/B on fully_warm).
-    bg_heavy = [m["blocked_guest_heavy_count"] for m in cand_metrics_list if m["blocked_guest_heavy_count"] is not None]
-    base_bg_heavy = [float(m["blocked_guest_heavy_count"]) for m in base_metrics_list if m["blocked_guest_heavy_count"] is not None]
-    if cache_regime == "fully_warm" and bg_heavy and base_bg_heavy:
-        max_bgh = max(int(v) for v in bg_heavy)
-        base_bgh_med, _ = _median_and_mad(base_bg_heavy)
-        fail_bound = max(
-            float(cfg["blocked_guest_heavy_fail_floor"]),
-            base_bgh_med * float(cfg["blocked_guest_heavy_fail_ratio"]),
-        )
-        warn_bound = base_bgh_med + float(cfg["blocked_guest_heavy_warn_delta"])
-        if float(max_bgh) > fail_bound:
-            verdict = Verdict.FAIL.value
-            msg = f"blocked_guest_heavy_count regressed: {max_bgh} > {fail_bound:.1f}"
-        elif float(max_bgh) > warn_bound:
-            verdict = Verdict.WARN.value
-            msg = f"blocked_guest_heavy_count elevated: {max_bgh} > {warn_bound:.1f}"
-        else:
-            verdict = Verdict.PASS.value
-            msg = f"blocked_guest_heavy_count within bounds ({max_bgh} vs baseline={base_bgh_med:.1f})"
-        results.append(
-            CheckResult(
-                id="perf.pso.blocked_guest_heavy_count",
-                domain=DOMAIN,
-                name="Guest-blocked heavy PSO compiles",
-                verdict=verdict,
-                message=msg,
-                metric=_make_metric(max_bgh, base_bgh_med, unit="count", threshold_warn=warn_bound, threshold_fail=fail_bound),
-                details={"stability_class": "A", "delta_pct": _delta_pct(float(max_bgh), base_bgh_med)},
-            )
-        )
-
-    # 5. Vulkan pipeline create concurrency collapse (Class A).
-    peak_vals = [m["vk_create_peak_in_flight_total"] for m in cand_metrics_list if m["vk_create_peak_in_flight_total"] is not None]
-    pw_comp_vals = [m["pso_prewarm_completed"] for m in cand_metrics_list if m["pso_prewarm_completed"] is not None]
-    base_peak = [float(m["vk_create_peak_in_flight_total"]) for m in base_metrics_list if m["vk_create_peak_in_flight_total"] is not None]
-    if not peak_vals:
-        results.append(
-            CheckResult(
-                id="perf.compile.concurrency_collapse",
-                domain=DOMAIN,
-                name="Vulkan pipeline create concurrency",
-                verdict=Verdict.UNKNOWN.value,
-                message="vk_pipeline_feedback.vk_create_peak_in_flight_total is missing",
-                details={"stability_class": "A"},
-            )
-        )
-    else:
-        min_peak = min(int(v) for v in peak_vals)
-        max_pw_comp = max(int(v) for v in pw_comp_vals) if pw_comp_vals else 0
-        min_pw_req = int(cfg["concurrency_min_prewarm_completed"])
-        base_peak_med = _median_and_mad(base_peak)[0] if base_peak else None
-        if max_pw_comp >= min_pw_req and min_peak <= 1:
-            results.append(
-                CheckResult(
-                    id="perf.compile.concurrency_collapse",
-                    domain=DOMAIN,
-                    name="Vulkan pipeline create concurrency",
-                    verdict=Verdict.FAIL.value,
-                    message=(
-                        f"pipeline creation serialized: peak_in_flight={min_peak} "
-                        f"with pso_prewarm_completed={max_pw_comp}"
+                    metric=_make_metric(
+                        ratio_f,
+                        None,
+                        unit="ratio",
+                        threshold_warn=ratio_warn,
+                        threshold_fail=ratio_fail,
                     ),
-                    metric=_make_metric(min_peak, base_peak_med, unit="threads", threshold_fail=1),
-                    details={"stability_class": "A", "pso_prewarm_completed": max_pw_comp},
-                )
-            )
-        elif base_peak_med is not None and base_peak_med >= 3.0 and float(min_peak) < base_peak_med - 1.0:
-            results.append(
-                CheckResult(
-                    id="perf.compile.concurrency_collapse",
-                    domain=DOMAIN,
-                    name="Vulkan pipeline create concurrency",
-                    verdict=Verdict.WARN.value,
-                    message=f"peak_in_flight dropped: {min_peak} vs baseline={base_peak_med:.1f}",
-                    metric=_make_metric(min_peak, base_peak_med, unit="threads", threshold_warn=base_peak_med - 1.0, threshold_fail=1),
-                    details={"stability_class": "A", "pso_prewarm_completed": max_pw_comp},
-                )
-            )
-        else:
-            results.append(
-                CheckResult(
-                    id="perf.compile.concurrency_collapse",
-                    domain=DOMAIN,
-                    name="Vulkan pipeline create concurrency",
-                    verdict=Verdict.PASS.value,
-                    message=f"pipeline creation concurrency healthy (peak_in_flight={min_peak})",
-                    metric=_make_metric(min_peak, base_peak_med, unit="threads", threshold_fail=1),
-                    details={"stability_class": "A", "pso_prewarm_completed": max_pw_comp},
-                )
-            )
-
-    # 6. Prewarm completion ratio (Class A when enqueued >= threshold).
-    pw_ratios = [m["prewarm_completion_ratio"] for m in cand_metrics_list if m["prewarm_completion_ratio"] is not None]
-    pw_enq = [m["pso_prewarm_enqueued"] for m in cand_metrics_list if m["pso_prewarm_enqueued"] is not None]
-    pw_drop = [m["pso_prewarm_dropped"] for m in cand_metrics_list if m["pso_prewarm_dropped"] is not None]
-    pw_fail = [m["pso_prewarm_failed"] for m in cand_metrics_list if m["pso_prewarm_failed"] is not None]
-    if pw_ratios and pw_enq and max(int(v) for v in pw_enq) >= int(cfg["prewarm_min_enqueued"]):
-        min_ratio = min(float(v) for v in pw_ratios)
-        max_drop = max(int(v) for v in pw_drop) if pw_drop else 0
-        max_fail = max(int(v) for v in pw_fail) if pw_fail else 0
-        if max_drop > 0 or max_fail > 0 or min_ratio < float(cfg["prewarm_ratio_fail"]):
-            verdict = Verdict.FAIL.value
-            msg = f"prewarm health failure: ratio={min_ratio:.3f}, dropped={max_drop}, failed={max_fail}"
-        elif min_ratio < float(cfg["prewarm_ratio_warn"]):
-            verdict = Verdict.WARN.value
-            msg = f"prewarm completion below target: ratio={min_ratio:.3f}"
-        else:
-            verdict = Verdict.PASS.value
-            msg = f"prewarm completion healthy: ratio={min_ratio:.3f}"
-        results.append(
-            CheckResult(
-                id="perf.prewarm.completion_ratio",
-                domain=DOMAIN,
-                name="PSO prewarm completion ratio",
-                verdict=verdict,
-                message=msg,
-                metric=_make_metric(
-                    min_ratio,
-                    None,
-                    unit="ratio",
-                    threshold_warn=float(cfg["prewarm_ratio_warn"]),
-                    threshold_fail=float(cfg["prewarm_ratio_fail"]),
+                    details={"stability_class": "A", "dropped": drop_i, "failed": fail_i},
                 ),
-                details={"stability_class": "A", "dropped": max_drop, "failed": max_fail},
             )
         )
+    if pw_outcomes:
+        results.append(_pick_worst_candidate(pw_outcomes))
 
-    # 7. Inline texture cache bounds invariant (Class A).
-    it_budgets = [m["inline_textures_budget_bytes"] for m in cand_metrics_list if m["inline_textures_budget_bytes"] is not None]
-    it_lives = [m["inline_textures_live_count"] for m in cand_metrics_list if m["inline_textures_live_count"] is not None]
-    it_evicts = [m["inline_textures_evicted_count"] for m in cand_metrics_list if m["inline_textures_evicted_count"] is not None]
-    it_bytes = [
-        m["inline_textures_live_estimated_bytes"]
-        if m["inline_textures_live_estimated_bytes"] is not None
-        else m["inline_textures_peak_live_estimated_bytes"]
-        for m in cand_metrics_list
+    # 7. Inline texture cache bounds invariant (Class A, evaluated per candidate).
+    base_budgets = [
+        int(m["inline_textures_budget_bytes"])
+        for m in base_metrics_list
+        if m["inline_textures_budget_bytes"] is not None
     ]
-    it_bytes_valid = [int(v) for v in it_bytes if v is not None]
-    base_budgets = [int(m["inline_textures_budget_bytes"]) for m in base_metrics_list if m["inline_textures_budget_bytes"] is not None]
     base_it_bytes = [
         float(
             m["inline_textures_live_estimated_bytes"]
@@ -1200,131 +1521,180 @@ def _eval_class_a_invariants(
         if m["inline_textures_live_estimated_bytes"] is not None
         or m["inline_textures_peak_live_estimated_bytes"] is not None
     ]
-
-    if not it_budgets or not it_lives:
-        results.append(
-            CheckResult(
-                id="perf.memory.inline_textures_unbounded",
-                domain=DOMAIN,
-                name="Inline texture cache bounds",
-                verdict=Verdict.UNKNOWN.value,
-                message="vram_residency.inline_textures bounds telemetry is missing",
-                details={"stability_class": "A"},
-            )
+    base_had_budget = any(b > 0 for b in base_budgets)
+    it_spec = cfg["thresholds"]["inline_textures_peak_live_estimated_bytes"]
+    base_med: float | None = None
+    fail_bound: float | None = None
+    if base_it_bytes:
+        base_med, base_mad = _median_and_mad(base_it_bytes)
+        fail_bound = _effective_bound(
+            base_med,
+            float(it_spec["fail_abs"]),
+            float(it_spec["fail_pct"]),
+            float(cfg["k_mad_fail"]),
+            base_mad,
         )
-    else:
-        min_budget = min(int(v) for v in it_budgets)
-        max_live = max(int(v) for v in it_lives)
-        min_evict = min(int(v) for v in it_evicts) if it_evicts else None
-        max_bytes = max(it_bytes_valid) if it_bytes_valid else None
-        base_had_budget = any(b > 0 for b in base_budgets)
+    budget_fail_ratio = float(cfg["inline_textures_budget_fail_ratio"])
+    unbounded_warn_count = int(cfg["inline_textures_unbounded_warn_count"])
 
-        if base_had_budget and min_budget == 0:
-            results.append(
-                CheckResult(
-                    id="perf.memory.inline_textures_unbounded",
-                    domain=DOMAIN,
-                    name="Inline texture cache bounds",
-                    verdict=Verdict.FAIL.value,
-                    message="inline texture cache regressed from bounded to unbounded (budget_bytes=0)",
-                    details={"stability_class": "A", "unbounded": True, "live_count": max_live},
+    it_outcomes: list[tuple[str, tuple[float, ...], CheckResult]] = []
+    for m in cand_metrics_list:
+        budget = m["inline_textures_budget_bytes"]
+        live = m["inline_textures_live_count"]
+        evict = m["inline_textures_evicted_count"]
+        it_byte = (
+            m["inline_textures_live_estimated_bytes"]
+            if m["inline_textures_live_estimated_bytes"] is not None
+            else m["inline_textures_peak_live_estimated_bytes"]
+        )
+        if budget is None or live is None:
+            it_outcomes.append(
+                (
+                    Verdict.UNKNOWN.value,
+                    (0.0, 0.0),
+                    CheckResult(
+                        id="perf.memory.inline_textures_unbounded",
+                        domain=DOMAIN,
+                        name="Inline texture cache bounds",
+                        verdict=Verdict.UNKNOWN.value,
+                        message="vram_residency.inline_textures bounds telemetry is missing",
+                        details={"stability_class": "A"},
+                    ),
                 )
             )
-        elif min_budget > 0:
-            fail_cap = float(min_budget) * float(cfg["inline_textures_budget_fail_ratio"])
-            if max_bytes is not None and float(max_bytes) > fail_cap:
-                verdict = Verdict.FAIL.value
-                msg = f"inline texture live bytes exceeded budget cap: {max_bytes} > {fail_cap:.0f}"
-            elif max_bytes is not None and max_bytes > min_budget:
-                verdict = Verdict.WARN.value
-                msg = f"inline texture live bytes exceeded budget: {max_bytes} > {min_budget}"
-            else:
-                verdict = Verdict.PASS.value
-                msg = "inline texture cache stayed within configured budget"
-            results.append(
-                CheckResult(
-                    id="perf.memory.inline_textures_unbounded",
-                    domain=DOMAIN,
-                    name="Inline texture cache bounds",
-                    verdict=verdict,
-                    message=msg,
-                    metric=_make_metric(max_bytes, min_budget, unit="bytes", threshold_warn=min_budget, threshold_fail=fail_cap),
-                    details={"stability_class": "A", "unbounded": False, "live_count": max_live},
-                )
-            )
-        else:
-            # Unbounded cache (budget_bytes == 0).
-            it_spec = cfg["thresholds"]["inline_textures_peak_live_estimated_bytes"]
-            grew_past_fail = False
-            base_med = None
-            fail_bound = None
-            if base_it_bytes and max_bytes is not None:
-                base_med, base_mad = _median_and_mad(base_it_bytes)
-                fail_bound = _effective_bound(
-                    base_med,
-                    float(it_spec["fail_abs"]),
-                    float(it_spec["fail_pct"]),
-                    float(cfg["k_mad_fail"]),
-                    base_mad,
-                )
-                grew_past_fail = (float(max_bytes) - base_med) > fail_bound
+            continue
 
-            if grew_past_fail:
-                results.append(
+        budget_i = int(budget)
+        live_i = int(live)
+        evict_i = int(evict) if evict is not None else None
+        bytes_i = int(it_byte) if it_byte is not None else None
+
+        if base_had_budget and budget_i == 0:
+            it_outcomes.append(
+                (
+                    Verdict.FAIL.value,
+                    (float("inf"), float(live_i)),
                     CheckResult(
                         id="perf.memory.inline_textures_unbounded",
                         domain=DOMAIN,
                         name="Inline texture cache bounds",
                         verdict=Verdict.FAIL.value,
-                        message=(
-                            f"unbounded inline texture cache grew past fail bound: "
-                            f"{max_bytes} vs baseline={base_med:.0f}"
-                        ),
-                        metric=_make_metric(max_bytes, base_med, unit="bytes", threshold_fail=fail_bound),
-                        details={
-                            "stability_class": "A",
-                            "unbounded": True,
-                            "live_count": max_live,
-                            "evicted_count": min_evict,
-                        },
-                    )
+                        message="inline texture cache regressed from bounded to unbounded (budget_bytes=0)",
+                        details={"stability_class": "A", "unbounded": True, "live_count": live_i},
+                    ),
                 )
-            elif max_live >= int(cfg["inline_textures_unbounded_warn_count"]) and (min_evict == 0):
-                results.append(
+            )
+        elif budget_i > 0:
+            fail_cap = float(budget_i) * budget_fail_ratio
+            ratio_val = (float(bytes_i) / float(budget_i)) if bytes_i is not None else 0.0
+            if bytes_i is not None and float(bytes_i) > fail_cap:
+                verdict = Verdict.FAIL.value
+                msg = f"inline texture live bytes exceeded budget cap: {bytes_i} > {fail_cap:.0f}"
+            elif bytes_i is not None and bytes_i > budget_i:
+                verdict = Verdict.WARN.value
+                msg = f"inline texture live bytes exceeded budget: {bytes_i} > {budget_i}"
+            else:
+                verdict = Verdict.PASS.value
+                msg = "inline texture cache stayed within configured budget"
+            it_outcomes.append(
+                (
+                    verdict,
+                    (ratio_val, float(live_i)),
                     CheckResult(
                         id="perf.memory.inline_textures_unbounded",
                         domain=DOMAIN,
                         name="Inline texture cache bounds",
-                        verdict=Verdict.WARN.value,
-                        message=(
-                            f"inline texture cache is unbounded (budget_bytes=0, "
-                            f"live_count={max_live}, evicted_count=0)"
+                        verdict=verdict,
+                        message=msg,
+                        metric=_make_metric(
+                            bytes_i,
+                            budget_i,
+                            unit="bytes",
+                            threshold_warn=budget_i,
+                            threshold_fail=fail_cap,
                         ),
-                        metric=_make_metric(max_live, None, unit="count"),
-                        details={
-                            "stability_class": "A",
-                            "unbounded": True,
-                            "live_count": max_live,
-                            "evicted_count": min_evict,
-                        },
+                        details={"stability_class": "A", "unbounded": False, "live_count": live_i},
+                    ),
+                )
+            )
+        else:
+            # Unbounded cache (budget_bytes == 0).
+            grew_past_fail = (
+                base_med is not None
+                and fail_bound is not None
+                and bytes_i is not None
+                and (float(bytes_i) - base_med) > fail_bound
+            )
+            if grew_past_fail:
+                assert base_med is not None and fail_bound is not None and bytes_i is not None
+                it_outcomes.append(
+                    (
+                        Verdict.FAIL.value,
+                        (float(bytes_i) - base_med, float(live_i)),
+                        CheckResult(
+                            id="perf.memory.inline_textures_unbounded",
+                            domain=DOMAIN,
+                            name="Inline texture cache bounds",
+                            verdict=Verdict.FAIL.value,
+                            message=(
+                                f"unbounded inline texture cache grew past fail bound: "
+                                f"{bytes_i} vs baseline={base_med:.0f}"
+                            ),
+                            metric=_make_metric(bytes_i, base_med, unit="bytes", threshold_fail=fail_bound),
+                            details={
+                                "stability_class": "A",
+                                "unbounded": True,
+                                "live_count": live_i,
+                                "evicted_count": evict_i,
+                            },
+                        ),
+                    )
+                )
+            elif live_i >= unbounded_warn_count and evict_i == 0:
+                it_outcomes.append(
+                    (
+                        Verdict.WARN.value,
+                        (float(live_i), 0.0),
+                        CheckResult(
+                            id="perf.memory.inline_textures_unbounded",
+                            domain=DOMAIN,
+                            name="Inline texture cache bounds",
+                            verdict=Verdict.WARN.value,
+                            message=(
+                                f"inline texture cache is unbounded (budget_bytes=0, "
+                                f"live_count={live_i}, evicted_count=0)"
+                            ),
+                            metric=_make_metric(live_i, None, unit="count"),
+                            details={
+                                "stability_class": "A",
+                                "unbounded": True,
+                                "live_count": live_i,
+                                "evicted_count": evict_i,
+                            },
+                        ),
                     )
                 )
             else:
-                results.append(
-                    CheckResult(
-                        id="perf.memory.inline_textures_unbounded",
-                        domain=DOMAIN,
-                        name="Inline texture cache bounds",
-                        verdict=Verdict.PASS.value,
-                        message="inline texture cache unbounded notice below warning count",
-                        details={
-                            "stability_class": "A",
-                            "unbounded": True,
-                            "live_count": max_live,
-                            "evicted_count": min_evict,
-                        },
+                it_outcomes.append(
+                    (
+                        Verdict.PASS.value,
+                        (float(live_i), 0.0),
+                        CheckResult(
+                            id="perf.memory.inline_textures_unbounded",
+                            domain=DOMAIN,
+                            name="Inline texture cache bounds",
+                            verdict=Verdict.PASS.value,
+                            message="inline texture cache unbounded notice below warning count",
+                            details={
+                                "stability_class": "A",
+                                "unbounded": True,
+                                "live_count": live_i,
+                                "evicted_count": evict_i,
+                            },
+                        ),
                     )
                 )
+    results.append(_pick_worst_candidate(it_outcomes))
 
     return results
 
@@ -1591,6 +1961,18 @@ def evaluate_multi_sample(
     candidates to confirm Class C noisy tail regressions via median + MAD.
     """
     cfg = _merge_config(config)
+    cfg_errors = _validate_config(cfg)
+    if cfg_errors:
+        return [
+            CheckResult(
+                id="perf.config.valid",
+                domain=DOMAIN,
+                name="Performance checker configuration",
+                verdict=Verdict.INCONCLUSIVE.value,
+                message=f"invalid perf configuration ({len(cfg_errors)} error(s))",
+                details={"errors": cfg_errors},
+            )
+        ]
     if not candidates:
         return [
             CheckResult(
@@ -1752,6 +2134,32 @@ def evaluate_multi_sample(
                 notices=notices,
             )
         )
+    if ref_regime["cache_regime"] != "fully_warm":
+        if ref_regime["cache_regime"] == "unknown":
+            results.append(
+                CheckResult(
+                    id="perf.cache.shader_cache_hit_rate",
+                    domain=DOMAIN,
+                    name="Shader cache hit rate",
+                    verdict=Verdict.UNKNOWN.value,
+                    message="shader_cache_hit_rate cannot be classified on unknown cache regime",
+                    details={"stability_class": "B", "cache_regime": ref_regime["cache_regime"]},
+                )
+            )
+        else:
+            results.append(
+                CheckResult(
+                    id="perf.cache.shader_cache_hit_rate",
+                    domain=DOMAIN,
+                    name="Shader cache hit rate",
+                    verdict=Verdict.PASS.value,
+                    message=(
+                        f"shader_cache_hit_rate only enforced on fully_warm runs "
+                        f"(got {ref_regime['cache_regime']})"
+                    ),
+                    details={"stability_class": "B", "cache_regime": ref_regime["cache_regime"]},
+                )
+            )
 
     # 6. Class C high-variance tail checks (never FAIL on a single sample).
     class_c_specs: list[tuple[str, str, str, str]] = [
