@@ -549,7 +549,8 @@ pub(super) struct PhaseRootState {
     pub(super) rebar_coherent_descriptors: HashSet<u32>,
     pub(super) tables: HashMap<u32, BoundTable>,
     /// Heap and first slot of tables the host could not bind, such as unbounded ranges; kept
-    /// only so that the skipped-work log can still look at their slots.
+    /// only so that the skipped-work log can still look at their slots. An entry is the latest
+    /// bind of its parameter, so it takes precedence over the one in `tables`.
     pub(super) unbound_tables: HashMap<u32, (Arc<HeapEntry>, u32)>,
     pub(super) dirty: bool,
 }

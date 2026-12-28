@@ -125,21 +125,32 @@ impl ListSkips {
         }
     }
 
-    pub(crate) fn add_table(&mut self, row: usize, table: PendingTable) {
-        if self.tables.len() < MAX_ROOTS_PER_ROW
-            && !self
-                .tables
-                .iter()
-                .any(|(r, t)| *r == row && t.same_binding(&table))
-        {
+    /// Keep a table to read at submission. `false` when the row has no room left in this list;
+    /// each row has its own limit, so that one cannot use up the space of the others.
+    #[must_use]
+    pub(crate) fn add_table(&mut self, row: usize, table: PendingTable) -> bool {
+        let of_row = || self.tables.iter().filter(|(r, _)| *r == row);
+        if of_row().any(|(_, t)| t.same_binding(&table)) {
+            return true;
+        }
+        let room = of_row().count() < MAX_ROOTS_PER_ROW;
+        if room {
             self.tables.push((row, table));
         }
+        room
     }
 
-    pub(crate) fn add_address(&mut self, row: usize, guest_va: u64) {
-        if self.addresses.len() < MAX_ROOTS_PER_ROW && !self.addresses.contains(&(row, guest_va)) {
+    /// Keep a root view address to classify at submission, with the same limit per row.
+    #[must_use]
+    pub(crate) fn add_address(&mut self, row: usize, guest_va: u64) -> bool {
+        if self.addresses.contains(&(row, guest_va)) {
+            return true;
+        }
+        let room = self.addresses.iter().filter(|(r, _)| *r == row).count() < MAX_ROOTS_PER_ROW;
+        if room {
             self.addresses.push((row, guest_va));
         }
+        room
     }
 }
 
@@ -267,6 +278,13 @@ pub(crate) fn add_details(row: usize, call: String, bindings: Bindings, has_tabl
     merge(&mut row.writes, bindings.writes, MAX_WRITES_PER_ROW);
     merge(&mut row.roots, bindings.roots, MAX_ROOTS_PER_ROW);
     row.cut |= cut;
+}
+
+/// Note that something a row should have listed was left out.
+pub(crate) fn mark_cut(row: usize) {
+    if let Some(row) = ledger().rows.get_mut(row) {
+        row.cut = true;
+    }
 }
 
 /// Add what the descriptor tables of skipped dispatches point at.
@@ -409,7 +427,11 @@ fn describe(ledger: &Ledger, row: &SkipRow, label: &str) -> String {
         if tables_unread {
             out.push_str("[nyxia-skip]   uav: descriptor tables are read at submission\n");
         } else if row.writes.is_empty() {
-            out.push_str("[nyxia-skip]   uav: none known on the CPU\n");
+            out.push_str(if row.cut || row.recorded > MAX_DETAILED_SKIPS_PER_ROW {
+                "[nyxia-skip]   uav: none listed, but not every binding was read\n"
+            } else {
+                "[nyxia-skip]   uav: none known on the CPU\n"
+            });
         }
         for write in &row.writes {
             let _ = writeln!(out, "[nyxia-skip]   uav: {write}");
@@ -423,6 +445,13 @@ fn describe(ledger: &Ledger, row: &SkipRow, label: &str) -> String {
         for origin in &row.origins {
             let _ = writeln!(out, "[nyxia-skip]   origin: {origin}");
         }
+    }
+    if row.recorded > MAX_DETAILED_SKIPS_PER_ROW {
+        let _ = writeln!(
+            out,
+            "[nyxia-skip]   calls and bindings are from the first {MAX_DETAILED_SKIPS_PER_ROW} \
+             skips only"
+        );
     }
     if row.cut {
         out.push_str("[nyxia-skip]   lists cut: more calls, slots or parameters exist\n");

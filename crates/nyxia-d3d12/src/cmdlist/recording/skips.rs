@@ -190,10 +190,12 @@ impl std::fmt::Debug for PendingTable {
 }
 
 impl PendingTable {
-    /// Whether two entries would read the same slots.
+    /// Whether two entries would read the same slots the same way.
     pub(crate) fn same_binding(&self, other: &Self) -> bool {
         self.param == other.param
             && self.first == other.first
+            && self.bound == other.bound
+            && self.ranges == other.ranges
             && Arc::ptr_eq(&self.heap, &other.heap)
     }
 
@@ -340,13 +342,17 @@ impl Recording {
                 Bindings::default()
             };
             let has_tables = bindings.has_tables();
+            let mut dropped = false;
             for guest_va in std::mem::take(&mut bindings.addresses) {
-                self.skips.add_address(recorded.row, guest_va);
+                dropped |= !self.skips.add_address(recorded.row, guest_va);
             }
             let tables = std::mem::take(&mut bindings.tables);
             skip_ledger::add_details(recorded.row, call, bindings, has_tables);
             for table in tables {
-                self.skips.add_table(recorded.row, table);
+                dropped |= !self.skips.add_table(recorded.row, table);
+            }
+            if dropped {
+                skip_ledger::mark_cut(recorded.row);
             }
         }
         if recorded.first {
@@ -414,7 +420,7 @@ impl Recording {
                         .unbound_tables
                         .get(&index)
                         .map(|(heap, first)| (heap, *first, false));
-                    let Some((heap, first, is_bound)) = bound.or(unbound) else {
+                    let Some((heap, first, is_bound)) = unbound.or(bound) else {
                         out.root(format!("param{index} table: nothing bound"));
                         continue;
                     };

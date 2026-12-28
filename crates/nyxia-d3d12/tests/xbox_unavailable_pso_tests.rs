@@ -1742,6 +1742,202 @@ fn skipped_dispatches_name_table_uavs_root_parameters_and_counts() {
 }
 
 #[test]
+fn skipped_tables_follow_the_latest_bind_and_keep_room_for_every_row() {
+    let _lock = TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    with_skip_fixture(|fx| {
+        let dvt = fx.dvt;
+        let table_of = |ranges| RootParamMeta::Table {
+            shader_register: 0,
+            register_space: 0,
+            ranges,
+        };
+        let range = |kind, count| TableRange::new(kind, count);
+        let uav = DescriptorKind::UnorderedAccessView;
+        let srv = DescriptorKind::ShaderResourceView;
+        let root_uav = || RootParamMeta::Uav {
+            shader_register: 9,
+            register_space: 0,
+        };
+        let four = fx.root_signature(vec![table_of(vec![range(uav, 4)])]);
+        let one = fx.root_signature(vec![table_of(vec![range(uav, 1)]), root_uav()]);
+        let mixed = fx.root_signature(vec![table_of(vec![range(srv, 1), range(uav, 1)])]);
+        let reads = fx.root_signature(vec![table_of(vec![range(srv, 1)])]);
+        let reads_two = fx.root_signature(vec![table_of(vec![range(srv, 2)])]);
+
+        let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            num_descriptors: 128,
+            flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            node_mask: 0,
+        };
+        let mut heap = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (dvt.create_descriptor_heap)(
+                    fx.dev,
+                    &heap_desc,
+                    &IID_ID3D12DESCRIPTOR_HEAP,
+                    &mut heap,
+                )
+            },
+            S_OK
+        );
+        let hvt = unsafe { &*(*(heap as *const ID3D12DescriptorHeap)).vtbl };
+        let increment = unsafe { (dvt.get_descriptor_handle_increment_size)(fx.dev, 0) };
+        let cpu = unsafe { (hvt.get_cpu_handle)(heap) };
+        let gpu = unsafe { (hvt.get_gpu_handle)(heap) };
+        let buffer = fx.uav_resource(D3D12_RESOURCE_DIMENSION_BUFFER);
+        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            format: DXGI_FORMAT_UNKNOWN,
+            view_dimension: 1,
+            first_element_or_mip: 0,
+            num_elements_or_plane: 64,
+            structure_byte_stride: 16,
+        };
+        for slot in 0..128u32 {
+            let mut handle = cpu;
+            handle.ptr += (slot * increment) as usize;
+            unsafe {
+                (dvt.create_unordered_access_view)(
+                    fx.dev,
+                    buffer,
+                    std::ptr::null_mut(),
+                    &desc,
+                    handle,
+                );
+            }
+        }
+        let at = |slot: u32| {
+            let mut handle = gpu;
+            handle.ptr += u64::from(slot * increment);
+            handle
+        };
+        let rvt = unsafe { &*(*(buffer as *const ID3D12Resource)).vtbl };
+        let va = unsafe { (rvt.get_gpu_virtual_address)(buffer) };
+
+        let shaders: [&[u8]; 8] = [
+            b"skip tables: bound then unbound.",
+            b"skip tables: unbound then bound.",
+            b"skip tables: two signatures.....",
+            b"skip tables: signature change...",
+            b"skip tables: first of three.....",
+            b"skip tables: second of three....",
+            b"skip tables: third of three.....",
+            b"skip tables: more than one row..",
+        ];
+        let psos = shaders.map(|shader| fx.compute_pso(one, shader));
+        let (alloc, cl) = fx.list();
+        let cl_vt = unsafe { &**(cl as *const *const ID3D12XboxGraphicsCommandListVtbl) };
+        unsafe {
+            let signature = |root| (cl_vt.set_compute_root_signature)(cl, root);
+            let table = |slot| (cl_vt.set_compute_root_descriptor_table)(cl, 0, at(slot));
+            let dispatch = |pso: usize| {
+                (cl_vt.set_pipeline_state)(cl, psos[pso]);
+                (cl_vt.dispatch)(cl, 1, 1, 1);
+            };
+            (cl_vt.set_descriptor_heaps)(cl, 1, [heap].as_ptr());
+
+            // Four UAVs from slot 126 do not fit 128 descriptors: the host binds nothing.
+            signature(four);
+            table(10);
+            table(126);
+            dispatch(0);
+            table(126);
+            table(10);
+            dispatch(1);
+
+            // The same parameter, heap and slot under two signatures.
+            signature(one);
+            table(20);
+            dispatch(2);
+            signature(mixed);
+            table(20);
+            dispatch(2);
+
+            // A signature change drops both a bound and an unbound table.
+            signature(four);
+            table(10);
+            table(126);
+            signature(one);
+            dispatch(3);
+
+            // Twelve tables and addresses in each of three rows: more than one row's limit
+            // between them.
+            for row in 0..3u32 {
+                for n in 0..12u32 {
+                    table(row * 12 + n);
+                    (cl_vt.set_compute_root_unordered_access_view)(
+                        cl,
+                        1,
+                        va + u64::from((row * 12 + n) * 16),
+                    );
+                    dispatch(4 + row as usize);
+                }
+            }
+
+            // Forty tables in one row, none with a UAV. Only twenty distinct root lines, so
+            // nothing but the table limit cuts this row.
+            for root in [reads, reads_two] {
+                signature(root);
+                for slot in 0..20 {
+                    table(slot);
+                    dispatch(7);
+                }
+            }
+        }
+        fx.submit(cl);
+
+        let rows = shaders.map(skipped_row);
+        let has = |row: usize, text: &str| {
+            assert!(
+                rows[row].contains(text),
+                "missing {text:?} in {}",
+                rows[row]
+            );
+        };
+        let lacks = |row: usize, text: &str| {
+            assert!(!rows[row].contains(text), "{text:?} in {}", rows[row]);
+        };
+        has(0, "heap slot 126, not bound on the host");
+        has(0, "range0 from heap slot 126: declared=4 scanned=2");
+        lacks(0, "from heap slot 10:");
+        has(1, "range0 from heap slot 10: declared=4 scanned=4");
+        lacks(1, "not bound on the host");
+        lacks(1, "from heap slot 126:");
+
+        has(2, "range0 from heap slot 20: declared=1");
+        has(2, "range1 from heap slot 21: declared=1");
+
+        has(3, "param0 table: nothing bound");
+        lacks(3, "from heap slot");
+
+        for row in 0..3 {
+            let last = row * 12 + 11;
+            has(
+                4 + row,
+                &format!("range0 from heap slot {last}: declared=1"),
+            );
+            let address = va + (last * 16) as u64;
+            has(4 + row, &format!("origin: guest-address={address:#x} "));
+            lacks(4 + row, "lists cut");
+        }
+
+        has(7, "lists cut");
+        has(7, "uav: none listed, but not every binding was read");
+        lacks(7, "none known on the CPU");
+
+        unsafe {
+            for object in [cl, alloc, buffer, heap, four, one, mixed, reads, reads_two] {
+                com_release(object);
+            }
+            for pso in psos {
+                com_release(pso);
+            }
+        }
+    });
+}
+
+#[test]
 fn skipped_work_with_nothing_bound_and_skipped_draws_say_so() {
     let _lock = TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     with_skip_fixture(|fx| {

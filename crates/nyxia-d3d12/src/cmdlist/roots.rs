@@ -286,9 +286,17 @@ pub(super) fn record_root_table(
         start_slot,
         ranges,
     ) else {
-        phase.unbound_tables.insert(param_index, (heap, start_slot));
+        // For the skipped-work log only, when it is the size that the host cannot bind. It
+        // supersedes `tables`, which stays as it is: this call changes nothing on the host.
+        if ranges
+            .iter()
+            .all(|r| table_range_compatible(heap.desc.ty, r.kind))
+        {
+            phase.unbound_tables.insert(param_index, (heap, start_slot));
+        }
         return;
     };
+    phase.unbound_tables.remove(&param_index);
     let xbox_ranges = obj.state.is_xbox.then(|| desc_ranges.clone());
     phase.tables.insert(
         param_index,

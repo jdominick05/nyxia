@@ -88,7 +88,8 @@ it lists what the compute root signature had bound:
 - `origin:` the kind of guest memory behind each root view, classified at submission, outside the
   recording lock, with the classes frame inspect uses.
 
-Lists and slot scans are capped, and a row says when one was cut. Resources a shader reaches through
+Calls, bindings and tables are taken from the first 64 skips of a row, and the latest bind of a root
+parameter is the one shown. Lists and slot scans are capped per row, and a row says when one was cut. Resources a shader reaches through
 a descriptor heap it indexes itself are not known on the CPU. The lines are for the local log: they
 carry GPU addresses and root values, so they do not belong in a public report.
 
