@@ -2641,6 +2641,8 @@ fn pso_lead_time_summary_round_trips_and_omits_when_none() {
             speculative_heavy_deferrals: 4,
             speculative_demand_yields: 5,
             demand_heavy_compiles: 2,
+            journal_cold_miss_fallbacks: 1,
+            warm_journal_heavy_parallel_hits: 42,
         },
         slow_demand_journal_flushes: 1,
         top_slow_first_binds: vec![SlowFirstBindSummary {
@@ -2664,4 +2666,20 @@ fn pso_lead_time_summary_round_trips_and_omits_when_none() {
     assert_eq!(decoded.pso_lead_time, summary.pso_lead_time);
     let legacy: BootProbeSummary = serde_json::from_value(base_json).expect("legacy decode");
     assert_eq!(legacy.pso_lead_time, None);
+
+    // Pre-#1102 HeavyGateSummary JSON lacking warm-probe counters defaults both to 0.
+    let legacy_gate: HeavyGateSummary = serde_json::from_str(
+        r#"{
+            "heavy_bytecode_threshold_bytes": 32768,
+            "heavy_max_inflight": 1,
+            "reserved_peak_bytes": 2147483648,
+            "speculative_memory_deferrals": 2801,
+            "speculative_heavy_deferrals": 2418,
+            "speculative_demand_yields": 12,
+            "demand_heavy_compiles": 39
+        }"#,
+    )
+    .expect("legacy heavy_gate decode");
+    assert_eq!(legacy_gate.journal_cold_miss_fallbacks, 0);
+    assert_eq!(legacy_gate.warm_journal_heavy_parallel_hits, 0);
 }

@@ -87,6 +87,14 @@ const SPECULATIVE_LIGHT_RESERVE_BYTES: u64 = 128 * 1024 * 1024;
 const DEFAULT_SPECULATIVE_MIN_AVAIL_PHYS_MB: u64 = 6144;
 /// Default available commit floor that must remain AFTER subtracting speculative reservations.
 const DEFAULT_SPECULATIVE_MIN_AVAIL_COMMIT_MB: u64 = 8192;
+/// Default elapsed threshold (ms) for a journal-ranked heavy job to count as a warm cache hit
+/// (and in-flight timeout that immediately trips `ColdFallback`).
+const DEFAULT_WARM_HIT_MAX_MS: u64 = 1_000;
+/// Default elapsed threshold (ms) for a journal-ranked heavy job in `ColdFallback` to count
+/// toward recovering `VerifiedWarm`.
+const DEFAULT_WARM_RECOVERY_HIT_MAX_MS: u64 = 500;
+/// Default consecutive fast hits required to recover from `ColdFallback` to `VerifiedWarm`.
+const DEFAULT_WARM_RECOVERY_CONSECUTIVE_HITS: u32 = 3;
 const MIB: u64 = 1024 * 1024;
 
 /// Configuration for [`HeavyCompileGate`].
@@ -105,6 +113,15 @@ pub(crate) struct HeavyCompileGateConfig {
     pub(crate) min_avail_phys_bytes: u64,
     /// Minimum available commit headroom (Windows) that must remain AFTER subtracting reservations.
     pub(crate) min_avail_commit_bytes: u64,
+    /// Maximum elapsed milliseconds for a journal-ranked heavy job to verify a warm cache hit
+    /// (and in-flight timeout that immediately trips `ColdFallback`).
+    pub(crate) warm_hit_max_ms: u64,
+    /// Maximum elapsed milliseconds for a journal-ranked heavy job in `ColdFallback` to count
+    /// toward recovering `VerifiedWarm`.
+    pub(crate) warm_recovery_hit_max_ms: u64,
+    /// Consecutive fast hits (`< warm_recovery_hit_max_ms`) required to recover from
+    /// `ColdFallback` back to `VerifiedWarm`.
+    pub(crate) warm_recovery_consecutive_hits: u32,
 }
 
 impl Default for HeavyCompileGateConfig {
@@ -116,6 +133,9 @@ impl Default for HeavyCompileGateConfig {
             light_speculative_reserve_bytes: SPECULATIVE_LIGHT_RESERVE_BYTES,
             min_avail_phys_bytes: DEFAULT_SPECULATIVE_MIN_AVAIL_PHYS_MB * MIB,
             min_avail_commit_bytes: DEFAULT_SPECULATIVE_MIN_AVAIL_COMMIT_MB * MIB,
+            warm_hit_max_ms: DEFAULT_WARM_HIT_MAX_MS,
+            warm_recovery_hit_max_ms: DEFAULT_WARM_RECOVERY_HIT_MAX_MS,
+            warm_recovery_consecutive_hits: DEFAULT_WARM_RECOVERY_CONSECUTIVE_HITS,
         }
     }
 }
@@ -184,6 +204,9 @@ impl HeavyCompileGateConfig {
                     .as_deref(),
                 DEFAULT_SPECULATIVE_MIN_AVAIL_COMMIT_MB,
             ),
+            warm_hit_max_ms: DEFAULT_WARM_HIT_MAX_MS,
+            warm_recovery_hit_max_ms: DEFAULT_WARM_RECOVERY_HIT_MAX_MS,
+            warm_recovery_consecutive_hits: DEFAULT_WARM_RECOVERY_CONSECUTIVE_HITS,
         }
     }
 }
@@ -199,6 +222,29 @@ pub(crate) enum DeferReason {
     MemoryHeadroom,
 }
 
+/// Adaptive cache-warmth probe state for non-speculative journal-ranked heavy jobs.
+///
+/// A usage-journal entry alone does not guarantee a Vulkan pipeline-cache hit (e.g. after a
+/// driver upgrade, cache eviction, or partial cache). Session start is therefore [`Unverified`],
+/// running the first journal-ranked heavy job strictly under conservative cold-miss gating.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WarmProbeState {
+    /// Initial state before the first journal-ranked heavy job completes.
+    #[default]
+    Unverified,
+    /// Recent journal-ranked heavy jobs completed fast (warm pipeline cache hit).
+    VerifiedWarm,
+    /// An unverified or warm-mode journal heavy job was slow; stay strictly conservative until
+    /// `warm_recovery_consecutive_hits` consecutive fast hits complete.
+    ColdFallback { consecutive_fast_hits: u32 },
+}
+
+struct InFlightWarmHeavy {
+    token: u64,
+    started_at: Instant,
+    fallback_tripped: bool,
+}
+
 #[derive(Default)]
 struct HeavyGateInner {
     demand_any_inflight: usize,
@@ -210,6 +256,11 @@ struct HeavyGateInner {
     speculative_heavy_deferrals: u64,
     speculative_demand_yields: u64,
     demand_heavy_compiles: u64,
+    warm_probe_state: WarmProbeState,
+    in_flight_warm_heavy: Vec<InFlightWarmHeavy>,
+    next_warm_token: u64,
+    journal_cold_miss_fallbacks: u64,
+    warm_journal_heavy_parallel_hits: u64,
 }
 
 /// Demand-aware concurrency cap, strict demand priority, and atomic memory reservation gate
@@ -285,25 +336,59 @@ impl HeavyCompileGate {
         }
     }
 
+    fn detect_inflight_slow_miss_locked(&self, inner: &mut HeavyGateInner, now: Instant) {
+        let cold_miss_detect = Duration::from_millis(self.config.warm_hit_max_ms);
+        let mut tripped = false;
+        for entry in &mut inner.in_flight_warm_heavy {
+            if !entry.fallback_tripped && now.duration_since(entry.started_at) >= cold_miss_detect {
+                entry.fallback_tripped = true;
+                tripped = true;
+            }
+        }
+        if tripped && matches!(inner.warm_probe_state, WarmProbeState::VerifiedWarm) {
+            inner.warm_probe_state = WarmProbeState::ColdFallback {
+                consecutive_fast_hits: 0,
+            };
+            inner.journal_cold_miss_fallbacks = inner.journal_cold_miss_fallbacks.saturating_add(1);
+        }
+    }
+
+    fn heavy_cap_for_locked(&self, inner: &HeavyGateInner, is_journal_heavy: bool) -> usize {
+        if is_journal_heavy && matches!(inner.warm_probe_state, WarmProbeState::Unverified) {
+            1
+        } else {
+            self.config.heavy_max_inflight
+        }
+    }
+
     /// Fast, probe-free check used while scanning the prewarm queue under the queue lock.
     pub(crate) fn peek_deferral(
         &self,
         is_heavy: bool,
         is_speculative: bool,
     ) -> Option<DeferReason> {
-        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        self.detect_inflight_slow_miss_locked(&mut inner, now);
         if (is_speculative && inner.demand_any_inflight > 0)
             || (is_heavy && inner.demand_heavy_inflight > 0)
         {
             return Some(DeferReason::DemandYield);
         }
-        if is_heavy
-            && inner
-                .demand_heavy_inflight
-                .saturating_add(inner.prewarm_heavy_inflight)
-                >= self.config.heavy_max_inflight
-        {
-            return Some(DeferReason::HeavySaturated);
+        if is_heavy {
+            let is_journal_heavy = !is_speculative;
+            let warm_bypass =
+                is_journal_heavy && matches!(inner.warm_probe_state, WarmProbeState::VerifiedWarm);
+            if !warm_bypass {
+                let cap = self.heavy_cap_for_locked(&inner, is_journal_heavy);
+                if inner
+                    .demand_heavy_inflight
+                    .saturating_add(inner.prewarm_heavy_inflight)
+                    >= cap
+                {
+                    return Some(DeferReason::HeavySaturated);
+                }
+            }
         }
         None
     }
@@ -334,28 +419,38 @@ impl HeavyCompileGate {
         is_speculative: bool,
         snapshot: Option<SystemMemorySnapshot>,
     ) -> Result<PrewarmSlotGuard, DeferReason> {
-        let job_reserve = if is_heavy {
-            self.config.heavy_reserve_bytes
-        } else if is_speculative {
-            self.config.light_speculative_reserve_bytes
-        } else {
-            0
-        };
+        let now = Instant::now();
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        self.detect_inflight_slow_miss_locked(&mut inner, now);
         if (is_speculative && inner.demand_any_inflight > 0)
             || (is_heavy && inner.demand_heavy_inflight > 0)
         {
             inner.speculative_demand_yields = inner.speculative_demand_yields.saturating_add(1);
             return Err(DeferReason::DemandYield);
         }
-        if is_heavy
-            && inner
+        let is_journal_heavy = is_heavy && !is_speculative;
+        let warm_bypass =
+            is_journal_heavy && matches!(inner.warm_probe_state, WarmProbeState::VerifiedWarm);
+        let job_reserve = if warm_bypass {
+            0
+        } else if is_heavy {
+            self.config.heavy_reserve_bytes
+        } else if is_speculative {
+            self.config.light_speculative_reserve_bytes
+        } else {
+            0
+        };
+        if is_heavy && !warm_bypass {
+            let cap = self.heavy_cap_for_locked(&inner, is_journal_heavy);
+            if inner
                 .demand_heavy_inflight
                 .saturating_add(inner.prewarm_heavy_inflight)
-                >= self.config.heavy_max_inflight
-        {
-            inner.speculative_heavy_deferrals = inner.speculative_heavy_deferrals.saturating_add(1);
-            return Err(DeferReason::HeavySaturated);
+                >= cap
+            {
+                inner.speculative_heavy_deferrals =
+                    inner.speculative_heavy_deferrals.saturating_add(1);
+                return Err(DeferReason::HeavySaturated);
+            }
         }
         if job_reserve > 0
             && let Some(snap) = snapshot
@@ -382,11 +477,76 @@ impl HeavyCompileGate {
                 .reserved_peak_bytes
                 .max(inner.reserved_speculative_bytes);
         }
+        let warm_token = if warm_bypass {
+            let token = inner.next_warm_token;
+            inner.next_warm_token = inner.next_warm_token.wrapping_add(1);
+            inner.in_flight_warm_heavy.push(InFlightWarmHeavy {
+                token,
+                started_at: now,
+                fallback_tripped: false,
+            });
+            inner.warm_journal_heavy_parallel_hits =
+                inner.warm_journal_heavy_parallel_hits.saturating_add(1);
+            Some(token)
+        } else {
+            None
+        };
         Ok(PrewarmSlotGuard {
             gate: Some(Arc::clone(self)),
             is_heavy,
+            is_speculative,
+            warm_token,
+            started_at: Some(now),
             reserved_bytes: job_reserve,
         })
+    }
+
+    fn record_journal_heavy_completion_locked(
+        &self,
+        inner: &mut HeavyGateInner,
+        elapsed: Duration,
+        already_tripped: bool,
+    ) {
+        let warm_hit_max = Duration::from_millis(self.config.warm_hit_max_ms);
+        let warm_recovery_max = Duration::from_millis(self.config.warm_recovery_hit_max_ms);
+        let required_hits = self.config.warm_recovery_consecutive_hits.max(1);
+        if elapsed >= warm_hit_max {
+            match inner.warm_probe_state {
+                WarmProbeState::Unverified | WarmProbeState::VerifiedWarm => {
+                    inner.warm_probe_state = WarmProbeState::ColdFallback {
+                        consecutive_fast_hits: 0,
+                    };
+                    if !already_tripped {
+                        inner.journal_cold_miss_fallbacks =
+                            inner.journal_cold_miss_fallbacks.saturating_add(1);
+                    }
+                }
+                WarmProbeState::ColdFallback {
+                    ref mut consecutive_fast_hits,
+                } => {
+                    *consecutive_fast_hits = 0;
+                }
+            }
+        } else {
+            match inner.warm_probe_state {
+                WarmProbeState::Unverified => {
+                    inner.warm_probe_state = WarmProbeState::VerifiedWarm;
+                }
+                WarmProbeState::VerifiedWarm => {}
+                WarmProbeState::ColdFallback {
+                    ref mut consecutive_fast_hits,
+                } => {
+                    if elapsed < warm_recovery_max {
+                        *consecutive_fast_hits = consecutive_fast_hits.saturating_add(1);
+                        if *consecutive_fast_hits >= required_hits {
+                            inner.warm_probe_state = WarmProbeState::VerifiedWarm;
+                        }
+                    } else {
+                        *consecutive_fast_hits = 0;
+                    }
+                }
+            }
+        }
     }
 
     /// Plain-data snapshot of gate counters and peak reservation.
@@ -401,6 +561,8 @@ impl HeavyCompileGate {
             speculative_heavy_deferrals: inner.speculative_heavy_deferrals,
             speculative_demand_yields: inner.speculative_demand_yields,
             demand_heavy_compiles: inner.demand_heavy_compiles,
+            journal_cold_miss_fallbacks: inner.journal_cold_miss_fallbacks,
+            warm_journal_heavy_parallel_hits: inner.warm_journal_heavy_parallel_hits,
         }
     }
 }
@@ -428,6 +590,9 @@ impl Drop for DemandCompileGuard {
 pub(crate) struct PrewarmSlotGuard {
     gate: Option<Arc<HeavyCompileGate>>,
     is_heavy: bool,
+    is_speculative: bool,
+    warm_token: Option<u64>,
+    started_at: Option<Instant>,
     reserved_bytes: u64,
 }
 
@@ -436,6 +601,9 @@ impl PrewarmSlotGuard {
         Self {
             gate: None,
             is_heavy: false,
+            is_speculative: false,
+            warm_token: None,
+            started_at: None,
             reserved_bytes: 0,
         }
     }
@@ -446,6 +614,7 @@ impl Drop for PrewarmSlotGuard {
         let Some(gate) = self.gate.take() else {
             return;
         };
+        let elapsed = self.started_at.map(|s| s.elapsed());
         {
             let mut inner = gate.inner.lock().unwrap_or_else(|p| p.into_inner());
             if self.is_heavy {
@@ -455,6 +624,22 @@ impl Drop for PrewarmSlotGuard {
                 inner.reserved_speculative_bytes = inner
                     .reserved_speculative_bytes
                     .saturating_sub(self.reserved_bytes);
+            }
+            let already_tripped = if let Some(token) = self.warm_token.take() {
+                inner
+                    .in_flight_warm_heavy
+                    .iter()
+                    .position(|e| e.token == token)
+                    .map(|idx| inner.in_flight_warm_heavy.swap_remove(idx).fallback_tripped)
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            if self.is_heavy
+                && !self.is_speculative
+                && let Some(elapsed) = elapsed
+            {
+                gate.record_journal_heavy_completion_locked(&mut inner, elapsed, already_tripped);
             }
         }
         gate.notify_waiters();
@@ -2550,6 +2735,7 @@ SwapTotal:       4194304 kB
             light_speculative_reserve_bytes: 64 * MIB,
             min_avail_phys_bytes: 4 * GIB,
             min_avail_commit_bytes: 4 * GIB,
+            ..HeavyCompileGateConfig::default()
         };
         let gate = Arc::new(HeavyCompileGate::new(cfg));
         let (done_tx, done_rx) = mpsc::channel::<u32>();
@@ -2619,6 +2805,7 @@ SwapTotal:       4194304 kB
             light_speculative_reserve_bytes: 128 * MIB,
             min_avail_phys_bytes: 6 * GIB,
             min_avail_commit_bytes: 8 * GIB,
+            ..HeavyCompileGateConfig::default()
         };
         let gate = Arc::new(HeavyCompileGate::new(cfg));
         // Only enough headroom for ONE 2 GiB reservation above the 6 GiB floor (9 - 2 = 7 >= 6,
@@ -2661,5 +2848,380 @@ SwapTotal:       4194304 kB
             .expect("reservation released on drop");
         drop(retry);
         assert_eq!(gate.snapshot().reserved_peak_bytes, 2 * GIB);
+    }
+
+    fn warm_probe_test_config(heavy_max_inflight: usize) -> HeavyCompileGateConfig {
+        HeavyCompileGateConfig {
+            heavy_bytecode_threshold_bytes: 32_768,
+            heavy_max_inflight,
+            heavy_reserve_bytes: 2 * GIB,
+            light_speculative_reserve_bytes: 128 * MIB,
+            min_avail_phys_bytes: 6 * GIB,
+            min_avail_commit_bytes: 8 * GIB,
+            warm_hit_max_ms: 80,
+            warm_recovery_hit_max_ms: 40,
+            warm_recovery_consecutive_hits: 3,
+        }
+    }
+
+    #[test]
+    fn warm_probe_unverified_to_verified_warm_unlocks_parallel_journal_heavy() {
+        let fx = Fixture::new();
+        // Use heavy_max_inflight=4 to prove Unverified still serializes probe #1 to 1.
+        let gate = Arc::new(HeavyCompileGate::new(warm_probe_test_config(4)));
+        // Tight headroom: only 1 GiB above the 6 GiB floor (enough for 0 conservative 2 GiB
+        // reserves, while ample headroom allows 1 conservative reserve).
+        let ample = Some(snapshot(9 * GIB, Some(16 * GIB)));
+        let tight = Some(snapshot(7 * GIB, Some(16 * GIB)));
+
+        // First journal heavy job runs strictly conservatively (capped at 1 + 2 GiB reserve).
+        let probe = gate
+            .try_acquire_prewarm_slot(true, false, ample)
+            .expect("probe #1 acquires");
+        assert_eq!(
+            gate.try_acquire_prewarm_slot(true, false, ample).err(),
+            Some(DeferReason::HeavySaturated),
+            "second journal heavy must defer while Unverified probe #1 is running"
+        );
+        assert_eq!(gate.snapshot().reserved_peak_bytes, 2 * GIB);
+
+        // Probe #1 finishes fast (< warm_hit_max_ms) -> transitions to VerifiedWarm.
+        drop(probe);
+        assert_eq!(gate.snapshot().journal_cold_miss_fallbacks, 0);
+
+        // Now even with tight headroom (cannot fit a 2 GiB reserve) and heavy_max_inflight=1 pool,
+        // 3 journal heavy jobs acquire concurrently with zero additional reservation.
+        let g1 = gate
+            .try_acquire_prewarm_slot(true, false, tight)
+            .expect("warm #1 bypasses reserve");
+        let g2 = gate
+            .try_acquire_prewarm_slot(true, false, tight)
+            .expect("warm #2 runs in parallel");
+        let g3 = gate
+            .try_acquire_prewarm_slot(true, false, tight)
+            .expect("warm #3 runs in parallel");
+        let mid = gate.snapshot();
+        assert_eq!(mid.reserved_peak_bytes, 2 * GIB);
+        assert_eq!(mid.warm_journal_heavy_parallel_hits, 3);
+        assert_eq!(mid.speculative_memory_deferrals, 0);
+        drop((g1, g2, g3));
+
+        // End-to-end pool test: with heavy_max_inflight=1 and tight memory, 2 journal heavy jobs
+        // run concurrently once the gate is VerifiedWarm.
+        let pool_gate = Arc::new(HeavyCompileGate::new(warm_probe_test_config(1)));
+        let probe_guard = pool_gate
+            .try_acquire_prewarm_slot(true, false, ample)
+            .expect("seed warm probe");
+        drop(probe_guard);
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hook_barrier = Arc::clone(&barrier);
+        let hook_entered = Arc::clone(&entered);
+        *fx.host.compute_create_hook.lock().unwrap() = Some(Arc::new(move |_| {
+            hook_entered.fetch_add(1, Ordering::SeqCst);
+            // Only returns once BOTH journal heavy workers are inside create simultaneously.
+            hook_barrier.wait();
+        }));
+        let pool = PipelinePrewarmPool::new_with_probe_and_gate(
+            Arc::clone(&fx.host_arc),
+            Arc::clone(&fx.reaper),
+            PrewarmConfig {
+                threads: 2,
+                queue_capacity: 8,
+            },
+            Arc::clone(&pool_gate),
+            fixed_probe(tight),
+            Duration::ZERO,
+            Duration::from_millis(10),
+        );
+        assert_eq!(
+            pool.enqueue_with_meta(0, compute_job(&fx, 1), 40_000, false),
+            EnqueueOutcome::Queued
+        );
+        assert_eq!(
+            pool.enqueue_with_meta(1, compute_job(&fx, 2), 40_000, false),
+            EnqueueOutcome::Queued
+        );
+        assert!(pool.wait_idle(TIMEOUT));
+        assert_eq!(entered.load(Ordering::SeqCst), 2);
+        let end_snap = pool_gate.snapshot();
+        assert_eq!(end_snap.warm_journal_heavy_parallel_hits, 2);
+        assert_eq!(end_snap.speculative_memory_deferrals, 0);
+        assert_eq!(end_snap.speculative_heavy_deferrals, 0);
+    }
+
+    #[test]
+    fn warm_probe_unverified_slow_miss_enters_cold_fallback() {
+        let gate = Arc::new(HeavyCompileGate::new(warm_probe_test_config(1)));
+        let ample = Some(snapshot(9 * GIB, Some(16 * GIB)));
+        let tight = Some(snapshot(7 * GIB, Some(16 * GIB)));
+
+        // Slow probe #1 (>= 80 ms) trips ColdFallback and increments journal_cold_miss_fallbacks.
+        let probe = gate
+            .try_acquire_prewarm_slot(true, false, ample)
+            .expect("probe #1 acquires");
+        std::thread::sleep(Duration::from_millis(100));
+        drop(probe);
+        assert_eq!(gate.snapshot().journal_cold_miss_fallbacks, 1);
+
+        // Tight headroom cannot satisfy the 2 GiB reserve in ColdFallback -> MemoryHeadroom.
+        assert_eq!(
+            gate.try_acquire_prewarm_slot(true, false, tight).err(),
+            Some(DeferReason::MemoryHeadroom)
+        );
+        // Ample headroom allows exactly 1 conservative journal heavy job; second defers.
+        let j2 = gate
+            .try_acquire_prewarm_slot(true, false, ample)
+            .expect("cold fallback #1 acquires");
+        assert_eq!(
+            gate.try_acquire_prewarm_slot(true, false, ample).err(),
+            Some(DeferReason::HeavySaturated)
+        );
+        assert_eq!(gate.snapshot().warm_journal_heavy_parallel_hits, 0);
+        drop(j2);
+    }
+
+    #[test]
+    fn warm_probe_inflight_slow_miss_trips_cold_fallback_before_completion() {
+        let gate = Arc::new(HeavyCompileGate::new(warm_probe_test_config(1)));
+        let ample = Some(snapshot(9 * GIB, Some(16 * GIB)));
+        let tight = Some(snapshot(7 * GIB, Some(16 * GIB)));
+
+        // Verify warm cache first.
+        drop(
+            gate.try_acquire_prewarm_slot(true, false, ample)
+                .expect("fast probe"),
+        );
+
+        // Start one warm-mode journal heavy job and let it run past warm_hit_max_ms (80 ms).
+        let slow_warm = gate
+            .try_acquire_prewarm_slot(true, false, tight)
+            .expect("warm job acquires");
+        assert_eq!(gate.snapshot().warm_journal_heavy_parallel_hits, 1);
+        std::thread::sleep(Duration::from_millis(100));
+
+        // While slow_warm is still in-flight, the next journal heavy job immediately detects it,
+        // trips ColdFallback, increments journal_cold_miss_fallbacks, and defers.
+        assert_eq!(
+            gate.peek_deferral(true, false),
+            Some(DeferReason::HeavySaturated)
+        );
+        assert_eq!(gate.snapshot().journal_cold_miss_fallbacks, 1);
+        assert_eq!(
+            gate.try_acquire_prewarm_slot(true, false, tight).err(),
+            Some(DeferReason::HeavySaturated)
+        );
+
+        // Dropping the slow warm job must NOT double-increment journal_cold_miss_fallbacks.
+        drop(slow_warm);
+        assert_eq!(gate.snapshot().journal_cold_miss_fallbacks, 1);
+
+        // Gate remains in ColdFallback: tight memory defers on the 2 GiB reserve.
+        assert_eq!(
+            gate.try_acquire_prewarm_slot(true, false, tight).err(),
+            Some(DeferReason::MemoryHeadroom)
+        );
+    }
+
+    #[test]
+    fn warm_probe_cold_fallback_requires_three_consecutive_fast_hits_to_recover() {
+        let gate = Arc::new(HeavyCompileGate::new(warm_probe_test_config(1)));
+        let ample = Some(snapshot(9 * GIB, Some(16 * GIB)));
+        let tight = Some(snapshot(7 * GIB, Some(16 * GIB)));
+
+        // Enter ColdFallback.
+        let slow = gate
+            .try_acquire_prewarm_slot(true, false, ample)
+            .expect("probe");
+        std::thread::sleep(Duration::from_millis(100));
+        drop(slow);
+        assert_eq!(gate.snapshot().journal_cold_miss_fallbacks, 1);
+
+        // 2 fast hits are not enough to recover.
+        for _ in 0..2 {
+            drop(
+                gate.try_acquire_prewarm_slot(true, false, ample)
+                    .expect("fast recovery hit"),
+            );
+        }
+        assert_eq!(
+            gate.try_acquire_prewarm_slot(true, false, tight).err(),
+            Some(DeferReason::MemoryHeadroom),
+            "still ColdFallback after only 2 fast hits"
+        );
+
+        // A single slow hit resets consecutive_fast_hits to 0 (no duplicate fallback increment).
+        let slow_reset = gate
+            .try_acquire_prewarm_slot(true, false, ample)
+            .expect("slow reset hit");
+        std::thread::sleep(Duration::from_millis(100));
+        drop(slow_reset);
+        assert_eq!(gate.snapshot().journal_cold_miss_fallbacks, 1);
+
+        // After reset, 2 fast hits still aren't enough.
+        for _ in 0..2 {
+            drop(
+                gate.try_acquire_prewarm_slot(true, false, ample)
+                    .expect("post-reset fast hit"),
+            );
+        }
+        assert_eq!(
+            gate.try_acquire_prewarm_slot(true, false, tight).err(),
+            Some(DeferReason::MemoryHeadroom),
+            "reset streak must still be ColdFallback after 2 fast hits"
+        );
+
+        // A mid-range hit (between recovery 40 ms and slow 80 ms) also resets the streak.
+        let mid_hit = gate
+            .try_acquire_prewarm_slot(true, false, ample)
+            .expect("mid hit");
+        std::thread::sleep(Duration::from_millis(55));
+        drop(mid_hit);
+        assert_eq!(gate.snapshot().journal_cold_miss_fallbacks, 1);
+
+        // 3 consecutive fast hits now recover VerifiedWarm.
+        for _ in 0..3 {
+            drop(
+                gate.try_acquire_prewarm_slot(true, false, ample)
+                    .expect("recovery fast hit"),
+            );
+        }
+        let g1 = gate
+            .try_acquire_prewarm_slot(true, false, tight)
+            .expect("recovered warm #1");
+        let g2 = gate
+            .try_acquire_prewarm_slot(true, false, tight)
+            .expect("recovered warm #2");
+        assert_eq!(gate.snapshot().warm_journal_heavy_parallel_hits, 2);
+        drop((g1, g2));
+    }
+
+    #[test]
+    fn warm_probe_speculative_jobs_never_bypass_verified_warm() {
+        let gate = Arc::new(HeavyCompileGate::new(warm_probe_test_config(1)));
+        let ample = Some(snapshot(9 * GIB, Some(16 * GIB)));
+        let tight = Some(snapshot(7 * GIB, Some(16 * GIB)));
+
+        // Enter VerifiedWarm via a fast journal probe.
+        drop(
+            gate.try_acquire_prewarm_slot(true, false, ample)
+                .expect("fast probe"),
+        );
+
+        // Light demand compile yields speculative jobs (both heavy and light) while allowing
+        // VerifiedWarm journal heavy jobs to proceed.
+        let light_demand = gate.acquire_demand_guard(1024, false);
+        assert_eq!(
+            gate.peek_deferral(true, true),
+            Some(DeferReason::DemandYield)
+        );
+        assert_eq!(
+            gate.try_acquire_prewarm_slot(true, true, ample).err(),
+            Some(DeferReason::DemandYield)
+        );
+        assert_eq!(
+            gate.try_acquire_prewarm_slot(false, true, ample).err(),
+            Some(DeferReason::DemandYield)
+        );
+        let warm_during_light_demand = gate
+            .try_acquire_prewarm_slot(true, false, tight)
+            .expect("journal heavy unaffected by light demand");
+        drop(warm_during_light_demand);
+        drop(light_demand);
+
+        // Speculative heavy still requires the 2 GiB reserve on tight headroom.
+        assert_eq!(
+            gate.try_acquire_prewarm_slot(true, true, tight).err(),
+            Some(DeferReason::MemoryHeadroom)
+        );
+        // On ample headroom, speculative heavy enforces heavy_max_inflight=1 and reserves 2 GiB.
+        let spec1 = gate
+            .try_acquire_prewarm_slot(true, true, ample)
+            .expect("spec #1 acquires");
+        assert_eq!(
+            gate.try_acquire_prewarm_slot(true, true, ample).err(),
+            Some(DeferReason::HeavySaturated)
+        );
+        assert_eq!(gate.snapshot().reserved_peak_bytes, 2 * GIB);
+        drop(spec1);
+
+        // With heavy_max_inflight=4 in VerifiedWarm, two speculative heavy jobs still contend on
+        // the atomic 2 GiB reservation.
+        let gate4 = Arc::new(HeavyCompileGate::new(warm_probe_test_config(4)));
+        drop(
+            gate4
+                .try_acquire_prewarm_slot(true, false, ample)
+                .expect("fast probe 4"),
+        );
+        let s1 = gate4
+            .try_acquire_prewarm_slot(true, true, ample)
+            .expect("spec4 #1 reserves 2 GiB");
+        assert_eq!(
+            gate4.try_acquire_prewarm_slot(true, true, ample).err(),
+            Some(DeferReason::MemoryHeadroom),
+            "speculative heavy #2 must still reserve 2 GiB even when VerifiedWarm"
+        );
+        drop(s1);
+    }
+
+    #[test]
+    fn warm_probe_verified_warm_yields_to_heavy_demand() {
+        let fx = Fixture::new();
+        let gate = Arc::new(HeavyCompileGate::new(warm_probe_test_config(2)));
+        let ample = Some(snapshot(16 * GIB, Some(16 * GIB)));
+
+        // Enter VerifiedWarm via a fast journal probe.
+        drop(
+            gate.try_acquire_prewarm_slot(true, false, ample)
+                .expect("fast probe"),
+        );
+
+        // While heavy demand is active, even VerifiedWarm journal heavy jobs MUST yield.
+        let heavy_demand = gate.acquire_demand_guard(40_000, true);
+        assert_eq!(
+            gate.peek_deferral(true, false),
+            Some(DeferReason::DemandYield)
+        );
+        assert_eq!(
+            gate.try_acquire_prewarm_slot(true, false, ample).err(),
+            Some(DeferReason::DemandYield)
+        );
+
+        let (done_tx, done_rx) = mpsc::channel::<u32>();
+        let done_tx = Mutex::new(done_tx);
+        *fx.host.compute_create_hook.lock().unwrap() = Some(Arc::new(move |marker| {
+            let _ = done_tx.lock().unwrap().send(marker);
+        }));
+        let pool = PipelinePrewarmPool::new_with_probe_and_gate(
+            Arc::clone(&fx.host_arc),
+            Arc::clone(&fx.reaper),
+            PrewarmConfig {
+                threads: 2,
+                queue_capacity: 8,
+            },
+            Arc::clone(&gate),
+            fixed_probe(ample),
+            Duration::ZERO,
+            Duration::from_millis(15),
+        );
+        assert_eq!(
+            pool.enqueue_with_meta(0, compute_job(&fx, 42), 40_000, false),
+            EnqueueOutcome::Queued
+        );
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "VerifiedWarm journal heavy must yield while demand_heavy_inflight > 0"
+        );
+        assert!(gate.snapshot().speculative_demand_yields > 0);
+
+        drop(heavy_demand);
+        assert_eq!(
+            done_rx
+                .recv_timeout(TIMEOUT)
+                .expect("journal heavy resumes once demand guard drops"),
+            42
+        );
+        assert!(pool.wait_idle(TIMEOUT));
     }
 }

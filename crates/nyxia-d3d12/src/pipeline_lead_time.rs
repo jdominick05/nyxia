@@ -235,6 +235,8 @@ pub struct HeavyGateSnapshot {
     pub speculative_heavy_deferrals: u64,
     pub speculative_demand_yields: u64,
     pub demand_heavy_compiles: u64,
+    pub journal_cold_miss_fallbacks: u64,
+    pub warm_journal_heavy_parallel_hits: u64,
 }
 
 impl HeavyGateSnapshot {
@@ -256,6 +258,12 @@ impl HeavyGateSnapshot {
         self.demand_heavy_compiles = self
             .demand_heavy_compiles
             .saturating_add(other.demand_heavy_compiles);
+        self.journal_cold_miss_fallbacks = self
+            .journal_cold_miss_fallbacks
+            .saturating_add(other.journal_cold_miss_fallbacks);
+        self.warm_journal_heavy_parallel_hits = self
+            .warm_journal_heavy_parallel_hits
+            .saturating_add(other.warm_journal_heavy_parallel_hits);
     }
 }
 
