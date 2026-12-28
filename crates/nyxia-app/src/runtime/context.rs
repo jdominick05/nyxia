@@ -114,6 +114,12 @@ impl GuestMemoryPinner for KernelGuestMemoryPinner {
             .map(|pin| Box::new(KernelGuestMemoryPin(pin)) as Box<dyn GuestMemoryPin>)
     }
 
+    fn pin_import_readable(&self, addr: usize, size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+        self.kernel
+            .pin_virtual_range_for_import(addr, size)
+            .map(|pin| Box::new(KernelGuestMemoryPin(pin)) as Box<dyn GuestMemoryPin>)
+    }
+
     fn pin_writable(&self, addr: usize, size: usize) -> Option<Box<dyn GuestMemoryPin>> {
         self.kernel
             .pin_virtual_range_writable(addr, size)

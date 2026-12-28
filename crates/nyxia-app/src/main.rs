@@ -21,6 +21,7 @@ mod headless_png;
 mod input_mapping;
 mod jobs;
 mod library;
+mod mem_ledger;
 mod native_overlay;
 mod native_surface;
 mod overlay;

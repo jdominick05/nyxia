@@ -18,6 +18,7 @@ use crate::kernel::{
     PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PhysicalMapTargetOutcome,
     set_last_error,
 };
+use crate::kernel::{GuestCharge, VirtualAllocationOrigin, detached_ledger};
 
 pub(crate) const XMEM_PAGE_SIZE_DEFAULT: usize = 65_536; // 64 KiB
 /// 4 KiB-frame PFN stride for one 64 KiB XMem physical page (`16` / `0x10`).
@@ -115,6 +116,8 @@ pub struct GuestLogicalExtent {
 struct XMemAllocationRecord {
     requested_size: usize,
     backing: XMemBacking,
+    /// Counts this block in the guest memory ledger until the record is removed.
+    _charge: GuestCharge,
 }
 
 /// Error returned by direct physical-page scatter/gather I/O helpers.
@@ -707,6 +710,14 @@ fn xmem_alloc_default(size: usize, attributes: u64, kernel: Option<&KernelContex
         )
     };
 
+    let charged_bytes = match &backing {
+        XMemBacking::Heap { size, .. } => *size,
+        XMemBacking::Virtual { region, .. } => region.size(),
+    };
+    let ledger = kernel.map_or_else(
+        || Arc::clone(detached_ledger()),
+        KernelContext::guest_memory_ledger,
+    );
     let mut guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
     if guard.allocs.contains_key(&(ptr as usize)) {
         drop(guard);
@@ -719,6 +730,13 @@ fn xmem_alloc_default(size: usize, attributes: u64, kernel: Option<&KernelContex
         XMemAllocationRecord {
             requested_size: requested,
             backing,
+            _charge: GuestCharge::new(
+                ledger,
+                VirtualAllocationOrigin::XMemAllocDefault,
+                false,
+                charged_bytes,
+                0,
+            ),
         },
     );
     guard.allocated_virtual_bytes = guard
@@ -1882,6 +1900,7 @@ mod logical_extent_tests {
         state.allocs.insert(
             alloc_base,
             XMemAllocationRecord {
+                _charge: GuestCharge::default(),
                 requested_size: alloc_req,
                 backing: XMemBacking::Heap {
                     size: 4096,
@@ -1899,6 +1918,7 @@ mod logical_extent_tests {
         state.allocs.insert(
             0x3000_0000,
             XMemAllocationRecord {
+                _charge: GuestCharge::default(),
                 requested_size: 0,
                 backing: XMemBacking::Heap {
                     size: 64,
@@ -1952,6 +1972,7 @@ mod logical_extent_tests {
         state.allocs.insert(
             alloc_base,
             XMemAllocationRecord {
+                _charge: GuestCharge::default(),
                 requested_size: 128,
                 backing: XMemBacking::Heap {
                     size: 4096,

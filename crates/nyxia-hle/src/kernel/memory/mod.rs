@@ -3,6 +3,7 @@
 mod allocation;
 mod backing;
 mod helpers;
+mod ledger;
 mod physical_ops;
 mod state;
 mod types;
@@ -18,6 +19,10 @@ pub(crate) use self::backing::PhysicalMapTargetOutcome;
 pub use self::backing::{BackingAlias, PhysicalPageMappingOp, PhysicalPageMappingOutcome};
 #[cfg(test)]
 pub(super) use self::helpers::is_readable_win32_protection;
+pub(crate) use self::ledger::{GuestCharge, detached_ledger};
+pub use self::ledger::{
+    GuestMemoryLedger, GuestMemoryLedgerSnapshot, detached_guest_memory_snapshot,
+};
 #[cfg(test)]
 pub(super) use self::state::PinnedRange;
 pub(super) use self::state::VirtualMemoryState;

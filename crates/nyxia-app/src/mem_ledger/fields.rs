@@ -1,0 +1,246 @@
+//! Turning the raw counters into named ledger values, `unexplained_bytes` and the stderr line.
+
+use std::fmt::Write as _;
+
+use gantry_host_api::device::MemoryBudgetUsage;
+use nyxia_d3d12::SessionHostResourceStats;
+use nyxia_d3d12::mem_ledger::{D3d12MemorySnapshot, ShadowOriginWalk};
+use nyxia_hle::GuestMemoryLedgerSnapshot;
+use nyxia_os::SectionLedgerSnapshot;
+
+use crate::boot_summary::MemoryLedgerSample;
+use crate::perf_hud::ProcessMemoryDetail;
+
+/// Everything one sample is built from.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct LedgerInputs {
+    pub(super) process: ProcessMemoryDetail,
+    pub(super) vram: Option<MemoryBudgetUsage>,
+    pub(super) host: SessionHostResourceStats,
+    pub(super) d3d12: D3d12MemorySnapshot,
+    pub(super) guest: GuestMemoryLedgerSnapshot,
+    pub(super) sections: SectionLedgerSnapshot,
+    /// Live CPU shadow bytes of mapped buffers.
+    pub(super) buffer_cpu_shadow_bytes: u64,
+}
+
+/// A sample with its values in output order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Sample {
+    pub(super) t_ms: u64,
+    pub(super) private_bytes: Option<u64>,
+    pub(super) unexplained_bytes: Option<i64>,
+    values: Vec<(String, u64)>,
+}
+
+impl Sample {
+    pub(super) fn to_summary(&self) -> MemoryLedgerSample {
+        MemoryLedgerSample {
+            t_ms: self.t_ms,
+            unexplained_bytes: self.unexplained_bytes,
+            values: self.values.iter().cloned().collect(),
+        }
+    }
+
+    /// The stderr line: byte values in MiB (`*_bytes` becomes `*_mb`), zero values left out.
+    pub(super) fn line(&self) -> String {
+        let mut line = format!("[nyxia-mem] t_ms={}", self.t_ms);
+        if let Some(unexplained) = self.unexplained_bytes {
+            let _ = write!(line, " unexplained_mb={}", unexplained / (1 << 20));
+        }
+        for (name, value) in &self.values {
+            if *value == 0 {
+                continue;
+            }
+            match name.strip_suffix("_bytes") {
+                Some(stem) => {
+                    let _ = write!(line, " {stem}_mb={}", value >> 20);
+                }
+                None => {
+                    let _ = write!(line, " {name}={value}");
+                }
+            }
+        }
+        line
+    }
+}
+
+/// Private commit minus the categories that count toward it.
+///
+/// Counted:
+/// - guest private committed bytes (includes default-allocator `XMemAlloc`; excludes mapped
+///   physical sections and external GPU-heap slabs),
+/// - host buffers, textures (an estimate), explicit heaps and descriptor heaps, less reserved
+///   resources, which hold no memory. Windows charges process commit for video memory, but the
+///   amount is driver-dependent and has not been verified here,
+/// - retained texture baselines, buffer CPU shadows, pending bytecode and resolved SPIR-V.
+///
+/// Not counted, to avoid counting twice or counting memory that is not private commit: imported
+/// guest memory (already guest committed), physical sections (section commit), and `ShadowArena`
+/// (already in host buffers).
+fn unexplained(i: &LedgerInputs) -> Option<i64> {
+    let private = i.process.private_bytes?;
+    let host_gpu = i
+        .host
+        .allocated_buffers_live_bytes
+        .saturating_add(i.host.live_texture_estimated_bytes)
+        .saturating_add(i.host.live_heap_bytes)
+        .saturating_add(i.host.descriptor_heaps_live_bytes)
+        .saturating_sub(i.d3d12.resource_textures.reserved_bytes);
+    let explained = [
+        i.guest.private_committed_bytes,
+        host_gpu,
+        i.d3d12.texture_baseline_linear_bytes,
+        i.d3d12.texture_baseline_tiled_bytes,
+        i.buffer_cpu_shadow_bytes,
+        i.d3d12.pending_blob_bytes,
+        i.d3d12.resolved_spirv_bytes,
+    ]
+    .into_iter()
+    .fold(0u64, u64::saturating_add);
+    let clamp = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+    Some(clamp(private).saturating_sub(clamp(explained)))
+}
+
+pub(super) fn build_sample(t_ms: u64, i: &LedgerInputs) -> Sample {
+    let mut values: Vec<(String, u64)> = Vec::with_capacity(96);
+    let mut put = |name: &str, value: u64| values.push((name.to_owned(), value));
+    let process = [
+        ("private_bytes", i.process.private_bytes),
+        ("ws_bytes", i.process.working_set_bytes),
+        ("vram_bytes", i.vram.map(|v| v.device_local_usage)),
+        ("vram_budget_bytes", i.vram.map(|v| v.device_local_budget)),
+        ("peak_private_bytes", i.process.peak_private_bytes),
+        ("peak_ws_bytes", i.process.peak_working_set_bytes),
+        ("sys_available_bytes", i.process.system_available_bytes),
+        ("commit_available_bytes", i.process.commit_available_bytes),
+    ];
+    for (name, value) in process {
+        if let Some(value) = value {
+            put(name, value);
+        }
+    }
+
+    let g = &i.guest;
+    let d = &i.d3d12;
+    let h = &i.host;
+    let inline = &d.inline_textures;
+    let res = &d.resource_textures;
+    for (name, value) in [
+        ("guest_private_committed_bytes", g.private_committed_bytes),
+        (
+            "guest_xmem_graphics_committed_bytes",
+            g.xmem_graphics_committed_bytes,
+        ),
+        (
+            "guest_xmem_virtual_alloc_committed_bytes",
+            g.xmem_virtual_alloc_committed_bytes,
+        ),
+        (
+            "guest_virtual_alloc_committed_bytes",
+            g.virtual_alloc_committed_bytes,
+        ),
+        (
+            "guest_xmem_alloc_default_committed_bytes",
+            g.xmem_alloc_default_committed_bytes,
+        ),
+        (
+            "guest_mem_physical_committed_bytes",
+            g.mem_physical_committed_bytes,
+        ),
+        ("section_committed_bytes", i.sections.committed_bytes),
+        ("section_mapped_bytes", i.sections.mapped_bytes),
+        ("imported_guest_bytes", d.imported_guest_bytes),
+        (
+            "import_pin_rejected_frees_count",
+            g.import_pin_rejected_frees,
+        ),
+        ("import_pin_rejected_bytes", g.import_pin_rejected_bytes),
+        ("other_pin_rejected_frees_count", g.other_pin_rejected_frees),
+        ("other_pin_rejected_bytes", g.other_pin_rejected_bytes),
+        ("host_buffer_bytes", h.allocated_buffers_live_bytes),
+        (
+            "host_texture_estimated_bytes",
+            h.live_texture_estimated_bytes,
+        ),
+        ("host_heap_bytes", h.live_heap_bytes),
+        (
+            "host_descriptor_heap_estimated_bytes",
+            h.descriptor_heaps_live_bytes,
+        ),
+        ("reserved_resource_bytes", res.reserved_bytes),
+        ("buffer_cpu_shadow_bytes", i.buffer_cpu_shadow_bytes),
+        (
+            "texture_baseline_linear_bytes",
+            d.texture_baseline_linear_bytes,
+        ),
+        (
+            "texture_baseline_tiled_bytes",
+            d.texture_baseline_tiled_bytes,
+        ),
+        ("pending_blob_bytes", d.pending_blob_bytes),
+        ("pending_blob_unique_bytes", d.pending_blob_unique_bytes),
+        ("resolved_spirv_bytes", d.resolved_spirv_bytes),
+        ("inline_tex_count", inline.entries),
+        ("inline_tex_distinct_va_count", inline.distinct_guest_va),
+        ("inline_tex_estimated_bytes", inline.estimated_bytes),
+        ("inline_tex_guest_range_bytes", inline.guest_range_bytes),
+        ("inline_tex_guest_union_bytes", inline.guest_union_bytes),
+        ("inline_tex_no_range_count", inline.without_guest_range),
+        ("inline_tex_unbound_count", inline.unbound_entries),
+        ("inline_tex_unbound_estimated_bytes", inline.unbound_bytes),
+        ("inline_tex_linear_count", inline.linear_entries),
+        ("inline_tex_linear_estimated_bytes", inline.linear_bytes),
+        ("inline_tex_tiled_count", inline.tiled_entries),
+        ("inline_tex_tiled_estimated_bytes", inline.tiled_bytes),
+        ("inline_tex_uav_count", inline.unordered_access_entries),
+        (
+            "inline_tex_uav_estimated_bytes",
+            inline.unordered_access_bytes,
+        ),
+        ("res_tex_count", res.count),
+        ("res_tex_estimated_bytes", res.estimated_bytes),
+        ("res_tex_guest_range_bytes", res.guest_range_bytes),
+        ("res_tex_guest_union_bytes", res.guest_union_bytes),
+        ("res_tex_no_range_count", res.without_guest_range),
+        (
+            "res_tex_render_target_estimated_bytes",
+            res.render_target_bytes,
+        ),
+        ("res_tex_depth_estimated_bytes", res.depth_stencil_bytes),
+        ("res_tex_uav_estimated_bytes", res.unordered_access_bytes),
+        (
+            "res_tex_sampled_only_estimated_bytes",
+            res.sampled_only_bytes,
+        ),
+    ] {
+        put(name, value);
+    }
+
+    let shadow: [(&str, &ShadowOriginWalk); 6] = [
+        ("xmem_graphics", &d.shadow_arena.xmem_graphics),
+        ("xmem_virtual_alloc", &d.shadow_arena.xmem_virtual_alloc),
+        ("virtual_alloc", &d.shadow_arena.virtual_alloc),
+        ("xmem_alloc_default", &d.shadow_arena.xmem_alloc_default),
+        ("mem_physical", &d.shadow_arena.mem_physical),
+        ("unknown", &d.shadow_arena.unknown),
+    ];
+    for (origin, walk) in shadow {
+        for (suffix, value) in [
+            ("slabs_count", walk.slabs),
+            ("allocated_bytes", walk.allocated_bytes),
+            ("owned_bytes", walk.shadow_owned_bytes),
+            ("promoted_64k_bytes", walk.promoted_64k_bytes),
+            ("promoted_2m_bytes", walk.promoted_2m_bytes),
+        ] {
+            put(&format!("shadow_{origin}_{suffix}"), value);
+        }
+    }
+
+    Sample {
+        t_ms,
+        private_bytes: i.process.private_bytes,
+        unexplained_bytes: unexplained(i),
+        values,
+    }
+}

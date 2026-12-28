@@ -1,5 +1,6 @@
 //! Shared timeline-fence staging buffer pool and asynchronous reaper for Xbox texture uploads.
 
+use crate::mem_ledger::BaselineCounters;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, TryLockError, Weak};
 
@@ -74,6 +75,8 @@ impl Default for ReaperState {
 pub(crate) struct XboxTextureStagingReaper {
     shared: bool,
     state: Mutex<ReaperState>,
+    /// CPU baseline bytes of the backings attached to this reaper (memory ledger).
+    baselines: Arc<BaselineCounters>,
 }
 
 impl XboxTextureStagingReaper {
@@ -86,6 +89,7 @@ impl XboxTextureStagingReaper {
                 host: host.filter(|w| w.strong_count() > 0),
                 ..ReaperState::default()
             }),
+            baselines: Arc::default(),
         }
     }
 
@@ -105,6 +109,7 @@ impl XboxTextureStagingReaper {
                 max_inflight_bytes: max_inflight_bytes.max(1),
                 ..ReaperState::default()
             }),
+            baselines: Arc::default(),
         }
     }
 
@@ -115,7 +120,12 @@ impl XboxTextureStagingReaper {
         Self {
             shared: false,
             state: Mutex::new(ReaperState::default()),
+            baselines: Arc::default(),
         }
+    }
+
+    pub(crate) const fn baselines(&self) -> &Arc<BaselineCounters> {
+        &self.baselines
     }
 
     #[inline]

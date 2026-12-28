@@ -1,5 +1,6 @@
+use crate::mem_ledger::MemLedger;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::boot_summary::VkPipelineFeedbackSummary;
@@ -51,6 +52,8 @@ impl Drop for TeardownFlushGuard {
 pub(crate) struct CacheSaverSlots {
     state: Mutex<CacheSaverState>,
     cv: Condvar,
+    /// The session's memory ledger. It lives here because every teardown path holds these slots.
+    mem_ledger: OnceLock<Arc<MemLedger>>,
 }
 
 impl CacheSaverSlots {
@@ -58,7 +61,18 @@ impl CacheSaverSlots {
         Arc::new(Self {
             state: Mutex::new(CacheSaverState::default()),
             cv: Condvar::new(),
+            mem_ledger: OnceLock::new(),
         })
+    }
+
+    /// Install the session's ledger; only the first install before any use takes effect.
+    pub(crate) fn set_mem_ledger(&self, ledger: Arc<MemLedger>) {
+        let _ = self.mem_ledger.set(ledger);
+    }
+
+    /// The session's ledger, disabled when none was installed.
+    pub(crate) fn mem_ledger(&self) -> &Arc<MemLedger> {
+        self.mem_ledger.get_or_init(Arc::default)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -290,6 +304,8 @@ pub(super) struct SessionHostShutdownGuard {
 
 impl SessionHostShutdownGuard {
     pub(super) fn shutdown_now(&mut self, quiesce: bool) {
+        // Final memory sample while the host is still live.
+        self.cache_savers.mem_ledger().stop();
         // Clear any registered RenderDoc Vulkan target strictly BEFORE tearing down the presenter
         // or dropping `VkHost` so no capture call can dereference a destroyed `VkInstance`.
         drop(self.renderdoc_target_guard.take());

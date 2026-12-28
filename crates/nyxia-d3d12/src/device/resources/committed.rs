@@ -155,7 +155,11 @@ pub(in crate::device) fn create_committed_buffer_with_guest(
                 // Map/submit lifecycle, and only CPU-visible Upload/Readback heaps reach this
                 // import path (DEFAULT stays on device-local host allocations).
                 match unsafe { host.import_host_buffer(&import_desc, address) } {
-                    Ok(id) => (Ok(id), Some(range_guard)),
+                    Ok(id) => {
+                        let mut range_guard = range_guard;
+                        range_guard.mark_guest_import();
+                        (Ok(id), Some(range_guard))
+                    }
                     Err(_) => {
                         drop(range_guard);
                         (create_host_buf(), None)

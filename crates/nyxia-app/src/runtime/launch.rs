@@ -909,6 +909,7 @@ impl LaunchSession {
         let shader_cache_bg = Arc::clone(&shader_cache_slot);
         let rebar_allocator_bg = Arc::clone(&rebar_allocator_slot);
         let cache_savers_bg = Arc::clone(&cache_savers);
+        cache_savers.set_mem_ledger(crate::mem_ledger::MemLedger::from_env(session_started_at));
         let telemetry_bg = Arc::clone(&telemetry);
 
         let handle = std::thread::Builder::new()
@@ -998,6 +999,8 @@ impl LaunchSession {
         if self.stop_initiated.swap(true, Ordering::AcqRel) {
             return;
         }
+        // Final memory sample before anything is revoked.
+        self.cache_savers.mem_ledger().stop();
         self.frame_sink.request_stop();
         self.audio_muted.store(true, Ordering::Release);
         if let Some(stream) = &self.audio_stream {

@@ -15,6 +15,7 @@ use super::helpers::{
     align_down_usize, align_up_usize, is_readable_win32_protection, is_writable_win32_protection,
     win32_to_memory_protection,
 };
+use super::ledger::GuestCharge;
 use super::state::{PinnedRange, VirtualAllocationInfo, VirtualRangePin};
 use super::types::{
     ExternalGpuHeapBacking, GUEST_VA_LIMIT_40BIT, GuestGpuHeapAllocator, HostBackingKind,
@@ -99,6 +100,7 @@ impl KernelContext {
             ),
             physical_runs: BTreeMap::new(),
             page_size,
+            charge: GuestCharge::default(),
         };
         let mut guard = self
             .virtual_memory
@@ -109,7 +111,7 @@ impl KernelContext {
             // Dropping `piece` retires `alloc` outside the lock via `ExternalGpuHeapBacking::drop`.
             return None;
         }
-        guard.allocations.insert(alloc.base, piece);
+        guard.insert_allocation(piece);
         set_last_error(ERROR_SUCCESS);
         Some(alloc.base)
     }
@@ -198,6 +200,7 @@ impl KernelContext {
                 runs: GuestAllocation::new_runs(page_count, PageState::UNCOMMITTED),
                 physical_runs: BTreeMap::new(),
                 page_size,
+                charge: GuestCharge::default(),
             };
 
             if wants_commit {
@@ -430,6 +433,7 @@ impl KernelContext {
             runs: GuestAllocation::new_runs(page_count, PageState::UNCOMMITTED),
             physical_runs: BTreeMap::new(),
             page_size,
+            charge: GuestCharge::default(),
         };
         let mut guard = self
             .virtual_memory
@@ -523,6 +527,9 @@ impl KernelContext {
         alloc.is_physical = is_physical;
         if is_physical {
             alloc.origin = VirtualAllocationOrigin::MemPhysical;
+            alloc
+                .charge
+                .set_origin(VirtualAllocationOrigin::MemPhysical);
         }
         alloc.xmem_flags = xmem_flags;
         set_last_error(ERROR_SUCCESS);
@@ -600,7 +607,19 @@ impl KernelContext {
     /// revoke CPU readability fail closed with `ERROR_INVALID_ADDRESS` for any overlapping range.
     #[must_use]
     pub fn pin_virtual_range(&self, addr: usize, size: usize) -> Option<VirtualRangePin> {
-        self.pin_virtual_range_inner(addr, size, false)
+        self.pin_virtual_range_inner(addr, size, false, false)
+    }
+
+    /// [`Self::pin_virtual_range`] for a pin held as long as a zero-copy import of the range.
+    ///
+    /// Pinning behaves identically; only the rejected-free counters tell the two apart.
+    #[must_use]
+    pub fn pin_virtual_range_for_import(
+        &self,
+        addr: usize,
+        size: usize,
+    ) -> Option<VirtualRangePin> {
+        self.pin_virtual_range_inner(addr, size, false, true)
     }
 
     /// Pin `[addr .. addr + size)` if it is completely covered by committed, CPU-writable guest
@@ -611,7 +630,7 @@ impl KernelContext {
     /// with `ERROR_INVALID_ADDRESS` for any overlapping range.
     #[must_use]
     pub fn pin_virtual_range_writable(&self, addr: usize, size: usize) -> Option<VirtualRangePin> {
-        self.pin_virtual_range_inner(addr, size, true)
+        self.pin_virtual_range_inner(addr, size, true, false)
     }
 
     fn pin_virtual_range_inner(
@@ -619,6 +638,7 @@ impl KernelContext {
         addr: usize,
         size: usize,
         writable: bool,
+        import: bool,
     ) -> Option<VirtualRangePin> {
         if addr == 0 || size == 0 {
             return None;
@@ -662,6 +682,7 @@ impl KernelContext {
             start: addr,
             end,
             writable,
+            import,
         });
         Some(VirtualRangePin {
             state: Arc::clone(&self.virtual_memory),
@@ -801,6 +822,7 @@ impl KernelContext {
             };
             let alloc_end = alloc_base + alloc_size;
             if guard.has_overlapping_pin(alloc_base, alloc_end) {
+                guard.note_rejected_free(alloc_base, alloc_end);
                 set_last_error(ERROR_INVALID_ADDRESS);
                 return false;
             }
@@ -895,24 +917,18 @@ impl KernelContext {
                 let upper_base = addr + size;
 
                 guard.allocations.remove(&addr);
-                guard.allocations.insert(
-                    addr,
-                    GuestAllocation::placeholder(
-                        VirtualRegion::from_raw(addr, size, write_watch),
-                        reservation_base,
-                        page_size,
-                        xmem_flags,
-                    ),
-                );
-                guard.allocations.insert(
-                    upper_base,
-                    GuestAllocation::placeholder(
-                        VirtualRegion::from_raw(upper_base, total_size - size, write_watch),
-                        reservation_base,
-                        page_size,
-                        xmem_flags,
-                    ),
-                );
+                guard.insert_allocation(GuestAllocation::placeholder(
+                    VirtualRegion::from_raw(addr, size, write_watch),
+                    reservation_base,
+                    page_size,
+                    xmem_flags,
+                ));
+                guard.insert_allocation(GuestAllocation::placeholder(
+                    VirtualRegion::from_raw(upper_base, total_size - size, write_watch),
+                    reservation_base,
+                    page_size,
+                    xmem_flags,
+                ));
                 if let Some(reservation) = guard.reservations.get_mut(&reservation_base) {
                     reservation.piece_count = reservation.piece_count.saturating_add(1);
                 }
@@ -925,6 +941,7 @@ impl KernelContext {
                 let is_physical = alloc.is_physical;
                 let needs_decommit = alloc.has_committed_pages();
                 if guard.has_overlapping_pin(addr, addr + total_size) {
+                    guard.note_rejected_free(addr, addr + total_size);
                     set_last_error(ERROR_INVALID_ADDRESS);
                     return false;
                 }
@@ -956,6 +973,10 @@ impl KernelContext {
                     alloc_mut.is_placeholder = true;
                     alloc_mut.was_placeholder = false;
                     alloc_mut.is_physical = false;
+                    // A physical replace relabelled the charge; placeholders start as this origin.
+                    alloc_mut
+                        .charge
+                        .set_origin(VirtualAllocationOrigin::XMemVirtualAlloc);
                 }
                 guard
                     .page_mapping_aliases
@@ -1021,7 +1042,7 @@ impl KernelContext {
                 page_size,
                 xmem_flags,
             );
-            guard.allocations.insert(addr, combined);
+            guard.insert_allocation(combined);
             if let Some(reservation) = guard.reservations.get_mut(&reservation_base) {
                 reservation.piece_count = reservation
                     .piece_count
@@ -1066,6 +1087,7 @@ impl KernelContext {
                 return true;
             }
             if guard.has_overlapping_pin(base + page_start, base + page_end) {
+                guard.note_rejected_free(base + page_start, base + page_end);
                 set_last_error(ERROR_INVALID_ADDRESS);
                 return false;
             }

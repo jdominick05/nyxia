@@ -328,6 +328,7 @@ fn virtual_free_decommit_skips_uncommitted_and_preserves_guards() {
             start: base,
             end: base + page,
             writable: false,
+            import: false,
         });
     }
     assert!(!kernel.virtual_free(base, page, MEM_DECOMMIT));

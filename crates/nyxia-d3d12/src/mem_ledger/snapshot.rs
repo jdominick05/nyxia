@@ -1,0 +1,192 @@
+//! Device registry and the on-demand walk behind [`snapshot_memory_ledger`].
+//!
+//! Devices register weak handles only. The walk takes one lock at a time, never holds one across
+//! a host call, and copies plain data out before aggregating it.
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, Weak};
+
+use crate::cmdlist::{ShadowArenaWalk, walk_shadow_arenas};
+use crate::device::InlineTextureCache;
+use crate::heap::DescriptorRegistry;
+
+use super::baselines::BaselineCounters;
+use super::blobs::BlobLedger;
+use super::intervals::union_len;
+use super::resource_textures::{self, ResourceTextureLedger, ResourceTextureWalk};
+
+/// Weak handles to the state of one device.
+pub(crate) struct DeviceProbe {
+    pub(crate) descriptors: Weak<DescriptorRegistry>,
+    pub(crate) inline_textures: Weak<InlineTextureCache>,
+    pub(crate) resource_textures: Weak<ResourceTextureLedger>,
+    pub(crate) baselines: Weak<BaselineCounters>,
+    pub(crate) imported_guest_bytes: Weak<AtomicU64>,
+}
+
+impl DeviceProbe {
+    fn is_dead(&self) -> bool {
+        self.descriptors.strong_count() == 0
+            && self.inline_textures.strong_count() == 0
+            && self.resource_textures.strong_count() == 0
+            && self.baselines.strong_count() == 0
+            && self.imported_guest_bytes.strong_count() == 0
+    }
+
+    fn clone_weak(&self) -> Self {
+        Self {
+            descriptors: Weak::clone(&self.descriptors),
+            inline_textures: Weak::clone(&self.inline_textures),
+            resource_textures: Weak::clone(&self.resource_textures),
+            baselines: Weak::clone(&self.baselines),
+            imported_guest_bytes: Weak::clone(&self.imported_guest_bytes),
+        }
+    }
+}
+
+static DEVICES: Mutex<Vec<DeviceProbe>> = Mutex::new(Vec::new());
+
+/// Make a device's state visible to later snapshots.
+pub(crate) fn register_device(probe: DeviceProbe) {
+    let mut devices = DEVICES.lock().unwrap_or_else(|p| p.into_inner());
+    devices.retain(|d| !d.is_dead());
+    devices.push(probe);
+}
+
+/// One cached inline texture, copied out of the cache lock.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InlineLedgerEntry {
+    pub(crate) guest_va: u64,
+    /// Guest byte length, when the entry has a tracked guest backing.
+    pub(crate) guest_len: Option<u64>,
+    pub(crate) estimated_bytes: u64,
+    pub(crate) linear: bool,
+    pub(crate) unordered_access: bool,
+    /// Whether any of the entry's cached views is in a descriptor slot.
+    pub(crate) in_descriptor: bool,
+}
+
+/// Aggregate of the inline Xbox texture cache. Byte figures are estimates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InlineTextureWalk {
+    pub entries: u64,
+    pub estimated_bytes: u64,
+    pub distinct_guest_va: u64,
+    /// Sum of the known guest ranges.
+    pub guest_range_bytes: u64,
+    /// Interval union of the known guest ranges.
+    pub guest_union_bytes: u64,
+    pub without_guest_range: u64,
+    /// Entries with no cached view in any descriptor slot.
+    pub unbound_entries: u64,
+    pub unbound_bytes: u64,
+    pub linear_entries: u64,
+    pub linear_bytes: u64,
+    pub tiled_entries: u64,
+    pub tiled_bytes: u64,
+    pub unordered_access_entries: u64,
+    pub unordered_access_bytes: u64,
+}
+
+pub(super) fn aggregate_inline(entries: &[InlineLedgerEntry]) -> InlineTextureWalk {
+    let mut walk = InlineTextureWalk::default();
+    let mut addresses = Vec::with_capacity(entries.len());
+    let mut ranges = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let bytes = entry.estimated_bytes;
+        walk.entries += 1;
+        walk.estimated_bytes = walk.estimated_bytes.saturating_add(bytes);
+        addresses.push(entry.guest_va);
+        match entry.guest_len {
+            Some(len) => {
+                walk.guest_range_bytes = walk.guest_range_bytes.saturating_add(len);
+                ranges.push((entry.guest_va, len));
+            }
+            None => walk.without_guest_range += 1,
+        }
+        if !entry.in_descriptor {
+            walk.unbound_entries += 1;
+            walk.unbound_bytes = walk.unbound_bytes.saturating_add(bytes);
+        }
+        let (count, total) = if entry.linear {
+            (&mut walk.linear_entries, &mut walk.linear_bytes)
+        } else {
+            (&mut walk.tiled_entries, &mut walk.tiled_bytes)
+        };
+        *count += 1;
+        *total = total.saturating_add(bytes);
+        if entry.unordered_access {
+            walk.unordered_access_entries += 1;
+            walk.unordered_access_bytes = walk.unordered_access_bytes.saturating_add(bytes);
+        }
+    }
+    addresses.sort_unstable();
+    addresses.dedup();
+    walk.distinct_guest_va = addresses.len() as u64;
+    walk.guest_union_bytes = union_len(&mut ranges);
+    walk
+}
+
+/// Everything the D3D12 layer contributes to the memory ledger.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3d12MemorySnapshot {
+    /// Retained CPU baselines of linear guest textures.
+    pub texture_baseline_linear_bytes: u64,
+    /// Retained CPU baselines of tiled guest textures.
+    pub texture_baseline_tiled_bytes: u64,
+    /// Bytecode held by pending translations, counted per holder.
+    pub pending_blob_bytes: u64,
+    /// The same bytecode counted once per digest.
+    pub pending_blob_unique_bytes: u64,
+    /// SPIR-V words held by resolved pipelines, counted once per allocation.
+    pub resolved_spirv_bytes: u64,
+    /// Guest memory currently imported as host buffers. Already part of guest committed memory.
+    pub imported_guest_bytes: u64,
+    pub inline_textures: InlineTextureWalk,
+    pub resource_textures: ResourceTextureWalk,
+    pub shadow_arena: ShadowArenaWalk,
+}
+
+/// Read the counters and walk every live device. Call only when sampling.
+#[must_use]
+pub fn snapshot_memory_ledger() -> D3d12MemorySnapshot {
+    let devices: Vec<DeviceProbe> = {
+        let mut devices = DEVICES.lock().unwrap_or_else(|p| p.into_inner());
+        devices.retain(|d| !d.is_dead());
+        devices.iter().map(DeviceProbe::clone_weak).collect()
+    };
+    let (pending, pending_unique, spirv) = BlobLedger::process().bytes();
+    let mut out = D3d12MemorySnapshot {
+        pending_blob_bytes: pending,
+        pending_blob_unique_bytes: pending_unique,
+        resolved_spirv_bytes: spirv,
+        ..D3d12MemorySnapshot::default()
+    };
+    let mut inline = Vec::new();
+    let mut textures = Vec::new();
+    for device in &devices {
+        if let Some(baselines) = device.baselines.upgrade() {
+            let (linear, tiled) = baselines.bytes();
+            out.texture_baseline_linear_bytes += linear;
+            out.texture_baseline_tiled_bytes += tiled;
+        }
+        if let Some(imported) = device.imported_guest_bytes.upgrade() {
+            out.imported_guest_bytes += imported.load(Ordering::Relaxed);
+        }
+        if let Some(ledger) = device.resource_textures.upgrade() {
+            ledger.collect(&mut textures);
+        }
+        if let Some(cache) = device.inline_textures.upgrade() {
+            let bound = device
+                .descriptors
+                .upgrade()
+                .map_or_else(HashSet::new, |d| d.texture_views_in_slots());
+            cache.collect_ledger_entries(&bound, &mut inline);
+        }
+    }
+    out.inline_textures = aggregate_inline(&inline);
+    out.resource_textures = resource_textures::aggregate(&textures);
+    out.shadow_arena = walk_shadow_arenas();
+    out
+}

@@ -21,6 +21,7 @@ use crate::graphics_translation::{
     PendingGraphicsTranslation, ResolvedGraphics, translate_graphics_with_stage,
 };
 use crate::host_handle::{DeferredHostHandleReaper, OwnedGraphicsPipeline, OwnedRootSignature};
+use crate::mem_ledger::{BlobLedger, SpirvCharge};
 use crate::mesh_compute_templates::{ComputePipelineTemplate, MeshPipelineTemplate};
 use crate::pipeline_flight::{FlightRole, SingleFlightMap, is_deterministic_pipeline_error};
 use crate::pipeline_lead_time::{
@@ -453,6 +454,7 @@ impl GraphicsPipelineTemplate {
         let vs_raw_digest = spirv_digest(&vs_words);
         let ps_raw_digest = Some(spirv_digest(&ps_words));
         let resolved = Arc::new(ResolvedGraphics {
+            _mem_charge: SpirvCharge::new(BlobLedger::process(), &[&vs_words, &ps_words]),
             root_signature,
             owned_root_signature: owned_root_signature.clone(),
             vs_words,

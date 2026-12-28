@@ -39,6 +39,7 @@ use crate::graphics_pso_registry::spirv_digest;
 use crate::host_handle::{
     DeferredHostHandleReaper, OwnedComputePipeline, OwnedGraphicsPipeline, OwnedRootSignature,
 };
+use crate::mem_ledger::{BlobLedger, SpirvCharge};
 use crate::mesh_translation::{PendingMeshTranslation, ResolvedMesh, translate_mesh};
 use crate::pipeline::{
     ComputeSpirvMeta, GraphicsSpirvMeta, MaterializeKind, create_host_mesh_pipeline_timed,
@@ -275,6 +276,7 @@ impl MeshPipelineTemplate {
         let ms_raw_digest = spirv_digest(&ms_words);
         let ps_raw_digest = Some(spirv_digest(&ps_words));
         let resolved = Arc::new(ResolvedMesh {
+            _mem_charge: SpirvCharge::new(BlobLedger::process(), &[&ms_words, &ps_words]),
             root_signature,
             owned_root_signature: owned_root_signature.clone(),
             ms_words,
@@ -941,6 +943,7 @@ impl ComputePipelineTemplate {
     ) -> Self {
         let cs_raw_digest = spirv_digest(&cs_words);
         let resolved = Arc::new(ResolvedCompute {
+            _mem_charge: SpirvCharge::new(BlobLedger::process(), &[&cs_words]),
             root_signature,
             owned_root_signature: owned_root_signature.clone(),
             cs_words,

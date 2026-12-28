@@ -6,6 +6,7 @@ use nyxia_os::{ALLOCATION_GRANULARITY, PhysicalMapping, PhysicalSection, Virtual
 use crate::kernel::PAGE_NOACCESS;
 
 use super::helpers::{is_readable_win32_protection, is_writable_win32_protection};
+use super::ledger::{GuestCharge, GuestMemoryLedger};
 use super::types::{
     GpuHeapAllocation, GuestGpuHeapAllocator, HostBackingKind, VirtualAllocationOrigin,
 };
@@ -63,9 +64,39 @@ pub(in crate::kernel) struct GuestAllocation {
     /// adjacent entries share the same `Arc<PhysicalSection>` and contiguous offset).
     pub(super) physical_runs: BTreeMap<usize, PhysicalBackingRun>,
     pub(super) page_size: usize,
+    /// Committed bytes counted in the owning context's ledger; detached until tracked.
+    pub(in crate::kernel) charge: GuestCharge,
 }
 
 impl GuestAllocation {
+    /// Count this allocation's current committed and section-backed bytes in `ledger`.
+    pub(super) fn attach_charge(&mut self, ledger: Arc<GuestMemoryLedger>) {
+        let committed = self.committed_pages_in(0..self.page_count) * self.page_size;
+        let section = self.physical_runs.values().map(|run| run.len).sum();
+        self.charge = GuestCharge::new(
+            ledger,
+            self.origin,
+            self.is_external_gpu_heap(),
+            committed,
+            section,
+        );
+    }
+
+    /// Committed pages in `range` in O(touched runs * log R).
+    fn committed_pages_in(&self, range: std::ops::Range<usize>) -> usize {
+        let mut cursor = range.start;
+        let mut committed = 0;
+        while cursor < range.end.min(self.page_count) {
+            let (_, run_end, state) = self.run_at(cursor);
+            let upto = run_end.min(range.end);
+            if state.committed {
+                committed += upto - cursor;
+            }
+            cursor = upto;
+        }
+        committed
+    }
+
     pub(super) fn new_runs(page_count: usize, initial: PageState) -> BTreeMap<usize, PageState> {
         let mut runs = BTreeMap::new();
         if page_count > 0 {
@@ -95,6 +126,7 @@ impl GuestAllocation {
             runs: Self::new_runs(page_count, PageState::UNCOMMITTED),
             physical_runs: BTreeMap::new(),
             page_size,
+            charge: GuestCharge::default(),
         }
     }
 
@@ -145,6 +177,15 @@ impl GuestAllocation {
             return;
         }
         debug_assert!(range.end <= self.page_count);
+        if self.charge.is_attached() {
+            let removed = self.committed_pages_in(range.clone()) * self.page_size;
+            let added = if state.committed {
+                range.len() * self.page_size
+            } else {
+                0
+            };
+            self.charge.replace_committed(removed, added);
+        }
         if range.end < self.page_count {
             let trailing_state = self.run_at(range.end).2;
             self.runs.entry(range.end).or_insert(trailing_state);
@@ -271,6 +312,7 @@ impl GuestAllocation {
     pub(in crate::kernel) fn reset_uncommitted(&mut self) {
         self.runs = Self::new_runs(self.page_count, PageState::UNCOMMITTED);
         self.physical_runs.clear();
+        self.charge.clear();
     }
 
     /// Remove and split any tracked physical backing runs overlapping `[range_start, range_end)`.
@@ -290,6 +332,8 @@ impl GuestAllocation {
         for (start, run) in overlapping {
             self.physical_runs.remove(&start);
             let end = start.saturating_add(run.len);
+            self.charge
+                .remove_section(end.min(range_end).saturating_sub(start.max(range_start)));
             if start < range_start {
                 self.physical_runs.insert(
                     start,
@@ -341,6 +385,7 @@ impl GuestAllocation {
                     section_offset: run.section_offset,
                 },
             );
+            self.charge.add_section(run.len);
             self.coalesce_physical_run_at(key);
         }
     }

@@ -483,6 +483,22 @@ fn eviction_purges_cached_views_and_unregisters_upload_tracker() {
         1
     );
     assert_eq!(dev.state.upload_tracker.tracked_inline_count(), 1);
+    // Memory ledger: the entry is unbound until a descriptor slot holds one of its views.
+    let mut entries = Vec::new();
+    let mut in_slots = dev.state.descriptors.texture_views_in_slots();
+    dev.state
+        .xbox_inline_textures
+        .collect_ledger_entries(&in_slots, &mut entries);
+    in_slots.insert(v1);
+    dev.state
+        .xbox_inline_textures
+        .collect_ledger_entries(&in_slots, &mut entries);
+    let seen: Vec<_> = entries
+        .iter()
+        .map(|e| (e.guest_va, e.linear, e.in_descriptor))
+        .collect();
+    let va = addr1 as u64;
+    assert_eq!(seen, [(va, true, false), (va, true, true)]);
 
     // Hold an active recording epoch so deferred retirement keeps e1 & v1 pending while evicted.
     let epoch = dev.state.device_timeline.pin_recording_epoch();

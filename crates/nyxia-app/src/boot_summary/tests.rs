@@ -71,6 +71,7 @@ fn sample_summary(
         vram_residency: None,
         shadow_ownership: None,
         pso_lead_time: None,
+        memory_ledger: None,
     }
 }
 
@@ -2704,4 +2705,38 @@ fn pso_lead_time_summary_round_trips_and_omits_when_none() {
     .expect("legacy heavy_gate decode");
     assert_eq!(legacy_gate.journal_cold_miss_fallbacks, 0);
     assert_eq!(legacy_gate.warm_journal_heavy_parallel_hits, 0);
+}
+
+#[test]
+fn memory_ledger_summary_round_trips_and_old_summaries_still_parse() {
+    let base = sample_summary(
+        BootStage::Entry,
+        BootProbeStatus::Exited,
+        Some(0),
+        Some("a.exe"),
+    );
+    let base_json = serde_json::to_value(&base).expect("serialize base");
+    assert!(base_json.get("memory_ledger").is_none());
+
+    let sample = |t_ms, private| MemoryLedgerSample {
+        t_ms,
+        unexplained_bytes: Some(-5),
+        values: [("private_bytes".to_owned(), private)].into(),
+    };
+    let mut summary = base.clone();
+    summary.memory_ledger = Some(MemoryLedgerSummary {
+        samples: 3,
+        final_sample: sample(4000, 10),
+        peak_private: sample(2000, 20),
+    });
+    let json = render_boot_summary_json(&summary).expect("render");
+    let parsed: BootProbeSummary = serde_json::from_str(&json).expect("round trip");
+    assert_eq!(parsed, summary);
+
+    // A summary written before the section existed, and a section missing newer fields.
+    let legacy: BootProbeSummary = serde_json::from_value(base_json).expect("legacy");
+    assert_eq!(legacy.memory_ledger, None);
+    let partial: MemoryLedgerSummary =
+        serde_json::from_str(r#"{"samples":1}"#).expect("partial section");
+    assert_eq!(partial.final_sample, MemoryLedgerSample::default());
 }

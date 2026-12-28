@@ -100,6 +100,13 @@ pub trait GuestMemoryPinner: Send + Sync {
     /// pages, keeping it alive and readable until the returned guard is dropped.
     fn pin_readable(&self, addr: usize, size: usize) -> Option<Box<dyn GuestMemoryPin>>;
 
+    /// [`Self::pin_readable`] for a pin held as long as a zero-copy import of the range.
+    ///
+    /// Must pin identically; hosts override it only to tell the two apart in diagnostics.
+    fn pin_import_readable(&self, addr: usize, size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+        self.pin_readable(addr, size)
+    }
+
     /// Pin `[addr .. addr + size)` if it is completely covered by committed, CPU-writable guest
     /// pages, keeping it alive and writable until the returned guard is dropped.
     fn pin_writable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {

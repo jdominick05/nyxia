@@ -31,6 +31,7 @@
 mod copy_plan;
 mod diag;
 mod late_write;
+mod ledger;
 mod owner;
 mod ownership;
 mod reconcile;
@@ -91,6 +92,8 @@ pub(crate) use late_write::{LATE_WRITE_SUBMIT_LIMIT, MAX_LATE_WRITE_PROBES};
 pub(crate) use late_write::{
     LateWriteProbe, LateWriteSource, head16_hex, late_write_probes_pending, nonzero_bytes,
 };
+pub(crate) use ledger::walk_shadow_arenas;
+pub use ledger::{ShadowArenaWalk, ShadowOriginWalk};
 pub use owner::{
     MutatingShadowSubrange, ShadowArenaEnsureOutcome, ShadowArenaEntry, ShadowArenaOwner,
     ShadowChunk, ShadowResolveError, ShadowVaOverride, SyntheticCanaryCheck,

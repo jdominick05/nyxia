@@ -302,6 +302,7 @@ pub(crate) fn build_launch_probe_summary(
         vram_residency: rebar_telemetry.vram_residency,
         shadow_ownership: rebar_telemetry.shadow_ownership,
         pso_lead_time: rt_diagnostics.pso_lead_time,
+        memory_ledger: None,
     }
 }
 
@@ -540,7 +541,7 @@ pub(crate) fn finalize_cli_launch_on_close(win: &mut TitleWindowSession, timed_o
             let xbox_cmdlist_ext_slots =
                 xbox_ext_slot_summaries_from_stats(&pre.delta_xbox_ext_slots);
             let dstorage = DStorageSummary::from_snapshot(&pre.delta_dstorage);
-            let summary = build_launch_probe_summary(
+            let mut summary = build_launch_probe_summary(
                 timed_out,
                 cli_state.timeout_ms,
                 pre.elapsed_ms,
@@ -565,6 +566,7 @@ pub(crate) fn finalize_cli_launch_on_close(win: &mut TitleWindowSession, timed_o
                 pre.rt_diagnostics,
                 rebar_telemetry,
             );
+            summary.memory_ledger = win.session.memory_ledger_summary();
             if write_summary_json(summary_path, &summary).is_err() {
                 eprintln!("[nyxia-launch] warning: failed to write --probe-summary-json");
             }

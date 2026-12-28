@@ -1,0 +1,257 @@
+//! Guest committed bytes by allocation origin, and `VirtualFree` calls rejected by a range pin.
+//!
+//! Each `KernelContext` owns one [`GuestMemoryLedger`]. Every tracked allocation carries a
+//! [`GuestCharge`] that subtracts its bytes when the allocation is dropped, so release, split,
+//! coalesce, rejected insert and teardown paths balance without explicit bookkeeping.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
+
+use crate::kernel::KernelContext;
+
+use super::types::VirtualAllocationOrigin;
+
+const ORIGIN_COUNT: usize = 5;
+
+const fn origin_index(origin: VirtualAllocationOrigin) -> usize {
+    match origin {
+        VirtualAllocationOrigin::XMemGraphics => 0,
+        VirtualAllocationOrigin::XMemVirtualAlloc => 1,
+        VirtualAllocationOrigin::VirtualAlloc => 2,
+        VirtualAllocationOrigin::XMemAllocDefault => 3,
+        VirtualAllocationOrigin::MemPhysical => 4,
+    }
+}
+
+/// Live guest byte counters and cumulative pin-rejection counters.
+#[derive(Debug, Default)]
+pub struct GuestMemoryLedger {
+    committed: [AtomicU64; ORIGIN_COUNT],
+    private: AtomicU64,
+    import_pin_rejected_frees: AtomicU64,
+    import_pin_rejected_bytes: AtomicU64,
+    other_pin_rejected_frees: AtomicU64,
+    other_pin_rejected_bytes: AtomicU64,
+}
+
+/// Point-in-time copy of a [`GuestMemoryLedger`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GuestMemoryLedgerSnapshot {
+    /// Committed bytes of `XMemAlloc` graphics allocations.
+    pub xmem_graphics_committed_bytes: u64,
+    /// Committed bytes of `XMemVirtualAlloc` allocations.
+    pub xmem_virtual_alloc_committed_bytes: u64,
+    /// Committed bytes of Win32 `VirtualAlloc` allocations.
+    pub virtual_alloc_committed_bytes: u64,
+    /// Bytes of default-allocator `XMemAlloc` allocations.
+    pub xmem_alloc_default_committed_bytes: u64,
+    /// Mapped `MEM_PHYSICAL` bytes (section views, not process private commit).
+    pub mem_physical_committed_bytes: u64,
+    /// Committed bytes that are process private commit: every committed byte above except
+    /// section-backed pages and external GPU-heap slabs.
+    pub private_committed_bytes: u64,
+    /// Release/decommit calls rejected while an import pin overlapped the range (cumulative).
+    pub import_pin_rejected_frees: u64,
+    /// Bytes those calls tried to release or decommit (cumulative).
+    pub import_pin_rejected_bytes: u64,
+    /// Release/decommit calls rejected only by other (short-lived) pins (cumulative).
+    pub other_pin_rejected_frees: u64,
+    /// Bytes those calls tried to release or decommit (cumulative).
+    pub other_pin_rejected_bytes: u64,
+}
+
+impl GuestMemoryLedgerSnapshot {
+    /// Field-wise saturating sum of two snapshots.
+    #[must_use]
+    pub const fn saturating_add(self, o: Self) -> Self {
+        Self {
+            xmem_graphics_committed_bytes: self
+                .xmem_graphics_committed_bytes
+                .saturating_add(o.xmem_graphics_committed_bytes),
+            xmem_virtual_alloc_committed_bytes: self
+                .xmem_virtual_alloc_committed_bytes
+                .saturating_add(o.xmem_virtual_alloc_committed_bytes),
+            virtual_alloc_committed_bytes: self
+                .virtual_alloc_committed_bytes
+                .saturating_add(o.virtual_alloc_committed_bytes),
+            xmem_alloc_default_committed_bytes: self
+                .xmem_alloc_default_committed_bytes
+                .saturating_add(o.xmem_alloc_default_committed_bytes),
+            mem_physical_committed_bytes: self
+                .mem_physical_committed_bytes
+                .saturating_add(o.mem_physical_committed_bytes),
+            private_committed_bytes: self
+                .private_committed_bytes
+                .saturating_add(o.private_committed_bytes),
+            import_pin_rejected_frees: self
+                .import_pin_rejected_frees
+                .saturating_add(o.import_pin_rejected_frees),
+            import_pin_rejected_bytes: self
+                .import_pin_rejected_bytes
+                .saturating_add(o.import_pin_rejected_bytes),
+            other_pin_rejected_frees: self
+                .other_pin_rejected_frees
+                .saturating_add(o.other_pin_rejected_frees),
+            other_pin_rejected_bytes: self
+                .other_pin_rejected_bytes
+                .saturating_add(o.other_pin_rejected_bytes),
+        }
+    }
+}
+
+impl GuestMemoryLedger {
+    /// Copy the current counters without taking any lock.
+    #[must_use]
+    pub fn snapshot(&self) -> GuestMemoryLedgerSnapshot {
+        let by = |origin| self.committed[origin_index(origin)].load(Ordering::Relaxed);
+        GuestMemoryLedgerSnapshot {
+            xmem_graphics_committed_bytes: by(VirtualAllocationOrigin::XMemGraphics),
+            xmem_virtual_alloc_committed_bytes: by(VirtualAllocationOrigin::XMemVirtualAlloc),
+            virtual_alloc_committed_bytes: by(VirtualAllocationOrigin::VirtualAlloc),
+            xmem_alloc_default_committed_bytes: by(VirtualAllocationOrigin::XMemAllocDefault),
+            mem_physical_committed_bytes: by(VirtualAllocationOrigin::MemPhysical),
+            private_committed_bytes: self.private.load(Ordering::Relaxed),
+            import_pin_rejected_frees: self.import_pin_rejected_frees.load(Ordering::Relaxed),
+            import_pin_rejected_bytes: self.import_pin_rejected_bytes.load(Ordering::Relaxed),
+            other_pin_rejected_frees: self.other_pin_rejected_frees.load(Ordering::Relaxed),
+            other_pin_rejected_bytes: self.other_pin_rejected_bytes.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(super) fn record_rejected_free(&self, import_pinned: bool, bytes: usize) {
+        let (count, total) = if import_pinned {
+            (
+                &self.import_pin_rejected_frees,
+                &self.import_pin_rejected_bytes,
+            )
+        } else {
+            (
+                &self.other_pin_rejected_frees,
+                &self.other_pin_rejected_bytes,
+            )
+        };
+        count.fetch_add(1, Ordering::Relaxed);
+        total.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+}
+
+/// Ledger for default `XMemAlloc` allocations made without a `KernelContext`.
+pub(crate) fn detached_ledger() -> &'static Arc<GuestMemoryLedger> {
+    static DETACHED: LazyLock<Arc<GuestMemoryLedger>> = LazyLock::new(Arc::default);
+    &DETACHED
+}
+
+/// Snapshot default `XMemAlloc` allocations that no `KernelContext` owns.
+#[must_use]
+pub fn detached_guest_memory_snapshot() -> GuestMemoryLedgerSnapshot {
+    detached_ledger().snapshot()
+}
+
+/// The bytes one allocation currently contributes to a [`GuestMemoryLedger`].
+///
+/// A default-constructed charge is detached and counts nothing.
+#[derive(Debug, Default)]
+pub(crate) struct GuestCharge {
+    ledger: Option<Arc<GuestMemoryLedger>>,
+    origin: VirtualAllocationOrigin,
+    /// External GPU-heap slabs are not process private commit.
+    external: bool,
+    committed: u64,
+    /// Bytes of `committed` backed by physical section views.
+    section: u64,
+}
+
+impl GuestCharge {
+    pub(crate) fn new(
+        ledger: Arc<GuestMemoryLedger>,
+        origin: VirtualAllocationOrigin,
+        external: bool,
+        committed: usize,
+        section: usize,
+    ) -> Self {
+        let mut charge = Self {
+            ledger: Some(ledger),
+            origin,
+            external,
+            committed: 0,
+            section: 0,
+        };
+        charge.update(|c| {
+            c.committed = committed as u64;
+            c.section = section as u64;
+        });
+        charge
+    }
+
+    pub(super) const fn is_attached(&self) -> bool {
+        self.ledger.is_some()
+    }
+
+    const fn private(&self) -> u64 {
+        if self.external {
+            0
+        } else {
+            self.committed.saturating_sub(self.section)
+        }
+    }
+
+    fn update(&mut self, change: impl FnOnce(&mut Self)) {
+        let (old_origin, old_committed, old_private) =
+            (self.origin, self.committed, self.private());
+        change(self);
+        let new_private = self.private();
+        let Some(ledger) = &self.ledger else {
+            return;
+        };
+        ledger.committed[origin_index(self.origin)].fetch_add(self.committed, Ordering::Relaxed);
+        ledger.committed[origin_index(old_origin)].fetch_sub(old_committed, Ordering::Relaxed);
+        ledger.private.fetch_add(new_private, Ordering::Relaxed);
+        ledger.private.fetch_sub(old_private, Ordering::Relaxed);
+    }
+
+    pub(super) fn set_origin(&mut self, origin: VirtualAllocationOrigin) {
+        self.update(|c| c.origin = origin);
+    }
+
+    pub(super) fn replace_committed(&mut self, removed: usize, added: usize) {
+        self.update(|c| {
+            c.committed = c
+                .committed
+                .saturating_add(added as u64)
+                .saturating_sub(removed as u64);
+        });
+    }
+
+    pub(super) fn add_section(&mut self, bytes: usize) {
+        self.update(|c| c.section = c.section.saturating_add(bytes as u64));
+    }
+
+    pub(super) fn remove_section(&mut self, bytes: usize) {
+        self.update(|c| c.section = c.section.saturating_sub(bytes as u64));
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.update(|c| {
+            c.committed = 0;
+            c.section = 0;
+        });
+    }
+}
+
+impl Drop for GuestCharge {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+impl KernelContext {
+    /// This context's guest memory counters. Holds no reference back to the context.
+    #[must_use]
+    pub fn guest_memory_ledger(&self) -> Arc<GuestMemoryLedger> {
+        let guard = self
+            .virtual_memory
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&guard.ledger)
+    }
+}

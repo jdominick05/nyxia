@@ -6,6 +6,7 @@
 //! persistent host-accessible linear read/write view for direct scatter/gather I/O.
 
 use crate::error::{OsError, OsResult};
+use crate::ledger::{self, SectionCharge, SectionLedger};
 use crate::memory::ALLOCATION_GRANULARITY;
 
 #[cfg(target_os = "linux")]
@@ -20,6 +21,9 @@ use crate::windows::WindowsPhysicalSection as PlatformPhysicalSection;
 pub struct PhysicalSection {
     inner: PlatformPhysicalSection,
     size: usize,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    ledger: &'static SectionLedger,
+    _charge: SectionCharge,
 }
 
 impl PhysicalSection {
@@ -27,6 +31,10 @@ impl PhysicalSection {
     ///
     /// `size` must be non-zero and a multiple of [`ALLOCATION_GRANULARITY`] (64 KiB).
     pub fn allocate(size: usize) -> OsResult<Self> {
+        Self::allocate_in(size, &ledger::PROCESS)
+    }
+
+    pub(crate) fn allocate_in(size: usize, ledger: &'static SectionLedger) -> OsResult<Self> {
         if size == 0 {
             return Err(OsError::InvalidArgument(
                 "physical section size must be non-zero",
@@ -38,7 +46,12 @@ impl PhysicalSection {
             ));
         }
         let inner = PlatformPhysicalSection::allocate(size)?;
-        Ok(Self { inner, size })
+        Ok(Self {
+            inner,
+            size,
+            ledger,
+            _charge: ledger.charge_committed(size),
+        })
     }
 
     /// Total size of this physical backing section in bytes.
@@ -96,6 +109,12 @@ impl PhysicalSection {
             );
         }
         Ok(())
+    }
+
+    /// Charge a guest-visible view of `len` bytes to this section's ledger.
+    #[cfg(windows)]
+    pub(crate) fn charge_view(&self, len: usize) -> SectionCharge {
+        self.ledger.charge_mapped(len)
     }
 
     pub(crate) fn inner(&self) -> &PlatformPhysicalSection {

@@ -5,6 +5,7 @@ mod dstorage;
 mod execute_indirect;
 mod frame_times;
 mod io;
+mod mem_ledger;
 mod probe;
 mod pso_lead_time;
 mod render;
@@ -34,6 +35,7 @@ pub(crate) use self::frame_times::{
     FrameTimeStatsTracker,
 };
 pub(crate) use self::io::{ends_with_path_separator, write_bytes_atomic, write_summary_json};
+pub(crate) use self::mem_ledger::{MemoryLedgerSample, MemoryLedgerSummary};
 pub(crate) use self::probe::{BootProbeSummary, FrameAtDumpSummary};
 #[allow(unused_imports)]
 pub(crate) use self::pso_lead_time::{

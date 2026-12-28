@@ -9,6 +9,7 @@ use gantry_host_api::resource::MemoryClass;
 use gantry_host_api::{HostGpu, TextureId, TextureViewId};
 
 use crate::heap::DescriptorRegistry;
+use crate::mem_ledger::InlineLedgerEntry;
 use crate::resource::{
     DeferredInlineTextureReaper, DeviceTimeline, TimelineTicketSnapshot, XboxTextureGuestBacking,
     compute_xbox_texture_layout,
@@ -272,6 +273,41 @@ impl InlineTextureCache {
             .unwrap_or_else(|p| p.into_inner())
             .unindexed_views
             .len()
+    }
+
+    /// Append every live cached entry to `out` for the memory ledger. Retired textures awaiting
+    /// reclamation are not listed; the residency telemetry already counts them.
+    /// `views_in_slots` must have been gathered before the call, so only the cache lock is held
+    /// here; `out` is reserved outside it.
+    pub(crate) fn collect_ledger_entries(
+        &self,
+        views_in_slots: &HashSet<TextureViewId>,
+        out: &mut Vec<InlineLedgerEntry>,
+    ) {
+        let len = self
+            .inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entries
+            .len();
+        out.reserve(len);
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        out.extend(inner.entries.iter().map(|(key, cached)| {
+            InlineLedgerEntry {
+                guest_va: key.guest_va,
+                guest_len: cached
+                    .backing
+                    .as_ref()
+                    .map(|backing| backing.layout.total_size as u64),
+                estimated_bytes: cached.estimated_bytes,
+                linear: is_linear_texture_layout(key.layout),
+                unordered_access: key.unordered_access,
+                in_descriptor: cached
+                    .cached_views
+                    .iter()
+                    .any(|view| views_in_slots.contains(view)),
+            }
+        }));
     }
 
     /// Look up `key` by exact match (keeping `unordered_access` distinct so SRV upload-tracking

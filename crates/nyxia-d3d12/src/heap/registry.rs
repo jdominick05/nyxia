@@ -358,6 +358,46 @@ pub(crate) fn null_descriptor_for_heap(heap_type: u32) -> Option<Descriptor> {
 }
 
 impl DescriptorRegistry {
+    /// Every texture view currently referenced by a CBV/SRV/UAV descriptor slot, for the memory
+    /// ledger. Read-only: unlike [`Self::snapshot_cbv_srv_uav_heaps`] it prunes nothing, and it
+    /// takes one lock at a time.
+    pub(crate) fn texture_views_in_slots(&self) -> HashSet<TextureViewId> {
+        let mut heaps: Vec<Arc<HeapEntry>> = self
+            .heaps
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        heaps.extend(
+            self.all_cbv_srv_uav_heaps
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .filter_map(Weak::upgrade),
+        );
+        heaps.sort_unstable_by_key(Arc::as_ptr);
+        heaps.dedup_by(|a, b| Arc::ptr_eq(a, b));
+        let mut views = HashSet::new();
+        for heap in &heaps {
+            let len = heap
+                .texture_view_slots
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .len();
+            views.reserve(len);
+            views.extend(
+                heap.texture_view_slots
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .iter()
+                    .filter(|(_, slots)| !slots.is_empty())
+                    .map(|(&view, _)| view),
+            );
+        }
+        views
+    }
+
     /// Create an empty descriptor registry (heap IDs start at `1`).
     pub fn new() -> Self {
         Self {

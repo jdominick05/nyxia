@@ -32,6 +32,7 @@ use crate::device::{
     exceeds_host_spirv_word_budget, peek_paired_ps_param_widths, synthesize_empty_fragment_spirv,
 };
 use crate::host_handle::OwnedRootSignature;
+use crate::mem_ledger::{PendingBlobCharge, SpirvCharge};
 use crate::pipeline::{GraphicsSpirvMeta, parse_graphics_spirv_meta_with_roots};
 use crate::root_sig::NyrsRootSignature;
 use crate::shader::{ParamWidthsSpec, ShaderCompileOptions};
@@ -55,12 +56,16 @@ pub(crate) struct PendingGraphicsTranslation {
     pub(crate) render_targets: Vec<RenderTargetState>,
     /// Captured device context.
     pub(crate) ctx: GraphicsMaterializerContext,
+    /// Memory ledger count of the retained bytecode.
+    pub(crate) mem_charge: PendingBlobCharge,
 }
 
 /// Translation output: the effective host root signature, compiled words, subgroup sizes and
 /// SPIR-V-derived guard flags a graphics template needs to create (and later bind) its host
 /// pipeline variants.
 pub struct ResolvedGraphics {
+    /// Memory ledger count of the retained words. Declared before them: see `mem_ledger`.
+    pub(crate) _mem_charge: SpirvCharge,
     /// Effective (post-augmentation) host root signature.
     pub root_signature: RootSignatureId,
     /// Owner of the effective root signature (augmented, or the base owner), kept alive until the
@@ -522,6 +527,7 @@ pub(crate) fn translate_graphics_with_stage(
     let meta =
         parse_graphics_spirv_meta_with_roots(&[&vs_words, &ps_words], Some(&rs_meta.parameters));
     Ok(ResolvedGraphics {
+        _mem_charge: pending.mem_charge.resolved(&[&vs_words, &ps_words]),
         root_signature: effective_root_signature,
         owned_root_signature: augmented_root_signature.or_else(|| base_owner.cloned()),
         vs_words,

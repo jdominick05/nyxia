@@ -8,6 +8,7 @@ pub mod audio;
 pub mod clock;
 pub mod error;
 pub mod input;
+mod ledger;
 pub mod memory;
 pub mod physical;
 pub mod stubs;
@@ -28,6 +29,7 @@ pub use error::{OsError, OsResult};
 pub use input::{
     GamepadState, HostGamepadPoller, MAX_GAMEPAD_SLOTS, VirtualInput, merge_gamepad_with_keyboard,
 };
+pub use ledger::{SectionLedgerSnapshot, section_ledger_snapshot};
 pub use memory::{
     ALLOCATION_GRANULARITY, HostMemory, MemoryProtection, PhysicalMapping, VirtualRegion,
 };

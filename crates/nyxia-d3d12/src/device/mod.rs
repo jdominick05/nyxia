@@ -1205,6 +1205,13 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_rebar(
     if rt_control.bvh_telemetry_enabled() {
         let _ = bvh_telemetry.ensure_bda(true);
     }
+    crate::mem_ledger::register_device(crate::mem_ledger::DeviceProbe {
+        descriptors: Arc::downgrade(&descriptors),
+        inline_textures: Arc::downgrade(&xbox_inline_textures),
+        resource_textures: Arc::downgrade(&upload_tracker.resource_textures),
+        baselines: Arc::downgrade(upload_tracker.staging_reaper().baselines()),
+        imported_guest_bytes: active_host_imports.guest_import_counter(),
+    });
     let dev = ComObject::new(
         vtbl,
         DeviceState {
