@@ -3732,4 +3732,24 @@ mod unchanged_reupload_tests {
         });
         assert!(done.load(std::sync::atomic::Ordering::SeqCst));
     }
+
+    #[test]
+    fn a_submission_that_sees_a_queued_texture_sends_it_even_while_it_is_being_queued() {
+        let (mock, host, tracker, textures) = new_textures(1);
+        let gap = Arc::new(std::sync::Barrier::new(2));
+        *tracker.first_upload_gap.lock().unwrap() = Some(Arc::clone(&gap));
+        std::thread::scope(|scope| {
+            scope.spawn(|| queue(&tracker, &textures[0]));
+            // The other thread has marked the texture and not listed it yet.
+            gap.wait();
+            let submitter = scope.spawn(|| {
+                assert_eq!(tracker.upload_on_reference(&host, &textures[0].backing), 0);
+                tracker.flush_first_uploads(&host);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            gap.wait();
+            submitter.join().unwrap();
+            assert_eq!(mock.submissions(), 1);
+        });
+    }
 }

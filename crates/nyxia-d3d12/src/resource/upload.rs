@@ -956,6 +956,9 @@ pub struct UploadTracker {
     recheck_order: Mutex<()>,
     /// New inline textures whose content the next batch reads and uploads.
     first_uploads: Mutex<FirstUploads>,
+    /// Stops the next queueing between the mark and the list until the test lets it go.
+    #[cfg(test)]
+    pub(crate) first_upload_gap: Mutex<Option<Arc<std::sync::Barrier>>>,
     host: Weak<dyn HostGpu>,
     device_timeline: Option<Arc<DeviceTimeline>>,
     deferred_buffer_reaper: Arc<DeferredBufferReaper>,
@@ -995,6 +998,8 @@ impl UploadTracker {
             rechecks: Mutex::default(),
             recheck_order: Mutex::default(),
             first_uploads: Mutex::default(),
+            #[cfg(test)]
+            first_upload_gap: Mutex::default(),
             resource_textures: Arc::default(),
             host: Weak::<gantry_host_api::mock::MockHost>::new(),
             device_timeline: None,
@@ -1048,6 +1053,8 @@ impl UploadTracker {
             rechecks: Mutex::default(),
             recheck_order: Mutex::default(),
             first_uploads: Mutex::default(),
+            #[cfg(test)]
+            first_upload_gap: Mutex::default(),
             resource_textures: Arc::default(),
             host: Arc::downgrade(host),
             device_timeline: Some(device_timeline),
@@ -1259,9 +1266,13 @@ impl UploadTracker {
         non_writable: bool,
         linear: bool,
     ) {
-        backing.mark_first_upload_queued();
         let full = {
+            // Marked and listed under one lock: a thread that sees the mark and then takes the
+            // list finds the texture on it, or waits for whoever took it.
             let mut list = self.first_uploads.lock().unwrap_or_else(|p| p.into_inner());
+            backing.mark_first_upload_queued();
+            #[cfg(test)]
+            self.pause_between_mark_and_list();
             list.bytes = list.bytes.saturating_add(backing.estimated_prepare_bytes());
             list.entries.push(FirstUpload {
                 backing: Arc::clone(backing),
@@ -1273,6 +1284,19 @@ impl UploadTracker {
         };
         if full {
             self.flush_first_uploads(host);
+        }
+    }
+
+    #[cfg(test)]
+    fn pause_between_mark_and_list(&self) {
+        let gap = self
+            .first_upload_gap
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(gap) = gap {
+            gap.wait();
+            gap.wait();
         }
     }
 
