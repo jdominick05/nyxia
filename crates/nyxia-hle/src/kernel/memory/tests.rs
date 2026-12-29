@@ -28,8 +28,12 @@ impl Drop for TraceRestoreGuard {
 }
 
 fn recent_xbox_page_mapping_traces() -> Vec<String> {
+    // The ring is shared by the whole process. Tests on other threads write to it too while
+    // tracing is on, and every entry names the thread that wrote it.
+    let own_thread = format!("{:?}]", std::thread::current().id());
     recent_hle_calls(HLE_TRACE_CAPACITY)
         .into_iter()
+        .filter(|line| line.contains(&own_thread))
         .filter(|line| line.contains("apply_xbox_page_mappings rejected "))
         .collect()
 }

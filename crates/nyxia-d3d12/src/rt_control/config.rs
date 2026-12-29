@@ -552,6 +552,18 @@ pub fn rt_diag_validate_env_enabled() -> bool {
 
 static OBSERVED_RT_BVH_TRAVERSAL_DISPATCHES: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(test)]
+thread_local! {
+    /// The calling thread's own count, which tests running at the same time cannot change.
+    static THREAD_BVH_TRAVERSAL_DISPATCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// What the calling thread has recorded since it last reset the count.
+#[cfg(test)]
+pub(crate) fn thread_rt_bvh_traversal_dispatches() -> u64 {
+    THREAD_BVH_TRAVERSAL_DISPATCHES.get()
+}
+
 /// Increment the process-global counter of admitted [`RtPassKind::BvhTraversal`] dispatches.
 ///
 /// Recorded unconditionally on every admitted traversal dispatch regardless of
@@ -560,6 +572,8 @@ static OBSERVED_RT_BVH_TRAVERSAL_DISPATCHES: AtomicU64 = AtomicU64::new(0);
 #[inline]
 pub fn record_observed_rt_bvh_traversal_dispatch() {
     OBSERVED_RT_BVH_TRAVERSAL_DISPATCHES.fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    THREAD_BVH_TRAVERSAL_DISPATCHES.set(THREAD_BVH_TRAVERSAL_DISPATCHES.get() + 1);
 }
 
 /// Return the number of admitted [`RtPassKind::BvhTraversal`] dispatches observed in the
@@ -575,6 +589,8 @@ pub fn observed_rt_bvh_traversal_dispatches() -> u64 {
 #[inline]
 pub fn reset_observed_rt_bvh_traversal_dispatches() {
     OBSERVED_RT_BVH_TRAVERSAL_DISPATCHES.store(0, Ordering::Release);
+    #[cfg(test)]
+    THREAD_BVH_TRAVERSAL_DISPATCHES.set(0);
 }
 
 /// Device-scoped RT diagnostic control holder supporting lock-free hot-path checks and

@@ -10,7 +10,7 @@ use crate::kernel::{
 };
 
 use super::common::{
-    ERROR_INSUFFICIENT_BUFFER, GROUP_AFFINITY, NEXT_PSM_REG, read_cstr, read_wstr, set_last_error,
+    ERROR_INSUFFICIENT_BUFFER, NEXT_PSM_REG, read_cstr, read_wstr, set_last_error,
 };
 
 // --- Process / Thread / Library ---
@@ -130,51 +130,6 @@ pub(super) unsafe extern "win64" fn win64_get_current_thread_stack_limits(
         // SAFETY: `high_limit` is non-null.
         unsafe { *high_limit = sp.saturating_add(0x1000) };
     }
-}
-}
-
-nyxia_guest_fn! {
-pub(super) unsafe extern "win64" fn win64_get_thread_group_affinity(
-    _h_thread: usize,
-    group_affinity: *mut GROUP_AFFINITY,
-) -> i32 {
-    if group_affinity.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    // SAFETY: `group_affinity` is non-null.
-    unsafe {
-        *group_affinity = GROUP_AFFINITY {
-            mask: 0xFF,
-            group: 0,
-            reserved: [0; 3],
-        };
-    }
-    1
-}
-}
-
-nyxia_guest_fn! {
-pub(super) unsafe extern "win64" fn win64_set_thread_group_affinity(
-    _h_thread: usize,
-    group_affinity: *const GROUP_AFFINITY,
-    previous_group_affinity: *mut GROUP_AFFINITY,
-) -> i32 {
-    if group_affinity.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    if !previous_group_affinity.is_null() {
-        // SAFETY: `previous_group_affinity` is non-null.
-        unsafe {
-            *previous_group_affinity = GROUP_AFFINITY {
-                mask: 0xFF,
-                group: 0,
-                reserved: [0; 3],
-            };
-        }
-    }
-    1
 }
 }
 
@@ -451,47 +406,6 @@ pub(super) unsafe extern "win64" fn win64_get_current_thread() -> usize {
 }
 }
 
-/// Win32 `PROCESSOR_NUMBER` (`#[repr(C)]`, 4 bytes).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct PROCESSOR_NUMBER {
-    /// Processor group.
-    pub group: u16,
-    /// Processor number within the group.
-    pub number: u8,
-    /// Reserved.
-    pub reserved: u8,
-}
-
-nyxia_guest_fn! {
-pub(super) unsafe extern "win64" fn win64_set_thread_ideal_processor_ex(
-    _h_thread: usize,
-    _lp_ideal_processor: *const PROCESSOR_NUMBER,
-    lp_previous_ideal_processor: *mut PROCESSOR_NUMBER,
-) -> i32 {
-    if !lp_previous_ideal_processor.is_null() {
-        // SAFETY: Caller guarantees writable `PROCESSOR_NUMBER`.
-        unsafe { *lp_previous_ideal_processor = PROCESSOR_NUMBER::default() };
-    }
-    set_last_error(ERROR_SUCCESS);
-    1
-}
-}
-
-nyxia_guest_fn! {
-pub(super) unsafe extern "win64" fn win64_set_thread_affinity_mask(
-    _h_thread: usize,
-    dw_thread_affinity_mask: usize,
-) -> usize {
-    if dw_thread_affinity_mask == 0 {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    set_last_error(ERROR_SUCCESS);
-    1
-}
-}
-
 nyxia_guest_fn! {
 pub(super) unsafe extern "win64" fn win64_create_event_ex_w(
     _lp_event_attributes: *mut c_void,
@@ -594,72 +508,6 @@ pub(super) unsafe extern "win64" fn win64_init_once_execute_once(
 }
 }
 
-#[repr(C)]
-struct SystemLogicalProcessorInformationExCore {
-    relationship: u32,
-    size: u32,
-    flags: u8,
-    efficiency_class: u8,
-    reserved: [u8; 20],
-    group_count: u16,
-    group_mask: GROUP_AFFINITY,
-}
-
-nyxia_guest_fn! {
-pub(super) unsafe extern "win64" fn win64_get_logical_processor_information_ex(
-    relationship_type: u32,
-    buffer: *mut c_void,
-    returned_length: *mut u32,
-) -> i32 {
-    if returned_length.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    if relationship_type != 0 && relationship_type != 0xFFFF {
-        // SAFETY: Checked non-null.
-        unsafe { *returned_length = 0 };
-        set_last_error(ERROR_SUCCESS);
-        return 1;
-    }
-    let needed = std::mem::size_of::<SystemLogicalProcessorInformationExCore>() as u32;
-    // SAFETY: Checked non-null.
-    let provided = unsafe { *returned_length };
-    if buffer.is_null() || provided < needed {
-        // SAFETY: Checked non-null.
-        unsafe { *returned_length = needed };
-        set_last_error(ERROR_INSUFFICIENT_BUFFER);
-        return 0;
-    }
-    // SAFETY: Caller guarantees `buffer` has `needed` writable bytes.
-    unsafe {
-        std::ptr::write_unaligned(
-            buffer.cast::<SystemLogicalProcessorInformationExCore>(),
-            SystemLogicalProcessorInformationExCore {
-                relationship: 0,
-                size: needed,
-                flags: 1,
-                efficiency_class: 0,
-                reserved: [0; 20],
-                group_count: 1,
-                group_mask: GROUP_AFFINITY {
-                    mask: 1,
-                    group: 0,
-                    reserved: [0; 3],
-                },
-            },
-        );
-        *returned_length = needed;
-    }
-    set_last_error(ERROR_SUCCESS);
-    if crate::trace::hle_trace_stderr_enabled() {
-        crate::trace::record_hle_call(format!(
-            "GetLogicalProcessorInformationEx(rel={relationship_type:#x}, len={needed}) -> 1"
-        ));
-    }
-    1
-}
-}
-
 nyxia_guest_fn! {
 pub(super) unsafe extern "win64" fn win64_get_system_time_adjustment(
     lp_time_adjustment: *mut u32,
@@ -686,63 +534,5 @@ pub(super) unsafe extern "win64" fn win64_get_system_time_adjustment(
 nyxia_guest_fn! {
 pub(super) unsafe extern "win64" fn win64_get_tick_count() -> u32 {
     abi::win64_get_tick_count64() as u32
-}
-}
-
-/// Win64 `SYSTEM_INFO` (`#[repr(C)]`, 48 bytes).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SYSTEM_INFO {
-    /// Processor architecture (`9` = AMD64).
-    pub w_processor_architecture: u16,
-    /// Reserved.
-    pub w_reserved: u16,
-    /// Page size in bytes.
-    pub dw_page_size: u32,
-    /// Lowest memory address accessible to applications.
-    pub lp_minimum_application_address: usize,
-    /// Highest memory address accessible to applications.
-    pub lp_maximum_application_address: usize,
-    /// Bitmask of active processors.
-    pub dw_active_processor_mask: usize,
-    /// Number of logical processors.
-    pub dw_number_of_processors: u32,
-    /// Processor type.
-    pub dw_processor_type: u32,
-    /// Allocation granularity.
-    pub dw_allocation_granularity: u32,
-    /// Processor level.
-    pub w_processor_level: u16,
-    /// Processor revision.
-    pub w_processor_revision: u16,
-}
-
-nyxia_guest_fn! {
-pub(super) unsafe extern "win64" fn win64_get_native_system_info(lp_system_info: *mut SYSTEM_INFO) {
-    if lp_system_info.is_null() {
-        return;
-    }
-    let cpus = std::thread::available_parallelism()
-        .map(|n| n.get() as u32)
-        .unwrap_or(4);
-    // SAFETY: Caller guarantees `lp_system_info` is writable.
-    unsafe {
-        *lp_system_info = SYSTEM_INFO {
-            w_processor_architecture: 9, // PROCESSOR_ARCHITECTURE_AMD64
-            w_reserved: 0,
-            dw_page_size: 4096,
-            lp_minimum_application_address: 0x0001_0000,
-            lp_maximum_application_address: 0x7FFF_FFFE_FFFF,
-            dw_active_processor_mask: (1usize << cpus.min(63)) - 1,
-            dw_number_of_processors: cpus,
-            dw_processor_type: 8664,
-            dw_allocation_granularity: 65_536,
-            w_processor_level: 6,
-            w_processor_revision: 0,
-        };
-    }
-    if crate::trace::hle_trace_stderr_enabled() {
-        crate::trace::record_hle_call(format!("GetNativeSystemInfo(cpus={cpus})"));
-    }
 }
 }

@@ -3,7 +3,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, Weak};
+use std::time::Instant;
 
 use gantry_host_api::resource::MemoryClass;
 use gantry_host_api::{HostGpu, TextureId, TextureViewId};
@@ -11,8 +12,8 @@ use gantry_host_api::{HostGpu, TextureId, TextureViewId};
 use crate::heap::DescriptorRegistry;
 use crate::mem_ledger::{InlineCacheLedger, InlineKeyFields, InlineLedgerEntry};
 use crate::resource::{
-    DeferredInlineTextureReaper, DeviceTimeline, TimelineTicketSnapshot, XboxTextureGuestBacking,
-    compute_xbox_texture_layout,
+    DeferredInlineTextureReaper, DeviceTimeline, TimelineTicketSnapshot, UploadTracker,
+    XboxTextureGuestBacking, compute_xbox_texture_layout,
 };
 use crate::session_host::estimate_texture_bytes;
 use crate::trace::{InlineTextureResidencySnapshot, InlineTextureResidencyTelemetry};
@@ -24,6 +25,10 @@ use crate::types::{
 use super::super::{DeviceState, InlineTextureKey, TextureVaEntry};
 use super::{GantryResourceDesc, d3d12_resource_desc_to_gantry};
 
+mod idle_sweep;
+#[cfg(test)]
+pub(in crate::device) use idle_sweep::{IDLE_AGE, IDLE_AGE_UNDER_PRESSURE, idle_age};
+
 /// Default byte budget for cached inline Xbox textures (`0` = unbounded / opt-in).
 /// Set `NYXIA_INLINE_TEXTURE_BUDGET_MB=<N>` to enable byte-budget LRU eviction.
 pub const DEFAULT_INLINE_TEXTURE_BUDGET_BYTES: u64 = 0;
@@ -32,9 +37,22 @@ pub const DEFAULT_INLINE_TEXTURE_BUDGET_BYTES: u64 = 0;
 /// Set `NYXIA_INLINE_TEXTURE_MAX_ENTRIES=<N>` to enable entry-count LRU eviction.
 pub const DEFAULT_INLINE_TEXTURE_MAX_ENTRIES: usize = 0;
 
+/// The host could not allocate a new inline texture.
+const HOST_CREATE_FAILED: &str = "host-create-failed";
+
 /// Upper bound on view invalidation / scrub retry passes so sustained concurrent view
 /// creation cannot spin indefinitely (`#1087`).
 const MAX_SCRUB_PASSES: usize = 4;
+/// Whether two snapshots wait for the same tickets of the same queues.
+fn same_tickets(a: &TimelineTicketSnapshot, b: &TimelineTicketSnapshot) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|((queue_a, a), (queue_b, b))| a == b && queue_a.ptr_eq(queue_b))
+}
+
+/// Textures one reap destroys at most; it runs on the submitting thread, and the next one goes on.
+const MAX_REAPED_PER_CALL: usize = 256;
 
 /// Parse `NYXIA_INLINE_TEXTURE_BUDGET_MB` into bytes (`0` = unbounded).
 #[must_use]
@@ -82,6 +100,12 @@ struct InlineTextureCacheEntry {
     estimated_bytes: u64,
     last_used_tick: u64,
     cached_views: Vec<TextureViewId>,
+    /// The guest memory holds everything the texture holds, so it can be dropped and uploaded
+    /// again: the GPU never writes it and there is a backing to read from.
+    reloadable: bool,
+    /// When an idle pass first found no descriptor referring to the texture; cleared by every
+    /// use.
+    unbound_since: Option<Instant>,
 }
 
 struct PendingRetiredInlineTexture {
@@ -131,6 +155,7 @@ struct InlineTextureCacheInner {
     unindexed_views: Vec<TextureViewId>,
     closed: bool,
     quiesce_failed: bool,
+    idle: idle_sweep::IdleTotals,
 }
 
 impl InlineTextureCacheInner {
@@ -143,6 +168,7 @@ impl InlineTextureCacheInner {
         let item = self.entries.get_mut(&key)?;
         let old_tick = item.last_used_tick;
         item.last_used_tick = new_tick;
+        item.unbound_since = None;
         let out = (item.entry, item.backing.clone());
         self.lru.remove(&old_tick);
         self.lru.insert(new_tick, key);
@@ -165,6 +191,15 @@ pub struct InlineTextureCache {
     telemetry: Arc<InlineTextureResidencyTelemetry>,
     budget_bytes: AtomicU64,
     max_entries: AtomicU64,
+    /// Held shared from the lookup of a texture until its new view is in a descriptor slot, and
+    /// exclusively while an idle pass retires textures.
+    use_gate: RwLock<()>,
+    /// Earliest time of the next idle pass.
+    next_idle_pass: Mutex<Instant>,
+    /// Held for the length of an idle pass.
+    pass_lock: Mutex<()>,
+    /// Textures that could not be allocated even after evicting idle ones.
+    create_failures: AtomicU64,
     inner: Mutex<InlineTextureCacheInner>,
 }
 
@@ -187,6 +222,10 @@ impl InlineTextureCache {
             telemetry,
             budget_bytes: AtomicU64::new(budget_bytes),
             max_entries: AtomicU64::new(max_entries as u64),
+            use_gate: RwLock::new(()),
+            next_idle_pass: Mutex::new(Instant::now() + idle_sweep::PASS_INTERVAL),
+            pass_lock: Mutex::new(()),
+            create_failures: AtomicU64::new(0),
             inner: Mutex::new(InlineTextureCacheInner {
                 next_tick: 1,
                 next_retire_id: 1,
@@ -198,6 +237,7 @@ impl InlineTextureCache {
                 unindexed_views: Vec::new(),
                 closed: false,
                 quiesce_failed: false,
+                idle: idle_sweep::IdleTotals::default(),
             }),
         }
     }
@@ -214,6 +254,23 @@ impl InlineTextureCache {
             inline_texture_budget_bytes_from_env(),
             inline_texture_max_entries_from_env(),
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn create_failure_count(&self) -> u64 {
+        self.create_failures.load(Ordering::Relaxed)
+    }
+
+    /// Count a texture that stays missing; log the 1st, 2nd, 4th, 8th and so on.
+    fn note_create_failure(&self, res_desc: &D3D12_RESOURCE_DESC) {
+        let count = self.create_failures.fetch_add(1, Ordering::Relaxed) + 1;
+        if count.is_power_of_two() {
+            eprintln!(
+                "[nyxia-d3d12] Inline texture not created after evicting idle ones, view skipped: \
+                 width={} height={} mips={} format={} (failures={count})",
+                res_desc.width, res_desc.height, res_desc.mip_levels, res_desc.format,
+            );
+        }
     }
 
     /// Override byte budget and entry count caps at runtime (`0` disables that axis).
@@ -234,6 +291,11 @@ impl InlineTextureCache {
     #[must_use]
     pub(crate) fn telemetry(&self) -> &InlineTextureResidencyTelemetry {
         &self.telemetry
+    }
+
+    /// The counter block, for the backings of the cached textures.
+    pub(crate) fn shared_telemetry(&self) -> Arc<InlineTextureResidencyTelemetry> {
+        Arc::clone(&self.telemetry)
     }
 
     #[cfg(test)]
@@ -347,6 +409,40 @@ impl InlineTextureCache {
         None
     }
 
+    /// Remove `key` from the live cache and queue it, unarmed, for destruction. Returns it with
+    /// its estimated size.
+    fn retire_entry(
+        &self,
+        inner: &mut InlineTextureCacheInner,
+        key: InlineTextureKey,
+    ) -> Option<(EvictedInlineVictim, u64)> {
+        let victim = inner.entries.remove(&key)?;
+        inner.lru.remove(&victim.last_used_tick);
+        inner.by_texture_id.remove(&victim.entry.texture_id);
+        inner.live_bytes = inner.live_bytes.saturating_sub(victim.estimated_bytes);
+        let purged_views = victim.cached_views.len() as u64;
+        let retire_id = inner.next_retire_id;
+        inner.next_retire_id = inner.next_retire_id.saturating_add(1);
+        let backing = victim.backing.clone();
+        inner.pending_retired.push(PendingRetiredInlineTexture {
+            retire_id,
+            texture_id: victim.entry.texture_id,
+            backing: victim.backing,
+            view_ids: victim.cached_views,
+            estimated_bytes: victim.estimated_bytes,
+            retire_epoch: u64::MAX,
+            tickets: Vec::new(),
+            armed: false,
+            reaping: false,
+        });
+        self.telemetry
+            .record_evicted(victim.estimated_bytes, purged_views);
+        Some((
+            EvictedInlineVictim { retire_id, backing },
+            victim.estimated_bytes,
+        ))
+    }
+
     /// Insert a newly created inline texture into the cache (or return the winning entry if a
     /// concurrent thread inserted the exact same key first) and move any LRU victims beyond
     /// configured caps into `pending_retired` (unarmed until the caller unregisters upload
@@ -358,6 +454,7 @@ impl InlineTextureCache {
         entry: TextureVaEntry,
         backing: Option<Arc<XboxTextureGuestBacking>>,
         estimated_bytes: u64,
+        gpu_writable: bool,
     ) -> (
         Option<(TextureVaEntry, Option<Arc<XboxTextureGuestBacking>>)>,
         Vec<EvictedInlineVictim>,
@@ -374,6 +471,8 @@ impl InlineTextureCache {
         inner.by_texture_id.insert(entry.texture_id, key);
         inner.lru.insert(tick, key);
         inner.live_bytes = inner.live_bytes.saturating_add(estimated_bytes);
+        inner.idle.note_created(&key, estimated_bytes);
+        let reloadable = !gpu_writable && backing.is_some();
         inner.entries.insert(
             key,
             InlineTextureCacheEntry {
@@ -382,6 +481,8 @@ impl InlineTextureCache {
                 estimated_bytes,
                 last_used_tick: tick,
                 cached_views: Vec::new(),
+                reloadable,
+                unbound_since: None,
             },
         );
         self.telemetry.record_created(estimated_bytes);
@@ -397,33 +498,11 @@ impl InlineTextureCache {
             if oldest_key == key {
                 break;
             }
-            inner.lru.remove(&oldest_tick);
-            let Some(victim) = inner.entries.remove(&oldest_key) else {
+            let Some((victim, _)) = self.retire_entry(&mut inner, oldest_key) else {
+                inner.lru.remove(&oldest_tick);
                 continue;
             };
-            inner.by_texture_id.remove(&victim.entry.texture_id);
-            inner.live_bytes = inner.live_bytes.saturating_sub(victim.estimated_bytes);
-            let purged_views = victim.cached_views.len() as u64;
-            let retire_id = inner.next_retire_id;
-            inner.next_retire_id = inner.next_retire_id.saturating_add(1);
-            let victim_backing = victim.backing.clone();
-            inner.pending_retired.push(PendingRetiredInlineTexture {
-                retire_id,
-                texture_id: victim.entry.texture_id,
-                backing: victim.backing,
-                view_ids: victim.cached_views,
-                estimated_bytes: victim.estimated_bytes,
-                retire_epoch: u64::MAX,
-                tickets: Vec::new(),
-                armed: false,
-                reaping: false,
-            });
-            self.telemetry
-                .record_evicted(victim.estimated_bytes, purged_views);
-            victims.push(EvictedInlineVictim {
-                retire_id,
-                backing: victim_backing,
-            });
+            victims.push(victim);
         }
         (None, victims)
     }
@@ -473,6 +552,7 @@ impl InlineTextureCache {
         if retire_ids.is_empty() {
             return;
         }
+        let retire_ids: HashSet<u64> = retire_ids.iter().copied().collect();
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         for pending in &mut inner.pending_retired {
             if !pending.armed && retire_ids.contains(&pending.retire_id) {
@@ -499,6 +579,7 @@ impl InlineTextureCache {
             && let Some(entry) = inner.entries.get_mut(&key)
         {
             entry.cached_views.push(view_id);
+            entry.unbound_since = None;
             self.telemetry.record_view_registered_live();
             return;
         }
@@ -524,11 +605,21 @@ impl InlineTextureCache {
     /// outside `inner`. Entries stay in `pending_retired` marked `reaping = true` until view
     /// scrubbing finishes and no unscrubbed late views remain, preventing concurrent
     /// `register_view` calls from escaping into `unindexed_views`.
+    ///
+    /// Destroys at most [`MAX_REAPED_PER_CALL`] textures; the next call goes on.
     pub(crate) fn reap_completed(&self, host: &dyn HostGpu) -> usize {
+        self.reap_up_to(host, MAX_REAPED_PER_CALL)
+    }
+
+    /// [`Self::reap_completed`] for at most `max` textures. Every armed entry is looked at, so
+    /// entries that an open command list still pins hide none behind them.
+    pub(crate) fn reap_up_to(&self, host: &dyn HostGpu, max: usize) -> usize {
         let Ok(_drain_guard) = self.drain_lock.try_lock() else {
             return 0;
         };
-        let candidates: Vec<(u64, u64, TimelineTicketSnapshot)> = {
+        // Neighbours mostly share their epoch and tickets; each such group is polled once.
+        let mut groups: Vec<(u64, TimelineTicketSnapshot)> = Vec::new();
+        let candidates: Vec<(u64, usize)> = {
             let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             if inner.quiesce_failed || inner.closed || inner.pending_retired.is_empty() {
                 return 0;
@@ -537,29 +628,45 @@ impl InlineTextureCache {
                 .pending_retired
                 .iter()
                 .filter(|p| p.armed && !p.reaping)
-                .map(|p| (p.retire_id, p.retire_epoch, p.tickets.clone()))
+                .map(|p| {
+                    let same_group = groups.last().is_some_and(|(epoch, tickets)| {
+                        *epoch == p.retire_epoch && same_tickets(tickets, &p.tickets)
+                    });
+                    if !same_group {
+                        groups.push((p.retire_epoch, p.tickets.clone()));
+                    }
+                    (p.retire_id, groups.len() - 1)
+                })
                 .collect()
         };
         if candidates.is_empty() {
             return 0;
         }
+        let mut completed: Vec<Option<bool>> = vec![None; groups.len()];
         let mut ready_ids = HashSet::new();
         let mut timeline_failed = false;
-        for (retire_id, retire_epoch, tickets) in candidates {
-            let tickets_res = self.timeline.tickets_completed(&tickets);
-            let completed_res = match tickets_res {
-                Ok(true) => self.timeline.epoch_completed(retire_epoch),
-                other => other,
+        for (retire_id, group) in candidates {
+            if ready_ids.len() >= max {
+                break;
+            }
+            let ready = match completed[group] {
+                Some(ready) => ready,
+                None => {
+                    let (retire_epoch, tickets) = &groups[group];
+                    let result = match self.timeline.tickets_completed(tickets) {
+                        Ok(true) => self.timeline.epoch_completed(*retire_epoch),
+                        other => other,
+                    };
+                    let Ok(ready) = result else {
+                        timeline_failed = true;
+                        break;
+                    };
+                    completed[group] = Some(ready);
+                    ready
+                }
             };
-            match completed_res {
-                Ok(true) => {
-                    ready_ids.insert(retire_id);
-                }
-                Ok(false) => {}
-                Err(()) => {
-                    timeline_failed = true;
-                    break;
-                }
+            if ready {
+                ready_ids.insert(retire_id);
             }
         }
         let (reaping_ids, failed_entries) = {
@@ -770,6 +877,11 @@ impl DeferredInlineTextureReaper for InlineTextureCache {
     fn reap_completed(&self, host: &dyn HostGpu) -> usize {
         InlineTextureCache::reap_completed(self, host)
     }
+
+    fn evict_idle(self: Arc<Self>, host: &Arc<dyn HostGpu>, upload_tracker: &Arc<UploadTracker>) {
+        // The pass runs detached; it holds its own references.
+        drop(InlineTextureCache::evict_idle(&self, host, upload_tracker));
+    }
 }
 
 fn texture_va_entry_matches(entry: &TextureVaEntry, res_desc: &D3D12_RESOURCE_DESC) -> bool {
@@ -827,6 +939,7 @@ pub(in crate::device) fn resolve_or_create_xbox_texture(
     desc_format: DXGI_FORMAT,
     require_uav: bool,
 ) -> Result<(TextureVaEntry, bool, u64), &'static str> {
+    let _cost = crate::frame_cost::scope(crate::frame_cost::Category::TextureUpload);
     let telemetry = state.xbox_inline_textures.telemetry();
     if let Some(entry) = state.texture_addrs.resolve(guest_va) {
         if texture_va_entry_matches(&entry, res_desc) {
@@ -907,7 +1020,7 @@ pub(in crate::device) fn resolve_or_create_xbox_texture(
         telemetry.record_cache_hit();
         let uploaded = backing
             .as_ref()
-            .and_then(|b| b.upload_dirty_subresources(&state.host).ok())
+            .map(|b| state.upload_tracker.upload_on_reference(&state.host, b))
             .unwrap_or(0);
         return Ok((cached, true, uploaded));
     }
@@ -921,9 +1034,11 @@ pub(in crate::device) fn resolve_or_create_xbox_texture(
         tex_desc.usage.copy_dest = true;
     }
     let estimated_bytes = estimate_texture_bytes(&tex_desc);
+    let image_cost = crate::frame_cost::scope(crate::frame_cost::Category::TextureImageView);
     let Ok(tex_id) = state.host.create_texture(&tex_desc) else {
-        return Err("host-create-failed");
+        return Err(HOST_CREATE_FAILED);
     };
+    drop(image_cost);
     let entry = TextureVaEntry {
         texture_id: tex_id,
         format,
@@ -949,19 +1064,23 @@ pub(in crate::device) fn resolve_or_create_xbox_texture(
                 tex_desc.initial_state,
                 Arc::clone(state.upload_tracker.staging_reaper()),
             )
-            .with_memory_pinner(state.memory_pinner.clone()),
+            .with_memory_pinner(state.memory_pinner.clone())
+            .with_telemetry(state.xbox_inline_textures.shared_telemetry()),
         )
     });
-    let (existing, victims) =
-        state
-            .xbox_inline_textures
-            .insert_and_evict(key, entry, backing.clone(), estimated_bytes);
+    let (existing, victims) = state.xbox_inline_textures.insert_and_evict(
+        key,
+        entry,
+        backing.clone(),
+        estimated_bytes,
+        !is_non_writable,
+    );
     if let Some((winner, winner_backing)) = existing {
         // Unexposed losing handle: destroy immediately outside all locks.
         state.host.destroy_texture(tex_id);
         let uploaded = winner_backing
             .as_ref()
-            .and_then(|b| b.upload_dirty_subresources(&state.host).ok())
+            .map(|b| state.upload_tracker.upload_on_reference(&state.host, b))
             .unwrap_or(0);
         return Ok((winner, true, uploaded));
     }
@@ -989,18 +1108,42 @@ pub(in crate::device) fn resolve_or_create_xbox_texture(
             .arm_retired(&retire_ids, retire_epoch, &tickets);
         let _ = state.xbox_inline_textures.reap_completed(&*state.host);
     }
-    let uploaded = if let Some(ref b) = backing {
-        let up = b.upload_initial_or_mark_pending(&state.host, true, is_non_writable);
-        if is_non_writable
-            && (is_linear_layout || (b.layout.is_tiled() && b.has_pending_unpopulated()))
-        {
-            state
-                .upload_tracker
-                .register_inline_xbox_texture(&state.host, b);
-        }
-        up
-    } else {
-        0
-    };
-    Ok((entry, true, uploaded))
+    if let Some(ref b) = backing {
+        state
+            .upload_tracker
+            .queue_first_upload(&state.host, b, is_non_writable, is_linear_layout);
+    }
+    Ok((entry, true, 0))
+}
+
+/// [`resolve_or_create_xbox_texture`] for a new shader view. The guard keeps idle eviction off
+/// the texture: hold it until the view is in its slot and registered. A failed allocation is
+/// retried once after evicting what is already known to be unreferenced; memory of textures the
+/// GPU may still use comes back only later.
+pub(in crate::device) fn resolve_xbox_texture_for_view<'a>(
+    state: &'a DeviceState,
+    res_desc: &D3D12_RESOURCE_DESC,
+    guest_va: u64,
+    desc_format: DXGI_FORMAT,
+    require_uav: bool,
+) -> (
+    RwLockReadGuard<'a, ()>,
+    Result<(TextureVaEntry, bool, u64), &'static str>,
+) {
+    let cache = &state.xbox_inline_textures;
+    let resolve =
+        || resolve_or_create_xbox_texture(state, res_desc, guest_va, desc_format, require_uav);
+    let in_use = cache.use_guard();
+    let first = resolve();
+    if first.as_ref().err() != Some(&HOST_CREATE_FAILED) {
+        return (in_use, first);
+    }
+    drop(in_use);
+    cache.evict_idle_now(&*state.host, &state.upload_tracker);
+    let in_use = cache.use_guard();
+    let second = resolve();
+    if second.as_ref().err() == Some(&HOST_CREATE_FAILED) {
+        cache.note_create_failure(res_desc);
+    }
+    (in_use, second)
 }

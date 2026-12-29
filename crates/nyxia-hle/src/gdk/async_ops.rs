@@ -8,7 +8,7 @@ use super::common::{
     ASYNC_MAGIC, E_ABORT, E_INVALIDARG, E_PENDING, E_POINTER, INFINITE_TIMEOUT, S_OK,
     XAsyncCompletionRoutine, XTaskQueueHandle,
 };
-use super::task_queue::{XTaskQueuePort, win64_xtask_queue_submit_callback};
+use super::task_queue::{XTaskQueuePort, host_queue_callback, win64_xtask_queue_submit_callback};
 
 /// Clean-room `XAsyncBlock` matching the public Win64 GDK ABI layout (56 bytes).
 #[repr(C)]
@@ -123,7 +123,7 @@ pub(super) unsafe fn lookup_async_block(block: *const XAsyncBlock) -> Option<Arc
 }
 
 nyxia_guest_fn! {
-unsafe extern "win64" fn async_completion_trampoline(context: *mut c_void, _canceled: bool) {
+pub(super) unsafe extern "win64" fn async_completion_trampoline(context: *mut c_void, _canceled: bool) {
     let block = context as *mut XAsyncBlock;
     if block.is_null() {
         return;
@@ -179,7 +179,7 @@ pub(super) unsafe fn complete_async_block_with_size(
                     queue,
                     XTaskQueuePort::Completion as u32,
                     block as *mut c_void,
-                    Some(async_completion_trampoline),
+                    Some(host_queue_callback(async_completion_trampoline)),
                 )
             };
             if hr == S_OK {
@@ -341,7 +341,7 @@ pub unsafe extern "win64" fn win64_xasync_cancel(async_block: *mut XAsyncBlock) 
                         queue,
                         XTaskQueuePort::Completion as u32,
                         async_block as *mut c_void,
-                        Some(async_completion_trampoline),
+                        Some(host_queue_callback(async_completion_trampoline)),
                     )
                 };
                 if hr == S_OK {

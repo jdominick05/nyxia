@@ -199,6 +199,11 @@ struct Cli {
     #[arg(long = "save-dir", value_name = "DIR")]
     save_dir: Option<PathBuf>,
 
+    /// Give the guest the registry values listed in FILE, one `key path|value name|type|data`
+    /// per line (also `NYXIA_GUEST_REGISTRY=FILE`). Without it every registry query finds nothing.
+    #[arg(long = "guest-registry", value_name = "FILE")]
+    guest_registry: Option<PathBuf>,
+
     /// Run the offline DXIL compatibility scanner on a file, folder, or .szvd archive.
     #[arg(long = "scan-dxil", value_name = "PATH")]
     scan_dxil: Option<PathBuf>,
@@ -335,10 +340,23 @@ fn install_frame_cost_accounting() {
     }
 }
 
+/// Load the registry values for the guest, from the option or else the environment.
+fn install_guest_registry(option: Option<&std::path::Path>) -> Result<()> {
+    let from_env = std::env::var_os("NYXIA_GUEST_REGISTRY").filter(|v| !v.is_empty());
+    let Some(path) = option.or_else(|| from_env.as_deref().map(std::path::Path::new)) else {
+        return Ok(());
+    };
+    if let Err(error) = nyxia_hle::guest_registry::load_guest_registry(path) {
+        bail!("cannot read the guest registry file: {error}");
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     attach_parent_console_if_cli();
     let cli = Cli::parse();
     validate_cli(&cli)?;
+    install_guest_registry(cli.guest_registry.as_deref())?;
     nyxia_d3d12::init_renderdoc_capture_hook();
     install_frame_cost_accounting();
     let d3d12_trace_enabled = boot_summary::apply_d3d12_trace_env(cli.trace_d3d12);
@@ -519,6 +537,7 @@ struct ExitReports;
 impl Drop for ExitReports {
     fn drop(&mut self) {
         nyxia_d3d12::skip_ledger::report_skipped_work();
+        nyxia_d3d12::rt_control::shadow_late_pages::report();
         nyxia_d3d12::shader_capture::report_process_shader_capture();
     }
 }

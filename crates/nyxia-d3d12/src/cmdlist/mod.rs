@@ -4,6 +4,7 @@ mod barriers;
 mod copy;
 mod draws;
 mod indirect;
+pub(crate) mod null_view;
 mod queries;
 mod readback;
 mod recording;
@@ -104,11 +105,11 @@ pub(crate) use shadow_arena::walk_shadow_arenas;
 pub use shadow_arena::{
     DEFAULT_SHADOW_INITIAL_FILL_TIMEOUT, MAX_OWNERSHIP_RANGES,
     MAX_RECORDED_MUTATING_SHADOW_SUBRANGE_BYTES, MAX_RECORDED_MUTATING_SHADOW_SUBRANGES,
-    MutatingShadowSubrange, OWNERSHIP_HASH_PAGE_BYTES, PromoteMode, RangeClassification,
-    RangeOwner, ResolvedShadowBuffer, ShadowArenaEnsureOutcome, ShadowArenaEntry, ShadowArenaOwner,
-    ShadowChunk, ShadowOwnershipTelemetry, ShadowRange, ShadowResolveError, ShadowVaOverride,
-    SlabOwnershipMap, SyntheticCanaryCheck, try_query_shadowed_guest_va,
-    verify_synthetic_canary_span,
+    MutatingShadowSubrange, OWNERSHIP_HASH_PAGE_BYTES, PageHashes, PromoteMode,
+    RangeClassification, RangeOwner, ResolvedShadowBuffer, ShadowArenaEnsureOutcome,
+    ShadowArenaEntry, ShadowArenaOwner, ShadowChunk, ShadowOwnershipTelemetry, ShadowRange,
+    ShadowResolveError, ShadowVaOverride, SlabOwnershipMap, SyntheticCanaryCheck,
+    try_query_shadowed_guest_va, verify_synthetic_canary_span,
 };
 pub use shadow_arena::{ShadowArenaWalk, ShadowOriginWalk};
 #[cfg(test)]
@@ -620,9 +621,6 @@ fn replay_ops_timed(
         .then_some(shadow_arena)
         .flatten()
         .filter(|sa| sa.has_any());
-    if let Some(sa) = active_sa {
-        let _ = sa.reconcile_coherent_cpu_writes();
-    }
     let mut in_pass = false;
     let mut indirect_chunks: Vec<BufferId> = Vec::new();
     for (op_idx, op) in ops.iter().enumerate() {
@@ -1221,6 +1219,8 @@ pub struct CommandListState {
     recording: Mutex<Recording>,
     /// Exact COM object address of this instance (zero before registration).
     com_this: AtomicUsize,
+    /// Memory ledger count.
+    _live: crate::mem_ledger::LiveObject,
 }
 
 impl CommandListState {
@@ -1533,6 +1533,15 @@ impl CommandListState {
     pub(crate) fn ensure_empty_graphics_segment_for_test(&self) {
         let mut rec = self.recording.lock().unwrap_or_else(|p| p.into_inner());
         let _ = rec.ensure_segment_kind(&*self.host, CommandListKind::Graphics);
+    }
+
+    /// Whether the recorded work binds a VA table, through which it can reach any address.
+    pub(crate) fn binds_va_table(&self) -> bool {
+        self.recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .oldest_va_table_shadow_generation
+            .is_some()
     }
 
     /// Snapshot every unique shader-visible `CBV_SRV_UAV` [`HeapEntry`] referenced by this
@@ -2545,6 +2554,7 @@ fn new_command_list_with_vtbl_and_allocator(
     let ptr = ComObject::new(
         vtbl,
         CommandListState {
+            _live: crate::mem_ledger::LiveObject::command_list(),
             inline_header_scratch: std::array::from_fn(|_| AtomicU64::new(0)),
             host,
             deferred_host_handle_reaper,

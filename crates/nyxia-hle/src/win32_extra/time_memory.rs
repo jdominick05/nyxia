@@ -1,11 +1,11 @@
 use std::ffi::c_void;
 use std::sync::{LazyLock, Mutex};
 
-use crate::kernel::{ERROR_INVALID_PARAMETER, ERROR_SUCCESS, KernelContext, WAIT_FAILED};
+use crate::kernel::{ERROR_INVALID_PARAMETER, KernelContext, WAIT_FAILED};
 
 use super::common::{
-    ERROR_INSUFFICIENT_BUFFER, FILETIME, FILETIME_UNIX_DIFF_100NS, MEMORYSTATUSEX, SYSTEMTIME,
-    current_filetime_u64, filetime_to_systemtime, set_last_error, u64_to_filetime,
+    FILETIME, FILETIME_UNIX_DIFF_100NS, MEMORYSTATUSEX, SYSTEMTIME, current_filetime_u64,
+    filetime_to_systemtime, set_last_error, u64_to_filetime,
 };
 
 // --- Time ---
@@ -161,49 +161,6 @@ pub(super) unsafe extern "win64" fn win64_global_memory_status_ex(lp_buffer: *mu
     if crate::trace::hle_trace_stderr_enabled() {
         crate::trace::record_hle_call("GlobalMemoryStatusEx() -> 1".to_string());
     }
-    1
-}
-}
-
-/// Win64 `SYSTEM_LOGICAL_PROCESSOR_INFORMATION` (`#[repr(C)]`, 32 bytes).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-struct SystemLogicalProcessorInformation {
-    processor_mask: usize,
-    relationship: u32,
-    _pad: u32,
-    data: [u64; 2],
-}
-
-nyxia_guest_fn! {
-pub(super) unsafe extern "win64" fn win64_get_logical_processor_information(
-    buffer: *mut u8,
-    returned_length: *mut u32,
-) -> i32 {
-    if returned_length.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    let required = std::mem::size_of::<SystemLogicalProcessorInformation>() as u32;
-    // SAFETY: `returned_length` is non-null.
-    let provided = unsafe { *returned_length };
-    // SAFETY: `returned_length` is non-null.
-    unsafe { *returned_length = required };
-    if buffer.is_null() || provided < required {
-        set_last_error(ERROR_INSUFFICIENT_BUFFER);
-        return 0;
-    }
-    let info = SystemLogicalProcessorInformation {
-        processor_mask: 0xFF,
-        relationship: 0, // RelationProcessorCore
-        _pad: 0,
-        data: [1, 0], // Flags = LTP_PC_SMT
-    };
-    // SAFETY: `buffer` is non-null and `provided >= required`.
-    unsafe {
-        std::ptr::write_unaligned(buffer.cast::<SystemLogicalProcessorInformation>(), info);
-    }
-    set_last_error(ERROR_SUCCESS);
     1
 }
 }

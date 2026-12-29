@@ -201,6 +201,16 @@ impl CacheSaverSlots {
         }
         if let Some(mut saver) = pipeline_saver {
             saver.save_once();
+            if let Some(stats) = saver.checkpoint_stats()
+                && let Some(telemetry) = telemetry
+                && let Some(summary) = telemetry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .pipeline_cache_summary
+                    .as_mut()
+            {
+                summary.checkpoints = Some(*stats.lock().unwrap_or_else(|p| p.into_inner()));
+            }
         }
         if let Some(capture) = feedback_fn {
             if let Some(telemetry) = telemetry {

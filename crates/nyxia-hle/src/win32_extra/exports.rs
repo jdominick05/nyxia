@@ -4,8 +4,9 @@ use super::com_registry::{
     win64_bcrypt_close_algorithm_provider, win64_bcrypt_gen_random,
     win64_bcrypt_open_algorithm_provider, win64_co_create_guid, win64_co_create_instance,
     win64_co_initialize_ex, win64_co_task_mem_free, win64_co_uninitialize,
-    win64_prop_variant_clear, win64_reg_close_key, win64_reg_open_key_ex_w, win64_reg_open_key_w,
-    win64_reg_query_value_ex_w, win64_string_from_guid2,
+    win64_prop_variant_clear, win64_reg_close_key, win64_reg_get_value_a, win64_reg_get_value_w,
+    win64_reg_open_key_a, win64_reg_open_key_ex_a, win64_reg_open_key_ex_w, win64_reg_open_key_w,
+    win64_reg_query_value_ex_a, win64_reg_query_value_ex_w, win64_string_from_guid2,
 };
 use super::console_except::{
     win64_add_vectored_exception_handler, win64_debug_break, win64_get_console_screen_buffer_info,
@@ -36,22 +37,28 @@ use super::process::{
     win64_create_event_ex_w, win64_create_remote_thread_ex,
     win64_delete_proc_thread_attribute_list, win64_flush_process_write_buffers,
     win64_get_current_thread, win64_get_current_thread_stack_limits,
-    win64_get_environment_variable_a, win64_get_environment_variable_w,
-    win64_get_logical_processor_information_ex, win64_get_native_system_info, win64_get_process_id,
-    win64_get_system_directory_w, win64_get_system_time_adjustment,
-    win64_get_thread_group_affinity, win64_get_thread_priority, win64_get_tick_count,
-    win64_get_windows_directory_w, win64_init_once_execute_once,
+    win64_get_environment_variable_a, win64_get_environment_variable_w, win64_get_process_id,
+    win64_get_system_directory_w, win64_get_system_time_adjustment, win64_get_thread_priority,
+    win64_get_tick_count, win64_get_windows_directory_w, win64_init_once_execute_once,
     win64_initialize_proc_thread_attribute_list, win64_load_library_ex_a, win64_load_library_ex_w,
     win64_open_thread, win64_register_app_notification, win64_set_environment_variable_a,
-    win64_set_named_pipe_handle_state, win64_set_process_priority_boost,
-    win64_set_thread_affinity_mask, win64_set_thread_group_affinity,
-    win64_set_thread_ideal_processor_ex, win64_set_thread_priority, win64_suspend_thread,
-    win64_unregister_app_notification, win64_update_proc_thread_attribute,
+    win64_set_named_pipe_handle_state, win64_set_process_priority_boost, win64_set_thread_priority,
+    win64_suspend_thread, win64_unregister_app_notification, win64_update_proc_thread_attribute,
     win64_wait_for_multiple_objects_ex, win64_wait_named_pipe_w, win64_wer_register_file,
+};
+use super::processor::{
+    win64_get_active_processor_count, win64_get_active_processor_group_count,
+    win64_get_current_processor_number, win64_get_current_processor_number_ex,
+    win64_get_logical_processor_information, win64_get_logical_processor_information_ex,
+    win64_get_native_system_info, win64_get_process_affinity_mask, win64_get_system_info,
+    win64_get_thread_group_affinity, win64_get_thread_ideal_processor_ex,
+    win64_set_process_affinity_mask, win64_set_thread_affinity_mask,
+    win64_set_thread_group_affinity, win64_set_thread_ideal_processor,
+    win64_set_thread_ideal_processor_ex,
 };
 use super::time_memory::{
     win64_create_event_w, win64_create_semaphore_ex_w, win64_file_time_to_local_file_time,
-    win64_file_time_to_system_time, win64_get_logical_processor_information, win64_get_system_time,
+    win64_file_time_to_system_time, win64_get_system_time,
     win64_get_system_time_precise_as_file_time, win64_global_memory_status_ex,
     win64_interlocked_flush_slist, win64_interlocked_pop_entry_slist,
     win64_interlocked_push_entry_slist, win64_query_depth_slist, win64_system_time_to_file_time,
@@ -252,7 +259,7 @@ pub fn register_win32_extra_exports(registry: &mut ExportRegistry) {
         registry.register_fn(m, name, addr);
     }
 
-    let m6j_kernel_fns: [(&str, usize); 56] = [
+    let m6j_kernel_fns: [(&str, usize); 67] = [
         // Console / Debug / Exceptions (11)
         (
             "GetConsoleScreenBufferInfo",
@@ -446,6 +453,47 @@ pub fn register_win32_extra_exports(registry: &mut ExportRegistry) {
             "GetNativeSystemInfo",
             win64_get_native_system_info as *const () as usize,
         ),
+        ("GetSystemInfo", win64_get_system_info as *const () as usize),
+        (
+            "GetActiveProcessorCount",
+            win64_get_active_processor_count as *const () as usize,
+        ),
+        (
+            "GetMaximumProcessorCount",
+            win64_get_active_processor_count as *const () as usize,
+        ),
+        (
+            "GetActiveProcessorGroupCount",
+            win64_get_active_processor_group_count as *const () as usize,
+        ),
+        (
+            "GetMaximumProcessorGroupCount",
+            win64_get_active_processor_group_count as *const () as usize,
+        ),
+        (
+            "GetCurrentProcessorNumber",
+            win64_get_current_processor_number as *const () as usize,
+        ),
+        (
+            "GetCurrentProcessorNumberEx",
+            win64_get_current_processor_number_ex as *const () as usize,
+        ),
+        (
+            "GetProcessAffinityMask",
+            win64_get_process_affinity_mask as *const () as usize,
+        ),
+        (
+            "SetProcessAffinityMask",
+            win64_set_process_affinity_mask as *const () as usize,
+        ),
+        (
+            "SetThreadIdealProcessor",
+            win64_set_thread_ideal_processor as *const () as usize,
+        ),
+        (
+            "GetThreadIdealProcessorEx",
+            win64_get_thread_ideal_processor_ex as *const () as usize,
+        ),
     ];
     for (name, addr) in m6j_kernel_fns {
         registry.register_fn(m, name, addr);
@@ -486,16 +534,27 @@ pub fn register_win32_extra_exports(registry: &mut ExportRegistry) {
     }
 
     // advapi32.dll & kernelbase.dll registry exports
-    let reg_fns: [(&str, usize); 4] = [
+    let reg_fns: [(&str, usize); 9] = [
         ("RegOpenKeyW", win64_reg_open_key_w as *const () as usize),
+        ("RegOpenKeyA", win64_reg_open_key_a as *const () as usize),
         (
             "RegOpenKeyExW",
             win64_reg_open_key_ex_w as *const () as usize,
         ),
         (
+            "RegOpenKeyExA",
+            win64_reg_open_key_ex_a as *const () as usize,
+        ),
+        (
             "RegQueryValueExW",
             win64_reg_query_value_ex_w as *const () as usize,
         ),
+        (
+            "RegQueryValueExA",
+            win64_reg_query_value_ex_a as *const () as usize,
+        ),
+        ("RegGetValueW", win64_reg_get_value_w as *const () as usize),
+        ("RegGetValueA", win64_reg_get_value_a as *const () as usize),
         ("RegCloseKey", win64_reg_close_key as *const () as usize),
     ];
     for (name, addr) in reg_fns {

@@ -10,12 +10,13 @@ use nyxia_hle::GuestMemoryLedgerSnapshot;
 use nyxia_os::SectionLedgerSnapshot;
 
 use crate::boot_summary::MemoryLedgerSample;
-use crate::perf_hud::ProcessMemoryDetail;
+use crate::perf_hud::{ProcessExtras, ProcessMemoryDetail};
 
 /// Everything one sample is built from.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct LedgerInputs {
     pub(super) process: ProcessMemoryDetail,
+    pub(super) extras: ProcessExtras,
     pub(super) vram: Option<MemoryBudgetUsage>,
     /// Allocations tracked by the host itself, when it reports them.
     pub(super) gpu: Option<HostMemoryStats>,
@@ -25,6 +26,8 @@ pub(super) struct LedgerInputs {
     pub(super) sections: SectionLedgerSnapshot,
     /// Live CPU shadow bytes of mapped buffers.
     pub(super) buffer_cpu_shadow_bytes: u64,
+    /// What reading all of the above took.
+    pub(super) sample_us: u64,
     /// Live Rust allocations by size class.
     pub(super) rust_heap: crate::alloc_stats::Snapshot,
 }
@@ -48,8 +51,15 @@ impl Sample {
     }
 
     /// The stderr line: byte values in MiB (`*_bytes` becomes `*_mb`), zero values left out.
+    /// It opens with `commit_mb`, the private commit charge (which includes video memory the
+    /// driver charges to the process), and `ram_mb`, the working set.
     pub(super) fn line(&self) -> String {
         let mut line = format!("[nyxia-mem] t_ms={}", self.t_ms);
+        for (label, name) in [("commit_mb", "private_bytes"), ("ram_mb", "ws_bytes")] {
+            if let Some((_, value)) = self.values.iter().find(|(n, _)| n == name) {
+                let _ = write!(line, " {label}={}", value >> 20);
+            }
+        }
         if let Some(unexplained) = self.unexplained_bytes {
             let _ = write!(line, " unexplained_mb={}", unexplained / (1 << 20));
         }
@@ -215,6 +225,34 @@ pub(super) fn build_sample(t_ms: u64, i: &LedgerInputs) -> Sample {
     }
     if let Some(gpu) = &i.gpu {
         put_gpu(gpu, &mut put);
+        // Video memory the driver holds for itself: pipelines, command and descriptor pools.
+        if let Some(vram) = i.vram {
+            let ours = gpu
+                .device
+                .block_bytes
+                .saturating_add(gpu.device_host_coherent.block_bytes)
+                .saturating_add(gpu.dedicated_or_placed_heap_bytes);
+            put(
+                "vram_outside_allocations_bytes",
+                vram.device_local_usage.saturating_sub(ours),
+            );
+        }
+    }
+    for (name, value) in [
+        ("ledger_sample_us", Some(i.sample_us)),
+        ("process_thread_count", i.extras.thread_count),
+        (
+            "process_heap_allocated_bytes",
+            i.extras.heap_allocated_bytes,
+        ),
+        (
+            "process_heap_committed_bytes",
+            i.extras.heap_committed_bytes,
+        ),
+    ] {
+        if let Some(value) = value {
+            put(name, value);
+        }
     }
     put_rust_heap(&i.rust_heap, &mut put);
 
@@ -300,6 +338,22 @@ pub(super) fn build_sample(t_ms: u64, i: &LedgerInputs) -> Sample {
         ("inline_tex_no_range_count", inline.without_guest_range),
         ("inline_tex_unbound_count", inline.unbound_entries),
         ("inline_tex_unbound_estimated_bytes", inline.unbound_bytes),
+        (
+            "inline_tex_unbound_unreadable_count",
+            inline.unbound_unreadable_entries,
+        ),
+        (
+            "inline_tex_unbound_unreadable_estimated_bytes",
+            inline.unbound_unreadable_bytes,
+        ),
+        (
+            "inline_tex_inside_resource_count",
+            inline.inside_resource_entries,
+        ),
+        (
+            "inline_tex_inside_resource_estimated_bytes",
+            inline.inside_resource_bytes,
+        ),
         ("inline_tex_linear_count", inline.linear_entries),
         ("inline_tex_linear_estimated_bytes", inline.linear_bytes),
         ("inline_tex_tiled_count", inline.tiled_entries),
@@ -346,6 +400,22 @@ pub(super) fn build_sample(t_ms: u64, i: &LedgerInputs) -> Sample {
             "inline_tex_container_estimated_bytes",
             overlap.container.estimated_bytes,
         ),
+        (
+            "inline_tex_shareable_contained_count",
+            overlap.shareable_contained.count,
+        ),
+        (
+            "inline_tex_shareable_contained_estimated_bytes",
+            overlap.shareable_contained.estimated_bytes,
+        ),
+        (
+            "inline_tex_shareable_identical_count",
+            overlap.shareable_identical.count,
+        ),
+        (
+            "inline_tex_shareable_identical_estimated_bytes",
+            overlap.shareable_identical.estimated_bytes,
+        ),
         ("inline_tex_unreadable_count", inline.unreadable_entries),
         (
             "inline_tex_unreadable_estimated_bytes",
@@ -358,6 +428,9 @@ pub(super) fn build_sample(t_ms: u64, i: &LedgerInputs) -> Sample {
             "shader_cache_raw_in_resolved_spirv_bytes",
             cache.raw_in_resolved_spirv_bytes,
         ),
+        ("pipeline_state_count", d.live_objects.pipeline_states),
+        ("command_list_count", d.live_objects.command_lists),
+        ("command_allocator_count", d.live_objects.command_allocators),
         ("host_texture_count", h.textures.live),
         ("host_image_view_count", h.live_image_views),
         ("xbox_inline_view_count", views.inline_live),
@@ -385,6 +458,10 @@ pub(super) fn build_sample(t_ms: u64, i: &LedgerInputs) -> Sample {
         ("staging_pooled_count", pending.staging_pooled),
         ("staging_pooled_bytes", pending.staging_pooled_bytes),
         ("res_tex_count", res.count),
+        ("res_tex_render_target_count", res.render_target_count),
+        ("res_tex_depth_count", res.depth_stencil_count),
+        ("res_tex_uav_count", res.unordered_access_count),
+        ("res_tex_sampled_only_count", res.sampled_only_count),
         ("res_tex_estimated_bytes", res.estimated_bytes),
         ("res_tex_guest_range_bytes", res.guest_range_bytes),
         ("res_tex_guest_union_bytes", res.guest_union_bytes),

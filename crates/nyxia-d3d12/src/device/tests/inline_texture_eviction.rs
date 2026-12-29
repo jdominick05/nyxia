@@ -15,6 +15,8 @@ use crate::heap::{CpuDescriptorSlot, new_test_heap_entry};
 use crate::queue::ScratchBufferReaper;
 use crate::types::{DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM};
 
+mod idle;
+
 type WriteDescriptorsHook = Box<dyn FnOnce(u32, &[Descriptor]) + Send>;
 
 struct DestroyTrackingHost {
@@ -25,6 +27,8 @@ struct DestroyTrackingHost {
     write_descs: Mutex<Vec<(DescriptorHeapId, u32, Vec<Descriptor>)>>,
     copy_calls: Mutex<Vec<Vec<DescriptorCopy>>>,
     write_hook: Mutex<Option<WriteDescriptorsHook>>,
+    /// The next so many `create_texture` calls fail.
+    fail_creates: std::sync::atomic::AtomicU32,
 }
 
 impl DestroyTrackingHost {
@@ -37,6 +41,7 @@ impl DestroyTrackingHost {
             write_descs: Mutex::new(Vec::new()),
             copy_calls: Mutex::new(Vec::new()),
             write_hook: Mutex::new(None),
+            fail_creates: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -95,6 +100,13 @@ impl HostGpu for DestroyTrackingHost {
     }
 
     fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+        use std::sync::atomic::Ordering::Relaxed;
+        // Only the test thread creates textures.
+        let failures = self.fail_creates.load(Relaxed);
+        if failures > 0 {
+            self.fail_creates.store(failures - 1, Relaxed);
+            return Err(GpuError::OutOfMemory);
+        }
         self.inner.create_texture(desc)
     }
 
@@ -482,6 +494,10 @@ fn eviction_purges_cached_views_and_unregisters_upload_tracker() {
             .live_view_count_for_texture(e1.texture_id),
         1
     );
+    // Registration follows the first upload.
+    dev.state
+        .upload_tracker
+        .flush_first_uploads(&dev.state.host);
     assert_eq!(dev.state.upload_tracker.tracked_inline_count(), 1);
     // Memory ledger: the entry is unbound until a descriptor slot holds one of its views.
     let mut entries = Vec::new();
@@ -510,6 +526,9 @@ fn eviction_purges_cached_views_and_unregisters_upload_tracker() {
         false,
     )
     .expect("e2");
+    dev.state
+        .upload_tracker
+        .flush_first_uploads(&dev.state.host);
     assert_ne!(e1.texture_id, e2.texture_id);
 
     // Memory ledger: the view and its texture move to the retired counts until the reap.
@@ -723,6 +742,10 @@ fn srv_and_uav_inline_textures_stay_distinct_for_upload_tracking() {
     )
     .expect("srv distinct");
     assert_ne!(srv_entry.texture_id, uav_entry.texture_id);
+    // Registration follows the first upload.
+    dev.state
+        .upload_tracker
+        .flush_first_uploads(&dev.state.host);
     assert_eq!(dev.state.upload_tracker.tracked_inline_count(), 1);
 
     // Reverse order (SRV first, then UAV) also stays distinct and tracks only the SRV.
@@ -734,6 +757,9 @@ fn srv_and_uav_inline_textures_stay_distinct_for_upload_tracking() {
         false,
     )
     .expect("srv only");
+    dev.state
+        .upload_tracker
+        .flush_first_uploads(&dev.state.host);
     assert_eq!(dev.state.upload_tracker.tracked_inline_count(), 2);
     let (uav_separate, _, _) = resolve_or_create_xbox_texture(
         &dev.state,
@@ -1174,12 +1200,13 @@ fn eviction_blocks_post_eviction_sync_copy_and_late_write_then_reap_clears_retir
         sync_heap.slots.read().unwrap_or_else(|p| p.into_inner())[0],
         null_slot
     );
+    // The retired token is recorded as judged, so the same one does not differ again.
     assert_eq!(
         sync_heap
             .last_synced
             .lock()
             .unwrap_or_else(|p| p.into_inner())[0],
-        0
+        v1_token[1]
     );
 
     // 2. Post-eviction `CopyDescriptors` on direct mirror (Windows path) must write null_desc and

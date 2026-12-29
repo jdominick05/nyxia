@@ -36,7 +36,7 @@ use super::super::descriptors::{
     write_shader_descriptor, write_shader_descriptor_with_buffer_meta,
     write_shader_descriptor_with_uav_subresource,
 };
-use super::super::resources::resolve_or_create_xbox_texture;
+use super::super::resources::resolve_xbox_texture_for_view;
 use super::super::{DeviceOrigin, ID3D12Device, is_active_device};
 
 struct XboxCreateSamplerXTrace {
@@ -478,13 +478,16 @@ pub(in crate::device) unsafe fn xbox_create_shader_resource_view_x_inner(
                 E_FAIL
             };
         }
-        let (entry, is_inline, uploaded_bytes) = match resolve_or_create_xbox_texture(
+        // `_in_use` keeps idle eviction off the texture until its view is in the slot and
+        // registered.
+        let (_in_use, resolved_tex) = resolve_xbox_texture_for_view(
             &dev.state,
             &res_desc,
             srv_desc.gpu_virtual_address,
             srv_desc.format,
             false,
-        ) {
+        );
+        let (entry, is_inline, uploaded_bytes) = match resolved_tex {
             Ok(resolved_tex) => resolved_tex,
             Err(status) => {
                 emit_trace(
@@ -796,6 +799,7 @@ pub(in crate::device) unsafe fn xbox_create_shader_resource_view_x_inner(
             base_layer,
             layer_count,
         };
+        let view_cost = crate::frame_cost::scope(crate::frame_cost::Category::TextureImageView);
         let view_id = match dev.state.host.create_texture_view(&view_desc) {
             Ok(id) => id,
             Err(err) => {
@@ -815,6 +819,7 @@ pub(in crate::device) unsafe fn xbox_create_shader_resource_view_x_inner(
                 return S_OK;
             }
         };
+        drop(view_cost);
         if !is_inline {
             dev.state
                 .deferred_texture_reaper
@@ -1188,13 +1193,16 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
             }
             return;
         }
-        let (entry, is_inline, _uploaded_bytes) = match resolve_or_create_xbox_texture(
+        // `_in_use` keeps idle eviction off the texture until its view is in the slot and
+        // registered.
+        let (_in_use, resolved_tex) = resolve_xbox_texture_for_view(
             &dev.state,
             &res_desc,
             uav_desc.gpu_virtual_address,
             uav_desc.format,
             true,
-        ) {
+        );
+        let (entry, is_inline, _uploaded_bytes) = match resolved_tex {
             Ok(resolved_tex) => resolved_tex,
             Err(status) => {
                 emit_trace(
@@ -1332,6 +1340,7 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
             base_layer,
             layer_count,
         };
+        let view_cost = crate::frame_cost::scope(crate::frame_cost::Category::TextureImageView);
         let view_id = match dev.state.host.create_texture_view(&view_desc) {
             Ok(id) => id,
             Err(err) => {
@@ -1351,6 +1360,7 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
                 return;
             }
         };
+        drop(view_cost);
         if !is_inline {
             dev.state
                 .deferred_texture_reaper

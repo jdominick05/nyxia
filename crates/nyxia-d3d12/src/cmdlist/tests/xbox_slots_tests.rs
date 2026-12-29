@@ -2539,3 +2539,73 @@ fn xbox_unbounded_psb_bitcast_guard_skips_xbox_and_preserves_desktop() {
     dyn_host.destroy_texture_view(rtv_view);
     dyn_host.destroy_texture(rtv_tex);
 }
+
+#[test]
+fn every_pre_heaps_slot_call_is_counted_by_itself_and_a_reset_clears_the_counts() {
+    let counters = crate::trace::GpuExecutionMilestones::new();
+    for (index, calls) in [1u64, 2, 3, 4, 5].into_iter().enumerate() {
+        for call in 0..calls {
+            assert_eq!(counters.record_xbox_pre_heaps_slot_call(index), call == 0);
+        }
+    }
+    assert!(
+        !counters.record_xbox_pre_heaps_slot_call(5),
+        "no sixth slot"
+    );
+    let snapshot = counters.snapshot();
+    assert_eq!(snapshot.xbox_pre_heaps_slot_calls, [1, 2, 3, 4, 5]);
+    let mut baseline = snapshot;
+    baseline.xbox_pre_heaps_slot_calls = [1, 1, 1, 1, 9];
+    assert_eq!(
+        snapshot.saturating_sub(baseline).xbox_pre_heaps_slot_calls,
+        [0, 1, 2, 3, 0]
+    );
+    counters.reset();
+    assert_eq!(counters.snapshot().xbox_pre_heaps_slot_calls, [0; 5]);
+    assert_eq!(
+        crate::trace::format_xbox_pre_heaps_slot_calls([1, 0, 0, 0, 2]),
+        "[nyxia-d3d12] xbox_pre_heaps_slot_calls slot27=1 slot28=0 slot29=0 slot30=0 slot31=2"
+    );
+}
+
+#[test]
+fn an_xbox_list_counts_the_calls_of_slots_27_to_31() {
+    let cl = new_xbox_command_list(
+        Arc::new(ReplayTestHost::new()),
+        Arc::new(DescriptorRegistry::default()),
+        Arc::new(BufferAddressRegistry::default()),
+        Arc::new(RwLock::new(HashMap::new())),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("xbox cmdlist");
+    let cl_ptr = cl.as_void_ptr();
+    // SAFETY: A live COM object starts with its vtable pointer.
+    let words = unsafe { *(cl_ptr as *const *const usize) };
+    let before = crate::trace::snapshot_gpu_execution_milestones();
+    for slot in 27..=31usize {
+        // SAFETY: Slots `27..=31` of the Xbox vtable hold the pre-heaps stubs, which take
+        // `this` and three register words and dereference none of them.
+        let stub: super::super::vtable::XboxGraphicsCommandListExtensionFn =
+            unsafe { std::mem::transmute(*words.add(slot)) };
+        // SAFETY: As above.
+        assert_eq!(
+            unsafe { stub(cl_ptr, 0, 7, cl_ptr.addr()) },
+            crate::com::E_NOTIMPL
+        );
+    }
+    let counted = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before);
+    // Other tests call these slots too, so each count is at least this call's share.
+    assert!(counted.xbox_pre_heaps_slot_calls.iter().all(|&n| n >= 1));
+
+    use crate::cmdlist::xbox_slots::argument_shape;
+    assert_eq!(argument_shape(0), "null");
+    assert_eq!(argument_shape(7), "small:7");
+    assert_eq!(argument_shape(cl_ptr.addr()), "command_list");
+    assert_eq!(argument_shape(usize::MAX), "other");
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        let heap = vec![0u8; 16];
+        assert_eq!(argument_shape(heap.as_ptr().addr()), "readable_pointer");
+    }
+}
