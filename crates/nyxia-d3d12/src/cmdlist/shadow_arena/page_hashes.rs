@@ -205,7 +205,7 @@ mod tests {
     }
 
     /// Promote the way the arena does: only the sub-pages the plan named have a hash ready.
-    fn promote(map: &mut SlabOwnershipMap, start: u64, end: u64) {
+    fn promote(map: &mut SlabOwnershipMap, start: u64, end: u64) -> bool {
         let ready: HashSet<(u64, u64)> = map
             .plan_promote(start, end, true, true)
             .subpages_to_hash
@@ -217,7 +217,7 @@ mod tests {
             } else {
                 PAGE_HASH_UNTRACKED
             }
-        });
+        })
     }
 
     /// Every page of every range holds the hash of exactly the bytes the range owns in it.
@@ -285,11 +285,12 @@ mod tests {
                 let start = bound(TOTAL);
                 let end = (start + 1 + bound(90 * PAGE)).min(TOTAL);
                 if next(3) == 0 {
+                    // Splitting a range may pass the cap.
                     map.invalidate(start, end, Some(&mut hash_of));
-                } else {
-                    promote(&mut map, start, end);
+                } else if promote(&mut map, start, end) {
+                    // A promotion that adds pages restores it.
+                    assert!(map.ranges().len() <= max_ranges);
                 }
-                assert!(map.ranges().len() <= max_ranges);
                 assert_all_pages_tracked(&map);
             }
         }

@@ -140,6 +140,7 @@ impl ExtentDiag {
         let mut state = self.state();
         state.submits += 1;
         state.bounded_reach_submits += u64::from(bounded_reach);
+        state.changed = true;
     }
 
     /// The line describing everything seen so far.
