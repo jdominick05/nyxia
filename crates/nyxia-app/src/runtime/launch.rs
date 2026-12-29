@@ -500,7 +500,15 @@ impl LaunchSession {
     /// Request pause or resume when safely supported; returns `false` if unsupported.
     pub fn set_paused(&self, paused: bool) -> bool {
         if let Some(flag) = &self.bench_paused {
-            flag.store(paused, Ordering::Release);
+            if paused {
+                flag.store(true, Ordering::Release);
+                self.frame_sink.note_present_pause();
+            } else {
+                // Clear the present anchor before unpausing so the first resumed frame
+                // re-anchors timing instead of recording the pause span as one giant frame.
+                self.frame_sink.note_present_pause();
+                flag.store(false, Ordering::Release);
+            }
             true
         } else {
             false

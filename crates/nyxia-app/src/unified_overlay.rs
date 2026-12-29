@@ -870,6 +870,7 @@ mod tests {
             frame_time_ms: 16.6,
             one_percent_low_fps: 58.0,
             cpu_frame_ms: Some(16.6),
+            dropped_frame_intervals: 0,
             gpu_frame_ms: Some(0.35),
             gpu_util_pct: None,
             dedicated_vram: None,
