@@ -232,8 +232,10 @@ struct XgDesc {
 }
 
 fn xg(registry: &ExportRegistry, desc: &D3D12_RESOURCE_DESC) -> u64 {
-    type CreateFn = unsafe extern "win64" fn(*const XgDesc, *mut *mut c_void) -> i32;
-    type SizeFn = unsafe extern "win64" fn(*mut c_void) -> u64;
+    type CreateFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*const XgDesc, *mut *mut c_void) -> i32);
+    type SizeFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u64);
+    type ReleaseFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32);
     let symbol = ImportSymbol::Name {
         hint: 0,
         name: "XGCreateTextureComputer".to_owned(),
@@ -255,13 +257,20 @@ fn xg(registry: &ExportRegistry, desc: &D3D12_RESOURCE_DESC) -> u64 {
     };
     let mut computer: *mut c_void = std::ptr::null_mut();
     // SAFETY: the export has the public shape; `IXGTextureAddressComputer` keeps `Release` in
-    // slot 1 and `GetResourceSizeBytes` in slot 3.
+    // slot 1 and `GetResourceSizeBytes` in slot 3. It has no `QueryInterface`, so the
+    // `IUnknown` helper must not be used on it: slot 2 is `GetResourceLayout`, which writes
+    // a layout through whatever its second argument register holds.
     unsafe {
         let create = transmute::<usize, CreateFn>(address);
         assert_eq!(create(&xg_desc, &mut computer), S_OK);
         let vtbl = *(computer as *const *const usize);
         let size = transmute::<usize, SizeFn>(*vtbl.add(3))(computer);
-        release(computer);
+        let release_computer = transmute::<usize, ReleaseFn>(*vtbl.add(1));
+        assert_eq!(
+            release_computer(computer),
+            0,
+            "the computer's last reference"
+        );
         size
     }
 }
