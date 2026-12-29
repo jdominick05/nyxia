@@ -9812,6 +9812,10 @@ fn unpack_refuses_an_unset_code_end_that_contradicts_the_header() {
         ("user data entries are counted", changed(0xFC, 1)),
         ("a user data offset is given", changed(0xF0, 0x100)),
         ("only half of the code end is unset", changed(0xEC, 0)),
+        (
+            "only half of the user data offset is unset",
+            changed(0xF4, 0),
+        ),
         ("another code end", changed(0xE8, code_end as u32 + 4)),
         ("no pad after the code", changed(code_end, 0)),
         ("the image ends inside the pad", cut),

@@ -33,10 +33,11 @@ pub(crate) const RAY_REGION_BYTES: u64 = layout::REGION_BYTES as u64;
 pub(crate) const TELEMETRY_ALLOC_BYTES: u64 = RAY_REGION_OFFSET + RAY_REGION_BYTES;
 /// Generation armed when the buffer is created.
 pub(crate) const FIRST_GENERATION: u32 = 1;
-/// Most rays kept per device: every slot of the session's arming and of the arming after each
-/// sampled batch of a capture. Later ones are counted and dropped.
+/// Most rays kept per device: every slot of the session's arming, of the arming at the start of a
+/// capture and of the arming after each of its sampled batches. The last of those is read at the
+/// end. Later rays are counted and dropped.
 pub(crate) const MAX_KEPT_RAYS: usize =
-    layout::MAX_RAYS as usize * (CAPTURE_SAMPLE_BATCHES as usize + 1);
+    layout::MAX_RAYS as usize * (CAPTURE_SAMPLE_BATCHES as usize + 2);
 /// Furthest a first node can be from the descriptor's base for the shader's pointers to be taken
 /// as offsets from that base, which box nodes also hold.
 const MAX_RELATIVE_ROOT_BYTES: u64 = 16 * 1024 * 1024;
@@ -1438,6 +1439,30 @@ mod tests {
         assert_eq!(buf.final_rays().0.len(), 2);
         // The counter block is read as before.
         assert!(buf.readback().is_some());
+    }
+
+    #[test]
+    fn every_arming_of_a_capture_keeps_its_rays() {
+        let host = Arc::new(MockHost::new());
+        let buf = BvhTelemetryBuffer::new_isolated(Arc::clone(&host) as Arc<dyn HostGpu>);
+        assert!(buf.ensure_bda(true).is_some());
+        let fill = |generation: u32| {
+            for ray in 0..layout::MAX_RAYS {
+                write_record(&host, &buf, generation, ray, 0, true);
+            }
+            set_asked(&host, &buf, layout::MAX_RAYS);
+        };
+        fill(1);
+        buf.sample_rays("session", 1);
+        buf.rearm_rays_for_capture(1);
+        for batch in 0..CAPTURE_SAMPLE_BATCHES {
+            fill(batch + 2);
+            buf.sample_rays("capture", u64::from(batch) + 2);
+        }
+        // The rays of the arming after the last batch are read at the end.
+        fill(CAPTURE_SAMPLE_BATCHES + 2);
+        let (rays, dropped) = buf.final_rays();
+        assert_eq!((rays.len(), dropped), (MAX_KEPT_RAYS, 0));
     }
 
     #[test]

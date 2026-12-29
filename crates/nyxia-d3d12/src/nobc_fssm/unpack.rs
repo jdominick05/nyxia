@@ -428,7 +428,7 @@ pub(super) fn has_no_binding_table(raw: &[u8], code_off: usize, computed_end: us
     if code_off < FSSM_USER_DATA_HEADER_BYTES || raw.len() < FSSM_USER_DATA_HEADER_BYTES {
         return false;
     }
-    let unset = [0xE8, 0xEC, 0xF0]
+    let unset = [0xE8, 0xEC, 0xF0, 0xF4]
         .into_iter()
         .all(|at| read_u32_le(raw, at) == FSSM_NO_USER_DATA_OFFSET);
     unset
