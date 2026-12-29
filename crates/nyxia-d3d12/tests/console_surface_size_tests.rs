@@ -28,6 +28,10 @@ use nyxia_hle::{ExportRegistry, ImportSymbol, register_gamecore_exports};
 const RENDER_TARGET: u32 = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
 const UNORDERED_ACCESS: u32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 const R16G16B16A16_FLOAT: DXGI_FORMAT = 10;
+const R32G8X24_TYPELESS: DXGI_FORMAT = 19;
+const D32_FLOAT_S8X24_UINT: DXGI_FORMAT = 20;
+// Public `D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL`.
+const DEPTH_STENCIL: u32 = 0x2;
 const BLOCK_64K: u64 = 0x1_0000;
 
 struct Case {
@@ -103,6 +107,31 @@ fn cases() -> Vec<Case> {
             135 * BLOCK_64K,
         ),
         case("4K linear", uhd, RGBA8, UNORDERED_ACCESS, 0x100, 0x1FB_0000),
+        // A 4-byte depth plane and a 1-byte stencil plane.
+        case(
+            "4K depth and stencil",
+            uhd,
+            R32G8X24_TYPELESS,
+            DEPTH_STENCIL,
+            0,
+            (30 * 17 + 15 * 9) * BLOCK_64K,
+        ),
+        case(
+            "1440p depth and stencil",
+            qhd,
+            D32_FLOAT_S8X24_UINT,
+            DEPTH_STENCIL,
+            0,
+            (20 * 12 + 10 * 6) * BLOCK_64K,
+        ),
+        case(
+            "small depth and stencil",
+            (64, 64),
+            D32_FLOAT_S8X24_UINT,
+            DEPTH_STENCIL,
+            0,
+            2 * BLOCK_64K,
+        ),
     ]
 }
 

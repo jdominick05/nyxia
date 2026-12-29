@@ -985,29 +985,45 @@ mod tests {
         // enqueue pending callbacks, then call WaitForThreadpoolWorkCallbacks(pwk, 1).
         struct GateState {
             started: AtomicUsize,
-            gate: Mutex<bool>,
-            gate_cv: Condvar,
+            gate: Arc<nyxia_os::test_wait::BoundedGate>,
+        }
+        struct DrainGateGuard {
+            gate: Arc<nyxia_os::test_wait::BoundedGate>,
+            work: usize,
+        }
+        impl Drop for DrainGateGuard {
+            fn drop(&mut self) {
+                self.gate.release();
+                let work = self.work;
+                let _ = wait_with_timeout(Duration::from_secs(5), move || {
+                    win64_wait_for_threadpool_work_callbacks(work, 0);
+                });
+                win64_close_threadpool_work(self.work);
+            }
         }
         nyxia_guest_fn! {
             unsafe extern "win64" fn gate_cb(_inst: usize, ctx: usize, _work: usize) {
                 let g = unsafe { &*(ctx as *const GateState) };
                 g.started.fetch_add(1, Ordering::AcqRel);
-                let mut open = g.gate.lock().unwrap_or_else(|e| e.into_inner());
-                while !*open {
-                    open = g.gate_cv.wait(open).unwrap_or_else(|e| e.into_inner());
-                }
+                let _ = g.gate.wait_timeout(nyxia_os::test_wait::DEFAULT_TIMEOUT);
             }
         }
+        let gate_signal = nyxia_os::test_wait::BoundedGate::new();
         let gate = Arc::new(GateState {
             started: AtomicUsize::new(0),
-            gate: Mutex::new(false),
-            gate_cv: Condvar::new(),
+            gate: Arc::clone(&gate_signal),
         });
         let gate_work = win64_create_threadpool_work(
             gate_cb as *const () as usize,
             Arc::as_ptr(&gate) as usize,
             std::ptr::null(),
         );
+        // Declared after `gate` so unwinding opens the gate and drains `gate_work` before
+        // `gate` is freed, preventing both global-pool hangs and raw-pointer UAF.
+        let _drain_gate = DrainGateGuard {
+            gate: Arc::clone(&gate_signal),
+            work: gate_work,
+        };
         for _ in 0..max_workers {
             win64_submit_threadpool_work(gate_work);
         }
@@ -1039,11 +1055,7 @@ mod tests {
         // Give WaitForThreadpoolWorkCallbacks(cancel=1) a moment to flip cancelled/generation
         // before releasing the gate so all 32 queued items observe cancellation at dequeue.
         std::thread::sleep(Duration::from_millis(20));
-        {
-            let mut open = gate.gate.lock().unwrap_or_else(|e| e.into_inner());
-            *open = true;
-            gate.gate_cv.notify_all();
-        }
+        gate_signal.release();
         assert!(
             wait_with_timeout(Duration::from_secs(5), move || {
                 waiter.join().unwrap();
@@ -1058,7 +1070,7 @@ mod tests {
         );
 
         win64_close_threadpool_work(cancel_work);
-        win64_close_threadpool_work(gate_work);
+        drop(_drain_gate);
         win64_close_threadpool_work(work);
     }
 }

@@ -13043,7 +13043,7 @@ fn shadow_arena_1095_presubmit_flush_ordering_single_and_multi_cl_batches() {
 
 #[test]
 fn shadow_arena_1095_concurrent_queue_serialization_retired_slab_and_fail_closed() {
-    use std::sync::Barrier as StdBarrier;
+    use nyxia_os::test_wait::{BoundedGate, DEFAULT_TIMEOUT};
 
     let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
         .lock()
@@ -13083,8 +13083,9 @@ fn shadow_arena_1095_concurrent_queue_serialization_retired_slab_and_fail_closed
         )
         .expect("promote")
     );
-    let q1_entered = Arc::new(StdBarrier::new(2));
-    let q1_release = Arc::new(StdBarrier::new(2));
+    let q1_entered = BoundedGate::new();
+    let q1_release = BoundedGate::new();
+    let _release_q1 = q1_release.release_guard();
     let q1_done = Arc::new(AtomicBool::new(false));
     let q2_finished_after_q1 = Arc::new(AtomicBool::new(false));
 
@@ -13095,8 +13096,8 @@ fn shadow_arena_1095_concurrent_queue_serialization_retired_slab_and_fail_closed
     let done1 = Arc::clone(&q1_done);
     let t1 = std::thread::spawn(move || {
         sa1.flush_pending_pre_submit_copies(&*host1, |cmd, _timeout| {
-            entered1.wait();
-            release1.wait();
+            entered1.release();
+            let _ = release1.wait_timeout(DEFAULT_TIMEOUT);
             done1.store(true, Ordering::Release);
             host1.destroy_command_list(cmd);
             Ok(())
@@ -13104,7 +13105,7 @@ fn shadow_arena_1095_concurrent_queue_serialization_retired_slab_and_fail_closed
         .expect("q1 flush");
     });
 
-    q1_entered.wait();
+    q1_entered.wait("queue 1 entered pre-submit copy flush");
     // Queue 1 drained the Vec, yet `has_pending_pre_submit_copies()` MUST remain `true`!
     assert!(sa.has_pending_pre_submit_copies());
 
@@ -13125,7 +13126,7 @@ fn shadow_arena_1095_concurrent_queue_serialization_retired_slab_and_fail_closed
 
     std::thread::sleep(std::time::Duration::from_millis(25));
     assert!(!q1_done.load(Ordering::Acquire));
-    q1_release.wait();
+    q1_release.release();
     t1.join().unwrap();
     t2.join().unwrap();
     assert!(
@@ -15892,21 +15893,22 @@ fn shadow_arena_extent_diag_reports_a_destination_of_unknown_extent() {
 fn walks_asked_for_at_once_are_one_walk_and_a_later_epoch_gets_its_own() {
     use crate::cmdlist::shadow_arena::PromoteMode;
     use crate::exports::{GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation};
-    use std::sync::atomic::AtomicBool;
+    use nyxia_os::test_wait::{BoundedGate, DEFAULT_TIMEOUT, wait_until};
 
     struct OkPin;
     impl GuestMemoryPin for OkPin {}
-    /// Counts pins, and holds the thread that pins while the gate is shut.
+    /// Counts pins, and holds the thread that pins while a gate is installed.
     #[derive(Default)]
     struct GatePinner {
         pins: AtomicUsize,
-        shut: AtomicBool,
+        gate: Mutex<Option<Arc<BoundedGate>>>,
     }
     impl GuestMemoryPinner for GatePinner {
         fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
             self.pins.fetch_add(1, Ordering::SeqCst);
-            while self.shut.load(Ordering::SeqCst) {
-                std::thread::yield_now();
+            let gate = self.gate.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            if let Some(gate) = gate {
+                let _ = gate.wait_timeout(DEFAULT_TIMEOUT);
             }
             Some(Box::new(OkPin))
         }
@@ -15970,13 +15972,14 @@ fn walks_asked_for_at_once_are_one_walk_and_a_later_epoch_gets_its_own() {
     for later_epoch in [false, true] {
         let before = pins();
         arena.advance_reconcile_epoch();
-        pinner.shut.store(true, Ordering::SeqCst);
-        // Checked after the scope: a panic in it would leave the walker spinning at the shut gate.
+        let pin_gate = BoundedGate::new();
+        *pinner.gate.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(&pin_gate));
         let while_shut = std::thread::scope(|scope| {
+            let _release_pin = pin_gate.release_guard();
             scope.spawn(|| arena.reconcile_coherent_cpu_writes());
-            while pins() == before {
-                std::thread::yield_now();
-            }
+            wait_until(DEFAULT_TIMEOUT, "walker reaches first pin", || {
+                pins() > before
+            });
             if later_epoch {
                 arena.advance_reconcile_epoch();
             }
@@ -15985,7 +15988,8 @@ fn walks_asked_for_at_once_are_one_walk_and_a_later_epoch_gets_its_own() {
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
             let while_shut = pins() - before;
-            pinner.shut.store(false, Ordering::SeqCst);
+            *pinner.gate.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            pin_gate.release();
             while_shut
         });
         assert_eq!(while_shut, 1, "the others wait for the walk");

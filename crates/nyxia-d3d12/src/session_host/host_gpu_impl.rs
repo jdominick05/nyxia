@@ -30,7 +30,7 @@ use gantry_host_api::{
 };
 
 use super::counters::{BufferResidencyKind, ResourceTracker, estimate_texture_bytes};
-use super::{ActiveMapping, MappingKey, SessionHostGpu};
+use super::{ActiveMapping, CLOSED_PROBE_FENCE, MappingKey, SessionHostGpu};
 use crate::frame_cost::{self, Breakdown, Category, gpu::SpanKind};
 
 /// Tell the frame accounting when the host reports a lost device.
@@ -729,6 +729,9 @@ impl HostGpu for SessionHostGpu {
     }
 
     fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+        if fence == CLOSED_PROBE_FENCE && self.inner_arc().is_none() {
+            return Err(GpuError::DeviceLost);
+        }
         noting_device_loss(self.require_inner("fence_value")?.fence_value(fence))
     }
 

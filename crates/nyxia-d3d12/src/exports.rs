@@ -1357,13 +1357,20 @@ pub unsafe extern "win64" fn win64_d3d12_create_root_signature_deserializer(
     }
     // SAFETY: Checked non-null.
     unsafe { *pp_root_signature_deserializer = std::ptr::null_mut() };
-    if p_src_data.is_null() || src_data_size_in_bytes == 0 {
+    if p_src_data.is_null()
+        || src_data_size_in_bytes == 0
+        || src_data_size_in_bytes > isize::MAX as usize
+    {
         return E_INVALIDARG;
     }
     // SAFETY: Caller guarantees `p_src_data` has `src_data_size_in_bytes` readable bytes.
     let bytes =
         unsafe { std::slice::from_raw_parts(p_src_data.cast::<u8>(), src_data_size_in_bytes) };
-    let Some(deser) = create_root_signature_deserializer(bytes) else {
+    let Some(deser) = create_root_signature_deserializer(bytes).or_else(|| {
+        crate::root_sig_container::transcode_dxbc_rts0_to_nyrs_blob(bytes)
+            .ok()
+            .and_then(|nyrs_blob| create_root_signature_deserializer(&nyrs_blob))
+    }) else {
         return E_INVALIDARG;
     };
     if !riid.is_null() {
@@ -1413,13 +1420,20 @@ pub unsafe extern "win64" fn win64_d3d12_create_versioned_root_signature_deseria
     }
     // SAFETY: Checked non-null.
     unsafe { *pp_root_signature_deserializer = std::ptr::null_mut() };
-    if p_src_data.is_null() || src_data_size_in_bytes == 0 {
+    if p_src_data.is_null()
+        || src_data_size_in_bytes == 0
+        || src_data_size_in_bytes > isize::MAX as usize
+    {
         return E_INVALIDARG;
     }
     // SAFETY: Caller guarantees `p_src_data` has `src_data_size_in_bytes` readable bytes.
     let bytes =
         unsafe { std::slice::from_raw_parts(p_src_data.cast::<u8>(), src_data_size_in_bytes) };
-    let Some(deser) = create_versioned_root_signature_deserializer(bytes) else {
+    let Some(deser) = create_versioned_root_signature_deserializer(bytes).or_else(|| {
+        crate::root_sig_container::transcode_dxbc_rts0_to_nyrs_blob(bytes)
+            .ok()
+            .and_then(|nyrs_blob| create_versioned_root_signature_deserializer(&nyrs_blob))
+    }) else {
         return E_INVALIDARG;
     };
     if !riid.is_null() {
@@ -1836,5 +1850,115 @@ mod tests {
             .count();
         assert_eq!(allowed, ROOT_SIG_TRACE_CAP as usize);
         assert_eq!(counter.load(Ordering::Relaxed), ROOT_SIG_TRACE_CAP);
+    }
+
+    #[test]
+    fn root_signature_deserializers_accept_dxbc_rts0_containers() {
+        use crate::root_sig::{
+            ID3D12VersionedRootSignatureDeserializer,
+            IID_ID3D12VERSIONED_ROOT_SIGNATURE_DESERIALIZER,
+        };
+        use crate::root_sig_container::{DXBC_CONTAINER_MAGIC, RTS0_FOURCC};
+        use crate::types::{
+            D3D_ROOT_SIGNATURE_VERSION_1_1,
+            D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+        };
+
+        // Hand-built v1.1 RTS0 part: 1 RootConstants param (b2, space1, 4 dwords, PIXEL) + 0 samplers.
+        const D3D12_SHADER_VISIBILITY_PIXEL: u32 = 5;
+        let mut rts0 = Vec::new();
+        rts0.extend_from_slice(&D3D_ROOT_SIGNATURE_VERSION_1_1.to_le_bytes());
+        rts0.extend_from_slice(&1u32.to_le_bytes()); // num_parameters
+        rts0.extend_from_slice(&24u32.to_le_bytes()); // parameters_offset
+        rts0.extend_from_slice(&0u32.to_le_bytes()); // num_static_samplers
+        rts0.extend_from_slice(&48u32.to_le_bytes()); // static_samplers_offset
+        rts0.extend_from_slice(
+            &D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT.to_le_bytes(),
+        );
+        // RootParameterHeader (12 bytes at offset 24): type=1 (Constants), vis=5 (Pixel), off=36.
+        rts0.extend_from_slice(&D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS.to_le_bytes());
+        rts0.extend_from_slice(&D3D12_SHADER_VISIBILITY_PIXEL.to_le_bytes());
+        rts0.extend_from_slice(&36u32.to_le_bytes());
+        // RootConstants (12 bytes at offset 36): reg=2, space=1, count=4.
+        rts0.extend_from_slice(&2u32.to_le_bytes());
+        rts0.extend_from_slice(&1u32.to_le_bytes());
+        rts0.extend_from_slice(&4u32.to_le_bytes());
+
+        // Wrap alongside a synthetic DXIL chunk inside a DXBC container.
+        let fake_dxil = [0xAAu8; 16];
+        let part0_off = 32 + 2 * 4;
+        let part1_off = part0_off + 8 + fake_dxil.len();
+        let total_size = part1_off + 8 + rts0.len();
+        let mut container = Vec::with_capacity(total_size);
+        container.extend_from_slice(&DXBC_CONTAINER_MAGIC);
+        container.extend_from_slice(&[0u8; 16]);
+        container.extend_from_slice(&1u16.to_le_bytes());
+        container.extend_from_slice(&0u16.to_le_bytes());
+        container.extend_from_slice(&(total_size as u32).to_le_bytes());
+        container.extend_from_slice(&2u32.to_le_bytes());
+        container.extend_from_slice(&(part0_off as u32).to_le_bytes());
+        container.extend_from_slice(&(part1_off as u32).to_le_bytes());
+        container.extend_from_slice(b"DXIL");
+        container.extend_from_slice(&(fake_dxil.len() as u32).to_le_bytes());
+        container.extend_from_slice(&fake_dxil);
+        container.extend_from_slice(&RTS0_FOURCC);
+        container.extend_from_slice(&(rts0.len() as u32).to_le_bytes());
+        container.extend_from_slice(&rts0);
+
+        let mut deser_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                win64_d3d12_create_root_signature_deserializer(
+                    container.as_ptr().cast::<c_void>(),
+                    container.len(),
+                    &IID_ID3D12ROOT_SIGNATURE_DESERIALIZER,
+                    &mut deser_ptr,
+                )
+            },
+            S_OK
+        );
+        assert!(!deser_ptr.is_null());
+        unsafe {
+            let deser = deser_ptr as *mut ID3D12RootSignatureDeserializer;
+            let desc = &*((*(*deser).vtbl).get_root_signature_desc)(deser_ptr);
+            assert_eq!(desc.num_parameters, 1);
+            assert_eq!(
+                desc.flags,
+                D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+            );
+            let p = &*desc.p_parameters;
+            assert_eq!(p.parameter_type, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS);
+            assert_eq!(p.shader_visibility, D3D12_SHADER_VISIBILITY_PIXEL);
+            assert_eq!(p.u.constants.shader_register, 2);
+            assert_eq!(p.u.constants.register_space, 1);
+            assert_eq!(p.u.constants.num_32bit_values, 4);
+            ((*(*deser).vtbl).unknown.release)(deser_ptr);
+        }
+
+        let mut vdeser_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                win64_d3d12_create_versioned_root_signature_deserializer(
+                    container.as_ptr().cast::<c_void>(),
+                    container.len(),
+                    &IID_ID3D12VERSIONED_ROOT_SIGNATURE_DESERIALIZER,
+                    &mut vdeser_ptr,
+                )
+            },
+            S_OK
+        );
+        assert!(!vdeser_ptr.is_null());
+        unsafe {
+            let vdeser = vdeser_ptr as *mut ID3D12VersionedRootSignatureDeserializer;
+            let unconv = &*((*(*vdeser).vtbl).get_unconverted_root_signature_desc)(vdeser_ptr);
+            assert_eq!(unconv.version, D3D_ROOT_SIGNATURE_VERSION_1_1);
+            assert_eq!(unconv.u.desc_1_1.num_parameters, 1);
+            let p = &*unconv.u.desc_1_1.p_parameters;
+            assert_eq!(p.shader_visibility, D3D12_SHADER_VISIBILITY_PIXEL);
+            assert_eq!(p.u.constants.shader_register, 2);
+            assert_eq!(p.u.constants.register_space, 1);
+            assert_eq!(p.u.constants.num_32bit_values, 4);
+            ((*(*vdeser).vtbl).unknown.release)(vdeser_ptr);
+        }
     }
 }

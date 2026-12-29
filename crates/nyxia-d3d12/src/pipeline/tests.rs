@@ -4394,7 +4394,7 @@ fn deferred_test_template(
 
 #[test]
 fn variants_lock_is_not_held_across_host_create_and_same_topology_is_single_flight() {
-    use std::sync::Condvar;
+    use nyxia_os::test_wait::{BoundedGate, DEFAULT_TIMEOUT};
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -4406,7 +4406,8 @@ fn variants_lock_is_not_held_across_host_create_and_same_topology_is_single_flig
     let tmpl = Arc::new(deferred_test_template(&host_arc, rs_id));
 
     // Block the TriangleStrip host create until released, signalling when it is entered.
-    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let gate = BoundedGate::new();
+    let _release_on_unwind = gate.release_guard();
     let (entered_tx, entered_rx) = mpsc::channel::<()>();
     let entered_tx = Mutex::new(entered_tx);
     let hook_gate = Arc::clone(&gate);
@@ -4415,11 +4416,7 @@ fn variants_lock_is_not_held_across_host_create_and_same_topology_is_single_flig
             return;
         }
         let _ = entered_tx.lock().unwrap().send(());
-        let (lock, cv) = &*hook_gate;
-        let mut released = lock.lock().unwrap();
-        while !*released {
-            released = cv.wait(released).unwrap();
-        }
+        let _ = hook_gate.wait_timeout(DEFAULT_TIMEOUT);
     });
     *host.plain_create_hook.lock().unwrap() = Some(hook);
 
@@ -4459,11 +4456,7 @@ fn variants_lock_is_not_held_across_host_create_and_same_topology_is_single_flig
     assert_eq!(line, line_again);
 
     std::thread::sleep(Duration::from_millis(50));
-    {
-        let (lock, cv) = &*gate;
-        *lock.lock().unwrap() = true;
-        cv.notify_all();
-    }
+    gate.release();
     let strip_a = leader.join().unwrap();
     let strip_b = waiter.join().unwrap();
     assert_eq!(strip_a, strip_b);

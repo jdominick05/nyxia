@@ -1,16 +1,20 @@
-//! Windows (`windows-sys`) implementations of [`HostMemory`], [`PageWatch`], and [`HostClock`].
+//! Windows (`windows-sys`) implementations of [`HostMemory`], [`PageWatch`],
+//! [`HostClock`], and [`SignedLibraryLoader`].
 //!
 //! [`HostMemory`]: crate::memory::HostMemory
 //! [`PageWatch`]: crate::watch::PageWatch
 //! [`HostClock`]: crate::clock::HostClock
+//! [`SignedLibraryLoader`]: crate::library::SignedLibraryLoader
 
 mod clock;
+mod library;
 mod memory;
 #[cfg(test)]
 mod tests;
 mod watch;
 
 pub use clock::{HighResTimerGuard, WindowsClock};
+pub use library::WindowsSignedLibraryLoader;
 pub use memory::WindowsMemory;
 pub(crate) use memory::WindowsPhysicalSection;
 pub use watch::WindowsPageWatch;

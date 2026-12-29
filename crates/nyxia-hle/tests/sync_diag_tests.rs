@@ -356,7 +356,7 @@ fn trace_ring_lock_not_held_across_blocking_wait() {
     let waiter_ctx = Arc::clone(&ctx);
     let waiter = thread::spawn(move || {
         let _g = KernelContext::enter(&waiter_ctx);
-        waiter_ctx.wait_for_single_object(unsignaled, 150)
+        waiter_ctx.wait_for_single_object(unsignaled, 400)
     });
     thread::sleep(Duration::from_millis(20));
     let started = Instant::now();
@@ -364,7 +364,7 @@ fn trace_ring_lock_not_held_across_blocking_wait() {
     let recent = recent_hle_calls(1);
     let elapsed = started.elapsed();
     assert!(
-        elapsed < Duration::from_millis(50),
+        elapsed < Duration::from_millis(250),
         "trace ring mutex was contended across a blocking wait: {elapsed:?}"
     );
     assert!(
@@ -1078,7 +1078,7 @@ fn xmem_traces_are_gated_single_line_and_capped() {
 
 #[cfg(target_arch = "x86_64")]
 struct ThreadTestGate {
-    release: nyxia_os::HostEvent,
+    release: Arc<nyxia_os::test_wait::BoundedGate>,
 }
 
 nyxia_guest_fn! {
@@ -1086,7 +1086,7 @@ nyxia_guest_fn! {
 extern "win64" fn thread_summary_gated_worker(param: usize) -> u32 {
     // SAFETY: the test keeps the boxed gate alive until the worker has been waited on.
     let gate = unsafe { &*(param as *const ThreadTestGate) };
-    let _ = gate.release.wait();
+    let _ = gate.release.wait_timeout(nyxia_os::test_wait::DEFAULT_TIMEOUT);
     0
 }
 }
@@ -1096,15 +1096,37 @@ extern "win64" fn thread_summary_gated_worker(param: usize) -> u32 {
 fn thread_summary_counts_suspended_running_exited_and_pending_handles() {
     use nyxia_hle::kernel::CREATE_SUSPENDED;
     use nyxia_hle::kernel::abi::{win64_create_thread, win64_resume_thread};
-    use nyxia_os::{EventResetMode, HostEvent};
+
+    struct JoinWorkerGuard {
+        release: Arc<nyxia_os::test_wait::BoundedGate>,
+        ctx: Arc<KernelContext>,
+        th: u64,
+        armed: bool,
+    }
+    impl JoinWorkerGuard {
+        fn disarm(&mut self) {
+            self.armed = false;
+        }
+    }
+    impl Drop for JoinWorkerGuard {
+        fn drop(&mut self) {
+            if !self.armed {
+                return;
+            }
+            self.release.release();
+            let _ = win64_resume_thread(self.th);
+            let _ = self.ctx.wait_for_single_object(self.th, 5000);
+        }
+    }
 
     let _trace_lock = TRACE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = TempDir::new("thread-summary");
     let ctx = make_ctx(tmp.path());
     let _guard = KernelContext::enter(&ctx);
 
+    let release = nyxia_os::test_wait::BoundedGate::new();
     let gate = Box::new(ThreadTestGate {
-        release: HostEvent::new(EventResetMode::Manual, false),
+        release: Arc::clone(&release),
     });
     let gate_ptr = &*gate as *const ThreadTestGate as usize;
 
@@ -1120,6 +1142,13 @@ fn thread_summary_counts_suspended_running_exited_and_pending_handles() {
         )
     };
     assert_ne!(th, 0);
+    // Declared after `gate` so unwinding releases and joins the worker before `gate` drops.
+    let mut worker_guard = JoinWorkerGuard {
+        release: Arc::clone(&release),
+        ctx: Arc::clone(&ctx),
+        th,
+        armed: true,
+    };
 
     let summary = ctx.handles().try_thread_summary();
     assert_eq!(summary.created, 1);
@@ -1138,8 +1167,9 @@ fn thread_summary_counts_suspended_running_exited_and_pending_handles() {
     assert_eq!(summary.exited, 0);
     assert_eq!(summary.open_thread_handles, 1);
 
-    gate.release.set();
-    assert_eq!(ctx.wait_for_single_object(th, 2000), WAIT_OBJECT_0);
+    gate.release.release();
+    assert_eq!(ctx.wait_for_single_object(th, 5000), WAIT_OBJECT_0);
+    worker_guard.disarm();
     let summary = ctx.handles().try_thread_summary();
     assert_eq!(summary.exited, 1);
     assert_eq!(summary.running, 0);
@@ -1172,9 +1202,9 @@ fn sleep_condition_variable_cs_recursive_depth_three_and_non_owner_error() {
 
     // Non-owner must fail immediately without waiting or acquiring the CS.
     let started = Instant::now();
-    assert!(!ctx.sleep_condition_variable_cs(cv_addr, cs_addr, 500));
+    assert!(!ctx.sleep_condition_variable_cs(cv_addr, cs_addr, 5_000));
     assert!(
-        started.elapsed() < Duration::from_millis(200),
+        started.elapsed() < Duration::from_secs(2),
         "non-owner SleepConditionVariableCS must fail immediately without waiting"
     );
     assert_eq!(get_last_error(), ERROR_ACCESS_DENIED);

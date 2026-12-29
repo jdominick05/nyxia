@@ -102,22 +102,22 @@ fn the_drain_worker_leaves_one_context_before_it_joins_another() {
 #[test]
 fn the_drain_worker_detaches_from_a_context_that_ends_with_its_batch() {
     use crate::kernel::worker_tls_probe::{mark, sent_to};
+    use nyxia_os::test_wait::{BoundedGate, DEFAULT_TIMEOUT};
+
     let _tlock = lock_and_reset_telemetry_for_test();
     let (ctx, temp_dir, file_ptr) = make_test_kernel_and_file("worker-last", b"x");
     let queue_ptr = make_test_queue(QueueFlavor::Xbox);
-    let (running, started) = std::sync::mpsc::channel();
-    let (go_on, may_go_on) = std::sync::mpsc::channel();
-    let may_go_on = Mutex::new(may_go_on);
+    let started = BoundedGate::new();
+    let go_on = BoundedGate::new();
+    let _release_worker = go_on.release_guard();
+    let started_cb = Arc::clone(&started);
+    let go_on_cb = Arc::clone(&go_on);
     let (fence_ptr, _log) = make_mock_fence(
         &MOCK_FENCE_VTBL,
         S_OK,
         Some(Box::new(move |_| {
-            running.send(()).unwrap();
-            may_go_on
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .recv()
-                .unwrap();
+            started_cb.release();
+            let _ = go_on_cb.wait_timeout(DEFAULT_TIMEOUT);
         })),
     );
     let context = Arc::downgrade(&ctx);
@@ -129,11 +129,11 @@ fn the_drain_worker_detaches_from_a_context_that_ends_with_its_batch() {
             queue_enqueue_signal(queue_ptr, fence_ptr, 1);
             queue_submit(queue_ptr);
         }
-        started.recv().unwrap();
+        started.wait("drain worker entered mock fence callback");
         // The test lets go while the batch runs: the worker holds the last reference.
         assert_eq!(file_release(file_ptr), 0);
         drop(ctx);
-        go_on.send(()).unwrap();
+        go_on.release();
         wait_queue_idle(queue_ptr);
         assert_eq!(context.strong_count(), 0, "an idle worker holds no context");
         assert_eq!(sent_to(from, context.as_ptr()), [true, false]);

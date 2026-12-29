@@ -14,7 +14,7 @@ use crate::config::{
     self, ConfigStorageStatus, GameSaveConfig, LibraryViewMode, NyxiaConfig,
     resolve_portable_config_path,
 };
-use crate::game_window::{LaunchRequest, finalize_cli_launch_on_close};
+use crate::game_window::{LaunchRequest, finalize_cli_launch_on_close, flush_caches_before_exit};
 use crate::jobs::{JobCompletion, JobManager};
 use crate::library::{LibraryKindFilter, VerifyStatus, synthetic_showcase_entries};
 use crate::native_surface::PendingSurfaceDestroy;
@@ -254,7 +254,7 @@ impl NyxiaApp {
             pending_restarts: Vec::new(),
             next_session_id: 1,
             ffx_probe: FidelityFxProbeStatus::MissingSdk {
-                searched_dirs: vec![PathBuf::from("./fidelityfx")],
+                searched_dir: Some(PathBuf::from("./fidelityfx")),
             },
             art_cache_dir: PathBuf::from("./art-cache"),
             art_textures: HashMap::new(),
@@ -690,10 +690,14 @@ impl Drop for NyxiaApp {
                 surface.detach_to_hidden_popup();
             }
             win.readback_guard = None;
+            win.session.note_stop_reason("app_exit");
+            // The app is closing: the process ends under whatever the title still runs.
+            win.session.frame_sink.request_exit();
             if win.launch_cli.is_some() {
                 finalize_cli_launch_on_close(&mut win, false);
             } else {
                 win.session.stop();
+                flush_caches_before_exit(&win.session);
             }
             if let Some(surface) = win.native_surface.take() {
                 self.pending_surface_destroys
