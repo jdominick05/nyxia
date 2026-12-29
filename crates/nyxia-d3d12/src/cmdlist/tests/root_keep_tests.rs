@@ -475,22 +475,37 @@ fn a_redundant_set_over_live_bindings_is_counted_per_phase() {
 }
 
 #[test]
-fn a_multi_argument_signature_is_described_by_its_argument_kinds_only() {
+fn a_multi_argument_signature_is_logged_once_per_layout_with_its_indices() {
+    use crate::cmdlist::indirect::MultiArgLog;
     use crate::command_signature::IndirectArgumentDesc as Argument;
-    let line = crate::cmdlist::indirect::multi_arg_line(&[
-        Argument::Constant {
-            root_parameter_index: 7,
-            dest_offset_in_32bit_values: 3,
-            num_32bit_values_to_set: 2,
-        },
-        Argument::UnorderedAccessView {
-            root_parameter_index: 9,
-        },
-        Argument::Dispatch,
-    ]);
+    let layout = |root_parameter_index| {
+        [
+            Argument::Constant {
+                root_parameter_index,
+                dest_offset_in_32bit_values: 3,
+                num_32bit_values_to_set: 2,
+            },
+            Argument::VertexBufferView { slot: 1 },
+            Argument::UnorderedAccessView {
+                root_parameter_index: 9,
+            },
+            Argument::Dispatch,
+        ]
+    };
+    let log = MultiArgLog::default();
     assert_eq!(
-        line,
-        "[nyxia-d3d12] execute_indirect_multi_arg args=3 \
-         kinds=constant,unordered_access_view,dispatch"
+        log.claim(&layout(7)).as_deref(),
+        Some(
+            "[nyxia-d3d12] execute_indirect_multi_arg args=4 \
+             layout=constant(param=7,offset=3,count=2),vertex_buffer_view(slot=1),\
+             unordered_access_view(param=9),dispatch"
+        )
     );
+    assert_eq!(log.claim(&layout(7)), None);
+    // The same kinds with another index are another layout.
+    assert!(log.claim(&layout(8)).is_some());
+
+    let claimed = (0..100).filter_map(|index| log.claim(&layout(100 + index)));
+    assert_eq!(claimed.count(), 64 - 2, "64 layouts in all");
+    assert_eq!(log.claim(&layout(1000)), None);
 }
