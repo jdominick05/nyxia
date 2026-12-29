@@ -9756,3 +9756,74 @@ fn compute_wave64_loop_pc_ptr_dead_forward_vgpr_phi_closure() {
         "expected 'pc pointer read as data' refusal, got: {msg}"
     );
 }
+
+/// A shader that binds nothing has no binding table: the table offset at `+0xE8` is unset, and
+/// after the code come its `s_code_end` pad and further sections.
+fn build_fssm_image_without_binding_table(isa_words: &[u32]) -> Vec<u8> {
+    const UNSET: [u8; 4] = 0xDEAD_BEEFu32.to_le_bytes();
+    let isa = words_to_bytes(isa_words);
+    let code_off = 0x100usize;
+    let code_end = code_off + isa.len();
+    // The pad and a trailing section.
+    let total_len = code_end + 16 + 32;
+    let mut raw = vec![0u8; total_len];
+    raw[0x00..0x04].copy_from_slice(&FSSM_MAGIC);
+    raw[0x04..0x08].copy_from_slice(&FSSM_VERSION.to_le_bytes());
+    raw[0x08..0x0C].copy_from_slice(&((total_len - 16) as u32).to_le_bytes());
+    raw[0x10..0x14].copy_from_slice(&6u32.to_le_bytes());
+    raw[0xC0..0xC4].copy_from_slice(&(code_off as u32).to_le_bytes());
+    raw[0xC8..0xCC].copy_from_slice(&(isa.len() as u32).to_le_bytes());
+    for at in [0xE8, 0xEC, 0xF0, 0xF4] {
+        raw[at..at + 4].copy_from_slice(&UNSET);
+    }
+    raw[code_off..code_end].copy_from_slice(&isa);
+    for word in raw[code_end..code_end + 16].chunks_exact_mut(4) {
+        word.copy_from_slice(&S_CODE_END.to_le_bytes());
+    }
+    raw
+}
+
+#[test]
+fn unpack_accepts_a_shader_without_a_binding_table() {
+    let isa = [vop1(1, 0, 128), S_ENDPGM];
+    let image = build_fssm_image_without_binding_table(&isa);
+    let unpacked = unpack_nobc_fssm(&wrap_fssm_in_nobc_dxil(1, &image)).expect("unpack");
+    assert_eq!(unpacked.code_end, 0x100 + isa.len() * 4);
+    assert_eq!(unpacked.isa, words_to_bytes(&isa));
+    assert!(unpacked.user_data.is_empty());
+    assert!(unpacked.table1.is_empty());
+}
+
+#[test]
+fn unpack_refuses_an_unset_code_end_that_contradicts_the_header() {
+    let image = build_fssm_image_without_binding_table(&[vop1(1, 0, 128), S_ENDPGM]);
+    let code_end = 0x108usize;
+    let changed = |at: usize, value: u32| {
+        let mut raw = image.clone();
+        raw[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        raw
+    };
+    let mut cut = image.clone();
+    cut.truncate(code_end + 12);
+    let length = (cut.len() - 16) as u32;
+    cut[0x08..0x0C].copy_from_slice(&length.to_le_bytes());
+    for (name, raw) in [
+        ("binding table entries are counted", changed(0xF8, 1)),
+        ("user data entries are counted", changed(0xFC, 1)),
+        ("a user data offset is given", changed(0xF0, 0x100)),
+        ("only half of the code end is unset", changed(0xEC, 0)),
+        ("another code end", changed(0xE8, code_end as u32 + 4)),
+        ("no pad after the code", changed(code_end, 0)),
+        ("the image ends inside the pad", cut),
+    ] {
+        assert!(
+            matches!(
+                unpack_nobc_fssm(&wrap_fssm_in_nobc_dxil(1, &raw)),
+                Err(ShaderBridgeError::Malformed(
+                    "FSSM code_off + code_size != code_end"
+                ))
+            ),
+            "{name}"
+        );
+    }
+}
