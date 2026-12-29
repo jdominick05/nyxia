@@ -4,7 +4,7 @@ use std::ops::Range;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use gantry_host_api::command::{
@@ -127,6 +127,35 @@ impl Default for XboxTextureUploadState {
     }
 }
 
+#[derive(Default)]
+struct BatchGateState {
+    /// Number of upload batches currently between pre-record liveness check and recording
+    /// `last_submitted_value` for this backing.
+    active_batches: u32,
+    /// Set permanently once `mark_destroyed` or `destroy_host_resources` starts.
+    destroyed: bool,
+}
+
+/// RAII pin held by [`super::TextureUploadBatch`] for one backing across recording, submission,
+/// and recording `last_submitted_value` in `XboxTextureGuestBacking::upload_state`.
+///
+/// Acquired strictly after staging memcpy so a concurrent
+/// [`XboxTextureGuestBacking::destroy_host_resources`] never waits for a 32 MiB CPU copy.
+pub(super) struct BatchUploadGuard {
+    backing: Arc<XboxTextureGuestBacking>,
+}
+
+impl Drop for BatchUploadGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &self.backing.batch_gate;
+        let mut gate = lock.lock().unwrap_or_else(|p| p.into_inner());
+        gate.active_batches = gate.active_batches.saturating_sub(1);
+        if gate.active_batches == 0 && gate.destroyed {
+            cvar.notify_all();
+        }
+    }
+}
+
 /// Guest UMA backing metadata and deadlock-free asynchronous staging-upload state for an Xbox
 /// placed or committed color texture.
 pub(crate) struct XboxTextureGuestBacking {
@@ -144,6 +173,16 @@ pub(crate) struct XboxTextureGuestBacking {
     has_pending: AtomicBool,
     tracker_binding: OnceLock<Arc<TrackerBinding>>,
     destroyed: AtomicBool,
+    /// Coordinates [`super::TextureUploadBatch`] recording/submission against
+    /// [`Self::destroy_host_resources`] without holding any mutex across `HostGpu` calls or
+    /// blocking destruction on a staging memcpy.
+    ///
+    /// Lock order: `batch_gate.0` is a strict leaf mutex (never held across another lock or host
+    /// call). The logical active-batch wait (`active_batches > 0`) sits after
+    /// `XboxTextureStagingReaper::first_upload_order()` and before `upload_state`,
+    /// `reaper.submit_order`, and `reaper.state`; `destroy_host_resources` holds no locks while
+    /// waiting on `batch_gate.1`.
+    batch_gate: (Mutex<BatchGateState>, Condvar),
     #[cfg(test)]
     detile_count: AtomicUsize,
     tracked_states: Mutex<Vec<GpuResourceState>>,
@@ -213,6 +252,7 @@ impl XboxTextureGuestBacking {
             has_pending: AtomicBool::new(false),
             tracker_binding: OnceLock::new(),
             destroyed: AtomicBool::new(false),
+            batch_gate: (Mutex::new(BatchGateState::default()), Condvar::new()),
             #[cfg(test)]
             detile_count: AtomicUsize::new(0),
             tracked_states: Mutex::new(vec![initial_state; count]),
@@ -294,8 +334,8 @@ impl XboxTextureGuestBacking {
         }
     }
 
-    /// A batch that is recording this texture keeps its mark, so that `destroy_host_resources`
-    /// still waits for it.
+    /// A batch that is preparing or submitting this texture keeps its mark, so a concurrent
+    /// reference waits for it.
     pub(crate) fn mark_first_upload_queued(&self) {
         let _ = self.first_upload.compare_exchange(
             FIRST_UPLOAD_NONE,
@@ -568,11 +608,30 @@ impl XboxTextureGuestBacking {
         }
     }
 
+    /// Enter the recording/submission exclusion section for this backing, returning `None` if
+    /// destruction has already begun.
+    pub(super) fn try_enter_batch(self: &Arc<Self>) -> Option<BatchUploadGuard> {
+        let (lock, _) = &self.batch_gate;
+        let mut gate = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if gate.destroyed || self.destroyed.load(Ordering::Acquire) {
+            return None;
+        }
+        gate.active_batches = gate.active_batches.checked_add(1)?;
+        Some(BatchUploadGuard {
+            backing: Arc::clone(self),
+        })
+    }
+
     /// Mark this backing destroyed so weak tracker entries never issue uploads against it.
     pub(crate) fn mark_destroyed(&self) {
         {
+            let (lock, _) = &self.batch_gate;
+            let mut gate = lock.lock().unwrap_or_else(|p| p.into_inner());
+            gate.destroyed = true;
+        }
+        {
             let _st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
-            self.destroyed.store(true, Ordering::Release);
+            self.destroyed.store(true, Ordering::SeqCst);
             self.has_pending.store(false, Ordering::Release);
         }
         self.notify_tracker_remove();
@@ -973,12 +1032,19 @@ impl XboxTextureGuestBacking {
 
         let Some((readable_len, pin)) = self.pin_readable_guest_len() else {
             if track_pending_if_zero && sub_count > 0 {
-                {
+                let marked = {
                     let mut st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
-                    st.pending_unpopulated = (0..sub_count).collect();
-                    self.has_pending.store(true, Ordering::Release);
+                    if self.destroyed.load(Ordering::Acquire) {
+                        false
+                    } else {
+                        st.pending_unpopulated = (0..sub_count).collect();
+                        self.has_pending.store(true, Ordering::Release);
+                        true
+                    }
+                };
+                if marked {
+                    self.notify_tracker_reclassify();
                 }
-                self.notify_tracker_reclassify();
             }
             return None;
         };
@@ -1007,12 +1073,19 @@ impl XboxTextureGuestBacking {
         drop(pin);
 
         if track_pending_if_zero && !zero.is_empty() {
-            {
+            let marked = {
                 let mut st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
-                st.pending_unpopulated = zero;
-                self.has_pending.store(true, Ordering::Release);
+                if self.destroyed.load(Ordering::Acquire) {
+                    false
+                } else {
+                    st.pending_unpopulated = zero;
+                    self.has_pending.store(true, Ordering::Release);
+                    true
+                }
+            };
+            if marked {
+                self.notify_tracker_reclassify();
             }
-            self.notify_tracker_reclassify();
         }
         (!nonzero.is_empty()).then_some((nonzero, Some(snapshots)))
     }
@@ -1358,6 +1431,7 @@ impl XboxTextureGuestBacking {
         let mut st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
         let overtaken = st.last_submitted_value > ticket;
         st.last_submitted_value = st.last_submitted_value.max(ticket);
+        let is_destroyed = self.destroyed.load(Ordering::Acquire);
         if !undefined_indices.is_empty() {
             let mut states = self
                 .tracked_states
@@ -1379,9 +1453,9 @@ impl XboxTextureGuestBacking {
         if !st.pending_unpopulated.is_empty() {
             st.pending_unpopulated
                 .retain(|idx| valid_subs.binary_search(idx).is_err());
-            let still_pending = !st.pending_unpopulated.is_empty();
+            let still_pending = !is_destroyed && !st.pending_unpopulated.is_empty();
             self.has_pending.store(still_pending, Ordering::Release);
-            pending_emptied = !still_pending;
+            pending_emptied = !is_destroyed && !still_pending;
         }
         let mut promoted_from_cold = false;
         if total_guest_bytes > 0 {
@@ -1390,7 +1464,7 @@ impl XboxTextureGuestBacking {
             self.record_completed_upload();
         }
         drop(st);
-        if pending_emptied || promoted_from_cold {
+        if !is_destroyed && (pending_emptied || promoted_from_cold) {
             self.notify_tracker_reclassify();
         }
         total_guest_bytes
@@ -2204,15 +2278,26 @@ impl XboxTextureGuestBacking {
     /// failed so the caller must leave the texture alive.
     pub(crate) fn destroy_host_resources(&self, host: &dyn HostGpu) -> bool {
         {
+            let (lock, _) = &self.batch_gate;
+            let mut gate = lock.lock().unwrap_or_else(|p| p.into_inner());
+            gate.destroyed = true;
+        }
+        {
             let _st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
             self.destroyed.store(true, Ordering::SeqCst);
             self.has_pending.store(false, Ordering::Release);
         }
         self.notify_tracker_remove();
-        // A batch that already records a copy into this texture has to reach the queue, and
-        // leave its ticket here, before the texture goes.
-        if self.first_upload_running() {
-            drop(self.reaper.first_upload_order());
+        // Wait for any batch that already passed the pre-record gate for this backing to finish
+        // recording, submitting, and writing `last_submitted_value` before reading that ticket.
+        // Holds no other locks while waiting and never waits on `first_upload_order()` or a
+        // staging memcpy.
+        {
+            let (lock, cvar) = &self.batch_gate;
+            let mut gate = lock.lock().unwrap_or_else(|p| p.into_inner());
+            while gate.active_batches > 0 {
+                gate = cvar.wait(gate).unwrap_or_else(|p| p.into_inner());
+            }
         }
         let last_val = self
             .upload_state

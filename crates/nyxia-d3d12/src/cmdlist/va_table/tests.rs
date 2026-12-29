@@ -880,10 +880,7 @@ fn gpu_owner_retires_superseded_versions_via_deferred_buffer_reaper_without_muta
         let gbs = host.recorded_global_barriers.lock().unwrap();
         assert_eq!(gbs.len(), 1);
         assert_eq!(gbs[0].before, gantry_host_api::execution::SyncStages::COPY);
-        assert_eq!(
-            gbs[0].after,
-            gantry_host_api::execution::SyncStages::COMPUTE_SHADING
-        );
+        assert_eq!(gbs[0].after, gantry_host_api::execution::SyncStages::ALL);
     }
     // Before `commit_after_submit()`, the owner's `current_va_table_binding()` MUST still report
     // `b2` (never the unsubmitted/uncopied v3!), and `b2` is NOT retired yet!
@@ -1447,4 +1444,77 @@ fn shadow_safe_write_protected_preserves_placed_clamping_chunk_splits_and_mixed_
                 && (flags & VA_ENTRY_FLAG_SPARSE_ALIAS != 0)
                 && (flags & VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
     ));
+}
+
+#[test]
+fn va_table_upload_visibility_barrier_covers_all_stages_on_every_command_list_kind() {
+    use gantry_host_api::execution::{MemoryAccess, SyncStages};
+
+    let base = va_table_upload_visibility_barrier();
+    assert_eq!(base.before, SyncStages::COPY);
+    assert_eq!(base.before_access, MemoryAccess::COPY_WRITE);
+    assert_eq!(base.after, SyncStages::ALL);
+    assert_eq!(base.after_access, MemoryAccess::SHADER_READ);
+
+    for kind in [
+        CommandListKind::Graphics,
+        CommandListKind::Compute,
+        CommandListKind::Copy,
+    ] {
+        let adapted = va_table_upload_visibility_barrier_for_kind(kind);
+        assert_eq!(adapted, base, "kind={kind:?}");
+        assert!(
+            adapted.check(kind).is_ok(),
+            "VA table barrier must pass GlobalBarrier::check({kind:?})"
+        );
+    }
+
+    // Both Compute and Graphics copy uploads emit `COPY / COPY_WRITE -> ALL / SHADER_READ`.
+    let host = Arc::new(VaTestHost::new(256 * 1024 * 1024, true));
+    let reg = Arc::new(BufferAddressRegistry::default());
+    let timeline = Arc::new(DeviceTimeline::new());
+    let reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+    let owner = GpuVaTableOwner::new(
+        Arc::clone(&host) as Arc<dyn HostGpu>,
+        Arc::clone(&reg),
+        reaper,
+    );
+
+    let (buf1, _) = host.alloc_real(4096);
+    reg.insert(0x1000_0000, 4096, buf1);
+    let compute_cmd = host
+        .create_command_list(CommandListKind::Compute)
+        .expect("compute cmd");
+    host.begin_command_list(compute_cmd).expect("begin compute");
+    let compute_upload = owner
+        .sync_snapshot_with_copy(compute_cmd, CommandListKind::Compute)
+        .expect("compute sync");
+    host.end_command_list(compute_cmd).expect("end compute");
+    compute_upload.commit_after_submit();
+
+    let (buf2, _) = host.alloc_real(4096);
+    reg.insert(0x2000_0000, 4096, buf2);
+    let gfx_cmd = host
+        .create_command_list(CommandListKind::Graphics)
+        .expect("gfx cmd");
+    host.begin_command_list(gfx_cmd).expect("begin gfx");
+    let gfx_upload = owner
+        .sync_snapshot_with_copy(gfx_cmd, CommandListKind::Graphics)
+        .expect("gfx sync");
+    host.end_command_list(gfx_cmd).expect("end gfx");
+    gfx_upload.commit_after_submit();
+
+    {
+        let gbs = host.recorded_global_barriers.lock().unwrap();
+        assert_eq!(gbs.len(), 2);
+        for (idx, gb) in gbs.iter().enumerate() {
+            assert_eq!(gb.before, SyncStages::COPY, "barrier {idx}");
+            assert_eq!(gb.before_access, MemoryAccess::COPY_WRITE, "barrier {idx}");
+            assert_eq!(gb.after, SyncStages::ALL, "barrier {idx}");
+            assert_eq!(gb.after_access, MemoryAccess::SHADER_READ, "barrier {idx}");
+        }
+    }
+
+    host.destroy_command_list(compute_cmd);
+    host.destroy_command_list(gfx_cmd);
 }

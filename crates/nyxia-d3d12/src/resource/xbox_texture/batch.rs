@@ -4,9 +4,11 @@ use std::sync::Arc;
 
 use gantry_host_api::command::CommandListKind;
 use gantry_host_api::resource::ResourceState as GpuResourceState;
-use gantry_host_api::{GpuResult, HostGpu};
+use gantry_host_api::{GpuError, GpuResult, HostGpu};
 
-use super::guest_backing::{PreparedSubresourceSnapshot, XboxTextureGuestBacking};
+use super::guest_backing::{
+    BatchUploadGuard, PreparedSubresourceSnapshot, XboxTextureGuestBacking,
+};
 
 pub(super) struct SubresourceStagingPlan {
     pub(super) sub_idx: usize,
@@ -31,11 +33,29 @@ pub(crate) struct PreparedTextureUpload {
     pub(super) owner_resource: Option<Arc<super::super::ResourceInner>>,
 }
 
+/// Entry whose backing has passed the pre-record destruction gate for this chunk.
+///
+/// Field drop order is declaration order: `guard` always drops before `entry`, so dropping an
+/// `owner_resource` on a detached reaper can never re-enter `destroy_host_resources` while this
+/// batch still holds `active_batches > 0`.
+struct GuardedBatchEntry {
+    guard: BatchUploadGuard,
+    entry: PreparedTextureUpload,
+    base_offset: u64,
+}
+
 /// Accumulates [`PreparedTextureUpload`] entries across one `UploadTracker::flush_all_mapped`
-/// pass, bump-allocates them into a single reusable staging buffer chunk (splitting only when a
-/// chunk exceeds [`super::BATCH_STAGING_CHUNK_BYTES`]), records all barriers and copies into one command
-/// list per chunk, and commits `last_flushed` / `pending_unpopulated` ONLY after the single
-/// batched `submit` succeeds (invalidating all entries in the chunk on error).
+/// or `UploadTracker::flush_first_uploads` pass, bump-allocates them into a single reusable
+/// staging buffer chunk (splitting only when a chunk exceeds [`super::BATCH_STAGING_CHUNK_BYTES`]),
+/// records all barriers and copies into one command list per chunk, and commits `last_flushed` /
+/// `pending_unpopulated` ONLY after the single batched `submit` succeeds (leaving snapshots
+/// untouched on error).
+///
+/// Per-backing destruction exclusion (`BatchUploadGuard`) is acquired only after staging memcpy
+/// completes and right before recording barriers/copies, so a destroying thread never waits for a
+/// 32 MiB CPU copy. Any texture destroyed before recording is omitted; if recording or submission
+/// is still refused with [`GpuError::InvalidHandle`] because one member's host handle disappeared,
+/// surviving members retry once against the same staging buffer.
 pub(crate) struct TextureUploadBatch {
     chunk_limit: u64,
     entries: Vec<(PreparedTextureUpload, u64)>,
@@ -121,6 +141,9 @@ impl TextureUploadBatch {
                 let mut r = Ok(());
                 let mut unpack_row = Vec::new();
                 'outer: for (entry, base_offset) in &live_entries {
+                    if entry.backing.is_destroyed() {
+                        continue;
+                    }
                     let is_tiled = entry.backing.layout.is_tiled();
                     for (plan_idx, plan) in entry.plans.iter().enumerate() {
                         let snap = entry.snapshots[plan_idx].detiled.as_slice();
@@ -150,61 +173,173 @@ impl TextureUploadBatch {
         drop(staging_cost);
         let submit_cost = crate::frame_cost::scope(crate::frame_cost::Category::TextureSubmit);
 
-        let mut pre_barriers = Vec::new();
-        let mut post_barriers = Vec::new();
-        let mut copies = Vec::new();
-        let mut undefined_per_entry: Vec<Vec<usize>> = Vec::with_capacity(live_entries.len());
-        for (entry, base_offset) in &live_entries {
-            let undef = entry.backing.collect_barriers_and_copies(
-                staging_id,
-                *base_offset,
-                &entry.plans,
-                &mut pre_barriers,
-                &mut post_barriers,
-                &mut copies,
-            );
-            undefined_per_entry.push(undef);
-        }
-
-        let cmd = match host.create_command_list(CommandListKind::Graphics) {
-            Ok(c) => c,
-            Err(e) => {
-                host.destroy_buffer(staging_id);
-                return Err(e);
+        // Acquire per-backing batch exclusion strictly AFTER the staging memcpy so a destroying
+        // thread never waits for a 32 MiB CPU copy. Any texture destroyed before or during the
+        // memcpy, or already absent on the host, is left out before recording.
+        let mut guarded_entries: Vec<GuardedBatchEntry> = Vec::with_capacity(live_entries.len());
+        let mut had_host_gone = false;
+        let mut host_gone_backings: Vec<Arc<XboxTextureGuestBacking>> = Vec::new();
+        for (entry, base_offset) in live_entries {
+            let Some(guard) = entry.backing.try_enter_batch() else {
+                continue;
+            };
+            match host.texture_desc(entry.backing.tex_id) {
+                Ok(_) => guarded_entries.push(GuardedBatchEntry {
+                    guard,
+                    entry,
+                    base_offset,
+                }),
+                Err(GpuError::InvalidHandle) => {
+                    drop(guard);
+                    had_host_gone = true;
+                    host_gone_backings.push(entry.backing);
+                }
+                Err(err) => {
+                    drop(guard);
+                    drop(guarded_entries);
+                    host.destroy_buffer(staging_id);
+                    return Err(err);
+                }
             }
-        };
-        let rec_res = host
-            .begin_command_list(cmd)
-            .and_then(|()| {
-                if pre_barriers.is_empty() {
-                    Ok(())
-                } else {
-                    host.barriers(cmd, &pre_barriers)
-                }
-            })
-            .and_then(|()| {
-                for copy in &copies {
-                    host.copy_buffer_to_texture(cmd, copy)?;
-                }
-                Ok(())
-            })
-            .and_then(|()| {
-                if post_barriers.is_empty() {
-                    Ok(())
-                } else {
-                    host.barriers(cmd, &post_barriers)
-                }
-            })
-            .and_then(|()| host.end_command_list(cmd));
-        if let Err(e) = rec_res {
-            host.destroy_command_list(cmd);
+        }
+        if guarded_entries.is_empty() {
             host.destroy_buffer(staging_id);
-            return Err(e);
+            return if had_host_gone {
+                Err(GpuError::InvalidHandle)
+            } else {
+                Ok((0, 0, 0))
+            };
+        }
+        for gone in host_gone_backings {
+            if !gone.is_destroyed() {
+                gone.count_upload_failure(&GpuError::InvalidHandle);
+            }
         }
 
-        let Some(ticket) =
-            reaper.submit_staging(host.as_ref(), fence, cmd, staging_id, staging_capacity)?
-        else {
+        let mut submitted_ticket: Option<u64> = None;
+        let mut undefined_per_entry: Vec<Vec<usize>> = Vec::new();
+        for attempt in 0..2 {
+            let mut pre_barriers = Vec::new();
+            let mut post_barriers = Vec::new();
+            let mut copies = Vec::new();
+            undefined_per_entry.clear();
+            undefined_per_entry.reserve(guarded_entries.len());
+            for guarded in &guarded_entries {
+                let undef = guarded.entry.backing.collect_barriers_and_copies(
+                    staging_id,
+                    guarded.base_offset,
+                    &guarded.entry.plans,
+                    &mut pre_barriers,
+                    &mut post_barriers,
+                    &mut copies,
+                );
+                undefined_per_entry.push(undef);
+            }
+
+            let cmd = match host.create_command_list(CommandListKind::Graphics) {
+                Ok(c) => c,
+                Err(e) => {
+                    drop(guarded_entries);
+                    host.destroy_buffer(staging_id);
+                    return Err(e);
+                }
+            };
+            let rec_res = host
+                .begin_command_list(cmd)
+                .and_then(|()| {
+                    if pre_barriers.is_empty() {
+                        Ok(())
+                    } else {
+                        host.barriers(cmd, &pre_barriers)
+                    }
+                })
+                .and_then(|()| {
+                    for copy in &copies {
+                        host.copy_buffer_to_texture(cmd, copy)?;
+                    }
+                    Ok(())
+                })
+                .and_then(|()| {
+                    if post_barriers.is_empty() {
+                        Ok(())
+                    } else {
+                        host.barriers(cmd, &post_barriers)
+                    }
+                })
+                .and_then(|()| host.end_command_list(cmd));
+
+            let attempt_err = match rec_res {
+                Ok(()) => match reaper.submit_staging_or_retry_buffer(
+                    host.as_ref(),
+                    fence,
+                    cmd,
+                    staging_id,
+                    staging_capacity,
+                ) {
+                    Ok(Some(ticket)) => {
+                        submitted_ticket = Some(ticket);
+                        break;
+                    }
+                    Ok(None) => return Ok((0, 0, 0)),
+                    Err((err, preserved)) => {
+                        if preserved.is_none() {
+                            return Err(err);
+                        }
+                        err
+                    }
+                },
+                Err(e) => {
+                    host.destroy_command_list(cmd);
+                    e
+                }
+            };
+
+            // If a member texture disappeared despite pre-record checks, drop dead members and
+            // retry the remaining live members once against the same staging buffer.
+            if attempt == 0
+                && matches!(attempt_err, GpuError::InvalidHandle)
+                && host.buffer_desc(staging_id).is_ok()
+            {
+                let before_len = guarded_entries.len();
+                let mut surviving = Vec::with_capacity(before_len);
+                let mut dropped_gone = Vec::new();
+                for guarded in std::mem::take(&mut guarded_entries) {
+                    if guarded.entry.backing.is_destroyed() {
+                        drop(guarded);
+                        continue;
+                    }
+                    match host.texture_desc(guarded.entry.backing.tex_id) {
+                        Ok(_) => surviving.push(guarded),
+                        Err(GpuError::InvalidHandle) => {
+                            let GuardedBatchEntry { guard, entry, .. } = guarded;
+                            drop(guard);
+                            dropped_gone.push(entry.backing);
+                        }
+                        Err(other) => {
+                            drop(guarded);
+                            drop(surviving);
+                            host.destroy_buffer(staging_id);
+                            return Err(other);
+                        }
+                    }
+                }
+                if !surviving.is_empty() && surviving.len() < before_len {
+                    for gone in dropped_gone {
+                        if !gone.is_destroyed() {
+                            gone.count_upload_failure(&GpuError::InvalidHandle);
+                        }
+                    }
+                    guarded_entries = surviving;
+                    continue;
+                }
+            }
+
+            drop(guarded_entries);
+            host.destroy_buffer(staging_id);
+            return Err(attempt_err);
+        }
+
+        let Some(ticket) = submitted_ticket else {
             return Ok((0, 0, 0));
         };
 
@@ -214,13 +349,19 @@ impl TextureUploadBatch {
         let mut uploaded_count = 0u64;
         let mut total_bytes = 0u64;
         let mut largest_bytes = 0u64;
-        for ((entry, _), undef) in live_entries.into_iter().zip(undefined_per_entry) {
+        for (guarded, undef) in guarded_entries.into_iter().zip(undefined_per_entry) {
+            let GuardedBatchEntry {
+                guard,
+                entry,
+                base_offset: _,
+            } = guarded;
             let bytes = entry.backing.commit_uploaded_snapshots(
                 ticket,
                 &undef,
                 &entry.valid_subs,
                 entry.snapshots,
             );
+            drop(guard);
             if let Some(res) = entry.owner_resource
                 && res.current_texture_state() == GpuResourceState::Undefined
                 && entry.backing.tracked_state(0) == Some(GpuResourceState::Common)

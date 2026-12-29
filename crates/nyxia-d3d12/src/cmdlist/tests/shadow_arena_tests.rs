@@ -16578,3 +16578,212 @@ fn shadow_arena_a_promotion_beside_a_page_that_keeps_changing_ends() {
     host.end_command_list(cmd).unwrap();
     host.destroy_command_list(cmd);
 }
+
+#[test]
+fn shadow_arena_pre_submit_flush_pins_epoch_across_submit_until_ticket_completes() {
+    use crate::exports::{GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation};
+
+    struct OkPin;
+    impl GuestMemoryPin for OkPin {}
+    struct OkPinner;
+    impl GuestMemoryPinner for OkPinner {
+        fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            Some(Box::new(OkPin))
+        }
+    }
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let spy = Arc::new(ShadowOrderSpyHost::new());
+    let host: Arc<dyn HostGpu> = spy.clone();
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let timeline = Arc::new(DeviceTimeline::new());
+    let reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+    let slab_size = 2 * 4096u64;
+    let mut guest_ram = vec![0x22u8; slab_size as usize];
+    let base_va = guest_ram.as_mut_ptr() as u64;
+    let query: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr| {
+        (base_va..base_va + slab_size)
+            .contains(&(addr as u64))
+            .then_some(GuestVirtualAllocation {
+                allocation_base: base_va as usize,
+                allocation_size: slab_size as usize,
+                region_base: base_va as usize,
+                region_size: slab_size as usize,
+                committed: true,
+                protection: 0x04, // PAGE_READWRITE
+                is_physical: false,
+            })
+    });
+    let arena = ShadowArenaOwner::new(
+        Arc::clone(&host),
+        Arc::clone(&buffer_addrs),
+        Arc::clone(&reaper),
+    )
+    .with_device_timeline(Arc::clone(&timeline))
+    .with_guest_memory_hooks(Some(query), Some(Arc::new(OkPinner)));
+
+    let slab = make_slab_buf(&*host, slab_size);
+    buffer_addrs.insert_uma_slab(base_va, slab_size, slab);
+    let entry = arena.ensure_shadow(slab).expect("shadow").entry;
+    let shadow_buf = entry.chunks[0].buffer_id;
+
+    let cmd = host.create_command_list(CommandListKind::Compute).unwrap();
+    host.begin_command_list(cmd).unwrap();
+    assert!(
+        arena
+            .promote_range_to_shadow(
+                &*host,
+                cmd,
+                CommandListKind::Compute,
+                slab,
+                0,
+                4096,
+                PromoteMode::ReadModifyWrite,
+            )
+            .expect("promote")
+    );
+    // Flush the promotion copy first so the next flush carries only a staged written-page copy
+    // (`must_wait == false`).
+    arena
+        .flush_pending_pre_submit_copies(&*host, |copy_cmd, _| {
+            host.destroy_command_list(copy_cmd);
+            Ok(())
+        })
+        .expect("initial flush");
+
+    // Mutate page 0 so the walk queues an unwaited staged written-page copy.
+    // SAFETY: offset 16 is within `guest_ram`, which stays live for the test.
+    unsafe { guest_ram.as_mut_ptr().add(16).write_volatile(0x77) };
+    assert_eq!(arena.reconcile_coherent_cpu_writes_force(), 1);
+
+    let fence = host.create_fence(0).expect("fence");
+    let queue_reaper = Arc::new(crate::queue::ScratchBufferReaper::new(
+        Arc::clone(&host),
+        fence,
+    ));
+    timeline.register_queue(&queue_reaper);
+    // Hold GPU completion at 0 so ticket 1 remains in flight across the assertions below.
+    spy.reported_fence_value.store(0, Ordering::Release);
+
+    arena
+        .flush_pre_submit_copies(&*host, |copy_cmd, _, must_wait| {
+            assert!(!must_wait, "staged written-page copy must be unwaited");
+            // Concurrent eviction right before `submit`: the epoch pin must still be active so
+            // `reap_completed` cannot destroy `shadow_buf` before `copy_cmd` is submitted.
+            assert!(arena.evict_shadow(slab));
+            assert_eq!(
+                reaper.reap_completed(&*host),
+                0,
+                "shadow chunk must not be reaped before copy_cmd is submitted"
+            );
+            assert!(
+                host.buffer_desc(shadow_buf).is_ok(),
+                "shadow chunk must stay alive while copy_cmd is unsubmitted"
+            );
+            host.submit(
+                &gantry_host_api::command::SubmitDesc::new(&[copy_cmd]).signalling(fence, 1),
+            )?;
+            queue_reaper.record_submitted(1);
+            host.destroy_command_list(copy_cmd);
+            Ok(Some((Arc::clone(&queue_reaper), 1)))
+        })
+        .expect("flush_pre_submit_copies");
+
+    // After return, the pin has transitioned to `(queue_reaper, 1)`: while ticket 1 is still
+    // incomplete, `shadow_buf` must remain protected.
+    assert_eq!(
+        reaper.reap_completed(&*host),
+        0,
+        "transitioned epoch must protect shadow chunk until ticket 1 completes"
+    );
+    assert!(host.buffer_desc(shadow_buf).is_ok());
+
+    // Once ticket 1 completes on the GPU, the retired shadow chunk reaps cleanly.
+    spy.reported_fence_value.store(1, Ordering::Release);
+    assert_eq!(reaper.reap_completed(&*host), 1);
+    assert!(matches!(
+        host.buffer_desc(shadow_buf),
+        Err(GpuError::InvalidHandle)
+    ));
+
+    host.end_command_list(cmd).unwrap();
+    host.destroy_command_list(cmd);
+    drop(guest_ram);
+}
+
+#[test]
+fn shadow_arena_pre_submit_flush_waited_and_error_paths_pin_then_release_epoch() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let spy = Arc::new(ShadowOrderSpyHost::new());
+    let host: Arc<dyn HostGpu> = spy.clone();
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let timeline = Arc::new(DeviceTimeline::new());
+    let reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+    let arena = ShadowArenaOwner::new(
+        Arc::clone(&host),
+        Arc::clone(&buffer_addrs),
+        Arc::clone(&reaper),
+    )
+    .with_device_timeline(Arc::clone(&timeline));
+
+    let cmd = host.create_command_list(CommandListKind::Compute).unwrap();
+    host.begin_command_list(cmd).unwrap();
+
+    for (idx, should_fail) in [false, true].into_iter().enumerate() {
+        let slab_size = 4096u64;
+        let slab = make_slab_buf(&*host, slab_size);
+        let base_va = 0x5000_0000u64 + (idx as u64) * 0x10_0000;
+        buffer_addrs.insert_uma_slab(base_va, slab_size, slab);
+        let entry = arena.ensure_shadow(slab).expect("shadow").entry;
+        let shadow_buf = entry.chunks[0].buffer_id;
+        assert!(
+            arena
+                .promote_range_to_shadow(
+                    &*host,
+                    cmd,
+                    CommandListKind::Compute,
+                    slab,
+                    0,
+                    slab_size,
+                    PromoteMode::ReadModifyWrite,
+                )
+                .expect("promote")
+        );
+
+        let res = arena.flush_pending_pre_submit_copies(&*host, |copy_cmd, _| {
+            assert!(arena.evict_shadow(slab));
+            assert_eq!(
+                reaper.reap_completed(&*host),
+                0,
+                "should_fail={should_fail}: epoch must stay pinned across submit_and_wait"
+            );
+            assert!(host.buffer_desc(shadow_buf).is_ok());
+            host.destroy_command_list(copy_cmd);
+            if should_fail {
+                Err(GpuError::OutOfMemory)
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(res.is_err(), should_fail);
+
+        // Once the waited submit (or failed submit) returns, the epoch pin is released so the
+        // retired shadow chunk reaps cleanly with no leaked epoch.
+        assert_eq!(
+            reaper.reap_completed(&*host),
+            1,
+            "should_fail={should_fail}: epoch must be released on return"
+        );
+        assert!(matches!(
+            host.buffer_desc(shadow_buf),
+            Err(GpuError::InvalidHandle)
+        ));
+    }
+
+    host.end_command_list(cmd).unwrap();
+    host.destroy_command_list(cmd);
+}

@@ -748,14 +748,24 @@ impl<'a> CopyEpochPinGuard<'a> {
         let epoch = timeline.map_or(0, DeviceTimeline::pin_recording_epoch);
         Self { timeline, epoch }
     }
+
+    fn transition_to_submitted(mut self, reaper: &Arc<ScratchBufferReaper>, ticket: u64) {
+        if let Some(tl) = self.timeline.take()
+            && self.epoch != 0
+        {
+            tl.transition_epoch_to_submitted(self.epoch, reaper, ticket);
+            self.epoch = 0;
+        }
+    }
 }
 
 impl Drop for CopyEpochPinGuard<'_> {
     fn drop(&mut self) {
-        if let Some(tl) = self.timeline
+        if let Some(tl) = self.timeline.take()
             && self.epoch != 0
         {
             tl.release_recording_epoch(self.epoch);
+            self.epoch = 0;
         }
     }
 }

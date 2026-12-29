@@ -1,5 +1,6 @@
 //! Unit tests for `resource`.
 
+mod batch_lifetime_tests;
 mod reference_upload_tests;
 mod staging_submit_tests;
 mod subresource_and_depth_tests;
@@ -7,13 +8,14 @@ mod upload_bucket_tests;
 mod upload_tests;
 mod xbox_texture_tests;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use gantry_host_api::command::{
-    Barrier, BufferCopy, BufferTextureCopy, CommandListKind, DescriptorTable, DispatchArgs,
-    DrawArgs, DrawIndexedArgs, Extent3, IndexBufferView, RenderPassDesc, RootConstants,
-    RootDescriptor, ScissorRect, SubmitDesc, TextureCopy, VertexBufferView, Viewport,
+    Barrier, BarrierTarget, BufferCopy, BufferTextureCopy, CommandListKind, DescriptorTable,
+    DispatchArgs, DrawArgs, DrawIndexedArgs, Extent3, IndexBufferView, RenderPassDesc,
+    RootConstants, RootDescriptor, ScissorRect, SubmitDesc, TextureCopy, VertexBufferView,
+    Viewport,
 };
 use gantry_host_api::descriptor::{
     Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange,
@@ -66,6 +68,18 @@ struct RecordingState {
     texture_copies: Vec<(CommandListId, TextureId)>,
     /// While a test holds this, a submission that arrived does not return.
     submit_hold: Option<Arc<Mutex<()>>>,
+    /// Per-command-list textures referenced since `begin_command_list` so `submit` refuses any
+    /// destroyed texture with `GpuError::InvalidHandle`, matching `VkHost`.
+    list_textures: HashMap<CommandListId, Vec<TextureId>>,
+    /// Per-command-list buffers referenced since `begin_command_list` so `submit` refuses any
+    /// destroyed buffer with `GpuError::InvalidHandle`, matching `VkHost`.
+    list_buffers: HashMap<CommandListId, Vec<BufferId>>,
+    /// One-shot hook fired outside locks right before `inner.map_buffer`.
+    on_next_map: Option<Arc<dyn Fn(BufferId) + Send + Sync>>,
+    /// One-shot hook fired outside locks right after `copy_buffer_to_texture` records.
+    on_next_copy_buffer_to_texture: Option<Arc<dyn Fn(CommandListId, TextureId) + Send + Sync>>,
+    /// One-shot hook fired outside locks at the start of `submit`, before handle liveness checks.
+    on_next_submit: Option<Arc<dyn Fn(&[CommandListId]) + Send + Sync>>,
 }
 
 struct RecordingHost {
@@ -125,17 +139,22 @@ impl HostGpu for RecordingHost {
         self.inner.buffer_address(buffer)
     }
     fn map_buffer(&self, buffer: BufferId, offset: u64, size: u64) -> GpuResult<MappedRange<'_>> {
-        let mut st = self.state.lock().unwrap();
-        st.map_calls.push((buffer, offset, size));
-        st.events.push("host_map");
-        if st.fail_next_map {
-            st.fail_next_map = false;
-            return Err(GpuError::DeviceLost);
+        let hook = {
+            let mut st = self.state.lock().unwrap();
+            st.map_calls.push((buffer, offset, size));
+            st.events.push("host_map");
+            if st.fail_next_map {
+                st.fail_next_map = false;
+                return Err(GpuError::DeviceLost);
+            }
+            if st.fail_buffers.contains(&buffer) {
+                return Err(GpuError::DeviceLost);
+            }
+            st.on_next_map.take()
+        };
+        if let Some(hook) = hook {
+            hook(buffer);
         }
-        if st.fail_buffers.contains(&buffer) {
-            return Err(GpuError::DeviceLost);
-        }
-        drop(st);
         self.inner.map_buffer(buffer, offset, size)
     }
     fn unmap_buffer(&self, range: MappedRange<'_>) {
@@ -205,30 +224,59 @@ impl HostGpu for RecordingHost {
         self.inner.create_command_list(kind)
     }
     fn destroy_command_list(&self, list: CommandListId) {
+        {
+            let mut st = self.state.lock().unwrap();
+            st.list_textures.remove(&list);
+            st.list_buffers.remove(&list);
+        }
         self.inner.destroy_command_list(list);
     }
     fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
-        self.inner.begin_command_list(list)
+        self.inner.begin_command_list(list)?;
+        let mut st = self.state.lock().unwrap();
+        st.list_textures.remove(&list);
+        st.list_buffers.remove(&list);
+        Ok(())
     }
     fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
         self.inner.end_command_list(list)
     }
     fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
-        self.inner.reset_command_list(list)
+        self.inner.reset_command_list(list)?;
+        let mut st = self.state.lock().unwrap();
+        st.list_textures.remove(&list);
+        st.list_buffers.remove(&list);
+        Ok(())
     }
     fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
-        self.state
-            .lock()
-            .unwrap()
-            .barriers
-            .extend_from_slice(barriers);
+        {
+            let mut st = self.state.lock().unwrap();
+            st.barriers.extend_from_slice(barriers);
+            for b in barriers {
+                if let BarrierTarget::Texture { texture, .. } = b.target {
+                    st.list_textures.entry(list).or_default().push(texture);
+                } else if let BarrierTarget::Buffer(buffer) = b.target {
+                    st.list_buffers.entry(list).or_default().push(buffer);
+                }
+            }
+        }
         self.inner.barriers(list, barriers)
     }
     fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
-        self.inner.copy_buffer(list, copy)
+        self.inner.copy_buffer(list, copy)?;
+        let mut st = self.state.lock().unwrap();
+        let bufs = st.list_buffers.entry(list).or_default();
+        bufs.push(copy.src.buffer);
+        bufs.push(copy.dst_buffer);
+        Ok(())
     }
     fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
-        self.inner.copy_texture(list, copy)
+        self.inner.copy_texture(list, copy)?;
+        let mut st = self.state.lock().unwrap();
+        let texs = st.list_textures.entry(list).or_default();
+        texs.push(copy.src.texture);
+        texs.push(copy.dst.texture);
+        Ok(())
     }
     fn copy_buffer_to_texture(
         &self,
@@ -241,9 +289,20 @@ impl HostGpu for RecordingHost {
         mapped.read(0, &mut data)?;
         self.inner.unmap_buffer(mapped);
         self.inner.copy_buffer_to_texture(list, copy)?;
-        let mut st = self.state.lock().unwrap();
-        st.texture_copies.push((list, copy.texture.texture));
-        st.captured_copies.push((*copy, data));
+        let hook = {
+            let mut st = self.state.lock().unwrap();
+            st.texture_copies.push((list, copy.texture.texture));
+            st.captured_copies.push((*copy, data));
+            st.list_textures
+                .entry(list)
+                .or_default()
+                .push(copy.texture.texture);
+            st.list_buffers.entry(list).or_default().push(copy.buffer);
+            st.on_next_copy_buffer_to_texture.take()
+        };
+        if let Some(hook) = hook {
+            hook(list, copy.texture.texture);
+        }
         Ok(())
     }
     fn copy_texture_to_buffer(
@@ -251,7 +310,14 @@ impl HostGpu for RecordingHost {
         list: CommandListId,
         copy: &BufferTextureCopy,
     ) -> GpuResult<()> {
-        self.inner.copy_texture_to_buffer(list, copy)
+        self.inner.copy_texture_to_buffer(list, copy)?;
+        let mut st = self.state.lock().unwrap();
+        st.list_textures
+            .entry(list)
+            .or_default()
+            .push(copy.texture.texture);
+        st.list_buffers.entry(list).or_default().push(copy.buffer);
+        Ok(())
     }
     fn clear_render_target(
         &self,
@@ -351,20 +417,45 @@ impl HostGpu for RecordingHost {
         self.inner.fence_value(fence)
     }
     fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
-        let mut st = self.state.lock().unwrap();
-        st.submit_count += 1;
-        st.submit_log.push((
-            desc.command_lists.to_vec(),
-            desc.signal.map(|signal| signal.value),
-        ));
-        if st.fail_next_submit {
-            st.fail_next_submit = false;
-            return Err(GpuError::DeviceLost);
+        let (hook, hold, used_textures, used_buffers) = {
+            let mut st = self.state.lock().unwrap();
+            st.submit_count += 1;
+            st.submit_log.push((
+                desc.command_lists.to_vec(),
+                desc.signal.map(|signal| signal.value),
+            ));
+            if st.fail_next_submit {
+                st.fail_next_submit = false;
+                return Err(GpuError::DeviceLost);
+            }
+            let mut textures = Vec::new();
+            let mut buffers = Vec::new();
+            for &cl in desc.command_lists {
+                if let Some(ts) = st.list_textures.get(&cl) {
+                    textures.extend_from_slice(ts);
+                }
+                if let Some(bs) = st.list_buffers.get(&cl) {
+                    buffers.extend_from_slice(bs);
+                }
+            }
+            (
+                st.on_next_submit.take(),
+                st.submit_hold.clone(),
+                textures,
+                buffers,
+            )
+        };
+        if let Some(hook) = hook {
+            hook(desc.command_lists);
         }
-        let hold = st.submit_hold.clone();
-        drop(st);
         if let Some(hold) = hold {
             drop(hold.lock().unwrap_or_else(|p| p.into_inner()));
+        }
+        for tex in used_textures {
+            self.inner.texture_desc(tex)?;
+        }
+        for buf in used_buffers {
+            self.inner.buffer_desc(buf)?;
         }
         self.inner.submit(desc)
     }

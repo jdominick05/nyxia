@@ -18,36 +18,27 @@ use crate::resource::DeferredBufferReaper;
 use crate::rt_control::{DiagPsbUmaMode, RtControlState};
 
 /// Canonical transfer -> shader-read [`GlobalBarrier`] making newly uploaded GPU VA->BDA table
-/// bytes visible to all shader stages (`Compute`, `Vertex`, `Pixel`) before dependent dispatches
-/// or draws read the table via `PhysicalStorageBuffer` (`#931`).
+/// bytes visible to all shader stages (including compute, vertex, pixel, and task/mesh stages,
+/// which [`SyncStages`] covers through [`SyncStages::ALL`]) before dependent dispatches or draws
+/// read the table via `PhysicalStorageBuffer` (`#931`).
 #[must_use]
 pub const fn va_table_upload_visibility_barrier() -> GlobalBarrier {
     GlobalBarrier {
         before: SyncStages::COPY,
         before_access: MemoryAccess::COPY_WRITE,
-        after: SyncStages::COMPUTE_SHADING
-            .union(SyncStages::VERTEX_SHADING)
-            .union(SyncStages::PIXEL_SHADING),
+        after: SyncStages::ALL,
         after_access: MemoryAccess::SHADER_READ,
     }
 }
 
-/// Queue-kind-tightened variant of [`va_table_upload_visibility_barrier`]: narrows `after` to
-/// [`SyncStages::COMPUTE_SHADING`] on compute lists and delegates to
-/// [`adapt_global_barrier_for_kind`] for other list kinds.
+/// Queue-kind-adapted variant of [`va_table_upload_visibility_barrier`], preserving
+/// `COPY / COPY_WRITE -> ALL / SHADER_READ` across `Graphics`, `Compute`, and `Copy` command
+/// lists via [`adapt_global_barrier_for_kind`].
 #[must_use]
 pub const fn va_table_upload_visibility_barrier_for_kind(
     cmd_kind: CommandListKind,
 ) -> GlobalBarrier {
-    match cmd_kind {
-        CommandListKind::Compute => GlobalBarrier {
-            before: SyncStages::COPY,
-            before_access: MemoryAccess::COPY_WRITE,
-            after: SyncStages::COMPUTE_SHADING,
-            after_access: MemoryAccess::SHADER_READ,
-        },
-        _ => adapt_global_barrier_for_kind(va_table_upload_visibility_barrier(), cmd_kind),
-    }
+    adapt_global_barrier_for_kind(va_table_upload_visibility_barrier(), cmd_kind)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -611,9 +602,9 @@ impl GpuVaTableOwner {
     ///   [`VaTableUpload::commit_after_submit`] after `HostGpu::submit` succeeds. If `cmd` is
     ///   discarded without submitting, dropping [`VaTableUpload`] retires both buffers cleanly
     ///   without poisoning `active_binding`.
-    /// - Emits a queue-kind-tightened [`GlobalBarrier`] (`COPY / COPY_WRITE -> SHADING /
-    ///   SHADER_READ`) when `host.features().global_barriers` is available (`#931`), falling back
-    ///   to `Barrier::buffer(table_buf, CopyDest, ShaderResource)` on minimal hosts.
+    /// - Emits a [`GlobalBarrier`] (`COPY / COPY_WRITE -> ALL / SHADER_READ`) when
+    ///   `host.features().global_barriers` is available (`#931`), falling back to
+    ///   `Barrier::buffer(table_buf, CopyDest, ShaderResource)` on minimal hosts.
     /// - If the post-copy barrier fails after `copy_buffer` has already been recorded into `cmd`,
     ///   retires both `table_buf` and `staging_buf` through [`DeferredBufferReaper`] instead of
     ///   destroying them synchronously.
