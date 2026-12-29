@@ -249,7 +249,6 @@ impl PendingShadowWrittenIntervals {
         let Some(sa) = shadow_arena.filter(|sa| sa.has_any()) else {
             return Ok(());
         };
-        let _ = sa.reconcile_coherent_cpu_writes();
         for &(slab_id, orig_addr, bound_size) in &self.bounded_host_ranges {
             let _ = sa.promote_host_addr_to_shadow(
                 host,
@@ -2310,7 +2309,6 @@ impl Recording {
         if !sa.has_any() {
             return Ok(());
         }
-        let _ = sa.reconcile_coherent_cpu_writes();
 
         // Check whether any bound graphics root descriptor needs in-band ReadModifyWrite promotion.
         let active_params = self
@@ -2617,7 +2615,6 @@ impl Recording {
                 self.record_err_for("ShadowRestoreIndirectChunks", Err(e));
                 return Err(reason);
             }
-            let _ = sa.reconcile_coherent_cpu_writes();
             // Reconcile bound compute descriptor tables and bindless CBV/SRV/UAV heap against
             // live `SlabOwnershipMap` (promoting UAV & Mixed SRV slots in-band outside render pass).
             let mut heap_refs: Vec<Arc<crate::heap::HeapEntry>> = self
@@ -2767,7 +2764,6 @@ impl Recording {
         else {
             return Err("missing_va_table_owner");
         };
-        va_owner.reconcile_shadow_before_sync();
         let current_gen = buffer_addrs.mutation_generation();
         let current_shadow_gen = va_owner.active_shadow_generation();
         let cached = if shadow_safe {

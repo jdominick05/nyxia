@@ -455,6 +455,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
         && sa.has_any()
     {
         sa.advance_reconcile_epoch();
+        crate::rt_control::shadow_late_pages::note_execute();
         // The walk changes ownership. A batch outside shadow mode, whose lists read guest
         // memory, leaves it to a later reconcile while a submission holds the gate.
         let free_gate = match submit_gate {

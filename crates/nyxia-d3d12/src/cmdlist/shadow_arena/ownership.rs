@@ -4,6 +4,7 @@
 use super::page_hashes::PageHashes;
 use super::{MAX_OWNERSHIP_RANGES, OWNERSHIP_HASH_PAGE_BYTES, PAGE_HASH_UNTRACKED};
 use crate::mem_ledger::TileRecord;
+use crate::rt_control::shadow_late_pages::RangeSizes;
 
 /// Pages from the start of each range that every reconcile walk reads (256 MiB).
 pub(super) const NEAR_PAGES: u64 = 65_536;
@@ -945,6 +946,13 @@ impl SlabOwnershipMap {
         true
     }
 
+    /// Add this map's ranges to the counts by size.
+    pub(super) fn add_range_sizes(&self, sizes: &mut RangeSizes) {
+        for r in &self.ranges {
+            sizes.add(r.end - r.start);
+        }
+    }
+
     /// How many of `subpages` lie `past` pages or more into their range, and the length of the
     /// longest range.
     pub(super) fn pages_past(&self, subpages: &[(u64, u64, u64)], past: u64) -> (u64, u64) {
@@ -1069,6 +1077,36 @@ impl SlabOwnershipMap {
         (subpages, far_blocks)
     }
 
+    /// The range that still tracks exactly the sub-page `[s, e)` with `hash`.
+    fn range_tracking(&self, s: u64, e: u64, hash: u64) -> Option<usize> {
+        let page = s / OWNERSHIP_HASH_PAGE_BYTES;
+        let from = self.ranges.partition_point(|r| r.end <= s);
+        self.ranges[from..]
+            .iter()
+            .take_while(|r| r.start < e)
+            .position(|r| {
+                r.start <= s
+                    && r.end >= e
+                    && clamped_subpage_bounds(r.start, r.end, page) == (s, e)
+                    && r.page_hash(page) == Some(hash)
+            })
+            .map(|at| from + at)
+    }
+
+    /// Track the sub-page `[start, end)` with `new` from now on, if it is still tracked with
+    /// `old`. It stays `Shadow`.
+    pub fn rebaseline_subpage(&mut self, start: u64, end: u64, old: u64, new: u64) -> bool {
+        let Some(at) = self.range_tracking(start, end, old) else {
+            return false;
+        };
+        self.ranges[at]
+            .guest_page_hashes
+            .set(start / OWNERSHIP_HASH_PAGE_BYTES, new);
+        // A promotion that hashed a boundary page before this computes it again.
+        self.invalidation_seq = self.invalidation_seq.wrapping_add(1);
+        true
+    }
+
     /// Invalidate ONLY the exact clamped `(sub_start, sub_end)` slices in `modified_subpages`
     /// (`(sub_start, sub_end, expected_old_hash)`) whose owning [`ShadowRange`] still holds that
     /// exact clamped sub-range and `expected_old_hash`, leaving unrelated neighbor `ShadowRange`s
@@ -1087,18 +1125,7 @@ impl SlabOwnershipMap {
             if s >= e {
                 continue;
             }
-            let page_idx = s / OWNERSHIP_HASH_PAGE_BYTES;
-            let idx = self.ranges.partition_point(|r| r.end <= s);
-            let still_matches = self.ranges[idx..]
-                .iter()
-                .take_while(|r| r.start < e)
-                .any(|r| {
-                    r.start <= s
-                        && r.end >= e
-                        && clamped_subpage_bounds(r.start, r.end, page_idx) == (s, e)
-                        && r.page_hash(page_idx) == Some(expected_old)
-                });
-            if !still_matches {
+            if self.range_tracking(s, e, expected_old).is_none() {
                 continue;
             }
             invalidated_subpages = invalidated_subpages.saturating_add(1);

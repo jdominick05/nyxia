@@ -253,20 +253,6 @@ impl GpuVaTableOwner {
         let _ = self.shadow_arena.set((shadow_arena, rt_control));
     }
 
-    /// Reconcile coherent zero-copy UMA CPU writes over active `Shadow` 4 KiB pages before
-    /// reading [`Self::active_shadow_generation`] or building a VA-table snapshot (`#1066`).
-    ///
-    /// Zero-cost no-op when `DiagPsbUmaMode::Off`, unattached, or no shadow entries exist.
-    #[inline]
-    pub fn reconcile_shadow_before_sync(&self) {
-        let Some((sa, rt)) = self.shadow_arena.get() else {
-            return;
-        };
-        if rt.diag_psb_uma_mode() == DiagPsbUmaMode::ShadowArena && sa.has_any() {
-            let _ = sa.reconcile_coherent_cpu_writes();
-        }
-    }
-
     /// Active shadow-arena generation governing VA-table snapshot caching (`0` when `Off`,
     /// unattached, or before any shadow has been created).
     #[inline]
@@ -475,7 +461,6 @@ impl GpuVaTableOwner {
     }
 
     fn sync_upload_impl(&self, force: bool, shadow_safe: bool) -> GpuResult<VaTableBinding> {
-        self.reconcile_shadow_before_sync();
         let current_gen = self.buffer_addrs.mutation_generation();
         let current_shadow_gen = self.active_shadow_generation();
         {
@@ -657,7 +642,6 @@ impl GpuVaTableOwner {
         cmd_kind: CommandListKind,
         shadow_safe: bool,
     ) -> GpuResult<VaTableUpload> {
-        self.reconcile_shadow_before_sync();
         let current_gen = self.buffer_addrs.mutation_generation();
         let current_shadow_gen = self.active_shadow_generation();
         {
