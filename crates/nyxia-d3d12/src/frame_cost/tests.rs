@@ -1157,6 +1157,8 @@ fn waiting_for_the_presenter_lock_is_charged_to_present_lock() {
     let worker = {
         let presenter = Arc::clone(&presenter);
         std::thread::spawn(move || {
+            // The test's other thread counts too.
+            IN_TEST_SESSION.set(true);
             presenter.represent_last_frame().expect("represent");
         })
     };
