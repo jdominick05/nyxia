@@ -7,6 +7,7 @@
 //! - `--homebrew-3d-demo [--device N] [--validation] [--dump-png <path>]`: runs the 3D rotating-geometry temporal homebrew demo.
 //! - `--dump-ui-png <dir>`: renders deterministic showcase UI PNGs for visual regression.
 
+mod alloc_stats;
 mod artwork;
 mod bench;
 mod boot_cli;
@@ -39,6 +40,10 @@ mod unified_overlay;
 mod updater;
 mod upscale;
 mod version;
+
+#[global_allocator]
+static GLOBAL: alloc_stats::CountingAllocator =
+    alloc_stats::CountingAllocator(&alloc_stats::PROCESS);
 
 use std::path::PathBuf;
 

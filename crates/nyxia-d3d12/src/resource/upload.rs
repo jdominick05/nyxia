@@ -1481,6 +1481,7 @@ impl UploadTracker {
         let prepared = self.prepare_pool.execute_batch(
             jobs,
             workers,
+            crate::frame_cost::Category::TexturePrepare,
             |(backing, host, track_pending, late)| {
                 if *late {
                     backing.prepare_late_upload(host)
@@ -1886,6 +1887,7 @@ impl UploadTracker {
             let outcomes = self.prepare_pool.execute_batch(
                 texture_candidates,
                 worker_count,
+                crate::frame_cost::Category::TexturePrepare,
                 prepare_candidate,
                 |_| {
                     PreparedCandidateOutcome::Err(GpuError::InvalidArgument(

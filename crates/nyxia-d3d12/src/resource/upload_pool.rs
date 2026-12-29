@@ -230,11 +230,13 @@ impl UploadPreparePool {
     }
 
     /// Execute `jobs` synchronously across up to `worker_count` threads (including the submit
-    /// thread) and return outcomes in the exact input order.
+    /// thread) and return outcomes in the exact input order, charging the calling thread's
+    /// uncategorized batch time (including waiting on workers) to `category`.
     pub(crate) fn execute_batch<J, O, F, P>(
         &self,
         jobs: Vec<J>,
         worker_count: usize,
+        category: crate::frame_cost::Category,
         run: F,
         on_panic: P,
     ) -> Vec<O>
@@ -249,7 +251,7 @@ impl UploadPreparePool {
             return Vec::new();
         }
         // Jobs run on this thread keep their own categories; the rest, waiting included, is this.
-        let _cost = crate::frame_cost::scope(crate::frame_cost::Category::TexturePrepare);
+        let _cost = crate::frame_cost::scope(category);
         let effective_workers = worker_count.min(self.max_workers).min(job_count).max(1);
         if effective_workers <= 1 || self.shutdown.load(Ordering::Acquire) {
             return jobs
@@ -384,6 +386,7 @@ impl Drop for UploadPreparePool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frame_cost::Category;
     use std::collections::HashSet;
     use std::sync::Barrier;
     use std::thread::ThreadId;
@@ -394,21 +397,40 @@ mod tests {
         let pool = UploadPreparePool::new(4);
         assert_eq!(pool.spawned_workers(), 0);
 
-        let empty: Vec<u32> = pool.execute_batch(Vec::new(), 4, |x: &u32| *x, |_| 0);
+        let empty: Vec<u32> =
+            pool.execute_batch(Vec::new(), 4, Category::TexturePrepare, |x: &u32| *x, |_| 0);
         assert!(empty.is_empty());
         assert_eq!(pool.spawned_workers(), 0);
 
-        let inline = pool.execute_batch(vec![10u32, 20, 30], 1, |x| x * 2, |_| 0);
+        let inline = pool.execute_batch(
+            vec![10u32, 20, 30],
+            1,
+            Category::TexturePrepare,
+            |x| x * 2,
+            |_| 0,
+        );
         assert_eq!(inline, vec![20, 40, 60]);
         assert_eq!(pool.spawned_workers(), 0, "worker_count <= 1 stays inline");
 
         // Request 2 workers -> 1 background worker + submit thread.
-        let batch1 = pool.execute_batch((0..8u32).collect(), 2, |x| x + 1, |_| 0);
+        let batch1 = pool.execute_batch(
+            (0..8u32).collect(),
+            2,
+            Category::TexturePrepare,
+            |x| x + 1,
+            |_| 0,
+        );
         assert_eq!(batch1, (1..=8u32).collect::<Vec<_>>());
         assert_eq!(pool.spawned_workers(), 1);
 
         // Request 16 workers -> capped at max_workers - 1 = 3 background workers.
-        let batch2 = pool.execute_batch((0..16u32).collect(), 16, |x| x * 3, |_| 0);
+        let batch2 = pool.execute_batch(
+            (0..16u32).collect(),
+            16,
+            Category::TexturePrepare,
+            |x| x * 3,
+            |_| 0,
+        );
         assert_eq!(batch2, (0..16u32).map(|x| x * 3).collect::<Vec<_>>());
         assert_eq!(pool.spawned_workers(), 3);
 
@@ -418,6 +440,7 @@ mod tests {
         let batch3 = pool.execute_batch(
             (0..32u32).collect(),
             4,
+            Category::TexturePrepare,
             move |x| {
                 seen_ref.lock().unwrap().insert(std::thread::current().id());
                 x + 100
@@ -438,6 +461,7 @@ mod tests {
             let actual = pool.execute_batch(
                 jobs,
                 4,
+                Category::TexturePrepare,
                 |v| {
                     // Invert completion timing so early indices finish after late indices.
                     let delay_ms = u64::from(11 - (*v % 12)) * 2;
@@ -457,6 +481,7 @@ mod tests {
         let out = pool.execute_batch(
             vec![1u32, 2, 3, 4, 5, 6],
             4,
+            Category::TexturePrepare,
             |v| {
                 assert!(*v != 3, "boom-3");
                 if *v == 5 {
@@ -479,13 +504,20 @@ mod tests {
         );
 
         // Pool must still accept and complete subsequent batches cleanly.
-        let follow_up = pool.execute_batch(vec![7u32, 8, 9, 10], 4, |v| Ok(*v + 1), Err);
+        let follow_up = pool.execute_batch(
+            vec![7u32, 8, 9, 10],
+            4,
+            Category::TexturePrepare,
+            |v| Ok(*v + 1),
+            Err,
+        );
         assert_eq!(follow_up, vec![Ok(8), Ok(9), Ok(10), Ok(11)]);
 
         // Inline path also isolates panics identically.
         let inline_out = pool.execute_batch(
             vec![1u32, 2],
             1,
+            Category::TexturePrepare,
             |v| {
                 assert!(*v != 2, "inline-boom");
                 Ok(*v)
@@ -512,6 +544,7 @@ mod tests {
                         let out = pool.execute_batch(
                             jobs,
                             4,
+                            Category::TexturePrepare,
                             |v| {
                                 std::thread::sleep(Duration::from_millis(1));
                                 v + 5
@@ -534,7 +567,13 @@ mod tests {
     fn spawn_failure_falls_back_inline_without_deadlock_or_stale_tasks() {
         let pool = UploadPreparePool::new(4);
         pool.force_spawn_failure.store(true, Ordering::Release);
-        let out = pool.execute_batch(vec![1u32, 2, 3, 4], 4, |v| v * v, |_| 0);
+        let out = pool.execute_batch(
+            vec![1u32, 2, 3, 4],
+            4,
+            Category::TexturePrepare,
+            |v| v * v,
+            |_| 0,
+        );
         assert_eq!(out, vec![1, 4, 9, 16]);
         assert_eq!(pool.spawned_workers(), 0);
         assert_eq!(pool.queue_len(), 0);
@@ -543,7 +582,13 @@ mod tests {
     #[test]
     fn shutdown_joins_all_workers_is_idempotent_and_falls_back_inline() {
         let pool = UploadPreparePool::new(4);
-        let out = pool.execute_batch(vec![1u32, 2, 3, 4], 4, |v| v + 1, |_| 0);
+        let out = pool.execute_batch(
+            vec![1u32, 2, 3, 4],
+            4,
+            Category::TexturePrepare,
+            |v| v + 1,
+            |_| 0,
+        );
         assert_eq!(out, vec![2, 3, 4, 5]);
         assert_eq!(pool.spawned_workers(), 3);
 
@@ -555,7 +600,13 @@ mod tests {
         pool.shutdown(); // idempotent
 
         // Batches after shutdown still succeed inline without spawning.
-        let after = pool.execute_batch(vec![5u32, 6, 7], 4, |v| v * 2, |_| 0);
+        let after = pool.execute_batch(
+            vec![5u32, 6, 7],
+            4,
+            Category::TexturePrepare,
+            |v| v * 2,
+            |_| 0,
+        );
         assert_eq!(after, vec![10, 12, 14]);
         assert_eq!(pool.spawned_workers(), 0);
 
@@ -598,6 +649,7 @@ mod tests {
         let out = pool.execute_batch(
             jobs,
             4,
+            Category::TexturePrepare,
             move |job| {
                 run_threads_ref
                     .lock()
@@ -639,6 +691,7 @@ mod tests {
             pool.execute_batch(
                 jobs2,
                 4,
+                Category::TexturePrepare,
                 |job| {
                     std::thread::sleep(Duration::from_millis(2));
                     assert!(job.id != 2, "job-2-panic");
@@ -656,7 +709,13 @@ mod tests {
         );
 
         // Pool remains healthy for subsequent batches.
-        let follow = pool.execute_batch(vec![1u32, 2, 3, 4], 4, |v| v + 10, |_| 0);
+        let follow = pool.execute_batch(
+            vec![1u32, 2, 3, 4],
+            4,
+            Category::TexturePrepare,
+            |v| v + 10,
+            |_| 0,
+        );
         assert_eq!(follow, vec![11, 12, 13, 14]);
     }
 }
