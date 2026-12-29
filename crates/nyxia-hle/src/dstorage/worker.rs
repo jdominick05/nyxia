@@ -62,6 +62,9 @@ pub(super) fn execute_segment_request(
     match req {
         SegmentRequest::Windows { req, _file_ref } => {
             let hr = execute_request(&req);
+            if hr != S_OK {
+                super::failures::windows(&req, hr);
+            }
             drop(_file_ref);
             SegmentOutcome::Windows {
                 hr,
@@ -189,6 +192,7 @@ pub(super) fn apply_segment_outcome(
                     msg.push(')');
                     crate::trace::record_hle_call(msg);
                 }
+                super::failures::xbox(&req, &res);
                 record_request_failure(error_state, res.hr, req.req.cancellation_tag);
             }
         }

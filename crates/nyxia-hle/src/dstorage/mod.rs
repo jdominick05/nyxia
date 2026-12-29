@@ -5,6 +5,7 @@
 mod abi;
 mod execute;
 mod exports;
+mod failures;
 mod observe;
 mod queue;
 mod telemetry;
