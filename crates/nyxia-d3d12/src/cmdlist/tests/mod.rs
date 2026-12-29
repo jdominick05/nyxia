@@ -1,3 +1,4 @@
+mod direct_mesh_tests;
 pub(crate) mod indirect_tests;
 mod pointer_validation_tests;
 mod quiet_exit_tests;
@@ -1128,6 +1129,9 @@ struct ReplayTestHost {
     lifecycle_events: Mutex<Vec<&'static str>>,
     root_descriptor_calls: Mutex<Vec<RootDescriptor>>,
     root_constant_calls: Mutex<Vec<(u32, Vec<u32>)>>,
+    captured_mesh_draws: Mutex<Vec<(CommandListId, DispatchArgs)>>,
+    /// Refuse direct mesh draws as a device with lower group limits does.
+    refuse_mesh_groups: AtomicBool,
     features: gantry_host_api::device::Features,
 }
 
@@ -1174,6 +1178,8 @@ impl ReplayTestHost {
             lifecycle_events: Mutex::new(Vec::new()),
             root_descriptor_calls: Mutex::new(Vec::new()),
             root_constant_calls: Mutex::new(Vec::new()),
+            captured_mesh_draws: Mutex::new(Vec::new()),
+            refuse_mesh_groups: AtomicBool::new(false),
             features,
         }
     }
@@ -1694,6 +1700,14 @@ impl HostGpu for ReplayTestHost {
     fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
         self.inner.draw_indexed(list, args)?;
         self.record(list, "draw_indexed");
+        Ok(())
+    }
+    fn draw_mesh_tasks(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+        if self.refuse_mesh_groups.load(Ordering::Relaxed) {
+            return Err(GpuError::Unsupported("mesh group count"));
+        }
+        self.captured_mesh_draws.lock().unwrap().push((list, args));
+        self.record(list, "draw_mesh_tasks");
         Ok(())
     }
     fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
