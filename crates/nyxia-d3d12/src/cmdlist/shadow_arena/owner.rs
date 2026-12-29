@@ -1825,6 +1825,18 @@ impl ShadowArenaOwner {
         self.promote_range_to_shadow_inner(host, None, slab_id, start, len, mode)
     }
 
+    /// Return the written `modified` sub-pages of `entry` to `Guest`.
+    fn give_back_written(&self, entry: &ShadowArenaEntry, modified: &[(u64, u64, u64)]) {
+        let inv = {
+            let mut map = entry.ownership.lock().unwrap_or_else(|p| p.into_inner());
+            map.apply_modified_subpages(modified)
+        };
+        if inv > 0 {
+            self.core.note_written_pages(inv);
+            self.core.generation.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
     /// Promote `[start, start + len)` on shadowed slab `slab_id` from `Guest` to `Shadow`,
     /// emitting `guest -> shadow` gap copies **immediately** into `cmd` (`#1095`).
     ///
@@ -1891,6 +1903,7 @@ impl ShadowArenaOwner {
         let mut precomputed_subpages: HashMap<(u64, u64), u64> = HashMap::new();
         let mut verified_boundaries: HashMap<(u64, u64), (u64, u64)> = HashMap::new();
         let mut observed_invalidation_seq: Option<u64> = None;
+        let mut copied_boundaries = false;
         let can_hash = self.core.can_hash_guest_memory();
 
         let changed = loop {
@@ -2032,20 +2045,15 @@ impl ShadowArenaOwner {
                             verified_boundaries.insert((old_s, old_e), (old_h, cur_h));
                         }
                     }
-                    if immediate.is_none() {
+                    // Once only: a page that is written on and on is handed back instead, or this
+                    // loop would never end. The immediate copies of `cmd` also need `Guest`, as
+                    // the queued ones of this call have run.
+                    if immediate.is_none() && !copied_boundaries {
                         let (pages, _) = self.keep_written(&entry, &modified);
                         self.core.note_written_pages(pages);
-                    } else if !modified.is_empty() {
-                        // The queued copies of this call have run: what is copied into `cmd`
-                        // now has to be `Guest` first.
-                        let inv = {
-                            let mut map = entry.ownership.lock().unwrap_or_else(|p| p.into_inner());
-                            map.apply_modified_subpages(&modified)
-                        };
-                        if inv > 0 {
-                            self.core.note_written_pages(inv);
-                            self.core.generation.fetch_add(1, Ordering::AcqRel);
-                        }
+                        copied_boundaries = !modified.is_empty();
+                    } else {
+                        self.give_back_written(&entry, &modified);
                     }
                 }
                 PromoteWork::CopyAndHash {
@@ -2232,6 +2240,7 @@ impl ShadowArenaOwner {
         let mut precomputed: HashMap<(u64, u64), u64> = HashMap::new();
         let mut verified_boundaries: HashMap<(u64, u64), (u64, u64)> = HashMap::new();
         let mut observed_invalidation_seq: Option<u64> = None;
+        let mut copied_boundaries = false;
         let changed = loop {
             enum RecordWork {
                 VerifyBoundaries(Vec<(u64, u64, u64)>),
@@ -2303,8 +2312,14 @@ impl ShadowArenaOwner {
                             verified_boundaries.insert((old_s, old_e), (old_h, cur_h));
                         }
                     }
-                    let (pages, _) = self.keep_written(&entry, &modified);
-                    self.core.note_written_pages(pages);
+                    // Once only, as in a promotion.
+                    if !copied_boundaries {
+                        let (pages, _) = self.keep_written(&entry, &modified);
+                        self.core.note_written_pages(pages);
+                        copied_boundaries = !modified.is_empty();
+                    } else {
+                        self.give_back_written(&entry, &modified);
+                    }
                 }
                 RecordWork::HashSubpages(missing_subpages) => {
                     for (sub_s, sub_e) in missing_subpages {

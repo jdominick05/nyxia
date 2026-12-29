@@ -16420,3 +16420,108 @@ fn shadow_arena_cpu_writes_to_shadowed_parts_reach_the_shadow_as_they_were_read(
     host.destroy_command_list(cmd);
     drop(guest_ram);
 }
+
+/// A promotion beside a part that is written on and on ends: the written page is copied once and
+/// then handed back to `Guest`.
+#[test]
+fn shadow_arena_a_promotion_beside_a_page_that_keeps_changing_ends() {
+    use crate::exports::{GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation};
+
+    struct OkPin;
+    impl GuestMemoryPin for OkPin {}
+    /// Changes byte 5 of the slab on every pin that covers it, while there is a budget for it.
+    #[derive(Default)]
+    struct WritingPinner {
+        slab: AtomicUsize,
+        writes_left: AtomicUsize,
+    }
+    impl GuestMemoryPinner for WritingPinner {
+        fn pin_readable(&self, addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            let byte = self.slab.load(Ordering::SeqCst) + 5;
+            let take = |left: usize| left.checked_sub(1);
+            if addr <= byte
+                && self
+                    .writes_left
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, take)
+                    .is_ok()
+            {
+                // SAFETY: inside the slab, which outlives the arena's use of it.
+                unsafe {
+                    let byte = byte as *mut u8;
+                    byte.write_volatile(byte.read_volatile().wrapping_add(1));
+                }
+            }
+            Some(Box::new(OkPin))
+        }
+    }
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let host: Arc<dyn HostGpu> = Arc::new(ReplayTestHost::new());
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let timeline = Arc::new(DeviceTimeline::new());
+    let reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+    let slab_size = 2 * 4096u64;
+    let mut guest_ram = vec![0x33u8; slab_size as usize];
+    let base_va = guest_ram.as_mut_ptr() as u64;
+    let query: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr| {
+        (base_va..base_va + slab_size)
+            .contains(&(addr as u64))
+            .then_some(GuestVirtualAllocation {
+                allocation_base: base_va as usize,
+                allocation_size: slab_size as usize,
+                region_base: base_va as usize,
+                region_size: slab_size as usize,
+                committed: true,
+                protection: 0x04, // PAGE_READWRITE
+                is_physical: false,
+            })
+    });
+    let pinner = Arc::new(WritingPinner::default());
+    pinner.slab.store(base_va as usize, Ordering::SeqCst);
+    let arena = ShadowArenaOwner::new(Arc::clone(&host), Arc::clone(&buffer_addrs), reaper)
+        .with_device_timeline(timeline)
+        .with_guest_memory_hooks(Some(query), Some(pinner.clone()));
+    let slab = make_slab_buf(&*host, slab_size);
+    buffer_addrs.insert_uma_slab(base_va, slab_size, slab);
+    let entry = arena.ensure_shadow(slab).expect("shadow").entry;
+    let cmd = host.create_command_list(CommandListKind::Compute).unwrap();
+    host.begin_command_list(cmd).unwrap();
+    let promote = |start: u64| {
+        arena
+            .promote_range_to_shadow(
+                &*host,
+                cmd,
+                CommandListKind::Compute,
+                slab,
+                start,
+                100,
+                PromoteMode::ReadModifyWrite,
+            )
+            .expect("promote")
+    };
+
+    // A copying promotion, then one that only records a GPU write.
+    for gpu_write in [false, true] {
+        arena.invalidate_cpu_range(slab, 0, slab_size);
+        pinner.writes_left.store(0, Ordering::SeqCst);
+        assert!(promote(0));
+        pinner.writes_left.store(1000, Ordering::SeqCst);
+        if gpu_write {
+            arena.record_gpu_written_range(slab, 100, 100);
+        } else {
+            assert!(promote(100));
+        }
+        let writes = 1000 - pinner.writes_left.load(Ordering::SeqCst);
+        assert!(writes < 10, "gpu_write={gpu_write}: {writes} rounds");
+        assert_eq!(
+            entry.classify_range(100, 200),
+            RangeClassification::AllShadow,
+            "gpu_write={gpu_write}"
+        );
+    }
+
+    host.end_command_list(cmd).unwrap();
+    host.destroy_command_list(cmd);
+}
