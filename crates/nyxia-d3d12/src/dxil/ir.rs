@@ -202,6 +202,8 @@ pub struct DxilResourceBinding {
     pub kind: u32,
     /// Element/struct stride in bytes for structured buffers (0 otherwise).
     pub stride: u32,
+    /// UAV declared `globallycoherent`: its writes must reach other thread groups of the dispatch.
+    pub globally_coherent: bool,
     /// Optional resource name.
     pub name: String,
 }

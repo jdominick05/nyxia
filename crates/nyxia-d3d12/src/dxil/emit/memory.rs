@@ -694,6 +694,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
             func: self.func,
             types: self.console_mem_types,
             op_types: &self.dxil_op_types,
+            handle_access: MEM_ACCESS_ALIGNED,
         };
         if let Some(valid_id) = guard_valid {
             crate::dxil_console_mem::emit_va_guarded_atomic_rmw(

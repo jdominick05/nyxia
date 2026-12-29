@@ -37,6 +37,8 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                 self.vals
                     .insert(*res_id, DxilVal::Scalar(c, SpirvScalarTy::U32));
             }
+            // `BarrierMode` bits: 1 synchronizes the thread group, 2 fences UAV memory for the
+            // device, 4 fences it for the thread group, 8 fences groupshared memory.
             DXOP_BARRIER => {
                 let mode = args
                     .get(1)
@@ -53,17 +55,24 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                     sem |= 0x100; // WorkgroupMemory
                 }
                 if (mode & 0x6) != 0 {
-                    sem |= 0x40; // UniformMemory
+                    // UAV memory is PhysicalStorageBuffer (UniformMemory) or storage images.
+                    sem |= 0x40 | 0x800; // UniformMemory | ImageMemory
                 }
                 if sem == 0x8 {
                     sem |= 0x100;
                 }
                 let sem_id = self.get_u32_const(sem);
-                SpvBuilder::emit(
-                    &mut self.b.body,
-                    OP_CONTROL_BARRIER,
-                    &[exec_scope, mem_scope, sem_id],
-                );
+                if (mode & 0x1) != 0 {
+                    SpvBuilder::emit(
+                        &mut self.b.body,
+                        OP_CONTROL_BARRIER,
+                        &[exec_scope, mem_scope, sem_id],
+                    );
+                } else {
+                    // A memory fence only: invocations may reach it in divergent control flow,
+                    // where a control barrier is undefined.
+                    SpvBuilder::emit(&mut self.b.body, OP_MEMORY_BARRIER, &[mem_scope, sem_id]);
+                }
             }
             DXOP_WAVE_GET_LANE_INDEX => {
                 self.ensure_cap(CAP_GROUP_NON_UNIFORM);
