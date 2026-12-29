@@ -155,6 +155,49 @@ pub fn detect_wave64(decoded: &[gfx10::Instruction]) -> Result<bool, ShaderBridg
     Ok(has_pair_w64)
 }
 
+/// Whether every use of the entry scalar `start` is a way into an `m0` that only
+/// interpolation reads: a 32-bit scalar move (which is also what a save to and a restore
+/// from a VGPR lane are in the IR) or a phi, ending in at least one such `m0`. Vulkan
+/// interpolation takes no `m0`, so what the register holds then does not matter.
+fn reaches_only_interpolation_m0(
+    program: &ir::Program,
+    start: Value,
+    m0_only_interpolates: &dyn Fn(Value) -> bool,
+) -> bool {
+    let mut reached = HashSet::from([start]);
+    let mut pending = vec![start];
+    let mut into_m0 = false;
+    while let Some(value) = pending.pop() {
+        let mut next = Vec::new();
+        for block in &program.blocks {
+            for phi in &block.phis {
+                if phi.args.contains(&value) {
+                    if !matches!(phi.reg, Reg::S(_)) {
+                        return false;
+                    }
+                    next.push(phi.value);
+                }
+            }
+            for inst in &block.insts {
+                if !inst.reads.iter().any(|&(_, v)| v == value) {
+                    continue;
+                }
+                let is_move =
+                    inst.name() == "s_mov_b32" && inst.reads.len() == 1 && inst.writes.len() == 1;
+                match inst.writes.first() {
+                    Some(&(Reg::S(M0_SGPR), m0)) if is_move && m0_only_interpolates(m0) => {
+                        into_m0 = true;
+                    }
+                    Some(&(Reg::S(c), copy)) if is_move && c != M0_SGPR => next.push(copy),
+                    _ => return false,
+                }
+            }
+        }
+        pending.extend(next.into_iter().filter(|&v| reached.insert(v)));
+    }
+    into_m0
+}
+
 fn is_vintrp_m0_user(inst: &ir::Inst) -> bool {
     matches!(inst.fields, Fields::Vintrp { .. })
         || matches!(
@@ -1373,7 +1416,7 @@ pub(super) fn collect_real_source_reads_with_init(
         }
     }
 
-    let proven_scratch_sgprs = match initialized_sgprs {
+    let mut proven_scratch_sgprs = match initialized_sgprs {
         Some(init_sgprs) => compute_proven_scratch_sgprs(
             program,
             &entry_sgprs,
@@ -1386,6 +1429,24 @@ pub(super) fn collect_real_source_reads_with_init(
         ),
         None => BTreeSet::new(),
     };
+    // `PRIM_MASK` follows the user SGPRs, so it has no binding. A shader short of scalar
+    // registers keeps it in a VGPR lane until an interpolation needs `m0` again, which the
+    // `m0` rules above cannot see through.
+    if stage == ShaderStage::Fragment
+        && let Some(init_sgprs) = initialized_sgprs
+    {
+        for &sgpr in &read_sgprs {
+            if sgpr < init_sgprs || covered_sgprs[sgpr as usize] {
+                continue;
+            }
+            let entry = entry_sgprs.iter().find(|&(_, &c)| c == sgpr);
+            if entry.is_some_and(|(&value, _)| {
+                reaches_only_interpolation_m0(program, value, &|m0| m0_val_other(m0).is_none())
+            }) {
+                proven_scratch_sgprs.insert(sgpr);
+            }
+        }
+    }
 
     RealSourceReads {
         vgprs: read_vgprs,

@@ -234,6 +234,13 @@ const COMPUTE_LDS_FALLBACK_BYTES: u32 = 32_768;
 /// Maximum per-workgroup LDS allocation supported by `gfx10-spv` (64 KiB).
 const MAX_COMPUTE_LDS_BYTES: u32 = 65_536;
 
+/// `ds_*` operations that move a register between the lanes of a wave. They use the data
+/// share's routing only: no address, no LDS word read or written (RDNA 2 ISA,
+/// `DS_SWIZZLE_B32` and `DS_BPERMUTE_B32`), so they need no LDS allocation.
+fn is_lane_only_ds(name: &str) -> bool {
+    matches!(name, "ds_swizzle_b32" | "ds_bpermute_b32")
+}
+
 /// Unpack a stripped `NOBC` -> `XBCH` v3 -> `zlib` -> `FSSM` v0x101 shader and
 /// compile its GFX10.3 machine code to Vulkan 1.3 SPIR-V via `gfx10-spv`.
 ///
@@ -694,17 +701,22 @@ pub(crate) fn compile_nobc_fssm_to_spirv_tagged(
         }
         ShaderStage::Mesh => {
             let psv = mesh_psv.expect("mesh PSV0 metadata validated");
-            let has_lds = program
+            let ds_names: Vec<&str> = program
                 .blocks
                 .iter()
                 .flat_map(|b| &b.insts)
-                .any(|inst| matches!(inst.fields, Fields::Ds { .. }));
-            let lds_bytes = if !has_lds {
+                .filter(|inst| matches!(inst.fields, Fields::Ds { .. }))
+                .map(|inst| inst.name())
+                .collect();
+            let lds_bytes = if ds_names.is_empty() {
                 0
             } else if psv.group_shared_bytes_used == 0 {
-                return Err(ShaderBridgeError::Malformed(
-                    "NOBC FSSM mesh uses LDS without PSV0 GroupSharedBytesUsed",
-                ));
+                if !ds_names.iter().all(|name| is_lane_only_ds(name)) {
+                    return Err(ShaderBridgeError::Malformed(
+                        "NOBC FSSM mesh uses LDS without PSV0 GroupSharedBytesUsed",
+                    ));
+                }
+                0
             } else {
                 let rounded = psv
                     .group_shared_bytes_used
