@@ -116,6 +116,17 @@ impl DelayedState {
     }
 }
 
+/// Prepare one of our own functions for a task queue.
+///
+/// A queue calls every callback with the guest's static TLS installed. A host function run
+/// that way reads and writes guest memory through each of its thread locals, so it has to go
+/// through a stub that installs the host's TLS for the call.
+pub(super) fn host_queue_callback(callback: XTaskQueueCallback) -> XTaskQueueCallback {
+    let stub = crate::tls_bridge::wrap_host_thunk(callback as usize);
+    // SAFETY: `stub` is `callback` itself or a stub that jumps to it with the same signature.
+    unsafe { std::mem::transmute::<usize, XTaskQueueCallback>(stub) }
+}
+
 /// Invoke an `XTaskQueueCallback` when the address is a host routine or the host is x86_64.
 ///
 /// Guest-span addresses are skipped on non-x86_64 hosts, matching `threadpool.rs`.
@@ -1430,5 +1441,112 @@ mod tests {
         ));
 
         win64_xtask_queue_close_handle(q);
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    mod host_tls {
+        use super::*;
+        use crate::gdk::async_ops::{
+            XAsyncBlock, async_completion_trampoline, complete_async_block, init_async_block,
+        };
+        use crate::tls_bridge::win64::{ThreadTlsSwapFrame, set_thread_swap_frame};
+        use std::sync::atomic::AtomicUsize;
+
+        nyxia_guest_fn! {
+        /// Stores the TLS table it runs with. Uses no thread local itself.
+        unsafe extern "win64" fn store_tls_table(context: *mut c_void, _canceled: bool) {
+            // SAFETY: the tests pass an `AtomicUsize` that outlives the dispatch.
+            let seen = unsafe { &*(context as *const AtomicUsize) };
+            seen.store(
+                // SAFETY: `gs:[0x58]` is always readable on Windows x86_64.
+                unsafe { crate::tls::read_gs_tls_pointer() } as usize,
+                Ordering::Release,
+            );
+        }
+        }
+
+        nyxia_guest_fn! {
+        unsafe extern "win64" fn ignore_completion(_block: *mut XAsyncBlock) {}
+        }
+
+        fn manual_queue() -> XTaskQueueHandle {
+            let mut queue: XTaskQueueHandle = std::ptr::null_mut();
+            let manual = XTaskQueueDispatchMode::Manual as u32;
+            // SAFETY: `queue` is writable.
+            let hr = unsafe { win64_xtask_queue_create(manual, manual, &mut queue) };
+            assert_eq!(hr, S_OK);
+            queue
+        }
+
+        #[test]
+        fn a_queued_host_function_runs_with_the_host_tls() {
+            let work = XTaskQueuePort::Work as u32;
+            let queue = manual_queue();
+            let as_host = AtomicUsize::new(0);
+            let as_guest = AtomicUsize::new(0);
+            for (seen, callback) in [
+                (&as_host, host_queue_callback(store_tls_table)),
+                (&as_guest, store_tls_table as XTaskQueueCallback),
+            ] {
+                let context = std::ptr::from_ref(seen) as *mut c_void;
+                // SAFETY: both contexts live until the queue is closed below.
+                let hr = unsafe {
+                    win64_xtask_queue_submit_callback(queue, work, context, Some(callback))
+                };
+                assert_eq!(hr, S_OK);
+            }
+
+            // SAFETY: `gs:[0x58]` is always readable on Windows x86_64.
+            let host_table = unsafe { crate::tls::read_gs_tls_pointer() };
+            let mut guest_slot0 = 0u64;
+            let mut guest_table = [(&raw mut guest_slot0).cast::<u8>()];
+            let mut frame = Box::new(ThreadTlsSwapFrame::new(
+                host_table,
+                guest_table.as_mut_ptr(),
+            ));
+            set_thread_swap_frame(&mut *frame);
+            let ran = [0, 1].map(|_| win64_xtask_queue_dispatch(queue, work, 0));
+            set_thread_swap_frame(std::ptr::null_mut());
+
+            assert_eq!(ran, [true, true]);
+            assert_eq!(as_host.load(Ordering::Acquire), host_table as usize);
+            assert_eq!(
+                as_guest.load(Ordering::Acquire),
+                guest_table.as_ptr() as usize,
+                "a guest callback keeps the guest's TLS"
+            );
+            win64_xtask_queue_close_handle(queue);
+        }
+
+        #[test]
+        fn a_finished_async_block_queues_the_stub_and_not_the_host_function() {
+            let queue = manual_queue();
+            let mut block = XAsyncBlock {
+                queue,
+                callback: Some(ignore_completion),
+                ..XAsyncBlock::default()
+            };
+            // SAFETY: `block` is valid until the queue is closed below.
+            unsafe {
+                assert!(init_async_block(&mut block).is_some());
+                complete_async_block(&mut block, S_OK, Vec::new());
+            }
+            let queued = {
+                let state = lookup_queue(queue).expect("open queue");
+                let items = state.port(XTaskQueuePort::Completion).items.lock().unwrap();
+                items.front().expect("one completion").callback as usize
+            };
+            assert_ne!(queued, async_completion_trampoline as *const () as usize);
+            assert_eq!(
+                queued,
+                host_queue_callback(async_completion_trampoline) as usize
+            );
+            assert!(win64_xtask_queue_dispatch(
+                queue,
+                XTaskQueuePort::Completion as u32,
+                0
+            ));
+            win64_xtask_queue_close_handle(queue);
+        }
     }
 }
