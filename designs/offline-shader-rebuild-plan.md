@@ -110,14 +110,29 @@ Every captured input goes through the same `ShaderCache` call the launch uses, o
 (one per core, at most 8), and the cache is saved by the same writer. No Vulkan device is created.
 The report gives counts per translator bucket, failures with reason and code offset, size-limit hits
 with word counts, the slowest and largest modules, what the capture itself lost, and the time. The
-JSON form holds digests, numbers and translator reasons only. `--baseline-json` lists newly failing,
-newly passing, changed size and changed SPIR-V digest against an earlier report.
+JSON form holds digests, numbers and translator reasons only.
 
-The exit code is non-zero when an input newly fails against the baseline, when a key recomputed by
-the capturing build's translator differs from the captured one, when inputs were skipped because
-`NYXIA_FORCE_BVH_STUB` differs from the capture, or when the cache exceeds its size limit; in the
-last three cases no cache is written. Failures alone are reported, not gated. An existing output is
-replaced only with `--overwrite`; the file is written beside it and renamed.
+It starts with what the folder holds, which answers for a launch that was killed before it could
+print its final line: inputs, refusals and pipelines, the records whose bytes are missing, the
+segments ending in a torn record, the segments without statistics (that process did not
+exit), damaged segments with the bytes left unread, and the verdict. `Capture complete: NO` names
+what is known to be missing: records without their bytes, unreadable or damaged segments and
+records, and dropped inputs still absent. `cannot be checked` means drops were counted but the
+folder does not list what was lost, or pipeline records were dropped. Otherwise it is `yes`, for
+what was recorded: what a killed process still had queued, and the record it was writing, leave
+nothing to judge.
+
+`--baseline-json` compares with an earlier report by input identity and prints, by bucket, the status
+changes and the number of outputs whose SPIR-V, size or stage interface changed. This is the check to
+run before a change that resets the cache: save a report with the current build, then compare with
+the new one, without `--shader-cache` (the cache is written whatever the comparison says).
+
+The exit code is non-zero when an input that compiled in the baseline no longer does (or is no longer
+in the run at all, or is newly rejected by `spirv-val` when both runs ran it), when a key recomputed by the capturing build's translator differs from the
+captured one, when inputs were skipped because `NYXIA_FORCE_BVH_STUB` differs from the capture, or
+when the cache exceeds its size limit; in the last three cases no cache is written. Failures alone
+are reported, not gated, and neither is an incomplete capture. An existing output is replaced only
+with `--overwrite`; the file is written beside it and renamed.
 
 `--only` takes hex prefixes of a shader digest (as printed by `[nyxia-skip]`), input identity or
 captured cache key. It prints the full refusal reason and the decoded operations around the code

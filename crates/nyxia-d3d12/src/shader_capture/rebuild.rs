@@ -14,6 +14,7 @@ use gantry_host_api::pipeline::ShaderStage;
 use gfx10_spv::spirv::BvhFloatMode;
 
 use super::record::{Capture, CaptureInput, InputRecord};
+use super::writer::MAX_LISTED_DROPS;
 use crate::dxbc::parse_dxbc_container;
 use crate::root_sig::NyrsRootSignature;
 use crate::shader::{
@@ -150,6 +151,16 @@ pub struct RebuildEntry {
 pub struct RebuildCaptureInfo {
     /// Distinct captured inputs.
     pub inputs: u64,
+    /// Inputs recorded as having had no usable translation.
+    pub refusals: u64,
+    /// Inputs whose shader bytes are not in the folder.
+    pub inputs_without_bytes: u64,
+    /// Refusals without their input or its bytes.
+    pub refusals_without_bytes: u64,
+    /// Pipelines naming a shader whose bytes are not in the folder.
+    pub pipelines_without_bytes: u64,
+    /// Segments holding statistics, which a process writes before it exits.
+    pub segments_with_statistics: u64,
     /// Distinct captured pipelines.
     pub pipelines: u64,
     /// Segment files (one per capturing process).
@@ -158,6 +169,10 @@ pub struct RebuildCaptureInfo {
     pub corrupt_records: u64,
     /// Segments cut short, as after a killed process.
     pub truncated_segments: u64,
+    /// Segments with a damaged record header, after which nothing is read.
+    pub damaged_segments: u64,
+    /// Bytes left unread after damaged headers.
+    pub unread_bytes: u64,
     /// Segments that could not be read at all.
     pub unreadable_segments: u64,
     /// Inputs whose shader bytes are missing or damaged.
@@ -170,11 +185,62 @@ pub struct RebuildCaptureInfo {
     pub write_errors: u64,
     /// Distinct inputs that were dropped and are still absent from the capture.
     pub inputs_missing: u64,
+    /// Drops and write errors counted by processes that list no lost input, or could not list
+    /// them all: whether they were made up for cannot be told.
+    pub unverified_drops: u64,
     /// Pipeline records the capturing processes dropped with a full queue.
     pub dropped_pipelines: u64,
     /// Shaders of captured pipelines that no launch asked to translate: their options are not
     /// known, so they are not rebuilt.
     pub untranslated_pipeline_shaders: u64,
+}
+
+impl RebuildCaptureInfo {
+    /// What the folder is known to lack. What a killed process still had queued leaves no trace
+    /// and is not judged, and neither is a record torn off the end of a segment while it was
+    /// being written.
+    #[must_use]
+    pub fn incomplete_reasons(&self) -> Vec<String> {
+        let mut reasons = Vec::new();
+        let mut note = |count: u64, what: &str| {
+            if count > 0 {
+                reasons.push(format!("{count} {what}"));
+            }
+        };
+        note(self.inputs_without_bytes, "inputs lack their shader bytes");
+        note(self.refusals_without_bytes, "refusals lack their bytes");
+        note(self.pipelines_without_bytes, "pipelines lack shader bytes");
+        note(self.unreadable_segments, "segments cannot be read");
+        note(self.damaged_segments, "segments are damaged part way");
+        note(self.corrupt_records, "records are damaged");
+        // Inputs whose bytes are there but cannot be used.
+        note(
+            self.unreadable_inputs
+                .saturating_sub(self.inputs_without_bytes),
+            "inputs have damaged bytes or root signatures",
+        );
+        note(self.inputs_missing, "dropped inputs were never captured");
+        reasons
+    }
+
+    /// Counted losses the folder can neither show to be missing nor to have been made up for.
+    #[must_use]
+    pub fn unverified_reasons(&self) -> Vec<String> {
+        let mut reasons = Vec::new();
+        if self.unverified_drops > 0 {
+            reasons.push(format!(
+                "{} drops or write errors with no list of what was lost",
+                self.unverified_drops
+            ));
+        }
+        if self.dropped_pipelines > 0 {
+            reasons.push(format!(
+                "{} pipeline records dropped",
+                self.dropped_pipelines
+            ));
+        }
+        reasons
+    }
 }
 
 /// The cache file that was written.
@@ -681,13 +747,39 @@ pub fn rebuild_shader_cache(
             )
         })
         .collect();
+    let has_bytes = |blob: &[u8; 32]| capture.blobs.contains_key(blob);
+    let input_has_bytes = |id: &[u8; 32]| {
+        capture
+            .inputs
+            .get(id)
+            .is_some_and(|i| has_bytes(&i.record.blob))
+    };
     let mut info = RebuildCaptureInfo {
         inputs: capture.inputs.len() as u64,
+        refusals: capture.refusals.len() as u64,
+        inputs_without_bytes: capture
+            .inputs
+            .values()
+            .filter(|i| !has_bytes(&i.record.blob))
+            .count() as u64,
+        refusals_without_bytes: capture
+            .refusals
+            .keys()
+            .filter(|id| !input_has_bytes(id))
+            .count() as u64,
+        pipelines_without_bytes: capture
+            .pipelines
+            .values()
+            .filter(|p| !p.stages.iter().all(|(_, blob)| has_bytes(blob)))
+            .count() as u64,
+        segments_with_statistics: capture.stats.len() as u64,
         untranslated_pipeline_shaders: untranslated_pipeline_shaders(&capture),
         pipelines: capture.pipelines.len() as u64,
         segments: capture.segments,
         corrupt_records: capture.corrupt_records,
         truncated_segments: capture.truncated_segments,
+        damaged_segments: capture.damaged_segments,
+        unread_bytes: capture.unread_bytes,
         unreadable_segments: capture.unreadable_segments,
         unreadable_inputs: worker.unreadable.into_inner(),
         ..RebuildCaptureInfo::default()
@@ -698,6 +790,10 @@ pub fn rebuild_shader_cache(
         info.dropped_disk_limit += stats.dropped_disk;
         info.write_errors += stats.write_errors;
         info.dropped_pipelines += stats.dropped_pipelines;
+        let drops = stats.dropped_queue + stats.dropped_disk + stats.write_errors;
+        if stats.dropped_keys.is_empty() || stats.dropped_keys.len() >= MAX_LISTED_DROPS {
+            info.unverified_drops += drops;
+        }
         missing.extend(
             stats
                 .dropped_keys

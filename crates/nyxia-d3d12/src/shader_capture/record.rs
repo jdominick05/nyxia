@@ -507,7 +507,12 @@ pub(super) struct Capture {
     pub(super) segments: u64,
     pub(super) total_bytes: u64,
     pub(super) corrupt_records: u64,
+    /// Segments ending in a record that was cut off while being written.
     pub(super) truncated_segments: u64,
+    /// Segments with a record header that no interrupted write leaves behind.
+    pub(super) damaged_segments: u64,
+    /// Bytes after such headers, which are not read.
+    pub(super) unread_bytes: u64,
     pub(super) unreadable_segments: u64,
 }
 
@@ -568,11 +573,18 @@ impl Capture {
             let (Some(RECORD_MAGIC), Some(kind), Some(len), Some(checksum)) =
                 (f.array(), f.u8(), f.u32(), f.array::<32>())
             else {
-                self.truncated_segments += 1;
+                // A record is one append, so a cut one still starts with its magic.
+                self.damaged_segments += 1;
+                self.unread_bytes += file_len - offset;
                 break;
             };
             let payload_offset = offset + RECORD_HEADER_LEN as u64;
-            if len as usize > MAX_PAYLOAD_BYTES || u64::from(len) > file_len - payload_offset {
+            if len as usize > MAX_PAYLOAD_BYTES {
+                self.damaged_segments += 1;
+                self.unread_bytes += file_len - offset;
+                break;
+            }
+            if u64::from(len) > file_len - payload_offset {
                 self.truncated_segments += 1;
                 break;
             }

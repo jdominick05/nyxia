@@ -1218,3 +1218,98 @@ fn a_rebuild_that_would_lack_or_miskey_inputs_leaves_the_existing_cache_alone() 
         fs::remove_file(path).expect("remove segment");
     }
 }
+
+/// A segment of this build holding `records`, then `tail` as it is.
+fn crafted_segment(dir: &Path, records: &[(u8, Vec<u8>)], tail: &[u8]) -> PathBuf {
+    let mut bytes = super::record::encode_file_header(
+        &crate::shader_disk_cache::SHADER_CACHE_TRANSLATOR_FINGERPRINT,
+        gfx10_spv::SPIRV_COMPILER_EPOCH,
+        gfx10_spv::SPIRV_BVH_EPOCH,
+    )
+    .to_vec();
+    for (kind, payload) in records {
+        bytes.extend(super::record::frame_record(*kind, payload));
+    }
+    bytes.extend_from_slice(tail);
+    let path = dir.join("capture-crafted.nyxcap");
+    fs::write(&path, bytes).expect("write segment");
+    path
+}
+
+#[test]
+fn the_offline_verdict_judges_what_is_missing_now() {
+    use super::record::{KIND_INPUT, KIND_STATS, StatsRecord};
+    let dir = TempDir::new("verdict");
+    let (cache, capture) = capturing_cache(&dir.0);
+    drive(&cache, &[request(spirv_blob(1), ShaderStage::Vertex)]);
+    capture.flush();
+    let record = Capture::read(&dir.0)
+        .expect("read")
+        .inputs
+        .values()
+        .next()
+        .expect("input")
+        .record
+        .clone();
+    let judged = |records: &[(u8, Vec<u8>)], tail: &[u8]| {
+        let path = crafted_segment(&dir.0, records, tail);
+        let info = rebuild_shader_cache(&dir.0, &RebuildOptions::default())
+            .expect("rebuild")
+            .capture;
+        fs::remove_file(path).expect("remove segment");
+        (info.incomplete_reasons(), info.unverified_reasons(), info)
+    };
+    let stats = |dropped_queue, dropped_keys| {
+        (
+            KIND_STATS,
+            StatsRecord {
+                dropped_queue,
+                dropped_keys,
+                ..StatsRecord::default()
+            }
+            .encode(),
+        )
+    };
+
+    let (lacking, unverified, _) = judged(&[], &[]);
+    assert!(lacking.is_empty() && unverified.is_empty(), "{lacking:?}");
+
+    let mut orphan = record.clone();
+    orphan.blob[0] ^= 0xff;
+    let (lacking, _, info) = judged(&[(KIND_INPUT, orphan.encode())], &[]);
+    assert_eq!(info.inputs_without_bytes, 1);
+    assert_eq!(lacking, ["1 inputs lack their shader bytes"]);
+
+    // A dropped input that is still absent, then one that a later attempt captured.
+    let stage = crate::shader::stage_key(record.stage);
+    let (lacking, unverified, _) = judged(&[stats(1, vec![([7; 32], stage)])], &[]);
+    assert_eq!(lacking, ["1 dropped inputs were never captured"]);
+    assert!(unverified.is_empty(), "{unverified:?}");
+    let (lacking, unverified, _) = judged(&[stats(1, vec![(record.cache_digest, stage)])], &[]);
+    assert!(lacking.is_empty() && unverified.is_empty(), "{lacking:?}");
+
+    // Counted drops with no list: not known to be missing, not known to be there.
+    let (lacking, unverified, _) = judged(&[stats(2, Vec::new())], &[]);
+    assert!(lacking.is_empty(), "{lacking:?}");
+    assert_eq!(
+        unverified,
+        ["2 drops or write errors with no list of what was lost"]
+    );
+
+    // A damaged header hides the records after it; a cut one is only a torn record.
+    let good = super::record::frame_record(KIND_INPUT, &record.encode());
+    let mut damaged = good.clone();
+    damaged[0] ^= 0xff;
+    damaged.extend_from_slice(&good);
+    let (lacking, _, info) = judged(&[], &damaged);
+    assert_eq!((info.damaged_segments, info.truncated_segments), (1, 0));
+    assert_eq!(info.unread_bytes, damaged.len() as u64);
+    assert_eq!(lacking, ["1 segments are damaged part way"]);
+    let mut oversized = good.clone();
+    oversized[5..9].copy_from_slice(&u32::MAX.to_le_bytes());
+    let (_, _, info) = judged(&[], &oversized);
+    assert_eq!((info.damaged_segments, info.truncated_segments), (1, 0));
+    let (lacking, _, info) = judged(&[], &good[..good.len() - 1]);
+    assert_eq!((info.damaged_segments, info.truncated_segments), (0, 1));
+    assert!(lacking.is_empty(), "{lacking:?}");
+}

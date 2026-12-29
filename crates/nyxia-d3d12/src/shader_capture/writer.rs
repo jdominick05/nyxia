@@ -25,7 +25,7 @@ const MAX_QUEUED_BYTES: usize = 256 * 1024 * 1024;
 /// Memory is bounded by the byte budget; this only bounds the bookkeeping of a burst.
 const MAX_QUEUED_MESSAGES: usize = 64 * 1024;
 /// Upper bound on the dropped keys listed in one statistics record.
-const MAX_LISTED_DROPS: usize = 16 * 1024;
+pub(super) const MAX_LISTED_DROPS: usize = 16 * 1024;
 const IDLE_STATS_INTERVAL: Duration = Duration::from_secs(1);
 /// A final wait gives up after this long without the writer finishing anything.
 const FLUSH_STALL_TIMEOUT: Duration = Duration::from_secs(60);

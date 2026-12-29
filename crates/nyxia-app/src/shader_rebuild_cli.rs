@@ -73,8 +73,21 @@ impl CountsJson {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 struct CaptureJson {
     inputs: u64,
+    refusals: u64,
+    inputs_without_bytes: u64,
+    refusals_without_bytes: u64,
+    pipelines_without_bytes: u64,
+    segments_with_statistics: u64,
+    damaged_segments: u64,
+    unread_bytes: u64,
+    unverified_drops: u64,
+    /// `yes`, `no` or `unverified`.
+    complete: String,
+    incomplete_reasons: Vec<String>,
+    unverified_reasons: Vec<String>,
     pipelines: u64,
     segments: u64,
     corrupt_records: u64,
@@ -165,6 +178,38 @@ struct Comparison {
     added: u64,
     added_failing: u64,
     removed: u64,
+    /// Captured inputs that compiled in the baseline and are not in this run at all.
+    missing: Vec<String>,
+    /// Inputs per `(bucket, state before, state now)` whose state differs.
+    status_changes: BTreeMap<(String, String, String), u64>,
+    /// What spirv-val did then and now, when not the same.
+    validator_differs: Option<(String, String)>,
+    /// Outputs of inputs that compiled both times, by bucket.
+    digests: BTreeMap<String, DigestCounts>,
+}
+
+impl Comparison {
+    /// Inputs that compiled before and no longer do.
+    fn lost(&self) -> usize {
+        self.newly_failing.len() + self.missing.len()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DigestCounts {
+    compared: u64,
+    spirv_changed: u64,
+    size_changed: u64,
+    interface_changed: u64,
+}
+
+/// The status of an entry, with a compiled module the validator rejected told apart.
+fn state(e: &EntryJson) -> String {
+    if e.compiled() && !e.passes() {
+        "invalid".to_owned()
+    } else {
+        e.status.clone()
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -235,6 +280,25 @@ fn to_json(report: &RebuildReport, spirv_val: &str) -> ReportJson {
         bvh_epoch: nyxia_d3d12::shader_capture::BVH_EPOCH,
         capture: CaptureJson {
             inputs: capture.inputs,
+            refusals: capture.refusals,
+            inputs_without_bytes: capture.inputs_without_bytes,
+            refusals_without_bytes: capture.refusals_without_bytes,
+            pipelines_without_bytes: capture.pipelines_without_bytes,
+            segments_with_statistics: capture.segments_with_statistics,
+            damaged_segments: capture.damaged_segments,
+            unread_bytes: capture.unread_bytes,
+            unverified_drops: capture.unverified_drops,
+            complete: match (
+                capture.incomplete_reasons().is_empty(),
+                capture.unverified_reasons().is_empty(),
+            ) {
+                (false, _) => "no",
+                (true, false) => "unverified",
+                (true, true) => "yes",
+            }
+            .to_owned(),
+            incomplete_reasons: capture.incomplete_reasons(),
+            unverified_reasons: capture.unverified_reasons(),
             pipelines: capture.pipelines,
             segments: capture.segments,
             corrupt_records: capture.corrupt_records,
@@ -273,31 +337,56 @@ fn compare(baseline: &ReportJson, current: &ReportJson) -> Comparison {
         .map(|e| (e.id.as_str(), e))
         .collect();
     let mut out = Comparison::default();
+    if baseline.spirv_val != current.spirv_val {
+        out.validator_differs = Some((baseline.spirv_val.clone(), current.spirv_val.clone()));
+    }
     for now in &current.entries {
         let Some(then) = before.remove(now.id.as_str()) else {
             out.added += 1;
             out.added_failing += u64::from(!now.passes());
             continue;
         };
-        match (then.passes(), now.passes()) {
-            (true, false) => out.newly_failing.push(now.id.clone()),
-            (false, true) => out.newly_passing.push(now.id.clone()),
-            _ => {}
+        // A validator verdict only counts when both runs ran it.
+        let validated = baseline.spirv_val == "ran" && current.spirv_val == "ran";
+        let good = |e: &EntryJson| e.compiled() && (!validated || e.passes());
+        if then.compiled() && (!now.compiled() || (good(then) && !good(now))) {
+            out.newly_failing.push(now.id.clone());
+        } else if !good(then) && good(now) {
+            out.newly_passing.push(now.id.clone());
+        }
+        if state(then) != state(now) {
+            *out.status_changes
+                .entry((now.bucket.clone(), state(then), state(now)))
+                .or_default() += 1;
         }
         if then.compiled() && now.compiled() {
+            let digests = out.digests.entry(now.bucket.clone()).or_default();
+            digests.compared += 1;
             if then.words != now.words {
+                digests.size_changed += 1;
                 out.changed_size
                     .push((now.id.clone(), then.words, now.words));
             }
             if then.spirv_digest != now.spirv_digest {
+                digests.spirv_changed += 1;
                 out.changed_spirv.push(now.id.clone());
             }
             if then.interface_digest != now.interface_digest {
+                digests.interface_changed += 1;
                 out.changed_interface.push(now.id.clone());
             }
         }
     }
     out.removed = before.len() as u64;
+    for then in before.into_values() {
+        // A variant is only there when it was asked for.
+        if then.compiled() && !then.variant {
+            *out.status_changes
+                .entry((then.bucket.clone(), state(then), "missing".to_owned()))
+                .or_default() += 1;
+            out.missing.push(then.id.clone());
+        }
+    }
     out
 }
 
@@ -339,14 +428,65 @@ fn counts_line(c: &CountsJson) -> String {
     )
 }
 
+/// What the capture folder holds and whether that is everything it speaks of.
+fn render_capture(out: &mut String, c: &CaptureJson) {
+    let _ = writeln!(
+        out,
+        "Capture: inputs={} refusals={} pipelines={} segments={}",
+        c.inputs, c.refusals, c.pipelines, c.segments
+    );
+    let _ = writeln!(
+        out,
+        "Records without their bytes: inputs={} refusals={} pipelines={}",
+        c.inputs_without_bytes, c.refusals_without_bytes, c.pipelines_without_bytes
+    );
+    let _ = writeln!(
+        out,
+        "Segments ending in a torn record: {} (the record being written when the process stopped \
+         is lost)",
+        c.truncated_segments
+    );
+    let unclosed = c.segments.saturating_sub(c.segments_with_statistics);
+    let _ = writeln!(
+        out,
+        "Segments without statistics: {unclosed} (that process was stopped before it \
+         could finish; what it still had queued is not counted)"
+    );
+    if c.damaged_segments > 0 {
+        let _ = writeln!(
+            out,
+            "Damaged segments: {} ({} bytes not read)",
+            c.damaged_segments, c.unread_bytes
+        );
+    }
+    match c.complete.as_str() {
+        "yes" => out.push_str("Capture complete: yes, for what was recorded\n"),
+        "unverified" => {
+            let _ = writeln!(
+                out,
+                "Capture complete: cannot be checked: {}",
+                c.unverified_reasons.join("; ")
+            );
+        }
+        _ => {
+            let _ = writeln!(
+                out,
+                "Capture complete: NO: {}",
+                c.incomplete_reasons
+                    .iter()
+                    .chain(&c.unverified_reasons)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            );
+        }
+    }
+}
+
 fn render_text(report: &ReportJson) -> String {
     let c = &report.capture;
     let mut out = String::from("Offline shader rebuild\n");
-    let _ = writeln!(
-        out,
-        "Capture: inputs={} pipelines={} processes={}",
-        c.inputs, c.pipelines, c.segments
-    );
+    render_capture(&mut out, c);
     let _ = writeln!(
         out,
         "Capture losses: dropped_queue={} dropped_disk_limit={} write_errors={} \
@@ -442,25 +582,63 @@ fn render_text(report: &ReportJson) -> String {
 
 fn render_comparison(c: &Comparison) -> String {
     let mut out = String::from("Compared with the baseline:\n");
+    if let Some((before, now)) = &c.validator_differs {
+        let _ = writeln!(
+            out,
+            "  note: spirv-val was \"{before}\" then and is \"{now}\" now, so its verdicts do not gate"
+        );
+    }
     let _ = writeln!(
         out,
-        "  newly_failing={} newly_passing={} changed_size={} changed_spirv={} \
-         changed_interface={} added={} (failing={}) removed={}",
-        c.newly_failing.len(),
+        "  no_longer_compiling={} newly_compiling={} added={} (failing={}) removed={}",
+        c.lost(),
         c.newly_passing.len(),
-        c.changed_size.len(),
-        c.changed_spirv.len(),
-        c.changed_interface.len(),
         c.added,
         c.added_failing,
         c.removed,
     );
-    if !c.newly_failing.is_empty() {
-        out.push_str("Newly failing:\n");
-        list(&mut out, &c.newly_failing, |id| short(id).to_owned());
+    if c.status_changes.is_empty() {
+        out.push_str("Status changes: none\n");
+    } else {
+        out.push_str("Status changes:\n");
+        let _ = writeln!(
+            out,
+            "  {:<10} {:<12} {:<12} {:>6}",
+            "bucket", "before", "now", "inputs"
+        );
+        for ((bucket, before, now), count) in &c.status_changes {
+            let _ = writeln!(out, "  {bucket:<10} {before:<12} {now:<12} {count:>6}");
+        }
+    }
+    out.push_str("Outputs of inputs compiled both times:\n");
+    let _ = writeln!(
+        out,
+        "  {:<10} {:>8} {:>13} {:>12} {:>17}",
+        "bucket", "compared", "spirv_changed", "size_changed", "interface_changed"
+    );
+    let mut total = DigestCounts::default();
+    let row = |out: &mut String, name: &str, d: &DigestCounts| {
+        let _ = writeln!(
+            out,
+            "  {name:<10} {:>8} {:>13} {:>12} {:>17}",
+            d.compared, d.spirv_changed, d.size_changed, d.interface_changed
+        );
+    };
+    for (bucket, d) in &c.digests {
+        total.compared += d.compared;
+        total.spirv_changed += d.spirv_changed;
+        total.size_changed += d.size_changed;
+        total.interface_changed += d.interface_changed;
+        row(&mut out, bucket, d);
+    }
+    row(&mut out, "total", &total);
+    if c.lost() > 0 {
+        out.push_str("No longer compiling:\n");
+        let lost: Vec<&String> = c.newly_failing.iter().chain(&c.missing).collect();
+        list(&mut out, &lost, |id| short(id).to_owned());
     }
     if !c.newly_passing.is_empty() {
-        out.push_str("Newly passing:\n");
+        out.push_str("Newly compiling:\n");
         list(&mut out, &c.newly_passing, |id| short(id).to_owned());
     }
     if !c.changed_size.is_empty() {
@@ -573,11 +751,11 @@ pub(crate) fn run_shader_rebuild_cli(dir: &Path, cli: &RebuildCliOptions<'_>) ->
         bail!("shader rebuild: the cache exceeds its size limit and was not written");
     }
     if let Some(comparison) = &comparison
-        && !comparison.newly_failing.is_empty()
+        && comparison.lost() > 0
     {
         bail!(
-            "shader rebuild: {} inputs newly fail",
-            comparison.newly_failing.len()
+            "shader rebuild: {} inputs that compiled before no longer do",
+            comparison.lost()
         );
     }
     Ok(())
@@ -646,6 +824,18 @@ mod tests {
             .into_owned();
         assert!(!json.contains(&private), "{json}");
         assert_eq!(report.capture.inputs, 2);
+        assert_eq!(report.capture.refusals, 1);
+        assert_eq!(report.capture.complete, "yes", "{:?}", report.capture);
+        let text = render_text(&report);
+        for line in [
+            "Capture: inputs=2 refusals=1 pipelines=0 segments=1",
+            "Records without their bytes: inputs=0 refusals=0 pipelines=0",
+            "Segments ending in a torn record: 0 ",
+            "Segments without statistics: 0 ",
+            "Capture complete: yes, for what was recorded",
+        ] {
+            assert!(text.contains(line), "missing {line:?} in {text}");
+        }
 
         let against = |baseline: &Path| {
             run_shader_rebuild_cli(
@@ -668,9 +858,92 @@ mod tests {
         assert_eq!(comparison.newly_failing.len(), 1);
         assert_eq!(comparison.changed_size.len(), 1);
         assert_eq!(compare(&report, &doctored).newly_passing.len(), 1);
+        let table = render_comparison(&comparison);
+        assert!(
+            table.contains("no_longer_compiling=1 newly_compiling=0"),
+            "{table}"
+        );
+        for row in [
+            ["raw", "compiled", "failed", "1"].as_slice(),
+            // compared, SPIR-V changed, size changed, interface changed
+            &["total", "1", "0", "1", "0"],
+        ] {
+            assert!(
+                table
+                    .lines()
+                    .any(|l| l.split_whitespace().eq(row.iter().copied())),
+                "missing {row:?} in {table}"
+            );
+        }
+        // An input that compiled before and is not in this run at all counts as lost too.
+        let mut fewer = report.clone();
+        fewer.entries.clear();
+        let gone = compare(&report, &fewer);
+        assert_eq!((gone.lost(), gone.missing.len()), (1, 1));
+        assert!(render_comparison(&gone).contains("missing"));
+        // A module the validator rejects gates only when both runs validated.
+        let mut rejected = report.clone();
+        let mut accepted = report.clone();
+        for entry in &mut rejected.entries {
+            entry.invalid = entry.compiled().then(|| "other".to_owned());
+        }
+        assert_eq!(compare(&accepted, &rejected).lost(), 0);
+        assert!(render_comparison(&compare(&accepted, &rejected)).contains("invalid"));
+        accepted.spirv_val = "ran".to_owned();
+        rejected.spirv_val = "ran".to_owned();
+        assert_eq!(compare(&accepted, &rejected).lost(), 1);
+        assert_eq!(compare(&rejected, &accepted).newly_passing.len(), 1);
+        rejected.spirv_val = "not requested".to_owned();
+        assert!(render_comparison(&compare(&accepted, &rejected)).contains("do not gate"));
+        // A variant that this run did not ask for is not a loss.
+        let mut with_variant = report.clone();
+        for entry in &mut with_variant.entries {
+            entry.variant = true;
+        }
+        assert_eq!(compare(&with_variant, &fewer).lost(), 0);
         let doctored_path = dir.join("doctored.json");
         fs::write(&doctored_path, serde_json::to_vec(&doctored).expect("json")).expect("write");
         assert!(against(&doctored_path).is_err());
+
+        // A baseline saved before the capture verdict was added still loads.
+        let mut older = serde_json::to_value(&report).expect("value");
+        older["capture"]
+            .as_object_mut()
+            .expect("capture")
+            .retain(|key, _| key == "inputs" || key == "pipelines");
+        let older_path = dir.join("older.json");
+        fs::write(&older_path, serde_json::to_vec(&older).expect("json")).expect("write");
+        against(&older_path).expect("older baseline");
+
+        // A process killed while writing leaves a torn record and no statistics.
+        let segment = fs::read_dir(&captured)
+            .expect("list")
+            .map(|e| e.expect("entry").path())
+            .find(|p| p.extension().is_some_and(|e| e == "nyxcap"))
+            .expect("segment");
+        let bytes = fs::read(&segment).expect("read");
+        let torn = captured.join("capture-torn.nyxcap");
+        let mut header_and_tail = bytes[..52].to_vec();
+        header_and_tail.extend_from_slice(b"NREC\x02\xff");
+        fs::write(&torn, header_and_tail).expect("write");
+        let after = dir.join("after.json");
+        run_shader_rebuild_cli(
+            &captured,
+            &RebuildCliOptions {
+                json_report: Some(&after),
+                ..RebuildCliOptions::default()
+            },
+        )
+        .expect("torn run");
+        let text = render_text(&load_report(&after).expect("report"));
+        for line in [
+            "segments=2",
+            "Segments ending in a torn record: 1 ",
+            "Segments without statistics: 1 ",
+            "Capture complete: yes, for what was recorded",
+        ] {
+            assert!(text.contains(line), "missing {line:?} in {text}");
+        }
 
         // Another tool's report is refused before anything is translated.
         let foreign = dir.join("foreign.json");
