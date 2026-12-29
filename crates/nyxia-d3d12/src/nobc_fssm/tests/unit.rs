@@ -8895,3 +8895,27 @@ fn fragment_primitive_mask_parked_in_a_vgpr_lane_needs_no_binding() {
         ));
     }
 }
+
+#[test]
+fn compute_lane_swizzle_takes_no_lds_fallback() {
+    let program = |words: &[u32]| {
+        let bytes: Vec<u8> = words
+            .iter()
+            .chain(&[S_ENDPGM])
+            .copied()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        ir::build(&bytes, false, 256).expect("build ir")
+    };
+    let swizzle = [0xD8D4_005C, 0x0200_0001]; // ds_swizzle_b32 v2, v1 offset:92
+    let lds_write = [0xD834_0000, 0x0000_0100]; // ds_write_b32 v0, v1
+    let swizzle_only = program(&swizzle);
+    assert_eq!(compute_lds_bytes(&swizzle_only, 0).expect("no size"), 0);
+    // A stated size is kept, and any access of LDS still takes the fallback.
+    assert_eq!(compute_lds_bytes(&swizzle_only, 4096).expect("size"), 4096);
+    let mixed = program(&[swizzle, lds_write].concat());
+    assert_eq!(
+        compute_lds_bytes(&mixed, 0).expect("fallback"),
+        COMPUTE_LDS_FALLBACK_BYTES
+    );
+}
