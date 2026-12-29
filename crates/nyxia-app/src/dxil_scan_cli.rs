@@ -350,7 +350,7 @@ fn is_szvd_extension(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("szvd"))
 }
 
-fn probe_spirv_val() -> bool {
+pub(crate) fn probe_spirv_val() -> bool {
     Command::new("spirv-val")
         .arg("--version")
         .stdin(Stdio::null())
@@ -393,7 +393,7 @@ fn classify_spirv_val_stderr(stderr: &str) -> &'static str {
     }
 }
 
-fn run_spirv_val_on_words(words: &[u32]) -> Option<&'static str> {
+pub(crate) fn run_spirv_val_on_words(words: &[u32]) -> Option<&'static str> {
     let mut child = match Command::new("spirv-val")
         .args(["--target-env", "vulkan1.3", "-"])
         .stdin(Stdio::piped())
@@ -652,7 +652,7 @@ pub(crate) fn render_text_report(summary: &DxilScanSummary) -> String {
     out
 }
 
-fn write_file_atomically(path: &Path, contents: &[u8]) -> Result<()> {
+pub(crate) fn write_file_atomically(path: &Path, contents: &[u8]) -> Result<()> {
     static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,

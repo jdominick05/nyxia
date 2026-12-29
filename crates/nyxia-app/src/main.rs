@@ -32,6 +32,7 @@ mod pipeline_mem_diag;
 mod runtime;
 mod save_slots;
 mod save_storage;
+mod shader_rebuild_cli;
 mod smoke;
 mod theme;
 mod ui;
@@ -108,7 +109,8 @@ struct Cli {
     #[arg(long = "dump-dir", value_name = "DIR")]
     dump_dir: Option<PathBuf>,
 
-    /// Write a structured, privacy-safe JSON report from --bench or --scan-dxil to PATH.
+    /// Write a structured, privacy-safe JSON report from --bench, --scan-dxil, or
+    /// --rebuild-shader-cache to PATH.
     #[arg(long = "json-report", value_name = "PATH")]
     json_report: Option<PathBuf>,
 
@@ -196,7 +198,8 @@ struct Cli {
     #[arg(long = "scan-dxil", value_name = "PATH")]
     scan_dxil: Option<PathBuf>,
 
-    /// Validate emitted SPIR-V 1.6 modules via "spirv-val --target-env vulkan1.3" during --scan-dxil.
+    /// Validate emitted SPIR-V 1.6 modules via "spirv-val --target-env vulkan1.3" during
+    /// --scan-dxil or --rebuild-shader-cache.
     #[arg(long = "spirv-val")]
     spirv_val: bool,
 
@@ -204,7 +207,9 @@ struct Cli {
     #[arg(long = "max-containers", value_name = "N")]
     max_containers: Option<usize>,
 
-    /// Compare --scan-dxil results against a previously saved schema v1 --json-report file.
+    /// Compare --scan-dxil or --rebuild-shader-cache results against a --json-report file saved by
+    /// an earlier run of the same command. A rebuild fails, and leaves an existing --shader-cache
+    /// as it is, when an input newly fails.
     #[arg(long = "baseline-json", value_name = "PATH")]
     baseline_json: Option<PathBuf>,
 
@@ -227,6 +232,34 @@ struct Cli {
     /// Destroy all created pipelines and root signatures before the final --pipeline-mem-diag checkpoint.
     #[arg(long = "destroy-pipelines-at-end")]
     destroy_pipelines_at_end: bool,
+
+    /// Translate every shader input captured in DIR (see NYXIA_SHADER_CAPTURE_DIR) with this
+    /// build, on the CPU only. --shader-cache names the cache to write.
+    #[arg(long = "rebuild-shader-cache", value_name = "DIR")]
+    rebuild_shader_cache: Option<PathBuf>,
+
+    /// Replace an existing --shader-cache file during --rebuild-shader-cache.
+    #[arg(long)]
+    overwrite: bool,
+
+    /// Worker threads for --rebuild-shader-cache (default: one per core, at most 8).
+    #[arg(long, value_name = "N")]
+    jobs: Option<usize>,
+
+    /// Also translate these variants of each captured compute input during
+    /// --rebuild-shader-cache.
+    #[arg(long, value_enum, value_delimiter = ',', value_name = "VARIANT")]
+    variants: Vec<shader_rebuild_cli::VariantArg>,
+
+    /// Translate only the captured inputs whose shader digest, input identity or cache key starts
+    /// with HEX (repeatable), and print the failure with the operations around its code offset.
+    #[arg(long, value_delimiter = ',', value_name = "HEX")]
+    only: Vec<String>,
+
+    /// SPIR-V word budget for --rebuild-shader-cache instead of the captured one (0 = unlimited),
+    /// to measure oversized modules. Writes no cache.
+    #[arg(long, value_name = "WORDS")]
+    spirv_word_budget: Option<u64>,
 }
 
 const BCPACK_TABLES_DIR_ENV: &str = "NYXIA_BCPACK_TABLES_DIR";
@@ -394,6 +427,23 @@ fn main() -> Result<()> {
         );
     }
 
+    if let Some(dir) = cli.rebuild_shader_cache {
+        return shader_rebuild_cli::run_shader_rebuild_cli(
+            &dir,
+            &shader_rebuild_cli::RebuildCliOptions {
+                output: cli.shader_cache.as_deref(),
+                overwrite: cli.overwrite,
+                jobs: cli.jobs.unwrap_or(0),
+                variants: &cli.variants,
+                spirv_val: cli.spirv_val,
+                json_report: cli.json_report.as_deref(),
+                baseline_json: cli.baseline_json.as_deref(),
+                only: &cli.only,
+                max_words: cli.spirv_word_budget,
+            },
+        );
+    }
+
     if let Some(path) = cli.launch {
         let dump_frame_at = parse_dump_frame_at_args(&cli.dump_frame_at)?;
         let launch_request = game_window::LaunchRequest {
@@ -459,10 +509,11 @@ fn validate_cli(cli: &Cli) -> Result<()> {
         + u8::from(cli.boot_probe.is_some())
         + u8::from(cli.scan_dxil.is_some())
         + u8::from(cli.pipeline_mem_diag.is_some())
+        + u8::from(cli.rebuild_shader_cache.is_some())
         + u8::from(cli.launch.is_some());
     if modes > 1 {
         bail!(
-            "--smoke, --homebrew-demo, --homebrew-3d-demo, --bench, --export-bench, --dump-ui-png, --audit-imports, --dry-run-boot, --boot-probe, --scan-dxil, --pipeline-mem-diag, and --launch are mutually exclusive"
+            "--smoke, --homebrew-demo, --homebrew-3d-demo, --bench, --export-bench, --dump-ui-png, --audit-imports, --dry-run-boot, --boot-probe, --scan-dxil, --pipeline-mem-diag, --rebuild-shader-cache, and --launch are mutually exclusive"
         );
     }
 
@@ -498,15 +549,45 @@ fn validate_cli(cli: &Cli) -> Result<()> {
         bail!("--dump-dir requires --bench");
     }
 
+    let rebuild = cli.rebuild_shader_cache.is_some();
+    if let Some(dir) = &cli.rebuild_shader_cache {
+        validate_dir_path(dir, "--rebuild-shader-cache")?;
+    }
+    let narrowed = !cli.only.is_empty() || cli.spirv_word_budget.is_some();
+    if !rebuild && (cli.overwrite || cli.jobs.is_some() || !cli.variants.is_empty()) {
+        bail!("--overwrite, --jobs, and --variants require --rebuild-shader-cache");
+    }
+    if !rebuild && narrowed {
+        bail!("--only and --spirv-word-budget require --rebuild-shader-cache");
+    }
+    if narrowed && (cli.shader_cache.is_some() || cli.baseline_json.is_some()) {
+        bail!(
+            "--only and --spirv-word-budget cannot be used with --shader-cache or --baseline-json"
+        );
+    }
+    if cli
+        .only
+        .iter()
+        .any(|p| p.is_empty() || !p.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    {
+        bail!("--only takes lowercase hex prefixes");
+    }
+    if cli.jobs == Some(0) {
+        bail!("--jobs must be greater than 0");
+    }
+
     if cli.json_report.is_some()
         && !cli.bench
         && cli.scan_dxil.is_none()
         && cli.pipeline_mem_diag.is_none()
+        && !rebuild
     {
-        bail!("--json-report requires --bench, --scan-dxil, or --pipeline-mem-diag");
+        bail!(
+            "--json-report requires --bench, --scan-dxil, --pipeline-mem-diag, or --rebuild-shader-cache"
+        );
     }
 
-    if (cli.scan_dxil.is_some() || cli.pipeline_mem_diag.is_some())
+    if (cli.scan_dxil.is_some() || cli.pipeline_mem_diag.is_some() || rebuild)
         && let Some(path) = &cli.json_report
     {
         validate_file_path(path, "--json-report")?;
@@ -538,8 +619,8 @@ fn validate_cli(cli: &Cli) -> Result<()> {
         bail!("--destroy-pipelines-at-end requires --pipeline-mem-diag");
     }
 
-    if cli.spirv_val && cli.scan_dxil.is_none() {
-        bail!("--spirv-val requires --scan-dxil");
+    if cli.spirv_val && cli.scan_dxil.is_none() && !rebuild {
+        bail!("--spirv-val requires --scan-dxil or --rebuild-shader-cache");
     }
 
     if let Some(n) = cli.max_containers {
@@ -551,8 +632,8 @@ fn validate_cli(cli: &Cli) -> Result<()> {
         }
     }
 
-    if cli.baseline_json.is_some() && cli.scan_dxil.is_none() {
-        bail!("--baseline-json requires --scan-dxil");
+    if cli.baseline_json.is_some() && cli.scan_dxil.is_none() && !rebuild {
+        bail!("--baseline-json requires --scan-dxil or --rebuild-shader-cache");
     }
 
     if let Some(path) = &cli.baseline_json {
@@ -672,8 +753,15 @@ fn validate_cli(cli: &Cli) -> Result<()> {
         validate_file_path(path, "--pipeline-cache")?;
     }
 
-    if cli.shader_cache.is_some() && modes > 0 && cli.boot_probe.is_none() && cli.launch.is_none() {
-        bail!("--shader-cache requires --boot-probe, --launch, or GUI mode");
+    if cli.shader_cache.is_some()
+        && modes > 0
+        && cli.boot_probe.is_none()
+        && cli.launch.is_none()
+        && !rebuild
+    {
+        bail!(
+            "--shader-cache requires --boot-probe, --launch, --rebuild-shader-cache, or GUI mode"
+        );
     }
 
     if let Some(path) = &cli.shader_cache {
@@ -1123,6 +1211,94 @@ mod tests {
         assert!(text.contains("--max-containers"), "{text}");
         assert!(text.contains("--baseline-json"), "{text}");
         assert!(text.contains("--fail-on-regression"), "{text}");
+        assert!(text.contains("--rebuild-shader-cache"), "{text}");
+    }
+
+    #[test]
+    fn cli_validates_rebuild_shader_cache_flags() {
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--rebuild-shader-cache",
+            "captured",
+            "--shader-cache",
+            "out.spvcache",
+            "--overwrite",
+            "--jobs",
+            "2",
+            "--variants",
+            "telemetry,bvh-float",
+            "--spirv-val",
+            "--json-report",
+            "out.json",
+            "--baseline-json",
+            "base.json",
+        ]);
+        validate_cli(&cli).expect("every companion flag");
+        assert_eq!(cli.variants.len(), 2);
+
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--rebuild-shader-cache",
+            "c",
+            "--only",
+            "0a1b,ff",
+            "--spirv-word-budget",
+            "0",
+        ]);
+        validate_cli(&cli).expect("selection");
+        assert_eq!(cli.only, ["0a1b", "ff"]);
+        for extra in [["--only", "XYZ"], ["--shader-cache", "out.spvcache"]] {
+            let mut args = vec![
+                "nyxia-app",
+                "--rebuild-shader-cache",
+                "c",
+                "--spirv-word-budget",
+                "0",
+            ];
+            args.extend(extra);
+            assert!(validate_cli(&Cli::parse_from(args)).is_err(), "{extra:?}");
+        }
+        let cli = Cli::parse_from(["nyxia-app", "--only", "ab"]);
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--only and --spirv-word-budget require --rebuild-shader-cache"
+        );
+
+        let cli = Cli::parse_from(["nyxia-app", "--overwrite"]);
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--overwrite, --jobs, and --variants require --rebuild-shader-cache"
+        );
+        let cli = Cli::parse_from(["nyxia-app", "--rebuild-shader-cache", "c", "--jobs", "0"]);
+        assert!(validate_cli(&cli).is_err());
+        let cli = Cli::parse_from(["nyxia-app", "--rebuild-shader-cache", "c", "--smoke"]);
+        assert!(validate_cli(&cli).is_err());
+        let cli = Cli::parse_from(["nyxia-app", "--rebuild-shader-cache", "c", "--device", "0"]);
+        assert!(validate_cli(&cli).is_err());
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--rebuild-shader-cache",
+            "c",
+            "--pipeline-mem-diag",
+            "in.spvcache",
+        ]);
+        let err = validate_cli(&cli).unwrap_err().to_string();
+        assert!(err.contains("mutually exclusive"), "{err}");
+        // Neither mode takes the other's companion flags.
+        for args in [
+            ["--rebuild-shader-cache", "c", "--batch-size", "4"].as_slice(),
+            &["--rebuild-shader-cache", "c", "--pipeline-cache", "p.bin"],
+            &["--pipeline-mem-diag", "in.spvcache", "--jobs", "2"],
+            &[
+                "--pipeline-mem-diag",
+                "in.spvcache",
+                "--shader-cache",
+                "out.spvcache",
+            ],
+        ] {
+            let cli = Cli::parse_from(std::iter::once(&"nyxia-app").chain(args));
+            assert!(validate_cli(&cli).is_err(), "{args:?}");
+        }
     }
 
     #[test]
@@ -1131,7 +1307,7 @@ mod tests {
         let cli = Cli::parse_from(["nyxia-app", "--spirv-val"]);
         assert_eq!(
             validate_cli(&cli).unwrap_err().to_string(),
-            "--spirv-val requires --scan-dxil"
+            "--spirv-val requires --scan-dxil or --rebuild-shader-cache"
         );
         let cli = Cli::parse_from(["nyxia-app", "--max-containers", "10"]);
         assert_eq!(
@@ -1154,7 +1330,7 @@ mod tests {
         let cli = Cli::parse_from(["nyxia-app", "--json-report", "out.json"]);
         assert_eq!(
             validate_cli(&cli).unwrap_err().to_string(),
-            "--json-report requires --bench, --scan-dxil, or --pipeline-mem-diag"
+            "--json-report requires --bench, --scan-dxil, --pipeline-mem-diag, or --rebuild-shader-cache"
         );
         let cli = Cli::parse_from(["nyxia-app", "--bench", "--json-report", "out.json"]);
         assert!(validate_cli(&cli).is_ok());
@@ -1179,7 +1355,7 @@ mod tests {
         let cli = Cli::parse_from(["nyxia-app", "--baseline-json", "base.json"]);
         assert_eq!(
             validate_cli(&cli).unwrap_err().to_string(),
-            "--baseline-json requires --scan-dxil"
+            "--baseline-json requires --scan-dxil or --rebuild-shader-cache"
         );
         let cli = Cli::parse_from(["nyxia-app", "--fail-on-regression"]);
         assert_eq!(
@@ -1205,7 +1381,7 @@ mod tests {
         ]);
         assert_eq!(
             validate_cli(&cli).unwrap_err().to_string(),
-            "--baseline-json requires --scan-dxil"
+            "--baseline-json requires --scan-dxil or --rebuild-shader-cache"
         );
         assert!(
             Cli::try_parse_from(["nyxia-app", "--scan-dxil", "in.szvd", "--baseline-json"])
@@ -1783,7 +1959,7 @@ mod tests {
             Cli::parse_from(["nyxia-app", "--smoke", "--shader-cache", "s.spvcache"]);
         assert_eq!(
             validate_cli(&cli_bad_mode).unwrap_err().to_string(),
-            "--shader-cache requires --boot-probe, --launch, or GUI mode"
+            "--shader-cache requires --boot-probe, --launch, --rebuild-shader-cache, or GUI mode"
         );
 
         let mut cli_empty = Cli::parse_from(["nyxia-app", "--boot-probe", "title.szvd"]);

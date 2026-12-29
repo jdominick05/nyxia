@@ -1,5 +1,6 @@
 //! Synthetic inputs only: hand-assembled words and clean-room containers.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -13,13 +14,25 @@ use gfx10_spv::spirv::{BvhFloatMode, F32DenormMode};
 
 use super::record::{Capture, CapturePipelineKind, InputRecord};
 use super::*;
+use crate::compute_translation::{
+    ComputeMaterializerContext, PendingComputeTranslation, translate_compute,
+};
+use crate::graphics_translation::{
+    GraphicsMaterializerContext, PendingGraphicsTranslation, translate_graphics,
+};
+use crate::host_handle::DeferredHostHandleReaper;
 use crate::root_sig::{NyrsRootSignature, RootParamMeta};
 use crate::shader::{
     NyxsShaderPackage, ParamWidthsSpec, ShaderCache, ShaderCompileOptions, stage_key,
 };
+use crate::shader_mem_cache::CachedShaderEntry;
+use gantry_host_api::HostGpu;
+use gantry_host_api::mock::MockHost;
+use gantry_host_api::pipeline::RootSignatureDesc;
 
 const DXIL_CS: &[u8] = include_bytes!("../../tests/fixtures/fill_cs_6_0.dxil");
 const DXIL_PS: &[u8] = include_bytes!("../../tests/fixtures/tri_ps_6_0.dxil");
+const DXIL_VS: &[u8] = include_bytes!("../../tests/fixtures/tri_vs_6_0.dxil");
 /// `s_nop` x3, `s_endpgm`.
 const NOBC_NOP: [u32; 4] = [0xbf80_0000, 0xbf80_0000, 0xbf80_0000, 0xbf81_0000];
 /// An encoding no GFX10.3 instruction uses, after one `s_nop`.
@@ -826,4 +839,477 @@ fn a_pipeline_dropped_once_and_captured_later_leaves_the_capture_complete() {
         "{summary}"
     );
     assert!(summary.complete(), "{summary}");
+}
+
+/// Everything a cache file persists for each entry.
+fn entries_of(cache: &ShaderCache) -> BTreeMap<([u8; 32], u8), String> {
+    cache
+        .snapshot_entries_with_gen()
+        .1
+        .into_iter()
+        .map(|(key, entry)| {
+            let text = match &entry {
+                CachedShaderEntry::Compiled {
+                    bucket,
+                    is_bvh,
+                    words,
+                    required_subgroup_size,
+                    inline_static_samplers,
+                    param_widths,
+                } => format!(
+                    "compiled {bucket:?} {is_bvh} {:?} {required_subgroup_size:?} \
+                     {inline_static_samplers:?} {:?}",
+                    words.materialize().expect("materialize"),
+                    param_widths.get()
+                ),
+                CachedShaderEntry::ExceededBudget {
+                    bucket,
+                    is_bvh,
+                    word_count,
+                } => format!("budget {bucket:?} {is_bvh} {word_count}"),
+                CachedShaderEntry::Failed {
+                    bucket,
+                    is_bvh,
+                    kind,
+                    message,
+                    ..
+                } => format!("failed {bucket:?} {is_bvh} {kind:?} {message}"),
+            };
+            (key, text)
+        })
+        .collect()
+}
+
+#[test]
+fn rebuilt_cache_matches_the_live_path_and_loads_fully_warm() {
+    let dir = TempDir::new("rebuild");
+    let captured = dir.0.join("captured");
+    let requests = requests();
+
+    let (live, capture) = capturing_cache(&captured);
+    drive(&live, &requests);
+    let summary = capture.flush();
+    assert_eq!(summary.captured, requests.len() as u64);
+    assert_eq!(summary.inputs_missing, 0);
+
+    let out = dir.0.join("rebuilt.spvcache");
+    let report = rebuild_shader_cache(
+        &captured,
+        &RebuildOptions {
+            jobs: 4,
+            output: Some(&out),
+            ..RebuildOptions::default()
+        },
+    )
+    .expect("rebuild");
+    assert_eq!(report.key_mismatches, 0);
+    assert_eq!(report.capture.inputs, requests.len() as u64);
+    assert_eq!(report.entries.len(), requests.len());
+    let count = |status| report.entries.iter().filter(|e| e.status == status).count();
+    // The garbage blob, and the BVH shader whose registers this root signature does not bind.
+    assert_eq!(count(RebuildStatus::Failed), 2);
+    assert_eq!(count(RebuildStatus::OverBudget), 1);
+    assert_eq!(count(RebuildStatus::Compiled), requests.len() - 3);
+    assert_eq!(report.cache.expect("written").entries, live.len() as u64);
+
+    let (loaded, outcome) = ShaderCache::load_from_path(&out);
+    assert_eq!(
+        outcome.status,
+        crate::shader_disk_cache::ShaderDiskCacheLoadStatus::Loaded
+    );
+    assert_eq!(entries_of(&loaded), entries_of(&live));
+    drive(&loaded, &requests);
+    assert_eq!(loaded.misses(), 0, "a rebuilt cache must be fully warm");
+
+    // An existing cache is only replaced on request.
+    let before = fs::read(&out).expect("read");
+    let again = RebuildOptions {
+        output: Some(&out),
+        ..RebuildOptions::default()
+    };
+    assert!(matches!(
+        rebuild_shader_cache(&captured, &again),
+        Err(RebuildError::OutputExists)
+    ));
+    assert_eq!(fs::read(&out).expect("read"), before);
+    let overwrite = RebuildOptions {
+        overwrite: true,
+        ..again
+    };
+    assert!(rebuild_shader_cache(&captured, &overwrite).is_ok());
+    let leftovers: Vec<_> = fs::read_dir(&dir.0)
+        .expect("list")
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains("rebuild-"))
+        .collect();
+    assert!(leftovers.is_empty());
+}
+
+/// The pipeline translation paths derive options from the other stage's output and from host
+/// features, so parity is also checked through them.
+#[test]
+fn pipeline_translation_finds_every_key_in_a_rebuilt_cache() {
+    let dir = TempDir::new("pipeline-paths");
+    let captured = dir.0.join("captured");
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let rs_id = host
+        .create_root_signature(&RootSignatureDesc::new(&[]))
+        .expect("root signature");
+    let reaper = Arc::new(DeferredHostHandleReaper::new_detached());
+    let translate = |cache: &Arc<ShaderCache>| {
+        // `b0` of the triangle vertex shader.
+        let rs_meta = NyrsRootSignature {
+            parameters: vec![RootParamMeta::Cbv {
+                shader_register: 0,
+                register_space: 0,
+            }],
+            static_samplers: Vec::new(),
+        };
+        let graphics = PendingGraphicsTranslation {
+            mem_charge: Default::default(),
+            vs_bytes: DXIL_VS.into(),
+            ps_bytes: Some(DXIL_PS.into()),
+            rs_meta,
+            render_targets: Vec::new(),
+            ctx: GraphicsMaterializerContext {
+                shader_cache: Arc::clone(cache),
+                host: Arc::clone(&host),
+                reaper: Arc::clone(&reaper),
+                inline_sampler_root_sigs: Arc::default(),
+            },
+        };
+        translate_graphics(&graphics, rs_id, None, 0, None).expect("graphics");
+        let compute = PendingComputeTranslation {
+            mem_charge: Default::default(),
+            raw_bytecode: nobc_compute(&NOBC_NOP).as_slice().into(),
+            rs_meta: root_sig(),
+            ctx: ComputeMaterializerContext {
+                shader_cache: Arc::clone(cache),
+                host: Arc::clone(&host),
+                reaper: Arc::clone(&reaper),
+                inline_sampler_root_sigs: Arc::default(),
+            },
+        };
+        translate_compute(&compute, rs_id, None, 0, None).expect("compute");
+    };
+
+    let (live, capture) = capturing_cache(&captured);
+    let live = Arc::new(live);
+    translate(&live);
+    capture.flush();
+
+    let out = dir.0.join("rebuilt.spvcache");
+    let report = rebuild_shader_cache(
+        &captured,
+        &RebuildOptions {
+            output: Some(&out),
+            ..RebuildOptions::default()
+        },
+    )
+    .expect("rebuild");
+    assert_eq!(report.key_mismatches, 0);
+    assert_eq!(report.capture.untranslated_pipeline_shaders, 0);
+    let (loaded, _) = ShaderCache::load_from_path(&out);
+    let loaded = Arc::new(loaded);
+    translate(&loaded);
+    assert_eq!(loaded.misses(), 0, "a rebuilt cache must be fully warm");
+    assert_eq!(loaded.len(), live.len());
+}
+
+#[test]
+fn variants_add_telemetry_and_float_mode_keys_to_rooted_compute() {
+    let compute = |isa: &[u32], telemetry, native| {
+        rooted(
+            nobc_compute(isa),
+            ShaderStage::Compute,
+            ShaderCompileOptions {
+                bvh_telemetry: telemetry,
+                bvh_float_mode: if native {
+                    BvhFloatMode::NativeFloatPreserve
+                } else {
+                    BvhFloatMode::CheckedPortable
+                },
+                ..ShaderCompileOptions::default()
+            },
+        )
+    };
+    // Without a BVH instruction only telemetry changes the key; with one both options do.
+    for (isa, expected) in [(&NOBC_NOP[..], 2), (&NOBC_BVH[..], 4)] {
+        let dir = TempDir::new("variants");
+        let captured = dir.0.join("captured");
+        let (live, capture) = capturing_cache(&captured);
+        drive(&live, &[compute(isa, false, false)]);
+        capture.flush();
+
+        let out = dir.0.join("out.spvcache");
+        let report = rebuild_shader_cache(
+            &captured,
+            &RebuildOptions {
+                variants: RebuildVariants {
+                    telemetry: true,
+                    bvh_float_mode: true,
+                },
+                output: Some(&out),
+                ..RebuildOptions::default()
+            },
+        )
+        .expect("rebuild");
+        assert_eq!(report.entries.len(), expected);
+        assert_eq!(
+            report.entries.iter().filter(|e| e.variant).count(),
+            expected - 1
+        );
+        let (loaded, _) = ShaderCache::load_from_path(&out);
+        drive(
+            &loaded,
+            &[
+                compute(isa, false, false),
+                compute(isa, true, false),
+                compute(isa, false, true),
+                compute(isa, true, true),
+            ],
+        );
+        assert_eq!(loaded.misses(), 0);
+    }
+}
+
+#[test]
+fn a_selected_input_shows_its_reason_and_the_operations_around_it() {
+    let dir = TempDir::new("selected");
+    let captured = dir.0.join("captured");
+    let bad = nobc_compute(&NOBC_BAD);
+    let over = spirv_blob(3);
+    let (live, capture) = capturing_cache(&captured);
+    drive(
+        &live,
+        &[
+            rooted(
+                bad.clone(),
+                ShaderStage::Compute,
+                ShaderCompileOptions::default(),
+            ),
+            Request {
+                max_words: 2,
+                ..request(over.clone(), ShaderStage::Vertex)
+            },
+        ],
+    );
+    capture.flush();
+
+    let prefix = |bytes: &[u8]| vec![blake3::hash(bytes).to_hex()[..16].to_owned()];
+    let only = prefix(&bad);
+    let report = rebuild_shader_cache(
+        &captured,
+        &RebuildOptions {
+            only: &only,
+            ..RebuildOptions::default()
+        },
+    )
+    .expect("selected");
+    assert_eq!(report.entries.len(), 1);
+    assert_eq!(report.capture.inputs, 2);
+    let entry = &report.entries[0];
+    assert_eq!(entry.shader_digest, *blake3::hash(&bad).as_bytes());
+    let reason = entry.reason.as_deref().expect("reason");
+    assert!(reason.contains("GFX10 code at 0x4"), "{reason}");
+    assert_eq!(entry.captured_reason.as_deref(), Some(reason));
+    let window = entry.window.join("\n");
+    assert!(window.contains("s_nop"), "{window}");
+    assert!(window.contains("> 0x0004"), "{window}");
+
+    // A raised budget gives the real outcome of an oversized module, and writes nothing.
+    let only = prefix(&over);
+    let raised = RebuildOptions {
+        only: &only,
+        max_words: Some(0),
+        ..RebuildOptions::default()
+    };
+    let report = rebuild_shader_cache(&captured, &raised).expect("raised");
+    assert_eq!(report.entries[0].status, RebuildStatus::Compiled);
+    assert_eq!(report.entries[0].words, 6);
+    assert!(report.entries[0].captured_reason.is_some());
+    let out = dir.0.join("out.spvcache");
+    assert!(matches!(
+        rebuild_shader_cache(
+            &captured,
+            &RebuildOptions {
+                output: Some(&out),
+                ..raised
+            }
+        ),
+        Err(RebuildError::PartialOutput)
+    ));
+    let none = vec!["0000000000".to_owned()];
+    assert!(matches!(
+        rebuild_shader_cache(
+            &captured,
+            &RebuildOptions {
+                only: &none,
+                ..RebuildOptions::default()
+            }
+        ),
+        Err(RebuildError::NoMatch)
+    ));
+}
+
+#[test]
+fn an_empty_capture_is_an_error() {
+    let dir = TempDir::new("empty");
+    assert!(matches!(
+        rebuild_shader_cache(&dir.0, &RebuildOptions::default()),
+        Err(RebuildError::NoInputs)
+    ));
+    assert_eq!(record::SHADER_CAPTURE_FORMAT_VERSION, 1);
+}
+
+#[test]
+fn a_rebuild_that_would_lack_or_miskey_inputs_leaves_the_existing_cache_alone() {
+    let dir = TempDir::new("partial");
+    let captured = dir.0.join("captured");
+    let (cache, capture) = capturing_cache(&captured);
+    drive(&cache, &[request(spirv_blob(1), ShaderStage::Vertex)]);
+    capture.flush();
+    let record = Capture::read(&captured)
+        .expect("read")
+        .inputs
+        .values()
+        .next()
+        .expect("input")
+        .record
+        .clone();
+
+    // The same input as another process state would have keyed it, and one with a wrong key.
+    let mut other_env = record.clone();
+    other_env.env_force_bvh_stub = !other_env.env_force_bvh_stub;
+    // The key is not part of an input's identity, so the budget sets this one apart.
+    let mut wrong_key = record;
+    wrong_key.max_words += 1_000_000;
+    wrong_key.cache_digest[0] ^= 0xff;
+    let out = dir.0.join("out.spvcache");
+    for (crafted, env_mismatches, key_mismatches) in [(other_env, 1, 0), (wrong_key, 0, 1)] {
+        let mut segment = super::record::encode_file_header(
+            &crate::shader_disk_cache::SHADER_CACHE_TRANSLATOR_FINGERPRINT,
+            gfx10_spv::SPIRV_COMPILER_EPOCH,
+            gfx10_spv::SPIRV_BVH_EPOCH,
+        )
+        .to_vec();
+        segment.extend(super::record::frame_record(
+            super::record::KIND_INPUT,
+            &crafted.encode(),
+        ));
+        let path = captured.join("capture-crafted.nyxcap");
+        fs::write(&path, segment).expect("write segment");
+        fs::write(&out, b"the cache in use").expect("write old cache");
+        let report = rebuild_shader_cache(
+            &captured,
+            &RebuildOptions {
+                output: Some(&out),
+                overwrite: true,
+                ..RebuildOptions::default()
+            },
+        )
+        .expect("rebuild");
+        assert_eq!(
+            (report.env_mismatch_inputs, report.key_mismatches),
+            (env_mismatches, key_mismatches)
+        );
+        assert!(report.cache.is_none());
+        assert_eq!(fs::read(&out).expect("old cache"), b"the cache in use");
+        fs::remove_file(path).expect("remove segment");
+    }
+}
+
+/// A segment of this build holding `records`, then `tail` as it is.
+fn crafted_segment(dir: &Path, records: &[(u8, Vec<u8>)], tail: &[u8]) -> PathBuf {
+    let mut bytes = super::record::encode_file_header(
+        &crate::shader_disk_cache::SHADER_CACHE_TRANSLATOR_FINGERPRINT,
+        gfx10_spv::SPIRV_COMPILER_EPOCH,
+        gfx10_spv::SPIRV_BVH_EPOCH,
+    )
+    .to_vec();
+    for (kind, payload) in records {
+        bytes.extend(super::record::frame_record(*kind, payload));
+    }
+    bytes.extend_from_slice(tail);
+    let path = dir.join("capture-crafted.nyxcap");
+    fs::write(&path, bytes).expect("write segment");
+    path
+}
+
+#[test]
+fn the_offline_verdict_judges_what_is_missing_now() {
+    use super::record::{KIND_INPUT, KIND_STATS, StatsRecord};
+    let dir = TempDir::new("verdict");
+    let (cache, capture) = capturing_cache(&dir.0);
+    drive(&cache, &[request(spirv_blob(1), ShaderStage::Vertex)]);
+    capture.flush();
+    let record = Capture::read(&dir.0)
+        .expect("read")
+        .inputs
+        .values()
+        .next()
+        .expect("input")
+        .record
+        .clone();
+    let judged = |records: &[(u8, Vec<u8>)], tail: &[u8]| {
+        let path = crafted_segment(&dir.0, records, tail);
+        let info = rebuild_shader_cache(&dir.0, &RebuildOptions::default())
+            .expect("rebuild")
+            .capture;
+        fs::remove_file(path).expect("remove segment");
+        (info.incomplete_reasons(), info.unverified_reasons(), info)
+    };
+    let stats = |dropped_queue, dropped_keys| {
+        (
+            KIND_STATS,
+            StatsRecord {
+                dropped_queue,
+                dropped_keys,
+                ..StatsRecord::default()
+            }
+            .encode(),
+        )
+    };
+
+    let (lacking, unverified, _) = judged(&[], &[]);
+    assert!(lacking.is_empty() && unverified.is_empty(), "{lacking:?}");
+
+    let mut orphan = record.clone();
+    orphan.blob[0] ^= 0xff;
+    let (lacking, _, info) = judged(&[(KIND_INPUT, orphan.encode())], &[]);
+    assert_eq!(info.inputs_without_bytes, 1);
+    assert_eq!(lacking, ["1 inputs lack their shader bytes"]);
+
+    // A dropped input that is still absent, then one that a later attempt captured.
+    let stage = crate::shader::stage_key(record.stage);
+    let (lacking, unverified, _) = judged(&[stats(1, vec![([7; 32], stage)])], &[]);
+    assert_eq!(lacking, ["1 dropped inputs were never captured"]);
+    assert!(unverified.is_empty(), "{unverified:?}");
+    let (lacking, unverified, _) = judged(&[stats(1, vec![(record.cache_digest, stage)])], &[]);
+    assert!(lacking.is_empty() && unverified.is_empty(), "{lacking:?}");
+
+    // Counted drops with no list: not known to be missing, not known to be there.
+    let (lacking, unverified, _) = judged(&[stats(2, Vec::new())], &[]);
+    assert!(lacking.is_empty(), "{lacking:?}");
+    assert_eq!(
+        unverified,
+        ["2 drops or write errors with no list of what was lost"]
+    );
+
+    // A damaged header hides the records after it; a cut one is only a torn record.
+    let good = super::record::frame_record(KIND_INPUT, &record.encode());
+    let mut damaged = good.clone();
+    damaged[0] ^= 0xff;
+    damaged.extend_from_slice(&good);
+    let (lacking, _, info) = judged(&[], &damaged);
+    assert_eq!((info.damaged_segments, info.truncated_segments), (1, 0));
+    assert_eq!(info.unread_bytes, damaged.len() as u64);
+    assert_eq!(lacking, ["1 segments are damaged part way"]);
+    let mut oversized = good.clone();
+    oversized[5..9].copy_from_slice(&u32::MAX.to_le_bytes());
+    let (_, _, info) = judged(&[], &oversized);
+    assert_eq!((info.damaged_segments, info.truncated_segments), (1, 0));
+    let (lacking, _, info) = judged(&[], &good[..good.len() - 1]);
+    assert_eq!((info.damaged_segments, info.truncated_segments), (0, 1));
+    assert!(lacking.is_empty(), "{lacking:?}");
 }

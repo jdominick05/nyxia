@@ -89,10 +89,80 @@ it lists what the compute root signature had bound:
   recording lock, with the classes frame inspect uses.
 
 Calls, bindings and tables are taken from the first 64 skips of a row, and the latest bind of a root
-parameter is the one shown. Lists and slot scans are capped per row, and a row says when one was cut. Resources a shader reaches through
-a descriptor heap it indexes itself are not known on the CPU. The lines are for the local log: they
-carry GPU addresses and root values, so they do not belong in a public report.
+parameter is the one shown. Lists and slot scans are capped per row, and a row says when one was
+cut. Resources a shader reaches through a descriptor heap it indexes itself are not known on the
+CPU. The lines are for the local log: they carry GPU addresses and root values, so they do not
+belong in a public report.
 
 It is always on and prints `[nyxia-skip]` lines: one block when a pipeline is first skipped and one
-when it is first submitted, the
-table each time the submitted total doubles, and the table again on a clean exit.
+when it is first submitted, the table each time the submitted total doubles, and the table again on
+a clean exit.
+
+## Offline rebuild
+
+```text
+nyxia-app --rebuild-shader-cache <capture dir> [--shader-cache OUT [--overwrite]] [--jobs N]
+          [--variants telemetry,bvh-float] [--spirv-val] [--json-report P] [--baseline-json P]
+nyxia-app --rebuild-shader-cache <capture dir> --only HEX[,HEX] [--spirv-word-budget N]
+```
+
+Every captured input goes through the same `ShaderCache` call the launch uses, on worker threads
+(one per core, at most 8), and the cache is saved by the same writer. No Vulkan device is created.
+The report gives counts per translator bucket, failures with reason and code offset, size-limit hits
+with word counts, the slowest and largest modules, what the capture itself lost, and the time. The
+JSON form holds digests, numbers and translator reasons only.
+
+It starts with what the folder holds, which answers for a launch that was killed before it could
+print its final line: inputs, refusals and pipelines, the records whose bytes are missing, the
+segments ending in a torn record, the segments without statistics (that process did not
+exit), damaged segments with the bytes left unread, and the verdict. `Capture complete: NO` names
+what is known to be missing: records without their bytes, unreadable or damaged segments and
+records, and dropped inputs still absent. `cannot be checked` means drops were counted but the
+folder does not list what was lost, or pipeline records were dropped. Otherwise it is `yes`, for
+what was recorded: what a killed process still had queued, and the record it was writing, leave
+nothing to judge.
+
+`--baseline-json` compares with an earlier report by input identity and prints, by bucket, the status
+changes and the number of outputs whose SPIR-V, size or stage interface changed. This is the check to
+run before a change that resets the cache: save a report with the current build, then compare with
+the new one. With `--shader-cache`, the cache is written only if nothing was lost.
+
+The exit code is non-zero when an input that compiled in the baseline no longer does (or is no longer
+in the run at all, or is newly rejected by `spirv-val` when both runs ran it), when a key recomputed by the capturing build's translator differs from the
+captured one, when inputs were skipped because `NYXIA_FORCE_BVH_STUB` differs from the capture, or
+when the cache exceeds its size limit or would be empty; in all these cases no cache is written. Failures alone
+are reported, not gated, and neither is an incomplete capture. An existing output is replaced only
+with `--overwrite`; the file is written beside it and renamed.
+
+`--only` takes hex prefixes of a shader digest (as printed by `[nyxia-skip]`), input identity or
+captured cache key. It prints the full refusal reason and the decoded operations around the code
+offset. `--spirv-word-budget` measures oversized modules. Neither writes a cache.
+
+### What a rebuilt cache covers
+
+For each captured request it holds the entry this build's live path would produce under the same
+key, so a launch that asks for the same shaders with the same options translates nothing. It does
+not cover:
+
+- shaders no capturing launch asked to translate, including those of pipelines that were never
+  bound (the report counts them);
+- requests the capture lost (`complete=no`);
+- keys that depend on another stage's translation (sampler table use, inline sampler base, parameter
+  widths): if a translator change alters that output, the launch asks for a different key and
+  translates that stage live;
+- a host or an environment that gives other `ShaderCompileOptions` than the capturing one;
+- Vulkan pipeline compilation, which the driver still does during the launch.
+
+## Prebuilding Vulkan pipelines later (not built)
+
+A capture already names each pipeline's kind, root signature and shader digests. Compute pipelines
+need little more: the host layout follows from the root signature, and the module from the rebuilt
+cache. What is missing is which input record (options) each stage of a pipeline used, and, for
+graphics and mesh pipelines, the fixed state handed to Gantry (blend, rasterizer, depth, vertex
+input, attachment formats, sample count, topology). Both fit in a new record kind that older readers
+skip.
+
+The tool would then create each pipeline on a Vulkan device against the same `VkPipelineCache` file
+the app loads and save it. That needs the launch's GPU and driver (the cache is only valid there),
+so unlike the SPIR-V rebuild it is not a CPU-only step, and it must take the same one-GPU-process
+care as a launch.
