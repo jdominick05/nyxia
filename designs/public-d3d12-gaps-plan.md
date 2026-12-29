@@ -221,7 +221,7 @@ Share a single private helper `validate_residency_batch(slot: u32, method: &'sta
 7. Otherwise delegate directly to `dev_create_heap(this, p_desc, riid, ppv_heap)`.
 
 ### 3.3 `read_and_validate_desc1` Helper — `device.rs`
-Used by public slots 69, 70, 76, 77 (**not** by Xbox slot 127, which keeps `read_resource_desc_prefix` untouched so console callers passing 56-byte descriptors never read bytes 52..64):
+Used by public slots 69, 70, 76, 77 (**not** by Xbox slot 127; under issue `#176` and `designs/m8u-xbox-slot127-committed-plan.md` §14, bounded live Xbox-origin verification confirmed the full 64-byte `D3D12_RESOURCE_DESC1` caller shape for slot 127, superseding the earlier 52-byte `read_resource_desc_prefix` guard, and slot 127 now uses its own bounded readability-probed 64-byte reader in `device/xbox_slots/resources.rs` returning `E_INVALIDARG` on unreadable ranges and `E_NOTIMPL` on nonzero `SamplerFeedbackMipRegion` tails):
 1. Copy `desc1 = unsafe { std::ptr::read_unaligned(p_desc) }`.
 2. Inspect `desc1.sampler_feedback_mip_region`:
    - If `width != 0 || height != 0 || depth != 0` -> return `Err(E_NOTIMPL)` (consistent with `sampler_feedback_tier == 0` in `D3D12_FEATURE_DATA_D3D12_OPTIONS7`).
