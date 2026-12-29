@@ -21,10 +21,13 @@
 //! - Signatures without a `(class, register, space)` duplicate and non-DXBC/non-DXIL shaders
 //!   (including console `NOBC`/`FSSM`, which binds strictly by parameter ordinal) pass through
 //!   untouched (`Cow::Borrowed`) so every existing `ShaderCacheKey` remains bit-for-bit identical.
-//! - Any DXBC or DXIL translation whose root signature has duplicate registers that cannot be
-//!   disambiguated safely (for example missing visibility metadata, same-stage overlap, a DXBC
-//!   cross-space visible register clash, or exhausted unused register/space slots) is refused
-//!   before reaching the translator with one bounded log line.
+//! - When duplicate registers cannot be disambiguated safely (missing visibility metadata,
+//!   same-stage overlap, a DXBC cross-space visible register clash, or exhausted unused
+//!   register/space slots), what happens depends on the host. A signature that the host accepts
+//!   as it is passes through untouched: its shaders have always been translated against it, and
+//!   a table keeps only one register for all its ranges, so a legal signature can look as if it
+//!   overlapped. A signature that the host only accepts after disambiguation is refused before
+//!   reaching the translator with one bounded log line.
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -41,7 +44,7 @@ use crate::types::D3D12_SHADER_VISIBILITY_ALL;
 use super::{
     D3D12_SHADER_VISIBILITY_AMPLIFICATION, D3D12_SHADER_VISIBILITY_MESH,
     D3D12_SHADER_VISIBILITY_PIXEL, D3D12_SHADER_VISIBILITY_VERTEX, EntryId, GuestClaim, RegClass,
-    RootSignatureVisibilities, alloc_unused_space_checked, collect_guest_claims,
+    RootSignatureVisibilities, alloc_unused_space_checked, collect_guest_claims, has_host_overlap,
     has_real_guest_overlap, param_space,
 };
 
@@ -282,6 +285,22 @@ pub(super) fn prepare_for_stage<'a>(
     if !has_any_guest_register_overlap(rs) {
         return Ok(Cow::Borrowed(rs));
     }
+    match separate_duplicates(rs, visibilities, stage, bucket == TranslatorBucket::Dxbc) {
+        // The host takes this signature as it is, so without a view that separates the
+        // duplicates its shaders are translated against it unchanged.
+        Err(_) if !has_host_overlap(rs) => Ok(Cow::Borrowed(rs)),
+        view => view,
+    }
+}
+
+/// The view of a signature with duplicate registers: entries that `stage` cannot see are moved
+/// out of the way.
+fn separate_duplicates<'a>(
+    rs: &'a NyrsRootSignature,
+    visibilities: Option<&RootSignatureVisibilities>,
+    stage: ShaderStage,
+    is_dxbc: bool,
+) -> Result<Cow<'a, NyrsRootSignature>, StageRootRefusal> {
     let Some(vis) = visibilities else {
         return Err(StageRootRefusal::MissingVisibilities);
     };
@@ -294,7 +313,6 @@ pub(super) fn prepare_for_stage<'a>(
         .into_iter()
         .filter(|c| visibility_matches_stage(c.visibility, stage))
         .collect();
-    let is_dxbc = bucket == TranslatorBucket::Dxbc;
     if has_visible_overlap(&visible_claims, is_dxbc) {
         return Err(StageRootRefusal::ConflictingVisibleEntries);
     }
@@ -417,8 +435,9 @@ pub(super) fn prepare_for_stage<'a>(
 /// Prepare a stage-specific view of `rs` for translating `shader_bytes` at `stage`.
 ///
 /// Console (`NOBC`/`FSSM`), `NYXS`, raw SPIR-V, and signatures without `(class, register, space)`
-/// duplicates return `Ok(Cow::Borrowed(rs))`. When disambiguation cannot be performed safely for
-/// DXBC or DXIL, logs one clear bounded line and returns `Err`.
+/// duplicates return `Ok(Cow::Borrowed(rs))`, as does a signature that the host accepts
+/// unchanged and that no view can separate. When disambiguation cannot be performed safely for
+/// DXBC or DXIL on any other signature, logs one clear bounded line and returns `Err`.
 pub(crate) fn prepare_root_sig_for_stage<'a>(
     shader_bytes: &[u8],
     stage: ShaderStage,

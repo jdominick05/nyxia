@@ -45,7 +45,7 @@ pub(super) const D3D12_SHADER_VISIBILITY_AMPLIFICATION: u32 = 6;
 pub(super) const D3D12_SHADER_VISIBILITY_MESH: u32 = 7;
 
 #[cfg(test)]
-pub(super) use stage_view::{
+use stage_view::{
     MAX_STAGE_ROOT_REFUSAL_LOG_LINES, StageRootRefusal, format_stage_root_refusal,
     prepare_for_stage, visibility_matches_stage,
 };

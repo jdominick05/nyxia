@@ -34,6 +34,13 @@ use crate::types::{
     D3D12_ROOT_SIGNATURE_DESC, D3D12_ROOT_SIGNATURE_FLAG_NONE,
 };
 
+/// The encoded view or the refusal, to compare: the signature type has no `PartialEq`.
+fn encoded(
+    view: Result<std::borrow::Cow<'_, NyrsRootSignature>, StageRootRefusal>,
+) -> Result<Vec<u8>, StageRootRefusal> {
+    view.map(|rs| rs.encode())
+}
+
 fn build_dxbc_sig(entries: &[(&str, u32, u32, u32, u32, u8)]) -> Vec<u8> {
     let count = entries.len();
     let header_size = 8 + count * 24;
@@ -464,7 +471,11 @@ fn dxbc_vs_and_ps_root_cbv_b0_get_distinct_parameter_ordinals_and_cache_keys() {
         D3D12_SHADER_VISIBILITY_VERTEX,
     );
     let (id_pv, rs_pv, owner_pv) = create_device_root_sig(&dev, &blob_pv);
-    assert_eq!(rs_vp, rs_pv, "NYRS layouts match; only visibilities differ");
+    assert_eq!(
+        rs_vp.encode(),
+        rs_pv.encode(),
+        "NYRS layouts match; only visibilities differ"
+    );
     assert_ne!(
         owner_vp.content_digest(),
         owner_pv.content_digest(),
@@ -978,6 +989,42 @@ fn dxil_stage_view_preserves_ordinals_constants_unbounded_tables_and_static_samp
 }
 
 #[test]
+fn signature_the_host_accepts_unchanged_is_never_refused() {
+    // The table's CBV range is read as `b0..b2`, on top of the root constants at `b0`. The host
+    // sees the whole table as `t` registers, takes the signature and always has.
+    let rs = NyrsRootSignature {
+        parameters: vec![
+            RootParamMeta::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 1,
+            },
+            RootParamMeta::Table {
+                shader_register: 0,
+                register_space: 0,
+                ranges: vec![
+                    TableRange::new(DescriptorKind::UnorderedAccessView, 1),
+                    TableRange::new(DescriptorKind::ConstantBufferView, 2),
+                ],
+            },
+        ],
+        static_samplers: Vec::new(),
+    };
+    let all_stage = RootSignatureVisibilities {
+        params: vec![D3D12_SHADER_VISIBILITY_ALL, D3D12_SHADER_VISIBILITY_ALL],
+        static_samplers: Vec::new(),
+    };
+    for bucket in [TranslatorBucket::Dxbc, TranslatorBucket::Dxil] {
+        for visibilities in [None, Some(&all_stage)] {
+            assert!(matches!(
+                prepare_for_stage(&rs, visibilities, ShaderStage::Compute, bucket),
+                Ok(std::borrow::Cow::Borrowed(_))
+            ));
+        }
+    }
+}
+
+#[test]
 fn unsafe_cases_are_refused_with_clear_bounded_log_line_and_no_cache_entry() {
     let dup_cbv = NyrsRootSignature {
         parameters: vec![
@@ -996,7 +1043,12 @@ fn unsafe_cases_are_refused_with_clear_bounded_log_line_and_no_cache_entry() {
     // 1. Missing visibilities on a duplicate signature -> refused for DXBC and DXIL.
     for bucket in [TranslatorBucket::Dxbc, TranslatorBucket::Dxil] {
         assert_eq!(
-            prepare_for_stage(&dup_cbv, None, ShaderStage::Vertex, bucket),
+            encoded(prepare_for_stage(
+                &dup_cbv,
+                None,
+                ShaderStage::Vertex,
+                bucket
+            )),
             Err(StageRootRefusal::MissingVisibilities)
         );
     }
@@ -1010,12 +1062,12 @@ fn unsafe_cases_are_refused_with_clear_bounded_log_line_and_no_cache_entry() {
         static_samplers: Vec::new(),
     };
     assert_eq!(
-        prepare_for_stage(
+        encoded(prepare_for_stage(
             &dup_cbv,
             Some(&same_stage),
             ShaderStage::Vertex,
             TranslatorBucket::Dxbc,
-        ),
+        )),
         Err(StageRootRefusal::ConflictingVisibleEntries)
     );
     let all_stage = RootSignatureVisibilities {
@@ -1023,12 +1075,12 @@ fn unsafe_cases_are_refused_with_clear_bounded_log_line_and_no_cache_entry() {
         static_samplers: Vec::new(),
     };
     assert_eq!(
-        prepare_for_stage(
+        encoded(prepare_for_stage(
             &dup_cbv,
             Some(&all_stage),
             ShaderStage::Vertex,
             TranslatorBucket::Dxil,
-        ),
+        )),
         Err(StageRootRefusal::ConflictingVisibleEntries)
     );
 
@@ -1067,12 +1119,12 @@ fn unsafe_cases_are_refused_with_clear_bounded_log_line_and_no_cache_entry() {
         static_samplers: Vec::new(),
     };
     assert_eq!(
-        prepare_for_stage(
+        encoded(prepare_for_stage(
             &cross_space_rs,
             Some(&cross_space_vis),
             ShaderStage::Vertex,
             TranslatorBucket::Dxbc,
-        ),
+        )),
         Err(StageRootRefusal::ConflictingVisibleEntries)
     );
     assert!(
@@ -1130,12 +1182,12 @@ fn unsafe_cases_are_refused_with_clear_bounded_log_line_and_no_cache_entry() {
         ],
     };
     assert_eq!(
-        prepare_for_stage(
+        encoded(prepare_for_stage(
             &full_sampler_rs,
             Some(&full_sampler_vis),
             ShaderStage::Vertex,
             TranslatorBucket::Dxbc,
-        ),
+        )),
         Err(StageRootRefusal::NoUnusedSlot)
     );
     assert!(
