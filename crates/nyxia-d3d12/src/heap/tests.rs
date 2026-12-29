@@ -2034,10 +2034,11 @@ fn a_full_scan_covers_a_placed_heap_only_when_no_other_sync_moved_under_it() {
             }
         }
     }
-    struct Pinner(Hook);
+    struct Pinner(Hook, Arc<std::sync::atomic::AtomicUsize>);
     impl GuestMemoryPinner for Pinner {
-        fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
-            Some(Box::new(Pin(Arc::clone(&self.0))))
+        fn pin_readable(&self, _addr: usize, size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            (size <= self.1.load(std::sync::atomic::Ordering::Relaxed))
+                .then(|| Box::new(Pin(Arc::clone(&self.0))) as Box<dyn GuestMemoryPin>)
         }
         fn pin_writable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
             None
@@ -2067,7 +2068,14 @@ fn a_full_scan_covers_a_placed_heap_only_when_no_other_sync_moved_under_it() {
     }
     let registry = DescriptorRegistry::new();
     let hook: Hook = Arc::default();
-    registry.set_memory_hooks(None, Some(Arc::new(Pinner(Arc::clone(&hook)))));
+    let largest_pin = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+    registry.set_memory_hooks(
+        None,
+        Some(Arc::new(Pinner(
+            Arc::clone(&hook),
+            Arc::clone(&largest_pin),
+        ))),
+    );
     registry.try_insert(Arc::clone(&entry)).expect("insert");
     let token = registry
         .intern_xbox_token(
@@ -2108,4 +2116,19 @@ fn a_full_scan_covers_a_placed_heap_only_when_no_other_sync_moved_under_it() {
             .contains(&key)
     );
     assert!(mirrored(10));
+
+    // The whole heap cannot be pinned: it was not read, so a later table sync must not skip it.
+    memory[20].write_words(token);
+    largest_pin.store(
+        DESCRIPTOR_HANDLE_INCREMENT,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    assert!(
+        !registry
+            .sync_all_shader_visible_heaps(&*host)
+            .contains(&key)
+    );
+    assert!(!mirrored(20));
+    assert!(registry.sync_heap_range(&*host, &entry, 20, 1, "table"));
+    assert!(mirrored(20));
 }
