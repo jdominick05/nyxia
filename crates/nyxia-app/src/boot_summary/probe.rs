@@ -87,6 +87,40 @@ impl DirectMeshDispatchSummary {
     }
 }
 
+/// Guest threads and what was asked about the guest processor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct GuestCpuSummary {
+    /// The answers of earlier builds were given (`NYXIA_GUEST_CPU=previous`).
+    #[serde(default)]
+    pub(crate) previous_answers: bool,
+    /// Guest threads created, without the main thread.
+    #[serde(default)]
+    pub(crate) threads_created: u64,
+    /// Calls that asked for the processor layout or count.
+    #[serde(default)]
+    pub(crate) layout_queries: u64,
+    /// Affinity masks a thread asked for.
+    #[serde(default)]
+    pub(crate) affinity_sets: u64,
+    /// Ideal processors a thread asked for.
+    #[serde(default)]
+    pub(crate) ideal_processor_sets: u64,
+}
+
+impl GuestCpuSummary {
+    /// Read the process-wide counters.
+    pub(crate) fn capture() -> Self {
+        let r = nyxia_hle::guest_cpu::report();
+        Self {
+            previous_answers: r.previous_answers,
+            threads_created: r.threads_created,
+            layout_queries: r.layout_queries,
+            affinity_sets: r.affinity_sets,
+            ideal_processor_sets: r.ideal_processor_sets,
+        }
+    }
+}
+
 /// Deterministic, privacy-safe summary written by `--probe-summary-json <PATH>` (schema v1).
 ///
 /// Field declaration order is the JSON serialization order. The summary intentionally contains
@@ -175,6 +209,9 @@ pub(crate) struct BootProbeSummary {
     /// Outcomes of the direct `DispatchMesh` calls since the process started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) direct_mesh_dispatch: Option<DirectMeshDispatchSummary>,
+    /// Guest thread and processor counters since the process started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) guest_cpu: Option<GuestCpuSummary>,
     /// DirectStorage completion-mechanism and BCPack telemetry observed during the probe.
     #[serde(default)]
     pub(crate) dstorage: DStorageSummary,
@@ -285,6 +322,7 @@ impl BootProbeSummary {
             same_root_signature_sets: None,
             xbox_cmdlist_ext_slots: Vec::new(),
             direct_mesh_dispatch: None,
+            guest_cpu: None,
             dstorage: DStorageSummary::default(),
             pipeline_cache: None,
             shader_cache: None,

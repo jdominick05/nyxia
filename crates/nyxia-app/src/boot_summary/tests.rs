@@ -72,6 +72,7 @@ fn sample_summary(
         shadow_ownership: None,
         same_root_signature_sets: None,
         direct_mesh_dispatch: None,
+        guest_cpu: None,
         pso_lead_time: None,
         memory_ledger: None,
         frame_cost: None,

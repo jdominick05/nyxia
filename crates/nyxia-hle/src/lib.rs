@@ -13,6 +13,7 @@ pub mod exception_dispatch;
 pub mod exports;
 pub mod gamecore;
 pub mod gdk;
+pub mod guest_cpu;
 pub mod handles;
 pub mod heap;
 pub mod kernel;
