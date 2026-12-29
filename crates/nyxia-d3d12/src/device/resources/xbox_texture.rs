@@ -43,6 +43,8 @@ const HOST_CREATE_FAILED: &str = "host-create-failed";
 /// Upper bound on view invalidation / scrub retry passes so sustained concurrent view
 /// creation cannot spin indefinitely (`#1087`).
 const MAX_SCRUB_PASSES: usize = 4;
+/// Textures one reap destroys at most; it runs on the submitting thread, and the next one goes on.
+const MAX_REAPED_PER_CALL: usize = 256;
 
 /// Parse `NYXIA_INLINE_TEXTURE_BUDGET_MB` into bytes (`0` = unbounded).
 #[must_use]
@@ -537,6 +539,7 @@ impl InlineTextureCache {
         if retire_ids.is_empty() {
             return;
         }
+        let retire_ids: HashSet<u64> = retire_ids.iter().copied().collect();
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         for pending in &mut inner.pending_retired {
             if !pending.armed && retire_ids.contains(&pending.retire_id) {
@@ -602,6 +605,7 @@ impl InlineTextureCache {
                 .pending_retired
                 .iter()
                 .filter(|p| p.armed && !p.reaping)
+                .take(MAX_REAPED_PER_CALL)
                 .map(|p| (p.retire_id, p.retire_epoch, p.tickets.clone()))
                 .collect()
         };

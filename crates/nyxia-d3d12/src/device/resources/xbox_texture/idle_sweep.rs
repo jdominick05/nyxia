@@ -11,6 +11,7 @@
 //!
 //! A pass reads all descriptor memory, which takes milliseconds, so it runs on its own thread.
 
+use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::sync::{Arc, PoisonError, RwLockReadGuard};
 use std::thread::JoinHandle;
@@ -33,8 +34,9 @@ pub(crate) const IDLE_AGE: Duration = Duration::from_secs(60);
 /// The same while video memory is above [`PRESSURE_PERCENT`] of its budget.
 pub(crate) const IDLE_AGE_UNDER_PRESSURE: Duration = Duration::from_secs(10);
 const PRESSURE_PERCENT: u64 = 80;
-/// Bounds the destroy calls that one reap makes.
-const MAX_IDLE_VICTIMS_PER_PASS: usize = 1024;
+/// Estimated bytes that end one pass. The largest textures go first; how many are destroyed at
+/// once is bounded by the reap, not here.
+const MAX_IDLE_BYTES_PER_PASS: u64 = 512 * 1024 * 1024;
 /// A failed allocation reads descriptor memory on its own thread at most this often.
 const FORCED_SCAN_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -79,7 +81,20 @@ pub(crate) fn idle_age(usage: Option<MemoryBudgetUsage>) -> Duration {
 struct Due {
     key: InlineTextureKey,
     since: Instant,
+    bytes: u64,
     views: Vec<TextureViewId>,
+}
+
+/// Keep the largest of `due` (the longest unreferenced among equals) until their sum reaches
+/// `max_bytes`.
+fn keep_largest(due: &mut Vec<Due>, max_bytes: u64) {
+    due.sort_unstable_by_key(|d| (Reverse(d.bytes), d.since));
+    let mut taken = 0u64;
+    due.retain(|d| {
+        let take = taken < max_bytes;
+        taken = taken.saturating_add(d.bytes);
+        take
+    });
 }
 
 impl InlineTextureCache {
@@ -225,8 +240,7 @@ impl InlineTextureCache {
         let parked = descriptors.texture_views_held_by_tokens();
         self.note_scan(scan_started.elapsed());
         self.keep_referenced(&mut due, &parked);
-        due.sort_unstable_by_key(|d| d.since);
-        due.truncate(MAX_IDLE_VICTIMS_PER_PASS);
+        keep_largest(&mut due, MAX_IDLE_BYTES_PER_PASS);
 
         let gate = self.use_gate.try_write().ok()?;
         // No lookup or view registration runs now; drop what was used since the scan.
@@ -244,13 +258,15 @@ impl InlineTextureCache {
             return Some(0);
         }
         let mut retire_ids = Vec::with_capacity(victims.len());
+        let mut backings = Vec::with_capacity(victims.len());
         for victim in &victims {
             retire_ids.push(victim.retire_id);
             if let Some(backing) = victim.backing.as_ref() {
                 backing.mark_destroyed();
-                upload_tracker.unregister_inline_xbox_texture(backing);
+                backings.push(backing);
             }
         }
+        upload_tracker.unregister_inline_xbox_textures(&backings);
         // As for the LRU: `current_epoch()` BEFORE `snapshot_tickets()`.
         let retire_epoch = self.timeline.current_epoch();
         let tickets = self.timeline.snapshot_tickets();
@@ -282,6 +298,7 @@ impl InlineTextureCache {
                 Some(since) if now.saturating_duration_since(since) >= min_age => due.push(Due {
                     key: *key,
                     since,
+                    bytes: entry.estimated_bytes,
                     views: entry.cached_views.clone(),
                 }),
                 Some(_) => {}
@@ -330,5 +347,45 @@ impl InlineTextureCache {
             victims.push(victim);
         }
         victims
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gantry_host_api::resource::Format;
+
+    #[test]
+    fn a_pass_takes_the_largest_textures_until_its_byte_limit() {
+        let start = Instant::now();
+        let due = |bytes: u64, age_s: u64| Due {
+            key: InlineTextureKey {
+                guest_va: bytes + age_s,
+                dimension: 0,
+                width: 1,
+                height: 1,
+                depth_or_array: 1,
+                mip_levels: 1,
+                format: Format::R8Unorm,
+                layout: 0,
+                unordered_access: false,
+            },
+            since: start - Duration::from_secs(age_s),
+            bytes,
+            views: Vec::new(),
+        };
+        let mut list = vec![
+            due(1, 900),
+            due(100, 1),
+            due(40, 1),
+            due(100, 5),
+            due(40, 9),
+        ];
+        keep_largest(&mut list, 220);
+        let taken: Vec<_> = list
+            .iter()
+            .map(|d| (d.bytes, (start - d.since).as_secs()))
+            .collect();
+        assert_eq!(taken, [(100, 5), (100, 1), (40, 9)]);
     }
 }

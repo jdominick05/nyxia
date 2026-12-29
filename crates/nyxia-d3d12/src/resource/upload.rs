@@ -1252,6 +1252,24 @@ impl UploadTracker {
         before.saturating_sub(guard.len())
     }
 
+    /// [`Self::unregister_inline_xbox_texture`] for many at once, in one pass over the list.
+    pub(crate) fn unregister_inline_xbox_textures(
+        &self,
+        backings: &[&Arc<XboxTextureGuestBacking>],
+    ) {
+        let targets: std::collections::HashSet<_> =
+            backings.iter().map(|b| Arc::as_ptr(b)).collect();
+        self.inline_xbox_textures
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|(weak_backing, weak_host)| {
+                weak_host.strong_count() > 0
+                    && weak_backing
+                        .upgrade()
+                        .is_some_and(|alive| !targets.contains(&Arc::as_ptr(&alive)))
+            });
+    }
+
     /// Flush all currently-mapped Upload resources and live linear Xbox UMA textures to `HostGpu`.
     ///
     /// Snapshots alive `Arc` entries before dropping each mutex so host calls never run under a
