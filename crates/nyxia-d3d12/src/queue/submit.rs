@@ -13,7 +13,10 @@ use crate::cmdlist::ID3D12GraphicsCommandList;
 use crate::com::{E_FAIL, E_INVALIDARG, HRESULT, S_OK};
 use crate::device::DeviceOrigin;
 use crate::fence::ID3D12Fence;
-use crate::types::D3D12_COMMAND_QUEUE_DESC;
+use crate::types::{
+    D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_LIST_TYPE_DIRECT,
+    D3D12_COMMAND_QUEUE_DESC,
+};
 
 use super::completion::{
     COMPLETION_DROP_TIMEOUT, CompletionWorkItem, QueueCompletionWorker, QueueTimeline,
@@ -29,7 +32,6 @@ use super::{
     active_queues, is_active_queue,
 };
 use crate::frame_cost::{self, Category};
-use crate::types::{D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY};
 
 /// Maximum segment count submitted in a single `HostGpu::submit` call before chunking
 /// asynchronously via the queue's persistent timeline chain fence.
@@ -276,6 +278,37 @@ fn submit_and_wait_queue_copy_cmd(
             Err(error)
         }
     }
+}
+
+/// Keep what this submission runs for the report on a lost device.
+fn log_submission(
+    obj: &ID3D12CommandQueue,
+    submission: u64,
+    lists: &[&ID3D12GraphicsCommandList],
+    fence: Option<(FenceId, u64)>,
+) {
+    let mut bound = crate::submit_log::BoundPipelines::default();
+    for list in lists {
+        list.state.add_bound_pipelines(&mut bound);
+    }
+    crate::submit_log::record(crate::submit_log::Submission {
+        submission,
+        queue: match obj.state.desc.ty {
+            D3D12_COMMAND_LIST_TYPE_DIRECT => "direct",
+            D3D12_COMMAND_LIST_TYPE_COMPUTE => "compute",
+            D3D12_COMMAND_LIST_TYPE_COPY => "copy",
+            _ => "other",
+        },
+        frame: if frame_cost::enabled() {
+            frame_cost::current_frame()
+        } else {
+            obj.state.presented_frame_count()
+        },
+        lists: lists.len(),
+        fence,
+        finished_before: fence.and_then(|(fence, _)| obj.state.host.fence_value(fence).ok()),
+        bound,
+    });
 }
 
 /// Whether `ptr` is a command list of a device in shadow-arena mode.
@@ -1163,6 +1196,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 cl.state.mark_submitted();
             }
             crate::trace::record_command_list_submission();
+            log_submission(obj, submission, &validated_lists, Some((fence, ticket)));
             let submit_res = submit_ids_possibly_chunked(
                 &obj.state,
                 &ids,
@@ -1274,6 +1308,13 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     reaper.reap_completed();
                     obj.state.harvest_rt_timestamps();
                     obj.state.upload_tracker.reap_deferred(&*obj.state.host);
+                    // Samples the VA miss record every few submissions; waits on nothing.
+                    if let Some(va_table) = validated_lists
+                        .iter()
+                        .find_map(|cl| cl.state.va_table.as_ref())
+                    {
+                        va_table.note_submission();
+                    }
                     if !bvh_validate_targets.is_empty() || !bvh_traversal_validate_targets.is_empty()
                     {
                         let _cost = frame_cost::scope(Category::DiagValidate);
@@ -1435,6 +1476,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             cl.state.mark_submitted();
         }
         crate::trace::record_command_list_submission();
+        log_submission(obj, submission, &validated_lists, None);
         let submit_res = submit_ids_possibly_chunked(&obj.state, &ids, any_split_compute, None);
         // Destroy one-shot replay handles immediately after submission returns (Ok or Err);
         // `HostGpu::destroy_command_list` defers Vulkan pool destruction for already-submitted

@@ -635,12 +635,33 @@ impl BvhTraversalValidateSummary {
 /// `bvh_telemetry.fva_miss_samples` when populated (`#1140`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct FvaMissSampleSummary {
+    /// Which translator's shader recorded it (`"dxil"` or `"fssm"`).
+    #[serde(default)]
+    pub(crate) path: String,
     /// Sample kind (`"nonzero_read_miss"`, `"wp_dropped_write"`, or `"unmapped_write_miss"`).
     pub(crate) kind: String,
     /// Offending 64-bit guest virtual address formatted as `0x{:016x}`.
     pub(crate) guest_va: String,
     /// Requested memory access width in bytes.
     pub(crate) access_bytes: u32,
+    /// Tag of the shader that made the access, as eight hex digits.
+    #[serde(default)]
+    pub(crate) shader_tag: String,
+    /// `pso_hash` prefix that tag resolves to, or `unknown` / `ambiguous`.
+    #[serde(default)]
+    pub(crate) pso_hash: String,
+    /// Site number on the module's `va_sites` line.
+    #[serde(default)]
+    pub(crate) site: u32,
+}
+
+/// Non-zero `F_va` misses per translation path since the sample rings were last emptied.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FvaPathMissesSummary {
+    pub(crate) dxil_read: u32,
+    pub(crate) dxil_write: u32,
+    pub(crate) fssm_read: u32,
+    pub(crate) fssm_write: u32,
 }
 
 /// Opt-in cumulative software BVH + `F_va` telemetry counters since device creation
@@ -648,7 +669,7 @@ pub(crate) struct FvaMissSampleSummary {
 ///
 /// Slots `[0..16]` match upstream `gfx10-spv` `BvhTelemetry::CountersAt` (`gantry#236`);
 /// slots `[16..20]` report Nyxia `F_va` read/null/write misses and write-protect drops alongside
-/// derived `fva_nonzero_read_misses` / `fva_read_misses_non_bvh` and up to 8 non-zero missed-VA
+/// derived `fva_nonzero_read_misses` / `fva_read_misses_non_bvh` and up to 128 non-zero missed-VA
 /// samples when recorded. Per-device counters are cumulative `u32` device-scope atomics since
 /// device creation and may wrap on very long runs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -713,12 +734,99 @@ pub(crate) struct BvhTelemetrySummary {
     /// `F_va(..., is_write = true)` unmapped write misses.
     #[serde(default)]
     pub(crate) fva_write_misses_unmapped: u32,
+    /// Non-zero misses per translation path.
+    #[serde(default)]
+    pub(crate) fva_path_misses: FvaPathMissesSummary,
     /// Bounded sample ring of the first non-zero `F_va` misses (omitted when empty).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) fva_miss_samples: Vec<FvaMissSampleSummary>,
+    /// The sampled rays as a whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) rays: Option<BvhRaysSummary>,
+}
+
+/// What the sampled BVH rays say: are they plausible, is the root the same and sensible, is the
+/// node data there.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BvhRaysSummary {
+    /// `no_rays`, `yes`, `some_bad` or `no`.
+    pub(crate) rays_plausible: String,
+    /// `no_rays`, `same_known_root`, `same_root_unconfirmed` or `varies`.
+    pub(crate) root_check: String,
+    /// `no_rays`, `present`, `partly` or `missing`.
+    pub(crate) node_data: String,
+    pub(crate) rays_sampled: u32,
+    pub(crate) rays_dropped: u64,
+    pub(crate) torn_steps: u32,
+    pub(crate) bad_direction: u32,
+    pub(crate) zero_extent: u32,
+    pub(crate) first_node_unread: u32,
+    pub(crate) first_node_all_zero: u32,
+    pub(crate) distinct_first_node_pointers: u32,
+    /// The most common first node pointers with their ray counts.
+    pub(crate) first_node_pointers: Vec<(String, u32)>,
+    pub(crate) distinct_bases: u32,
+    pub(crate) base_is_known_root: u32,
+    pub(crate) known_roots: u32,
+    pub(crate) first_node_owner_guest: u32,
+    pub(crate) first_node_owner_shadow: u32,
+    pub(crate) first_node_owner_unmapped: u32,
+    /// Recorded steps per ray to the number of rays with that many.
+    pub(crate) steps_histogram: std::collections::BTreeMap<u32, u32>,
+    /// Hit children of the sampled box tests by raw pointer tag, zero pointers apart.
+    pub(crate) hit_child_tags: [u32; 8],
+    pub(crate) hit_child_zero: u32,
+    /// What rays did after their first hit on a child that is not a box or a triangle.
+    pub(crate) after_leaf: std::collections::BTreeMap<String, u32>,
+    pub(crate) unrewritten_bvh_modules: u64,
+}
+
+impl BvhRaysSummary {
+    pub(crate) fn from_summary(s: nyxia_d3d12::BvhRaySummary) -> Self {
+        Self {
+            rays_plausible: s.rays_plausible.to_string(),
+            root_check: s.root_check.to_string(),
+            node_data: s.node_data.to_string(),
+            rays_sampled: s.rays_sampled,
+            rays_dropped: s.rays_dropped,
+            torn_steps: s.torn_steps,
+            bad_direction: s.bad_direction,
+            zero_extent: s.zero_extent,
+            first_node_unread: s.first_node_unread,
+            first_node_all_zero: s.first_node_all_zero,
+            distinct_first_node_pointers: s.distinct_first_node_pointers,
+            first_node_pointers: s
+                .first_node_pointers
+                .into_iter()
+                .map(|(pointer, rays)| (format!("0x{pointer:x}"), rays))
+                .collect(),
+            distinct_bases: s.distinct_bases,
+            base_is_known_root: s.base_is_known_root,
+            known_roots: s.known_roots,
+            first_node_owner_guest: s.first_node_owner_guest,
+            first_node_owner_shadow: s.first_node_owner_shadow,
+            first_node_owner_unmapped: s.first_node_owner_unmapped,
+            steps_histogram: s.steps_histogram,
+            hit_child_tags: s.hit_child_tags,
+            hit_child_zero: s.hit_child_zero,
+            after_leaf: s
+                .after_leaf
+                .into_iter()
+                .map(|(outcome, rays)| (outcome.to_string(), rays))
+                .collect(),
+            unrewritten_bvh_modules: s.unrewritten_bvh_modules,
+        }
+    }
 }
 
 impl BvhTelemetrySummary {
+    /// Add the sampled rays of the session.
+    pub(crate) fn with_sampled_rays(mut self) -> Self {
+        self.rays = nyxia_d3d12::snapshot_global_bvh_rays()
+            .map(|report| BvhRaysSummary::from_summary(report.summary));
+        self
+    }
+
     /// Convert from a `nyxia_d3d12::BvhTelemetrySnapshot`.
     pub(crate) fn from_snapshot(snap: nyxia_d3d12::BvhTelemetrySnapshot) -> Self {
         Self {
@@ -744,15 +852,26 @@ impl BvhTelemetrySummary {
             fva_read_misses_non_bvh: snap.fva_read_misses_non_bvh(),
             fva_wp_dropped_writes: snap.fva_wp_dropped_writes,
             fva_write_misses_unmapped: snap.fva_write_misses_unmapped,
+            fva_path_misses: FvaPathMissesSummary {
+                dxil_read: snap.fva_path_misses.dxil_read,
+                dxil_write: snap.fva_path_misses.dxil_write,
+                fssm_read: snap.fva_path_misses.fssm_read,
+                fssm_write: snap.fva_path_misses.fssm_write,
+            },
             fva_miss_samples: snap
                 .fva_miss_samples_slice()
                 .iter()
                 .map(|s| FvaMissSampleSummary {
+                    path: s.path.name().to_string(),
                     kind: s.kind_name().to_string(),
                     guest_va: format!("0x{:016x}", s.guest_va),
                     access_bytes: s.access_bytes,
+                    shader_tag: format!("{:08x}", s.shader_tag),
+                    pso_hash: nyxia_d3d12::resolve_shader_tag(s.shader_tag),
+                    site: s.site,
                 })
                 .collect(),
+            rays: None,
         }
     }
 }

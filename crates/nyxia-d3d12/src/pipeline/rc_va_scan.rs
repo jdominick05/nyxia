@@ -467,16 +467,18 @@ impl<'a> ScanModule<'a> {
         }
     }
 
-    /// Identify a 3-parameter VA-translate helper function `(guest_va, access_bytes, is_write) ->
+    /// Identify a VA-translate helper function `(guest_va, access_bytes, is_write) ->
     /// { bda, valid }` structurally without inspecting `OpName`:
-    /// - Non-entry reachable function with exact 3-param signature `(uvec2 | u64, u32, bool)` and
-    ///   2-field return struct `{ uvec2 | u64, bool }`.
+    /// - Non-entry reachable function with signature `(uvec2 | u64, u32, bool)`, or that plus the
+    ///   trailing `u32` call-site index of a sampling helper, and a 2-field return struct
+    ///   `{ uvec2 | u64, bool }`.
     /// - Read-only leaf (no `OpStore`, `OpCopyMemory*`, `OpFunctionCall`, or atomics).
     /// - Reads `PushConstant` members strictly inside `[guest_member_end .. guest_member_end + 8)`
     ///   (never guest root parameters `< guest_member_end`).
     /// - References `is_write` (param 2) or checks `VA_ENTRY_FLAG_WRITE_PROTECTED` (`16`).
     fn is_va_translate_helper(&self, f: &FuncInfo, guest_member_end: usize) -> bool {
-        if f.id == self.main_entry_id || f.params.len() != 3 {
+        let takes_site = f.params.len() == 4 && self.is_u32(f.params[3].0);
+        if f.id == self.main_entry_id || (f.params.len() != 3 && !takes_site) {
             return false;
         }
         let (p0_ty, _) = f.params[0];
@@ -525,6 +527,17 @@ impl<'a> ScanModule<'a> {
                                 && self.bool_types.contains(&callee.params[2].0)
                                 && self.is_u32(callee.return_type)
                         });
+                    // The miss record helper `(uvec2, u32, bool, bool) -> u32`.
+                    let is_miss_call = ops.len() == 7
+                        && self.is_u32(ops[0])
+                        && self.funcs.get(&ops[2]).is_some_and(|callee| {
+                            callee.params.len() == 4
+                                && self.is_uvec2(callee.params[0].0)
+                                && self.is_u32(callee.params[1].0)
+                                && self.bool_types.contains(&callee.params[2].0)
+                                && self.bool_types.contains(&callee.params[3].0)
+                                && self.is_u32(callee.return_type)
+                        });
                     let is_telem_sample_call = ops.len() == 8
                         && self.is_u32(ops[0])
                         && self.funcs.get(&ops[2]).is_some_and(|callee| {
@@ -536,7 +549,7 @@ impl<'a> ScanModule<'a> {
                                 && self.bool_types.contains(&callee.params[4].0)
                                 && self.is_u32(callee.return_type)
                         });
-                    if !is_telem_atomic_call && !is_telem_sample_call {
+                    if !is_telem_atomic_call && !is_telem_sample_call && !is_miss_call {
                         return false;
                     }
                 }
@@ -2322,7 +2335,7 @@ pub(crate) fn scan_mutating_va_sources(
         for inst in &f.insts {
             if inst.opcode == OP_FUNCTION_CALL {
                 let ops = inst.ops(words);
-                if ops.len() == 6 && va_helpers.contains(&ops[2]) {
+                if matches!(ops.len(), 6 | 7) && va_helpers.contains(&ops[2]) {
                     let va_arg = ops[3];
                     let is_write_arg = ops[5];
                     if walker.is_definitely_false(fn_id, is_write_arg, 0) {

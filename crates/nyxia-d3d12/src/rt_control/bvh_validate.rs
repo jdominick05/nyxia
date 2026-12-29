@@ -2221,6 +2221,17 @@ pub(crate) fn record_traversal_root_origin(va: u64, origin: TraversalRootOrigin)
     }
 }
 
+/// Every candidate TLAS root recorded so far (`NYXIA_RT_DIAG_VALIDATE=1`), with its origin.
+pub(super) fn known_traversal_roots() -> Vec<(u64, TraversalRootOrigin)> {
+    TRAVERSAL_ROOT_ORIGINS.get().map_or_else(Vec::new, |m| {
+        m.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|(&va, &origin)| (va, origin))
+            .collect()
+    })
+}
+
 /// Look up the recorded harvest origin for a candidate TLAS root guest VA (`#1118`).
 #[must_use]
 pub(crate) fn lookup_traversal_root_origin(va: u64) -> Option<TraversalRootOrigin> {
@@ -2781,6 +2792,51 @@ fn record_tlas_builder_overlap_inner(
     delta
 }
 
+/// The structures the sampled rays walked, as they are when a capture starts: header words 0-23
+/// at each base and the first 128 bytes of the node a ray entered it at.
+fn format_ray_root_lines(
+    context: &DumpContext,
+    roots: &[super::bvh_rays::RayRoot],
+    reader: &mut dyn GuestBvhReader,
+) -> Vec<String> {
+    let DumpContext {
+        phase,
+        traversal_dispatches,
+        ..
+    } = context;
+    let head = format!(
+        "[nyxia-rt-validate] ray_root_dump phase={phase} traversal_dispatches={traversal_dispatches}"
+    );
+    if roots.is_empty() {
+        return vec![format!("{head} none=no_sampled_rays")];
+    }
+    let words = |bytes: &[u8]| {
+        bytes
+            .chunks_exact(4)
+            .map(|w| format!("0x{:08x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]])))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    roots
+        .iter()
+        .enumerate()
+        .map(|(idx, root)| {
+            let mut header = [0u8; 96];
+            let header_mapped = reader.read_bytes(root.base, &mut header);
+            let mut node = [0u8; 128];
+            let node_mapped = reader.read_bytes(root.node, &mut node);
+            format!(
+                "{head} idx={idx} level={} base_low12=0x{:03x} header_mapped={header_mapped} words0_23=[{}] node_offset={} node_mapped={node_mapped} words32=[{}]",
+                if root.top { "top" } else { "bottom" },
+                root.base & 0xFFF,
+                words(&header),
+                i128::from(root.node) - i128::from(root.base),
+                words(&node),
+            )
+        })
+        .collect()
+}
+
 /// Walk the roots and collect bounded dump lines: once per session (`phase=first`) and once more
 /// when a frame capture has asked for it (`phase=capture`). A dump holds each TLAS root, labelled
 /// candidate offsets for roots that are headers, and the first tag-6 `InstanceNode`s (`#1118`).
@@ -2829,6 +2885,13 @@ fn try_collect_tlas_hex_dumps(
         same_batch_builder_writes: !builder_subranges.is_empty(),
     };
     let mut lines: Vec<String> = Vec::new();
+    if capture {
+        lines.extend(format_ray_root_lines(
+            &context,
+            &super::bvh_rays::sampled_ray_roots(),
+            reader,
+        ));
+    }
     if capture || first {
         let recent_for_owner = recent_builder_va_ranges_for_owner(owner);
         let mut seen_roots: HashSet<u64> = HashSet::new();
@@ -4417,6 +4480,45 @@ mod tests {
     }
 
     #[test]
+    fn ray_root_lines_hold_the_header_and_the_entry_node_without_addresses() {
+        let mut reader = MapGuestReader::new();
+        let base = 0xA_1234_5000u64;
+        let mut region = vec![0u8; 0x100];
+        write_u32(&mut region, 0x40, 0x0000_0777);
+        write_u32(&mut region, 0x80, 0x0000_0abc);
+        reader.insert(base, region);
+        let context = DumpContext {
+            phase: "capture",
+            traversal_dispatches: 3,
+            same_batch_builder_writes: false,
+        };
+        let roots = [
+            super::super::bvh_rays::RayRoot {
+                top: true,
+                base,
+                node: base + 0x80,
+            },
+            super::super::bvh_rays::RayRoot {
+                top: false,
+                base: 0xB_0000_0000,
+                node: 0xB_0000_0040,
+            },
+        ];
+        let lines = format_ray_root_lines(&context, &roots, &mut reader);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with(
+            "[nyxia-rt-validate] ray_root_dump phase=capture traversal_dispatches=3 idx=0 level=top base_low12=0x000 header_mapped=true words0_23=[0x00000000, "
+        ));
+        assert!(lines[0].contains("0x00000777"));
+        assert!(lines[0].contains(" node_offset=128 node_mapped=true words32=[0x00000abc, "));
+        assert!(lines[1].contains(" level=bottom "));
+        assert!(lines[1].contains(" header_mapped=false "));
+        assert!(!lines[0].contains("a12345000"));
+        let none = format_ray_root_lines(&context, &[], &mut reader);
+        assert!(none[0].ends_with(" none=no_sampled_rays"));
+    }
+
+    #[test]
     fn header_root_dumps_candidates_once_and_again_when_a_capture_asks() {
         let _guard = GLOBAL_BVH_VALIDATION_TEST_LOCK
             .lock()
@@ -4495,6 +4597,10 @@ mod tests {
         assert!(collect(&mut reader).1.is_empty(), "one-shot");
         arm_capture_root_dump();
         let (_, captured) = collect(&mut reader);
+        let (rays, captured): (Vec<_>, Vec<_>) = captured
+            .into_iter()
+            .partition(|l| l.contains(" ray_root_dump "));
+        assert!(!rays.is_empty(), "a capture says what the rays walked");
         assert_eq!(captured.len(), lines.len());
         assert!(captured.iter().all(|l| l.contains(" phase=capture ")));
         assert!(!take_capture_root_dump_request(), "request was taken");

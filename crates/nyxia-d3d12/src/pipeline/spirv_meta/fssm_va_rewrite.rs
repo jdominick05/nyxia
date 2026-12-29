@@ -12,7 +12,8 @@
 //!   [`FssmVaRewriteOutcome::NoOp`] with zero edits and zero root-signature augmentation.
 //! - **Shared `DontInline` VA helper (`F_va`)**: Emitted once per rewritten module (< 2,000 SPIR-V
 //!   words, pure 32-bit emulated 64-bit upper-bound binary search, zero `OpStore`, matching `#934`
-//!   and verified structurally by `va_table_guard.rs` without `OpName` matching).
+//!   and verified structurally by `va_table_guard.rs` without `OpName` matching). It calls a
+//!   second helper that counts every miss of a non-null address in the record past the sink.
 //! - **Unrooted FSSM `OpConvertUToPtr` / `OpBitcast` -> `PhysicalStorageBuffer` sites**:
 //!   - Loads (`OpLoad`): `F_va(va, access_bytes, false)` -> `zero_sentinel_bda + (va.lo & 0xFFF0)` on miss.
 //!   - Stores (`OpStore`): `F_va(va, access_bytes, true)` -> `sink_sentinel_bda + (va.lo & 0xFFF0)` on miss.
@@ -40,6 +41,10 @@ use crate::cmdlist::va_table::{
     VA_ENTRY_FLAG_WRITE_PROTECTED, VA_SENTINEL_OFFSET_MASK_16, VA_TABLE_SHADER_BINDING_DWORDS,
 };
 use crate::root_sig::RootParamMeta;
+use crate::rt_control::{
+    FvaSamplePath, VA_MISS_GRANULE_SHIFT, VA_MISS_READ_SLOTS_OFFSET, VA_MISS_RECORD_OFFSET,
+    VA_MISS_SLOTS, VA_MISS_WRITE_COUNT_OFFSET, VA_MISS_WRITE_SLOTS_OFFSET, va_site_lines,
+};
 
 use super::entry::parse_compute_spirv_meta_with_roots;
 use super::parse::{ParsedSpirvModule, parse_spirv_module_for_meta};
@@ -348,6 +353,35 @@ impl RawFunc {
     fn id(&self) -> u32 {
         self.header.ops()[1]
     }
+}
+
+/// What the translate helper needs to count and sample misses.
+#[derive(Clone, Copy)]
+struct FssmFvaTelemetry {
+    telem_lo: usize,
+    atomic_fn: u32,
+    shader_tag: u32,
+}
+
+/// The IDs the telemetry tail of the translate helper uses.
+#[derive(Clone, Copy)]
+struct FssmFvaTelemetryIds {
+    atomic_fn: u32,
+    sample_fn: u32,
+    ty_u64: u32,
+    c_u64_0: u32,
+    c_u64_32: u32,
+    c_u64_read_miss: u32,
+    c_u64_wp_drop: u32,
+    c_u64_write_miss: u32,
+    c_u64_null_read_miss: u32,
+    c_u32_kind_read: u32,
+    c_u32_kind_wp: u32,
+    c_u32_kind_write: u32,
+    c_u32_access_mask: u32,
+    c_u32_site_shift: u32,
+    m_telem_lo: u32,
+    m_telem_hi: u32,
 }
 
 /// Compute the exact byte offset where the appended 8-dword private VA-table constants begin
@@ -930,6 +964,118 @@ impl SpirvEditor {
     /// Emit one `DontInline` `guarded_phys_atomic_helper(u64 addr, u32 val, bool allowed) -> u32`
     /// matching Gantry's Device(1)/Relaxed(0) `OpAtomicIAdd` helper when the module does not
     /// already contain one (e.g. non-BVH FSSM compute shaders with `NYXIA_RT_BVH_TELEMETRY=1`).
+    /// `M(rec: uvec2, granule: u32, is_write: bool, miss: bool) -> u32`, the body of the DXIL
+    /// emitter's `emit_va_miss_helper`: when `miss`, count the access in the miss record at `rec`
+    /// and store the region it missed.
+    fn emit_va_miss_helper_fn(&mut self) -> u32 {
+        let ty_u32 = self.ty_u32;
+        let ty_v2u32 = self.ty_v2u32;
+        let ty_bool = self.ty_bool;
+        let ty_carry = self.ty_carry;
+        let ptr_psb_u32 = self.ensure_ptr_psb_u32();
+        let zero = self.get_u32_const(0);
+        let one = self.get_u32_const(1);
+        let two = self.get_u32_const(2);
+        let write_count = self.get_u32_const(VA_MISS_WRITE_COUNT_OFFSET);
+        let slot_mask = self.get_u32_const(VA_MISS_SLOTS - 1);
+        let read_slots = self.get_u32_const(VA_MISS_READ_SLOTS_OFFSET);
+        let write_slots = self.get_u32_const(VA_MISS_WRITE_SLOTS_OFFSET);
+        let ty_fn = self.ensure_fn_type(ty_u32, &[ty_v2u32, ty_u32, ty_bool, ty_bool]);
+
+        let fn_id = self.alloc();
+        let p_rec = self.alloc();
+        let p_granule = self.alloc();
+        let p_is_write = self.alloc();
+        let p_miss = self.alloc();
+        let lbl_entry = self.alloc();
+        let lbl_count = self.alloc();
+        let lbl_done = self.alloc();
+
+        let mut body = vec![
+            RawInst::fresh(OP_LABEL, &[lbl_entry]),
+            RawInst::fresh(OP_SELECTION_MERGE, &[lbl_done, 0]),
+            RawInst::fresh(OP_BRANCH_CONDITIONAL, &[p_miss, lbl_count, lbl_done]),
+            RawInst::fresh(OP_LABEL, &[lbl_count]),
+        ];
+        let value = |ed: &mut Self, body: &mut Vec<RawInst>, op: u32, ty: u32, args: &[u32]| {
+            let id = ed.alloc();
+            let mut operands = vec![ty, id];
+            operands.extend_from_slice(args);
+            body.push(RawInst::fresh(op, &operands));
+            id
+        };
+        let rec_lo = value(self, &mut body, OP_COMPOSITE_EXTRACT, ty_u32, &[p_rec, 0]);
+        let rec_hi = value(self, &mut body, OP_COMPOSITE_EXTRACT, ty_u32, &[p_rec, 1]);
+        // A `u32` pointer to `rec + off`.
+        let at = |ed: &mut Self, body: &mut Vec<RawInst>, off: u32| {
+            let sum = value(ed, body, OP_I_ADD_CARRY, ty_carry, &[rec_lo, off]);
+            let lo = value(ed, body, OP_COMPOSITE_EXTRACT, ty_u32, &[sum, 0]);
+            let carry = value(ed, body, OP_COMPOSITE_EXTRACT, ty_u32, &[sum, 1]);
+            let hi = value(ed, body, OP_I_ADD, ty_u32, &[rec_hi, carry]);
+            let addr = value(ed, body, OP_COMPOSITE_CONSTRUCT, ty_v2u32, &[lo, hi]);
+            value(ed, body, OP_BITCAST, ptr_psb_u32, &[addr])
+        };
+        let counter_off = value(
+            self,
+            &mut body,
+            OP_SELECT,
+            ty_u32,
+            &[p_is_write, write_count, zero],
+        );
+        let counter = at(self, &mut body, counter_off);
+        // Device scope, relaxed.
+        value(
+            self,
+            &mut body,
+            OP_ATOMIC_I_ADD,
+            ty_u32,
+            &[counter, one, zero, one],
+        );
+        let slot = value(
+            self,
+            &mut body,
+            OP_BITWISE_AND,
+            ty_u32,
+            &[p_granule, slot_mask],
+        );
+        let slot_bytes = value(self, &mut body, OP_SHIFT_LEFT_LOGICAL, ty_u32, &[slot, two]);
+        let array = value(
+            self,
+            &mut body,
+            OP_SELECT,
+            ty_u32,
+            &[p_is_write, write_slots, read_slots],
+        );
+        let slot_off = value(self, &mut body, OP_I_ADD, ty_u32, &[array, slot_bytes]);
+        let slot_ptr = at(self, &mut body, slot_off);
+        body.push(RawInst::fresh(
+            OP_STORE,
+            &[slot_ptr, p_granule, MEM_ACCESS_ALIGNED, 4],
+        ));
+        body.push(RawInst::fresh(OP_BRANCH, &[lbl_done]));
+        body.push(RawInst::fresh(OP_LABEL, &[lbl_done]));
+        body.push(RawInst::fresh(OP_RETURN_VALUE, &[zero]));
+
+        self.funcs.insert(
+            0,
+            RawFunc {
+                header: RawInst::fresh(
+                    OP_FUNCTION,
+                    &[ty_u32, fn_id, FUNC_CONTROL_DONT_INLINE, ty_fn],
+                ),
+                params: vec![
+                    RawInst::fresh(OP_FUNCTION_PARAMETER, &[ty_v2u32, p_rec]),
+                    RawInst::fresh(OP_FUNCTION_PARAMETER, &[ty_u32, p_granule]),
+                    RawInst::fresh(OP_FUNCTION_PARAMETER, &[ty_bool, p_is_write]),
+                    RawInst::fresh(OP_FUNCTION_PARAMETER, &[ty_bool, p_miss]),
+                ],
+                body,
+                end: RawInst::fresh(OP_FUNCTION_END, &[]),
+            },
+        );
+        fn_id
+    }
+
     fn emit_telem_atomic_helper_fn(&mut self) -> u32 {
         let ty_u32 = self.ty_u32;
         let ty_u64 = self.ensure_u64_type();
@@ -938,11 +1084,7 @@ impl SpirvEditor {
         let c_u32_0 = self.get_u32_const(0);
         let c_u32_1 = self.get_u32_const(1);
 
-        let ty_fn = self.alloc();
-        self.types_consts_vars.push(RawInst::fresh(
-            OP_TYPE_FUNCTION,
-            &[ty_fn, ty_u32, ty_u64, ty_u32, ty_bool],
-        ));
+        let ty_fn = self.ensure_fn_type(ty_u32, &[ty_u64, ty_u32, ty_bool]);
 
         let fn_id = self.alloc();
         let p_addr = self.alloc();
@@ -989,6 +1131,190 @@ impl SpirvEditor {
         };
         self.funcs.insert(0, raw_func);
         fn_id
+    }
+
+    /// The `OpTypeFunction` for `ret (params..)`, reusing one the module already has: SPIR-V
+    /// forbids declaring a non-aggregate type twice.
+    fn ensure_fn_type(&mut self, ret: u32, params: &[u32]) -> u32 {
+        let existing = self.types_consts_vars.iter().find_map(|inst| {
+            let ops = inst.ops();
+            (inst.opcode() == OP_TYPE_FUNCTION
+                && ops.len() == params.len() + 2
+                && ops[1] == ret
+                && ops[2..] == *params)
+                .then(|| ops[0])
+        });
+        if let Some(id) = existing {
+            return id;
+        }
+        let id = self.alloc();
+        let mut ops = vec![id, ret];
+        ops.extend_from_slice(params);
+        self.types_consts_vars
+            .push(RawInst::fresh(OP_TYPE_FUNCTION, &ops));
+        id
+    }
+
+    /// Emit the FSSM path's missed-VA sample writer: the DXIL one instruction for instruction
+    /// (`va_table_guard` matches it exactly), writing to the FSSM rings.
+    fn emit_fva_miss_sample_helper_fn(&mut self, shader_tag: u32) -> Option<u32> {
+        let rings = crate::rt_control::FvaSamplePath::Fssm
+            .rings(crate::rt_control::fva_sample_bucket(shader_tag));
+        let ty_u64 = self.ensure_u64_type();
+        let ptr_psb_u32 = self.ensure_ptr_psb_u32();
+        let ty_u32 = self.ty_u32;
+        let ty_bool = self.ty_bool;
+        let c_u32_0 = self.get_u32_const(0);
+        let c_u32_1 = self.get_u32_const(1);
+        let c_u32_slots =
+            self.get_u32_const(u32::try_from(crate::rt_control::FVA_TELEMETRY_SUBRING_COUNT).ok()?);
+        let c_u32_28 = self.get_u32_const(28);
+        let c_u32_tag = self.get_u32_const(shader_tag);
+        let c_u64_4 = self.get_u64_const(4)?;
+        let c_u64_8 = self.get_u64_const(8)?;
+        let c_u64_12 = self.get_u64_const(12)?;
+        let c_read_cursor = self.get_u64_const(rings.read_cursor)?;
+        let c_write_cursor = self.get_u64_const(rings.write_cursor)?;
+        let c_read_base = self.get_u64_const(rings.read_base)?;
+        let c_write_base = self.get_u64_const(rings.write_base)?;
+        let ty_fn = self.ensure_fn_type(ty_u32, &[ty_u64, ty_u32, ty_u32, ty_u32, ty_bool]);
+
+        let fn_id = self.alloc();
+        let [p_bda, p_va_lo, p_va_hi, p_kind_access, p_cond] =
+            std::array::from_fn(|_| self.alloc());
+        let [lbl_entry, lbl_do, lbl_write, lbl_inner, lbl_merge] =
+            std::array::from_fn(|_| self.alloc());
+        let [
+            kind_bits,
+            is_read,
+            cursor_off,
+            cursor_addr,
+            cursor_ptr,
+            slot,
+            in_ring,
+        ] = std::array::from_fn(|_| self.alloc());
+        let [slot64, slot_off, ring_base, base_off, base_addr] =
+            std::array::from_fn(|_| self.alloc());
+        let [ptr0, addr1, ptr1, addr2, ptr2, addr3, ptr3] = std::array::from_fn(|_| self.alloc());
+
+        let mut body = vec![
+            RawInst::fresh(OP_LABEL, &[lbl_entry]),
+            RawInst::fresh(OP_SELECTION_MERGE, &[lbl_merge, 0]),
+            RawInst::fresh(OP_BRANCH_CONDITIONAL, &[p_cond, lbl_do, lbl_merge]),
+            RawInst::fresh(OP_LABEL, &[lbl_do]),
+            RawInst::fresh(
+                OP_SHIFT_RIGHT_LOGICAL,
+                &[ty_u32, kind_bits, p_kind_access, c_u32_28],
+            ),
+            RawInst::fresh(OP_I_EQUAL, &[ty_bool, is_read, kind_bits, c_u32_1]),
+            RawInst::fresh(
+                OP_SELECT,
+                &[ty_u64, cursor_off, is_read, c_read_cursor, c_write_cursor],
+            ),
+            RawInst::fresh(OP_I_ADD, &[ty_u64, cursor_addr, p_bda, cursor_off]),
+            RawInst::fresh(OP_CONVERT_U_TO_PTR, &[ptr_psb_u32, cursor_ptr, cursor_addr]),
+            RawInst::fresh(
+                OP_ATOMIC_I_ADD,
+                &[ty_u32, slot, cursor_ptr, c_u32_1, c_u32_0, c_u32_1],
+            ),
+            RawInst::fresh(OP_U_LESS_THAN, &[ty_bool, in_ring, slot, c_u32_slots]),
+            RawInst::fresh(OP_SELECTION_MERGE, &[lbl_inner, 0]),
+            RawInst::fresh(OP_BRANCH_CONDITIONAL, &[in_ring, lbl_write, lbl_inner]),
+            RawInst::fresh(OP_LABEL, &[lbl_write]),
+            RawInst::fresh(OP_U_CONVERT, &[ty_u64, slot64, slot]),
+            RawInst::fresh(OP_SHIFT_LEFT_LOGICAL, &[ty_u64, slot_off, slot64, c_u64_4]),
+            RawInst::fresh(
+                OP_SELECT,
+                &[ty_u64, ring_base, is_read, c_read_base, c_write_base],
+            ),
+            RawInst::fresh(OP_I_ADD, &[ty_u64, base_off, ring_base, slot_off]),
+            RawInst::fresh(OP_I_ADD, &[ty_u64, base_addr, p_bda, base_off]),
+            RawInst::fresh(OP_CONVERT_U_TO_PTR, &[ptr_psb_u32, ptr0, base_addr]),
+            RawInst::fresh(OP_STORE, &[ptr0, p_va_lo, MEM_ACCESS_ALIGNED, 4]),
+        ];
+        for (addr, ptr, offset, value) in [
+            (addr1, ptr1, c_u64_4, p_va_hi),
+            (addr2, ptr2, c_u64_8, p_kind_access),
+            (addr3, ptr3, c_u64_12, c_u32_tag),
+        ] {
+            body.push(RawInst::fresh(OP_I_ADD, &[ty_u64, addr, base_addr, offset]));
+            body.push(RawInst::fresh(
+                OP_CONVERT_U_TO_PTR,
+                &[ptr_psb_u32, ptr, addr],
+            ));
+            body.push(RawInst::fresh(
+                OP_STORE,
+                &[ptr, value, MEM_ACCESS_ALIGNED, 4],
+            ));
+        }
+        body.extend([
+            RawInst::fresh(OP_BRANCH, &[lbl_inner]),
+            RawInst::fresh(OP_LABEL, &[lbl_inner]),
+            RawInst::fresh(OP_BRANCH, &[lbl_merge]),
+            RawInst::fresh(OP_LABEL, &[lbl_merge]),
+            RawInst::fresh(OP_RETURN_VALUE, &[c_u32_0]),
+        ]);
+
+        let raw_func = RawFunc {
+            header: RawInst::fresh(
+                OP_FUNCTION,
+                &[ty_u32, fn_id, FUNC_CONTROL_DONT_INLINE, ty_fn],
+            ),
+            params: vec![
+                RawInst::fresh(OP_FUNCTION_PARAMETER, &[ty_u64, p_bda]),
+                RawInst::fresh(OP_FUNCTION_PARAMETER, &[ty_u32, p_va_lo]),
+                RawInst::fresh(OP_FUNCTION_PARAMETER, &[ty_u32, p_va_hi]),
+                RawInst::fresh(OP_FUNCTION_PARAMETER, &[ty_u32, p_kind_access]),
+                RawInst::fresh(OP_FUNCTION_PARAMETER, &[ty_bool, p_cond]),
+            ],
+            body,
+            end: RawInst::fresh(OP_FUNCTION_END, &[]),
+        };
+        self.funcs.insert(0, raw_func);
+        Some(fn_id)
+    }
+
+    /// Append each translate-helper call's site number as its fourth argument, numbering in module
+    /// order. Returns the site count and a description of the first sites.
+    fn number_va_sites(&mut self, va_fn_id: u32, hook_fn_id: Option<u32>) -> (usize, Vec<String>) {
+        let mut sites = 0usize;
+        let mut listed: Vec<String> = Vec::new();
+        for f_idx in 0..self.funcs.len() {
+            let func_id = self.funcs[f_idx].id();
+            let mut blocks = 0usize;
+            for i in 0..self.funcs[f_idx].body.len() {
+                let inst = &self.funcs[f_idx].body[i];
+                if inst.opcode() == OP_LABEL {
+                    blocks += 1;
+                    continue;
+                }
+                if !(inst.opcode() == OP_FUNCTION_CALL
+                    && inst.ops().len() == 6
+                    && inst.ops()[2] == va_fn_id)
+                {
+                    continue;
+                }
+                let mut ops = inst.ops().to_vec();
+                sites += 1;
+                if sites <= crate::rt_control::MAX_LOGGED_VA_SITES {
+                    listed.push(if Some(func_id) == hook_fn_id {
+                        // Its width is the hook's run-time `byte_len`.
+                        format!("{sites}:r@bvh_hook")
+                    } else {
+                        let direction = if ops[5] == self.c_bool_true { 'w' } else { 'r' };
+                        let bytes = self.const_u32_vals.get(&ops[4]).copied().unwrap_or(0);
+                        let block = blocks.saturating_sub(1);
+                        format!("{sites}:{direction}{bytes}@%{func_id}.bb{block}")
+                    });
+                }
+                let site = u32::try_from(sites)
+                    .unwrap_or(u32::MAX)
+                    .min(crate::rt_control::FVA_SAMPLE_SITE_MAX);
+                ops.push(self.get_u32_const(site));
+                self.funcs[f_idx].body[i] = RawInst::fresh(OP_FUNCTION_CALL, &ops);
+            }
+        }
+        (sites, listed)
     }
 
     fn get_u64_const(&mut self, val: u64) -> Option<u32> {
@@ -1244,42 +1570,55 @@ impl SpirvEditor {
     /// Emit the shared `DontInline` VA->BDA binary-search helper function (`F_va`), identical in
     /// structure to `#934` (`dxil/emit/va_translate.rs`), returning `(fn_id, helper_words_len)`.
     ///
-    /// When `fva_telem` is `None` (`NYXIA_RT_BVH_TELEMETRY=0`), emits zero extra instructions or
-    /// constants (100% byte-identical production SPIR-V). When `Some((telem_lo, atomic_fn))`,
-    /// emits guarded `telem_bda != 0 && !final_ok` atomic increments at `+64` (`fva_all_read_misses`),
-    /// `+68` (`fva_wp_dropped_writes`), and `+72` (`fva_write_misses_unmapped`).
+    /// When `fva_telem` is `None` (`NYXIA_RT_BVH_TELEMETRY=0`), emits no telemetry instructions or
+    /// constants. Otherwise the helper takes a fourth `u32`
+    /// call-site argument and, guarded by `telem_bda != 0 && !final_ok`, increments `+64`
+    /// (`fva_all_read_misses`), `+68` (`fva_wp_dropped_writes`), `+72`
+    /// (`fva_write_misses_unmapped`) and `+76` (null reads), and samples non-zero misses.
     fn emit_va_translate_helper_fn(
         &mut self,
         pc_var: u32,
         va_base: usize,
-        fva_telem: Option<(usize, u32)>,
+        fva_telem: Option<FssmFvaTelemetry>,
     ) -> Option<(u32, usize)> {
-        let telem_consts = if let Some((telem_lo, atomic_fn)) = fva_telem {
+        let telem_consts = if let Some(telem) = fva_telem {
             let ty_u64 = self.ensure_u64_type();
-            let c_u64_0 = self.get_u64_const(0)?;
-            let c_u64_32 = self.get_u64_const(32)?;
-            let c_u64_read_miss =
-                self.get_u64_const(crate::rt_control::FVA_TELEMETRY_OFFSET_ALL_READ_MISSES)?;
-            let c_u64_wp_drop =
-                self.get_u64_const(crate::rt_control::FVA_TELEMETRY_OFFSET_WP_DROPPED_WRITES)?;
-            let c_u64_write_miss =
-                self.get_u64_const(crate::rt_control::FVA_TELEMETRY_OFFSET_WRITE_MISSES_UNMAPPED)?;
-            let m_telem_lo = self.get_u32_const(u32::try_from(telem_lo).ok()?);
-            let m_telem_hi = self.get_u32_const(u32::try_from(telem_lo + 1).ok()?);
-            Some((
-                atomic_fn,
+            let sample_fn = self.emit_fva_miss_sample_helper_fn(telem.shader_tag)?;
+            Some(FssmFvaTelemetryIds {
+                atomic_fn: telem.atomic_fn,
+                sample_fn,
                 ty_u64,
-                c_u64_0,
-                c_u64_32,
-                c_u64_read_miss,
-                c_u64_wp_drop,
-                c_u64_write_miss,
-                m_telem_lo,
-                m_telem_hi,
-            ))
+                c_u64_0: self.get_u64_const(0)?,
+                c_u64_32: self.get_u64_const(32)?,
+                c_u64_read_miss: self
+                    .get_u64_const(crate::rt_control::FVA_TELEMETRY_OFFSET_ALL_READ_MISSES)?,
+                c_u64_wp_drop: self
+                    .get_u64_const(crate::rt_control::FVA_TELEMETRY_OFFSET_WP_DROPPED_WRITES)?,
+                c_u64_write_miss: self
+                    .get_u64_const(crate::rt_control::FVA_TELEMETRY_OFFSET_WRITE_MISSES_UNMAPPED)?,
+                c_u64_null_read_miss: self
+                    .get_u64_const(crate::rt_control::FVA_TELEMETRY_OFFSET_NULL_READ_MISSES)?,
+                c_u32_kind_read: self.get_u32_const(
+                    u32::from(crate::rt_control::FVA_MISS_KIND_NONZERO_READ_MISS) << 28,
+                ),
+                c_u32_kind_wp: self.get_u32_const(
+                    u32::from(crate::rt_control::FVA_MISS_KIND_WP_DROPPED_WRITE) << 28,
+                ),
+                c_u32_kind_write: self.get_u32_const(
+                    u32::from(crate::rt_control::FVA_MISS_KIND_UNMAPPED_WRITE_MISS) << 28,
+                ),
+                c_u32_access_mask: self.get_u32_const(crate::rt_control::FVA_SAMPLE_ACCESS_MASK),
+                c_u32_site_shift: self.get_u32_const(crate::rt_control::FVA_SAMPLE_SITE_SHIFT),
+                m_telem_lo: self.get_u32_const(u32::try_from(telem.telem_lo).ok()?),
+                m_telem_hi: self.get_u32_const(u32::try_from(telem.telem_lo + 1).ok()?),
+            })
         } else {
             None
         };
+        let miss_fn = self.emit_va_miss_helper_fn();
+        let c_record = self.get_u32_const(VA_MISS_RECORD_OFFSET);
+        let c_granule_shift = self.get_u32_const(VA_MISS_GRANULE_SHIFT);
+        let c_granule_high = self.get_u32_const(32 - VA_MISS_GRANULE_SHIFT);
         let c_u32_0 = self.get_u32_const(0);
         let c_u32_1 = self.get_u32_const(1);
         let c_u32_5 = self.get_u32_const(5);
@@ -1301,7 +1640,12 @@ impl SpirvEditor {
         let ty_v4u32 = self.ty_v4u32;
         let ty_carry = self.ty_carry;
         let ty_result = self.ty_va_result;
-        let ty_fn = self.ty_va_fn;
+        let ty_fn = if telem_consts.is_some() {
+            let (ty_v2u32, ty_u32, ty_bool) = (self.ty_v2u32, self.ty_u32, self.ty_bool);
+            self.ensure_fn_type(ty_result, &[ty_v2u32, ty_u32, ty_bool, ty_u32])
+        } else {
+            self.ty_va_fn
+        };
         let ptr_pc_u32 = self.ptr_pc_u32;
         let ptr_psb_v4u32 = self.ptr_psb_v4u32;
         let c_bool_false = self.c_bool_false;
@@ -1310,6 +1654,7 @@ impl SpirvEditor {
         let p_guest_va = self.alloc();
         let p_access_bytes = self.alloc();
         let p_is_write = self.alloc();
+        let p_site = telem_consts.map(|_| self.alloc());
 
         let lbl_entry = self.alloc();
         let lbl_loop_hdr = self.alloc();
@@ -1914,21 +2259,25 @@ impl SpirvEditor {
                 lbl_entry,
             ],
         );
-        if let (
-            Some((
+        if let (Some(ids), Some(m_wp_id), Some(p_site)) = (telem_consts, m_wp_dropped, p_site) {
+            let FssmFvaTelemetryIds {
                 atomic_fn,
+                sample_fn,
                 ty_u64,
                 c_u64_0,
                 c_u64_32,
                 c_u64_read_miss,
                 c_u64_wp_drop,
                 c_u64_write_miss,
+                c_u64_null_read_miss,
+                c_u32_kind_read,
+                c_u32_kind_wp,
+                c_u32_kind_write,
+                c_u32_access_mask,
+                c_u32_site_shift,
                 m_telem_lo,
                 m_telem_hi,
-            )),
-            Some(m_wp_id),
-        ) = (telem_consts, m_wp_dropped)
-        {
+            } = ids;
             let final_wp_dropped = self.alloc();
             push(
                 &mut body,
@@ -2010,6 +2359,191 @@ impl SpirvEditor {
                 OP_FUNCTION_CALL,
                 &[ty_u32, old_val, atomic_fn, telem_addr, c_u32_1, do_inc],
             );
+
+            // Null-pointer read misses are counted apart at `+76`, as the DXIL helper does.
+            let not_write = self.alloc();
+            push(&mut body, OP_LOGICAL_NOT, &[ty_bool, not_write, p_is_write]);
+            let is_null_va = self.alloc();
+            push(&mut body, OP_LOGICAL_NOT, &[ty_bool, is_null_va, guest_nz]);
+            let is_null_read = self.alloc();
+            push(
+                &mut body,
+                OP_LOGICAL_AND,
+                &[ty_bool, is_null_read, not_write, is_null_va],
+            );
+            let is_null_read_miss = self.alloc();
+            push(
+                &mut body,
+                OP_LOGICAL_AND,
+                &[ty_bool, is_null_read_miss, is_miss, is_null_read],
+            );
+            let do_null_inc = self.alloc();
+            push(
+                &mut body,
+                OP_LOGICAL_AND,
+                &[ty_bool, do_null_inc, telem_nz, is_null_read_miss],
+            );
+            let null_addr = self.alloc();
+            push(
+                &mut body,
+                OP_I_ADD,
+                &[ty_u64, null_addr, telem_bda, c_u64_null_read_miss],
+            );
+            let old_null = self.alloc();
+            push(
+                &mut body,
+                OP_FUNCTION_CALL,
+                &[ty_u32, old_null, atomic_fn, null_addr, c_u32_1, do_null_inc],
+            );
+
+            // Sample non-zero misses into the FSSM rings.
+            let is_nz_miss = self.alloc();
+            push(
+                &mut body,
+                OP_LOGICAL_AND,
+                &[ty_bool, is_nz_miss, is_miss, guest_nz],
+            );
+            let do_sample = self.alloc();
+            push(
+                &mut body,
+                OP_LOGICAL_AND,
+                &[ty_bool, do_sample, telem_nz, is_nz_miss],
+            );
+            let kind_unmapped = self.alloc();
+            push(
+                &mut body,
+                OP_SELECT,
+                &[
+                    ty_u32,
+                    kind_unmapped,
+                    p_is_write,
+                    c_u32_kind_write,
+                    c_u32_kind_read,
+                ],
+            );
+            let kind_shifted = self.alloc();
+            push(
+                &mut body,
+                OP_SELECT,
+                &[
+                    ty_u32,
+                    kind_shifted,
+                    final_wp_dropped,
+                    c_u32_kind_wp,
+                    kind_unmapped,
+                ],
+            );
+            let access_masked = self.alloc();
+            push(
+                &mut body,
+                OP_BITWISE_AND,
+                &[ty_u32, access_masked, p_access_bytes, c_u32_access_mask],
+            );
+            let kind_bytes = self.alloc();
+            push(
+                &mut body,
+                OP_BITWISE_OR,
+                &[ty_u32, kind_bytes, kind_shifted, access_masked],
+            );
+            let site_shifted = self.alloc();
+            push(
+                &mut body,
+                OP_SHIFT_LEFT_LOGICAL,
+                &[ty_u32, site_shifted, p_site, c_u32_site_shift],
+            );
+            let kind_access = self.alloc();
+            push(
+                &mut body,
+                OP_BITWISE_OR,
+                &[ty_u32, kind_access, kind_bytes, site_shifted],
+            );
+            let sample_ret = self.alloc();
+            push(
+                &mut body,
+                OP_FUNCTION_CALL,
+                &[
+                    ty_u32,
+                    sample_ret,
+                    sample_fn,
+                    telem_bda,
+                    guest_lo,
+                    guest_hi,
+                    kind_access,
+                    do_sample,
+                ],
+            );
+        }
+        // Count the access when a non-null address did not translate and there is a sink.
+        {
+            let value = |ed: &mut Self, body: &mut Vec<RawInst>, op: u32, ty: u32, a: &[u32]| {
+                let id = ed.alloc();
+                let mut operands = vec![ty, id];
+                operands.extend_from_slice(a);
+                push(body, op, &operands);
+                id
+            };
+            let failed = value(self, &mut body, OP_LOGICAL_NOT, ty_bool, &[final_ok]);
+            let failed_nz = value(
+                self,
+                &mut body,
+                OP_LOGICAL_AND,
+                ty_bool,
+                &[failed, guest_nz],
+            );
+            let sink_or = value(self, &mut body, OP_BITWISE_OR, ty_u32, &[sink_lo, sink_hi]);
+            let sink_nz = value(
+                self,
+                &mut body,
+                OP_I_NOT_EQUAL,
+                ty_bool,
+                &[sink_or, c_u32_0],
+            );
+            let miss = value(
+                self,
+                &mut body,
+                OP_LOGICAL_AND,
+                ty_bool,
+                &[failed_nz, sink_nz],
+            );
+            let sum = value(
+                self,
+                &mut body,
+                OP_I_ADD_CARRY,
+                ty_carry,
+                &[sink_lo, c_record],
+            );
+            let rec_lo = value(self, &mut body, OP_COMPOSITE_EXTRACT, ty_u32, &[sum, 0]);
+            let carry = value(self, &mut body, OP_COMPOSITE_EXTRACT, ty_u32, &[sum, 1]);
+            let rec_hi = value(self, &mut body, OP_I_ADD, ty_u32, &[sink_hi, carry]);
+            let rec = value(
+                self,
+                &mut body,
+                OP_COMPOSITE_CONSTRUCT,
+                ty_v2u32,
+                &[rec_lo, rec_hi],
+            );
+            let low = value(
+                self,
+                &mut body,
+                OP_SHIFT_RIGHT_LOGICAL,
+                ty_u32,
+                &[guest_lo, c_granule_shift],
+            );
+            let high = value(
+                self,
+                &mut body,
+                OP_SHIFT_LEFT_LOGICAL,
+                ty_u32,
+                &[guest_hi, c_granule_high],
+            );
+            let granule = value(self, &mut body, OP_BITWISE_OR, ty_u32, &[low, high]);
+            value(
+                self,
+                &mut body,
+                OP_FUNCTION_CALL,
+                ty_u32,
+                &[miss_fn, rec, granule, p_is_write, miss],
+            );
         }
         let res = self.alloc();
         push(
@@ -2019,16 +2553,20 @@ impl SpirvEditor {
         );
         push(&mut body, OP_RETURN_VALUE, &[res]);
 
+        let mut params = vec![
+            RawInst::fresh(OP_FUNCTION_PARAMETER, &[ty_v2u32, p_guest_va]),
+            RawInst::fresh(OP_FUNCTION_PARAMETER, &[ty_u32, p_access_bytes]),
+            RawInst::fresh(OP_FUNCTION_PARAMETER, &[ty_bool, p_is_write]),
+        ];
+        if let Some(p_site) = p_site {
+            params.push(RawInst::fresh(OP_FUNCTION_PARAMETER, &[ty_u32, p_site]));
+        }
         let raw_func = RawFunc {
             header: RawInst::fresh(
                 OP_FUNCTION,
                 &[ty_result, fn_id, FUNC_CONTROL_DONT_INLINE, ty_fn],
             ),
-            params: vec![
-                RawInst::fresh(OP_FUNCTION_PARAMETER, &[ty_v2u32, p_guest_va]),
-                RawInst::fresh(OP_FUNCTION_PARAMETER, &[ty_u32, p_access_bytes]),
-                RawInst::fresh(OP_FUNCTION_PARAMETER, &[ty_bool, p_is_write]),
-            ],
+            params,
             body,
             end: RawInst::fresh(OP_FUNCTION_END, &[]),
         };
@@ -3186,12 +3724,13 @@ pub fn rewrite_fssm_compute_va_table(
     words: &[u32],
     root_params: &[RootParamMeta],
 ) -> FssmVaRewriteOutcome {
-    rewrite_fssm_compute_va_table_with_telemetry(words, root_params, false)
+    rewrite_fssm_compute_va_table_tagged(words, root_params, None)
 }
 
 /// Run the `#935` post-emission SPIR-V Guest-VA -> Host-BDA & `gantry_bvh_translate_va`
 /// translation pass on a compiled FSSM compute SPIR-V module, with opt-in `#1067` `F_va`
-/// miss/write-protect telemetry counter increments (`NYXIA_RT_BVH_TELEMETRY=1`).
+/// miss/write-protect telemetry counter increments (`NYXIA_RT_BVH_TELEMETRY=1`). Miss samples
+/// carry tag `0`; the shader compiler passes the real one.
 ///
 /// When `bvh_telemetry` is `false`, output is 100% byte-identical to
 /// [`rewrite_fssm_compute_va_table`] (zero extra SPIR-V words).
@@ -3201,6 +3740,34 @@ pub fn rewrite_fssm_compute_va_table_with_telemetry(
     root_params: &[RootParamMeta],
     bvh_telemetry: bool,
 ) -> FssmVaRewriteOutcome {
+    rewrite_fssm_compute_va_table_tagged(words, root_params, bvh_telemetry.then_some(0))
+}
+
+/// The rewrite itself: `telemetry_tag` is `None` with telemetry off, else the
+/// [`crate::rt_control::shader_sample_tag`] this module's miss samples carry.
+#[must_use]
+pub(crate) fn rewrite_fssm_compute_va_table_tagged(
+    words: &[u32],
+    root_params: &[RootParamMeta],
+    telemetry_tag: Option<u32>,
+) -> FssmVaRewriteOutcome {
+    let outcome = rewrite_compute_module(words, root_params, telemetry_tag);
+    // A refused traversal module takes its rays and its effects with it: say so.
+    if matches!(outcome, FssmVaRewriteOutcome::LeftUnrewritten)
+        && parse_spirv_module_for_meta(words)
+            .is_some_and(|m| m.op_names.values().any(|n| n == BVH_TRANSLATE_VA_NAME))
+    {
+        crate::rt_control::note_unrewritten_bvh_module(telemetry_tag);
+    }
+    outcome
+}
+
+fn rewrite_compute_module(
+    words: &[u32],
+    root_params: &[RootParamMeta],
+    telemetry_tag: Option<u32>,
+) -> FssmVaRewriteOutcome {
+    let bvh_telemetry = telemetry_tag.is_some();
     let Some(parsed) = parse_spirv_module_for_meta(words) else {
         return FssmVaRewriteOutcome::NoOp;
     };
@@ -3240,6 +3807,10 @@ pub fn rewrite_fssm_compute_va_table_with_telemetry(
 
     let bvh_hook_fn_id =
         find_default_bvh_va_hook(words, &parsed, main_entry_id, &site_plan.reachable_fns);
+
+    if site_plan.foreign_recorder_address {
+        return FssmVaRewriteOutcome::LeftUnrewritten;
+    }
 
     // 100% no-op fast path for all already-rooted FSSM shaders without `gantry_bvh_translate_va`.
     if !flags.uses_unrooted_bda && bvh_hook_fn_id.is_none() {
@@ -3516,7 +4087,7 @@ pub fn rewrite_fssm_compute_va_table_with_telemetry(
         return FssmVaRewriteOutcome::LeftUnrewritten;
     };
 
-    let fva_telem = if bvh_telemetry {
+    let fva_telem = if let Some(shader_tag) = telemetry_tag {
         let Some(telem_lo) = telem_lo_opt else {
             return FssmVaRewriteOutcome::LeftUnrewritten;
         };
@@ -3531,9 +4102,18 @@ pub fn rewrite_fssm_compute_va_table_with_telemetry(
             &parsed.const_u32_words,
         )
         .into_iter()
+        // A shader's own guarded atomic add has the same shape. If its address is to be
+        // translated, counting through it would make the translate helper call itself.
+        .filter(|id| {
+            !direct_unrooted_by_fn.contains_key(id) && !direct_param_sinks_by_fn.contains_key(id)
+        })
         .min();
         let atomic_fn = existing_atomic_fn.unwrap_or_else(|| editor.emit_telem_atomic_helper_fn());
-        Some((telem_lo, atomic_fn))
+        Some(FssmFvaTelemetry {
+            telem_lo,
+            atomic_fn,
+            shader_tag,
+        })
     } else {
         None
     };
@@ -3668,6 +4248,8 @@ pub fn rewrite_fssm_compute_va_table_with_telemetry(
         }
     }
 
+    let sites = telemetry_tag.map(|_| editor.number_va_sites(va_fn_id, bvh_hook_fn_id));
+
     let Some(out_words) = editor.finish() else {
         return FssmVaRewriteOutcome::LeftUnrewritten;
     };
@@ -3683,6 +4265,12 @@ pub fn rewrite_fssm_compute_va_table_with_telemetry(
         || (bvh_telemetry && verified.bvh_telemetry_root_param.is_none())
     {
         return FssmVaRewriteOutcome::LeftUnrewritten;
+    }
+
+    if let (Some(shader_tag), Some((count, listed))) = (telemetry_tag, sites) {
+        for line in va_site_lines(FvaSamplePath::Fssm, shader_tag, count, &listed) {
+            eprintln!("{line}");
+        }
     }
 
     FssmVaRewriteOutcome::Rewritten {

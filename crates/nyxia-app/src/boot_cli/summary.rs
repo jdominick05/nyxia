@@ -794,7 +794,7 @@ impl BvhTelemetryGuard<'_> {
             self.finalized = true;
             if self.enabled {
                 *self.out = nyxia_d3d12::snapshot_global_bvh_telemetry()
-                    .map(BvhTelemetrySummary::from_snapshot);
+                    .map(|snap| BvhTelemetrySummary::from_snapshot(snap).with_sampled_rays());
             }
         }
         self.out.clone()

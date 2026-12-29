@@ -9,13 +9,14 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 mod pipelines;
 
 use anyhow::{Context, Result, bail};
 use nyxia_d3d12::shader_capture::{
     PipelineReplayOptions, RebuildEntry, RebuildOptions, RebuildReport, RebuildStatus,
-    RebuildVariants, rebuild_shader_cache,
+    RebuildVariants, UNTRANSLATED_VA, rebuild_shader_cache,
 };
 use serde::{Deserialize, Serialize};
 
@@ -45,6 +46,7 @@ pub(crate) struct RebuildCliOptions<'a> {
     pub(crate) jobs: usize,
     pub(crate) variants: &'a [VariantArg],
     pub(crate) spirv_val: bool,
+    pub(crate) require_va_translated: bool,
     pub(crate) json_report: Option<&'a Path>,
     pub(crate) baseline_json: Option<&'a Path>,
     pub(crate) only: &'a [String],
@@ -165,6 +167,12 @@ struct ReportJson {
     totals: CountsJson,
     buckets: BTreeMap<String, CountsJson>,
     spirv_val: String,
+    /// Modules this run handed to spirv-val.
+    #[serde(default)]
+    spirv_val_modules: u64,
+    /// The keys that the captured pipelines ask for, when the run computed them.
+    #[serde(default)]
+    launch: Option<LaunchJson>,
     cache: Option<CacheJson>,
     cache_over_size_limit: bool,
     elapsed_ms: u64,
@@ -327,6 +335,15 @@ fn to_json(report: &RebuildReport, spirv_val: &str) -> ReportJson {
         totals,
         buckets,
         spirv_val: spirv_val.to_owned(),
+        spirv_val_modules: 0,
+        launch: report.launch.as_ref().map(|l| LaunchJson {
+            pipelines: l.pipelines,
+            added: l.added,
+            not_asked: l.not_asked.iter().map(|id| hex(id)).collect(),
+            checked: l.checked,
+            missing: l.missing,
+            absent_variants: l.absent_variants,
+        }),
         cache: report.cache.map(|c| CacheJson {
             entries: c.entries,
             bytes: c.bytes,
@@ -571,7 +588,25 @@ fn render_text(report: &ReportJson) -> String {
     if let Some(section) = &report.pipeline_shaders {
         pipelines::render(&mut out, section);
     }
-    let _ = writeln!(out, "spirv-val: {}", report.spirv_val);
+    let _ = writeln!(
+        out,
+        "spirv-val: {} ({} modules checked)",
+        report.spirv_val, report.spirv_val_modules
+    );
+    if let Some(l) = &report.launch {
+        let _ = writeln!(
+            out,
+            "launch keys: pipelines={} inputs_added={} captured_not_asked={} looked_up={} \
+             missing={} absent_unrequested_variants={}",
+            l.pipelines,
+            l.added,
+            l.not_asked.len(),
+            l.checked,
+            l.missing
+                .map_or_else(|| "no cache".to_owned(), |m| m.to_string()),
+            l.absent_variants
+        );
+    }
     match &report.cache {
         Some(cache) => {
             let _ = writeln!(
@@ -706,6 +741,35 @@ fn render_selected(report: &RebuildReport) -> String {
     out
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct LaunchJson {
+    pipelines: u64,
+    added: u64,
+    /// Identities of captured inputs that the pipelines no longer ask for.
+    not_asked: Vec<String>,
+    checked: u64,
+    missing: Option<u64>,
+    /// Keys of compute variants that were not asked for and are not in the cache.
+    #[serde(default)]
+    absent_variants: u64,
+}
+
+/// Modules this process handed to spirv-val.
+static SPIRV_VAL_MODULES: AtomicU64 = AtomicU64::new(0);
+
+fn counted_spirv_val(words: &[u32]) -> Option<&'static str> {
+    SPIRV_VAL_MODULES.fetch_add(1, Ordering::Relaxed);
+    run_spirv_val_on_words(words)
+}
+
+/// Compiled modules, of inputs and of pipeline requests, that keep a guest address.
+fn untranslated(json: &ReportJson) -> usize {
+    let marked = |invalid: &Option<String>| invalid.as_deref() == Some(UNTRANSLATED_VA);
+    let requests = json.pipeline_shaders.iter().flat_map(|p| &p.requests);
+    json.entries.iter().filter(|e| marked(&e.invalid)).count()
+        + requests.filter(|r| marked(&r.invalid)).count()
+}
+
 /// Translate every input captured in `dir`, report, and optionally write the shader cache.
 pub(crate) fn run_shader_rebuild_cli(dir: &Path, cli: &RebuildCliOptions<'_>) -> Result<()> {
     // Load the baseline first so a bad path or schema fails before the translation.
@@ -717,10 +781,13 @@ pub(crate) fn run_shader_rebuild_cli(dir: &Path, cli: &RebuildCliOptions<'_>) ->
         (true, true) => "ran",
     };
     let nothing_lost = |report: &RebuildReport| {
-        baseline
-            .as_ref()
-            .is_none_or(|base| compare(base, &to_json(report, spirv_val)).lost() == 0)
+        let json = to_json(report, spirv_val);
+        untranslated(&json) == 0
+            && baseline
+                .as_ref()
+                .is_none_or(|base| compare(base, &json).lost() == 0)
     };
+    let checked_before = SPIRV_VAL_MODULES.load(Ordering::Relaxed);
     let options = RebuildOptions {
         jobs: cli.jobs,
         variants: RebuildVariants {
@@ -730,17 +797,19 @@ pub(crate) fn run_shader_rebuild_cli(dir: &Path, cli: &RebuildCliOptions<'_>) ->
         output: cli.output,
         overwrite: cli.overwrite,
         validator: if val_available {
-            Some(&run_spirv_val_on_words)
+            Some(&counted_spirv_val)
         } else {
             None
         },
+        require_va_translated: cli.require_va_translated,
         only: cli.only,
         max_words: cli.max_words,
         accept: Some(&nothing_lost),
         pipelines: cli.pipelines,
     };
     let report = rebuild_shader_cache(dir, &options)?;
-    let json = to_json(&report, spirv_val);
+    let mut json = to_json(&report, spirv_val);
+    json.spirv_val_modules = SPIRV_VAL_MODULES.load(Ordering::Relaxed) - checked_before;
     let mut text = render_text(&json);
     if !cli.only.is_empty() {
         text.push_str(&render_selected(&report));
@@ -782,6 +851,13 @@ pub(crate) fn run_shader_rebuild_cli(dir: &Path, cli: &RebuildCliOptions<'_>) ->
         bail!(
             "shader rebuild: compute pipelines were skipped; match the capture's \
              NYXIA_FORCE_BVH_STUB"
+        );
+    }
+    let untranslated = untranslated(&json);
+    if untranslated > 0 {
+        bail!(
+            "shader rebuild: {untranslated} modules leave a guest address untranslated; no cache \
+             was written"
         );
     }
     if json.cache_over_size_limit {

@@ -12,12 +12,12 @@ use super::SHADER_CACHE_BUCKET_FINGERPRINTS;
 use super::format::{
     BUCKET_FLAG_BVH, ChunkDirEntry, INLINE_SAMPLER_RECORD_BYTES, MAX_CACHED_ERROR_MSG_BYTES,
     MAX_INLINE_STATIC_SAMPLERS, MAX_SHADER_CACHE_BYTES, MAX_SHADER_CACHE_UNCOMPRESSED_BYTES,
-    PARAM_WIDTHS_BODY_BYTES, SHADER_CACHE_HEADER_LEN, SHADER_CACHE_WAL_COMPACT_THRESHOLD_BYTES,
-    ShaderDiskCacheSaveOutcome, TAG_COMPILED, TAG_EXCEEDED_BUDGET, TAG_FAILED,
-    V5_CHUNK_DIR_ENTRY_LEN, V5_TARGET_CHUNK_UNCOMPRESSED_BYTES, WAL_CHUNK_HEADER_LEN,
-    ZSTD_COMPRESSION_LEVEL, base_header_matches, format_header_v5, format_wal_header,
-    is_valid_cache_file_path, next_base_generation, sibling_shader_cache_wal_path,
-    write_chunk_dir_entry,
+    PARAM_WIDTHS_BODY_BYTES, REFUSAL_IDENTITY_BYTES, SHADER_CACHE_HEADER_LEN,
+    SHADER_CACHE_WAL_COMPACT_THRESHOLD_BYTES, ShaderDiskCacheSaveOutcome, TAG_COMPILED,
+    TAG_EXCEEDED_BUDGET_BY, TAG_FAILED_BY, V5_CHUNK_DIR_ENTRY_LEN,
+    V5_TARGET_CHUNK_UNCOMPRESSED_BYTES, WAL_CHUNK_HEADER_LEN, ZSTD_COMPRESSION_LEVEL,
+    base_header_matches, format_header_v5, format_wal_header, is_valid_cache_file_path,
+    next_base_generation, refusal_identity, sibling_shader_cache_wal_path, write_chunk_dir_entry,
 };
 
 fn push_u32_slice_le(out: &mut Vec<u8>, words: &[u32]) {
@@ -113,11 +113,13 @@ fn write_encoded_entry(
             push_u32_slice_le(out, &materialized);
         }
         CachedShaderEntry::ExceededBudget { word_count, .. } => {
-            out.push(TAG_EXCEEDED_BUDGET);
+            out.push(TAG_EXCEEDED_BUDGET_BY);
+            out.extend_from_slice(&refusal_identity(entry.bucket()));
             out.extend_from_slice(&(*word_count as u64).to_le_bytes());
         }
         CachedShaderEntry::Failed { kind, message, .. } => {
-            out.push(TAG_FAILED);
+            out.push(TAG_FAILED_BY);
+            out.extend_from_slice(&refusal_identity(entry.bucket()));
             out.push(*kind as u8);
             let msg_bytes = truncate_utf8_bytes(message.as_bytes(), MAX_CACHED_ERROR_MSG_BYTES);
             out.extend_from_slice(&(msg_bytes.len() as u32).to_le_bytes());
@@ -519,10 +521,11 @@ fn encoded_entry_len(entry: &CachedShaderEntry) -> Option<usize> {
                 .checked_add(pw_bytes)?
                 .checked_add(word_bytes)
         }
-        CachedShaderEntry::ExceededBudget { .. } => base.checked_add(8),
+        CachedShaderEntry::ExceededBudget { .. } => base.checked_add(REFUSAL_IDENTITY_BYTES + 8),
         CachedShaderEntry::Failed { message, .. } => {
             let msg_len = truncate_utf8_bytes(message.as_bytes(), MAX_CACHED_ERROR_MSG_BYTES).len();
-            base.checked_add(1 + 4)?.checked_add(msg_len)
+            base.checked_add(REFUSAL_IDENTITY_BYTES + 1 + 4)?
+                .checked_add(msg_len)
         }
     }
 }

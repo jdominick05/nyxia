@@ -364,6 +364,8 @@ pub(crate) struct FrameInspectReport {
     /// `NYXIA_RT_BVH_TELEMETRY=1` is active (`#1019`). Counters are `u32` device-scope atomics
     /// and may wrap on very long runs.
     pub(crate) bvh_telemetry: Option<crate::rt_control::BvhTelemetrySnapshot>,
+    /// Sampled rays of the session and of this capture, with `NYXIA_RT_BVH_TELEMETRY=1`.
+    pub(crate) bvh_rays: Option<Vec<crate::rt_control::BvhRayRecord>>,
     /// Opt-in bounded BVH shadow-subrange validation summary when `NYXIA_RT_DIAG_VALIDATE=1` is
     /// active (`#1016`).
     pub(crate) bvh_validation: Option<crate::rt_control::BvhValidationSnapshot>,
@@ -1102,6 +1104,13 @@ pub(crate) fn serialize_report_json(report: &FrameInspectReport) -> String {
         }
         out.push_str("]}");
     }
+    if let Some(ref rays) = report.bvh_rays {
+        let _ = write!(
+            out,
+            ",\n  \"bvh_rays\": {}",
+            crate::rt_control::rays_json(rays)
+        );
+    }
     if let Some(ref bvh_telem) = report.bvh_telemetry {
         out.push_str(",\n  \"bvh_telemetry\": {");
         let _ = write!(
@@ -1130,6 +1139,12 @@ pub(crate) fn serialize_report_json(report: &FrameInspectReport) -> String {
             bvh_telem.fva_wp_dropped_writes,
             bvh_telem.fva_write_misses_unmapped,
         );
+        let misses = bvh_telem.fva_path_misses;
+        let _ = write!(
+            out,
+            ",\"fva_path_misses\":{{\"dxil_read\":{},\"dxil_write\":{},\"fssm_read\":{},\"fssm_write\":{}}}",
+            misses.dxil_read, misses.dxil_write, misses.fssm_read, misses.fssm_write,
+        );
         let samples = bvh_telem.fva_miss_samples_slice();
         if !samples.is_empty() {
             out.push_str(",\"fva_miss_samples\":[");
@@ -1137,12 +1152,19 @@ pub(crate) fn serialize_report_json(report: &FrameInspectReport) -> String {
                 if si > 0 {
                     out.push(',');
                 }
-                out.push_str("{\"kind\":");
+                let _ = write!(out, "{{\"path\":\"{}\",\"kind\":", sample.path.name());
                 push_json_escaped(&mut out, sample.kind_name());
                 let va_hex = format!("0x{:016x}", sample.guest_va);
                 out.push_str(",\"guest_va\":");
                 push_json_escaped(&mut out, &va_hex);
-                let _ = write!(out, ",\"access_bytes\":{}}}", sample.access_bytes);
+                let _ = write!(
+                    out,
+                    ",\"access_bytes\":{},\"shader_tag\":\"{:08x}\",\"pso_hash\":\"{}\",\"site\":{}}}",
+                    sample.access_bytes,
+                    sample.shader_tag,
+                    crate::rt_control::resolve_shader_tag(sample.shader_tag),
+                    sample.site
+                );
             }
             out.push(']');
         }

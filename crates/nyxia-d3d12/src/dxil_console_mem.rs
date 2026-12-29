@@ -553,6 +553,9 @@ pub(crate) struct ConsoleMemCtx<'a> {
     pub(crate) func: &'a LlvmFunction,
     pub(crate) types: ConsoleMemTypes,
     pub(crate) op_types: &'a crate::dxil_ops::DxilOpTypes,
+    /// Memory operand of the handle being accessed ([`DxilVal::mem_access`]). Accesses by guest
+    /// address carry no cache policy and stay [`MEM_ACCESS_ALIGNED`].
+    pub(crate) handle_access: u32,
 }
 
 impl ConsoleMemCtx<'_> {
@@ -1530,6 +1533,7 @@ pub(crate) fn emit_typed_load_i32(
     };
     reject_u64_dxop(idx_s)?;
     let idx_u = ctx.coerce_32bit(idx_id, idx_s, SpirvScalarTy::U32)?;
+    let handle_access = ctx.handle_access;
     let carry_ty = ctx.ensure_carry_struct();
     let (byte_off, extra_ok) = if handle_kind == 11 {
         (idx_u, None)
@@ -1593,7 +1597,7 @@ pub(crate) fn emit_typed_load_i32(
                 SpvBuilder::emit(
                     &mut b.body,
                     OP_LOAD,
-                    &[ty_u32, w_u32, ptr, MEM_ACCESS_ALIGNED, 4],
+                    &[ty_u32, w_u32, ptr, handle_access, 4],
                 );
                 let loaded_i32 = b.alloc();
                 SpvBuilder::emit(&mut b.body, OP_BITCAST, &[ty_i32, loaded_i32, w_u32]);
@@ -1691,6 +1695,7 @@ pub(crate) fn emit_raw_buffer_load(
         ctx.check_raw_u16_static_offset(args, "unsupported rawBufferLoad alignment in DXIL")?;
     }
 
+    let handle_access = ctx.handle_access;
     let carry_ty = ctx.ensure_carry_struct();
     let ty_bool = ctx.types.ty_bool;
     let ty_u32 = ctx.types.ty_u32;
@@ -1764,7 +1769,7 @@ pub(crate) fn emit_raw_buffer_load(
                         SpvBuilder::emit(
                             &mut b.body,
                             OP_LOAD,
-                            &[ty_u32, lo_word, lo_ptr, MEM_ACCESS_ALIGNED, 4],
+                            &[ty_u32, lo_word, lo_ptr, handle_access, 4],
                         );
                         let hi_ptr = b.alloc();
                         SpvBuilder::emit(&mut b.body, OP_BITCAST, &[ptr_psb_u32, hi_ptr, hi_addr]);
@@ -1772,7 +1777,7 @@ pub(crate) fn emit_raw_buffer_load(
                         SpvBuilder::emit(
                             &mut b.body,
                             OP_LOAD,
-                            &[ty_u32, hi_word, hi_ptr, MEM_ACCESS_ALIGNED, 4],
+                            &[ty_u32, hi_word, hi_ptr, handle_access, 4],
                         );
                         let packed = b.alloc();
                         SpvBuilder::emit(
@@ -1841,7 +1846,7 @@ pub(crate) fn emit_raw_buffer_load(
                         SpvBuilder::emit(
                             &mut b.body,
                             OP_LOAD,
-                            &[elem_ty, v, elem_ptr, MEM_ACCESS_ALIGNED, 4],
+                            &[elem_ty, v, elem_ptr, handle_access, 4],
                         );
                         v
                     },
@@ -1937,7 +1942,7 @@ pub(crate) fn emit_raw_buffer_load(
                         SpvBuilder::emit(
                             &mut b.body,
                             OP_LOAD,
-                            &[ty_u32, word, word_ptr, MEM_ACCESS_ALIGNED, 4],
+                            &[ty_u32, word, word_ptr, handle_access, 4],
                         );
                         match elem_kind {
                             RawBufferElemTy::U16 | RawBufferElemTy::U8 => {
@@ -2043,6 +2048,7 @@ pub(crate) fn emit_raw_buffer_store(
         ctx.check_raw_u16_static_offset(args, "unsupported rawBufferStore alignment in DXIL")?;
     }
 
+    let handle_access = ctx.handle_access;
     let carry_ty = ctx.ensure_carry_struct();
     let ty_bool = ctx.types.ty_bool;
     let ty_u32 = ctx.types.ty_u32;
@@ -2093,7 +2099,7 @@ pub(crate) fn emit_raw_buffer_store(
                     let addr = add_u64_offset_raw(b, ty_u32, ty_v2u32, carry_ty, base_va, off);
                     let ptr = b.alloc();
                     SpvBuilder::emit(&mut b.body, OP_BITCAST, &[ptr_psb_u32, ptr, addr]);
-                    SpvBuilder::emit(&mut b.body, OP_STORE, &[ptr, v_u, MEM_ACCESS_ALIGNED, 4]);
+                    SpvBuilder::emit(&mut b.body, OP_STORE, &[ptr, v_u, handle_access, 4]);
                 });
             }
             Ok(())
@@ -2161,10 +2167,10 @@ pub(crate) fn emit_raw_buffer_store(
                         add_u64_offset_raw(b, ty_u32, ty_v2u32, carry_ty, base_va, hi_total_off);
                     let lo_ptr = b.alloc();
                     SpvBuilder::emit(&mut b.body, OP_BITCAST, &[ptr_psb_u32, lo_ptr, lo_addr]);
-                    SpvBuilder::emit(&mut b.body, OP_STORE, &[lo_ptr, lo, MEM_ACCESS_ALIGNED, 4]);
+                    SpvBuilder::emit(&mut b.body, OP_STORE, &[lo_ptr, lo, handle_access, 4]);
                     let hi_ptr = b.alloc();
                     SpvBuilder::emit(&mut b.body, OP_BITCAST, &[ptr_psb_u32, hi_ptr, hi_addr]);
-                    SpvBuilder::emit(&mut b.body, OP_STORE, &[hi_ptr, hi, MEM_ACCESS_ALIGNED, 4]);
+                    SpvBuilder::emit(&mut b.body, OP_STORE, &[hi_ptr, hi, handle_access, 4]);
                 });
             }
             Ok(())

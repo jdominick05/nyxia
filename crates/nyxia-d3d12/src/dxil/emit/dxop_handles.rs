@@ -100,13 +100,13 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                     .get(2)
                     .and_then(|&a| self.get_const_u32(a))
                     .unwrap_or(0);
-                let (reg, space, stride, kind) = self
+                let (reg, space, stride, kind, coherent) = self
                     .module
                     .resources
                     .iter()
                     .find(|r| r.class == class && r.range_id == range_id)
-                    .map_or((range_id, 0, 0, 0), |r| {
-                        (r.register, r.space, r.stride, r.kind)
+                    .map_or((range_id, 0, 0, 0, false), |r| {
+                        (r.register, r.space, r.stride, r.kind, r.globally_coherent)
                     });
                 self.vals.insert(
                     *res_id,
@@ -116,6 +116,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                         space,
                         stride,
                         kind,
+                        coherent,
                     },
                 );
             }
@@ -160,7 +161,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                         "createHandleFromBinding index out of range",
                     ));
                 }
-                let (stride, kind) = self
+                let (stride, kind, coherent) = self
                     .module
                     .resources
                     .iter()
@@ -170,7 +171,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                             && register >= r.register
                             && register < r.register.saturating_add(r.count)
                     })
-                    .map_or((0, 0), |r| (r.stride, r.kind));
+                    .map_or((0, 0, false), |r| (r.stride, r.kind, r.globally_coherent));
                 self.vals.insert(
                     *res_id,
                     DxilVal::Handle {
@@ -179,6 +180,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                         space,
                         stride,
                         kind,
+                        coherent,
                     },
                 );
             }
@@ -206,6 +208,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                         class: if is_sampler { 3 } else { 0 },
                         stride: 0,
                         kind: 0,
+                        coherent: false,
                     },
                 );
             }
@@ -234,6 +237,17 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                             .and_then(|&a| self.get_const_u32(a))
                             .unwrap_or(0);
                         let res_kind = word0 & 0xFF;
+                        // `IsGloballyCoherent` of the DXIL resource properties.
+                        if (word0 & 0x4000) != 0
+                            && let DxilVal::Handle {
+                                ref mut coherent, ..
+                            }
+                            | DxilVal::HeapHandle {
+                                ref mut coherent, ..
+                            } = h
+                        {
+                            *coherent = true;
+                        }
                         match h {
                             DxilVal::HeapHandle {
                                 ref mut class,

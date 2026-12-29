@@ -1,11 +1,13 @@
-//! Opt-in device-scoped `u32[64]` (`256` B) GPU counter and bounded miss-sample buffer for
+//! Opt-in device-scoped GPU counter, miss-sample and ray-sample buffer for
 //! Gantry software BVH telemetry (`BvhTelemetry::CountersAt`, `u32[16]` at `[0..16]`) plus Nyxia
-//! `F_va` VA-table translation miss/write-protect telemetry (`[16..20]`) and an 8-entry missed-VA
-//! sample ring (`[20..56]`, `NYXIA_RT_BVH_TELEMETRY=1`, `#1019`, `#1067`, `#1140`).
+//! `F_va` VA-table translation miss/write-protect telemetry (`[16..20]`) and missed-VA sample
+//! rings for DXIL and FSSM shaders (`telemetry_layout`, `NYXIA_RT_BVH_TELEMETRY=1`, `#1019`, `#1067`,
+//! `#1140`).
 //!
 //! Counters are **cumulative `u32` device-scope relaxed atomics since device creation** (they may
 //! wrap on very long runs). Zero host buffers are allocated unless `bvh_telemetry_enabled` is true.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -13,85 +15,107 @@ use gantry_host_api::GpuError;
 use gantry_host_api::command::{Barrier, BufferCopy, BufferRange, CommandListKind, SubmitDesc};
 use gantry_host_api::execution::{GlobalBarrier, MemoryAccess, SyncStages};
 use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass, ResourceState};
-use gantry_host_api::{BufferId, HostGpu};
+use gantry_host_api::{BufferId, CommandListId, HostGpu};
 
+use super::bvh_rays::{FIRST_GENERATION, RAY_REGION_OFFSET, TELEMETRY_ALLOC_BYTES, arm_plan};
 use super::config::DIAG_READBACK_TIMEOUT_NS;
+pub use super::telemetry_layout::*;
+pub(crate) use super::telemetry_layout::{
+    FVA_SAMPLE_ACCESS_MASK, FVA_SAMPLE_SITE_MAX, FVA_SAMPLE_SITE_SHIFT, FvaSampleRings,
+    fva_sample_bucket, shader_sample_tag, tag_of_digest,
+};
 
-/// Number of `u32` counter slots written by upstream Gantry `BvhTelemetry::CountersAt` (`[0..16]`).
-pub const GANTRY_BVH_TELEMETRY_COUNTER_COUNT: usize = 16;
-/// Byte size of upstream Gantry's `u32[16]` counter prefix (`64` bytes, offsets `{0..=60}` step 4).
-pub const GANTRY_BVH_TELEMETRY_BUFFER_BYTES: u64 = (GANTRY_BVH_TELEMETRY_COUNTER_COUNT * 4) as u64;
-/// Total number of `u32` counter slots in Nyxia's telemetry prefix (`16` Gantry + `4` Nyxia `F_va`).
-pub const BVH_TELEMETRY_COUNTER_COUNT: usize = 20;
-/// Byte size of the `u32[64]` telemetry buffer (`80` B counters + cursor + 8 x `16` B samples + pad).
-pub const BVH_TELEMETRY_BUFFER_BYTES: u64 = 256;
-/// Number of 32-bit root-constant dwords holding the 64-bit counter-buffer BDA (`[lo, hi]`).
-pub const BVH_TELEMETRY_BINDING_DWORDS: u32 = 2;
+/// Non-zero `F_va` misses per translation path since the sample rings were last emptied. These are
+/// the ring cursors, which count every such miss whether or not a slot was left for it. Writes
+/// include dropped write-protected ones.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FvaPathMisses {
+    /// DXIL read misses.
+    pub dxil_read: u32,
+    /// DXIL write misses and drops.
+    pub dxil_write: u32,
+    /// FSSM read misses.
+    pub fssm_read: u32,
+    /// FSSM write misses and drops.
+    pub fssm_write: u32,
+}
 
-/// Byte offset (`+64`, slot `[16]`) for `F_va` total read misses (`is_write == false`).
-pub const FVA_TELEMETRY_OFFSET_ALL_READ_MISSES: u64 = 64;
-/// Byte offset (`+68`, slot `[17]`) for `F_va` writes dropped by `VA_ENTRY_FLAG_WRITE_PROTECTED`.
-pub const FVA_TELEMETRY_OFFSET_WP_DROPPED_WRITES: u64 = 68;
-/// Byte offset (`+72`, slot `[18]`) for `F_va` unmapped write misses (`is_write == true`).
-pub const FVA_TELEMETRY_OFFSET_WRITE_MISSES_UNMAPPED: u64 = 72;
-/// Byte offset (`+76`, slot `[19]`) for `F_va` null-pointer read misses (`guest_va == 0`,
-/// `is_write == false`, subset of `fva_all_read_misses`, `#1140`).
-pub const FVA_TELEMETRY_OFFSET_NULL_READ_MISSES: u64 = 76;
-/// Byte offset (`+80`, slot `[20]`) for the atomic `u32` cursor counting non-zero `F_va` read
-/// misses (only the first [`FVA_TELEMETRY_SUBRING_COUNT`] entries are written into slots `0..4`,
-/// `#1140`, `#1143`).
-pub const FVA_TELEMETRY_OFFSET_READ_SAMPLE_CURSOR: u64 = 80;
-/// Backwards-compatible alias for [`FVA_TELEMETRY_OFFSET_READ_SAMPLE_CURSOR`] (`+80`).
-pub const FVA_TELEMETRY_OFFSET_SAMPLE_CURSOR: u64 = FVA_TELEMETRY_OFFSET_READ_SAMPLE_CURSOR;
-/// Byte offset (`+84`, slot `[21]`) for the atomic `u32` cursor counting non-zero `F_va` write
-/// misses and write-protected drops (only the first [`FVA_TELEMETRY_SUBRING_COUNT`] entries are
-/// written into slots `4..8`, `#1143`).
-pub const FVA_TELEMETRY_OFFSET_WRITE_SAMPLE_CURSOR: u64 = 84;
-/// Number of missed-VA sample slots in each independent read/write sub-ring (`4` read + `4` write).
-pub const FVA_TELEMETRY_SUBRING_COUNT: usize = 4;
-/// Byte stride of each missed-VA sample entry (`[va_lo, va_hi, kind_and_access, reserved]`).
-pub const FVA_TELEMETRY_SAMPLE_STRIDE: u64 = 16;
-/// Byte offset (`+96`, slot `[24]`) of the first read `16`-byte [`FvaMissSample`] slot
-/// (`+96..+160`, `#1140`, `#1143`).
-pub const FVA_TELEMETRY_OFFSET_SAMPLES_BASE: u64 = 96;
-/// Byte offset (`+160`, slot `[40]`) of the first write `16`-byte [`FvaMissSample`] slot
-/// (`+160..+224`, `#1143`).
-pub const FVA_TELEMETRY_OFFSET_WRITE_SAMPLES_BASE: u64 = FVA_TELEMETRY_OFFSET_SAMPLES_BASE
-    + (FVA_TELEMETRY_SUBRING_COUNT as u64) * FVA_TELEMETRY_SAMPLE_STRIDE;
-/// Maximum total number of missed-VA samples retained across both sub-rings (`+96..+224`, `#1140`).
-pub const FVA_TELEMETRY_SAMPLE_COUNT: usize = FVA_TELEMETRY_SUBRING_COUNT * 2;
+/// Most shader tags remembered per process.
+const MAX_SHADER_TAGS: usize = 4096;
 
-/// Sample kind tag (`1`): non-zero unmapped `F_va` read miss (`is_write == false`).
-pub const FVA_MISS_KIND_NONZERO_READ_MISS: u8 = 1;
-/// Sample kind tag (`2`): `F_va` write dropped by `VA_ENTRY_FLAG_WRITE_PROTECTED`.
-pub const FVA_MISS_KIND_WP_DROPPED_WRITE: u8 = 2;
-/// Sample kind tag (`3`): unmapped `F_va` write miss (`is_write == true`).
-pub const FVA_MISS_KIND_UNMAPPED_WRITE_MISS: u8 = 3;
+/// Digest per tag; `None` once two different shaders have used the same tag.
+static SHADER_TAGS: OnceLock<Mutex<HashMap<u32, Option<[u8; 32]>>>> = OnceLock::new();
+
+/// Remember a dispatched instrumented shader so its samples can be named.
+pub(crate) fn register_shader_tag(digest: [u8; 32]) {
+    let mut tags = SHADER_TAGS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let tag = tag_of_digest(&digest);
+    match tags.get(&tag) {
+        Some(Some(seen)) if *seen != digest => {
+            tags.insert(tag, None);
+        }
+        Some(_) => {}
+        None if tags.len() < MAX_SHADER_TAGS => {
+            tags.insert(tag, Some(digest));
+        }
+        None => {}
+    }
+}
+
+/// The `pso_hash` prefix a sample tag stands for, or `unknown` / `ambiguous`.
+#[must_use]
+pub fn resolve_shader_tag(tag: u32) -> String {
+    let tags = SHADER_TAGS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    match tags.get(&tag) {
+        Some(Some(digest)) => super::config::format_pso_hash_prefix(*digest),
+        Some(None) => "ambiguous".to_string(),
+        None => "unknown".to_string(),
+    }
+}
 
 /// One bounded non-zero `F_va` miss sample recorded by the opt-in telemetry buffer (`#1140`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FvaMissSample {
+    /// Which translator's shader recorded it.
+    pub path: FvaSamplePath,
     /// Offending 64-bit guest virtual address (always non-zero when populated by the GPU).
     pub guest_va: u64,
     /// Sample kind tag (`1 = NonzeroReadMiss`, `2 = WpDroppedWrite`, `3 = UnmappedWriteMiss`).
     pub kind: u8,
-    /// Requested memory access width in bytes (`0..=0x0fff_ffff`).
+    /// Requested memory access width in bytes (`0..=0xfff`).
     pub access_bytes: u32,
+    /// Which VA-translated access of the shader made it: the site number on the `va_sites` line
+    /// printed when the module was translated.
+    pub site: u32,
+    /// First four digest bytes of the shader that made it; see [`resolve_shader_tag`].
+    pub shader_tag: u32,
 }
 
 impl FvaMissSample {
-    /// Pack `(kind, access_bytes)` into the sample's `+8` `u32` word (`(kind << 28) | access`).
+    /// Pack `(kind, site, access_bytes)` into the sample's `+8` `u32` word.
     #[inline]
     #[must_use]
-    pub const fn pack_kind_and_access(kind: u8, access_bytes: u32) -> u32 {
-        ((kind as u32) << 28) | (access_bytes & 0x0fff_ffff)
+    pub const fn pack_kind_site_access(kind: u8, site: u32, access_bytes: u32) -> u32 {
+        ((kind as u32) << 28)
+            | ((site & FVA_SAMPLE_SITE_MAX) << FVA_SAMPLE_SITE_SHIFT)
+            | (access_bytes & FVA_SAMPLE_ACCESS_MASK)
     }
 
-    /// Unpack `(kind, access_bytes)` from the sample's `+8` `u32` word.
+    /// Unpack `(kind, site, access_bytes)` from the sample's `+8` `u32` word.
     #[inline]
     #[must_use]
-    pub const fn unpack_kind_and_access(packed: u32) -> (u8, u32) {
-        ((packed >> 28) as u8, packed & 0x0fff_ffff)
+    pub const fn unpack_kind_site_access(packed: u32) -> (u8, u32, u32) {
+        (
+            (packed >> 28) as u8,
+            (packed >> FVA_SAMPLE_SITE_SHIFT) & FVA_SAMPLE_SITE_MAX,
+            packed & FVA_SAMPLE_ACCESS_MASK,
+        )
     }
 
     /// Stable `snake_case` label for diagnostics and JSON serialization.
@@ -110,15 +134,14 @@ impl FvaMissSample {
 /// Maximum canonical 48-bit GPU virtual address allowed by Gantry.
 const MAX_BDA_EXCLUSIVE: u64 = 1u64 << 48;
 
-/// Decoded `u32[64]` (`256` B) software BVH + `F_va` telemetry block (`#1019`, `#1067`, `#1140`).
+/// Decoded counter block: software BVH + `F_va` telemetry block (`#1019`, `#1067`, `#1140`).
 ///
 /// Slots `[0..16]` match upstream `gfx10-spv` `BvhTelemetry::CountersAt` (`gantry#236`);
 /// slots `[16..20]` hold Nyxia's `F_va` translation counters (`[19]` = null read misses);
-/// slot `[20]` holds the read-miss sample cursor, slot `[21]` holds the write-miss/drop sample
-/// cursor, and `[24..40]` / `[40..56]` hold up to 4 read and 4 write non-zero missed-VA samples.
+/// the rest holds the sample cursors and rings laid out in `rt_control::telemetry_layout`.
 /// Per-device counters are cumulative `u32` device-scope atomics since device creation and may wrap
 /// on very long runs.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BvhTelemetrySnapshot {
     /// Non-empty `box16` child slab tests (empty `u32::MAX` slots skipped, slot `[0]`, `+0`).
     pub box16_tests: u32,
@@ -167,8 +190,16 @@ pub struct BvhTelemetrySnapshot {
     pub fva_null_read_misses: u32,
     /// Number of valid entries in [`Self::fva_miss_samples`] (`0..=FVA_TELEMETRY_SAMPLE_COUNT`).
     pub fva_miss_sample_count: u32,
-    /// Bounded ring of the first non-zero `F_va` misses (slots `[24..56]`, `+96..+224`, `#1140`).
+    /// The first non-zero `F_va` misses of each ring (`#1140`).
     pub fva_miss_samples: [FvaMissSample; FVA_TELEMETRY_SAMPLE_COUNT],
+    /// Non-zero misses per path since the rings were last emptied.
+    pub fva_path_misses: FvaPathMisses,
+}
+
+impl Default for BvhTelemetrySnapshot {
+    fn default() -> Self {
+        Self::from_words([0; BVH_TELEMETRY_COUNTER_COUNT])
+    }
 }
 
 impl BvhTelemetrySnapshot {
@@ -222,15 +253,24 @@ impl BvhTelemetrySnapshot {
             fva_write_misses_unmapped: words[18],
             fva_null_read_misses: words[19],
             fva_miss_sample_count: 0,
+            fva_path_misses: FvaPathMisses {
+                dxil_read: 0,
+                dxil_write: 0,
+                fssm_read: 0,
+                fssm_write: 0,
+            },
             fva_miss_samples: [FvaMissSample {
+                path: FvaSamplePath::Dxil,
                 guest_va: 0,
                 kind: 0,
                 access_bytes: 0,
+                site: 0,
+                shader_tag: 0,
             }; FVA_TELEMETRY_SAMPLE_COUNT],
         }
     }
 
-    /// Decode from 256 little-endian bytes read back from the GPU telemetry buffer.
+    /// Decode from the counter block read back from the GPU telemetry buffer.
     #[inline]
     #[must_use]
     pub fn from_le_bytes(bytes: &[u8; BVH_TELEMETRY_BUFFER_BYTES as usize]) -> Self {
@@ -244,33 +284,47 @@ impl BvhTelemetrySnapshot {
         let read_u32 = |off: usize| -> u32 {
             u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
         };
-        let decode_sample = |base: usize| -> FvaMissSample {
+        let decode_sample = |path: FvaSamplePath, base: usize| -> FvaMissSample {
             let va_lo = read_u32(base);
             let va_hi = read_u32(base + 4);
-            let (kind, access_bytes) = FvaMissSample::unpack_kind_and_access(read_u32(base + 8));
+            let (kind, site, access_bytes) =
+                FvaMissSample::unpack_kind_site_access(read_u32(base + 8));
             FvaMissSample {
+                path,
                 guest_va: u64::from(va_lo) | (u64::from(va_hi) << 32),
                 kind,
                 access_bytes,
+                site,
+                shader_tag: read_u32(base + 12),
             }
         };
-        let read_count = (read_u32(FVA_TELEMETRY_OFFSET_READ_SAMPLE_CURSOR as usize) as usize)
-            .min(FVA_TELEMETRY_SUBRING_COUNT);
-        let write_count = (read_u32(FVA_TELEMETRY_OFFSET_WRITE_SAMPLE_CURSOR as usize) as usize)
-            .min(FVA_TELEMETRY_SUBRING_COUNT);
         let mut out_idx = 0usize;
-        for i in 0..read_count {
-            let base = (FVA_TELEMETRY_OFFSET_SAMPLES_BASE
-                + (i as u64) * FVA_TELEMETRY_SAMPLE_STRIDE) as usize;
-            snap.fva_miss_samples[out_idx] = decode_sample(base);
-            out_idx += 1;
+        let mut misses = [[0u32; 2]; 2];
+        for (path_idx, path) in FvaSamplePath::ALL.into_iter().enumerate() {
+            for (class, total) in misses[path_idx].iter_mut().enumerate() {
+                for bucket in 0..FVA_SAMPLE_BUCKETS {
+                    let rings = path.rings(bucket);
+                    let (cursor_off, ring_off) = if class == 0 {
+                        (rings.read_cursor, rings.read_base)
+                    } else {
+                        (rings.write_cursor, rings.write_base)
+                    };
+                    let cursor = read_u32(cursor_off as usize);
+                    *total = total.saturating_add(cursor);
+                    for i in 0..(cursor as usize).min(FVA_TELEMETRY_SUBRING_COUNT) {
+                        let base = (ring_off + (i as u64) * FVA_TELEMETRY_SAMPLE_STRIDE) as usize;
+                        snap.fva_miss_samples[out_idx] = decode_sample(path, base);
+                        out_idx += 1;
+                    }
+                }
+            }
         }
-        for i in 0..write_count {
-            let base = (FVA_TELEMETRY_OFFSET_WRITE_SAMPLES_BASE
-                + (i as u64) * FVA_TELEMETRY_SAMPLE_STRIDE) as usize;
-            snap.fva_miss_samples[out_idx] = decode_sample(base);
-            out_idx += 1;
-        }
+        snap.fva_path_misses = FvaPathMisses {
+            dxil_read: misses[0][0],
+            dxil_write: misses[0][1],
+            fssm_read: misses[1][0],
+            fssm_write: misses[1][1],
+        };
         snap.fva_miss_sample_count = out_idx as u32;
         snap
     }
@@ -309,9 +363,12 @@ impl BvhTelemetrySnapshot {
     #[must_use]
     pub const fn saturating_add(self, other: Self) -> Self {
         let mut merged = [FvaMissSample {
+            path: FvaSamplePath::Dxil,
             guest_va: 0,
             kind: 0,
             access_bytes: 0,
+            site: 0,
+            shader_tag: 0,
         }; FVA_TELEMETRY_SAMPLE_COUNT];
         let self_n = if (self.fva_miss_sample_count as usize) < FVA_TELEMETRY_SAMPLE_COUNT {
             self.fva_miss_sample_count as usize
@@ -323,52 +380,26 @@ impl BvhTelemetrySnapshot {
         } else {
             FVA_TELEMETRY_SAMPLE_COUNT
         };
-        // Preserve independent 4-read + 4-write capacity across multi-device merges so earlier
-        // write drops on one device cannot starve non-zero read miss samples from another device.
+        // Each ring keeps its own capacity across multi-device merges, so one ring's samples
+        // cannot starve another's.
         let mut out_n = 0usize;
-        let mut read_n = 0usize;
+        let mut taken = [0usize; 4 * FVA_SAMPLE_BUCKETS];
         let mut i = 0usize;
-        while i < self_n && read_n < FVA_TELEMETRY_SUBRING_COUNT {
-            if self.fva_miss_samples[i].kind == FVA_MISS_KIND_NONZERO_READ_MISS {
-                merged[out_n] = self.fva_miss_samples[i];
+        while i < self_n + other_n {
+            let sample = if i < self_n {
+                self.fva_miss_samples[i]
+            } else {
+                other.fva_miss_samples[i - self_n]
+            };
+            let write = (sample.kind != FVA_MISS_KIND_NONZERO_READ_MISS) as usize;
+            let ring = (2 * sample.path as usize + write) * FVA_SAMPLE_BUCKETS
+                + fva_sample_bucket(sample.shader_tag);
+            if taken[ring] < FVA_TELEMETRY_SUBRING_COUNT {
+                merged[out_n] = sample;
                 out_n += 1;
-                read_n += 1;
+                taken[ring] += 1;
             }
             i += 1;
-        }
-        let mut j = 0usize;
-        while j < other_n && read_n < FVA_TELEMETRY_SUBRING_COUNT {
-            if other.fva_miss_samples[j].kind == FVA_MISS_KIND_NONZERO_READ_MISS {
-                merged[out_n] = other.fva_miss_samples[j];
-                out_n += 1;
-                read_n += 1;
-            }
-            j += 1;
-        }
-        let mut write_n = 0usize;
-        let mut i = 0usize;
-        while i < self_n
-            && write_n < FVA_TELEMETRY_SUBRING_COUNT
-            && out_n < FVA_TELEMETRY_SAMPLE_COUNT
-        {
-            if self.fva_miss_samples[i].kind != FVA_MISS_KIND_NONZERO_READ_MISS {
-                merged[out_n] = self.fva_miss_samples[i];
-                out_n += 1;
-                write_n += 1;
-            }
-            i += 1;
-        }
-        let mut j = 0usize;
-        while j < other_n
-            && write_n < FVA_TELEMETRY_SUBRING_COUNT
-            && out_n < FVA_TELEMETRY_SAMPLE_COUNT
-        {
-            if other.fva_miss_samples[j].kind != FVA_MISS_KIND_NONZERO_READ_MISS {
-                merged[out_n] = other.fva_miss_samples[j];
-                out_n += 1;
-                write_n += 1;
-            }
-            j += 1;
         }
         Self {
             box16_tests: self.box16_tests.saturating_add(other.box16_tests),
@@ -419,6 +450,24 @@ impl BvhTelemetrySnapshot {
                 .saturating_add(other.fva_null_read_misses),
             fva_miss_sample_count: out_n as u32,
             fva_miss_samples: merged,
+            fva_path_misses: FvaPathMisses {
+                dxil_read: self
+                    .fva_path_misses
+                    .dxil_read
+                    .saturating_add(other.fva_path_misses.dxil_read),
+                dxil_write: self
+                    .fva_path_misses
+                    .dxil_write
+                    .saturating_add(other.fva_path_misses.dxil_write),
+                fssm_read: self
+                    .fva_path_misses
+                    .fssm_read
+                    .saturating_add(other.fva_path_misses.fssm_read),
+                fssm_write: self
+                    .fva_path_misses
+                    .fssm_write
+                    .saturating_add(other.fva_path_misses.fssm_write),
+            },
         }
     }
 
@@ -453,6 +502,8 @@ impl BvhTelemetrySnapshot {
 struct AllocatedBuffers {
     counter_buf: BufferId,
     staging_buf: BufferId,
+    /// Readback buffer for the ray sample region, made when it is first read.
+    ray_staging: Option<BufferId>,
     bda: u64,
 }
 
@@ -488,6 +539,10 @@ struct GlobalBvhTelemetryState {
     epoch: u64,
     /// Cumulative snapshot folded from devices already torn down during the current session.
     retired: Option<BvhTelemetrySnapshot>,
+    /// Sampled rays of those devices.
+    retired_rays: Vec<super::bvh_rays::BvhRayRecord>,
+    retired_rays_dropped: u64,
+    retired_any: bool,
 }
 
 static BVH_TELEMETRY_SESSION_EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -529,6 +584,22 @@ pub fn begin_bvh_telemetry_session() {
     global.epoch = global.epoch.wrapping_add(1).max(1);
     BVH_TELEMETRY_SESSION_EPOCH.store(global.epoch, Ordering::Release);
     global.retired = None;
+    global.retired_rays.clear();
+    global.retired_rays_dropped = 0;
+    global.retired_any = false;
+}
+
+/// Rays of devices torn down in this session: the rays, how many were dropped, and whether any
+/// device had telemetry.
+pub(super) fn retired_bvh_rays() -> (Vec<super::bvh_rays::BvhRayRecord>, u64, bool) {
+    let global = global_bvh_telemetry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    (
+        global.retired_rays.clone(),
+        global.retired_rays_dropped,
+        global.retired_any,
+    )
 }
 
 /// Read back and aggregate cumulative BVH telemetry counters across all live allocated device
@@ -567,7 +638,7 @@ pub fn snapshot_global_bvh_telemetry() -> Option<BvhTelemetrySnapshot> {
     combined
 }
 
-/// Device-scoped lazy owner for the 256-byte (`u32[64]`) software BVH + `F_va` telemetry buffer.
+/// Device-scoped lazy owner of the software BVH + `F_va` telemetry buffer.
 ///
 /// Allocates **zero** host buffers when `bvh_telemetry_enabled` is false (default).
 type MissSampleLogger = Box<dyn Fn(&BvhTelemetrySnapshot) -> bool + Send + Sync>;
@@ -581,6 +652,10 @@ pub struct BvhTelemetryBuffer {
     inner: Mutex<BufferInner>,
     /// Position of the per-submit counter deltas.
     pub(super) sampler: Mutex<super::bvh_counter_delta::CounterSampler>,
+    /// Arming and kept rays of the sample region.
+    pub(super) rays: Mutex<super::bvh_rays::RayState>,
+    /// Who holds a sampled node's bytes.
+    pub(super) addresses: OnceLock<Weak<crate::cmdlist::BufferAddressRegistry>>,
 }
 
 impl BvhTelemetryBuffer {
@@ -606,6 +681,8 @@ impl BvhTelemetryBuffer {
             miss_samples_logged: AtomicBool::new(false),
             miss_sample_logger: OnceLock::new(),
             sampler: Mutex::default(),
+            rays: Mutex::default(),
+            addresses: OnceLock::new(),
             inner: Mutex::new(BufferInner {
                 buffers: None,
                 init_failed: false,
@@ -713,6 +790,16 @@ impl BvhTelemetryBuffer {
     /// or `frame_inspect` capture).
     #[must_use]
     pub fn readback(&self) -> Option<BvhTelemetrySnapshot> {
+        self.readback_with(false)
+    }
+
+    /// [`Self::readback`], then empty the miss-sample rings in the same submission so they fill
+    /// again. The returned snapshot holds the samples from before.
+    pub(super) fn readback_and_rearm(&self) -> Option<BvhTelemetrySnapshot> {
+        self.readback_with(true)
+    }
+
+    fn readback_with(&self, rearm: bool) -> Option<BvhTelemetrySnapshot> {
         if !self.has_allocated_host_resources() {
             return None;
         }
@@ -722,7 +809,7 @@ impl BvhTelemetryBuffer {
                 return None;
             }
             let bufs = inner.buffers.as_ref()?;
-            let outcome = readback_buffers(&*self.host, bufs);
+            let outcome = readback_buffers(&*self.host, bufs, rearm);
             if let Some(error) = outcome.wait_error {
                 self.retire_unfinished_readback(&mut inner, error);
             }
@@ -730,8 +817,43 @@ impl BvhTelemetryBuffer {
         };
         if let Some(ref s) = snap {
             self.maybe_log_miss_samples(s);
+            if rearm {
+                // The refilled rings are new samples and get their own log lines.
+                self.miss_samples_logged.store(false, Ordering::Release);
+            }
         }
         snap
+    }
+
+    /// Run `use_buffers` with the host, the telemetry buffer and the ray staging buffer. A failed
+    /// wait ends readback, or after a timeout drops the staging buffer that may still be written.
+    pub(super) fn with_ray_buffers<T>(
+        &self,
+        use_buffers: impl FnOnce(
+            &dyn HostGpu,
+            BufferId,
+            &mut Option<BufferId>,
+        ) -> Result<Option<T>, GpuError>,
+    ) -> Option<T> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.destroyed || inner.readback_wait_failed {
+            return None;
+        }
+        let bufs = inner.buffers.as_mut()?;
+        match use_buffers(&*self.host, bufs.counter_buf, &mut bufs.ray_staging) {
+            Ok(value) => value,
+            Err(error) => {
+                bufs.ray_staging = None;
+                if error == GpuError::Timeout {
+                    inner.timed_out_waits += 1;
+                    if inner.timed_out_waits < MAX_TIMED_OUT_WAITS {
+                        return None;
+                    }
+                }
+                inner.readback_wait_failed = true;
+                None
+            }
+        }
     }
 
     /// After a readback wait failed: a timeout is temporary, so leave the staging buffer the copy
@@ -753,6 +875,23 @@ impl BvhTelemetryBuffer {
     /// Capture the final cumulative snapshot (when matching the current session epoch) and destroy
     /// host buffers after the owning device has quiesced via `wait_idle()`.
     pub fn destroy_after_quiesce(&self) {
+        let allocated = self.has_allocated_host_resources();
+        let (rays, rays_dropped) = self.final_rays();
+        if allocated {
+            let session = self
+                .inner
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .session_epoch;
+            let mut global = global_bvh_telemetry()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if global.epoch == session {
+                global.retired_rays.extend(rays);
+                global.retired_rays_dropped += rays_dropped;
+                global.retired_any = true;
+            }
+        }
         let (final_snap, epoch, to_destroy) = {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             if inner.destroyed {
@@ -771,7 +910,7 @@ impl BvhTelemetryBuffer {
                         snapshot: None,
                         wait_error: None,
                     },
-                    |bufs| readback_buffers(&*self.host, bufs),
+                    |bufs| readback_buffers(&*self.host, bufs, false),
                 )
             };
             if outcome.wait_error.is_some() {
@@ -802,6 +941,9 @@ impl BvhTelemetryBuffer {
         if let Some(bufs) = to_destroy {
             self.host.destroy_buffer(bufs.counter_buf);
             self.host.destroy_buffer(bufs.staging_buf);
+            if let Some(staging) = bufs.ray_staging {
+                self.host.destroy_buffer(staging);
+            }
         }
     }
 
@@ -841,7 +983,7 @@ fn staging_buffer_desc() -> BufferDesc {
 
 fn allocate_zeroed_buffers(host: &dyn HostGpu) -> Result<AllocatedBuffers, InitFailure> {
     let counter_desc = BufferDesc::new(
-        BVH_TELEMETRY_BUFFER_BYTES,
+        TELEMETRY_ALLOC_BYTES,
         BufferUsage {
             unordered_access: true,
             copy_source: true,
@@ -870,9 +1012,10 @@ fn allocate_zeroed_buffers(host: &dyn HostGpu) -> Result<AllocatedBuffers, InitF
     };
 
     // Zero-initialize via an Upload staging copy + fence wait so both `VkHost` and `MockHost`
-    // start from `[0u32; 20]` regardless of `transfer_clears_and_resolve`.
+    // start from zero regardless of `transfer_clears_and_resolve`. Nothing is running against a
+    // new buffer, so the sample region's header is armed by the same copy.
     let zero_desc = BufferDesc::new(
-        BVH_TELEMETRY_BUFFER_BYTES,
+        TELEMETRY_ALLOC_BYTES,
         BufferUsage {
             copy_source: true,
             ..BufferUsage::default()
@@ -888,10 +1031,14 @@ fn allocate_zeroed_buffers(host: &dyn HostGpu) -> Result<AllocatedBuffers, InitF
         }
     };
     let zero_written = host
-        .map_buffer(zero_buf, 0, BVH_TELEMETRY_BUFFER_BYTES)
+        .map_buffer(zero_buf, 0, TELEMETRY_ALLOC_BYTES)
         .and_then(|mut mapped| {
-            let zeros = [0u8; BVH_TELEMETRY_BUFFER_BYTES as usize];
-            let r = mapped.write(0, &zeros);
+            let mut initial = vec![0u8; TELEMETRY_ALLOC_BYTES as usize];
+            if let Some((header, _)) = arm_plan(FIRST_GENERATION, 0) {
+                let at = RAY_REGION_OFFSET as usize;
+                initial[at..at + header.len()].copy_from_slice(&header);
+            }
+            let r = mapped.write(0, &initial);
             host.unmap_buffer(mapped);
             r
         })
@@ -907,7 +1054,7 @@ fn allocate_zeroed_buffers(host: &dyn HostGpu) -> Result<AllocatedBuffers, InitF
         ) {
             (Ok(cmd), Ok(fence)) => {
                 let copy = BufferCopy {
-                    src: BufferRange::new(zero_buf, 0, BVH_TELEMETRY_BUFFER_BYTES),
+                    src: BufferRange::new(zero_buf, 0, TELEMETRY_ALLOC_BYTES),
                     dst_buffer: counter_buf,
                     dst_offset: 0,
                 };
@@ -980,11 +1127,88 @@ fn allocate_zeroed_buffers(host: &dyn HostGpu) -> Result<AllocatedBuffers, InitF
     Ok(AllocatedBuffers {
         counter_buf,
         staging_buf,
+        ray_staging: None,
         bda,
     })
 }
 
-fn readback_buffers(host: &dyn HostGpu, bufs: &AllocatedBuffers) -> ReadbackOutcome {
+/// Bytes the re-arm zeroes: every sample cursor and ring.
+const REARM_OFFSET: u64 = FVA_TELEMETRY_OFFSET_SAMPLE_CURSORS;
+const REARM_BYTES: u64 = BVH_TELEMETRY_BUFFER_BYTES - REARM_OFFSET;
+
+/// A zero-filled upload buffer for the re-arm copy, or `None` if the host cannot provide one.
+fn create_rearm_source(host: &dyn HostGpu) -> Option<BufferId> {
+    let desc = BufferDesc::new(
+        REARM_BYTES,
+        BufferUsage {
+            copy_source: true,
+            ..BufferUsage::default()
+        },
+    )
+    .in_memory(MemoryClass::Upload);
+    let buffer = host.create_buffer(&desc).ok()?;
+    let written = host
+        .map_buffer(buffer, 0, REARM_BYTES)
+        .and_then(|mut mapped| {
+            let result = mapped.write(0, &[0u8; REARM_BYTES as usize]);
+            host.unmap_buffer(mapped);
+            result
+        });
+    if written.is_err() {
+        host.destroy_buffer(buffer);
+        return None;
+    }
+    Some(buffer)
+}
+
+/// Record the zeroing of the sample rings, after the copy that read them.
+fn record_rearm(
+    host: &dyn HostGpu,
+    cmd: CommandListId,
+    counter_buf: BufferId,
+    zeros: BufferId,
+) -> bool {
+    let barrier = |before: ResourceState,
+                   after: ResourceState,
+                   sync: [SyncStages; 2],
+                   access: [MemoryAccess; 2]| {
+        if host.features().global_barriers {
+            host.global_barriers(
+                cmd,
+                &[GlobalBarrier::new(sync[0], access[0], sync[1], access[1])],
+            )
+        } else {
+            host.barriers(cmd, &[Barrier::buffer(counter_buf, before, after)])
+        }
+        .is_ok()
+    };
+    barrier(
+        ResourceState::CopySource,
+        ResourceState::CopyDest,
+        [SyncStages::COPY, SyncStages::COPY],
+        [MemoryAccess::COPY_READ, MemoryAccess::COPY_WRITE],
+    ) && host
+        .copy_buffer(
+            cmd,
+            &BufferCopy {
+                src: BufferRange::new(zeros, 0, REARM_BYTES),
+                dst_buffer: counter_buf,
+                dst_offset: REARM_OFFSET,
+            },
+        )
+        .is_ok()
+        && barrier(
+            ResourceState::CopyDest,
+            ResourceState::UnorderedAccess,
+            [SyncStages::COPY, SyncStages::COMPUTE_SHADING],
+            [
+                MemoryAccess::COPY_WRITE,
+                MemoryAccess::SHADER_READ | MemoryAccess::SHADER_WRITE,
+            ],
+        )
+}
+
+fn readback_buffers(host: &dyn HostGpu, bufs: &AllocatedBuffers, rearm: bool) -> ReadbackOutcome {
     let Ok(cmd) = host.create_command_list(CommandListKind::Compute) else {
         return ReadbackOutcome {
             snapshot: None,
@@ -1006,6 +1230,12 @@ fn readback_buffers(host: &dyn HostGpu, bufs: &AllocatedBuffers) -> ReadbackOutc
         dst_buffer: bufs.staging_buf,
         dst_offset: 0,
     };
+    // Without a zero source the read still happens; the rings just keep their old samples.
+    let zeros = if rearm {
+        create_rearm_source(host)
+    } else {
+        None
+    };
     let recorded = host.begin_command_list(cmd).is_ok()
         && if host.features().global_barriers {
             let barrier = [GlobalBarrier::new(
@@ -1024,6 +1254,7 @@ fn readback_buffers(host: &dyn HostGpu, bufs: &AllocatedBuffers) -> ReadbackOutc
             host.barriers(cmd, &barrier).is_ok()
         }
         && host.copy_buffer(cmd, &copy).is_ok()
+        && zeros.is_none_or(|zeros| record_rearm(host, cmd, bufs.counter_buf, zeros))
         && host.end_command_list(cmd).is_ok();
     let mut submitted_ok = false;
     let mut wait_error = None;
@@ -1046,6 +1277,10 @@ fn readback_buffers(host: &dyn HostGpu, bufs: &AllocatedBuffers) -> ReadbackOutc
     }
     host.destroy_command_list(cmd);
     host.destroy_fence(fence);
+    // Kept above when the wait failed: the copy may still be reading it.
+    if let Some(zeros) = zeros {
+        host.destroy_buffer(zeros);
+    }
     if !submitted_ok {
         return ReadbackOutcome {
             snapshot: None,

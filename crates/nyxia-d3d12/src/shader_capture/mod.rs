@@ -11,6 +11,7 @@
 //!
 //! This module is deliberately outside `TRANSLATOR_FILES` in `build.rs`.
 
+mod launch;
 mod pipeline_replay;
 mod rebuild;
 mod record;
@@ -22,12 +23,13 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 pub use pipeline_replay::{
-    PipelineReplayDevice, PipelineReplayOptions, PipelineReplayReport, PipelineRequest,
+    PipelineRefusedPair, PipelineReplayDevice, PipelineReplayOptions, PipelineReplayReport,
+    PipelineRequest,
 };
 pub use rebuild::{
     RebuildCacheWritten, RebuildCaptureInfo, RebuildEntry, RebuildError, RebuildGate,
-    RebuildOptions, RebuildReport, RebuildStatus, RebuildVariants, SpirvValidator,
-    rebuild_shader_cache,
+    RebuildLaunchKeys, RebuildOptions, RebuildReport, RebuildStatus, RebuildVariants,
+    SpirvValidator, UNTRANSLATED_VA, leaves_guest_address, rebuild_shader_cache,
 };
 pub use record::SHADER_CAPTURE_FORMAT_VERSION;
 pub(crate) use record::{CapturePipelineKind, pipeline_record_id};

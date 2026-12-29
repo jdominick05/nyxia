@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 mod build_fingerprint;
 use build_fingerprint::{
     BUCKET_COUNT, BUCKET_DXBC, BUCKET_DXIL, BUCKET_NOBC_FSSM, BUCKET_NYXS, BUCKET_RAW,
-    COMPILER_EPOCH_DOMAIN, Sha256, SourceBucket, compute_bucket_fingerprints,
+    COMPILER_EPOCH_DOMAIN, Sha256, SourceBucket, compute_bucket_fingerprints, hash_source_contents,
+    is_test_source,
 };
 
 fn manifest_dir() -> PathBuf {
@@ -391,6 +392,15 @@ fn collect_rs_files(path: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// The files that `build.rs` hashes for the `TRANSLATOR_FILES` entry `rel`.
+fn collect_translator_sources(manifest: &Path, rel: &str, out: &mut Vec<PathBuf>) {
+    collect_rs_files(&manifest.join(rel), out);
+    out.retain(|file| {
+        let file = file.strip_prefix(manifest).expect("inside the crate");
+        !is_test_source(&file.to_string_lossy().replace('\\', "/"))
+    });
+}
+
 fn resolve_type_symbol(
     sym: &str,
     reexports: &BTreeMap<String, String>,
@@ -448,7 +458,7 @@ fn translator_files_covers_exact_types_closure() {
             continue;
         }
         let mut files = Vec::new();
-        collect_rs_files(&manifest.join(rel), &mut files);
+        collect_translator_sources(&manifest, rel, &mut files);
         for file in files {
             let src = fs::read_to_string(&file).expect("read translator source");
             let code = strip_comments_and_strings(&src);
@@ -574,8 +584,8 @@ fn translator_files_bucket_partition_and_soundness_audit() {
             let entry = entry.expect("dir entry");
             let file_type = entry.file_type().expect("file_type");
             let name = entry.file_name().to_string_lossy().into_owned();
-            if file_type.is_dir() || name.ends_with(".rs") {
-                let rel = format!("{split_dir}/{name}");
+            let rel = format!("{split_dir}/{name}");
+            if (file_type.is_dir() || name.ends_with(".rs")) && !is_test_source(&rel) {
                 assert!(
                     path_to_bucket.contains_key(&rel),
                     "entry {rel} inside split directory {split_dir} is missing from TRANSLATOR_FILES"
@@ -671,6 +681,65 @@ fn scanner_handles_super_types_and_raw_byte_strings() {
 }
 
 #[test]
+fn source_hash_ignores_line_endings_and_sees_every_other_change() {
+    let digest = |contents: &[u8]| {
+        let mut h = Sha256::new();
+        hash_source_contents(&mut h, contents);
+        h.finalize()
+    };
+    let lf = digest(b"fn a() {\n    b();\n}\n");
+    assert_eq!(lf, digest(b"fn a() {\r\n    b();\r\n}\r\n"));
+    assert_eq!(lf, digest(b"fn a() {\r\n    b();\n}\r\n"));
+    assert_ne!(lf, digest(b"fn a() {\n    c();\n}\n"));
+    assert_ne!(lf, digest(b"fn a() {\n    b();\n}\n\n"));
+    // A CR that ends no line is contents.
+    assert_ne!(lf, digest(b"fn a() {\n    b();\r}\n"));
+}
+
+#[test]
+fn test_sources_are_in_no_fingerprint_and_only_in_test_builds() {
+    assert!(is_test_source("src/nobc_fssm/tests/unit.rs"));
+    assert!(is_test_source("src/dxil/tests"));
+    assert!(is_test_source("src/dxbc/tests.rs"));
+    assert!(!is_test_source("src/nobc_fssm/diag/header.rs"));
+
+    let manifest = manifest_dir();
+    let build_rs = fs::read_to_string(manifest.join("build.rs")).expect("read build.rs");
+    assert!(build_rs.contains("!is_test_source(norm)"));
+    assert!(build_rs.contains("hash_source_contents(hasher, &bytes)"));
+
+    let mut declarations = 0;
+    for rel in parse_translator_files(&build_rs) {
+        assert!(!is_test_source(&rel), "{rel} is test code");
+        let mut files = Vec::new();
+        collect_translator_sources(&manifest, &rel, &mut files);
+        for file in files {
+            let src = fs::read_to_string(&file).expect("read translator source");
+            let lines: Vec<&str> = src.lines().map(str::trim).collect();
+            for (at, line) in lines.iter().enumerate() {
+                if !line.starts_with("#[path = \"tests") && !line.ends_with("mod tests;") {
+                    continue;
+                }
+                declarations += 1;
+                let attribute = |l: &&str| l.starts_with("#[");
+                let first = lines[..at]
+                    .iter()
+                    .rposition(|l| !attribute(l))
+                    .map_or(0, |before| before + 1);
+                let last = at + lines[at..].iter().take_while(|l| attribute(l)).count();
+                assert!(
+                    lines[first..=last].contains(&"#[cfg(test)]"),
+                    "{}:{} puts test code into a release build",
+                    file.display(),
+                    at + 1
+                );
+            }
+        }
+    }
+    assert!(declarations > 0, "no test module declaration was found");
+}
+
+#[test]
 fn sha256_known_answers() {
     let mut h = Sha256::new();
     h.update(b"abc");
@@ -682,11 +751,19 @@ fn sha256_known_answers() {
 }
 
 #[test]
-fn build_script_uses_compiler_epoch_and_drops_lockfile_and_version_deps() {
+fn build_script_uses_compiler_epoch_and_keeps_lockfile_and_version_out_of_fingerprints() {
     let build_rs = fs::read_to_string(manifest_dir().join("build.rs")).expect("read build.rs");
     let code = strip_comments_and_strings(&build_rs);
     assert!(!build_rs.contains("CARGO_PKG_VERSION"));
-    assert!(!build_rs.contains("rerun-if-changed=../../Cargo.lock"));
+    // The lock file is read for one thing: the name of the build whose refusals the disk cache
+    // believes. Its text is bound once and handed to that function alone.
+    let before_the_helper = code.split("fn gantry_source").next().unwrap_or(&code);
+    let uses_of_lock = before_the_helper
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|word| *word == "lock")
+        .count();
+    assert_eq!(uses_of_lock, 2, "the lock file text is used more than once");
+    assert!(code.contains("gantry_source(&lock)"));
     assert!(code.contains("gfx10_spv::SPIRV_COMPILER_EPOCH"));
     assert!(
         !code.contains("SPIRV_BVH_EPOCH"),

@@ -1,6 +1,9 @@
 //! Clean-room unit, structural-admission, and host-sync tests for `#934` (`N-RT-4`):
 //! shared `DontInline` SPIR-V VA->BDA translation pass for unrooted DXIL compute memory ops.
 
+#[path = "support/spirv_interp.rs"]
+mod spirv_interp;
+
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::io::Write;
@@ -833,8 +836,8 @@ fn dxil_va_helper_shared_dont_inline_under_2000_words_and_validates() {
         .collect();
     assert_eq!(
         dont_inline_fns.len(),
-        1,
-        "expected exactly one shared DontInline VA helper function"
+        2,
+        "expected one shared DontInline VA helper function and its miss helper"
     );
     let &(helper_id, _, h_start, h_end) = dont_inline_fns[0];
     let helper_words = h_end - h_start;
@@ -2025,4 +2028,87 @@ fn xbox_va_translated_compute_admits_syncs_at_submit_and_resubmits_while_unroote
         com_release(queue_ptr);
         com_release(dev_ptr);
     }
+}
+
+/// The DXIL translate helper records what misses like the FSSM one: a load, a store and an atomic
+/// add through one address.
+#[test]
+fn dxil_translate_helper_records_the_accesses_that_miss() {
+    use nyxia_d3d12::cmdlist::va_table::{VA_ENTRY_FLAG_WRITE_PROTECTED, VaTableEntry};
+    use spirv_interp::MissRecord;
+    use std::collections::BTreeMap;
+
+    let rs = uav_root_sig();
+    let words = compile_dxil_to_spirv(&build_minimal_va_dxbc(), ShaderStage::Compute, Some(&rs))
+        .expect("compile");
+    validate_spirv_vulkan13(&words);
+
+    const GUEST: u64 = 0x0000_0009_0000_0000;
+    const HOST: u64 = 0x0000_0020_0000_0000;
+    const UAV: u64 = 0x0000_0001_0000_0000;
+    const TABLE: u64 = 0x0000_0002_0000_0000;
+    const ZERO: u64 = 0x0000_0003_0000_0000;
+    const SINK: u64 = 0x0000_0003_8000_0000;
+    // Region 0x12_3456, slot 0x56.
+    const FAR: u64 = 0x0000_0012_3456_7890;
+
+    let run = |va: u64, flags: u64| {
+        let mut memory = BTreeMap::new();
+        let mut put = |address: u64, values: &[u32]| {
+            for (i, &value) in (0u64..).zip(values) {
+                memory.insert(address + 4 * i, value);
+            }
+        };
+        let entry = VaTableEntry {
+            guest_va_start: GUEST,
+            byte_len: 0x1000,
+            host_bda_start: HOST,
+            flags,
+        };
+        let entry: Vec<u32> = entry
+            .to_le_bytes()
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        put(TABLE, &entry);
+        put(UAV, &[va as u32, (va >> 32) as u32]);
+        let push: [u32; 12] = [
+            UAV as u32,
+            (UAV >> 32) as u32,
+            4096,
+            0,
+            TABLE as u32,
+            (TABLE >> 32) as u32,
+            1,
+            0,
+            ZERO as u32,
+            (ZERO >> 32) as u32,
+            SINK as u32,
+            (SINK >> 32) as u32,
+        ];
+        spirv_interp::run(&words, &push, &mut memory);
+        spirv_interp::miss_record(&memory, SINK)
+    };
+
+    assert_eq!(run(GUEST + 0x40, 0), MissRecord::default(), "hit");
+    assert_eq!(run(0, 0), MissRecord::default(), "null address");
+    assert_eq!(
+        run(FAR, 0),
+        MissRecord {
+            reads: 1,
+            writes: 2,
+            read_regions: vec![(0x56, 0x12_3456)],
+            write_regions: vec![(0x56, 0x12_3456)],
+        },
+        "one read miss, two write misses"
+    );
+    assert_eq!(
+        run(GUEST + 0x40, VA_ENTRY_FLAG_WRITE_PROTECTED),
+        MissRecord {
+            writes: 2,
+            write_regions: vec![(0, 0x9_0000)],
+            ..MissRecord::default()
+        },
+        "write-protected"
+    );
 }

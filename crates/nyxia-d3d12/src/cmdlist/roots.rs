@@ -13,6 +13,7 @@ use gantry_host_api::pipeline::TableRange;
 use std::ffi::c_void;
 use std::mem::{align_of, size_of};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::ID3D12GraphicsCommandList;
 use super::recording::{BoundTable, PhaseRootState, ReplayOp};
@@ -740,6 +741,37 @@ fn resolve_trustworthy_uma_extent(
     None
 }
 
+/// A graphics root descriptor whose address did not resolve keeps its previous binding. With
+/// none, remember it so draws are refused instead of reading the zero address the host pushes.
+/// Compute shaders guard their root descriptor reads against zero.
+fn mark_root_descriptor_unresolved(
+    obj: &ID3D12GraphicsCommandList,
+    param_index: u32,
+    kind: RootDescriptorKind,
+) {
+    let mut rec = obj
+        .state
+        .recording
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let phase = &mut rec.graphics_root;
+    let declared = phase
+        .params
+        .get(param_index as usize)
+        .is_some_and(|meta| kind.matches(meta));
+    if declared && !phase.descriptors.contains_key(&param_index) {
+        phase.unresolved.insert(param_index);
+        drop(rec);
+        // Said a few times so that a run shows whether draws are being refused for this.
+        static SAID: AtomicU32 = AtomicU32::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+            eprintln!(
+                "[nyxia-d3d12] root_view_unresolved param={param_index} draws are refused until it resolves"
+            );
+        }
+    }
+}
+
 fn record_root_descriptor(
     obj: &ID3D12GraphicsCommandList,
     is_compute: bool,
@@ -833,6 +865,9 @@ fn record_root_descriptor(
             Ok(res) => res,
             Err(reason) => {
                 trace_va_translate_miss_with_span("SetRootDescriptor", reason, min_span);
+                if !is_compute && gpu_va != 0 {
+                    mark_root_descriptor_unresolved(obj, param_index, kind);
+                }
                 return;
             }
         };

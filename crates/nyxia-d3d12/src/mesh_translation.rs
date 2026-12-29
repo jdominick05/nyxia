@@ -22,6 +22,7 @@ use std::time::Instant;
 
 use gantry_host_api::pipeline::{RenderTargetState, ShaderStage};
 use gantry_host_api::{GpuError, GpuResult, RootSignatureId};
+use gfx10_spv::spirv::F32DenormMode;
 
 use crate::bytecode_intern::SharedBytecode;
 pub(crate) use crate::compute_translation::ComputeMaterializerContext as MeshMaterializerContext;
@@ -39,7 +40,7 @@ use crate::pipeline::{
     parse_graphics_spirv_meta_with_roots, parse_mesh_spirv_va_meta, rewrite_fssm_mesh_va_table,
 };
 use crate::root_sig::NyrsRootSignature;
-use crate::shader::{ParamWidthsSpec, ShaderCompileOptions};
+use crate::shader::{ParamWidthsSpec, ShaderCache, ShaderCompileOptions, ShaderCompileResult};
 use crate::spirv_module::SpirvModule;
 use crate::trace::{
     PsoDiagEvent, PsoFailureCategory, PsoPhaseTimer, PsoStageKind, PsoTraceStage,
@@ -154,39 +155,30 @@ fn check_budget(
     Err(GpuError::Unsupported(COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR))
 }
 
-/// Translate `pending`'s mesh (and paired pixel) shader and resolve its effective root signature
-/// and SPIR-V metadata.
-///
-/// Failure mapping (so the template's single-flight map can apply its deterministic/transient
-/// split):
-///
-/// * shader bridge errors (translation or parameter-width inference) ->
-///   `InvalidArgument(<static token>)` (deterministic, latched),
-/// * SPIR-V word budget exceeded on either stage -> `Unsupported("compiled_spirv_exceeds_budget")`
-///   (deterministic, latched),
-/// * augmented root-signature host errors -> the host error unchanged (`OutOfMemory` and other
-///   transient errors stay retryable).
-///
-/// The `shader_translate_us_mesh` timer covers the translate + budget phase, so the cost shows
-/// up in the PSO lifecycle telemetry wherever the leader runs.
+/// The translated stages of a mesh pipeline and what their diagnostics report.
+pub(crate) struct MeshStages {
+    pub(crate) ps_compiled: Option<ShaderCompileResult>,
+    pub(crate) ms_compiled: ShaderCompileResult,
+    ms_started: Option<Instant>,
+    ps_duration_us: Option<u64>,
+    ps_cache_hit: bool,
+    ms_duration_us: Option<u64>,
+    ms_cache_hit: bool,
+}
+
+/// Translate the stages as pipeline creation does: the requests to `shader_cache`, in order, with
+/// the options that each stage takes from the other. The offline cache rebuild calls this too.
 #[allow(clippy::too_many_lines)]
-pub(crate) fn translate_mesh(
-    pending: &PendingMeshTranslation,
-    base_root_signature: RootSignatureId,
-    base_owner: Option<&Arc<OwnedRootSignature>>,
+pub(crate) fn translate_mesh_stages(
+    shader_cache: &ShaderCache,
+    rs_meta: &NyrsRootSignature,
+    ms_bytes: &[u8],
+    ps_bytes: Option<&[u8]>,
+    f32_denorm_mode: F32DenormMode,
     max_spirv_words: usize,
     ordinal: Option<u64>,
-) -> GpuResult<ResolvedMesh> {
-    let ctx = &pending.ctx;
-    let rs_meta = &pending.rs_meta;
-    let ms_bytes: &[u8] = &pending.ms_bytes;
-    let ps_bytes: Option<&[u8]> = pending.ps_bytes.as_deref();
+) -> GpuResult<MeshStages> {
     let trace_on = d3d12_trace_enabled();
-    let translate_timer = PsoPhaseTimer::translate(PsoStageKind::Mesh);
-    let f32_denorm_mode = crate::nobc_fssm::resolve_f32_denorm_mode(
-        crate::nobc_fssm::fssm_f32_denorm_mode_override(),
-        ctx.host.features().shader_denorm_flush_to_zero_float32,
-    );
 
     let mut ps_compiled = None;
     let mut ps_duration_us = None;
@@ -194,7 +186,7 @@ pub(crate) fn translate_mesh(
     let mut ps_initial_pw = None;
     if let Some(ps_bytes) = ps_bytes {
         ps_initial_pw = peek_paired_ps_param_widths(
-            &ctx.shader_cache,
+            shader_cache,
             ms_bytes,
             ShaderStage::Mesh,
             ps_bytes,
@@ -207,15 +199,13 @@ pub(crate) fn translate_mesh(
             ..ShaderCompileOptions::default()
         };
         let ps_started = trace_on.then(Instant::now);
-        let compiled = match ctx
-            .shader_cache
-            .get_or_compile_with_root_options_and_budget(
-                ps_bytes,
-                ShaderStage::Fragment,
-                Some(rs_meta),
-                ps_initial_opts,
-                max_spirv_words,
-            ) {
+        let compiled = match shader_cache.get_or_compile_with_root_options_and_budget(
+            ps_bytes,
+            ShaderStage::Fragment,
+            Some(rs_meta),
+            ps_initial_opts,
+            max_spirv_words,
+        ) {
             Ok(res) => res,
             Err(err) => {
                 let (category, error) = classify_shader_bridge_error(&err);
@@ -287,15 +277,13 @@ pub(crate) fn translate_mesh(
         f32_denorm_mode,
         ..ShaderCompileOptions::default()
     };
-    let ms_compiled = match ctx
-        .shader_cache
-        .get_or_compile_with_root_options_and_budget(
-            ms_bytes,
-            ShaderStage::Mesh,
-            Some(rs_meta),
-            ms_opts,
-            max_spirv_words,
-        ) {
+    let ms_compiled = match shader_cache.get_or_compile_with_root_options_and_budget(
+        ms_bytes,
+        ShaderStage::Mesh,
+        Some(rs_meta),
+        ms_opts,
+        max_spirv_words,
+    ) {
         Ok(res) => res,
         Err(err) => {
             let (category, error) = classify_shader_bridge_error(&err);
@@ -371,15 +359,13 @@ pub(crate) fn translate_mesh(
             f32_denorm_mode,
             ..ShaderCompileOptions::default()
         };
-        let compiled = match ctx
-            .shader_cache
-            .get_or_compile_with_root_options_and_budget(
-                ps_bytes,
-                ShaderStage::Fragment,
-                Some(rs_meta),
-                ps_retry_opts,
-                max_spirv_words,
-            ) {
+        let compiled = match shader_cache.get_or_compile_with_root_options_and_budget(
+            ps_bytes,
+            ShaderStage::Fragment,
+            Some(rs_meta),
+            ps_retry_opts,
+            max_spirv_words,
+        ) {
             Ok(res) => res,
             Err(err) => {
                 let (_, error) = classify_shader_bridge_error(&err);
@@ -395,6 +381,83 @@ pub(crate) fn translate_mesh(
         }
         ps_compiled = Some(compiled);
     }
+
+    if let Some(ps_bytes) = ps_bytes
+        && let Err(err) = crate::nobc_fssm::check_stage_link(ms_bytes, ps_bytes)
+    {
+        let (category, error) = classify_shader_bridge_error(&err);
+        emit_diag(
+            ordinal,
+            trace_on.then(Instant::now),
+            PsoTraceStage::Pixel,
+            false,
+            category,
+            error,
+        );
+        return Err(GpuError::InvalidArgument(error));
+    }
+
+    Ok(MeshStages {
+        ps_compiled,
+        ms_compiled,
+        ms_started,
+        ps_duration_us,
+        ps_cache_hit,
+        ms_duration_us,
+        ms_cache_hit,
+    })
+}
+
+/// Translate `pending`'s mesh (and paired pixel) shader and resolve its effective root signature
+/// and SPIR-V metadata.
+///
+/// Failure mapping (so the template's single-flight map can apply its deterministic/transient
+/// split):
+///
+/// * shader bridge errors (translation or parameter-width inference) ->
+///   `InvalidArgument(<static token>)` (deterministic, latched),
+/// * SPIR-V word budget exceeded on either stage -> `Unsupported("compiled_spirv_exceeds_budget")`
+///   (deterministic, latched),
+/// * augmented root-signature host errors -> the host error unchanged (`OutOfMemory` and other
+///   transient errors stay retryable).
+///
+/// The `shader_translate_us_mesh` timer covers the translate + budget phase, so the cost shows
+/// up in the PSO lifecycle telemetry wherever the leader runs.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn translate_mesh(
+    pending: &PendingMeshTranslation,
+    base_root_signature: RootSignatureId,
+    base_owner: Option<&Arc<OwnedRootSignature>>,
+    max_spirv_words: usize,
+    ordinal: Option<u64>,
+) -> GpuResult<ResolvedMesh> {
+    let ctx = &pending.ctx;
+    let rs_meta = &pending.rs_meta;
+    let ms_bytes: &[u8] = &pending.ms_bytes;
+    let ps_bytes: Option<&[u8]> = pending.ps_bytes.as_deref();
+    let translate_timer = PsoPhaseTimer::translate(PsoStageKind::Mesh);
+    let f32_denorm_mode = crate::nobc_fssm::resolve_f32_denorm_mode(
+        crate::nobc_fssm::fssm_f32_denorm_mode_override(),
+        ctx.host.features().shader_denorm_flush_to_zero_float32,
+    );
+
+    let MeshStages {
+        ps_compiled,
+        ms_compiled,
+        ms_started,
+        ps_duration_us,
+        ps_cache_hit,
+        ms_duration_us,
+        ms_cache_hit,
+    } = translate_mesh_stages(
+        &ctx.shader_cache,
+        rs_meta,
+        ms_bytes,
+        ps_bytes,
+        f32_denorm_mode,
+        max_spirv_words,
+        ordinal,
+    )?;
 
     let mut combined_inline_samplers = Vec::with_capacity(
         ps_compiled

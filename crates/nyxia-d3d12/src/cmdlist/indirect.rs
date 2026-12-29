@@ -1199,6 +1199,12 @@ fn execute_single_arg_dispatch(
         }
     }
 
+    super::builder_diag::note_builder_dispatch(
+        obj,
+        &rec,
+        super::builder_diag::DispatchSource::Indirect,
+        None,
+    );
     let ts_slot = rec.begin_rt_dispatch_timestamp(
         &obj.state.rt_control,
         obj.state.rt_timestamps.as_ref(),
@@ -2304,6 +2310,7 @@ fn execute_multi_arg_cpu_expanded(
                         } else {
                             None
                         };
+                        let _from_cpu = super::builder_diag::ExpandingOnCpu::new();
                         // SAFETY: `this` is a live `ID3D12GraphicsCommandList`.
                         unsafe { cmd_dispatch(this, x, y, z) };
                         if let Some(before_len) = before_ops {

@@ -27,11 +27,9 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                     "PSB64 not enabled for console global store",
                 ));
             }
-            // args[0], args[3], args[4] are opaque selector/cache hints: validated as
-            // i32 by validate_console_global_store_call and NEVER dereferenced here.
-            // Host Vulkan PhysicalStorageBuffer stores use coherent device-visible
-            // memory ordering per pipeline synchronization without per-store cache
-            // policy operands.
+            // args[0] is the intrinsic opcode; args[3] and args[4] are cache-policy operands,
+            // validated as i32 and not interpreted. They are `undef` in the builds seen, whose
+            // machine code sets no cache bit on these stores, so the stores stay plain.
             let addr_val = self.resolve_val(args[1])?;
             let DxilVal::Scalar(addr_uvec2, SpirvScalarTy::U64) = addr_val else {
                 return Err(ShaderBridgeError::Malformed(
@@ -122,8 +120,8 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                     "PSB64 not enabled for console global load",
                 ));
             }
-            // args[0], args[2], args[3] are opaque selector/cache hints: validated as
-            // i32 by validate_console_global_load_call and NEVER dereferenced here.
+            // args[0] is the intrinsic opcode; args[2] and args[3] are cache-policy operands,
+            // validated as i32 and not interpreted: `undef` in the builds seen, plain loads.
             let addr_val = self.resolve_val(args[1])?;
             let DxilVal::Scalar(addr_uvec2, SpirvScalarTy::U64) = addr_val else {
                 return Err(ShaderBridgeError::Malformed(
@@ -203,6 +201,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                     .cloned()
                     .ok_or(ShaderBridgeError::Malformed("TypedLoad.i32 bad handle"))?;
                 let (base_va, byte_size) = self.load_handle_base_va(&h, false)?;
+                let h_access = h.mem_access();
                 let (handle_kind, handle_stride) = match h {
                     DxilVal::Handle { kind, stride, .. }
                     | DxilVal::HeapHandle { kind, stride, .. } => (kind, stride),
@@ -221,6 +220,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                     func: self.func,
                     types: self.console_mem_types,
                     op_types: &self.dxil_op_types,
+                    handle_access: h_access,
                 };
                 crate::dxil_console_mem::emit_typed_load_i32(
                     &mut ctx,
@@ -245,6 +245,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                     func: self.func,
                     types: self.console_mem_types,
                     op_types: &self.dxil_op_types,
+                    handle_access: MEM_ACCESS_ALIGNED,
                 };
                 crate::dxil_console_mem::emit_console_mem_intrinsic(&mut ctx, kind, *res_id, args)?;
             }

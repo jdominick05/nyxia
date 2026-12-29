@@ -2516,12 +2516,27 @@ impl Recording {
         if self.graphics_pso.is_none() {
             return Err("no_graphics_pipeline");
         }
+        if !self.graphics_root.unresolved.is_empty() {
+            return Err("unresolved_root_descriptor");
+        }
         let active_shadow = if shadow_mode { shadow_arena } else { None };
         let shadow_gen = active_shadow.map_or(0, |sa| sa.generation());
         let shadow_changed =
             active_shadow.is_some() && shadow_gen != self.last_graphics_shadow_generation;
         if !self.graphics_root.dirty && !shadow_changed {
             return Ok(());
+        }
+        for (index, meta) in self.graphics_root.params.iter().enumerate() {
+            let kind = match meta {
+                crate::root_sig::RootParamMeta::Cbv { .. } => "cbv",
+                crate::root_sig::RootParamMeta::Srv { .. } => "srv",
+                crate::root_sig::RootParamMeta::Uav { .. } => "uav",
+                _ => continue,
+            };
+            let index = index as u32;
+            if !self.graphics_root.descriptors.contains_key(&index) {
+                crate::submit_log::note_unset_root_view(self.skips.graphics.as_ref(), index, kind);
+            }
         }
         let pso_ordinal = if crate::trace::d3d12_trace_enabled() {
             self.bound_graphics_variant
@@ -2978,6 +2993,9 @@ impl Recording {
             0
         };
         if bda != 0 {
+            if let Some(digest) = self.compute_pso_shader_digest {
+                crate::rt_control::register_shader_tag(digest);
+            }
             crate::rt_control::add_telemetry_shader(
                 &mut self.telemetry_shaders,
                 crate::rt_control::TelemetryShader {

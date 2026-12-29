@@ -2161,10 +2161,14 @@ fn bvh_telemetry_summary_round_trip_and_legacy_decode() {
         ..Default::default()
     };
     bvh_snap.fva_miss_sample_count = 1;
+    bvh_snap.fva_path_misses.fssm_read = 9;
     bvh_snap.fva_miss_samples[0] = nyxia_d3d12::FvaMissSample {
+        path: nyxia_d3d12::FvaSamplePath::Fssm,
         guest_va: 0x0000_0001_0020_0040,
         kind: nyxia_d3d12::FVA_MISS_KIND_WP_DROPPED_WRITE,
         access_bytes: 4,
+        site: 2,
+        shader_tag: 0x0BAD_F00D,
     };
     populated.bvh_telemetry = Some(BvhTelemetrySummary::from_snapshot(bvh_snap));
     let pop_json = render_boot_summary_json(&populated).expect("serialize populated");
@@ -2196,11 +2200,19 @@ fn bvh_telemetry_summary_round_trip_and_legacy_decode() {
         pop_val["bvh_telemetry"]["fva_miss_samples"],
         serde_json::json!([
             {
+                "path": "fssm",
                 "kind": "wp_dropped_write",
                 "guest_va": "0x0000000100200040",
-                "access_bytes": 4
+                "access_bytes": 4,
+                "shader_tag": "0badf00d",
+                "pso_hash": "unknown",
+                "site": 2
             }
         ])
+    );
+    assert_eq!(
+        pop_val["bvh_telemetry"]["fva_path_misses"],
+        serde_json::json!({"dxil_read": 0, "dxil_write": 0, "fssm_read": 9, "fssm_write": 0})
     );
     let decoded: BootProbeSummary =
         serde_json::from_str(&pop_json).expect("round-trip bvh_telemetry");
@@ -2226,6 +2238,7 @@ fn bvh_telemetry_summary_round_trip_and_legacy_decode() {
         "fva_null_read_misses",
         "fva_nonzero_read_misses",
         "fva_read_misses_non_bvh",
+        "fva_path_misses",
         "fva_wp_dropped_writes",
         "fva_write_misses_unmapped",
         "fva_miss_samples",

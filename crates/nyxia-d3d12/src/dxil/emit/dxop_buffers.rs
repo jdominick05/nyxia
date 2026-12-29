@@ -47,6 +47,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                     .cloned()
                     .ok_or(ShaderBridgeError::Malformed("bufferLoad bad handle"))?;
                 let (base_va, byte_size) = self.load_handle_base_va(&h, false)?;
+                let handle_access = h.mem_access();
                 let idx_vid = *args
                     .get(2)
                     .ok_or(ShaderBridgeError::Malformed("bufferLoad missing index"))?;
@@ -142,6 +143,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                         func: self.func,
                         types: self.console_mem_types,
                         op_types: &self.dxil_op_types,
+                        handle_access,
                     };
                     let loaded = crate::dxil_console_mem::emit_raw_buffer_load(
                         &mut ctx, elem_kind, *ty, args, base_va, byte_size, byte_off, extra_ok,
@@ -215,7 +217,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                                 SpvBuilder::emit(
                                     &mut b.body,
                                     OP_LOAD,
-                                    &[elem_ty, v, elem_ptr, MEM_ACCESS_ALIGNED, 4],
+                                    &[elem_ty, v, elem_ptr, handle_access, 4],
                                 );
                                 v
                             },
@@ -247,6 +249,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                     .cloned()
                     .ok_or(ShaderBridgeError::Malformed("bufferStore bad handle"))?;
                 let (base_va, byte_size) = self.load_handle_base_va(&h, true)?;
+                let handle_access = h.mem_access();
                 let idx_vid = *args
                     .get(2)
                     .ok_or(ShaderBridgeError::Malformed("bufferStore missing index"))?;
@@ -342,6 +345,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                         func: self.func,
                         types: self.console_mem_types,
                         op_types: &self.dxil_op_types,
+                        handle_access,
                     };
                     crate::dxil_console_mem::emit_raw_buffer_store(
                         &mut ctx,
@@ -418,7 +422,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                                 SpvBuilder::emit(
                                     &mut b.body,
                                     OP_STORE,
-                                    &[ptr, v_u, MEM_ACCESS_ALIGNED, 4],
+                                    &[ptr, v_u, handle_access, 4],
                                 );
                             },
                         );
@@ -516,7 +520,19 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                     (off, Some(mul_ok))
                 };
                 let dev_scope = self.get_u32_const(1); // Scope::Device
-                let sem_none = self.get_u32_const(0); // Relaxed/None
+                // A shader with `globallycoherent` UAVs hands data between invocations through
+                // these atomics. The machine issues memory operations in order around them; here
+                // that takes acquire and release over UAV memory (buffers and images).
+                let (sem, sem_unequal) = if h.mem_access() & MEM_ACCESS_VOLATILE != 0
+                    || self.module.resources.iter().any(|r| r.globally_coherent)
+                {
+                    // AcquireRelease, and Acquire for a failed compare.
+                    (0x8 | 0x40 | 0x800, 0x2 | 0x40 | 0x800)
+                } else {
+                    (0, 0) // Relaxed
+                };
+                let sem = self.get_u32_const(sem);
+                let sem_unequal = self.get_u32_const(sem_unequal);
                 let access_bytes_c = self.get_u32_const(4);
                 let cond = crate::dxil_console_mem::emit_bounds_check_cond(
                     &mut self.b,
@@ -577,7 +593,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                             SpvBuilder::emit(
                                 &mut b.body,
                                 spv_op,
-                                &[ty_u32, out, ptr, dev_scope, sem_none, nv_u],
+                                &[ty_u32, out, ptr, dev_scope, sem, nv_u],
                             );
                             out
                         },
@@ -619,7 +635,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                             SpvBuilder::emit(
                                 &mut b.body,
                                 OP_ATOMIC_COMPARE_EXCHANGE,
-                                &[ty_u32, out, ptr, dev_scope, sem_none, sem_none, nv_u, cv_u],
+                                &[ty_u32, out, ptr, dev_scope, sem, sem_unequal, nv_u, cv_u],
                             );
                             out
                         },

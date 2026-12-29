@@ -1717,16 +1717,64 @@ fn build_synthetic_nobc_dxbc(
     isg1_elems: &[(&str, u32, u32, u32, u8, u8)],
     osg1_elems: &[(&str, u32, u32, u32, u8, u8)],
 ) -> (Vec<u8>, Vec<u8>) {
+    build_synthetic_nobc_dxbc_with_ps_ena(stage, isa_words, isg1_elems, osg1_elems, None)
+}
+
+/// With `ps_input_ena`, the header is long enough to hold `SPI_PS_INPUT_ENA` at `+0x248`.
+fn build_synthetic_nobc_dxbc_with_ps_ena(
+    stage: ShaderStage,
+    isa_words: &[u32],
+    isg1_elems: &[(&str, u32, u32, u32, u8, u8)],
+    osg1_elems: &[(&str, u32, u32, u32, u8, u8)],
+    ps_input_ena: Option<u32>,
+) -> (Vec<u8>, Vec<u8>) {
+    // Only a pixel shader is compiled from its own table.
+    let (table_at, table) = if stage == ShaderStage::Fragment {
+        super::param_map_tests::identity_linkage_table(isa_words)
+    } else {
+        (0, Vec::new())
+    };
+    build_synthetic_nobc_dxbc_with_table(
+        stage,
+        isa_words,
+        isg1_elems,
+        osg1_elems,
+        (table_at, &table),
+        ps_input_ena,
+    )
+}
+
+/// [`build_synthetic_nobc_dxbc`] with the given bytes at the given offset of the shader header.
+pub(super) fn build_synthetic_nobc_dxbc_with_table(
+    stage: ShaderStage,
+    isa_words: &[u32],
+    isg1_elems: &[(&str, u32, u32, u32, u8, u8)],
+    osg1_elems: &[(&str, u32, u32, u32, u8, u8)],
+    (table_at, table): (usize, &[u8]),
+    ps_input_ena: Option<u32>,
+) -> (Vec<u8>, Vec<u8>) {
     use std::io::Write as _;
 
     use flate2::Compression;
     use flate2::write::ZlibEncoder;
 
     let isa = words_to_bytes(isa_words);
-    let code_off = FSSM_MIN_HEADER_BYTES;
+    // A header with a table or an input word is as long as a real one needs to be.
+    let code_off = match ps_input_ena {
+        Some(_) => 0x250,
+        None if table.is_empty() => FSSM_MIN_HEADER_BYTES,
+        None => 0x2c0,
+    };
     let code_size = isa.len();
     let code_end = code_off + code_size;
     let mut fssm = vec![0u8; code_end];
+    if !table.is_empty() {
+        fssm[table_at..table_at + table.len()].copy_from_slice(table);
+    }
+    if let Some(ena) = ps_input_ena {
+        fssm[0xF0..0xF4].copy_from_slice(&FSSM_NO_USER_DATA_OFFSET.to_le_bytes());
+        fssm[0x248..0x24C].copy_from_slice(&ena.to_le_bytes());
+    }
     fssm[0x00..0x04].copy_from_slice(&FSSM_MAGIC);
     fssm[0x04..0x08].copy_from_slice(&FSSM_VERSION.to_le_bytes());
     fssm[0x08..0x0C].copy_from_slice(&((code_end - 16) as u32).to_le_bytes());
@@ -3517,7 +3565,12 @@ fn build_synthetic_nobc_table1_dxbc(
     use flate2::write::ZlibEncoder;
 
     let isa = words_to_bytes(isa_words);
-    let code_off = FSSM_USER_DATA_HEADER_BYTES;
+    let (table_at, table) = super::param_map_tests::identity_linkage_table(isa_words);
+    let code_off = if table.is_empty() {
+        FSSM_USER_DATA_HEADER_BYTES
+    } else {
+        0x2c0
+    };
     let code_size = isa.len();
     let code_end = code_off + code_size;
     let t1_bytes = t1_records.len() * FSSM_USER_DATA_ENTRY_BYTES;
@@ -3539,6 +3592,9 @@ fn build_synthetic_nobc_table1_dxbc(
     fssm[FSSM_T1_COUNT_OFFSET..FSSM_T1_COUNT_OFFSET + 4]
         .copy_from_slice(&(t1_records.len() as u32).to_le_bytes());
     fssm[code_off..code_end].copy_from_slice(&isa);
+    if !table.is_empty() {
+        fssm[table_at..table_at + table.len()].copy_from_slice(&table);
+    }
     for i in 0..4 {
         let off = code_end + i * 4;
         fssm[off..off + 4].copy_from_slice(&S_CODE_END.to_le_bytes());
@@ -8627,4 +8683,280 @@ fn gantry_187382c_mirrored_latch_irreducible_loop() {
     .expect("expected mirrored-latch irreducible loop to emit");
     assert_eq!(module.words[0], crate::shader::SPIRV_MAGIC);
     validate_spirv_if_available(&module.words);
+}
+
+// SPIR-V decorations (`OpDecorate`).
+const DEC_BUILTIN: u32 = 11;
+const DEC_NO_PERSPECTIVE: u32 = 13;
+const DEC_CENTROID: u32 = 16;
+const DEC_SAMPLE: u32 = 17;
+
+fn spirv_decorations(words: &[u32], decoration: u32) -> Vec<Vec<u32>> {
+    let mut found = Vec::new();
+    let mut i = 5usize;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        if words[i] & 0xFFFF == 71 && wc >= 3 && words[i + 2] == decoration {
+            found.push(words[i + 3..i + wc].to_vec());
+        }
+        i += wc.max(1);
+    }
+    found
+}
+
+/// A pixel shader of `body`, then `exp mrt0` of `colour`.
+fn ps_with_ena(
+    ena: Option<u32>,
+    body: &[u32],
+    colour: [u32; 4],
+) -> Result<Vec<u32>, ShaderBridgeError> {
+    let mut isa = body.to_vec();
+    isa.extend_from_slice(&enc_exp(0, 0xF, false, true, colour));
+    isa.push(S_ENDPGM);
+    isa.push(S_CODE_END);
+    let (dxbc, dxil) = build_synthetic_nobc_dxbc_with_ps_ena(
+        ShaderStage::Fragment,
+        &isa,
+        &[("TEXCOORD", 0, 3, 0, 0xF, 0xF)],
+        &[("SV_Target", 0, 3, 0, 0xF, 0xF)],
+        ena,
+    );
+    let container = crate::dxbc::parse_dxbc_container(&dxbc).expect("parse PS");
+    compile_nobc_fssm_to_spirv(&container, &dxil, ShaderStage::Fragment, None)
+}
+
+fn interp_pair(dst: u32, i_reg: u32, row: u32) -> [u32; 2] {
+    [
+        enc_interp_p1_f32(dst, i_reg, row, 0),
+        enc_interp_p2_f32(dst, i_reg + 1, row, 0),
+    ]
+}
+
+const LAYOUT_REFUSAL: &str = "NOBC FSSM fragment barycentric VGPR layout unexpected";
+
+/// `v0` is zeroed in the lanes that fail a test, then interpolation runs in the others, so
+/// the operand of `v_interp_p1` is a per-lane mix of the entry value and the constant.
+#[test]
+fn fragment_reused_barycentric_vgpr_needs_the_stated_input_enables() {
+    let body = [
+        0x7D88_0084 | (2 << 9), // v_cmp_gt_u32 vcc, 4, v2
+        0xBE80_3C6A,            // s_and_saveexec_b32 s0, vcc_lo
+        0x7E00_0280,            // v_mov_b32 v0, 0
+        0x8A7E_7E00,            // s_andn2_b32 exec_lo, s0, exec_lo
+        enc_interp_p1_f32(4, 0, 0, 0),
+        enc_interp_p2_f32(4, 1, 0, 0),
+    ];
+    let spv = ps_with_ena(Some(0x302), &body, [4; 4]).expect("stated layout must compile");
+    validate_spirv_if_available(&spv);
+    for decoration in [DEC_NO_PERSPECTIVE, DEC_CENTROID, DEC_SAMPLE] {
+        assert!(
+            spirv_decorations(&spv, decoration).is_empty(),
+            "{decoration}"
+        );
+    }
+    assert!(
+        matches!(
+            ps_with_ena(None, &body, [4; 4]),
+            Err(ShaderBridgeError::Unsupported(LAYOUT_REFUSAL))
+        ),
+        "without the word the operand has no known origin"
+    );
+}
+
+#[test]
+fn fragment_interpolation_follows_each_stated_pair() {
+    // Perspective centre at v0, perspective centroid at v2, linear sample at v4.
+    let ena = (1 << 1) | (1 << 2) | (1 << 4);
+    let mut body = Vec::new();
+    // `spirv-val` refuses two decorations of one input, so each pair reads its own row.
+    body.extend_from_slice(&interp_pair(8, 4, 2));
+    body.extend_from_slice(&interp_pair(6, 0, 0));
+    body.extend_from_slice(&interp_pair(7, 2, 1));
+    let mut isa = body.clone();
+    isa.extend_from_slice(&enc_exp(0, 0xF, false, true, [6, 7, 8, 8]));
+    isa.push(S_ENDPGM);
+    let (dxbc, dxil) = build_synthetic_nobc_dxbc_with_ps_ena(
+        ShaderStage::Fragment,
+        &isa,
+        &[
+            ("TEXCOORD", 0, 3, 0, 0xF, 0xF),
+            ("TEXCOORD", 0, 3, 1, 0xF, 0xF),
+            ("TEXCOORD", 0, 3, 2, 0xF, 0xF),
+        ],
+        &[("SV_Target", 0, 3, 0, 0xF, 0xF)],
+        Some(ena),
+    );
+    let container = crate::dxbc::parse_dxbc_container(&dxbc).expect("parse PS");
+    let spv = compile_nobc_fssm_to_spirv(&container, &dxil, ShaderStage::Fragment, None)
+        .expect("three stated pairs must compile");
+    validate_spirv_if_available(&spv);
+    assert_eq!(spirv_decorations(&spv, DEC_CENTROID).len(), 1);
+    assert_eq!(spirv_decorations(&spv, DEC_SAMPLE).len(), 1);
+    assert_eq!(spirv_decorations(&spv, DEC_NO_PERSPECTIVE).len(), 1);
+    assert!(matches!(
+        ps_with_ena(None, &body, [6, 7, 8, 8]),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM multiple barycentric pairs require SPI_PS_INPUT_ADDR"
+        ))
+    ));
+}
+
+#[test]
+fn fragment_stated_layout_refuses_what_it_cannot_place() {
+    // `i` and `j` swapped, and a system value used as `i`.
+    for body in [
+        [enc_interp_p1_f32(4, 1, 0, 0), enc_interp_p2_f32(4, 0, 0, 0)],
+        interp_pair(4, 2, 0),
+    ] {
+        assert!(matches!(
+            ps_with_ena(Some(0x302), &body, [4; 4]),
+            Err(ShaderBridgeError::Unsupported(LAYOUT_REFUSAL))
+        ));
+    }
+    // Ancillary is loaded at v2 but the translator cannot supply it.
+    assert!(matches!(
+        ps_with_ena(
+            Some((1 << 1) | (1 << 13)),
+            &interp_pair(4, 0, 0),
+            [4, 2, 4, 4]
+        ),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM fragment VGPR input mapping unavailable"
+        ))
+    ));
+    // No interpolation mode, `POS_W` without a perspective mode, a bit above 15.
+    for ena in [1 << 8, (1 << 5) | (1 << 11), (1 << 1) | (1 << 16)] {
+        assert!(matches!(
+            ps_with_ena(Some(ena), &interp_pair(4, 0, 0), [4; 4]),
+            Err(ShaderBridgeError::Unsupported(
+                "NOBC FSSM fragment SPI_PS_INPUT_ENA invalid"
+            ))
+        ));
+    }
+    // A zero word states nothing: the unstated rules apply.
+    ps_with_ena(Some(0), &interp_pair(4, 0, 0), [4; 4]).expect("zero word");
+}
+
+#[test]
+fn fragment_stated_layout_places_system_values_after_every_enabled_input() {
+    // Persp centre (v0, v1), pull model (v2..v4), line stipple (v5), x (v6), z (v7),
+    // front face (v8).
+    let ena = (1 << 1) | (1 << 3) | (1 << 7) | (1 << 8) | (1 << 10) | (1 << 12);
+    let spv = ps_with_ena(Some(ena), &[], [6, 7, 8, 8]).expect("x, z and front face");
+    validate_spirv_if_available(&spv);
+    let builtins: Vec<u32> = spirv_decorations(&spv, DEC_BUILTIN)
+        .into_iter()
+        .map(|operands| operands[0])
+        .collect();
+    assert!(builtins.contains(&15), "FragCoord: {builtins:?}");
+    assert!(builtins.contains(&17), "FrontFacing: {builtins:?}");
+    for unsupplied in [2, 5] {
+        assert!(matches!(
+            ps_with_ena(Some(ena), &[], [unsupplied; 4]),
+            Err(ShaderBridgeError::Unsupported(
+                "NOBC FSSM fragment VGPR input mapping unavailable"
+            ))
+        ));
+    }
+}
+
+#[test]
+fn nobc_fssm_mesh_lane_swizzle_needs_no_lds() {
+    let swizzle = [0xD8D4_005C, 0x0200_0001]; // ds_swizzle_b32 v2, v1 offset:92
+    let lds_write = [0xD834_0000, 0x0000_0100]; // ds_write_b32 v0, v1
+    let psv0 = make_synthetic_psv0_mesh(0, 3, 1, [32, 1, 1]);
+    let compile = |extra: &[u32]| {
+        let mut isa = minimal_mesh_triangle_isa();
+        // Before the first export, after the constants are loaded.
+        let at = 7;
+        isa.splice(at..at, extra.iter().copied());
+        let dxbc = build_synthetic_mesh_nobc_dxbc(&isa, Some(&psv0), &[]);
+        let container = crate::dxbc::parse_dxbc_container(&dxbc).expect("parse mesh dxbc");
+        let dxil = container.dxil_bytes.expect("dxil chunk");
+        compile_nobc_fssm_to_spirv_with_meta(&container, dxil, ShaderStage::Mesh, None)
+    };
+    let compiled = compile(&swizzle).expect("a lane swizzle touches no LDS");
+    validate_spirv_if_available(&compiled.words);
+    for extra in [lds_write.to_vec(), [swizzle, lds_write].concat()] {
+        assert!(matches!(
+            compile(&extra),
+            Err(ShaderBridgeError::Malformed(
+                "NOBC FSSM mesh uses LDS without PSV0 GroupSharedBytesUsed"
+            ))
+        ));
+    }
+}
+
+/// `PRIM_MASK` (`s2`, behind two bound user SGPRs) goes to `m0`, is kept in lane 5 of `v9`,
+/// and returns to `m0` for a second interpolation.
+#[test]
+fn fragment_primitive_mask_parked_in_a_vgpr_lane_needs_no_binding() {
+    let two_constants = [[0u32, 0, 2, 0, 0]];
+    let compile = |after_copy: &[u32], after_reload: &[u32]| {
+        let mut isa = vec![
+            0xBE83_0302, // s_mov_b32 s3, s2
+            0xBEFC_0303, // s_mov_b32 m0, s3
+            enc_interp_p1_f32(4, 0, 0, 0),
+            enc_interp_p2_f32(4, 1, 0, 0),
+            0xD761_0009,
+            0x0001_0A03, // v_writelane_b32 v9, s3, 5
+        ];
+        isa.extend_from_slice(after_copy);
+        isa.extend_from_slice(&[
+            0xBE83_0380, // s_mov_b32 s3, 0
+            0xD760_0004,
+            0x0001_0B09, // v_readlane_b32 s4, v9, 5
+            0xBEFC_0304, // s_mov_b32 m0, s4
+            enc_interp_p1_f32(5, 0, 0, 1),
+            enc_interp_p2_f32(5, 1, 0, 1),
+        ]);
+        isa.extend_from_slice(after_reload);
+        isa.extend_from_slice(&enc_exp(0, 0xF, false, true, [4, 5, 6, 6]));
+        isa.push(S_ENDPGM);
+        isa.push(S_CODE_END);
+        let dxbc = build_synthetic_nobc_table1_dxbc(0, &isa, None, &two_constants);
+        let container = crate::dxbc::parse_dxbc_container(&dxbc).expect("parse PS");
+        let dxil = container.dxil_bytes.expect("dxil chunk");
+        compile_nobc_fssm_to_spirv(&container, dxil, ShaderStage::Fragment, None)
+    };
+    // `v6` for the export: a constant, then the mask as data.
+    let constant = 0x7E0C_0280; // v_mov_b32 v6, 0
+    let spv = compile(&[constant], &[]).expect("the mask only ever reaches m0");
+    validate_spirv_if_available(&spv);
+    for (after_copy, after_reload) in [
+        (0x7E0C_0203, constant), // v_mov_b32 v6, s3
+        (constant, 0x7E0C_0204), // v_mov_b32 v6, s4
+        (constant, 0xBE85_037C), // s_mov_b32 s5, m0
+    ] {
+        assert!(matches!(
+            compile(&[after_copy], &[after_reload]),
+            Err(ShaderBridgeError::Unsupported(
+                "NOBC FSSM user SGPR binding layout unavailable: uncovered SGPR read"
+            ))
+        ));
+    }
+}
+
+#[test]
+fn compute_lane_swizzle_takes_no_lds_fallback() {
+    let program = |words: &[u32]| {
+        let bytes: Vec<u8> = words
+            .iter()
+            .chain(&[S_ENDPGM])
+            .copied()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        ir::build(&bytes, false, 256).expect("build ir")
+    };
+    let swizzle = [0xD8D4_005C, 0x0200_0001]; // ds_swizzle_b32 v2, v1 offset:92
+    let lds_write = [0xD834_0000, 0x0000_0100]; // ds_write_b32 v0, v1
+    let swizzle_only = program(&swizzle);
+    assert_eq!(compute_lds_bytes(&swizzle_only, 0).expect("no size"), 0);
+    // A stated size is kept, and any access of LDS still takes the fallback.
+    assert_eq!(compute_lds_bytes(&swizzle_only, 4096).expect("size"), 4096);
+    let mixed = program(&[swizzle, lds_write].concat());
+    assert_eq!(
+        compute_lds_bytes(&mixed, 0).expect("fallback"),
+        COMPUTE_LDS_FALLBACK_BYTES
+    );
 }

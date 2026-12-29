@@ -56,13 +56,14 @@ use gfx10_spv::spirv::{
 
 use crate::dxbc::{DxbcContainer, DxbcSignatureElement, parse_dxbc_psv0_mesh_info};
 use crate::dxil::parse_dxil_program_header_raw;
-use crate::pipeline::{FssmVaRewriteOutcome, rewrite_fssm_compute_va_table_with_telemetry};
+use crate::pipeline::{FssmVaRewriteOutcome, rewrite_fssm_compute_va_table_tagged};
 use crate::root_sig::{NyrsRootSignature, RootParamMeta};
 use crate::shader::{CompiledSpirv, InlineStaticSampler, ShaderBridgeError, ShaderCompileOptions};
 
 mod diag;
 mod inline_samplers;
 mod isa_patch;
+mod param_map;
 mod param_widths;
 mod root_layout;
 mod stage_io;
@@ -81,6 +82,7 @@ pub use diag::{
     resolve_bvh_float_mode, resolve_f32_denorm_mode,
 };
 pub use isa_patch::detect_wave64;
+pub(crate) use param_map::check_stage_link;
 #[cfg(test)]
 use param_widths::infer_param_widths_from_decoded;
 use param_widths::infer_param_widths_from_fields;
@@ -134,8 +136,8 @@ use root_layout::{
 use stage_io::derive_stage_inputs_with_hw_vgprs;
 use stage_io::{derive_position_outputs, derive_stage_inputs, validate_stage_exports};
 use unpack::{
-    FssmComputeMeta, compute_lds_bytes, has_unrecognized_fssm_preamble, parse_fssm_compute_meta,
-    read_u32_le, trim_trailing_code_end, unpack_nobc_fssm_with_diag_ctx,
+    FssmComputeMeta, compute_lds_bytes, has_no_binding_table, has_unrecognized_fssm_preamble,
+    parse_fssm_compute_meta, read_u32_le, trim_trailing_code_end, unpack_nobc_fssm_with_diag_ctx,
 };
 
 /// 4-byte sentinel indicating stripped DXIL bitcode (`b"NOBC"`).
@@ -232,6 +234,13 @@ const COMPUTE_LDS_FALLBACK_BYTES: u32 = 32_768;
 /// Maximum per-workgroup LDS allocation supported by `gfx10-spv` (64 KiB).
 const MAX_COMPUTE_LDS_BYTES: u32 = 65_536;
 
+/// `ds_*` operations that move a register between the lanes of a wave. They use the data
+/// share's routing only: no address, no LDS word read or written (RDNA 2 ISA,
+/// `DS_SWIZZLE_B32` and `DS_BPERMUTE_B32`), so they need no LDS allocation.
+fn is_lane_only_ds(name: &str) -> bool {
+    matches!(name, "ds_swizzle_b32" | "ds_bpermute_b32")
+}
+
 /// Unpack a stripped `NOBC` -> `XBCH` v3 -> `zlib` -> `FSSM` v0x101 shader and
 /// compile its GFX10.3 machine code to Vulkan 1.3 SPIR-V via `gfx10-spv`.
 ///
@@ -277,7 +286,29 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
     root_sig: Option<&NyrsRootSignature>,
     options: ShaderCompileOptions,
 ) -> Result<CompiledSpirv, ShaderBridgeError> {
-    let unpacked =
+    // Only the DXBC bridge holds the whole container the tag is a digest of; without it the miss
+    // samples of a telemetry module say `unknown`.
+    compile_nobc_fssm_to_spirv_tagged(
+        container,
+        dxil_bytes,
+        expected_stage,
+        root_sig,
+        options,
+        options.bvh_telemetry.then_some(0),
+    )
+}
+
+/// [`compile_nobc_fssm_to_spirv_with_options_meta`] with the telemetry shader tag: `None` with
+/// telemetry off, else [`crate::rt_control::shader_sample_tag`] of the guest bytecode.
+pub(crate) fn compile_nobc_fssm_to_spirv_tagged(
+    container: &DxbcContainer<'_>,
+    dxil_bytes: &[u8],
+    expected_stage: ShaderStage,
+    root_sig: Option<&NyrsRootSignature>,
+    options: ShaderCompileOptions,
+    telemetry_tag: Option<u32>,
+) -> Result<CompiledSpirv, ShaderBridgeError> {
+    let mut unpacked =
         unpack_nobc_fssm_with_diag_ctx(dxil_bytes, MAX_FSSM_UNCOMPRESSED_BYTES, root_sig)?;
     match unpacked.stage {
         Some(hdr_stage) if hdr_stage == expected_stage => {}
@@ -360,6 +391,7 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
     };
 
     // Validate raw decoding upfront and detect Wave64 lane-mask usage.
+    param_map::renumber_pixel_attributes(&mut unpacked, &container.inputs)?;
     let decoded = gfx10::decode(&unpacked.isa).map_err(|e| {
         maybe_emit_fssm_spv_err_diag(
             expected_stage,
@@ -669,17 +701,22 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
         }
         ShaderStage::Mesh => {
             let psv = mesh_psv.expect("mesh PSV0 metadata validated");
-            let has_lds = program
+            let ds_names: Vec<&str> = program
                 .blocks
                 .iter()
                 .flat_map(|b| &b.insts)
-                .any(|inst| matches!(inst.fields, Fields::Ds { .. }));
-            let lds_bytes = if !has_lds {
+                .filter(|inst| matches!(inst.fields, Fields::Ds { .. }))
+                .map(|inst| inst.name())
+                .collect();
+            let lds_bytes = if ds_names.is_empty() {
                 0
             } else if psv.group_shared_bytes_used == 0 {
-                return Err(ShaderBridgeError::Malformed(
-                    "NOBC FSSM mesh uses LDS without PSV0 GroupSharedBytesUsed",
-                ));
+                if !ds_names.iter().all(|name| is_lane_only_ds(name)) {
+                    return Err(ShaderBridgeError::Malformed(
+                        "NOBC FSSM mesh uses LDS without PSV0 GroupSharedBytesUsed",
+                    ));
+                }
+                0
             } else {
                 let rounded = psv
                     .group_shared_bytes_used
@@ -732,9 +769,12 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
                 let (aug_block, telem_field) = root_block_with_bvh_telemetry(&root_block)?;
                 (
                     aug_block,
-                    BvhTelemetry::CountersAt {
+                    BvhTelemetry::CountersAndRaySamplesAt {
                         field: telem_field,
                         lo_dword: 0,
+                        sample_offset: crate::rt_control::BVH_RAY_SAMPLE_OFFSET,
+                        // The same tag as this module's miss samples.
+                        shader_tag: telemetry_tag.unwrap_or(0),
                     },
                 )
             } else {
@@ -777,10 +817,10 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
             record_fssm_emit_success(expected_stage, mode, strict_err.as_deref());
             if let Some(rs) = root_sig
                 && let FssmVaRewriteOutcome::Rewritten { words, .. } =
-                    rewrite_fssm_compute_va_table_with_telemetry(
+                    rewrite_fssm_compute_va_table_tagged(
                         &module.words,
                         &rs.parameters,
-                        options.bvh_telemetry,
+                        telemetry_tag,
                     )
             {
                 module.words = words;
@@ -801,3 +841,7 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
 #[cfg(test)]
 #[path = "tests/unit.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/param_map.rs"]
+pub(crate) mod param_map_tests;

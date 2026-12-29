@@ -13,10 +13,17 @@ use std::time::Instant;
 use gantry_host_api::pipeline::ShaderStage;
 use gfx10_spv::spirv::BvhFloatMode;
 
-use super::pipeline_replay::{PipelineReplayOptions, PipelineReplayReport, replay_pipelines};
+use super::launch::{LaunchPipelines, holds};
+use super::pipeline_replay::{
+    PipelineReplayOptions, PipelineReplayReport, device_of, replay_pipelines,
+};
 use super::record::{Capture, CaptureInput, InputRecord};
 use super::writer::MAX_LISTED_DROPS;
 use crate::dxbc::parse_dxbc_container;
+use crate::pipeline::{
+    FssmVaRewriteOutcome, parse_compute_spirv_meta_with_roots,
+    parse_graphics_spirv_meta_with_roots, rewrite_fssm_mesh_va_table,
+};
 use crate::root_sig::NyrsRootSignature;
 use crate::shader::{
     NyxsShaderPackage, ShaderCache, ShaderCacheKey, ShaderCompileOptions, ShaderCompileResult,
@@ -57,6 +64,9 @@ pub struct RebuildOptions<'a> {
     pub overwrite: bool,
     /// Validator run once on every compiled module.
     pub validator: Option<&'a SpirvValidator>,
+    /// Also mark invalid a module in which a guest address is left untranslated: the launch
+    /// skips its draws and dispatches.
+    pub require_va_translated: bool,
     /// Translate only the inputs whose shader digest, input identity or captured cache key starts
     /// with one of these lowercase hex prefixes, and describe each in detail. Empty: everything.
     pub only: &'a [String],
@@ -279,6 +289,8 @@ pub struct RebuildReport {
     pub cache: Option<RebuildCacheWritten>,
     /// The cache exceeded its size limit and was not installed.
     pub cache_over_size_limit: bool,
+    /// What the captured pipelines ask for, when the capture holds any and no shader is selected.
+    pub launch: Option<RebuildLaunchKeys>,
     /// The replayed pipelines, when asked for.
     pub pipelines: Option<PipelineReplayReport>,
     /// Why the pipelines could not be replayed. The rest of the report still holds, and a cache
@@ -286,6 +298,127 @@ pub struct RebuildReport {
     pub pipelines_error: Option<String>,
     /// Wall time.
     pub elapsed_ms: u64,
+}
+
+/// The requests that a launch of this build makes for the captured pipelines. Their options come
+/// from this build, so they enter the cache besides the captured inputs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RebuildLaunchKeys {
+    /// Captured graphics and mesh pipelines that were run.
+    pub pipelines: u64,
+    /// Inputs they ask for that the capture does not hold.
+    pub added: u64,
+    /// Identities of captured inputs of their shaders that they no longer ask for.
+    pub not_asked: Vec<[u8; 32]>,
+    /// Keys looked for in the written cache.
+    pub checked: u64,
+    /// Those that a launch would not find there, refusals aside; `None` without a written cache.
+    pub missing: Option<u64>,
+    /// Keys of compute variants that were not asked for and are not there.
+    pub absent_variants: u64,
+}
+
+/// What looking the keys up in the written cache gave.
+#[derive(Default)]
+struct Lookup {
+    checked: u64,
+    missing: u64,
+    absent_variants: u64,
+}
+
+type KeyId = ([u8; 32], u8);
+
+fn key_id(digest: [u8; 32], stage: ShaderStage) -> KeyId {
+    (digest, crate::shader::stage_key(stage))
+}
+
+/// The key that this build computes for `record`.
+fn current_key(capture: &Capture, record: &InputRecord) -> Option<KeyId> {
+    let bytes = capture.load_blob(&record.blob)?;
+    if bytes.len() < 4 {
+        return Some(key_id(record.cache_digest, record.stage));
+    }
+    let root_sig = record
+        .root_sig
+        .as_deref()
+        .and_then(NyrsRootSignature::decode);
+    let key = ShaderCache::cache_key(&bytes, record.stage, root_sig.as_ref(), record.options);
+    Some(key_id(key.0, record.stage))
+}
+
+/// The requests of the pipelines on an empty cache, and then on the cache that this filled: what
+/// pipeline creation asks for depends on what the cache already holds.
+fn launch_inputs(launch: &LaunchPipelines<'_>) -> io::Result<BTreeMap<KeyId, CaptureInput>> {
+    let mut cache = ShaderCache::new_uncaptured();
+    let mut asked = BTreeMap::new();
+    for _ in 0..2 {
+        for input in launch.run(&mut cache)?.inputs.into_values() {
+            let key = key_id(input.record.cache_digest, input.record.stage);
+            asked.entry(key).or_insert(input);
+        }
+    }
+    Ok(asked)
+}
+
+/// Run the pipelines once more on the written cache and look up every key: those they ask for,
+/// and the keys of every rooted compute input with its captured options. The other telemetry
+/// key of such an input counts as missing only when the variants were to be written.
+fn check_written(
+    capture: &Capture,
+    launch: &LaunchPipelines<'_>,
+    output: &Path,
+    refused: &HashSet<KeyId>,
+    telemetry_variants: bool,
+) -> io::Result<Lookup> {
+    let (mut used, _) = ShaderCache::load_from_path(output);
+    let (written, _) = ShaderCache::load_from_path(output);
+    let asked = launch.run(&mut used)?;
+    let compute = || {
+        capture
+            .inputs
+            .values()
+            .map(|i| &i.record)
+            .filter(|r| r.stage == ShaderStage::Compute && r.root_sig.is_some())
+    };
+    let stages = asked
+        .inputs
+        .iter()
+        .filter(|(id, _)| !asked.refused.contains(*id))
+        .map(|(_, i)| (&i.record, i.record.options, true));
+    let captured = compute().map(|r| (r, r.options, true));
+    // Last, so that a key that is also asked for as it stands counts as that.
+    let flipped = compute().map(|r| {
+        let options = ShaderCompileOptions {
+            bvh_telemetry: !r.options.bvh_telemetry,
+            ..r.options
+        };
+        (r, options, telemetry_variants)
+    });
+    let mut found = Lookup::default();
+    let mut seen = HashSet::new();
+    for (record, options, wanted) in stages.chain(captured).chain(flipped) {
+        let record_now = InputRecord {
+            options,
+            ..record.clone()
+        };
+        let Some(key) = current_key(capture, &record_now) else {
+            continue;
+        };
+        if refused.contains(&key) || !seen.insert(key) {
+            continue;
+        }
+        let Some(bytes) = capture.load_blob(&record.blob) else {
+            continue;
+        };
+        let held = holds(&written, &bytes, record, options);
+        if wanted {
+            found.checked += 1;
+            found.missing += u64::from(!held);
+        } else {
+            found.absent_variants += u64::from(!held);
+        }
+    }
+    Ok(found)
 }
 
 pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -471,7 +604,7 @@ impl Worker<'_> {
                     entry.spirv_digest = Some(spirv_digest(&result.words));
                     entry.interface_digest = Some(interface_digest(&result));
                     if !result.cache_hit {
-                        invalid = self.options.validator.and_then(|v| v(&result.words));
+                        invalid = verdict(&self.options, record.stage, &result.words, root_sig);
                     }
                 }
                 if !result.cache_hit {
@@ -513,6 +646,44 @@ impl Worker<'_> {
 const WINDOW_RADIUS: usize = 6;
 /// `s_endpgm`.
 const END_PROGRAM: [u8; 4] = 0xbf81_0000u32.to_le_bytes();
+
+/// What is wrong with a compiled module, if anything.
+pub(super) fn verdict(
+    options: &RebuildOptions<'_>,
+    stage: ShaderStage,
+    words: &[u32],
+    root_sig: Option<&NyrsRootSignature>,
+) -> Option<&'static str> {
+    options.validator.and_then(|v| v(words)).or_else(|| {
+        (options.require_va_translated && leaves_guest_address(stage, words, root_sig))
+            .then_some(UNTRANSLATED_VA)
+    })
+}
+
+/// The category of a module that [`leaves_guest_address`].
+pub const UNTRANSLATED_VA: &str = "untranslated_va";
+
+/// Whether the launch would still find a guest address in the module, after the rewrite that it
+/// applies to a mesh shader at pipeline creation. The same analysis as the rewrites use.
+pub fn leaves_guest_address(
+    stage: ShaderStage,
+    words: &[u32],
+    root_sig: Option<&NyrsRootSignature>,
+) -> bool {
+    let params = root_sig.map(|r| r.parameters.as_slice());
+    if stage == ShaderStage::Compute {
+        return parse_compute_spirv_meta_with_roots(words, params).uses_unrooted_bda;
+    }
+    let rewritten = match (stage, params) {
+        (ShaderStage::Mesh, Some(params)) => match rewrite_fssm_mesh_va_table(words, params) {
+            FssmVaRewriteOutcome::Rewritten { words, .. } => Some(words),
+            _ => None,
+        },
+        _ => None,
+    };
+    let words = rewritten.as_deref().unwrap_or(words);
+    parse_graphics_spirv_meta_with_roots(&[words], params).uses_unrooted_bda
+}
 
 /// The code offset of a `GFX10 code at 0x..` reason.
 pub(super) fn code_offset(reason: &str) -> Option<usize> {
@@ -701,6 +872,56 @@ pub fn rebuild_shader_cache(
         0 => std::thread::available_parallelism().map_or(1, |n| n.get().min(8)),
         n => n,
     };
+    let device = device_of(&capture);
+    let launch = (options.only.is_empty() && !capture.pipelines.is_empty()).then(|| {
+        LaunchPipelines::new(
+            &capture,
+            device.f32_denorm_mode,
+            options.max_words.unwrap_or(device.max_words),
+            max_jobs,
+        )
+    });
+    let derived = match &launch {
+        Some(launch) => launch_inputs(launch)?,
+        None => BTreeMap::new(),
+    };
+    let mut launch_keys = None;
+    let mut inputs = inputs;
+    if let Some(launch) = &launch {
+        let names = launch.names();
+        let mut held = HashSet::new();
+        let mut not_asked = Vec::new();
+        for (id, input) in &capture.inputs {
+            let record = &input.record;
+            let Some(key) = current_key(&capture, record) else {
+                continue;
+            };
+            held.insert(key);
+            let named = record.stage != ShaderStage::Compute
+                && record
+                    .root_sig
+                    .as_deref()
+                    .is_some_and(|rs| names.contains(&(record.blob, rs)));
+            if named && !derived.contains_key(&key) {
+                not_asked.push(*id);
+            }
+        }
+        let before = inputs.len();
+        inputs.extend(
+            derived
+                .iter()
+                .filter(|(key, _)| !held.contains(*key))
+                .map(|(_, input)| input),
+        );
+        launch_keys = Some(RebuildLaunchKeys {
+            pipelines: launch.len() as u64,
+            added: (inputs.len() - before) as u64,
+            not_asked,
+            checked: 0,
+            missing: None,
+            absent_variants: 0,
+        });
+    }
     let jobs = max_jobs.min(inputs.len());
 
     let cache = ShaderCache::new_uncaptured();
@@ -832,6 +1053,7 @@ pub fn rebuild_shader_cache(
         key_mismatches,
         cache: None,
         cache_over_size_limit: false,
+        launch: launch_keys,
         pipelines: None,
         pipelines_error: None,
         elapsed_ms: 0,
@@ -847,6 +1069,28 @@ pub fn rebuild_shader_cache(
     }
     // The translated inputs are not needed any more, and replaying takes memory of its own.
     drop(cache);
+    if report.cache.is_some()
+        && let (Some(launch), Some(output)) = (&launch, options.output)
+    {
+        let refused = report
+            .entries
+            .iter()
+            .filter(|e| e.status != RebuildStatus::Compiled)
+            .map(|e| key_id(e.cache_digest, e.stage))
+            .collect();
+        let found = check_written(
+            &capture,
+            launch,
+            output,
+            &refused,
+            options.variants.telemetry,
+        )?;
+        if let Some(keys) = &mut report.launch {
+            keys.checked = found.checked;
+            keys.missing = Some(found.missing);
+            keys.absent_variants = found.absent_variants;
+        }
+    }
     if let Some(replay) = options.pipelines {
         match replay_pipelines(&capture, options, replay, max_jobs) {
             Ok(replayed) if inputs.is_empty() && replayed.replayed == 0 => {

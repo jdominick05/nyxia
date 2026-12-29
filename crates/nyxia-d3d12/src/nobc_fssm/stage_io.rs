@@ -630,6 +630,89 @@ fn compute_proven_scratch_vgprs(
     proven
 }
 
+/// Offset of `SPI_PS_INPUT_ENA` (`u32` LE) in the pixel `FSSM` header.
+const FSSM_PS_INPUT_ENA_OFFSET: usize = 0x248;
+
+/// `SPI_PS_INPUT_ENA` bits `0..=6`: the six barycentric pairs and the pull model.
+const PS_ENA_INTERPOLATION_MASK: u32 = 0x7F;
+
+/// `SPI_PS_INPUT_ENA` bits `0..=3`: the perspective pairs and the pull model.
+const PS_ENA_PERSPECTIVE_MASK: u32 = 0xF;
+
+/// `SPI_PS_INPUT_ENA.POS_W_FLOAT_ENA`.
+const PS_ENA_POS_W: u32 = 1 << 11;
+
+/// The pixel input VGPRs that `SPI_PS_INPUT_ENA` loads.
+struct PsInputLayout {
+    /// VGPR to input, for the inputs the translator can supply.
+    mapped: HashMap<u8, Input>,
+    /// How many VGPRs the hardware loads, supplied or not.
+    vgprs: u32,
+}
+
+/// The word the header states, or `None` when the header ends before it or leaves it zero
+/// (the hardware needs one interpolation mode, so zero states nothing).
+fn stated_ps_input_ena(unpacked: &UnpackedFssm) -> Option<u32> {
+    let end = FSSM_PS_INPUT_ENA_OFFSET + 4;
+    if unpacked.code_off < end || unpacked.raw.len() < end {
+        return None;
+    }
+    Some(read_u32_le(&unpacked.raw, FSSM_PS_INPUT_ENA_OFFSET)).filter(|&ena| ena != 0)
+}
+
+/// The hardware packs the enabled inputs from `v0` upward in bit order: two VGPRs for each
+/// barycentric pair, three for the pull model, one for every other input (Mesa register
+/// database, `SPI_PS_INPUT_ENA`). A word without an interpolation mode, or with `POS_W`
+/// and no perspective mode, is not one the hardware accepts (LLVM `SIISelLowering`).
+fn ps_input_layout(ena: u32) -> Result<PsInputLayout, ShaderBridgeError> {
+    if ena > 0xFFFF
+        || ena & PS_ENA_INTERPOLATION_MASK == 0
+        || (ena & PS_ENA_POS_W != 0 && ena & PS_ENA_PERSPECTIVE_MASK == 0)
+    {
+        return Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM fragment SPI_PS_INPUT_ENA invalid",
+        ));
+    }
+    let mut mapped = HashMap::new();
+    let mut next = 0u8;
+    for bit in (0u8..16).filter(|&bit| ena & (1 << bit) != 0) {
+        let pair = match bit {
+            0 => Some(Barycentric::PerspectiveSample),
+            1 => Some(Barycentric::PerspectiveCenter),
+            2 => Some(Barycentric::PerspectiveCentroid),
+            4 => Some(Barycentric::LinearSample),
+            5 => Some(Barycentric::LinearCenter),
+            6 => Some(Barycentric::LinearCentroid),
+            _ => None,
+        };
+        if let Some(kind) = pair {
+            for index in 0..2 {
+                mapped.insert(next, Input::Barycentric { kind, index });
+                next += 1;
+            }
+            continue;
+        }
+        match bit {
+            // Pull model: I/W, J/W and 1/W.
+            3 => next += 3,
+            8..=11 => {
+                mapped.insert(next, Input::Position(bit - 8));
+                next += 1;
+            }
+            12 => {
+                mapped.insert(next, Input::FrontFace);
+                next += 1;
+            }
+            // Line stipple, ancillary, sample coverage and fixed-point position.
+            _ => next += 1,
+        }
+    }
+    Ok(PsInputLayout {
+        mapped,
+        vgprs: u32::from(next),
+    })
+}
+
 pub(super) fn derive_stage_inputs_with_hw_vgprs(
     program: &ir::Program,
     container: &DxbcContainer<'_>,
@@ -759,8 +842,12 @@ pub(super) fn derive_stage_inputs_with_hw_vgprs(
                 }
             }
 
+            let layout = stated_ps_input_ena(unpacked)
+                .map(ps_input_layout)
+                .transpose()?;
             let mut bary_i = BTreeSet::new();
             let mut bary_j = BTreeSet::new();
+            let mut computed_bary = false;
             for block in &program.blocks {
                 for inst in &block.insts {
                     let name = inst.name();
@@ -789,7 +876,29 @@ pub(super) fn derive_stage_inputs_with_hw_vgprs(
                     let resolved = inst
                         .read(Reg::V(src_reg))
                         .and_then(|val| resolve_bary_entry_vgpr(val, &entry_vgprs, &bary_defs));
-                    let Some(entry_reg) = resolved else {
+                    // With the layout stated, `i` and `j` may be any value: the
+                    // hardware interpolates with whatever the VGPR holds. An operand
+                    // that does come from entry must still be its half of a pair.
+                    if let Some(layout) = &layout {
+                        match resolved.map(|reg| (reg, layout.mapped.get(&reg))) {
+                            None => {
+                                computed_bary = true;
+                                continue;
+                            }
+                            Some((reg, Some(&Input::Barycentric { index, .. })))
+                                if index == u8::from(!is_i) =>
+                            {
+                                if is_i {
+                                    bary_i.insert(reg);
+                                } else {
+                                    bary_j.insert(reg);
+                                }
+                                continue;
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                    let Some(entry_reg) = resolved.filter(|_| layout.is_none()) else {
                         let empty_mapped = HashMap::new();
                         maybe_emit_fssm_vgpr_diag(
                             stage,
@@ -813,12 +922,15 @@ pub(super) fn derive_stage_inputs_with_hw_vgprs(
                     }
                 }
             }
-            if bary_i.len() > 1 || bary_j.len() > 1 {
+            // Without the word, only one pair at `v0`/`v1` can be told apart.
+            if layout.is_none() && (bary_i.len() > 1 || bary_j.len() > 1) {
                 return Err(ShaderBridgeError::Unsupported(
                     "NOBC FSSM multiple barycentric pairs require SPI_PS_INPUT_ADDR",
                 ));
             }
-            if !bary_i.iter().all(|&r| r == 0) || !bary_j.iter().all(|&r| r == 1) {
+            if layout.is_none()
+                && (!bary_i.iter().all(|&r| r == 0) || !bary_j.iter().all(|&r| r == 1))
+            {
                 let empty_mapped = HashMap::new();
                 maybe_emit_fssm_vgpr_diag(
                     stage,
@@ -835,11 +947,15 @@ pub(super) fn derive_stage_inputs_with_hw_vgprs(
                     "NOBC FSSM fragment barycentric VGPR layout unexpected",
                 ));
             }
-            // Stage 1 assumption: without decoded `SPI_PS_INPUT_ADDR` metadata from
-            // `FSSM`, a single observed `(i, j)` barycentric register pair is assumed
-            // to be `PerspectiveCenter`. Multi-pair shaders fail closed above.
-            let mut mapped_vgprs: HashMap<u8, Input> = HashMap::new();
-            if let Some(&i_reg) = bary_i.iter().next() {
+            // A header that does not state the word leaves the rules below: a single
+            // observed `(i, j)` register pair is `PerspectiveCenter`, and system
+            // values follow it in signature order.
+            let mut mapped_vgprs: HashMap<u8, Input> = layout
+                .as_ref()
+                .map_or_else(HashMap::new, |layout| layout.mapped.clone());
+            if let Some(&i_reg) = bary_i.iter().next()
+                && layout.is_none()
+            {
                 mapped_vgprs.insert(
                     i_reg,
                     Input::Barycentric {
@@ -848,7 +964,9 @@ pub(super) fn derive_stage_inputs_with_hw_vgprs(
                     },
                 );
             }
-            if let Some(&j_reg) = bary_j.iter().next() {
+            if let Some(&j_reg) = bary_j.iter().next()
+                && layout.is_none()
+            {
                 mapped_vgprs.insert(
                     j_reg,
                     Input::Barycentric {
@@ -861,7 +979,7 @@ pub(super) fn derive_stage_inputs_with_hw_vgprs(
             let has_unmapped = real_vgpr_reads
                 .iter()
                 .any(|r| !mapped_vgprs.contains_key(r));
-            if has_unmapped {
+            if has_unmapped && layout.is_none() {
                 let mut sv_position: Option<&DxbcSignatureElement> = None;
                 let mut sv_front_face: Option<&DxbcSignatureElement> = None;
                 for el in &container.inputs {
@@ -1021,11 +1139,16 @@ pub(super) fn derive_stage_inputs_with_hw_vgprs(
                 }
             }
 
-            let hw_vgprs: u32 = mapped_vgprs
-                .keys()
-                .copied()
-                .max()
-                .map_or(0, |max_r| u32::from(max_r) + 1);
+            let hw_vgprs: u32 = layout.as_ref().map_or_else(
+                || {
+                    mapped_vgprs
+                        .keys()
+                        .copied()
+                        .max()
+                        .map_or(0, |max_r| u32::from(max_r) + 1)
+                },
+                |layout| layout.vgprs,
+            );
             hardware_vgprs = Some(hw_vgprs);
             let proven_scratch =
                 compute_proven_scratch_vgprs(program, real_vgpr_reads, &mapped_vgprs, hw_vgprs);
@@ -1060,8 +1183,14 @@ pub(super) fn derive_stage_inputs_with_hw_vgprs(
             }
             // Ensure resolved entry barycentric registers are always emitted in
             // `io_inputs` even when `real_vgpr_reads` did not directly list them
-            // (e.g. reached solely via copies or single-origin phis).
-            for &reg in bary_i.iter().chain(bary_j.iter()) {
+            // (e.g. reached solely via copies or single-origin phis). A computed
+            // operand can hold a part of any loaded pair, so then emit them all.
+            let computed_from: BTreeSet<u8> = mapped_vgprs
+                .iter()
+                .filter(|(_, input)| computed_bary && matches!(input, Input::Barycentric { .. }))
+                .map(|(&reg, _)| reg)
+                .collect();
+            for &reg in bary_i.iter().chain(&bary_j).chain(&computed_from) {
                 if emitted_vgprs.insert(reg)
                     && let Some(&input) = mapped_vgprs.get(&reg)
                     && let Some(val) = find_input(Reg::V(reg))

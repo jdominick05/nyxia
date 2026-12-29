@@ -3,9 +3,13 @@ use std::collections::{HashMap, HashSet};
 use super::bounds_guard::has_unguarded_psb_bitcast;
 use super::parse::SpirvFunc;
 use super::provenance::{AddrOrigin, ClauseSet, RootTier};
+use super::ray_recorder::{
+    matching_ray_recorders, recorders_write_through_telemetry, with_hook_addresses,
+};
 use super::va_table_guard::{
-    collect_va_guarded_bitcasts_in_caller, find_bvh_telemetry_pc_members,
-    find_va_table_pc_member_base, is_verified_bvh_va_hook, is_verified_va_translate_helper,
+    collect_va_guarded_bitcasts_in_caller, confine_va_miss_fns, find_bvh_telemetry_pc_members,
+    find_bvh_telemetry_slot, find_va_table_pc_member_base, find_verified_va_miss_fns,
+    is_verified_bvh_va_hook, is_verified_va_translate_helper,
 };
 use crate::root_sig::RootParamMeta;
 
@@ -153,6 +157,8 @@ pub(super) struct PsbSitePlan {
     pub(super) param_sink_sites: HashMap<u32, Vec<(u32, ClauseSet)>>,
     /// Outgoing `OpFunctionCall` instructions `(inst_start_word, callee_id, arg_origins)` per function.
     pub(super) call_sites: HashMap<u32, Vec<(usize, u32, Vec<AddrOrigin>)>>,
+    /// A ray recorder is handed something other than the telemetry address; no rewrite helps.
+    pub(super) foreign_recorder_address: bool,
 }
 
 /// Interprocedural 2-tier SSA provenance and reachability check over SPIR-V functions determining:
@@ -281,6 +287,35 @@ pub(super) fn analyze_psb_with_site_plan(
     (flags, plan.unwrap_or_default())
 }
 
+/// `(u64, u32) -> u64` functions that touch no memory and call nothing.
+fn memory_free_hooks(
+    funcs: &[SpirvFunc],
+    int32_types: &HashMap<u32, u32>,
+    int64_types: &HashMap<u32, u32>,
+) -> HashSet<u32> {
+    const OP_FUNCTION_CALL: u32 = 57;
+    const OP_LOAD: u32 = 61;
+    const OP_STORE: u32 = 62;
+    const OP_CONVERT_U_TO_PTR: u32 = 120;
+    let is_u64 = |ty: u32| int64_types.get(&ty) == Some(&0);
+    funcs
+        .iter()
+        .filter(|f| {
+            f.params.len() == 2
+                && is_u64(f.return_type)
+                && is_u64(f.params[0].0)
+                && int32_types.get(&f.params[1].0) == Some(&0)
+                && f.insts.iter().all(|inst| {
+                    !matches!(
+                        inst.opcode,
+                        OP_LOAD | OP_STORE | OP_CONVERT_U_TO_PTR | OP_FUNCTION_CALL
+                    )
+                })
+        })
+        .map(|f| f.id)
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn analyze_psb_core(
     words: &[u32],
@@ -404,6 +439,7 @@ fn analyze_psb_core(
     let heap_uvec4_members = collect_heap_uvec4_members(root_params);
     let root_desc_uvec4_members = collect_root_desc_uvec4_members(root_params);
     let root_const_scalar_members = collect_root_const_scalar_members(root_params);
+    let matched_recorders = matching_ray_recorders(words);
     let mut bvh_telemetry = find_bvh_telemetry_pc_members(
         words,
         funcs,
@@ -418,6 +454,7 @@ fn analyze_psb_core(
         psb_ptr_types,
         const_u32_words,
         const_u64_words,
+        &matched_recorders,
     );
 
     // Structurally verify any `#934`/`#935` VA->BDA translation helper anchored exclusively to the
@@ -425,6 +462,18 @@ fn analyze_psb_core(
     // (optionally emitting `#1067` `F_va` telemetry increments at `{64, 68, 72, 76}` and `#1140`
     // bounded miss samples when verified).
     let entry_id_set: HashSet<u32> = entry_ids.iter().copied().collect();
+    let va_miss_fns = find_verified_va_miss_fns(
+        words,
+        funcs,
+        entry_ids,
+        bool_types,
+        int32_types,
+        vec_types,
+        struct_members,
+        ptr_types,
+        psb_ptr_types,
+        const_u32_words,
+    );
     let mut va_helper_ids: HashSet<u32> = if let Some((pc_var, va_base)) =
         find_va_table_pc_member_base(root_params, pc_vars, struct_members, int32_types, vec_types)
     {
@@ -442,6 +491,7 @@ fn analyze_psb_core(
                     pc_var,
                     va_base,
                     telem_for_va,
+                    &va_miss_fns,
                     bool_types,
                     int32_types,
                     int64_types,
@@ -467,6 +517,12 @@ fn analyze_psb_core(
         va_helper_ids.retain(|id| !telem.fva_direct_telem_fns.contains(id));
         bvh_telemetry = None;
     }
+    // Fail-closed likewise: a miss helper called from anywhere else takes every helper with it.
+    let va_miss_ids = confine_va_miss_fns(words, funcs, &va_miss_fns, &va_helper_ids)
+        .unwrap_or_else(|| {
+            va_helper_ids.clear();
+            HashSet::new()
+        });
     let bvh_telemetry_pc_pair = bvh_telemetry.as_ref().map(|t| (t.pc_var, t.telem_lo));
     let bvh_va_hook_ids: HashSet<u32> = if !va_helper_ids.is_empty() {
         funcs
@@ -481,6 +537,7 @@ fn analyze_psb_core(
                     int64_types,
                     vec_types,
                     psb_ptr_types,
+                    const_u32_words,
                     const_u64_words,
                     const_false_ids,
                 )
@@ -489,6 +546,32 @@ fn analyze_psb_core(
             .collect()
     } else {
         HashSet::new()
+    };
+
+    // A ray recorder is opaque once every call reads a node at a translated address. Before the
+    // rewrite the hook is still Gantry's memory-free stub, which only the site plan accepts.
+    let mut recorder_hooks = bvh_va_hook_ids.clone();
+    if build_site_plan {
+        recorder_hooks.extend(memory_free_hooks(funcs, int32_types, int64_types));
+    }
+    // A recorder also writes through its first argument: a module that hands one anything but the
+    // telemetry address is refused outright.
+    let foreign_recorder_address = !recorders_write_through_telemetry(
+        words,
+        &matched_recorders,
+        find_bvh_telemetry_slot(root_params, pc_vars, struct_members, int32_types, vec_types),
+    );
+    let recorder_ids = if foreign_recorder_address {
+        HashSet::new()
+    } else {
+        with_hook_addresses(words, &matched_recorders, &recorder_hooks)
+    };
+    // Verified functions, whose bodies the guest-address passes leave alone.
+    let is_opaque = |id: u32| {
+        va_helper_ids.contains(&id)
+            || va_miss_ids.contains(&id)
+            || bvh_va_hook_ids.contains(&id)
+            || recorder_ids.contains(&id)
     };
 
     let pc_member_tier = |member_idx: u32, member_ty: u32| -> Option<RootTier> {
@@ -836,7 +919,7 @@ fn analyze_psb_core(
         let mut return_changed = false;
 
         for (idx, func) in funcs.iter().enumerate() {
-            if va_helper_ids.contains(&func.id) || bvh_va_hook_ids.contains(&func.id) {
+            if is_opaque(func.id) {
                 // Structurally verified read-only VA->BDA translation helper or BVH VA hook
                 // anchored to the private `table_bda` push constants. Keep
                 // `func_return_origins[idx] = UNROOTED` so any caller that misuses the returned
@@ -1692,7 +1775,7 @@ fn analyze_psb_core(
     for _ in 0..max_taint_ret_iters {
         let mut ret_taint_changed = false;
         for (idx, func) in funcs.iter().enumerate() {
-            if va_helper_ids.contains(&func.id) || bvh_va_hook_ids.contains(&func.id) {
+            if is_opaque(func.id) {
                 continue;
             }
             let psb_ptr_vals = &psb_ptr_vals_by_fn[idx];
@@ -2687,11 +2770,12 @@ fn analyze_psb_core(
         }
     }
 
-    let uses_unrooted_bda = entry_ids.iter().any(|entry_id| {
-        fn_index
-            .get(entry_id)
-            .is_some_and(|&idx| summaries[idx].unrooted)
-    });
+    let uses_unrooted_bda = foreign_recorder_address
+        || entry_ids.iter().any(|entry_id| {
+            fn_index
+                .get(entry_id)
+                .is_some_and(|&idx| summaries[idx].unrooted)
+        });
 
     // Exact DFS reachability over the call graph from `entry_ids`:
     // - `uses_unguarded_psb_bitcast`: any reachable unguarded bitcast OR untracked/escaping
@@ -2804,7 +2888,10 @@ fn analyze_psb_core(
                 }
             }
         }
-        let mut plan = PsbSitePlan::default();
+        let mut plan = PsbSitePlan {
+            foreign_recorder_address,
+            ..PsbSitePlan::default()
+        };
         for (idx, func) in funcs.iter().enumerate() {
             if !reachable[idx] {
                 continue;

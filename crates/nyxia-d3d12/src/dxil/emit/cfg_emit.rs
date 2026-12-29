@@ -423,6 +423,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
         }
 
         SpvBuilder::emit(&mut self.b.body, OP_FUNCTION_END, &[]);
+        self.number_va_sites();
         SpvBuilder::emit_str(
             &mut self.b.entry_points,
             OP_ENTRY_POINT,

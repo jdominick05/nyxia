@@ -166,6 +166,27 @@ pub fn compute_combined_fingerprint(bucket_fps: &[[u8; 32]; BUCKET_COUNT]) -> [u
     h.finalize()
 }
 
+/// Whether the slash-separated path names test code: a `tests` directory or a `tests.rs` file.
+/// Such code is compiled only under `cfg(test)`, so it is in no module and in no fingerprint.
+pub fn is_test_source(rel: &str) -> bool {
+    rel.split('/')
+        .any(|part| part == "tests" || part == "tests.rs")
+}
+
+/// Hash the length and the contents of one translator source with every CR LF read as LF, so that
+/// the line endings of a checkout (`core.autocrlf`) do not change a fingerprint.
+pub fn hash_source_contents(hasher: &mut Sha256, contents: &[u8]) {
+    let crlf = |bytes: &[u8]| bytes.windows(2).position(|pair| pair == b"\r\n");
+    let pairs = contents.windows(2).filter(|pair| *pair == b"\r\n").count();
+    hasher.update(&((contents.len() - pairs) as u64).to_le_bytes());
+    let mut rest = contents;
+    while let Some(at) = crlf(rest) {
+        hasher.update(&rest[..at]);
+        rest = &rest[at + 1..];
+    }
+    hasher.update(rest);
+}
+
 /// Minimal pure-std SHA-256 (FIPS 180-4) so `nyxia-d3d12` needs no extra build dependencies.
 pub struct Sha256 {
     state: [u32; 8],

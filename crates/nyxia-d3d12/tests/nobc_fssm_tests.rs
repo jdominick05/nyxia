@@ -65,12 +65,60 @@ fn words_to_bytes(words: &[u32]) -> Vec<u8> {
     out
 }
 
+/// Offset of the pixel input table in the shader header.
+const PIXEL_TABLE_OFFSET: usize = 0x138;
+/// A code offset behind both linkage tables.
+const CODE_OFF_WITH_TABLES: usize = 0x2c0;
+
+/// The pixel input table of a shader whose attribute `n` is parameter `n`; empty for code that
+/// interpolates nothing.
+fn identity_pixel_table(isa_words: &[u32]) -> Vec<u8> {
+    let decoded = gfx10_spv::gfx10::decode(&words_to_bytes(isa_words)).unwrap_or_default();
+    let mut attributes = std::collections::BTreeSet::new();
+    for inst in &decoded {
+        match inst.fields(false) {
+            gfx10_spv::gfx10::Fields::Vintrp {
+                attr: gfx10_spv::gfx10::Operand::Attr { index, .. },
+                ..
+            } => {
+                attributes.insert(index);
+            }
+            gfx10_spv::gfx10::Fields::Valu(v) => {
+                if let Some(&gfx10_spv::gfx10::Operand::Attr { index, .. }) = v.src.first() {
+                    attributes.insert(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    attributes
+        .into_iter()
+        .flat_map(|a| [6, 0, 0xF, a, 0, 0, a, 2])
+        .collect()
+}
+
 fn build_fssm_image(isa_words: &[u32], section_count: u32) -> Vec<u8> {
+    let table = identity_pixel_table(isa_words);
+    build_fssm_image_with_table_bytes(isa_words, section_count, &table)
+}
+
+fn build_fssm_image_with_table_bytes(
+    isa_words: &[u32],
+    section_count: u32,
+    table: &[u8],
+) -> Vec<u8> {
     let isa = words_to_bytes(isa_words);
-    let code_off = FSSM_MIN_HEADER_BYTES;
+    let code_off = if table.is_empty() {
+        FSSM_MIN_HEADER_BYTES
+    } else {
+        CODE_OFF_WITH_TABLES
+    };
     let code_size = isa.len();
     let code_end = code_off + code_size;
     let mut raw = vec![0u8; code_end];
+    if !table.is_empty() {
+        raw[PIXEL_TABLE_OFFSET..PIXEL_TABLE_OFFSET + table.len()].copy_from_slice(table);
+    }
     raw[0x00..0x04].copy_from_slice(&FSSM_MAGIC);
     raw[0x04..0x08].copy_from_slice(&FSSM_VERSION.to_le_bytes());
     raw[0x08..0x0C].copy_from_slice(&((code_end - 16) as u32).to_le_bytes());
@@ -1133,7 +1181,12 @@ fn build_fssm_image_with_user_data(
     user_data: &[FssmUserDataEntry],
 ) -> Vec<u8> {
     let isa = words_to_bytes(isa_words);
-    let code_off = 0x100usize;
+    let table = identity_pixel_table(isa_words);
+    let code_off = if table.is_empty() {
+        0x100usize
+    } else {
+        CODE_OFF_WITH_TABLES
+    };
     let code_size = isa.len();
     let code_end = code_off + code_size;
     let table_off = code_end;
@@ -1156,6 +1209,9 @@ fn build_fssm_image_with_user_data(
     raw[0xF0..0xF4].copy_from_slice(&off_val.to_le_bytes());
     raw[0xFC..0x100].copy_from_slice(&cnt_val.to_le_bytes());
     raw[code_off..code_end].copy_from_slice(&isa);
+    if !table.is_empty() {
+        raw[PIXEL_TABLE_OFFSET..PIXEL_TABLE_OFFSET + table.len()].copy_from_slice(&table);
+    }
     for (i, entry) in user_data.iter().enumerate() {
         let base = table_off + i * 20;
         raw[base..base + 4].copy_from_slice(&entry.param_index.to_le_bytes());
@@ -4272,7 +4328,12 @@ fn build_fssm_image_with_table1(
     ud_count_override: Option<u32>,
 ) -> Vec<u8> {
     let isa = words_to_bytes(isa_words);
-    let code_off = 0x130usize;
+    let table = identity_pixel_table(isa_words);
+    let code_off = if table.is_empty() {
+        0x130usize
+    } else {
+        CODE_OFF_WITH_TABLES
+    };
     let code_size = isa.len();
     let code_end = code_off + code_size;
     let t1_base = code_end + 16; // 4 x S_CODE_END separator
@@ -4303,6 +4364,9 @@ fn build_fssm_image_with_table1(
     raw[0xFC..0x100].copy_from_slice(&ud_cnt.to_le_bytes());
 
     raw[code_off..code_end].copy_from_slice(&isa);
+    if !table.is_empty() {
+        raw[PIXEL_TABLE_OFFSET..PIXEL_TABLE_OFFSET + table.len()].copy_from_slice(&table);
+    }
     for i in 0..4usize {
         let off = code_end + i * 4;
         raw[off..off + 4].copy_from_slice(&S_CODE_END.to_le_bytes());
@@ -9755,4 +9819,142 @@ fn compute_wave64_loop_pc_ptr_dead_forward_vgpr_phi_closure() {
         msg.contains("pc pointer read as data"),
         "expected 'pc pointer read as data' refusal, got: {msg}"
     );
+}
+
+/// A shader that binds nothing has no binding table: the table offset at `+0xE8` is unset, and
+/// after the code come its `s_code_end` pad and further sections.
+fn build_fssm_image_without_binding_table(isa_words: &[u32]) -> Vec<u8> {
+    const UNSET: [u8; 4] = 0xDEAD_BEEFu32.to_le_bytes();
+    let isa = words_to_bytes(isa_words);
+    let code_off = 0x100usize;
+    let code_end = code_off + isa.len();
+    // The pad and a trailing section.
+    let total_len = code_end + 16 + 32;
+    let mut raw = vec![0u8; total_len];
+    raw[0x00..0x04].copy_from_slice(&FSSM_MAGIC);
+    raw[0x04..0x08].copy_from_slice(&FSSM_VERSION.to_le_bytes());
+    raw[0x08..0x0C].copy_from_slice(&((total_len - 16) as u32).to_le_bytes());
+    raw[0x10..0x14].copy_from_slice(&6u32.to_le_bytes());
+    raw[0xC0..0xC4].copy_from_slice(&(code_off as u32).to_le_bytes());
+    raw[0xC8..0xCC].copy_from_slice(&(isa.len() as u32).to_le_bytes());
+    for at in [0xE8, 0xEC, 0xF0, 0xF4] {
+        raw[at..at + 4].copy_from_slice(&UNSET);
+    }
+    raw[code_off..code_end].copy_from_slice(&isa);
+    for word in raw[code_end..code_end + 16].chunks_exact_mut(4) {
+        word.copy_from_slice(&S_CODE_END.to_le_bytes());
+    }
+    raw
+}
+
+#[test]
+fn unpack_accepts_a_shader_without_a_binding_table() {
+    let isa = [vop1(1, 0, 128), S_ENDPGM];
+    let image = build_fssm_image_without_binding_table(&isa);
+    let unpacked = unpack_nobc_fssm(&wrap_fssm_in_nobc_dxil(1, &image)).expect("unpack");
+    assert_eq!(unpacked.code_end, 0x100 + isa.len() * 4);
+    assert_eq!(unpacked.isa, words_to_bytes(&isa));
+    assert!(unpacked.user_data.is_empty());
+    assert!(unpacked.table1.is_empty());
+}
+
+#[test]
+fn unpack_refuses_an_unset_code_end_that_contradicts_the_header() {
+    let image = build_fssm_image_without_binding_table(&[vop1(1, 0, 128), S_ENDPGM]);
+    let code_end = 0x108usize;
+    let changed = |at: usize, value: u32| {
+        let mut raw = image.clone();
+        raw[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        raw
+    };
+    let mut cut = image.clone();
+    cut.truncate(code_end + 12);
+    let length = (cut.len() - 16) as u32;
+    cut[0x08..0x0C].copy_from_slice(&length.to_le_bytes());
+    for (name, raw) in [
+        ("binding table entries are counted", changed(0xF8, 1)),
+        ("user data entries are counted", changed(0xFC, 1)),
+        ("a user data offset is given", changed(0xF0, 0x100)),
+        ("only half of the code end is unset", changed(0xEC, 0)),
+        (
+            "only half of the user data offset is unset",
+            changed(0xF4, 0),
+        ),
+        ("another code end", changed(0xE8, code_end as u32 + 4)),
+        ("no pad after the code", changed(code_end, 0)),
+        ("the image ends inside the pad", cut),
+    ] {
+        assert!(
+            matches!(
+                unpack_nobc_fssm(&wrap_fssm_in_nobc_dxil(1, &raw)),
+                Err(ShaderBridgeError::Malformed(
+                    "FSSM code_off + code_size != code_end"
+                ))
+            ),
+            "{name}"
+        );
+    }
+}
+
+/// The attribute of an interpolation instruction is not the parameter it reads: the header
+/// says which one it is.
+#[test]
+fn pixel_attributes_are_translated_to_the_parameters_the_header_names() {
+    // Position in register 0 and a clip distance in register 1 stand in front of TEXCOORD in
+    // register 2: attribute 0 has input slot 2, which is parameter 1.
+    let isg1 = build_sig1_chunk(&[
+        ("SV_Position", 0, 1, 3, 0, 0xF),
+        ("SV_ClipDistance", 0, 2, 3, 1, 0x1),
+        ("TEXCOORD", 0, 0, 3, 2, 0x3),
+    ]);
+    let osg1 = build_sig1_chunk(&[("SV_Target", 0, 0, 3, 0, 0xF)]);
+    let compile = |table: &[u8]| {
+        let fssm = build_fssm_image_with_table_bytes(&interpolated_ps_isa(), 3, table);
+        let comp = zlib_compress(&fssm);
+        let tail = build_xbch_envelope(XBCH_VERSION, &comp, fssm.len() as u32);
+        let dxil = build_nobc_dxil_chunk(0, 6, 0, &tail);
+        let dxbc = build_dxbc_container(&[(b"ISG1", &isg1), (b"OSG1", &osg1), (b"DXIL", &dxil)]);
+        let container = parse_dxbc_container(&dxbc).expect("parse PS DXBC");
+        compile_nobc_fssm_to_spirv(&container, &dxil, ShaderStage::Fragment, None)
+    };
+    let spv = compile(&[6, 2, 0x3, 0, 0, 0, 2, 2]).expect("compile PS");
+    assert_eq!(validate_with_spirv_val(&spv), None, "PS spirv-val");
+    assert_eq!(input_locations(&spv), [1]);
+
+    // Without a table the attribute number is not taken for the parameter.
+    let err = compile(&[]).expect_err("no table");
+    assert!(
+        matches!(
+            err,
+            ShaderBridgeError::Unsupported("NOBC FSSM pixel attribute has no input table entry")
+        ),
+        "{err:?}"
+    );
+}
+
+/// `Location`s of the module's `Input` variables.
+fn input_locations(words: &[u32]) -> Vec<u32> {
+    const OP_VARIABLE: u32 = 59;
+    const OP_DECORATE: u32 = 71;
+    const STORAGE_INPUT: u32 = 1;
+    const DEC_LOCATION: u32 = 30;
+    let instructions = || {
+        std::iter::successors(Some(5usize), |&i| {
+            Some(i + (words[i] >> 16).max(1) as usize).filter(|&n| n < words.len())
+        })
+    };
+    let inputs: Vec<u32> = instructions()
+        .filter(|&i| words[i] & 0xFFFF == OP_VARIABLE && words[i + 3] == STORAGE_INPUT)
+        .map(|i| words[i + 2])
+        .collect();
+    let mut locations: Vec<u32> = instructions()
+        .filter(|&i| {
+            words[i] & 0xFFFF == OP_DECORATE
+                && words[i + 2] == DEC_LOCATION
+                && inputs.contains(&words[i + 1])
+        })
+        .map(|i| words[i + 3])
+        .collect();
+    locations.sort_unstable();
+    locations
 }

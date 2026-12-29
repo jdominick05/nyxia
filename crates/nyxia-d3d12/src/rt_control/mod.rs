@@ -2,10 +2,18 @@
 //! GPU timestamp ring (`#937`), and opt-in bounded BVH shadow-subrange validator (`#1016`).
 
 mod bvh_counter_delta;
+pub(crate) mod bvh_rays;
 mod bvh_telemetry;
 mod bvh_validate;
 mod config;
+mod telemetry_layout;
 mod timestamps;
+mod va_sites;
+
+pub use telemetry_layout::{
+    VA_MISS_GRANULE_SHIFT, VA_MISS_READ_SLOTS_OFFSET, VA_MISS_RECORD_BYTES, VA_MISS_RECORD_OFFSET,
+    VA_MISS_SLOTS, VA_MISS_WRITE_COUNT_OFFSET, VA_MISS_WRITE_SLOTS_OFFSET,
+};
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -13,18 +21,27 @@ pub(crate) mod tests;
 pub(crate) use bvh_counter_delta::{
     TelemetryShader, add_telemetry_shader, begin_bvh_counter_capture_window,
 };
+pub(crate) use bvh_rays::note_unrewritten_bvh_module;
+pub(crate) use bvh_rays::rays_json;
+pub use bvh_rays::{
+    BvhRayRecord, BvhRayReport, BvhRaySummary, NodeOwner, RootRelation, snapshot_global_bvh_rays,
+    unrewritten_bvh_modules,
+};
 pub use bvh_telemetry::{
-    BVH_TELEMETRY_BINDING_DWORDS, BVH_TELEMETRY_BUFFER_BYTES, BVH_TELEMETRY_COUNTER_COUNT,
-    BvhTelemetryBuffer, BvhTelemetrySnapshot, FVA_MISS_KIND_NONZERO_READ_MISS,
-    FVA_MISS_KIND_UNMAPPED_WRITE_MISS, FVA_MISS_KIND_WP_DROPPED_WRITE,
-    FVA_TELEMETRY_OFFSET_ALL_READ_MISSES, FVA_TELEMETRY_OFFSET_NULL_READ_MISSES,
-    FVA_TELEMETRY_OFFSET_READ_SAMPLE_CURSOR, FVA_TELEMETRY_OFFSET_SAMPLE_CURSOR,
+    BVH_RAY_SAMPLE_OFFSET, BVH_TELEMETRY_BINDING_DWORDS, BVH_TELEMETRY_BUFFER_BYTES,
+    BVH_TELEMETRY_COUNTER_COUNT, BvhTelemetryBuffer, BvhTelemetrySnapshot,
+    FVA_MISS_KIND_NONZERO_READ_MISS, FVA_MISS_KIND_UNMAPPED_WRITE_MISS,
+    FVA_MISS_KIND_WP_DROPPED_WRITE, FVA_SAMPLE_BUCKETS, FVA_TELEMETRY_OFFSET_ALL_READ_MISSES,
+    FVA_TELEMETRY_OFFSET_NULL_READ_MISSES, FVA_TELEMETRY_OFFSET_SAMPLE_CURSORS,
     FVA_TELEMETRY_OFFSET_SAMPLES_BASE, FVA_TELEMETRY_OFFSET_WP_DROPPED_WRITES,
-    FVA_TELEMETRY_OFFSET_WRITE_MISSES_UNMAPPED, FVA_TELEMETRY_OFFSET_WRITE_SAMPLE_CURSOR,
-    FVA_TELEMETRY_OFFSET_WRITE_SAMPLES_BASE, FVA_TELEMETRY_SAMPLE_COUNT,
-    FVA_TELEMETRY_SAMPLE_STRIDE, FVA_TELEMETRY_SUBRING_COUNT, FvaMissSample,
-    GANTRY_BVH_TELEMETRY_BUFFER_BYTES, GANTRY_BVH_TELEMETRY_COUNTER_COUNT,
-    begin_bvh_telemetry_session, snapshot_global_bvh_telemetry,
+    FVA_TELEMETRY_OFFSET_WRITE_MISSES_UNMAPPED, FVA_TELEMETRY_SAMPLE_COUNT,
+    FVA_TELEMETRY_SAMPLE_STRIDE, FVA_TELEMETRY_SUBRING_COUNT, FvaMissSample, FvaPathMisses,
+    FvaSamplePath, GANTRY_BVH_TELEMETRY_BUFFER_BYTES, GANTRY_BVH_TELEMETRY_COUNTER_COUNT,
+    begin_bvh_telemetry_session, resolve_shader_tag, snapshot_global_bvh_telemetry,
+};
+pub(crate) use bvh_telemetry::{
+    FVA_SAMPLE_ACCESS_MASK, FVA_SAMPLE_SITE_MAX, FVA_SAMPLE_SITE_SHIFT, FvaSampleRings,
+    fva_sample_bucket, register_shader_tag, shader_sample_tag,
 };
 pub use bvh_validate::{
     BvhTraversalValidateSnapshot, BvhValidationSnapshot, GuestBvhReader, MAX_BLAS_NODES,
@@ -65,3 +82,4 @@ pub use timestamps::{
     RtTimestampDispatchTag, RtTimestampPsoStats, RtTimestampsSnapshot, begin_rt_timestamps_session,
     snapshot_global_rt_timestamps, timestamp_delta_to_ms_f64,
 };
+pub(crate) use va_sites::{MAX_LOGGED_VA_SITES, va_site_lines};

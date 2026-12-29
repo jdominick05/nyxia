@@ -1010,9 +1010,18 @@ fn param_widths_pipeline_pairing_via_mock_host_and_depth_only() {
                       osg1: &[(&str, u32, u32, u32, u8, u8)]|
      -> Vec<u8> {
         let isa: Vec<u8> = isa_words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let code_off = FSSM_MIN_HEADER_BYTES;
+        let (table_at, table) =
+            crate::nobc_fssm::param_map_tests::identity_linkage_table(isa_words);
+        let code_off = if table.is_empty() {
+            FSSM_MIN_HEADER_BYTES
+        } else {
+            0x2c0
+        };
         let code_end = code_off + isa.len();
         let mut fssm = vec![0u8; code_end];
+        if !table.is_empty() {
+            fssm[table_at..table_at + table.len()].copy_from_slice(&table);
+        }
         fssm[0x00..0x04].copy_from_slice(&FSSM_MAGIC);
         fssm[0x04..0x08].copy_from_slice(&FSSM_VERSION.to_le_bytes());
         fssm[0x08..0x0C].copy_from_slice(&((code_end - 16) as u32).to_le_bytes());
@@ -1484,9 +1493,18 @@ fn cold_half_width_paired_ps_peek_avoids_duplicate_ps_compile_and_dead_entry() {
                       osg1: &[(&str, u32, u32, u32, u8, u8)]|
      -> Vec<u8> {
         let isa: Vec<u8> = isa_words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let code_off = FSSM_MIN_HEADER_BYTES;
+        let (table_at, table) =
+            crate::nobc_fssm::param_map_tests::identity_linkage_table(isa_words);
+        let code_off = if table.is_empty() {
+            FSSM_MIN_HEADER_BYTES
+        } else {
+            0x2c0
+        };
         let code_end = code_off + isa.len();
         let mut fssm = vec![0u8; code_end];
+        if !table.is_empty() {
+            fssm[table_at..table_at + table.len()].copy_from_slice(&table);
+        }
         fssm[0x00..0x04].copy_from_slice(&FSSM_MAGIC);
         fssm[0x04..0x08].copy_from_slice(&FSSM_VERSION.to_le_bytes());
         fssm[0x08..0x0C].copy_from_slice(&((code_end - 16) as u32).to_le_bytes());

@@ -3,9 +3,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::shader::TRANSLATOR_BUCKET_COUNT;
 #[cfg(doc)]
 use crate::shader::{InlineStaticSampler, ParamWidthsSpec, ShaderCache};
+use crate::shader::{TRANSLATOR_BUCKET_COUNT, TranslatorBucket};
 
 use super::SHADER_CACHE_BUCKET_FINGERPRINTS;
 
@@ -92,8 +92,24 @@ pub(super) const PARAM_WIDTHS_BODY_BYTES: usize = 4 + 32;
 
 /// Entry discriminant tags in the serialized payload.
 pub(super) const TAG_COMPILED: u8 = 0;
+/// Refusals without the identity of the build that made them. No build believes them.
 pub(super) const TAG_EXCEEDED_BUDGET: u8 = 1;
 pub(super) const TAG_FAILED: u8 = 2;
+/// The same refusals with [`refusal_identity`] in front of their payload.
+pub(super) const TAG_EXCEEDED_BUDGET_BY: u8 = 3;
+pub(super) const TAG_FAILED_BY: u8 = 4;
+pub(super) const REFUSAL_IDENTITY_BYTES: usize = 32;
+
+/// The translator build that a refusal of `bucket` belongs to: the Gantry revision and the
+/// bucket's fingerprint. Another build may translate what this one refused, without any epoch
+/// telling so.
+pub(super) fn refusal_identity(bucket: TranslatorBucket) -> [u8; REFUSAL_IDENTITY_BYTES] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"nyxia-spvcache refusal\x01");
+    hasher.update(super::GANTRY_SOURCE.as_bytes());
+    hasher.update(&SHADER_CACHE_BUCKET_FINGERPRINTS[bucket.as_usize()]);
+    *hasher.finalize().as_bytes()
+}
 
 /// Derive the sibling `<pipeline-cache>.spvcache` path for a `--pipeline-cache` file.
 #[must_use]
@@ -162,7 +178,8 @@ pub struct ShaderDiskCacheLoadOutcome {
     pub loaded_failed: u64,
     /// Entries retained per translator bucket (`[raw, nyxs, dxbc, dxil, nobc_fssm]`).
     pub loaded_by_bucket: [u64; TRANSLATOR_BUCKET_COUNT],
-    /// Entries dropped per translator bucket due to mismatched bucket fingerprint or BVH epoch.
+    /// Entries dropped per translator bucket due to mismatched bucket fingerprint or BVH epoch,
+    /// and refusals that another translator build made.
     pub dropped_by_bucket: [u64; TRANSLATOR_BUCKET_COUNT],
     /// Raw base file size in bytes (0 when missing or unreadable).
     pub file_bytes: u64,

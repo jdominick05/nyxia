@@ -377,6 +377,8 @@ impl FunctionBody {
 }
 
 struct ModuleBuilder {
+    /// UAV registers declared `globallycoherent` by `set_resources_metadata`.
+    coherent_uavs: Vec<u32>,
     types: Vec<TypeSpec>,
     funcs: Vec<FuncDecl>,
     func_names: Vec<Option<String>>,
@@ -390,6 +392,7 @@ struct ModuleBuilder {
 impl ModuleBuilder {
     fn new() -> Self {
         Self {
+            coherent_uavs: Vec::new(),
             types: Vec::new(),
             funcs: Vec::new(),
             func_names: Vec::new(),
@@ -537,6 +540,10 @@ impl ModuleBuilder {
                     } else {
                         None
                     };
+                    let coherent = self.coherent_uavs.contains(&reg).then(|| {
+                        let c_true = self.add_const(i32_ty, ConstSpec::Int(1));
+                        self.add_md_val(c_true)
+                    });
                     self.add_md_node(vec![
                         Some(m_rid),
                         None,
@@ -545,7 +552,7 @@ impl ModuleBuilder {
                         Some(m_reg),
                         Some(m_cnt),
                         Some(m_kind),
-                        None,
+                        coherent,
                         None,
                         None,
                         tags,
@@ -2351,4 +2358,511 @@ fn structured_vsharp_num_records_mul_overflow_saturates_to_u32_max() {
     env.add_region(DST_BASE, u32_words_to_bytes(&[0]));
     run_spv(&spv, &mut env);
     assert_eq!(read_u32_le(env.region_bytes(DST_BASE), 0), 0xCAFE_0001);
+}
+
+// ---------------------------------------------------------------------------
+// `globallycoherent` UAVs and barriers
+// ---------------------------------------------------------------------------
+
+const DXOP_BARRIER: u32 = 80;
+const DXOP_TEXTURE_LOAD: u32 = 66;
+const DXOP_TEXTURE_STORE: u32 = 67;
+const RES_KIND_TEXTURE_2D: u32 = 2;
+const OP_CONTROL_BARRIER: u16 = 224;
+const OP_MEMORY_BARRIER: u16 = 225;
+const DEC_COHERENT: u32 = 23;
+const ALIGNED: u32 = 0x2;
+const VOLATILE_ALIGNED: u32 = 0x3;
+
+/// Memory operand masks of the loads and of the stores that carry one, without the 16-byte
+/// descriptor reads.
+fn access_masks(spv: &[u32]) -> (Vec<u32>, Vec<u32>) {
+    let mut loads = Vec::new();
+    let mut stores = Vec::new();
+    for inst in iter_spv(spv) {
+        match (inst.op, inst.ops) {
+            (OP_LOAD, [_, _, _, mask, align]) if *align != 16 => loads.push(*mask),
+            (OP_STORE, [_, _, mask, _]) => stores.push(*mask),
+            _ => {}
+        }
+    }
+    (loads, stores)
+}
+
+fn constants(spv: &[u32]) -> HashMap<u32, u32> {
+    iter_spv(spv)
+        .iter()
+        .filter(|i| i.op == OP_CONSTANT && i.ops.len() == 3)
+        .map(|i| (i.ops[1], i.ops[2]))
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Elem {
+    I32,
+    F32,
+    I64,
+    I16,
+    F16,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Form {
+    /// `rawBufferLoad` then `rawBufferStore`.
+    Raw(Elem),
+    /// `bufferLoad` then `bufferStore`.
+    Buffer,
+    /// `xbox.TypedLoad.i32` then `bufferStore`.
+    Typed,
+    /// Raw access through `createHandleFromHeap` + `annotateHandle`.
+    Heap,
+}
+
+/// Loads element 0 of `u0` and stores it back through the given form.
+fn copy_module(form: Form, coherent: bool) -> Vec<u32> {
+    let mut m = ModuleBuilder::new();
+    if coherent {
+        m.coherent_uavs.push(0);
+    }
+    let void_ty = m.add_type(TypeSpec::Void);
+    let i1_ty = m.add_type(TypeSpec::Int(1));
+    let i8_ty = m.add_type(TypeSpec::Int(8));
+    let i32_ty = m.add_type(TypeSpec::Int(32));
+    let (elem_ty, suffix, align) = match form {
+        Form::Raw(Elem::F32) => (m.add_type(TypeSpec::Float), "f32", 4),
+        Form::Raw(Elem::I64) => (m.add_type(TypeSpec::Int(64)), "i64", 8),
+        Form::Raw(Elem::I16) => (m.add_type(TypeSpec::Int(16)), "i16", 2),
+        Form::Raw(Elem::F16) => (m.add_type(TypeSpec::Half), "f16", 2),
+        _ => (i32_ty, "i32", 4),
+    };
+    let handle_ty = m.add_type(TypeSpec::Opaque);
+    let props_ty = m.add_type(TypeSpec::Struct(vec![i32_ty, i32_ty]));
+    let ret_ty = m.add_type(TypeSpec::Struct(vec![
+        elem_ty, elem_ty, elem_ty, elem_ty, i32_ty,
+    ]));
+    let main_fn_ty = m.add_fn_type(void_ty, &[]);
+    let ch_ty = m.add_fn_type(handle_ty, &[i32_ty, i8_ty, i32_ty, i32_ty, i32_ty]);
+    let heap_ty = m.add_fn_type(handle_ty, &[i32_ty, i32_ty, i1_ty]);
+    let ann_ty = m.add_fn_type(handle_ty, &[i32_ty, handle_ty, props_ty]);
+    let raw = matches!(form, Form::Raw(_) | Form::Heap);
+    let load_ty = if raw {
+        m.add_fn_type(ret_ty, &[i32_ty, handle_ty, i32_ty, i32_ty, i8_ty, i32_ty])
+    } else {
+        m.add_fn_type(ret_ty, &[i32_ty, handle_ty, i32_ty, i32_ty])
+    };
+    let mut store_params = vec![
+        i32_ty, handle_ty, i32_ty, i32_ty, elem_ty, elem_ty, elem_ty, elem_ty, i8_ty,
+    ];
+    if raw {
+        store_params.push(i32_ty);
+    }
+    let store_ty = m.add_fn_type(void_ty, &store_params);
+    let (load_name, store_name, load_op, store_op) = match form {
+        Form::Raw(_) | Form::Heap => (
+            format!("dx.op.rawBufferLoad.{suffix}"),
+            format!("dx.op.rawBufferStore.{suffix}"),
+            DXOP_RAW_BUFFER_LOAD,
+            DXOP_RAW_BUFFER_STORE,
+        ),
+        Form::Buffer => (
+            "dx.op.bufferLoad.i32".to_string(),
+            "dx.op.bufferStore.i32".to_string(),
+            DXOP_BUFFER_LOAD,
+            DXOP_BUFFER_STORE,
+        ),
+        Form::Typed => (
+            "xbox.TypedLoad.i32".to_string(),
+            "dx.op.bufferStore.i32".to_string(),
+            0,
+            DXOP_BUFFER_STORE,
+        ),
+    };
+    let ch_fn = m.add_function(ch_ty, true, Some("dx.op.createHandle"));
+    let heap_fn = m.add_function(heap_ty, true, Some("dx.op.createHandleFromHeap"));
+    let ann_fn = m.add_function(ann_ty, true, Some("dx.op.annotateHandle"));
+    let load_fn = m.add_function(load_ty, true, Some(&load_name));
+    let store_fn = m.add_function(store_ty, true, Some(&store_name));
+    let main = m.add_function(main_fn_ty, false, Some("main"));
+    m.set_entry_metadata(i32_ty, main.val_id, [1, 1, 1]);
+    m.set_resources_metadata(i32_ty, &[(1, "u0", 0, 0, 0, 1, RES_KIND_RAW_BUFFER)]);
+    // UAV bit, plus `IsGloballyCoherent` when asked for.
+    let word0 = 0x1000 | i64::from(RES_KIND_RAW_BUFFER) | if coherent { 0x4000 } else { 0 };
+    let c_w0 = m.add_const(i32_ty, ConstSpec::Int(word0));
+    let c_w1 = m.add_const(i32_ty, ConstSpec::Int(0));
+    let props = m.add_const(props_ty, ConstSpec::Aggregate(vec![c_w0, c_w1]));
+    let mut b = m.begin_body(main, 1);
+    let c0 = b.local_const(i32_ty, ConstSpec::Int(0));
+    let c_align = b.local_const(i32_ty, ConstSpec::Int(align));
+    let c_false = b.local_const(i1_ty, ConstSpec::Int(0));
+    let c_undef = b.local_const(i32_ty, ConstSpec::Undef);
+    let c_uav = b.local_const(i8_ty, ConstSpec::Int(1));
+    let mask = b.local_const(i8_ty, ConstSpec::Int(1));
+    let c_load = b.local_const(i32_ty, ConstSpec::Int(i64::from(load_op)));
+    let c_store = b.local_const(i32_ty, ConstSpec::Int(i64::from(store_op)));
+    let handle = if matches!(form, Form::Heap) {
+        let c218 = b.local_const(i32_ty, ConstSpec::Int(DXOP_CREATE_HANDLE_FROM_HEAP as i64));
+        let c216 = b.local_const(i32_ty, ConstSpec::Int(DXOP_ANNOTATE_HANDLE as i64));
+        let h = b.call(heap_fn.val_id, &[c218, c0, c_false], true).unwrap();
+        b.call(ann_fn.val_id, &[c216, h, props], true).unwrap()
+    } else {
+        let c57 = b.local_const(i32_ty, ConstSpec::Int(DXOP_CREATE_HANDLE as i64));
+        b.call(ch_fn.val_id, &[c57, c_uav, c0, c0, c0], true)
+            .unwrap()
+    };
+    let res = match form {
+        Form::Raw(_) | Form::Heap => b.call(
+            load_fn.val_id,
+            &[c_load, handle, c0, c_undef, mask, c_align],
+            true,
+        ),
+        _ => b.call(load_fn.val_id, &[c_load, handle, c0, c_undef], true),
+    }
+    .unwrap();
+    let x = b.extractval(res, 0);
+    let mut args = vec![c_store, handle, c0, c_undef, x, x, x, x, mask];
+    if raw {
+        args.push(c_align);
+    }
+    b.call(store_fn.val_id, &args, false);
+    b.ret_void();
+    m.attach(main, b);
+    let rs = if matches!(form, Form::Heap) {
+        NyrsRootSignature {
+            parameters: vec![RootParamMeta::ResourceHeap],
+            static_samplers: Vec::new(),
+        }
+    } else {
+        uav_root_sig()
+    };
+    compile_ok(&m.finish_compute(), Some(&rs))
+}
+
+#[test]
+fn globally_coherent_uav_accesses_are_volatile_and_others_stay_plain() {
+    let forms = [
+        Form::Raw(Elem::I32),
+        Form::Raw(Elem::F32),
+        Form::Raw(Elem::I64),
+        Form::Raw(Elem::I16),
+        Form::Raw(Elem::F16),
+        Form::Buffer,
+        Form::Typed,
+        Form::Heap,
+    ];
+    for form in forms {
+        for coherent in [true, false] {
+            let spv = copy_module(form, coherent);
+            let (loads, stores) = access_masks(&spv);
+            let want = if coherent { VOLATILE_ALIGNED } else { ALIGNED };
+            assert!(!loads.is_empty(), "{form:?}: no load");
+            assert!(
+                loads.iter().chain(&stores).all(|&m| m == want),
+                "{form:?} coherent={coherent}: {loads:?} {stores:?}"
+            );
+            // 16-bit stores are atomic compare-exchange loops, not OpStore.
+            let sub_dword = matches!(form, Form::Raw(Elem::I16 | Elem::F16));
+            assert_eq!(stores.is_empty(), sub_dword, "{form:?}: {stores:?}");
+            assert_eq!(spv, copy_module(form, coherent), "{form:?}: not repeatable");
+        }
+    }
+}
+
+/// `u0` (coherent when asked for) is read, `u1` (never coherent) is read and updated with
+/// `InterlockedAdd` and `InterlockedCompareExchange`, and the address read from `u0` is used
+/// for a load and a store by guest address.
+fn atomics_module(coherent: bool) -> Vec<u32> {
+    let mut m = ModuleBuilder::new();
+    if coherent {
+        m.coherent_uavs.push(0);
+    }
+    let void_ty = m.add_type(TypeSpec::Void);
+    let i8_ty = m.add_type(TypeSpec::Int(8));
+    let i32_ty = m.add_type(TypeSpec::Int(32));
+    let i64_ty = m.add_type(TypeSpec::Int(64));
+    let handle_ty = m.add_type(TypeSpec::Opaque);
+    let ret32 = m.add_type(TypeSpec::Struct(vec![
+        i32_ty, i32_ty, i32_ty, i32_ty, i32_ty,
+    ]));
+    let ret64 = m.add_type(TypeSpec::Struct(vec![
+        i64_ty, i64_ty, i64_ty, i64_ty, i32_ty,
+    ]));
+    let main_fn_ty = m.add_fn_type(void_ty, &[]);
+    let ch_ty = m.add_fn_type(handle_ty, &[i32_ty, i8_ty, i32_ty, i32_ty, i32_ty]);
+    let rl32_ty = m.add_fn_type(ret32, &[i32_ty, handle_ty, i32_ty, i32_ty, i8_ty, i32_ty]);
+    let rl64_ty = m.add_fn_type(ret64, &[i32_ty, handle_ty, i32_ty, i32_ty, i8_ty, i32_ty]);
+    let add_ty = m.add_fn_type(
+        i32_ty,
+        &[i32_ty, handle_ty, i32_ty, i32_ty, i32_ty, i32_ty, i32_ty],
+    );
+    let cas_ty = m.add_fn_type(
+        i32_ty,
+        &[i32_ty, handle_ty, i32_ty, i32_ty, i32_ty, i32_ty, i32_ty],
+    );
+    let gl_ty = m.add_fn_type(i32_ty, &[i32_ty, i64_ty, i32_ty, i32_ty]);
+    let gs_ty = m.add_fn_type(void_ty, &[i32_ty, i64_ty, i32_ty, i32_ty, i32_ty]);
+    let ch_fn = m.add_function(ch_ty, true, Some("dx.op.createHandle"));
+    let rl32_fn = m.add_function(rl32_ty, true, Some("dx.op.rawBufferLoad.i32"));
+    let rl64_fn = m.add_function(rl64_ty, true, Some("dx.op.rawBufferLoad.i64"));
+    let add_fn = m.add_function(add_ty, true, Some("dx.op.atomicBinOp.i32"));
+    let cas_fn = m.add_function(cas_ty, true, Some("dx.op.atomicCompareExchange.i32"));
+    let gl_fn = m.add_function(gl_ty, true, Some("xbox.global_load_dword_with_cache"));
+    let gs_fn = m.add_function(gs_ty, true, Some("xbox.global_store_dword_with_cache"));
+    let main = m.add_function(main_fn_ty, false, Some("main"));
+    m.set_entry_metadata(i32_ty, main.val_id, [1, 1, 1]);
+    m.set_resources_metadata(
+        i32_ty,
+        &[
+            (1, "u0", 0, 0, 0, 1, RES_KIND_RAW_BUFFER),
+            (1, "u1", 0, 1, 0, 1, RES_KIND_RAW_BUFFER),
+        ],
+    );
+    let mut b = m.begin_body(main, 1);
+    let c0 = b.local_const(i32_ty, ConstSpec::Int(0));
+    let c1 = b.local_const(i32_ty, ConstSpec::Int(1));
+    let c8 = b.local_const(i32_ty, ConstSpec::Int(8));
+    let c_undef = b.local_const(i32_ty, ConstSpec::Undef);
+    let c_uav = b.local_const(i8_ty, ConstSpec::Int(1));
+    let mask = b.local_const(i8_ty, ConstSpec::Int(1));
+    let c57 = b.local_const(i32_ty, ConstSpec::Int(DXOP_CREATE_HANDLE as i64));
+    let c139 = b.local_const(i32_ty, ConstSpec::Int(DXOP_RAW_BUFFER_LOAD as i64));
+    let c78 = b.local_const(i32_ty, ConstSpec::Int(DXOP_ATOMIC_BIN_OP as i64));
+    let c79 = b.local_const(i32_ty, ConstSpec::Int(DXOP_ATOMIC_COMPARE_EXCHANGE as i64));
+    let c356 = b.local_const(i32_ty, ConstSpec::Int(356));
+    let c360 = b.local_const(i32_ty, ConstSpec::Int(360));
+    let u0 = b
+        .call(ch_fn.val_id, &[c57, c_uav, c0, c0, c0], true)
+        .unwrap();
+    let u1 = b
+        .call(ch_fn.val_id, &[c57, c_uav, c1, c1, c0], true)
+        .unwrap();
+    let a = b
+        .call(rl64_fn.val_id, &[c139, u0, c0, c_undef, mask, c8], true)
+        .unwrap();
+    let addr = b.extractval(a, 0);
+    let p = b
+        .call(rl32_fn.val_id, &[c139, u1, c0, c_undef, mask, c8], true)
+        .unwrap();
+    let value = b.extractval(p, 0);
+    b.call(
+        add_fn.val_id,
+        &[c78, u1, c0, c0, c_undef, c_undef, value],
+        true,
+    );
+    b.call(
+        cas_fn.val_id,
+        &[c79, u1, c0, c_undef, c_undef, c0, value],
+        true,
+    );
+    let g = b
+        .call(gl_fn.val_id, &[c356, addr, c_undef, c_undef], true)
+        .unwrap();
+    b.call(gs_fn.val_id, &[c360, addr, g, c_undef, c_undef], false);
+    b.ret_void();
+    m.attach(main, b);
+    let rs = NyrsRootSignature {
+        parameters: vec![
+            RootParamMeta::Uav {
+                shader_register: 0,
+                register_space: 0,
+            },
+            RootParamMeta::Uav {
+                shader_register: 1,
+                register_space: 0,
+            },
+        ],
+        static_samplers: Vec::new(),
+    };
+    compile_ok(&m.finish_compute(), Some(&rs))
+}
+
+#[test]
+fn coherent_protocol_orders_atomics_and_leaves_plain_and_global_accesses_alone() {
+    for coherent in [true, false] {
+        let spv = atomics_module(coherent);
+        let (loads, stores) = access_masks(&spv);
+        // Only the two words of the i64 read from `u0` are volatile.
+        assert_eq!(
+            loads.iter().filter(|&&m| m == VOLATILE_ALIGNED).count(),
+            if coherent { 2 } else { 0 },
+            "{loads:?}"
+        );
+        assert!(stores.iter().all(|&m| m == ALIGNED), "{stores:?}");
+        let k = constants(&spv);
+        let insts = iter_spv(&spv);
+        // The guest-address helper has atomics of its own ahead of the shader body.
+        let add = insts
+            .iter()
+            .rev()
+            .find(|i| i.op == OP_ATOMIC_I_ADD)
+            .unwrap();
+        let cas = insts
+            .iter()
+            .find(|i| i.op == OP_ATOMIC_COMPARE_EXCHANGE)
+            .unwrap();
+        let (sem, unequal) = if coherent { (0x848, 0x842) } else { (0, 0) };
+        assert_eq!(k[&add.ops[4]], sem);
+        assert_eq!(k[&cas.ops[4]], sem);
+        assert_eq!(k[&cas.ops[5]], unequal);
+    }
+}
+
+fn barrier_module(mode: u32) -> Vec<u32> {
+    let mut m = ModuleBuilder::new();
+    let void_ty = m.add_type(TypeSpec::Void);
+    let i32_ty = m.add_type(TypeSpec::Int(32));
+    let main_fn_ty = m.add_fn_type(void_ty, &[]);
+    let bar_ty = m.add_fn_type(void_ty, &[i32_ty, i32_ty]);
+    let bar_fn = m.add_function(bar_ty, true, Some("dx.op.barrier"));
+    let main = m.add_function(main_fn_ty, false, Some("main"));
+    m.set_entry_metadata(i32_ty, main.val_id, [8, 1, 1]);
+    let mut b = m.begin_body(main, 1);
+    let c80 = b.local_const(i32_ty, ConstSpec::Int(DXOP_BARRIER as i64));
+    let c_mode = b.local_const(i32_ty, ConstSpec::Int(i64::from(mode)));
+    b.call(bar_fn.val_id, &[c80, c_mode], false);
+    b.ret_void();
+    m.attach(main, b);
+    compile_ok(&m.finish_compute(), Some(&uav_root_sig()))
+}
+
+#[test]
+fn barrier_without_thread_group_sync_is_a_memory_barrier() {
+    // (mode, synchronizes the group, memory scope, semantics)
+    let cases = [
+        (2, false, 1, 0x848),
+        (10, false, 1, 0x948),
+        (8, false, 2, 0x108),
+        (4, false, 2, 0x848),
+        (9, true, 2, 0x108),
+        (3, true, 1, 0x848),
+        (11, true, 1, 0x948),
+    ];
+    for (mode, sync, mem_scope, sem) in cases {
+        let spv = barrier_module(mode);
+        let k = constants(&spv);
+        let insts = iter_spv(&spv);
+        assert_eq!(
+            count_op(&insts, OP_CONTROL_BARRIER),
+            usize::from(sync),
+            "{mode}"
+        );
+        assert_eq!(
+            count_op(&insts, OP_MEMORY_BARRIER),
+            usize::from(!sync),
+            "{mode}"
+        );
+        let inst = insts
+            .iter()
+            .find(|i| i.op == OP_CONTROL_BARRIER || i.op == OP_MEMORY_BARRIER)
+            .unwrap();
+        let ops = &inst.ops[usize::from(sync)..];
+        assert_eq!((k[&ops[0]], k[&ops[1]]), (mem_scope, sem), "{mode}");
+    }
+}
+
+fn texture_module(coherent: bool) -> Vec<u32> {
+    let mut m = ModuleBuilder::new();
+    if coherent {
+        m.coherent_uavs.push(0);
+    }
+    let void_ty = m.add_type(TypeSpec::Void);
+    let i8_ty = m.add_type(TypeSpec::Int(8));
+    let i32_ty = m.add_type(TypeSpec::Int(32));
+    let f32_ty = m.add_type(TypeSpec::Float);
+    let handle_ty = m.add_type(TypeSpec::Opaque);
+    let ret_ty = m.add_type(TypeSpec::Struct(vec![
+        f32_ty, f32_ty, f32_ty, f32_ty, i32_ty,
+    ]));
+    let main_fn_ty = m.add_fn_type(void_ty, &[]);
+    let ch_ty = m.add_fn_type(handle_ty, &[i32_ty, i8_ty, i32_ty, i32_ty, i32_ty]);
+    let tl_ty = m.add_fn_type(
+        ret_ty,
+        &[
+            i32_ty, handle_ty, i32_ty, i32_ty, i32_ty, i32_ty, i32_ty, i32_ty, i32_ty,
+        ],
+    );
+    let ts_ty = m.add_fn_type(
+        void_ty,
+        &[
+            i32_ty, handle_ty, i32_ty, i32_ty, i32_ty, f32_ty, f32_ty, f32_ty, f32_ty, i8_ty,
+        ],
+    );
+    let ch_fn = m.add_function(ch_ty, true, Some("dx.op.createHandle"));
+    let tl_fn = m.add_function(tl_ty, true, Some("dx.op.textureLoad.f32"));
+    let ts_fn = m.add_function(ts_ty, true, Some("dx.op.textureStore.f32"));
+    let main = m.add_function(main_fn_ty, false, Some("main"));
+    m.set_entry_metadata(i32_ty, main.val_id, [1, 1, 1]);
+    m.set_resources_metadata(i32_ty, &[(1, "u0", 0, 0, 0, 1, RES_KIND_TEXTURE_2D)]);
+    let mut b = m.begin_body(main, 1);
+    let c0 = b.local_const(i32_ty, ConstSpec::Int(0));
+    let c_uav = b.local_const(i8_ty, ConstSpec::Int(1));
+    let mask = b.local_const(i8_ty, ConstSpec::Int(0xF));
+    let c_undef = b.local_const(i32_ty, ConstSpec::Undef);
+    let c57 = b.local_const(i32_ty, ConstSpec::Int(DXOP_CREATE_HANDLE as i64));
+    let c66 = b.local_const(i32_ty, ConstSpec::Int(DXOP_TEXTURE_LOAD as i64));
+    let c67 = b.local_const(i32_ty, ConstSpec::Int(DXOP_TEXTURE_STORE as i64));
+    let h = b
+        .call(ch_fn.val_id, &[c57, c_uav, c0, c0, c0], true)
+        .unwrap();
+    let t = b
+        .call(
+            tl_fn.val_id,
+            &[c66, h, c0, c0, c0, c_undef, c_undef, c_undef, c_undef],
+            true,
+        )
+        .unwrap();
+    let x = b.extractval(t, 0);
+    b.call(
+        ts_fn.val_id,
+        &[c67, h, c0, c0, c_undef, x, x, x, x, mask],
+        false,
+    );
+    b.ret_void();
+    m.attach(main, b);
+    let rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Table {
+            shader_register: 0,
+            register_space: 0,
+            ranges: vec![TableRange {
+                kind: DescriptorKind::UnorderedAccessView,
+                count: 1,
+            }],
+        }],
+        static_samplers: Vec::new(),
+    };
+    compile_ok(&m.finish_compute(), Some(&rs))
+}
+
+#[test]
+fn globally_coherent_texture_uav_marks_the_image_array_once() {
+    for coherent in [true, false] {
+        let spv = texture_module(coherent);
+        let marked = iter_spv(&spv)
+            .iter()
+            .filter(|i| i.op == OP_DECORATE && i.ops[1] == DEC_COHERENT)
+            .count();
+        assert_eq!(marked, usize::from(coherent));
+    }
+}
+
+/// The program the lavapipe spin-wait test runs: every access to its coherent
+/// flag buffer is volatile, so the loop reloads the flag, and the fence without
+/// a thread group sync is not a control barrier.
+#[test]
+fn spin_wait_fixture_reloads_the_flag_and_fences_without_a_control_barrier() {
+    let spv = compile_ok(
+        include_bytes!("fixtures/spin_wait_cs_6_0.dxil"),
+        Some(&NyrsRootSignature {
+            parameters: vec![RootParamMeta::Uav {
+                shader_register: 0,
+                register_space: 0,
+            }],
+            static_samplers: Vec::new(),
+        }),
+    );
+    let (loads, stores) = access_masks(&spv);
+    assert!(!loads.is_empty() && !stores.is_empty());
+    assert!(loads.iter().chain(&stores).all(|&mask| mask == 3));
+    let insts = iter_spv(&spv);
+    assert_eq!(count_op(&insts, 224), 1, "only the group sync");
+    assert_eq!(count_op(&insts, 225), 1, "the fence without sync");
 }

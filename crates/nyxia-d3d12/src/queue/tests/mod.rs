@@ -6964,6 +6964,8 @@ mod issue_1038_tests {
             let host: Arc<dyn HostGpu> = host_impl.clone();
             let (queue, cl, _rs, _pso, device_timeline, _buf_reaper) =
                 build_replay_va_fixture(&host);
+            // Recording submitted the zeroing of the sink's miss record; count from here.
+            host_impl.submit_count.store(0, Ordering::Release);
             // Pass `cl` twice to force replay (producing `pending_replay_va_uploads`) AND split compute
             // chunking (`chunk_size == 1`).
             let ptrs: [*mut c_void; 2] = [cl.as_void_ptr(), cl.as_void_ptr()];
@@ -7002,6 +7004,7 @@ mod issue_1038_tests {
             let host: Arc<dyn HostGpu> = host_impl.clone();
             let (queue, cl, _rs, _pso, device_timeline, _buf_reaper) =
                 build_replay_va_fixture(&host);
+            host_impl.submit_count.store(0, Ordering::Release);
             let ptrs: [*mut c_void; 2] = [cl.as_void_ptr(), cl.as_void_ptr()];
             unsafe { queue_execute_command_lists(queue.as_void_ptr(), 2, ptrs.as_ptr()) };
 

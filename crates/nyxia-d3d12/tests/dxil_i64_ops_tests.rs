@@ -1430,8 +1430,11 @@ fn i64_full_pipeline_raw_load_arith_global_store_validates() {
     assert!(insts.iter().any(|i| i.op == OP_MEMORY_MODEL
         && i.ops == [ADDR_MODEL_PHYSICAL_STORAGE_BUFFER_64, MEM_MODEL_GLSL450]));
     assert_eq!(count_u32_carry_structs(&insts), 1);
+    let main_id = insts.iter().find(|i| i.op == 15).expect("entry point").ops[1];
     let aligned_stores = insts
         .iter()
+        .skip_while(|i| !(i.op == 54 && i.ops[1] == main_id))
+        .take_while(|i| i.op != 56)
         .filter(|i| {
             i.op == OP_STORE
                 && i.ops.get(2) == Some(&MEM_ACCESS_ALIGNED)

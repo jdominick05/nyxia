@@ -370,6 +370,12 @@ fn parse_fssm_image(
     let computed_end = code_off
         .checked_add(code_size)
         .ok_or(ShaderBridgeError::Malformed("FSSM code range overflow"))?;
+    let code_end = if code_end != computed_end && has_no_binding_table(raw, code_off, computed_end)
+    {
+        computed_end
+    } else {
+        code_end
+    };
     if computed_end != code_end {
         maybe_emit_fssm_hdr_diag(
             stage,
@@ -412,6 +418,25 @@ fn parse_fssm_image(
         table1,
         isa: isa.to_vec(),
     })
+}
+
+/// Whether the header says that the shader binds nothing. Every other image stores the end of
+/// its code at `+0xE8`, where its binding table starts; a shader without bindings has no table and
+/// leaves that 64-bit field unset, as it does the user-data offset, and counts no entries. The
+/// code must still end in its `s_code_end` pad.
+pub(super) fn has_no_binding_table(raw: &[u8], code_off: usize, computed_end: usize) -> bool {
+    if code_off < FSSM_USER_DATA_HEADER_BYTES || raw.len() < FSSM_USER_DATA_HEADER_BYTES {
+        return false;
+    }
+    let unset = [0xE8, 0xEC, 0xF0, 0xF4]
+        .into_iter()
+        .all(|at| read_u32_le(raw, at) == FSSM_NO_USER_DATA_OFFSET);
+    unset
+        && read_u32_le(raw, FSSM_T1_COUNT_OFFSET) == 0
+        && read_u32_le(raw, 0xFC) == 0
+        && raw
+            .get(computed_end..computed_end.saturating_add(FSSM_TABLE1_CODE_END_BYTES))
+            .is_some_and(|pad| pad.chunks_exact(4).all(|w| w == S_CODE_END.to_le_bytes()))
 }
 
 /// Minimum raw SGPR index accepted in `FSSM` Table 1 for `ShaderStage::Mesh`.
@@ -1032,15 +1057,21 @@ pub(super) fn compute_lds_bytes(
     program: &ir::Program,
     rsrc2_lds_bytes: u32,
 ) -> Result<u32, ShaderBridgeError> {
-    let has_lds = program
+    let ds_names: Vec<&str> = program
         .blocks
         .iter()
         .flat_map(|b| &b.insts)
-        .any(|inst| matches!(inst.fields, Fields::Ds { .. }));
-    if !has_lds {
+        .filter(|inst| matches!(inst.fields, Fields::Ds { .. }))
+        .map(|inst| inst.name())
+        .collect();
+    if ds_names.is_empty() {
         Ok(0)
     } else if rsrc2_lds_bytes == 0 {
-        Ok(COMPUTE_LDS_FALLBACK_BYTES)
+        if ds_names.iter().all(|name| is_lane_only_ds(name)) {
+            Ok(0)
+        } else {
+            Ok(COMPUTE_LDS_FALLBACK_BYTES)
+        }
     } else if rsrc2_lds_bytes <= MAX_COMPUTE_LDS_BYTES {
         Ok(rsrc2_lds_bytes)
     } else {

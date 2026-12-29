@@ -21,6 +21,11 @@ use super::bvh_telemetry::{
 pub(crate) const SESSION_SAMPLE_BATCHES: u32 = 16;
 /// Instrumented batches of each kind sampled after a frame capture starts.
 pub(crate) const CAPTURE_SAMPLE_BATCHES: u32 = 32;
+/// Reads of a capture's baseline tried before its window is given up. Each can wait the whole
+/// readback timeout, and readback ends for good after
+/// [`MAX_TIMED_OUT_WAITS`](super::bvh_telemetry::MAX_TIMED_OUT_WAITS) of those, so this stays
+/// below it.
+pub(crate) const CAPTURE_BASELINE_ATTEMPTS: u32 = 3;
 /// Most distinct shaders remembered per command list and per batch.
 const MAX_TELEMETRY_SHADERS: usize = 16;
 
@@ -81,8 +86,9 @@ pub(super) struct CounterSampler {
     batches: u64,
     /// Instrumented batches since the last sample that have no line of their own.
     unsampled: u64,
-    /// A capture started but its baseline could not be read; try once more.
-    retry_capture_baseline: bool,
+    /// Failed reads of the current capture's baseline while another is due at the next
+    /// instrumented batch; 0 when none is.
+    failed_baselines: u32,
 }
 
 impl Default for CounterSampler {
@@ -94,7 +100,7 @@ impl Default for CounterSampler {
             pending: 0,
             batches: 0,
             unsampled: 0,
-            retry_capture_baseline: false,
+            failed_baselines: 0,
         }
     }
 }
@@ -154,8 +160,22 @@ impl SampleSlot<'_> {
         );
         sampler.previous = current;
         sampler.unsampled = 0;
-        line
+        drop(sampler);
+        if shaders.iter().any(|s| s.bvh) {
+            with_lines(line, self.buffer.sample_rays(self.phase, self.batch))
+        } else {
+            line
+        }
     }
+}
+
+/// `first` followed by `more`, one per line.
+fn with_lines(first: String, more: Vec<String>) -> String {
+    more.into_iter().fold(first, |mut text, line| {
+        text.push('\n');
+        text.push_str(&line);
+        text
+    })
 }
 
 impl BvhTelemetryBuffer {
@@ -176,8 +196,12 @@ impl BvhTelemetryBuffer {
         if !self.has_allocated_host_resources() {
             return None;
         }
-        let retry = std::mem::take(&mut self.sampler().retry_capture_baseline);
-        if retry && let Some(line) = self.read_capture_baseline() {
+        // Taken while it is tried, so that only one submitting thread tries it.
+        let failed = std::mem::take(&mut self.sampler().failed_baselines);
+        if failed > 0 {
+            let line = self
+                .read_capture_baseline()
+                .unwrap_or_else(|| self.note_failed_baseline(failed + 1));
             eprintln!("{line}");
         }
         let mut sampler = self.sampler();
@@ -204,24 +228,44 @@ impl BvhTelemetryBuffer {
     }
 
     /// Open the capture sampling window from a baseline of everything counted so far. Without a
-    /// baseline the window stays shut, and the next instrumented batch tries once more.
+    /// baseline the window stays shut, and the following instrumented batches try again, up to
+    /// [`CAPTURE_BASELINE_ATTEMPTS`] reads in all.
     pub(crate) fn begin_capture_sampling(&self) -> Option<String> {
         if !self.has_allocated_host_resources() {
             return None;
         }
         // A window still open from an earlier capture must not run on into this one.
-        self.sampler().capture_left = [0; 2];
-        Some(self.read_capture_baseline().unwrap_or_else(|| {
-            self.sampler().retry_capture_baseline = true;
-            "[nyxia-rt-validate] bvh_counter_delta phase=capture_start unread=baseline_read_failed (retrying once at the next instrumented batch)".to_string()
-        }))
+        {
+            let mut sampler = self.sampler();
+            sampler.capture_left = [0; 2];
+            sampler.failed_baselines = 0;
+        }
+        Some(
+            self.read_capture_baseline()
+                .unwrap_or_else(|| self.note_failed_baseline(1)),
+        )
+    }
+
+    /// Record that read number `attempt` of a capture's baseline failed, and describe what
+    /// happens next.
+    fn note_failed_baseline(&self, attempt: u32) -> String {
+        let line = format!(
+            "[nyxia-rt-validate] bvh_counter_delta phase=capture_start unread=baseline_read_failed attempt={attempt}/{CAPTURE_BASELINE_ATTEMPTS}"
+        );
+        if attempt < CAPTURE_BASELINE_ATTEMPTS {
+            self.sampler().failed_baselines = attempt;
+            format!("{line} (retrying at the next instrumented batch)")
+        } else {
+            format!("{line} gave_up: this capture gets no counter window and no new rays")
+        }
     }
 
     fn read_capture_baseline(&self) -> Option<String> {
-        let current = self.readback()?;
+        // The capture gets its own miss samples: the rings are emptied as they are read.
+        let current = self.readback_and_rearm()?;
         let mut sampler = self.sampler();
         sampler.capture_left = [CAPTURE_SAMPLE_BATCHES; 2];
-        sampler.retry_capture_baseline = false;
+        sampler.failed_baselines = 0;
         let line = format_counter_delta(
             "capture_start",
             sampler.batches,
@@ -232,8 +276,12 @@ impl BvhTelemetryBuffer {
             &current,
         );
         sampler.previous = current;
+        sampler.previous.fva_miss_sample_count = 0;
         sampler.unsampled = 0;
-        Some(line)
+        let batch = sampler.batches;
+        drop(sampler);
+        // The capture gets its own rays too.
+        Some(with_lines(line, self.rearm_rays_for_capture(batch)))
     }
 }
 
@@ -253,7 +301,15 @@ fn format_miss_sample(sample: &FvaMissSample) -> String {
     } else {
         format!("va_low12=0x{:03x}", sample.guest_va & 0xFFF)
     };
-    format!("{}:{}:{place}", sample.kind_name(), sample.access_bytes)
+    format!(
+        "{}:{}:{}:{place}:tag={:08x}:pso_hash={}:site={}",
+        sample.path.name(),
+        sample.kind_name(),
+        sample.access_bytes,
+        sample.shader_tag,
+        super::bvh_telemetry::resolve_shader_tag(sample.shader_tag),
+        sample.site
+    )
 }
 
 /// One `bvh_counter_delta` line: the change of every counter between two snapshots, running box
@@ -300,6 +356,12 @@ fn format_counter_delta(
         .collect::<Vec<_>>()
         .join(",");
     let _ = write!(line, " new_miss_samples=[{new_samples}]");
+    let misses = current.fva_path_misses;
+    let _ = write!(
+        line,
+        " path_misses_since_rearm=[dxil_read={},dxil_write={},fssm_read={},fssm_write={}]",
+        misses.dxil_read, misses.dxil_write, misses.fssm_read, misses.fssm_write
+    );
     line
 }
 
@@ -336,14 +398,21 @@ mod tests {
             ..BvhTelemetrySnapshot::default()
         };
         current.fva_miss_samples[0] = FvaMissSample {
+            path: crate::rt_control::FvaSamplePath::Dxil,
             guest_va: 0x40,
             kind: FVA_MISS_KIND_NONZERO_READ_MISS,
             access_bytes: 4,
+            site: 3,
+            shader_tag: 0x0BAD_F00D,
         };
+        current.fva_path_misses.fssm_read = 12;
         current.fva_miss_samples[1] = FvaMissSample {
+            path: crate::rt_control::FvaSamplePath::Fssm,
             guest_va: 0x7_1234_5678,
             kind: FVA_MISS_KIND_NONZERO_READ_MISS,
             access_bytes: 8,
+            site: 7,
+            shader_tag: 0x0BAD_F00D,
         };
         let line = format_counter_delta(
             "capture",
@@ -360,8 +429,8 @@ mod tests {
         assert!(line.contains(" box_miss_slab=40 fva_read_misses=43 "));
         assert!(line.contains(" fva_null_read_misses=3 total_box_tests=140 total_box_hits=0 "));
         assert!(line.ends_with(
-            "new_miss_samples=[nonzero_read_miss:4:null+0x40,nonzero_read_miss:8:va_low12=0x678]"
-        ));
+            "new_miss_samples=[dxil:nonzero_read_miss:4:null+0x40:tag=0badf00d:pso_hash=unknown:site=3,fssm:nonzero_read_miss:8:va_low12=0x678:tag=0badf00d:pso_hash=unknown:site=7] path_misses_since_rearm=[dxil_read=0,dxil_write=0,fssm_read=12,fssm_write=0]"
+        ), "{line}");
         assert!(!line.contains("12345678"), "no raw guest address");
     }
 

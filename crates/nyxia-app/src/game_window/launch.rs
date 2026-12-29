@@ -157,7 +157,9 @@ fn snapshot_pre_stop_rt_diagnostics(read_gpu_counters: bool) -> PreStopRtDiagnos
     let bvh_telemetry = read_gpu_counters
         .then(nyxia_d3d12::snapshot_global_bvh_telemetry)
         .flatten()
-        .map(crate::boot_summary::BvhTelemetrySummary::from_snapshot);
+        .map(|snap| {
+            crate::boot_summary::BvhTelemetrySummary::from_snapshot(snap).with_sampled_rays()
+        });
     let bvh_val_snap = nyxia_d3d12::snapshot_global_bvh_validation();
     let bvh_validation = (!bvh_val_snap.is_empty() || nyxia_d3d12::rt_diag_validate_env_enabled())
         .then(|| crate::boot_summary::BvhValidationSummary::from_snapshot(&bvh_val_snap));

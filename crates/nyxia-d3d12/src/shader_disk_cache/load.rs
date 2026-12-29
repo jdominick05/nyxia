@@ -17,11 +17,12 @@ use super::format::{
     BUCKET_FLAG_BVH, BUCKET_INDEX_MASK, ChunkDirEntry, DECOMPRESS_SCRATCH_BYTES,
     INLINE_SAMPLER_RECORD_BYTES, MAX_CACHED_ERROR_MSG_BYTES, MAX_FAILURE_LABEL_BYTES,
     MAX_GFX10_OFFSET_HEX_DIGITS, MAX_INLINE_STATIC_SAMPLERS, MAX_INTERNED_FAILURE_LABELS,
-    MAX_SHADER_CACHE_BYTES, MAX_SHADER_CACHE_UNCOMPRESSED_BYTES, SHADER_CACHE_FORMAT_VERSION,
-    SHADER_CACHE_HEADER_LEN, SHADER_CACHE_MAGIC, ShaderDiskCacheLoadOutcome,
-    ShaderDiskCacheLoadStatus, TAG_COMPILED, TAG_EXCEEDED_BUDGET, TAG_FAILED,
-    V5_CHUNK_DIR_ENTRY_LEN, WAL_CHUNK_HEADER_LEN, is_valid_cache_file_path, parse_chunk_dir_entry,
-    parse_header_v5, parse_wal_header, sibling_shader_cache_wal_path,
+    MAX_SHADER_CACHE_BYTES, MAX_SHADER_CACHE_UNCOMPRESSED_BYTES, REFUSAL_IDENTITY_BYTES,
+    SHADER_CACHE_FORMAT_VERSION, SHADER_CACHE_HEADER_LEN, SHADER_CACHE_MAGIC,
+    ShaderDiskCacheLoadOutcome, ShaderDiskCacheLoadStatus, TAG_COMPILED, TAG_EXCEEDED_BUDGET,
+    TAG_EXCEEDED_BUDGET_BY, TAG_FAILED, TAG_FAILED_BY, V5_CHUNK_DIR_ENTRY_LEN,
+    WAL_CHUNK_HEADER_LEN, is_valid_cache_file_path, parse_chunk_dir_entry, parse_header_v5,
+    parse_wal_header, refusal_identity, sibling_shader_cache_wal_path,
 };
 
 /// Opt-in diagnostic environment variable that skips loading persisted `TAG_FAILED`
@@ -254,6 +255,13 @@ pub(super) fn load_shader_cache_from_path_with_caps_and_fps_and_bvh_epoch_and_re
         }
     }
 
+    if counts.stale_refusals > 0 {
+        eprintln!(
+            "[nyxia-spvcache] dropped refusals of another translator build: {}",
+            counts.stale_refusals
+        );
+    }
+
     if retry_negative && counts.skipped_failed > 0 {
         eprintln!(
             "[nyxia-spvcache] {DIAG_RETRY_NEGATIVE_SHADERS_ENV}=1 skipped_failed={}",
@@ -288,6 +296,7 @@ struct EntryCounts {
     exceeded_budget: u64,
     failed: u64,
     skipped_failed: usize,
+    stale_refusals: u64,
     loaded_by_bucket: [u64; TRANSLATOR_BUCKET_COUNT],
     dropped_by_bucket: [u64; TRANSLATOR_BUCKET_COUNT],
 }
@@ -320,6 +329,11 @@ impl EntryCounts {
     fn drop_entry(&mut self, bucket: TranslatorBucket) {
         let b = bucket.as_usize();
         self.dropped_by_bucket[b] = self.dropped_by_bucket[b].saturating_add(1);
+    }
+
+    fn drop_stale(&mut self, bucket: TranslatorBucket) {
+        self.stale_refusals = self.stale_refusals.saturating_add(1);
+        self.drop_entry(bucket);
     }
 
     fn skip_failed(&mut self) {
@@ -525,6 +539,7 @@ fn replay_wal_file(
             match entry {
                 DecodedEntry::Keep(e) => insert_counting(map, counts, key, e),
                 DecodedEntry::Drop(bucket) => counts.drop_entry(bucket),
+                DecodedEntry::Stale(bucket) => counts.drop_stale(bucket),
                 // Skipping a WAL `TAG_FAILED` entry preserves any base `Compiled` or
                 // `ExceededBudget` entry for the same key.
                 DecodedEntry::SkipFailed => counts.skip_failed(),
@@ -627,6 +642,8 @@ type DecodedBase = (
 enum DecodedEntry {
     Keep(CachedShaderEntry),
     Drop(TranslatorBucket),
+    /// A refusal that another build made.
+    Stale(TranslatorBucket),
     SkipFailed,
 }
 
@@ -848,6 +865,7 @@ fn decode_v5_bytes_with_caps(
                     insert_counting(&mut map, &mut counts, key, entry);
                 }
                 DecodedEntry::Drop(bucket) => counts.drop_entry(bucket),
+                DecodedEntry::Stale(bucket) => counts.drop_stale(bucket),
                 DecodedEntry::SkipFailed => counts.skip_failed(),
             }
         }
@@ -1033,24 +1051,38 @@ fn decode_chunk_entries(
                     DecodedEntry::Drop(bucket)
                 }
             }
-            TAG_EXCEEDED_BUDGET => {
+            TAG_EXCEEDED_BUDGET | TAG_EXCEEDED_BUDGET_BY => {
+                let current = tag == TAG_EXCEEDED_BUDGET_BY && {
+                    let Ok(identity) = cur.read_bytes(REFUSAL_IDENTITY_BYTES) else {
+                        return Err(ShaderDiskCacheLoadStatus::Corrupt);
+                    };
+                    identity == refusal_identity(bucket)
+                };
                 let Ok(word_count_u64) = cur.read_u64() else {
                     return Err(ShaderDiskCacheLoadStatus::Corrupt);
                 };
                 let Ok(word_count) = usize::try_from(word_count_u64) else {
                     return Err(ShaderDiskCacheLoadStatus::Corrupt);
                 };
-                if keep {
+                if !keep {
+                    DecodedEntry::Drop(bucket)
+                } else if !current {
+                    DecodedEntry::Stale(bucket)
+                } else {
                     DecodedEntry::Keep(CachedShaderEntry::ExceededBudget {
                         bucket,
                         is_bvh,
                         word_count,
                     })
-                } else {
-                    DecodedEntry::Drop(bucket)
                 }
             }
-            TAG_FAILED => {
+            TAG_FAILED | TAG_FAILED_BY => {
+                let current = tag == TAG_FAILED_BY && {
+                    let Ok(identity) = cur.read_bytes(REFUSAL_IDENTITY_BYTES) else {
+                        return Err(ShaderDiskCacheLoadStatus::Corrupt);
+                    };
+                    identity == refusal_identity(bucket)
+                };
                 let Ok(kind_raw) = cur.read_u8() else {
                     return Err(ShaderDiskCacheLoadStatus::Corrupt);
                 };
@@ -1070,14 +1102,14 @@ fn decode_chunk_entries(
                 let Ok(message) = std::str::from_utf8(msg_bytes) else {
                     return Err(ShaderDiskCacheLoadStatus::Corrupt);
                 };
-                if keep {
-                    if retry_negative {
-                        DecodedEntry::SkipFailed
-                    } else {
-                        DecodedEntry::Keep(recover_failed_entry(bucket, is_bvh, kind, message))
-                    }
-                } else {
+                if !keep {
                     DecodedEntry::Drop(bucket)
+                } else if !current {
+                    DecodedEntry::Stale(bucket)
+                } else if retry_negative {
+                    DecodedEntry::SkipFailed
+                } else {
+                    DecodedEntry::Keep(recover_failed_entry(bucket, is_bvh, kind, message))
                 }
             }
             _ => return Err(ShaderDiskCacheLoadStatus::Corrupt),

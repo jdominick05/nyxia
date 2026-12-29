@@ -110,7 +110,9 @@ pub use owner::{
     ShadowChunk, ShadowResolveError, ShadowVaOverride, SyntheticCanaryCheck,
     try_query_shadowed_guest_va, verify_synthetic_canary_span,
 };
-pub(crate) use owner::{RtBuilderSubrange, push_or_merge_mutating_subrange};
+pub(crate) use owner::{
+    RtBuilderSubrange, push_or_merge_mutating_subrange, try_query_shadow_owned_va,
+};
 #[cfg(test)]
 pub(crate) use ownership::hash_page_bytes;
 pub use ownership::{

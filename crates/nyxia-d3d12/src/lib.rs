@@ -71,6 +71,7 @@ pub mod skip_ledger;
 pub(crate) mod spirv_mesh_compact;
 pub(crate) mod spirv_module;
 pub(crate) mod spirv_rt_adapt;
+mod submit_log;
 pub mod trace;
 pub mod types;
 pub mod xbox_device;
@@ -132,29 +133,30 @@ pub use renderdoc::{
     register_renderdoc_vulkan_target,
 };
 pub use rt_control::{
-    BVH_TELEMETRY_BINDING_DWORDS, BVH_TELEMETRY_BUFFER_BYTES, BVH_TELEMETRY_COUNTER_COUNT,
-    BvhTelemetryBuffer, BvhTelemetrySnapshot, BvhTraversalValidateSnapshot, BvhValidationSnapshot,
+    BVH_RAY_SAMPLE_OFFSET, BVH_TELEMETRY_BINDING_DWORDS, BVH_TELEMETRY_BUFFER_BYTES,
+    BVH_TELEMETRY_COUNTER_COUNT, BvhRayRecord, BvhRayReport, BvhRaySummary, BvhTelemetryBuffer,
+    BvhTelemetrySnapshot, BvhTraversalValidateSnapshot, BvhValidationSnapshot,
     DEFAULT_RT_TIMESTAMP_RING_SLOTS, DIAG_PSB_UMA_MODE_ENV, DiagPsbUmaMode,
     FVA_MISS_KIND_NONZERO_READ_MISS, FVA_MISS_KIND_UNMAPPED_WRITE_MISS,
-    FVA_MISS_KIND_WP_DROPPED_WRITE, FVA_TELEMETRY_OFFSET_ALL_READ_MISSES,
-    FVA_TELEMETRY_OFFSET_NULL_READ_MISSES, FVA_TELEMETRY_OFFSET_READ_SAMPLE_CURSOR,
-    FVA_TELEMETRY_OFFSET_SAMPLE_CURSOR, FVA_TELEMETRY_OFFSET_SAMPLES_BASE,
-    FVA_TELEMETRY_OFFSET_WP_DROPPED_WRITES, FVA_TELEMETRY_OFFSET_WRITE_MISSES_UNMAPPED,
-    FVA_TELEMETRY_OFFSET_WRITE_SAMPLE_CURSOR, FVA_TELEMETRY_OFFSET_WRITE_SAMPLES_BASE,
-    FVA_TELEMETRY_SAMPLE_COUNT, FVA_TELEMETRY_SAMPLE_STRIDE, FVA_TELEMETRY_SUBRING_COUNT,
-    FvaMissSample, GANTRY_BVH_TELEMETRY_BUFFER_BYTES, GANTRY_BVH_TELEMETRY_COUNTER_COUNT,
+    FVA_MISS_KIND_WP_DROPPED_WRITE, FVA_SAMPLE_BUCKETS, FVA_TELEMETRY_OFFSET_ALL_READ_MISSES,
+    FVA_TELEMETRY_OFFSET_NULL_READ_MISSES, FVA_TELEMETRY_OFFSET_SAMPLE_CURSORS,
+    FVA_TELEMETRY_OFFSET_SAMPLES_BASE, FVA_TELEMETRY_OFFSET_WP_DROPPED_WRITES,
+    FVA_TELEMETRY_OFFSET_WRITE_MISSES_UNMAPPED, FVA_TELEMETRY_SAMPLE_COUNT,
+    FVA_TELEMETRY_SAMPLE_STRIDE, FVA_TELEMETRY_SUBRING_COUNT, FvaMissSample, FvaPathMisses,
+    FvaSamplePath, GANTRY_BVH_TELEMETRY_BUFFER_BYTES, GANTRY_BVH_TELEMETRY_COUNTER_COUNT,
     GuestBvhReader, MAX_BLAS_NODES, MAX_BLAS_WALKS, MAX_TLAS_NODES, MAX_TRAVERSAL_ROOTS,
-    MAX_VALIDATE_READBACK_BYTES, RT_ALLOW_PSO_ENV, RT_BVH_TELEMETRY_ENV, RT_DENY_PSO_ENV,
-    RT_DIAG_VALIDATE_ENV, RT_STAGE_ENV, RT_TIMESTAMP_TOP_PSOS_LIMIT, RT_TIMESTAMPS_ENV,
-    RtControlConfig, RtControlState, RtGateDecision, RtGateSkipReason, RtPassKind, RtStage,
-    RtTimestampCollector, RtTimestampDispatchTag, RtTimestampPsoStats, RtTimestampsSnapshot,
-    begin_bvh_telemetry_session, begin_bvh_validation_session, begin_rt_timestamps_session,
-    env_diag_psb_uma_mode, parse_diag_psb_uma_mode, parse_rt_bvh_telemetry_enabled,
-    parse_rt_diag_validate_enabled, rt_bvh_telemetry_env_enabled, rt_diag_validate_env_enabled,
-    rt_timestamps_env_enabled, snapshot_global_bvh_telemetry,
+    MAX_VALIDATE_READBACK_BYTES, NodeOwner, RT_ALLOW_PSO_ENV, RT_BVH_TELEMETRY_ENV,
+    RT_DENY_PSO_ENV, RT_DIAG_VALIDATE_ENV, RT_STAGE_ENV, RT_TIMESTAMP_TOP_PSOS_LIMIT,
+    RT_TIMESTAMPS_ENV, RootRelation, RtControlConfig, RtControlState, RtGateDecision,
+    RtGateSkipReason, RtPassKind, RtStage, RtTimestampCollector, RtTimestampDispatchTag,
+    RtTimestampPsoStats, RtTimestampsSnapshot, TraversalRootOrigin, begin_bvh_telemetry_session,
+    begin_bvh_validation_session, begin_rt_timestamps_session, env_diag_psb_uma_mode,
+    parse_diag_psb_uma_mode, parse_rt_bvh_telemetry_enabled, parse_rt_diag_validate_enabled,
+    resolve_shader_tag, rt_bvh_telemetry_env_enabled, rt_diag_validate_env_enabled,
+    rt_timestamps_env_enabled, snapshot_global_bvh_rays, snapshot_global_bvh_telemetry,
     snapshot_global_bvh_traversal_validation, snapshot_global_bvh_validation,
-    snapshot_global_rt_timestamps, validate_bvh_subrange, validate_bvh_subrange_with_extent,
-    walk_tlas_to_triangles,
+    snapshot_global_rt_timestamps, unrewritten_bvh_modules, validate_bvh_subrange,
+    validate_bvh_subrange_with_extent, walk_tlas_to_triangles,
 };
 pub use session_host::{ResourceCounterSnapshot, SessionHostGpu, SessionHostResourceStats};
 pub use shader::{

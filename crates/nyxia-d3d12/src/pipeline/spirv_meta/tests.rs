@@ -2390,44 +2390,183 @@ fn fva_miss_sample_helper_verifier_accepts_valid_and_rejects_bad_offset_or_missi
         .is_empty()
     };
 
+    use crate::rt_control::{
+        FVA_SAMPLE_BUCKETS, FVA_TELEMETRY_SUBRING_COUNT, FvaSamplePath, FvaSampleRings,
+    };
+    let cap = u32::try_from(FVA_TELEMETRY_SUBRING_COUNT).expect("slots");
+    let module = |r: FvaSampleRings, cap: u32, field2: u64, skip: bool| {
+        build_module(
+            r.read_cursor,
+            r.write_cursor,
+            cap,
+            r.read_base,
+            r.write_base,
+            field2,
+            skip,
+        )
+    };
+    for path in FvaSamplePath::ALL {
+        for bucket in 0..FVA_SAMPLE_BUCKETS {
+            assert!(
+                check(&module(path.rings(bucket), cap, 8, false)),
+                "{path:?} bucket {bucket}"
+            );
+        }
+    }
+    let good = FvaSamplePath::Dxil.rings(0);
+    for (label, other) in [
+        ("another bucket", FvaSamplePath::Dxil.rings(1)),
+        ("another path", FvaSamplePath::Fssm.rings(0)),
+    ] {
+        for (field, mixed) in [
+            (
+                "read base",
+                FvaSampleRings {
+                    read_base: other.read_base,
+                    ..good
+                },
+            ),
+            (
+                "write base",
+                FvaSampleRings {
+                    write_base: other.write_base,
+                    ..good
+                },
+            ),
+            (
+                "write cursor",
+                FvaSampleRings {
+                    write_cursor: other.write_cursor,
+                    ..good
+                },
+            ),
+        ] {
+            assert!(
+                !check(&module(mixed, cap, 8, false)),
+                "{field} of {label} must be rejected"
+            );
+        }
+    }
+    for (label, bad) in [
+        (
+            "swapped cursors",
+            FvaSampleRings {
+                read_cursor: good.write_cursor,
+                write_cursor: good.read_cursor,
+                ..good
+            },
+        ),
+        (
+            "swapped bases",
+            FvaSampleRings {
+                read_base: good.write_base,
+                write_base: good.read_base,
+                ..good
+            },
+        ),
+        (
+            "base off by a word",
+            FvaSampleRings {
+                write_base: good.write_base + 4,
+                ..good
+            },
+        ),
+        (
+            "cursor on a counter",
+            FvaSampleRings {
+                read_cursor: 64,
+                ..good
+            },
+        ),
+    ] {
+        assert!(!check(&module(bad, cap, 8, false)), "{label}");
+    }
     assert!(
-        check(&build_module(80, 84, 4, 96, 160, 8, false)),
-        "valid split-ring sample helper"
+        !check(&module(good, cap + 1, 8, false)),
+        "one slot too many must be rejected"
     );
     assert!(
-        !check(&build_module(84, 80, 4, 96, 160, 8, false)),
-        "swapped cursor offsets must be rejected"
-    );
-    assert!(
-        !check(&build_module(88, 84, 4, 96, 160, 8, false)),
-        "bad read cursor offset must be rejected"
-    );
-    assert!(
-        !check(&build_module(80, 88, 4, 96, 160, 8, false)),
-        "bad write cursor offset must be rejected"
-    );
-    assert!(
-        !check(&build_module(80, 84, 4, 160, 96, 8, false)),
-        "swapped sub-ring bases must be rejected"
-    );
-    assert!(
-        !check(&build_module(80, 84, 4, 96, 164, 8, false)),
-        "bad write sub-ring base must be rejected"
-    );
-    assert!(
-        !check(&build_module(80, 84, 5, 96, 160, 8, false)),
-        "oversized sub-ring cap (5) must be rejected"
-    );
-    assert!(
-        !check(&build_module(80, 84, 8, 96, 160, 8, false)),
-        "old unsplit cap (8) must be rejected"
-    );
-    assert!(
-        !check(&build_module(80, 84, 4, 96, 160, 12, false)),
+        !check(&module(good, cap, 12, false)),
         "bad field offset must be rejected"
     );
     assert!(
-        !check(&build_module(80, 84, 4, 96, 160, 8, true)),
-        "missing slot < 4 guard branch must be rejected"
+        !check(&module(good, cap, 8, true)),
+        "missing ring guard branch must be rejected"
+    );
+}
+
+/// The dispatch-time scan for guest addresses a shader writes through has to reach the same
+/// answer for an FSSM module whether or not it counts and samples misses.
+#[test]
+fn fssm_miss_samples_leave_the_mutating_va_scan_unchanged() {
+    use gfx10_spv::io::Io;
+    use gfx10_spv::ir;
+    use gfx10_spv::spirv::{
+        EmitOptions, RootBlock, RootShape, SgprBinding, emit_compute_root_with,
+    };
+
+    let mut isa: Vec<u32> = vec![
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0x7E04_0200, // v_mov_b32 v2, s0
+        0x7E06_0201, // v_mov_b32 v3, s1
+    ];
+    // global_load_dword v4, v[2:3]; global_store_dword v[2:3], v4 offset:4;
+    // global_atomic_add v5, v[2:3], v4 glc; s_endpgm
+    isa.extend_from_slice(&[0xDC30_8000, 0x047D_0002]);
+    isa.extend_from_slice(&[0xDC70_8004, 0x007D_0402]);
+    isa.extend_from_slice(&[0xDCC9_8000, 0x057D_0402]);
+    isa.push(0xBF81_0000);
+    let bytes: Vec<u8> = isa.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+    let params = vec![RootParamMeta::Constants {
+        shader_register: 0,
+        register_space: 0,
+        dword_count: 2,
+    }];
+    let program = ir::build(&bytes, false, 256).expect("ir::build");
+    let root = RootBlock::layout(&[RootShape::Constants(2)], false).expect("root");
+    let raw = emit_compute_root_with(
+        &program,
+        &Io {
+            inputs: Vec::new(),
+            interps: Vec::new(),
+            exports: Vec::new(),
+            initialized_sgprs: None,
+        },
+        &root,
+        &[
+            (0, SgprBinding::Constant { field: 0, dword: 0 }),
+            (1, SgprBinding::Constant { field: 0, dword: 1 }),
+        ],
+        [1, 1, 1],
+        0,
+        EmitOptions::default(),
+    )
+    .expect("raw emit");
+    let rewritten =
+        |tag| match super::rewrite_fssm_compute_va_table_tagged(&raw.words, &params, tag) {
+            FssmVaRewriteOutcome::Rewritten { words, .. } => words,
+            other => panic!("expected a rewrite with tag {tag:?}, got {other:?}"),
+        };
+    let (off, on) = (rewritten(None), rewritten(Some(0x0BAD_F00D)));
+    assert_ne!(off, on);
+
+    let scan_off = crate::pipeline::scan_mutating_va_sources(&off, &params);
+    let scan_on = crate::pipeline::scan_mutating_va_sources(&on, &params);
+    assert_eq!(scan_on.root_const_va_pairs.len(), 1, "{scan_on:?}");
+    assert_eq!(scan_off, scan_on);
+    let off_meta = parse_compute_spirv_meta_with_roots(&off, Some(&params));
+    let on_meta = parse_compute_spirv_meta_with_roots(&on, Some(&params));
+    assert_eq!(
+        off_meta.mutating_va_translated,
+        on_meta.mutating_va_translated
+    );
+    assert_eq!(
+        off_meta.mutating_unknown_root,
+        on_meta.mutating_unknown_root
+    );
+    assert_eq!(
+        off_meta.mutating_root_param_mask,
+        on_meta.mutating_root_param_mask
     );
 }

@@ -23,6 +23,7 @@ use std::time::Instant;
 
 use gantry_host_api::pipeline::{RenderTargetState, ShaderStage};
 use gantry_host_api::{GpuError, GpuResult, RootSignatureId};
+use gfx10_spv::spirv::F32DenormMode;
 
 use crate::bytecode_intern::SharedBytecode;
 pub(crate) use crate::compute_translation::ComputeMaterializerContext as GraphicsMaterializerContext;
@@ -36,7 +37,7 @@ use crate::host_handle::OwnedRootSignature;
 use crate::mem_ledger::PendingBlobCharge;
 use crate::pipeline::{GraphicsSpirvMeta, parse_graphics_spirv_meta_with_roots};
 use crate::root_sig::NyrsRootSignature;
-use crate::shader::{ParamWidthsSpec, ShaderCompileOptions};
+use crate::shader::{ParamWidthsSpec, ShaderCache, ShaderCompileOptions, ShaderCompileResult};
 use crate::spirv_module::SpirvModule;
 use crate::trace::{
     PsoDiagEvent, PsoFailureCategory, PsoPhaseTimer, PsoStageKind, PsoTraceStage,
@@ -151,42 +152,29 @@ fn check_budget(
     ))
 }
 
-/// Translate `pending`'s vertex (and paired pixel) shader and resolve its effective root signature
-/// and SPIR-V metadata, preserving the exact failing stage (`Vertex` or `Pixel`) for eager
-/// Xbox-origin `UnavailablePsoInfo` reporting.
-///
-/// Failure mapping (so the template's single-flight map can apply its deterministic/transient
-/// split):
-///
-/// * shader bridge errors (translation or parameter-width inference) ->
-///   `InvalidArgument(<static token>)` (deterministic, latched),
-/// * inline-sampler offset overflow -> `InvalidArgument("inline_sampler_offset_overflow")`
-///   (deterministic, latched),
-/// * SPIR-V word budget exceeded on either stage -> `Unsupported("compiled_spirv_exceeds_budget")`
-///   (deterministic, latched),
-/// * augmented root-signature host errors -> the host error unchanged (`OutOfMemory` and other
-///   transient errors stay retryable).
-///
-/// The `shader_translate_us_graphics` timer covers the translate + budget phase, so the cost shows
-/// up in the PSO lifecycle telemetry wherever the leader runs.
+/// The translated stages of a graphics pipeline and what their diagnostics report.
+pub(crate) struct GraphicsStages {
+    pub(crate) ps_compiled: Option<ShaderCompileResult>,
+    pub(crate) vs_compiled: ShaderCompileResult,
+    ps_duration_us: Option<u64>,
+    ps_cache_hit: bool,
+    vs_duration_us: Option<u64>,
+    vs_cache_hit: bool,
+}
+
+/// Translate the stages as pipeline creation does: the requests to `shader_cache`, in order, with
+/// the options that each stage takes from the other. The offline cache rebuild calls this too.
 #[allow(clippy::too_many_lines)]
-pub(crate) fn translate_graphics_with_stage(
-    pending: &PendingGraphicsTranslation,
-    base_root_signature: RootSignatureId,
-    base_owner: Option<&Arc<OwnedRootSignature>>,
+pub(crate) fn translate_graphics_stages(
+    shader_cache: &ShaderCache,
+    rs_meta: &NyrsRootSignature,
+    vs_bytes: &[u8],
+    ps_bytes: Option<&[u8]>,
+    f32_denorm_mode: F32DenormMode,
     max_spirv_words: usize,
     ordinal: Option<u64>,
-) -> Result<ResolvedGraphics, (PsoTraceStage, GpuError)> {
-    let ctx = &pending.ctx;
-    let rs_meta = &pending.rs_meta;
-    let vs_bytes: &[u8] = &pending.vs_bytes;
-    let ps_bytes: Option<&[u8]> = pending.ps_bytes.as_deref();
+) -> Result<GraphicsStages, (PsoTraceStage, GpuError)> {
     let trace_on = d3d12_trace_enabled();
-    let translate_timer = PsoPhaseTimer::translate(PsoStageKind::Graphics);
-    let f32_denorm_mode = crate::nobc_fssm::resolve_f32_denorm_mode(
-        crate::nobc_fssm::fssm_f32_denorm_mode_override(),
-        ctx.host.features().shader_denorm_flush_to_zero_float32,
-    );
 
     // Compile PS first (when present) so VS receives exact `force_sampler_table` and a
     // non-overlapping `inline_sampler_base_offset`. When PS is cold, peek VS widths first
@@ -200,7 +188,7 @@ pub(crate) fn translate_graphics_with_stage(
     let mut ps_initial_pw = None;
     if let Some(ps_bytes) = ps_bytes {
         ps_initial_pw = peek_paired_ps_param_widths(
-            &ctx.shader_cache,
+            shader_cache,
             vs_bytes,
             ShaderStage::Vertex,
             ps_bytes,
@@ -213,15 +201,13 @@ pub(crate) fn translate_graphics_with_stage(
             ..ShaderCompileOptions::default()
         };
         let ps_started = trace_on.then(Instant::now);
-        let compiled = match ctx
-            .shader_cache
-            .get_or_compile_with_root_options_and_budget(
-                ps_bytes,
-                ShaderStage::Fragment,
-                Some(rs_meta),
-                ps_initial_opts,
-                max_spirv_words,
-            ) {
+        let compiled = match shader_cache.get_or_compile_with_root_options_and_budget(
+            ps_bytes,
+            ShaderStage::Fragment,
+            Some(rs_meta),
+            ps_initial_opts,
+            max_spirv_words,
+        ) {
             Ok(res) => res,
             Err(err) => {
                 let (category, error) = classify_shader_bridge_error(&err);
@@ -288,15 +274,13 @@ pub(crate) fn translate_graphics_with_stage(
         ..ShaderCompileOptions::default()
     };
     let vs_started = trace_on.then(Instant::now);
-    let vs_compiled = match ctx
-        .shader_cache
-        .get_or_compile_with_root_options_and_budget(
-            vs_bytes,
-            ShaderStage::Vertex,
-            Some(rs_meta),
-            vs_opts,
-            max_spirv_words,
-        ) {
+    let vs_compiled = match shader_cache.get_or_compile_with_root_options_and_budget(
+        vs_bytes,
+        ShaderStage::Vertex,
+        Some(rs_meta),
+        vs_opts,
+        max_spirv_words,
+    ) {
         Ok(res) => res,
         Err(err) => {
             let (category, error) = classify_shader_bridge_error(&err);
@@ -385,15 +369,13 @@ pub(crate) fn translate_graphics_with_stage(
             f32_denorm_mode,
             ..ShaderCompileOptions::default()
         };
-        let compiled = match ctx
-            .shader_cache
-            .get_or_compile_with_root_options_and_budget(
-                ps_bytes,
-                ShaderStage::Fragment,
-                Some(rs_meta),
-                ps_retry_opts,
-                max_spirv_words,
-            ) {
+        let compiled = match shader_cache.get_or_compile_with_root_options_and_budget(
+            ps_bytes,
+            ShaderStage::Fragment,
+            Some(rs_meta),
+            ps_retry_opts,
+            max_spirv_words,
+        ) {
             Ok(res) => res,
             Err(err) => {
                 let (category, error) = classify_shader_bridge_error(&err);
@@ -443,6 +425,84 @@ pub(crate) fn translate_graphics_with_stage(
         }
         ps_compiled = Some(compiled);
     }
+
+    if let Some(ps_bytes) = ps_bytes
+        && let Err(err) = crate::nobc_fssm::check_stage_link(vs_bytes, ps_bytes)
+    {
+        let (category, error) = classify_shader_bridge_error(&err);
+        emit_diag(
+            ordinal,
+            trace_on.then(Instant::now),
+            PsoTraceStage::Pixel,
+            false,
+            category,
+            error,
+        );
+        return Err((PsoTraceStage::Pixel, GpuError::InvalidArgument(error)));
+    }
+
+    Ok(GraphicsStages {
+        ps_compiled,
+        vs_compiled,
+        ps_duration_us,
+        ps_cache_hit,
+        vs_duration_us,
+        vs_cache_hit,
+    })
+}
+
+/// Translate `pending`'s vertex (and paired pixel) shader and resolve its effective root signature
+/// and SPIR-V metadata, preserving the exact failing stage (`Vertex` or `Pixel`) for eager
+/// Xbox-origin `UnavailablePsoInfo` reporting.
+///
+/// Failure mapping (so the template's single-flight map can apply its deterministic/transient
+/// split):
+///
+/// * shader bridge errors (translation or parameter-width inference) ->
+///   `InvalidArgument(<static token>)` (deterministic, latched),
+/// * inline-sampler offset overflow -> `InvalidArgument("inline_sampler_offset_overflow")`
+///   (deterministic, latched),
+/// * SPIR-V word budget exceeded on either stage -> `Unsupported("compiled_spirv_exceeds_budget")`
+///   (deterministic, latched),
+/// * augmented root-signature host errors -> the host error unchanged (`OutOfMemory` and other
+///   transient errors stay retryable).
+///
+/// The `shader_translate_us_graphics` timer covers the translate + budget phase, so the cost shows
+/// up in the PSO lifecycle telemetry wherever the leader runs.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn translate_graphics_with_stage(
+    pending: &PendingGraphicsTranslation,
+    base_root_signature: RootSignatureId,
+    base_owner: Option<&Arc<OwnedRootSignature>>,
+    max_spirv_words: usize,
+    ordinal: Option<u64>,
+) -> Result<ResolvedGraphics, (PsoTraceStage, GpuError)> {
+    let ctx = &pending.ctx;
+    let rs_meta = &pending.rs_meta;
+    let vs_bytes: &[u8] = &pending.vs_bytes;
+    let ps_bytes: Option<&[u8]> = pending.ps_bytes.as_deref();
+    let translate_timer = PsoPhaseTimer::translate(PsoStageKind::Graphics);
+    let f32_denorm_mode = crate::nobc_fssm::resolve_f32_denorm_mode(
+        crate::nobc_fssm::fssm_f32_denorm_mode_override(),
+        ctx.host.features().shader_denorm_flush_to_zero_float32,
+    );
+
+    let GraphicsStages {
+        ps_compiled,
+        vs_compiled,
+        ps_duration_us,
+        ps_cache_hit,
+        vs_duration_us,
+        vs_cache_hit,
+    } = translate_graphics_stages(
+        &ctx.shader_cache,
+        rs_meta,
+        vs_bytes,
+        ps_bytes,
+        f32_denorm_mode,
+        max_spirv_words,
+        ordinal,
+    )?;
 
     let mut combined_inline_samplers = Vec::with_capacity(
         ps_compiled

@@ -13,9 +13,11 @@ use std::path::{Path, PathBuf};
 mod build_fingerprint;
 use build_fingerprint::{
     BUCKET_NAMES, SOURCE_BUCKET_DOMAIN, Sha256, SourceBucket, compute_bucket_fingerprints,
-    compute_combined_fingerprint,
+    compute_combined_fingerprint, hash_source_contents, is_test_source,
 };
 
+/// Translator sources. Test code inside a listed directory is left out (see `is_test_source`), and
+/// line endings are not hashed, so every checkout of the same source has the same fingerprints.
 const TRANSLATOR_FILES: &[(&str, SourceBucket)] = &[
     // SharedCore: hashed into every effective bucket (plus gfx10_spv::SPIRV_COMPILER_EPOCH).
     ("src/shader.rs", SourceBucket::SharedCore),
@@ -33,9 +35,13 @@ const TRANSLATOR_FILES: &[(&str, SourceBucket)] = &[
     // DxbcSm45: SM4/5 DXBC bytecode decoder and emitter only.
     ("src/dxbc/decode.rs", SourceBucket::DxbcSm45),
     ("src/dxbc/emit.rs", SourceBucket::DxbcSm45),
-    ("src/dxbc/tests.rs", SourceBucket::DxbcSm45),
     // DxilHeader: DXIL program header parser shared by DXIL and NOBC/FSSM.
     ("src/dxil/mod.rs", SourceBucket::DxilHeader),
+    // Telemetry values compiled into both DXIL and FSSM modules.
+    (
+        "src/rt_control/telemetry_layout.rs",
+        SourceBucket::DxilHeader,
+    ),
     // Dxil: DXIL bitcode parser, IR, lowering, CFG, console ALU/mem, and scanner.
     ("src/dxil/audit.rs", SourceBucket::Dxil),
     ("src/dxil/bitcode", SourceBucket::Dxil),
@@ -44,7 +50,6 @@ const TRANSLATOR_FILES: &[(&str, SourceBucket)] = &[
     ("src/dxil/emit", SourceBucket::Dxil),
     ("src/dxil/inline.rs", SourceBucket::Dxil),
     ("src/dxil/ir.rs", SourceBucket::Dxil),
-    ("src/dxil/tests", SourceBucket::Dxil),
     ("src/dxil/values.rs", SourceBucket::Dxil),
     ("src/dxil_cfg", SourceBucket::Dxil),
     ("src/dxil_console_alu.rs", SourceBucket::Dxil),
@@ -70,6 +75,10 @@ const TRANSLATOR_FILES: &[(&str, SourceBucket)] = &[
     ),
     (
         "src/pipeline/spirv_meta/psb_analysis.rs",
+        SourceBucket::NobcFssm,
+    ),
+    (
+        "src/pipeline/spirv_meta/ray_recorder.rs",
         SourceBucket::NobcFssm,
     ),
     (
@@ -119,6 +128,7 @@ fn main() {
                 let mut norm_files: Vec<(String, PathBuf)> = files
                     .into_iter()
                     .map(|f| (normalize_rel_path(&f), f))
+                    .filter(|(norm, _)| !is_test_source(norm))
                     .collect();
                 norm_files.sort_by(|a, b| a.0.cmp(&b.0));
                 for (norm, file_path) in norm_files {
@@ -150,6 +160,11 @@ fn main() {
     let compiler_epoch = gfx10_spv::SPIRV_COMPILER_EPOCH;
     let bucket_fps = compute_bucket_fingerprints(&pkg_name, &source_digests, compiler_epoch);
     let combined_fp = compute_combined_fingerprint(&bucket_fps);
+
+    // The Gantry revision is not part of any fingerprint: a new pin keeps every compiled module.
+    // It only names the build whose refusals the disk cache believes.
+    println!("cargo:rerun-if-changed=../../Cargo.lock");
+    let lock = fs::read_to_string("../../Cargo.lock").unwrap_or_default();
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR must be set"));
     let out_path = out_dir.join("shader_cache_fingerprint.rs");
@@ -185,7 +200,27 @@ fn main() {
         source.push_str(&format!("0x{byte:02x}, "));
     }
     source.push_str("\n];\n");
+    source.push_str(&format!(
+        "\n/// The locked source of `gfx10-spv`, which names its Gantry revision.\npub const \
+         GANTRY_SOURCE: &str = {:?};\n",
+        gantry_source(&lock)
+    ));
     fs::write(&out_path, source).expect("write shader_cache_fingerprint.rs");
+}
+
+fn gantry_source(lock: &str) -> &str {
+    lock.split("[[package]]")
+        .find(|package| {
+            package
+                .lines()
+                .any(|line| line.trim() == "name = \"gfx10-spv\"")
+        })
+        .and_then(|package| {
+            package
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("source = \""))
+        })
+        .map_or("", |source| source.trim_end_matches('"'))
 }
 
 fn collect_rs_files(
@@ -219,10 +254,7 @@ fn hash_file(hasher: &mut Sha256, label: &str, path: &Path) {
     hasher.update(label.as_bytes());
     hasher.update(b"\0");
     match fs::read(path) {
-        Ok(bytes) => {
-            hasher.update(&(bytes.len() as u64).to_le_bytes());
-            hasher.update(&bytes);
-        }
+        Ok(bytes) => hash_source_contents(hasher, &bytes),
         Err(_) => {
             hasher.update(b"<missing>\0");
         }

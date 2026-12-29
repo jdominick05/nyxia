@@ -8,7 +8,9 @@ use crate::shader::{ParamWidthsSpec, ShaderBridgeError};
 
 use super::diag::is_bvh_intersect_mnemonic;
 use super::isa_patch::detect_wave64;
+use super::param_map::renumber_pixel_attributes;
 use super::unpack::unpack_nobc_fssm;
+use crate::dxbc::DxbcSignatureElement;
 
 /// Accumulator tracking per-row `half_mask`, `f32_mask`, and `used_dwords_mask`
 /// across GFX10 parameter rows `0..=31`.
@@ -193,6 +195,7 @@ pub(super) fn infer_param_widths_from_fields<'a>(
 /// in-memory `param_widths` metadata was not persisted.
 pub(crate) fn infer_nobc_fssm_param_widths(
     dxil_bytes: &[u8],
+    signature: &[DxbcSignatureElement],
     expected_stage: ShaderStage,
 ) -> Result<ParamWidthsSpec, ShaderBridgeError> {
     if !matches!(
@@ -201,7 +204,7 @@ pub(crate) fn infer_nobc_fssm_param_widths(
     ) {
         return Ok(ParamWidthsSpec::default());
     }
-    let unpacked = unpack_nobc_fssm(dxil_bytes)?;
+    let mut unpacked = unpack_nobc_fssm(dxil_bytes)?;
     match unpacked.stage {
         Some(hdr_stage) if hdr_stage == expected_stage => {}
         Some(_) => {
@@ -215,6 +218,7 @@ pub(crate) fn infer_nobc_fssm_param_widths(
             ));
         }
     }
+    renumber_pixel_attributes(&mut unpacked, signature)?;
     let decoded = gfx10::decode(&unpacked.isa).map_err(ShaderBridgeError::Gfx10Spv)?;
     let wave64 = detect_wave64(&decoded)?;
     infer_param_widths_from_decoded(&decoded, wave64, expected_stage)
