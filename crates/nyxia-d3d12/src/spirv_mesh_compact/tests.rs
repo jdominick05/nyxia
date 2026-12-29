@@ -5,6 +5,10 @@ use super::*;
 
 const CAPABILITY_SHADER: u32 = 1;
 const CAPABILITY_CLIP_DISTANCE: u32 = 32;
+const CAPABILITY_FLOAT16: u32 = 9;
+const CAPABILITY_SAMPLE_RATE_SHADING: u32 = 35;
+const CAPABILITY_STORAGE_INPUT_OUTPUT_16: u32 = 4436;
+const CAPABILITY_FRAGMENT_BARYCENTRIC_KHR: u32 = 5284;
 const CAPABILITY_MESH_SHADING_EXT: u32 = 5283;
 const EXECUTION_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
 const EXECUTION_MODE_LOCAL_SIZE: u32 = 17;
@@ -304,6 +308,8 @@ struct SyntheticMeshSpec {
     add_per_primitive_loc: bool,
     add_component_dec: bool,
     use_uvec4_loc0: bool,
+    use_half_loc0: bool,
+    use_array_loc0: bool,
     use_group_decorate: bool,
 }
 
@@ -321,6 +327,8 @@ impl Default for SyntheticMeshSpec {
             add_per_primitive_loc: false,
             add_component_dec: false,
             use_uvec4_loc0: false,
+            use_half_loc0: false,
+            use_array_loc0: false,
             use_group_decorate: false,
         }
     }
@@ -342,7 +350,10 @@ fn build_synthetic_mesh(spec: &SyntheticMeshSpec) -> Vec<u32> {
     let bool_ty = alloc();
     let uvec3_ty = alloc();
     let v4f32_ty = alloc();
-    let uvec4_ty = spec.use_uvec4_loc0.then(&mut alloc);
+    // The first Location's element type where it is not `vec4<f32>`; it then has no store.
+    let other_loc0 = spec.use_uvec4_loc0 || spec.use_half_loc0 || spec.use_array_loc0;
+    let f16_ty = spec.use_half_loc0.then(&mut alloc);
+    let other_ty = other_loc0.then(&mut alloc);
 
     let c_u32_0 = alloc();
     let c_u32_1 = alloc();
@@ -359,12 +370,12 @@ fn build_synthetic_mesh(spec: &SyntheticMeshSpec) -> Vec<u32> {
     let pos_block_ty = alloc();
     let pos_arr_ty = alloc();
     let param_arr_ty = alloc();
-    let uvec4_arr_ty = spec.use_uvec4_loc0.then(&mut alloc);
+    let other_arr_ty = other_loc0.then(&mut alloc);
     let idx_arr_ty = alloc();
 
     let ptr_out_pos = alloc();
     let ptr_out_param = alloc();
-    let ptr_out_uvec4_arr = spec.use_uvec4_loc0.then(&mut alloc);
+    let ptr_out_other = other_loc0.then(&mut alloc);
     let ptr_out_idx = alloc();
     let ptr_out_v4f32 = alloc();
     let ptr_out_f32 = alloc();
@@ -394,6 +405,15 @@ fn build_synthetic_mesh(spec: &SyntheticMeshSpec) -> Vec<u32> {
     push_inst(&mut out, OP_CAPABILITY, &[CAPABILITY_MESH_SHADING_EXT]);
     if spec.clip_distance_len > 0 {
         push_inst(&mut out, OP_CAPABILITY, &[CAPABILITY_CLIP_DISTANCE]);
+    }
+    if spec.use_half_loc0 {
+        push_inst(&mut out, OP_CAPABILITY, &[CAPABILITY_FLOAT16]);
+        push_inst(
+            &mut out,
+            OP_CAPABILITY,
+            &[CAPABILITY_STORAGE_INPUT_OUTPUT_16],
+        );
+        push_extension(&mut out, "SPV_KHR_16bit_storage");
     }
     push_extension(&mut out, "SPV_EXT_mesh_shader");
     push_inst(&mut out, OP_MEMORY_MODEL, &[0, 1]); // Logical, GLSL450
@@ -502,8 +522,15 @@ fn build_synthetic_mesh(spec: &SyntheticMeshSpec) -> Vec<u32> {
     push_inst(&mut out, OP_TYPE_BOOL, &[bool_ty]);
     push_inst(&mut out, OP_TYPE_VECTOR, &[uvec3_ty, u32_ty, 3]);
     push_inst(&mut out, OP_TYPE_VECTOR, &[v4f32_ty, f32_ty, 4]);
-    if let Some(uv4) = uvec4_ty {
-        push_inst(&mut out, OP_TYPE_VECTOR, &[uv4, u32_ty, 4]);
+    if let Some(f16_ty) = f16_ty {
+        push_inst(&mut out, OP_TYPE_FLOAT, &[f16_ty, 16]);
+    }
+    if let Some(ty) = other_ty {
+        if let Some(f16_ty) = f16_ty {
+            push_inst(&mut out, OP_TYPE_VECTOR, &[ty, f16_ty, 4]);
+        } else if spec.use_uvec4_loc0 {
+            push_inst(&mut out, OP_TYPE_VECTOR, &[ty, u32_ty, 4]);
+        }
     }
 
     push_inst(&mut out, OP_CONSTANT, &[u32_ty, c_u32_0, 0]);
@@ -528,6 +555,11 @@ fn build_synthetic_mesh(spec: &SyntheticMeshSpec) -> Vec<u32> {
     }
     push_inst(&mut out, OP_CONSTANT, &[f32_ty, c_f32_1, 1.0f32.to_bits()]);
     push_inst(&mut out, OP_CONSTANT_TRUE, &[bool_ty, c_true]);
+    if let Some(ty) = other_ty
+        && spec.use_array_loc0
+    {
+        push_inst(&mut out, OP_TYPE_ARRAY, &[ty, v4f32_ty, c_u32_2]);
+    }
 
     if let (Some(cat), Some(cl)) = (clip_arr_ty, c_clip_len) {
         push_inst(&mut out, OP_TYPE_ARRAY, &[cat, f32_ty, cl]);
@@ -541,8 +573,8 @@ fn build_synthetic_mesh(spec: &SyntheticMeshSpec) -> Vec<u32> {
         &[pos_arr_ty, pos_block_ty, c_max_v],
     );
     push_inst(&mut out, OP_TYPE_ARRAY, &[param_arr_ty, v4f32_ty, c_max_v]);
-    if let (Some(ua), Some(uv4)) = (uvec4_arr_ty, uvec4_ty) {
-        push_inst(&mut out, OP_TYPE_ARRAY, &[ua, uv4, c_max_v]);
+    if let (Some(arr), Some(ty)) = (other_arr_ty, other_ty) {
+        push_inst(&mut out, OP_TYPE_ARRAY, &[arr, ty, c_max_v]);
     }
     push_inst(&mut out, OP_TYPE_ARRAY, &[idx_arr_ty, uvec3_ty, c_max_p]);
 
@@ -556,8 +588,8 @@ fn build_synthetic_mesh(spec: &SyntheticMeshSpec) -> Vec<u32> {
         OP_TYPE_POINTER,
         &[ptr_out_param, STORAGE_CLASS_OUTPUT, param_arr_ty],
     );
-    if let (Some(pu), Some(ua)) = (ptr_out_uvec4_arr, uvec4_arr_ty) {
-        push_inst(&mut out, OP_TYPE_POINTER, &[pu, STORAGE_CLASS_OUTPUT, ua]);
+    if let (Some(ptr), Some(arr)) = (ptr_out_other, other_arr_ty) {
+        push_inst(&mut out, OP_TYPE_POINTER, &[ptr, STORAGE_CLASS_OUTPUT, arr]);
     }
     push_inst(
         &mut out,
@@ -587,7 +619,7 @@ fn build_synthetic_mesh(spec: &SyntheticMeshSpec) -> Vec<u32> {
     );
     for (i, &var) in loc_vars.iter().enumerate() {
         let pty = if i == 0 {
-            ptr_out_uvec4_arr.unwrap_or(ptr_out_param)
+            ptr_out_other.unwrap_or(ptr_out_param)
         } else {
             ptr_out_param
         };
@@ -628,7 +660,7 @@ fn build_synthetic_mesh(spec: &SyntheticMeshSpec) -> Vec<u32> {
         .zip(loc_vars.iter().zip(&helper_fns))
         .enumerate()
     {
-        if i == 0 && spec.use_uvec4_loc0 {
+        if i == 0 && other_loc0 {
             continue;
         }
         push_inst(&mut out, OP_FUNCTION, &[void_ty, fn_id, 2, store_helper_ty]);
@@ -724,7 +756,7 @@ fn build_synthetic_mesh(spec: &SyntheticMeshSpec) -> Vec<u32> {
     push_inst(&mut out, OP_LABEL, &[main_lbl]);
     push_inst(&mut out, OP_SET_MESH_OUTPUTS_EXT, &[c_u32_3, c_u32_1]);
     for (i, &fn_id) in helper_fns.iter().enumerate() {
-        if i == 0 && spec.use_uvec4_loc0 {
+        if i == 0 && other_loc0 {
             continue;
         }
         let call_res = alloc();
@@ -769,6 +801,8 @@ enum PsReadKind {
     ScalarAc(u8),
     WholeVec,
     Unused,
+    /// A `PerVertexKHR` input; the mask selects the components read from vertex 0.
+    PerVertex(u8),
 }
 
 #[derive(Clone, Debug)]
@@ -787,6 +821,10 @@ struct SyntheticFragSpec {
     add_dynamic_comp_index: bool,
     add_ptr_fn_arg: bool,
     use_f32_loc0: bool,
+    use_half_loc0: bool,
+    use_int_loc0: bool,
+    /// Per-vertex inputs hold two `vec4`s, so each spans two Locations.
+    spanning_per_vertex: bool,
 }
 
 impl Default for SyntheticFragSpec {
@@ -800,6 +838,9 @@ impl Default for SyntheticFragSpec {
             add_dynamic_comp_index: false,
             add_ptr_fn_arg: false,
             use_f32_loc0: false,
+            use_half_loc0: false,
+            use_int_loc0: false,
+            spanning_per_vertex: false,
         }
     }
 }
@@ -825,10 +866,20 @@ fn build_synthetic_frag(spec: &SyntheticFragSpec) -> Vec<u32> {
     let c_u32_3 = alloc();
     let c_f32_1 = alloc();
 
-    let arr3_v4_ty = spec.add_array_input.then(&mut alloc);
+    let per_vertex = |s: &PsLocSpec| matches!(s.read, PsReadKind::PerVertex(_));
+    let any_per_vertex = spec.locs.iter().any(per_vertex);
+    let other_loc0 = spec.use_half_loc0 || spec.use_int_loc0;
+    let f16_ty = spec.use_half_loc0.then(&mut alloc);
+    let other_ty = other_loc0.then(&mut alloc);
+    let ptr_in_other = other_loc0.then(&mut alloc);
+    let span2_ty = spec.spanning_per_vertex.then(&mut alloc);
+    let arr3_span_ty = spec.spanning_per_vertex.then(&mut alloc);
+    let ptr_in_span = spec.spanning_per_vertex.then(&mut alloc);
+
+    let arr3_v4_ty = (spec.add_array_input || any_per_vertex).then(&mut alloc);
     let ptr_in_v4 = alloc();
     let ptr_in_f32 = alloc();
-    let ptr_in_arr3 = spec.add_array_input.then(&mut alloc);
+    let ptr_in_arr3 = (spec.add_array_input || any_per_vertex).then(&mut alloc);
     let ptr_in_v3 = spec.add_barycentric.then(&mut alloc);
     let ptr_out_v4 = alloc();
     let ptr_fn_v4 = spec.add_copy_memory.then(&mut alloc);
@@ -845,12 +896,31 @@ fn build_synthetic_frag(spec: &SyntheticFragSpec) -> Vec<u32> {
 
     let mut out = vec![SPIRV_MAGIC, 0x0001_0600, 0, 0, 0];
     push_inst(&mut out, OP_CAPABILITY, &[CAPABILITY_SHADER]);
-    if spec.add_barycentric {
+    let barycentric = spec.add_barycentric || any_per_vertex;
+    if barycentric {
         push_inst(
             &mut out,
             OP_CAPABILITY,
             &[CAPABILITY_FRAGMENT_BARYCENTRIC_KHR],
         );
+    }
+    if spec
+        .locs
+        .iter()
+        .any(|s| s.decorations.contains(&DECORATION_SAMPLE))
+    {
+        push_inst(&mut out, OP_CAPABILITY, &[CAPABILITY_SAMPLE_RATE_SHADING]);
+    }
+    if spec.use_half_loc0 {
+        push_inst(&mut out, OP_CAPABILITY, &[CAPABILITY_FLOAT16]);
+        push_inst(
+            &mut out,
+            OP_CAPABILITY,
+            &[CAPABILITY_STORAGE_INPUT_OUTPUT_16],
+        );
+        push_extension(&mut out, "SPV_KHR_16bit_storage");
+    }
+    if barycentric {
         push_extension(&mut out, "SPV_KHR_fragment_shader_barycentric");
     }
     push_inst(&mut out, OP_MEMORY_MODEL, &[0, 1]);
@@ -888,6 +958,12 @@ fn build_synthetic_frag(spec: &SyntheticFragSpec) -> Vec<u32> {
         for &dec in &loc_spec.decorations {
             push_inst(&mut out, OP_DECORATE, &[var, dec]);
         }
+        if per_vertex(loc_spec) {
+            push_inst(&mut out, OP_DECORATE, &[var, DECORATION_PER_VERTEX_KHR]);
+        }
+        if i == 0 && spec.use_int_loc0 {
+            push_inst(&mut out, OP_DECORATE, &[var, DECORATION_FLAT]);
+        }
         if i == 0 && spec.add_component_dec {
             push_inst(&mut out, OP_DECORATE, &[var, DECORATION_COMPONENT, 0]);
         }
@@ -908,6 +984,18 @@ fn build_synthetic_frag(spec: &SyntheticFragSpec) -> Vec<u32> {
     push_inst(&mut out, OP_CONSTANT, &[f32_ty, c_f32_1, 1.0f32.to_bits()]);
     if let Some(a3) = arr3_v4_ty {
         push_inst(&mut out, OP_TYPE_ARRAY, &[a3, v4f32_ty, c_u32_3]);
+    }
+    if let (Some(span), Some(a3), Some(ptr)) = (span2_ty, arr3_span_ty, ptr_in_span) {
+        push_inst(&mut out, OP_TYPE_ARRAY, &[span, v4f32_ty, c_u32_2]);
+        push_inst(&mut out, OP_TYPE_ARRAY, &[a3, span, c_u32_3]);
+        push_inst(&mut out, OP_TYPE_POINTER, &[ptr, STORAGE_CLASS_INPUT, a3]);
+    }
+    if let Some(f16_ty) = f16_ty {
+        push_inst(&mut out, OP_TYPE_FLOAT, &[f16_ty, 16]);
+    }
+    if let (Some(ty), Some(ptr)) = (other_ty, ptr_in_other) {
+        push_inst(&mut out, OP_TYPE_VECTOR, &[ty, f16_ty.unwrap_or(u32_ty), 4]);
+        push_inst(&mut out, OP_TYPE_POINTER, &[ptr, STORAGE_CLASS_INPUT, ty]);
     }
 
     push_inst(
@@ -944,8 +1032,12 @@ fn build_synthetic_frag(spec: &SyntheticFragSpec) -> Vec<u32> {
         push_inst(&mut out, OP_VARIABLE, &[pv3, bv, STORAGE_CLASS_INPUT]);
     }
     for (i, &var) in in_vars.iter().enumerate() {
-        let pty = if i == 0 && spec.add_array_input {
+        let pty = if per_vertex(&spec.locs[i]) {
+            ptr_in_span.or(ptr_in_arr3).unwrap()
+        } else if i == 0 && spec.add_array_input {
             ptr_in_arr3.unwrap()
+        } else if i == 0 && other_loc0 {
+            ptr_in_other.unwrap()
         } else if i == 0 && spec.use_f32_loc0 {
             ptr_in_f32
         } else {
@@ -979,7 +1071,7 @@ fn build_synthetic_frag(spec: &SyntheticFragSpec) -> Vec<u32> {
     });
     let mut acc = c_f32_1;
     for (i, (loc_spec, &var)) in spec.locs.iter().zip(&in_vars).enumerate() {
-        if i == 0 && (spec.add_array_input || spec.use_f32_loc0) {
+        if i == 0 && (spec.add_array_input || spec.use_f32_loc0 || other_loc0) {
             continue;
         }
         if i == 0 && spec.add_dynamic_comp_index {
@@ -1052,6 +1144,24 @@ fn build_synthetic_frag(spec: &SyntheticFragSpec) -> Vec<u32> {
                 acc = sum;
             }
             PsReadKind::Unused => {}
+            PsReadKind::PerVertex(mask) => {
+                for lane in 0..4usize {
+                    if (mask >> lane) & 1 != 0 {
+                        let ac = alloc();
+                        let mut chain = vec![ptr_in_f32, ac, var, c_u32_0];
+                        if spec.spanning_per_vertex {
+                            chain.push(c_u32_0);
+                        }
+                        chain.push(u32_consts[lane]);
+                        push_inst(&mut out, OP_ACCESS_CHAIN, &chain);
+                        let v = alloc();
+                        push_inst(&mut out, OP_LOAD, &[f32_ty, v, ac]);
+                        let sum = alloc();
+                        push_inst(&mut out, OP_F_ADD, &[f32_ty, sum, acc, v]);
+                        acc = sum;
+                    }
+                }
+            }
         }
     }
     if let (Some(lc), Some(&v0)) = (local_copy, in_vars.first()) {
@@ -1440,11 +1550,6 @@ fn fail_closed_on_unrecognized_shapes() {
     let ps_fail_cases = [
         SyntheticFragSpec {
             locs: base_ps_locs.clone(),
-            add_barycentric: true,
-            ..Default::default()
-        },
-        SyntheticFragSpec {
-            locs: base_ps_locs.clone(),
             add_array_input: true,
             ..Default::default()
         },
@@ -1505,11 +1610,11 @@ fn fail_closed_on_unrecognized_shapes() {
 /// Build a real `gfx10-spv` 16-location sparse `MeshEXT` + paired `Fragment` SPIR-V pair
 /// matching issue #864 (`L1:xyz`, `L3:x`, `L12:x` -> `61` live scalars -> `15` locations =
 /// `32,768` B).
-fn build_gfx10_spv_16loc_sparse_pair() -> (Vec<u32>, Vec<u32>) {
+fn build_gfx10_spv_16loc_sparse_pair(per_vertex_attr: Option<u32>) -> (Vec<u32>, Vec<u32>) {
     use gfx10_spv::io::{Barycentric, Input, Io};
     use gfx10_spv::spirv::{
-        MeshOptions, MeshShape, MeshTopology, RootBlock, RootShape, SgprBinding,
-        emit_fragment_root, emit_mesh_root,
+        MeshOptions, MeshShape, MeshTopology, ParamWidths, RootBlock, RootShape, SgprBinding,
+        emit_fragment_root_with, emit_mesh_root,
     };
 
     const S_ENDPGM: u32 = 0xBF81_0000;
@@ -1607,6 +1712,10 @@ fn build_gfx10_spv_16loc_sparse_pair() -> (Vec<u32>, Vec<u32>) {
         };
         for ch in 0..max_ch {
             ps_isa.push(vintrp(0, 4, attr, ch, 0)); // v_interp_p1_f32 v4, v0, attr<attr>.<ch>
+            if per_vertex_attr == Some(attr) {
+                // Arithmetic between p1 and p2 makes gfx10-spv read the attribute per vertex.
+                ps_isa.push(vop2(3, 4, 128, 4)); // v_add_f32 v4, 0.0, v4
+            }
             ps_isa.push(vintrp(1, 4, attr, ch, 1)); // v_interp_p2_f32 v4, v1, attr<attr>.<ch>
             ps_isa.push(vop2(3, 10, 256 + 4, 10)); // v_add_f32 v10, v4, v10
         }
@@ -1643,7 +1752,9 @@ fn build_gfx10_spv_16loc_sparse_pair() -> (Vec<u32>, Vec<u32>) {
         exports: Vec::new(),
         initialized_sgprs: None,
     };
-    let ps_mod = emit_fragment_root(&ps_prog, &ps_io, &root, &[]).expect("emit_fragment_root");
+    let widths = ParamWidths::default().with_raw_barycentrics(per_vertex_attr.is_some());
+    let ps_mod = emit_fragment_root_with(&ps_prog, &ps_io, &root, &[], &widths)
+        .expect("emit_fragment_root_with");
 
     (ms_mod.words, ps_mod.words)
 }
@@ -1727,7 +1838,7 @@ fn unused_and_ms_absent_ps_inputs_and_scalar_zero_fill_validate() {
 
 #[test]
 fn gfx10_spv_end_to_end_16loc_sparse_compacts_and_validates() {
-    let (ms_words, ps_words) = build_gfx10_spv_16loc_sparse_pair();
+    let (ms_words, ps_words) = build_gfx10_spv_16loc_sparse_pair(None);
     assert_eq!(mesh_output_memory_bytes(&ms_words), Some(34_816));
     rescan_and_assert_valid(&ms_words, STORAGE_CLASS_OUTPUT);
     rescan_and_assert_valid(&ps_words, STORAGE_CLASS_INPUT);
@@ -1772,7 +1883,7 @@ fn vkhost_compacted_mesh_pipeline_creates_with_zero_validation_errors() {
         return;
     }
 
-    let (ms_words, ps_words) = build_gfx10_spv_16loc_sparse_pair();
+    let (ms_words, ps_words) = build_gfx10_spv_16loc_sparse_pair(None);
     let (Cow::Owned(new_ms), Cow::Owned(new_ps)) =
         compact_mesh_fragment_interface(&ms_words, &ps_words, false)
     else {
@@ -1814,4 +1925,551 @@ fn vkhost_compacted_mesh_pipeline_creates_with_zero_validation_errors() {
         before,
         "Vulkan validation reported errors on compacted mesh pipeline"
     );
+}
+
+/// Id-level view of one module's `Location` interface, for comparing a pair before and after.
+struct Module {
+    words: Vec<u32>,
+    insts: Vec<InstSpan>,
+}
+
+impl Module {
+    fn new(words: &[u32]) -> Self {
+        let (insts, _) = frame_insts(words, HEADER_WORDS, false).expect("framing");
+        Self {
+            words: words.to_vec(),
+            insts,
+        }
+    }
+
+    fn ops(&self, opcode: u32) -> impl Iterator<Item = &[u32]> {
+        self.insts
+            .iter()
+            .filter(move |i| i.opcode == opcode)
+            .map(|i| i.operands(&self.words))
+    }
+
+    fn decorations(&self) -> HashMap<u32, Vec<u32>> {
+        let mut out: HashMap<u32, Vec<u32>> = HashMap::new();
+        for ops in self.ops(OP_DECORATE) {
+            out.entry(ops[0]).or_default().push(ops[1]);
+        }
+        out
+    }
+
+    fn locations(&self) -> HashMap<u32, u32> {
+        self.ops(OP_DECORATE)
+            .filter(|ops| ops[1] == DECORATION_LOCATION)
+            .map(|ops| (ops[0], ops[2]))
+            .collect()
+    }
+
+    /// `Location` -> (element type without the per-vertex level, other decorations).
+    fn interface(&self, storage: u32) -> BTreeMap<u32, (String, Vec<u32>)> {
+        fn shape(m: &Module, ty: u32) -> String {
+            if let Some(ops) = m.ops(OP_TYPE_FLOAT).find(|o| o[0] == ty) {
+                return format!("f{}", ops[1]);
+            }
+            if let Some(ops) = m.ops(OP_TYPE_INT).find(|o| o[0] == ty) {
+                return format!("i{}", ops[1]);
+            }
+            if let Some(ops) = m.ops(OP_TYPE_VECTOR).find(|o| o[0] == ty) {
+                return format!("{}x{}", shape(m, ops[1]), ops[2]);
+            }
+            let ops = m.ops(OP_TYPE_ARRAY).find(|o| o[0] == ty).expect("type");
+            format!("[{}]", shape(m, ops[1]))
+        }
+        let decorations = self.decorations();
+        let locations = self.locations();
+        let mut out = BTreeMap::new();
+        for var in self.ops(OP_VARIABLE).filter(|o| o[2] == storage) {
+            let Some(&loc) = locations.get(&var[1]) else {
+                continue;
+            };
+            let mut ty = self
+                .ops(OP_TYPE_POINTER)
+                .find(|o| o[0] == var[0])
+                .expect("pointer")[2];
+            let decs = decorations.get(&var[1]).cloned().unwrap_or_default();
+            if storage == STORAGE_CLASS_OUTPUT || decs.contains(&DECORATION_PER_VERTEX_KHR) {
+                ty = self
+                    .ops(OP_TYPE_ARRAY)
+                    .find(|o| o[0] == ty)
+                    .expect("per-vertex level")[1];
+            }
+            let mut decs: Vec<u32> = decs
+                .into_iter()
+                .filter(|&d| d != DECORATION_LOCATION)
+                .collect();
+            decs.sort_unstable();
+            assert!(
+                out.insert(loc, (shape(self, ty), decs)).is_none(),
+                "Location {loc} declared twice"
+            );
+        }
+        out
+    }
+}
+
+/// `(old Location, component) -> (new Location, component)`.
+type Routes = BTreeMap<(u32, u32), (u32, u32)>;
+
+/// Where the rewritten mesh module stores each channel of the original one. A stored value is
+/// followed by its id, which the rewrite keeps.
+fn mesh_routes(old: &Module, new: &Module) -> Routes {
+    // Store sites as `(value id, lane) -> (Location, component)`.
+    fn stores(m: &Module) -> HashMap<(u32, u32), (u32, u32)> {
+        let locations = m.locations();
+        let constants: HashMap<u32, u32> = m.ops(OP_CONSTANT).map(|o| (o[1], o[2])).collect();
+        let mut chains: HashMap<u32, (u32, Option<u32>)> = HashMap::new();
+        for ops in m.ops(OP_ACCESS_CHAIN) {
+            if let Some(&loc) = locations.get(&ops[2]) {
+                chains.insert(ops[1], (loc, ops.get(4).map(|c| constants[c])));
+            }
+        }
+        let extracts: HashMap<u32, (u32, u32)> = m
+            .ops(OP_COMPOSITE_EXTRACT)
+            .map(|o| (o[1], (o[2], o[3])))
+            .collect();
+        let mut out = HashMap::new();
+        for ops in m.ops(OP_STORE) {
+            let Some(&(loc, comp)) = chains.get(&ops[0]) else {
+                continue;
+            };
+            match comp {
+                Some(comp) => {
+                    let key = extracts.get(&ops[1]).copied().unwrap_or((ops[1], 0));
+                    out.insert(key, (loc, comp));
+                }
+                None => {
+                    for lane in 0..4 {
+                        out.insert((ops[1], lane), (loc, lane));
+                    }
+                }
+            }
+        }
+        out
+    }
+    let new_stores = stores(new);
+    stores(old)
+        .into_iter()
+        .filter_map(|(key, from)| new_stores.get(&key).map(|&to| (from, to)))
+        .collect()
+}
+
+/// Which channel of the rewritten fragment module's inputs each channel of an original load now
+/// comes from. Channels filled with zero are absent.
+fn frag_routes(old: &Module, new: &Module) -> Routes {
+    let locations = old.locations();
+    let constants: HashMap<u32, u32> = old.ops(OP_CONSTANT).map(|o| (o[1], o[2])).collect();
+    let chains: HashMap<u32, (u32, u32)> = old
+        .ops(OP_ACCESS_CHAIN)
+        .filter(|o| o.len() == 4 && locations.contains_key(&o[2]))
+        .map(|o| (o[1], (locations[&o[2]], constants[&o[3]])))
+        .collect();
+
+    let new_locations = new.locations();
+    let loads: HashMap<u32, u32> = new
+        .ops(OP_LOAD)
+        .filter_map(|o| new_locations.get(&o[2]).map(|&loc| (o[1], loc)))
+        .collect();
+    let extracts: HashMap<u32, (u32, u32)> = new
+        .ops(OP_COMPOSITE_EXTRACT)
+        .filter_map(|o| loads.get(&o[2]).map(|&loc| (o[1], (loc, o[3]))))
+        .collect();
+    let constructs: HashMap<u32, &[u32]> = new
+        .ops(OP_COMPOSITE_CONSTRUCT)
+        .map(|o| (o[1], &o[2..]))
+        .collect();
+
+    let mut out = Routes::new();
+    for ops in old.ops(OP_LOAD) {
+        let (result, pointer) = (ops[1], ops[2]);
+        if let Some(&loc) = locations.get(&pointer) {
+            for lane in 0..4u32 {
+                let to = match constructs.get(&result) {
+                    Some(parts) => extracts.get(&parts[lane as usize]).copied(),
+                    None => loads.get(&result).map(|&new_loc| (new_loc, lane)),
+                };
+                if let Some(to) = to {
+                    out.insert((loc, lane), to);
+                }
+            }
+        } else if let Some(&from) = chains.get(&pointer)
+            && let Some(&to) = extracts.get(&result)
+        {
+            out.insert(from, to);
+        }
+    }
+    out
+}
+
+/// Both stages of the compacted pair declare each `Location` alike, and each channel that the
+/// fragment stage takes from the original pair is the one the mesh stage stores there.
+fn assert_stages_agree(ms: &[u32], ps: &[u32], new_ms: &[u32], new_ps: &[u32]) -> Routes {
+    rescan_and_assert_valid(new_ms, STORAGE_CLASS_OUTPUT);
+    rescan_and_assert_valid(new_ps, STORAGE_CLASS_INPUT);
+    let (ms, ps) = (Module::new(ms), Module::new(ps));
+    let (new_ms, new_ps) = (Module::new(new_ms), Module::new(new_ps));
+
+    let outputs = new_ms.interface(STORAGE_CLASS_OUTPUT);
+    for (loc, (shape, decorations)) in new_ps.interface(STORAGE_CLASS_INPUT) {
+        let (out_shape, out_decorations) = outputs
+            .get(&loc)
+            .unwrap_or_else(|| panic!("fragment input {loc} has no mesh output"));
+        assert_eq!(out_shape, &shape, "types differ at Location {loc}");
+        // Only the fragment stage carries `PerVertexKHR`.
+        let decorations: Vec<u32> = decorations
+            .into_iter()
+            .filter(|&d| d != DECORATION_PER_VERTEX_KHR)
+            .collect();
+        assert!(
+            out_decorations.iter().all(|d| decorations.contains(d)),
+            "qualifiers differ at Location {loc}"
+        );
+    }
+
+    let written = mesh_routes(&ms, &new_ms);
+    let read = frag_routes(&ps, &new_ps);
+    for (from, to) in &read {
+        assert_eq!(written.get(from), Some(to), "channel {from:?} is misrouted");
+    }
+    read
+}
+
+/// The per-vertex inputs of `ps` and the mesh outputs at their `Location`s are as before.
+fn assert_pinned_unchanged(ms: &[u32], ps: &[u32], new_ms: &[u32], new_ps: &[u32], pins: &[u32]) {
+    for &pin in pins {
+        for (old, new, storage) in [
+            (ms, new_ms, STORAGE_CLASS_OUTPUT),
+            (ps, new_ps, STORAGE_CLASS_INPUT),
+        ] {
+            let (old, new) = (Module::new(old), Module::new(new));
+            assert_eq!(
+                old.interface(storage).get(&pin),
+                new.interface(storage).get(&pin),
+                "pinned Location {pin} changed"
+            );
+            let var = |m: &Module| {
+                m.locations()
+                    .into_iter()
+                    .find(|&(id, loc)| {
+                        loc == pin && m.ops(OP_VARIABLE).any(|o| o[1] == id && o[2] == storage)
+                    })
+                    .map(|(id, _)| id)
+            };
+            assert_eq!(var(&old), var(&new), "pinned variable was replaced");
+        }
+    }
+}
+
+fn mesh_locs(count: u32) -> Vec<MsLocSpec> {
+    (0..count)
+        .map(|loc| MsLocSpec {
+            loc,
+            write_mask: 0xF,
+            scalar_stores: false,
+            decorations: Vec::new(),
+        })
+        .collect()
+}
+
+/// `count` smooth inputs read in full, except those that `read` gives another way.
+fn frag_locs(count: u32, read: impl Fn(u32) -> Option<PsReadKind>) -> Vec<PsLocSpec> {
+    (0..count)
+        .map(|loc| PsLocSpec {
+            loc,
+            read: read(loc).unwrap_or(PsReadKind::Extract(0xF)),
+            decorations: Vec::new(),
+        })
+        .collect()
+}
+
+fn mesh_of(locs: Vec<MsLocSpec>) -> Vec<u32> {
+    build_synthetic_mesh(&SyntheticMeshSpec {
+        locs,
+        ..Default::default()
+    })
+}
+
+fn frag_of(locs: Vec<PsLocSpec>) -> Vec<u32> {
+    build_synthetic_frag(&SyntheticFragSpec {
+        locs,
+        ..Default::default()
+    })
+}
+
+fn compacted(ms: &[u32], ps: &[u32]) -> (Vec<u32>, Vec<u32>) {
+    match compact_mesh_fragment_interface(ms, ps, false) {
+        (Cow::Owned(new_ms), Cow::Owned(new_ps)) => (new_ms, new_ps),
+        _ => panic!("expected a compacted pair"),
+    }
+}
+
+fn assert_left_alone(ms: &[u32], ps: &[u32], what: &str) {
+    let (new_ms, new_ps) = compact_mesh_fragment_interface(ms, ps, false);
+    assert!(
+        matches!(new_ms, Cow::Borrowed(_)) && matches!(new_ps, Cow::Borrowed(_)),
+        "{what}: the pair was rewritten"
+    );
+}
+
+#[test]
+fn per_vertex_location_stays_and_the_rest_pack_around_unread_ones() {
+    // 17 Locations, a per-vertex input at 9 and unread ones at 3, 4 and 5 below it.
+    let ms = mesh_of(mesh_locs(17));
+    let ps = frag_of(frag_locs(17, |loc| match loc {
+        3..=5 => Some(PsReadKind::Unused),
+        9 => Some(PsReadKind::PerVertex(0b0101)),
+        _ => None,
+    }));
+    rescan_and_assert_valid(&ms, STORAGE_CLASS_OUTPUT);
+    rescan_and_assert_valid(&ps, STORAGE_CLASS_INPUT);
+    assert_eq!(mesh_output_memory_bytes(&ms), Some(36_864));
+
+    let (new_ms, new_ps) = compacted(&ms, &ps);
+    // Position, 13 packed Locations and the pinned one, all four components each.
+    assert_eq!(mesh_output_memory_bytes(&new_ms), Some(30_720));
+    let routes = assert_stages_agree(&ms, &ps, &new_ms, &new_ps);
+    assert_pinned_unchanged(&ms, &ps, &new_ms, &new_ps, &[9]);
+
+    let locations: Vec<u32> = Module::new(&new_ms)
+        .interface(STORAGE_CLASS_OUTPUT)
+        .into_keys()
+        .collect();
+    assert_eq!(locations, (0..14).collect::<Vec<_>>());
+    // 13 Locations moved in full, none of them onto the pinned one.
+    assert_eq!(routes.len(), 52);
+    assert!(routes.values().all(|&(loc, _)| loc != 9));
+    assert_eq!(routes[&(6, 0)], (3, 0));
+    assert_eq!(routes[&(10, 0)], (6, 0));
+    assert_eq!(routes[&(13, 0)], (10, 0));
+}
+
+#[test]
+fn packed_locations_step_over_a_low_or_high_per_vertex_one() {
+    // Sparse channels beside a pinned Location at the bottom, in the middle and above every
+    // packed one.
+    for pin in [0, 8, 16] {
+        let mut ms_locs = mesh_locs(17);
+        ms_locs[2].scalar_stores = true;
+        ms_locs[2].write_mask = 0b0101;
+        let ms = mesh_of(ms_locs);
+        let ps = frag_of(frag_locs(17, |loc| match loc {
+            _ if loc == pin => Some(PsReadKind::PerVertex(0b1111)),
+            2 => Some(PsReadKind::ScalarAc(0b0101)),
+            5 => Some(PsReadKind::Shuffle(0, 1)),
+            6 | 7 => Some(PsReadKind::Extract(0b1000)),
+            _ => None,
+        }));
+        let (new_ms, new_ps) = compacted(&ms, &ps);
+        assert!(mesh_output_memory_bytes(&new_ms).unwrap() <= MESH_OUTPUT_MEMORY_FLOOR_BYTES);
+        let routes = assert_stages_agree(&ms, &ps, &new_ms, &new_ps);
+        assert_pinned_unchanged(&ms, &ps, &new_ms, &new_ps, &[pin]);
+        assert!(routes.values().all(|&(loc, _)| loc != pin));
+        // 12 full Locations, then 2 + 2 + 1 + 1 channels.
+        assert_eq!(routes.len(), 54);
+        assert_eq!(
+            Module::new(&new_ps).interface(STORAGE_CLASS_INPUT).len(),
+            15
+        );
+    }
+}
+
+#[test]
+fn barycentric_coordinates_do_not_stop_the_pass() {
+    let ms = mesh_of(mesh_locs(16));
+    let ps = build_synthetic_frag(&SyntheticFragSpec {
+        locs: frag_locs(16, |loc| {
+            (4..6).contains(&loc).then_some(PsReadKind::Extract(0b0001))
+        }),
+        add_barycentric: true,
+        ..Default::default()
+    });
+    let (new_ms, new_ps) = compacted(&ms, &ps);
+    assert_eq!(mesh_output_memory_bytes(&new_ms), Some(32_768));
+    assert_stages_agree(&ms, &ps, &new_ms, &new_ps);
+}
+
+#[test]
+fn channels_with_different_interpolation_never_share_a_location() {
+    // Two Locations with one live channel for each kind, so equal kinds can pack together.
+    let kinds: [&[u32]; 7] = [
+        &[],
+        &[DECORATION_FLAT],
+        &[DECORATION_NO_PERSPECTIVE],
+        &[DECORATION_CENTROID],
+        &[DECORATION_SAMPLE],
+        &[DECORATION_NO_PERSPECTIVE, DECORATION_CENTROID],
+        &[DECORATION_NO_PERSPECTIVE, DECORATION_SAMPLE],
+    ];
+    let ms = mesh_of(mesh_locs(21));
+    let mut ps_locs = frag_locs(21, |loc| match loc {
+        0..14 => Some(PsReadKind::Extract(0b0001)),
+        20 => Some(PsReadKind::PerVertex(0b0001)),
+        _ => None,
+    });
+    for (loc, spec) in ps_locs.iter_mut().enumerate().take(14) {
+        spec.decorations = kinds[loc / 2].to_vec();
+    }
+    let ps = frag_of(ps_locs);
+    let (new_ms, new_ps) = compacted(&ms, &ps);
+    let routes = assert_stages_agree(&ms, &ps, &new_ms, &new_ps);
+
+    let inputs = Module::new(&new_ps).interface(STORAGE_CLASS_INPUT);
+    for (kind, decorations) in kinds.iter().enumerate() {
+        let first = 2 * kind as u32;
+        let shared = routes[&(first, 0)].0;
+        assert_eq!(routes[&(first + 1, 0)].0, shared);
+        let mut expected = decorations.to_vec();
+        expected.sort_unstable();
+        assert_eq!(inputs[&shared].1, expected);
+    }
+    let locations: HashSet<u32> = (0..7).map(|k| routes[&(2 * k, 0)].0).collect();
+    assert_eq!(locations.len(), 7, "two kinds share a Location");
+}
+
+#[test]
+fn sixteen_bit_integer_and_multi_location_types_leave_the_pair_alone() {
+    // Location 8 is per-vertex in every pair; Location 0, at 24 so that two Locations are free
+    // for the array, is the one whose type changes.
+    let ms_spec = || {
+        let mut locs = mesh_locs(17);
+        locs[0].loc = 24;
+        SyntheticMeshSpec {
+            locs,
+            ..Default::default()
+        }
+    };
+    let ps_spec = || {
+        let mut locs = frag_locs(17, |loc| match loc {
+            3 | 4 => Some(PsReadKind::Unused),
+            8 => Some(PsReadKind::PerVertex(0b0001)),
+            _ => None,
+        });
+        locs[0].loc = 24;
+        // Leave Location 9 free for the per-vertex array over 8 and 9.
+        locs[9].loc = 28;
+        SyntheticFragSpec {
+            locs,
+            ..Default::default()
+        }
+    };
+    let (ms, ps) = (
+        build_synthetic_mesh(&ms_spec()),
+        build_synthetic_frag(&ps_spec()),
+    );
+    compacted(&ms, &ps);
+
+    for (what, spec) in [
+        (
+            "16-bit mesh output",
+            SyntheticMeshSpec {
+                use_half_loc0: true,
+                ..ms_spec()
+            },
+        ),
+        (
+            "integer mesh output",
+            SyntheticMeshSpec {
+                use_uvec4_loc0: true,
+                ..ms_spec()
+            },
+        ),
+        (
+            "mesh output array over two Locations",
+            SyntheticMeshSpec {
+                use_array_loc0: true,
+                ..ms_spec()
+            },
+        ),
+    ] {
+        let bad = build_synthetic_mesh(&spec);
+        rescan_and_assert_valid(&bad, STORAGE_CLASS_OUTPUT);
+        assert_left_alone(&bad, &ps, what);
+    }
+
+    for (what, spec) in [
+        (
+            "16-bit input",
+            SyntheticFragSpec {
+                use_half_loc0: true,
+                ..ps_spec()
+            },
+        ),
+        (
+            "integer input",
+            SyntheticFragSpec {
+                use_int_loc0: true,
+                ..ps_spec()
+            },
+        ),
+        (
+            "input array over two Locations",
+            SyntheticFragSpec {
+                add_array_input: true,
+                ..ps_spec()
+            },
+        ),
+        (
+            "per-vertex array over two Locations",
+            SyntheticFragSpec {
+                spanning_per_vertex: true,
+                ..ps_spec()
+            },
+        ),
+    ] {
+        let bad = build_synthetic_frag(&spec);
+        rescan_and_assert_valid(&bad, STORAGE_CLASS_INPUT);
+        assert_left_alone(&ms, &bad, what);
+    }
+}
+
+#[test]
+fn per_vertex_inputs_that_cannot_be_kept_in_place_leave_the_pair_alone() {
+    let ps = frag_of(frag_locs(17, |loc| match loc {
+        3..=5 => Some(PsReadKind::Unused),
+        16 => Some(PsReadKind::PerVertex(0b0001)),
+        _ => None,
+    }));
+    compacted(&mesh_of(mesh_locs(17)), &ps);
+    assert_left_alone(&mesh_of(mesh_locs(16)), &ps, "no mesh output to keep");
+
+    let mut locs = frag_locs(17, |loc| {
+        (loc == 16).then_some(PsReadKind::PerVertex(0b0001))
+    });
+    locs[3].loc = 16;
+    assert_left_alone(
+        &mesh_of(mesh_locs(17)),
+        &frag_of(locs),
+        "second input at the pinned Location",
+    );
+}
+
+#[test]
+fn per_vertex_pair_that_still_does_not_fit_is_left_alone() {
+    // Four one-channel inputs pack into one, which leaves 17 Locations: 36,864 bytes.
+    let ms = mesh_of(mesh_locs(20));
+    let ps = frag_of(frag_locs(20, |loc| match loc {
+        0..4 => Some(PsReadKind::Extract(0b0001)),
+        19 => Some(PsReadKind::PerVertex(0b0001)),
+        _ => None,
+    }));
+    assert_eq!(mesh_output_memory_bytes(&ms), Some(43_008));
+    assert_left_alone(&ms, &ps, "over the limit after packing");
+}
+
+#[test]
+fn gfx10_spv_per_vertex_pair_compacts_and_validates() {
+    let (ms, ps) = build_gfx10_spv_16loc_sparse_pair(Some(8));
+    rescan_and_assert_valid(&ms, STORAGE_CLASS_OUTPUT);
+    rescan_and_assert_valid(&ps, STORAGE_CLASS_INPUT);
+    assert_eq!(mesh_output_memory_bytes(&ms), Some(34_816));
+    let (_, decorations) = &Module::new(&ps).interface(STORAGE_CLASS_INPUT)[&8];
+    assert!(decorations.contains(&DECORATION_PER_VERTEX_KHR));
+
+    let (new_ms, new_ps) = compacted(&ms, &ps);
+    assert!(mesh_output_memory_bytes(&new_ms).unwrap() <= MESH_OUTPUT_MEMORY_FLOOR_BYTES);
+    assert_stages_agree(&ms, &ps, &new_ms, &new_ps);
+    assert_pinned_unchanged(&ms, &ps, &new_ms, &new_ps, &[8]);
 }

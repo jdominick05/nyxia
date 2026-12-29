@@ -1,26 +1,26 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::header::MeshHeaderScan;
 use super::{
-    BUILTIN_BARY_COORD_KHR, BUILTIN_BARY_COORD_NO_PERSP_KHR, CAPABILITY_FRAGMENT_BARYCENTRIC_KHR,
-    DECORATION_BUILT_IN, DECORATION_CENTROID, DECORATION_COMPONENT, DECORATION_FLAT,
-    DECORATION_LOCATION, DECORATION_NO_PERSPECTIVE, DECORATION_PATCH, DECORATION_PER_PRIMITIVE_EXT,
+    BUILTIN_BARY_COORD_KHR, BUILTIN_BARY_COORD_NO_PERSP_KHR, DECORATION_BUILT_IN,
+    DECORATION_CENTROID, DECORATION_COMPONENT, DECORATION_FLAT, DECORATION_LOCATION,
+    DECORATION_NO_PERSPECTIVE, DECORATION_PATCH, DECORATION_PER_PRIMITIVE_EXT,
     DECORATION_PER_VERTEX_KHR, DECORATION_RELAXED_PRECISION, DECORATION_SAMPLE,
     EXEC_MODEL_FRAGMENT, GlobalVar, HEADER_WORDS, InstSpan, InterpQuals, MsCandidateVar,
-    MsScalarAc, MsV4Ac, OP_ACCESS_CHAIN, OP_BITCAST, OP_CAPABILITY, OP_COMPOSITE_CONSTRUCT,
-    OP_COMPOSITE_EXTRACT, OP_COMPOSITE_INSERT, OP_CONSTANT, OP_CONSTANT_COMPOSITE,
-    OP_CONSTANT_FALSE, OP_CONSTANT_NULL, OP_CONSTANT_SAMPLER, OP_CONSTANT_TRUE, OP_COPY_OBJECT,
-    OP_DECORATE, OP_DECORATE_ID, OP_DECORATE_STRING, OP_DECORATION_GROUP, OP_ENTRY_POINT,
-    OP_EXT_INST, OP_EXT_INST_IMPORT, OP_FUNCTION, OP_FUNCTION_CALL, OP_FUNCTION_PARAMETER,
-    OP_GROUP_DECORATE, OP_IN_BOUNDS_ACCESS_CHAIN, OP_LABEL, OP_LOAD, OP_MEMBER_DECORATE, OP_PHI,
-    OP_SPEC_CONSTANT, OP_SPEC_CONSTANT_COMPOSITE, OP_SPEC_CONSTANT_FALSE, OP_SPEC_CONSTANT_OP,
-    OP_SPEC_CONSTANT_TRUE, OP_STORE, OP_STRING, OP_TYPE_ARRAY, OP_TYPE_BOOL, OP_TYPE_FLOAT,
-    OP_TYPE_FUNCTION, OP_TYPE_IMAGE, OP_TYPE_INT, OP_TYPE_MATRIX, OP_TYPE_POINTER,
-    OP_TYPE_RUNTIME_ARRAY, OP_TYPE_SAMPLED_IMAGE, OP_TYPE_SAMPLER, OP_TYPE_STRUCT, OP_TYPE_VECTOR,
-    OP_TYPE_VOID, OP_UNDEF, OP_VARIABLE, OP_VECTOR_SHUFFLE, PsCandidateVar, PsScalarAc,
-    STORAGE_CLASS_INPUT, STORAGE_CLASS_OUTPUT, SpirvType, frame_insts,
-    function_inst_uses_tracked_id, header_inst_has_disallowed_ref, is_annotation_opcode,
-    spirv_string_word_len, validate_spirv_header, visit_function_inst_id_operands,
+    MsScalarAc, MsV4Ac, OP_ACCESS_CHAIN, OP_BITCAST, OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT,
+    OP_COMPOSITE_INSERT, OP_CONSTANT, OP_CONSTANT_COMPOSITE, OP_CONSTANT_FALSE, OP_CONSTANT_NULL,
+    OP_CONSTANT_SAMPLER, OP_CONSTANT_TRUE, OP_COPY_OBJECT, OP_DECORATE, OP_DECORATE_ID,
+    OP_DECORATE_STRING, OP_DECORATION_GROUP, OP_ENTRY_POINT, OP_EXT_INST, OP_EXT_INST_IMPORT,
+    OP_FUNCTION, OP_FUNCTION_CALL, OP_FUNCTION_PARAMETER, OP_GROUP_DECORATE,
+    OP_IN_BOUNDS_ACCESS_CHAIN, OP_LABEL, OP_LOAD, OP_MEMBER_DECORATE, OP_PHI, OP_SPEC_CONSTANT,
+    OP_SPEC_CONSTANT_COMPOSITE, OP_SPEC_CONSTANT_FALSE, OP_SPEC_CONSTANT_OP, OP_SPEC_CONSTANT_TRUE,
+    OP_STORE, OP_STRING, OP_TYPE_ARRAY, OP_TYPE_BOOL, OP_TYPE_FLOAT, OP_TYPE_FUNCTION,
+    OP_TYPE_IMAGE, OP_TYPE_INT, OP_TYPE_MATRIX, OP_TYPE_POINTER, OP_TYPE_RUNTIME_ARRAY,
+    OP_TYPE_SAMPLED_IMAGE, OP_TYPE_SAMPLER, OP_TYPE_STRUCT, OP_TYPE_VECTOR, OP_TYPE_VOID, OP_UNDEF,
+    OP_VARIABLE, OP_VECTOR_SHUFFLE, PsCandidateVar, PsScalarAc, STORAGE_CLASS_INPUT,
+    STORAGE_CLASS_OUTPUT, SpirvType, frame_insts, function_inst_uses_tracked_id,
+    header_inst_has_disallowed_ref, is_annotation_opcode, spirv_string_word_len,
+    validate_spirv_header, visit_function_inst_id_operands,
 };
 
 /// Full analyzed state of `ms_words` ready for compaction and rewrite.
@@ -29,10 +29,6 @@ pub(super) struct MsAnalysis {
     pub(super) first_function_idx: usize,
     pub(super) mesh_entry_inst_idx: usize,
     pub(super) last_annotation_idx: usize,
-    pub(super) output_vertices: u32,
-    pub(super) output_primitives: u32,
-    pub(super) per_vertex_scalars: u32,
-    pub(super) per_primitive_scalars: u32,
     pub(super) f32_ty: u32,
     pub(super) v4f32_ty: u32,
     pub(super) arr_ty: u32,
@@ -47,7 +43,37 @@ pub(super) struct MsAnalysis {
     pub(super) max_seen_id: u32,
 }
 
-pub(super) fn analyze_mesh_module(words: &[u32], scan: MeshHeaderScan) -> Option<MsAnalysis> {
+/// `(element, length)` of an array type: an inter-stage variable's per-vertex level and the type
+/// that takes its `Location`s.
+fn array_of(types: &HashMap<u32, SpirvType>, ty: u32) -> Option<(u32, u32)> {
+    match types.get(&ty) {
+        Some(&SpirvType::Array { elem, len_const }) => Some((elem, len_const)),
+        _ => None,
+    }
+}
+
+/// A 16- or 32-bit scalar or vector: exactly one `Location`. Arrays, matrices, structures and
+/// 64-bit types can span several and are not.
+fn takes_one_location(types: &HashMap<u32, SpirvType>, ty: u32) -> bool {
+    let scalar = |ty: u32| {
+        matches!(
+            types.get(&ty),
+            Some(SpirvType::Int { width: 16 | 32, .. } | SpirvType::Float { width: 16 | 32 })
+        )
+    };
+    match types.get(&ty) {
+        Some(&SpirvType::Vector { elem, count }) => count <= 4 && scalar(elem),
+        _ => scalar(ty),
+    }
+}
+
+/// `pinned` holds the `Location`s of the fragment stage's `PerVertexKHR` inputs: the outputs at
+/// them stay as they are and are not candidates.
+pub(super) fn analyze_mesh_module(
+    words: &[u32],
+    scan: MeshHeaderScan,
+    pinned: &BTreeSet<u32>,
+) -> Option<MsAnalysis> {
     if scan.mesh_entry_count != 1 {
         return None;
     }
@@ -86,6 +112,7 @@ pub(super) fn analyze_mesh_module(words: &[u32], scan: MeshHeaderScan) -> Option
     let mut candidates_by_loc: BTreeMap<u32, MsCandidateVar> = BTreeMap::new();
     let mut candidates_by_id: HashMap<u32, MsCandidateVar> = HashMap::new();
     let mut canonical_types: Option<(u32, u32, u32)> = None; // (f32_ty, v4f32_ty, arr_ty)
+    let mut pinned_outputs: BTreeSet<u32> = BTreeSet::new();
 
     for gv in &scan.global_vars {
         if gv.storage_class != STORAGE_CLASS_OUTPUT || !scan.mesh_interface.contains(&gv.var_id) {
@@ -105,6 +132,24 @@ pub(super) fn analyze_mesh_module(words: &[u32], scan: MeshHeaderScan) -> Option
             || scan.entry_point_fns.contains(&gv.var_id)
         {
             return None;
+        }
+
+        if pinned.contains(&loc) {
+            let Some(&SpirvType::Pointer {
+                storage: STORAGE_CLASS_OUTPUT,
+                pointee,
+            }) = scan.types.get(&gv.ptr_ty)
+            else {
+                return None;
+            };
+            let (elem, len_const) = array_of(&scan.types, pointee)?;
+            if scan.int32_constants.get(&len_const).copied() != Some(scan.output_vertices)
+                || !takes_one_location(&scan.types, elem)
+                || !pinned_outputs.insert(loc)
+            {
+                return None;
+            }
+            continue;
         }
 
         // Collect and validate every `OpDecorate` on this candidate variable.
@@ -165,6 +210,11 @@ pub(super) fn analyze_mesh_module(words: &[u32], scan: MeshHeaderScan) -> Option
         {
             return None;
         }
+    }
+
+    // A `PerVertexKHR` input without an output has nothing that could be kept in place.
+    if pinned_outputs != *pinned {
+        return None;
     }
 
     let (f32_ty, v4f32_ty, arr_ty) = canonical_types?;
@@ -435,10 +485,6 @@ pub(super) fn analyze_mesh_module(words: &[u32], scan: MeshHeaderScan) -> Option
         first_function_idx,
         mesh_entry_inst_idx: scan.mesh_entry_inst_idx,
         last_annotation_idx,
-        output_vertices: scan.output_vertices,
-        output_primitives: scan.output_primitives,
-        per_vertex_scalars: scan.per_vertex_scalars,
-        per_primitive_scalars: scan.per_primitive_scalars,
         f32_ty,
         v4f32_ty,
         arr_ty,
@@ -466,6 +512,8 @@ pub(super) struct PsAnalysis {
     pub(super) undecorated_in_v4_ptr: Option<u32>,
     pub(super) candidates_by_loc: BTreeMap<u32, PsCandidateVar>,
     pub(super) candidates_by_id: HashMap<u32, PsCandidateVar>,
+    /// `Location`s of `PerVertexKHR` inputs, which keep their numbers in both stages.
+    pub(super) pinned: BTreeSet<u32>,
     pub(super) ac_f32: HashMap<u32, PsScalarAc>,
     pub(super) read_mask_by_loc: HashMap<u32, u8>,
     pub(super) max_seen_id: u32,
@@ -513,11 +561,6 @@ pub(super) fn analyze_fragment_module(words: &[u32], ps_absent: bool) -> Option<
             last_annotation_idx = Some(idx);
         }
         match inst.opcode {
-            OP_CAPABILITY => {
-                if ops.first() == Some(&CAPABILITY_FRAGMENT_BARYCENTRIC_KHR) {
-                    return None;
-                }
-            }
             OP_ENTRY_POINT => {
                 if ops.len() < 3 {
                     return None;
@@ -567,11 +610,7 @@ pub(super) fn analyze_fragment_module(words: &[u32], ps_absent: bool) -> Option<
                         }
                     }
                     DECORATION_BUILT_IN => {
-                        let bi = *ops.get(2)?;
-                        if matches!(bi, BUILTIN_BARY_COORD_KHR | BUILTIN_BARY_COORD_NO_PERSP_KHR) {
-                            return None;
-                        }
-                        built_ins.insert(target, bi);
+                        built_ins.insert(target, *ops.get(2)?);
                     }
                     DECORATION_COMPONENT => {
                         component_decorated.insert(target);
@@ -600,6 +639,7 @@ pub(super) fn analyze_fragment_module(words: &[u32], ps_absent: bool) -> Option<
                     DECORATION_LOCATION => {
                         member_locations.insert(key);
                     }
+                    DECORATION_PER_VERTEX_KHR => return None,
                     _ => {}
                 }
             }
@@ -758,14 +798,11 @@ pub(super) fn analyze_fragment_module(words: &[u32], ps_absent: bool) -> Option<
         return None;
     }
 
-    if !per_vertex.is_empty() {
-        return None;
-    }
-
     // Validate all `Input` variables in `ps_words`.
     let mut candidates_by_loc: BTreeMap<u32, PsCandidateVar> = BTreeMap::new();
     let mut candidates_by_id: HashMap<u32, PsCandidateVar> = HashMap::new();
     let mut canonical_types: Option<(u32, u32)> = None; // (f32_ty, v4f32_ty)
+    let mut pinned: BTreeSet<u32> = BTreeSet::new();
 
     for gv in &global_vars {
         if gv.storage_class != STORAGE_CLASS_INPUT {
@@ -796,13 +833,27 @@ pub(super) fn analyze_fragment_module(words: &[u32], ps_absent: bool) -> Option<
         if gv.has_initializer
             || built_ins.contains_key(&gv.var_id)
             || per_primitive.contains(&gv.var_id)
-            || per_vertex.contains(&gv.var_id)
             || component_decorated.contains(&gv.var_id)
             || group_or_ext_decorated.contains(&gv.var_id)
             || non_frag_interface.contains(&gv.var_id)
             || entry_point_fns.contains(&gv.var_id)
         {
             return None;
+        }
+
+        if per_vertex.contains(&gv.var_id) {
+            let Some(&SpirvType::Pointer {
+                storage: STORAGE_CLASS_INPUT,
+                pointee,
+            }) = types.get(&gv.ptr_ty)
+            else {
+                return None;
+            };
+            let (elem, _) = array_of(&types, pointee)?;
+            if !takes_one_location(&types, elem) || !pinned.insert(loc) {
+                return None;
+            }
+            continue;
         }
 
         let mut quals = InterpQuals::default();
@@ -854,6 +905,13 @@ pub(super) fn analyze_fragment_module(words: &[u32], ps_absent: bool) -> Option<
         }
     }
 
+    // Every `PerVertexKHR` decoration must be on one of the inputs pinned above, and no other
+    // input may share a pinned `Location`.
+    if per_vertex.len() != pinned.len() || candidates_by_loc.keys().any(|loc| pinned.contains(loc))
+    {
+        return None;
+    }
+
     if candidates_by_loc.is_empty() {
         return Some(PsAnalysis {
             insts,
@@ -866,6 +924,7 @@ pub(super) fn analyze_fragment_module(words: &[u32], ps_absent: bool) -> Option<
             undecorated_in_v4_ptr: None,
             candidates_by_loc,
             candidates_by_id,
+            pinned,
             ac_f32: HashMap::new(),
             read_mask_by_loc: HashMap::new(),
             max_seen_id,
@@ -1112,6 +1171,7 @@ pub(super) fn analyze_fragment_module(words: &[u32], ps_absent: bool) -> Option<
         undecorated_in_v4_ptr,
         candidates_by_loc,
         candidates_by_id,
+        pinned,
         ac_f32,
         read_mask_by_loc,
         max_seen_id,
