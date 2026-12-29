@@ -590,3 +590,55 @@ fn a_frame_counts_the_lists_it_creates_and_begins_again() {
     assert!(frame.lists_created >= 1, "{}", frame.lists_created);
     assert!(frame.lists_rebegun >= 1, "{}", frame.lists_rebegun);
 }
+
+#[test]
+fn upload_pool_batches_are_charged_to_their_category() {
+    use crate::resource::UploadPreparePool;
+
+    let _on = enabled_session(false);
+    let mut session = Session::new();
+    close(&mut session);
+    let pool = UploadPreparePool::new(2);
+
+    // Parallel batch booked under Descriptors must not leak into TexturePrepare.
+    let out = pool.execute_batch(
+        vec![0u32; 4],
+        2,
+        Category::Descriptors,
+        |&v| {
+            sleep(Duration::from_millis(5));
+            v + 1
+        },
+        |_| 0,
+    );
+    assert_eq!(out, vec![1, 1, 1, 1]);
+    let frame = close(&mut session).expect("over the 1 ms limit");
+    assert_adds_up(&frame);
+    assert!(
+        ms(&frame, Category::Descriptors) >= 4.0,
+        "descriptors={} ms",
+        ms(&frame, Category::Descriptors)
+    );
+    assert_eq!(ms(&frame, Category::TexturePrepare), 0.0);
+
+    // Inline batch booked under TexturePrepare must not leak into Descriptors.
+    let out = pool.execute_batch(
+        vec![0u32; 2],
+        1,
+        Category::TexturePrepare,
+        |&v| {
+            sleep(Duration::from_millis(5));
+            v + 2
+        },
+        |_| 0,
+    );
+    assert_eq!(out, vec![2, 2]);
+    let frame = close(&mut session).expect("over the 1 ms limit");
+    assert_adds_up(&frame);
+    assert!(
+        ms(&frame, Category::TexturePrepare) >= 4.0,
+        "texture_prepare={} ms",
+        ms(&frame, Category::TexturePrepare)
+    );
+    assert_eq!(ms(&frame, Category::Descriptors), 0.0);
+}
