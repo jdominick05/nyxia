@@ -12510,7 +12510,7 @@ fn xbox_inline_srv_x_uploads_dirty_refreshes_and_cleans_up_on_drop() {
         ..Default::default()
     };
 
-    // 1. Initial creation uploads both mips with exact guest bytes and sets copy_dest = true.
+    // 1. Creation queues the texture; the batch uploads both mips with exact guest bytes.
     let mut trace = XboxCreateSrvXTrace {
         desc: None,
         status: "",
@@ -12532,9 +12532,13 @@ fn xbox_inline_srv_x_uploads_dirty_refreshes_and_cleans_up_on_drop() {
         Some(XboxCreateSrvXInlineMeta {
             inline: true,
             layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-            uploaded: 12,
+            uploaded: 0,
         })
     );
+    assert!(host.ops.lock().unwrap().b2t_copies.is_empty());
+    dev.state
+        .upload_tracker
+        .flush_first_uploads(&dev.state.host);
     {
         let ops = host.ops.lock().unwrap();
         assert_eq!(ops.created_textures.len(), 1);
@@ -12616,6 +12620,9 @@ fn xbox_inline_srv_x_uploads_dirty_refreshes_and_cleans_up_on_drop() {
         S_OK
     );
     assert_eq!(trace.inline_meta.unwrap().uploaded, 0);
+    dev.state
+        .upload_tracker
+        .flush_first_uploads(&dev.state.host);
     assert!(host.ops.lock().unwrap().b2t_copies.is_empty());
 
     guest_zero[0..4].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);

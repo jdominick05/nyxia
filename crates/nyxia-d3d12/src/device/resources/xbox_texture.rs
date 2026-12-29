@@ -995,18 +995,10 @@ pub(in crate::device) fn resolve_or_create_xbox_texture(
             .arm_retired(&retire_ids, retire_epoch, &tickets);
         let _ = state.xbox_inline_textures.reap_completed(&*state.host);
     }
-    let uploaded = if let Some(ref b) = backing {
-        let up = b.upload_initial_or_mark_pending(&state.host, true, is_non_writable);
-        if is_non_writable
-            && (is_linear_layout || (b.layout.is_tiled() && b.has_pending_unpopulated()))
-        {
-            state
-                .upload_tracker
-                .register_inline_xbox_texture(&state.host, b);
-        }
-        up
-    } else {
-        0
-    };
-    Ok((entry, true, uploaded))
+    if let Some(ref b) = backing {
+        state
+            .upload_tracker
+            .queue_first_upload(&state.host, b, is_non_writable, is_linear_layout);
+    }
+    Ok((entry, true, 0))
 }

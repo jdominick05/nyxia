@@ -55,6 +55,8 @@ pub use reaper::{
     DeferredTextureReaper,
 };
 pub(crate) use reaper::{RetiredTexture, destroy_retired_texture, fail_closed_retired_texture};
+#[cfg(test)]
+pub(crate) use upload::FIRST_UPLOAD_BATCH_TEXTURES;
 #[allow(unused_imports)]
 pub(crate) use upload::is_writable_page_protection;
 #[cfg(test)]

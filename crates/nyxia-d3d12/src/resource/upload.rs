@@ -862,6 +862,23 @@ impl Drop for GuestVaSync {
     }
 }
 
+/// A batch of first uploads goes to the queue when the list holds this many textures, or
+/// [`BATCH_STAGING_CHUNK_BYTES`] of guest content, whichever comes first.
+pub(crate) const FIRST_UPLOAD_BATCH_TEXTURES: usize = 64;
+
+struct FirstUpload {
+    backing: Arc<XboxTextureGuestBacking>,
+    /// Not a render target, depth target or UAV: scanned again while it can still fill.
+    non_writable: bool,
+    linear: bool,
+}
+
+#[derive(Default)]
+struct FirstUploads {
+    entries: Vec<FirstUpload>,
+    bytes: u64,
+}
+
 enum DeferredXboxEntry {
     Placed(Arc<ResourceInner>),
     Inline(Arc<XboxTextureGuestBacking>, Arc<dyn HostGpu>),
@@ -937,6 +954,8 @@ pub struct UploadTracker {
     /// Held while the queued comparisons upload, so that no submission passes them, and while a
     /// reference decides between comparing now and queueing.
     recheck_order: Mutex<()>,
+    /// New inline textures whose content the next batch reads and uploads.
+    first_uploads: Mutex<FirstUploads>,
     host: Weak<dyn HostGpu>,
     device_timeline: Option<Arc<DeviceTimeline>>,
     deferred_buffer_reaper: Arc<DeferredBufferReaper>,
@@ -975,6 +994,7 @@ impl UploadTracker {
             submission_window: AtomicU64::new(0),
             rechecks: Mutex::default(),
             recheck_order: Mutex::default(),
+            first_uploads: Mutex::default(),
             resource_textures: Arc::default(),
             host: Weak::<gantry_host_api::mock::MockHost>::new(),
             device_timeline: None,
@@ -1027,6 +1047,7 @@ impl UploadTracker {
             submission_window: AtomicU64::new(0),
             rechecks: Mutex::default(),
             recheck_order: Mutex::default(),
+            first_uploads: Mutex::default(),
             resource_textures: Arc::default(),
             host: Arc::downgrade(host),
             device_timeline: Some(device_timeline),
@@ -1228,6 +1249,83 @@ impl UploadTracker {
             .push((Arc::downgrade(backing), Arc::downgrade(host)));
     }
 
+    /// Put a new inline texture on the first-upload list. Its content is read and uploaded with
+    /// the other new textures, before the next submission of the title or when the list is full,
+    /// and it then joins the per-submission scan if it can still change.
+    pub(crate) fn queue_first_upload(
+        &self,
+        host: &Arc<dyn HostGpu>,
+        backing: &Arc<XboxTextureGuestBacking>,
+        non_writable: bool,
+        linear: bool,
+    ) {
+        backing.mark_first_upload_queued();
+        let full = {
+            let mut list = self.first_uploads.lock().unwrap_or_else(|p| p.into_inner());
+            list.bytes = list.bytes.saturating_add(backing.estimated_prepare_bytes());
+            list.entries.push(FirstUpload {
+                backing: Arc::clone(backing),
+                non_writable,
+                linear,
+            });
+            list.entries.len() >= FIRST_UPLOAD_BATCH_TEXTURES
+                || list.bytes >= BATCH_STAGING_CHUNK_BYTES
+        };
+        if full {
+            self.flush_first_uploads(host);
+        }
+    }
+
+    /// Read, detile and submit everything on the first-upload list. Returns once it is all on the
+    /// host queue, including what another thread took off the list just before. A failed upload
+    /// is dropped, as a failed one at a descriptor is.
+    pub(crate) fn flush_first_uploads(&self, host: &Arc<dyn HostGpu>) {
+        let _order = self.staging_reaper.first_upload_order();
+        let list =
+            std::mem::take(&mut *self.first_uploads.lock().unwrap_or_else(|p| p.into_inner()));
+        if list.entries.is_empty() {
+            return;
+        }
+        let workers = parallel_texture_prepare_workers(
+            list.entries.len(),
+            list.bytes,
+            std::thread::available_parallelism().map_or(1, |n| n.get()),
+        );
+        let jobs: Vec<_> = list
+            .entries
+            .iter()
+            .map(|entry| {
+                (
+                    Arc::clone(&entry.backing),
+                    Arc::clone(host),
+                    entry.non_writable,
+                )
+            })
+            .collect();
+        let prepared = self.prepare_pool.execute_batch(
+            jobs,
+            workers,
+            |(backing, host, track_pending)| backing.prepare_first_upload(host, *track_pending),
+            |_| Err(GpuError::InvalidArgument("upload prepare job panicked")),
+        );
+        let mut batch = TextureUploadBatch::new(self.batch_chunk_bytes.load(Ordering::Relaxed));
+        for upload in prepared.into_iter().flatten().flatten() {
+            batch.push(upload, |_| {});
+        }
+        batch.flush(|_| {});
+        for entry in list.entries {
+            let backing = &entry.backing;
+            backing.first_upload_done();
+            if entry.non_writable
+                && !backing.is_destroyed()
+                && (entry.linear
+                    || (backing.layout.is_tiled() && backing.has_pending_unpopulated()))
+            {
+                self.register_inline_xbox_texture(host, backing);
+            }
+        }
+    }
+
     /// A descriptor refers to `backing` again: upload what the title wrote since. A texture that
     /// finds its changes by hash is compared once per submission window; a further reference in
     /// the same window is compared once more at the next submission, so that a write between the
@@ -1237,6 +1335,13 @@ impl UploadTracker {
         host: &Arc<dyn HostGpu>,
         backing: &Arc<XboxTextureGuestBacking>,
     ) -> u64 {
+        if backing.first_upload_queued() {
+            return 0;
+        }
+        if backing.first_upload_running() {
+            // Another thread is submitting it; what comes after must follow that submission.
+            drop(self.staging_reaper.first_upload_order());
+        }
         if backing.hashes_content() {
             let _order = self.recheck_order.lock().unwrap_or_else(|p| p.into_inner());
             if !backing.first_reference_in(self.submission_window.load(Ordering::Acquire)) {
@@ -1310,6 +1415,9 @@ impl UploadTracker {
         self.staging_reaper.reap_completed();
         if let Some(host) = self.host.upgrade() {
             self.reap_deferred(&*host);
+        }
+        if let Some(host) = self.host.upgrade() {
+            self.flush_first_uploads(&host);
         }
         self.run_rechecks();
 

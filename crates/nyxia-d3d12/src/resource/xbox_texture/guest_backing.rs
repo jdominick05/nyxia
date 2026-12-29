@@ -3,7 +3,7 @@
 use std::ops::Range;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -40,6 +40,12 @@ use crate::types::{
 /// How long a spare snapshot buffer goes unused before its texture gives it back. A time and
 /// not a number of scans: one frame can hold hundreds of submissions, and each one scans.
 pub(crate) const SPARE_IDLE: Duration = Duration::from_secs(2);
+
+const FIRST_UPLOAD_NONE: u8 = 0;
+/// On the list; the guest content has not been read yet.
+const FIRST_UPLOAD_QUEUED: u8 = 1;
+/// Being read and submitted.
+const FIRST_UPLOAD_RUNNING: u8 = 2;
 
 /// Per-subresource raw tiled baseline tracking state.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -137,6 +143,8 @@ pub(crate) struct XboxTextureGuestBacking {
     checked_in: AtomicU64,
     /// Another reference came in that window; the next submission compares once more.
     recheck_queued: AtomicBool,
+    /// Where the texture stands on the first-upload list.
+    first_upload: AtomicU8,
     telemetry: Option<Arc<InlineTextureResidencyTelemetry>>,
 }
 
@@ -199,6 +207,7 @@ impl XboxTextureGuestBacking {
             spare: Mutex::new(None),
             checked_in: AtomicU64::new(u64::MAX),
             recheck_queued: AtomicBool::new(false),
+            first_upload: AtomicU8::new(FIRST_UPLOAD_NONE),
             telemetry: None,
         }
     }
@@ -235,6 +244,24 @@ impl XboxTextureGuestBacking {
 
     pub(crate) fn recheck_taken(&self) {
         self.recheck_queued.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn mark_first_upload_queued(&self) {
+        self.first_upload
+            .store(FIRST_UPLOAD_QUEUED, Ordering::SeqCst);
+    }
+
+    /// The content has not been read yet; the coming upload takes whatever guest memory holds.
+    pub(crate) fn first_upload_queued(&self) -> bool {
+        self.first_upload.load(Ordering::SeqCst) == FIRST_UPLOAD_QUEUED
+    }
+
+    pub(crate) fn first_upload_running(&self) -> bool {
+        self.first_upload.load(Ordering::SeqCst) == FIRST_UPLOAD_RUNNING
+    }
+
+    pub(crate) fn first_upload_done(&self) {
+        self.first_upload.store(FIRST_UPLOAD_NONE, Ordering::SeqCst);
     }
 
     /// Attach a [`GuestMemoryPinner`] that pins `[base_addr .. base_addr + readable_len)` across
@@ -800,40 +827,68 @@ impl XboxTextureGuestBacking {
         allow_initial_upload: bool,
         track_pending_if_zero: bool,
     ) -> u64 {
-        if self.destroyed.load(Ordering::Acquire) {
+        if !allow_initial_upload {
             return 0;
+        }
+        match self.scan_initial_content(track_pending_if_zero) {
+            Some((subs, snapshots)) => self
+                .upload_subresources_with_snapshots(host, &subs, snapshots)
+                .unwrap_or(0),
+            None => 0,
+        }
+    }
+
+    /// [`Self::upload_initial_or_mark_pending`] for a backing on the first-upload list: read the
+    /// content now and return it for the shared batch.
+    pub(crate) fn prepare_first_upload(
+        self: &Arc<Self>,
+        host: &Arc<dyn HostGpu>,
+        track_pending_if_zero: bool,
+    ) -> GpuResult<Option<PreparedTextureUpload>> {
+        // `destroy_host_resources` stores `destroyed` and then reads this; in this order one of
+        // the two sees the other.
+        self.first_upload
+            .store(FIRST_UPLOAD_RUNNING, Ordering::SeqCst);
+        if self.destroyed.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        match self.scan_initial_content(track_pending_if_zero) {
+            Some((subs, snapshots)) => {
+                self.prepare_upload_from_subs(host, &subs, snapshots, true, None)
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// The subresources a new texture has content for, with their snapshots when they had to be
+    /// detiled, and the others recorded as pending.
+    fn scan_initial_content(
+        &self,
+        track_pending_if_zero: bool,
+    ) -> Option<(Vec<usize>, Option<Vec<PreparedSubresourceSnapshot>>)> {
+        if self.destroyed.load(Ordering::Acquire) {
+            return None;
         }
         let sub_count = self.layout.subresources.len();
         if !self.layout.is_tiled() {
-            if !allow_initial_upload {
-                return 0;
-            }
-            let Some((readable_len, pin)) = self.pin_readable_guest_len() else {
-                return 0;
-            };
+            let (readable_len, pin) = self.pin_readable_guest_len()?;
             // SAFETY: `pin_readable_guest_len` verified `[base_addr .. base_addr + readable_len)`
             // is committed, readable, bounded by `isize::MAX`, and pinned (when wired) for `pin`.
             let guest_bytes =
                 unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
             let has_nonzero = has_any_nonzero_byte(guest_bytes);
             drop(pin);
-            if has_nonzero {
-                let all_subs: Vec<usize> = (0..sub_count).collect();
-                return self.upload_subresources(host, &all_subs).unwrap_or(0);
-            }
-            return 0;
+            // No snapshot: the upload can copy straight from guest memory.
+            return has_nonzero.then(|| ((0..sub_count).collect(), None));
         }
 
-        if !allow_initial_upload {
-            return 0;
-        }
         let Some((readable_len, pin)) = self.pin_readable_guest_len() else {
             if track_pending_if_zero && sub_count > 0 {
                 let mut st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
                 st.pending_unpopulated = (0..sub_count).collect();
                 self.has_pending.store(true, Ordering::Release);
             }
-            return 0;
+            return None;
         };
         // SAFETY: `pin_readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
         // committed, readable, bounded by `isize::MAX`, and pinned (when wired) for `pin`.
@@ -863,12 +918,7 @@ impl XboxTextureGuestBacking {
             self.has_pending.store(true, Ordering::Release);
             self.wake_from_dormant();
         }
-        if nonzero.is_empty() {
-            0
-        } else {
-            self.upload_subresources_with_snapshots(host, &nonzero, Some(snapshots))
-                .unwrap_or(0)
-        }
+        (!nonzero.is_empty()).then_some((nonzero, Some(snapshots)))
     }
 
     fn compute_staging_plans(
@@ -2017,12 +2067,21 @@ impl XboxTextureGuestBacking {
     /// Returns `true` when the owning texture may be safely destroyed, or `false` if waiting
     /// failed so the caller must leave the texture alive.
     pub(crate) fn destroy_host_resources(&self, host: &dyn HostGpu) -> bool {
-        let last_val = {
-            let st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
-            self.destroyed.store(true, Ordering::Release);
+        {
+            let _st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
+            self.destroyed.store(true, Ordering::SeqCst);
             self.has_pending.store(false, Ordering::Release);
-            st.last_submitted_value
-        };
+        }
+        // A batch that already records a copy into this texture has to reach the queue, and
+        // leave its ticket here, before the texture goes.
+        if self.first_upload_running() {
+            drop(self.reaper.first_upload_order());
+        }
+        let last_val = self
+            .upload_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .last_submitted_value;
         if !self.reaper.is_shared() {
             self.reaper.drain_and_destroy(host)
         } else if last_val == 0 {

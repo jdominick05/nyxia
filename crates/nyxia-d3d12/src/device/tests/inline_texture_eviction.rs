@@ -482,6 +482,10 @@ fn eviction_purges_cached_views_and_unregisters_upload_tracker() {
             .live_view_count_for_texture(e1.texture_id),
         1
     );
+    // Registration follows the first upload.
+    dev.state
+        .upload_tracker
+        .flush_first_uploads(&dev.state.host);
     assert_eq!(dev.state.upload_tracker.tracked_inline_count(), 1);
     // Memory ledger: the entry is unbound until a descriptor slot holds one of its views.
     let mut entries = Vec::new();
@@ -510,6 +514,9 @@ fn eviction_purges_cached_views_and_unregisters_upload_tracker() {
         false,
     )
     .expect("e2");
+    dev.state
+        .upload_tracker
+        .flush_first_uploads(&dev.state.host);
     assert_ne!(e1.texture_id, e2.texture_id);
 
     // Memory ledger: the view and its texture move to the retired counts until the reap.
@@ -723,6 +730,10 @@ fn srv_and_uav_inline_textures_stay_distinct_for_upload_tracking() {
     )
     .expect("srv distinct");
     assert_ne!(srv_entry.texture_id, uav_entry.texture_id);
+    // Registration follows the first upload.
+    dev.state
+        .upload_tracker
+        .flush_first_uploads(&dev.state.host);
     assert_eq!(dev.state.upload_tracker.tracked_inline_count(), 1);
 
     // Reverse order (SRV first, then UAV) also stays distinct and tracks only the SRV.
@@ -734,6 +745,9 @@ fn srv_and_uav_inline_textures_stay_distinct_for_upload_tracking() {
         false,
     )
     .expect("srv only");
+    dev.state
+        .upload_tracker
+        .flush_first_uploads(&dev.state.host);
     assert_eq!(dev.state.upload_tracker.tracked_inline_count(), 2);
     let (uav_separate, _, _) = resolve_or_create_xbox_texture(
         &dev.state,

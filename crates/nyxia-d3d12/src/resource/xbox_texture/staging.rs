@@ -83,9 +83,16 @@ pub(crate) struct XboxTextureStagingReaper {
     state: Mutex<ReaperState>,
     /// CPU baseline bytes of the backings attached to this reaper (memory ledger).
     baselines: Arc<BaselineCounters>,
+    /// Held from the moment first uploads leave their list until they are submitted.
+    first_uploads: Mutex<()>,
 }
 
 impl XboxTextureStagingReaper {
+    /// Whoever holds this knows that no first upload is between its list and the queue.
+    pub(crate) fn first_upload_order(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.first_uploads.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     /// Create a shared device-wide reaper optionally bound to `host` (held weakly to avoid `Arc`
     /// cycles).
     pub(crate) fn new_shared(host: Option<Weak<dyn HostGpu>>) -> Self {
@@ -96,6 +103,7 @@ impl XboxTextureStagingReaper {
                 ..ReaperState::default()
             }),
             baselines: Arc::default(),
+            first_uploads: Mutex::new(()),
         }
     }
 
@@ -116,6 +124,7 @@ impl XboxTextureStagingReaper {
                 ..ReaperState::default()
             }),
             baselines: Arc::default(),
+            first_uploads: Mutex::new(()),
         }
     }
 
@@ -127,6 +136,7 @@ impl XboxTextureStagingReaper {
             shared: false,
             state: Mutex::new(ReaperState::default()),
             baselines: Arc::default(),
+            first_uploads: Mutex::new(()),
         }
     }
 

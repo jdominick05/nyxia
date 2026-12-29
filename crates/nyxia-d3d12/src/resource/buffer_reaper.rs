@@ -3496,7 +3496,10 @@ mod unchanged_reupload_tests {
     use gantry_host_api::resource::{ResourceState, TextureDesc, TextureUsage};
 
     use crate::exports::{GuestVirtualAllocation, VirtualAllocationQueryCallback};
-    use crate::resource::{UploadTracker, XboxTextureGuestBacking, compute_xbox_texture_layout};
+    use crate::resource::{
+        FIRST_UPLOAD_BATCH_TEXTURES, UploadTracker, XboxTextureGuestBacking,
+        XboxTextureStagingReaper, compute_xbox_texture_layout,
+    };
     use crate::trace::InlineTextureResidencyTelemetry;
     use crate::types::{
         D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE,
@@ -3513,7 +3516,12 @@ mod unchanged_reupload_tests {
 
     /// A tiled texture that the GPU may write and that the title never maps.
     fn tiled_uav_texture() -> Fixture {
-        let mock = Arc::new(MockHost::new());
+        texture_on(&Arc::new(MockHost::new()), None)
+    }
+
+    /// The same on `mock`, with `reaper` when it has to share one.
+    fn texture_on(mock: &Arc<MockHost>, reaper: Option<&Arc<XboxTextureStagingReaper>>) -> Fixture {
+        let mock = Arc::clone(mock);
         let host: Arc<dyn HostGpu> = mock.clone();
         let layout = compute_xbox_texture_layout(&D3D12_RESOURCE_DESC {
             dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -3558,18 +3566,21 @@ mod unchanged_reupload_tests {
             ))
             .unwrap();
         let telemetry = Arc::new(InlineTextureResidencyTelemetry::new());
-        let backing = Arc::new(
-            XboxTextureGuestBacking::new(
-                base,
-                layout,
-                query,
-                DXGI_FORMAT_R8G8B8A8_UNORM,
-                Format::R8G8B8A8Unorm,
-                tex_id,
-                ResourceState::Common,
-            )
-            .with_telemetry(Arc::clone(&telemetry)),
-        );
+        let backing = XboxTextureGuestBacking::new_with_reaper(
+            base,
+            layout,
+            query,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            Format::R8G8B8A8Unorm,
+            tex_id,
+            ResourceState::Common,
+            reaper.map_or_else(
+                || Arc::new(XboxTextureStagingReaper::new_standalone()),
+                Arc::clone,
+            ),
+        )
+        .with_telemetry(Arc::clone(&telemetry));
+        let backing = Arc::new(backing);
         Fixture {
             mock,
             host,
@@ -3624,5 +3635,101 @@ mod unchanged_reupload_tests {
         assert_eq!(f.mock.submissions(), submits + 1);
         f.guest[0] = 3;
         assert!(tracker.upload_on_reference(&f.host, &f.backing) > 0);
+    }
+
+    /// A tracker and `count` new textures on its reaper, none of them queued yet.
+    fn new_textures(
+        count: usize,
+    ) -> (Arc<MockHost>, Arc<dyn HostGpu>, UploadTracker, Vec<Fixture>) {
+        let mock = Arc::new(MockHost::new());
+        let host: Arc<dyn HostGpu> = mock.clone();
+        let tracker = UploadTracker::with_host_and_dirty_page_tracker(&host, None);
+        let textures = (0..count)
+            .map(|_| texture_on(&mock, Some(tracker.staging_reaper())))
+            .collect();
+        (mock, host, tracker, textures)
+    }
+
+    fn queue(tracker: &UploadTracker, f: &Fixture) {
+        tracker.queue_first_upload(&f.host, &f.backing, false, false);
+    }
+
+    #[test]
+    fn new_textures_go_up_in_one_submission_at_the_next_submission_of_the_title() {
+        let (mock, host, tracker, textures) = new_textures(3);
+        textures.iter().for_each(|f| queue(&tracker, f));
+        assert_eq!(mock.submissions(), 0);
+        assert!(textures.iter().all(|f| f.backing.detile_count() == 0));
+
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(mock.submissions(), 1);
+        for f in &textures {
+            assert_eq!(f.backing.upload_dirty_subresources(&host).unwrap(), 0);
+        }
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(mock.submissions(), 1);
+    }
+
+    #[test]
+    fn a_full_list_goes_up_without_waiting_for_the_title() {
+        let (mock, _host, tracker, textures) = new_textures(FIRST_UPLOAD_BATCH_TEXTURES + 1);
+        for f in &textures[..FIRST_UPLOAD_BATCH_TEXTURES - 1] {
+            queue(&tracker, f);
+        }
+        assert_eq!(mock.submissions(), 0);
+        queue(&tracker, &textures[FIRST_UPLOAD_BATCH_TEXTURES - 1]);
+        assert_eq!(mock.submissions(), 1);
+        queue(&tracker, &textures[FIRST_UPLOAD_BATCH_TEXTURES]);
+        assert_eq!(mock.submissions(), 1);
+    }
+
+    #[test]
+    fn a_reference_to_a_queued_texture_uploads_nothing_and_the_batch_reads_the_newest_bytes() {
+        let (mock, host, tracker, mut textures) = new_textures(1);
+        queue(&tracker, &textures[0]);
+        textures[0].guest[0] = 2;
+        assert_eq!(tracker.upload_on_reference(&host, &textures[0].backing), 0);
+        assert_eq!(mock.submissions(), 0);
+
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(mock.submissions(), 1);
+        // Unchanged against what the batch uploaded, so it read the write above.
+        assert_eq!(
+            textures[0]
+                .backing
+                .upload_dirty_subresources(&host)
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_texture_destroyed_or_retired_before_the_batch_is_left_out() {
+        let (mock, host, tracker, textures) = new_textures(2);
+        textures.iter().for_each(|f| queue(&tracker, f));
+        textures[0].backing.mark_destroyed();
+        assert!(textures[1].backing.destroy_host_resources(host.as_ref()));
+
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(mock.submissions(), 0);
+    }
+
+    #[test]
+    fn a_submission_waits_for_a_batch_that_another_thread_has_taken() {
+        let (_mock, host, tracker, textures) = new_textures(1);
+        queue(&tracker, &textures[0]);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let taken = tracker.staging_reaper().first_upload_order();
+            let other = scope.spawn(|| {
+                tracker.flush_first_uploads(&host);
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!done.load(std::sync::atomic::Ordering::SeqCst));
+            drop(taken);
+            other.join().unwrap();
+        });
+        assert!(done.load(std::sync::atomic::Ordering::SeqCst));
     }
 }
