@@ -12,7 +12,7 @@
 //!   current working directory.
 //! - **Windows verification:** `nyxia-os` validates path containment, checks
 //!   the Authenticode signature via `WinVerifyTrust`, confirms the signing
-//!   certificate belongs to AMD (`Advanced Micro Devices, Inc.`), and loads via
+//!   certificate belongs to AMD (`Advanced Micro Devices`), and loads via
 //!   `LoadLibraryExW` with `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
 //!   LOAD_LIBRARY_SEARCH_SYSTEM32`.
 //! - **Linux and macOS:** AMD FidelityFX SDK 2.4 does not distribute native
@@ -377,7 +377,10 @@ pub const FIDELITYFX_LIBRARY_FILENAMES: &[&str] = &[
 ];
 
 /// Accepted Authenticode certificate subject organization / common names for AMD.
+///
+/// The libraries of SDK 2.4.0 carry the plain name; the other two are the company's legal name.
 pub const FIDELITYFX_EXPECTED_SIGNERS: &[&str] = &[
+    "Advanced Micro Devices",
     "Advanced Micro Devices, Inc.",
     "Advanced Micro Devices Inc.",
 ];
@@ -773,6 +776,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp test root");
         dir
+    }
+
+    /// The subject of the certificate on the loader library of SDK 2.4.0, read from the released
+    /// file: `CN=Advanced Micro Devices, O=Advanced Micro Devices, S=California, C=US`.
+    #[test]
+    fn the_signer_of_the_released_sdk_is_accepted() {
+        let vendor = Some("Advanced Micro Devices");
+        let accepted = |organization, common_name| {
+            nyxia_os::signer_matches_vendor(organization, common_name, FIDELITYFX_EXPECTED_SIGNERS)
+        };
+        assert!(accepted(vendor, vendor));
+        assert!(!accepted(Some("Somebody Else"), vendor));
+        assert!(!accepted(Some("Advanced Micro Devices Unofficial"), vendor));
     }
 
     #[derive(Debug)]
