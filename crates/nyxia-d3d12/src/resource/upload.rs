@@ -920,7 +920,7 @@ fn prepare_candidate(entry: &DeferredXboxEntry) -> PreparedCandidateOutcome {
 pub(crate) trait DeferredInlineTextureReaper: Send + Sync {
     fn reap_completed(&self, host: &dyn HostGpu) -> usize;
     /// Evict textures that no descriptor refers to, if a pass is due.
-    fn evict_idle(&self, host: &dyn HostGpu, upload_tracker: &UploadTracker);
+    fn evict_idle(self: Arc<Self>, host: &Arc<dyn HostGpu>, upload_tracker: &Arc<UploadTracker>);
 }
 
 /// Device-wide tracker of live Upload resources for persistent-map flushing on submit.
@@ -1115,7 +1115,7 @@ impl UploadTracker {
     }
 
     /// Give the inline texture cache the chance to evict unreferenced textures.
-    pub(crate) fn evict_idle_inline_textures(&self, host: &dyn HostGpu) {
+    pub(crate) fn evict_idle_inline_textures(self: &Arc<Self>, host: &Arc<dyn HostGpu>) {
         let reaper = self
             .inline_texture_reaper
             .lock()

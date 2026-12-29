@@ -184,8 +184,10 @@ pub struct InlineTextureCache {
     /// Held shared from the lookup of a texture until its new view is in a descriptor slot, and
     /// exclusively while an idle pass retires textures.
     use_gate: RwLock<()>,
-    /// Earliest time of the next idle pass; held for the length of a pass.
+    /// Earliest time of the next idle pass.
     next_idle_pass: Mutex<Instant>,
+    /// Held for the length of an idle pass.
+    pass_lock: Mutex<()>,
     /// Textures that could not be allocated even after evicting idle ones.
     create_failures: AtomicU64,
     inner: Mutex<InlineTextureCacheInner>,
@@ -212,6 +214,7 @@ impl InlineTextureCache {
             max_entries: AtomicU64::new(max_entries as u64),
             use_gate: RwLock::new(()),
             next_idle_pass: Mutex::new(Instant::now() + idle_sweep::PASS_INTERVAL),
+            pass_lock: Mutex::new(()),
             create_failures: AtomicU64::new(0),
             inner: Mutex::new(InlineTextureCacheInner {
                 next_tick: 1,
@@ -833,8 +836,9 @@ impl DeferredInlineTextureReaper for InlineTextureCache {
         InlineTextureCache::reap_completed(self, host)
     }
 
-    fn evict_idle(&self, host: &dyn HostGpu, upload_tracker: &UploadTracker) {
-        InlineTextureCache::evict_idle(self, host, upload_tracker);
+    fn evict_idle(self: Arc<Self>, host: &Arc<dyn HostGpu>, upload_tracker: &Arc<UploadTracker>) {
+        // The pass runs detached; it holds its own references.
+        drop(InlineTextureCache::evict_idle(&self, host, upload_tracker));
     }
 }
 

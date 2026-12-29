@@ -350,3 +350,18 @@ fn failed_allocation_evicts_unbound_textures_and_retries_once() {
     assert_eq!(result.err(), Some("host-create-failed"));
     assert_eq!(f.dev.state.xbox_inline_textures.create_failure_count(), 1);
 }
+
+#[test]
+fn a_due_pass_runs_on_its_own_thread_and_not_while_a_view_is_being_created() {
+    let f = fixture();
+    let cache = &f.dev.state.xbox_inline_textures;
+    let tracker = &f.dev.state.upload_tracker;
+    assert!(cache.evict_idle(&f.host, tracker).is_none(), "not due");
+    cache.make_idle_pass_due();
+    let in_use = cache.use_guard();
+    assert!(cache.evict_idle(&f.host, tracker).is_none());
+    drop(in_use);
+    cache.make_idle_pass_due();
+    let pass = cache.evict_idle(&f.host, tracker).expect("due");
+    pass.join().expect("pass thread");
+}

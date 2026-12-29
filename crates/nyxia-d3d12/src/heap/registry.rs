@@ -7,6 +7,7 @@ use std::mem::align_of;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::Instant;
 
 use gantry_host_api::descriptor::{
     AddressMode, BorderColor, BufferView, CompareOp, Descriptor, DescriptorRange, Filter,
@@ -24,6 +25,7 @@ use crate::types::{
     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
 };
 
+use super::RecentSet;
 use super::encoding::{
     DESCRIPTOR_HANDLE_INCREMENT, MAX_XBOX_DESC_TOKENS, XBOX_DESC_TOKEN_MAGIC,
     decode_xbox_desc_token, encode_xbox_desc_token,
@@ -157,8 +159,6 @@ pub(super) struct DescriptorTokenTable {
     /// Sparse reverse index mapping each live texture view ID to its interned token IDs,
     /// eliminating full-table scans during eviction/reap invalidation (`#1087`).
     view_to_tokens: HashMap<TextureViewId, Vec<u32>>,
-    /// Token IDs invalidated by idle eviction, to count the ones the guest uses again.
-    idle_retired: HashSet<u32>,
 }
 
 /// Sentinel stored in `HeapEntry::last_synced` for a slot whose texture view was retired at
@@ -184,7 +184,6 @@ impl DescriptorTokenTable {
             records: Vec::new(),
             dedup: HashMap::new(),
             view_to_tokens: HashMap::new(),
-            idle_retired: HashSet::new(),
         }
     }
 
@@ -319,8 +318,9 @@ pub struct DescriptorRegistry {
     /// Prevents post-eviction `CopyDescriptors`, `sync_heap_range`, token interning, and late
     /// descriptor writes from resurrecting retired views before `destroy_texture_view` completes.
     retired_texture_views: RwLock<HashSet<TextureViewId>>,
-    /// Distinct idle-evicted tokens the guest used again.
-    idle_token_reuses: Mutex<HashSet<u32>>,
+    /// Token IDs that idle eviction invalidated lately, to count the ones the guest uses again.
+    idle_retired: Mutex<RecentSet<u32>>,
+    idle_token_reuses: AtomicU64,
     pub(super) tokens: RwLock<DescriptorTokenTable>,
     placed_range_query: RwLock<Option<VirtualAllocationQueryCallback>>,
     memory_pinner: RwLock<Option<Arc<dyn GuestMemoryPinner>>>,
@@ -437,7 +437,8 @@ impl DescriptorRegistry {
             heaps: RwLock::new(HashMap::new()),
             all_cbv_srv_uav_heaps: Mutex::new(Vec::new()),
             retired_texture_views: RwLock::new(HashSet::new()),
-            idle_token_reuses: Mutex::new(HashSet::new()),
+            idle_retired: Mutex::new(RecentSet::default()),
+            idle_token_reuses: AtomicU64::new(0),
             tokens: RwLock::new(DescriptorTokenTable::new()),
             placed_range_query: RwLock::new(None),
             memory_pinner: RwLock::new(None),
@@ -933,18 +934,20 @@ impl DescriptorRegistry {
             .flatten()
             .copied()
             .collect();
-        table.idle_retired.extend(ids);
+        let mut idle_retired = self.idle_retired.lock().unwrap_or_else(|p| p.into_inner());
+        let now = Instant::now();
+        for &id in &ids {
+            idle_retired.insert(now, id);
+        }
         table.invalidate_texture_views(&dead);
         unbound
     }
 
     /// Distinct tokens of idle-evicted textures that the guest later tried to use: each is a
-    /// descriptor that now reads as null.
+    /// descriptor that now reads as null. A token is remembered for 10 to 20 minutes after the
+    /// eviction, so a later use is not counted.
     pub(crate) fn idle_retired_token_reuses(&self) -> u64 {
-        self.idle_token_reuses
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .len() as u64
+        self.idle_token_reuses.load(Ordering::Relaxed)
     }
 
     /// Scan `[start_slot .. start_slot + count)` of `entry`'s CPU backing for raw-copied Xbox
@@ -1089,9 +1092,7 @@ impl DescriptorRegistry {
                             });
                         }
                     } else if table.is_invalidated_token(c.token_id, c.generation) {
-                        if table.idle_retired.contains(&c.token_id) {
-                            self.note_idle_token_reuse(c.token_id);
-                        }
+                        self.note_idle_token_reuse(c.token_id);
                         cleared.push(ClearedTokenCandidate {
                             slot: c.slot,
                             prev_w1: c.prev_w1,
@@ -1266,16 +1267,21 @@ impl DescriptorRegistry {
         }
     }
 
+    /// Count the first use of a token that idle eviction invalidated, while it is remembered.
     fn note_idle_token_reuse(&self, token_id: u32) {
-        let mut reuses = self
-            .idle_token_reuses
+        let forgotten = self
+            .idle_retired
             .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if reuses.insert(token_id) && reuses.len().is_power_of_two() {
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&token_id);
+        if !forgotten {
+            return;
+        }
+        let reuses = self.idle_token_reuses.fetch_add(1, Ordering::Relaxed) + 1;
+        if reuses.is_power_of_two() {
             eprintln!(
                 "[nyxia-d3d12] Descriptor of an idle-evicted texture used again, now null \
-                 (distinct={})",
-                reuses.len()
+                 (distinct={reuses})"
             );
         }
     }

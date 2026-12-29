@@ -8,9 +8,12 @@
 //!
 //! A token the guest keeps outside every descriptor heap is invisible to a pass. Using it after
 //! the eviction yields a null descriptor, which `DescriptorRegistry` counts.
+//!
+//! A pass reads all descriptor memory, which takes milliseconds, so it runs on its own thread.
 
 use std::collections::HashSet;
-use std::sync::{PoisonError, RwLockReadGuard};
+use std::sync::{Arc, PoisonError, RwLockReadGuard};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use gantry_host_api::device::MemoryBudgetUsage;
@@ -18,6 +21,7 @@ use gantry_host_api::{HostGpu, TextureViewId};
 
 use super::super::super::InlineTextureKey;
 use super::{EvictedInlineVictim, InlineTextureCache};
+use crate::heap::RecentSet;
 use crate::resource::UploadTracker;
 
 /// Time between two passes.
@@ -32,10 +36,15 @@ const PRESSURE_PERCENT: u64 = 80;
 /// Bounds the destroy calls that one reap makes.
 const MAX_IDLE_VICTIMS_PER_PASS: usize = 1024;
 
-/// What idle eviction has done, and what of it had to be done again.
+/// What idle eviction has done, and what of it had to be done again. An evicted texture is
+/// remembered for 10 to 20 minutes, so one that comes back later is not counted as recreated.
 #[derive(Default)]
 pub(super) struct IdleTotals {
-    evicted_keys: HashSet<InlineTextureKey>,
+    evicted_keys: RecentSet<InlineTextureKey>,
+    /// Reads of all descriptor memory, and what the last and the longest one took.
+    scans: u64,
+    last_scan: Duration,
+    max_scan: Duration,
     pub(super) evicted: u64,
     pub(super) evicted_bytes: u64,
     pub(super) recreated: u64,
@@ -77,47 +86,103 @@ impl InlineTextureCache {
         self.use_gate.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Run an idle pass if one is due. Must not be called while holding [`Self::use_guard`].
-    pub(crate) fn evict_idle(&self, host: &dyn HostGpu, upload_tracker: &UploadTracker) {
-        let Ok(mut next_pass) = self.next_idle_pass.try_lock() else {
+    /// Start an idle pass on its own thread if one is due. Must not be called while holding
+    /// [`Self::use_guard`].
+    pub(crate) fn evict_idle(
+        self: &Arc<Self>,
+        host: &Arc<dyn HostGpu>,
+        upload_tracker: &Arc<UploadTracker>,
+    ) -> Option<JoinHandle<()>> {
+        let mut next_pass = self.next_idle_pass.try_lock().ok()?;
+        let now = Instant::now();
+        if now < *next_pass {
+            return None;
+        }
+        // Do not read descriptor memory for a pass that could not retire anything.
+        if self.use_gate.try_write().is_err() {
+            *next_pass = now + BUSY_RETRY;
+            return None;
+        }
+        *next_pass = now + PASS_INTERVAL;
+        let (cache, host, upload_tracker) = (
+            Arc::clone(self),
+            Arc::clone(host),
+            Arc::clone(upload_tracker),
+        );
+        std::thread::Builder::new()
+            .name("nyxia-tex-evict".into())
+            .spawn(move || cache.timed_pass(&*host, &upload_tracker))
+            .inspect_err(|error| eprintln!("[nyxia-d3d12] Idle eviction thread: {error}"))
+            .ok()
+    }
+
+    fn timed_pass(&self, host: &dyn HostGpu, upload_tracker: &UploadTracker) {
+        let _running = self
+            .pass_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let started = Instant::now();
+        let scans_before = self.inner_scans();
+        let age = idle_age(host.memory_budget_usage());
+        // `None`: a view was being created; the next regular pass tries again.
+        let Some(count) = self.evict_idle_pass(host, upload_tracker, started, age) else {
             return;
         };
-        let started = Instant::now();
-        if started < *next_pass {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let totals = &inner.idle;
+        // Also without evictions now and then, so that the log shows what a scan costs.
+        if count == 0 && (totals.scans == scans_before || !totals.scans.is_power_of_two()) {
             return;
         }
-        *next_pass = started + PASS_INTERVAL;
-        let age = idle_age(host.memory_budget_usage());
-        match self.evict_idle_pass(host, upload_tracker, started, age) {
-            None => *next_pass = started + BUSY_RETRY,
-            Some(0) => {}
-            Some(count) => {
-                let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-                let totals = &inner.idle;
-                let (evicted, evicted_bytes) = (totals.evicted, totals.evicted_bytes);
-                let (recreated, recreated_bytes) = (totals.recreated, totals.recreated_bytes);
-                drop(inner);
-                let reused = self
-                    .descriptors
-                    .upgrade()
-                    .map_or(0, |d| d.idle_retired_token_reuses());
-                eprintln!(
-                    "[nyxia-d3d12] Idle inline textures evicted: count={count} total={evicted} \
-                     total_bytes={evicted_bytes} recreated={recreated} \
-                     recreated_bytes={recreated_bytes} null_reuses={reused} age_s={} pass_ms={}",
-                    age.as_secs(),
-                    started.elapsed().as_millis(),
-                );
-            }
-        }
+        let (evicted, evicted_bytes) = (totals.evicted, totals.evicted_bytes);
+        let (recreated, recreated_bytes) = (totals.recreated, totals.recreated_bytes);
+        let (scans, scan, max_scan) = (totals.scans, totals.last_scan, totals.max_scan);
+        drop(inner);
+        let reused = self
+            .descriptors
+            .upgrade()
+            .map_or(0, |d| d.idle_retired_token_reuses());
+        eprintln!(
+            "[nyxia-d3d12] Idle inline textures evicted: count={count} total={evicted} \
+             total_bytes={evicted_bytes} recreated={recreated} \
+             recreated_bytes={recreated_bytes} null_reuses={reused} age_s={} scans={scans} \
+             scan_us={} scan_max_us={} pass_ms={}",
+            age.as_secs(),
+            scan.as_micros(),
+            max_scan.as_micros(),
+            started.elapsed().as_millis(),
+        );
+    }
+
+    fn inner_scans(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .idle
+            .scans
+    }
+
+    fn note_scan(&self, took: Duration) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.idle.scans += 1;
+        inner.idle.last_scan = took;
+        inner.idle.max_scan = inner.idle.max_scan.max(took);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn make_idle_pass_due(&self) {
+        *self
+            .next_idle_pass
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Instant::now();
     }
 
     /// Free what can be freed at once, for an allocation that just failed: the textures already
     /// retired, and those an earlier pass found unreferenced, whatever their age. Must not be
     /// called while holding [`Self::use_guard`].
     pub(crate) fn evict_idle_now(&self, host: &dyn HostGpu, upload_tracker: &UploadTracker) {
-        let _pass = self
-            .next_idle_pass
+        let _running = self
+            .pass_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let _ = self.evict_idle_pass(host, upload_tracker, Instant::now(), Duration::ZERO);
@@ -143,7 +208,9 @@ impl InlineTextureCache {
         }
         // Reads all descriptor memory, so it runs outside the gate; a raw copy made during it
         // can only come from a descriptor that was unbound for `min_age`.
+        let scan_started = Instant::now();
         let parked = descriptors.texture_views_held_by_tokens();
+        self.note_scan(scan_started.elapsed());
         self.keep_referenced(&mut due, &parked);
         due.sort_unstable_by_key(|d| d.since);
         due.truncate(MAX_IDLE_VICTIMS_PER_PASS);
@@ -239,13 +306,14 @@ impl InlineTextureCache {
     ) -> Vec<EvictedInlineVictim> {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let mut victims = Vec::new();
+        let now = Instant::now();
         for key in keys {
             let Some((victim, estimated_bytes)) = self.retire_entry(&mut inner, key) else {
                 continue;
             };
             inner.idle.evicted += 1;
             inner.idle.evicted_bytes = inner.idle.evicted_bytes.saturating_add(estimated_bytes);
-            inner.idle.evicted_keys.insert(key);
+            inner.idle.evicted_keys.insert(now, key);
             victims.push(victim);
         }
         victims
