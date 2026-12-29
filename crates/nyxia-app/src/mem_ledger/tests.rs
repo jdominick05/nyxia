@@ -150,3 +150,19 @@ fn unexplained_subtracts_only_commit_counted_categories() {
     assert_eq!(summary.values["imported_guest_bytes"], 1000 * MIB);
     assert_eq!(summary.values["res_tex_count"], 0);
 }
+
+#[test]
+fn rust_allocations_are_listed_by_size_class() {
+    let mut inputs = LedgerInputs::default();
+    inputs.rust_heap.bytes[7] = 200;
+    inputs.rust_heap.blocks[7] = 2;
+    inputs.rust_heap.bytes[13] = 5000;
+    inputs.rust_heap.blocks[13] = 1;
+    let summary = build_sample(0, &inputs).to_summary();
+    assert_eq!(summary.values["rust_live_bytes"], 5200);
+    assert_eq!(summary.values["rust_live_count"], 3);
+    assert_eq!(summary.values["rust_c07_bytes"], 200);
+    assert_eq!(summary.values["rust_c07_count"], 2);
+    assert_eq!(summary.values["rust_c13_count"], 1);
+    assert!(!summary.values.contains_key("rust_c08_count"));
+}

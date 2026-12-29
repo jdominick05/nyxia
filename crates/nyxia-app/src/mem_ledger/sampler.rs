@@ -200,5 +200,6 @@ fn gather(host: Option<&Weak<SessionHostGpu>>, guest: Option<&GuestMemoryLedger>
         sections: nyxia_os::section_ledger_snapshot(),
         buffer_cpu_shadow_bytes: nyxia_d3d12::trace::resource_memory_profile_snapshot()
             .buffer_cpu_shadow_bytes,
+        rust_heap: crate::alloc_stats::PROCESS.snapshot(),
     }
 }

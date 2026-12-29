@@ -25,6 +25,8 @@ pub(super) struct LedgerInputs {
     pub(super) sections: SectionLedgerSnapshot,
     /// Live CPU shadow bytes of mapped buffers.
     pub(super) buffer_cpu_shadow_bytes: u64,
+    /// Live Rust allocations by size class.
+    pub(super) rust_heap: crate::alloc_stats::Snapshot,
 }
 
 /// A sample with its values in output order.
@@ -121,6 +123,23 @@ fn unexplained(i: &LedgerInputs) -> Option<i64> {
     Some(clamp(private).saturating_sub(clamp(explained)))
 }
 
+/// Live Rust allocations: the totals and, for each size class in use, its own. Class `NN` holds
+/// the blocks smaller than `2^NN` bytes and at least half that.
+fn put_rust_heap(heap: &crate::alloc_stats::Snapshot, put: &mut impl FnMut(&str, u64)) {
+    let count: u64 = heap.blocks.iter().sum();
+    if count == 0 {
+        return;
+    }
+    put("rust_live_bytes", heap.bytes.iter().sum());
+    put("rust_live_count", count);
+    for (class, (&bytes, &blocks)) in heap.bytes.iter().zip(&heap.blocks).enumerate() {
+        if blocks != 0 {
+            put(&format!("rust_c{class:02}_bytes"), bytes);
+            put(&format!("rust_c{class:02}_count"), blocks);
+        }
+    }
+}
+
 /// Allocations and object counts tracked by the host. Only `gpu_allocated_bytes` is a total; the
 /// `gpu_image_*` and `gpu_buffer_*` sizes are part of it and imported memory is not.
 fn put_gpu(gpu: &HostMemoryStats, put: &mut impl FnMut(&str, u64)) {
@@ -194,6 +213,7 @@ pub(super) fn build_sample(t_ms: u64, i: &LedgerInputs) -> Sample {
     if let Some(gpu) = &i.gpu {
         put_gpu(gpu, &mut put);
     }
+    put_rust_heap(&i.rust_heap, &mut put);
 
     let g = &i.guest;
     let d = &i.d3d12;
