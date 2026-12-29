@@ -31,6 +31,9 @@ const WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
 /// SPIR-V validator: `None` when the module is valid, otherwise a short failure category.
 pub type SpirvValidator = dyn Fn(&[u32]) -> Option<&'static str> + Sync;
 
+/// Decides from a finished report whether the rebuilt cache may be written.
+pub type RebuildGate<'a> = dyn Fn(&RebuildReport) -> bool + Sync + 'a;
+
 /// Extra variants translated for every rooted compute input.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RebuildVariants {
@@ -59,6 +62,9 @@ pub struct RebuildOptions<'a> {
     /// Word budget for this run instead of the captured one, to learn the size of an oversized
     /// module (`0` = unlimited). Such a run writes no cache.
     pub max_words: Option<u64>,
+    /// Asked with the finished report (its `cache` still `None`) before `output` is written; `false`
+    /// leaves an existing cache as it is.
+    pub accept: Option<&'a RebuildGate<'a>>,
 }
 
 /// Why a rebuild could not run or could not write its cache.
@@ -264,8 +270,8 @@ pub struct RebuildReport {
     /// Inputs captured by this translator build whose recomputed cache key differs: something
     /// that enters the key was not captured.
     pub key_mismatches: u64,
-    /// The written cache, if an output was given, it fit and no input was skipped or keyed
-    /// differently.
+    /// The written cache, if an output was given and accepted, it fit and no input was skipped or
+    /// keyed differently.
     pub cache: Option<RebuildCacheWritten>,
     /// The cache exceeded its size limit and was not installed.
     pub cache_over_size_limit: bool,
@@ -806,20 +812,24 @@ pub fn rebuild_shader_cache(
 
     let env_mismatch_inputs = worker.env_mismatch.into_inner();
     let key_mismatches = worker.key_mismatches.into_inner();
-    // A cache that lacks inputs for either reason must not replace a complete one.
-    let (written, cache_over_size_limit) = match options.output {
-        Some(output) if env_mismatch_inputs == 0 && key_mismatches == 0 => {
-            write_cache(&cache, output, options.overwrite)?
-        }
-        _ => (None, false),
-    };
-    Ok(RebuildReport {
+    let mut report = RebuildReport {
         entries: by_id.into_values().collect(),
         capture: info,
         env_mismatch_inputs,
         key_mismatches,
-        cache: written,
-        cache_over_size_limit,
-        elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-    })
+        cache: None,
+        cache_over_size_limit: false,
+        elapsed_ms: 0,
+    };
+    // A cache that lacks inputs, or that the caller rejects, must not replace a good one.
+    if let Some(output) = options.output
+        && env_mismatch_inputs == 0
+        && key_mismatches == 0
+        && options.accept.is_none_or(|accept| accept(&report))
+    {
+        (report.cache, report.cache_over_size_limit) =
+            write_cache(&cache, output, options.overwrite)?;
+    }
+    report.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    Ok(report)
 }

@@ -21,8 +21,9 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 pub use rebuild::{
-    RebuildCacheWritten, RebuildCaptureInfo, RebuildEntry, RebuildError, RebuildOptions,
-    RebuildReport, RebuildStatus, RebuildVariants, SpirvValidator, rebuild_shader_cache,
+    RebuildCacheWritten, RebuildCaptureInfo, RebuildEntry, RebuildError, RebuildGate,
+    RebuildOptions, RebuildReport, RebuildStatus, RebuildVariants, SpirvValidator,
+    rebuild_shader_cache,
 };
 pub use record::SHADER_CAPTURE_FORMAT_VERSION;
 pub(crate) use record::{CapturePipelineKind, pipeline_record_id};

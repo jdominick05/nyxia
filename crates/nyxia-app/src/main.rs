@@ -208,7 +208,8 @@ struct Cli {
     max_containers: Option<usize>,
 
     /// Compare --scan-dxil or --rebuild-shader-cache results against a --json-report file saved by
-    /// an earlier run of the same command. A rebuild fails when an input newly fails.
+    /// an earlier run of the same command. A rebuild fails, and leaves an existing --shader-cache
+    /// as it is, when an input newly fails.
     #[arg(long = "baseline-json", value_name = "PATH")]
     baseline_json: Option<PathBuf>,
 

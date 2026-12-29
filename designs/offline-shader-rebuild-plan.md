@@ -125,12 +125,12 @@ nothing to judge.
 `--baseline-json` compares with an earlier report by input identity and prints, by bucket, the status
 changes and the number of outputs whose SPIR-V, size or stage interface changed. This is the check to
 run before a change that resets the cache: save a report with the current build, then compare with
-the new one, without `--shader-cache` (the cache is written whatever the comparison says).
+the new one. With `--shader-cache`, the cache is written only if nothing was lost.
 
 The exit code is non-zero when an input that compiled in the baseline no longer does (or is no longer
 in the run at all, or is newly rejected by `spirv-val` when both runs ran it), when a key recomputed by the capturing build's translator differs from the
 captured one, when inputs were skipped because `NYXIA_FORCE_BVH_STUB` differs from the capture, or
-when the cache exceeds its size limit; in the last three cases no cache is written. Failures alone
+when the cache exceeds its size limit or would be empty; in all these cases no cache is written. Failures alone
 are reported, not gated, and neither is an incomplete capture. An existing output is replaced only
 with `--overwrite`; the file is written beside it and renamed.
 

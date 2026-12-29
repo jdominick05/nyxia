@@ -697,6 +697,16 @@ pub(crate) fn run_shader_rebuild_cli(dir: &Path, cli: &RebuildCliOptions<'_>) ->
     // Load the baseline first so a bad path or schema fails before the translation.
     let baseline = cli.baseline_json.map(load_report).transpose()?;
     let val_available = cli.spirv_val && probe_spirv_val();
+    let spirv_val = match (cli.spirv_val, val_available) {
+        (false, _) => "not requested",
+        (true, false) => "unavailable",
+        (true, true) => "ran",
+    };
+    let nothing_lost = |report: &RebuildReport| {
+        baseline
+            .as_ref()
+            .is_none_or(|base| compare(base, &to_json(report, spirv_val)).lost() == 0)
+    };
     let options = RebuildOptions {
         jobs: cli.jobs,
         variants: RebuildVariants {
@@ -712,13 +722,9 @@ pub(crate) fn run_shader_rebuild_cli(dir: &Path, cli: &RebuildCliOptions<'_>) ->
         },
         only: cli.only,
         max_words: cli.max_words,
+        accept: Some(&nothing_lost),
     };
     let report = rebuild_shader_cache(dir, &options)?;
-    let spirv_val = match (cli.spirv_val, val_available) {
-        (false, _) => "not requested",
-        (true, false) => "unavailable",
-        (true, true) => "ran",
-    };
     let json = to_json(&report, spirv_val);
     let mut text = render_text(&json);
     if !cli.only.is_empty() {
@@ -754,9 +760,12 @@ pub(crate) fn run_shader_rebuild_cli(dir: &Path, cli: &RebuildCliOptions<'_>) ->
         && comparison.lost() > 0
     {
         bail!(
-            "shader rebuild: {} inputs that compiled before no longer do",
+            "shader rebuild: {} inputs that compiled before no longer do; no cache was written",
             comparison.lost()
         );
+    }
+    if cli.output.is_some() && json.cache.is_none() {
+        bail!("shader rebuild: there was nothing to store and no cache was written");
     }
     Ok(())
 }
@@ -904,6 +913,28 @@ mod tests {
         let doctored_path = dir.join("doctored.json");
         fs::write(&doctored_path, serde_json::to_vec(&doctored).expect("json")).expect("write");
         assert!(against(&doctored_path).is_err());
+
+        // A rebuild that loses an input leaves the existing cache alone; an accepted one replaces it.
+        let good_cache = fs::read(&out).expect("cache");
+        fs::write(&out, b"an existing cache").expect("write");
+        let replace = |baseline: &Path| {
+            run_shader_rebuild_cli(
+                &captured,
+                &RebuildCliOptions {
+                    output: Some(&out),
+                    overwrite: true,
+                    baseline_json: Some(baseline),
+                    ..RebuildCliOptions::default()
+                },
+            )
+        };
+        let refused = replace(&doctored_path)
+            .expect_err("lost an input")
+            .to_string();
+        assert!(refused.contains("no cache was written"), "{refused}");
+        assert_eq!(fs::read(&out).expect("cache"), b"an existing cache");
+        replace(&first).expect("unchanged");
+        assert_eq!(fs::read(&out).expect("cache").len(), good_cache.len());
 
         // A baseline saved before the capture verdict was added still loads.
         let mut older = serde_json::to_value(&report).expect("value");
