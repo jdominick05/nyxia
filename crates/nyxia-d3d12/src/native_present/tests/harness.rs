@@ -89,6 +89,7 @@ pub(super) struct StubSwapchainHost {
     pub(super) next_present_suboptimal: AtomicBool,
     pub(super) next_present_error: AtomicBool,
     pub(super) fail_next_view_create: AtomicBool,
+    pub(super) next_resize_format: Mutex<Option<Format>>,
     pub(super) fail_create_query_heap: AtomicBool,
     pub(super) fail_create_buffer: AtomicBool,
     pub(super) fail_create_graphics_pipeline: AtomicBool,
@@ -188,6 +189,7 @@ impl StubSwapchainHost {
             next_present_suboptimal: AtomicBool::new(false),
             next_present_error: AtomicBool::new(false),
             fail_next_view_create: AtomicBool::new(false),
+            next_resize_format: Mutex::new(None),
             fail_create_query_heap: AtomicBool::new(false),
             fail_create_buffer: AtomicBool::new(false),
             fail_create_graphics_pipeline: AtomicBool::new(false),
@@ -793,6 +795,14 @@ impl HostGpu for StubSwapchainHost {
         let old_imgs = std::mem::take(&mut sc.images);
         for img in old_imgs {
             self.mock.destroy_texture(img);
+        }
+        if let Some(format) = self
+            .next_resize_format
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            sc.info.format = format;
         }
         sc.images = self.create_sc_images(width, height, sc.info.format, sc.info.image_count);
         sc.info.width = width;

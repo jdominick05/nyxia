@@ -637,7 +637,7 @@ impl HostGpu for SessionHostGpu {
         frame_cost::add_submit();
         let _cost = frame_cost::scope(Category::VkSubmit);
         noting_device_loss(match self.gpu_timer(&inner) {
-            Some(timer) => timer.submit(&*inner, desc, frame_cost::current_queue(), || {
+            Some(timer) => timer.submit(&*inner, desc, frame_cost::current_queue(), |desc| {
                 inner.submit(desc)
             }),
             None => inner.submit(desc),

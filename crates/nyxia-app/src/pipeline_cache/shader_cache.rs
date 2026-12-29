@@ -196,6 +196,7 @@ impl ShaderCacheSaver {
                         continue;
                     }
                     drop(stopped);
+                    let started = std::time::Instant::now();
                     match bg_cache.checkpoint_to_path(&bg_path) {
                         Ok(outcome) => {
                             if outcome.saved {
@@ -205,7 +206,9 @@ impl ShaderCacheSaver {
                                     bg_cache.stats(),
                                 );
                                 if std::env::var_os("NYXIA_TRACE").is_none() {
-                                    eprintln!("{diag}");
+                                    // A rewrite of the whole cache blocks later
+                                    // checkpoints, so say how long this one took.
+                                    eprintln!("{diag} took_ms={}", started.elapsed().as_millis());
                                 }
                             }
                         }

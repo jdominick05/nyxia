@@ -1599,8 +1599,13 @@ impl ShaderCache {
                     }
                     evicted_corrupt = true;
                 }
-                CacheLookup::Wait(slot) => return slot.wait(),
+                CacheLookup::Wait(slot) => {
+                    let _cost =
+                        crate::frame_cost::scope(crate::frame_cost::Category::TranslateWait);
+                    return slot.wait();
+                }
                 CacheLookup::Lead(slot) => {
+                    let _cost = crate::frame_cost::scope(crate::frame_cost::Category::Translate);
                     let _in_flight_guard = InFlightTranslateGuard::enter(&self.in_flight_compiles);
                     let guard = LeaderGuard {
                         cache: self,
