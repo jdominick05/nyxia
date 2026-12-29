@@ -842,9 +842,38 @@ pub(super) fn small_resource_texture_size(rd: &D3D12_RESOURCE_DESC) -> Option<u6
     )
 }
 
+/// The size of a 32-bit depth and 8-bit stencil texture: its two planes. A mip chain or several
+/// samples take the packed estimate of each plane, on a 64 KiB boundary.
+fn console_depth_stencil_bytes(rd: &D3D12_RESOURCE_DESC) -> Option<u64> {
+    if rd.dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || !nyxia_os::surface::is_depth32_stencil8(rd.format)
+    {
+        return None;
+    }
+    if rd.mip_levels == 1 && rd.sample_desc.count <= 1 {
+        let (depth, stencil) = nyxia_os::surface::depth32_stencil8_bytes(
+            rd.width,
+            u64::from(rd.height),
+            u64::from(rd.depth_or_array_size),
+            rd.layout,
+        )?;
+        return depth.checked_add(stencil);
+    }
+    let plane = |format| {
+        estimate_texture_size(&D3D12_RESOURCE_DESC { format, ..*rd })?
+            .checked_next_multiple_of(MemoryHeapDesc::DEFAULT_ALIGNMENT)
+    };
+    // `DXGI_FORMAT_R32_TYPELESS` for depth, `DXGI_FORMAT_R8_TYPELESS` for stencil.
+    plane(39)?.checked_add(plane(60)?)
+}
+
 /// The size `rd` takes on a console, for the textures [`nyxia_os::surface`] covers: 2D colour
-/// with one sample and one mip level. The allocation queries and the creation both use it.
+/// with one sample and one mip level, and every 2D texture of 32-bit depth with 8-bit stencil.
+/// The allocation queries and the creation both use it.
 pub(super) fn console_texture_bytes(rd: &D3D12_RESOURCE_DESC) -> Option<u64> {
+    if let Some(bytes) = console_depth_stencil_bytes(rd) {
+        return Some(bytes);
+    }
     if rd.dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
         || rd.mip_levels != 1
         || rd.sample_desc.count > 1
