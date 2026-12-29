@@ -301,11 +301,15 @@ pub struct ProcessExtras {
 }
 
 /// Query [`ProcessExtras`]. Walks a snapshot of every thread on the system.
+///
+/// `walk_heaps` also sums the process heaps, which walks each under its lock: with gigabytes in
+/// them that takes hundreds of milliseconds and stalls every allocating thread, so ask for it
+/// only when nothing is left to disturb.
 #[must_use]
-pub fn query_process_extras() -> ProcessExtras {
+pub fn query_process_extras(walk_heaps: bool) -> ProcessExtras {
     #[cfg(windows)]
     {
-        let heaps = windows_heap_summary();
+        let heaps = walk_heaps.then(windows_heap_summary).flatten();
         ProcessExtras {
             thread_count: windows_thread_count(),
             heap_allocated_bytes: heaps.map(|(allocated, _)| allocated),
@@ -314,6 +318,7 @@ pub fn query_process_extras() -> ProcessExtras {
     }
     #[cfg(not(windows))]
     {
+        let _ = walk_heaps;
         ProcessExtras::default()
     }
 }

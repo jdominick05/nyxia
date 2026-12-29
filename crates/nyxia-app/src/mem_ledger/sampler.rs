@@ -161,7 +161,10 @@ fn run(shared: &Shared, started: Instant, interval: Duration, emit: &dyn Fn(&str
             (state.stop, state.host.clone(), state.guest.clone())
         };
         let t_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let inputs = gather(host.as_ref(), guest.as_deref());
+        let began = Instant::now();
+        // The heaps are walked for the final sample only; see `query_process_extras`.
+        let mut inputs = gather(host.as_ref(), guest.as_deref(), stopping);
+        inputs.sample_us = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
         let sample = build_sample(t_ms, &inputs);
         emit(&sample.line());
         let mut state = shared.state();
@@ -185,12 +188,17 @@ fn run(shared: &Shared, started: Instant, interval: Duration, emit: &dyn Fn(&str
 }
 
 /// Read every source. No lock of this module is held, and the host is only upgraded here.
-fn gather(host: Option<&Weak<SessionHostGpu>>, guest: Option<&GuestMemoryLedger>) -> LedgerInputs {
+fn gather(
+    host: Option<&Weak<SessionHostGpu>>,
+    guest: Option<&GuestMemoryLedger>,
+    walk_heaps: bool,
+) -> LedgerInputs {
     let host = host.and_then(Weak::upgrade);
     let detached = nyxia_hle::detached_guest_memory_snapshot();
     LedgerInputs {
         process: crate::perf_hud::query_process_memory_detail(),
-        extras: crate::perf_hud::query_process_extras(),
+        extras: crate::perf_hud::query_process_extras(walk_heaps),
+        sample_us: 0,
         vram: host.as_ref().and_then(|h| h.memory_budget_usage()),
         gpu: host.as_ref().and_then(|h| h.memory_stats()),
         host: host

@@ -47,6 +47,15 @@ fn sampler_emits_at_start_takes_a_final_sample_and_stops_promptly() {
             .iter()
             .all(|line| line.starts_with("[nyxia-mem] t_ms="))
     );
+    assert!(lines.iter().all(|line| line.contains(" ledger_sample_us=")));
+    // Walking the heaps stalls every allocation: the final sample does it, no other one.
+    assert!(!lines[0].contains("process_heap_"), "{}", lines[0]);
+    #[cfg(windows)]
+    assert!(
+        lines[1].contains(" process_heap_allocated_"),
+        "{}",
+        lines[1]
+    );
     let summary = ledger.summary().expect("summary");
     assert_eq!(summary.samples, 2);
     assert!(summary.peak_private.t_ms <= summary.final_sample.t_ms);

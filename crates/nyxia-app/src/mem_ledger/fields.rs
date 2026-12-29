@@ -26,6 +26,8 @@ pub(super) struct LedgerInputs {
     pub(super) sections: SectionLedgerSnapshot,
     /// Live CPU shadow bytes of mapped buffers.
     pub(super) buffer_cpu_shadow_bytes: u64,
+    /// What reading all of the above took.
+    pub(super) sample_us: u64,
 }
 
 /// A sample with its values in output order.
@@ -215,6 +217,7 @@ pub(super) fn build_sample(t_ms: u64, i: &LedgerInputs) -> Sample {
         }
     }
     for (name, value) in [
+        ("ledger_sample_us", Some(i.sample_us)),
         ("process_thread_count", i.extras.thread_count),
         (
             "process_heap_allocated_bytes",
