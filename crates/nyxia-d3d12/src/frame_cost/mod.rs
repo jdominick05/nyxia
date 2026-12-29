@@ -1,0 +1,852 @@
+//! Slow-frame accounting: where the time between two presented frames went.
+//!
+//! Scopes are exclusive: a nested scope's time is taken out of its parent, so the presenting
+//! thread's categories, its remaining CPU time (`guest_cpu`) and the `unexplained` rest add up to
+//! the frame time. Other threads run in parallel and are listed separately.
+//!
+//! A wait or submit nested inside a diagnostic scope is charged to that diagnostic, so the
+//! diagnostic totals are what a run without them would not have paid on the CPU. They do not
+//! include the GPU cost of instrumented shaders.
+//!
+//! Off until [`configure`] is called: a disabled [`scope`] is one relaxed atomic load.
+
+mod cpu_clock;
+pub mod gpu;
+#[cfg(test)]
+mod tests;
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Environment variable setting the slow-frame limit in milliseconds (`0` turns accounting off).
+pub const SLOW_FRAME_MS_ENV: &str = "NYXIA_SLOW_FRAME_MS";
+/// Environment variable turning on per-dispatch, per-pass and per-queue GPU timing.
+pub const GPU_FRAME_TIMES_ENV: &str = "NYXIA_GPU_FRAME_TIMES";
+/// Default slow-frame limit.
+pub const DEFAULT_SLOW_FRAME_MS: u64 = 250;
+/// Slow frames kept for the summary, longest first.
+pub const WORST_FRAMES_KEPT: usize = 16;
+
+macro_rules! categories {
+    ($($variant:ident => $name:literal),+ $(,)?) => {
+        /// What a thread was doing.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Category { $($variant),+ }
+
+        impl Category {
+            /// Every category, in report order.
+            pub const ALL: &'static [Category] = &[$(Category::$variant),+];
+
+            /// Stable name used in log lines and the summary.
+            #[must_use]
+            pub const fn name(self) -> &'static str {
+                match self { $(Category::$variant => $name),+ }
+            }
+        }
+    };
+}
+
+categories! {
+    Record => "record",
+    Reset => "reset",
+    Submit => "submit",
+    Upload => "upload",
+    ShadowReconcile => "shadow_reconcile",
+    ShadowCopy => "shadow_copy",
+    Descriptors => "descriptors",
+    Replay => "replay",
+    VkSubmit => "vk_submit",
+    PipelineCreate => "pipeline_create",
+    PipelineWait => "pipeline_wait",
+    PsoCreate => "pso_create",
+    GpuWait => "gpu_wait",
+    GuestWaitGpu => "guest_wait_gpu",
+    GuestWait => "guest_wait",
+    GuestSleep => "guest_sleep",
+    Pacing => "pacing",
+    Present => "present",
+    DiagSubmitScan => "diag_submit_scan",
+    DiagValidate => "diag_validate",
+    DiagTelemetry => "diag_telemetry",
+    DiagCapture => "diag_capture",
+    DiagLateWrite => "diag_late_write",
+    DiagGpuTiming => "diag_gpu_timing",
+}
+
+const COUNT: usize = Category::ALL.len();
+
+impl Category {
+    /// `true` for work that only exists because a diagnostic is on.
+    #[must_use]
+    pub const fn is_diagnostic(self) -> bool {
+        matches!(
+            self,
+            Category::DiagSubmitScan
+                | Category::DiagValidate
+                | Category::DiagTelemetry
+                | Category::DiagCapture
+                | Category::DiagLateWrite
+                | Category::DiagGpuTiming
+        )
+    }
+
+    /// Querying a thread's cycle count costs a few hundred nanoseconds, too much for every draw
+    /// and every guest sleep. Recording is all CPU, so its wall time stands in for its cycles;
+    /// guest waits and sleeps are all off the CPU.
+    const fn clock(self) -> Clock {
+        match self {
+            Category::Record => Clock::AllCpu,
+            Category::GuestWaitGpu | Category::GuestWait | Category::GuestSleep => Clock::OffCpu,
+            _ => Clock::Measured,
+        }
+    }
+
+    /// Categories that describe an idle thread: on threads other than the presenting one they
+    /// are left out, or idle workers would swamp the parallel totals.
+    const fn is_idle(self) -> bool {
+        matches!(
+            self,
+            Category::GuestWaitGpu | Category::GuestWait | Category::GuestSleep
+        )
+    }
+}
+
+/// Milliseconds per category.
+pub type CategoryMs = [f64; COUNT];
+
+/// How a scope's CPU time is known.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Clock {
+    Measured,
+    AllCpu,
+    OffCpu,
+}
+
+/// The cycle count a scope of `category` starts or ends at (`0` when it is not measured).
+fn cycles_at(category: Category) -> u64 {
+    if category.clock() == Clock::Measured {
+        cpu_clock::thread_cycles()
+    } else {
+        0
+    }
+}
+
+/// CPU cycles a scope used between two readings `elapsed_ns` apart.
+fn cycles_used(category: Category, start: u64, end: u64, elapsed_ns: u64) -> u64 {
+    match category.clock() {
+        Clock::Measured => end.saturating_sub(start),
+        Clock::AllCpu => (elapsed_ns as f64 * cpu_clock::cycles_per_ms() / 1e6) as u64,
+        Clock::OffCpu => 0,
+    }
+}
+
+static ENABLED: AtomicBool = AtomicBool::new(false);
+static LIMIT_MS: AtomicU64 = AtomicU64::new(DEFAULT_SLOW_FRAME_MS);
+static GPU_TIMING: AtomicBool = AtomicBool::new(false);
+static DEVICE_LOST: AtomicBool = AtomicBool::new(false);
+static OTHER_NS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
+static SHADOW_BYTES_HASHED: AtomicU64 = AtomicU64::new(0);
+static SUBMITS: AtomicU64 = AtomicU64::new(0);
+static FRAME_INDEX: AtomicU64 = AtomicU64::new(0);
+static THREAD_IDS: AtomicU64 = AtomicU64::new(1);
+
+type ContextProbe = Box<dyn Fn() -> String + Send + Sync>;
+
+fn context_probe() -> &'static Mutex<Option<ContextProbe>> {
+    static PROBE: OnceLock<Mutex<Option<ContextProbe>>> = OnceLock::new();
+    PROBE.get_or_init(|| Mutex::new(None))
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+#[derive(Clone, Copy)]
+struct Open {
+    category: Category,
+    start: Instant,
+    cycles: u64,
+    child_ns: u64,
+    child_cycles: u64,
+}
+
+struct ThreadState {
+    id: u64,
+    background: bool,
+    stack: Vec<Open>,
+    ns: [u64; COUNT],
+    cycles: [u64; COUNT],
+    /// GPU wait time by the category that waited.
+    waits_ns: HashMap<&'static str, u64>,
+    longest_wait: Option<(u64, &'static str, &'static str, u64)>,
+    queue: &'static str,
+    /// Cycle count at the last frame this thread closed.
+    frame_cycles: u64,
+    /// What this thread had added to `OTHER_NS` at its last closed frame.
+    published_ns: [u64; COUNT],
+    total_published_ns: [u64; COUNT],
+}
+
+impl ThreadState {
+    fn new() -> Self {
+        Self {
+            id: THREAD_IDS.fetch_add(1, Ordering::Relaxed),
+            background: false,
+            stack: Vec::with_capacity(8),
+            ns: [0; COUNT],
+            cycles: [0; COUNT],
+            waits_ns: HashMap::new(),
+            longest_wait: None,
+            queue: "-",
+            frame_cycles: cpu_clock::thread_cycles(),
+            published_ns: [0; COUNT],
+            total_published_ns: [0; COUNT],
+        }
+    }
+
+    fn credit(&mut self, category: Category, ns: u64, cycles: u64) {
+        let i = category as usize;
+        self.ns[i] = self.ns[i].saturating_add(ns);
+        self.cycles[i] = self.cycles[i].saturating_add(cycles);
+        if !self.background && !category.is_idle() {
+            OTHER_NS[i].fetch_add(ns, Ordering::Relaxed);
+            self.total_published_ns[i] = self.total_published_ns[i].saturating_add(ns);
+        }
+    }
+
+    /// Credit the time of every open scope so far and restart them, so a frame boundary inside a
+    /// scope splits its time correctly.
+    fn checkpoint(&mut self, now: Instant, cycles: u64) {
+        let mut inner_ns = 0u64;
+        let mut inner_cycles = 0u64;
+        for i in (0..self.stack.len()).rev() {
+            let open = self.stack[i];
+            let elapsed = nanos(now.saturating_duration_since(open.start));
+            let used = cycles_used(open.category, open.cycles, cycles, elapsed);
+            let children = open.child_ns.saturating_add(inner_ns);
+            let child_cycles = open.child_cycles.saturating_add(inner_cycles);
+            self.credit(
+                open.category,
+                elapsed.saturating_sub(children),
+                used.saturating_sub(child_cycles),
+            );
+            inner_ns = elapsed;
+            inner_cycles = used;
+            self.stack[i] = Open {
+                category: open.category,
+                start: now,
+                cycles: if open.category.clock() == Clock::Measured {
+                    cycles
+                } else {
+                    0
+                },
+                child_ns: 0,
+                child_cycles: 0,
+            };
+        }
+    }
+}
+
+thread_local! {
+    static THREAD: RefCell<ThreadState> = RefCell::new(ThreadState::new());
+}
+
+fn nanos(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
+
+fn with_thread<R>(f: impl FnOnce(&mut ThreadState) -> R) -> Option<R> {
+    THREAD
+        .try_with(|state| state.try_borrow_mut().ok().map(|mut s| f(&mut s)))
+        .ok()
+        .flatten()
+}
+
+/// Turn accounting on or off. `limit_ms == 0` turns everything off.
+pub fn configure(limit_ms: u64, gpu_timing: bool) {
+    if limit_ms != 0 {
+        // Calibrate now rather than inside the first slow frame.
+        let _ = cpu_clock::cycles_per_ms();
+        LIMIT_MS.store(limit_ms, Ordering::Release);
+    }
+    GPU_TIMING.store(gpu_timing && limit_ms != 0, Ordering::Release);
+    ENABLED.store(limit_ms != 0, Ordering::Release);
+}
+
+/// Read [`SLOW_FRAME_MS_ENV`] and [`GPU_FRAME_TIMES_ENV`] and apply them.
+pub fn configure_from_env() {
+    let var = |name: &str| std::env::var(name).ok();
+    let (limit, gpu) = parse_config(
+        var(SLOW_FRAME_MS_ENV).as_deref(),
+        var(GPU_FRAME_TIMES_ENV).as_deref(),
+    );
+    configure(limit, gpu);
+}
+
+fn parse_config(limit: Option<&str>, gpu: Option<&str>) -> (u64, bool) {
+    let limit = limit
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_SLOW_FRAME_MS);
+    let gpu = gpu.is_some_and(|v| {
+        let v = v.trim();
+        !v.is_empty() && v != "0"
+    });
+    (limit, gpu)
+}
+
+/// Whether accounting is on.
+#[inline]
+#[must_use]
+pub fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
+/// Whether GPU timing is on.
+#[inline]
+#[must_use]
+pub fn gpu_timing_enabled() -> bool {
+    GPU_TIMING.load(Ordering::Relaxed)
+}
+
+/// Extra text (memory budget, free RAM) appended to each slow-frame line.
+pub fn set_context_probe(probe: impl Fn() -> String + Send + Sync + 'static) {
+    *lock(context_probe()) = Some(Box::new(probe));
+}
+
+/// Ends its scope when dropped.
+#[must_use]
+#[derive(Debug)]
+pub struct Scope {
+    active: bool,
+}
+
+/// Charge the time until the returned value drops to `category`.
+#[inline]
+pub fn scope(category: Category) -> Scope {
+    if !enabled() {
+        return Scope { active: false };
+    }
+    let active = with_thread(|state| {
+        // A wait or submit a diagnostic causes is the diagnostic's cost.
+        let parent = state.stack.last().map(|o| o.category);
+        let category = match parent {
+            Some(p)
+                if p.is_diagnostic()
+                    && matches!(category, Category::GpuWait | Category::VkSubmit) =>
+            {
+                p
+            }
+            _ => category,
+        };
+        state.stack.push(Open {
+            category,
+            start: Instant::now(),
+            cycles: cycles_at(category),
+            child_ns: 0,
+            child_cycles: 0,
+        });
+    })
+    .is_some();
+    Scope { active }
+}
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let now = Instant::now();
+        with_thread(|state| {
+            let Some(open) = state.stack.pop() else {
+                return;
+            };
+            let elapsed = nanos(now.saturating_duration_since(open.start));
+            let end = cycles_at(open.category);
+            let used = cycles_used(open.category, open.cycles, end, elapsed);
+            state.credit(
+                open.category,
+                elapsed.saturating_sub(open.child_ns),
+                used.saturating_sub(open.child_cycles),
+            );
+            if let Some(parent) = state.stack.last_mut() {
+                parent.child_ns = parent.child_ns.saturating_add(elapsed);
+                parent.child_cycles = parent.child_cycles.saturating_add(used);
+            }
+        });
+    }
+}
+
+/// A scope around a blocking GPU wait, which also remembers who waited and on what.
+#[must_use]
+pub struct WaitScope {
+    start: Option<Instant>,
+    waiter: &'static str,
+    value: u64,
+    _scope: Scope,
+}
+
+/// Charge a blocking host wait for timeline `value` (`0` for a full idle).
+pub fn gpu_wait(value: u64) -> WaitScope {
+    if !enabled() {
+        return WaitScope {
+            start: None,
+            waiter: "",
+            value,
+            _scope: Scope { active: false },
+        };
+    }
+    let waiter = with_thread(|s| s.stack.last().map_or("unscoped", |o| o.category.name()))
+        .unwrap_or("unscoped");
+    WaitScope {
+        start: Some(Instant::now()),
+        waiter,
+        value,
+        _scope: scope(Category::GpuWait),
+    }
+}
+
+impl Drop for WaitScope {
+    fn drop(&mut self) {
+        let Some(start) = self.start else {
+            return;
+        };
+        let ns = nanos(start.elapsed());
+        with_thread(|state| {
+            *state.waits_ns.entry(self.waiter).or_default() += ns;
+            if state.longest_wait.is_none_or(|(max, ..)| ns > max) {
+                state.longest_wait = Some((ns, self.waiter, state.queue, self.value));
+            }
+        });
+    }
+}
+
+/// Name the D3D12 queue the current thread is submitting to, until dropped.
+#[must_use]
+pub struct QueueLabel(Option<&'static str>);
+
+/// Label this thread's submissions with `queue`.
+pub fn queue_label(queue: &'static str) -> QueueLabel {
+    if !enabled() {
+        return QueueLabel(None);
+    }
+    QueueLabel(with_thread(|s| std::mem::replace(&mut s.queue, queue)))
+}
+
+impl Drop for QueueLabel {
+    fn drop(&mut self) {
+        if let Some(previous) = self.0 {
+            with_thread(|s| s.queue = previous);
+        }
+    }
+}
+
+pub(crate) fn current_queue() -> &'static str {
+    with_thread(|s| s.queue).unwrap_or("-")
+}
+
+/// Keep this thread (a fence watcher or completion worker) out of the parallel totals.
+pub fn mark_background_thread() {
+    with_thread(|s| s.background = true);
+}
+
+fn fence_events() -> &'static Mutex<HashSet<u64>> {
+    static EVENTS: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+    EVENTS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Remember that the guest event `handle` is signalled by a GPU fence.
+pub fn note_fence_event(handle: u64) {
+    if enabled() {
+        let mut events = lock(fence_events());
+        if events.len() < 4096 {
+            events.insert(handle);
+        }
+    }
+}
+
+/// A guest thread is about to block on `handles` (none for a sleep).
+pub fn guest_wait(handles: &[u64]) -> Scope {
+    if !enabled() {
+        return Scope { active: false };
+    }
+    let category = if handles.is_empty() {
+        Category::GuestSleep
+    } else {
+        let events = lock(fence_events());
+        if handles.iter().any(|h| events.contains(h)) {
+            Category::GuestWaitGpu
+        } else {
+            Category::GuestWait
+        }
+    };
+    scope(category)
+}
+
+/// Count guest RAM re-hashed to find CPU writes under shadow copies.
+#[inline]
+pub fn add_shadow_bytes_hashed(bytes: u64) {
+    if enabled() {
+        SHADOW_BYTES_HASHED.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+/// Count one host queue submission.
+#[inline]
+pub(crate) fn add_submit() {
+    if enabled() {
+        SUBMITS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The frame now being built.
+pub(crate) fn current_frame() -> u64 {
+    FRAME_INDEX.load(Ordering::Relaxed)
+}
+
+/// The GPU reported a fault or was lost.
+pub fn note_device_lost() {
+    if !DEVICE_LOST.swap(true, Ordering::AcqRel) && enabled() {
+        let line = lock(session()).in_progress_line("gpu_fault");
+        if let Some(line) = line {
+            eprintln!("{line}");
+        }
+    }
+}
+
+/// Whether [`note_device_lost`] has been called this session.
+#[must_use]
+pub fn device_lost() -> bool {
+    DEVICE_LOST.load(Ordering::Acquire)
+}
+
+/// One frame over the limit.
+#[derive(Clone, Debug, Default)]
+pub struct SlowFrame {
+    /// Frame number within the session.
+    pub frame: u64,
+    /// Time since the previous presented frame.
+    pub ms: f64,
+    /// Presenting thread, exclusive milliseconds per category.
+    pub thread: CategoryMs,
+    /// Presenting thread CPU time outside every category.
+    pub guest_cpu_ms: f64,
+    /// Time the presenting thread was off the CPU outside every category.
+    pub unexplained_ms: f64,
+    /// Work on other threads during the same frame.
+    pub other: CategoryMs,
+    /// GPU wait milliseconds by the category that waited.
+    pub waits: Vec<(&'static str, f64)>,
+    /// Longest single GPU wait: milliseconds, waiter, queue, timeline value.
+    pub longest_wait: Option<(f64, &'static str, &'static str, u64)>,
+    /// Guest RAM re-hashed for shadow copies.
+    pub shadow_mb_hashed: f64,
+    /// Host queue submissions.
+    pub submits: u64,
+    /// The frame's presents came from different threads, so the split is not reliable.
+    pub thread_moved: bool,
+    /// Context probe text.
+    pub context: String,
+    /// GPU time of the work submitted during this frame, once it completed.
+    pub gpu: Option<gpu::FrameGpu>,
+}
+
+/// Session totals for the summary.
+#[derive(Clone, Debug, Default)]
+pub struct Snapshot {
+    /// Slow-frame limit.
+    pub limit_ms: u64,
+    /// GPU timing was on.
+    pub gpu_timing: bool,
+    /// Frames closed.
+    pub frames: u64,
+    /// Frames over the limit.
+    pub slow_frames: u64,
+    /// Presenting thread, all frames.
+    pub total: CategoryMs,
+    /// Presenting thread, slow frames only.
+    pub slow_total: CategoryMs,
+    /// Other threads, all frames.
+    pub other_total: CategoryMs,
+    /// Longest slow frames.
+    pub worst: Vec<SlowFrame>,
+    /// Milliseconds since the last presented frame.
+    pub in_progress_ms: f64,
+    /// GPU spans not timed because the ring was full or a host call failed.
+    pub gpu_dropped_spans: u64,
+}
+
+struct Session {
+    last: Option<(Instant, u64)>,
+    other_seen: [u64; COUNT],
+    hashed_seen: u64,
+    submits_seen: u64,
+    frames: u64,
+    slow_frames: u64,
+    total: CategoryMs,
+    slow_total: CategoryMs,
+    other_total: CategoryMs,
+    worst: Vec<SlowFrame>,
+    /// Slow frames whose GPU line is still waiting for the GPU.
+    awaiting_gpu: Vec<u64>,
+}
+
+impl Session {
+    fn new() -> Self {
+        Self {
+            last: None,
+            other_seen: [0; COUNT],
+            hashed_seen: 0,
+            submits_seen: 0,
+            frames: 0,
+            slow_frames: 0,
+            total: [0.0; COUNT],
+            slow_total: [0.0; COUNT],
+            other_total: [0.0; COUNT],
+            worst: Vec::new(),
+            awaiting_gpu: Vec::new(),
+        }
+    }
+
+    fn in_progress_line(&self, reason: &str) -> Option<String> {
+        let (at, _) = self.last?;
+        let mut line = format!(
+            "[nyxia-frame] {reason} frame={} unfinished_ms={:.0} all_threads:",
+            current_frame(),
+            at.elapsed().as_secs_f64() * 1000.0
+        );
+        for &c in Category::ALL {
+            let i = c as usize;
+            let ns = OTHER_NS[i]
+                .load(Ordering::Relaxed)
+                .saturating_sub(self.other_seen[i]);
+            push_ms(&mut line, c.name(), ns as f64 / 1e6);
+        }
+        Some(line)
+    }
+
+    /// Close the frame on the presenting thread and return it if it was over the limit.
+    fn close(&mut self, state: &mut ThreadState, now: Instant, cycles: u64) -> Option<SlowFrame> {
+        state.checkpoint(now, cycles);
+        let frame = FRAME_INDEX.fetch_add(1, Ordering::Relaxed);
+        let ns = std::mem::replace(&mut state.ns, [0; COUNT]);
+        let used = std::mem::replace(&mut state.cycles, [0; COUNT]);
+        let waits_ns = std::mem::take(&mut state.waits_ns);
+        let longest_wait = state.longest_wait.take();
+        let frame_cycles =
+            cycles.saturating_sub(std::mem::replace(&mut state.frame_cycles, cycles));
+        let published: [u64; COUNT] =
+            std::array::from_fn(|i| state.total_published_ns[i] - state.published_ns[i]);
+        state.published_ns = state.total_published_ns;
+
+        let other_now: [u64; COUNT] = std::array::from_fn(|i| OTHER_NS[i].load(Ordering::Relaxed));
+        let other: CategoryMs = std::array::from_fn(|i| {
+            other_now[i]
+                .saturating_sub(self.other_seen[i])
+                .saturating_sub(published[i]) as f64
+                / 1e6
+        });
+        self.other_seen = other_now;
+        let hashed_now = SHADOW_BYTES_HASHED.load(Ordering::Relaxed);
+        let hashed =
+            hashed_now.saturating_sub(std::mem::replace(&mut self.hashed_seen, hashed_now));
+        let submits_now = SUBMITS.load(Ordering::Relaxed);
+        let submits =
+            submits_now.saturating_sub(std::mem::replace(&mut self.submits_seen, submits_now));
+
+        let (last, thread_id) = self.last.replace((now, state.id))?;
+        let ms = now.saturating_duration_since(last).as_secs_f64() * 1000.0;
+        let thread_moved = thread_id != state.id;
+        let thread: CategoryMs = if thread_moved {
+            [0.0; COUNT]
+        } else {
+            std::array::from_fn(|i| ns[i] as f64 / 1e6)
+        };
+        let rate = cpu_clock::cycles_per_ms();
+        let scoped_cycles: u64 = used.iter().sum();
+        let scoped_ms: f64 = thread.iter().sum();
+        let guest_cpu_ms = if thread_moved || rate <= 0.0 {
+            0.0
+        } else {
+            (frame_cycles.saturating_sub(scoped_cycles) as f64 / rate)
+                .min((ms - scoped_ms).max(0.0))
+        };
+        let unexplained_ms = (ms - scoped_ms - guest_cpu_ms).max(0.0);
+
+        self.frames += 1;
+        for i in 0..COUNT {
+            self.total[i] += thread[i];
+            self.other_total[i] += other[i];
+        }
+        if ms < LIMIT_MS.load(Ordering::Relaxed) as f64 {
+            return None;
+        }
+        self.slow_frames += 1;
+        for i in 0..COUNT {
+            self.slow_total[i] += thread[i];
+        }
+        let mut waits: Vec<(&'static str, f64)> = waits_ns
+            .into_iter()
+            .map(|(k, v)| (k, v as f64 / 1e6))
+            .collect();
+        waits.sort_by(|a, b| b.1.total_cmp(&a.1));
+        Some(SlowFrame {
+            frame,
+            ms,
+            thread,
+            guest_cpu_ms,
+            unexplained_ms,
+            other,
+            waits,
+            longest_wait: longest_wait
+                .map(|(ns, waiter, queue, value)| (ns as f64 / 1e6, waiter, queue, value)),
+            shadow_mb_hashed: hashed as f64 / (1024.0 * 1024.0),
+            submits,
+            thread_moved,
+            context: String::new(),
+            gpu: None,
+        })
+    }
+
+    fn keep(&mut self, frame: SlowFrame) {
+        self.worst.push(frame);
+        self.worst.sort_by(|a, b| b.ms.total_cmp(&a.ms));
+        self.worst.truncate(WORST_FRAMES_KEPT);
+    }
+}
+
+fn session() -> &'static Mutex<Session> {
+    static SESSION: OnceLock<Mutex<Session>> = OnceLock::new();
+    SESSION.get_or_init(|| Mutex::new(Session::new()))
+}
+
+fn push_ms(line: &mut String, name: &str, ms: f64) {
+    if ms >= 0.05 {
+        let _ = write!(line, " {name}={ms:.1}");
+    }
+}
+
+/// The single log line for a slow frame. The presenting thread's values add up to `ms`.
+#[must_use]
+pub fn format_slow_frame(f: &SlowFrame) -> String {
+    let mut line = format!("[nyxia-frame] frame={} ms={:.1}", f.frame, f.ms);
+    if f.thread_moved {
+        line.push_str(" present_thread_changed");
+    }
+    line.push_str(" thread:");
+    let _ = write!(line, " guest_cpu={:.1}", f.guest_cpu_ms);
+    for &c in Category::ALL {
+        push_ms(&mut line, c.name(), f.thread[c as usize]);
+    }
+    let _ = write!(line, " unexplained={:.1}", f.unexplained_ms);
+    line.push_str(" | other_threads:");
+    for &c in Category::ALL {
+        push_ms(&mut line, c.name(), f.other[c as usize]);
+    }
+    if !f.waits.is_empty() {
+        line.push_str(" | gpu_waits_by_caller:");
+        for (waiter, ms) in &f.waits {
+            push_ms(&mut line, waiter, *ms);
+        }
+    }
+    if let Some((ms, waiter, queue, value)) = f.longest_wait {
+        let _ = write!(
+            line,
+            " longest_wait={ms:.1}ms({waiter},queue={queue},value={value})"
+        );
+    }
+    let diagnostics: f64 = Category::ALL
+        .iter()
+        .filter(|c| c.is_diagnostic())
+        .map(|&c| f.thread[c as usize] + f.other[c as usize])
+        .sum();
+    let _ = write!(
+        line,
+        " | diagnostics_ms={diagnostics:.1} submits={} shadow_mb_hashed={:.0}",
+        f.submits, f.shadow_mb_hashed
+    );
+    if !f.context.is_empty() {
+        let _ = write!(line, " {}", f.context);
+    }
+    line
+}
+
+/// Close the current frame; called once per presented frame.
+pub(crate) fn on_present() {
+    if !enabled() {
+        return;
+    }
+    let now = Instant::now();
+    let cycles = cpu_clock::thread_cycles();
+    let slow = with_thread(|state| lock(session()).close(state, now, cycles)).flatten();
+    if let Some(mut slow) = slow {
+        if let Some(probe) = lock(context_probe()).as_ref() {
+            slow.context = probe();
+        }
+        eprintln!("{}", format_slow_frame(&slow));
+        let mut s = lock(session());
+        // The GPU work a slow frame waited for was often submitted the frame before.
+        if gpu_timing_enabled() {
+            for frame in [slow.frame.saturating_sub(1), slow.frame] {
+                if !s.awaiting_gpu.contains(&frame) {
+                    s.awaiting_gpu.push(frame);
+                }
+            }
+        }
+        s.keep(slow);
+    }
+    if gpu_timing_enabled() {
+        report_gpu_frames(false);
+    }
+}
+
+/// Print the GPU line of each slow frame whose submissions have all completed.
+fn report_gpu_frames(flush: bool) {
+    let waiting = lock(session()).awaiting_gpu.clone();
+    for frame in waiting {
+        let Some(report) = gpu::take_frame(frame, flush) else {
+            continue;
+        };
+        eprintln!("{}", gpu::format_frame(frame, &report));
+        let mut s = lock(session());
+        s.awaiting_gpu.retain(|&f| f != frame);
+        if let Some(slow) = s.worst.iter_mut().find(|f| f.frame == frame) {
+            slow.gpu = Some(report);
+        }
+    }
+    gpu::forget_frames_before(current_frame().saturating_sub(64));
+}
+
+/// Session totals so far. Safe to call at any time.
+#[must_use]
+pub fn snapshot() -> Snapshot {
+    if gpu_timing_enabled() {
+        report_gpu_frames(false);
+    }
+    let s = lock(session());
+    Snapshot {
+        limit_ms: LIMIT_MS.load(Ordering::Relaxed),
+        gpu_timing: gpu_timing_enabled(),
+        frames: s.frames,
+        slow_frames: s.slow_frames,
+        total: s.total,
+        slow_total: s.slow_total,
+        other_total: s.other_total,
+        worst: s.worst.clone(),
+        in_progress_ms: s
+            .last
+            .map_or(0.0, |(at, _)| at.elapsed().as_secs_f64() * 1000.0),
+        gpu_dropped_spans: gpu::dropped_spans(),
+    }
+}
+
+/// Start a new session's totals.
+pub fn begin_session() {
+    *lock(session()) = Session::new();
+    DEVICE_LOST.store(false, Ordering::Release);
+    lock(fence_events()).clear();
+    gpu::begin_session();
+}

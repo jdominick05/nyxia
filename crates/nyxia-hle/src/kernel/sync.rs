@@ -20,6 +20,21 @@ use super::{
 
 const SLOW_WAIT_THRESHOLD_US: u128 = 100_000; // 100 ms
 
+/// Called before a guest thread blocks, with the handles it waits on (none for a sleep). The
+/// returned value is dropped when the thread resumes.
+pub type GuestWaitObserver = fn(&[u64]) -> Box<dyn std::any::Any>;
+
+static GUEST_WAIT_OBSERVER: std::sync::OnceLock<GuestWaitObserver> = std::sync::OnceLock::new();
+
+/// Observe guest waits and sleeps. The first call wins.
+pub fn set_guest_wait_observer(observer: GuestWaitObserver) {
+    let _ = GUEST_WAIT_OBSERVER.set(observer);
+}
+
+pub(crate) fn observe_guest_wait(handles: &[u64]) -> Option<Box<dyn std::any::Any>> {
+    GUEST_WAIT_OBSERVER.get().map(|observer| observer(handles))
+}
+
 /// Zero-overhead probe for instrumenting blocking synchronization waits.
 ///
 /// When `stderr` tracing is disabled `start()` stores `None` and never calls `Instant::now()`.
@@ -308,7 +323,10 @@ impl KernelContext {
             Some(Duration::from_millis(u64::from(timeout_ms)))
         };
         let w = as_os_waitable(&waitable);
-        let result = match wait_multiple(&[w], false, timeout) {
+        let observed = observe_guest_wait(&[handle]);
+        let waited = wait_multiple(&[w], false, timeout);
+        drop(observed);
+        let result = match waited {
             Ok(MultiWaitResult::Signaled(_)) => {
                 set_last_error(ERROR_SUCCESS);
                 WAIT_OBJECT_0
@@ -382,7 +400,10 @@ impl KernelContext {
         } else {
             Some(Duration::from_millis(u64::from(timeout_ms)))
         };
-        let result = match wait_multiple(&waitables, wait_all, timeout) {
+        let observed = observe_guest_wait(handles);
+        let waited = wait_multiple(&waitables, wait_all, timeout);
+        drop(observed);
+        let result = match waited {
             Ok(MultiWaitResult::Signaled(idx)) => {
                 set_last_error(ERROR_SUCCESS);
                 WAIT_OBJECT_0.saturating_add(idx as u32)

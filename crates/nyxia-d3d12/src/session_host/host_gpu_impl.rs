@@ -31,6 +31,15 @@ use gantry_host_api::{
 
 use super::counters::{BufferResidencyKind, ResourceTracker, estimate_texture_bytes};
 use super::{ActiveMapping, MappingKey, SessionHostGpu};
+use crate::frame_cost::{self, Category};
+
+/// Tell the frame accounting when the host reports a lost device.
+fn noting_device_loss<T>(result: GpuResult<T>) -> GpuResult<T> {
+    if matches!(result, Err(GpuError::DeviceLost)) {
+        frame_cost::note_device_lost();
+    }
+    result
+}
 
 struct InFlightCompileGuard<'a>(&'a AtomicU64);
 
@@ -317,6 +326,7 @@ impl HostGpu for SessionHostGpu {
     ) -> GpuResult<GraphicsPipelineId> {
         let inner = self.require_inner("create_graphics_pipeline")?;
         let _in_flight = InFlightCompileGuard::enter(&self.in_flight_compiles);
+        let _cost = frame_cost::scope(Category::PipelineCreate);
         let id = inner.create_graphics_pipeline(desc)?;
         self.pipeline_creations.fetch_add(1, Ordering::Release);
         self.track_resources(|t| {
@@ -348,6 +358,7 @@ impl HostGpu for SessionHostGpu {
     ) -> GpuResult<ComputePipelineId> {
         let inner = self.require_inner("create_compute_pipeline")?;
         let _in_flight = InFlightCompileGuard::enter(&self.in_flight_compiles);
+        let _cost = frame_cost::scope(Category::PipelineCreate);
         let id = inner.create_compute_pipeline(desc)?;
         self.pipeline_creations.fetch_add(1, Ordering::Release);
         self.track_resources(|t| {
@@ -376,9 +387,11 @@ impl HostGpu for SessionHostGpu {
     // ── command lists ────────────────────────────────────────────────────────
 
     fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
-        let id = self
-            .require_inner("create_command_list")?
-            .create_command_list(kind)?;
+        let inner = self.require_inner("create_command_list")?;
+        let id = inner.create_command_list(kind)?;
+        if let Some(timer) = self.gpu_timer(&inner) {
+            timer.list_created(id, kind);
+        }
         self.track_resources(|t| {
             ResourceTracker::insert_handle(&mut t.command_lists, &mut t.stats.command_lists, id);
         });
@@ -387,6 +400,9 @@ impl HostGpu for SessionHostGpu {
 
     fn destroy_command_list(&self, list: CommandListId) {
         if let Some(inner) = self.inner_arc() {
+            if let Some(timer) = self.gpu_timer(&inner) {
+                timer.list_released(list, true);
+            }
             inner.destroy_command_list(list);
             self.track_resources(|t| {
                 ResourceTracker::remove_handle(
@@ -409,8 +425,11 @@ impl HostGpu for SessionHostGpu {
     }
 
     fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
-        self.require_inner("reset_command_list")?
-            .reset_command_list(list)
+        let inner = self.require_inner("reset_command_list")?;
+        if let Some(timer) = self.gpu_timer(&inner) {
+            timer.list_released(list, false);
+        }
+        inner.reset_command_list(list)
     }
 
     fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
@@ -465,12 +484,19 @@ impl HostGpu for SessionHostGpu {
     }
 
     fn begin_render_pass(&self, list: CommandListId, desc: &RenderPassDesc<'_>) -> GpuResult<()> {
-        self.require_inner("begin_render_pass")?
-            .begin_render_pass(list, desc)
+        let inner = self.require_inner("begin_render_pass")?;
+        match self.gpu_timer(&inner) {
+            Some(timer) => timer.begin_pass(&*inner, list, || inner.begin_render_pass(list, desc)),
+            None => inner.begin_render_pass(list, desc),
+        }
     }
 
     fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
-        self.require_inner("end_render_pass")?.end_render_pass(list)
+        let inner = self.require_inner("end_render_pass")?;
+        match self.gpu_timer(&inner) {
+            Some(timer) => timer.end_pass(&*inner, list, || inner.end_render_pass(list)),
+            None => inner.end_render_pass(list),
+        }
     }
 
     fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
@@ -488,8 +514,11 @@ impl HostGpu for SessionHostGpu {
         list: CommandListId,
         pipeline: GraphicsPipelineId,
     ) -> GpuResult<()> {
-        self.require_inner("bind_graphics_pipeline")?
-            .bind_graphics_pipeline(list, pipeline)
+        let inner = self.require_inner("bind_graphics_pipeline")?;
+        if let Some(timer) = self.gpu_timer(&inner) {
+            timer.bound_graphics(list, pipeline);
+        }
+        inner.bind_graphics_pipeline(list, pipeline)
     }
 
     fn bind_compute_pipeline(
@@ -497,8 +526,11 @@ impl HostGpu for SessionHostGpu {
         list: CommandListId,
         pipeline: ComputePipelineId,
     ) -> GpuResult<()> {
-        self.require_inner("bind_compute_pipeline")?
-            .bind_compute_pipeline(list, pipeline)
+        let inner = self.require_inner("bind_compute_pipeline")?;
+        if let Some(timer) = self.gpu_timer(&inner) {
+            timer.bound_compute(list, pipeline);
+        }
+        inner.bind_compute_pipeline(list, pipeline)
     }
 
     fn set_root_constants(
@@ -544,15 +576,27 @@ impl HostGpu for SessionHostGpu {
     }
 
     fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
-        self.require_inner("draw")?.draw(list, args)
+        let inner = self.require_inner("draw")?;
+        if let Some(timer) = self.gpu_timer(&inner) {
+            timer.draw(list);
+        }
+        inner.draw(list, args)
     }
 
     fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
-        self.require_inner("draw_indexed")?.draw_indexed(list, args)
+        let inner = self.require_inner("draw_indexed")?;
+        if let Some(timer) = self.gpu_timer(&inner) {
+            timer.draw(list);
+        }
+        inner.draw_indexed(list, args)
     }
 
     fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
-        self.require_inner("dispatch")?.dispatch(list, args)
+        let inner = self.require_inner("dispatch")?;
+        match self.gpu_timer(&inner) {
+            Some(timer) => timer.dispatch(&*inner, list, false, || inner.dispatch(list, args)),
+            None => inner.dispatch(list, args),
+        }
     }
 
     // ── fences and submission ────────────────────────────────────────────────
@@ -577,16 +621,25 @@ impl HostGpu for SessionHostGpu {
     }
 
     fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
-        self.require_inner("fence_value")?.fence_value(fence)
+        noting_device_loss(self.require_inner("fence_value")?.fence_value(fence))
     }
 
     fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
-        self.require_inner("submit")?.submit(desc)
+        let inner = self.require_inner("submit")?;
+        frame_cost::add_submit();
+        let _cost = frame_cost::scope(Category::VkSubmit);
+        noting_device_loss(match self.gpu_timer(&inner) {
+            Some(timer) => timer.submit(&*inner, desc, frame_cost::current_queue(), || {
+                inner.submit(desc)
+            }),
+            None => inner.submit(desc),
+        })
     }
 
     fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
-        self.require_inner("wait_fence")?
-            .wait_fence(fence, value, timeout_ns)
+        let inner = self.require_inner("wait_fence")?;
+        let _cost = frame_cost::gpu_wait(value);
+        noting_device_loss(inner.wait_fence(fence, value, timeout_ns))
     }
 
     fn signal_fence(&self, fence: FenceId, value: u64) -> GpuResult<()> {
@@ -595,7 +648,9 @@ impl HostGpu for SessionHostGpu {
     }
 
     fn wait_idle(&self) -> GpuResult<()> {
-        self.require_inner("wait_idle")?.wait_idle()
+        let inner = self.require_inner("wait_idle")?;
+        let _cost = frame_cost::gpu_wait(0);
+        noting_device_loss(inner.wait_idle())
     }
 
     // ── swapchain ────────────────────────────────────────────────────────────
@@ -642,18 +697,29 @@ impl HostGpu for SessionHostGpu {
     // ── indirect draws (RFC 0009) ────────────────────────────────────────────
 
     fn draw_indirect(&self, list: CommandListId, args: IndirectArgs) -> GpuResult<()> {
-        self.require_inner("draw_indirect")?
-            .draw_indirect(list, args)
+        let inner = self.require_inner("draw_indirect")?;
+        if let Some(timer) = self.gpu_timer(&inner) {
+            timer.draw(list);
+        }
+        inner.draw_indirect(list, args)
     }
 
     fn draw_indexed_indirect(&self, list: CommandListId, args: IndirectArgs) -> GpuResult<()> {
-        self.require_inner("draw_indexed_indirect")?
-            .draw_indexed_indirect(list, args)
+        let inner = self.require_inner("draw_indexed_indirect")?;
+        if let Some(timer) = self.gpu_timer(&inner) {
+            timer.draw(list);
+        }
+        inner.draw_indexed_indirect(list, args)
     }
 
     fn dispatch_indirect(&self, list: CommandListId, address: GpuAddress) -> GpuResult<()> {
-        self.require_inner("dispatch_indirect")?
-            .dispatch_indirect(list, address)
+        let inner = self.require_inner("dispatch_indirect")?;
+        match self.gpu_timer(&inner) {
+            Some(timer) => timer.dispatch(&*inner, list, true, || {
+                inner.dispatch_indirect(list, address)
+            }),
+            None => inner.dispatch_indirect(list, address),
+        }
     }
 
     // ── queries and timestamps (RFC 0009) ────────────────────────────────────
@@ -704,6 +770,7 @@ impl HostGpu for SessionHostGpu {
     fn create_mesh_pipeline(&self, desc: &MeshPipelineDesc<'_>) -> GpuResult<GraphicsPipelineId> {
         let inner = self.require_inner("create_mesh_pipeline")?;
         let _in_flight = InFlightCompileGuard::enter(&self.in_flight_compiles);
+        let _cost = frame_cost::scope(Category::PipelineCreate);
         let id = inner.create_mesh_pipeline(desc)?;
         self.pipeline_creations.fetch_add(1, Ordering::Release);
         self.track_resources(|t| {
@@ -717,8 +784,11 @@ impl HostGpu for SessionHostGpu {
     }
 
     fn draw_mesh_tasks(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
-        self.require_inner("draw_mesh_tasks")?
-            .draw_mesh_tasks(list, args)
+        let inner = self.require_inner("draw_mesh_tasks")?;
+        if let Some(timer) = self.gpu_timer(&inner) {
+            timer.draw(list);
+        }
+        inner.draw_mesh_tasks(list, args)
     }
 
     fn create_mesh_pipeline_ex(
@@ -727,6 +797,7 @@ impl HostGpu for SessionHostGpu {
     ) -> GpuResult<GraphicsPipelineId> {
         let inner = self.require_inner("create_mesh_pipeline_ex")?;
         let _in_flight = InFlightCompileGuard::enter(&self.in_flight_compiles);
+        let _cost = frame_cost::scope(Category::PipelineCreate);
         let id = inner.create_mesh_pipeline_ex(desc)?;
         self.pipeline_creations.fetch_add(1, Ordering::Release);
         self.track_resources(|t| {
@@ -740,8 +811,11 @@ impl HostGpu for SessionHostGpu {
     }
 
     fn draw_mesh_tasks_indirect(&self, list: CommandListId, args: IndirectArgs) -> GpuResult<()> {
-        self.require_inner("draw_mesh_tasks_indirect")?
-            .draw_mesh_tasks_indirect(list, args)
+        let inner = self.require_inner("draw_mesh_tasks_indirect")?;
+        if let Some(timer) = self.gpu_timer(&inner) {
+            timer.draw(list);
+        }
+        inner.draw_mesh_tasks_indirect(list, args)
     }
 
     // ── sparse resources (RFC 0009) ──────────────────────────────────────────
@@ -883,6 +957,7 @@ impl HostGpu for SessionHostGpu {
     ) -> GpuResult<GraphicsPipelineId> {
         let inner = self.require_inner("create_graphics_pipeline_ex")?;
         let _in_flight = InFlightCompileGuard::enter(&self.in_flight_compiles);
+        let _cost = frame_cost::scope(Category::PipelineCreate);
         let id = inner.create_graphics_pipeline_ex(desc)?;
         self.pipeline_creations.fetch_add(1, Ordering::Release);
         self.track_resources(|t| {
@@ -907,13 +982,23 @@ impl HostGpu for SessionHostGpu {
         list: CommandListId,
         desc: &RenderPassDescEx<'_>,
     ) -> GpuResult<()> {
-        self.require_inner("begin_render_pass_ex")?
-            .begin_render_pass_ex(list, desc)
+        let inner = self.require_inner("begin_render_pass_ex")?;
+        match self.gpu_timer(&inner) {
+            Some(timer) => {
+                timer.begin_pass(&*inner, list, || inner.begin_render_pass_ex(list, desc))
+            }
+            None => inner.begin_render_pass_ex(list, desc),
+        }
     }
 
     fn dispatch_indirect_ex(&self, list: CommandListId, args: IndirectArgs) -> GpuResult<()> {
-        self.require_inner("dispatch_indirect_ex")?
-            .dispatch_indirect_ex(list, args)
+        let inner = self.require_inner("dispatch_indirect_ex")?;
+        match self.gpu_timer(&inner) {
+            Some(timer) => timer.dispatch(&*inner, list, true, || {
+                inner.dispatch_indirect_ex(list, args)
+            }),
+            None => inner.dispatch_indirect_ex(list, args),
+        }
     }
 
     // ── host memory import ───────────────────────────────────────────────────

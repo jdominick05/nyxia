@@ -496,6 +496,7 @@ impl Drop for FenceWaiter {
 }
 
 fn fence_waiter_loop(state: Arc<Mutex<FenceWaiterState>>, cv: Arc<Condvar>) {
+    crate::frame_cost::mark_background_thread();
     const POLL_INTERVAL: Duration = Duration::from_micros(500);
     let mut batch = Vec::new();
     let mut still_pending = Vec::new();
@@ -661,6 +662,7 @@ impl FenceState {
 }
 
 fn fence_watcher_loop(host: Arc<dyn HostGpu>, id: FenceId, mirror: Arc<FenceLiveMirror>) {
+    crate::frame_cost::mark_background_thread();
     const WAIT_TIMEOUT_NS: u64 = 2_000_000;
     while !mirror.shutdown.load(Ordering::Acquire) {
         let target = mirror.pending_gpu_target.load(Ordering::Acquire);
@@ -862,6 +864,7 @@ unsafe extern "win64" fn fence_set_event_on_completion(
     }
     if !h_event.is_null() {
         if let Some(signaler) = obj.state.event_signaler.clone() {
+            crate::frame_cost::note_fence_event(h_event as u64);
             default_fence_waiter().enqueue(PendingFenceWait {
                 host: Arc::clone(&obj.state.host),
                 id: obj.state.id,
@@ -873,6 +876,7 @@ unsafe extern "win64" fn fence_set_event_on_completion(
             return S_OK;
         }
     }
+    let _cost = crate::frame_cost::scope(crate::frame_cost::Category::GuestWaitGpu);
     if obj
         .state
         .host

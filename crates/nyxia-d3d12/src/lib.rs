@@ -36,6 +36,7 @@ pub mod enhanced_barriers;
 pub mod exports;
 pub mod fence;
 mod format_name;
+pub mod frame_cost;
 pub mod frame_inspect;
 pub mod frame_pacer;
 pub(crate) mod graphics_pso_registry;

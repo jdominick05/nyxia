@@ -2120,6 +2120,23 @@ impl Recording {
         None
     }
 
+    /// Name the bound compute pipeline in GPU frame timing reports.
+    pub(in crate::cmdlist) fn label_compute_pipeline_for_timing(
+        &self,
+        pipeline: gantry_host_api::ComputePipelineId,
+    ) {
+        crate::frame_cost::gpu::label_compute_pipeline(pipeline, || {
+            let digest = self.compute_pso_shader_digest.unwrap_or_default();
+            let mut label = crate::rt_control::format_pso_hash_prefix(digest);
+            if self.compute_pso_uses_bvh_software_traversal {
+                label.push_str("(rt_traversal)");
+            } else if self.compute_pso_uses_va_translated_bda {
+                label.push_str("(rt_va)");
+            }
+            label
+        });
+    }
+
     /// Begin bracketing one executed `uses_va_translated_bda` compute dispatch with internal
     /// GPU timestamps when `rt_control.timestamps_enabled()` and `host.features().timestamps`.
     ///
@@ -2135,6 +2152,18 @@ impl Recording {
             return None;
         }
         let collector = rt_timestamps?;
+        let tag = crate::rt_control::RtTimestampDispatchTag {
+            pso_hash: self
+                .compute_pso_shader_digest
+                .map(crate::rt_control::format_pso_hash_prefix)
+                .unwrap_or_else(|| "0000000000000000".to_string()),
+            kind: crate::rt_control::RtPassKind::from_bvh_flag(
+                self.compute_pso_uses_bvh_software_traversal,
+            ),
+            dispatch_dims: None,
+        };
+        // A replay of this list times the dispatch again with a slot of its own.
+        self.push_replay_op(ReplayOp::RtTimestamp(tag));
         let slot = collector.try_acquire_slot()?;
         let range = gantry_host_api::query::QueryRange::new(slot.heap, slot.begin_query, 2);
         if host.reset_queries(cmd, range).is_err() {
@@ -3261,6 +3290,7 @@ impl Recording {
                         self.segment_bound_descriptor_params.clear();
                         if let Some(pso) = self.compute_pso.as_ref() {
                             let pso_id = pso.id();
+                            self.label_compute_pipeline_for_timing(pso_id);
                             let r = host.bind_compute_pipeline(id, pso_id);
                             self.record_op(r, ReplayOp::BindComputePipeline(pso_id));
                         }

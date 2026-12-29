@@ -299,6 +299,7 @@ pub fn record_queue_submit_ns(ns: u64) {
 pub struct GuestPsoCreateTimer {
     stage: PsoStageKind,
     started: Instant,
+    _cost: crate::frame_cost::Scope,
 }
 
 impl GuestPsoCreateTimer {
@@ -308,6 +309,7 @@ impl GuestPsoCreateTimer {
         Self {
             stage,
             started: Instant::now(),
+            _cost: crate::frame_cost::scope(crate::frame_cost::Category::PsoCreate),
         }
     }
 }

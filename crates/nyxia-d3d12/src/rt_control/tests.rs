@@ -235,7 +235,7 @@ fn rt_control_state_override_updates_fast_atomics() {
 
 /// Custom `HostGpu` wrapper around `MockHost` enabling timestamp queries with deterministic
 /// synthetic `(start_ticks, end_ticks)` injection and manual fence control.
-struct TimestampTestHost {
+pub(crate) struct TimestampTestHost {
     inner: MockHost,
     features: Features,
     query_heaps_created: AtomicUsize,
@@ -251,7 +251,14 @@ struct TimestampTestHost {
 }
 
 impl TimestampTestHost {
-    fn new(timestamps: bool, frequency: u64) -> Self {
+    /// Report every fence as passed.
+    pub(crate) fn complete_all_fences(&self) {
+        for value in self.fence_values.lock().unwrap().values_mut() {
+            *value = u64::MAX;
+        }
+    }
+
+    pub(crate) fn new(timestamps: bool, frequency: u64) -> Self {
         let inner = MockHost::new();
         let mut features = *inner.features();
         features.timestamps = timestamps;
@@ -698,6 +705,107 @@ fn timestamp_ring_zero_cost_when_disabled_or_unsupported() {
     });
     assert_eq!(supported.query_heaps_created.load(Ordering::Relaxed), 0);
     assert_eq!(supported.write_timestamp_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn every_submission_of_a_replayed_list_is_timed_and_leaks_no_slot() {
+    use crate::queue::new_command_queue_for_device;
+    use crate::resource::UploadTracker;
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let raw = Arc::new(TimestampTestHost::new(true, 1_000_000_000));
+    let host: Arc<dyn HostGpu> = Arc::clone(&raw) as Arc<dyn HostGpu>;
+    let rs_id = host
+        .create_root_signature(&RootSignatureDesc::new(&[
+            gantry_host_api::pipeline::RootParameter::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 32,
+            },
+        ]))
+        .unwrap();
+    let pipe = host
+        .create_compute_pipeline(&ComputePipelineDesc::new(
+            rs_id,
+            ShaderDesc::new(
+                ShaderStage::Compute,
+                ShaderCode::Spirv(&[0x0723_0203]),
+                "main",
+            ),
+        ))
+        .unwrap();
+    let root_signature = crate::root_sig::new_root_signature(
+        Arc::clone(&host),
+        rs_id,
+        vec![crate::root_sig::RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 32,
+        }],
+        Vec::new(),
+    );
+    let pso = new_compute_pipeline_with_meta(
+        Arc::clone(&host),
+        pipe,
+        ComputeSpirvMeta {
+            uses_va_translated_bda: true,
+            va_table_root_param: Some(0),
+            ..ComputeSpirvMeta::default()
+        },
+    );
+    let rt_control = Arc::new(RtControlState::with_config(RtControlConfig {
+        timestamps_enabled: true,
+        ..Default::default()
+    }));
+    let dev = crate::device::create_device(Arc::clone(&host));
+    // Two slots: a slot left claimed by any replay shows up as a dropped sample.
+    let collector = RtTimestampCollector::with_capacity(Arc::clone(&host), 2, false);
+    let cmd = crate::cmdlist::new_command_list_with_reaper_and_timeline(
+        Arc::clone(&host),
+        Arc::new(DescriptorRegistry::new()),
+        Arc::new(BufferAddressRegistry::default()),
+        Arc::new(crate::host_handle::DeferredHostHandleReaper::new_detached()),
+        None,
+        Some(dev.state.va_table.clone()),
+        rt_control,
+        Some(Arc::clone(&collector)),
+        D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        pso.as_void_ptr(),
+    )
+    .expect("cmdlist");
+    let queue = new_command_queue_for_device(
+        Arc::clone(&host),
+        Arc::new(UploadTracker::with_dirty_page_tracker(None)),
+        Arc::new(DescriptorRegistry::new()),
+        crate::types::D3D12_COMMAND_QUEUE_DESC::default(),
+        crate::device::DeviceOrigin::Xbox,
+        None,
+        None,
+        None,
+    );
+    let vtbl = unsafe { &*(*cmd.as_ptr()).vtbl };
+    let lists = [cmd.as_void_ptr()];
+    unsafe {
+        (vtbl.set_compute_root_signature)(cmd.as_void_ptr(), root_signature.as_void_ptr());
+        (vtbl.dispatch)(cmd.as_void_ptr(), 1, 1, 1);
+        assert_eq!(
+            (vtbl.close)(cmd.as_void_ptr()),
+            S_OK,
+            "{:?}",
+            cmd.state.last_recorded_error_op()
+        );
+    }
+    for _ in 0..5 {
+        unsafe {
+            ((*queue.vtbl).execute_command_lists)(queue.as_void_ptr(), 1, lists.as_ptr());
+        }
+        raw.complete_all_fences();
+    }
+    let snapshot = collector.snapshot();
+    assert_eq!(snapshot.builder_dispatches, 5, "{snapshot:?}");
+    assert_eq!(snapshot.dropped_samples, 0, "{snapshot:?}");
 }
 
 #[test]

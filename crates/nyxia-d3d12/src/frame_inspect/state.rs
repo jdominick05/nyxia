@@ -350,6 +350,7 @@ pub(crate) fn notify_frame_presented(
     let Some(config) = inspect_config() else {
         return;
     };
+    let _cost = crate::frame_cost::scope(crate::frame_cost::Category::DiagCapture);
     on_frame_presented(host, config, frame_index, presented_tex, sink);
 }
 

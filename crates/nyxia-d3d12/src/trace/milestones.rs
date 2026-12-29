@@ -917,6 +917,7 @@ pub fn record_presented_frame() {
     GPU_MILESTONES
         .presented_frames
         .fetch_add(1, Ordering::Relaxed);
+    crate::frame_cost::on_present();
 }
 
 /// Increment `draw_calls_attempted`.

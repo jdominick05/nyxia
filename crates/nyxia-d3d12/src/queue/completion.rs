@@ -977,6 +977,7 @@ impl QueueCompletionWorker {
         let thread = std::thread::Builder::new()
             .name("nyxia-queue-completion".to_string())
             .spawn(move || {
+                crate::frame_cost::mark_background_thread();
                 loop {
                     let item = {
                         let (lock, cvar) = &*worker_shared;
