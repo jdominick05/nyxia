@@ -444,6 +444,21 @@ pub(crate) fn translate_graphics_with_stage(
         ps_compiled = Some(compiled);
     }
 
+    if let Some(ps_bytes) = ps_bytes
+        && let Err(err) = crate::nobc_fssm::check_stage_link(vs_bytes, ps_bytes)
+    {
+        let (category, error) = classify_shader_bridge_error(&err);
+        emit_diag(
+            ordinal,
+            trace_on.then(Instant::now),
+            PsoTraceStage::Pixel,
+            false,
+            category,
+            error,
+        );
+        return Err((PsoTraceStage::Pixel, GpuError::InvalidArgument(error)));
+    }
+
     let mut combined_inline_samplers = Vec::with_capacity(
         ps_compiled
             .as_ref()

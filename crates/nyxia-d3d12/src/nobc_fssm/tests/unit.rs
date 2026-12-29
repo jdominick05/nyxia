@@ -1711,11 +1711,59 @@ fn build_synthetic_sig_chunk(elements: &[(&str, u32, u32, u32, u8, u8)]) -> Vec<
     chunk
 }
 
+/// The pixel input table of a shader whose attribute `n` is parameter `n`.
+fn identity_pixel_table(isa_words: &[u32]) -> Vec<u8> {
+    let decoded = gfx10::decode(&words_to_bytes(isa_words)).unwrap_or_default();
+    let mut attributes = std::collections::BTreeSet::new();
+    for inst in &decoded {
+        match inst.fields(false) {
+            gfx10_spv::gfx10::Fields::Vintrp {
+                attr: gfx10_spv::gfx10::Operand::Attr { index, .. },
+                ..
+            } => {
+                attributes.insert(index);
+            }
+            gfx10_spv::gfx10::Fields::Valu(v) => {
+                if let Some(&gfx10_spv::gfx10::Operand::Attr { index, .. }) = v.src.first() {
+                    attributes.insert(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    attributes
+        .into_iter()
+        .flat_map(|a| [6, 0, 0xF, a, 0, 0, a, 2])
+        .collect()
+}
+
 fn build_synthetic_nobc_dxbc(
     stage: ShaderStage,
     isa_words: &[u32],
     isg1_elems: &[(&str, u32, u32, u32, u8, u8)],
     osg1_elems: &[(&str, u32, u32, u32, u8, u8)],
+) -> (Vec<u8>, Vec<u8>) {
+    let table = if stage == ShaderStage::Fragment {
+        identity_pixel_table(isa_words)
+    } else {
+        Vec::new()
+    };
+    build_synthetic_nobc_dxbc_with_table(
+        stage,
+        isa_words,
+        isg1_elems,
+        osg1_elems,
+        (super::param_map::PIXEL_TABLE_OFFSET, &table),
+    )
+}
+
+/// [`build_synthetic_nobc_dxbc`] with the given bytes at the given offset of the shader header.
+pub(super) fn build_synthetic_nobc_dxbc_with_table(
+    stage: ShaderStage,
+    isa_words: &[u32],
+    isg1_elems: &[(&str, u32, u32, u32, u8, u8)],
+    osg1_elems: &[(&str, u32, u32, u32, u8, u8)],
+    (table_at, table): (usize, &[u8]),
 ) -> (Vec<u8>, Vec<u8>) {
     use std::io::Write as _;
 
@@ -1723,10 +1771,17 @@ fn build_synthetic_nobc_dxbc(
     use flate2::write::ZlibEncoder;
 
     let isa = words_to_bytes(isa_words);
-    let code_off = FSSM_MIN_HEADER_BYTES;
+    let code_off = if table.is_empty() {
+        FSSM_MIN_HEADER_BYTES
+    } else {
+        0x2c0
+    };
     let code_size = isa.len();
     let code_end = code_off + code_size;
     let mut fssm = vec![0u8; code_end];
+    if !table.is_empty() {
+        fssm[table_at..table_at + table.len()].copy_from_slice(table);
+    }
     fssm[0x00..0x04].copy_from_slice(&FSSM_MAGIC);
     fssm[0x04..0x08].copy_from_slice(&FSSM_VERSION.to_le_bytes());
     fssm[0x08..0x0C].copy_from_slice(&((code_end - 16) as u32).to_le_bytes());

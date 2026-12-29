@@ -102,7 +102,11 @@ pub(crate) fn infer_dxbc_param_widths(
     if let Some(dxil_bytes) = container.dxil_bytes
         && crate::nobc_fssm::is_nobc_dxil(dxil_bytes)
     {
-        return crate::nobc_fssm::infer_nobc_fssm_param_widths(dxil_bytes, expected_stage);
+        return crate::nobc_fssm::infer_nobc_fssm_param_widths(
+            dxil_bytes,
+            &container.inputs,
+            expected_stage,
+        );
     }
     Ok(crate::shader::ParamWidthsSpec::default())
 }

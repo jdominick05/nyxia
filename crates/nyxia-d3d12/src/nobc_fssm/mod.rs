@@ -63,6 +63,7 @@ use crate::shader::{CompiledSpirv, InlineStaticSampler, ShaderBridgeError, Shade
 mod diag;
 mod inline_samplers;
 mod isa_patch;
+mod param_map;
 mod param_widths;
 mod root_layout;
 mod stage_io;
@@ -81,6 +82,7 @@ pub use diag::{
     resolve_bvh_float_mode, resolve_f32_denorm_mode,
 };
 pub use isa_patch::detect_wave64;
+pub(crate) use param_map::check_stage_link;
 #[cfg(test)]
 use param_widths::infer_param_widths_from_decoded;
 use param_widths::infer_param_widths_from_fields;
@@ -299,7 +301,7 @@ pub(crate) fn compile_nobc_fssm_to_spirv_tagged(
     options: ShaderCompileOptions,
     telemetry_tag: Option<u32>,
 ) -> Result<CompiledSpirv, ShaderBridgeError> {
-    let unpacked =
+    let mut unpacked =
         unpack_nobc_fssm_with_diag_ctx(dxil_bytes, MAX_FSSM_UNCOMPRESSED_BYTES, root_sig)?;
     match unpacked.stage {
         Some(hdr_stage) if hdr_stage == expected_stage => {}
@@ -382,6 +384,7 @@ pub(crate) fn compile_nobc_fssm_to_spirv_tagged(
     };
 
     // Validate raw decoding upfront and detect Wave64 lane-mask usage.
+    param_map::renumber_pixel_attributes(&mut unpacked, &container.inputs)?;
     let decoded = gfx10::decode(&unpacked.isa).map_err(|e| {
         maybe_emit_fssm_spv_err_diag(
             expected_stage,
@@ -826,3 +829,7 @@ pub(crate) fn compile_nobc_fssm_to_spirv_tagged(
 #[cfg(test)]
 #[path = "tests/unit.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/param_map.rs"]
+mod param_map_tests;

@@ -65,12 +65,60 @@ fn words_to_bytes(words: &[u32]) -> Vec<u8> {
     out
 }
 
+/// Offset of the pixel input table in the shader header.
+const PIXEL_TABLE_OFFSET: usize = 0x138;
+/// A code offset behind both linkage tables.
+const CODE_OFF_WITH_TABLES: usize = 0x2c0;
+
+/// The pixel input table of a shader whose attribute `n` is parameter `n`; empty for code that
+/// interpolates nothing.
+fn identity_pixel_table(isa_words: &[u32]) -> Vec<u8> {
+    let decoded = gfx10_spv::gfx10::decode(&words_to_bytes(isa_words)).unwrap_or_default();
+    let mut attributes = std::collections::BTreeSet::new();
+    for inst in &decoded {
+        match inst.fields(false) {
+            gfx10_spv::gfx10::Fields::Vintrp {
+                attr: gfx10_spv::gfx10::Operand::Attr { index, .. },
+                ..
+            } => {
+                attributes.insert(index);
+            }
+            gfx10_spv::gfx10::Fields::Valu(v) => {
+                if let Some(&gfx10_spv::gfx10::Operand::Attr { index, .. }) = v.src.first() {
+                    attributes.insert(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    attributes
+        .into_iter()
+        .flat_map(|a| [6, 0, 0xF, a, 0, 0, a, 2])
+        .collect()
+}
+
 fn build_fssm_image(isa_words: &[u32], section_count: u32) -> Vec<u8> {
+    let table = identity_pixel_table(isa_words);
+    build_fssm_image_with_table_bytes(isa_words, section_count, &table)
+}
+
+fn build_fssm_image_with_table_bytes(
+    isa_words: &[u32],
+    section_count: u32,
+    table: &[u8],
+) -> Vec<u8> {
     let isa = words_to_bytes(isa_words);
-    let code_off = FSSM_MIN_HEADER_BYTES;
+    let code_off = if table.is_empty() {
+        FSSM_MIN_HEADER_BYTES
+    } else {
+        CODE_OFF_WITH_TABLES
+    };
     let code_size = isa.len();
     let code_end = code_off + code_size;
     let mut raw = vec![0u8; code_end];
+    if !table.is_empty() {
+        raw[PIXEL_TABLE_OFFSET..PIXEL_TABLE_OFFSET + table.len()].copy_from_slice(table);
+    }
     raw[0x00..0x04].copy_from_slice(&FSSM_MAGIC);
     raw[0x04..0x08].copy_from_slice(&FSSM_VERSION.to_le_bytes());
     raw[0x08..0x0C].copy_from_slice(&((code_end - 16) as u32).to_le_bytes());
@@ -9830,4 +9878,67 @@ fn unpack_refuses_an_unset_code_end_that_contradicts_the_header() {
             "{name}"
         );
     }
+}
+
+/// The attribute of an interpolation instruction is not the parameter it reads: the header
+/// says which one it is.
+#[test]
+fn pixel_attributes_are_translated_to_the_parameters_the_header_names() {
+    // Position in register 0 and a clip distance in register 1 stand in front of TEXCOORD in
+    // register 2: attribute 0 has input slot 2, which is parameter 1.
+    let isg1 = build_sig1_chunk(&[
+        ("SV_Position", 0, 1, 3, 0, 0xF),
+        ("SV_ClipDistance", 0, 2, 3, 1, 0x1),
+        ("TEXCOORD", 0, 0, 3, 2, 0x3),
+    ]);
+    let osg1 = build_sig1_chunk(&[("SV_Target", 0, 0, 3, 0, 0xF)]);
+    let compile = |table: &[u8]| {
+        let fssm = build_fssm_image_with_table_bytes(&interpolated_ps_isa(), 3, table);
+        let comp = zlib_compress(&fssm);
+        let tail = build_xbch_envelope(XBCH_VERSION, &comp, fssm.len() as u32);
+        let dxil = build_nobc_dxil_chunk(0, 6, 0, &tail);
+        let dxbc = build_dxbc_container(&[(b"ISG1", &isg1), (b"OSG1", &osg1), (b"DXIL", &dxil)]);
+        let container = parse_dxbc_container(&dxbc).expect("parse PS DXBC");
+        compile_nobc_fssm_to_spirv(&container, &dxil, ShaderStage::Fragment, None)
+    };
+    let spv = compile(&[6, 2, 0x3, 0, 0, 0, 2, 2]).expect("compile PS");
+    assert_eq!(validate_with_spirv_val(&spv), None, "PS spirv-val");
+    assert_eq!(input_locations(&spv), [1]);
+
+    // Without a table the attribute number is not taken for the parameter.
+    let err = compile(&[]).expect_err("no table");
+    assert!(
+        matches!(
+            err,
+            ShaderBridgeError::Unsupported("NOBC FSSM pixel attribute has no input table entry")
+        ),
+        "{err:?}"
+    );
+}
+
+/// `Location`s of the module's `Input` variables.
+fn input_locations(words: &[u32]) -> Vec<u32> {
+    const OP_VARIABLE: u32 = 59;
+    const OP_DECORATE: u32 = 71;
+    const STORAGE_INPUT: u32 = 1;
+    const DEC_LOCATION: u32 = 30;
+    let instructions = || {
+        std::iter::successors(Some(5usize), |&i| {
+            Some(i + (words[i] >> 16).max(1) as usize).filter(|&n| n < words.len())
+        })
+    };
+    let inputs: Vec<u32> = instructions()
+        .filter(|&i| words[i] & 0xFFFF == OP_VARIABLE && words[i + 3] == STORAGE_INPUT)
+        .map(|i| words[i + 2])
+        .collect();
+    let mut locations: Vec<u32> = instructions()
+        .filter(|&i| {
+            words[i] & 0xFFFF == OP_DECORATE
+                && words[i + 2] == DEC_LOCATION
+                && inputs.contains(&words[i + 1])
+        })
+        .map(|i| words[i + 3])
+        .collect();
+    locations.sort_unstable();
+    locations
 }
