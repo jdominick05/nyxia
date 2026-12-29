@@ -627,13 +627,14 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
     if !ids.is_empty() {
         let descriptor_cost = frame_cost::scope(Category::Descriptors);
         if obj.state.device_origin == DeviceOrigin::Xbox {
-            let covered_watched = obj
+            frame_cost::add_descriptor_submission();
+            let covered = obj
                 .state
                 .descriptors
                 .sync_all_shader_visible_heaps(&*obj.state.host);
             for cl in &validated_lists {
                 for (heap, start_slot, count) in cl.state.snapshot_bound_table_ranges() {
-                    if covered_watched.contains(&(Arc::as_ptr(&heap) as usize)) {
+                    if covered.contains(&(Arc::as_ptr(&heap) as usize)) {
                         continue;
                     }
                     obj.state.descriptors.sync_heap_range(

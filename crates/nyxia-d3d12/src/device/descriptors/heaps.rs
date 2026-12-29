@@ -193,6 +193,23 @@ where
     }
     let placed = placement_backing.is_some();
     let shader_visible = d.flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE != 0;
+    // Which memory a heap that every submission reads in full lives in: physical memory can
+    // have a second mapping, which decides whether its writes could be tracked.
+    if let Some(backing) = placement_backing
+        && shader_visible
+        && d.ty == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+        && let Some(info) = dev
+            .state
+            .virtual_allocation_query
+            .as_ref()
+            .and_then(|query| query(backing.address))
+    {
+        eprintln!(
+            "[nyxia-d3d12] placed descriptor heap slots={} physical_memory={} protection={:#x} \
+             allocation_bytes={}",
+            d.num_descriptors, info.is_physical, info.protection, info.allocation_size
+        );
+    }
     // Create the host heap before allocating local storage/mirror so a host size/memory refusal
     // cannot trigger an eager multi-MiB local allocation first.
     let mut host_heap: Option<DescriptorHeapId> = None;

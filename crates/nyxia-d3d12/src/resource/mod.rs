@@ -7,6 +7,7 @@ pub(crate) mod gfx10_swizzle;
 mod reaper;
 mod upload;
 mod upload_pool;
+pub(crate) use upload_pool::UploadPreparePool;
 mod vtable;
 mod xbox_texture;
 

@@ -224,6 +224,11 @@ impl UploadPreparePool {
         }
     }
 
+    /// Most threads one batch runs on, the submit thread included.
+    pub(crate) fn max_workers(&self) -> usize {
+        self.max_workers
+    }
+
     /// Execute `jobs` synchronously across up to `worker_count` threads (including the submit
     /// thread) and return outcomes in the exact input order.
     pub(crate) fn execute_batch<J, O, F, P>(

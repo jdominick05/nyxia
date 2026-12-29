@@ -219,6 +219,29 @@ fn a_shadow_walk_is_charged_to_shadow_reconcile_and_not_left_unexplained() {
 }
 
 #[test]
+fn descriptor_scans_are_reported_for_the_frame_they_ran_in() {
+    let _on = enabled_session(false);
+    let mut session = Session::new();
+    close(&mut session);
+    add_descriptor_submission();
+    add_descriptor_scan(1000, Duration::from_millis(3), None);
+    add_descriptor_slot_results(3, 2, 1);
+    pause();
+    let frame = close(&mut session).expect("slow");
+    // Other tests may scan while accounting is on, so these are lower bounds.
+    let scans = frame.descriptors;
+    assert!(scans.submissions >= 1 && scans.slots >= 1000, "{scans:?}");
+    assert!(scans.ms >= 3.0 && scans.cpu_ms >= 3.0, "{scans:?}");
+    assert!(
+        scans.mirrored_slots >= 3 && scans.cleared_slots >= 2 && scans.left_slots >= 1,
+        "{scans:?}"
+    );
+    let line = format_slow_frame(&frame);
+    assert!(line.contains(" desc_submissions="), "{line}");
+    assert!(line.contains(" desc_scan_cpu_ms="), "{line}");
+}
+
+#[test]
 fn guest_waits_on_fence_events_are_gpu_waits() {
     let _on = enabled_session(false);
     let mut session = Session::new();
