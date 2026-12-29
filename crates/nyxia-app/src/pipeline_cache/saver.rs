@@ -1,7 +1,7 @@
 use std::ffi::OsStr;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 
 use gantry_host::vkhost::VkHost;
@@ -63,6 +63,20 @@ type PipelineCacheFetchFn = Box<dyn FnOnce() -> GpuResult<Vec<u8>> + Send>;
 type PipelineCacheDirtyFn = Box<dyn Fn() -> bool + Send>;
 pub(super) type PipelineCacheWarnFn = Box<dyn FnMut(&str) + Send>;
 type PipelineCacheDiagFn = Box<dyn FnMut(&str) + Send>;
+/// A log function that the saver and its checkpoint thread both call.
+type SharedLineFn = Arc<Mutex<Box<dyn FnMut(&str) + Send>>>;
+
+fn say(out: &SharedLineFn, line: &str) {
+    (out.lock().unwrap_or_else(|p| p.into_inner()))(line);
+}
+
+/// Share `slot` with another thread; `slot` keeps calling the same function.
+fn share(slot: &mut Box<dyn FnMut(&str) + Send>) -> SharedLineFn {
+    let shared = Arc::new(Mutex::new(std::mem::replace(slot, Box::new(|_| {}))));
+    let forward = Arc::clone(&shared);
+    *slot = Box::new(move |line| say(&forward, line));
+    shared
+}
 
 /// The checks and the atomic write that a save during the run and the save at the end share.
 #[derive(Clone)]
@@ -228,16 +242,18 @@ impl PipelineCacheSaver {
             headroom: Box::new(nyxia_d3d12::host_memory_headroom),
         };
         let rules = self.rules();
+        let (diag, warn) = (share(&mut self.diag_fn), share(&mut self.warn_fn));
+        let persist_diag = Arc::clone(&diag);
         let persist = Box::new(move |bytes: &[u8]| {
-            rules.persist(bytes, &mut |line| eprintln!("{line}"), &mut |msg| {
-                eprintln!("[nyxia-pipeline-cache] warning: {msg}");
+            rules.persist(bytes, &mut |line| say(&persist_diag, line), &mut |msg| {
+                say(&warn, msg)
             })
         });
         let checkpointer = Checkpointer::new(
             sources,
             persist,
             size_hint,
-            |line| eprintln!("{line}"),
+            move |line| say(&diag, line),
             Instant::now(),
         );
         self.unwritten = checkpointer.unwritten();
@@ -308,8 +324,9 @@ impl PipelineCacheSaver {
         self.allow_over_safe_limit = allow_over_safe_limit;
     }
 
-    #[cfg(test)]
-    fn set_diag_fn<D>(&mut self, diag: D)
+    /// Route the save and skip lines to `diag` instead of stderr. Call before
+    /// [`Self::start_checkpoints`].
+    pub(crate) fn set_diag_fn<D>(&mut self, diag: D)
     where
         D: FnMut(&str) + Send + 'static,
     {

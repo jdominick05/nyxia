@@ -53,7 +53,8 @@ use crate::pipeline_lead_time::{HeavyGateSnapshot, parse_heavy_bytecode_bytes};
 /// Demand compiles and waits of every device in the process.
 static DEMAND_COMPILES_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
-/// Whether the guest waits for a pipeline compile now.
+/// Whether the guest waits for a pipeline compile at a bind or draw now. Compiles inside
+/// `Create*PipelineState` (`NYXIA_EAGER_PIPELINES=1`, a diagnostic mode) are not counted.
 #[must_use]
 pub fn demand_compile_in_flight() -> bool {
     DEMAND_COMPILES_IN_FLIGHT.load(Ordering::Acquire) > 0

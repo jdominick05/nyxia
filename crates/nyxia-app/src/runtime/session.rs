@@ -500,6 +500,13 @@ pub(super) fn run_session_thread(
                             },
                         );
                         saver.set_init_info(cache_init_info);
+                        let logs_for_diag = Arc::clone(&logs_for_cache);
+                        saver.set_diag_fn(move |line| {
+                            if std::env::var_os("NYXIA_TRACE").is_none() {
+                                eprintln!("{line}");
+                            }
+                            push_log(&logs_for_diag, line.to_string());
+                        });
                         saver.start_checkpoints(Arc::clone(&vk_host));
                         Ok((
                             Arc::clone(&vk_host) as Arc<dyn HostGpu>,
