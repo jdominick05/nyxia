@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use nyxia_d3d12::frame_cost::{Category, CategoryMs, SlowFrame, Snapshot, gpu};
+use nyxia_d3d12::frame_cost::{Category, CategoryMs, DescriptorScans, SlowFrame, Snapshot, gpu};
 use serde::{Deserialize, Serialize};
 
 /// When a summary was written.
@@ -44,6 +44,16 @@ pub(crate) struct FrameGpuSummary {
     pub(crate) top: Vec<GpuEntrySummary>,
 }
 
+/// Descriptor slot scans.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub(crate) struct DescriptorScanSummary {
+    pub(crate) submissions: u64,
+    pub(crate) slots: u64,
+    pub(crate) changed_blocks: u64,
+    pub(crate) ms: f64,
+    pub(crate) cpu_ms: f64,
+}
+
 /// One slow frame.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub(crate) struct SlowFrameSummary {
@@ -57,6 +67,8 @@ pub(crate) struct SlowFrameSummary {
     pub(crate) gpu_waits_ms: CategoryMap,
     pub(crate) submits: u64,
     pub(crate) shadow_mb_hashed: f64,
+    #[serde(default)]
+    pub(crate) descriptors: DescriptorScanSummary,
     pub(crate) present_thread_changed: bool,
     pub(crate) context: String,
     /// Why this frame was copied back to the CPU, when it was.
@@ -94,6 +106,9 @@ pub(crate) struct FrameCostSummary {
     #[serde(default)]
     pub(crate) readback: std::collections::BTreeMap<String, ReadbackSummary>,
     pub(crate) worst: Vec<SlowFrameSummary>,
+    /// Descriptor slot scans of all frames.
+    #[serde(default)]
+    pub(crate) descriptors: DescriptorScanSummary,
 }
 
 fn categories(ms: &CategoryMs) -> CategoryMap {
@@ -127,6 +142,16 @@ fn frame_gpu(g: &gpu::FrameGpu) -> FrameGpuSummary {
     }
 }
 
+fn descriptor_scans(d: DescriptorScans) -> DescriptorScanSummary {
+    DescriptorScanSummary {
+        submissions: d.submissions,
+        slots: d.slots,
+        changed_blocks: d.changed_blocks,
+        ms: d.ms,
+        cpu_ms: d.cpu_ms,
+    }
+}
+
 fn slow_frame(f: &SlowFrame) -> SlowFrameSummary {
     SlowFrameSummary {
         frame: f.frame,
@@ -142,6 +167,7 @@ fn slow_frame(f: &SlowFrame) -> SlowFrameSummary {
             .collect(),
         submits: f.submits,
         shadow_mb_hashed: f.shadow_mb_hashed,
+        descriptors: descriptor_scans(f.descriptors),
         present_thread_changed: f.thread_moved,
         context: f.context.clone(),
         readback_reason: f.readback.map(str::to_string),
@@ -184,6 +210,7 @@ impl FrameCostSummary {
                 })
                 .collect(),
             worst: s.worst.iter().map(slow_frame).collect(),
+            descriptors: descriptor_scans(s.descriptors),
         }
     }
 
@@ -220,6 +247,7 @@ mod tests {
         source.total[Category::DiagValidate as usize] = 60.0;
         source.other_total[Category::DiagCapture as usize] = 5.0;
         source.total[Category::GpuWait as usize] = 90.0;
+        source.descriptors.slots = 4096;
 
         let summary = FrameCostSummary::from_snapshot(&source, SummarySnapshot::GpuFault);
         let worst = &summary.worst[0];
@@ -228,6 +256,7 @@ mod tests {
         assert_eq!(worst.gpu_waits_ms["reset"], 90.0);
         let parts: f64 = worst.thread_ms.values().sum();
         assert_eq!(parts + worst.guest_cpu_ms + worst.unexplained_ms, worst.ms);
+        assert_eq!(summary.descriptors.slots, 4096);
         assert_eq!(summary.diagnostics_total_ms.len(), 2);
         assert_eq!(summary.diagnostics_total_ms["diag_capture"], 5.0);
 

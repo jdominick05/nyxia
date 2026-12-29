@@ -2016,3 +2016,96 @@ fn copy_descriptors_skips_retired_slots_and_preserves_live_neighbors() {
     assert_eq!(src.slots.read().unwrap()[1], null_slot);
     assert!(!src.texture_view_slots.read().unwrap().contains_key(&v_dead));
 }
+
+#[test]
+fn a_full_scan_covers_a_placed_heap_only_when_no_other_sync_moved_under_it() {
+    use crate::exports::{GuestMemoryPin, GuestMemoryPinner};
+    use gantry_host_api::descriptor::{DescriptorHeapDesc, DescriptorKind, SamplerDesc};
+    use gantry_host_api::mock::MockHost;
+
+    type Hook = Arc<Mutex<Option<Box<dyn Fn() + Send>>>>;
+    struct Pin(Hook);
+    impl GuestMemoryPin for Pin {}
+    impl Drop for Pin {
+        // The pin is released between the scan's read and its write to the host.
+        fn drop(&mut self) {
+            if let Some(hook) = self.0.lock().unwrap().as_ref() {
+                hook();
+            }
+        }
+    }
+    struct Pinner(Hook);
+    impl GuestMemoryPinner for Pinner {
+        fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            Some(Box::new(Pin(Arc::clone(&self.0))))
+        }
+        fn pin_writable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            None
+        }
+    }
+
+    // The most the mock host takes.
+    let count = 4096u32;
+    let last = count - 1;
+    let (memory, _) = try_alloc_descriptor_heap_storage(count).expect("storage");
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let host_heap = host
+        .create_descriptor_heap(&DescriptorHeapDesc {
+            kind: DescriptorKind::Sampler,
+            count,
+            shader_visible: true,
+        })
+        .expect("host heap");
+    let mut entry = placed_entry(count, memory.as_ptr() as usize);
+    {
+        let entry = Arc::get_mut(&mut entry).expect("unshared");
+        entry.desc.ty = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+        entry.host_heap = Some(Arc::new(
+            crate::host_handle::OwnedDescriptorHeap::new_detached(Arc::clone(&host), host_heap),
+        ));
+        entry.last_synced = Mutex::new(vec![0; count as usize]);
+    }
+    let registry = DescriptorRegistry::new();
+    let hook: Hook = Arc::default();
+    registry.set_memory_hooks(None, Some(Arc::new(Pinner(Arc::clone(&hook)))));
+    registry.try_insert(Arc::clone(&entry)).expect("insert");
+    let token = registry
+        .intern_xbox_token(
+            D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+            Descriptor::Sampler(SamplerDesc::default()),
+            None,
+        )
+        .expect("token");
+    let key = Arc::as_ptr(&entry) as usize;
+    let mirrored = |slot: u32| entry.last_synced.lock().unwrap()[slot as usize] == token[1];
+
+    // A raw write by another guest thread, then a submission.
+    std::thread::scope(|scope| {
+        scope.spawn(|| memory[last as usize].write_words(token));
+    });
+    assert!(
+        registry
+            .sync_all_shader_visible_heaps(&*host)
+            .contains(&key)
+    );
+    assert!(mirrored(last));
+
+    // Another sync commits the slot between this scan's read and its write.
+    memory[10].write_words(token);
+    let other = Arc::clone(&entry);
+    *hook.lock().unwrap() = Some(Box::new(move || other.set_last_synced_word(10, 1)));
+    assert!(
+        !registry
+            .sync_all_shader_visible_heaps(&*host)
+            .contains(&key)
+    );
+    assert!(!mirrored(10));
+
+    *hook.lock().unwrap() = None;
+    assert!(
+        registry
+            .sync_all_shader_visible_heaps(&*host)
+            .contains(&key)
+    );
+    assert!(mirrored(10));
+}

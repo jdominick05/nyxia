@@ -157,6 +157,7 @@ static GPU_TIMING: AtomicBool = AtomicBool::new(false);
 static DEVICE_LOST: AtomicBool = AtomicBool::new(false);
 static OTHER_NS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
 static SHADOW_BYTES_HASHED: AtomicU64 = AtomicU64::new(0);
+static DESCRIPTOR: DescriptorCounters = DescriptorCounters::new();
 static SUBMITS: AtomicU64 = AtomicU64::new(0);
 static FRAME_INDEX: AtomicU64 = AtomicU64::new(0);
 static THREAD_IDS: AtomicU64 = AtomicU64::new(1);
@@ -515,6 +516,118 @@ pub fn guest_wait(handles: &[u64]) -> Scope {
     scope(category)
 }
 
+/// What descriptor slot scans did, on every thread.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DescriptorScans {
+    /// Submissions that synced descriptor heaps.
+    pub submissions: u64,
+    /// Slots read.
+    pub slots: u64,
+    /// Blocks of 64 slots whose tokens differed from the ones last synced. A rewrite of the same
+    /// token does not count.
+    pub changed_blocks: u64,
+    /// Time the scans took.
+    pub ms: f64,
+    /// CPU time of the scans, all threads added up; the wall time of small ranges, which are
+    /// not measured apart.
+    pub cpu_ms: f64,
+}
+
+struct DescriptorCounters {
+    submissions: AtomicU64,
+    slots: AtomicU64,
+    changed_blocks: AtomicU64,
+    wall_ns: AtomicU64,
+    /// CPU time of the measured scans, in cycles.
+    cycles: AtomicU64,
+    /// Wall time of the scans whose CPU time was not measured.
+    unmeasured_ns: AtomicU64,
+}
+
+impl DescriptorCounters {
+    const fn new() -> Self {
+        Self {
+            submissions: AtomicU64::new(0),
+            slots: AtomicU64::new(0),
+            changed_blocks: AtomicU64::new(0),
+            wall_ns: AtomicU64::new(0),
+            cycles: AtomicU64::new(0),
+            unmeasured_ns: AtomicU64::new(0),
+        }
+    }
+
+    /// The counters since the session began, unconverted.
+    fn read(&self) -> [u64; 6] {
+        [
+            &self.submissions,
+            &self.slots,
+            &self.changed_blocks,
+            &self.wall_ns,
+            &self.cycles,
+            &self.unmeasured_ns,
+        ]
+        .map(|counter| counter.load(Ordering::Relaxed))
+    }
+}
+
+/// `now - seen` in reported units.
+fn descriptor_scans(now: [u64; 6], seen: [u64; 6]) -> DescriptorScans {
+    let [
+        submissions,
+        slots,
+        changed_blocks,
+        wall_ns,
+        cycles,
+        unmeasured_ns,
+    ] = std::array::from_fn(|i| now[i].saturating_sub(seen[i]));
+    let measured_ms = if cycles == 0 {
+        0.0
+    } else {
+        cycles as f64 / cpu_clock::cycles_per_ms()
+    };
+    DescriptorScans {
+        submissions,
+        slots,
+        changed_blocks,
+        ms: wall_ns as f64 / 1e6,
+        cpu_ms: measured_ms + unmeasured_ns as f64 / 1e6,
+    }
+}
+
+/// CPU cycles the calling thread has used.
+pub(crate) fn thread_cycles() -> u64 {
+    cpu_clock::thread_cycles()
+}
+
+/// Count a submission that syncs descriptor heaps.
+#[inline]
+pub(crate) fn add_descriptor_submission() {
+    if enabled() {
+        DESCRIPTOR.submissions.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Count one scan of `slots` descriptor slots that took `wall`; `cycles` is its CPU time where
+/// it was measured.
+pub(crate) fn add_descriptor_scan(slots: u64, wall: Duration, cycles: Option<u64>) {
+    let wall_ns = u64::try_from(wall.as_nanos()).unwrap_or(u64::MAX);
+    DESCRIPTOR.slots.fetch_add(slots, Ordering::Relaxed);
+    DESCRIPTOR.wall_ns.fetch_add(wall_ns, Ordering::Relaxed);
+    match cycles {
+        Some(cycles) => DESCRIPTOR.cycles.fetch_add(cycles, Ordering::Relaxed),
+        None => DESCRIPTOR
+            .unmeasured_ns
+            .fetch_add(wall_ns, Ordering::Relaxed),
+    };
+}
+
+/// Count blocks of descriptor slots that had changed.
+pub(crate) fn add_descriptor_changed_blocks(blocks: u64) {
+    DESCRIPTOR
+        .changed_blocks
+        .fetch_add(blocks, Ordering::Relaxed);
+}
+
 /// Count guest RAM re-hashed to find CPU writes under shadow copies.
 #[inline]
 pub fn add_shadow_bytes_hashed(bytes: u64) {
@@ -575,6 +688,8 @@ pub struct SlowFrame {
     pub shadow_mb_hashed: f64,
     /// Host queue submissions.
     pub submits: u64,
+    /// Descriptor slot scans during the frame.
+    pub descriptors: DescriptorScans,
     /// The frame's presents came from different threads, so the split is not reliable.
     pub thread_moved: bool,
     /// Context probe text.
@@ -606,6 +721,8 @@ pub struct Snapshot {
     pub worst: Vec<SlowFrame>,
     /// Frames copied back to the CPU, by reason.
     pub readback: BTreeMap<&'static str, ReadbackTotal>,
+    /// Descriptor slot scans of all frames.
+    pub descriptors: DescriptorScans,
     /// Milliseconds since the last presented frame.
     pub in_progress_ms: f64,
     /// GPU spans not timed because the ring was full or a host call failed.
@@ -617,6 +734,8 @@ struct Session {
     other_seen: [u64; COUNT],
     hashed_seen: u64,
     submits_seen: u64,
+    descriptors_start: [u64; 6],
+    descriptors_seen: [u64; 6],
     frames: u64,
     slow_frames: u64,
     total: CategoryMs,
@@ -635,6 +754,8 @@ impl Session {
             other_seen: [0; COUNT],
             hashed_seen: 0,
             submits_seen: 0,
+            descriptors_start: DESCRIPTOR.read(),
+            descriptors_seen: DESCRIPTOR.read(),
             frames: 0,
             slow_frames: 0,
             total: [0.0; COUNT],
@@ -691,6 +812,8 @@ impl Session {
         let submits_now = SUBMITS.load(Ordering::Relaxed);
         let submits =
             submits_now.saturating_sub(std::mem::replace(&mut self.submits_seen, submits_now));
+        let scans_now = DESCRIPTOR.read();
+        let scans_seen = std::mem::replace(&mut self.descriptors_seen, scans_now);
 
         let (last, thread_id) = self.last.replace((now, state.id))?;
         let ms = now.saturating_duration_since(last).as_secs_f64() * 1000.0;
@@ -746,6 +869,7 @@ impl Session {
                 .map(|(ns, waiter, queue, value)| (ns as f64 / 1e6, waiter, queue, value)),
             shadow_mb_hashed: hashed as f64 / (1024.0 * 1024.0),
             submits,
+            descriptors: descriptor_scans(scans_now, scans_seen),
             thread_moved,
             context: String::new(),
             readback,
@@ -812,6 +936,15 @@ pub fn format_slow_frame(f: &SlowFrame) -> String {
     );
     if let Some(reason) = f.readback {
         let _ = write!(line, " readback_reason={reason}");
+    }
+    if f.descriptors.slots > 0 {
+        let d = f.descriptors;
+        let _ = write!(
+            line,
+            " desc_submissions={} desc_slots={} desc_changed_blocks={} desc_scan_ms={:.1} \
+             desc_scan_cpu_ms={:.1}",
+            d.submissions, d.slots, d.changed_blocks, d.ms, d.cpu_ms
+        );
     }
     if !f.context.is_empty() {
         let _ = write!(line, " {}", f.context);
@@ -884,6 +1017,7 @@ pub fn snapshot() -> Snapshot {
         other_total: s.other_total,
         worst: s.worst.clone(),
         readback: s.readback.clone(),
+        descriptors: descriptor_scans(DESCRIPTOR.read(), s.descriptors_start),
         in_progress_ms: s
             .last
             .map_or(0.0, |(at, _)| at.elapsed().as_secs_f64() * 1000.0),
