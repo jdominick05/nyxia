@@ -804,8 +804,13 @@ pub fn snapshot_global_d3d12_telemetry_summary() -> D3D12TelemetrySummary {
 const LINEAR_TEXTURE_REPORT: u64 = 4096;
 
 /// Count a new linear inline texture by DXGI format and size, and print the most frequent ones
-/// now and then: what they are decides whether each needs its own image.
+/// now and then: what they are decides whether each needs its own image. Only with the memory
+/// ledger on (`NYXIA_MEM_LEDGER=1`).
 pub(crate) fn note_linear_inline_texture(format: u32, width: u32, height: u32) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("NYXIA_MEM_LEDGER").is_ok_and(|v| v == "1")) {
+        return;
+    }
     static SEEN: std::sync::Mutex<(u64, std::collections::BTreeMap<(u32, u32, u32), u64>)> =
         std::sync::Mutex::new((0, std::collections::BTreeMap::new()));
     let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
