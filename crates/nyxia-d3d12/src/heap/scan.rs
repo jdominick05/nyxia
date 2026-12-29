@@ -1056,109 +1056,6 @@ mod tests {
         }
     }
 
-    /// Previous single-slot block filter, kept test-only for A/B benchmarking.
-    fn scan_range_old(range: &Range, found: &mut Found) {
-        // SAFETY: Built from a live slice in `scan_slots_old`, which outlives this call.
-        let last_synced =
-            unsafe { std::slice::from_raw_parts(range.last_synced, range.last_synced_len) };
-        let (changed, cleared) = (&mut found.changed, &mut found.cleared);
-        let mut rules = |first: u32, count: u32| {
-            // SAFETY: `first..first + count` lies inside this range's slots.
-            let slots = unsafe { range.slots.add((first - range.base) as usize) };
-            DescriptorRegistry::collect_slot_changes(
-                slots,
-                first,
-                count,
-                last_synced,
-                range.clear_untracked_owned,
-                changed,
-                cleared,
-            );
-        };
-        if last_synced.is_empty() {
-            rules(range.base, range.count);
-            return;
-        }
-        let tracked = last_synced
-            .len()
-            .saturating_sub(range.base as usize)
-            .min(range.count as usize);
-        let Some(words) = last_synced.get(range.base as usize..range.base as usize + tracked)
-        else {
-            return;
-        };
-        for (block, words) in words.chunks(BLOCK_SLOTS).enumerate() {
-            let offset = block * BLOCK_SLOTS;
-            let mut differs = 0u64;
-            for (i, &prev) in words.iter().enumerate() {
-                // SAFETY: `offset + i < tracked <= count`, so the slot is inside the range.
-                let cell = unsafe { &*range.slots.add(offset + i) };
-                let magic = cell[0].load(Ordering::Relaxed);
-                let w1 = cell[1].load(Ordering::Relaxed);
-                let token = if magic == XBOX_DESC_TOKEN_MAGIC {
-                    w1
-                } else {
-                    0
-                };
-                differs |= token ^ prev;
-            }
-            if differs != 0 {
-                found.changed_blocks += 1;
-                rules(range.base + offset as u32, words.len() as u32);
-            }
-        }
-    }
-
-    fn scan_slots_old(
-        pool: &UploadPreparePool,
-        slots: *const [AtomicU64; 4],
-        base: u32,
-        count: u32,
-        last_synced: &[u64],
-        found: &mut Found,
-    ) {
-        let whole = Range {
-            slots,
-            base,
-            count,
-            last_synced: last_synced.as_ptr(),
-            last_synced_len: last_synced.len(),
-            clear_untracked_owned: false,
-        };
-        if count >= PARALLEL_MIN_SLOTS && pool.max_workers() > 1 {
-            let jobs: Vec<Range> = (0..whole.count.div_ceil(CHUNK_SLOTS))
-                .map(|chunk| {
-                    let offset = chunk * CHUNK_SLOTS;
-                    Range {
-                        // SAFETY: `offset < whole.count`, inside the caller's slots.
-                        slots: unsafe { whole.slots.add(offset as usize) },
-                        base: whole.base + offset,
-                        count: CHUNK_SLOTS.min(whole.count - offset),
-                        ..whole
-                    }
-                })
-                .collect();
-            let outcomes = pool.execute_batch(
-                jobs,
-                pool.max_workers(),
-                frame_cost::Category::Descriptors,
-                |job: &Range| {
-                    let mut part = Found::default();
-                    scan_range_old(job, &mut part);
-                    part
-                },
-                |_| Found::default(),
-            );
-            for part in outcomes {
-                found.changed.extend(part.changed);
-                found.cleared.extend(part.cleared);
-                found.changed_blocks += part.changed_blocks;
-            }
-        } else {
-            scan_range_old(&whole, found);
-        }
-    }
-
     #[test]
     #[ignore]
     fn bench_descriptor_scan_1m2_slots_320_scans() {
@@ -1175,102 +1072,39 @@ mod tests {
             last_synced[at] = tok[1];
         }
 
-        let pool_1 = UploadPreparePool::new(1);
-        let pool_2 = UploadPreparePool::new(2);
-        let pool_4 = UploadPreparePool::new(4);
-
         let measure = |label: &str, slots: &Slots, last_synced: &[u64]| {
-            let run = |pool: &UploadPreparePool,
-                       use_new: bool|
-             -> (std::time::Duration, (usize, usize, u64)) {
-                // Warm up threads and caches before timing.
-                let mut warm = Found::default();
-                if use_new {
+            for workers in [1, 2, 4] {
+                let pool = UploadPreparePool::new(workers);
+                let scan = || {
+                    let mut found = Found::default();
+                    let count = BENCH_SLOTS as u32;
                     scan_slots(
-                        pool,
+                        &pool,
                         slots.as_ptr(),
                         0,
-                        BENCH_SLOTS as u32,
+                        count,
                         last_synced,
                         false,
-                        &mut warm,
+                        &mut found,
                     );
-                } else {
-                    scan_slots_old(
-                        pool,
-                        slots.as_ptr(),
-                        0,
-                        BENCH_SLOTS as u32,
-                        last_synced,
-                        &mut warm,
-                    );
-                }
-                let sig = (warm.changed.len(), warm.cleared.len(), warm.changed_blocks);
-
-                let start = Instant::now();
-                for _ in 0..BENCH_SCANS {
-                    let mut found = Found::default();
-                    if use_new {
-                        scan_slots(
-                            pool,
-                            slots.as_ptr(),
-                            0,
-                            BENCH_SLOTS as u32,
-                            last_synced,
-                            false,
-                            &mut found,
-                        );
-                    } else {
-                        scan_slots_old(
-                            pool,
-                            slots.as_ptr(),
-                            0,
-                            BENCH_SLOTS as u32,
-                            last_synced,
-                            &mut found,
-                        );
-                    }
-                    std::hint::black_box((
+                    (
                         found.changed.len(),
                         found.cleared.len(),
                         found.changed_blocks,
-                    ));
+                    )
+                };
+                // The first scan starts the threads and fills the caches.
+                let found = scan();
+                let start = Instant::now();
+                for _ in 0..BENCH_SCANS {
+                    assert_eq!(std::hint::black_box(scan()), found);
                 }
-                (start.elapsed(), sig)
-            };
-
-            let (old_1t, old_1t_sig) = run(&pool_1, false);
-            let (new_1t, new_1t_sig) = run(&pool_1, true);
-            let (old_2t, old_2t_sig) = run(&pool_2, false);
-            let (new_4t, new_4t_sig) = run(&pool_4, true);
-            assert_eq!(old_1t_sig, new_1t_sig, "{label} 1t mismatch");
-            assert_eq!(old_1t_sig, old_2t_sig, "{label} 2t mismatch");
-            assert_eq!(old_1t_sig, new_4t_sig, "{label} 4t mismatch");
-
-            let to_ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
-            println!(
-                "[descriptor-scan-bench] {label} ({BENCH_SLOTS} slots x {BENCH_SCANS} scans, \
-                 changed={}, cleared={}, blocks={}):",
-                new_4t_sig.0, new_4t_sig.1, new_4t_sig.2
-            );
-            println!(
-                "  1 thread : old={:.2} ms ({:.3} ms/scan)  new={:.2} ms ({:.3} ms/scan)  \
-                 speedup={:.2}x",
-                to_ms(old_1t),
-                to_ms(old_1t) / BENCH_SCANS as f64,
-                to_ms(new_1t),
-                to_ms(new_1t) / BENCH_SCANS as f64,
-                old_1t.as_secs_f64() / new_1t.as_secs_f64()
-            );
-            println!(
-                "  parallel : old(2t)={:.2} ms ({:.3} ms/scan)  new(4t)={:.2} ms ({:.3} ms/scan)  \
-                 speedup={:.2}x",
-                to_ms(old_2t),
-                to_ms(old_2t) / BENCH_SCANS as f64,
-                to_ms(new_4t),
-                to_ms(new_4t) / BENCH_SCANS as f64,
-                old_2t.as_secs_f64() / new_4t.as_secs_f64()
-            );
+                println!(
+                    "[descriptor-scan-bench] {label}, {workers} threads: {:.3} ms per scan of \
+                     {BENCH_SLOTS} slots, (changed, cleared, blocks) = {found:?}",
+                    start.elapsed().as_secs_f64() * 1000.0 / BENCH_SCANS as f64
+                );
+            }
         };
 
         measure("none_changed", &slots, &last_synced);
