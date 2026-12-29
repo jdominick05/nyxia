@@ -715,6 +715,14 @@ fn render_selected(report: &RebuildReport) -> String {
     out
 }
 
+/// Modules this process handed to spirv-val.
+static SPIRV_VAL_MODULES: AtomicU64 = AtomicU64::new(0);
+
+fn counted_spirv_val(words: &[u32]) -> Option<&'static str> {
+    SPIRV_VAL_MODULES.fetch_add(1, Ordering::Relaxed);
+    run_spirv_val_on_words(words)
+}
+
 /// Translate every input captured in `dir`, report, and optionally write the shader cache.
 pub(crate) fn run_shader_rebuild_cli(dir: &Path, cli: &RebuildCliOptions<'_>) -> Result<()> {
     // Load the baseline first so a bad path or schema fails before the translation.
@@ -730,11 +738,7 @@ pub(crate) fn run_shader_rebuild_cli(dir: &Path, cli: &RebuildCliOptions<'_>) ->
             .as_ref()
             .is_none_or(|base| compare(base, &to_json(report, spirv_val)).lost() == 0)
     };
-    let checked = AtomicU64::new(0);
-    let validate = |words: &[u32]| {
-        checked.fetch_add(1, Ordering::Relaxed);
-        run_spirv_val_on_words(words)
-    };
+    let checked_before = SPIRV_VAL_MODULES.load(Ordering::Relaxed);
     let options = RebuildOptions {
         jobs: cli.jobs,
         variants: RebuildVariants {
@@ -744,7 +748,7 @@ pub(crate) fn run_shader_rebuild_cli(dir: &Path, cli: &RebuildCliOptions<'_>) ->
         output: cli.output,
         overwrite: cli.overwrite,
         validator: if val_available {
-            Some(&validate)
+            Some(&counted_spirv_val)
         } else {
             None
         },
@@ -755,7 +759,7 @@ pub(crate) fn run_shader_rebuild_cli(dir: &Path, cli: &RebuildCliOptions<'_>) ->
     };
     let report = rebuild_shader_cache(dir, &options)?;
     let mut json = to_json(&report, spirv_val);
-    json.spirv_val_modules = checked.load(Ordering::Relaxed);
+    json.spirv_val_modules = SPIRV_VAL_MODULES.load(Ordering::Relaxed) - checked_before;
     let mut text = render_text(&json);
     if !cli.only.is_empty() {
         text.push_str(&render_selected(&report));
