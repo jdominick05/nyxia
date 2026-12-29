@@ -478,6 +478,8 @@ pub(in crate::device) unsafe fn xbox_create_shader_resource_view_x_inner(
                 E_FAIL
             };
         }
+        // No idle pass may evict the texture before its view is in the slot and registered.
+        let _in_use = dev.state.xbox_inline_textures.use_guard();
         let (entry, is_inline, uploaded_bytes) = match resolve_or_create_xbox_texture(
             &dev.state,
             &res_desc,
@@ -1188,6 +1190,8 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
             }
             return;
         }
+        // No idle pass may evict the texture before its view is in the slot and registered.
+        let _in_use = dev.state.xbox_inline_textures.use_guard();
         let (entry, is_inline, _uploaded_bytes) = match resolve_or_create_xbox_texture(
             &dev.state,
             &res_desc,

@@ -190,6 +190,7 @@ fn gather(host: Option<&Weak<SessionHostGpu>>, guest: Option<&GuestMemoryLedger>
     let detached = nyxia_hle::detached_guest_memory_snapshot();
     LedgerInputs {
         process: crate::perf_hud::query_process_memory_detail(),
+        extras: crate::perf_hud::query_process_extras(),
         vram: host.as_ref().and_then(|h| h.memory_budget_usage()),
         gpu: host.as_ref().and_then(|h| h.memory_stats()),
         host: host

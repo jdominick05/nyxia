@@ -86,6 +86,11 @@ pub struct ResourceTextureWalk {
     pub depth_stencil_bytes: u64,
     pub unordered_access_bytes: u64,
     pub sampled_only_bytes: u64,
+    /// Textures per class; the classes are exclusive.
+    pub render_target_count: u64,
+    pub depth_stencil_count: u64,
+    pub unordered_access_count: u64,
+    pub sampled_only_count: u64,
     /// Logical size of live reserved buffers and textures (no memory of their own).
     pub reserved_bytes: u64,
 }
@@ -100,14 +105,25 @@ pub(super) fn aggregate(records: &[TextureRecord]) -> ResourceTextureWalk {
         }
         walk.count += 1;
         walk.estimated_bytes = walk.estimated_bytes.saturating_add(record.estimated_bytes);
-        let class = match record.class {
-            TextureClass::DepthStencil => &mut walk.depth_stencil_bytes,
-            TextureClass::RenderTarget => &mut walk.render_target_bytes,
-            TextureClass::UnorderedAccess => &mut walk.unordered_access_bytes,
-            TextureClass::SampledOnly => &mut walk.sampled_only_bytes,
-            TextureClass::Reserved => &mut walk.reserved_bytes,
+        let (count, bytes) = match record.class {
+            TextureClass::DepthStencil => {
+                (&mut walk.depth_stencil_count, &mut walk.depth_stencil_bytes)
+            }
+            TextureClass::RenderTarget => {
+                (&mut walk.render_target_count, &mut walk.render_target_bytes)
+            }
+            TextureClass::UnorderedAccess => (
+                &mut walk.unordered_access_count,
+                &mut walk.unordered_access_bytes,
+            ),
+            TextureClass::SampledOnly => {
+                (&mut walk.sampled_only_count, &mut walk.sampled_only_bytes)
+            }
+            // Skipped above.
+            TextureClass::Reserved => continue,
         };
-        *class = class.saturating_add(record.estimated_bytes);
+        *count += 1;
+        *bytes = bytes.saturating_add(record.estimated_bytes);
         match record.guest_range {
             Some((start, len)) => {
                 walk.guest_range_bytes = walk.guest_range_bytes.saturating_add(len);

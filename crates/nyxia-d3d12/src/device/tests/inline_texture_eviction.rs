@@ -15,6 +15,8 @@ use crate::heap::{CpuDescriptorSlot, new_test_heap_entry};
 use crate::queue::ScratchBufferReaper;
 use crate::types::{DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM};
 
+mod idle;
+
 type WriteDescriptorsHook = Box<dyn FnOnce(u32, &[Descriptor]) + Send>;
 
 struct DestroyTrackingHost {

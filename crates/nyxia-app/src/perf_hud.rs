@@ -290,6 +290,92 @@ pub struct ProcessMemoryDetail {
     pub commit_available_bytes: Option<u64>,
 }
 
+/// Process figures that are too slow to read every frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProcessExtras {
+    pub thread_count: Option<u64>,
+    /// Bytes allocated from the Windows process heaps, which the Rust allocator uses.
+    pub heap_allocated_bytes: Option<u64>,
+    /// Bytes those heaps have committed, so free space the heaps hold is included.
+    pub heap_committed_bytes: Option<u64>,
+}
+
+/// Query [`ProcessExtras`]. Walks a snapshot of every thread on the system.
+#[must_use]
+pub fn query_process_extras() -> ProcessExtras {
+    #[cfg(windows)]
+    {
+        let heaps = windows_heap_summary();
+        ProcessExtras {
+            thread_count: windows_thread_count(),
+            heap_allocated_bytes: heaps.map(|(allocated, _)| allocated),
+            heap_committed_bytes: heaps.map(|(_, committed)| committed),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        ProcessExtras::default()
+    }
+}
+
+#[cfg(windows)]
+fn windows_thread_count() -> Option<u64> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+
+    // SAFETY: takes a snapshot; the handle is checked and closed below.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: no preconditions.
+    let process = unsafe { GetCurrentProcessId() };
+    let mut entry = THREADENTRY32 {
+        dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+        ..THREADENTRY32::default()
+    };
+    let mut count = 0u64;
+    // SAFETY: `snapshot` is live and `entry.dwSize` holds the structure size.
+    let mut more = unsafe { Thread32First(snapshot, &mut entry) } != 0;
+    while more {
+        count += u64::from(entry.th32OwnerProcessID == process);
+        // SAFETY: as above.
+        more = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
+    }
+    // SAFETY: `snapshot` is a live handle owned here.
+    unsafe { CloseHandle(snapshot) };
+    Some(count)
+}
+
+/// `(allocated, committed)` bytes over the process heaps.
+#[cfg(windows)]
+fn windows_heap_summary() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::Memory::{GetProcessHeaps, HEAP_SUMMARY, HeapSummary};
+
+    let mut heaps = [std::ptr::null_mut(); 256];
+    // SAFETY: the buffer holds `heaps.len()` handles.
+    let found = unsafe { GetProcessHeaps(heaps.len() as u32, heaps.as_mut_ptr()) } as usize;
+    if found == 0 || found > heaps.len() {
+        return None;
+    }
+    let (mut allocated, mut committed) = (0u64, 0u64);
+    for &heap in &heaps[..found] {
+        let mut summary = HEAP_SUMMARY {
+            cb: std::mem::size_of::<HEAP_SUMMARY>() as u32,
+            ..HEAP_SUMMARY::default()
+        };
+        // SAFETY: `heap` came from `GetProcessHeaps` and `summary.cb` holds the structure size.
+        if unsafe { HeapSummary(heap, 0, &mut summary) } != 0 {
+            allocated = allocated.saturating_add(summary.cbAllocated as u64);
+            committed = committed.saturating_add(summary.cbCommitted as u64);
+        }
+    }
+    Some((allocated, committed))
+}
+
 /// Query [`ProcessMemoryDetail`].
 #[must_use]
 pub fn query_process_memory_detail() -> ProcessMemoryDetail {

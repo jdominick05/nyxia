@@ -1219,6 +1219,8 @@ pub struct CommandListState {
     recording: Mutex<Recording>,
     /// Exact COM object address of this instance (zero before registration).
     com_this: AtomicUsize,
+    /// Memory ledger count.
+    _live: crate::mem_ledger::LiveObject,
 }
 
 impl CommandListState {
@@ -2543,6 +2545,7 @@ fn new_command_list_with_vtbl_and_allocator(
     let ptr = ComObject::new(
         vtbl,
         CommandListState {
+            _live: crate::mem_ledger::LiveObject::command_list(),
             inline_header_scratch: std::array::from_fn(|_| AtomicU64::new(0)),
             host,
             deferred_host_handle_reaper,

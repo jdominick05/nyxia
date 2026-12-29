@@ -3,6 +3,7 @@
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use gantry_host_api::device::MemoryBudgetUsage;
 use gantry_host_api::{HostMemoryStats, MemoryKindStats};
 
 use super::MemLedger;
@@ -98,6 +99,53 @@ fn unexplained_uses_host_allocations_instead_of_estimates_when_reported() {
 }
 
 #[test]
+fn line_names_commit_and_ram_and_lists_driver_and_process_figures() {
+    const MIB: u64 = 1 << 20;
+    let mut inputs = LedgerInputs::default();
+    inputs.process.private_bytes = Some(100 * MIB);
+    inputs.process.working_set_bytes = Some(60 * MIB);
+    inputs.vram = Some(MemoryBudgetUsage {
+        device_local_usage: 50 * MIB,
+        device_local_budget: 200 * MIB,
+    });
+    inputs.gpu = Some(HostMemoryStats {
+        device: MemoryKindStats {
+            block_bytes: 32 * MIB,
+            ..MemoryKindStats::default()
+        },
+        upload: MemoryKindStats {
+            block_bytes: 16 * MIB,
+            ..MemoryKindStats::default()
+        },
+        dedicated_or_placed_heap_bytes: 8 * MIB,
+        ..HostMemoryStats::default()
+    });
+    inputs.extras.thread_count = Some(12);
+    inputs.extras.heap_allocated_bytes = Some(3 * MIB);
+    inputs.extras.heap_committed_bytes = Some(4 * MIB);
+    inputs.d3d12.live_objects.pipeline_states = 7;
+    inputs.d3d12.live_objects.command_lists = 2;
+    inputs.d3d12.live_objects.command_allocators = 3;
+    let line = build_sample(0, &inputs).line();
+    assert!(
+        line.starts_with("[nyxia-mem] t_ms=0 commit_mb=100 ram_mb=60 "),
+        "{line}"
+    );
+    // 50 MiB of video memory less the device-local block and the placed heaps.
+    for field in [
+        " vram_outside_allocations_mb=10",
+        " process_thread_count=12",
+        " process_heap_allocated_mb=3",
+        " process_heap_committed_mb=4",
+        " pipeline_state_count=7",
+        " command_list_count=2",
+        " command_allocator_count=3",
+    ] {
+        assert!(line.contains(field), "{field}: {line}");
+    }
+}
+
+#[test]
 fn unexplained_subtracts_only_commit_counted_categories() {
     const MIB: u64 = 1 << 20;
     let mut inputs = LedgerInputs::default();
@@ -139,7 +187,7 @@ fn unexplained_subtracts_only_commit_counted_categories() {
     assert_eq!(sample.unexplained_bytes, Some(41 * MIB as i64));
     let line = sample.line();
     assert!(
-        line.starts_with("[nyxia-mem] t_ms=7 unexplained_mb=41 private_mb=100 "),
+        line.starts_with("[nyxia-mem] t_ms=7 commit_mb=100 unexplained_mb=41 private_mb=100 "),
         "{line}"
     );
     assert!(line.contains(" shadow_unknown_allocated_mb=1000"), "{line}");

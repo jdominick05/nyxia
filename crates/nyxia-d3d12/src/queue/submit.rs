@@ -1274,6 +1274,9 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     reaper.reap_completed();
                     obj.state.harvest_rt_timestamps();
                     obj.state.upload_tracker.reap_deferred(&*obj.state.host);
+                    obj.state
+                        .upload_tracker
+                        .evict_idle_inline_textures(&*obj.state.host);
                     if !bvh_validate_targets.is_empty() || !bvh_traversal_validate_targets.is_empty()
                     {
                         let _cost = frame_cost::scope(Category::DiagValidate);

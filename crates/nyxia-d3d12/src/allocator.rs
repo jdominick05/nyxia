@@ -114,6 +114,8 @@ pub struct ID3D12CommandAllocatorVtbl {
 
 /// Inner state of `ID3D12CommandAllocator`.
 pub struct CommandAllocatorState {
+    /// Memory ledger count.
+    _live: crate::mem_ledger::LiveObject,
     /// Command list type this allocator serves.
     pub ty: D3D12_COMMAND_LIST_TYPE,
     /// Creation origin of the parent device.
@@ -198,6 +200,7 @@ pub fn new_command_allocator_for_origin(
     let ptr = ComObject::new(
         vtbl,
         CommandAllocatorState {
+            _live: crate::mem_ledger::LiveObject::command_allocator(),
             ty,
             device_origin: origin,
             com_this: AtomicUsize::new(0),

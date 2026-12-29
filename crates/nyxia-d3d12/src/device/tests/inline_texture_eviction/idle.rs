@@ -1,0 +1,311 @@
+//! CPU-only MockHost tests for the eviction of inline textures that no descriptor refers to.
+
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use gantry_host_api::device::MemoryBudgetUsage;
+
+use super::*;
+use crate::device::descriptors::write_shader_descriptor;
+use crate::device::resources::{
+    IDLE_AGE, IDLE_AGE_UNDER_PRESSURE, idle_age, resolve_or_create_xbox_texture,
+};
+use crate::heap::{HeapCpuBacking, HeapEntry};
+
+const BUFFERS: usize = 4;
+const LEN: usize = 4096;
+
+struct Fixture {
+    raw: Arc<DestroyTrackingHost>,
+    host: Arc<dyn HostGpu>,
+    dev: ComPtr<ID3D12Device>,
+    buffers: Vec<Vec<u8>>,
+    heap: Arc<HeapEntry>,
+}
+
+fn fixture() -> Fixture {
+    let raw = Arc::new(DestroyTrackingHost::new());
+    let host: Arc<dyn HostGpu> = Arc::clone(&raw) as Arc<dyn HostGpu>;
+    let buffers: Vec<Vec<u8>> = (0..BUFFERS).map(|i| vec![0x11 + i as u8; LEN]).collect();
+    let bases: Vec<usize> = buffers.iter().map(|b| b.as_ptr() as usize).collect();
+    let va_query: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr| {
+        let &base = bases.iter().find(|&&b| addr >= b && addr < b + LEN)?;
+        Some(GuestVirtualAllocation {
+            allocation_base: base,
+            allocation_size: LEN,
+            region_base: base,
+            region_size: LEN,
+            committed: true,
+            protection: 0x04,
+            is_physical: false,
+        })
+    });
+    let dev = create_device_with_callbacks_and_origin(
+        Arc::clone(&host),
+        None,
+        Some(va_query),
+        None,
+        None,
+        None,
+        DeviceOrigin::Xbox,
+    );
+    let heap = new_test_heap_entry(&host, 4);
+    let _ = dev
+        .state
+        .descriptors
+        .insert(Arc::clone(&heap))
+        .expect("insert heap");
+    Fixture {
+        raw,
+        host,
+        dev,
+        buffers,
+        heap,
+    }
+}
+
+impl Fixture {
+    fn resolve(&self, buffer: usize, uav: bool) -> (TextureId, u64) {
+        let (entry, is_inline, uploaded) = resolve_or_create_xbox_texture(
+            &self.dev.state,
+            &make_linear_rgba8_2d_desc(16, 16),
+            self.buffers[buffer].as_ptr() as u64,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            uav,
+        )
+        .expect("resolve");
+        assert!(is_inline);
+        (entry.texture_id, uploaded)
+    }
+
+    /// What `CreateShaderResourceViewX` does: resolve, view, slot, registration.
+    fn bind(&self, buffer: usize, slot: u32) -> (TextureId, TextureViewId) {
+        let (texture, _) = self.resolve(buffer, false);
+        let view = make_view_for_tex(&*self.host, texture);
+        assert!(write_shader_descriptor(
+            &self.dev.state,
+            &self.heap,
+            slot,
+            Descriptor::Texture(view)
+        ));
+        self.dev
+            .state
+            .xbox_inline_textures
+            .register_view(texture, view);
+        (texture, view)
+    }
+
+    fn overwrite(&self, slot: u32) {
+        assert!(write_shader_descriptor(
+            &self.dev.state,
+            &self.heap,
+            slot,
+            Descriptor::Buffer(BufferView::raw(0, 0))
+        ));
+    }
+
+    fn pass(&self, now: Instant) -> Option<usize> {
+        self.dev.state.xbox_inline_textures.evict_idle_pass(
+            &*self.host,
+            &self.dev.state.upload_tracker,
+            now,
+            IDLE_AGE,
+        )
+    }
+
+    fn token_cell(&self, slot: u32) -> *mut [u64; 4] {
+        let HeapCpuBacking::Owned(storage) = &self.heap.cpu_backing else {
+            panic!("owned heap");
+        };
+        let cell = storage.get(slot as usize).expect("slot");
+        std::ptr::from_ref(cell).cast_mut().cast()
+    }
+
+    /// A guest `memcpy` out of descriptor memory.
+    fn read_token(&self, slot: u32) -> [u64; 4] {
+        // SAFETY: the cell is a live 32-byte, 32-byte-aligned slot made of atomics.
+        unsafe { self.token_cell(slot).read() }
+    }
+
+    /// A guest `memcpy` into descriptor memory, which no API call reports.
+    fn write_token(&self, slot: u32, words: [u64; 4]) {
+        // SAFETY: as above; no other thread uses the slot in these tests.
+        unsafe { self.token_cell(slot).write(words) }
+    }
+}
+
+fn after(start: Instant, seconds: u64) -> Instant {
+    start + Duration::from_secs(seconds)
+}
+
+#[test]
+fn idle_pass_evicts_only_unreferenced_textures_and_reloads_from_guest_memory() {
+    let f = fixture();
+    let (bound, _) = f.bind(0, 0);
+    let (unbound, unbound_view) = f.bind(1, 1);
+    let (uav, _) = f.resolve(2, true);
+    f.overwrite(1);
+    f.raw.take_write_calls();
+
+    let start = Instant::now();
+    assert_eq!(f.pass(start), Some(0), "first sight only starts the age");
+    assert_eq!(f.pass(after(start, 30)), Some(0), "too young");
+    assert_eq!(f.pass(after(start, 61)), Some(1));
+    assert_eq!(f.raw.destroyed_textures(), [unbound]);
+    assert_eq!(f.raw.destroyed_views(), [unbound_view]);
+    assert!(!f.raw.destroyed_textures().contains(&bound));
+    assert!(!f.raw.destroyed_textures().contains(&uav));
+    assert!(
+        f.raw.take_write_calls().is_empty(),
+        "eviction writes no live descriptor heap (#1087)"
+    );
+
+    let (again, uploaded) = f.resolve(1, false);
+    assert_ne!(again, unbound);
+    assert!(uploaded > 0, "the guest data is uploaded again");
+}
+
+#[test]
+fn lookup_restarts_the_idle_age() {
+    let f = fixture();
+    let (texture, _) = f.bind(0, 0);
+    f.overwrite(0);
+    let start = Instant::now();
+    assert_eq!(f.pass(start), Some(0));
+    assert_eq!(f.resolve(0, false).0, texture);
+    assert_eq!(f.pass(after(start, 61)), Some(0));
+    assert_eq!(f.pass(after(start, 122)), Some(1));
+}
+
+#[test]
+fn token_copied_in_descriptor_memory_keeps_its_texture() {
+    let f = fixture();
+    let (texture, _) = f.bind(0, 0);
+    f.write_token(2, f.read_token(0));
+    f.overwrite(0);
+    let start = Instant::now();
+    assert_eq!(f.pass(start), Some(0));
+    assert_eq!(f.pass(after(start, 61)), Some(0));
+    assert!(!f.raw.destroyed_textures().contains(&texture));
+
+    f.write_token(2, [0; 4]);
+    assert_eq!(f.pass(after(start, 62)), Some(0));
+    assert_eq!(f.pass(after(start, 123)), Some(1));
+    assert_eq!(f.raw.destroyed_textures(), [texture]);
+}
+
+#[test]
+fn token_kept_outside_the_heaps_reads_null_after_eviction_and_is_counted() {
+    let f = fixture();
+    f.bind(0, 0);
+    let kept = f.read_token(0);
+    f.overwrite(0);
+    let start = Instant::now();
+    assert_eq!(f.pass(start), Some(0));
+    assert_eq!(f.pass(after(start, 61)), Some(1));
+    assert_eq!(f.dev.state.descriptors.idle_retired_token_reuses(), 0);
+
+    f.write_token(3, kept);
+    for _ in 0..2 {
+        f.dev
+            .state
+            .descriptors
+            .sync_heap_range(&*f.host, &f.heap, 3, 1, "test");
+    }
+    let slot = f.heap.slots.read().unwrap()[3];
+    assert!(!matches!(
+        slot,
+        CpuDescriptorSlot::Shader(Descriptor::Texture(_))
+    ));
+    assert_eq!(f.dev.state.descriptors.idle_retired_token_reuses(), 1);
+}
+
+#[test]
+fn idle_eviction_destroys_only_after_the_gpu_is_done() {
+    let f = fixture();
+    let (texture, _) = f.bind(0, 0);
+    f.overwrite(0);
+    let epoch = f.dev.state.device_timeline.pin_recording_epoch();
+    let start = Instant::now();
+    assert_eq!(f.pass(start), Some(0));
+    assert_eq!(f.pass(after(start, 61)), Some(1));
+    assert_eq!(f.dev.state.reap_retired_inline_textures(), 0);
+    assert!(f.raw.destroyed_textures().is_empty());
+
+    f.dev.state.device_timeline.release_recording_epoch(epoch);
+    assert_eq!(f.dev.state.reap_retired_inline_textures(), 1);
+    assert_eq!(f.raw.destroyed_textures(), [texture]);
+}
+
+#[test]
+fn idle_pass_does_nothing_while_a_view_is_being_created() {
+    let f = fixture();
+    f.bind(0, 0);
+    f.overwrite(0);
+    let start = Instant::now();
+    assert_eq!(f.pass(start), Some(0));
+    let in_use = f.dev.state.xbox_inline_textures.use_guard();
+    assert_eq!(f.pass(after(start, 61)), None);
+    drop(in_use);
+    assert_eq!(f.pass(after(start, 62)), Some(1));
+}
+
+/// A descriptor write that has reached the host heap but not yet the slot mirror: the pass sees
+/// the texture as unbound, and has to notice the write when it rechecks.
+#[test]
+fn descriptor_write_racing_an_idle_pass_keeps_its_texture() {
+    let f = fixture();
+    let (texture, view) = f.bind(0, 0);
+    f.overwrite(0);
+    let start = Instant::now();
+    assert_eq!(f.pass(start), Some(0));
+
+    let (in_write_tx, in_write_rx) = mpsc::channel();
+    let (finish_tx, finish_rx) = mpsc::channel::<()>();
+    f.raw.set_write_hook(Box::new(move |_, _| {
+        in_write_tx.send(()).unwrap();
+        finish_rx.recv().unwrap();
+    }));
+    f.raw.take_write_calls();
+    let (state, heap, host) = (&f.dev.state, &f.heap, &f.host);
+    std::thread::scope(|scope| {
+        let writer =
+            scope.spawn(move || write_shader_descriptor(state, heap, 2, Descriptor::Texture(view)));
+        in_write_rx.recv().unwrap();
+        let pass = scope.spawn(move || {
+            state.xbox_inline_textures.evict_idle_pass(
+                &**host,
+                &state.upload_tracker,
+                after(start, 61),
+                IDLE_AGE,
+            )
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !pass.is_finished(),
+            "the pass waits for the descriptor write"
+        );
+        finish_tx.send(()).unwrap();
+        assert!(writer.join().unwrap());
+        assert_eq!(pass.join().unwrap(), Some(0));
+    });
+    assert!(!f.raw.destroyed_textures().contains(&texture));
+    assert_eq!(
+        f.heap.slots.read().unwrap()[2],
+        CpuDescriptorSlot::Shader(Descriptor::Texture(view))
+    );
+    assert_eq!(f.raw.take_write_calls().len(), 1, "only the racing write");
+}
+
+#[test]
+fn idle_age_shortens_under_video_memory_pressure() {
+    let usage = |used| {
+        Some(MemoryBudgetUsage {
+            device_local_usage: used,
+            device_local_budget: 1000,
+        })
+    };
+    assert_eq!(idle_age(None), IDLE_AGE);
+    assert_eq!(idle_age(usage(800)), IDLE_AGE);
+    assert_eq!(idle_age(usage(801)), IDLE_AGE_UNDER_PRESSURE);
+}

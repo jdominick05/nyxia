@@ -7,6 +7,7 @@
 mod baselines;
 mod blobs;
 mod intervals;
+mod live;
 mod objects;
 mod overlap;
 mod resource_textures;
@@ -21,6 +22,8 @@ pub use crate::cmdlist::{ShadowArenaWalk, ShadowOriginWalk};
 pub(crate) use self::baselines::{BaselineCounters, TrackedBytes};
 pub use self::blobs::SpirvReleaseStats;
 pub(crate) use self::blobs::{BlobLedger, PendingBlobCharge, PrivateCopyCharge, SpirvCharge};
+pub(crate) use self::live::LiveObject;
+pub use self::live::LiveObjectWalk;
 pub(crate) use self::objects::register_shader_cache;
 pub use self::objects::{PendingFreeWalk, ShaderCacheWalk, ViewWalk};
 pub use self::overlap::{InlineOverlapWalk, KeyFieldDiffs, OverlapClass};
