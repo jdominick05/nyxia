@@ -68,6 +68,11 @@ impl NullRootPages {
         Ok(cell.get_or_init(|| page).address)
     }
 
+    /// Whether there is a page, which submitted work may still be reading.
+    pub(crate) fn allocated(&self) -> bool {
+        self.read.get().is_some() || self.write.get().is_some()
+    }
+
     #[cfg(test)]
     pub(crate) fn buffer(&self, writable: bool) -> Option<BufferId> {
         let cell = if writable { &self.write } else { &self.read };
