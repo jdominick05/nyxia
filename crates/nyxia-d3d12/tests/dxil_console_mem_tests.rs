@@ -1083,7 +1083,7 @@ fn console_scalar_load_and_store_dwordx3() {
         let insts = iter_spv(&spv);
         assert!(has_cap(&insts, CAP_PSB_ADDRESSES));
         assert!(!has_cap(&insts, CAP_INT64));
-        assert_eq!(count_op(&insts, OP_STORE), 3);
+        assert_eq!(count_op(&iter_main_spv(&spv), OP_STORE), 3);
     }
 }
 
@@ -1411,7 +1411,7 @@ fn console_global_atomics_core_vulkan13() {
     ));
     assert_eq!(count_op(&insts, OP_ATOMIC_F_MAX_EXT), 0);
     assert_eq!(count_op(&insts, OP_ATOMIC_F_MIN_EXT), 0);
-    assert_eq!(count_op(&insts, OP_ATOMIC_I_ADD), 2);
+    assert_eq!(count_op(&iter_main_spv(&spv), OP_ATOMIC_I_ADD), 2);
     assert!(count_op(&insts, OP_I_SUB) >= 1);
     assert_eq!(count_op(&insts, OP_ATOMIC_COMPARE_EXCHANGE), 2);
     assert_eq!(count_op(&iter_main_spv(&spv), OP_LOOP_MERGE), 2);

@@ -527,6 +527,17 @@ impl<'a> ScanModule<'a> {
                                 && self.bool_types.contains(&callee.params[2].0)
                                 && self.is_u32(callee.return_type)
                         });
+                    // The miss record helper `(uvec2, u32, bool, bool) -> u32`.
+                    let is_miss_call = ops.len() == 7
+                        && self.is_u32(ops[0])
+                        && self.funcs.get(&ops[2]).is_some_and(|callee| {
+                            callee.params.len() == 4
+                                && self.is_uvec2(callee.params[0].0)
+                                && self.is_u32(callee.params[1].0)
+                                && self.bool_types.contains(&callee.params[2].0)
+                                && self.bool_types.contains(&callee.params[3].0)
+                                && self.is_u32(callee.return_type)
+                        });
                     let is_telem_sample_call = ops.len() == 8
                         && self.is_u32(ops[0])
                         && self.funcs.get(&ops[2]).is_some_and(|callee| {
@@ -538,7 +549,7 @@ impl<'a> ScanModule<'a> {
                                 && self.bool_types.contains(&callee.params[4].0)
                                 && self.is_u32(callee.return_type)
                         });
-                    if !is_telem_atomic_call && !is_telem_sample_call {
+                    if !is_telem_atomic_call && !is_telem_sample_call && !is_miss_call {
                         return false;
                     }
                 }

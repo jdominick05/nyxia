@@ -45,6 +45,11 @@ struct VaTestHost {
     recorded_global_barriers: Mutex<Vec<GlobalBarrier>>,
     recorded_barriers: Mutex<Vec<Barrier>>,
     copy_count: AtomicUsize,
+    /// `(source, destination, destination offset)` of every buffer copy.
+    copies: Mutex<Vec<(BufferId, BufferId, u64)>>,
+    fence_waits: AtomicUsize,
+    /// Report every fence as not yet signalled.
+    stall_fences: AtomicBool,
     fence_overrides: Mutex<HashMap<FenceId, u64>>,
     hold_fences: AtomicBool,
     fail_global_barriers: AtomicBool,
@@ -65,6 +70,9 @@ impl VaTestHost {
             recorded_global_barriers: Mutex::new(Vec::new()),
             recorded_barriers: Mutex::new(Vec::new()),
             copy_count: AtomicUsize::new(0),
+            copies: Mutex::new(Vec::new()),
+            fence_waits: AtomicUsize::new(0),
+            stall_fences: AtomicBool::new(false),
             fence_overrides: Mutex::new(HashMap::new()),
             hold_fences: AtomicBool::new(false),
             fail_global_barriers: AtomicBool::new(false),
@@ -253,6 +261,10 @@ impl HostGpu for VaTestHost {
     }
     fn copy_buffer(&self, cmd: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
         self.copy_count.fetch_add(1, Ordering::Relaxed);
+        self.copies
+            .lock()
+            .unwrap()
+            .push((copy.src.buffer, copy.dst_buffer, copy.dst_offset));
         self.inner.copy_buffer(cmd, copy)
     }
     fn copy_texture(&self, cmd: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
@@ -359,6 +371,9 @@ impl HostGpu for VaTestHost {
         self.inner.destroy_fence(id);
     }
     fn fence_value(&self, id: FenceId) -> GpuResult<u64> {
+        if self.stall_fences.load(Ordering::Acquire) {
+            return Ok(0);
+        }
         if self.hold_fences.load(Ordering::Acquire)
             && let Some(&v) = self.fence_overrides.lock().unwrap().get(&id)
         {
@@ -367,6 +382,7 @@ impl HostGpu for VaTestHost {
         self.inner.fence_value(id)
     }
     fn wait_fence(&self, id: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
+        self.fence_waits.fetch_add(1, Ordering::Relaxed);
         self.inner.wait_fence(id, value, timeout_ns)
     }
     fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
@@ -875,10 +891,12 @@ fn gpu_owner_retires_superseded_versions_via_deferred_buffer_reaper_without_muta
     assert!(upload.uploaded_new_version);
     assert_eq!(upload.binding.header.version, 3);
     assert_eq!(upload.binding.header.entry_count, 3);
-    assert_eq!(host.copy_count.load(Ordering::Relaxed), 1);
+    // The first copy and barrier zeroed the sink's miss record.
+    assert_eq!(host.copy_count.load(Ordering::Relaxed), 2);
     {
         let gbs = host.recorded_global_barriers.lock().unwrap();
-        assert_eq!(gbs.len(), 1);
+        assert_eq!(gbs.len(), 2);
+        let gbs = &gbs[1..];
         assert_eq!(gbs[0].before, gantry_host_api::execution::SyncStages::COPY);
         assert_eq!(
             gbs[0].after,
@@ -976,7 +994,7 @@ fn unsubmitted_device_local_upload_never_pollutes_active_binding_and_self_heals(
     host.end_command_list(cmd2).expect("end cmd2");
     upload2.commit_after_submit();
     assert_eq!(owner.current_va_table_binding(), Some(committed_binding));
-    assert_eq!(host.copy_count.load(Ordering::Relaxed), 2);
+    assert_eq!(host.copy_count.load(Ordering::Relaxed), 3);
     host.destroy_command_list(cmd2);
 }
 
@@ -1006,7 +1024,7 @@ fn post_copy_barrier_failure_retires_buffers_through_reaper_instead_of_immediate
 
     let res = owner.sync_snapshot_with_copy(cmd, CommandListKind::Compute);
     assert!(res.is_err());
-    assert_eq!(host.copy_count.load(Ordering::Relaxed), 1);
+    assert_eq!(host.copy_count.load(Ordering::Relaxed), 2);
     assert!(owner.current_va_table_binding().is_none());
     // Both `table_buf` and `staging_buf` were retired into `DeferredBufferReaper`, NOT destroyed
     // synchronously while `cmd`'s recording epoch is pinned!
@@ -1447,4 +1465,65 @@ fn shadow_safe_write_protected_preserves_placed_clamping_chunk_splits_and_mixed_
                 && (flags & VA_ENTRY_FLAG_SPARSE_ALIAS != 0)
                 && (flags & VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
     ));
+}
+
+#[test]
+fn miss_record_is_zeroed_once_per_sink_and_sampled_without_a_wait() {
+    use super::miss_record::SUBMISSIONS_PER_SAMPLE;
+    use crate::rt_control::VA_MISS_RECORD_OFFSET;
+
+    let host = Arc::new(VaTestHost::new(256 * 1024 * 1024, true));
+    let reg = Arc::new(BufferAddressRegistry::default());
+    let timeline = Arc::new(DeviceTimeline::new());
+    let reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+    let new_owner = || {
+        GpuVaTableOwner::new(
+            Arc::clone(&host) as Arc<dyn HostGpu>,
+            Arc::clone(&reg),
+            Arc::clone(&reaper),
+        )
+    };
+    let (buf, _) = host.alloc_real(4096);
+    reg.insert(0x1000_0000, 4096, buf);
+    let owner = new_owner();
+    let sink = owner.sync_snapshot().expect("sync").sink_sentinel_buffer;
+    let (buf2, _) = host.alloc_real(4096);
+    reg.insert(0x2000_0000, 4096, buf2);
+    owner.sync_snapshot().expect("second sync");
+
+    let zeroed = |sink| {
+        let copies = host.copies.lock().unwrap();
+        copies
+            .iter()
+            .filter(|c| c.1 == sink && c.2 == u64::from(VA_MISS_RECORD_OFFSET))
+            .count()
+    };
+    let copied_out = |sink| {
+        let copies = host.copies.lock().unwrap();
+        copies.iter().filter(|c| c.0 == sink).count()
+    };
+    assert_eq!(zeroed(sink), 1);
+    assert_eq!(copied_out(sink), 0);
+
+    for _ in 0..3 * SUBMISSIONS_PER_SAMPLE {
+        owner.note_submission();
+    }
+    assert_eq!(copied_out(sink), 3);
+    // A copy the GPU has not finished is neither read nor started again.
+    host.stall_fences.store(true, Ordering::Release);
+    for _ in 0..4 * SUBMISSIONS_PER_SAMPLE {
+        owner.note_submission();
+    }
+    assert_eq!(copied_out(sink), 3);
+    host.stall_fences.store(false, Ordering::Release);
+    assert_eq!(host.fence_waits.load(Ordering::Relaxed), 0);
+    assert_eq!(zeroed(sink), 1);
+
+    let second = new_owner();
+    let other = second
+        .sync_snapshot()
+        .expect("sync of a new sink")
+        .sink_sentinel_buffer;
+    assert_ne!(other, sink);
+    assert_eq!(zeroed(other), 1);
 }

@@ -268,6 +268,188 @@ pub(super) fn find_verified_telem_atomic_fns(
     telem_atomic_fns
 }
 
+/// The operands of the next instruction, if it is an `opcode`.
+fn next_ops<'w>(
+    insts: &mut std::slice::Iter<'_, SpirvFuncInst>,
+    words: &'w [u32],
+    opcode: u32,
+) -> Option<&'w [u32]> {
+    let inst = insts.next()?;
+    (inst.opcode == opcode).then(|| inst.ops(words))
+}
+
+/// The result id and operands of the next instruction, if it is an `opcode` of an accepted type.
+fn next_value<'w>(
+    insts: &mut std::slice::Iter<'_, SpirvFuncInst>,
+    words: &'w [u32],
+    opcode: u32,
+    ty_ok: impl Fn(u32) -> bool,
+) -> Option<(u32, &'w [u32])> {
+    let ops = next_ops(insts, words, opcode)?;
+    (ops.len() >= 2 && ty_ok(ops[0])).then(|| (ops[1], &ops[2..]))
+}
+
+/// Locate the miss-record helpers `(rec: uvec2, granule: u32, is_write: bool, miss: bool) -> u32`
+/// whose body is exactly what the emitters write: behind `miss`, one `Device`-scope relaxed atomic
+/// add of 1 to the read or write counter at `rec`, and one store of `granule` to the slot of the
+/// read or write array that `granule & (VA_MISS_SLOTS - 1)` selects. Nothing else: no call, no
+/// load, no second write. The address `rec` itself is checked at the call
+/// ([`is_verified_va_translate_helper`], [`confine_va_miss_fns`]).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn find_verified_va_miss_fns(
+    words: &[u32],
+    funcs: &[SpirvFunc],
+    entry_ids: &[u32],
+    bool_types: &HashSet<u32>,
+    int32_types: &HashMap<u32, u32>,
+    vec_types: &HashMap<u32, (u32, u32)>,
+    struct_members: &HashMap<u32, Vec<u32>>,
+    ptr_types: &HashMap<u32, (u32, u32)>,
+    psb_ptr_types: &HashSet<u32>,
+    const_u32_words: &HashMap<u32, (u32, u32)>,
+) -> HashSet<u32> {
+    use crate::rt_control::{
+        VA_MISS_READ_SLOTS_OFFSET, VA_MISS_SLOTS, VA_MISS_WRITE_COUNT_OFFSET,
+        VA_MISS_WRITE_SLOTS_OFFSET,
+    };
+    let is_u32 = |ty: u32| int32_types.get(&ty) == Some(&0);
+    let is_uvec2 = |ty: u32| {
+        vec_types
+            .get(&ty)
+            .is_some_and(|&(elem, count)| count == 2 && is_u32(elem))
+    };
+    let is_carry = |ty: u32| {
+        struct_members
+            .get(&ty)
+            .is_some_and(|m| m.len() == 2 && m.iter().all(|&ty| is_u32(ty)))
+    };
+    let is_u32_ptr = |ty: u32| {
+        psb_ptr_types.contains(&ty)
+            && ptr_types.get(&ty).is_some_and(|&(class, pointee)| {
+                class == STORAGE_CLASS_PHYSICAL_STORAGE_BUFFER && is_u32(pointee)
+            })
+    };
+    let is_const = |id: u32, value: u32| {
+        const_u32_words
+            .get(&id)
+            .is_some_and(|&(ty, raw)| is_u32(ty) && raw == value)
+    };
+
+    let body = |f: &SpirvFunc| -> Option<()> {
+        let &[
+            (rec_ty, rec),
+            (granule_ty, granule),
+            (write_ty, is_write),
+            (miss_ty, miss),
+        ] = f.params.as_slice()
+        else {
+            return None;
+        };
+        if !is_uvec2(rec_ty)
+            || !is_u32(granule_ty)
+            || !bool_types.contains(&write_ty)
+            || !bool_types.contains(&miss_ty)
+            || !is_u32(f.return_type)
+        {
+            return None;
+        }
+        let it = &mut f.insts.iter();
+        next_ops(it, words, OP_LABEL)?;
+        let merge = next_ops(it, words, OP_SELECTION_MERGE)?;
+        let branch = next_ops(it, words, OP_BRANCH_CONDITIONAL)?;
+        let count = next_ops(it, words, OP_LABEL)?;
+        let done = *merge.first()?;
+        if branch.len() != 3 || branch[0] != miss || branch[2] != done || count != [branch[1]] {
+            return None;
+        }
+
+        let (rec_lo, a) = next_value(it, words, OP_COMPOSITE_EXTRACT, is_u32)?;
+        (a == [rec, 0]).then_some(())?;
+        let (rec_hi, a) = next_value(it, words, OP_COMPOSITE_EXTRACT, is_u32)?;
+        (a == [rec, 1]).then_some(())?;
+        // A `u32` pointer to `rec + off`, `off` a `u32`.
+        let pointer = |it: &mut std::slice::Iter<'_, SpirvFuncInst>, off: u32| -> Option<u32> {
+            let (sum, a) = next_value(it, words, OP_I_ADD_CARRY, is_carry)?;
+            (a == [rec_lo, off]).then_some(())?;
+            let (lo, a) = next_value(it, words, OP_COMPOSITE_EXTRACT, is_u32)?;
+            (a == [sum, 0]).then_some(())?;
+            let (carry, a) = next_value(it, words, OP_COMPOSITE_EXTRACT, is_u32)?;
+            (a == [sum, 1]).then_some(())?;
+            let (hi, a) = next_value(it, words, OP_I_ADD, is_u32)?;
+            (a == [rec_hi, carry]).then_some(())?;
+            let (address, a) = next_value(it, words, OP_COMPOSITE_CONSTRUCT, is_uvec2)?;
+            (a == [lo, hi]).then_some(())?;
+            let (ptr, a) = next_value(it, words, OP_BITCAST, is_u32_ptr)?;
+            (a == [address]).then_some(ptr)
+        };
+
+        let (counter_off, a) = next_value(it, words, OP_SELECT, is_u32)?;
+        (a.len() == 3
+            && a[0] == is_write
+            && is_const(a[1], VA_MISS_WRITE_COUNT_OFFSET)
+            && is_const(a[2], 0))
+        .then_some(())?;
+        let counter = pointer(it, counter_off)?;
+        let (_, a) = next_value(it, words, OP_ATOMIC_I_ADD, is_u32)?;
+        // Pointer, scope `Device`, relaxed semantics, 1.
+        (a.len() == 4 && a[0] == counter && is_const(a[1], 1) && is_const(a[2], 0)).then_some(())?;
+        is_const(a[3], 1).then_some(())?;
+
+        let (slot, a) = next_value(it, words, OP_BITWISE_AND, is_u32)?;
+        (a.len() == 2 && a[0] == granule && is_const(a[1], VA_MISS_SLOTS - 1)).then_some(())?;
+        let (slot_bytes, a) = next_value(it, words, OP_SHIFT_LEFT_LOGICAL, is_u32)?;
+        (a.len() == 2 && a[0] == slot && is_const(a[1], 2)).then_some(())?;
+        let (array, a) = next_value(it, words, OP_SELECT, is_u32)?;
+        (a.len() == 3
+            && a[0] == is_write
+            && is_const(a[1], VA_MISS_WRITE_SLOTS_OFFSET)
+            && is_const(a[2], VA_MISS_READ_SLOTS_OFFSET))
+        .then_some(())?;
+        let (slot_off, a) = next_value(it, words, OP_I_ADD, is_u32)?;
+        (a == [array, slot_bytes]).then_some(())?;
+        let slot_ptr = pointer(it, slot_off)?;
+        // `Aligned 4`.
+        (next_ops(it, words, OP_STORE)? == [slot_ptr, granule, 2, 4]).then_some(())?;
+        (next_ops(it, words, OP_BRANCH)? == [done]).then_some(())?;
+        (next_ops(it, words, OP_LABEL)? == [done]).then_some(())?;
+        let ret = next_ops(it, words, OP_RETURN_VALUE)?;
+        (ret.len() == 1 && is_const(ret[0], 0) && it.next().is_none()).then_some(())
+    };
+
+    funcs
+        .iter()
+        .filter(|f| {
+            !entry_ids.contains(&f.id)
+                && (f.func_control & FUNC_CONTROL_DONT_INLINE) != 0
+                && body(f).is_some()
+        })
+        .map(|f| f.id)
+        .collect()
+}
+
+/// The `va_miss_fns` that the verified translate `helpers` call, or `None` when any other function
+/// calls one: a miss helper writes through its argument, which is only proven for those helpers.
+pub(super) fn confine_va_miss_fns(
+    words: &[u32],
+    funcs: &[SpirvFunc],
+    va_miss_fns: &HashSet<u32>,
+    helpers: &HashSet<u32>,
+) -> Option<HashSet<u32>> {
+    let mut used = HashSet::new();
+    for f in funcs {
+        for inst in &f.insts {
+            let ops = inst.ops(words);
+            if inst.opcode == OP_FUNCTION_CALL && ops.len() >= 3 && va_miss_fns.contains(&ops[2]) {
+                if !helpers.contains(&f.id) {
+                    return None;
+                }
+                used.insert(ops[2]);
+            }
+        }
+    }
+    Some(used)
+}
+
 /// Locate all structurally verified `DontInline` bounded `F_va` miss-sample helpers
 /// `(telem_bda: u64, va_lo: u32, va_hi: u32, kind_access: u32, cond: bool) -> u32`
 /// (`#1140`, `#1143`).
@@ -1170,6 +1352,9 @@ fn is_atomic_op(op: u32) -> bool {
 /// `F_va` telemetry increments at `{64, 68, 72, 76}` and `#1140` bounded miss-sample helper),
 /// `DontInline` VA->BDA binary-search translation helper anchored exclusively to `pc_var` members
 /// `[va_base .. va_base + 8)`.
+///
+/// It may call one of `va_miss_fns` ([`find_verified_va_miss_fns`]) once, with the miss record at
+/// `sink + VA_MISS_RECORD_OFFSET`, its own `is_write` and a condition that requires a sink.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn is_verified_va_translate_helper(
     words: &[u32],
@@ -1177,6 +1362,7 @@ pub(super) fn is_verified_va_translate_helper(
     pc_var: u32,
     va_base: usize,
     bvh_telem: Option<(usize, &HashSet<u32>, &HashSet<u32>)>,
+    va_miss_fns: &HashSet<u32>,
     bool_types: &HashSet<u32>,
     int32_types: &HashMap<u32, u32>,
     int64_types: &HashMap<u32, u32>,
@@ -1244,6 +1430,7 @@ pub(super) fn is_verified_va_translate_helper(
     let mut telem_sample_calls: Vec<(u32, u32)> = Vec::new(); // (bda_id, cond_id)
     let mut psb_bitcasts: Vec<(u32, u32, u32)> = Vec::new(); // (ptr_ty, res_id, src_addr)
     let mut psb_loads: HashMap<u32, u32> = HashMap::new(); // res_id -> ptr_id
+    let mut miss_call: Option<(u32, u32, u32)> = None; // (record address, is_write, miss)
 
     for inst in &func.insts {
         let ops = inst.ops(words);
@@ -1252,6 +1439,11 @@ pub(super) fn is_verified_va_translate_helper(
                 return false;
             }
             op if is_atomic_op(op) => return false,
+            OP_FUNCTION_CALL if ops.len() == 7 && va_miss_fns.contains(&ops[2]) => {
+                if !is_u32(ops[0]) || miss_call.replace((ops[3], ops[5], ops[6])).is_some() {
+                    return false;
+                }
+            }
             OP_FUNCTION_CALL => {
                 let Some((_, atomic_fns, sample_fns)) = bvh_telem else {
                     return false;
@@ -1522,6 +1714,49 @@ pub(super) fn is_verified_va_translate_helper(
         let inst = def_inst.get(&id)?;
         (inst.opcode == expected_op).then(|| inst.ops(words))
     };
+
+    // The miss record is `VA_MISS_RECORD_OFFSET` past the sink sentinel (members +6/+7), and is
+    // only written when there is a sink: `miss` is `_ && (sink_lo | sink_hi) != 0`.
+    if let Some((record, is_write, miss)) = miss_call {
+        let has_sink = |id: u32| {
+            get_def(id, OP_I_NOT_EQUAL).is_some_and(|test| {
+                test.len() == 4
+                    && const_u32_val(test[3]) == Some(0)
+                    && get_def(test[2], OP_BITWISE_OR).is_some_and(|or| {
+                        or.len() == 4
+                            && pc_loaded_member.get(&or[2]) == Some(&6)
+                            && pc_loaded_member.get(&or[3]) == Some(&7)
+                    })
+            })
+        };
+        let guarded = get_def(miss, OP_LOGICAL_AND)
+            .is_some_and(|and| and.len() == 4 && (has_sink(and[2]) || has_sink(and[3])));
+        let extract = |id: u32, index: u32| -> Option<u32> {
+            get_def(id, OP_COMPOSITE_EXTRACT)
+                .filter(|ops| ops.len() == 4 && ops[3] == index)
+                .map(|ops| ops[2])
+        };
+        let past_sink = || -> Option<bool> {
+            let pair = get_def(record, OP_COMPOSITE_CONSTRUCT)?;
+            if pair.len() != 4 || !is_uvec2(pair[0]) {
+                return None;
+            }
+            let sum = extract(pair[2], 0)?;
+            let add = get_def(sum, OP_I_ADD_CARRY)?;
+            let high = get_def(pair[3], OP_I_ADD)?;
+            Some(
+                add.len() == 4
+                    && pc_loaded_member.get(&add[2]) == Some(&6)
+                    && const_u32_val(add[3]) == Some(crate::rt_control::VA_MISS_RECORD_OFFSET)
+                    && high.len() == 4
+                    && pc_loaded_member.get(&high[2]) == Some(&7)
+                    && extract(high[3], 1) == Some(sum),
+            )
+        };
+        if is_write != p_is_write || !guarded || past_sink() != Some(true) {
+            return false;
+        }
+    }
 
     // Match 64-bit emulated addition: `(r_lo, r_hi) = (a_lo, a_hi) + (b_lo, b_hi)`
     // emitted via `OpIAddCarry(a_lo, b_lo)` + `OpIAdd(OpIAdd(a_hi, b_hi), carry)`

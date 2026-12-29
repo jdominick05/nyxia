@@ -1061,7 +1061,7 @@ fn store_dword_values(words: &[u32]) -> Vec<u32> {
         }
         *consts.get(&id).expect("stored constant value")
     };
-    insts
+    iter_main_spv(words)
         .into_iter()
         .filter(|i| i.op == OP_STORE)
         .map(|i| {
@@ -1637,7 +1637,7 @@ fn console_global_store_dword_and_dwordx4_without_root_sig() {
     assert_eq!(store_dword_values(&spv), vec![100, 200, 201, 202, 203, 300]);
     assert_eq!(count_main_op(&spv, OP_I_ADD_CARRY), 3);
     let ptr_tys = ptr_psb_u32_ids(&spv);
-    let bitcasts = iter_spv(&spv)
+    let bitcasts = iter_main_spv(&spv)
         .into_iter()
         .filter(|i| i.op == OP_BITCAST && ptr_tys.contains(&i.ops[0]))
         .count();
@@ -2386,7 +2386,7 @@ fn end_to_end_raw_load_i64_plus_insertval_plus_dwordx4_store() {
     let spv = compile_ok(&m.finish_compute(), Some(&rs));
     assert_psb64_triple(&spv);
     assert_no_int64(&spv);
-    assert_eq!(count_op(&spv, OP_STORE), 4);
+    assert_eq!(count_main_op(&spv, OP_STORE), 4);
     assert_eq!(count_main_op(&spv, OP_I_ADD_CARRY), 3 + 2 + 1); // 3 from dwordx4 + 2 from rawBufferLoad.i64 ch0 + 1 from checked offset add
 }
 

@@ -2,6 +2,7 @@
 //! transfer -> shader-read visibility barrier, and timeline-deferred buffer retirement via
 //! [`DeferredBufferReaper`] (`#932`).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gantry_host_api::command::{Barrier, BufferCopy, BufferRange, CommandListKind};
@@ -9,8 +10,9 @@ use gantry_host_api::execution::{GlobalBarrier, MemoryAccess, SyncStages};
 use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass, ResourceState};
 use gantry_host_api::{BufferId, CommandListId, GpuError, GpuResult, HostGpu};
 
+use super::miss_record::{MissRecord, SUBMISSIONS_PER_SAMPLE};
 use super::snapshot::{VaTableBuildStats, VaTableSnapshot, build_va_table_snapshot_with_overrides};
-use super::{VA_SENTINEL_ALLOC_BYTES, VaTableBinding, VaTableHeader};
+use super::{VA_SENTINEL_ALLOC_BYTES, VA_SINK_ALLOC_BYTES, VaTableBinding, VaTableHeader};
 use crate::cmdlist::shadow_arena::{ShadowArenaOwner, ShadowVaOverride};
 use crate::cmdlist::uma::BufferAddressRegistry;
 use crate::enhanced_barriers::adapt_global_barrier_for_kind;
@@ -67,6 +69,8 @@ enum TableStorageKind {
 #[derive(Default)]
 struct GpuVaTableOwnerState {
     sentinels: Option<SentinelBuffers>,
+    /// The miss record of the current sink; `None` when it could not be set up.
+    miss_record: Option<MissRecord>,
     active_binding: Option<VaTableBinding>,
     active_storage: Option<TableStorageKind>,
     latest_snapshot: Option<Arc<VaTableSnapshot>>,
@@ -222,6 +226,8 @@ pub struct GpuVaTableOwner {
     deferred_buffer_reaper: Arc<DeferredBufferReaper>,
     shadow_arena: OnceLock<(Arc<ShadowArenaOwner>, Arc<RtControlState>)>,
     state: Arc<Mutex<GpuVaTableOwnerState>>,
+    /// Submissions seen by [`Self::note_submission`].
+    submissions: AtomicU64,
 }
 
 impl GpuVaTableOwner {
@@ -239,6 +245,26 @@ impl GpuVaTableOwner {
             deferred_buffer_reaper,
             shadow_arena: OnceLock::new(),
             state: Arc::new(Mutex::new(GpuVaTableOwnerState::default())),
+            submissions: AtomicU64::new(0),
+        }
+    }
+
+    /// Call once after each accepted queue submission. Every [`SUBMISSIONS_PER_SAMPLE`] calls the
+    /// miss record is sampled; neither a lock nor the GPU is waited on.
+    pub(crate) fn note_submission(&self) {
+        let seen = self.submissions.fetch_add(1, Ordering::Relaxed) + 1;
+        if !seen.is_multiple_of(SUBMISSIONS_PER_SAMPLE) {
+            return;
+        }
+        let line = match self.state.try_lock() {
+            Ok(mut state) => state
+                .miss_record
+                .as_mut()
+                .and_then(|record| record.sample(&*self.host)),
+            Err(_) => None,
+        };
+        if let Some(line) = line {
+            eprintln!("{line}");
         }
     }
 
@@ -406,10 +432,10 @@ impl GpuVaTableOwner {
             }
         };
 
-        // 2. Dedicated separate 68 KiB (64 KiB + 4 KiB tail slack) writable scratch-sink buffer
-        //    for discarded OOB stores and atomics (device-local VRAM; never aliased with zero).
+        // 2. Dedicated separate writable scratch-sink buffer for discarded OOB stores and atomics
+        //    and the miss record (device-local VRAM; never aliased with zero).
         let sink_desc = BufferDesc::new(
-            VA_SENTINEL_ALLOC_BYTES,
+            VA_SINK_ALLOC_BYTES,
             BufferUsage {
                 unordered_access: true,
                 copy_source: true,
@@ -448,6 +474,10 @@ impl GpuVaTableOwner {
             sink_bda,
         };
         state.sentinels = Some(sentinels);
+        // Without the record the sink still works; only the counts are lost.
+        state.miss_record = MissRecord::new(&*self.host, zero_buf, sink_buf)
+            .inspect_err(|error| eprintln!("[nyxia-d3d12] va_miss unavailable: {error}"))
+            .ok();
         Ok(sentinels)
     }
 
@@ -849,12 +879,14 @@ impl GpuVaTableOwner {
     /// [`DeferredBufferReaper`] so `DeviceState::drop` drains them under its single quiesce pass.
     pub(crate) fn retire_all_for_device_drop(&self) {
         let mut to_retire = Vec::new();
+        let miss_record;
         {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if state.retired_for_drop {
                 return;
             }
             state.retired_for_drop = true;
+            miss_record = state.miss_record.take();
             if let Some(binding) = state.active_binding.take() {
                 to_retire.push((binding.table_buffer, binding.table_byte_size));
             }
@@ -863,10 +895,13 @@ impl GpuVaTableOwner {
             }
             if let Some(sentinels) = state.sentinels.take() {
                 to_retire.push((sentinels.zero_buf, VA_SENTINEL_ALLOC_BYTES));
-                to_retire.push((sentinels.sink_buf, VA_SENTINEL_ALLOC_BYTES));
+                to_retire.push((sentinels.sink_buf, VA_SINK_ALLOC_BYTES));
             }
             state.active_storage = None;
             state.shadow_safe_active_storage = None;
+        }
+        if let Some(record) = miss_record {
+            record.retire(&*self.host, &self.deferred_buffer_reaper);
         }
         for (buf_id, bytes) in to_retire {
             self.deferred_buffer_reaper

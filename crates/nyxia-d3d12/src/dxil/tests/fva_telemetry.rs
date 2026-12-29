@@ -790,7 +790,10 @@ fn dxil_fva_telemetry_disabled_is_byte_identical_and_zero_overhead() {
         .iter()
         .filter(|i| i.op == OP_FUNCTION && (i.ops[2] & FUNC_CONTROL_DONT_INLINE) != 0)
         .count();
-    assert_eq!(dont_inline_count, 1);
+    assert_eq!(
+        dont_inline_count, 2,
+        "the translate helper and its miss helper"
+    );
 
     let meta = parse_compute_spirv_meta_with_roots(&spv_default, Some(&rs.parameters));
     assert!(!meta.uses_unrooted_bda);
@@ -828,8 +831,9 @@ fn dxil_fva_telemetry_enabled_validates_and_matches_guards_with_and_without_stat
         .filter(|i| i.op == OP_FUNCTION && (i.ops[2] & FUNC_CONTROL_DONT_INLINE) != 0)
         .count();
     assert_eq!(
-        dont_inline_count, 3,
-        "expected guarded_phys_atomic_helper, guarded_fva_miss_sample_helper, and F_va"
+        dont_inline_count, 4,
+        "expected guarded_phys_atomic_helper, guarded_fva_miss_sample_helper, F_va and its miss \
+         helper"
     );
     assert!(
         insts.iter().any(|i| i.op == OP_CONVERT_U_TO_PTR),
@@ -1048,30 +1052,32 @@ fn dxil_fva_telemetry_skipped_for_non_va_and_unrooted_compute() {
     assert_eq!(meta_unrooted.bvh_telemetry_root_param, None);
 }
 
-/// Digests of the telemetry-off SPIR-V taken from the translator as it was before samples carried
-/// a shader tag and a site index. A deliberate change to untelemetered emission updates them.
+/// Digests of the telemetry-off SPIR-V, which sample tags and site indices do not touch. A
+/// deliberate change to untelemetered emission updates them.
 #[test]
 fn dxil_telemetry_off_spirv_is_unchanged_by_sample_tags() {
     let rs = uav_root_sig();
     let rs_sampler = uav_root_sig_with_static_sampler();
+    let mut got = Vec::new();
+    let mut want = Vec::new();
     for (name, dxbc, rs, expected) in [
         (
             "va_uav",
             build_minimal_va_dxbc(),
             Some(&rs),
-            "e1866dea78d04da4f0e717e3b0fa4ef611abf68b9accdbee43ab385deb0f5cc6",
+            "bd84aa9bbd96f4fc4f753ce79579466d2166ce94aa83aaf39ac09ae39560b54b",
         ),
         (
             "va_uav_sampler",
             build_minimal_va_dxbc(),
             Some(&rs_sampler),
-            "a3b28d7ab04d9b6c37c87a63d39ed84c3ce1428f41a66802bd08b96dbd6cc01d",
+            "155b32d5a31921cf41695f6e1f59cb3ff9b593c10bc2e098551f4750d8edb848",
         ),
         (
             "va_no_root",
             build_const_va_no_root_dxbc(),
             None,
-            "d7d426956bf93bfacbcd1ece990efb7a43ea3938a6e66f985f001cce25367993",
+            "9d4c4ab7a76b37a004e883c12a1ac3e75cc01a01f06c58c900a5c1f89a049fb7",
         ),
         (
             "no_va",
@@ -1089,8 +1095,10 @@ fn dxil_telemetry_off_spirv_is_unchanged_by_sample_tags() {
         .expect("compile")
         .words;
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        assert_eq!(blake3::hash(&bytes).to_hex().as_str(), expected, "{name}");
+        got.push((name, blake3::hash(&bytes).to_hex().to_string()));
+        want.push((name, expected.to_string()));
     }
+    assert_eq!(got, want);
 }
 
 #[test]
@@ -1141,8 +1149,9 @@ fn dxil_fva_samples_carry_the_shader_tag_and_numbered_call_sites() {
     // Calls of the four-argument helper number its sites from 1 in module order.
     let sites: Vec<u32> = insts
         .iter()
+        // The miss helper also takes four arguments; its last one is no constant.
         .filter(|i| i.op == OP_FUNCTION_CALL && i.ops.len() == 7)
-        .map(|i| constants[&i.ops[6]])
+        .filter_map(|i| constants.get(&i.ops[6]).copied())
         .collect();
     assert!(!sites.is_empty());
     assert_eq!(sites, (1..=sites.len() as u32).collect::<Vec<_>>());

@@ -12,7 +12,8 @@
 //!   [`FssmVaRewriteOutcome::NoOp`] with zero edits and zero root-signature augmentation.
 //! - **Shared `DontInline` VA helper (`F_va`)**: Emitted once per rewritten module (< 2,000 SPIR-V
 //!   words, pure 32-bit emulated 64-bit upper-bound binary search, zero `OpStore`, matching `#934`
-//!   and verified structurally by `va_table_guard.rs` without `OpName` matching).
+//!   and verified structurally by `va_table_guard.rs` without `OpName` matching). It calls a
+//!   second helper that counts every miss of a non-null address in the record past the sink.
 //! - **Unrooted FSSM `OpConvertUToPtr` / `OpBitcast` -> `PhysicalStorageBuffer` sites**:
 //!   - Loads (`OpLoad`): `F_va(va, access_bytes, false)` -> `zero_sentinel_bda + (va.lo & 0xFFF0)` on miss.
 //!   - Stores (`OpStore`): `F_va(va, access_bytes, true)` -> `sink_sentinel_bda + (va.lo & 0xFFF0)` on miss.
@@ -40,7 +41,10 @@ use crate::cmdlist::va_table::{
     VA_ENTRY_FLAG_WRITE_PROTECTED, VA_SENTINEL_OFFSET_MASK_16, VA_TABLE_SHADER_BINDING_DWORDS,
 };
 use crate::root_sig::RootParamMeta;
-use crate::rt_control::{FvaSamplePath, va_site_lines};
+use crate::rt_control::{
+    FvaSamplePath, VA_MISS_GRANULE_SHIFT, VA_MISS_READ_SLOTS_OFFSET, VA_MISS_RECORD_OFFSET,
+    VA_MISS_SLOTS, VA_MISS_WRITE_COUNT_OFFSET, VA_MISS_WRITE_SLOTS_OFFSET, va_site_lines,
+};
 
 use super::entry::parse_compute_spirv_meta_with_roots;
 use super::parse::{ParsedSpirvModule, parse_spirv_module_for_meta};
@@ -960,6 +964,118 @@ impl SpirvEditor {
     /// Emit one `DontInline` `guarded_phys_atomic_helper(u64 addr, u32 val, bool allowed) -> u32`
     /// matching Gantry's Device(1)/Relaxed(0) `OpAtomicIAdd` helper when the module does not
     /// already contain one (e.g. non-BVH FSSM compute shaders with `NYXIA_RT_BVH_TELEMETRY=1`).
+    /// `M(rec: uvec2, granule: u32, is_write: bool, miss: bool) -> u32`, the body of the DXIL
+    /// emitter's `emit_va_miss_helper`: when `miss`, count the access in the miss record at `rec`
+    /// and store the region it missed.
+    fn emit_va_miss_helper_fn(&mut self) -> u32 {
+        let ty_u32 = self.ty_u32;
+        let ty_v2u32 = self.ty_v2u32;
+        let ty_bool = self.ty_bool;
+        let ty_carry = self.ty_carry;
+        let ptr_psb_u32 = self.ensure_ptr_psb_u32();
+        let zero = self.get_u32_const(0);
+        let one = self.get_u32_const(1);
+        let two = self.get_u32_const(2);
+        let write_count = self.get_u32_const(VA_MISS_WRITE_COUNT_OFFSET);
+        let slot_mask = self.get_u32_const(VA_MISS_SLOTS - 1);
+        let read_slots = self.get_u32_const(VA_MISS_READ_SLOTS_OFFSET);
+        let write_slots = self.get_u32_const(VA_MISS_WRITE_SLOTS_OFFSET);
+        let ty_fn = self.ensure_fn_type(ty_u32, &[ty_v2u32, ty_u32, ty_bool, ty_bool]);
+
+        let fn_id = self.alloc();
+        let p_rec = self.alloc();
+        let p_granule = self.alloc();
+        let p_is_write = self.alloc();
+        let p_miss = self.alloc();
+        let lbl_entry = self.alloc();
+        let lbl_count = self.alloc();
+        let lbl_done = self.alloc();
+
+        let mut body = vec![
+            RawInst::fresh(OP_LABEL, &[lbl_entry]),
+            RawInst::fresh(OP_SELECTION_MERGE, &[lbl_done, 0]),
+            RawInst::fresh(OP_BRANCH_CONDITIONAL, &[p_miss, lbl_count, lbl_done]),
+            RawInst::fresh(OP_LABEL, &[lbl_count]),
+        ];
+        let value = |ed: &mut Self, body: &mut Vec<RawInst>, op: u32, ty: u32, args: &[u32]| {
+            let id = ed.alloc();
+            let mut operands = vec![ty, id];
+            operands.extend_from_slice(args);
+            body.push(RawInst::fresh(op, &operands));
+            id
+        };
+        let rec_lo = value(self, &mut body, OP_COMPOSITE_EXTRACT, ty_u32, &[p_rec, 0]);
+        let rec_hi = value(self, &mut body, OP_COMPOSITE_EXTRACT, ty_u32, &[p_rec, 1]);
+        // A `u32` pointer to `rec + off`.
+        let at = |ed: &mut Self, body: &mut Vec<RawInst>, off: u32| {
+            let sum = value(ed, body, OP_I_ADD_CARRY, ty_carry, &[rec_lo, off]);
+            let lo = value(ed, body, OP_COMPOSITE_EXTRACT, ty_u32, &[sum, 0]);
+            let carry = value(ed, body, OP_COMPOSITE_EXTRACT, ty_u32, &[sum, 1]);
+            let hi = value(ed, body, OP_I_ADD, ty_u32, &[rec_hi, carry]);
+            let addr = value(ed, body, OP_COMPOSITE_CONSTRUCT, ty_v2u32, &[lo, hi]);
+            value(ed, body, OP_BITCAST, ptr_psb_u32, &[addr])
+        };
+        let counter_off = value(
+            self,
+            &mut body,
+            OP_SELECT,
+            ty_u32,
+            &[p_is_write, write_count, zero],
+        );
+        let counter = at(self, &mut body, counter_off);
+        // Device scope, relaxed.
+        value(
+            self,
+            &mut body,
+            OP_ATOMIC_I_ADD,
+            ty_u32,
+            &[counter, one, zero, one],
+        );
+        let slot = value(
+            self,
+            &mut body,
+            OP_BITWISE_AND,
+            ty_u32,
+            &[p_granule, slot_mask],
+        );
+        let slot_bytes = value(self, &mut body, OP_SHIFT_LEFT_LOGICAL, ty_u32, &[slot, two]);
+        let array = value(
+            self,
+            &mut body,
+            OP_SELECT,
+            ty_u32,
+            &[p_is_write, write_slots, read_slots],
+        );
+        let slot_off = value(self, &mut body, OP_I_ADD, ty_u32, &[array, slot_bytes]);
+        let slot_ptr = at(self, &mut body, slot_off);
+        body.push(RawInst::fresh(
+            OP_STORE,
+            &[slot_ptr, p_granule, MEM_ACCESS_ALIGNED, 4],
+        ));
+        body.push(RawInst::fresh(OP_BRANCH, &[lbl_done]));
+        body.push(RawInst::fresh(OP_LABEL, &[lbl_done]));
+        body.push(RawInst::fresh(OP_RETURN_VALUE, &[zero]));
+
+        self.funcs.insert(
+            0,
+            RawFunc {
+                header: RawInst::fresh(
+                    OP_FUNCTION,
+                    &[ty_u32, fn_id, FUNC_CONTROL_DONT_INLINE, ty_fn],
+                ),
+                params: vec![
+                    RawInst::fresh(OP_FUNCTION_PARAMETER, &[ty_v2u32, p_rec]),
+                    RawInst::fresh(OP_FUNCTION_PARAMETER, &[ty_u32, p_granule]),
+                    RawInst::fresh(OP_FUNCTION_PARAMETER, &[ty_bool, p_is_write]),
+                    RawInst::fresh(OP_FUNCTION_PARAMETER, &[ty_bool, p_miss]),
+                ],
+                body,
+                end: RawInst::fresh(OP_FUNCTION_END, &[]),
+            },
+        );
+        fn_id
+    }
+
     fn emit_telem_atomic_helper_fn(&mut self) -> u32 {
         let ty_u32 = self.ty_u32;
         let ty_u64 = self.ensure_u64_type();
@@ -1454,8 +1570,8 @@ impl SpirvEditor {
     /// Emit the shared `DontInline` VA->BDA binary-search helper function (`F_va`), identical in
     /// structure to `#934` (`dxil/emit/va_translate.rs`), returning `(fn_id, helper_words_len)`.
     ///
-    /// When `fva_telem` is `None` (`NYXIA_RT_BVH_TELEMETRY=0`), emits zero extra instructions or
-    /// constants (100% byte-identical production SPIR-V). Otherwise the helper takes a fourth `u32`
+    /// When `fva_telem` is `None` (`NYXIA_RT_BVH_TELEMETRY=0`), emits no telemetry instructions or
+    /// constants. Otherwise the helper takes a fourth `u32`
     /// call-site argument and, guarded by `telem_bda != 0 && !final_ok`, increments `+64`
     /// (`fva_all_read_misses`), `+68` (`fva_wp_dropped_writes`), `+72`
     /// (`fva_write_misses_unmapped`) and `+76` (null reads), and samples non-zero misses.
@@ -1499,6 +1615,10 @@ impl SpirvEditor {
         } else {
             None
         };
+        let miss_fn = self.emit_va_miss_helper_fn();
+        let c_record = self.get_u32_const(VA_MISS_RECORD_OFFSET);
+        let c_granule_shift = self.get_u32_const(VA_MISS_GRANULE_SHIFT);
+        let c_granule_high = self.get_u32_const(32 - VA_MISS_GRANULE_SHIFT);
         let c_u32_0 = self.get_u32_const(0);
         let c_u32_1 = self.get_u32_const(1);
         let c_u32_5 = self.get_u32_const(5);
@@ -2351,6 +2471,78 @@ impl SpirvEditor {
                     kind_access,
                     do_sample,
                 ],
+            );
+        }
+        // Count the access when a non-null address did not translate and there is a sink.
+        {
+            let value = |ed: &mut Self, body: &mut Vec<RawInst>, op: u32, ty: u32, a: &[u32]| {
+                let id = ed.alloc();
+                let mut operands = vec![ty, id];
+                operands.extend_from_slice(a);
+                push(body, op, &operands);
+                id
+            };
+            let failed = value(self, &mut body, OP_LOGICAL_NOT, ty_bool, &[final_ok]);
+            let failed_nz = value(
+                self,
+                &mut body,
+                OP_LOGICAL_AND,
+                ty_bool,
+                &[failed, guest_nz],
+            );
+            let sink_or = value(self, &mut body, OP_BITWISE_OR, ty_u32, &[sink_lo, sink_hi]);
+            let sink_nz = value(
+                self,
+                &mut body,
+                OP_I_NOT_EQUAL,
+                ty_bool,
+                &[sink_or, c_u32_0],
+            );
+            let miss = value(
+                self,
+                &mut body,
+                OP_LOGICAL_AND,
+                ty_bool,
+                &[failed_nz, sink_nz],
+            );
+            let sum = value(
+                self,
+                &mut body,
+                OP_I_ADD_CARRY,
+                ty_carry,
+                &[sink_lo, c_record],
+            );
+            let rec_lo = value(self, &mut body, OP_COMPOSITE_EXTRACT, ty_u32, &[sum, 0]);
+            let carry = value(self, &mut body, OP_COMPOSITE_EXTRACT, ty_u32, &[sum, 1]);
+            let rec_hi = value(self, &mut body, OP_I_ADD, ty_u32, &[sink_hi, carry]);
+            let rec = value(
+                self,
+                &mut body,
+                OP_COMPOSITE_CONSTRUCT,
+                ty_v2u32,
+                &[rec_lo, rec_hi],
+            );
+            let low = value(
+                self,
+                &mut body,
+                OP_SHIFT_RIGHT_LOGICAL,
+                ty_u32,
+                &[guest_lo, c_granule_shift],
+            );
+            let high = value(
+                self,
+                &mut body,
+                OP_SHIFT_LEFT_LOGICAL,
+                ty_u32,
+                &[guest_hi, c_granule_high],
+            );
+            let granule = value(self, &mut body, OP_BITWISE_OR, ty_u32, &[low, high]);
+            value(
+                self,
+                &mut body,
+                OP_FUNCTION_CALL,
+                ty_u32,
+                &[miss_fn, rec, granule, p_is_write, miss],
             );
         }
         let res = self.alloc();

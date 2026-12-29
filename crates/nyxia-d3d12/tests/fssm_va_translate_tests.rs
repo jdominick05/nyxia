@@ -2965,8 +2965,9 @@ fn unrooted_builder_isa() -> Vec<u32> {
     isa
 }
 
-/// Digests of the VA rewrite's output with telemetry off, taken before FSSM miss samples existed.
-/// A change here means shaders compiled without telemetry are no longer what they were.
+/// Digests of the VA rewrite's output with telemetry off, taken when the translate helper started
+/// counting misses. A change here means shaders compiled without telemetry are no longer what they
+/// were: miss samples add nothing to them.
 #[test]
 fn fssm_telemetry_off_spirv_is_unchanged_by_miss_samples() {
     let digest = |words: &[u32]| blake3::hash(&words_to_bytes(words)).to_hex().to_string();
@@ -3014,27 +3015,27 @@ fn fssm_telemetry_off_spirv_is_unchanged_by_miss_samples() {
     let want = [
         (
             "synthetic",
-            "cca0625afce5d072087f4381c6db1861441cdabbe69abf76d9b42cf1529b27c4",
+            "67f42d0caec90a7f8de703fb7a7c21708772a247bc0168af144fc39f37a9778f",
         ),
         (
             "synthetic_sampler_chain",
-            "68f2beb8348ad57a2df6b5f5c7b2c6c13c63f162d70d2348d1a65077e6c5e202",
+            "7d4b054e38b53a99d84103f281ee579f563346ae87ed5b03cc59162783b3cebe",
         ),
         (
             "synthetic_chain",
-            "13dcc1a6065536b52b543c4e8b33e5a611b3bc5fbc3ebe36452c379004b9a691",
+            "0756cfcaaa73586a295307b4740ad34a0be978132fabe33076c8a7200cab52c1",
         ),
         (
             "split_clone",
-            "5f817fd560e97b851e2a6fe6c947b6e41af83bb4b82f6ab9559b4c0b799854b3",
+            "dc60a79dc11ff9a432a36e2d4a10a288fb91d2c43bf5f675070fa0ef4f22031c",
         ),
         (
             "builder",
-            "e41f91b5ccb3473c9ade1d0a9c9a21de3fcd8ceb42e6040f5c0b7c03e92886ad",
+            "7920c13ab0c3b558d8d7145826aa14f8dec49451470c0fdefbbe57573e7f5ac5",
         ),
         (
             "bvh64",
-            "98b01069a5fa3e0ed43604d9d025b6b4c528d4cb7c52090b20097a76f5133c8a",
+            "718038db8d08c68db4e5fa8b7a0eaa4de15623f3dbb6c1f29898ae9c91d47800",
         ),
     ];
     let got: Vec<(&str, &str)> = got.iter().map(|(n, d)| (*n, d.as_str())).collect();
@@ -3086,10 +3087,12 @@ fn fssm_miss_samples_carry_the_shader_tag_and_numbered_call_sites() {
             .map(|(_, ops)| (ops[1], ops[2]))
             .collect();
         assert!(constants.values().any(|&v| v == tag), "{name}: shader tag");
-        // The translate helper is the one function taking `(uvec2, u32, bool, u32)`.
+        // The translate helper is the one function taking `(uvec2, u32, bool, u32)` whose last
+        // argument is a constant: the miss helper also takes four.
         let calls: Vec<&[u32]> = insts
             .iter()
             .filter(|(op, ops)| *op == OP_FUNCTION_CALL && ops.len() == 7)
+            .filter(|(_, ops)| constants.contains_key(&ops[6]))
             .map(|(_, ops)| ops.as_slice())
             .collect();
         let helper = calls.first().expect("a site-numbered call")[2];
@@ -3312,4 +3315,250 @@ fn a_sampled_ray_records_the_node_bytes_at_the_translated_address() {
         .collect();
     assert_ne!(step.shader_tag, 0);
     assert_eq!(miss_tags.into_iter().collect::<Vec<_>>(), [step.shader_tag]);
+}
+
+/// A load through one guest VA and a store through another, both from the root UAV.
+fn load_here_store_there() -> (Vec<u32>, NyrsRootSignature) {
+    let mut isa = Vec::new();
+    isa.push(0x7E02_0280); // v_mov_b32 v1, 0
+    isa.extend_from_slice(&enc_mubuf_load(2, 1, 0, 0));
+    isa.extend_from_slice(&enc_mubuf_load(3, 1, 0, 4));
+    isa.extend_from_slice(&enc_mubuf_load(6, 1, 0, 8));
+    isa.extend_from_slice(&enc_mubuf_load(7, 1, 0, 12));
+    isa.extend_from_slice(&enc_global_load_dword(4, 2, 0));
+    isa.extend_from_slice(&enc_global_store_dword(6, 4, 0));
+    isa.push(S_ENDPGM);
+    let rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }],
+        static_samplers: Vec::new(),
+    };
+    let (dxbc, dxil) = build_fssm_compute_dxbc(&isa, 1, 4, &[(0, 4, 0, 0)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse dxbc");
+    let words =
+        compile_nobc_fssm_to_spirv_with_meta(&container, &dxil, ShaderStage::Compute, Some(&rs))
+            .expect("compile")
+            .words;
+    (words, rs)
+}
+
+#[test]
+fn translate_helper_records_the_accesses_that_miss() {
+    use nyxia_d3d12::cmdlist::va_table::{VA_ENTRY_FLAG_WRITE_PROTECTED, VaTableEntry};
+    use spirv_interp::MissRecord;
+    use std::collections::BTreeMap;
+
+    let (words, _) = load_here_store_there();
+    validate_spirv_if_available("va_miss_record", &words);
+
+    const GUEST: u64 = 0x0000_0009_0000_0000;
+    const HOST: u64 = 0x0000_0020_0000_0000;
+    const UAV: u64 = 0x0000_0001_0000_0000;
+    const TABLE: u64 = 0x0000_0002_0000_0000;
+    const ZERO: u64 = 0x0000_0003_0000_0000;
+    const SINK: u64 = 0x0000_0003_8000_0000;
+    // Unmapped: regions 0x12_3456 (slot 0x56) and 0x9_0001 (slot 1).
+    const FAR: u64 = 0x0000_0012_3456_7890;
+    const PAST: u64 = GUEST + 0x1_0000;
+
+    let run = |load: u64, store: u64, flags: u64, sink: u64| {
+        let mut memory = BTreeMap::new();
+        let mut put = |address: u64, values: &[u32]| {
+            for (i, &value) in (0u64..).zip(values) {
+                memory.insert(address + 4 * i, value);
+            }
+        };
+        let entry = VaTableEntry {
+            guest_va_start: GUEST,
+            byte_len: 0x1000,
+            host_bda_start: HOST,
+            flags,
+        };
+        let entry: Vec<u32> = entry
+            .to_le_bytes()
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        put(TABLE, &entry);
+        put(
+            UAV,
+            &[
+                load as u32,
+                (load >> 32) as u32,
+                store as u32,
+                (store >> 32) as u32,
+            ],
+        );
+        let push: [u32; 12] = [
+            UAV as u32,
+            (UAV >> 32) as u32,
+            4096,
+            0,
+            TABLE as u32,
+            (TABLE >> 32) as u32,
+            1,
+            0,
+            ZERO as u32,
+            (ZERO >> 32) as u32,
+            sink as u32,
+            (sink >> 32) as u32,
+        ];
+        spirv_interp::run(&words, &push, &mut memory);
+        spirv_interp::miss_record(&memory, sink)
+    };
+    let untouched = MissRecord::default();
+    let read_far = MissRecord {
+        reads: 1,
+        read_regions: vec![(0x56, 0x12_3456)],
+        ..MissRecord::default()
+    };
+    let write_past = MissRecord {
+        writes: 1,
+        write_regions: vec![(1, 0x9_0001)],
+        ..MissRecord::default()
+    };
+
+    assert_eq!(run(GUEST + 0x40, GUEST + 0x80, 0, SINK), untouched, "hit");
+    assert_eq!(run(0, 0, 0, SINK), untouched, "null address");
+    assert_eq!(run(FAR, GUEST + 0x80, 0, SINK), read_far, "read miss");
+    assert_eq!(run(GUEST + 0x40, PAST, 0, SINK), write_past, "write miss");
+    assert_eq!(
+        run(
+            GUEST + 0x40,
+            GUEST + 0x80,
+            VA_ENTRY_FLAG_WRITE_PROTECTED,
+            SINK
+        ),
+        MissRecord {
+            writes: 1,
+            write_regions: vec![(0, 0x9_0000)],
+            ..MissRecord::default()
+        },
+        "a write-protected store is a write miss"
+    );
+    assert_eq!(run(FAR, PAST, 0, 0), untouched, "without a sink");
+}
+
+/// The miss helper writes through its argument, so the analysis accepts it only in the exact form
+/// the rewrite emits, called by the translate helper with the record past the sink.
+#[test]
+fn a_tampered_miss_helper_is_refused() {
+    const OP_UNDEF: u32 = 1;
+    const OP_SHIFT_LEFT_LOGICAL: u32 = 196;
+    const OP_ATOMIC_I_ADD: u32 = 234;
+    const OP_RETURN: u32 = 253;
+
+    let (words, rs) = load_here_store_there();
+    let meta = parse_compute_spirv_meta_with_roots(&words, Some(&rs.parameters));
+    assert!(!meta.uses_unrooted_bda, "{meta:?}");
+    assert!(meta.uses_va_translated_bda, "{meta:?}");
+
+    // `(offset, opcode, operands)` of every instruction.
+    let mut insts = Vec::new();
+    let mut at = 5;
+    while at < words.len() {
+        let count = (words[at] >> 16) as usize;
+        insts.push((at, words[at] & 0xFFFF, words[at + 1..at + count].to_vec()));
+        at += count;
+    }
+    // The miss helper is the only function with an atomic, this shader having none of its own.
+    let atomic = insts
+        .iter()
+        .position(|i| i.1 == OP_ATOMIC_I_ADD)
+        .expect("atomic");
+    let start = insts[..atomic]
+        .iter()
+        .rposition(|i| i.1 == OP_FUNCTION)
+        .expect("function");
+    let (miss_fn, miss_ret) = (insts[start].2[1], insts[start].2[0]);
+    let params: Vec<(u32, u32)> = insts[start + 1..start + 5]
+        .iter()
+        .map(|i| (i.2[0], i.2[1]))
+        .collect();
+    let bound = words[3];
+
+    let mut tampered = Vec::new();
+
+    // Called from `main`, with an address of the caller's own choosing.
+    let mut called = words.clone();
+    let first_function = insts
+        .iter()
+        .find(|i| i.1 == OP_FUNCTION)
+        .expect("function")
+        .0;
+    let main_return = insts
+        .iter()
+        .rfind(|i| i.1 == OP_RETURN)
+        .expect("main returns")
+        .0;
+    let mut call = Vec::new();
+    emit_inst(
+        &mut call,
+        OP_FUNCTION_CALL,
+        &[
+            miss_ret,
+            bound + 3,
+            miss_fn,
+            bound,
+            bound + 1,
+            bound + 2,
+            bound + 2,
+        ],
+    );
+    called.splice(main_return..main_return, call);
+    let mut undefs = Vec::new();
+    for (i, &(ty, _)) in (0u32..).zip(&params[..3]) {
+        emit_inst(&mut undefs, OP_UNDEF, &[ty, bound + i]);
+    }
+    called.splice(first_function..first_function, undefs);
+    called[3] = bound + 4;
+    tampered.push(("called_from_main", called));
+
+    let mut address = words.clone();
+    let constant = insts
+        .iter()
+        .find(|i| {
+            i.1 == OP_CONSTANT
+                && i.2.len() == 3
+                && i.2[2] == nyxia_d3d12::rt_control::VA_MISS_RECORD_OFFSET
+        })
+        .expect("record offset");
+    address[constant.0 + 3] += 4;
+    tampered.push(("other_record_address", address));
+
+    let mut unmasked = words.clone();
+    let shift = insts[start..]
+        .iter()
+        .find(|i| i.1 == OP_SHIFT_LEFT_LOGICAL)
+        .expect("slot bytes");
+    unmasked[shift.0 + 3] = params[1].1;
+    tampered.push(("unmasked_slot", unmasked));
+
+    // Called even without a sink: `is_write` in place of the guarded condition.
+    let mut unguarded = words.clone();
+    let call = insts
+        .iter()
+        .find(|i| i.1 == OP_FUNCTION_CALL && i.2[2] == miss_fn)
+        .expect("miss call");
+    unguarded[call.0 + 7] = call.2[5];
+    tampered.push(("no_sink_guard", unguarded));
+
+    let mut twice = words.clone();
+    let (offset, _, operands) = &insts[atomic];
+    let mut second = operands.clone();
+    second[1] = bound;
+    let mut inst = Vec::new();
+    emit_inst(&mut inst, OP_ATOMIC_I_ADD, &second);
+    let after = offset + inst.len();
+    twice.splice(after..after, inst);
+    twice[3] = bound + 1;
+    tampered.push(("second_atomic", twice));
+
+    for (label, module) in tampered {
+        validate_spirv_if_available(label, &module);
+        let meta = parse_compute_spirv_meta_with_roots(&module, Some(&rs.parameters));
+        assert!(meta.uses_unrooted_bda, "{label}: {meta:?}");
+    }
 }
