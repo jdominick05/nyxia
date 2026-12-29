@@ -243,6 +243,8 @@ impl UploadPreparePool {
         if job_count == 0 {
             return Vec::new();
         }
+        // Jobs run on this thread keep their own categories; the rest, waiting included, is this.
+        let _cost = crate::frame_cost::scope(crate::frame_cost::Category::TexturePrepare);
         let effective_workers = worker_count.min(self.max_workers).min(job_count).max(1);
         if effective_workers <= 1 || self.shutdown.load(Ordering::Acquire) {
             return jobs

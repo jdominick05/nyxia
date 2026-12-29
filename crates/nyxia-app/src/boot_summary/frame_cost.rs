@@ -56,6 +56,12 @@ pub(crate) struct SlowFrameSummary {
     pub(crate) other_threads_ms: CategoryMap,
     pub(crate) gpu_waits_ms: CategoryMap,
     pub(crate) submits: u64,
+    /// Host command lists created, each with a command pool.
+    #[serde(default)]
+    pub(crate) lists_created: u64,
+    /// Begins of an already submitted list.
+    #[serde(default)]
+    pub(crate) lists_rebegun: u64,
     pub(crate) shadow_mb_hashed: f64,
     /// Hard page faults of the whole process during the frame.
     #[serde(default)]
@@ -150,6 +156,8 @@ fn slow_frame(f: &SlowFrame) -> SlowFrameSummary {
             .map(|(name, ms)| ((*name).to_string(), *ms))
             .collect(),
         submits: f.submits,
+        lists_created: f.lists_created,
+        lists_rebegun: f.lists_rebegun,
         shadow_mb_hashed: f.shadow_mb_hashed,
         hard_faults: f.hard_faults,
         present_thread_changed: f.thread_moved,
@@ -161,13 +169,13 @@ fn slow_frame(f: &SlowFrame) -> SlowFrameSummary {
 
 impl FrameCostSummary {
     pub(crate) fn from_snapshot(s: &Snapshot, snapshot: SummarySnapshot) -> Self {
-        let diagnostics: CategoryMs = std::array::from_fn(|i| {
+        let diagnostics = CategoryMs(std::array::from_fn(|i| {
             if Category::ALL[i].is_diagnostic() {
                 s.total[i] + s.other_total[i]
             } else {
                 0.0
             }
-        });
+        }));
         Self {
             snapshot,
             limit_ms: s.limit_ms,
