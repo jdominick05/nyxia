@@ -939,6 +939,68 @@ fn direct_present_stop_requested_returns_device_removed() {
 }
 
 #[test]
+fn direct_present_after_exit_request_succeeds_without_gpu_work() {
+    let (host, dyn_host) = host_pair(ReadbackFaults::default());
+    let sink = Arc::new(FrameSink::new());
+    let _rb = sink.acquire_continuous_readback();
+    let queue = make_queue(Arc::clone(&dyn_host));
+    queue.set_frame_sink(Some(Arc::clone(&sink)));
+    let res = make_texture_resource(
+        &host,
+        &dyn_host,
+        4,
+        4,
+        Format::R8G8B8A8Unorm,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        1,
+        3,
+        None,
+    );
+    let factory = create_dxgi_factory4(Arc::clone(&dyn_host), Arc::clone(&sink), 0);
+    let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
+        width: 8,
+        height: 4,
+        format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        buffer_count: 2,
+        ..Default::default()
+    };
+    let mut sc_raw: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `factory` and `queue` are live and valid.
+    let hr = unsafe {
+        ((*factory.vtbl).create_swap_chain_for_hwnd)(
+            factory.as_void_ptr(),
+            queue.as_void_ptr(),
+            std::ptr::null_mut(),
+            &sc_desc,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            &mut sc_raw,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    // SAFETY: `sc_raw` was just returned with refcount 1.
+    let sc = unsafe { ComPtr::<IDXGISwapChain3>::from_raw_owned(sc_raw.cast::<IDXGISwapChain3>()) };
+    // SAFETY: `sc` is live and valid.
+    let present = || unsafe { ((*sc.vtbl).present)(sc.as_void_ptr(), 0, 0) };
+
+    // The lost-device latch read by `is_quiet_exit` is process-wide; only this test touches it.
+    nyxia_d3d12::frame_cost::begin_session();
+    sink.request_exit();
+    assert_eq!(queue.present_resource(&res), S_OK);
+    assert_eq!(present(), S_OK);
+    assert_eq!(sink.frame_count(), 0);
+    assert_eq!(queue.presented_frame_count(), 0);
+    assert_eq!(host.submits.load(Ordering::SeqCst), 0);
+    assert_eq!(host.total_readback_allocations(), 0);
+
+    nyxia_d3d12::frame_cost::note_device_lost();
+    assert_eq!(queue.present_resource(&res), DXGI_ERROR_DEVICE_REMOVED);
+    assert_eq!(present(), DXGI_ERROR_DEVICE_REMOVED);
+    nyxia_d3d12::frame_cost::begin_session();
+}
+
+#[test]
 fn direct_present_rejects_invalid_resources() {
     let (host, dyn_host) = host_pair(ReadbackFaults::default());
     let sink = Arc::new(FrameSink::new());

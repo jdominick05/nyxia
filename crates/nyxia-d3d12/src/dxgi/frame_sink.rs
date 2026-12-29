@@ -81,6 +81,27 @@ pub enum FrameSinkMilestone {
 type FrameSinkMilestoneObserver = Arc<dyn Fn(FrameSinkMilestone, Instant) + Send + Sync>;
 type FrameSinkPresentObserver = Arc<dyn Fn(u64, Instant) + Send + Sync>;
 
+/// Pause taken by a `Present` that does no GPU work, so the guest's frame loop does not spin
+/// while the session closes.
+pub(crate) const QUIET_PRESENT_PACE: Duration = Duration::from_millis(16);
+
+/// The OS thread id, as `[nyxia-veh]` lines print it (`0` off Windows).
+fn current_os_thread_id() -> u32 {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThreadId() -> u32;
+        }
+        // SAFETY: `GetCurrentThreadId` takes no arguments and cannot fail.
+        unsafe { GetCurrentThreadId() }
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
 pub(super) struct FrameSinkInner {
     latest: Option<PresentedFrame>,
     count: u64,
@@ -108,6 +129,7 @@ pub struct FrameSink {
     cv: Condvar,
     stop_requested: AtomicBool,
     exit_requested: AtomicBool,
+    present_after_exit_logged: AtomicBool,
     readback_demand: AtomicU8,
 }
 
@@ -145,6 +167,7 @@ impl FrameSink {
             cv: Condvar::new(),
             stop_requested: AtomicBool::new(false),
             exit_requested: AtomicBool::new(false),
+            present_after_exit_logged: AtomicBool::new(false),
             readback_demand: AtomicU8::new(0),
         }
     }
@@ -523,6 +546,31 @@ impl FrameSink {
     #[must_use]
     pub fn is_exit_requested(&self) -> bool {
         self.exit_requested.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` while the calls a render loop makes must not fail because the session is
+    /// closing: an exit was requested and the GPU has not reported a lost device.
+    ///
+    /// Present then succeeds without GPU work and `ExecuteCommandLists` submits nothing. Queue,
+    /// fence and command list `Close`/`Reset` calls still reach the host, and only a closed
+    /// session's refusal is hidden: every other failure is reported. Create calls still fail. A plain stop
+    /// (window closed, timeout, guest exit) and a real device loss keep reporting failures.
+    #[must_use]
+    pub fn is_quiet_exit(&self) -> bool {
+        self.is_exit_requested() && !crate::frame_cost::device_lost()
+    }
+
+    /// Print one line for the first `Present` after an exit request, naming the calling thread.
+    pub(crate) fn note_present_after_exit(&self) {
+        if !self.is_exit_requested() || self.present_after_exit_logged.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        eprintln!(
+            "[nyxia-d3d12] first Present after exit request tid={} quiet={}",
+            current_os_thread_id(),
+            self.is_quiet_exit()
+        );
     }
 
     /// Publish a newly presented frame and wake any waiting consumers.

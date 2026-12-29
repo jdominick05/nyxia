@@ -52,6 +52,23 @@ pub struct SwapChainState {
 }
 
 impl SwapChainState {
+    /// `Present` for a quiet exit: no GPU work and no frame counted, but the back buffer index
+    /// still moves so the guest's buffer rotation stays consistent.
+    fn skip_present(&self) {
+        let count = self
+            .inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .buffers
+            .len() as u32;
+        if count != 0 {
+            let idx = self.current_index.load(Ordering::Acquire);
+            self.current_index
+                .store((idx + 1) % count, Ordering::Release);
+        }
+        std::thread::sleep(super::QUIET_PRESENT_PACE);
+    }
+
     fn ensure_readback_flusher(&self) {
         let flusher = {
             let mut guard = self
@@ -283,6 +300,11 @@ unsafe extern "win64" fn swap_chain_present(
         return E_INVALIDARG;
     };
     let sink = &sc.state.frame_sink;
+    sink.note_present_after_exit();
+    if sink.is_quiet_exit() {
+        sc.state.skip_present();
+        return S_OK;
+    }
     if sink.is_stop_requested() {
         return DXGI_ERROR_DEVICE_REMOVED;
     }

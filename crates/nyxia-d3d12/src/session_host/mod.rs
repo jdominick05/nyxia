@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(doc)]
 use gantry_host_api::MappedRange;
 use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features};
-use gantry_host_api::{BufferId, GpuError, GpuResult, HostGpu, HostToken};
+use gantry_host_api::{BufferId, FenceId, GpuError, GpuResult, HostGpu, HostToken};
 
 mod counters;
 mod host_gpu_impl;
@@ -25,6 +25,19 @@ use counters::ResourceTracker;
 use crate::frame_cost::{self, gpu::GpuTimer};
 pub(crate) use counters::estimate_texture_bytes;
 pub use counters::{ResourceCounterSnapshot, SessionHostResourceStats};
+
+/// Whether `error`, returned by a call on `host`, can only be a closed session's refusal.
+///
+/// The kind alone does not say so: a live host's loss, or a queue that failed for another reason,
+/// is `DeviceLost` too. So the host is asked about a fence that cannot exist: a closed
+/// [`SessionHostGpu`] refuses every call with `DeviceLost`, a live host answers otherwise.
+pub(crate) fn refused_by_closed_session(host: &dyn HostGpu, error: &GpuError) -> bool {
+    matches!(error, GpuError::DeviceLost)
+        && matches!(
+            host.fence_value(FenceId::new(u32::MAX, u32::MAX)),
+            Err(GpuError::DeviceLost)
+        )
+}
 
 /// Most `session_host closed` lines printed per session.
 const MAX_CLOSED_CALL_LINES: u64 = 8;
