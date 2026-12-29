@@ -60,6 +60,7 @@ mod renderdoc;
 pub mod resource;
 pub mod root_sig;
 pub mod root_sig_container;
+pub(crate) mod root_sig_host;
 pub mod rt_control;
 pub mod session_host;
 pub mod shader;

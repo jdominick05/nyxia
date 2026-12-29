@@ -36,6 +36,7 @@ use crate::host_handle::OwnedRootSignature;
 use crate::mem_ledger::PendingBlobCharge;
 use crate::pipeline::{GraphicsSpirvMeta, parse_graphics_spirv_meta_with_roots};
 use crate::root_sig::NyrsRootSignature;
+use crate::root_sig_host::{STAGE_ROOT_OVERLAP_REFUSAL_ERROR, prepare_root_sig_for_stage};
 use crate::shader::{ParamWidthsSpec, ShaderCompileOptions};
 use crate::spirv_module::SpirvModule;
 use crate::trace::{
@@ -187,6 +188,47 @@ pub(crate) fn translate_graphics_with_stage(
         crate::nobc_fssm::fssm_f32_denorm_mode_override(),
         ctx.host.features().shader_denorm_flush_to_zero_float32,
     );
+    let visibilities = base_owner.and_then(|owner| owner.visibilities());
+    let ps_rs_meta = match ps_bytes {
+        Some(bytes) => {
+            match prepare_root_sig_for_stage(bytes, ShaderStage::Fragment, rs_meta, visibilities) {
+                Ok(rs) => Some(rs),
+                Err(_) => {
+                    emit_diag(
+                        ordinal,
+                        trace_on.then(Instant::now),
+                        PsoTraceStage::Pixel,
+                        false,
+                        PsoFailureCategory::UnsupportedShader,
+                        STAGE_ROOT_OVERLAP_REFUSAL_ERROR,
+                    );
+                    return Err((
+                        PsoTraceStage::Pixel,
+                        GpuError::InvalidArgument(STAGE_ROOT_OVERLAP_REFUSAL_ERROR),
+                    ));
+                }
+            }
+        }
+        None => None,
+    };
+    let vs_rs_meta =
+        match prepare_root_sig_for_stage(vs_bytes, ShaderStage::Vertex, rs_meta, visibilities) {
+            Ok(rs) => rs,
+            Err(_) => {
+                emit_diag(
+                    ordinal,
+                    trace_on.then(Instant::now),
+                    PsoTraceStage::Vertex,
+                    false,
+                    PsoFailureCategory::UnsupportedShader,
+                    STAGE_ROOT_OVERLAP_REFUSAL_ERROR,
+                );
+                return Err((
+                    PsoTraceStage::Vertex,
+                    GpuError::InvalidArgument(STAGE_ROOT_OVERLAP_REFUSAL_ERROR),
+                ));
+            }
+        };
 
     // Compile PS first (when present) so VS receives exact `force_sampler_table` and a
     // non-overlapping `inline_sampler_base_offset`. When PS is cold, peek VS widths first
@@ -198,13 +240,13 @@ pub(crate) fn translate_graphics_with_stage(
     let mut ps_duration_us = None;
     let mut ps_cache_hit = false;
     let mut ps_initial_pw = None;
-    if let Some(ps_bytes) = ps_bytes {
+    if let (Some(ps_bytes), Some(ps_rs)) = (ps_bytes, ps_rs_meta.as_deref()) {
         ps_initial_pw = peek_paired_ps_param_widths(
             &ctx.shader_cache,
             vs_bytes,
             ShaderStage::Vertex,
             ps_bytes,
-            rs_meta,
+            ps_rs,
             f32_denorm_mode,
         );
         let ps_initial_opts = ShaderCompileOptions {
@@ -218,7 +260,7 @@ pub(crate) fn translate_graphics_with_stage(
             .get_or_compile_with_root_options_and_budget(
                 ps_bytes,
                 ShaderStage::Fragment,
-                Some(rs_meta),
+                Some(ps_rs),
                 ps_initial_opts,
                 max_spirv_words,
             ) {
@@ -293,7 +335,7 @@ pub(crate) fn translate_graphics_with_stage(
         .get_or_compile_with_root_options_and_budget(
             vs_bytes,
             ShaderStage::Vertex,
-            Some(rs_meta),
+            Some(vs_rs_meta.as_ref()),
             vs_opts,
             max_spirv_words,
         ) {
@@ -374,7 +416,7 @@ pub(crate) fn translate_graphics_with_stage(
         None
     };
 
-    if let Some(ps_bytes) = ps_bytes
+    if let (Some(ps_bytes), Some(ps_rs)) = (ps_bytes, ps_rs_meta.as_deref())
         && (retry_force_sampler || retry_param_widths.is_some())
     {
         let ps_retry_started = trace_on.then(Instant::now);
@@ -390,7 +432,7 @@ pub(crate) fn translate_graphics_with_stage(
             .get_or_compile_with_root_options_and_budget(
                 ps_bytes,
                 ShaderStage::Fragment,
-                Some(rs_meta),
+                Some(ps_rs),
                 ps_retry_opts,
                 max_spirv_words,
             ) {
@@ -487,6 +529,7 @@ pub(crate) fn translate_graphics_with_stage(
             &ctx.inline_sampler_root_sigs,
             base_root_signature,
             rs_meta,
+            base_owner.and_then(|owner| owner.visibilities()),
             &combined_inline_samplers,
         ) {
             Ok(resolved) => resolved,

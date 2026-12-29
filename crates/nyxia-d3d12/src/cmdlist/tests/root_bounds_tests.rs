@@ -603,7 +603,7 @@ fn xbox_guarded_mutating_psb_bitcast_gate_matrix_and_provenance_reset() {
         ],
         static_samplers: Vec::new(),
     };
-    let rs_id = rs_meta.create_on_host(&*host_dyn).expect("rs");
+    let rs_id = crate::root_sig_host::create_on_host(&rs_meta, &*host_dyn).expect("rs");
     let rs_com = new_root_signature(
         Arc::clone(&host_dyn),
         rs_id,

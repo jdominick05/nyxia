@@ -279,6 +279,49 @@ pub(crate) fn root_signature_content_digest(
     *hasher.finalize().as_bytes()
 }
 
+/// Content digest of an effective root signature that additionally hashes normalized per-parameter
+/// and per-static-sampler shader visibilities ONLY when `rs` holds a stage-disjoint register
+/// duplicate.
+///
+/// Signatures without a stage-disjoint duplicate return the exact [`root_signature_content_digest`]
+/// so existing `.pipeline_usage.bin` history entries remain warm. Signatures that do hold a
+/// stage-disjoint duplicate use a distinct key domain and include the normalized visibility table
+/// so two layouts that differ only in which stage owns a duplicated register never alias.
+#[must_use]
+pub(crate) fn root_signature_content_digest_with_visibilities(
+    rs: &crate::root_sig::NyrsRootSignature,
+    encoded_layout: &[u8],
+    inline_samplers: &[InlineStaticSampler],
+    visibilities: Option<&crate::root_sig_host::RootSignatureVisibilities>,
+) -> [u8; 32] {
+    if !crate::root_sig_host::has_stage_disjoint_duplicate(rs, visibilities) {
+        return root_signature_content_digest(encoded_layout, inline_samplers);
+    }
+    let Some(vis) = visibilities else {
+        return root_signature_content_digest(encoded_layout, inline_samplers);
+    };
+    let mut hasher =
+        blake3::Hasher::new_derive_key("nyxia pipeline usage v1 root signature visibilities");
+    hasher.update(&(encoded_layout.len() as u64).to_le_bytes());
+    hasher.update(encoded_layout);
+    hasher.update(&(inline_samplers.len() as u64).to_le_bytes());
+    for sampler in inline_samplers {
+        for word in sampler.words {
+            hasher.update(&word.to_le_bytes());
+        }
+        hasher.update(&[u8::from(sampler.is_compare)]);
+    }
+    hasher.update(&(rs.parameters.len() as u64).to_le_bytes());
+    for i in 0..rs.parameters.len() {
+        hasher.update(&vis.param(i).to_le_bytes());
+    }
+    hasher.update(&(rs.static_samplers.len() as u64).to_le_bytes());
+    for i in 0..rs.static_samplers.len() {
+        hasher.update(&vis.static_sampler(i).to_le_bytes());
+    }
+    *hasher.finalize().as_bytes()
+}
+
 // ---------------------------------------------------------------------------------------------
 // File format
 // ---------------------------------------------------------------------------------------------
