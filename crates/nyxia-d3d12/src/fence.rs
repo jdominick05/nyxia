@@ -22,6 +22,7 @@ use crate::com::{
     IID_ID3D12DEVICE_CHILD, IID_ID3D12FENCE, IID_ID3D12OBJECT, IID_ID3D12PAGEABLE, IUnknownVtbl,
     S_OK, unknown_vtbl,
 };
+use crate::exports::refused_by_quiet_exit;
 
 /// `IID_ID3D12Fence1` (`{433685fe-e22b-4ca0-a8db-b5b4f4dd0e4a}`).
 const IID_ID3D12FENCE1: GUID = GUID::new(
@@ -828,7 +829,14 @@ unsafe extern "win64" fn fence_get_completed_value(this: *mut c_void) -> u64 {
         "fence_get_completed_value",
         obj.state.is_mirror_exposed(),
     )
-    .unwrap_or(0);
+    .unwrap_or_else(|error| {
+        // A closed session must not make the value go backwards for a guest that keeps polling.
+        if refused_by_quiet_exit(obj.state.host.as_ref(), &error) {
+            obj.state.mirror.completed.0.load(Ordering::Acquire)
+        } else {
+            0
+        }
+    });
     let cpu = obj.state.cpu_value.load(Ordering::Acquire);
     let v = gpu.max(cpu);
     crate::cmdlist::flush_ready_b4g4r4a4_readbacks(&obj.state.host);
@@ -911,6 +919,7 @@ unsafe extern "win64" fn fence_signal(this: *mut c_void, value: u64) -> HRESULT 
     }
     match obj.state.host.signal_fence(obj.state.id, value) {
         Ok(()) | Err(GpuError::Unsupported(_)) => S_OK,
+        Err(error) if refused_by_quiet_exit(obj.state.host.as_ref(), &error) => S_OK,
         Err(_) => E_FAIL,
     }
 }

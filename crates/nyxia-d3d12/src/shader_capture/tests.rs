@@ -1313,3 +1313,335 @@ fn the_offline_verdict_judges_what_is_missing_now() {
     assert_eq!((info.damaged_segments, info.truncated_segments), (0, 1));
     assert!(lacking.is_empty(), "{lacking:?}");
 }
+
+/// Everything translated, with the replay asked for.
+fn replayed(captured: &Path, range: Option<(usize, usize)>) -> PipelineReplayReport {
+    rebuild_shader_cache(
+        captured,
+        &RebuildOptions {
+            pipelines: Some(PipelineReplayOptions { range }),
+            ..RebuildOptions::default()
+        },
+    )
+    .expect("rebuild")
+    .pipelines
+    .expect("replay")
+}
+
+/// `b0` of the triangle vertex shader.
+fn triangle_root_sig() -> NyrsRootSignature {
+    NyrsRootSignature {
+        parameters: vec![RootParamMeta::Cbv {
+            shader_register: 0,
+            register_space: 0,
+        }],
+        static_samplers: Vec::new(),
+    }
+}
+
+#[test]
+fn a_replayed_pipeline_asks_for_the_keys_the_live_path_asks_for() {
+    let dir = TempDir::new("replay-live");
+    let captured = dir.0.join("captured");
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let rs_id = host
+        .create_root_signature(&RootSignatureDesc::new(&[]))
+        .expect("root signature");
+    let reaper = Arc::new(DeferredHostHandleReaper::new_detached());
+    let (live, capture) = capturing_cache(&captured);
+    let live = Arc::new(live);
+    let compute = nobc_compute(&NOBC_NOP);
+    let graphics = PendingGraphicsTranslation {
+        mem_charge: Default::default(),
+        vs_bytes: DXIL_VS.into(),
+        ps_bytes: Some(DXIL_PS.into()),
+        rs_meta: triangle_root_sig(),
+        render_targets: Vec::new(),
+        ctx: GraphicsMaterializerContext {
+            shader_cache: Arc::clone(&live),
+            host: Arc::clone(&host),
+            reaper: Arc::clone(&reaper),
+            inline_sampler_root_sigs: Arc::default(),
+        },
+    };
+    translate_graphics(&graphics, rs_id, None, 0, None).expect("graphics");
+    let pending = PendingComputeTranslation {
+        mem_charge: Default::default(),
+        raw_bytecode: compute.as_slice().into(),
+        rs_meta: root_sig(),
+        ctx: ComputeMaterializerContext {
+            shader_cache: Arc::clone(&live),
+            host: Arc::clone(&host),
+            reaper: Arc::clone(&reaper),
+            inline_sampler_root_sigs: Arc::default(),
+        },
+    };
+    translate_compute(&pending, rs_id, None, 0, None).expect("compute");
+    live.record_pipeline(
+        CapturePipelineKind::Graphics,
+        &triangle_root_sig(),
+        &[
+            (ShaderStage::Vertex, DXIL_VS),
+            (ShaderStage::Fragment, DXIL_PS),
+        ],
+    );
+    live.record_pipeline(
+        CapturePipelineKind::Compute,
+        &root_sig(),
+        &[(ShaderStage::Compute, &compute)],
+    );
+    capture.flush();
+
+    let replay = replayed(&captured, None);
+    assert_eq!((replay.pipelines, replay.replayed), (2, 2));
+    assert_eq!((replay.unreadable, replay.panicked), (0, 0));
+    assert_eq!((replay.unique_shaders, replay.new_shaders), (3, 0));
+    assert_eq!((replay.launch_keys, replay.launch_keys_reproduced), (3, 3));
+    assert_eq!(replay.requests.len(), 3);
+    for request in &replay.requests {
+        assert!(request.requested && !request.approximate, "{request:?}");
+        assert_eq!(request.status, RebuildStatus::Compiled, "{request:?}");
+    }
+}
+
+#[test]
+fn pipeline_shaders_nothing_asked_for_are_translated_and_reported_apart() {
+    let dir = TempDir::new("replay-new");
+    let captured = dir.0.join("captured");
+    let (live, capture) = capturing_cache(&captured);
+    // The one input a launch translated; it is in one of the pipelines too.
+    let known = nobc_compute(&NOBC_NOP);
+    drive(
+        &live,
+        &[rooted(
+            known.clone(),
+            ShaderStage::Compute,
+            ShaderCompileOptions::default(),
+        )],
+    );
+    let bad = nobc_compute(&NOBC_BAD);
+    let bad_pixel = sm5_compute();
+    for (shader, rs) in [
+        (&known, root_sig()),
+        (&bad, root_sig()),
+        // The same shader under another layout is the same work only if its key is the same.
+        (&bad, triangle_root_sig()),
+    ] {
+        live.record_pipeline(
+            CapturePipelineKind::Compute,
+            &rs,
+            &[(ShaderStage::Compute, shader)],
+        );
+    }
+    live.record_pipeline(
+        CapturePipelineKind::Graphics,
+        &triangle_root_sig(),
+        &[
+            (ShaderStage::Vertex, DXIL_VS),
+            (ShaderStage::Fragment, &bad_pixel),
+        ],
+    );
+    capture.flush();
+
+    let report = rebuild_shader_cache(&captured, &RebuildOptions::default()).expect("default");
+    assert!(report.pipelines.is_none());
+    assert_eq!(report.entries.len(), 1);
+    assert_eq!(report.capture.untranslated_pipeline_shaders, 3);
+
+    let replay = replayed(&captured, None);
+    assert_eq!((replay.pipelines, replay.replayed), (4, 4));
+    assert_eq!((replay.shader_references, replay.unique_shaders), (5, 4));
+    assert_eq!(replay.new_shaders, 3);
+    assert_eq!((replay.launch_keys, replay.launch_keys_reproduced), (1, 1));
+    let of = |bytes: &[u8]| {
+        let digest = *blake3::hash(bytes).as_bytes();
+        replay
+            .requests
+            .iter()
+            .filter(|r| r.shader_digest == digest)
+            .collect::<Vec<_>>()
+    };
+    assert!(of(&known).iter().all(|r| r.requested && !r.new_shader));
+    let refused = of(&bad);
+    assert_eq!(refused.len(), 2);
+    for request in refused {
+        assert_eq!(request.status, RebuildStatus::Failed);
+        assert!(request.new_shader && !request.requested && !request.approximate);
+        let reason = request.reason.as_deref().expect("reason");
+        assert!(reason.contains("GFX10 code at 0x4"), "{reason}");
+        assert!(
+            request.window.is_empty(),
+            "windows only for selected shaders"
+        );
+    }
+    let pixel = of(&bad_pixel);
+    assert_eq!(pixel.len(), 1);
+    assert_eq!(pixel[0].status, RebuildStatus::Failed);
+    assert!(!pixel[0].approximate);
+    // A launch stops at the refused pixel shader; the vertex shader is translated all the same.
+    let vertex = of(DXIL_VS);
+    assert_eq!(vertex.len(), 1);
+    assert_eq!(vertex[0].status, RebuildStatus::Compiled);
+    assert!(vertex[0].approximate);
+
+    // Two halves of the pipelines cover what all of them cover.
+    let keys = |replay: &PipelineReplayReport| {
+        replay
+            .requests
+            .iter()
+            .map(|r| r.cache_digest)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let first = replayed(&captured, Some((0, 2)));
+    let second = replayed(&captured, Some((2, 100)));
+    assert_eq!((first.replayed, second.replayed), (2, 2));
+    assert_eq!(second.range, (2, 4));
+    let mut both = keys(&first);
+    both.extend(keys(&second));
+    assert_eq!(both, keys(&replay));
+
+    // A shader only pipelines name can be selected, with the operations around its failure.
+    let only = vec![blake3::hash(&bad).to_hex()[..16].to_owned()];
+    let report = rebuild_shader_cache(
+        &captured,
+        &RebuildOptions {
+            only: &only,
+            pipelines: Some(PipelineReplayOptions::default()),
+            ..RebuildOptions::default()
+        },
+    )
+    .expect("selected");
+    assert!(report.entries.is_empty());
+    let selected = report.pipelines.expect("replay");
+    assert_eq!((selected.replayed, selected.requests.len()), (2, 2));
+    let window = selected.requests[0].window.join("\n");
+    assert!(window.contains("> 0x0004"), "{window}");
+}
+
+#[test]
+fn pipelines_without_any_translated_input_can_be_replayed_but_make_no_cache() {
+    let dir = TempDir::new("replay-no-inputs");
+    let captured = dir.0.join("captured");
+    let (live, capture) = capturing_cache(&captured);
+    live.record_pipeline(
+        CapturePipelineKind::Compute,
+        &root_sig(),
+        &[(ShaderStage::Compute, &nobc_compute(&NOBC_NOP))],
+    );
+    capture.flush();
+
+    let replay = replayed(&captured, None);
+    assert_eq!((replay.replayed, replay.requests.len()), (1, 1));
+    assert_eq!(replay.requests[0].status, RebuildStatus::Compiled);
+    assert_eq!(replay.device.observed_inputs, 0);
+
+    let out = dir.0.join("out.spvcache");
+    for (output, pipelines) in [
+        (None, None),
+        (Some(out.as_path()), Some(PipelineReplayOptions::default())),
+    ] {
+        let result = rebuild_shader_cache(
+            &captured,
+            &RebuildOptions {
+                output,
+                pipelines,
+                ..RebuildOptions::default()
+            },
+        );
+        assert!(matches!(result, Err(RebuildError::NoInputs)));
+    }
+    assert!(!out.exists());
+}
+
+#[test]
+fn a_shader_whose_check_panics_stays_in_the_replay_report() {
+    let dir = TempDir::new("replay-panic");
+    let captured = dir.0.join("captured");
+    let (live, capture) = capturing_cache(&captured);
+    live.record_pipeline(
+        CapturePipelineKind::Compute,
+        &root_sig(),
+        &[(ShaderStage::Compute, &nobc_compute(&NOBC_NOP))],
+    );
+    capture.flush();
+    let report = rebuild_shader_cache(
+        &captured,
+        &RebuildOptions {
+            pipelines: Some(PipelineReplayOptions::default()),
+            validator: Some(&|_| panic!("validator")),
+            ..RebuildOptions::default()
+        },
+    )
+    .expect("rebuild");
+    let replay = report.pipelines.expect("replay");
+    assert_eq!((replay.panicked, replay.requests.len()), (1, 1));
+    assert_eq!(replay.requests[0].status, RebuildStatus::Panicked);
+    assert!(replay.requests[0].reason.is_some());
+}
+
+#[test]
+fn replay_options_follow_the_capture_and_count_each_dissenter_once() {
+    let dir = TempDir::new("replay-options");
+    let captured = dir.0.join("captured");
+    let (live, capture) = capturing_cache(&captured);
+    let shader = nobc_compute(&NOBC_NOP);
+    drive(
+        &live,
+        &[rooted(
+            shader.clone(),
+            ShaderStage::Compute,
+            ShaderCompileOptions::default(),
+        )],
+    );
+    live.record_pipeline(
+        CapturePipelineKind::Compute,
+        &root_sig(),
+        &[(ShaderStage::Compute, &shader)],
+    );
+    capture.flush();
+    let record = Capture::read(&captured)
+        .expect("read")
+        .inputs
+        .values()
+        .next()
+        .expect("input")
+        .record
+        .clone();
+    // Differs in the budget and in two options, and is still one input.
+    let mut other = record.clone();
+    other.max_words = 7;
+    other.options.bvh_telemetry = !other.options.bvh_telemetry;
+    other.options.f32_denorm_mode = match other.options.f32_denorm_mode {
+        F32DenormMode::HardwareFtz32 => F32DenormMode::default(),
+        _ => F32DenormMode::HardwareFtz32,
+    };
+    let more = |env: bool| -> Vec<(u8, Vec<u8>)> {
+        // Two more inputs that agree with each other, so that the odd one is the minority.
+        (1..=2)
+            .map(|n| {
+                let mut agreeing = record.clone();
+                agreeing.blob[0] ^= n;
+                agreeing.env_force_bvh_stub ^= env;
+                (super::record::KIND_INPUT, agreeing.encode())
+            })
+            .chain([(super::record::KIND_INPUT, other.encode())])
+            .collect()
+    };
+    let path = crafted_segment(&captured, &more(false), &[]);
+    let replay = replayed(&captured, None);
+    assert_eq!(replay.device.observed_inputs, 4);
+    assert_eq!(replay.device.dissenting_inputs, 1);
+    assert_eq!((replay.env_mismatch, replay.requests.len()), (0, 1));
+    fs::remove_file(path).expect("remove segment");
+
+    // Most inputs come from a process with the other override: nothing here would match it.
+    let mut flipped = more(true);
+    flipped.pop();
+    let mut third = record.clone();
+    third.blob[0] ^= 4;
+    third.env_force_bvh_stub = !third.env_force_bvh_stub;
+    flipped.push((super::record::KIND_INPUT, third.encode()));
+    crafted_segment(&captured, &flipped, &[]);
+    let replay = replayed(&captured, None);
+    assert_eq!((replay.env_mismatch, replay.requests.len()), (1, 0));
+}

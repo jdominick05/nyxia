@@ -40,6 +40,11 @@ mod owner;
 mod ownership;
 mod reconcile;
 mod submit_scan;
+mod walk;
+#[cfg(test)]
+mod walk_tests;
+#[cfg(test)]
+pub(crate) use walk_tests::large_slab_walk;
 
 use std::time::Duration;
 

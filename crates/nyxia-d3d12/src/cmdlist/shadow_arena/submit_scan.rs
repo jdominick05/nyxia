@@ -28,6 +28,8 @@ use crate::trace::ShadowSubmitScanCounts;
 #[derive(Clone, Copy)]
 struct PromotedSpan {
     slab_id: BufferId,
+    /// The shadow the range was promoted in.
+    entry_id: u64,
     start: u64,
     end: u64,
     slab_host_bda: u64,
@@ -58,7 +60,12 @@ impl SubmitScanBatch {
 
 fn revert_spans(sa: &ShadowArenaOwner, spans: &[PromotedSpan]) {
     for span in spans {
-        sa.invalidate_cpu_range(span.slab_id, span.start, span.end - span.start);
+        // A shadow evicted or rebuilt since holds ownership that is not this call's to undo.
+        if let Some(entry) = sa.get(span.slab_id)
+            && entry.entry_id == span.entry_id
+        {
+            sa.invalidate_entry_range(&entry, span.start, span.end - span.start);
+        }
     }
 }
 
@@ -141,6 +148,7 @@ pub(crate) unsafe fn run_submit_scans(
                     counts.ranges_promoted += 1;
                     promoted.extend(gaps.into_iter().map(|(start, end)| PromotedSpan {
                         slab_id: target.slab_id,
+                        entry_id: entry.entry_id,
                         start,
                         end,
                         slab_host_bda: entry.slab_host_bda,

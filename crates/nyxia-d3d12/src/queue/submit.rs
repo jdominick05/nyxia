@@ -311,6 +311,15 @@ fn log_submission(
     });
 }
 
+/// Whether `ptr` is a command list of a device in shadow-arena mode.
+fn is_shadow_arena_list(ptr: *mut c_void) -> bool {
+    // SAFETY: `ExecuteCommandLists` callers pass null or live `ID3D12GraphicsCommandList`
+    // pointers. `from_raw` checks only for null, so any other pointer has to be such a list.
+    unsafe { ID3D12GraphicsCommandList::from_raw(ptr) }.is_some_and(|cl| {
+        cl.state.rt_control.diag_psb_uma_mode() == crate::rt_control::DiagPsbUmaMode::ShadowArena
+    })
+}
+
 /// Mark `obj`'s queue timeline reaper and shared device timeline as failed after `DeviceLost`.
 fn mark_queue_device_lost(obj: &ID3D12CommandQueue) {
     let tl_guard = obj.state.timeline.lock().unwrap_or_else(|p| p.into_inner());
@@ -411,12 +420,28 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
     if num_command_lists == 0 || command_lists.is_null() {
         return;
     }
+    if obj.state.quiet_exit() {
+        return;
+    }
     let _cost = frame_cost::scope(Category::Submit);
     let _queue = frame_cost::queue_label(match obj.state.desc.ty {
         D3D12_COMMAND_LIST_TYPE_COMPUTE => "compute",
         D3D12_COMMAND_LIST_TYPE_COPY => "copy",
         _ => "direct",
     });
+    // SAFETY: Caller passes `num_command_lists` valid `ID3D12GraphicsCommandList` pointers.
+    let slice = unsafe { std::slice::from_raw_parts(command_lists, num_command_lists as usize) };
+    let submit_arena = obj
+        .state
+        .upload_tracker
+        .shadow_arena()
+        .and_then(|w| w.upgrade());
+    // One shadow-mode submission at a time per arena, from before its first change of shadow
+    // ownership until `host.submit` (`#1167`). Other batches never wait for it.
+    let submit_gate = submit_arena
+        .as_deref()
+        .filter(|_| slice.iter().any(|&ptr| is_shadow_arena_list(ptr)))
+        .map(|sa| sa.lock_submit_gate());
     // Diagnostic-only Loop 3 late-write rescan, before the upload flush (`#1147`).
     if crate::cmdlist::shadow_arena::late_write_probes_pending()
         && let Some(sa) = obj
@@ -455,19 +480,20 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
     }
     // Reconcile coherent zero-copy UMA CPU writes over active `Shadow` 4 KiB pages at submit
     // boundary (`#1066`, zero-cost atomic fast path when no shadows exist).
-    let submit_arena = obj
-        .state
-        .upload_tracker
-        .shadow_arena()
-        .and_then(|w| w.upgrade());
     if let Some(sa) = submit_arena.as_deref()
         && sa.has_any()
     {
         sa.advance_reconcile_epoch();
-        let _ = sa.reconcile_coherent_cpu_writes();
+        // The walk changes ownership. A batch outside shadow mode, whose lists read guest
+        // memory, leaves it to a later reconcile while a submission holds the gate.
+        let free_gate = match submit_gate {
+            Some(_) => None,
+            None => sa.try_lock_submit_gate(),
+        };
+        if submit_gate.is_some() || free_gate.is_some() {
+            let _ = sa.reconcile_coherent_cpu_writes();
+        }
     }
-    // SAFETY: Caller passes `num_command_lists` valid `ID3D12GraphicsCommandList` pointers.
-    let slice = unsafe { std::slice::from_raw_parts(command_lists, num_command_lists as usize) };
     // Submit-time Loop 3 scan (`#1157`), before any list is materialized. One atomic load when
     // no list holds a scan record.
     let mut submit_scan = None;
@@ -1277,6 +1303,8 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     }
                     let reaper = Arc::clone(&tl.reaper);
                     drop(tl_guard);
+                    // The batch is on the host queue; the waits below are diagnostics.
+                    drop(submit_gate);
                     reaper.reap_completed();
                     obj.state.harvest_rt_timestamps();
                     obj.state.upload_tracker.reap_deferred(&*obj.state.host);
@@ -1590,6 +1618,9 @@ pub(super) unsafe extern "win64" fn queue_signal(
     let cmd = match obj.state.acquire_sync_cmdlist() {
         Ok(cmd) => cmd,
         Err(error) => {
+            if obj.state.refused_by_quiet_exit(&error) {
+                return S_OK;
+            }
             report_queue_diag_failure(
                 QueueDiagOperation::Signal,
                 QueueDiagStage::CreateCommandList,
@@ -1631,6 +1662,9 @@ pub(super) unsafe extern "win64" fn queue_signal(
             S_OK
         }
         Err((stage, error)) => {
+            if obj.state.refused_by_quiet_exit(&error) {
+                return S_OK;
+            }
             report_queue_diag_failure(
                 QueueDiagOperation::Signal,
                 stage,
@@ -1666,6 +1700,9 @@ pub(super) unsafe extern "win64" fn queue_wait(
     let cmd = match obj.state.acquire_sync_cmdlist() {
         Ok(cmd) => cmd,
         Err(error) => {
+            if obj.state.refused_by_quiet_exit(&error) {
+                return S_OK;
+            }
             report_queue_diag_failure(
                 QueueDiagOperation::Wait,
                 QueueDiagStage::CreateCommandList,
@@ -1700,6 +1737,9 @@ pub(super) unsafe extern "win64" fn queue_wait(
             S_OK
         }
         Err((stage, error)) => {
+            if obj.state.refused_by_quiet_exit(&error) {
+                return S_OK;
+            }
             report_queue_diag_failure(
                 QueueDiagOperation::Wait,
                 stage,

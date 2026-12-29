@@ -2638,6 +2638,11 @@ unsafe extern "win64" fn cmd_close(this: *mut c_void) -> HRESULT {
     }
     rec.closed = true;
     if let Some(err) = rec.last_error.as_ref() {
+        // Nothing is submitted during a quiet exit, so a list the closed session could not
+        // close does no harm.
+        if crate::exports::refused_by_quiet_exit(&*obj.state.host, err) {
+            return S_OK;
+        }
         crate::trace::record_cmdlist_close_error();
         crate::trace::trace_cmdlist_lifecycle_error_with_first_op(
             "Close",
@@ -2691,13 +2696,20 @@ unsafe fn cmd_reset_inner(
     };
     let mut waited_tickets: Vec<(Arc<crate::queue::ScratchBufferReaper>, u64)> = Vec::new();
     let mut waited_idle = false;
+    // Set when the closed session of a quiet exit refused a wait. The GPU may still be using
+    // what the list owns, so nothing it owns may be destroyed or reused.
+    let mut wait_refused = false;
     if needs_retire_wait {
         if !tickets_to_wait.is_empty() {
             // Wait on recorded queue timeline fences before destroying inline upload blocks (or
             // before retiring scratch buffers across multiple queues). On failure, leave the list
             // intact (fail closed).
             for (reaper, ticket) in tickets_to_wait {
-                if reaper.wait_and_reap_ticket(ticket).is_err() {
+                if let Err(error) = reaper.wait_and_reap_ticket(ticket) {
+                    if crate::exports::refused_by_quiet_exit(&*obj.state.host, &error) {
+                        wait_refused = true;
+                        break;
+                    }
                     crate::trace::record_cmdlist_reset_error();
                     crate::trace::trace_cmdlist_lifecycle_error(
                         "Reset",
@@ -2710,12 +2722,17 @@ unsafe fn cmd_reset_inner(
         } else if was_submitted_without_tickets {
             // Fallback for command lists submitted directly via raw `HostGpu::submit` outside
             // `CommandQueue`: wait for GPU quiescence before resetting/destroying buffers.
-            if obj.state.host.wait_idle().is_err() {
-                crate::trace::record_cmdlist_reset_error();
-                crate::trace::trace_cmdlist_lifecycle_error("Reset", "wait_idle_failed");
-                return E_FAIL;
+            match obj.state.host.wait_idle() {
+                Ok(()) => waited_idle = true,
+                Err(error) if crate::exports::refused_by_quiet_exit(&*obj.state.host, &error) => {
+                    wait_refused = true;
+                }
+                Err(_) => {
+                    crate::trace::record_cmdlist_reset_error();
+                    crate::trace::trace_cmdlist_lifecycle_error("Reset", "wait_idle_failed");
+                    return E_FAIL;
+                }
             }
-            waited_idle = true;
         }
     }
     let (
@@ -2744,7 +2761,7 @@ unsafe fn cmd_reset_inner(
             && rec.submitted_since_reset
             && rec.scratch_retire_tickets.is_empty()
             && !waited_idle;
-        if has_unwaited_inline || has_unwaited_rt_ts {
+        if !wait_refused && (has_unwaited_inline || has_unwaited_rt_ts) {
             crate::trace::record_cmdlist_reset_error();
             crate::trace::trace_cmdlist_lifecycle_error("Reset", "concurrent_submit_during_reset");
             return E_FAIL;
@@ -2794,7 +2811,13 @@ unsafe fn cmd_reset_inner(
         rec.bound_va_table_state = None;
         rec.segment_bound_descriptor_params.clear();
         rec.release_recording_epoch();
-        let begin_err = obj.state.host.begin_command_list(seg_id).is_err();
+        // A refusal by the closed session still counts as a reset: the list gets the same clean
+        // state, and the session refuses whatever is recorded into it.
+        let begin_err = obj
+            .state
+            .host
+            .begin_command_list(seg_id)
+            .is_err_and(|error| !crate::exports::refused_by_quiet_exit(&*obj.state.host, &error));
         if !begin_err {
             rec.has_split_compute_segments = false;
             rec.closed = false;
@@ -2886,7 +2909,8 @@ unsafe fn cmd_reset_inner(
             begin_err,
         )
     };
-    if !unsubmitted_rt_ts.is_empty()
+    if !wait_refused
+        && !unsubmitted_rt_ts.is_empty()
         && let Some(collector) = obj.state.rt_timestamps.as_ref()
     {
         // `has_unwaited_rt_ts` above already verified `!submitted_without_tickets || waited_idle`,
@@ -2895,9 +2919,13 @@ unsafe fn cmd_reset_inner(
     }
     for block in drained_inline {
         obj.state.buffer_addrs.remove_by_id(block.buf_id);
-        block.destroy_after_quiesce(&*obj.state.host);
+        if wait_refused {
+            block.leak_on_quiesce_failure();
+        } else {
+            block.destroy_after_quiesce(&*obj.state.host);
+        }
     }
-    if !drained.is_empty() {
+    if !wait_refused && !drained.is_empty() {
         let mut retire_tickets = retire_tickets;
         if let Some((last_reaper, last_ticket)) = retire_tickets.pop() {
             last_reaper.retire(last_ticket, drained);

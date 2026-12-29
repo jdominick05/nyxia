@@ -31,12 +31,15 @@ use gantry_host_api::resource::{
 use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
 use gantry_host_api::{GpuError, GpuResult, HostGpu};
 
+use nyxia_d3d12::SessionHostGpu;
 use nyxia_d3d12::allocator::ID3D12CommandAllocator;
 use nyxia_d3d12::cmdlist::{BufferAddressRegistry, ID3D12GraphicsCommandList, new_command_list};
 use nyxia_d3d12::com::{
     ComPtr, E_FAIL, HRESULT, IID_ID3D12COMMAND_ALLOCATOR, IID_ID3D12GRAPHICS_COMMAND_LIST, S_OK,
 };
 use nyxia_d3d12::device::{ID3D12Device, create_device};
+use nyxia_d3d12::dxgi::FrameSink;
+use nyxia_d3d12::exports::D3D12RuntimeContext;
 use nyxia_d3d12::fence::{ID3D12Fence, new_fence};
 use nyxia_d3d12::heap::DescriptorRegistry;
 use nyxia_d3d12::queue::{ID3D12CommandQueue, new_command_queue};
@@ -81,6 +84,8 @@ struct SubmitDiagHost {
     end_attempts: AtomicUsize,
     destroy_attempts: AtomicUsize,
     last_submit: Mutex<Option<SubmitShape>>,
+    /// `Some` while signals are held back: submissions run but their fences do not advance.
+    held_signals: Mutex<Option<Vec<(FenceId, u64)>>>,
 }
 
 impl SubmitDiagHost {
@@ -94,6 +99,7 @@ impl SubmitDiagHost {
             end_attempts: AtomicUsize::new(0),
             destroy_attempts: AtomicUsize::new(0),
             last_submit: Mutex::new(None),
+            held_signals: Mutex::new(None),
         }
     }
 
@@ -103,6 +109,20 @@ impl SubmitDiagHost {
         self.begin_attempts.store(0, Ordering::SeqCst);
         self.end_attempts.store(0, Ordering::SeqCst);
         self.destroy_attempts.store(0, Ordering::SeqCst);
+    }
+
+    fn hold_signals(&self) {
+        *self.held_signals.lock().expect("held signals lock") = Some(Vec::new());
+    }
+
+    /// Complete the held signals, as the GPU finishing the work would.
+    fn release_signals(&self) {
+        let held = self.held_signals.lock().expect("held signals lock").take();
+        for (fence, value) in held.into_iter().flatten() {
+            self.inner
+                .signal_fence(fence, value)
+                .expect("signal a held fence");
+        }
     }
 
     fn last_submit_shape(&self) -> Option<SubmitShape> {
@@ -428,6 +448,18 @@ impl HostGpu for SubmitDiagHost {
             .pop_front();
         if let Some(error) = fault {
             return Err(error);
+        }
+        if let Some(signal) = desc.signal
+            && let Some(held) = self
+                .held_signals
+                .lock()
+                .expect("held signals lock")
+                .as_mut()
+        {
+            held.push((signal.fence, signal.value));
+            let mut unsignalled = SubmitDesc::new(desc.command_lists);
+            unsignalled.wait = desc.wait;
+            return self.inner.submit(&unsignalled);
         }
         self.inner.submit(desc)
     }
@@ -1143,4 +1175,248 @@ fn success_trace_enabled_emits_three_bounded_lines() {
     );
     assert_eq!(text.matches("submit ok").count(), 3);
     assert!(!text.contains("submit failed"));
+}
+
+// Exit requested by the host (`*_EXIT_AFTER_CAPTURE`): the guest must see no failures, no fence
+// may pass work that is still running, and a lost device is still reported.
+
+/// The lost-device latch behind `FrameSink::is_quiet_exit` is process-wide.
+static QUIET_EXIT_LOCK: Mutex<()> = Mutex::new(());
+
+fn quiet_exit_guard() -> std::sync::MutexGuard<'static, ()> {
+    let guard = QUIET_EXIT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    nyxia_d3d12::frame_cost::begin_session();
+    guard
+}
+
+fn completed_value(fence: &ComPtr<ID3D12Fence>) -> u64 {
+    // SAFETY: `fence` is a live fence object.
+    unsafe { ((*fence.vtbl).get_completed_value)(fence.as_void_ptr()) }
+}
+
+fn queue_with_sink(host: Arc<dyn HostGpu>) -> (ComPtr<ID3D12CommandQueue>, Arc<FrameSink>) {
+    let sink = Arc::new(FrameSink::new());
+    let queue = new_test_queue(host);
+    queue.set_frame_sink(Some(Arc::clone(&sink)));
+    (queue, sink)
+}
+
+#[test]
+fn signal_after_exit_request_waits_for_the_work_before_it() {
+    let _guard = quiet_exit_guard();
+    let (host, dyn_host) = host_pair(FaultQueues::default());
+    let list = DeviceClosedList::new(Arc::clone(&dyn_host));
+    let (queue, sink) = queue_with_sink(Arc::clone(&dyn_host));
+    let (fence_id, fence) = test_fence(&host, &dyn_host, 0);
+
+    host.hold_signals();
+    host.reset_attempts();
+    call_execute(&queue, &[list.ptr()]);
+    assert_eq!(host.submit_attempts.load(Ordering::SeqCst), 1);
+
+    sink.request_exit();
+    host.reset_attempts();
+    call_execute(&queue, &[list.ptr()]);
+    assert_eq!(host.submit_attempts.load(Ordering::SeqCst), 0);
+
+    // The signal is queued on the GPU behind the earlier work, not completed from the CPU.
+    assert_eq!(call_signal(&queue, &fence, 5), S_OK);
+    assert_eq!(
+        host.last_submit_shape().expect("signal submit").signal,
+        Some((fence_id, 5))
+    );
+    assert_eq!(completed_value(&fence), 0);
+
+    host.release_signals();
+    assert_eq!(completed_value(&fence), 5);
+
+    // A wait is a real submission too, so later signals stay ordered behind the other queue.
+    assert_eq!(call_wait(&queue, &fence, 5), S_OK);
+    assert_eq!(
+        host.last_submit_shape().expect("wait submit").wait,
+        Some((fence_id, 5))
+    );
+}
+
+#[test]
+fn closed_session_after_exit_request_succeeds_without_completing_fences() {
+    let _guard = quiet_exit_guard();
+    let (host, dyn_host) = host_pair(FaultQueues::default());
+    let session = Arc::new(SessionHostGpu::new(Arc::clone(&dyn_host)));
+    let session_host: Arc<dyn HostGpu> = session.clone();
+    let list = DeviceClosedList::new(Arc::clone(&session_host));
+    let (queue, sink) = queue_with_sink(Arc::clone(&session_host));
+    let (_, fence) = test_fence(&host, &session_host, 0);
+
+    sink.request_exit();
+    session.shutdown_quiesce(false);
+    host.reset_attempts();
+
+    call_execute(&queue, &[list.ptr()]);
+    assert_eq!(call_signal(&queue, &fence, 5), S_OK);
+    assert_eq!(call_wait(&queue, &fence, 5), S_OK);
+    assert_eq!(completed_value(&fence), 0);
+    assert_eq!(host.submit_attempts.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn closed_session_after_a_plain_stop_still_fails_queue_calls() {
+    let _guard = quiet_exit_guard();
+    let (host, dyn_host) = host_pair(FaultQueues::default());
+    let session = Arc::new(SessionHostGpu::new(Arc::clone(&dyn_host)));
+    let session_host: Arc<dyn HostGpu> = session.clone();
+    let (queue, sink) = queue_with_sink(Arc::clone(&session_host));
+    let (_, fence) = test_fence(&host, &session_host, 0);
+
+    // Window close and `--timeout-ms` both stop the sink without asking for an exit.
+    sink.request_stop();
+    session.shutdown_quiesce(false);
+
+    assert_eq!(call_signal(&queue, &fence, 5), E_FAIL);
+    assert_eq!(call_wait(&queue, &fence, 5), E_FAIL);
+}
+
+#[test]
+fn device_loss_is_reported_whether_it_comes_before_or_after_the_exit_request() {
+    let _guard = quiet_exit_guard();
+    let faults = FaultQueues {
+        submit: VecDeque::from([GpuError::DeviceLost, GpuError::DeviceLost]),
+        ..Default::default()
+    };
+    for exit_first in [false, true] {
+        nyxia_d3d12::frame_cost::begin_session();
+        let (host, dyn_host) = host_pair(FaultQueues {
+            submit: faults.submit.clone(),
+            ..Default::default()
+        });
+        let session: Arc<dyn HostGpu> = Arc::new(SessionHostGpu::new(Arc::clone(&dyn_host)));
+        let (queue, sink) = queue_with_sink(Arc::clone(&session));
+        let (_, fence) = test_fence(&host, &session, 0);
+
+        if exit_first {
+            sink.request_exit();
+        }
+        assert_eq!(call_signal(&queue, &fence, 5), E_FAIL);
+        sink.request_exit();
+        assert!(!sink.is_quiet_exit());
+        assert_eq!(call_signal(&queue, &fence, 6), E_FAIL);
+    }
+}
+
+/// Runs in a child process: it binds the process-wide runtime context that command lists read.
+#[test]
+fn queue_submit_diag_child_quiet_exit_command_list() {
+    if std::env::var_os(CHILD_MARKER_ENV).is_none() {
+        return;
+    }
+    let (host, dyn_host) = host_pair(FaultQueues::default());
+    let closing = Arc::new(SessionHostGpu::new(Arc::clone(&dyn_host)));
+    let session: Arc<dyn HostGpu> = closing.clone();
+    let sink = Arc::new(FrameSink::new());
+    let _context = D3D12RuntimeContext::new(Arc::clone(&session), Arc::clone(&sink), None).enter();
+    let list = create_closed_list_direct(Arc::clone(&session));
+    // SAFETY: `list` is a live command list for both calls; it ignores the allocator.
+    let reset = || unsafe {
+        ((*list.vtbl).reset)(
+            list.as_void_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    // SAFETY: As above.
+    let close = || unsafe { ((*list.vtbl).close)(list.as_void_ptr()) };
+
+    // Before the revoke the host is live and still gets every call.
+    sink.request_exit();
+    host.reset_attempts();
+    assert_eq!(reset(), S_OK);
+    assert_eq!(close(), S_OK);
+    assert_eq!(host.begin_attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(host.end_attempts.load(Ordering::SeqCst), 1);
+
+    let fail_begin = |error| {
+        host.faults
+            .lock()
+            .expect("fault queues lock")
+            .begin_command_list
+            .push_back(error);
+    };
+    // A failure of the live host is not the closed session's refusal, so it stays a failure.
+    fail_begin(GpuError::Unsupported("synthetic begin"));
+    assert_eq!(reset(), E_FAIL);
+    assert!(sink.is_quiet_exit());
+    assert_eq!(reset(), S_OK);
+    host.faults
+        .lock()
+        .expect("fault queues lock")
+        .end_command_list
+        .push_back(GpuError::Unsupported("synthetic end"));
+    assert_eq!(close(), E_FAIL);
+
+    // The same for a `DeviceLost` that nothing latched: only asking the host tells them apart.
+    let bare = create_closed_list_direct(Arc::clone(&dyn_host));
+    fail_begin(GpuError::DeviceLost);
+    // SAFETY: `bare` is a live command list; it ignores the allocator.
+    let hr = unsafe {
+        ((*bare.vtbl).reset)(
+            bare.as_void_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(hr, E_FAIL);
+    assert!(sink.is_quiet_exit());
+    let queue = new_test_queue(Arc::clone(&dyn_host));
+    let (_, signalled) = test_fence(&host, &dyn_host, 0);
+    host.faults
+        .lock()
+        .expect("fault queues lock")
+        .submit
+        .push_back(GpuError::DeviceLost);
+    assert_eq!(call_signal(&queue, &signalled, 5), E_FAIL);
+
+    // A fence error that is not the session's refusal does not return the last seen value.
+    let (fence_id, fence) = test_fence(&host, &dyn_host, 0);
+    host.inner.signal_fence(fence_id, 3).expect("signal");
+    assert_eq!(completed_value(&fence), 3);
+    host.destroy_fence(fence_id);
+    assert_eq!(completed_value(&fence), 0);
+
+    // Closed session: the list is reset to a clean state and nothing recorded reaches the host.
+    assert_eq!(reset(), S_OK);
+    closing.shutdown_quiesce(false);
+    host.reset_attempts();
+    assert_eq!(reset(), S_OK);
+    // SAFETY: As above.
+    unsafe { ((*list.vtbl).dispatch)(list.as_void_ptr(), 1, 1, 1) };
+    assert_eq!(close(), S_OK);
+    assert_eq!(host.begin_attempts.load(Ordering::SeqCst), 0);
+    assert_eq!(host.end_attempts.load(Ordering::SeqCst), 0);
+    assert_eq!(host.submit_attempts.load(Ordering::SeqCst), 0);
+
+    let latched: Arc<dyn HostGpu> = Arc::new(SessionHostGpu::new(Arc::clone(&dyn_host)));
+    let lost = create_closed_list_direct(latched);
+    fail_begin(GpuError::DeviceLost);
+    // SAFETY: `lost` and `live` are live command lists; they ignore the allocator.
+    let hr = unsafe {
+        ((*lost.vtbl).reset)(
+            lost.as_void_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(hr, E_FAIL);
+    assert!(!sink.is_quiet_exit());
+    // With the loss latched, even the closed session's refusal is reported.
+    assert_eq!(reset(), E_FAIL);
+    println!("SUBMIT_DIAG_CHILD_QUIET_LIST_RAN");
+}
+
+#[test]
+fn command_list_calls_after_exit_request_reach_a_live_host_and_report_a_real_loss() {
+    run_child(
+        "queue_submit_diag_child_quiet_exit_command_list",
+        "SUBMIT_DIAG_CHILD_QUIET_LIST_RAN",
+        None,
+    );
 }

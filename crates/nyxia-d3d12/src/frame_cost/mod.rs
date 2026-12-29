@@ -862,5 +862,6 @@ pub fn begin_session() {
     *lock(session()) = Session::new();
     DEVICE_LOST.store(false, Ordering::Release);
     lock(fence_events()).clear();
+    crate::trace::clear_last_present();
     gpu::begin_session();
 }

@@ -737,8 +737,9 @@ pub(super) struct ShadowArenaCore {
     pending_or_in_flight_pre_submit_copies: AtomicUsize,
     /// Serializes pre-submit copy flushes across concurrent queues (`#1095`).
     ///
-    /// Lock order: strictly outermost — NEVER acquired while holding `ShadowArena` state,
-    /// `entry.ownership`, `heap_reconcile_gate`, `queue.timeline`, or command-list `rec` locks.
+    /// Lock order: only the submit gate ([`ShadowArenaOwner::lock_submit_gate`]) is outside it.
+    /// NEVER acquired while holding `ShadowArena` state, `entry.ownership`,
+    /// `heap_reconcile_gate`, `queue.timeline`, or command-list `rec` locks.
     pre_submit_flush_gate: Mutex<()>,
     pub(super) query: Arc<ShadowArenaQueryState>,
     /// Per-slab single-flight map coordinating concurrent creations of the same `slab_id` without
@@ -910,42 +911,47 @@ impl ShadowArenaCore {
     /// `memory_pinner` is absent, or when the sub-range is uncommitted, unreadable, or unpinnable
     /// (never dereferencing guest memory without an active `GuestMemoryPin`).
     pub(super) fn hash_guest_subrange(&self, guest_base: u64, sub_start: u64, sub_end: u64) -> u64 {
-        if sub_start >= sub_end {
-            return PAGE_HASH_UNTRACKED;
+        self.with_guest_range(guest_base, sub_start, sub_end, hash_page_bytes)
+            .unwrap_or(PAGE_HASH_UNTRACKED)
+    }
+
+    /// Run `read` over `[guest_base + start .. guest_base + end)` while the whole range is pinned
+    /// and known readable, strictly outside all arena locks (`#1070`).
+    ///
+    /// `None`, without dereferencing guest memory, when a hook is absent or any byte of the range
+    /// is uncommitted, unreadable or unpinnable.
+    pub(super) fn with_guest_range<R>(
+        &self,
+        guest_base: u64,
+        start: u64,
+        end: u64,
+        read: impl FnOnce(&[u8]) -> R,
+    ) -> Option<R> {
+        if start >= end {
+            return None;
         }
-        let Some(query) = self.virtual_allocation_query.get() else {
-            return PAGE_HASH_UNTRACKED;
-        };
-        let Some(pinner) = self.memory_pinner.get() else {
-            return PAGE_HASH_UNTRACKED;
-        };
-        let len = sub_end - sub_start;
-        let Ok(len_usize) = usize::try_from(len) else {
-            return PAGE_HASH_UNTRACKED;
-        };
+        let query = self.virtual_allocation_query.get()?;
+        let pinner = self.memory_pinner.get()?;
+        let len = end - start;
+        let len_usize = usize::try_from(len).ok()?;
         if len_usize == 0 || len_usize > isize::MAX as usize {
-            return PAGE_HASH_UNTRACKED;
+            return None;
         }
-        let Some(sub_va) = guest_base.checked_add(sub_start) else {
-            return PAGE_HASH_UNTRACKED;
-        };
-        let Ok(sub_ptr) = usize::try_from(sub_va) else {
-            return PAGE_HASH_UNTRACKED;
-        };
-        if sub_ptr == 0 || !is_committed_readable_guest_range(query, sub_va, len) {
-            return PAGE_HASH_UNTRACKED;
+        let va = guest_base.checked_add(start)?;
+        let ptr = usize::try_from(va).ok()?;
+        if ptr == 0 || !is_committed_readable_guest_range(query, va, len) {
+            return None;
         }
-        let Some(_pin) = pinner.pin_readable(sub_ptr, len_usize) else {
-            return PAGE_HASH_UNTRACKED;
-        };
+        let _pin = pinner.pin_readable(ptr, len_usize)?;
         // Re-verify readability strictly under `_pin` to eliminate any TOCTOU window.
-        if !is_committed_readable_guest_range(query, sub_va, len) {
-            return PAGE_HASH_UNTRACKED;
+        if !is_committed_readable_guest_range(query, va, len) {
+            return None;
         }
-        // SAFETY: `is_committed_readable_guest_range` confirmed `[sub_va .. sub_va + len)` is
-        // committed and CPU-readable while `_pin` is held, and `len_usize <= isize::MAX`.
-        let slice = unsafe { std::slice::from_raw_parts(sub_ptr as *const u8, len_usize) };
-        hash_page_bytes(slice)
+        // SAFETY: `is_committed_readable_guest_range` confirmed `[va .. va + len)` is committed
+        // and CPU-readable while `_pin` is held, and `len_usize <= isize::MAX`.
+        Some(read(unsafe {
+            std::slice::from_raw_parts(ptr as *const u8, len_usize)
+        }))
     }
 
     fn build_and_publish_shadow(
@@ -1183,6 +1189,11 @@ pub const MAX_SUBMIT_SCAN_SHADOW_BYTES: u64 = 1 << 30;
 const MAX_MEMORY_REFUSAL_LINES: usize = 16;
 
 struct SubmitScanState {
+    /// Held by one `ExecuteCommandLists` at a time, see [`ShadowArenaOwner::lock_submit_gate`].
+    gate: Mutex<()>,
+    /// Submissions that found the gate held, so a test can tell that one is blocked on it.
+    #[cfg(test)]
+    gate_waiters: AtomicUsize,
     /// Command lists currently holding scan records.
     lists: Arc<AtomicUsize>,
     /// Generation reached by the latest submit-time promotion.
@@ -1245,6 +1256,9 @@ impl ShadowArenaOwner {
             Arc::downgrade(&core) as Weak<dyn ShadowEvictTarget>;
         buffer_addrs.attach_shadow_evict_hook(weak_evict);
         let submit_scan = SubmitScanState {
+            gate: Mutex::new(()),
+            #[cfg(test)]
+            gate_waiters: AtomicUsize::new(0),
             lists: Arc::default(),
             promotion_generation: AtomicU64::new(0),
             shadows: Mutex::new(Vec::new()),
@@ -2063,9 +2077,20 @@ impl ShadowArenaOwner {
         let Some(entry) = self.get(slab_id) else {
             return false;
         };
+        self.invalidate_entry_range(&entry, start, len)
+    }
+
+    /// [`Self::invalidate_cpu_range`] on `entry` itself, so a caller that means one particular
+    /// shadow never changes a successor of the same slab.
+    pub(super) fn invalidate_entry_range(
+        &self,
+        entry: &ShadowArenaEntry,
+        start: u64,
+        len: u64,
+    ) -> bool {
         let s = start.min(entry.total_bytes);
         let e = start.saturating_add(len).min(entry.total_bytes);
-        if s >= e {
+        if len == 0 || s >= e {
             return false;
         }
         let can_hash = self.core.can_hash_guest_memory();
@@ -2580,6 +2605,62 @@ impl ShadowArenaOwner {
     #[cfg(test)]
     pub(crate) fn set_submit_scan_shadow_byte_bound_for_test(&self, bytes: u64) {
         self.submit_scan.byte_bound.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Serialize one `ExecuteCommandLists` against the others of this arena, from before its
+    /// upload flush and coherent reconcile until its lists are on the host queue and their VA
+    /// tables are committed (`#1167`). Without it a second queue can promote a range, or give one
+    /// back to the guest, between another call's staleness check and its `host.submit`.
+    ///
+    /// It covers submissions only. These still change ownership while it is held: reconciles at
+    /// record and dispatch time and in VA-table syncs, record-time promotions, guest `Unmap` and
+    /// other CPU-write notifications, the completion worker's copy-back to guest memory, and the
+    /// upload flush of a batch outside shadow mode.
+    ///
+    /// Lock order: outermost, before `pre_submit_flush_gate`, `heap_reconcile_gate`,
+    /// `queue.timeline` and any recording lock. Under it the caller may wait only for GPU work
+    /// that is already submitted, never for anything another submission has to provide: that
+    /// submission is blocked here. Guest fence operations and `Present` do not take it.
+    pub(crate) fn lock_submit_gate(&self) -> std::sync::MutexGuard<'_, ()> {
+        #[cfg(test)]
+        {
+            if let Ok(guard) = self.submit_scan.gate.try_lock() {
+                return guard;
+            }
+            self.submit_scan.gate_waiters.fetch_add(1, Ordering::AcqRel);
+        }
+        let guard = self
+            .submit_scan
+            .gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        #[cfg(test)]
+        self.submit_scan.gate_waiters.fetch_sub(1, Ordering::AcqRel);
+        guard
+    }
+
+    /// [`Self::lock_submit_gate`] when no submission holds it, `None` otherwise.
+    pub(crate) fn try_lock_submit_gate(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        match self.submit_scan.gate.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_guest_memory_hooks_for_test(
+        &self,
+        query: VirtualAllocationQueryCallback,
+        pinner: Arc<dyn GuestMemoryPinner>,
+    ) {
+        assert!(self.core.virtual_allocation_query.set(query).is_ok());
+        assert!(self.core.memory_pinner.set(pinner).is_ok());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn submit_gate_waiters(&self) -> usize {
+        self.submit_scan.gate_waiters.load(Ordering::Acquire)
     }
 
     /// Command lists that currently hold submit-time scan records.

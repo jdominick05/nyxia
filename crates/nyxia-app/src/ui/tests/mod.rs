@@ -171,3 +171,44 @@ fn deferred_restart_waits_for_prior_session_teardown_before_launching() {
     assert!(app.pending_restarts.is_empty());
     assert!(!app.has_active_title_session());
 }
+
+#[test]
+fn closing_or_timing_out_a_cli_launch_is_not_a_quiet_exit() {
+    use crate::game_window::{CliLaunchState, LaunchRequest, LaunchTarget};
+
+    // `timed_out` is false for a closed window and true for `--timeout-ms`.
+    for timed_out in [false, true] {
+        let session = crate::runtime::tests::empty_test_launch_session();
+        let sink = std::sync::Arc::clone(&session.frame_sink);
+        let mut win = super::TitleWindowSession::new(
+            1,
+            LaunchTarget::HomebrewDemo,
+            session,
+            None,
+            &crate::config::GameWindowConfig::default(),
+        );
+        let request = LaunchRequest {
+            path: "synthetic".into(),
+            entry: None,
+            device: None,
+            validation: false,
+            fullscreen: false,
+            timeout_ms: timed_out.then_some(1),
+            trace_hle: false,
+            probe_summary_json: None,
+            dump_first_nonblack_frame: None,
+            dump_last_frame: None,
+            dump_frame_at: Vec::new(),
+        };
+        win.launch_cli = Some(CliLaunchState::from_request(
+            &request,
+            std::sync::Arc::clone(&sink),
+        ));
+
+        crate::game_window::finalize_cli_launch_on_close(&mut win, timed_out);
+
+        assert!(sink.is_stop_requested());
+        assert!(!sink.is_exit_requested());
+        assert!(!sink.is_quiet_exit());
+    }
+}

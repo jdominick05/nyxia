@@ -104,7 +104,8 @@ fn a_scope_open_across_a_present_is_split_between_the_frames() {
         assert!(ms(frame, Category::Pacing) >= 4.0);
     }
     assert!(ms(&second, Category::Present) >= 4.0);
-    assert!(ms(&second, Category::Pacing) < 9.0);
+    // The time after the inner scope closed is not its own. Sleeps can take any time longer.
+    assert!(ms(&second, Category::Pacing) <= second.ms - 4.0);
 }
 
 #[test]
@@ -112,22 +113,27 @@ fn a_wait_inside_a_diagnostic_is_the_diagnostics_cost() {
     let _on = enabled_session(false);
     let mut session = Session::new();
     close(&mut session);
+    let started = Instant::now();
     {
         let _validate = scope(Category::DiagValidate);
         let _wait = gpu_wait(7);
         pause();
     }
+    let first = started.elapsed();
     {
         let _reset = scope(Category::Reset);
         let _wait = gpu_wait(8);
-        pause();
-        pause();
+        // Longer than the first wait, however long that sleep really took.
+        let started = Instant::now();
+        while started.elapsed() <= first + Duration::from_millis(5) {
+            pause();
+        }
     }
     let frame = close(&mut session).expect("slow");
     assert_adds_up(&frame);
     assert!(ms(&frame, Category::DiagValidate) >= 4.0);
     assert!(ms(&frame, Category::GpuWait) >= 8.0);
-    assert!(ms(&frame, Category::GpuWait) < ms(&frame, Category::DiagValidate) + 20.0);
+    assert!(ms(&frame, Category::GpuWait) <= frame.ms - ms(&frame, Category::DiagValidate));
     assert_eq!(frame.waits[0].0, "reset");
     assert!(frame.waits.iter().any(|w| w.0 == "diag_validate"));
     let longest = frame.longest_wait.expect("a wait");
@@ -152,6 +158,30 @@ fn disabled_scopes_record_nothing() {
         pause();
     }
     assert_eq!(with_thread(|s| s.ns).expect("thread state"), before);
+}
+
+#[test]
+fn a_shadow_walk_is_charged_to_shadow_reconcile_and_not_left_unexplained() {
+    let walk = crate::cmdlist::shadow_arena::large_slab_walk();
+    let _on = enabled_session(false);
+    let mut session = Session::new();
+    close(&mut session);
+    for _ in 0..4 {
+        walk();
+    }
+    let frame = close(&mut session).expect("slow");
+    assert_adds_up(&frame);
+    let reconcile = ms(&frame, Category::ShadowReconcile);
+    assert!(
+        reconcile > frame.unexplained_ms + frame.guest_cpu_ms,
+        "{reconcile} of {}",
+        frame.ms
+    );
+    assert!(
+        frame.shadow_mb_hashed >= 128.0,
+        "{}",
+        frame.shadow_mb_hashed
+    );
 }
 
 #[test]
