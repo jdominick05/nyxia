@@ -117,8 +117,8 @@ impl PersistRules {
                     bytes.len(),
                     existing_len.unwrap_or(0)
                 );
+                // One line only: both functions reach the GUI log.
                 diag(&line);
-                warn(&line);
                 return false;
             }
         }
@@ -256,6 +256,7 @@ impl PipelineCacheSaver {
             move |line| say(&diag, line),
             Instant::now(),
         );
+        (self.diag_fn)("[nyxia-app] pipeline_cache checkpoint on");
         self.unwritten = checkpointer.unwritten();
         self.checkpoint_stats = Some(checkpointer.stats());
         self.checkpoint = Some(CheckpointThread::spawn(checkpointer));
@@ -649,7 +650,7 @@ mod tests {
                 "[nyxia-app] pipeline_cache save skipped=exceeds_safe_limit bytes=80 existing_bytes=32"
             ]
         );
-        assert_eq!(warns.lock().unwrap().len(), 1);
+        assert!(warns.lock().unwrap().is_empty());
         assert!(!diags.lock().unwrap()[0].contains(&dir.to_string_lossy().to_string()));
 
         // Refuses even if on-disk file disappeared when warm data <= limit was supplied & retained.

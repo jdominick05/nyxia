@@ -132,7 +132,28 @@ fn a_save_needs_both_new_compile_time_and_the_interval() {
     assert_eq!(stats.saves, 2);
     assert_eq!(stats.protected_compile_ms, 41_000);
     assert!(
-        f.log.lock().unwrap()[0].starts_with("[nyxia-app] pipeline_cache checkpoint bytes=25 ")
+        f.log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| { line.starts_with("[nyxia-app] pipeline_cache checkpoint bytes=25 ") })
+    );
+}
+
+#[test]
+fn a_due_save_that_does_not_happen_says_why_once() {
+    let mut f = Fixture::new("why");
+    f.host.compile(3);
+    assert_eq!(f.poll_at(60), Poll::NotDue);
+    assert!(f.log.lock().unwrap().is_empty());
+    assert_eq!(f.poll_at(120), Poll::NotDue);
+    assert_eq!(f.poll_at(122), Poll::NotDue);
+    assert_eq!(
+        f.log.lock().unwrap().as_slice(),
+        [
+            "[nyxia-app] pipeline_cache checkpoint waiting=too_little_new_compile_time \
+          new_compile_ms=3000"
+        ]
     );
 }
 
@@ -148,7 +169,12 @@ fn a_guest_wait_and_short_memory_put_the_save_off() {
     assert_eq!(f.poll_at(202), Poll::LowMemory);
     assert_eq!(f.poll_at(204), Poll::LowMemory);
     assert_eq!(f.host.fetches.load(Ordering::SeqCst), 0);
-    assert_eq!(f.log.lock().unwrap().len(), 1, "said once");
+    let put_off = |line: &&String| line.contains("put off");
+    assert_eq!(
+        f.log.lock().unwrap().iter().filter(put_off).count(),
+        1,
+        "said once"
+    );
     assert_eq!(f.checkpointer.stats().lock().unwrap().put_off_low_memory, 1);
     assert_eq!(f.file(), b"old cache");
 

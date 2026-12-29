@@ -87,6 +87,8 @@ pub(crate) struct Checkpointer {
     last_save: Instant,
     low_memory: bool,
     low_memory_logged: bool,
+    /// Why the last due time passed without a save, as last printed.
+    waiting: Option<&'static str>,
 }
 
 /// Outcome of one poll.
@@ -121,6 +123,7 @@ impl Checkpointer {
             last_save: now,
             low_memory: false,
             low_memory_logged: false,
+            waiting: None,
         }
     }
 
@@ -143,15 +146,22 @@ impl Checkpointer {
         }
         self.last_sample = sample;
         if (self.sources.device_lost)() {
+            self.say_waiting("device_lost");
             return Poll::DeviceLost;
         }
-        if Duration::from_nanos(self.gathered_ns) < MIN_COMPILE
-            || now.saturating_duration_since(self.last_save) < MIN_INTERVAL
-            || !((self.sources.dirty)() || self.unwritten.load(Ordering::Acquire))
-        {
+        if now.saturating_duration_since(self.last_save) < MIN_INTERVAL {
+            return Poll::NotDue;
+        }
+        if Duration::from_nanos(self.gathered_ns) < MIN_COMPILE {
+            self.say_waiting("too_little_new_compile_time");
+            return Poll::NotDue;
+        }
+        if !((self.sources.dirty)() || self.unwritten.load(Ordering::Acquire)) {
+            self.say_waiting("nothing_unsaved");
             return Poll::NotDue;
         }
         if (self.sources.demand_busy)() {
+            self.say_waiting("guest_compile");
             return Poll::GuestWaits;
         }
         if self.memory_is_short() {
@@ -192,7 +202,18 @@ impl Checkpointer {
         ));
         self.gathered_ns = 0;
         self.last_save = now;
+        self.waiting = None;
         Poll::Saved
+    }
+
+    /// Say once per reason why a due save did not happen, so that a run that is killed shows it.
+    fn say_waiting(&mut self, why: &'static str) {
+        if self.waiting.replace(why) != Some(why) {
+            (self.log)(&format!(
+                "[nyxia-app] pipeline_cache checkpoint waiting={why} new_compile_ms={}",
+                self.gathered_ns / 1_000_000
+            ));
+        }
     }
 
     /// Try again after the full interval, keeping the compile time.
