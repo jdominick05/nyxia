@@ -740,6 +740,11 @@ fn resolve_trustworthy_uma_extent(
     None
 }
 
+/// The size a null root view is bound with. D3D12 reads one as 0 and drops writes to it, so the
+/// shader's size check has to refuse every access. The host refuses a view of size 0 and has no
+/// call that clears one it has written; one byte is below every dword access.
+const NULL_ROOT_VIEW_SIZE: u64 = 1;
+
 fn record_root_descriptor(
     obj: &ID3D12GraphicsCommandList,
     is_compute: bool,
@@ -748,6 +753,36 @@ fn record_root_descriptor(
     kind: RootDescriptorKind,
 ) {
     const ROOT_DESC_MIN_SPAN: u64 = 256;
+    // Address 0 names no buffer on either path, and it is a binding: it replaces the last one.
+    if gpu_va == 0 {
+        let mut rec = obj
+            .state
+            .recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let phase = if is_compute {
+            &mut rec.compute_root
+        } else {
+            &mut rec.graphics_root
+        };
+        if phase
+            .params
+            .get(param_index as usize)
+            .is_some_and(|meta| kind.matches(meta))
+        {
+            phase.set_descriptor(
+                param_index,
+                0,
+                NULL_ROOT_VIEW_SIZE,
+                false,
+                false,
+                None,
+                None,
+            );
+            rec.ensure_recording_epoch();
+        }
+        return;
+    }
     let placed_rem_src = obj
         .state
         .buffer_addrs
