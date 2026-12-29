@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, Weak};
 use std::time::Instant;
 
 use gantry_host_api::resource::MemoryClass;
@@ -36,6 +36,9 @@ pub const DEFAULT_INLINE_TEXTURE_BUDGET_BYTES: u64 = 0;
 /// Default maximum number of live cached inline Xbox textures (`0` = unbounded / opt-in).
 /// Set `NYXIA_INLINE_TEXTURE_MAX_ENTRIES=<N>` to enable entry-count LRU eviction.
 pub const DEFAULT_INLINE_TEXTURE_MAX_ENTRIES: usize = 0;
+
+/// The host could not allocate a new inline texture.
+const HOST_CREATE_FAILED: &str = "host-create-failed";
 
 /// Upper bound on view invalidation / scrub retry passes so sustained concurrent view
 /// creation cannot spin indefinitely (`#1087`).
@@ -183,6 +186,8 @@ pub struct InlineTextureCache {
     use_gate: RwLock<()>,
     /// Earliest time of the next idle pass; held for the length of a pass.
     next_idle_pass: Mutex<Instant>,
+    /// Textures that could not be allocated even after evicting idle ones.
+    create_failures: AtomicU64,
     inner: Mutex<InlineTextureCacheInner>,
 }
 
@@ -207,6 +212,7 @@ impl InlineTextureCache {
             max_entries: AtomicU64::new(max_entries as u64),
             use_gate: RwLock::new(()),
             next_idle_pass: Mutex::new(Instant::now() + idle_sweep::PASS_INTERVAL),
+            create_failures: AtomicU64::new(0),
             inner: Mutex::new(InlineTextureCacheInner {
                 next_tick: 1,
                 next_retire_id: 1,
@@ -235,6 +241,23 @@ impl InlineTextureCache {
             inline_texture_budget_bytes_from_env(),
             inline_texture_max_entries_from_env(),
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn create_failure_count(&self) -> u64 {
+        self.create_failures.load(Ordering::Relaxed)
+    }
+
+    /// Count a texture that stays missing; log the 1st, 2nd, 4th, 8th and so on.
+    fn note_create_failure(&self, res_desc: &D3D12_RESOURCE_DESC) {
+        let count = self.create_failures.fetch_add(1, Ordering::Relaxed) + 1;
+        if count.is_power_of_two() {
+            eprintln!(
+                "[nyxia-d3d12] Inline texture not created after evicting idle ones, view skipped: \
+                 width={} height={} mips={} format={} (failures={count})",
+                res_desc.width, res_desc.height, res_desc.mip_levels, res_desc.format,
+            );
+        }
     }
 
     /// Override byte budget and entry count caps at runtime (`0` disables that axis).
@@ -965,7 +988,7 @@ pub(in crate::device) fn resolve_or_create_xbox_texture(
     }
     let estimated_bytes = estimate_texture_bytes(&tex_desc);
     let Ok(tex_id) = state.host.create_texture(&tex_desc) else {
-        return Err("host-create-failed");
+        return Err(HOST_CREATE_FAILED);
     };
     let entry = TextureVaEntry {
         texture_id: tex_id,
@@ -1049,4 +1072,36 @@ pub(in crate::device) fn resolve_or_create_xbox_texture(
         0
     };
     Ok((entry, true, uploaded))
+}
+
+/// [`resolve_or_create_xbox_texture`] for a new shader view. The guard keeps idle eviction off
+/// the texture: hold it until the view is in its slot and registered. A failed allocation is
+/// retried once after evicting what is already known to be unreferenced; memory of textures the
+/// GPU may still use comes back only later.
+pub(in crate::device) fn resolve_xbox_texture_for_view<'a>(
+    state: &'a DeviceState,
+    res_desc: &D3D12_RESOURCE_DESC,
+    guest_va: u64,
+    desc_format: DXGI_FORMAT,
+    require_uav: bool,
+) -> (
+    RwLockReadGuard<'a, ()>,
+    Result<(TextureVaEntry, bool, u64), &'static str>,
+) {
+    let cache = &state.xbox_inline_textures;
+    let resolve =
+        || resolve_or_create_xbox_texture(state, res_desc, guest_va, desc_format, require_uav);
+    let in_use = cache.use_guard();
+    let first = resolve();
+    if first.as_ref().err() != Some(&HOST_CREATE_FAILED) {
+        return (in_use, first);
+    }
+    drop(in_use);
+    cache.evict_idle_now(&*state.host, &state.upload_tracker);
+    let in_use = cache.use_guard();
+    let second = resolve();
+    if second.as_ref().err() == Some(&HOST_CREATE_FAILED) {
+        cache.note_create_failure(res_desc);
+    }
+    (in_use, second)
 }

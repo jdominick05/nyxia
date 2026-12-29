@@ -9,6 +9,7 @@ use super::*;
 use crate::device::descriptors::write_shader_descriptor;
 use crate::device::resources::{
     IDLE_AGE, IDLE_AGE_UNDER_PRESSURE, idle_age, resolve_or_create_xbox_texture,
+    resolve_xbox_texture_for_view,
 };
 use crate::heap::{HeapCpuBacking, HeapEntry};
 
@@ -308,4 +309,44 @@ fn idle_age_shortens_under_video_memory_pressure() {
     assert_eq!(idle_age(None), IDLE_AGE);
     assert_eq!(idle_age(usage(800)), IDLE_AGE);
     assert_eq!(idle_age(usage(801)), IDLE_AGE_UNDER_PRESSURE);
+}
+
+#[test]
+fn failed_allocation_evicts_unbound_textures_and_retries_once() {
+    use std::sync::atomic::Ordering;
+
+    let f = fixture();
+    let (old, _) = f.bind(0, 0);
+    f.overwrite(0);
+    assert_eq!(f.pass(Instant::now()), Some(0));
+    let resolve = || {
+        let (_in_use, result) = resolve_xbox_texture_for_view(
+            &f.dev.state,
+            &make_linear_rgba8_2d_desc(16, 16),
+            f.buffers[1].as_ptr() as u64,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            false,
+        );
+        result
+    };
+
+    f.raw.fail_creates.store(1, Ordering::Relaxed);
+    assert!(resolve().is_ok(), "the retry creates it");
+    assert_eq!(
+        f.raw.destroyed_textures(),
+        [old],
+        "long before the idle age"
+    );
+    assert_eq!(f.dev.state.xbox_inline_textures.create_failure_count(), 0);
+
+    f.raw.fail_creates.store(2, Ordering::Relaxed);
+    let (_in_use, result) = resolve_xbox_texture_for_view(
+        &f.dev.state,
+        &make_linear_rgba8_2d_desc(16, 16),
+        f.buffers[2].as_ptr() as u64,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        false,
+    );
+    assert_eq!(result.err(), Some("host-create-failed"));
+    assert_eq!(f.dev.state.xbox_inline_textures.create_failure_count(), 1);
 }

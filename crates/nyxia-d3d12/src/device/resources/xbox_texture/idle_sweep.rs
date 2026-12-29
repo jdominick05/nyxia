@@ -112,6 +112,18 @@ impl InlineTextureCache {
         }
     }
 
+    /// Free what can be freed at once, for an allocation that just failed: the textures already
+    /// retired, and those an earlier pass found unreferenced, whatever their age. Must not be
+    /// called while holding [`Self::use_guard`].
+    pub(crate) fn evict_idle_now(&self, host: &dyn HostGpu, upload_tracker: &UploadTracker) {
+        let _pass = self
+            .next_idle_pass
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _ = self.evict_idle_pass(host, upload_tracker, Instant::now(), Duration::ZERO);
+        let _ = self.reap_completed(host);
+    }
+
     /// One pass at time `now`. Returns the number of textures retired, or `None` if a view was
     /// being created and nothing was done.
     pub(crate) fn evict_idle_pass(

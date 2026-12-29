@@ -27,6 +27,8 @@ struct DestroyTrackingHost {
     write_descs: Mutex<Vec<(DescriptorHeapId, u32, Vec<Descriptor>)>>,
     copy_calls: Mutex<Vec<Vec<DescriptorCopy>>>,
     write_hook: Mutex<Option<WriteDescriptorsHook>>,
+    /// The next so many `create_texture` calls fail.
+    fail_creates: std::sync::atomic::AtomicU32,
 }
 
 impl DestroyTrackingHost {
@@ -39,6 +41,7 @@ impl DestroyTrackingHost {
             write_descs: Mutex::new(Vec::new()),
             copy_calls: Mutex::new(Vec::new()),
             write_hook: Mutex::new(None),
+            fail_creates: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -97,6 +100,13 @@ impl HostGpu for DestroyTrackingHost {
     }
 
     fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+        use std::sync::atomic::Ordering::Relaxed;
+        // Only the test thread creates textures.
+        let failures = self.fail_creates.load(Relaxed);
+        if failures > 0 {
+            self.fail_creates.store(failures - 1, Relaxed);
+            return Err(GpuError::OutOfMemory);
+        }
         self.inner.create_texture(desc)
     }
 
