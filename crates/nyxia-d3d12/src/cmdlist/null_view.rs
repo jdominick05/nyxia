@@ -18,23 +18,24 @@ struct NullPage {
 impl NullPage {
     fn new(host: &Arc<dyn HostGpu>, usage: BufferUsage) -> GpuResult<Self> {
         let desc = BufferDesc::new(NULL_PAGE_BYTES, usage).in_memory(MemoryClass::Upload);
-        let mut page = Self {
+        let buffer = host.create_buffer(&desc)?;
+        let address = Self::fill(host.as_ref(), buffer)
+            // Nothing has been given its address yet.
+            .inspect_err(|_| host.destroy_buffer(buffer))?;
+        Ok(Self {
             host: Arc::clone(host),
-            buffer: host.create_buffer(&desc)?,
-            address: 0,
-        };
-        let mut mapped = host.map_buffer(page.buffer, 0, NULL_PAGE_BYTES)?;
+            buffer,
+            address,
+        })
+    }
+
+    /// Zero the page and return its address.
+    fn fill(host: &dyn HostGpu, buffer: BufferId) -> GpuResult<u64> {
+        let mut mapped = host.map_buffer(buffer, 0, NULL_PAGE_BYTES)?;
         let filled = mapped.write(0, &vec![0; NULL_PAGE_BYTES as usize]);
         host.unmap_buffer(mapped);
         filled?;
-        page.address = host.buffer_address(page.buffer)?;
-        Ok(page)
-    }
-}
-
-impl Drop for NullPage {
-    fn drop(&mut self) {
-        self.host.destroy_buffer(self.buffer);
+        host.buffer_address(buffer)
     }
 }
 
@@ -64,18 +65,42 @@ impl NullRootPages {
             ..BufferUsage::NONE
         };
         let page = NullPage::new(host, usage)?;
-        // Another thread may have stored its page first; this one is then destroyed.
-        Ok(cell.get_or_init(|| page).address)
-    }
-
-    /// Whether there is a page, which submitted work may still be reading.
-    pub(crate) fn allocated(&self) -> bool {
-        self.read.get().is_some() || self.write.get().is_some()
+        let address = page.address;
+        match cell.set(page) {
+            Ok(()) => Ok(address),
+            Err(unused) => {
+                // Another thread stored its page first, so this one was never bound.
+                unused.host.destroy_buffer(unused.buffer);
+                self.address(host, writable)
+            }
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn buffer(&self, writable: bool) -> Option<BufferId> {
         let cell = if writable { &self.write } else { &self.read };
         cell.get().map(|page| page.buffer)
+    }
+}
+
+impl Drop for NullRootPages {
+    /// Submitted work may still read a page. They are destroyed only once the host has gone
+    /// idle, and leaked when that cannot be confirmed. Every command list shares them, so this
+    /// runs after the last one and the device are gone.
+    fn drop(&mut self) {
+        let pages = [self.read.take(), self.write.take()];
+        let Some(host) = pages
+            .iter()
+            .flatten()
+            .next()
+            .map(|page| Arc::clone(&page.host))
+        else {
+            return;
+        };
+        if host.wait_idle().is_ok() {
+            for page in pages.into_iter().flatten() {
+                host.destroy_buffer(page.buffer);
+            }
+        }
     }
 }

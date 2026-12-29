@@ -2,6 +2,7 @@
 //! size check refuses.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use gantry_host_api::command::{CommandListKind, RootDescriptor};
 use gantry_host_api::pipeline::{
@@ -11,6 +12,7 @@ use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass};
 
 use super::*;
 use crate::cmdlist::draws::cmd_dispatch;
+use crate::cmdlist::null_view::NullRootPages;
 use crate::cmdlist::recording::ReplayOp;
 use crate::cmdlist::roots::{
     cmd_set_compute_root_constant_buffer_view, cmd_set_compute_root_shader_resource_view,
@@ -133,6 +135,12 @@ fn assert_null_views_replace_bindings(xbox: bool) {
         cmd_set_pipeline_state(list, pso.as_void_ptr());
     }
 
+    // The setter for another kind of parameter makes no page.
+    let buffers = host.created_buffers.load(Ordering::Relaxed);
+    // SAFETY: Live command list.
+    unsafe { cmd_set_compute_root_shader_resource_view(list, 0, 0) };
+    assert_eq!(host.created_buffers.load(Ordering::Relaxed), buffers);
+
     // Set before anything is bound.
     let count = null_views_counted();
     let first = bind_and_dispatch(&host, list, 0);
@@ -211,4 +219,110 @@ fn a_null_root_view_replaces_the_binding_on_a_desktop_list() {
 #[test]
 fn a_null_root_view_replaces_the_binding_on_an_xbox_list() {
     assert_null_views_replace_bindings(true);
+}
+
+/// A list with one root CBV and no page for a null view yet.
+fn list_without_pages(
+    host: &Arc<ReplayTestHost>,
+    xbox: bool,
+) -> (
+    crate::com::ComPtr<ID3D12GraphicsCommandList>,
+    crate::com::ComPtr<crate::root_sig::ID3D12RootSignature>,
+) {
+    let host_dyn: Arc<dyn HostGpu> = host.clone();
+    let id = host_dyn
+        .create_root_signature(&RootSignatureDesc::new(&[RootParameter::Cbv {
+            shader_register: 0,
+            register_space: 0,
+        }]))
+        .expect("root signature");
+    let signature = crate::root_sig::new_root_signature(
+        Arc::clone(&host_dyn),
+        id,
+        vec![RootParamMeta::Cbv {
+            shader_register: 0,
+            register_space: 0,
+        }],
+        Vec::new(),
+    );
+    let descriptors = Arc::new(DescriptorRegistry::new());
+    let addrs = Arc::new(BufferAddressRegistry::default());
+    let kind = crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT;
+    let cl = if xbox {
+        let dual = Arc::new(std::sync::RwLock::new(std::collections::HashMap::new()));
+        new_xbox_command_list(
+            host_dyn,
+            descriptors,
+            addrs,
+            dual,
+            kind,
+            std::ptr::null_mut(),
+        )
+    } else {
+        new_command_list(host_dyn, descriptors, addrs, kind, std::ptr::null_mut())
+    }
+    .expect("command list");
+    // SAFETY: Live command list and root signature.
+    unsafe { cmd_set_compute_root_signature(cl.as_void_ptr(), signature.as_void_ptr()) };
+    (cl, signature)
+}
+
+fn set_null_view_without_memory(xbox: bool) {
+    let host = Arc::new(ReplayTestHost::new());
+    let (cl, _signature) = list_without_pages(&host, xbox);
+    let _milestones = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let before = crate::trace::snapshot_gpu_execution_milestones();
+    host.fail_create_buffer.store(true, Ordering::Release);
+    // SAFETY: Live command list.
+    unsafe { cmd_set_compute_root_constant_buffer_view(cl.as_void_ptr(), 0, 0) };
+    host.fail_create_buffer.store(false, Ordering::Release);
+
+    let delta = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before);
+    assert_eq!(delta.null_root_views_bound, 0);
+    assert_eq!(delta.null_root_views_dropped, u64::from(xbox));
+    assert!(
+        cl.state
+            .recording
+            .lock()
+            .unwrap()
+            .compute_root
+            .descriptors
+            .is_empty()
+    );
+    // SAFETY: Live command list.
+    let closed = unsafe { cmd_close(cl.as_void_ptr()) };
+    assert_eq!(closed == S_OK, xbox, "xbox={xbox}");
+}
+
+#[test]
+fn an_xbox_list_records_nothing_when_there_is_no_memory_for_a_null_view() {
+    set_null_view_without_memory(true);
+}
+
+#[test]
+fn a_desktop_list_fails_close_when_there_is_no_memory_for_a_null_view() {
+    set_null_view_without_memory(false);
+}
+
+#[test]
+fn the_null_pages_are_destroyed_only_after_the_host_has_gone_idle() {
+    for idle_fails in [false, true] {
+        let host = Arc::new(ReplayTestHost::new());
+        let host_dyn: Arc<dyn HostGpu> = host.clone();
+        let pages = NullRootPages::default();
+        pages.address(&host_dyn, false).expect("read page");
+        pages.address(&host_dyn, true).expect("write page");
+        host.fail_wait_idle.store(idle_fails, Ordering::Release);
+        let destroyed = host.destroyed_buffers.load(Ordering::Relaxed);
+        let waits = host.wait_idle_calls.load(Ordering::Relaxed);
+        drop(pages);
+        assert_eq!(host.wait_idle_calls.load(Ordering::Relaxed), waits + 1);
+        assert_eq!(
+            host.destroyed_buffers.load(Ordering::Relaxed) - destroyed,
+            if idle_fails { 0 } else { 2 },
+            "idle_fails={idle_fails}"
+        );
+    }
 }

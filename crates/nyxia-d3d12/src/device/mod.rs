@@ -580,8 +580,6 @@ impl Drop for DeviceState {
             || drain_uma_here
             || drain_rt_timestamps
             || drain_bvh_telemetry
-            // Destroyed with the descriptor registry, after this wait.
-            || self.descriptors.null_root_pages.allocated()
         {
             if self.host.wait_idle().is_ok() {
                 if drain_rt_timestamps {

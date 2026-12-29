@@ -751,12 +751,6 @@ fn record_null_root_view(
     param_index: u32,
     kind: RootDescriptorKind,
 ) {
-    let writable = matches!(kind, RootDescriptorKind::Uav);
-    let page = obj
-        .state
-        .descriptors
-        .null_root_pages
-        .address(&obj.state.host, writable);
     let mut rec = obj
         .state
         .recording
@@ -774,7 +768,14 @@ fn record_null_root_view(
     {
         return;
     }
-    match page {
+    // Under the lock, which is this list's own: only a device's first null view allocates.
+    let writable = matches!(kind, RootDescriptorKind::Uav);
+    match obj
+        .state
+        .descriptors
+        .null_root_pages
+        .address(&obj.state.host, writable)
+    {
         // No buffer id and no guest address: nothing may treat the page as guest memory.
         Ok(address) => {
             phase.set_descriptor(
@@ -788,6 +789,15 @@ fn record_null_root_view(
             );
             rec.ensure_recording_epoch();
             crate::trace::record_null_root_view_bound();
+        }
+        // As for an address with no translation, an Xbox list records nothing.
+        Err(_) if obj.state.is_xbox => {
+            trace_va_translate_miss_with_span(
+                "SetRootDescriptor",
+                "null_page_unavailable",
+                NULL_ROOT_VIEW_SIZE,
+            );
+            crate::trace::record_null_root_view_dropped();
         }
         Err(err) => rec.record_err(Err(err)),
     }

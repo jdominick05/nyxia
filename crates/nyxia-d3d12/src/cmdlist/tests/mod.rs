@@ -1127,6 +1127,7 @@ struct ReplayTestHost {
     on_copy_buffer: Mutex<Option<Box<dyn FnMut(&BufferCopy) + Send>>>,
     captured_barriers: Mutex<Vec<Barrier>>,
     fail_wait_idle: AtomicBool,
+    fail_create_buffer: AtomicBool,
     lifecycle_events: Mutex<Vec<&'static str>>,
     root_descriptor_calls: Mutex<Vec<RootDescriptor>>,
     root_constant_calls: Mutex<Vec<(u32, Vec<u32>)>>,
@@ -1176,6 +1177,7 @@ impl ReplayTestHost {
             on_copy_buffer: Mutex::new(None),
             captured_barriers: Mutex::new(Vec::new()),
             fail_wait_idle: AtomicBool::new(false),
+            fail_create_buffer: AtomicBool::new(false),
             lifecycle_events: Mutex::new(Vec::new()),
             root_descriptor_calls: Mutex::new(Vec::new()),
             root_constant_calls: Mutex::new(Vec::new()),
@@ -1250,6 +1252,9 @@ impl HostGpu for ReplayTestHost {
     }
     fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
         self.created_buffers.fetch_add(1, Ordering::Relaxed);
+        if self.fail_create_buffer.load(Ordering::Acquire) {
+            return Err(GpuError::OutOfMemory);
+        }
         self.inner.create_buffer(desc)
     }
     fn destroy_buffer(&self, buffer: BufferId) {
