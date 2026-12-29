@@ -392,7 +392,7 @@ impl HostGpu for SessionHostGpu {
 
     fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
         let inner = self.require_inner("create_command_list")?;
-        let id = inner.create_command_list(kind)?;
+        let id = noting_device_loss(inner.create_command_list(kind))?;
         if let Some(timer) = self.gpu_timer(&inner) {
             timer.list_created(id, kind);
         }
@@ -419,13 +419,17 @@ impl HostGpu for SessionHostGpu {
     }
 
     fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
-        self.require_inner("begin_command_list")?
-            .begin_command_list(list)
+        noting_device_loss(
+            self.require_inner("begin_command_list")?
+                .begin_command_list(list),
+        )
     }
 
     fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
-        self.require_inner("end_command_list")?
-            .end_command_list(list)
+        noting_device_loss(
+            self.require_inner("end_command_list")?
+                .end_command_list(list),
+        )
     }
 
     fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
@@ -647,8 +651,10 @@ impl HostGpu for SessionHostGpu {
     }
 
     fn signal_fence(&self, fence: FenceId, value: u64) -> GpuResult<()> {
-        self.require_inner("signal_fence")?
-            .signal_fence(fence, value)
+        noting_device_loss(
+            self.require_inner("signal_fence")?
+                .signal_fence(fence, value),
+        )
     }
 
     fn wait_idle(&self) -> GpuResult<()> {
@@ -680,12 +686,14 @@ impl HostGpu for SessionHostGpu {
         swapchain: SwapchainId,
         timeout_ns: Option<u64>,
     ) -> GpuResult<AcquiredImage> {
-        self.require_inner("acquire_next_image")?
-            .acquire_next_image(swapchain, timeout_ns)
+        noting_device_loss(
+            self.require_inner("acquire_next_image")?
+                .acquire_next_image(swapchain, timeout_ns),
+        )
     }
 
     fn present(&self, swapchain: SwapchainId, image: AcquiredImage) -> GpuResult<PresentResult> {
-        self.require_inner("present")?.present(swapchain, image)
+        noting_device_loss(self.require_inner("present")?.present(swapchain, image))
     }
 
     fn resize_swapchain(

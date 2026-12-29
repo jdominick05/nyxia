@@ -378,6 +378,9 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
     if num_command_lists == 0 || command_lists.is_null() {
         return;
     }
+    if obj.state.quiet_exit() {
+        return;
+    }
     let _cost = frame_cost::scope(Category::Submit);
     let _queue = frame_cost::queue_label(match obj.state.desc.ty {
         D3D12_COMMAND_LIST_TYPE_COMPUTE => "compute",
@@ -1567,6 +1570,9 @@ pub(super) unsafe extern "win64" fn queue_signal(
     let cmd = match obj.state.acquire_sync_cmdlist() {
         Ok(cmd) => cmd,
         Err(error) => {
+            if obj.state.refused_by_quiet_exit(&error) {
+                return S_OK;
+            }
             report_queue_diag_failure(
                 QueueDiagOperation::Signal,
                 QueueDiagStage::CreateCommandList,
@@ -1608,6 +1614,9 @@ pub(super) unsafe extern "win64" fn queue_signal(
             S_OK
         }
         Err((stage, error)) => {
+            if obj.state.refused_by_quiet_exit(&error) {
+                return S_OK;
+            }
             report_queue_diag_failure(
                 QueueDiagOperation::Signal,
                 stage,
@@ -1643,6 +1652,9 @@ pub(super) unsafe extern "win64" fn queue_wait(
     let cmd = match obj.state.acquire_sync_cmdlist() {
         Ok(cmd) => cmd,
         Err(error) => {
+            if obj.state.refused_by_quiet_exit(&error) {
+                return S_OK;
+            }
             report_queue_diag_failure(
                 QueueDiagOperation::Wait,
                 QueueDiagStage::CreateCommandList,
@@ -1677,6 +1689,9 @@ pub(super) unsafe extern "win64" fn queue_wait(
             S_OK
         }
         Err((stage, error)) => {
+            if obj.state.refused_by_quiet_exit(&error) {
+                return S_OK;
+            }
             report_queue_diag_failure(
                 QueueDiagOperation::Wait,
                 stage,

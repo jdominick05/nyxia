@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 use super::pso_lifecycle::{PsoLifecycleCounters, PsoLifecycleSnapshot};
 use super::{d3d12_trace_enabled, take_saturating_trace_budget};
@@ -937,7 +938,32 @@ pub fn record_presented_frame() {
     GPU_MILESTONES
         .presented_frames
         .fetch_add(1, Ordering::Relaxed);
+    let now = PRESENT_CLOCK
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis() as u64;
+    // Stored plus one so that zero means "nothing presented".
+    LAST_PRESENT_MS.store(now.saturating_add(1), Ordering::Relaxed);
     crate::frame_cost::on_present();
+}
+
+static PRESENT_CLOCK: OnceLock<Instant> = OnceLock::new();
+static LAST_PRESENT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Forget the last presented frame, so a new session reports none until its own first one.
+/// `PRESENT_CLOCK` is only the origin of the stored time and stays.
+pub(crate) fn clear_last_present() {
+    LAST_PRESENT_MS.store(0, Ordering::Relaxed);
+}
+
+/// Milliseconds since the last presented frame, or `None` if none was presented.
+///
+/// Takes no lock and does not allocate, so an exception handler may call it.
+#[must_use]
+pub fn ms_since_last_present() -> Option<u64> {
+    let clock = PRESENT_CLOCK.get()?;
+    let last = LAST_PRESENT_MS.load(Ordering::Relaxed).checked_sub(1)?;
+    Some((clock.elapsed().as_millis() as u64).saturating_sub(last))
 }
 
 /// Increment `draw_calls_attempted`.

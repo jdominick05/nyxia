@@ -617,3 +617,19 @@ fn veh_query_mbi_returns_host_image_region() {
     assert_eq!(mbi.state, 0x1000); // MEM_COMMIT
     assert_eq!(mbi.mem_type, 0x0100_0000); // MEM_IMAGE
 }
+
+#[test]
+fn veh_fault_context_line_names_the_guest_thread_and_present_age() {
+    let mut buf = [0u8; veh_sibling::FAULT_CONTEXT_BUF_LEN];
+    let len = veh_sibling::format_fault_context(u32::MAX, u64::MAX, Some(u64::MAX), &mut buf);
+    assert_eq!(
+        std::str::from_utf8(&buf[..len]).unwrap(),
+        "[nyxia-veh]   context tid=4294967295 guest_thread=18446744073709551615 \
+         ms_since_present=18446744073709551615\n"
+    );
+    let len = veh_sibling::format_fault_context(7, 18, None, &mut buf);
+    assert_eq!(
+        std::str::from_utf8(&buf[..len]).unwrap(),
+        "[nyxia-veh]   context tid=7 guest_thread=18 ms_since_present=none\n"
+    );
+}

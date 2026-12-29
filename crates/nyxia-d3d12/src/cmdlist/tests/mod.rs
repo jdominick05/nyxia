@@ -1,5 +1,6 @@
 pub(crate) mod indirect_tests;
 mod pointer_validation_tests;
+mod quiet_exit_tests;
 mod rebar_tests;
 mod root_bounds_tests;
 pub(crate) mod shadow_arena_tests;
