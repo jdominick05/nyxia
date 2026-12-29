@@ -7,7 +7,8 @@ use crate::mem_ledger::TileRecord;
 
 /// Pages from the start of each range that every reconcile walk reads (256 MiB).
 pub(super) const NEAR_PAGES: u64 = 65_536;
-/// Pages past them that one walk of a map reads, in turn (8 MiB).
+/// Size of the slab-aligned blocks in which the pages past them are read, in turn (8 MiB). One walk
+/// of a map reads whole blocks until it has this many pages.
 pub(super) const FAR_SLICE_PAGES: u64 = 2_048;
 
 const PRIME1: u64 = 0x9E37_79B1_85EB_CA87;
@@ -324,8 +325,13 @@ pub struct SlabOwnershipMap {
     ranges: Vec<ShadowRange>,
     /// Ever-promoted tile history for the memory ledger (`#1155`); not ownership state.
     tiles: TileRecord,
-    /// Slab page at which the next walk goes on past the near pages.
-    far_cursor: u64,
+    /// By slab block, since when it has waited: twice the number of the walk that last read its
+    /// pages past the near ones, or one less than twice that of the walk that first found it
+    /// there, so that a block never read goes first among those of one walk. Zero for a block
+    /// never found there.
+    far_visits: Vec<u64>,
+    /// Walks of this map so far.
+    walks: u64,
 }
 
 impl SlabOwnershipMap {
@@ -346,7 +352,8 @@ impl SlabOwnershipMap {
             invalidation_seq: 0,
             ranges: Vec::new(),
             tiles: TileRecord::default(),
-            far_cursor: 0,
+            far_visits: Vec::new(),
+            walks: 0,
         }
     }
 
@@ -977,10 +984,12 @@ impl SlabOwnershipMap {
     }
 
     /// The sub-pages one reconcile walk reads, ascending: those of the first `NEAR_PAGES` pages
-    /// of each range, and the next `FAR_SLICE_PAGES` of all the pages past them, so that a map is
-    /// covered in the returned number of walks. A CPU write past the near pages is therefore seen
-    /// that many walks late at most.
+    /// of each range, and those of the pages past them in the blocks that have waited longest.
+    /// Also returns how many such blocks there are: each is read within that many walks, however
+    /// ranges are promoted and invalidated in between, so a CPU write there is seen that many
+    /// walks late at most.
     pub(super) fn snapshot_walk_subpages(&mut self) -> (Vec<(u64, u64, u64)>, u64) {
+        self.walks += 1;
         // `(range, first far page, end)` of every range longer than the near pages.
         let far: Vec<(usize, u64, u64)> = self
             .ranges
@@ -992,19 +1001,39 @@ impl SlabOwnershipMap {
                 (first < end).then_some((i, first, end))
             })
             .collect();
-        let far_pages: u64 = far.iter().map(|&(_, first, end)| end - first).sum();
+        let mut blocks: Vec<u64> = far
+            .iter()
+            .flat_map(|&(_, first, end)| first / FAR_SLICE_PAGES..=(end - 1) / FAR_SLICE_PAGES)
+            .collect();
+        blocks.dedup();
+        if let Some(&last) = blocks.last()
+            && self.far_visits.len() <= last as usize
+        {
+            self.far_visits.resize(last as usize + 1, 0);
+        }
+        // A new block waits from now on, so blocks that keep appearing cannot hold back others.
+        let (arrived, read) = (2 * self.walks - 1, 2 * self.walks);
+        for &block in &blocks {
+            let visit = &mut self.far_visits[block as usize];
+            if *visit == 0 {
+                *visit = arrived;
+            }
+        }
+        let far_blocks = blocks.len() as u64;
+        blocks.sort_unstable_by_key(|&block| (self.far_visits[block as usize], block));
         let mut picked: Vec<(usize, u64, u64)> = Vec::new();
-        let mut left = FAR_SLICE_PAGES;
-        let cursor = self.far_cursor;
-        // From the cursor to the last page, then from the first page up to the cursor.
-        for (low, high) in [(cursor, u64::MAX), (0, cursor)] {
+        let mut pages = 0;
+        for block in blocks {
+            if pages >= FAR_SLICE_PAGES {
+                break;
+            }
+            self.far_visits[block as usize] = read;
+            let (low, high) = (block * FAR_SLICE_PAGES, (block + 1) * FAR_SLICE_PAGES);
             for &(i, first, end) in &far {
-                let from = first.max(low);
-                let to = end.min(high).min(from.saturating_add(left));
+                let (from, to) = (first.max(low), end.min(high));
                 if from < to {
-                    left -= to - from;
+                    pages += to - from;
                     picked.push((i, from, to));
-                    self.far_cursor = to;
                 }
             }
         }
@@ -1029,7 +1058,7 @@ impl SlabOwnershipMap {
                 read(from, to);
             }
         }
-        (subpages, far_pages.div_ceil(FAR_SLICE_PAGES))
+        (subpages, far_blocks)
     }
 
     /// Invalidate ONLY the exact clamped `(sub_start, sub_end)` slices in `modified_subpages`
@@ -1122,12 +1151,42 @@ mod pages_past_tests {
         for walk in 0..6 {
             let (read, cycle) = map.snapshot_walk_subpages();
             assert_eq!(cycle, 3);
-            assert_eq!(read.len() as u64, NEAR_PAGES + FAR_SLICE_PAGES);
+            let far = read.len() as u64 - NEAR_PAGES;
+            assert!(
+                (1..2 * FAR_SLICE_PAGES).contains(&far),
+                "walk {walk}: {far}"
+            );
             assert!(read.windows(2).all(|w| w[0].0 < w[1].0), "walk {walk}");
             assert_eq!(read[NEAR_PAGES as usize - 1].0, (NEAR_PAGES - 1) * PAGE);
             seen.extend(read.iter().map(|&(start, ..)| start / PAGE));
             if walk == 2 {
                 assert_eq!(seen.len() as u64, pages);
+            }
+        }
+    }
+
+    #[test]
+    fn a_far_page_is_read_within_the_cycle_while_ranges_split_and_merge() {
+        const PAGE: u64 = OWNERSHIP_HASH_PAGE_BYTES;
+        const BLOCKS: u64 = 4;
+        let pages = NEAR_PAGES + BLOCKS * FAR_SLICE_PAGES;
+        let mut map = SlabOwnershipMap::new(pages * PAGE);
+        map.promote(0, pages * PAGE, &mut |_, _| 1);
+        // Splitting two blocks into the range moves the far part by two blocks and back.
+        let cut = 2 * FAR_SLICE_PAGES * PAGE;
+        let target = (pages - 1) * PAGE;
+        let mut waited = 0;
+        for walk in 0..40 {
+            let (read, _) = map.snapshot_walk_subpages();
+            waited += 1;
+            if read.iter().any(|&(start, ..)| start == target) {
+                waited = 0;
+            }
+            assert!(waited < BLOCKS, "walk {walk}");
+            if walk % 3 == 0 {
+                map.invalidate(cut, cut + PAGE, None);
+            } else {
+                map.promote(cut, cut + PAGE, &mut |_, _| 1);
             }
         }
     }

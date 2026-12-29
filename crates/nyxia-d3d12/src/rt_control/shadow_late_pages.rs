@@ -2,9 +2,10 @@
 //!
 //! Counts the changed pages the coherent reconcile finds 256 MiB or more past the start of their
 //! range. Every walk reads the pages before that; the ones past it are read in slices, so these
-//! writes are the ones seen late, by at most `far_cycle_walks` walks. A shadow that watched only
-//! the first 256 MiB of each range lost every one of them. Pages at range edges that a promotion
-//! finds changed are not counted.
+//! writes are the ones seen late, by at most `far_cycle_walks` walks of their slab (the most 8 MiB
+//! blocks any slab had past its near pages), however ranges changed meanwhile. A shadow that
+//! watched only the first 256 MiB of each range lost every one of them. Pages at range edges
+//! that a promotion finds changed are not counted.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};

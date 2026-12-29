@@ -359,7 +359,8 @@ fn shadow_reconcile_tracks_every_page_of_a_large_range() {
         }
     };
     write(512 * MIB);
-    // 768 MiB past the near part, 8 MiB a walk.
+    // The 768 MiB past the near part are 96 blocks of 8 MiB, one read a walk; the write is in the
+    // 33rd.
     let mut far = 0;
     let mut walks = 0;
     while far == 0 && walks < 96 {
