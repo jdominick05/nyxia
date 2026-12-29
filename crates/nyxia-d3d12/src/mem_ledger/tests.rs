@@ -442,6 +442,30 @@ fn overlap_classes_match_a_pairwise_reference() {
 }
 
 #[test]
+fn shareable_entries_have_a_covering_range_of_the_same_format_and_layout() {
+    let mut other_format = ranged(0x1000, 0x1000, 2);
+    other_format.key.format = gantry_host_api::resource::Format::R8Unorm;
+    let mut other_layout = ranged(0x1800, 0x100, 4);
+    other_layout.key.layout += 1;
+    let entries = [
+        ranged(0x1000, 0x1000, 1),
+        other_format,
+        other_layout,
+        // Equal to the first one, which stays.
+        ranged(0x1000, 0x1000, 8),
+        // Strictly inside it, twice.
+        ranged(0x1800, 0x100, 16),
+        ranged(0x1800, 0x100, 32),
+        // Ends after it.
+        ranged(0x1f00, 0x200, 64),
+    ];
+    let walk = classify(&entries);
+    let class = |c: OverlapClass| (c.count, c.estimated_bytes);
+    assert_eq!(class(walk.shareable_identical), (1, 8));
+    assert_eq!(class(walk.shareable_contained), (2, 16 + 32));
+}
+
+#[test]
 fn unreadable_ranges_are_flagged_with_one_query_per_page_run() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 

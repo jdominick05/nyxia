@@ -374,6 +374,22 @@ pub(super) fn build_sample(t_ms: u64, i: &LedgerInputs) -> Sample {
             "inline_tex_container_estimated_bytes",
             overlap.container.estimated_bytes,
         ),
+        (
+            "inline_tex_shareable_contained_count",
+            overlap.shareable_contained.count,
+        ),
+        (
+            "inline_tex_shareable_contained_estimated_bytes",
+            overlap.shareable_contained.estimated_bytes,
+        ),
+        (
+            "inline_tex_shareable_identical_count",
+            overlap.shareable_identical.count,
+        ),
+        (
+            "inline_tex_shareable_identical_estimated_bytes",
+            overlap.shareable_identical.estimated_bytes,
+        ),
         ("inline_tex_unreadable_count", inline.unreadable_entries),
         (
             "inline_tex_unreadable_estimated_bytes",
