@@ -1,5 +1,6 @@
 //! Xbox-origin extended command-list discovery slots and tracing helpers.
 
+mod arg_probe;
 mod discovery;
 mod draw_dispatch;
 mod draw_mesh;
@@ -18,6 +19,7 @@ use super::vtable::{
     XboxGraphicsCommandListExtensionFn,
 };
 
+pub(super) use arg_probe::on_close as probe_slot_args_on_close;
 pub use draw_mesh::{DirectMeshDrawStats, snapshot_direct_mesh_draw_stats};
 
 pub use discovery::{

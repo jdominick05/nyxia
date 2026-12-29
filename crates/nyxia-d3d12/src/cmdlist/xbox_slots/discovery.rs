@@ -1031,6 +1031,7 @@ pub(super) fn trace_xbox_cmdlist_ext_slot_kind(
     kind: XboxExtSlotTraceKind,
 ) {
     let args = [arg1, arg2, arg3];
+    super::arg_probe::on_slot_call(slot, this, args);
     let Some((index, new_count, first_hit)) =
         record_xbox_cmdlist_ext_slot_count_and_claim(slot, args, &XBOX_EXT_SLOT_TABLE)
     else {

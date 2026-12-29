@@ -2637,6 +2637,7 @@ unsafe extern "win64" fn cmd_close(this: *mut c_void) -> HRESULT {
         rec.record_err_for("FlushInlineUpload", Err(e));
     }
     rec.closed = true;
+    xbox_slots::probe_slot_args_on_close(this, &rec);
     if let Some(err) = rec.last_error.as_ref() {
         // Nothing is submitted during a quiet exit, so a list the closed session could not
         // close does no harm.
