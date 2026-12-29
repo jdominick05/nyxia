@@ -13,9 +13,9 @@ use gantry_host_api::{CommandListId, DescriptorHeapId, GpuError, GpuResult, Host
 use crate::heap::{BufferViewMeta, CpuDescriptorSlot, HeapEntry};
 use crate::queue::ScratchBufferReaper;
 
-use super::PAGE_HASH_UNTRACKED;
 use super::owner::{ShadowArenaEntry, ShadowArenaOwner};
 use super::ownership::{PromoteMode, RangeClassification};
+use super::walk::modified_subpages;
 
 /// Bounded timeout when draining in-flight submissions referencing a descriptor heap or waiting on
 /// a pre-submit shadow gap-fill copy command list (`#1084`).
@@ -775,16 +775,10 @@ impl ShadowArenaOwner {
             if tracked.is_empty() {
                 continue;
             }
-            let mut modified: Vec<(u64, u64, u64)> = Vec::new();
-            for (sub_start, sub_end, old_hash) in tracked {
+            for &(sub_start, sub_end, _) in &tracked {
                 hashed_bytes = hashed_bytes.saturating_add(sub_end.saturating_sub(sub_start));
-                let cur_hash = self
-                    .core
-                    .hash_guest_subrange(entry.guest_base, sub_start, sub_end);
-                if cur_hash != PAGE_HASH_UNTRACKED && cur_hash != old_hash {
-                    modified.push((sub_start, sub_end, old_hash));
-                }
             }
+            let modified = modified_subpages(&self.core, entry.guest_base, &tracked);
             if modified.is_empty() {
                 continue;
             }

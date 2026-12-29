@@ -9,6 +9,8 @@ mod rebar;
 mod session;
 
 #[cfg(test)]
+mod shadow_reconcile_bench;
+#[cfg(test)]
 pub(crate) mod tests;
 
 #[allow(unused_imports)]

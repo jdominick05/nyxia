@@ -155,6 +155,30 @@ fn disabled_scopes_record_nothing() {
 }
 
 #[test]
+fn a_shadow_walk_is_charged_to_shadow_reconcile_and_not_left_unexplained() {
+    let walk = crate::cmdlist::shadow_arena::large_slab_walk();
+    let _on = enabled_session(false);
+    let mut session = Session::new();
+    close(&mut session);
+    for _ in 0..4 {
+        walk();
+    }
+    let frame = close(&mut session).expect("slow");
+    assert_adds_up(&frame);
+    let reconcile = ms(&frame, Category::ShadowReconcile);
+    assert!(
+        reconcile > frame.unexplained_ms + frame.guest_cpu_ms,
+        "{reconcile} of {}",
+        frame.ms
+    );
+    assert!(
+        frame.shadow_mb_hashed >= 128.0,
+        "{}",
+        frame.shadow_mb_hashed
+    );
+}
+
+#[test]
 fn guest_waits_on_fence_events_are_gpu_waits() {
     let _on = enabled_session(false);
     let mut session = Session::new();
