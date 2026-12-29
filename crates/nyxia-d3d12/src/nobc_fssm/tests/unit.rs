@@ -8845,3 +8845,53 @@ fn nobc_fssm_mesh_lane_swizzle_needs_no_lds() {
         ));
     }
 }
+
+/// `PRIM_MASK` (`s2`, behind two bound user SGPRs) goes to `m0`, is kept in lane 5 of `v9`,
+/// and returns to `m0` for a second interpolation.
+#[test]
+fn fragment_primitive_mask_parked_in_a_vgpr_lane_needs_no_binding() {
+    let two_constants = [[0u32, 0, 2, 0, 0]];
+    let compile = |after_copy: &[u32], after_reload: &[u32]| {
+        let mut isa = vec![
+            0xBE83_0302, // s_mov_b32 s3, s2
+            0xBEFC_0303, // s_mov_b32 m0, s3
+            enc_interp_p1_f32(4, 0, 0, 0),
+            enc_interp_p2_f32(4, 1, 0, 0),
+            0xD761_0009,
+            0x0001_0A03, // v_writelane_b32 v9, s3, 5
+        ];
+        isa.extend_from_slice(after_copy);
+        isa.extend_from_slice(&[
+            0xBE83_0380, // s_mov_b32 s3, 0
+            0xD760_0004,
+            0x0001_0B09, // v_readlane_b32 s4, v9, 5
+            0xBEFC_0304, // s_mov_b32 m0, s4
+            enc_interp_p1_f32(5, 0, 0, 1),
+            enc_interp_p2_f32(5, 1, 0, 1),
+        ]);
+        isa.extend_from_slice(after_reload);
+        isa.extend_from_slice(&enc_exp(0, 0xF, false, true, [4, 5, 6, 6]));
+        isa.push(S_ENDPGM);
+        isa.push(S_CODE_END);
+        let dxbc = build_synthetic_nobc_table1_dxbc(0, &isa, None, &two_constants);
+        let container = crate::dxbc::parse_dxbc_container(&dxbc).expect("parse PS");
+        let dxil = container.dxil_bytes.expect("dxil chunk");
+        compile_nobc_fssm_to_spirv(&container, dxil, ShaderStage::Fragment, None)
+    };
+    // `v6` for the export: a constant, then the mask as data.
+    let constant = 0x7E0C_0280; // v_mov_b32 v6, 0
+    let spv = compile(&[constant], &[]).expect("the mask only ever reaches m0");
+    validate_spirv_if_available(&spv);
+    for (after_copy, after_reload) in [
+        (0x7E0C_0203, constant), // v_mov_b32 v6, s3
+        (constant, 0x7E0C_0204), // v_mov_b32 v6, s4
+        (constant, 0xBE85_037C), // s_mov_b32 s5, m0
+    ] {
+        assert!(matches!(
+            compile(&[after_copy], &[after_reload]),
+            Err(ShaderBridgeError::Unsupported(
+                "NOBC FSSM user SGPR binding layout unavailable: uncovered SGPR read"
+            ))
+        ));
+    }
+}
