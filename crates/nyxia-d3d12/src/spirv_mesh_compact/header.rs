@@ -60,9 +60,6 @@ pub(super) struct MeshHeaderScan {
     pub(super) header_insts: Vec<InstSpan>,
     pub(super) fn_start_word: usize,
     pub(super) output_vertices: u32,
-    pub(super) output_primitives: u32,
-    pub(super) per_vertex_scalars: u32,
-    pub(super) per_primitive_scalars: u32,
     pub(super) output_memory_bytes: u64,
     pub(super) mesh_entry_count: usize,
     pub(super) mesh_entry_inst_idx: usize,
@@ -546,9 +543,6 @@ pub(super) fn scan_mesh_header(words: &[u32]) -> Option<MeshHeaderScan> {
         header_insts,
         fn_start_word,
         output_vertices,
-        output_primitives,
-        per_vertex_scalars,
-        per_primitive_scalars,
         output_memory_bytes,
         mesh_entry_count,
         mesh_entry_inst_idx,
@@ -579,7 +573,6 @@ pub(super) fn scan_mesh_header(words: &[u32]) -> Option<MeshHeaderScan> {
 
 /// Compute Vulkan's *Mesh Shader Output* byte count for `ms_words` (with granularity `1/1`),
 /// returning `None` if `ms_words` is malformed or not a single-entry `MeshEXT` module.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn mesh_output_memory_bytes(ms_words: &[u32]) -> Option<u64> {
     scan_mesh_header(ms_words).map(|s| s.output_memory_bytes)
 }
