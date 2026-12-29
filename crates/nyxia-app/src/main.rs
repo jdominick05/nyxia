@@ -297,11 +297,23 @@ fn install_bcpack_tables_from_env() {
     }
 }
 
+/// Slow-frame log lines (`NYXIA_SLOW_FRAME_MS`, `NYXIA_GPU_FRAME_TIMES`), including the time
+/// guest threads spend waiting.
+fn install_frame_cost_accounting() {
+    nyxia_d3d12::frame_cost::configure_from_env();
+    if nyxia_d3d12::frame_cost::enabled() {
+        nyxia_hle::kernel::set_guest_wait_observer(|handles| {
+            Box::new(nyxia_d3d12::frame_cost::guest_wait(handles))
+        });
+    }
+}
+
 fn main() -> Result<()> {
     attach_parent_console_if_cli();
     let cli = Cli::parse();
     validate_cli(&cli)?;
     nyxia_d3d12::init_renderdoc_capture_hook();
+    install_frame_cost_accounting();
     let d3d12_trace_enabled = boot_summary::apply_d3d12_trace_env(cli.trace_d3d12);
     install_bcpack_tables_from_env();
     // Skipped work and the shader input capture are reported once on the way out.

@@ -2469,6 +2469,7 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
     count_buffer: *mut c_void,
     count_buffer_offset: u64,
 ) {
+    let _cost = crate::frame_cost::scope(crate::frame_cost::Category::Record);
     let has_count_buffer = !count_buffer.is_null();
     record_execute_indirect_call();
     trace_cmdlist_execute_indirect(max_command_count, has_count_buffer);

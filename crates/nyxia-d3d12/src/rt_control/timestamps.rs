@@ -20,9 +20,10 @@ use crate::queue::ScratchBufferReaper;
 
 use super::config::RtPassKind;
 
-/// Default number of begin/end timestamp sample slots per device ring (`2048` dispatches in flight
-/// = `4096` timestamp queries and ~32 KiB readback buffer).
-pub const DEFAULT_RT_TIMESTAMP_RING_SLOTS: u32 = 2048;
+/// Default number of begin/end timestamp sample slots per device ring (`8192` dispatches in flight
+/// = `16384` timestamp queries and ~128 KiB readback buffer). One ray tracing frame records well
+/// over a thousand dispatches, and slots stay claimed until their submission is harvested.
+pub const DEFAULT_RT_TIMESTAMP_RING_SLOTS: u32 = 8192;
 
 /// Maximum per-PSO entries emitted in [`RtTimestampsSnapshot::top_psos`].
 pub const RT_TIMESTAMP_TOP_PSOS_LIMIT: usize = 32;
@@ -765,8 +766,15 @@ impl RtTimestampCollector {
             }
         }
 
-        // First harvest any retired slots strictly non-blockingly so slots recycle smoothly.
-        Self::harvest_locked(&*self.host, &mut inner, false);
+        // Harvest retired slots non-blockingly once the cursor reaches claimed ones; queues also
+        // harvest after every submission, so this stays off the per-dispatch path.
+        let cursor_busy = inner
+            .pool
+            .as_ref()
+            .is_some_and(|p| !matches!(p.slots.get(p.next_cursor), Some(SlotState::Free)));
+        if cursor_busy {
+            Self::harvest_locked(&*self.host, &mut inner, false);
+        }
 
         let pool = inner.pool.as_mut()?;
         let len = pool.slots.len();
@@ -894,6 +902,7 @@ impl RtTimestampCollector {
         if !self.has_allocated_host_resources() {
             return;
         }
+        let _cost = crate::frame_cost::scope(crate::frame_cost::Category::DiagGpuTiming);
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         Self::harvest_locked(&*self.host, &mut inner, false);
     }
@@ -952,6 +961,8 @@ impl RtTimestampCollector {
             return;
         };
         let mut harvested: Vec<(RtTimestampDispatchTag, f64, u64, u64)> = Vec::new();
+        // Neighbouring slots usually belong to one submission: ask its fence once.
+        let mut polled: Option<(*const ScratchBufferReaper, u64, Result<bool, ()>)> = None;
         for idx in 0..pool.slots.len() {
             let status = match &pool.slots[idx] {
                 SlotState::InFlight { reaper, ticket, .. } => {
@@ -960,7 +971,16 @@ impl RtTimestampCollector {
                     } else if gpu_is_idle {
                         Ok(true)
                     } else {
-                        reaper.is_ticket_completed(*ticket)
+                        match polled {
+                            Some((r, t, status)) if r == Arc::as_ptr(reaper) && t == *ticket => {
+                                status
+                            }
+                            _ => {
+                                let status = reaper.is_ticket_completed(*ticket);
+                                polled = Some((Arc::as_ptr(reaper), *ticket, status));
+                                status
+                            }
+                        }
                     }
                 }
                 _ => continue,

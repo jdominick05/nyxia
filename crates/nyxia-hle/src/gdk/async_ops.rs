@@ -206,6 +206,7 @@ pub unsafe extern "win64" fn win64_xasync_get_status(
         return E_INVALIDARG;
     };
     let mut guard = state.status.lock().unwrap_or_else(|e| e.into_inner());
+    let _observed = wait.then(|| crate::kernel::observe_guest_wait(&[0]));
     loop {
         match &*guard {
             AsyncStatus::Pending => {
@@ -245,6 +246,7 @@ pub unsafe extern "win64" fn win64_xasync_wait(
     } else {
         Some(Instant::now() + Duration::from_millis(u64::from(timeout_ms)))
     };
+    let _observed = crate::kernel::observe_guest_wait(&[0]);
     loop {
         match &*guard {
             AsyncStatus::Pending => {

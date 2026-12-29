@@ -46,6 +46,7 @@ nyxia_guest_fn! {
 /// Win64 ABI thunk for `Sleep`.
 pub extern "win64" fn win64_sleep(dw_milliseconds: u32) {
         if let Some(ctx) = active_ctx() {
+            let _observed = crate::kernel::observe_guest_wait(&[]);
             ctx.sleep_ms(dw_milliseconds);
         }
     }

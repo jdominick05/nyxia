@@ -31,7 +31,7 @@ use crate::ui::{TitleWindowSession, open_external_https_url};
 use crate::upscale::{FrameCapMode, UpscalerBackend, UpscalerQuality};
 use crate::version;
 
-use super::launch::finalize_cli_launch_on_close;
+use super::launch::{finalize_cli_launch_on_close, write_running_launch_summary};
 use super::pill::{
     compilation_pill_visible, should_represent_native_overlay, should_show_startup_screen,
 };
@@ -131,6 +131,7 @@ pub fn show_launch_viewports(
                     vp_ctx.request_repaint_after(remaining.min(Duration::from_millis(25)));
                 }
             }
+            write_running_launch_summary(win);
             if capture_exit_requested(win.launch_cli.is_some(), &win.session.frame_sink) {
                 close_requested = true;
                 capture_exit = true;

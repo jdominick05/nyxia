@@ -71,6 +71,7 @@ impl PacerClock for StdPacerClock {
     }
 
     fn sleep(&self, duration: Duration) {
+        let _cost = crate::frame_cost::scope(crate::frame_cost::Category::Pacing);
         std::thread::sleep(duration);
     }
 }
@@ -82,6 +83,7 @@ fn wait_with_clock<'a, T>(
     duration: Duration,
     mutex: &'a Mutex<T>,
 ) -> (MutexGuard<'a, T>, bool) {
+    let _cost = crate::frame_cost::scope(crate::frame_cost::Category::Pacing);
     if clock.uses_real_condvar() {
         let (guard, res) = cv.wait_timeout(guard, duration).unwrap_or_else(|e| {
             let (g, r) = e.into_inner();
@@ -563,6 +565,7 @@ impl FramePacer {
 }
 
 fn pacer_timer_loop(shared: Arc<PacerShared>) {
+    crate::frame_cost::mark_background_thread();
     loop {
         let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.shutdown {
