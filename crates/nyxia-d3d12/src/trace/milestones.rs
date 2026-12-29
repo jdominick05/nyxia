@@ -78,6 +78,10 @@ pub struct GpuExecutionMilestones {
     pub inline_va_draws_skipped: AtomicU64,
     pub unbounded_psb_bitcast_dispatches_skipped: AtomicU64,
     pub unbounded_psb_bitcast_draws_skipped: AtomicU64,
+    /// Root views set to address 0.
+    pub null_root_views_bound: AtomicU64,
+    /// Null root views an Xbox list did not record, for want of a page.
+    pub null_root_views_dropped: AtomicU64,
     /// Guarded mutating PSB draws/dispatches admitted by `NYXIA_DIAG_PSB_UMA_MODE=verified_extent`.
     pub diag_psb_uma_admitted: AtomicU64,
     /// Guarded mutating PSB draws/dispatches rejected as unknown/coarse/unbound under
@@ -206,6 +210,8 @@ pub struct GpuExecutionMilestonesSnapshot {
     pub inline_va_draws_skipped: u64,
     pub unbounded_psb_bitcast_dispatches_skipped: u64,
     pub unbounded_psb_bitcast_draws_skipped: u64,
+    pub null_root_views_bound: u64,
+    pub null_root_views_dropped: u64,
     pub diag_psb_uma_admitted: u64,
     pub diag_psb_uma_rejected_unknown: u64,
     pub diag_psb_uma_gpu_faults: u64,
@@ -351,6 +357,12 @@ impl GpuExecutionMilestonesSnapshot {
             unbounded_psb_bitcast_draws_skipped: self
                 .unbounded_psb_bitcast_draws_skipped
                 .saturating_sub(baseline.unbounded_psb_bitcast_draws_skipped),
+            null_root_views_bound: self
+                .null_root_views_bound
+                .saturating_sub(baseline.null_root_views_bound),
+            null_root_views_dropped: self
+                .null_root_views_dropped
+                .saturating_sub(baseline.null_root_views_dropped),
             diag_psb_uma_admitted: self
                 .diag_psb_uma_admitted
                 .saturating_sub(baseline.diag_psb_uma_admitted),
@@ -537,6 +549,8 @@ impl GpuExecutionMilestones {
             inline_va_draws_skipped: AtomicU64::new(0),
             unbounded_psb_bitcast_dispatches_skipped: AtomicU64::new(0),
             unbounded_psb_bitcast_draws_skipped: AtomicU64::new(0),
+            null_root_views_bound: AtomicU64::new(0),
+            null_root_views_dropped: AtomicU64::new(0),
             diag_psb_uma_admitted: AtomicU64::new(0),
             diag_psb_uma_rejected_unknown: AtomicU64::new(0),
             diag_psb_uma_gpu_faults: AtomicU64::new(0),
@@ -624,6 +638,8 @@ impl GpuExecutionMilestones {
             unbounded_psb_bitcast_draws_skipped: self
                 .unbounded_psb_bitcast_draws_skipped
                 .load(Ordering::Acquire),
+            null_root_views_bound: self.null_root_views_bound.load(Ordering::Acquire),
+            null_root_views_dropped: self.null_root_views_dropped.load(Ordering::Acquire),
             diag_psb_uma_admitted: self.diag_psb_uma_admitted.load(Ordering::Acquire),
             diag_psb_uma_rejected_unknown: self
                 .diag_psb_uma_rejected_unknown
@@ -760,6 +776,8 @@ impl GpuExecutionMilestones {
             .store(0, Ordering::Release);
         self.unbounded_psb_bitcast_draws_skipped
             .store(0, Ordering::Release);
+        self.null_root_views_bound.store(0, Ordering::Release);
+        self.null_root_views_dropped.store(0, Ordering::Release);
         self.diag_psb_uma_admitted.store(0, Ordering::Release);
         self.diag_psb_uma_rejected_unknown
             .store(0, Ordering::Release);
@@ -1170,6 +1188,20 @@ pub fn record_inline_va_draw_skipped() {
 /// Increment `unbounded_psb_bitcast_dispatches_skipped`.
 pub fn record_unbounded_psb_bitcast_dispatch_skipped() {
     count(|m| &m.unbounded_psb_bitcast_dispatches_skipped, 1);
+}
+
+/// Increment `null_root_views_bound`.
+pub fn record_null_root_view_bound() {
+    GPU_MILESTONES
+        .null_root_views_bound
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Increment `null_root_views_dropped`.
+pub fn record_null_root_view_dropped() {
+    GPU_MILESTONES
+        .null_root_views_dropped
+        .fetch_add(1, Ordering::Relaxed);
 }
 
 /// Increment `unbounded_psb_bitcast_draws_skipped`.

@@ -177,6 +177,12 @@ pub(crate) struct BootGpuMilestonesSummary {
     /// cleanly skipped by the Xbox guard.
     #[serde(default)]
     pub(crate) unbounded_psb_bitcast_draws_skipped: u64,
+    /// Root views set to address 0.
+    #[serde(default)]
+    pub(crate) null_root_views_bound: u64,
+    /// Null root views an Xbox list did not record, for want of a page.
+    #[serde(default)]
+    pub(crate) null_root_views_dropped: u64,
     /// Guarded mutating PSB draws/dispatches admitted by `NYXIA_DIAG_PSB_UMA_MODE=verified_extent`.
     #[serde(default)]
     pub(crate) diag_psb_uma_admitted: u64,

@@ -796,6 +796,69 @@ fn resolve_trustworthy_uma_extent(
     None
 }
 
+/// The size a null root view is bound with: the host refuses 0, and one byte is below every dword
+/// access.
+const NULL_ROOT_VIEW_SIZE: u64 = 1;
+
+/// Bind a null root view: a page of zeros that the shader's size check keeps it out of.
+fn record_null_root_view(
+    obj: &ID3D12GraphicsCommandList,
+    is_compute: bool,
+    param_index: u32,
+    kind: RootDescriptorKind,
+) {
+    let mut rec = obj
+        .state
+        .recording
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let phase = if is_compute {
+        &mut rec.compute_root
+    } else {
+        &mut rec.graphics_root
+    };
+    if !phase
+        .params
+        .get(param_index as usize)
+        .is_some_and(|meta| kind.matches(meta))
+    {
+        return;
+    }
+    // Under the lock, which is this list's own: only a device's first null view allocates.
+    let writable = matches!(kind, RootDescriptorKind::Uav);
+    match obj
+        .state
+        .descriptors
+        .null_root_pages
+        .address(&obj.state.host, writable)
+    {
+        // No buffer id and no guest address: nothing may treat the page as guest memory.
+        Ok(address) => {
+            phase.set_descriptor(
+                param_index,
+                address,
+                NULL_ROOT_VIEW_SIZE,
+                false,
+                false,
+                None,
+                None,
+            );
+            rec.ensure_recording_epoch();
+            crate::trace::record_null_root_view_bound();
+        }
+        // As for an address with no translation, an Xbox list records nothing.
+        Err(_) if obj.state.is_xbox => {
+            trace_va_translate_miss_with_span(
+                "SetRootDescriptor",
+                "null_page_unavailable",
+                NULL_ROOT_VIEW_SIZE,
+            );
+            crate::trace::record_null_root_view_dropped();
+        }
+        Err(err) => rec.record_err(Err(err)),
+    }
+}
+
 fn record_root_descriptor(
     obj: &ID3D12GraphicsCommandList,
     is_compute: bool,
@@ -804,6 +867,11 @@ fn record_root_descriptor(
     kind: RootDescriptorKind,
 ) {
     const ROOT_DESC_MIN_SPAN: u64 = 256;
+    // Address 0 names no buffer on either path, and it is a binding: it replaces the last one.
+    if gpu_va == 0 {
+        record_null_root_view(obj, is_compute, param_index, kind);
+        return;
+    }
     let placed_rem_src = obj
         .state
         .buffer_addrs

@@ -8001,26 +8001,42 @@ fn xbox_va_to_bda_all_six_paths_and_fail_closed() {
         ]
     );
 
-    // Unmapped / zero guest VAs on Xbox command list must fail closed (whole-call no-op).
+    // Unmapped guest VAs on Xbox command list must fail closed (whole-call no-op).
     let (allocator2, list2) = make_cmdlist();
     let xvt2 = unsafe { &**(list2 as *const *const ID3D12XboxGraphicsCommandListVtbl) };
     host.clear_root_descriptor_calls();
     unsafe {
         (xvt2.set_graphics_root_signature)(list2, rs);
         (xvt2.set_compute_root_signature)(list2, rs);
-        for bad_va in [UNMAPPED_GUEST_VA, 0] {
-            (xvt2.set_graphics_root_constant_buffer_view)(list2, 0, bad_va);
-            (xvt2.set_graphics_root_shader_resource_view)(list2, 1, bad_va);
-            (xvt2.set_graphics_root_unordered_access_view)(list2, 2, bad_va);
-            (xvt2.set_compute_root_constant_buffer_view)(list2, 0, bad_va);
-            (xvt2.set_compute_root_shader_resource_view)(list2, 1, bad_va);
-            (xvt2.set_compute_root_unordered_access_view)(list2, 2, bad_va);
-        }
+        (xvt2.set_graphics_root_constant_buffer_view)(list2, 0, UNMAPPED_GUEST_VA);
+        (xvt2.set_graphics_root_shader_resource_view)(list2, 1, UNMAPPED_GUEST_VA);
+        (xvt2.set_graphics_root_unordered_access_view)(list2, 2, UNMAPPED_GUEST_VA);
+        (xvt2.set_compute_root_constant_buffer_view)(list2, 0, UNMAPPED_GUEST_VA);
+        (xvt2.set_compute_root_shader_resource_view)(list2, 1, UNMAPPED_GUEST_VA);
+        (xvt2.set_compute_root_unordered_access_view)(list2, 2, UNMAPPED_GUEST_VA);
         (xvt2.draw_instanced)(list2, 1, 1, 0, 0);
         (xvt2.set_pipeline_state)(list2, cs_pso.as_void_ptr());
         (xvt2.dispatch)(list2, 1, 1, 1);
     }
     assert!(host.root_descriptor_calls().is_empty());
+
+    // A zero root view is a null view, not a failed translation: it is bound.
+    unsafe {
+        (xvt2.set_compute_root_constant_buffer_view)(list2, 0, 0);
+        (xvt2.set_compute_root_shader_resource_view)(list2, 1, 0);
+        (xvt2.set_compute_root_unordered_access_view)(list2, 2, 0);
+        (xvt2.dispatch)(list2, 1, 1, 1);
+    }
+    let mut nulls = host.root_descriptor_calls();
+    nulls.sort_unstable_by_key(|call| call.parameter);
+    assert_eq!(
+        nulls
+            .iter()
+            .map(|call| (call.parameter, call.size))
+            .collect::<Vec<_>>(),
+        [(0, 1), (1, 1), (2, 1)]
+    );
+    assert!(nulls.iter().all(|call| call.address != 0), "{nulls:?}");
 
     // Final sweep: no recorded BufferView anywhere contains GUEST_VA or UNMAPPED_GUEST_VA.
     for (_, _, descs) in host.write_calls() {
