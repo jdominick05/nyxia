@@ -299,6 +299,7 @@ pub(crate) fn build_launch_probe_summary(
         resource_memory_profile,
         execute_indirect,
         same_root_signature_sets: Some(crate::boot_summary::SameRootSignatureSetsSummary::capture()),
+        direct_mesh_dispatch: Some(crate::boot_summary::DirectMeshDispatchSummary::capture()),
         xbox_cmdlist_ext_slots,
         dstorage,
         pipeline_cache: telemetry.pipeline_cache_summary.clone(),

@@ -1,9 +1,10 @@
 //! `ID3D12GraphicsCommandList::ExecuteIndirect` bridge to Gantry `HostGpu` indirect execution
 //! and bounded CPU-side expansion for host-visible multi-argument command signatures.
 
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use gantry_host_api::command::{CommandListKind, DispatchArgs, IndirectArgs};
 use gantry_host_api::resource::{BufferUsage, GpuAddress};
@@ -73,40 +74,83 @@ const fn is_xbox_ext_compute_dispatch(desc: IndirectArgumentDesc) -> bool {
 /// Most distinct multi-argument layouts logged by one process.
 const MAX_LOGGED_MULTI_ARG_LAYOUTS: usize = 64;
 
-/// The log line of a multi-argument command signature: argument count and kinds, no values.
+/// The log line of a multi-argument command signature: each argument's kind and the layout indices
+/// the signature itself declares. No argument values or addresses.
 pub(super) fn multi_arg_line(arguments: &[IndirectArgumentDesc]) -> String {
-    let kinds: Vec<&str> = arguments
+    use IndirectArgumentDesc as Argument;
+    let layout: Vec<String> = arguments
         .iter()
-        .map(|argument| match argument {
-            IndirectArgumentDesc::Draw => "draw",
-            IndirectArgumentDesc::DrawIndexed => "draw_indexed",
-            IndirectArgumentDesc::Dispatch => "dispatch",
-            IndirectArgumentDesc::VertexBufferView { .. } => "vertex_buffer_view",
-            IndirectArgumentDesc::IndexBufferView => "index_buffer_view",
-            IndirectArgumentDesc::Constant { .. } => "constant",
-            IndirectArgumentDesc::ConstantBufferView { .. } => "constant_buffer_view",
-            IndirectArgumentDesc::ShaderResourceView { .. } => "shader_resource_view",
-            IndirectArgumentDesc::UnorderedAccessView { .. } => "unordered_access_view",
-            IndirectArgumentDesc::DispatchRays => "dispatch_rays",
-            IndirectArgumentDesc::DispatchMesh => "dispatch_mesh",
-            IndirectArgumentDesc::IncrementingConstant { .. } => "incrementing_constant",
-            IndirectArgumentDesc::XboxExtAction { .. } => "xbox_ext",
+        .map(|argument| match *argument {
+            Argument::Draw => "draw".to_owned(),
+            Argument::DrawIndexed => "draw_indexed".to_owned(),
+            Argument::Dispatch => "dispatch".to_owned(),
+            Argument::VertexBufferView { slot } => format!("vertex_buffer_view(slot={slot})"),
+            Argument::IndexBufferView => "index_buffer_view".to_owned(),
+            Argument::Constant {
+                root_parameter_index,
+                dest_offset_in_32bit_values,
+                num_32bit_values_to_set,
+            } => format!(
+                "constant(param={root_parameter_index},offset={dest_offset_in_32bit_values},\
+                 count={num_32bit_values_to_set})"
+            ),
+            Argument::ConstantBufferView {
+                root_parameter_index,
+            } => format!("constant_buffer_view(param={root_parameter_index})"),
+            Argument::ShaderResourceView {
+                root_parameter_index,
+            } => format!("shader_resource_view(param={root_parameter_index})"),
+            Argument::UnorderedAccessView {
+                root_parameter_index,
+            } => format!("unordered_access_view(param={root_parameter_index})"),
+            Argument::DispatchRays => "dispatch_rays".to_owned(),
+            Argument::DispatchMesh => "dispatch_mesh".to_owned(),
+            Argument::IncrementingConstant {
+                root_parameter_index,
+                dest_offset_in_32bit_values,
+            } => format!(
+                "incrementing_constant(param={root_parameter_index},\
+                 offset={dest_offset_in_32bit_values})"
+            ),
+            Argument::XboxExtAction { ty, byte_size } => {
+                format!("xbox_ext(type={ty},bytes={byte_size})")
+            }
         })
         .collect();
     format!(
-        "[nyxia-d3d12] execute_indirect_multi_arg args={} kinds={}",
-        kinds.len(),
-        kinds.join(",")
+        "[nyxia-d3d12] execute_indirect_multi_arg args={} layout={}",
+        layout.len(),
+        layout.join(",")
     )
 }
 
-/// The line to log for this signature, once per argument layout.
-fn claim_multi_arg_line(arguments: &[IndirectArgumentDesc]) -> Option<String> {
-    static LOGGED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
-    let line = multi_arg_line(arguments);
-    let mut logged = LOGGED.lock().unwrap_or_else(|p| p.into_inner());
-    (logged.len() < MAX_LOGGED_MULTI_ARG_LAYOUTS && logged.insert(line.clone())).then_some(line)
+/// The layouts already logged, and whether there is room for more.
+#[derive(Default)]
+pub(super) struct MultiArgLog {
+    full: AtomicBool,
+    logged: Mutex<HashSet<Vec<IndirectArgumentDesc>>>,
 }
+
+impl MultiArgLog {
+    /// The line to log for this signature, once per layout. A signature that was logged, or that
+    /// no longer fits, costs neither an allocation nor formatting.
+    pub(super) fn claim(&self, arguments: &[IndirectArgumentDesc]) -> Option<String> {
+        if self.full.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut logged = self.logged.lock().unwrap_or_else(|p| p.into_inner());
+        if logged.len() >= MAX_LOGGED_MULTI_ARG_LAYOUTS || logged.contains(arguments) {
+            return None;
+        }
+        logged.insert(arguments.to_vec());
+        if logged.len() == MAX_LOGGED_MULTI_ARG_LAYOUTS {
+            self.full.store(true, Ordering::Relaxed);
+        }
+        Some(multi_arg_line(arguments))
+    }
+}
+
+static MULTI_ARG_LOG: LazyLock<MultiArgLog> = LazyLock::new(MultiArgLog::default);
 
 #[inline]
 fn classify_action_kind(desc: IndirectArgumentDesc) -> ExecuteIndirectActionKind {
@@ -2583,7 +2627,7 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
     }
     let action_kind = classify_action_kind(terminal);
     if sig.arguments.len() > 1
-        && let Some(line) = claim_multi_arg_line(&sig.arguments)
+        && let Some(line) = MULTI_ARG_LOG.claim(&sig.arguments)
     {
         eprintln!("{line}");
     }

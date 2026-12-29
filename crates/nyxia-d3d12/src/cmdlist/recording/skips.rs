@@ -42,6 +42,9 @@ pub(in crate::cmdlist) enum SkippedCall {
         groups: [u32; 3],
         flags: Option<u32>,
     },
+    DispatchMesh {
+        groups: [u32; 3],
+    },
     Indirect {
         max_commands: u32,
         byte_stride: u32,
@@ -73,6 +76,9 @@ impl SkippedCall {
             } => {
                 let flags = flags.map_or_else(String::new, |f| format!(" dispatch-x-flags={f:#x}"));
                 format!("direct dispatch groups={x}x{y}x{z}{flags}")
+            }
+            Self::DispatchMesh { groups: [x, y, z] } => {
+                format!("direct mesh dispatch groups={x}x{y}x{z}")
             }
             Self::Indirect {
                 max_commands,

@@ -136,6 +136,7 @@ pub use vtable::{
     XBOX_CMDLIST_PRE_HEAPS_SLOT_COUNT, XBOX_CMDLIST_TAIL_BASE_SLOT, XBOX_CMDLIST_TAIL_SLOT_COUNT,
     XboxCmdlistTailVtbl, XboxGraphicsCommandListExtensionFn, XboxGraphicsCommandListVoidHintFn,
 };
+pub use xbox_slots::{DirectMeshDrawStats, snapshot_direct_mesh_draw_stats};
 pub use xbox_slots::{
     XboxExtSlotStat, format_xbox_cmdlist_ext_slot_summary, format_xbox_cmdlist_ext_slot_trace,
     format_xbox_cmdlist_pre_heaps_slot_trace, snapshot_xbox_cmdlist_ext_slot_stats,
@@ -2638,6 +2639,7 @@ unsafe extern "win64" fn cmd_close(this: *mut c_void) -> HRESULT {
         rec.record_err_for("FlushInlineUpload", Err(e));
     }
     rec.closed = true;
+    xbox_slots::probe_slot_args_on_close(this, &rec);
     if let Some(err) = rec.last_error.as_ref() {
         // Nothing is submitted during a quiet exit, so a list the closed session could not
         // close does no harm.
