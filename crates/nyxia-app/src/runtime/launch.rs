@@ -1087,6 +1087,9 @@ impl LaunchSession {
         let cache_savers = Arc::clone(&self.cache_savers);
         let telemetry = Arc::clone(&self.telemetry);
         let has_savers = !cache_savers.is_empty();
+        // The guest of a quiet exit goes on calling and does not return: the process ends under
+        // it, so its thread is left alone.
+        let ending_process = self.frame_sink.is_exit_requested();
         if !had_native
             && !has_savers
             && let Some(host) = session_host.take()
@@ -1121,6 +1124,12 @@ impl LaunchSession {
                         {
                             std::thread::sleep(Duration::from_millis(2));
                         }
+                        if !presenter_dropped.load(Ordering::Acquire) {
+                            eprintln!(
+                                "[nyxia-app] teardown: the presenter was not dropped after 2 s, \
+                                 going on"
+                            );
+                        }
                     }
                     if let Some(host) = session_host {
                         if has_savers {
@@ -1135,7 +1144,7 @@ impl LaunchSession {
                     drop(teardown_guard);
                     drop(audio_stream);
                     drop(high_res_timer);
-                    if let Some(handle) = join_handle {
+                    if let Some(handle) = join_handle.filter(|_| !ending_process) {
                         let _ = handle.join();
                     }
                     teardown_done.store(true, Ordering::Release);

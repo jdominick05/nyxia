@@ -439,6 +439,12 @@ impl PendingSurfaceDestroy {
         while !self.teardown_done.load(Ordering::Acquire) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(2));
         }
+        if !self.teardown_done.load(Ordering::Acquire) {
+            eprintln!(
+                "[nyxia-app] teardown: not finished after {} ms, destroying the window anyway",
+                timeout.as_millis()
+            );
+        }
         self.surface.take();
     }
 }
