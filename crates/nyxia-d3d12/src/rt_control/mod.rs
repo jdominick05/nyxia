@@ -57,6 +57,8 @@ pub use config::{
     reset_observed_rt_bvh_traversal_dispatches, rt_bvh_telemetry_env_enabled,
     rt_diag_validate_env_enabled, rt_timestamps_env_enabled,
 };
+#[cfg(test)]
+pub(crate) use config::thread_rt_bvh_traversal_dispatches;
 pub(crate) use timestamps::{
     AcquiredRtTimestampSlot, RecordedRtTimestamp, RtTimestampCaptureGuard,
 };

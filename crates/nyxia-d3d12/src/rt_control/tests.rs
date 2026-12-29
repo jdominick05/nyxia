@@ -3690,7 +3690,7 @@ fn observed_rt_bvh_traversal_counter_tracks_admitted_traversal_only_and_resets()
     let trav_digest = digest_from_hex_prefix("bbbb444455556666");
 
     reset_observed_rt_bvh_traversal_dispatches();
-    assert_eq!(observed_rt_bvh_traversal_dispatches(), 0);
+    assert_eq!(thread_rt_bvh_traversal_dispatches(), 0);
 
     // Default fast path (is_gate_active == false, timestamps_enabled == false):
     // builder dispatches do NOT increment; traversal dispatches DO increment.
@@ -3701,13 +3701,13 @@ fn observed_rt_bvh_traversal_counter_tracks_admitted_traversal_only_and_resets()
         state.evaluate_va_compute(false, Some(builder_digest)),
         RtGateDecision::Admit
     );
-    assert_eq!(observed_rt_bvh_traversal_dispatches(), 0);
+    assert_eq!(thread_rt_bvh_traversal_dispatches(), 0);
 
     assert_eq!(
         state.evaluate_va_compute(true, Some(trav_digest)),
         RtGateDecision::Admit
     );
-    assert_eq!(observed_rt_bvh_traversal_dispatches(), 1);
+    assert_eq!(thread_rt_bvh_traversal_dispatches(), 1);
 
     // Gated paths: skipped traversal dispatches must NOT increment.
     state.set_config(RtControlConfig {
@@ -3725,7 +3725,7 @@ fn observed_rt_bvh_traversal_counter_tracks_admitted_traversal_only_and_resets()
         state.evaluate_va_compute(false, Some(builder_digest)),
         RtGateDecision::Admit
     );
-    assert_eq!(observed_rt_bvh_traversal_dispatches(), 1);
+    assert_eq!(thread_rt_bvh_traversal_dispatches(), 1);
 
     state.set_config(RtControlConfig {
         stage: RtStage::Off,
@@ -3738,7 +3738,7 @@ fn observed_rt_bvh_traversal_counter_tracks_admitted_traversal_only_and_resets()
             ..
         }
     ));
-    assert_eq!(observed_rt_bvh_traversal_dispatches(), 1);
+    assert_eq!(thread_rt_bvh_traversal_dispatches(), 1);
 
     // Active allowlist admitting traversal increments; denylist skipping traversal does not.
     state.set_config(RtControlConfig {
@@ -3751,7 +3751,7 @@ fn observed_rt_bvh_traversal_counter_tracks_admitted_traversal_only_and_resets()
         state.evaluate_va_compute(true, Some(trav_digest)),
         RtGateDecision::Admit
     );
-    assert_eq!(observed_rt_bvh_traversal_dispatches(), 2);
+    assert_eq!(thread_rt_bvh_traversal_dispatches(), 2);
 
     state.set_config(RtControlConfig {
         stage: RtStage::All,
@@ -3766,17 +3766,17 @@ fn observed_rt_bvh_traversal_counter_tracks_admitted_traversal_only_and_resets()
             ..
         }
     ));
-    assert_eq!(observed_rt_bvh_traversal_dispatches(), 2);
+    assert_eq!(thread_rt_bvh_traversal_dispatches(), 2);
 
     // Explicit direct helper + session reset (both direct and via canonical begin_rt_timestamps_session).
     record_observed_rt_bvh_traversal_dispatch();
-    assert_eq!(observed_rt_bvh_traversal_dispatches(), 3);
+    assert_eq!(thread_rt_bvh_traversal_dispatches(), 3);
     reset_observed_rt_bvh_traversal_dispatches();
-    assert_eq!(observed_rt_bvh_traversal_dispatches(), 0);
+    assert_eq!(thread_rt_bvh_traversal_dispatches(), 0);
     record_observed_rt_bvh_traversal_dispatch();
-    assert_eq!(observed_rt_bvh_traversal_dispatches(), 1);
+    assert_eq!(thread_rt_bvh_traversal_dispatches(), 1);
     begin_rt_timestamps_session();
-    assert_eq!(observed_rt_bvh_traversal_dispatches(), 0);
+    assert_eq!(thread_rt_bvh_traversal_dispatches(), 0);
 }
 
 #[test]
