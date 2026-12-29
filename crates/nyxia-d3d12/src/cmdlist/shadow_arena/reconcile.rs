@@ -755,6 +755,8 @@ impl ShadowArenaOwner {
         if !self.core.can_hash_guest_memory() {
             return 0;
         }
+        let _cost = crate::frame_cost::scope(crate::frame_cost::Category::ShadowReconcile);
+        let mut hashed_bytes = 0u64;
         let entries: Vec<Arc<ShadowArenaEntry>> = {
             let state = self
                 .core
@@ -775,6 +777,7 @@ impl ShadowArenaOwner {
             }
             let mut modified: Vec<(u64, u64, u64)> = Vec::new();
             for (sub_start, sub_end, old_hash) in tracked {
+                hashed_bytes = hashed_bytes.saturating_add(sub_end.saturating_sub(sub_start));
                 let cur_hash = self
                     .core
                     .hash_guest_subrange(entry.guest_base, sub_start, sub_end);
@@ -791,6 +794,7 @@ impl ShadowArenaOwner {
             };
             total_invalidated_subpages = total_invalidated_subpages.saturating_add(inv);
         }
+        crate::frame_cost::add_shadow_bytes_hashed(hashed_bytes);
         if total_invalidated_subpages > 0 {
             self.core
                 .coherent_page_invalidations

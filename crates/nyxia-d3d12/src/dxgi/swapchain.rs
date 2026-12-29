@@ -277,6 +277,7 @@ unsafe extern "win64" fn swap_chain_present(
     _sync_interval: u32,
     _flags: u32,
 ) -> HRESULT {
+    let _cost = crate::frame_cost::scope(crate::frame_cost::Category::Present);
     // SAFETY: Valid `IDXGISwapChain3`.
     let Some(sc) = (unsafe { IDXGISwapChain3::from_raw(this) }) else {
         return E_INVALIDARG;

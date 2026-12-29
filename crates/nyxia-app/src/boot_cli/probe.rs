@@ -1410,6 +1410,9 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
                 pso_lead_time: nyxia_d3d12::snapshot_global_pso_lead_time()
                     .map(|s| crate::boot_summary::PsoLeadTimeSummary::from_snapshot(&s)),
                 memory_ledger: wave67_outcomes.mem_ledger.summary(),
+                frame_cost: crate::boot_summary::FrameCostSummary::capture(
+                    crate::boot_summary::SummarySnapshot::Final,
+                ),
             };
             if let Some(path) = opts.summary_json {
                 write_summary_json(path, &summary)?;

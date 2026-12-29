@@ -8,6 +8,7 @@ mod queries;
 mod readback;
 mod recording;
 mod roots;
+mod rt_replay;
 pub mod shadow_arena;
 mod uma;
 pub mod va_table;
@@ -223,12 +224,25 @@ pub(super) unsafe fn ffi_read_opt_aligned<T: Copy>(ptr: *const T) -> Option<Opti
 pub(crate) struct ReplayEpochPinGuard {
     timeline: Option<Arc<crate::resource::DeviceTimeline>>,
     epoch: u64,
+    /// RT timestamp slots written by this replay, released unless it is submitted.
+    rt_slots: Vec<crate::rt_control::RecordedRtTimestamp>,
+    rt_collector: Option<Arc<crate::rt_control::RtTimestampCollector>>,
 }
 
 impl ReplayEpochPinGuard {
     pub(crate) fn pin(timeline: Option<Arc<crate::resource::DeviceTimeline>>) -> Self {
         let epoch = timeline.as_deref().map_or(0, |tl| tl.pin_recording_epoch());
-        Self { timeline, epoch }
+        Self {
+            timeline,
+            epoch,
+            rt_slots: Vec::new(),
+            rt_collector: None,
+        }
+    }
+
+    /// Whether the submission needs a ticket so the replay's timestamps can be read.
+    pub(crate) fn has_rt_timestamps(&self) -> bool {
+        !self.rt_slots.is_empty()
     }
 
     #[inline]
@@ -247,6 +261,9 @@ impl ReplayEpochPinGuard {
         reaper: &Arc<crate::queue::ScratchBufferReaper>,
         ticket: u64,
     ) {
+        if let Some(collector) = self.rt_collector.as_ref() {
+            collector.commit_submitted_slots(std::mem::take(&mut self.rt_slots), reaper, ticket);
+        }
         if let Some(tl) = self.timeline.take()
             && self.epoch != 0
         {
@@ -258,6 +275,9 @@ impl ReplayEpochPinGuard {
 
 impl Drop for ReplayEpochPinGuard {
     fn drop(&mut self) {
+        if let Some(collector) = self.rt_collector.as_ref() {
+            collector.release_unsubmitted_slots(&self.rt_slots);
+        }
         if let Some(tl) = self.timeline.take()
             && self.epoch != 0
         {
@@ -549,8 +569,38 @@ fn resolve_indirect_args_for_replay(
     Ok((eff_arg, eff_cnt))
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn replay_ops_with_boundary_and_va(
+    host: &dyn HostGpu,
+    id: CommandListId,
+    kind: CommandListKind,
+    ops: &[ReplayOp],
+    injector: &mut Option<crate::frame_inspect::BoundaryInjector>,
+    va_owner: Option<&GpuVaTableOwner>,
+    pending_va_uploads: Option<&mut Vec<VaTableUpload>>,
+    shadow_arena: Option<&ShadowArenaOwner>,
+    shadow_mode: bool,
+    anchors_enabled: bool,
+) -> GpuResult<()> {
+    replay_ops_timed(
+        host,
+        id,
+        kind,
+        ops,
+        injector,
+        va_owner,
+        pending_va_uploads,
+        shadow_arena,
+        shadow_mode,
+        anchors_enabled,
+        None,
+    )
+}
+
+/// [`replay_ops_with_boundary_and_va`], also timing marked RT dispatches.
+#[allow(clippy::too_many_arguments)]
+fn replay_ops_timed(
     host: &dyn HostGpu,
     id: CommandListId,
     kind: CommandListKind,
@@ -561,6 +611,7 @@ fn replay_ops_with_boundary_and_va(
     shadow_arena: Option<&ShadowArenaOwner>,
     shadow_mode: bool,
     anchors_enabled: bool,
+    mut rt_timer: Option<rt_replay::ReplayRtTimer<'_>>,
 ) -> GpuResult<()> {
     host.begin_command_list(id)?;
     let active_sa = shadow_mode
@@ -576,6 +627,7 @@ fn replay_ops_with_boundary_and_va(
         if let Some(inj) = injector.as_mut() {
             inj.before_replay(id, op)?;
         }
+        let rt_span = rt_timer.as_mut().and_then(|t| t.before(host, id, op));
         match op {
             ReplayOp::BeginRenderPass { .. } => {
                 if let Some(sa) = active_sa {
@@ -1088,6 +1140,9 @@ fn replay_ops_with_boundary_and_va(
             }
             _ => op.replay(host, id)?,
         }
+        if let (Some(timer), Some(span)) = (rt_timer.as_mut(), rt_span) {
+            timer.after(host, id, span);
+        }
         if let Some(inj) = injector.as_mut() {
             inj.after_replay(id, op)?;
         }
@@ -1323,6 +1378,18 @@ impl CommandListState {
 
     /// Transition recorded RT GPU timestamp slots into `InFlight` tied to `(reaper, ticket)`
     /// strictly AFTER `HostGpu::submit` succeeds.
+    /// Free the slots recorded into this list when only a replay of it was submitted: they are
+    /// never executed.
+    pub(crate) fn release_unexecuted_rt_timestamps(&self) {
+        let recorded = {
+            let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut guard.recorded_rt_timestamps)
+        };
+        if let Some(collector) = self.rt_timestamps.as_ref() {
+            collector.release_unsubmitted_slots(&recorded);
+        }
+    }
+
     pub(crate) fn commit_rt_timestamps_for_submit(
         &self,
         reaper: &Arc<crate::queue::ScratchBufferReaper>,
@@ -1764,7 +1831,11 @@ impl CommandListState {
         // resolves live shadow chunks or `shadow_bda`s so concurrent `evict_shadow` cannot destroy
         // referenced chunks before the replayed submission retires (`#1064`). Automatically
         // releases on any error return before caller transitions it to a submitted queue ticket.
-        let replay_epoch_guard = ReplayEpochPinGuard::pin(device_timeline);
+        let mut replay_epoch_guard = ReplayEpochPinGuard::pin(device_timeline);
+        // Only a submitted replay is timed: the other callers discard it.
+        if collect_va_uploads && self.rt_control.timestamps_enabled() {
+            replay_epoch_guard.rt_collector = self.rt_timestamps.clone();
+        }
         let host = &*self.host;
         let mut injector = match boundary_heaps.as_ref() {
             Some(heaps) => crate::frame_inspect::begin_boundary_injection(&self.host, heaps),
@@ -1790,7 +1861,11 @@ impl CommandListState {
             let shadow_mode = self.rt_control.diag_psb_uma_mode()
                 == crate::rt_control::DiagPsbUmaMode::ShadowArena;
             let anchors_enabled = self.rt_control.diag_shadow_anchors_enabled();
-            let replay_res = replay_ops_with_boundary_and_va(
+            let rt_timer = replay_epoch_guard
+                .rt_collector
+                .as_deref()
+                .map(|c| rt_replay::ReplayRtTimer::new(c, &mut replay_epoch_guard.rt_slots));
+            let replay_res = replay_ops_timed(
                 host,
                 id,
                 kind,
@@ -1801,6 +1876,7 @@ impl CommandListState {
                 self.shadow_arena.get().map(Arc::as_ref),
                 shadow_mode,
                 anchors_enabled,
+                rt_timer,
             );
             if let Err(e) = replay_res {
                 host.destroy_command_list(id);
@@ -2513,6 +2589,7 @@ unsafe extern "win64" fn cmd_get_type(this: *mut c_void) -> D3D12_COMMAND_LIST_T
 
 nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_close(this: *mut c_void) -> HRESULT {
+    let _cost = crate::frame_cost::scope(crate::frame_cost::Category::Record);
     // SAFETY: Valid command list pointer.
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
         crate::trace::record_cmdlist_close_error();
@@ -2851,6 +2928,7 @@ unsafe extern "win64" fn cmd_reset(
     allocator: *mut c_void,
     initial_pso: *mut c_void,
 ) -> HRESULT {
+    let _cost = crate::frame_cost::scope(crate::frame_cost::Category::Reset);
     // SAFETY: Caller passes a valid command list pointer and optional PSO pointer.
     unsafe { cmd_reset_inner(this, allocator, initial_pso) }
 }

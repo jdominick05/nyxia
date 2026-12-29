@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(doc)]
 use gantry_host_api::MappedRange;
@@ -21,6 +21,8 @@ mod host_gpu_impl;
 mod tests;
 
 use counters::ResourceTracker;
+
+use crate::frame_cost::{self, gpu::GpuTimer};
 pub(crate) use counters::estimate_texture_bytes;
 pub use counters::{ResourceCounterSnapshot, SessionHostResourceStats};
 
@@ -72,6 +74,8 @@ pub struct SessionHostGpu {
     /// Print a line when a call is refused after shutdown (diagnostic runs only).
     log_closed_calls: AtomicBool,
     refused_after_close: AtomicU64,
+    /// Created on first use when GPU frame timing is on.
+    gpu_timer: OnceLock<Arc<GpuTimer>>,
 }
 
 impl SessionHostGpu {
@@ -100,6 +104,7 @@ impl SessionHostGpu {
                     || crate::frame_inspect::is_enabled(),
             ),
             refused_after_close: AtomicU64::new(0),
+            gpu_timer: OnceLock::new(),
         }
     }
 
@@ -136,6 +141,11 @@ impl SessionHostGpu {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .stats
+    }
+
+    fn gpu_timer(&self, inner: &Arc<dyn HostGpu>) -> Option<&Arc<GpuTimer>> {
+        frame_cost::gpu_timing_enabled()
+            .then(|| self.gpu_timer.get_or_init(|| GpuTimer::new(inner)))
     }
 
     fn track_resources<F>(&self, f: F)
@@ -186,6 +196,10 @@ impl SessionHostGpu {
         };
         if quiesce {
             let _ = inner.wait_idle();
+            if let Some(timer) = self.gpu_timer.get() {
+                timer.harvest();
+                timer.destroy(&*inner);
+            }
         }
         drop(inner);
         true
@@ -229,6 +243,10 @@ impl SessionHostGpu {
         };
         if quiesce {
             let _ = inner.wait_idle();
+            if let Some(timer) = self.gpu_timer.get() {
+                timer.harvest();
+                timer.destroy(&*inner);
+            }
         }
         let (graphics_pipelines, compute_pipelines, texture_views, textures) = {
             let mut tracker = self.resources.lock().unwrap_or_else(|e| e.into_inner());

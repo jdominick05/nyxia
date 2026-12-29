@@ -20,6 +20,21 @@ use super::{
 
 const SLOW_WAIT_THRESHOLD_US: u128 = 100_000; // 100 ms
 
+/// Called before a guest thread blocks, with the handles it waits on (none for a sleep). The
+/// returned value is dropped when the thread resumes.
+pub type GuestWaitObserver = fn(&[u64]) -> Box<dyn std::any::Any>;
+
+static GUEST_WAIT_OBSERVER: std::sync::OnceLock<GuestWaitObserver> = std::sync::OnceLock::new();
+
+/// Observe guest waits and sleeps. The first call wins.
+pub fn set_guest_wait_observer(observer: GuestWaitObserver) {
+    let _ = GUEST_WAIT_OBSERVER.set(observer);
+}
+
+pub(crate) fn observe_guest_wait(handles: &[u64]) -> Option<Box<dyn std::any::Any>> {
+    GUEST_WAIT_OBSERVER.get().map(|observer| observer(handles))
+}
+
 /// Zero-overhead probe for instrumenting blocking synchronization waits.
 ///
 /// When `stderr` tracing is disabled `start()` stores `None` and never calls `Instant::now()`.
@@ -70,6 +85,7 @@ impl SrwLockState {
     fn acquire_exclusive(&self) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.writer || g.readers > 0 {
+            let _observed = observe_guest_wait(&[0]);
             g.waiting_writers = g.waiting_writers.saturating_add(1);
             while g.writer || g.readers > 0 {
                 g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
@@ -97,6 +113,7 @@ impl SrwLockState {
 
     fn acquire_shared(&self) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let _observed = (g.writer || g.waiting_writers > 0).then(|| observe_guest_wait(&[0]));
         while g.writer || g.waiting_writers > 0 {
             g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
         }
@@ -152,6 +169,7 @@ impl CondWaiter {
     fn wait_timeout(&self, timeout: Option<Duration>) -> bool {
         let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
         let mut g = self.woken.lock().unwrap_or_else(|e| e.into_inner());
+        let _observed = (!*g).then(|| observe_guest_wait(&[0]));
         while !*g {
             if let Some(dl) = deadline {
                 let now = Instant::now();
@@ -308,7 +326,10 @@ impl KernelContext {
             Some(Duration::from_millis(u64::from(timeout_ms)))
         };
         let w = as_os_waitable(&waitable);
-        let result = match wait_multiple(&[w], false, timeout) {
+        let observed = observe_guest_wait(&[handle]);
+        let waited = wait_multiple(&[w], false, timeout);
+        drop(observed);
+        let result = match waited {
             Ok(MultiWaitResult::Signaled(_)) => {
                 set_last_error(ERROR_SUCCESS);
                 WAIT_OBJECT_0
@@ -382,7 +403,10 @@ impl KernelContext {
         } else {
             Some(Duration::from_millis(u64::from(timeout_ms)))
         };
-        let result = match wait_multiple(&waitables, wait_all, timeout) {
+        let observed = observe_guest_wait(handles);
+        let waited = wait_multiple(&waitables, wait_all, timeout);
+        drop(observed);
+        let result = match waited {
             Ok(MultiWaitResult::Signaled(idx)) => {
                 set_last_error(ERROR_SUCCESS);
                 WAIT_OBJECT_0.saturating_add(idx as u32)
@@ -489,7 +513,11 @@ impl KernelContext {
     pub fn enter_critical_section(&self, addr: usize) {
         if addr != 0 {
             let mtx = self.get_or_insert_cs(addr);
-            let _ = mtx.wait();
+            // Only a contended section is a wait; this is called far too often to observe all.
+            if !mtx.try_acquire() {
+                let _observed = observe_guest_wait(&[0]);
+                let _ = mtx.wait();
+            }
         }
     }
 
@@ -785,11 +813,14 @@ impl KernelContext {
         let cmp = unsafe { std::slice::from_raw_parts(compare_address, address_size) };
         let timeout =
             (timeout_ms != INFINITE).then(|| Duration::from_millis(u64::from(timeout_ms)));
+        let observed = observe_guest_wait(&[0]);
         // SAFETY: caller guarantees `address` is readable for `address_size` bytes.
-        let (ok, timed_out, failed) = match unsafe {
+        let waited = unsafe {
             self.address_wait_table
                 .wait_on_address(address, cmp, timeout)
-        } {
+        };
+        drop(observed);
+        let (ok, timed_out, failed) = match waited {
             Ok(WaitResult::Signaled) => {
                 set_last_error(ERROR_SUCCESS);
                 (true, false, false)

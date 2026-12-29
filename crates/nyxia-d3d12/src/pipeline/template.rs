@@ -979,6 +979,10 @@ impl GraphicsPipelineTemplate {
             kind,
             resolved.translate_us,
         )?;
+        crate::frame_cost::gpu::label_graphics_pipeline(created.id, || {
+            let digest = self.ps_raw_digest().unwrap_or_else(|| self.vs_raw_digest());
+            crate::rt_control::format_pso_hash_prefix(digest)
+        });
         if created.vertex_subgroup_fallback_used {
             self.vertex_subgroup_fallback.store(true, Ordering::Release);
         }

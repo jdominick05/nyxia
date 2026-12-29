@@ -804,6 +804,43 @@ fn teardown_after_fault<G>(
     }
 }
 
+/// Reset the slow-frame accounting and give its log lines the memory state of this host.
+fn start_frame_cost_session(host: &Arc<SessionHostGpu>) {
+    use nyxia_d3d12::frame_cost;
+
+    frame_cost::begin_session();
+    if !frame_cost::enabled() {
+        return;
+    }
+    let host = Arc::downgrade(host);
+    frame_cost::set_context_probe(move || {
+        const MB: u64 = 1024 * 1024;
+        let vram = host
+            .upgrade()
+            .and_then(|host| gantry_host_api::HostGpu::memory_budget_usage(&*host));
+        let system = crate::perf_hud::query_memory_snapshot();
+        let free = system
+            .system_ram_total_bytes
+            .zip(system.system_ram_used_bytes)
+            .map(|(total, used)| total.saturating_sub(used));
+        let mut text = String::new();
+        if let Some(vram) = vram {
+            text = format!(
+                "vram_mb={}/{}",
+                vram.device_local_usage / MB,
+                vram.device_local_budget / MB
+            );
+        }
+        if let Some(free) = free {
+            text.push_str(&format!(" ram_free_mb={}", free / MB));
+        }
+        if let Some(resident) = system.process_ram_bytes {
+            text.push_str(&format!(" process_ram_mb={}", resident / MB));
+        }
+        text
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_session_inner<F>(
     title_path: Option<PathBuf>,
@@ -916,6 +953,7 @@ where
         .unwrap_or_else(|p| p.into_inner())
         .gpu_initialized = true;
     let session_host = Arc::new(SessionHostGpu::new(raw_host));
+    start_frame_cost_session(&session_host);
     cache_savers.mem_ledger().attach_host(&session_host);
     // Populate shared cache savers BEFORE publishing `session_host_slot` so any `stop()` that
     // observes the host also observes both savers and the feedback callback.

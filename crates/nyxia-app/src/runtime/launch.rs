@@ -97,7 +97,7 @@ pub struct LaunchSession {
     pub(super) shader_cache: Arc<Mutex<Option<Arc<nyxia_d3d12::ShaderCache>>>>,
     pub(super) rebar_allocator: Arc<Mutex<Option<Weak<super::rebar::RebarGpuHeapAllocator>>>>,
     pub(super) cache_savers: Arc<CacheSaverSlots>,
-    pub(super) telemetry: Arc<Mutex<LaunchSessionTelemetry>>,
+    pub(crate) telemetry: Arc<Mutex<LaunchSessionTelemetry>>,
     pub(super) native_presenter: Arc<Mutex<Option<Weak<NativeSwapchainPresenter>>>>,
     pub(super) native_presenter_dropped: Arc<AtomicBool>,
     pub(super) native_presenter_attached: Arc<AtomicBool>,

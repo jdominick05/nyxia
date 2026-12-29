@@ -176,6 +176,9 @@ pub(crate) struct BootProbeSummary {
     /// Memory ledger final and peak-private-commit samples (`NYXIA_MEM_LEDGER=1`, `#1155`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) memory_ledger: Option<super::mem_ledger::MemoryLedgerSummary>,
+    /// Slow-frame accounting (`NYXIA_SLOW_FRAME_MS`, on by default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) frame_cost: Option<super::frame_cost::FrameCostSummary>,
 }
 
 impl BootProbeSummary {
@@ -239,6 +242,7 @@ impl BootProbeSummary {
             shadow_ownership: None,
             pso_lead_time: None,
             memory_ledger: None,
+            frame_cost: None,
         }
     }
 }

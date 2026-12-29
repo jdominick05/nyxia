@@ -200,6 +200,7 @@ impl PortQueue {
         if timeout_ms == 0 {
             return None;
         }
+        let _observed = crate::kernel::observe_guest_wait(&[0]);
         if timeout_ms == INFINITE_TIMEOUT {
             loop {
                 if owner.terminated.load(Ordering::Acquire) {

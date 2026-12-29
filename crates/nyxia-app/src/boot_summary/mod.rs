@@ -3,6 +3,7 @@
 mod core;
 mod dstorage;
 mod execute_indirect;
+mod frame_cost;
 mod frame_times;
 mod io;
 mod mem_ledger;
@@ -30,6 +31,7 @@ pub(crate) use self::execute_indirect::{
     ExecuteIndirectKindSummary, ExecuteIndirectSummary, format_execute_indirect_summary,
 };
 #[allow(unused_imports)]
+pub(crate) use self::frame_cost::{FrameCostSummary, SummarySnapshot};
 pub(crate) use self::frame_times::{
     FRAME_TIME_WARMUP_INTERVALS, FrameTimeBucketSummary, FrameTimeStatsSummary,
     FrameTimeStatsTracker,
