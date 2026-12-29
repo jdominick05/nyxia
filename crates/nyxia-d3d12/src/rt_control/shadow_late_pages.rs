@@ -7,16 +7,36 @@
 //! finds changed are not counted.
 
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// Presented frames per window line.
 const WINDOW_FRAMES: u64 = 120;
+/// A window with walks also ends at the first frame presented this long after its start, so that
+/// slow frames are reported as they come.
+const WINDOW_TIME: Duration = Duration::from_secs(10);
 /// Most window lines of a process.
 const MAX_LINES: u64 = 1000;
+
+/// What one reconcile walk over all shadows found and cost.
+#[derive(Default)]
+pub(crate) struct Walk {
+    pub(crate) read_something: bool,
+    pub(crate) late_pages: u64,
+    pub(crate) longest_range: u64,
+    pub(crate) far_cycle: u64,
+    pub(crate) took: Duration,
+}
 
 #[derive(Default)]
 struct Counts {
     walks: u64,
+    walk_time: Duration,
     window_walks: u64,
+    window_walk_time: Duration,
+    window_longest_walk: Duration,
+    window_frames: u64,
+    window_started: Option<Instant>,
+    lines: u64,
     frames: u64,
     window: u64,
     total: u64,
@@ -25,46 +45,69 @@ struct Counts {
 }
 
 impl Counts {
-    fn walk(&mut self, pages: u64, longest_range: u64, far_cycle: u64) {
+    fn walk(&mut self, walk: &Walk) {
         self.walks += 1;
+        self.walk_time += walk.took;
         self.window_walks += 1;
-        self.far_cycle = self.far_cycle.max(far_cycle);
-        self.window += pages;
-        self.total += pages;
-        self.longest_range = self.longest_range.max(longest_range);
+        self.window_walk_time += walk.took;
+        self.window_longest_walk = self.window_longest_walk.max(walk.took);
+        self.window += walk.late_pages;
+        self.total += walk.late_pages;
+        self.longest_range = self.longest_range.max(walk.longest_range);
+        self.far_cycle = self.far_cycle.max(walk.far_cycle);
     }
 
     /// The window line, when this frame ends a window of a process that has walked a shadow.
-    fn frame(&mut self) -> Option<String> {
+    fn frame(&mut self, now: Instant) -> Option<String> {
         self.frames += 1;
-        if !self.frames.is_multiple_of(WINDOW_FRAMES) {
+        self.window_frames += 1;
+        let started = *self.window_started.get_or_insert(now);
+        let slow = self.window_walks > 0 && now.duration_since(started) >= WINDOW_TIME;
+        if self.window_frames < WINDOW_FRAMES && !slow {
             return None;
         }
-        let window = std::mem::take(&mut self.window);
+        let pages = std::mem::take(&mut self.window);
         let walks = std::mem::take(&mut self.window_walks);
-        (self.walks > 0 && self.frames / WINDOW_FRAMES <= MAX_LINES).then(|| {
-            format!(
-                "[nyxia-rt-validate] shadow_late_pages past_256mib={window} total={} frame={} walks={walks} far_cycle_walks={} longest_range_mb={}",
-                self.total,
-                self.frames,
-                self.far_cycle,
-                self.longest_range >> 20
-            )
-        })
+        let time = std::mem::take(&mut self.window_walk_time);
+        let longest = std::mem::take(&mut self.window_longest_walk);
+        let frames = std::mem::take(&mut self.window_frames);
+        self.window_started = Some(now);
+        if self.walks == 0 || self.lines >= MAX_LINES {
+            return None;
+        }
+        self.lines += 1;
+        Some(format!(
+            "[nyxia-rt-validate] shadow_late_pages past_256mib={pages} total={} frame={} walks={walks} walks_per_frame={:.1} ms_per_walk={:.1} ms_max={:.1} far_cycle_walks={} longest_range_mb={}",
+            self.total,
+            self.frames,
+            walks as f64 / frames as f64,
+            ms_each(time, walks),
+            longest.as_secs_f64() * 1000.0,
+            self.far_cycle,
+            self.longest_range >> 20
+        ))
     }
 
     fn summary(&self) -> Option<String> {
         (self.walks > 0).then(|| {
             format!(
-                "[nyxia-rt-validate] shadow_late_pages summary past_256mib={} frames={} walks={} far_cycle_walks={} longest_range_mb={}",
+                "[nyxia-rt-validate] shadow_late_pages summary past_256mib={} frames={} walks={} ms_per_walk={:.1} far_cycle_walks={} longest_range_mb={}",
                 self.total,
                 self.frames,
                 self.walks,
+                ms_each(self.walk_time, self.walks),
                 self.far_cycle,
                 self.longest_range >> 20
             )
         })
     }
+}
+
+fn ms_each(time: Duration, walks: u64) -> f64 {
+    if walks == 0 {
+        return 0.0;
+    }
+    time.as_secs_f64() * 1000.0 / walks as f64
 }
 
 static COUNTS: Mutex<Option<Counts>> = Mutex::new(None);
@@ -74,9 +117,9 @@ fn with_counts<R>(f: impl FnOnce(&mut Counts) -> R) -> R {
     f(guard.get_or_insert_with(Counts::default))
 }
 
-/// Add what one walk of one shadow found. The caller checks that the diagnostic is on.
-pub(crate) fn note_walk(pages: u64, longest_range: u64, far_cycle: u64) {
-    with_counts(|counts| counts.walk(pages, longest_range, far_cycle));
+/// Add what one walk found. The caller checks that the diagnostic is on.
+pub(crate) fn note_walk(walk: &Walk) {
+    with_counts(|counts| counts.walk(walk));
 }
 
 /// Count a presented frame and print the line of the window it ends.
@@ -84,7 +127,7 @@ pub(crate) fn on_present() {
     if !super::rt_diag_validate_env_enabled() {
         return;
     }
-    if let Some(line) = with_counts(Counts::frame) {
+    if let Some(line) = with_counts(|counts| counts.frame(Instant::now())) {
         eprintln!("{line}");
     }
 }
@@ -104,27 +147,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_window_line_and_the_summary_carry_the_pages_found() {
+    fn a_window_line_and_the_summary_carry_the_pages_and_the_cost() {
         let mut counts = Counts::default();
+        let start = Instant::now();
         assert!(counts.summary().is_none());
         // No shadow walked yet: nothing to say.
-        assert!((0..WINDOW_FRAMES).all(|_| counts.frame().is_none()));
-        counts.walk(3, 300 << 20, 6);
-        counts.walk(2, 1 << 20, 0);
-        let lines: Vec<String> = (0..2 * WINDOW_FRAMES)
-            .filter_map(|_| counts.frame())
+        assert!((0..WINDOW_FRAMES).all(|_| counts.frame(start).is_none()));
+        let walk = |late_pages, longest_range, ms| Walk {
+            read_something: true,
+            late_pages,
+            longest_range,
+            far_cycle: 6,
+            took: Duration::from_millis(ms),
+        };
+        counts.walk(&walk(3, 300 << 20, 4));
+        counts.walk(&walk(2, 1 << 20, 8));
+        let lines: Vec<String> = (0..WINDOW_FRAMES)
+            .filter_map(|_| counts.frame(start))
             .collect();
         assert_eq!(
             lines,
             [
-                "[nyxia-rt-validate] shadow_late_pages past_256mib=5 total=5 frame=240 walks=2 far_cycle_walks=6 longest_range_mb=300",
-                "[nyxia-rt-validate] shadow_late_pages past_256mib=0 total=5 frame=360 walks=0 far_cycle_walks=6 longest_range_mb=300",
+                "[nyxia-rt-validate] shadow_late_pages past_256mib=5 total=5 frame=240 walks=2 walks_per_frame=0.0 ms_per_walk=6.0 ms_max=8.0 far_cycle_walks=6 longest_range_mb=300"
             ]
+        );
+        // A slow frame with walks ends the window without waiting for its frames.
+        counts.walk(&walk(0, 0, 10));
+        counts.walk(&walk(0, 0, 10));
+        assert_eq!(
+            counts.frame(start + WINDOW_TIME).as_deref(),
+            Some(
+                "[nyxia-rt-validate] shadow_late_pages past_256mib=0 total=5 frame=241 walks=2 walks_per_frame=2.0 ms_per_walk=10.0 ms_max=10.0 far_cycle_walks=6 longest_range_mb=300"
+            )
         );
         assert_eq!(
             counts.summary().as_deref(),
             Some(
-                "[nyxia-rt-validate] shadow_late_pages summary past_256mib=5 frames=360 walks=2 far_cycle_walks=6 longest_range_mb=300"
+                "[nyxia-rt-validate] shadow_late_pages summary past_256mib=5 frames=241 walks=4 ms_per_walk=8.0 far_cycle_walks=6 longest_range_mb=300"
             )
         );
     }
