@@ -254,7 +254,7 @@ impl NyxiaApp {
             pending_restarts: Vec::new(),
             next_session_id: 1,
             ffx_probe: FidelityFxProbeStatus::MissingSdk {
-                searched_dirs: vec![PathBuf::from("./fidelityfx")],
+                searched_dir: Some(PathBuf::from("./fidelityfx")),
             },
             art_cache_dir: PathBuf::from("./art-cache"),
             art_textures: HashMap::new(),

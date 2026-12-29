@@ -1,10 +1,10 @@
-//! Clean-room temporal upscaling & AMD FidelityFX SDK 2.x seam for Nyxia.
+//! Clean-room temporal upscaling seam and AMD FidelityFX SDK 2.4 Vulkan probe for Nyxia.
 //!
 //! Provides:
-//! - [`TemporalUpscaler`] trait and [`TemporalInputs`] contract matching AMD
-//!   FidelityFX SDK 2.x (`color_rgba8`, `depth_r32f`, `motion_vectors_rg32f` in
-//!   pixels, `jitter_px`, `render_size`, `display_size`, `delta_time_ms`,
-//!   `reset`, `sharpness`).
+//! - [`TemporalUpscaler`] trait and [`TemporalInputs`] contract modeled on the
+//!   public AMD FidelityFX SDK 2.x C ABI (`color_rgba8`, `depth_r32f`,
+//!   `motion_vectors_rg32f` in pixels, `jitter_px`, `render_size`,
+//!   `display_size`, `delta_time_ms`, `reset`, `sharpness`).
 //! - [`UpscalerBackend`] (`Off`, `BuiltInTemporal`, `Fsr315`, `Fsr4`) —
 //!   deliberately skipping FSR 1 and FSR 2.
 //! - [`UpscalerQuality`] (`NativeAA`, `Quality`, `Balanced`, `Performance`) with
@@ -12,25 +12,35 @@
 //! - [`FrameCapMode`] (`Uncapped`, `Fps60`, `Fps120`) for `HostClock`-based
 //!   frame pacing.
 //! - [`Halton23`] sub-pixel jitter sequence helper.
-//! - Dynamic MIT FidelityFX SDK 2.x library probing (`amd_fidelityfx_vk_x64.dll` /
-//!   `ffx_fsr3upscaler_x64.dll` / `libamd_fidelityfx_vk.so`) with graceful
-//!   fallback to [`BuiltInTemporalUpscaler`].
+//! - Verified probing of the fixed `fidelityfx/` folder next to the executable
+//!   for AMD-signed FidelityFX SDK 2.4 Vulkan DLLs (`amd_fidelityfx_loader_vk.dll`,
+//!   `amd_fidelityfx_upscaler_vk.dll`, `amd_fidelityfx_framegeneration_vk.dll`)
+//!   on Windows, with a complete fallback on Linux and macOS where those binaries
+//!   do not exist.
 //! - Host Vulkan adapter classification for **FSR 4** (`FP8` on RDNA 4 / RX 9000
 //!   vs `INT8 Compute` on RDNA 3 / RX 7000, RDNA 2 / RX 6000, and Vulkan 1.3).
+//!
+//! **Current scope:** Live title sessions do not use the upscaler yet. Only the
+//! built-in 3D demo and Capability Bench exercise these upscaling paths, and
+//! [`FidelityFxUpscaler`] does not dispatch into external FidelityFX DLLs yet —
+//! it always runs Nyxia's own built-in clean-room filter.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Result, ensure};
+use nyxia_os::SignedLibraryLoader;
 use serde::{Deserialize, Serialize};
 
 use crate::ffx_ffi;
 
 /// Temporal upscaling backend selection.
 ///
-/// Nyxia skips legacy spatial/early-temporal tiers (FSR 1 / FSR 2) and targets
-/// its built-in temporal accumulator alongside AMD FidelityFX SDK 2.x
-/// (FSR 3.1.5 and FSR 4).
+/// Nyxia skips legacy spatial/early-temporal tiers (FSR 1 / FSR 2) and exposes
+/// its built-in temporal accumulator alongside preset entries aligned with AMD
+/// FidelityFX SDK 2.x (FSR 3.1.5 and FSR 4). Live title sessions do not use
+/// the upscaler yet, and external FidelityFX dispatch is not wired yet; both
+/// FSR entries currently run Nyxia's own built-in Rust filter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum UpscalerBackend {
     /// Native resolution (no temporal upscaling).
@@ -39,10 +49,12 @@ pub enum UpscalerBackend {
     /// 3x3 neighborhood color-clamping and optional contrast-preserving sharpen.
     #[default]
     BuiltInTemporal,
-    /// AMD FidelityFX FSR 3.1.5 (temporal upscaling + optional Frame Generation).
+    /// FSR 3.1.5 preset (not wired to external SDK dispatch or title sessions
+    /// yet; currently runs Nyxia's own [`BuiltInTemporalUpscaler`] filter).
     Fsr315,
-    /// AMD FidelityFX FSR 4 (ML) — FP8 on RDNA 4 / RX 9000 or INT8 Compute on
-    /// RDNA 3 / RDNA 2 / Vulkan 1.3.
+    /// FSR 4 preset — FP8 on RDNA 4 / RX 9000 or INT8 Compute on RDNA 3 /
+    /// RDNA 2 / Vulkan 1.3 (not wired to external SDK dispatch or title
+    /// sessions yet; currently runs Nyxia's own [`Fsr4TemporalUpscaler`] filter).
     Fsr4,
 }
 
@@ -258,14 +270,15 @@ impl Fsr4Tier {
     }
 }
 
-/// Active FidelityFX runtime execution mode.
+/// FidelityFX probe status category reported to the Settings UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FfxRuntimeMode {
-    /// Official MIT FidelityFX SDK 2.x C ABI symbols loaded dynamically.
-    NativeFidelityFx2x,
-    /// Legacy FSR 3.x C symbols loaded dynamically.
-    LegacyFsr3,
-    /// Clean-room built-in Rust temporal / Lanczos+RCAS / optical-flow fallback.
+    /// Signed AMD FidelityFX SDK 2.4 Vulkan loader verified and loaded from
+    /// `fidelityfx/`, with all five C ABI symbols resolved. Dispatch is not
+    /// wired yet; upscaling still executes Nyxia's own built-in filter.
+    Sdk24LoaderVerified,
+    /// Nyxia's own built-in clean-room Rust filter (`BuiltInTemporalUpscaler` /
+    /// `Fsr4TemporalUpscaler`).
     #[default]
     CleanRoomFallback,
 }
@@ -275,43 +288,65 @@ impl FfxRuntimeMode {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::NativeFidelityFx2x => "SDK 2.x FFI ready",
-            Self::LegacyFsr3 => "Legacy FSR 3 FFI",
-            Self::CleanRoomFallback => "Clean-room fallback",
+            Self::Sdk24LoaderVerified => "SDK 2.4 loader verified (using built-in filter)",
+            Self::CleanRoomFallback => "Nyxia built-in filter",
         }
     }
 }
 
-/// Result of probing beside the executable for official MIT FidelityFX SDK 2.x
-/// runtime libraries.
+/// Result of probing the fixed `fidelityfx/` folder next to the executable for
+/// AMD-signed FidelityFX SDK 2.4 Vulkan runtime libraries.
+///
+/// In the AMD FidelityFX SDK license file, the headers and API sources are MIT
+/// while the prebuilt signed runtime DLLs fall under that file's default
+/// binary-redistribution license (free redistribution in binary form with
+/// required notices, no reverse engineering). Nyxia does not bundle or download
+/// these DLLs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FidelityFxProbeStatus {
-    /// Official FidelityFX SDK 2.x dynamic library found on disk.
+    /// AMD-signed FidelityFX SDK 2.4 Vulkan loader verified and loaded from
+    /// `fidelityfx/` with all five C ABI symbols resolved.
+    ///
+    /// Note: live title sessions do not use the upscaler yet and external
+    /// `ffxDispatch` is not wired yet; upscaling still runs Nyxia's own filter.
     Available {
-        /// Path to the discovered dynamic library.
+        /// Path to the verified loader DLL.
         sdk_path: PathBuf,
-        /// Whether FSR 3.1.5 symbols/library are present.
+        /// Whether upscaler provider/versions were detected alongside the loader.
         fsr315_ready: bool,
-        /// Whether FSR 4 library/dispatcher is present.
+        /// Whether upscaler provider/versions were detected alongside the loader.
         fsr4_ready: bool,
         /// Whether all five FidelityFX SDK 2.x C ABI symbols resolved.
         api_2x_ready: bool,
-        /// Whether upscaler C ABI symbols are available.
+        /// Whether the upscaler provider DLL or upscale versions were detected.
         has_upscale_symbols: bool,
-        /// Whether frame-generation C ABI symbols are available.
+        /// Whether the frame-generation provider DLL or versions were detected.
         has_framegen_symbols: bool,
         /// Live SDK version strings returned by `ffxQuery`, if available.
         sdk_versions: Vec<String>,
-        /// Active runtime execution mode.
+        /// Probe mode label (still executes Nyxia's own built-in filter).
         runtime_mode: FfxRuntimeMode,
-        /// Optional dynamic-loader diagnostic message if symbol loading failed.
-        load_error: Option<String>,
     },
-    /// No drop-in FidelityFX SDK 2.x library found; falls back gracefully to
-    /// [`BuiltInTemporalUpscaler`].
+    /// A candidate library was refused (relative path, outside `fidelityfx/`,
+    /// unsigned or invalid Authenticode signature, foreign signer, missing
+    /// loader DLL, or missing symbols). Nyxia uses its own built-in filter.
+    Refused {
+        /// Candidate filename (omitting host directory paths for privacy).
+        file_name: Option<String>,
+        /// Human-readable refusal reason.
+        reason: String,
+    },
+    /// The host OS has no official FidelityFX SDK 2.4 runtime binaries
+    /// (Windows-only); Nyxia uses its own built-in filter.
+    UnsupportedPlatform {
+        /// Host platform name (such as `"Linux"` or `"macOS"`).
+        platform: &'static str,
+    },
+    /// No FidelityFX SDK 2.4 Vulkan DLLs were found in `fidelityfx/`; Nyxia
+    /// uses its own built-in filter.
     MissingSdk {
-        /// Directories checked during probing.
-        searched_dirs: Vec<PathBuf>,
+        /// Fixed `fidelityfx/` directory checked next to the executable.
+        searched_dir: Option<PathBuf>,
     },
 }
 
@@ -324,11 +359,20 @@ impl FidelityFxProbeStatus {
                 let name = sdk_path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .unwrap_or("fidelityfx");
-                format!("FidelityFX SDK 2.x ready ({name})")
+                    .unwrap_or(ffx_ffi::FIDELITYFX_LOADER_FILENAME);
+                format!(
+                    "FidelityFX SDK 2.4 verified ({name}) — dispatch not wired; using built-in filter"
+                )
+            }
+            Self::Refused { file_name, reason } => match file_name {
+                Some(name) => format!("Refused {name} ({reason}) — using built-in filter"),
+                None => format!("FidelityFX load refused ({reason}) — using built-in filter"),
+            },
+            Self::UnsupportedPlatform { platform } => {
+                format!("SDK 2.4 DLLs are Windows-only ({platform} uses built-in filter)")
             }
             Self::MissingSdk { .. } => {
-                "FidelityFX SDK 2.x not found — using built-in temporal fallback".to_string()
+                "FidelityFX SDK 2.4 not found in fidelityfx/ — using built-in filter".to_string()
             }
         }
     }
@@ -345,25 +389,41 @@ impl FidelityFxProbeStatus {
             } => {
                 if *api_2x_ready {
                     if let Some(ver) = sdk_versions.first() {
-                        format!("SDK 2.x FFI ready ({ver})")
+                        format!("SDK 2.4 loader verified ({ver}) — using built-in filter")
                     } else {
-                        "SDK 2.x FFI ready".to_string()
+                        runtime_mode.label().to_string()
                     }
                 } else {
                     runtime_mode.label().to_string()
                 }
             }
-            Self::MissingSdk { .. } => FfxRuntimeMode::CleanRoomFallback.label().to_string(),
+            Self::Refused { file_name, .. } => match file_name {
+                Some(name) => format!("Refused {name} — using built-in filter"),
+                None => "FidelityFX load refused — using built-in filter".to_string(),
+            },
+            Self::UnsupportedPlatform { platform } => {
+                format!("Windows-only SDK ({platform} uses built-in filter)")
+            }
+            Self::MissingSdk { .. } => "Nyxia built-in filter (no SDK in fidelityfx/)".to_string(),
         }
     }
 
-    /// Whether an external FidelityFX SDK 2.x library was found.
+    /// Human-readable refusal reason when a library was present but rejected.
+    #[must_use]
+    pub fn refusal_reason(&self) -> Option<&str> {
+        match self {
+            Self::Refused { reason, .. } => Some(reason.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Whether a verified AMD FidelityFX SDK 2.4 Vulkan loader library was loaded.
     #[must_use]
     pub const fn is_available(&self) -> bool {
         matches!(self, Self::Available { .. })
     }
 
-    /// Whether all five FidelityFX SDK 2.x C ABI symbols resolved cleanly.
+    /// Whether all five FidelityFX SDK 2.x C ABI symbols resolved from a verified loader.
     #[must_use]
     pub const fn api_2x_ready(&self) -> bool {
         matches!(
@@ -375,12 +435,14 @@ impl FidelityFxProbeStatus {
         )
     }
 
-    /// Active runtime mode inferred from the FFI probe.
+    /// Probe status category inferred from the FFI probe.
     #[must_use]
     pub const fn runtime_mode(&self) -> FfxRuntimeMode {
         match self {
             Self::Available { runtime_mode, .. } => *runtime_mode,
-            Self::MissingSdk { .. } => FfxRuntimeMode::CleanRoomFallback,
+            Self::Refused { .. } | Self::UnsupportedPlatform { .. } | Self::MissingSdk { .. } => {
+                FfxRuntimeMode::CleanRoomFallback
+            }
         }
     }
 
@@ -389,83 +451,88 @@ impl FidelityFxProbeStatus {
     pub fn sdk_versions(&self) -> &[String] {
         match self {
             Self::Available { sdk_versions, .. } => sdk_versions,
-            Self::MissingSdk { .. } => &[],
+            Self::Refused { .. } | Self::UnsupportedPlatform { .. } | Self::MissingSdk { .. } => {
+                &[]
+            }
         }
     }
 }
 
-/// Official MIT FidelityFX SDK 2.x dynamic library filenames probed at runtime.
+/// Signed AMD FidelityFX SDK 2.4 Vulkan runtime DLL filenames recognized in `fidelityfx/`.
 #[allow(dead_code)]
 pub const FIDELITYFX_SDK_FILENAMES: &[&str] = ffx_ffi::FIDELITYFX_LIBRARY_FILENAMES;
 
-/// Probe beside `std::env::current_exe()` (and `fidelityfx/` subfolder) for
-/// official MIT FidelityFX SDK 2.x runtime libraries.
+/// Probe only the fixed `fidelityfx/` folder next to `std::env::current_exe()`
+/// for signed AMD FidelityFX SDK 2.4 Vulkan runtime libraries.
+///
+/// Never searches beside the executable root, the current working directory,
+/// or `PATH`.
 #[must_use]
 pub fn probe_fidelityfx_sdk() -> FidelityFxProbeStatus {
-    let mut dirs = Vec::new();
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(parent) = exe.parent()
-    {
-        dirs.push(parent.to_path_buf());
-        dirs.push(parent.join("fidelityfx"));
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        let ffx = cwd.join("fidelityfx");
-        if !dirs.contains(&cwd) {
-            dirs.push(cwd);
-        }
-        if !dirs.contains(&ffx) {
-            dirs.push(ffx);
-        }
-    }
-    probe_fidelityfx_sdk_in(&dirs)
+    let Some(dir) = ffx_ffi::default_fidelityfx_dir() else {
+        return FidelityFxProbeStatus::MissingSdk { searched_dir: None };
+    };
+    probe_fidelityfx_sdk_in(&dir)
 }
 
-/// Probe a specific list of directories for FidelityFX SDK 2.x libraries.
+/// Probe a specific fixed `fidelityfx/` directory for signed AMD FidelityFX
+/// SDK 2.4 Vulkan libraries using the host platform's default loader.
 #[must_use]
-pub fn probe_fidelityfx_sdk_in(dirs: &[PathBuf]) -> FidelityFxProbeStatus {
-    let (_lib, raw_probe) = ffx_ffi::probe_and_load_fidelityfx(dirs);
-    probe_status_from_raw(dirs, raw_probe)
+pub fn probe_fidelityfx_sdk_in(fidelityfx_dir: &Path) -> FidelityFxProbeStatus {
+    let (_lib, raw_probe) = ffx_ffi::probe_and_load_fidelityfx(fidelityfx_dir);
+    probe_status_from_raw(Some(fidelityfx_dir), raw_probe)
+}
+
+/// Probe a specific fixed `fidelityfx/` directory using an explicit
+/// [`SignedLibraryLoader`].
+#[cfg_attr(not(test), allow(dead_code))]
+#[must_use]
+pub fn probe_fidelityfx_sdk_with(
+    fidelityfx_dir: &Path,
+    loader: &dyn SignedLibraryLoader,
+) -> FidelityFxProbeStatus {
+    let (_lib, raw_probe) = ffx_ffi::probe_and_load_fidelityfx_with(fidelityfx_dir, loader);
+    probe_status_from_raw(Some(fidelityfx_dir), raw_probe)
 }
 
 fn probe_status_from_raw(
-    dirs: &[PathBuf],
+    searched_dir: Option<&Path>,
     probe: ffx_ffi::FfxLibraryProbe,
 ) -> FidelityFxProbeStatus {
-    if let Some(found) = probe.library_path {
-        let name = found
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let has_upscale_symbols = (probe.api_2x_symbols_loaded && probe.has_upscale_versions)
-            || probe.legacy_fsr3_symbols_loaded;
-        let has_framegen_symbols = probe.api_2x_symbols_loaded && probe.has_framegen_versions;
-        let runtime_mode = if probe.api_2x_symbols_loaded {
-            FfxRuntimeMode::NativeFidelityFx2x
-        } else if probe.legacy_fsr3_symbols_loaded {
-            FfxRuntimeMode::LegacyFsr3
-        } else {
-            FfxRuntimeMode::CleanRoomFallback
-        };
-        let fsr315_ready = has_upscale_symbols;
-        let fsr4_ready = probe.api_2x_symbols_loaded
-            && probe.has_upscale_versions
-            && name.contains("amd_fidelityfx_vk");
+    if probe.api_2x_symbols_loaded
+        && probe.load_error.is_none()
+        && let Some(found) = probe.library_path
+    {
+        let has_upscale_symbols = probe.upscaler_dll_verified || probe.has_upscale_versions;
+        let has_framegen_symbols = probe.framegen_dll_verified || probe.has_framegen_versions;
         return FidelityFxProbeStatus::Available {
             sdk_path: found,
-            fsr315_ready,
-            fsr4_ready,
-            api_2x_ready: probe.api_2x_symbols_loaded,
+            fsr315_ready: has_upscale_symbols,
+            fsr4_ready: has_upscale_symbols,
+            api_2x_ready: true,
             has_upscale_symbols,
             has_framegen_symbols,
             sdk_versions: probe.sdk_versions,
-            runtime_mode,
-            load_error: probe.load_error,
+            runtime_mode: FfxRuntimeMode::Sdk24LoaderVerified,
         };
     }
+
+    if let Some(platform) = probe.unsupported_platform {
+        return FidelityFxProbeStatus::UnsupportedPlatform { platform };
+    }
+
+    if let Some(reason) = probe.load_error {
+        let file_name = probe
+            .library_path
+            .as_deref()
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            .map(str::to_string);
+        return FidelityFxProbeStatus::Refused { file_name, reason };
+    }
+
     FidelityFxProbeStatus::MissingSdk {
-        searched_dirs: dirs.to_vec(),
+        searched_dir: searched_dir.map(Path::to_path_buf),
     }
 }
 
@@ -691,8 +758,9 @@ impl TemporalUpscaler for BuiltInTemporalUpscaler {
     }
 }
 
-/// Clean-room FSR 4 temporal upscaler with Lanczos-2 spatial reconstruction,
-/// tier-aware INT8/FP8 accumulation quantization, and RCAS sharpening.
+/// Nyxia's own clean-room temporal filter used for the `Fsr4` preset
+/// (Lanczos-2 spatial reconstruction, tier-quantized temporal weighting, and
+/// RCAS-style sharpening — not AMD's ML FSR 4 runtime).
 #[derive(Debug, Clone)]
 pub struct Fsr4TemporalUpscaler {
     tier: Fsr4Tier,
@@ -823,8 +891,9 @@ impl TemporalUpscaler for Fsr4TemporalUpscaler {
     }
 }
 
-/// Clean-room motion-compensated `t = 0.5` intermediate frame synthesizer for
-/// **FSR 3.1.5 Frame Generation** mode.
+/// Nyxia's own clean-room motion-compensated `t = 0.5` midpoint frame filter
+/// (used in tests and Capability Bench — not AMD's optical-flow or ML frame
+/// generation).
 #[allow(dead_code)]
 #[derive(Debug, Clone, Default)]
 pub struct FrameGenSynthesizer;
@@ -900,10 +969,14 @@ impl FrameGenSynthesizer {
     }
 }
 
-/// FidelityFX SDK 2.x wrapper upscaler (`Fsr315` / `Fsr4`) that probes for
-/// drop-in MIT SDK libraries and gracefully falls back to
-/// [`BuiltInTemporalUpscaler`] or [`Fsr4TemporalUpscaler`] when the external
-/// SDK is absent.
+/// FidelityFX SDK 2.4 seam upscaler (`Fsr315` / `Fsr4`) that probes the fixed
+/// `fidelityfx/` directory next to the executable for verified AMD-signed SDK
+/// 2.4 Vulkan DLLs.
+///
+/// External `ffxDispatch` is not wired yet, and title sessions do not use the
+/// upscaler yet: every call to [`TemporalUpscaler::upscale`] runs Nyxia's own
+/// built-in Rust filter ([`Fsr4TemporalUpscaler`] for `Fsr4`,
+/// [`BuiltInTemporalUpscaler`] otherwise).
 #[derive(Debug, Clone)]
 pub struct FidelityFxUpscaler {
     #[allow(dead_code)]
@@ -929,24 +1002,15 @@ impl FidelityFxUpscaler {
     /// for `fsr4_tier` (`Fp8Rdna4` vs `Int8Compute`).
     #[must_use]
     pub fn new_with_tier(requested: UpscalerBackend, fsr4_tier: Fsr4Tier) -> Self {
-        let mut dirs = Vec::new();
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(parent) = exe.parent()
-        {
-            dirs.push(parent.to_path_buf());
-            dirs.push(parent.join("fidelityfx"));
-        }
-        if let Ok(cwd) = std::env::current_dir() {
-            let ffx = cwd.join("fidelityfx");
-            if !dirs.contains(&cwd) {
-                dirs.push(cwd);
-            }
-            if !dirs.contains(&ffx) {
-                dirs.push(ffx);
-            }
-        }
-        let (lib, raw_probe) = ffx_ffi::probe_and_load_fidelityfx(&dirs);
-        let probe = probe_status_from_raw(&dirs, raw_probe);
+        let (lib, probe) = if let Some(dir) = ffx_ffi::default_fidelityfx_dir() {
+            let (lib, raw_probe) = ffx_ffi::probe_and_load_fidelityfx(&dir);
+            (lib, probe_status_from_raw(Some(&dir), raw_probe))
+        } else {
+            (
+                None,
+                FidelityFxProbeStatus::MissingSdk { searched_dir: None },
+            )
+        };
         Self {
             requested,
             probe,
@@ -956,7 +1020,7 @@ impl FidelityFxUpscaler {
         }
     }
 
-    /// Discovered FidelityFX SDK 2.x probe status.
+    /// Discovered FidelityFX SDK 2.4 probe status.
     #[allow(dead_code)]
     #[must_use]
     pub fn probe_status(&self) -> &FidelityFxProbeStatus {
@@ -975,10 +1039,10 @@ impl TemporalUpscaler for FidelityFxUpscaler {
     }
 
     fn upscale(&mut self, inputs: &TemporalInputs<'_>, out_rgba8: &mut Vec<u8>) -> Result<()> {
-        // When external MIT FidelityFX SDK 2.x libraries are dropped in with a
-        // live GPU context, this seam dispatches to the native FFX context;
-        // otherwise it routes cleanly to our precision-aware FSR 4 Lanczos+RCAS
-        // or BuiltInTemporalUpscaler fallback without crashing.
+        // External FidelityFX SDK dispatch is not wired yet: even when signed
+        // SDK 2.4 Vulkan DLLs are verified and loaded, this method always runs
+        // Nyxia's own built-in Rust filter (`Fsr4TemporalUpscaler` for `Fsr4`,
+        // `BuiltInTemporalUpscaler` otherwise).
         match self.requested {
             UpscalerBackend::Fsr4 => self.fsr4_fallback.upscale(inputs, out_rgba8),
             _ => self.fallback.upscale(inputs, out_rgba8),
@@ -1247,20 +1311,106 @@ mod tests {
     }
 
     #[test]
-    fn sdk_probe_finds_drop_in_dll_or_reports_missing() {
-        let tmp = std::env::temp_dir().join("nyxia-ffx-probe-test");
+    fn sdk_probe_refuses_unsigned_stub_and_uses_builtin_fallback() {
+        let tmp = std::env::temp_dir().join(format!("nyxia-ffx-probe-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
 
-        let missing = probe_fidelityfx_sdk_in(std::slice::from_ref(&tmp));
+        let missing = probe_fidelityfx_sdk_in(&tmp);
         assert!(!missing.is_available());
+        assert_eq!(missing.runtime_mode(), FfxRuntimeMode::CleanRoomFallback);
 
-        let dll_path = tmp.join("amd_fidelityfx_vk_x64.dll");
-        std::fs::write(&dll_path, b"stub").unwrap();
-        let found = probe_fidelityfx_sdk_in(std::slice::from_ref(&tmp));
-        assert!(found.is_available());
+        let dll_path = tmp.join(ffx_ffi::FIDELITYFX_LOADER_FILENAME);
+        std::fs::write(&dll_path, b"unsigned stub").unwrap();
+        let probed = probe_fidelityfx_sdk_in(&tmp);
+        assert!(!probed.is_available());
+        assert!(!probed.api_2x_ready());
+        assert_eq!(probed.runtime_mode(), FfxRuntimeMode::CleanRoomFallback);
+        #[cfg(windows)]
+        {
+            assert!(
+                matches!(probed, FidelityFxProbeStatus::Refused { .. }),
+                "expected Refused for unsigned file on Windows, got {probed:?}"
+            );
+            assert!(probed.refusal_reason().is_some());
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(
+                matches!(probed, FidelityFxProbeStatus::UnsupportedPlatform { .. }),
+                "expected UnsupportedPlatform on non-Windows, got {probed:?}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sdk_probe_reports_linux_and_macos_platform_fallback() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nyxia-ffx-platform-fallback-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        for platform in ["Linux", "macOS"] {
+            let loader = nyxia_os::UnsupportedSignedLibraryLoader::new(platform);
+            let status = probe_fidelityfx_sdk_with(&tmp, &loader);
+            assert!(!status.is_available());
+            assert_eq!(status.runtime_mode(), FfxRuntimeMode::CleanRoomFallback);
+            assert_eq!(
+                status,
+                FidelityFxProbeStatus::UnsupportedPlatform { platform }
+            );
+            assert!(status.summary().contains(platform));
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn default_fidelityfx_dir_points_only_to_exe_sibling_fidelityfx_folder() {
+        let dir = ffx_ffi::default_fidelityfx_dir().expect("current_exe dir should resolve");
+        assert!(dir.is_absolute());
+        assert_eq!(
+            dir.file_name().and_then(|n| n.to_str()),
+            Some(ffx_ffi::FIDELITYFX_SUBDIR)
+        );
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        assert_eq!(dir.parent().map(Path::to_path_buf), exe_dir);
+    }
+
+    #[test]
+    fn fidelityfx_upscaler_runs_builtin_filter_fallback_without_sdk() {
+        let rw = 8u32;
+        let rh = 8u32;
+        let dw = 16u32;
+        let dh = 16u32;
+        let color = vec![128u8; (rw * rh * 4) as usize];
+        let depth = vec![0.5f32; (rw * rh) as usize];
+        let mv = vec![[0.0f32, 0.0f32]; (rw * rh) as usize];
+        let inputs = TemporalInputs {
+            color_rgba8: &color,
+            depth_r32f: &depth,
+            motion_vectors_rg32f: &mv,
+            jitter_px: [0.0, 0.0],
+            render_size: [rw, rh],
+            display_size: [dw, dh],
+            delta_time_ms: 16.67,
+            reset: true,
+            sharpness: 0.25,
+        };
+
+        for backend in [UpscalerBackend::Fsr315, UpscalerBackend::Fsr4] {
+            let mut upscaler = create_upscaler_with_tier(backend, Fsr4Tier::Int8Compute);
+            assert_eq!(upscaler.backend(), backend);
+            let mut out = Vec::new();
+            upscaler.upscale(&inputs, &mut out).unwrap();
+            assert_eq!(out.len(), (dw * dh * 4) as usize);
+        }
     }
 
     #[test]
