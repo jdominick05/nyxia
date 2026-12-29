@@ -35,6 +35,8 @@ pub(crate) const IDLE_AGE_UNDER_PRESSURE: Duration = Duration::from_secs(10);
 const PRESSURE_PERCENT: u64 = 80;
 /// Bounds the destroy calls that one reap makes.
 const MAX_IDLE_VICTIMS_PER_PASS: usize = 1024;
+/// A failed allocation reads descriptor memory on its own thread at most this often.
+const FORCED_SCAN_INTERVAL: Duration = Duration::from_secs(1);
 
 /// What idle eviction has done, and what of it had to be done again. An evicted texture is
 /// remembered for 10 to 20 minutes, so one that comes back later is not counted as recreated.
@@ -43,6 +45,7 @@ pub(super) struct IdleTotals {
     evicted_keys: RecentSet<InlineTextureKey>,
     /// Reads of all descriptor memory, and what the last and the longest one took.
     scans: u64,
+    last_scan_at: Option<Instant>,
     last_scan: Duration,
     max_scan: Duration,
     pub(super) evicted: u64,
@@ -165,6 +168,7 @@ impl InlineTextureCache {
     fn note_scan(&self, took: Duration) {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner.idle.scans += 1;
+        inner.idle.last_scan_at = Some(Instant::now());
         inner.idle.last_scan = took;
         inner.idle.max_scan = inner.idle.max_scan.max(took);
     }
@@ -185,7 +189,16 @@ impl InlineTextureCache {
             .pass_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let _ = self.evict_idle_pass(host, upload_tracker, Instant::now(), Duration::ZERO);
+        let scanned_lately = self
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .idle
+            .last_scan_at
+            .is_some_and(|at| at.elapsed() < FORCED_SCAN_INTERVAL);
+        if !scanned_lately {
+            let _ = self.evict_idle_pass(host, upload_tracker, Instant::now(), Duration::ZERO);
+        }
         let _ = self.reap_completed(host);
     }
 
