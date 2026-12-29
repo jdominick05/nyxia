@@ -59,8 +59,19 @@ pub(crate) struct SlowFrameSummary {
     pub(crate) shadow_mb_hashed: f64,
     pub(crate) present_thread_changed: bool,
     pub(crate) context: String,
+    /// Why this frame was copied back to the CPU, when it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) readback_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) gpu: Option<FrameGpuSummary>,
+}
+
+/// Frames copied back to the CPU for one reason.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub(crate) struct ReadbackSummary {
+    pub(crate) frames: u64,
+    /// CPU time of the copies on every thread.
+    pub(crate) ms: f64,
 }
 
 /// Session totals of the slow-frame accounting (`NYXIA_SLOW_FRAME_MS`).
@@ -79,6 +90,9 @@ pub(crate) struct FrameCostSummary {
     /// CPU time of the diagnostics alone, on every thread.
     pub(crate) diagnostics_total_ms: CategoryMap,
     pub(crate) gpu_dropped_spans: u64,
+    /// Frames copied back to the CPU, by reason; empty when none was.
+    #[serde(default)]
+    pub(crate) readback: std::collections::BTreeMap<String, ReadbackSummary>,
     pub(crate) worst: Vec<SlowFrameSummary>,
 }
 
@@ -130,6 +144,7 @@ fn slow_frame(f: &SlowFrame) -> SlowFrameSummary {
         shadow_mb_hashed: f.shadow_mb_hashed,
         present_thread_changed: f.thread_moved,
         context: f.context.clone(),
+        readback_reason: f.readback.map(str::to_string),
         gpu: f.gpu.as_ref().map(frame_gpu),
     }
 }
@@ -155,6 +170,19 @@ impl FrameCostSummary {
             other_threads_total_ms: categories(&s.other_total),
             diagnostics_total_ms: categories(&diagnostics),
             gpu_dropped_spans: s.gpu_dropped_spans,
+            readback: s
+                .readback
+                .iter()
+                .map(|(reason, total)| {
+                    (
+                        (*reason).to_string(),
+                        ReadbackSummary {
+                            frames: total.frames,
+                            ms: total.ms,
+                        },
+                    )
+                })
+                .collect(),
             worst: s.worst.iter().map(slow_frame).collect(),
         }
     }

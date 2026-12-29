@@ -408,6 +408,9 @@ unsafe extern "win64" fn swap_chain_present(
         }
     }
 
+    // Everything below copies the frame back to the CPU.
+    let _readback = crate::frame_cost::readback(sink.readback_reason());
+
     if sink.needs_sync_readback() {
         let drained = if sc.state.has_async_readback.load(Ordering::Acquire) {
             sc.state.clear_readback_flusher();

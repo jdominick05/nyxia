@@ -16,7 +16,7 @@ pub mod gpu;
 mod tests;
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -70,6 +70,7 @@ categories! {
     GuestSleep => "guest_sleep",
     Pacing => "pacing",
     Present => "present",
+    Readback => "readback",
     DiagSubmitScan => "diag_submit_scan",
     DiagValidate => "diag_validate",
     DiagTelemetry => "diag_telemetry",
@@ -430,6 +431,28 @@ impl Drop for WaitScope {
     }
 }
 
+fn readback_reason() -> &'static Mutex<Option<&'static str>> {
+    static REASON: Mutex<Option<&'static str>> = Mutex::new(None);
+    &REASON
+}
+
+/// Charge copying the frame being presented back to the CPU, and remember why it was needed.
+pub(crate) fn readback(reason: &'static str) -> Scope {
+    if enabled() {
+        *lock(readback_reason()) = Some(reason);
+    }
+    scope(Category::Readback)
+}
+
+/// Frames read back for one reason.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ReadbackTotal {
+    /// Frames that were read back.
+    pub frames: u64,
+    /// CPU time of the readback on every thread, the viewport's copy included.
+    pub ms: f64,
+}
+
 /// Name the D3D12 queue the current thread is submitting to, until dropped.
 #[must_use]
 pub struct QueueLabel(Option<&'static str>);
@@ -562,6 +585,8 @@ pub struct SlowFrame {
     pub thread_moved: bool,
     /// Context probe text.
     pub context: String,
+    /// Why this frame was copied back to the CPU, when it was.
+    pub readback: Option<&'static str>,
     /// GPU time of the work submitted during this frame, once it completed.
     pub gpu: Option<gpu::FrameGpu>,
 }
@@ -585,6 +610,8 @@ pub struct Snapshot {
     pub other_total: CategoryMs,
     /// Longest slow frames.
     pub worst: Vec<SlowFrame>,
+    /// Frames copied back to the CPU, by reason.
+    pub readback: BTreeMap<&'static str, ReadbackTotal>,
     /// Milliseconds since the last presented frame.
     pub in_progress_ms: f64,
     /// GPU spans not timed because the ring was full or a host call failed.
@@ -602,6 +629,7 @@ struct Session {
     slow_total: CategoryMs,
     other_total: CategoryMs,
     worst: Vec<SlowFrame>,
+    readback: BTreeMap<&'static str, ReadbackTotal>,
     /// Slow frames whose GPU line is still waiting for the GPU.
     awaiting_gpu: Vec<u64>,
 }
@@ -619,6 +647,7 @@ impl Session {
             slow_total: [0.0; COUNT],
             other_total: [0.0; COUNT],
             worst: Vec::new(),
+            readback: BTreeMap::new(),
             awaiting_gpu: Vec::new(),
         }
     }
@@ -688,6 +717,12 @@ impl Session {
         };
         let unexplained_ms = (ms - scoped_ms - guest_cpu_ms).max(0.0);
 
+        let readback = lock(readback_reason()).take();
+        if let Some(reason) = readback {
+            let total = self.readback.entry(reason).or_default();
+            total.frames += 1;
+            total.ms += thread[Category::Readback as usize] + other[Category::Readback as usize];
+        }
         self.frames += 1;
         for i in 0..COUNT {
             self.total[i] += thread[i];
@@ -719,6 +754,7 @@ impl Session {
             submits,
             thread_moved,
             context: String::new(),
+            readback,
             gpu: None,
         })
     }
@@ -780,6 +816,9 @@ pub fn format_slow_frame(f: &SlowFrame) -> String {
         " | diagnostics_ms={diagnostics:.1} submits={} shadow_mb_hashed={:.0}",
         f.submits, f.shadow_mb_hashed
     );
+    if let Some(reason) = f.readback {
+        let _ = write!(line, " readback_reason={reason}");
+    }
     if !f.context.is_empty() {
         let _ = write!(line, " {}", f.context);
     }
@@ -850,6 +889,7 @@ pub fn snapshot() -> Snapshot {
         slow_total: s.slow_total,
         other_total: s.other_total,
         worst: s.worst.clone(),
+        readback: s.readback.clone(),
         in_progress_ms: s
             .last
             .map_or(0.0, |(at, _)| at.elapsed().as_secs_f64() * 1000.0),
@@ -862,6 +902,7 @@ pub fn begin_session() {
     *lock(session()) = Session::new();
     DEVICE_LOST.store(false, Ordering::Release);
     lock(fence_events()).clear();
+    lock(readback_reason()).take();
     crate::trace::clear_last_present();
     gpu::begin_session();
 }

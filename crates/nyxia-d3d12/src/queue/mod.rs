@@ -891,6 +891,9 @@ impl CommandQueueState {
             return S_OK;
         }
 
+        // Everything below copies the frame back to the CPU.
+        let _readback = crate::frame_cost::readback(sink.readback_reason());
+
         // One-shot synchronous path for FIRST_FRAME exact frame-0 capture.
         if sink.needs_sync_readback() {
             let drained = if self.has_async_readback.load(Ordering::Acquire) {
