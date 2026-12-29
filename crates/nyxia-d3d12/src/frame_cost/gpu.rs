@@ -1,9 +1,11 @@
 //! GPU time per dispatch, per render pass and per submission (`NYXIA_GPU_FRAME_TIMES=1`).
 //!
 //! Sits at the host boundary ([`crate::SessionHostGpu`]), so recorded and replayed command lists
-//! are timed alike. Each submission is bracketed by two small timestamped submissions, which
-//! gives the GPU time per D3D12 queue type including copies and clears. Results are read once the
-//! timer's own fence passes; nothing here waits for the GPU.
+//! are timed alike. Two small marker lists go around the guest's own lists inside its
+//! submission, which gives the GPU time per D3D12 queue type including copies and clears. The
+//! marker lists are recorded again once the GPU is done with them. One submission that only
+//! signals the timer's fence follows per frame, and results are read once it passes; nothing
+//! here waits for the GPU, and no lock that recording takes is held across a submission.
 //!
 //! The host runs every D3D12 queue on one Vulkan queue, and timestamps are not available on copy
 //! lists, so copies appear only in the queue totals.
@@ -28,6 +30,11 @@ pub const SPAN_SLOTS: u32 = 16 * 1024;
 /// Most expensive entries listed per frame.
 const TOP_ENTRIES: usize = 8;
 const SLOT_BYTES: u64 = 2 * QueryRange::RESULT_BYTES;
+/// Marker lists one timer may create. A submission holds two until the GPU is done with it.
+pub(super) const MAX_MARKER_LISTS: usize = 2048;
+/// A frame longer than this many submissions, or than a quarter of the span slots, is signalled
+/// before it ends so that its lists and slots come back.
+const SIGNAL_BACKLOG: usize = 256;
 
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
@@ -255,14 +262,20 @@ struct Pool {
     free: Vec<u32>,
 }
 
+/// The slot and the two marker lists around one submission.
+#[derive(Clone, Copy)]
+struct Bracket {
+    slot: u32,
+    markers: [CommandListId; 2],
+}
+
 struct Pending {
+    /// Fence value that covers the submission; `0` until one is signalled.
     value: u64,
     frame: u64,
     queue: &'static str,
-    bracket: Option<u32>,
+    bracket: Option<Bracket>,
     spans: Vec<Span>,
-    /// Slots of earlier submissions without a fence value of their own; reusable, never read.
-    unread: Vec<u32>,
 }
 
 #[derive(Default)]
@@ -270,16 +283,21 @@ struct State {
     pool: Option<Pool>,
     unavailable: bool,
     lists: HashMap<CommandListId, ListState>,
+    /// Submitted, waiting for the next fence signal.
+    unsignalled: Vec<Pending>,
+    /// Signalled, waiting for the GPU.
     pending: VecDeque<Pending>,
-    /// Slots whose closing marker failed. All submissions run on one queue, so the next marker's
-    /// fence value covers them too.
-    unread: Vec<u32>,
+    idle_markers: Vec<CommandListId>,
+    /// Marker lists that exist, idle or not.
+    marker_lists: usize,
 }
 
 /// Timestamp state for one host.
 pub struct GpuTimer {
     host: Weak<dyn HostGpu>,
     state: Mutex<State>,
+    /// Keeps fence values in submission order; recording never takes it.
+    signalling: Mutex<()>,
 }
 
 impl GpuTimer {
@@ -289,6 +307,7 @@ impl GpuTimer {
         let timer = Arc::new(Self {
             host: Arc::downgrade(host),
             state: Mutex::new(State::default()),
+            signalling: Mutex::new(()),
         });
         lock(timers()).push(Arc::downgrade(&timer));
         timer
@@ -497,127 +516,201 @@ impl GpuTimer {
         result
     }
 
-    /// Record one timestamped list and submit it on its own.
-    fn submit_marker(
+    /// A closed marker list holding what `record` wrote, reusing one the GPU is done with.
+    fn marker(
         &self,
         host: &dyn HostGpu,
-        signal: Option<(FenceId, u64)>,
         record: impl FnOnce(CommandListId) -> GpuResult<()>,
-    ) -> GpuResult<()> {
-        let list = host.create_command_list(CommandListKind::Graphics)?;
-        let result = host
-            .begin_command_list(list)
-            .and_then(|()| record(list))
-            .and_then(|()| host.end_command_list(list))
-            .and_then(|()| {
-                let ids = [list];
-                let mut desc = SubmitDesc::new(&ids);
-                if let Some((fence, value)) = signal {
-                    desc = desc.signalling(fence, value);
+    ) -> Option<CommandListId> {
+        let reused = {
+            let mut state = lock(&self.state);
+            let reused = state.idle_markers.pop();
+            if reused.is_none() {
+                if state.marker_lists >= MAX_MARKER_LISTS {
+                    return None;
                 }
-                host.submit(&desc)
-            });
-        host.destroy_command_list(list);
-        result
+                state.marker_lists += 1;
+            }
+            reused
+        };
+        let list = match reused {
+            Some(list) => host.reset_command_list(list).map(|()| list),
+            None => host.create_command_list(CommandListKind::Graphics),
+        };
+        let recorded = list.as_ref().is_ok_and(|&list| {
+            host.begin_command_list(list)
+                .and_then(|()| record(list))
+                .and_then(|()| host.end_command_list(list))
+                .is_ok()
+        });
+        if recorded {
+            return list.ok();
+        }
+        if let Some(list) = list.ok().or(reused) {
+            host.destroy_command_list(list);
+        }
+        lock(&self.state).marker_lists -= 1;
+        None
     }
 
-    /// Run `submit`, the submission of `desc`, between two timestamps.
+    /// Record the start and end markers of `slot`.
+    fn bracket(
+        &self,
+        host: &dyn HostGpu,
+        heap: QueryHeapId,
+        address: GpuAddress,
+        slot: u32,
+    ) -> Option<Bracket> {
+        let open = self.marker(host, |list| {
+            host.reset_queries(list, QueryRange::new(heap, slot * 2, 2))?;
+            host.write_timestamp(list, heap, slot * 2)
+        })?;
+        let close = self.marker(host, |list| {
+            host.write_timestamp(list, heap, slot * 2 + 1)?;
+            host.resolve_queries(
+                list,
+                QueryRange::new(heap, slot * 2, 2),
+                address + u64::from(slot) * SLOT_BYTES,
+            )
+        });
+        let Some(close) = close else {
+            // Recorded but never submitted, so it can be recorded again at once.
+            lock(&self.state).idle_markers.push(open);
+            return None;
+        };
+        Some(Bracket {
+            slot,
+            markers: [open, close],
+        })
+    }
+
+    /// Run `submit` with `desc` between two timestamp lists of the same submission.
     pub fn submit(
         &self,
         host: &dyn HostGpu,
         desc: &SubmitDesc<'_>,
         queue: &'static str,
-        submit: impl FnOnce() -> GpuResult<()>,
+        submit: impl FnOnce(&SubmitDesc<'_>) -> GpuResult<()>,
     ) -> GpuResult<()> {
-        let timing = scope(Category::DiagGpuTiming);
-        let mut state = lock(&self.state);
-        if !self.ensure_pool(host, &mut state) {
-            drop(state);
-            drop(timing);
-            return submit();
+        if desc.command_lists.is_empty() {
+            return submit(desc);
         }
-        let bracket = Self::take_slot(host, &mut state);
-        let Some((heap, address, fence)) =
-            state.pool.as_ref().map(|p| (p.heap, p.address, p.fence))
-        else {
-            drop(state);
-            drop(timing);
-            return submit();
+        let timing = scope(Category::DiagGpuTiming);
+        let target = {
+            let mut state = lock(&self.state);
+            if self.ensure_pool(host, &mut state) {
+                let slot = Self::take_slot(host, &mut state);
+                state.pool.as_ref().map(|p| (p.heap, p.address, slot))
+            } else {
+                None
+            }
         };
-        let opened = bracket.filter(|&slot| {
-            self.submit_marker(host, None, |list| {
-                host.reset_queries(list, QueryRange::new(heap, slot * 2, 2))?;
-                host.write_timestamp(list, heap, slot * 2)
-            })
-            .is_ok()
-        });
-        if opened.is_none()
-            && let Some(slot) = bracket
-        {
-            // Never submitted, so nothing on the GPU uses it.
+        let Some((heap, address, slot)) = target else {
+            drop(timing);
+            return submit(desc);
+        };
+        let bracket = slot.and_then(|slot| self.bracket(host, heap, address, slot));
+        if bracket.is_none() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
-            if let Some(pool) = state.pool.as_mut() {
+        }
+        let mut spans = Vec::new();
+        {
+            let mut state = lock(&self.state);
+            if bracket.is_none()
+                && let (Some(slot), Some(pool)) = (slot, state.pool.as_mut())
+            {
                 pool.free.push(slot);
             }
-        }
-        let bracket = opened;
-        // The guest submission runs outside the timing scope, so it stays `vk_submit`.
-        drop(timing);
-        let result = submit();
-        let _timing = scope(Category::DiagGpuTiming);
-        let mut spans = Vec::new();
-        for id in desc.command_lists {
-            if let Some(entry) = state.lists.get_mut(id) {
-                spans.append(&mut entry.spans);
+            for id in desc.command_lists {
+                if let Some(entry) = state.lists.get_mut(id) {
+                    spans.append(&mut entry.spans);
+                }
             }
         }
-        let Some(pool) = state.pool.as_mut() else {
-            return result;
+        let mut lists = Vec::with_capacity(desc.command_lists.len() + 2);
+        lists.extend(bracket.map(|b| b.markers[0]));
+        lists.extend_from_slice(desc.command_lists);
+        lists.extend(bracket.map(|b| b.markers[1]));
+        let bracketed = SubmitDesc {
+            command_lists: &lists,
+            ..*desc
         };
-        if result.is_err() {
-            pool.free.extend(spans.drain(..).map(|s| s.slot));
-        }
-        let value = pool.last_value + 1;
-        let marked = self
-            .submit_marker(host, Some((fence, value)), |list| {
-                let Some(slot) = bracket else {
-                    return Ok(());
-                };
-                host.write_timestamp(list, heap, slot * 2 + 1)?;
-                host.resolve_queries(
-                    list,
-                    QueryRange::new(heap, slot * 2, 2),
-                    address + u64::from(slot) * SLOT_BYTES,
-                )
-            })
-            .is_ok();
-        if marked {
-            pool.last_value = value;
-            let unread = std::mem::take(&mut state.unread);
+        // The guest submission runs outside the timing scope, so it stays `vk_submit`.
+        drop(timing);
+        let result = submit(&bracketed);
+        let _timing = scope(Category::DiagGpuTiming);
+        let backlog = {
+            let mut state = lock(&self.state);
+            if result.is_err() {
+                // Nothing ran, so the markers and slots are free again.
+                if let Some(bracket) = bracket {
+                    state.idle_markers.extend(bracket.markers);
+                }
+                if let Some(pool) = state.pool.as_mut() {
+                    pool.free.extend(bracket.map(|b| b.slot));
+                    pool.free.extend(spans.iter().map(|s| s.slot));
+                }
+                return result;
+            }
             let frame = super::current_frame();
             lock(frames()).entry(frame).or_default().pending += 1;
-            state.pending.push_back(Pending {
-                value,
+            state.unsignalled.push(Pending {
+                value: 0,
                 frame,
                 queue,
                 bracket,
                 spans,
-                unread,
             });
-        } else {
-            DROPPED.fetch_add(spans.len() as u64, Ordering::Relaxed);
-            state.unread.extend(bracket);
-            state.unread.extend(spans.iter().map(|s| s.slot));
+            let held: usize = state.unsignalled.iter().map(|p| p.spans.len()).sum();
+            state.unsignalled.len() >= SIGNAL_BACKLOG || held >= SPAN_SLOTS as usize / 4
+        };
+        if backlog {
+            self.signal(host);
+            Self::harvest_locked(host, &mut lock(&self.state));
         }
         result
     }
 
-    /// Read the timestamps of every completed submission. Never waits.
+    /// Give every submission made so far a fence value with one signal-only submission.
+    fn signal(&self, host: &dyn HostGpu) {
+        let _turn = lock(&self.signalling);
+        let (fence, value, mut batch) = {
+            let mut state = lock(&self.state);
+            if state.unsignalled.is_empty() {
+                return;
+            }
+            let Some((fence, value)) = state.pool.as_ref().map(|p| (p.fence, p.last_value + 1))
+            else {
+                return;
+            };
+            (fence, value, std::mem::take(&mut state.unsignalled))
+        };
+        let signalled = host
+            .submit(&SubmitDesc::new(&[]).signalling(fence, value))
+            .is_ok();
+        let mut state = lock(&self.state);
+        if signalled {
+            if let Some(pool) = state.pool.as_mut() {
+                pool.last_value = value;
+            }
+            state
+                .pending
+                .extend(batch.into_iter().map(|p| Pending { value, ..p }));
+        } else {
+            // The next signal covers them too.
+            batch.append(&mut state.unsignalled);
+            state.unsignalled = batch;
+        }
+    }
+
+    /// Signal what is still unsignalled and read the timestamps of every completed submission.
+    /// Called once per frame; never waits.
     pub fn harvest(&self) {
         let Some(host) = self.host.upgrade() else {
             return;
         };
         let _timing = scope(Category::DiagGpuTiming);
+        self.signal(&*host);
         Self::harvest_locked(&*host, &mut lock(&self.state));
     }
 
@@ -630,7 +723,12 @@ impl GpuTimer {
     }
 
     fn harvest_locked(host: &dyn HostGpu, state: &mut State) {
-        let State { pool, pending, .. } = state;
+        let State {
+            pool,
+            pending,
+            idle_markers,
+            ..
+        } = state;
         let Some(pool) = pool.as_mut() else {
             return;
         };
@@ -665,7 +763,8 @@ impl GpuTimer {
             let accum = frames.entry(done.frame).or_default();
             accum.pending = accum.pending.saturating_sub(1);
             accum.result.submits += 1;
-            if let Some(slot) = done.bracket {
+            if let Some(Bracket { slot, markers }) = done.bracket {
+                idle_markers.extend(markers);
                 if let Some(ms) = read(slot) {
                     match done.queue {
                         "direct" => accum.result.direct_ms += ms,
@@ -694,14 +793,25 @@ impl GpuTimer {
                 }
                 pool.free.push(span.slot);
             }
-            pool.free.extend(done.unread);
         }
         host.unmap_buffer(mapped);
     }
 
     /// Free the host objects. Call while the device is idle and still alive.
     pub fn destroy(&self, host: &dyn HostGpu) {
+        // Wait out a signal that holds a batch of markers.
+        let _turn = lock(&self.signalling);
         let mut state = lock(&self.state);
+        let mut markers = std::mem::take(&mut state.idle_markers);
+        let unsignalled = std::mem::take(&mut state.unsignalled);
+        let pending = std::mem::take(&mut state.pending);
+        for bracket in unsignalled.iter().chain(&pending).filter_map(|p| p.bracket) {
+            markers.extend(bracket.markers);
+        }
+        for list in markers {
+            host.destroy_command_list(list);
+        }
+        state.marker_lists = 0;
         if let Some(pool) = state.pool.take() {
             host.destroy_query_heap(pool.heap);
             host.destroy_buffer(pool.buffer);
@@ -709,8 +819,18 @@ impl GpuTimer {
         }
         state.unavailable = true;
         state.lists.clear();
-        state.pending.clear();
-        state.unread.clear();
+    }
+
+    /// Marker lists that exist, and whether the state lock recording takes is free right now.
+    #[cfg(test)]
+    pub(super) fn marker_state(&self) -> (usize, bool) {
+        let free = self.state.try_lock().is_ok();
+        let lists = if free {
+            lock(&self.state).marker_lists
+        } else {
+            0
+        };
+        (lists, free)
     }
 }
 
