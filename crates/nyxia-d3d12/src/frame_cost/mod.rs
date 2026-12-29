@@ -526,9 +526,9 @@ pub fn guest_wait(handles: &[u64]) -> Scope {
 /// What texture uploads copied and how long they took.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct UploadCopies {
-    /// Guest bytes copied into linear snapshots.
+    /// Guest bytes of linear textures copied out of guest memory.
     pub snapshot_bytes: u64,
-    /// Bytes written to staging buffers by batched uploads.
+    /// Bytes written to staging buffers by texture uploads.
     pub staged_bytes: u64,
     /// Snapshot bytes copied again into a baseline instead of being swapped in.
     pub baseline_bytes: u64,

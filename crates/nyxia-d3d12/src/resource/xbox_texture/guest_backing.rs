@@ -1291,6 +1291,7 @@ impl XboxTextureGuestBacking {
                 let sub = &self.layout.subresources[plan.sub_idx];
                 let range = sub.offset..sub.offset + sub.size;
                 prev[range.clone()].copy_from_slice(&guest_bytes[range]);
+                frame_cost::add_upload_snapshot_bytes(sub.size as u64);
             }
             drop(pin);
         }
@@ -1312,6 +1313,7 @@ impl XboxTextureGuestBacking {
                     } else {
                         snapshots[plan_idx].detiled.as_slice()
                     };
+                    frame_cost::add_upload_staged_bytes(snap.len() as u64);
                     if let Err(e) = self.write_snapshot_to_mapped(
                         &mut mapped,
                         0,
