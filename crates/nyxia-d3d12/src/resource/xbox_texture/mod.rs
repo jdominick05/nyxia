@@ -7,7 +7,7 @@ mod staging;
 
 pub(crate) use batch::{PreparedTextureUpload, TextureUploadBatch};
 #[cfg(test)]
-pub(crate) use guest_backing::SPARE_IDLE_SCANS;
+pub(crate) use guest_backing::SPARE_IDLE;
 pub(crate) use guest_backing::XboxTextureGuestBacking;
 #[allow(unused_imports)]
 pub(super) use guest_backing::XboxTextureUploadState;
@@ -17,7 +17,7 @@ pub(crate) use layout::{
     XboxTextureLayout, XboxTextureSubresourceLayout, compute_xbox_texture_layout,
 };
 #[cfg(test)]
-pub(crate) use staging::POOL_IDLE_FLUSHES;
+pub(crate) use staging::POOL_IDLE;
 pub(crate) use staging::{
     BATCH_STAGING_CHUNK_BYTES, MAX_POOLED_STAGING_BUFFERS, MAX_POOLED_STAGING_BYTES,
     XboxTextureStagingReaper,

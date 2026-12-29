@@ -3,6 +3,7 @@
 use crate::mem_ledger::BaselineCounters;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, TryLockError, Weak};
+use std::time::{Duration, Instant};
 
 use gantry_host_api::command::SubmitDesc;
 use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass};
@@ -26,8 +27,8 @@ pub(crate) const MAX_INFLIGHT_STAGING_BYTES: u64 = 256 * 1024 * 1024;
 /// Target staging buffer chunk size for batched `UploadTracker::flush_all_mapped` texture
 /// uploads (32 MiB). Textures whose staging footprint exceeds this size flush in their own chunk.
 pub(crate) const BATCH_STAGING_CHUNK_BYTES: u64 = 32 * 1024 * 1024;
-/// Submission flushes without a staging buffer being taken after which the pool is released.
-pub(crate) const POOL_IDLE_FLUSHES: u32 = 600;
+/// How long no staging buffer is taken before the pool is released.
+pub(crate) const POOL_IDLE: Duration = Duration::from_secs(10);
 
 struct ReaperState {
     host: Option<Weak<dyn HostGpu>>,
@@ -41,8 +42,8 @@ struct ReaperState {
     max_inflight_bytes: u64,
     pooled_staging: VecDeque<(BufferId, u64)>,
     pooled_bytes: u64,
-    /// Flushes since a staging buffer was last taken.
-    idle_flushes: u32,
+    /// When a staging buffer was last taken.
+    last_taken: Instant,
     closed: bool,
     is_drained: bool,
     wait_failed: bool,
@@ -62,7 +63,7 @@ impl Default for ReaperState {
             max_inflight_bytes: MAX_INFLIGHT_STAGING_BYTES,
             pooled_staging: VecDeque::new(),
             pooled_bytes: 0,
-            idle_flushes: 0,
+            last_taken: Instant::now(),
             closed: false,
             is_drained: false,
             wait_failed: false,
@@ -230,8 +231,15 @@ impl XboxTextureStagingReaper {
         }
     }
 
-    /// Count a flush and destroy the pooled buffers once none was taken for
-    /// [`POOL_IDLE_FLUSHES`] of them. Pooled buffers have left the GPU.
+    /// Pretend the last staging buffer was taken `by` earlier.
+    #[cfg(test)]
+    pub(crate) fn age_pool(&self, by: Duration) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.last_taken = st.last_taken.checked_sub(by).expect("uptime");
+    }
+
+    /// Destroy the pooled buffers once none was taken for [`POOL_IDLE`]. Pooled buffers have
+    /// left the GPU.
     fn release_idle_pool(&self) {
         let (host, idle) = {
             let mut st = match self.state.try_lock() {
@@ -239,8 +247,7 @@ impl XboxTextureStagingReaper {
                 Err(TryLockError::Poisoned(p)) => p.into_inner(),
                 Err(TryLockError::WouldBlock) => return,
             };
-            st.idle_flushes = st.idle_flushes.saturating_add(1);
-            if st.closed || st.idle_flushes < POOL_IDLE_FLUSHES || st.pooled_staging.is_empty() {
+            if st.closed || st.pooled_staging.is_empty() || st.last_taken.elapsed() < POOL_IDLE {
                 return;
             }
             let Some(host) = st.host.as_ref().and_then(Weak::upgrade) else {
@@ -362,7 +369,7 @@ impl XboxTextureStagingReaper {
         let max_size = needed.saturating_mul(2);
         let pooled = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            st.idle_flushes = 0;
+            st.last_taken = Instant::now();
             if st.closed || st.is_drained {
                 None
             } else {

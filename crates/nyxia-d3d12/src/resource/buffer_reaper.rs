@@ -1570,7 +1570,7 @@ mod tests {
 
     #[test]
     fn linear_uploads_stage_every_change_from_one_reused_copy() {
-        use super::super::xbox_texture::{POOL_IDLE_FLUSHES, SPARE_IDLE_SCANS};
+        use super::super::xbox_texture::{POOL_IDLE, SPARE_IDLE};
 
         let host = Arc::new(CountingHost::new());
         let host_dyn: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
@@ -1682,20 +1682,28 @@ mod tests {
         host.take_recorded_tex_copies();
         assert_eq!(uploaded(&guest), 1);
 
-        // Unchanged for a while: the spare goes, and the next change is still found.
-        for _ in 0..SPARE_IDLE_SCANS {
+        // Many clean scans in a row do not drop it: a frame can hold hundreds of submissions.
+        for _ in 0..200 {
             assert_eq!(uploaded(&guest), 0);
         }
+        assert!(backing.spare_address().is_some());
+        // Unused for a while: the spare goes, and the next change is still found.
+        backing.age_spare(SPARE_IDLE);
+        assert_eq!(uploaded(&guest), 0);
         assert_eq!(backing.spare_address(), None);
         assert_eq!(baselines.spare_bytes(), 0);
         guest[3] ^= 1;
         assert_eq!(uploaded(&guest), 1);
 
         // So do the pooled staging buffers, later.
-        for _ in 0..POOL_IDLE_FLUSHES + 1 {
+        let reaper = tracker.staging_reaper();
+        for _ in 0..1000 {
             tracker.flush_all_mapped().unwrap();
         }
-        assert_eq!(tracker.staging_reaper().pooled_staging_count(), 0);
+        assert!(reaper.pooled_staging_count() > 0);
+        reaper.age_pool(POOL_IDLE);
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(reaper.pooled_staging_count(), 0);
         assert!(!host.destroyed_buffers.lock().unwrap().is_empty());
         guest[4] ^= 1;
         assert_eq!(uploaded(&guest), 1);

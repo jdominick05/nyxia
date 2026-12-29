@@ -5,6 +5,7 @@ use std::ops::Range;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use gantry_host_api::command::{
     Barrier, BufferTextureCopy, CommandListKind, Extent3, Offset3, TextureSubresource,
@@ -35,8 +36,9 @@ use crate::types::{
     DXGI_FORMAT_B4G4R4A4_UNORM, dxgi_format_block_info, unpack_b4g4r4a4_to_b8g8r8a8,
 };
 
-/// Clean scans in a row after which a texture gives its spare snapshot buffer back.
-pub(crate) const SPARE_IDLE_SCANS: u32 = 32;
+/// How long a spare snapshot buffer goes unused before its texture gives it back. A time and
+/// not a number of scans: one frame can hold hundreds of submissions, and each one scans.
+pub(crate) const SPARE_IDLE: Duration = Duration::from_secs(2);
 
 /// Per-subresource raw tiled baseline tracking state.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,7 +125,7 @@ pub(crate) struct XboxTextureGuestBacking {
     reaper: Arc<XboxTextureStagingReaper>,
     pub(in super::super) upload_state: Mutex<XboxTextureUploadState>,
     /// The buffer the last linear snapshot or baseline left over, for the next snapshot.
-    spare: Mutex<Option<SpareBytes>>,
+    spare: Mutex<Option<(SpareBytes, Instant)>>,
 }
 
 impl XboxTextureGuestBacking {
@@ -202,13 +204,13 @@ impl XboxTextureGuestBacking {
         TrackedBytes::zeroed(len, self.reaper.baselines(), self.layout.is_tiled())
     }
 
-    fn spare(&self) -> std::sync::MutexGuard<'_, Option<SpareBytes>> {
+    fn spare(&self) -> std::sync::MutexGuard<'_, Option<(SpareBytes, Instant)>> {
         self.spare.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// An empty buffer of at least `len` bytes capacity: the spare one when it is large enough.
     fn snapshot_buffer(&self, len: usize) -> Vec<u8> {
-        let spare = self.spare().take().map(SpareBytes::take);
+        let spare = self.spare().take().map(|(spare, _)| spare.take());
         match spare {
             Some(buffer) if buffer.capacity() >= len => buffer,
             _ => {
@@ -223,13 +225,22 @@ impl XboxTextureGuestBacking {
         let mut spare = self.spare();
         // Give the old one back first, so that it does not count against the limit.
         *spare = None;
-        *spare = SpareBytes::keep(buffer, self.reaper.baselines());
+        *spare =
+            SpareBytes::keep(buffer, self.reaper.baselines()).map(|spare| (spare, Instant::now()));
     }
 
     /// Address of the spare snapshot buffer this texture holds.
     #[cfg(test)]
     pub(crate) fn spare_address(&self) -> Option<usize> {
-        self.spare().as_ref().map(SpareBytes::address)
+        self.spare().as_ref().map(|(spare, _)| spare.address())
+    }
+
+    /// Pretend the spare snapshot buffer was last used `by` earlier.
+    #[cfg(test)]
+    pub(crate) fn age_spare(&self, by: Duration) {
+        if let Some((_, used)) = self.spare().as_mut() {
+            *used = used.checked_sub(by).expect("uptime");
+        }
     }
 
     /// Attach the owning [`super::super::UploadTracker`]'s dormant-reactivation flag.
@@ -353,13 +364,17 @@ impl XboxTextureGuestBacking {
     /// Record a completed clean dirty-subresource compare (saturating at `u32::MAX`).
     #[inline]
     pub(crate) fn record_clean_scan(&self) {
-        let streak =
+        let _ =
             self.clean_submit_streak
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |streak| {
                     streak.checked_add(1)
                 });
-        if streak.is_ok_and(|before| before + 1 >= SPARE_IDLE_SCANS) {
-            *self.spare() = None;
+        let mut spare = self.spare();
+        if spare
+            .as_ref()
+            .is_some_and(|(_, used)| used.elapsed() >= SPARE_IDLE)
+        {
+            *spare = None;
         }
     }
 
