@@ -641,8 +641,7 @@ pub fn guest_wait(handles: &[u64]) -> Scope {
 pub struct DescriptorScans {
     /// Submissions that synced descriptor heaps.
     pub submissions: u64,
-    /// Of those, the ones whose lists set no CBV, SRV and UAV heap, so that nothing in them can
-    /// read such a descriptor.
+    /// Of those, the ones whose lists set no descriptor heap, which are not synced.
     pub heapless_submissions: u64,
     /// Slots read.
     pub slots: u64,
@@ -944,11 +943,13 @@ pub(crate) fn add_descriptor_submission() {
     }
 }
 
-/// Count one of those submissions whose lists set no CBV, SRV and UAV heap.
+/// Count one of those submissions whose lists set no descriptor heap.
 pub(crate) fn add_descriptor_heapless_submission() {
-    DESCRIPTOR
-        .heapless_submissions
-        .fetch_add(1, Ordering::Relaxed);
+    if enabled() {
+        DESCRIPTOR
+            .heapless_submissions
+            .fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Count one scan of `slots` descriptor slots that took `wall`; `cycles` is its CPU time where

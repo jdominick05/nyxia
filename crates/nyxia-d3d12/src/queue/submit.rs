@@ -653,30 +653,32 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
         let descriptor_cost = frame_cost::scope(Category::Descriptors);
         if obj.state.device_origin == DeviceOrigin::Xbox {
             frame_cost::add_descriptor_submission();
-            if frame_cost::enabled()
-                && validated_lists
-                    .iter()
-                    .all(|cl| cl.state.snapshot_referenced_cbv_srv_uav_heaps().is_empty())
+            // A list that set no descriptor heap cannot read a descriptor, and the next
+            // submission that can still finds every slot written since the last scan.
+            if validated_lists
+                .iter()
+                .any(|cl| cl.state.uses_descriptor_heaps())
             {
-                frame_cost::add_descriptor_heapless_submission();
-            }
-            let covered = obj
-                .state
-                .descriptors
-                .sync_all_shader_visible_heaps(&*obj.state.host);
-            for cl in &validated_lists {
-                for (heap, start_slot, count) in cl.state.snapshot_bound_table_ranges() {
-                    if covered.contains(&(Arc::as_ptr(&heap) as usize)) {
-                        continue;
+                let covered = obj
+                    .state
+                    .descriptors
+                    .sync_all_shader_visible_heaps(&*obj.state.host);
+                for cl in &validated_lists {
+                    for (heap, start_slot, count) in cl.state.snapshot_bound_table_ranges() {
+                        if covered.contains(&(Arc::as_ptr(&heap) as usize)) {
+                            continue;
+                        }
+                        obj.state.descriptors.sync_heap_range(
+                            &*obj.state.host,
+                            &heap,
+                            start_slot,
+                            count,
+                            "table",
+                        );
                     }
-                    obj.state.descriptors.sync_heap_range(
-                        &*obj.state.host,
-                        &heap,
-                        start_slot,
-                        count,
-                        "table",
-                    );
                 }
+            } else {
+                frame_cost::add_descriptor_heapless_submission();
             }
         }
         // Submit-safe descriptor-table and bindless `CBV_SRV_UAV` heap reconciliation (`#1084`):

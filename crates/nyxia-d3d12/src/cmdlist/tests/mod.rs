@@ -910,6 +910,7 @@ fn recording_draw_diag_info_snapshots_bound_state() {
         retained_graphics_pipelines: Vec::new(),
         retained_mesh_pipelines: Vec::new(),
         retained_descriptor_heaps: Vec::new(),
+        uses_descriptor_heaps: false,
         retained_root_signatures: Vec::new(),
         viewports: Vec::new(),
         scissors: Vec::new(),
