@@ -9,8 +9,8 @@ use gantry_host_api::resource::{ResourceState, TextureDesc, TextureUsage};
 
 use crate::exports::{GuestVirtualAllocation, VirtualAllocationQueryCallback};
 use crate::resource::{
-    FIRST_UPLOAD_BATCH_TEXTURES, UploadTracker, XboxTextureGuestBacking,
-    XboxTextureStagingReaper, compute_xbox_texture_layout,
+    FIRST_UPLOAD_BATCH_TEXTURES, UploadTracker, XboxTextureGuestBacking, XboxTextureStagingReaper,
+    compute_xbox_texture_layout,
 };
 use crate::trace::InlineTextureResidencyTelemetry;
 use crate::types::{
@@ -159,9 +159,7 @@ fn a_second_reference_before_a_submission_is_compared_at_that_submission() {
 }
 
 /// A tracker and `count` new textures on its reaper, none of them queued yet.
-fn new_textures(
-    count: usize,
-) -> (Arc<MockHost>, Arc<dyn HostGpu>, UploadTracker, Vec<Fixture>) {
+fn new_textures(count: usize) -> (Arc<MockHost>, Arc<dyn HostGpu>, UploadTracker, Vec<Fixture>) {
     let mock = Arc::new(MockHost::new());
     let host: Arc<dyn HostGpu> = mock.clone();
     let tracker = UploadTracker::with_host_and_dirty_page_tracker(&host, None);
