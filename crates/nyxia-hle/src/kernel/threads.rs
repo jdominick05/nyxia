@@ -3,7 +3,7 @@
 use crate::tls_bridge::call_guest;
 use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use nyxia_os::{EventResetMode, HostEvent, ThreadConfig, current_thread_id};
 
@@ -54,6 +54,41 @@ pub(crate) const fn effective_guest_thread_stack_size(requested: usize) -> usize
         MIN_GUEST_THREAD_STACK_BYTES
     } else {
         requested
+    }
+}
+
+/// Guest static TLS for a long-lived host worker that calls guest code but must not keep its
+/// [`KernelContext`] alive between jobs. A thread without it has no swap frame, and
+/// [`crate::tls_bridge::call_guest`] then runs the guest on the host's TLS table. Drop
+/// dispatches `DLL_THREAD_DETACH` if the context still exists, before the static TLS goes.
+pub(crate) struct DetachedWorkerTls {
+    ctx: Weak<KernelContext>,
+    _tls_guard: Option<GuestStaticTlsGuard>,
+}
+
+impl DetachedWorkerTls {
+    pub(crate) fn attach(ctx: &Arc<KernelContext>) -> Self {
+        let _kernel_guard = KernelContext::enter(ctx);
+        let tls_guard = ctx.modules().enter_guest_static_tls().ok();
+        ctx.modules().sync_active_guest_static_tls();
+        // SAFETY: `notify_thread_tls(true)` runs after entering KernelContext and static TLS.
+        unsafe { ctx.modules().notify_thread_tls(true) };
+        Self {
+            ctx: Arc::downgrade(ctx),
+            _tls_guard: tls_guard,
+        }
+    }
+}
+
+impl Drop for DetachedWorkerTls {
+    fn drop(&mut self) {
+        let Some(ctx) = self.ctx.upgrade() else {
+            return;
+        };
+        let _kernel_guard = KernelContext::enter(&ctx);
+        ctx.modules().sync_active_guest_static_tls();
+        // SAFETY: `notify_thread_tls(false)` runs while KernelContext and static TLS are active.
+        unsafe { ctx.modules().notify_thread_tls(false) };
     }
 }
 

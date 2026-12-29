@@ -25,7 +25,7 @@ pub use self::memory::{
 };
 pub(crate) use self::sync::observe_guest_wait;
 pub use self::sync::{GuestWaitObserver, set_guest_wait_observer};
-pub(crate) use self::threads::WorkerContextGuard;
+pub(crate) use self::threads::{DetachedWorkerTls, WorkerContextGuard};
 #[cfg(test)]
 use self::threads::{MIN_GUEST_THREAD_STACK_BYTES, effective_guest_thread_stack_size};
 

@@ -10,7 +10,7 @@ use nyxia_vfs::{TitleVfs, VfsFileHandle};
 
 use crate::bcpack::BcPackTableSet;
 use crate::gdk::{E_INVALIDARG, E_POINTER, S_OK};
-use crate::kernel::{KernelContext, translate_guest_path};
+use crate::kernel::{DetachedWorkerTls, KernelContext, translate_guest_path};
 
 use super::abi::{
     ByHandleFileInformation, DSTORAGE_REQUEST_SOURCE_FILE, DStorageErrorRecord, DStorageQueueDesc,
@@ -439,6 +439,11 @@ impl DStorageQueueObject {
             }
         }
 
+        // Fences and other COM objects are called from this thread, so it needs the guest's
+        // static TLS like every other worker. Attached with the first batch that has a
+        // context and kept for the life of the thread.
+        let mut guest_tls: Option<DetachedWorkerTls> = None;
+
         loop {
             let batch = {
                 let mut guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -456,6 +461,13 @@ impl DStorageQueueObject {
             let Some(batch) = batch else {
                 break;
             };
+            if let Some(ctx) = batch.parent_ctx.as_ref() {
+                match guest_tls {
+                    // Modules may have been loaded since.
+                    Some(_) => ctx.modules().sync_active_guest_static_tls(),
+                    None => guest_tls = Some(DetachedWorkerTls::attach(ctx)),
+                }
+            }
             let op_count = batch.op_count;
             let mut running_guard = BatchRunningGuard {
                 shared: &shared,
