@@ -406,8 +406,8 @@ pub const fn present_mode_label(mode: PresentMode) -> &'static str {
 }
 
 /// Deferred UI-thread destruction entry ensuring `DestroyWindow` runs ONLY on the UI thread
-/// and ONLY after the runtime thread has exited (releasing `NativeSwapchainPresenter` and
-/// `VkHost`).
+/// and ONLY after the teardown has released `NativeSwapchainPresenter` and `VkHost`. The runtime
+/// thread has exited by then, except when the process is ending, where it is not joined.
 pub struct PendingSurfaceDestroy {
     surface: Option<NativePresentationSurface>,
     teardown_done: Arc<AtomicBool>,
