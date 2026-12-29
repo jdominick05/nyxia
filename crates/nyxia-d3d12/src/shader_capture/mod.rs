@@ -11,6 +11,7 @@
 //!
 //! This module is deliberately outside `TRANSLATOR_FILES` in `build.rs`.
 
+mod launch;
 mod pipeline_replay;
 mod rebuild;
 mod record;
@@ -27,8 +28,8 @@ pub use pipeline_replay::{
 };
 pub use rebuild::{
     RebuildCacheWritten, RebuildCaptureInfo, RebuildEntry, RebuildError, RebuildGate,
-    RebuildOptions, RebuildReport, RebuildStatus, RebuildVariants, SpirvValidator,
-    rebuild_shader_cache,
+    RebuildLaunchKeys, RebuildOptions, RebuildReport, RebuildStatus, RebuildVariants,
+    SpirvValidator, rebuild_shader_cache,
 };
 pub use record::SHADER_CAPTURE_FORMAT_VERSION;
 pub(crate) use record::{CapturePipelineKind, pipeline_record_id};

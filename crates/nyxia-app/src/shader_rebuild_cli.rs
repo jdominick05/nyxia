@@ -169,6 +169,9 @@ struct ReportJson {
     /// Modules this run handed to spirv-val.
     #[serde(default)]
     spirv_val_modules: u64,
+    /// The keys that the captured pipelines ask for, when the run computed them.
+    #[serde(default)]
+    launch: Option<LaunchJson>,
     cache: Option<CacheJson>,
     cache_over_size_limit: bool,
     elapsed_ms: u64,
@@ -332,6 +335,13 @@ fn to_json(report: &RebuildReport, spirv_val: &str) -> ReportJson {
         buckets,
         spirv_val: spirv_val.to_owned(),
         spirv_val_modules: 0,
+        launch: report.launch.as_ref().map(|l| LaunchJson {
+            pipelines: l.pipelines,
+            added: l.added,
+            not_asked: l.not_asked.iter().map(|id| hex(id)).collect(),
+            checked: l.checked,
+            missing: l.missing,
+        }),
         cache: report.cache.map(|c| CacheJson {
             entries: c.entries,
             bytes: c.bytes,
@@ -581,6 +591,19 @@ fn render_text(report: &ReportJson) -> String {
         "spirv-val: {} ({} modules checked)",
         report.spirv_val, report.spirv_val_modules
     );
+    if let Some(l) = &report.launch {
+        let _ = writeln!(
+            out,
+            "launch keys: pipelines={} inputs_added={} captured_not_asked={} looked_up={} \
+             missing={}",
+            l.pipelines,
+            l.added,
+            l.not_asked.len(),
+            l.checked,
+            l.missing
+                .map_or_else(|| "no cache".to_owned(), |m| m.to_string())
+        );
+    }
     match &report.cache {
         Some(cache) => {
             let _ = writeln!(
@@ -713,6 +736,16 @@ fn render_selected(report: &RebuildReport) -> String {
         }
     }
     out
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct LaunchJson {
+    pipelines: u64,
+    added: u64,
+    /// Identities of captured inputs that the pipelines no longer ask for.
+    not_asked: Vec<String>,
+    checked: u64,
+    missing: Option<u64>,
 }
 
 /// Modules this process handed to spirv-val.

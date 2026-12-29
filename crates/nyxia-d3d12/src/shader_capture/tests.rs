@@ -1706,3 +1706,53 @@ fn a_pair_that_pipeline_creation_refuses_is_reported_apart() {
     );
     assert_eq!(refused.pipelines, 1);
 }
+
+#[test]
+fn a_cache_holds_what_the_pipelines_ask_for_now_besides_the_captured_inputs() {
+    let dir = TempDir::new("launch-keys");
+    let captured = dir.0.join("captured");
+    let out = dir.0.join("rebuilt.spvcache");
+    let (live, capture) = capturing_cache(&captured);
+    let rs = triangle_root_sig();
+    // Both stages were asked for with options that this pipeline no longer leads to.
+    let stale = ShaderCompileOptions {
+        force_sampler_table: true,
+        ..ShaderCompileOptions::default()
+    };
+    for (stage, bytes) in [
+        (ShaderStage::Vertex, DXIL_VS),
+        (ShaderStage::Fragment, DXIL_PS),
+    ] {
+        live.get_or_compile_with_root_options_and_budget(bytes, stage, Some(&rs), stale, 1_000_000)
+            .expect("translate");
+    }
+    live.record_pipeline(
+        CapturePipelineKind::Graphics,
+        &rs,
+        &[
+            (ShaderStage::Vertex, DXIL_VS),
+            (ShaderStage::Fragment, DXIL_PS),
+        ],
+    );
+    capture.flush();
+
+    let report = rebuild_shader_cache(
+        &captured,
+        &RebuildOptions {
+            output: Some(&out),
+            ..RebuildOptions::default()
+        },
+    )
+    .expect("rebuild");
+    let keys = report.launch.expect("launch keys");
+    assert_eq!(
+        (keys.pipelines, keys.added, keys.not_asked.len()),
+        (1, 2, 2)
+    );
+    assert_eq!((keys.checked, keys.missing), (2, Some(0)));
+    assert_eq!(report.entries.len(), 4);
+    let (written, _) = ShaderCache::load_from_path(&out);
+    let now = ShaderCompileOptions::default();
+    assert!(written.contains_entry(DXIL_VS, ShaderStage::Vertex, Some(&rs), now));
+    assert!(written.contains_entry(DXIL_PS, ShaderStage::Fragment, Some(&rs), now));
+}

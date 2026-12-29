@@ -13,7 +13,10 @@ use std::time::Instant;
 use gantry_host_api::pipeline::ShaderStage;
 use gfx10_spv::spirv::BvhFloatMode;
 
-use super::pipeline_replay::{PipelineReplayOptions, PipelineReplayReport, replay_pipelines};
+use super::launch::{LaunchPipelines, holds};
+use super::pipeline_replay::{
+    PipelineReplayOptions, PipelineReplayReport, device_of, replay_pipelines,
+};
 use super::record::{Capture, CaptureInput, InputRecord};
 use super::writer::MAX_LISTED_DROPS;
 use crate::dxbc::parse_dxbc_container;
@@ -279,6 +282,8 @@ pub struct RebuildReport {
     pub cache: Option<RebuildCacheWritten>,
     /// The cache exceeded its size limit and was not installed.
     pub cache_over_size_limit: bool,
+    /// What the captured pipelines ask for, when the capture holds any and no shader is selected.
+    pub launch: Option<RebuildLaunchKeys>,
     /// The replayed pipelines, when asked for.
     pub pipelines: Option<PipelineReplayReport>,
     /// Why the pipelines could not be replayed. The rest of the report still holds, and a cache
@@ -286,6 +291,108 @@ pub struct RebuildReport {
     pub pipelines_error: Option<String>,
     /// Wall time.
     pub elapsed_ms: u64,
+}
+
+/// The requests that a launch of this build makes for the captured pipelines. Their options come
+/// from this build, so they enter the cache besides the captured inputs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RebuildLaunchKeys {
+    /// Captured graphics and mesh pipelines that were run.
+    pub pipelines: u64,
+    /// Inputs they ask for that the capture does not hold.
+    pub added: u64,
+    /// Identities of captured inputs of their shaders that they no longer ask for.
+    pub not_asked: Vec<[u8; 32]>,
+    /// Keys looked for in the written cache.
+    pub checked: u64,
+    /// Those that a launch would not find there, refusals aside; `None` without a written cache.
+    pub missing: Option<u64>,
+}
+
+type KeyId = ([u8; 32], u8);
+
+fn key_id(digest: [u8; 32], stage: ShaderStage) -> KeyId {
+    (digest, crate::shader::stage_key(stage))
+}
+
+/// The key that this build computes for `record`.
+fn current_key(capture: &Capture, record: &InputRecord) -> Option<KeyId> {
+    let bytes = capture.load_blob(&record.blob)?;
+    if bytes.len() < 4 {
+        return Some(key_id(record.cache_digest, record.stage));
+    }
+    let root_sig = record
+        .root_sig
+        .as_deref()
+        .and_then(NyrsRootSignature::decode);
+    let key = ShaderCache::cache_key(&bytes, record.stage, root_sig.as_ref(), record.options);
+    Some(key_id(key.0, record.stage))
+}
+
+/// The requests of the pipelines on an empty cache, and then on the cache that this filled: what
+/// pipeline creation asks for depends on what the cache already holds.
+fn launch_inputs(launch: &LaunchPipelines<'_>) -> io::Result<BTreeMap<KeyId, CaptureInput>> {
+    let mut cache = ShaderCache::new_uncaptured();
+    let mut asked = BTreeMap::new();
+    for _ in 0..2 {
+        for input in launch.run(&mut cache)?.inputs.into_values() {
+            let key = key_id(input.record.cache_digest, input.record.stage);
+            asked.entry(key).or_insert(input);
+        }
+    }
+    Ok(asked)
+}
+
+/// Run the pipelines once more on the written cache and look up every key: those they ask for, and
+/// both telemetry keys of every rooted compute input. Returns `(looked up, missing)`.
+fn check_written(
+    capture: &Capture,
+    launch: &LaunchPipelines<'_>,
+    output: &Path,
+    refused: &HashSet<KeyId>,
+) -> io::Result<(u64, u64)> {
+    let (mut used, _) = ShaderCache::load_from_path(output);
+    let (written, _) = ShaderCache::load_from_path(output);
+    let asked = launch.run(&mut used)?;
+    let compute = capture
+        .inputs
+        .values()
+        .map(|i| &i.record)
+        .filter(|r| r.stage == ShaderStage::Compute && r.root_sig.is_some())
+        .flat_map(|r| {
+            [false, true].map(|bvh_telemetry| {
+                let options = ShaderCompileOptions {
+                    bvh_telemetry,
+                    ..r.options
+                };
+                (r, options)
+            })
+        });
+    let stages = asked
+        .inputs
+        .iter()
+        .filter(|(id, _)| !asked.refused.contains(*id))
+        .map(|(_, i)| (&i.record, i.record.options));
+    let (mut checked, mut missing) = (0, 0);
+    let mut seen = HashSet::new();
+    for (record, options) in stages.chain(compute) {
+        let record_now = InputRecord {
+            options,
+            ..record.clone()
+        };
+        let Some(key) = current_key(capture, &record_now) else {
+            continue;
+        };
+        if refused.contains(&key) || !seen.insert(key) {
+            continue;
+        }
+        let Some(bytes) = capture.load_blob(&record.blob) else {
+            continue;
+        };
+        checked += 1;
+        missing += u64::from(!holds(&written, &bytes, record, options));
+    }
+    Ok((checked, missing))
 }
 
 pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -701,6 +808,55 @@ pub fn rebuild_shader_cache(
         0 => std::thread::available_parallelism().map_or(1, |n| n.get().min(8)),
         n => n,
     };
+    let device = device_of(&capture);
+    let launch = (options.only.is_empty() && !capture.pipelines.is_empty()).then(|| {
+        LaunchPipelines::new(
+            &capture,
+            device.f32_denorm_mode,
+            options.max_words.unwrap_or(device.max_words),
+            max_jobs,
+        )
+    });
+    let derived = match &launch {
+        Some(launch) => launch_inputs(launch)?,
+        None => BTreeMap::new(),
+    };
+    let mut launch_keys = None;
+    let mut inputs = inputs;
+    if let Some(launch) = &launch {
+        let names = launch.names();
+        let mut held = HashSet::new();
+        let mut not_asked = Vec::new();
+        for (id, input) in &capture.inputs {
+            let record = &input.record;
+            let Some(key) = current_key(&capture, record) else {
+                continue;
+            };
+            held.insert(key);
+            let named = record.stage != ShaderStage::Compute
+                && record
+                    .root_sig
+                    .as_deref()
+                    .is_some_and(|rs| names.contains(&(record.blob, rs)));
+            if named && !derived.contains_key(&key) {
+                not_asked.push(*id);
+            }
+        }
+        let before = inputs.len();
+        inputs.extend(
+            derived
+                .iter()
+                .filter(|(key, _)| !held.contains(*key))
+                .map(|(_, input)| input),
+        );
+        launch_keys = Some(RebuildLaunchKeys {
+            pipelines: launch.len() as u64,
+            added: (inputs.len() - before) as u64,
+            not_asked,
+            checked: 0,
+            missing: None,
+        });
+    }
     let jobs = max_jobs.min(inputs.len());
 
     let cache = ShaderCache::new_uncaptured();
@@ -832,6 +988,7 @@ pub fn rebuild_shader_cache(
         key_mismatches,
         cache: None,
         cache_over_size_limit: false,
+        launch: launch_keys,
         pipelines: None,
         pipelines_error: None,
         elapsed_ms: 0,
@@ -847,6 +1004,21 @@ pub fn rebuild_shader_cache(
     }
     // The translated inputs are not needed any more, and replaying takes memory of its own.
     drop(cache);
+    if report.cache.is_some()
+        && let (Some(launch), Some(output)) = (&launch, options.output)
+    {
+        let refused = report
+            .entries
+            .iter()
+            .filter(|e| e.status != RebuildStatus::Compiled)
+            .map(|e| key_id(e.cache_digest, e.stage))
+            .collect();
+        let (checked, missing) = check_written(&capture, launch, output, &refused)?;
+        if let Some(keys) = &mut report.launch {
+            keys.checked = checked;
+            keys.missing = Some(missing);
+        }
+    }
     if let Some(replay) = options.pipelines {
         match replay_pipelines(&capture, options, replay, max_jobs) {
             Ok(replayed) if inputs.is_empty() && replayed.replayed == 0 => {

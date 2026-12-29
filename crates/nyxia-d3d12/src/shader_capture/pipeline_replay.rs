@@ -205,7 +205,7 @@ fn majority<T: Copy>(values: impl Iterator<Item = (u64, T)>, fallback: T) -> T {
         .map_or(fallback, |&(_, value)| value)
 }
 
-fn device_of(capture: &Capture) -> PipelineReplayDevice {
+pub(super) fn device_of(capture: &Capture) -> PipelineReplayDevice {
     let records = || capture.inputs.values().map(|i| &i.record);
     let rooted = || records().filter(|r| r.root_sig.is_some());
     let compute = || rooted().filter(|r| r.stage == ShaderStage::Compute);
