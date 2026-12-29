@@ -1,5 +1,6 @@
 //! Clean-room UCRT `crt-utility`, `crt-locale`, `crt-heap`, and `crt-runtime` HLE exports.
 
+use crate::tls_bridge::call_guest;
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::Mutex;
@@ -59,24 +60,27 @@ unsafe extern "win64" fn win64_qsort(
         return;
     }
 
-    let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
-    // Build max-heap
-    let mut start = num / 2;
-    while start > 0 {
-        start -= 1;
-        // SAFETY: `start < num` and `base` has `num * size` bytes.
-        unsafe { sift_down(base, start, num, size, cmp) };
-    }
+    // One switch around the whole sort: a switch per comparison would add its cost to
+    // every step, and the loop only moves the caller's bytes. No thread local of ours.
+    call_guest(|| {
+        // Build max-heap
+        let mut start = num / 2;
+        while start > 0 {
+            start -= 1;
+            // SAFETY: `start < num` and `base` has `num * size` bytes.
+            unsafe { sift_down(base, start, num, size, cmp) };
+        }
 
-    // Extract elements from heap
-    let mut end = num;
-    while end > 1 {
-        end -= 1;
-        // SAFETY: `0` and `end` are distinct indices `< num`.
-        unsafe { swap_bytes(base, base.add(end * size), size) };
-        // SAFETY: `0 < end`.
-        unsafe { sift_down(base, 0, end, size, cmp) };
-    }
+        // Extract elements from heap
+        let mut end = num;
+        while end > 1 {
+            end -= 1;
+            // SAFETY: `0` and `end` are distinct indices `< num`.
+            unsafe { swap_bytes(base, base.add(end * size), size) };
+            // SAFETY: `0 < end`.
+            unsafe { sift_down(base, 0, end, size, cmp) };
+        }
+    })
 }
 }
 
@@ -122,24 +126,26 @@ unsafe extern "win64" fn win64_bsearch(
     if key.is_null() || base.is_null() || num == 0 || size == 0 {
         return std::ptr::null();
     }
-    let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
-    let mut lo = 0usize;
-    let mut hi = num;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        // SAFETY: `mid < num`.
-        let elem = unsafe { base.add(mid * size) };
-        // SAFETY: `key` and `elem` are valid pointers.
-        let ord = unsafe { cmp(key, elem) };
-        if ord < 0 {
-            hi = mid;
-        } else if ord > 0 {
-            lo = mid + 1;
-        } else {
-            return elem;
+    // One switch around the whole search, as in `qsort`.
+    call_guest(|| {
+        let mut lo = 0usize;
+        let mut hi = num;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            // SAFETY: `mid < num`.
+            let elem = unsafe { base.add(mid * size) };
+            // SAFETY: `key` and `elem` are valid pointers.
+            let ord = unsafe { cmp(key, elem) };
+            if ord < 0 {
+                hi = mid;
+            } else if ord > 0 {
+                lo = mid + 1;
+            } else {
+                return elem;
+            }
         }
-    }
-    std::ptr::null()
+        std::ptr::null()
+    })
 }
 }
 
@@ -365,8 +371,7 @@ unsafe extern "win64" fn win64_execute_onexit_table(table: *mut CrtOnexitTable) 
                 let func: nyxia_guest_fn_ptr!(unsafe extern "win64" fn() -> i32)=
                     unsafe { std::mem::transmute(fn_ptr) };
                 // SAFETY: invoking registered onexit function in LIFO order.
-                let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
-                let _ = unsafe { func() };
+                let _ = call_guest(|| unsafe { func() });
             }
         }
     }

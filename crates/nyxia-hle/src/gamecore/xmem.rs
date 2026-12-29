@@ -1,5 +1,6 @@
 //! Clean-room `xmem.dll` physical / virtual memory HLE and title hook routing.
 
+use crate::tls_bridge::call_guest;
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
@@ -773,12 +774,11 @@ pub fn xmem_alloc_guest(kernel: &KernelContext, size: usize, attributes: u64) ->
         && crate::error::may_invoke_guest_callback(alloc_raw)
     {
         if let Some(depth_guard) = XMemHookDepthGuard::try_enter() {
-            let ptr = {
-                let _exec = crate::tls_bridge::GuestTlsExecScope::enter();
-                // SAFETY: the resolved table entry is non-zero and follows the public
-                // `XMemAlloc(size, attributes) -> void*` Win64 hook contract.
-                unsafe { std::mem::transmute::<usize, XMemAllocHook>(alloc_raw)(size, attributes) }
-            };
+            // SAFETY: the resolved table entry is non-zero and follows the public
+            // `XMemAlloc(size, attributes) -> void*` Win64 hook contract.
+            let hook = unsafe { std::mem::transmute::<usize, XMemAllocHook>(alloc_raw) };
+            // SAFETY: as above.
+            let ptr = call_guest(|| unsafe { hook(size, attributes) });
             drop(depth_guard);
             xmem_trace_alloc(
                 size,
@@ -818,14 +818,11 @@ pub fn xmem_free_guest(kernel: &KernelContext, address: *mut c_void, attributes:
         && crate::error::may_invoke_guest_callback(free_raw)
     {
         if let Some(depth_guard) = XMemHookDepthGuard::try_enter() {
-            {
-                let _exec = crate::tls_bridge::GuestTlsExecScope::enter();
-                // SAFETY: the resolved table entry is non-zero and follows the public
-                // `XMemFree(address, attributes)` Win64 hook contract.
-                unsafe {
-                    std::mem::transmute::<usize, XMemFreeHook>(free_raw)(address, attributes)
-                };
-            }
+            // SAFETY: the resolved table entry is non-zero and follows the public
+            // `XMemFree(address, attributes)` Win64 hook contract.
+            let hook = unsafe { std::mem::transmute::<usize, XMemFreeHook>(free_raw) };
+            // SAFETY: as above.
+            call_guest(|| unsafe { hook(address, attributes) });
             drop(depth_guard);
             xmem_trace_free(attributes, "hook", "ok");
             return;
@@ -860,12 +857,11 @@ pub fn xmem_alloc_through_title_hooks(
         return XMemTitleHookAllocOutcome::Absent;
     }
     let ptr = if let Some(depth_guard) = XMemHookDepthGuard::try_enter() {
-        let ptr = {
-            let _exec = crate::tls_bridge::GuestTlsExecScope::enter();
-            // SAFETY: the resolved table entry is non-zero and follows the public
-            // `XMemAlloc(size, attributes) -> void*` Win64 hook contract.
-            unsafe { std::mem::transmute::<usize, XMemAllocHook>(alloc_raw)(size, attributes) }
-        };
+        // SAFETY: the resolved table entry is non-zero and follows the public
+        // `XMemAlloc(size, attributes) -> void*` Win64 hook contract.
+        let hook = unsafe { std::mem::transmute::<usize, XMemAllocHook>(alloc_raw) };
+        // SAFETY: as above.
+        let ptr = call_guest(|| unsafe { hook(size, attributes) });
         drop(depth_guard);
         xmem_trace_alloc(
             size,

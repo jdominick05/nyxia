@@ -6,7 +6,7 @@
 //! keeping host Rust `thread_local!` / `std` TLS intact on `host_tls_ptr`:
 //!
 //! - Host Rust code always runs with `gs:[0x58] == host_tls_ptr` (`in_guest == 0`).
-//! - Entering guest code via [`GuestTlsExecScope`] switches `gs:[0x58]` to
+//! - Calling guest code through [`call_guest`] switches `gs:[0x58]` to
 //!   `guest_tls_ptr` (`in_guest == 1`), where `guest_tls_ptr[0]` is the primary
 //!   executable's static TLS block and `guest_tls_ptr[1..]` are guest DLLs.
 //! - Every host HLE export address (and `nyxia-hle` COM vtable slot) handed to
@@ -108,10 +108,9 @@ pub fn call_guest<R>(call: impl FnOnce() -> R + Copy) -> R {
 }
 
 /// RAII scope that activates the calling thread's guest `gs:[0x58]` table
-/// (`guest_tls_ptr`) immediately before jumping from host Rust into guest
-/// x86-64 code, and restores `host_tls_ptr` on drop — including when
-/// `ExitProcess` unwinds via `longjmp`.
-pub struct GuestTlsExecScope {
+/// (`guest_tls_ptr`) and restores the previous one on drop. Private on purpose: everything
+/// that calls guest code goes through [`call_guest`], so that no scope covers host code.
+pub(crate) struct GuestTlsExecScope {
     #[cfg(all(windows, target_arch = "x86_64"))]
     frame: *mut win64::ThreadTlsSwapFrame,
     #[cfg(all(windows, target_arch = "x86_64"))]
@@ -121,10 +120,25 @@ pub struct GuestTlsExecScope {
 }
 
 impl GuestTlsExecScope {
+    /// Restore on drop what is installed now, without switching. For a landing pad that
+    /// control reaches from guest code past the scopes in between, which then never drop.
+    #[must_use]
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub(crate) fn restore_on_drop() -> Self {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            win64::mark_guest_exec_scope()
+        }
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        {
+            Self {}
+        }
+    }
+
     /// Enter guest TLS execution mode for the current thread if a
     /// `ThreadTlsSwapFrame` with a non-null `guest_tls_ptr` is installed.
     #[must_use]
-    pub fn enter() -> Self {
+    fn enter() -> Self {
         #[cfg(all(windows, target_arch = "x86_64"))]
         {
             win64::enter_guest_exec_scope()
@@ -551,7 +565,25 @@ pub(crate) mod win64 {
         ptr
     }
 
-    pub fn enter_guest_exec_scope() -> GuestTlsExecScope {
+    pub(super) fn mark_guest_exec_scope() -> GuestTlsExecScope {
+        let frame = current_thread_swap_frame();
+        if frame.is_null() {
+            return GuestTlsExecScope {
+                frame,
+                prev_in_guest: 0,
+                active: false,
+            };
+        }
+        // SAFETY: `frame` is non-null and pinned in `GUARD_STACK` on the current thread.
+        let prev_in_guest = unsafe { (*frame).in_guest };
+        GuestTlsExecScope {
+            frame,
+            prev_in_guest,
+            active: true,
+        }
+    }
+
+    pub(super) fn enter_guest_exec_scope() -> GuestTlsExecScope {
         let frame = current_thread_swap_frame();
         if frame.is_null() {
             return GuestTlsExecScope {

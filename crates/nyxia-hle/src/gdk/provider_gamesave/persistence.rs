@@ -1,3 +1,4 @@
+use crate::tls_bridge::call_guest;
 use std::collections::BTreeMap;
 use std::ffi::{CString, c_void};
 use std::fs::{self, OpenOptions};
@@ -959,7 +960,6 @@ pub(super) fn invoke_container_callbacks(
     if !crate::error::may_invoke_guest_callback(callback as usize) {
         return;
     }
-    let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
     for snap in &snapshots {
         let info = XGameSaveContainerInfo {
             name: snap.name.as_ptr() as *const u8,
@@ -970,7 +970,7 @@ pub(super) fn invoke_container_callbacks(
             needs_sync: false,
         };
         // SAFETY: `callback` is validated as invocable and `snap`'s `CString`s outlive the call.
-        let keep_going = unsafe { callback(&info, context) };
+        let keep_going = call_guest(|| unsafe { callback(&info, context) });
         if !keep_going {
             break;
         }
@@ -985,14 +985,13 @@ pub(super) fn invoke_blob_callbacks(
     if !crate::error::may_invoke_guest_callback(callback as usize) {
         return;
     }
-    let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
     for snap in &snapshots {
         let info = XGameSaveBlobInfo {
             name: snap.name.as_ptr() as *const u8,
             size: snap.size,
         };
         // SAFETY: `callback` is validated as invocable and `snap`'s `CString`s outlive the call.
-        let keep_going = unsafe { callback(&info, context) };
+        let keep_going = call_guest(|| unsafe { callback(&info, context) });
         if !keep_going {
             break;
         }

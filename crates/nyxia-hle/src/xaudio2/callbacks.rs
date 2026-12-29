@@ -1,5 +1,6 @@
 //! XAudio2 callback execution synchronization and Win64 guest vtable dispatch.
 
+use crate::tls_bridge::call_guest;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
@@ -96,8 +97,7 @@ pub(super) fn invoke_voice_pass_start(cb_addr: usize, bytes_required: u32) {
     type FnTy = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32));
     // SAFETY: slot 0 matches `IXAudio2VoiceCallback::OnVoiceProcessingPassStart`.
     let f: FnTy = unsafe { std::mem::transmute(fn_addr) };
-    let _exec = crate::tls_bridge::GuestTlsExecScope::enter();
-    unsafe { f(cb_addr as *mut c_void, bytes_required) };
+    call_guest(|| unsafe { f(cb_addr as *mut c_void, bytes_required) });
 }
 
 pub(super) fn invoke_voice_pass_end(cb_addr: usize) {
@@ -108,8 +108,7 @@ pub(super) fn invoke_voice_pass_end(cb_addr: usize) {
     type FnTy = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void));
     // SAFETY: slot 1 matches `IXAudio2VoiceCallback::OnVoiceProcessingPassEnd`.
     let f: FnTy = unsafe { std::mem::transmute(fn_addr) };
-    let _exec = crate::tls_bridge::GuestTlsExecScope::enter();
-    unsafe { f(cb_addr as *mut c_void) };
+    call_guest(|| unsafe { f(cb_addr as *mut c_void) });
 }
 
 pub(super) fn invoke_voice_stream_end(cb_addr: usize) {
@@ -120,8 +119,7 @@ pub(super) fn invoke_voice_stream_end(cb_addr: usize) {
     type FnTy = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void));
     // SAFETY: slot 2 matches `IXAudio2VoiceCallback::OnStreamEnd`.
     let f: FnTy = unsafe { std::mem::transmute(fn_addr) };
-    let _exec = crate::tls_bridge::GuestTlsExecScope::enter();
-    unsafe { f(cb_addr as *mut c_void) };
+    call_guest(|| unsafe { f(cb_addr as *mut c_void) });
 }
 
 pub(super) fn invoke_voice_buffer_start(cb_addr: usize, context: usize) {
@@ -132,8 +130,7 @@ pub(super) fn invoke_voice_buffer_start(cb_addr: usize, context: usize) {
     type FnTy = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void));
     // SAFETY: slot 3 matches `IXAudio2VoiceCallback::OnBufferStart`.
     let f: FnTy = unsafe { std::mem::transmute(fn_addr) };
-    let _exec = crate::tls_bridge::GuestTlsExecScope::enter();
-    unsafe { f(cb_addr as *mut c_void, context as *mut c_void) };
+    call_guest(|| unsafe { f(cb_addr as *mut c_void, context as *mut c_void) });
 }
 
 pub(super) fn invoke_voice_buffer_end(cb_addr: usize, context: usize) {
@@ -144,8 +141,7 @@ pub(super) fn invoke_voice_buffer_end(cb_addr: usize, context: usize) {
     type FnTy = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void));
     // SAFETY: slot 4 matches `IXAudio2VoiceCallback::OnBufferEnd`.
     let f: FnTy = unsafe { std::mem::transmute(fn_addr) };
-    let _exec = crate::tls_bridge::GuestTlsExecScope::enter();
-    unsafe { f(cb_addr as *mut c_void, context as *mut c_void) };
+    call_guest(|| unsafe { f(cb_addr as *mut c_void, context as *mut c_void) });
 }
 
 pub(super) fn invoke_engine_pass_start(cb_addr: usize) {
@@ -156,8 +152,7 @@ pub(super) fn invoke_engine_pass_start(cb_addr: usize) {
     type FnTy = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void));
     // SAFETY: slot 0 matches `IXAudio2EngineCallback::OnProcessingPassStart`.
     let f: FnTy = unsafe { std::mem::transmute(fn_addr) };
-    let _exec = crate::tls_bridge::GuestTlsExecScope::enter();
-    unsafe { f(cb_addr as *mut c_void) };
+    call_guest(|| unsafe { f(cb_addr as *mut c_void) });
 }
 
 pub(super) fn invoke_engine_pass_end(cb_addr: usize) {
@@ -168,6 +163,5 @@ pub(super) fn invoke_engine_pass_end(cb_addr: usize) {
     type FnTy = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void));
     // SAFETY: slot 1 matches `IXAudio2EngineCallback::OnProcessingPassEnd`.
     let f: FnTy = unsafe { std::mem::transmute(fn_addr) };
-    let _exec = crate::tls_bridge::GuestTlsExecScope::enter();
-    unsafe { f(cb_addr as *mut c_void) };
+    call_guest(|| unsafe { f(cb_addr as *mut c_void) });
 }

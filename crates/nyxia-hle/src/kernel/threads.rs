@@ -1,5 +1,6 @@
 //! Guest thread creation, lifecycle, stack sizing, and worker-thread context guards.
 
+use crate::tls_bridge::call_guest;
 use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -220,7 +221,7 @@ impl KernelContext {
                         match run_guest_entry_catching_faults(|| {
                             // SAFETY: caller guarantees mapped TLS callbacks are valid Win64 code.
                             unsafe { ctx_child.modules.notify_thread_tls(true) };
-                            u64::from(unsafe { entry(parameter) })
+                            u64::from(call_guest(|| unsafe { entry(parameter) }))
                         }) {
                             GuestEntryOutcome::Exited(code) => {
                                 state_child.exit_code.store(code as u32, Ordering::Release);
@@ -262,7 +263,8 @@ impl KernelContext {
                     } else {
                         // SAFETY: caller guarantees mapped TLS callbacks are valid Win64 code.
                         unsafe { ctx_child.modules.notify_thread_tls(true) };
-                        let code = run_guest_entry(|| u64::from(unsafe { entry(parameter) })) as u32;
+                        let code = run_guest_entry(|| u64::from(call_guest(|| unsafe { entry(parameter) })))
+                            as u32;
                         state_child.exit_code.store(code, Ordering::Release);
                     }
                 }),

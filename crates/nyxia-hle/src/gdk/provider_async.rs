@@ -263,10 +263,9 @@ unsafe extern "win64" fn xasync_run_work_trampoline(context: *mut c_void, cancel
     let work_addr = *state.work_fn.lock().unwrap_or_else(|e| e.into_inner());
     let hr = if let Some(addr) = work_addr {
         if crate::error::may_invoke_guest_callback(addr) {
-            let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
             // SAFETY: caller supplied a valid `XAsyncWorkCallback` pointer.
             let cb: XAsyncWorkCallback = unsafe { std::mem::transmute(addr) };
-            unsafe { cb(block) }
+            call_guest(|| unsafe { cb(block) })
         } else {
             E_NOTIMPL
         }
@@ -629,10 +628,9 @@ unsafe extern "win64" fn xasync_provider_get_result(
                 buffer: buf,
                 context: ctx,
             };
-            let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
             // SAFETY: caller supplied a valid `XAsyncProviderCallback` pointer.
             let cb: XAsyncProviderCallback = unsafe { std::mem::transmute(addr) };
-            return unsafe { cb(XASYNC_OP_GET_RESULT, &data) };
+            return call_guest(|| unsafe { cb(XASYNC_OP_GET_RESULT, &data) });
         }
         return S_OK;
     }
@@ -830,11 +828,11 @@ unsafe extern "win64" fn xasync_provider_task_queue_terminate(
         return hr;
     }
     if !cb.is_null() && crate::error::may_invoke_guest_callback(cb as usize) {
-        let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
         let term_cb: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void)) =
             // SAFETY: caller supplied a valid termination callback pointer.
             unsafe { std::mem::transmute(cb) };
-        unsafe { term_cb(ctx) };
+        // SAFETY: as above.
+        call_guest(|| unsafe { term_cb(ctx) });
     }
     S_OK
 }

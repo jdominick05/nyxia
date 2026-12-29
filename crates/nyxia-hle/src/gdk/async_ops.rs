@@ -1,3 +1,4 @@
+use crate::tls_bridge::call_guest;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -40,12 +41,9 @@ fn invoke_xasync_completion(callback: XAsyncCompletionRoutine, block: *mut XAsyn
     if !crate::error::may_invoke_guest_callback(callback as usize) {
         return;
     }
-    let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
     // SAFETY: `callback` matches `XAsyncCompletionRoutine` for `block`; guest-span
     // addresses are refused on non-x86 hosts before this call.
-    unsafe {
-        callback(block);
-    }
+    call_guest(|| unsafe { callback(block) });
 }
 
 #[derive(Debug, Clone)]
