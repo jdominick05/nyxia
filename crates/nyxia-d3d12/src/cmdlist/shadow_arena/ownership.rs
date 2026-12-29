@@ -167,7 +167,7 @@ impl ShadowRange {
         }
     }
 
-    /// Push the clamped sub-pages of `[start, end)` that [`Self::joined`] would have to hash,
+    /// Push the clamped sub-pages of `[start, end)` that `joined` would have to hash,
     /// ascending.
     fn push_unhashed_subpages(start: u64, end: u64, sources: &[Self], out: &mut Vec<(u64, u64)>) {
         let mut push = |page: u64| {
@@ -930,6 +930,22 @@ impl SlabOwnershipMap {
         true
     }
 
+    /// How many of `subpages` start `past` bytes or more into their range, and the length of the
+    /// longest range.
+    pub(super) fn pages_past(&self, subpages: &[(u64, u64, u64)], past: u64) -> (u64, u64) {
+        let count = subpages
+            .iter()
+            .filter(|&&(start, ..)| {
+                let at = self.ranges.partition_point(|r| r.end <= start);
+                self.ranges
+                    .get(at)
+                    .is_some_and(|r| start >= r.start.saturating_add(past))
+            })
+            .count();
+        let longest = self.ranges.iter().map(|r| r.end - r.start).max();
+        (count as u64, longest.unwrap_or(0))
+    }
+
     /// Snapshot `(sub_start, sub_end, stored_hash)` for every tracked clamped sub-page across all
     /// active `Shadow` ranges so callers can re-hash guest RAM strictly outside the ownership lock
     /// (`#1070`).
@@ -1014,5 +1030,21 @@ impl SlabOwnershipMap {
             }
         }
         self.apply_modified_subpages(&modified)
+    }
+}
+
+#[cfg(test)]
+mod pages_past_tests {
+    use super::*;
+
+    #[test]
+    fn a_page_is_counted_by_its_offset_into_its_own_range() {
+        const PAGE: u64 = OWNERSHIP_HASH_PAGE_BYTES;
+        let mut map = SlabOwnershipMap::new(64 * PAGE);
+        map.promote(0, 16 * PAGE, &mut |_, _| 1);
+        map.promote(32 * PAGE, 36 * PAGE, &mut |_, _| 1);
+        let changed = [3, 8, 15, 33, 40].map(|p| (p * PAGE, (p + 1) * PAGE, 1));
+        // Pages 8 and 15; page 33 is near the start of its range and page 40 is in none.
+        assert_eq!(map.pages_past(&changed, 8 * PAGE), (2, 16 * PAGE));
     }
 }

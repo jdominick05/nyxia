@@ -514,6 +514,7 @@ struct ExitReports;
 impl Drop for ExitReports {
     fn drop(&mut self) {
         nyxia_d3d12::skip_ledger::report_skipped_work();
+        nyxia_d3d12::rt_control::shadow_late_pages::report();
         nyxia_d3d12::shader_capture::report_process_shader_capture();
     }
 }

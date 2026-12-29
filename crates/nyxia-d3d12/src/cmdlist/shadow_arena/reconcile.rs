@@ -767,6 +767,7 @@ impl ShadowArenaOwner {
             state.entries.values().cloned().collect()
         };
         let mut total_invalidated_subpages = 0u64;
+        let diag = crate::rt_control::rt_diag_validate_env_enabled();
         for entry in entries {
             let tracked = {
                 let map = entry.ownership.lock().unwrap_or_else(|p| p.into_inner());
@@ -779,11 +780,16 @@ impl ShadowArenaOwner {
                 hashed_bytes = hashed_bytes.saturating_add(sub_end.saturating_sub(sub_start));
             }
             let modified = modified_subpages(&self.core, entry.guest_base, &tracked);
-            if modified.is_empty() {
+            if modified.is_empty() && !diag {
                 continue;
             }
             let inv = {
                 let mut map = entry.ownership.lock().unwrap_or_else(|p| p.into_inner());
+                if diag {
+                    use crate::rt_control::shadow_late_pages::{PAST_BYTES, note_walk};
+                    let (late, longest) = map.pages_past(&modified, PAST_BYTES);
+                    note_walk(late, longest);
+                }
                 map.apply_modified_subpages(&modified)
             };
             total_invalidated_subpages = total_invalidated_subpages.saturating_add(inv);

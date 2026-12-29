@@ -5,6 +5,7 @@ mod bvh_counter_delta;
 mod bvh_telemetry;
 mod bvh_validate;
 mod config;
+pub mod shadow_late_pages;
 mod timestamps;
 
 #[cfg(test)]
