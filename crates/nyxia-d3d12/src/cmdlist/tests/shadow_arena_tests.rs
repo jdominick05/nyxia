@@ -16186,6 +16186,8 @@ fn shadow_arena_cpu_write_to_a_shadowed_part_is_copied_before_the_next_submissio
         } else {
             &queue
         };
+        // No fence is reached from here on.
+        spy.reported_fence_value.store(0, Ordering::Release);
         execute(on, second.as_ref().unwrap_or(&first));
 
         let events = spy.take_events();
@@ -16203,6 +16205,39 @@ fn shadow_arena_cpu_write_to_a_shadowed_part_is_copied_before_the_next_submissio
             )),
             "{case:?}: no copy of the written byte into the shadow before the batch; got {events:?}"
         );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, ShadowOrderEvent::WaitFence(_))),
+            "{case:?}: the call waited for the GPU; got {events:?}"
+        );
+        let staging: Vec<BufferId> = events[..batch]
+            .iter()
+            .filter_map(|e| match e {
+                ShadowOrderEvent::Copy(c) if c.dst_buffer == shadow_buf => Some(c.src.buffer),
+                _ => None,
+            })
+            .filter(|&source| source != slab_buf)
+            .collect();
+        assert!(!staging.is_empty(), "{case:?}: staged copies");
+        for &buffer in &staging {
+            assert!(
+                host.buffer_desc(buffer).is_ok(),
+                "{case:?}: staging is kept until its copy has run"
+            );
+        }
+        // The next submission with a finished fence frees it.
+        spy.reported_fence_value.store(u64::MAX, Ordering::Release);
+        // SAFETY: inside `guest_ram`, which outlives the device.
+        unsafe { (guest_ram.as_mut_ptr().add(2049)).write_volatile(0x5B) };
+        execute(on, second.as_ref().unwrap_or(&first));
+        for &buffer in &staging {
+            assert!(
+                host.buffer_desc(buffer).is_err(),
+                "{case:?}: staging is freed once its fence is reached"
+            );
+        }
+        spy.take_events();
         drop(guest_ram);
     }
 }
@@ -16403,6 +16438,29 @@ fn shadow_arena_cpu_writes_to_shadowed_parts_reach_the_shadow_as_they_were_read(
         assert_eq!(in_shadow(page * 4096 + 1), 20 + page as u8);
     }
 
+    // Staged pages go without a wait until too many are in flight (32 KiB in tests).
+    let fence = host.create_fence(0).expect("fence");
+    let queue_reaper = Arc::new(crate::queue::ScratchBufferReaper::new(
+        Arc::clone(&host),
+        fence,
+    ));
+    let mut waits = Vec::new();
+    for round in 0..6u8 {
+        for page in 0..4 {
+            write(page * 4096 + 2, 40 + round);
+        }
+        assert_eq!(walk(), 4);
+        arena
+            .flush_pre_submit_copies(&*host, |copy_cmd, _, must_wait| {
+                host.destroy_command_list(copy_cmd);
+                waits.push(must_wait);
+                let ticket = waits.len() as u64;
+                Ok((!must_wait).then(|| (Arc::clone(&queue_reaper), ticket)))
+            })
+            .expect("flush");
+    }
+    assert_eq!(waits, [false, false, true, false, false, true]);
+
     // A part becomes `Shadow` while a list is open, and is written before its copy has run: that
     // copy reads guest memory when it runs, and what the walk read goes after it.
     assert!(arena.invalidate_cpu_range(slab, 3 * 4096, 4096));
@@ -16438,13 +16496,8 @@ fn shadow_arena_a_promotion_beside_a_page_that_keeps_changing_ends() {
     impl GuestMemoryPinner for WritingPinner {
         fn pin_readable(&self, addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
             let byte = self.slab.load(Ordering::SeqCst) + 5;
-            let take = |left: usize| left.checked_sub(1);
-            if addr <= byte
-                && self
-                    .writes_left
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, take)
-                    .is_ok()
-            {
+            if addr <= byte && self.writes_left.load(Ordering::SeqCst) > 0 {
+                self.writes_left.fetch_sub(1, Ordering::SeqCst);
                 // SAFETY: inside the slab, which outlives the arena's use of it.
                 unsafe {
                     let byte = byte as *mut u8;

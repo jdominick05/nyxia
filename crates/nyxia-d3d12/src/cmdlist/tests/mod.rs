@@ -856,6 +856,7 @@ fn recording_draw_diag_info_snapshots_bound_state() {
         compute_workgroup_size: [1, 1, 1],
         compute_pso_uses_unrooted_bda: false,
         compute_pso_uses_va_translated_bda: false,
+        binds_va_pipeline: false,
         compute_pso_uses_bvh_software_traversal: false,
         compute_pso_shader_digest: None,
         compute_pso_va_table_root_param: None,
