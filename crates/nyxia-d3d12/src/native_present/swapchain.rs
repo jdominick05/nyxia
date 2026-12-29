@@ -12,6 +12,8 @@ use gantry_host_api::{
     TextureId, TextureViewId,
 };
 
+use crate::frame_cost::{self, Category};
+
 use super::mesh_overlay::OverlayMeshCompositorState;
 use super::{NativeSwapchainPresenter, PREFERRED_FORMAT, PREFERRED_IMAGE_COUNT, PresenterInner};
 
@@ -500,6 +502,7 @@ impl NativeSwapchainPresenter {
         let Some(ref mut ts) = inner.timestamps else {
             return;
         };
+        let _cost = frame_cost::scope(Category::PresentTimestamps);
         let mut ready: [Option<(usize, u64)>; PRESENTER_CMD_RING_SLOTS] =
             [None; PRESENTER_CMD_RING_SLOTS];
         let mut ready_len = 0usize;
@@ -533,6 +536,7 @@ impl NativeSwapchainPresenter {
         width: u32,
         height: u32,
     ) -> GpuResult<()> {
+        let _cost = frame_cost::scope(Category::PresentResize);
         let _ = self.host.wait_idle();
         self.harvest_completed_timestamps(inner);
         if let Some(ref mut mesh_overlay) = inner.mesh_overlay {

@@ -16,7 +16,9 @@ use crate::config::MouseReleaseShortcut;
 use crate::input_mapping::{BindableKey, InputMapping};
 use crate::runtime::{LaunchSessionTelemetry, RuntimeState};
 
-use super::frame::capture_exit_requested;
+use super::frame::{
+    capture_exit_requested, poll_viewport_frame_upload, should_upload_viewport_frame,
+};
 use super::launch::{PreStopRebarTelemetry, PreStopRtDiagnostics, build_launch_probe_summary};
 use super::pill::{
     COMPILATION_PILL_FADE_DURATION, COMPILATION_PILL_IDLE_GRACE, CompilationPillState,
@@ -1784,4 +1786,81 @@ fn capture_exit_closes_only_cli_launches_that_requested_exit() {
     sink.request_exit();
     assert!(capture_exit_requested(true, &sink));
     assert!(!capture_exit_requested(false, &sink), "GUI launch");
+}
+
+#[test]
+fn viewport_frame_upload_is_skipped_while_native_surface_is_shown_unless_screenshot_pending() {
+    assert!(!should_upload_viewport_frame(true, false));
+    assert!(should_upload_viewport_frame(true, true));
+    assert!(should_upload_viewport_frame(false, false));
+    assert!(should_upload_viewport_frame(false, true));
+
+    let sink = nyxia_d3d12::FrameSink::new();
+    let frame = |index: u64| PresentedFrame {
+        width: 4,
+        height: 4,
+        rgba8: vec![0xAA; 4 * 4 * 4],
+        frame_index: index,
+        elapsed_ms: index as f64 * 16.0,
+    };
+    sink.publish(frame(1));
+
+    let mut last_index = None;
+    let mut uploaded = Vec::new();
+
+    // Native surface shown and no screenshot pending: never clone or upload, and do not advance
+    // `last_index`.
+    assert!(!poll_viewport_frame_upload(
+        &sink,
+        &mut last_index,
+        true,
+        false,
+        |f| uploaded.push(f.frame_index),
+    ));
+    assert_eq!(last_index, None);
+    assert!(uploaded.is_empty());
+
+    // Arming a pending screenshot allows the frame to be polled while native surface stays shown.
+    assert!(poll_viewport_frame_upload(
+        &sink,
+        &mut last_index,
+        true,
+        true,
+        |f| uploaded.push(f.frame_index),
+    ));
+    assert_eq!(last_index, Some(1));
+    assert_eq!(uploaded, vec![1]);
+
+    // Same frame is not re-uploaded even while screenshot stays pending.
+    assert!(!poll_viewport_frame_upload(
+        &sink,
+        &mut last_index,
+        true,
+        true,
+        |f| uploaded.push(f.frame_index),
+    ));
+    assert_eq!(uploaded, vec![1]);
+
+    // Another frame arrives while native surface is shown without a pending screenshot: skipped.
+    sink.publish(frame(2));
+    assert!(!poll_viewport_frame_upload(
+        &sink,
+        &mut last_index,
+        true,
+        false,
+        |f| uploaded.push(f.frame_index),
+    ));
+    assert_eq!(last_index, Some(1));
+    assert_eq!(uploaded, vec![1]);
+
+    // Leaving native mode immediately picks up the newer frame.
+    assert!(poll_viewport_frame_upload(
+        &sink,
+        &mut last_index,
+        false,
+        false,
+        |f| uploaded.push(f.frame_index),
+    ));
+    assert_eq!(last_index, Some(2));
+    assert_eq!(uploaded, vec![1, 2]);
 }

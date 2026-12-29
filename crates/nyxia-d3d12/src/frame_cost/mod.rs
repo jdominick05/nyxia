@@ -19,7 +19,7 @@ mod tests;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,10 @@ use std::time::{Duration, Instant};
 pub const SLOW_FRAME_MS_ENV: &str = "NYXIA_SLOW_FRAME_MS";
 /// Environment variable turning on per-dispatch, per-pass and per-queue GPU timing.
 pub const GPU_FRAME_TIMES_ENV: &str = "NYXIA_GPU_FRAME_TIMES";
+/// Environment variable adding copies, clears, barriers and counts to the GPU lines. `1` times
+/// spans in even frames only, so that the odd ones show what the timing costs; `all` times every
+/// frame. Turns GPU timing on by itself.
+pub const GPU_BREAKDOWN_ENV: &str = "NYXIA_GPU_BREAKDOWN";
 /// Default slow-frame limit.
 pub const DEFAULT_SLOW_FRAME_MS: u64 = 250;
 /// Slow frames kept for the summary, longest first.
@@ -74,6 +78,17 @@ categories! {
     TextureImageView => "texture_image_view",
     TextureSubmit => "texture_submit",
     TexturePrepare => "texture_prepare",
+    PresentLock => "present_lock",
+    PresentAcquire => "present_acquire",
+    PresentResize => "present_resize",
+    PresentOverlay => "present_overlay",
+    // Includes taking a command list from the presenter's ring, which never waits: a slot still
+    // in flight is passed over for a fresh list.
+    PresentRecord => "present_record",
+    PresentTimestamps => "present_timestamps",
+    VkPresent => "vk_present",
+    PresentSink => "present_sink",
+    PresentPacer => "present_pacer",
     GpuWait => "gpu_wait",
     GuestWaitGpu => "guest_wait_gpu",
     GuestWait => "guest_wait",
@@ -186,6 +201,7 @@ fn cycles_used(open: &Open, end: u64, elapsed_ns: u64, child_ns: u64, child_cycl
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static LIMIT_MS: AtomicU64 = AtomicU64::new(DEFAULT_SLOW_FRAME_MS);
 static GPU_TIMING: AtomicBool = AtomicBool::new(false);
+static BREAKDOWN: AtomicU8 = AtomicU8::new(Breakdown::Off as u8);
 static DEVICE_LOST: AtomicBool = AtomicBool::new(false);
 static OTHER_NS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
 static SHADOW_BYTES_HASHED: AtomicU64 = AtomicU64::new(0);
@@ -318,10 +334,54 @@ pub fn configure(limit_ms: u64, gpu_timing: bool) {
         LIMIT_MS.store(limit_ms, Ordering::Release);
     }
     GPU_TIMING.store(gpu_timing && limit_ms != 0, Ordering::Release);
+    BREAKDOWN.store(Breakdown::Off as u8, Ordering::Release);
     ENABLED.store(limit_ms != 0, Ordering::Release);
 }
 
-/// Read [`SLOW_FRAME_MS_ENV`] and [`GPU_FRAME_TIMES_ENV`] and apply them.
+/// What the GPU lines hold beyond dispatches and passes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Breakdown {
+    /// Nothing more.
+    Off,
+    /// Spans in even frames only.
+    Alternate,
+    /// Spans in every frame.
+    All,
+}
+
+/// Set the breakdown; [`configure`] turns it off. Needs accounting on.
+pub fn set_gpu_breakdown(breakdown: Breakdown) {
+    if breakdown != Breakdown::Off && ENABLED.load(Ordering::Acquire) {
+        GPU_TIMING.store(true, Ordering::Release);
+        BREAKDOWN.store(breakdown as u8, Ordering::Release);
+    } else {
+        BREAKDOWN.store(Breakdown::Off as u8, Ordering::Release);
+    }
+}
+
+/// The breakdown in effect.
+#[must_use]
+pub fn gpu_breakdown() -> Breakdown {
+    if !gpu_timing_enabled() {
+        return Breakdown::Off;
+    }
+    match BREAKDOWN.load(Ordering::Relaxed) {
+        x if x == Breakdown::Alternate as u8 => Breakdown::Alternate,
+        x if x == Breakdown::All as u8 => Breakdown::All,
+        _ => Breakdown::Off,
+    }
+}
+
+fn parse_breakdown(value: Option<&str>) -> Breakdown {
+    match value.map(str::trim) {
+        None | Some("" | "0") => Breakdown::Off,
+        Some("all") => Breakdown::All,
+        Some(_) => Breakdown::Alternate,
+    }
+}
+
+/// Read [`SLOW_FRAME_MS_ENV`], [`GPU_FRAME_TIMES_ENV`] and [`GPU_BREAKDOWN_ENV`] and apply
+/// them.
 pub fn configure_from_env() {
     let var = |name: &str| std::env::var(name).ok();
     let (limit, gpu) = parse_config(
@@ -329,6 +389,7 @@ pub fn configure_from_env() {
         var(GPU_FRAME_TIMES_ENV).as_deref(),
     );
     configure(limit, gpu);
+    set_gpu_breakdown(parse_breakdown(var(GPU_BREAKDOWN_ENV).as_deref()));
 }
 
 fn parse_config(limit: Option<&str>, gpu: Option<&str>) -> (u64, bool) {

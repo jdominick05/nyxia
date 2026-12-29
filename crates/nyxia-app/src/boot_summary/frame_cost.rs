@@ -331,4 +331,58 @@ mod tests {
         let back: FrameCostSummary = serde_json::from_str(&json).expect("parse");
         assert_eq!(back, summary);
     }
+
+    #[test]
+    fn the_section_reports_all_present_breakdown_categories_and_preserves_the_sum() {
+        let present_categories = [
+            (Category::PresentLock, "present_lock", 11.0),
+            (Category::PresentAcquire, "present_acquire", 1.0),
+            (Category::PresentResize, "present_resize", 12.0),
+            (Category::PresentOverlay, "present_overlay", 13.0),
+            (Category::PresentRecord, "present_record", 14.0),
+            (Category::PresentTimestamps, "present_timestamps", 15.0),
+            (Category::VkPresent, "vk_present", 16.0),
+            (Category::PresentSink, "present_sink", 17.0),
+            (Category::PresentPacer, "present_pacer", 18.0),
+            (Category::Present, "present", 3.0),
+        ];
+        let mut frame = SlowFrame {
+            frame: 12,
+            ms: 200.0,
+            guest_cpu_ms: 50.0,
+            unexplained_ms: 30.0,
+            ..SlowFrame::default()
+        };
+        let mut source = Snapshot {
+            slow_frames: 1,
+            ..Snapshot::default()
+        };
+        for &(cat, _, ms) in &present_categories {
+            frame.thread[cat as usize] = ms;
+            source.total[cat as usize] = ms;
+            source.slow_total[cat as usize] = ms;
+        }
+        source.worst.push(frame);
+
+        let summary = FrameCostSummary::from_snapshot(&source, SummarySnapshot::Final);
+        let worst = &summary.worst[0];
+        for &(_, name, ms) in &present_categories {
+            assert_eq!(worst.thread_ms.get(name), Some(&ms), "worst.{name}");
+            assert_eq!(summary.thread_total_ms.get(name), Some(&ms), "total.{name}");
+            assert_eq!(
+                summary.slow_frames_total_ms.get(name),
+                Some(&ms),
+                "slow.{name}"
+            );
+        }
+        let parts: f64 = worst.thread_ms.values().sum();
+        assert_eq!(parts + worst.guest_cpu_ms + worst.unexplained_ms, worst.ms);
+
+        let json = serde_json::to_string(&summary).expect("serialize");
+        for &(_, name, _) in &present_categories {
+            assert!(json.contains(&format!("\"{name}\":")), "{json}");
+        }
+        let back: FrameCostSummary = serde_json::from_str(&json).expect("parse");
+        assert_eq!(back, summary);
+    }
 }

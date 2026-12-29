@@ -3,8 +3,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::sleep;
 use std::time::Duration;
 
-use gantry_host_api::command::{CommandListKind, SubmitDesc};
-use gantry_host_api::{ComputePipelineId, GpuError, HostGpu};
+use gantry_host_api::command::{Barrier, BufferFill, CommandListKind, DispatchArgs, SubmitDesc};
+use gantry_host_api::execution::{GlobalBarrier, MemoryAccess, SyncStages};
+use gantry_host_api::resource::ResourceState;
+use gantry_host_api::{BufferId, CommandListId, ComputePipelineId, GpuError, HostGpu};
 
 use super::gpu::{GpuTimer, SpanKind};
 use super::*;
@@ -300,7 +302,9 @@ fn gpu_spans_are_reported_per_frame_and_queue_once_the_fence_passes() {
         .end_pass(&*host, graphics, || Ok(()))
         .expect("end pass");
     for list in [compute, graphics] {
-        host.end_command_list(list).expect("end");
+        timer
+            .end_list(&*host, list, || host.end_command_list(list))
+            .expect("end");
     }
 
     let frame = current_frame();
@@ -380,7 +384,9 @@ fn gpu_query_slots_are_read_back_while_frames_are_fast_and_when_none_is_left() {
                 .dispatch(&*host, list, false, || Ok(()))
                 .expect("dispatch");
         }
-        host.end_command_list(list).expect("end");
+        timer
+            .end_list(&*host, list, || host.end_command_list(list))
+            .expect("end");
         let ids = [list];
         let desc = SubmitDesc::new(&ids);
         timer
@@ -435,7 +441,9 @@ fn failed_submissions_signals_and_passes_neither_lose_slots_nor_report_old_value
             }
         });
         let _ = timer.end_pass(&*host, list, || Ok(()));
-        host.end_command_list(list).expect("end");
+        timer
+            .end_list(&*host, list, || host.end_command_list(list))
+            .expect("end");
         let ids = [list];
         let desc = SubmitDesc::new(&ids);
         let result = timer.submit(&*host, &desc, "direct", |desc| {
@@ -641,4 +649,609 @@ fn upload_pool_batches_are_charged_to_their_category() {
         ms(&frame, Category::TexturePrepare)
     );
     assert_eq!(ms(&frame, Category::Descriptors), 0.0);
+}
+
+#[test]
+fn a_clear_inside_a_pass_is_counted_and_gets_no_span_of_its_own() {
+    let _on = enabled_session(true);
+    configure(3_600_000, true);
+    set_gpu_breakdown(Breakdown::All);
+    let mock = Arc::new(TimestampTestHost::new(true, 1_000_000_000));
+    let host: Arc<dyn HostGpu> = Arc::clone(&mock) as Arc<dyn HostGpu>;
+    let timer = GpuTimer::new(&host);
+    on_present();
+    let frame = current_frame();
+    let list = timed_list(&timer, &*host, CommandListKind::Graphics);
+    let clear = |timer: &GpuTimer| {
+        timer
+            .command(
+                &*host,
+                list,
+                SpanKind::Clear,
+                "depth",
+                |c| c.clears += 1,
+                || Ok(()),
+            )
+            .expect("clear");
+    };
+    timer.begin_pass(&*host, list, || Ok(())).expect("pass");
+    clear(&timer);
+    timer.end_pass(&*host, list, || Ok(())).expect("end pass");
+    clear(&timer);
+    submit_timed(&timer, &*host, list);
+    let report = read_frame(&mock, frame);
+    assert_eq!(
+        (report.counts.clears, report.counts.passes, report.spans),
+        (2, 1, 2),
+        "{report:?}"
+    );
+    timer.destroy(&*host);
+}
+
+/// A list of `kind`, begun and known to `timer`.
+fn timed_list(timer: &GpuTimer, host: &dyn HostGpu, kind: CommandListKind) -> CommandListId {
+    let list = host.create_command_list(kind).expect("list");
+    timer.list_created(list, kind);
+    host.begin_command_list(list).expect("begin");
+    list
+}
+
+fn submit_timed(timer: &GpuTimer, host: &dyn HostGpu, list: CommandListId) {
+    timer
+        .end_list(host, list, || host.end_command_list(list))
+        .expect("end");
+    let ids = [list];
+    let desc = SubmitDesc::new(&ids);
+    timer
+        .submit(host, &desc, "direct", |desc| host.submit(desc))
+        .expect("submit");
+}
+
+fn read_frame(mock: &TimestampTestHost, frame: u64) -> gpu::FrameGpu {
+    gpu::harvest_all();
+    mock.complete_all_fences();
+    gpu::harvest_all();
+    gpu::take_frame(frame, true).expect("flushed")
+}
+
+#[test]
+fn busy_and_idle_time_come_from_the_brackets_in_tick_order() {
+    // Out of order, one inside another, and a gap before and between.
+    let mut brackets = [(50, 70), (10, 30), (15, 20)];
+    assert_eq!(gpu::busy_and_idle(&mut brackets, None), (40, 20));
+    let mut brackets = [(10, 30), (50, 70)];
+    assert_eq!(gpu::busy_and_idle(&mut brackets, Some(4)), (40, 26));
+    // Work that began before the frame before ended is not counted twice.
+    let mut brackets = [(10, 30)];
+    assert_eq!(gpu::busy_and_idle(&mut brackets, Some(25)), (5, 0));
+}
+
+#[test]
+fn the_breakdown_switch_reads_one_as_alternate_frames() {
+    assert_eq!(parse_breakdown(None), Breakdown::Off);
+    assert_eq!(parse_breakdown(Some("0")), Breakdown::Off);
+    assert_eq!(parse_breakdown(Some("1")), Breakdown::Alternate);
+    assert_eq!(parse_breakdown(Some(" all ")), Breakdown::All);
+}
+
+#[test]
+fn a_list_copies_its_span_results_out_once_and_idle_time_is_the_gap() {
+    let _on = enabled_session(true);
+    configure(3_600_000, true);
+    let mock = Arc::new(TimestampTestHost::new(true, 1_000_000_000));
+    mock.use_clock();
+    let host: Arc<dyn HostGpu> = Arc::clone(&mock) as Arc<dyn HostGpu>;
+    let timer = GpuTimer::new(&host);
+    // The clock of this host is not that of the frames other tests left behind.
+    gpu::begin_session();
+    on_present();
+    let frame = current_frame();
+    for _ in 0..2 {
+        let list = timed_list(&timer, &*host, CommandListKind::Compute);
+        for _ in 0..100 {
+            timer
+                .dispatch(&*host, list, false, || Ok(()))
+                .expect("dispatch");
+        }
+        let before = mock.resolve_count();
+        submit_timed(&timer, &*host, list);
+        // One copy for the list's hundred spans and one for the bracket.
+        assert_eq!(mock.resolve_count() - before, 2);
+        mock.advance_clock(50_000_000);
+    }
+    let report = read_frame(&mock, frame);
+    assert_eq!(report.spans, 200);
+    // The clock steps 1 ms per timestamp: 1 ms per span and per bracket.
+    assert!((report.covered_ms - 200.0).abs() < 1e-6, "{report:?}");
+    assert!((report.busy_ms - 2.0).abs() < 1e-6, "{report:?}");
+    // 50 ms advanced plus the 200 timestamps of the second list.
+    assert!((report.idle_ms - 250.0).abs() < 2.0, "{report:?}");
+    timer.destroy(&*host);
+}
+
+#[test]
+fn the_breakdown_counts_and_times_what_goes_through_the_session_host() {
+    let _on = enabled_session(true);
+    configure(3_600_000, true);
+    set_gpu_breakdown(Breakdown::All);
+    let mock = Arc::new(TimestampTestHost::new(true, 1_000_000_000));
+    let inner: Arc<dyn HostGpu> = Arc::clone(&mock) as Arc<dyn HostGpu>;
+    let host = crate::SessionHostGpu::new(inner);
+    on_present();
+    let frame = current_frame();
+    let list = host
+        .create_command_list(CommandListKind::Compute)
+        .expect("list");
+    host.begin_command_list(list).expect("begin");
+    let narrow = GlobalBarrier::new(
+        SyncStages::COPY,
+        MemoryAccess::COPY_WRITE,
+        SyncStages::COMPUTE_SHADING,
+        MemoryAccess::SHADER_READ,
+    );
+    let one_sided = GlobalBarrier::new(
+        SyncStages::ALL,
+        MemoryAccess::ANY_WRITE,
+        SyncStages::COPY,
+        MemoryAccess::COPY_READ,
+    );
+    // The mock may refuse what has no real resources behind it; it is counted all the same.
+    let _ = host.global_barriers(list, &[GlobalBarrier::FULL]);
+    let _ = host.global_barriers(list, &[one_sided]);
+    let _ = host.global_barriers(list, &[narrow]);
+    let buffer = BufferId::new(0x7002, 1);
+    let uav = ResourceState::UnorderedAccess;
+    let _ = host.barriers(list, &[Barrier::buffer(buffer, uav, uav)]);
+    let _ = host.barriers(list, &[Barrier::buffer(buffer, ResourceState::Common, uav)]);
+    let _ = host.fill_buffer(list, &BufferFill::new(buffer, 0, 16, 0));
+    let _ = host.dispatch(list, DispatchArgs::new(1, 1, 1));
+    host.end_command_list(list).expect("end");
+    host.submit(&SubmitDesc::new(&[list])).expect("submit");
+
+    let report = read_frame(&mock, frame);
+    let counts = report.counts;
+    assert_eq!(
+        (
+            counts.full_barriers,
+            counts.one_sided_barriers,
+            counts.narrow_barriers
+        ),
+        (1, 1, 1),
+        "{report:?}"
+    );
+    assert_eq!(
+        (
+            counts.barrier_calls,
+            counts.all_stage_barrier_calls,
+            counts.uav_entries,
+            counts.copies,
+            counts.dispatches
+        ),
+        (2, 1, 1, 1, 1),
+        "{report:?}"
+    );
+    assert_eq!(report.spans, 7, "{report:?}");
+    let line = gpu::format_frame(frame, &report);
+    for part in [
+        "full_barriers=1",
+        "barrier_full x1",
+        "barrier_resource_all_stages x1",
+        "copy x1",
+        "copy:fill x1",
+        "idle_ms=",
+    ] {
+        assert!(line.contains(part), "{part}: {line}");
+    }
+    host.shutdown();
+}
+
+#[test]
+fn every_other_frame_is_untimed_and_a_frame_has_a_span_cap() {
+    let _on = enabled_session(true);
+    configure(3_600_000, true);
+    set_gpu_breakdown(Breakdown::Alternate);
+    let mock = Arc::new(TimestampTestHost::new(true, 1_000_000_000));
+    mock.use_clock();
+    let host: Arc<dyn HostGpu> = Arc::clone(&mock) as Arc<dyn HostGpu>;
+    let timer = GpuTimer::new(&host);
+    on_present();
+    if current_frame() & 1 == 1 {
+        on_present();
+    }
+    let run = |dispatches: u64| {
+        let frame = current_frame();
+        let list = timed_list(&timer, &*host, CommandListKind::Compute);
+        for _ in 0..dispatches {
+            timer
+                .dispatch(&*host, list, false, || Ok(()))
+                .expect("dispatch");
+        }
+        submit_timed(&timer, &*host, list);
+        read_frame(&mock, frame)
+    };
+    let timed = run(gpu::MAX_FRAME_SPANS + 5);
+    assert_eq!(
+        (timed.spans, timed.counts.capped, timed.counts.off),
+        (gpu::MAX_FRAME_SPANS, 5, 0),
+        "{timed:?}"
+    );
+    on_present();
+    let untimed = run(7);
+    assert_eq!(
+        (untimed.spans, untimed.counts.off, untimed.counts.dispatches),
+        (0, 7, 7),
+        "{untimed:?}"
+    );
+    // The bracket is there either way.
+    assert!(untimed.busy_ms > 0.0, "{untimed:?}");
+    timer.destroy(&*host);
+}
+
+#[test]
+fn spans_whose_results_cannot_be_copied_out_are_counted_as_lost() {
+    let _on = enabled_session(true);
+    configure(3_600_000, true);
+    let mock = Arc::new(TimestampTestHost::new(true, 1_000_000_000));
+    let host: Arc<dyn HostGpu> = Arc::clone(&mock) as Arc<dyn HostGpu>;
+    let timer = GpuTimer::new(&host);
+    let dropped = gpu::dropped_spans();
+    on_present();
+    let frame = current_frame();
+    let list = timed_list(&timer, &*host, CommandListKind::Compute);
+    for _ in 0..3 {
+        timer
+            .dispatch(&*host, list, false, || Ok(()))
+            .expect("dispatch");
+    }
+    mock.fail_next_resolve.store(true, Ordering::Release);
+    submit_timed(&timer, &*host, list);
+    let report = read_frame(&mock, frame);
+    assert_eq!((report.spans, report.counts.lost), (0, 3), "{report:?}");
+    assert_eq!(gpu::dropped_spans() - dropped, 3);
+    let line = gpu::format_frame(frame, &report);
+    assert!(line.contains("lost_spans=3"), "{line}");
+    timer.destroy(&*host);
+}
+
+#[test]
+fn present_subscopes_are_exclusive_preserve_the_sum_and_appear_in_the_log_line() {
+    let _on = enabled_session(false);
+    let mut session = Session::new();
+    close(&mut session);
+    let sub_categories = [
+        Category::PresentLock,
+        Category::PresentAcquire,
+        Category::PresentResize,
+        Category::PresentOverlay,
+        Category::PresentRecord,
+        Category::PresentTimestamps,
+        Category::VkPresent,
+        Category::PresentSink,
+        Category::PresentPacer,
+    ];
+    {
+        let _present = scope(Category::Present);
+        pause();
+        for cat in sub_categories {
+            let _inner = scope(cat);
+            pause();
+        }
+    }
+    let frame = close(&mut session).expect("slow");
+    assert_adds_up(&frame);
+    let child_sum: f64 = sub_categories.iter().map(|&c| ms(&frame, c)).sum();
+    assert!(ms(&frame, Category::Present) >= 4.0);
+    assert!(
+        ms(&frame, Category::Present) <= frame.ms - child_sum + 0.5,
+        "nested present scopes must be subtracted from Category::Present"
+    );
+    let line = format_slow_frame(&frame);
+    assert_eq!(line.lines().count(), 1, "{line}");
+    assert!(line.contains(" present="), "{line}");
+    for cat in sub_categories {
+        assert!(ms(&frame, cat) >= 4.0, "{}", cat.name());
+        assert!(
+            line.contains(&format!(" {}=", cat.name())),
+            "missing {} in {line}",
+            cat.name()
+        );
+    }
+}
+
+#[test]
+fn native_present_charges_resize_overlay_record_timestamps_and_vk_present() {
+    use gantry_host_api::command::ScissorRect;
+    use gantry_host_api::resource::{
+        Format, MemoryClass, ResourceState, TextureDesc, TextureUsage,
+    };
+    use gantry_host_api::swapchain::{PresentMode, SurfaceTarget};
+
+    use crate::native_present::tests::harness::StubSwapchainHost;
+    use crate::native_present::{
+        NativeSwapchainPresenter, OverlayAtlasUpdate, OverlayMeshDraw, OverlayMeshFrame,
+        OverlayTextureId, OverlayVertex,
+    };
+
+    let _on = enabled_session(false);
+    let stub = StubSwapchainHost::with_timestamps(true, true, 1_000_000_000);
+    let session_host: Arc<dyn HostGpu> = Arc::new(crate::SessionHostGpu::new(
+        Arc::clone(&stub) as Arc<dyn HostGpu>
+    ));
+    let src = session_host
+        .create_texture(
+            &TextureDesc::texture_2d(
+                640,
+                360,
+                Format::B8G8R8A8Unorm,
+                TextureUsage {
+                    sampled: true,
+                    render_target: true,
+                    copy_source: true,
+                    ..TextureUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Device)
+            .starting_in(ResourceState::Common),
+        )
+        .expect("src texture");
+    let presenter = NativeSwapchainPresenter::new(
+        Arc::clone(&session_host),
+        SurfaceTarget::win32(0x1000, 0x2000),
+        1280,
+        720,
+        PresentMode::Mailbox,
+    )
+    .expect("presenter");
+
+    // Warmup frame leaves a completed timestamp slot ready for the measured frame to harvest.
+    stub.push_timestamp_pair(1_000_000, 2_000_000);
+    presenter
+        .present_texture(src, 640, 360, Format::B8G8R8A8Unorm, ResourceState::Common)
+        .expect("warmup present");
+
+    presenter.request_resize(640, 360);
+    presenter.enqueue_overlay_atlas_updates(vec![OverlayAtlasUpdate::SetFull {
+        id: OverlayTextureId(1),
+        width: 2,
+        height: 2,
+        rgba8: vec![255u8; 16].into(),
+    }]);
+    presenter.set_overlay_mesh_frame(Some(OverlayMeshFrame {
+        generation: 1,
+        screen_size_points: [640.0, 360.0],
+        vertices: vec![
+            OverlayVertex {
+                pos: [0.0, 0.0],
+                uv: [0.0, 0.0],
+                color: [255; 4],
+            },
+            OverlayVertex {
+                pos: [10.0, 0.0],
+                uv: [1.0, 0.0],
+                color: [255; 4],
+            },
+            OverlayVertex {
+                pos: [0.0, 10.0],
+                uv: [0.0, 1.0],
+                color: [255; 4],
+            },
+        ]
+        .into(),
+        indices: vec![0u32, 1, 2].into(),
+        draws: vec![OverlayMeshDraw {
+            texture_id: OverlayTextureId(1),
+            scissor: ScissorRect {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 360,
+            },
+            first_index: 0,
+            index_count: 3,
+            base_vertex: 0,
+        }]
+        .into(),
+    }));
+
+    stub.resize_delay_ms.store(12, Ordering::Release);
+    stub.acquire_delay_ms.store(12, Ordering::Release);
+    stub.map_readback_delay_ms.store(12, Ordering::Release);
+    stub.map_upload_delay_ms.store(12, Ordering::Release);
+    stub.copy_texture_delay_ms.store(12, Ordering::Release);
+    stub.present_delay_ms.store(12, Ordering::Release);
+
+    let mut session = Session::new();
+    close(&mut session);
+    {
+        let _present = scope(Category::Present);
+        presenter
+            .present_texture(src, 640, 360, Format::B8G8R8A8Unorm, ResourceState::Common)
+            .expect("measured present");
+    }
+    let frame = close(&mut session).expect("slow");
+
+    stub.resize_delay_ms.store(0, Ordering::Release);
+    stub.acquire_delay_ms.store(0, Ordering::Release);
+    stub.map_readback_delay_ms.store(0, Ordering::Release);
+    stub.map_upload_delay_ms.store(0, Ordering::Release);
+    stub.copy_texture_delay_ms.store(0, Ordering::Release);
+    stub.present_delay_ms.store(0, Ordering::Release);
+    drop(presenter);
+
+    assert_adds_up(&frame);
+    let expected = [
+        Category::PresentAcquire,
+        Category::PresentResize,
+        Category::PresentTimestamps,
+        Category::PresentOverlay,
+        Category::PresentRecord,
+        Category::VkPresent,
+    ];
+    let child_sum: f64 = expected.iter().map(|&c| ms(&frame, c)).sum();
+    for cat in expected {
+        assert!(ms(&frame, cat) >= 8.0, "{} in {frame:?}", cat.name());
+    }
+    assert!(
+        ms(&frame, Category::Present) <= frame.ms - child_sum + 0.5,
+        "nested present work leaked into residual present: {frame:?}"
+    );
+    let line = format_slow_frame(&frame);
+    for cat in expected {
+        assert!(
+            line.contains(&format!(" {}=", cat.name())),
+            "missing {} in {line}",
+            cat.name()
+        );
+    }
+}
+
+#[test]
+fn waiting_for_the_presenter_lock_is_charged_to_present_lock() {
+    use gantry_host_api::resource::{
+        Format, MemoryClass, ResourceState, TextureDesc, TextureUsage,
+    };
+    use gantry_host_api::swapchain::{PresentMode, SurfaceTarget};
+
+    use crate::native_present::NativeSwapchainPresenter;
+    use crate::native_present::tests::harness::StubSwapchainHost;
+
+    let _on = enabled_session(false);
+    let stub = StubSwapchainHost::new(true);
+    let session_host: Arc<dyn HostGpu> = Arc::new(crate::SessionHostGpu::new(
+        Arc::clone(&stub) as Arc<dyn HostGpu>
+    ));
+    let src = session_host
+        .create_texture(
+            &TextureDesc::texture_2d(
+                640,
+                360,
+                Format::B8G8R8A8Unorm,
+                TextureUsage {
+                    sampled: true,
+                    render_target: true,
+                    copy_source: true,
+                    ..TextureUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Device)
+            .starting_in(ResourceState::Common),
+        )
+        .expect("src texture");
+    let presenter = Arc::new(
+        NativeSwapchainPresenter::new(
+            Arc::clone(&session_host),
+            SurfaceTarget::win32(0x1000, 0x2000),
+            640,
+            360,
+            PresentMode::Mailbox,
+        )
+        .expect("presenter"),
+    );
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    *stub
+        .present_entered
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(entered_tx);
+    stub.present_delay_ms.store(60, Ordering::Release);
+
+    let mut session = Session::new();
+    close(&mut session);
+    let worker = {
+        let presenter = Arc::clone(&presenter);
+        std::thread::spawn(move || {
+            // The test's other thread counts too.
+            IN_TEST_SESSION.set(true);
+            presenter.represent_last_frame().expect("represent");
+        })
+    };
+    entered_rx
+        .recv()
+        .expect("worker entered present holding presenter lock");
+    stub.present_delay_ms.store(0, Ordering::Release);
+    {
+        let _present = scope(Category::Present);
+        presenter
+            .present_texture(src, 640, 360, Format::B8G8R8A8Unorm, ResourceState::Common)
+            .expect("present");
+    }
+    worker.join().expect("worker");
+    let frame = close(&mut session).expect("slow");
+    assert_adds_up(&frame);
+    assert!(
+        ms(&frame, Category::PresentLock) >= 20.0,
+        "expected presenter lock wait: {frame:?}"
+    );
+    assert!(
+        frame.other[Category::VkPresent as usize] >= 40.0,
+        "expected worker HostGpu::present in other_threads: {frame:?}"
+    );
+    assert!(
+        ms(&frame, Category::Present) <= frame.ms - ms(&frame, Category::PresentLock) + 0.5,
+        "lock wait must not remain in residual present: {frame:?}"
+    );
+    let line = format_slow_frame(&frame);
+    assert!(line.contains(" present_lock="), "{line}");
+    assert!(line.contains(" vk_present="), "{line}");
+}
+
+#[test]
+fn frame_sink_and_pacer_notifications_are_charged_to_their_categories() {
+    use crate::dxgi::FrameSink;
+    use crate::frame_pacer::{FramePacer, PacerClock};
+
+    struct StepClock(AtomicU64);
+
+    impl PacerClock for StepClock {
+        fn now_us(&self) -> u64 {
+            self.0.load(Ordering::Acquire)
+        }
+
+        fn sleep(&self, duration: Duration) {
+            let us = u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
+            self.0.fetch_add(us, Ordering::AcqRel);
+        }
+
+        fn uses_real_condvar(&self) -> bool {
+            false
+        }
+
+        fn supports_background_timer(&self) -> bool {
+            false
+        }
+    }
+
+    let _on = enabled_session(false);
+    let sink = FrameSink::new();
+    sink.set_present_observer(Some(Arc::new(|_, _| sleep(Duration::from_millis(12)))));
+
+    let clock = Arc::new(StepClock(AtomicU64::new(100)));
+    let pacer = FramePacer::with_clock(
+        Arc::clone(&clock) as Arc<dyn PacerClock>,
+        Some(Arc::new(|_| sleep(Duration::from_millis(12)))),
+    );
+    pacer.schedule_frame_event_for(0, 10, 0x1234);
+    clock.0.store(200, Ordering::Release);
+
+    let mut session = Session::new();
+    close(&mut session);
+    {
+        let _present = scope(Category::Present);
+        sink.advance_without_readback();
+    }
+    pacer.record_present(1);
+    let frame = close(&mut session).expect("slow");
+
+    assert_adds_up(&frame);
+    assert!(ms(&frame, Category::PresentSink) >= 8.0, "{frame:?}");
+    assert!(ms(&frame, Category::PresentPacer) >= 8.0, "{frame:?}");
+    assert!(
+        ms(&frame, Category::Present)
+            <= frame.ms - ms(&frame, Category::PresentSink) - ms(&frame, Category::PresentPacer)
+                + 0.5,
+        "sink and pacer notifications must not remain in residual present: {frame:?}"
+    );
+    let line = format_slow_frame(&frame);
+    assert!(line.contains(" present_sink="), "{line}");
+    assert!(line.contains(" present_pacer="), "{line}");
 }

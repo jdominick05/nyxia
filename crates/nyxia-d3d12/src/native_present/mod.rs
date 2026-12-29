@@ -32,7 +32,7 @@ mod present;
 mod shaders;
 mod swapchain;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use mesh_overlay::OverlayMeshCompositorState;
 pub use mesh_overlay::{
