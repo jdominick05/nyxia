@@ -504,7 +504,7 @@ mod usage_journal_tests {
         let saver = UsageJournalSaver::with_intervals(
             path.clone(),
             Arc::clone(&journal),
-            Duration::from_secs(30),
+            Duration::from_secs(3600),
             Duration::from_millis(50),
             |_| {},
         );
@@ -512,14 +512,16 @@ mod usage_journal_tests {
         assert!(journal.record_bind(key(42), UsageStage::Compute));
         journal.notify_urgent_flush();
 
-        let deadline = started + Duration::from_secs(2);
+        // Far above what a write takes even on a busy machine, far below the interval.
+        let limit = Duration::from_secs(20);
+        let deadline = started + limit;
         while journal.slow_demand_flushes() == 0 && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(journal.slow_demand_flushes(), 1);
         assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "urgent slow-demand flush must complete well before the 30s periodic interval"
+            started.elapsed() < limit,
+            "urgent slow-demand flush must complete well before the periodic interval"
         );
         let decoded = nyxia_d3d12::decode_usage_file(&fs::read(&path).unwrap())
             .expect("saved file must stay valid pipeline_usage.bin v2 format");
