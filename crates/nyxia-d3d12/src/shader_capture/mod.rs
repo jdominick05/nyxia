@@ -22,7 +22,8 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 pub use pipeline_replay::{
-    PipelineReplayDevice, PipelineReplayOptions, PipelineReplayReport, PipelineRequest,
+    PipelineRefusedPair, PipelineReplayDevice, PipelineReplayOptions, PipelineReplayReport,
+    PipelineRequest,
 };
 pub use rebuild::{
     RebuildCacheWritten, RebuildCaptureInfo, RebuildEntry, RebuildError, RebuildGate,

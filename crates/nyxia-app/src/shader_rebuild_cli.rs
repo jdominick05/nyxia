@@ -9,6 +9,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 mod pipelines;
 
@@ -165,6 +166,9 @@ struct ReportJson {
     totals: CountsJson,
     buckets: BTreeMap<String, CountsJson>,
     spirv_val: String,
+    /// Modules this run handed to spirv-val.
+    #[serde(default)]
+    spirv_val_modules: u64,
     cache: Option<CacheJson>,
     cache_over_size_limit: bool,
     elapsed_ms: u64,
@@ -327,6 +331,7 @@ fn to_json(report: &RebuildReport, spirv_val: &str) -> ReportJson {
         totals,
         buckets,
         spirv_val: spirv_val.to_owned(),
+        spirv_val_modules: 0,
         cache: report.cache.map(|c| CacheJson {
             entries: c.entries,
             bytes: c.bytes,
@@ -571,7 +576,11 @@ fn render_text(report: &ReportJson) -> String {
     if let Some(section) = &report.pipeline_shaders {
         pipelines::render(&mut out, section);
     }
-    let _ = writeln!(out, "spirv-val: {}", report.spirv_val);
+    let _ = writeln!(
+        out,
+        "spirv-val: {} ({} modules checked)",
+        report.spirv_val, report.spirv_val_modules
+    );
     match &report.cache {
         Some(cache) => {
             let _ = writeln!(
@@ -721,6 +730,11 @@ pub(crate) fn run_shader_rebuild_cli(dir: &Path, cli: &RebuildCliOptions<'_>) ->
             .as_ref()
             .is_none_or(|base| compare(base, &to_json(report, spirv_val)).lost() == 0)
     };
+    let checked = AtomicU64::new(0);
+    let validate = |words: &[u32]| {
+        checked.fetch_add(1, Ordering::Relaxed);
+        run_spirv_val_on_words(words)
+    };
     let options = RebuildOptions {
         jobs: cli.jobs,
         variants: RebuildVariants {
@@ -730,7 +744,7 @@ pub(crate) fn run_shader_rebuild_cli(dir: &Path, cli: &RebuildCliOptions<'_>) ->
         output: cli.output,
         overwrite: cli.overwrite,
         validator: if val_available {
-            Some(&run_spirv_val_on_words)
+            Some(&validate)
         } else {
             None
         },
@@ -740,7 +754,8 @@ pub(crate) fn run_shader_rebuild_cli(dir: &Path, cli: &RebuildCliOptions<'_>) ->
         pipelines: cli.pipelines,
     };
     let report = rebuild_shader_cache(dir, &options)?;
-    let json = to_json(&report, spirv_val);
+    let mut json = to_json(&report, spirv_val);
+    json.spirv_val_modules = checked.load(Ordering::Relaxed);
     let mut text = render_text(&json);
     if !cli.only.is_empty() {
         text.push_str(&render_selected(&report));

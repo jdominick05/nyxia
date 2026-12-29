@@ -98,6 +98,16 @@ pub struct PipelineRequest {
     pub window: Vec<String>,
 }
 
+/// A stage pair that pipeline creation refuses although both stages translate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PipelineRefusedPair {
+    pub producer_digest: [u8; 32],
+    pub pixel_digest: [u8; 32],
+    pub reason: &'static str,
+    /// Captured pipelines that name the pair.
+    pub pipelines: u64,
+}
+
 /// Result of replaying the captured pipelines.
 #[derive(Clone, Debug, Default)]
 pub struct PipelineReplayReport {
@@ -128,6 +138,8 @@ pub struct PipelineReplayReport {
     pub device: PipelineReplayDevice,
     /// Distinct requests, ordered by key.
     pub requests: Vec<PipelineRequest>,
+    /// Pairs that fail the linkage check, ordered by digests.
+    pub refused_pairs: Vec<PipelineRefusedPair>,
 }
 
 /// What one translation of a key gave.
@@ -176,6 +188,8 @@ struct Replay<'a> {
     panicked: AtomicU64,
     env_mismatch: AtomicU64,
     done: AtomicUsize,
+    /// Refused pairs: reason and number of pipelines, by producer and pixel digest.
+    refused: Mutex<BTreeMap<([u8; 32], [u8; 32]), (&'static str, u64)>>,
 }
 
 /// The most common value, ties going to the smallest encoding.
@@ -431,13 +445,29 @@ impl Replay<'_> {
                 _ => None,
             }
         });
-        if retry_force || retry_pw.is_some() {
+        let retried = (retry_force || retry_pw.is_some()).then(|| {
             let options = ShaderCompileOptions {
                 force_sampler_table: has_table || retry_force,
                 param_widths: retry_pw.or(initial_pw),
                 ..base
             };
-            self.request(pixel, root_sig, options, approximate);
+            self.request(pixel, root_sig, options, approximate)
+        });
+        // Pipeline creation checks the pair after both stages have translated.
+        let translated = retried
+            .as_ref()
+            .or(pixel_first.as_ref())
+            .and_then(|s| s.outcome.get())
+            .is_some_and(Outcome::compiled);
+        if translated
+            && let Err(err) = crate::nobc_fssm::check_stage_link(producer.bytes, pixel.bytes)
+        {
+            let reason = crate::trace::classify_shader_bridge_error(&err).1;
+            let mut refused = lock(&self.refused);
+            let entry = refused
+                .entry((producer.digest, pixel.digest))
+                .or_insert((reason, 0));
+            entry.1 += 1;
         }
     }
 
@@ -527,6 +557,7 @@ pub(super) fn replay_pipelines(
         panicked: AtomicU64::new(0),
         env_mismatch: AtomicU64::new(0),
         done: AtomicUsize::new(0),
+        refused: Mutex::new(BTreeMap::new()),
     };
     let next = AtomicUsize::new(0);
     std::thread::scope(|scope| -> io::Result<()> {
@@ -578,6 +609,23 @@ pub(super) fn replay_pipelines(
         launch_keys_reproduced: launch_keys.keys().filter(|k| slots.contains_key(k)).count() as u64,
         device: state.device,
         requests: Vec::new(),
+        refused_pairs: state
+            .refused
+            .into_inner()
+            .unwrap_or_else(|p| p.into_inner())
+            .into_iter()
+            .filter(|((producer, pixel), _)| {
+                selected(options.only, producer) || selected(options.only, pixel)
+            })
+            .map(
+                |((producer_digest, pixel_digest), (reason, pipelines))| PipelineRefusedPair {
+                    producer_digest,
+                    pixel_digest,
+                    reason,
+                    pipelines,
+                },
+            )
+            .collect(),
     };
     report.requests = slots
         .into_iter()

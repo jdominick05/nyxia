@@ -49,6 +49,14 @@ pub(super) struct ReasonJson {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct RefusedPairJson {
+    pub(super) producer: String,
+    pub(super) pixel: String,
+    pub(super) reason: String,
+    pub(super) pipelines: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct PipelineShadersJson {
     pub(super) pipelines: u64,
     pub(super) range_start: u64,
@@ -74,6 +82,9 @@ pub(super) struct PipelineShadersJson {
     pub(super) reasons: Vec<ReasonJson>,
     pub(super) largest: Vec<RequestJson>,
     pub(super) requests: Vec<RequestJson>,
+    /// Stage pairs that translate but that pipeline creation refuses.
+    #[serde(default)]
+    pub(super) refused_pairs: Vec<RefusedPairJson>,
 }
 
 /// The reason without the numbers of its `0x..` offsets and words.
@@ -235,6 +246,16 @@ pub(super) fn to_json(report: &PipelineReplayReport) -> PipelineShadersJson {
         reasons,
         largest: largest.into_iter().take(TOP_LIMIT).cloned().collect(),
         requests,
+        refused_pairs: report
+            .refused_pairs
+            .iter()
+            .map(|p| RefusedPairJson {
+                producer: hex(&p.producer_digest),
+                pixel: hex(&p.pixel_digest),
+                reason: p.reason.to_owned(),
+                pipelines: p.pipelines,
+            })
+            .collect(),
     }
 }
 
@@ -313,6 +334,18 @@ pub(super) fn render(out: &mut String, p: &PipelineShadersJson) {
             )
         });
     }
+    if !p.refused_pairs.is_empty() {
+        out.push_str("  Refused stage pairs (producer pixel pipelines reason):\n");
+        list(out, &p.refused_pairs, |r| {
+            format!(
+                "{} {} {}: {}",
+                short(&r.producer),
+                short(&r.pixel),
+                r.pipelines,
+                r.reason
+            )
+        });
+    }
     let line = |r: &RequestJson| {
         format!(
             "{} {} {} {} words={}{}",
@@ -368,7 +401,8 @@ pub(super) fn render_selected(out: &mut String, report: &PipelineReplayReport) {
 mod tests {
     use nyxia_d3d12::shader::TranslatorBucket;
     use nyxia_d3d12::shader_capture::{
-        PipelineReplayDevice, PipelineReplayReport, PipelineRequest, RebuildStatus,
+        PipelineRefusedPair, PipelineReplayDevice, PipelineReplayReport, PipelineRequest,
+        RebuildStatus,
     };
 
     use super::{cause, render, to_json};
@@ -430,6 +464,22 @@ mod tests {
         render(&mut text, &section);
         assert!(text.contains("refused at 0x_"), "{text}");
         assert!(text.contains("Largest:"), "{text}");
+        assert!(!text.contains("Refused stage pairs"), "{text}");
+
+        let report = PipelineReplayReport {
+            refused_pairs: vec![PipelineRefusedPair {
+                producer_digest: [1; 32],
+                pixel_digest: [2; 32],
+                reason: "pair refused",
+                pipelines: 3,
+            }],
+            ..PipelineReplayReport::default()
+        };
+        let section = to_json(&report);
+        assert_eq!(section.refused_pairs[0].pipelines, 3);
+        let mut text = String::new();
+        render(&mut text, &section);
+        assert!(text.contains("3: pair refused"), "{text}");
     }
 
     #[test]

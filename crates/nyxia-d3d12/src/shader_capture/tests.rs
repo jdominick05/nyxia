@@ -117,19 +117,36 @@ fn sm5_compute() -> Vec<u8> {
 }
 
 fn nobc_compute(isa_words: &[u32]) -> Vec<u8> {
-    let isa: Vec<u8> = isa_words.iter().flat_map(|w| w.to_le_bytes()).collect();
     // Compute stages carry their `NUM_THREAD_X` in the header, so it extends to 0x140 bytes.
-    let code_off = 0x140;
+    nobc_shader(3, 0x140, isa_words, |fssm| {
+        fssm[0x13C..0x140].copy_from_slice(&1u32.to_le_bytes());
+    })
+}
+
+/// A pixel shader that only ends, with one input in its linkage table.
+fn nobc_pixel_with_input() -> Vec<u8> {
+    nobc_shader(0, 0x2c0, &NOBC_NOP, |fssm| {
+        fssm[0x138..0x140].copy_from_slice(&[6, 0, 0xF, 0, 0, 0, 0, 2]);
+    })
+}
+
+fn nobc_shader(
+    kind: u32,
+    code_off: usize,
+    isa_words: &[u32],
+    header: impl FnOnce(&mut [u8]),
+) -> Vec<u8> {
+    let isa: Vec<u8> = isa_words.iter().flat_map(|w| w.to_le_bytes()).collect();
     let code_end = code_off + isa.len();
     let mut fssm = vec![0u8; code_end];
     fssm[0x00..0x04].copy_from_slice(&crate::nobc_fssm::FSSM_MAGIC);
     fssm[0x04..0x08].copy_from_slice(&crate::nobc_fssm::FSSM_VERSION.to_le_bytes());
     fssm[0x08..0x0C].copy_from_slice(&((code_end - 16) as u32).to_le_bytes());
-    fssm[0x10..0x14].copy_from_slice(&3u32.to_le_bytes());
+    fssm[0x10..0x14].copy_from_slice(&kind.to_le_bytes());
     fssm[0xC0..0xC4].copy_from_slice(&(code_off as u32).to_le_bytes());
     fssm[0xC8..0xCC].copy_from_slice(&(isa.len() as u32).to_le_bytes());
     fssm[0xE8..0xEC].copy_from_slice(&(code_end as u32).to_le_bytes());
-    fssm[0x13C..0x140].copy_from_slice(&1u32.to_le_bytes());
+    header(&mut fssm);
     fssm[code_off..].copy_from_slice(&isa);
     let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
     enc.write_all(&fssm).expect("zlib write");
@@ -1405,6 +1422,7 @@ fn a_replayed_pipeline_asks_for_the_keys_the_live_path_asks_for() {
     assert_eq!((replay.unique_shaders, replay.new_shaders), (3, 0));
     assert_eq!((replay.launch_keys, replay.launch_keys_reproduced), (3, 3));
     assert_eq!(replay.requests.len(), 3);
+    assert_eq!(replay.refused_pairs, Vec::new());
     for request in &replay.requests {
         assert!(request.requested && !request.approximate, "{request:?}");
         assert_eq!(request.status, RebuildStatus::Compiled, "{request:?}");
@@ -1651,4 +1669,38 @@ fn replay_options_follow_the_capture_and_count_each_dissenter_once() {
     crafted_segment(&captured, &flipped, &[]);
     let replay = replayed(&captured, None);
     assert_eq!((replay.env_mismatch, replay.requests.len()), (1, 0));
+}
+
+#[test]
+fn a_pair_that_pipeline_creation_refuses_is_reported_apart() {
+    let dir = TempDir::new("replay-refused-pair");
+    let captured = dir.0.join("captured");
+    let (live, capture) = capturing_cache(&captured);
+    let pixel = nobc_pixel_with_input();
+    // The pixel shader takes an input from a header table, and the vertex shader has none.
+    for _ in 0..2 {
+        live.record_pipeline(
+            CapturePipelineKind::Graphics,
+            &triangle_root_sig(),
+            &[
+                (ShaderStage::Vertex, DXIL_VS),
+                (ShaderStage::Fragment, &pixel),
+            ],
+        );
+    }
+    capture.flush();
+
+    let replay = replayed(&captured, None);
+    for request in &replay.requests {
+        assert_eq!(request.status, RebuildStatus::Compiled, "{request:?}");
+    }
+    assert_eq!(replay.refused_pairs.len(), 1);
+    let refused = &replay.refused_pairs[0];
+    assert_eq!(refused.producer_digest, *blake3::hash(DXIL_VS).as_bytes());
+    assert_eq!(refused.pixel_digest, *blake3::hash(&pixel).as_bytes());
+    assert_eq!(
+        refused.reason,
+        "NOBC FSSM pixel inputs need a NOBC FSSM producer"
+    );
+    assert_eq!(refused.pipelines, 1);
 }
