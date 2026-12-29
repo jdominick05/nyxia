@@ -76,6 +76,25 @@ impl NyxiaApp {
                     }
                 }
             });
+            ui.add_space(6.0);
+            ui.label(
+                theme::text_caption(
+                    "Running titles do not use the upscaler yet. These settings apply to the 3D \
+                     demo and the Capability Bench, which use Nyxia's own filter.",
+                )
+                .color(palette.text_muted),
+            );
+            if !self.deterministic
+                && let Some(reason) = self.ffx_probe.refusal_reason()
+            {
+                ui.add_space(4.0);
+                ui.label(
+                    theme::text_caption(format!(
+                        "Refused fidelityfx/ library ({reason}); falling back to Nyxia's own filter."
+                    ))
+                    .color(palette.danger),
+                );
+            }
         });
 
         ui.add_space(18.0);
@@ -89,7 +108,7 @@ impl NyxiaApp {
                     .color(palette.text_primary),
             );
             ui.label(
-                theme::text_caption("Select temporal upscaling pipeline for title presentation")
+                theme::text_caption("Upscaler for the 3D demo and the Capability Bench")
                     .color(palette.text_muted),
             );
             ui.add_space(6.0);
@@ -122,10 +141,8 @@ impl NyxiaApp {
                     .color(palette.text_primary),
             );
             ui.label(
-                theme::text_caption(
-                    "Internal render resolution ratio before spatial/temporal upscale",
-                )
-                .color(palette.text_muted),
+                theme::text_caption("Internal render resolution ratio before the upscale")
+                    .color(palette.text_muted),
             );
             ui.add_space(6.0);
             theme::segmented_frame(palette).show(ui, |ui| {
@@ -156,7 +173,7 @@ impl NyxiaApp {
                 ui,
                 palette,
                 "RCAS sharpness",
-                "Post-upscale contrast adaptive sharpening strength",
+                "Sharpening strength after the upscale",
                 210.0,
                 |ui| {
                     if ui
@@ -180,8 +197,8 @@ impl NyxiaApp {
             setting_row(
                 ui,
                 palette,
-                "FSR 3.1.5 optical flow frame generation",
-                "Generate intermediate frames via FidelityFX optical flow when supported",
+                "Frame generation",
+                "Used by the Capability Bench only, with Nyxia's own filter",
                 56.0,
                 |ui| {
                     if theme::toggle_switch(ui, &mut self.config.frame_gen_enabled, palette)

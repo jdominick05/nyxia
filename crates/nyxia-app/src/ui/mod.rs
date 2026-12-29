@@ -121,7 +121,7 @@ impl SettingsSection {
                 "Select the Gantry Vulkan 1.3 GPU adapter and run validation self-tests."
             }
             Self::Upscaling => {
-                "Configure FidelityFX SDK upscaling backend, quality preset, sharpness, and frame pacing."
+                "Configure frame pacing and demo/benchmark upscaling (title sessions do not use the upscaler yet; fallback uses Nyxia's own filter)."
             }
             Self::ShaderCache => {
                 "Manage persistent SPIR-V shader and Vulkan pipeline caches stored on disk."

@@ -455,16 +455,21 @@ pub struct NyxiaConfig {
     /// Enable Vulkan validation layers for GUI-launched sessions (off by default for performance).
     #[serde(default)]
     pub vulkan_validation: bool,
-    /// Active temporal upscaling backend.
+    /// Selected upscaling backend preset (currently used only by the 3D demo
+    /// and Capability Bench; live title sessions do not use the upscaler yet,
+    /// and FSR selections currently run Nyxia's own built-in filter).
     #[serde(default)]
     pub upscaler_backend: UpscalerBackend,
-    /// Active temporal upscaling quality preset.
+    /// Selected upscaling quality preset (3D demo and Capability Bench only;
+    /// not used by live title sessions yet).
     #[serde(default)]
     pub upscaler_quality: UpscalerQuality,
-    /// Contrast-preserving sharpness (`0.0..=1.0`).
+    /// Contrast-preserving sharpness (`0.0..=1.0`) for Nyxia's built-in filter
+    /// in the 3D demo and Capability Bench.
     #[serde(default = "default_sharpness")]
     pub upscaler_sharpness: f32,
-    /// Enable FSR 3.1.5 Frame Generation when available.
+    /// Saved frame generation preference for future FidelityFX SDK wiring (not
+    /// yet used by live title sessions).
     #[serde(default)]
     pub frame_gen_enabled: bool,
     /// Interactive viewport frame-pacing mode.

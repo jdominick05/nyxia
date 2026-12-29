@@ -1851,6 +1851,13 @@ fn render_graphics_page(
                 .strong()
                 .color(dark.text_primary),
         );
+        ui.add_space(2.0);
+        ui.label(
+            theme::text_caption(
+                "For the 3D demo and the Capability Bench; running titles do not use it yet",
+            )
+            .color(dark.text_muted),
+        );
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);

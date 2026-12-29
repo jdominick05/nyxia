@@ -1,15 +1,37 @@
 #![allow(dead_code)]
 
-//! Clean-room dynamic FFI loader for the public MIT **AMD FidelityFX SDK 2.x** C ABI.
+//! Clean-room dynamic FFI loader for the **AMD FidelityFX SDK 2.4** Vulkan C ABI.
 //!
-//! Defines the `#[repr(C)]` C ABI types, constants, and function pointer
-//! signatures (`ffxCreateContext`, `ffxDestroyContext`, `ffxConfigure`,
-//! `ffxQuery`, `ffxDispatch`) and provides a safe RAII [`FidelityFxLibrary`]
-//! loader using `LoadLibraryW`/`GetProcAddress`/`FreeLibrary` on Windows and
-//! `dlopen`/`dlsym`/`dlclose` on Unix.
+//! Defines `#[repr(C)]` Rust bindings matching the public C ABI headers
+//! (`ffxCreateContext`, `ffxDestroyContext`, `ffxConfigure`, `ffxQuery`,
+//! `ffxDispatch`) and loads verified runtime libraries through
+//! [`nyxia_os::SignedLibraryLoader`]:
+//!
+//! - **Library scope:** Probes only the fixed `fidelityfx/` directory next to
+//!   the running executable by full path, never via the OS search path or the
+//!   current working directory.
+//! - **Windows verification:** `nyxia-os` validates path containment, checks
+//!   the Authenticode signature via `WinVerifyTrust`, confirms the signing
+//!   certificate belongs to AMD (`Advanced Micro Devices, Inc.`), and loads via
+//!   `LoadLibraryExW` with `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+//!   LOAD_LIBRARY_SEARCH_SYSTEM32`.
+//! - **Linux and macOS:** AMD FidelityFX SDK 2.4 does not distribute native
+//!   Linux or macOS shared libraries; `nyxia-os` reports an unsupported
+//!   platform so Nyxia uses its own built-in filter.
+//! - **License distinction:** In the AMD FidelityFX SDK license file, the SDK
+//!   headers and API sources are under the MIT License, whereas the prebuilt
+//!   signed runtime DLLs fall under the default license of that file (free
+//!   redistribution in binary form with required notices, no reverse
+//!   engineering, decompilation, or disassembly). Nyxia neither bundles nor
+//!   downloads these DLLs.
+//! - **No dispatch yet:** Loading and version querying here do not wire
+//!   `ffxDispatch` into live title sessions; upscaling still runs Nyxia's own
+//!   built-in filter.
 
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
+
+use nyxia_os::{LibraryLoadError, LoadedLibrary, SignedLibraryLoader};
 
 /// Opaque FidelityFX SDK 2.x context handle (`ffxContext`).
 pub type FfxContext = *mut c_void;
@@ -335,39 +357,72 @@ pub type PfnFfxQuery =
 pub type PfnFfxDispatch =
     unsafe extern "C" fn(context: *mut FfxContext, desc: *const FfxApiHeader) -> FfxApiReturnCode;
 
-/// Portable FidelityFX SDK 2.x / legacy FSR 3 library filenames probed at runtime.
+/// Fixed subdirectory name next to the executable searched for signed SDK 2.4 Vulkan DLLs.
+pub const FIDELITYFX_SUBDIR: &str = "fidelityfx";
+
+/// AMD FidelityFX SDK 2.4 Vulkan loader DLL exporting the five C ABI entry points.
+pub const FIDELITYFX_LOADER_FILENAME: &str = "amd_fidelityfx_loader_vk.dll";
+
+/// AMD FidelityFX SDK 2.4 Vulkan upscaler effect provider DLL.
+pub const FIDELITYFX_UPSCALER_FILENAME: &str = "amd_fidelityfx_upscaler_vk.dll";
+
+/// AMD FidelityFX SDK 2.4 Vulkan frame-generation effect provider DLL.
+pub const FIDELITYFX_FRAMEGEN_FILENAME: &str = "amd_fidelityfx_framegeneration_vk.dll";
+
+/// Signed AMD FidelityFX SDK 2.4 Vulkan runtime DLL filenames recognized in `fidelityfx/`.
 pub const FIDELITYFX_LIBRARY_FILENAMES: &[&str] = &[
-    "amd_fidelityfx_vk_x64.dll",
-    "amd_fidelityfx_vk_loader_x64.dll",
-    "amd_fidelityfx_upscaler_dx12.dll",
-    "ffx_fsr3upscaler_x64.dll",
-    "libamd_fidelityfx_vk.so",
+    FIDELITYFX_LOADER_FILENAME,
+    FIDELITYFX_UPSCALER_FILENAME,
+    FIDELITYFX_FRAMEGEN_FILENAME,
+];
+
+/// Accepted Authenticode certificate subject organization / common names for AMD.
+pub const FIDELITYFX_EXPECTED_SIGNERS: &[&str] = &[
+    "Advanced Micro Devices, Inc.",
+    "Advanced Micro Devices Inc.",
 ];
 
 const MAX_SDK_VERSIONS: usize = 32;
 
-/// Structured result from probing and dynamically loading a FidelityFX library.
+/// Return the fixed `<exe_dir>/fidelityfx` folder next to the running binary.
+///
+/// Never consults the current working directory or `PATH`.
+#[must_use]
+pub fn default_fidelityfx_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|parent| parent.join(FIDELITYFX_SUBDIR)))
+}
+
+/// Structured result from probing and verifying FidelityFX SDK 2.4 Vulkan libraries.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FfxLibraryProbe {
-    /// Path to the candidate library file if one was found on disk.
+    /// Full path to the examined loader or candidate DLL, if one was present or requested.
     pub library_path: Option<PathBuf>,
-    /// True if all five FidelityFX SDK 2.x entry points resolved.
+    /// True if the verified loader DLL resolved all five SDK 2.x C ABI entry points.
     pub api_2x_symbols_loaded: bool,
-    /// True if legacy FSR 3.x C symbols (`ffxFsr3UpscalerContextCreate`) resolved.
-    pub legacy_fsr3_symbols_loaded: bool,
+    /// True if `amd_fidelityfx_upscaler_vk.dll` was verified inside `fidelityfx/`.
+    pub upscaler_dll_verified: bool,
+    /// True if `amd_fidelityfx_framegeneration_vk.dll` was verified inside `fidelityfx/`.
+    pub framegen_dll_verified: bool,
     /// True if `ffxQuery` reported at least one Upscale effect version.
     pub has_upscale_versions: bool,
     /// True if `ffxQuery` reported at least one Frame Generation effect version.
     pub has_framegen_versions: bool,
     /// Live SDK version strings returned by `ffxQuery` (`FFX_API_DESC_TYPE_GETVERSIONS`).
     pub sdk_versions: Vec<String>,
-    /// Human-readable load or symbol resolution error, if any.
+    /// Host OS label when the platform does not have signed SDK 2.4 runtime DLLs.
+    pub unsupported_platform: Option<&'static str>,
+    /// Human-readable refusal or load/symbol diagnostic, if any.
     pub load_error: Option<String>,
 }
 
-/// Safe RAII wrapper around a dynamically loaded FidelityFX SDK 2.x shared library.
+/// Safe RAII wrapper around a verified AMD FidelityFX SDK 2.4 Vulkan loader library
+/// and any preloaded companion effect provider DLLs from `fidelityfx/`.
 pub struct FidelityFxLibrary {
-    handle: *mut c_void,
+    // Declared first so the loader drops before preloaded companion effect DLLs.
+    _loader: Box<dyn LoadedLibrary>,
+    _companions: Vec<Box<dyn LoadedLibrary>>,
     /// Resolved `ffxCreateContext` symbol, if present.
     pub ffx_create_context: Option<PfnFfxCreateContext>,
     /// Resolved `ffxDestroyContext` symbol, if present.
@@ -378,35 +433,13 @@ pub struct FidelityFxLibrary {
     pub ffx_query: Option<PfnFfxQuery>,
     /// Resolved `ffxDispatch` symbol, if present.
     pub ffx_dispatch: Option<PfnFfxDispatch>,
-    /// True if legacy FSR 3 upscaler symbols were resolved.
-    pub has_legacy_fsr3: bool,
-}
-
-// SAFETY: The OS module handle (`HMODULE` / `dlopen` handle) and resolved
-// `extern "C"` function pointers are process-wide immutable addresses.
-unsafe impl Send for FidelityFxLibrary {}
-// SAFETY: `FidelityFxLibrary` only exposes immutable function pointers and frees
-// its handle solely in `Drop` when the last owner drops it.
-unsafe impl Sync for FidelityFxLibrary {}
-
-impl Drop for FidelityFxLibrary {
-    fn drop(&mut self) {
-        if !self.handle.is_null() {
-            // SAFETY: `self.handle` was returned by `LoadLibraryW` or `dlopen`
-            // and is freed exactly once when `FidelityFxLibrary` drops.
-            unsafe {
-                platform::close_library(self.handle);
-            }
-            self.handle = std::ptr::null_mut();
-        }
-    }
 }
 
 impl std::fmt::Debug for FidelityFxLibrary {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FidelityFxLibrary")
             .field("api_2x_ready", &self.has_all_2x_symbols())
-            .field("has_legacy_fsr3", &self.has_legacy_fsr3)
+            .field("companion_count", &self._companions.len())
             .finish()
     }
 }
@@ -502,198 +535,285 @@ impl FidelityFxLibrary {
     }
 }
 
-/// Probe `dirs` for a FidelityFX dynamic library, attempt to load it, resolve
-/// symbols, and query live SDK versions without ever panicking.
+/// Probe the fixed `fidelityfx_dir` for AMD FidelityFX SDK 2.4 Vulkan DLLs
+/// using the host platform's default [`SignedLibraryLoader`].
 ///
-/// If an existing candidate file fails to load (e.g. a foreign-platform or
-/// corrupt stub), probing continues across remaining filenames and directories
-/// before falling back to the first recorded load diagnostic.
+/// Refuses relative directories, files outside `fidelityfx_dir`, unsigned or
+/// untrusted files, foreign signers, and unsupported platforms (Linux/macOS),
+/// returning `(None, probe)` with a clear diagnostic so callers fall back to
+/// Nyxia's own filter without panicking.
 #[must_use]
-pub fn probe_and_load_fidelityfx(dirs: &[PathBuf]) -> (Option<FidelityFxLibrary>, FfxLibraryProbe) {
-    let mut first_failure: Option<FfxLibraryProbe> = None;
-    for dir in dirs {
-        for filename in FIDELITYFX_LIBRARY_FILENAMES {
-            let candidate = dir.join(filename);
-            if candidate.is_file() {
-                let (lib, probe) = probe_library_file(&candidate);
-                if lib.is_some()
-                    && (probe.api_2x_symbols_loaded || probe.legacy_fsr3_symbols_loaded)
-                {
-                    return (lib, probe);
-                }
-                if first_failure.is_none() {
-                    first_failure = Some(probe);
-                }
+pub fn probe_and_load_fidelityfx(
+    fidelityfx_dir: &Path,
+) -> (Option<FidelityFxLibrary>, FfxLibraryProbe) {
+    let loader = nyxia_os::default_signed_library_loader();
+    probe_and_load_fidelityfx_with(fidelityfx_dir, loader.as_ref())
+}
+
+/// Probe the fixed `fidelityfx_dir` using an explicit [`SignedLibraryLoader`].
+#[must_use]
+pub fn probe_and_load_fidelityfx_with(
+    fidelityfx_dir: &Path,
+    loader: &dyn SignedLibraryLoader,
+) -> (Option<FidelityFxLibrary>, FfxLibraryProbe) {
+    if !fidelityfx_dir.is_absolute() {
+        return (
+            None,
+            FfxLibraryProbe {
+                load_error: Some(LibraryLoadError::RelativeDirectory.to_string()),
+                ..FfxLibraryProbe::default()
+            },
+        );
+    }
+
+    if let Some(platform) = loader.unsupported_platform() {
+        return (
+            None,
+            FfxLibraryProbe {
+                unsupported_platform: Some(platform),
+                ..FfxLibraryProbe::default()
+            },
+        );
+    }
+
+    let loader_path = fidelityfx_dir.join(FIDELITYFX_LOADER_FILENAME);
+    let upscaler_path = fidelityfx_dir.join(FIDELITYFX_UPSCALER_FILENAME);
+    let framegen_path = fidelityfx_dir.join(FIDELITYFX_FRAMEGEN_FILENAME);
+
+    let loader_present = std::fs::symlink_metadata(&loader_path).is_ok();
+    let upscaler_present = std::fs::symlink_metadata(&upscaler_path).is_ok();
+    let framegen_present = std::fs::symlink_metadata(&framegen_path).is_ok();
+
+    if !loader_present && !upscaler_present && !framegen_present {
+        return (None, FfxLibraryProbe::default());
+    }
+
+    // Verify every present SDK 2.4 Vulkan DLL before loading any module so an
+    // unsigned or foreign companion DLL can never be picked up by the loader.
+    for (present, path) in [
+        (loader_present, &loader_path),
+        (upscaler_present, &upscaler_path),
+        (framegen_present, &framegen_path),
+    ] {
+        if present
+            && let Err(err) =
+                loader.verify_in_dir(fidelityfx_dir, path, FIDELITYFX_EXPECTED_SIGNERS)
+        {
+            return (None, probe_from_load_error(path, err));
+        }
+    }
+
+    if !loader_present {
+        let seen_path = if upscaler_present {
+            upscaler_path
+        } else {
+            framegen_path
+        };
+        return (
+            None,
+            FfxLibraryProbe {
+                library_path: Some(seen_path),
+                load_error: Some(format!(
+                    "{FIDELITYFX_LOADER_FILENAME} is missing from {FIDELITYFX_SUBDIR}/ \
+                     (required by FidelityFX SDK 2.4 alongside effect DLLs)"
+                )),
+                ..FfxLibraryProbe::default()
+            },
+        );
+    }
+
+    // Preload verified companion effect DLLs from `fidelityfx/` first so the
+    // SDK 2.4 loader reuses these verified modules instead of searching beside
+    // the executable.
+    let mut companions = Vec::new();
+    for (present, path) in [
+        (upscaler_present, &upscaler_path),
+        (framegen_present, &framegen_path),
+    ] {
+        if present {
+            match loader.load_verified_in_dir(fidelityfx_dir, path, FIDELITYFX_EXPECTED_SIGNERS) {
+                Ok(lib) => companions.push(lib),
+                Err(err) => return (None, probe_from_load_error(path, err)),
             }
         }
     }
-    (None, first_failure.unwrap_or_default())
+
+    let loaded_loader = match loader.load_verified_in_dir(
+        fidelityfx_dir,
+        &loader_path,
+        FIDELITYFX_EXPECTED_SIGNERS,
+    ) {
+        Ok(lib) => lib,
+        Err(err) => return (None, probe_from_load_error(&loader_path, err)),
+    };
+
+    build_library_and_probe(
+        &loader_path,
+        loaded_loader,
+        companions,
+        upscaler_present,
+        framegen_present,
+    )
 }
 
-/// Attempt to load a specific FidelityFX library path and inspect its exported
-/// C ABI symbols and versions.
+/// Attempt to verify and load a specific FidelityFX loader library path inside
+/// `allowed_dir` using the host platform's default [`SignedLibraryLoader`].
 #[must_use]
-pub fn probe_library_file(path: &Path) -> (Option<FidelityFxLibrary>, FfxLibraryProbe) {
+pub fn probe_library_file(
+    allowed_dir: &Path,
+    path: &Path,
+) -> (Option<FidelityFxLibrary>, FfxLibraryProbe) {
+    let loader = nyxia_os::default_signed_library_loader();
+    probe_library_file_with(allowed_dir, path, loader.as_ref())
+}
+
+/// Attempt to verify and load a specific FidelityFX loader library path inside
+/// `allowed_dir` using an explicit [`SignedLibraryLoader`].
+#[must_use]
+pub fn probe_library_file_with(
+    allowed_dir: &Path,
+    path: &Path,
+    loader: &dyn SignedLibraryLoader,
+) -> (Option<FidelityFxLibrary>, FfxLibraryProbe) {
+    let loaded = match loader.load_verified_in_dir(allowed_dir, path, FIDELITYFX_EXPECTED_SIGNERS) {
+        Ok(lib) => lib,
+        Err(err) => return (None, probe_from_load_error(path, err)),
+    };
+
+    build_library_and_probe(path, loaded, Vec::new(), false, false)
+}
+
+fn probe_from_load_error(path: &Path, err: LibraryLoadError) -> FfxLibraryProbe {
+    let unsupported_platform = match err {
+        LibraryLoadError::UnsupportedPlatform(p) => Some(p),
+        _ => None,
+    };
+    FfxLibraryProbe {
+        library_path: Some(path.to_path_buf()),
+        unsupported_platform,
+        load_error: Some(err.to_string()),
+        ..FfxLibraryProbe::default()
+    }
+}
+
+fn build_library_and_probe(
+    path: &Path,
+    loaded: Box<dyn LoadedLibrary>,
+    companions: Vec<Box<dyn LoadedLibrary>>,
+    upscaler_dll_verified: bool,
+    framegen_dll_verified: bool,
+) -> (Option<FidelityFxLibrary>, FfxLibraryProbe) {
     let mut probe = FfxLibraryProbe {
         library_path: Some(path.to_path_buf()),
+        upscaler_dll_verified,
+        framegen_dll_verified,
         ..FfxLibraryProbe::default()
     };
 
-    let handle = match platform::open_library(path) {
-        Ok(h) => h,
-        Err(err) => {
-            probe.load_error = Some(err);
-            return (None, probe);
-        }
-    };
-
-    // SAFETY: `handle` is a valid opened shared library handle and each
-    // transmuted symbol matches the FidelityFX SDK 2.x `extern "C"` ABI.
+    // SAFETY: `loaded` is a verified AMD FidelityFX SDK 2.4 Vulkan loader
+    // handle and each transmuted symbol matches the documented `extern "C"` ABI.
     let lib = unsafe {
-        let ffx_create_context: Option<PfnFfxCreateContext> =
-            platform::load_symbol(handle, c"ffxCreateContext").map(|p| std::mem::transmute(p));
-        let ffx_destroy_context: Option<PfnFfxDestroyContext> =
-            platform::load_symbol(handle, c"ffxDestroyContext").map(|p| std::mem::transmute(p));
-        let ffx_configure: Option<PfnFfxConfigure> =
-            platform::load_symbol(handle, c"ffxConfigure").map(|p| std::mem::transmute(p));
+        let ffx_create_context: Option<PfnFfxCreateContext> = loaded
+            .symbol(c"ffxCreateContext")
+            .map(|p| std::mem::transmute(p));
+        let ffx_destroy_context: Option<PfnFfxDestroyContext> = loaded
+            .symbol(c"ffxDestroyContext")
+            .map(|p| std::mem::transmute(p));
+        let ffx_configure: Option<PfnFfxConfigure> = loaded
+            .symbol(c"ffxConfigure")
+            .map(|p| std::mem::transmute(p));
         let ffx_query: Option<PfnFfxQuery> =
-            platform::load_symbol(handle, c"ffxQuery").map(|p| std::mem::transmute(p));
-        let ffx_dispatch: Option<PfnFfxDispatch> =
-            platform::load_symbol(handle, c"ffxDispatch").map(|p| std::mem::transmute(p));
-        let has_legacy_fsr3 = platform::load_symbol(handle, c"ffxFsr3UpscalerContextCreate")
-            .is_some()
-            || platform::load_symbol(handle, c"ffxFsr3ContextCreate").is_some();
+            loaded.symbol(c"ffxQuery").map(|p| std::mem::transmute(p));
+        let ffx_dispatch: Option<PfnFfxDispatch> = loaded
+            .symbol(c"ffxDispatch")
+            .map(|p| std::mem::transmute(p));
 
         FidelityFxLibrary {
-            handle,
+            _loader: loaded,
+            _companions: companions,
             ffx_create_context,
             ffx_destroy_context,
             ffx_configure,
             ffx_query,
             ffx_dispatch,
-            has_legacy_fsr3,
         }
     };
 
     probe.api_2x_symbols_loaded = lib.has_all_2x_symbols();
-    probe.legacy_fsr3_symbols_loaded = lib.has_legacy_fsr3;
-
-    if probe.api_2x_symbols_loaded {
-        let upscale_vers = lib.query_versions(FFX_API_EFFECT_ID_UPSCALE);
-        let framegen_vers = lib.query_versions(FFX_API_EFFECT_ID_FRAMEGENERATION);
-        probe.has_upscale_versions = !upscale_vers.is_empty();
-        probe.has_framegen_versions = !framegen_vers.is_empty();
-        let mut versions = upscale_vers;
-        for v in framegen_vers {
-            if !versions.contains(&v) {
-                versions.push(v);
-            }
-        }
-        probe.sdk_versions = versions;
-    } else if !probe.legacy_fsr3_symbols_loaded {
-        probe.load_error = Some("No FidelityFX SDK 2.x or FSR 3 symbols exported".to_string());
+    if !probe.api_2x_symbols_loaded {
+        probe.load_error =
+            Some("Library does not export all five FidelityFX SDK 2.x C ABI symbols".to_string());
+        return (None, probe);
     }
+
+    let upscale_vers = lib.query_versions(FFX_API_EFFECT_ID_UPSCALE);
+    let framegen_vers = lib.query_versions(FFX_API_EFFECT_ID_FRAMEGENERATION);
+    probe.has_upscale_versions = !upscale_vers.is_empty();
+    probe.has_framegen_versions = !framegen_vers.is_empty();
+    let mut versions = upscale_vers;
+    for v in framegen_vers {
+        if !versions.contains(&v) {
+            versions.push(v);
+        }
+    }
+    probe.sdk_versions = versions;
 
     (Some(lib), probe)
-}
-
-#[cfg(windows)]
-mod platform {
-    use std::ffi::{CStr, c_void};
-    use std::os::windows::ffi::OsStrExt;
-    use std::path::Path;
-
-    use windows_sys::Win32::Foundation::{FreeLibrary, GetLastError, HMODULE};
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-
-    pub fn open_library(path: &Path) -> Result<*mut c_void, String> {
-        let wide: Vec<u16> = path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        // SAFETY: `wide` is a valid NUL-terminated UTF-16 path string.
-        let module: HMODULE = unsafe { LoadLibraryW(wide.as_ptr()) };
-        if module.is_null() {
-            // SAFETY: `GetLastError` reads thread-local Win32 error code.
-            let code = unsafe { GetLastError() };
-            return Err(format!("LoadLibraryW failed (Win32 error {code})"));
-        }
-        Ok(module)
-    }
-
-    pub unsafe fn load_symbol(handle: *mut c_void, name: &CStr) -> Option<*const c_void> {
-        // SAFETY: Caller guarantees `handle` is a valid `HMODULE` and `name`
-        // is NUL-terminated ASCII.
-        let proc = unsafe { GetProcAddress(handle as HMODULE, name.as_ptr().cast::<u8>()) };
-        proc.map(|f| f as *const c_void)
-    }
-
-    pub unsafe fn close_library(handle: *mut c_void) {
-        // SAFETY: Caller guarantees `handle` is a valid `HMODULE`.
-        let _ = unsafe { FreeLibrary(handle as HMODULE) };
-    }
-}
-
-#[cfg(unix)]
-mod platform {
-    use std::ffi::{CStr, CString, c_void};
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::Path;
-
-    pub fn open_library(path: &Path) -> Result<*mut c_void, String> {
-        let c_path = CString::new(path.as_os_str().as_bytes())
-            .map_err(|_| "library path contains interior NUL byte".to_string())?;
-        // SAFETY: `c_path` is a valid NUL-terminated path string.
-        let handle = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
-        if handle.is_null() {
-            // SAFETY: `dlerror` returns a thread-safe or static diagnostic string.
-            let err_ptr = unsafe { libc::dlerror() };
-            let msg = if err_ptr.is_null() {
-                "dlopen failed".to_string()
-            } else {
-                unsafe { CStr::from_ptr(err_ptr) }
-                    .to_string_lossy()
-                    .into_owned()
-            };
-            return Err(msg);
-        }
-        Ok(handle)
-    }
-
-    pub unsafe fn load_symbol(handle: *mut c_void, name: &CStr) -> Option<*const c_void> {
-        // SAFETY: Caller guarantees `handle` is a valid `dlopen` handle and
-        // `name` is NUL-terminated.
-        let sym = unsafe { libc::dlsym(handle, name.as_ptr()) };
-        if sym.is_null() { None } else { Some(sym) }
-    }
-
-    pub unsafe fn close_library(handle: *mut c_void) {
-        // SAFETY: Caller guarantees `handle` is a valid `dlopen` handle.
-        let _ = unsafe { libc::dlclose(handle) };
-    }
-}
-
-#[cfg(not(any(windows, unix)))]
-mod platform {
-    use std::ffi::{CStr, c_void};
-    use std::path::Path;
-
-    pub fn open_library(_path: &Path) -> Result<*mut c_void, String> {
-        Err("dynamic library loading unsupported on this platform".to_string())
-    }
-
-    pub unsafe fn load_symbol(_handle: *mut c_void, _name: &CStr) -> Option<*const c_void> {
-        None
-    }
-
-    pub unsafe fn close_library(_handle: *mut c_void) {}
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nyxia_os::{UnsupportedSignedLibraryLoader, validate_library_in_dir};
     use std::mem::{align_of, size_of};
+
+    fn unique_temp_root(label: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("nyxia-ffx-ffi-test-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp test root");
+        dir
+    }
+
+    #[derive(Debug)]
+    struct StubRejectLoader {
+        err_kind: StubRejectKind,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum StubRejectKind {
+        Unsigned,
+        ForeignSigner,
+    }
+
+    impl SignedLibraryLoader for StubRejectLoader {
+        fn verify_in_dir(
+            &self,
+            allowed_dir: &Path,
+            library_path: &Path,
+            _expected_signers: &[&str],
+        ) -> Result<PathBuf, LibraryLoadError> {
+            let _ = validate_library_in_dir(allowed_dir, library_path)?;
+            match self.err_kind {
+                StubRejectKind::Unsigned => Err(LibraryLoadError::SignatureInvalid {
+                    reason: "file is not Authenticode-signed".to_string(),
+                }),
+                StubRejectKind::ForeignSigner => Err(LibraryLoadError::ForeignSigner {
+                    signer: "Foreign Vendor Corp".to_string(),
+                }),
+            }
+        }
+
+        fn load_verified_in_dir(
+            &self,
+            allowed_dir: &Path,
+            library_path: &Path,
+            expected_signers: &[&str],
+        ) -> Result<Box<dyn LoadedLibrary>, LibraryLoadError> {
+            let _ = self.verify_in_dir(allowed_dir, library_path, expected_signers)?;
+            unreachable!("StubRejectLoader always rejects after path validation")
+        }
+    }
 
     #[test]
     fn abi_structs_have_expected_c_layout_and_alignment() {
@@ -726,34 +846,260 @@ mod tests {
     }
 
     #[test]
+    fn library_filenames_match_sdk_2_4_vulkan_dlls_only() {
+        assert_eq!(FIDELITYFX_LOADER_FILENAME, "amd_fidelityfx_loader_vk.dll");
+        assert_eq!(
+            FIDELITYFX_UPSCALER_FILENAME,
+            "amd_fidelityfx_upscaler_vk.dll"
+        );
+        assert_eq!(
+            FIDELITYFX_FRAMEGEN_FILENAME,
+            "amd_fidelityfx_framegeneration_vk.dll"
+        );
+        assert_eq!(
+            FIDELITYFX_LIBRARY_FILENAMES,
+            &[
+                "amd_fidelityfx_loader_vk.dll",
+                "amd_fidelityfx_upscaler_vk.dll",
+                "amd_fidelityfx_framegeneration_vk.dll",
+            ]
+        );
+        for legacy in [
+            "amd_fidelityfx_vk_x64.dll",
+            "amd_fidelityfx_vk_loader_x64.dll",
+            "amd_fidelityfx_upscaler_dx12.dll",
+            "ffx_fsr3upscaler_x64.dll",
+            "libamd_fidelityfx_vk.so",
+        ] {
+            assert!(
+                !FIDELITYFX_LIBRARY_FILENAMES.contains(&legacy),
+                "obsolete or non-Vulkan filename must not be probed: {legacy}"
+            );
+        }
+    }
+
+    #[test]
     fn missing_library_returns_graceful_empty_probe() {
-        let missing_dir = std::env::temp_dir().join("nyxia-ffx-ffi-missing-dir-test");
+        let missing_dir = std::env::temp_dir().join(format!(
+            "nyxia-ffx-ffi-missing-dir-test-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&missing_dir);
-        let (lib, probe) = probe_and_load_fidelityfx(&[missing_dir]);
+
+        let loader = StubRejectLoader {
+            err_kind: StubRejectKind::Unsigned,
+        };
+        let (lib, probe) = probe_and_load_fidelityfx_with(&missing_dir, &loader);
         assert!(lib.is_none());
         assert!(probe.library_path.is_none());
         assert!(!probe.api_2x_symbols_loaded);
-        assert!(!probe.legacy_fsr3_symbols_loaded);
         assert!(probe.sdk_versions.is_empty());
         assert!(probe.load_error.is_none());
     }
 
     #[test]
-    fn invalid_non_dll_file_is_rejected_without_crashing() {
-        let tmp = std::env::temp_dir().join("nyxia-ffx-ffi-invalid-dll-test");
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
+    fn refuses_relative_paths_and_relative_directories() {
+        let root = unique_temp_root("relative");
+        let ffx_dir = root.join(FIDELITYFX_SUBDIR);
+        std::fs::create_dir_all(&ffx_dir).unwrap();
 
-        let fake_dll = tmp.join("amd_fidelityfx_vk_x64.dll");
-        std::fs::write(&fake_dll, b"not a valid PE/ELF shared library").unwrap();
+        let (lib_dir, probe_dir) = probe_and_load_fidelityfx(Path::new("fidelityfx"));
+        assert!(lib_dir.is_none());
+        assert!(!probe_dir.api_2x_symbols_loaded);
+        assert!(
+            probe_dir
+                .load_error
+                .as_deref()
+                .is_some_and(|m| m.contains("absolute"))
+        );
 
-        let (lib, probe) = probe_and_load_fidelityfx(std::slice::from_ref(&tmp));
+        let (lib_file, probe_file) =
+            probe_library_file(&ffx_dir, Path::new(FIDELITYFX_LOADER_FILENAME));
+        assert!(lib_file.is_none());
+        assert!(!probe_file.api_2x_symbols_loaded);
+        assert!(
+            probe_file
+                .load_error
+                .as_deref()
+                .is_some_and(|m| m.contains("absolute"))
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn refuses_file_outside_fidelityfx_folder() {
+        let root = unique_temp_root("outside");
+        let ffx_dir = root.join(FIDELITYFX_SUBDIR);
+        std::fs::create_dir_all(&ffx_dir).unwrap();
+
+        // A file sitting next to the executable (outside `fidelityfx/`) must never load.
+        let outside_dll = root.join(FIDELITYFX_LOADER_FILENAME);
+        std::fs::write(&outside_dll, b"unsigned stub").unwrap();
+
+        let (lib_outside, probe_outside) = probe_library_file(&ffx_dir, &outside_dll);
+        assert!(lib_outside.is_none());
+        assert!(!probe_outside.api_2x_symbols_loaded);
+        assert!(
+            probe_outside
+                .load_error
+                .as_deref()
+                .is_some_and(|m| m.contains("outside"))
+        );
+
+        let traversal = ffx_dir.join("..").join(FIDELITYFX_LOADER_FILENAME);
+        let (lib_trav, probe_trav) = probe_library_file(&ffx_dir, &traversal);
+        assert!(lib_trav.is_none());
+        assert!(
+            probe_trav
+                .load_error
+                .as_deref()
+                .is_some_and(|m| m.contains("outside"))
+        );
+
+        // Probing `fidelityfx/` must ignore the file placed in `root/`.
+        let loader = StubRejectLoader {
+            err_kind: StubRejectKind::Unsigned,
+        };
+        let (lib_probe, probe_empty) = probe_and_load_fidelityfx_with(&ffx_dir, &loader);
+        assert!(lib_probe.is_none());
+        assert!(probe_empty.library_path.is_none());
+        assert!(probe_empty.load_error.is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn refuses_unsigned_and_foreign_signed_files_with_clear_error() {
+        let root = unique_temp_root("unsigned-and-foreign");
+        let ffx_dir = root.join(FIDELITYFX_SUBDIR);
+        std::fs::create_dir_all(&ffx_dir).unwrap();
+
+        let fake_dll = ffx_dir.join(FIDELITYFX_LOADER_FILENAME);
+        std::fs::write(&fake_dll, b"not a signed PE library").unwrap();
+
+        // Mock unsigned rejection (runs on every platform).
+        let unsigned_loader = StubRejectLoader {
+            err_kind: StubRejectKind::Unsigned,
+        };
+        let (lib_u, probe_u) = probe_and_load_fidelityfx_with(&ffx_dir, &unsigned_loader);
+        assert!(lib_u.is_none());
+        assert_eq!(probe_u.library_path.as_deref(), Some(fake_dll.as_path()));
+        assert!(!probe_u.api_2x_symbols_loaded);
+        assert!(
+            probe_u
+                .load_error
+                .as_deref()
+                .is_some_and(|m| m.contains("Authenticode"))
+        );
+
+        // Mock foreign signer rejection (runs on every platform).
+        let foreign_loader = StubRejectLoader {
+            err_kind: StubRejectKind::ForeignSigner,
+        };
+        let (lib_f, probe_f) = probe_and_load_fidelityfx_with(&ffx_dir, &foreign_loader);
+        assert!(lib_f.is_none());
+        assert!(!probe_f.api_2x_symbols_loaded);
+        assert!(
+            probe_f
+                .load_error
+                .as_deref()
+                .is_some_and(|m| m.contains("Foreign Vendor Corp"))
+        );
+
+        // Host OS check: on Windows, `WinVerifyTrust` rejects the unsigned file directly.
+        let (lib_host, probe_host) = probe_and_load_fidelityfx(&ffx_dir);
+        assert!(lib_host.is_none());
+        assert!(!probe_host.api_2x_symbols_loaded);
+        #[cfg(windows)]
+        {
+            assert_eq!(probe_host.library_path.as_deref(), Some(fake_dll.as_path()));
+            assert!(
+                probe_host
+                    .load_error
+                    .as_deref()
+                    .is_some_and(|m| m.contains("Authenticode"))
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(probe_host.unsupported_platform.is_some());
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn refuses_unsigned_companion_effect_dll_before_loading_loader() {
+        let root = unique_temp_root("unsigned-companion");
+        let ffx_dir = root.join(FIDELITYFX_SUBDIR);
+        std::fs::create_dir_all(&ffx_dir).unwrap();
+
+        let loader_dll = ffx_dir.join(FIDELITYFX_LOADER_FILENAME);
+        let upscaler_dll = ffx_dir.join(FIDELITYFX_UPSCALER_FILENAME);
+        std::fs::write(&loader_dll, b"loader stub").unwrap();
+        std::fs::write(&upscaler_dll, b"unsigned companion stub").unwrap();
+
+        #[derive(Debug)]
+        struct RejectCompanionLoader;
+
+        impl SignedLibraryLoader for RejectCompanionLoader {
+            fn verify_in_dir(
+                &self,
+                allowed_dir: &Path,
+                library_path: &Path,
+                _expected_signers: &[&str],
+            ) -> Result<PathBuf, LibraryLoadError> {
+                let canon = validate_library_in_dir(allowed_dir, library_path)?;
+                if library_path.file_name().and_then(|n| n.to_str())
+                    == Some(FIDELITYFX_UPSCALER_FILENAME)
+                {
+                    return Err(LibraryLoadError::SignatureInvalid {
+                        reason: "file is not Authenticode-signed".to_string(),
+                    });
+                }
+                Ok(canon)
+            }
+
+            fn load_verified_in_dir(
+                &self,
+                _allowed_dir: &Path,
+                _library_path: &Path,
+                _expected_signers: &[&str],
+            ) -> Result<Box<dyn LoadedLibrary>, LibraryLoadError> {
+                panic!("load_verified_in_dir must not run when companion verification fails");
+            }
+        }
+
+        let (lib, probe) = probe_and_load_fidelityfx_with(&ffx_dir, &RejectCompanionLoader);
         assert!(lib.is_none());
-        assert_eq!(probe.library_path.as_deref(), Some(fake_dll.as_path()));
+        assert_eq!(probe.library_path.as_deref(), Some(upscaler_dll.as_path()));
         assert!(!probe.api_2x_symbols_loaded);
-        assert!(!probe.legacy_fsr3_symbols_loaded);
-        assert!(probe.load_error.is_some());
+        assert!(
+            probe
+                .load_error
+                .as_deref()
+                .is_some_and(|m| m.contains("Authenticode"))
+        );
 
-        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn linux_and_macos_loaders_fall_back_cleanly() {
+        let root = unique_temp_root("unix-fallback");
+        let ffx_dir = root.join(FIDELITYFX_SUBDIR);
+        std::fs::create_dir_all(&ffx_dir).unwrap();
+
+        for platform in ["Linux", "macOS"] {
+            let loader = UnsupportedSignedLibraryLoader::new(platform);
+            let (lib, probe) = probe_and_load_fidelityfx_with(&ffx_dir, &loader);
+            assert!(lib.is_none());
+            assert!(!probe.api_2x_symbols_loaded);
+            assert_eq!(probe.unsupported_platform, Some(platform));
+            assert!(probe.load_error.is_none());
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
