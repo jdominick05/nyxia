@@ -25,7 +25,6 @@ pub use url::{open_external_https_url, open_local_folder, validate_https_url};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
 
 use egui::{TextureHandle, ViewportId};
 use nyxia_os::HostGamepadPoller;
@@ -176,9 +175,6 @@ pub struct TitleWindowSession {
     pub last_surface_visible: Option<bool>,
     pub texture: Option<TextureHandle>,
     pub last_frame_index: Option<u64>,
-    pub last_frame_count: Option<u64>,
-    pub fps_ema: f32,
-    pub last_frame_instant: Option<Instant>,
     pub show_runtime_logs: bool,
     pub bench_report: Option<BenchSuiteReport>,
     pub bench_report_status: Option<Result<String, String>>,
@@ -234,9 +230,6 @@ impl TitleWindowSession {
             last_surface_visible: None,
             texture: None,
             last_frame_index: None,
-            last_frame_count: None,
-            fps_ema: 0.0,
-            last_frame_instant: None,
             show_runtime_logs: false,
             bench_report: None,
             bench_report_status: None,

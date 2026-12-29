@@ -7,6 +7,11 @@ use gantry_host_api::resource::ResourceState;
 
 use crate::native_present::NativeSwapchainPresenter;
 
+use super::present_ring::{
+    PRESENT_INTERVAL_RING_CAPACITY, PresentIntervalCursor, PresentIntervalDrain,
+    PresentIntervalRing,
+};
+
 /// A single RGBA8 frame published by [`super::IDXGISwapChain3`] `Present`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PresentedFrame {
@@ -123,6 +128,7 @@ pub(super) struct FrameSinkInner {
     pub(super) readback_flushers: Vec<Weak<dyn Fn() + Send + Sync>>,
     stop_listeners: Vec<Weak<dyn Fn() + Send + Sync>>,
     baseline_draws_and_dispatches: u64,
+    last_present_at: Option<Instant>,
     first_presented_at: Option<Instant>,
     first_frame_with_draws_or_dispatches_at: Option<Instant>,
     first_nonblack_at: Option<Instant>,
@@ -133,6 +139,7 @@ pub(super) struct FrameSinkInner {
 /// Thread-safe cross-platform frame sink receiving presented swapchain frames.
 pub struct FrameSink {
     pub(super) inner: Mutex<FrameSinkInner>,
+    present_intervals: PresentIntervalRing<PRESENT_INTERVAL_RING_CAPACITY>,
     native_presenter: Mutex<Option<Arc<NativeSwapchainPresenter>>>,
     has_native_presenter: AtomicBool,
     has_present_observer: AtomicBool,
@@ -166,12 +173,14 @@ impl FrameSink {
                 readback_flushers: Vec::new(),
                 stop_listeners: Vec::new(),
                 baseline_draws_and_dispatches: crate::trace::observed_gpu_draw_and_dispatch_count(),
+                last_present_at: None,
                 first_presented_at: None,
                 first_frame_with_draws_or_dispatches_at: None,
                 first_nonblack_at: None,
                 milestone_observer: None,
                 present_observer: None,
             }),
+            present_intervals: PresentIntervalRing::new(),
             native_presenter: Mutex::new(None),
             has_native_presenter: AtomicBool::new(false),
             has_present_observer: AtomicBool::new(false),
@@ -308,7 +317,8 @@ impl FrameSink {
     /// on both zero-readback ([`Self::advance_without_readback`]) and readback
     /// (`publish_with_meta`) presentation paths.
     ///
-    /// Disabled by default so normal gameplay incurs no per-present timestamp or callback cost.
+    /// Shares the single per-present timestamp recorded into [`Self::drain_present_intervals`].
+    /// The callback itself is disabled by default so normal gameplay incurs no observer dispatch.
     pub fn set_present_observer(&self, observer: Option<Arc<dyn Fn(u64, Instant) + Send + Sync>>) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         self.has_present_observer
@@ -316,10 +326,51 @@ impl FrameSink {
         guard.present_observer = observer;
     }
 
+    /// Drain newly recorded inter-present intervals without blocking the presenting thread and
+    /// without heap allocation.
+    ///
+    /// Readers keep a [`PresentIntervalCursor`] across repaints. Intervals overwritten in the
+    /// fixed ring before being drained are counted in [`PresentIntervalDrain::dropped`].
+    pub fn drain_present_intervals(
+        &self,
+        cursor: &mut PresentIntervalCursor,
+        on_interval: impl FnMut(Duration),
+    ) -> PresentIntervalDrain {
+        self.present_intervals.drain(cursor, on_interval)
+    }
+
+    /// Clear the inter-present timing anchor across a pause so the first frame presented after
+    /// resuming re-anchors timing instead of recording the pause span as one giant frame.
+    pub fn note_present_pause(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.last_present_at = None;
+    }
+
+    fn record_present_interval_locked(&self, guard: &mut FrameSinkInner, at: Instant) {
+        if let Some(prev) = guard.last_present_at {
+            if at >= prev {
+                self.present_intervals
+                    .push(at.saturating_duration_since(prev));
+                guard.last_present_at = Some(at);
+            }
+        } else {
+            guard.last_present_at = Some(at);
+        }
+    }
+
     /// Advance the presented frame count and wake waiting consumers without GPU readback.
     ///
     /// Used on the zero-readback fast path when [`Self::needs_readback`] is `false`.
     pub fn advance_without_readback(&self) {
+        self.advance_without_readback_inner(None);
+    }
+
+    /// Like [`Self::advance_without_readback`], using an explicit presentation timestamp.
+    pub fn advance_without_readback_at(&self, at: Instant) {
+        self.advance_without_readback_inner(Some(at));
+    }
+
+    fn advance_without_readback_inner(&self, presented_at: Option<Instant>) {
         let _cost = crate::frame_cost::scope(crate::frame_cost::Category::PresentSink);
         let mut fired: [Option<(FrameSinkMilestone, Instant)>; 2] = [None; 2];
         let mut fired_len = 0usize;
@@ -333,31 +384,26 @@ impl FrameSink {
                 self.readback_demand
                     .fetch_and(!READBACK_DEMAND_FIRST_FRAME, Ordering::Release);
             }
-            let mut now_opt: Option<Instant> = None;
-            if guard.first_presented_at.is_none()
-                || guard.first_frame_with_draws_or_dispatches_at.is_none()
+            let now = presented_at.unwrap_or_else(Instant::now);
+            self.record_present_interval_locked(&mut guard, now);
+            if guard.first_presented_at.is_none() {
+                guard.first_presented_at = Some(now);
+                fired[fired_len] = Some((FrameSinkMilestone::FirstPresented, now));
+                fired_len += 1;
+            }
+            if guard.first_frame_with_draws_or_dispatches_at.is_none()
+                && crate::trace::observed_gpu_draw_and_dispatch_count()
+                    > guard.baseline_draws_and_dispatches
             {
-                let now = *now_opt.get_or_insert_with(Instant::now);
-                if guard.first_presented_at.is_none() {
-                    guard.first_presented_at = Some(now);
-                    fired[fired_len] = Some((FrameSinkMilestone::FirstPresented, now));
-                    fired_len += 1;
-                }
-                if guard.first_frame_with_draws_or_dispatches_at.is_none()
-                    && crate::trace::observed_gpu_draw_and_dispatch_count()
-                        > guard.baseline_draws_and_dispatches
-                {
-                    guard.first_frame_with_draws_or_dispatches_at = Some(now);
-                    fired[fired_len] =
-                        Some((FrameSinkMilestone::FirstFrameWithDrawsOrDispatches, now));
-                    fired_len += 1;
-                }
+                guard.first_frame_with_draws_or_dispatches_at = Some(now);
+                fired[fired_len] = Some((FrameSinkMilestone::FirstFrameWithDrawsOrDispatches, now));
+                fired_len += 1;
             }
             let present_event = if self.has_present_observer.load(Ordering::Acquire) {
-                guard.present_observer.clone().map(|obs| {
-                    let now = *now_opt.get_or_insert_with(Instant::now);
-                    (obs, prev_count, now)
-                })
+                guard
+                    .present_observer
+                    .clone()
+                    .map(|obs| (obs, prev_count, now))
             } else {
                 None
             };
@@ -587,7 +633,12 @@ impl FrameSink {
 
     /// Publish a newly presented frame and wake any waiting consumers.
     pub fn publish(&self, frame: PresentedFrame) {
-        self.publish_with_meta(frame, None, None);
+        self.publish_with_meta_at(frame, None, None, None);
+    }
+
+    /// Like [`Self::publish`], using an explicit presentation timestamp.
+    pub fn publish_at(&self, frame: PresentedFrame, at: Instant) {
+        self.publish_with_meta_at(frame, None, None, Some(at));
     }
 
     /// Publish a newly presented frame with optional opaque host texture ID and tracked state
@@ -597,6 +648,18 @@ impl FrameSink {
         frame: PresentedFrame,
         tex_id: Option<TextureId>,
         tex_state: Option<ResourceState>,
+    ) {
+        self.publish_with_meta_at(frame, tex_id, tex_state, None);
+    }
+
+    /// Like [`Self::publish_with_meta`], optionally supplying the timestamp captured when the
+    /// frame was presented (for example from an async readback ring).
+    pub(crate) fn publish_with_meta_at(
+        &self,
+        frame: PresentedFrame,
+        tex_id: Option<TextureId>,
+        tex_state: Option<ResourceState>,
+        presented_at: Option<Instant>,
     ) {
         let _cost = crate::frame_cost::scope(crate::frame_cost::Category::PresentSink);
         crate::trace::trace_present_readback_sample_with_meta(
@@ -612,6 +675,8 @@ impl FrameSink {
         let (observer, present_event) = {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             let prev_count = guard.count;
+            let now = presented_at.unwrap_or_else(Instant::now);
+            self.record_present_interval_locked(&mut guard, now);
             let mut captured: Option<Arc<PresentedFrame>> = None;
             if guard.retain_first_frame && prev_count == 0 && guard.first_frame.is_none() {
                 let arc = Arc::new(frame.clone());
@@ -632,37 +697,29 @@ impl FrameSink {
                 let arc = captured.unwrap_or_else(|| Arc::new(frame.clone()));
                 guard.first_nonblack_frame = Some((prev_count, arc));
             }
-            let mut now_opt: Option<Instant> = None;
-            if guard.first_presented_at.is_none()
-                || guard.first_frame_with_draws_or_dispatches_at.is_none()
-                || record_nonblack_milestone
+            if guard.first_presented_at.is_none() {
+                guard.first_presented_at = Some(now);
+                fired[fired_len] = Some((FrameSinkMilestone::FirstPresented, now));
+                fired_len += 1;
+            }
+            if guard.first_frame_with_draws_or_dispatches_at.is_none()
+                && crate::trace::observed_gpu_draw_and_dispatch_count()
+                    > guard.baseline_draws_and_dispatches
             {
-                let now = *now_opt.get_or_insert_with(Instant::now);
-                if guard.first_presented_at.is_none() {
-                    guard.first_presented_at = Some(now);
-                    fired[fired_len] = Some((FrameSinkMilestone::FirstPresented, now));
-                    fired_len += 1;
-                }
-                if guard.first_frame_with_draws_or_dispatches_at.is_none()
-                    && crate::trace::observed_gpu_draw_and_dispatch_count()
-                        > guard.baseline_draws_and_dispatches
-                {
-                    guard.first_frame_with_draws_or_dispatches_at = Some(now);
-                    fired[fired_len] =
-                        Some((FrameSinkMilestone::FirstFrameWithDrawsOrDispatches, now));
-                    fired_len += 1;
-                }
-                if record_nonblack_milestone {
-                    guard.first_nonblack_at = Some(now);
-                    fired[fired_len] = Some((FrameSinkMilestone::FirstNonBlack, now));
-                    fired_len += 1;
-                }
+                guard.first_frame_with_draws_or_dispatches_at = Some(now);
+                fired[fired_len] = Some((FrameSinkMilestone::FirstFrameWithDrawsOrDispatches, now));
+                fired_len += 1;
+            }
+            if record_nonblack_milestone {
+                guard.first_nonblack_at = Some(now);
+                fired[fired_len] = Some((FrameSinkMilestone::FirstNonBlack, now));
+                fired_len += 1;
             }
             let present_event = if self.has_present_observer.load(Ordering::Acquire) {
-                guard.present_observer.clone().map(|obs| {
-                    let now = *now_opt.get_or_insert_with(Instant::now);
-                    (obs, prev_count, now)
-                })
+                guard
+                    .present_observer
+                    .clone()
+                    .map(|obs| (obs, prev_count, now))
             } else {
                 None
             };

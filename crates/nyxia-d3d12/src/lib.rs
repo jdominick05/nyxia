@@ -86,7 +86,8 @@ pub use device::{
     d3d12_create_device,
 };
 pub use dxgi::{
-    FrameSink, FrameSinkMilestone, IDXGIFactory4, IDXGISwapChain3, PresentedFrame,
+    FrameSink, FrameSinkMilestone, IDXGIFactory4, IDXGISwapChain3, PRESENT_INTERVAL_RING_CAPACITY,
+    PresentIntervalCursor, PresentIntervalDrain, PresentIntervalRing, PresentedFrame,
     create_dxgi_factory4,
 };
 pub use exports::{

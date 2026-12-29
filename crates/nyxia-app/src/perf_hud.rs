@@ -17,6 +17,12 @@ use crate::theme::{self, ThemePalette};
 /// Capacity of the rolling frametime ring buffer used for sparklines and 1% lows.
 pub const FRAME_HISTORY_CAPACITY: usize = 180;
 
+/// Fixed trailing time window used to derive HUD FPS from presented frame intervals.
+pub const FPS_WINDOW_DURATION: Duration = Duration::from_secs(1);
+
+/// Hard upper bound on samples kept inside the trailing 1-second FPS window at extreme rates.
+const MAX_FPS_WINDOW_SAMPLES: usize = 4096;
+
 /// Minimum interval between live `VK_EXT_memory_budget` queries from the HUD refresh path.
 pub const VRAM_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -115,6 +121,9 @@ impl PerfOverlayLevel {
 pub struct FrameTimeHistory {
     samples_ms: VecDeque<f32>,
     capacity: usize,
+    window_ns: VecDeque<u64>,
+    window_sum_ns: u64,
+    dropped_intervals: u64,
 }
 
 impl Default for FrameTimeHistory {
@@ -131,19 +140,95 @@ impl FrameTimeHistory {
         Self {
             samples_ms: VecDeque::with_capacity(cap),
             capacity: cap,
+            window_ns: VecDeque::with_capacity(cap.min(MAX_FPS_WINDOW_SAMPLES)),
+            window_sum_ns: 0,
+            dropped_intervals: 0,
+        }
+    }
+
+    /// Clear all recorded samples, FPS window state, and the drop counter.
+    #[allow(dead_code)]
+    pub fn clear(&mut self) {
+        self.samples_ms.clear();
+        self.window_ns.clear();
+        self.window_sum_ns = 0;
+        self.dropped_intervals = 0;
+    }
+
+    fn push_validated(&mut self, clamped_ms: f32, interval_ns: u64) {
+        if self.samples_ms.len() >= self.capacity {
+            let _ = self.samples_ms.pop_front();
+        }
+        self.samples_ms.push_back(clamped_ms);
+
+        // Keep the trailing fixed-time FPS window in integer nanoseconds to avoid drift.
+        if self.window_ns.len() >= MAX_FPS_WINDOW_SAMPLES
+            && let Some(evicted) = self.window_ns.pop_front()
+        {
+            self.window_sum_ns = self.window_sum_ns.saturating_sub(evicted);
+        }
+        self.window_ns.push_back(interval_ns);
+        self.window_sum_ns = self.window_sum_ns.saturating_add(interval_ns);
+
+        let window_cap_ns = FPS_WINDOW_DURATION.as_nanos() as u64;
+        while self.window_ns.len() > 1 {
+            let Some(&oldest) = self.window_ns.front() else {
+                break;
+            };
+            if self.window_sum_ns.saturating_sub(oldest) < window_cap_ns {
+                break;
+            }
+            self.window_ns.pop_front();
+            self.window_sum_ns = self.window_sum_ns.saturating_sub(oldest);
         }
     }
 
     /// Record one frame delta in milliseconds, ignoring non-finite or non-positive values.
+    #[allow(dead_code)]
     pub fn push_frame_ms(&mut self, ms: f32) {
         if !ms.is_finite() || ms <= 0.0 {
             return;
         }
         let clamped = ms.clamp(0.01, 5000.0);
-        if self.samples_ms.len() >= self.capacity {
-            let _ = self.samples_ms.pop_front();
+        let interval_ns = (f64::from(clamped) * 1_000_000.0).round().max(1.0) as u64;
+        self.push_validated(clamped, interval_ns);
+    }
+
+    /// Record one inter-present duration from [`nyxia_d3d12::FrameSink`].
+    ///
+    /// Zero intervals are ignored. A long gap is a real standstill and is recorded, up to five
+    /// seconds: a pause made by the user never gets here, because the sink starts timing anew after
+    /// it, and the sparkline cuts its scale off far below. Returns `true` when the interval was
+    /// recorded.
+    pub fn push_present_interval(&mut self, interval: Duration) -> bool {
+        if interval.is_zero() {
+            return false;
         }
-        self.samples_ms.push_back(clamped);
+        let ns = u64::try_from(interval.as_nanos()).unwrap_or(u64::MAX);
+        let ms = (ns as f64 / 1_000_000.0) as f32;
+        if !ms.is_finite() || ms <= 0.0 {
+            return false;
+        }
+        let clamped_ms = ms.clamp(0.01, 5000.0);
+        let clamped_ns = ns.clamp(10_000, 5_000_000_000);
+        self.push_validated(clamped_ms, clamped_ns);
+        true
+    }
+
+    /// Drain all newly recorded present intervals from `frame_sink` starting at `cursor`.
+    ///
+    /// Every drained interval is pushed as its own point (never averaged across multiple presents
+    /// in a single repaint), and ring overflows are accumulated in [`Self::dropped_intervals`].
+    pub fn drain_from_frame_sink(
+        &mut self,
+        frame_sink: &nyxia_d3d12::FrameSink,
+        cursor: &mut nyxia_d3d12::PresentIntervalCursor,
+    ) -> nyxia_d3d12::PresentIntervalDrain {
+        let drain = frame_sink.drain_present_intervals(cursor, |interval| {
+            let _ = self.push_present_interval(interval);
+        });
+        self.dropped_intervals = self.dropped_intervals.saturating_add(drain.dropped);
+        drain
     }
 
     /// Number of recorded samples currently in the ring buffer.
@@ -175,11 +260,33 @@ impl FrameTimeHistory {
         sum / (self.samples_ms.len() as f32)
     }
 
-    /// Average FPS derived from the rolling mean frame time.
+    /// Average FPS derived from the rolling mean frame time across the sparkline buffer.
+    #[allow(dead_code)]
     #[must_use]
     pub fn fps(&self) -> f32 {
         let mean = self.mean_ms();
         if mean > 0.0 { 1000.0 / mean } else { 0.0 }
+    }
+
+    /// FPS derived from presented frame intervals over the fixed trailing [`FPS_WINDOW_DURATION`]
+    /// (1 second) window, or `0.0` when empty.
+    #[must_use]
+    pub fn windowed_fps(&self) -> f32 {
+        if self.window_ns.is_empty() || self.window_sum_ns == 0 {
+            return 0.0;
+        }
+        let secs = self.window_sum_ns as f64 / 1_000_000_000.0;
+        if secs > 0.0 {
+            (self.window_ns.len() as f64 / secs) as f32
+        } else {
+            0.0
+        }
+    }
+
+    /// Cumulative number of present intervals dropped by ring overflow before the UI drained them.
+    #[must_use]
+    pub const fn dropped_intervals(&self) -> u64 {
+        self.dropped_intervals
     }
 
     /// 1% low FPS computed from the slowest 1% (at least 1 sample) of recorded frame times.
@@ -558,6 +665,8 @@ pub struct PerfHudSnapshot {
     pub frame_time_ms: f32,
     pub one_percent_low_fps: f32,
     pub cpu_frame_ms: Option<f32>,
+    /// Cumulative present intervals overwritten in the sink ring before the HUD drained them.
+    pub dropped_frame_intervals: u64,
     /// Native presentation pass GPU duration in milliseconds (not total guest compute/3D time).
     pub gpu_frame_ms: Option<f32>,
     /// Optional host GPU utilization percentage (retained for telemetry snapshot compatibility).
@@ -927,6 +1036,14 @@ pub(crate) fn format_perf_hud_content(
                 key: "Software BVH",
                 value: format!("{bvh_sw_total} ({} strict)", f.bvh_software_ok),
                 tone: PerfHudValueTone::Normal,
+            });
+        }
+
+        if snap.dropped_frame_intervals > 0 {
+            developer_rows.push(PerfHudRow {
+                key: "Dropped samples",
+                value: snap.dropped_frame_intervals.to_string(),
+                tone: PerfHudValueTone::Warn,
             });
         }
 
@@ -1557,6 +1674,7 @@ mod tests {
             frame_time_ms: 16.67,
             one_percent_low_fps: 55.0,
             cpu_frame_ms: Some(16.65),
+            dropped_frame_intervals: 0,
             gpu_frame_ms: Some(0.45),
             gpu_util_pct: None,
             dedicated_vram: Some(MemoryBudgetUsage {
@@ -1645,6 +1763,7 @@ VmData:\t4096 kB
             frame_time_ms: 16.67,
             one_percent_low_fps: 56.4,
             cpu_frame_ms: Some(16.60),
+            dropped_frame_intervals: 0,
             gpu_frame_ms: Some(0.42),
             gpu_util_pct: None,
             dedicated_vram: Some(MemoryBudgetUsage {
@@ -1716,5 +1835,52 @@ VmData:\t4096 kB
             .expect("Shader cache row");
         assert_eq!(cache_row.value, "N/A");
         assert_eq!(cache_row.tone, PerfHudValueTone::Muted);
+        assert!(
+            live.developer_rows
+                .iter()
+                .all(|r| r.key != "Dropped samples")
+        );
+
+        let dropped_snap = PerfHudSnapshot {
+            dropped_frame_intervals: 42,
+            ..na_snap
+        };
+        let dropped = format_perf_hud_content(PerfOverlayLevel::Developer, &dropped_snap);
+        let dropped_row = dropped
+            .developer_rows
+            .iter()
+            .find(|r| r.key == "Dropped samples")
+            .expect("Dropped samples row");
+        assert_eq!(dropped_row.value, "42");
+        assert_eq!(dropped_row.tone, PerfHudValueTone::Warn);
+        assert!(is_hud_glyph_safe(dropped_row.key));
+        assert!(is_hud_glyph_safe(&dropped_row.value));
+    }
+
+    #[test]
+    fn frame_time_history_windowed_fps_uses_fixed_one_second_window() {
+        let mut hist = FrameTimeHistory::default();
+        assert_eq!(hist.windowed_fps(), 0.0);
+
+        // Two seconds at 30 FPS (33.333 ms).
+        for _ in 0..60 {
+            assert!(hist.push_present_interval(Duration::from_micros(33_333)));
+        }
+        assert!((hist.windowed_fps() - 30.0).abs() < 0.05);
+
+        // Step up to 120 FPS (8.333 ms) for slightly over 1 second: the 1-second window converges
+        // completely to 120 FPS even while the 180-sample sparkline still retains older 30 FPS
+        // frames.
+        for _ in 0..121 {
+            assert!(hist.push_present_interval(Duration::from_nanos(8_333_333)));
+        }
+        assert!((hist.windowed_fps() - 120.0).abs() < 0.1);
+        assert!(hist.fps() < 90.0);
+
+        // Step back down to 30 FPS for slightly over 1 second: converges back to 30 FPS.
+        for _ in 0..31 {
+            assert!(hist.push_present_interval(Duration::from_micros(33_333)));
+        }
+        assert!((hist.windowed_fps() - 30.0).abs() < 0.05);
     }
 }

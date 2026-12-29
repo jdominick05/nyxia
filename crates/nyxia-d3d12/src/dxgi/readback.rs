@@ -1,4 +1,5 @@
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use gantry_host_api::command::{
     Barrier, BufferTextureCopy, CommandListKind, Extent3, Offset3, SubmitDesc, TextureSubresource,
@@ -62,14 +63,16 @@ struct PendingReadback {
     elapsed_ms: f64,
     tex_id: TextureId,
     tex_state: ResourceState,
+    presented_at: Instant,
 }
 
-/// Completed async readback frame paired with the opaque host texture ID and tracked state
-/// observed when the readback copy was submitted.
+/// Completed async readback frame paired with the opaque host texture ID, tracked state, and
+/// presentation timestamp observed when the readback copy was submitted.
 pub(crate) struct HarvestedReadbackFrame {
     pub(crate) frame: PresentedFrame,
     pub(crate) tex_id: TextureId,
     pub(crate) tex_state: ResourceState,
+    pub(crate) presented_at: Instant,
 }
 
 struct ReadbackSlot {
@@ -301,6 +304,7 @@ impl ReadbackSlot {
             },
             tex_id: pending.tex_id,
             tex_state: pending.tex_state,
+            presented_at: pending.presented_at,
         }))
     }
 }
@@ -463,6 +467,7 @@ impl AsyncReadbackRing {
 
         let fence_value =
             self.slots[target_idx].submit_copy(&self.host, tex_id, &layout, current_state)?;
+        let presented_at = Instant::now();
         self.slots[target_idx].pending = Some(PendingReadback {
             fence_value,
             layout,
@@ -470,6 +475,7 @@ impl AsyncReadbackRing {
             elapsed_ms,
             tex_id,
             tex_state: current_state,
+            presented_at,
         });
         self.next_slot = other_idx;
         Ok(harvested)
@@ -666,7 +672,12 @@ pub(crate) fn make_ring_flusher(
         drop(guard);
         if let Some(frames) = drained {
             for h in frames.into_iter().flatten() {
-                target_sink.publish_with_meta(h.frame, Some(h.tex_id), Some(h.tex_state));
+                target_sink.publish_with_meta_at(
+                    h.frame,
+                    Some(h.tex_id),
+                    Some(h.tex_state),
+                    Some(h.presented_at),
+                );
             }
         }
     })
