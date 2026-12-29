@@ -10,11 +10,11 @@ use crate::gdk::{E_INVALIDARG, S_OK};
 use super::xg_types::{
     IXGTextureAddressComputerVtbl, XG_DEFAULT_RESOURCE_ALIGNMENT, XG_MAX_MIP_LEVELS,
     XG_PACKED_TILE, XG_PLANE_USAGE_DEFAULT, XG_PLANE_USAGE_DEPTH, XG_PLANE_USAGE_STENCIL,
-    XG_RESOURCE_DIMENSION_BUFFER, XG_RESOURCE_DIMENSION_TEXTURE1D, XG_RESOURCE_DIMENSION_TEXTURE3D,
-    XG_ROW_PITCH_ALIGNMENT, XG_STANDARD_TILE_BYTES, XG_STENCIL_PLANE_ALIGNMENT,
-    XG_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, XG_TEXTURE_LAYOUT_ROW_MAJOR,
-    XG_TEXTURE_LAYOUT_XBOX_LINEAR, XG_TEXTURE_LAYOUT_XBOX_SWIZZLE_2D, XGMipLevelLayout,
-    XGPackedMipInfo, XGResourceDesc, XGResourceLayout, XGSubresourceTiling,
+    XG_RESOURCE_DIMENSION_BUFFER, XG_RESOURCE_DIMENSION_TEXTURE1D, XG_RESOURCE_DIMENSION_TEXTURE2D,
+    XG_RESOURCE_DIMENSION_TEXTURE3D, XG_ROW_PITCH_ALIGNMENT, XG_STANDARD_TILE_BYTES,
+    XG_STENCIL_PLANE_ALIGNMENT, XG_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
+    XG_TEXTURE_LAYOUT_ROW_MAJOR, XG_TEXTURE_LAYOUT_XBOX_LINEAR, XG_TEXTURE_LAYOUT_XBOX_SWIZZLE_2D,
+    XGMipLevelLayout, XGPackedMipInfo, XGResourceDesc, XGResourceLayout, XGSubresourceTiling,
     XGTextureComputerObject, XGTileShape,
 };
 
@@ -379,8 +379,44 @@ fn compute_xg_resource_layout(d: &XGResourceDesc) -> XGResourceLayout {
         total_offset = plane_base_offset.saturating_add(plane_layout.size_bytes);
     }
 
+    if let Some(bytes) = xg_console_bytes(d, &norm, plane_count, plane_descs[0]) {
+        layout.plane[0].size_bytes = bytes;
+        total_offset = bytes;
+    }
+
     layout.size_bytes = align_up_u64(total_offset, norm.base_align);
     layout
+}
+
+/// The size the Direct3D answers state for the same texture ([`nyxia_os::surface`]): 2D colour
+/// with one sample and one mip level.
+fn xg_console_bytes(
+    d: &XGResourceDesc,
+    norm: &XgNormalizedDesc,
+    planes: u32,
+    (_, bytes_per_element, is_bc): (u32, u64, bool),
+) -> Option<u64> {
+    // Public `D3D12_RESOURCE_FLAGS` bits.
+    const RENDER_TARGET: u32 = 0x1;
+    const DEPTH_STENCIL: u32 = 0x2;
+    const UNORDERED_ACCESS: u32 = 0x4;
+    if d.dimension != XG_RESOURCE_DIMENSION_TEXTURE2D
+        || planes != 1
+        || norm.mips != 1
+        || norm.samples != 1
+        || d.misc_flags & DEPTH_STENCIL != 0
+    {
+        return None;
+    }
+    let block = if is_bc { 4 } else { 1 };
+    nyxia_os::surface::texture_2d_bytes(&nyxia_os::surface::Texture2d {
+        width: norm.width.div_ceil(block),
+        height: norm.height.div_ceil(block),
+        layers: norm.array_size,
+        bytes_per_element,
+        layout: d.tile_mode,
+        gpu_written: d.misc_flags & (RENDER_TARGET | UNORDERED_ACCESS) != 0,
+    })
 }
 
 fn xg_standard_tile_shape_elements(norm: &XgNormalizedDesc, bpe: u64) -> (u64, u64, u64) {

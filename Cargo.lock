@@ -2087,6 +2087,8 @@ dependencies = [
  "gantry-host",
  "gantry-host-api",
  "gfx10-spv",
+ "nyxia-hle",
+ "nyxia-os",
  "thiserror 2.0.21",
  "zstd",
 ]

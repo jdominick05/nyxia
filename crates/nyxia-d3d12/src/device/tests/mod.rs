@@ -10376,7 +10376,8 @@ fn b4g4r4a4_and_b8g8r8x8_resource_views_alloc_and_pso() {
         )
     };
     assert!(!info_ptr.is_null());
-    let expected_2b_aligned = (2560u64 * 1440 * 2).next_multiple_of(65536);
+    // A render target takes whole 64 KiB blocks, of 256x128 texels at 2 B/texel.
+    let expected_2b_aligned = 2560u64.next_multiple_of(256) * 1440u64.next_multiple_of(128) * 2;
     assert_eq!(alloc_info.size_in_bytes, expected_2b_aligned);
     assert_eq!(alloc_info.alignment, 65536);
 

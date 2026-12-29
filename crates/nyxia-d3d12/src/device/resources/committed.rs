@@ -17,11 +17,11 @@ use crate::trace::{
     ResourceInitialSpecDiag, trace_device_slot,
 };
 use crate::types::{
-    D3D12_BARRIER_LAYOUT, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES,
-    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATES,
-    DXGI_FORMAT, d3d12_committed_resource_footprint, d3d12_guest_committed_resource_attributes,
-    d3d12_state_to_gantry,
+    D3D12_BARRIER_LAYOUT, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_HEAP_FLAG_NONE,
+    D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1,
+    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_NONE,
+    D3D12_RESOURCE_STATES, DXGI_FORMAT, d3d12_committed_resource_footprint,
+    d3d12_guest_committed_resource_attributes, d3d12_state_to_gantry,
 };
 use gantry_host_api::resource::{BufferDesc, Format, ResourceState, TextureDesc};
 use gantry_host_api::{BufferId, GpuError, HostGpu, TextureId};
@@ -29,6 +29,7 @@ use std::ffi::c_void;
 use std::mem::align_of;
 use std::sync::Arc;
 
+use super::super::sync::console_texture_bytes;
 use super::super::{
     DeviceOrigin, DeviceState, ID3D12Device, TextureVaEntry, is_active_device, return_com_resource,
 };
@@ -197,9 +198,9 @@ pub(in crate::device) fn create_committed_buffer_with_guest(
 
 /// Compute optional Xbox texture layout metadata and enlarged committed footprint.
 ///
-/// Only Xbox-origin non-depth/non-MSAA color textures return `Some(layout)` with
-/// `effective_footprint >= layout.total_size`; Windows-origin devices and all other resources
-/// keep the original footprint unchanged.
+/// Windows-origin devices keep the original footprint. On an Xbox-origin device the textures
+/// that [`console_texture_bytes`] covers take that size; every other resource keeps the original
+/// footprint. Where there is a `layout`, the footprint covers `layout.total_size`.
 pub(in crate::device) fn xbox_committed_texture_layout_and_footprint(
     origin: DeviceOrigin,
     rd: &D3D12_RESOURCE_DESC,
@@ -208,6 +209,12 @@ pub(in crate::device) fn xbox_committed_texture_layout_and_footprint(
     if origin != DeviceOrigin::Xbox {
         return (None, footprint);
     }
+    // Take from the guest what the allocation queries state for the same descriptor.
+    let footprint = console_texture_bytes(rd)
+        .and_then(|bytes| {
+            bytes.checked_next_multiple_of(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)
+        })
+        .unwrap_or(footprint);
     let Some(layout) = compute_xbox_texture_layout(rd) else {
         return (None, footprint);
     };
