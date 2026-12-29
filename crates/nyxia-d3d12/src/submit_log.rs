@@ -9,6 +9,7 @@
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use gantry_host_api::FenceId;
@@ -190,6 +191,8 @@ impl SaidViews {
 }
 
 static UNSET_VIEWS: Mutex<SaidViews> = Mutex::new(SaidViews(Vec::new()));
+/// Set when every line has been printed, so that later draws take no lock.
+static UNSET_VIEWS_FULL: AtomicBool = AtomicBool::new(false);
 
 /// A draw left the root view at `param` unset. The host refuses an unset table or heap but leaves
 /// an unset root view zero, so a shader that reads it reads address 0.
@@ -198,11 +201,18 @@ pub(crate) fn note_unset_root_view(
     param: u32,
     kind: &str,
 ) {
+    if UNSET_VIEWS_FULL.load(Ordering::Relaxed) {
+        return;
+    }
     let hash = pipeline.map_or([0; 32], |p| p.hash);
-    let first = UNSET_VIEWS
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .first_time((hash, param));
+    let first = {
+        let mut said = UNSET_VIEWS.lock().unwrap_or_else(|p| p.into_inner());
+        let first = said.first_time((hash, param));
+        if said.0.len() >= MAX_UNSET_VIEW_LINES {
+            UNSET_VIEWS_FULL.store(true, Ordering::Relaxed);
+        }
+        first
+    };
     if !first {
         return;
     }

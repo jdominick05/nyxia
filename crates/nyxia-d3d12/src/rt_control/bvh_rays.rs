@@ -1042,7 +1042,8 @@ pub(super) struct RayRoot {
     pub(super) node: u64,
 }
 
-/// Add the structures `steps` walks, given as `(base, node)`, to `roots`, each base once per level.
+/// Add the structures `steps` walks, given as `(base, node)`, to `roots`, each base once, at the
+/// level it was first met.
 fn add_ray_roots(steps: impl Iterator<Item = (u64, u64)>, roots: &mut Vec<RayRoot>) {
     let mut previous = None;
     for (index, (base, node)) in steps.enumerate() {
@@ -1051,7 +1052,7 @@ fn add_ray_roots(steps: impl Iterator<Item = (u64, u64)>, roots: &mut Vec<RayRoo
         }
         previous = Some(base);
         let top = index == 0;
-        if roots.len() < MAX_RAY_ROOTS && !roots.iter().any(|r| r.base == base && r.top == top) {
+        if roots.len() < MAX_RAY_ROOTS && !roots.iter().any(|r| r.base == base) {
             roots.push(RayRoot { top, base, node });
         }
     }
@@ -1132,12 +1133,6 @@ mod tests {
                     top: false,
                     base: 0x2000,
                     node: 0x2040
-                },
-                // Returned to after the bottom level: the same base, now not as a start.
-                RayRoot {
-                    top: false,
-                    base: 0x1000,
-                    node: 0x10c0
                 },
             ]
         );
