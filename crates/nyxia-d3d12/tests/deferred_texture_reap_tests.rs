@@ -42,7 +42,7 @@ use gantry_host_api::resource::{
 };
 use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
 
-use nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList;
+use nyxia_d3d12::cmdlist::{ID3D12GraphicsCommandList, ID3D12XboxGraphicsCommandListVtbl};
 use nyxia_d3d12::com::{
     E_NOINTERFACE, GUID, HRESULT, IID_ID3D12COMMAND_ALLOCATOR, IID_ID3D12COMMAND_QUEUE,
     IID_ID3D12DESCRIPTOR_HEAP, IID_ID3D12DEVICE11, IID_ID3D12FENCE,
@@ -96,6 +96,12 @@ type CreatePlacedResourceXFn = nyxia_guest_fn_ptr!(
 unsafe fn com_release(ptr: *mut c_void) -> u32 {
     let vtbl = unsafe { *(ptr as *const *const IUnknownVtbl) };
     unsafe { ((*vtbl).release)(ptr) }
+}
+
+/// The method table of a list made by a console device. It has slots before
+/// `SetDescriptorHeaps` that the Windows table lacks, so calls through the latter miss.
+fn console_vtbl(list: *mut c_void) -> &'static ID3D12XboxGraphicsCommandListVtbl {
+    unsafe { &**(list as *const *const ID3D12XboxGraphicsCommandListVtbl) }
 }
 
 fn cmdlist_obj(ptr: *mut c_void) -> &'static ID3D12GraphicsCommandList {
@@ -1701,7 +1707,7 @@ fn live_threshold_drain_scrubs_bindless_descriptors_and_xbox_tokens_without_inva
 
     // Open `cl1` and bind the 4-slot bindless range covering `tex_a`, `tex_b`, `tex_c`, and the
     // raw-copied `tex_a` token in slot 3.
-    let cvt1 = unsafe { &*cmdlist_obj(cl1).vtbl };
+    let cvt1 = console_vtbl(cl1);
     let heaps = [sv_heap];
     unsafe {
         (cvt1.set_descriptor_heaps)(cl1, 1, heaps.as_ptr());
@@ -1710,6 +1716,10 @@ fn live_threshold_drain_scrubs_bindless_descriptors_and_xbox_tokens_without_inva
         (cvt1.set_pipeline_state)(cl1, pso1);
         (cvt1.dispatch)(cl1, 1, 1, 1);
     }
+    assert!(
+        !host.used_ranges_by_list.lock().unwrap().is_empty(),
+        "the table did not reach the host"
+    );
 
     // Release `tex_a`: below count watermark (1 < 2), so no live drain yet.
     assert_eq!(unsafe { com_release(tex_a) }, 0);
@@ -1766,7 +1776,7 @@ fn live_threshold_drain_scrubs_bindless_descriptors_and_xbox_tokens_without_inva
 
     // A brand-new command list `cl2` binding the same bindless range (including stale raw token in
     // slot 3) must ALSO record, close, and submit cleanly with zero `InvalidHandle`.
-    let cvt2 = unsafe { &*cmdlist_obj(cl2).vtbl };
+    let cvt2 = console_vtbl(cl2);
     unsafe {
         (cvt2.set_descriptor_heaps)(cl2, 1, heaps.as_ptr());
         (cvt2.set_compute_root_signature)(cl2, rs);
@@ -1901,7 +1911,7 @@ fn committed_create_retries_after_drain_live_on_guest_allocator_oom() {
         (dvt.create_shader_resource_view)(dev_ptr, t1, &srv_desc, heap_cpu_handle(sv_heap, 0));
         (dvt.create_shader_resource_view)(dev_ptr, t2, &srv_desc, heap_cpu_handle(sv_heap, 1));
     }
-    let cvt = unsafe { &*cmdlist_obj(cl).vtbl };
+    let cvt = console_vtbl(cl);
     let heaps = [sv_heap];
     unsafe {
         (cvt.set_descriptor_heaps)(cl, 1, heaps.as_ptr());
@@ -1910,6 +1920,10 @@ fn committed_create_retries_after_drain_live_on_guest_allocator_oom() {
         (cvt.set_pipeline_state)(cl, pso1);
         (cvt.dispatch)(cl, 1, 1, 1);
     }
+    assert!(
+        !host.used_ranges_by_list.lock().unwrap().is_empty(),
+        "the table did not reach the host"
+    );
 
     // Release T1: below the 256 MiB / 512 default watermark, so T1's guest VA is still retired.
     assert_eq!(unsafe { com_release(t1) }, 0);
