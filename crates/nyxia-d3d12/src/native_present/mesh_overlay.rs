@@ -806,9 +806,8 @@ impl NativeSwapchainPresenter {
             &in_flight_fences,
         ) {
             Ok(prepared) => prepared,
-            Err(_) => {
-                self.overlay_mesh_compositor_ready
-                    .store(false, Ordering::Release);
+            Err(err) => {
+                self.overlay_failed("prepare", &err);
                 None
             }
         }

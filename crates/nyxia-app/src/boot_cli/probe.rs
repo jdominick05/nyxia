@@ -1389,6 +1389,9 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
                     crate::boot_summary::SameRootSignatureSetsSummary::capture(),
                 ),
                 xbox_cmdlist_ext_slots: facts.xbox_cmdlist_ext_slots,
+                direct_mesh_dispatch: Some(
+                    crate::boot_summary::DirectMeshDispatchSummary::capture(),
+                ),
                 dstorage: facts.dstorage,
                 pipeline_cache: facts.pipeline_cache,
                 shader_cache: facts.shader_cache,
@@ -1500,6 +1503,8 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
             summary.same_root_signature_sets =
                 Some(crate::boot_summary::SameRootSignatureSetsSummary::capture());
             summary.xbox_cmdlist_ext_slots = wave67_outcomes.xbox_cmdlist_ext_slots;
+            summary.direct_mesh_dispatch =
+                Some(crate::boot_summary::DirectMeshDispatchSummary::capture());
             summary.dstorage = wave67_outcomes.dstorage;
             summary.pipeline_cache = pipeline_cache_outcome;
             summary.shader_cache = shader_cache_outcome;

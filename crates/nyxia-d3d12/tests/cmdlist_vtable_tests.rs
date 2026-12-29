@@ -2788,7 +2788,7 @@ fn xbox_and_desktop_vtable_offsets_and_discovery_stubs_match_contract() {
     // 62 (`CopyMemoryToMemoryX`), 70 (`OMSetDepthBounds`),
     // 71 (`Write32BitValueBottomOfPipeX`), 72 (`Write64BitValueBottomOfPipeX`),
     // 73 (`Wait32BitValueX`), 74 (`Wait64BitValueX`), 75/101/126/142 (void state hints),
-    // 80 (`DispatchX`), 85 (`CopyTextureRegionX`), 86 (`CopyResourceX`),
+    // 80 (`DispatchX`), 85 (`CopyTextureRegionX`), 86 (`CopyResourceX`), 129 (`DispatchMesh`),
     // 146 (Enhanced Barriers `Barrier`), and 148 (inline upload allocation).
     let mut xbox_only_ptrs = HashSet::new();
     for slot in 62..=255 {
@@ -2796,7 +2796,7 @@ fn xbox_and_desktop_vtable_offsets_and_discovery_stubs_match_contract() {
         let d_ptr = unsafe { *d_vtbl.add(slot) };
         if matches!(
             slot,
-            62 | 70 | 71 | 72 | 73 | 74 | 75 | 80 | 85 | 86 | 101 | 126 | 142 | 146 | 148
+            62 | 70 | 71 | 72 | 73 | 74 | 75 | 80 | 85 | 86 | 101 | 126 | 129 | 142 | 146 | 148
         ) {
             assert_ne!(x_ptr, 0, "Xbox handler slot {slot} must be non-null");
             assert_ne!(
@@ -2811,7 +2811,7 @@ fn xbox_and_desktop_vtable_offsets_and_discovery_stubs_match_contract() {
             assert_eq!(x_ptr, d_ptr, "tail slot {slot} must match");
         }
     }
-    assert_eq!(xbox_only_ptrs.len(), 15);
+    assert_eq!(xbox_only_ptrs.len(), 16);
 
     // Slots 27..=31 and 60 are distinct non-dereferencing E_NOTIMPL discovery stubs.
     type XboxStubFn =

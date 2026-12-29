@@ -86,6 +86,29 @@ fn nested_scopes_are_exclusive_and_the_parts_add_up_to_the_frame() {
 }
 
 #[test]
+fn readback_is_counted_per_frame_with_its_reason() {
+    let _on = enabled_session(false);
+    let mut session = Session::new();
+    lock(readback_reason()).take();
+    assert!(close(&mut session).is_none());
+    {
+        let _present = scope(Category::Present);
+        let _readback = readback("screenshot_f12");
+        pause();
+    }
+    let frame = close(&mut session).expect("over the 1 ms limit");
+    assert_eq!(frame.readback, Some("screenshot_f12"));
+    assert!(ms(&frame, Category::Readback) >= 4.0);
+    assert!(format_slow_frame(&frame).contains("readback_reason=screenshot_f12"));
+    pause();
+    let next = close(&mut session).expect("over the 1 ms limit");
+    assert_eq!(next.readback, None, "the reason does not carry over");
+    let total = session.readback["screenshot_f12"];
+    assert_eq!(total.frames, 1);
+    assert!(total.ms >= 4.0);
+}
+
+#[test]
 fn a_scope_open_across_a_present_is_split_between_the_frames() {
     let _on = enabled_session(false);
     let mut session = Session::new();
