@@ -3,8 +3,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::sleep;
 use std::time::Duration;
 
-use gantry_host_api::command::{CommandListKind, SubmitDesc};
-use gantry_host_api::{ComputePipelineId, GpuError, HostGpu};
+use gantry_host_api::command::{Barrier, BufferFill, CommandListKind, DispatchArgs, SubmitDesc};
+use gantry_host_api::execution::{GlobalBarrier, MemoryAccess, SyncStages};
+use gantry_host_api::resource::ResourceState;
+use gantry_host_api::{BufferId, CommandListId, ComputePipelineId, GpuError, HostGpu};
 
 use super::gpu::{GpuTimer, SpanKind};
 use super::*;
@@ -300,7 +302,9 @@ fn gpu_spans_are_reported_per_frame_and_queue_once_the_fence_passes() {
         .end_pass(&*host, graphics, || Ok(()))
         .expect("end pass");
     for list in [compute, graphics] {
-        host.end_command_list(list).expect("end");
+        timer
+            .end_list(&*host, list, || host.end_command_list(list))
+            .expect("end");
     }
 
     let frame = current_frame();
@@ -380,7 +384,9 @@ fn gpu_query_slots_are_read_back_while_frames_are_fast_and_when_none_is_left() {
                 .dispatch(&*host, list, false, || Ok(()))
                 .expect("dispatch");
         }
-        host.end_command_list(list).expect("end");
+        timer
+            .end_list(&*host, list, || host.end_command_list(list))
+            .expect("end");
         let ids = [list];
         let desc = SubmitDesc::new(&ids);
         timer
@@ -435,7 +441,9 @@ fn failed_submissions_signals_and_passes_neither_lose_slots_nor_report_old_value
             }
         });
         let _ = timer.end_pass(&*host, list, || Ok(()));
-        host.end_command_list(list).expect("end");
+        timer
+            .end_list(&*host, list, || host.end_command_list(list))
+            .expect("end");
         let ids = [list];
         let desc = SubmitDesc::new(&ids);
         let result = timer.submit(&*host, &desc, "direct", |desc| {
@@ -641,4 +649,266 @@ fn upload_pool_batches_are_charged_to_their_category() {
         ms(&frame, Category::TexturePrepare)
     );
     assert_eq!(ms(&frame, Category::Descriptors), 0.0);
+}
+
+#[test]
+fn a_clear_inside_a_pass_is_counted_and_gets_no_span_of_its_own() {
+    let _on = enabled_session(true);
+    configure(3_600_000, true);
+    set_gpu_breakdown(Breakdown::All);
+    let mock = Arc::new(TimestampTestHost::new(true, 1_000_000_000));
+    let host: Arc<dyn HostGpu> = Arc::clone(&mock) as Arc<dyn HostGpu>;
+    let timer = GpuTimer::new(&host);
+    on_present();
+    let frame = current_frame();
+    let list = timed_list(&timer, &*host, CommandListKind::Graphics);
+    let clear = |timer: &GpuTimer| {
+        timer
+            .command(
+                &*host,
+                list,
+                SpanKind::Clear,
+                "depth",
+                |c| c.clears += 1,
+                || Ok(()),
+            )
+            .expect("clear");
+    };
+    timer.begin_pass(&*host, list, || Ok(())).expect("pass");
+    clear(&timer);
+    timer.end_pass(&*host, list, || Ok(())).expect("end pass");
+    clear(&timer);
+    submit_timed(&timer, &*host, list);
+    let report = read_frame(&mock, frame);
+    assert_eq!(
+        (report.counts.clears, report.counts.passes, report.spans),
+        (2, 1, 2),
+        "{report:?}"
+    );
+    timer.destroy(&*host);
+}
+
+/// A list of `kind`, begun and known to `timer`.
+fn timed_list(timer: &GpuTimer, host: &dyn HostGpu, kind: CommandListKind) -> CommandListId {
+    let list = host.create_command_list(kind).expect("list");
+    timer.list_created(list, kind);
+    host.begin_command_list(list).expect("begin");
+    list
+}
+
+fn submit_timed(timer: &GpuTimer, host: &dyn HostGpu, list: CommandListId) {
+    timer
+        .end_list(host, list, || host.end_command_list(list))
+        .expect("end");
+    let ids = [list];
+    let desc = SubmitDesc::new(&ids);
+    timer
+        .submit(host, &desc, "direct", |desc| host.submit(desc))
+        .expect("submit");
+}
+
+fn read_frame(mock: &TimestampTestHost, frame: u64) -> gpu::FrameGpu {
+    gpu::harvest_all();
+    mock.complete_all_fences();
+    gpu::harvest_all();
+    gpu::take_frame(frame, true).expect("flushed")
+}
+
+#[test]
+fn busy_and_idle_time_come_from_the_brackets_in_tick_order() {
+    // Out of order, one inside another, and a gap before and between.
+    let mut brackets = [(50, 70), (10, 30), (15, 20)];
+    assert_eq!(gpu::busy_and_idle(&mut brackets, None), (40, 20));
+    let mut brackets = [(10, 30), (50, 70)];
+    assert_eq!(gpu::busy_and_idle(&mut brackets, Some(4)), (40, 26));
+    // Work that began before the frame before ended is not counted twice.
+    let mut brackets = [(10, 30)];
+    assert_eq!(gpu::busy_and_idle(&mut brackets, Some(25)), (5, 0));
+}
+
+#[test]
+fn the_breakdown_switch_reads_one_as_alternate_frames() {
+    assert_eq!(parse_breakdown(None), Breakdown::Off);
+    assert_eq!(parse_breakdown(Some("0")), Breakdown::Off);
+    assert_eq!(parse_breakdown(Some("1")), Breakdown::Alternate);
+    assert_eq!(parse_breakdown(Some(" all ")), Breakdown::All);
+}
+
+#[test]
+fn a_list_copies_its_span_results_out_once_and_idle_time_is_the_gap() {
+    let _on = enabled_session(true);
+    configure(3_600_000, true);
+    let mock = Arc::new(TimestampTestHost::new(true, 1_000_000_000));
+    mock.use_clock();
+    let host: Arc<dyn HostGpu> = Arc::clone(&mock) as Arc<dyn HostGpu>;
+    let timer = GpuTimer::new(&host);
+    // The clock of this host is not that of the frames other tests left behind.
+    gpu::begin_session();
+    on_present();
+    let frame = current_frame();
+    for _ in 0..2 {
+        let list = timed_list(&timer, &*host, CommandListKind::Compute);
+        for _ in 0..100 {
+            timer
+                .dispatch(&*host, list, false, || Ok(()))
+                .expect("dispatch");
+        }
+        let before = mock.resolve_count();
+        submit_timed(&timer, &*host, list);
+        // One copy for the list's hundred spans and one for the bracket.
+        assert_eq!(mock.resolve_count() - before, 2);
+        mock.advance_clock(50_000_000);
+    }
+    let report = read_frame(&mock, frame);
+    assert_eq!(report.spans, 200);
+    // The clock steps 1 ms per timestamp: 1 ms per span and per bracket.
+    assert!((report.covered_ms - 200.0).abs() < 1e-6, "{report:?}");
+    assert!((report.busy_ms - 2.0).abs() < 1e-6, "{report:?}");
+    // 50 ms advanced plus the 200 timestamps of the second list.
+    assert!((report.idle_ms - 250.0).abs() < 2.0, "{report:?}");
+    timer.destroy(&*host);
+}
+
+#[test]
+fn the_breakdown_counts_and_times_what_goes_through_the_session_host() {
+    let _on = enabled_session(true);
+    configure(3_600_000, true);
+    set_gpu_breakdown(Breakdown::All);
+    let mock = Arc::new(TimestampTestHost::new(true, 1_000_000_000));
+    let inner: Arc<dyn HostGpu> = Arc::clone(&mock) as Arc<dyn HostGpu>;
+    let host = crate::SessionHostGpu::new(inner);
+    on_present();
+    let frame = current_frame();
+    let list = host
+        .create_command_list(CommandListKind::Compute)
+        .expect("list");
+    host.begin_command_list(list).expect("begin");
+    let narrow = GlobalBarrier::new(
+        SyncStages::COPY,
+        MemoryAccess::COPY_WRITE,
+        SyncStages::COMPUTE_SHADING,
+        MemoryAccess::SHADER_READ,
+    );
+    let one_sided = GlobalBarrier::new(
+        SyncStages::ALL,
+        MemoryAccess::ANY_WRITE,
+        SyncStages::COPY,
+        MemoryAccess::COPY_READ,
+    );
+    // The mock may refuse what has no real resources behind it; it is counted all the same.
+    let _ = host.global_barriers(list, &[GlobalBarrier::FULL]);
+    let _ = host.global_barriers(list, &[one_sided]);
+    let _ = host.global_barriers(list, &[narrow]);
+    let buffer = BufferId::new(0x7002, 1);
+    let uav = ResourceState::UnorderedAccess;
+    let _ = host.barriers(list, &[Barrier::buffer(buffer, uav, uav)]);
+    let _ = host.barriers(list, &[Barrier::buffer(buffer, ResourceState::Common, uav)]);
+    let _ = host.fill_buffer(list, &BufferFill::new(buffer, 0, 16, 0));
+    let _ = host.dispatch(list, DispatchArgs::new(1, 1, 1));
+    host.end_command_list(list).expect("end");
+    host.submit(&SubmitDesc::new(&[list])).expect("submit");
+
+    let report = read_frame(&mock, frame);
+    let counts = report.counts;
+    assert_eq!(
+        (
+            counts.full_barriers,
+            counts.one_sided_barriers,
+            counts.narrow_barriers
+        ),
+        (1, 1, 1),
+        "{report:?}"
+    );
+    assert_eq!(
+        (
+            counts.barrier_calls,
+            counts.all_stage_barrier_calls,
+            counts.uav_entries,
+            counts.copies,
+            counts.dispatches
+        ),
+        (2, 1, 1, 1, 1),
+        "{report:?}"
+    );
+    assert_eq!(report.spans, 7, "{report:?}");
+    let line = gpu::format_frame(frame, &report);
+    for part in [
+        "full_barriers=1",
+        "barrier_full x1",
+        "barrier_resource_all_stages x1",
+        "copy x1",
+        "copy:fill x1",
+        "idle_ms=",
+    ] {
+        assert!(line.contains(part), "{part}: {line}");
+    }
+    host.shutdown();
+}
+
+#[test]
+fn every_other_frame_is_untimed_and_a_frame_has_a_span_cap() {
+    let _on = enabled_session(true);
+    configure(3_600_000, true);
+    set_gpu_breakdown(Breakdown::Alternate);
+    let mock = Arc::new(TimestampTestHost::new(true, 1_000_000_000));
+    mock.use_clock();
+    let host: Arc<dyn HostGpu> = Arc::clone(&mock) as Arc<dyn HostGpu>;
+    let timer = GpuTimer::new(&host);
+    on_present();
+    if current_frame() & 1 == 1 {
+        on_present();
+    }
+    let run = |dispatches: u64| {
+        let frame = current_frame();
+        let list = timed_list(&timer, &*host, CommandListKind::Compute);
+        for _ in 0..dispatches {
+            timer
+                .dispatch(&*host, list, false, || Ok(()))
+                .expect("dispatch");
+        }
+        submit_timed(&timer, &*host, list);
+        read_frame(&mock, frame)
+    };
+    let timed = run(gpu::MAX_FRAME_SPANS + 5);
+    assert_eq!(
+        (timed.spans, timed.counts.capped, timed.counts.off),
+        (gpu::MAX_FRAME_SPANS, 5, 0),
+        "{timed:?}"
+    );
+    on_present();
+    let untimed = run(7);
+    assert_eq!(
+        (untimed.spans, untimed.counts.off, untimed.counts.dispatches),
+        (0, 7, 7),
+        "{untimed:?}"
+    );
+    // The bracket is there either way.
+    assert!(untimed.busy_ms > 0.0, "{untimed:?}");
+    timer.destroy(&*host);
+}
+
+#[test]
+fn spans_whose_results_cannot_be_copied_out_are_counted_as_lost() {
+    let _on = enabled_session(true);
+    configure(3_600_000, true);
+    let mock = Arc::new(TimestampTestHost::new(true, 1_000_000_000));
+    let host: Arc<dyn HostGpu> = Arc::clone(&mock) as Arc<dyn HostGpu>;
+    let timer = GpuTimer::new(&host);
+    let dropped = gpu::dropped_spans();
+    on_present();
+    let frame = current_frame();
+    let list = timed_list(&timer, &*host, CommandListKind::Compute);
+    for _ in 0..3 {
+        timer
+            .dispatch(&*host, list, false, || Ok(()))
+            .expect("dispatch");
+    }
+    mock.fail_next_resolve.store(true, Ordering::Release);
+    submit_timed(&timer, &*host, list);
+    let report = read_frame(&mock, frame);
+    assert_eq!((report.spans, report.counts.lost), (0, 3), "{report:?}");
+    assert_eq!(gpu::dropped_spans() - dropped, 3);
+    let line = gpu::format_frame(frame, &report);
+    assert!(line.contains("lost_spans=3"), "{line}");
+    timer.destroy(&*host);
 }

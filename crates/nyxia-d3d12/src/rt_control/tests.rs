@@ -245,16 +245,35 @@ pub(crate) struct TimestampTestHost {
     dispatches_recorded: AtomicUsize,
     /// Fail the next submissions, one per count.
     pub(crate) fail_submits: AtomicUsize,
+    /// Fail the next result copy.
+    pub(crate) fail_next_resolve: AtomicBool,
     /// Submissions that carried no command list.
     pub(crate) signal_only_submits: AtomicUsize,
     fence_values: Mutex<HashMap<FenceId, u64>>,
     readback_addrs: Mutex<HashMap<u64, (BufferId, u64)>>,
     next_delta_ticks: AtomicU64,
+    /// When not zero, each timestamp written advances it by one delta and records it.
+    clock: AtomicU64,
+    written: Mutex<HashMap<u32, u64>>,
     fail_fence_poll: AtomicBool,
     fail_wait_idle: AtomicBool,
 }
 
 impl TimestampTestHost {
+    /// From now on timestamps come from a clock that each write advances by one delta.
+    pub(crate) fn use_clock(&self) {
+        self.clock.store(1_000_000, Ordering::Release);
+    }
+
+    /// Let time pass between two timestamps.
+    pub(crate) fn advance_clock(&self, ticks: u64) {
+        self.clock.fetch_add(ticks, Ordering::AcqRel);
+    }
+
+    pub(crate) fn resolve_count(&self) -> usize {
+        self.resolve_queries_calls.load(Ordering::Relaxed)
+    }
+
     /// Report every fence as passed.
     pub(crate) fn complete_all_fences(&self) {
         for value in self.fence_values.lock().unwrap().values_mut() {
@@ -276,10 +295,13 @@ impl TimestampTestHost {
             resolve_queries_calls: AtomicUsize::new(0),
             dispatches_recorded: AtomicUsize::new(0),
             fail_submits: AtomicUsize::new(0),
+            fail_next_resolve: AtomicBool::new(false),
             signal_only_submits: AtomicUsize::new(0),
             fence_values: Mutex::new(HashMap::new()),
             readback_addrs: Mutex::new(HashMap::new()),
             next_delta_ticks: AtomicU64::new(1_000_000), // 1.0 ms at 1 GHz
+            clock: AtomicU64::new(0),
+            written: Mutex::new(HashMap::new()),
             fail_fence_poll: AtomicBool::new(false),
             fail_wait_idle: AtomicBool::new(false),
         }
@@ -566,37 +588,54 @@ impl HostGpu for TimestampTestHost {
         &self,
         _list: CommandListId,
         _heap: QueryHeapId,
-        _index: u32,
+        index: u32,
     ) -> GpuResult<()> {
         self.write_timestamp_calls.fetch_add(1, Ordering::Relaxed);
+        if self.clock.load(Ordering::Acquire) != 0 {
+            let step = self.next_delta_ticks.load(Ordering::Acquire);
+            let now = self.clock.fetch_add(step, Ordering::AcqRel) + step;
+            self.written.lock().unwrap().insert(index, now);
+        }
         Ok(())
     }
     fn resolve_queries(
         &self,
         _list: CommandListId,
-        _range: QueryRange,
+        range: QueryRange,
         destination: GpuAddress,
     ) -> GpuResult<()> {
         self.resolve_queries_calls.fetch_add(1, Ordering::Relaxed);
-        let target = {
-            let map = self.readback_addrs.lock().unwrap();
-            map.iter().find_map(|(&base, &(buf_id, size))| {
-                if destination >= base && destination + 16 <= base + size {
-                    Some((buf_id, destination - base))
+        if self.fail_next_resolve.swap(false, Ordering::AcqRel) {
+            return Err(GpuError::OutOfRange);
+        }
+        for pair in 0..range.count / 2 {
+            let destination = destination + u64::from(pair) * 16;
+            let target = {
+                let map = self.readback_addrs.lock().unwrap();
+                map.iter().find_map(|(&base, &(buf_id, size))| {
+                    if destination >= base && destination + 16 <= base + size {
+                        Some((buf_id, destination - base))
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some((buf_id, offset)) = target {
+                let first = range.first + pair * 2;
+                let (start, end) = if self.clock.load(Ordering::Acquire) != 0 {
+                    let written = self.written.lock().unwrap();
+                    (written[&first], written[&(first + 1)])
                 } else {
-                    None
-                }
-            })
-        };
-        if let Some((buf_id, offset)) = target {
-            let start: u64 = 10_000_000;
-            let end = start + self.next_delta_ticks.load(Ordering::Acquire);
-            let mut raw = [0u8; 16];
-            raw[0..8].copy_from_slice(&start.to_le_bytes());
-            raw[8..16].copy_from_slice(&end.to_le_bytes());
-            let mut mapped = self.inner.map_buffer(buf_id, offset, 16)?;
-            mapped.write(0, &raw)?;
-            self.inner.unmap_buffer(mapped);
+                    let start: u64 = 10_000_000;
+                    (start, start + self.next_delta_ticks.load(Ordering::Acquire))
+                };
+                let mut raw = [0u8; 16];
+                raw[0..8].copy_from_slice(&start.to_le_bytes());
+                raw[8..16].copy_from_slice(&end.to_le_bytes());
+                let mut mapped = self.inner.map_buffer(buf_id, offset, 16)?;
+                mapped.write(0, &raw)?;
+                self.inner.unmap_buffer(mapped);
+            }
         }
         Ok(())
     }
