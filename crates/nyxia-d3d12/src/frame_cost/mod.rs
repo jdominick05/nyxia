@@ -515,12 +515,17 @@ pub(crate) fn current_frame() -> u64 {
 
 /// The GPU reported a fault or was lost.
 pub fn note_device_lost() {
-    if !DEVICE_LOST.swap(true, Ordering::AcqRel) && enabled() {
+    if DEVICE_LOST.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if enabled() {
         let line = lock(session()).in_progress_line("gpu_fault");
         if let Some(line) = line {
             eprintln!("{line}");
         }
     }
+    // The submissions in flight, whether or not frame times are on.
+    crate::submit_log::print_on_device_lost();
 }
 
 /// Whether [`note_device_lost`] has been called this session.

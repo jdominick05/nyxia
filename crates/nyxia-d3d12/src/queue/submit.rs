@@ -299,7 +299,11 @@ fn log_submission(
             D3D12_COMMAND_LIST_TYPE_COPY => "copy",
             _ => "other",
         },
-        frame: obj.state.presented_frame_count(),
+        frame: if frame_cost::enabled() {
+            frame_cost::current_frame()
+        } else {
+            obj.state.presented_frame_count()
+        },
         lists: lists.len(),
         fence,
         finished_before: fence.and_then(|(fence, _)| obj.state.host.fence_value(fence).ok()),
@@ -309,7 +313,6 @@ fn log_submission(
 
 /// Mark `obj`'s queue timeline reaper and shared device timeline as failed after `DeviceLost`.
 fn mark_queue_device_lost(obj: &ID3D12CommandQueue) {
-    crate::submit_log::device_lost(&*obj.state.host);
     let tl_guard = obj.state.timeline.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(tl) = tl_guard.as_ref() {
         tl.reaper.mark_failed_with_reason(true);

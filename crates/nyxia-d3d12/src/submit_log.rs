@@ -1,17 +1,17 @@
-//! The last command list submissions, printed once when the device is lost: which submission,
-//! which queue, which pipelines its lists bound, and which submissions had finished.
+//! The last command list submissions, printed when the device is lost: which submission, which
+//! queue, which pipelines its lists bound, and which submissions had finished.
 //!
 //! A GPU page fault is reported at whatever call first notices the lost device, so this is what
 //! says which work was in flight. Always on: each submission keeps one bounded record and reads
-//! its queue's timeline fence once. Nothing is printed unless the device is lost. Output is local
-//! log lines with digests and counters, never shader contents or addresses.
+//! its queue's timeline fence once. [`crate::frame_cost::note_device_lost`] prints it, once a
+//! session, next to the line with the frame that was running. Output is local log lines with
+//! digests and counters, never shader contents or addresses.
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use gantry_host_api::{FenceId, HostGpu};
+use gantry_host_api::FenceId;
 
 use crate::skip_ledger::{PipelineIdentity, hex, stage_name};
 
@@ -55,7 +55,7 @@ impl BoundPipelines {
 pub(crate) struct Submission {
     pub(crate) submission: u64,
     pub(crate) queue: &'static str,
-    /// Frames presented before it.
+    /// The frame being built, numbered as in the `[nyxia-frame]` lines.
     pub(crate) frame: u64,
     pub(crate) lists: usize,
     /// The queue's timeline fence and the value this submission signals. `None` for a
@@ -97,9 +97,9 @@ impl SubmitLog {
     }
 
     /// The report: a summary line, then the newest unfinished submissions and the newest
-    /// finished one of each queue. `fence_now` reads a fence after the loss; a lost device may
-    /// refuse or return any value, so it is printed but not used to decide what finished.
-    pub(crate) fn report(&self, fence_now: impl Fn(FenceId) -> Option<u64>) -> String {
+    /// finished one of each queue. Only fence values read before a submission decide what had
+    /// finished: a lost device may answer anything.
+    pub(crate) fn report(&self) -> String {
         let number = |v: Option<u64>| v.map_or_else(|| "unknown".to_owned(), |v| v.to_string());
         let last_finished = self
             .entries
@@ -143,14 +143,13 @@ impl SubmitLog {
             };
             let _ = writeln!(
                 out,
-                "[nyxia-d3d12]   submission={} queue={} frame={} lists={} state={state} ticket={} finished_before={} fence_now={} pipelines={} cut={}",
+                "[nyxia-d3d12]   submission={} queue={} frame={} lists={} state={state} ticket={} finished_before={} pipelines={} cut={}",
                 s.submission,
                 s.queue,
                 s.frame,
                 s.lists,
                 number(s.fence.map(|(_, ticket)| ticket)),
                 number(s.finished_before),
-                number(s.fence.and_then(|(fence, _)| fence_now(fence))),
                 s.bound.pipelines.len(),
                 s.bound.cut,
             );
@@ -167,7 +166,6 @@ impl SubmitLog {
 }
 
 static LOG: Mutex<Option<SubmitLog>> = Mutex::new(None);
-static REPORTED: AtomicBool = AtomicBool::new(false);
 
 fn log() -> MutexGuard<'static, Option<SubmitLog>> {
     LOG.lock().unwrap_or_else(|p| p.into_inner())
@@ -181,16 +179,57 @@ pub(crate) fn record(submission: Submission) {
         .push(submission);
 }
 
-/// Print the report, once per process.
-pub(crate) fn device_lost(host: &dyn HostGpu) {
-    if REPORTED.swap(true, Ordering::Relaxed) {
-        return;
-    }
-    // Taken out so that no lock is held while the host is asked for fence values.
+/// Print the submissions kept, and forget them.
+pub(crate) fn print_on_device_lost() {
     let taken = log().take();
     if let Some(log) = taken {
-        eprint!("{}", log.report(|fence| host.fence_value(fence).ok()));
+        eprint!("{}", log.report());
     }
+}
+
+/// Lines printed about draws that left a root view unset.
+const MAX_UNSET_VIEW_LINES: usize = 32;
+
+/// The (pipeline, root parameter) pairs already named.
+#[derive(Debug, Default)]
+struct SaidViews(Vec<([u8; 32], u32)>);
+
+impl SaidViews {
+    /// Whether to print this pair now.
+    fn first_time(&mut self, key: ([u8; 32], u32)) -> bool {
+        if self.0.len() >= MAX_UNSET_VIEW_LINES || self.0.contains(&key) {
+            return false;
+        }
+        self.0.push(key);
+        true
+    }
+}
+
+static UNSET_VIEWS: Mutex<SaidViews> = Mutex::new(SaidViews(Vec::new()));
+
+/// A draw left the root view at `param` unset. The host refuses an unset table or heap but leaves
+/// an unset root view zero, so a shader that reads it reads address 0.
+pub(crate) fn note_unset_root_view(
+    pipeline: Option<&Arc<PipelineIdentity>>,
+    param: u32,
+    kind: &str,
+) {
+    let hash = pipeline.map_or([0; 32], |p| p.hash);
+    let first = UNSET_VIEWS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .first_time((hash, param));
+    if !first {
+        return;
+    }
+    let mut line = format!(
+        "[nyxia-d3d12] root_view_unset kind={kind} param={param} pipeline={}",
+        hex(&hash)
+    );
+    for (stage, digest) in pipeline.into_iter().flat_map(|p| &p.stages) {
+        let _ = write!(line, " {}={}", stage_name(*stage), hex(digest));
+    }
+    eprintln!("{line}");
 }
 
 #[cfg(test)]
@@ -235,8 +274,7 @@ mod tests {
         log.push(submission(2, "compute", 2, 1, 0, &[0x22]));
         // Submission 3 saw that the direct queue had finished ticket 1.
         log.push(submission(3, "direct", 1, 2, 1, &[0x33, 0x33, 0x44]));
-        // A lost device may answer anything: the value is shown, not believed.
-        let report = log.report(|_| Some(u64::MAX));
+        let report = log.report();
         let lines: Vec<&str> = report.lines().collect();
         assert_eq!(
             lines[0],
@@ -262,12 +300,25 @@ mod tests {
         for n in 1..=many {
             log.push(submission(n, "direct", 1, n, 0, &[]));
         }
-        let report = log.report(|_| None);
+        let report = log.report();
         assert!(report.starts_with(&format!(
             "[nyxia-d3d12] device_lost_submissions kept={KEPT} newest={many} last_finished=unknown unfinished={KEPT}\n"
         )));
         assert_eq!(report.lines().count(), 1 + MAX_PRINTED_UNFINISHED);
-        assert!(report.contains("fence_now=unknown"));
+    }
+
+    #[test]
+    fn an_unset_root_view_is_named_once_per_pipeline_up_to_the_bound() {
+        let mut said = SaidViews::default();
+        assert!(said.first_time(([1; 32], 2)));
+        assert!(!said.first_time(([1; 32], 2)));
+        assert!(said.first_time(([1; 32], 3)));
+        assert!(said.first_time(([2; 32], 2)));
+        for param in 10..10 + MAX_UNSET_VIEW_LINES as u32 {
+            said.first_time(([3; 32], param));
+        }
+        assert_eq!(said.0.len(), MAX_UNSET_VIEW_LINES);
+        assert!(!said.first_time(([4; 32], 0)));
     }
 
     #[test]

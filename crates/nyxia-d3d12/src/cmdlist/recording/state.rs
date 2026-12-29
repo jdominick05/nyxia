@@ -2526,6 +2526,18 @@ impl Recording {
         if !self.graphics_root.dirty && !shadow_changed {
             return Ok(());
         }
+        for (index, meta) in self.graphics_root.params.iter().enumerate() {
+            let kind = match meta {
+                crate::root_sig::RootParamMeta::Cbv { .. } => "cbv",
+                crate::root_sig::RootParamMeta::Srv { .. } => "srv",
+                crate::root_sig::RootParamMeta::Uav { .. } => "uav",
+                _ => continue,
+            };
+            let index = index as u32;
+            if !self.graphics_root.descriptors.contains_key(&index) {
+                crate::submit_log::note_unset_root_view(self.skips.graphics.as_ref(), index, kind);
+            }
+        }
         let pso_ordinal = if crate::trace::d3d12_trace_enabled() {
             self.bound_graphics_variant
                 .and_then(|id| crate::frame_inspect::lookup_graphics_pso_ordinal(host, id))
