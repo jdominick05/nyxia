@@ -1705,7 +1705,11 @@ impl nyxia_d3d12::exports::DirtyPageTracker for OsDirtyPageTracker {
             let _ = self.memory.free(region);
             return None;
         };
-        let _ = self.page_watch.reset_dirty_pages(&handle);
+        if self.page_watch.reset_dirty_pages(&handle).is_err() {
+            let _ = self.page_watch.unregister_watch(handle);
+            let _ = self.memory.free(region);
+            return None;
+        }
         Some(Box::new(OsWatchedBufferMemory {
             memory: Arc::clone(&self.memory),
             page_watch: Arc::clone(&self.page_watch),

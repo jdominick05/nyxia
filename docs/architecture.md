@@ -78,10 +78,10 @@ Pure Rust OS trait seam with zero Win32 or POSIX types in public signatures:
 
 | Module | Responsibility |
 |---|---|
-| `memory.rs`, `physical.rs`, `watch.rs` | `HostMemory`, physical backing sections for `XMem` aliasing, and `PageWatch` dirty-page tracking (macOS `PageWatch` stubbed; Linux `userfaultfd` stubbed). |
+| `memory.rs`, `physical.rs`, `watch.rs` | `HostMemory`, physical backing sections for `XMem` aliasing, and `PageWatch` dirty-page tracking (Windows `MEM_WRITE_WATCH`; Linux `>= 6.7` `userfaultfd` `UFFD_FEATURE_WP_ASYNC` + `PAGEMAP_SCAN` with `Unsupported` fallback to hashing; macOS `PageWatch` stubbed). |
 | `clock.rs`, `thread.rs`, `sync.rs` | `HostClock`, `HostThread`, `HostEvent`, `HostSemaphore`, `HostMutex`, and `AddressWaitTable`. |
 | `audio.rs`, `input.rs`, `library.rs` | `RingBufferAudio` (+ Windows `winmm` playback), `VirtualInput` (+ 4-slot Windows XInput polling and keyboard merging), and `SignedLibraryLoader` / `LoadedLibrary` (Windows `WinVerifyTrust` + `LoadLibraryExW` confined to a fixed directory; Linux/macOS unsupported-platform fallback). |
-| `windows.rs`, `linux.rs`, `macos.rs`, `stubs.rs`, `error.rs` | Platform backends (`windows-sys`, `libc`) and shared error types. |
+| `windows/`, `linux/`, `macos.rs`, `stubs.rs`, `error.rs` | Platform backends (`windows-sys`, `libc`) and shared error types. |
 
 ### `crates/nyxia-hle` — PE32+ Loader & Console / Win64 HLE
 

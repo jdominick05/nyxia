@@ -41,8 +41,25 @@ struct Case {
     format: DXGI_FORMAT,
     flags: u32,
     layout: u32,
+    mips: u16,
+    samples: u32,
     /// Bytes, after the 64 KiB placement alignment.
     size: u64,
+}
+
+impl Case {
+    fn mips(self, mips: u16) -> Self {
+        Self { mips, ..self }
+    }
+
+    fn samples(self, samples: u32) -> Self {
+        Self { samples, ..self }
+    }
+
+    /// The texture computer lays a mip chain and several samples out by itself.
+    fn computer_follows_the_rule(&self) -> bool {
+        self.mips == 1 && self.samples == 1
+    }
 }
 
 fn case(
@@ -60,6 +77,8 @@ fn case(
         format,
         flags,
         layout,
+        mips: 1,
+        samples: 1,
         size,
     }
 }
@@ -131,6 +150,35 @@ fn cases() -> Vec<Case> {
             DEPTH_STENCIL,
             0,
             2 * BLOCK_64K,
+        ),
+        // Two mips of 4 and of 1 bytes, each plane on 64 KiB: 159 and 40 blocks.
+        case(
+            "1080p depth and stencil with mips",
+            fhd,
+            D32_FLOAT_S8X24_UINT,
+            DEPTH_STENCIL,
+            0,
+            (159 + 40) * BLOCK_64K,
+        )
+        .mips(2),
+        // Four samples of 4 and of 1 bytes: 507 and 127 blocks.
+        case(
+            "1080p depth and stencil, four samples",
+            fhd,
+            D32_FLOAT_S8X24_UINT,
+            DEPTH_STENCIL,
+            0,
+            (507 + 127) * BLOCK_64K,
+        )
+        .samples(4),
+        // Rows of 7,680 and, padded to 256, 2,048 bytes.
+        case(
+            "1080p linear depth and stencil",
+            fhd,
+            D32_FLOAT_S8X24_UINT,
+            DEPTH_STENCIL,
+            0x100,
+            161 * BLOCK_64K,
         ),
     ]
 }
@@ -325,10 +373,14 @@ fn every_size_answer_and_every_creation_agree() {
         let mut desc =
             D3D12_RESOURCE_DESC::texture_2d(case.format, case.width, case.height, case.flags);
         desc.layout = case.layout;
+        desc.mip_levels = case.mips;
+        desc.sample_desc.count = case.samples;
         let name = case.name;
         assert_eq!(slot_25(device, &desc), case.size, "slot 25, {name}");
         assert_eq!(slot_108(device, &desc), case.size, "slot 108, {name}");
-        assert_eq!(xg(&registry, &desc), case.size, "XG computer, {name}");
+        if case.computer_follows_the_rule() {
+            assert_eq!(xg(&registry, &desc), case.size, "XG computer, {name}");
+        }
         // A texture is created with the driver's layout only.
         if case.layout == 0 {
             let taken = slot_127(device, &allocator, &desc, D3D12_HEAP_FLAG_NONE);

@@ -29,6 +29,14 @@ pub(super) unsafe extern "win64" fn cmd_set_descriptor_heaps(
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
         return;
     };
+    // Set for a call that is refused below too: it only costs that list's submission a sync.
+    if num_heaps != 0 {
+        obj.state
+            .recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .uses_descriptor_heaps = true;
+    }
     if !obj.state.host.features().descriptor_heap_roots {
         crate::trace::trace_cmdlist_set_descriptor_heaps(num_heaps, 0);
         return;
@@ -311,6 +319,7 @@ pub(super) fn record_root_table(
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
+    rec.uses_descriptor_heaps = true;
     let phase = if is_compute {
         &mut rec.compute_root
     } else {
@@ -360,6 +369,7 @@ pub(super) fn record_root_table(
             }
         }
         drop(rec);
+        let _apart = crate::frame_cost::off_submit_sync();
         for range in &sync_ranges {
             obj.state.descriptors.sync_heap_range(
                 &*obj.state.host,
