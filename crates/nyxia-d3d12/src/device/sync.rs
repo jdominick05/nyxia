@@ -19,8 +19,8 @@ use crate::resource::gfx10_swizzle::{
 };
 use crate::shader_cache::new_shader_cache_session;
 use crate::trace::{
-    trace_create_command_signature, trace_create_query_heap, trace_create_shader_cache_session,
-    trace_device_slot, trace_xbox_get_resource_allocation_info1,
+    trace_allocation_info_desc, trace_create_command_signature, trace_create_query_heap,
+    trace_create_shader_cache_session, trace_device_slot, trace_xbox_get_resource_allocation_info1,
 };
 use crate::types::{
     D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_SIGNATURE_DESC,
@@ -517,9 +517,10 @@ pub(super) unsafe extern "win64" fn dev_get_resource_allocation_info(
         // SAFETY: `resource_descs` is non-null, `count * size_of::<D3D12_RESOURCE_DESC>()` fits
         // in `isize`, and the caller supplies `num_resource_descs` readable descriptors.
         let rd = unsafe { std::ptr::read_unaligned(resource_descs.add(i)) };
-        let Some((size, align)) =
-            resource_alloc_info_for_desc(dev.state.host.as_ref(), dev.state.device_origin, &rd)
-        else {
+        let answer =
+            resource_alloc_info_for_desc(dev.state.host.as_ref(), dev.state.device_origin, &rd);
+        trace_allocation_info_desc(25, i, count, &rd, answer);
+        let Some((size, align)) = answer else {
             return write_invalid();
         };
         let Some(aligned_offset) = align_up_checked(total_size, align) else {
@@ -1050,9 +1051,10 @@ pub(crate) unsafe extern "win64" fn dev_xbox_get_resource_allocation_info1(
         // SAFETY: `p_resource_descs` is non-null, `count * size_of::<D3D12_RESOURCE_DESC>()`
         // fits in `isize`, and the caller supplies `num_resource_descs` readable descriptors.
         let rd = unsafe { std::ptr::read_unaligned(p_resource_descs.add(i)) };
-        let Some((size, align)) =
-            resource_alloc_info_for_desc(dev.state.host.as_ref(), dev.state.device_origin, &rd)
-        else {
+        let answer =
+            resource_alloc_info_for_desc(dev.state.host.as_ref(), dev.state.device_origin, &rd);
+        trace_allocation_info_desc(108, i, count, &rd, answer);
+        let Some((size, align)) = answer else {
             return write_fail(u64::MAX, 0);
         };
         let Some(aligned_offset) = align_up_checked(total_size, align) else {

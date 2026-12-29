@@ -1004,6 +1004,57 @@ pub fn trace_device_slot(slot: u32, method: &'static str, this: *mut c_void) {
     eprintln!("[nyxia-d3d12] ID3D12Device.slot[{slot}] {method}(this={this:p})");
 }
 
+/// Emit one line for each descriptor an allocation query answers (slots 25 and 108), with the
+/// size and alignment it got (capped at 512 per process).
+pub fn trace_allocation_info_desc(
+    slot: u32,
+    index: usize,
+    count: usize,
+    desc: &D3D12_RESOURCE_DESC,
+    answer: Option<(u64, u64)>,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if EMITTED.fetch_add(1, Ordering::Relaxed) >= 512 {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_allocation_info_desc_trace(slot, index, count, desc, answer)
+    );
+}
+
+/// Format one descriptor line of an allocation query.
+#[must_use]
+pub fn format_allocation_info_desc_trace(
+    slot: u32,
+    index: usize,
+    count: usize,
+    desc: &D3D12_RESOURCE_DESC,
+    answer: Option<(u64, u64)>,
+) -> String {
+    let answer = match answer {
+        Some((size, alignment)) => format!("size={size:#x}, align={alignment:#x}"),
+        None => "refused".to_owned(),
+    };
+    format!(
+        "[nyxia-d3d12] AllocationInfo(slot={slot}, desc {}/{count}: dim={} width={} height={} depthOrArray={} mips={} format={} samples={} layout={} flags={:#x} align={:#x}) -> {answer}",
+        index + 1,
+        desc.dimension,
+        desc.width,
+        desc.height,
+        desc.depth_or_array_size,
+        desc.mip_levels,
+        desc.format,
+        desc.sample_desc.count,
+        desc.layout,
+        desc.flags,
+        desc.alignment,
+    )
+}
+
 /// Emit one Xbox-origin slot-108 `GetResourceAllocationInfo1` trace line (capped at 64 per process).
 ///
 /// The disabled path returns before formatting, touching atomics, or allocating.

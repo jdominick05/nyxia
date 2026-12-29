@@ -1,6 +1,7 @@
 //! Clean-room `xg_xs.dll` texture layout, tiling, copy, and address computer implementation.
 
 use std::ffi::c_void;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::dstorage::E_NOTIMPL;
@@ -21,6 +22,34 @@ fn xg_trace(render: impl FnOnce() -> String) {
     if crate::trace::should_trace_capped(crate::trace::HleTraceCategory::XgTextureComputer) {
         crate::trace::record_hle_call(render());
     }
+}
+
+/// With `NYXIA_TRACE_D3D12`, state the size and alignment a new computer will answer (capped at
+/// 512 per process), beside the Direct3D allocation query lines.
+fn trace_computer_size(d: &XGResourceDesc) {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if !*ENABLED.get_or_init(|| std::env::var_os("NYXIA_TRACE_D3D12").is_some())
+        || EMITTED.fetch_add(1, Ordering::Relaxed) >= 512
+    {
+        return;
+    }
+    let layout = compute_xg_resource_layout(d);
+    eprintln!(
+        "[nyxia-hle] XGCreateTextureComputer(dim={} width={} height={} depthOrArray={} mips={} format={} samples={} tile_mode={:#x} flags={:#x} align={:#x}) -> size={:#x}, align={:#x}",
+        d.dimension,
+        d.width,
+        d.height,
+        d.depth_or_array_size,
+        d.mip_levels,
+        d.format,
+        d.sample_count,
+        d.tile_mode,
+        d.misc_flags,
+        d.alignment,
+        layout.size_bytes,
+        layout.base_alignment_bytes,
+    );
 }
 
 nyxia_guest_fn! {
@@ -1122,6 +1151,7 @@ pub(super) unsafe extern "win64" fn win64_xg_create_texture_computer(
             d.alignment,
         )
     });
+    trace_computer_size(&d);
     let obj = Box::new(XGTextureComputerObject {
         lp_vtbl: xg_computer_vtbl(),
         refcount: AtomicU32::new(1),
