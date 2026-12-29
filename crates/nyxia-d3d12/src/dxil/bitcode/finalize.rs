@@ -93,6 +93,11 @@ impl BitcodeParser<'_> {
                                                 }
                                             }
                                         }
+                                        // Field 7 of a UAV record; other classes hold
+                                        // something else there.
+                                        let globally_coherent = class_idx == 1
+                                            && get_md_int(fields.get(7).copied().flatten())
+                                                .is_some_and(|v| v != 0);
                                         resources.push(DxilResourceBinding {
                                             class: class_idx as u8,
                                             range_id,
@@ -101,6 +106,7 @@ impl BitcodeParser<'_> {
                                             count,
                                             kind,
                                             stride,
+                                            globally_coherent,
                                             name,
                                         });
                                     }

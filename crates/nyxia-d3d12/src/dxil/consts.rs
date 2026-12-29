@@ -307,6 +307,7 @@ pub(crate) const OP_BITWISE_OR: u16 = 197;
 pub(crate) const OP_BITWISE_XOR: u16 = 198;
 pub(crate) const OP_BITWISE_AND: u16 = 199;
 pub(super) const OP_CONTROL_BARRIER: u16 = 224;
+pub(super) const OP_MEMORY_BARRIER: u16 = 225;
 pub(crate) const OP_ATOMIC_EXCHANGE: u16 = 229;
 pub(crate) const OP_ATOMIC_COMPARE_EXCHANGE: u16 = 230;
 pub(crate) const OP_ATOMIC_I_ADD: u16 = 234;
@@ -378,6 +379,9 @@ pub(super) const CAP_STORAGE_IMAGE_ARRAY_NON_UNIFORM: u32 = 5308;
 pub(super) const CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES: u32 = 5347;
 pub(super) const IMG_OPERAND_LOD: u32 = 0x02;
 pub(crate) const MEM_ACCESS_ALIGNED: u32 = 0x02;
+/// Memory operand of every load and store through a `globallycoherent` UAV. Under the GLSL450
+/// memory model a volatile access is also a coherent one (GLSL 4.60 section 4.10).
+pub(crate) const MEM_ACCESS_VOLATILE: u32 = 0x01;
 pub(super) const EXEC_MODEL_VERTEX: u32 = 0;
 pub(super) const EXEC_MODEL_FRAGMENT: u32 = 4;
 pub(super) const EXEC_MODEL_GLCOMPUTE: u32 = 5;
@@ -401,6 +405,7 @@ pub(super) const ALLOCA_EXPLICIT_TY_BIT: u64 = 1 << 6;
 pub(super) const ALLOCA_RESERVED_BIT7: u64 = 1 << 7;
 
 pub(super) const DEC_BLOCK: u32 = 2;
+pub(super) const DEC_COHERENT: u32 = 23;
 pub(crate) const DEC_BUILTIN: u32 = 11;
 pub(super) const DEC_LOCATION: u32 = 30;
 pub(super) const DEC_BINDING: u32 = 33;

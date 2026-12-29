@@ -80,6 +80,7 @@ pub(crate) enum DxilVal {
         space: u32,
         stride: u32,
         kind: u32,
+        coherent: bool,
     },
     HeapHandle {
         index_id: u32,
@@ -87,10 +88,21 @@ pub(crate) enum DxilVal {
         class: u8,
         stride: u32,
         kind: u32,
+        coherent: bool,
     },
 }
 
 impl DxilVal {
+    /// Memory operand for loads and stores through this handle.
+    pub(crate) fn mem_access(&self) -> u32 {
+        match self {
+            Self::Handle { coherent: true, .. } | Self::HeapHandle { coherent: true, .. } => {
+                MEM_ACCESS_ALIGNED | MEM_ACCESS_VOLATILE
+            }
+            _ => MEM_ACCESS_ALIGNED,
+        }
+    }
+
     pub(crate) fn scalar_aggregate(fields: Vec<(u32, SpirvScalarTy)>) -> Self {
         Self::Aggregate(
             fields

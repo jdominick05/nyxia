@@ -176,6 +176,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                     let uav_var = self
                         .uav_images_arr_var
                         .ok_or(ShaderBridgeError::Malformed("missing UAV images array"))?;
+                    self.mark_coherent_uav_images(&h, uav_var);
                     let img_ptr = self.b.alloc();
                     SpvBuilder::emit(
                         &mut self.b.body,
@@ -285,6 +286,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                 let uav_var = self
                     .uav_images_arr_var
                     .ok_or(ShaderBridgeError::Malformed("missing UAV images array"))?;
+                self.mark_coherent_uav_images(&h, uav_var);
                 let slot = self.load_handle_desc_slot(&h)?;
                 let img_ptr = self.b.alloc();
                 SpvBuilder::emit(
@@ -307,5 +309,18 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
             }
         }
         Ok(())
+    }
+
+    /// Storage images share one descriptor array and GLSL450 has no coherent image operand,
+    /// so one `globallycoherent` texture makes the whole array `Coherent`.
+    fn mark_coherent_uav_images(&mut self, handle: &DxilVal, uav_var: u32) {
+        if handle.mem_access() & MEM_ACCESS_VOLATILE != 0 && !self.uav_images_coherent {
+            self.uav_images_coherent = true;
+            SpvBuilder::emit(
+                &mut self.b.decorations,
+                OP_DECORATE,
+                &[uav_var, DEC_COHERENT],
+            );
+        }
     }
 }

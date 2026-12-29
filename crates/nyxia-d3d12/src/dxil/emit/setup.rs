@@ -613,6 +613,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
             samplers_arr_var: desc.samplers_arr_var,
             ptr_uc_sampler: desc.ptr_uc_sampler,
             uav_images_arr_var: desc.uav_images_arr_var,
+            uav_images_coherent: false,
             ptr_uc_uav_img2d: desc.ptr_uc_uav_img2d,
             ty_uav_img2d: desc.ty_uav_img2d,
             cbv_sources: root.cbv_sources,

@@ -16,6 +16,7 @@ Verified against `main` (`crates/nyxia-d3d12`). For pinned `gfx10-spv` IR/root/p
 
 ## DXIL Lowering & Console Intrinsics
 
+- **`globallycoherent` UAVs and fence-only barriers.** A `globallycoherent` UAV (resource metadata field 7, or bit `0x4000` of the `annotateHandle` properties) makes every load and store through the handle `Volatile` (coherent under the GLSL450 memory model, GLSL 4.60 section 4.10), and atomics of such a shader acquire-release. `dx.op.barrier` without mode bit 1 is `OpMemoryBarrier`, never `OpControlBarrier`: shaders reach it in divergent loops. Accesses by guest address (`xbox.global_*`) and other UAVs stay plain.
 - **`i64` stays `uvec2`.** DXIL `i64` values remain `uvec2` (`SpirvScalarTy::U64` packing) with no `Int64`/`Float16` SPIR-V capability emitted; lower 64-bit wave ops and packed-F16 ops from 32-bit words/halves.
 - **`ty_carry_struct` is lazily emitted.** In `dxil.rs`, `ensure_carry_struct` (`Cell<Option<u32>>`) declares the `{ u32, u32 }` carry struct on first use rather than tying it solely to root-signature or global-load/store lowering.
 - **Buffer load stride scaling.** `dx.op.bufferLoad` handles raw (`DXOP_RAW_BUFFER_LOAD`), `handle_kind == 11`, and structured (`handle_stride > 0`) indexing separately from typed 4-byte loads. Verify stride-sensitive behavior with a `float4`/structured fixture rather than relying only on `uint` stride-4 tests.

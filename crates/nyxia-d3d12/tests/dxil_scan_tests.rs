@@ -617,6 +617,7 @@ fn root_sig_synthesis_and_incompatibility_detection() {
             count: 1,
             kind: 13,
             stride: 0,
+            globally_coherent: false,
             name: "cb0".into(),
         },
         DxilResourceBinding {
@@ -627,6 +628,7 @@ fn root_sig_synthesis_and_incompatibility_detection() {
             count: 1,
             kind: 2,
             stride: 0,
+            globally_coherent: false,
             name: "t0".into(),
         },
         DxilResourceBinding {
@@ -637,6 +639,7 @@ fn root_sig_synthesis_and_incompatibility_detection() {
             count: 1,
             kind: 10,
             stride: 0,
+            globally_coherent: false,
             name: "u0".into(),
         },
         DxilResourceBinding {
@@ -647,6 +650,7 @@ fn root_sig_synthesis_and_incompatibility_detection() {
             count: 1,
             kind: 14,
             stride: 0,
+            globally_coherent: false,
             name: "s0".into(),
         },
     ];
@@ -667,6 +671,7 @@ fn root_sig_synthesis_and_incompatibility_detection() {
             count: bad_count,
             kind: 2,
             stride: 0,
+            globally_coherent: false,
             name: "bindless".into(),
         }];
         let (rs, issues, blocked) = synthesize_root_signature(&unbounded, false, false);
@@ -685,6 +690,7 @@ fn root_sig_synthesis_and_incompatibility_detection() {
             count: 1,
             kind: 2,
             stride: 0,
+            globally_coherent: false,
             name: "a".into(),
         },
         DxilResourceBinding {
@@ -695,6 +701,7 @@ fn root_sig_synthesis_and_incompatibility_detection() {
             count: 1,
             kind: 2,
             stride: 0,
+            globally_coherent: false,
             name: "b".into(),
         },
     ];
@@ -712,6 +719,7 @@ fn root_sig_synthesis_and_incompatibility_detection() {
             count: 1,
             kind: 13,
             stride: 0,
+            globally_coherent: false,
             name: format!("cb{i}"),
         })
         .collect();

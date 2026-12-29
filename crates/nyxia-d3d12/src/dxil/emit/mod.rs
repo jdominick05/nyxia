@@ -86,6 +86,8 @@ pub(super) struct DxilEmitter<'a, 'b> {
     pub(super) samplers_arr_var: Option<u32>,
     pub(super) ptr_uc_sampler: u32,
     pub(super) uav_images_arr_var: Option<u32>,
+    /// `uav_images_arr_var` carries the `Coherent` decoration.
+    pub(super) uav_images_coherent: bool,
     pub(super) ptr_uc_uav_img2d: u32,
     pub(super) ty_uav_img2d: u32,
 
