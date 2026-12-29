@@ -269,12 +269,12 @@ fn flush_all_mapped_preserves_remaining_live_uploads_after_error() {
     state.lock().unwrap().fail_buffers.insert(id1);
     let err = tracker.flush_all_mapped().unwrap_err();
     assert!(matches!(err, GpuError::DeviceLost));
-    assert_eq!(tracker.uploads.lock().unwrap().len(), 2);
+    assert_eq!(tracker.tracked_active_upload_count(), 2);
 
     state.lock().unwrap().fail_buffers.clear();
     state.lock().unwrap().map_calls.clear();
     tracker.flush_all_mapped().unwrap();
-    assert_eq!(tracker.uploads.lock().unwrap().len(), 2);
+    assert_eq!(tracker.tracked_active_upload_count(), 2);
     // `id1` failed on the first flush so it must get its full copy now; `id2` already succeeded
     // and was not mutated, so it is skipped cleanly.
     assert_eq!(state.lock().unwrap().map_calls, vec![(id1, 0, 512)]);
@@ -286,7 +286,7 @@ fn flush_all_mapped_preserves_remaining_live_uploads_after_error() {
     }
     state.lock().unwrap().map_calls.clear();
     tracker.flush_all_mapped().unwrap();
-    assert_eq!(tracker.uploads.lock().unwrap().len(), 1);
+    assert_eq!(tracker.tracked_active_upload_count(), 1);
     assert_eq!(state.lock().unwrap().map_calls, vec![(id2, 0, 512)]);
     assert_eq!(read_host_bytes(&host, id2, 0, 1), vec![0x42]);
 }

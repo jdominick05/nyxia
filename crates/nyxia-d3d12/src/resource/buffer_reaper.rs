@@ -1542,12 +1542,13 @@ mod tests {
             Arc::clone(&backing),
             Box::new(|| {}),
         );
-        // No pending unpopulated subresources -> moves to dormant on flush.
-        assert_eq!(tracker.tracked_active_upload_count(), 1);
-        assert_eq!(tracker.tracked_dormant_upload_count(), 0);
+        // No pending unpopulated subresources -> starts directly in dormant and stays unvisited.
+        assert_eq!(tracker.tracked_active_upload_count(), 0);
+        assert_eq!(tracker.tracked_dormant_upload_count(), 1);
         tracker.flush_all_mapped().unwrap();
         assert_eq!(tracker.tracked_active_upload_count(), 0);
         assert_eq!(tracker.tracked_dormant_upload_count(), 1);
+        assert_eq!(tracker.last_walk_stats().total_visited(), 0);
 
         // Call Map() via vtable to wake the dormant placed texture and write non-zero bytes.
         let mut mapped_ptr: *mut std::ffi::c_void = std::ptr::null_mut();

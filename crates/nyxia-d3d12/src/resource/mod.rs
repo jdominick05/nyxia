@@ -6,6 +6,7 @@ mod dual_depth_uav;
 pub(crate) mod gfx10_swizzle;
 mod reaper;
 mod upload;
+mod upload_buckets;
 mod upload_pool;
 pub(crate) use upload_pool::UploadPreparePool;
 mod vtable;
@@ -80,6 +81,8 @@ pub(crate) use upload::{
     range_touches_physical_allocation,
 };
 use upload::{ShadowBacking, ShadowBuffer, merge_spans, union_range};
+pub(crate) use upload_buckets::TrackerBinding;
+pub use upload_buckets::{UploadBucketCounts, UploadWalkStats};
 pub use vtable::{
     ID3D12Resource, ID3D12ResourceVtbl, ResourceState, new_reserved_resource, new_resource,
 };
@@ -166,10 +169,15 @@ pub struct ResourceInner {
     /// Safe heap-allocated shadow buffer for `Map`/`Unmap` (no lifetime-transmutation UB).
     /// `Arc` so [`CpuShadowIndex`] can reference the cell weakly (`#1147`).
     shadow: Arc<ShadowCell>,
+    /// Atomic mirror of `shadow.map_count` for shadow-buffered Upload resources so
+    /// [`UploadTracker`] can classify mapped vs dormant buffers without locking `self.shadow`.
+    pub(super) shadow_map_count: AtomicU32,
+    /// Persistent slot binding into the owning [`UploadTracker`], set once at registration.
+    tracker_binding: OnceLock<Arc<TrackerBinding>>,
     /// Index holding this resource's shadow, set only for committed `Upload` buffers (`#1147`).
     cpu_shadow_index: OnceLock<Weak<CpuShadowIndex>>,
     /// Active direct-map count for a zero-copy imported buffer.
-    imported_map_count: AtomicU32,
+    pub(super) imported_map_count: AtomicU32,
     /// Optional guest allocation retained for exact-once release on drop.
     guest_allocation: Option<GuestAllocation>,
     /// Optional non-owning guest VA for externally host-imported placed buffers.
@@ -193,7 +201,7 @@ pub struct ResourceInner {
     /// this resource.
     aliased_host_import_owner: Option<Arc<dyn std::any::Any + Send + Sync>>,
     /// Optional guest-VA sync source for unaligned console placed upload buffers.
-    guest_va_sync: Option<GuestVaSync>,
+    pub(super) guest_va_sync: Option<GuestVaSync>,
     /// Optional guest UMA backing metadata for Xbox placed or committed color textures.
     pub(crate) xbox_texture_backing: Option<Arc<XboxTextureGuestBacking>>,
     /// Memory ledger record of a texture or reserved resource; dropped with the resource.
@@ -355,7 +363,35 @@ impl ResourceInner {
         let _ = self.cpu_shadow_index.set(Arc::downgrade(index));
     }
 
-    fn is_imported(&self) -> bool {
+    /// Attach the owning [`UploadTracker`] slot binding (called once at registration).
+    #[inline]
+    pub(super) fn attach_tracker_binding(&self, binding: &Arc<TrackerBinding>) {
+        let _ = self.tracker_binding.set(Arc::clone(binding));
+    }
+
+    /// Return the owning [`UploadTracker`] slot binding, if registered.
+    #[inline]
+    pub(super) fn tracker_binding(&self) -> Option<&Arc<TrackerBinding>> {
+        self.tracker_binding.get()
+    }
+
+    /// Notify the owning [`UploadTracker`] to re-evaluate this resource's persistent bucket.
+    #[inline]
+    pub(super) fn notify_tracker_reclassify(&self) {
+        if let Some(binding) = self.tracker_binding.get() {
+            binding.notify_reclassify();
+        }
+    }
+
+    /// Notify the owning [`UploadTracker`] to remove this resource's slot in O(1).
+    #[inline]
+    pub(super) fn notify_tracker_remove(&self) {
+        if let Some(binding) = self.tracker_binding.get() {
+            binding.notify_remove();
+        }
+    }
+
+    pub(super) fn is_imported(&self) -> bool {
         self.external_host_import_addr.is_some()
             || self.aliased_host_import_owner.is_some()
             || self
@@ -750,6 +786,14 @@ impl ResourceInner {
     }
 
     pub(crate) fn flush_upload_detailed(&self) -> GpuResult<UploadFlushOutcome> {
+        self.flush_upload_detailed_inner(false)
+    }
+
+    pub(super) fn flush_upload_detailed_for_tracker(&self) -> GpuResult<UploadFlushOutcome> {
+        self.flush_upload_detailed_inner(true)
+    }
+
+    fn flush_upload_detailed_inner(&self, from_tracker: bool) -> GpuResult<UploadFlushOutcome> {
         let buf_id = match self.handle {
             ResourceHandle::Buffer(buf_id) => buf_id,
             ResourceHandle::Texture { .. } => return self.flush_xbox_texture_detailed(),
@@ -812,14 +856,37 @@ impl ResourceInner {
                 // concurrent `UpdatePageMappingsX` batches are never blocked during host I/O.
                 drop(transient_pin);
                 if spans.is_empty() {
-                    sync.record_clean_scan();
+                    let streak = sync.record_clean_scan();
+                    drop(guard);
+                    if !from_tracker
+                        && sync.size >= GUEST_VA_SYNC_COLD_MIN_BYTES
+                        && streak == GUEST_VA_SYNC_COLD_STREAK_THRESHOLD
+                    {
+                        self.notify_tracker_reclassify();
+                    }
                     return Ok(UploadFlushOutcome::skipped_clean());
                 }
-                sync.record_dirty_upload();
-                let total_written = self.flush_packed_spans(buf_id, &spans, &staging)?;
-                // Update snapshot from the exact staged bytes written to the host (TOCTOU-safe
-                // against concurrent guest CPU writes and never hides failed flushes).
-                apply_packed_spans(prev, &spans, &staging);
+                let prev_streak = sync.record_dirty_upload();
+                let total_written = match self.flush_packed_spans(buf_id, &spans, &staging) {
+                    Ok(total_written) => {
+                        // Update snapshot from the exact staged bytes written to the host
+                        // (TOCTOU-safe against concurrent guest CPU writes and never hides failed
+                        // flushes).
+                        apply_packed_spans(prev, &spans, &staging);
+                        drop(guard);
+                        if !from_tracker && prev_streak >= GUEST_VA_SYNC_COLD_STREAK_THRESHOLD {
+                            self.notify_tracker_reclassify();
+                        }
+                        total_written
+                    }
+                    Err(err) => {
+                        drop(guard);
+                        if !from_tracker && prev_streak >= GUEST_VA_SYNC_COLD_STREAK_THRESHOLD {
+                            self.notify_tracker_reclassify();
+                        }
+                        return Err(err);
+                    }
+                };
                 return Ok(UploadFlushOutcome {
                     buffers: 1,
                     shadow_bytes: 0,
@@ -846,7 +913,11 @@ impl ResourceInner {
                 crate::trace::resource_memory_profile()
                     .record_buffer_cpu_shadow_free(old_len - new_len);
             }
-            sync.record_dirty_upload();
+            let prev_streak = sync.record_dirty_upload();
+            drop(guard);
+            if !from_tracker && prev_streak >= GUEST_VA_SYNC_COLD_STREAK_THRESHOLD {
+                self.notify_tracker_reclassify();
+            }
             return Ok(UploadFlushOutcome {
                 buffers: 1,
                 shadow_bytes: 0,
@@ -1028,8 +1099,8 @@ impl ResourceInner {
                 };
                 backing.map_count.fetch_add(1, Ordering::AcqRel);
                 backing.ever_mapped.store(true, Ordering::Release);
-                backing.record_dirty_upload();
-                backing.wake_from_dormant();
+                let _ = backing.record_dirty_upload();
+                backing.notify_tracker_reclassify();
                 if !pp_data.is_null() {
                     // SAFETY: `is_committed_readable_guest_range` verified that
                     // `[base_addr .. base_addr + total_size)` is committed and CPU-readable,
@@ -1080,7 +1151,8 @@ impl ResourceInner {
                 return E_FAIL;
             }
             self.imported_map_count.fetch_add(1, Ordering::AcqRel);
-            sync.record_dirty_upload();
+            let _ = sync.record_dirty_upload();
+            self.notify_tracker_reclassify();
             if !pp_data.is_null() {
                 // SAFETY: `is_committed_readable_guest_range` verified that
                 // `[sync.addr .. sync.addr + sync.size)` is committed and CPU-readable.
@@ -1142,10 +1214,18 @@ impl ResourceInner {
             self.host.unmap_buffer(mapped);
         }
         shadow.map_count = shadow.map_count.saturating_add(1);
+        if self.memory_class == MemoryClass::Upload {
+            self.shadow_map_count
+                .store(shadow.map_count, Ordering::SeqCst);
+        }
         if !pp_data.is_null() {
             // SAFETY: Caller passed a valid output pointer; `shadow.backing` stays at a stable
             // heap/virtual address for the lifetime of `ResourceInner`.
             unsafe { *pp_data = shadow.backing.as_mut_ptr() as *mut c_void };
+        }
+        drop(guard);
+        if self.memory_class == MemoryClass::Upload {
+            self.notify_tracker_reclassify();
         }
         S_OK
     }
@@ -1181,55 +1261,56 @@ impl ResourceInner {
                 if decremented.is_err() {
                     return;
                 }
-                backing.record_dirty_upload();
-                if let Some(r) = written_range
-                    && r.end <= r.begin
-                {
-                    return;
-                }
-                let total_subs = backing.layout.subresources.len();
-                let targets: Vec<usize> = if subresource == 0 {
-                    if let Some(r) = written_range {
-                        let tail_block_bytes =
-                            backing.layout.swizzle_mode.map_or(0, |m| m.block_size());
-                        let mut matched: Vec<usize> = backing
-                            .layout
-                            .subresources
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(i, sub)| {
-                                let sub_start = sub.offset;
-                                let span = if sub.in_mip_tail && tail_block_bytes > 0 {
-                                    tail_block_bytes
-                                } else {
-                                    sub.size
-                                };
-                                let sub_end = sub.offset.saturating_add(span);
-                                (sub_start < r.end && sub_end > r.begin).then_some(i)
-                            })
-                            .collect();
-                        if matched.is_empty() && total_subs > 0 {
-                            // Caller passed a subresource-local written range on subresource 0.
-                            matched.push(0);
+                let _ = backing.record_dirty_upload();
+                let should_upload = written_range.is_none_or(|r| r.end > r.begin);
+                if should_upload {
+                    let total_subs = backing.layout.subresources.len();
+                    let targets: Vec<usize> = if subresource == 0 {
+                        if let Some(r) = written_range {
+                            let tail_block_bytes =
+                                backing.layout.swizzle_mode.map_or(0, |m| m.block_size());
+                            let mut matched: Vec<usize> = backing
+                                .layout
+                                .subresources
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, sub)| {
+                                    let sub_start = sub.offset;
+                                    let span = if sub.in_mip_tail && tail_block_bytes > 0 {
+                                        tail_block_bytes
+                                    } else {
+                                        sub.size
+                                    };
+                                    let sub_end = sub.offset.saturating_add(span);
+                                    (sub_start < r.end && sub_end > r.begin).then_some(i)
+                                })
+                                .collect();
+                            if matched.is_empty() && total_subs > 0 {
+                                // Caller passed a subresource-local written range on subresource 0.
+                                matched.push(0);
+                            }
+                            matched
+                        } else {
+                            (0..total_subs).collect()
                         }
-                        matched
+                    } else if (subresource as usize) < total_subs {
+                        vec![subresource as usize]
                     } else {
-                        (0..total_subs).collect()
+                        Vec::new()
+                    };
+                    if !targets.is_empty() {
+                        let _ = backing.upload_subresources(&self.host, &targets);
+                        if self.current_texture_state() == GpuResourceState::Undefined
+                            && backing.tracked_state(0) == Some(GpuResourceState::Common)
+                        {
+                            self.set_tracked_texture_state(GpuResourceState::Common);
+                        }
                     }
-                } else if (subresource as usize) < total_subs {
-                    vec![subresource as usize]
-                } else {
-                    return;
-                };
-                if targets.is_empty() {
-                    return;
                 }
-                let _ = backing.upload_subresources(&self.host, &targets);
-                if self.current_texture_state() == GpuResourceState::Undefined
-                    && backing.tracked_state(0) == Some(GpuResourceState::Common)
-                {
-                    self.set_tracked_texture_state(GpuResourceState::Common);
-                }
+                // Notify unconditionally after `map_count` decrements (and any synchronous upload
+                // completes) so GPU-writable textures return to dormant and non-writable textures
+                // remain properly classified.
+                backing.notify_tracker_reclassify();
                 return;
             }
         };
@@ -1294,9 +1375,9 @@ impl ResourceInner {
                     .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                         count.checked_sub(1)
                     });
-            sync.record_dirty_upload();
+            let _ = sync.record_dirty_upload();
             let started = timing_enabled.then(&mut now);
-            let flush_res = self.flush_upload_detailed();
+            let flush_res = self.flush_upload_detailed_inner(true);
             let flushed_dirty = matches!(&flush_res, Ok(outcome) if outcome.buffers > 0);
             let explicit_span =
                 written_range.and_then(|r| normalize_written_range(Some(r), sync.size));
@@ -1350,100 +1431,125 @@ impl ResourceInner {
                 );
             }
             // Keep `Unmap()` leaving the streak at 0 even when the immediate flush saw no delta.
-            sync.record_dirty_upload();
+            let _ = sync.record_dirty_upload();
+            self.notify_tracker_reclassify();
             return;
         }
-        let mut guard = self.shadow.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(shadow) = guard.as_mut() else {
-            return;
-        };
-        if shadow.map_count == 0 {
-            return;
-        }
-        shadow.map_count -= 1;
-        if self.memory_class != MemoryClass::Upload {
-            return;
-        }
-        let size = shadow.backing.len();
-        if size == 0 {
-            return;
-        }
-        if self.force_full_flush.load(Ordering::Relaxed) {
-            let started = timing_enabled.then(&mut now);
-            shadow.pending_dirty = None;
-            let bytes = match &shadow.backing {
-                ShadowBacking::Heap(data) if size < DIRTY_PAGE_WATCH_MIN_BYTES => {
-                    self.flush_small_shadow_unmap_span(buf_id, data, 0..size)
-                }
-                ShadowBacking::Watched { memory, .. } => {
-                    memory.reset_dirty_pages();
-                    self.flush_span(buf_id, shadow.backing.as_slice(), 0..size)
-                        .unwrap_or(0)
-                }
-                ShadowBacking::Heap(data) => self.flush_span(buf_id, data, 0..size).unwrap_or(0),
+        let unmapped_to_zero = {
+            let mut guard = self.shadow.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(shadow) = guard.as_mut() else {
+                return;
             };
-            let elapsed_us = started.map_or(0, |start| {
-                u64::try_from(now().saturating_duration_since(start).as_micros())
-                    .unwrap_or(u64::MAX)
-            });
-            let flush_stats = crate::trace::upload_flush_stats();
-            flush_stats.record_unmap_flush(u64::from(bytes > 0), bytes, 0, elapsed_us, 0, bytes);
-            if elapsed_us > 0 {
-                flush_stats.record_subphase_us(0, 0, 0, elapsed_us);
+            if shadow.map_count == 0 {
+                return;
             }
-            crate::trace::trace_upload_flush(
-                "unmap",
-                u64::from(bytes > 0),
-                bytes,
-                bytes,
-                0,
-                0,
-                elapsed_us,
-            );
-            return;
-        }
-        let normalized = normalize_written_range(written_range, size);
-        shadow.pending_dirty = union_range(shadow.pending_dirty.take(), normalized);
-        if shadow.map_count > 0 {
-            // Preserve pending dirty bytes owed by remaining live mappings.
-            return;
-        }
-        let Some(span) = shadow.pending_dirty.take() else {
-            let flush_stats = crate::trace::upload_flush_stats();
-            flush_stats.record_unmap_flush(0, 0, 0, 0, 1, 0);
-            crate::trace::trace_upload_flush("unmap", 0, 0, 0, 0, 1, 0);
-            return;
-        };
-        let started = timing_enabled.then(&mut now);
-        let bytes = match &shadow.backing {
-            ShadowBacking::Heap(data) if size < DIRTY_PAGE_WATCH_MIN_BYTES => {
-                self.flush_small_shadow_unmap_span(buf_id, data, span)
+            shadow.map_count -= 1;
+            let remaining = shadow.map_count;
+            if self.memory_class != MemoryClass::Upload {
+                return;
             }
-            ShadowBacking::Watched { memory, .. } => {
-                if span.start == 0 && span.end == size {
-                    // Reset-before-read for full-buffer flush on final unmap.
-                    memory.reset_dirty_pages();
+            self.shadow_map_count.store(remaining, Ordering::SeqCst);
+            let size = shadow.backing.len();
+            if size == 0 {
+                remaining == 0
+            } else if self.force_full_flush.load(Ordering::Relaxed) {
+                let started = timing_enabled.then(&mut now);
+                shadow.pending_dirty = None;
+                let bytes = match &shadow.backing {
+                    ShadowBacking::Heap(data) if size < DIRTY_PAGE_WATCH_MIN_BYTES => {
+                        self.flush_small_shadow_unmap_span(buf_id, data, 0..size)
+                    }
+                    ShadowBacking::Watched { memory, .. } => {
+                        memory.reset_dirty_pages();
+                        self.flush_span(buf_id, shadow.backing.as_slice(), 0..size)
+                            .unwrap_or(0)
+                    }
+                    ShadowBacking::Heap(data) => {
+                        self.flush_span(buf_id, data, 0..size).unwrap_or(0)
+                    }
+                };
+                let elapsed_us = started.map_or(0, |start| {
+                    u64::try_from(now().saturating_duration_since(start).as_micros())
+                        .unwrap_or(u64::MAX)
+                });
+                let flush_stats = crate::trace::upload_flush_stats();
+                flush_stats.record_unmap_flush(
+                    u64::from(bytes > 0),
+                    bytes,
+                    0,
+                    elapsed_us,
+                    0,
+                    bytes,
+                );
+                if elapsed_us > 0 {
+                    flush_stats.record_subphase_us(0, 0, 0, elapsed_us);
                 }
-                self.flush_span(buf_id, shadow.backing.as_slice(), span)
-                    .unwrap_or(0)
+                crate::trace::trace_upload_flush(
+                    "unmap",
+                    u64::from(bytes > 0),
+                    bytes,
+                    bytes,
+                    0,
+                    0,
+                    elapsed_us,
+                );
+                remaining == 0
+            } else {
+                let normalized = normalize_written_range(written_range, size);
+                shadow.pending_dirty = union_range(shadow.pending_dirty.take(), normalized);
+                if remaining > 0 {
+                    // Preserve pending dirty bytes owed by remaining live mappings.
+                    false
+                } else {
+                    if let Some(span) = shadow.pending_dirty.take() {
+                        let started = timing_enabled.then(&mut now);
+                        let bytes = match &shadow.backing {
+                            ShadowBacking::Heap(data) if size < DIRTY_PAGE_WATCH_MIN_BYTES => {
+                                self.flush_small_shadow_unmap_span(buf_id, data, span)
+                            }
+                            ShadowBacking::Watched { memory, .. } => {
+                                if span.start == 0 && span.end == size {
+                                    // Reset-before-read for full-buffer flush on final unmap.
+                                    memory.reset_dirty_pages();
+                                }
+                                self.flush_span(buf_id, shadow.backing.as_slice(), span)
+                                    .unwrap_or(0)
+                            }
+                            ShadowBacking::Heap(data) => {
+                                self.flush_span(buf_id, data, span).unwrap_or(0)
+                            }
+                        };
+                        let elapsed_us = started.map_or(0, |start| {
+                            u64::try_from(now().saturating_duration_since(start).as_micros())
+                                .unwrap_or(u64::MAX)
+                        });
+                        let buffers = u64::from(bytes > 0);
+                        let flush_stats = crate::trace::upload_flush_stats();
+                        flush_stats.record_unmap_flush(buffers, bytes, 0, elapsed_us, 0, bytes);
+                        if elapsed_us > 0 {
+                            flush_stats.record_subphase_us(0, 0, 0, elapsed_us);
+                        }
+                        crate::trace::trace_upload_flush(
+                            "unmap", buffers, bytes, bytes, 0, 0, elapsed_us,
+                        );
+                    } else {
+                        let flush_stats = crate::trace::upload_flush_stats();
+                        flush_stats.record_unmap_flush(0, 0, 0, 0, 1, 0);
+                        crate::trace::trace_upload_flush("unmap", 0, 0, 0, 0, 1, 0);
+                    }
+                    true
+                }
             }
-            ShadowBacking::Heap(data) => self.flush_span(buf_id, data, span).unwrap_or(0),
         };
-        let elapsed_us = started.map_or(0, |start| {
-            u64::try_from(now().saturating_duration_since(start).as_micros()).unwrap_or(u64::MAX)
-        });
-        let buffers = u64::from(bytes > 0);
-        let flush_stats = crate::trace::upload_flush_stats();
-        flush_stats.record_unmap_flush(buffers, bytes, 0, elapsed_us, 0, bytes);
-        if elapsed_us > 0 {
-            flush_stats.record_subphase_us(0, 0, 0, elapsed_us);
+        if unmapped_to_zero {
+            self.notify_tracker_reclassify();
         }
-        crate::trace::trace_upload_flush("unmap", buffers, bytes, bytes, 0, 0, elapsed_us);
     }
 }
 
 impl Drop for ResourceInner {
     fn drop(&mut self) {
+        self.notify_tracker_remove();
         if let ResourceHandle::Buffer(id) = self.handle
             && let Some(index) = self.cpu_shadow_index.get().and_then(Weak::upgrade)
         {
