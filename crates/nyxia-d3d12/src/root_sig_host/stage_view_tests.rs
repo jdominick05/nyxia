@@ -1025,6 +1025,66 @@ fn signature_the_host_accepts_unchanged_is_never_refused() {
 }
 
 #[test]
+fn stated_duplicate_is_refused_although_the_host_accepts_the_signature() {
+    // The table's one range is stated to be `b0`, as is a root CBV. The host takes the table
+    // as `t` registers and sees no collision.
+    let cbv = |register_space| RootParamMeta::Cbv {
+        shader_register: 0,
+        register_space,
+    };
+    let table = RootParamMeta::Table {
+        shader_register: 0,
+        register_space: 0,
+        ranges: vec![TableRange::new(DescriptorKind::ConstantBufferView, 1)],
+    };
+    let signature = |parameters| NyrsRootSignature {
+        parameters,
+        static_samplers: Vec::new(),
+    };
+    let visible = |params| RootSignatureVisibilities {
+        params,
+        static_samplers: Vec::new(),
+    };
+
+    // Without visibilities, as when shaders are translated from a capture, nothing tells the
+    // two apart.
+    let pair = signature(vec![cbv(0), table.clone()]);
+    for bucket in [TranslatorBucket::Dxbc, TranslatorBucket::Dxil] {
+        assert!(matches!(
+            prepare_for_stage(&pair, None, ShaderStage::Vertex, bucket),
+            Err(StageRootRefusal::MissingVisibilities)
+        ));
+    }
+
+    // DXBC ignores register spaces, so the vertex stage's two root CBVs cannot be separated,
+    // and the unchanged signature would bind the pixel stage's table for them.
+    let three = signature(vec![cbv(0), cbv(1), table]);
+    let vis = visible(vec![
+        D3D12_SHADER_VISIBILITY_VERTEX,
+        D3D12_SHADER_VISIBILITY_VERTEX,
+        D3D12_SHADER_VISIBILITY_PIXEL,
+    ]);
+    assert!(matches!(
+        prepare_for_stage(
+            &three,
+            Some(&vis),
+            ShaderStage::Vertex,
+            TranslatorBucket::Dxbc
+        ),
+        Err(StageRootRefusal::ConflictingVisibleEntries)
+    ));
+    assert!(matches!(
+        prepare_for_stage(
+            &three,
+            Some(&vis),
+            ShaderStage::Vertex,
+            TranslatorBucket::Dxil
+        ),
+        Ok(std::borrow::Cow::Owned(_))
+    ));
+}
+
+#[test]
 fn unsafe_cases_are_refused_with_clear_bounded_log_line_and_no_cache_entry() {
     let dup_cbv = NyrsRootSignature {
         parameters: vec![
