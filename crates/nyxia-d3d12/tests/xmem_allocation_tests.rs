@@ -1367,6 +1367,16 @@ fn slots_27_127_probe_validation_and_origin_error_paths_never_touch_allocator() 
     check_both_origins_invalid_and_probe_do_not_allocate();
 }
 
+/// What a 3840x2160 RGBA8 render target takes from the guest: on an Xbox-origin device whole
+/// 64 KiB blocks of 128x128 texels, otherwise the public footprint.
+fn guest_bytes_of_4k_target(xbox: bool, footprint: u64) -> usize {
+    if xbox {
+        3840 * 2176 * 4
+    } else {
+        footprint as usize
+    }
+}
+
 #[test]
 fn slots_27_127_allocator_outcomes_and_rollback_symmetry() {
     for xbox in [false, true] {
@@ -1408,7 +1418,10 @@ fn slots_27_127_allocator_outcomes_and_rollback_symmetry() {
             assert!(!res.is_null());
             assert_eq!(
                 allocator.allocations(),
-                vec![(footprint as usize, attrs), (tfp as usize, tattrs)]
+                vec![
+                    (footprint as usize, attrs),
+                    (guest_bytes_of_4k_target(xbox, tfp), tattrs)
+                ]
             );
             assert_eq!(host.created_textures.lock().unwrap().len(), 1);
             assert_eq!(unsafe { com_release(res) }, 0);
@@ -2121,7 +2134,8 @@ fn textures_have_single_host_allocation_no_import_or_shadow_and_free_once() {
             Some(&IID_ID3D12RESOURCE),
         );
         assert_eq!(hr, S_OK);
-        assert_eq!(allocator.allocations(), vec![(fp as usize, expected_attrs)]);
+        let taken = guest_bytes_of_4k_target(xbox, fp);
+        assert_eq!(allocator.allocations(), vec![(taken, expected_attrs)]);
         assert_eq!(host.created_textures.lock().unwrap().len(), 1);
         assert!(host.created_buffers.lock().unwrap().is_empty());
         assert!(host.import_calls.lock().unwrap().is_empty());

@@ -12,12 +12,14 @@ readme.workspace = true
 blake3.workspace = true
 flate2.workspace = true
 gantry-host-api.workspace = true
+nyxia-os = { path = "../nyxia-os" }
 gfx10-spv.workspace = true
 thiserror.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]
 gantry-host.workspace = true
+nyxia-hle = { path = "../nyxia-hle" }
 
 [build-dependencies]
 gfx10-spv.workspace = true

@@ -9,6 +9,7 @@ use std::sync::atomic::AtomicU32;
 
 pub(super) const XG_RESOURCE_DIMENSION_BUFFER: u32 = 1;
 pub(super) const XG_RESOURCE_DIMENSION_TEXTURE1D: u32 = 2;
+pub(super) const XG_RESOURCE_DIMENSION_TEXTURE2D: u32 = 3;
 pub(super) const XG_RESOURCE_DIMENSION_TEXTURE3D: u32 = 4;
 
 pub(super) const XG_TEXTURE_LAYOUT_ROW_MAJOR: u32 = 1;

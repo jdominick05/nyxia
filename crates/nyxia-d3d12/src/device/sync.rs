@@ -19,8 +19,8 @@ use crate::resource::gfx10_swizzle::{
 };
 use crate::shader_cache::new_shader_cache_session;
 use crate::trace::{
-    trace_create_command_signature, trace_create_query_heap, trace_create_shader_cache_session,
-    trace_device_slot, trace_xbox_get_resource_allocation_info1,
+    trace_allocation_info_desc, trace_create_command_signature, trace_create_query_heap,
+    trace_create_shader_cache_session, trace_device_slot, trace_xbox_get_resource_allocation_info1,
 };
 use crate::types::{
     D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_SIGNATURE_DESC,
@@ -29,8 +29,9 @@ use crate::types::{
     D3D12_RESOURCE_DIMENSION, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-    D3D12_SHADER_CACHE_FLAG_DRIVER_VERSIONED, D3D12_SHADER_CACHE_FLAG_USE_WORKING_DIR,
-    D3D12_SHADER_CACHE_MODE_DISK, D3D12_SHADER_CACHE_MODE_MEMORY, D3D12_SHADER_CACHE_SESSION_DESC,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_SHADER_CACHE_FLAG_DRIVER_VERSIONED,
+    D3D12_SHADER_CACHE_FLAG_USE_WORKING_DIR, D3D12_SHADER_CACHE_MODE_DISK,
+    D3D12_SHADER_CACHE_MODE_MEMORY, D3D12_SHADER_CACHE_SESSION_DESC,
     D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
     D3D12_TEXTURE_LAYOUT_UNKNOWN, DXGI_FORMAT, dxgi_format_block_info, is_linear_texture_layout,
 };
@@ -517,9 +518,10 @@ pub(super) unsafe extern "win64" fn dev_get_resource_allocation_info(
         // SAFETY: `resource_descs` is non-null, `count * size_of::<D3D12_RESOURCE_DESC>()` fits
         // in `isize`, and the caller supplies `num_resource_descs` readable descriptors.
         let rd = unsafe { std::ptr::read_unaligned(resource_descs.add(i)) };
-        let Some((size, align)) =
-            resource_alloc_info_for_desc(dev.state.host.as_ref(), dev.state.device_origin, &rd)
-        else {
+        let answer =
+            resource_alloc_info_for_desc(dev.state.host.as_ref(), dev.state.device_origin, &rd);
+        trace_allocation_info_desc(25, i, count, &rd, answer);
+        let Some((size, align)) = answer else {
             return write_invalid();
         };
         let Some(aligned_offset) = align_up_checked(total_size, align) else {
@@ -840,6 +842,30 @@ pub(super) fn small_resource_texture_size(rd: &D3D12_RESOURCE_DESC) -> Option<u6
     )
 }
 
+/// The size `rd` takes on a console, for the textures [`nyxia_os::surface`] covers: 2D colour
+/// with one sample and one mip level. The allocation queries and the creation both use it.
+pub(super) fn console_texture_bytes(rd: &D3D12_RESOURCE_DESC) -> Option<u64> {
+    if rd.dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || rd.mip_levels != 1
+        || rd.sample_desc.count > 1
+        || (rd.flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0
+    {
+        return None;
+    }
+    let (block_dim, block_bytes) = xbox_fallback_format_block_info(rd.format)?;
+    nyxia_os::surface::texture_2d_bytes(&nyxia_os::surface::Texture2d {
+        width: rd.width.div_ceil(block_dim),
+        height: u64::from(rd.height).div_ceil(block_dim),
+        layers: u64::from(rd.depth_or_array_size),
+        bytes_per_element: block_bytes,
+        layout: rd.layout,
+        gpu_written: (rd.flags
+            & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+                | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+            != 0,
+    })
+}
+
 pub(super) fn resource_alloc_info_for_desc(
     host: &dyn HostGpu,
     origin: DeviceOrigin,
@@ -906,7 +932,7 @@ pub(super) fn resource_alloc_info_for_desc(
         } else {
             None
         };
-        let raw_size = match tiled_size {
+        let raw_size = match console_texture_bytes(rd).or(tiled_size) {
             Some(size) => size,
             None => estimate_texture_size(rd)?,
         };
@@ -1050,9 +1076,10 @@ pub(crate) unsafe extern "win64" fn dev_xbox_get_resource_allocation_info1(
         // SAFETY: `p_resource_descs` is non-null, `count * size_of::<D3D12_RESOURCE_DESC>()`
         // fits in `isize`, and the caller supplies `num_resource_descs` readable descriptors.
         let rd = unsafe { std::ptr::read_unaligned(p_resource_descs.add(i)) };
-        let Some((size, align)) =
-            resource_alloc_info_for_desc(dev.state.host.as_ref(), dev.state.device_origin, &rd)
-        else {
+        let answer =
+            resource_alloc_info_for_desc(dev.state.host.as_ref(), dev.state.device_origin, &rd);
+        trace_allocation_info_desc(108, i, count, &rd, answer);
+        let Some((size, align)) = answer else {
             return write_fail(u64::MAX, 0);
         };
         let Some(aligned_offset) = align_up_checked(total_size, align) else {

@@ -1,6 +1,7 @@
 //! Clean-room `xg_xs.dll` texture layout, tiling, copy, and address computer implementation.
 
 use std::ffi::c_void;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::dstorage::E_NOTIMPL;
@@ -9,11 +10,11 @@ use crate::gdk::{E_INVALIDARG, S_OK};
 use super::xg_types::{
     IXGTextureAddressComputerVtbl, XG_DEFAULT_RESOURCE_ALIGNMENT, XG_MAX_MIP_LEVELS,
     XG_PACKED_TILE, XG_PLANE_USAGE_DEFAULT, XG_PLANE_USAGE_DEPTH, XG_PLANE_USAGE_STENCIL,
-    XG_RESOURCE_DIMENSION_BUFFER, XG_RESOURCE_DIMENSION_TEXTURE1D, XG_RESOURCE_DIMENSION_TEXTURE3D,
-    XG_ROW_PITCH_ALIGNMENT, XG_STANDARD_TILE_BYTES, XG_STENCIL_PLANE_ALIGNMENT,
-    XG_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, XG_TEXTURE_LAYOUT_ROW_MAJOR,
-    XG_TEXTURE_LAYOUT_XBOX_LINEAR, XG_TEXTURE_LAYOUT_XBOX_SWIZZLE_2D, XGMipLevelLayout,
-    XGPackedMipInfo, XGResourceDesc, XGResourceLayout, XGSubresourceTiling,
+    XG_RESOURCE_DIMENSION_BUFFER, XG_RESOURCE_DIMENSION_TEXTURE1D, XG_RESOURCE_DIMENSION_TEXTURE2D,
+    XG_RESOURCE_DIMENSION_TEXTURE3D, XG_ROW_PITCH_ALIGNMENT, XG_STANDARD_TILE_BYTES,
+    XG_STENCIL_PLANE_ALIGNMENT, XG_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
+    XG_TEXTURE_LAYOUT_ROW_MAJOR, XG_TEXTURE_LAYOUT_XBOX_LINEAR, XG_TEXTURE_LAYOUT_XBOX_SWIZZLE_2D,
+    XGMipLevelLayout, XGPackedMipInfo, XGResourceDesc, XGResourceLayout, XGSubresourceTiling,
     XGTextureComputerObject, XGTileShape,
 };
 
@@ -21,6 +22,34 @@ fn xg_trace(render: impl FnOnce() -> String) {
     if crate::trace::should_trace_capped(crate::trace::HleTraceCategory::XgTextureComputer) {
         crate::trace::record_hle_call(render());
     }
+}
+
+/// With `NYXIA_TRACE_D3D12`, state the size and alignment a new computer will answer (capped at
+/// 512 per process), beside the Direct3D allocation query lines.
+fn trace_computer_size(d: &XGResourceDesc) {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if !*ENABLED.get_or_init(|| std::env::var_os("NYXIA_TRACE_D3D12").is_some())
+        || EMITTED.fetch_add(1, Ordering::Relaxed) >= 512
+    {
+        return;
+    }
+    let layout = compute_xg_resource_layout(d);
+    eprintln!(
+        "[nyxia-hle] XGCreateTextureComputer(dim={} width={} height={} depthOrArray={} mips={} format={} samples={} tile_mode={:#x} flags={:#x} align={:#x}) -> size={:#x}, align={:#x}",
+        d.dimension,
+        d.width,
+        d.height,
+        d.depth_or_array_size,
+        d.mip_levels,
+        d.format,
+        d.sample_count,
+        d.tile_mode,
+        d.misc_flags,
+        d.alignment,
+        layout.size_bytes,
+        layout.base_alignment_bytes,
+    );
 }
 
 nyxia_guest_fn! {
@@ -350,8 +379,44 @@ fn compute_xg_resource_layout(d: &XGResourceDesc) -> XGResourceLayout {
         total_offset = plane_base_offset.saturating_add(plane_layout.size_bytes);
     }
 
+    if let Some(bytes) = xg_console_bytes(d, &norm, plane_count, plane_descs[0]) {
+        layout.plane[0].size_bytes = bytes;
+        total_offset = bytes;
+    }
+
     layout.size_bytes = align_up_u64(total_offset, norm.base_align);
     layout
+}
+
+/// The size the Direct3D answers state for the same texture ([`nyxia_os::surface`]): 2D colour
+/// with one sample and one mip level.
+fn xg_console_bytes(
+    d: &XGResourceDesc,
+    norm: &XgNormalizedDesc,
+    planes: u32,
+    (_, bytes_per_element, is_bc): (u32, u64, bool),
+) -> Option<u64> {
+    // Public `D3D12_RESOURCE_FLAGS` bits.
+    const RENDER_TARGET: u32 = 0x1;
+    const DEPTH_STENCIL: u32 = 0x2;
+    const UNORDERED_ACCESS: u32 = 0x4;
+    if d.dimension != XG_RESOURCE_DIMENSION_TEXTURE2D
+        || planes != 1
+        || norm.mips != 1
+        || norm.samples != 1
+        || d.misc_flags & DEPTH_STENCIL != 0
+    {
+        return None;
+    }
+    let block = if is_bc { 4 } else { 1 };
+    nyxia_os::surface::texture_2d_bytes(&nyxia_os::surface::Texture2d {
+        width: norm.width.div_ceil(block),
+        height: norm.height.div_ceil(block),
+        layers: norm.array_size,
+        bytes_per_element,
+        layout: d.tile_mode,
+        gpu_written: d.misc_flags & (RENDER_TARGET | UNORDERED_ACCESS) != 0,
+    })
 }
 
 fn xg_standard_tile_shape_elements(norm: &XgNormalizedDesc, bpe: u64) -> (u64, u64, u64) {
@@ -1122,6 +1187,7 @@ pub(super) unsafe extern "win64" fn win64_xg_create_texture_computer(
             d.alignment,
         )
     });
+    trace_computer_size(&d);
     let obj = Box::new(XGTextureComputerObject {
         lp_vtbl: xg_computer_vtbl(),
         refcount: AtomicU32::new(1),
