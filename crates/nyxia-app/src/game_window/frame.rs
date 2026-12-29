@@ -86,6 +86,26 @@ pub(super) const fn closes_the_process(
     is_cli_launch && (timed_out || capture_exit || !(return_to_library || restart_title))
 }
 
+/// Why the window of a title is being torn down, for the line the session stop prints.
+pub(super) const fn stop_reason(
+    capture_exit: bool,
+    timed_out: bool,
+    restart_title: bool,
+    return_to_library: bool,
+) -> &'static str {
+    if capture_exit {
+        "capture_exit"
+    } else if timed_out {
+        "timeout"
+    } else if restart_title {
+        "restart_title"
+    } else if return_to_library {
+        "return_to_library"
+    } else {
+        "window_close"
+    }
+}
+
 /// Whether the UI thread should copy a newer readback frame out of [`FrameSink`] and upload it to
 /// `egui`'s viewport texture.
 ///
@@ -1205,6 +1225,12 @@ pub fn show_launch_viewports(
                 surface.detach_to_hidden_popup();
             }
             win.readback_guard = None;
+            win.session.note_stop_reason(stop_reason(
+                capture_exit,
+                timed_out,
+                restart_title,
+                return_to_library,
+            ));
             let ends_process = closes_the_process(
                 win.launch_cli.is_some(),
                 timed_out,

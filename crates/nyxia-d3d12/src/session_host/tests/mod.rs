@@ -30,6 +30,7 @@ use gantry_host_api::{
 
 use super::{
     MAX_CLOSED_CALL_LINES, ResourceCounterSnapshot, SessionHostGpu, SessionHostResourceStats,
+    refused_by_closed_session,
 };
 
 mod mocks;
@@ -1917,15 +1918,11 @@ fn live_image_views_balance_across_view_and_texture_destroy() {
 }
 
 #[test]
-fn closed_session_refusals_are_named_and_bounded_only_in_diagnostic_runs() {
+fn closed_session_refusals_are_named_and_bounded() {
     use gantry_host_api::mock::MockHost;
     use std::sync::atomic::Ordering;
 
     let session = SessionHostGpu::new(Arc::new(MockHost::new()) as Arc<dyn HostGpu>);
-    session.log_closed_calls.store(false, Ordering::Relaxed);
-    assert!(session.closed_call_line("dispatch").is_none());
-
-    session.log_closed_calls.store(true, Ordering::Relaxed);
     // While the session is open, errors come from the inner host and are never counted here.
     assert!(
         session
@@ -1937,6 +1934,10 @@ fn closed_session_refusals_are_named_and_bounded_only_in_diagnostic_runs() {
     session.shutdown();
     // The returned error is unchanged.
     assert!(matches!(session.wait_idle(), Err(GpuError::DeviceLost)));
+    assert_eq!(session.refused_after_close.load(Ordering::Relaxed), 1);
+
+    // Asking whether the session is closed is not a refused call of the guest's.
+    assert!(refused_by_closed_session(&session, &GpuError::DeviceLost));
     assert_eq!(session.refused_after_close.load(Ordering::Relaxed), 1);
 
     let line = session.closed_call_line("submit").expect("within budget");

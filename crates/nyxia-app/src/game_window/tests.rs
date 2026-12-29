@@ -18,7 +18,7 @@ use crate::runtime::{LaunchSessionTelemetry, RuntimeState};
 
 use super::frame::{
     capture_exit_requested, closes_the_process, poll_viewport_frame_upload,
-    should_upload_viewport_frame,
+    should_upload_viewport_frame, stop_reason,
 };
 use super::launch::{PreStopRebarTelemetry, PreStopRtDiagnostics, build_launch_probe_summary};
 use super::pill::{
@@ -1893,4 +1893,13 @@ fn only_a_closed_or_finished_launch_window_ends_the_process() {
         !closes_the_process(false, false, false, false, false),
         "GUI title"
     );
+}
+
+#[test]
+fn the_stop_line_names_what_closed_the_window() {
+    assert_eq!(stop_reason(false, false, false, false), "window_close");
+    assert_eq!(stop_reason(false, true, false, false), "timeout");
+    assert_eq!(stop_reason(true, true, false, false), "capture_exit");
+    assert_eq!(stop_reason(false, false, true, false), "restart_title");
+    assert_eq!(stop_reason(false, false, false, true), "return_to_library");
 }
