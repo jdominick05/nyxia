@@ -1,8 +1,9 @@
 //! `ID3D12GraphicsCommandList::ExecuteIndirect` bridge to Gantry `HostGpu` indirect execution
 //! and bounded CPU-side expansion for host-visible multi-argument command signatures.
 
+use std::collections::BTreeSet;
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use gantry_host_api::command::{CommandListKind, DispatchArgs, IndirectArgs};
 use gantry_host_api::resource::{BufferUsage, GpuAddress};
@@ -67,6 +68,44 @@ const fn is_xbox_ext_compute_dispatch(desc: IndirectArgumentDesc) -> bool {
             if ty == D3D12_INDIRECT_ARGUMENT_TYPE_XBOX_EXT_105
                 && byte_size == XBOX_EXT_105_ARGS_BYTES
     )
+}
+
+/// Most distinct multi-argument layouts logged by one process.
+const MAX_LOGGED_MULTI_ARG_LAYOUTS: usize = 64;
+
+/// The log line of a multi-argument command signature: argument count and kinds, no values.
+pub(super) fn multi_arg_line(arguments: &[IndirectArgumentDesc]) -> String {
+    let kinds: Vec<&str> = arguments
+        .iter()
+        .map(|argument| match argument {
+            IndirectArgumentDesc::Draw => "draw",
+            IndirectArgumentDesc::DrawIndexed => "draw_indexed",
+            IndirectArgumentDesc::Dispatch => "dispatch",
+            IndirectArgumentDesc::VertexBufferView { .. } => "vertex_buffer_view",
+            IndirectArgumentDesc::IndexBufferView => "index_buffer_view",
+            IndirectArgumentDesc::Constant { .. } => "constant",
+            IndirectArgumentDesc::ConstantBufferView { .. } => "constant_buffer_view",
+            IndirectArgumentDesc::ShaderResourceView { .. } => "shader_resource_view",
+            IndirectArgumentDesc::UnorderedAccessView { .. } => "unordered_access_view",
+            IndirectArgumentDesc::DispatchRays => "dispatch_rays",
+            IndirectArgumentDesc::DispatchMesh => "dispatch_mesh",
+            IndirectArgumentDesc::IncrementingConstant { .. } => "incrementing_constant",
+            IndirectArgumentDesc::XboxExtAction { .. } => "xbox_ext",
+        })
+        .collect();
+    format!(
+        "[nyxia-d3d12] execute_indirect_multi_arg args={} kinds={}",
+        kinds.len(),
+        kinds.join(",")
+    )
+}
+
+/// The line to log for this signature, once per argument layout.
+fn claim_multi_arg_line(arguments: &[IndirectArgumentDesc]) -> Option<String> {
+    static LOGGED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let line = multi_arg_line(arguments);
+    let mut logged = LOGGED.lock().unwrap_or_else(|p| p.into_inner());
+    (logged.len() < MAX_LOGGED_MULTI_ARG_LAYOUTS && logged.insert(line.clone())).then_some(line)
 }
 
 #[inline]
@@ -2543,6 +2582,11 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
         return;
     }
     let action_kind = classify_action_kind(terminal);
+    if sig.arguments.len() > 1
+        && let Some(line) = claim_multi_arg_line(&sig.arguments)
+    {
+        eprintln!("{line}");
+    }
 
     // Re-verify minimum required stride defensively using checked arithmetic.
     let mut min_required_stride = 0u32;

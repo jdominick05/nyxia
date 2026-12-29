@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::ID3D12GraphicsCommandList;
-use super::recording::{BoundTable, ReplayOp};
+use super::recording::{BoundTable, PhaseRootState, ReplayOp};
 
 nyxia_guest_fn! {
 pub(super) unsafe extern "win64" fn cmd_set_descriptor_heaps(
@@ -131,6 +131,48 @@ pub(super) unsafe extern "win64" fn cmd_set_descriptor_heaps(
 }
 }
 
+static COMPUTE_REBINDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static GRAPHICS_REBINDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How often this process set the root signature that was already set while root arguments were
+/// bound: the calls after which the bindings must still be there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SameRootSignatureSets {
+    /// `SetComputeRootSignature`.
+    pub compute: u64,
+    /// `SetGraphicsRootSignature`.
+    pub graphics: u64,
+}
+
+/// Read the [`SameRootSignatureSets`] counters.
+#[must_use]
+pub fn snapshot_same_root_signature_sets() -> SameRootSignatureSets {
+    SameRootSignatureSets {
+        compute: COMPUTE_REBINDS.load(std::sync::atomic::Ordering::Relaxed),
+        graphics: GRAPHICS_REBINDS.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
+/// Apply `Set*RootSignature` to one phase. A different root signature drops every binding; the
+/// one already set keeps them all.
+///
+/// <https://learn.microsoft.com/windows/win32/direct3d12/using-a-root-signature#command-list-semantic>
+fn set_root_signature(
+    phase: &mut PhaseRootState,
+    parameters: &[RootParamMeta],
+    kept: &std::sync::atomic::AtomicU64,
+) {
+    if phase.is_same_signature(parameters) {
+        if phase.has_bindings() {
+            kept.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        return;
+    }
+    phase.clear();
+    phase.bound = true;
+    phase.params = parameters.to_vec();
+}
+
 nyxia_guest_fn! {
 pub(super) unsafe extern "win64" fn cmd_set_compute_root_signature(this: *mut c_void, root_sig: *mut c_void) {
     // SAFETY: Valid command list pointer.
@@ -148,9 +190,7 @@ pub(super) unsafe extern "win64" fn cmd_set_compute_root_signature(this: *mut c_
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    rec.compute_root.clear();
-    rec.compute_root.bound = true;
-    rec.compute_root.params = rs.state.parameters.clone();
+    set_root_signature(&mut rec.compute_root, &rs.state.parameters, &COMPUTE_REBINDS);
     rec.bound_va_table_state = None;
     crate::trace::trace_cmdlist_set_root_signature("SetComputeRootSignature", param_count);
 }
@@ -173,9 +213,7 @@ pub(super) unsafe extern "win64" fn cmd_set_graphics_root_signature(this: *mut c
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    rec.graphics_root.clear();
-    rec.graphics_root.bound = true;
-    rec.graphics_root.params = rs.state.parameters.clone();
+    set_root_signature(&mut rec.graphics_root, &rs.state.parameters, &GRAPHICS_REBINDS);
     crate::trace::trace_cmdlist_set_root_signature("SetGraphicsRootSignature", param_count);
 }
 }
