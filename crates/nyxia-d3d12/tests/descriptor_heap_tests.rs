@@ -4136,7 +4136,7 @@ fn cpu_handle_aba_address_reuse_is_a_documented_lifetime_limitation() {
 }
 
 #[test]
-fn root_constant_invalid_inputs_are_whole_call_noops_preserving_state() {
+fn root_constant_calls_that_write_nothing_keep_state_and_long_ones_write_what_fits() {
     let host = Arc::new(RecordingHost::new());
     let dev = make_device(&host);
     let rs = create_test_mixed_root_signature(&dev);
@@ -4169,8 +4169,8 @@ fn root_constant_invalid_inputs_are_whole_call_noops_preserving_state() {
     assert_eq!(host.root_constants_calls(), graphics_valid);
 
     // Graphics invalid calls with a matching active Graphics segment: wrong parameter type,
-    // missing/out-of-range parameter, huge dest_offset (including u32::MAX), offset/count
-    // overrun, null/zero/misaligned/huge plural sources. None may allocate, mutate, or call host.
+    // missing/out-of-range parameter, offset at or past the end (including u32::MAX), and
+    // null or empty plural sources. None may allocate, mutate, or call host.
     unsafe {
         (vt.set_graphics_root_32bit_constants)(list, 1, 2, values.as_ptr() as *const c_void, 0);
         (vt.set_graphics_root_32bit_constant)(list, 1, 0x1111_1111, u32::MAX);
@@ -4197,7 +4197,6 @@ fn root_constant_invalid_inputs_are_whole_call_noops_preserving_state() {
             values.as_ptr() as *const c_void,
             u32::MAX,
         );
-        (vt.set_graphics_root_32bit_constants)(list, 0, 2, values.as_ptr() as *const c_void, 3);
         (vt.set_graphics_root_32bit_constant)(list, 0, 0x4444_4444, 4);
         (vt.set_graphics_root_32bit_constants)(
             list,
@@ -4209,20 +4208,12 @@ fn root_constant_invalid_inputs_are_whole_call_noops_preserving_state() {
         (vt.set_graphics_root_32bit_constant)(list, 0, 0x5555_5555, u32::MAX);
         (vt.set_graphics_root_32bit_constants)(list, 0, 2, std::ptr::null(), 0);
         (vt.set_graphics_root_32bit_constants)(list, 0, 0, values.as_ptr() as *const c_void, 0);
-        (vt.set_graphics_root_32bit_constants)(list, 0, 2, misaligned, 0);
-        (vt.set_graphics_root_32bit_constants)(
-            list,
-            0,
-            u32::MAX,
-            aligned_words.as_ptr() as *const c_void,
-            0,
-        );
     }
     assert_eq!(host.root_constants_calls(), graphics_valid);
 
     // Valid compute constants while the active segment is still Graphics are recorded without
-    // an immediate host call; invalid compute calls (wrong type, huge offset, overrun,
-    // misaligned/huge sources) must not leave hidden compute-root constants for replay.
+    // an immediate host call; compute calls that write nothing (wrong type, huge offset, null
+    // source) must not leave hidden compute-root constants for replay.
     unsafe {
         (vt.set_compute_root_signature)(list, rs);
         (vt.set_compute_root_32bit_constants)(
@@ -4253,15 +4244,7 @@ fn root_constant_invalid_inputs_are_whole_call_noops_preserving_state() {
             0,
             2,
             compute_values.as_ptr() as *const c_void,
-            3,
-        );
-        (vt.set_compute_root_32bit_constants)(list, 0, 2, misaligned, 0);
-        (vt.set_compute_root_32bit_constants)(
-            list,
-            0,
-            u32::MAX,
-            aligned_words.as_ptr() as *const c_void,
-            0,
+            4,
         );
         (vt.set_compute_root_32bit_constants)(list, 0, 2, std::ptr::null(), 0);
     }
@@ -4310,6 +4293,45 @@ fn root_constant_invalid_inputs_are_whole_call_noops_preserving_state() {
     assert_eq!(
         final_calls[3],
         (0u32, vec![0u32, values[0], values[1], 0x5A5A_5A5A])
+    );
+
+    // A call with more words than the room left writes those that fit.
+    unsafe {
+        (vt.set_graphics_root_32bit_constants)(list, 0, 2, values.as_ptr() as *const c_void, 3);
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
+    }
+    assert_eq!(
+        host.root_constants_calls()[4],
+        (0u32, vec![0u32, values[0], values[1], values[0]])
+    );
+    unsafe {
+        (vt.set_graphics_root_32bit_constants)(
+            list,
+            0,
+            u32::MAX,
+            aligned_words.as_ptr() as *const c_void,
+            0,
+        );
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
+    }
+    assert_eq!(
+        host.root_constants_calls()[5],
+        (0u32, aligned_words.to_vec())
+    );
+    // A misaligned source is read.
+    unsafe {
+        (vt.set_graphics_root_32bit_constants)(list, 0, 2, misaligned, 0);
+        (vt.draw_instanced)(list, 1, 1, 0, 0);
+    }
+    // SAFETY: Twelve bytes of the live array, read at any alignment.
+    let shifted =
+        [0, 1].map(|index| unsafe { misaligned.cast::<u32>().add(index).read_unaligned() });
+    assert_eq!(
+        host.root_constants_calls()[6],
+        (
+            0u32,
+            vec![shifted[0], shifted[1], aligned_words[2], aligned_words[3]]
+        )
     );
 
     assert_eq!(unsafe { com_release(rs) }, 0);
@@ -7979,26 +8001,42 @@ fn xbox_va_to_bda_all_six_paths_and_fail_closed() {
         ]
     );
 
-    // Unmapped / zero guest VAs on Xbox command list must fail closed (whole-call no-op).
+    // Unmapped guest VAs on Xbox command list must fail closed (whole-call no-op).
     let (allocator2, list2) = make_cmdlist();
     let xvt2 = unsafe { &**(list2 as *const *const ID3D12XboxGraphicsCommandListVtbl) };
     host.clear_root_descriptor_calls();
     unsafe {
         (xvt2.set_graphics_root_signature)(list2, rs);
         (xvt2.set_compute_root_signature)(list2, rs);
-        for bad_va in [UNMAPPED_GUEST_VA, 0] {
-            (xvt2.set_graphics_root_constant_buffer_view)(list2, 0, bad_va);
-            (xvt2.set_graphics_root_shader_resource_view)(list2, 1, bad_va);
-            (xvt2.set_graphics_root_unordered_access_view)(list2, 2, bad_va);
-            (xvt2.set_compute_root_constant_buffer_view)(list2, 0, bad_va);
-            (xvt2.set_compute_root_shader_resource_view)(list2, 1, bad_va);
-            (xvt2.set_compute_root_unordered_access_view)(list2, 2, bad_va);
-        }
+        (xvt2.set_graphics_root_constant_buffer_view)(list2, 0, UNMAPPED_GUEST_VA);
+        (xvt2.set_graphics_root_shader_resource_view)(list2, 1, UNMAPPED_GUEST_VA);
+        (xvt2.set_graphics_root_unordered_access_view)(list2, 2, UNMAPPED_GUEST_VA);
+        (xvt2.set_compute_root_constant_buffer_view)(list2, 0, UNMAPPED_GUEST_VA);
+        (xvt2.set_compute_root_shader_resource_view)(list2, 1, UNMAPPED_GUEST_VA);
+        (xvt2.set_compute_root_unordered_access_view)(list2, 2, UNMAPPED_GUEST_VA);
         (xvt2.draw_instanced)(list2, 1, 1, 0, 0);
         (xvt2.set_pipeline_state)(list2, cs_pso.as_void_ptr());
         (xvt2.dispatch)(list2, 1, 1, 1);
     }
     assert!(host.root_descriptor_calls().is_empty());
+
+    // A zero root view is a null view, not a failed translation: it is bound.
+    unsafe {
+        (xvt2.set_compute_root_constant_buffer_view)(list2, 0, 0);
+        (xvt2.set_compute_root_shader_resource_view)(list2, 1, 0);
+        (xvt2.set_compute_root_unordered_access_view)(list2, 2, 0);
+        (xvt2.dispatch)(list2, 1, 1, 1);
+    }
+    let mut nulls = host.root_descriptor_calls();
+    nulls.sort_unstable_by_key(|call| call.parameter);
+    assert_eq!(
+        nulls
+            .iter()
+            .map(|call| (call.parameter, call.size))
+            .collect::<Vec<_>>(),
+        [(0, 1), (1, 1), (2, 1)]
+    );
+    assert!(nulls.iter().all(|call| call.address != 0), "{nulls:?}");
 
     // Final sweep: no recorded BufferView anywhere contains GUEST_VA or UNMAPPED_GUEST_VA.
     for (_, _, descs) in host.write_calls() {

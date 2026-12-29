@@ -471,7 +471,14 @@ pub(crate) unsafe fn parse_and_validate_desc(
                             "root_param_mismatch",
                         ));
                     };
-                    if end > *dword_count {
+                    // A console device takes a signature that names more words than the
+                    // parameter holds, and the setter writes those that fit. A PC device
+                    // rejects it, as the PC runtime does.
+                    let too_long = match device_origin {
+                        DeviceOrigin::Xbox => dest_offset_in_32bit_values >= *dword_count,
+                        DeviceOrigin::Windows => end > *dword_count,
+                    };
+                    if too_long {
                         return Err(CommandSignatureParseError::new(
                             E_INVALIDARG,
                             Some(info),

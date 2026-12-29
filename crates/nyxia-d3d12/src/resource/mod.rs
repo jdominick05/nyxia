@@ -7,6 +7,7 @@ pub(crate) mod gfx10_swizzle;
 mod reaper;
 mod upload;
 mod upload_pool;
+pub(crate) use upload_pool::UploadPreparePool;
 mod vtable;
 mod xbox_texture;
 
@@ -55,6 +56,8 @@ pub use reaper::{
     DeferredTextureReaper,
 };
 pub(crate) use reaper::{RetiredTexture, destroy_retired_texture, fail_closed_retired_texture};
+#[cfg(test)]
+pub(crate) use upload::FIRST_UPLOAD_BATCH_TEXTURES;
 #[allow(unused_imports)]
 pub(crate) use upload::is_writable_page_protection;
 #[cfg(test)]

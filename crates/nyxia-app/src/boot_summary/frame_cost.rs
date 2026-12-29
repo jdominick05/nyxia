@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use nyxia_d3d12::frame_cost::{Category, CategoryMs, SlowFrame, Snapshot, gpu};
+use nyxia_d3d12::frame_cost::{
+    Category, CategoryMs, DescriptorScans, SlowFrame, Snapshot, UploadCopies, gpu,
+};
 use serde::{Deserialize, Serialize};
 
 /// When a summary was written.
@@ -44,6 +46,34 @@ pub(crate) struct FrameGpuSummary {
     pub(crate) top: Vec<GpuEntrySummary>,
 }
 
+/// Descriptor slot scans.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub(crate) struct DescriptorScanSummary {
+    pub(crate) submissions: u64,
+    pub(crate) slots: u64,
+    pub(crate) changed_blocks: u64,
+    #[serde(default)]
+    pub(crate) mirrored_slots: u64,
+    #[serde(default)]
+    pub(crate) cleared_slots: u64,
+    #[serde(default)]
+    pub(crate) left_slots: u64,
+    pub(crate) ms: f64,
+    pub(crate) cpu_ms: f64,
+}
+
+/// Texture upload copies.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub(crate) struct UploadCopySummary {
+    pub(crate) snapshot_bytes: u64,
+    pub(crate) staged_bytes: u64,
+    pub(crate) baseline_bytes: u64,
+    pub(crate) fresh_buffers: u64,
+    pub(crate) scan_ms: f64,
+    pub(crate) prepare_ms: f64,
+    pub(crate) stage_ms: f64,
+}
+
 /// One slow frame.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub(crate) struct SlowFrameSummary {
@@ -56,7 +86,18 @@ pub(crate) struct SlowFrameSummary {
     pub(crate) other_threads_ms: CategoryMap,
     pub(crate) gpu_waits_ms: CategoryMap,
     pub(crate) submits: u64,
+    /// Host command lists created, each with a command pool.
+    #[serde(default)]
+    pub(crate) lists_created: u64,
+    /// Begins of an already submitted list.
+    #[serde(default)]
+    pub(crate) lists_rebegun: u64,
     pub(crate) shadow_mb_hashed: f64,
+    #[serde(default)]
+    pub(crate) descriptors: DescriptorScanSummary,
+    pub(crate) uploads: UploadCopySummary,
+    #[serde(default)]
+    pub(crate) upload_spare_bytes: u64,
     /// Hard page faults of the whole process during the frame.
     #[serde(default)]
     pub(crate) hard_faults: u64,
@@ -103,6 +144,12 @@ pub(crate) struct FrameCostSummary {
     #[serde(default)]
     pub(crate) slow_frames_hard_faults: u64,
     pub(crate) worst: Vec<SlowFrameSummary>,
+    /// Descriptor slot scans of all frames.
+    #[serde(default)]
+    pub(crate) descriptors: DescriptorScanSummary,
+    /// Texture upload copies of all frames.
+    #[serde(default)]
+    pub(crate) uploads: UploadCopySummary,
 }
 
 fn categories(ms: &CategoryMs) -> CategoryMap {
@@ -136,6 +183,31 @@ fn frame_gpu(g: &gpu::FrameGpu) -> FrameGpuSummary {
     }
 }
 
+fn descriptor_scans(d: DescriptorScans) -> DescriptorScanSummary {
+    DescriptorScanSummary {
+        submissions: d.submissions,
+        slots: d.slots,
+        changed_blocks: d.changed_blocks,
+        mirrored_slots: d.mirrored_slots,
+        cleared_slots: d.cleared_slots,
+        left_slots: d.left_slots,
+        ms: d.ms,
+        cpu_ms: d.cpu_ms,
+    }
+}
+
+fn upload_copies(u: UploadCopies) -> UploadCopySummary {
+    UploadCopySummary {
+        snapshot_bytes: u.snapshot_bytes,
+        staged_bytes: u.staged_bytes,
+        baseline_bytes: u.baseline_bytes,
+        fresh_buffers: u.fresh_buffers,
+        scan_ms: u.scan_ms,
+        prepare_ms: u.prepare_ms,
+        stage_ms: u.stage_ms,
+    }
+}
+
 fn slow_frame(f: &SlowFrame) -> SlowFrameSummary {
     SlowFrameSummary {
         frame: f.frame,
@@ -150,7 +222,12 @@ fn slow_frame(f: &SlowFrame) -> SlowFrameSummary {
             .map(|(name, ms)| ((*name).to_string(), *ms))
             .collect(),
         submits: f.submits,
+        lists_created: f.lists_created,
+        lists_rebegun: f.lists_rebegun,
         shadow_mb_hashed: f.shadow_mb_hashed,
+        descriptors: descriptor_scans(f.descriptors),
+        uploads: upload_copies(f.uploads),
+        upload_spare_bytes: f.upload_spare_bytes,
         hard_faults: f.hard_faults,
         present_thread_changed: f.thread_moved,
         context: f.context.clone(),
@@ -161,13 +238,13 @@ fn slow_frame(f: &SlowFrame) -> SlowFrameSummary {
 
 impl FrameCostSummary {
     pub(crate) fn from_snapshot(s: &Snapshot, snapshot: SummarySnapshot) -> Self {
-        let diagnostics: CategoryMs = std::array::from_fn(|i| {
+        let diagnostics = CategoryMs(std::array::from_fn(|i| {
             if Category::ALL[i].is_diagnostic() {
                 s.total[i] + s.other_total[i]
             } else {
                 0.0
             }
-        });
+        }));
         Self {
             snapshot,
             limit_ms: s.limit_ms,
@@ -196,6 +273,8 @@ impl FrameCostSummary {
             hard_faults: s.hard_faults,
             slow_frames_hard_faults: s.slow_hard_faults,
             worst: s.worst.iter().map(slow_frame).collect(),
+            descriptors: descriptor_scans(s.descriptors),
+            uploads: upload_copies(s.uploads),
         }
     }
 
@@ -232,6 +311,8 @@ mod tests {
         source.total[Category::DiagValidate as usize] = 60.0;
         source.other_total[Category::DiagCapture as usize] = 5.0;
         source.total[Category::GpuWait as usize] = 90.0;
+        source.descriptors.slots = 4096;
+        source.uploads.staged_bytes = 4096;
 
         let summary = FrameCostSummary::from_snapshot(&source, SummarySnapshot::GpuFault);
         let worst = &summary.worst[0];
@@ -240,6 +321,8 @@ mod tests {
         assert_eq!(worst.gpu_waits_ms["reset"], 90.0);
         let parts: f64 = worst.thread_ms.values().sum();
         assert_eq!(parts + worst.guest_cpu_ms + worst.unexplained_ms, worst.ms);
+        assert_eq!(summary.descriptors.slots, 4096);
+        assert_eq!(summary.uploads.staged_bytes, 4096);
         assert_eq!(summary.diagnostics_total_ms.len(), 2);
         assert_eq!(summary.diagnostics_total_ms["diag_capture"], 5.0);
 

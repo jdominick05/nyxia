@@ -15,7 +15,9 @@ use gantry_host_api::descriptor::{
 use gantry_host_api::{DescriptorHeapId, HostGpu, TextureViewId};
 
 use crate::exports::{GuestMemoryPinner, VirtualAllocationQueryCallback};
-use crate::resource::{is_committed_writable_guest_range, is_readable_page_protection};
+use crate::resource::{
+    UploadPreparePool, is_committed_writable_guest_range, is_readable_page_protection,
+};
 use crate::trace::trace_xbox_desc_mirror;
 #[cfg(test)]
 use crate::types::D3D12_DESCRIPTOR_HEAP_DESC;
@@ -28,6 +30,7 @@ use super::encoding::{
     DESCRIPTOR_HANDLE_INCREMENT, MAX_XBOX_DESC_TOKENS, XBOX_DESC_TOKEN_MAGIC,
     decode_xbox_desc_token, encode_xbox_desc_token,
 };
+use super::scan::{Found, new_scan_pool, scan_slots};
 use super::storage::{
     BufferViewMeta, CpuDescriptorSlot, HeapCpuBacking, HeapEntry, UavTextureSubresource,
     slot_texture_view_id,
@@ -319,6 +322,10 @@ pub struct DescriptorRegistry {
     pub(super) tokens: RwLock<DescriptorTokenTable>,
     placed_range_query: RwLock<Option<VirtualAllocationQueryCallback>>,
     memory_pinner: RwLock<Option<Arc<dyn GuestMemoryPinner>>>,
+    /// What the command lists of this device bind for a null root view.
+    pub(crate) null_root_pages: crate::cmdlist::null_view::NullRootPages,
+    /// Threads that large slot scans are split over.
+    scan_pool: UploadPreparePool,
 }
 
 impl Default for DescriptorRegistry {
@@ -327,12 +334,12 @@ impl Default for DescriptorRegistry {
     }
 }
 
-struct ChangedTokenCandidate {
-    slot: u32,
-    prev_w1: u64,
-    token_id: u32,
-    generation: u32,
-    packed_w1: u64,
+pub(super) struct ChangedTokenCandidate {
+    pub(super) slot: u32,
+    pub(super) prev_w1: u64,
+    pub(super) token_id: u32,
+    pub(super) generation: u32,
+    pub(super) packed_w1: u64,
 }
 
 struct ResolvedMirrorEntry {
@@ -344,9 +351,12 @@ struct ResolvedMirrorEntry {
     buffer_view_meta: Option<BufferViewMeta>,
 }
 
-struct ClearedTokenCandidate {
-    slot: u32,
-    prev_w1: u64,
+pub(super) struct ClearedTokenCandidate {
+    pub(super) slot: u32,
+    pub(super) prev_w1: u64,
+    /// The word of the retired token this judgement is about, or 0 where the slot holds none.
+    /// Recorded in `last_synced`, so that the same token is not judged again.
+    pub(super) judged_w1: u64,
 }
 
 pub(crate) fn null_descriptor_for_heap(heap_type: u32) -> Option<Descriptor> {
@@ -421,6 +431,8 @@ impl DescriptorRegistry {
             tokens: RwLock::new(DescriptorTokenTable::new()),
             placed_range_query: RwLock::new(None),
             memory_pinner: RwLock::new(None),
+            null_root_pages: Default::default(),
+            scan_pool: new_scan_pool(),
         }
     }
 
@@ -682,7 +694,7 @@ impl DescriptorRegistry {
     /// Scan a slice of readable, 32-byte-aligned `[AtomicU64; 4]` slots in `[start_slot..end_slot)`
     /// against `last_synced` (or unconditionally check magic tokens when `last_synced` is empty,
     /// e.g. non-shader-visible staging heaps during `CopyDescriptors*`).
-    fn collect_slot_changes(
+    pub(super) fn collect_slot_changes(
         slots_ptr: *const [AtomicU64; 4],
         slots_base: u32,
         count: u32,
@@ -711,6 +723,7 @@ impl DescriptorRegistry {
                     cleared.push(ClearedTokenCandidate {
                         slot,
                         prev_w1: prev,
+                        judged_w1: 0,
                     });
                 }
                 continue;
@@ -744,6 +757,10 @@ impl DescriptorRegistry {
     /// `uav_subresources` / `last_synced` (commit).
     /// No `heaps` lock is held across scanning or host calls, and no guest callback runs under
     /// `last_synced` or `scrub_gate`.
+    ///
+    /// Returns `false` when another sync changed `last_synced` between this one's read and its
+    /// write, when any slot of the range was not read, or when the host refused a descriptor: the
+    /// caller must then not treat the range as up to date.
     pub(crate) fn sync_heap_range(
         &self,
         host: &dyn HostGpu,
@@ -751,45 +768,46 @@ impl DescriptorRegistry {
         start_slot: u32,
         count: u32,
         source: &'static str,
-    ) {
+    ) -> bool {
         if count == 0 {
-            return;
+            return true;
         }
         let Some(host_heap) = entry.host_heap_id() else {
-            return;
+            return false;
         };
         let Some(null_desc) = null_descriptor_for_heap(entry.desc.ty) else {
-            return;
+            return false;
         };
         let Some(end_slot) = start_slot.checked_add(count) else {
-            return;
+            return false;
         };
         if end_slot > entry.desc.num_descriptors {
-            return;
+            return false;
         }
         let is_owned = matches!(entry.cpu_backing, HeapCpuBacking::Owned(_));
-        let mut changed: Vec<ChangedTokenCandidate> = Vec::new();
-        let mut cleared: Vec<ClearedTokenCandidate> = Vec::new();
-        let uses_last_synced = match &entry.cpu_backing {
+        let mut found = Found::default();
+        let (uses_last_synced, read_all) = match &entry.cpu_backing {
             HeapCpuBacking::Owned(storage) => {
                 let s = start_slot as usize;
                 let e = end_slot as usize;
                 let last_synced = entry.last_synced.lock().unwrap_or_else(|p| p.into_inner());
-                if let Some(slice) = storage.get_range(s..e) {
+                let slice = storage.get_range(s..e);
+                let read_all = slice.is_some();
+                if let Some(slice) = slice {
                     // SAFETY: `CpuDescriptorSlotStorage` is `#[repr(C, align(32))]` wrapping
                     // `[AtomicU64; 4]` with identical size and alignment.
                     let ptr = slice.as_ptr().cast::<[AtomicU64; 4]>();
-                    Self::collect_slot_changes(
+                    scan_slots(
+                        &self.scan_pool,
                         ptr,
                         start_slot,
                         count,
                         &last_synced,
                         is_owned,
-                        &mut changed,
-                        &mut cleared,
+                        &mut found,
                     );
                 }
-                !last_synced.is_empty()
+                (!last_synced.is_empty(), read_all)
             }
             HeapCpuBacking::Placed(backing) => {
                 let query = self
@@ -805,29 +823,29 @@ impl DescriptorRegistry {
                 let Some(range_off) =
                     (start_slot as usize).checked_mul(DESCRIPTOR_HANDLE_INCREMENT)
                 else {
-                    return;
+                    return false;
                 };
                 let Some(range_len) = (count as usize).checked_mul(DESCRIPTOR_HANDLE_INCREMENT)
                 else {
-                    return;
+                    return false;
                 };
                 let Some(range_end_off) = range_off.checked_add(range_len) else {
-                    return;
+                    return false;
                 };
                 if range_end_off > backing.byte_len {
-                    return;
+                    return false;
                 }
                 let Some(range_start) = backing.address.checked_add(range_off) else {
-                    return;
+                    return false;
                 };
                 let Some(range_end) = range_start.checked_add(range_len) else {
-                    return;
+                    return false;
                 };
                 if range_start == 0
                     || !range_start.is_multiple_of(align_of::<AtomicU64>())
                     || !backing.address.is_multiple_of(DESCRIPTOR_HANDLE_INCREMENT)
                 {
-                    return;
+                    return false;
                 }
                 // Discover and pin all readable subranges BEFORE locking `last_synced` so no
                 // guest query or pinner callback ever executes under `last_synced`.
@@ -892,25 +910,33 @@ impl DescriptorRegistry {
                 let uses_last_synced = {
                     let last_synced = entry.last_synced.lock().unwrap_or_else(|p| p.into_inner());
                     for &(sub_addr, sub_slot, sub_count, _) in &readable_runs {
-                        Self::collect_slot_changes(
+                        scan_slots(
+                            &self.scan_pool,
                             sub_addr as *const [AtomicU64; 4],
                             sub_slot,
                             sub_count,
                             &last_synced,
                             false,
-                            &mut changed,
-                            &mut cleared,
+                            &mut found,
                         );
                     }
                     !last_synced.is_empty()
                 };
+                let slots_read: u64 = readable_runs.iter().map(|run| u64::from(run.2)).sum();
                 drop(readable_runs);
-                uses_last_synced
+                (uses_last_synced, slots_read == u64::from(count))
             }
         };
+        let Found {
+            changed,
+            mut cleared,
+            ..
+        } = found;
         if changed.is_empty() && cleared.is_empty() {
-            return;
+            return read_all;
         }
+        let differing = (changed.len() + cleared.len()) as u64;
+        let mut undisturbed = true;
         let mut mirrored_count = 0u64;
         let mut cleared_count = 0u64;
         {
@@ -923,6 +949,8 @@ impl DescriptorRegistry {
                     .unwrap_or_else(|p| p.into_inner());
                 let table = self.tokens.read().unwrap_or_else(|p| p.into_inner());
                 let mut out = Vec::new();
+                // Neither known nor retired: (slot, previous word, token word).
+                let mut unresolved = Vec::new();
                 for c in changed {
                     if let Some(rec) = table.resolve(c.token_id, c.generation, entry.desc.ty) {
                         let is_retired = descriptor_texture_view_id(rec.desc)
@@ -931,6 +959,7 @@ impl DescriptorRegistry {
                             cleared.push(ClearedTokenCandidate {
                                 slot: c.slot,
                                 prev_w1: c.prev_w1,
+                                judged_w1: c.packed_w1,
                             });
                         } else {
                             out.push(ResolvedMirrorEntry {
@@ -946,13 +975,31 @@ impl DescriptorRegistry {
                         cleared.push(ClearedTokenCandidate {
                             slot: c.slot,
                             prev_w1: c.prev_w1,
+                            judged_w1: c.packed_w1,
                         });
+                    } else {
+                        unresolved.push((c.slot, c.prev_w1, c.packed_w1));
+                    }
+                }
+                drop(table);
+                drop(retired);
+                // The host keeps what it has for these; record them as judged.
+                if uses_last_synced && !unresolved.is_empty() {
+                    let mut last_synced =
+                        entry.last_synced.lock().unwrap_or_else(|p| p.into_inner());
+                    for (slot, prev_w1, w1) in unresolved {
+                        if let Some(word) = last_synced.get_mut(slot as usize)
+                            && *word == prev_w1
+                        {
+                            *word = w1;
+                        }
                     }
                 }
                 out
             };
             if resolved.is_empty() && cleared.is_empty() {
-                return;
+                crate::frame_cost::add_descriptor_slot_results(0, 0, differing);
+                return read_all;
             }
             let mut slots = entry.slots.write().unwrap_or_else(|p| p.into_inner());
             let mut run_descs: Vec<Descriptor> = Vec::new();
@@ -978,6 +1025,7 @@ impl DescriptorRegistry {
                     !(same_desc && same_uav)
                 };
                 if !should_write {
+                    undisturbed &= !uses_last_synced;
                     idx += 1;
                     continue;
                 }
@@ -1056,6 +1104,8 @@ impl DescriptorRegistry {
                                 entry.set_last_synced_word(item.slot, item.packed_w1);
                             }
                             mirrored_count += 1;
+                        } else {
+                            undisturbed = false;
                         }
                     }
                 }
@@ -1076,11 +1126,12 @@ impl DescriptorRegistry {
                         .copied()
                         .unwrap_or(0);
                     if cur != item.prev_w1 {
+                        undisturbed = false;
                         continue;
                     }
                     if already_clear {
-                        if item.prev_w1 != 0 {
-                            entry.set_last_synced_word(item.slot, 0);
+                        if item.prev_w1 != item.judged_w1 {
+                            entry.set_last_synced_word(item.slot, item.judged_w1);
                         }
                         continue;
                     }
@@ -1100,12 +1151,19 @@ impl DescriptorRegistry {
                     entry.set_uav_subresource(item.slot, None);
                     entry.set_buffer_view_meta(item.slot, None);
                     if uses_last_synced {
-                        entry.set_last_synced_word(item.slot, 0);
+                        entry.set_last_synced_word(item.slot, item.judged_w1);
                     }
                     cleared_count += 1;
+                } else {
+                    undisturbed = false;
                 }
             }
         }
+        crate::frame_cost::add_descriptor_slot_results(
+            mirrored_count,
+            cleared_count,
+            differing.saturating_sub(mirrored_count + cleared_count),
+        );
         if mirrored_count > 0 || cleared_count > 0 {
             trace_xbox_desc_mirror(
                 self.find_heap_id(entry),
@@ -1115,6 +1173,7 @@ impl DescriptorRegistry {
                 source,
             );
         }
+        undisturbed && read_all
     }
 
     /// Scan all live shader-visible `CBV_SRV_UAV` and `SAMPLER` heaps for raw-copied Xbox CPU
@@ -1124,8 +1183,9 @@ impl DescriptorRegistry {
     /// modified slot ranges (falling back to a full scan on overflow). `Placed` and unwatched
     /// heaps always perform a full scan.
     ///
-    /// Returns the set of watched `HeapEntry` pointers already fully covered by this submit's
-    /// dirty-page sync so callers can skip redundant bound-table pre-sync for those heaps only.
+    /// Returns the `HeapEntry` pointers this call brought up to date, so callers can skip the
+    /// bound-table sync of those heaps: every watched heap, and every other heap whose full scan
+    /// ran undisturbed. A descriptor written before the submission is seen by that scan.
     ///
     /// Snapshots heap entries and drops the `heaps` lock before scanning or invoking `host`.
     pub(crate) fn sync_all_shader_visible_heaps(&self, host: &dyn HostGpu) -> HashSet<usize> {
@@ -1143,7 +1203,7 @@ impl DescriptorRegistry {
                 .cloned()
                 .collect()
         };
-        let mut covered_watched = HashSet::new();
+        let mut covered = HashSet::new();
         for entry in snapshot {
             if let HeapCpuBacking::Owned(ref backing) = entry.cpu_backing
                 && backing.is_watched()
@@ -1155,12 +1215,13 @@ impl DescriptorRegistry {
                 } else {
                     self.sync_heap_range(host, &entry, 0, entry.desc.num_descriptors, "heap_scan");
                 }
-                covered_watched.insert(Arc::as_ptr(&entry) as usize);
-            } else {
-                self.sync_heap_range(host, &entry, 0, entry.desc.num_descriptors, "heap_scan");
+                covered.insert(Arc::as_ptr(&entry) as usize);
+            } else if self.sync_heap_range(host, &entry, 0, entry.desc.num_descriptors, "heap_scan")
+            {
+                covered.insert(Arc::as_ptr(&entry) as usize);
             }
         }
-        covered_watched
+        covered
     }
 
     #[cfg(test)]

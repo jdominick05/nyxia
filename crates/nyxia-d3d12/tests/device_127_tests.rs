@@ -428,7 +428,7 @@ fn observed_console_desc() -> D3D12_RESOURCE_DESC {
         2160,
         D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
             | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
-            | XBOX_CONSOLE_RESOURCE_FLAGS_MASK,
+            | 0x0030_0000,
     )
 }
 
@@ -2049,8 +2049,8 @@ fn slot127_console_resource_flag_constants_and_disjoint_masks() {
     assert_eq!(D3D12_RESOURCE_FLAG_VIDEO_DECODE_REFERENCE_ONLY, 0x40);
     assert_eq!(D3D12_RESOURCE_FLAG_VIDEO_ENCODE_REFERENCE_ONLY, 0x80);
     assert_eq!(D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE, 0x100);
-    assert_eq!(XBOX_CONSOLE_RESOURCE_FLAGS_MASK, 0x0030_0000);
-    assert_eq!(XBOX_CONSOLE_RESOURCE_FLAGS_MASK, 0x0010_0000 | 0x0020_0000);
+    assert_eq!(XBOX_CONSOLE_RESOURCE_FLAGS_MASK, 0x00F0_0000);
+    assert_eq!(XBOX_CONSOLE_RESOURCE_FLAGS_MASK, 0x0030_0000 | 0x00C0_0000);
 
     let public_mask = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
         | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
@@ -2078,7 +2078,7 @@ fn slot127_console_resource_flag_constants_and_disjoint_masks() {
         D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
             | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
             | XBOX_CONSOLE_RESOURCE_FLAGS_MASK,
-        0x300005
+        0xF00005
     );
 
     assert_eq!(D3D12_BARRIER_LAYOUT_RENDER_TARGET, 2);
@@ -2278,7 +2278,7 @@ fn slot127_console_flag_subsets_map_only_public_bits_into_host_usage() {
             (
                 XBOX_CONSOLE_RESOURCE_FLAGS_MASK,
                 texture_usage(true, false, false),
-                "console-only 0x300000",
+                "all console bits",
             ),
             (
                 0x0010_0000,
@@ -2304,6 +2304,21 @@ fn slot127_console_flag_subsets_map_only_public_bits_into_host_usage() {
                 0x0030_0005,
                 texture_usage(true, true, true),
                 "console bits plus render target and unordered access",
+            ),
+            (
+                0x0040_0000,
+                texture_usage(true, false, false),
+                "lower bit of the second pair alone",
+            ),
+            (
+                0x0080_0000,
+                texture_usage(true, false, false),
+                "upper bit of the second pair alone",
+            ),
+            (
+                0x00C0_0005,
+                texture_usage(true, true, true),
+                "second pair plus render target and unordered access",
             ),
         ];
         for (index, (flags, usage, label)) in texture_cases.iter().enumerate() {
@@ -2402,7 +2417,33 @@ fn slot127_console_flag_subsets_map_only_public_bits_into_host_usage() {
         assert_eq!(host.destroyed_buffers.lock().unwrap().len(), 1);
         assert_eq!(host.address_calls.load(Ordering::Relaxed), 1);
     });
-    assert_eq!(host.destroyed_textures.lock().unwrap().len(), 6);
+    assert_eq!(host.destroyed_textures.lock().unwrap().len(), 9);
+}
+
+#[test]
+fn slot127_display_texture_is_the_same_with_either_pair_of_console_bits() {
+    let (host, dyn_host) = recording_host();
+    with_xbox_device(dyn_host, |dev_ptr, _, _| {
+        let hp = default_heap_props();
+        for flags in [0x0030_0005, 0x00C0_0005] {
+            let mut desc = observed_console_desc();
+            desc.flags = flags;
+            let (hr, out) = call_default(
+                dev_ptr,
+                &hp,
+                D3D12_HEAP_FLAG_ALLOW_DISPLAY,
+                &desc,
+                D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+                Some(&IID_ID3D12RESOURCE),
+            );
+            assert_eq!(hr, S_OK, "flags {flags:#x}");
+            assert_eq!(resource_desc(out), desc, "flags {flags:#x}");
+            assert_eq!(unsafe { com_release(out) }, 0);
+        }
+        let created = host.created_textures.lock().unwrap().clone();
+        assert_eq!(created.len(), 2);
+        assert_eq!(created[0], created[1]);
+    });
 }
 
 #[test]
@@ -2435,9 +2476,9 @@ fn slot127_console_flags_validation_rejections_preserve_state() {
 
         // Unknown bits outside the public-plus-console mask -> E_INVALIDARG.
         for flags in [
-            0x300005 | 0x400000,
-            0x400000,
-            0x0010_0000 | 0x400000,
+            0x300005 | 0x100_0000,
+            0x100_0000,
+            0x0010_0000 | 0x100_0000,
             0x80000,
             0x2000,
             0x4000,

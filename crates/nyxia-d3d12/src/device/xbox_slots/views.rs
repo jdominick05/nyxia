@@ -796,6 +796,7 @@ pub(in crate::device) unsafe fn xbox_create_shader_resource_view_x_inner(
             base_layer,
             layer_count,
         };
+        let view_cost = crate::frame_cost::scope(crate::frame_cost::Category::TextureImageView);
         let view_id = match dev.state.host.create_texture_view(&view_desc) {
             Ok(id) => id,
             Err(err) => {
@@ -815,6 +816,7 @@ pub(in crate::device) unsafe fn xbox_create_shader_resource_view_x_inner(
                 return S_OK;
             }
         };
+        drop(view_cost);
         if !is_inline {
             dev.state
                 .deferred_texture_reaper
@@ -1332,6 +1334,7 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
             base_layer,
             layer_count,
         };
+        let view_cost = crate::frame_cost::scope(crate::frame_cost::Category::TextureImageView);
         let view_id = match dev.state.host.create_texture_view(&view_desc) {
             Ok(id) => id,
             Err(err) => {
@@ -1351,6 +1354,7 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
                 return;
             }
         };
+        drop(view_cost);
         if !is_inline {
             dev.state
                 .deferred_texture_reaper

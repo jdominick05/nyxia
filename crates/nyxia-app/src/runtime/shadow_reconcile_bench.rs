@@ -50,7 +50,7 @@ impl Shape {
         self.slabs
             .iter()
             .flat_map(|s| &s.ranges)
-            .map(|&(_, len)| (len / PAGE).min(65_536))
+            .map(|&(_, len)| len / PAGE)
             .sum()
     }
 
@@ -139,12 +139,22 @@ fn arena(
     pinner: Arc<dyn GuestMemoryPinner>,
 ) -> Arc<ShadowArenaOwner> {
     let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    arena_on(&host, shape, guest, query, pinner)
+}
+
+fn arena_on(
+    host: &Arc<dyn HostGpu>,
+    shape: &Shape,
+    guest: &[usize],
+    query: VirtualAllocationQueryCallback,
+    pinner: Arc<dyn GuestMemoryPinner>,
+) -> Arc<ShadowArenaOwner> {
     let addrs = Arc::new(BufferAddressRegistry::default());
     let reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::new(
         DeviceTimeline::new(),
     )));
     let arena = Arc::new(
-        ShadowArenaOwner::new(Arc::clone(&host), Arc::clone(&addrs), reaper)
+        ShadowArenaOwner::new(Arc::clone(host), Arc::clone(&addrs), reaper)
             .with_guest_memory_hooks(Some(query), Some(pinner)),
     );
     let list = host
@@ -167,7 +177,7 @@ fn arena(
         for &(start, len) in &slab.ranges {
             arena
                 .promote_range_to_shadow(
-                    &*host,
+                    &**host,
                     list,
                     CommandListKind::Compute,
                     id,
@@ -264,6 +274,8 @@ fn shadow_reconcile_cost() {
         ("scattered", 1024, 64 * 1024),
         ("large", 2048, 256 * MIB),
         ("scattered", 2048, 64 * 1024),
+        ("whole", 1024, 1024 * MIB - PAGE),
+        ("whole", 2048, 1024 * MIB - PAGE),
     ];
     println!("free_ram_mb={}", free_ram_mb());
     for (name, mb, range) in shapes {
@@ -326,10 +338,144 @@ fn shadow_reconcile_cost() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// One coalesced range hashes at most 65,536 pages, so only its first 256 MiB are watched.
+/// One frame as the ray tracing run had it: walks asked for again and again, by several threads
+/// at once, over a slab split into ranges that are each read whole. `every_caller` is what
+/// happens when each thread that asks walks for itself, `shared` the walk the threads now share.
+#[test]
+#[ignore = "benchmark: run with --release --ignored --nocapture"]
+fn shadow_reconcile_frame_cost() {
+    const ASKS: usize = 126;
+    const THREADS: usize = 4;
+    let dir = std::env::temp_dir().join(format!("nyxia-shadow-frame-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let kernel = new_kernel(&dir);
+    let shape = shape("split", 512 * MIB, 128 * MIB);
+    let guest = guest_memory(&kernel, &shape);
+    let arena = arena(
+        &shape,
+        &guest,
+        kernel_virtual_allocation_query(&kernel),
+        kernel_guest_memory_pinner(&kernel),
+    );
+    arena.reconcile_coherent_cpu_writes_force();
+    for (name, every_caller) in [("every_caller", true), ("shared", false)] {
+        let barrier = Barrier::new(THREADS);
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let (arena, barrier) = (&arena, &barrier);
+                scope.spawn(move || {
+                    for _ in 0..ASKS {
+                        barrier.wait();
+                        if thread == 0 {
+                            arena.advance_reconcile_epoch();
+                        }
+                        barrier.wait();
+                        if every_caller {
+                            arena.reconcile_coherent_cpu_writes_force();
+                        } else {
+                            arena.reconcile_coherent_cpu_writes();
+                        }
+                    }
+                });
+            }
+        });
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "frame={name} asks={ASKS} threads={THREADS} ranges={} tracked_mb={} frame_ms={ms:.0} \
+             ms_per_ask={:.1}",
+            shape.ranges(),
+            shape.tracked_pages() * PAGE / MIB,
+            ms / ASKS as f64
+        );
+    }
+    drop(arena);
+    for base in guest {
+        let _ = kernel.virtual_free(base, 0, MEM_RELEASE);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One walk and its flush when the CPU wrote nothing, 1, 100 and 10,000 pages since the last: the
+/// host's part of the cost. The mock host copies and waits for nothing on a GPU.
+#[test]
+#[ignore = "benchmark: run with --release --ignored --nocapture"]
+fn shadow_written_pages_cost() {
+    let dir = std::env::temp_dir().join(format!("nyxia-shadow-written-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let kernel = new_kernel(&dir);
+    let shape = shape("split", 512 * MIB, 128 * MIB);
+    let guest = guest_memory(&kernel, &shape);
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let arena = arena_on(
+        &host,
+        &shape,
+        &guest,
+        kernel_virtual_allocation_query(&kernel),
+        kernel_guest_memory_pinner(&kernel),
+    );
+    let flush = || {
+        arena
+            .flush_pending_pre_submit_copies(&*host, |list, _| {
+                host.destroy_command_list(list);
+                Ok(())
+            })
+            .expect("flush")
+    };
+    flush();
+    // Every tracked page, as (slab, offset).
+    let pages: Vec<(usize, u64)> = shape
+        .slabs
+        .iter()
+        .enumerate()
+        .flat_map(|(slab, s)| {
+            s.ranges.iter().flat_map(move |&(start, len)| {
+                (0..len / PAGE).map(move |page| (slab, start + page * PAGE))
+            })
+        })
+        .collect();
+    let mut value = 0u8;
+    for written in [0usize, 1, 100, 10_000] {
+        let mut runs: Vec<(f64, f64)> = (0..7)
+            .map(|_| {
+                value = value.wrapping_add(1);
+                for n in 0..written {
+                    let (slab, offset) = pages[n * pages.len() / written];
+                    // SAFETY: inside the committed slab.
+                    unsafe {
+                        (guest[slab] as *mut u8)
+                            .add(offset as usize)
+                            .write_volatile(value)
+                    }
+                }
+                let start = Instant::now();
+                let found = arena.reconcile_coherent_cpu_writes_force();
+                let walk_ms = start.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(found, written as u64);
+                let start = Instant::now();
+                flush();
+                (walk_ms, start.elapsed().as_secs_f64() * 1000.0)
+            })
+            .collect();
+        runs.sort_by(|a, b| (a.0 + a.1).total_cmp(&(b.0 + b.1)));
+        let (walk_ms, flush_ms) = runs[runs.len() / 2];
+        println!(
+            "written_pages={written} tracked_mb={} walk_ms={walk_ms:.2} flush_ms={flush_ms:.2}",
+            shape.tracked_pages() * PAGE / MIB
+        );
+    }
+    drop(arena);
+    for base in guest {
+        let _ = kernel.virtual_free(base, 0, MEM_RELEASE);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A range of any size is watched whole, the part past 256 MiB in slices; a range this large used
+/// to lose what lay there.
 #[test]
 #[ignore = "benchmark companion: allocates 1 GiB"]
-fn shadow_reconcile_tracks_only_the_first_pages_of_a_range() {
+fn shadow_reconcile_tracks_every_page_of_a_large_range() {
     let dir = std::env::temp_dir().join(format!("nyxia-shadow-cap-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let kernel = new_kernel(&dir);
@@ -356,15 +502,21 @@ fn shadow_reconcile_tracks_only_the_first_pages_of_a_range() {
         }
     };
     write(512 * MIB);
-    let past_cap = arena.reconcile_coherent_cpu_writes_force();
+    // The 768 MiB past the near part are 96 blocks of 8 MiB, one read a walk; the write is in the
+    // 33rd.
+    let mut far = 0;
+    let mut walks = 0;
+    while far == 0 && walks < 96 {
+        far = arena.reconcile_coherent_cpu_writes_force();
+        walks += 1;
+    }
     write(128 * MIB);
-    let inside = arena.reconcile_coherent_cpu_writes_force();
+    let near = arena.reconcile_coherent_cpu_writes_force();
     println!(
-        "shape={} invalidated_past_256mb={past_cap} invalidated_inside={inside} \
-         pass_ms={:.1}",
+        "shape={} invalidated_at_512mb={far} after_walks={walks} invalidated_at_128mb={near} pass_ms={:.1}",
         shape.name,
         median_ms(&arena, 3)
     );
-    assert_eq!((past_cap, inside), (0, 1));
+    assert_eq!((far, near), (1, 1));
     let _ = std::fs::remove_dir_all(&dir);
 }

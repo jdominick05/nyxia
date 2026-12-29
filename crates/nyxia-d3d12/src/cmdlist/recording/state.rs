@@ -6,7 +6,9 @@ use crate::cmdlist::shadow_arena::deferred_scan::{
     TaskBytes, descriptor_groups, read_task_buffer, resolve_va_write_logical_extent,
     scans_for_dispatch, thread_task_cap,
 };
-use crate::cmdlist::shadow_arena::{LateWriteProbe, LateWriteSource, head16_hex, nonzero_bytes};
+use crate::cmdlist::shadow_arena::{
+    ExtentSource, LateWriteProbe, LateWriteSource, head16_hex, nonzero_bytes,
+};
 use crate::host_handle::{OwnedComputePipeline, OwnedDescriptorHeap, OwnedRootSignature};
 use crate::pipeline::{GraphicsPipelineTemplate, UnavailablePsoInfo};
 use crate::trace::PsoTraceStage;
@@ -247,7 +249,6 @@ impl PendingShadowWrittenIntervals {
         let Some(sa) = shadow_arena.filter(|sa| sa.has_any()) else {
             return Ok(());
         };
-        let _ = sa.reconcile_coherent_cpu_writes();
         for &(slab_id, orig_addr, bound_size) in &self.bounded_host_ranges {
             let _ = sa.promote_host_addr_to_shadow(
                 host,
@@ -344,6 +345,13 @@ fn collect_already_shadowed_uav_writes(
         };
         let eff_len = size.min(entry.chunk_remaining(slab_off));
         if eff_len > 0 {
+            let unclamped = phase_root.unclamped_uma_descriptors.contains(&param);
+            sa.note_write_extent(
+                ExtentSource::ComputeRoot,
+                slab_id,
+                slab_off,
+                (!unclamped).then_some(eff_len),
+            );
             bounded_host_ranges.push((slab_id, host_addr, eff_len));
         }
     }
@@ -669,7 +677,19 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar_and_shifte
             // (`sparse_alias`/`XMem*`) record exact-base anchors instead (`#1064`).
             let is_placed_bounded = !phase_root.unclamped_uma_descriptors.contains(&param);
             match sa.resolve_root_descriptor(slab_id, host_addr, size) {
-                Ok(_) => mutating_refs.push((slab_id, host_addr, size, is_placed_bounded)),
+                Ok(_) => {
+                    if let Some(entry) = sa.get(slab_id)
+                        && let Some(slab_off) = host_addr.checked_sub(entry.slab_host_bda)
+                    {
+                        sa.note_write_extent(
+                            ExtentSource::ComputeRoot,
+                            slab_id,
+                            slab_off,
+                            is_placed_bounded.then_some(size),
+                        );
+                    }
+                    mutating_refs.push((slab_id, host_addr, size, is_placed_bounded));
+                }
                 Err(super::super::shadow_arena::ShadowResolveError::CrossesChunkBoundary) => {
                     return (
                         DiagComputePsbDecision::Skip("shadow_chunk_crossing"),
@@ -724,8 +744,9 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar_and_shifte
                     && let Some(entry) = sa.get(slab_id)
                 {
                     let chunk_rem = entry.chunk_remaining(slab_off);
-                    let bound = resolve_va_write_logical_extent(buffer_addrs, candidate_va)
-                        .map_or(chunk_rem, |r| r.min(chunk_rem));
+                    let known = resolve_va_write_logical_extent(buffer_addrs, candidate_va);
+                    sa.note_write_extent(ExtentSource::RootConstant, slab_id, slab_off, known);
+                    let bound = known.map_or(chunk_rem, |r| r.min(chunk_rem));
                     if bound > 0 {
                         written_slab_ranges.push((slab_id, slab_off, bound));
                     }
@@ -958,8 +979,14 @@ pub(in crate::cmdlist) fn diag_compute_psb_shadow_decision_with_rebar_and_shifte
                             }
                         } else if let Some(entry) = sa.get(slab_id) {
                             let chunk_rem = entry.chunk_remaining(slab_off);
-                            let bound = resolve_va_write_logical_extent(buffer_addrs, candidate_va)
-                                .map_or(chunk_rem, |r| r.min(chunk_rem));
+                            let known = resolve_va_write_logical_extent(buffer_addrs, candidate_va);
+                            sa.note_write_extent(
+                                ExtentSource::TaskRecord,
+                                slab_id,
+                                slab_off,
+                                known,
+                            );
+                            let bound = known.map_or(chunk_rem, |r| r.min(chunk_rem));
                             if bound > 0 {
                                 written_slab_ranges.push((slab_id, slab_off, bound));
                                 if diag_validate {
@@ -2282,7 +2309,6 @@ impl Recording {
         if !sa.has_any() {
             return Ok(());
         }
-        let _ = sa.reconcile_coherent_cpu_writes();
 
         // Check whether any bound graphics root descriptor needs in-band ReadModifyWrite promotion.
         let active_params = self
@@ -2325,6 +2351,18 @@ impl Recording {
                     && !restore_indirect_chunks.contains(&chunk_buf)
                 {
                     restore_indirect_chunks.push(chunk_buf);
+                }
+                if is_uav {
+                    let unclamped = self
+                        .graphics_root
+                        .unclamped_uma_descriptors
+                        .contains(&param);
+                    sa.note_write_extent(
+                        ExtentSource::GraphicsRoot,
+                        buf_id,
+                        slab_off,
+                        (!unclamped).then_some(size),
+                    );
                 }
                 if class != super::super::shadow_arena::RangeClassification::AllShadow {
                     root_promotions.push((buf_id, slab_off, size));
@@ -2577,7 +2615,6 @@ impl Recording {
                 self.record_err_for("ShadowRestoreIndirectChunks", Err(e));
                 return Err(reason);
             }
-            let _ = sa.reconcile_coherent_cpu_writes();
             // Reconcile bound compute descriptor tables and bindless CBV/SRV/UAV heap against
             // live `SlabOwnershipMap` (promoting UAV & Mixed SRV slots in-band outside render pass).
             let mut heap_refs: Vec<Arc<crate::heap::HeapEntry>> = self
@@ -2727,7 +2764,6 @@ impl Recording {
         else {
             return Err("missing_va_table_owner");
         };
-        va_owner.reconcile_shadow_before_sync();
         let current_gen = buffer_addrs.mutation_generation();
         let current_shadow_gen = va_owner.active_shadow_generation();
         let cached = if shadow_safe {

@@ -13,7 +13,8 @@ use crate::resource::{
     compute_xbox_texture_layout, new_resource_with_guest_allocation_and_xbox_texture_backing,
 };
 use crate::trace::{
-    CreateResourceFailureDiag, ResourceHeapDiag, ResourceInitialSpecDiag, trace_device_slot,
+    CreateResourceFailureDiag, InlineTextureResidencyTelemetry, ResourceHeapDiag,
+    ResourceInitialSpecDiag, trace_device_slot,
 };
 use crate::types::{
     D3D12_BARRIER_LAYOUT, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES,
@@ -261,6 +262,7 @@ pub(in crate::device) fn build_committed_xbox_texture_backing(
     tex_id: TextureId,
     initial_state: ResourceState,
     reaper: &Arc<XboxTextureStagingReaper>,
+    telemetry: Arc<InlineTextureResidencyTelemetry>,
 ) -> Option<Arc<XboxTextureGuestBacking>> {
     let guest = guest?;
     let layout = layout?;
@@ -269,16 +271,19 @@ pub(in crate::device) fn build_committed_xbox_texture_backing(
         return None;
     }
     let query = owned_committed_allocation_query(guest.address, alloc_size_usize);
-    Some(Arc::new(XboxTextureGuestBacking::new_with_reaper(
-        guest.address,
-        layout,
-        query,
-        rd.format,
-        format,
-        tex_id,
-        initial_state,
-        Arc::clone(reaper),
-    )))
+    Some(Arc::new(
+        XboxTextureGuestBacking::new_with_reaper(
+            guest.address,
+            layout,
+            query,
+            rd.format,
+            format,
+            tex_id,
+            initial_state,
+            Arc::clone(reaper),
+        )
+        .with_telemetry(telemetry),
+    ))
 }
 
 /// Register an Xbox-origin committed texture's guest VA in `dev.texture_addrs` and return
@@ -517,6 +522,7 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_committed_resource(
                         tex_id,
                         tex_desc.initial_state,
                         dev.state.upload_tracker.staging_reaper(),
+                        dev.state.xbox_inline_textures.shared_telemetry(),
                     );
                     let (gpu_address, on_drop) = register_committed_xbox_texture_va(
                         &dev.state,
@@ -839,6 +845,7 @@ unsafe fn create_committed_resource_public_inner(
                         tex_id,
                         tex_desc.initial_state,
                         dev.state.upload_tracker.staging_reaper(),
+                        dev.state.xbox_inline_textures.shared_telemetry(),
                     );
                     let (gpu_address, on_drop) = register_committed_xbox_texture_va(
                         &dev.state,

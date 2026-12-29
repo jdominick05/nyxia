@@ -261,6 +261,20 @@ impl ShadowArenaOwner {
                 cur += take;
             }
         }
+        self.emit_shadow_copies(host, cmd, cmd_kind, slab_id, &copies, &copied_chunks)
+    }
+
+    /// Record `copies` from `source` into the shadow chunks `chunks`, between the barriers that
+    /// order them after earlier work and before later reads.
+    pub(super) fn emit_shadow_copies(
+        &self,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+        cmd_kind: CommandListKind,
+        source: BufferId,
+        copies: &[BufferCopy],
+        chunks: &[BufferId],
+    ) -> GpuResult<()> {
         if copies.is_empty() {
             return Ok(());
         }
@@ -284,15 +298,15 @@ impl ShadowArenaOwner {
             );
             host.global_barriers(cmd, &[pre_gb])?;
         } else {
-            let mut pre_barriers = Vec::with_capacity(1 + copied_chunks.len());
-            pre_barriers.push(Barrier::buffer(slab_id, state, ResourceState::CopySource));
-            for &chunk_buf in &copied_chunks {
+            let mut pre_barriers = Vec::with_capacity(1 + chunks.len());
+            pre_barriers.push(Barrier::buffer(source, state, ResourceState::CopySource));
+            for &chunk_buf in chunks {
                 pre_barriers.push(Barrier::buffer(chunk_buf, state, ResourceState::CopyDest));
             }
             host.barriers(cmd, &pre_barriers)?;
         }
 
-        for copy in &copies {
+        for copy in copies {
             host.copy_buffer(cmd, copy)?;
         }
         let emitted_count = copies.len() as u64;
@@ -317,9 +331,9 @@ impl ShadowArenaOwner {
             );
             host.global_barriers(cmd, &[post_gb])?;
         } else {
-            let mut post_barriers = Vec::with_capacity(1 + copied_chunks.len());
-            post_barriers.push(Barrier::buffer(slab_id, ResourceState::CopySource, state));
-            for chunk_buf in copied_chunks {
+            let mut post_barriers = Vec::with_capacity(1 + chunks.len());
+            post_barriers.push(Barrier::buffer(source, ResourceState::CopySource, state));
+            for &chunk_buf in chunks {
                 post_barriers.push(Barrier::buffer(chunk_buf, ResourceState::CopyDest, state));
             }
             host.barriers(cmd, &post_barriers)?;

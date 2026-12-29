@@ -14,6 +14,7 @@ pub mod exports;
 pub mod gamecore;
 pub mod gdk;
 pub mod guest_cpu;
+pub mod guest_registry;
 pub mod handles;
 pub mod heap;
 pub mod kernel;
