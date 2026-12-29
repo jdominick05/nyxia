@@ -122,6 +122,7 @@ pub use pipeline_lead_time::{
     LeadTimePercentilesMs, LeadTimeStage, PsoLeadTimeSnapshot, SLOW_DEMAND_COMPILE_US, StageCounts,
     begin_pso_lead_time_session, snapshot_global_pso_lead_time,
 };
+pub use pipeline_prewarm::{demand_compile_in_flight, host_memory_headroom};
 pub use pipeline_usage::{
     MAX_USAGE_ENTRIES, MAX_USAGE_FILE_BYTES, PipelineUsageJournal, PipelineUsageKey,
     UsageLoadOutcome, UsageLoadStatus, UsageStage, decode_usage_file, prewarm_usage_cap_from_env,
