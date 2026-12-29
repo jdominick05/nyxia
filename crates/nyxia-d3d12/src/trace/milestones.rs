@@ -1192,16 +1192,12 @@ pub fn record_unbounded_psb_bitcast_dispatch_skipped() {
 
 /// Increment `null_root_views_bound`.
 pub fn record_null_root_view_bound() {
-    GPU_MILESTONES
-        .null_root_views_bound
-        .fetch_add(1, Ordering::Relaxed);
+    count(|m| &m.null_root_views_bound, 1);
 }
 
 /// Increment `null_root_views_dropped`.
 pub fn record_null_root_view_dropped() {
-    GPU_MILESTONES
-        .null_root_views_dropped
-        .fetch_add(1, Ordering::Relaxed);
+    count(|m| &m.null_root_views_dropped, 1);
 }
 
 /// Increment `unbounded_psb_bitcast_draws_skipped`.
