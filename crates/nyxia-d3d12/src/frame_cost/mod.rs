@@ -533,6 +533,13 @@ pub struct DescriptorScans {
     /// Blocks of 64 slots whose tokens differed from the ones last synced. A rewrite of the same
     /// token does not count.
     pub changed_blocks: u64,
+    /// Slots whose new descriptor was written to the host.
+    pub mirrored_slots: u64,
+    /// Slots the host was given a null descriptor for.
+    pub cleared_slots: u64,
+    /// Slots that differed from the last sync and were left as they were: already null,
+    /// unknown, refused, or changed by another sync meanwhile.
+    pub left_slots: u64,
     /// Time the scans took.
     pub ms: f64,
     /// CPU time of the scans, all threads added up; the wall time of small ranges, which are
@@ -544,6 +551,9 @@ struct DescriptorCounters {
     submissions: AtomicU64,
     slots: AtomicU64,
     changed_blocks: AtomicU64,
+    mirrored_slots: AtomicU64,
+    cleared_slots: AtomicU64,
+    left_slots: AtomicU64,
     wall_ns: AtomicU64,
     /// CPU time of the measured scans, in cycles.
     cycles: AtomicU64,
@@ -557,6 +567,9 @@ impl DescriptorCounters {
             submissions: AtomicU64::new(0),
             slots: AtomicU64::new(0),
             changed_blocks: AtomicU64::new(0),
+            mirrored_slots: AtomicU64::new(0),
+            cleared_slots: AtomicU64::new(0),
+            left_slots: AtomicU64::new(0),
             wall_ns: AtomicU64::new(0),
             cycles: AtomicU64::new(0),
             unmeasured_ns: AtomicU64::new(0),
@@ -564,11 +577,14 @@ impl DescriptorCounters {
     }
 
     /// The counters since the session began, unconverted.
-    fn read(&self) -> [u64; 6] {
+    fn read(&self) -> [u64; 9] {
         [
             &self.submissions,
             &self.slots,
             &self.changed_blocks,
+            &self.mirrored_slots,
+            &self.cleared_slots,
+            &self.left_slots,
             &self.wall_ns,
             &self.cycles,
             &self.unmeasured_ns,
@@ -578,11 +594,14 @@ impl DescriptorCounters {
 }
 
 /// `now - seen` in reported units.
-fn descriptor_scans(now: [u64; 6], seen: [u64; 6]) -> DescriptorScans {
+fn descriptor_scans(now: [u64; 9], seen: [u64; 9]) -> DescriptorScans {
     let [
         submissions,
         slots,
         changed_blocks,
+        mirrored_slots,
+        cleared_slots,
+        left_slots,
         wall_ns,
         cycles,
         unmeasured_ns,
@@ -596,6 +615,9 @@ fn descriptor_scans(now: [u64; 6], seen: [u64; 6]) -> DescriptorScans {
         submissions,
         slots,
         changed_blocks,
+        mirrored_slots,
+        cleared_slots,
+        left_slots,
         ms: wall_ns as f64 / 1e6,
         cpu_ms: measured_ms + unmeasured_ns as f64 / 1e6,
     }
@@ -626,6 +648,19 @@ pub(crate) fn add_descriptor_scan(slots: u64, wall: Duration, cycles: Option<u64
             .unmeasured_ns
             .fetch_add(wall_ns, Ordering::Relaxed),
     };
+}
+
+/// Count what a sync did with the slots its scan found different.
+pub(crate) fn add_descriptor_slot_results(mirrored: u64, cleared: u64, left: u64) {
+    if enabled() {
+        DESCRIPTOR
+            .mirrored_slots
+            .fetch_add(mirrored, Ordering::Relaxed);
+        DESCRIPTOR
+            .cleared_slots
+            .fetch_add(cleared, Ordering::Relaxed);
+        DESCRIPTOR.left_slots.fetch_add(left, Ordering::Relaxed);
+    }
 }
 
 /// Count blocks of descriptor slots that had changed.
@@ -748,8 +783,8 @@ struct Session {
     other_seen: [u64; COUNT],
     hashed_seen: u64,
     submits_seen: u64,
-    descriptors_start: [u64; 6],
-    descriptors_seen: [u64; 6],
+    descriptors_start: [u64; 9],
+    descriptors_seen: [u64; 9],
     frames: u64,
     slow_frames: u64,
     total: CategoryMs,
@@ -972,8 +1007,16 @@ pub fn format_slow_frame(f: &SlowFrame) -> String {
         let _ = write!(
             line,
             " desc_submissions={} desc_slots={} desc_changed_blocks={} desc_scan_ms={:.1} \
-             desc_scan_cpu_ms={:.1}",
-            d.submissions, d.slots, d.changed_blocks, d.ms, d.cpu_ms
+             desc_scan_cpu_ms={:.1} desc_mirrored_slots={} desc_cleared_slots={} \
+             desc_left_slots={}",
+            d.submissions,
+            d.slots,
+            d.changed_blocks,
+            d.ms,
+            d.cpu_ms,
+            d.mirrored_slots,
+            d.cleared_slots,
+            d.left_slots
         );
     }
     let _ = write!(line, " hard_faults={}", f.hard_faults);

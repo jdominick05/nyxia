@@ -352,6 +352,9 @@ struct ResolvedMirrorEntry {
 pub(super) struct ClearedTokenCandidate {
     pub(super) slot: u32,
     pub(super) prev_w1: u64,
+    /// The word of the retired token this judgement is about, or 0 where the slot holds none.
+    /// Recorded in `last_synced`, so that the same token is not judged again.
+    pub(super) judged_w1: u64,
 }
 
 pub(crate) fn null_descriptor_for_heap(heap_type: u32) -> Option<Descriptor> {
@@ -717,6 +720,7 @@ impl DescriptorRegistry {
                     cleared.push(ClearedTokenCandidate {
                         slot,
                         prev_w1: prev,
+                        judged_w1: 0,
                     });
                 }
                 continue;
@@ -928,6 +932,7 @@ impl DescriptorRegistry {
         if changed.is_empty() && cleared.is_empty() {
             return read_all;
         }
+        let differing = (changed.len() + cleared.len()) as u64;
         let mut undisturbed = true;
         let mut mirrored_count = 0u64;
         let mut cleared_count = 0u64;
@@ -941,6 +946,8 @@ impl DescriptorRegistry {
                     .unwrap_or_else(|p| p.into_inner());
                 let table = self.tokens.read().unwrap_or_else(|p| p.into_inner());
                 let mut out = Vec::new();
+                // Neither known nor retired: (slot, previous word, token word).
+                let mut unresolved = Vec::new();
                 for c in changed {
                     if let Some(rec) = table.resolve(c.token_id, c.generation, entry.desc.ty) {
                         let is_retired = descriptor_texture_view_id(rec.desc)
@@ -949,6 +956,7 @@ impl DescriptorRegistry {
                             cleared.push(ClearedTokenCandidate {
                                 slot: c.slot,
                                 prev_w1: c.prev_w1,
+                                judged_w1: c.packed_w1,
                             });
                         } else {
                             out.push(ResolvedMirrorEntry {
@@ -964,12 +972,30 @@ impl DescriptorRegistry {
                         cleared.push(ClearedTokenCandidate {
                             slot: c.slot,
                             prev_w1: c.prev_w1,
+                            judged_w1: c.packed_w1,
                         });
+                    } else {
+                        unresolved.push((c.slot, c.prev_w1, c.packed_w1));
+                    }
+                }
+                drop(table);
+                drop(retired);
+                // The host keeps what it has for these; record them as judged.
+                if uses_last_synced && !unresolved.is_empty() {
+                    let mut last_synced =
+                        entry.last_synced.lock().unwrap_or_else(|p| p.into_inner());
+                    for (slot, prev_w1, w1) in unresolved {
+                        if let Some(word) = last_synced.get_mut(slot as usize)
+                            && *word == prev_w1
+                        {
+                            *word = w1;
+                        }
                     }
                 }
                 out
             };
             if resolved.is_empty() && cleared.is_empty() {
+                crate::frame_cost::add_descriptor_slot_results(0, 0, differing);
                 return read_all;
             }
             let mut slots = entry.slots.write().unwrap_or_else(|p| p.into_inner());
@@ -1101,8 +1127,8 @@ impl DescriptorRegistry {
                         continue;
                     }
                     if already_clear {
-                        if item.prev_w1 != 0 {
-                            entry.set_last_synced_word(item.slot, 0);
+                        if item.prev_w1 != item.judged_w1 {
+                            entry.set_last_synced_word(item.slot, item.judged_w1);
                         }
                         continue;
                     }
@@ -1122,7 +1148,7 @@ impl DescriptorRegistry {
                     entry.set_uav_subresource(item.slot, None);
                     entry.set_buffer_view_meta(item.slot, None);
                     if uses_last_synced {
-                        entry.set_last_synced_word(item.slot, 0);
+                        entry.set_last_synced_word(item.slot, item.judged_w1);
                     }
                     cleared_count += 1;
                 } else {
@@ -1130,6 +1156,11 @@ impl DescriptorRegistry {
                 }
             }
         }
+        crate::frame_cost::add_descriptor_slot_results(
+            mirrored_count,
+            cleared_count,
+            differing.saturating_sub(mirrored_count + cleared_count),
+        );
         if mirrored_count > 0 || cleared_count > 0 {
             trace_xbox_desc_mirror(
                 self.find_heap_id(entry),

@@ -1598,17 +1598,18 @@ fn post_eviction_sync_resolves_invalidated_token_and_zeroed_slot_without_resurre
                 }
             }
 
-            // Post-eviction `sync_heap_range` must resolve the slot to null_desc and clear
-            // `last_synced` back to 0.
+            // Post-eviction `sync_heap_range` must resolve the slot to null_desc and record what
+            // it judged: the retired token while the slot still holds it, else 0.
             registry.sync_heap_range(&*host, &entry, 0, 1, "post_evict");
             assert_eq!(
                 entry.slots.read().unwrap()[0],
                 null_slot,
                 "placed={is_placed} zero={zero_after_evict}"
             );
+            let judged = if zero_after_evict { 0 } else { packed_w1 };
             assert_eq!(
                 entry.last_synced.lock().unwrap()[0],
-                0,
+                judged,
                 "placed={is_placed} zero={zero_after_evict}"
             );
             assert!(
@@ -1622,6 +1623,92 @@ fn post_eviction_sync_resolves_invalidated_token_and_zeroed_slot_without_resurre
             drop(placed_buf);
         }
     }
+}
+
+#[test]
+fn a_token_the_registry_does_not_know_is_judged_once_until_the_slot_changes() {
+    use gantry_host_api::descriptor::{DescriptorHeapDesc, DescriptorKind, SamplerDesc};
+    use gantry_host_api::mock::MockHost;
+
+    let (memory, _) = try_alloc_descriptor_heap_storage(4).expect("storage");
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let host_heap = host
+        .create_descriptor_heap(&DescriptorHeapDesc {
+            kind: DescriptorKind::Sampler,
+            count: 4,
+            shader_visible: true,
+        })
+        .expect("host heap");
+    let mut entry = placed_entry(4, memory.as_ptr() as usize);
+    {
+        let entry = Arc::get_mut(&mut entry).expect("unshared");
+        entry.desc.ty = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+        entry.host_heap = Some(Arc::new(
+            crate::host_handle::OwnedDescriptorHeap::new_detached(Arc::clone(&host), host_heap),
+        ));
+        entry.last_synced = Mutex::new(vec![0; 4]);
+    }
+    let registry = DescriptorRegistry::new();
+    let address = memory.as_ptr() as usize;
+    registry.set_memory_hooks(
+        Some(Arc::new(move |_| {
+            Some(crate::exports::GuestVirtualAllocation {
+                allocation_base: address,
+                allocation_size: 128,
+                region_base: address,
+                region_size: 128,
+                committed: true,
+                protection: 0x04,
+                is_physical: false,
+            })
+        })),
+        None,
+    );
+    let sampler = || Descriptor::Sampler(SamplerDesc::default());
+    let token_of = |registry: &DescriptorRegistry| {
+        registry
+            .intern_xbox_token(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, sampler(), None)
+            .expect("token")
+    };
+    // Well formed, and issued by another registry: unknown to this one.
+    let foreign = token_of(&DescriptorRegistry::new());
+    let own = token_of(&registry);
+    assert_ne!(foreign, own);
+    let synced = || entry.last_synced.lock().unwrap()[0];
+    let sync = || registry.sync_heap_range(&*host, &entry, 0, 4, "test");
+    let candidates = || {
+        let (mut changed, mut cleared) = (Vec::new(), Vec::new());
+        DescriptorRegistry::collect_slot_changes(
+            memory.as_ptr().cast::<[AtomicU64; 4]>(),
+            0,
+            4,
+            &entry.last_synced.lock().unwrap(),
+            false,
+            &mut changed,
+            &mut cleared,
+        );
+        changed.len() + cleared.len()
+    };
+
+    memory[0].write_words(foreign);
+    assert_eq!(candidates(), 1);
+    assert!(sync());
+    assert_eq!(synced(), foreign[1]);
+    assert_eq!(entry.slots.read().unwrap()[0], CpuDescriptorSlot::Empty);
+    // The same token does not differ any more.
+    assert_eq!(candidates(), 0);
+    // A change of the slot does.
+    memory[0].write_words([0; 4]);
+    assert_eq!(candidates(), 1);
+    assert!(sync());
+    assert_eq!(synced(), 0);
+    memory[0].write_words(own);
+    assert!(sync());
+    assert_eq!(synced(), own[1]);
+    assert_eq!(
+        entry.slots.read().unwrap()[0],
+        CpuDescriptorSlot::Shader(sampler())
+    );
 }
 
 #[test]

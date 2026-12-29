@@ -50,6 +50,12 @@ pub(crate) struct DescriptorScanSummary {
     pub(crate) submissions: u64,
     pub(crate) slots: u64,
     pub(crate) changed_blocks: u64,
+    #[serde(default)]
+    pub(crate) mirrored_slots: u64,
+    #[serde(default)]
+    pub(crate) cleared_slots: u64,
+    #[serde(default)]
+    pub(crate) left_slots: u64,
     pub(crate) ms: f64,
     pub(crate) cpu_ms: f64,
 }
@@ -156,6 +162,9 @@ fn descriptor_scans(d: DescriptorScans) -> DescriptorScanSummary {
         submissions: d.submissions,
         slots: d.slots,
         changed_blocks: d.changed_blocks,
+        mirrored_slots: d.mirrored_slots,
+        cleared_slots: d.cleared_slots,
+        left_slots: d.left_slots,
         ms: d.ms,
         cpu_ms: d.cpu_ms,
     }
