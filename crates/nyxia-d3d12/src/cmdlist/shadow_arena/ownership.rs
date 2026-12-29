@@ -328,7 +328,7 @@ pub struct SlabOwnershipMap {
     /// By slab block, since when it has waited: twice the number of the walk that last read its
     /// pages past the near ones, or one less than twice that of the walk that first found it
     /// there, so that a block never read goes first among those of one walk. Zero for a block
-    /// never found there.
+    /// the last walk did not find there: one that comes back queues anew.
     far_visits: Vec<u64>,
     /// Walks of this map so far.
     walks: u64,
@@ -1011,6 +1011,14 @@ impl SlabOwnershipMap {
         {
             self.far_visits.resize(last as usize + 1, 0);
         }
+        // A block that is no longer far forgets its wait. Kept, it would put a block that comes
+        // back ahead of those that stayed.
+        let mut present = blocks.iter().copied().peekable();
+        for (block, visit) in (0u64..).zip(self.far_visits.iter_mut()) {
+            if present.next_if_eq(&block).is_none() {
+                *visit = 0;
+            }
+        }
         // A new block waits from now on, so blocks that keep appearing cannot hold back others.
         let (arrived, read) = (2 * self.walks - 1, 2 * self.walks);
         for &block in &blocks {
@@ -1189,5 +1197,32 @@ mod pages_past_tests {
                 map.promote(cut, cut + PAGE, &mut |_, _| 1);
             }
         }
+    }
+
+    #[test]
+    fn a_block_that_comes_back_does_not_go_ahead_of_those_that_stayed() {
+        const PAGE: u64 = OWNERSHIP_HASH_PAGE_BYTES;
+        const BLOCKS: u64 = 4;
+        let pages = NEAR_PAGES + BLOCKS * FAR_SLICE_PAGES;
+        let mut map = SlabOwnershipMap::new(pages * PAGE);
+        map.promote(0, pages * PAGE, &mut |_, _| 1);
+        // Every block but the first leaves and comes back.
+        let cut = (NEAR_PAGES + FAR_SLICE_PAGES) * PAGE;
+        let stayed = NEAR_PAGES * PAGE;
+        let reads_it = |map: &mut SlabOwnershipMap| {
+            let (read, _) = map.snapshot_walk_subpages();
+            read.iter().any(|&(start, ..)| start == stayed)
+        };
+        for _ in 0..BLOCKS {
+            map.snapshot_walk_subpages();
+        }
+        map.invalidate(cut, pages * PAGE, None);
+        assert!(reads_it(&mut map));
+        assert!(reads_it(&mut map));
+        map.promote(cut, pages * PAGE, &mut |_, _| 1);
+        assert!(
+            reads_it(&mut map),
+            "it has waited longer than those that came back"
+        );
     }
 }
