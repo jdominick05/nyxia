@@ -30,6 +30,7 @@
 
 mod benchmark;
 mod gpu_owner;
+mod miss_record;
 mod snapshot;
 
 #[cfg(test)]

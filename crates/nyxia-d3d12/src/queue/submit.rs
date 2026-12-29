@@ -1308,6 +1308,13 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     reaper.reap_completed();
                     obj.state.harvest_rt_timestamps();
                     obj.state.upload_tracker.reap_deferred(&*obj.state.host);
+                    // Samples the VA miss record every few submissions; waits on nothing.
+                    if let Some(va_table) = validated_lists
+                        .iter()
+                        .find_map(|cl| cl.state.va_table.as_ref())
+                    {
+                        va_table.note_submission();
+                    }
                     if !bvh_validate_targets.is_empty() || !bvh_traversal_validate_targets.is_empty()
                     {
                         let _cost = frame_cost::scope(Category::DiagValidate);
