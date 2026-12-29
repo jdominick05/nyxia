@@ -752,8 +752,8 @@ impl DescriptorRegistry {
     /// `last_synced` or `scrub_gate`.
     ///
     /// Returns `false` when another sync changed `last_synced` between this one's read and its
-    /// write, when any part of the range that the guest could have written was not read, or when
-    /// the host refused a descriptor: the caller must then not treat the range as up to date.
+    /// write, when any slot of the range was not read, or when the host refused a descriptor: the
+    /// caller must then not treat the range as up to date.
     pub(crate) fn sync_heap_range(
         &self,
         host: &dyn HostGpu,
@@ -848,13 +848,9 @@ impl DescriptorRegistry {
                     u32,
                     Option<Box<dyn crate::exports::GuestMemoryPin>>,
                 )> = Vec::new();
-                // Memory that is not committed or not readable cannot hold a descriptor; a
-                // range that was refused or never reached can.
-                let mut read_all = false;
                 if let Some(ref query) = query {
                     let mut cursor = range_start;
                     let mut steps = 0usize;
-                    let mut refused = false;
                     while cursor < range_end && steps < MAX_PLACED_SCAN_STEPS {
                         steps += 1;
                         let Some(info) = query(cursor) else {
@@ -887,7 +883,6 @@ impl DescriptorRegistry {
                                 let sub_count = (sub_bytes / DESCRIPTOR_HANDLE_INCREMENT) as u32;
                                 let pin = if let Some(ref pinner) = pinner {
                                     let Some(pin) = pinner.pin_readable(sub_addr, sub_bytes) else {
-                                        refused = true;
                                         cursor = sub_end;
                                         continue;
                                     };
@@ -900,12 +895,10 @@ impl DescriptorRegistry {
                         }
                         cursor = sub_end;
                     }
-                    read_all = cursor >= range_end && !refused;
                 } else if let Some(ref pinner) = pinner
                     && let Some(pin) = pinner.pin_readable(range_start, range_len)
                 {
                     readable_runs.push((range_start, start_slot, count, Some(pin)));
-                    read_all = true;
                 }
                 let uses_last_synced = {
                     let last_synced = entry.last_synced.lock().unwrap_or_else(|p| p.into_inner());
@@ -922,8 +915,9 @@ impl DescriptorRegistry {
                     }
                     !last_synced.is_empty()
                 };
+                let slots_read: u64 = readable_runs.iter().map(|run| u64::from(run.2)).sum();
                 drop(readable_runs);
-                (uses_last_synced, read_all)
+                (uses_last_synced, slots_read == u64::from(count))
             }
         };
         let Found {
