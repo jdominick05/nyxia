@@ -106,6 +106,8 @@ pub struct LaunchSession {
     pub(super) presence_title: Arc<Mutex<Option<String>>>,
     pub(super) capture_first_nonblack: bool,
     pub(super) stop_initiated: AtomicBool,
+    /// Why the session is being stopped, for the line [`Self::stop`] prints.
+    pub(super) stop_reason: Option<&'static str>,
     pub(super) session_started_at: Instant,
     pub(super) session_started_at_unix: u64,
     pub(super) timeline: Arc<TimeToFirst3dTracker>,
@@ -226,6 +228,7 @@ impl LaunchSession {
             presence_title: Arc::new(Mutex::new(Some("Nyxia 3D Temporal Demo".to_string()))),
             capture_first_nonblack: true,
             stop_initiated: AtomicBool::new(false),
+            stop_reason: None,
             session_started_at,
             session_started_at_unix,
             timeline,
@@ -332,6 +335,7 @@ impl LaunchSession {
             presence_title: Arc::new(Mutex::new(Some(BENCH_DISPLAY_TITLE.to_string()))),
             capture_first_nonblack: true,
             stop_initiated: AtomicBool::new(false),
+            stop_reason: None,
             session_started_at,
             session_started_at_unix,
             timeline,
@@ -439,6 +443,11 @@ impl LaunchSession {
             1.0
         };
         self.audio_volume.store(norm.to_bits(), Ordering::Release);
+    }
+
+    /// Say why the session is about to be stopped. The first reason stays.
+    pub(crate) fn note_stop_reason(&mut self, reason: &'static str) {
+        self.stop_reason.get_or_insert(reason);
     }
 
     /// Instant when this session was spawned (used for startup elapsed timer).
@@ -1027,6 +1036,7 @@ impl LaunchSession {
             presence_title,
             capture_first_nonblack,
             stop_initiated: AtomicBool::new(false),
+            stop_reason: None,
             session_started_at,
             session_started_at_unix,
             timeline,
@@ -1057,6 +1067,12 @@ impl LaunchSession {
         if self.stop_initiated.swap(true, Ordering::AcqRel) {
             return;
         }
+        // Calls the guest makes from here on are refused, so say first why.
+        eprintln!(
+            "[nyxia-app] session stop reason={} elapsed_ms={}",
+            self.stop_reason.unwrap_or("session_dropped"),
+            self.session_started_at().elapsed().as_millis()
+        );
         // Final memory sample before anything is revoked.
         self.cache_savers.mem_ledger().stop();
         self.frame_sink.request_stop();
@@ -1087,6 +1103,9 @@ impl LaunchSession {
         let cache_savers = Arc::clone(&self.cache_savers);
         let telemetry = Arc::clone(&self.telemetry);
         let has_savers = !cache_savers.is_empty();
+        // The guest of a quiet exit goes on calling and does not return: the process ends under
+        // it, so its thread is left alone.
+        let ending_process = self.frame_sink.is_exit_requested();
         if !had_native
             && !has_savers
             && let Some(host) = session_host.take()
@@ -1121,6 +1140,12 @@ impl LaunchSession {
                         {
                             std::thread::sleep(Duration::from_millis(2));
                         }
+                        if !presenter_dropped.load(Ordering::Acquire) {
+                            eprintln!(
+                                "[nyxia-app] teardown: the presenter was not dropped after 2 s, \
+                                 going on"
+                            );
+                        }
                     }
                     if let Some(host) = session_host {
                         if has_savers {
@@ -1135,7 +1160,7 @@ impl LaunchSession {
                     drop(teardown_guard);
                     drop(audio_stream);
                     drop(high_res_timer);
-                    if let Some(handle) = join_handle {
+                    if let Some(handle) = join_handle.filter(|_| !ending_process) {
                         let _ = handle.join();
                     }
                     teardown_done.store(true, Ordering::Release);
