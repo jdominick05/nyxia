@@ -2297,18 +2297,29 @@ pub fn compilation_pill_detail_lines(
     lines
 }
 
+/// Minimum elapsed guest `Present` stall duration before the compilation pill shifts into calm
+/// warm-amber stall feedback (`MM:SS` elapsed clock + reassurance sub-line).
+pub(crate) const COMPILATION_PILL_STALL_FEEDBACK_THRESHOLD: Duration = Duration::from_secs(3);
+
+/// Calm warm amber used for >= 3 s compilation stall feedback.
+const COMPILATION_PILL_STALL_AMBER: Color32 = Color32::from_rgb(245, 158, 11);
+
 /// Render the live bottom-left shader compilation pill.
 ///
 /// Unlike [`render_toast`] it has no fixed expiry: the caller shows it for as long as compilation
 /// is in flight or within the tracker's idle grace, using a single calm dark-slate translucent
 /// palette and `"Compiling shaders…"` headline throughout its entire display life (including
-/// fade-out). The numeric lines reflect completed creations (`prepared`/`created`), kept on
-/// separate lines and omitted whenever a counter's burst delta is zero.
+/// fade-out). When `frame_stall` reaches [`COMPILATION_PILL_STALL_FEEDBACK_THRESHOLD`] while
+/// compilation is still active, the pill gently shifts its indicator to warm amber, shows an
+/// `MM:SS` elapsed clock (if no rolling rate is active), and appends `"Large shader in progress…"`.
+/// The numeric lines reflect completed creations (`prepared`/`created`), kept on separate lines
+/// and omitted whenever a counter's burst delta is zero.
 pub(crate) fn render_compilation_pill(
     ctx: &egui::Context,
     session_id: u64,
     palette: &ThemePalette,
     pill: &CompilationPillState,
+    frame_stall: Option<Duration>,
 ) {
     let alpha = pill.fade_alpha.clamp(0.0, 1.0);
     if alpha <= 0.0 {
@@ -2321,7 +2332,7 @@ pub(crate) fn render_compilation_pill(
         .interactable(false)
         .anchor(Align2::LEFT_BOTTOM, Vec2::new(16.0, -16.0))
         .show(ctx, |ui| {
-            render_compilation_pill_card(ui, palette, pill, time_secs);
+            render_compilation_pill_card(ui, palette, pill, frame_stall, time_secs);
         });
 }
 
@@ -2330,6 +2341,7 @@ pub(crate) fn render_compilation_pill_card(
     ui: &mut egui::Ui,
     palette: &ThemePalette,
     pill: &CompilationPillState,
+    frame_stall: Option<Duration>,
     time_secs: f64,
 ) {
     let alpha = pill.fade_alpha.clamp(0.0, 1.0);
@@ -2338,27 +2350,44 @@ pub(crate) fn render_compilation_pill_card(
     }
 
     let dark = palette.for_dark_overlay();
+    let stalled_dur = if pill.active {
+        frame_stall.filter(|&d| d >= COMPILATION_PILL_STALL_FEEDBACK_THRESHOLD)
+    } else {
+        None
+    };
+    let is_stalled = stalled_dur.is_some();
+
     let fill_base = Color32::from_rgba_unmultiplied(13, 15, 19, 232);
     let border_base = Color32::from_rgba_unmultiplied(255, 255, 255, 28);
     let headline_base = dark.text_primary;
     let detail_base = Color32::from_rgb(148, 158, 174);
-    let bar_fill_base = dark.accent;
+    let indicator_accent = if is_stalled {
+        COMPILATION_PILL_STALL_AMBER
+    } else {
+        dark.accent_bright
+    };
+    let bar_fill_base = if is_stalled {
+        COMPILATION_PILL_STALL_AMBER
+    } else {
+        dark.accent
+    };
     let bar_track_base = Color32::from_rgba_unmultiplied(255, 255, 255, 22);
 
     let fill = scale_color_alpha(fill_base, alpha);
     let border = scale_color_alpha(border_base, alpha);
     let headline_color = scale_color_alpha(headline_base, alpha);
     let detail_color = scale_color_alpha(detail_base, alpha);
+    let stall_note_color = scale_color_alpha(COMPILATION_PILL_STALL_AMBER, alpha);
     let bar_fill = scale_color_alpha(bar_fill_base, alpha);
     let bar_track = scale_color_alpha(bar_track_base, alpha);
 
     let pulse = 0.55 + 0.45 * (0.5 + 0.5 * (time_secs * 5.0).sin()) as f32;
-    let dot_color = scale_color_alpha(dark.accent_bright, alpha * pulse);
-    let halo_color = scale_color_alpha(dark.accent_bright, alpha * pulse * 0.25);
-    let rate_color = scale_color_alpha(dark.accent_bright, alpha);
+    let dot_color = scale_color_alpha(indicator_accent, alpha * pulse);
+    let halo_color = scale_color_alpha(indicator_accent, alpha * pulse * 0.25);
+    let badge_color = scale_color_alpha(indicator_accent, alpha);
     let headline = "Compiling shaders…";
-    let rate_suffix = if pill.active {
-        format_pill_rate_suffix(pill.psos_per_sec)
+    let right_badge = if pill.active {
+        format_pill_rate_suffix(pill.psos_per_sec).or_else(|| stalled_dur.map(format_elapsed_mm_ss))
     } else {
         None
     };
@@ -2387,9 +2416,9 @@ pub(crate) fn render_compilation_pill_card(
                             .strong()
                             .color(headline_color),
                     );
-                    if let Some(rate) = rate_suffix {
+                    if let Some(badge) = right_badge {
                         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(theme::text_mono_value(rate).strong().color(rate_color));
+                            ui.label(theme::text_mono_value(badge).strong().color(badge_color));
                         });
                     }
                 });
@@ -2402,6 +2431,15 @@ pub(crate) fn render_compilation_pill_card(
                     ui.horizontal(|ui| {
                         ui.add_space(17.0);
                         ui.label(theme::text_mono_caption(line).color(detail_color));
+                    });
+                }
+                if is_stalled {
+                    ui.horizontal(|ui| {
+                        ui.add_space(17.0);
+                        ui.label(
+                            theme::text_mono_caption("Large shader in progress…")
+                                .color(stall_note_color),
+                        );
                     });
                 }
                 ui.add_space(3.0);
@@ -2797,11 +2835,11 @@ mod tests {
         let dark = crate::theme::ThemeId::EmeraldDark.palette();
         // Run two passes so anchored Area layout stabilizes.
         let mut warmup = ctx.run_pass(raw_input.clone(), |c| {
-            render_compilation_pill(c, 1, &dark, &active_pill);
+            render_compilation_pill(c, 1, &dark, &active_pill, None);
         });
         warmup.textures_delta.clear();
         let mut active_out = ctx.run_pass(raw_input.clone(), |c| {
-            render_compilation_pill(c, 1, &dark, &active_pill);
+            render_compilation_pill(c, 1, &dark, &active_pill, None);
         });
         active_out.textures_delta.clear();
         assert!(!active_out.shapes.is_empty());
@@ -2852,11 +2890,11 @@ mod tests {
             let pal = theme_id.palette();
             let sid = 10 + idx as u64;
             let mut warm = ctx.run_pass(raw_input.clone(), |c| {
-                render_compilation_pill(c, sid, &pal, &fading_pill);
+                render_compilation_pill(c, sid, &pal, &fading_pill, Some(Duration::from_secs(9)));
             });
             warm.textures_delta.clear();
             let mut fading_out = ctx.run_pass(raw_input.clone(), |c| {
-                render_compilation_pill(c, sid, &pal, &fading_pill);
+                render_compilation_pill(c, sid, &pal, &fading_pill, Some(Duration::from_secs(9)));
             });
             fading_out.textures_delta.clear();
             let mut s_texts = Vec::new();
@@ -2911,6 +2949,30 @@ mod tests {
             );
         }
 
+        // Active pill with >= 3 s guest Present stall shows MM:SS clock + warm-amber reassurance.
+        let stalled_pill = CompilationPillState {
+            psos_per_sec: None,
+            ..active_pill
+        };
+        let mut stalled_warm = ctx.run_pass(raw_input.clone(), |c| {
+            render_compilation_pill(c, 4, &dark, &stalled_pill, Some(Duration::from_secs(12)));
+        });
+        stalled_warm.textures_delta.clear();
+        let mut stalled_out = ctx.run_pass(raw_input.clone(), |c| {
+            render_compilation_pill(c, 4, &dark, &stalled_pill, Some(Duration::from_secs(12)));
+        });
+        stalled_out.textures_delta.clear();
+        let mut stalled_texts = Vec::new();
+        for clipped in &stalled_out.shapes {
+            collect_shape_texts(&clipped.shape, &mut stalled_texts);
+        }
+        let stalled_joined = stalled_texts.join("\n");
+        assert!(
+            stalled_joined.contains("Large shader in progress…")
+                && stalled_joined.contains("00:12"),
+            "stalled compilation pill must show warm-amber reassurance and MM:SS clock:\n{stalled_joined}"
+        );
+
         // Zero fade_alpha emits no shapes.
         let hidden_pill = CompilationPillState {
             active: false,
@@ -2918,7 +2980,7 @@ mod tests {
             ..active_pill
         };
         let mut hidden_out = ctx.run_pass(raw_input, |c| {
-            render_compilation_pill(c, 3, &dark, &hidden_pill);
+            render_compilation_pill(c, 3, &dark, &hidden_pill, None);
         });
         hidden_out.textures_delta.clear();
         assert!(hidden_out.shapes.is_empty());
@@ -3286,7 +3348,7 @@ mod tests {
                 theme::apply_nyxia_theme(ctx, &palette, true);
                 paint_game_backdrop(ctx);
                 render_perf_hud(ctx, 1, PerfOverlayLevel::Detailed, &palette, &hist, &snap);
-                render_compilation_pill(ctx, 1, &palette, &active_pill);
+                render_compilation_pill(ctx, 1, &palette, &active_pill, None);
                 let _ = render_in_game_overlay(ctx, &palette, &mut state, &params);
             });
             write_png("after_overlay_overview_dark.png", &rgba);
@@ -3311,7 +3373,7 @@ mod tests {
                     &hist,
                     &snap,
                 );
-                render_compilation_pill(ctx, 2, &light_palette, &active_pill);
+                render_compilation_pill(ctx, 2, &light_palette, &active_pill, None);
                 let _ = render_in_game_overlay(ctx, &light_palette, &mut state, &params);
             });
             write_png("after_overlay_overview_light_launcher.png", &rgba);
@@ -3495,14 +3557,26 @@ mod tests {
                                             .color(palette.text_secondary),
                                     );
                                     ui.add_space(6.0);
-                                    render_compilation_pill_card(ui, &palette, &active_pill, 0.85);
+                                    render_compilation_pill_card(
+                                        ui,
+                                        &palette,
+                                        &active_pill,
+                                        None,
+                                        0.85,
+                                    );
                                     ui.add_space(22.0);
                                     ui.label(
                                         theme::text_caption("Compilation Pill — Settling / Fade")
                                             .color(palette.text_secondary),
                                     );
                                     ui.add_space(6.0);
-                                    render_compilation_pill_card(ui, &palette, &fading_pill, 0.85);
+                                    render_compilation_pill_card(
+                                        ui,
+                                        &palette,
+                                        &fading_pill,
+                                        None,
+                                        0.85,
+                                    );
                                 });
                             });
                         });

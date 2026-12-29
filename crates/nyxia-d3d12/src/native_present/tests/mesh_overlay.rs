@@ -636,3 +636,471 @@ fn mesh_overlay_discard_rolls_back_staged_atlas_and_srgb_target_fails_closed() {
     assert_eq!(host.live_root_sigs.load(Ordering::Acquire), 0);
     assert_eq!(host.live_heaps.load(Ordering::Acquire), 0);
 }
+
+#[test]
+fn vk_mesh_overlay_compositor_blends_premultiplied_alpha_with_zero_validation_errors() {
+    use gantry_host::context::{Context, validation_errors};
+    use gantry_host::vkhost::VkHost;
+    use gantry_host_api::command::{
+        Barrier, BufferTextureCopy, ColorAttachment, CommandListKind, DescriptorTable,
+        DrawIndexedArgs, Extent3, IndexBufferView, IndexFormat, Offset3, RenderPassDesc,
+        RootConstants, SubmitDesc, TextureSubresource, VertexBufferView, Viewport,
+    };
+    use gantry_host_api::descriptor::{Descriptor, DescriptorRange};
+    use gantry_host_api::resource::{
+        BufferDesc, BufferUsage, MemoryClass, SubresourceRange, TextureAspect, TextureDesc,
+        TextureUsage, TextureViewDesc,
+    };
+
+    use super::super::OverlayVertex;
+    use super::super::mesh_overlay::OverlayMeshCompositorState;
+
+    let Ok(ctx) = Context::new(true, None, None) else {
+        return;
+    };
+    let Ok(vk_host) = VkHost::new(ctx) else {
+        return;
+    };
+    let host: Arc<dyn HostGpu> = Arc::new(vk_host);
+    let val_before = validation_errors();
+
+    let dst_w = 64u32;
+    let dst_h = 64u32;
+    let mut mesh = OverlayMeshCompositorState::try_new(&host, Format::B8G8R8A8Unorm)
+        .expect("create live Vulkan mesh overlay compositor");
+
+    // Destination BGRA8 target cleared to opaque (R=40, G=100, B=200, A=255).
+    let dst_tex = host
+        .create_texture(
+            &TextureDesc::texture_2d(
+                dst_w,
+                dst_h,
+                Format::B8G8R8A8Unorm,
+                TextureUsage {
+                    render_target: true,
+                    copy_source: true,
+                    copy_dest: true,
+                    ..TextureUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Device)
+            .starting_in(ResourceState::Undefined),
+        )
+        .expect("create dst tex");
+    let dst_view = host
+        .create_texture_view(&TextureViewDesc::level_zero(dst_tex, Format::B8G8R8A8Unorm))
+        .expect("create dst view");
+
+    // 16x16 RGBA8 atlas: initialized transparent (0,0,0,0), then patched at (4..12, 4..12)
+    // with opaque white (255,255,255,255) to test sub-rect uploads + premultiplied blending.
+    let atlas_tex = host
+        .create_texture(
+            &TextureDesc::texture_2d(
+                16,
+                16,
+                Format::R8G8B8A8Unorm,
+                TextureUsage {
+                    sampled: true,
+                    copy_dest: true,
+                    ..TextureUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Device)
+            .starting_in(ResourceState::Undefined),
+        )
+        .expect("create atlas tex");
+    let atlas_view = host
+        .create_texture_view(&TextureViewDesc::level_zero(
+            atlas_tex,
+            Format::R8G8B8A8Unorm,
+        ))
+        .expect("create atlas view");
+    let heap_slot = mesh.alloc_srv_slot(&host).expect("alloc srv slot");
+    host.write_descriptors(mesh.srv_heap, heap_slot, &[Descriptor::Texture(atlas_view)])
+        .expect("write atlas srv");
+    host.descriptors_written(DescriptorRange {
+        heap: mesh.srv_heap,
+        first: heap_slot,
+        count: 1,
+    });
+
+    let full_bytes = (16 * 16 * 4) as u64;
+    let sub_offset = 1024u64;
+    let sub_bytes = (8 * 8 * 4) as u64;
+    let upload_buf = host
+        .create_buffer(
+            &BufferDesc::new(
+                sub_offset + sub_bytes,
+                BufferUsage {
+                    copy_source: true,
+                    ..BufferUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Upload),
+        )
+        .expect("create atlas upload buf");
+    {
+        let zeros = vec![0u8; full_bytes as usize];
+        let whites = vec![255u8; sub_bytes as usize];
+        let mut mapped = host
+            .map_buffer(upload_buf, 0, sub_offset + sub_bytes)
+            .expect("map upload");
+        mapped.write(0, &zeros).expect("write full atlas");
+        mapped.write(sub_offset, &whites).expect("write subrect");
+        host.unmap_buffer(mapped);
+    }
+
+    // Quad covering (8..24, 8..24) with premultiplied sRGBA8 vertex color [120, 10, 0, 128].
+    // Inside the patched white center (12..20, 12..20), premultiplied blend yields:
+    //   R ≈ 120 + 40*(127/255) ≈ 140
+    //   G ≈  10 + 100*(127/255) ≈ 60
+    //   B ≈   0 + 200*(127/255) ≈ 100
+    let col = [120u8, 10, 0, 128];
+    let verts = [
+        OverlayVertex {
+            pos: [8.0, 8.0],
+            uv: [0.0, 0.0],
+            color: col,
+        },
+        OverlayVertex {
+            pos: [24.0, 8.0],
+            uv: [1.0, 0.0],
+            color: col,
+        },
+        OverlayVertex {
+            pos: [24.0, 24.0],
+            uv: [1.0, 1.0],
+            color: col,
+        },
+        OverlayVertex {
+            pos: [8.0, 24.0],
+            uv: [0.0, 1.0],
+            color: col,
+        },
+    ];
+    let indices: [u32; 6] = [0, 1, 2, 0, 2, 3];
+    let v_bytes = std::mem::size_of_val(&verts) as u64;
+    let i_bytes = std::mem::size_of_val(&indices) as u64;
+    let geom_buf = host
+        .create_buffer(
+            &BufferDesc::new(
+                v_bytes + i_bytes,
+                BufferUsage {
+                    vertex: true,
+                    index: true,
+                    ..BufferUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Upload),
+        )
+        .expect("create geom buf");
+    {
+        let mut mapped = host
+            .map_buffer(geom_buf, 0, v_bytes + i_bytes)
+            .expect("map geom");
+        // SAFETY: `OverlayVertex` and `u32` are plain POD with no uninitialized padding.
+        let vb_slice =
+            unsafe { std::slice::from_raw_parts(verts.as_ptr().cast::<u8>(), v_bytes as usize) };
+        let ib_slice =
+            unsafe { std::slice::from_raw_parts(indices.as_ptr().cast::<u8>(), i_bytes as usize) };
+        mapped.write(0, vb_slice).expect("write vb");
+        mapped.write(v_bytes, ib_slice).expect("write ib");
+        host.unmap_buffer(mapped);
+    }
+
+    let rb_bytes = (dst_w * dst_h * 4) as u64;
+    let rb_buf = host
+        .create_buffer(
+            &BufferDesc::new(
+                rb_bytes,
+                BufferUsage {
+                    copy_dest: true,
+                    ..BufferUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Readback),
+        )
+        .expect("create readback buf");
+
+    let cmd = host
+        .create_command_list(CommandListKind::Graphics)
+        .expect("create cmd");
+    let fence = host.create_fence(0).expect("create fence");
+    let whole = SubresourceRange::whole(TextureAspect::Color, 1, 1);
+
+    host.begin_command_list(cmd).expect("begin");
+    host.barriers(
+        cmd,
+        &[
+            Barrier::texture(
+                dst_tex,
+                whole,
+                ResourceState::Undefined,
+                ResourceState::RenderTarget,
+            ),
+            Barrier::texture(
+                atlas_tex,
+                whole,
+                ResourceState::Undefined,
+                ResourceState::CopyDest,
+            ),
+        ],
+    )
+    .expect("pre barriers");
+    host.copy_buffer_to_texture(
+        cmd,
+        &BufferTextureCopy {
+            buffer: upload_buf,
+            buffer_offset: 0,
+            row_pitch: 16 * 4,
+            slice_pitch: 16 * 16 * 4,
+            texture: TextureSubresource::whole(atlas_tex, TextureAspect::Color),
+            extent: Extent3::texture_2d(16, 16),
+        },
+    )
+    .expect("upload full atlas");
+    if host.features().global_barriers {
+        use gantry_host_api::execution::{GlobalBarrier, MemoryAccess, SyncStages};
+        host.global_barriers(
+            cmd,
+            &[GlobalBarrier::new(
+                SyncStages::COPY,
+                MemoryAccess::COPY_WRITE,
+                SyncStages::COPY,
+                MemoryAccess::COPY_WRITE,
+            )],
+        )
+        .expect("copy waw barrier");
+    } else {
+        host.barriers(
+            cmd,
+            &[Barrier::texture(
+                atlas_tex,
+                whole,
+                ResourceState::CopyDest,
+                ResourceState::CopyDest,
+            )],
+        )
+        .expect("copy waw texture barrier");
+    }
+    host.copy_buffer_to_texture(
+        cmd,
+        &BufferTextureCopy {
+            buffer: upload_buf,
+            buffer_offset: sub_offset,
+            row_pitch: 8 * 4,
+            slice_pitch: 8 * 8 * 4,
+            texture: TextureSubresource::whole(atlas_tex, TextureAspect::Color)
+                .at(Offset3::new(4, 4, 0)),
+            extent: Extent3::texture_2d(8, 8),
+        },
+    )
+    .expect("upload subrect");
+    host.barriers(
+        cmd,
+        &[Barrier::texture(
+            atlas_tex,
+            whole,
+            ResourceState::CopyDest,
+            ResourceState::ShaderResource,
+        )],
+    )
+    .expect("atlas shader barrier");
+
+    // Pass 1: clear dst to opaque (R=40/255, G=100/255, B=200/255, A=1).
+    let clear_colors = [ColorAttachment::clear(
+        dst_view,
+        [40.0 / 255.0, 100.0 / 255.0, 200.0 / 255.0, 1.0],
+    )];
+    host.begin_render_pass(
+        cmd,
+        &RenderPassDesc {
+            colors: &clear_colors,
+            depth: None,
+            area: None,
+        },
+    )
+    .expect("begin clear");
+    host.end_render_pass(cmd).expect("end clear");
+
+    if host.features().global_barriers {
+        use gantry_host_api::execution::{GlobalBarrier, MemoryAccess, SyncStages};
+        host.global_barriers(
+            cmd,
+            &[GlobalBarrier::new(
+                SyncStages::RENDER_TARGET,
+                MemoryAccess::RENDER_TARGET_WRITE,
+                SyncStages::RENDER_TARGET,
+                MemoryAccess::RENDER_TARGET_READ | MemoryAccess::RENDER_TARGET_WRITE,
+            )],
+        )
+        .expect("rt global barrier");
+    }
+
+    // Pass 2: LoadOp::Load + indexed-mesh premultiplied overlay draw.
+    let load_colors = [ColorAttachment::load(dst_view)];
+    host.begin_render_pass(
+        cmd,
+        &RenderPassDesc {
+            colors: &load_colors,
+            depth: None,
+            area: None,
+        },
+    )
+    .expect("begin overlay load pass");
+    host.bind_graphics_pipeline(cmd, mesh.pipeline)
+        .expect("bind mesh ov");
+    host.set_viewports(
+        cmd,
+        &[Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: dst_w as f32,
+            height: dst_h as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        }],
+    )
+    .expect("set vp");
+    let pc = [
+        (2.0f32 / dst_w as f32).to_bits(),
+        (2.0f32 / dst_h as f32).to_bits(),
+        0,
+        0,
+    ];
+    host.set_root_constants(cmd, RootConstants::new(0, &pc))
+        .expect("set root constants");
+    host.set_vertex_buffers(
+        cmd,
+        0,
+        &[VertexBufferView {
+            buffer: geom_buf,
+            offset: 0,
+            stride: std::mem::size_of::<OverlayVertex>() as u32,
+            size: v_bytes,
+        }],
+    )
+    .expect("set vb");
+    host.set_index_buffer(
+        cmd,
+        IndexBufferView {
+            buffer: geom_buf,
+            offset: v_bytes,
+            size: i_bytes,
+            format: IndexFormat::Uint32,
+        },
+    )
+    .expect("set ib");
+    let srv_ranges = [DescriptorRange {
+        heap: mesh.srv_heap,
+        first: heap_slot,
+        count: 1,
+    }];
+    host.set_descriptor_table(cmd, DescriptorTable::new(1, &srv_ranges))
+        .expect("set srv table");
+    host.set_scissors(
+        cmd,
+        &[ScissorRect {
+            x: 0,
+            y: 0,
+            width: dst_w,
+            height: dst_h,
+        }],
+    )
+    .expect("set scissor");
+    host.draw_indexed(
+        cmd,
+        DrawIndexedArgs {
+            index_count: 6,
+            instance_count: 1,
+            first_index: 0,
+            base_vertex: 0,
+            first_instance: 0,
+        },
+    )
+    .expect("draw indexed mesh ov");
+    host.end_render_pass(cmd).expect("end overlay pass");
+
+    host.barriers(
+        cmd,
+        &[Barrier::texture(
+            dst_tex,
+            whole,
+            ResourceState::RenderTarget,
+            ResourceState::CopySource,
+        )],
+    )
+    .expect("to copy src");
+    host.copy_texture_to_buffer(
+        cmd,
+        &BufferTextureCopy {
+            buffer: rb_buf,
+            buffer_offset: 0,
+            row_pitch: dst_w * 4,
+            slice_pitch: dst_w * dst_h * 4,
+            texture: TextureSubresource::whole(dst_tex, TextureAspect::Color),
+            extent: Extent3::texture_2d(dst_w, dst_h),
+        },
+    )
+    .expect("readback");
+    host.end_command_list(cmd).expect("end");
+    host.submit(&SubmitDesc::new(&[cmd]).signalling(fence, 1))
+        .expect("submit");
+    host.wait_fence(fence, 1, Some(5_000_000_000))
+        .expect("wait fence");
+
+    let mut out = vec![0u8; rb_bytes as usize];
+    {
+        let mut mapped = host.map_buffer(rb_buf, 0, rb_bytes).expect("map rb");
+        mapped.read(0, &mut out).expect("read rb");
+        host.unmap_buffer(mapped);
+    }
+
+    // Outside quad (2, 2): untouched clear color [B=200, G=100, R=40].
+    let off_idx = ((2 * dst_w + 2) * 4) as usize;
+    assert!((out[off_idx] as i32 - 200).abs() <= 1);
+    assert!((out[off_idx + 1] as i32 - 100).abs() <= 1);
+    assert!((out[off_idx + 2] as i32 - 40).abs() <= 1);
+
+    // Inside quad but outside white subrect (9, 9): transparent atlas texel -> untouched clear.
+    let trans_idx = ((9 * dst_w + 9) * 4) as usize;
+    assert!((out[trans_idx] as i32 - 200).abs() <= 1);
+    assert!((out[trans_idx + 1] as i32 - 100).abs() <= 1);
+    assert!((out[trans_idx + 2] as i32 - 40).abs() <= 1);
+
+    // Inside patched white center (16, 16): premultiplied over -> [B≈100, G≈60, R≈140].
+    let in_idx = ((16 * dst_w + 16) * 4) as usize;
+    assert!(
+        (out[in_idx] as i32 - 100).abs() <= 2,
+        "premultiplied B expected ~100, got {}",
+        out[in_idx]
+    );
+    assert!(
+        (out[in_idx + 1] as i32 - 60).abs() <= 2,
+        "premultiplied G expected ~60, got {}",
+        out[in_idx + 1]
+    );
+    assert!(
+        (out[in_idx + 2] as i32 - 140).abs() <= 2,
+        "premultiplied R expected ~140, got {}",
+        out[in_idx + 2]
+    );
+
+    let _ = host.wait_idle();
+    host.destroy_fence(fence);
+    host.destroy_command_list(cmd);
+    host.destroy_buffer(rb_buf);
+    host.destroy_buffer(geom_buf);
+    host.destroy_buffer(upload_buf);
+    host.destroy_texture_view(atlas_view);
+    host.destroy_texture(atlas_tex);
+    host.destroy_texture_view(dst_view);
+    host.destroy_texture(dst_tex);
+    mesh.destroy(&host);
+
+    assert_eq!(
+        validation_errors(),
+        val_before,
+        "live Vulkan mesh overlay compositor produced validation errors"
+    );
+}

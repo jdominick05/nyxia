@@ -1480,10 +1480,20 @@ fn native_overlay_represent_gate_enforces_stall_pill_cadence_and_close_guards() 
     assert_eq!(NATIVE_OVERLAY_REPRESENT_STALL_THRESHOLD, ms(250));
     assert_eq!(NATIVE_OVERLAY_REPRESENT_INTERVAL, ms(250));
 
-    // Fresh Present (<= 250 ms, including exact boundary) suppresses re-present.
+    // Fresh Present (<= 250 ms, including exact boundary) suppresses non-interactive re-present.
     for fresh in [Duration::ZERO, ms(16), ms(120), ms(250)] {
         assert!(
-            !should_represent_native_overlay(true, true, false, Some(fresh), None, t0),
+            !should_represent_native_overlay(
+                true,
+                false,
+                true,
+                false,
+                false,
+                false,
+                Some(fresh),
+                None,
+                t0,
+            ),
             "fresh Present ({fresh:?}) must suppress re-present"
         );
     }
@@ -1491,7 +1501,10 @@ fn native_overlay_represent_gate_enforces_stall_pill_cadence_and_close_guards() 
     // Stalled (> 250 ms) + visible pill + native surface shown fires at bounded 250 ms cadence.
     assert!(should_represent_native_overlay(
         true,
+        false,
         true,
+        false,
+        false,
         false,
         Some(ms(251)),
         None,
@@ -1499,7 +1512,10 @@ fn native_overlay_represent_gate_enforces_stall_pill_cadence_and_close_guards() 
     ));
     assert!(!should_represent_native_overlay(
         true,
+        false,
         true,
+        false,
+        false,
         false,
         Some(ms(400)),
         Some(t0),
@@ -1507,7 +1523,10 @@ fn native_overlay_represent_gate_enforces_stall_pill_cadence_and_close_guards() 
     ));
     assert!(!should_represent_native_overlay(
         true,
+        false,
         true,
+        false,
+        false,
         false,
         Some(ms(500)),
         Some(t0),
@@ -1515,7 +1534,10 @@ fn native_overlay_represent_gate_enforces_stall_pill_cadence_and_close_guards() 
     ));
     assert!(should_represent_native_overlay(
         true,
+        false,
         true,
+        false,
+        false,
         false,
         Some(ms(501)),
         Some(t0),
@@ -1524,11 +1546,14 @@ fn native_overlay_represent_gate_enforces_stall_pill_cadence_and_close_guards() 
 
     // Pre-first-frame stall (None) also fires at the bounded cadence when surface + pill are active.
     assert!(should_represent_native_overlay(
-        true, true, false, None, None, t0
+        true, false, true, false, false, false, None, None, t0
     ));
     assert!(!should_represent_native_overlay(
         true,
+        false,
         true,
+        false,
+        false,
         false,
         None,
         Some(t0),
@@ -1536,16 +1561,94 @@ fn native_overlay_represent_gate_enforces_stall_pill_cadence_and_close_guards() 
     ));
     assert!(should_represent_native_overlay(
         true,
+        false,
         true,
+        false,
+        false,
         false,
         None,
         Some(t0),
         t0 + ms(250),
     ));
 
-    // Stalled + idle/hidden pill suppresses re-present.
+    // Interactive Shift+Tab while paused/stalled (> 32 ms) fires at interactive 16 ms cadence
+    // when dirty so clicks/hover remain responsive even when guest Present is paused.
     assert!(!should_represent_native_overlay(
         true,
+        true,
+        false,
+        false,
+        true,
+        false,
+        Some(ms(16)),
+        None,
+        t0,
+    ));
+    assert!(should_represent_native_overlay(
+        true,
+        true,
+        false,
+        false,
+        true,
+        false,
+        Some(ms(40)),
+        None,
+        t0,
+    ));
+    assert!(!should_represent_native_overlay(
+        true,
+        true,
+        false,
+        false,
+        true,
+        false,
+        Some(ms(60)),
+        Some(t0),
+        t0 + ms(10),
+    ));
+    assert!(should_represent_native_overlay(
+        true,
+        true,
+        false,
+        false,
+        true,
+        false,
+        Some(ms(60)),
+        Some(t0),
+        t0 + ms(16),
+    ));
+
+    // Active toast or overlay change during > 250 ms stall triggers re-present so toasts/clears
+    // appear and expire promptly even while guest Present is stalled.
+    assert!(should_represent_native_overlay(
+        true,
+        false,
+        false,
+        true,
+        false,
+        false,
+        Some(ms(300)),
+        None,
+        t0,
+    ));
+    assert!(should_represent_native_overlay(
+        true,
+        false,
+        false,
+        false,
+        true,
+        false,
+        Some(ms(300)),
+        None,
+        t0,
+    ));
+
+    // Stalled + idle/hidden overlays suppresses re-present.
+    assert!(!should_represent_native_overlay(
+        true,
+        false,
+        false,
+        false,
         false,
         false,
         Some(ms(1000)),
@@ -1557,14 +1660,20 @@ fn native_overlay_represent_gate_enforces_stall_pill_cadence_and_close_guards() 
     assert!(!should_represent_native_overlay(
         false,
         true,
+        true,
+        true,
+        true,
         false,
         Some(ms(1000)),
         None,
         t0,
     ));
 
-    // Closing window suppresses re-present even while stalled with active pill.
+    // Closing window suppresses re-present even while stalled with active overlays.
     assert!(!should_represent_native_overlay(
+        true,
+        true,
+        true,
         true,
         true,
         true,

@@ -28,7 +28,6 @@ use gantry_host_api::swapchain::{PresentMode, SurfaceTarget, SwapchainDesc};
 use gantry_host_api::{HostGpu, SwapchainId, TextureId, TextureViewId};
 
 mod mesh_overlay;
-mod overlay;
 mod present;
 mod shaders;
 mod swapchain;
@@ -40,11 +39,10 @@ pub use mesh_overlay::{
     MAX_OVERLAY_MESH_DRAWS, OverlayAtlasUpdate, OverlayMeshDraw, OverlayMeshFrame,
     OverlayTextureId, OverlayVertex,
 };
-use overlay::OverlayCompositorState;
 use shaders::BlitPipelineState;
-pub(crate) use shaders::{
-    blit_fragment_spirv, blit_vertex_spirv, overlay_mesh_fragment_spirv, overlay_mesh_vertex_spirv,
-};
+#[cfg(test)]
+pub(crate) use shaders::{blit_fragment_spirv, blit_vertex_spirv};
+pub(crate) use shaders::{overlay_mesh_fragment_spirv, overlay_mesh_vertex_spirv};
 #[allow(unused_imports)]
 pub(crate) use swapchain::timestamp_delta_to_ms;
 use swapchain::{NO_GPU_FRAME_MS_BITS, PresenterCmdRing, TimestampQueryRing};
@@ -65,43 +63,12 @@ pub(super) const MAX_CACHED_SRC_VIEWS: usize = 8;
 /// Clear color for swapchain render passes (pure opaque black for letterbox bars).
 pub(super) const BLACK_CLEAR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
-/// Maximum number of simultaneous GPU-composited overlay layers (e.g. F3 HUD + compilation pill).
-pub const MAX_NATIVE_OVERLAY_LAYERS: usize = 2;
-
-/// Number of SRV descriptor slots reserved for grow-only overlay textures so texture growth can
-/// retire previous textures/views/slots asynchronously without calling `wait_idle()`.
-pub(super) const OVERLAY_SRV_HEAP_SLOTS: u32 = 16;
-
-/// Byte alignment between packed overlay layers inside a shared upload staging buffer.
-pub(super) const OVERLAY_UPLOAD_ALIGN: u64 = 256;
-
-/// Minimum allocation size for a per-ring-slot overlay upload staging buffer (256 KiB).
-pub(super) const OVERLAY_UPLOAD_MIN_BYTES: u64 = 256 * 1024;
-
 /// Maximum overlay texture / viewport coordinate magnitude accepted before clamping/skipping.
 pub(super) const MAX_OVERLAY_DIM: u32 = 16_384;
 
-/// Minimum interval between presenter-side retained-frame refreshes while overlay layers are
+/// Minimum interval between presenter-side retained-frame refreshes while an overlay frame is
 /// staged so normal gameplay with active overlays pays at most one GPU-to-GPU copy every 250 ms.
 pub(super) const RETAINED_FRAME_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
-
-/// CPU-rasterized straight-alpha RGBA8 overlay subrect composited directly onto the native Vulkan
-/// swapchain by [`NativeSwapchainPresenter`].
-#[derive(Clone, Debug)]
-pub struct NativeOverlayLayer {
-    /// Horizontal offset in swapchain physical pixels (left edge).
-    pub x: i32,
-    /// Vertical offset in swapchain physical pixels (top edge).
-    pub y: i32,
-    /// Active pixel width of `rgba8`.
-    pub width: u32,
-    /// Active pixel height of `rgba8`.
-    pub height: u32,
-    /// Tightly packed straight-alpha RGBA8 pixel buffer (`width * height * 4` bytes).
-    pub rgba8: Arc<[u8]>,
-    /// Monotonic content generation; GPU upload is skipped whenever unchanged for a slot.
-    pub generation: u64,
-}
 
 /// Map an sRGB colour format to its same-channel-order linear UNORM counterpart so raw encoded
 /// bytes are copied/sampled without hardware sRGB-to-linear decode when presenting into a
@@ -208,7 +175,6 @@ struct PresenterInner {
     timestamps: Option<TimestampQueryRing>,
     swapchain_views: Vec<(TextureId, TextureViewId)>,
     blit: Option<BlitPipelineState>,
-    overlay: Option<OverlayCompositorState>,
     mesh_overlay: Option<OverlayMeshCompositorState>,
     retained_frame: Option<RetainedFrame>,
     last_retained_refresh: Option<Instant>,
@@ -223,8 +189,6 @@ struct PresenterInner {
 pub struct NativeSwapchainPresenter {
     host: Arc<dyn HostGpu>,
     inner: Mutex<PresenterInner>,
-    overlay_staging: Mutex<Vec<NativeOverlayLayer>>,
-    overlay_compositor_ready: AtomicBool,
     overlay_mesh_staging: Mutex<Option<OverlayMeshFrame>>,
     overlay_atlas_queue: Mutex<Vec<OverlayAtlasUpdate>>,
     overlay_mesh_compositor_ready: AtomicBool,
@@ -234,14 +198,14 @@ pub struct NativeSwapchainPresenter {
 }
 
 impl NativeSwapchainPresenter {
-    /// Return `true` when the GPU overlay compositor pipeline is initialized and ready to blend
-    /// non-interactive overlay layers directly onto presented swapchain frames.
+    /// Return `true` when the indexed-mesh GPU overlay compositor pipeline is initialized and
+    /// ready to blend overlays directly onto presented swapchain frames.
     ///
     /// Lock-free and non-blocking; clears automatically to `false` on any overlay pipeline or
     /// upload error so the UI gate falls back cleanly to egui readback.
     #[must_use]
     pub fn overlay_compositor_ready(&self) -> bool {
-        self.overlay_compositor_ready.load(Ordering::Acquire)
+        self.overlay_mesh_compositor_ready.load(Ordering::Acquire)
     }
 
     /// Return the latest asynchronously measured GPU presentation pass duration in milliseconds,
@@ -268,9 +232,6 @@ impl Drop for NativeSwapchainPresenter {
         let _ = self.host.wait_idle();
         self.clear_retained_frame(&mut inner);
         self.clear_swapchain_views(&mut inner);
-        if let Some(overlay) = inner.overlay.take() {
-            overlay.destroy(&self.host);
-        }
         if let Some(mesh_overlay) = inner.mesh_overlay.take() {
             mesh_overlay.destroy(&self.host);
         }

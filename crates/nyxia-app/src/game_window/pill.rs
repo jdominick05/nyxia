@@ -18,12 +18,22 @@ pub(crate) const COMPILATION_PILL_FADE_DURATION: Duration = Duration::from_milli
 pub(crate) const PIPELINE_RATE_WINDOW: Duration = Duration::from_secs(3);
 
 /// Minimum elapsed time since the last guest `Present` advance before the app triggers a
-/// presenter-side native overlay re-present to keep the compilation pill visibly live.
+/// presenter-side native overlay re-present to keep non-interactive overlays (compilation pill,
+/// corner toasts, HUD updates) visibly live.
 pub(crate) const NATIVE_OVERLAY_REPRESENT_STALL_THRESHOLD: Duration = Duration::from_millis(250);
 
 /// Minimum interval between consecutive presenter-side native overlay re-presents during a guest
-/// `Present` stall (bounded to at most 4 Hz).
+/// `Present` stall for non-interactive overlays (bounded to at most 4 Hz).
 pub(crate) const NATIVE_OVERLAY_REPRESENT_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Minimum elapsed time since the last guest `Present` advance before interactive `Shift+Tab`
+/// overlay edits trigger a presenter-side re-present (keeps paused/stalled menus fluid).
+pub(crate) const INTERACTIVE_OVERLAY_REPRESENT_STALL_THRESHOLD: Duration =
+    Duration::from_millis(32);
+
+/// Minimum interval between consecutive interactive `Shift+Tab` re-presents when overlay geometry
+/// changed during a pause/stall (~60 Hz ceiling).
+pub(crate) const INTERACTIVE_OVERLAY_REPRESENT_INTERVAL: Duration = Duration::from_millis(16);
 
 /// Minimum elapsed span required before reporting a rolling `PSOs/s` throughput value,
 /// guarding against zero or sub-frame jitter spikes.
@@ -445,27 +455,49 @@ pub(crate) fn compilation_pill_visible(
 }
 
 /// Pure gating decision for whether the game window should trigger a presenter-side
-/// `represent_native_overlay()` repaint to keep the native compilation pill visibly live while
-/// guest `Present` calls are stalled.
+/// `represent_native_overlay()` repaint to keep unified GPU overlays (`Shift+Tab`, compilation
+/// pill, corner toasts, or freshly changed HUD state) visibly live while guest `Present` calls
+/// are paused or stalled.
 ///
 /// Returns `true` only when:
-/// - the window is not closing (`!closing`),
-/// - the native Vulkan swapchain surface is shown (`show_native_surface`),
-/// - the compilation pill is visible (`compilation_pill_visible`),
-/// - no guest `Present` has advanced within [`NATIVE_OVERLAY_REPRESENT_STALL_THRESHOLD`]
-///   (`frame_stall` is `None` or strictly greater than `250 ms`), and
-/// - at least [`NATIVE_OVERLAY_REPRESENT_INTERVAL`] (`250 ms`) has elapsed since
-///   `last_represent_at` (or no re-present has fired yet).
+/// - the window is not closing (`!closing`) and the native swapchain surface is shown
+///   (`show_native_surface`);
+/// - when `overlay_open` is `true` and guest `Present` has been idle for more than
+///   [`INTERACTIVE_OVERLAY_REPRESENT_STALL_THRESHOLD`] (or `None`), fires at
+///   [`INTERACTIVE_OVERLAY_REPRESENT_INTERVAL`] (`16 ms`) when `overlay_changed` is `true`, or
+///   [`NATIVE_OVERLAY_REPRESENT_INTERVAL`] (`250 ms`) otherwise;
+/// - otherwise, when `compilation_pill_visible || toast_active || overlay_changed` and guest
+///   `Present` has been stalled for more than [`NATIVE_OVERLAY_REPRESENT_STALL_THRESHOLD`]
+///   (`250 ms`, or `None`), fires at [`NATIVE_OVERLAY_REPRESENT_INTERVAL`] (`250 ms`).
+#[allow(clippy::too_many_arguments)]
 #[must_use]
 pub(crate) fn should_represent_native_overlay(
     show_native_surface: bool,
+    overlay_open: bool,
     compilation_pill_visible: bool,
+    toast_active: bool,
+    overlay_changed: bool,
     closing: bool,
     frame_stall: Option<Duration>,
     last_represent_at: Option<Instant>,
     now: Instant,
 ) -> bool {
-    if closing || !show_native_surface || !compilation_pill_visible {
+    if closing || !show_native_surface {
+        return false;
+    }
+    if overlay_open {
+        let stalled = frame_stall.is_none_or(|d| d > INTERACTIVE_OVERLAY_REPRESENT_STALL_THRESHOLD);
+        if !stalled {
+            return false;
+        }
+        let interval = if overlay_changed {
+            INTERACTIVE_OVERLAY_REPRESENT_INTERVAL
+        } else {
+            NATIVE_OVERLAY_REPRESENT_INTERVAL
+        };
+        return last_represent_at.is_none_or(|t| now.saturating_duration_since(t) >= interval);
+    }
+    if !compilation_pill_visible && !toast_active && !overlay_changed {
         return false;
     }
     let stalled = frame_stall.is_none_or(|d| d > NATIVE_OVERLAY_REPRESENT_STALL_THRESHOLD);

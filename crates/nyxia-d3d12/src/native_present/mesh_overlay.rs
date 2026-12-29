@@ -1086,9 +1086,16 @@ impl NativeSwapchainPresenter {
                     if let Some(prev_staged) = staged_atlases.remove(id) {
                         pending_copies.retain(|c| c.texture != prev_staged.texture);
                         touched_textures.retain(|t| t.texture != prev_staged.texture);
-                        self.host.destroy_texture_view(prev_staged.view);
-                        self.host.destroy_texture(prev_staged.texture);
-                        mesh.free_slots.push(prev_staged.heap_slot);
+                        mesh.retire_resource(
+                            &self.host,
+                            RetiredMeshResource {
+                                texture: Some(prev_staged.texture),
+                                view: Some(prev_staged.view),
+                                heap_slot: Some(prev_staged.heap_slot),
+                                buffer: None,
+                                wait_fences: in_flight_fences.to_vec(),
+                            },
+                        );
                     }
                     if let Some(live) = mesh.atlases.get(id) {
                         pending_copies.retain(|c| c.texture != live.texture);
