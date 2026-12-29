@@ -9,6 +9,8 @@ use gantry_host_api::descriptor::Descriptor;
 use gantry_host_api::resource::Format;
 use gantry_host_api::{BufferId, DescriptorHeapId, TextureId, TextureViewId};
 
+use rustc_hash::FxBuildHasher;
+
 use crate::com::{E_OUTOFMEMORY, HRESULT};
 use crate::exports::{DirtyPagePoll, WatchedBufferMemory};
 use crate::placement::PlacementBacking;
@@ -415,6 +417,13 @@ pub(crate) const SHADOW_RECONCILED_PATCHED_FLAG: u64 = 1u64 << 63;
 /// [`HeapEntry::last_reconciled_shadow_gen`] (`#1084`).
 pub(crate) const SHADOW_RECONCILED_GEN_MASK: u64 = !SHADOW_RECONCILED_PATCHED_FLAG;
 
+/// A side table keyed by slot index, written for every descriptor a submission mirrors: the
+/// hasher is the cheap one, the keys being small integers.
+pub(crate) type SlotMap<V> = HashMap<u32, V, FxBuildHasher>;
+
+/// The slots that name each texture view.
+pub(crate) type ViewSlots = HashMap<TextureViewId, HashSet<u32, FxBuildHasher>, FxBuildHasher>;
+
 /// Per-heap backing entry stored in [`DescriptorRegistry`].
 pub struct HeapEntry {
     /// Heap description.
@@ -431,11 +440,11 @@ pub struct HeapEntry {
     /// eliminating full-heap linear scans during [`DescriptorRegistry::scrub_texture_views`].
     ///
     /// Lock order: acquired strictly AFTER `slots` (never reverse).
-    pub(crate) texture_view_slots: RwLock<HashMap<TextureViewId, HashSet<u32>>>,
+    pub(crate) texture_view_slots: RwLock<ViewSlots>,
     /// Sparse per-slot subresource metadata for `TEXTURE2D` / `TEXTURE2DARRAY` UAV views.
-    pub(crate) uav_subresources: RwLock<HashMap<u32, UavTextureSubresource>>,
+    pub(crate) uav_subresources: RwLock<SlotMap<UavTextureSubresource>>,
     /// Sparse per-slot buffer-view metadata for `ShadowArena` descriptor reconciliation (`#1066`).
-    pub(crate) buffer_view_meta: RwLock<HashMap<u32, BufferViewMeta>>,
+    pub(crate) buffer_view_meta: RwLock<SlotMap<BufferViewMeta>>,
     /// Last `ShadowArenaOwner::generation()` reconciled on this heap (`0` = never / dirty).
     pub(crate) last_reconciled_shadow_gen: AtomicU64,
     /// Compact packed `(token_id | (generation << 32))` mirror state for Xbox shader-visible
@@ -762,9 +771,9 @@ impl HeapEntry {
             },
             host_heap: None,
             slots: RwLock::new(Vec::new()),
-            texture_view_slots: RwLock::new(HashMap::new()),
-            uav_subresources: RwLock::new(HashMap::new()),
-            buffer_view_meta: RwLock::new(HashMap::new()),
+            texture_view_slots: RwLock::default(),
+            uav_subresources: RwLock::default(),
+            buffer_view_meta: RwLock::default(),
             last_reconciled_shadow_gen: AtomicU64::new(0),
             last_synced: Mutex::new(Vec::new()),
             cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(Box::new([]))),
@@ -807,7 +816,7 @@ pub(crate) fn slot_texture_view_id(slot: CpuDescriptorSlot) -> Option<TextureVie
 /// Apply one `(old_view -> new_view)` transition for `slot` to a heap's reverse index.
 #[inline]
 pub(crate) fn apply_texture_view_slot_change(
-    index: &mut HashMap<TextureViewId, HashSet<u32>>,
+    index: &mut ViewSlots,
     slot: u32,
     old_view: Option<TextureViewId>,
     new_view: Option<TextureViewId>,

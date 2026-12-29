@@ -7,7 +7,7 @@ use std::mem::align_of;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gantry_host_api::descriptor::{
     AddressMode, BorderColor, BufferView, CompareOp, Descriptor, DescriptorRange, Filter,
@@ -28,6 +28,7 @@ use crate::types::{
 };
 
 use super::RecentSet;
+use super::commit::commit;
 use super::encoding::{
     DESCRIPTOR_HANDLE_INCREMENT, MAX_XBOX_DESC_TOKENS, XBOX_DESC_TOKEN_MAGIC,
     decode_xbox_desc_token, encode_xbox_desc_token,
@@ -355,15 +356,17 @@ type ReadableSlotRun = (
     Option<Box<dyn crate::exports::GuestMemoryPin>>,
 );
 
-struct ResolvedMirrorEntry {
-    slot: u32,
-    prev_w1: u64,
-    packed_w1: u64,
-    desc: Descriptor,
-    uav_subresource: Option<UavTextureSubresource>,
-    buffer_view_meta: Option<BufferViewMeta>,
+#[derive(Clone, Copy)]
+pub(super) struct ResolvedMirrorEntry {
+    pub(super) slot: u32,
+    pub(super) prev_w1: u64,
+    pub(super) packed_w1: u64,
+    pub(super) desc: Descriptor,
+    pub(super) uav_subresource: Option<UavTextureSubresource>,
+    pub(super) buffer_view_meta: Option<BufferViewMeta>,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct ClearedTokenCandidate {
     pub(super) slot: u32,
     pub(super) prev_w1: u64,
@@ -378,6 +381,16 @@ pub(crate) fn null_descriptor_for_heap(heap_type: u32) -> Option<Descriptor> {
         D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER => Some(Descriptor::Sampler(SamplerDesc::default())),
         _ => None,
     }
+}
+
+/// Lock a heap's `last_synced` words for a scan, counting the wait.
+fn lock_last_synced_for_scan(entry: &HeapEntry) -> std::sync::MutexGuard<'_, Vec<u64>> {
+    let started = crate::frame_cost::enabled().then(Instant::now);
+    let words = entry.last_synced.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(started) = started {
+        crate::frame_cost::add_descriptor_lock_wait(started.elapsed());
+    }
+    words
 }
 
 impl DescriptorRegistry {
@@ -1005,7 +1018,7 @@ impl DescriptorRegistry {
             HeapCpuBacking::Owned(storage) => {
                 let s = start_slot as usize;
                 let e = end_slot as usize;
-                let last_synced = entry.last_synced.lock().unwrap_or_else(|p| p.into_inner());
+                let last_synced = lock_last_synced_for_scan(entry);
                 let slice = storage.get_range(s..e);
                 let read_all = slice.is_some();
                 if let Some(slice) = slice {
@@ -1057,7 +1070,7 @@ impl DescriptorRegistry {
                 let readable_runs =
                     self.readable_placed_runs(backing.address, range_start, range_end, start_slot);
                 let uses_last_synced = {
-                    let last_synced = entry.last_synced.lock().unwrap_or_else(|p| p.into_inner());
+                    let last_synced = lock_last_synced_for_scan(entry);
                     for &(sub_addr, sub_slot, sub_count, _) in &readable_runs {
                         scan_slots(
                             &self.scan_pool,
@@ -1085,11 +1098,18 @@ impl DescriptorRegistry {
             return read_all;
         }
         let differing = (changed.len() + cleared.len()) as u64;
+        let timing = crate::frame_cost::enabled();
+        let clock = || timing.then(Instant::now);
+        let spent = |start: Option<Instant>| start.map_or(Duration::ZERO, |at| at.elapsed());
+        let mut cost = crate::frame_cost::DescriptorMirrorCost::default();
         let mut undisturbed = true;
-        let mut mirrored_count = 0u64;
-        let mut cleared_count = 0u64;
+        let mirrored_count;
+        let cleared_count;
         {
+            let locking = clock();
             let _scrub_guard = self.lock_scrub_read();
+            cost.lock = spent(locking);
+            let resolving = clock();
             let resolved: Vec<ResolvedMirrorEntry> = {
                 // Preserve strict lock order: `retired_texture_views` -> `tokens`.
                 let retired = self
@@ -1147,168 +1167,34 @@ impl DescriptorRegistry {
                 }
                 out
             };
+            cost.resolve = spent(resolving);
             if resolved.is_empty() && cleared.is_empty() {
                 crate::frame_cost::add_descriptor_slot_results(0, 0, differing);
+                crate::frame_cost::add_descriptor_mirror_cost(&cost);
                 return read_all;
             }
+            let locking = clock();
             let mut slots = entry.slots.write().unwrap_or_else(|p| p.into_inner());
-            let mut run_descs: Vec<Descriptor> = Vec::new();
-            let mut idx = 0usize;
-            while idx < resolved.len() {
-                // Skip entries whose `last_synced` changed concurrently, or non-shader-visible
-                // staging slots that already match both `desc` and `uav_subresource`.
-                let first = &resolved[idx];
-                let should_write = if uses_last_synced {
-                    let cur = entry
-                        .last_synced
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .get(first.slot as usize)
-                        .copied()
-                        .unwrap_or(0);
-                    cur == first.prev_w1
-                } else {
-                    let same_desc = slots
-                        .get(first.slot as usize)
-                        .is_some_and(|s| *s == CpuDescriptorSlot::Shader(first.desc));
-                    let same_uav = entry.get_uav_subresource(first.slot) == first.uav_subresource;
-                    !(same_desc && same_uav)
-                };
-                if !should_write {
-                    undisturbed &= !uses_last_synced;
-                    idx += 1;
-                    continue;
-                }
-                // Group contiguous slots that need writing into one host batch.
-                let run_start = idx;
-                run_descs.clear();
-                run_descs.push(first.desc);
-                let mut next_slot = first.slot.saturating_add(1);
-                idx += 1;
-                while idx < resolved.len() && resolved[idx].slot == next_slot {
-                    let cand = &resolved[idx];
-                    let cand_write = if uses_last_synced {
-                        let cur = entry
-                            .last_synced
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .get(cand.slot as usize)
-                            .copied()
-                            .unwrap_or(0);
-                        cur == cand.prev_w1
-                    } else {
-                        let same_desc = slots
-                            .get(cand.slot as usize)
-                            .is_some_and(|s| *s == CpuDescriptorSlot::Shader(cand.desc));
-                        let same_uav = entry.get_uav_subresource(cand.slot) == cand.uav_subresource;
-                        !(same_desc && same_uav)
-                    };
-                    if !cand_write {
-                        break;
-                    }
-                    run_descs.push(cand.desc);
-                    next_slot = next_slot.saturating_add(1);
-                    idx += 1;
-                }
-                let run_len = run_descs.len();
-                let start_slot_u32 = resolved[run_start].slot;
-                if host
-                    .write_descriptors(host_heap, start_slot_u32, &run_descs)
-                    .is_ok()
-                {
-                    host.descriptors_written(DescriptorRange::new(
-                        host_heap,
-                        start_slot_u32,
-                        run_len as u32,
-                    ));
-                    for item in &resolved[run_start..run_start + run_len] {
-                        let _ = entry.replace_slot_tracked(
-                            &mut slots,
-                            item.slot,
-                            CpuDescriptorSlot::Shader(item.desc),
-                        );
-                        entry.set_uav_subresource(item.slot, item.uav_subresource);
-                        entry.set_buffer_view_meta(item.slot, item.buffer_view_meta);
-                        if uses_last_synced {
-                            entry.set_last_synced_word(item.slot, item.packed_w1);
-                        }
-                        mirrored_count += 1;
-                    }
-                } else {
-                    // Fallback per-slot so one stale token (e.g. destroyed TextureId) does not
-                    // abort valid neighboring descriptors.
-                    for item in &resolved[run_start..run_start + run_len] {
-                        if host
-                            .write_descriptors(host_heap, item.slot, &[item.desc])
-                            .is_ok()
-                        {
-                            host.descriptors_written(DescriptorRange::new(host_heap, item.slot, 1));
-                            let _ = entry.replace_slot_tracked(
-                                &mut slots,
-                                item.slot,
-                                CpuDescriptorSlot::Shader(item.desc),
-                            );
-                            entry.set_uav_subresource(item.slot, item.uav_subresource);
-                            entry.set_buffer_view_meta(item.slot, item.buffer_view_meta);
-                            if uses_last_synced {
-                                entry.set_last_synced_word(item.slot, item.packed_w1);
-                            }
-                            mirrored_count += 1;
-                        } else {
-                            undisturbed = false;
-                        }
-                    }
-                }
-            }
-            for item in &cleared {
-                let already_clear = slots.get(item.slot as usize).is_none_or(|s| {
-                    matches!(s, CpuDescriptorSlot::Empty)
-                        || (*s == CpuDescriptorSlot::Shader(null_desc)
-                            && entry.get_uav_subresource(item.slot).is_none()
-                            && entry.get_buffer_view_meta(item.slot).is_none())
-                });
-                if uses_last_synced {
-                    let cur = entry
-                        .last_synced
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .get(item.slot as usize)
-                        .copied()
-                        .unwrap_or(0);
-                    if cur != item.prev_w1 {
-                        undisturbed = false;
-                        continue;
-                    }
-                    if already_clear {
-                        if item.prev_w1 != item.judged_w1 {
-                            entry.set_last_synced_word(item.slot, item.judged_w1);
-                        }
-                        continue;
-                    }
-                } else if already_clear {
-                    continue;
-                }
-                if host
-                    .write_descriptors(host_heap, item.slot, &[null_desc])
-                    .is_ok()
-                {
-                    host.descriptors_written(DescriptorRange::new(host_heap, item.slot, 1));
-                    let _ = entry.replace_slot_tracked(
-                        &mut slots,
-                        item.slot,
-                        CpuDescriptorSlot::Shader(null_desc),
-                    );
-                    entry.set_uav_subresource(item.slot, None);
-                    entry.set_buffer_view_meta(item.slot, None);
-                    if uses_last_synced {
-                        entry.set_last_synced_word(item.slot, item.judged_w1);
-                    }
-                    cleared_count += 1;
-                } else {
-                    undisturbed = false;
-                }
-            }
+            cost.lock += spent(locking);
+            let committing = clock();
+            let committed = commit(
+                host,
+                host_heap,
+                entry,
+                &mut slots,
+                null_desc,
+                uses_last_synced,
+                resolved,
+                cleared,
+                timing,
+                &mut cost,
+            );
+            mirrored_count = committed.mirrored;
+            cleared_count = committed.cleared;
+            undisturbed &= committed.undisturbed;
+            cost.commit = spent(committing);
         }
+        crate::frame_cost::add_descriptor_mirror_cost(&cost);
         crate::frame_cost::add_descriptor_slot_results(
             mirrored_count,
             cleared_count,
@@ -1841,9 +1727,9 @@ pub(crate) fn new_test_heap_entry(host: &Arc<dyn HostGpu>, count: u32) -> Arc<He
             crate::host_handle::OwnedDescriptorHeap::new_detached(Arc::clone(host), host_heap),
         )),
         slots: RwLock::new(slots),
-        texture_view_slots: RwLock::new(HashMap::new()),
-        uav_subresources: RwLock::new(HashMap::new()),
-        buffer_view_meta: RwLock::new(HashMap::new()),
+        texture_view_slots: Default::default(),
+        uav_subresources: Default::default(),
+        buffer_view_meta: Default::default(),
         last_reconciled_shadow_gen: AtomicU64::new(0),
         last_synced: Mutex::new(Vec::new()),
         cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(storage)),

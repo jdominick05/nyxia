@@ -1471,6 +1471,9 @@ pub(super) struct Recording {
     pub(super) retained_mesh_pipelines: Vec<Arc<crate::pipeline::MeshPipelineTemplate>>,
     /// Every descriptor heap bound on this command list since creation/`Reset`.
     pub(super) retained_descriptor_heaps: Vec<Arc<OwnedDescriptorHeap>>,
+    /// Whether the list has set a shader-visible descriptor heap, of either kind, or bound a
+    /// table in one, since creation or `Reset`. Without that nothing in it reads a descriptor.
+    pub(super) uses_descriptor_heaps: bool,
     /// Every effective root signature referenced by bound PSOs since creation/`Reset`.
     /// Declared after pipeline/heap retention so pipelines drop before root signatures.
     pub(super) retained_root_signatures: Vec<Arc<OwnedRootSignature>>,

@@ -13,6 +13,7 @@ blake3.workspace = true
 flate2.workspace = true
 gantry-host-api.workspace = true
 nyxia-os = { path = "../nyxia-os" }
+rustc-hash = "2.1"
 gfx10-spv.workspace = true
 thiserror.workspace = true
 zstd.workspace = true
