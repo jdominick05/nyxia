@@ -1734,23 +1734,50 @@ fn a_cache_holds_what_the_pipelines_ask_for_now_besides_the_captured_inputs() {
             (ShaderStage::Fragment, DXIL_PS),
         ],
     );
+    let compute = nobc_compute(&NOBC_NOP);
+    live.get_or_compile_with_root_options_and_budget(
+        &compute,
+        ShaderStage::Compute,
+        Some(&root_sig()),
+        ShaderCompileOptions::default(),
+        1_000_000,
+    )
+    .expect("translate");
     capture.flush();
 
-    let report = rebuild_shader_cache(
-        &captured,
-        &RebuildOptions {
-            output: Some(&out),
-            ..RebuildOptions::default()
-        },
-    )
-    .expect("rebuild");
+    let rebuild = |variants| {
+        rebuild_shader_cache(
+            &captured,
+            &RebuildOptions {
+                output: Some(&out),
+                overwrite: true,
+                variants,
+                ..RebuildOptions::default()
+            },
+        )
+        .expect("rebuild")
+    };
+    // Two stages and the compute input; its telemetry key was not asked for.
+    let report = rebuild(RebuildVariants::default());
     let keys = report.launch.expect("launch keys");
     assert_eq!(
         (keys.pipelines, keys.added, keys.not_asked.len()),
         (1, 2, 2)
     );
-    assert_eq!((keys.checked, keys.missing), (2, Some(0)));
-    assert_eq!(report.entries.len(), 4);
+    assert_eq!(
+        (keys.checked, keys.missing, keys.absent_variants),
+        (3, Some(0), 1)
+    );
+    assert_eq!(report.entries.len(), 5);
+    let with_telemetry = RebuildVariants {
+        telemetry: true,
+        ..RebuildVariants::default()
+    };
+    let keys = rebuild(with_telemetry).launch.expect("launch keys");
+    assert_eq!(
+        (keys.checked, keys.missing, keys.absent_variants),
+        (4, Some(0), 0)
+    );
     let (written, _) = ShaderCache::load_from_path(&out);
     let now = ShaderCompileOptions::default();
     assert!(written.contains_entry(DXIL_VS, ShaderStage::Vertex, Some(&rs), now));

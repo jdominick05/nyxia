@@ -307,6 +307,16 @@ pub struct RebuildLaunchKeys {
     pub checked: u64,
     /// Those that a launch would not find there, refusals aside; `None` without a written cache.
     pub missing: Option<u64>,
+    /// Keys of compute variants that were not asked for and are not there.
+    pub absent_variants: u64,
+}
+
+/// What looking the keys up in the written cache gave.
+#[derive(Default)]
+struct Lookup {
+    checked: u64,
+    missing: u64,
+    absent_variants: u64,
 }
 
 type KeyId = ([u8; 32], u8);
@@ -343,39 +353,43 @@ fn launch_inputs(launch: &LaunchPipelines<'_>) -> io::Result<BTreeMap<KeyId, Cap
     Ok(asked)
 }
 
-/// Run the pipelines once more on the written cache and look up every key: those they ask for, and
-/// both telemetry keys of every rooted compute input. Returns `(looked up, missing)`.
+/// Run the pipelines once more on the written cache and look up every key: those they ask for,
+/// and the keys of every rooted compute input with its captured options. The other telemetry
+/// key of such an input counts as missing only when the variants were to be written.
 fn check_written(
     capture: &Capture,
     launch: &LaunchPipelines<'_>,
     output: &Path,
     refused: &HashSet<KeyId>,
-) -> io::Result<(u64, u64)> {
+    telemetry_variants: bool,
+) -> io::Result<Lookup> {
     let (mut used, _) = ShaderCache::load_from_path(output);
     let (written, _) = ShaderCache::load_from_path(output);
     let asked = launch.run(&mut used)?;
-    let compute = capture
-        .inputs
-        .values()
-        .map(|i| &i.record)
-        .filter(|r| r.stage == ShaderStage::Compute && r.root_sig.is_some())
-        .flat_map(|r| {
-            [false, true].map(|bvh_telemetry| {
-                let options = ShaderCompileOptions {
-                    bvh_telemetry,
-                    ..r.options
-                };
-                (r, options)
-            })
-        });
+    let compute = || {
+        capture
+            .inputs
+            .values()
+            .map(|i| &i.record)
+            .filter(|r| r.stage == ShaderStage::Compute && r.root_sig.is_some())
+    };
     let stages = asked
         .inputs
         .iter()
         .filter(|(id, _)| !asked.refused.contains(*id))
-        .map(|(_, i)| (&i.record, i.record.options));
-    let (mut checked, mut missing) = (0, 0);
+        .map(|(_, i)| (&i.record, i.record.options, true));
+    let captured = compute().map(|r| (r, r.options, true));
+    // Last, so that a key that is also asked for as it stands counts as that.
+    let flipped = compute().map(|r| {
+        let options = ShaderCompileOptions {
+            bvh_telemetry: !r.options.bvh_telemetry,
+            ..r.options
+        };
+        (r, options, telemetry_variants)
+    });
+    let mut found = Lookup::default();
     let mut seen = HashSet::new();
-    for (record, options) in stages.chain(compute) {
+    for (record, options, wanted) in stages.chain(captured).chain(flipped) {
         let record_now = InputRecord {
             options,
             ..record.clone()
@@ -389,10 +403,15 @@ fn check_written(
         let Some(bytes) = capture.load_blob(&record.blob) else {
             continue;
         };
-        checked += 1;
-        missing += u64::from(!holds(&written, &bytes, record, options));
+        let held = holds(&written, &bytes, record, options);
+        if wanted {
+            found.checked += 1;
+            found.missing += u64::from(!held);
+        } else {
+            found.absent_variants += u64::from(!held);
+        }
     }
-    Ok((checked, missing))
+    Ok(found)
 }
 
 pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -855,6 +874,7 @@ pub fn rebuild_shader_cache(
             not_asked,
             checked: 0,
             missing: None,
+            absent_variants: 0,
         });
     }
     let jobs = max_jobs.min(inputs.len());
@@ -1013,10 +1033,17 @@ pub fn rebuild_shader_cache(
             .filter(|e| e.status != RebuildStatus::Compiled)
             .map(|e| key_id(e.cache_digest, e.stage))
             .collect();
-        let (checked, missing) = check_written(&capture, launch, output, &refused)?;
+        let found = check_written(
+            &capture,
+            launch,
+            output,
+            &refused,
+            options.variants.telemetry,
+        )?;
         if let Some(keys) = &mut report.launch {
-            keys.checked = checked;
-            keys.missing = Some(missing);
+            keys.checked = found.checked;
+            keys.missing = Some(found.missing);
+            keys.absent_variants = found.absent_variants;
         }
     }
     if let Some(replay) = options.pipelines {

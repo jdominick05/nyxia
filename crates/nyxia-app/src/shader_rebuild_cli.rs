@@ -341,6 +341,7 @@ fn to_json(report: &RebuildReport, spirv_val: &str) -> ReportJson {
             not_asked: l.not_asked.iter().map(|id| hex(id)).collect(),
             checked: l.checked,
             missing: l.missing,
+            absent_variants: l.absent_variants,
         }),
         cache: report.cache.map(|c| CacheJson {
             entries: c.entries,
@@ -595,13 +596,14 @@ fn render_text(report: &ReportJson) -> String {
         let _ = writeln!(
             out,
             "launch keys: pipelines={} inputs_added={} captured_not_asked={} looked_up={} \
-             missing={}",
+             missing={} absent_unrequested_variants={}",
             l.pipelines,
             l.added,
             l.not_asked.len(),
             l.checked,
             l.missing
-                .map_or_else(|| "no cache".to_owned(), |m| m.to_string())
+                .map_or_else(|| "no cache".to_owned(), |m| m.to_string()),
+            l.absent_variants
         );
     }
     match &report.cache {
@@ -746,6 +748,9 @@ struct LaunchJson {
     not_asked: Vec<String>,
     checked: u64,
     missing: Option<u64>,
+    /// Keys of compute variants that were not asked for and are not in the cache.
+    #[serde(default)]
+    absent_variants: u64,
 }
 
 /// Modules this process handed to spirv-val.
