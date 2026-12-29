@@ -832,6 +832,7 @@ pub(in crate::device) fn resolve_or_create_xbox_texture(
     desc_format: DXGI_FORMAT,
     require_uav: bool,
 ) -> Result<(TextureVaEntry, bool, u64), &'static str> {
+    let _cost = crate::frame_cost::scope(crate::frame_cost::Category::TextureUpload);
     let telemetry = state.xbox_inline_textures.telemetry();
     if let Some(entry) = state.texture_addrs.resolve(guest_va) {
         if texture_va_entry_matches(&entry, res_desc) {
@@ -926,9 +927,11 @@ pub(in crate::device) fn resolve_or_create_xbox_texture(
         tex_desc.usage.copy_dest = true;
     }
     let estimated_bytes = estimate_texture_bytes(&tex_desc);
+    let image_cost = crate::frame_cost::scope(crate::frame_cost::Category::TextureImageView);
     let Ok(tex_id) = state.host.create_texture(&tex_desc) else {
         return Err("host-create-failed");
     };
+    drop(image_cost);
     let entry = TextureVaEntry {
         texture_id: tex_id,
         format,

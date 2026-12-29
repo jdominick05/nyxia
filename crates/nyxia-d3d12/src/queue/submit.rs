@@ -465,6 +465,9 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             let _ = sa.reconcile_coherent_cpu_writes();
         }
     }
+    if let Some(sa) = submit_arena.as_deref() {
+        sa.report_extent_diag_if_due();
+    }
     // Submit-time Loop 3 scan (`#1157`), before any list is materialized. One atomic load when
     // no list holds a scan record.
     let mut submit_scan = None;
@@ -622,6 +625,15 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
         }
         break;
     }
+    if let Some(sa) = submit_arena.as_deref()
+        && sa.extent_diag_on()
+        && sa.has_any()
+    {
+        sa.note_submit_reach(!validated_lists.iter().any(|cl| {
+            cl.state.binds_va_table()
+                || !cl.state.snapshot_referenced_cbv_srv_uav_heaps().is_empty()
+        }));
+    }
     if scan_replays > 0 {
         crate::trace::record_diag_shadow_submit_scan(&crate::trace::ShadowSubmitScanCounts {
             lists_replayed: scan_replays,
@@ -631,13 +643,14 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
     if !ids.is_empty() {
         let descriptor_cost = frame_cost::scope(Category::Descriptors);
         if obj.state.device_origin == DeviceOrigin::Xbox {
-            let covered_watched = obj
+            frame_cost::add_descriptor_submission();
+            let covered = obj
                 .state
                 .descriptors
                 .sync_all_shader_visible_heaps(&*obj.state.host);
             for cl in &validated_lists {
                 for (heap, start_slot, count) in cl.state.snapshot_bound_table_ranges() {
-                    if covered_watched.contains(&(Arc::as_ptr(&heap) as usize)) {
+                    if covered.contains(&(Arc::as_ptr(&heap) as usize)) {
                         continue;
                     }
                     obj.state.descriptors.sync_heap_range(

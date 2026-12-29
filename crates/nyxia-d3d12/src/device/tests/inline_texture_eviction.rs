@@ -1188,12 +1188,13 @@ fn eviction_blocks_post_eviction_sync_copy_and_late_write_then_reap_clears_retir
         sync_heap.slots.read().unwrap_or_else(|p| p.into_inner())[0],
         null_slot
     );
+    // The retired token is recorded as judged, so the same one does not differ again.
     assert_eq!(
         sync_heap
             .last_synced
             .lock()
             .unwrap_or_else(|p| p.into_inner())[0],
-        0
+        v1_token[1]
     );
 
     // 2. Post-eviction `CopyDescriptors` on direct mirror (Windows path) must write null_desc and

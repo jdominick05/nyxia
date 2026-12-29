@@ -5,6 +5,7 @@ mod bvh_counter_delta;
 mod bvh_telemetry;
 mod bvh_validate;
 mod config;
+pub mod shadow_late_pages;
 mod timestamps;
 
 #[cfg(test)]
@@ -42,6 +43,8 @@ pub(crate) use bvh_validate::{
     validate_and_record_traversal_roots_with_overlap,
 };
 pub(crate) use config::DIAG_READBACK_TIMEOUT_NS;
+#[cfg(test)]
+pub(crate) use config::thread_rt_bvh_traversal_dispatches;
 pub use config::{
     DIAG_PSB_UMA_MODE_ENV, DIAG_SHADOW_ANCHORS_ENV, DIAG_SHADOW_LOOP3_ENV,
     DIAG_SHADOW_ORDINARY_UAV_ENV, DiagPsbUmaMode, RT_ALLOW_PSO_ENV, RT_BVH_TELEMETRY_ENV,

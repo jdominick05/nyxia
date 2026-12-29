@@ -171,6 +171,21 @@ pub(in crate::cmdlist) fn on_close(this: *mut c_void, rec: &Recording) {
     }
 }
 
+/// What an argument register holds, without its value unless that is a small number.
+pub(in crate::cmdlist) fn argument_shape(value: usize) -> String {
+    if value == 0 {
+        "null".to_owned()
+    } else if is_active_cmdlist(value as *const c_void) {
+        "command_list".to_owned()
+    } else if value < 0x1_0000 {
+        format!("small:{value}")
+    } else if pointer_kind(value).is_some() {
+        "readable_pointer".to_owned()
+    } else {
+        "other".to_owned()
+    }
+}
+
 /// An argument register: an integer, or where a pointer leads and the first dwords there.
 pub(in crate::cmdlist) fn describe_argument(value: usize) -> String {
     let Some(kind) = pointer_kind(value) else {

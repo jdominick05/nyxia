@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use super::pso_lifecycle::{PsoLifecycleCounters, PsoLifecycleSnapshot};
 use super::{d3d12_trace_enabled, take_saturating_trace_budget};
+use crate::cmdlist::XBOX_CMDLIST_PRE_HEAPS_SLOT_COUNT;
 
 /// Hard upper bound on in-memory distinct shader digest sets tracked for mesh/amplification PSOs.
 pub const MAX_MESH_PSO_HASH_SET_LEN: usize = 65_536;
@@ -134,6 +135,26 @@ pub struct GpuExecutionMilestones {
     /// CPU microseconds spent, including the promotion copy wait. (`#1157`)
     pub diag_shadow_submit_scan_cpu_us: AtomicU64,
     pub rt_stage_gated_dispatches_skipped: AtomicU64,
+    /// Calls to each Xbox-origin command-list slot `27..=31`, in slot order. What these
+    /// slots do is not identified, so a call records nothing.
+    pub xbox_pre_heaps_slot_calls: [AtomicU64; XBOX_CMDLIST_PRE_HEAPS_SLOT_COUNT],
+    /// Root constant calls that carried more words than their parameter holds.
+    pub root_constants_truncated: AtomicU64,
+    /// Root constant calls made before a root signature was set for that bind point.
+    pub root_constants_no_root_signature: AtomicU64,
+    /// Root constant calls whose index names no root constants parameter.
+    pub root_constants_no_parameter: AtomicU64,
+    /// Root constant calls to a parameter of zero or too many dwords.
+    pub root_constants_parameter_size: AtomicU64,
+    /// Root constant calls that carried no words.
+    pub root_constants_empty: AtomicU64,
+    /// Root constant calls whose offset is at or past the end of the parameter.
+    pub root_constants_offset_past_end: AtomicU64,
+    /// Root constant calls with a null source pointer.
+    pub root_constants_null_source: AtomicU64,
+    /// `ExecuteBundle` calls on Windows-origin lists, which are not executed. Xbox-origin
+    /// lists are not covered: which of their slots takes the call is not identified.
+    pub windows_execute_bundle_calls: AtomicU64,
     pub pso_stream_rejects: AtomicU64,
     pub pso_stream_rejects_mesh_stage: AtomicU64,
     pub pso_stream_rejects_mesh_only: AtomicU64,
@@ -225,6 +246,15 @@ pub struct GpuExecutionMilestonesSnapshot {
     /// CPU microseconds spent, including the promotion copy wait. (`#1157`)
     pub diag_shadow_submit_scan_cpu_us: u64,
     pub rt_stage_gated_dispatches_skipped: u64,
+    pub xbox_pre_heaps_slot_calls: [u64; XBOX_CMDLIST_PRE_HEAPS_SLOT_COUNT],
+    pub root_constants_truncated: u64,
+    pub root_constants_no_root_signature: u64,
+    pub root_constants_no_parameter: u64,
+    pub root_constants_parameter_size: u64,
+    pub root_constants_empty: u64,
+    pub root_constants_offset_past_end: u64,
+    pub root_constants_null_source: u64,
+    pub windows_execute_bundle_calls: u64,
     pub pso_stream_rejects: u64,
     pub pso_stream_rejects_mesh_stage: u64,
     pub pso_stream_rejects_mesh_only: u64,
@@ -406,6 +436,43 @@ impl GpuExecutionMilestonesSnapshot {
             rt_stage_gated_dispatches_skipped: self
                 .rt_stage_gated_dispatches_skipped
                 .saturating_sub(baseline.rt_stage_gated_dispatches_skipped),
+            // One term per slot: `array::from_fn` cannot run in a constant function.
+            xbox_pre_heaps_slot_calls: [
+                self.xbox_pre_heaps_slot_calls[0]
+                    .saturating_sub(baseline.xbox_pre_heaps_slot_calls[0]),
+                self.xbox_pre_heaps_slot_calls[1]
+                    .saturating_sub(baseline.xbox_pre_heaps_slot_calls[1]),
+                self.xbox_pre_heaps_slot_calls[2]
+                    .saturating_sub(baseline.xbox_pre_heaps_slot_calls[2]),
+                self.xbox_pre_heaps_slot_calls[3]
+                    .saturating_sub(baseline.xbox_pre_heaps_slot_calls[3]),
+                self.xbox_pre_heaps_slot_calls[4]
+                    .saturating_sub(baseline.xbox_pre_heaps_slot_calls[4]),
+            ],
+            root_constants_truncated: self
+                .root_constants_truncated
+                .saturating_sub(baseline.root_constants_truncated),
+            root_constants_no_root_signature: self
+                .root_constants_no_root_signature
+                .saturating_sub(baseline.root_constants_no_root_signature),
+            root_constants_no_parameter: self
+                .root_constants_no_parameter
+                .saturating_sub(baseline.root_constants_no_parameter),
+            root_constants_parameter_size: self
+                .root_constants_parameter_size
+                .saturating_sub(baseline.root_constants_parameter_size),
+            root_constants_empty: self
+                .root_constants_empty
+                .saturating_sub(baseline.root_constants_empty),
+            root_constants_offset_past_end: self
+                .root_constants_offset_past_end
+                .saturating_sub(baseline.root_constants_offset_past_end),
+            root_constants_null_source: self
+                .root_constants_null_source
+                .saturating_sub(baseline.root_constants_null_source),
+            windows_execute_bundle_calls: self
+                .windows_execute_bundle_calls
+                .saturating_sub(baseline.windows_execute_bundle_calls),
             pso_stream_rejects: self
                 .pso_stream_rejects
                 .saturating_sub(baseline.pso_stream_rejects),
@@ -497,6 +564,16 @@ impl GpuExecutionMilestones {
             diag_shadow_submit_scan_bytes_allocated: AtomicU64::new(0),
             diag_shadow_submit_scan_cpu_us: AtomicU64::new(0),
             rt_stage_gated_dispatches_skipped: AtomicU64::new(0),
+            xbox_pre_heaps_slot_calls: [const { AtomicU64::new(0) };
+                XBOX_CMDLIST_PRE_HEAPS_SLOT_COUNT],
+            root_constants_truncated: AtomicU64::new(0),
+            root_constants_no_root_signature: AtomicU64::new(0),
+            root_constants_no_parameter: AtomicU64::new(0),
+            root_constants_parameter_size: AtomicU64::new(0),
+            root_constants_empty: AtomicU64::new(0),
+            root_constants_offset_past_end: AtomicU64::new(0),
+            root_constants_null_source: AtomicU64::new(0),
+            windows_execute_bundle_calls: AtomicU64::new(0),
             pso_stream_rejects: AtomicU64::new(0),
             pso_stream_rejects_mesh_stage: AtomicU64::new(0),
             pso_stream_rejects_mesh_only: AtomicU64::new(0),
@@ -614,6 +691,23 @@ impl GpuExecutionMilestones {
             rt_stage_gated_dispatches_skipped: self
                 .rt_stage_gated_dispatches_skipped
                 .load(Ordering::Acquire),
+            root_constants_truncated: self.root_constants_truncated.load(Ordering::Acquire),
+            root_constants_no_root_signature: self
+                .root_constants_no_root_signature
+                .load(Ordering::Acquire),
+            root_constants_no_parameter: self.root_constants_no_parameter.load(Ordering::Acquire),
+            root_constants_parameter_size: self
+                .root_constants_parameter_size
+                .load(Ordering::Acquire),
+            root_constants_empty: self.root_constants_empty.load(Ordering::Acquire),
+            root_constants_offset_past_end: self
+                .root_constants_offset_past_end
+                .load(Ordering::Acquire),
+            root_constants_null_source: self.root_constants_null_source.load(Ordering::Acquire),
+            windows_execute_bundle_calls: self.windows_execute_bundle_calls.load(Ordering::Acquire),
+            xbox_pre_heaps_slot_calls: std::array::from_fn(|i| {
+                self.xbox_pre_heaps_slot_calls[i].load(Ordering::Acquire)
+            }),
             pso_stream_rejects: self.pso_stream_rejects.load(Ordering::Acquire),
             pso_stream_rejects_mesh_stage: self
                 .pso_stream_rejects_mesh_stage
@@ -714,6 +808,21 @@ impl GpuExecutionMilestones {
             .store(0, Ordering::Release);
         self.rt_stage_gated_dispatches_skipped
             .store(0, Ordering::Release);
+        self.root_constants_truncated.store(0, Ordering::Release);
+        self.root_constants_no_root_signature
+            .store(0, Ordering::Release);
+        self.root_constants_no_parameter.store(0, Ordering::Release);
+        self.root_constants_parameter_size
+            .store(0, Ordering::Release);
+        self.root_constants_empty.store(0, Ordering::Release);
+        self.root_constants_offset_past_end
+            .store(0, Ordering::Release);
+        self.root_constants_null_source.store(0, Ordering::Release);
+        self.windows_execute_bundle_calls
+            .store(0, Ordering::Release);
+        for calls in &self.xbox_pre_heaps_slot_calls {
+            calls.store(0, Ordering::Release);
+        }
         self.pso_stream_rejects.store(0, Ordering::Release);
         self.pso_stream_rejects_mesh_stage
             .store(0, Ordering::Release);
@@ -734,6 +843,26 @@ impl GpuExecutionMilestones {
 }
 
 static GPU_MILESTONES: GpuExecutionMilestones = GpuExecutionMilestones::new();
+
+#[cfg(test)]
+thread_local! {
+    static THREAD_MILESTONES: GpuExecutionMilestones = const { GpuExecutionMilestones::new() };
+}
+
+/// Add `n` to a process-wide counter and, in tests, to the calling thread's own count of it, which
+/// tests running at the same time cannot change.
+fn count(pick: fn(&GpuExecutionMilestones) -> &AtomicU64, n: u64) {
+    pick(&GPU_MILESTONES).fetch_add(n, Ordering::Relaxed);
+    #[cfg(test)]
+    THREAD_MILESTONES.with(|own| pick(own).fetch_add(n, Ordering::Relaxed));
+}
+
+/// What the calling thread has added through [`count`]. Every other field is zero, so a test may
+/// read only counters recorded that way.
+#[cfg(test)]
+pub(crate) fn snapshot_thread_milestones() -> GpuExecutionMilestonesSnapshot {
+    THREAD_MILESTONES.with(GpuExecutionMilestones::snapshot)
+}
 
 static MESH_MS_HASHES: OnceLock<Mutex<HashSet<[u8; 32]>>> = OnceLock::new();
 static MESH_AS_HASHES: OnceLock<Mutex<HashSet<[u8; 32]>>> = OnceLock::new();
@@ -925,6 +1054,7 @@ pub fn record_presented_frame() {
     // Stored plus one so that zero means "nothing presented".
     LAST_PRESENT_MS.store(now.saturating_add(1), Ordering::Relaxed);
     crate::frame_cost::on_present();
+    crate::rt_control::shadow_late_pages::on_present();
 }
 
 static PRESENT_CLOCK: OnceLock<Instant> = OnceLock::new();
@@ -1039,9 +1169,7 @@ pub fn record_inline_va_draw_skipped() {
 
 /// Increment `unbounded_psb_bitcast_dispatches_skipped`.
 pub fn record_unbounded_psb_bitcast_dispatch_skipped() {
-    GPU_MILESTONES
-        .unbounded_psb_bitcast_dispatches_skipped
-        .fetch_add(1, Ordering::Relaxed);
+    count(|m| &m.unbounded_psb_bitcast_dispatches_skipped, 1);
 }
 
 /// Increment `unbounded_psb_bitcast_draws_skipped`.
@@ -1053,16 +1181,12 @@ pub fn record_unbounded_psb_bitcast_draw_skipped() {
 
 /// Increment `diag_psb_uma_admitted` (`#1009`).
 pub fn record_diag_psb_uma_admitted() {
-    GPU_MILESTONES
-        .diag_psb_uma_admitted
-        .fetch_add(1, Ordering::Relaxed);
+    count(|m| &m.diag_psb_uma_admitted, 1);
 }
 
 /// Increment `diag_psb_uma_rejected_unknown` (`#1009`).
 pub fn record_diag_psb_uma_rejected_unknown() {
-    GPU_MILESTONES
-        .diag_psb_uma_rejected_unknown
-        .fetch_add(1, Ordering::Relaxed);
+    count(|m| &m.diag_psb_uma_rejected_unknown, 1);
 }
 
 /// Increment `diag_psb_uma_gpu_faults` (`#1009`).
@@ -1074,78 +1198,59 @@ pub fn record_diag_psb_uma_gpu_fault() {
 
 /// Increment `diag_shadow_admitted` (`#1015`).
 pub fn record_diag_shadow_admitted() {
-    GPU_MILESTONES
-        .diag_shadow_admitted
-        .fetch_add(1, Ordering::Relaxed);
+    count(|m| &m.diag_shadow_admitted, 1);
 }
 
 /// Increment `diag_shadow_slabs_created` and add `bytes` to `diag_shadow_bytes_allocated` (`#1015`).
 pub fn record_diag_shadow_slab_created(bytes: u64) {
-    GPU_MILESTONES
-        .diag_shadow_slabs_created
-        .fetch_add(1, Ordering::Relaxed);
-    GPU_MILESTONES
-        .diag_shadow_bytes_allocated
-        .fetch_add(bytes, Ordering::Relaxed);
+    count(|m| &m.diag_shadow_slabs_created, 1);
+    count(|m| &m.diag_shadow_bytes_allocated, bytes);
 }
 
 /// Increment `diag_shadow_refreshes` (`#1015`).
 pub fn record_diag_shadow_refresh() {
-    GPU_MILESTONES
-        .diag_shadow_refreshes
-        .fetch_add(1, Ordering::Relaxed);
+    count(|m| &m.diag_shadow_refreshes, 1);
 }
 
 /// Add one submit-time Loop 3 scan's totals (`#1157`).
 pub fn record_diag_shadow_submit_scan(counts: &ShadowSubmitScanCounts) {
-    for (counter, value) in [
-        (&GPU_MILESTONES.diag_shadow_submit_scan_scans, counts.scans),
+    let totals: [(fn(&GpuExecutionMilestones) -> &AtomicU64, u64); 12] = [
+        (|m| &m.diag_shadow_submit_scan_scans, counts.scans),
         (
-            &GPU_MILESTONES.diag_shadow_submit_scan_addresses_found,
+            |m| &m.diag_shadow_submit_scan_addresses_found,
             counts.addresses_found,
         ),
         (
-            &GPU_MILESTONES.diag_shadow_submit_scan_ranges_promoted,
+            |m| &m.diag_shadow_submit_scan_ranges_promoted,
             counts.ranges_promoted,
         ),
         (
-            &GPU_MILESTONES.diag_shadow_submit_scan_lists_replayed,
+            |m| &m.diag_shadow_submit_scan_lists_replayed,
             counts.lists_replayed,
         ),
+        (|m| &m.diag_shadow_submit_scan_still_zero, counts.still_zero),
+        (|m| &m.diag_shadow_submit_scan_refusals, counts.refusals),
         (
-            &GPU_MILESTONES.diag_shadow_submit_scan_still_zero,
-            counts.still_zero,
-        ),
-        (
-            &GPU_MILESTONES.diag_shadow_submit_scan_refusals,
-            counts.refusals,
-        ),
-        (
-            &GPU_MILESTONES.diag_shadow_submit_scan_memory_refusals,
+            |m| &m.diag_shadow_submit_scan_memory_refusals,
             counts.memory_refusals,
         ),
         (
-            &GPU_MILESTONES.diag_shadow_submit_scan_stale_lists,
+            |m| &m.diag_shadow_submit_scan_stale_lists,
             counts.stale_lists,
         ),
         (
-            &GPU_MILESTONES.diag_shadow_submit_scan_records_dropped,
+            |m| &m.diag_shadow_submit_scan_records_dropped,
             counts.records_dropped,
         ),
+        (|m| &m.diag_shadow_submit_scan_failures, counts.failures),
         (
-            &GPU_MILESTONES.diag_shadow_submit_scan_failures,
-            counts.failures,
-        ),
-        (
-            &GPU_MILESTONES.diag_shadow_submit_scan_bytes_allocated,
+            |m| &m.diag_shadow_submit_scan_bytes_allocated,
             counts.bytes_allocated,
         ),
-        (
-            &GPU_MILESTONES.diag_shadow_submit_scan_cpu_us,
-            counts.cpu_us,
-        ),
-    ] {
-        counter.fetch_add(value, Ordering::Relaxed);
+        (|m| &m.diag_shadow_submit_scan_cpu_us, counts.cpu_us),
+    ];
+    for (counter, value) in totals {
+        count(counter, value);
     }
 }
 
@@ -1159,17 +1264,13 @@ pub fn record_diag_shadow_submit_scan_dropped() {
 
 /// Increment `diag_shadow_overshoot_writes` (`#1015`, synthetic bounded verification only).
 pub fn record_diag_shadow_overshoot_write() {
-    GPU_MILESTONES
-        .diag_shadow_overshoot_writes
-        .fetch_add(1, Ordering::Relaxed);
+    count(|m| &m.diag_shadow_overshoot_writes, 1);
 }
 
 /// Record one immediate shadow initial-fill GPU submission and its wall-clock duration in
 /// microseconds (`#1046`).
 pub fn record_diag_shadow_initial_fill(elapsed_us: u64) {
-    GPU_MILESTONES
-        .diag_shadow_initial_fill_submits
-        .fetch_add(1, Ordering::Relaxed);
+    count(|m| &m.diag_shadow_initial_fill_submits, 1);
     GPU_MILESTONES
         .diag_shadow_initial_fill_us_total
         .fetch_add(elapsed_us, Ordering::Relaxed);
@@ -1180,22 +1281,81 @@ pub fn record_diag_shadow_initial_fill(elapsed_us: u64) {
 
 /// Increment `diag_shadow_copy_src_shadow_hits` (`#1062`).
 pub fn record_diag_shadow_copy_src_shadow_hit() {
-    GPU_MILESTONES
-        .diag_shadow_copy_src_shadow_hits
-        .fetch_add(1, Ordering::Relaxed);
+    count(|m| &m.diag_shadow_copy_src_shadow_hits, 1);
 }
 
 /// Increment `diag_shadow_copy_src_guest_fallbacks` (`#1062`).
 pub fn record_diag_shadow_copy_src_guest_fallback() {
-    GPU_MILESTONES
-        .diag_shadow_copy_src_guest_fallbacks
-        .fetch_add(1, Ordering::Relaxed);
+    count(|m| &m.diag_shadow_copy_src_guest_fallbacks, 1);
 }
 
 /// Increment `diag_shadow_copy_hybrid_splits` (`#1064`).
 pub fn record_diag_shadow_copy_hybrid_split() {
+    count(|m| &m.diag_shadow_copy_hybrid_splits, 1);
+}
+
+/// Why a `Set*Root32BitConstant(s)` call did not write all of its words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RootConstantShortfall {
+    /// More words than the parameter holds: the words that fit were written.
+    Truncated,
+    /// No root signature was set for that bind point.
+    NoRootSignature,
+    /// The index names no root constants parameter of the signature.
+    NoParameter,
+    /// The parameter's dword count is zero or over the host limit.
+    ParameterSize,
+    /// The call carried no words.
+    Empty,
+    /// The destination offset is at or past the end of the parameter.
+    OffsetPastEnd,
+    /// The source pointer is null.
+    NullSource,
+}
+
+/// Count one root constant call that wrote fewer words than it carried.
+pub fn record_root_constant_shortfall(why: RootConstantShortfall) {
+    let counters = &GPU_MILESTONES;
+    let counter = match why {
+        RootConstantShortfall::Truncated => &counters.root_constants_truncated,
+        RootConstantShortfall::NoRootSignature => &counters.root_constants_no_root_signature,
+        RootConstantShortfall::NoParameter => &counters.root_constants_no_parameter,
+        RootConstantShortfall::ParameterSize => &counters.root_constants_parameter_size,
+        RootConstantShortfall::Empty => &counters.root_constants_empty,
+        RootConstantShortfall::OffsetPastEnd => &counters.root_constants_offset_past_end,
+        RootConstantShortfall::NullSource => &counters.root_constants_null_source,
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
+impl GpuExecutionMilestones {
+    /// Count one call of the Xbox slot `index` places after slot 27. True for the first one.
+    pub fn record_xbox_pre_heaps_slot_call(&self, index: usize) -> bool {
+        self.xbox_pre_heaps_slot_calls
+            .get(index)
+            .is_some_and(|calls| calls.fetch_add(1, Ordering::Relaxed) == 0)
+    }
+}
+
+/// Count one call of an Xbox pre-`SetDescriptorHeaps` slot. True for the first one.
+pub fn record_xbox_pre_heaps_slot_call(index: usize) -> bool {
+    GPU_MILESTONES.record_xbox_pre_heaps_slot_call(index)
+}
+
+/// The shutdown line for the calls of Xbox slots `27..=31`, zeros included.
+#[must_use]
+pub fn format_xbox_pre_heaps_slot_calls(calls: [u64; XBOX_CMDLIST_PRE_HEAPS_SLOT_COUNT]) -> String {
+    let [a, b, c, d, e] = calls;
+    format!(
+        "[nyxia-d3d12] xbox_pre_heaps_slot_calls slot27={a} slot28={b} slot29={c} slot30={d} \
+         slot31={e}"
+    )
+}
+
+/// Count one `ExecuteBundle` call on a Windows-origin list.
+pub fn record_windows_execute_bundle_call() {
     GPU_MILESTONES
-        .diag_shadow_copy_hybrid_splits
+        .windows_execute_bundle_calls
         .fetch_add(1, Ordering::Relaxed);
 }
 

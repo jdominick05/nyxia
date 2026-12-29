@@ -14,6 +14,7 @@ use crate::heap::{BufferViewMeta, CpuDescriptorSlot, HeapEntry};
 use crate::queue::ScratchBufferReaper;
 
 use super::owner::{ShadowArenaEntry, ShadowArenaOwner};
+use super::ownership::NEAR_PAGES;
 use super::ownership::{PromoteMode, RangeClassification};
 use super::walk::modified_subpages;
 
@@ -767,28 +768,42 @@ impl ShadowArenaOwner {
             state.entries.values().cloned().collect()
         };
         let mut total_invalidated_subpages = 0u64;
+        let diag = crate::rt_control::rt_diag_validate_env_enabled();
+        let started = diag.then(std::time::Instant::now);
+        let mut walk = crate::rt_control::shadow_late_pages::Walk::default();
         for entry in entries {
-            let tracked = {
-                let map = entry.ownership.lock().unwrap_or_else(|p| p.into_inner());
-                map.snapshot_tracked_subpages()
+            let (tracked, far_cycle) = {
+                let mut map = entry.ownership.lock().unwrap_or_else(|p| p.into_inner());
+                map.snapshot_walk_subpages()
             };
             if tracked.is_empty() {
                 continue;
             }
+            walk.read_something = true;
             for &(sub_start, sub_end, _) in &tracked {
                 hashed_bytes = hashed_bytes.saturating_add(sub_end.saturating_sub(sub_start));
             }
             let modified = modified_subpages(&self.core, entry.guest_base, &tracked);
-            if modified.is_empty() {
+            if modified.is_empty() && !diag {
                 continue;
             }
             let inv = {
                 let mut map = entry.ownership.lock().unwrap_or_else(|p| p.into_inner());
+                if diag {
+                    let (late, longest) = map.pages_past(&modified, NEAR_PAGES);
+                    walk.late_pages += late;
+                    walk.longest_range = walk.longest_range.max(longest);
+                    walk.far_cycle = walk.far_cycle.max(far_cycle);
+                }
                 map.apply_modified_subpages(&modified)
             };
             total_invalidated_subpages = total_invalidated_subpages.saturating_add(inv);
         }
         crate::frame_cost::add_shadow_bytes_hashed(hashed_bytes);
+        if let Some(started) = started.filter(|_| walk.read_something) {
+            walk.took = started.elapsed();
+            crate::rt_control::shadow_late_pages::note_walk(&walk);
+        }
         if total_invalidated_subpages > 0 {
             self.core
                 .coherent_page_invalidations

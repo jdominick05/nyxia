@@ -14,6 +14,7 @@ use crate::rt_control::tests::TimestampTestHost;
 fn enabled_session(gpu: bool) -> (Disable, MutexGuard<'static, ()>) {
     static TURN: Mutex<()> = Mutex::new(());
     let guard = TURN.lock().unwrap_or_else(|p| p.into_inner());
+    IN_TEST_SESSION.set(true);
     configure(1, gpu);
     // `Disable` drops first, while the turn is still held.
     (Disable, guard)
@@ -24,6 +25,7 @@ struct Disable;
 impl Drop for Disable {
     fn drop(&mut self) {
         configure(0, false);
+        IN_TEST_SESSION.set(false);
     }
 }
 
@@ -48,6 +50,15 @@ fn assert_adds_up(frame: &SlowFrame) {
         "parts {sum} of frame {} ms",
         frame.ms
     );
+}
+
+#[test]
+fn a_present_outside_the_test_session_does_not_move_its_frame() {
+    let _on = enabled_session(false);
+    let frame = current_frame();
+    // What a test of the queue or the swap chain does while this one runs.
+    std::thread::spawn(on_present).join().expect("present");
+    assert_eq!(current_frame(), frame);
 }
 
 #[test]
@@ -205,6 +216,29 @@ fn a_shadow_walk_is_charged_to_shadow_reconcile_and_not_left_unexplained() {
         "{}",
         frame.shadow_mb_hashed
     );
+}
+
+#[test]
+fn descriptor_scans_are_reported_for_the_frame_they_ran_in() {
+    let _on = enabled_session(false);
+    let mut session = Session::new();
+    close(&mut session);
+    add_descriptor_submission();
+    add_descriptor_scan(1000, Duration::from_millis(3), None);
+    add_descriptor_slot_results(3, 2, 1);
+    pause();
+    let frame = close(&mut session).expect("slow");
+    // Other tests may scan while accounting is on, so these are lower bounds.
+    let scans = frame.descriptors;
+    assert!(scans.submissions >= 1 && scans.slots >= 1000, "{scans:?}");
+    assert!(scans.ms >= 3.0 && scans.cpu_ms >= 3.0, "{scans:?}");
+    assert!(
+        scans.mirrored_slots >= 3 && scans.cleared_slots >= 2 && scans.left_slots >= 1,
+        "{scans:?}"
+    );
+    let line = format_slow_frame(&frame);
+    assert!(line.contains(" desc_submissions="), "{line}");
+    assert!(line.contains(" desc_scan_cpu_ms="), "{line}");
 }
 
 #[test]
@@ -518,7 +552,10 @@ fn translating_and_waiting_for_a_translation_are_kept_apart() {
     let (started, listening) = std::sync::mpsc::channel();
     let leader = {
         let cache = Arc::clone(&cache);
-        std::thread::spawn(move || translate(Some(started), &cache))
+        std::thread::spawn(move || {
+            IN_TEST_SESSION.set(true);
+            translate(Some(started), &cache);
+        })
     };
     listening.recv().expect("the leader is translating");
     translate(None, &cache);
@@ -527,4 +564,29 @@ fn translating_and_waiting_for_a_translation_are_kept_apart() {
     assert!(ms(&frame, Category::TranslateWait) >= 20.0);
     assert_eq!(ms(&frame, Category::Translate), 0.0);
     assert!(frame.other[Category::Translate as usize] >= 40.0);
+}
+
+#[test]
+fn a_frame_counts_the_lists_it_creates_and_begins_again() {
+    use gantry_host_api::HostGpu;
+    use gantry_host_api::command::{CommandListKind, SubmitDesc};
+
+    let _on = enabled_session(false);
+    let mut session = Session::new();
+    close(&mut session);
+    let host =
+        crate::SessionHostGpu::new(std::sync::Arc::new(gantry_host_api::mock::MockHost::new()));
+    let list = host
+        .create_command_list(CommandListKind::Graphics)
+        .expect("list");
+    host.begin_command_list(list).expect("begin");
+    host.end_command_list(list).expect("end");
+    host.submit(&SubmitDesc::new(&[list])).expect("submit");
+    host.begin_command_list(list).expect("begin again");
+    sleep(Duration::from_millis(5));
+
+    let frame = close(&mut session).expect("slow");
+    // Other tests create lists too while accounting is on.
+    assert!(frame.lists_created >= 1, "{}", frame.lists_created);
+    assert!(frame.lists_rebegun >= 1, "{}", frame.lists_rebegun);
 }

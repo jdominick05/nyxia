@@ -6,14 +6,14 @@
 //! (`vkDestroyDevice`) on every exit path — even if guest code leaks D3D12 COM
 //! objects that hold `Arc<SessionHostGpu>` references.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(doc)]
 use gantry_host_api::MappedRange;
 use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features};
-use gantry_host_api::{BufferId, FenceId, GpuError, GpuResult, HostGpu, HostToken};
+use gantry_host_api::{BufferId, CommandListId, FenceId, GpuError, GpuResult, HostGpu, HostToken};
 
 mod counters;
 mod host_gpu_impl;
@@ -82,6 +82,8 @@ pub struct SessionHostGpu {
     session_token: HostToken,
     active_mappings: Mutex<HashMap<MappingKey, ActiveMapping>>,
     resources: Mutex<ResourceTracker>,
+    /// Lists submitted since their last begin, to count the begins that may need a new pool.
+    submitted_lists: Mutex<HashSet<CommandListId>>,
     pipeline_creations: Arc<AtomicU64>,
     in_flight_compiles: Arc<AtomicU64>,
     /// Print a line when a call is refused after shutdown (diagnostic runs only).
@@ -109,6 +111,7 @@ impl SessionHostGpu {
             session_token,
             active_mappings: Mutex::new(HashMap::new()),
             resources: Mutex::new(ResourceTracker::default()),
+            submitted_lists: Mutex::default(),
             pipeline_creations: Arc::new(AtomicU64::new(0)),
             in_flight_compiles: Arc::new(AtomicU64::new(0)),
             log_closed_calls: AtomicBool::new(
@@ -292,6 +295,12 @@ impl SessionHostGpu {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .len()
+    }
+
+    fn submitted_lists(&self) -> std::sync::MutexGuard<'_, HashSet<CommandListId>> {
+        self.submitted_lists
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
     }
 
     fn inner_arc(&self) -> Option<Arc<dyn HostGpu>> {
