@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use gantry_host_api::HostGpu;
+use gantry_host_api::{GpuError, HostGpu};
 use gantry_host_api::command::{LoadOp, Offset3, ScissorRect};
 use gantry_host_api::resource::{Format, ResourceState};
 use gantry_host_api::swapchain::{PresentMode, SurfaceTarget};
@@ -1103,4 +1103,31 @@ fn vk_mesh_overlay_compositor_blends_premultiplied_alpha_with_zero_validation_er
         val_before,
         "live Vulkan mesh overlay compositor produced validation errors"
     );
+}
+
+#[test]
+fn a_rebuilt_compositor_logs_its_next_failure_again() {
+    let host = StubSwapchainHost::new(true);
+    let presenter = NativeSwapchainPresenter::new(
+        host.clone(),
+        SurfaceTarget::win32(0x1000, 0x2000),
+        1280,
+        720,
+        PresentMode::Fifo,
+    )
+    .expect("create presenter");
+    presenter.overlay_failed("test", &GpuError::OutOfMemory);
+    assert!(!presenter.overlay_compositor_ready());
+    assert!(presenter.overlay_failure_logged.load(Ordering::Acquire));
+
+    *host.next_resize_format.lock().unwrap() = Some(Format::R8G8B8A8Unorm);
+    presenter.request_resize(640, 360);
+    let src = make_src_tex(&host, 640, 360, Format::R8G8B8A8Unorm, true);
+    presenter
+        .present_texture(src, 640, 360, Format::R8G8B8A8Unorm, ResourceState::Common)
+        .expect("present after a resize to another format");
+
+    assert!(presenter.overlay_compositor_ready());
+    assert!(!presenter.overlay_failure_logged.load(Ordering::Acquire));
+    host.destroy_texture(src);
 }

@@ -441,6 +441,9 @@ fn readback_reason() -> &'static Mutex<Option<&'static str>> {
 }
 
 /// Charge copying the frame being presented back to the CPU, and remember why it was needed.
+///
+/// The reason is kept per process, not per presenter: with several title windows a frame line can
+/// name the reason another window had.
 pub(crate) fn readback(reason: &'static str) -> Scope {
     if enabled() {
         *lock(readback_reason()) = Some(reason);
