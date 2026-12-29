@@ -773,6 +773,11 @@ pub(crate) struct BvhRaysSummary {
     pub(crate) first_node_owner_unmapped: u32,
     /// Recorded steps per ray to the number of rays with that many.
     pub(crate) steps_histogram: std::collections::BTreeMap<u32, u32>,
+    /// Hit children of the sampled box tests by raw pointer tag, zero pointers apart.
+    pub(crate) hit_child_tags: [u32; 8],
+    pub(crate) hit_child_zero: u32,
+    /// What rays did after their first hit on a child that is not a box or a triangle.
+    pub(crate) after_leaf: std::collections::BTreeMap<String, u32>,
     pub(crate) unrewritten_bvh_modules: u64,
 }
 
@@ -802,6 +807,13 @@ impl BvhRaysSummary {
             first_node_owner_shadow: s.first_node_owner_shadow,
             first_node_owner_unmapped: s.first_node_owner_unmapped,
             steps_histogram: s.steps_histogram,
+            hit_child_tags: s.hit_child_tags,
+            hit_child_zero: s.hit_child_zero,
+            after_leaf: s
+                .after_leaf
+                .into_iter()
+                .map(|(outcome, rays)| (outcome.to_string(), rays))
+                .collect(),
             unrewritten_bvh_modules: s.unrewritten_bvh_modules,
         }
     }

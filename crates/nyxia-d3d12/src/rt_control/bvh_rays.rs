@@ -7,7 +7,7 @@
 //! again, with a stride taken from how many invocations asked the first time, and then once more
 //! after every sampled traversal batch of the capture, so that several shaders get rays.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, MutexGuard, PoisonError, Weak};
@@ -248,6 +248,117 @@ fn zero_extent(step: &Step) -> bool {
     step.extent.is_nan() || step.extent <= 0.0
 }
 
+/// What a box test returns for a child it missed or that is unused.
+const NO_CHILD: u32 = u32::MAX;
+
+/// The child pointers a step's box test returned as hit; none for other node types.
+fn hit_children(step: &Step) -> impl Iterator<Item = u32> {
+    matches!(step.node_type, 4 | 5)
+        .then_some(step.result)
+        .into_iter()
+        .flatten()
+        .filter(|&child| child != NO_CHILD)
+}
+
+/// A hit child that a traversal cannot treat as a box or a triangle: tag 6 or 7, or a zero
+/// pointer. Gantry's `box_hit_child_other` counts tag 7 and zero pointers together.
+const fn is_leaf_child(child: u32) -> bool {
+    child == 0 || matches!(child & 7, 6 | 7)
+}
+
+/// Add the hit children of `steps` to the counts by raw tag; zero pointers are counted apart.
+fn count_hit_children(steps: &[Step], by_tag: &mut [u32; 8], zero: &mut u32) {
+    for child in steps.iter().flat_map(hit_children) {
+        if child == 0 {
+            *zero += 1;
+        } else {
+            by_tag[(child & 7) as usize] += 1;
+        }
+    }
+}
+
+/// What a ray did after its first box test that hit a leaf child (see [`is_leaf_child`]). Only
+/// intersections are recorded, so this is read from the steps that follow, taking the shader to
+/// test box children with the pointers it was given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AfterLeaf {
+    /// This later step was given a leaf child to test.
+    Resubmitted(usize),
+    /// This later step has another origin, direction or descriptor: the shader went on with a
+    /// transformed or a new ray.
+    RayChanged(usize),
+    /// This later step of the same ray was given a node that no earlier step returned.
+    Unlisted(usize),
+    /// Later steps only tested nodes that box tests had returned: the leaf was passed over.
+    PassedOver,
+    /// No later step.
+    Ended,
+    /// Nothing of the above before the end of a record that is full or has torn steps.
+    Cut,
+}
+
+impl AfterLeaf {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Resubmitted(_) => "resubmitted",
+            Self::RayChanged(_) => "ray_changed",
+            Self::Unlisted(_) => "unlisted",
+            Self::PassedOver => "passed_over",
+            Self::Ended => "ended",
+            Self::Cut => "cut",
+        }
+    }
+
+    const fn next_step(self) -> Option<usize> {
+        match self {
+            Self::Resubmitted(at) | Self::RayChanged(at) | Self::Unlisted(at) => Some(at),
+            Self::PassedOver | Self::Ended | Self::Cut => None,
+        }
+    }
+}
+
+fn same_ray(a: &Step, b: &Step) -> bool {
+    let bits = |v: [f32; 3]| v.map(f32::to_bits);
+    bits(a.origin) == bits(b.origin)
+        && bits(a.direction) == bits(b.direction)
+        && a.descriptor == b.descriptor
+}
+
+/// The index of the first step that hit a leaf child, and what the ray did after it.
+pub(crate) fn after_leaf(record: &BvhRayRecord) -> Option<(usize, AfterLeaf)> {
+    let steps = &record.steps;
+    let at = steps
+        .iter()
+        .position(|step| hit_children(step).any(is_leaf_child))?;
+    let mut listed: BTreeSet<u64> = steps[..=at]
+        .iter()
+        .flat_map(hit_children)
+        .map(u64::from)
+        .chain(steps.first().map(|s| s.node_pointer))
+        .collect();
+    for (next, step) in steps.iter().enumerate().skip(at + 1) {
+        let leaf = u32::try_from(step.node_pointer).is_ok_and(is_leaf_child);
+        if leaf && listed.contains(&step.node_pointer) {
+            return Some((at, AfterLeaf::Resubmitted(next)));
+        }
+        if !same_ray(step, &steps[at]) {
+            return Some((at, AfterLeaf::RayChanged(next)));
+        }
+        if !listed.contains(&step.node_pointer) {
+            return Some((at, AfterLeaf::Unlisted(next)));
+        }
+        listed.extend(hit_children(step).map(u64::from));
+    }
+    let outcome = if steps.len() >= layout::MAX_STEPS as usize || !record.torn.is_empty() {
+        AfterLeaf::Cut
+    } else if steps.len() > at + 1 {
+        AfterLeaf::PassedOver
+    } else {
+        AfterLeaf::Ended
+    };
+    Some((at, outcome))
+}
+
 /// The log line of one ray.
 pub(crate) fn format_ray_line(record: &BvhRayRecord) -> String {
     let tag = record.shader_tag();
@@ -267,6 +378,24 @@ pub(crate) fn format_ray_line(record: &BvhRayRecord) -> String {
         return line;
     };
     let triple = |v: [f32; 3]| format!("({},{},{})", v[0], v[1], v[2]);
+    let (mut by_tag, mut zero) = ([0u32; 8], 0);
+    count_hit_children(&record.steps, &mut by_tag, &mut zero);
+    let _ = write!(line, " hit_tags={by_tag:?} hit_zero={zero}");
+    if let Some((at, outcome)) = after_leaf(record) {
+        let _ = write!(
+            line,
+            " after_leaf=step{}:{}",
+            record.steps[at].step,
+            outcome.name()
+        );
+        if let Some(next) = outcome.next_step().map(|n| &record.steps[n]) {
+            let _ = write!(
+                line,
+                "@{}:0x{:x}:flags=0x{:x}",
+                next.step, next.node_pointer, next.flags
+            );
+        }
+    }
     let _ = write!(
         line,
         " origin={} dir={} extent={} base=0x{:x} first_node_owner={} root={} path=[",
@@ -327,6 +456,14 @@ pub struct BvhRaySummary {
     pub first_node_owner_unmapped: u32,
     /// Recorded steps per ray to the number of rays with that many.
     pub steps_histogram: BTreeMap<u32, u32>,
+    /// Hit children returned by the sampled box tests, by the raw tag in the pointer's low bits.
+    pub hit_child_tags: [u32; 8],
+    /// Hit children whose pointer is zero, not counted in `hit_child_tags`.
+    pub hit_child_zero: u32,
+    /// What rays did after their first hit on a child that is not a box or a triangle
+    /// (`resubmitted`, `ray_changed`, `unlisted`, `passed_over`, `ended` or `cut`), to the number
+    /// of rays.
+    pub after_leaf: BTreeMap<&'static str, u32>,
     pub unrewritten_bvh_modules: u64,
     /// `no_rays`, `yes`, `some_bad` or `no`.
     pub rays_plausible: &'static str,
@@ -351,7 +488,7 @@ pub(crate) fn summarize(
         ..BvhRaySummary::default()
     };
     let mut pointers = BTreeMap::<u64, u32>::new();
-    let mut bases = std::collections::BTreeSet::new();
+    let mut bases = BTreeSet::new();
     let (mut bad_rays, mut present) = (0u32, 0u32);
     for record in records {
         s.torn_steps += count(record.torn.len());
@@ -363,6 +500,10 @@ pub(crate) fn summarize(
         *s.steps_histogram
             .entry(count(record.steps.len()))
             .or_default() += 1;
+        count_hit_children(&record.steps, &mut s.hit_child_tags, &mut s.hit_child_zero);
+        if let Some((_, outcome)) = after_leaf(record) {
+            *s.after_leaf.entry(outcome.name()).or_default() += 1;
+        }
         s.bad_direction += u32::from(bad_direction(first));
         s.zero_extent += u32::from(zero_extent(first));
         bad_rays += u32::from(bad_direction(first) || zero_extent(first));
@@ -1048,6 +1189,70 @@ mod tests {
             relate_to_roots(0x800, 0x880, &[]),
             RootRelation::NoRootsKnown
         );
+    }
+
+    /// A ray whose root box returns `children`, followed by tests of `then`.
+    fn ray_with_children(children: [u32; 4], then: &[u64]) -> BvhRayRecord {
+        let mut root = step(0x5, 0x9_0000_0000);
+        root.result = children;
+        let mut steps = vec![root];
+        for (n, &pointer) in (1u32..).zip(then) {
+            let mut next = step(pointer, 0x9_0000_0000);
+            next.step = n;
+            next.node_type = (pointer & 7) as u32;
+            next.result = [NO_CHILD; 4];
+            steps.push(next);
+        }
+        record(steps, RootRelation::NoRootsKnown)
+    }
+
+    #[test]
+    fn a_ray_tells_what_it_did_after_hitting_a_leaf_child() {
+        // A box, a tag 6 and a tag 7 child.
+        let children = [0x44, 0x86, 0xC7, NO_CHILD];
+        for (then, expected) in [
+            (&[][..], AfterLeaf::Ended),
+            (&[0xC7], AfterLeaf::Resubmitted(1)),
+            (&[0x44, 0x86], AfterLeaf::Resubmitted(2)),
+            (&[0x44], AfterLeaf::PassedOver),
+            (&[0x44, 0x1005], AfterLeaf::Unlisted(2)),
+        ] {
+            let ray = ray_with_children(children, then);
+            assert_eq!(after_leaf(&ray), Some((0, expected)), "{then:?}");
+        }
+        let mut transformed = ray_with_children(children, &[0x5]);
+        transformed.steps[1].origin = [9.0, 0.0, 0.0];
+        assert_eq!(
+            after_leaf(&transformed),
+            Some((0, AfterLeaf::RayChanged(1)))
+        );
+        let full = ray_with_children(children, &[0x44; 31]);
+        assert_eq!(after_leaf(&full), Some((0, AfterLeaf::Cut)));
+        let mut torn = ray_with_children(children, &[]);
+        torn.torn = vec![1];
+        assert_eq!(after_leaf(&torn), Some((0, AfterLeaf::Cut)));
+
+        // Boxes, triangles and unused slots are not leaf children, a zero pointer is one, and a
+        // triangle's result is not read as child pointers.
+        let boxes = ray_with_children([0x44, 0x85, 0xC1, NO_CHILD], &[0x44]);
+        assert_eq!(after_leaf(&boxes), None);
+        let zeroed = ray_with_children([0, 0, NO_CHILD, NO_CHILD], &[]);
+        assert_eq!(after_leaf(&zeroed), Some((0, AfterLeaf::Ended)));
+        let mut triangle = ray_with_children([0xC7; 4], &[]);
+        triangle.steps[0].node_type = 0;
+        assert_eq!(after_leaf(&triangle), None);
+
+        let line = format_ray_line(&ray_with_children(children, &[0xC7]));
+        for part in [
+            "hit_tags=[0, 0, 0, 0, 1, 0, 1, 1] hit_zero=0",
+            "after_leaf=step0:resubmitted@1:0xc7:flags=0x0",
+        ] {
+            assert!(line.contains(part), "{part} in {line}");
+        }
+        let s = summarize(&[zeroed, ray_with_children(children, &[])], 0, 0, 0);
+        assert_eq!(s.hit_child_tags, [0, 0, 0, 0, 1, 0, 1, 1]);
+        assert_eq!(s.hit_child_zero, 2);
+        assert_eq!(s.after_leaf, BTreeMap::from([("ended", 2)]));
     }
 
     #[test]
