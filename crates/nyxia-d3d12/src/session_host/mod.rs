@@ -37,10 +37,13 @@ pub use counters::{ResourceCounterSnapshot, SessionHostResourceStats};
 pub(crate) fn refused_by_closed_session(host: &dyn HostGpu, error: &GpuError) -> bool {
     matches!(error, GpuError::DeviceLost)
         && matches!(
-            host.fence_value(FenceId::new(u32::MAX, u32::MAX)),
+            host.fence_value(CLOSED_PROBE_FENCE),
             Err(GpuError::DeviceLost)
         )
 }
+
+/// A fence no host creates. Asking a closed session about it is not worth one of its lines.
+const CLOSED_PROBE_FENCE: FenceId = FenceId::new(u32::MAX, u32::MAX);
 
 /// Most `session_host closed` lines printed per session.
 const MAX_CLOSED_CALL_LINES: u64 = 8;
@@ -89,8 +92,6 @@ pub struct SessionHostGpu {
     submitted_lists: Mutex<HashSet<CommandListId>>,
     pipeline_creations: Arc<AtomicU64>,
     in_flight_compiles: Arc<AtomicU64>,
-    /// Print a line when a call is refused after shutdown (diagnostic runs only).
-    log_closed_calls: AtomicBool,
     refused_after_close: AtomicU64,
     /// Created on first use when GPU frame timing is on.
     gpu_timer: OnceLock<Arc<GpuTimer>>,
@@ -117,11 +118,6 @@ impl SessionHostGpu {
             submitted_lists: Mutex::default(),
             pipeline_creations: Arc::new(AtomicU64::new(0)),
             in_flight_compiles: Arc::new(AtomicU64::new(0)),
-            log_closed_calls: AtomicBool::new(
-                crate::rt_control::rt_diag_validate_env_enabled()
-                    || crate::rt_control::rt_bvh_telemetry_env_enabled()
-                    || crate::frame_inspect::is_enabled(),
-            ),
             refused_after_close: AtomicU64::new(0),
             gpu_timer: OnceLock::new(),
         }
@@ -342,12 +338,10 @@ impl SessionHostGpu {
     }
 
     /// The line for a call this wrapper refuses because the session is closed, or `None` when
-    /// diagnostics are off or the line budget is spent. Only reached once the inner host is gone,
-    /// so a `DeviceLost` the inner host returns itself never produces it.
+    /// the line budget is spent. Only reached once the inner host is gone, so a `DeviceLost` the
+    /// inner host returns itself never produces it. Printed in every run: without it a refusal
+    /// reads like a lost GPU.
     fn closed_call_line(&self, call: &'static str) -> Option<String> {
-        if !self.log_closed_calls.load(Ordering::Relaxed) {
-            return None;
-        }
         let refused = self.refused_after_close.fetch_add(1, Ordering::Relaxed) + 1;
         (refused <= MAX_CLOSED_CALL_LINES).then(|| {
             format!(

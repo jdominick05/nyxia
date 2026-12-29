@@ -690,6 +690,7 @@ impl Drop for NyxiaApp {
                 surface.detach_to_hidden_popup();
             }
             win.readback_guard = None;
+            win.session.note_stop_reason("app_exit");
             // The app is closing: the process ends under whatever the title still runs.
             win.session.frame_sink.request_exit();
             if win.launch_cli.is_some() {

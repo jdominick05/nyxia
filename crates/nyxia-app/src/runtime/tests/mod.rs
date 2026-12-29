@@ -1395,6 +1395,7 @@ fn launch_session_stop_revokes_session_host_without_blocking() {
         presence_title: Arc::new(Mutex::new(None)),
         capture_first_nonblack: false,
         stop_initiated: AtomicBool::new(false),
+        stop_reason: None,
         session_started_at: Instant::now(),
         session_started_at_unix: 0,
         timeline: Arc::new(crate::boot_summary::TimeToFirst3dTracker::new(
@@ -1452,6 +1453,7 @@ fn launch_session_audio_volume_mute_and_pause_helpers() {
         presence_title: Arc::new(Mutex::new(None)),
         capture_first_nonblack: false,
         stop_initiated: AtomicBool::new(false),
+        stop_reason: None,
         session_started_at: Instant::now(),
         session_started_at_unix: 0,
         timeline: Arc::new(crate::boot_summary::TimeToFirst3dTracker::new(
@@ -1756,6 +1758,7 @@ fn launch_session_stop_drops_native_presenter_before_host_revocation_and_signals
         presence_title: Arc::new(Mutex::new(None)),
         capture_first_nonblack: false,
         stop_initiated: AtomicBool::new(false),
+        stop_reason: None,
         session_started_at: Instant::now(),
         session_started_at_unix: 0,
         timeline: Arc::new(crate::boot_summary::TimeToFirst3dTracker::new(
@@ -1906,6 +1909,7 @@ fn launch_session_stop_flushes_caches_once_when_worker_stays_blocked() {
         presence_title: Arc::new(Mutex::new(None)),
         capture_first_nonblack: false,
         stop_initiated: AtomicBool::new(false),
+        stop_reason: None,
         session_started_at: Instant::now(),
         session_started_at_unix: 0,
         timeline: Arc::new(crate::boot_summary::TimeToFirst3dTracker::new(
@@ -2063,6 +2067,7 @@ fn launch_session_stop_native_with_savers_blocks_flush_caches_until_host_release
         presence_title: Arc::new(Mutex::new(None)),
         capture_first_nonblack: false,
         stop_initiated: AtomicBool::new(false),
+        stop_reason: None,
         session_started_at: Instant::now(),
         session_started_at_unix: 0,
         timeline: Arc::new(crate::boot_summary::TimeToFirst3dTracker::new(
@@ -5179,6 +5184,7 @@ pub(crate) fn empty_test_launch_session() -> LaunchSession {
         presence_title: Arc::new(Mutex::new(None)),
         capture_first_nonblack: false,
         stop_initiated: AtomicBool::new(false),
+        stop_reason: None,
         session_started_at: Instant::now(),
         session_started_at_unix: 0,
         timeline: Arc::new(crate::boot_summary::TimeToFirst3dTracker::new(
