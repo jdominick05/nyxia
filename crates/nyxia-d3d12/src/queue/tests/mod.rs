@@ -1,3 +1,5 @@
+mod signal_order;
+
 use super::{
     QUEUE_DIAG_ERROR_TEXT_MAX_CHARS, QUEUE_SUBMIT_TRACE_CAP, QUEUE_SUBMIT_WARN_CAP,
     QueueDiagDecision, QueueDiagOperation, QueueDiagOutcome, QueueDiagStage,
