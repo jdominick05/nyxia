@@ -302,9 +302,35 @@ impl XboxTextureGuestBacking {
         }
     }
 
+    /// A batch that is recording this texture keeps its mark, so that `destroy_host_resources`
+    /// still waits for it.
     pub(crate) fn mark_first_upload_queued(&self) {
+        let _ = self.first_upload.compare_exchange(
+            FIRST_UPLOAD_NONE,
+            FIRST_UPLOAD_QUEUED,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+    }
+
+    /// Never uploaded, or with subresources still to come. Such an upload at a descriptor
+    /// reference joins the list: there can be thousands of them between two submissions.
+    pub(crate) fn awaits_content(&self) -> bool {
+        self.upload_count.load(Ordering::Acquire) == 0 || self.has_pending_unpopulated()
+    }
+
+    /// [`Self::upload_dirty_subresources`] for a backing on the list.
+    pub(crate) fn prepare_late_upload(
+        self: &Arc<Self>,
+        host: &Arc<dyn HostGpu>,
+    ) -> GpuResult<Option<PreparedTextureUpload>> {
+        // The same order against `destroy_host_resources` as in `prepare_first_upload`.
         self.first_upload
-            .store(FIRST_UPLOAD_QUEUED, Ordering::SeqCst);
+            .store(FIRST_UPLOAD_RUNNING, Ordering::SeqCst);
+        if self.destroyed.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        self.prepare_dirty_upload(host, true, None)
     }
 
     /// The content has not been read yet; the coming upload takes whatever guest memory holds.

@@ -12643,7 +12643,11 @@ fn xbox_inline_srv_x_uploads_dirty_refreshes_and_cleans_up_on_drop() {
         },
         S_OK
     );
-    assert_eq!(trace.inline_meta.unwrap().uploaded, 8);
+    // Its first content goes up with the batch.
+    assert_eq!(trace.inline_meta.unwrap().uploaded, 0);
+    dev.state
+        .upload_tracker
+        .flush_first_uploads(&dev.state.host);
     assert_eq!(
         host.ops.lock().unwrap().b2t_copies,
         vec![(0, vec![0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0])]

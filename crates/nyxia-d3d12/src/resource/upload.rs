@@ -1,6 +1,6 @@
 //! Upload tracking, shadow buffers, dirty-range flushing, guest-VA sync, and host-import guards.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -871,6 +871,8 @@ struct FirstUpload {
     /// Not a render target, depth target or UAV: scanned again while it can still fill.
     non_writable: bool,
     linear: bool,
+    /// Listed at a descriptor reference, after the texture was first queued.
+    late: bool,
 }
 
 #[derive(Default)]
@@ -1271,24 +1273,38 @@ impl UploadTracker {
             let (width, height) = backing.trace_dims();
             crate::trace::note_linear_inline_texture(backing.guest_dxgi_format, width, height);
         }
-        let full = {
-            // Marked and listed under one lock: a thread that sees the mark and then takes the
-            // list finds the texture on it, or waits for whoever took it.
-            let mut list = self.first_uploads.lock().unwrap_or_else(|p| p.into_inner());
-            backing.mark_first_upload_queued();
-            #[cfg(test)]
-            self.pause_between_mark_and_list();
-            list.bytes = list.bytes.saturating_add(backing.estimated_prepare_bytes());
-            list.entries.push(FirstUpload {
-                backing: Arc::clone(backing),
-                non_writable,
-                linear,
-            });
-            list.entries.len() >= FIRST_UPLOAD_BATCH_TEXTURES
-                || list.bytes >= BATCH_STAGING_CHUNK_BYTES
-        };
+        let full = self.list_upload(FirstUpload {
+            backing: Arc::clone(backing),
+            non_writable,
+            linear,
+            late: false,
+        });
         if full {
             self.flush_first_uploads(host);
+        }
+    }
+
+    /// Put `upload` on the list. `true` when the list is full and should be flushed.
+    fn list_upload(&self, upload: FirstUpload) -> bool {
+        // Marked and listed under one lock: a thread that sees the mark and then takes the list
+        // finds the texture on it, or waits for whoever took it.
+        let mut list = self.first_uploads.lock().unwrap_or_else(|p| p.into_inner());
+        upload.backing.mark_first_upload_queued();
+        #[cfg(test)]
+        self.pause_between_mark_and_list();
+        list.bytes = list
+            .bytes
+            .saturating_add(upload.backing.estimated_prepare_bytes());
+        list.entries.push(upload);
+        list.entries.len() >= FIRST_UPLOAD_BATCH_TEXTURES || list.bytes >= BATCH_STAGING_CHUNK_BYTES
+    }
+
+    fn late_upload(backing: &Arc<XboxTextureGuestBacking>) -> FirstUpload {
+        FirstUpload {
+            backing: Arc::clone(backing),
+            non_writable: false,
+            linear: false,
+            late: true,
         }
     }
 
@@ -1310,8 +1326,18 @@ impl UploadTracker {
     /// is dropped, as a failed one at a descriptor is.
     pub(crate) fn flush_first_uploads(&self, host: &Arc<dyn HostGpu>) {
         let _order = self.staging_reaper.first_upload_order();
-        let list =
+        let mut list =
             std::mem::take(&mut *self.first_uploads.lock().unwrap_or_else(|p| p.into_inner()));
+        // A texture can be listed twice, by two references or by a reference that found it in the
+        // cache before it was queued. It is read once.
+        let mut listed: HashSet<_> = list
+            .entries
+            .iter()
+            .filter(|entry| !entry.late)
+            .map(|entry| Arc::as_ptr(&entry.backing))
+            .collect();
+        list.entries
+            .retain(|entry| !entry.late || listed.insert(Arc::as_ptr(&entry.backing)));
         if list.entries.is_empty() {
             return;
         }
@@ -1328,13 +1354,20 @@ impl UploadTracker {
                     Arc::clone(&entry.backing),
                     Arc::clone(host),
                     entry.non_writable,
+                    entry.late,
                 )
             })
             .collect();
         let prepared = self.prepare_pool.execute_batch(
             jobs,
             workers,
-            |(backing, host, track_pending)| backing.prepare_first_upload(host, *track_pending),
+            |(backing, host, track_pending, late)| {
+                if *late {
+                    backing.prepare_late_upload(host)
+                } else {
+                    backing.prepare_first_upload(host, *track_pending)
+                }
+            },
             |_| Err(GpuError::InvalidArgument("upload prepare job panicked")),
         );
         // A chunk that fails counts once, on the first texture of the list.
@@ -1367,6 +1400,7 @@ impl UploadTracker {
     }
 
     /// A descriptor refers to `backing` again: upload what the title wrote since. A texture that
+    /// still awaits content goes on the first-upload list instead. A texture that
     /// finds its changes by hash is compared once per submission window; a further reference in
     /// the same window is compared once more at the next submission, so that a write between the
     /// two is still seen by it. Returns the guest bytes uploaded now.
@@ -1394,6 +1428,12 @@ impl UploadTracker {
                 return 0;
             }
         }
+        if backing.awaits_content() {
+            if self.list_upload(Self::late_upload(backing)) {
+                self.flush_first_uploads(host);
+            }
+            return 0;
+        }
         backing.upload_dirty_or_count(host)
     }
 
@@ -1408,7 +1448,12 @@ impl UploadTracker {
         };
         for backing in queued.iter().filter_map(Weak::upgrade) {
             backing.recheck_taken();
-            backing.upload_dirty_or_count(&host);
+            if !backing.awaits_content() {
+                backing.upload_dirty_or_count(&host);
+            } else if !backing.first_upload_queued() {
+                // The caller flushes the list next.
+                let _ = self.list_upload(Self::late_upload(&backing));
+            }
         }
     }
 
@@ -1456,10 +1501,11 @@ impl UploadTracker {
         if let Some(host) = self.host.upgrade() {
             self.reap_deferred(&*host);
         }
+        // First the comparisons put off, which may add to the list.
+        self.run_rechecks();
         if let Some(host) = self.host.upgrade() {
             self.flush_first_uploads(&host);
         }
-        self.run_rechecks();
 
         let force_full = self.force_full_flush.load(Ordering::Relaxed);
 

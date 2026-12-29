@@ -3622,6 +3622,10 @@ mod unchanged_reupload_tests {
     fn a_second_reference_before_a_submission_is_compared_at_that_submission() {
         let mut f = tiled_uav_texture();
         let tracker = UploadTracker::with_host_and_dirty_page_tracker(&f.host, None);
+        assert!(f.backing.upload_dirty_subresources(&f.host).unwrap() > 0);
+        assert_eq!(tracker.upload_on_reference(&f.host, &f.backing), 0);
+        tracker.flush_all_mapped().unwrap();
+        f.guest[0] = 4;
         assert!(tracker.upload_on_reference(&f.host, &f.backing) > 0);
         let submits = f.mock.submissions();
 
@@ -3756,6 +3760,62 @@ mod unchanged_reupload_tests {
             submitter.join().unwrap();
             assert_eq!(mock.submissions(), 1);
         });
+    }
+
+    #[test]
+    fn textures_that_become_readable_after_their_descriptor_go_up_in_one_submission() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let (mock, host, tracker, textures) = new_textures(3);
+        for (index, f) in textures.iter().enumerate() {
+            f.readable.store(false, SeqCst);
+            // One of them is a texture the title can no longer write through the GPU.
+            tracker.queue_first_upload(&f.host, &f.backing, index == 0, false);
+        }
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(mock.submissions(), 0);
+
+        // Referenced again while unreadable, and then readable: the further references are put
+        // off to the submission, which sends all three together.
+        for f in &textures {
+            assert_eq!(tracker.upload_on_reference(&host, &f.backing), 0);
+        }
+        tracker.flush_first_uploads(&host);
+        for f in &textures {
+            f.readable.store(true, SeqCst);
+            assert_eq!(tracker.upload_on_reference(&host, &f.backing), 0);
+        }
+        assert_eq!(mock.submissions(), 0);
+
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(mock.submissions(), 1);
+        for f in &textures {
+            assert_eq!(f.backing.upload_dirty_subresources(&host).unwrap(), 0);
+        }
+        assert_eq!(mock.submissions(), 1);
+    }
+
+    #[test]
+    fn a_reference_to_a_texture_never_uploaded_waits_for_the_batch() {
+        let (mock, host, tracker, textures) = new_textures(3);
+        for f in &textures {
+            assert_eq!(tracker.upload_on_reference(&host, &f.backing), 0);
+        }
+        assert_eq!(mock.submissions(), 0);
+        tracker.flush_first_uploads(&host);
+        assert_eq!(mock.submissions(), 1);
+    }
+
+    #[test]
+    fn a_reference_that_overtakes_the_queueing_of_a_texture_reads_it_once() {
+        let (mock, host, tracker, textures) = new_textures(1);
+        let f = &textures[0];
+        assert_eq!(tracker.upload_on_reference(&host, &f.backing), 0);
+        queue(&tracker, f);
+
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(mock.submissions(), 1);
+        assert_eq!(f.backing.detile_count(), 1);
     }
 
     #[test]
