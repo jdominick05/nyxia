@@ -15,12 +15,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Once;
 
+use gantry_host_api::pipeline::ShaderStage;
 use gfx10_spv::gfx10::{self, Fields, Operand};
 use gfx10_spv::ir;
 
 use super::unpack::{UnpackedFssm, is_nobc_dxil, unpack_nobc_fssm};
 use crate::dxbc::{DxbcSignatureElement, parse_dxbc_container};
-use crate::shader::{ShaderBridgeError, ShaderStage};
+use crate::shader::ShaderBridgeError;
 
 /// The pixel header's table of inputs: `[tag, register, mask, attribute, 0, partner register,
 /// slot, flags]`, ending at a record of zeros.

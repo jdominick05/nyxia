@@ -1,10 +1,12 @@
+use gantry_host_api::pipeline::ShaderStage;
+
 use super::param_map::{
     PIXEL_TABLE_OFFSET, PRODUCER_TABLE_OFFSET, check_producer, pixel_inputs,
     renumber_pixel_attributes,
 };
 use super::unpack::UnpackedFssm;
 use crate::dxbc::DxbcSignatureElement;
-use crate::shader::{ShaderBridgeError, ShaderStage};
+use crate::shader::ShaderBridgeError;
 
 const CODE_OFF: usize = 0x2c0;
 const S_ENDPGM: u32 = 0xBF81_0000;
