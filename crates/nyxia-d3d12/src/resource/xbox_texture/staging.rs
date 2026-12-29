@@ -79,6 +79,16 @@ impl Default for ReaperState {
 /// [`super::XboxTextureGuestBacking`] instances so one-shot static texture uploads never leak one fence
 /// per texture, and reaps completed staging buffers non-blockingly on subsequent uploads and on
 /// every [`super::super::UploadTracker::flush_all_mapped`].
+///
+/// # Lock Order
+///
+/// `first_uploads` (`first_upload_order()`) -> per-backing batch gate wait
+/// (`XboxTextureGuestBacking` active batch guard) -> `UploadTracker::buckets` ->
+/// `XboxTextureGuestBacking::upload_state` -> `submit_order` -> `state` -> leaf locks
+/// (`tracked_states`, `spare`, `batch_gate` mutex, `TrackerWakeState::events`).
+///
+/// `XboxTextureGuestBacking::destroy_host_resources` never acquires `first_uploads` and holds no
+/// locks while waiting on a backing's `batch_gate` condition variable.
 pub(crate) struct XboxTextureStagingReaper {
     shared: bool,
     state: Mutex<ReaperState>,
@@ -89,9 +99,12 @@ pub(crate) struct XboxTextureStagingReaper {
     /// done before the copy out of it has run. `state` is not held across the submission, so
     /// taking and reaping buffers never waits for the queue.
     ///
-    /// Taken after a backing's upload state and before `state`.
+    /// Taken after a backing's upload state (and any active batch guard) and before `state`.
     submit_order: Mutex<()>,
     /// Held from the moment first uploads leave their list until they are submitted.
+    ///
+    /// Outermost lock in the texture-upload hierarchy; never acquired by
+    /// `XboxTextureGuestBacking::destroy_host_resources`.
     first_uploads: Mutex<()>,
 }
 
@@ -487,6 +500,29 @@ impl XboxTextureStagingReaper {
         staging_id: BufferId,
         staging_capacity: u64,
     ) -> GpuResult<Option<u64>> {
+        self.submit_staging_or_retry_buffer(host, fence, cmd, staging_id, staging_capacity)
+            .map_err(|(err, preserved)| {
+                if let Some(buf) = preserved {
+                    host.destroy_buffer(buf);
+                }
+                err
+            })
+    }
+
+    /// Like [`Self::submit_staging`], except when `host.submit` fails with
+    /// [`GpuError::InvalidHandle`] the caller retains `Some(staging_id)` so a batch can drop dead
+    /// members and retry once against the same staging buffer without copying again.
+    ///
+    /// `cmd` is always destroyed before returning. On `Ok(None)` or any error other than
+    /// [`GpuError::InvalidHandle`], `staging_id` is destroyed before returning.
+    pub(in super::super) fn submit_staging_or_retry_buffer(
+        &self,
+        host: &dyn HostGpu,
+        fence: FenceId,
+        cmd: CommandListId,
+        staging_id: BufferId,
+        staging_capacity: u64,
+    ) -> Result<Option<u64>, (GpuError, Option<BufferId>)> {
         let submit_outcome = {
             let _order = {
                 let _cost = frame_cost::scope(frame_cost::Category::TextureSubmitWait);
@@ -516,9 +552,10 @@ impl XboxTextureStagingReaper {
                 Ok(None)
             }
             Some(Ok(ticket)) => Ok(Some(ticket)),
+            Some(Err(GpuError::InvalidHandle)) => Err((GpuError::InvalidHandle, Some(staging_id))),
             Some(Err(err)) => {
                 host.destroy_buffer(staging_id);
-                Err(err)
+                Err((err, None))
             }
         }
     }

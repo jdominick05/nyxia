@@ -225,7 +225,8 @@ impl ShadowArenaOwner {
             requeue_live(live_items, written);
             return Err(err);
         }
-        drop(epoch_pin);
+        // Keep `epoch_pin` alive across `submit` so `slab_id` and shadow chunk buffers cannot be
+        // reaped between recording and recording the submitted queue ticket.
         let staged: u64 = staging.iter().map(|&(_, size)| size).sum();
         total_copy_bytes += staged;
         let unwaited = self.core.staged_unwaited.load(Ordering::Relaxed) + staged;
@@ -250,9 +251,11 @@ impl ShadowArenaOwner {
                 let waited = in_queue.is_none();
                 match in_queue {
                     Some((reaper, ticket)) => {
+                        epoch_pin.transition_to_submitted(&reaper, ticket);
                         reaper.retire(ticket, staging.into_iter().map(|(b, _)| b).collect());
                     }
                     None => {
+                        drop(epoch_pin);
                         for (buffer, _) in staging {
                             host.destroy_buffer(buffer);
                         }
@@ -268,6 +271,7 @@ impl ShadowArenaOwner {
                         .deferred_buffer_reaper
                         .retire_buffer(host, buffer, size);
                 }
+                drop(epoch_pin);
                 if matches!(err, GpuError::DeviceLost) {
                     self.core
                         .pending_or_in_flight_pre_submit_copies
