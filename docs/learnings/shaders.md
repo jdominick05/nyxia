@@ -45,7 +45,7 @@ Verified against `main` (`crates/nyxia-d3d12`). For pinned `gfx10-spv` IR/root/p
 
 ## Mesh Output Interface
 
-- **A `PerVertexKHR` fragment input pins its `Location`.** `spirv_mesh_compact` (outside `TRANSLATOR_FILES`) packs a mesh/fragment pair per pipeline when the mesh stage declares more than 32,768 bytes of output. Vulkan counts every custom mesh variable as four scalars per `Location`, used or not. A per-vertex input and the mesh output it reads keep their `Location`, type and all four components, and packed channels take the other numbers. The outer array of a per-vertex input takes no `Location`; any other array, a 16-bit or integer type and an unmatched per-vertex input leave the pair as it is.
+- **A `PerVertexKHR` fragment input pins its `Location`.** `spirv_mesh_compact` (outside `TRANSLATOR_FILES`) packs a mesh/fragment pair per pipeline when the mesh stage declares more than 32,768 bytes of output. Vulkan counts every custom mesh variable as four scalars per `Location`, used or not. A per-vertex input and the mesh output it reads keep their `Location`, type and components, whichever 16- or 32-bit float or integer scalar or vector that is, and packed channels take the other numbers. The outer array of a per-vertex input takes no `Location`. The pair is left as it is when a `Location` to be packed is not `vec4<f32>` (16-bit and integer ones included), when there is any other array, when a per-vertex input is unmatched or when a barycentric built-in is declared as a block member.
 
 ## SPIR-V Validation
 

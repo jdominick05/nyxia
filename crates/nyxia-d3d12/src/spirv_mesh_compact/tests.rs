@@ -801,7 +801,7 @@ enum PsReadKind {
     ScalarAc(u8),
     WholeVec,
     Unused,
-    /// A `PerVertexKHR` input; the mask selects the components read from vertex 0.
+    /// A `PerVertexKHR` input; the mask selects the components read from each of the 3 vertices.
     PerVertex(u8),
 }
 
@@ -1145,10 +1145,13 @@ fn build_synthetic_frag(spec: &SyntheticFragSpec) -> Vec<u32> {
             }
             PsReadKind::Unused => {}
             PsReadKind::PerVertex(mask) => {
-                for lane in 0..4usize {
+                for (vertex, lane) in [c_u32_0, c_u32_1, c_u32_2]
+                    .into_iter()
+                    .flat_map(|vertex| (0..4usize).map(move |lane| (vertex, lane)))
+                {
                     if (mask >> lane) & 1 != 0 {
                         let ac = alloc();
-                        let mut chain = vec![ptr_in_f32, ac, var, c_u32_0];
+                        let mut chain = vec![ptr_in_f32, ac, var, vertex];
                         if spec.spanning_per_vertex {
                             chain.push(c_u32_0);
                         }
@@ -2104,8 +2107,66 @@ fn frag_routes(old: &Module, new: &Module) -> Routes {
     out
 }
 
-/// Both stages of the compacted pair declare each `Location` alike, and each channel that the
-/// fragment stage takes from the original pair is the one the mesh stage stores there.
+/// One access to a pinned channel: `Location`, the id that indexes the vertex, component, the id
+/// stored or loaded, and its lane. The rewrite keeps ids, so equal lists mean equal traffic.
+type PinnedAccess = (u32, u32, u32, u32, u32);
+
+/// The `Location`s of the `PerVertexKHR` inputs of a fragment module.
+fn per_vertex_locations(ps: &Module) -> Vec<u32> {
+    ps.interface(STORAGE_CLASS_INPUT)
+        .into_iter()
+        .filter(|(_, (_, decorations))| decorations.contains(&DECORATION_PER_VERTEX_KHR))
+        .map(|(loc, _)| loc)
+        .collect()
+}
+
+/// Every store to (`Output`) or load from (`Input`) the variables of `storage` at `pins`, sorted.
+fn pinned_traffic(m: &Module, storage: u32, pins: &[u32]) -> Vec<PinnedAccess> {
+    let locations = m.locations();
+    let constants: HashMap<u32, u32> = m.ops(OP_CONSTANT).map(|o| (o[1], o[2])).collect();
+    // Pointer id -> (`Location`, indices below the variable).
+    let mut pointers: HashMap<u32, (u32, Vec<u32>)> = m
+        .ops(OP_VARIABLE)
+        .filter(|o| o[2] == storage)
+        .filter_map(|o| {
+            let loc = *locations.get(&o[1])?;
+            pins.contains(&loc).then(|| (o[1], (loc, Vec::new())))
+        })
+        .collect();
+    for inst in &m.insts {
+        if !matches!(inst.opcode, OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN) {
+            continue;
+        }
+        let ops = inst.operands(&m.words);
+        if let Some((loc, mut indices)) = pointers.get(&ops[2]).cloned() {
+            indices.extend_from_slice(&ops[3..]);
+            pointers.insert(ops[1], (loc, indices));
+        }
+    }
+
+    let (opcode, pointer, value) = if storage == STORAGE_CLASS_OUTPUT {
+        (OP_STORE, 0, 1)
+    } else {
+        (OP_LOAD, 2, 1)
+    };
+    let mut out = Vec::new();
+    for ops in m.ops(opcode) {
+        let Some((loc, indices)) = pointers.get(&ops[pointer]) else {
+            continue;
+        };
+        match indices[..] {
+            [vertex] => out.extend((0..4).map(|lane| (*loc, vertex, lane, ops[value], lane))),
+            [vertex, comp] => out.push((*loc, vertex, constants[&comp], ops[value], 0)),
+            _ => panic!("unexpected access to pinned Location {loc}"),
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// Both stages of the compacted pair declare each `Location` alike, each channel that the fragment
+/// stage takes from the original pair is the one the mesh stage stores there, and the pinned
+/// channels are stored and loaded as before.
 fn assert_stages_agree(ms: &[u32], ps: &[u32], new_ms: &[u32], new_ps: &[u32]) -> Routes {
     rescan_and_assert_valid(new_ms, STORAGE_CLASS_OUTPUT);
     rescan_and_assert_valid(new_ps, STORAGE_CLASS_INPUT);
@@ -2133,6 +2194,32 @@ fn assert_stages_agree(ms: &[u32], ps: &[u32], new_ms: &[u32], new_ps: &[u32]) -
     let read = frag_routes(&ps, &new_ps);
     for (from, to) in &read {
         assert_eq!(written.get(from), Some(to), "channel {from:?} is misrouted");
+    }
+
+    let pins = per_vertex_locations(&ps);
+    let stored = pinned_traffic(&new_ms, STORAGE_CLASS_OUTPUT, &pins);
+    assert_eq!(
+        pinned_traffic(&ms, STORAGE_CLASS_OUTPUT, &pins),
+        stored,
+        "pinned mesh stores differ"
+    );
+    let loaded = pinned_traffic(&new_ps, STORAGE_CLASS_INPUT, &pins);
+    assert_eq!(
+        pinned_traffic(&ps, STORAGE_CLASS_INPUT, &pins),
+        loaded,
+        "pinned fragment loads differ"
+    );
+    for &pin in &pins {
+        assert!(
+            loaded.iter().any(|access| access.0 == pin),
+            "nothing was compared at pinned Location {pin}"
+        );
+    }
+    for &(loc, _, comp, ..) in &loaded {
+        assert!(
+            stored.iter().any(|s| s.0 == loc && s.2 == comp),
+            "pinned channel ({loc}, {comp}) is read and never stored"
+        );
     }
     read
 }

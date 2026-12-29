@@ -52,8 +52,9 @@ fn array_of(types: &HashMap<u32, SpirvType>, ty: u32) -> Option<(u32, u32)> {
     }
 }
 
-/// A 16- or 32-bit scalar or vector: exactly one `Location`. Arrays, matrices, structures and
-/// 64-bit types can span several and are not.
+/// A 16- or 32-bit float or integer scalar or vector: exactly one `Location`, which is all that
+/// pinning asks of an element (a `Location` to be packed must be `vec4<f32>`). Arrays, matrices,
+/// structures and 64-bit types can span several and are not.
 fn takes_one_location(types: &HashMap<u32, SpirvType>, ty: u32) -> bool {
     let scalar = |ty: u32| {
         matches!(
