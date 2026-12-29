@@ -59,7 +59,7 @@ pub const DISPATCH_MESH_ARGS_BYTES: u32 = 12;
 pub const XBOX_EXT_105_ARGS_BYTES: u32 = 12;
 
 /// Parsed, owned representation of one [`D3D12_INDIRECT_ARGUMENT_DESC`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IndirectArgumentDesc {
     /// `DrawInstanced` arguments.
     Draw,
