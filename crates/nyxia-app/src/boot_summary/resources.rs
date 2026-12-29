@@ -252,6 +252,8 @@ pub(crate) struct InlineTextureResidencySummary {
     pub(crate) reupload_hashed_bytes: u64,
     #[serde(default)]
     pub(crate) reupload_deferred: u64,
+    #[serde(default)]
+    pub(crate) reupload_failed: u64,
 }
 
 impl InlineTextureResidencySummary {
@@ -282,6 +284,7 @@ impl InlineTextureResidencySummary {
             reupload_skipped_bytes: s.reupload_skipped_bytes,
             reupload_hashed_bytes: s.reupload_hashed_bytes,
             reupload_deferred: s.reupload_deferred,
+            reupload_failed: s.reupload_failed,
         }
     }
 }

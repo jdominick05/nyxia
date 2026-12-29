@@ -324,6 +324,8 @@ pub struct InlineTextureResidencyTelemetry {
     pub reupload_hashed_bytes: AtomicU64,
     /// Descriptor references whose comparison waited for the next submission.
     pub reupload_deferred: AtomicU64,
+    /// Uploads for a new reference that failed; the texture kept its old content.
+    pub reupload_failed: AtomicU64,
 }
 
 /// Plain-data snapshot of [`InlineTextureResidencyTelemetry`].
@@ -354,6 +356,7 @@ pub struct InlineTextureResidencySnapshot {
     pub reupload_skipped_bytes: u64,
     pub reupload_hashed_bytes: u64,
     pub reupload_deferred: u64,
+    pub reupload_failed: u64,
 }
 
 impl InlineTextureResidencySnapshot {
@@ -409,6 +412,9 @@ impl InlineTextureResidencySnapshot {
             reupload_deferred: self
                 .reupload_deferred
                 .saturating_sub(baseline.reupload_deferred),
+            reupload_failed: self
+                .reupload_failed
+                .saturating_sub(baseline.reupload_failed),
         }
     }
 }
@@ -461,6 +467,7 @@ impl InlineTextureResidencyTelemetry {
             reupload_skipped_bytes: AtomicU64::new(0),
             reupload_hashed_bytes: AtomicU64::new(0),
             reupload_deferred: AtomicU64::new(0),
+            reupload_failed: AtomicU64::new(0),
         }
     }
 
@@ -485,6 +492,12 @@ impl InlineTextureResidencyTelemetry {
             block
                 .reupload_skipped_bytes
                 .fetch_add(skipped_bytes, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_reupload_failed(&self) {
+        for block in [self, &GLOBAL_INLINE_TEXTURE_TELEMETRY] {
+            block.reupload_failed.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -692,6 +705,7 @@ impl InlineTextureResidencyTelemetry {
             reupload_skipped_bytes: self.reupload_skipped_bytes.load(Ordering::Relaxed),
             reupload_hashed_bytes: self.reupload_hashed_bytes.load(Ordering::Relaxed),
             reupload_deferred: self.reupload_deferred.load(Ordering::Relaxed),
+            reupload_failed: self.reupload_failed.load(Ordering::Relaxed),
         }
     }
 }
