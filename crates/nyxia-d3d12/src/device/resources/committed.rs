@@ -639,12 +639,14 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_committed_resource3(
     initial_layout: D3D12_BARRIER_LAYOUT,
     p_optimized_clear_value: *const c_void,
     p_protected_session: *mut c_void,
-    num_castable_formats: u32,
+    num_castable_formats: usize,
     p_castable_formats: *const DXGI_FORMAT,
     riid_resource: *const GUID,
     ppv_resource: *mut *mut c_void,
 ) -> HRESULT {
     trace_device_slot(76, "CreateCommittedResource3", this);
+    // A `UINT` argument: the upper half of its stack word is not defined.
+    let num_castable_formats = num_castable_formats as u32;
     // SAFETY: Caller passes public Win64 `CreateCommittedResource3` arguments.
     unsafe {
         create_committed_resource_public_inner(

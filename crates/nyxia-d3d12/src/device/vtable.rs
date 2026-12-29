@@ -54,10 +54,11 @@ use super::sync::{
     dev_create_shader_cache_session, dev_get_copyable_footprints, dev_get_resource_allocation_info,
 };
 use super::xbox_slots::{
-    dev_xbox_create_command_list_x, dev_xbox_create_command_queue_x,
-    dev_xbox_create_compute_pipeline_state_x, dev_xbox_create_sampler_x,
-    dev_xbox_create_shader_resource_view_x, dev_xbox_create_unordered_access_view_x,
-    dev_xbox_map_virtual_memory_x, dev_xbox_schedule_frame_event_x, dev_xbox_set_frame_interval_x,
+    dev_xbox_committed_resource_slot76, dev_xbox_create_command_list_x,
+    dev_xbox_create_command_queue_x, dev_xbox_create_compute_pipeline_state_x,
+    dev_xbox_create_sampler_x, dev_xbox_create_shader_resource_view_x,
+    dev_xbox_create_unordered_access_view_x, dev_xbox_map_virtual_memory_x,
+    dev_xbox_schedule_frame_event_x, dev_xbox_set_frame_interval_x,
 };
 use super::{DeviceState, dev_check_feature_support, dev_get_node_count};
 
@@ -620,7 +621,9 @@ pub struct ID3D12DeviceVtbl {
     /// `ID3D12Device9::CreateCommandQueue1` (slot 75, `E_NOTIMPL` stub).
     pub create_command_queue1:
         nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT),
-    /// `ID3D12Device10::CreateCommittedResource3` (slot 76).
+    /// Slot 76: Windows-origin `ID3D12Device10::CreateCommittedResource3` /
+    /// Xbox-origin committed creation in either of two shapes. Argument 8 is pointer-sized
+    /// because it is a pointer in the short shape and a `UINT` count in the long one.
     pub create_committed_resource3: nyxia_guest_fn_ptr!(
         unsafe extern "win64" fn(
             *mut c_void,
@@ -630,7 +633,7 @@ pub struct ID3D12DeviceVtbl {
             D3D12_BARRIER_LAYOUT,
             *const c_void,
             *mut c_void,
-            u32,
+            usize,
             *const DXGI_FORMAT,
             *const GUID,
             *mut *mut c_void,
@@ -662,7 +665,7 @@ pub struct ID3D12DeviceVtbl {
 }
 
 macro_rules! device_vtbl {
-    ($slot48:ident, $slot61:ident, $slot62:ident, $slot70:ident, $slot71:ident, $slot73:ident, $slot74:ident, $slot78:ident, $slot79:ident, $discovery:expr) => {
+    ($slot48:ident, $slot61:ident, $slot62:ident, $slot70:ident, $slot71:ident, $slot73:ident, $slot74:ident, $slot76:ident, $slot78:ident, $slot79:ident, $discovery:expr) => {
         ID3D12DeviceVtbl {
             unknown: unknown_vtbl::<ID3D12DeviceVtbl, DeviceState>(),
             get_private_data: stub_get_private_data,
@@ -739,7 +742,7 @@ macro_rules! device_vtbl {
             create_shader_cache_session: $slot73,
             shader_cache_control: $slot74,
             create_command_queue1: dev_create_command_queue1,
-            create_committed_resource3: dev_create_committed_resource3,
+            create_committed_resource3: $slot76,
             create_placed_resource2: dev_create_placed_resource2,
             create_reserved_resource2: $slot78,
             create_sampler2: $slot79,
@@ -756,6 +759,7 @@ pub(super) static DEVICE_VTBL: ID3D12DeviceVtbl = device_vtbl!(
     dev_create_sampler_feedback_unordered_access_view,
     dev_create_shader_cache_session,
     dev_shader_cache_control,
+    dev_create_committed_resource3,
     dev_create_reserved_resource2,
     dev_create_sampler2,
     crate::xbox_device::discovery_vtbl()
@@ -769,6 +773,7 @@ pub(super) static XBOX_DEVICE_VTBL: ID3D12DeviceVtbl = device_vtbl!(
     dev_xbox_create_unordered_access_view_x,
     dev_xbox_create_command_list_x,
     dev_xbox_map_virtual_memory_x,
+    dev_xbox_committed_resource_slot76,
     dev_xbox_set_frame_interval_x,
     dev_xbox_schedule_frame_event_x,
     crate::xbox_device::discovery_vtbl_xbox()
