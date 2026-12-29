@@ -118,18 +118,20 @@ fn sm5_compute() -> Vec<u8> {
 
 fn nobc_compute(isa_words: &[u32]) -> Vec<u8> {
     // Compute stages carry their `NUM_THREAD_X` in the header, so it extends to 0x140 bytes.
-    nobc_shader(3, 0x140, isa_words, |fssm| {
+    nobc_shader(5, 0x140, isa_words, |fssm| {
         fssm[0x13C..0x140].copy_from_slice(&1u32.to_le_bytes());
     })
 }
 
-/// A pixel shader that only ends, with one input in its linkage table.
+/// A pixel shader that only ends, with one input in its linkage table: parameter 0 into
+/// register 7.
 fn nobc_pixel_with_input() -> Vec<u8> {
     nobc_shader(0, 0x2c0, &NOBC_NOP, |fssm| {
-        fssm[0x138..0x140].copy_from_slice(&[6, 0, 0xF, 0, 0, 0, 0, 2]);
+        fssm[0x138..0x140].copy_from_slice(&[6, 7, 0xF, 0, 0, 0, 0, 2]);
     })
 }
 
+/// `kind` is the stage in the DXIL program version: 0 for a pixel shader, 5 for compute.
 fn nobc_shader(
     kind: u32,
     code_off: usize,
@@ -142,7 +144,7 @@ fn nobc_shader(
     fssm[0x00..0x04].copy_from_slice(&crate::nobc_fssm::FSSM_MAGIC);
     fssm[0x04..0x08].copy_from_slice(&crate::nobc_fssm::FSSM_VERSION.to_le_bytes());
     fssm[0x08..0x0C].copy_from_slice(&((code_end - 16) as u32).to_le_bytes());
-    fssm[0x10..0x14].copy_from_slice(&kind.to_le_bytes());
+    fssm[0x10..0x14].copy_from_slice(&3u32.to_le_bytes());
     fssm[0xC0..0xC4].copy_from_slice(&(code_off as u32).to_le_bytes());
     fssm[0xC8..0xCC].copy_from_slice(&(isa.len() as u32).to_le_bytes());
     fssm[0xE8..0xEC].copy_from_slice(&(code_end as u32).to_le_bytes());
@@ -162,7 +164,7 @@ fn nobc_shader(
     let magic = crate::nobc_fssm::NOBC_MAGIC;
     let total = 24 + magic.len() + xbch.len();
     let mut dxil = Vec::with_capacity(total);
-    dxil.extend_from_slice(&((5u32 << 16) | (6 << 4)).to_le_bytes());
+    dxil.extend_from_slice(&((kind << 16) | (6 << 4)).to_le_bytes());
     dxil.extend_from_slice(&(total.div_ceil(4) as u32).to_le_bytes());
     dxil.extend_from_slice(b"DXIL");
     dxil.extend_from_slice(&0x0001_0000u32.to_le_bytes());

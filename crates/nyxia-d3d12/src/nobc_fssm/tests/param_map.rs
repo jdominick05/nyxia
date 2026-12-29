@@ -4,11 +4,11 @@ use gantry_host_api::pipeline::ShaderStage;
 use gfx10_spv::gfx10::{self, Fields, Operand};
 
 use super::param_map::{
-    PIXEL_TABLE_OFFSET, PRODUCER_TABLE_OFFSET, check_producer, pixel_inputs,
+    PIXEL_TABLE_OFFSET, PRODUCER_TABLE_OFFSET, check_producer, check_stage_link, pixel_inputs,
     renumber_pixel_attributes,
 };
 use super::unpack::UnpackedFssm;
-use crate::dxbc::DxbcSignatureElement;
+use crate::dxbc::{DxbcSignatureElement, parse_dxbc_container};
 use crate::shader::ShaderBridgeError;
 
 const CODE_OFF: usize = 0x2c0;
@@ -279,4 +279,53 @@ fn one_pixel_shader_checks_each_producer_on_its_own() {
             "NOBC FSSM producer output table is malformed"
         );
     }
+}
+
+const DXIL_VS: &[u8] = include_bytes!("../../../tests/fixtures/tri_vs_6_0.dxil");
+const FOREIGN: &str = "NOBC FSSM pixel inputs need a NOBC FSSM producer";
+
+/// A NOBC pixel shader that takes `parameter` into register `register`.
+fn pixel_container(register: u8, parameter: u8) -> Vec<u8> {
+    let table = [6, register, 0xF, 0, 0, 0, parameter, 2];
+    super::tests::build_synthetic_nobc_dxbc_with_table(
+        ShaderStage::Fragment,
+        &[S_ENDPGM],
+        &[("COLOR", 0, 3, u32::from(register), 0xF, 0xF)],
+        &[],
+        (PIXEL_TABLE_OFFSET, &table),
+        None,
+    )
+    .0
+}
+
+/// The register of the DXIL fixture's output that is not the position.
+fn dxil_output_register() -> u8 {
+    let outputs = parse_dxbc_container(DXIL_VS).expect("fixture").outputs;
+    let user = outputs.iter().find(|e| e.system_value_type != 1);
+    u8::try_from(user.expect("a user output").register).expect("register")
+}
+
+#[test]
+fn a_dxil_producer_serves_inputs_that_take_the_parameter_of_their_register() {
+    let register = dxil_output_register();
+    check_stage_link(DXIL_VS, &pixel_container(register, register)).expect("same number");
+}
+
+#[test]
+fn a_dxil_producer_is_refused_for_any_other_input() {
+    let register = dxil_output_register();
+    let refused = |producer: &[u8], pixel: Vec<u8>| reason(check_stage_link(producer, &pixel));
+    // The parameter is not the register.
+    assert_eq!(
+        refused(DXIL_VS, pixel_container(register, register + 1)),
+        FOREIGN
+    );
+    // The producer has no output at that register, or only the position.
+    assert_eq!(refused(DXIL_VS, pixel_container(7, 7)), FOREIGN);
+    assert_eq!(refused(DXIL_VS, pixel_container(0, 0)), FOREIGN);
+    // No container at all.
+    assert_eq!(
+        refused(b"junk", pixel_container(register, register)),
+        FOREIGN
+    );
 }

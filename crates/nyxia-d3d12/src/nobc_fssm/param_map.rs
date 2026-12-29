@@ -193,21 +193,31 @@ pub(crate) fn check_stage_link(producer: &[u8], pixel: &[u8]) -> Result<(), Shad
         return Ok(());
     };
     let pixel_image = unpack_nobc_fssm(pixel_dxil)?;
-    if pixel_inputs(&pixel_image, &pixel.inputs)?.is_empty() {
+    let inputs = pixel_inputs(&pixel_image, &pixel.inputs)?;
+    if inputs.is_empty() {
         return Ok(());
     }
-    let producer_dxil = parse_dxbc_container(producer)
-        .ok()
-        .and_then(|c| c.dxil_bytes)
-        .filter(|&d| is_nobc_dxil(d));
-    let Some(producer_dxil) = producer_dxil else {
+    let Ok(producer) = parse_dxbc_container(producer) else {
         return Err(ShaderBridgeError::Unsupported(FOREIGN_PRODUCER));
     };
-    check_producer(
-        &unpack_nobc_fssm(producer_dxil)?,
-        &pixel_image,
-        &pixel.inputs,
-    )
+    match producer.dxil_bytes {
+        Some(dxil) if is_nobc_dxil(dxil) => {
+            check_producer(&unpack_nobc_fssm(dxil)?, &pixel_image, &pixel.inputs)
+        }
+        Some(_) if exports_by_register(&producer.outputs, &inputs) => Ok(()),
+        _ => Err(ShaderBridgeError::Unsupported(FOREIGN_PRODUCER)),
+    }
+}
+
+/// A DXIL producer exports each register of its output signature at the Location of that number,
+/// so it serves a pixel shader whose inputs all take the parameter of their own register.
+fn exports_by_register(outputs: &[DxbcSignatureElement], inputs: &[PixelInput]) -> bool {
+    inputs.iter().all(|input| {
+        input.parameter == input.register
+            && outputs.iter().any(|e| {
+                e.register == u32::from(input.register) && e.system_value_type != SV_POSITION
+            })
+    })
 }
 
 /// Refuses a producer whose header does not have the parameter of each pixel input at that
