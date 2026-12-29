@@ -1097,6 +1097,10 @@ pub(super) mod veh {
         let Some(name) = fault_name(code) else {
             return EXCEPTION_CONTINUE_SEARCH;
         };
+        // Windows may call this with the guest's TLS table installed, where a thread local of
+        // ours would read and write the title's. The guard installs the host's until the
+        // handler returns. It works without a swap frame and in a stack overflow.
+        let host_tls = nyxia_hle::tls_bridge::HostTlsEntryGuard::enter_for_host();
         let rip = ctx.rip as usize;
         let module_base = lookup_module_base_for_pc(rip);
         if module_base.is_none() && (!is_fatal_host_fault(code) || !try_claim_host_fault_log_slot())
@@ -1216,7 +1220,12 @@ pub(super) mod veh {
             let mut context_buf = [0u8; super::veh_sibling::FAULT_CONTEXT_BUF_LEN];
             let len = super::veh_sibling::format_fault_context(
                 tid,
-                nyxia_os::current_thread_id(),
+                // A thread local.
+                if host_tls.host_tls_usable() {
+                    nyxia_os::current_thread_id()
+                } else {
+                    0
+                },
                 nyxia_d3d12::trace::ms_since_last_present(),
                 &mut context_buf,
             );
@@ -1480,6 +1489,75 @@ pub(super) mod veh {
                     let _ = RemoveVectoredExceptionHandler(self.handle);
                 }
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod host_tls_tests {
+        use super::*;
+        use nyxia_hle::tls_bridge::call_guest;
+        use nyxia_hle::{GuestStaticTlsGuard, StaticTlsTemplate};
+
+        /// Far more than the static TLS of this program.
+        const BLOCK_BYTES: usize = 1 << 20;
+
+        /// The block that static TLS index 0 resolves to on this thread right now.
+        fn tls_block_0() -> *const u8 {
+            let block: *const u8;
+            // SAFETY: `gs:[0x58]` points at the thread's TLS table, which has a slot 0.
+            unsafe {
+                core::arch::asm!(
+                    "mov {block}, gs:[0x58]",
+                    "mov {block}, [{block}]",
+                    block = out(reg) block,
+                    options(nostack, readonly, preserves_flags),
+                );
+            }
+            block
+        }
+
+        #[test]
+        fn a_fault_under_the_guest_table_leaves_the_title_tls_alone() {
+            unsafe extern "C" {
+                static _tls_index: u32;
+            }
+            // SAFETY: written by the loader before any code of this program ran.
+            assert_eq!(unsafe { _tls_index }, 0);
+            // A zeroed block in slot 0 stands in for the title's: a thread local of ours
+            // used while this table is installed starts itself up inside it.
+            let title_tls = StaticTlsTemplate {
+                raw_data: Vec::new(),
+                size_of_zero_fill: BLOCK_BYTES,
+                alignment: 16,
+                address_of_index_rva: 0,
+            };
+            let _tls = GuestStaticTlsGuard::enter(&[(0, title_tls)]).unwrap();
+            let image = vec![0u8; 0x1000];
+            let _span = nyxia_hle::seh::register_module_span(image.as_ptr() as usize, image.len());
+            // SAFETY: both are plain data, for which zero is a valid value.
+            let (mut record, mut context): (ExceptionRecord, Win64Context) =
+                unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
+            // A stack overflow takes no snapshots of the other test threads.
+            record.exception_code = EXCEPTION_STACK_OVERFLOW;
+            context.rip = image.as_ptr() as u64 + 0x10;
+            let mut pointers = ExceptionPointers {
+                exception_record: &raw mut record,
+                context_record: &raw mut context,
+            };
+            let pointers = &raw mut pointers;
+
+            // SAFETY: `pointers` and what it points to outlive the call.
+            let (block, verdict) =
+                call_guest(|| unsafe { (tls_block_0(), diagnostic_veh_handler(pointers)) });
+
+            assert_eq!(verdict, EXCEPTION_CONTINUE_SEARCH);
+            // SAFETY: the block lives as long as `_tls`.
+            let bytes = unsafe { std::slice::from_raw_parts(block, BLOCK_BYTES) };
+            assert_eq!(
+                bytes.iter().position(|&byte| byte != 0),
+                None,
+                "a thread local of ours was used on the title's static TLS"
+            );
         }
     }
 }

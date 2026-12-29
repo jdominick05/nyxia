@@ -196,7 +196,7 @@ pub(crate) const fn no_frame_host_tls_usable(bridge_ready: bool) -> bool {
 }
 
 /// RAII guard that switches the calling thread from guest TLS back to host TLS
-/// before host exception-dispatch shims touch Rust thread-local state, and restores
+/// before an exception handler of ours touches Rust thread-local state, and restores
 /// guest/host TLS state on drop.
 ///
 /// The swap frame is read through the inline TEB slot (independent of `gs:[0x58]`),
@@ -206,7 +206,7 @@ pub(crate) const fn no_frame_host_tls_usable(bridge_ready: bool) -> bool {
 /// (possibly freeing the old one) or installs a new swap frame. On non-Windows-x86_64
 /// targets this is a no-op guard reporting host TLS usable.
 #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
-pub(crate) struct HostTlsEntryGuard {
+pub struct HostTlsEntryGuard {
     #[cfg(all(windows, target_arch = "x86_64"))]
     host_tls_ptr: *mut *mut u8,
     #[cfg(all(windows, target_arch = "x86_64"))]
@@ -219,9 +219,10 @@ pub(crate) struct HostTlsEntryGuard {
 
 #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
 impl HostTlsEntryGuard {
-    /// Enter host TLS context for exception-shim dispatch on the calling thread.
+    /// Enter host TLS context for exception handling on the calling thread. Needs no swap
+    /// frame, allocates nothing and takes no lock.
     #[must_use]
-    pub(crate) fn enter_for_host() -> Self {
+    pub fn enter_for_host() -> Self {
         #[cfg(all(windows, target_arch = "x86_64"))]
         {
             win64::enter_host_tls_guard()
@@ -238,7 +239,7 @@ impl HostTlsEntryGuard {
     /// bridge is already available; without the bridge or a swap frame the guard
     /// fails closed without initializing TLS state on the exception path.
     #[must_use]
-    pub(crate) fn host_tls_usable(&self) -> bool {
+    pub fn host_tls_usable(&self) -> bool {
         #[cfg(all(windows, target_arch = "x86_64"))]
         {
             self.usable
