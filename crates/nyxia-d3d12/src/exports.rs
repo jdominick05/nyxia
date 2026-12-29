@@ -5,7 +5,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
-use gantry_host_api::HostGpu;
+use gantry_host_api::{GpuError, HostGpu};
 
 use crate::blob::create_blob;
 use crate::com::{
@@ -874,6 +874,12 @@ impl D3D12RuntimeContext {
 /// command lists).
 pub(crate) fn current_context_is_quiet_exit() -> bool {
     D3D12RuntimeContext::current().is_some_and(|ctx| ctx.frame_sink.is_quiet_exit())
+}
+
+/// Whether a failed call of an object with no sink of its own may be hidden from the guest: a
+/// quiet exit is under way and `error` is the refusal of a closed session.
+pub(crate) fn refused_by_quiet_exit(host: &dyn HostGpu, error: &GpuError) -> bool {
+    current_context_is_quiet_exit() && crate::session_host::refused_by_closed_session(host, error)
 }
 
 pub(crate) fn create_runtime_device(

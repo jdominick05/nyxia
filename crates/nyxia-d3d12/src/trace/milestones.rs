@@ -930,6 +930,12 @@ pub fn record_presented_frame() {
 static PRESENT_CLOCK: OnceLock<Instant> = OnceLock::new();
 static LAST_PRESENT_MS: AtomicU64 = AtomicU64::new(0);
 
+/// Forget the last presented frame, so a new session reports none until its own first one.
+/// `PRESENT_CLOCK` is only the origin of the stored time and stays.
+pub(crate) fn clear_last_present() {
+    LAST_PRESENT_MS.store(0, Ordering::Relaxed);
+}
+
 /// Milliseconds since the last presented frame, or `None` if none was presented.
 ///
 /// Takes no lock and does not allocate, so an exception handler may call it.

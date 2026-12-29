@@ -61,3 +61,15 @@ fn closed_session_calls_fail_only_without_an_exit_request() {
         assert_eq!(close(), S_OK);
     }
 }
+
+#[test]
+fn present_age_is_none_until_the_new_sessions_first_present() {
+    nyxia_d3d12::frame_cost::begin_session();
+    nyxia_d3d12::trace::record_presented_frame();
+    assert!(nyxia_d3d12::trace::ms_since_last_present().is_some());
+
+    nyxia_d3d12::frame_cost::begin_session();
+    assert_eq!(nyxia_d3d12::trace::ms_since_last_present(), None);
+    nyxia_d3d12::trace::record_presented_frame();
+    assert!(nyxia_d3d12::trace::ms_since_last_present().is_some());
+}

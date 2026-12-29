@@ -717,7 +717,7 @@ impl CommandQueueState {
     /// The call then reports success and the fence stays where it is: the session is revoked
     /// before the GPU is idle, so nothing may complete it from the CPU.
     fn refused_by_quiet_exit(&self, error: &GpuError) -> bool {
-        matches!(error, GpuError::DeviceLost) && self.quiet_exit()
+        self.quiet_exit() && crate::session_host::refused_by_closed_session(&*self.host, error)
     }
 
     fn resolve_frame_sink(&self) -> Option<Arc<FrameSink>> {

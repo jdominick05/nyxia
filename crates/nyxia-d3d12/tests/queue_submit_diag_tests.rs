@@ -1310,10 +1310,11 @@ fn queue_submit_diag_child_quiet_exit_command_list() {
         return;
     }
     let (host, dyn_host) = host_pair(FaultQueues::default());
-    let session: Arc<dyn HostGpu> = Arc::new(SessionHostGpu::new(dyn_host));
+    let closing = Arc::new(SessionHostGpu::new(Arc::clone(&dyn_host)));
+    let session: Arc<dyn HostGpu> = closing.clone();
     let sink = Arc::new(FrameSink::new());
     let _context = D3D12RuntimeContext::new(Arc::clone(&session), Arc::clone(&sink), None).enter();
-    let list = create_closed_list_direct(session);
+    let list = create_closed_list_direct(Arc::clone(&session));
     // SAFETY: `list` is a live command list for both calls; it ignores the allocator.
     let reset = || unsafe {
         ((*list.vtbl).reset)(
@@ -1333,13 +1334,81 @@ fn queue_submit_diag_child_quiet_exit_command_list() {
     assert_eq!(host.begin_attempts.load(Ordering::SeqCst), 1);
     assert_eq!(host.end_attempts.load(Ordering::SeqCst), 1);
 
+    let fail_begin = |error| {
+        host.faults
+            .lock()
+            .expect("fault queues lock")
+            .begin_command_list
+            .push_back(error);
+    };
+    // A failure of the live host is not the closed session's refusal, so it stays a failure.
+    fail_begin(GpuError::Unsupported("synthetic begin"));
+    assert_eq!(reset(), E_FAIL);
+    assert!(sink.is_quiet_exit());
+    assert_eq!(reset(), S_OK);
     host.faults
         .lock()
         .expect("fault queues lock")
-        .begin_command_list
+        .end_command_list
+        .push_back(GpuError::Unsupported("synthetic end"));
+    assert_eq!(close(), E_FAIL);
+
+    // The same for a `DeviceLost` that nothing latched: only asking the host tells them apart.
+    let bare = create_closed_list_direct(Arc::clone(&dyn_host));
+    fail_begin(GpuError::DeviceLost);
+    // SAFETY: `bare` is a live command list; it ignores the allocator.
+    let hr = unsafe {
+        ((*bare.vtbl).reset)(
+            bare.as_void_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(hr, E_FAIL);
+    assert!(sink.is_quiet_exit());
+    let queue = new_test_queue(Arc::clone(&dyn_host));
+    let (_, signalled) = test_fence(&host, &dyn_host, 0);
+    host.faults
+        .lock()
+        .expect("fault queues lock")
+        .submit
         .push_back(GpuError::DeviceLost);
-    assert_eq!(reset(), E_FAIL);
+    assert_eq!(call_signal(&queue, &signalled, 5), E_FAIL);
+
+    // A fence error that is not the session's refusal does not return the last seen value.
+    let (fence_id, fence) = test_fence(&host, &dyn_host, 0);
+    host.inner.signal_fence(fence_id, 3).expect("signal");
+    assert_eq!(completed_value(&fence), 3);
+    host.destroy_fence(fence_id);
+    assert_eq!(completed_value(&fence), 0);
+
+    // Closed session: the list is reset to a clean state and nothing recorded reaches the host.
+    assert_eq!(reset(), S_OK);
+    closing.shutdown_quiesce(false);
+    host.reset_attempts();
+    assert_eq!(reset(), S_OK);
+    // SAFETY: As above.
+    unsafe { ((*list.vtbl).dispatch)(list.as_void_ptr(), 1, 1, 1) };
+    assert_eq!(close(), S_OK);
+    assert_eq!(host.begin_attempts.load(Ordering::SeqCst), 0);
+    assert_eq!(host.end_attempts.load(Ordering::SeqCst), 0);
+    assert_eq!(host.submit_attempts.load(Ordering::SeqCst), 0);
+
+    let latched: Arc<dyn HostGpu> = Arc::new(SessionHostGpu::new(Arc::clone(&dyn_host)));
+    let lost = create_closed_list_direct(latched);
+    fail_begin(GpuError::DeviceLost);
+    // SAFETY: `lost` and `live` are live command lists; they ignore the allocator.
+    let hr = unsafe {
+        ((*lost.vtbl).reset)(
+            lost.as_void_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(hr, E_FAIL);
     assert!(!sink.is_quiet_exit());
+    // With the loss latched, even the closed session's refusal is reported.
+    assert_eq!(reset(), E_FAIL);
     println!("SUBMIT_DIAG_CHILD_QUIET_LIST_RAN");
 }
 
