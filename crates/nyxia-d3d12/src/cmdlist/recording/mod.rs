@@ -1,22 +1,26 @@
 //! Command-list recording state, segments, replay log, and lazy root flushing.
 
 mod draw_dispatch;
+mod psb_admission;
+mod root_flush;
 mod skips;
 pub(in crate::cmdlist) use skips::SkippedCall;
 pub(crate) use skips::{Bindings, PendingTable, SkipTextures};
 mod state;
 
-pub(crate) use state::recheck_loop3_late_writes;
-pub(in crate::cmdlist) use state::{
+pub(crate) use psb_admission::recheck_loop3_late_writes;
+pub(in crate::cmdlist) use psb_admission::{
     DiagComputePsbDecision, admit_compute_psb_two_phase,
     diag_compute_psb_shadow_decision_with_shifted, resolve_and_patch_psb_skip_extents,
 };
 #[cfg(test)]
-pub(in crate::cmdlist) use state::{
-    IndirectVaDispatchCtx, derive_attachmentless_render_area, diag_compute_psb_shadow_decision,
+pub(in crate::cmdlist) use psb_admission::{
+    IndirectVaDispatchCtx, diag_compute_psb_shadow_decision,
     diag_compute_psb_shadow_decision_with_rebar, diag_xbox_psb_bitcast_skip_reason,
     xbox_psb_bitcast_skip_reason,
 };
+#[cfg(test)]
+pub(in crate::cmdlist) use state::derive_attachmentless_render_area;
 
 use crate::heap::{CpuDescriptorSlot, HeapEntry};
 use crate::host_handle::{OwnedComputePipeline, OwnedDescriptorHeap, OwnedRootSignature};
