@@ -72,6 +72,7 @@ fn sample_summary(
         shadow_ownership: None,
         pso_lead_time: None,
         memory_ledger: None,
+        frame_cost: None,
     }
 }
 

@@ -59,6 +59,8 @@ use super::readback::PendingB4g4r4a4Readback;
 /// first submit zero-overhead.
 #[derive(Clone, Debug)]
 pub(crate) enum ReplayOp {
+    /// Marks the next dispatch as RT-timed; records nothing itself.
+    RtTimestamp(crate::rt_control::RtTimestampDispatchTag),
     Barriers(Vec<Barrier>),
     GlobalBarriers(Vec<GlobalBarrier>),
     CopyBuffer(BufferCopy),
@@ -138,6 +140,7 @@ impl ReplayOp {
     /// Privacy-safe static command-list operation name for first-error attribution.
     pub(super) const fn op_name(&self) -> &'static str {
         match self {
+            ReplayOp::RtTimestamp(_) => "Dispatch",
             ReplayOp::Barriers(_) => "ResourceBarrier",
             ReplayOp::GlobalBarriers(_) => "GlobalBarrier",
             ReplayOp::CopyBuffer(_) => "CopyBuffer",
@@ -184,6 +187,7 @@ impl ReplayOp {
 
     pub(super) fn replay(&self, host: &dyn HostGpu, cmd: CommandListId) -> GpuResult<()> {
         match self {
+            ReplayOp::RtTimestamp(_) => Ok(()),
             ReplayOp::Barriers(barriers) => host.barriers(cmd, barriers),
             ReplayOp::GlobalBarriers(barriers) => host.global_barriers(cmd, barriers),
             ReplayOp::CopyBuffer(copy) => host.copy_buffer(cmd, copy),

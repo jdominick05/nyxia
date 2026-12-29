@@ -32,12 +32,15 @@ pub(crate) enum BootProbeStatus {
     Faulted,
     /// The probe returned an error before reaching a completed terminal state.
     Error,
+    /// The session was still running when the summary was written; see `frame_cost.snapshot`.
+    Running,
 }
 
 impl BootProbeStatus {
     /// Return the exact status token used in JSON and `[nyxia-boot]` stdout lines.
     pub(crate) fn as_str(self) -> &'static str {
         match self {
+            BootProbeStatus::Running => "RUNNING",
             BootProbeStatus::MapOk => "MAP_OK",
             BootProbeStatus::InitOk => "INIT_OK",
             BootProbeStatus::Exited => "EXITED",

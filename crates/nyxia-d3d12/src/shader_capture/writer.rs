@@ -429,6 +429,7 @@ impl ShaderCapture {
         options: &ShaderCompileOptions,
         max_words: usize,
     ) {
+        let _cost = crate::frame_cost::scope(crate::frame_cost::Category::DiagCapture);
         self.shared.requests.fetch_add(1, Ordering::Relaxed);
         let key = seen_key(cache_key, options, max_words);
         if !lock(&self.shared.seen).insert(key) {
@@ -474,6 +475,7 @@ impl ShaderCapture {
         max_words: usize,
         refusal: Refusal,
     ) {
+        let _cost = crate::frame_cost::scope(crate::frame_cost::Category::DiagCapture);
         let key = seen_key(cache_key, options, max_words);
         if !lock(&self.shared.seen_refusals).insert(key) {
             return;
@@ -498,6 +500,7 @@ impl ShaderCapture {
         root_sig: &NyrsRootSignature,
         stages: &[(ShaderStage, &[u8])],
     ) {
+        let _cost = crate::frame_cost::scope(crate::frame_cost::Category::DiagCapture);
         let digests: Vec<(ShaderStage, [u8; 32])> = stages
             .iter()
             .map(|&(stage, bytes)| (stage, *blake3::hash(bytes).as_bytes()))

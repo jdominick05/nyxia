@@ -131,6 +131,13 @@ impl Slab {
     }
 }
 
+/// One walk, ready to run, of a slab large enough for helper threads (32 MiB), for the tests of
+/// the slow-frame accounting.
+pub(crate) fn large_slab_walk() -> impl Fn() -> u64 {
+    let slab = Slab::new(PARALLEL_PAGES, &[(0, PARALLEL_PAGES * PAGE)]);
+    move || slab.walk()
+}
+
 #[test]
 fn a_change_to_any_byte_of_a_page_changes_its_hash() {
     for len in [1usize, 7, 8, 9, 31, 32, 33, 63, 100, 4095, 4096] {

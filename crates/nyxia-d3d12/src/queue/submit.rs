@@ -28,6 +28,8 @@ use super::{
     ChunkChainFence, CommandQueueState, ID3D12CommandQueue, QUEUE_TIMESTAMP_FREQUENCY_HZ,
     active_queues, is_active_queue,
 };
+use crate::frame_cost::{self, Category};
+use crate::types::{D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY};
 
 /// Maximum segment count submitted in a single `HostGpu::submit` call before chunking
 /// asynchronously via the queue's persistent timeline chain fence.
@@ -376,6 +378,12 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
     if num_command_lists == 0 || command_lists.is_null() {
         return;
     }
+    let _cost = frame_cost::scope(Category::Submit);
+    let _queue = frame_cost::queue_label(match obj.state.desc.ty {
+        D3D12_COMMAND_LIST_TYPE_COMPUTE => "compute",
+        D3D12_COMMAND_LIST_TYPE_COPY => "copy",
+        _ => "direct",
+    });
     // Diagnostic-only Loop 3 late-write rescan, before the upload flush (`#1147`).
     if crate::cmdlist::shadow_arena::late_write_probes_pending()
         && let Some(sa) = obj
@@ -384,6 +392,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             .shadow_arena()
             .and_then(|w| w.upgrade())
     {
+        let _cost = frame_cost::scope(Category::DiagLateWrite);
         // SAFETY: Caller passes `num_command_lists` valid `ID3D12GraphicsCommandList` pointers,
         // and no recording lock is held here.
         unsafe {
@@ -394,7 +403,11 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
         }
     }
     // Flush any persistently-mapped Upload buffers before submitting GPU work.
-    if let Err(error) = obj.state.upload_tracker.flush_all_mapped() {
+    let flushed = {
+        let _cost = frame_cost::scope(Category::Upload);
+        obj.state.upload_tracker.flush_all_mapped()
+    };
+    if let Err(error) = flushed {
         report_queue_diag_failure(
             QueueDiagOperation::ExecuteCommandLists,
             QueueDiagStage::FlushUploads,
@@ -426,6 +439,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
     // no list holds a scan record.
     let mut submit_scan = None;
     if let Some(sa) = submit_arena.as_deref() {
+        let _cost = frame_cost::scope(Category::DiagSubmitScan);
         // SAFETY: Caller passes valid command-list pointers, and no recording, timeline or
         // heap-gate lock is held here.
         let scanned = unsafe {
@@ -527,6 +541,14 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             validated_lists.push(cl);
             replayed.push(needs_replay);
             if needs_replay {
+                // A replay forced by a diagnostic is that diagnostic's cost.
+                let _cost = frame_cost::scope(if crate::frame_inspect::is_capturing() {
+                    Category::DiagCapture
+                } else if needs_resubmit_replay {
+                    Category::Replay
+                } else {
+                    Category::DiagSubmitScan
+                });
                 match cl.state.materialize_replay_segments_for_submit_with_va() {
                     Ok((replay_ids, boundary_group, replay_va_uploads, replay_epoch_guard)) => {
                         pending_replay_va_uploads.extend(replay_va_uploads);
@@ -577,6 +599,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
         });
     }
     if !ids.is_empty() {
+        let descriptor_cost = frame_cost::scope(Category::Descriptors);
         if obj.state.device_origin == DeviceOrigin::Xbox {
             let covered_watched = obj
                 .state
@@ -619,11 +642,13 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             // `reconcile_heaps_for_submit` and `host.submit(ids)` so neither descriptor patching
             // nor earlier command lists in a batch can ever observe uninitialized `S_shadow` VRAM
             // (`#1095`). Runs unconditionally even when `collected` is empty.
-            if let Err(error) =
+            let copied = {
+                let _cost = frame_cost::scope(Category::ShadowCopy);
                 sa.flush_pending_pre_submit_copies(&*obj.state.host, |copy_cmd, timeout| {
                     submit_and_wait_queue_copy_cmd(obj, copy_cmd, timeout).map(|_| ())
                 })
-            {
+            };
+            if let Err(error) = copied {
                 if matches!(error, GpuError::DeviceLost) {
                     mark_queue_device_lost(obj);
                 }
@@ -684,6 +709,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 referenced_shadow_heaps = collected;
             }
         }
+        drop(descriptor_cost);
         let pending_rbs: Vec<_> = validated_lists
             .iter()
             .flat_map(|cl| cl.state.snapshot_pending_b4g4r4a4_readbacks())
@@ -762,6 +788,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
         let any_diag_psb_uma_admitted = validated_lists
             .iter()
             .any(|cl| cl.state.has_diag_psb_uma_admitted());
+        let validate_cost = frame_cost::scope(Category::DiagValidate);
         // Opt-in BVH shadow-subrange validator (`#1016`): strictly zero staging allocations,
         // zero `copy_buffer` calls, and zero fence waits when `NYXIA_RT_DIAG_VALIDATE` is off.
         // Collects ONLY the mutating shadow subranges recorded on the command lists in THIS
@@ -960,6 +987,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 }
             }
         }
+        drop(validate_cost);
         let needs_worker = !pending_bop_writes.is_empty()
             || !pending_uma_copies.is_empty()
             || !pending_query_resolves.is_empty();
@@ -996,7 +1024,9 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             || needs_worker
             || !pending_rbs.is_empty()
             || obj.state.upload_tracker.has_device_timeline()
-            || pending_replay_epochs.iter().any(|g| g.is_pinned());
+            || pending_replay_epochs
+                .iter()
+                .any(|g| g.is_pinned() || g.has_rt_timestamps());
 
         if needs_timeline {
             // Hold a shared `heap_reconcile_gate` read guard across `{ host.submit;
@@ -1130,7 +1160,9 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     for (cl, &was_replayed) in validated_lists.iter().zip(&replayed) {
                         cl.state
                             .transition_recording_epoch_to_submitted(&tl.reaper, ticket);
-                        if !was_replayed {
+                        if was_replayed {
+                            cl.state.release_unexecuted_rt_timestamps();
+                        } else {
                             cl.state.commit_rt_timestamps_for_submit(&tl.reaper, ticket);
                         }
                     }
@@ -1163,6 +1195,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                         cl.state.apply_xbox_texture_state_transitions();
                         cl.state.apply_texture_state_transitions();
                         if crate::frame_inspect::is_capturing() {
+                            let _cost = frame_cost::scope(Category::DiagCapture);
                             let (ops, skips, heaps) = cl.state.snapshot_for_frame_inspect();
                             let indirects = cl.state.snapshot_indirect_captures_for_frame_inspect();
                             crate::frame_inspect::harvest_submitted_command_list_with_boundary(
@@ -1215,6 +1248,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     obj.state.upload_tracker.reap_deferred(&*obj.state.host);
                     if !bvh_validate_targets.is_empty() || !bvh_traversal_validate_targets.is_empty()
                     {
+                        let _cost = frame_cost::scope(Category::DiagValidate);
                         match obj.state.host.wait_fence(reaper.fence(), ticket, None) {
                             Ok(()) => {
                                 let device_timeline = obj.state.upload_tracker.device_timeline();
@@ -1314,6 +1348,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     }
                     // A wait that times out loses this sample and changes nothing else.
                     if let Some(slot) = sample_slot {
+                        let _cost = frame_cost::scope(Category::DiagTelemetry);
                         let line = match obj.state.host.wait_fence(
                             reaper.fence(),
                             ticket,

@@ -242,6 +242,7 @@ impl<K: Eq + Hash + Clone, V: Clone> SingleFlightMap<K, V> {
                 let slot = Arc::clone(slot);
                 drop(state);
                 let _block_guard = on_block(false);
+                let _cost = crate::frame_cost::scope(crate::frame_cost::Category::PipelineWait);
                 return slot.wait().map(|value| (value, FlightRole::Waited));
             }
             let slot = Arc::new(InFlightSlot::new());

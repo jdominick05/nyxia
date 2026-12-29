@@ -23,6 +23,8 @@ pub(crate) use self::memory::{GuestCharge, PhysicalMapTargetOutcome, detached_le
 pub use self::memory::{
     GuestMemoryLedger, GuestMemoryLedgerSnapshot, detached_guest_memory_snapshot,
 };
+pub(crate) use self::sync::observe_guest_wait;
+pub use self::sync::{GuestWaitObserver, set_guest_wait_observer};
 pub(crate) use self::threads::WorkerContextGuard;
 #[cfg(test)]
 use self::threads::{MIN_GUEST_THREAD_STACK_BYTES, effective_guest_thread_stack_size};

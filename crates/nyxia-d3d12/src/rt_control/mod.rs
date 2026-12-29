@@ -8,7 +8,7 @@ mod config;
 mod timestamps;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub(crate) use bvh_counter_delta::{
     TelemetryShader, add_telemetry_shader, begin_bvh_counter_capture_window,

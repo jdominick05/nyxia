@@ -429,6 +429,7 @@ pub(super) unsafe extern "win64" fn cmd_draw_instanced(
     start_vertex_location: u32,
     start_instance_location: u32,
 ) {
+    let _cost = crate::frame_cost::scope(crate::frame_cost::Category::Record);
     crate::trace::record_draw_call_attempted();
     // SAFETY: Valid command list pointer.
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
@@ -625,6 +626,7 @@ pub(super) unsafe extern "win64" fn cmd_draw_indexed_instanced(
     base_vertex_location: i32,
     start_instance_location: u32,
 ) {
+    let _cost = crate::frame_cost::scope(crate::frame_cost::Category::Record);
     crate::trace::record_draw_call_attempted();
     // SAFETY: Valid command list pointer.
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
@@ -1124,6 +1126,7 @@ pub(super) unsafe fn cmd_dispatch_with_flags(
 
 nyxia_guest_fn! {
 pub(super) unsafe extern "win64" fn cmd_dispatch(this: *mut c_void, x: u32, y: u32, z: u32) {
+    let _cost = crate::frame_cost::scope(crate::frame_cost::Category::Record);
     // SAFETY: Caller passes a valid command-list pointer or null (handled in `cmd_dispatch_inner`).
     unsafe { cmd_dispatch_inner(this, x, y, z, None) };
 }
@@ -1434,6 +1437,7 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             rec.compute_pso_uses_va_translated_bda = meta.uses_va_translated_bda;
             rec.compute_pso_uses_bvh_software_traversal = meta.uses_bvh_software_traversal;
             rec.compute_pso_shader_digest = pso.state.compute_shader_digest();
+            rec.label_compute_pipeline_for_timing(id);
             crate::frame_inspect::record_compute_pso_digest_if_enabled(
                 &obj.state.host,
                 id,

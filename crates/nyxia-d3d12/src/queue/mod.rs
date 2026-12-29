@@ -796,6 +796,7 @@ impl CommandQueueState {
     /// promoting `Undefined` to `Common` after copy) and must be created with
     /// `TextureUsage::copy_source = true` on backends that enforce usage flags.
     pub fn present_resource(&self, resource: &ID3D12Resource) -> HRESULT {
+        let _cost = crate::frame_cost::scope(crate::frame_cost::Category::Present);
         let (tex_id, width, height, format) =
             match validate_presentable_resource(&self.host, resource) {
                 Ok(info) => info,
