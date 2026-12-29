@@ -231,6 +231,9 @@ pub(crate) struct PipelineCacheSummary {
     /// Raw `VkResult` error code returned by `vkCreatePipelineCache`, when `status == "driver_rejected_fallback"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) vk_result: Option<i32>,
+    /// Saves made during the session, when they were on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) checkpoints: Option<crate::pipeline_cache::CheckpointSummary>,
 }
 
 impl PipelineCacheSummary {
@@ -266,6 +269,7 @@ impl PipelineCacheSummary {
             replaced_with_empty: status.was_replaced_with_empty(),
             reject_reason,
             vk_result,
+            checkpoints: None,
         }
     }
 }

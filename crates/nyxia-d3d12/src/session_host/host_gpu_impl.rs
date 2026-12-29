@@ -393,6 +393,7 @@ impl HostGpu for SessionHostGpu {
     fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
         let inner = self.require_inner("create_command_list")?;
         let id = noting_device_loss(inner.create_command_list(kind))?;
+        frame_cost::add_list_created();
         if let Some(timer) = self.gpu_timer(&inner) {
             timer.list_created(id, kind);
         }
@@ -408,6 +409,7 @@ impl HostGpu for SessionHostGpu {
                 timer.list_released(list, true);
             }
             inner.destroy_command_list(list);
+            self.submitted_lists().remove(&list);
             self.track_resources(|t| {
                 ResourceTracker::remove_handle(
                     &mut t.command_lists,
@@ -419,10 +421,11 @@ impl HostGpu for SessionHostGpu {
     }
 
     fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
-        noting_device_loss(
-            self.require_inner("begin_command_list")?
-                .begin_command_list(list),
-        )
+        let inner = self.require_inner("begin_command_list")?;
+        if frame_cost::enabled() && self.submitted_lists().remove(&list) {
+            frame_cost::add_list_rebegun();
+        }
+        noting_device_loss(inner.begin_command_list(list))
     }
 
     fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
@@ -635,6 +638,9 @@ impl HostGpu for SessionHostGpu {
     fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
         let inner = self.require_inner("submit")?;
         frame_cost::add_submit();
+        if frame_cost::enabled() {
+            self.submitted_lists().extend(desc.command_lists);
+        }
         let _cost = frame_cost::scope(Category::VkSubmit);
         noting_device_loss(match self.gpu_timer(&inner) {
             Some(timer) => timer.submit(&*inner, desc, frame_cost::current_queue(), |desc| {

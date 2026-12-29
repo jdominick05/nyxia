@@ -4,6 +4,7 @@ mod descriptor_heap;
 mod encoding;
 mod memory_heap;
 mod registry;
+mod scan;
 mod storage;
 
 #[cfg(test)]
