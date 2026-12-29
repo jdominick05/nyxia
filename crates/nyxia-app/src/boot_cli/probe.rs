@@ -1385,6 +1385,9 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
                 upload_flush: facts.upload_flush,
                 resource_memory_profile: facts.resource_memory_profile,
                 execute_indirect: facts.execute_indirect,
+                same_root_signature_sets: Some(
+                    crate::boot_summary::SameRootSignatureSetsSummary::capture(),
+                ),
                 xbox_cmdlist_ext_slots: facts.xbox_cmdlist_ext_slots,
                 dstorage: facts.dstorage,
                 pipeline_cache: facts.pipeline_cache,
@@ -1494,6 +1497,8 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
             summary.upload_flush = wave67_outcomes.upload_flush;
             summary.resource_memory_profile = wave67_outcomes.resource_memory_profile;
             summary.execute_indirect = wave67_outcomes.execute_indirect;
+            summary.same_root_signature_sets =
+                Some(crate::boot_summary::SameRootSignatureSetsSummary::capture());
             summary.xbox_cmdlist_ext_slots = wave67_outcomes.xbox_cmdlist_ext_slots;
             summary.dstorage = wave67_outcomes.dstorage;
             summary.pipeline_cache = pipeline_cache_outcome;

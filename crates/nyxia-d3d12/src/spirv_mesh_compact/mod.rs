@@ -22,16 +22,23 @@
 //! - **Fail-closed paired analysis:** Inventories every use of candidate `Location` variables and
 //!   derived access chains in both modules, returning borrowed slices untouched on any unrecognized
 //!   shape (`OpCopyMemory`/`OpCopyMemorySized`, dynamic component index, pointer passed as function
-//!   argument, `PerPrimitiveEXT`, `Component`, `FragmentBarycentricKHR`/`BaryCoord`/`PerVertexKHR`,
-//!   array-typed fragment inputs, non-`vec4<f32>` `Location` types, `OpGroupDecorate` on candidate
-//!   variables, initializers, or malformed SPIR-V).
+//!   argument, `PerPrimitiveEXT`, `Component`, array-typed fragment inputs without `PerVertexKHR`,
+//!   a `Location` to be packed that is not `vec4<f32>` (16-bit and integer ones included), a
+//!   barycentric built-in declared as a block member, `OpGroupDecorate` on candidate variables,
+//!   initializers, or malformed SPIR-V).
+//! - **`PerVertexKHR` locations are pinned:** a `Location` that a per-vertex fragment input uses
+//!   keeps its number, type and components in both stages; packed variables take the other
+//!   numbers. Its element may be any 16- or 32-bit float or integer scalar or vector. The pass
+//!   gives up when such an input can span several `Location`s, shares one with another input, or
+//!   has no mesh output. A barycentric built-in declared on a variable has no `Location` and does
+//!   not affect the pass.
 //! - **Dead-output pruning + same-qualifier dense packing:** Live channels are `(old_loc, comp)`
 //!   written by MS (recognizing `gfx10-spv`'s zero-fill `OpCompositeConstruct` idiom as well as
 //!   direct scalar `OpAccessChain` stores) and read by PS (or empty when `ps_absent`). Live
 //!   channels are grouped strictly by equal qualifier-set tuple across **both** MS output
-//!   decorations and PS input decorations, packed up to 4 scalars per sequential `new_loc`, and
-//!   rewritten only when `new_locations_count < old_locations_count` **and** the post-packing byte
-//!   total fits within `32,768` bytes.
+//!   decorations and PS input decorations, packed up to 4 scalars per new `Location`, and rewritten
+//!   only when `new_locations_count < old_locations_count` **and** the output-memory formula over
+//!   the rewritten mesh module gives at most `32,768` bytes.
 
 mod analyze;
 mod header;
@@ -58,8 +65,6 @@ const EXECUTION_MODE_OUTPUT_PRIMITIVES_EXT: u32 = 5270;
 
 const STORAGE_CLASS_INPUT: u32 = 1;
 const STORAGE_CLASS_OUTPUT: u32 = 3;
-
-const CAPABILITY_FRAGMENT_BARYCENTRIC_KHR: u32 = 5284;
 
 const BUILTIN_BARY_COORD_KHR: u32 = 5286;
 const BUILTIN_BARY_COORD_NO_PERSP_KHR: u32 = 5287;

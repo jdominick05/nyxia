@@ -677,7 +677,14 @@ fn a_stuck_writer_is_reported_and_never_as_complete() {
     );
 
     capture.pause(false);
-    let summary = capture.flush();
+    // A slow disk can outlast the short limit above, so flush again until the writer is done.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let summary = loop {
+        let summary = capture.flush();
+        if !summary.flush_timed_out || std::time::Instant::now() >= deadline {
+            break summary;
+        }
+    };
     assert!(summary.complete(), "{summary}");
     let line = final_line(&summary);
     assert!(

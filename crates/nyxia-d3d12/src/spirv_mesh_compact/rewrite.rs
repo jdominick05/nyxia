@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::analyze::{MsAnalysis, PsAnalysis, analyze_fragment_module, analyze_mesh_module};
-use super::header::scan_mesh_header;
+use super::header::{mesh_output_memory_bytes, scan_mesh_header};
 use super::{
     DECORATION_LOCATION, HEADER_WORDS, InterpQuals, MESH_OUTPUT_MEMORY_FLOOR_BYTES,
     OP_ACCESS_CHAIN, OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT, OP_CONSTANT, OP_COPY_OBJECT,
@@ -13,26 +13,27 @@ use super::{
 
 #[derive(Clone, Copy, Debug)]
 struct PackedLocation {
-    new_loc: u32,
+    /// `Location` number; the index in the packed list differs where one is pinned.
+    location: u32,
     ms_quals: InterpQuals,
     ps_quals: InterpQuals,
 }
 
-/// Checks whether all 4 components `(loc, 0..4)` map identically to `(new_loc, 0..4)` of one
-/// compacted location.
+/// Checks whether all 4 components `(loc, 0..4)` map identically to `(slot, 0..4)` of one
+/// packed variable. `channel_map` values are `(index into the packed list, component)`.
 fn whole_location_identity_target(
     channel_map: &HashMap<(u32, u32), (u32, u32)>,
     loc: u32,
 ) -> Option<u32> {
-    let &(new_loc, 0) = channel_map.get(&(loc, 0))? else {
+    let &(slot, 0) = channel_map.get(&(loc, 0))? else {
         return None;
     };
     for c in 1..4u32 {
-        if channel_map.get(&(loc, c)).copied() != Some((new_loc, c)) {
+        if channel_map.get(&(loc, c)).copied() != Some((slot, c)) {
             return None;
         }
     }
-    Some(new_loc)
+    Some(slot)
 }
 
 fn rewrite_mesh_module(
@@ -200,7 +201,7 @@ fn rewrite_mesh_module(
                     encode_word0(4, OP_DECORATE),
                     new_var,
                     DECORATION_LOCATION,
-                    packed.new_loc,
+                    packed.location,
                 ]);
                 packed.ms_quals.emit_decorations(new_var, &mut out);
             }
@@ -222,19 +223,19 @@ fn rewrite_mesh_module(
                 let ptr = ops[0];
                 let obj = ops[1];
                 if let Some(&ac) = ms.ac_v4.get(&ptr) {
-                    if let Some(new_loc) = whole_location_identity_target(channel_map, ac.loc) {
+                    if let Some(slot) = whole_location_identity_target(channel_map, ac.loc) {
                         let new_ptr = alloc_id(&mut next_id)?;
                         out.extend_from_slice(&[
                             encode_word0(5, OP_ACCESS_CHAIN),
                             ptr_out_v4,
                             new_ptr,
-                            new_ms_vars[new_loc as usize],
+                            new_ms_vars[slot as usize],
                             ac.slot_id,
                         ]);
                         out.extend_from_slice(&[encode_word0(3, OP_STORE), new_ptr, obj]);
                     } else {
                         for lane in 0..4u32 {
-                            if let Some(&(new_loc, new_comp)) = channel_map.get(&(ac.loc, lane)) {
+                            if let Some(&(slot, new_comp)) = channel_map.get(&(ac.loc, lane)) {
                                 let ext_id = alloc_id(&mut next_id)?;
                                 let new_ptr = alloc_id(&mut next_id)?;
                                 out.extend_from_slice(&[
@@ -248,7 +249,7 @@ fn rewrite_mesh_module(
                                     encode_word0(6, OP_ACCESS_CHAIN),
                                     ptr_out_f32,
                                     new_ptr,
-                                    new_ms_vars[new_loc as usize],
+                                    new_ms_vars[slot as usize],
                                     ac.slot_id,
                                     u32_const_ids[new_comp as usize],
                                 ]);
@@ -263,13 +264,13 @@ fn rewrite_mesh_module(
                     continue;
                 }
                 if let Some(&ac) = ms.ac_f32.get(&ptr) {
-                    if let Some(&(new_loc, new_comp)) = channel_map.get(&(ac.loc, ac.comp)) {
+                    if let Some(&(slot, new_comp)) = channel_map.get(&(ac.loc, ac.comp)) {
                         let new_ptr = alloc_id(&mut next_id)?;
                         out.extend_from_slice(&[
                             encode_word0(6, OP_ACCESS_CHAIN),
                             ptr_out_f32,
                             new_ptr,
-                            new_ms_vars[new_loc as usize],
+                            new_ms_vars[slot as usize],
                             ac.slot_id,
                             u32_const_ids[new_comp as usize],
                         ]);
@@ -436,7 +437,7 @@ fn rewrite_fragment_module<'b>(
                     encode_word0(4, OP_DECORATE),
                     new_var,
                     DECORATION_LOCATION,
-                    packed.new_loc,
+                    packed.location,
                 ]);
                 packed.ps_quals.emit_decorations(new_var, &mut out);
             }
@@ -458,20 +459,20 @@ fn rewrite_fragment_module<'b>(
                 let res_id = ops[1];
                 let ptr = ops[2];
                 if let Some(&cand) = ps.candidates_by_id.get(&ptr) {
-                    if let Some(new_loc) = whole_location_identity_target(channel_map, cand.loc) {
+                    if let Some(slot) = whole_location_identity_target(channel_map, cand.loc) {
                         out.extend_from_slice(&[
                             encode_word0(4, OP_LOAD),
                             v4f32_ty,
                             res_id,
-                            new_ps_vars[new_loc as usize],
+                            new_ps_vars[slot as usize],
                         ]);
                     } else {
                         // Load each referenced new location at most once per `OpLoad` site.
                         let mut loaded_new_vars: HashMap<u32, u32> = HashMap::new();
                         let mut comps = [f32_zero; 4];
                         for lane in 0..4u32 {
-                            if let Some(&(new_loc, new_comp)) = channel_map.get(&(cand.loc, lane)) {
-                                let loaded_vec = match loaded_new_vars.get(&new_loc) {
+                            if let Some(&(slot, new_comp)) = channel_map.get(&(cand.loc, lane)) {
+                                let loaded_vec = match loaded_new_vars.get(&slot) {
                                     Some(&id) => id,
                                     None => {
                                         let id = alloc_id(&mut next_id)?;
@@ -479,9 +480,9 @@ fn rewrite_fragment_module<'b>(
                                             encode_word0(4, OP_LOAD),
                                             v4f32_ty,
                                             id,
-                                            new_ps_vars[new_loc as usize],
+                                            new_ps_vars[slot as usize],
                                         ]);
-                                        loaded_new_vars.insert(new_loc, id);
+                                        loaded_new_vars.insert(slot, id);
                                         id
                                     }
                                 };
@@ -509,13 +510,13 @@ fn rewrite_fragment_module<'b>(
                     continue;
                 }
                 if let Some(&ac) = ps.ac_f32.get(&ptr) {
-                    if let Some(&(new_loc, new_comp)) = channel_map.get(&(ac.loc, ac.comp)) {
+                    if let Some(&(slot, new_comp)) = channel_map.get(&(ac.loc, ac.comp)) {
                         let loaded_vec = alloc_id(&mut next_id)?;
                         out.extend_from_slice(&[
                             encode_word0(4, OP_LOAD),
                             v4f32_ty,
                             loaded_vec,
-                            new_ps_vars[new_loc as usize],
+                            new_ps_vars[slot as usize],
                         ]);
                         out.extend_from_slice(&[
                             encode_word0(5, OP_COMPOSITE_EXTRACT),
@@ -567,11 +568,12 @@ pub(crate) fn compact_mesh_fragment_interface<'a, 'b>(
         return (Cow::Borrowed(ms_words), Cow::Borrowed(ps_words));
     }
 
-    // Fail-closed paired analysis of both modules.
-    let Some(ms) = analyze_mesh_module(ms_words, ms_scan) else {
+    // Fail-closed paired analysis of both modules. The fragment stage says which `Location`s
+    // are pinned, so it comes first.
+    let Some(ps) = analyze_fragment_module(ps_words, ps_absent) else {
         return (Cow::Borrowed(ms_words), Cow::Borrowed(ps_words));
     };
-    let Some(ps) = analyze_fragment_module(ps_words, ps_absent) else {
+    let Some(ms) = analyze_mesh_module(ms_words, ms_scan, &ps.pinned) else {
         return (Cow::Borrowed(ms_words), Cow::Borrowed(ps_words));
     };
 
@@ -597,16 +599,21 @@ pub(crate) fn compact_mesh_fragment_interface<'a, 'b>(
 
     let mut packed_locs: Vec<PackedLocation> = Vec::new();
     let mut channel_map: HashMap<(u32, u32), (u32, u32)> = HashMap::new();
+    // Packed variables take the `Location` numbers that no `PerVertexKHR` input uses, in order.
+    let mut free_locations = (0u32..).filter(|loc| !ps.pinned.contains(loc));
     for ((ms_quals, ps_quals), channels) in groups {
         for chunk in channels.chunks(4) {
-            let new_loc = packed_locs.len() as u32;
+            let slot = packed_locs.len() as u32;
+            let Some(location) = free_locations.next() else {
+                return (Cow::Borrowed(ms_words), Cow::Borrowed(ps_words));
+            };
             packed_locs.push(PackedLocation {
-                new_loc,
+                location,
                 ms_quals,
                 ps_quals,
             });
             for (new_comp, &(old_loc, old_comp)) in chunk.iter().enumerate() {
-                channel_map.insert((old_loc, old_comp), (new_loc, new_comp as u32));
+                channel_map.insert((old_loc, old_comp), (slot, new_comp as u32));
             }
         }
     }
@@ -617,23 +624,14 @@ pub(crate) fn compact_mesh_fragment_interface<'a, 'b>(
         return (Cow::Borrowed(ms_words), Cow::Borrowed(ps_words));
     }
 
-    let removed_scalars = (old_locations_count - new_locations_count).saturating_mul(4);
-    let new_per_vertex_scalars = ms.per_vertex_scalars.saturating_sub(removed_scalars);
-    let new_output_memory_bytes = u64::from(new_per_vertex_scalars)
-        .saturating_mul(4)
-        .saturating_mul(u64::from(ms.output_vertices))
-        .saturating_add(
-            u64::from(ms.per_primitive_scalars)
-                .saturating_mul(4)
-                .saturating_mul(u64::from(ms.output_primitives)),
-        );
-    if new_output_memory_bytes > MESH_OUTPUT_MEMORY_FLOOR_BYTES {
-        return (Cow::Borrowed(ms_words), Cow::Borrowed(ps_words));
-    }
-
     let Some(new_ms) = rewrite_mesh_module(ms_words, &ms, &packed_locs, &channel_map) else {
         return (Cow::Borrowed(ms_words), Cow::Borrowed(ps_words));
     };
+    // The host's own formula, over the module that it would get.
+    if mesh_output_memory_bytes(&new_ms).is_none_or(|bytes| bytes > MESH_OUTPUT_MEMORY_FLOOR_BYTES)
+    {
+        return (Cow::Borrowed(ms_words), Cow::Borrowed(ps_words));
+    }
     let Some(new_ps) = rewrite_fragment_module(ps_words, &ps, &packed_locs, &channel_map) else {
         return (Cow::Borrowed(ms_words), Cow::Borrowed(ps_words));
     };

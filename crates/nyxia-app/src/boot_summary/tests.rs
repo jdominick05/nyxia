@@ -70,6 +70,7 @@ fn sample_summary(
         shadow_slabs_by_origin: None,
         vram_residency: None,
         shadow_ownership: None,
+        same_root_signature_sets: None,
         pso_lead_time: None,
         memory_ledger: None,
         frame_cost: None,
