@@ -1,6 +1,7 @@
 //! `ID3D12GraphicsCommandList` COM object with lazy Vulkan 1.3 dynamic render pass scoping.
 
 mod barriers;
+mod builder_diag;
 mod copy;
 mod draws;
 mod indirect;
@@ -87,6 +88,7 @@ use readback::flush_b4g4r4a4_readbacks_for_staging;
 use recording::{InlineUploadBlock, PhaseRootState, Recording, Segment, trace_cmdlist_resubmit};
 use vtable::{CMDLIST_VTBL, XBOX_CMDLIST_VTBL};
 
+pub(crate) use builder_diag::print_builder_totals;
 pub(crate) use queries::PendingQueryResolve;
 pub(crate) use readback::{
     PendingB4g4r4a4Readback, destroy_retired_buffers_after_b4g4r4a4,

@@ -456,8 +456,10 @@ fn on_frame_presented(
             active.begin_bvh_validation_capture();
             *ACTIVE_CAPTURE.lock().unwrap_or_else(|p| p.into_inner()) = Some(active);
             PHASE.store(PHASE_CAPTURING, Ordering::Release);
-            crate::rt_control::arm_capture_root_dump();
+            // The window reads the rays sampled so far; the dump asked for after it lists the
+            // structures they walked.
             crate::rt_control::begin_bvh_counter_capture_window();
+            crate::rt_control::arm_capture_root_dump();
             drop(op_guard);
             emit_inspect_line(&format!(
                 "[nyxia-d3d12] frame_inspect action=start frame_index={frame_index}"

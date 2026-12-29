@@ -1,6 +1,8 @@
 //! Range-level CPU/GPU ownership map, clamped sub-page hashing, and cap-merge planning for
 //! `ShadowArena` (`#1066`, `#1070`, `#1072`).
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use super::{
     MAX_HASHED_PAGES_PER_RANGE, MAX_OWNERSHIP_RANGES, OWNERSHIP_HASH_PAGE_BYTES,
     PAGE_HASH_UNTRACKED,
@@ -122,6 +124,29 @@ impl ShadowRange {
         }
         out
     }
+}
+
+/// Say once, as a coalesced range outgrows the pages hashed to see CPU writes
+/// (`NYXIA_RT_DIAG_VALIDATE=1`). `before` are the lengths of the ranges merged into it.
+fn note_unchecked_range(start: u64, len: u64, before: [u64; 2]) {
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    let Some(line) = unchecked_range_line(start, len, before) else {
+        return;
+    };
+    if crate::rt_control::rt_diag_validate_env_enabled()
+        && SAID.fetch_add(1, Ordering::Relaxed) < 32
+    {
+        eprintln!("{line}");
+    }
+}
+
+fn unchecked_range_line(start: u64, len: u64, before: [u64; 2]) -> Option<String> {
+    let checked = MAX_HASHED_PAGES_PER_RANGE as u64 * OWNERSHIP_HASH_PAGE_BYTES;
+    (len > checked && before.iter().all(|&b| b <= checked)).then(|| {
+        format!(
+            "[nyxia-rt-validate] shadow_range_over_hashed_pages slab_offset={start} bytes={len} hashed_bytes={checked}"
+        )
+    })
 }
 
 /// Compute the clamped slab-relative byte sub-range `[sub_start, sub_end)` owned by a
@@ -808,6 +833,12 @@ impl SlabOwnershipMap {
         }
 
         self.tiles.mark(merged_start, merged_end);
+        let longest_before = self.ranges[idx..merge_end]
+            .iter()
+            .map(|r| r.end - r.start)
+            .max()
+            .unwrap_or(0);
+        note_unchecked_range(merged_start, merged_end - merged_start, [longest_before, 0]);
         let first_page = merged_start / OWNERSHIP_HASH_PAGE_BYTES;
         let last_page_excl = merged_end.div_ceil(OWNERSHIP_HASH_PAGE_BYTES);
         let page_count = usize::try_from(last_page_excl.saturating_sub(first_page))
@@ -866,6 +897,11 @@ impl SlabOwnershipMap {
             let old_left_end = left.end;
             let new_start = left.start;
             let new_end = right.end;
+            note_unchecked_range(
+                new_start,
+                new_end - new_start,
+                [old_left_end - old_left_start, right.end - right.start],
+            );
             let new_first = new_start / OWNERSHIP_HASH_PAGE_BYTES;
             let new_last_excl = new_end.div_ceil(OWNERSHIP_HASH_PAGE_BYTES);
             let new_count = usize::try_from(new_last_excl.saturating_sub(new_first))
@@ -1080,5 +1116,25 @@ impl SlabOwnershipMap {
             }
         }
         self.apply_modified_subpages(&modified)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_range_is_named_when_it_first_outgrows_the_hashed_pages() {
+        let checked = MAX_HASHED_PAGES_PER_RANGE as u64 * OWNERSHIP_HASH_PAGE_BYTES;
+        assert!(unchecked_range_line(0, checked, [0, 0]).is_none());
+        assert_eq!(
+            unchecked_range_line(4096, checked + 1, [checked, 0]).as_deref(),
+            Some(
+                "[nyxia-rt-validate] shadow_range_over_hashed_pages slab_offset=4096 bytes=268435457 hashed_bytes=268435456"
+            )
+        );
+        // Growth of a range that was already over is not said again.
+        assert!(unchecked_range_line(0, checked * 2, [checked + 1, 0]).is_none());
+        assert!(unchecked_range_line(0, checked * 2, [1, checked + 1]).is_none());
     }
 }

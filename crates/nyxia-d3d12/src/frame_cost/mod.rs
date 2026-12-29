@@ -526,6 +526,7 @@ pub fn note_device_lost() {
     }
     // The submissions in flight, whether or not frame times are on.
     crate::submit_log::print_on_device_lost();
+    crate::cmdlist::print_builder_totals();
 }
 
 /// Whether [`note_device_lost`] has been called this session.

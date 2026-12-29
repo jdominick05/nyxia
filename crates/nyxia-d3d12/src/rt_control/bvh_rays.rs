@@ -1029,6 +1029,52 @@ impl BvhTelemetryBuffer {
     }
 }
 
+/// Structures listed by [`sampled_ray_roots`].
+const MAX_RAY_ROOTS: usize = 16;
+
+/// One acceleration structure the kept rays walked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RayRoot {
+    /// A ray started in it; otherwise a ray moved to it from another one.
+    pub(super) top: bool,
+    pub(super) base: u64,
+    /// The first node a ray visited in it.
+    pub(super) node: u64,
+}
+
+/// Add the structures `steps` walks, given as `(base, node)`, to `roots`, each base once per level.
+fn add_ray_roots(steps: impl Iterator<Item = (u64, u64)>, roots: &mut Vec<RayRoot>) {
+    let mut previous = None;
+    for (index, (base, node)) in steps.enumerate() {
+        if previous == Some(base) {
+            continue;
+        }
+        previous = Some(base);
+        let top = index == 0;
+        if roots.len() < MAX_RAY_ROOTS && !roots.iter().any(|r| r.base == base && r.top == top) {
+            roots.push(RayRoot { top, base, node });
+        }
+    }
+}
+
+/// The structures walked by the rays kept so far on every live device.
+pub(super) fn sampled_ray_roots() -> Vec<RayRoot> {
+    let mut roots = Vec::new();
+    for buffer in live_bvh_telemetry_buffers() {
+        let buffer: Arc<BvhTelemetryBuffer> = buffer;
+        for record in &buffer.ray_state().records {
+            add_ray_roots(
+                record
+                    .steps
+                    .iter()
+                    .map(|s| (s.base_address(), s.guest_address)),
+                &mut roots,
+            );
+        }
+    }
+    roots
+}
+
 /// The sampled rays of every device in the session, with their summary.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BvhRayReport {
@@ -1062,6 +1108,40 @@ pub fn snapshot_global_bvh_rays() -> Option<BvhRayReport> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ray_roots_list_each_structure_once_with_its_first_node() {
+        let mut roots = Vec::new();
+        let walk = [
+            (0x1000, 0x1040),
+            (0x1000, 0x1080),
+            (0x2000, 0x2040),
+            (0x1000, 0x10c0),
+        ];
+        add_ray_roots(walk.into_iter(), &mut roots);
+        add_ray_roots(walk.into_iter(), &mut roots);
+        assert_eq!(
+            roots,
+            [
+                RayRoot {
+                    top: true,
+                    base: 0x1000,
+                    node: 0x1040
+                },
+                RayRoot {
+                    top: false,
+                    base: 0x2000,
+                    node: 0x2040
+                },
+                // Returned to after the bottom level: the same base, now not as a start.
+                RayRoot {
+                    top: false,
+                    base: 0x1000,
+                    node: 0x10c0
+                },
+            ]
+        );
+    }
 
     fn step(pointer: u64, base: u64) -> Step {
         let base_40 = base >> 8;

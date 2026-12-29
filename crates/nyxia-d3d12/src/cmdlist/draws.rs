@@ -1047,6 +1047,12 @@ pub(super) unsafe fn cmd_dispatch_inner(
         crate::trace::trace_cmdlist_dispatch_rejected(reason);
         return;
     }
+    super::builder_diag::note_builder_dispatch(
+        obj,
+        &rec,
+        super::builder_diag::recorded_dispatch_source(),
+        Some([gx, gy, gz]),
+    );
     rec.bind_bvh_telemetry_for_compute(
         &obj.state.rt_control,
         obj.state.bvh_telemetry(),

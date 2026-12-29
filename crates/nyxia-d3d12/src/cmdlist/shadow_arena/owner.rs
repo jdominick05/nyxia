@@ -2502,6 +2502,7 @@ impl ShadowArenaOwner {
     pub(super) fn ensure_shadow_for_submit_scan(
         &self,
         slab_id: BufferId,
+        targets_in_slab: usize,
     ) -> GpuResult<Option<u64>> {
         if self.has_current_shadow(slab_id) {
             return Ok(Some(0));
@@ -2527,7 +2528,7 @@ impl ShadowArenaOwner {
         if live.saturating_add(bytes) > bound {
             drop(owned);
             if let Some(line) = self.memory_refusal_line(slab_id, guest_base, bytes, live, bound) {
-                eprintln!("{line}");
+                eprintln!("{line} targets_in_slab={targets_in_slab}");
             }
             return Ok(None);
         }
@@ -2969,7 +2970,7 @@ mod tests {
         assert!(line.contains(" uptime_ms="));
         assert!(!line.contains("612340000") && !line.contains("0x"));
         // The refusal itself is unchanged and the slab is reported once.
-        assert_eq!(owner.ensure_shadow_for_submit_scan(slab_buf), Ok(None));
+        assert_eq!(owner.ensure_shadow_for_submit_scan(slab_buf, 1), Ok(None));
         assert!(
             owner
                 .memory_refusal_line(slab_buf, slab_va, slab_size, 0, 1)

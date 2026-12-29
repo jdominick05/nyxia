@@ -299,7 +299,11 @@ fn ensure_target_shadows(
             continue;
         }
         seen.push(target.slab_id);
-        match sa.ensure_shadow_for_submit_scan(target.slab_id) {
+        let in_slab = targets
+            .iter()
+            .filter(|t| t.slab_id == target.slab_id)
+            .count();
+        match sa.ensure_shadow_for_submit_scan(target.slab_id, in_slab) {
             Ok(Some(bytes)) => counts.bytes_allocated += bytes,
             Ok(None) => {
                 counts.refusals += 1;
