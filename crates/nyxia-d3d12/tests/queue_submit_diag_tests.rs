@@ -39,6 +39,7 @@ use nyxia_d3d12::com::{
 };
 use nyxia_d3d12::device::{ID3D12Device, create_device};
 use nyxia_d3d12::dxgi::FrameSink;
+use nyxia_d3d12::exports::D3D12RuntimeContext;
 use nyxia_d3d12::fence::{ID3D12Fence, new_fence};
 use nyxia_d3d12::heap::DescriptorRegistry;
 use nyxia_d3d12::queue::{ID3D12CommandQueue, new_command_queue};
@@ -1300,4 +1301,53 @@ fn device_loss_is_reported_whether_it_comes_before_or_after_the_exit_request() {
         assert!(!sink.is_quiet_exit());
         assert_eq!(call_signal(&queue, &fence, 6), E_FAIL);
     }
+}
+
+/// Runs in a child process: it binds the process-wide runtime context that command lists read.
+#[test]
+fn queue_submit_diag_child_quiet_exit_command_list() {
+    if std::env::var_os(CHILD_MARKER_ENV).is_none() {
+        return;
+    }
+    let (host, dyn_host) = host_pair(FaultQueues::default());
+    let session: Arc<dyn HostGpu> = Arc::new(SessionHostGpu::new(dyn_host));
+    let sink = Arc::new(FrameSink::new());
+    let _context = D3D12RuntimeContext::new(Arc::clone(&session), Arc::clone(&sink), None).enter();
+    let list = create_closed_list_direct(session);
+    // SAFETY: `list` is a live command list for both calls; it ignores the allocator.
+    let reset = || unsafe {
+        ((*list.vtbl).reset)(
+            list.as_void_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    // SAFETY: As above.
+    let close = || unsafe { ((*list.vtbl).close)(list.as_void_ptr()) };
+
+    // Before the revoke the host is live and still gets every call.
+    sink.request_exit();
+    host.reset_attempts();
+    assert_eq!(reset(), S_OK);
+    assert_eq!(close(), S_OK);
+    assert_eq!(host.begin_attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(host.end_attempts.load(Ordering::SeqCst), 1);
+
+    host.faults
+        .lock()
+        .expect("fault queues lock")
+        .begin_command_list
+        .push_back(GpuError::DeviceLost);
+    assert_eq!(reset(), E_FAIL);
+    assert!(!sink.is_quiet_exit());
+    println!("SUBMIT_DIAG_CHILD_QUIET_LIST_RAN");
+}
+
+#[test]
+fn command_list_calls_after_exit_request_reach_a_live_host_and_report_a_real_loss() {
+    run_child(
+        "queue_submit_diag_child_quiet_exit_command_list",
+        "SUBMIT_DIAG_CHILD_QUIET_LIST_RAN",
+        None,
+    );
 }

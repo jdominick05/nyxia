@@ -2589,6 +2589,18 @@ unsafe extern "win64" fn cmd_get_type(this: *mut c_void) -> D3D12_COMMAND_LIST_T
 
 nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_close(this: *mut c_void) -> HRESULT {
+    // SAFETY: Same pointer contract.
+    let hr = unsafe { cmd_close_host(this) };
+    // Checked after the call: a real device loss has latched by then. Nothing is submitted
+    // during a quiet exit, so a list the closed session could not close does no harm.
+    if hr == E_FAIL && crate::exports::current_context_is_quiet_exit() {
+        return S_OK;
+    }
+    hr
+}
+}
+
+unsafe fn cmd_close_host(this: *mut c_void) -> HRESULT {
     let _cost = crate::frame_cost::scope(crate::frame_cost::Category::Record);
     // SAFETY: Valid command list pointer.
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
@@ -2601,11 +2613,6 @@ unsafe extern "win64" fn cmd_close(this: *mut c_void) -> HRESULT {
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    // Nothing is submitted during a quiet exit, so the list needs no host work.
-    if crate::exports::current_context_is_quiet_exit() {
-        rec.closed = true;
-        return S_OK;
-    }
     if rec.closed {
         crate::trace::record_cmdlist_close_error();
         crate::trace::trace_cmdlist_lifecycle_error("Close", "already_closed");
@@ -2652,11 +2659,43 @@ unsafe extern "win64" fn cmd_close(this: *mut c_void) -> HRESULT {
         S_OK
     }
 }
-}
 
 /// Shared reset implementation for standard `ID3D12GraphicsCommandList::Reset` (slot 10) and
 /// Xbox `ResetX` (slot 139).
 unsafe fn cmd_reset_inner(
+    this: *mut c_void,
+    allocator: *mut c_void,
+    initial_pso: *mut c_void,
+) -> HRESULT {
+    // SAFETY: Same pointer contract.
+    let hr = unsafe { cmd_reset_host(this, allocator, initial_pso) };
+    // As in `Close`, checked after the call.
+    if hr != E_FAIL || !crate::exports::current_context_is_quiet_exit() {
+        return hr;
+    }
+    // SAFETY: `cmd_reset_host` accepted the pointer.
+    let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
+        return hr;
+    };
+    let mut rec = obj
+        .state
+        .recording
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    // Buffers the list still owns stay with it: destroying them would need a GPU wait that the
+    // closed session cannot do.
+    for seg in &mut rec.segments {
+        seg.ended = false;
+        seg.replay_ops.clear();
+    }
+    rec.closed = false;
+    rec.in_pass = false;
+    rec.last_error = None;
+    rec.last_error_op = None;
+    S_OK
+}
+
+unsafe fn cmd_reset_host(
     this: *mut c_void,
     _allocator: *mut c_void,
     initial_pso: *mut c_void,
@@ -2667,24 +2706,6 @@ unsafe fn cmd_reset_inner(
         crate::trace::trace_cmdlist_lifecycle_error("Reset", "null_this");
         return E_INVALIDARG;
     };
-    // As in `Close`. Buffers the list still owns stay with it: destroying them would need a GPU
-    // wait that the closed session cannot do.
-    if crate::exports::current_context_is_quiet_exit() {
-        let mut rec = obj
-            .state
-            .recording
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        for seg in &mut rec.segments {
-            seg.ended = false;
-            seg.replay_ops.clear();
-        }
-        rec.closed = false;
-        rec.in_pass = false;
-        rec.last_error = None;
-        rec.last_error_op = None;
-        return S_OK;
-    }
     let (needs_retire_wait, was_submitted_without_tickets, tickets_to_wait) = {
         let rec = obj
             .state
