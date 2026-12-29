@@ -1249,7 +1249,7 @@ impl UploadTracker {
                 return 0;
             }
         }
-        backing.upload_dirty_subresources(host).unwrap_or(0)
+        backing.upload_dirty_or_count(host)
     }
 
     /// Compare the textures that [`Self::upload_on_reference`] put off. A failed upload does not
@@ -1263,7 +1263,7 @@ impl UploadTracker {
         };
         for backing in queued.iter().filter_map(Weak::upgrade) {
             backing.recheck_taken();
-            let _ = backing.upload_dirty_subresources(&host);
+            backing.upload_dirty_or_count(&host);
         }
     }
 

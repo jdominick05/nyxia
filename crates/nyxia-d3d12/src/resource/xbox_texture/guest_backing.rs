@@ -41,6 +41,17 @@ use crate::types::{
 /// not a number of scans: one frame can hold hundreds of submissions, and each one scans.
 pub(crate) const SPARE_IDLE: Duration = Duration::from_secs(2);
 
+/// Print `error` once per kind in this process.
+fn report_upload_failure(error: &GpuError) {
+    static SEEN: Mutex<Vec<std::mem::Discriminant<GpuError>>> = Mutex::new(Vec::new());
+    let kind = std::mem::discriminant(error);
+    let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
+    if !seen.contains(&kind) {
+        seen.push(kind);
+        eprintln!("[nyxia-d3d12] texture upload failed, keeping the old content: {error}");
+    }
+}
+
 /// Per-subresource raw tiled baseline tracking state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in super::super) enum TiledSubresourceBaseline {
@@ -231,6 +242,19 @@ impl XboxTextureGuestBacking {
             telemetry.record_reupload_deferred();
         }
         queue
+    }
+
+    /// Upload what changed, for a caller that goes on either way. The texture then keeps its old
+    /// content, so a failure is counted, and the first of each kind is reported.
+    pub(crate) fn upload_dirty_or_count(&self, host: &Arc<dyn HostGpu>) -> u64 {
+        self.upload_dirty_subresources(host)
+            .unwrap_or_else(|error| {
+                if let Some(telemetry) = self.telemetry.as_ref() {
+                    telemetry.record_reupload_failed();
+                }
+                report_upload_failure(&error);
+                0
+            })
     }
 
     pub(crate) fn recheck_taken(&self) {
