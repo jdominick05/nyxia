@@ -931,7 +931,8 @@ unsafe fn xbox_create_placed_resource_x_inner(
                         tex_desc.initial_state,
                         Arc::clone(dev.state.upload_tracker.staging_reaper()),
                     )
-                    .with_memory_pinner(dev.state.memory_pinner.clone()),
+                    .with_memory_pinner(dev.state.memory_pinner.clone())
+                    .with_telemetry(dev.state.xbox_inline_textures.shared_telemetry()),
                 );
                 let allow_initial_upload = (rd.flags
                     & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
@@ -1278,6 +1279,7 @@ unsafe fn xbox_create_committed_resource3_inner(
                         tex_id,
                         tex_desc.initial_state,
                         dev.state.upload_tracker.staging_reaper(),
+                        dev.state.xbox_inline_textures.shared_telemetry(),
                     );
                     let (gpu_address, on_drop) = register_committed_xbox_texture_va(
                         &dev.state,

@@ -934,6 +934,9 @@ pub struct UploadTracker {
     submission_window: AtomicU64,
     /// Textures referenced again within one window, compared at the next submission.
     rechecks: Mutex<Vec<Weak<XboxTextureGuestBacking>>>,
+    /// Held while the queued comparisons upload, so that no submission passes them, and while a
+    /// reference decides between comparing now and queueing.
+    recheck_order: Mutex<()>,
     host: Weak<dyn HostGpu>,
     device_timeline: Option<Arc<DeviceTimeline>>,
     deferred_buffer_reaper: Arc<DeferredBufferReaper>,
@@ -971,6 +974,7 @@ impl UploadTracker {
             staging_reaper: Arc::new(XboxTextureStagingReaper::new_shared(None)),
             submission_window: AtomicU64::new(0),
             rechecks: Mutex::default(),
+            recheck_order: Mutex::default(),
             resource_textures: Arc::default(),
             host: Weak::<gantry_host_api::mock::MockHost>::new(),
             device_timeline: None,
@@ -1022,6 +1026,7 @@ impl UploadTracker {
             )))),
             submission_window: AtomicU64::new(0),
             rechecks: Mutex::default(),
+            recheck_order: Mutex::default(),
             resource_textures: Arc::default(),
             host: Arc::downgrade(host),
             device_timeline: Some(device_timeline),
@@ -1232,33 +1237,34 @@ impl UploadTracker {
         host: &Arc<dyn HostGpu>,
         backing: &Arc<XboxTextureGuestBacking>,
     ) -> u64 {
-        if backing.hashes_content()
-            && !backing.first_reference_in(self.submission_window.load(Ordering::Acquire))
-        {
-            if backing.queue_recheck() {
-                self.rechecks
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push(Arc::downgrade(backing));
+        if backing.hashes_content() {
+            let _order = self.recheck_order.lock().unwrap_or_else(|p| p.into_inner());
+            if !backing.first_reference_in(self.submission_window.load(Ordering::Acquire)) {
+                if backing.queue_recheck() {
+                    self.rechecks
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push(Arc::downgrade(backing));
+                }
+                return 0;
             }
-            return 0;
         }
         backing.upload_dirty_subresources(host).unwrap_or(0)
     }
 
-    /// Compare the textures that [`Self::upload_on_reference`] put off.
-    fn run_rechecks(&self) -> GpuResult<()> {
+    /// Compare the textures that [`Self::upload_on_reference`] put off. A failed upload does not
+    /// fail the submission, as a failed upload at a reference does not fail the descriptor.
+    fn run_rechecks(&self) {
+        let _order = self.recheck_order.lock().unwrap_or_else(|p| p.into_inner());
         self.submission_window.fetch_add(1, Ordering::AcqRel);
         let queued = std::mem::take(&mut *self.rechecks.lock().unwrap_or_else(|p| p.into_inner()));
         let Some(host) = self.host.upgrade() else {
-            return Ok(());
+            return;
         };
-        let mut result = Ok(());
         for backing in queued.iter().filter_map(Weak::upgrade) {
             backing.recheck_taken();
-            result = result.and(backing.upload_dirty_subresources(&host).map(|_| ()));
+            let _ = backing.upload_dirty_subresources(&host);
         }
-        result
     }
 
     /// Remove any tracked inline Xbox UMA texture entry referencing `backing` (e.g. on LRU
@@ -1305,9 +1311,7 @@ impl UploadTracker {
         if let Some(host) = self.host.upgrade() {
             self.reap_deferred(&*host);
         }
-        if let Err(error) = self.run_rechecks() {
-            return (Err(error), 0);
-        }
+        self.run_rechecks();
 
         let force_full = self.force_full_flush.load(Ordering::Relaxed);
 
