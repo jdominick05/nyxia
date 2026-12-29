@@ -15,7 +15,7 @@ const LAYOUT_CONSOLE_LINEAR: u32 = 0x100;
 /// Public `D3D12_TEXTURE_DATA_PITCH_ALIGNMENT`.
 const LINEAR_PITCH_ALIGNMENT: u64 = 256;
 
-/// A single-sample colour 2D texture with one mip level.
+/// A single-sample 2D surface with one mip level: a colour texture, or one plane of a depth one.
 #[derive(Clone, Copy, Debug)]
 pub struct Texture2d {
     /// Width in elements: texels, or blocks of a block-compressed format.
@@ -69,6 +69,37 @@ pub fn texture_2d_bytes(texture: &Texture2d) -> Option<u64> {
         .checked_mul(texture.height.checked_next_multiple_of(block_height)?)?
         .checked_mul(element)?
         .checked_mul(layers)
+}
+
+/// Whether `format` (`DXGI_FORMAT`) is 32-bit depth with 8-bit stencil: `R32G8X24_TYPELESS`,
+/// `D32_FLOAT_S8X24_UINT` and the two views of them.
+#[must_use]
+pub const fn is_depth32_stencil8(format: u32) -> bool {
+    matches!(format, 19..=22)
+}
+
+/// Bytes of the depth plane and of the stencil plane of a 32-bit depth and 8-bit stencil surface.
+///
+/// The GPU keeps the two as separate surfaces, 4 and 1 bytes per sample, and not as the 8 packed
+/// bytes of the format's name. No compression metadata is counted.
+#[must_use]
+pub fn depth32_stencil8_bytes(
+    width: u64,
+    height: u64,
+    layers: u64,
+    layout: u32,
+) -> Option<(u64, u64)> {
+    let plane = |bytes_per_element| {
+        texture_2d_bytes(&Texture2d {
+            width,
+            height,
+            layers,
+            bytes_per_element,
+            layout,
+            gpu_written: true,
+        })
+    };
+    Some((plane(4)?, plane(1)?))
 }
 
 #[cfg(test)]
