@@ -7,7 +7,7 @@ use std::mem::align_of;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gantry_host_api::descriptor::{
     AddressMode, BorderColor, BufferView, CompareOp, Descriptor, DescriptorRange, Filter,
@@ -378,6 +378,16 @@ pub(crate) fn null_descriptor_for_heap(heap_type: u32) -> Option<Descriptor> {
         D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER => Some(Descriptor::Sampler(SamplerDesc::default())),
         _ => None,
     }
+}
+
+/// Lock a heap's `last_synced` words for a scan, counting the wait.
+fn lock_last_synced_for_scan(entry: &HeapEntry) -> std::sync::MutexGuard<'_, Vec<u64>> {
+    let started = crate::frame_cost::enabled().then(Instant::now);
+    let words = entry.last_synced.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(started) = started {
+        crate::frame_cost::add_descriptor_lock_wait(started.elapsed());
+    }
+    words
 }
 
 impl DescriptorRegistry {
@@ -1005,7 +1015,7 @@ impl DescriptorRegistry {
             HeapCpuBacking::Owned(storage) => {
                 let s = start_slot as usize;
                 let e = end_slot as usize;
-                let last_synced = entry.last_synced.lock().unwrap_or_else(|p| p.into_inner());
+                let last_synced = lock_last_synced_for_scan(entry);
                 let slice = storage.get_range(s..e);
                 let read_all = slice.is_some();
                 if let Some(slice) = slice {
@@ -1057,7 +1067,7 @@ impl DescriptorRegistry {
                 let readable_runs =
                     self.readable_placed_runs(backing.address, range_start, range_end, start_slot);
                 let uses_last_synced = {
-                    let last_synced = entry.last_synced.lock().unwrap_or_else(|p| p.into_inner());
+                    let last_synced = lock_last_synced_for_scan(entry);
                     for &(sub_addr, sub_slot, sub_count, _) in &readable_runs {
                         scan_slots(
                             &self.scan_pool,
@@ -1085,11 +1095,18 @@ impl DescriptorRegistry {
             return read_all;
         }
         let differing = (changed.len() + cleared.len()) as u64;
+        let timing = crate::frame_cost::enabled();
+        let clock = || timing.then(Instant::now);
+        let spent = |start: Option<Instant>| start.map_or(Duration::ZERO, |at| at.elapsed());
+        let mut cost = crate::frame_cost::DescriptorMirrorCost::default();
         let mut undisturbed = true;
         let mut mirrored_count = 0u64;
         let mut cleared_count = 0u64;
         {
+            let locking = clock();
             let _scrub_guard = self.lock_scrub_read();
+            cost.lock = spent(locking);
+            let resolving = clock();
             let resolved: Vec<ResolvedMirrorEntry> = {
                 // Preserve strict lock order: `retired_texture_views` -> `tokens`.
                 let retired = self
@@ -1147,11 +1164,27 @@ impl DescriptorRegistry {
                 }
                 out
             };
+            cost.resolve = spent(resolving);
             if resolved.is_empty() && cleared.is_empty() {
                 crate::frame_cost::add_descriptor_slot_results(0, 0, differing);
+                crate::frame_cost::add_descriptor_mirror_cost(&cost);
                 return read_all;
             }
+            let locking = clock();
             let mut slots = entry.slots.write().unwrap_or_else(|p| p.into_inner());
+            cost.lock += spent(locking);
+            let committing = clock();
+            let mut write = |slot: u32, descs: &[Descriptor]| {
+                let start = clock();
+                let ok = host.write_descriptors(host_heap, slot, descs).is_ok();
+                if ok {
+                    let count = descs.len() as u32;
+                    host.descriptors_written(DescriptorRange::new(host_heap, slot, count));
+                }
+                cost.host += spent(start);
+                cost.host_writes += 1;
+                ok
+            };
             let mut run_descs: Vec<Descriptor> = Vec::new();
             let mut idx = 0usize;
             while idx < resolved.len() {
@@ -1212,15 +1245,7 @@ impl DescriptorRegistry {
                 }
                 let run_len = run_descs.len();
                 let start_slot_u32 = resolved[run_start].slot;
-                if host
-                    .write_descriptors(host_heap, start_slot_u32, &run_descs)
-                    .is_ok()
-                {
-                    host.descriptors_written(DescriptorRange::new(
-                        host_heap,
-                        start_slot_u32,
-                        run_len as u32,
-                    ));
+                if write(start_slot_u32, &run_descs) {
                     for item in &resolved[run_start..run_start + run_len] {
                         let _ = entry.replace_slot_tracked(
                             &mut slots,
@@ -1238,11 +1263,7 @@ impl DescriptorRegistry {
                     // Fallback per-slot so one stale token (e.g. destroyed TextureId) does not
                     // abort valid neighboring descriptors.
                     for item in &resolved[run_start..run_start + run_len] {
-                        if host
-                            .write_descriptors(host_heap, item.slot, &[item.desc])
-                            .is_ok()
-                        {
-                            host.descriptors_written(DescriptorRange::new(host_heap, item.slot, 1));
+                        if write(item.slot, &[item.desc]) {
                             let _ = entry.replace_slot_tracked(
                                 &mut slots,
                                 item.slot,
@@ -1288,11 +1309,7 @@ impl DescriptorRegistry {
                 } else if already_clear {
                     continue;
                 }
-                if host
-                    .write_descriptors(host_heap, item.slot, &[null_desc])
-                    .is_ok()
-                {
-                    host.descriptors_written(DescriptorRange::new(host_heap, item.slot, 1));
+                if write(item.slot, &[null_desc]) {
                     let _ = entry.replace_slot_tracked(
                         &mut slots,
                         item.slot,
@@ -1308,7 +1325,9 @@ impl DescriptorRegistry {
                     undisturbed = false;
                 }
             }
+            cost.commit = spent(committing);
         }
+        crate::frame_cost::add_descriptor_mirror_cost(&cost);
         crate::frame_cost::add_descriptor_slot_results(
             mirrored_count,
             cleared_count,

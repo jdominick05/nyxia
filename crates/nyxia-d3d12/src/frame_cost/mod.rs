@@ -641,6 +641,9 @@ pub fn guest_wait(handles: &[u64]) -> Scope {
 pub struct DescriptorScans {
     /// Submissions that synced descriptor heaps.
     pub submissions: u64,
+    /// Of those, the ones whose lists set no CBV, SRV and UAV heap, so that nothing in them can
+    /// read such a descriptor.
+    pub heapless_submissions: u64,
     /// Slots read.
     pub slots: u64,
     /// Blocks of 64 slots whose tokens differed from the ones last synced. A rewrite of the same
@@ -658,6 +661,33 @@ pub struct DescriptorScans {
     /// CPU time of the scans, all threads added up; the wall time of small ranges, which are
     /// not measured apart.
     pub cpu_ms: f64,
+    /// Calls that wrote descriptors to the host, each a run of neighbouring slots.
+    pub host_writes: u64,
+    /// Time waiting for the scrub gate and for a heap's slots, after its scan.
+    pub lock_ms: f64,
+    /// Time looking the changed tokens up.
+    pub resolve_ms: f64,
+    /// Time writing what was found, the host calls included.
+    pub commit_ms: f64,
+    /// Time inside those host calls.
+    pub host_ms: f64,
+    /// Syncs a recording or a descriptor copy asked for. Their time and slots are in the figures
+    /// above too, and not in the frame's `descriptors` time.
+    pub off_submit_syncs: u64,
+    /// Slots those syncs mirrored or cleared.
+    pub off_submit_slots: u64,
+    /// Time those syncs took, scan included.
+    pub off_submit_ms: f64,
+}
+
+/// What one sync spent after its scan.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DescriptorMirrorCost {
+    pub(crate) host_writes: u64,
+    pub(crate) lock: Duration,
+    pub(crate) resolve: Duration,
+    pub(crate) commit: Duration,
+    pub(crate) host: Duration,
 }
 
 struct DescriptorCounters {
@@ -672,6 +702,15 @@ struct DescriptorCounters {
     cycles: AtomicU64,
     /// Wall time of the scans whose CPU time was not measured.
     unmeasured_ns: AtomicU64,
+    host_writes: AtomicU64,
+    lock_ns: AtomicU64,
+    resolve_ns: AtomicU64,
+    commit_ns: AtomicU64,
+    host_ns: AtomicU64,
+    heapless_submissions: AtomicU64,
+    off_submit_syncs: AtomicU64,
+    off_submit_slots: AtomicU64,
+    off_submit_ns: AtomicU64,
 }
 
 impl DescriptorCounters {
@@ -686,11 +725,20 @@ impl DescriptorCounters {
             wall_ns: AtomicU64::new(0),
             cycles: AtomicU64::new(0),
             unmeasured_ns: AtomicU64::new(0),
+            host_writes: AtomicU64::new(0),
+            lock_ns: AtomicU64::new(0),
+            resolve_ns: AtomicU64::new(0),
+            commit_ns: AtomicU64::new(0),
+            host_ns: AtomicU64::new(0),
+            heapless_submissions: AtomicU64::new(0),
+            off_submit_syncs: AtomicU64::new(0),
+            off_submit_slots: AtomicU64::new(0),
+            off_submit_ns: AtomicU64::new(0),
         }
     }
 
     /// The counters since the session began, unconverted.
-    fn read(&self) -> [u64; 9] {
+    fn read(&self) -> [u64; 18] {
         [
             &self.submissions,
             &self.slots,
@@ -701,6 +749,15 @@ impl DescriptorCounters {
             &self.wall_ns,
             &self.cycles,
             &self.unmeasured_ns,
+            &self.host_writes,
+            &self.lock_ns,
+            &self.resolve_ns,
+            &self.commit_ns,
+            &self.host_ns,
+            &self.heapless_submissions,
+            &self.off_submit_syncs,
+            &self.off_submit_slots,
+            &self.off_submit_ns,
         ]
         .map(|counter| counter.load(Ordering::Relaxed))
     }
@@ -767,7 +824,7 @@ impl UploadCounters {
 }
 
 /// `now - seen` in reported units.
-fn descriptor_scans(now: [u64; 9], seen: [u64; 9]) -> DescriptorScans {
+fn descriptor_scans(now: [u64; 18], seen: [u64; 18]) -> DescriptorScans {
     let [
         submissions,
         slots,
@@ -778,6 +835,15 @@ fn descriptor_scans(now: [u64; 9], seen: [u64; 9]) -> DescriptorScans {
         wall_ns,
         cycles,
         unmeasured_ns,
+        host_writes,
+        lock_ns,
+        resolve_ns,
+        commit_ns,
+        host_ns,
+        heapless_submissions,
+        off_submit_syncs,
+        off_submit_slots,
+        off_submit_ns,
     ] = std::array::from_fn(|i| now[i].saturating_sub(seen[i]));
     let measured_ms = if cycles == 0 {
         0.0
@@ -786,6 +852,7 @@ fn descriptor_scans(now: [u64; 9], seen: [u64; 9]) -> DescriptorScans {
     };
     DescriptorScans {
         submissions,
+        heapless_submissions,
         slots,
         changed_blocks,
         mirrored_slots,
@@ -793,7 +860,75 @@ fn descriptor_scans(now: [u64; 9], seen: [u64; 9]) -> DescriptorScans {
         left_slots,
         ms: wall_ns as f64 / 1e6,
         cpu_ms: measured_ms + unmeasured_ns as f64 / 1e6,
+        host_writes,
+        lock_ms: lock_ns as f64 / 1e6,
+        resolve_ms: resolve_ns as f64 / 1e6,
+        commit_ms: commit_ns as f64 / 1e6,
+        host_ms: host_ns as f64 / 1e6,
+        off_submit_syncs,
+        off_submit_slots,
+        off_submit_ms: off_submit_ns as f64 / 1e6,
     }
+}
+
+/// Count time a scan waited for a heap's `last_synced`.
+pub(crate) fn add_descriptor_lock_wait(waited: Duration) {
+    let ns = u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX);
+    DESCRIPTOR.lock_ns.fetch_add(ns, Ordering::Relaxed);
+}
+
+thread_local! {
+    static OFF_SUBMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A descriptor sync that no submission asked for, counted apart until this drops.
+#[must_use]
+pub(crate) struct OffSubmitSync(Option<std::time::Instant>);
+
+pub(crate) fn off_submit_sync() -> OffSubmitSync {
+    let started = enabled().then(std::time::Instant::now);
+    OFF_SUBMIT.set(started.is_some());
+    OffSubmitSync(started)
+}
+
+impl Drop for OffSubmitSync {
+    fn drop(&mut self) {
+        if let Some(started) = self.0 {
+            OFF_SUBMIT.set(false);
+            let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            DESCRIPTOR.off_submit_syncs.fetch_add(1, Ordering::Relaxed);
+            DESCRIPTOR.off_submit_ns.fetch_add(ns, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Count what one sync spent after its scan.
+pub(crate) fn add_descriptor_mirror_cost(cost: &DescriptorMirrorCost) {
+    if !enabled() {
+        return;
+    }
+    let ns = |spent: Duration| u64::try_from(spent.as_nanos()).unwrap_or(u64::MAX);
+    for (counter, add) in [
+        (&DESCRIPTOR.host_writes, cost.host_writes),
+        (&DESCRIPTOR.lock_ns, ns(cost.lock)),
+        (&DESCRIPTOR.resolve_ns, ns(cost.resolve)),
+        (&DESCRIPTOR.commit_ns, ns(cost.commit)),
+        (&DESCRIPTOR.host_ns, ns(cost.host)),
+    ] {
+        counter.fetch_add(add, Ordering::Relaxed);
+    }
+}
+
+/// Have accounting count the calling test thread.
+#[cfg(test)]
+pub(crate) fn count_this_test_thread() {
+    IN_TEST_SESSION.set(true);
+}
+
+/// The descriptor counters since the process started.
+#[cfg(test)]
+pub(crate) fn descriptor_totals() -> DescriptorScans {
+    descriptor_scans(DESCRIPTOR.read(), [0; 18])
 }
 
 /// CPU cycles the calling thread has used.
@@ -807,6 +942,13 @@ pub(crate) fn add_descriptor_submission() {
     if enabled() {
         DESCRIPTOR.submissions.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// Count one of those submissions whose lists set no CBV, SRV and UAV heap.
+pub(crate) fn add_descriptor_heapless_submission() {
+    DESCRIPTOR
+        .heapless_submissions
+        .fetch_add(1, Ordering::Relaxed);
 }
 
 /// Count one scan of `slots` descriptor slots that took `wall`; `cycles` is its CPU time where
@@ -833,6 +975,11 @@ pub(crate) fn add_descriptor_slot_results(mirrored: u64, cleared: u64, left: u64
             .cleared_slots
             .fetch_add(cleared, Ordering::Relaxed);
         DESCRIPTOR.left_slots.fetch_add(left, Ordering::Relaxed);
+        if OFF_SUBMIT.get() {
+            DESCRIPTOR
+                .off_submit_slots
+                .fetch_add(mirrored + cleared, Ordering::Relaxed);
+        }
     }
 }
 
@@ -1039,8 +1186,8 @@ struct Session {
     lists_rebegun_seen: u64,
     hashed_seen: u64,
     submits_seen: u64,
-    descriptors_start: [u64; 9],
-    descriptors_seen: [u64; 9],
+    descriptors_start: [u64; 18],
+    descriptors_seen: [u64; 18],
     uploads_start: [u64; 7],
     uploads_seen: [u64; 7],
     frames: u64,
@@ -1284,7 +1431,9 @@ pub fn format_slow_frame(f: &SlowFrame) -> String {
             line,
             " desc_submissions={} desc_slots={} desc_changed_blocks={} desc_scan_ms={:.1} \
              desc_scan_cpu_ms={:.1} desc_mirrored_slots={} desc_cleared_slots={} \
-             desc_left_slots={}",
+             desc_left_slots={} desc_host_writes={} desc_lock_ms={:.1} desc_resolve_ms={:.1} \
+             desc_commit_ms={:.1} desc_host_ms={:.1} desc_heapless_submissions={} desc_offsubmit_syncs={} \
+             desc_offsubmit_slots={} desc_offsubmit_ms={:.1}",
             d.submissions,
             d.slots,
             d.changed_blocks,
@@ -1292,7 +1441,16 @@ pub fn format_slow_frame(f: &SlowFrame) -> String {
             d.cpu_ms,
             d.mirrored_slots,
             d.cleared_slots,
-            d.left_slots
+            d.left_slots,
+            d.host_writes,
+            d.lock_ms,
+            d.resolve_ms,
+            d.commit_ms,
+            d.host_ms,
+            d.heapless_submissions,
+            d.off_submit_syncs,
+            d.off_submit_slots,
+            d.off_submit_ms
         );
     }
     if f.uploads.staged_bytes > 0 {

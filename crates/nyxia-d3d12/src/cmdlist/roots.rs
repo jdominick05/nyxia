@@ -360,6 +360,7 @@ pub(super) fn record_root_table(
             }
         }
         drop(rec);
+        let _apart = crate::frame_cost::off_submit_sync();
         for range in &sync_ranges {
             obj.state.descriptors.sync_heap_range(
                 &*obj.state.host,

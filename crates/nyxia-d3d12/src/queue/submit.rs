@@ -653,6 +653,13 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
         let descriptor_cost = frame_cost::scope(Category::Descriptors);
         if obj.state.device_origin == DeviceOrigin::Xbox {
             frame_cost::add_descriptor_submission();
+            if frame_cost::enabled()
+                && validated_lists
+                    .iter()
+                    .all(|cl| cl.state.snapshot_referenced_cbv_srv_uav_heaps().is_empty())
+            {
+                frame_cost::add_descriptor_heapless_submission();
+            }
             let covered = obj
                 .state
                 .descriptors

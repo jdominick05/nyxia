@@ -7,6 +7,8 @@ mod recent_set;
 mod registry;
 mod scan;
 mod storage;
+#[cfg(test)]
+mod sync_bench;
 
 #[cfg(test)]
 mod tests;
