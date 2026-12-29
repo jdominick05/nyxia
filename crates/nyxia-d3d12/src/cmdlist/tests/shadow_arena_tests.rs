@@ -16438,6 +16438,29 @@ fn shadow_arena_cpu_writes_to_shadowed_parts_reach_the_shadow_as_they_were_read(
         assert_eq!(in_shadow(page * 4096 + 1), 20 + page as u8);
     }
 
+    // Staged pages go without a wait until too many are in flight (32 KiB in tests).
+    let fence = host.create_fence(0).expect("fence");
+    let queue_reaper = Arc::new(crate::queue::ScratchBufferReaper::new(
+        Arc::clone(&host),
+        fence,
+    ));
+    let mut waits = Vec::new();
+    for round in 0..6u8 {
+        for page in 0..4 {
+            write(page * 4096 + 2, 40 + round);
+        }
+        assert_eq!(walk(), 4);
+        arena
+            .flush_pre_submit_copies(&*host, |copy_cmd, _, must_wait| {
+                host.destroy_command_list(copy_cmd);
+                waits.push(must_wait);
+                let ticket = waits.len() as u64;
+                Ok((!must_wait).then(|| (Arc::clone(&queue_reaper), ticket)))
+            })
+            .expect("flush");
+    }
+    assert_eq!(waits, [false, false, true, false, false, true]);
+
     // A part becomes `Shadow` while a list is open, and is written before its copy has run: that
     // copy reads guest memory when it runs, and what the walk read goes after it.
     assert!(arena.invalidate_cpu_range(slab, 3 * 4096, 4096));

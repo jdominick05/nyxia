@@ -690,15 +690,19 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             });
         let mut referenced_shadow_heaps: Vec<Arc<crate::heap::HeapEntry>> = Vec::new();
         if let Some(sa) = batch_shadow_arena.as_deref() {
+            if validated_lists.iter().any(|cl| cl.state.binds_va_pipeline()) {
+                crate::rt_control::shadow_late_pages::note_va_execute();
+            }
             // Put all deferred `S_guest -> S_shadow` copies on the queue strictly BEFORE
             // `reconcile_heaps_for_submit` and `host.submit(ids)` so neither descriptor patching
             // nor earlier command lists in a batch can ever observe uninitialized `S_shadow` VRAM
             // (`#1095`). Runs unconditionally even when `collected` is empty.
             let copied = {
                 let _cost = frame_cost::scope(Category::ShadowCopy);
-                sa.flush_pre_submit_copies(&*obj.state.host, |copy_cmd, timeout, reads_guest| {
-                    if reads_guest {
-                        // The guest may write the source again once this call returns.
+                sa.flush_pre_submit_copies(&*obj.state.host, |copy_cmd, timeout, must_wait| {
+                    if must_wait {
+                        // The guest may write a promotion's source again once this call returns,
+                        // and unwaited staging is bounded.
                         submit_and_wait_queue_copy_cmd(obj, copy_cmd, timeout)?;
                         return Ok(None);
                     }

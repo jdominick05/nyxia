@@ -1318,6 +1318,8 @@ pub(super) struct Recording {
     /// Whether `compute_pso` is structurally proven guarded by the `#934`/`#935` VA->BDA
     /// translation helper and requires host VA-table synchronization + private root-constant binding.
     pub(super) compute_pso_uses_va_translated_bda: bool,
+    /// Whether the list has bound a pipeline that follows guest pointers since its last `Reset`.
+    pub(super) binds_va_pipeline: bool,
     /// Whether `compute_pso` is structurally proven to use `#935`'s guarded software BVH
     /// VA-translation hook (always implies `compute_pso_uses_va_translated_bda`).
     pub(super) compute_pso_uses_bvh_software_traversal: bool,

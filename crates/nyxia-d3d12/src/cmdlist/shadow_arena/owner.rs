@@ -24,7 +24,7 @@ use super::ownership::{
     merge_into_sorted_spans, normalize_spans, subtract_sorted_spans,
 };
 use super::walk::hashed_subpages;
-use super::written::WrittenCopies;
+use super::written::{STAGING_UNWAITED_BYTES, WrittenCopies};
 use super::{
     DEFAULT_SHADOW_INITIAL_FILL_TIMEOUT, MAX_RECORDED_MUTATING_SHADOW_SUBRANGE_BYTES,
     MAX_RECORDED_MUTATING_SHADOW_SUBRANGES, MAX_RECORDED_RT_BUILDER_SUBRANGES, PAGE_HASH_UNTRACKED,
@@ -699,6 +699,9 @@ pub(super) struct ShadowArenaCore {
     pub(super) pending_pre_submit_copies: Mutex<PendingCopies>,
     /// Written copies queued or in flight, kept with the queue; see [`Self::note_written_pending`].
     written_pending: AtomicUsize,
+    /// Staged bytes submitted since the last copy list that was waited for. Only the holder of
+    /// `pre_submit_flush_gate` changes it.
+    staged_unwaited: AtomicU64,
     /// Count of queued plus taken but not yet submitted pre-submit shadow copies (`#1095`).
     /// Incremented on enqueue while holding `entry.ownership` and decremented only once the copy
     /// list is on the host queue (or retired entries are dropped) inside `pre_submit_flush_gate`,
@@ -1234,6 +1237,7 @@ impl ShadowArenaOwner {
             pre_submit_copy_bytes: AtomicU64::new(0),
             pending_pre_submit_copies: Mutex::new(PendingCopies::default()),
             written_pending: AtomicUsize::new(0),
+            staged_unwaited: AtomicU64::new(0),
             pending_or_in_flight_pre_submit_copies: AtomicUsize::new(0),
             pre_submit_flush_gate: Mutex::new(()),
             query,
@@ -1423,9 +1427,9 @@ impl ShadowArenaOwner {
     /// [`Self::flush_pending_pre_submit_copies`] for a caller that submits its batch to the same
     /// host queue next, and so need not always wait.
     ///
-    /// `submit` is told whether the list reads guest memory (promotion copies). If it does, it
-    /// waits as above and returns `None`. If the list only copies staged pages, it may submit
-    /// without waiting, release `cmd` and return the queue reaper and ticket, on which the
+    /// `submit` is told whether it must wait: the list reads guest memory (promotion copies), or
+    /// too many staged bytes are unwaited. If so, it waits as above and returns `None`. If not,
+    /// it may submit without waiting, release `cmd` and return the queue reaper and ticket, on which the
     /// staging buffers are then retired. All D3D12 queues are one host queue, and the barriers of
     /// the list order it after what was submitted before and before what is submitted after.
     pub(crate) fn flush_pre_submit_copies(
@@ -1462,7 +1466,6 @@ impl ShadowArenaOwner {
             return Ok(0);
         }
         let drained_count = drained.len();
-        let reads_guest = drained_count > 0;
 
         let mut live_items: Vec<PendingShadowCopy> = Vec::with_capacity(drained_count);
         let mut grouped: Vec<(BufferId, Arc<ShadowArenaEntry>, Vec<(u64, u64)>)> = Vec::new();
@@ -1581,10 +1584,13 @@ impl ShadowArenaOwner {
             return Err(err);
         }
         drop(epoch_pin);
-        total_copy_bytes += staging.iter().map(|&(_, size)| size).sum::<u64>();
+        let staged: u64 = staging.iter().map(|&(_, size)| size).sum();
+        total_copy_bytes += staged;
+        let unwaited = self.core.staged_unwaited.load(Ordering::Relaxed) + staged;
+        let must_wait = drained_count > 0 || unwaited > STAGING_UNWAITED_BYTES;
 
         let timeout = self.configured_initial_fill_timeout();
-        match submit(cmd, timeout, reads_guest) {
+        match submit(cmd, timeout, must_wait) {
             Ok(in_queue) => {
                 self.core.pre_submit_flushes.fetch_add(1, Ordering::Relaxed);
                 self.core
@@ -1595,6 +1601,11 @@ impl ShadowArenaOwner {
                     .pending_or_in_flight_pre_submit_copies
                     .fetch_sub(drained_count, Ordering::AcqRel);
                 self.finish_written_copies();
+                let in_flight = if in_queue.is_some() { unwaited } else { 0 };
+                self.core
+                    .staged_unwaited
+                    .store(in_flight, Ordering::Relaxed);
+                let waited = in_queue.is_none();
                 match in_queue {
                     Some((reaper, ticket)) => {
                         reaper.retire(ticket, staging.into_iter().map(|(b, _)| b).collect());
@@ -1605,7 +1616,7 @@ impl ShadowArenaOwner {
                         }
                     }
                 }
-                crate::rt_control::shadow_late_pages::note_copy_flush();
+                crate::rt_control::shadow_late_pages::note_copy_flush(waited, in_flight);
                 Ok(total_copy_bytes)
             }
             Err(err) => {

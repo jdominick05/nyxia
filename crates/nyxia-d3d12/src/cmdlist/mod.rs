@@ -1619,6 +1619,15 @@ impl CommandListState {
         self.shadow_arena.get()
     }
 
+    /// Whether the list has bound a pipeline that follows guest pointers, so that it can read any
+    /// mapped guest range.
+    pub(crate) fn binds_va_pipeline(&self) -> bool {
+        self.recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .binds_va_pipeline
+    }
+
     /// Install the owning device's lazy [`crate::rt_control::BvhTelemetryBuffer`] (`#1019`).
     pub(crate) fn set_bvh_telemetry(&self, owner: Arc<crate::rt_control::BvhTelemetryBuffer>) {
         let _ = self.bvh_telemetry.set(owner);
@@ -2479,6 +2488,7 @@ fn new_command_list_with_vtbl_and_allocator(
         compute_workgroup_size: [1, 1, 1],
         compute_pso_uses_unrooted_bda: false,
         compute_pso_uses_va_translated_bda: false,
+        binds_va_pipeline: false,
         compute_pso_uses_bvh_software_traversal: false,
         compute_pso_shader_digest: None,
         compute_pso_va_table_root_param: None,
@@ -2817,6 +2827,7 @@ unsafe fn cmd_reset_inner(
         rec.pending_va_table_uploads.clear();
         rec.loop3_scans.clear();
         rec.oldest_va_table_shadow_generation = None;
+        rec.binds_va_pipeline = false;
         rec.last_va_table_binding = None;
         rec.last_shadow_safe_va_table_binding = None;
         rec.bound_va_table_state = None;
