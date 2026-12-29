@@ -72,7 +72,10 @@ fn page_watch_behaves_per_platform_contract() {
     let mem = default_memory();
     let watch = default_page_watch();
     let page = mem.page_size();
-    let region = mem.reserve_watched(ALLOCATION_GRANULARITY, 0).unwrap();
+    let region_size = (page * 4)
+        .div_ceil(ALLOCATION_GRANULARITY)
+        .saturating_mul(ALLOCATION_GRANULARITY);
+    let region = mem.reserve_watched(region_size, 0).unwrap();
 
     #[cfg(windows)]
     {
@@ -117,11 +120,52 @@ fn page_watch_behaves_per_platform_contract() {
 
     #[cfg(target_os = "linux")]
     {
-        let _ = page;
-        assert!(matches!(
-            watch.register_watch(&region, None),
-            Err(OsError::Unsupported(_))
-        ));
+        use std::sync::atomic::AtomicUsize;
+
+        assert!(region.is_write_watched());
+        mem.commit(&region, 0, page * 4, MemoryProtection::ReadWrite)
+            .unwrap();
+
+        let callback_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&callback_hits);
+        match watch.register_watch(
+            &region,
+            Some(Arc::new(move |_addr| {
+                hits_clone.fetch_add(1, Ordering::Relaxed);
+            })),
+        ) {
+            Ok(handle) => {
+                watch.reset_dirty_pages(&handle).unwrap();
+                let page2 = region.base() + page * 2;
+                let page3 = region.base() + page * 3;
+                // SAFETY: pages 0..4 are committed ReadWrite inside `region`.
+                unsafe {
+                    *(page2 as *mut u8) = 0x7F;
+                    *(page3 as *mut u8) = 0x3E;
+                }
+
+                // Partial take over [0..3*page) clears page 2 while leaving page 3 dirty.
+                let partial = watch
+                    .poll_dirty_pages_in_range(&handle, 0, page * 3, true)
+                    .unwrap();
+                assert_eq!(partial, vec![page2]);
+                assert!(callback_hits.load(Ordering::Relaxed) >= 1);
+
+                let remaining = watch.poll_dirty_pages(&handle, true).unwrap();
+                assert_eq!(remaining, vec![page3]);
+
+                let after_reset = watch.poll_dirty_pages(&handle, false).unwrap();
+                assert!(after_reset.is_empty());
+
+                watch.unregister_watch(handle).unwrap();
+            }
+            Err(OsError::Unsupported(reason)) => {
+                eprintln!(
+                    "skipping Linux PageWatch contract check in os_tests: kernel refused ({reason})"
+                );
+            }
+            Err(other) => panic!("unexpected Linux PageWatch register_watch error: {other:?}"),
+        }
     }
 
     mem.free(region).unwrap();

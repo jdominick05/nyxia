@@ -537,17 +537,19 @@ fn os_dirty_page_tracker_tracks_and_resets_dirty_pages() {
     use nyxia_d3d12::exports::{DirtyPagePoll, DirtyPageTracker};
 
     let tracker = OsDirtyPageTracker::default_platform();
-    let Some(mem) = tracker.allocate_watched(64 * 1024) else {
-        // Non-Windows backends may return Unsupported; fallback path stays sound.
+    let host_page = nyxia_os::default_memory().page_size();
+    let requested = (64 * 1024).max(host_page.saturating_mul(8));
+    let Some(mem) = tracker.allocate_watched(requested) else {
+        // Unsupported OS/kernel configurations fall back cleanly to heap hashing.
         return;
     };
     let base = mem.base_addr();
     let page = mem.page_size();
-    assert!(mem.capacity() >= 64 * 1024);
+    assert!(mem.capacity() >= requested);
     assert_eq!(mem.poll_dirty_pages(true), DirtyPagePoll::Pages(Vec::new()));
 
     unsafe {
-        let slice = std::slice::from_raw_parts_mut(base as *mut u8, 64 * 1024);
+        let slice = std::slice::from_raw_parts_mut(base as *mut u8, mem.capacity());
         slice[2 * page] = 0xAA;
         slice[7 * page] = 0xBB;
     }

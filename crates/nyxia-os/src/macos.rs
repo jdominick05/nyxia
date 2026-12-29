@@ -742,6 +742,10 @@ mod tests {
             Err(OsError::Unsupported(_))
         ));
         assert!(matches!(
+            watch.poll_dirty_pages_in_range(&handle, 0, ALLOCATION_GRANULARITY, true),
+            Err(OsError::Unsupported(_))
+        ));
+        assert!(matches!(
             watch.reset_dirty_pages(&handle),
             Err(OsError::Unsupported(_))
         ));
