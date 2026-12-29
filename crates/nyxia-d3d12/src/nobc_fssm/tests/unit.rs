@@ -8818,3 +8818,30 @@ fn fragment_stated_layout_places_system_values_after_every_enabled_input() {
         ));
     }
 }
+
+#[test]
+fn nobc_fssm_mesh_lane_swizzle_needs_no_lds() {
+    let swizzle = [0xD8D4_005C, 0x0200_0001]; // ds_swizzle_b32 v2, v1 offset:92
+    let lds_write = [0xD834_0000, 0x0000_0100]; // ds_write_b32 v0, v1
+    let psv0 = make_synthetic_psv0_mesh(0, 3, 1, [32, 1, 1]);
+    let compile = |extra: &[u32]| {
+        let mut isa = minimal_mesh_triangle_isa();
+        // Before the first export, after the constants are loaded.
+        let at = 7;
+        isa.splice(at..at, extra.iter().copied());
+        let dxbc = build_synthetic_mesh_nobc_dxbc(&isa, Some(&psv0), &[]);
+        let container = crate::dxbc::parse_dxbc_container(&dxbc).expect("parse mesh dxbc");
+        let dxil = container.dxil_bytes.expect("dxil chunk");
+        compile_nobc_fssm_to_spirv_with_meta(&container, dxil, ShaderStage::Mesh, None)
+    };
+    let compiled = compile(&swizzle).expect("a lane swizzle touches no LDS");
+    validate_spirv_if_available(&compiled.words);
+    for extra in [lds_write.to_vec(), [swizzle, lds_write].concat()] {
+        assert!(matches!(
+            compile(&extra),
+            Err(ShaderBridgeError::Malformed(
+                "NOBC FSSM mesh uses LDS without PSV0 GroupSharedBytesUsed"
+            ))
+        ));
+    }
+}
