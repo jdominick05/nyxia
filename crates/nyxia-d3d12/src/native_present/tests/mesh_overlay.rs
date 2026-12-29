@@ -2,10 +2,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use gantry_host_api::{GpuError, HostGpu};
 use gantry_host_api::command::{LoadOp, Offset3, ScissorRect};
 use gantry_host_api::resource::{Format, ResourceState};
 use gantry_host_api::swapchain::{PresentMode, SurfaceTarget};
+use gantry_host_api::{GpuError, HostGpu};
 
 use super::super::mesh_overlay::premultiplied_blend_state;
 use super::super::{
