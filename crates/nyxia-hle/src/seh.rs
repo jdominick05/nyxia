@@ -173,7 +173,7 @@ const SPAN_TABLE_LOOKUP_RETRIES: usize = 4;
 /// count if an unstable slot or generation change was seen). Returns `None` for
 /// `pc == 0`, not found, negative-scan retry exhaustion, or table overflow (fail closed).
 /// Never takes a mutex.
-pub(crate) fn lookup_module_base_for_pc_for_exception(pc: usize) -> Option<usize> {
+pub fn lookup_module_base_for_pc_for_exception(pc: usize) -> Option<usize> {
     if pc == 0 {
         return None;
     }
@@ -436,6 +436,14 @@ pub fn lookup_module_base_for_pc(pc: usize) -> Option<usize> {
                 && pc < span.base.saturating_add(span.image_size)
         })
         .map(|(_, span)| span.base)
+}
+
+/// Hold the lock that [`lookup_module_base_for_pc`] falls back to, so that a test can show
+/// that a path never takes it.
+#[doc(hidden)]
+#[must_use]
+pub fn hold_module_spans_for_test() -> impl Drop {
+    registry().lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Return the number of currently active registered module spans across the process.
