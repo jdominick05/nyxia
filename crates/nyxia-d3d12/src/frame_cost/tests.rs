@@ -565,3 +565,28 @@ fn translating_and_waiting_for_a_translation_are_kept_apart() {
     assert_eq!(ms(&frame, Category::Translate), 0.0);
     assert!(frame.other[Category::Translate as usize] >= 40.0);
 }
+
+#[test]
+fn a_frame_counts_the_lists_it_creates_and_begins_again() {
+    use gantry_host_api::HostGpu;
+    use gantry_host_api::command::{CommandListKind, SubmitDesc};
+
+    let _on = enabled_session(false);
+    let mut session = Session::new();
+    close(&mut session);
+    let host =
+        crate::SessionHostGpu::new(std::sync::Arc::new(gantry_host_api::mock::MockHost::new()));
+    let list = host
+        .create_command_list(CommandListKind::Graphics)
+        .expect("list");
+    host.begin_command_list(list).expect("begin");
+    host.end_command_list(list).expect("end");
+    host.submit(&SubmitDesc::new(&[list])).expect("submit");
+    host.begin_command_list(list).expect("begin again");
+    sleep(Duration::from_millis(5));
+
+    let frame = close(&mut session).expect("slow");
+    // Other tests create lists too while accounting is on.
+    assert!(frame.lists_created >= 1, "{}", frame.lists_created);
+    assert!(frame.lists_rebegun >= 1, "{}", frame.lists_rebegun);
+}

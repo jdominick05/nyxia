@@ -67,6 +67,13 @@ categories! {
     Translate => "translate",
     TranslateWait => "translate_wait",
     HostAlloc => "host_alloc",
+    TextureUpload => "texture_upload",
+    TexturePinScan => "texture_pin_scan",
+    TextureDetile => "texture_detile",
+    TextureStaging => "texture_staging",
+    TextureImageView => "texture_image_view",
+    TextureSubmit => "texture_submit",
+    TexturePrepare => "texture_prepare",
     GpuWait => "gpu_wait",
     GuestWaitGpu => "guest_wait_gpu",
     GuestWait => "guest_wait",
@@ -120,8 +127,30 @@ impl Category {
     }
 }
 
-/// Milliseconds per category.
-pub type CategoryMs = [f64; COUNT];
+/// Milliseconds per category. A type of its own because an array of more than 32 elements has no
+/// `Default`, which the structs that hold one derive.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CategoryMs(pub [f64; COUNT]);
+
+impl Default for CategoryMs {
+    fn default() -> Self {
+        Self([0.0; COUNT])
+    }
+}
+
+impl std::ops::Deref for CategoryMs {
+    type Target = [f64; COUNT];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for CategoryMs {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
 
 /// How a scope's CPU time is known.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -162,6 +191,8 @@ static OTHER_NS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
 static SHADOW_BYTES_HASHED: AtomicU64 = AtomicU64::new(0);
 static DESCRIPTOR: DescriptorCounters = DescriptorCounters::new();
 static SUBMITS: AtomicU64 = AtomicU64::new(0);
+static LISTS_CREATED: AtomicU64 = AtomicU64::new(0);
+static LISTS_REBEGUN: AtomicU64 = AtomicU64::new(0);
 static FRAME_INDEX: AtomicU64 = AtomicU64::new(0);
 static THREAD_IDS: AtomicU64 = AtomicU64::new(1);
 
@@ -704,6 +735,23 @@ pub(crate) fn add_submit() {
     }
 }
 
+/// Count one host command list, which gets a command pool of its own.
+#[inline]
+pub(crate) fn add_list_created() {
+    if enabled() {
+        LISTS_CREATED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Count one begin of a list that was submitted before. The host gives it a new command pool when
+/// that submission has not finished, and resets its pool otherwise.
+#[inline]
+pub(crate) fn add_list_rebegun() {
+    if enabled() {
+        LISTS_REBEGUN.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// The frame now being built.
 pub(crate) fn current_frame() -> u64 {
     FRAME_INDEX.load(Ordering::Relaxed)
@@ -744,6 +792,10 @@ pub struct SlowFrame {
     pub waits: Vec<(&'static str, f64)>,
     /// Longest single GPU wait: milliseconds, waiter, queue, timeline value.
     pub longest_wait: Option<(f64, &'static str, &'static str, u64)>,
+    /// Host command lists created, each with a command pool.
+    pub lists_created: u64,
+    /// Begins of an already submitted list, which make a pool if its submission still runs.
+    pub lists_rebegun: u64,
     /// Guest RAM re-hashed for shadow copies.
     pub shadow_mb_hashed: f64,
     /// Host queue submissions.
@@ -799,6 +851,8 @@ pub struct Snapshot {
 struct Session {
     last: Option<(Instant, u64)>,
     other_seen: [u64; COUNT],
+    lists_created_seen: u64,
+    lists_rebegun_seen: u64,
     hashed_seen: u64,
     submits_seen: u64,
     descriptors_start: [u64; 9],
@@ -828,15 +882,17 @@ impl Session {
             slow_hard_faults: 0,
             last: None,
             other_seen: [0; COUNT],
+            lists_created_seen: 0,
+            lists_rebegun_seen: 0,
             hashed_seen: 0,
             submits_seen: 0,
             descriptors_start: DESCRIPTOR.read(),
             descriptors_seen: DESCRIPTOR.read(),
             frames: 0,
             slow_frames: 0,
-            total: [0.0; COUNT],
-            slow_total: [0.0; COUNT],
-            other_total: [0.0; COUNT],
+            total: CategoryMs::default(),
+            slow_total: CategoryMs::default(),
+            other_total: CategoryMs::default(),
             worst: Vec::new(),
             readback: BTreeMap::new(),
             awaiting_gpu: Vec::new(),
@@ -875,13 +931,19 @@ impl Session {
         state.published_ns = state.total_published_ns;
 
         let other_now: [u64; COUNT] = std::array::from_fn(|i| OTHER_NS[i].load(Ordering::Relaxed));
-        let other: CategoryMs = std::array::from_fn(|i| {
+        let other: [f64; COUNT] = std::array::from_fn(|i| {
             other_now[i]
                 .saturating_sub(self.other_seen[i])
                 .saturating_sub(published[i]) as f64
                 / 1e6
         });
         self.other_seen = other_now;
+        let created_now = LISTS_CREATED.load(Ordering::Relaxed);
+        let lists_created = created_now
+            .saturating_sub(std::mem::replace(&mut self.lists_created_seen, created_now));
+        let rebegun_now = LISTS_REBEGUN.load(Ordering::Relaxed);
+        let lists_rebegun = rebegun_now
+            .saturating_sub(std::mem::replace(&mut self.lists_rebegun_seen, rebegun_now));
         let hashed_now = SHADOW_BYTES_HASHED.load(Ordering::Relaxed);
         let hashed =
             hashed_now.saturating_sub(std::mem::replace(&mut self.hashed_seen, hashed_now));
@@ -894,7 +956,7 @@ impl Session {
         let (last, thread_id) = self.last.replace((now, state.id))?;
         let ms = now.saturating_duration_since(last).as_secs_f64() * 1000.0;
         let thread_moved = thread_id != state.id;
-        let thread: CategoryMs = if thread_moved {
+        let thread: [f64; COUNT] = if thread_moved {
             [0.0; COUNT]
         } else {
             std::array::from_fn(|i| ns[i] as f64 / 1e6)
@@ -942,13 +1004,15 @@ impl Session {
         Some(SlowFrame {
             frame,
             ms,
-            thread,
+            thread: CategoryMs(thread),
             guest_cpu_ms,
             unexplained_ms,
-            other,
+            other: CategoryMs(other),
             waits,
             longest_wait: longest_wait
                 .map(|(ns, waiter, queue, value)| (ns as f64 / 1e6, waiter, queue, value)),
+            lists_created,
+            lists_rebegun,
             shadow_mb_hashed: hashed as f64 / (1024.0 * 1024.0),
             submits,
             descriptors: descriptor_scans(scans_now, scans_seen),
@@ -1014,8 +1078,9 @@ pub fn format_slow_frame(f: &SlowFrame) -> String {
         .sum();
     let _ = write!(
         line,
-        " | diagnostics_ms={diagnostics:.1} submits={} shadow_mb_hashed={:.0}",
-        f.submits, f.shadow_mb_hashed
+        " | diagnostics_ms={diagnostics:.1} submits={} lists_created={} lists_rebegun={} \
+         shadow_mb_hashed={:.0}",
+        f.submits, f.lists_created, f.lists_rebegun, f.shadow_mb_hashed
     );
     if let Some(reason) = f.readback {
         let _ = write!(line, " readback_reason={reason}");

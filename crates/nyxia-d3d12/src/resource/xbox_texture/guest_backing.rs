@@ -436,6 +436,7 @@ impl XboxTextureGuestBacking {
     pub(crate) fn pin_readable_guest_len(
         &self,
     ) -> Option<(usize, Option<Box<dyn GuestMemoryPin>>)> {
+        let _cost = crate::frame_cost::scope(crate::frame_cost::Category::TexturePinScan);
         let initial_len = self.readable_guest_len();
         if initial_len == 0 {
             return None;
@@ -624,6 +625,7 @@ impl XboxTextureGuestBacking {
         sub_idx: usize,
         capture_raw_baseline: bool,
     ) -> PreparedSubresourceSnapshot {
+        let _cost = crate::frame_cost::scope(crate::frame_cost::Category::TextureDetile);
         let sub = &self.layout.subresources[sub_idx];
         if !self.layout.is_tiled() {
             return PreparedSubresourceSnapshot {
@@ -694,7 +696,9 @@ impl XboxTextureGuestBacking {
             // is committed, readable, bounded by `isize::MAX`, and pinned (when wired) for `pin`.
             let guest_bytes =
                 unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
+            let scan_cost = crate::frame_cost::scope(crate::frame_cost::Category::TexturePinScan);
             let has_nonzero = has_any_nonzero_byte(guest_bytes);
+            drop(scan_cost);
             drop(pin);
             if has_nonzero {
                 let all_subs: Vec<usize> = (0..sub_count).collect();
@@ -718,6 +722,7 @@ impl XboxTextureGuestBacking {
         // committed, readable, bounded by `isize::MAX`, and pinned (when wired) for `pin`.
         let guest_bytes =
             unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
+        let scan_cost = crate::frame_cost::scope(crate::frame_cost::Category::TexturePinScan);
         let mut nonzero = Vec::new();
         let mut zero = Vec::new();
         for idx in 0..sub_count {
@@ -727,6 +732,7 @@ impl XboxTextureGuestBacking {
                 zero.push(idx);
             }
         }
+        drop(scan_cost);
         // Capture & detile non-zero snapshots strictly under `pin`, then drop `pin` BEFORE
         // acquiring `upload_state` or performing any host Vulkan staging calls.
         let capture_raw = self.needs_tiled_raw_baseline();
@@ -1197,6 +1203,7 @@ impl XboxTextureGuestBacking {
             .reaper
             .acquire_staging_buffer(host.as_ref(), staging_total)?;
 
+        let staging_cost = crate::frame_cost::scope(crate::frame_cost::Category::TextureStaging);
         if in_place_linear {
             // Acquire guest-RAM pin ONLY for the `memcpy(guest -> st.last_flushed)` after staging
             // buffer acquisition (preserving prior `last_flushed` on `create_buffer` failure) and
@@ -1270,6 +1277,8 @@ impl XboxTextureGuestBacking {
             host.destroy_buffer(staging_id);
             return Err(e);
         }
+        drop(staging_cost);
+        let submit_cost = crate::frame_cost::scope(crate::frame_cost::Category::TextureSubmit);
 
         let mut pre_barriers = Vec::new();
         let mut post_barriers = Vec::new();
@@ -1351,6 +1360,8 @@ impl XboxTextureGuestBacking {
             }
         };
         st.last_submitted_value = ticket;
+        drop(submit_cost);
+        let _baseline_cost = crate::frame_cost::scope(crate::frame_cost::Category::TextureStaging);
 
         if !undefined_indices.is_empty() {
             let mut states = self
@@ -1424,6 +1435,7 @@ impl XboxTextureGuestBacking {
                 drop(pin);
                 return Ok(None);
             }
+            let _cost = crate::frame_cost::scope(crate::frame_cost::Category::TexturePinScan);
             st.pending_unpopulated
                 .iter()
                 .copied()
@@ -1466,6 +1478,7 @@ impl XboxTextureGuestBacking {
         &self,
         guest_bytes: &[u8],
     ) -> Option<(Vec<usize>, Option<Vec<PreparedSubresourceSnapshot>>)> {
+        let _cost = crate::frame_cost::scope(crate::frame_cost::Category::TexturePinScan);
         let is_tiled = self.layout.is_tiled();
         let readable_len = guest_bytes.len();
         let st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
@@ -1775,6 +1788,7 @@ impl XboxTextureGuestBacking {
                 drop(pin);
                 return Ok(0);
             }
+            let _cost = crate::frame_cost::scope(crate::frame_cost::Category::TexturePinScan);
             st.pending_unpopulated
                 .iter()
                 .copied()
