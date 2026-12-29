@@ -529,7 +529,6 @@ fn translating_and_waiting_for_a_translation_are_kept_apart() {
     assert!(frame.other[Category::Translate as usize] >= 40.0);
 }
 
-#[cfg(windows)]
 #[test]
 fn a_frame_counts_the_lists_it_creates_and_begins_again() {
     use gantry_host_api::HostGpu;

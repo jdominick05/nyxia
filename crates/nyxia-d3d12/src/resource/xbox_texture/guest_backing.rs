@@ -1435,6 +1435,7 @@ impl XboxTextureGuestBacking {
                 drop(pin);
                 return Ok(None);
             }
+            let _cost = crate::frame_cost::scope(crate::frame_cost::Category::TexturePinScan);
             st.pending_unpopulated
                 .iter()
                 .copied()
@@ -1787,6 +1788,7 @@ impl XboxTextureGuestBacking {
                 drop(pin);
                 return Ok(0);
             }
+            let _cost = crate::frame_cost::scope(crate::frame_cost::Category::TexturePinScan);
             st.pending_unpopulated
                 .iter()
                 .copied()
