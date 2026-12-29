@@ -13,8 +13,9 @@ mod xbox_texture;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::mem::MaybeUninit;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering, compiler_fence};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Instant;
 
@@ -409,6 +410,166 @@ impl ResourceInner {
         Ok(len as u64)
     }
 
+    fn flush_spans_with<'a>(
+        &self,
+        buf_id: BufferId,
+        spans: &[Range<usize>],
+        mut chunk_for: impl FnMut(&Range<usize>) -> &'a [u8],
+    ) -> GpuResult<u64> {
+        let mut map_start = usize::MAX;
+        let mut map_end = 0usize;
+        for span in spans {
+            if span.end > span.start {
+                map_start = map_start.min(span.start);
+                map_end = map_end.max(span.end);
+            }
+        }
+        if map_end <= map_start {
+            return Ok(0);
+        }
+        let map_len = map_end - map_start;
+        let mut mapped = self
+            .host
+            .map_buffer(buf_id, map_start as u64, map_len as u64)?;
+        let mut write_res = Ok(());
+        let mut written_spans = 0usize;
+        let mut total_written = 0u64;
+        for span in spans {
+            let span_len = span.end.saturating_sub(span.start);
+            if span_len == 0 {
+                written_spans += 1;
+                continue;
+            }
+            let chunk = chunk_for(span);
+            debug_assert_eq!(chunk.len(), span_len);
+            let rel_offset = (span.start - map_start) as u64;
+            if let Err(err) = mapped.write(rel_offset, chunk) {
+                write_res = Err(err);
+                break;
+            }
+            total_written = total_written.saturating_add(span_len as u64);
+            written_spans += 1;
+        }
+        self.host.unmap_buffer(mapped);
+        for span in &spans[..written_spans] {
+            let span_len = span.end.saturating_sub(span.start);
+            if span_len > 0 {
+                self.notify_shadow_cpu_write(
+                    buf_id,
+                    span.start as u64,
+                    span_len as u64,
+                    Some(span.start as u64),
+                );
+            }
+        }
+        write_res?;
+        Ok(total_written)
+    }
+
+    fn flush_packed_spans(
+        &self,
+        buf_id: BufferId,
+        spans: &[Range<usize>],
+        staging: &[u8],
+    ) -> GpuResult<u64> {
+        let mut staging_off = 0usize;
+        self.flush_spans_with(buf_id, spans, |span| {
+            let span_len = span.end - span.start;
+            let chunk = &staging[staging_off..staging_off + span_len];
+            staging_off += span_len;
+            chunk
+        })
+    }
+
+    fn flush_spans_from_slice(
+        &self,
+        buf_id: BufferId,
+        data: &[u8],
+        spans: &[Range<usize>],
+    ) -> GpuResult<u64> {
+        self.flush_spans_with(buf_id, spans, |span| &data[span.clone()])
+    }
+
+    #[inline]
+    fn small_shadow_key(&self) -> usize {
+        Arc::as_ptr(&self.shadow) as usize
+    }
+
+    fn clear_small_shadow_last_flushed(&self) {
+        if let Some(map) = SMALL_SHADOW_LAST_FLUSHED.get() {
+            let removed = map
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&self.small_shadow_key());
+            if let Some(entry) = removed {
+                crate::trace::resource_memory_profile()
+                    .record_buffer_cpu_shadow_free(entry.bytes.len() as u64);
+            }
+        }
+    }
+
+    fn store_small_shadow_last_flushed(&self, buf_id: BufferId, snapshot: Vec<u8>) {
+        let new_len = snapshot.len() as u64;
+        let entry = SmallShadowLastFlushed {
+            host_key: host_arc_key(&self.host),
+            buf_id,
+            bytes: snapshot,
+        };
+        let old_len = small_shadow_last_flushed()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(self.small_shadow_key(), entry)
+            .map_or(0, |prev| prev.bytes.len() as u64);
+        if new_len > old_len {
+            crate::trace::resource_memory_profile()
+                .record_buffer_cpu_shadow_alloc(new_len - old_len);
+        } else if old_len > new_len {
+            crate::trace::resource_memory_profile()
+                .record_buffer_cpu_shadow_free(old_len - new_len);
+        }
+    }
+
+    fn flush_small_shadow_unmap_span(
+        &self,
+        buf_id: BufferId,
+        data: &[u8],
+        span: Range<usize>,
+    ) -> u64 {
+        let size = data.len();
+        if span.start >= span.end || span.end > size {
+            return 0;
+        }
+        let span_len = span.end - span.start;
+        // SAFETY: Caller holds `self.shadow`, keeping `data` allocated for `size` bytes, and
+        // `span.end <= size` was verified above.
+        let staging = unsafe { copy_snapshot_once(data.as_ptr().add(span.start), span_len) };
+        match self.flush_slice(buf_id, span.start, &staging) {
+            Ok(bytes) => {
+                if span.start == 0 && span.end == size {
+                    self.store_small_shadow_last_flushed(buf_id, staging);
+                } else {
+                    let key = self.small_shadow_key();
+                    let host_key = host_arc_key(&self.host);
+                    if let Some(map) = SMALL_SHADOW_LAST_FLUSHED.get() {
+                        let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
+                        if let Some(entry) = guard.get_mut(&key)
+                            && entry.host_key == host_key
+                            && entry.buf_id == buf_id
+                            && entry.bytes.len() == size
+                        {
+                            entry.bytes[span].copy_from_slice(&staging);
+                        }
+                    }
+                }
+                bytes
+            }
+            Err(_) => {
+                self.clear_small_shadow_last_flushed();
+                0
+            }
+        }
+    }
+
     /// Write repacked CPU readback bytes into the host buffer and mirror into any active shadow
     /// backing so both unmapped `Map()` calls and persistently mapped pointers observe the data.
     pub(crate) fn write_readback_bytes(
@@ -427,6 +588,9 @@ impl ResourceInner {
         let guest_off = offset.checked_sub(self.host_buffer_offset);
         self.notify_shadow_cpu_write(buf_id, offset, data.len() as u64, guest_off);
         let mut guard = self.shadow.lock().unwrap_or_else(|p| p.into_inner());
+        if self.memory_class == MemoryClass::Upload {
+            self.clear_small_shadow_last_flushed();
+        }
         if let Some(shadow) = guard.as_mut()
             && shadow.map_count > 0
             && let Ok(start) = usize::try_from(offset)
@@ -640,39 +804,11 @@ impl ResourceInner {
                     // SAFETY: `is_committed_readable_guest_range` verified that
                     // `[sync.addr .. sync.addr + sync.size)` is committed and CPU-readable, and
                     // either `sync._pin` or `transient_pin` (when installed) prevents unmap,
-                    // decommit, or readability revocation for the duration of this read scope.
-                    let src =
-                        unsafe { std::slice::from_raw_parts(sync.addr as *const u8, sync.size) };
-                    if src == prev.as_slice() {
-                        drop(transient_pin);
-                        sync.record_clean_scan();
-                        return Ok(UploadFlushOutcome::skipped_clean());
-                    }
-                    const CHUNK: usize = 4096;
-                    let mut spans: Vec<Range<usize>> = Vec::new();
-                    let mut offset = 0usize;
-                    let mut dirty_bytes = 0usize;
-                    while offset < sync.size {
-                        let end = offset.saturating_add(CHUNK).min(sync.size);
-                        if src[offset..end] != prev[offset..end] {
-                            dirty_bytes = dirty_bytes.saturating_add(end - offset);
-                            if let Some(last) = spans.last_mut()
-                                && last.end == offset
-                            {
-                                last.end = end;
-                            } else {
-                                spans.push(offset..end);
-                            }
-                        }
-                        offset = end;
-                    }
-                    let mut staging = Vec::with_capacity(dirty_bytes);
-                    for span in &spans {
-                        staging.extend_from_slice(&src[span.clone()]);
-                    }
-                    (spans, staging)
+                    // decommit, or readability revocation for the duration of this single-pass
+                    // scan (`prev.len() == sync.size`).
+                    unsafe { diff_blocks_single_pass(sync.addr as *const u8, prev.as_slice()) }
                 };
-                // Drop the transient pin BEFORE any host upload call (`flush_slice`) so
+                // Drop the transient pin BEFORE any host upload call (`flush_packed_spans`) so
                 // concurrent `UpdatePageMappingsX` batches are never blocked during host I/O.
                 drop(transient_pin);
                 if spans.is_empty() {
@@ -680,18 +816,10 @@ impl ResourceInner {
                     return Ok(UploadFlushOutcome::skipped_clean());
                 }
                 sync.record_dirty_upload();
-                let mut total_written = 0u64;
-                let mut staging_off = 0usize;
-                for span in spans {
-                    let span_len = span.end - span.start;
-                    let chunk = &staging[staging_off..staging_off + span_len];
-                    let bytes = self.flush_slice(buf_id, span.start, chunk)?;
-                    // Update snapshot from the exact bytes written to the host (TOCTOU-safe
-                    // against concurrent guest CPU writes and never hides failed flushes).
-                    prev[span].copy_from_slice(chunk);
-                    total_written = total_written.saturating_add(bytes);
-                    staging_off += span_len;
-                }
+                let total_written = self.flush_packed_spans(buf_id, &spans, &staging)?;
+                // Update snapshot from the exact staged bytes written to the host (TOCTOU-safe
+                // against concurrent guest CPU writes and never hides failed flushes).
+                apply_packed_spans(prev, &spans, &staging);
                 return Ok(UploadFlushOutcome {
                     buffers: 1,
                     shadow_bytes: 0,
@@ -704,8 +832,7 @@ impl ResourceInner {
                 // `[sync.addr .. sync.addr + sync.size)` is committed and CPU-readable, and
                 // either `sync._pin` or `transient_pin` (when installed) prevents unmap,
                 // decommit, or readability revocation for the duration of this copy.
-                let src = unsafe { std::slice::from_raw_parts(sync.addr as *const u8, sync.size) };
-                src.to_vec()
+                unsafe { copy_snapshot_once(sync.addr as *const u8, sync.size) }
             };
             // Drop the transient pin BEFORE the host upload (`flush_slice`).
             drop(transient_pin);
@@ -741,6 +868,20 @@ impl ResourceInner {
         let force_full = self.force_full_flush.load(Ordering::Relaxed);
         if force_full {
             shadow.pending_dirty = None;
+            if let ShadowBacking::Heap(data) = &shadow.backing
+                && size < DIRTY_PAGE_WATCH_MIN_BYTES
+            {
+                // SAFETY: `self.shadow` is locked so `data` stays allocated for `size` bytes.
+                let staging = unsafe { copy_snapshot_once(data.as_ptr(), size) };
+                let bytes = self.flush_slice(buf_id, 0, &staging)?;
+                self.store_small_shadow_last_flushed(buf_id, staging);
+                return Ok(UploadFlushOutcome {
+                    buffers: 1,
+                    shadow_bytes: bytes,
+                    guest_va_sync_bytes: 0,
+                    skipped_clean: 0,
+                });
+            }
             let bytes = self.flush_span(buf_id, shadow.backing.as_slice(), 0..size)?;
             return Ok(UploadFlushOutcome {
                 buffers: 1,
@@ -752,13 +893,73 @@ impl ResourceInner {
         let pending = shadow.pending_dirty.take();
         match &shadow.backing {
             ShadowBacking::Heap(data) => {
-                let bytes = self.flush_span(buf_id, data, 0..size)?;
-                Ok(UploadFlushOutcome {
-                    buffers: 1,
-                    shadow_bytes: bytes,
-                    guest_va_sync_bytes: 0,
-                    skipped_clean: 0,
-                })
+                if size >= DIRTY_PAGE_WATCH_MIN_BYTES {
+                    let bytes = self.flush_span(buf_id, data, 0..size)?;
+                    return Ok(UploadFlushOutcome {
+                        buffers: 1,
+                        shadow_bytes: bytes,
+                        guest_va_sync_bytes: 0,
+                        skipped_clean: 0,
+                    });
+                }
+                let key = self.small_shadow_key();
+                let host_key = host_arc_key(&self.host);
+                let diff_result = {
+                    let map = small_shadow_last_flushed()
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    match map.get(&key) {
+                        Some(entry)
+                            if entry.host_key == host_key
+                                && entry.buf_id == buf_id
+                                && entry.bytes.len() == size =>
+                        {
+                            // SAFETY: `self.shadow` is locked so `data` stays allocated for
+                            // `size == entry.bytes.len()` bytes.
+                            Some(unsafe { diff_blocks_single_pass(data.as_ptr(), &entry.bytes) })
+                        }
+                        _ => None,
+                    }
+                };
+                match diff_result {
+                    Some((spans, staging)) => {
+                        if spans.is_empty() {
+                            return Ok(UploadFlushOutcome::skipped_clean());
+                        }
+                        let bytes = self.flush_packed_spans(buf_id, &spans, &staging)?;
+                        let mut map = small_shadow_last_flushed()
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        if let Some(entry) = map.get_mut(&key)
+                            && entry.host_key == host_key
+                            && entry.buf_id == buf_id
+                            && entry.bytes.len() == size
+                        {
+                            apply_packed_spans(&mut entry.bytes, &spans, &staging);
+                        }
+                        Ok(UploadFlushOutcome {
+                            buffers: 1,
+                            shadow_bytes: bytes,
+                            guest_va_sync_bytes: 0,
+                            skipped_clean: 0,
+                        })
+                    }
+                    None => {
+                        // A new or recreated host buffer has no matching kept copy and must get a
+                        // full upload before subsequent clean flushes can be skipped.
+                        // SAFETY: `self.shadow` is locked so `data` stays allocated for `size`
+                        // bytes.
+                        let staging = unsafe { copy_snapshot_once(data.as_ptr(), size) };
+                        let bytes = self.flush_slice(buf_id, 0, &staging)?;
+                        self.store_small_shadow_last_flushed(buf_id, staging);
+                        Ok(UploadFlushOutcome {
+                            buffers: 1,
+                            shadow_bytes: bytes,
+                            guest_va_sync_bytes: 0,
+                            skipped_clean: 0,
+                        })
+                    }
+                }
             }
             ShadowBacking::Watched {
                 memory,
@@ -793,11 +994,8 @@ impl ResourceInner {
                 if spans.is_empty() {
                     return Ok(UploadFlushOutcome::skipped_clean());
                 }
-                let src = shadow.backing.as_slice();
-                let mut total_bytes = 0u64;
-                for span in spans {
-                    total_bytes = total_bytes.saturating_add(self.flush_span(buf_id, src, span)?);
-                }
+                let total_bytes =
+                    self.flush_spans_from_slice(buf_id, shadow.backing.as_slice(), &spans)?;
                 Ok(UploadFlushOutcome {
                     buffers: 1,
                     shadow_bytes: total_bytes,
@@ -953,6 +1151,21 @@ impl ResourceInner {
     }
 
     fn unmap(&self, subresource: u32, written_range: Option<D3D12_RANGE>) {
+        self.unmap_with_clock(
+            subresource,
+            written_range,
+            unmap_timing_enabled(),
+            Instant::now,
+        );
+    }
+
+    fn unmap_with_clock<F: FnMut() -> Instant>(
+        &self,
+        subresource: u32,
+        written_range: Option<D3D12_RANGE>,
+        timing_enabled: bool,
+        mut now: F,
+    ) {
         let buf_id = match self.handle {
             ResourceHandle::Buffer(buf_id) => buf_id,
             ResourceHandle::Texture { .. } => {
@@ -1082,7 +1295,7 @@ impl ResourceInner {
                         count.checked_sub(1)
                     });
             sync.record_dirty_upload();
-            let started = Instant::now();
+            let started = timing_enabled.then(&mut now);
             let flush_res = self.flush_upload_detailed();
             let flushed_dirty = matches!(&flush_res, Ok(outcome) if outcome.buffers > 0);
             let explicit_span =
@@ -1104,7 +1317,10 @@ impl ResourceInner {
             if let Ok(outcome) = flush_res
                 && (outcome.buffers > 0 || outcome.skipped_clean > 0)
             {
-                let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                let elapsed_us = started.map_or(0, |start| {
+                    u64::try_from(now().saturating_duration_since(start).as_micros())
+                        .unwrap_or(u64::MAX)
+                });
                 let flush_stats = crate::trace::upload_flush_stats();
                 flush_stats.record_unmap_flush(
                     outcome.buffers,
@@ -1114,10 +1330,12 @@ impl ResourceInner {
                     outcome.skipped_clean,
                     outcome.largest_single_buffer_bytes(),
                 );
-                if outcome.buffers == 0 && outcome.skipped_clean > 0 {
-                    flush_stats.record_subphase_us(elapsed_us, 0, 0, 0);
-                } else {
-                    flush_stats.record_subphase_us(0, 0, 0, elapsed_us);
+                if elapsed_us > 0 {
+                    if outcome.buffers == 0 && outcome.skipped_clean > 0 {
+                        flush_stats.record_subphase_us(elapsed_us, 0, 0, 0);
+                    } else {
+                        flush_stats.record_subphase_us(0, 0, 0, elapsed_us);
+                    }
                 }
                 crate::trace::trace_upload_flush(
                     "unmap",
@@ -1135,7 +1353,6 @@ impl ResourceInner {
             sync.record_dirty_upload();
             return;
         }
-        let started = Instant::now();
         let mut guard = self.shadow.lock().unwrap_or_else(|p| p.into_inner());
         let Some(shadow) = guard.as_mut() else {
             return;
@@ -1152,17 +1369,28 @@ impl ResourceInner {
             return;
         }
         if self.force_full_flush.load(Ordering::Relaxed) {
+            let started = timing_enabled.then(&mut now);
             shadow.pending_dirty = None;
-            if let ShadowBacking::Watched { memory, .. } = &shadow.backing {
-                memory.reset_dirty_pages();
-            }
-            let bytes = self
-                .flush_span(buf_id, shadow.backing.as_slice(), 0..size)
-                .unwrap_or(0);
-            let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            let bytes = match &shadow.backing {
+                ShadowBacking::Heap(data) if size < DIRTY_PAGE_WATCH_MIN_BYTES => {
+                    self.flush_small_shadow_unmap_span(buf_id, data, 0..size)
+                }
+                ShadowBacking::Watched { memory, .. } => {
+                    memory.reset_dirty_pages();
+                    self.flush_span(buf_id, shadow.backing.as_slice(), 0..size)
+                        .unwrap_or(0)
+                }
+                ShadowBacking::Heap(data) => self.flush_span(buf_id, data, 0..size).unwrap_or(0),
+            };
+            let elapsed_us = started.map_or(0, |start| {
+                u64::try_from(now().saturating_duration_since(start).as_micros())
+                    .unwrap_or(u64::MAX)
+            });
             let flush_stats = crate::trace::upload_flush_stats();
             flush_stats.record_unmap_flush(u64::from(bytes > 0), bytes, 0, elapsed_us, 0, bytes);
-            flush_stats.record_subphase_us(0, 0, 0, elapsed_us);
+            if elapsed_us > 0 {
+                flush_stats.record_subphase_us(0, 0, 0, elapsed_us);
+            }
             crate::trace::trace_upload_flush(
                 "unmap",
                 u64::from(bytes > 0),
@@ -1181,28 +1409,35 @@ impl ResourceInner {
             return;
         }
         let Some(span) = shadow.pending_dirty.take() else {
-            let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
             let flush_stats = crate::trace::upload_flush_stats();
-            flush_stats.record_unmap_flush(0, 0, 0, elapsed_us, 1, 0);
-            flush_stats.record_subphase_us(elapsed_us, 0, 0, 0);
-            crate::trace::trace_upload_flush("unmap", 0, 0, 0, 0, 1, elapsed_us);
+            flush_stats.record_unmap_flush(0, 0, 0, 0, 1, 0);
+            crate::trace::trace_upload_flush("unmap", 0, 0, 0, 0, 1, 0);
             return;
         };
-        if span.start == 0
-            && span.end == size
-            && let ShadowBacking::Watched { memory, .. } = &shadow.backing
-        {
-            // Reset-before-read for full-buffer flush on final unmap.
-            memory.reset_dirty_pages();
-        }
-        let bytes = self
-            .flush_span(buf_id, shadow.backing.as_slice(), span)
-            .unwrap_or(0);
-        let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let started = timing_enabled.then(&mut now);
+        let bytes = match &shadow.backing {
+            ShadowBacking::Heap(data) if size < DIRTY_PAGE_WATCH_MIN_BYTES => {
+                self.flush_small_shadow_unmap_span(buf_id, data, span)
+            }
+            ShadowBacking::Watched { memory, .. } => {
+                if span.start == 0 && span.end == size {
+                    // Reset-before-read for full-buffer flush on final unmap.
+                    memory.reset_dirty_pages();
+                }
+                self.flush_span(buf_id, shadow.backing.as_slice(), span)
+                    .unwrap_or(0)
+            }
+            ShadowBacking::Heap(data) => self.flush_span(buf_id, data, span).unwrap_or(0),
+        };
+        let elapsed_us = started.map_or(0, |start| {
+            u64::try_from(now().saturating_duration_since(start).as_micros()).unwrap_or(u64::MAX)
+        });
         let buffers = u64::from(bytes > 0);
         let flush_stats = crate::trace::upload_flush_stats();
         flush_stats.record_unmap_flush(buffers, bytes, 0, elapsed_us, 0, bytes);
-        flush_stats.record_subphase_us(0, 0, 0, elapsed_us);
+        if elapsed_us > 0 {
+            flush_stats.record_subphase_us(0, 0, 0, elapsed_us);
+        }
         crate::trace::trace_upload_flush("unmap", buffers, bytes, bytes, 0, 0, elapsed_us);
     }
 }
@@ -1218,6 +1453,9 @@ impl Drop for ResourceInner {
         // reader that still holds the cell).
         let taken = self.shadow.lock().unwrap_or_else(|p| p.into_inner()).take();
         if let Some(shadow) = taken {
+            if matches!(shadow.backing, ShadowBacking::Heap(_)) {
+                self.clear_small_shadow_last_flushed();
+            }
             crate::trace::resource_memory_profile()
                 .record_buffer_cpu_shadow_free(shadow.backing.len() as u64);
         }
@@ -1455,6 +1693,122 @@ fn unregister_trace_rtv_resource(host: &Arc<dyn HostGpu>, tex_id: TextureId) {
             guard.remove(&key);
         }
     }
+}
+
+/// Block size used for single-pass diffing of `GuestVaSync` and small heap shadow buffers.
+const UPLOAD_DIFF_CHUNK_BYTES: usize = 4096;
+
+/// Cache-line-aligned 4 KiB scratch block for single-pass diffing.
+#[repr(align(64))]
+struct DiffBlockBuf(MaybeUninit<[u8; UPLOAD_DIFF_CHUNK_BYTES]>);
+
+/// Return `true` when a diagnostic consumer of per-unmap upload durations is active.
+#[inline]
+fn unmap_timing_enabled() -> bool {
+    crate::trace::d3d12_trace_enabled()
+}
+
+/// Copy `size` bytes once from `src` into a fresh `Vec<u8>`.
+///
+/// # Safety
+/// `[src .. src + size)` must be committed, CPU-readable memory for the duration of this call.
+unsafe fn copy_snapshot_once(src: *const u8, size: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(size);
+    if size > 0 {
+        // SAFETY: Caller guarantees `[src .. src + size)` is readable; `out` is a fresh disjoint
+        // allocation with capacity `size` and every byte is initialized before `set_len(size)`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), size);
+            out.set_len(size);
+        }
+        // Prevent the compiler from forwarding subsequent reads of `out` back to `src`.
+        compiler_fence(Ordering::Acquire);
+    }
+    out
+}
+
+/// Compare `prev.len()` bytes at `src` against `prev` in a single 4 KiB-blocked pass, copying
+/// each block once into scratch storage before comparing.
+///
+/// Copying each block before comparing guarantees the compared bytes, staged bytes, and baseline
+/// bytes committed after a successful host write are identical even under concurrent guest
+/// writes. Any torn read therefore lands in both the host buffer and `prev`, and is corrected on
+/// the next flush rather than lost.
+///
+/// Allocates nothing when `src` matches `prev`.
+///
+/// # Safety
+/// `[src .. src + prev.len())` must be committed, CPU-readable memory for the duration of this
+/// call.
+unsafe fn diff_blocks_single_pass(src: *const u8, prev: &[u8]) -> (Vec<Range<usize>>, Vec<u8>) {
+    let size = prev.len();
+    if size == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let mut spans: Vec<Range<usize>> = Vec::new();
+    let mut staging: Vec<u8> = Vec::new();
+    let mut block = DiffBlockBuf(MaybeUninit::uninit());
+    let mut offset = 0usize;
+    while offset < size {
+        let end = offset.saturating_add(UPLOAD_DIFF_CHUNK_BYTES).min(size);
+        let len = end - offset;
+        let block_ptr = block.0.as_mut_ptr().cast::<u8>();
+        // SAFETY: Caller guarantees `[src .. src + size)` is readable and `end <= size`;
+        // `block_ptr` points to a disjoint stack buffer of `UPLOAD_DIFF_CHUNK_BYTES >= len`
+        // bytes, and `copy_nonoverlapping` initializes all `len` bytes before creating `&[u8]`.
+        let buf = unsafe {
+            std::ptr::copy_nonoverlapping(src.add(offset), block_ptr, len);
+            // Prevent the compiler from folding `buf` back into re-reads of `src` during
+            // comparison or staging append.
+            compiler_fence(Ordering::Acquire);
+            std::slice::from_raw_parts(block_ptr, len)
+        };
+        if buf != &prev[offset..end] {
+            if let Some(last) = spans.last_mut()
+                && last.end == offset
+            {
+                last.end = end;
+            } else {
+                spans.push(offset..end);
+            }
+            staging.extend_from_slice(buf);
+        }
+        offset = end;
+    }
+    (spans, staging)
+}
+
+/// Apply packed `staging` bytes matching `spans` into `dst`.
+fn apply_packed_spans(dst: &mut [u8], spans: &[Range<usize>], staging: &[u8]) {
+    let mut staging_off = 0usize;
+    for span in spans {
+        let span_len = span.end - span.start;
+        dst[span.clone()].copy_from_slice(&staging[staging_off..staging_off + span_len]);
+        staging_off += span_len;
+    }
+    debug_assert_eq!(staging_off, staging.len());
+}
+
+/// Kept last-flushed CPU snapshot for a small (`< DIRTY_PAGE_WATCH_MIN_BYTES`)
+/// `ShadowBacking::Heap` upload buffer, tagged with host key and `BufferId` so any new or
+/// recreated host buffer starts with a full copy.
+struct SmallShadowLastFlushed {
+    host_key: usize,
+    buf_id: BufferId,
+    bytes: Vec<u8>,
+}
+
+/// Process-wide map of kept snapshots for small mapped `ShadowBacking::Heap` upload buffers,
+/// keyed by `Arc::as_ptr(&ResourceInner::shadow) as usize`.
+///
+/// Lock order: strict leaf lock, always acquired after `ResourceInner::shadow` (or in
+/// `ResourceInner::drop` before `self.shadow` drops) and never held across any `HostGpu` or
+/// `ShadowArena` call.
+static SMALL_SHADOW_LAST_FLUSHED: OnceLock<Mutex<HashMap<usize, SmallShadowLastFlushed>>> =
+    OnceLock::new();
+
+fn small_shadow_last_flushed() -> &'static Mutex<HashMap<usize, SmallShadowLastFlushed>> {
+    SMALL_SHADOW_LAST_FLUSHED.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 #[cfg(test)]
