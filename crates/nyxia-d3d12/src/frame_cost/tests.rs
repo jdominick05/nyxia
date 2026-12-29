@@ -14,6 +14,7 @@ use crate::rt_control::tests::TimestampTestHost;
 fn enabled_session(gpu: bool) -> (Disable, MutexGuard<'static, ()>) {
     static TURN: Mutex<()> = Mutex::new(());
     let guard = TURN.lock().unwrap_or_else(|p| p.into_inner());
+    IN_TEST_SESSION.set(true);
     configure(1, gpu);
     // `Disable` drops first, while the turn is still held.
     (Disable, guard)
@@ -24,6 +25,7 @@ struct Disable;
 impl Drop for Disable {
     fn drop(&mut self) {
         configure(0, false);
+        IN_TEST_SESSION.set(false);
     }
 }
 
@@ -48,6 +50,15 @@ fn assert_adds_up(frame: &SlowFrame) {
         "parts {sum} of frame {} ms",
         frame.ms
     );
+}
+
+#[test]
+fn a_present_outside_the_test_session_does_not_move_its_frame() {
+    let _on = enabled_session(false);
+    let frame = current_frame();
+    // What a test of the queue or the swap chain does while this one runs.
+    std::thread::spawn(on_present).join().expect("present");
+    assert_eq!(current_frame(), frame);
 }
 
 #[test]
@@ -518,7 +529,10 @@ fn translating_and_waiting_for_a_translation_are_kept_apart() {
     let (started, listening) = std::sync::mpsc::channel();
     let leader = {
         let cache = Arc::clone(&cache);
-        std::thread::spawn(move || translate(Some(started), &cache))
+        std::thread::spawn(move || {
+            IN_TEST_SESSION.set(true);
+            translate(Some(started), &cache);
+        })
     };
     listening.recv().expect("the leader is translating");
     translate(None, &cache);

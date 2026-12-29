@@ -313,14 +313,32 @@ fn parse_config(limit: Option<&str>, gpu: Option<&str>) -> (u64, bool) {
 #[inline]
 #[must_use]
 pub fn enabled() -> bool {
-    ENABLED.load(Ordering::Relaxed)
+    ENABLED.load(Ordering::Relaxed) && counts_this_thread()
 }
 
 /// Whether GPU timing is on.
 #[inline]
 #[must_use]
 pub fn gpu_timing_enabled() -> bool {
-    GPU_TIMING.load(Ordering::Relaxed)
+    GPU_TIMING.load(Ordering::Relaxed) && counts_this_thread()
+}
+
+#[cfg(not(test))]
+#[inline]
+fn counts_this_thread() -> bool {
+    true
+}
+
+// Accounting is process-wide. In this crate's tests only the threads of the test that turned it on
+// take part, so a test that presents or submits alongside cannot move its frames or add GPU work.
+#[cfg(test)]
+thread_local! {
+    static IN_TEST_SESSION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn counts_this_thread() -> bool {
+    IN_TEST_SESSION.get()
 }
 
 /// Extra text (memory budget, free RAM) appended to each slow-frame line.
