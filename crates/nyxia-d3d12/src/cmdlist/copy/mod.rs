@@ -3,6 +3,7 @@
 mod clears;
 mod copies;
 mod footprint;
+mod mips;
 mod resolve;
 mod texel;
 mod uav_clear;

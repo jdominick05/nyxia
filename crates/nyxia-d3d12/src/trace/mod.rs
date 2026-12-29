@@ -6,6 +6,7 @@
 //! guest memory is never read through opaque arguments.
 
 mod cmdlist;
+mod copy_paths;
 mod depth_uav;
 mod device;
 mod milestones;
@@ -20,6 +21,7 @@ mod resource;
 mod tests;
 
 pub use cmdlist::*;
+pub(crate) use copy_paths::*;
 pub use depth_uav::*;
 pub use device::*;
 pub use milestones::*;

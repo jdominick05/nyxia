@@ -43,6 +43,7 @@ use crate::resource::{
     DirtyState, DualDepthUavRegistry, DualDepthUavState, ID3D12Resource, ResourceHandle,
     UploadTracker, new_resource_with_dual_depth_uav,
 };
+use crate::trace::{CopyPath, copy_path_counts};
 use crate::types::{
     D3D12_BOX, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD,
@@ -78,6 +79,10 @@ struct MockCaptureHost {
     end_passes: AtomicUsize,
     vb_calls: Mutex<Vec<(CommandListId, u32, Vec<VertexBufferView>)>>,
     resolves: Mutex<Vec<TextureResolve>>,
+    /// Destination subresources `(mip, slice)` whose texture copies are refused.
+    refused: Mutex<Vec<(u32, u32)>>,
+    /// The error those copies fail with, where it is not a refusal.
+    failure: Mutex<Option<gantry_host_api::GpuError>>,
 }
 
 impl MockCaptureHost {
@@ -99,6 +104,8 @@ impl MockCaptureHost {
             end_passes: AtomicUsize::new(0),
             vb_calls: Mutex::new(Vec::new()),
             resolves: Mutex::new(Vec::new()),
+            refused: Mutex::new(Vec::new()),
+            failure: Mutex::new(None),
         }
     }
 
@@ -232,6 +239,14 @@ impl HostGpu for MockCaptureHost {
         self.inner.copy_buffer(list, copy)
     }
     fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+        let range = copy.dst.subresource;
+        if self.refused.lock().unwrap().iter().any(|&(mip, slice)| {
+            mip == range.base_mip
+                && (range.base_layer..range.base_layer + range.layer_count).contains(&slice)
+        }) {
+            let refusal = gantry_host_api::GpuError::Unsupported("refused by the test");
+            return Err(self.failure.lock().unwrap().unwrap_or(refusal));
+        }
         self.inner.copy_texture(list, copy)?;
         self.texture_copies.lock().unwrap().push(*copy);
         Ok(())
@@ -613,6 +628,75 @@ fn buffer_id_of(res_ptr: *mut c_void) -> BufferId {
 // -------------------------------------------------------------------------
 // (a) CopyResource on textures
 // -------------------------------------------------------------------------
+
+#[test]
+fn copy_resource_leaves_out_a_later_subresource_that_the_host_refuses() {
+    let host = Arc::new(MockCaptureHost::new());
+    let dev = create_device(Arc::clone(&host) as Arc<dyn HostGpu>);
+    let texture = |state| {
+        create_committed_texture(
+            &dev,
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            16,
+            8,
+            2,
+            3,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            1,
+            D3D12_RESOURCE_FLAG_NONE,
+            state,
+        )
+    };
+    let src = texture(D3D12_RESOURCE_STATE_COPY_SOURCE);
+    let dst = texture(D3D12_RESOURCE_STATE_COPY_DEST);
+    let copied = |host: &MockCaptureHost| -> Vec<(u32, u32, u32)> {
+        host.texture_copies
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                let range = c.dst.subresource;
+                (range.base_mip, range.base_layer, range.layer_count)
+            })
+            .collect()
+    };
+
+    // Slice 1 of mip 1, and all of mip 2: everything else is copied and the list closes.
+    *host.refused.lock().unwrap() = vec![(1, 1), (2, 0), (2, 1)];
+    let (alloc, cl) = create_direct_cmdlist(&dev);
+    host.clear_logs();
+    let left_out = copy_path_counts()[CopyPath::SubresourceLeftOut as usize];
+    unsafe { cmd_copy_resource(cl, dst, src) };
+    assert_eq!(copied(&host), [(0, 0, 2), (1, 0, 1)]);
+    assert_eq!(
+        copy_path_counts()[CopyPath::SubresourceLeftOut as usize],
+        left_out + 3
+    );
+    assert_eq!(unsafe { cmd_close(cl) }, S_OK);
+
+    // The first subresource: the list fails.
+    *host.refused.lock().unwrap() = vec![(0, 0)];
+    let (alloc_2, cl_2) = create_direct_cmdlist(&dev);
+    host.clear_logs();
+    unsafe { cmd_copy_resource(cl_2, dst, src) };
+    assert!(copied(&host).is_empty());
+    assert_ne!(unsafe { cmd_close(cl_2) }, S_OK);
+
+    // A lost device is not a refusal: the list fails at a later subresource too.
+    *host.refused.lock().unwrap() = vec![(1, 0)];
+    *host.failure.lock().unwrap() = Some(gantry_host_api::GpuError::DeviceLost);
+    let (alloc_3, cl_3) = create_direct_cmdlist(&dev);
+    host.clear_logs();
+    unsafe { cmd_copy_resource(cl_3, dst, src) };
+    assert_eq!(copied(&host), [(0, 0, 2)]);
+    assert_ne!(unsafe { cmd_close(cl_3) }, S_OK);
+
+    unsafe {
+        for p in [cl, alloc, cl_2, alloc_2, cl_3, alloc_3, dst, src] {
+            com_release(p);
+        }
+    }
+}
 
 #[test]
 fn copy_resource_single_mip_single_slice_is_identical_one_copy() {

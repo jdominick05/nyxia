@@ -2,8 +2,8 @@
 
 use crate::resource::{DirtyState, DualDepthUavState, ID3D12Resource, ResourceHandle};
 use crate::trace::{
-    DepthUavSyncDiag, is_depth_or_typeless_texture, opaque_buffer_id, opaque_texture_id,
-    trace_cmdlist_copy, trace_depth_uav_sync_op,
+    CopyPath, DepthUavSyncDiag, is_depth_or_typeless_texture, opaque_buffer_id, opaque_texture_id,
+    record_copy_path, trace_cmdlist_copy, trace_depth_uav_sync_op,
 };
 use crate::types::{
     D3D12_BOX, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_DESC,
@@ -17,8 +17,7 @@ use gantry_host_api::command::{
     TextureSubresource,
 };
 use gantry_host_api::resource::{
-    BufferDesc, BufferUsage, Format, MemoryClass, ResourceState, SubresourceRange, TextureAspect,
-    TextureDimension,
+    BufferDesc, BufferUsage, Format, MemoryClass, ResourceState, TextureAspect, TextureDimension,
 };
 use gantry_host_api::{CommandListId, GpuError, HostGpu};
 use std::ffi::c_void;
@@ -35,6 +34,7 @@ use super::super::{ID3D12GraphicsCommandList, ffi_read_aligned, ffi_read_opt_ali
 use super::footprint::{
     buffer_texture_copy_byte_span, clamp_bc_edge_extent, footprint_slice_pitch_and_origin_offset,
 };
+use super::mips::{MipChain, record_mip_chain};
 
 fn subresource_plane(rd: &D3D12_RESOURCE_DESC, subresource_index: u32) -> u32 {
     let mips = u32::from(rd.mip_levels).max(1);
@@ -227,6 +227,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_texture_region(
         Some(b) => {
             // Public D3D12: an empty source box is a no-op.
             if b.left >= b.right || b.top >= b.bottom || b.front >= b.back {
+                record_copy_path(CopyPath::RegionEmptyBox);
                 return;
             }
             (
@@ -441,6 +442,9 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_texture_region(
                     extent,
                 }
             } else {
+                if dst_x != 0 || dst_y != 0 || dst_z != 0 {
+                    record_copy_path(CopyPath::RegionToBufferOffset);
+                }
                 let (slice_pitch, dst_origin_off) = match footprint_slice_pitch_and_origin_offset(
                     format,
                     src_sub.subresource.aspect,
@@ -738,6 +742,9 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_texture_region(
                     extent,
                 }
             } else {
+                if src_offset != Offset3::ZERO {
+                    record_copy_path(CopyPath::RegionFromBufferOrigin);
+                }
                 let (slice_pitch, src_origin_off) = match footprint_slice_pitch_and_origin_offset(
                     format,
                     dst_sub.subresource.aspect,
@@ -1181,6 +1188,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_resource(
                         )
                     }
                 };
+            let source_has_several = mip_levels > 1 || array_layers > 1;
             // Both resources have the same counts in a valid call; a mip or slice that only
             // the source has is left out rather than failing the list.
             let (mip_levels, array_layers) = match obj.state.host.texture_desc(dst_tex) {
@@ -1190,9 +1198,19 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_resource(
                 ),
                 Err(_) => (mip_levels, array_layers),
             };
-            let mut any_ok = false;
-            for mip in 0..mip_levels {
-                let extent = Extent3::new(
+            record_copy_path(CopyPath::Resource);
+            if source_has_several {
+                record_copy_path(CopyPath::ResourceMultiSubresource);
+            }
+            let chain = MipChain {
+                format: src_fmt,
+                src: (src_tex, src_fmt.aspect()),
+                dst: (dst_tex, dst_fmt.aspect()),
+                mips: mip_levels,
+                slices: array_layers,
+            };
+            let any_ok = record_mip_chain(&*obj.state.host, &mut rec, cmd, &chain, |mip| {
+                Extent3::new(
                     base_w.checked_shr(mip).unwrap_or(0).max(1),
                     if is_1d {
                         1
@@ -1204,41 +1222,8 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_resource(
                     } else {
                         1
                     },
-                );
-                let copy = TextureCopy {
-                    src: TextureSubresource {
-                        texture: src_tex,
-                        subresource: SubresourceRange {
-                            aspect: src_fmt.aspect(),
-                            base_mip: mip,
-                            mip_count: 1,
-                            base_layer: 0,
-                            layer_count: array_layers,
-                        },
-                        offset: Offset3::ZERO,
-                    },
-                    dst: TextureSubresource {
-                        texture: dst_tex,
-                        subresource: SubresourceRange {
-                            aspect: dst_fmt.aspect(),
-                            base_mip: mip,
-                            mip_count: 1,
-                            base_layer: 0,
-                            layer_count: array_layers,
-                        },
-                        offset: Offset3::ZERO,
-                    },
-                    extent,
-                };
-                let r = obj.state.host.copy_texture(cmd, &copy);
-                let ok = r.is_ok();
-                rec.record_op_for("CopyResource", r, ReplayOp::CopyTexture(copy));
-                if ok {
-                    any_ok = true;
-                } else {
-                    break;
-                }
-            }
+                )
+            });
             trace_cmdlist_copy(
                 "CopyResource",
                 "tex_to_tex",
