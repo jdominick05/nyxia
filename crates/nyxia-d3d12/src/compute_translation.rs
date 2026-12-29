@@ -26,6 +26,7 @@ use crate::mem_ledger::PendingBlobCharge;
 use crate::pipeline::{ComputeSpirvMeta, parse_compute_spirv_meta_with_roots};
 use crate::pipeline_usage::root_signature_content_digest;
 use crate::root_sig::NyrsRootSignature;
+use crate::root_sig_host::{RootSignatureVisibilities, create_augmented_on_host_with_visibilities};
 use crate::shader::{InlineStaticSampler, ShaderCache, ShaderCompileOptions};
 use crate::spirv_module::SpirvModule;
 use crate::trace::{
@@ -65,6 +66,7 @@ pub(crate) fn get_or_create_augmented_root_signature_in(
     cache: &InlineSamplerRootSigCache,
     base_id: RootSignatureId,
     rs_meta: &NyrsRootSignature,
+    visibilities: Option<&RootSignatureVisibilities>,
     inline_samplers: &[InlineStaticSampler],
 ) -> GpuResult<(RootSignatureId, Option<Arc<OwnedRootSignature>>)> {
     get_or_create_augmented_root_signature_with_force_in(
@@ -73,6 +75,7 @@ pub(crate) fn get_or_create_augmented_root_signature_in(
         cache,
         base_id,
         rs_meta,
+        visibilities,
         inline_samplers,
         false,
     )
@@ -81,12 +84,14 @@ pub(crate) fn get_or_create_augmented_root_signature_in(
 /// Same as [`get_or_create_augmented_root_signature_in`], with `force_augment = true` when
 /// `rs_meta` has already been augmented (e.g. with the appended `#934` VA-table root parameter)
 /// and therefore differs from `base_id` even when `inline_samplers` is empty.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn get_or_create_augmented_root_signature_with_force_in(
     host: &Arc<dyn HostGpu>,
     reaper: &Arc<DeferredHostHandleReaper>,
     cache: &InlineSamplerRootSigCache,
     base_id: RootSignatureId,
     rs_meta: &NyrsRootSignature,
+    visibilities: Option<&RootSignatureVisibilities>,
     inline_samplers: &[InlineStaticSampler],
     force_augment: bool,
 ) -> GpuResult<(RootSignatureId, Option<Arc<OwnedRootSignature>>)> {
@@ -98,12 +103,19 @@ pub(crate) fn get_or_create_augmented_root_signature_with_force_in(
     if let Some(owned) = cache.get(&key) {
         return Ok((owned.id(), Some(Arc::clone(owned))));
     }
-    let id = rs_meta.create_augmented_on_host(host.as_ref(), inline_samplers)?;
+    let id = create_augmented_on_host_with_visibilities(
+        rs_meta,
+        visibilities,
+        host.as_ref(),
+        inline_samplers,
+    )?;
     let content_digest = root_signature_content_digest(&key.0, inline_samplers);
-    let owned = Arc::new(
-        OwnedRootSignature::new(Arc::clone(host), id, Arc::clone(reaper))
-            .with_content_digest(content_digest),
-    );
+    let mut owned = OwnedRootSignature::new(Arc::clone(host), id, Arc::clone(reaper))
+        .with_content_digest(content_digest);
+    if let Some(vis) = visibilities.filter(|v| v.has_stage_restriction()) {
+        owned = owned.with_visibilities(vis.clone());
+    }
+    let owned = Arc::new(owned);
     cache.insert(key, Arc::clone(&owned));
     Ok((id, Some(owned)))
 }
@@ -333,6 +345,7 @@ pub(crate) fn translate_compute(
             &ctx.inline_sampler_root_sigs,
             base_root_signature,
             effective_rs_meta,
+            base_owner.and_then(|owner| owner.visibilities()),
             &compiled.inline_static_samplers,
             force_augment,
         ) {

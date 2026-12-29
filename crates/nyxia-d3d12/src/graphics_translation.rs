@@ -487,6 +487,7 @@ pub(crate) fn translate_graphics_with_stage(
             &ctx.inline_sampler_root_sigs,
             base_root_signature,
             rs_meta,
+            base_owner.and_then(|owner| owner.visibilities()),
             &combined_inline_samplers,
         ) {
             Ok(resolved) => resolved,

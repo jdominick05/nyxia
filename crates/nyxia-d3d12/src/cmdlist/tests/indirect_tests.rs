@@ -4232,7 +4232,7 @@ fn xbox_execute_indirect_unrooted_bda_guard_compute_graphics_and_desktop_unaffec
         }],
         static_samplers: Vec::new(),
     };
-    let rs_id = rs_meta.create_on_host(&*host).expect("rs");
+    let rs_id = crate::root_sig_host::create_on_host(&rs_meta, &*host).expect("rs");
     let rs_com = new_root_signature(
         Arc::clone(&host),
         rs_id,
@@ -4731,7 +4731,7 @@ fn xbox_indirect_skips_unbounded_psb_bitcast_with_distinct_counter_and_passes_de
         }],
         static_samplers: Vec::new(),
     };
-    let rs_id = rs_meta.create_on_host(&*host).expect("rs");
+    let rs_id = crate::root_sig_host::create_on_host(&rs_meta, &*host).expect("rs");
     let rs_com = new_root_signature(
         Arc::clone(&host),
         rs_id,
@@ -7520,7 +7520,7 @@ fn xbox_mesh_va_table_admits_single_and_multi_arg_indirect_and_fails_closed() {
         parameters: root_params.clone(),
         static_samplers: Vec::new(),
     };
-    let rs_id = rs_meta.create_on_host(&*host).expect("rs");
+    let rs_id = crate::root_sig_host::create_on_host(&rs_meta, &*host).expect("rs");
     let rs_com = new_root_signature(
         Arc::clone(&host),
         rs_id,
@@ -7529,9 +7529,8 @@ fn xbox_mesh_va_table_admits_single_and_multi_arg_indirect_and_fails_closed() {
     );
     let (va_rs_meta, va_param_idx) = rs_meta.with_appended_va_table_param();
     assert_eq!(va_param_idx, root_params.len() as u32);
-    let va_rs_id = va_rs_meta
-        .create_augmented_on_host(&*host, &[])
-        .expect("va rs");
+    let va_rs_id =
+        crate::root_sig_host::create_augmented_on_host(&va_rs_meta, &*host, &[]).expect("va rs");
 
     let unrewritten_ms = build_test_mesh_ext_unrooted_psb_spirv();
     let FssmVaRewriteOutcome::Rewritten {
@@ -7707,9 +7706,9 @@ fn xbox_mesh_va_table_admits_single_and_multi_arg_indirect_and_fails_closed() {
         static_samplers: Vec::new(),
     };
     let (multi_va_rs_meta, multi_va_param_idx) = multi_rs_meta.with_appended_va_table_param();
-    let multi_va_rs_id = multi_va_rs_meta
-        .create_augmented_on_host(&*host, &[])
-        .expect("multi va rs");
+    let multi_va_rs_id =
+        crate::root_sig_host::create_augmented_on_host(&multi_va_rs_meta, &*host, &[])
+            .expect("multi va rs");
     let FssmVaRewriteOutcome::Rewritten {
         words: multi_rewritten_ms,
         ..

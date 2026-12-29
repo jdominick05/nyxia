@@ -1524,7 +1524,8 @@ mod tests {
         };
         let (va_rs_meta, va_param_idx) = rs_meta.with_appended_va_table_param();
         let expected_va_members = expected_root_layout_members(&va_rs_meta.parameters, false);
-        let base_rs = rs_meta.create_on_host(&*host).expect("base root sig");
+        let base_rs =
+            crate::root_sig_host::create_on_host(&rs_meta, &*host).expect("base root sig");
 
         let ms_in = build_unrooted_psb_module(EXEC_MODEL_MESH_EXT, false, false);
         let ps_in = build_fragment_with_push_block(&params, false, false);

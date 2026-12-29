@@ -439,6 +439,7 @@ pub(crate) fn translate_mesh(
             &ctx.inline_sampler_root_sigs,
             base_root_signature,
             rs_meta,
+            base_owner.and_then(|owner| owner.visibilities()),
             &combined_inline_samplers,
         ) {
             Ok(resolved) => resolved,
@@ -504,6 +505,7 @@ pub(crate) fn translate_mesh(
                     &ctx.inline_sampler_root_sigs,
                     base_root_signature,
                     &va_rs_meta,
+                    base_owner.and_then(|owner| owner.visibilities()),
                     &combined_inline_samplers,
                     true,
                 ) {

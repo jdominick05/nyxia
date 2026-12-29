@@ -1010,6 +1010,30 @@ pub fn decode_root_signature_blob(
     decode_dxbc_root_signature(bytes)
 }
 
+/// Decode either Nyxia's `NYRS` (+ optional `NYRM`) format or a standard `DXBC` container
+/// carrying an `RTS0` part, returning both the [`NyrsRootSignature`] and per-parameter /
+/// per-static-sampler `D3D12_SHADER_VISIBILITY` values.
+pub(crate) fn decode_root_signature_blob_with_visibilities(
+    bytes: &[u8],
+) -> Result<
+    (
+        NyrsRootSignature,
+        crate::root_sig_host::RootSignatureVisibilities,
+    ),
+    RootSignatureDecodeError,
+> {
+    if bytes.get(0..4) == Some(&NYRS_MAGIC) {
+        let nyrs = decode_root_signature_blob(bytes)?;
+        let visibilities = crate::root_sig_host::parse_nyrm_visibilities(bytes, &nyrs);
+        return Ok((nyrs, visibilities));
+    }
+    let nyrs_blob = transcode_dxbc_rts0_to_nyrs_blob(bytes)?;
+    let nyrs = NyrsRootSignature::decode(&nyrs_blob)
+        .ok_or_else(|| RootSignatureDecodeError::new(base_refusal(bytes, "nyrs_decode_failed")))?;
+    let visibilities = crate::root_sig_host::parse_nyrm_visibilities(&nyrs_blob, &nyrs);
+    Ok((nyrs, visibilities))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

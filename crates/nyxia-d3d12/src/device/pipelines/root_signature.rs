@@ -9,7 +9,8 @@ use crate::pipeline_usage::root_signature_content_digest;
 #[cfg(test)]
 use crate::root_sig::NyrsRootSignature;
 use crate::root_sig::new_root_signature;
-use crate::root_sig_container::decode_root_signature_blob;
+use crate::root_sig_container::decode_root_signature_blob_with_visibilities;
+use crate::root_sig_host::create_on_host_with_visibilities;
 #[cfg(test)]
 use crate::shader::InlineStaticSampler;
 use crate::trace::{
@@ -54,14 +55,17 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_root_signature(
     let bytes = unsafe {
         std::slice::from_raw_parts(blob_with_root_signature as *const u8, blob_length_in_bytes)
     };
-    let nyrs = match decode_root_signature_blob(bytes) {
-        Ok(nyrs) => nyrs,
+    let (nyrs, visibilities) = match decode_root_signature_blob_with_visibilities(bytes) {
+        Ok(decoded) => decoded,
         Err(err) => {
             trace_root_signature_decode_refusal(err.refusal_info());
             return E_INVALIDARG;
         }
     };
-    let id = match nyrs.create_on_host(&*dev.state.host) {
+    let vis_ref = visibilities
+        .has_stage_restriction()
+        .then_some(&visibilities);
+    let id = match create_on_host_with_visibilities(&nyrs, vis_ref, &*dev.state.host) {
         Ok(id) => id,
         Err(err) => {
             if d3d12_trace_enabled() {
@@ -71,15 +75,17 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_root_signature(
         }
     };
     let rs_for_trace = d3d12_trace_enabled().then(|| nyrs.clone());
-    let owned_rs = Arc::new(
-        OwnedRootSignature::new(
-            Arc::clone(&dev.state.host),
-            id,
-            Arc::clone(&dev.state.deferred_host_handle_reaper),
-        )
-        .with_content_digest(root_signature_content_digest(&nyrs.encode(), &[]))
-        .with_owner_registry(Arc::downgrade(&dev.state.root_sig_owners)),
-    );
+    let mut owned_rs = OwnedRootSignature::new(
+        Arc::clone(&dev.state.host),
+        id,
+        Arc::clone(&dev.state.deferred_host_handle_reaper),
+    )
+    .with_content_digest(root_signature_content_digest(&nyrs.encode(), &[]))
+    .with_owner_registry(Arc::downgrade(&dev.state.root_sig_owners));
+    if visibilities.has_stage_restriction() {
+        owned_rs = owned_rs.with_visibilities(visibilities);
+    }
+    let owned_rs = Arc::new(owned_rs);
     dev.state
         .root_sig_owners
         .lock()
@@ -113,12 +119,16 @@ pub(in crate::device) fn get_or_create_augmented_root_signature(
     rs_meta: &NyrsRootSignature,
     inline_samplers: &[InlineStaticSampler],
 ) -> gantry_host_api::GpuResult<(RootSignatureId, Option<Arc<OwnedRootSignature>>)> {
+    let base_owner = lookup_root_signature_owner(dev, base_id);
     get_or_create_augmented_root_signature_in(
         &dev.state.host,
         &dev.state.deferred_host_handle_reaper,
         &dev.state.inline_sampler_root_sigs,
         base_id,
         rs_meta,
+        base_owner
+            .as_deref()
+            .and_then(OwnedRootSignature::visibilities),
         inline_samplers,
     )
 }

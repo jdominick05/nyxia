@@ -368,6 +368,10 @@ pub struct OwnedRootSignature {
     /// static samplers). Keys the persistent pipeline usage history so identities agree across
     /// launches even though `id` is a per-session handle.
     content_digest: Option<[u8; 32]>,
+    /// Non-default per-parameter and per-sampler `D3D12_SHADER_VISIBILITY` values from the
+    /// serialized blob, retained so augmented host root signatures (VA table, telemetry, inline
+    /// samplers) disambiguate stage-disjoint registers identically to the base signature.
+    visibilities: Option<crate::root_sig_host::RootSignatureVisibilities>,
 }
 
 impl OwnedRootSignature {
@@ -384,6 +388,7 @@ impl OwnedRootSignature {
             reaper,
             owner_registry: None,
             content_digest: None,
+            visibilities: None,
         }
     }
 
@@ -398,6 +403,22 @@ impl OwnedRootSignature {
     #[must_use]
     pub(crate) const fn content_digest(&self) -> Option<[u8; 32]> {
         self.content_digest
+    }
+
+    /// Attach stage-restricted `D3D12_SHADER_VISIBILITY` metadata recovered from the source blob.
+    #[must_use]
+    pub(crate) fn with_visibilities(
+        mut self,
+        visibilities: crate::root_sig_host::RootSignatureVisibilities,
+    ) -> Self {
+        self.visibilities = Some(visibilities);
+        self
+    }
+
+    /// Stage-restricted `D3D12_SHADER_VISIBILITY` metadata, when present.
+    #[must_use]
+    pub(crate) fn visibilities(&self) -> Option<&crate::root_sig_host::RootSignatureVisibilities> {
+        self.visibilities.as_ref()
     }
 
     /// Attach a weak device owner-map reference so the dead entry is pruned on drop.
