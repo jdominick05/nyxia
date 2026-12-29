@@ -177,3 +177,23 @@ mod tests {
         assert_eq!(fva_sample_bucket(0x0BAD_F00D), 13);
     }
 }
+
+// The miss record: what the VA translate helpers count in the write sink, always, for every
+// access of a non-null address that did not translate. It lies past the bytes a discarded store
+// can reach, as `[read_misses, write_misses, 0, 0, read_granules[], write_granules[]]` in `u32`.
+
+/// Byte offset of the record from the sink sentinel.
+pub const VA_MISS_RECORD_OFFSET: u32 = 0x1_1000;
+/// Slots of each missed-region array. A missed address is stored in slot
+/// `(va >> VA_MISS_GRANULE_SHIFT) % VA_MISS_SLOTS`, so this has to be a power of two.
+pub const VA_MISS_SLOTS: u32 = 1024;
+/// Address bits below a recorded region.
+pub const VA_MISS_GRANULE_SHIFT: u32 = 16;
+/// Byte offset of the write-miss counter; the read-miss counter is at 0.
+pub const VA_MISS_WRITE_COUNT_OFFSET: u32 = 4;
+/// Byte offset of the regions missed by reads.
+pub const VA_MISS_READ_SLOTS_OFFSET: u32 = 16;
+/// Byte offset of the regions missed by writes.
+pub const VA_MISS_WRITE_SLOTS_OFFSET: u32 = VA_MISS_READ_SLOTS_OFFSET + 4 * VA_MISS_SLOTS;
+/// Bytes of the whole record.
+pub const VA_MISS_RECORD_BYTES: u64 = (VA_MISS_WRITE_SLOTS_OFFSET + 4 * VA_MISS_SLOTS) as u64;

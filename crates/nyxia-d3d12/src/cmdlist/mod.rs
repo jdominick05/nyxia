@@ -125,8 +125,8 @@ pub use va_table::{
     GpuVaTableOwner, VA_ENTRY_FLAG_CHUNK_SPLIT, VA_ENTRY_FLAG_PLACED_CLAMPED,
     VA_ENTRY_FLAG_SPARSE_ALIAS, VA_ENTRY_FLAG_UMA_SLAB, VA_SENTINEL_ALLOC_BYTES,
     VA_SENTINEL_OFFSET_MASK, VA_SENTINEL_OFFSET_MASK_16, VA_SENTINEL_TAIL_SLACK_BYTES,
-    VA_SENTINEL_WINDOW_BYTES, VA_TABLE_ENTRY_STRIDE_BYTES, VaLookupResult, VaTableBinding,
-    VaTableBuildStats, VaTableEntry, VaTableHeader, VaTableSnapshot, VaTableUpload,
+    VA_SENTINEL_WINDOW_BYTES, VA_SINK_ALLOC_BYTES, VA_TABLE_ENTRY_STRIDE_BYTES, VaLookupResult,
+    VaTableBinding, VaTableBuildStats, VaTableEntry, VaTableHeader, VaTableSnapshot, VaTableUpload,
     build_va_table_snapshot, sentinel_load_bda, sentinel_store_bda,
     va_table_upload_visibility_barrier,
 };

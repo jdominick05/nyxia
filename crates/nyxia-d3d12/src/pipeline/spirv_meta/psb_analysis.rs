@@ -7,8 +7,9 @@ use super::ray_recorder::{
     matching_ray_recorders, recorders_write_through_telemetry, with_hook_addresses,
 };
 use super::va_table_guard::{
-    collect_va_guarded_bitcasts_in_caller, find_bvh_telemetry_pc_members, find_bvh_telemetry_slot,
-    find_va_table_pc_member_base, is_verified_bvh_va_hook, is_verified_va_translate_helper,
+    collect_va_guarded_bitcasts_in_caller, confine_va_miss_fns, find_bvh_telemetry_pc_members,
+    find_bvh_telemetry_slot, find_va_table_pc_member_base, find_verified_va_miss_fns,
+    is_verified_bvh_va_hook, is_verified_va_translate_helper,
 };
 use crate::root_sig::RootParamMeta;
 
@@ -461,6 +462,18 @@ fn analyze_psb_core(
     // (optionally emitting `#1067` `F_va` telemetry increments at `{64, 68, 72, 76}` and `#1140`
     // bounded miss samples when verified).
     let entry_id_set: HashSet<u32> = entry_ids.iter().copied().collect();
+    let va_miss_fns = find_verified_va_miss_fns(
+        words,
+        funcs,
+        entry_ids,
+        bool_types,
+        int32_types,
+        vec_types,
+        struct_members,
+        ptr_types,
+        psb_ptr_types,
+        const_u32_words,
+    );
     let mut va_helper_ids: HashSet<u32> = if let Some((pc_var, va_base)) =
         find_va_table_pc_member_base(root_params, pc_vars, struct_members, int32_types, vec_types)
     {
@@ -478,6 +491,7 @@ fn analyze_psb_core(
                     pc_var,
                     va_base,
                     telem_for_va,
+                    &va_miss_fns,
                     bool_types,
                     int32_types,
                     int64_types,
@@ -503,6 +517,12 @@ fn analyze_psb_core(
         va_helper_ids.retain(|id| !telem.fva_direct_telem_fns.contains(id));
         bvh_telemetry = None;
     }
+    // Fail-closed likewise: a miss helper called from anywhere else takes every helper with it.
+    let va_miss_ids = confine_va_miss_fns(words, funcs, &va_miss_fns, &va_helper_ids)
+        .unwrap_or_else(|| {
+            va_helper_ids.clear();
+            HashSet::new()
+        });
     let bvh_telemetry_pc_pair = bvh_telemetry.as_ref().map(|t| (t.pc_var, t.telem_lo));
     let bvh_va_hook_ids: HashSet<u32> = if !va_helper_ids.is_empty() {
         funcs
@@ -548,7 +568,10 @@ fn analyze_psb_core(
     };
     // Verified functions, whose bodies the guest-address passes leave alone.
     let is_opaque = |id: u32| {
-        va_helper_ids.contains(&id) || bvh_va_hook_ids.contains(&id) || recorder_ids.contains(&id)
+        va_helper_ids.contains(&id)
+            || va_miss_ids.contains(&id)
+            || bvh_va_hook_ids.contains(&id)
+            || recorder_ids.contains(&id)
     };
 
     let pc_member_tier = |member_idx: u32, member_ty: u32| -> Option<RootTier> {

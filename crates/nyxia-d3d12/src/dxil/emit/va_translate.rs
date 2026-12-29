@@ -20,7 +20,8 @@
 //!
 //! Performs an overflow-safe upper-bound-minus-1 binary search over the sorted, non-overlapping
 //! 32-byte [`VaTableEntry`](crate::cmdlist::va_table::VaTableEntry) array using pure 32-bit
-//! `u32`/`uvec2` arithmetic (zero `Int64` capability, zero `OpStore` instructions):
+//! `u32`/`uvec2` arithmetic (zero `Int64` capability, zero `OpStore` instructions in the helper
+//! itself):
 //! - **Hit** (`entry_count != 0 && guest_va != 0 && table_bda != 0 && access_bytes != 0 &&
 //!   offset < byte_len && access_bytes <= byte_len - offset && !(is_write && write_protected)`):
 //!   returns `{ host_bda_start + offset, true }`.
@@ -29,8 +30,15 @@
 //!   `zero_sentinel_bda` when `is_write == false` and `sink_sentinel_bda` when `is_write == true`.
 //!   Callers of loads/stores dereference the returned BDA directly; callers of atomics MUST check
 //!   the returned `bool` and skip the atomic (returning `0`) when `false`.
+//!
+//! Every miss of a non-null address is also counted: the helper calls a second `DontInline`
+//! function that adds to a read or write counter and stores the missed region in the record past
+//! the sink sentinel (`rt_control::VA_MISS_RECORD_OFFSET`).
 
-use crate::rt_control::{MAX_LOGGED_VA_SITES, va_site_lines};
+use crate::rt_control::{
+    MAX_LOGGED_VA_SITES, VA_MISS_GRANULE_SHIFT, VA_MISS_READ_SLOTS_OFFSET, VA_MISS_RECORD_OFFSET,
+    VA_MISS_SLOTS, VA_MISS_WRITE_COUNT_OFFSET, VA_MISS_WRITE_SLOTS_OFFSET, va_site_lines,
+};
 use std::collections::HashMap;
 
 use crate::cmdlist::va_table::{VA_ENTRY_FLAG_WRITE_PROTECTED, VA_SENTINEL_OFFSET_MASK_16};
@@ -61,6 +69,122 @@ pub(in crate::dxil) struct VaTranslateHelperInfo {
     /// The module's sample tag, when the helper records miss samples. Its helper then takes the
     /// call site's index as a fourth argument ([`DxilEmitter::number_va_sites`]).
     pub(super) shader_tag: Option<u32>,
+}
+
+/// `M(rec: uvec2, granule: u32, is_write: bool, miss: bool) -> u32`: when `miss`, count the access
+/// in the miss record at `rec` and store the region it missed (`rt_control::telemetry_layout`).
+/// `va_table_guard::find_verified_va_miss_fns` accepts exactly this body.
+#[allow(clippy::too_many_arguments)]
+fn emit_va_miss_helper(
+    b: &mut SpvBuilder,
+    ty_bool: u32,
+    ty_u32: u32,
+    ty_v2u32: u32,
+    ptr_psb_u32: u32,
+    carry_ty: u32,
+    c: &MissConsts,
+) -> (u32, Vec<u32>) {
+    let ty_fn = b.alloc();
+    SpvBuilder::emit(
+        &mut b.types_consts,
+        OP_TYPE_FUNCTION,
+        &[ty_fn, ty_u32, ty_v2u32, ty_u32, ty_bool, ty_bool],
+    );
+    let fn_id = b.alloc();
+    let p_rec = b.alloc();
+    let p_granule = b.alloc();
+    let p_is_write = b.alloc();
+    let p_miss = b.alloc();
+    let lbl_entry = b.alloc();
+    let lbl_count = b.alloc();
+    let lbl_done = b.alloc();
+
+    let mut w = Vec::with_capacity(160);
+    let op = |b: &mut SpvBuilder, w: &mut Vec<u32>, opcode: u16, ty: u32, args: &[u32]| {
+        let id = b.alloc();
+        let mut operands = vec![ty, id];
+        operands.extend_from_slice(args);
+        SpvBuilder::emit(w, opcode, &operands);
+        id
+    };
+    SpvBuilder::emit(
+        &mut w,
+        OP_FUNCTION,
+        &[ty_u32, fn_id, FUNC_CONTROL_DONT_INLINE, ty_fn],
+    );
+    SpvBuilder::emit(&mut w, OP_FUNCTION_PARAMETER, &[ty_v2u32, p_rec]);
+    SpvBuilder::emit(&mut w, OP_FUNCTION_PARAMETER, &[ty_u32, p_granule]);
+    SpvBuilder::emit(&mut w, OP_FUNCTION_PARAMETER, &[ty_bool, p_is_write]);
+    SpvBuilder::emit(&mut w, OP_FUNCTION_PARAMETER, &[ty_bool, p_miss]);
+    SpvBuilder::emit(&mut w, OP_LABEL, &[lbl_entry]);
+    SpvBuilder::emit(&mut w, OP_SELECTION_MERGE, &[lbl_done, 0]);
+    SpvBuilder::emit(
+        &mut w,
+        OP_BRANCH_CONDITIONAL,
+        &[p_miss, lbl_count, lbl_done],
+    );
+
+    SpvBuilder::emit(&mut w, OP_LABEL, &[lbl_count]);
+    let rec_lo = op(b, &mut w, OP_COMPOSITE_EXTRACT, ty_u32, &[p_rec, 0]);
+    let rec_hi = op(b, &mut w, OP_COMPOSITE_EXTRACT, ty_u32, &[p_rec, 1]);
+    // A `u32` pointer to `rec + off`.
+    let at = |b: &mut SpvBuilder, w: &mut Vec<u32>, off: u32| {
+        let sum = op(b, w, OP_I_ADD_CARRY, carry_ty, &[rec_lo, off]);
+        let lo = op(b, w, OP_COMPOSITE_EXTRACT, ty_u32, &[sum, 0]);
+        let carry = op(b, w, OP_COMPOSITE_EXTRACT, ty_u32, &[sum, 1]);
+        let hi = op(b, w, OP_I_ADD, ty_u32, &[rec_hi, carry]);
+        let addr = op(b, w, OP_COMPOSITE_CONSTRUCT, ty_v2u32, &[lo, hi]);
+        op(b, w, OP_BITCAST, ptr_psb_u32, &[addr])
+    };
+    let counter_off = op(
+        b,
+        &mut w,
+        OP_SELECT,
+        ty_u32,
+        &[p_is_write, c.write_count, c.zero],
+    );
+    let counter = at(b, &mut w, counter_off);
+    // Device scope, relaxed.
+    op(
+        b,
+        &mut w,
+        OP_ATOMIC_I_ADD,
+        ty_u32,
+        &[counter, c.one, c.zero, c.one],
+    );
+    let slot = op(b, &mut w, OP_BITWISE_AND, ty_u32, &[p_granule, c.slot_mask]);
+    let slot_bytes = op(b, &mut w, OP_SHIFT_LEFT_LOGICAL, ty_u32, &[slot, c.two]);
+    let array = op(
+        b,
+        &mut w,
+        OP_SELECT,
+        ty_u32,
+        &[p_is_write, c.write_slots, c.read_slots],
+    );
+    let slot_off = op(b, &mut w, OP_I_ADD, ty_u32, &[array, slot_bytes]);
+    let slot_ptr = at(b, &mut w, slot_off);
+    SpvBuilder::emit(
+        &mut w,
+        OP_STORE,
+        &[slot_ptr, p_granule, MEM_ACCESS_ALIGNED, 4],
+    );
+    SpvBuilder::emit(&mut w, OP_BRANCH, &[lbl_done]);
+
+    SpvBuilder::emit(&mut w, OP_LABEL, &[lbl_done]);
+    SpvBuilder::emit(&mut w, OP_RETURN_VALUE, &[c.zero]);
+    SpvBuilder::emit(&mut w, OP_FUNCTION_END, &[]);
+    (fn_id, w)
+}
+
+/// The `u32` constants of the miss record.
+struct MissConsts {
+    zero: u32,
+    one: u32,
+    two: u32,
+    write_count: u32,
+    slot_mask: u32,
+    read_slots: u32,
+    write_slots: u32,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -361,8 +485,30 @@ pub(super) fn emit_va_translate_helper(
     let m_sink_lo = get_u32_c(b, (va_table_member_base + 6) as u32);
     let m_sink_hi = get_u32_c(b, (va_table_member_base + 7) as u32);
 
+    let c_record = get_u32_c(b, VA_MISS_RECORD_OFFSET);
+    let c_granule_shift = get_u32_c(b, VA_MISS_GRANULE_SHIFT);
+    let c_granule_high = get_u32_c(b, 32 - VA_MISS_GRANULE_SHIFT);
+    let miss_consts = MissConsts {
+        zero: c_u32_0,
+        one: c_u32_1,
+        two: get_u32_c(b, 2),
+        write_count: get_u32_c(b, VA_MISS_WRITE_COUNT_OFFSET),
+        slot_mask: get_u32_c(b, VA_MISS_SLOTS - 1),
+        read_slots: get_u32_c(b, VA_MISS_READ_SLOTS_OFFSET),
+        write_slots: get_u32_c(b, VA_MISS_WRITE_SLOTS_OFFSET),
+    };
+    let (miss_fn, miss_words) = emit_va_miss_helper(
+        b,
+        ty_bool,
+        ty_u32,
+        ty_v2u32,
+        ptr_psb_u32,
+        carry_ty,
+        &miss_consts,
+    );
+
     // Optional `#1136` `F_va` telemetry state (strictly omitted when `bvh_telemetry == false` so
-    // default emission stays 100% byte-identical with zero `Int64` capability or extra IDs).
+    // emission without it has no `Int64` capability and no extra IDs).
     let (telem_state, mut w) = if let Some((telem_base, shader_tag)) = telemetry {
         debug_assert_eq!(
             telem_base,
@@ -441,7 +587,7 @@ pub(super) fn emit_va_translate_helper(
             c_u64_12,
             c_u32_shader_tag,
         );
-        let mut buf = Vec::with_capacity(atomic_words.len() + sample_words.len() + 760);
+        let mut buf = Vec::with_capacity(atomic_words.len() + sample_words.len() + 960);
         buf.extend_from_slice(&atomic_words);
         buf.extend_from_slice(&sample_words);
         (
@@ -466,7 +612,7 @@ pub(super) fn emit_va_translate_helper(
             buf,
         )
     } else {
-        (None, Vec::with_capacity(640))
+        (None, Vec::with_capacity(840))
     };
 
     // Return struct type: `{ uvec2 translated_bda, bool is_valid }`.
@@ -1273,6 +1419,54 @@ pub(super) fn emit_va_translate_helper(
             ],
         );
     }
+    // Count the access when a non-null address did not translate and there is a sink to count in.
+    {
+        let value = |b: &mut SpvBuilder, w: &mut Vec<u32>, opcode, ty, args: &[u32]| {
+            let id = b.alloc();
+            let mut operands = vec![ty, id];
+            operands.extend_from_slice(args);
+            SpvBuilder::emit(w, opcode, &operands);
+            id
+        };
+        let failed = value(b, &mut w, OP_LOGICAL_NOT, ty_bool, &[final_ok]);
+        let failed_nz = value(b, &mut w, OP_LOGICAL_AND, ty_bool, &[failed, guest_nz]);
+        let sink_or = value(b, &mut w, OP_BITWISE_OR, ty_u32, &[sink_lo, sink_hi]);
+        let sink_nz = value(b, &mut w, OP_I_NOT_EQUAL, ty_bool, &[sink_or, c_u32_0]);
+        let miss = value(b, &mut w, OP_LOGICAL_AND, ty_bool, &[failed_nz, sink_nz]);
+        let sum = value(b, &mut w, OP_I_ADD_CARRY, carry_ty, &[sink_lo, c_record]);
+        let rec_lo = value(b, &mut w, OP_COMPOSITE_EXTRACT, ty_u32, &[sum, 0]);
+        let carry = value(b, &mut w, OP_COMPOSITE_EXTRACT, ty_u32, &[sum, 1]);
+        let rec_hi = value(b, &mut w, OP_I_ADD, ty_u32, &[sink_hi, carry]);
+        let rec = value(
+            b,
+            &mut w,
+            OP_COMPOSITE_CONSTRUCT,
+            ty_v2u32,
+            &[rec_lo, rec_hi],
+        );
+        let low = value(
+            b,
+            &mut w,
+            OP_SHIFT_RIGHT_LOGICAL,
+            ty_u32,
+            &[guest_lo, c_granule_shift],
+        );
+        let high = value(
+            b,
+            &mut w,
+            OP_SHIFT_LEFT_LOGICAL,
+            ty_u32,
+            &[guest_hi, c_granule_high],
+        );
+        let granule = value(b, &mut w, OP_BITWISE_OR, ty_u32, &[low, high]);
+        value(
+            b,
+            &mut w,
+            OP_FUNCTION_CALL,
+            ty_u32,
+            &[miss_fn, rec, granule, p_is_write, miss],
+        );
+    }
     let res = b.alloc();
     SpvBuilder::emit(
         &mut w,
@@ -1281,6 +1475,8 @@ pub(super) fn emit_va_translate_helper(
     );
     SpvBuilder::emit(&mut w, OP_RETURN_VALUE, &[res]);
     SpvBuilder::emit(&mut w, OP_FUNCTION_END, &[]);
+    // After its only caller, so that the translate helper stays the first function.
+    w.extend_from_slice(&miss_words);
 
     let helper_words_len = w.len();
     if helper_words_len > MAX_DXIL_VA_HELPER_WORDS {

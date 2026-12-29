@@ -491,3 +491,36 @@ impl Machine<'_> {
         }
     }
 }
+
+/// What a run left in the miss record of the sink at `sink`: the read and write miss counts and
+/// the non-zero `(slot, region)` entries of the read and write arrays.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct MissRecord {
+    pub reads: u32,
+    pub writes: u32,
+    pub read_regions: Vec<(u32, u32)>,
+    pub write_regions: Vec<(u32, u32)>,
+}
+
+pub fn miss_record(memory: &BTreeMap<u64, u32>, sink: u64) -> MissRecord {
+    use nyxia_d3d12::rt_control as layout;
+    let record = sink + u64::from(layout::VA_MISS_RECORD_OFFSET);
+    let word = |offset: u32| {
+        memory
+            .get(&(record + u64::from(offset)))
+            .copied()
+            .unwrap_or(0)
+    };
+    let regions = |base: u32| {
+        (0..layout::VA_MISS_SLOTS)
+            .map(|slot| (slot, word(base + 4 * slot)))
+            .filter(|&(_, region)| region != 0)
+            .collect()
+    };
+    MissRecord {
+        reads: word(0),
+        writes: word(layout::VA_MISS_WRITE_COUNT_OFFSET),
+        read_regions: regions(layout::VA_MISS_READ_SLOTS_OFFSET),
+        write_regions: regions(layout::VA_MISS_WRITE_SLOTS_OFFSET),
+    }
+}

@@ -10,7 +10,7 @@ use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass, ResourceSt
 use gantry_host_api::{BufferId, CommandListId, GpuError, GpuResult, HostGpu};
 
 use super::snapshot::{VaTableBuildStats, VaTableSnapshot, build_va_table_snapshot_with_overrides};
-use super::{VA_SENTINEL_ALLOC_BYTES, VaTableBinding, VaTableHeader};
+use super::{VA_SENTINEL_ALLOC_BYTES, VA_SINK_ALLOC_BYTES, VaTableBinding, VaTableHeader};
 use crate::cmdlist::shadow_arena::{ShadowArenaOwner, ShadowVaOverride};
 use crate::cmdlist::uma::BufferAddressRegistry;
 use crate::enhanced_barriers::adapt_global_barrier_for_kind;
@@ -406,10 +406,10 @@ impl GpuVaTableOwner {
             }
         };
 
-        // 2. Dedicated separate 68 KiB (64 KiB + 4 KiB tail slack) writable scratch-sink buffer
-        //    for discarded OOB stores and atomics (device-local VRAM; never aliased with zero).
+        // 2. Dedicated separate writable scratch-sink buffer for discarded OOB stores and atomics
+        //    and the miss record (device-local VRAM; never aliased with zero).
         let sink_desc = BufferDesc::new(
-            VA_SENTINEL_ALLOC_BYTES,
+            VA_SINK_ALLOC_BYTES,
             BufferUsage {
                 unordered_access: true,
                 copy_source: true,
@@ -863,7 +863,7 @@ impl GpuVaTableOwner {
             }
             if let Some(sentinels) = state.sentinels.take() {
                 to_retire.push((sentinels.zero_buf, VA_SENTINEL_ALLOC_BYTES));
-                to_retire.push((sentinels.sink_buf, VA_SENTINEL_ALLOC_BYTES));
+                to_retire.push((sentinels.sink_buf, VA_SINK_ALLOC_BYTES));
             }
             state.active_storage = None;
             state.shadow_safe_active_storage = None;

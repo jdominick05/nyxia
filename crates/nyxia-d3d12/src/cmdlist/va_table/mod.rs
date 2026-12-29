@@ -22,10 +22,11 @@
 //!   route to `zero_sentinel_bda + (guest_va & VA_SENTINEL_OFFSET_MASK_16)` (or `& 0xFFFF` for
 //!   byte-granular accesses).
 //! - Dedicated separate writable scratch-sink buffer (`sink_sentinel_bda`):
-//!   [`VA_SENTINEL_ALLOC_BYTES`] (`68 KiB` = `64 KiB` + `4 KiB` tail slack). OOB / unmapped /
-//!   straddling stores and atomics route to `sink_sentinel_bda + (guest_va &
-//!   VA_SENTINEL_OFFSET_MASK_16)`. The two sentinel buffers are **never** aliased, so discarded
-//!   OOB stores cannot pollute subsequent OOB zero reads.
+//!   [`VA_SINK_ALLOC_BYTES`] (`80 KiB`). OOB / unmapped / straddling stores and atomics route to
+//!   `sink_sentinel_bda + (guest_va & VA_SENTINEL_OFFSET_MASK_16)`, within the first `68 KiB`
+//!   (`64 KiB` + `4 KiB` tail slack). The two sentinel buffers are **never** aliased, so
+//!   discarded OOB stores cannot pollute subsequent OOB zero reads. Past the discarded bytes the
+//!   sink holds the miss record the translate helpers write (`rt_control::VA_MISS_RECORD_OFFSET`).
 
 mod benchmark;
 mod gpu_owner;
@@ -102,6 +103,8 @@ pub const VA_SENTINEL_WINDOW_BYTES: u64 = 64 * 1024;
 pub const VA_SENTINEL_TAIL_SLACK_BYTES: u64 = 4 * 1024;
 /// Total allocation size of each dedicated OOB sentinel buffer (`68 KiB = 69,632` bytes).
 pub const VA_SENTINEL_ALLOC_BYTES: u64 = VA_SENTINEL_WINDOW_BYTES + VA_SENTINEL_TAIL_SLACK_BYTES;
+/// Allocation size of the write sink: the discarded-store bytes, then the miss record.
+pub const VA_SINK_ALLOC_BYTES: u64 = 80 * 1024;
 /// Byte-granular offset mask keeping any offset inside `[0, 64 KiB)` (`offset & 0xFFFF`).
 pub const VA_SENTINEL_OFFSET_MASK: u64 = 0xFFFF;
 /// 16-byte-aligned offset mask keeping any offset inside `[0, 64 KiB)` (`offset & 0xFFF0`) so
@@ -267,6 +270,12 @@ const _: () = {
     assert!(VA_SENTINEL_WINDOW_BYTES == 65_536);
     assert!(VA_SENTINEL_TAIL_SLACK_BYTES == 4_096);
     assert!(VA_SENTINEL_ALLOC_BYTES == 69_632);
+    // Discarded stores stay below the miss record, and the sink holds all of it.
+    assert!(VA_SENTINEL_ALLOC_BYTES <= crate::rt_control::VA_MISS_RECORD_OFFSET as u64);
+    assert!(
+        crate::rt_control::VA_MISS_RECORD_OFFSET as u64 + crate::rt_control::VA_MISS_RECORD_BYTES
+            <= VA_SINK_ALLOC_BYTES
+    );
     assert!(VA_SENTINEL_OFFSET_MASK + 1 == VA_SENTINEL_WINDOW_BYTES);
     assert!(VA_SENTINEL_OFFSET_MASK_16 <= VA_SENTINEL_OFFSET_MASK);
     assert!(VA_SENTINEL_OFFSET_MASK_16.is_multiple_of(16));

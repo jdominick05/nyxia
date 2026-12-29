@@ -10,6 +10,11 @@ mod telemetry_layout;
 mod timestamps;
 mod va_sites;
 
+pub use telemetry_layout::{
+    VA_MISS_GRANULE_SHIFT, VA_MISS_READ_SLOTS_OFFSET, VA_MISS_RECORD_BYTES, VA_MISS_RECORD_OFFSET,
+    VA_MISS_SLOTS, VA_MISS_WRITE_COUNT_OFFSET, VA_MISS_WRITE_SLOTS_OFFSET,
+};
+
 #[cfg(test)]
 pub(crate) mod tests;
 
