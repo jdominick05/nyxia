@@ -789,6 +789,7 @@ impl HostGpu for SessionHostGpu {
         swapchain: SwapchainId,
         timeout_ns: Option<u64>,
     ) -> GpuResult<AcquiredImage> {
+        let _cost = frame_cost::scope(Category::PresentAcquire);
         noting_device_loss(
             self.require_inner("acquire_next_image")?
                 .acquire_next_image(swapchain, timeout_ns),

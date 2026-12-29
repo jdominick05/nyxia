@@ -82,6 +82,8 @@ categories! {
     PresentAcquire => "present_acquire",
     PresentResize => "present_resize",
     PresentOverlay => "present_overlay",
+    // Includes taking a command list from the presenter's ring, which never waits: a slot still
+    // in flight is passed over for a fresh list.
     PresentRecord => "present_record",
     PresentTimestamps => "present_timestamps",
     VkPresent => "vk_present",

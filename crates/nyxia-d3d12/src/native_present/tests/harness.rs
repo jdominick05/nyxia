@@ -108,6 +108,7 @@ pub(crate) struct StubSwapchainHost {
     pub(super) recorded_scissors: Mutex<Vec<ScissorRect>>,
     pub(crate) present_delay_ms: AtomicU64,
     pub(crate) resize_delay_ms: AtomicU64,
+    pub(crate) acquire_delay_ms: AtomicU64,
     pub(crate) copy_texture_delay_ms: AtomicU64,
     pub(crate) map_upload_delay_ms: AtomicU64,
     pub(crate) map_readback_delay_ms: AtomicU64,
@@ -213,6 +214,7 @@ impl StubSwapchainHost {
             recorded_scissors: Mutex::new(Vec::new()),
             present_delay_ms: AtomicU64::new(0),
             resize_delay_ms: AtomicU64::new(0),
+            acquire_delay_ms: AtomicU64::new(0),
             copy_texture_delay_ms: AtomicU64::new(0),
             map_upload_delay_ms: AtomicU64::new(0),
             map_readback_delay_ms: AtomicU64::new(0),
@@ -770,6 +772,9 @@ impl HostGpu for StubSwapchainHost {
         _timeout_ns: Option<u64>,
     ) -> GpuResult<AcquiredImage> {
         self.acquire_calls.fetch_add(1, Ordering::AcqRel);
+        std::thread::sleep(std::time::Duration::from_millis(
+            self.acquire_delay_ms.load(Ordering::Acquire),
+        ));
         if self.next_acquire_out_of_date.swap(false, Ordering::AcqRel) {
             return Err(GpuError::OutOfDate);
         }

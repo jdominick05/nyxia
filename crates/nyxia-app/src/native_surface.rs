@@ -207,6 +207,14 @@ pub const fn evaluate_native_present_gate(inputs: &ReadbackGateInputs) -> Native
                     status: NativePresentStatus::ReadbackUpscaler,
                 };
             }
+            // A screenshot needs a frame read back, whoever presents later.
+            if inputs.screenshot_pending {
+                return NativePresentDecision {
+                    show_native_surface: false,
+                    hold_readback_guard: true,
+                    status: NativePresentStatus::ReadbackScreenshot,
+                };
+            }
             return NativePresentDecision {
                 show_native_surface: false,
                 hold_readback_guard: false,
@@ -1488,6 +1496,15 @@ mod tests {
         assert!(!d.show_native_surface);
         assert!(!d.hold_readback_guard);
         assert_eq!(d.status, NativePresentStatus::NativeStartup);
+
+        // A screenshot asked for while starting arms readback, or it would only time out.
+        let screenshot = evaluate_native_present_gate(&ReadbackGateInputs {
+            screenshot_pending: true,
+            ..starting
+        });
+        assert!(!screenshot.show_native_surface);
+        assert!(screenshot.hold_readback_guard);
+        assert_eq!(screenshot.status, NativePresentStatus::ReadbackScreenshot);
 
         // Once a fallback reason is recorded during startup, arm readback immediately.
         let failed = evaluate_native_present_gate(&ReadbackGateInputs {

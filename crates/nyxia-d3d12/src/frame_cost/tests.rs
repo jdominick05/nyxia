@@ -1054,6 +1054,7 @@ fn native_present_charges_resize_overlay_record_timestamps_and_vk_present() {
     }));
 
     stub.resize_delay_ms.store(12, Ordering::Release);
+    stub.acquire_delay_ms.store(12, Ordering::Release);
     stub.map_readback_delay_ms.store(12, Ordering::Release);
     stub.map_upload_delay_ms.store(12, Ordering::Release);
     stub.copy_texture_delay_ms.store(12, Ordering::Release);
@@ -1070,6 +1071,7 @@ fn native_present_charges_resize_overlay_record_timestamps_and_vk_present() {
     let frame = close(&mut session).expect("slow");
 
     stub.resize_delay_ms.store(0, Ordering::Release);
+    stub.acquire_delay_ms.store(0, Ordering::Release);
     stub.map_readback_delay_ms.store(0, Ordering::Release);
     stub.map_upload_delay_ms.store(0, Ordering::Release);
     stub.copy_texture_delay_ms.store(0, Ordering::Release);
@@ -1078,6 +1080,7 @@ fn native_present_charges_resize_overlay_record_timestamps_and_vk_present() {
 
     assert_adds_up(&frame);
     let expected = [
+        Category::PresentAcquire,
         Category::PresentResize,
         Category::PresentTimestamps,
         Category::PresentOverlay,
