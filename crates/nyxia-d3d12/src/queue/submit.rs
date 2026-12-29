@@ -196,16 +196,13 @@ fn submit_ids_possibly_chunked(
     Ok(())
 }
 
-/// Submit one pre-submit copy command list on `obj`'s timeline fence and wait bounded for GPU
-/// completion (`#1084`, `#1095`).
+/// Submit one pre-submit copy command list on `obj`'s timeline fence and record its ticket.
 ///
-/// Takes ownership of `cmd` and destroys it on completion, pre-submit error, or `DeviceLost`
-/// (leaving `cmd` alive on non-`DeviceLost` wait failure while the GPU may still execute it).
-fn submit_and_wait_queue_copy_cmd(
+/// On success `cmd` is still the caller's to destroy; on an error it has been destroyed.
+fn submit_queue_copy_cmd(
     obj: &ID3D12CommandQueue,
     cmd: CommandListId,
-    timeout: std::time::Duration,
-) -> Result<(usize, u64), GpuError> {
+) -> Result<(Arc<ScratchBufferReaper>, u64), GpuError> {
     let mut tl_guard = obj.state.timeline.lock().unwrap_or_else(|p| p.into_inner());
     if tl_guard.is_none() {
         let fence = match obj.state.host.create_fence(0) {
@@ -257,9 +254,20 @@ fn submit_and_wait_queue_copy_cmd(
     }
     tl.next_ticket = tl.next_ticket.saturating_add(1);
     tl.reaper.record_submitted(ticket);
-    let reaper = Arc::clone(&tl.reaper);
+    Ok((Arc::clone(&tl.reaper), ticket))
+}
+
+/// [`submit_queue_copy_cmd`] and a bounded wait for the GPU to finish it (`#1084`, `#1095`).
+///
+/// Takes ownership of `cmd` and destroys it on completion, pre-submit error, or `DeviceLost`
+/// (leaving `cmd` alive on non-`DeviceLost` wait failure while the GPU may still execute it).
+fn submit_and_wait_queue_copy_cmd(
+    obj: &ID3D12CommandQueue,
+    cmd: CommandListId,
+    timeout: std::time::Duration,
+) -> Result<(usize, u64), GpuError> {
+    let (reaper, ticket) = submit_queue_copy_cmd(obj, cmd)?;
     let reaper_key = Arc::as_ptr(&reaper) as usize;
-    drop(tl_guard);
     match reaper.wait_for_ticket_gpu(ticket, timeout) {
         Ok(()) => {
             obj.state.host.destroy_command_list(cmd);
@@ -682,14 +690,23 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             });
         let mut referenced_shadow_heaps: Vec<Arc<crate::heap::HeapEntry>> = Vec::new();
         if let Some(sa) = batch_shadow_arena.as_deref() {
-            // Flush all deferred `S_guest -> S_shadow` promotion gap copies strictly BEFORE
+            // Put all deferred `S_guest -> S_shadow` copies on the queue strictly BEFORE
             // `reconcile_heaps_for_submit` and `host.submit(ids)` so neither descriptor patching
             // nor earlier command lists in a batch can ever observe uninitialized `S_shadow` VRAM
             // (`#1095`). Runs unconditionally even when `collected` is empty.
             let copied = {
                 let _cost = frame_cost::scope(Category::ShadowCopy);
-                sa.flush_pending_pre_submit_copies(&*obj.state.host, |copy_cmd, timeout| {
-                    submit_and_wait_queue_copy_cmd(obj, copy_cmd, timeout).map(|_| ())
+                sa.flush_pre_submit_copies(&*obj.state.host, |copy_cmd, timeout, reads_guest| {
+                    if reads_guest {
+                        // The guest may write the source again once this call returns.
+                        submit_and_wait_queue_copy_cmd(obj, copy_cmd, timeout)?;
+                        return Ok(None);
+                    }
+                    // Staged pages only: the queue order alone puts them before the batch.
+                    let submitted = submit_queue_copy_cmd(obj, copy_cmd)?;
+                    // The host keeps a submitted list until it has run.
+                    obj.state.host.destroy_command_list(copy_cmd);
+                    Ok(Some(submitted))
                 })
             };
             if let Err(error) = copied {

@@ -16186,6 +16186,8 @@ fn shadow_arena_cpu_write_to_a_shadowed_part_is_copied_before_the_next_submissio
         } else {
             &queue
         };
+        // No fence is reached from here on.
+        spy.reported_fence_value.store(0, Ordering::Release);
         execute(on, second.as_ref().unwrap_or(&first));
 
         let events = spy.take_events();
@@ -16203,6 +16205,39 @@ fn shadow_arena_cpu_write_to_a_shadowed_part_is_copied_before_the_next_submissio
             )),
             "{case:?}: no copy of the written byte into the shadow before the batch; got {events:?}"
         );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, ShadowOrderEvent::WaitFence(_))),
+            "{case:?}: the call waited for the GPU; got {events:?}"
+        );
+        let staging: Vec<BufferId> = events[..batch]
+            .iter()
+            .filter_map(|e| match e {
+                ShadowOrderEvent::Copy(c) if c.dst_buffer == shadow_buf => Some(c.src.buffer),
+                _ => None,
+            })
+            .filter(|&source| source != slab_buf)
+            .collect();
+        assert!(!staging.is_empty(), "{case:?}: staged copies");
+        for &buffer in &staging {
+            assert!(
+                host.buffer_desc(buffer).is_ok(),
+                "{case:?}: staging is kept until its copy has run"
+            );
+        }
+        // The next submission with a finished fence frees it.
+        spy.reported_fence_value.store(u64::MAX, Ordering::Release);
+        // SAFETY: inside `guest_ram`, which outlives the device.
+        unsafe { (guest_ram.as_mut_ptr().add(2049)).write_volatile(0x5B) };
+        execute(on, second.as_ref().unwrap_or(&first));
+        for &buffer in &staging {
+            assert!(
+                host.buffer_desc(buffer).is_err(),
+                "{case:?}: staging is freed once its fence is reached"
+            );
+        }
+        spy.take_events();
         drop(guest_ram);
     }
 }

@@ -35,6 +35,7 @@ use crate::exports::{
     VirtualAllocationQueryCallback,
 };
 use crate::mem_ledger::{TileBitmap, TileRecord};
+use crate::queue::ScratchBufferReaper;
 use crate::resource::{
     CpuShadowIndex, DeferredBufferReaper, DeviceTimeline, InflightSample,
     is_committed_readable_guest_range,
@@ -698,11 +699,11 @@ pub(super) struct ShadowArenaCore {
     pub(super) pending_pre_submit_copies: Mutex<PendingCopies>,
     /// Written copies queued or in flight, kept with the queue; see [`Self::note_written_pending`].
     written_pending: AtomicUsize,
-    /// Count of queued plus currently in-flight (drained and awaiting GPU fence completion)
-    /// pre-submit shadow copies (`#1095`). Incremented on enqueue while holding `entry.ownership`
-    /// and decremented strictly after `submit_and_wait` finishes (or retired entries are dropped)
-    /// inside `pre_submit_flush_gate`, preventing concurrent queues from bypassing an in-flight
-    /// pre-submit copy via an unlocked fast-path check.
+    /// Count of queued plus taken but not yet submitted pre-submit shadow copies (`#1095`).
+    /// Incremented on enqueue while holding `entry.ownership` and decremented only once the copy
+    /// list is on the host queue (or retired entries are dropped) inside `pre_submit_flush_gate`,
+    /// so a concurrent queue cannot put its batch in front of the copy through an unlocked
+    /// fast-path check.
     pending_or_in_flight_pre_submit_copies: AtomicUsize,
     /// Serializes pre-submit copy flushes across concurrent queues (`#1095`).
     ///
@@ -1400,24 +1401,45 @@ impl ShadowArenaOwner {
         self.core.note_written_pending(&q);
     }
 
-    /// Flush all queued pre-submit `S_guest -> S_shadow` promotion gap copies on a dedicated
-    /// `CommandListKind::Copy` command list and wait for GPU completion strictly before
-    /// `reconcile_heaps_for_submit` and `CL[0]` (`#1095`).
+    /// Flush all queued pre-submit `S_guest -> S_shadow` copies on a dedicated
+    /// `CommandListKind::Copy` command list, put on the host queue before `CL[0]` (`#1095`).
     ///
     /// Serialized across concurrent queues by `pre_submit_flush_gate`. The `submit_and_wait`
     /// callback owns `cmd` and is responsible for calling `host.destroy_command_list(cmd)` on
     /// completion (and on pre-submit failure / `DeviceLost`, matching `reconcile_heaps_for_submit`).
     ///
     /// On any error before `submit_and_wait`, or on a non-`DeviceLost` error returned from
-    /// `submit_and_wait`, all drained live spans are re-queued so no promotion copy is ever lost.
+    /// `submit_and_wait`, everything taken is queued again so no copy is ever lost.
     pub fn flush_pending_pre_submit_copies(
         &self,
         host: &dyn HostGpu,
         submit_and_wait: impl FnOnce(CommandListId, Duration) -> GpuResult<()>,
     ) -> GpuResult<u64> {
+        self.flush_pre_submit_copies(host, |cmd, timeout, _| {
+            submit_and_wait(cmd, timeout).map(|()| None)
+        })
+    }
+
+    /// [`Self::flush_pending_pre_submit_copies`] for a caller that submits its batch to the same
+    /// host queue next, and so need not always wait.
+    ///
+    /// `submit` is told whether the list reads guest memory (promotion copies). If it does, it
+    /// waits as above and returns `None`. If the list only copies staged pages, it may submit
+    /// without waiting, release `cmd` and return the queue reaper and ticket, on which the
+    /// staging buffers are then retired. All D3D12 queues are one host queue, and the barriers of
+    /// the list order it after what was submitted before and before what is submitted after.
+    pub(crate) fn flush_pre_submit_copies(
+        &self,
+        host: &dyn HostGpu,
+        submit: impl FnOnce(
+            CommandListId,
+            Duration,
+            bool,
+        ) -> GpuResult<Option<(Arc<ScratchBufferReaper>, u64)>>,
+    ) -> GpuResult<u64> {
         // Fast path: safe because `pending_or_in_flight_pre_submit_copies` stays non-zero until
-        // after `submit_and_wait` finishes inside `pre_submit_flush_gate`, so Queue 2 cannot
-        // bypass Queue 1's in-flight pre-submit copy.
+        // `submit` returns inside `pre_submit_flush_gate`, so Queue 2 cannot bypass Queue 1's
+        // pre-submit copy.
         if !self.has_pending_pre_submit_copies() {
             return Ok(0);
         }
@@ -1440,6 +1462,7 @@ impl ShadowArenaOwner {
             return Ok(0);
         }
         let drained_count = drained.len();
+        let reads_guest = drained_count > 0;
 
         let mut live_items: Vec<PendingShadowCopy> = Vec::with_capacity(drained_count);
         let mut grouped: Vec<(BufferId, Arc<ShadowArenaEntry>, Vec<(u64, u64)>)> = Vec::new();
@@ -1561,8 +1584,8 @@ impl ShadowArenaOwner {
         total_copy_bytes += staging.iter().map(|&(_, size)| size).sum::<u64>();
 
         let timeout = self.configured_initial_fill_timeout();
-        match submit_and_wait(cmd, timeout) {
-            Ok(()) => {
+        match submit(cmd, timeout, reads_guest) {
+            Ok(in_queue) => {
                 self.core.pre_submit_flushes.fetch_add(1, Ordering::Relaxed);
                 self.core
                     .pre_submit_copy_bytes
@@ -1572,15 +1595,21 @@ impl ShadowArenaOwner {
                     .pending_or_in_flight_pre_submit_copies
                     .fetch_sub(drained_count, Ordering::AcqRel);
                 self.finish_written_copies();
-                for (buffer, _) in staging {
-                    host.destroy_buffer(buffer);
+                match in_queue {
+                    Some((reaper, ticket)) => {
+                        reaper.retire(ticket, staging.into_iter().map(|(b, _)| b).collect());
+                    }
+                    None => {
+                        for (buffer, _) in staging {
+                            host.destroy_buffer(buffer);
+                        }
+                    }
                 }
                 crate::rt_control::shadow_late_pages::note_copy_flush();
                 Ok(total_copy_bytes)
             }
             Err(err) => {
-                // The list may still run, or the device is lost: the reaper keeps the staging
-                // buffers until their work is done and destroys none on a lost device.
+                // The list may still run, or the device is lost.
                 for (buffer, size) in staging {
                     self.core
                         .deferred_buffer_reaper
