@@ -19,6 +19,7 @@ use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass, ResourceSt
 use gantry_host_api::{BufferId, CommandListId, HostGpu};
 use gfx10_spv::spirv::bvh_samples::{self as layout, Step};
 
+use super::bvh_counter_delta::CAPTURE_SAMPLE_BATCHES;
 use super::bvh_telemetry::{BvhTelemetryBuffer, live_bvh_telemetry_buffers};
 use super::bvh_validate::{TraversalRootOrigin, known_traversal_roots};
 use super::config::DIAG_READBACK_TIMEOUT_NS;
@@ -32,8 +33,13 @@ pub(crate) const RAY_REGION_BYTES: u64 = layout::REGION_BYTES as u64;
 pub(crate) const TELEMETRY_ALLOC_BYTES: u64 = RAY_REGION_OFFSET + RAY_REGION_BYTES;
 /// Generation armed when the buffer is created.
 pub(crate) const FIRST_GENERATION: u32 = 1;
-/// Most rays kept per device; later ones are counted and dropped.
-pub(crate) const MAX_KEPT_RAYS: usize = 256;
+/// Most rays kept per device: every slot of the session's arming and of the arming after each
+/// sampled batch of a capture. Later ones are counted and dropped.
+pub(crate) const MAX_KEPT_RAYS: usize =
+    layout::MAX_RAYS as usize * (CAPTURE_SAMPLE_BATCHES as usize + 1);
+/// Furthest a first node can be from the descriptor's base for the shader's pointers to be taken
+/// as offsets from that base, which box nodes also hold.
+const MAX_RELATIVE_ROOT_BYTES: u64 = 16 * 1024 * 1024;
 /// Steps of a ray shown on its log line; the capture JSON holds all of them.
 const LINE_STEPS: usize = 8;
 
@@ -278,8 +284,8 @@ fn count_hit_children(steps: &[Step], by_tag: &mut [u32; 8], zero: &mut u32) {
 }
 
 /// What a ray did after its first box test that hit a leaf child (see [`is_leaf_child`]). Only
-/// intersections are recorded, so this is read from the steps that follow, taking the shader to
-/// test box children with the pointers it was given.
+/// intersections are recorded, so this is read from the steps that follow, by comparing the
+/// pointers they were given with the children that box tests returned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AfterLeaf {
     /// This later step was given a leaf child to test.
@@ -289,6 +295,9 @@ pub(crate) enum AfterLeaf {
     RayChanged(usize),
     /// This later step of the same ray was given a node that no earlier step returned.
     Unlisted(usize),
+    /// As `Unlisted`, but the first node is far from the descriptor's base: the shader adds a
+    /// base to the pointers it tests, so its steps cannot be matched to child pointers.
+    Rebased(usize),
     /// Later steps only tested nodes that box tests had returned: the leaf was passed over.
     PassedOver,
     /// No later step.
@@ -303,6 +312,7 @@ impl AfterLeaf {
             Self::Resubmitted(_) => "resubmitted",
             Self::RayChanged(_) => "ray_changed",
             Self::Unlisted(_) => "unlisted",
+            Self::Rebased(_) => "rebased",
             Self::PassedOver => "passed_over",
             Self::Ended => "ended",
             Self::Cut => "cut",
@@ -311,7 +321,10 @@ impl AfterLeaf {
 
     const fn next_step(self) -> Option<usize> {
         match self {
-            Self::Resubmitted(at) | Self::RayChanged(at) | Self::Unlisted(at) => Some(at),
+            Self::Resubmitted(at)
+            | Self::RayChanged(at)
+            | Self::Unlisted(at)
+            | Self::Rebased(at) => Some(at),
             Self::PassedOver | Self::Ended | Self::Cut => None,
         }
     }
@@ -336,6 +349,9 @@ pub(crate) fn after_leaf(record: &BvhRayRecord) -> Option<(usize, AfterLeaf)> {
         .map(u64::from)
         .chain(steps.first().map(|s| s.node_pointer))
         .collect();
+    let relative = steps
+        .first()
+        .is_some_and(|s| s.guest_address.wrapping_sub(s.base_address()) <= MAX_RELATIVE_ROOT_BYTES);
     for (next, step) in steps.iter().enumerate().skip(at + 1) {
         let leaf = u32::try_from(step.node_pointer).is_ok_and(is_leaf_child);
         if leaf && listed.contains(&step.node_pointer) {
@@ -345,7 +361,12 @@ pub(crate) fn after_leaf(record: &BvhRayRecord) -> Option<(usize, AfterLeaf)> {
             return Some((at, AfterLeaf::RayChanged(next)));
         }
         if !listed.contains(&step.node_pointer) {
-            return Some((at, AfterLeaf::Unlisted(next)));
+            let outcome = if relative {
+                AfterLeaf::Unlisted(next)
+            } else {
+                AfterLeaf::Rebased(next)
+            };
+            return Some((at, outcome));
         }
         listed.extend(hit_children(step).map(u64::from));
     }
@@ -461,8 +482,8 @@ pub struct BvhRaySummary {
     /// Hit children whose pointer is zero, not counted in `hit_child_tags`.
     pub hit_child_zero: u32,
     /// What rays did after their first hit on a child that is not a box or a triangle
-    /// (`resubmitted`, `ray_changed`, `unlisted`, `passed_over`, `ended` or `cut`), to the number
-    /// of rays.
+    /// (`resubmitted`, `ray_changed`, `unlisted`, `rebased`, `passed_over`, `ended` or `cut`), to
+    /// the number of rays.
     pub after_leaf: BTreeMap<&'static str, u32>,
     pub unrewritten_bvh_modules: u64,
     /// `no_rays`, `yes`, `some_bad` or `no`.
@@ -1231,6 +1252,10 @@ mod tests {
         let mut torn = ray_with_children(children, &[]);
         torn.torn = vec![1];
         assert_eq!(after_leaf(&torn), Some((0, AfterLeaf::Cut)));
+
+        let mut rebased = ray_with_children(children, &[0x1_0000_0044]);
+        rebased.steps[0].guest_address += MAX_RELATIVE_ROOT_BYTES;
+        assert_eq!(after_leaf(&rebased), Some((0, AfterLeaf::Rebased(1))));
 
         // Boxes, triangles and unused slots are not leaf children, a zero pointer is one, and a
         // triangle's result is not read as child pointers.
