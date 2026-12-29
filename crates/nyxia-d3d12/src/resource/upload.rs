@@ -930,6 +930,10 @@ pub struct UploadTracker {
     /// Data-only records of the live resource textures (memory ledger).
     pub(crate) resource_textures: Arc<crate::mem_ledger::ResourceTextureLedger>,
     staging_reaper: Arc<XboxTextureStagingReaper>,
+    /// Advances at every submission; a texture is compared once per value on a new reference.
+    submission_window: AtomicU64,
+    /// Textures referenced again within one window, compared at the next submission.
+    rechecks: Mutex<Vec<Weak<XboxTextureGuestBacking>>>,
     host: Weak<dyn HostGpu>,
     device_timeline: Option<Arc<DeviceTimeline>>,
     deferred_buffer_reaper: Arc<DeferredBufferReaper>,
@@ -965,6 +969,8 @@ impl UploadTracker {
             dormant_dirty: Arc::new(AtomicBool::new(false)),
             inline_xbox_textures: Mutex::new(Vec::new()),
             staging_reaper: Arc::new(XboxTextureStagingReaper::new_shared(None)),
+            submission_window: AtomicU64::new(0),
+            rechecks: Mutex::default(),
             resource_textures: Arc::default(),
             host: Weak::<gantry_host_api::mock::MockHost>::new(),
             device_timeline: None,
@@ -1014,6 +1020,8 @@ impl UploadTracker {
             staging_reaper: Arc::new(XboxTextureStagingReaper::new_shared(Some(Arc::downgrade(
                 host,
             )))),
+            submission_window: AtomicU64::new(0),
+            rechecks: Mutex::default(),
             resource_textures: Arc::default(),
             host: Arc::downgrade(host),
             device_timeline: Some(device_timeline),
@@ -1215,6 +1223,44 @@ impl UploadTracker {
             .push((Arc::downgrade(backing), Arc::downgrade(host)));
     }
 
+    /// A descriptor refers to `backing` again: upload what the title wrote since. A texture that
+    /// finds its changes by hash is compared once per submission window; a further reference in
+    /// the same window is compared once more at the next submission, so that a write between the
+    /// two is still seen by it. Returns the guest bytes uploaded now.
+    pub(crate) fn upload_on_reference(
+        &self,
+        host: &Arc<dyn HostGpu>,
+        backing: &Arc<XboxTextureGuestBacking>,
+    ) -> u64 {
+        if backing.hashes_content()
+            && !backing.first_reference_in(self.submission_window.load(Ordering::Acquire))
+        {
+            if backing.queue_recheck() {
+                self.rechecks
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(Arc::downgrade(backing));
+            }
+            return 0;
+        }
+        backing.upload_dirty_subresources(host).unwrap_or(0)
+    }
+
+    /// Compare the textures that [`Self::upload_on_reference`] put off.
+    fn run_rechecks(&self) -> GpuResult<()> {
+        self.submission_window.fetch_add(1, Ordering::AcqRel);
+        let queued = std::mem::take(&mut *self.rechecks.lock().unwrap_or_else(|p| p.into_inner()));
+        let Some(host) = self.host.upgrade() else {
+            return Ok(());
+        };
+        let mut result = Ok(());
+        for backing in queued.iter().filter_map(Weak::upgrade) {
+            backing.recheck_taken();
+            result = result.and(backing.upload_dirty_subresources(&host).map(|_| ()));
+        }
+        result
+    }
+
     /// Remove any tracked inline Xbox UMA texture entry referencing `backing` (e.g. on LRU
     /// eviction) and prune dead weak entries. Never acquires any lock other than
     /// `inline_xbox_textures` and never invokes `HostGpu` methods.
@@ -1258,6 +1304,9 @@ impl UploadTracker {
         self.staging_reaper.reap_completed();
         if let Some(host) = self.host.upgrade() {
             self.reap_deferred(&*host);
+        }
+        if let Err(error) = self.run_rechecks() {
+            return (Err(error), 0);
         }
 
         let force_full = self.force_full_flush.load(Ordering::Relaxed);

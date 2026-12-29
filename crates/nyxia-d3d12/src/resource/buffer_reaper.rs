@@ -3384,3 +3384,144 @@ mod tests {
         assert_eq!(par.clean_detile_delta, 0);
     }
 }
+
+#[cfg(test)]
+mod unchanged_reupload_tests {
+    use std::sync::Arc;
+
+    use gantry_host_api::HostGpu;
+    use gantry_host_api::mock::MockHost;
+    use gantry_host_api::resource::Format;
+    use gantry_host_api::resource::{ResourceState, TextureDesc, TextureUsage};
+
+    use crate::exports::{GuestVirtualAllocation, VirtualAllocationQueryCallback};
+    use crate::resource::{UploadTracker, XboxTextureGuestBacking, compute_xbox_texture_layout};
+    use crate::trace::InlineTextureResidencyTelemetry;
+    use crate::types::{
+        D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE,
+        DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+    };
+
+    struct Fixture {
+        mock: Arc<MockHost>,
+        host: Arc<dyn HostGpu>,
+        guest: Vec<u8>,
+        backing: Arc<XboxTextureGuestBacking>,
+        telemetry: Arc<InlineTextureResidencyTelemetry>,
+    }
+
+    /// A tiled texture that the GPU may write and that the title never maps.
+    fn tiled_uav_texture() -> Fixture {
+        let mock = Arc::new(MockHost::new());
+        let host: Arc<dyn HostGpu> = mock.clone();
+        let layout = compute_xbox_texture_layout(&D3D12_RESOURCE_DESC {
+            dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            alignment: 0,
+            width: 128,
+            height: 128,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: 0x109,
+            flags: D3D12_RESOURCE_FLAG_NONE,
+        })
+        .expect("tiled layout");
+        let guest = vec![1u8; layout.total_size];
+        let (base, len) = (guest.as_ptr() as usize, guest.len());
+        let query: VirtualAllocationQueryCallback = Arc::new(move |addr| {
+            (addr >= base && addr < base + len).then_some(GuestVirtualAllocation {
+                allocation_base: base,
+                allocation_size: len,
+                region_base: base,
+                region_size: len,
+                committed: true,
+                protection: 0x04, // PAGE_READWRITE
+                is_physical: false,
+            })
+        });
+        let tex_id = host
+            .create_texture(&TextureDesc::texture_2d(
+                128,
+                128,
+                Format::R8G8B8A8Unorm,
+                TextureUsage {
+                    copy_dest: true,
+                    sampled: true,
+                    unordered_access: true,
+                    ..TextureUsage::NONE
+                },
+            ))
+            .unwrap();
+        let telemetry = Arc::new(InlineTextureResidencyTelemetry::new());
+        let backing = Arc::new(
+            XboxTextureGuestBacking::new(
+                base,
+                layout,
+                query,
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                Format::R8G8B8A8Unorm,
+                tex_id,
+                ResourceState::Common,
+            )
+            .with_telemetry(Arc::clone(&telemetry)),
+        );
+        Fixture {
+            mock,
+            host,
+            guest,
+            backing,
+            telemetry,
+        }
+    }
+
+    #[test]
+    fn unchanged_guest_bytes_are_not_uploaded_over_what_the_gpu_rendered() {
+        let mut f = tiled_uav_texture();
+        assert!(f.backing.upload_dirty_subresources(&f.host).unwrap() > 0);
+        let (submits, detiles) = (f.mock.submissions(), f.backing.detile_count());
+
+        // Whatever the GPU wrote into the texture since then stays: nothing is copied over it.
+        assert_eq!(f.backing.upload_dirty_subresources(&f.host).unwrap(), 0);
+        assert_eq!(f.mock.submissions(), submits);
+        assert_eq!(f.backing.detile_count(), detiles);
+        let counted = f.telemetry.snapshot();
+        assert_eq!(counted.reupload_skipped, 1);
+        assert!(counted.reupload_skipped_bytes > 0);
+        assert!(counted.reupload_hashed_bytes >= counted.reupload_skipped_bytes);
+
+        // New guest bytes win over the GPU's content, as they did before.
+        f.guest[0] = 2;
+        assert!(f.backing.upload_dirty_subresources(&f.host).unwrap() > 0);
+        assert_eq!(f.mock.submissions(), submits + 1);
+        assert_eq!(f.backing.upload_dirty_subresources(&f.host).unwrap(), 0);
+        assert_eq!(f.mock.submissions(), submits + 1);
+    }
+
+    #[test]
+    fn a_second_reference_before_a_submission_is_compared_at_that_submission() {
+        let mut f = tiled_uav_texture();
+        let tracker = UploadTracker::with_host_and_dirty_page_tracker(&f.host, None);
+        assert!(tracker.upload_on_reference(&f.host, &f.backing) > 0);
+        let submits = f.mock.submissions();
+
+        // The title writes between two descriptors of one submission.
+        f.guest[0] = 2;
+        assert_eq!(tracker.upload_on_reference(&f.host, &f.backing), 0);
+        assert_eq!(tracker.upload_on_reference(&f.host, &f.backing), 0);
+        assert_eq!(f.mock.submissions(), submits);
+        assert_eq!(f.telemetry.snapshot().reupload_deferred, 1);
+
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(f.mock.submissions(), submits + 1);
+
+        // Nothing is left over, and the next window compares at once again.
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(f.mock.submissions(), submits + 1);
+        f.guest[0] = 3;
+        assert!(tracker.upload_on_reference(&f.host, &f.backing) > 0);
+    }
+}

@@ -3,7 +3,7 @@
 use std::ops::Range;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -31,6 +31,7 @@ use super::layout::{XboxTextureLayout, has_any_nonzero_byte, lcm_u64};
 use super::staging::XboxTextureStagingReaper;
 use crate::exports::{GuestMemoryPin, GuestMemoryPinner, VirtualAllocationQueryCallback};
 use crate::mem_ledger::{SpareBytes, TrackedBytes};
+use crate::trace::InlineTextureResidencyTelemetry;
 use crate::types::{
     D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, DXGI_FORMAT,
     DXGI_FORMAT_B4G4R4A4_UNORM, dxgi_format_block_info, unpack_b4g4r4a4_to_b8g8r8a8,
@@ -79,6 +80,8 @@ pub(in super::super) struct PreparedSubresourceSnapshot {
     pub(super) sub_idx: usize,
     pub(super) detiled: Vec<u8>,
     pub(super) raw_tiled: RawTiledCapture,
+    /// Hash of the guest bytes this snapshot was detiled from, when the texture keeps no baseline.
+    pub(super) content_hash: Option<blake3::Hash>,
 }
 
 pub(in super::super) struct XboxTextureUploadState {
@@ -88,6 +91,9 @@ pub(in super::super) struct XboxTextureUploadState {
     /// Subresource indices of a tiled texture that were all-zero (or unreadable) at creation time
     /// and await async population (e.g. DirectStorage streaming).
     pub(in super::super) pending_unpopulated: Vec<usize>,
+    /// Per subresource, the hash of the guest bytes last uploaded. Only for a tiled texture that
+    /// keeps no baseline; empty otherwise.
+    uploaded_hashes: Vec<Option<blake3::Hash>>,
 }
 
 impl Default for XboxTextureUploadState {
@@ -97,6 +103,7 @@ impl Default for XboxTextureUploadState {
             last_flushed: None,
             raw_tiled_baseline: None,
             pending_unpopulated: Vec::new(),
+            uploaded_hashes: Vec::new(),
         }
     }
 }
@@ -126,6 +133,11 @@ pub(crate) struct XboxTextureGuestBacking {
     pub(in super::super) upload_state: Mutex<XboxTextureUploadState>,
     /// The buffer the last linear snapshot or baseline left over, for the next snapshot.
     spare: Mutex<Option<(SpareBytes, Instant)>>,
+    /// Submission window in which a descriptor reference last compared the content.
+    checked_in: AtomicU64,
+    /// Another reference came in that window; the next submission compares once more.
+    recheck_queued: AtomicBool,
+    telemetry: Option<Arc<InlineTextureResidencyTelemetry>>,
 }
 
 impl XboxTextureGuestBacking {
@@ -185,7 +197,44 @@ impl XboxTextureGuestBacking {
             reaper,
             upload_state: Mutex::new(XboxTextureUploadState::default()),
             spare: Mutex::new(None),
+            checked_in: AtomicU64::new(u64::MAX),
+            recheck_queued: AtomicBool::new(false),
+            telemetry: None,
         }
+    }
+
+    /// Count skipped and deferred uploads in `telemetry`.
+    #[must_use]
+    pub(crate) fn with_telemetry(
+        mut self,
+        telemetry: Arc<InlineTextureResidencyTelemetry>,
+    ) -> Self {
+        self.telemetry = Some(telemetry);
+        self
+    }
+
+    /// Whether a change in guest memory is found by hash: tiled, and no baseline is kept.
+    pub(crate) fn hashes_content(&self) -> bool {
+        self.layout.is_tiled() && !self.needs_tiled_raw_baseline()
+    }
+
+    /// Whether a descriptor reference in submission window `window` should compare now. A second
+    /// reference in the same window returns `false`.
+    pub(crate) fn first_reference_in(&self, window: u64) -> bool {
+        self.checked_in.swap(window, Ordering::AcqRel) != window
+    }
+
+    /// `true` when the caller has to queue this backing for the next submission.
+    pub(crate) fn queue_recheck(&self) -> bool {
+        let queue = !self.recheck_queued.swap(true, Ordering::AcqRel);
+        if queue && let Some(telemetry) = self.telemetry.as_ref() {
+            telemetry.record_reupload_deferred();
+        }
+        queue
+    }
+
+    pub(crate) fn recheck_taken(&self) {
+        self.recheck_queued.store(false, Ordering::Release);
     }
 
     /// Attach a [`GuestMemoryPinner`] that pins `[base_addr .. base_addr + readable_len)` across
@@ -690,12 +739,22 @@ impl XboxTextureGuestBacking {
                 sub_idx,
                 detiled,
                 raw_tiled: RawTiledCapture::NotNeeded,
+                content_hash: None,
             };
         }
         if !capture_raw_baseline {
+            // Copy once: the hash and the uploaded pixels must come from the same bytes, or a
+            // guest write between two reads would be taken as uploaded.
+            let copy = self
+                .tiled_covering_byte_range(sub_idx, guest_bytes.len())
+                .map(|range| guest_bytes[range].to_vec());
             return PreparedSubresourceSnapshot {
                 sub_idx,
-                detiled: self.detile_tiled_subresource(guest_bytes, sub_idx, false),
+                content_hash: copy.as_deref().map(blake3::hash),
+                detiled: match copy.as_deref() {
+                    Some(bytes) => self.detile_tiled_subresource(bytes, sub_idx, true),
+                    None => self.detile_tiled_subresource(guest_bytes, sub_idx, false),
+                },
                 raw_tiled: RawTiledCapture::NotNeeded,
             };
         }
@@ -710,12 +769,14 @@ impl XboxTextureGuestBacking {
                         range,
                         bytes: raw_bytes,
                     },
+                    content_hash: None,
                 }
             }
             None => PreparedSubresourceSnapshot {
                 sub_idx,
                 detiled: self.detile_tiled_subresource(guest_bytes, sub_idx, false),
                 raw_tiled: RawTiledCapture::CoveringRangeOverflow,
+                content_hash: None,
             },
         }
     }
@@ -993,12 +1054,16 @@ impl XboxTextureGuestBacking {
             || self.map_count.load(Ordering::Acquire) > 0;
         let mut total_guest_bytes = 0u64;
         if !keep_baseline {
+            let count = self.layout.subresources.len();
+            st.uploaded_hashes.resize(count, None);
             for snap in snapshots {
                 let sub = &self.layout.subresources[snap.sub_idx];
                 total_guest_bytes = total_guest_bytes.saturating_add(sub.logical_size as u64);
+                st.uploaded_hashes[snap.sub_idx] = snap.content_hash;
             }
             return total_guest_bytes;
         }
+        st.uploaded_hashes = Vec::new();
         if !is_tiled {
             let snap_len = self.layout.total_size;
             let prev = st
@@ -1145,6 +1210,7 @@ impl XboxTextureGuestBacking {
         snapshots: Vec<PreparedSubresourceSnapshot>,
     ) -> u64 {
         let mut st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
+        let overtaken = st.last_submitted_value > ticket;
         st.last_submitted_value = st.last_submitted_value.max(ticket);
         if !undefined_indices.is_empty() {
             let mut states = self
@@ -1160,6 +1226,9 @@ impl XboxTextureGuestBacking {
             }
         }
         let total_guest_bytes = self.commit_baselines_locked(&mut st, valid_subs, snapshots);
+        if overtaken {
+            st.uploaded_hashes = Vec::new();
+        }
         if !st.pending_unpopulated.is_empty() {
             st.pending_unpopulated
                 .retain(|idx| valid_subs.binary_search(idx).is_err());
@@ -1601,6 +1670,7 @@ impl XboxTextureGuestBacking {
                                             range: cur_range,
                                             bytes: raw_bytes,
                                         },
+                                        content_hash: None,
                                     }
                                 } else {
                                     PreparedSubresourceSnapshot {
@@ -1611,6 +1681,7 @@ impl XboxTextureGuestBacking {
                                             false,
                                         ),
                                         raw_tiled: RawTiledCapture::NotNeeded,
+                                        content_hash: None,
                                     }
                                 };
                                 subs.push(idx);
@@ -1635,6 +1706,7 @@ impl XboxTextureGuestBacking {
                                     } else {
                                         RawTiledCapture::NotNeeded
                                     },
+                                    content_hash: None,
                                 });
                             }
                         }
@@ -1691,9 +1763,31 @@ impl XboxTextureGuestBacking {
             return Some((subs, Some(snaps)));
         }
 
+        // A texture with no baseline at all. Skip what still has the bytes that were uploaded:
+        // uploading them again would cost as much as the first time, and would replace whatever
+        // the GPU rendered into the texture since.
+        let (mut hashed, mut skipped, mut skipped_bytes) = (0u64, 0u64, 0u64);
         let subs: Vec<usize> = (0..self.layout.subresources.len())
-            .filter(|&idx| self.subresource_has_nonzero(guest_bytes, idx))
+            .filter(|&idx| {
+                if !capture_raw
+                    && let Some(Some(uploaded)) = st.uploaded_hashes.get(idx)
+                    && let Some(range) = self.tiled_covering_byte_range(idx, readable_len)
+                {
+                    hashed += range.len() as u64;
+                    if blake3::hash(&guest_bytes[range]) == *uploaded {
+                        skipped += 1;
+                        skipped_bytes += self.layout.subresources[idx].logical_size as u64;
+                        return false;
+                    }
+                }
+                self.subresource_has_nonzero(guest_bytes, idx)
+            })
             .collect();
+        if let Some(telemetry) = self.telemetry.as_ref()
+            && hashed > 0
+        {
+            telemetry.record_reupload_check(hashed, skipped, skipped_bytes);
+        }
         if subs.is_empty() {
             self.record_clean_scan();
             return None;

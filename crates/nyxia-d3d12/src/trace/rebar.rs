@@ -317,6 +317,13 @@ pub struct InlineTextureResidencyTelemetry {
     pub views_purged_count: AtomicU64,
     pub budget_bytes: AtomicU64,
     pub max_entries: AtomicU64,
+    /// Subresource uploads left out because the guest bytes had not changed.
+    pub reupload_skipped: AtomicU64,
+    pub reupload_skipped_bytes: AtomicU64,
+    /// Guest bytes hashed to find that out.
+    pub reupload_hashed_bytes: AtomicU64,
+    /// Descriptor references whose comparison waited for the next submission.
+    pub reupload_deferred: AtomicU64,
 }
 
 /// Plain-data snapshot of [`InlineTextureResidencyTelemetry`].
@@ -343,6 +350,10 @@ pub struct InlineTextureResidencySnapshot {
     pub views_purged_count: u64,
     pub budget_bytes: u64,
     pub max_entries: u64,
+    pub reupload_skipped: u64,
+    pub reupload_skipped_bytes: u64,
+    pub reupload_hashed_bytes: u64,
+    pub reupload_deferred: u64,
 }
 
 impl InlineTextureResidencySnapshot {
@@ -386,6 +397,18 @@ impl InlineTextureResidencySnapshot {
                 .saturating_sub(baseline.views_purged_count),
             budget_bytes: self.budget_bytes,
             max_entries: self.max_entries,
+            reupload_skipped: self
+                .reupload_skipped
+                .saturating_sub(baseline.reupload_skipped),
+            reupload_skipped_bytes: self
+                .reupload_skipped_bytes
+                .saturating_sub(baseline.reupload_skipped_bytes),
+            reupload_hashed_bytes: self
+                .reupload_hashed_bytes
+                .saturating_sub(baseline.reupload_hashed_bytes),
+            reupload_deferred: self
+                .reupload_deferred
+                .saturating_sub(baseline.reupload_deferred),
         }
     }
 }
@@ -434,6 +457,10 @@ impl InlineTextureResidencyTelemetry {
             views_purged_count: AtomicU64::new(0),
             budget_bytes: AtomicU64::new(0),
             max_entries: AtomicU64::new(0),
+            reupload_skipped: AtomicU64::new(0),
+            reupload_skipped_bytes: AtomicU64::new(0),
+            reupload_hashed_bytes: AtomicU64::new(0),
+            reupload_deferred: AtomicU64::new(0),
         }
     }
 
@@ -446,6 +473,25 @@ impl InlineTextureResidencyTelemetry {
         GLOBAL_INLINE_TEXTURE_TELEMETRY
             .max_entries
             .store(max_entries, Ordering::Relaxed);
+    }
+
+    /// One comparison of a texture that keeps no baseline.
+    pub fn record_reupload_check(&self, hashed_bytes: u64, skipped: u64, skipped_bytes: u64) {
+        for block in [self, &GLOBAL_INLINE_TEXTURE_TELEMETRY] {
+            block
+                .reupload_hashed_bytes
+                .fetch_add(hashed_bytes, Ordering::Relaxed);
+            block.reupload_skipped.fetch_add(skipped, Ordering::Relaxed);
+            block
+                .reupload_skipped_bytes
+                .fetch_add(skipped_bytes, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_reupload_deferred(&self) {
+        for block in [self, &GLOBAL_INLINE_TEXTURE_TELEMETRY] {
+            block.reupload_deferred.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub fn record_texture_addr_hit(&self) {
@@ -642,6 +688,10 @@ impl InlineTextureResidencyTelemetry {
             views_purged_count: self.views_purged_count.load(Ordering::Relaxed),
             budget_bytes: self.budget_bytes.load(Ordering::Relaxed),
             max_entries: self.max_entries.load(Ordering::Relaxed),
+            reupload_skipped: self.reupload_skipped.load(Ordering::Relaxed),
+            reupload_skipped_bytes: self.reupload_skipped_bytes.load(Ordering::Relaxed),
+            reupload_hashed_bytes: self.reupload_hashed_bytes.load(Ordering::Relaxed),
+            reupload_deferred: self.reupload_deferred.load(Ordering::Relaxed),
         }
     }
 }

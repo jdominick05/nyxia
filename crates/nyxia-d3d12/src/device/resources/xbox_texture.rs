@@ -236,6 +236,11 @@ impl InlineTextureCache {
         &self.telemetry
     }
 
+    /// The counter block, for the backings of the cached textures.
+    pub(crate) fn shared_telemetry(&self) -> Arc<InlineTextureResidencyTelemetry> {
+        Arc::clone(&self.telemetry)
+    }
+
     #[cfg(test)]
     pub(crate) fn live_entry_count(&self) -> usize {
         self.inner
@@ -907,7 +912,7 @@ pub(in crate::device) fn resolve_or_create_xbox_texture(
         telemetry.record_cache_hit();
         let uploaded = backing
             .as_ref()
-            .and_then(|b| b.upload_dirty_subresources(&state.host).ok())
+            .map(|b| state.upload_tracker.upload_on_reference(&state.host, b))
             .unwrap_or(0);
         return Ok((cached, true, uploaded));
     }
@@ -949,7 +954,8 @@ pub(in crate::device) fn resolve_or_create_xbox_texture(
                 tex_desc.initial_state,
                 Arc::clone(state.upload_tracker.staging_reaper()),
             )
-            .with_memory_pinner(state.memory_pinner.clone()),
+            .with_memory_pinner(state.memory_pinner.clone())
+            .with_telemetry(state.xbox_inline_textures.shared_telemetry()),
         )
     });
     let (existing, victims) =
@@ -961,7 +967,7 @@ pub(in crate::device) fn resolve_or_create_xbox_texture(
         state.host.destroy_texture(tex_id);
         let uploaded = winner_backing
             .as_ref()
-            .and_then(|b| b.upload_dirty_subresources(&state.host).ok())
+            .map(|b| state.upload_tracker.upload_on_reference(&state.host, b))
             .unwrap_or(0);
         return Ok((winner, true, uploaded));
     }

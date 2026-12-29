@@ -244,6 +244,14 @@ pub(crate) struct InlineTextureResidencySummary {
     pub(crate) budget_bytes: u64,
     #[serde(default)]
     pub(crate) max_entries: u64,
+    #[serde(default)]
+    pub(crate) reupload_skipped: u64,
+    #[serde(default)]
+    pub(crate) reupload_skipped_bytes: u64,
+    #[serde(default)]
+    pub(crate) reupload_hashed_bytes: u64,
+    #[serde(default)]
+    pub(crate) reupload_deferred: u64,
 }
 
 impl InlineTextureResidencySummary {
@@ -270,6 +278,10 @@ impl InlineTextureResidencySummary {
             views_purged_count: s.views_purged_count,
             budget_bytes: s.budget_bytes,
             max_entries: s.max_entries,
+            reupload_skipped: s.reupload_skipped,
+            reupload_skipped_bytes: s.reupload_skipped_bytes,
+            reupload_hashed_bytes: s.reupload_hashed_bytes,
+            reupload_deferred: s.reupload_deferred,
         }
     }
 }
