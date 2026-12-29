@@ -13,6 +13,7 @@ use gantry_host_api::pipeline::TableRange;
 use std::ffi::c_void;
 use std::mem::{align_of, size_of};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::ID3D12GraphicsCommandList;
 use super::recording::{BoundTable, ReplayOp};
@@ -722,6 +723,14 @@ fn mark_root_descriptor_unresolved(
         .is_some_and(|meta| kind.matches(meta));
     if declared && !phase.descriptors.contains_key(&param_index) {
         phase.unresolved.insert(param_index);
+        drop(rec);
+        // Said a few times so that a run shows whether draws are being refused for this.
+        static SAID: AtomicU32 = AtomicU32::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+            eprintln!(
+                "[nyxia-d3d12] root_view_unresolved param={param_index} draws are refused until it resolves"
+            );
+        }
     }
 }
 

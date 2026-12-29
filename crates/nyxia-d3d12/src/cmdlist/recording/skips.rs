@@ -302,6 +302,9 @@ impl Recording {
             &mut self.skips.graphics
         };
         *slot = pso.identity().cloned();
+        if let Some(identity) = pso.identity() {
+            self.skips.bound.add(identity);
+        }
     }
 
     /// Attribute one draw or dispatch skipped because its pipeline is unavailable. `compute`
@@ -581,6 +584,12 @@ impl CommandListState {
     /// Let the skipped-work log name the textures behind views.
     pub(crate) fn set_skip_textures(&self, textures: SkipTextures) {
         let _ = self.skip_textures.set(textures);
+    }
+
+    /// Add the pipelines this list bound to `into`.
+    pub(crate) fn add_bound_pipelines(&self, into: &mut crate::submit_log::BoundPipelines) {
+        let rec = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        into.merge(&rec.skips.bound);
     }
 
     /// Stamp this list's skips with the submission that runs them.

@@ -70,6 +70,7 @@ pub mod skip_ledger;
 pub(crate) mod spirv_mesh_compact;
 pub(crate) mod spirv_module;
 pub(crate) mod spirv_rt_adapt;
+mod submit_log;
 pub mod trace;
 pub mod types;
 pub mod xbox_device;

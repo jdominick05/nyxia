@@ -494,6 +494,9 @@ impl ScratchBufferReaper {
     /// Mark the reaper failed when the caller already holds `drained_clean.read()` (so `self.fence`
     /// is known live for re-querying `fence_value`).
     fn mark_failed_with_reason_while_fence_live(&self, is_gpu_fault: bool) {
+        if is_gpu_fault {
+            crate::submit_log::device_lost(&*self.host);
+        }
         let count_fault = {
             let mut guard = self
                 .diag_psb_uma_tickets
@@ -531,6 +534,9 @@ impl ScratchBufferReaper {
     }
 
     pub(super) fn mark_failed_with_reason(&self, is_gpu_fault: bool) {
+        if is_gpu_fault {
+            crate::submit_log::device_lost(&*self.host);
+        }
         let drained_clean = self.drained_clean.read().unwrap_or_else(|p| p.into_inner());
         if *drained_clean {
             let mut guard = self

@@ -107,6 +107,8 @@ pub(crate) struct ListSkips {
     /// Identity of the pipeline last bound per phase.
     pub(crate) compute: Option<Arc<PipelineIdentity>>,
     pub(crate) graphics: Option<Arc<PipelineIdentity>>,
+    /// Every pipeline the list bound, for the report on a lost device.
+    pub(crate) bound: crate::submit_log::BoundPipelines,
     /// `(row, count, first position)`, one element per row.
     pub(crate) pending: Vec<(usize, u64, ListPosition)>,
     /// `(row, guest address)` of root views, classified when the list is submitted.
@@ -361,14 +363,14 @@ pub(crate) fn submitted(pending: &[(usize, u64, ListPosition)], frame: u64, subm
     }
 }
 
-fn hex(digest: &[u8; 32]) -> String {
+pub(crate) fn hex(digest: &[u8; 32]) -> String {
     digest.iter().fold(String::with_capacity(64), |mut out, b| {
         let _ = write!(out, "{b:02x}");
         out
     })
 }
 
-fn stage_name(stage: ShaderStage) -> &'static str {
+pub(crate) fn stage_name(stage: ShaderStage) -> &'static str {
     match stage {
         ShaderStage::Vertex => "vertex",
         ShaderStage::Fragment => "pixel",
