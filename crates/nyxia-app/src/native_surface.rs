@@ -68,19 +68,16 @@ pub enum NativePresentStatus {
     FallbackUnsupported,
     /// Surface or swapchain creation failed; session fell back cleanly to readback.
     FallbackCreateFailed,
-    /// Presenter is attached, temporarily hidden while the `Shift+Tab` overlay is open.
-    ReadbackOverlay,
-    /// Presenter is attached, temporarily hidden while the `F3` performance HUD is active.
-    ReadbackPerfHud,
+    /// Presenter is visible but its GPU compositor is off: the `F3` HUD, compilation pill and
+    /// toasts are left out rather than read back.
+    OverlaysUnavailable,
+    /// The `Shift+Tab` menu is open without a GPU compositor: the presenter is hidden and the menu
+    /// is drawn by the window, without the game picture.
+    MenuWithoutGameFrame,
     /// Presenter is attached, waiting for the first non-black guest frame.
     ReadbackStartup,
     /// Presenter is attached, displaying the zero-readback startup pipeline-preparation screen.
     NativeStartup,
-    /// Presenter is attached, temporarily hidden while a corner toast notification is visible.
-    ReadbackToast,
-    /// Presenter is attached, temporarily hidden while the in-game compilation pill is visible
-    /// (interim readback compositing until native overlay compositing lands).
-    ReadbackCompilationPill,
     /// Presenter is attached and visible; continuous readback temporarily armed for `F12` capture.
     ReadbackScreenshot,
     /// Presenter is attached, hidden while a CPU upscaler mode is active.
@@ -100,12 +97,10 @@ impl NativePresentStatus {
             Self::FallbackDisabledByConfig => "Readback (disabled in settings)",
             Self::FallbackUnsupported => "Readback (swapchain unsupported)",
             Self::FallbackCreateFailed => "Readback (surface init failed)",
-            Self::ReadbackOverlay => "Readback (overlay open)",
-            Self::ReadbackPerfHud => "Readback (F3 HUD visible)",
+            Self::OverlaysUnavailable => "Native Vulkan (overlays unavailable)",
+            Self::MenuWithoutGameFrame => "Native Vulkan (menu without game picture)",
             Self::ReadbackStartup => "Readback (preparing pipelines)",
             Self::NativeStartup => "Native Vulkan (preparing pipelines)",
-            Self::ReadbackToast => "Readback (toast active)",
-            Self::ReadbackCompilationPill => "Readback (compiling shaders)",
             Self::ReadbackScreenshot => "Native + one-shot readback (F12)",
             Self::ReadbackUpscaler => "Readback (software upscaler)",
             Self::ReadbackRuntimeState => "Readback (session inactive)",
@@ -115,7 +110,30 @@ impl NativePresentStatus {
     /// Return `true` when frames are currently being presented natively with zero CPU readback.
     #[must_use]
     pub const fn is_native_active(self) -> bool {
-        matches!(self, Self::Active | Self::ActiveGpuOverlay)
+        matches!(
+            self,
+            Self::Active | Self::ActiveGpuOverlay | Self::OverlaysUnavailable
+        )
+    }
+
+    /// Short name of why frames are read back, for the slow-frame report.
+    #[must_use]
+    pub const fn readback_reason(self) -> &'static str {
+        match self {
+            Self::FallbackNoWindowTarget => "no_native_surface",
+            Self::FallbackDisabledByConfig => "native_present_disabled",
+            Self::FallbackUnsupported => "swapchain_unsupported",
+            Self::FallbackCreateFailed => "surface_init_failed",
+            Self::ReadbackStartup => "first_nonblack_capture",
+            Self::ReadbackScreenshot => "screenshot",
+            Self::ReadbackUpscaler => "cpu_upscaler",
+            Self::ReadbackRuntimeState => "session_inactive",
+            Self::Active
+            | Self::ActiveGpuOverlay
+            | Self::OverlaysUnavailable
+            | Self::MenuWithoutGameFrame
+            | Self::NativeStartup => "window",
+        }
     }
 }
 
@@ -195,25 +213,17 @@ pub const fn evaluate_native_present_gate(inputs: &ReadbackGateInputs) -> Native
             status: NativePresentStatus::ReadbackUpscaler,
         };
     }
+    // No overlay is worth a full-frame copy per frame. Without the compositor the menu is drawn
+    // by the window over its own backdrop; only a pending screenshot reads back.
     if inputs.overlay_open && !inputs.native_overlay_compositor_ready {
         return NativePresentDecision {
             show_native_surface: false,
-            hold_readback_guard: true,
-            status: NativePresentStatus::ReadbackOverlay,
-        };
-    }
-    if inputs.perf_hud_visible && !inputs.native_overlay_compositor_ready {
-        return NativePresentDecision {
-            show_native_surface: false,
-            hold_readback_guard: true,
-            status: NativePresentStatus::ReadbackPerfHud,
-        };
-    }
-    if inputs.toast_active && !inputs.native_overlay_compositor_ready {
-        return NativePresentDecision {
-            show_native_surface: false,
-            hold_readback_guard: true,
-            status: NativePresentStatus::ReadbackToast,
+            hold_readback_guard: inputs.screenshot_pending,
+            status: if inputs.screenshot_pending {
+                NativePresentStatus::ReadbackScreenshot
+            } else {
+                NativePresentStatus::MenuWithoutGameFrame
+            },
         };
     }
     if inputs.screenshot_pending {
@@ -232,13 +242,6 @@ pub const fn evaluate_native_present_gate(inputs: &ReadbackGateInputs) -> Native
             status: NativePresentStatus::NativeStartup,
         };
     }
-    if inputs.compilation_indicator_active && !inputs.native_overlay_compositor_ready {
-        return NativePresentDecision {
-            show_native_surface: false,
-            hold_readback_guard: true,
-            status: NativePresentStatus::ReadbackCompilationPill,
-        };
-    }
     if inputs.overlay_open
         || inputs.perf_hud_visible
         || inputs.toast_active
@@ -247,7 +250,11 @@ pub const fn evaluate_native_present_gate(inputs: &ReadbackGateInputs) -> Native
         return NativePresentDecision {
             show_native_surface: true,
             hold_readback_guard: false,
-            status: NativePresentStatus::ActiveGpuOverlay,
+            status: if inputs.native_overlay_compositor_ready {
+                NativePresentStatus::ActiveGpuOverlay
+            } else {
+                NativePresentStatus::OverlaysUnavailable
+            },
         };
     }
     NativePresentDecision {
@@ -973,26 +980,8 @@ mod tests {
     }
 
     #[test]
-    fn gate_reacquires_readback_for_overlay_hud_startup_toast_upscaler_and_screenshot() {
+    fn gate_reads_back_for_startup_capture_upscaler_and_screenshot() {
         let cases = [
-            (
-                ReadbackGateInputs {
-                    overlay_open: true,
-                    ..active_inputs()
-                },
-                false,
-                true,
-                NativePresentStatus::ReadbackOverlay,
-            ),
-            (
-                ReadbackGateInputs {
-                    perf_hud_visible: true,
-                    ..active_inputs()
-                },
-                false,
-                true,
-                NativePresentStatus::ReadbackPerfHud,
-            ),
             (
                 ReadbackGateInputs {
                     capture_first_nonblack: true,
@@ -1002,15 +991,6 @@ mod tests {
                 false,
                 true,
                 NativePresentStatus::ReadbackStartup,
-            ),
-            (
-                ReadbackGateInputs {
-                    toast_active: true,
-                    ..active_inputs()
-                },
-                false,
-                true,
-                NativePresentStatus::ReadbackToast,
             ),
             (
                 ReadbackGateInputs {
@@ -1130,15 +1110,15 @@ mod tests {
         assert!(!frame2_settled.hold_readback_guard);
         assert_eq!(frame2_settled.status, NativePresentStatus::Active);
 
-        // Opening overlay or F3 HUD during startup still takes precedence cleanly.
+        // Opening the menu during startup still hides the surface, without a frame copy.
         let overlay = evaluate_native_present_gate(&ReadbackGateInputs {
             frames_presented: 0,
             overlay_open: true,
             ..active_inputs()
         });
         assert!(!overlay.show_native_surface);
-        assert!(overlay.hold_readback_guard);
-        assert_eq!(overlay.status, NativePresentStatus::ReadbackOverlay);
+        assert!(!overlay.hold_readback_guard);
+        assert_eq!(overlay.status, NativePresentStatus::MenuWithoutGameFrame);
 
         let hud = evaluate_native_present_gate(&ReadbackGateInputs {
             frames_presented: 0,
@@ -1146,8 +1126,8 @@ mod tests {
             ..active_inputs()
         });
         assert!(!hud.show_native_surface);
-        assert!(hud.hold_readback_guard);
-        assert_eq!(hud.status, NativePresentStatus::ReadbackPerfHud);
+        assert!(!hud.hold_readback_guard);
+        assert_eq!(hud.status, NativePresentStatus::NativeStartup);
 
         // Capture enabled keeps ReadbackStartup with readback guard held until non-black latched.
         let capture = evaluate_native_present_gate(&ReadbackGateInputs {
@@ -1163,23 +1143,18 @@ mod tests {
     }
 
     #[test]
-    fn gate_holds_readback_only_while_compilation_pill_is_visible() {
-        assert_eq!(
-            NativePresentStatus::ReadbackCompilationPill.label(),
-            "Readback (compiling shaders)"
-        );
+    fn gate_never_reads_back_for_the_compilation_pill() {
         for frames in [2_u64, 50] {
             let visible = evaluate_native_present_gate(&ReadbackGateInputs {
                 frames_presented: frames,
                 compilation_indicator_active: true,
                 ..active_inputs()
             });
-            assert!(!visible.show_native_surface);
-            assert!(visible.hold_readback_guard);
-            assert_eq!(visible.status, NativePresentStatus::ReadbackCompilationPill);
-            assert!(!visible.status.is_native_active());
+            assert!(visible.show_native_surface);
+            assert!(!visible.hold_readback_guard);
+            assert_eq!(visible.status, NativePresentStatus::OverlaysUnavailable);
+            assert!(visible.status.is_native_active());
 
-            // Pill hidden after idle grace: immediate return to zero-readback native present.
             let hidden = evaluate_native_present_gate(&ReadbackGateInputs {
                 frames_presented: frames,
                 compilation_indicator_active: false,
@@ -1411,48 +1386,49 @@ mod tests {
         assert!(!startup.hold_readback_guard);
         assert_eq!(startup.status, NativePresentStatus::NativeStartup);
 
-        // Fail closed: if overlay compositor drops to not-ready, gate immediately falls back
-        // to egui readback for Shift+Tab, F3 HUD, corner toasts, and compilation pill.
-        let overlay_fallback = evaluate_native_present_gate(&ReadbackGateInputs {
-            overlay_open: true,
-            native_overlay_compositor_ready: false,
-            ..active_inputs()
-        });
-        assert!(!overlay_fallback.show_native_surface);
-        assert!(overlay_fallback.hold_readback_guard);
-        assert_eq!(
-            overlay_fallback.status,
-            NativePresentStatus::ReadbackOverlay
-        );
+        // Without the compositor the HUD, toast and pill are left out: the game stays native
+        // and nothing is read back.
+        for (perf_hud_visible, toast_active, compilation_indicator_active) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+            (true, true, true),
+        ] {
+            let d = evaluate_native_present_gate(&ReadbackGateInputs {
+                perf_hud_visible,
+                toast_active,
+                compilation_indicator_active,
+                native_overlay_compositor_ready: false,
+                ..active_inputs()
+            });
+            assert!(d.show_native_surface);
+            assert!(!d.hold_readback_guard);
+            assert_eq!(d.status, NativePresentStatus::OverlaysUnavailable);
+        }
 
-        let hud_fallback = evaluate_native_present_gate(&ReadbackGateInputs {
+        // The menu takes input, so it has to be visible: the window draws it instead.
+        let menu = evaluate_native_present_gate(&ReadbackGateInputs {
+            overlay_open: true,
             perf_hud_visible: true,
             native_overlay_compositor_ready: false,
             ..active_inputs()
         });
-        assert!(!hud_fallback.show_native_surface);
-        assert!(hud_fallback.hold_readback_guard);
-        assert_eq!(hud_fallback.status, NativePresentStatus::ReadbackPerfHud);
+        assert!(!menu.show_native_surface);
+        assert!(!menu.hold_readback_guard);
+        assert_eq!(menu.status, NativePresentStatus::MenuWithoutGameFrame);
 
-        let toast_fallback = evaluate_native_present_gate(&ReadbackGateInputs {
-            toast_active: true,
+        // F12 still reads back with the menu open and no compositor.
+        let menu_screenshot = evaluate_native_present_gate(&ReadbackGateInputs {
+            overlay_open: true,
+            screenshot_pending: true,
             native_overlay_compositor_ready: false,
             ..active_inputs()
         });
-        assert!(!toast_fallback.show_native_surface);
-        assert!(toast_fallback.hold_readback_guard);
-        assert_eq!(toast_fallback.status, NativePresentStatus::ReadbackToast);
-
-        let pill_fallback = evaluate_native_present_gate(&ReadbackGateInputs {
-            compilation_indicator_active: true,
-            native_overlay_compositor_ready: false,
-            ..active_inputs()
-        });
-        assert!(!pill_fallback.show_native_surface);
-        assert!(pill_fallback.hold_readback_guard);
+        assert!(!menu_screenshot.show_native_surface);
+        assert!(menu_screenshot.hold_readback_guard);
         assert_eq!(
-            pill_fallback.status,
-            NativePresentStatus::ReadbackCompilationPill
+            menu_screenshot.status,
+            NativePresentStatus::ReadbackScreenshot
         );
     }
 }

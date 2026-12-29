@@ -506,6 +506,15 @@ impl HostGpu for TrackedPresenterHost {
     ) -> gantry_host_api::GpuResult<()> {
         self.inner.barriers(list, barriers)
     }
+    // The presenter records this whenever `features().global_barriers` is true. Without the
+    // forwarder the trait default refused it, which switched the GPU overlay compositor off.
+    fn global_barriers(
+        &self,
+        list: gantry_host_api::CommandListId,
+        barriers: &[gantry_host_api::execution::GlobalBarrier],
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.global_barriers(list, barriers)
+    }
     fn copy_buffer(
         &self,
         list: gantry_host_api::CommandListId,

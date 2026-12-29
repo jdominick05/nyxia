@@ -6,7 +6,8 @@ use egui::{
     Color32, ColorImage, CursorGrab, Image, Key, Margin, ScrollArea, ViewportBuilder,
     ViewportCommand, WindowLevel,
 };
-use nyxia_d3d12::dxgi::{FrameSink, PresentedFrame};
+use nyxia_d3d12::dxgi::FrameSink;
+use nyxia_d3d12::frame_cost;
 use nyxia_d3d12::fssm_emit_counters;
 use nyxia_d3d12::trace::snapshot_gpu_execution_milestones;
 use nyxia_os::{GamepadState, MAX_GAMEPAD_SLOTS};
@@ -375,9 +376,14 @@ pub fn show_launch_viewports(
                 win.last_frame_instant = Some(now);
                 win.last_frame_count = Some(frame_count);
             }
-            let latest = win.session.frame_sink.latest_frame();
-            if let Some(frame) = &latest
-                && win.last_frame_index != Some(frame.frame_index)
+            // The pixels are copied only when there is a new frame: an unchanged one is 33 MB at 4K.
+            let latest_index = win.session.frame_sink.latest_frame_index();
+            let copy_cost = (latest_index != win.last_frame_index)
+                .then(|| frame_cost::scope(frame_cost::Category::Readback));
+            if let Some(frame) = win
+                .session
+                .frame_sink
+                .latest_frame_if_newer(win.last_frame_index)
             {
                 win.last_frame_index = Some(frame.frame_index);
                 let img = ColorImage::from_rgba_unmultiplied(
@@ -395,6 +401,7 @@ pub fn show_launch_viewports(
                     }
                 }
             }
+            drop(copy_cost);
 
             let runtime_state = win
                 .session
@@ -722,7 +729,9 @@ pub fn show_launch_viewports(
             };
 
             let mut native_overlay_step = None;
-            let use_native_overlay = pre_gate.show_native_surface && native_overlay_extent.is_some();
+            let use_native_overlay = pre_gate.show_native_surface
+                && native_overlay_extent.is_some()
+                && win.session.overlay_compositor_ready();
             let overlay_open_before = win.game_window.overlay.open;
             let perf_level_before = env.game_window_cfg.perf_overlay;
             let toast_count_before = win.game_window.toast.as_ref().map(|t| t.expires_at);
@@ -864,16 +873,16 @@ pub fn show_launch_viewports(
 
             // Handle F12 / overlay screenshot action (one-shot readback when in zero-readback
             // native mode; always captures the clean guest frame prior to overlay compositing).
-            let mut save_frame_now: Option<&PresentedFrame> = None;
+            let mut save_requested = false;
             if take_screenshot_now {
                 if win.readback_guard.is_none() {
                     // Continuous readback is currently off: arm temporary readback until a fresh frame arrives.
                     win.pending_screenshot = Some(PendingScreenshot {
-                        baseline_frame_index: latest.as_ref().map(|f| f.frame_index),
+                        baseline_frame_index: latest_index,
                         started_at: now,
                     });
-                } else if let Some(frame) = &latest {
-                    save_frame_now = Some(frame);
+                } else if latest_index.is_some() {
+                    save_requested = true;
                 } else {
                     win.game_window.toast = Some(ToastNotification::new(
                         "No frame available yet to capture",
@@ -882,10 +891,9 @@ pub fn show_launch_viewports(
                     ));
                 }
             } else if let Some(pending) = win.pending_screenshot {
-                let latest_idx = latest.as_ref().map(|f| f.frame_index);
-                if pending.is_ready(latest_idx) {
+                if pending.is_ready(latest_index) {
                     win.pending_screenshot = None;
-                    save_frame_now = latest.as_ref();
+                    save_requested = true;
                 } else if pending.is_timed_out(now) {
                     win.pending_screenshot = None;
                     win.game_window.toast = Some(ToastNotification::new(
@@ -895,7 +903,10 @@ pub fn show_launch_viewports(
                     ));
                 }
             }
-            if let Some(frame) = save_frame_now {
+            let save_frame_now = save_requested
+                .then(|| win.session.frame_sink.latest_frame())
+                .flatten();
+            if let Some(frame) = &save_frame_now {
                 let dir = resolve_screenshots_dir(env.game_window_cfg.screenshots_dir.as_deref());
                 let toast = match save_frame_screenshot_atomic(
                     &dir,
@@ -937,9 +948,12 @@ pub fn show_launch_viewports(
                 toast_active,
             );
             win.native_present_status = gate.status;
-            if gate.hold_readback_guard && win.readback_guard.is_none() {
-                win.readback_guard = Some(win.session.frame_sink.acquire_continuous_readback());
-            } else if !gate.hold_readback_guard && win.readback_guard.is_some() {
+            if gate.hold_readback_guard {
+                let sink = &win.session.frame_sink;
+                win.readback_guard
+                    .get_or_insert_with(|| sink.acquire_continuous_readback())
+                    .set_reason(gate.status.readback_reason());
+            } else {
                 win.readback_guard = None;
             }
 
@@ -989,10 +1003,17 @@ pub fn show_launch_viewports(
                             vp_ctx.request_repaint();
                         }
                     }
-                } else {
+                } else if win.session.overlay_compositor_ready() {
                     // Transitioned from readback -> native surface on this frame; repaint
                     // immediately so the unified GPU overlay populates on the next tick.
                     vp_ctx.request_repaint();
+                } else if let Some(clear_frame) =
+                    win.unified_overlay.clear_if_active(Some(vp_ctx))
+                {
+                    // The compositor stopped working: drop what was staged for it. A later
+                    // compositor starts from fresh atlases.
+                    win.session.set_overlay_mesh_frame(clear_frame);
+                    let _ = win.unified_overlay.reset_for_gate_flip(Some(vp_ctx));
                 }
                 if should_represent_native_overlay(
                     gate.show_native_surface,

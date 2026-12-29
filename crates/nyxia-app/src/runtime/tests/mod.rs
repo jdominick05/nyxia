@@ -804,6 +804,14 @@ impl HostGpu for CountingMockHost {
     ) -> gantry_host_api::GpuResult<()> {
         self.inner.barriers(list, barriers)
     }
+    fn global_barriers(
+        &self,
+        _list: gantry_host_api::CommandListId,
+        _barriers: &[gantry_host_api::execution::GlobalBarrier],
+    ) -> gantry_host_api::GpuResult<()> {
+        self.events.lock().unwrap().push("global_barriers");
+        Ok(())
+    }
     fn copy_buffer(
         &self,
         list: gantry_host_api::CommandListId,
@@ -5034,6 +5042,79 @@ fn tracked_presenter_host_forwards_timestamp_query_methods() {
     assert_eq!(spy.wrote.load(Ordering::Acquire), 2);
     assert_eq!(spy.resolved.load(Ordering::Acquire), 1);
     assert_eq!(spy.destroyed.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn tracked_presenter_host_forwards_global_barriers() {
+    use gantry_host_api::execution::{GlobalBarrier, MemoryAccess, SyncStages};
+
+    let mock = gantry_host_api::mock::MockHost::new();
+    let mut features = *mock.features();
+    features.global_barriers = true;
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let host: Arc<dyn HostGpu> = Arc::new(CountingMockHost {
+        inner: mock,
+        features_override: Some(features),
+        device_memory_budget_override: None,
+        memory_budget_usage_override: None,
+        wait_idle_calls: Arc::new(AtomicUsize::new(0)),
+        events: Arc::clone(&events),
+        dropped: Arc::new(AtomicBool::new(false)),
+    });
+    let tracked = TrackedPresenterHost {
+        inner: Arc::new(SessionHostGpu::new(host)),
+        dropped: Arc::new(AtomicBool::new(false)),
+    };
+    assert!(tracked.features().global_barriers);
+
+    let cmd = tracked
+        .create_command_list(gantry_host_api::command::CommandListKind::Graphics)
+        .expect("cmd list");
+    let barrier = GlobalBarrier::new(
+        SyncStages::COPY,
+        MemoryAccess::COPY_WRITE,
+        SyncStages::COPY,
+        MemoryAccess::COPY_WRITE,
+    );
+    assert_eq!(tracked.global_barriers(cmd, &[barrier]), Ok(()));
+    assert!(events.lock().unwrap().contains(&"global_barriers"));
+    assert!(tracked.inner.shutdown());
+}
+
+/// The presenter only ever sees `TrackedPresenterHost`, so a `HostGpu` method it calls but the
+/// wrapper does not forward silently gets the trait's refusing default.
+#[test]
+fn tracked_presenter_host_forwards_every_method_the_presenter_calls() {
+    let sources = [
+        include_str!("../../../../nyxia-d3d12/src/native_present/mod.rs"),
+        include_str!("../../../../nyxia-d3d12/src/native_present/present.rs"),
+        include_str!("../../../../nyxia-d3d12/src/native_present/swapchain.rs"),
+        include_str!("../../../../nyxia-d3d12/src/native_present/mesh_overlay.rs"),
+        include_str!("../../../../nyxia-d3d12/src/native_present/shaders.rs"),
+    ];
+    let wrapper = include_str!("../context.rs")
+        .split_once("impl HostGpu for TrackedPresenterHost")
+        .expect("wrapper impl")
+        .1;
+    let mut checked = 0;
+    for source in sources {
+        let joined: String = source.split_whitespace().collect();
+        for call in joined.split("host.").skip(1) {
+            let name: String = call
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !call[name.len()..].starts_with('(') {
+                continue;
+            }
+            checked += 1;
+            assert!(
+                wrapper.contains(&format!("fn {name}(")),
+                "TrackedPresenterHost does not forward `{name}`"
+            );
+        }
+    }
+    assert!(checked > 0, "no host calls found");
 }
 
 #[test]

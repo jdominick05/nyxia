@@ -61,6 +61,14 @@ pub struct FrameSinkReadbackGuard {
     sink: Arc<FrameSink>,
 }
 
+impl FrameSinkReadbackGuard {
+    /// Say why frames are wanted, for the slow-frame report.
+    pub fn set_reason(&self, reason: &'static str) {
+        let mut guard = self.sink.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.readback_reason = reason;
+    }
+}
+
 impl Drop for FrameSinkReadbackGuard {
     fn drop(&mut self) {
         self.sink.release_continuous_readback();
@@ -110,6 +118,8 @@ pub(super) struct FrameSinkInner {
     retain_first_nonblack_frame: bool,
     first_nonblack_frame: Option<(u64, Arc<PresentedFrame>)>,
     continuous_readers: usize,
+    /// Why the newest continuous-readback holder wants frames; reported by `frame_cost`.
+    readback_reason: &'static str,
     pub(super) readback_flushers: Vec<Weak<dyn Fn() + Send + Sync>>,
     stop_listeners: Vec<Weak<dyn Fn() + Send + Sync>>,
     baseline_draws_and_dispatches: u64,
@@ -152,6 +162,7 @@ impl FrameSink {
                 retain_first_nonblack_frame: false,
                 first_nonblack_frame: None,
                 continuous_readers: 0,
+                readback_reason: "continuous",
                 readback_flushers: Vec::new(),
                 stop_listeners: Vec::new(),
                 baseline_draws_and_dispatches: crate::trace::observed_gpu_draw_and_dispatch_count(),
@@ -682,6 +693,36 @@ impl FrameSink {
         if let Some((obs, frame_index, ts)) = present_event {
             obs(frame_index, ts);
         }
+    }
+
+    /// Why presented frames are being read back right now.
+    #[must_use]
+    pub fn readback_reason(&self) -> &'static str {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.continuous_readers > 0 {
+            guard.readback_reason
+        } else {
+            "first_frame_capture"
+        }
+    }
+
+    /// Index of [`Self::latest_frame`], without copying its pixels.
+    #[must_use]
+    pub fn latest_frame_index(&self) -> Option<u64> {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.latest.as_ref().map(|f| f.frame_index)
+    }
+
+    /// [`Self::latest_frame`] only when its index differs from `seen`, so a consumer that polls
+    /// does not copy a full frame it already has.
+    #[must_use]
+    pub fn latest_frame_if_newer(&self, seen: Option<u64>) -> Option<PresentedFrame> {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .latest
+            .as_ref()
+            .filter(|f| Some(f.frame_index) != seen)
+            .cloned()
     }
 
     /// Non-blocking snapshot of the latest presented frame, if any.

@@ -446,7 +446,13 @@ impl NativeSwapchainPresenter {
             }
         };
         let timestamps = TimestampQueryRing::try_new(&host);
-        let mesh_overlay = OverlayMeshCompositorState::try_new(&host, info.format).ok();
+        let mesh_overlay = match OverlayMeshCompositorState::try_new(&host, info.format) {
+            Ok(mesh_overlay) => Some(mesh_overlay),
+            Err(err) => {
+                super::log_overlay_failure("create", &err);
+                None
+            }
+        };
         let overlay_ready = mesh_overlay.is_some();
 
         Ok(Self {
@@ -467,6 +473,7 @@ impl NativeSwapchainPresenter {
             overlay_mesh_staging: Mutex::new(None),
             overlay_atlas_queue: Mutex::new(Vec::new()),
             overlay_mesh_compositor_ready: AtomicBool::new(overlay_ready),
+            overlay_failure_logged: AtomicBool::new(!overlay_ready),
             resize_pending: AtomicBool::new(false),
             pending_extent: AtomicU64::new(0),
             last_gpu_frame_ms_bits: AtomicU32::new(NO_GPU_FRAME_MS_BITS),
@@ -544,19 +551,18 @@ impl NativeSwapchainPresenter {
             if let Some(blit) = inner.blit.take() {
                 blit.destroy(&self.host);
             }
-            if let Some(ref mut mesh_overlay) = inner.mesh_overlay {
-                let ready = mesh_overlay
-                    .recreate_pipeline_for_format(&self.host, new_info.format)
-                    .is_ok();
-                self.overlay_mesh_compositor_ready
-                    .store(ready, Ordering::Release);
-            } else {
-                let new_mesh =
-                    OverlayMeshCompositorState::try_new(&self.host, new_info.format).ok();
-                let ready = new_mesh.is_some();
-                inner.mesh_overlay = new_mesh;
-                self.overlay_mesh_compositor_ready
-                    .store(ready, Ordering::Release);
+            let rebuilt = match inner.mesh_overlay {
+                Some(ref mut mesh_overlay) => {
+                    mesh_overlay.recreate_pipeline_for_format(&self.host, new_info.format)
+                }
+                None => OverlayMeshCompositorState::try_new(&self.host, new_info.format)
+                    .map(|mesh_overlay| inner.mesh_overlay = Some(mesh_overlay)),
+            };
+            match rebuilt {
+                Ok(()) => self
+                    .overlay_mesh_compositor_ready
+                    .store(true, Ordering::Release),
+                Err(err) => self.overlay_failed("new swapchain format", &err),
             }
         }
         Ok(())
