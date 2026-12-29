@@ -278,6 +278,15 @@ fn submit_and_wait_queue_copy_cmd(
     }
 }
 
+/// Whether `ptr` is a command list recorded in shadow-arena mode.
+fn is_shadow_arena_list(ptr: *mut c_void) -> bool {
+    // SAFETY: `ExecuteCommandLists` callers pass null or live `ID3D12GraphicsCommandList`
+    // pointers; `from_raw` rejects the rest.
+    unsafe { ID3D12GraphicsCommandList::from_raw(ptr) }.is_some_and(|cl| {
+        cl.state.rt_control.diag_psb_uma_mode() == crate::rt_control::DiagPsbUmaMode::ShadowArena
+    })
+}
+
 /// Mark `obj`'s queue timeline reaper and shared device timeline as failed after `DeviceLost`.
 fn mark_queue_device_lost(obj: &ID3D12CommandQueue) {
     let tl_guard = obj.state.timeline.lock().unwrap_or_else(|p| p.into_inner());
@@ -435,6 +444,12 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
     }
     // SAFETY: Caller passes `num_command_lists` valid `ID3D12GraphicsCommandList` pointers.
     let slice = unsafe { std::slice::from_raw_parts(command_lists, num_command_lists as usize) };
+    // One submission at a time per arena from here to `host.submit` (`#1167`). Only lists in
+    // shadow-arena mode can be promoted, replayed or reverted, so other batches never take it.
+    let submit_gate = submit_arena
+        .as_deref()
+        .filter(|_| slice.iter().any(|&ptr| is_shadow_arena_list(ptr)))
+        .map(|sa| sa.lock_submit_gate());
     // Submit-time Loop 3 scan (`#1157`), before any list is materialized. One atomic load when
     // no list holds a scan record.
     let mut submit_scan = None;
@@ -1243,6 +1258,8 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     }
                     let reaper = Arc::clone(&tl.reaper);
                     drop(tl_guard);
+                    // The batch is on the host queue; the waits below are diagnostics.
+                    drop(submit_gate);
                     reaper.reap_completed();
                     obj.state.harvest_rt_timestamps();
                     obj.state.upload_tracker.reap_deferred(&*obj.state.host);
