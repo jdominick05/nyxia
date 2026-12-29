@@ -424,7 +424,7 @@ fn parse_fssm_image(
 /// its code at `+0xE8`, where its binding table starts; a shader without bindings has no table and
 /// leaves that 64-bit field unset, as it does the user-data offset, and counts no entries. The
 /// code must still end in its `s_code_end` pad.
-fn has_no_binding_table(raw: &[u8], code_off: usize, computed_end: usize) -> bool {
+pub(super) fn has_no_binding_table(raw: &[u8], code_off: usize, computed_end: usize) -> bool {
     if code_off < FSSM_USER_DATA_HEADER_BYTES || raw.len() < FSSM_USER_DATA_HEADER_BYTES {
         return false;
     }

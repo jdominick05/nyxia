@@ -268,7 +268,8 @@ pub(super) fn inspect_fssm_code_preamble<'a>(
 
 /// Returns `true` only when `[hdr.code_off, hdr.code_end)` is strictly in bounds
 /// of `raw`, non-empty, starts at or after the `0xF0` minimum header, and matches
-/// the raw header's `code_off` (`+0xC0`), `code_size` (`+0xC8`), and `code_end` (`+0xE8`).
+/// the raw header's `code_off` (`+0xC0`), `code_size` (`+0xC8`), and `code_end` (`+0xE8`), which a
+/// shader without a binding table leaves unset.
 fn is_code_range_consistent(hdr: FssmDiagHeader, raw: &[u8]) -> bool {
     if hdr.code_off < FSSM_MIN_HEADER_BYTES
         || hdr.code_end <= hdr.code_off
@@ -281,7 +282,7 @@ fn is_code_range_consistent(hdr: FssmDiagHeader, raw: &[u8]) -> bool {
     let raw_code_size = read_u32_le(raw, 0xC8) as usize;
     let raw_code_end = read_u32_le(raw, 0xE8) as usize;
     raw_code_off == hdr.code_off
-        && raw_code_end == hdr.code_end
+        && (raw_code_end == hdr.code_end || has_no_binding_table(raw, hdr.code_off, hdr.code_end))
         && hdr.code_off.checked_add(raw_code_size) == Some(hdr.code_end)
 }
 

@@ -134,8 +134,8 @@ use root_layout::{
 use stage_io::derive_stage_inputs_with_hw_vgprs;
 use stage_io::{derive_position_outputs, derive_stage_inputs, validate_stage_exports};
 use unpack::{
-    FssmComputeMeta, compute_lds_bytes, has_unrecognized_fssm_preamble, parse_fssm_compute_meta,
-    read_u32_le, trim_trailing_code_end, unpack_nobc_fssm_with_diag_ctx,
+    FssmComputeMeta, compute_lds_bytes, has_no_binding_table, has_unrecognized_fssm_preamble,
+    parse_fssm_compute_meta, read_u32_le, trim_trailing_code_end, unpack_nobc_fssm_with_diag_ctx,
 };
 
 /// 4-byte sentinel indicating stripped DXIL bitcode (`b"NOBC"`).
