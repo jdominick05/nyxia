@@ -146,3 +146,28 @@ impl Drop for TrackedBytes {
             .record_texture_cpu_shadow_free(self.data.len() as u64);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spare_buffers_stop_at_the_device_limit_and_uncount_when_given_back() {
+        let counters = Arc::new(BaselineCounters::default());
+        let half = SPARE_SNAPSHOT_LIMIT as usize / 2;
+        let keep = |size: usize| SpareBytes::keep(Vec::with_capacity(size), &counters);
+
+        let first = keep(half).expect("first half");
+        let second = keep(half).expect("second half");
+        assert_eq!(counters.spare_bytes(), SPARE_SNAPSHOT_LIMIT);
+        assert!(keep(1).is_none());
+        assert_eq!(counters.spare_bytes(), SPARE_SNAPSHOT_LIMIT);
+
+        drop(first);
+        assert_eq!(counters.spare_bytes(), half as u64);
+        assert!(keep(half + 1).is_none());
+        let buffer = second.take();
+        assert!(buffer.is_empty() && buffer.capacity() >= half);
+        assert_eq!(counters.spare_bytes(), 0);
+    }
+}

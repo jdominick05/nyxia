@@ -1710,6 +1710,107 @@ mod tests {
     }
 
     #[test]
+    fn linear_uploads_of_several_subresources_copy_into_the_baseline() {
+        let host = Arc::new(CountingHost::new());
+        let host_dyn: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+        let tracker = UploadTracker::with_host_and_dirty_page_tracker(&host_dyn, None);
+        let rd = D3D12_RESOURCE_DESC {
+            dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            alignment: 0,
+            width: 16,
+            height: 16,
+            depth_or_array_size: 1,
+            mip_levels: 2,
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let layout = compute_xbox_texture_layout(&rd).expect("linear layout");
+        let len = layout.total_size;
+        let subs: Vec<(usize, usize)> = layout
+            .subresources
+            .iter()
+            .map(|sub| (sub.offset, sub.size))
+            .collect();
+        assert_eq!(subs.len(), 2);
+        let mut guest = vec![1u8; len];
+        let base = guest.as_mut_ptr() as usize;
+        let mut texture = TextureDesc::texture_2d(
+            16,
+            16,
+            Format::R8G8B8A8Unorm,
+            TextureUsage {
+                copy_dest: true,
+                sampled: true,
+                ..TextureUsage::NONE
+            },
+        );
+        texture.mip_levels = 2;
+        let tex_id = host.create_texture(&texture).unwrap();
+        let backing = Arc::new(XboxTextureGuestBacking::new_with_reaper(
+            base,
+            layout,
+            make_query_for_box(base, len),
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            Format::R8G8B8A8Unorm,
+            tex_id,
+            GpuResourceState::Common,
+            Arc::clone(tracker.staging_reaper()),
+        ));
+        let _res = new_resource_with_xbox_texture_backing(
+            Arc::clone(&host_dyn),
+            ResourceHandle::Texture {
+                id: tex_id,
+                format: Format::R8G8B8A8Unorm,
+            },
+            rd,
+            D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+            D3D12_HEAP_FLAG_NONE,
+            MemoryClass::Device,
+            base as u64,
+            &tracker,
+            Arc::clone(&backing),
+            Box::new(|| {}),
+        );
+        host.record_tex_copies.store(true, Ordering::Release);
+        let flush = |guest: &[u8]| {
+            tracker.flush_all_mapped().unwrap();
+            let copies = host.take_recorded_tex_copies();
+            if !copies.is_empty() {
+                let state = backing.upload_state.lock().unwrap();
+                let baseline = state.last_flushed.as_ref().expect("baseline");
+                for &(offset, size) in &subs {
+                    assert_eq!(
+                        baseline[offset..offset + size],
+                        guest[offset..offset + size]
+                    );
+                }
+            }
+            copies
+        };
+
+        assert!(!flush(&guest).is_empty());
+        for (mip, &(offset, size)) in subs.iter().enumerate() {
+            for at in [offset, offset + size - 1] {
+                guest[at] ^= 0x5a;
+                let copies = flush(&guest);
+                let copy = copies
+                    .iter()
+                    .find(|copy| copy.mip == mip as u32)
+                    .unwrap_or_else(|| panic!("mip {mip} not uploaded for byte {at}"));
+                assert!(copy.bytes.contains(&(1 ^ 0x5a)));
+                assert!(flush(&guest).is_empty(), "unchanged after byte {at}");
+            }
+        }
+        let baselines = tracker.staging_reaper().baselines();
+        assert!(baselines.spare_bytes() > 0 && baselines.spare_bytes() <= len as u64);
+    }
+
+    #[test]
     fn batched_upload_emits_one_submit_invalidates_on_error_and_budgets_pending() {
         let host = Arc::new(CountingHost::new());
         let host_dyn: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
