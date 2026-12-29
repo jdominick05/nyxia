@@ -14,12 +14,13 @@ use crate::heap::DescriptorRegistry;
 use crate::host_handle::DeferredHostHandleReaper;
 use crate::resource::DualDepthUavRegistry;
 use crate::types::{
-    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY,
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_BUNDLE, D3D12_COMMAND_LIST_TYPE_COMPUTE,
+    D3D12_COMMAND_LIST_TYPE_COPY,
 };
 
 use super::draws::cmd_set_pipeline_state;
 use super::readback::flush_b4g4r4a4_readbacks_for_staging;
-use super::recording::{InlineUploadBlock, PhaseRootState, Recording, Segment};
+use super::recording::{InlineUploadBlock, PhaseRootState, Recording};
 use super::uma::{BufferAddressRegistry, UmaAutoImporter};
 use super::va_table::GpuVaTableOwner;
 use super::vtable::{
@@ -316,22 +317,11 @@ fn new_command_list_with_vtbl_and_allocator(
     initial_pso: *mut c_void,
     is_xbox: bool,
 ) -> GpuResult<ComPtr<ID3D12GraphicsCommandList>> {
-    let kind = default_kind_for_type(list_type);
-    let id = host.create_command_list(kind)?;
-    if let Err(e) = host.begin_command_list(id) {
-        host.destroy_command_list(id);
-        return Err(e);
-    }
     let rec = Recording {
         list_type,
         is_xbox,
-        segments: vec![Segment {
-            id,
-            kind,
-            ended: false,
-            dispatch_count: 0,
-            replay_ops: Vec::new(),
-        }],
+        // The first command that needs a host list takes one.
+        segments: Vec::new(),
         has_split_compute_segments: false,
         scratch_buffers: Vec::new(),
         inline_upload_blocks: Vec::new(),
@@ -528,6 +518,11 @@ pub(super) unsafe extern "win64" fn cmd_close(this: *mut c_void) -> HRESULT {
         rec.record_err_for("FlushInlineUpload", Err(e));
     }
     rec.closed = true;
+    rec.note_closed();
+    if rec.list_type == D3D12_COMMAND_LIST_TYPE_BUNDLE {
+        // Never submitted: `ExecuteBundle` records nothing.
+        rec.release_host_lists(&*obj.state.host);
+    }
     xbox_slots::probe_slot_args_on_close(this, &rec);
     if let Some(err) = rec.last_error.as_ref() {
         // Nothing is submitted during a quiet exit, so a list the closed session could not
@@ -627,14 +622,7 @@ pub(super) unsafe fn cmd_reset_inner(
             }
         }
     }
-    let (
-        drained,
-        drained_inline,
-        retire_tickets,
-        submitted_without_tickets,
-        unsubmitted_rt_ts,
-        begin_err,
-    ) = {
+    let (drained, drained_inline, retire_tickets, submitted_without_tickets, unsubmitted_rt_ts) = {
         let mut rec = obj
             .state
             .recording
@@ -658,31 +646,9 @@ pub(super) unsafe fn cmd_reset_inner(
             crate::trace::trace_cmdlist_lifecycle_error("Reset", "concurrent_submit_during_reset");
             return E_FAIL;
         }
-        for seg in rec.segments.drain(1..) {
-            obj.state.host.destroy_command_list(seg.id);
-        }
-        let wanted = default_kind_for_type(rec.list_type);
-        let seg_id = if let Some(seg) = rec.segments.first_mut() {
-            let _ = obj.state.host.reset_command_list(seg.id);
-            seg.ended = false;
-            seg.dispatch_count = 0;
-            seg.replay_ops.clear();
-            seg.id
-        } else {
-            let Ok(id) = obj.state.host.create_command_list(wanted) else {
-                crate::trace::record_cmdlist_reset_error();
-                crate::trace::trace_cmdlist_lifecycle_error("Reset", "create_segment_failed");
-                return E_FAIL;
-            };
-            rec.segments.push(Segment {
-                id,
-                kind: wanted,
-                ended: false,
-                dispatch_count: 0,
-                replay_ops: Vec::new(),
-            });
-            id
-        };
+        // No host list until the next command needs one.
+        rec.release_host_lists(&*obj.state.host);
+        rec.segments.clear();
         let drained: Vec<BufferId> = rec.scratch_buffers.drain(..).collect();
         let drained_inline: Vec<InlineUploadBlock> = std::mem::take(&mut rec.inline_upload_blocks);
         let retire_tickets = std::mem::take(&mut rec.scratch_retire_tickets);
@@ -704,102 +670,92 @@ pub(super) unsafe fn cmd_reset_inner(
         rec.bound_va_table_state = None;
         rec.segment_bound_descriptor_params.clear();
         rec.release_recording_epoch();
-        // A refusal by the closed session still counts as a reset: the list gets the same clean
-        // state, and the session refuses whatever is recorded into it.
-        let begin_err = obj
-            .state
-            .host
-            .begin_command_list(seg_id)
-            .is_err_and(|error| !crate::exports::refused_by_quiet_exit(&*obj.state.host, &error));
-        if !begin_err {
-            rec.has_split_compute_segments = false;
-            rec.closed = false;
-            rec.submitted_since_reset = false;
-            rec.in_pass = false;
-            rec.bound_rtvs.clear();
-            rec.bound_rtv0_dims = None;
-            rec.bound_rtv0_tex_id = None;
-            rec.last_drawn_rtv0 = None;
-            rec.bound_dsv = None;
-            rec.compute_root.clear_all();
-            rec.graphics_root.clear_all();
-            rec.compute_pso = None;
-            rec.compute_workgroup_size = [1, 1, 1];
-            rec.compute_pso_uses_unrooted_bda = false;
-            rec.compute_pso_uses_va_translated_bda = false;
-            rec.compute_pso_uses_bvh_software_traversal = false;
-            rec.compute_pso_shader_digest = None;
-            rec.compute_pso_va_table_root_param = None;
-            rec.compute_pso_bvh_telemetry_root_param = None;
-            rec.bound_va_table_state = None;
-            rec.compute_pso_uses_unguarded_psb_bitcast = false;
-            rec.compute_pso_uses_guarded_mutating_psb_bitcast = false;
-            rec.compute_pso_uses_unbounded_psb_bitcast = false;
-            rec.compute_pso_mutating_root_param_mask = 0;
-            rec.compute_pso_mutating_unknown_root = true;
-            rec.compute_pso_mutating_va_translated = false;
-            rec.compute_pso_mutating_root_const_va_pairs = Arc::from([]);
-            rec.compute_pso_mutating_root_const_shifted_vas = Arc::from([]);
-            rec.compute_pso_mutating_indirect_va_descs = Arc::from([]);
-            rec.graphics_pso = None;
-            rec.graphics_pso_uses_unrooted_bda = false;
-            rec.graphics_pso_uses_va_translated_bda = false;
-            rec.graphics_pso_va_table_root_param = None;
-            rec.graphics_pso_uses_unguarded_psb_bitcast = false;
-            rec.graphics_pso_uses_guarded_mutating_psb_bitcast = false;
-            rec.graphics_pso_uses_unbounded_psb_bitcast = false;
-            rec.graphics_pso_mutating_root_param_mask = 0;
-            rec.graphics_pso_mutating_unknown_root = true;
-            rec.graphics_pso_mutating_va_translated = false;
-            rec.diag_psb_uma_admitted_in_list = false;
-            rec.recorded_mutating_shadow_subranges.clear();
-            rec.recorded_traversal_roots.clear();
-            rec.telemetry_shaders.clear();
-            rec.last_shadow_generation = 0;
-            rec.last_graphics_shadow_generation = 0;
-            rec.last_ia_shadow_generation = 0;
-            rec.ia_shadow_redirected = false;
-            rec.shadow_chunks_in_indirect_state.clear();
-            rec.unavailable_compute_pso = None;
-            rec.unavailable_graphics_pso = None;
-            rec.bound_graphics_variant = None;
-            rec.topology = None;
-            rec.raw_topology = 0;
-            rec.descriptor_heaps.clear();
-            rec.bound_cbv_srv_uav_heap = None;
-            rec.retained_cbv_srv_uav_heaps.clear();
-            rec.retained_compute_pipelines.clear();
-            rec.retained_graphics_pipelines.clear();
-            rec.retained_mesh_pipelines.clear();
-            rec.retained_descriptor_heaps.clear();
-            rec.retained_root_signatures.clear();
-            rec.viewports.clear();
-            rec.scissors.clear();
-            rec.stencil_ref = None;
-            rec.blend_factor = None;
-            rec.depth_bounds = None;
-            rec.vertex_buffers.clear();
-            rec.guest_vertex_buffers.clear();
-            rec.index_buffer = None;
-            rec.guest_index_buffer = None;
-            rec.last_error = None;
-            rec.last_error_op = None;
-            rec.ext_slot_131 = None;
-            rec.ext_slot_132 = None;
-            rec.ext_slot_131_accepted = 0;
-            rec.ext_slot_132_accepted = 0;
-            rec.local_skip_events.clear();
-            rec.skips = Default::default();
-            rec.local_indirect_captures.clear();
-            obj.state.zero_inline_header_scratch();
-        }
+        rec.has_split_compute_segments = false;
+        rec.closed = false;
+        rec.submitted_since_reset = false;
+        rec.in_pass = false;
+        rec.bound_rtvs.clear();
+        rec.bound_rtv0_dims = None;
+        rec.bound_rtv0_tex_id = None;
+        rec.last_drawn_rtv0 = None;
+        rec.bound_dsv = None;
+        rec.compute_root.clear_all();
+        rec.graphics_root.clear_all();
+        rec.compute_pso = None;
+        rec.compute_workgroup_size = [1, 1, 1];
+        rec.compute_pso_uses_unrooted_bda = false;
+        rec.compute_pso_uses_va_translated_bda = false;
+        rec.compute_pso_uses_bvh_software_traversal = false;
+        rec.compute_pso_shader_digest = None;
+        rec.compute_pso_va_table_root_param = None;
+        rec.compute_pso_bvh_telemetry_root_param = None;
+        rec.bound_va_table_state = None;
+        rec.compute_pso_uses_unguarded_psb_bitcast = false;
+        rec.compute_pso_uses_guarded_mutating_psb_bitcast = false;
+        rec.compute_pso_uses_unbounded_psb_bitcast = false;
+        rec.compute_pso_mutating_root_param_mask = 0;
+        rec.compute_pso_mutating_unknown_root = true;
+        rec.compute_pso_mutating_va_translated = false;
+        rec.compute_pso_mutating_root_const_va_pairs = Arc::from([]);
+        rec.compute_pso_mutating_root_const_shifted_vas = Arc::from([]);
+        rec.compute_pso_mutating_indirect_va_descs = Arc::from([]);
+        rec.graphics_pso = None;
+        rec.graphics_pso_uses_unrooted_bda = false;
+        rec.graphics_pso_uses_va_translated_bda = false;
+        rec.graphics_pso_va_table_root_param = None;
+        rec.graphics_pso_uses_unguarded_psb_bitcast = false;
+        rec.graphics_pso_uses_guarded_mutating_psb_bitcast = false;
+        rec.graphics_pso_uses_unbounded_psb_bitcast = false;
+        rec.graphics_pso_mutating_root_param_mask = 0;
+        rec.graphics_pso_mutating_unknown_root = true;
+        rec.graphics_pso_mutating_va_translated = false;
+        rec.diag_psb_uma_admitted_in_list = false;
+        rec.recorded_mutating_shadow_subranges.clear();
+        rec.recorded_traversal_roots.clear();
+        rec.telemetry_shaders.clear();
+        rec.last_shadow_generation = 0;
+        rec.last_graphics_shadow_generation = 0;
+        rec.last_ia_shadow_generation = 0;
+        rec.ia_shadow_redirected = false;
+        rec.shadow_chunks_in_indirect_state.clear();
+        rec.unavailable_compute_pso = None;
+        rec.unavailable_graphics_pso = None;
+        rec.bound_graphics_variant = None;
+        rec.topology = None;
+        rec.raw_topology = 0;
+        rec.descriptor_heaps.clear();
+        rec.bound_cbv_srv_uav_heap = None;
+        rec.retained_cbv_srv_uav_heaps.clear();
+        rec.retained_compute_pipelines.clear();
+        rec.retained_graphics_pipelines.clear();
+        rec.retained_mesh_pipelines.clear();
+        rec.retained_descriptor_heaps.clear();
+        rec.retained_root_signatures.clear();
+        rec.viewports.clear();
+        rec.scissors.clear();
+        rec.stencil_ref = None;
+        rec.blend_factor = None;
+        rec.depth_bounds = None;
+        rec.vertex_buffers.clear();
+        rec.guest_vertex_buffers.clear();
+        rec.index_buffer = None;
+        rec.guest_index_buffer = None;
+        rec.last_error = None;
+        rec.last_error_op = None;
+        rec.ext_slot_131 = None;
+        rec.ext_slot_132 = None;
+        rec.ext_slot_131_accepted = 0;
+        rec.ext_slot_132_accepted = 0;
+        rec.local_skip_events.clear();
+        rec.skips = Default::default();
+        rec.local_indirect_captures.clear();
+        obj.state.zero_inline_header_scratch();
         (
             drained,
             drained_inline,
             retire_tickets,
             submitted_without_tickets,
             unsubmitted_rt_ts,
-            begin_err,
         )
     };
     if !wait_refused
@@ -832,11 +788,6 @@ pub(super) unsafe fn cmd_reset_inner(
                 obj.state.host.destroy_buffer(buf_id);
             }
         }
-    }
-    if begin_err {
-        crate::trace::record_cmdlist_reset_error();
-        crate::trace::trace_cmdlist_lifecycle_error("Reset", "begin_failed");
-        return E_FAIL;
     }
     if !initial_pso.is_null() {
         // SAFETY: Valid `ID3D12PipelineState` or null.

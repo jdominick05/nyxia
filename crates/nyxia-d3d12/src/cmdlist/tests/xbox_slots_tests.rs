@@ -668,6 +668,7 @@ fn xbox_slot_70_om_set_depth_bounds_converts_nan_to_zero_and_clears_inverted_ran
     let cl_ptr = cl.as_void_ptr();
     let vtbl_words = unsafe { *(cl_ptr as *const *const usize) };
     let slot70: OmSetDepthBoundsFn = unsafe { std::mem::transmute(*vtbl_words.add(70)) };
+    cl.state.ensure_empty_graphics_segment_for_test();
     let gfx_cmd = cl
         .state
         .recording
@@ -2003,26 +2004,9 @@ fn xbox_direct_graphics_unrooted_bda_guard_and_desktop_unaffected() {
         cmd_draw_instanced(xbox_ptr, 3, 1, 0, 0);
         super::draws::cmd_draw_indexed_instanced(xbox_ptr, 6, 1, 0, 0, 0);
     }
-    let seg_id = xbox_cl
-        .state
-        .recording
-        .lock()
-        .unwrap()
-        .active_segment()
-        .unwrap()
-        .id;
-    let ops_after_skip = host
-        .ops
-        .lock()
-        .unwrap()
-        .get(&seg_id)
-        .cloned()
-        .unwrap_or_default();
     assert!(
-        !ops_after_skip.contains(&"begin_render_pass")
-            && !ops_after_skip.contains(&"draw")
-            && !ops_after_skip.contains(&"draw_indexed"),
-        "guarded Xbox draws must skip before ensure_pass_open: {ops_after_skip:?}"
+        xbox_cl.state.recording.lock().unwrap().segments.is_empty(),
+        "guarded Xbox draws must skip before a host list or a pass is opened"
     );
     assert_eq!(
         snapshot_gpu_execution_milestones()
@@ -2045,6 +2029,14 @@ fn xbox_direct_graphics_unrooted_bda_guard_and_desktop_unaffected() {
         cmd_draw_instanced(xbox_ptr, 3, 1, 0, 0);
         super::draws::cmd_draw_indexed_instanced(xbox_ptr, 6, 1, 0, 0, 0);
     }
+    let seg_id = xbox_cl
+        .state
+        .recording
+        .lock()
+        .unwrap()
+        .active_segment()
+        .unwrap()
+        .id;
     let ops_after_rooted = host
         .ops
         .lock()

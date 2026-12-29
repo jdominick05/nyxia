@@ -71,7 +71,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_62(
             return S_OK;
         }
         rec.end_pass_if_active(&*obj.state.host);
-        let Some(cmd) = rec.active_segment_id_pinned() else {
+        let Some(cmd) = rec.active_segment_id_pinned(&*obj.state.host) else {
             trace_xbox_copymem("no_segment", size, flags, E_FAIL);
             return E_FAIL;
         };

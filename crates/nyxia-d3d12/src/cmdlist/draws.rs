@@ -28,6 +28,7 @@ use std::mem::align_of;
 use std::sync::Arc;
 
 use super::barriers::{mark_dual_range_dirty, sync_dual_range_storage_to_depth};
+use super::host_lists;
 use super::recording::ReplayOp;
 use super::roots::{MAX_VERTEX_BUFFER_SLOTS, MAX_VIEWPORTS_PER_PIPELINE, ffi_array};
 use super::{CommandListState, ID3D12GraphicsCommandList, ffi_read_aligned};
@@ -1187,6 +1188,7 @@ pub(super) unsafe extern "win64" fn cmd_rs_set_viewports(
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     rec.viewports = mapped;
+    rec.note_unchecked_state(host_lists::refused_viewports(&rec.viewports));
     if let Some(seg) = rec.active_segment() {
         if seg.kind == CommandListKind::Graphics {
             let cmd = seg.id;
@@ -1235,6 +1237,7 @@ pub(super) unsafe extern "win64" fn cmd_rs_set_scissor_rects(
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     rec.scissors = mapped;
+    rec.note_unchecked_state(host_lists::refused_scissors(&rec.scissors));
     if let Some(seg) = rec.active_segment() {
         if seg.kind == CommandListKind::Graphics {
             let cmd = seg.id;
@@ -1409,7 +1412,7 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
                 None => return,
             };
             let id = owned.id();
-            if let Some(cmd) = rec.ensure_segment_kind(&*obj.state.host, CommandListKind::Compute) {
+            if let Some(cmd) = rec.segment_for_state(&*obj.state.host, CommandListKind::Compute) {
                 let r = obj.state.host.bind_compute_pipeline(cmd, id);
                 if r.is_err() {
                     rec.record_err_for("SetPipelineState", r);
@@ -1497,9 +1500,9 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
                 }
                 None => return,
             };
-            if let Some(cmd) = rec.ensure_segment_kind(&*obj.state.host, CommandListKind::Graphics)
+            tmpl.note_bound();
+            if let Some(cmd) = rec.segment_for_state(&*obj.state.host, CommandListKind::Graphics)
             {
-                tmpl.note_bound();
                 let variant_changed = rec.bound_graphics_variant != Some(pipe_id);
                 if pso_changed || variant_changed {
                     let r = obj.state.host.bind_graphics_pipeline(cmd, pipe_id);
@@ -1512,7 +1515,7 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
                     rec.graphics_root.dirty = true;
                 }
             } else if pso_changed {
-                // Deferred bind (no active segment yet, e.g. segment creation failed):
+                // Deferred bind (the list holds no host list yet):
                 // clear cached variant so the next segment rebinds this template.
                 rec.bound_graphics_variant = None;
             }
@@ -1577,7 +1580,7 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
                 rec.graphics_pso.as_ref(),
                 Some(BoundGraphicsPso::Mesh(cur)) if Arc::ptr_eq(cur, mesh)
             );
-            if let Some(cmd) = rec.ensure_segment_kind(&*obj.state.host, CommandListKind::Graphics)
+            if let Some(cmd) = rec.segment_for_state(&*obj.state.host, CommandListKind::Graphics)
             {
                 let variant_changed = rec.bound_graphics_variant != Some(pipe_id);
                 if pso_changed || variant_changed {
@@ -2128,7 +2131,7 @@ pub(super) unsafe extern "win64" fn cmd_om_set_render_targets(
             .get(&texture)
             .cloned();
         if let Some(dual) = dual {
-            if let Some(cmd) = rec.active_segment_id_pinned() {
+            if let Some(cmd) = rec.active_segment_id_pinned(&*obj.state.host) {
                 let dummy_desc = D3D12_RESOURCE_DESC {
                     format: res_dxgi_fmt,
                     flags: res_flags,

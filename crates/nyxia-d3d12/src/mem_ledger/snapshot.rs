@@ -9,6 +9,7 @@ use std::sync::{Mutex, Weak};
 
 use gantry_host_api::resource::Format;
 
+use crate::cmdlist::host_lists::{TitleHostLists, title_host_lists};
 use crate::cmdlist::{ShadowArenaWalk, walk_shadow_arenas};
 use crate::device::InlineTextureCache;
 use crate::exports::VirtualAllocationQueryCallback;
@@ -229,6 +230,8 @@ pub(super) fn aggregate_inline(entries: &[InlineLedgerEntry]) -> InlineTextureWa
 /// Everything the D3D12 layer contributes to the memory ledger.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct D3d12MemorySnapshot {
+    /// Host command lists that title lists hold.
+    pub title_host_lists: TitleHostLists,
     /// Retained CPU baselines of linear guest textures.
     pub texture_baseline_linear_bytes: u64,
     /// Retained CPU baselines of tiled guest textures.
@@ -274,6 +277,7 @@ pub fn snapshot_memory_ledger() -> D3d12MemorySnapshot {
         resolved_spirv_bytes: spirv,
         shader_cache: walk_shader_caches(),
         live_objects: live_objects(),
+        title_host_lists: title_host_lists(),
         ..D3d12MemorySnapshot::default()
     };
     let mut inline = Vec::new();

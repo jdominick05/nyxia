@@ -431,6 +431,34 @@ pub(super) fn build_sample(t_ms: u64, i: &LedgerInputs) -> Sample {
         ("pipeline_state_count", d.live_objects.pipeline_states),
         ("command_list_count", d.live_objects.command_lists),
         ("command_allocator_count", d.live_objects.command_allocators),
+        // Host lists, each a command pool of its own: those title lists hold, then all that the
+        // session has not destroyed. The host keeps a destroyed one until the GPU has finished.
+        ("title_host_list_count", d.title_host_lists.held),
+        ("title_host_list_closed_count", d.title_host_lists.closed),
+        ("title_host_list_peak_count", d.title_host_lists.peak),
+        ("title_host_list_opened_count", d.title_host_lists.opened),
+        // State a host would refuse, set on a list that had no host list to check it.
+        (
+            "title_list_unchecked_refusal_count",
+            d.title_host_lists.unchecked_refusals,
+        ),
+        // Peaks since the previous line. "Per frame" is what was recorded in one presented frame.
+        (
+            "title_host_list_frame_peak_count",
+            d.title_host_lists.frame_peak,
+        ),
+        (
+            "host_list_frame_peak_count",
+            d.title_host_lists.all_frame_peak,
+        ),
+        ("host_list_live_count", h.command_lists.live),
+        ("host_list_peak_count", h.command_lists.peak),
+        (
+            "host_list_estimated_bytes",
+            h.command_lists
+                .live
+                .saturating_mul(nyxia_d3d12::mem_ledger::HOST_LIST_ESTIMATE_BYTES),
+        ),
         ("host_texture_count", h.textures.live),
         ("host_image_view_count", h.live_image_views),
         ("xbox_inline_view_count", views.inline_live),

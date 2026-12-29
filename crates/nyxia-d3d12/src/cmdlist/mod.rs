@@ -3,6 +3,7 @@
 mod barriers;
 mod copy;
 mod draws;
+pub(crate) mod host_lists;
 mod indirect;
 mod lifecycle;
 pub(crate) mod null_view;
@@ -324,7 +325,7 @@ impl CommandListState {
         if !guard.closed {
             return None;
         }
-        Some(guard.segments.iter().map(|s| s.id).collect())
+        Some(guard.host_list_ids())
     }
 
     /// Collect closed [`CommandListId`] segments for `ExecuteCommandLists` together with
@@ -338,10 +339,15 @@ impl CommandListState {
         if !guard.closed {
             return None;
         }
-        Some((
-            guard.segments.iter().map(|s| s.id).collect(),
-            guard.submitted_since_reset,
-        ))
+        Some((guard.host_list_ids(), guard.submitted_since_reset))
+    }
+
+    /// Give back the host lists of a closed list that has been handed to the queue.
+    pub(crate) fn release_host_lists(&self) {
+        let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.closed {
+            guard.release_host_lists(&*self.host);
+        }
     }
 
     /// Record that this command list has been handed to `HostGpu::submit` since creation or
@@ -1114,9 +1120,10 @@ impl Drop for CommandListState {
         if this != 0 {
             unregister_cmdlist(this as *mut c_void);
         }
-        let (segs, pending, inline_blocks, was_submitted, mut retire_tickets, unsubmitted_rt_ts) = {
+        let (pending, inline_blocks, was_submitted, mut retire_tickets, unsubmitted_rt_ts) = {
             let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
-            let segs: Vec<Segment> = guard.segments.drain(..).collect();
+            guard.release_host_lists(&*self.host);
+            guard.segments.clear();
             let pending: Vec<BufferId> = guard.scratch_buffers.drain(..).collect();
             let inline_blocks: Vec<InlineUploadBlock> =
                 std::mem::take(&mut guard.inline_upload_blocks);
@@ -1137,7 +1144,6 @@ impl Drop for CommandListState {
             guard.segment_bound_descriptor_params.clear();
             guard.release_recording_epoch();
             (
-                segs,
                 pending,
                 inline_blocks,
                 guard.submitted_since_reset,
@@ -1156,9 +1162,6 @@ impl Drop for CommandListState {
                 // query indices from potentially still-executing submissions.
                 collector.poison_unsubmitted_slots(&unsubmitted_rt_ts);
             }
-        }
-        for seg in segs {
-            self.host.destroy_command_list(seg.id);
         }
         if !inline_blocks.is_empty() {
             for block in &inline_blocks {

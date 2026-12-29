@@ -14962,9 +14962,11 @@ impl SubmitScanFixture {
         cl
     }
 
-    /// The recorded host segments of a closed list.
+    /// The host list ids a closed list recorded into, also after it has given them back.
     fn segments(cl: &TestList) -> Vec<CommandListId> {
-        cl.state.collect_closed_segments().unwrap()
+        let rec = cl.state.recording.lock().unwrap();
+        assert!(rec.closed && !rec.segments.is_empty());
+        rec.segments.iter().map(|s| s.id).collect()
     }
 
     /// Record a raw buffer copy on the list's current segment, as `CopyBufferRegion` does.
@@ -14975,7 +14977,7 @@ impl SubmitScanFixture {
             dst_off,
         );
         let mut rec = cl.state.recording.lock().unwrap();
-        let id = rec.segments.last().unwrap().id;
+        let id = rec.active_segment_id_pinned(&*cl.state.host).unwrap();
         let result = self.fx.host.copy_buffer(id, &copy);
         assert_eq!(result, Ok(()));
         rec.record_op(
