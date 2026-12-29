@@ -60,6 +60,12 @@ pub(crate) fn emit_wave67_telemetry_stderr(
     d3d12_trace_enabled: bool,
     hle_trace_enabled: bool,
 ) {
+    // Without any switch, so that every launch says whether the title clamps.
+    let clamps = super::SrvMinLodClampSummary::capture();
+    eprintln!(
+        "[nyxia-d3d12] srv_min_lod_clamps: views={} highest={} implausible={}",
+        clamps.views, clamps.highest, clamps.implausible
+    );
     for line in
         format_wave67_telemetry_stderr_lines(telemetry, d3d12_trace_enabled, hle_trace_enabled)
     {

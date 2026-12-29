@@ -256,6 +256,7 @@ pub use sampler::{
     d3d12_compare_op, d3d12_sampler_desc2_to_gantry, d3d12_sampler_to_gantry,
     d3d12_sampler_x_to_gantry, default_sampler_desc,
 };
+pub(crate) use views::srv_resource_min_lod;
 pub use views::{
     D3D12_BUFFER_SRV_FLAG_RAW, D3D12_BUFFER_UAV_FLAG_RAW, D3D12_CLEAR_FLAG_DEPTH,
     D3D12_CLEAR_FLAG_STENCIL, D3D12_CLEAR_FLAGS, D3D12_CONSTANT_BUFFER_VIEW_DESC,

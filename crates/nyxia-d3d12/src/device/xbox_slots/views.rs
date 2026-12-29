@@ -21,7 +21,7 @@ use crate::types::{
     D3D12_SRV_DIMENSION_TEXTURE3D, D3D12_SRV_DIMENSION_TEXTURECUBE,
     D3D12_SRV_DIMENSION_TEXTURECUBEARRAY, D3D12_UAV_DIMENSION_BUFFER,
     D3D12_UNORDERED_ACCESS_VIEW_DESC_X, DXGI_FORMAT_UNKNOWN, d3d12_sampler_x_to_gantry,
-    dxgi_to_format,
+    dxgi_to_format, srv_resource_min_lod,
 };
 use gantry_host_api::descriptor::{BufferView, Descriptor};
 use gantry_host_api::resource::{TextureViewDesc, TextureViewDimension};
@@ -786,6 +786,14 @@ pub(in crate::device) unsafe fn xbox_create_shader_resource_view_x_inner(
             )
         };
         let target_fmt_name = format_name(target_fmt);
+        // SAFETY: `srv_desc` is a whole Xbox descriptor, longer than the union's end.
+        let min_lod = unsafe {
+            srv_resource_min_lod(
+                std::ptr::from_ref(&srv_desc).cast(),
+                srv_desc.view_dimension,
+            )
+        };
+        crate::trace::note_srv_min_lod(min_lod);
         let view_desc = TextureViewDesc {
             texture: target_id,
             dimension: view_dimension,

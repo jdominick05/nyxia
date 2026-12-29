@@ -22,6 +22,7 @@ mod tests;
 pub use cmdlist::*;
 pub use depth_uav::*;
 pub use device::*;
+pub(crate) use milestones::note_srv_min_lod;
 pub use milestones::*;
 pub use phase_timers::*;
 pub use pso::*;
