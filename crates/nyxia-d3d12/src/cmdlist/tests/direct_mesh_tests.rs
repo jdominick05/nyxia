@@ -1,6 +1,6 @@
 //! The Xbox direct `DispatchMesh` slot.
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, MutexGuard};
 
 use gantry_host_api::command::CommandListKind;
 use gantry_host_api::pipeline::{RootParameter, RootSignatureDesc};
@@ -17,10 +17,12 @@ type DispatchMeshFn =
     nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> i32);
 type Cl = crate::com::ComPtr<ID3D12GraphicsCommandList>;
 
-/// The counters are process-wide, so the tests that read them take turns.
+/// Binding and drawing move process-wide counters and milestones, which other tests compare
+/// exactly, so these tests hold the shared lock.
 fn turn() -> MutexGuard<'static, ()> {
-    static TURN: Mutex<()> = Mutex::new(());
-    TURN.lock().unwrap_or_else(|p| p.into_inner())
+    crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
 }
 
 /// The counts added since `before`: recorded, zero, skipped, refused.
@@ -361,7 +363,7 @@ fn direct_dispatch_mesh_is_refused_on_a_compute_list_and_after_close() {
 fn direct_dispatch_mesh_is_skipped_with_an_unavailable_mesh_pipeline() {
     let _turn = turn();
     let env = direct();
-    // A mesh pipeline with an amplification shader ends up like this: none is supported.
+    // What a bind leaves behind when the mesh pipeline could not be translated or created.
     env.cl
         .state
         .recording
