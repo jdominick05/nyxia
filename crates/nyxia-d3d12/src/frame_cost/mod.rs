@@ -11,6 +11,7 @@
 //! Off until [`configure`] is called: a disabled [`scope`] is one relaxed atomic load.
 
 mod cpu_clock;
+mod faults;
 pub mod gpu;
 #[cfg(test)]
 mod tests;
@@ -63,6 +64,8 @@ categories! {
     PipelineCreate => "pipeline_create",
     PipelineWait => "pipeline_wait",
     PsoCreate => "pso_create",
+    Translate => "translate",
+    TranslateWait => "translate_wait",
     HostAlloc => "host_alloc",
     GpuWait => "gpu_wait",
     GuestWaitGpu => "guest_wait_gpu",
@@ -278,6 +281,7 @@ pub fn configure(limit_ms: u64, gpu_timing: bool) {
     if limit_ms != 0 {
         // Calibrate now rather than inside the first slow frame.
         let _ = cpu_clock::cycles_per_ms();
+        faults::start();
         LIMIT_MS.store(limit_ms, Ordering::Release);
     }
     GPU_TIMING.store(gpu_timing && limit_ms != 0, Ordering::Release);
@@ -437,6 +441,9 @@ fn readback_reason() -> &'static Mutex<Option<&'static str>> {
 }
 
 /// Charge copying the frame being presented back to the CPU, and remember why it was needed.
+///
+/// The reason is kept per process, not per presenter: with several title windows a frame line can
+/// name the reason another window had.
 pub(crate) fn readback(reason: &'static str) -> Scope {
     if enabled() {
         *lock(readback_reason()) = Some(reason);
@@ -577,6 +584,8 @@ pub struct SlowFrame {
     pub submits: u64,
     /// The frame's presents came from different threads, so the split is not reliable.
     pub thread_moved: bool,
+    /// Hard page faults of the whole process during the frame.
+    pub hard_faults: u64,
     /// Context probe text.
     pub context: String,
     /// Why this frame was copied back to the CPU, when it was.
@@ -606,6 +615,11 @@ pub struct Snapshot {
     pub worst: Vec<SlowFrame>,
     /// Frames copied back to the CPU, by reason.
     pub readback: BTreeMap<&'static str, ReadbackTotal>,
+    /// Hard page faults of the process since the session began; `None` where the OS does not
+    /// give the count.
+    pub hard_faults: Option<u64>,
+    /// Hard page faults during slow frames.
+    pub slow_hard_faults: u64,
     /// Milliseconds since the last presented frame.
     pub in_progress_ms: f64,
     /// GPU spans not timed because the ring was full or a host call failed.
@@ -624,13 +638,22 @@ struct Session {
     other_total: CategoryMs,
     worst: Vec<SlowFrame>,
     readback: BTreeMap<&'static str, ReadbackTotal>,
+    /// Hard fault count when the session began.
+    faults_start: Option<u64>,
+    /// Hard fault count at the last closed frame.
+    faults_seen: u64,
+    slow_hard_faults: u64,
     /// Slow frames whose GPU line is still waiting for the GPU.
     awaiting_gpu: Vec<u64>,
 }
 
 impl Session {
     fn new() -> Self {
+        let faults_start = faults::sample();
         Self {
+            faults_start,
+            faults_seen: faults_start.unwrap_or(0),
+            slow_hard_faults: 0,
             last: None,
             other_seen: [0; COUNT],
             hashed_seen: 0,
@@ -722,9 +745,15 @@ impl Session {
             self.total[i] += thread[i];
             self.other_total[i] += other[i];
         }
-        if ms < LIMIT_MS.load(Ordering::Relaxed) as f64 {
+        let slow = ms >= LIMIT_MS.load(Ordering::Relaxed) as f64;
+        // A slow frame can afford asking the OS again; the others take the sampler's value.
+        let faults_now = if slow { faults::sample() } else { None }.unwrap_or_else(faults::latest);
+        let hard_faults =
+            faults_now.saturating_sub(std::mem::replace(&mut self.faults_seen, faults_now));
+        if !slow {
             return None;
         }
+        self.slow_hard_faults += hard_faults;
         self.slow_frames += 1;
         for i in 0..COUNT {
             self.slow_total[i] += thread[i];
@@ -747,6 +776,7 @@ impl Session {
             shadow_mb_hashed: hashed as f64 / (1024.0 * 1024.0),
             submits,
             thread_moved,
+            hard_faults,
             context: String::new(),
             readback,
             gpu: None,
@@ -813,6 +843,7 @@ pub fn format_slow_frame(f: &SlowFrame) -> String {
     if let Some(reason) = f.readback {
         let _ = write!(line, " readback_reason={reason}");
     }
+    let _ = write!(line, " hard_faults={}", f.hard_faults);
     if !f.context.is_empty() {
         let _ = write!(line, " {}", f.context);
     }
@@ -884,6 +915,10 @@ pub fn snapshot() -> Snapshot {
         other_total: s.other_total,
         worst: s.worst.clone(),
         readback: s.readback.clone(),
+        hard_faults: s
+            .faults_start
+            .and_then(|start| Some(faults::sample()?.saturating_sub(start))),
+        slow_hard_faults: s.slow_hard_faults,
         in_progress_ms: s
             .last
             .map_or(0.0, |(at, _)| at.elapsed().as_secs_f64() * 1000.0),

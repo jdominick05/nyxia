@@ -559,9 +559,12 @@ impl NativeSwapchainPresenter {
                     .map(|mesh_overlay| inner.mesh_overlay = Some(mesh_overlay)),
             };
             match rebuilt {
-                Ok(()) => self
-                    .overlay_mesh_compositor_ready
-                    .store(true, Ordering::Release),
+                Ok(()) => {
+                    self.overlay_mesh_compositor_ready
+                        .store(true, Ordering::Release);
+                    // A later failure is a new one, and is logged again.
+                    self.overlay_failure_logged.store(false, Ordering::Release);
+                }
                 Err(err) => self.overlay_failed("new swapchain format", &err),
             }
         }
