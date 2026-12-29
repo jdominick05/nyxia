@@ -693,6 +693,29 @@ fn resolve_trustworthy_uma_extent(
     None
 }
 
+/// A graphics root descriptor whose address did not resolve keeps its previous binding. With
+/// none, remember it so draws are refused instead of reading the zero address the host pushes.
+/// Compute shaders guard their root descriptor reads against zero.
+fn mark_root_descriptor_unresolved(
+    obj: &ID3D12GraphicsCommandList,
+    param_index: u32,
+    kind: RootDescriptorKind,
+) {
+    let mut rec = obj
+        .state
+        .recording
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let phase = &mut rec.graphics_root;
+    let declared = phase
+        .params
+        .get(param_index as usize)
+        .is_some_and(|meta| kind.matches(meta));
+    if declared && !phase.descriptors.contains_key(&param_index) {
+        phase.unresolved.insert(param_index);
+    }
+}
+
 fn record_root_descriptor(
     obj: &ID3D12GraphicsCommandList,
     is_compute: bool,
@@ -786,6 +809,9 @@ fn record_root_descriptor(
             Ok(res) => res,
             Err(reason) => {
                 trace_va_translate_miss_with_span("SetRootDescriptor", reason, min_span);
+                if !is_compute && gpu_va != 0 {
+                    mark_root_descriptor_unresolved(obj, param_index, kind);
+                }
                 return;
             }
         };

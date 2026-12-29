@@ -2487,6 +2487,9 @@ impl Recording {
         if self.graphics_pso.is_none() {
             return Err("no_graphics_pipeline");
         }
+        if !self.graphics_root.unresolved.is_empty() {
+            return Err("unresolved_root_descriptor");
+        }
         let active_shadow = if shadow_mode { shadow_arena } else { None };
         let shadow_gen = active_shadow.map_or(0, |sa| sa.generation());
         let shadow_changed =

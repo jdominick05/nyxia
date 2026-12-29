@@ -21,7 +21,7 @@ use super::draws::{
     expand_rectlist_vertex_data, f16_to_f32, f32_to_f16,
 };
 use super::recording::BoundGraphicsPso;
-use super::recording::{BoundTable, PhaseRootState, Recording};
+use super::recording::{BoundTable, PhaseRootState, Recording, ReplayOp};
 use super::roots::{
     MAX_VIEWPORTS_PER_PIPELINE, RootDescriptorKind, checked_ffi_slice_len,
     cmd_set_compute_root_descriptor_table, cmd_set_compute_root_signature,
@@ -2944,6 +2944,20 @@ fn xbox_cmdlist_uma_auto_imports_ib_vb_and_root_descriptors() {
         (xvt.ia_set_primitive_topology)(cl_ptr, 4); // TRIANGLELIST
         (xvt.ia_set_index_buffer)(cl_ptr, &ib_view);
         (xvt.ia_set_vertex_buffers)(cl_ptr, 0, 1, &vb_view);
+        // An unresolvable root view with no earlier binding would be read as address 0, so the
+        // draw is refused until a binding resolves.
+        (xvt.set_graphics_root_constant_buffer_view)(cl_ptr, 0, unmapped_va);
+        (xvt.draw_indexed_instanced)(cl_ptr, 3, 1, 0, 0, 0);
+        {
+            let rec = cl.state.recording.lock().unwrap();
+            assert!(rec.graphics_root.unresolved.contains(&0));
+            assert!(rec.graphics_root.descriptors.is_empty());
+            assert!(rec.segments.iter().all(|seg| {
+                seg.replay_ops
+                    .iter()
+                    .all(|op| !matches!(op, ReplayOp::DrawIndexed(_)))
+            }));
+        }
         (xvt.set_graphics_root_constant_buffer_view)(cl_ptr, 0, base_va_u64 + 256);
         (xvt.set_compute_root_shader_resource_view)(cl_ptr, 1, base_va_u64 + 512);
         (xvt.draw_indexed_instanced)(cl_ptr, 3, 1, 0, 0, 0);
@@ -2990,6 +3004,18 @@ fn xbox_cmdlist_uma_auto_imports_ib_vb_and_root_descriptors() {
     assert_eq!(root_calls[0].address, expected_bda + 256);
     assert_eq!(root_calls[1].parameter, 1);
     assert_eq!(root_calls[1].address, expected_bda + 512);
+
+    {
+        let rec = cl.state.recording.lock().unwrap();
+        assert!(rec.graphics_root.unresolved.is_empty());
+        let draws = rec
+            .segments
+            .iter()
+            .flat_map(|seg| &seg.replay_ops)
+            .filter(|op| matches!(op, ReplayOp::DrawIndexed(_)))
+            .count();
+        assert_eq!(draws, 1);
+    }
 
     // Close succeeds (DrawIndexedInstanced was NOT rejected with "no index buffer bound").
     assert_eq!(unsafe { (xvt.close)(cl_ptr) }, S_OK);

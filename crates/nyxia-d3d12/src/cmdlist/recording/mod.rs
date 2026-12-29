@@ -545,6 +545,9 @@ pub(super) struct PhaseRootState {
     /// while preserving full `unbounded_psb_bitcast` and slab-bounds validation.
     pub(super) rebar_coherent_descriptors: HashSet<u32>,
     pub(super) tables: HashMap<u32, BoundTable>,
+    /// Root descriptor parameters the app bound whose address did not resolve while nothing was
+    /// bound before. The host leaves such a push member zero, so a draw would read address 0.
+    pub(super) unresolved: HashSet<u32>,
     pub(super) dirty: bool,
 }
 
@@ -560,6 +563,7 @@ impl PhaseRootState {
         self.verified_bounded_descriptors.clear();
         self.rebar_coherent_descriptors.clear();
         self.tables.clear();
+        self.unresolved.clear();
         self.dirty = false;
     }
 
@@ -586,6 +590,7 @@ impl PhaseRootState {
         self.descriptors
             .insert(param, (address, size, buffer_id, extent_meta));
         self.descriptor_guest_vas.remove(&param);
+        self.unresolved.remove(&param);
         if is_unclamped_uma {
             self.unclamped_uma_descriptors.insert(param);
         } else {
