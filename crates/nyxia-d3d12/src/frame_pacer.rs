@@ -261,6 +261,7 @@ impl FramePacer {
 
     /// Record a completed `PresentX` submission to release `max_frame_latency` backpressure.
     pub fn record_present(&self, token: u64) {
+        let _cost = crate::frame_cost::scope(crate::frame_cost::Category::PresentPacer);
         let due = {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             if token != 0 {

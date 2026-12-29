@@ -22,7 +22,10 @@ mod tests;
 
 use counters::ResourceTracker;
 
-use crate::frame_cost::{self, gpu::GpuTimer};
+use crate::frame_cost::{
+    self, Breakdown,
+    gpu::{GpuCounts, GpuTimer, SpanKind},
+};
 pub(crate) use counters::estimate_texture_bytes;
 pub use counters::{ResourceCounterSnapshot, SessionHostResourceStats};
 
@@ -162,6 +165,25 @@ impl SessionHostGpu {
     fn gpu_timer(&self, inner: &Arc<dyn HostGpu>) -> Option<&Arc<GpuTimer>> {
         frame_cost::gpu_timing_enabled()
             .then(|| self.gpu_timer.get_or_init(|| GpuTimer::new(inner)))
+    }
+
+    /// Run `record`, a copy, clear or barrier on `list`, through the GPU timer when the
+    /// breakdown is on.
+    fn gpu_command(
+        &self,
+        inner: &Arc<dyn HostGpu>,
+        list: CommandListId,
+        kind: SpanKind,
+        tag: &'static str,
+        count: impl FnOnce(&mut GpuCounts),
+        record: impl FnOnce() -> GpuResult<()>,
+    ) -> GpuResult<()> {
+        match self.gpu_timer(inner) {
+            Some(timer) if frame_cost::gpu_breakdown() != Breakdown::Off => {
+                timer.command(&**inner, list, kind, tag, count, record)
+            }
+            _ => record(),
+        }
     }
 
     fn track_resources<F>(&self, f: F)

@@ -11,15 +11,15 @@ use gantry_host_api::descriptor::{
     Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange,
 };
 use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features, MemoryBudgetUsage};
-use gantry_host_api::execution::{GlobalBarrier, MemoryCopy, ValueWait, ValueWrite};
+use gantry_host_api::execution::{GlobalBarrier, MemoryCopy, SyncStages, ValueWait, ValueWrite};
 use gantry_host_api::pipeline::{
     ComputePipelineDesc, GraphicsPipelineDesc, GraphicsPipelineDescEx, MeshPipelineDesc,
-    MeshPipelineDescEx, RootSignatureDesc, RootSignatureDescEx,
+    MeshPipelineDescEx, RootSignatureDesc, RootSignatureDescEx, ShaderCode, ShaderDesc,
 };
 use gantry_host_api::query::{QueryHeapDesc, QueryRange};
 use gantry_host_api::resource::{
-    BufferDesc, GpuAddress, MemoryHeapDesc, MemoryRequirements, SubresourceRange, TextureDesc,
-    TextureViewDesc,
+    BufferDesc, GpuAddress, MemoryHeapDesc, MemoryRequirements, ResourceState, SubresourceRange,
+    TextureDesc, TextureViewDesc,
 };
 use gantry_host_api::sparse::{TileMapping, TilePoolDesc};
 use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
@@ -31,7 +31,7 @@ use gantry_host_api::{
 
 use super::counters::{BufferResidencyKind, ResourceTracker, estimate_texture_bytes};
 use super::{ActiveMapping, MappingKey, SessionHostGpu};
-use crate::frame_cost::{self, Category};
+use crate::frame_cost::{self, Breakdown, Category, gpu::SpanKind};
 
 /// Tell the frame accounting when the host reports a lost device.
 fn noting_device_loss<T>(result: GpuResult<T>) -> GpuResult<T> {
@@ -53,6 +53,14 @@ impl<'a> InFlightCompileGuard<'a> {
 impl Drop for InFlightCompileGuard<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// The SPIR-V words of a stage, empty for other code.
+fn spirv<'a>(shader: &ShaderDesc<'a>) -> &'a [u32] {
+    match shader.code {
+        ShaderCode::Spirv(words) => words,
+        ShaderCode::Dxil(_) => &[],
     }
 }
 
@@ -332,6 +340,12 @@ impl HostGpu for SessionHostGpu {
         let _in_flight = InFlightCompileGuard::enter(&self.in_flight_compiles);
         let _cost = frame_cost::scope(Category::PipelineCreate);
         let id = inner.create_graphics_pipeline(desc)?;
+        if frame_cost::gpu_timing_enabled() {
+            frame_cost::gpu::describe_graphics_pipeline(
+                id,
+                &[spirv(&desc.vertex), spirv(&desc.fragment)],
+            );
+        }
         self.pipeline_creations.fetch_add(1, Ordering::Release);
         self.track_resources(|t| {
             ResourceTracker::insert_handle(
@@ -364,6 +378,9 @@ impl HostGpu for SessionHostGpu {
         let _in_flight = InFlightCompileGuard::enter(&self.in_flight_compiles);
         let _cost = frame_cost::scope(Category::PipelineCreate);
         let id = inner.create_compute_pipeline(desc)?;
+        if frame_cost::gpu_timing_enabled() {
+            frame_cost::gpu::describe_compute_pipeline(id, &[spirv(&desc.shader)]);
+        }
         self.pipeline_creations.fetch_add(1, Ordering::Release);
         self.track_resources(|t| {
             ResourceTracker::insert_handle(
@@ -425,14 +442,19 @@ impl HostGpu for SessionHostGpu {
         if frame_cost::enabled() && self.submitted_lists().remove(&list) {
             frame_cost::add_list_rebegun();
         }
+        // Whatever was recorded and not submitted is gone, so are its spans.
+        if let Some(timer) = self.gpu_timer(&inner) {
+            timer.list_released(list, false);
+        }
         noting_device_loss(inner.begin_command_list(list))
     }
 
     fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
-        noting_device_loss(
-            self.require_inner("end_command_list")?
-                .end_command_list(list),
-        )
+        let inner = self.require_inner("end_command_list")?;
+        noting_device_loss(match self.gpu_timer(&inner) {
+            Some(timer) => timer.end_list(&*inner, list, || inner.end_command_list(list)),
+            None => inner.end_command_list(list),
+        })
     }
 
     fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
@@ -444,15 +466,62 @@ impl HostGpu for SessionHostGpu {
     }
 
     fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
-        self.require_inner("barriers")?.barriers(list, barriers)
+        let inner = self.require_inner("barriers")?;
+        if barriers.is_empty() || frame_cost::gpu_breakdown() == Breakdown::Off {
+            return inner.barriers(list, barriers);
+        }
+        // `Common` and `Present` mean every stage, so such a call waits for all work before it.
+        let every = |state| matches!(state, ResourceState::Common | ResourceState::Present);
+        let all_stages = barriers.iter().any(|b| every(b.before) || every(b.after));
+        let uav = barriers
+            .iter()
+            .filter(|b| {
+                b.before == ResourceState::UnorderedAccess
+                    && b.after == ResourceState::UnorderedAccess
+            })
+            .count() as u64;
+        let tag = if all_stages {
+            "resource_all_stages"
+        } else {
+            "resource"
+        };
+        self.gpu_command(
+            &inner,
+            list,
+            SpanKind::Barrier,
+            tag,
+            |c| {
+                c.barrier_calls += 1;
+                c.all_stage_barrier_calls += u64::from(all_stages);
+                c.barrier_entries += barriers.len() as u64;
+                c.uav_entries += uav;
+            },
+            || inner.barriers(list, barriers),
+        )
     }
 
     fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
-        self.require_inner("copy_buffer")?.copy_buffer(list, copy)
+        let inner = self.require_inner("copy_buffer")?;
+        self.gpu_command(
+            &inner,
+            list,
+            SpanKind::Copy,
+            "buffer",
+            |c| c.copies += 1,
+            || inner.copy_buffer(list, copy),
+        )
     }
 
     fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
-        self.require_inner("copy_texture")?.copy_texture(list, copy)
+        let inner = self.require_inner("copy_texture")?;
+        self.gpu_command(
+            &inner,
+            list,
+            SpanKind::Copy,
+            "texture",
+            |c| c.copies += 1,
+            || inner.copy_texture(list, copy),
+        )
     }
 
     fn copy_buffer_to_texture(
@@ -460,8 +529,15 @@ impl HostGpu for SessionHostGpu {
         list: CommandListId,
         copy: &BufferTextureCopy,
     ) -> GpuResult<()> {
-        self.require_inner("copy_buffer_to_texture")?
-            .copy_buffer_to_texture(list, copy)
+        let inner = self.require_inner("copy_buffer_to_texture")?;
+        self.gpu_command(
+            &inner,
+            list,
+            SpanKind::Copy,
+            "buffer_to_texture",
+            |c| c.copies += 1,
+            || inner.copy_buffer_to_texture(list, copy),
+        )
     }
 
     fn copy_texture_to_buffer(
@@ -469,8 +545,15 @@ impl HostGpu for SessionHostGpu {
         list: CommandListId,
         copy: &BufferTextureCopy,
     ) -> GpuResult<()> {
-        self.require_inner("copy_texture_to_buffer")?
-            .copy_texture_to_buffer(list, copy)
+        let inner = self.require_inner("copy_texture_to_buffer")?;
+        self.gpu_command(
+            &inner,
+            list,
+            SpanKind::Copy,
+            "texture_to_buffer",
+            |c| c.copies += 1,
+            || inner.copy_texture_to_buffer(list, copy),
+        )
     }
 
     fn clear_render_target(
@@ -479,8 +562,15 @@ impl HostGpu for SessionHostGpu {
         view: TextureViewId,
         color: [f32; 4],
     ) -> GpuResult<()> {
-        self.require_inner("clear_render_target")?
-            .clear_render_target(list, view, color)
+        let inner = self.require_inner("clear_render_target")?;
+        self.gpu_command(
+            &inner,
+            list,
+            SpanKind::Clear,
+            "render_target",
+            |c| c.clears += 1,
+            || inner.clear_render_target(list, view, color),
+        )
     }
 
     fn clear_depth_stencil(
@@ -490,8 +580,15 @@ impl HostGpu for SessionHostGpu {
         depth: f32,
         stencil: u8,
     ) -> GpuResult<()> {
-        self.require_inner("clear_depth_stencil")?
-            .clear_depth_stencil(list, view, depth, stencil)
+        let inner = self.require_inner("clear_depth_stencil")?;
+        self.gpu_command(
+            &inner,
+            list,
+            SpanKind::Clear,
+            "depth",
+            |c| c.clears += 1,
+            || inner.clear_depth_stencil(list, view, depth, stencil),
+        )
     }
 
     fn begin_render_pass(&self, list: CommandListId, desc: &RenderPassDesc<'_>) -> GpuResult<()> {
@@ -692,6 +789,7 @@ impl HostGpu for SessionHostGpu {
         swapchain: SwapchainId,
         timeout_ns: Option<u64>,
     ) -> GpuResult<AcquiredImage> {
+        let _cost = frame_cost::scope(Category::PresentAcquire);
         noting_device_loss(
             self.require_inner("acquire_next_image")?
                 .acquire_next_image(swapchain, timeout_ns),
@@ -699,6 +797,7 @@ impl HostGpu for SessionHostGpu {
     }
 
     fn present(&self, swapchain: SwapchainId, image: AcquiredImage) -> GpuResult<PresentResult> {
+        let _cost = frame_cost::scope(Category::VkPresent);
         noting_device_loss(self.require_inner("present")?.present(swapchain, image))
     }
 
@@ -708,6 +807,7 @@ impl HostGpu for SessionHostGpu {
         width: u32,
         height: u32,
     ) -> GpuResult<SwapchainInfo> {
+        let _cost = frame_cost::scope(Category::PresentResize);
         self.require_inner("resize_swapchain")?
             .resize_swapchain(swapchain, width, height)
     }
@@ -790,6 +890,16 @@ impl HostGpu for SessionHostGpu {
         let _in_flight = InFlightCompileGuard::enter(&self.in_flight_compiles);
         let _cost = frame_cost::scope(Category::PipelineCreate);
         let id = inner.create_mesh_pipeline(desc)?;
+        if frame_cost::gpu_timing_enabled() {
+            frame_cost::gpu::describe_graphics_pipeline(
+                id,
+                &[
+                    desc.task.as_ref().map_or(&[][..], spirv),
+                    spirv(&desc.mesh),
+                    spirv(&desc.fragment),
+                ],
+            );
+        }
         self.pipeline_creations.fetch_add(1, Ordering::Release);
         self.track_resources(|t| {
             ResourceTracker::insert_handle(
@@ -817,6 +927,16 @@ impl HostGpu for SessionHostGpu {
         let _in_flight = InFlightCompileGuard::enter(&self.in_flight_compiles);
         let _cost = frame_cost::scope(Category::PipelineCreate);
         let id = inner.create_mesh_pipeline_ex(desc)?;
+        if frame_cost::gpu_timing_enabled() {
+            frame_cost::gpu::describe_graphics_pipeline(
+                id,
+                &[
+                    desc.base.task.as_ref().map_or(&[][..], spirv),
+                    spirv(&desc.base.mesh),
+                    spirv(&desc.base.fragment),
+                ],
+            );
+        }
         self.pipeline_creations.fetch_add(1, Ordering::Release);
         self.track_resources(|t| {
             ResourceTracker::insert_handle(
@@ -886,14 +1006,50 @@ impl HostGpu for SessionHostGpu {
     // ── global barriers (RFC 0010) ───────────────────────────────────────────
 
     fn global_barriers(&self, list: CommandListId, barriers: &[GlobalBarrier]) -> GpuResult<()> {
-        self.require_inner("global_barriers")?
-            .global_barriers(list, barriers)
+        let inner = self.require_inner("global_barriers")?;
+        if barriers.is_empty() || frame_cost::gpu_breakdown() == Breakdown::Off {
+            return inner.global_barriers(list, barriers);
+        }
+        let every = |stages: SyncStages| stages.contains(SyncStages::ALL);
+        let full = barriers.iter().any(|b| every(b.before) && every(b.after));
+        let one_sided = !full && barriers.iter().any(|b| every(b.before) || every(b.after));
+        let tag = if full {
+            "full"
+        } else if one_sided {
+            "one_sided"
+        } else {
+            "narrow"
+        };
+        self.gpu_command(
+            &inner,
+            list,
+            SpanKind::Barrier,
+            tag,
+            |c| {
+                if full {
+                    c.full_barriers += 1;
+                } else if one_sided {
+                    c.one_sided_barriers += 1;
+                } else {
+                    c.narrow_barriers += 1;
+                }
+            },
+            || inner.global_barriers(list, barriers),
+        )
     }
 
     // ── memory commands (RFC 0010) ───────────────────────────────────────────
 
     fn copy_memory(&self, list: CommandListId, copy: MemoryCopy) -> GpuResult<()> {
-        self.require_inner("copy_memory")?.copy_memory(list, copy)
+        let inner = self.require_inner("copy_memory")?;
+        self.gpu_command(
+            &inner,
+            list,
+            SpanKind::Copy,
+            "memory",
+            |c| c.copies += 1,
+            || inner.copy_memory(list, copy),
+        )
     }
 
     fn write_value(&self, list: CommandListId, write: ValueWrite) -> GpuResult<()> {
@@ -915,8 +1071,15 @@ impl HostGpu for SessionHostGpu {
         depth: Option<f32>,
         stencil: Option<u8>,
     ) -> GpuResult<()> {
-        self.require_inner("clear_depth_stencil_planes")?
-            .clear_depth_stencil_planes(list, view, depth, stencil)
+        let inner = self.require_inner("clear_depth_stencil_planes")?;
+        self.gpu_command(
+            &inner,
+            list,
+            SpanKind::Clear,
+            "depth_planes",
+            |c| c.clears += 1,
+            || inner.clear_depth_stencil_planes(list, view, depth, stencil),
+        )
     }
 
     // ── extended samplers (RFC 0012) ─────────────────────────────────────────
@@ -978,6 +1141,12 @@ impl HostGpu for SessionHostGpu {
         let _in_flight = InFlightCompileGuard::enter(&self.in_flight_compiles);
         let _cost = frame_cost::scope(Category::PipelineCreate);
         let id = inner.create_graphics_pipeline_ex(desc)?;
+        if frame_cost::gpu_timing_enabled() {
+            frame_cost::gpu::describe_graphics_pipeline(
+                id,
+                &[spirv(&desc.base.vertex), spirv(&desc.base.fragment)],
+            );
+        }
         self.pipeline_creations.fetch_add(1, Ordering::Release);
         self.track_resources(|t| {
             ResourceTracker::insert_handle(
@@ -1122,12 +1291,27 @@ impl HostGpu for SessionHostGpu {
     // ── transfer clears and resolve ──────────────────────────────────────────
 
     fn resolve_texture(&self, list: CommandListId, resolve: &TextureResolve) -> GpuResult<()> {
-        self.require_inner("resolve_texture")?
-            .resolve_texture(list, resolve)
+        let inner = self.require_inner("resolve_texture")?;
+        self.gpu_command(
+            &inner,
+            list,
+            SpanKind::Copy,
+            "resolve",
+            |c| c.copies += 1,
+            || inner.resolve_texture(list, resolve),
+        )
     }
 
     fn fill_buffer(&self, list: CommandListId, fill: &BufferFill) -> GpuResult<()> {
-        self.require_inner("fill_buffer")?.fill_buffer(list, fill)
+        let inner = self.require_inner("fill_buffer")?;
+        self.gpu_command(
+            &inner,
+            list,
+            SpanKind::Copy,
+            "fill",
+            |c| c.copies += 1,
+            || inner.fill_buffer(list, fill),
+        )
     }
 
     fn clear_color_texture(
@@ -1137,8 +1321,15 @@ impl HostGpu for SessionHostGpu {
         subresource: SubresourceRange,
         color: ClearColor,
     ) -> GpuResult<()> {
-        self.require_inner("clear_color_texture")?
-            .clear_color_texture(list, texture, subresource, color)
+        let inner = self.require_inner("clear_color_texture")?;
+        self.gpu_command(
+            &inner,
+            list,
+            SpanKind::Clear,
+            "color",
+            |c| c.clears += 1,
+            || inner.clear_color_texture(list, texture, subresource, color),
+        )
     }
 
     // ── live memory budget & usage ───────────────────────────────────────────

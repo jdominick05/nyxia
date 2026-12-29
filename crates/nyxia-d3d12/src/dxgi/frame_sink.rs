@@ -320,6 +320,7 @@ impl FrameSink {
     ///
     /// Used on the zero-readback fast path when [`Self::needs_readback`] is `false`.
     pub fn advance_without_readback(&self) {
+        let _cost = crate::frame_cost::scope(crate::frame_cost::Category::PresentSink);
         let mut fired: [Option<(FrameSinkMilestone, Instant)>; 2] = [None; 2];
         let mut fired_len = 0usize;
         let (observer, present_event) = {
@@ -597,6 +598,7 @@ impl FrameSink {
         tex_id: Option<TextureId>,
         tex_state: Option<ResourceState>,
     ) {
+        let _cost = crate::frame_cost::scope(crate::frame_cost::Category::PresentSink);
         crate::trace::trace_present_readback_sample_with_meta(
             frame.frame_index,
             frame.width,
