@@ -15883,3 +15883,116 @@ fn shadow_arena_extent_diag_reports_a_destination_of_unknown_extent() {
     assert!(!line.contains(" submit_scan_unknown=0 "), "{line}");
     assert!(!line.contains(" table_rows_max=0 "), "{line}");
 }
+
+#[test]
+fn walks_asked_for_at_once_are_one_walk_and_a_later_epoch_gets_its_own() {
+    use crate::cmdlist::shadow_arena::PromoteMode;
+    use crate::exports::{GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation};
+    use std::sync::atomic::AtomicBool;
+
+    struct OkPin;
+    impl GuestMemoryPin for OkPin {}
+    /// Counts pins, and holds the thread that pins while the gate is shut.
+    #[derive(Default)]
+    struct GatePinner {
+        pins: AtomicUsize,
+        shut: AtomicBool,
+    }
+    impl GuestMemoryPinner for GatePinner {
+        fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            self.pins.fetch_add(1, Ordering::SeqCst);
+            while self.shut.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            Some(Box::new(OkPin))
+        }
+    }
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let test_host = Arc::new(ReplayTestHost::new());
+    let host: Arc<dyn HostGpu> = test_host.clone();
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let timeline = Arc::new(DeviceTimeline::new());
+    let reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+    let slab_size = 2 * 4096u64;
+    let mut guest_ram = vec![0x33u8; slab_size as usize];
+    let base_va = guest_ram.as_mut_ptr() as u64;
+    let va_query: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr| {
+        (base_va..base_va + slab_size)
+            .contains(&(addr as u64))
+            .then_some(GuestVirtualAllocation {
+                allocation_base: base_va as usize,
+                allocation_size: slab_size as usize,
+                region_base: base_va as usize,
+                region_size: slab_size as usize,
+                committed: true,
+                protection: 0x04, // PAGE_READWRITE
+                is_physical: false,
+            })
+    });
+    let pinner = Arc::new(GatePinner::default());
+    let arena = ShadowArenaOwner::new(Arc::clone(&host), Arc::clone(&buffer_addrs), reaper)
+        .with_device_timeline(timeline)
+        .with_guest_memory_hooks(Some(va_query), Some(pinner.clone()));
+    let slab = make_slab_buf(&*host, slab_size);
+    buffer_addrs.insert_uma_slab(base_va, slab_size, slab);
+    arena.ensure_shadow(slab).expect("shadow");
+    let cmd = host.create_command_list(CommandListKind::Compute).unwrap();
+    host.begin_command_list(cmd).unwrap();
+    assert!(
+        arena
+            .promote_range_to_shadow(
+                &*host,
+                cmd,
+                CommandListKind::Compute,
+                slab,
+                0,
+                slab_size,
+                PromoteMode::ReadModifyWrite,
+            )
+            .expect("promote")
+    );
+
+    let pins = || pinner.pins.load(Ordering::SeqCst);
+    let start = pins();
+    arena.advance_reconcile_epoch();
+    arena.reconcile_coherent_cpu_writes();
+    let per_walk = pins() - start;
+    assert!(per_walk > 0);
+
+    // Two more callers arrive while a walk is held at its first pin.
+    for later_epoch in [false, true] {
+        let before = pins();
+        arena.advance_reconcile_epoch();
+        pinner.shut.store(true, Ordering::SeqCst);
+        // Checked after the scope: a panic in it would leave the walker spinning at the shut gate.
+        let while_shut = std::thread::scope(|scope| {
+            scope.spawn(|| arena.reconcile_coherent_cpu_writes());
+            while pins() == before {
+                std::thread::yield_now();
+            }
+            if later_epoch {
+                arena.advance_reconcile_epoch();
+            }
+            for _ in 0..2 {
+                scope.spawn(|| arena.reconcile_coherent_cpu_writes());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let while_shut = pins() - before;
+            pinner.shut.store(false, Ordering::SeqCst);
+            while_shut
+        });
+        assert_eq!(while_shut, 1, "the others wait for the walk");
+        let walks = 1 + usize::from(later_epoch);
+        assert_eq!(
+            pins() - before,
+            walks * per_walk,
+            "later_epoch={later_epoch}"
+        );
+    }
+
+    host.end_command_list(cmd).unwrap();
+    host.destroy_command_list(cmd);
+}

@@ -4,6 +4,7 @@
 use super::page_hashes::PageHashes;
 use super::{MAX_OWNERSHIP_RANGES, OWNERSHIP_HASH_PAGE_BYTES, PAGE_HASH_UNTRACKED};
 use crate::mem_ledger::TileRecord;
+use crate::rt_control::shadow_late_pages::RangeSizes;
 
 /// Pages from the start of each range that every reconcile walk reads (256 MiB).
 pub(super) const NEAR_PAGES: u64 = 65_536;
@@ -943,6 +944,13 @@ impl SlabOwnershipMap {
         self.ranges.splice(idx..idx, replacements);
         self.invalidation_seq = self.invalidation_seq.wrapping_add(1);
         true
+    }
+
+    /// Add this map's ranges to the counts by size.
+    pub(super) fn add_range_sizes(&self, sizes: &mut RangeSizes) {
+        for r in &self.ranges {
+            sizes.add(r.end - r.start);
+        }
     }
 
     /// How many of `subpages` lie `past` pages or more into their range, and the length of the

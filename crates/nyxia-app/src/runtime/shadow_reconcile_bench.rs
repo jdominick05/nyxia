@@ -328,6 +328,64 @@ fn shadow_reconcile_cost() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// One frame as the ray tracing run had it: walks asked for again and again, by several threads
+/// at once, over a slab split into ranges that are each read whole. `every_caller` is what
+/// happens when each thread that asks walks for itself, `shared` the walk the threads now share.
+#[test]
+#[ignore = "benchmark: run with --release --ignored --nocapture"]
+fn shadow_reconcile_frame_cost() {
+    const ASKS: usize = 126;
+    const THREADS: usize = 4;
+    let dir = std::env::temp_dir().join(format!("nyxia-shadow-frame-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let kernel = new_kernel(&dir);
+    let shape = shape("split", 512 * MIB, 128 * MIB);
+    let guest = guest_memory(&kernel, &shape);
+    let arena = arena(
+        &shape,
+        &guest,
+        kernel_virtual_allocation_query(&kernel),
+        kernel_guest_memory_pinner(&kernel),
+    );
+    arena.reconcile_coherent_cpu_writes_force();
+    for (name, every_caller) in [("every_caller", true), ("shared", false)] {
+        let barrier = Barrier::new(THREADS);
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let (arena, barrier) = (&arena, &barrier);
+                scope.spawn(move || {
+                    for _ in 0..ASKS {
+                        barrier.wait();
+                        if thread == 0 {
+                            arena.advance_reconcile_epoch();
+                        }
+                        barrier.wait();
+                        if every_caller {
+                            arena.reconcile_coherent_cpu_writes_force();
+                        } else {
+                            arena.reconcile_coherent_cpu_writes();
+                        }
+                    }
+                });
+            }
+        });
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "frame={name} asks={ASKS} threads={THREADS} ranges={} tracked_mb={} frame_ms={ms:.0} \
+             ms_per_ask={:.1}",
+            shape.ranges(),
+            shape.tracked_pages() * PAGE / MIB,
+            ms / ASKS as f64
+        );
+    }
+    drop(arena);
+    for base in guest {
+        let _ = kernel.virtual_free(base, 0, MEM_RELEASE);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A range of any size is watched whole, the part past 256 MiB in slices; a range this large used
 /// to lose what lay there.
 #[test]

@@ -669,6 +669,9 @@ pub(super) struct ShadowArenaCore {
     pub(super) reconcile_epoch: AtomicU64,
     /// Last `reconcile_epoch` reconciled by `ShadowArenaOwner::reconcile_coherent_cpu_writes`.
     pub(super) last_reconciled_epoch: AtomicU64,
+    /// Held over a reconcile walk, so that threads that ask at once share one. Taken before the
+    /// walk's own locks and by nothing else.
+    pub(super) reconcile_walk: Mutex<()>,
     /// Diagnostic telemetry counters (exposed via `summary.json` and `device_lost_shadow_diag`).
     promotions: AtomicU64,
     pub(super) gap_copies: AtomicU64,
@@ -1190,6 +1193,7 @@ impl ShadowArenaOwner {
             ),
             reconcile_epoch: AtomicU64::new(1),
             last_reconciled_epoch: AtomicU64::new(0),
+            reconcile_walk: Mutex::new(()),
             promotions: AtomicU64::new(0),
             gap_copies: AtomicU64::new(0),
             cpu_invalidations: AtomicU64::new(0),

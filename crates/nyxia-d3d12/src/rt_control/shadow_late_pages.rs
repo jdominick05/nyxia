@@ -18,6 +18,27 @@ const WINDOW_TIME: Duration = Duration::from_secs(10);
 /// Most window lines of a process.
 const MAX_LINES: u64 = 1000;
 
+/// The owned ranges of one walk, counted by size.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RangeSizes {
+    /// Ranges under 1 MiB, under 16 MiB, under 256 MiB, and the longer ones.
+    pub(crate) counts: [u64; 4],
+    pub(crate) bytes: u64,
+}
+
+impl RangeSizes {
+    pub(crate) fn add(&mut self, len: u64) {
+        let class = match len >> 20 {
+            0 => 0,
+            1..=15 => 1,
+            16..=255 => 2,
+            _ => 3,
+        };
+        self.counts[class] += 1;
+        self.bytes += len;
+    }
+}
+
 /// What one reconcile walk over all shadows found and cost.
 #[derive(Default)]
 pub(crate) struct Walk {
@@ -26,6 +47,8 @@ pub(crate) struct Walk {
     pub(crate) longest_range: u64,
     pub(crate) far_cycle: u64,
     pub(crate) took: Duration,
+    pub(crate) ranges: RangeSizes,
+    pub(crate) read_bytes: u64,
 }
 
 #[derive(Default)]
@@ -43,6 +66,11 @@ struct Counts {
     total: u64,
     longest_range: u64,
     far_cycle: u64,
+    /// The bytes and ranges of the window's walk that read the most.
+    window_most_read: u64,
+    window_ranges: RangeSizes,
+    /// The window's `ExecuteCommandLists` calls made while a shadow existed.
+    window_executes: u64,
 }
 
 impl Counts {
@@ -56,6 +84,10 @@ impl Counts {
         self.total += walk.late_pages;
         self.longest_range = self.longest_range.max(walk.longest_range);
         self.far_cycle = self.far_cycle.max(walk.far_cycle);
+        if walk.read_bytes >= self.window_most_read {
+            self.window_most_read = walk.read_bytes;
+            self.window_ranges = walk.ranges;
+        }
     }
 
     /// The window line, when this frame ends a window of a process that has walked a shadow.
@@ -72,20 +104,30 @@ impl Counts {
         let time = std::mem::take(&mut self.window_walk_time);
         let longest = std::mem::take(&mut self.window_longest_walk);
         let frames = std::mem::take(&mut self.window_frames);
+        let executes = std::mem::take(&mut self.window_executes);
+        let read = std::mem::take(&mut self.window_most_read);
+        let RangeSizes { counts, bytes } = std::mem::take(&mut self.window_ranges);
         self.window_started = Some(now);
         if self.walks == 0 || self.lines >= MAX_LINES {
             return None;
         }
         self.lines += 1;
         Some(format!(
-            "[nyxia-rt-validate] shadow_late_pages past_256mib={pages} total={} frame={} walks={walks} walks_per_frame={:.1} ms_per_walk={:.1} ms_max={:.1} far_cycle_walks={} longest_range_mb={}",
+            "[nyxia-rt-validate] shadow_late_pages past_256mib={pages} total={} frame={} walks={walks} walks_per_frame={:.1} ms_per_walk={:.1} ms_max={:.1} far_cycle_walks={} longest_range_mb={} \
+             most_read_mb={} owned_mb={} ranges_under_1mb={} under_16mb={} under_256mb={} larger={} execute_calls={executes}",
             self.total,
             self.frames,
             walks as f64 / frames as f64,
             ms_each(time, walks),
             longest.as_secs_f64() * 1000.0,
             self.far_cycle,
-            self.longest_range >> 20
+            self.longest_range >> 20,
+            read >> 20,
+            bytes >> 20,
+            counts[0],
+            counts[1],
+            counts[2],
+            counts[3]
         ))
     }
 
@@ -121,6 +163,13 @@ fn with_counts<R>(f: impl FnOnce(&mut Counts) -> R) -> R {
 /// Add what one walk found. The caller checks that the diagnostic is on.
 pub(crate) fn note_walk(walk: &Walk) {
     with_counts(|counts| counts.walk(walk));
+}
+
+/// Count an `ExecuteCommandLists` call made while a shadow exists, to set beside the walks.
+pub(crate) fn note_execute() {
+    if super::rt_diag_validate_env_enabled() {
+        with_counts(|counts| counts.window_executes += 1);
+    }
 }
 
 /// Count a presented frame and print the line of the window it ends.
@@ -160,6 +209,13 @@ mod tests {
             longest_range,
             far_cycle: 6,
             took: Duration::from_millis(ms),
+            ranges: {
+                let mut sizes = RangeSizes::default();
+                sizes.add(300 << 20);
+                sizes.add(4096);
+                sizes
+            },
+            read_bytes: ms << 20,
         };
         counts.walk(&walk(3, 300 << 20, 4));
         counts.walk(&walk(2, 1 << 20, 8));
@@ -169,7 +225,7 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "[nyxia-rt-validate] shadow_late_pages past_256mib=5 total=5 frame=240 walks=2 walks_per_frame=0.0 ms_per_walk=6.0 ms_max=8.0 far_cycle_walks=6 longest_range_mb=300"
+                "[nyxia-rt-validate] shadow_late_pages past_256mib=5 total=5 frame=240 walks=2 walks_per_frame=0.0 ms_per_walk=6.0 ms_max=8.0 far_cycle_walks=6 longest_range_mb=300 most_read_mb=8 owned_mb=300 ranges_under_1mb=1 under_16mb=0 under_256mb=0 larger=1 execute_calls=0"
             ]
         );
         // A slow frame with walks ends the window without waiting for its frames.
@@ -178,7 +234,7 @@ mod tests {
         assert_eq!(
             counts.frame(start + WINDOW_TIME).as_deref(),
             Some(
-                "[nyxia-rt-validate] shadow_late_pages past_256mib=0 total=5 frame=241 walks=2 walks_per_frame=2.0 ms_per_walk=10.0 ms_max=10.0 far_cycle_walks=6 longest_range_mb=300"
+                "[nyxia-rt-validate] shadow_late_pages past_256mib=0 total=5 frame=241 walks=2 walks_per_frame=2.0 ms_per_walk=10.0 ms_max=10.0 far_cycle_walks=6 longest_range_mb=300 most_read_mb=10 owned_mb=300 ranges_under_1mb=1 under_16mb=0 under_256mb=0 larger=1 execute_calls=0"
             )
         );
         assert_eq!(
