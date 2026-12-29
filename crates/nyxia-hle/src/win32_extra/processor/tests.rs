@@ -183,3 +183,47 @@ fn the_previous_answers_are_the_old_ones() {
     assert_eq!((ex[8], u64_at(&ex, 32)), (1, 1));
     assert!(guest_cpu::processor_information_ex(guest_cpu::RELATION_CACHE, true).is_empty());
 }
+
+fn session(name: &str) -> std::sync::Arc<KernelContext> {
+    let dir = std::env::temp_dir().join(format!("nyxia-hle-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let vfs = std::sync::Arc::new(nyxia_vfs::LooseDirVfs::open(&dir).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+    KernelContext::new(
+        vfs,
+        std::sync::Arc::from(nyxia_os::default_memory()),
+        std::sync::Arc::from(nyxia_os::default_clock()),
+    )
+}
+
+fn masks_seen() -> (usize, usize, u32) {
+    let (mut process, mut system, mut group) = (0, 0, GROUP_AFFINITY::default());
+    unsafe {
+        assert_eq!(
+            win64_get_process_affinity_mask(0, &mut process, &mut system),
+            1
+        );
+        assert_eq!(
+            win64_get_thread_group_affinity(CURRENT_THREAD, &mut group),
+            1
+        );
+        (process, group.mask, win64_get_current_processor_number())
+    }
+}
+
+#[test]
+fn the_next_session_starts_with_the_whole_processor() {
+    let first = session("affinity-first");
+    {
+        let _guard = KernelContext::enter(&first);
+        unsafe {
+            assert_eq!(win64_set_process_affinity_mask(0, 0x30), 1);
+            assert_eq!(win64_set_thread_affinity_mask(CURRENT_THREAD, 0x20), 0x30);
+        }
+        assert_eq!(masks_seen(), (0x30, 0x20, 5));
+    }
+    let second = session("affinity-second");
+    let _guard = KernelContext::enter(&second);
+    let (process, thread, _) = masks_seen();
+    assert_eq!((process, thread), (SYSTEM_MASK, SYSTEM_MASK));
+}

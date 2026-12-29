@@ -18,6 +18,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 
+use crate::kernel::KernelContext;
+
 /// Physical cores the guest sees.
 pub const CORES: u32 = 8;
 /// Logical processors the guest sees.
@@ -216,17 +218,45 @@ struct ThreadCpu {
     ideal: u8,
 }
 
-static THREADS: LazyLock<Mutex<HashMap<u64, ThreadCpu>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-static PROCESS_MASK: AtomicUsize = AtomicUsize::new(SYSTEM_MASK);
+/// The masks and ideal processors of one guest session. Its `KernelContext` owns it, so
+/// that the next title in the same window starts with the whole processor again.
+pub(crate) struct Affinity {
+    process_mask: AtomicUsize,
+    threads: Mutex<HashMap<u64, ThreadCpu>>,
+}
 
-fn threads() -> std::sync::MutexGuard<'static, HashMap<u64, ThreadCpu>> {
-    THREADS.lock().unwrap_or_else(|e| e.into_inner())
+impl Default for Affinity {
+    fn default() -> Self {
+        Self {
+            process_mask: AtomicUsize::new(SYSTEM_MASK),
+            threads: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl Affinity {
+    fn process_mask(&self) -> usize {
+        self.process_mask.load(Ordering::Relaxed)
+    }
+
+    fn threads(&self) -> std::sync::MutexGuard<'_, HashMap<u64, ThreadCpu>> {
+        self.threads.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Calls made outside a guest session share this one.
+static DETACHED: LazyLock<Affinity> = LazyLock::new(Affinity::default);
+
+fn session<T>(f: impl FnOnce(&Affinity) -> T) -> T {
+    match KernelContext::current() {
+        Some(ctx) => f(&ctx.guest_affinity),
+        None => f(&DETACHED),
+    }
 }
 
 /// The affinity mask of the guest process.
 pub(crate) fn process_mask() -> usize {
-    PROCESS_MASK.load(Ordering::Relaxed)
+    session(Affinity::process_mask)
 }
 
 /// Whether `mask` names at least one processor and none outside `within`.
@@ -235,35 +265,33 @@ pub(crate) fn mask_is_valid(mask: usize, within: usize) -> bool {
 }
 
 pub(crate) fn set_process_mask(mask: usize) {
-    PROCESS_MASK.store(mask, Ordering::Relaxed);
+    session(|a| a.process_mask.store(mask, Ordering::Relaxed));
 }
 
 pub(crate) fn thread_mask(thread: u64) -> usize {
-    threads()
-        .get(&thread)
-        .and_then(|t| t.mask)
-        .unwrap_or_else(process_mask)
+    session(|a| {
+        let own = a.threads().get(&thread).and_then(|t| t.mask);
+        own.unwrap_or_else(|| a.process_mask())
+    })
 }
 
 /// Remember the mask of a thread and return the one it had.
 pub(crate) fn set_thread_mask(thread: u64, mask: usize) -> usize {
     AFFINITY_SETS.fetch_add(1, Ordering::Relaxed);
-    threads()
-        .entry(thread)
-        .or_default()
-        .mask
-        .replace(mask)
-        .unwrap_or_else(process_mask)
+    session(|a| {
+        let had = a.threads().entry(thread).or_default().mask.replace(mask);
+        had.unwrap_or_else(|| a.process_mask())
+    })
 }
 
 pub(crate) fn ideal_processor(thread: u64) -> u8 {
-    threads().get(&thread).map_or(0, |t| t.ideal)
+    session(|a| a.threads().get(&thread).map_or(0, |t| t.ideal))
 }
 
 /// Remember the ideal processor of a thread and return the one it had.
 pub(crate) fn set_ideal_processor(thread: u64, processor: u8) -> u8 {
     IDEAL_SETS.fetch_add(1, Ordering::Relaxed);
-    std::mem::replace(&mut threads().entry(thread).or_default().ideal, processor)
+    session(|a| std::mem::replace(&mut a.threads().entry(thread).or_default().ideal, processor))
 }
 
 /// The processor a thread is told it runs on: its ideal one if its mask has it, else
@@ -284,7 +312,9 @@ pub(crate) fn current_processor(thread: u64) -> u8 {
 
 /// Drop what a finished thread asked for, since the host reuses thread ids.
 pub(crate) fn thread_exited(thread: u64) {
-    threads().remove(&thread);
+    session(|a| {
+        a.threads().remove(&thread);
+    });
 }
 
 static THREADS_CREATED: AtomicU64 = AtomicU64::new(0);
