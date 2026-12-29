@@ -1,8 +1,9 @@
 //! Opt-in private diagnostics for the Xbox command-list slots whose meaning is unknown, 75 and
 //! 101: what the arguments of their first calls point at, and the calls around them.
 //!
-//! Enabled by `NYXIA_TRACE_XBOX_SLOTS` or `NYXIA_TRACE_D3D12`. The output is guest data and goes
-//! to stderr only, never into a counter or a summary.
+//! Enabled by `NYXIA_TRACE_XBOX_SLOTS` alone: ordinary tracing never reads behind opaque
+//! arguments, and this does. The output is guest data and goes to stderr only, never into a
+//! counter or a summary.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -118,8 +119,7 @@ static PROBE: LazyLock<Mutex<Probe>> = LazyLock::new(Mutex::default);
 
 fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    crate::trace::d3d12_trace_enabled()
-        || *ENABLED.get_or_init(|| std::env::var_os("NYXIA_TRACE_XBOX_SLOTS").is_some())
+    *ENABLED.get_or_init(|| std::env::var_os("NYXIA_TRACE_XBOX_SLOTS").is_some())
 }
 
 /// Note one extension-slot call. The caller must not hold the list's recording lock.
