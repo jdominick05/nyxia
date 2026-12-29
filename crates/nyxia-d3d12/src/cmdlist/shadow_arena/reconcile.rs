@@ -14,6 +14,7 @@ use crate::heap::{BufferViewMeta, CpuDescriptorSlot, HeapEntry};
 use crate::queue::ScratchBufferReaper;
 
 use super::owner::{ShadowArenaEntry, ShadowArenaOwner};
+use super::ownership::NEAR_PAGES;
 use super::ownership::{PromoteMode, RangeClassification};
 use super::walk::modified_subpages;
 
@@ -769,9 +770,9 @@ impl ShadowArenaOwner {
         let mut total_invalidated_subpages = 0u64;
         let diag = crate::rt_control::rt_diag_validate_env_enabled();
         for entry in entries {
-            let tracked = {
-                let map = entry.ownership.lock().unwrap_or_else(|p| p.into_inner());
-                map.snapshot_tracked_subpages()
+            let (tracked, far_cycle) = {
+                let mut map = entry.ownership.lock().unwrap_or_else(|p| p.into_inner());
+                map.snapshot_walk_subpages()
             };
             if tracked.is_empty() {
                 continue;
@@ -786,9 +787,8 @@ impl ShadowArenaOwner {
             let inv = {
                 let mut map = entry.ownership.lock().unwrap_or_else(|p| p.into_inner());
                 if diag {
-                    use crate::rt_control::shadow_late_pages::{PAST_BYTES, note_walk};
-                    let (late, longest) = map.pages_past(&modified, PAST_BYTES);
-                    note_walk(late, longest);
+                    let (late, longest) = map.pages_past(&modified, NEAR_PAGES);
+                    crate::rt_control::shadow_late_pages::note_walk(late, longest, far_cycle);
                 }
                 map.apply_modified_subpages(&modified)
             };

@@ -5,6 +5,11 @@ use super::page_hashes::PageHashes;
 use super::{MAX_OWNERSHIP_RANGES, OWNERSHIP_HASH_PAGE_BYTES, PAGE_HASH_UNTRACKED};
 use crate::mem_ledger::TileRecord;
 
+/// Pages from the start of each range that every reconcile walk reads (256 MiB).
+pub(super) const NEAR_PAGES: u64 = 65_536;
+/// Pages past them that one walk of a map reads, in turn (8 MiB).
+pub(super) const FAR_SLICE_PAGES: u64 = 2_048;
+
 const PRIME1: u64 = 0x9E37_79B1_85EB_CA87;
 const PRIME2: u64 = 0xC2B2_AE3D_27D4_EB4F;
 const PRIME3: u64 = 0x1656_67B1_9E37_79F9;
@@ -319,6 +324,8 @@ pub struct SlabOwnershipMap {
     ranges: Vec<ShadowRange>,
     /// Ever-promoted tile history for the memory ledger (`#1155`); not ownership state.
     tiles: TileRecord,
+    /// Slab page at which the next walk goes on past the near pages.
+    far_cursor: u64,
 }
 
 impl SlabOwnershipMap {
@@ -339,6 +346,7 @@ impl SlabOwnershipMap {
             invalidation_seq: 0,
             ranges: Vec::new(),
             tiles: TileRecord::default(),
+            far_cursor: 0,
         }
     }
 
@@ -930,7 +938,7 @@ impl SlabOwnershipMap {
         true
     }
 
-    /// How many of `subpages` start `past` bytes or more into their range, and the length of the
+    /// How many of `subpages` lie `past` pages or more into their range, and the length of the
     /// longest range.
     pub(super) fn pages_past(&self, subpages: &[(u64, u64, u64)], past: u64) -> (u64, u64) {
         let count = subpages
@@ -939,7 +947,7 @@ impl SlabOwnershipMap {
                 let at = self.ranges.partition_point(|r| r.end <= start);
                 self.ranges
                     .get(at)
-                    .is_some_and(|r| start >= r.start.saturating_add(past))
+                    .is_some_and(|r| start / OWNERSHIP_HASH_PAGE_BYTES >= r.first_page() + past)
             })
             .count();
         let longest = self.ranges.iter().map(|r| r.end - r.start).max();
@@ -966,6 +974,62 @@ impl SlabOwnershipMap {
             }
         }
         subpages
+    }
+
+    /// The sub-pages one reconcile walk reads, ascending: those of the first `NEAR_PAGES` pages
+    /// of each range, and the next `FAR_SLICE_PAGES` of all the pages past them, so that a map is
+    /// covered in the returned number of walks. A CPU write past the near pages is therefore seen
+    /// that many walks late at most.
+    pub(super) fn snapshot_walk_subpages(&mut self) -> (Vec<(u64, u64, u64)>, u64) {
+        // `(range, first far page, end)` of every range longer than the near pages.
+        let far: Vec<(usize, u64, u64)> = self
+            .ranges
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| {
+                let first = r.first_page() + NEAR_PAGES;
+                let end = r.last_page_excl();
+                (first < end).then_some((i, first, end))
+            })
+            .collect();
+        let far_pages: u64 = far.iter().map(|&(_, first, end)| end - first).sum();
+        let mut picked: Vec<(usize, u64, u64)> = Vec::new();
+        let mut left = FAR_SLICE_PAGES;
+        let cursor = self.far_cursor;
+        // From the cursor to the last page, then from the first page up to the cursor.
+        for (low, high) in [(cursor, u64::MAX), (0, cursor)] {
+            for &(i, first, end) in &far {
+                let from = first.max(low);
+                let to = end.min(high).min(from.saturating_add(left));
+                if from < to {
+                    left -= to - from;
+                    picked.push((i, from, to));
+                    self.far_cursor = to;
+                }
+            }
+        }
+        picked.sort_unstable();
+        let mut picked = picked.into_iter().peekable();
+        let mut subpages = Vec::new();
+        for (i, r) in self.ranges.iter().enumerate() {
+            let mut read = |from: u64, to: u64| {
+                for page in from..to {
+                    let Some(hash) = r.page_hash(page).filter(|&h| h != PAGE_HASH_UNTRACKED) else {
+                        continue;
+                    };
+                    let (sub_start, sub_end) = clamped_subpage_bounds(r.start, r.end, page);
+                    if sub_start < sub_end {
+                        subpages.push((sub_start, sub_end, hash));
+                    }
+                }
+            };
+            let first = r.first_page();
+            read(first, r.last_page_excl().min(first + NEAR_PAGES));
+            while let Some((_, from, to)) = picked.next_if(|&(at, ..)| at == i) {
+                read(from, to);
+            }
+        }
+        (subpages, far_pages.div_ceil(FAR_SLICE_PAGES))
     }
 
     /// Invalidate ONLY the exact clamped `(sub_start, sub_end)` slices in `modified_subpages`
@@ -1045,6 +1109,26 @@ mod pages_past_tests {
         map.promote(32 * PAGE, 36 * PAGE, &mut |_, _| 1);
         let changed = [3, 8, 15, 33, 40].map(|p| (p * PAGE, (p + 1) * PAGE, 1));
         // Pages 8 and 15; page 33 is near the start of its range and page 40 is in none.
-        assert_eq!(map.pages_past(&changed, 8 * PAGE), (2, 16 * PAGE));
+        assert_eq!(map.pages_past(&changed, 8), (2, 16 * PAGE));
+    }
+
+    #[test]
+    fn walks_read_the_near_pages_every_time_and_the_rest_in_turn() {
+        const PAGE: u64 = OWNERSHIP_HASH_PAGE_BYTES;
+        let pages = NEAR_PAGES + 2 * FAR_SLICE_PAGES + 100;
+        let mut map = SlabOwnershipMap::new(pages * PAGE);
+        map.promote(0, pages * PAGE, &mut |_, _| 1);
+        let mut seen = std::collections::HashSet::new();
+        for walk in 0..6 {
+            let (read, cycle) = map.snapshot_walk_subpages();
+            assert_eq!(cycle, 3);
+            assert_eq!(read.len() as u64, NEAR_PAGES + FAR_SLICE_PAGES);
+            assert!(read.windows(2).all(|w| w[0].0 < w[1].0), "walk {walk}");
+            assert_eq!(read[NEAR_PAGES as usize - 1].0, (NEAR_PAGES - 1) * PAGE);
+            seen.extend(read.iter().map(|&(start, ..)| start / PAGE));
+            if walk == 2 {
+                assert_eq!(seen.len() as u64, pages);
+            }
+        }
     }
 }
