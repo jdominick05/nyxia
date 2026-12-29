@@ -5,7 +5,7 @@ use crate::com::{ComPtr, E_FAIL, E_INVALIDARG, E_POINTER, GUID, HRESULT};
 use crate::compute_translation::get_or_create_augmented_root_signature_in;
 use crate::host_handle::{OwnedRootSignature, RetiringRootSignatureHost};
 use crate::pipeline::{ID3D12PipelineState, UnavailablePsoInfo, new_unavailable_pipeline};
-use crate::pipeline_usage::root_signature_content_digest;
+use crate::pipeline_usage::root_signature_content_digest_with_visibilities;
 #[cfg(test)]
 use crate::root_sig::NyrsRootSignature;
 use crate::root_sig::new_root_signature;
@@ -75,12 +75,14 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_root_signature(
         }
     };
     let rs_for_trace = d3d12_trace_enabled().then(|| nyrs.clone());
+    let content_digest =
+        root_signature_content_digest_with_visibilities(&nyrs, &nyrs.encode(), &[], vis_ref);
     let mut owned_rs = OwnedRootSignature::new(
         Arc::clone(&dev.state.host),
         id,
         Arc::clone(&dev.state.deferred_host_handle_reaper),
     )
-    .with_content_digest(root_signature_content_digest(&nyrs.encode(), &[]))
+    .with_content_digest(content_digest)
     .with_owner_registry(Arc::downgrade(&dev.state.root_sig_owners));
     if visibilities.has_stage_restriction() {
         owned_rs = owned_rs.with_visibilities(visibilities);

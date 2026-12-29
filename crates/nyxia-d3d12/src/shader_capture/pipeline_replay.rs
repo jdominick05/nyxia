@@ -252,6 +252,29 @@ impl Replay<'_> {
         options: ShaderCompileOptions,
         key: &ShaderCacheKey,
     ) -> Outcome {
+        // Captured `PipelineRecord` blobs store only `NYRS` (without `NYRM` visibilities), so
+        // DXBC/DXIL shaders against a root signature with duplicate registers cannot be
+        // disambiguated safely here; refuse instead of translating with the wrong binding.
+        if let Err(refusal) = crate::root_sig_host::prepare_root_sig_for_stage(
+            shader.bytes,
+            shader.stage,
+            root_sig,
+            None,
+        ) {
+            return Outcome {
+                status: RebuildStatus::Failed,
+                words: 0,
+                reason: Some(format!(
+                    "{}: {}",
+                    crate::root_sig_host::STAGE_ROOT_OVERLAP_REFUSAL_ERROR,
+                    refusal.as_str()
+                )),
+                invalid: None,
+                inline_samplers: 0,
+                param_widths: None,
+                micros: 0,
+            };
+        }
         // One cache per key, so that no result depends on the order of the pipelines and no
         // module outlives its measurement.
         let cache = ShaderCache::new_uncaptured();

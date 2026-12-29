@@ -39,6 +39,7 @@ use crate::pipeline::{
     parse_graphics_spirv_meta_with_roots, parse_mesh_spirv_va_meta, rewrite_fssm_mesh_va_table,
 };
 use crate::root_sig::NyrsRootSignature;
+use crate::root_sig_host::{STAGE_ROOT_OVERLAP_REFUSAL_ERROR, prepare_root_sig_for_stage};
 use crate::shader::{ParamWidthsSpec, ShaderCompileOptions};
 use crate::spirv_module::SpirvModule;
 use crate::trace::{
@@ -187,18 +188,53 @@ pub(crate) fn translate_mesh(
         crate::nobc_fssm::fssm_f32_denorm_mode_override(),
         ctx.host.features().shader_denorm_flush_to_zero_float32,
     );
+    let visibilities = base_owner.and_then(|owner| owner.visibilities());
+    let ps_rs_meta = match ps_bytes {
+        Some(bytes) => {
+            match prepare_root_sig_for_stage(bytes, ShaderStage::Fragment, rs_meta, visibilities) {
+                Ok(rs) => Some(rs),
+                Err(_) => {
+                    emit_diag(
+                        ordinal,
+                        trace_on.then(Instant::now),
+                        PsoTraceStage::Pixel,
+                        false,
+                        PsoFailureCategory::UnsupportedShader,
+                        STAGE_ROOT_OVERLAP_REFUSAL_ERROR,
+                    );
+                    return Err(GpuError::InvalidArgument(STAGE_ROOT_OVERLAP_REFUSAL_ERROR));
+                }
+            }
+        }
+        None => None,
+    };
+    let ms_rs_meta =
+        match prepare_root_sig_for_stage(ms_bytes, ShaderStage::Mesh, rs_meta, visibilities) {
+            Ok(rs) => rs,
+            Err(_) => {
+                emit_diag(
+                    ordinal,
+                    trace_on.then(Instant::now),
+                    PsoTraceStage::Mesh,
+                    false,
+                    PsoFailureCategory::UnsupportedShader,
+                    STAGE_ROOT_OVERLAP_REFUSAL_ERROR,
+                );
+                return Err(GpuError::InvalidArgument(STAGE_ROOT_OVERLAP_REFUSAL_ERROR));
+            }
+        };
 
     let mut ps_compiled = None;
     let mut ps_duration_us = None;
     let mut ps_cache_hit = false;
     let mut ps_initial_pw = None;
-    if let Some(ps_bytes) = ps_bytes {
+    if let (Some(ps_bytes), Some(ps_rs)) = (ps_bytes, ps_rs_meta.as_deref()) {
         ps_initial_pw = peek_paired_ps_param_widths(
             &ctx.shader_cache,
             ms_bytes,
             ShaderStage::Mesh,
             ps_bytes,
-            rs_meta,
+            ps_rs,
             f32_denorm_mode,
         );
         let ps_initial_opts = ShaderCompileOptions {
@@ -212,7 +248,7 @@ pub(crate) fn translate_mesh(
             .get_or_compile_with_root_options_and_budget(
                 ps_bytes,
                 ShaderStage::Fragment,
-                Some(rs_meta),
+                Some(ps_rs),
                 ps_initial_opts,
                 max_spirv_words,
             ) {
@@ -292,7 +328,7 @@ pub(crate) fn translate_mesh(
         .get_or_compile_with_root_options_and_budget(
             ms_bytes,
             ShaderStage::Mesh,
-            Some(rs_meta),
+            Some(ms_rs_meta.as_ref()),
             ms_opts,
             max_spirv_words,
         ) {
@@ -360,7 +396,7 @@ pub(crate) fn translate_mesh(
         None
     };
 
-    if let Some(ps_bytes) = ps_bytes
+    if let (Some(ps_bytes), Some(ps_rs)) = (ps_bytes, ps_rs_meta.as_deref())
         && (retry_force_sampler || retry_param_widths.is_some())
     {
         let ps_retry_started = trace_on.then(Instant::now);
@@ -376,7 +412,7 @@ pub(crate) fn translate_mesh(
             .get_or_compile_with_root_options_and_budget(
                 ps_bytes,
                 ShaderStage::Fragment,
-                Some(rs_meta),
+                Some(ps_rs),
                 ps_retry_opts,
                 max_spirv_words,
             ) {
