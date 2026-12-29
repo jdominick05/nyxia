@@ -2556,10 +2556,15 @@ impl ShadowArenaOwner {
         self.submit_scan.byte_bound.store(bytes, Ordering::Relaxed);
     }
 
-    /// Serialize one `ExecuteCommandLists` against the others of this arena, from the
-    /// submit-time scan until its lists are on the host queue and their VA tables are committed
-    /// (`#1167`). Without it a second queue can promote a range, or undo one, between another
-    /// call's staleness check and its `host.submit`.
+    /// Serialize one `ExecuteCommandLists` against the others of this arena, from before its
+    /// upload flush and coherent reconcile until its lists are on the host queue and their VA
+    /// tables are committed (`#1167`). Without it a second queue can promote a range, or give one
+    /// back to the guest, between another call's staleness check and its `host.submit`.
+    ///
+    /// It covers submissions only. These still change ownership while it is held: reconciles at
+    /// record and dispatch time and in VA-table syncs, record-time promotions, guest `Unmap` and
+    /// other CPU-write notifications, the completion worker's copy-back to guest memory, and the
+    /// upload flush of a batch outside shadow mode.
     ///
     /// Lock order: outermost, before `pre_submit_flush_gate`, `heap_reconcile_gate`,
     /// `queue.timeline` and any recording lock. Under it the caller may wait only for GPU work
@@ -2573,10 +2578,33 @@ impl ShadowArenaOwner {
             }
             self.submit_scan.gate_waiters.fetch_add(1, Ordering::AcqRel);
         }
-        self.submit_scan
+        let guard = self
+            .submit_scan
             .gate
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(|p| p.into_inner());
+        #[cfg(test)]
+        self.submit_scan.gate_waiters.fetch_sub(1, Ordering::AcqRel);
+        guard
+    }
+
+    /// [`Self::lock_submit_gate`] when no submission holds it, `None` otherwise.
+    pub(crate) fn try_lock_submit_gate(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        match self.submit_scan.gate.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_guest_memory_hooks_for_test(
+        &self,
+        query: VirtualAllocationQueryCallback,
+        pinner: Arc<dyn GuestMemoryPinner>,
+    ) {
+        assert!(self.core.virtual_allocation_query.set(query).is_ok());
+        assert!(self.core.memory_pinner.set(pinner).is_ok());
     }
 
     #[cfg(test)]

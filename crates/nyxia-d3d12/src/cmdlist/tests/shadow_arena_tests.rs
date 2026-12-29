@@ -15676,3 +15676,178 @@ fn shadow_arena_submit_scan_revert_leaves_a_rebuilt_shadow_alone() {
     assert!(!fx.hook.fail_next_direct_end.load(Ordering::Acquire));
     assert!(fx.shadowed_ranges(dst) > 0);
 }
+
+/// Guest RAM for one UMA slab, readable through the arena's guest-memory hooks.
+struct GuestSlab {
+    _backing: Vec<u8>,
+    base: *mut u8,
+}
+
+impl GuestSlab {
+    fn attach(fx: &SubmitScanFixture) -> Self {
+        use crate::exports::{GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation};
+
+        struct Pin;
+        impl GuestMemoryPin for Pin {}
+        struct Pinner;
+        impl GuestMemoryPinner for Pinner {
+            fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+                Some(Box::new(Pin))
+            }
+        }
+
+        let size = UPLOAD_SLAB_BYTES as usize;
+        let mut backing = vec![0u8; 2 * size];
+        let start = backing.as_mut_ptr();
+        // SAFETY: the padding to the next multiple of `size` is inside the allocation.
+        let aligned = unsafe { start.add(start.align_offset(size)) };
+        let base = aligned as usize;
+        let query: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr| {
+            (base..base + size)
+                .contains(&addr)
+                .then_some(GuestVirtualAllocation {
+                    allocation_base: base,
+                    allocation_size: size,
+                    region_base: base,
+                    region_size: size,
+                    committed: true,
+                    // PAGE_READWRITE.
+                    protection: 0x04,
+                    is_physical: true,
+                })
+        });
+        fx.fx
+            .arena()
+            .set_guest_memory_hooks_for_test(query, Arc::new(Pinner));
+        Self {
+            _backing: backing,
+            base: aligned,
+        }
+    }
+
+    fn va(&self) -> u64 {
+        self.base as u64
+    }
+
+    /// A CPU write to the byte at `offset` of the slab.
+    fn write(&self, offset: usize) {
+        // SAFETY: inside the slab; only the arena's hashing reads it at the same time.
+        unsafe { self.base.add(offset).write_volatile(0xA5) }
+    }
+}
+
+/// A list that binds a VA table and has nothing to scan.
+fn plain_list(fx: &SubmitScanFixture) -> TestList {
+    let list = fx.list();
+    list.state
+        .recording
+        .lock()
+        .unwrap()
+        .compute_pso_mutating_indirect_va_descs = Arc::from([]);
+    unsafe { cmd_dispatch_inner(list.as_void_ptr(), 1, 1, 1, None) };
+    SubmitScanFixture::close(&list);
+    list
+}
+
+/// A CPU write lands in an owned page while one submission sits between its reconcile and
+/// `host.submit`, then a second queue submits. Ownership must not move under the first one.
+fn second_queue_leaves_ownership_alone_while_the_gate_is_held(second_in_shadow_mode: bool) {
+    use crate::cmdlist::shadow_arena::{PromoteMode, RangeClassification};
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let fx = SubmitScanFixture::new();
+    let other_queue = SubmitScanFixture::new_queue(&fx.fx);
+    let guest = GuestSlab::attach(&fx);
+    let dst = fx.fx.uma_slab(guest.va());
+    let arena = Arc::clone(&fx.fx.dev.state.shadow_arena);
+    arena.ensure_shadow(dst).unwrap();
+    let host = Arc::clone(&fx.fx.host);
+    let cmd = host.create_command_list(CommandListKind::Copy).unwrap();
+    host.begin_command_list(cmd).unwrap();
+    assert!(
+        arena
+            .promote_range_to_shadow_immediate(
+                &*host,
+                cmd,
+                CommandListKind::Copy,
+                dst,
+                0,
+                4096,
+                PromoteMode::ReadModifyWrite,
+            )
+            .unwrap()
+    );
+    host.end_command_list(cmd).unwrap();
+    let owner = || arena.get(dst).unwrap().classify_range(0, 4096);
+
+    let first = plain_list(&fx);
+    let second = plain_list(&fx);
+    let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+    *fx.hook.pause_submit.lock().unwrap() = Some((
+        SubmitScanFixture::segments(&first)[0],
+        Box::new(move || {
+            paused_tx.send(()).unwrap();
+            let _ = resume_rx.recv_timeout(std::time::Duration::from_secs(10));
+        }),
+    ));
+    let first_call = (
+        other_queue.as_void_ptr() as usize,
+        first.as_void_ptr() as usize,
+    );
+    let second_call = (
+        fx.queue.as_void_ptr() as usize,
+        second.as_void_ptr() as usize,
+    );
+    let held = std::thread::scope(|scope| {
+        scope.spawn(move || execute_on(first_call.0, first_call.1));
+        paused_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the first submission reaches host submit");
+        guest.write(16);
+        if !second_in_shadow_mode {
+            fx.fx
+                .dev
+                .state
+                .rt_control
+                .set_diag_psb_uma_mode(DiagPsbUmaMode::Off);
+        }
+        let waiting = scope.spawn(move || execute_on(second_call.0, second_call.1));
+        let started = std::time::Instant::now();
+        while arena.submit_gate_waiters() == 0
+            && !waiting.is_finished()
+            && started.elapsed() < std::time::Duration::from_secs(5)
+        {
+            std::thread::yield_now();
+        }
+        let held = (owner(), arena.submit_gate_waiters());
+        resume_tx.send(()).unwrap();
+        held
+    });
+
+    assert_eq!(held.0, RangeClassification::AllShadow);
+    assert_eq!(held.1, usize::from(second_in_shadow_mode));
+    assert_eq!(arena.submit_gate_waiters(), 0);
+    if !second_in_shadow_mode {
+        // The walk it left out is made by the next submission that may make it.
+        fx.fx
+            .dev
+            .state
+            .rt_control
+            .set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
+        fx.execute(&[&plain_list(&fx)]);
+    }
+    assert_eq!(owner(), RangeClassification::AllGuest);
+}
+
+#[test]
+fn shadow_arena_submit_of_a_second_queue_reconciles_only_after_the_first_is_submitted() {
+    second_queue_leaves_ownership_alone_while_the_gate_is_held(true);
+}
+
+#[test]
+fn shadow_arena_submit_outside_shadow_mode_defers_the_reconcile_instead_of_waiting() {
+    second_queue_leaves_ownership_alone_while_the_gate_is_held(false);
+}
