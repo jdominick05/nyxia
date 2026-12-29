@@ -228,6 +228,7 @@ fn gpu_spans_are_reported_per_frame_and_queue_once_the_fence_passes() {
         "not complete and still the current frame"
     );
     mock.complete_all_fences();
+    gpu::harvest_all();
     let report = gpu::take_frame(frame, true).expect("flushed");
     assert_eq!(report.submits, 1);
     assert_eq!(report.spans, 4);
@@ -245,5 +246,76 @@ fn gpu_spans_are_reported_per_frame_and_queue_once_the_fence_passes() {
     assert!(line.contains("compute=1.0"), "{line}");
     assert!(line.contains("dispatch:abc123 x3 3.0ms;"), "{line}");
     assert!(line.contains("pass:- x1 1.0ms draws=2;"), "{line}");
+    timer.destroy(&*host);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_wait_inside_recording_is_not_counted_as_cpu() {
+    let _on = enabled_session(false);
+    let mut session = Session::new();
+    close(&mut session);
+    {
+        let _record = scope(Category::Record);
+        let _wait = gpu_wait(1);
+        sleep(Duration::from_millis(40));
+    }
+    // CPU work outside every scope.
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(40) {
+        std::hint::black_box(start);
+    }
+    let frame = close(&mut session).expect("slow");
+    assert_adds_up(&frame);
+    assert!(frame.guest_cpu_ms > 20.0, "{}", frame.guest_cpu_ms);
+}
+
+#[test]
+fn gpu_query_slots_are_read_back_while_frames_are_fast_and_when_none_is_left() {
+    let _on = enabled_session(true);
+    // No frame is slow, so no frame is ever waiting for its GPU line.
+    configure(3_600_000, true);
+    let mock = Arc::new(TimestampTestHost::new(true, 1_000_000_000));
+    let host: Arc<dyn HostGpu> = Arc::clone(&mock) as Arc<dyn HostGpu>;
+    let timer = GpuTimer::new(&host);
+    let dropped = gpu::dropped_spans();
+    let per_frame = 1000u64;
+    let frames_past_the_ring = u64::from(gpu::SPAN_SLOTS) / per_frame + 4;
+    let run_frame = || {
+        let list = host
+            .create_command_list(CommandListKind::Compute)
+            .expect("list");
+        timer.list_created(list, CommandListKind::Compute);
+        host.begin_command_list(list).expect("begin");
+        for _ in 0..per_frame {
+            timer
+                .dispatch(&*host, list, false, || Ok(()))
+                .expect("dispatch");
+        }
+        host.end_command_list(list).expect("end");
+        let ids = [list];
+        let desc = SubmitDesc::new(&ids);
+        timer
+            .submit(&*host, &desc, "direct", || host.submit(&desc))
+            .expect("submit");
+        timer.list_released(list, true);
+        mock.complete_all_fences();
+    };
+
+    for presents in [true, false] {
+        for _ in 0..frames_past_the_ring {
+            run_frame();
+            if presents {
+                on_present();
+            }
+        }
+        assert_eq!(gpu::dropped_spans(), dropped, "presents={presents}");
+    }
+    on_present();
+    let frame = current_frame();
+    run_frame();
+    gpu::harvest_all();
+    let report = gpu::take_frame(frame, true).expect("flushed");
+    assert_eq!(report.spans, per_frame, "{report:?}");
     timer.destroy(&*host);
 }

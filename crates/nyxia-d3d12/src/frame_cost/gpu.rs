@@ -147,9 +147,8 @@ pub(super) fn begin_session() {
     DROPPED.store(0, Ordering::Relaxed);
 }
 
-/// Harvest every live timer, then remove and return `frame` if all of its submissions have
-/// completed (or regardless, when `flush`). `None` while it is still being built or executed.
-pub(super) fn take_frame(frame: u64, flush: bool) -> Option<FrameGpu> {
+/// Read the completed results of every live timer. Never waits.
+pub(super) fn harvest_all() {
     let live: Vec<Arc<GpuTimer>> = {
         let mut timers = lock(timers());
         timers.retain(|t| t.strong_count() > 0);
@@ -158,6 +157,11 @@ pub(super) fn take_frame(frame: u64, flush: bool) -> Option<FrameGpu> {
     for timer in live {
         timer.harvest();
     }
+}
+
+/// Remove and return `frame` if all of its submissions have completed (or regardless, when
+/// `flush`). `None` while it is still being built or executed.
+pub(super) fn take_frame(frame: u64, flush: bool) -> Option<FrameGpu> {
     if !flush && frame >= super::current_frame() {
         return None;
     }
@@ -368,11 +372,11 @@ impl GpuTimer {
         {
             return None;
         }
-        let pool = state.pool.as_mut()?;
-        let Some(slot) = pool.free.pop() else {
+        let Some(slot) = Self::take_slot(host, &mut state) else {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return None;
         };
+        let pool = state.pool.as_mut()?;
         let range = QueryRange::new(pool.heap, slot * 2, 2);
         if host.reset_queries(list, range).is_err()
             || host.write_timestamp(list, pool.heap, slot * 2).is_err()
@@ -523,10 +527,9 @@ impl GpuTimer {
             drop(timing);
             return submit();
         }
-        let Some((heap, address, fence, bracket)) = state
-            .pool
-            .as_mut()
-            .map(|p| (p.heap, p.address, p.fence, p.free.pop()))
+        let bracket = Self::take_slot(host, &mut state);
+        let Some((heap, address, fence)) =
+            state.pool.as_ref().map(|p| (p.heap, p.address, p.fence))
         else {
             drop(state);
             drop(timing);
@@ -593,8 +596,19 @@ impl GpuTimer {
             return;
         };
         let _timing = scope(Category::DiagGpuTiming);
-        let mut state = lock(&self.state);
-        let State { pool, pending, .. } = &mut *state;
+        Self::harvest_locked(&*host, &mut lock(&self.state));
+    }
+
+    /// A free slot, reading back finished ones first when there is none.
+    fn take_slot(host: &dyn HostGpu, state: &mut State) -> Option<u32> {
+        if state.pool.as_ref()?.free.is_empty() {
+            Self::harvest_locked(host, state);
+        }
+        state.pool.as_mut()?.free.pop()
+    }
+
+    fn harvest_locked(host: &dyn HostGpu, state: &mut State) {
+        let State { pool, pending, .. } = state;
         let Some(pool) = pool.as_mut() else {
             return;
         };

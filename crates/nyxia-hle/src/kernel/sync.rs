@@ -85,6 +85,7 @@ impl SrwLockState {
     fn acquire_exclusive(&self) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.writer || g.readers > 0 {
+            let _observed = observe_guest_wait(&[0]);
             g.waiting_writers = g.waiting_writers.saturating_add(1);
             while g.writer || g.readers > 0 {
                 g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
@@ -112,6 +113,7 @@ impl SrwLockState {
 
     fn acquire_shared(&self) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let _observed = (g.writer || g.waiting_writers > 0).then(|| observe_guest_wait(&[0]));
         while g.writer || g.waiting_writers > 0 {
             g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
         }
@@ -167,6 +169,7 @@ impl CondWaiter {
     fn wait_timeout(&self, timeout: Option<Duration>) -> bool {
         let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
         let mut g = self.woken.lock().unwrap_or_else(|e| e.into_inner());
+        let _observed = (!*g).then(|| observe_guest_wait(&[0]));
         while !*g {
             if let Some(dl) = deadline {
                 let now = Instant::now();
@@ -510,7 +513,11 @@ impl KernelContext {
     pub fn enter_critical_section(&self, addr: usize) {
         if addr != 0 {
             let mtx = self.get_or_insert_cs(addr);
-            let _ = mtx.wait();
+            // Only a contended section is a wait; this is called far too often to observe all.
+            if !mtx.try_acquire() {
+                let _observed = observe_guest_wait(&[0]);
+                let _ = mtx.wait();
+            }
         }
     }
 
@@ -806,11 +813,14 @@ impl KernelContext {
         let cmp = unsafe { std::slice::from_raw_parts(compare_address, address_size) };
         let timeout =
             (timeout_ms != INFINITE).then(|| Duration::from_millis(u64::from(timeout_ms)));
+        let observed = observe_guest_wait(&[0]);
         // SAFETY: caller guarantees `address` is readable for `address_size` bytes.
-        let (ok, timed_out, failed) = match unsafe {
+        let waited = unsafe {
             self.address_wait_table
                 .wait_on_address(address, cmp, timeout)
-        } {
+        };
+        drop(observed);
+        let (ok, timed_out, failed) = match waited {
             Ok(WaitResult::Signaled) => {
                 set_last_error(ERROR_SUCCESS);
                 (true, false, false)

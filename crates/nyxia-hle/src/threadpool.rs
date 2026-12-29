@@ -415,6 +415,7 @@ pub extern "win64" fn win64_wait_for_threadpool_work_callbacks(
         state.generation.fetch_add(1, Ordering::AcqRel);
     }
     let mut count = state.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+    let _observed = (*count > 0).then(|| crate::kernel::observe_guest_wait(&[0]));
     while *count > 0 {
         count = state.cv.wait(count).unwrap_or_else(|e| e.into_inner());
     }
@@ -585,6 +586,7 @@ pub extern "win64" fn win64_wait_for_threadpool_timer_callbacks(
         state.generation.fetch_add(1, Ordering::AcqRel);
     }
     let mut count = state.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+    let _observed = (*count > 0).then(|| crate::kernel::observe_guest_wait(&[0]));
     while *count > 0 {
         count = state.cv.wait(count).unwrap_or_else(|e| e.into_inner());
     }
@@ -749,6 +751,7 @@ pub extern "win64" fn win64_wait_for_threadpool_wait_callbacks(
         state.generation.fetch_add(1, Ordering::AcqRel);
     }
     let mut count = state.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+    let _observed = (*count > 0).then(|| crate::kernel::observe_guest_wait(&[0]));
     while *count > 0 {
         count = state.cv.wait(count).unwrap_or_else(|e| e.into_inner());
     }

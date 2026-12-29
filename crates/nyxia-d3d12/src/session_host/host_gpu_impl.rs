@@ -75,6 +75,7 @@ impl HostGpu for SessionHostGpu {
     // ── buffers ─────────────────────────────────────────────────────────────
 
     fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+        let _cost = frame_cost::scope(Category::HostAlloc);
         let id = self.require_inner("create_buffer")?.create_buffer(desc)?;
         self.track_resources(|t| {
             t.insert_buffer(id, desc.size, BufferResidencyKind::Allocated);
@@ -83,6 +84,7 @@ impl HostGpu for SessionHostGpu {
     }
 
     fn destroy_buffer(&self, buffer: BufferId) {
+        let _cost = frame_cost::scope(Category::HostAlloc);
         if let Some(inner) = self.inner_arc() {
             inner.destroy_buffer(buffer);
             self.track_resources(|t| {
@@ -188,6 +190,7 @@ impl HostGpu for SessionHostGpu {
     // ── textures and views ───────────────────────────────────────────────────
 
     fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+        let _cost = frame_cost::scope(Category::HostAlloc);
         let id = self.require_inner("create_texture")?.create_texture(desc)?;
         let estimated_bytes = estimate_texture_bytes(desc);
         self.track_resources(|t| {
@@ -204,6 +207,7 @@ impl HostGpu for SessionHostGpu {
     }
 
     fn destroy_texture(&self, texture: TextureId) {
+        let _cost = frame_cost::scope(Category::HostAlloc);
         if let Some(inner) = self.inner_arc() {
             inner.destroy_texture(texture);
             self.track_resources(|t| {
@@ -860,6 +864,7 @@ impl HostGpu for SessionHostGpu {
     }
 
     fn update_tile_mappings(&self, mappings: &[TileMapping]) -> GpuResult<()> {
+        let _cost = frame_cost::scope(Category::HostAlloc);
         self.require_inner("update_tile_mappings")?
             .update_tile_mappings(mappings)
     }
@@ -1031,6 +1036,7 @@ impl HostGpu for SessionHostGpu {
     }
 
     fn create_heap(&self, desc: &MemoryHeapDesc) -> GpuResult<HeapId> {
+        let _cost = frame_cost::scope(Category::HostAlloc);
         let id = self.require_inner("create_heap")?.create_heap(desc)?;
         self.track_resources(|t| {
             ResourceTracker::insert_sized(
@@ -1046,6 +1052,7 @@ impl HostGpu for SessionHostGpu {
     }
 
     fn destroy_heap(&self, heap: HeapId) {
+        let _cost = frame_cost::scope(Category::HostAlloc);
         if let Some(inner) = self.inner_arc() {
             inner.destroy_heap(heap);
             self.track_resources(|t| {

@@ -709,6 +709,15 @@ fn timestamp_ring_zero_cost_when_disabled_or_unsupported() {
 
 #[test]
 fn every_submission_of_a_replayed_list_is_timed_and_leaks_no_slot() {
+    replayed_dispatch_is_timed(false);
+}
+
+#[test]
+fn every_submission_of_a_replayed_traversal_is_timed() {
+    replayed_dispatch_is_timed(true);
+}
+
+fn replayed_dispatch_is_timed(traversal: bool) {
     use crate::queue::new_command_queue_for_device;
     use crate::resource::UploadTracker;
 
@@ -751,6 +760,7 @@ fn every_submission_of_a_replayed_list_is_timed_and_leaks_no_slot() {
         pipe,
         ComputeSpirvMeta {
             uses_va_translated_bda: true,
+            uses_bvh_software_traversal: traversal,
             va_table_root_param: Some(0),
             ..ComputeSpirvMeta::default()
         },
@@ -804,7 +814,12 @@ fn every_submission_of_a_replayed_list_is_timed_and_leaks_no_slot() {
         raw.complete_all_fences();
     }
     let snapshot = collector.snapshot();
-    assert_eq!(snapshot.builder_dispatches, 5, "{snapshot:?}");
+    let timed = if traversal {
+        snapshot.traversal_dispatches
+    } else {
+        snapshot.builder_dispatches
+    };
+    assert_eq!(timed, 5, "{snapshot:?}");
     assert_eq!(snapshot.dropped_samples, 0, "{snapshot:?}");
 }
 

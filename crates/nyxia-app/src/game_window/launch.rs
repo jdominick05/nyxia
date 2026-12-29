@@ -148,11 +148,15 @@ pub(crate) struct PreStopRtDiagnostics {
     pub(crate) pso_lead_time: Option<crate::boot_summary::PsoLeadTimeSummary>,
 }
 
-fn snapshot_pre_stop_rt_diagnostics() -> PreStopRtDiagnostics {
+/// `read_gpu_counters` copies the BVH counter buffers back and waits for that copy, which only
+/// the end of a session may do.
+fn snapshot_pre_stop_rt_diagnostics(read_gpu_counters: bool) -> PreStopRtDiagnostics {
     let rt_snap = nyxia_d3d12::snapshot_global_rt_timestamps();
     let rt_timestamps = (!rt_snap.is_empty() || nyxia_d3d12::rt_timestamps_env_enabled())
         .then(|| crate::boot_summary::RtTimestampsSummary::from_snapshot(&rt_snap));
-    let bvh_telemetry = nyxia_d3d12::snapshot_global_bvh_telemetry()
+    let bvh_telemetry = read_gpu_counters
+        .then(nyxia_d3d12::snapshot_global_bvh_telemetry)
+        .flatten()
         .map(crate::boot_summary::BvhTelemetrySummary::from_snapshot);
     let bvh_val_snap = nyxia_d3d12::snapshot_global_bvh_validation();
     let bvh_validation = (!bvh_val_snap.is_empty() || nyxia_d3d12::rt_diag_validate_env_enabled())
@@ -354,6 +358,24 @@ fn snapshot_pre_stop_launch_metrics_with(
     phase_timers: PhaseTimersSummary,
     rebar_allocator: RebarAllocatorSummary,
 ) -> PreStopLaunchSnapshot {
+    snapshot_launch_metrics(
+        cli_state,
+        started_at,
+        time_to_first_3d,
+        phase_timers,
+        rebar_allocator,
+        true,
+    )
+}
+
+fn snapshot_launch_metrics(
+    cli_state: &CliLaunchState,
+    started_at: std::time::Instant,
+    time_to_first_3d: TimeToFirst3dSummary,
+    phase_timers: PhaseTimersSummary,
+    rebar_allocator: RebarAllocatorSummary,
+    read_gpu_counters: bool,
+) -> PreStopLaunchSnapshot {
     let delta_upload_flush = nyxia_d3d12::trace::snapshot_upload_flush_stats()
         .saturating_sub(cli_state.baseline_upload_flush);
     let delta_resource_memory_profile = nyxia_d3d12::trace::resource_memory_profile_snapshot()
@@ -390,7 +412,7 @@ fn snapshot_pre_stop_launch_metrics_with(
     );
     let fssm = fssm_summary_delta(fssm_emit_counters(), cli_state.baseline_fssm);
     let rt_diagnostics = if cli_state.probe_summary_json.is_some() {
-        snapshot_pre_stop_rt_diagnostics()
+        snapshot_pre_stop_rt_diagnostics(read_gpu_counters)
     } else {
         PreStopRtDiagnostics::default()
     };
@@ -504,20 +526,31 @@ fn running_summary_due(
 
 /// Rewrite `--probe-summary-json` while the session runs: every
 /// [`RUNNING_SUMMARY_INTERVAL`], and at once when the GPU is first reported lost. The write is
-/// atomic, and the final write replaces it.
+/// atomic, and the final write replaces it. Nothing here waits for the GPU.
 pub(crate) fn write_running_launch_summary(win: &mut TitleWindowSession) {
-    let Some(cli_state) = win.launch_cli.as_mut() else {
-        return;
-    };
-    let Some(summary_path) = cli_state.probe_summary_json.clone() else {
-        return;
-    };
+    if let Some(cli_state) = win.launch_cli.as_mut() {
+        write_running_summary(
+            &win.session,
+            cli_state,
+            nyxia_d3d12::frame_cost::device_lost(),
+        );
+    }
+}
+
+pub(crate) fn write_running_summary(
+    session: &crate::runtime::LaunchSession,
+    cli_state: &mut CliLaunchState,
+    device_lost: bool,
+) {
     if cli_state.finalized {
         return;
     }
+    let Some(summary_path) = cli_state.probe_summary_json.clone() else {
+        return;
+    };
     let Some(snapshot) = running_summary_due(
         cli_state.running_summary_at.elapsed(),
-        nyxia_d3d12::frame_cost::device_lost(),
+        device_lost,
         cli_state.fault_summary_written,
     ) else {
         return;
@@ -525,18 +558,24 @@ pub(crate) fn write_running_launch_summary(win: &mut TitleWindowSession) {
     cli_state.running_summary_at = Instant::now();
     cli_state.fault_summary_written |= snapshot == SummarySnapshot::GpuFault;
 
-    let runtime_state = win
-        .session
+    let runtime_state = session
         .state
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .clone();
-    let raw_host_stats = win.session.resource_stats();
+    let raw_host_stats = session.resource_stats();
     let buffer_residency = raw_host_stats
         .map(crate::boot_summary::BufferResidencySummary::from_host_stats)
         .unwrap_or_default();
-    let pre = snapshot_pre_stop_launch_metrics(&win.session, cli_state);
-    let frames_presented = win.session.frame_sink.frame_count();
+    let pre = snapshot_launch_metrics(
+        cli_state,
+        session.session_started_at(),
+        session.time_to_first_3d_snapshot(),
+        session.phase_timers_delta(),
+        session.rebar_allocator_summary(),
+        false,
+    );
+    let frames_presented = session.frame_sink.frame_count();
     let nonblack_outcome = FirstNonBlackFrameDumpOutcome {
         frames_presented,
         ..FirstNonBlackFrameDumpOutcome::default()
@@ -546,7 +585,7 @@ pub(crate) fn write_running_launch_summary(win: &mut TitleWindowSession) {
         ..LateFrameDumpOutcome::default()
     };
     let mut summary = compose_launch_summary(
-        &win.session,
+        session,
         cli_state,
         &pre,
         LaunchEnd {
@@ -956,6 +995,51 @@ mod tests {
             summary.bvh_traversal_validate,
             expected_rt.bvh_traversal_validate
         );
+    }
+
+    #[test]
+    fn a_running_session_leaves_a_summary_at_once_on_device_loss_and_not_after_the_final_one() {
+        let _lock = LAUNCH_PRE_STOP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir =
+            std::env::temp_dir().join(format!("nyxia-running-summary-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("summary.json");
+        let session = crate::runtime::tests::empty_test_launch_session();
+        let req = LaunchRequest {
+            path: PathBuf::from("dummy.xex"),
+            entry: None,
+            device: None,
+            validation: false,
+            fullscreen: false,
+            timeout_ms: None,
+            trace_hle: false,
+            probe_summary_json: Some(path.clone()),
+            dump_first_nonblack_frame: None,
+            dump_last_frame: None,
+            dump_frame_at: Vec::new(),
+        };
+        let mut cli = CliLaunchState::from_request(&req, Arc::clone(&session.frame_sink));
+
+        write_running_summary(&session, &mut cli, false);
+        assert!(!path.exists(), "not due yet");
+
+        write_running_summary(&session, &mut cli, true);
+        let text = std::fs::read_to_string(&path).expect("written at once");
+        let value: serde_json::Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(value["status"], "RUNNING");
+        assert!(value["gpu_milestones"].is_object(), "{value}");
+
+        std::fs::remove_file(&path).expect("remove");
+        write_running_summary(&session, &mut cli, true);
+        assert!(!path.exists(), "one fault summary");
+
+        cli.finalized = true;
+        cli.running_summary_at = Instant::now() - RUNNING_SUMMARY_INTERVAL;
+        write_running_summary(&session, &mut cli, false);
+        assert!(!path.exists(), "the final summary is not overwritten");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

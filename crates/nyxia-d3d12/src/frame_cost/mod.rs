@@ -63,6 +63,7 @@ categories! {
     PipelineCreate => "pipeline_create",
     PipelineWait => "pipeline_wait",
     PsoCreate => "pso_create",
+    HostAlloc => "host_alloc",
     GpuWait => "gpu_wait",
     GuestWaitGpu => "guest_wait_gpu",
     GuestWait => "guest_wait",
@@ -135,11 +136,16 @@ fn cycles_at(category: Category) -> u64 {
     }
 }
 
-/// CPU cycles a scope used between two readings `elapsed_ns` apart.
-fn cycles_used(category: Category, start: u64, end: u64, elapsed_ns: u64) -> u64 {
-    match category.clock() {
-        Clock::Measured => end.saturating_sub(start),
-        Clock::AllCpu => (elapsed_ns as f64 * cpu_clock::cycles_per_ms() / 1e6) as u64,
+/// CPU cycles `open` used up to `now`, nested scopes included: they were `child_ns` long and
+/// used `child_cycles`. An estimate covers only the scope's own time, so a wait nested in
+/// recording is not counted as CPU.
+fn cycles_used(open: &Open, end: u64, elapsed_ns: u64, child_ns: u64, child_cycles: u64) -> u64 {
+    match open.category.clock() {
+        Clock::Measured => end.saturating_sub(open.cycles),
+        Clock::AllCpu => {
+            let own = elapsed_ns.saturating_sub(child_ns) as f64;
+            child_cycles.saturating_add((own * cpu_clock::cycles_per_ms() / 1e6) as u64)
+        }
         Clock::OffCpu => 0,
     }
 }
@@ -226,9 +232,9 @@ impl ThreadState {
         for i in (0..self.stack.len()).rev() {
             let open = self.stack[i];
             let elapsed = nanos(now.saturating_duration_since(open.start));
-            let used = cycles_used(open.category, open.cycles, cycles, elapsed);
             let children = open.child_ns.saturating_add(inner_ns);
             let child_cycles = open.child_cycles.saturating_add(inner_cycles);
+            let used = cycles_used(&open, cycles, elapsed, children, child_cycles);
             self.credit(
                 open.category,
                 elapsed.saturating_sub(children),
@@ -366,7 +372,7 @@ impl Drop for Scope {
             };
             let elapsed = nanos(now.saturating_duration_since(open.start));
             let end = cycles_at(open.category);
-            let used = cycles_used(open.category, open.cycles, end, elapsed);
+            let used = cycles_used(&open, end, elapsed, open.child_ns, open.child_cycles);
             state.credit(
                 open.category,
                 elapsed.saturating_sub(open.child_ns),
@@ -805,6 +811,8 @@ pub(crate) fn on_present() {
 
 /// Print the GPU line of each slow frame whose submissions have all completed.
 fn report_gpu_frames(flush: bool) {
+    // Every time, not only when a slow frame waits: unread results keep their slots.
+    gpu::harvest_all();
     let waiting = lock(session()).awaiting_gpu.clone();
     for frame in waiting {
         let Some(report) = gpu::take_frame(frame, flush) else {

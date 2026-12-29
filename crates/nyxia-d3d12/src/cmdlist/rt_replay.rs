@@ -50,6 +50,11 @@ impl<'a> ReplayRtTimer<'a> {
             self.marked = Some(tag.clone());
             return None;
         }
+        // A marker whose dispatch was never recorded must not time another pipeline's.
+        if matches!(op, ReplayOp::BindComputePipeline(..)) {
+            self.marked = None;
+            return None;
+        }
         if !matches!(
             op,
             ReplayOp::Dispatch(_) | ReplayOp::DispatchIndirect(_) | ReplayOp::DispatchIndirectEx(_)

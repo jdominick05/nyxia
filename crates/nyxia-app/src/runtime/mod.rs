@@ -9,7 +9,7 @@ mod rebar;
 mod session;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[allow(unused_imports)]
 pub use homebrew::{DEMO_HEIGHT, DEMO_WIDTH, build_homebrew_compute_nyxs, build_homebrew_guest_pe};

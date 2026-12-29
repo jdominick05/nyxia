@@ -5060,7 +5060,7 @@ fn tracked_presenter_host_forwards_signal_fence_and_fails_closed_after_shutdown(
     assert!(dropped.load(Ordering::Acquire));
 }
 
-fn empty_test_launch_session() -> LaunchSession {
+pub(crate) fn empty_test_launch_session() -> LaunchSession {
     LaunchSession {
         title_name: "HUD Telemetry Test".to_string(),
         locked_save_slot_id: None,
