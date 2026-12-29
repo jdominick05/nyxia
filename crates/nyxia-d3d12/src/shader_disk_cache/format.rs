@@ -3,9 +3,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::shader::TRANSLATOR_BUCKET_COUNT;
 #[cfg(doc)]
 use crate::shader::{InlineStaticSampler, ParamWidthsSpec, ShaderCache};
+use crate::shader::{TRANSLATOR_BUCKET_COUNT, TranslatorBucket};
 
 use super::SHADER_CACHE_BUCKET_FINGERPRINTS;
 
