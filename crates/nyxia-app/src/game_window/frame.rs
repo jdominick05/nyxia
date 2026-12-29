@@ -645,6 +645,13 @@ pub fn show_launch_viewports(
                 compilation_pill_pre.is_some(),
                 toast_active_pre,
             );
+            // The window texture holds whatever was read back last. With the menu open and no
+            // game picture coming, that is an old frame, which must not show behind the menu.
+            if pre_gate.status == crate::native_surface::NativePresentStatus::MenuWithoutGameFrame
+                && win.texture.take().is_some()
+            {
+                vp_ctx.request_repaint();
+            }
 
             // Attach the Win32 child surface if needed and query its current physical extent so
             // the unified GPU overlay compositor tessellates in exact swapchain pixels.

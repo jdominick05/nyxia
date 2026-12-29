@@ -73,6 +73,9 @@ pub(crate) struct SlowFrameSummary {
     pub(crate) uploads: UploadCopySummary,
     #[serde(default)]
     pub(crate) upload_spare_bytes: u64,
+    /// Hard page faults of the whole process during the frame.
+    #[serde(default)]
+    pub(crate) hard_faults: u64,
     pub(crate) present_thread_changed: bool,
     pub(crate) context: String,
     /// Why this frame was copied back to the CPU, when it was.
@@ -109,6 +112,12 @@ pub(crate) struct FrameCostSummary {
     /// Frames copied back to the CPU, by reason; empty when none was.
     #[serde(default)]
     pub(crate) readback: std::collections::BTreeMap<String, ReadbackSummary>,
+    /// Hard page faults of the process since the session began, where the OS gives the count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) hard_faults: Option<u64>,
+    /// Hard page faults during slow frames.
+    #[serde(default)]
+    pub(crate) slow_frames_hard_faults: u64,
     pub(crate) worst: Vec<SlowFrameSummary>,
     /// Texture upload copies of all frames.
     #[serde(default)]
@@ -175,6 +184,7 @@ fn slow_frame(f: &SlowFrame) -> SlowFrameSummary {
         shadow_mb_hashed: f.shadow_mb_hashed,
         uploads: upload_copies(f.uploads),
         upload_spare_bytes: f.upload_spare_bytes,
+        hard_faults: f.hard_faults,
         present_thread_changed: f.thread_moved,
         context: f.context.clone(),
         readback_reason: f.readback.map(str::to_string),
@@ -216,6 +226,8 @@ impl FrameCostSummary {
                     )
                 })
                 .collect(),
+            hard_faults: s.hard_faults,
+            slow_frames_hard_faults: s.slow_hard_faults,
             worst: s.worst.iter().map(slow_frame).collect(),
             uploads: upload_copies(s.uploads),
         }
