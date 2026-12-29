@@ -78,7 +78,7 @@
 
 | Component | Recommended |
 |---|---|
-| **Operating System** | **Windows 10/11** (64-bit) or **Linux** (64-bit, Ubuntu 24.04+ / SteamOS) · *macOS & mobile planned* |
+| **Operating System** | **Windows 10/11** (64-bit) or **Linux** (64-bit, Ubuntu 24.04+ / SteamOS; kernel **6.7+** recommended for `userfaultfd` + `PAGEMAP_SCAN` dirty-page tracking, older kernels fall back cleanly) · *macOS & mobile planned* |
 | **CPU** | Modern 64-bit processor with AVX2 (x86-64) or ARMv8.2+ |
 | **GPU (Vulkan 1.3)** | **Tier 1:** AMD Radeon RX 6000 / 7000 / 9000 series · **Tier 2:** NVIDIA GTX 16 / RTX 20-series+ or Intel Arc |
 | **Memory & Storage** | 16 GB+ RAM · NVMe SSD strongly recommended for streaming large titles |
