@@ -1,6 +1,7 @@
 //! Xbox-origin extended device slots and `ID3D12DeviceX` handlers.
 
 mod commands;
+mod committed;
 mod frame_events;
 mod pipelines;
 mod resources;
@@ -16,6 +17,7 @@ pub(crate) use resources::{
 };
 
 pub(super) use commands::{dev_xbox_create_command_list_x, dev_xbox_create_command_queue_x};
+pub(super) use committed::dev_xbox_committed_resource_slot76;
 #[allow(unused_imports)]
 pub(super) use frame_events::allocate_frame_pipeline_token;
 pub(super) use frame_events::{dev_xbox_schedule_frame_event_x, dev_xbox_set_frame_interval_x};

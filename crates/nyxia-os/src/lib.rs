@@ -4,6 +4,7 @@
 //! crates remain strictly platform-independent while allowing Windows-first
 //! shipping and Linux (`ubuntu-24.04`) verification.
 
+pub mod access;
 pub mod audio;
 pub mod clock;
 pub mod error;
