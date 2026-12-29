@@ -549,7 +549,12 @@ fn xbox_inline_srv_x_uploads_dirty_refreshes_and_cleans_up_on_drop() {
         },
         S_OK
     );
-    assert_eq!(trace.inline_meta.unwrap().uploaded, 4);
+    // Listed, and sent before the title's next submission.
+    assert!(trace.inline_meta.unwrap().uploaded > 0);
+    assert!(host.ops.lock().unwrap().b2t_copies.is_empty());
+    dev.state
+        .upload_tracker
+        .flush_first_uploads(&dev.state.host);
     assert_eq!(
         host.ops.lock().unwrap().b2t_copies,
         vec![(1, vec![0xAA, 0xBB, 0xCC, 0xDD])]

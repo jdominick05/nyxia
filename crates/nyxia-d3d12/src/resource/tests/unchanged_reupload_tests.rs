@@ -139,7 +139,10 @@ fn a_second_reference_before_a_submission_is_compared_at_that_submission() {
     tracker.flush_all_mapped().unwrap();
     f.guest[0] = 4;
     assert!(tracker.upload_on_reference(&f.host, &f.backing) > 0);
+    let before = f.mock.submissions();
+    tracker.flush_first_uploads(&f.host);
     let submits = f.mock.submissions();
+    assert_eq!(submits, before + 1);
 
     // The title writes between two descriptors of one submission.
     f.guest[0] = 2;
@@ -354,14 +357,16 @@ fn a_texture_unreadable_at_its_descriptor_is_counted_and_counted_again_when_read
 fn an_upload_that_fails_is_counted_and_fails_no_submission() {
     let mut f = tiled_uav_texture();
     let tracker = UploadTracker::with_host_and_dirty_page_tracker(&f.host, None);
-    // Its first content is there, so that a reference compares at once and not in a batch.
+    // Its first content is there, so that a reference compares before it lists.
     assert!(f.backing.upload_dirty_subresources(&f.host).unwrap() > 0);
     f.guest[0] = 2;
     // The host refuses a copy into a texture it no longer has.
     f.host.destroy_texture(f.backing.tex_id);
     let submits = f.mock.submissions();
 
-    assert_eq!(tracker.upload_on_reference(&f.host, &f.backing), 0);
+    assert!(tracker.upload_on_reference(&f.host, &f.backing) > 0);
+    assert_eq!(f.telemetry.snapshot().reupload_failed, 0);
+    tracker.flush_first_uploads(&f.host);
     assert_eq!(f.telemetry.snapshot().reupload_failed, 1);
 
     // The comparison put off to the submission fails too, and the submission goes on.

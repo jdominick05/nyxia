@@ -1,5 +1,7 @@
 //! Unit tests for `resource`.
 
+mod reference_upload_tests;
+mod staging_submit_tests;
 mod subresource_and_depth_tests;
 mod upload_bucket_tests;
 mod upload_tests;
@@ -58,6 +60,12 @@ struct RecordingState {
     fail_next_create_buffer: bool,
     fail_next_map: bool,
     fail_next_submit: bool,
+    /// The lists and the signal value of every submission, in the order they arrived.
+    submit_log: Vec<(Vec<CommandListId>, Option<u64>)>,
+    /// The list and the texture of every copy from a buffer into a texture.
+    texture_copies: Vec<(CommandListId, TextureId)>,
+    /// While a test holds this, a submission that arrived does not return.
+    submit_hold: Option<Arc<Mutex<()>>>,
 }
 
 struct RecordingHost {
@@ -233,11 +241,9 @@ impl HostGpu for RecordingHost {
         mapped.read(0, &mut data)?;
         self.inner.unmap_buffer(mapped);
         self.inner.copy_buffer_to_texture(list, copy)?;
-        self.state
-            .lock()
-            .unwrap()
-            .captured_copies
-            .push((*copy, data));
+        let mut st = self.state.lock().unwrap();
+        st.texture_copies.push((list, copy.texture.texture));
+        st.captured_copies.push((*copy, data));
         Ok(())
     }
     fn copy_texture_to_buffer(
@@ -347,11 +353,19 @@ impl HostGpu for RecordingHost {
     fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
         let mut st = self.state.lock().unwrap();
         st.submit_count += 1;
+        st.submit_log.push((
+            desc.command_lists.to_vec(),
+            desc.signal.map(|signal| signal.value),
+        ));
         if st.fail_next_submit {
             st.fail_next_submit = false;
             return Err(GpuError::DeviceLost);
         }
+        let hold = st.submit_hold.clone();
         drop(st);
+        if let Some(hold) = hold {
+            drop(hold.lock().unwrap_or_else(|p| p.into_inner()));
+        }
         self.inner.submit(desc)
     }
     fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {

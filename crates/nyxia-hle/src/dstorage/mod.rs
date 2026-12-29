@@ -5,6 +5,7 @@
 mod abi;
 mod execute;
 mod exports;
+mod observe;
 mod queue;
 mod telemetry;
 mod worker;
@@ -35,6 +36,7 @@ pub use self::exports::{
     register_dstorage_exports, win64_dstorage_get_factory, win64_dstorage_set_configuration,
     win64_xcrdapi_dstorage_get_factory,
 };
+pub use self::observe::{DStorageWorkObserver, set_dstorage_work_observer};
 pub use self::telemetry::{
     DSTORAGE_BCPACK_DISTINCT_DST_CAP, DSTORAGE_BCPACK_MODE_COUNT, DStorageDecompressKind,
     DStoragePhaseTimerSnapshot, DStoragePhaseTimers, DStoragePhaseTimersSnapshot,

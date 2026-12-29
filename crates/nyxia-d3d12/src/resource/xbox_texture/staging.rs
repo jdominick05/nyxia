@@ -1,5 +1,6 @@
 //! Shared timeline-fence staging buffer pool and asynchronous reaper for Xbox texture uploads.
 
+use crate::frame_cost;
 use crate::mem_ledger::BaselineCounters;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, TryLockError, Weak};
@@ -7,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use gantry_host_api::command::SubmitDesc;
 use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass};
-use gantry_host_api::{BufferId, CommandListId, FenceId, GpuResult, HostGpu};
+use gantry_host_api::{BufferId, CommandListId, FenceId, GpuError, GpuResult, HostGpu};
 
 /// Maximum number of reusable completed staging buffers retained in [`XboxTextureStagingReaper`].
 pub(crate) const MAX_POOLED_STAGING_BUFFERS: usize = 16;
@@ -83,11 +84,22 @@ pub(crate) struct XboxTextureStagingReaper {
     state: Mutex<ReaperState>,
     /// CPU baseline bytes of the backings attached to this reaper (memory ledger).
     baselines: Arc<BaselineCounters>,
+    /// Held from reading the next signal value until that submission is retired. The values of a
+    /// timeline fence must reach the queue in increasing order, and a buffer must not count as
+    /// done before the copy out of it has run. `state` is not held across the submission, so
+    /// taking and reaping buffers never waits for the queue.
+    ///
+    /// Taken after a backing's upload state and before `state`.
+    submit_order: Mutex<()>,
     /// Held from the moment first uploads leave their list until they are submitted.
     first_uploads: Mutex<()>,
 }
 
 impl XboxTextureStagingReaper {
+    fn lock_submit_order(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.submit_order.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     /// Whoever holds this knows that no first upload is between its list and the queue.
     pub(crate) fn first_upload_order(&self) -> std::sync::MutexGuard<'_, ()> {
         self.first_uploads.lock().unwrap_or_else(|p| p.into_inner())
@@ -103,6 +115,7 @@ impl XboxTextureStagingReaper {
                 ..ReaperState::default()
             }),
             baselines: Arc::default(),
+            submit_order: Mutex::new(()),
             first_uploads: Mutex::new(()),
         }
     }
@@ -124,6 +137,7 @@ impl XboxTextureStagingReaper {
                 ..ReaperState::default()
             }),
             baselines: Arc::default(),
+            submit_order: Mutex::new(()),
             first_uploads: Mutex::new(()),
         }
     }
@@ -136,6 +150,7 @@ impl XboxTextureStagingReaper {
             shared: false,
             state: Mutex::new(ReaperState::default()),
             baselines: Arc::default(),
+            submit_order: Mutex::new(()),
             first_uploads: Mutex::new(()),
         }
     }
@@ -215,8 +230,8 @@ impl XboxTextureStagingReaper {
     /// bounded reusable staging pool (destroying overflow or oversized buffers).
     ///
     /// Uses `try_lock()` end-to-end so render-thread callers (`UploadTracker::flush_all_mapped`)
-    /// never block behind a concurrent background upload holding the reaper lock across
-    /// `HostGpu::submit`. Skipping on `WouldBlock` is safe because the next flush or upload reaps.
+    /// never block behind another thread in the reaper. Skipping on `WouldBlock` is safe because
+    /// the next flush or upload reaps.
     pub(crate) fn reap_completed(&self) {
         self.release_idle_pool();
         let (host, fence) = {
@@ -473,21 +488,25 @@ impl XboxTextureStagingReaper {
         staging_capacity: u64,
     ) -> GpuResult<Option<u64>> {
         let submit_outcome = {
-            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if st.closed || st.is_drained || st.fence != Some(fence) {
-                None
-            } else {
-                let ticket = st.next_fence_value;
-                let res = host.submit(&SubmitDesc::new(&[cmd]).signalling(fence, ticket));
-                if res.is_ok() {
-                    st.next_fence_value = ticket.saturating_add(1);
-                    st.last_submitted_value = ticket;
-                    st.pending_staging
-                        .push((ticket, staging_id, staging_capacity));
-                    st.pending_bytes = st.pending_bytes.saturating_add(staging_capacity);
-                }
-                Some(res.map(|()| ticket))
-            }
+            let _order = {
+                let _cost = frame_cost::scope(frame_cost::Category::TextureSubmitWait);
+                self.lock_submit_order()
+            };
+            let ticket = {
+                let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                (!st.closed && !st.is_drained && st.fence == Some(fence))
+                    .then_some(st.next_fence_value)
+            };
+            ticket.map(|ticket| {
+                host.submit(&SubmitDesc::new(&[cmd]).signalling(fence, ticket))?;
+                let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                st.next_fence_value = ticket.saturating_add(1);
+                st.last_submitted_value = ticket;
+                st.pending_staging
+                    .push((ticket, staging_id, staging_capacity));
+                st.pending_bytes = st.pending_bytes.saturating_add(staging_capacity);
+                Ok::<_, GpuError>(ticket)
+            })
         };
         // VkHost timeline-retires command lists automatically; destroy immediately after submit.
         host.destroy_command_list(cmd);
@@ -545,6 +564,8 @@ impl XboxTextureStagingReaper {
     /// failure.
     pub(crate) fn reap_and_wait_all(&self, host: &dyn HostGpu) -> bool {
         let (fence, target, already_done) = {
+            // A submission in progress is waited for too.
+            let _order = self.lock_submit_order();
             let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if st.is_drained {
                 return true;
@@ -598,6 +619,8 @@ impl XboxTextureStagingReaper {
     /// pooled buffers and fence alive) if waiting fails.
     pub(crate) fn drain_and_destroy(&self, host: &dyn HostGpu) -> bool {
         let (fence, target, already_done) = {
+            // A submission in progress is retired first; later ones find the reaper closed.
+            let _order = self.lock_submit_order();
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             st.closed = true;
             if st.is_drained {
