@@ -1,7 +1,7 @@
 //! Diagnostic (`NYXIA_RT_DIAG_VALIDATE=1`): CPU writes found far into a shadow range.
 //!
-//! Counts the changed pages the coherent reconcile finds [`PAST_BYTES`] or more past the start of
-//! their range. A shadow that watched only the first [`PAST_BYTES`] of each range lost every one
+//! Counts the changed pages the coherent reconcile finds `PAST_BYTES` or more past the start of
+//! their range. A shadow that watched only the first `PAST_BYTES` of each range lost every one
 //! of them, so a run with a count of zero shows that such a limit cost it nothing.
 
 use std::sync::Mutex;
