@@ -468,10 +468,9 @@ unsafe extern "win64" fn xasync_provider_begin(
             buffer: std::ptr::null_mut(),
             context: ctx,
         };
-        let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
         // SAFETY: caller supplied a valid `XAsyncProviderCallback` pointer.
         let cb: XAsyncProviderCallback = unsafe { std::mem::transmute(provider) };
-        let hr = unsafe { cb(XASYNC_OP_BEGIN, &data) };
+        let hr = call_guest(|| unsafe { cb(XASYNC_OP_BEGIN, &data) });
         if hr < 0 {
             // SAFETY: match reference `XAsyncBegin`: complete block with failure and return `S_OK`.
             unsafe { complete_async_block_with_size(block, hr, Vec::new(), 0) };
@@ -1114,6 +1113,12 @@ mod tests {
             );
             win64_xtask_queue_close_handle(queue);
             misuses
+        }
+
+        #[test]
+        fn a_provider_that_fails_to_begin_completes_with_the_host_tls() {
+            let fail = std::ptr::dangling_mut::<c_void>();
+            assert_eq!(misuses_of(fail, |_| {}), 0);
         }
 
         #[test]
