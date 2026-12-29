@@ -941,6 +941,7 @@ unsafe extern "win64" fn stub_copy_tiles(
 
 nyxia_guest_fn! {
 unsafe extern "win64" fn stub_execute_bundle(_this: *mut c_void, _command_list: *mut c_void) {
+    crate::trace::record_execute_bundle_call();
     crate::trace::trace_cmdlist_stub_execute_bundle();
 }
 }

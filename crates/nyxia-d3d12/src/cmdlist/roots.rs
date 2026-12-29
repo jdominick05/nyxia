@@ -2,7 +2,9 @@
 
 use crate::heap::decode_gpu_handle;
 use crate::root_sig::{ID3D12RootSignature, RootParamMeta};
-use crate::trace::trace_va_translate_miss_with_span;
+use crate::trace::{
+    RootConstantShortfall, record_root_constant_shortfall, trace_va_translate_miss_with_span,
+};
 use crate::types::{
     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
     D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_GPU_VIRTUAL_ADDRESS,
@@ -12,7 +14,7 @@ use gantry_host_api::descriptor::{DescriptorKind, DescriptorRange};
 use gantry_host_api::pipeline::TableRange;
 use std::ffi::c_void;
 use std::mem::{align_of, size_of};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use super::ID3D12GraphicsCommandList;
 use super::recording::{BoundTable, PhaseRootState, ReplayOp};
@@ -457,10 +459,10 @@ pub(super) unsafe fn ffi_array<'a, T>(
 enum RootConstantSource<'a> {
     /// One or more owned words (singular setters).
     Words(&'a [u32]),
-    /// Guest pointer to `count` readable 32-bit words (plural setters).
+    /// Guest pointer to `count` readable 32-bit words (plural setters), at any alignment.
     ///
     /// The pointer is never dereferenced until the root parameter metadata and the
-    /// destination range have been validated.
+    /// destination range have been validated, and no further than the words that fit.
     GuestArray { ptr: *const u32, count: u32 },
 }
 
@@ -472,19 +474,19 @@ impl RootConstantSource<'_> {
         }
     }
 
-    /// Copy the source words only after the caller has validated the root parameter and bounds.
-    fn read_words(&self) -> Option<Vec<u32>> {
+    /// Copy the first `fit` source words, after the caller has validated the root parameter.
+    /// `fit` is at most [`Self::word_count`].
+    fn read_words(&self, fit: usize) -> Option<Vec<u32>> {
         match self {
-            RootConstantSource::Words(words) => Some(words.to_vec()),
-            RootConstantSource::GuestArray { ptr, count } => {
-                if ptr.is_null() || !(*ptr as usize).is_multiple_of(align_of::<u32>()) {
+            RootConstantSource::Words(words) => words.get(..fit).map(<[u32]>::to_vec),
+            RootConstantSource::GuestArray { ptr, .. } => {
+                if ptr.is_null() {
                     return None;
                 }
-                let count = *count as usize;
-                let mut words = Vec::with_capacity(count);
-                for index in 0..count {
-                    // SAFETY: Wrappers reject null/misaligned pointers/counts, and the caller
-                    // bounds `count` by the validated root-parameter dword count before reading.
+                let mut words = Vec::with_capacity(fit);
+                for index in 0..fit {
+                    // SAFETY: The guest declares `count >= fit` readable words at `ptr`, and
+                    // `fit` is bounded by the validated root-parameter dword count.
                     words.push(unsafe { ptr.add(index).read_unaligned() });
                 }
                 Some(words)
@@ -493,11 +495,59 @@ impl RootConstantSource<'_> {
     }
 }
 
+/// Distinct short calls named in the log. Every call is counted, named or not.
+const MAX_SHORT_CONSTANT_LINES: usize = 64;
+
+/// Count a call that wrote fewer words than it carried, and name each distinct shape once.
+fn note_short_constants(
+    why: RootConstantShortfall,
+    is_compute: bool,
+    param_index: u32,
+    param_dwords: u32,
+    dest_offset: u32,
+    count: usize,
+) {
+    record_root_constant_shortfall(why);
+    static SEEN: Mutex<Vec<(&str, bool, u32, u32, u32, usize)>> = Mutex::new(Vec::new());
+    let reason = match why {
+        RootConstantShortfall::Truncated => "truncated",
+        RootConstantShortfall::NoRootSignature => "no_root_signature",
+        RootConstantShortfall::NoParameter => "no_parameter",
+        RootConstantShortfall::ParameterSize => "parameter_size",
+        RootConstantShortfall::Empty => "empty",
+        RootConstantShortfall::OffsetPastEnd => "offset_past_end",
+        RootConstantShortfall::NullSource => "null_source",
+    };
+    let call = (
+        reason,
+        is_compute,
+        param_index,
+        param_dwords,
+        dest_offset,
+        count,
+    );
+    let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
+    if seen.len() >= MAX_SHORT_CONSTANT_LINES || seen.contains(&call) {
+        return;
+    }
+    seen.push(call);
+    let bind = if is_compute { "compute" } else { "graphics" };
+    eprintln!(
+        "[nyxia-d3d12] root_constants_short reason={reason} bind={bind} param={param_index} \
+         param_dwords={param_dwords} offset={dest_offset} count={count}"
+    );
+}
+
 /// Validate and record inline 32-bit root constants.
 ///
-/// Missing/wrong-type/out-of-range parameters, overflows, out-of-bounds offsets/counts, and
-/// invalid guest source arrays return before any shadow allocation/mutation or host call
-/// (whole-call no-op). The shadow is sized only from validated root-parameter metadata.
+/// A call may carry more words than its parameter holds. The public contract does not define
+/// such a call, and it happens with a source struct that the compiler padded to a multiple of
+/// eight bytes. The words that fit are written, so the shader sees every constant it declares,
+/// and the rest are left out: they never reach another parameter.
+///
+/// A call that can write nothing returns before any shadow allocation or host call. Every
+/// call that writes less than it carried is counted by reason. The shadow is sized only from
+/// validated root-parameter metadata.
 fn record_root_constants(
     obj: &ID3D12GraphicsCommandList,
     is_compute: bool,
@@ -515,28 +565,46 @@ fn record_root_constants(
     } else {
         &mut rec.graphics_root
     };
-    let Some(RootParamMeta::Constants { dword_count, .. }) = phase.params.get(param_index as usize)
-    else {
-        return;
+    let count = source.word_count();
+    let short = |why, param_dwords| {
+        note_short_constants(
+            why,
+            is_compute,
+            param_index,
+            param_dwords,
+            dest_offset,
+            count,
+        )
     };
-    let expected = *dword_count as usize;
+    let Some(&RootParamMeta::Constants { dword_count, .. }) =
+        phase.params.get(param_index as usize)
+    else {
+        let why = if phase.bound {
+            RootConstantShortfall::NoParameter
+        } else {
+            RootConstantShortfall::NoRootSignature
+        };
+        return short(why, 0);
+    };
+    let expected = dword_count as usize;
     let max_dwords = obj.state.host.features().max_root_constants_dwords as usize;
     if expected == 0 || expected > max_dwords || expected > MAX_ROOT_CONSTANTS_DWORDS as usize {
-        return;
+        return short(RootConstantShortfall::ParameterSize, dword_count);
     }
-    let count = source.word_count();
     if count == 0 {
-        return;
+        return short(RootConstantShortfall::Empty, dword_count);
     }
-    let Some(needed) = (dest_offset as usize).checked_add(count) else {
-        return;
-    };
-    if needed > expected {
-        return;
+    let offset = dest_offset as usize;
+    if offset >= expected {
+        return short(RootConstantShortfall::OffsetPastEnd, dword_count);
     }
-    let Some(words) = source.read_words() else {
-        return;
+    let fit = count.min(expected - offset);
+    let Some(words) = source.read_words(fit) else {
+        return short(RootConstantShortfall::NullSource, dword_count);
     };
+    if fit < count {
+        short(RootConstantShortfall::Truncated, dword_count);
+    }
     let shadow = phase
         .constants
         .entry(param_index)
@@ -545,7 +613,7 @@ fn record_root_constants(
     if shadow.len() != expected {
         shadow.resize(expected, 0);
     }
-    let Some(target) = shadow.get_mut(dest_offset as usize..needed) else {
+    let Some(target) = shadow.get_mut(offset..offset + fit) else {
         return;
     };
     target.copy_from_slice(&words);
@@ -606,12 +674,6 @@ pub(super) unsafe extern "win64" fn cmd_set_compute_root_32bit_constants(
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
         return;
     };
-    if num_32bit_values == 0 || src_data.is_null() {
-        return;
-    }
-    if !(src_data as usize).is_multiple_of(align_of::<u32>()) {
-        return;
-    }
     record_root_constants(
         obj,
         true,
@@ -637,12 +699,6 @@ pub(super) unsafe extern "win64" fn cmd_set_graphics_root_32bit_constants(
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
         return;
     };
-    if num_32bit_values == 0 || src_data.is_null() {
-        return;
-    }
-    if !(src_data as usize).is_multiple_of(align_of::<u32>()) {
-        return;
-    }
     record_root_constants(
         obj,
         false,
