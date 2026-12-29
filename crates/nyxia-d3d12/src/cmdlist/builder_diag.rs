@@ -8,6 +8,9 @@
 //! not a software traversal, so other passes of that class are counted too, and their constants
 //! need not be addresses at all.
 //!
+//! Dispatches are counted as they are recorded, whether or not their list is ever submitted;
+//! none is counted once a requested exit has stopped submissions.
+//!
 //! Lines are local logs; unlike most diagnostics here they carry the guest address.
 
 use std::cell::Cell;
@@ -207,7 +210,7 @@ impl BuilderCases {
         self.totals_printed = Some((Instant::now(), self.dispatches));
         let [zero, buffer, guest, unmapped, other] = self.by_state;
         Some(format!(
-            "[nyxia-rt-validate] builder_dispatch_totals dispatches={} missing={} first_address_zero={zero} unmapped={unmapped} buffer={buffer} guest={guest} not_an_address={other} cpu_read_arguments={} cases={}",
+            "[nyxia-rt-validate] builder_dispatch_totals recorded={} missing={} first_address_zero={zero} unmapped={unmapped} buffer={buffer} guest={guest} not_an_address={other} cpu_read_arguments={} cases={}",
             self.dispatches,
             self.missing,
             self.cpu_read_arguments,
@@ -279,7 +282,7 @@ fn address_state(obj: &ID3D12GraphicsCommandList, address: u64) -> AddressState 
     }
 }
 
-/// Count a compute dispatch that is about to be recorded, if it is a builder pass and
+/// Count a compute dispatch that is being recorded, if it is a builder pass and
 /// `NYXIA_RT_DIAG_VALIDATE=1`. `groups` is `None` when the GPU reads them.
 pub(super) fn note_builder_dispatch(
     obj: &ID3D12GraphicsCommandList,
@@ -288,6 +291,7 @@ pub(super) fn note_builder_dispatch(
     groups: Option<[u32; 3]>,
 ) {
     if !obj.state.rt_control.diag_validate_enabled()
+        || crate::exports::current_context_is_quiet_exit()
         || !rec.compute_pso_uses_va_translated_bda
         || rec.compute_pso_uses_bvh_software_traversal
     {
@@ -370,7 +374,7 @@ mod tests {
         assert_eq!(
             cases.totals(true).as_deref(),
             Some(
-                "[nyxia-rt-validate] builder_dispatch_totals dispatches=4 missing=3 first_address_zero=3 unmapped=0 buffer=1 guest=0 not_an_address=0 cpu_read_arguments=1 cases=2"
+                "[nyxia-rt-validate] builder_dispatch_totals recorded=4 missing=3 first_address_zero=3 unmapped=0 buffer=1 guest=0 not_an_address=0 cpu_read_arguments=1 cases=2"
             )
         );
         assert!(cases.totals(false).is_none(), "nothing new to say");
