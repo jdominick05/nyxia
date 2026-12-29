@@ -1,18 +1,21 @@
-//! Fences after a requested exit has closed the session: `ID3D12Fence` has no frame sink of its
-//! own and reads the process-wide runtime context, so these tests run in their own binary.
+//! Fences and command lists after a requested exit has closed the session: they have no frame
+//! sink of their own and read the process-wide runtime context, so this runs in its own binary.
 
 use std::sync::Arc;
 
 use gantry_host_api::HostGpu;
 use gantry_host_api::mock::MockHost;
 use nyxia_d3d12::SessionHostGpu;
+use nyxia_d3d12::cmdlist::{BufferAddressRegistry, new_command_list};
 use nyxia_d3d12::com::{E_FAIL, S_OK};
 use nyxia_d3d12::dxgi::FrameSink;
 use nyxia_d3d12::exports::D3D12RuntimeContext;
 use nyxia_d3d12::fence::new_fence;
+use nyxia_d3d12::heap::DescriptorRegistry;
+use nyxia_d3d12::types::D3D12_COMMAND_LIST_TYPE_DIRECT;
 
 #[test]
-fn closed_session_fence_calls_fail_only_without_an_exit_request() {
+fn closed_session_calls_fail_only_without_an_exit_request() {
     let session = Arc::new(SessionHostGpu::new(Arc::new(MockHost::new())));
     let host: Arc<dyn HostGpu> = session.clone();
     let sink = Arc::new(FrameSink::new());
@@ -23,15 +26,38 @@ fn closed_session_fence_calls_fail_only_without_an_exit_request() {
     let signal = |value| unsafe { ((*fence.vtbl).signal)(fence.as_void_ptr(), value) };
     // SAFETY: As above.
     let completed = || unsafe { ((*fence.vtbl).get_completed_value)(fence.as_void_ptr()) };
+    let list = new_command_list(
+        Arc::clone(&host),
+        Arc::new(DescriptorRegistry::default()),
+        Arc::new(BufferAddressRegistry::default()),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("create command list");
+    // SAFETY: `list` is a live command list for every call below.
+    let close = || unsafe { ((*list.vtbl).close)(list.as_void_ptr()) };
+    // SAFETY: As above; this list ignores the allocator.
+    let reset = || unsafe {
+        ((*list.vtbl).reset)(
+            list.as_void_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
     host.signal_fence(id, 3).expect("the GPU reaches 3");
     assert_eq!(completed(), 3);
 
     sink.request_stop();
     session.shutdown_quiesce(false);
     assert_eq!(signal(3), E_FAIL);
+    assert_eq!(close(), E_FAIL);
 
     sink.request_exit();
     assert_eq!(signal(3), S_OK);
     // The last value the guest saw, not the CPU shadow of zero.
     assert_eq!(completed(), 3);
+    for _frame in 0..2 {
+        assert_eq!(reset(), S_OK);
+        assert_eq!(close(), S_OK);
+    }
 }

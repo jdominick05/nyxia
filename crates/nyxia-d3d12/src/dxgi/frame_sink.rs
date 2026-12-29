@@ -548,11 +548,12 @@ impl FrameSink {
         self.exit_requested.load(Ordering::Acquire)
     }
 
-    /// Returns `true` while the guest must see no failures from the closing session: an exit was
-    /// requested and the GPU has not reported a lost device.
+    /// Returns `true` while the calls a render loop makes must not fail because the session is
+    /// closing: an exit was requested and the GPU has not reported a lost device.
     ///
-    /// Present then succeeds without GPU work, `ExecuteCommandLists` submits nothing, and a
-    /// `DeviceLost` that only comes from the closed session is not passed on. A plain stop
+    /// Present then succeeds without GPU work, `ExecuteCommandLists` submits nothing, command
+    /// list `Close` and `Reset` do no host work, and queue and fence calls do not pass on a
+    /// `DeviceLost` that only comes from the closed session. Create calls still fail. A plain stop
     /// (window closed, timeout, guest exit) and a real device loss keep reporting failures.
     #[must_use]
     pub fn is_quiet_exit(&self) -> bool {

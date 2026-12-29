@@ -2601,6 +2601,11 @@ unsafe extern "win64" fn cmd_close(this: *mut c_void) -> HRESULT {
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
+    // Nothing is submitted during a quiet exit, so the list needs no host work.
+    if crate::exports::current_context_is_quiet_exit() {
+        rec.closed = true;
+        return S_OK;
+    }
     if rec.closed {
         crate::trace::record_cmdlist_close_error();
         crate::trace::trace_cmdlist_lifecycle_error("Close", "already_closed");
@@ -2662,6 +2667,24 @@ unsafe fn cmd_reset_inner(
         crate::trace::trace_cmdlist_lifecycle_error("Reset", "null_this");
         return E_INVALIDARG;
     };
+    // As in `Close`. Buffers the list still owns stay with it: destroying them would need a GPU
+    // wait that the closed session cannot do.
+    if crate::exports::current_context_is_quiet_exit() {
+        let mut rec = obj
+            .state
+            .recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        for seg in &mut rec.segments {
+            seg.ended = false;
+            seg.replay_ops.clear();
+        }
+        rec.closed = false;
+        rec.in_pass = false;
+        rec.last_error = None;
+        rec.last_error_op = None;
+        return S_OK;
+    }
     let (needs_retire_wait, was_submitted_without_tickets, tickets_to_wait) = {
         let rec = obj
             .state

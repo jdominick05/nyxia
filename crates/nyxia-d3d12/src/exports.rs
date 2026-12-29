@@ -870,6 +870,12 @@ impl D3D12RuntimeContext {
     }
 }
 
+/// [`crate::dxgi::FrameSink::is_quiet_exit`] for objects with no sink of their own (fences,
+/// command lists).
+pub(crate) fn current_context_is_quiet_exit() -> bool {
+    D3D12RuntimeContext::current().is_some_and(|ctx| ctx.frame_sink.is_quiet_exit())
+}
+
 pub(crate) fn create_runtime_device(
     ctx: &D3D12RuntimeContext,
     device_origin: DeviceOrigin,

@@ -22,6 +22,7 @@ use crate::com::{
     IID_ID3D12DEVICE_CHILD, IID_ID3D12FENCE, IID_ID3D12OBJECT, IID_ID3D12PAGEABLE, IUnknownVtbl,
     S_OK, unknown_vtbl,
 };
+use crate::exports::current_context_is_quiet_exit;
 
 /// `IID_ID3D12Fence1` (`{433685fe-e22b-4ca0-a8db-b5b4f4dd0e4a}`).
 const IID_ID3D12FENCE1: GUID = GUID::new(
@@ -367,11 +368,6 @@ fn poll_host_fence_value(
         Err(err) => trace_fence_value_anomaly(site, id, Err(err), mirror_exposed),
     }
     res
-}
-
-/// See [`crate::dxgi::FrameSink::is_quiet_exit`]; fences have no sink of their own.
-fn quiet_exit() -> bool {
-    crate::exports::D3D12RuntimeContext::current().is_some_and(|ctx| ctx.frame_sink.is_quiet_exit())
 }
 
 /// Optional host event callback invoked after `SetEventOnCompletion` finishes waiting.
@@ -835,7 +831,7 @@ unsafe extern "win64" fn fence_get_completed_value(this: *mut c_void) -> u64 {
     )
     .unwrap_or_else(|_| {
         // A closed session must not make the value go backwards for a guest that keeps polling.
-        if quiet_exit() {
+        if current_context_is_quiet_exit() {
             obj.state.mirror.completed.0.load(Ordering::Acquire)
         } else {
             0
@@ -923,7 +919,7 @@ unsafe extern "win64" fn fence_signal(this: *mut c_void, value: u64) -> HRESULT 
     }
     match obj.state.host.signal_fence(obj.state.id, value) {
         Ok(()) | Err(GpuError::Unsupported(_)) => S_OK,
-        Err(GpuError::DeviceLost) if quiet_exit() => S_OK,
+        Err(GpuError::DeviceLost) if current_context_is_quiet_exit() => S_OK,
         Err(_) => E_FAIL,
     }
 }
