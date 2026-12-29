@@ -1910,6 +1910,10 @@ struct SmallShadowLastFlushed {
 /// Lock order: strict leaf lock, always acquired after `ResourceInner::shadow` (or in
 /// `ResourceInner::drop` before `self.shadow` drops) and never held across any `HostGpu` or
 /// `ShadowArena` call.
+///
+/// It follows CPU writes only. After a GPU copy into the host buffer an unchanged shadow is not
+/// uploaded again, so the copy stays; a CPU write of the very bytes flushed last is not seen as a
+/// change then.
 static SMALL_SHADOW_LAST_FLUSHED: OnceLock<Mutex<HashMap<usize, SmallShadowLastFlushed>>> =
     OnceLock::new();
 

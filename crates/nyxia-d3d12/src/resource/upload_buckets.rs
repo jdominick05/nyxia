@@ -157,6 +157,8 @@ pub(super) enum SlotEvent {
 /// [`super::UploadTracker::flush_all_mapped`].
 ///
 /// Lock order is strictly `UploadTracker::buckets` -> `TrackerWakeState::events` (leaf).
+/// Collecting the waiting textures also takes a backing's `upload_state` under `buckets`, so
+/// whoever holds an `upload_state` must release it before notifying the tracker.
 #[derive(Default)]
 pub(crate) struct TrackerWakeState {
     dirty: AtomicBool,
