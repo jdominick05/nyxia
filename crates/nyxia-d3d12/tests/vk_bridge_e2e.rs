@@ -4553,6 +4553,31 @@ fn real_dxc_sm6_coherent_spin_wait_cs_e2e() {
             S_OK
         );
 
+        // The flag must start at zero, which a new buffer does not promise.
+        let upload_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_UPLOAD);
+        let mut zero_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &upload_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(BYTES, 0),
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut zero_ptr
+            ),
+            S_OK
+        );
+        let zero_vt = &*(*(zero_ptr as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let mut zero_map: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (zero_vt.map)(zero_ptr, 0, std::ptr::null(), &mut zero_map),
+            S_OK
+        );
+        std::ptr::write_bytes(zero_map as *mut u8, 0, BYTES as usize);
+        (zero_vt.unmap)(zero_ptr, 0, std::ptr::null());
+
         let nyrs = NyrsRootSignature {
             parameters: vec![RootParamMeta::Uav {
                 shader_register: 0,
@@ -4602,9 +4627,17 @@ fn real_dxc_sm6_coherent_spin_wait_cs_e2e() {
             uav_ptr,
             D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
             D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_DEST,
         )];
         (cl_vt.resource_barrier)(cl_ptr, 1, b_init.as_ptr());
+        (cl_vt.copy_buffer_region)(cl_ptr, uav_ptr, 0, zero_ptr, 0, BYTES);
+        let b_uav = [D3D12_RESOURCE_BARRIER::transition(
+            uav_ptr,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        )];
+        (cl_vt.resource_barrier)(cl_ptr, 1, b_uav.as_ptr());
 
         let uav_vt = &*(*(uav_ptr as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
         let uav_va = (uav_vt.get_gpu_virtual_address)(uav_ptr);
@@ -4659,6 +4692,7 @@ fn real_dxc_sm6_coherent_spin_wait_cs_e2e() {
         com_release(pso_ptr);
         com_release(rs_ptr);
         com_release(readback_ptr);
+        com_release(zero_ptr);
         com_release(uav_ptr);
         com_release(fence_ptr);
         com_release(cl_ptr);
