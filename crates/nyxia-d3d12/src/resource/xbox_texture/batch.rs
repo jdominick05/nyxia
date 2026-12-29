@@ -35,9 +35,9 @@ pub(crate) struct PreparedTextureUpload {
 
 /// Entry whose backing has passed the pre-record destruction gate for this chunk.
 ///
-/// Field drop order is declaration order: `guard` always drops before `entry`, so dropping an
-/// `owner_resource` on a detached reaper can never re-enter `destroy_host_resources` while this
-/// batch still holds `active_batches > 0`.
+/// Dropping the last reference to an `owner_resource` can re-enter `destroy_host_resources`, which
+/// waits for every guard of its backing. `flush_chunk` therefore keeps all owners of a chunk alive
+/// until the chunk holds no guard any more.
 struct GuardedBatchEntry {
     guard: BatchUploadGuard,
     entry: PreparedTextureUpload,
@@ -176,6 +176,12 @@ impl TextureUploadBatch {
         // Acquire per-backing batch exclusion strictly AFTER the staging memcpy so a destroying
         // thread never waits for a 32 MiB CPU copy. Any texture destroyed before or during the
         // memcpy, or already absent on the host, is left out before recording.
+        // Declared before the guards, so it drops after all of them on every path: the last
+        // reference to an owner can drain the reaper, and that may wait for a guard of this batch.
+        let _owners: Vec<_> = live_entries
+            .iter()
+            .filter_map(|(entry, _)| entry.owner_resource.clone())
+            .collect();
         let mut guarded_entries: Vec<GuardedBatchEntry> = Vec::with_capacity(live_entries.len());
         let mut had_host_gone = false;
         let mut host_gone_backings: Vec<Arc<XboxTextureGuestBacking>> = Vec::new();
