@@ -20,7 +20,7 @@ const MIN_COMPILE: Duration = Duration::from_secs(10);
 /// How often the thread looks at the compile counters.
 const POLL: Duration = Duration::from_secs(2);
 /// RAM and commit that must stay free beside the copy of the cache.
-const HEADROOM_BYTES: u64 = 3 << 30;
+const HEADROOM_BYTES: u64 = 3 << 29;
 /// A temporary file this old belongs to a write that will not finish.
 const STALE_TEMP_AGE: Duration = Duration::from_secs(600);
 

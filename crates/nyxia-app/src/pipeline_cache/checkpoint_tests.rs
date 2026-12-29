@@ -152,7 +152,11 @@ fn a_guest_wait_and_short_memory_put_the_save_off() {
     assert_eq!(f.checkpointer.stats().lock().unwrap().put_off_low_memory, 1);
     assert_eq!(f.file(), b"old cache");
 
-    f.host.avail_ram.store(64 << 30, Ordering::SeqCst);
+    // The next poll with enough memory saves; a put-off save does not wait for the interval.
+    // Enough is 1.5 GiB beside the copy of the cache.
+    f.host
+        .avail_ram
+        .store((3 << 29) + (1 << 20), Ordering::SeqCst);
     assert_eq!(f.poll_at(206), Poll::Saved);
 }
 
