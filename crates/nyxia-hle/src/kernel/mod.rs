@@ -334,6 +334,8 @@ pub struct KernelContext {
     worker_fault_count: AtomicU64,
     worker_fault_recovery: AtomicBool,
     shutdown_listeners: Mutex<Vec<std::sync::Weak<dyn KernelShutdownListener>>>,
+    /// Affinity masks and ideal processors the guest asked for.
+    pub(crate) guest_affinity: crate::guest_cpu::Affinity,
 }
 
 /// Snapshot of the active [`KernelContext`]'s top-level unhandled-exception filter state.
@@ -819,6 +821,7 @@ impl KernelContext {
             worker_fault_count: AtomicU64::new(0),
             worker_fault_recovery: AtomicBool::new(false),
             shutdown_listeners: Mutex::new(Vec::new()),
+            guest_affinity: crate::guest_cpu::Affinity::default(),
         })
     }
 

@@ -181,6 +181,7 @@ impl KernelContext {
                     // SAFETY: `notify_thread_tls` runs on thread exit with active KernelContext.
                     unsafe { self.ctx.modules.notify_thread_tls(false) };
                 }
+                crate::guest_cpu::thread_exited(current_thread_id());
                 self.state.finished.store(true, Ordering::Release);
                 self.state.done_event.set();
             }
@@ -268,6 +269,7 @@ impl KernelContext {
             )
             .inspect_err(|_| set_last_error(ERROR_NOT_ENOUGH_MEMORY))?;
 
+        crate::guest_cpu::note_thread_created();
         let tid = host_handle.id();
         state.thread_id.store(tid, Ordering::Release);
         *state.join_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(host_handle);
@@ -275,6 +277,12 @@ impl KernelContext {
         let h = self.handles.insert_thread(state);
         set_last_error(ERROR_SUCCESS);
         Ok((h.raw(), tid as u32))
+    }
+
+    /// The thread id behind a guest thread handle.
+    pub(crate) fn thread_id_of(&self, handle: u64) -> Option<u64> {
+        let thread = self.handles.get_thread(HleHandle::from_raw(handle)).ok()?;
+        Some(thread.thread_id.load(Ordering::Acquire))
     }
 
     /// Guest `ResumeThread`, returning previous suspend count or `u32::MAX` on invalid handle.

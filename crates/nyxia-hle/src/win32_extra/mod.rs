@@ -7,6 +7,7 @@ mod exports;
 mod fs;
 mod locale;
 mod process;
+mod processor;
 mod time_memory;
 
 #[cfg(test)]
@@ -18,5 +19,5 @@ pub use self::common::{
 pub use self::console_except::{CONSOLE_SCREEN_BUFFER_INFO, COORD, SMALL_RECT};
 pub use self::exports::register_win32_extra_exports;
 pub use self::fs::BY_HANDLE_FILE_INFORMATION;
-pub use self::process::{PROCESSOR_NUMBER, SYSTEM_INFO};
+pub use self::processor::{PROCESSOR_NUMBER, SYSTEM_INFO};
 pub use self::time_memory::{SListEntry, SListHeader};
