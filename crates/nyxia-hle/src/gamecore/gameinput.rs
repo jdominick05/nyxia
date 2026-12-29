@@ -1,5 +1,6 @@
 //! Clean-room `gameinput.dll` (`GameInputCreate` + `Ordinal(#1)`) HLE.
 
+use crate::tls_bridge::call_guest;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -1475,11 +1476,10 @@ unsafe extern "win64" fn gi_register_device_cb(
         if enum_kind == GAMEINPUT_BLOCKING_ENUMERATION {
             // SAFETY: hold an extra reference across the guest callback in case it releases `this`.
             unsafe { gid_add_ref(dev_ptr) };
-            let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
             // SAFETY: `cb` is a caller-supplied `extern "win64"` device callback function pointer.
             let callback: GameInputDeviceCallbackFn = unsafe { std::mem::transmute(cb) };
             // SAFETY: `dev_ptr` is valid and `AddRef`'d for the duration of this call.
-            unsafe {
+            call_guest(|| unsafe {
                 callback(
                     tok,
                     ctx,
@@ -1487,9 +1487,8 @@ unsafe extern "win64" fn gi_register_device_cb(
                     ts,
                     VIRTUAL_GAMEPAD_STATUS,
                     GAMEINPUT_DEVICE_NO_STATUS,
-                );
-            }
-            drop(_exec_scope);
+                )
+            });
             // SAFETY: release the temporary reference acquired above.
             unsafe { gid_release(dev_ptr) };
         } else if enum_kind == GAMEINPUT_ASYNC_ENUMERATION {
@@ -1514,11 +1513,10 @@ unsafe extern "win64" fn gi_register_device_cb(
                     if worker_state.stopped.load(Ordering::Acquire) {
                         return;
                     }
-                    let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
                     // SAFETY: `cb` is a caller-supplied `extern "win64"` device callback pointer.
                     let callback: GameInputDeviceCallbackFn = unsafe { std::mem::transmute(cb) };
                     // SAFETY: `dev_addr` holds an active `AddRef` released by `_cb_guard`.
-                    unsafe {
+                    call_guest(|| unsafe {
                         callback(
                             tok,
                             ctx_addr as *mut c_void,
@@ -1526,8 +1524,8 @@ unsafe extern "win64" fn gi_register_device_cb(
                             ts,
                             VIRTUAL_GAMEPAD_STATUS,
                             GAMEINPUT_DEVICE_NO_STATUS,
-                        );
-                    }
+                        )
+                    });
                 });
             match spawn_res {
                 Ok(handle) => {

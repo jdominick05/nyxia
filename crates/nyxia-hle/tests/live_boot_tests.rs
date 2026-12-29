@@ -1361,12 +1361,11 @@ fn windows_x64_out_of_order_guard_drop_and_cross_thread_load_library_refresh() {
     drop(g_outer); // Out-of-order drop!
     // `base_idx`'s block must remain valid and retain its initialized bytes through `g_inner`.
     let slot_val = {
-        let _exec = nyxia_hle::tls_bridge::GuestTlsExecScope::enter();
-        unsafe {
+        nyxia_hle::tls_bridge::call_guest(|| unsafe {
             let tls_table: *const *const u32;
             core::arch::asm!("mov {}, gs:[0x58]", out(reg) tls_table, options(nostack, readonly, preserves_flags));
             *(*tls_table.add(base_idx as usize))
-        }
+        })
     };
     assert_eq!(slot_val, 0x4433_2211);
     assert!(GuestStaticTlsGuard::refresh_active(&[(base_idx + 2, tpl_b.clone())]).unwrap());
@@ -1383,12 +1382,11 @@ fn windows_x64_out_of_order_guard_drop_and_cross_thread_load_library_refresh() {
     drop(g_bot);
     drop(g_top);
     let mid_guest_val = {
-        let _exec = nyxia_hle::tls_bridge::GuestTlsExecScope::enter();
-        unsafe {
+        nyxia_hle::tls_bridge::call_guest(|| unsafe {
             let tls_table: *const *const u32;
             core::arch::asm!("mov {}, gs:[0x58]", out(reg) tls_table, options(nostack, readonly, preserves_flags));
             *(*tls_table.add(base_idx as usize))
-        }
+        })
     };
     assert_eq!(mid_guest_val, 0x4433_2211);
     assert_eq!(HOST_INTERLEAVE_TLS.with(std::cell::Cell::get), 0x7777_8888);

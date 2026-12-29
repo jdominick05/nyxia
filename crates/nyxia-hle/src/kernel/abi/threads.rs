@@ -1,6 +1,7 @@
 //! Win64 ABI thunks for threads, TLS, FLS, and process/thread identifiers.
 
 use super::*;
+use crate::tls_bridge::call_guest;
 
 nyxia_guest_fn! {
 /// Win64 ABI thunk for `TlsAlloc`.
@@ -240,9 +241,8 @@ pub extern "win64" fn win64_fls_free(dw_fls_index: u32) -> i32 {
             type FlsCallbackFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void));
             // SAFETY: `cb` was registered via `FlsAlloc`.
             let func: FlsCallbackFn = unsafe { std::mem::transmute(cb) };
-            let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
             for v in vals_to_free {
-                unsafe { func(v as *mut c_void) };
+                call_guest(|| unsafe { func(v as *mut c_void) });
             }
         }
         1

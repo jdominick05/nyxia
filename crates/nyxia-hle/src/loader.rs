@@ -1,5 +1,6 @@
 //! PE32+ image loader mapping directly from [`TitleVfs`] into [`HostMemory`].
 
+use crate::tls_bridge::call_guest;
 use std::sync::Arc;
 
 use nyxia_os::{ALLOCATION_GRANULARITY, HostMemory, MemoryProtection, VirtualRegion};
@@ -261,7 +262,9 @@ impl LoadedImage {
         // SAFETY: caller guarantees `entry_point_ptr()` points to valid executable Win64 code.
         let entry: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(u64) -> u64) =
             unsafe { std::mem::transmute(ptr) };
-        Ok(crate::kernel::run_guest_entry(|| unsafe { entry(arg) }))
+        Ok(crate::kernel::run_guest_entry(|| {
+            call_guest(|| unsafe { entry(arg) })
+        }))
     }
 
     /// Execute the mapped PE32+ entry point with opt-in unhandled guest-fault recovery.
@@ -289,8 +292,8 @@ impl LoadedImage {
         // SAFETY: caller guarantees `entry_point_ptr()` points to valid executable Win64 code.
         let entry: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(u64) -> u64) =
             unsafe { std::mem::transmute(ptr) };
-        Ok(crate::kernel::run_guest_entry_catching_faults(|| unsafe {
-            entry(arg)
+        Ok(crate::kernel::run_guest_entry_catching_faults(|| {
+            call_guest(|| unsafe { entry(arg) })
         }))
     }
 
@@ -312,8 +315,9 @@ impl LoadedImage {
         // SAFETY: caller guarantees `entry_point_ptr()` points to valid executable Win64 DllMain code.
         let dll_main: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize, u32, usize) -> i32) =
             unsafe { std::mem::transmute(ptr) };
+        let base = self.base();
         let rc = crate::kernel::run_guest_entry(|| {
-            u64::from(unsafe { dll_main(self.base(), reason, reserved) } != 0)
+            u64::from(call_guest(|| unsafe { dll_main(base, reason, reserved) }) != 0)
         });
         Ok(rc != 0)
     }

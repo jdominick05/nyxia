@@ -541,7 +541,7 @@ fn create_window_ex_a_passes_createstructa_and_caps_ansi_strings() {
     //    argument 12 (`lp_param`) reaches `CREATESTRUCTA::lp_create_params` intact.
     #[cfg(all(windows, target_arch = "x86_64"))]
     {
-        use nyxia_hle::tls_bridge::{GuestTlsExecScope, slot0_bridge_available, wrap_host_thunk};
+        use nyxia_hle::tls_bridge::{call_guest, slot0_bridge_available, wrap_host_thunk};
         assert!(slot0_bridge_available());
         let stub = wrap_host_thunk(win64_create_window_ex_a as *const () as usize);
         assert_ne!(stub, 0);
@@ -580,25 +580,22 @@ fn create_window_ex_a_passes_createstructa_and_caps_ansi_strings() {
         };
         assert_ne!(unsafe { win64_register_class_ex_a(&wcx2) }, 0);
 
-        let hwnd2 = {
-            let _exec = GuestTlsExecScope::enter();
-            unsafe {
-                bridged_create(
-                    0x0000_0100,
-                    class_z.as_ptr(),
-                    title_z.as_ptr(),
-                    WS_OVERLAPPEDWINDOW,
-                    1,
-                    2,
-                    1280,
-                    720,
-                    0,
-                    0,
-                    0x14000_0000,
-                    cap2_ptr,
-                )
-            }
-        };
+        let hwnd2 = call_guest(|| unsafe {
+            bridged_create(
+                0x0000_0100,
+                class_z.as_ptr(),
+                title_z.as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                1,
+                2,
+                1280,
+                720,
+                0,
+                0,
+                0x14000_0000,
+                cap2_ptr,
+            )
+        });
         assert_ne!(hwnd2, 0);
         assert_eq!(
             cap2.lp_create_params.load(Ordering::SeqCst),

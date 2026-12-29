@@ -1,6 +1,7 @@
 //! Clean-room offline `XSpeechSynthesizer` provider (`IXSpeechProvider`) matching
 //! the public Microsoft GDK `XSpeechSynthesizer.h` contract.
 
+use crate::tls_bridge::call_guest;
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64};
@@ -251,7 +252,6 @@ pub unsafe extern "win64" fn win64_xspeech_synthesizer_enumerate_installed_voice
     if !crate::error::may_invoke_guest_callback(cb as usize) {
         return S_OK;
     }
-    let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
     let info = XSpeechSynthesizerVoiceInformation {
         description: XSPEECH_SYNTHETIC_VOICE_DESCRIPTION.as_ptr(),
         display_name: XSPEECH_SYNTHETIC_VOICE_DISPLAY_NAME.as_ptr(),
@@ -260,7 +260,7 @@ pub unsafe extern "win64" fn win64_xspeech_synthesizer_enumerate_installed_voice
         language: XSPEECH_SYNTHETIC_VOICE_LANGUAGE.as_ptr(),
     };
     // SAFETY: `cb` is validated as invocable and all string pointers reference `'static` bytes.
-    let _ = unsafe { cb(&info, context) };
+    let _ = call_guest(|| unsafe { cb(&info, context) });
     S_OK
 }
 }
