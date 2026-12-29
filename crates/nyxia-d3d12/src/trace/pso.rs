@@ -8,8 +8,9 @@ use std::sync::{Mutex, OnceLock};
 
 use gantry_host_api::descriptor::DescriptorKind;
 
-use crate::com::{GUID, HRESULT};
+use crate::com::{E_INVALIDARG, GUID, HRESULT};
 use crate::root_sig::{NyrsRootSignature, RootParamMeta};
+use crate::root_sig_container::{RefusalRootSigVersion, RootSignatureRefusalInfo, SanitizedFourCc};
 
 use super::{
     d3d12_trace_enabled, format_hr, format_iid, take_saturating_trace_budget, take_trace_budget,
@@ -340,6 +341,9 @@ pub fn trace_pso_spirv_budget_exceeded(
 /// Process-wide cap for `create_root_signature_error` trace lines (separate from `trace_device_slot`).
 pub const CREATE_ROOT_SIGNATURE_ERROR_TRACE_CAP: u32 = 64;
 
+/// Process-wide cap for always-on `create_root_signature_error` decode-refusal lines.
+pub const ROOT_SIGNATURE_DECODE_REFUSAL_CAP: u32 = 8;
+
 /// Maximum sanitized byte length emitted for `create_root_signature_error` detail text.
 pub(super) const MAX_ROOT_SIG_ERROR_DETAIL_LEN: usize = 160;
 
@@ -531,6 +535,92 @@ pub fn trace_create_root_signature_failure(
     eprintln!(
         "{}",
         format_create_root_signature_failure(stage, hr, detail, nyrs)
+    );
+}
+
+/// Pure single-line formatter for a refused root-signature blob at `CreateRootSignature`.
+///
+/// Emits only blob length, the first four bytes if all four are printable ASCII (otherwise
+/// `"binary"`), sanitized DXBC container part names, the parsed root-signature version, and a
+/// static reason token. Contains no addresses, digests, or raw payload content.
+#[must_use]
+pub fn format_root_signature_decode_refusal(info: &RootSignatureRefusalInfo) -> String {
+    let mut out = format!(
+        "[nyxia-d3d12] create_root_signature_error stage=decode hr={} len={} ",
+        format_hr(E_INVALIDARG),
+        info.byte_len,
+    );
+    match info.head_ascii {
+        Some(head) => {
+            if let Ok(s) = std::str::from_utf8(&head) {
+                let _ = write!(&mut out, "head=\"{s}\"");
+            } else {
+                out.push_str("head=binary");
+            }
+        }
+        None => out.push_str("head=binary"),
+    }
+    out.push_str(" parts=[");
+    for (idx, part) in info.part_names.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        match part {
+            SanitizedFourCc::Ascii(fourcc) => {
+                if let Ok(s) = std::str::from_utf8(fourcc) {
+                    out.push_str(s);
+                } else {
+                    out.push_str("binary");
+                }
+            }
+            SanitizedFourCc::Binary => out.push_str("binary"),
+        }
+    }
+    if info.omitted_parts > 0 {
+        if !info.part_names.is_empty() {
+            out.push(',');
+        }
+        let _ = write!(&mut out, "+{}", info.omitted_parts);
+    }
+    out.push_str("] version=");
+    match info.version {
+        RefusalRootSigVersion::None => out.push_str("none"),
+        RefusalRootSigVersion::Nyrs(v) => {
+            let _ = write!(&mut out, "nyrs({v})");
+        }
+        RefusalRootSigVersion::Rts0(1) => out.push_str("1.0"),
+        RefusalRootSigVersion::Rts0(2) => out.push_str("1.1"),
+        RefusalRootSigVersion::Rts0(3) => out.push_str("1.2"),
+        RefusalRootSigVersion::Rts0(v) => {
+            let _ = write!(&mut out, "unknown({v})");
+        }
+    }
+    let _ = write!(&mut out, " reason={}", info.reason);
+    out
+}
+
+pub(crate) fn emit_root_signature_decode_refusal_with(
+    budget: &AtomicU32,
+    cap: u32,
+    info: &RootSignatureRefusalInfo,
+    emit: impl FnOnce(String),
+) -> bool {
+    if !take_saturating_trace_budget(budget, cap) {
+        return false;
+    }
+    emit(format_root_signature_decode_refusal(info));
+    true
+}
+
+/// Emit one always-on `create_root_signature_error` decode-refusal line to stderr, capped at
+/// [`ROOT_SIGNATURE_DECODE_REFUSAL_CAP`] (8) per process even when `NYXIA_TRACE_D3D12` is unset.
+pub fn trace_root_signature_decode_refusal(info: &RootSignatureRefusalInfo) {
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    let _ = emit_root_signature_decode_refusal_with(
+        &EMITTED,
+        ROOT_SIGNATURE_DECODE_REFUSAL_CAP,
+        info,
+        |line| eprintln!("{line}"),
     );
 }
 

@@ -6,12 +6,15 @@ use crate::compute_translation::get_or_create_augmented_root_signature_in;
 use crate::host_handle::{OwnedRootSignature, RetiringRootSignatureHost};
 use crate::pipeline::{ID3D12PipelineState, UnavailablePsoInfo, new_unavailable_pipeline};
 use crate::pipeline_usage::root_signature_content_digest;
-use crate::root_sig::{NyrsRootSignature, new_root_signature};
+#[cfg(test)]
+use crate::root_sig::NyrsRootSignature;
+use crate::root_sig::new_root_signature;
+use crate::root_sig_container::decode_root_signature_blob;
 #[cfg(test)]
 use crate::shader::InlineStaticSampler;
 use crate::trace::{
     PsoTraceStage, d3d12_trace_enabled, record_unavailable_pso_created,
-    trace_create_root_signature_failure, trace_device_slot,
+    trace_create_root_signature_failure, trace_device_slot, trace_root_signature_decode_refusal,
 };
 use gantry_host_api::RootSignatureId;
 use std::ffi::c_void;
@@ -40,17 +43,23 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_root_signature(
         trace_create_root_signature_failure("arg", E_INVALIDARG, "invalid_device", None);
         return E_INVALIDARG;
     };
-    if blob_with_root_signature.is_null() || blob_length_in_bytes == 0 {
+    if blob_with_root_signature.is_null()
+        || blob_length_in_bytes == 0
+        || blob_length_in_bytes > isize::MAX as usize
+    {
         trace_create_root_signature_failure("arg", E_INVALIDARG, "null_or_empty_blob", None);
         return E_INVALIDARG;
     }
-    // SAFETY: Caller passes valid blob pointer of `blob_length_in_bytes`.
+    // SAFETY: Caller passes valid blob pointer of `blob_length_in_bytes` (<= `isize::MAX`).
     let bytes = unsafe {
         std::slice::from_raw_parts(blob_with_root_signature as *const u8, blob_length_in_bytes)
     };
-    let Some(nyrs) = NyrsRootSignature::decode(bytes) else {
-        trace_create_root_signature_failure("decode", E_INVALIDARG, "nyrs_decode_failed", None);
-        return E_INVALIDARG;
+    let nyrs = match decode_root_signature_blob(bytes) {
+        Ok(nyrs) => nyrs,
+        Err(err) => {
+            trace_root_signature_decode_refusal(err.refusal_info());
+            return E_INVALIDARG;
+        }
     };
     let id = match nyrs.create_on_host(&*dev.state.host) {
         Ok(id) => id,
