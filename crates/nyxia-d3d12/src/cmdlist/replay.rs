@@ -22,8 +22,8 @@ pub(crate) struct ReplayEpochPinGuard {
     timeline: Option<Arc<crate::resource::DeviceTimeline>>,
     epoch: u64,
     /// RT timestamp slots written by this replay, released unless it is submitted.
-    rt_slots: Vec<crate::rt_control::RecordedRtTimestamp>,
-    rt_collector: Option<Arc<crate::rt_control::RtTimestampCollector>>,
+    pub(super) rt_slots: Vec<crate::rt_control::RecordedRtTimestamp>,
+    pub(super) rt_collector: Option<Arc<crate::rt_control::RtTimestampCollector>>,
 }
 
 impl ReplayEpochPinGuard {

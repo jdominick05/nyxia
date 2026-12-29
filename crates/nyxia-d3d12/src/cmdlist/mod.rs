@@ -26,7 +26,7 @@ use crate::com::{
     IID_ID3D12GRAPHICS_COMMAND_LIST, IID_ID3D12OBJECT,
 };
 #[cfg(test)]
-use crate::com::{ComPtr, E_FAIL, E_INVALIDARG, HRESULT, S_OK};
+use crate::com::{ComPtr, E_FAIL, E_INVALIDARG, S_OK};
 #[cfg(test)]
 use crate::enhanced_barriers::D3D12_BARRIER_TYPE_TEXTURE;
 #[cfg(test)]
@@ -45,7 +45,7 @@ use crate::trace::opaque_buffer_id;
 #[cfg(test)]
 use crate::types::{
     D3D_PRIMITIVE_TOPOLOGY_XBOX_QUADLIST, D3D_PRIMITIVE_TOPOLOGY_XBOX_RECTLIST, D3D12_BOX,
-    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_CPU_DESCRIPTOR_HANDLE,
+    D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_CPU_DESCRIPTOR_HANDLE,
     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
     D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_INDEX_BUFFER_VIEW, D3D12_RECT, D3D12_RESOURCE_BARRIER,
     D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
@@ -118,7 +118,9 @@ pub(crate) use recording::COMPUTE_SEGMENT_MAX_DISPATCHES;
 pub(crate) use recording::recheck_loop3_late_writes;
 pub(crate) use recording::{Bindings, PendingTable, SkipTextures};
 pub(crate) use recording::{PendingBottomOfPipeWrite, PendingGuestUmaCopy, ReplayOp};
-pub(crate) use replay::{ReplayEpochPinGuard, replay_ops_with_boundary};
+pub(crate) use replay::ReplayEpochPinGuard;
+#[cfg(test)]
+pub(crate) use replay::replay_ops_with_boundary;
 pub use roots::{SameRootSignatureSets, snapshot_same_root_signature_sets};
 pub(crate) use shadow_arena::walk_shadow_arenas;
 pub use shadow_arena::{
