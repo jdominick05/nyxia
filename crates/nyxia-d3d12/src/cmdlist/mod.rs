@@ -105,11 +105,11 @@ pub(crate) use shadow_arena::walk_shadow_arenas;
 pub use shadow_arena::{
     DEFAULT_SHADOW_INITIAL_FILL_TIMEOUT, MAX_OWNERSHIP_RANGES,
     MAX_RECORDED_MUTATING_SHADOW_SUBRANGE_BYTES, MAX_RECORDED_MUTATING_SHADOW_SUBRANGES,
-    MutatingShadowSubrange, OWNERSHIP_HASH_PAGE_BYTES, PromoteMode, RangeClassification,
-    RangeOwner, ResolvedShadowBuffer, ShadowArenaEnsureOutcome, ShadowArenaEntry, ShadowArenaOwner,
-    ShadowChunk, ShadowOwnershipTelemetry, ShadowRange, ShadowResolveError, ShadowVaOverride,
-    SlabOwnershipMap, SyntheticCanaryCheck, try_query_shadowed_guest_va,
-    verify_synthetic_canary_span,
+    MutatingShadowSubrange, OWNERSHIP_HASH_PAGE_BYTES, PageHashes, PromoteMode,
+    RangeClassification, RangeOwner, ResolvedShadowBuffer, ShadowArenaEnsureOutcome,
+    ShadowArenaEntry, ShadowArenaOwner, ShadowChunk, ShadowOwnershipTelemetry, ShadowRange,
+    ShadowResolveError, ShadowVaOverride, SlabOwnershipMap, SyntheticCanaryCheck,
+    try_query_shadowed_guest_va, verify_synthetic_canary_span,
 };
 pub use shadow_arena::{ShadowArenaWalk, ShadowOriginWalk};
 #[cfg(test)]
@@ -1534,6 +1534,15 @@ impl CommandListState {
     pub(crate) fn ensure_empty_graphics_segment_for_test(&self) {
         let mut rec = self.recording.lock().unwrap_or_else(|p| p.into_inner());
         let _ = rec.ensure_segment_kind(&*self.host, CommandListKind::Graphics);
+    }
+
+    /// Whether the recorded work binds a VA table, through which it can reach any address.
+    pub(crate) fn binds_va_table(&self) -> bool {
+        self.recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .oldest_va_table_shadow_generation
+            .is_some()
     }
 
     /// Snapshot every unique shader-visible `CBV_SRV_UAV` [`HeapEntry`] referenced by this

@@ -62,8 +62,9 @@ pub(crate) use self::telemetry::{
     RebarAllocatorSummary, RebarD3d12Summary, RtTimestampPsoSummary, RtTimestampsSummary,
     ShaderCacheSummary, ShadowOriginBucketSummary, ShadowOwnershipSummary,
     ShadowSlabsByOriginSummary, VkPipelineFeedbackSummary, Wave67StderrTelemetry,
-    emit_rebar_telemetry_stderr, emit_wave67_telemetry_stderr, format_rebar_d3d12_stderr_line,
-    format_rebar_telemetry_stderr_lines, format_wave67_telemetry_stderr_lines,
+    emit_rebar_telemetry_stderr, emit_wave67_telemetry_stderr, emit_xbox_pre_heaps_slot_calls,
+    format_rebar_d3d12_stderr_line, format_rebar_telemetry_stderr_lines,
+    format_wave67_telemetry_stderr_lines,
 };
 #[allow(unused_imports)]
 pub(crate) use self::timeline::{

@@ -36,7 +36,7 @@
 
 use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -49,6 +49,22 @@ use crate::mesh_compute_templates::{ComputePipelineTemplate, MeshPipelineTemplat
 use crate::pipeline::{GraphicsPipelineTemplate, MaterializeKind};
 use crate::pipeline_flight::FlightRole;
 use crate::pipeline_lead_time::{HeavyGateSnapshot, parse_heavy_bytecode_bytes};
+
+/// Demand compiles and waits of every device in the process.
+static DEMAND_COMPILES_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether the guest waits for a pipeline compile at a bind or draw now. Compiles inside
+/// `Create*PipelineState` (`NYXIA_EAGER_PIPELINES=1`, a diagnostic mode) are not counted.
+#[must_use]
+pub fn demand_compile_in_flight() -> bool {
+    DEMAND_COMPILES_IN_FLIGHT.load(Ordering::Acquire) > 0
+}
+
+/// Available physical RAM and, where the OS gives it, free commit, in bytes.
+#[must_use]
+pub fn host_memory_headroom() -> Option<(u64, Option<u64>)> {
+    probe_system_memory().map(|m| (m.avail_phys_bytes, m.avail_commit_bytes))
+}
 
 /// Default bounded queue capacity (jobs waiting for a worker).
 pub(crate) const DEFAULT_QUEUE_CAPACITY: usize = 4096;
@@ -320,6 +336,7 @@ impl HeavyCompileGate {
         count_heavy_compile: bool,
     ) -> DemandCompileGuard {
         let is_heavy = self.is_heavy(raw_bytecode_bytes);
+        DEMAND_COMPILES_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
         {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             inner.demand_any_inflight = inner.demand_any_inflight.saturating_add(1);
@@ -579,6 +596,7 @@ pub(crate) struct DemandCompileGuard {
 
 impl Drop for DemandCompileGuard {
     fn drop(&mut self) {
+        DEMAND_COMPILES_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
         {
             let mut inner = self.gate.inner.lock().unwrap_or_else(|p| p.into_inner());
             inner.demand_any_inflight = inner.demand_any_inflight.saturating_sub(1);

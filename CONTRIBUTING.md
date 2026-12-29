@@ -66,6 +66,14 @@ cargo run --release -p nyxia-app -- --dump-ui-png target/visual-actual
 python3 -I tools/visual_check.py --golden-dir tests/golden --actual-dir target/visual-actual --diff-dir target/visual-diffs --max-delta 2 --max-mean-delta 0.25
 ```
 
+### Registry Values for the Guest
+
+Guest registry queries find nothing unless the host names a file with `--guest-registry FILE` or `NYXIA_GUEST_REGISTRY=FILE`. One value per line: `key path|value name|type|data`, where the key path starts with `HKLM`, `HKCU`, `HKCR` or `HKU` and the type is `REG_SZ`, `REG_DWORD`, `REG_QWORD` or `REG_BINARY`. `#` starts a comment line. The log reports how many queries the file answered and how many found nothing.
+
+```text
+HKLM\Software\Example Vendor\Example App|Level|REG_DWORD|3
+```
+
 ## Pull Request Guidelines
 
 1. **Focused scope:** Keep each PR to one clear doc update, bug fix, UI slice, or test suite.

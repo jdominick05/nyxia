@@ -105,6 +105,7 @@ impl TextureUploadBatch {
         let host = Arc::clone(&live_entries[0].0.host);
         let reaper = Arc::clone(live_entries[0].0.backing.reaper());
 
+        let staging_cost = crate::frame_cost::scope(crate::frame_cost::Category::TextureStaging);
         // Commit-nothing on batch error: `PreparedTextureUpload` snapshots never mutated
         // `last_flushed`, so preserving prior snapshots keeps zeroed subresources dirty for retry.
         let Some(fence) = reaper.ensure_fence_and_reap(&host)? else {
@@ -123,6 +124,7 @@ impl TextureUploadBatch {
                     let is_tiled = entry.backing.layout.is_tiled();
                     for (plan_idx, plan) in entry.plans.iter().enumerate() {
                         let snap = entry.snapshots[plan_idx].detiled.as_slice();
+                        crate::frame_cost::add_upload_staged_bytes(snap.len() as u64);
                         if let Err(e) = entry.backing.write_snapshot_to_mapped(
                             &mut mapped,
                             *base_offset,
@@ -144,6 +146,9 @@ impl TextureUploadBatch {
             host.destroy_buffer(staging_id);
             return Err(e);
         }
+
+        drop(staging_cost);
+        let submit_cost = crate::frame_cost::scope(crate::frame_cost::Category::TextureSubmit);
 
         let mut pre_barriers = Vec::new();
         let mut post_barriers = Vec::new();
@@ -202,6 +207,9 @@ impl TextureUploadBatch {
         else {
             return Ok((0, 0, 0));
         };
+
+        drop(submit_cost);
+        let _commit_cost = crate::frame_cost::scope(crate::frame_cost::Category::TextureStaging);
 
         let mut uploaded_count = 0u64;
         let mut total_bytes = 0u64;

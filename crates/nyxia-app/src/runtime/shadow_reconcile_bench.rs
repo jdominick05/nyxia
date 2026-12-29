@@ -50,7 +50,7 @@ impl Shape {
         self.slabs
             .iter()
             .flat_map(|s| &s.ranges)
-            .map(|&(_, len)| (len / PAGE).min(65_536))
+            .map(|&(_, len)| len / PAGE)
             .sum()
     }
 
@@ -264,6 +264,8 @@ fn shadow_reconcile_cost() {
         ("scattered", 1024, 64 * 1024),
         ("large", 2048, 256 * MIB),
         ("scattered", 2048, 64 * 1024),
+        ("whole", 1024, 1024 * MIB - PAGE),
+        ("whole", 2048, 1024 * MIB - PAGE),
     ];
     println!("free_ram_mb={}", free_ram_mb());
     for (name, mb, range) in shapes {
@@ -326,10 +328,11 @@ fn shadow_reconcile_cost() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// One coalesced range hashes at most 65,536 pages, so only its first 256 MiB are watched.
+/// A range of any size is watched whole, the part past 256 MiB in slices; a range this large used
+/// to lose what lay there.
 #[test]
 #[ignore = "benchmark companion: allocates 1 GiB"]
-fn shadow_reconcile_tracks_only_the_first_pages_of_a_range() {
+fn shadow_reconcile_tracks_every_page_of_a_large_range() {
     let dir = std::env::temp_dir().join(format!("nyxia-shadow-cap-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let kernel = new_kernel(&dir);
@@ -356,15 +359,21 @@ fn shadow_reconcile_tracks_only_the_first_pages_of_a_range() {
         }
     };
     write(512 * MIB);
-    let past_cap = arena.reconcile_coherent_cpu_writes_force();
+    // The 768 MiB past the near part are 96 blocks of 8 MiB, one read a walk; the write is in the
+    // 33rd.
+    let mut far = 0;
+    let mut walks = 0;
+    while far == 0 && walks < 96 {
+        far = arena.reconcile_coherent_cpu_writes_force();
+        walks += 1;
+    }
     write(128 * MIB);
-    let inside = arena.reconcile_coherent_cpu_writes_force();
+    let near = arena.reconcile_coherent_cpu_writes_force();
     println!(
-        "shape={} invalidated_past_256mb={past_cap} invalidated_inside={inside} \
-         pass_ms={:.1}",
+        "shape={} invalidated_at_512mb={far} after_walks={walks} invalidated_at_128mb={near} pass_ms={:.1}",
         shape.name,
         median_ms(&arena, 3)
     );
-    assert_eq!((past_cap, inside), (0, 1));
+    assert_eq!((far, near), (1, 1));
     let _ = std::fs::remove_dir_all(&dir);
 }

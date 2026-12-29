@@ -427,7 +427,11 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             );
         }
     }
-    // Flush any persistently-mapped Upload buffers before submitting GPU work.
+    // Flush any persistently-mapped Upload buffers before submitting GPU work, and send the new
+    // textures still on the first-upload list. A texture queued after this point can be read by
+    // this submission only if its descriptor is written after ExecuteCommandLists began. On
+    // hardware that write races the GPU's read of the slot, unless the title holds the queue with
+    // a Wait and releases it after the write; such a texture goes up at the next submission.
     let flushed = {
         let _cost = frame_cost::scope(Category::Upload);
         obj.state.upload_tracker.flush_all_mapped()
@@ -460,6 +464,9 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
         if submit_gate.is_some() || free_gate.is_some() {
             let _ = sa.reconcile_coherent_cpu_writes();
         }
+    }
+    if let Some(sa) = submit_arena.as_deref() {
+        sa.report_extent_diag_if_due();
     }
     // Submit-time Loop 3 scan (`#1157`), before any list is materialized. One atomic load when
     // no list holds a scan record.
@@ -618,6 +625,15 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
         }
         break;
     }
+    if let Some(sa) = submit_arena.as_deref()
+        && sa.extent_diag_on()
+        && sa.has_any()
+    {
+        sa.note_submit_reach(!validated_lists.iter().any(|cl| {
+            cl.state.binds_va_table()
+                || !cl.state.snapshot_referenced_cbv_srv_uav_heaps().is_empty()
+        }));
+    }
     if scan_replays > 0 {
         crate::trace::record_diag_shadow_submit_scan(&crate::trace::ShadowSubmitScanCounts {
             lists_replayed: scan_replays,
@@ -627,13 +643,14 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
     if !ids.is_empty() {
         let descriptor_cost = frame_cost::scope(Category::Descriptors);
         if obj.state.device_origin == DeviceOrigin::Xbox {
-            let covered_watched = obj
+            frame_cost::add_descriptor_submission();
+            let covered = obj
                 .state
                 .descriptors
                 .sync_all_shader_visible_heaps(&*obj.state.host);
             for cl in &validated_lists {
                 for (heap, start_slot, count) in cl.state.snapshot_bound_table_ranges() {
-                    if covered_watched.contains(&(Arc::as_ptr(&heap) as usize)) {
+                    if covered.contains(&(Arc::as_ptr(&heap) as usize)) {
                         continue;
                     }
                     obj.state.descriptors.sync_heap_range(

@@ -19,6 +19,8 @@ use super::vtable::{
     XboxGraphicsCommandListExtensionFn,
 };
 
+#[cfg(test)]
+pub(super) use arg_probe::argument_shape;
 pub(super) use arg_probe::on_close as probe_slot_args_on_close;
 pub use draw_mesh::{DirectMeshDrawStats, snapshot_direct_mesh_draw_stats};
 

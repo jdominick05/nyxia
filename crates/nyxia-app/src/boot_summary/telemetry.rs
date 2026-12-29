@@ -54,6 +54,14 @@ pub(crate) fn format_wave67_telemetry_stderr_lines(
     lines
 }
 
+/// Say how often Xbox slots `27..=31` were called, in every run: a call there records nothing.
+pub(crate) fn emit_xbox_pre_heaps_slot_calls(calls: [u64; 5]) {
+    eprintln!(
+        "{}",
+        nyxia_d3d12::trace::format_xbox_pre_heaps_slot_calls(calls)
+    );
+}
+
 /// Emit concise Wave 67 shutdown diagnostic summaries to `stderr` when tracing is enabled.
 pub(crate) fn emit_wave67_telemetry_stderr(
     telemetry: &Wave67StderrTelemetry,
@@ -231,6 +239,9 @@ pub(crate) struct PipelineCacheSummary {
     /// Raw `VkResult` error code returned by `vkCreatePipelineCache`, when `status == "driver_rejected_fallback"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) vk_result: Option<i32>,
+    /// Saves made during the session, when they were on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) checkpoints: Option<crate::pipeline_cache::CheckpointSummary>,
 }
 
 impl PipelineCacheSummary {
@@ -266,6 +277,7 @@ impl PipelineCacheSummary {
             replaced_with_empty: status.was_replaced_with_empty(),
             reject_reason,
             vk_result,
+            checkpoints: None,
         }
     }
 }

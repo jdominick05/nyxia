@@ -1569,6 +1569,248 @@ mod tests {
     }
 
     #[test]
+    fn linear_uploads_stage_every_change_from_one_reused_copy() {
+        use super::super::xbox_texture::{POOL_IDLE, SPARE_IDLE};
+
+        let host = Arc::new(CountingHost::new());
+        let host_dyn: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+        let tracker = UploadTracker::with_host_and_dirty_page_tracker(&host_dyn, None);
+        let rd = D3D12_RESOURCE_DESC {
+            dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            alignment: 0,
+            width: 16,
+            height: 16,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let layout = compute_xbox_texture_layout(&rd).expect("linear layout");
+        let len = layout.total_size;
+        let (row, pitch) = (16 * 4usize, layout.subresources[0].row_pitch as usize);
+        let mut guest = vec![1u8; len];
+        let base = guest.as_mut_ptr() as usize;
+        let tex_id = host
+            .create_texture(&TextureDesc::texture_2d(
+                16,
+                16,
+                Format::R8G8B8A8Unorm,
+                TextureUsage {
+                    copy_dest: true,
+                    sampled: true,
+                    ..TextureUsage::NONE
+                },
+            ))
+            .unwrap();
+        let backing = Arc::new(XboxTextureGuestBacking::new_with_reaper(
+            base,
+            layout,
+            make_query_for_box(base, len),
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            Format::R8G8B8A8Unorm,
+            tex_id,
+            GpuResourceState::Common,
+            Arc::clone(tracker.staging_reaper()),
+        ));
+        let _res = new_resource_with_xbox_texture_backing(
+            Arc::clone(&host_dyn),
+            ResourceHandle::Texture {
+                id: tex_id,
+                format: Format::R8G8B8A8Unorm,
+            },
+            rd,
+            D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+            D3D12_HEAP_FLAG_NONE,
+            MemoryClass::Device,
+            base as u64,
+            &tracker,
+            Arc::clone(&backing),
+            Box::new(|| {}),
+        );
+        host.record_tex_copies.store(true, Ordering::Release);
+        // Flush and compare what reached the staging buffer with the guest's texels.
+        let uploaded = |guest: &[u8]| {
+            tracker.flush_all_mapped().unwrap();
+            let copies = host.take_recorded_tex_copies();
+            for copy in &copies {
+                for y in 0..16 {
+                    let at = y * copy.row_pitch as usize;
+                    assert_eq!(
+                        copy.bytes[at..at + row],
+                        guest[y * pitch..y * pitch + row],
+                        "row {y}"
+                    );
+                }
+            }
+            copies.len()
+        };
+        let baseline = || {
+            let state = backing.upload_state.lock().unwrap();
+            let bytes = state.last_flushed.as_ref().expect("baseline");
+            (bytes.as_ptr() as usize, bytes.to_vec())
+        };
+
+        assert_eq!(uploaded(&guest), 1);
+        for at in [0, len / 2, len - 1, 0] {
+            // A change, and the same byte changed back.
+            for _ in 0..2 {
+                guest[at] ^= 0x5a;
+                assert_eq!(uploaded(&guest), 1, "change at {at}");
+                assert_eq!(baseline().1, guest);
+                assert_eq!(uploaded(&guest), 0, "unchanged after {at}");
+            }
+        }
+
+        // The two buffers change places: no allocation and no second copy.
+        let (old_baseline, old_spare) = (baseline().0, backing.spare_address().expect("spare"));
+        guest[1] ^= 1;
+        assert_eq!(uploaded(&guest), 1);
+        assert_eq!(baseline().0, old_spare);
+        assert_eq!(backing.spare_address(), Some(old_baseline));
+        let baselines = Arc::clone(tracker.staging_reaper().baselines());
+        assert_eq!(baselines.spare_bytes(), len as u64);
+
+        // A failed submission keeps the change pending.
+        guest[2] ^= 1;
+        host.fail_next_submit.store(true, Ordering::Release);
+        assert!(tracker.flush_all_mapped().is_err());
+        host.take_recorded_tex_copies();
+        assert_eq!(uploaded(&guest), 1);
+
+        // Many clean scans in a row do not drop it: a frame can hold hundreds of submissions.
+        for _ in 0..200 {
+            assert_eq!(uploaded(&guest), 0);
+        }
+        assert!(backing.spare_address().is_some());
+        // Unused for a while: the spare goes, and the next change is still found.
+        backing.age_spare(SPARE_IDLE);
+        assert_eq!(uploaded(&guest), 0);
+        assert_eq!(backing.spare_address(), None);
+        assert_eq!(baselines.spare_bytes(), 0);
+        guest[3] ^= 1;
+        assert_eq!(uploaded(&guest), 1);
+
+        // So do the pooled staging buffers, later.
+        let reaper = tracker.staging_reaper();
+        for _ in 0..1000 {
+            tracker.flush_all_mapped().unwrap();
+        }
+        assert!(reaper.pooled_staging_count() > 0);
+        reaper.age_pool(POOL_IDLE);
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(reaper.pooled_staging_count(), 0);
+        assert!(!host.destroyed_buffers.lock().unwrap().is_empty());
+        guest[4] ^= 1;
+        assert_eq!(uploaded(&guest), 1);
+    }
+
+    #[test]
+    fn linear_uploads_of_several_subresources_copy_into_the_baseline() {
+        let host = Arc::new(CountingHost::new());
+        let host_dyn: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+        let tracker = UploadTracker::with_host_and_dirty_page_tracker(&host_dyn, None);
+        let rd = D3D12_RESOURCE_DESC {
+            dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            alignment: 0,
+            width: 16,
+            height: 16,
+            depth_or_array_size: 1,
+            mip_levels: 2,
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let layout = compute_xbox_texture_layout(&rd).expect("linear layout");
+        let len = layout.total_size;
+        let subs: Vec<(usize, usize)> = layout
+            .subresources
+            .iter()
+            .map(|sub| (sub.offset, sub.size))
+            .collect();
+        assert_eq!(subs.len(), 2);
+        let mut guest = vec![1u8; len];
+        let base = guest.as_mut_ptr() as usize;
+        let mut texture = TextureDesc::texture_2d(
+            16,
+            16,
+            Format::R8G8B8A8Unorm,
+            TextureUsage {
+                copy_dest: true,
+                sampled: true,
+                ..TextureUsage::NONE
+            },
+        );
+        texture.mip_levels = 2;
+        let tex_id = host.create_texture(&texture).unwrap();
+        let backing = Arc::new(XboxTextureGuestBacking::new_with_reaper(
+            base,
+            layout,
+            make_query_for_box(base, len),
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            Format::R8G8B8A8Unorm,
+            tex_id,
+            GpuResourceState::Common,
+            Arc::clone(tracker.staging_reaper()),
+        ));
+        let _res = new_resource_with_xbox_texture_backing(
+            Arc::clone(&host_dyn),
+            ResourceHandle::Texture {
+                id: tex_id,
+                format: Format::R8G8B8A8Unorm,
+            },
+            rd,
+            D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+            D3D12_HEAP_FLAG_NONE,
+            MemoryClass::Device,
+            base as u64,
+            &tracker,
+            Arc::clone(&backing),
+            Box::new(|| {}),
+        );
+        host.record_tex_copies.store(true, Ordering::Release);
+        let flush = |guest: &[u8]| {
+            tracker.flush_all_mapped().unwrap();
+            let copies = host.take_recorded_tex_copies();
+            if !copies.is_empty() {
+                let state = backing.upload_state.lock().unwrap();
+                let baseline = state.last_flushed.as_ref().expect("baseline");
+                for &(offset, size) in &subs {
+                    assert_eq!(
+                        baseline[offset..offset + size],
+                        guest[offset..offset + size]
+                    );
+                }
+            }
+            copies
+        };
+
+        assert!(!flush(&guest).is_empty());
+        for (mip, &(offset, size)) in subs.iter().enumerate() {
+            for at in [offset, offset + size - 1] {
+                guest[at] ^= 0x5a;
+                let copies = flush(&guest);
+                let copy = copies
+                    .iter()
+                    .find(|copy| copy.mip == mip as u32)
+                    .unwrap_or_else(|| panic!("mip {mip} not uploaded for byte {at}"));
+                assert!(copy.bytes.contains(&(1 ^ 0x5a)));
+                assert!(flush(&guest).is_empty(), "unchanged after byte {at}");
+            }
+        }
+        let baselines = tracker.staging_reaper().baselines();
+        assert!(baselines.spare_bytes() > 0 && baselines.spare_bytes() <= len as u64);
+    }
+
+    #[test]
     fn batched_upload_emits_one_submit_invalidates_on_error_and_budgets_pending() {
         let host = Arc::new(CountingHost::new());
         let host_dyn: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
@@ -3241,5 +3483,381 @@ mod tests {
             vec![0, 1, 2, 4]
         );
         assert_eq!(par.clean_detile_delta, 0);
+    }
+}
+
+#[cfg(test)]
+mod unchanged_reupload_tests {
+    use std::sync::Arc;
+
+    use gantry_host_api::HostGpu;
+    use gantry_host_api::mock::MockHost;
+    use gantry_host_api::resource::Format;
+    use gantry_host_api::resource::{ResourceState, TextureDesc, TextureUsage};
+
+    use crate::exports::{GuestVirtualAllocation, VirtualAllocationQueryCallback};
+    use crate::resource::{
+        FIRST_UPLOAD_BATCH_TEXTURES, UploadTracker, XboxTextureGuestBacking,
+        XboxTextureStagingReaper, compute_xbox_texture_layout,
+    };
+    use crate::trace::InlineTextureResidencyTelemetry;
+    use crate::types::{
+        D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE,
+        DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+    };
+
+    struct Fixture {
+        mock: Arc<MockHost>,
+        host: Arc<dyn HostGpu>,
+        guest: Vec<u8>,
+        backing: Arc<XboxTextureGuestBacking>,
+        telemetry: Arc<InlineTextureResidencyTelemetry>,
+        /// Whether the guest range answers as committed and readable.
+        readable: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    /// A tiled texture that the GPU may write and that the title never maps.
+    fn tiled_uav_texture() -> Fixture {
+        texture_on(&Arc::new(MockHost::new()), None)
+    }
+
+    /// The same on `mock`, with `reaper` when it has to share one.
+    fn texture_on(mock: &Arc<MockHost>, reaper: Option<&Arc<XboxTextureStagingReaper>>) -> Fixture {
+        let mock = Arc::clone(mock);
+        let host: Arc<dyn HostGpu> = mock.clone();
+        let layout = compute_xbox_texture_layout(&D3D12_RESOURCE_DESC {
+            dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            alignment: 0,
+            width: 128,
+            height: 128,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: 0x109,
+            flags: D3D12_RESOURCE_FLAG_NONE,
+        })
+        .expect("tiled layout");
+        let guest = vec![1u8; layout.total_size];
+        let (base, len) = (guest.as_ptr() as usize, guest.len());
+        let readable = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let committed = Arc::clone(&readable);
+        let query: VirtualAllocationQueryCallback = Arc::new(move |addr| {
+            (addr >= base && addr < base + len).then(|| GuestVirtualAllocation {
+                allocation_base: base,
+                allocation_size: len,
+                region_base: base,
+                region_size: len,
+                committed: committed.load(std::sync::atomic::Ordering::SeqCst),
+                protection: 0x04, // PAGE_READWRITE
+                is_physical: false,
+            })
+        });
+        let tex_id = host
+            .create_texture(&TextureDesc::texture_2d(
+                128,
+                128,
+                Format::R8G8B8A8Unorm,
+                TextureUsage {
+                    copy_dest: true,
+                    sampled: true,
+                    unordered_access: true,
+                    ..TextureUsage::NONE
+                },
+            ))
+            .unwrap();
+        let telemetry = Arc::new(InlineTextureResidencyTelemetry::new());
+        let backing = XboxTextureGuestBacking::new_with_reaper(
+            base,
+            layout,
+            query,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            Format::R8G8B8A8Unorm,
+            tex_id,
+            ResourceState::Common,
+            reaper.map_or_else(
+                || Arc::new(XboxTextureStagingReaper::new_standalone()),
+                Arc::clone,
+            ),
+        )
+        .with_telemetry(Arc::clone(&telemetry));
+        let backing = Arc::new(backing);
+        Fixture {
+            mock,
+            host,
+            guest,
+            backing,
+            telemetry,
+            readable,
+        }
+    }
+
+    #[test]
+    fn unchanged_guest_bytes_are_not_uploaded_over_what_the_gpu_rendered() {
+        let mut f = tiled_uav_texture();
+        assert!(f.backing.upload_dirty_subresources(&f.host).unwrap() > 0);
+        let (submits, detiles) = (f.mock.submissions(), f.backing.detile_count());
+
+        // Whatever the GPU wrote into the texture since then stays: nothing is copied over it.
+        assert_eq!(f.backing.upload_dirty_subresources(&f.host).unwrap(), 0);
+        assert_eq!(f.mock.submissions(), submits);
+        assert_eq!(f.backing.detile_count(), detiles);
+        let counted = f.telemetry.snapshot();
+        assert_eq!(counted.reupload_skipped, 1);
+        assert!(counted.reupload_skipped_bytes > 0);
+        assert!(counted.reupload_hashed_bytes >= counted.reupload_skipped_bytes);
+
+        // New guest bytes win over the GPU's content, as they did before.
+        f.guest[0] = 2;
+        assert!(f.backing.upload_dirty_subresources(&f.host).unwrap() > 0);
+        assert_eq!(f.mock.submissions(), submits + 1);
+        assert_eq!(f.backing.upload_dirty_subresources(&f.host).unwrap(), 0);
+        assert_eq!(f.mock.submissions(), submits + 1);
+    }
+
+    #[test]
+    fn a_second_reference_before_a_submission_is_compared_at_that_submission() {
+        let mut f = tiled_uav_texture();
+        let tracker = UploadTracker::with_host_and_dirty_page_tracker(&f.host, None);
+        assert!(f.backing.upload_dirty_subresources(&f.host).unwrap() > 0);
+        assert_eq!(tracker.upload_on_reference(&f.host, &f.backing), 0);
+        tracker.flush_all_mapped().unwrap();
+        f.guest[0] = 4;
+        assert!(tracker.upload_on_reference(&f.host, &f.backing) > 0);
+        let submits = f.mock.submissions();
+
+        // The title writes between two descriptors of one submission.
+        f.guest[0] = 2;
+        assert_eq!(tracker.upload_on_reference(&f.host, &f.backing), 0);
+        assert_eq!(tracker.upload_on_reference(&f.host, &f.backing), 0);
+        assert_eq!(f.mock.submissions(), submits);
+        assert_eq!(f.telemetry.snapshot().reupload_deferred, 1);
+
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(f.mock.submissions(), submits + 1);
+
+        // Nothing is left over, and the next window compares at once again.
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(f.mock.submissions(), submits + 1);
+        f.guest[0] = 3;
+        assert!(tracker.upload_on_reference(&f.host, &f.backing) > 0);
+    }
+
+    /// A tracker and `count` new textures on its reaper, none of them queued yet.
+    fn new_textures(
+        count: usize,
+    ) -> (Arc<MockHost>, Arc<dyn HostGpu>, UploadTracker, Vec<Fixture>) {
+        let mock = Arc::new(MockHost::new());
+        let host: Arc<dyn HostGpu> = mock.clone();
+        let tracker = UploadTracker::with_host_and_dirty_page_tracker(&host, None);
+        let textures = (0..count)
+            .map(|_| texture_on(&mock, Some(tracker.staging_reaper())))
+            .collect();
+        (mock, host, tracker, textures)
+    }
+
+    fn queue(tracker: &UploadTracker, f: &Fixture) {
+        tracker.queue_first_upload(&f.host, &f.backing, false, false);
+    }
+
+    #[test]
+    fn new_textures_go_up_in_one_submission_at_the_next_submission_of_the_title() {
+        let (mock, host, tracker, textures) = new_textures(3);
+        textures.iter().for_each(|f| queue(&tracker, f));
+        assert_eq!(mock.submissions(), 0);
+        assert!(textures.iter().all(|f| f.backing.detile_count() == 0));
+
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(mock.submissions(), 1);
+        for f in &textures {
+            assert_eq!(f.backing.upload_dirty_subresources(&host).unwrap(), 0);
+        }
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(mock.submissions(), 1);
+    }
+
+    #[test]
+    fn a_full_list_goes_up_without_waiting_for_the_title() {
+        let (mock, _host, tracker, textures) = new_textures(FIRST_UPLOAD_BATCH_TEXTURES + 1);
+        for f in &textures[..FIRST_UPLOAD_BATCH_TEXTURES - 1] {
+            queue(&tracker, f);
+        }
+        assert_eq!(mock.submissions(), 0);
+        queue(&tracker, &textures[FIRST_UPLOAD_BATCH_TEXTURES - 1]);
+        assert_eq!(mock.submissions(), 1);
+        queue(&tracker, &textures[FIRST_UPLOAD_BATCH_TEXTURES]);
+        assert_eq!(mock.submissions(), 1);
+    }
+
+    #[test]
+    fn a_reference_to_a_queued_texture_uploads_nothing_and_the_batch_reads_the_newest_bytes() {
+        let (mock, host, tracker, mut textures) = new_textures(1);
+        queue(&tracker, &textures[0]);
+        textures[0].guest[0] = 2;
+        assert_eq!(tracker.upload_on_reference(&host, &textures[0].backing), 0);
+        assert_eq!(mock.submissions(), 0);
+
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(mock.submissions(), 1);
+        // Unchanged against what the batch uploaded, so it read the write above.
+        assert_eq!(
+            textures[0]
+                .backing
+                .upload_dirty_subresources(&host)
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_texture_destroyed_or_retired_before_the_batch_is_left_out() {
+        let (mock, host, tracker, textures) = new_textures(2);
+        textures.iter().for_each(|f| queue(&tracker, f));
+        textures[0].backing.mark_destroyed();
+        assert!(textures[1].backing.destroy_host_resources(host.as_ref()));
+
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(mock.submissions(), 0);
+    }
+
+    #[test]
+    fn a_submission_waits_for_a_batch_that_another_thread_has_taken() {
+        let (_mock, host, tracker, textures) = new_textures(1);
+        queue(&tracker, &textures[0]);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let taken = tracker.staging_reaper().first_upload_order();
+            let other = scope.spawn(|| {
+                tracker.flush_first_uploads(&host);
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!done.load(std::sync::atomic::Ordering::SeqCst));
+            drop(taken);
+            other.join().unwrap();
+        });
+        assert!(done.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_submission_that_sees_a_queued_texture_sends_it_even_while_it_is_being_queued() {
+        let (mock, host, tracker, textures) = new_textures(1);
+        let gap = Arc::new(std::sync::Barrier::new(2));
+        *tracker.first_upload_gap.lock().unwrap() = Some(Arc::clone(&gap));
+        std::thread::scope(|scope| {
+            scope.spawn(|| queue(&tracker, &textures[0]));
+            // The other thread has marked the texture and not listed it yet.
+            gap.wait();
+            let submitter = scope.spawn(|| {
+                assert_eq!(tracker.upload_on_reference(&host, &textures[0].backing), 0);
+                tracker.flush_first_uploads(&host);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            gap.wait();
+            submitter.join().unwrap();
+            assert_eq!(mock.submissions(), 1);
+        });
+    }
+
+    #[test]
+    fn textures_that_become_readable_after_their_descriptor_go_up_in_one_submission() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let (mock, host, tracker, textures) = new_textures(3);
+        for (index, f) in textures.iter().enumerate() {
+            f.readable.store(false, SeqCst);
+            // One of them is a texture the title can no longer write through the GPU.
+            tracker.queue_first_upload(&f.host, &f.backing, index == 0, false);
+        }
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(mock.submissions(), 0);
+
+        // Referenced again while unreadable, and then readable: the further references are put
+        // off to the submission, which sends all three together.
+        for f in &textures {
+            assert_eq!(tracker.upload_on_reference(&host, &f.backing), 0);
+        }
+        tracker.flush_first_uploads(&host);
+        for f in &textures {
+            f.readable.store(true, SeqCst);
+            assert_eq!(tracker.upload_on_reference(&host, &f.backing), 0);
+        }
+        assert_eq!(mock.submissions(), 0);
+
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(mock.submissions(), 1);
+        for f in &textures {
+            assert_eq!(f.backing.upload_dirty_subresources(&host).unwrap(), 0);
+        }
+        assert_eq!(mock.submissions(), 1);
+    }
+
+    #[test]
+    fn a_reference_to_a_texture_never_uploaded_waits_for_the_batch() {
+        let (mock, host, tracker, textures) = new_textures(3);
+        for f in &textures {
+            assert_eq!(tracker.upload_on_reference(&host, &f.backing), 0);
+        }
+        assert_eq!(mock.submissions(), 0);
+        tracker.flush_first_uploads(&host);
+        assert_eq!(mock.submissions(), 1);
+    }
+
+    #[test]
+    fn a_reference_that_overtakes_the_queueing_of_a_texture_reads_it_once() {
+        let (mock, host, tracker, textures) = new_textures(1);
+        let f = &textures[0];
+        assert_eq!(tracker.upload_on_reference(&host, &f.backing), 0);
+        queue(&tracker, f);
+
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(mock.submissions(), 1);
+        assert_eq!(f.backing.detile_count(), 1);
+    }
+
+    #[test]
+    fn a_texture_unreadable_at_its_descriptor_is_counted_and_counted_again_when_read() {
+        let (mock, _host, tracker, textures) = new_textures(1);
+        let f = &textures[0];
+        f.readable.store(false, std::sync::atomic::Ordering::SeqCst);
+        queue(&tracker, f);
+        let counted = f.telemetry.snapshot();
+        assert_eq!((counted.unreadable_created, counted.readable_later), (1, 0));
+        assert!(counted.unreadable_created_bytes > 0);
+
+        // Readable by the time the batch reads it.
+        f.readable.store(true, std::sync::atomic::Ordering::SeqCst);
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(mock.submissions(), 1);
+        let counted = f.telemetry.snapshot();
+        assert_eq!(counted.readable_later, 1);
+        assert_eq!(
+            counted.readable_later_bytes,
+            counted.unreadable_created_bytes
+        );
+    }
+
+    #[test]
+    fn an_upload_that_fails_is_counted_and_fails_no_submission() {
+        let mut f = tiled_uav_texture();
+        let tracker = UploadTracker::with_host_and_dirty_page_tracker(&f.host, None);
+        // Its first content is there, so that a reference compares at once and not in a batch.
+        assert!(f.backing.upload_dirty_subresources(&f.host).unwrap() > 0);
+        f.guest[0] = 2;
+        // The host refuses a copy into a texture it no longer has.
+        f.host.destroy_texture(f.backing.tex_id);
+        let submits = f.mock.submissions();
+
+        assert_eq!(tracker.upload_on_reference(&f.host, &f.backing), 0);
+        assert_eq!(f.telemetry.snapshot().reupload_failed, 1);
+
+        // The comparison put off to the submission fails too, and the submission goes on.
+        assert_eq!(tracker.upload_on_reference(&f.host, &f.backing), 0);
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(f.telemetry.snapshot().reupload_failed, 2);
+        assert_eq!(f.mock.submissions(), submits);
     }
 }

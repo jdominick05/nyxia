@@ -5,6 +5,7 @@ mod pointer_validation_tests;
 mod quiet_exit_tests;
 mod rebar_tests;
 mod root_bounds_tests;
+mod root_constant_tests;
 mod root_keep_tests;
 pub(crate) mod shadow_arena_tests;
 mod uma_sparse_tests;
