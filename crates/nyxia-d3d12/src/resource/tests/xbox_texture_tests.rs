@@ -3088,7 +3088,7 @@ fn map_keeps_linear_texture_hot_and_unmapped_ever_mapped_demotes_after_streak() 
 }
 
 #[test]
-fn unreadable_and_destroyed_linear_scans_do_not_increment_streak() {
+fn unreadable_linear_scans_advance_streak_and_destroyed_does_not() {
     use crate::types::{D3D12_TEXTURE_LAYOUT_XBOX_LINEAR, DXGI_FORMAT_R8G8B8A8_UNORM};
 
     let state = Arc::new(Mutex::new(RecordingState::default()));
@@ -3104,7 +3104,8 @@ fn unreadable_and_destroyed_linear_scans_do_not_increment_streak() {
     let lin_layout = compute_xbox_texture_layout(&rd_lin).unwrap();
     let guest = vec![0u8; lin_layout.total_size];
 
-    // Unreadable backing (query always returns None).
+    // Uncommitted/unreadable backing (query always returns None) must advance clean_submit_streak
+    // so textures without committed memory demote to cold instead of staying hot forever.
     let unreadable_tex = host
         .create_texture(&TextureDesc::texture_2d(
             4,
@@ -3129,9 +3130,12 @@ fn unreadable_and_destroyed_linear_scans_do_not_increment_streak() {
     for _ in 0..(LINEAR_COLD_STREAK_THRESHOLD + 2) {
         assert_eq!(unreadable.upload_dirty_subresources(&host).unwrap(), 0);
     }
-    assert_eq!(unreadable.clean_submit_streak(), 0);
+    assert_eq!(
+        unreadable.clean_submit_streak(),
+        LINEAR_COLD_STREAK_THRESHOLD + 2
+    );
 
-    // Destroyed backing.
+    // Destroyed backing must NOT advance clean_submit_streak.
     let destroyed_tex = host
         .create_texture(&TextureDesc::texture_2d(
             4,
@@ -3580,7 +3584,9 @@ fn pending_tiled_demotes_to_cold_budget_repromotes_and_respects_force_full() {
     );
     let tiled_layout = compute_xbox_texture_layout(&rd_tiled).unwrap();
 
-    // Unreadable pending tiled backing must NOT advance clean_submit_streak.
+    // Uncommitted/unreadable pending tiled backing MUST advance clean_submit_streak so textures
+    // without committed memory demote into the cold pending bucket instead of staying hot forever;
+    // destroyed backings still never advance the streak.
     let unreadable_buf = vec![0u8; tiled_layout.total_size];
     let unreadable_tex = host
         .create_texture(&TextureDesc::texture_2d(
@@ -3616,7 +3622,19 @@ fn pending_tiled_demotes_to_cold_budget_repromotes_and_respects_force_full() {
             0
         );
     }
-    assert_eq!(unreadable_backing.clean_submit_streak(), 0);
+    assert_eq!(
+        unreadable_backing.clean_submit_streak(),
+        LINEAR_COLD_STREAK_THRESHOLD
+    );
+    unreadable_backing.mark_destroyed();
+    let streak_at_destroy = unreadable_backing.clean_submit_streak();
+    assert_eq!(
+        unreadable_backing
+            .upload_pending_subresources(&host)
+            .unwrap(),
+        0
+    );
+    assert_eq!(unreadable_backing.clean_submit_streak(), streak_at_destroy);
 
     // 40 permanently-zero pending tiled placed textures (> MAX_COLD_PENDING_TILED_SCANS_PER_SUBMIT).
     let count = MAX_COLD_PENDING_TILED_SCANS_PER_SUBMIT + 24;

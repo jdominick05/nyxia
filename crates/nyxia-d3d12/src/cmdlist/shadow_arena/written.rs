@@ -18,6 +18,14 @@ use super::ownership::hash_page_bytes;
 use super::walk::MAX_RUN_BYTES;
 
 /// Largest staging buffer of a flush; small in tests, so that they go through several.
+/// Staged bytes submitted without a wait beyond which the next copy list is waited for, so staging
+/// memory cannot pile up behind a slow GPU.
+pub(super) const STAGING_UNWAITED_BYTES: u64 = if cfg!(test) {
+    32 * 1024
+} else {
+    256 * 1024 * 1024
+};
+
 const STAGING_BYTES: u64 = if cfg!(test) {
     8 * 1024
 } else {

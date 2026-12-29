@@ -23,7 +23,7 @@ use super::super::gfx10_swizzle::{
     subresource_has_nonzero_3d,
 };
 use super::super::{
-    DYNAMIC_XBOX_TEXTURE_COLD_STREAK_THRESHOLD, LINEAR_COLD_STREAK_THRESHOLD,
+    DYNAMIC_XBOX_TEXTURE_COLD_STREAK_THRESHOLD, LINEAR_COLD_STREAK_THRESHOLD, TrackerBinding,
     committed_readable_prefix_len, is_committed_readable_guest_range,
 };
 use super::batch::{PreparedTextureUpload, SubresourceStagingPlan};
@@ -140,8 +140,7 @@ pub(crate) struct XboxTextureGuestBacking {
     upload_count: AtomicU32,
     clean_submit_streak: AtomicU32,
     has_pending: AtomicBool,
-    in_dormant: AtomicBool,
-    dormant_wake: OnceLock<Arc<AtomicBool>>,
+    tracker_binding: OnceLock<Arc<TrackerBinding>>,
     destroyed: AtomicBool,
     #[cfg(test)]
     detile_count: AtomicUsize,
@@ -210,8 +209,7 @@ impl XboxTextureGuestBacking {
             upload_count: AtomicU32::new(0),
             clean_submit_streak: AtomicU32::new(0),
             has_pending: AtomicBool::new(false),
-            in_dormant: AtomicBool::new(false),
-            dormant_wake: OnceLock::new(),
+            tracker_binding: OnceLock::new(),
             destroyed: AtomicBool::new(false),
             #[cfg(test)]
             detile_count: AtomicUsize::new(0),
@@ -401,31 +399,32 @@ impl XboxTextureGuestBacking {
         }
     }
 
-    /// Attach the owning [`super::super::UploadTracker`]'s dormant-reactivation flag.
+    /// Attach the owning [`super::super::UploadTracker`] slot binding (called once at
+    /// registration).
     #[inline]
-    pub(crate) fn set_dormant_wake(&self, flag: &Arc<AtomicBool>) {
-        let _ = self.dormant_wake.set(Arc::clone(flag));
+    pub(crate) fn attach_tracker_binding(&self, binding: &Arc<TrackerBinding>) {
+        let _ = self.tracker_binding.set(Arc::clone(binding));
     }
 
-    /// Return `true` when this backing has a dormant-reactivation flag attached.
+    /// Return the owning [`super::super::UploadTracker`] slot binding, if registered.
     #[inline]
-    pub(crate) fn has_dormant_wake(&self) -> bool {
-        self.dormant_wake.get().is_some()
+    pub(crate) fn tracker_binding(&self) -> Option<&Arc<TrackerBinding>> {
+        self.tracker_binding.get()
     }
 
-    /// Record whether this backing currently sits in `UploadTracker`'s dormant list.
+    /// Notify the owning [`super::super::UploadTracker`] to re-evaluate this backing's bucket.
     #[inline]
-    pub(crate) fn set_in_dormant(&self, dormant: bool) {
-        self.in_dormant.store(dormant, Ordering::Release);
+    pub(crate) fn notify_tracker_reclassify(&self) {
+        if let Some(binding) = self.tracker_binding.get() {
+            binding.notify_reclassify();
+        }
     }
 
-    /// Signal the owning `UploadTracker` to reactivate this backing if it is currently dormant.
+    /// Notify the owning [`super::super::UploadTracker`] to remove this backing's slot in O(1).
     #[inline]
-    pub(crate) fn wake_from_dormant(&self) {
-        if self.in_dormant.load(Ordering::Acquire)
-            && let Some(flag) = self.dormant_wake.get()
-        {
-            flag.store(true, Ordering::Release);
+    pub(crate) fn notify_tracker_remove(&self) {
+        if let Some(binding) = self.tracker_binding.get() {
+            binding.notify_remove();
         }
     }
 
@@ -481,13 +480,13 @@ impl XboxTextureGuestBacking {
 
     #[cfg(test)]
     pub(crate) fn mark_pending_for_test(&self, subs: Vec<usize>) {
-        let mut st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
         let has = !subs.is_empty();
-        st.pending_unpopulated = subs;
-        self.has_pending.store(has, Ordering::Release);
-        if has {
-            self.wake_from_dormant();
+        {
+            let mut st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
+            st.pending_unpopulated = subs;
+            self.has_pending.store(has, Ordering::Release);
         }
+        self.notify_tracker_reclassify();
     }
 
     #[cfg(test)]
@@ -519,14 +518,18 @@ impl XboxTextureGuestBacking {
         self.clean_submit_streak.load(Ordering::Acquire)
     }
 
-    /// Record a completed clean dirty-subresource compare (saturating at `u32::MAX`).
+    /// Record a completed clean dirty-subresource compare (saturating at `u32::MAX`) and return
+    /// the updated streak.
     #[inline]
-    pub(crate) fn record_clean_scan(&self) {
-        let _ =
-            self.clean_submit_streak
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |streak| {
-                    streak.checked_add(1)
-                });
+    pub(crate) fn record_clean_scan(&self) -> u32 {
+        let new_streak = match self.clean_submit_streak.try_update(
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |streak| streak.checked_add(1),
+        ) {
+            Ok(prev) => prev.saturating_add(1),
+            Err(cur) => cur,
+        };
         let mut spare = self.spare();
         if spare
             .as_ref()
@@ -534,12 +537,14 @@ impl XboxTextureGuestBacking {
         {
             *spare = None;
         }
+        new_streak
     }
 
-    /// Reset the clean-scan streak so the backing remains on the hot every-submit scan path.
+    /// Reset the clean-scan streak so the backing remains on the hot every-submit scan path,
+    /// returning the previous streak.
     #[inline]
-    pub(crate) fn record_dirty_upload(&self) {
-        self.clean_submit_streak.store(0, Ordering::Release);
+    pub(crate) fn record_dirty_upload(&self) -> u32 {
+        self.clean_submit_streak.swap(0, Ordering::AcqRel)
     }
 
     /// Record a completed staging upload (saturating at `u32::MAX`).
@@ -571,10 +576,12 @@ impl XboxTextureGuestBacking {
 
     /// Mark this backing destroyed so weak tracker entries never issue uploads against it.
     pub(crate) fn mark_destroyed(&self) {
-        let _st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
-        self.destroyed.store(true, Ordering::Release);
-        self.has_pending.store(false, Ordering::Release);
-        self.wake_from_dormant();
+        {
+            let _st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
+            self.destroyed.store(true, Ordering::Release);
+            self.has_pending.store(false, Ordering::Release);
+        }
+        self.notify_tracker_remove();
     }
 
     /// Return `(width, height)` of subresource 0 for trace diagnostics.
@@ -972,9 +979,12 @@ impl XboxTextureGuestBacking {
 
         let Some((readable_len, pin)) = self.pin_readable_guest_len() else {
             if track_pending_if_zero && sub_count > 0 {
-                let mut st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
-                st.pending_unpopulated = (0..sub_count).collect();
-                self.has_pending.store(true, Ordering::Release);
+                {
+                    let mut st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
+                    st.pending_unpopulated = (0..sub_count).collect();
+                    self.has_pending.store(true, Ordering::Release);
+                }
+                self.notify_tracker_reclassify();
             }
             return None;
         };
@@ -1003,10 +1013,12 @@ impl XboxTextureGuestBacking {
         drop(pin);
 
         if track_pending_if_zero && !zero.is_empty() {
-            let mut st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
-            st.pending_unpopulated = zero;
-            self.has_pending.store(true, Ordering::Release);
-            self.wake_from_dormant();
+            {
+                let mut st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
+                st.pending_unpopulated = zero;
+                self.has_pending.store(true, Ordering::Release);
+            }
+            self.notify_tracker_reclassify();
         }
         (!nonzero.is_empty()).then_some((nonzero, Some(snapshots)))
     }
@@ -1369,15 +1381,23 @@ impl XboxTextureGuestBacking {
         if overtaken {
             st.uploaded_hashes = Vec::new();
         }
+        let mut pending_emptied = false;
         if !st.pending_unpopulated.is_empty() {
             st.pending_unpopulated
                 .retain(|idx| valid_subs.binary_search(idx).is_err());
-            self.has_pending
-                .store(!st.pending_unpopulated.is_empty(), Ordering::Release);
+            let still_pending = !st.pending_unpopulated.is_empty();
+            self.has_pending.store(still_pending, Ordering::Release);
+            pending_emptied = !still_pending;
         }
+        let mut promoted_from_cold = false;
         if total_guest_bytes > 0 {
-            self.record_dirty_upload();
+            let prev_streak = self.record_dirty_upload();
+            promoted_from_cold = prev_streak >= LINEAR_COLD_STREAK_THRESHOLD;
             self.record_completed_upload();
+        }
+        drop(st);
+        if pending_emptied || promoted_from_cold {
+            self.notify_tracker_reclassify();
         }
         total_guest_bytes
     }
@@ -1658,15 +1678,23 @@ impl XboxTextureGuestBacking {
         } else {
             self.commit_baselines_locked(&mut st, &valid_subs, snapshots)
         };
+        let mut pending_emptied = false;
         if !st.pending_unpopulated.is_empty() {
             st.pending_unpopulated
                 .retain(|idx| valid_subs.binary_search(idx).is_err());
-            self.has_pending
-                .store(!st.pending_unpopulated.is_empty(), Ordering::Release);
+            let still_pending = !st.pending_unpopulated.is_empty();
+            self.has_pending.store(still_pending, Ordering::Release);
+            pending_emptied = !still_pending;
         }
+        let mut promoted_from_cold = false;
         if total_guest_bytes > 0 {
-            self.record_dirty_upload();
+            let prev_streak = self.record_dirty_upload();
+            promoted_from_cold = prev_streak >= LINEAR_COLD_STREAK_THRESHOLD;
             self.record_completed_upload();
+        }
+        drop(st);
+        if pending_emptied || promoted_from_cold {
+            self.notify_tracker_reclassify();
         }
 
         Ok(total_guest_bytes)
@@ -1693,6 +1721,7 @@ impl XboxTextureGuestBacking {
             return Ok(None);
         }
         let Some((readable_len, pin)) = self.pin_readable_guest_len() else {
+            self.record_clean_scan();
             return Ok(None);
         };
         // SAFETY: `pin_readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
@@ -1958,6 +1987,7 @@ impl XboxTextureGuestBacking {
             return Ok(None);
         }
         let Some((readable_len, pin)) = self.pin_readable_guest_len() else {
+            self.record_clean_scan();
             return Ok(None);
         };
         // SAFETY: `pin_readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
@@ -2071,6 +2101,10 @@ impl XboxTextureGuestBacking {
             return Ok(0);
         }
         let Some((readable_len, pin)) = self.pin_readable_guest_len() else {
+            let streak = self.record_clean_scan();
+            if streak == LINEAR_COLD_STREAK_THRESHOLD {
+                self.notify_tracker_reclassify();
+            }
             return Ok(0);
         };
         // SAFETY: `pin_readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
@@ -2096,7 +2130,10 @@ impl XboxTextureGuestBacking {
         };
         if newly_populated.is_empty() {
             drop(pin);
-            self.record_clean_scan();
+            let streak = self.record_clean_scan();
+            if streak == LINEAR_COLD_STREAK_THRESHOLD {
+                self.notify_tracker_reclassify();
+            }
             return Ok(0);
         }
         newly_populated.sort_unstable();
@@ -2123,6 +2160,10 @@ impl XboxTextureGuestBacking {
             return Ok(0);
         }
         let Some((readable_len, pin)) = self.pin_readable_guest_len() else {
+            let streak = self.record_clean_scan();
+            if streak == self.cold_streak_threshold() {
+                self.notify_tracker_reclassify();
+            }
             return Ok(0);
         };
         // SAFETY: `pin_readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
@@ -2131,6 +2172,9 @@ impl XboxTextureGuestBacking {
             unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
         let Some((dirty_subs, pre_snapped)) = self.scan_dirty_subresources(guest_bytes) else {
             drop(pin);
+            if self.clean_submit_streak() == self.cold_streak_threshold() {
+                self.notify_tracker_reclassify();
+            }
             return Ok(0);
         };
         // For tiled textures without pre-captured snapshots, capture under the SAME pin before
@@ -2170,6 +2214,7 @@ impl XboxTextureGuestBacking {
             self.destroyed.store(true, Ordering::SeqCst);
             self.has_pending.store(false, Ordering::Release);
         }
+        self.notify_tracker_remove();
         // A batch that already records a copy into this texture has to reach the queue, and
         // leave its ticket here, before the texture goes.
         if self.first_upload_running() {
@@ -2187,5 +2232,11 @@ impl XboxTextureGuestBacking {
         } else {
             self.reaper.wait_for_ticket(host, last_val)
         }
+    }
+}
+
+impl Drop for XboxTextureGuestBacking {
+    fn drop(&mut self) {
+        self.notify_tracker_remove();
     }
 }

@@ -1,3 +1,4 @@
+use crate::tls_bridge::call_guest;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -481,8 +482,8 @@ pub(super) unsafe extern "win64" fn win64_init_once_execute_once(
                         *mut c_void,
                         *mut *mut c_void,
                     ) -> i32)= unsafe { std::mem::transmute(init_fn) };
-                    let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
-                    unsafe { f(init_once, parameter, &mut out_ctx) }
+                    let out = &raw mut out_ctx;
+                    call_guest(|| unsafe { f(init_once, parameter, out) })
                     }
                 } else {
                     1

@@ -1,5 +1,6 @@
 //! Clean-room Win32 Threadpool (`kernel32` / `kernelbase`) HLE.
 
+use crate::tls_bridge::call_guest;
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
@@ -45,7 +46,8 @@ fn invoke_tp_callback(
     catch_faults: bool,
     notify_tls_attach: bool,
     label: &'static str,
-    invoke: impl FnOnce(),
+    // The callback call alone: it runs with the guest's static TLS.
+    invoke: impl FnOnce() + Copy,
 ) -> bool {
     if catch_faults {
         crate::exception_dispatch::ensure_thread_stack_guarantee();
@@ -54,7 +56,7 @@ fn invoke_tp_callback(
                 // SAFETY: Called after entering KernelContext and static TLS.
                 unsafe { ctx.modules().notify_thread_tls(true) };
             }
-            invoke();
+            call_guest(invoke);
             0
         });
         match outcome {
@@ -86,8 +88,7 @@ fn invoke_tp_callback(
             }
         }
     } else {
-        let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
-        invoke();
+        call_guest(invoke);
         false
     }
 }

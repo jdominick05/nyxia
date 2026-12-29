@@ -1,5 +1,6 @@
 //! Clean-room PE static TLS callback dispatch and dynamic TLS slots (`TlsAlloc`/`TlsFree`/`TlsGetValue`/`TlsSetValue`).
 
+use crate::tls_bridge::call_guest;
 use std::alloc::{Layout, dealloc};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -308,12 +309,11 @@ pub unsafe fn run_tls_callbacks(pe: &PeImage, base: usize, reason: u32) -> HleRe
     }
     let count = callbacks.len();
     if count > 0 {
-        let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
         for cb_addr in callbacks {
             // SAFETY: `cb_addr` is a validated in-image Win64 TLS callback pointer.
             let func: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize, u32, usize)) =
                 unsafe { std::mem::transmute(cb_addr) };
-            unsafe { func(base, reason, 0) };
+            call_guest(|| unsafe { func(base, reason, 0) });
         }
     }
     Ok(count)
@@ -959,7 +959,7 @@ mod win_tls {
             let (swap_frame, prev_swap_frame) =
                 if use_bridge && crate::tls_bridge::win64::current_thread_swap_frame().is_null() {
                     // Install a pass-through swap frame (`guest_tls_ptr = host_tls_ptr`) so
-                    // `GuestTlsExecScope` tracks `in_guest == 1` across `LoadLibrary` calls that
+                    // the guest scope tracks `in_guest == 1` across `LoadLibrary` calls that
                     // upgrade this placeholder via `refresh_active_guest_static_tls`.
                     // SAFETY: Reads current thread's `gs:[0x58]` (host pointer).
                     let host_tls_ptr = unsafe { read_gs_tls_pointer() };

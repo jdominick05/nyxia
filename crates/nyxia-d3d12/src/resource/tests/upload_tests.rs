@@ -154,8 +154,14 @@ fn persistent_watched_buffer_reset_before_read_coalesce_overflow_and_kill_switch
     let after_clean = crate::trace::snapshot_upload_flush_stats().saturating_sub(before_clean);
     assert!(after_clean.upload_flush_skipped_clean >= 1);
 
-    // 2. Sparse + contiguous dirty pages [1, 2, 3, 7, 8] -> 2 coalesced spans [1..4], [7..9]
-    // and strict reset-before-read ordering!
+    // 2. Sparse + contiguous dirty pages [1, 2, 3, 7, 8] -> 2 coalesced spans [1..4], [7..9],
+    // written in a single host map covering [1..9] with strict reset-before-read ordering and
+    // untouched gap [4..7] preserved!
+    {
+        let mut mapped = host.inner.map_buffer(buf_id, 4 * 4096, 3 * 4096).unwrap();
+        mapped.write(0, &vec![0x5Au8; 3 * 4096]).unwrap();
+        host.inner.unmap_buffer(mapped);
+    }
     unsafe {
         let slice = std::slice::from_raw_parts_mut(ptr.cast::<u8>(), size);
         slice[4096..4 * 4096].fill(0x11);
@@ -172,15 +178,16 @@ fn persistent_watched_buffer_reset_before_read_coalesce_overflow_and_kill_switch
     assert_eq!(mock_state.lock().unwrap().poll_calls, vec![true]);
     {
         let st = state.lock().unwrap();
-        assert_eq!(st.events, vec!["poll_reset", "host_map", "host_map"]);
-        assert_eq!(
-            st.map_calls,
-            vec![(buf_id, 4096, 12288), (buf_id, 7 * 4096, 8192)]
-        );
+        assert_eq!(st.events, vec!["poll_reset", "host_map"]);
+        assert_eq!(st.map_calls, vec![(buf_id, 4096, 8 * 4096)]);
     }
     assert_eq!(
         read_host_bytes(&host, buf_id, 4096, 12288),
         vec![0x11; 12288]
+    );
+    assert_eq!(
+        read_host_bytes(&host, buf_id, 4 * 4096, 3 * 4096),
+        vec![0x5A; 3 * 4096]
     );
     assert_eq!(
         read_host_bytes(&host, buf_id, 7 * 4096, 8192),
@@ -217,7 +224,7 @@ fn persistent_watched_buffer_reset_before_read_coalesce_overflow_and_kill_switch
     tracker.flush_all_mapped().unwrap();
     assert_eq!(
         state.lock().unwrap().map_calls,
-        vec![(buf_id, 16, 48), (buf_id, 5 * 4096, 4096)]
+        vec![(buf_id, 16, 6 * 4096 - 16)]
     );
     assert_eq!(read_host_bytes(&host, buf_id, 16, 48), vec![0x77; 48]);
     assert_eq!(
@@ -262,23 +269,26 @@ fn flush_all_mapped_preserves_remaining_live_uploads_after_error() {
     state.lock().unwrap().fail_buffers.insert(id1);
     let err = tracker.flush_all_mapped().unwrap_err();
     assert!(matches!(err, GpuError::DeviceLost));
-    assert_eq!(tracker.uploads.lock().unwrap().len(), 2);
+    assert_eq!(tracker.tracked_active_upload_count(), 2);
 
     state.lock().unwrap().fail_buffers.clear();
     state.lock().unwrap().map_calls.clear();
     tracker.flush_all_mapped().unwrap();
-    assert_eq!(tracker.uploads.lock().unwrap().len(), 2);
-    assert_eq!(
-        state.lock().unwrap().map_calls,
-        vec![(id1, 0, 512), (id2, 0, 512)]
-    );
+    assert_eq!(tracker.tracked_active_upload_count(), 2);
+    // `id1` failed on the first flush so it must get its full copy now; `id2` already succeeded
+    // and was not mutated, so it is skipped cleanly.
+    assert_eq!(state.lock().unwrap().map_calls, vec![(id1, 0, 512)]);
 
-    // Dropping res1 prunes only res1 on the next flush.
+    // Dropping res1 prunes only res1; mutating res2 flushes only res2 on the next flush.
     drop(res1);
+    unsafe {
+        std::slice::from_raw_parts_mut(p2.cast::<u8>(), 512)[0] = 0x42;
+    }
     state.lock().unwrap().map_calls.clear();
     tracker.flush_all_mapped().unwrap();
-    assert_eq!(tracker.uploads.lock().unwrap().len(), 1);
+    assert_eq!(tracker.tracked_active_upload_count(), 1);
     assert_eq!(state.lock().unwrap().map_calls, vec![(id2, 0, 512)]);
+    assert_eq!(read_host_bytes(&host, id2, 0, 1), vec![0x42]);
 }
 
 #[test]
@@ -477,7 +487,7 @@ fn guest_va_sync_multiple_non_contiguous_dirty_chunks_and_coalescing() {
     );
     assert_eq!(
         state.lock().unwrap().map_calls,
-        vec![(buf_id, 4096, 4096), (buf_id, 10 * 4096, 4096)]
+        vec![(buf_id, 4096, 10 * 4096)]
     );
     assert_eq!(read_host_bytes(&host, buf_id, 4096 + 4, 1), vec![0xAA]);
     assert_eq!(
@@ -1625,4 +1635,1263 @@ fn guest_va_sync_transient_pinner_releases_pin_before_host_upload_and_skips_unma
     assert_eq!(read_host_bytes(&host, buf_id, 0, 16), vec![0x99u8; 16]);
     assert_eq!(acquires.load(Ordering::Acquire), 4);
     drop(res);
+}
+
+/// Deterministic splitmix64 PRNG for randomized reference-model tests (no external crates).
+struct TestRng(u64);
+
+impl TestRng {
+    const fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn next_usize(&mut self, upper: usize) -> usize {
+        if upper == 0 {
+            return 0;
+        }
+        (self.next_u64() as usize) % upper
+    }
+
+    fn next_u8(&mut self) -> u8 {
+        self.next_u64() as u8
+    }
+}
+
+/// Simple reference model for 4 KiB block-granularity dirty diffing.
+fn reference_diff_4k(src: &[u8], prev: &[u8]) -> (Vec<Range<usize>>, Vec<u8>) {
+    assert_eq!(src.len(), prev.len());
+    const CHUNK: usize = 4096;
+    let mut spans: Vec<Range<usize>> = Vec::new();
+    let mut staging: Vec<u8> = Vec::new();
+    let mut offset = 0usize;
+    while offset < src.len() {
+        let end = (offset + CHUNK).min(src.len());
+        if src[offset..end] != prev[offset..end] {
+            if let Some(last) = spans.last_mut()
+                && last.end == offset
+            {
+                last.end = end;
+            } else {
+                spans.push(offset..end);
+            }
+            staging.extend_from_slice(&src[offset..end]);
+        }
+        offset = end;
+    }
+    (spans, staging)
+}
+
+#[test]
+fn guest_va_sync_single_pass_diff_matches_reference_model_under_random_mutations() {
+    let mut rng = TestRng::new(0x51A6_1E9A_5501_2026);
+
+    // Direct helper checks: clean input allocates zero capacity; non-4K sizes match reference.
+    for size in [0usize, 1, 137, 4095, 4096, 4097, 16 * 1024 + 137, 64 * 1024] {
+        let prev: Vec<u8> = (0..size).map(|_| rng.next_u8()).collect();
+        let (clean_spans, clean_staging) = unsafe { diff_blocks_single_pass(prev.as_ptr(), &prev) };
+        assert!(clean_spans.is_empty());
+        assert!(clean_staging.is_empty());
+        assert_eq!(clean_spans.capacity(), 0);
+        assert_eq!(clean_staging.capacity(), 0);
+
+        let mut cur = prev.clone();
+        if size > 0 {
+            for _ in 0..8 {
+                let idx = rng.next_usize(size);
+                cur[idx] ^= rng.next_u8().max(1);
+            }
+        }
+        let got = unsafe { diff_blocks_single_pass(cur.as_ptr(), &prev) };
+        let expected = reference_diff_4k(&cur, &prev);
+        assert_eq!(got, expected, "size={size}");
+    }
+
+    // End-to-end GuestVaSync randomized reference-model check across non-4K and multi-block sizes.
+    for &size in &[4095usize, 4096, 4097, 16 * 1024 + 137, 64 * 1024 + 511] {
+        let state = Arc::new(Mutex::new(RecordingState::default()));
+        let host = RecordingHost::with_shared_state(Arc::clone(&state));
+        let tracker = UploadTracker::default();
+        let mut guest_mem: Vec<u8> = (0..size).map(|_| rng.next_u8()).collect();
+        let mut ref_host = guest_mem.clone();
+        let readable = Arc::new(AtomicBool::new(true));
+        let query = make_guest_va_sync_query(guest_mem.as_ptr() as usize, size, readable);
+        let sync =
+            GuestVaSync::with_initial(guest_mem.as_ptr() as usize, size, query, guest_mem.clone());
+        let (res, buf_id) = make_guest_va_sync_buffer(
+            Arc::clone(&host) as Arc<dyn HostGpu>,
+            &tracker,
+            guest_mem.as_ptr() as u64,
+            size,
+            sync,
+        );
+        // Seed host buffer to match the initial snapshot.
+        {
+            let mut mapped = host.inner.map_buffer(buf_id, 0, size as u64).unwrap();
+            mapped.write(0, &guest_mem).unwrap();
+            host.inner.unmap_buffer(mapped);
+        }
+
+        for round in 0..40 {
+            let mode = rng.next_usize(6);
+            match mode {
+                0 => {
+                    // Clean round: zero changes.
+                }
+                1 => {
+                    // Single random byte mutation.
+                    let idx = rng.next_usize(size);
+                    guest_mem[idx] = rng.next_u8();
+                }
+                2 => {
+                    // Multiple disjoint single-byte mutations across blocks.
+                    let count = 2 + rng.next_usize(5);
+                    for _ in 0..count {
+                        let idx = rng.next_usize(size);
+                        guest_mem[idx] = rng.next_u8();
+                    }
+                }
+                3 => {
+                    // Random contiguous range crossing block boundaries.
+                    let start = rng.next_usize(size);
+                    let max_len = (size - start).min(12 * 1024);
+                    let len = 1 + rng.next_usize(max_len);
+                    let val = rng.next_u8();
+                    guest_mem[start..start + len].fill(val);
+                }
+                4 => {
+                    // Write identical bytes (no net change).
+                    let idx = rng.next_usize(size);
+                    let same = guest_mem[idx];
+                    guest_mem[idx] = same;
+                }
+                _ => {
+                    // Boundary bytes (first, middle, last).
+                    guest_mem[0] ^= 0x55;
+                    guest_mem[size / 2] ^= 0xAA;
+                    guest_mem[size - 1] ^= 0x33;
+                }
+            }
+
+            let (expected_spans, expected_staging) = reference_diff_4k(&guest_mem, &ref_host);
+            let expected_dirty_bytes: u64 = expected_staging.len() as u64;
+            state.lock().unwrap().map_calls.clear();
+            let outcome = res.state.inner.flush_upload_detailed().unwrap();
+            if expected_spans.is_empty() {
+                assert_eq!(
+                    outcome,
+                    UploadFlushOutcome::skipped_clean(),
+                    "size={size} round={round}"
+                );
+                assert!(
+                    state.lock().unwrap().map_calls.is_empty(),
+                    "size={size} round={round}"
+                );
+            } else {
+                let first_start = expected_spans.first().unwrap().start as u64;
+                let last_end = expected_spans.last().unwrap().end as u64;
+                assert_eq!(
+                    outcome,
+                    UploadFlushOutcome {
+                        buffers: 1,
+                        shadow_bytes: 0,
+                        guest_va_sync_bytes: expected_dirty_bytes,
+                        skipped_clean: 0,
+                    },
+                    "size={size} round={round}"
+                );
+                // Must map the host buffer exactly once for all changed spans of the flush.
+                assert_eq!(
+                    state.lock().unwrap().map_calls,
+                    vec![(buf_id, first_start, last_end - first_start)],
+                    "size={size} round={round}"
+                );
+                ref_host.copy_from_slice(&guest_mem);
+            }
+            assert_eq!(
+                read_host_bytes(&host, buf_id, 0, size),
+                ref_host,
+                "size={size} round={round}"
+            );
+        }
+        drop(res);
+    }
+}
+
+#[test]
+fn guest_va_sync_torn_read_is_repaired_on_next_flush_and_never_lost() {
+    use std::sync::atomic::AtomicU8;
+
+    // 1. Deterministic half-block torn write: host and `last_flushed` receive the torn bytes, and
+    //    the next flush after the write completes detects the remaining half and repairs the host.
+    let state = Arc::new(Mutex::new(RecordingState::default()));
+    let host = RecordingHost::with_shared_state(Arc::clone(&state));
+    let tracker = UploadTracker::default();
+    let size = 8192usize;
+    let mut guest_mem = vec![0x11u8; size];
+    let readable = Arc::new(AtomicBool::new(true));
+    let query = make_guest_va_sync_query(guest_mem.as_ptr() as usize, size, readable);
+    let sync = GuestVaSync::new(guest_mem.as_ptr() as usize, size, query);
+    let (res, buf_id) = make_guest_va_sync_buffer(
+        Arc::clone(&host) as Arc<dyn HostGpu>,
+        &tracker,
+        guest_mem.as_ptr() as u64,
+        size,
+        sync,
+    );
+    let _ = res.state.inner.flush_upload_detailed().unwrap();
+    assert_eq!(read_host_bytes(&host, buf_id, 0, size), vec![0x11u8; size]);
+
+    // First half of block 0 written (simulating a torn observation mid-store).
+    guest_mem[0..2048].fill(0x22);
+    let torn = res.state.inner.flush_upload_detailed().unwrap();
+    assert_eq!(torn.buffers, 1);
+    assert_eq!(torn.guest_va_sync_bytes, 4096);
+    assert_eq!(read_host_bytes(&host, buf_id, 0, 2048), vec![0x22u8; 2048]);
+    assert_eq!(
+        read_host_bytes(&host, buf_id, 2048, 2048),
+        vec![0x11u8; 2048]
+    );
+
+    // Second half completes: next flush must detect the mismatch against the torn baseline.
+    guest_mem[2048..4096].fill(0x22);
+    let repaired = res.state.inner.flush_upload_detailed().unwrap();
+    assert_eq!(repaired.buffers, 1);
+    assert_eq!(repaired.guest_va_sync_bytes, 4096);
+    assert_eq!(read_host_bytes(&host, buf_id, 0, 4096), vec![0x22u8; 4096]);
+    assert_eq!(
+        res.state.inner.flush_upload_detailed().unwrap(),
+        UploadFlushOutcome::skipped_clean()
+    );
+    drop(res);
+
+    // 2. Real concurrent writer thread mutating guest bytes while flushes run repeatedly: after
+    //    the writer finishes, one final flush must converge the host to the exact final guest
+    //    bytes with zero lost updates.
+    let conc_size = 64 * 1024usize;
+    let guest_atomic: Vec<AtomicU8> = (0..conc_size).map(|_| AtomicU8::new(0x01)).collect();
+    let base_addr = guest_atomic.as_ptr() as usize;
+    let conc_readable = Arc::new(AtomicBool::new(true));
+    let conc_query = make_guest_va_sync_query(base_addr, conc_size, conc_readable);
+    let conc_host =
+        RecordingHost::with_shared_state(Arc::new(Mutex::new(RecordingState::default())));
+    let conc_tracker = UploadTracker::default();
+    let conc_sync = GuestVaSync::new(base_addr, conc_size, conc_query);
+    let (conc_res, conc_buf_id) = make_guest_va_sync_buffer(
+        Arc::clone(&conc_host) as Arc<dyn HostGpu>,
+        &conc_tracker,
+        base_addr as u64,
+        conc_size,
+        conc_sync,
+    );
+    let _ = conc_res.state.inner.flush_upload_detailed().unwrap();
+
+    let writer_done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let blocks = conc_size / 4096;
+            for gen_idx in 1u8..=160u8 {
+                let b0 = (gen_idx as usize * 3) % blocks;
+                let b1 = (b0 + 5) % blocks;
+                for block in [b0, b1] {
+                    let start = block * 4096;
+                    // Write across the whole 4 KiB block to maximize mid-block tear overlap.
+                    for off in (0..4096).step_by(64) {
+                        guest_atomic[start + off].store(gen_idx, Ordering::Relaxed);
+                        guest_atomic[start + off + 63]
+                            .store(gen_idx.wrapping_mul(7), Ordering::Relaxed);
+                    }
+                }
+            }
+            writer_done.store(true, Ordering::Release);
+        });
+        while !writer_done.load(Ordering::Acquire) {
+            let _ = conc_res.state.inner.flush_upload_detailed().unwrap();
+        }
+    });
+
+    // Final flush after writer stops must repair any earlier torn reads completely.
+    let _ = conc_res.state.inner.flush_upload_detailed().unwrap();
+    let expected_final: Vec<u8> = guest_atomic
+        .iter()
+        .map(|b| b.load(Ordering::Relaxed))
+        .collect();
+    assert_eq!(
+        read_host_bytes(&conc_host, conc_buf_id, 0, conc_size),
+        expected_final
+    );
+    assert_eq!(
+        conc_res.state.inner.flush_upload_detailed().unwrap(),
+        UploadFlushOutcome::skipped_clean()
+    );
+    drop(conc_res);
+}
+
+#[test]
+fn multi_span_flush_maps_host_buffer_once_and_preserves_untouched_gaps() {
+    // 1. GuestVaSync with 4 disjoint dirty blocks (1, 3, 7, 14 out of 16).
+    let state = Arc::new(Mutex::new(RecordingState::default()));
+    let host = RecordingHost::with_shared_state(Arc::clone(&state));
+    let tracker = UploadTracker::default();
+    let size = 16 * 4096usize;
+    let mut guest_mem = vec![0x10u8; size];
+    let readable = Arc::new(AtomicBool::new(true));
+    let query = make_guest_va_sync_query(guest_mem.as_ptr() as usize, size, readable);
+    let sync =
+        GuestVaSync::with_initial(guest_mem.as_ptr() as usize, size, query, guest_mem.clone());
+    let (gvs_res, gvs_id) = make_guest_va_sync_buffer(
+        Arc::clone(&host) as Arc<dyn HostGpu>,
+        &tracker,
+        guest_mem.as_ptr() as u64,
+        size,
+        sync,
+    );
+    {
+        let mut mapped = host.inner.map_buffer(gvs_id, 0, size as u64).unwrap();
+        mapped.write(0, &vec![0x5Au8; size]).unwrap();
+        host.inner.unmap_buffer(mapped);
+    }
+    for (block, pat) in [(1usize, 0xA1u8), (3, 0xA3), (7, 0xA7), (14, 0xAE)] {
+        guest_mem[block * 4096 + 17] = pat;
+    }
+    state.lock().unwrap().map_calls.clear();
+    let outcome = gvs_res.state.inner.flush_upload_detailed().unwrap();
+    assert_eq!(
+        outcome,
+        UploadFlushOutcome {
+            buffers: 1,
+            shadow_bytes: 0,
+            guest_va_sync_bytes: 4 * 4096,
+            skipped_clean: 0,
+        }
+    );
+    assert_eq!(
+        state.lock().unwrap().map_calls,
+        vec![(gvs_id, 4096, 14 * 4096)]
+    );
+    for (block, pat) in [(1usize, 0xA1u8), (3, 0xA3), (7, 0xA7), (14, 0xAE)] {
+        assert_eq!(
+            read_host_bytes(&host, gvs_id, (block * 4096 + 17) as u64, 1),
+            vec![pat]
+        );
+    }
+    for gap_block in [0usize, 2, 4, 5, 6, 8, 9, 10, 11, 12, 13, 15] {
+        assert_eq!(
+            read_host_bytes(&host, gvs_id, (gap_block * 4096) as u64, 32),
+            vec![0x5Au8; 32],
+            "untouched gap block {gap_block} must not be overwritten"
+        );
+    }
+
+    // 2. Map failure on multi-span GuestVaSync preserves dirty state for retry.
+    guest_mem[2 * 4096] = 0xB2;
+    guest_mem[12 * 4096] = 0xBC;
+    state.lock().unwrap().fail_next_map = true;
+    state.lock().unwrap().map_calls.clear();
+    assert!(matches!(
+        gvs_res.state.inner.flush_upload_detailed(),
+        Err(GpuError::DeviceLost)
+    ));
+    state.lock().unwrap().map_calls.clear();
+    let retry = gvs_res.state.inner.flush_upload_detailed().unwrap();
+    assert_eq!(retry.guest_va_sync_bytes, 2 * 4096);
+    assert_eq!(
+        state.lock().unwrap().map_calls,
+        vec![(gvs_id, 2 * 4096, 11 * 4096)]
+    );
+    assert_eq!(read_host_bytes(&host, gvs_id, 2 * 4096, 1), vec![0xB2]);
+    assert_eq!(read_host_bytes(&host, gvs_id, 12 * 4096, 1), vec![0xBC]);
+    drop(gvs_res);
+
+    // 3. Watched shadow buffer with 3 disjoint dirty pages [0, 4, 9] out of 10.
+    let mock_state = Arc::new(Mutex::new(MockWatchedState {
+        next_dirty_pages: vec![9, 0, 4],
+        overflow: false,
+        reset_calls: 0,
+        poll_calls: Vec::new(),
+    }));
+    let dirty_tracker = Arc::new(MockDirtyTracker {
+        page_size: 4096,
+        allocations: Mutex::new(Vec::new()),
+        mock_state: Arc::clone(&mock_state),
+        host_state: Arc::clone(&state),
+    });
+    let watched_tracker = UploadTracker::with_dirty_page_tracker(Some(dirty_tracker));
+    let watched_size = 10 * 4096usize;
+    let (w_res, w_id) = make_upload_buffer(
+        Arc::clone(&host) as Arc<dyn HostGpu>,
+        &watched_tracker,
+        watched_size as u64,
+    );
+    let mut w_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(w_res.state.inner.map(0, &mut w_ptr), S_OK);
+    {
+        let mut mapped = host.inner.map_buffer(w_id, 0, watched_size as u64).unwrap();
+        mapped.write(0, &vec![0x6Bu8; watched_size]).unwrap();
+        host.inner.unmap_buffer(mapped);
+    }
+    unsafe {
+        let slice = std::slice::from_raw_parts_mut(w_ptr.cast::<u8>(), watched_size);
+        slice[0..4096].fill(0xC0);
+        slice[4 * 4096..5 * 4096].fill(0xC4);
+        slice[9 * 4096..10 * 4096].fill(0xC9);
+    }
+    {
+        let mut st = state.lock().unwrap();
+        st.map_calls.clear();
+        st.events.clear();
+    }
+    let w_out = w_res.state.inner.flush_upload_detailed().unwrap();
+    assert_eq!(
+        w_out,
+        UploadFlushOutcome {
+            buffers: 1,
+            shadow_bytes: 3 * 4096,
+            guest_va_sync_bytes: 0,
+            skipped_clean: 0,
+        }
+    );
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.events, vec!["poll_reset", "host_map"]);
+        assert_eq!(st.map_calls, vec![(w_id, 0, watched_size as u64)]);
+    }
+    assert_eq!(read_host_bytes(&host, w_id, 0, 16), vec![0xC0; 16]);
+    assert_eq!(read_host_bytes(&host, w_id, 4 * 4096, 16), vec![0xC4; 16]);
+    assert_eq!(read_host_bytes(&host, w_id, 9 * 4096, 16), vec![0xC9; 16]);
+    for gap_page in [1usize, 2, 3, 5, 6, 7, 8] {
+        assert_eq!(
+            read_host_bytes(&host, w_id, (gap_page * 4096) as u64, 16),
+            vec![0x6B; 16]
+        );
+    }
+    drop(w_res);
+
+    // 4. Small (< 16 KiB) mapped heap shadow buffer (12 KiB = 3 blocks), mutating blocks 0 & 2.
+    let small_size = 12 * 1024usize;
+    let (s_res, s_id) = make_upload_buffer(
+        Arc::clone(&host) as Arc<dyn HostGpu>,
+        &tracker,
+        small_size as u64,
+    );
+    let mut s_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(s_res.state.inner.map(0, &mut s_ptr), S_OK);
+    // Initial full flush establishes the kept copy.
+    assert_eq!(
+        s_res
+            .state
+            .inner
+            .flush_upload_detailed()
+            .unwrap()
+            .shadow_bytes,
+        small_size as u64
+    );
+    // Seed middle host block with sentinel to confirm the single-map flush leaves gaps alone.
+    {
+        let mut mapped = host.inner.map_buffer(s_id, 4096, 4096).unwrap();
+        mapped.write(0, &vec![0x7Cu8; 4096]).unwrap();
+        host.inner.unmap_buffer(mapped);
+    }
+    unsafe {
+        let slice = std::slice::from_raw_parts_mut(s_ptr.cast::<u8>(), small_size);
+        slice[10] = 0xD0;
+        slice[2 * 4096 + 20] = 0xD2;
+    }
+    state.lock().unwrap().map_calls.clear();
+    let s_out = s_res.state.inner.flush_upload_detailed().unwrap();
+    assert_eq!(
+        s_out,
+        UploadFlushOutcome {
+            buffers: 1,
+            shadow_bytes: 8192,
+            guest_va_sync_bytes: 0,
+            skipped_clean: 0,
+        }
+    );
+    assert_eq!(
+        state.lock().unwrap().map_calls,
+        vec![(s_id, 0, small_size as u64)]
+    );
+    assert_eq!(read_host_bytes(&host, s_id, 10, 1), vec![0xD0]);
+    assert_eq!(read_host_bytes(&host, s_id, 2 * 4096 + 20, 1), vec![0xD2]);
+    assert_eq!(read_host_bytes(&host, s_id, 4096, 32), vec![0x7C; 32]);
+}
+
+#[test]
+fn small_mapped_shadow_skips_clean_and_full_copies_new_or_recreated_host_buffer() {
+    let state = Arc::new(Mutex::new(RecordingState::default()));
+    let host = RecordingHost::with_shared_state(Arc::clone(&state));
+    let tracker = UploadTracker::default();
+    let size = 4096usize;
+
+    // 1. Brand-new host buffer pre-filled with garbage (0xCC) + all-zero shadow MUST get a full
+    //    copy on its first flush, then skip on clean repeat flushes.
+    let (res, buf_id) =
+        make_upload_buffer(Arc::clone(&host) as Arc<dyn HostGpu>, &tracker, size as u64);
+    {
+        let mut mapped = host.inner.map_buffer(buf_id, 0, size as u64).unwrap();
+        mapped.write(0, &vec![0xCCu8; size]).unwrap();
+        host.inner.unmap_buffer(mapped);
+    }
+    let mut ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(res.state.inner.map(0, &mut ptr), S_OK);
+    state.lock().unwrap().map_calls.clear();
+    let first = res.state.inner.flush_upload_detailed().unwrap();
+    assert_eq!(
+        first,
+        UploadFlushOutcome {
+            buffers: 1,
+            shadow_bytes: size as u64,
+            guest_va_sync_bytes: 0,
+            skipped_clean: 0,
+        }
+    );
+    assert_eq!(
+        state.lock().unwrap().map_calls,
+        vec![(buf_id, 0, size as u64)]
+    );
+    assert_eq!(read_host_bytes(&host, buf_id, 0, size), vec![0u8; size]);
+
+    // Clean repeat flush skips without touching host memory.
+    state.lock().unwrap().map_calls.clear();
+    assert_eq!(
+        res.state.inner.flush_upload_detailed().unwrap(),
+        UploadFlushOutcome::skipped_clean()
+    );
+    assert!(state.lock().unwrap().map_calls.is_empty());
+
+    // 2. Partial Unmap(Some(range)) keeps the kept copy in sync so reverting bytes later is seen.
+    unsafe {
+        let slice = std::slice::from_raw_parts_mut(ptr.cast::<u8>(), size);
+        slice[0..size].fill(0x11);
+    }
+    let _ = res.state.inner.flush_upload_detailed().unwrap();
+    assert_eq!(read_host_bytes(&host, buf_id, 0, size), vec![0x11u8; size]);
+    unsafe {
+        let slice = std::slice::from_raw_parts_mut(ptr.cast::<u8>(), size);
+        slice[64..128].fill(0x22);
+    }
+    let sub = D3D12_RANGE {
+        begin: 64,
+        end: 128,
+    };
+    unsafe { resource_unmap(res.as_void_ptr(), 0, &sub) };
+    assert_eq!(read_host_bytes(&host, buf_id, 64, 64), vec![0x22u8; 64]);
+
+    // Re-map and revert [64..128] back to 0x11: must NOT be skipped as unchanged.
+    assert_eq!(res.state.inner.map(0, &mut ptr), S_OK);
+    unsafe {
+        let slice = std::slice::from_raw_parts_mut(ptr.cast::<u8>(), size);
+        slice[64..128].fill(0x11);
+    }
+    state.lock().unwrap().map_calls.clear();
+    let reverted = res.state.inner.flush_upload_detailed().unwrap();
+    assert_eq!(reverted.buffers, 1);
+    assert_eq!(read_host_bytes(&host, buf_id, 64, 64), vec![0x11u8; 64]);
+
+    // 3. Simulated recreated host BufferId for the same shadow slot forces a full copy.
+    let other_buf_id = host
+        .create_buffer(
+            &BufferDesc::new(
+                size as u64,
+                BufferUsage {
+                    constant: true,
+                    ..BufferUsage::default()
+                },
+            )
+            .in_memory(MemoryClass::Upload),
+        )
+        .unwrap();
+    {
+        let mut mapped = host.inner.map_buffer(buf_id, 0, size as u64).unwrap();
+        mapped.write(0, &vec![0xEEu8; size]).unwrap();
+        host.inner.unmap_buffer(mapped);
+    }
+    res.state
+        .inner
+        .store_small_shadow_last_flushed(other_buf_id, vec![0x11u8; size]);
+    state.lock().unwrap().map_calls.clear();
+    let recreated_id_flush = res.state.inner.flush_upload_detailed().unwrap();
+    assert_eq!(recreated_id_flush.buffers, 1);
+    assert_eq!(recreated_id_flush.shadow_bytes, size as u64);
+    assert_eq!(
+        state.lock().unwrap().map_calls,
+        vec![(buf_id, 0, size as u64)]
+    );
+    assert_eq!(read_host_bytes(&host, buf_id, 0, size), vec![0x11u8; size]);
+    host.destroy_buffer(other_buf_id);
+
+    // 4. force_full_flush bypasses clean skip and refreshes the kept copy.
+    tracker.set_force_full_flush(true);
+    state.lock().unwrap().map_calls.clear();
+    let forced = res.state.inner.flush_upload_detailed().unwrap();
+    assert_eq!(forced.buffers, 1);
+    assert_eq!(forced.shadow_bytes, size as u64);
+    tracker.set_force_full_flush(false);
+    state.lock().unwrap().map_calls.clear();
+    assert_eq!(
+        res.state.inner.flush_upload_detailed().unwrap(),
+        UploadFlushOutcome::skipped_clean()
+    );
+    assert!(state.lock().unwrap().map_calls.is_empty());
+
+    // 5. Dropping the resource removes its kept copy; a newly created buffer of the same size
+    //    must get a full copy on its first flush.
+    let old_key = res.state.inner.small_shadow_key();
+    let old_host_key = host_arc_key(&res.state.inner.host);
+    drop(res);
+    assert!(
+        !small_shadow_last_flushed()
+            .lock()
+            .unwrap()
+            .get(&old_key)
+            .is_some_and(|entry| entry.host_key == old_host_key && entry.buf_id == buf_id)
+    );
+
+    let (res2, buf_id2) =
+        make_upload_buffer(Arc::clone(&host) as Arc<dyn HostGpu>, &tracker, size as u64);
+    {
+        let mut mapped = host.inner.map_buffer(buf_id2, 0, size as u64).unwrap();
+        mapped.write(0, &vec![0xDDu8; size]).unwrap();
+        host.inner.unmap_buffer(mapped);
+    }
+    let mut ptr2: *mut c_void = std::ptr::null_mut();
+    assert_eq!(res2.state.inner.map(0, &mut ptr2), S_OK);
+    // Failed first flush must still require a full copy on retry.
+    state.lock().unwrap().fail_next_map = true;
+    assert!(matches!(
+        res2.state.inner.flush_upload_detailed(),
+        Err(GpuError::DeviceLost)
+    ));
+    state.lock().unwrap().map_calls.clear();
+    let second_first = res2.state.inner.flush_upload_detailed().unwrap();
+    assert_eq!(second_first.buffers, 1);
+    assert_eq!(second_first.shadow_bytes, size as u64);
+    assert_eq!(
+        state.lock().unwrap().map_calls,
+        vec![(buf_id2, 0, size as u64)]
+    );
+    assert_eq!(read_host_bytes(&host, buf_id2, 0, size), vec![0u8; size]);
+    state.lock().unwrap().map_calls.clear();
+    assert_eq!(
+        res2.state.inner.flush_upload_detailed().unwrap(),
+        UploadFlushOutcome::skipped_clean()
+    );
+    assert!(state.lock().unwrap().map_calls.is_empty());
+}
+
+#[test]
+fn small_mapped_shadow_random_mutations_match_reference_model() {
+    let mut rng = TestRng::new(0x5AA1_15AD_0B0F_2026);
+    for &size in &[
+        64usize,
+        512,
+        4096,
+        4097,
+        12 * 1024,
+        DIRTY_PAGE_WATCH_MIN_BYTES - 1,
+    ] {
+        let state = Arc::new(Mutex::new(RecordingState::default()));
+        let host = RecordingHost::with_shared_state(Arc::clone(&state));
+        let tracker = UploadTracker::default();
+        let (res, buf_id) =
+            make_upload_buffer(Arc::clone(&host) as Arc<dyn HostGpu>, &tracker, size as u64);
+        // Pre-fill host with non-zero bytes so the initial flush must overwrite every byte.
+        {
+            let mut mapped = host.inner.map_buffer(buf_id, 0, size as u64).unwrap();
+            mapped.write(0, &vec![0xA5u8; size]).unwrap();
+            host.inner.unmap_buffer(mapped);
+        }
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(res.state.inner.map(0, &mut ptr), S_OK);
+        let mut ref_shadow = vec![0u8; size];
+        let mut ref_host = vec![0xA5u8; size];
+        let mut has_full_baseline = false;
+
+        for round in 0..50 {
+            let op = rng.next_usize(7);
+            match op {
+                0 => {
+                    // Clean flush (no write).
+                }
+                1 => {
+                    // Random single-byte write.
+                    let idx = rng.next_usize(size);
+                    let val = rng.next_u8();
+                    unsafe { *ptr.cast::<u8>().add(idx) = val };
+                    ref_shadow[idx] = val;
+                }
+                2 => {
+                    // Several disjoint writes across blocks.
+                    let n = 2 + rng.next_usize(4);
+                    for _ in 0..n {
+                        let idx = rng.next_usize(size);
+                        let val = rng.next_u8();
+                        unsafe { *ptr.cast::<u8>().add(idx) = val };
+                        ref_shadow[idx] = val;
+                    }
+                }
+                3 => {
+                    // Random subrange write + partial Unmap + immediate re-Map.
+                    let start = rng.next_usize(size);
+                    let len = 1 + rng.next_usize((size - start).min(256));
+                    let val = rng.next_u8();
+                    unsafe {
+                        std::slice::from_raw_parts_mut(ptr.cast::<u8>().add(start), len).fill(val);
+                    }
+                    ref_shadow[start..start + len].fill(val);
+                    let range = D3D12_RANGE {
+                        begin: start,
+                        end: start + len,
+                    };
+                    unsafe { resource_unmap(res.as_void_ptr(), 0, &range) };
+                    ref_host[start..start + len].copy_from_slice(&ref_shadow[start..start + len]);
+                    if start == 0 && len == size {
+                        has_full_baseline = true;
+                    }
+                    assert_eq!(res.state.inner.map(0, &mut ptr), S_OK);
+                }
+                4 => {
+                    // Full Unmap(null) + immediate re-Map.
+                    let idx = rng.next_usize(size);
+                    let val = rng.next_u8();
+                    unsafe { *ptr.cast::<u8>().add(idx) = val };
+                    ref_shadow[idx] = val;
+                    unsafe { resource_unmap(res.as_void_ptr(), 0, std::ptr::null()) };
+                    ref_host.copy_from_slice(&ref_shadow);
+                    has_full_baseline = true;
+                    assert_eq!(res.state.inner.map(0, &mut ptr), S_OK);
+                }
+                5 => {
+                    // Unflushed byte write plus partial Unmap of a separate subrange, then re-Map.
+                    let extra_idx = rng.next_usize(size);
+                    let extra_val = rng.next_u8();
+                    unsafe { *ptr.cast::<u8>().add(extra_idx) = extra_val };
+                    ref_shadow[extra_idx] = extra_val;
+                    let start = rng.next_usize(size);
+                    let len = 1 + rng.next_usize((size - start).min(64));
+                    let val = rng.next_u8();
+                    unsafe {
+                        std::slice::from_raw_parts_mut(ptr.cast::<u8>().add(start), len).fill(val);
+                    }
+                    ref_shadow[start..start + len].fill(val);
+                    let range = D3D12_RANGE {
+                        begin: start,
+                        end: start + len,
+                    };
+                    unsafe { resource_unmap(res.as_void_ptr(), 0, &range) };
+                    ref_host[start..start + len].copy_from_slice(&ref_shadow[start..start + len]);
+                    if start == 0 && len == size {
+                        has_full_baseline = true;
+                    }
+                    assert_eq!(res.state.inner.map(0, &mut ptr), S_OK);
+                }
+                _ => {
+                    // No-op write of the same byte value.
+                    let idx = rng.next_usize(size);
+                    let same = ref_shadow[idx];
+                    unsafe { *ptr.cast::<u8>().add(idx) = same };
+                }
+            }
+
+            state.lock().unwrap().map_calls.clear();
+            let outcome = res.state.inner.flush_upload_detailed().unwrap();
+            if !has_full_baseline {
+                assert_eq!(
+                    outcome,
+                    UploadFlushOutcome {
+                        buffers: 1,
+                        shadow_bytes: size as u64,
+                        guest_va_sync_bytes: 0,
+                        skipped_clean: 0,
+                    },
+                    "size={size} round={round}"
+                );
+                assert_eq!(
+                    state.lock().unwrap().map_calls,
+                    vec![(buf_id, 0, size as u64)],
+                    "size={size} round={round}"
+                );
+                ref_host.copy_from_slice(&ref_shadow);
+                has_full_baseline = true;
+            } else {
+                let (expected_spans, expected_staging) = reference_diff_4k(&ref_shadow, &ref_host);
+                if expected_spans.is_empty() {
+                    assert_eq!(
+                        outcome,
+                        UploadFlushOutcome::skipped_clean(),
+                        "size={size} round={round}"
+                    );
+                    assert!(
+                        state.lock().unwrap().map_calls.is_empty(),
+                        "size={size} round={round}"
+                    );
+                } else {
+                    let first_start = expected_spans.first().unwrap().start as u64;
+                    let last_end = expected_spans.last().unwrap().end as u64;
+                    assert_eq!(
+                        outcome,
+                        UploadFlushOutcome {
+                            buffers: 1,
+                            shadow_bytes: expected_staging.len() as u64,
+                            guest_va_sync_bytes: 0,
+                            skipped_clean: 0,
+                        },
+                        "size={size} round={round}"
+                    );
+                    assert_eq!(
+                        state.lock().unwrap().map_calls,
+                        vec![(buf_id, first_start, last_end - first_start)],
+                        "size={size} round={round}"
+                    );
+                    ref_host.copy_from_slice(&ref_shadow);
+                }
+            }
+            assert_eq!(
+                read_host_bytes(&host, buf_id, 0, size),
+                ref_host,
+                "size={size} round={round}"
+            );
+        }
+        drop(res);
+    }
+}
+
+#[test]
+fn unmap_takes_times_only_when_timing_consumer_is_enabled() {
+    use std::sync::atomic::AtomicUsize;
+
+    assert_eq!(unmap_timing_enabled(), crate::trace::d3d12_trace_enabled());
+
+    let state = Arc::new(Mutex::new(RecordingState::default()));
+    let host = RecordingHost::with_shared_state(Arc::clone(&state));
+    let tracker = UploadTracker::default();
+    let (res, buf_id) = make_upload_buffer(Arc::clone(&host) as Arc<dyn HostGpu>, &tracker, 1024);
+
+    let clock_calls = AtomicUsize::new(0);
+    let mut ptr: *mut c_void = std::ptr::null_mut();
+
+    // 1. Shadow Upload buffer with timing disabled -> 0 clock calls across full, partial, clean,
+    //    and force_full unmaps, while flush stats counters and host bytes still update.
+    let before = crate::trace::snapshot_upload_flush_stats();
+    assert_eq!(res.state.inner.map(0, &mut ptr), S_OK);
+    unsafe {
+        std::slice::from_raw_parts_mut(ptr.cast::<u8>(), 1024)[0..64].fill(0x31);
+    }
+    res.state
+        .inner
+        .unmap_with_clock(0, Some(D3D12_RANGE { begin: 0, end: 64 }), false, || {
+            clock_calls.fetch_add(1, Ordering::Relaxed);
+            std::time::Instant::now()
+        });
+    assert_eq!(clock_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(read_host_bytes(&host, buf_id, 0, 64), vec![0x31; 64]);
+
+    assert_eq!(res.state.inner.map(0, &mut ptr), S_OK);
+    res.state
+        .inner
+        .unmap_with_clock(0, Some(D3D12_RANGE { begin: 0, end: 0 }), false, || {
+            clock_calls.fetch_add(1, Ordering::Relaxed);
+            std::time::Instant::now()
+        });
+    assert_eq!(clock_calls.load(Ordering::Relaxed), 0);
+
+    tracker.set_force_full_flush(true);
+    assert_eq!(res.state.inner.map(0, &mut ptr), S_OK);
+    res.state.inner.unmap_with_clock(0, None, false, || {
+        clock_calls.fetch_add(1, Ordering::Relaxed);
+        std::time::Instant::now()
+    });
+    assert_eq!(clock_calls.load(Ordering::Relaxed), 0);
+    tracker.set_force_full_flush(false);
+
+    let delta = crate::trace::snapshot_upload_flush_stats().saturating_sub(before);
+    assert!(delta.unmap_flush_calls >= 3);
+    assert!(delta.upload_flush_skipped_clean >= 1);
+    assert!(delta.shadow_bytes >= 64 + 1024);
+
+    // 2. Shadow Upload buffer with timing enabled -> 2 clock calls on real flush, 0 on nested
+    //    unmap and 0 on empty {0, 0} clean unmap.
+    assert_eq!(res.state.inner.map(0, &mut ptr), S_OK);
+    assert_eq!(res.state.inner.map(0, &mut ptr), S_OK);
+    res.state
+        .inner
+        .unmap_with_clock(0, Some(D3D12_RANGE { begin: 0, end: 32 }), true, || {
+            clock_calls.fetch_add(1, Ordering::Relaxed);
+            std::time::Instant::now()
+        });
+    assert_eq!(
+        clock_calls.load(Ordering::Relaxed),
+        0,
+        "nested unmap with remaining live mapping must not sample clock"
+    );
+    res.state
+        .inner
+        .unmap_with_clock(0, Some(D3D12_RANGE { begin: 0, end: 0 }), true, || {
+            clock_calls.fetch_add(1, Ordering::Relaxed);
+            std::time::Instant::now()
+        });
+    assert_eq!(clock_calls.load(Ordering::Relaxed), 2);
+
+    // Pure clean {0, 0} unmap does zero host work and needs no clock sample even when enabled.
+    clock_calls.store(0, Ordering::Relaxed);
+    assert_eq!(res.state.inner.map(0, &mut ptr), S_OK);
+    res.state
+        .inner
+        .unmap_with_clock(0, Some(D3D12_RANGE { begin: 0, end: 0 }), true, || {
+            clock_calls.fetch_add(1, Ordering::Relaxed);
+            std::time::Instant::now()
+        });
+    assert_eq!(clock_calls.load(Ordering::Relaxed), 0);
+
+    // 3. Readback buffer unmap never samples the clock even when timing is enabled.
+    let rb_id = host
+        .create_buffer(
+            &BufferDesc::new(
+                256,
+                BufferUsage {
+                    copy_dest: true,
+                    ..BufferUsage::default()
+                },
+            )
+            .in_memory(MemoryClass::Readback),
+        )
+        .unwrap();
+    let rb_res = new_resource(
+        Arc::clone(&host) as Arc<dyn HostGpu>,
+        ResourceHandle::Buffer(rb_id),
+        D3D12_RESOURCE_DESC::buffer(256, 0),
+        D3D12_HEAP_PROPERTIES::new(crate::types::D3D12_HEAP_TYPE_READBACK),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Readback,
+        0,
+        &tracker,
+    );
+    assert_eq!(rb_res.state.inner.map(0, &mut ptr), S_OK);
+    rb_res.state.inner.unmap_with_clock(0, None, true, || {
+        clock_calls.fetch_add(1, Ordering::Relaxed);
+        std::time::Instant::now()
+    });
+    assert_eq!(clock_calls.load(Ordering::Relaxed), 0);
+
+    // 4. GuestVaSync unmap: 0 clock calls when disabled, 2 when enabled (both clean and dirty).
+    let gvs_size = 8192usize;
+    let mut gvs_mem = vec![0x44u8; gvs_size];
+    let gvs_readable = Arc::new(AtomicBool::new(true));
+    let gvs_query = make_guest_va_sync_query(gvs_mem.as_ptr() as usize, gvs_size, gvs_readable);
+    let gvs_sync = GuestVaSync::with_initial(
+        gvs_mem.as_ptr() as usize,
+        gvs_size,
+        gvs_query,
+        gvs_mem.clone(),
+    );
+    let (gvs_res, gvs_id) = make_guest_va_sync_buffer(
+        Arc::clone(&host) as Arc<dyn HostGpu>,
+        &tracker,
+        gvs_mem.as_ptr() as u64,
+        gvs_size,
+        gvs_sync,
+    );
+    assert_eq!(gvs_res.state.inner.map(0, &mut ptr), S_OK);
+    gvs_mem[4096] = 0x55;
+    gvs_res.state.inner.unmap_with_clock(0, None, false, || {
+        clock_calls.fetch_add(1, Ordering::Relaxed);
+        std::time::Instant::now()
+    });
+    assert_eq!(clock_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(read_host_bytes(&host, gvs_id, 4096, 1), vec![0x55]);
+
+    assert_eq!(gvs_res.state.inner.map(0, &mut ptr), S_OK);
+    gvs_res.state.inner.unmap_with_clock(0, None, true, || {
+        clock_calls.fetch_add(1, Ordering::Relaxed);
+        std::time::Instant::now()
+    });
+    assert_eq!(clock_calls.load(Ordering::Relaxed), 2);
+
+    clock_calls.store(0, Ordering::Relaxed);
+    assert_eq!(gvs_res.state.inner.map(0, &mut ptr), S_OK);
+    gvs_mem[0] = 0x66;
+    gvs_res.state.inner.unmap_with_clock(0, None, true, || {
+        clock_calls.fetch_add(1, Ordering::Relaxed);
+        std::time::Instant::now()
+    });
+    assert_eq!(clock_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(read_host_bytes(&host, gvs_id, 0, 1), vec![0x66]);
+    drop(gvs_res);
+}
+
+/// Faithful pre-optimization buffer flush shape kept for side-by-side benchmarking:
+/// whole-slice compare + 4 KiB rescan from 0 + 3rd-pass staging copy, per-span host map/unmap,
+/// unconditional small shadow copy, and per-buffer `Instant::now()` + `elapsed()`.
+fn legacy_flush_buffer_before_shape(res: &ResourceInner) -> GpuResult<UploadFlushOutcome> {
+    let buf_started = std::time::Instant::now();
+    let buf_id = match res.handle {
+        ResourceHandle::Buffer(buf_id) => buf_id,
+        ResourceHandle::Texture { .. } => return Ok(UploadFlushOutcome::default()),
+    };
+    if res.memory_class != MemoryClass::Upload || res.is_imported() {
+        return Ok(UploadFlushOutcome::default());
+    }
+    let outcome = if let Some(sync) = res.guest_va_sync.as_ref() {
+        if sync.size == 0
+            || !is_committed_readable_guest_range(&sync.query, sync.addr as u64, sync.size as u64)
+        {
+            Ok(UploadFlushOutcome::default())
+        } else {
+            let mut guard = sync.last_flushed.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(prev) = guard.as_mut()
+                && prev.len() == sync.size
+            {
+                let (spans, staging) = {
+                    // SAFETY: Benchmark-owned `Vec<u8>` remains live and readable for `sync.size`.
+                    let src =
+                        unsafe { std::slice::from_raw_parts(sync.addr as *const u8, sync.size) };
+                    if src == prev.as_slice() {
+                        (Vec::new(), Vec::new())
+                    } else {
+                        const CHUNK: usize = 4096;
+                        let mut spans: Vec<Range<usize>> = Vec::new();
+                        let mut offset = 0usize;
+                        let mut dirty_bytes = 0usize;
+                        while offset < sync.size {
+                            let end = offset.saturating_add(CHUNK).min(sync.size);
+                            if src[offset..end] != prev[offset..end] {
+                                dirty_bytes = dirty_bytes.saturating_add(end - offset);
+                                if let Some(last) = spans.last_mut()
+                                    && last.end == offset
+                                {
+                                    last.end = end;
+                                } else {
+                                    spans.push(offset..end);
+                                }
+                            }
+                            offset = end;
+                        }
+                        let mut staging = Vec::with_capacity(dirty_bytes);
+                        for span in &spans {
+                            staging.extend_from_slice(&src[span.clone()]);
+                        }
+                        (spans, staging)
+                    }
+                };
+                if spans.is_empty() {
+                    Ok(UploadFlushOutcome::skipped_clean())
+                } else {
+                    let mut total_written = 0u64;
+                    let mut staging_off = 0usize;
+                    let mut err = None;
+                    for span in spans {
+                        let span_len = span.end - span.start;
+                        let chunk = &staging[staging_off..staging_off + span_len];
+                        match res.flush_slice(buf_id, span.start, chunk) {
+                            Ok(bytes) => {
+                                prev[span].copy_from_slice(chunk);
+                                total_written = total_written.saturating_add(bytes);
+                            }
+                            Err(e) => {
+                                err = Some(e);
+                                break;
+                            }
+                        }
+                        staging_off += span_len;
+                    }
+                    match err {
+                        Some(e) => Err(e),
+                        None => Ok(UploadFlushOutcome {
+                            buffers: 1,
+                            shadow_bytes: 0,
+                            guest_va_sync_bytes: total_written,
+                            skipped_clean: 0,
+                        }),
+                    }
+                }
+            } else {
+                // SAFETY: Benchmark-owned `Vec<u8>` remains live and readable for `sync.size`.
+                let staging =
+                    unsafe { std::slice::from_raw_parts(sync.addr as *const u8, sync.size) }
+                        .to_vec();
+                res.flush_slice(buf_id, 0, &staging).map(|bytes| {
+                    guard.replace(staging);
+                    UploadFlushOutcome {
+                        buffers: 1,
+                        shadow_bytes: 0,
+                        guest_va_sync_bytes: bytes,
+                        skipped_clean: 0,
+                    }
+                })
+            }
+        }
+    } else {
+        let guard = res.shadow.lock().unwrap_or_else(|p| p.into_inner());
+        match guard.as_ref() {
+            Some(shadow) if shadow.map_count > 0 && shadow.backing.len() != 0 => {
+                let size = shadow.backing.len();
+                res.flush_span(buf_id, shadow.backing.as_slice(), 0..size)
+                    .map(|bytes| UploadFlushOutcome {
+                        buffers: 1,
+                        shadow_bytes: bytes,
+                        guest_va_sync_bytes: 0,
+                        skipped_clean: 0,
+                    })
+            }
+            _ => Ok(UploadFlushOutcome::default()),
+        }
+    };
+    let _buf_us = std::hint::black_box(buf_started.elapsed().as_micros());
+    outcome
+}
+
+#[test]
+#[ignore = "manual benchmark: run with cargo test --release -p nyxia-d3d12 bench_buffer_flush_before_vs_after -- --ignored --nocapture"]
+fn bench_buffer_flush_before_vs_after() {
+    const SMALL_COUNT: usize = 400;
+    const GVS_COUNT: usize = 200;
+    const FLUSHES: usize = 320;
+    const SMALL_SIZES: [usize; 7] = [256, 512, 1024, 2048, 4096, 8192, 12_288];
+    const GVS_SIZES: [usize; 8] = [
+        64 * 1024,
+        64 * 1024,
+        128 * 1024,
+        256 * 1024,
+        512 * 1024,
+        1024 * 1024,
+        2 * 1024 * 1024,
+        4 * 1024 * 1024,
+    ];
+
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let tracker = UploadTracker::default();
+
+    let mut small_res = Vec::with_capacity(SMALL_COUNT);
+    let mut small_ptrs = Vec::with_capacity(SMALL_COUNT);
+    let mut small_sizes = Vec::with_capacity(SMALL_COUNT);
+    for i in 0..SMALL_COUNT {
+        let size = SMALL_SIZES[i % SMALL_SIZES.len()];
+        let (res, _id) = make_upload_buffer(Arc::clone(&host), &tracker, size as u64);
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(res.state.inner.map(0, &mut ptr), S_OK);
+        unsafe {
+            std::slice::from_raw_parts_mut(ptr.cast::<u8>(), size)
+                .fill((i as u8).wrapping_mul(17).wrapping_add(1));
+        }
+        small_res.push(res);
+        small_ptrs.push(ptr.cast::<u8>());
+        small_sizes.push(size);
+    }
+
+    let mut gvs_mems: Vec<Vec<u8>> = Vec::with_capacity(GVS_COUNT);
+    let mut gvs_res = Vec::with_capacity(GVS_COUNT);
+    let readable = Arc::new(AtomicBool::new(true));
+    for i in 0..GVS_COUNT {
+        let size = GVS_SIZES[i % GVS_SIZES.len()];
+        let mem = vec![(i as u8).wrapping_mul(29).wrapping_add(3); size];
+        gvs_mems.push(mem);
+    }
+    for mem in &gvs_mems {
+        let query =
+            make_guest_va_sync_query(mem.as_ptr() as usize, mem.len(), Arc::clone(&readable));
+        let sync = GuestVaSync::with_initial(mem.as_ptr() as usize, mem.len(), query, mem.clone());
+        let (res, _id) = make_guest_va_sync_buffer(
+            Arc::clone(&host),
+            &tracker,
+            mem.as_ptr() as u64,
+            mem.len(),
+            sync,
+        );
+        gvs_res.push(res);
+    }
+
+    // Seed small shadow kept copies and host contents before timing.
+    for res in &small_res {
+        let _ = res.state.inner.flush_upload_detailed().unwrap();
+    }
+    for res in &gvs_res {
+        let _ = res.state.inner.flush_upload_detailed().unwrap();
+    }
+
+    println!(
+        "scenario,shape,flushes,small_bufs,gvs_bufs,total_ms,ms_per_flush,written_bytes,skipped_clean"
+    );
+    for &(scenario, mutate_one_block) in &[("clean", false), ("one_changed_block", true)] {
+        let mut before_ms = 0.0f64;
+        let mut after_ms = 0.0f64;
+        for &(shape, use_after) in &[("before", false), ("after", true)] {
+            // Ensure baselines match current contents before each timed window.
+            for res in &small_res {
+                let _ = res.state.inner.flush_upload_detailed().unwrap();
+            }
+            for res in &gvs_res {
+                let _ = res.state.inner.flush_upload_detailed().unwrap();
+            }
+
+            let started = std::time::Instant::now();
+            let mut total_bytes = 0u64;
+            let mut total_skipped = 0u64;
+            for flush in 0..FLUSHES {
+                if mutate_one_block {
+                    let small_idx = flush % SMALL_COUNT;
+                    let off = (flush * 19) % small_sizes[small_idx];
+                    unsafe {
+                        let p = small_ptrs[small_idx].add(off);
+                        *p = (*p).wrapping_add(1);
+                    }
+                    for (i, mem) in gvs_mems.iter_mut().enumerate() {
+                        let blocks = mem.len() / 4096;
+                        let block = (flush * 13 + i * 7) % blocks;
+                        let byte_off = block * 4096 + ((flush + i) % 4096);
+                        mem[byte_off] = mem[byte_off].wrapping_add(1);
+                    }
+                }
+                for res in &small_res {
+                    let out = if use_after {
+                        res.state.inner.flush_upload_detailed().unwrap()
+                    } else {
+                        legacy_flush_buffer_before_shape(&res.state.inner).unwrap()
+                    };
+                    total_bytes = total_bytes
+                        .saturating_add(out.shadow_bytes)
+                        .saturating_add(out.guest_va_sync_bytes);
+                    total_skipped = total_skipped.saturating_add(out.skipped_clean);
+                }
+                for res in &gvs_res {
+                    let out = if use_after {
+                        res.state.inner.flush_upload_detailed().unwrap()
+                    } else {
+                        legacy_flush_buffer_before_shape(&res.state.inner).unwrap()
+                    };
+                    total_bytes = total_bytes
+                        .saturating_add(out.shadow_bytes)
+                        .saturating_add(out.guest_va_sync_bytes);
+                    total_skipped = total_skipped.saturating_add(out.skipped_clean);
+                }
+            }
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let ms_per_flush = elapsed_ms / (FLUSHES as f64);
+            println!(
+                "{scenario},{shape},{FLUSHES},{SMALL_COUNT},{GVS_COUNT},{elapsed_ms:.2},{ms_per_flush:.3},{total_bytes},{total_skipped}"
+            );
+            if use_after {
+                after_ms = elapsed_ms;
+            } else {
+                before_ms = elapsed_ms;
+            }
+            std::hint::black_box((total_bytes, total_skipped));
+        }
+        println!(
+            "{scenario},speedup,{:.2}x (before={before_ms:.2}ms after={after_ms:.2}ms)",
+            before_ms / after_ms.max(1e-9)
+        );
+    }
+
+    // Keep guest buffers live until all GuestVaSync resources are dropped.
+    drop(gvs_res);
+    drop(small_res);
+    assert_eq!(gvs_mems.len(), GVS_COUNT);
 }

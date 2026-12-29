@@ -25,7 +25,7 @@ pub use self::memory::{
 };
 pub(crate) use self::sync::observe_guest_wait;
 pub use self::sync::{GuestWaitObserver, set_guest_wait_observer};
-pub(crate) use self::threads::WorkerContextGuard;
+pub(crate) use self::threads::{DetachedWorkerTls, WorkerContextGuard};
 #[cfg(test)]
 use self::threads::{MIN_GUEST_THREAD_STACK_BYTES, effective_guest_thread_stack_size};
 
@@ -537,7 +537,7 @@ pub fn run_guest_entry<F: FnOnce() -> u64>(f: F) -> u64 {
             prev_armed,
         };
         let res = {
-            let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
+            let _restore = crate::tls_bridge::GuestTlsExecScope::restore_on_drop();
             // SAFETY: `buf` is stack-pinned for the duration of `run_guest_entry` and
             // `nyxia_hle_setjmp` returns 0 on initial setup and 1 when jumped to by `ExitProcess`.
             if unsafe { nyxia_hle_setjmp(&mut buf) } == 0 {
@@ -586,7 +586,7 @@ pub fn run_guest_entry_catching_faults<F: FnOnce() -> u64>(f: F) -> GuestEntryOu
             prev_fault_info,
         };
         let res = {
-            let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
+            let _restore = crate::tls_bridge::GuestTlsExecScope::restore_on_drop();
             // SAFETY: `buf` is stack-pinned for the duration of `run_guest_entry_catching_faults`
             // and `nyxia_hle_setjmp` returns 0 on initial setup and 1 when resumed by `ExitProcess`
             // or `try_recover_unhandled_guest_fault`.
@@ -1046,6 +1046,7 @@ impl KernelContext {
     /// Access the thread-local active [`KernelContext`], if any.
     #[must_use]
     pub fn current() -> Option<Arc<Self>> {
+        crate::tls_bridge::debug_check_host_tls("KernelContext::current");
         ACTIVE_KERNEL.with(|stack| stack.borrow().last().cloned())
     }
 

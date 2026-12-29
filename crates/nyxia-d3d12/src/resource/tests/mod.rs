@@ -1,6 +1,7 @@
 //! Unit tests for `resource`.
 
 mod subresource_and_depth_tests;
+mod upload_bucket_tests;
 mod upload_tests;
 mod xbox_texture_tests;
 

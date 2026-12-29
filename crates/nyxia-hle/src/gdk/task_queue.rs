@@ -1,3 +1,4 @@
+use crate::tls_bridge::call_guest;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -134,12 +135,9 @@ fn invoke_xtask_queue_callback(callback: XTaskQueueCallback, context: *mut c_voi
     if !crate::error::may_invoke_guest_callback(callback as usize) {
         return;
     }
-    let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
     // SAFETY: the caller registered `callback` for `context`; guest-span addresses
     // are refused on non-x86 hosts before this call.
-    unsafe {
-        callback(context, canceled);
-    }
+    call_guest(|| unsafe { callback(context, canceled) });
 }
 
 pub(super) struct PortQueue {

@@ -4,6 +4,7 @@
 //!
 //! Implemented strictly from public Microsoft GDK `XPackage.h` documentation.
 
+use crate::tls_bridge::call_guest;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -879,9 +880,8 @@ pub unsafe extern "win64" fn win64_xpackage_enumerate_packages(
             age_restricted: false,
             title_id: OFFLINE_TITLE_ID.as_ptr(),
         };
-        let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
         // SAFETY: `cb` was verified invocable and `details` outlives the call.
-        let _keep_going = unsafe { cb(context, &details.base) };
+        let _keep_going = call_guest(|| unsafe { cb(context, &details.base) });
     }
     S_OK
 }

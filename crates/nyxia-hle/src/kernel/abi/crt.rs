@@ -2,6 +2,7 @@
 
 use super::misc::win64_exit_process;
 use super::*;
+use crate::tls_bridge::call_guest;
 
 nyxia_guest_fn! {
 /// Win64 ABI thunk for `ucrtbase!_initterm`.
@@ -19,8 +20,7 @@ pub unsafe extern "win64" fn win64_crt_initterm(pfbegin: *const usize, pfend: *c
             if addr != 0 && crate::error::may_invoke_guest_callback(addr) {
                 // SAFETY: Non-null `_initterm` entry is `extern "win64" fn()`.
                 let f: nyxia_guest_fn_ptr!(unsafe extern "win64" fn()) = unsafe { std::mem::transmute(addr) };
-                let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
-                unsafe { f() };
+                call_guest(|| unsafe { f() });
             }
             cur = unsafe { cur.add(1) };
         }
@@ -46,8 +46,7 @@ pub unsafe extern "win64" fn win64_crt_initterm_e(
             if addr != 0 && crate::error::may_invoke_guest_callback(addr) {
                 // SAFETY: Non-null `_initterm_e` entry is `extern "win64" fn() -> i32`.
                 let f: nyxia_guest_fn_ptr!(unsafe extern "win64" fn() -> i32)= unsafe { std::mem::transmute(addr) };
-                let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
-                let rc = unsafe { f() };
+                let rc = call_guest(|| unsafe { f() });
                 if rc != 0 {
                     return rc;
                 }

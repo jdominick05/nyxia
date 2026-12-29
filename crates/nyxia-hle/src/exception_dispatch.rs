@@ -31,6 +31,7 @@
 //!    stored filter for guest RIP, or chained previous host filter for host/non-guest RIP.
 //! 5. OS default handling.
 
+use crate::tls_bridge::call_guest;
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::Mutex;
@@ -580,11 +581,8 @@ unsafe fn invoke_guest_veh_chain(exception_info: *mut ExceptionPointers) -> i32 
         }
         // SAFETY: Registered guest VEH handlers follow `LONG (*)(PEXCEPTION_POINTERS)`.
         let handler: VectoredExceptionHandlerFn = unsafe { std::mem::transmute(entry.handler) };
-        let disposition = {
-            let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
-            // SAFETY: Handler address came from the guest registry; caller contract applies.
-            unsafe { handler(exception_info) }
-        };
+        // SAFETY: Handler address came from the guest registry; caller contract applies.
+        let disposition = call_guest(|| unsafe { handler(exception_info) });
         if disposition == EXCEPTION_CONTINUE_EXECUTION {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
@@ -695,11 +693,8 @@ pub unsafe fn dispatch_unhandled_exception_filter(
             };
             // SAFETY: Non-zero stored guest filter follows the documented top-level filter ABI.
             let filter: UnhandledExceptionFilterFn = unsafe { std::mem::transmute(state.filter) };
-            let disposition = {
-                let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
-                // SAFETY: Original OS/fabricated `EXCEPTION_POINTERS*` passes through unchanged.
-                unsafe { filter(exception_info) }
-            };
+            // SAFETY: Original OS/fabricated `EXCEPTION_POINTERS*` passes through unchanged.
+            let disposition = call_guest(|| unsafe { filter(exception_info) });
             if disposition == EXCEPTION_CONTINUE_EXECUTION {
                 return EXCEPTION_CONTINUE_EXECUTION;
             }

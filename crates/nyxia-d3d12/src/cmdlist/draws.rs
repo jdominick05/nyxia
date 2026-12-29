@@ -1428,6 +1428,7 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             rec.compute_workgroup_size = meta.workgroup_size;
             rec.compute_pso_uses_unrooted_bda = meta.uses_unrooted_bda;
             rec.compute_pso_uses_va_translated_bda = meta.uses_va_translated_bda;
+            rec.binds_va_pipeline |= meta.uses_va_translated_bda;
             rec.compute_pso_uses_bvh_software_traversal = meta.uses_bvh_software_traversal;
             rec.compute_pso_shader_digest = pso.state.compute_shader_digest();
             rec.label_compute_pipeline_for_timing(id);
@@ -1601,6 +1602,7 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             let va_meta = pso.state.mesh_va_table_meta();
             rec.graphics_pso_uses_unrooted_bda = guard_meta.uses_unrooted_bda;
             rec.graphics_pso_uses_va_translated_bda = va_meta.uses_va_translated_bda;
+            rec.binds_va_pipeline |= va_meta.uses_va_translated_bda;
             rec.graphics_pso_va_table_root_param = va_meta.va_table_root_param;
             rec.graphics_pso_uses_unguarded_psb_bitcast = guard_meta.uses_unguarded_psb_bitcast;
             rec.graphics_pso_uses_guarded_mutating_psb_bitcast =

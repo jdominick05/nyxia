@@ -1,5 +1,6 @@
 //! DirectStorage COM factory, file, status-array, and queue implementations.
 
+use crate::tls_bridge::call_guest;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -9,7 +10,7 @@ use nyxia_vfs::{TitleVfs, VfsFileHandle};
 
 use crate::bcpack::BcPackTableSet;
 use crate::gdk::{E_INVALIDARG, E_POINTER, S_OK};
-use crate::kernel::{KernelContext, translate_guest_path};
+use crate::kernel::{DetachedWorkerTls, KernelContext, translate_guest_path};
 
 use super::abi::{
     ByHandleFileInformation, DSTORAGE_REQUEST_SOURCE_FILE, DStorageErrorRecord, DStorageQueueDesc,
@@ -287,6 +288,16 @@ unsafe fn read_vtbl_slot(obj_addr: usize, slot_index: usize) -> usize {
 
 /// Invoke `IUnknown::AddRef` (slot 1 / `+0x08`) on a COM object if its vtable and slot are valid.
 ///
+/// Call a COM method: with the guest's static TLS when `fn_addr` lies in a loaded guest image.
+/// Our own objects come this way too, through stubs that keep the host's.
+fn call_com<R>(fn_addr: usize, call: impl FnOnce() -> R + Copy) -> R {
+    if crate::seh::lookup_module_base_for_pc(fn_addr).is_some() {
+        call_guest(call)
+    } else {
+        call()
+    }
+}
+
 /// Returns `true` when `AddRef` was invoked and must be balanced by [`invoke_com_release`].
 unsafe fn invoke_com_add_ref(obj_addr: usize) -> bool {
     // SAFETY: caller guarantees `obj_addr` points to a live COM interface when non-zero.
@@ -297,9 +308,7 @@ unsafe fn invoke_com_add_ref(obj_addr: usize) -> bool {
     type AddRefFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32);
     // SAFETY: slot 1 (`+0x08`) matches `IUnknown::AddRef(this) -> u32`.
     let f: AddRefFn = unsafe { std::mem::transmute(fn_addr) };
-    let _exec = crate::seh::lookup_module_base_for_pc(fn_addr)
-        .map(|_| crate::tls_bridge::GuestTlsExecScope::enter());
-    let _ = unsafe { f(obj_addr as *mut c_void) };
+    let _ = call_com(fn_addr, || unsafe { f(obj_addr as *mut c_void) });
     true
 }
 
@@ -313,9 +322,7 @@ unsafe fn invoke_com_release(obj_addr: usize) {
     type ReleaseFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32);
     // SAFETY: slot 2 (`+0x10`) matches `IUnknown::Release(this) -> u32`.
     let f: ReleaseFn = unsafe { std::mem::transmute(fn_addr) };
-    let _exec = crate::seh::lookup_module_base_for_pc(fn_addr)
-        .map(|_| crate::tls_bridge::GuestTlsExecScope::enter());
-    let _ = unsafe { f(obj_addr as *mut c_void) };
+    let _ = call_com(fn_addr, || unsafe { f(obj_addr as *mut c_void) });
 }
 
 /// Invoke `ID3D12Fence::Signal` (slot 10 / `+0x50`) on a COM fence if its vtable and slot are valid.
@@ -330,9 +337,9 @@ unsafe fn invoke_fence_signal(fence_addr: usize, value: u64) -> Option<i32> {
     type SignalFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u64) -> i32);
     // SAFETY: slot 10 (`+0x50`) matches `ID3D12Fence::Signal(this, value) -> HRESULT`.
     let f: SignalFn = unsafe { std::mem::transmute(fn_addr) };
-    let _exec = crate::seh::lookup_module_base_for_pc(fn_addr)
-        .map(|_| crate::tls_bridge::GuestTlsExecScope::enter());
-    Some(unsafe { f(fence_addr as *mut c_void, value) })
+    Some(call_com(fn_addr, || unsafe {
+        f(fence_addr as *mut c_void, value)
+    }))
 }
 
 pub(super) enum QueuedOp {
@@ -432,6 +439,11 @@ impl DStorageQueueObject {
             }
         }
 
+        // Fences and other COM objects are called from this thread, so it needs the guest's
+        // static TLS like every other worker. Attached with the first batch that has a
+        // context and kept for the life of the thread.
+        let mut guest_tls: Option<DetachedWorkerTls> = None;
+
         loop {
             let batch = {
                 let mut guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -449,6 +461,13 @@ impl DStorageQueueObject {
             let Some(batch) = batch else {
                 break;
             };
+            if let Some(ctx) = batch.parent_ctx.as_ref() {
+                match guest_tls {
+                    // Modules may have been loaded since.
+                    Some(_) => ctx.modules().sync_active_guest_static_tls(),
+                    None => guest_tls = Some(DetachedWorkerTls::attach(ctx)),
+                }
+            }
             let op_count = batch.op_count;
             let mut running_guard = BatchRunningGuard {
                 shared: &shared,
