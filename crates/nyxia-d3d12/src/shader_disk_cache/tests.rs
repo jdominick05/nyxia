@@ -2059,23 +2059,25 @@ fn retry_negative_corrupt_failed_entry_still_fails_closed() {
         .unwrap()
         .unwrap();
     let valid_payload = zstd::bulk::decompress(&comp, uncomp as usize).expect("decompress");
-    // Entry layout for TAG_FAILED:
+    // Entry layout for TAG_FAILED_BY:
     //   [0..32]  digest
     //   [32]     stage
     //   [33]     bucket_and_flags
-    //   [34]     tag (TAG_FAILED == 2)
-    //   [35]     error_kind
-    //   [36..40] msg_len (u32 LE)
-    //   [40..]   message UTF-8 bytes
+    //   [34]     tag (TAG_FAILED_BY == 4)
+    //   [35..67] refusal identity
+    //   [67]     error_kind
+    //   [68..72] msg_len (u32 LE)
+    //   [72..]   message UTF-8 bytes
+    assert_eq!(valid_payload[34], 4);
     let mut bad_kind = valid_payload.clone();
-    bad_kind[35] = 0xFF;
+    bad_kind[67] = 0xFF;
 
     let mut bad_utf8 = valid_payload.clone();
-    bad_utf8[40] = 0xFF;
-    bad_utf8[41] = 0xFE;
+    bad_utf8[72] = 0xFF;
+    bad_utf8[73] = 0xFE;
 
     let mut bad_len = valid_payload.clone();
-    bad_len[36..40].copy_from_slice(&9999u32.to_le_bytes());
+    bad_len[68..72].copy_from_slice(&9999u32.to_le_bytes());
 
     for (label, payload) in [
         ("bad_kind", bad_kind),
@@ -2108,4 +2110,79 @@ fn retry_negative_corrupt_failed_entry_still_fails_closed() {
     }
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// The bytes of one entry, as a chunk holds them.
+fn entry_bytes(digest: u8, entry: CachedShaderEntry) -> Vec<u8> {
+    let entry = (([digest; 32], 2u8), entry);
+    let (compressed, len) = compress_entries_bounded(&[&entry], MAX_SHADER_CACHE_BYTES)
+        .expect("encode")
+        .expect("one entry");
+    zstd::bulk::decompress(&compressed, len as usize).expect("decompress")
+}
+
+#[test]
+fn only_the_build_that_refused_a_shader_believes_the_refusal() {
+    let over = || CachedShaderEntry::ExceededBudget {
+        bucket: TranslatorBucket::NobcFssm,
+        is_bvh: false,
+        word_count: 7,
+    };
+    let failed = || {
+        CachedShaderEntry::from_disk_failure(
+            TranslatorBucket::NobcFssm,
+            false,
+            CachedShaderErrorKind::Unsupported,
+            "ok".to_owned(),
+        )
+    };
+    let dir = unique_temp_dir("refusal-identity");
+    let load = |negatives: [Vec<u8>; 2]| {
+        let mut payload = negatives.concat();
+        payload.extend(entry_bytes(
+            3,
+            make_compiled_entry(TranslatorBucket::NobcFssm, 1),
+        ));
+        let compressed = zstd::bulk::compress(&payload, ZSTD_COMPRESSION_LEVEL).expect("compress");
+        let file = make_single_chunk_v5_bytes(
+            &SHADER_CACHE_BUCKET_FINGERPRINTS,
+            3,
+            &compressed,
+            payload.len() as u64,
+        );
+        let path = dir.join("shaders.spvcache");
+        fs::write(&path, file).expect("write cache");
+        let (cache, outcome) = ShaderCache::load_from_path(&path);
+        assert_eq!(outcome.status, ShaderDiskCacheLoadStatus::Loaded);
+        assert_eq!(outcome.loaded_compiled, 1);
+        let dropped: u64 = outcome.dropped_by_bucket.iter().sum();
+        (
+            cache.len(),
+            outcome.loaded_exceeded_budget + outcome.loaded_failed,
+            dropped,
+        )
+    };
+    let own = [entry_bytes(1, over()), entry_bytes(2, failed())];
+    assert_eq!(load(own.clone()), (3, 2, 0));
+
+    // Another build's identity.
+    let other = own.clone().map(|mut bytes| {
+        bytes[35] ^= 0xFF;
+        bytes
+    });
+    assert_eq!(load(other), (1, 0, 2));
+
+    // A file from before refusals named their build: tags 1 and 2, without the identity.
+    let unnamed = own.map(|mut bytes| {
+        bytes[34] -= 2;
+        bytes.drain(35..67);
+        bytes
+    });
+    assert_eq!(load(unnamed), (1, 0, 2));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_build_knows_the_gantry_revision_it_was_locked_to() {
+    assert!(GANTRY_SOURCE.contains("gantry?rev="), "{GANTRY_SOURCE}");
 }

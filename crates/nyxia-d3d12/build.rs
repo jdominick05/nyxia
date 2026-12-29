@@ -160,6 +160,11 @@ fn main() {
     let bucket_fps = compute_bucket_fingerprints(&pkg_name, &source_digests, compiler_epoch);
     let combined_fp = compute_combined_fingerprint(&bucket_fps);
 
+    // The Gantry revision is not part of any fingerprint: a new pin keeps every compiled module.
+    // It only names the build whose refusals the disk cache believes.
+    println!("cargo:rerun-if-changed=../../Cargo.lock");
+    let lock = fs::read_to_string("../../Cargo.lock").unwrap_or_default();
+
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR must be set"));
     let out_path = out_dir.join("shader_cache_fingerprint.rs");
     let mut source = String::from(
@@ -194,7 +199,27 @@ fn main() {
         source.push_str(&format!("0x{byte:02x}, "));
     }
     source.push_str("\n];\n");
+    source.push_str(&format!(
+        "\n/// The locked source of `gfx10-spv`, which names its Gantry revision.\npub const \
+         GANTRY_SOURCE: &str = {:?};\n",
+        gantry_source(&lock)
+    ));
     fs::write(&out_path, source).expect("write shader_cache_fingerprint.rs");
+}
+
+fn gantry_source(lock: &str) -> &str {
+    lock.split("[[package]]")
+        .find(|package| {
+            package
+                .lines()
+                .any(|line| line.trim() == "name = \"gfx10-spv\"")
+        })
+        .and_then(|package| {
+            package
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("source = \""))
+        })
+        .map_or("", |source| source.trim_end_matches('"'))
 }
 
 fn collect_rs_files(
