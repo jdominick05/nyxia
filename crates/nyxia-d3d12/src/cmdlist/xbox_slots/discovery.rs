@@ -6,6 +6,8 @@ use std::ffi::c_void;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+use super::arg_probe::argument_shape;
+
 use super::super::vtable::{
     XBOX_CMDLIST_EXT_BASE_SLOT, XBOX_CMDLIST_EXT_SLOT_COUNT, XBOX_CMDLIST_PRE_HEAPS_BASE_SLOT,
     XBOX_CMDLIST_PRE_HEAPS_SLOT_COUNT,
@@ -209,11 +211,24 @@ macro_rules! xbox_cmdlist_pre_heaps_stub {
             arg2: usize,
             arg3: usize,
         ) -> i32 {
+            note_xbox_pre_heaps_call($slot, [arg1, arg2, arg3]);
             trace_xbox_cmdlist_pre_heaps_slot($slot, this, arg1, arg2, arg3);
             E_NOTIMPL
         }
         }
     };
+}
+
+/// Count the call, whatever the trace settings, and describe the first one of each slot by the
+/// shape of its arguments. No address is printed.
+fn note_xbox_pre_heaps_call(slot: u32, args: [usize; 3]) {
+    let index = (slot - XBOX_CMDLIST_PRE_HEAPS_BASE_SLOT) as usize;
+    if crate::trace::record_xbox_pre_heaps_slot_call(index) {
+        let [a1, a2, a3] = args.map(argument_shape);
+        eprintln!(
+            "[nyxia-d3d12] xbox_pre_heaps_slot_first_call slot={slot} a1={a1} a2={a2} a3={a3}"
+        );
+    }
 }
 
 xbox_cmdlist_pre_heaps_stub!(xbox_pre_heaps_slot_27, 27);
