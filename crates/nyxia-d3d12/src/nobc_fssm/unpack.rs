@@ -1057,15 +1057,21 @@ pub(super) fn compute_lds_bytes(
     program: &ir::Program,
     rsrc2_lds_bytes: u32,
 ) -> Result<u32, ShaderBridgeError> {
-    let has_lds = program
+    let ds_names: Vec<&str> = program
         .blocks
         .iter()
         .flat_map(|b| &b.insts)
-        .any(|inst| matches!(inst.fields, Fields::Ds { .. }));
-    if !has_lds {
+        .filter(|inst| matches!(inst.fields, Fields::Ds { .. }))
+        .map(|inst| inst.name())
+        .collect();
+    if ds_names.is_empty() {
         Ok(0)
     } else if rsrc2_lds_bytes == 0 {
-        Ok(COMPUTE_LDS_FALLBACK_BYTES)
+        if ds_names.iter().all(|name| is_lane_only_ds(name)) {
+            Ok(0)
+        } else {
+            Ok(COMPUTE_LDS_FALLBACK_BYTES)
+        }
     } else if rsrc2_lds_bytes <= MAX_COMPUTE_LDS_BYTES {
         Ok(rsrc2_lds_bytes)
     } else {
