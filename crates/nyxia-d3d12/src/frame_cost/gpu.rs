@@ -232,6 +232,8 @@ struct Span {
     compute: Option<ComputePipelineId>,
     graphics: Option<GraphicsPipelineId>,
     draws: u64,
+    /// The end timestamp was written. Otherwise the slot holds an earlier span's values.
+    closed: bool,
 }
 
 struct ListState {
@@ -259,6 +261,8 @@ struct Pending {
     queue: &'static str,
     bracket: Option<u32>,
     spans: Vec<Span>,
+    /// Slots of earlier submissions without a fence value of their own; reusable, never read.
+    unread: Vec<u32>,
 }
 
 #[derive(Default)]
@@ -267,6 +271,9 @@ struct State {
     unavailable: bool,
     lists: HashMap<CommandListId, ListState>,
     pending: VecDeque<Pending>,
+    /// Slots whose closing marker failed. All submissions run on one queue, so the next marker's
+    /// fence value covers them too.
+    unread: Vec<u32>,
 }
 
 /// Timestamp state for one host.
@@ -418,8 +425,7 @@ impl GpuTimer {
                 DROPPED.fetch_add(1, Ordering::Relaxed);
             }
             if let Some(entry) = lock(&self.state).lists.get_mut(&list) {
-                // A slot whose end was not written stays claimed until the list is released,
-                // and is never read.
+                // A slot whose end was not written stays claimed until the list is released.
                 let compute = entry.compute;
                 entry.spans.push(Span {
                     slot,
@@ -430,7 +436,8 @@ impl GpuTimer {
                     },
                     compute,
                     graphics: None,
-                    draws: u64::from(!closed),
+                    draws: 0,
+                    closed,
                 });
             }
         }
@@ -455,6 +462,7 @@ impl GpuTimer {
                 compute: None,
                 graphics: entry.graphics,
                 draws: 0,
+                closed: false,
             };
             if result.is_ok() {
                 entry.pass = Some(span);
@@ -477,8 +485,9 @@ impl GpuTimer {
             .lists
             .get_mut(&list)
             .and_then(|e| e.pass.take());
-        if let Some(span) = span {
-            if result.is_ok() && !self.close_span(host, list, span.slot) {
+        if let Some(mut span) = span {
+            span.closed = result.is_ok() && self.close_span(host, list, span.slot);
+            if !span.closed {
                 DROPPED.fetch_add(1, Ordering::Relaxed);
             }
             if let Some(entry) = lock(&self.state).lists.get_mut(&list) {
@@ -535,13 +544,23 @@ impl GpuTimer {
             drop(timing);
             return submit();
         };
-        let bracket = bracket.filter(|&slot| {
+        let opened = bracket.filter(|&slot| {
             self.submit_marker(host, None, |list| {
                 host.reset_queries(list, QueryRange::new(heap, slot * 2, 2))?;
                 host.write_timestamp(list, heap, slot * 2)
             })
             .is_ok()
         });
+        if opened.is_none()
+            && let Some(slot) = bracket
+        {
+            // Never submitted, so nothing on the GPU uses it.
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            if let Some(pool) = state.pool.as_mut() {
+                pool.free.push(slot);
+            }
+        }
+        let bracket = opened;
         // The guest submission runs outside the timing scope, so it stays `vk_submit`.
         drop(timing);
         let result = submit();
@@ -574,6 +593,7 @@ impl GpuTimer {
             .is_ok();
         if marked {
             pool.last_value = value;
+            let unread = std::mem::take(&mut state.unread);
             let frame = super::current_frame();
             lock(frames()).entry(frame).or_default().pending += 1;
             state.pending.push_back(Pending {
@@ -582,10 +602,12 @@ impl GpuTimer {
                 queue,
                 bracket,
                 spans,
+                unread,
             });
         } else {
-            // Completion can no longer be observed: these slots are not reused.
             DROPPED.fetch_add(spans.len() as u64, Ordering::Relaxed);
+            state.unread.extend(bracket);
+            state.unread.extend(spans.iter().map(|s| s.slot));
         }
         result
     }
@@ -655,9 +677,9 @@ impl GpuTimer {
                 pool.free.push(slot);
             }
             for span in done.spans {
-                // `draws` marks a dispatch whose end timestamp was never written.
-                let unwritten = span.kind != SpanKind::Pass && span.draws != 0;
-                if !unwritten && let Some(ms) = read(span.slot) {
+                if span.closed
+                    && let Some(ms) = read(span.slot)
+                {
                     let label = match span.kind {
                         SpanKind::Pass => span.graphics.and_then(|p| names.graphics.get(&p)),
                         _ => span.compute.and_then(|p| names.compute.get(&p)),
@@ -672,6 +694,7 @@ impl GpuTimer {
                 }
                 pool.free.push(span.slot);
             }
+            pool.free.extend(done.unread);
         }
         host.unmap_buffer(mapped);
     }
@@ -687,6 +710,7 @@ impl GpuTimer {
         state.unavailable = true;
         state.lists.clear();
         state.pending.clear();
+        state.unread.clear();
     }
 }
 

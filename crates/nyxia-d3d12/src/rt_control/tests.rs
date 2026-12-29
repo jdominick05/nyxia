@@ -243,6 +243,8 @@ pub(crate) struct TimestampTestHost {
     write_timestamp_calls: AtomicUsize,
     resolve_queries_calls: AtomicUsize,
     dispatches_recorded: AtomicUsize,
+    /// Fail the next submissions, one per count.
+    pub(crate) fail_submits: AtomicUsize,
     fence_values: Mutex<HashMap<FenceId, u64>>,
     readback_addrs: Mutex<HashMap<u64, (BufferId, u64)>>,
     next_delta_ticks: AtomicU64,
@@ -271,6 +273,7 @@ impl TimestampTestHost {
             write_timestamp_calls: AtomicUsize::new(0),
             resolve_queries_calls: AtomicUsize::new(0),
             dispatches_recorded: AtomicUsize::new(0),
+            fail_submits: AtomicUsize::new(0),
             fence_values: Mutex::new(HashMap::new()),
             readback_addrs: Mutex::new(HashMap::new()),
             next_delta_ticks: AtomicU64::new(1_000_000), // 1.0 ms at 1 GHz
@@ -623,6 +626,12 @@ impl HostGpu for TimestampTestHost {
         }
     }
     fn submit(&self, submit: &SubmitDesc<'_>) -> GpuResult<()> {
+        let failing = self
+            .fail_submits
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+        if failing.is_ok() {
+            return Err(GpuError::OutOfMemory);
+        }
         self.inner.submit(submit)
     }
     fn wait_idle(&self) -> GpuResult<()> {

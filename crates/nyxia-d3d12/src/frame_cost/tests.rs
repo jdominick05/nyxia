@@ -1,9 +1,10 @@
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::sleep;
 use std::time::Duration;
 
 use gantry_host_api::command::{CommandListKind, SubmitDesc};
-use gantry_host_api::{ComputePipelineId, HostGpu};
+use gantry_host_api::{ComputePipelineId, GpuError, HostGpu};
 
 use super::gpu::{GpuTimer, SpanKind};
 use super::*;
@@ -317,5 +318,68 @@ fn gpu_query_slots_are_read_back_while_frames_are_fast_and_when_none_is_left() {
     gpu::harvest_all();
     let report = gpu::take_frame(frame, true).expect("flushed");
     assert_eq!(report.spans, per_frame, "{report:?}");
+    timer.destroy(&*host);
+}
+
+#[test]
+fn failed_gpu_markers_and_passes_neither_lose_slots_nor_report_old_values() {
+    let _on = enabled_session(true);
+    configure(3_600_000, true);
+    let mock = Arc::new(TimestampTestHost::new(true, 1_000_000_000));
+    let host: Arc<dyn HostGpu> = Arc::clone(&mock) as Arc<dyn HostGpu>;
+    let timer = GpuTimer::new(&host);
+    let run = |failing_markers: usize, pass_fails: bool| {
+        let list = host
+            .create_command_list(CommandListKind::Graphics)
+            .expect("list");
+        timer.list_created(list, CommandListKind::Graphics);
+        host.begin_command_list(list).expect("begin");
+        for _ in 0..500 {
+            timer
+                .dispatch(&*host, list, false, || Ok(()))
+                .expect("dispatch");
+        }
+        let _ = timer.begin_pass(&*host, list, || {
+            if pass_fails {
+                Err(GpuError::OutOfMemory)
+            } else {
+                Ok(())
+            }
+        });
+        let _ = timer.end_pass(&*host, list, || Ok(()));
+        host.end_command_list(list).expect("end");
+        let ids = [list];
+        let desc = SubmitDesc::new(&ids);
+        // 1 fails the opening marker, 2 fails the closing one as well.
+        mock.fail_submits
+            .store(failing_markers.min(1), Ordering::Release);
+        timer
+            .submit(&*host, &desc, "direct", || {
+                mock.fail_submits
+                    .store(failing_markers.saturating_sub(1), Ordering::Release);
+                Ok(())
+            })
+            .expect("the guest submission itself succeeds");
+        assert_eq!(mock.fail_submits.load(Ordering::Acquire), 0);
+        timer.list_released(list, true);
+        mock.complete_all_fences();
+    };
+    // Far more slots than the pool has, all through submissions whose markers fail.
+    for round in 0..80 {
+        run(2 - round % 2, false);
+    }
+    run(0, false);
+    gpu::harvest_all();
+    on_present();
+    let frame = current_frame();
+    run(0, true);
+    gpu::harvest_all();
+    let report = gpu::take_frame(frame, true).expect("flushed");
+    // The dispatches are all timed, and the pass that failed to begin is left out.
+    assert_eq!(report.spans, 500, "{report:?}");
+    assert!(
+        report.top.iter().all(|e| e.kind == SpanKind::Dispatch),
+        "{report:?}"
+    );
     timer.destroy(&*host);
 }

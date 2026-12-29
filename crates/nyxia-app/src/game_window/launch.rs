@@ -607,8 +607,11 @@ pub(crate) fn write_running_summary(
             snapshot,
         },
     );
-    // Nothing has ended yet, whatever the runtime state would say at the end of a session.
-    if summary.status == BootProbeStatus::Exited {
+    // A recovered fault does not end the session; `faults` still counts it.
+    if matches!(
+        runtime_state,
+        RuntimeState::Starting | RuntimeState::Running { .. }
+    ) {
         summary.status = BootProbeStatus::Running;
     }
     if write_summary_json(&summary_path, &summary).is_err() {
@@ -1022,6 +1025,12 @@ mod tests {
         };
         let mut cli = CliLaunchState::from_request(&req, Arc::clone(&session.frame_sink));
 
+        // A guest thread faulted and was recovered; the session goes on.
+        *session.state.lock().expect("state") = RuntimeState::Running {
+            adapter_name: String::new(),
+        };
+        session.telemetry.lock().expect("telemetry").faulted = true;
+
         write_running_summary(&session, &mut cli, false);
         assert!(!path.exists(), "not due yet");
 
@@ -1034,6 +1043,16 @@ mod tests {
         std::fs::remove_file(&path).expect("remove");
         write_running_summary(&session, &mut cli, true);
         assert!(!path.exists(), "one fault summary");
+
+        // A session that did end keeps its own status until the final summary.
+        *session.state.lock().expect("state") = RuntimeState::Failed("no device".to_owned());
+        session.telemetry.lock().expect("telemetry").faulted = false;
+        cli.running_summary_at = Instant::now() - RUNNING_SUMMARY_INTERVAL;
+        write_running_summary(&session, &mut cli, false);
+        let text = std::fs::read_to_string(&path).expect("periodic");
+        let value: serde_json::Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(value["status"], "ERROR");
+        std::fs::remove_file(&path).expect("remove");
 
         cli.finalized = true;
         cli.running_summary_at = Instant::now() - RUNNING_SUMMARY_INTERVAL;
