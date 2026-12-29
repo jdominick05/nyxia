@@ -5081,40 +5081,49 @@ fn tracked_presenter_host_forwards_global_barriers() {
     assert!(tracked.inner.shutdown());
 }
 
-/// The presenter only ever sees `TrackedPresenterHost`, so a `HostGpu` method it calls but the
-/// wrapper does not forward silently gets the trait's refusing default.
+/// The presenter only ever sees `TrackedPresenterHost`, which reports the inner host's features.
+/// A `HostGpu` method it does not forward gets the trait's refusing default, so it must forward
+/// every method `SessionHostGpu` implements, used by the presenter today or not.
 #[test]
-fn tracked_presenter_host_forwards_every_method_the_presenter_calls() {
-    let sources = [
-        include_str!("../../../../nyxia-d3d12/src/native_present/mod.rs"),
-        include_str!("../../../../nyxia-d3d12/src/native_present/present.rs"),
-        include_str!("../../../../nyxia-d3d12/src/native_present/swapchain.rs"),
-        include_str!("../../../../nyxia-d3d12/src/native_present/mesh_overlay.rs"),
-        include_str!("../../../../nyxia-d3d12/src/native_present/shaders.rs"),
-    ];
-    let wrapper = include_str!("../context.rs")
-        .split_once("impl HostGpu for TrackedPresenterHost")
-        .expect("wrapper impl")
-        .1;
-    let mut checked = 0;
-    for source in sources {
-        let joined: String = source.split_whitespace().collect();
-        for call in joined.split("host.").skip(1) {
-            let name: String = call
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect();
-            if !call[name.len()..].starts_with('(') {
-                continue;
-            }
-            checked += 1;
-            assert!(
-                wrapper.contains(&format!("fn {name}(")),
-                "TrackedPresenterHost does not forward `{name}`"
-            );
-        }
+fn tracked_presenter_host_forwards_every_method_of_the_session_host() {
+    fn methods(source: &str, implementation: &str) -> std::collections::BTreeSet<String> {
+        let body = source
+            .split_once(implementation)
+            .expect("implementation")
+            .1
+            .replace('\r', "");
+        // The impl block ends at the first closing brace in column one.
+        let body = body.split("\n}\n").next().expect("end of the impl");
+        body.lines()
+            .filter_map(|line| {
+                let line = line.strip_prefix("    ")?;
+                let line = line.strip_prefix("unsafe ").unwrap_or(line);
+                let name = line.strip_prefix("fn ")?;
+                name.split(['(', '<']).next().map(str::to_string)
+            })
+            .collect()
     }
-    assert!(checked > 0, "no host calls found");
+    let session = methods(
+        include_str!("../../../../nyxia-d3d12/src/session_host/host_gpu_impl.rs"),
+        "impl HostGpu for SessionHostGpu",
+    );
+    let wrapper = methods(
+        include_str!("../context.rs"),
+        "impl HostGpu for TrackedPresenterHost",
+    );
+    for known in [
+        "features",
+        "global_barriers",
+        "import_host_buffer",
+        "submit",
+    ] {
+        assert!(session.contains(known), "parser lost `{known}`");
+    }
+    let missing: Vec<_> = session.difference(&wrapper).collect();
+    assert!(
+        missing.is_empty(),
+        "TrackedPresenterHost does not forward {missing:?}"
+    );
 }
 
 #[test]

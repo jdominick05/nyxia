@@ -327,6 +327,10 @@ pub(super) struct NativePresentWiring {
 
 /// Thin `HostGpu` forwarding wrapper held by `NativeSwapchainPresenter`.
 ///
+/// It reports the inner host's features, so it has to forward every method: one left to the
+/// trait default refuses a call its own features advertise. A test compares it against
+/// `SessionHostGpu`.
+///
 /// Rust drops struct fields strictly **after** `Drop::drop` returns, so setting `dropped` in
 /// `TrackedPresenterHost::drop` guarantees `destroy_swapchain` has fully completed before the
 /// reaper thread revokes [`SessionHostGpu`] — eliminating the `Weak::strong_count() == 0` race.
@@ -778,6 +782,238 @@ impl HostGpu for TrackedPresenterHost {
         index: u32,
     ) -> gantry_host_api::GpuResult<()> {
         self.inner.write_timestamp(list, heap, index)
+    }
+    fn draw_indirect(
+        &self,
+        list: gantry_host_api::CommandListId,
+        args: gantry_host_api::command::IndirectArgs,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.draw_indirect(list, args)
+    }
+    fn draw_indexed_indirect(
+        &self,
+        list: gantry_host_api::CommandListId,
+        args: gantry_host_api::command::IndirectArgs,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.draw_indexed_indirect(list, args)
+    }
+    fn dispatch_indirect(
+        &self,
+        list: gantry_host_api::CommandListId,
+        address: gantry_host_api::resource::GpuAddress,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.dispatch_indirect(list, address)
+    }
+    fn create_mesh_pipeline(
+        &self,
+        desc: &gantry_host_api::pipeline::MeshPipelineDesc<'_>,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::GraphicsPipelineId> {
+        self.inner.create_mesh_pipeline(desc)
+    }
+    fn draw_mesh_tasks(
+        &self,
+        list: gantry_host_api::CommandListId,
+        args: gantry_host_api::command::DispatchArgs,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.draw_mesh_tasks(list, args)
+    }
+    fn create_mesh_pipeline_ex(
+        &self,
+        desc: &gantry_host_api::pipeline::MeshPipelineDescEx<'_>,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::GraphicsPipelineId> {
+        self.inner.create_mesh_pipeline_ex(desc)
+    }
+    fn draw_mesh_tasks_indirect(
+        &self,
+        list: gantry_host_api::CommandListId,
+        args: gantry_host_api::command::IndirectArgs,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.draw_mesh_tasks_indirect(list, args)
+    }
+    fn create_reserved_buffer(
+        &self,
+        desc: &gantry_host_api::resource::BufferDesc,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::BufferId> {
+        self.inner.create_reserved_buffer(desc)
+    }
+    fn create_reserved_texture(
+        &self,
+        desc: &gantry_host_api::resource::TextureDesc,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::TextureId> {
+        self.inner.create_reserved_texture(desc)
+    }
+    fn create_tile_pool(
+        &self,
+        desc: &gantry_host_api::sparse::TilePoolDesc,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::TilePoolId> {
+        self.inner.create_tile_pool(desc)
+    }
+    fn destroy_tile_pool(&self, pool: gantry_host_api::TilePoolId) {
+        self.inner.destroy_tile_pool(pool)
+    }
+    fn update_tile_mappings(
+        &self,
+        mappings: &[gantry_host_api::sparse::TileMapping],
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.update_tile_mappings(mappings)
+    }
+    fn copy_memory(
+        &self,
+        list: gantry_host_api::CommandListId,
+        copy: gantry_host_api::execution::MemoryCopy,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.copy_memory(list, copy)
+    }
+    fn write_value(
+        &self,
+        list: gantry_host_api::CommandListId,
+        write: gantry_host_api::execution::ValueWrite,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.write_value(list, write)
+    }
+    fn wait_value(
+        &self,
+        list: gantry_host_api::CommandListId,
+        wait: gantry_host_api::execution::ValueWait,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.wait_value(list, wait)
+    }
+    fn clear_depth_stencil_planes(
+        &self,
+        list: gantry_host_api::CommandListId,
+        view: gantry_host_api::TextureViewId,
+        depth: Option<f32>,
+        stencil: Option<u8>,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner
+            .clear_depth_stencil_planes(list, view, depth, stencil)
+    }
+    fn create_root_signature_ex(
+        &self,
+        desc: &gantry_host_api::pipeline::RootSignatureDescEx<'_>,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::RootSignatureId> {
+        self.inner.create_root_signature_ex(desc)
+    }
+    fn set_descriptor_heaps(
+        &self,
+        list: gantry_host_api::CommandListId,
+        heaps: &[gantry_host_api::DescriptorHeapId],
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.set_descriptor_heaps(list, heaps)
+    }
+    fn set_stencil_reference(
+        &self,
+        list: gantry_host_api::CommandListId,
+        reference: u32,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.set_stencil_reference(list, reference)
+    }
+    fn set_blend_factor(
+        &self,
+        list: gantry_host_api::CommandListId,
+        factor: [f32; 4],
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.set_blend_factor(list, factor)
+    }
+    fn set_depth_bounds(
+        &self,
+        list: gantry_host_api::CommandListId,
+        min_depth: f32,
+        max_depth: f32,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.set_depth_bounds(list, min_depth, max_depth)
+    }
+    fn create_graphics_pipeline_ex(
+        &self,
+        desc: &gantry_host_api::pipeline::GraphicsPipelineDescEx<'_>,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::GraphicsPipelineId> {
+        self.inner.create_graphics_pipeline_ex(desc)
+    }
+    fn begin_render_pass_ex(
+        &self,
+        list: gantry_host_api::CommandListId,
+        desc: &gantry_host_api::command::RenderPassDescEx<'_>,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.begin_render_pass_ex(list, desc)
+    }
+    fn dispatch_indirect_ex(
+        &self,
+        list: gantry_host_api::CommandListId,
+        args: gantry_host_api::command::IndirectArgs,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.dispatch_indirect_ex(list, args)
+    }
+    fn host_memory_import_alignment(&self) -> Option<u64> {
+        self.inner.host_memory_import_alignment()
+    }
+    unsafe fn import_host_buffer(
+        &self,
+        desc: &gantry_host_api::resource::BufferDesc,
+        host_ptr: usize,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::BufferId> {
+        // SAFETY: the caller upholds the trait contract, forwarded unchanged.
+        unsafe { self.inner.import_host_buffer(desc, host_ptr) }
+    }
+    fn buffer_memory_requirements(
+        &self,
+        desc: &gantry_host_api::resource::BufferDesc,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::resource::MemoryRequirements> {
+        self.inner.buffer_memory_requirements(desc)
+    }
+    fn texture_memory_requirements(
+        &self,
+        desc: &gantry_host_api::resource::TextureDesc,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::resource::MemoryRequirements> {
+        self.inner.texture_memory_requirements(desc)
+    }
+    fn create_heap(
+        &self,
+        desc: &gantry_host_api::resource::MemoryHeapDesc,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::HeapId> {
+        self.inner.create_heap(desc)
+    }
+    fn destroy_heap(&self, heap: gantry_host_api::HeapId) {
+        self.inner.destroy_heap(heap)
+    }
+    fn create_placed_buffer(
+        &self,
+        heap: gantry_host_api::HeapId,
+        offset: u64,
+        desc: &gantry_host_api::resource::BufferDesc,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::BufferId> {
+        self.inner.create_placed_buffer(heap, offset, desc)
+    }
+    fn create_placed_texture(
+        &self,
+        heap: gantry_host_api::HeapId,
+        offset: u64,
+        desc: &gantry_host_api::resource::TextureDesc,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::TextureId> {
+        self.inner.create_placed_texture(heap, offset, desc)
+    }
+    fn resolve_texture(
+        &self,
+        list: gantry_host_api::CommandListId,
+        resolve: &gantry_host_api::command::TextureResolve,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.resolve_texture(list, resolve)
+    }
+    fn fill_buffer(
+        &self,
+        list: gantry_host_api::CommandListId,
+        fill: &gantry_host_api::command::BufferFill,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.fill_buffer(list, fill)
+    }
+    fn clear_color_texture(
+        &self,
+        list: gantry_host_api::CommandListId,
+        texture: gantry_host_api::TextureId,
+        subresource: gantry_host_api::resource::SubresourceRange,
+        color: gantry_host_api::command::ClearColor,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner
+            .clear_color_texture(list, texture, subresource, color)
     }
 }
 
