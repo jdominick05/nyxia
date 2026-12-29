@@ -755,6 +755,53 @@ fn cfg_shape_b_header_if_with_self_loop() {
     assert!(sources_match_h_body, "C_synth must trace back to H_body");
 }
 
+/// Several split loop headers in one function take their labels from one set.
+/// Every translation of the same input must number them the same way, or the
+/// same shader yields different SPIR-V from run to run.
+#[test]
+fn cfg_translation_is_the_same_on_every_run() {
+    const LOOPS: u64 = 6;
+    // 0 -> H0; H(k) -> {H(k), T(k)}; T(k) -> {P(k), H(k)}; P(k) -> H(k + 1) or ret.
+    let mut cs = SynthCs::new(1 + 3 * LOOPS);
+    let tid = cs.thread_id();
+    cs.br(1);
+    let mut next_value = tid + 1;
+    for k in 0..LOOPS {
+        let (header, tail, pad) = (1 + 3 * k, 2 + 3 * k, 3 + 3 * k);
+        let (phi, inc, latch) = (next_value, next_value + 1, next_value + 4);
+        assert_eq!(
+            cs.phi_i32(&[(cs.c0, 3 * k), (inc, header), (latch, tail)]),
+            phi
+        );
+        assert_eq!(cs.binop(phi, cs.c1, 0), inc);
+        let low = cs.binop(inc, cs.c1, 10);
+        let again = cs.trunc_i1(low);
+        cs.br_cond(again, header, tail);
+
+        assert_eq!(cs.binop(inc, cs.c2, 0), latch);
+        let done = cs.cmp(latch, tid, 36);
+        next_value = done + 1;
+        cs.br_cond(done, pad, header);
+
+        if k + 1 == LOOPS {
+            cs.ret_void();
+        } else {
+            cs.br(pad + 1);
+        }
+    }
+    let dxbc = cs.finish_dxbc();
+
+    let translate =
+        || compile_dxil_to_spirv(&dxbc, ShaderStage::Compute, None).expect("compile chained loops");
+    let first = translate();
+    let blocks = assert_structured_spirv_invariants("chained_split_loops", &first);
+    let loops = blocks.iter().filter(|b| !b.loop_merges.is_empty()).count();
+    assert_eq!(loops, LOOPS as usize);
+    for run in 1..16 {
+        assert_eq!(translate(), first, "run {run} differs");
+    }
+}
+
 #[test]
 fn cfg_shape_c_nested_loops_shared_join_and_latches() {
     // 0 -> 1 (H_out, split) -> {2, 4 (J)}

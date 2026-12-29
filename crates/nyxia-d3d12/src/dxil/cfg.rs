@@ -54,7 +54,8 @@ pub(super) struct DxilCfg {
     /// Emitted `OpLoopMerge` continue target node per loop header.
     pub(super) loop_cont_node: HashMap<usize, NodeId>,
     /// Loop headers split into `H_hdr` (`OpLoopMerge` + `OpBranch`) and `H_body`.
-    pub(super) loop_hdr_split: std::collections::HashSet<usize>,
+    /// Ordered: the emitter allocates one label per header while walking it.
+    pub(super) loop_hdr_split: std::collections::BTreeSet<usize>,
     /// Emitted `OpSelectionMerge` target node per selection header block (or split `H_body`).
     pub(super) sel_merge_node: HashMap<usize, NodeId>,
     /// Synthetic blocks (`SelMerge`, `Continue`, `LoopMerge`) and their emission metadata.
@@ -599,7 +600,7 @@ impl DxilCfg {
         let mut loop_ipdom_cache: HashMap<usize, Vec<usize>> = HashMap::new();
 
         // Pass 5: Header split detection (Shape B) & initial synthetic continue blocks (Shape A1).
-        let mut loop_hdr_split: HashSet<usize> = HashSet::new();
+        let mut loop_hdr_split = std::collections::BTreeSet::new();
         for &h in &loop_headers_rpo {
             let m_opt = loop_exit.get(&h).copied();
             let cas_in_h = block_has_cas.get(h).copied().unwrap_or(false);
