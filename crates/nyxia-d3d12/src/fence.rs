@@ -369,6 +369,11 @@ fn poll_host_fence_value(
     res
 }
 
+/// See [`crate::dxgi::FrameSink::is_quiet_exit`]; fences have no sink of their own.
+fn quiet_exit() -> bool {
+    crate::exports::D3D12RuntimeContext::current().is_some_and(|ctx| ctx.frame_sink.is_quiet_exit())
+}
+
 /// Optional host event callback invoked after `SetEventOnCompletion` finishes waiting.
 pub type FenceEventSignaler = Arc<dyn Fn(*mut c_void) + Send + Sync>;
 
@@ -828,7 +833,14 @@ unsafe extern "win64" fn fence_get_completed_value(this: *mut c_void) -> u64 {
         "fence_get_completed_value",
         obj.state.is_mirror_exposed(),
     )
-    .unwrap_or(0);
+    .unwrap_or_else(|_| {
+        // A closed session must not make the value go backwards for a guest that keeps polling.
+        if quiet_exit() {
+            obj.state.mirror.completed.0.load(Ordering::Acquire)
+        } else {
+            0
+        }
+    });
     let cpu = obj.state.cpu_value.load(Ordering::Acquire);
     let v = gpu.max(cpu);
     crate::cmdlist::flush_ready_b4g4r4a4_readbacks(&obj.state.host);
@@ -911,6 +923,7 @@ unsafe extern "win64" fn fence_signal(this: *mut c_void, value: u64) -> HRESULT 
     }
     match obj.state.host.signal_fence(obj.state.id, value) {
         Ok(()) | Err(GpuError::Unsupported(_)) => S_OK,
+        Err(GpuError::DeviceLost) if quiet_exit() => S_OK,
         Err(_) => E_FAIL,
     }
 }

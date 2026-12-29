@@ -25,6 +25,7 @@ pub(super) mod veh_sibling {
     pub(in crate::boot_cli) const MBI_META_BUF_LEN: usize = 512;
     pub(in crate::boot_cli) const RIP_OPCODE_MAX_BYTES: usize = 16;
     pub(in crate::boot_cli) const REG_DUMP_MAX_BYTES: usize = 64;
+    pub(in crate::boot_cli) const FAULT_CONTEXT_BUF_LEN: usize = 160;
     pub(in crate::boot_cli) const MAX_VEH_ACTIVE_TIDS: usize = 16;
 
     /// Outcome of attempting to enter [`VehActiveTidTable`] for the current thread ID.
@@ -310,6 +311,26 @@ pub(super) mod veh_sibling {
         } else {
             let _ = writeln!(cursor, "  ret0=0x{ret0:016X}");
         }
+        cursor.position() as usize
+    }
+
+    /// Format the guest fault context line without heap allocation. No thread name is printed
+    /// because nothing gives guest threads one.
+    pub(in crate::boot_cli) fn format_fault_context(
+        tid: u32,
+        guest_thread: u64,
+        ms_since_present: Option<u64>,
+        buf: &mut [u8],
+    ) -> usize {
+        let mut cursor = Cursor::new(buf);
+        let _ = write!(
+            cursor,
+            "[nyxia-veh]   context tid={tid} guest_thread={guest_thread} ms_since_present="
+        );
+        let _ = match ms_since_present {
+            Some(ms) => writeln!(cursor, "{ms}"),
+            None => writeln!(cursor, "none"),
+        };
         cursor.position() as usize
     }
 
@@ -1188,6 +1209,20 @@ pub(super) mod veh {
         // is preserved even if subsequent inspection faults.
         // SAFETY: `header_buf[..header_len]` is valid formatted output on the stack.
         unsafe { write_stderr(&header_buf[..header_len]) };
+
+        if module_base.is_some() {
+            // Both reads are lock-free and allocation-free. `guest_thread` is the id that
+            // `worker_fault_recovery` prints.
+            let mut context_buf = [0u8; super::veh_sibling::FAULT_CONTEXT_BUF_LEN];
+            let len = super::veh_sibling::format_fault_context(
+                tid,
+                nyxia_os::current_thread_id(),
+                nyxia_d3d12::trace::ms_since_last_present(),
+                &mut context_buf,
+            );
+            // SAFETY: `context_buf[..len]` is valid formatted output on the stack.
+            unsafe { write_stderr(&context_buf[..len]) };
+        }
 
         let mut meta_buf = [0u8; super::veh_sibling::MBI_META_BUF_LEN];
         if code == EXCEPTION_ACCESS_VIOLATION

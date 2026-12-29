@@ -707,6 +707,19 @@ impl CommandQueueState {
         self.presented_frames.load(Ordering::Acquire)
     }
 
+    /// See [`FrameSink::is_quiet_exit`].
+    fn quiet_exit(&self) -> bool {
+        self.resolve_frame_sink()
+            .is_some_and(|sink| sink.is_quiet_exit())
+    }
+
+    /// Whether a queue `Signal` or `Wait` failure is only the closed session of a quiet exit.
+    /// The call then reports success and the fence stays where it is: the session is revoked
+    /// before the GPU is idle, so nothing may complete it from the CPU.
+    fn refused_by_quiet_exit(&self, error: &GpuError) -> bool {
+        matches!(error, GpuError::DeviceLost) && self.quiet_exit()
+    }
+
     fn resolve_frame_sink(&self) -> Option<Arc<FrameSink>> {
         let per_queue = self
             .frame_sink
@@ -818,6 +831,11 @@ impl CommandQueueState {
             return S_OK;
         };
 
+        sink.note_present_after_exit();
+        if sink.is_quiet_exit() {
+            std::thread::sleep(crate::dxgi::QUIET_PRESENT_PACE);
+            return S_OK;
+        }
         if sink.is_stop_requested() {
             return DXGI_ERROR_DEVICE_REMOVED;
         }
