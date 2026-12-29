@@ -687,8 +687,9 @@ pub(super) struct ShadowArenaCore {
     pending_or_in_flight_pre_submit_copies: AtomicUsize,
     /// Serializes pre-submit copy flushes across concurrent queues (`#1095`).
     ///
-    /// Lock order: strictly outermost — NEVER acquired while holding `ShadowArena` state,
-    /// `entry.ownership`, `heap_reconcile_gate`, `queue.timeline`, or command-list `rec` locks.
+    /// Lock order: only the submit gate ([`ShadowArenaOwner::lock_submit_gate`]) is outside it.
+    /// NEVER acquired while holding `ShadowArena` state, `entry.ownership`,
+    /// `heap_reconcile_gate`, `queue.timeline`, or command-list `rec` locks.
     pre_submit_flush_gate: Mutex<()>,
     pub(super) query: Arc<ShadowArenaQueryState>,
     /// Per-slab single-flight map coordinating concurrent creations of the same `slab_id` without
@@ -1138,6 +1139,11 @@ pub const MAX_SUBMIT_SCAN_SHADOW_BYTES: u64 = 1 << 30;
 const MAX_MEMORY_REFUSAL_LINES: usize = 16;
 
 struct SubmitScanState {
+    /// Held by one `ExecuteCommandLists` at a time, see [`ShadowArenaOwner::lock_submit_gate`].
+    gate: Mutex<()>,
+    /// Submissions that found the gate held, so a test can tell that one is blocked on it.
+    #[cfg(test)]
+    gate_waiters: AtomicUsize,
     /// Command lists currently holding scan records.
     lists: Arc<AtomicUsize>,
     /// Generation reached by the latest submit-time promotion.
@@ -1200,6 +1206,9 @@ impl ShadowArenaOwner {
             Arc::downgrade(&core) as Weak<dyn ShadowEvictTarget>;
         buffer_addrs.attach_shadow_evict_hook(weak_evict);
         let submit_scan = SubmitScanState {
+            gate: Mutex::new(()),
+            #[cfg(test)]
+            gate_waiters: AtomicUsize::new(0),
             lists: Arc::default(),
             promotion_generation: AtomicU64::new(0),
             shadows: Mutex::new(Vec::new()),
@@ -2018,9 +2027,20 @@ impl ShadowArenaOwner {
         let Some(entry) = self.get(slab_id) else {
             return false;
         };
+        self.invalidate_entry_range(&entry, start, len)
+    }
+
+    /// [`Self::invalidate_cpu_range`] on `entry` itself, so a caller that means one particular
+    /// shadow never changes a successor of the same slab.
+    pub(super) fn invalidate_entry_range(
+        &self,
+        entry: &ShadowArenaEntry,
+        start: u64,
+        len: u64,
+    ) -> bool {
         let s = start.min(entry.total_bytes);
         let e = start.saturating_add(len).min(entry.total_bytes);
-        if s >= e {
+        if len == 0 || s >= e {
             return false;
         }
         let can_hash = self.core.can_hash_guest_memory();
@@ -2534,6 +2554,62 @@ impl ShadowArenaOwner {
     #[cfg(test)]
     pub(crate) fn set_submit_scan_shadow_byte_bound_for_test(&self, bytes: u64) {
         self.submit_scan.byte_bound.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Serialize one `ExecuteCommandLists` against the others of this arena, from before its
+    /// upload flush and coherent reconcile until its lists are on the host queue and their VA
+    /// tables are committed (`#1167`). Without it a second queue can promote a range, or give one
+    /// back to the guest, between another call's staleness check and its `host.submit`.
+    ///
+    /// It covers submissions only. These still change ownership while it is held: reconciles at
+    /// record and dispatch time and in VA-table syncs, record-time promotions, guest `Unmap` and
+    /// other CPU-write notifications, the completion worker's copy-back to guest memory, and the
+    /// upload flush of a batch outside shadow mode.
+    ///
+    /// Lock order: outermost, before `pre_submit_flush_gate`, `heap_reconcile_gate`,
+    /// `queue.timeline` and any recording lock. Under it the caller may wait only for GPU work
+    /// that is already submitted, never for anything another submission has to provide: that
+    /// submission is blocked here. Guest fence operations and `Present` do not take it.
+    pub(crate) fn lock_submit_gate(&self) -> std::sync::MutexGuard<'_, ()> {
+        #[cfg(test)]
+        {
+            if let Ok(guard) = self.submit_scan.gate.try_lock() {
+                return guard;
+            }
+            self.submit_scan.gate_waiters.fetch_add(1, Ordering::AcqRel);
+        }
+        let guard = self
+            .submit_scan
+            .gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        #[cfg(test)]
+        self.submit_scan.gate_waiters.fetch_sub(1, Ordering::AcqRel);
+        guard
+    }
+
+    /// [`Self::lock_submit_gate`] when no submission holds it, `None` otherwise.
+    pub(crate) fn try_lock_submit_gate(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        match self.submit_scan.gate.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_guest_memory_hooks_for_test(
+        &self,
+        query: VirtualAllocationQueryCallback,
+        pinner: Arc<dyn GuestMemoryPinner>,
+    ) {
+        assert!(self.core.virtual_allocation_query.set(query).is_ok());
+        assert!(self.core.memory_pinner.set(pinner).is_ok());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn submit_gate_waiters(&self) -> usize {
+        self.submit_scan.gate_waiters.load(Ordering::Acquire)
     }
 
     /// Command lists that currently hold submit-time scan records.
