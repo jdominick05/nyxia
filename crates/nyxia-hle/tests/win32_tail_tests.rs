@@ -153,11 +153,16 @@ fn all_m6j_exports_resolve_via_dll_and_apiset() {
         resolve_fn(&reg, "kernelbase.dll", name);
     }
 
-    // Registry (4)
+    // Registry (9)
     for name in [
         "RegOpenKeyW",
+        "RegOpenKeyA",
         "RegOpenKeyExW",
+        "RegOpenKeyExA",
         "RegQueryValueExW",
+        "RegQueryValueExA",
+        "RegGetValueW",
+        "RegGetValueA",
         "RegCloseKey",
     ] {
         resolve_fn(&reg, "advapi32.dll", name);

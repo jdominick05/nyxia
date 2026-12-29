@@ -4,8 +4,9 @@ use super::com_registry::{
     win64_bcrypt_close_algorithm_provider, win64_bcrypt_gen_random,
     win64_bcrypt_open_algorithm_provider, win64_co_create_guid, win64_co_create_instance,
     win64_co_initialize_ex, win64_co_task_mem_free, win64_co_uninitialize,
-    win64_prop_variant_clear, win64_reg_close_key, win64_reg_open_key_ex_w, win64_reg_open_key_w,
-    win64_reg_query_value_ex_w, win64_string_from_guid2,
+    win64_prop_variant_clear, win64_reg_close_key, win64_reg_get_value_a, win64_reg_get_value_w,
+    win64_reg_open_key_a, win64_reg_open_key_ex_a, win64_reg_open_key_ex_w, win64_reg_open_key_w,
+    win64_reg_query_value_ex_a, win64_reg_query_value_ex_w, win64_string_from_guid2,
 };
 use super::console_except::{
     win64_add_vectored_exception_handler, win64_debug_break, win64_get_console_screen_buffer_info,
@@ -486,16 +487,27 @@ pub fn register_win32_extra_exports(registry: &mut ExportRegistry) {
     }
 
     // advapi32.dll & kernelbase.dll registry exports
-    let reg_fns: [(&str, usize); 4] = [
+    let reg_fns: [(&str, usize); 9] = [
         ("RegOpenKeyW", win64_reg_open_key_w as *const () as usize),
+        ("RegOpenKeyA", win64_reg_open_key_a as *const () as usize),
         (
             "RegOpenKeyExW",
             win64_reg_open_key_ex_w as *const () as usize,
         ),
         (
+            "RegOpenKeyExA",
+            win64_reg_open_key_ex_a as *const () as usize,
+        ),
+        (
             "RegQueryValueExW",
             win64_reg_query_value_ex_w as *const () as usize,
         ),
+        (
+            "RegQueryValueExA",
+            win64_reg_query_value_ex_a as *const () as usize,
+        ),
+        ("RegGetValueW", win64_reg_get_value_w as *const () as usize),
+        ("RegGetValueA", win64_reg_get_value_a as *const () as usize),
         ("RegCloseKey", win64_reg_close_key as *const () as usize),
     ];
     for (name, addr) in reg_fns {
