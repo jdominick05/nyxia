@@ -332,6 +332,18 @@ pub(crate) fn build_launch_probe_summary(
 /// 120 seconds).
 pub(crate) const CLI_LAUNCH_CACHE_FLUSH_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Wait for the caches of a stopped session to reach the disk, and say so if they did not. A save
+/// that is cut off leaves the previous file, never half of one.
+pub(crate) fn flush_caches_before_exit(session: &crate::runtime::LaunchSession) {
+    if !session.flush_caches(CLI_LAUNCH_CACHE_FLUSH_TIMEOUT) {
+        eprintln!(
+            "[nyxia-app] teardown: the caches were not flushed after {} s; the files keep their \
+             last complete save",
+            CLI_LAUNCH_CACHE_FLUSH_TIMEOUT.as_secs()
+        );
+    }
+}
+
 struct PreStopLaunchSnapshot {
     delta_upload_flush: nyxia_d3d12::trace::UploadFlushSnapshot,
     delta_resource_memory_profile: nyxia_d3d12::trace::ResourceMemoryProfileSnapshot,
@@ -666,8 +678,14 @@ pub(crate) fn finalize_cli_launch_on_close(win: &mut TitleWindowSession, timed_o
         .then(|| snapshot_pre_stop_launch_metrics(&win.session, cli_state));
 
     win.session.stop();
-    let _ = win.session.wait_for_teardown(Duration::from_secs(5));
-    let _ = win.session.flush_caches(CLI_LAUNCH_CACHE_FLUSH_TIMEOUT);
+    // A guest in a quiet exit goes on running, so then only the host and the caches are waited
+    // for, which the flush does.
+    if !win.session.frame_sink.is_exit_requested()
+        && !win.session.wait_for_teardown(Duration::from_secs(5))
+    {
+        eprintln!("[nyxia-app] teardown: not finished after 5 s, going on");
+    }
+    flush_caches_before_exit(&win.session);
 
     let nonblack_outcome = if let Some(mut dumper) = cli_state.nonblack_dumper.take() {
         let mut res = dumper.finish();

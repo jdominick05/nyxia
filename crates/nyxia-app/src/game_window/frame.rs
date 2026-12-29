@@ -74,6 +74,38 @@ pub(super) fn capture_exit_requested(is_cli_launch: bool, frame_sink: &FrameSink
     is_cli_launch && frame_sink.is_exit_requested()
 }
 
+/// Whether tearing a title window down ends the whole process: a `--launch` window that is
+/// closed, timed out or done capturing. Going back to the library and restarting do not.
+pub(super) const fn closes_the_process(
+    is_cli_launch: bool,
+    timed_out: bool,
+    capture_exit: bool,
+    return_to_library: bool,
+    restart_title: bool,
+) -> bool {
+    is_cli_launch && (timed_out || capture_exit || !(return_to_library || restart_title))
+}
+
+/// Why the window of a title is being torn down, for the line the session stop prints.
+pub(super) const fn stop_reason(
+    capture_exit: bool,
+    timed_out: bool,
+    restart_title: bool,
+    return_to_library: bool,
+) -> &'static str {
+    if capture_exit {
+        "capture_exit"
+    } else if timed_out {
+        "timeout"
+    } else if restart_title {
+        "restart_title"
+    } else if return_to_library {
+        "return_to_library"
+    } else {
+        "window_close"
+    }
+}
+
 /// Whether the UI thread should copy a newer readback frame out of [`FrameSink`] and upload it to
 /// `egui`'s viewport texture.
 ///
@@ -1171,11 +1203,26 @@ pub fn show_launch_viewports(
                 surface.detach_to_hidden_popup();
             }
             win.readback_guard = None;
+            win.session.note_stop_reason(stop_reason(
+                capture_exit,
+                timed_out,
+                restart_title,
+                return_to_library,
+            ));
+            let ends_process = closes_the_process(
+                win.launch_cli.is_some(),
+                timed_out,
+                capture_exit,
+                return_to_library,
+                restart_title,
+            );
+            if ends_process {
+                // Before the stop, so that the guest sees a quiet exit and no failure.
+                win.session.frame_sink.request_exit();
+                outcome.exit_app = true;
+            }
             if win.launch_cli.is_some() {
                 finalize_cli_launch_on_close(win, timed_out);
-                if timed_out || capture_exit {
-                    outcome.exit_app = true;
-                }
             } else {
                 win.session.stop();
             }

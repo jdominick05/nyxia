@@ -109,8 +109,9 @@ fn dxgi_format_element_layout(format: u32) -> (u64, bool) {
 /// Returns the per-plane `(usage, bytes_per_element, is_bc)` descriptors for a DXGI format.
 fn dxgi_format_planes(format: u32) -> (u32, [(u32, u64, bool); 2]) {
     match format {
-        // D32_FLOAT_S8X24_UINT: plane 0 = depth (4 B/px), plane 1 = stencil (1 B/px)
-        20 => (
+        // D32_FLOAT_S8X24_UINT, its typeless parent and views: plane 0 = depth (4 B/px),
+        // plane 1 = stencil (1 B/px)
+        19..=22 => (
             2,
             [
                 (XG_PLANE_USAGE_DEPTH, 4, false),
@@ -383,9 +384,28 @@ fn compute_xg_resource_layout(d: &XGResourceDesc) -> XGResourceLayout {
         layout.plane[0].size_bytes = bytes;
         total_offset = bytes;
     }
+    if let Some((depth, stencil)) = xg_console_depth_stencil(d, &norm) {
+        layout.plane[0].size_bytes = depth;
+        layout.plane[1].base_offset_bytes = align_up_u64(depth, XG_STENCIL_PLANE_ALIGNMENT);
+        layout.plane[1].size_bytes = stencil;
+        total_offset = layout.plane[1].base_offset_bytes.saturating_add(stencil);
+    }
 
     layout.size_bytes = align_up_u64(total_offset, norm.base_align);
     layout
+}
+
+/// The depth and stencil planes the Direct3D answers add up for the same texture
+/// ([`nyxia_os::surface`]): 2D with one sample and one mip level.
+fn xg_console_depth_stencil(d: &XGResourceDesc, norm: &XgNormalizedDesc) -> Option<(u64, u64)> {
+    if d.dimension != XG_RESOURCE_DIMENSION_TEXTURE2D
+        || !nyxia_os::surface::is_depth32_stencil8(d.format)
+        || norm.mips != 1
+        || norm.samples != 1
+    {
+        return None;
+    }
+    nyxia_os::surface::depth32_stencil8_bytes(norm.width, norm.height, norm.array_size, d.tile_mode)
 }
 
 /// The size the Direct3D answers state for the same texture ([`nyxia_os::surface`]): 2D colour

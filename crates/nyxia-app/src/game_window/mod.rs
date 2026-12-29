@@ -12,12 +12,12 @@ mod tests;
 #[allow(unused_imports)]
 pub use frame::LaunchViewportOutcome;
 pub use frame::{LaunchViewportEnv, show_launch_viewports};
-pub(crate) use launch::finalize_cli_launch_on_close;
 #[allow(unused_imports)]
 pub(crate) use launch::{
     CLI_LAUNCH_CACHE_FLUSH_TIMEOUT, PreStopRtDiagnostics, build_launch_probe_summary,
 };
 pub use launch::{CliLaunchState, LaunchRequest};
+pub(crate) use launch::{finalize_cli_launch_on_close, flush_caches_before_exit};
 #[allow(unused_imports)]
 pub(crate) use pill::{
     COMPILATION_PILL_FADE_DURATION, COMPILATION_PILL_IDLE_GRACE, NATIVE_OVERLAY_REPRESENT_INTERVAL,

@@ -43,11 +43,13 @@ const TOP_ENTRIES: usize = 8;
 /// The same with the breakdown on.
 const BREAKDOWN_TOP_ENTRIES: usize = 20;
 const SLOT_BYTES: u64 = 2 * QueryRange::RESULT_BYTES;
-/// Marker lists one timer may create. A submission holds two until the GPU is done with it.
-pub(super) const MAX_MARKER_LISTS: usize = 2048;
+/// Marker lists one timer may create. A submission holds two until the GPU is done with it, and a
+/// list is kept for reuse with its command pool, which can cost megabytes of video memory. Beyond
+/// the bound a submission goes untimed and is counted as such.
+pub(super) const MAX_MARKER_LISTS: usize = 128;
 /// A frame longer than this many submissions, or than a quarter of the span slots, is signalled
 /// before it ends so that its lists and slots come back.
-const SIGNAL_BACKLOG: usize = 256;
+const SIGNAL_BACKLOG: usize = MAX_MARKER_LISTS / 4;
 
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
@@ -918,6 +920,9 @@ impl GpuTimer {
     ) -> Option<CommandListId> {
         let reused = {
             let mut state = lock(&self.state);
+            if state.idle_markers.is_empty() && state.marker_lists >= MAX_MARKER_LISTS {
+                Self::harvest_locked(host, &mut state);
+            }
             let reused = state.idle_markers.pop();
             if reused.is_none() {
                 if state.marker_lists >= MAX_MARKER_LISTS {

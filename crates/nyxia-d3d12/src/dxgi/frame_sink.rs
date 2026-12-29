@@ -611,8 +611,12 @@ impl FrameSink {
     ///
     /// Present then succeeds without GPU work and `ExecuteCommandLists` submits nothing. Queue,
     /// fence and command list `Close`/`Reset` calls still reach the host, and only a closed
-    /// session's refusal is hidden: every other failure is reported. Create calls still fail. A plain stop
-    /// (window closed, timeout, guest exit) and a real device loss keep reporting failures.
+    /// session's refusal is hidden: every other failure is reported. Create calls still fail.
+    ///
+    /// An app that is ending the process asks for it: a capture that is done, a `--launch` window
+    /// that is closed or timed out, and the app's own exit. A plain stop (return to the library,
+    /// restart, guest exit) and a real device loss keep reporting failures, so that the title's
+    /// render loop can end.
     #[must_use]
     pub fn is_quiet_exit(&self) -> bool {
         self.is_exit_requested() && !crate::frame_cost::device_lost()
