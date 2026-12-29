@@ -1046,6 +1046,7 @@ impl KernelContext {
     /// Access the thread-local active [`KernelContext`], if any.
     #[must_use]
     pub fn current() -> Option<Arc<Self>> {
+        crate::tls_bridge::debug_check_host_tls("KernelContext::current");
         ACTIVE_KERNEL.with(|stack| stack.borrow().last().cloned())
     }
 

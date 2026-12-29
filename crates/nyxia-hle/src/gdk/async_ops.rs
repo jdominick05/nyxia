@@ -153,6 +153,7 @@ pub(super) unsafe fn complete_async_block_with_size(
     payload: Vec<u8>,
     required_size: usize,
 ) {
+    crate::tls_bridge::debug_check_host_tls("complete_async_block");
     // SAFETY: caller guarantees `block` is valid.
     let Some(state) = (unsafe { lookup_async_block(block) }) else {
         return;

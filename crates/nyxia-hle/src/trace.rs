@@ -211,6 +211,7 @@ pub fn should_trace_capped_hle_call() -> bool {
 /// If `stderr` echoing is enabled via [`set_hle_trace_stderr`], also prints
 /// `[nyxia-hle] <entry>` to `stderr`.
 pub fn record_hle_call(entry: impl Into<String>) {
+    crate::tls_bridge::debug_check_host_tls("record_hle_call");
     let entry = entry.into();
     if HLE_TRACE_STDERR.load(Ordering::Relaxed) {
         eprintln!("[nyxia-hle] {entry}");

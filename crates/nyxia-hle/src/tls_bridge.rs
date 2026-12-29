@@ -83,6 +83,18 @@ pub(crate) unsafe fn wrap_vtbl_slots<T>(vtbl: &mut T) {
     wrap_host_thunks(slots.iter_mut());
 }
 
+/// Debug builds: note the use of a host thread local, so that one reached while the guest's
+/// table is installed is counted on the thread's swap frame and reported once on stderr.
+/// Such a use reads and writes the title's static TLS. Does nothing in release builds and on
+/// hosts without the bridge.
+#[inline]
+pub(crate) fn debug_check_host_tls(user: &str) {
+    #[cfg(all(debug_assertions, windows, target_arch = "x86_64"))]
+    win64::check_host_tls(user);
+    #[cfg(not(all(debug_assertions, windows, target_arch = "x86_64")))]
+    let _ = user;
+}
+
 /// RAII scope that activates the calling thread's guest `gs:[0x58]` table
 /// (`guest_tls_ptr`) immediately before jumping from host Rust into guest
 /// x86-64 code, and restores `host_tls_ptr` on drop — including when
@@ -256,6 +268,8 @@ impl Drop for HostTlsEntryGuard {
 pub(crate) mod win64 {
     use core::ffi::c_void;
     use std::collections::HashMap;
+    #[cfg(debug_assertions)]
+    use std::sync::atomic::AtomicBool;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Mutex, OnceLock};
 
@@ -313,6 +327,9 @@ pub(crate) mod win64 {
         pub host_tls_ptr: *mut *mut u8,
         pub guest_tls_ptr: *mut *mut u8,
         pub in_guest: usize,
+        /// Host thread locals reached while the guest table was installed.
+        #[cfg(debug_assertions)]
+        pub misuses: usize,
     }
 
     const _: () = {
@@ -328,7 +345,34 @@ pub(crate) mod win64 {
                 host_tls_ptr,
                 guest_tls_ptr,
                 in_guest: 0,
+                #[cfg(debug_assertions)]
+                misuses: 0,
             }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn check_host_tls(user: &str) {
+        static REPORTED: AtomicBool = AtomicBool::new(false);
+        let frame = current_thread_swap_frame();
+        if frame.is_null() {
+            return;
+        }
+        // SAFETY: `frame` is this thread's pinned swap frame, and `gs:[0x58]` is readable.
+        unsafe {
+            let host = (*frame).host_tls_ptr;
+            if host.is_null() || crate::tls::read_gs_tls_pointer() == host {
+                return;
+            }
+            (*frame).misuses += 1;
+        }
+        if !REPORTED.swap(true, Ordering::Relaxed) {
+            // Printing uses thread locals too.
+            let _host = enter_host_tls_guard();
+            eprintln!(
+                "[nyxia-hle] BUG: {user} ran with the guest's TLS table installed, \
+                 on the title's static TLS"
+            );
         }
     }
 
@@ -748,9 +792,65 @@ pub(crate) mod win64 {
     }
 }
 
+/// A swap frame for tests whose guest table is a second array of the host's own TLS blocks:
+/// thread locals still work while it is installed, and [`debug_check_host_tls`] counts them.
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+pub(crate) struct GuestFrameForTest {
+    _table: Box<[*mut u8]>,
+    frame: Box<win64::ThreadTlsSwapFrame>,
+}
+
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+impl GuestFrameForTest {
+    pub(crate) fn install() -> Self {
+        // SAFETY: `gs:[0x58]` holds the host table of at least this many slots.
+        let (host, table) = unsafe {
+            let host = crate::tls::read_gs_tls_pointer();
+            let slots = crate::tls::host_tls_slot_count().max(1);
+            (host, std::slice::from_raw_parts(host, slots).to_vec())
+        };
+        let mut table = table.into_boxed_slice();
+        let mut frame = Box::new(win64::ThreadTlsSwapFrame::new(host, table.as_mut_ptr()));
+        assert!(slot0_bridge_available());
+        win64::set_thread_swap_frame(&mut *frame);
+        Self {
+            _table: table,
+            frame,
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn misuses(&self) -> usize {
+        // SAFETY: the guard scopes write through the same pinned frame on this thread.
+        unsafe { std::ptr::read_volatile(&raw const self.frame.misuses) }
+    }
+}
+
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+impl Drop for GuestFrameForTest {
+    fn drop(&mut self) {
+        win64::set_thread_swap_frame(std::ptr::null_mut());
+    }
+}
+
 #[cfg(all(test, windows, target_arch = "x86_64"))]
 mod tests {
     use super::*;
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_host_thread_local_under_the_guest_table_is_counted() {
+        let guest = GuestFrameForTest::install();
+        crate::trace::record_hle_call("with the host's table");
+        let _ = crate::kernel::KernelContext::current();
+        assert_eq!(guest.misuses(), 0);
+        {
+            let _scope = GuestTlsExecScope::enter();
+            crate::trace::record_hle_call("with the guest's table");
+            let _ = crate::kernel::KernelContext::current();
+        }
+        assert_eq!(guest.misuses(), 2);
+    }
 
     nyxia_guest_fn! {
     extern "win64" fn sample_host_fn(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
