@@ -254,6 +254,14 @@ pub(crate) struct InlineTextureResidencySummary {
     pub(crate) reupload_deferred: u64,
     #[serde(default)]
     pub(crate) reupload_failed: u64,
+    #[serde(default)]
+    pub(crate) unreadable_created: u64,
+    #[serde(default)]
+    pub(crate) unreadable_created_bytes: u64,
+    #[serde(default)]
+    pub(crate) readable_later: u64,
+    #[serde(default)]
+    pub(crate) readable_later_bytes: u64,
 }
 
 impl InlineTextureResidencySummary {
@@ -285,6 +293,10 @@ impl InlineTextureResidencySummary {
             reupload_hashed_bytes: s.reupload_hashed_bytes,
             reupload_deferred: s.reupload_deferred,
             reupload_failed: s.reupload_failed,
+            unreadable_created: s.unreadable_created,
+            unreadable_created_bytes: s.unreadable_created_bytes,
+            readable_later: s.readable_later,
+            readable_later_bytes: s.readable_later_bytes,
         }
     }
 }

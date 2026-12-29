@@ -1266,6 +1266,11 @@ impl UploadTracker {
         non_writable: bool,
         linear: bool,
     ) {
+        backing.note_creation_readability();
+        if linear {
+            let (width, height) = backing.trace_dims();
+            crate::trace::note_linear_inline_texture(backing.guest_dxgi_format, width, height);
+        }
         let full = {
             // Marked and listed under one lock: a thread that sees the mark and then takes the
             // list finds the texture on it, or waits for whoever took it.
@@ -1332,11 +1337,22 @@ impl UploadTracker {
             |(backing, host, track_pending)| backing.prepare_first_upload(host, *track_pending),
             |_| Err(GpuError::InvalidArgument("upload prepare job panicked")),
         );
+        // A chunk that fails counts once, on the first texture of the list.
+        let first = Arc::clone(&list.entries[0].backing);
+        let count_chunk = |chunk: GpuResult<(u64, u64, u64)>| {
+            if let Err(error) = chunk {
+                first.count_upload_failure(&error);
+            }
+        };
         let mut batch = TextureUploadBatch::new(self.batch_chunk_bytes.load(Ordering::Relaxed));
-        for upload in prepared.into_iter().flatten().flatten() {
-            batch.push(upload, |_| {});
+        for (entry, upload) in list.entries.iter().zip(prepared) {
+            match upload {
+                Ok(Some(upload)) => batch.push(upload, count_chunk.clone()),
+                Ok(None) => {}
+                Err(error) => entry.backing.count_upload_failure(&error),
+            }
         }
-        batch.flush(|_| {});
+        batch.flush(count_chunk);
         for entry in list.entries {
             let backing = &entry.backing;
             backing.first_upload_done();

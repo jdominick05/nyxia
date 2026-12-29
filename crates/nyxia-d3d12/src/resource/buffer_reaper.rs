@@ -3512,6 +3512,8 @@ mod unchanged_reupload_tests {
         guest: Vec<u8>,
         backing: Arc<XboxTextureGuestBacking>,
         telemetry: Arc<InlineTextureResidencyTelemetry>,
+        /// Whether the guest range answers as committed and readable.
+        readable: Arc<std::sync::atomic::AtomicBool>,
     }
 
     /// A tiled texture that the GPU may write and that the title never maps.
@@ -3541,13 +3543,15 @@ mod unchanged_reupload_tests {
         .expect("tiled layout");
         let guest = vec![1u8; layout.total_size];
         let (base, len) = (guest.as_ptr() as usize, guest.len());
+        let readable = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let committed = Arc::clone(&readable);
         let query: VirtualAllocationQueryCallback = Arc::new(move |addr| {
-            (addr >= base && addr < base + len).then_some(GuestVirtualAllocation {
+            (addr >= base && addr < base + len).then(|| GuestVirtualAllocation {
                 allocation_base: base,
                 allocation_size: len,
                 region_base: base,
                 region_size: len,
-                committed: true,
+                committed: committed.load(std::sync::atomic::Ordering::SeqCst),
                 protection: 0x04, // PAGE_READWRITE
                 is_physical: false,
             })
@@ -3587,6 +3591,7 @@ mod unchanged_reupload_tests {
             guest,
             backing,
             telemetry,
+            readable,
         }
     }
 
@@ -3751,5 +3756,27 @@ mod unchanged_reupload_tests {
             submitter.join().unwrap();
             assert_eq!(mock.submissions(), 1);
         });
+    }
+
+    #[test]
+    fn a_texture_unreadable_at_its_descriptor_is_counted_and_counted_again_when_read() {
+        let (mock, _host, tracker, textures) = new_textures(1);
+        let f = &textures[0];
+        f.readable.store(false, std::sync::atomic::Ordering::SeqCst);
+        queue(&tracker, f);
+        let counted = f.telemetry.snapshot();
+        assert_eq!((counted.unreadable_created, counted.readable_later), (1, 0));
+        assert!(counted.unreadable_created_bytes > 0);
+
+        // Readable by the time the batch reads it.
+        f.readable.store(true, std::sync::atomic::Ordering::SeqCst);
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(mock.submissions(), 1);
+        let counted = f.telemetry.snapshot();
+        assert_eq!(counted.readable_later, 1);
+        assert_eq!(
+            counted.readable_later_bytes,
+            counted.unreadable_created_bytes
+        );
     }
 }

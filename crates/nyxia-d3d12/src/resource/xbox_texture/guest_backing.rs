@@ -154,6 +154,9 @@ pub(crate) struct XboxTextureGuestBacking {
     checked_in: AtomicU64,
     /// Another reference came in that window; the next submission compares once more.
     recheck_queued: AtomicBool,
+    /// Its guest range was not readable when the descriptor was written, and has not been read
+    /// since.
+    unreadable_since_creation: AtomicBool,
     /// Where the texture stands on the first-upload list.
     first_upload: AtomicU8,
     telemetry: Option<Arc<InlineTextureResidencyTelemetry>>,
@@ -218,6 +221,7 @@ impl XboxTextureGuestBacking {
             spare: Mutex::new(None),
             checked_in: AtomicU64::new(u64::MAX),
             recheck_queued: AtomicBool::new(false),
+            unreadable_since_creation: AtomicBool::new(false),
             first_upload: AtomicU8::new(FIRST_UPLOAD_NONE),
             telemetry: None,
         }
@@ -258,16 +262,44 @@ impl XboxTextureGuestBacking {
     pub(crate) fn upload_dirty_or_count(&self, host: &Arc<dyn HostGpu>) -> u64 {
         self.upload_dirty_subresources(host)
             .unwrap_or_else(|error| {
-                if let Some(telemetry) = self.telemetry.as_ref() {
-                    telemetry.record_reupload_failed();
-                }
-                report_upload_failure(&error);
+                self.count_upload_failure(&error);
                 0
             })
     }
 
+    pub(crate) fn count_upload_failure(&self, error: &GpuError) {
+        if let Some(telemetry) = self.telemetry.as_ref() {
+            telemetry.record_reupload_failed();
+        }
+        report_upload_failure(error);
+    }
+
     pub(crate) fn recheck_taken(&self) {
         self.recheck_queued.store(false, Ordering::Release);
+    }
+
+    /// Count a texture whose guest range cannot be read when its descriptor is written. A later
+    /// successful pin counts it as readable.
+    pub(crate) fn note_creation_readability(&self) {
+        if self.readable_guest_len() > 0 {
+            return;
+        }
+        self.unreadable_since_creation
+            .store(true, Ordering::Relaxed);
+        if let Some(telemetry) = self.telemetry.as_ref() {
+            telemetry.record_unreadable_created(self.layout.total_size as u64);
+        }
+    }
+
+    fn note_readable(&self) {
+        if self.unreadable_since_creation.load(Ordering::Relaxed)
+            && self
+                .unreadable_since_creation
+                .swap(false, Ordering::Relaxed)
+            && let Some(telemetry) = self.telemetry.as_ref()
+        {
+            telemetry.record_readable_later(self.layout.total_size as u64);
+        }
     }
 
     pub(crate) fn mark_first_upload_queued(&self) {
@@ -603,8 +635,10 @@ impl XboxTextureGuestBacking {
                 drop(pin);
                 return None;
             }
+            self.note_readable();
             Some((verified_len, Some(pin)))
         } else {
+            self.note_readable();
             Some((initial_len, None))
         }
     }
