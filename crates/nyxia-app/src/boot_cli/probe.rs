@@ -10,8 +10,8 @@ use crate::boot_summary::{
     BootHleSummary, BootProbeStatus, BootProbeSummary, BootVerbosity, FssmShaderCompilationSummary,
     GpuRuntimeKind, HostResourcesSummary, PhaseTimersSummary, PipelineCacheSummary,
     ShaderCacheSummary, TimeToFirst3dSummary, TimeToFirst3dTracker, VkPipelineFeedbackSummary,
-    emit_rebar_telemetry_stderr, emit_wave67_telemetry_stderr, render_boot_probe_stdout,
-    write_summary_json,
+    emit_rebar_telemetry_stderr, emit_wave67_telemetry_stderr, emit_xbox_pre_heaps_slot_calls,
+    render_boot_probe_stdout, write_summary_json,
 };
 #[cfg(windows)]
 use crate::pipeline_cache::current_exe_amd_pipeline_cache_warning;
@@ -1429,6 +1429,7 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
             if let Some(path) = opts.summary_json {
                 write_summary_json(path, &summary)?;
             }
+            emit_xbox_pre_heaps_slot_calls(summary.gpu_milestones.xbox_pre_heaps_slot_calls);
             emit_wave67_telemetry_stderr(
                 &wave67_outcomes.stderr,
                 opts.d3d12_trace_enabled,
@@ -1560,6 +1561,7 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
                     path.display()
                 ));
             }
+            emit_xbox_pre_heaps_slot_calls(summary.gpu_milestones.xbox_pre_heaps_slot_calls);
             emit_wave67_telemetry_stderr(
                 &wave67_outcomes.stderr,
                 opts.d3d12_trace_enabled,

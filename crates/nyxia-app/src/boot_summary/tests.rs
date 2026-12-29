@@ -354,7 +354,6 @@ fn summary_json_schema_statuses_and_key_order() {
                 "draw_calls",
                 "draw_calls_attempted",
                 "draw_calls_rejected",
-                "execute_bundle_calls",
                 "execute_indirect_calls",
                 "host_create_duration_hist_buckets",
                 "host_create_duration_us_max_compute",
@@ -457,6 +456,8 @@ fn summary_json_schema_statuses_and_key_order() {
                 "usage_journal_prewarmed_before_bind",
                 "usage_journal_prewarmed_unused",
                 "usage_journal_unexpected_demand_compiles",
+                "windows_execute_bundle_calls",
+                "xbox_pre_heaps_slot_calls",
             ]
         );
         assert_eq!(
@@ -732,6 +733,7 @@ fn summary_json_schema_statuses_and_key_order() {
         diag_shadow_submit_scan_bytes_allocated: 108,
         diag_shadow_submit_scan_cpu_us: 109,
         rt_stage_gated_dispatches_skipped: 35,
+        xbox_pre_heaps_slot_calls: [301, 302, 303, 304, 305],
         root_constants_truncated: 201,
         root_constants_no_root_signature: 202,
         root_constants_no_parameter: 203,
@@ -739,7 +741,7 @@ fn summary_json_schema_statuses_and_key_order() {
         root_constants_empty: 205,
         root_constants_offset_past_end: 206,
         root_constants_null_source: 207,
-        execute_bundle_calls: 208,
+        windows_execute_bundle_calls: 208,
         pso_stream_rejects: 23,
         pso_stream_rejects_mesh_stage: 24,
         pso_stream_rejects_mesh_only: 27,

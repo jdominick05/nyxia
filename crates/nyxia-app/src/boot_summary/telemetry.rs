@@ -54,6 +54,14 @@ pub(crate) fn format_wave67_telemetry_stderr_lines(
     lines
 }
 
+/// Say how often Xbox slots `27..=31` were called, in every run: a call there records nothing.
+pub(crate) fn emit_xbox_pre_heaps_slot_calls(calls: [u64; 5]) {
+    eprintln!(
+        "{}",
+        nyxia_d3d12::trace::format_xbox_pre_heaps_slot_calls(calls)
+    );
+}
+
 /// Emit concise Wave 67 shutdown diagnostic summaries to `stderr` when tracing is enabled.
 pub(crate) fn emit_wave67_telemetry_stderr(
     telemetry: &Wave67StderrTelemetry,

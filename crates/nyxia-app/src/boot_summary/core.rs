@@ -262,6 +262,10 @@ pub(crate) struct BootGpuMilestonesSummary {
     /// `NYXIA_RT_ALLOW_PSO` / `NYXIA_RT_DENY_PSO`.
     #[serde(default)]
     pub(crate) rt_stage_gated_dispatches_skipped: u64,
+    /// Calls to each Xbox-origin command-list slot `27..=31`, in slot order. What these
+    /// slots do is not identified, so a call records nothing.
+    #[serde(default)]
+    pub(crate) xbox_pre_heaps_slot_calls: [u64; 5],
     /// Root constant calls that carried more words than their parameter holds.
     #[serde(default)]
     pub(crate) root_constants_truncated: u64,
@@ -283,9 +287,10 @@ pub(crate) struct BootGpuMilestonesSummary {
     /// Root constant calls with a null source pointer.
     #[serde(default)]
     pub(crate) root_constants_null_source: u64,
-    /// `ExecuteBundle` calls, which are not executed.
+    /// `ExecuteBundle` calls on Windows-origin lists, which are not executed. Xbox-origin
+    /// lists are not covered: which of their slots takes the call is not identified.
     #[serde(default)]
-    pub(crate) execute_bundle_calls: u64,
+    pub(crate) windows_execute_bundle_calls: u64,
     /// Total `CreatePipelineState` / graphics PSO stream rejections recorded (always-on).
     #[serde(default)]
     pub(crate) pso_stream_rejects: u64,
