@@ -128,7 +128,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_buffer_region(
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     rec.end_pass_if_active(&*obj.state.host);
-    let Some(cmd) = rec.active_segment_id_pinned() else {
+    let Some(cmd) = rec.active_segment_id_pinned(&*obj.state.host) else {
         return;
     };
     let (Some(dst_off), Some(src_off)) = (
@@ -242,7 +242,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_texture_region(
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     rec.end_pass_if_active(&*obj.state.host);
-    let Some(cmd) = rec.active_segment_id_pinned() else {
+    let Some(cmd) = rec.active_segment_id_pinned(&*obj.state.host) else {
         return;
     };
 
@@ -973,7 +973,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_resource(
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     rec.end_pass_if_active(&*obj.state.host);
-    let Some(cmd) = rec.active_segment_id_pinned() else {
+    let Some(cmd) = rec.active_segment_id_pinned(&*obj.state.host) else {
         return;
     };
     match (dst.state.inner.handle, src.state.inner.handle) {

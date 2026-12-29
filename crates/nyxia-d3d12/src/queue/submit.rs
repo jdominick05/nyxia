@@ -286,6 +286,14 @@ fn submit_and_wait_queue_copy_cmd(
     }
 }
 
+/// Give back the host lists of `lists` once they have been handed to the host, which keeps each
+/// until the GPU has run it. A later execution replays what was recorded.
+fn release_host_lists(lists: &[&ID3D12GraphicsCommandList]) {
+    for list in lists {
+        list.state.release_host_lists();
+    }
+}
+
 /// Whether `ptr` is a command list of a device in shadow-arena mode.
 fn is_shadow_arena_list(ptr: *mut c_void) -> bool {
     // SAFETY: `ExecuteCommandLists` callers pass null or live `ID3D12GraphicsCommandList`
@@ -568,7 +576,8 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 return;
             };
             let dup_in_batch = validated_lists.iter().any(|prev| std::ptr::eq(*prev, cl));
-            let needs_resubmit_replay = resubmitted || dup_in_batch;
+            // A list that recorded nothing holds no host list: replay it as an empty one.
+            let needs_resubmit_replay = resubmitted || dup_in_batch || segs.is_empty();
             // Watched frame captures replay every list so the inspector can inject pass-boundary
             // copies (`NYXIA_FRAME_INSPECT_WATCH_TEX_IDS`); a no-op when the watch list is empty.
             let scan_replay = submit_scan
@@ -579,7 +588,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 || scan_replay
                 || (crate::frame_inspect::is_capturing()
                     && crate::frame_inspect::has_watched_textures());
-            any_resubmitted |= needs_resubmit_replay;
+            any_resubmitted |= resubmitted || dup_in_batch;
             validated_lists.push(cl);
             replayed.push(needs_replay);
             if needs_replay {
@@ -1212,6 +1221,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             // `HostGpu::destroy_command_list` defers Vulkan pool destruction for already-submitted
             // chunks until GPU completion and immediately frees any unsubmitted chunks on error.
             destroy_pending_replays(pending_replays);
+            release_host_lists(&validated_lists);
             match submit_res {
                 Ok(()) => {
                     tl.next_ticket = tl.next_ticket.saturating_add(1);
@@ -1484,6 +1494,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
         // preventing unbounded command-pool retention when a closed command list is resubmitted
         // without `Reset`.
         destroy_pending_replays(pending_replays);
+        release_host_lists(&validated_lists);
         match submit_res {
             Ok(()) => {
                 // Advance Xbox placed texture tracked states only after the submission is

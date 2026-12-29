@@ -17,6 +17,7 @@ mod tiles;
 #[cfg(test)]
 mod tests;
 
+pub use crate::cmdlist::host_lists::{HOST_LIST_ESTIMATE_BYTES, TitleHostLists};
 pub use crate::cmdlist::{ShadowArenaWalk, ShadowOriginWalk};
 
 pub(crate) use self::baselines::{BaselineCounters, SpareBytes, TrackedBytes};

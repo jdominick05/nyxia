@@ -1099,23 +1099,23 @@ fn resubmit_empty_closed_command_list_succeeds_without_double_submit() {
         unsafe { (cl_vtbl.close)(cl.as_void_ptr()) },
         crate::com::S_OK
     );
-    assert_eq!(host.created_count.load(Ordering::Relaxed), 1);
+    assert_eq!(host.created_count.load(Ordering::Relaxed), 0);
 
-    let orig = cl.state.collect_closed_segments().expect("closed")[0];
     let lists = [cl.as_void_ptr()];
     unsafe {
+        // Each submission of an empty closed list materializes a fresh empty one-shot handle,
+        // so submission and failure semantics are preserved.
         super::queue_execute_command_lists(queue.as_void_ptr(), 1, lists.as_ptr());
-        // Resubmit empty closed command list: materializes a fresh empty one-shot handle
-        // so submission/failure semantics are preserved without double-submitting `orig`.
         super::queue_execute_command_lists(queue.as_void_ptr(), 1, lists.as_ptr());
     }
     let batches = host.batches();
     assert_eq!(batches.len(), 2);
-    assert_eq!(batches[0], vec![orig]);
+    assert_eq!(batches[0].len(), 1);
     assert_eq!(batches[1].len(), 1);
-    assert_ne!(batches[1][0], orig);
+    assert_ne!(batches[1][0], batches[0][0]);
     assert!(host.ops_for(batches[1][0]).is_empty());
     assert_eq!(host.created_count.load(Ordering::Relaxed), 2);
+    assert_eq!(host.live_count(), 0);
     drop(cl);
     assert_eq!(host.live_count(), 0);
 }
@@ -1162,7 +1162,7 @@ fn resubmit_non_empty_command_list_replays_and_reset_restores_direct_path() {
     let replay1 = host.batches()[1][0];
     assert_ne!(replay1, orig);
     assert_eq!(host.ops_for(replay1), orig_ops);
-    assert_eq!(host.live_count(), 1);
+    assert_eq!(host.live_count(), 0);
 
     // Reset clears `replay_ops` without forcing `wait_idle` when no scratch buffers exist,
     // and restores the direct path.
@@ -1173,15 +1173,15 @@ fn resubmit_non_empty_command_list_replays_and_reset_restores_direct_path() {
         crate::com::S_OK
     );
     assert_eq!(host.wait_idle_calls.load(Ordering::Relaxed), wait_before);
-    assert_eq!(host.live_count(), 1);
-    assert_eq!(
-        unsafe { (cl_vtbl.close)(cl.as_void_ptr()) },
-        crate::com::S_OK
-    );
+    assert_eq!(host.live_count(), 0);
+    let _again = record_sample_graphics_commands(&host, &descriptors, &upload_tracker, &cl);
+    let next = cl.state.collect_closed_segments().expect("closed");
+    assert_eq!(next.len(), 1);
+    assert_eq!(host.created_count.load(Ordering::Relaxed), 3);
     unsafe { super::queue_execute_command_lists(queue.as_void_ptr(), 1, lists.as_ptr()) };
-    assert_eq!(host.created_count.load(Ordering::Relaxed), 2);
+    assert_eq!(host.created_count.load(Ordering::Relaxed), 3);
     assert_eq!(host.batches().len(), 3);
-    assert_eq!(host.batches()[2], vec![orig]);
+    assert_eq!(host.batches()[2], next);
 
     drop(cl);
     assert_eq!(host.live_count(), 0);
@@ -1219,10 +1219,9 @@ fn duplicate_command_list_in_single_batch_submits_orig_and_replay_and_cleans_on_
     let replay = host.batches()[0][1];
     assert_ne!(replay, orig);
     assert_eq!(host.ops_for(replay), orig_ops);
-    assert_eq!(host.live_count(), 1);
+    assert_eq!(host.live_count(), 0);
 
-    // Drop without Reset destroys `orig` without forcing `wait_idle` when no scratch
-    // buffers are retained.
+    // Drop without Reset does not force `wait_idle` when no scratch buffers are retained.
     let wait_before = host.wait_idle_calls.load(Ordering::Relaxed);
     drop(cl);
     assert_eq!(host.wait_idle_calls.load(Ordering::Relaxed), wait_before);
@@ -1257,7 +1256,7 @@ fn aborted_batch_validation_destroys_pending_replay_handles() {
     )
     .expect("create unclosed");
     let _res = record_sample_graphics_commands(&host, &descriptors, &upload_tracker, &cl);
-    assert_eq!(host.live_count(), 2);
+    assert_eq!(host.live_count(), 1);
 
     // [cl, cl, unclosed] materializes a replay for the second `cl`, then rejects on `unclosed`.
     let lists = [cl.as_void_ptr(), cl.as_void_ptr(), unclosed.as_void_ptr()];
@@ -1265,7 +1264,7 @@ fn aborted_batch_validation_destroys_pending_replay_handles() {
     assert!(host.batches().is_empty());
     assert_eq!(
         host.live_count(),
-        2,
+        1,
         "uncommitted replay handle must be destroyed"
     );
     assert!(
@@ -1308,7 +1307,7 @@ fn resubmit_empty_closed_command_list_1000_times_does_not_leak() {
     unsafe { super::queue_execute_command_lists(queue.as_void_ptr(), 1, lists.as_ptr()) };
     for _ in 0..1000 {
         unsafe { super::queue_execute_command_lists(queue.as_void_ptr(), 1, lists.as_ptr()) };
-        assert_eq!(host.live_count(), 1);
+        assert_eq!(host.live_count(), 0);
     }
     assert_eq!(host.batches().len(), 1001);
     assert_eq!(host.created_count.load(Ordering::Relaxed), 1001);
@@ -1343,7 +1342,7 @@ fn resubmit_non_empty_command_list_1000_times_and_failed_submit_do_not_leak() {
     unsafe { super::queue_execute_command_lists(queue.as_void_ptr(), 1, lists.as_ptr()) };
     for _ in 0..1000 {
         unsafe { super::queue_execute_command_lists(queue.as_void_ptr(), 1, lists.as_ptr()) };
-        assert_eq!(host.live_count(), 1);
+        assert_eq!(host.live_count(), 0);
     }
     let batches = host.batches();
     assert_eq!(batches.len(), 1001);
@@ -1357,7 +1356,7 @@ fn resubmit_non_empty_command_list_1000_times_and_failed_submit_do_not_leak() {
     // Submit failure on a resubmitted batch still destroys the replay handle immediately.
     host.fail_next_submit.store(true, Ordering::Release);
     unsafe { super::queue_execute_command_lists(queue.as_void_ptr(), 1, lists.as_ptr()) };
-    assert_eq!(host.live_count(), 1);
+    assert_eq!(host.live_count(), 0);
     assert_eq!(host.batches().len(), 1001);
 
     drop(cl);

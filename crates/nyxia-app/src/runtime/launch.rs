@@ -848,7 +848,8 @@ impl LaunchSession {
             .unwrap_or_else(RebarAllocatorSummary::disabled)
     }
 
-    /// Wait (bounded) until the reaper thread finishes shutdown, cache flushing, and runtime join.
+    /// Wait (bounded) until the reaper thread finishes shutdown and cache flushing, and the
+    /// runtime join unless the process is ending.
     pub(crate) fn wait_for_teardown(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         while !self.native_teardown_done.load(Ordering::Acquire) {
@@ -1070,7 +1071,8 @@ impl LaunchSession {
     /// `nyxia-guest-reaper` under a [`super::cache::TeardownFlushGuard`] so the reaper runs
     /// [`SessionHostGpu::shutdown_and_release_resources`] off the UI thread strictly before
     /// flushing caches, then joins the runtime thread and flips `native_teardown_done` so the UI
-    /// thread can safely call `DestroyWindow`.
+    /// thread can safely call `DestroyWindow`. After a requested exit the process is ending, and
+    /// the runtime thread is left running instead of joined.
     pub fn stop(&mut self) {
         if self.stop_initiated.swap(true, Ordering::AcqRel) {
             return;

@@ -1832,30 +1832,29 @@ fn materialize_replay_empty_and_unclosed_command_list() {
         std::ptr::null_mut(),
     )
     .expect("create command list");
-    assert_eq!(host.created_count.load(Ordering::Relaxed), 1);
+    assert_eq!(host.created_count.load(Ordering::Relaxed), 0);
 
     // Unclosed list fails replay cleanly without allocating a new handle.
     assert!(matches!(
         cl.state.materialize_replay_segments(),
         Err(GpuError::InvalidArgument("command list is not closed"))
     ));
-    assert_eq!(host.created_count.load(Ordering::Relaxed), 1);
+    assert_eq!(host.created_count.load(Ordering::Relaxed), 0);
 
-    // Closed empty list materializes a fresh empty one-shot command list (never aliases orig).
+    // A closed empty list holds no host list and materializes a fresh empty one-shot list.
     assert_eq!(unsafe { cmd_close(cl.as_void_ptr()) }, S_OK);
-    let orig = cl.state.collect_closed_segments().expect("closed")[0];
+    assert_eq!(cl.state.collect_closed_segments(), Some(Vec::new()));
     let replay = cl
         .state
         .materialize_replay_segments()
         .expect("empty replay succeeds");
     assert_eq!(replay.len(), 1);
-    assert_ne!(replay[0], orig);
     assert!(host.ops_for(replay[0]).is_empty());
-    assert_eq!(host.created_count.load(Ordering::Relaxed), 2);
+    assert_eq!(host.created_count.load(Ordering::Relaxed), 1);
     for id in replay {
         host.destroy_command_list(id);
     }
-    assert_eq!(host.live_count(), 1);
+    assert_eq!(host.live_count(), 0);
 
     drop(cl);
     assert_eq!(host.live_count(), 0);
@@ -2008,20 +2007,19 @@ fn materialize_replay_copies_ops_and_cleans_up_on_error_and_reset() {
         S_OK
     );
     assert_eq!(host.wait_idle_calls.load(Ordering::Relaxed), wait_before);
-    assert_eq!(host.live_count(), 1);
+    assert_eq!(host.live_count(), 0);
     assert_eq!(unsafe { cmd_close(cl.as_void_ptr()) }, S_OK);
-    let orig_after_reset = cl.state.collect_closed_segments().expect("closed")[0];
+    assert_eq!(cl.state.collect_closed_segments(), Some(Vec::new()));
     let post_reset_replay = cl
         .state
         .materialize_replay_segments()
         .expect("post-reset empty replay");
     assert_eq!(post_reset_replay.len(), 1);
-    assert_ne!(post_reset_replay[0], orig_after_reset);
     assert!(host.ops_for(post_reset_replay[0]).is_empty());
     for id in post_reset_replay {
         host.destroy_command_list(id);
     }
-    assert_eq!(host.live_count(), 1);
+    assert_eq!(host.live_count(), 0);
 
     drop(cl);
     assert_eq!(host.live_count(), 0);
@@ -2086,6 +2084,7 @@ fn set_root_descriptor_table_coalesces_multi_range_graphics_and_compute() {
         std::ptr::null_mut(),
     )
     .expect("new command list");
+    cl.state.ensure_empty_graphics_segment_for_test();
 
     // Graphics table binding records 1 contiguous DescriptorRange(start_slot, 6).
     unsafe {
@@ -9176,8 +9175,7 @@ fn compute_segment_splits_at_dispatch_budget_with_state_replay_reset_and_resubmi
     assert!(!cl.state.has_split_compute_segments());
     {
         let rec = cl.state.recording.lock().unwrap();
-        assert_eq!(rec.segments.len(), 1);
-        assert_eq!(rec.segments[0].dispatch_count, 0);
+        assert!(rec.segments.is_empty());
     }
     unsafe {
         super::roots::cmd_set_descriptor_heaps(cl_ptr, 1, heaps.as_ptr());
@@ -11220,6 +11218,8 @@ fn attachmentless_render_pass_zero_or_missing_area_fails_closed_without_drawing(
             std::ptr::null(),
         );
     }
+    // The scissor below is set behind the list's back, so it must not be applied on open.
+    cl_zero.state.ensure_empty_graphics_segment_for_test();
     {
         let mut rec = cl_zero.state.recording.lock().unwrap();
         rec.scissors = vec![gantry_host_api::command::ScissorRect {

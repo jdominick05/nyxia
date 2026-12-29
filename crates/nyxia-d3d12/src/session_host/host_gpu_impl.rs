@@ -411,6 +411,7 @@ impl HostGpu for SessionHostGpu {
         let inner = self.require_inner("create_command_list")?;
         let id = noting_device_loss(inner.create_command_list(kind))?;
         frame_cost::add_list_created();
+        crate::cmdlist::host_lists::note_created();
         if let Some(timer) = self.gpu_timer(&inner) {
             timer.list_created(id, kind);
         }

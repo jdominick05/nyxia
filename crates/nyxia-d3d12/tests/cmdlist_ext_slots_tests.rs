@@ -1014,12 +1014,13 @@ fn slot_139_resets_closed_list_clears_state_and_reopens_for_recording() {
     assert_eq!(host.dispatch_calls.load(Ordering::Relaxed), 1);
     assert_eq!(host.reset_calls.load(Ordering::Relaxed), 0);
 
-    // Reset via slot 139 clears ext_slot_131/132 state, resets the host command list, and reopens.
+    // Reset via slot 139 clears ext_slot_131/132 state, gives the host list back, and reopens.
     assert_eq!(
         unsafe { slot139(list, alloc.as_void_ptr() as usize, 0, 0) },
         S_OK
     );
-    assert_eq!(host.reset_calls.load(Ordering::Relaxed), 1);
+    // The host list is destroyed; the next command takes a fresh one, so none is ever reset.
+    assert_eq!(host.reset_calls.load(Ordering::Relaxed), 0);
     assert_eq!(snapshot(&cl), XboxCmdlistExtStateSnapshot::default());
     assert!(cl.state.collect_closed_segments().is_none());
     assert_eq!(cl.ref_count(), 1);
@@ -1066,6 +1067,9 @@ fn slot_139_binds_initial_pso_and_accepts_flags_with_upper_residue() {
         },
         S_OK
     );
+    // The initial pipeline is kept until the first command takes a host list.
+    let dispatch = slot_fn!(vtbl, 14usize, DispatchFn);
+    unsafe { dispatch(list, 1, 1, 1) };
     assert_eq!(
         *host
             .bound_compute_pipelines
@@ -1083,5 +1087,5 @@ fn slot_139_binds_initial_pso_and_accepts_flags_with_upper_residue() {
         );
         assert_eq!(unsafe { close(list) }, S_OK);
     }
-    assert_eq!(host.reset_calls.load(Ordering::Relaxed), 4);
+    assert_eq!(host.reset_calls.load(Ordering::Relaxed), 0);
 }

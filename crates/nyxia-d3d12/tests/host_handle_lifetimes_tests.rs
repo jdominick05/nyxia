@@ -151,6 +151,13 @@ impl LifetimeTrackingHost {
 }
 
 impl HostGpu for LifetimeTrackingHost {
+    fn global_barriers(
+        &self,
+        _list: CommandListId,
+        _barriers: &[gantry_host_api::execution::GlobalBarrier],
+    ) -> GpuResult<()> {
+        Ok(())
+    }
     fn adapter_info(&self) -> &AdapterInfo {
         self.inner.adapter_info()
     }
@@ -1058,6 +1065,16 @@ fn test4_device_drop_with_failing_wait_idle_destroys_zero_handles() {
     );
 }
 
+/// Record one command (a UAV barrier on nothing), so that the list takes its host list.
+fn open_host_list(list: *mut c_void) {
+    let barrier = nyxia_d3d12::types::D3D12_RESOURCE_BARRIER::uav(std::ptr::null_mut());
+    // SAFETY: A live command list and one valid barrier.
+    unsafe {
+        let vtbl = (*list.cast::<ID3D12GraphicsCommandList>()).vtbl;
+        ((*vtbl).resource_barrier)(list, 1, &barrier);
+    }
+}
+
 #[test]
 fn test5_set_pipeline_state_rollback_preserves_prior_compute_binding_on_error() {
     let host = Arc::new(LifetimeTrackingHost::new());
@@ -1098,6 +1115,8 @@ fn test5_set_pipeline_state_rollback_preserves_prior_compute_binding_on_error() 
 
     let (queue, alloc, cl) = create_queue_alloc_list(&dev);
     let cv = cmdlist_vtbl(cl);
+    // The rollback is for a bind that reaches a host list; one command gives the list its own.
+    open_host_list(cl);
 
     unsafe {
         (cv.set_pipeline_state)(cl, cs_a);

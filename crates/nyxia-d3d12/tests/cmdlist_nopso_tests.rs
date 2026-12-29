@@ -947,6 +947,8 @@ fn draws_without_graphics_pso_do_not_flush_root_or_poison_close() {
     assert_eq!(
         host.take_events(),
         vec![
+            // The first draw that records anything takes the host list.
+            HostEvent::CreateCmdList(CommandListKind::Graphics),
             HostEvent::BindGfx(gfx_id),
             HostEvent::BeginRenderPass,
             HostEvent::SetDescriptorTable {

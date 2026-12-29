@@ -5961,10 +5961,11 @@ fn execute_indirect_xbox_rectlist_binds_native_variant_for_draw_and_draw_indexed
             .lock()
             .unwrap_or_else(|p| p.into_inner()),
     );
+    // The host list is taken at the draw, so the topology set before it is bound at once.
     assert_eq!(
         bound_after_draw,
-        vec![PrimitiveTopology::TriangleList, PrimitiveTopology::RectList],
-        "expected ExecuteIndirect(Draw) to bind RectList after initial TriangleList"
+        vec![PrimitiveTopology::RectList],
+        "expected ExecuteIndirect(Draw) to bind the RectList variant"
     );
     rect_pipe_id = cl
         .state

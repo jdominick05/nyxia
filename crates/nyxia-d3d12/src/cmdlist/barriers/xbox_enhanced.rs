@@ -483,7 +483,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             rec.end_pass_if_active(&*obj.state.host);
-            if let Some(cmd) = rec.active_segment_id_pinned() {
+            if let Some(cmd) = rec.active_segment_id_pinned(&*obj.state.host) {
                 queue.emit_all(&*obj.state.host, &mut rec, cmd);
             }
         }
@@ -512,7 +512,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     rec.end_pass_if_active(&*obj.state.host);
-    let Some(cmd) = rec.active_segment_id_pinned() else {
+    let Some(cmd) = rec.active_segment_id_pinned(&*obj.state.host) else {
         return S_OK;
     };
 

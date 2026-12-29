@@ -256,10 +256,6 @@ impl Recording {
         }
     }
 
-    pub(in crate::cmdlist) fn active_segment(&self) -> Option<&Segment> {
-        self.segments.last()
-    }
-
     pub(in crate::cmdlist) fn ensure_recording_epoch(&mut self) {
         if self.closed {
             return;
@@ -289,15 +285,6 @@ impl Recording {
         {
             timeline.transition_epoch_to_submitted(epoch, reaper, ticket);
         }
-    }
-
-    pub(in crate::cmdlist) fn active_segment_id_pinned(&mut self) -> Option<CommandListId> {
-        if self.closed {
-            return None;
-        }
-        let id = self.segments.last()?.id;
-        self.ensure_recording_epoch();
-        Some(id)
     }
 
     pub(in crate::cmdlist) fn record_err_for(&mut self, op: &'static str, res: GpuResult<()>) {
@@ -1007,6 +994,8 @@ impl Recording {
                 self.record_err_for("EndCommandList", r);
             }
         }
+        // State that was set before the first segment has reached no host list yet.
+        let first = self.segments.is_empty();
         match host.create_command_list(wanted) {
             Ok(id) => {
                 if let Err(e) = host.begin_command_list(id) {
@@ -1020,14 +1009,18 @@ impl Recording {
                     ended: false,
                     dispatch_count: 0,
                     replay_ops: Vec::new(),
+                    released: false,
                 });
+                crate::cmdlist::host_lists::note_opened();
                 // Replay retained state onto the newly created segment.
-                if !self.descriptor_heaps.is_empty() && host.features().descriptor_heap_roots {
+                if !self.descriptor_heaps.is_empty()
+                    && (first || host.features().descriptor_heap_roots)
+                {
                     let heaps = self.descriptor_heap_ids();
                     let r = host.set_descriptor_heaps(id, &heaps);
                     if r.is_ok() {
                         self.push_replay_op(ReplayOp::SetDescriptorHeaps(heaps));
-                    } else {
+                    } else if !first {
                         self.record_err_for("SetDescriptorHeaps", r);
                     }
                 }

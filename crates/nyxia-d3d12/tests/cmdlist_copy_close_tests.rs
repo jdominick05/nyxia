@@ -277,6 +277,13 @@ impl GantryStrictTestHost {
 }
 
 impl HostGpu for GantryStrictTestHost {
+    fn global_barriers(
+        &self,
+        _list: CommandListId,
+        _barriers: &[gantry_host_api::execution::GlobalBarrier],
+    ) -> GpuResult<()> {
+        Ok(())
+    }
     fn adapter_info(&self) -> &AdapterInfo {
         self.inner.adapter_info()
     }
@@ -1765,6 +1772,16 @@ fn close_attributes_first_recording_error_op_and_resets_cleanly() {
     }
 }
 
+/// Record one command (a UAV barrier on nothing), so that the list takes its host list.
+fn open_host_list(list: *mut c_void) {
+    let barrier = nyxia_d3d12::types::D3D12_RESOURCE_BARRIER::uav(std::ptr::null_mut());
+    // SAFETY: A live command list and one valid barrier.
+    unsafe {
+        let vtbl = (*list.cast::<ID3D12GraphicsCommandList>()).vtbl;
+        ((*vtbl).resource_barrier)(list, 1, &barrier);
+    }
+}
+
 #[test]
 fn close_attributes_end_command_list_and_recording_op_labels() {
     let host = Arc::new(GantryStrictTestHost::new(false, false));
@@ -1780,6 +1797,8 @@ fn close_attributes_end_command_list_and_recording_op_labels() {
         (GpuError::SurfaceLost, "surface_lost"),
         (GpuError::OutOfDate, "out_of_date"),
     ] {
+        // A list with no command has no host list to end.
+        open_host_list(cl);
         host.faults.lock().unwrap().end_command_list = Some(err);
         assert_eq!(unsafe { (cvt.close)(cl) }, E_FAIL);
         assert_eq!(
@@ -1813,6 +1832,7 @@ fn close_attributes_end_command_list_and_recording_op_labels() {
         ],
     );
     let cs_pso = create_compute_pso(dev_ptr, cs_rs);
+    open_host_list(cl);
     host.faults.lock().unwrap().bind_compute = Some(GpuError::InvalidHandle);
     unsafe {
         (cvt.set_pipeline_state)(cl, cs_pso);
@@ -1825,6 +1845,22 @@ fn close_attributes_end_command_list_and_recording_op_labels() {
     assert_eq!(
         cmdlist_obj(cl).state.last_recorded_error_reason(),
         Some("invalid_handle")
+    );
+
+    // 2b. The same bind set before the list has a host list: it fails when the first dispatch
+    // takes one, and Close still reports it.
+    assert_eq!(
+        unsafe { (cvt.reset)(cl, alloc, std::ptr::null_mut()) },
+        S_OK
+    );
+    unsafe {
+        (cvt.set_pipeline_state)(cl, cs_pso);
+        (cvt.dispatch)(cl, 1, 1, 1);
+    }
+    assert_eq!(unsafe { (cvt.close)(cl) }, E_FAIL);
+    assert_eq!(
+        cmdlist_obj(cl).state.last_recorded_error_op(),
+        Some("SetPipelineState")
     );
 
     // 3. Dispatch failure.

@@ -300,6 +300,8 @@ pub(super) struct Segment {
     pub(super) ended: bool,
     pub(super) dispatch_count: u32,
     pub(super) replay_ops: Vec<ReplayOp>,
+    /// `id` has been given back to the host and is dead; see `host_lists`.
+    pub(super) released: bool,
 }
 
 const SPARSE_NULL_WRITE_CHUNK: usize = 4096;
