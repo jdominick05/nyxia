@@ -111,8 +111,12 @@ impl SwapChainState {
         match res {
             Ok(frames) => {
                 for h in frames.into_iter().flatten() {
-                    self.frame_sink
-                        .publish_with_meta(h.frame, Some(h.tex_id), Some(h.tex_state));
+                    self.frame_sink.publish_with_meta_at(
+                        h.frame,
+                        Some(h.tex_id),
+                        Some(h.tex_state),
+                        Some(h.presented_at),
+                    );
                 }
                 Ok(())
             }
@@ -144,8 +148,12 @@ impl Drop for SwapChainState {
         };
         if let Some(frames) = drained {
             for h in frames.into_iter().flatten() {
-                self.frame_sink
-                    .publish_with_meta(h.frame, Some(h.tex_id), Some(h.tex_state));
+                self.frame_sink.publish_with_meta_at(
+                    h.frame,
+                    Some(h.tex_id),
+                    Some(h.tex_state),
+                    Some(h.presented_at),
+                );
             }
         }
     }
@@ -358,7 +366,12 @@ unsafe extern "win64" fn swap_chain_present(
         };
         if let Some(frames) = drained {
             for h in frames.into_iter().flatten() {
-                sink.publish_with_meta(h.frame, Some(h.tex_id), Some(h.tex_state));
+                sink.publish_with_meta_at(
+                    h.frame,
+                    Some(h.tex_id),
+                    Some(h.tex_state),
+                    Some(h.presented_at),
+                );
             }
         }
         let frame_index = sc.state.frame_counter.fetch_add(1, Ordering::AcqRel);
@@ -467,7 +480,12 @@ unsafe extern "win64" fn swap_chain_present(
 
         if let Some(frames) = drained {
             for h in frames.into_iter().flatten() {
-                sink.publish_with_meta(h.frame, Some(h.tex_id), Some(h.tex_state));
+                sink.publish_with_meta_at(
+                    h.frame,
+                    Some(h.tex_id),
+                    Some(h.tex_state),
+                    Some(h.presented_at),
+                );
             }
         }
         let frame_index = sc.state.frame_counter.fetch_add(1, Ordering::AcqRel);
@@ -585,7 +603,12 @@ unsafe extern "win64" fn swap_chain_present(
     let frame_index = sc.state.frame_counter.fetch_add(1, Ordering::AcqRel);
     crate::trace::record_presented_frame();
     for h in harvested.into_iter().flatten() {
-        sink.publish_with_meta(h.frame, Some(h.tex_id), Some(h.tex_state));
+        sink.publish_with_meta_at(
+            h.frame,
+            Some(h.tex_id),
+            Some(h.tex_state),
+            Some(h.presented_at),
+        );
     }
     sc.state
         .current_index
@@ -720,9 +743,12 @@ unsafe extern "win64" fn swap_chain_resize_buffers(
     };
     if let Some(frames) = drained {
         for h in frames.into_iter().flatten() {
-            sc.state
-                .frame_sink
-                .publish_with_meta(h.frame, Some(h.tex_id), Some(h.tex_state));
+            sc.state.frame_sink.publish_with_meta_at(
+                h.frame,
+                Some(h.tex_id),
+                Some(h.tex_state),
+                Some(h.presented_at),
+            );
         }
     }
     S_OK

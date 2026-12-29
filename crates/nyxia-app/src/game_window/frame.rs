@@ -74,6 +74,38 @@ pub(super) fn capture_exit_requested(is_cli_launch: bool, frame_sink: &FrameSink
     is_cli_launch && frame_sink.is_exit_requested()
 }
 
+/// Whether tearing a title window down ends the whole process: a `--launch` window that is
+/// closed, timed out or done capturing. Going back to the library and restarting do not.
+pub(super) const fn closes_the_process(
+    is_cli_launch: bool,
+    timed_out: bool,
+    capture_exit: bool,
+    return_to_library: bool,
+    restart_title: bool,
+) -> bool {
+    is_cli_launch && (timed_out || capture_exit || !(return_to_library || restart_title))
+}
+
+/// Why the window of a title is being torn down, for the line the session stop prints.
+pub(super) const fn stop_reason(
+    capture_exit: bool,
+    timed_out: bool,
+    restart_title: bool,
+    return_to_library: bool,
+) -> &'static str {
+    if capture_exit {
+        "capture_exit"
+    } else if timed_out {
+        "timeout"
+    } else if restart_title {
+        "restart_title"
+    } else if return_to_library {
+        "return_to_library"
+    } else {
+        "window_close"
+    }
+}
+
 /// Whether the UI thread should copy a newer readback frame out of [`FrameSink`] and upload it to
 /// `egui`'s viewport texture.
 ///
@@ -390,32 +422,13 @@ pub fn show_launch_viewports(
                 }
             }
 
-            // Upload newest readback PresentedFrame into this window's TextureHandle, and track
-            // frametime/FPS from `frame_count` so HUD metrics stay live during zero-readback
-            // native Vulkan presentation as well as readback fallback.
+            // Drain per-present intervals recorded by `FrameSink` (covering native Vulkan
+            // presentation, readback fallback, homebrew, 3D demo, and bench sessions) without
+            // blocking the presenting thread.
+            let _ = win
+                .game_window
+                .drain_present_intervals(&win.session.frame_sink);
             let frame_count = win.session.frame_sink.frame_count();
-            if frame_count > 0 && win.last_frame_count != Some(frame_count) {
-                let now = Instant::now();
-                if let (Some(prev_time), Some(prev_count)) =
-                    (win.last_frame_instant, win.last_frame_count)
-                    && frame_count > prev_count
-                {
-                    let dt_secs = now.duration_since(prev_time).as_secs_f32();
-                    let delta_frames = frame_count.saturating_sub(prev_count) as f32;
-                    if dt_secs > 0.0001 {
-                        let frame_ms = (dt_secs * 1000.0) / delta_frames;
-                        win.game_window.frame_history.push_frame_ms(frame_ms);
-                        let inst_fps = delta_frames / dt_secs;
-                        win.fps_ema = if win.fps_ema == 0.0 {
-                            inst_fps
-                        } else {
-                            win.fps_ema * 0.85 + inst_fps * 0.15
-                        };
-                    }
-                }
-                win.last_frame_instant = Some(now);
-                win.last_frame_count = Some(frame_count);
-            }
             let runtime_state = win
                 .session
                 .state
@@ -739,15 +752,12 @@ pub fn show_launch_viewports(
                     let fssm =
                         fssm_counters_delta(fssm_emit_counters(), win.game_window.baseline_fssm);
                     PerfHudSnapshot {
-                        fps: if win.game_window.frame_history.is_empty() {
-                            win.fps_ema
-                        } else {
-                            win.game_window.frame_history.fps()
-                        },
+                        fps: win.game_window.frame_history.windowed_fps(),
                         frame_time_ms: win.game_window.frame_history.latest_ms(),
                         one_percent_low_fps: win.game_window.frame_history.one_percent_low_fps(),
                         cpu_frame_ms: (!win.game_window.frame_history.is_empty())
                             .then_some(win.game_window.frame_history.mean_ms()),
+                        dropped_frame_intervals: win.game_window.frame_history.dropped_intervals(),
                         gpu_frame_ms: detailed_or_dev
                             .then(|| win.session.gpu_frame_ms())
                             .flatten(),
@@ -1193,11 +1203,26 @@ pub fn show_launch_viewports(
                 surface.detach_to_hidden_popup();
             }
             win.readback_guard = None;
+            win.session.note_stop_reason(stop_reason(
+                capture_exit,
+                timed_out,
+                restart_title,
+                return_to_library,
+            ));
+            let ends_process = closes_the_process(
+                win.launch_cli.is_some(),
+                timed_out,
+                capture_exit,
+                return_to_library,
+                restart_title,
+            );
+            if ends_process {
+                // Before the stop, so that the guest sees a quiet exit and no failure.
+                win.session.frame_sink.request_exit();
+                outcome.exit_app = true;
+            }
             if win.launch_cli.is_some() {
                 finalize_cli_launch_on_close(win, timed_out);
-                if timed_out || capture_exit {
-                    outcome.exit_app = true;
-                }
             } else {
                 win.session.stop();
             }

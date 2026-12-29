@@ -619,14 +619,15 @@ mod tests {
     #[test]
     fn distinct_chunks_load_concurrently_without_serializing() {
         let cache = Arc::new(ChunkCache::new(1024));
-        let pair_barrier = Arc::new(Barrier::new(2));
+        let pair_barrier = crate::test_wait::BoundedBarrier::new(2);
+        let _abort = pair_barrier.abort_guard();
 
         let c1 = Arc::clone(&cache);
         let b1 = Arc::clone(&pair_barrier);
         let t1 = thread::spawn(move || {
             c1.get_or_load(1, true, || {
-                // If chunk 1 blocked chunk 2, this barrier would deadlock.
-                b1.wait();
+                // If chunk 1 blocked chunk 2, this bounded barrier would time out.
+                b1.wait("distinct chunks load concurrently (chunk 1)");
                 Ok(Arc::<[u8]>::from([1u8; 16]))
             })
             .unwrap()
@@ -636,7 +637,7 @@ mod tests {
         let b2 = Arc::clone(&pair_barrier);
         let t2 = thread::spawn(move || {
             c2.get_or_load(2, true, || {
-                b2.wait();
+                b2.wait("distinct chunks load concurrently (chunk 2)");
                 Ok(Arc::<[u8]>::from([2u8; 16]))
             })
             .unwrap()

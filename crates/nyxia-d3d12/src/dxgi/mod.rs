@@ -4,6 +4,7 @@
 mod adapter;
 mod factory;
 mod frame_sink;
+mod present_ring;
 mod readback;
 mod stubs;
 mod swapchain;
@@ -18,6 +19,10 @@ pub use factory::{FactoryState, IDXGIFactory4, IDXGIFactory4Vtbl, create_dxgi_fa
 pub(crate) use frame_sink::QUIET_PRESENT_PACE;
 pub use frame_sink::{
     FrameSink, FrameSinkMilestone, FrameSinkReadbackGuard, PresentedFrame, frame_has_nonblack_rgb,
+};
+pub use present_ring::{
+    PRESENT_INTERVAL_RING_CAPACITY, PresentIntervalCursor, PresentIntervalDrain,
+    PresentIntervalRing,
 };
 #[allow(unused_imports)]
 pub(crate) use readback::{

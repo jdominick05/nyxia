@@ -583,23 +583,26 @@ fn wait_multiple_any_and_all_across_primitives_and_threads() {
     let ev = Arc::new(HostEvent::new(EventResetMode::Manual, false));
     let sem = Arc::new(HostSemaphore::new(0, 4).unwrap());
     let mtx = Arc::new(HostMutex::new(false));
+    let stage2_gate = nyxia_os::test_wait::BoundedGate::new();
+    let _release_stage2 = stage2_gate.release_guard();
     let threads = default_thread();
 
     let ev_w = Arc::clone(&ev);
     let sem_w = Arc::clone(&sem);
+    let stage2_w = Arc::clone(&stage2_gate);
     let th = threads
         .spawn(
             ThreadConfig::default(),
             Box::new(move || {
-                std::thread::sleep(Duration::from_millis(15));
                 sem_w.release(1).unwrap();
-                std::thread::sleep(Duration::from_millis(15));
+                let _ = stage2_w.wait_timeout(nyxia_os::test_wait::DEFAULT_TIMEOUT);
                 ev_w.set();
             }),
         )
         .unwrap();
 
-    // wait_all = false wakes on first signaled object (sem at index 1).
+    // wait_all = false wakes on first signaled object (sem at index 1); `ev` and `th`
+    // stay unsignaled until `stage2_gate` opens, so index 1 wins deterministically.
     let objs_any = [
         Waitable::Event(&ev),
         Waitable::Semaphore(&sem),
@@ -607,6 +610,7 @@ fn wait_multiple_any_and_all_across_primitives_and_threads() {
     ];
     let res_any = wait_multiple(&objs_any, false, Some(Duration::from_secs(2))).unwrap();
     assert_eq!(res_any, MultiWaitResult::Signaled(1));
+    stage2_gate.release();
 
     // Re-arm semaphore for wait_all = true across Event, Semaphore, Mutex, Thread.
     sem.release(1).unwrap();
@@ -735,4 +739,78 @@ fn merge_gamepad_with_keyboard_preserves_hw_analogs_and_ors_buttons() {
     assert_eq!(merged_extreme.thumb_ly, -32_767);
     assert_eq!(merged_extreme.thumb_rx, -32_767);
     assert_eq!(merged_extreme.thumb_ry, i16::MIN);
+}
+
+#[test]
+fn test_wait_barrier_reuses_rounds_times_out_and_aborts_on_drop() {
+    use nyxia_os::test_wait::{BoundedBarrier, BoundedGate, DEFAULT_TIMEOUT, WaitTimeout};
+
+    // Two-party reusable barrier passes two consecutive rounds.
+    let barrier = BoundedBarrier::new(2);
+    let peer = {
+        let barrier = Arc::clone(&barrier);
+        std::thread::spawn(move || {
+            barrier.wait("round 1");
+            barrier.wait("round 2");
+        })
+    };
+    barrier.wait("round 1");
+    barrier.wait("round 2");
+    peer.join().unwrap();
+
+    // Missing peer times out and marks the barrier aborted for later callers.
+    let solo = BoundedBarrier::new(2);
+    assert_eq!(
+        solo.wait_timeout(Duration::from_millis(10)),
+        Err(WaitTimeout::TimedOut)
+    );
+    assert_eq!(
+        solo.wait_timeout(DEFAULT_TIMEOUT),
+        Err(WaitTimeout::Aborted)
+    );
+
+    // Dropping an abort guard immediately unblocks a waiting peer.
+    let aborted = BoundedBarrier::new(2);
+    let guard = aborted.abort_guard();
+    let entered = BoundedGate::new();
+    let waiter = {
+        let aborted = Arc::clone(&aborted);
+        let entered = Arc::clone(&entered);
+        std::thread::spawn(move || {
+            entered.release();
+            aborted.wait_timeout(DEFAULT_TIMEOUT)
+        })
+    };
+    entered.wait("abort waiter started");
+    drop(guard);
+    assert_eq!(waiter.join().unwrap(), Err(WaitTimeout::Aborted));
+}
+
+#[test]
+fn test_wait_gate_and_wait_until_respect_bounds_and_drop_guards() {
+    use nyxia_os::test_wait::{BoundedGate, DEFAULT_TIMEOUT, recv_timeout, wait_until};
+
+    let gate = BoundedGate::new();
+    assert!(!gate.is_released());
+    assert!(!gate.wait_timeout(Duration::from_millis(10)));
+
+    let guard = gate.release_guard();
+    drop(guard);
+    assert!(gate.is_released());
+    assert!(gate.wait_timeout(Duration::ZERO));
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(42u32).unwrap();
+    assert_eq!(recv_timeout(&rx, DEFAULT_TIMEOUT, "channel message"), 42);
+
+    let flag = std::sync::atomic::AtomicBool::new(false);
+    let mut polls = 0u32;
+    wait_until(DEFAULT_TIMEOUT, "poll flips flag", || {
+        polls += 1;
+        if polls >= 3 {
+            flag.store(true, Ordering::Release);
+        }
+        flag.load(Ordering::Acquire)
+    });
+    assert!(flag.load(Ordering::Acquire));
 }

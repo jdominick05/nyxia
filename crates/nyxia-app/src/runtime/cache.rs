@@ -725,4 +725,40 @@ mod tests {
         slots_ok.flush(Some(&telemetry_ok));
         assert!(logs_ok.lock().unwrap().is_empty());
     }
+
+    #[test]
+    fn a_close_during_a_running_title_writes_both_caches_without_waiting_for_the_guest() {
+        let dir = unique_temp_dir("close-running");
+        let pipeline_path = dir.join("vk_pipeline_cache.bin");
+        let shader_path = dir.join("vk_pipeline_cache.spvcache");
+        let mut session = crate::runtime::tests::empty_test_launch_session();
+        session
+            .cache_savers
+            .set_shader(make_dirty_shader_saver(&shader_path));
+        session
+            .cache_savers
+            .set_pipeline(PipelineCacheSaver::with_fetcher(
+                pipeline_path.clone(),
+                || Ok(b"RUNNING_PIPELINE".to_vec()),
+                |_| {},
+            ));
+        // A guest that goes on until the process would end.
+        let ended = Arc::new(AtomicBool::new(false));
+        let ended_guest = Arc::clone(&ended);
+        session.join_handle = Some(std::thread::spawn(move || {
+            while !ended_guest.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }));
+
+        session.frame_sink.request_exit();
+        session.stop();
+
+        assert!(session.flush_caches(Duration::from_secs(5)));
+        assert!(session.wait_for_teardown(Duration::from_secs(5)));
+        assert_eq!(std::fs::read(&pipeline_path).unwrap(), b"RUNNING_PIPELINE");
+        assert!(shader_path.exists());
+        ended.store(true, Ordering::Release);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

@@ -1,10 +1,12 @@
-//! Clean-room Vulkan 1.3 SPIR-V 1.6 GPU compute shaders for temporal upscaling,
-//! FSR 4 Lanczos-2 + RCAS, and Frame Generation (`t = 0.5` midpoint + 3-band
-//! split-screen compositing).
+//! Nyxia's own clean-room Vulkan 1.3 SPIR-V 1.6 GPU compute filters for
+//! temporal upscaling, Lanczos-2 + RCAS sharpening (`fsr4-fg`), and `t = 0.5`
+//! midpoint synthesis + 3-band split-screen compositing.
 //!
-//! All passes execute 100% on the GPU via Gantry `HostGpu` (`VkHost`) using
-//! `PhysicalStorageBuffer64` push-constant root descriptors, avoiding CPU
-//! readback of depth/motion-vector buffers and scalar CPU pixel loops.
+//! Exercised by `nyxia-bench.szvd` (not wired to live title sessions and not
+//! dispatching AMD FidelityFX SDK shader binaries). All passes execute 100% on
+//! the GPU via Gantry `HostGpu` (`VkHost`) using `PhysicalStorageBuffer64`
+//! push-constant root descriptors, avoiding CPU readback of depth/motion-vector
+//! buffers and scalar CPU pixel loops.
 
 use std::sync::Arc;
 

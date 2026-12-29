@@ -1851,6 +1851,13 @@ fn render_graphics_page(
                 .strong()
                 .color(dark.text_primary),
         );
+        ui.add_space(2.0);
+        ui.label(
+            theme::text_caption(
+                "For the 3D demo and the Capability Bench; running titles do not use it yet",
+            )
+            .color(dark.text_muted),
+        );
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
@@ -3237,6 +3244,7 @@ mod tests {
             frame_time_ms: 16.67,
             one_percent_low_fps: 56.4,
             cpu_frame_ms: Some(16.60),
+            dropped_frame_intervals: 0,
             gpu_frame_ms: Some(0.42),
             gpu_util_pct: None,
             dedicated_vram: Some(MemoryBudgetUsage {

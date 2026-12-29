@@ -10,7 +10,7 @@ use std::ffi::c_void;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Mutex};
 
 use nyxia_hle::gamecore::XMemTitleHookAllocOutcome;
 use nyxia_hle::kernel::{KernelContext, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
@@ -258,7 +258,7 @@ struct HookConfig {
     alloc_nested: bool,
     free_nested: bool,
     exports: Option<ExportFns>,
-    barrier: Option<Arc<Barrier>>,
+    barrier: Option<Arc<nyxia_os::test_wait::BoundedBarrier>>,
     nested_records: Vec<String>,
     nested_failures: Vec<String>,
 }
@@ -307,8 +307,14 @@ unsafe extern "win64" fn synthetic_alloc_hook(size: usize, attributes: u64) -> *
             cfg.exports,
         )
     });
-    if let Some(barrier) = barrier {
-        barrier.wait();
+    if let Some(barrier) = barrier
+        && let Err(err) = barrier.wait_timeout(nyxia_os::test_wait::DEFAULT_TIMEOUT)
+    {
+        HOOK_CONFIG.with(|cell| {
+            cell.borrow_mut()
+                .nested_failures
+                .push(format!("concurrent alloc hook barrier failed: {err}"))
+        });
     }
     if nested && let Some(fns) = fns {
         // SAFETY: `ExportFns` stores resolved HLE xmem export addresses.
@@ -973,7 +979,8 @@ fn depth_guard_is_per_thread_and_no_lock_held_across_hooks() {
     let _image = load_image(&kernel, "threadhooks.exe");
     let reg = hle_registry();
     let fns = export_fns(&reg);
-    let barrier = Arc::new(Barrier::new(2));
+    let barrier = nyxia_os::test_wait::BoundedBarrier::new(2);
+    let _abort = barrier.abort_guard();
 
     let mut handles = Vec::new();
     for index in 0..2usize {
@@ -994,6 +1001,11 @@ fn depth_guard_is_per_thread_and_no_lock_held_across_hooks() {
             assert_eq!(p as usize, ptr);
             unsafe { free(p, 0x4000) };
             let cfg = take_hook_config();
+            assert!(
+                cfg.nested_failures.is_empty(),
+                "hook barrier/nested failures: {:?}",
+                cfg.nested_failures
+            );
             assert_eq!(cfg.alloc_calls.len(), 1);
             assert_eq!(cfg.free_calls.len(), 1);
             reset_hook_config();

@@ -59,6 +59,7 @@ pub mod queue;
 mod renderdoc;
 pub mod resource;
 pub mod root_sig;
+pub mod root_sig_container;
 pub mod rt_control;
 pub mod session_host;
 pub mod shader;
@@ -86,7 +87,8 @@ pub use device::{
     d3d12_create_device,
 };
 pub use dxgi::{
-    FrameSink, FrameSinkMilestone, IDXGIFactory4, IDXGISwapChain3, PresentedFrame,
+    FrameSink, FrameSinkMilestone, IDXGIFactory4, IDXGISwapChain3, PRESENT_INTERVAL_RING_CAPACITY,
+    PresentIntervalCursor, PresentIntervalDrain, PresentIntervalRing, PresentedFrame,
     create_dxgi_factory4,
 };
 pub use exports::{

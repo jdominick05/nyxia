@@ -389,21 +389,22 @@ fn virtual_memory_rwlock_allows_concurrent_reads_and_safe_mutations() {
     let base = kernel.virtual_alloc(0, 4 * page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     assert_ne!(base, 0);
 
-    // Two threads must be able to hold `.read()` simultaneously (would deadlock under Mutex).
-    let barrier = Arc::new(std::sync::Barrier::new(2));
+    // Two threads must be able to hold `.read()` simultaneously (would time out under Mutex).
+    let barrier = nyxia_os::test_wait::BoundedBarrier::new(2);
     std::thread::scope(|s| {
+        let _abort = barrier.abort_guard();
         let k1 = Arc::clone(&kernel);
         let b1 = Arc::clone(&barrier);
         let h1 = s.spawn(move || {
             let g = k1.virtual_memory.read().unwrap_or_else(|e| e.into_inner());
-            b1.wait();
+            b1.wait("concurrent virtual_memory readers (reader 1)");
             g.find_containing(base, 1).is_some()
         });
         let k2 = Arc::clone(&kernel);
         let b2 = Arc::clone(&barrier);
         let h2 = s.spawn(move || {
             let g = k2.virtual_memory.read().unwrap_or_else(|e| e.into_inner());
-            b2.wait();
+            b2.wait("concurrent virtual_memory readers (reader 2)");
             g.allocations.len()
         });
         assert!(h1.join().unwrap());
@@ -411,15 +412,16 @@ fn virtual_memory_rwlock_allows_concurrent_reads_and_safe_mutations() {
     });
 
     // Concurrent readers querying while a mutator pins/protects/allocates/frees.
-    let done = Arc::new(AtomicBool::new(false));
+    let done = nyxia_os::test_wait::BoundedGate::new();
     std::thread::scope(|s| {
+        let _stop_readers = done.release_guard();
         let mut readers = Vec::new();
         for _ in 0..4 {
             let k = Arc::clone(&kernel);
             let stop = Arc::clone(&done);
             readers.push(s.spawn(move || {
                 let mut seen = 0usize;
-                while !stop.load(Ordering::Acquire) {
+                while !stop.is_released() {
                     let info = k
                         .query_virtual_allocation(base)
                         .expect("live allocation must stay mapped");
@@ -454,7 +456,7 @@ fn virtual_memory_rwlock_allows_concurrent_reads_and_safe_mutations() {
             assert!(kernel.virtual_protect(extra, page, target_prot).is_ok());
             assert!(kernel.virtual_free(extra, 0, MEM_RELEASE));
         }
-        done.store(true, Ordering::Release);
+        done.release();
 
         for r in readers {
             let _ = r.join().unwrap();

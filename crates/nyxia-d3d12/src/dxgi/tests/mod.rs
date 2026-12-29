@@ -1,12 +1,15 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gantry_host_api::command::{Barrier, BufferTextureCopy, CommandListKind, SubmitDesc};
 use gantry_host_api::resource::{BufferDesc, Format, ResourceState, TextureDesc, TextureUsage};
 use gantry_host_api::{BufferId, CommandListId, FenceId, GpuResult, HostGpu, TextureId};
 
 use super::frame_sink::{FrameSink, PresentedFrame, frame_has_nonblack_rgb};
+use super::present_ring::{
+    PRESENT_INTERVAL_RING_CAPACITY, PresentIntervalCursor, PresentIntervalDrain,
+};
 use super::readback::{
     AsyncReadbackRing, StagingReadback, readback_bytes_per_pixel, unpack_rows_to_rgba8,
 };
@@ -719,4 +722,131 @@ fn frame_sink_request_exit_sets_stop_and_exit_but_request_stop_only_stops() {
     exiting.request_exit();
     assert!(exiting.is_stop_requested());
     assert!(exiting.is_exit_requested());
+}
+
+#[test]
+fn frame_sink_present_interval_ring_shares_source_and_handles_pause_and_overflow() {
+    let sink = Arc::new(FrameSink::new());
+    let observed = Arc::new(Mutex::new(Vec::<(u64, Instant)>::new()));
+    let observed_cb = Arc::clone(&observed);
+    sink.set_present_observer(Some(Arc::new(move |frame_index, ts| {
+        observed_cb.lock().unwrap().push((frame_index, ts));
+    })));
+
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_micros(16_667);
+    let t2 = t0 + Duration::from_micros(50_000);
+    sink.advance_without_readback_at(t0);
+    sink.publish_at(sample_frame(1, [10, 20, 30, 255]), t1);
+    sink.advance_without_readback_at(t2);
+
+    let mut cursor = PresentIntervalCursor::new();
+    let mut intervals = Vec::new();
+    let drain = sink.drain_present_intervals(&mut cursor, |d| intervals.push(d));
+    assert_eq!(
+        drain,
+        PresentIntervalDrain {
+            drained: 2,
+            dropped: 0,
+        }
+    );
+    assert_eq!(
+        intervals,
+        vec![Duration::from_micros(16_667), Duration::from_micros(33_333)]
+    );
+    assert_eq!(*observed.lock().unwrap(), vec![(0, t0), (1, t1), (2, t2)]);
+
+    // Explicit pause clears the anchor so resuming never emits the pause duration as a frame.
+    sink.note_present_pause();
+    let t_resume = t2 + Duration::from_secs(10);
+    let t_after = t_resume + Duration::from_millis(20);
+    sink.advance_without_readback_at(t_resume);
+    sink.publish_at(sample_frame(4, [40, 50, 60, 255]), t_after);
+
+    intervals.clear();
+    let drain_after_pause = sink.drain_present_intervals(&mut cursor, |d| intervals.push(d));
+    assert_eq!(
+        drain_after_pause,
+        PresentIntervalDrain {
+            drained: 1,
+            dropped: 0,
+        }
+    );
+    assert_eq!(intervals, vec![Duration::from_millis(20)]);
+
+    // Overflowing the fixed ring without draining reports the exact number of dropped intervals.
+    const EXTRA: usize = 12;
+    let mut cur = t_after;
+    for _ in 0..(PRESENT_INTERVAL_RING_CAPACITY + EXTRA) {
+        cur += Duration::from_millis(1);
+        sink.advance_without_readback_at(cur);
+    }
+    intervals.clear();
+    let overflow = sink.drain_present_intervals(&mut cursor, |d| intervals.push(d));
+    assert_eq!(
+        overflow,
+        PresentIntervalDrain {
+            drained: PRESENT_INTERVAL_RING_CAPACITY,
+            dropped: EXTRA as u64,
+        }
+    );
+    assert_eq!(intervals.len(), PRESENT_INTERVAL_RING_CAPACITY);
+}
+
+#[test]
+fn async_readback_ring_records_submit_time_on_harvested_frames() {
+    let host: Arc<dyn HostGpu> = Arc::new(gantry_host_api::mock::MockHost::new());
+    let tex = host
+        .create_texture(
+            &TextureDesc::texture_2d(
+                4,
+                4,
+                Format::R8G8B8A8Unorm,
+                TextureUsage {
+                    render_target: true,
+                    copy_source: true,
+                    ..Default::default()
+                },
+            )
+            .starting_in(ResourceState::RenderTarget),
+        )
+        .expect("texture");
+
+    let mut ring = AsyncReadbackRing::new(Arc::clone(&host)).expect("ring");
+    let before = Instant::now();
+    let first = ring
+        .submit_and_harvest(
+            tex,
+            4,
+            4,
+            Format::R8G8B8A8Unorm,
+            ResourceState::RenderTarget,
+            0,
+            0.0,
+        )
+        .expect("submit 0");
+    let second = ring
+        .submit_and_harvest(
+            tex,
+            4,
+            4,
+            Format::R8G8B8A8Unorm,
+            ResourceState::RenderTarget,
+            1,
+            16.0,
+        )
+        .expect("submit 1");
+    let drained = ring.drain().expect("drain");
+    let after = Instant::now();
+
+    let harvested: Vec<_> = first
+        .into_iter()
+        .chain(second)
+        .chain(drained)
+        .flatten()
+        .collect();
+    assert_eq!(harvested.len(), 2);
+    assert!(harvested[0].presented_at >= before);
+    assert!(harvested[1].presented_at >= harvested[0].presented_at);
+    assert!(harvested[1].presented_at <= after);
 }

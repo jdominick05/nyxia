@@ -1165,9 +1165,11 @@ fn waiting_for_the_presenter_lock_is_charged_to_present_lock() {
             presenter.represent_last_frame().expect("represent");
         })
     };
-    entered_rx
-        .recv()
-        .expect("worker entered present holding presenter lock");
+    nyxia_os::test_wait::recv_timeout(
+        &entered_rx,
+        nyxia_os::test_wait::DEFAULT_TIMEOUT,
+        "worker entered present holding presenter lock",
+    );
     stub.present_delay_ms.store(0, Ordering::Release);
     {
         let _present = scope(Category::Present);
@@ -1254,4 +1256,43 @@ fn frame_sink_and_pacer_notifications_are_charged_to_their_categories() {
     let line = format_slow_frame(&frame);
     assert!(line.contains(" present_sink="), "{line}");
     assert!(line.contains(" present_pacer="), "{line}");
+}
+
+#[test]
+fn a_burst_of_submissions_keeps_a_bounded_number_of_marker_lists() {
+    let _on = enabled_session(true);
+    configure(3_600_000, true);
+    let mock = Arc::new(TimestampTestHost::new(true, 1_000_000_000));
+    let host: Arc<dyn HostGpu> = Arc::clone(&mock) as Arc<dyn HostGpu>;
+    let timer = GpuTimer::new(&host);
+    let guest = host
+        .create_command_list(CommandListKind::Compute)
+        .expect("list");
+    timer.list_created(guest, CommandListKind::Compute);
+    let ids = [guest];
+    let submit = |count: usize| {
+        let mut timed = 0;
+        for _ in 0..count {
+            host.reset_command_list(guest).expect("reset");
+            host.begin_command_list(guest).expect("begin");
+            host.end_command_list(guest).expect("end");
+            timer
+                .submit(&*host, &SubmitDesc::new(&ids), "direct", |bracketed| {
+                    timed += usize::from(bracketed.command_lists.len() == 3);
+                    host.submit(bracketed)
+                })
+                .expect("submit");
+        }
+        timed
+    };
+    // Far more submissions than there are marker lists, none of them finished.
+    let burst = 4 * gpu::MAX_MARKER_LISTS;
+    assert_eq!(submit(burst), gpu::MAX_MARKER_LISTS / 2);
+    assert_eq!(timer.marker_state().0, gpu::MAX_MARKER_LISTS);
+    // Once the GPU is done, the same lists time submissions again.
+    gpu::harvest_all();
+    mock.complete_all_fences();
+    assert_eq!(submit(1), 1);
+    assert_eq!(timer.marker_state().0, gpu::MAX_MARKER_LISTS);
+    timer.destroy(&*host);
 }

@@ -3502,9 +3502,9 @@ fn xbox_async_submit_returns_promptly_and_signals_status_and_event_on_completion
         queue_enqueue_set_event(queue_ptr, ev as usize as *mut c_void);
         queue_submit(queue_ptr);
     }
-    // `Submit()` must return immediately without waiting for the blocked VFS read!
+    // `Submit()` must return immediately without waiting for the blocked VFS read (5s gate)!
     assert!(
-        submit_started.elapsed() < std::time::Duration::from_millis(500),
+        submit_started.elapsed() < std::time::Duration::from_secs(2),
         "async Submit() blocked instead of returning promptly"
     );
 
