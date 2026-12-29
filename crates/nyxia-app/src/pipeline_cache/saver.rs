@@ -1,13 +1,18 @@
 use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Instant, SystemTime};
 
 use gantry_host::vkhost::VkHost;
 use gantry_host_api::GpuResult;
 
 use crate::boot_summary::PipelineCacheSummary;
 
+use super::checkpoint::{
+    CheckpointSources, CheckpointStats, CheckpointThread, Checkpointer, CompileSample,
+    remove_stale_temps,
+};
 use super::load::{
     MAX_PIPELINE_CACHE_BYTES, oversize_save_warning, save_pipeline_cache_atomic,
     save_pipeline_cache_atomic_with_cap,
@@ -59,7 +64,78 @@ type PipelineCacheDirtyFn = Box<dyn Fn() -> bool + Send>;
 pub(super) type PipelineCacheWarnFn = Box<dyn FnMut(&str) + Send>;
 type PipelineCacheDiagFn = Box<dyn FnMut(&str) + Send>;
 
-/// One-shot, idempotent `VkPipelineCache` persister invoked during session teardown.
+/// The checks and the atomic write that a save during the run and the save at the end share.
+#[derive(Clone)]
+struct PersistRules {
+    path: PathBuf,
+    max_bytes: usize,
+    safe_save_limit_bytes: usize,
+    allow_over_safe_limit: bool,
+    init_info: PipelineCacheInitInfo,
+}
+
+impl PersistRules {
+    /// Write `bytes` over the cache file unless a check refuses; `true` once the file holds them.
+    fn persist(
+        &self,
+        bytes: &[u8],
+        diag: &mut dyn FnMut(&str),
+        warn: &mut dyn FnMut(&str),
+    ) -> bool {
+        if bytes.len() > self.max_bytes {
+            warn(&oversize_save_warning(self.max_bytes));
+            return false;
+        }
+        let existing_len = std::fs::metadata(&self.path)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.len());
+        let safe_limit_u64 = self.safe_save_limit_bytes as u64;
+        if bytes.len() > self.safe_save_limit_bytes && !self.allow_over_safe_limit {
+            let has_working_file_under_limit =
+                existing_len.is_some_and(|len| len > 0 && len <= safe_limit_u64);
+            let warm_retained_under_limit = self.init_info.supplied_bytes > 0
+                && self.init_info.supplied_bytes <= safe_limit_u64
+                && self.init_info.driver_retained_data == Some(true);
+            if has_working_file_under_limit || warm_retained_under_limit {
+                let line = format!(
+                    "[nyxia-app] pipeline_cache save skipped=exceeds_safe_limit bytes={} existing_bytes={}",
+                    bytes.len(),
+                    existing_len.unwrap_or(0)
+                );
+                diag(&line);
+                warn(&line);
+                return false;
+            }
+        }
+        if self.init_info.driver_retained_data == Some(true) && self.init_info.supplied_bytes > 0 {
+            let baseline_bytes = self
+                .init_info
+                .post_init_bytes
+                .unwrap_or(self.init_info.supplied_bytes);
+            let new_bytes = bytes.len() as u64;
+            if new_bytes == baseline_bytes && existing_len == Some(new_bytes) {
+                diag(&format!(
+                    "[nyxia-app] pipeline_cache save skipped=unchanged_size bytes={new_bytes}"
+                ));
+                return true;
+            }
+        }
+        let save_res = if self.max_bytes == MAX_PIPELINE_CACHE_BYTES {
+            save_pipeline_cache_atomic(&self.path, bytes)
+        } else {
+            save_pipeline_cache_atomic_with_cap(&self.path, bytes, self.max_bytes)
+        };
+        if save_res.is_err() {
+            warn("failed to save pipeline cache");
+            return false;
+        }
+        true
+    }
+}
+
+/// One-shot, idempotent `VkPipelineCache` persister invoked during session teardown, with the
+/// background saves of the session before it.
 ///
 /// Holds an `Arc<VkHost>` (via the capture closure) so `vkGetPipelineCacheData` can run safely
 /// after `SessionHostGpu` is revoked and before `vkDestroyPipelineCache` runs on final drop.
@@ -74,6 +150,10 @@ pub(crate) struct PipelineCacheSaver {
     fetch_fn: Option<PipelineCacheFetchFn>,
     warn_fn: PipelineCacheWarnFn,
     diag_fn: PipelineCacheDiagFn,
+    checkpoint: Option<CheckpointThread>,
+    /// Set when a background save read the cache but did not write it.
+    unwritten: Arc<AtomicBool>,
+    checkpoint_stats: Option<CheckpointStats>,
 }
 
 impl PipelineCacheSaver {
@@ -106,7 +186,68 @@ impl PipelineCacheSaver {
             fetch_fn: Some(Box::new(move || vk_host.pipeline_cache_data())),
             warn_fn: Box::new(warn),
             diag_fn: Box::new(|msg| eprintln!("{msg}")),
+            checkpoint: None,
+            unwritten: Arc::default(),
+            checkpoint_stats: None,
         }
+    }
+
+    fn rules(&self) -> PersistRules {
+        PersistRules {
+            path: self.path.clone(),
+            max_bytes: self.max_bytes,
+            safe_save_limit_bytes: self.safe_save_limit_bytes,
+            allow_over_safe_limit: self.allow_over_safe_limit,
+            init_info: self.init_info,
+        }
+    }
+
+    /// Save the cache during the session too. Call after [`Self::set_init_info`].
+    pub(crate) fn start_checkpoints(&mut self, vk_host: Arc<VkHost>) {
+        remove_stale_temps(&self.path, SystemTime::now());
+        let size_hint = std::fs::metadata(&self.path)
+            .map_or(0, |meta| meta.len())
+            .max(self.init_info.supplied_bytes);
+        let (metrics, dirty) = (Arc::clone(&vk_host), Arc::clone(&vk_host));
+        let sources = CheckpointSources {
+            sample: Box::new(move || {
+                let m = metrics.pipeline_metrics();
+                CompileSample {
+                    misses: m.feedback_cache_miss_graphics
+                        + m.feedback_cache_miss_mesh
+                        + m.feedback_cache_miss_compute,
+                    duration_ns: m.feedback_duration_ns_graphics
+                        + m.feedback_duration_ns_mesh
+                        + m.feedback_duration_ns_compute,
+                }
+            }),
+            dirty: Box::new(move || dirty.pipeline_cache_dirty()),
+            fetch: Box::new(move || vk_host.pipeline_cache_data()),
+            demand_busy: Box::new(nyxia_d3d12::demand_compile_in_flight),
+            device_lost: Box::new(nyxia_d3d12::frame_cost::device_lost),
+            headroom: Box::new(nyxia_d3d12::host_memory_headroom),
+        };
+        let rules = self.rules();
+        let persist = Box::new(move |bytes: &[u8]| {
+            rules.persist(bytes, &mut |line| eprintln!("{line}"), &mut |msg| {
+                eprintln!("[nyxia-pipeline-cache] warning: {msg}");
+            })
+        });
+        let checkpointer = Checkpointer::new(
+            sources,
+            persist,
+            size_hint,
+            |line| eprintln!("{line}"),
+            Instant::now(),
+        );
+        self.unwritten = checkpointer.unwritten();
+        self.checkpoint_stats = Some(checkpointer.stats());
+        self.checkpoint = Some(CheckpointThread::spawn(checkpointer));
+    }
+
+    /// Counts of the background saves; `None` when none were started.
+    pub(crate) fn checkpoint_stats(&self) -> Option<CheckpointStats> {
+        self.checkpoint_stats.clone()
     }
 
     /// Attach a shared pipeline-creation counter so clean exits with `0` new pipelines
@@ -147,6 +288,9 @@ impl PipelineCacheSaver {
             fetch_fn: Some(Box::new(fetch)),
             warn_fn: Box::new(warn),
             diag_fn: Box::new(|msg| eprintln!("{msg}")),
+            checkpoint: None,
+            unwritten: Arc::default(),
+            checkpoint_stats: None,
         }
     }
 
@@ -174,6 +318,9 @@ impl PipelineCacheSaver {
 
     /// Persist the cache at most once, releasing the captured `Arc<VkHost>` immediately after.
     ///
+    /// Stops the background saves first. If one of them read the cache without writing it, the
+    /// cache counts as dirty here.
+    ///
     /// When a pipeline-creation counter is attached and still `0`, skips fetching and writing
     /// (the existing on-disk seed remains a valid superset for the next run).
     /// When a dirty callback is attached (`VkHost::pipeline_cache_dirty`), checks it *before*
@@ -186,6 +333,9 @@ impl PipelineCacheSaver {
     /// Never panics or propagates errors; failures emit a privacy-safe warning via the configured
     /// callback.
     pub(crate) fn save_once(&mut self) {
+        // Waits for a background save that is running.
+        drop(self.checkpoint.take());
+        let unwritten = self.unwritten.load(Ordering::Acquire);
         let Some(fetch) = self.fetch_fn.take() else {
             return;
         };
@@ -199,6 +349,7 @@ impl PipelineCacheSaver {
         }
         if let Some(dirty) = dirty_fn.as_ref()
             && !dirty()
+            && !unwritten
             && !self.init_info.replaced_with_empty
         {
             let existing_len = std::fs::metadata(&self.path)
@@ -225,55 +376,8 @@ impl PipelineCacheSaver {
         if bytes.is_empty() {
             return;
         }
-        if bytes.len() > self.max_bytes {
-            (self.warn_fn)(&oversize_save_warning(self.max_bytes));
-            return;
-        }
-        let existing_len = std::fs::metadata(&self.path)
-            .ok()
-            .filter(|m| m.is_file())
-            .map(|m| m.len());
-        let safe_limit_u64 = self.safe_save_limit_bytes as u64;
-        if bytes.len() > self.safe_save_limit_bytes && !self.allow_over_safe_limit {
-            let has_working_file_under_limit =
-                existing_len.is_some_and(|len| len > 0 && len <= safe_limit_u64);
-            let warm_retained_under_limit = self.init_info.supplied_bytes > 0
-                && self.init_info.supplied_bytes <= safe_limit_u64
-                && self.init_info.driver_retained_data == Some(true);
-            if has_working_file_under_limit || warm_retained_under_limit {
-                let diag = format!(
-                    "[nyxia-app] pipeline_cache save skipped=exceeds_safe_limit bytes={} existing_bytes={}",
-                    bytes.len(),
-                    existing_len.unwrap_or(0)
-                );
-                (self.diag_fn)(&diag);
-                (self.warn_fn)(&diag);
-                return;
-            }
-        }
-        if self.init_info.driver_retained_data == Some(true) && self.init_info.supplied_bytes > 0 {
-            let baseline_bytes = self
-                .init_info
-                .post_init_bytes
-                .unwrap_or(self.init_info.supplied_bytes);
-            let new_bytes = bytes.len() as u64;
-            if new_bytes == baseline_bytes && existing_len == Some(new_bytes) {
-                let diag = format!(
-                    "[nyxia-app] pipeline_cache save skipped=unchanged_size bytes={new_bytes}"
-                );
-                (self.diag_fn)(&diag);
-                return;
-            }
-        }
-        let save_res = if self.max_bytes == MAX_PIPELINE_CACHE_BYTES {
-            save_pipeline_cache_atomic(&self.path, &bytes)
-        } else {
-            save_pipeline_cache_atomic_with_cap(&self.path, &bytes, self.max_bytes)
-        };
-        drop(bytes);
-        if save_res.is_err() {
-            (self.warn_fn)("failed to save pipeline cache");
-        }
+        let rules = self.rules();
+        rules.persist(&bytes, &mut *self.diag_fn, &mut *self.warn_fn);
     }
 }
 

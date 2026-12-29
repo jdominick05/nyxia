@@ -500,6 +500,7 @@ pub(super) fn run_session_thread(
                             },
                         );
                         saver.set_init_info(cache_init_info);
+                        saver.start_checkpoints(Arc::clone(&vk_host));
                         Ok((
                             Arc::clone(&vk_host) as Arc<dyn HostGpu>,
                             Some(vk_host),
