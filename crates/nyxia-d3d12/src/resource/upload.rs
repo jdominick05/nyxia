@@ -1741,6 +1741,11 @@ impl UploadTracker {
                 skipped_clean,
                 largest_single_buffer_bytes,
             );
+            crate::frame_cost::add_upload_time(
+                clean_scan_us,
+                texture_prepare_us,
+                texture_staging_submit_us,
+            );
             flush_stats.record_subphase_us(
                 clean_scan_us,
                 texture_prepare_us,

@@ -26,6 +26,8 @@ pub(crate) const MAX_INFLIGHT_STAGING_BYTES: u64 = 256 * 1024 * 1024;
 /// Target staging buffer chunk size for batched `UploadTracker::flush_all_mapped` texture
 /// uploads (32 MiB). Textures whose staging footprint exceeds this size flush in their own chunk.
 pub(crate) const BATCH_STAGING_CHUNK_BYTES: u64 = 32 * 1024 * 1024;
+/// Submission flushes without a staging buffer being taken after which the pool is released.
+pub(crate) const POOL_IDLE_FLUSHES: u32 = 600;
 
 struct ReaperState {
     host: Option<Weak<dyn HostGpu>>,
@@ -39,6 +41,8 @@ struct ReaperState {
     max_inflight_bytes: u64,
     pooled_staging: VecDeque<(BufferId, u64)>,
     pooled_bytes: u64,
+    /// Flushes since a staging buffer was last taken.
+    idle_flushes: u32,
     closed: bool,
     is_drained: bool,
     wait_failed: bool,
@@ -58,6 +62,7 @@ impl Default for ReaperState {
             max_inflight_bytes: MAX_INFLIGHT_STAGING_BYTES,
             pooled_staging: VecDeque::new(),
             pooled_bytes: 0,
+            idle_flushes: 0,
             closed: false,
             is_drained: false,
             wait_failed: false,
@@ -202,6 +207,7 @@ impl XboxTextureStagingReaper {
     /// never block behind a concurrent background upload holding the reaper lock across
     /// `HostGpu::submit`. Skipping on `WouldBlock` is safe because the next flush or upload reaps.
     pub(crate) fn reap_completed(&self) {
+        self.release_idle_pool();
         let (host, fence) = {
             let st = match self.state.try_lock() {
                 Ok(guard) => guard,
@@ -221,6 +227,30 @@ impl XboxTextureStagingReaper {
         };
         if let Ok(cur_val) = host.fence_value(fence) {
             self.try_reap_up_to(host.as_ref(), cur_val);
+        }
+    }
+
+    /// Count a flush and destroy the pooled buffers once none was taken for
+    /// [`POOL_IDLE_FLUSHES`] of them. Pooled buffers have left the GPU.
+    fn release_idle_pool(&self) {
+        let (host, idle) = {
+            let mut st = match self.state.try_lock() {
+                Ok(guard) => guard,
+                Err(TryLockError::Poisoned(p)) => p.into_inner(),
+                Err(TryLockError::WouldBlock) => return,
+            };
+            st.idle_flushes = st.idle_flushes.saturating_add(1);
+            if st.closed || st.idle_flushes < POOL_IDLE_FLUSHES || st.pooled_staging.is_empty() {
+                return;
+            }
+            let Some(host) = st.host.as_ref().and_then(Weak::upgrade) else {
+                return;
+            };
+            st.pooled_bytes = 0;
+            (host, std::mem::take(&mut st.pooled_staging))
+        };
+        for (buffer, _) in idle {
+            host.destroy_buffer(buffer);
         }
     }
 
@@ -332,6 +362,7 @@ impl XboxTextureStagingReaper {
         let max_size = needed.saturating_mul(2);
         let pooled = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.idle_flushes = 0;
             if st.closed || st.is_drained {
                 None
             } else {

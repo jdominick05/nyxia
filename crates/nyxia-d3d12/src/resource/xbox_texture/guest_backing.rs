@@ -14,6 +14,8 @@ use gantry_host_api::resource::{
 };
 use gantry_host_api::{BufferId, GpuError, GpuResult, HostGpu, TextureId};
 
+use crate::frame_cost;
+
 use super::super::gfx10_swizzle::{
     DetileParams2d, DetileParams3d, covering_byte_range_2d, covering_byte_range_3d,
     detile_subresource_2d, detile_subresource_3d, subresource_has_nonzero_2d,
@@ -27,11 +29,14 @@ use super::batch::{PreparedTextureUpload, SubresourceStagingPlan};
 use super::layout::{XboxTextureLayout, has_any_nonzero_byte, lcm_u64};
 use super::staging::XboxTextureStagingReaper;
 use crate::exports::{GuestMemoryPin, GuestMemoryPinner, VirtualAllocationQueryCallback};
-use crate::mem_ledger::TrackedBytes;
+use crate::mem_ledger::{SpareBytes, TrackedBytes};
 use crate::types::{
     D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, DXGI_FORMAT,
     DXGI_FORMAT_B4G4R4A4_UNORM, dxgi_format_block_info, unpack_b4g4r4a4_to_b8g8r8a8,
 };
+
+/// Clean scans in a row after which a texture gives its spare snapshot buffer back.
+pub(crate) const SPARE_IDLE_SCANS: u32 = 32;
 
 /// Per-subresource raw tiled baseline tracking state.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,6 +122,8 @@ pub(crate) struct XboxTextureGuestBacking {
     tracked_states: Mutex<Vec<GpuResourceState>>,
     reaper: Arc<XboxTextureStagingReaper>,
     pub(in super::super) upload_state: Mutex<XboxTextureUploadState>,
+    /// The buffer the last linear snapshot or baseline left over, for the next snapshot.
+    spare: Mutex<Option<SpareBytes>>,
 }
 
 impl XboxTextureGuestBacking {
@@ -175,6 +182,7 @@ impl XboxTextureGuestBacking {
             tracked_states: Mutex::new(vec![initial_state; count]),
             reaper,
             upload_state: Mutex::new(XboxTextureUploadState::default()),
+            spare: Mutex::new(None),
         }
     }
 
@@ -192,6 +200,36 @@ impl XboxTextureGuestBacking {
     /// A zeroed retained CPU baseline counted on this backing's reaper.
     fn new_baseline(&self, len: usize) -> TrackedBytes {
         TrackedBytes::zeroed(len, self.reaper.baselines(), self.layout.is_tiled())
+    }
+
+    fn spare(&self) -> std::sync::MutexGuard<'_, Option<SpareBytes>> {
+        self.spare.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// An empty buffer of at least `len` bytes capacity: the spare one when it is large enough.
+    fn snapshot_buffer(&self, len: usize) -> Vec<u8> {
+        let spare = self.spare().take().map(SpareBytes::take);
+        match spare {
+            Some(buffer) if buffer.capacity() >= len => buffer,
+            _ => {
+                frame_cost::add_upload_fresh_buffer();
+                Vec::with_capacity(len)
+            }
+        }
+    }
+
+    /// Keep `buffer` for the next snapshot, within the device's limit.
+    fn recycle(&self, buffer: Vec<u8>) {
+        let mut spare = self.spare();
+        // Give the old one back first, so that it does not count against the limit.
+        *spare = None;
+        *spare = SpareBytes::keep(buffer, self.reaper.baselines());
+    }
+
+    /// Address of the spare snapshot buffer this texture holds.
+    #[cfg(test)]
+    pub(crate) fn spare_address(&self) -> Option<usize> {
+        self.spare().as_ref().map(SpareBytes::address)
     }
 
     /// Attach the owning [`super::super::UploadTracker`]'s dormant-reactivation flag.
@@ -315,11 +353,14 @@ impl XboxTextureGuestBacking {
     /// Record a completed clean dirty-subresource compare (saturating at `u32::MAX`).
     #[inline]
     pub(crate) fn record_clean_scan(&self) {
-        let _ =
+        let streak =
             self.clean_submit_streak
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |streak| {
                     streak.checked_add(1)
                 });
+        if streak.is_ok_and(|before| before + 1 >= SPARE_IDLE_SCANS) {
+            *self.spare() = None;
+        }
     }
 
     /// Reset the clean-scan streak so the backing remains on the hot every-submit scan path.
@@ -626,9 +667,13 @@ impl XboxTextureGuestBacking {
     ) -> PreparedSubresourceSnapshot {
         let sub = &self.layout.subresources[sub_idx];
         if !self.layout.is_tiled() {
+            // The one read of the guest bytes: staging and baseline both come from this copy.
+            let mut detiled = self.snapshot_buffer(sub.size);
+            detiled.extend_from_slice(&guest_bytes[sub.offset..sub.offset + sub.size]);
+            frame_cost::add_upload_snapshot_bytes(sub.size as u64);
             return PreparedSubresourceSnapshot {
                 sub_idx,
-                detiled: guest_bytes[sub.offset..sub.offset + sub.size].to_vec(),
+                detiled,
                 raw_tiled: RawTiledCapture::NotNeeded,
             };
         }
@@ -947,9 +992,15 @@ impl XboxTextureGuestBacking {
             if prev.len() != snap_len {
                 *prev = self.new_baseline(snap_len);
             }
-            for snap in snapshots {
+            for mut snap in snapshots {
                 let sub = &self.layout.subresources[snap.sub_idx];
-                prev[sub.offset..sub.offset + sub.size].copy_from_slice(&snap.detiled);
+                // A snapshot of the whole texture becomes the baseline as it is.
+                let whole = sub.offset == 0 && sub.size == snap_len;
+                if !(whole && prev.swap_data(&mut snap.detiled)) {
+                    prev[sub.offset..sub.offset + sub.size].copy_from_slice(&snap.detiled);
+                    frame_cost::add_upload_baseline_bytes(sub.size as u64);
+                }
+                self.recycle(snap.detiled);
                 total_guest_bytes = total_guest_bytes.saturating_add(sub.size as u64);
             }
             return total_guest_bytes;

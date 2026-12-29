@@ -1569,6 +1569,139 @@ mod tests {
     }
 
     #[test]
+    fn linear_uploads_stage_every_change_from_one_reused_copy() {
+        use super::super::xbox_texture::{POOL_IDLE_FLUSHES, SPARE_IDLE_SCANS};
+
+        let host = Arc::new(CountingHost::new());
+        let host_dyn: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+        let tracker = UploadTracker::with_host_and_dirty_page_tracker(&host_dyn, None);
+        let rd = D3D12_RESOURCE_DESC {
+            dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            alignment: 0,
+            width: 16,
+            height: 16,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let layout = compute_xbox_texture_layout(&rd).expect("linear layout");
+        let len = layout.total_size;
+        let (row, pitch) = (16 * 4usize, layout.subresources[0].row_pitch as usize);
+        let mut guest = vec![1u8; len];
+        let base = guest.as_mut_ptr() as usize;
+        let tex_id = host
+            .create_texture(&TextureDesc::texture_2d(
+                16,
+                16,
+                Format::R8G8B8A8Unorm,
+                TextureUsage {
+                    copy_dest: true,
+                    sampled: true,
+                    ..TextureUsage::NONE
+                },
+            ))
+            .unwrap();
+        let backing = Arc::new(XboxTextureGuestBacking::new_with_reaper(
+            base,
+            layout,
+            make_query_for_box(base, len),
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            Format::R8G8B8A8Unorm,
+            tex_id,
+            GpuResourceState::Common,
+            Arc::clone(tracker.staging_reaper()),
+        ));
+        let _res = new_resource_with_xbox_texture_backing(
+            Arc::clone(&host_dyn),
+            ResourceHandle::Texture {
+                id: tex_id,
+                format: Format::R8G8B8A8Unorm,
+            },
+            rd,
+            D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+            D3D12_HEAP_FLAG_NONE,
+            MemoryClass::Device,
+            base as u64,
+            &tracker,
+            Arc::clone(&backing),
+            Box::new(|| {}),
+        );
+        host.record_tex_copies.store(true, Ordering::Release);
+        // Flush and compare what reached the staging buffer with the guest's texels.
+        let uploaded = |guest: &[u8]| {
+            tracker.flush_all_mapped().unwrap();
+            let copies = host.take_recorded_tex_copies();
+            for copy in &copies {
+                for y in 0..16 {
+                    let at = y * copy.row_pitch as usize;
+                    assert_eq!(
+                        copy.bytes[at..at + row],
+                        guest[y * pitch..y * pitch + row],
+                        "row {y}"
+                    );
+                }
+            }
+            copies.len()
+        };
+        let baseline = || {
+            let state = backing.upload_state.lock().unwrap();
+            let bytes = state.last_flushed.as_ref().expect("baseline");
+            (bytes.as_ptr() as usize, bytes.to_vec())
+        };
+
+        assert_eq!(uploaded(&guest), 1);
+        for at in [0, len / 2, len - 1, 0] {
+            // A change, and the same byte changed back.
+            for _ in 0..2 {
+                guest[at] ^= 0x5a;
+                assert_eq!(uploaded(&guest), 1, "change at {at}");
+                assert_eq!(baseline().1, guest);
+                assert_eq!(uploaded(&guest), 0, "unchanged after {at}");
+            }
+        }
+
+        // The two buffers change places: no allocation and no second copy.
+        let (old_baseline, old_spare) = (baseline().0, backing.spare_address().expect("spare"));
+        guest[1] ^= 1;
+        assert_eq!(uploaded(&guest), 1);
+        assert_eq!(baseline().0, old_spare);
+        assert_eq!(backing.spare_address(), Some(old_baseline));
+        let baselines = Arc::clone(tracker.staging_reaper().baselines());
+        assert_eq!(baselines.spare_bytes(), len as u64);
+
+        // A failed submission keeps the change pending.
+        guest[2] ^= 1;
+        host.fail_next_submit.store(true, Ordering::Release);
+        assert!(tracker.flush_all_mapped().is_err());
+        host.take_recorded_tex_copies();
+        assert_eq!(uploaded(&guest), 1);
+
+        // Unchanged for a while: the spare goes, and the next change is still found.
+        for _ in 0..SPARE_IDLE_SCANS {
+            assert_eq!(uploaded(&guest), 0);
+        }
+        assert_eq!(backing.spare_address(), None);
+        assert_eq!(baselines.spare_bytes(), 0);
+        guest[3] ^= 1;
+        assert_eq!(uploaded(&guest), 1);
+
+        // So do the pooled staging buffers, later.
+        for _ in 0..POOL_IDLE_FLUSHES + 1 {
+            tracker.flush_all_mapped().unwrap();
+        }
+        assert_eq!(tracker.staging_reaper().pooled_staging_count(), 0);
+        assert!(!host.destroyed_buffers.lock().unwrap().is_empty());
+        guest[4] ^= 1;
+        assert_eq!(uploaded(&guest), 1);
+    }
+
+    #[test]
     fn batched_upload_emits_one_submit_invalidates_on_error_and_budgets_pending() {
         let host = Arc::new(CountingHost::new());
         let host_dyn: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
