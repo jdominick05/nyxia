@@ -560,6 +560,23 @@ pub(super) struct PhaseRootState {
 }
 
 impl PhaseRootState {
+    /// Whether setting a root signature with `parameters` is D3D12's redundant set, which keeps
+    /// every binding: a root signature is set, and it has the same parameters.
+    ///
+    /// Compared by content, because the desktop runtime returns one object for identical
+    /// serialized root signatures while every create call here returns a new one.
+    pub(super) fn is_same_signature(&self, parameters: &[RootParamMeta]) -> bool {
+        self.bound && self.params == parameters
+    }
+
+    /// Whether any root argument is bound.
+    pub(super) fn has_bindings(&self) -> bool {
+        !self.constants.is_empty()
+            || !self.descriptors.is_empty()
+            || !self.tables.is_empty()
+            || !self.unbound_tables.is_empty()
+    }
+
     pub(super) fn clear(&mut self) {
         self.bound = false;
         self.params.clear();
