@@ -1,6 +1,6 @@
 # Pinned Gantry & `gfx10-spv` Learnings
 
-Verified against pinned Gantry rev `7bbaf8d051c6fe749e9cf670c294fcac5098291c` (`Cargo.toml`/`Cargo.lock`). Re-verify entries whenever bumping the Gantry pin.
+Verified against pinned Gantry rev `221b6eeb10751c679110d069265811394ac230fa` (`Cargo.toml`/`Cargo.lock`). Re-verify entries whenever bumping the Gantry pin.
 
 ## Inspecting & Updating the Pin
 
