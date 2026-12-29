@@ -1,7 +1,8 @@
 use std::ffi::c_void;
-use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
+
+use nyxia_os::test_wait::{BoundedBarrier, BoundedGate};
 
 use super::*;
 use crate::com::S_OK;
@@ -919,16 +920,17 @@ fn two_thread_race_between_walk_demotion_and_concurrent_wake_never_loses_writes(
     assert_eq!(tracker.bucket_counts().hot_textures, 1);
     assert_eq!(tracker.bucket_counts().pending_hot, 1);
 
-    let gap = Arc::new(Barrier::new(2));
+    let gap = BoundedBarrier::new(2);
     *tracker.post_scan_gap.lock().unwrap() = Some(Arc::clone(&gap));
     std::thread::scope(|scope| {
+        let _abort = gap.abort_guard();
         let t_flush = Arc::clone(&tracker);
         let flusher = scope.spawn(move || {
             t_flush.flush_all_mapped().unwrap();
         });
         // Wait until the flusher finished Step 2 (pushing both streaks to 4) and paused right
         // before Step 3 (post-scan reclassify).
-        gap.wait();
+        gap.wait("flusher reached post-scan gap");
         let mut p1: *mut c_void = std::ptr::null_mut();
         let mut p2: *mut c_void = std::ptr::null_mut();
         assert_eq!(lin_res.state.inner.map(0, &mut p1), S_OK);
@@ -936,7 +938,7 @@ fn two_thread_race_between_walk_demotion_and_concurrent_wake_never_loses_writes(
         lin_guest[0..4].copy_from_slice(&[0xCA, 0xFE, 0xBA, 0xBE]);
         pend_guest[0..4].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
         // Release the flusher into Step 3.
-        gap.wait();
+        gap.wait("release flusher into post-scan reclassify");
         flusher.join().unwrap();
     });
 
@@ -975,12 +977,13 @@ fn two_thread_race_between_walk_demotion_and_concurrent_wake_never_loses_writes(
     let (shadow_res, shadow_id) = make_upload_buffer(Arc::clone(&host), &tracker, 512);
 
     let mut shadow_ptr: *mut c_void = std::ptr::null_mut();
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = BoundedGate::new();
     std::thread::scope(|scope| {
+        let _stop_on_unwind = stop.release_guard();
         let t_flush = Arc::clone(&tracker);
         let stop_flush = Arc::clone(&stop);
         let flusher = scope.spawn(move || {
-            while !stop_flush.load(Ordering::Acquire) {
+            while !stop_flush.is_released() {
                 t_flush.flush_all_mapped().unwrap();
             }
         });
@@ -1004,7 +1007,7 @@ fn two_thread_race_between_walk_demotion_and_concurrent_wake_never_loses_writes(
         // Leave both mapped at the end of the race so the next submission must observe both.
         assert_eq!(static_res.state.inner.map(0, &mut p), S_OK);
         assert_eq!(shadow_res.state.inner.map(0, &mut shadow_ptr), S_OK);
-        stop.store(true, Ordering::Release);
+        stop.release();
         flusher.join().unwrap();
     });
 

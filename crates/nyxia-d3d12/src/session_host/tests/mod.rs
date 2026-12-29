@@ -242,7 +242,11 @@ fn session_host_shutdown_no_quiesce_skips_wait_idle_and_does_not_deadlock() {
 
     let worker_session = Arc::clone(&session);
     let worker = std::thread::spawn(move || worker_session.wait_fence(FenceId::new(1, 0), 1, None));
-    entered_rx.recv().unwrap();
+    nyxia_os::test_wait::recv_timeout(
+        &entered_rx,
+        nyxia_os::test_wait::DEFAULT_TIMEOUT,
+        "worker entered wait_fence",
+    );
 
     // Must return immediately without blocking on the in-flight `wait_fence`.
     assert!(session.shutdown_quiesce(false));
@@ -1040,7 +1044,11 @@ fn in_flight_compiles_tracks_all_five_pipeline_sites_errors_and_concurrency() {
     impl GatedPipelineHost {
         fn gate(&self) -> GpuResult<()> {
             let _ = self.entered.send(());
-            let _ = self.release.lock().unwrap().recv();
+            let _ = self
+                .release
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .recv_timeout(nyxia_os::test_wait::DEFAULT_TIMEOUT);
             if self.panic_on_create.load(Ordering::Acquire) {
                 panic!("simulated pipeline creation panic");
             }
@@ -1424,7 +1432,11 @@ fn in_flight_compiles_tracks_all_five_pipeline_sites_errors_and_concurrency() {
     }
 
     for _ in 0..5 {
-        entered_rx.recv().unwrap();
+        nyxia_os::test_wait::recv_timeout(
+            &entered_rx,
+            nyxia_os::test_wait::DEFAULT_TIMEOUT,
+            "pipeline site entered host create",
+        );
     }
     assert_eq!(session.in_flight_compiles(), 5);
     assert_eq!(
@@ -1454,7 +1466,11 @@ fn in_flight_compiles_tracks_all_five_pipeline_sites_errors_and_concurrency() {
         subgroup_size: None,
     });
     assert!(err_res.is_err());
-    let _ = entered_rx.recv().unwrap();
+    nyxia_os::test_wait::recv_timeout(
+        &entered_rx,
+        nyxia_os::test_wait::DEFAULT_TIMEOUT,
+        "error-path create entered host",
+    );
     assert_eq!(session.in_flight_compiles(), 0);
     assert_eq!(
         session.pipeline_creations_counter().load(Ordering::Acquire),
@@ -1475,7 +1491,11 @@ fn in_flight_compiles_tracks_all_five_pipeline_sites_errors_and_concurrency() {
     })
     .join();
     assert!(panic_res.is_err());
-    let _ = entered_rx.recv().unwrap();
+    nyxia_os::test_wait::recv_timeout(
+        &entered_rx,
+        nyxia_os::test_wait::DEFAULT_TIMEOUT,
+        "panic-path create entered host",
+    );
     assert_eq!(session.in_flight_compiles(), 0);
 }
 

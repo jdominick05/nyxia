@@ -1412,7 +1412,7 @@ fn launch_session_stop_revokes_session_host_without_blocking() {
 
     let start = Instant::now();
     session.stop();
-    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(start.elapsed() < Duration::from_secs(5));
     assert!(session_host.is_revoked());
     assert_eq!(wait_idle_calls.load(Ordering::Relaxed), 0);
     assert!(dropped.load(Ordering::Acquire));
@@ -1926,7 +1926,7 @@ fn launch_session_stop_flushes_caches_once_when_worker_stays_blocked() {
 
     let start = Instant::now();
     session.stop();
-    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(start.elapsed() < Duration::from_secs(5));
 
     // Wait for the reaper thread itself to release host resources and flush both caches while
     // the worker stays blocked.

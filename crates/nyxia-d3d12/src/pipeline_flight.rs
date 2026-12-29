@@ -341,19 +341,20 @@ mod tests {
     #[test]
     fn leader_failure_reaches_waiters_and_panic_unblocks_them() {
         let map: Arc<SingleFlightMap<u32, u64>> = Arc::new(SingleFlightMap::new());
-        let gate = Arc::new(std::sync::Barrier::new(2));
+        let gate = nyxia_os::test_wait::BoundedBarrier::new(2);
+        let _abort = gate.abort_guard();
         let leader = {
             let map = Arc::clone(&map);
             let gate = Arc::clone(&gate);
             std::thread::spawn(move || {
                 map.get_or_materialize(3, || {
-                    gate.wait();
+                    gate.wait("single-flight leader entered create");
                     std::thread::sleep(Duration::from_millis(50));
                     Err(GpuError::Unsupported("subgroup size"))
                 })
             })
         };
-        gate.wait();
+        gate.wait("single-flight leader entered create");
         // The leader is inside `create` now; this caller joins its flight.
         let waited = map.get_or_materialize(3, || Ok(99));
         let led = leader.join().unwrap();
@@ -437,19 +438,20 @@ mod tests {
     #[test]
     fn leader_panic_is_not_latched_even_though_waiters_see_invalid_argument() {
         let map: Arc<SingleFlightMap<u32, u64>> = Arc::new(SingleFlightMap::new());
-        let gate = Arc::new(std::sync::Barrier::new(2));
+        let gate = nyxia_os::test_wait::BoundedBarrier::new(2);
+        let _abort = gate.abort_guard();
         let leader = {
             let map = Arc::clone(&map);
             let gate = Arc::clone(&gate);
             std::thread::spawn(move || {
                 let _ = map.get_or_materialize(8, || {
-                    gate.wait();
+                    gate.wait("single-flight panic leader entered create");
                     std::thread::sleep(Duration::from_millis(50));
                     panic!("boom")
                 });
             })
         };
-        gate.wait();
+        gate.wait("single-flight panic leader entered create");
         let waited = map.get_or_materialize(8, || Ok(80));
         assert!(leader.join().is_err());
         // The waiter either joined the panicking flight (synthesized InvalidArgument) or led a

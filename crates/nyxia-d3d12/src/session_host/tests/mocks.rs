@@ -374,7 +374,10 @@ impl HostGpu for CountingMockHost {
             let _ = entered.send(());
         }
         if let Some(release) = &self.wait_fence_release {
-            let _ = release.lock().unwrap().recv();
+            let _ = release
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .recv_timeout(nyxia_os::test_wait::DEFAULT_TIMEOUT);
         }
         Ok(())
     }

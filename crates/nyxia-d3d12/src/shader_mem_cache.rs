@@ -1911,6 +1911,7 @@ mod tests {
         assert_eq!(cache.misses(), 1);
         assert_eq!(cache.len(), 1);
 
+        let neg_before = cache.negative_hits();
         let neg_hit = cache.get_or_compile_with_translator(
             &bad_blob,
             ShaderStage::Fragment,
@@ -1923,7 +1924,7 @@ mod tests {
             neg_hit,
             Err(ShaderBridgeError::Unsupported("synthetic boom"))
         ));
-        assert_eq!(cache.negative_hits(), 1);
+        assert_eq!(cache.negative_hits(), neg_before + 1);
     }
 
     #[test]

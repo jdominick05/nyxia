@@ -1,9 +1,9 @@
 //! CPU-only MockHost tests for the eviction of inline textures that no descriptor refers to.
 
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use gantry_host_api::device::MemoryBudgetUsage;
+use nyxia_os::test_wait::{BoundedGate, DEFAULT_TIMEOUT};
 
 use super::*;
 use crate::device::descriptors::write_shader_descriptor;
@@ -301,18 +301,21 @@ fn descriptor_write_racing_an_idle_pass_keeps_its_texture() {
     let start = Instant::now();
     assert_eq!(f.pass(start), Some(0));
 
-    let (in_write_tx, in_write_rx) = mpsc::channel();
-    let (finish_tx, finish_rx) = mpsc::channel::<()>();
+    let in_write = BoundedGate::new();
+    let finish = BoundedGate::new();
+    let in_write_hook = Arc::clone(&in_write);
+    let finish_hook = Arc::clone(&finish);
     f.raw.set_write_hook(Box::new(move |_, _| {
-        in_write_tx.send(()).unwrap();
-        finish_rx.recv().unwrap();
+        in_write_hook.release();
+        let _ = finish_hook.wait_timeout(DEFAULT_TIMEOUT);
     }));
     f.raw.take_write_calls();
     let (state, heap, host) = (&f.dev.state, &f.heap, &f.host);
     std::thread::scope(|scope| {
+        let _release_writer = finish.release_guard();
         let writer =
             scope.spawn(move || write_shader_descriptor(state, heap, 2, Descriptor::Texture(view)));
-        in_write_rx.recv().unwrap();
+        in_write.wait("descriptor writer entered write hook");
         let pass = scope.spawn(move || {
             state.xbox_inline_textures.evict_idle_pass(
                 &**host,
@@ -326,7 +329,7 @@ fn descriptor_write_racing_an_idle_pass_keeps_its_texture() {
             !pass.is_finished(),
             "the pass waits for the descriptor write"
         );
-        finish_tx.send(()).unwrap();
+        finish.release();
         assert!(writer.join().unwrap());
         assert_eq!(pass.join().unwrap(), Some(0));
     });
