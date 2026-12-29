@@ -796,6 +796,7 @@ impl HostGpu for SessionHostGpu {
     }
 
     fn present(&self, swapchain: SwapchainId, image: AcquiredImage) -> GpuResult<PresentResult> {
+        let _cost = frame_cost::scope(Category::VkPresent);
         noting_device_loss(self.require_inner("present")?.present(swapchain, image))
     }
 
@@ -805,6 +806,7 @@ impl HostGpu for SessionHostGpu {
         width: u32,
         height: u32,
     ) -> GpuResult<SwapchainInfo> {
+        let _cost = frame_cost::scope(Category::PresentResize);
         self.require_inner("resize_swapchain")?
             .resize_swapchain(swapchain, width, height)
     }

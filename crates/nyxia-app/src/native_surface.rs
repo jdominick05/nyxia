@@ -142,11 +142,17 @@ impl NativePresentStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadbackGateInputs {
     pub has_native_presenter: bool,
+    /// `true` when the window owns a native presentation surface (`HWND`) awaiting or hosting a
+    /// Vulkan swapchain.
+    pub has_native_surface: bool,
     pub native_enabled_in_config: bool,
     pub capture_first_nonblack: bool,
     pub first_nonblack_seen: bool,
     pub frames_presented: u64,
     pub startup_compiling_pipelines: bool,
+    /// `true` while the guest runtime is still in `RuntimeState::Starting`, before the native
+    /// presenter has finished initializing or reported a fallback.
+    pub runtime_is_starting: bool,
     pub runtime_is_running_or_starting: bool,
     pub overlay_open: bool,
     pub perf_hud_visible: bool,
@@ -175,6 +181,38 @@ pub struct NativePresentDecision {
 #[must_use]
 pub const fn evaluate_native_present_gate(inputs: &ReadbackGateInputs) -> NativePresentDecision {
     if !inputs.has_native_presenter {
+        if inputs.runtime_is_starting
+            && inputs.runtime_is_running_or_starting
+            && inputs.has_native_surface
+            && inputs.fallback_reason.is_none()
+        {
+            if !inputs.native_enabled_in_config {
+                return NativePresentDecision {
+                    show_native_surface: false,
+                    hold_readback_guard: true,
+                    status: NativePresentStatus::FallbackDisabledByConfig,
+                };
+            }
+            if inputs.capture_first_nonblack && !inputs.first_nonblack_seen {
+                return NativePresentDecision {
+                    show_native_surface: false,
+                    hold_readback_guard: true,
+                    status: NativePresentStatus::ReadbackStartup,
+                };
+            }
+            if inputs.session_uses_cpu_upscaler {
+                return NativePresentDecision {
+                    show_native_surface: false,
+                    hold_readback_guard: true,
+                    status: NativePresentStatus::ReadbackUpscaler,
+                };
+            }
+            return NativePresentDecision {
+                show_native_surface: false,
+                hold_readback_guard: false,
+                status: NativePresentStatus::NativeStartup,
+            };
+        }
         let status = match inputs.fallback_reason {
             Some(reason) => reason,
             None => NativePresentStatus::FallbackNoWindowTarget,
@@ -953,11 +991,13 @@ mod tests {
     fn active_inputs() -> ReadbackGateInputs {
         ReadbackGateInputs {
             has_native_presenter: true,
+            has_native_surface: true,
             native_enabled_in_config: true,
             capture_first_nonblack: false,
             first_nonblack_seen: true,
             frames_presented: 2,
             startup_compiling_pipelines: false,
+            runtime_is_starting: false,
             runtime_is_running_or_starting: true,
             overlay_open: false,
             perf_hud_visible: false,
@@ -1429,6 +1469,85 @@ mod tests {
         assert_eq!(
             menu_screenshot.status,
             NativePresentStatus::ReadbackScreenshot
+        );
+    }
+
+    #[test]
+    fn gate_does_not_hold_readback_guard_while_starting_with_native_surface_and_no_fallback() {
+        let starting = ReadbackGateInputs {
+            has_native_presenter: false,
+            has_native_surface: true,
+            runtime_is_starting: true,
+            runtime_is_running_or_starting: true,
+            frames_presented: 0,
+            first_nonblack_seen: false,
+            fallback_reason: None,
+            ..active_inputs()
+        };
+        let d = evaluate_native_present_gate(&starting);
+        assert!(!d.show_native_surface);
+        assert!(!d.hold_readback_guard);
+        assert_eq!(d.status, NativePresentStatus::NativeStartup);
+
+        // Once a fallback reason is recorded during startup, arm readback immediately.
+        let failed = evaluate_native_present_gate(&ReadbackGateInputs {
+            fallback_reason: Some(NativePresentStatus::FallbackCreateFailed),
+            ..starting
+        });
+        assert!(!failed.show_native_surface);
+        assert!(failed.hold_readback_guard);
+        assert_eq!(failed.status, NativePresentStatus::FallbackCreateFailed);
+
+        // Without a native surface, readback is still held during startup.
+        let no_surface = evaluate_native_present_gate(&ReadbackGateInputs {
+            has_native_surface: false,
+            ..starting
+        });
+        assert!(!no_surface.show_native_surface);
+        assert!(no_surface.hold_readback_guard);
+        assert_eq!(
+            no_surface.status,
+            NativePresentStatus::FallbackNoWindowTarget
+        );
+
+        // Config opt-out, first-nonblack capture, and CPU upscaler still arm readback.
+        let disabled = evaluate_native_present_gate(&ReadbackGateInputs {
+            native_enabled_in_config: false,
+            ..starting
+        });
+        assert!(!disabled.show_native_surface);
+        assert!(disabled.hold_readback_guard);
+        assert_eq!(
+            disabled.status,
+            NativePresentStatus::FallbackDisabledByConfig
+        );
+
+        let capture = evaluate_native_present_gate(&ReadbackGateInputs {
+            capture_first_nonblack: true,
+            ..starting
+        });
+        assert!(!capture.show_native_surface);
+        assert!(capture.hold_readback_guard);
+        assert_eq!(capture.status, NativePresentStatus::ReadbackStartup);
+
+        let upscaler = evaluate_native_present_gate(&ReadbackGateInputs {
+            session_uses_cpu_upscaler: true,
+            ..starting
+        });
+        assert!(!upscaler.show_native_surface);
+        assert!(upscaler.hold_readback_guard);
+        assert_eq!(upscaler.status, NativePresentStatus::ReadbackUpscaler);
+
+        // Once no longer starting, a still-absent presenter falls back to readback.
+        let running_without_presenter = evaluate_native_present_gate(&ReadbackGateInputs {
+            runtime_is_starting: false,
+            ..starting
+        });
+        assert!(!running_without_presenter.show_native_surface);
+        assert!(running_without_presenter.hold_readback_guard);
+        assert_eq!(
+            running_without_presenter.status,
+            NativePresentStatus::FallbackNoWindowTarget
         );
     }
 }

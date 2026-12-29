@@ -912,3 +912,341 @@ fn spans_whose_results_cannot_be_copied_out_are_counted_as_lost() {
     assert!(line.contains("lost_spans=3"), "{line}");
     timer.destroy(&*host);
 }
+
+#[test]
+fn present_subscopes_are_exclusive_preserve_the_sum_and_appear_in_the_log_line() {
+    let _on = enabled_session(false);
+    let mut session = Session::new();
+    close(&mut session);
+    let sub_categories = [
+        Category::PresentLock,
+        Category::PresentAcquire,
+        Category::PresentResize,
+        Category::PresentOverlay,
+        Category::PresentRecord,
+        Category::PresentTimestamps,
+        Category::VkPresent,
+        Category::PresentSink,
+        Category::PresentPacer,
+    ];
+    {
+        let _present = scope(Category::Present);
+        pause();
+        for cat in sub_categories {
+            let _inner = scope(cat);
+            pause();
+        }
+    }
+    let frame = close(&mut session).expect("slow");
+    assert_adds_up(&frame);
+    let child_sum: f64 = sub_categories.iter().map(|&c| ms(&frame, c)).sum();
+    assert!(ms(&frame, Category::Present) >= 4.0);
+    assert!(
+        ms(&frame, Category::Present) <= frame.ms - child_sum + 0.5,
+        "nested present scopes must be subtracted from Category::Present"
+    );
+    let line = format_slow_frame(&frame);
+    assert_eq!(line.lines().count(), 1, "{line}");
+    assert!(line.contains(" present="), "{line}");
+    for cat in sub_categories {
+        assert!(ms(&frame, cat) >= 4.0, "{}", cat.name());
+        assert!(
+            line.contains(&format!(" {}=", cat.name())),
+            "missing {} in {line}",
+            cat.name()
+        );
+    }
+}
+
+#[test]
+fn native_present_charges_resize_overlay_record_timestamps_and_vk_present() {
+    use gantry_host_api::command::ScissorRect;
+    use gantry_host_api::resource::{
+        Format, MemoryClass, ResourceState, TextureDesc, TextureUsage,
+    };
+    use gantry_host_api::swapchain::{PresentMode, SurfaceTarget};
+
+    use crate::native_present::tests::harness::StubSwapchainHost;
+    use crate::native_present::{
+        NativeSwapchainPresenter, OverlayAtlasUpdate, OverlayMeshDraw, OverlayMeshFrame,
+        OverlayTextureId, OverlayVertex,
+    };
+
+    let _on = enabled_session(false);
+    let stub = StubSwapchainHost::with_timestamps(true, true, 1_000_000_000);
+    let session_host: Arc<dyn HostGpu> = Arc::new(crate::SessionHostGpu::new(
+        Arc::clone(&stub) as Arc<dyn HostGpu>
+    ));
+    let src = session_host
+        .create_texture(
+            &TextureDesc::texture_2d(
+                640,
+                360,
+                Format::B8G8R8A8Unorm,
+                TextureUsage {
+                    sampled: true,
+                    render_target: true,
+                    copy_source: true,
+                    ..TextureUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Device)
+            .starting_in(ResourceState::Common),
+        )
+        .expect("src texture");
+    let presenter = NativeSwapchainPresenter::new(
+        Arc::clone(&session_host),
+        SurfaceTarget::win32(0x1000, 0x2000),
+        1280,
+        720,
+        PresentMode::Mailbox,
+    )
+    .expect("presenter");
+
+    // Warmup frame leaves a completed timestamp slot ready for the measured frame to harvest.
+    stub.push_timestamp_pair(1_000_000, 2_000_000);
+    presenter
+        .present_texture(src, 640, 360, Format::B8G8R8A8Unorm, ResourceState::Common)
+        .expect("warmup present");
+
+    presenter.request_resize(640, 360);
+    presenter.enqueue_overlay_atlas_updates(vec![OverlayAtlasUpdate::SetFull {
+        id: OverlayTextureId(1),
+        width: 2,
+        height: 2,
+        rgba8: vec![255u8; 16].into(),
+    }]);
+    presenter.set_overlay_mesh_frame(Some(OverlayMeshFrame {
+        generation: 1,
+        screen_size_points: [640.0, 360.0],
+        vertices: vec![
+            OverlayVertex {
+                pos: [0.0, 0.0],
+                uv: [0.0, 0.0],
+                color: [255; 4],
+            },
+            OverlayVertex {
+                pos: [10.0, 0.0],
+                uv: [1.0, 0.0],
+                color: [255; 4],
+            },
+            OverlayVertex {
+                pos: [0.0, 10.0],
+                uv: [0.0, 1.0],
+                color: [255; 4],
+            },
+        ]
+        .into(),
+        indices: vec![0u32, 1, 2].into(),
+        draws: vec![OverlayMeshDraw {
+            texture_id: OverlayTextureId(1),
+            scissor: ScissorRect {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 360,
+            },
+            first_index: 0,
+            index_count: 3,
+            base_vertex: 0,
+        }]
+        .into(),
+    }));
+
+    stub.resize_delay_ms.store(12, Ordering::Release);
+    stub.map_readback_delay_ms.store(12, Ordering::Release);
+    stub.map_upload_delay_ms.store(12, Ordering::Release);
+    stub.copy_texture_delay_ms.store(12, Ordering::Release);
+    stub.present_delay_ms.store(12, Ordering::Release);
+
+    let mut session = Session::new();
+    close(&mut session);
+    {
+        let _present = scope(Category::Present);
+        presenter
+            .present_texture(src, 640, 360, Format::B8G8R8A8Unorm, ResourceState::Common)
+            .expect("measured present");
+    }
+    let frame = close(&mut session).expect("slow");
+
+    stub.resize_delay_ms.store(0, Ordering::Release);
+    stub.map_readback_delay_ms.store(0, Ordering::Release);
+    stub.map_upload_delay_ms.store(0, Ordering::Release);
+    stub.copy_texture_delay_ms.store(0, Ordering::Release);
+    stub.present_delay_ms.store(0, Ordering::Release);
+    drop(presenter);
+
+    assert_adds_up(&frame);
+    let expected = [
+        Category::PresentResize,
+        Category::PresentTimestamps,
+        Category::PresentOverlay,
+        Category::PresentRecord,
+        Category::VkPresent,
+    ];
+    let child_sum: f64 = expected.iter().map(|&c| ms(&frame, c)).sum();
+    for cat in expected {
+        assert!(ms(&frame, cat) >= 8.0, "{} in {frame:?}", cat.name());
+    }
+    assert!(
+        ms(&frame, Category::Present) <= frame.ms - child_sum + 0.5,
+        "nested present work leaked into residual present: {frame:?}"
+    );
+    let line = format_slow_frame(&frame);
+    for cat in expected {
+        assert!(
+            line.contains(&format!(" {}=", cat.name())),
+            "missing {} in {line}",
+            cat.name()
+        );
+    }
+}
+
+#[test]
+fn waiting_for_the_presenter_lock_is_charged_to_present_lock() {
+    use gantry_host_api::resource::{
+        Format, MemoryClass, ResourceState, TextureDesc, TextureUsage,
+    };
+    use gantry_host_api::swapchain::{PresentMode, SurfaceTarget};
+
+    use crate::native_present::NativeSwapchainPresenter;
+    use crate::native_present::tests::harness::StubSwapchainHost;
+
+    let _on = enabled_session(false);
+    let stub = StubSwapchainHost::new(true);
+    let session_host: Arc<dyn HostGpu> = Arc::new(crate::SessionHostGpu::new(
+        Arc::clone(&stub) as Arc<dyn HostGpu>
+    ));
+    let src = session_host
+        .create_texture(
+            &TextureDesc::texture_2d(
+                640,
+                360,
+                Format::B8G8R8A8Unorm,
+                TextureUsage {
+                    sampled: true,
+                    render_target: true,
+                    copy_source: true,
+                    ..TextureUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Device)
+            .starting_in(ResourceState::Common),
+        )
+        .expect("src texture");
+    let presenter = Arc::new(
+        NativeSwapchainPresenter::new(
+            Arc::clone(&session_host),
+            SurfaceTarget::win32(0x1000, 0x2000),
+            640,
+            360,
+            PresentMode::Mailbox,
+        )
+        .expect("presenter"),
+    );
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    *stub
+        .present_entered
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(entered_tx);
+    stub.present_delay_ms.store(60, Ordering::Release);
+
+    let mut session = Session::new();
+    close(&mut session);
+    let worker = {
+        let presenter = Arc::clone(&presenter);
+        std::thread::spawn(move || {
+            presenter.represent_last_frame().expect("represent");
+        })
+    };
+    entered_rx
+        .recv()
+        .expect("worker entered present holding presenter lock");
+    stub.present_delay_ms.store(0, Ordering::Release);
+    {
+        let _present = scope(Category::Present);
+        presenter
+            .present_texture(src, 640, 360, Format::B8G8R8A8Unorm, ResourceState::Common)
+            .expect("present");
+    }
+    worker.join().expect("worker");
+    let frame = close(&mut session).expect("slow");
+    assert_adds_up(&frame);
+    assert!(
+        ms(&frame, Category::PresentLock) >= 20.0,
+        "expected presenter lock wait: {frame:?}"
+    );
+    assert!(
+        frame.other[Category::VkPresent as usize] >= 40.0,
+        "expected worker HostGpu::present in other_threads: {frame:?}"
+    );
+    assert!(
+        ms(&frame, Category::Present) <= frame.ms - ms(&frame, Category::PresentLock) + 0.5,
+        "lock wait must not remain in residual present: {frame:?}"
+    );
+    let line = format_slow_frame(&frame);
+    assert!(line.contains(" present_lock="), "{line}");
+    assert!(line.contains(" vk_present="), "{line}");
+}
+
+#[test]
+fn frame_sink_and_pacer_notifications_are_charged_to_their_categories() {
+    use crate::dxgi::FrameSink;
+    use crate::frame_pacer::{FramePacer, PacerClock};
+
+    struct StepClock(AtomicU64);
+
+    impl PacerClock for StepClock {
+        fn now_us(&self) -> u64 {
+            self.0.load(Ordering::Acquire)
+        }
+
+        fn sleep(&self, duration: Duration) {
+            let us = u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
+            self.0.fetch_add(us, Ordering::AcqRel);
+        }
+
+        fn uses_real_condvar(&self) -> bool {
+            false
+        }
+
+        fn supports_background_timer(&self) -> bool {
+            false
+        }
+    }
+
+    let _on = enabled_session(false);
+    let sink = FrameSink::new();
+    sink.set_present_observer(Some(Arc::new(|_, _| sleep(Duration::from_millis(12)))));
+
+    let clock = Arc::new(StepClock(AtomicU64::new(100)));
+    let pacer = FramePacer::with_clock(
+        Arc::clone(&clock) as Arc<dyn PacerClock>,
+        Some(Arc::new(|_| sleep(Duration::from_millis(12)))),
+    );
+    pacer.schedule_frame_event_for(0, 10, 0x1234);
+    clock.0.store(200, Ordering::Release);
+
+    let mut session = Session::new();
+    close(&mut session);
+    {
+        let _present = scope(Category::Present);
+        sink.advance_without_readback();
+    }
+    pacer.record_present(1);
+    let frame = close(&mut session).expect("slow");
+
+    assert_adds_up(&frame);
+    assert!(ms(&frame, Category::PresentSink) >= 8.0, "{frame:?}");
+    assert!(ms(&frame, Category::PresentPacer) >= 8.0, "{frame:?}");
+    assert!(
+        ms(&frame, Category::Present)
+            <= frame.ms - ms(&frame, Category::PresentSink) - ms(&frame, Category::PresentPacer)
+                + 0.5,
+        "sink and pacer notifications must not remain in residual present: {frame:?}"
+    );
+    let line = format_slow_frame(&frame);
+    assert!(line.contains(" present_sink="), "{line}");
+    assert!(line.contains(" present_pacer="), "{line}");
+}

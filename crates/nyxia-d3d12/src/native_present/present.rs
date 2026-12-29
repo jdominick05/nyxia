@@ -19,6 +19,8 @@ use gantry_host_api::{
     TextureId, TextureViewId,
 };
 
+use crate::frame_cost::{self, Category};
+
 use super::mesh_overlay::PreparedMeshOverlayFrame;
 use super::shaders::{BlitPipelineState, CachedSrcView, StagingBlitTexture};
 use super::swapchain::{TIMESTAMP_QUERIES_PER_SLOT, TimestampRecordSlot};
@@ -167,21 +169,26 @@ impl NativeSwapchainPresenter {
             }
         };
 
-        if let Some(ref mut mesh_overlay) = inner.mesh_overlay {
-            mesh_overlay.reap_retired(&self.host);
-        }
+        let mesh_frame = {
+            let _overlay = frame_cost::scope(Category::PresentOverlay);
+            if let Some(ref mut mesh_overlay) = inner.mesh_overlay {
+                mesh_overlay.reap_retired(&self.host);
+            }
 
-        let mesh_frame = self
-            .overlay_mesh_staging
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
+            self.overlay_mesh_staging
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        };
 
-        let acquired_slot = match inner.cmd_ring.acquire(&self.host) {
-            Ok(slot) => slot,
-            Err(err) => {
-                inner.needs_resize = true;
-                return Err(err);
+        let acquired_slot = {
+            let _record = frame_cost::scope(Category::PresentRecord);
+            match inner.cmd_ring.acquire(&self.host) {
+                Ok(slot) => slot,
+                Err(err) => {
+                    inner.needs_resize = true;
+                    return Err(err);
+                }
             }
         };
         self.harvest_completed_timestamps(&mut inner);
@@ -208,66 +215,71 @@ impl NativeSwapchainPresenter {
                 .then_some((rf.texture, rf.state))
         });
 
-        let record_result = if let Some((ret_tex, ret_state)) = retained_src {
-            let direct_dst_view = if prepared_overlays
-                .as_ref()
-                .is_some_and(PreparedMeshOverlayFrame::has_draws)
-            {
-                match self.get_or_create_swapchain_view(&mut inner, acquired.texture, dst_fmt) {
-                    Ok(view) => Some(view),
-                    Err(err) => {
+        let record_result = {
+            let _record = frame_cost::scope(Category::PresentRecord);
+            if let Some((ret_tex, ret_state)) = retained_src {
+                let direct_dst_view = if prepared_overlays
+                    .as_ref()
+                    .is_some_and(PreparedMeshOverlayFrame::has_draws)
+                {
+                    match self.get_or_create_swapchain_view(&mut inner, acquired.texture, dst_fmt) {
+                        Ok(view) => Some(view),
+                        Err(err) => {
+                            self.mark_overlay_work_failed(
+                                &mut inner,
+                                prepared_overlays.take(),
+                                "swapchain view",
+                                &err,
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                match self.record_direct_copy(
+                    cmd_list,
+                    None,
+                    ret_tex,
+                    dst_w,
+                    dst_h,
+                    ret_state,
+                    acquired.texture,
+                    direct_dst_view,
+                    prepared_overlays.as_ref(),
+                    None,
+                ) {
+                    Ok(()) => Ok(()),
+                    Err(RecordError::Overlay(err)) => {
+                        let _ = self.host.reset_command_list(cmd_list);
                         self.mark_overlay_work_failed(
                             &mut inner,
                             prepared_overlays.take(),
-                            "swapchain view",
+                            "record",
                             &err,
                         );
-                        None
+                        self.record_direct_copy(
+                            cmd_list,
+                            None,
+                            ret_tex,
+                            dst_w,
+                            dst_h,
+                            ret_state,
+                            acquired.texture,
+                            None,
+                            None,
+                            None,
+                        )
+                        .map_err(RecordError::into_gpu_error)
                     }
+                    Err(RecordError::Guest(err)) => Err(err),
                 }
             } else {
-                None
-            };
-            match self.record_direct_copy(
-                cmd_list,
-                None,
-                ret_tex,
-                dst_w,
-                dst_h,
-                ret_state,
-                acquired.texture,
-                direct_dst_view,
-                prepared_overlays.as_ref(),
-                None,
-            ) {
-                Ok(()) => Ok(()),
-                Err(RecordError::Overlay(err)) => {
-                    let _ = self.host.reset_command_list(cmd_list);
-                    self.mark_overlay_work_failed(
-                        &mut inner,
-                        prepared_overlays.take(),
-                        "record",
-                        &err,
-                    );
-                    self.record_direct_copy(
-                        cmd_list,
-                        None,
-                        ret_tex,
-                        dst_w,
-                        dst_h,
-                        ret_state,
-                        acquired.texture,
-                        None,
-                        None,
-                        None,
-                    )
-                    .map_err(RecordError::into_gpu_error)
-                }
-                Err(RecordError::Guest(err)) => Err(err),
-            }
-        } else {
-            let dst_view =
-                match self.get_or_create_swapchain_view(&mut inner, acquired.texture, dst_fmt) {
+                let dst_view = match self.get_or_create_swapchain_view(
+                    &mut inner,
+                    acquired.texture,
+                    dst_fmt,
+                ) {
                     Ok(view) => view,
                     Err(err) => {
                         self.discard_prepared_overlay_work(&mut inner, prepared_overlays.take());
@@ -276,25 +288,26 @@ impl NativeSwapchainPresenter {
                         return Err(err);
                     }
                 };
-            match self.record_clear_and_overlays(
-                cmd_list,
-                acquired.texture,
-                dst_view,
-                prepared_overlays.as_ref(),
-            ) {
-                Ok(()) => Ok(()),
-                Err(RecordError::Overlay(err)) => {
-                    let _ = self.host.reset_command_list(cmd_list);
-                    self.mark_overlay_work_failed(
-                        &mut inner,
-                        prepared_overlays.take(),
-                        "record",
-                        &err,
-                    );
-                    self.record_clear_and_overlays(cmd_list, acquired.texture, dst_view, None)
-                        .map_err(RecordError::into_gpu_error)
+                match self.record_clear_and_overlays(
+                    cmd_list,
+                    acquired.texture,
+                    dst_view,
+                    prepared_overlays.as_ref(),
+                ) {
+                    Ok(()) => Ok(()),
+                    Err(RecordError::Overlay(err)) => {
+                        let _ = self.host.reset_command_list(cmd_list);
+                        self.mark_overlay_work_failed(
+                            &mut inner,
+                            prepared_overlays.take(),
+                            "record",
+                            &err,
+                        );
+                        self.record_clear_and_overlays(cmd_list, acquired.texture, dst_view, None)
+                            .map_err(RecordError::into_gpu_error)
+                    }
+                    Err(RecordError::Guest(err)) => Err(err),
                 }
-                Err(RecordError::Guest(err)) => Err(err),
             }
         };
 
@@ -392,6 +405,7 @@ impl NativeSwapchainPresenter {
         height: u32,
         format: Format,
     ) -> Option<RetainedCopyTarget> {
+        let _overlay = frame_cost::scope(Category::PresentOverlay);
         if let Some(ref rf) = inner.retained_frame {
             if rf.width == width && rf.height == height && rf.format == format {
                 return Some(RetainedCopyTarget {
@@ -444,7 +458,10 @@ impl NativeSwapchainPresenter {
                 "presented texture dimensions must be non-zero",
             ));
         }
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut inner = {
+            let _lock = frame_cost::scope(Category::PresentLock);
+            self.inner.lock().unwrap_or_else(|p| p.into_inner())
+        };
 
         let Some(acquired) = self.acquire_swapchain_image_locked(&mut inner)? else {
             return Ok((
@@ -479,21 +496,26 @@ impl NativeSwapchainPresenter {
             && dst_desc.usage.copy_dest;
 
         // Reap any retired overlay textures/views/buffers whose fences have completed.
-        if let Some(ref mut mesh_overlay) = inner.mesh_overlay {
-            mesh_overlay.reap_retired(&self.host);
-        }
+        let mesh_frame = {
+            let _overlay = frame_cost::scope(Category::PresentOverlay);
+            if let Some(ref mut mesh_overlay) = inner.mesh_overlay {
+                mesh_overlay.reap_retired(&self.host);
+            }
 
-        let mesh_frame = self
-            .overlay_mesh_staging
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
+            self.overlay_mesh_staging
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        };
 
-        let acquired_slot = match inner.cmd_ring.acquire(&self.host) {
-            Ok(slot) => slot,
-            Err(err) => {
-                inner.needs_resize = true;
-                return Err(err);
+        let acquired_slot = {
+            let _record = frame_cost::scope(Category::PresentRecord);
+            match inner.cmd_ring.acquire(&self.host) {
+                Ok(slot) => slot,
+                Err(err) => {
+                    inner.needs_resize = true;
+                    return Err(err);
+                }
             }
         };
         // Harvest any retired timestamp ring slots (including the newly acquired ring slot before
@@ -530,114 +552,117 @@ impl NativeSwapchainPresenter {
         };
         let mut retained_copied = retained_target.is_some();
 
-        let record_result = if use_direct_copy {
-            let direct_dst_view = if prepared_overlays
-                .as_ref()
-                .is_some_and(PreparedMeshOverlayFrame::has_draws)
-            {
-                match self.get_or_create_swapchain_view(&mut inner, acquired.texture, dst_fmt) {
-                    Ok(view) => Some(view),
-                    Err(err) => {
+        let record_result = {
+            let _record = frame_cost::scope(Category::PresentRecord);
+            if use_direct_copy {
+                let direct_dst_view = if prepared_overlays
+                    .as_ref()
+                    .is_some_and(PreparedMeshOverlayFrame::has_draws)
+                {
+                    match self.get_or_create_swapchain_view(&mut inner, acquired.texture, dst_fmt) {
+                        Ok(view) => Some(view),
+                        Err(err) => {
+                            self.mark_overlay_work_failed(
+                                &mut inner,
+                                prepared_overlays.take(),
+                                "swapchain view",
+                                &err,
+                            );
+                            retained_copied = false;
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let direct_retained = if direct_dst_view.is_some() {
+                    retained_target
+                } else {
+                    retained_copied = false;
+                    None
+                };
+                match self.record_direct_copy(
+                    cmd_list,
+                    ts_slot,
+                    src_tex,
+                    src_w,
+                    src_h,
+                    src_state,
+                    acquired.texture,
+                    direct_dst_view,
+                    prepared_overlays.as_ref(),
+                    direct_retained,
+                ) {
+                    Ok(()) => Ok(()),
+                    Err(RecordError::Overlay(err)) => {
+                        let _ = self.host.reset_command_list(cmd_list);
                         self.mark_overlay_work_failed(
                             &mut inner,
                             prepared_overlays.take(),
-                            "swapchain view",
+                            "record",
                             &err,
                         );
                         retained_copied = false;
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-            let direct_retained = if direct_dst_view.is_some() {
-                retained_target
-            } else {
-                retained_copied = false;
-                None
-            };
-            match self.record_direct_copy(
-                cmd_list,
-                ts_slot,
-                src_tex,
-                src_w,
-                src_h,
-                src_state,
-                acquired.texture,
-                direct_dst_view,
-                prepared_overlays.as_ref(),
-                direct_retained,
-            ) {
-                Ok(()) => Ok(()),
-                Err(RecordError::Overlay(err)) => {
-                    let _ = self.host.reset_command_list(cmd_list);
-                    self.mark_overlay_work_failed(
-                        &mut inner,
-                        prepared_overlays.take(),
-                        "record",
-                        &err,
-                    );
-                    retained_copied = false;
-                    self.record_direct_copy(
-                        cmd_list,
-                        ts_slot,
-                        src_tex,
-                        src_w,
-                        src_h,
-                        src_state,
-                        acquired.texture,
-                        None,
-                        None,
-                        None,
-                    )
-                    .map_err(RecordError::into_gpu_error)
-                }
-                Err(RecordError::Guest(err)) => Err(err),
-            }
-        } else {
-            let prepared_blit = match self.prepare_blit(
-                &mut inner,
-                src_tex,
-                src_w,
-                src_h,
-                src_fmt,
-                src_desc.usage,
-                src_state,
-                acquired.texture,
-                dst_w,
-                dst_h,
-                dst_fmt,
-            ) {
-                Ok(b) => b,
-                Err(err) => {
-                    self.discard_prepared_overlay_work(&mut inner, prepared_overlays.take());
-                    inner.cmd_ring.abort(&self.host, acquired_slot);
-                    inner.needs_resize = true;
-                    return Err(err);
-                }
-            };
-            match self.record_blit(
-                cmd_list,
-                ts_slot,
-                &prepared_blit,
-                prepared_overlays.as_ref(),
-                retained_target,
-            ) {
-                Ok(()) => Ok(()),
-                Err(RecordError::Overlay(err)) => {
-                    let _ = self.host.reset_command_list(cmd_list);
-                    self.mark_overlay_work_failed(
-                        &mut inner,
-                        prepared_overlays.take(),
-                        "record",
-                        &err,
-                    );
-                    retained_copied = false;
-                    self.record_blit(cmd_list, ts_slot, &prepared_blit, None, None)
+                        self.record_direct_copy(
+                            cmd_list,
+                            ts_slot,
+                            src_tex,
+                            src_w,
+                            src_h,
+                            src_state,
+                            acquired.texture,
+                            None,
+                            None,
+                            None,
+                        )
                         .map_err(RecordError::into_gpu_error)
+                    }
+                    Err(RecordError::Guest(err)) => Err(err),
                 }
-                Err(RecordError::Guest(err)) => Err(err),
+            } else {
+                let prepared_blit = match self.prepare_blit(
+                    &mut inner,
+                    src_tex,
+                    src_w,
+                    src_h,
+                    src_fmt,
+                    src_desc.usage,
+                    src_state,
+                    acquired.texture,
+                    dst_w,
+                    dst_h,
+                    dst_fmt,
+                ) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        self.discard_prepared_overlay_work(&mut inner, prepared_overlays.take());
+                        inner.cmd_ring.abort(&self.host, acquired_slot);
+                        inner.needs_resize = true;
+                        return Err(err);
+                    }
+                };
+                match self.record_blit(
+                    cmd_list,
+                    ts_slot,
+                    &prepared_blit,
+                    prepared_overlays.as_ref(),
+                    retained_target,
+                ) {
+                    Ok(()) => Ok(()),
+                    Err(RecordError::Overlay(err)) => {
+                        let _ = self.host.reset_command_list(cmd_list);
+                        self.mark_overlay_work_failed(
+                            &mut inner,
+                            prepared_overlays.take(),
+                            "record",
+                            &err,
+                        );
+                        retained_copied = false;
+                        self.record_blit(cmd_list, ts_slot, &prepared_blit, None, None)
+                            .map_err(RecordError::into_gpu_error)
+                    }
+                    Err(RecordError::Guest(err)) => Err(err),
+                }
             }
         };
 
@@ -708,6 +733,7 @@ impl NativeSwapchainPresenter {
         dst_h: u32,
         dst_fmt: Format,
     ) -> Option<PreparedMeshOverlayFrame> {
+        let _overlay = frame_cost::scope(Category::PresentOverlay);
         if let Some(frame) = mesh_frame {
             return self.prepare_mesh_overlays(inner, frame, ring_index, dst_w, dst_h, dst_fmt);
         }
@@ -720,6 +746,7 @@ impl NativeSwapchainPresenter {
         inner: &mut PresenterInner,
         prepared: Option<PreparedMeshOverlayFrame>,
     ) {
+        let _overlay = frame_cost::scope(Category::PresentOverlay);
         self.discard_prepared_mesh_overlays(inner, prepared);
     }
 
@@ -741,6 +768,7 @@ impl NativeSwapchainPresenter {
         fence: FenceId,
         signal_value: u64,
     ) {
+        let _overlay = frame_cost::scope(Category::PresentOverlay);
         self.commit_prepared_mesh_overlays(inner, prepared, fence, signal_value);
     }
 

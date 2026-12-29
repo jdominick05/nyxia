@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use gantry_host_api::command::{
@@ -53,7 +53,7 @@ pub(super) enum RecordedCmdEvent {
 }
 
 /// Test stub wrapping [`MockHost`] with a working single-plane swapchain and call counters.
-pub(super) struct StubSwapchainHost {
+pub(crate) struct StubSwapchainHost {
     mock: MockHost,
     features: Features,
     pub(super) state: Mutex<StubState>,
@@ -106,6 +106,12 @@ pub(super) struct StubSwapchainHost {
     pub(super) recorded_blend_states: Mutex<Vec<BlendState>>,
     pub(super) recorded_viewports: Mutex<Vec<Viewport>>,
     pub(super) recorded_scissors: Mutex<Vec<ScissorRect>>,
+    pub(crate) present_delay_ms: AtomicU64,
+    pub(crate) resize_delay_ms: AtomicU64,
+    pub(crate) copy_texture_delay_ms: AtomicU64,
+    pub(crate) map_upload_delay_ms: AtomicU64,
+    pub(crate) map_readback_delay_ms: AtomicU64,
+    pub(crate) present_entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
 }
 
 struct StubSwapchain {
@@ -129,11 +135,11 @@ pub(super) struct StubState {
 }
 
 impl StubSwapchainHost {
-    pub(super) fn new(single_plane_swapchain: bool) -> Arc<Self> {
+    pub(crate) fn new(single_plane_swapchain: bool) -> Arc<Self> {
         Self::with_timestamps(single_plane_swapchain, false, 0)
     }
 
-    pub(super) fn with_timestamps(
+    pub(crate) fn with_timestamps(
         single_plane_swapchain: bool,
         timestamps: bool,
         timestamp_frequency: u64,
@@ -205,7 +211,21 @@ impl StubSwapchainHost {
             recorded_blend_states: Mutex::new(Vec::new()),
             recorded_viewports: Mutex::new(Vec::new()),
             recorded_scissors: Mutex::new(Vec::new()),
+            present_delay_ms: AtomicU64::new(0),
+            resize_delay_ms: AtomicU64::new(0),
+            copy_texture_delay_ms: AtomicU64::new(0),
+            map_upload_delay_ms: AtomicU64::new(0),
+            map_readback_delay_ms: AtomicU64::new(0),
+            present_entered: Mutex::new(None),
         })
+    }
+
+    pub(crate) fn push_timestamp_pair(&self, start: u64, end: u64) {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pending_timestamp_pairs
+            .push_back((start, end));
     }
 
     fn create_sc_images(
@@ -287,6 +307,20 @@ impl HostGpu for StubSwapchainHost {
         size: u64,
     ) -> GpuResult<gantry_host_api::resource::MappedRange<'_>> {
         self.map_calls.fetch_add(1, Ordering::AcqRel);
+        let upload_delay = self.map_upload_delay_ms.load(Ordering::Acquire);
+        let readback_delay = self.map_readback_delay_ms.load(Ordering::Acquire);
+        if (upload_delay > 0 || readback_delay > 0)
+            && let Ok(desc) = self.mock.buffer_desc(buffer)
+        {
+            let delay = match desc.memory {
+                MemoryClass::Upload => upload_delay,
+                MemoryClass::Readback => readback_delay,
+                _ => 0,
+            };
+            if delay > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+        }
         self.mock.map_buffer(buffer, offset, size)
     }
     fn unmap_buffer(&self, range: gantry_host_api::resource::MappedRange<'_>) {
@@ -446,6 +480,10 @@ impl HostGpu for StubSwapchainHost {
     }
     fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
         self.copy_texture_calls.fetch_add(1, Ordering::AcqRel);
+        let delay = self.copy_texture_delay_ms.load(Ordering::Acquire);
+        if delay > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+        }
         self.recorded_texture_copies
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -757,6 +795,18 @@ impl HostGpu for StubSwapchainHost {
     }
     fn present(&self, swapchain: SwapchainId, image: AcquiredImage) -> GpuResult<PresentResult> {
         self.present_calls.fetch_add(1, Ordering::AcqRel);
+        let delay = self.present_delay_ms.load(Ordering::Acquire);
+        if let Some(tx) = self
+            .present_entered
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            let _ = tx.send(());
+        }
+        if delay > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+        }
         if self.next_present_error.swap(false, Ordering::AcqRel) {
             // Intentionally leave `sc.acquired` set to simulate a host that did not release.
             return Err(GpuError::OutOfMemory);
@@ -782,6 +832,10 @@ impl HostGpu for StubSwapchainHost {
         height: u32,
     ) -> GpuResult<SwapchainInfo> {
         self.resize_calls.fetch_add(1, Ordering::AcqRel);
+        let delay = self.resize_delay_ms.load(Ordering::Acquire);
+        if delay > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+        }
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let sc = st
             .swapchains

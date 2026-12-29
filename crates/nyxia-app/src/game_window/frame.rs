@@ -74,6 +74,46 @@ pub(super) fn capture_exit_requested(is_cli_launch: bool, frame_sink: &FrameSink
     is_cli_launch && frame_sink.is_exit_requested()
 }
 
+/// Whether the UI thread should copy a newer readback frame out of [`FrameSink`] and upload it to
+/// `egui`'s viewport texture.
+///
+/// While the native Vulkan surface covers the viewport, `egui`'s frame texture is hidden; skip
+/// cloning and uploading full frames unless a screenshot is pending.
+#[must_use]
+pub(super) const fn should_upload_viewport_frame(
+    show_native_surface: bool,
+    screenshot_pending: bool,
+) -> bool {
+    !show_native_surface || screenshot_pending
+}
+
+/// Poll [`FrameSink`] for a newer readback frame and invoke `upload` when `egui` needs it.
+///
+/// Returns `true` only when a newer frame was taken and handed to `upload`. When
+/// [`should_upload_viewport_frame`] is `false`, skips locking/cloning `FrameSink` and leaves
+/// `last_frame_index` unchanged so leaving native mode uploads the latest frame immediately.
+pub(super) fn poll_viewport_frame_upload(
+    frame_sink: &FrameSink,
+    last_frame_index: &mut Option<u64>,
+    show_native_surface: bool,
+    screenshot_pending: bool,
+    upload: impl FnOnce(nyxia_d3d12::dxgi::PresentedFrame),
+) -> bool {
+    if !should_upload_viewport_frame(show_native_surface, screenshot_pending) {
+        return false;
+    }
+    // The pixels are copied only when there is a new frame: an unchanged one is 33 MB at 4K.
+    let latest_index = frame_sink.latest_frame_index();
+    let _copy_cost = (latest_index != *last_frame_index)
+        .then(|| frame_cost::scope(frame_cost::Category::Readback));
+    let Some(frame) = frame_sink.latest_frame_if_newer(*last_frame_index) else {
+        return false;
+    };
+    *last_frame_index = Some(frame.frame_index);
+    upload(frame);
+    true
+}
+
 /// Render all popped-out game window viewports with chrome-free surfaces, overlays, and HUDs.
 pub fn show_launch_viewports(
     ctx: &egui::Context,
@@ -376,33 +416,6 @@ pub fn show_launch_viewports(
                 win.last_frame_instant = Some(now);
                 win.last_frame_count = Some(frame_count);
             }
-            // The pixels are copied only when there is a new frame: an unchanged one is 33 MB at 4K.
-            let latest_index = win.session.frame_sink.latest_frame_index();
-            let copy_cost = (latest_index != win.last_frame_index)
-                .then(|| frame_cost::scope(frame_cost::Category::Readback));
-            if let Some(frame) = win
-                .session
-                .frame_sink
-                .latest_frame_if_newer(win.last_frame_index)
-            {
-                win.last_frame_index = Some(frame.frame_index);
-                let img = ColorImage::from_rgba_unmultiplied(
-                    [frame.width as usize, frame.height as usize],
-                    &frame.rgba8,
-                );
-                match &mut win.texture {
-                    Some(tex) => tex.set(img, TextureOptions_nearest()),
-                    None => {
-                        win.texture = Some(vp_ctx.load_texture(
-                            format!("nyxia-title-viewport-{}", win.session_id),
-                            img,
-                            TextureOptions_nearest(),
-                        ));
-                    }
-                }
-            }
-            drop(copy_cost);
-
             let runtime_state = win
                 .session
                 .state
@@ -433,6 +446,99 @@ pub fn show_launch_viewports(
             }
             // In-game pill: only the pill honours the toggle; the startup screen never does.
             let raw_pill = win.startup_pipeline_tracker.compilation_pill(tracker_now);
+
+            // Expire any stale corner toast before evaluating the native presentation gate.
+            let now = Instant::now();
+            if win
+                .game_window
+                .toast
+                .as_ref()
+                .is_some_and(|t| !t.is_active(now))
+            {
+                win.game_window.toast = None;
+            }
+
+            let runtime_is_starting = matches!(runtime_state, RuntimeState::Starting);
+            let runtime_running_or_starting = matches!(
+                runtime_state,
+                RuntimeState::Starting | RuntimeState::Running { .. }
+            );
+            let make_gate = |win: &TitleWindowSession,
+                             cfg: &GameWindowConfig,
+                             pill_active: bool,
+                             toast_active: bool| {
+                evaluate_native_present_gate(&ReadbackGateInputs {
+                    has_native_presenter: win.session.has_native_presenter(),
+                    has_native_surface: win.native_surface.is_some(),
+                    native_enabled_in_config: cfg.native_vulkan_present,
+                    capture_first_nonblack: win.session.captures_first_nonblack(),
+                    first_nonblack_seen,
+                    frames_presented: frame_count,
+                    startup_compiling_pipelines,
+                    runtime_is_starting,
+                    runtime_is_running_or_starting: runtime_running_or_starting,
+                    overlay_open: win.game_window.overlay.open,
+                    perf_hud_visible: cfg.perf_overlay != crate::perf_hud::PerfOverlayLevel::Off,
+                    toast_active,
+                    compilation_indicator_active: pill_active,
+                    native_overlay_compositor_ready: win.session.overlay_compositor_ready(),
+                    screenshot_pending: win.pending_screenshot.is_some(),
+                    session_uses_cpu_upscaler: win.session.uses_cpu_upscaler(),
+                    fallback_reason: win.session.native_present_fallback(),
+                })
+            };
+
+            let compilation_pill_pre = raw_pill.filter(|_| {
+                matches!(runtime_state, RuntimeState::Running { .. })
+                    && compilation_pill_visible(
+                        env.game_window_cfg.show_compilation_indicator,
+                        startup_screen_visible,
+                        raw_pill,
+                    )
+            });
+            let toast_active_pre = win
+                .game_window
+                .toast
+                .as_ref()
+                .is_some_and(|t| t.is_active(now));
+            let pre_gate = make_gate(
+                win,
+                env.game_window_cfg,
+                compilation_pill_pre.is_some(),
+                toast_active_pre,
+            );
+            let session_id = win.session_id;
+            let screenshot_pending = win.pending_screenshot.is_some();
+            poll_viewport_frame_upload(
+                &win.session.frame_sink,
+                &mut win.last_frame_index,
+                pre_gate.show_native_surface,
+                screenshot_pending,
+                |frame| {
+                    let img = ColorImage::from_rgba_unmultiplied(
+                        [frame.width as usize, frame.height as usize],
+                        &frame.rgba8,
+                    );
+                    match &mut win.texture {
+                        Some(tex) => tex.set(img, TextureOptions_nearest()),
+                        None => {
+                            win.texture = Some(vp_ctx.load_texture(
+                                format!("nyxia-title-viewport-{session_id}"),
+                                img,
+                                TextureOptions_nearest(),
+                            ));
+                        }
+                    }
+                },
+            );
+            // The window texture holds whatever was read back last. With the menu open and no
+            // game picture coming, that is an old frame, which must not show behind the menu.
+            if pre_gate.status == crate::native_surface::NativePresentStatus::MenuWithoutGameFrame
+                && win.texture.take().is_some()
+            {
+                vp_ctx.request_repaint();
+            }
+
             let res_stats = win.session.resource_stats();
             let cache_stats = win.session.shader_cache_stats();
             let val_errs = win.session.validation_errors.load(Ordering::Acquire);
@@ -573,17 +679,6 @@ pub fn show_launch_viewports(
                     }
                 });
 
-            // Expire any stale corner toast before evaluating the native presentation gate.
-            let now = Instant::now();
-            if win
-                .game_window
-                .toast
-                .as_ref()
-                .is_some_and(|t| !t.is_active(now))
-            {
-                win.game_window.toast = None;
-            }
-
             let adapter_name = match &runtime_state {
                 RuntimeState::Running { adapter_name } => adapter_name.as_str(),
                 RuntimeState::Starting => "Starting...",
@@ -599,59 +694,6 @@ pub fn show_launch_viewports(
             let frame_stall = win
                 .startup_pipeline_tracker
                 .time_since_last_frame_advance(tracker_now);
-            let runtime_running_or_starting = matches!(
-                runtime_state,
-                RuntimeState::Starting | RuntimeState::Running { .. }
-            );
-            let make_gate = |win: &TitleWindowSession,
-                             cfg: &GameWindowConfig,
-                             pill_active: bool,
-                             toast_active: bool| {
-                evaluate_native_present_gate(&ReadbackGateInputs {
-                    has_native_presenter: win.session.has_native_presenter(),
-                    native_enabled_in_config: cfg.native_vulkan_present,
-                    capture_first_nonblack: win.session.captures_first_nonblack(),
-                    first_nonblack_seen,
-                    frames_presented: frame_count,
-                    startup_compiling_pipelines,
-                    runtime_is_running_or_starting: runtime_running_or_starting,
-                    overlay_open: win.game_window.overlay.open,
-                    perf_hud_visible: cfg.perf_overlay != crate::perf_hud::PerfOverlayLevel::Off,
-                    toast_active,
-                    compilation_indicator_active: pill_active,
-                    native_overlay_compositor_ready: win.session.overlay_compositor_ready(),
-                    screenshot_pending: win.pending_screenshot.is_some(),
-                    session_uses_cpu_upscaler: win.session.uses_cpu_upscaler(),
-                    fallback_reason: win.session.native_present_fallback(),
-                })
-            };
-
-            let compilation_pill_pre = raw_pill.filter(|_| {
-                matches!(runtime_state, RuntimeState::Running { .. })
-                    && compilation_pill_visible(
-                        env.game_window_cfg.show_compilation_indicator,
-                        startup_screen_visible,
-                        raw_pill,
-                    )
-            });
-            let toast_active_pre = win
-                .game_window
-                .toast
-                .as_ref()
-                .is_some_and(|t| t.is_active(now));
-            let pre_gate = make_gate(
-                win,
-                env.game_window_cfg,
-                compilation_pill_pre.is_some(),
-                toast_active_pre,
-            );
-            // The window texture holds whatever was read back last. With the menu open and no
-            // game picture coming, that is an old frame, which must not show behind the menu.
-            if pre_gate.status == crate::native_surface::NativePresentStatus::MenuWithoutGameFrame
-                && win.texture.take().is_some()
-            {
-                vp_ctx.request_repaint();
-            }
 
             // Attach the Win32 child surface if needed and query its current physical extent so
             // the unified GPU overlay compositor tessellates in exact swapchain pixels.
@@ -880,6 +922,11 @@ pub fn show_launch_viewports(
 
             // Handle F12 / overlay screenshot action (one-shot readback when in zero-readback
             // native mode; always captures the clean guest frame prior to overlay compositing).
+            let latest_index = if take_screenshot_now || win.pending_screenshot.is_some() {
+                win.session.frame_sink.latest_frame_index()
+            } else {
+                None
+            };
             let mut save_requested = false;
             if take_screenshot_now {
                 if win.readback_guard.is_none() {
