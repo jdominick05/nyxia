@@ -7,22 +7,49 @@ use super::{
 };
 use crate::mem_ledger::TileRecord;
 
+const PRIME1: u64 = 0x9E37_79B1_85EB_CA87;
+const PRIME2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+const PRIME3: u64 = 0x1656_67B1_9E37_79F9;
+
+#[inline]
+fn hash_round(state: u64, word: &[u8; 8]) -> u64 {
+    (state ^ u64::from_le_bytes(*word).wrapping_mul(PRIME2))
+        .rotate_left(27)
+        .wrapping_mul(PRIME1)
+        .wrapping_add(PRIME3)
+}
+
 /// Fast, dependency-free 64-bit hash over a 4 KiB guest-RAM page (never returns `0`).
+///
+/// Four independent lanes, so the CPU is not held to one multiply chain. Every step is a
+/// bijection of the value it changes, so bytes that differ only within one 8-byte word always
+/// hash differently, which is what makes a single CPU write visible for certain.
 #[inline]
 pub(crate) fn hash_page_bytes(bytes: &[u8]) -> u64 {
-    const PRIME1: u64 = 0x9E37_79B1_85EB_CA87;
-    const PRIME2: u64 = 0xC2B2_AE3D_27D4_EB4F;
-    const PRIME3: u64 = 0x1656_67B1_9E37_79F9;
-    let mut h: u64 = 0xCBF2_9CE4_8422_2325 ^ (bytes.len() as u64).wrapping_mul(PRIME1);
-    let mut chunks = bytes.chunks_exact(8);
-    for chunk in &mut chunks {
-        let word = u64::from_le_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
-        h ^= word.wrapping_mul(PRIME2);
-        h = h.rotate_left(27).wrapping_mul(PRIME1).wrapping_add(PRIME3);
+    let seed: u64 = 0xCBF2_9CE4_8422_2325 ^ (bytes.len() as u64).wrapping_mul(PRIME1);
+    let mut lanes = [
+        seed,
+        seed.wrapping_add(PRIME1),
+        seed.wrapping_add(PRIME2),
+        seed.wrapping_add(PRIME3),
+    ];
+    let (blocks, rest) = bytes.as_chunks::<32>();
+    for block in blocks {
+        let (words, _) = block.as_chunks::<8>();
+        for (lane, word) in lanes.iter_mut().zip(words) {
+            *lane = hash_round(*lane, word);
+        }
     }
-    for &b in chunks.remainder() {
+    let mut h = lanes[0]
+        .rotate_left(1)
+        .wrapping_add(lanes[1].rotate_left(7))
+        .wrapping_add(lanes[2].rotate_left(12))
+        .wrapping_add(lanes[3].rotate_left(18));
+    let (words, tail) = rest.as_chunks::<8>();
+    for word in words {
+        h = hash_round(h, word);
+    }
+    for &b in tail {
         h ^= u64::from(b).wrapping_mul(PRIME2);
         h = h.rotate_left(11).wrapping_mul(PRIME1);
     }

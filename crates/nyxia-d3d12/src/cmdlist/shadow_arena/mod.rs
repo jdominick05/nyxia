@@ -40,6 +40,9 @@ mod owner;
 mod ownership;
 mod reconcile;
 mod submit_scan;
+mod walk;
+#[cfg(test)]
+mod walk_tests;
 
 use std::time::Duration;
 
