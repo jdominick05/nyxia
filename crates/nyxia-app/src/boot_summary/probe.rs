@@ -57,6 +57,29 @@ impl SameRootSignatureSetsSummary {
     }
 }
 
+/// Shader resource views with a `ResourceMinLODClamp` above 0, which is not applied yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SrvMinLodClampSummary {
+    #[serde(default)]
+    pub(crate) views: u64,
+    #[serde(default)]
+    pub(crate) highest: f32,
+    #[serde(default)]
+    pub(crate) implausible: u64,
+}
+
+impl SrvMinLodClampSummary {
+    /// Read the process-wide counters.
+    pub(crate) fn capture() -> Self {
+        let clamps = nyxia_d3d12::trace::snapshot_srv_min_lod_clamps();
+        Self {
+            views: clamps.views,
+            highest: clamps.highest,
+            implausible: clamps.implausible,
+        }
+    }
+}
+
 /// What became of the direct `DispatchMesh` calls (Xbox command list slot 129).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DirectMeshDispatchSummary {
@@ -175,6 +198,9 @@ pub(crate) struct BootProbeSummary {
     /// Outcomes of the direct `DispatchMesh` calls since the process started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) direct_mesh_dispatch: Option<DirectMeshDispatchSummary>,
+    /// Minimum LOD clamps the title set on its shader resource views.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) srv_min_lod_clamps: Option<SrvMinLodClampSummary>,
     /// DirectStorage completion-mechanism and BCPack telemetry observed during the probe.
     #[serde(default)]
     pub(crate) dstorage: DStorageSummary,
@@ -285,6 +311,7 @@ impl BootProbeSummary {
             same_root_signature_sets: None,
             xbox_cmdlist_ext_slots: Vec::new(),
             direct_mesh_dispatch: None,
+            srv_min_lod_clamps: None,
             dstorage: DStorageSummary::default(),
             pipeline_cache: None,
             shader_cache: None,

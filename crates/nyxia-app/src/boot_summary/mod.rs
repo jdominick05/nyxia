@@ -40,6 +40,7 @@ pub(crate) use self::io::{ends_with_path_separator, write_bytes_atomic, write_su
 pub(crate) use self::mem_ledger::{MemoryLedgerSample, MemoryLedgerSummary};
 pub(crate) use self::probe::{
     BootProbeSummary, DirectMeshDispatchSummary, FrameAtDumpSummary, SameRootSignatureSetsSummary,
+    SrvMinLodClampSummary,
 };
 #[allow(unused_imports)]
 pub(crate) use self::pso_lead_time::{

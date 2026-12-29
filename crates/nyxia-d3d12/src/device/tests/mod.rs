@@ -6127,13 +6127,22 @@ fn xbox_slot133_dual_depth_uav_lifecycle_views_and_coherence() {
         num_elements_or_mips: 0,
         structure_byte_stride: 0,
     };
-    let srv_color_array = D3D12_SHADER_RESOURCE_VIEW_DESC {
-        format: DXGI_FORMAT_R16_UNORM,
-        view_dimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
-        shader_4_component_mapping: 0x1688,
-        first_element_or_mip: 1u64 << 32,
-        num_elements_or_mips: 1,
-        structure_byte_stride: 3,
+    // A 2D array view holds its minimum LOD past the end of the Rust struct.
+    #[repr(C)]
+    struct WholeDesc {
+        desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
+        tail: [u32; 2],
+    }
+    let srv_color_array = WholeDesc {
+        desc: D3D12_SHADER_RESOURCE_VIEW_DESC {
+            format: DXGI_FORMAT_R16_UNORM,
+            view_dimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+            shader_4_component_mapping: 0x1688,
+            first_element_or_mip: 1u64 << 32,
+            num_elements_or_mips: 1,
+            structure_byte_stride: 3,
+        },
+        tail: [0; 2],
     };
     let srv_x_r32_color = D3D12_SHADER_RESOURCE_VIEW_DESC_X {
         format: DXGI_FORMAT_R32_FLOAT,
@@ -6200,7 +6209,7 @@ fn xbox_slot133_dual_depth_uav_lifecycle_views_and_coherence() {
         ((*pc_dev.vtbl).create_shader_resource_view)(
             xbox_this,
             r16_res_ptr,
-            &srv_color_array,
+            std::ptr::from_ref(&srv_color_array).cast(),
             D3D12_CPU_DESCRIPTOR_HANDLE {
                 ptr: srv_cpu0.ptr + srv_inc * 4,
             },

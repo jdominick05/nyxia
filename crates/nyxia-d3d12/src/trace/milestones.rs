@@ -927,6 +927,59 @@ pub fn record_presented_frame() {
     crate::frame_cost::on_present();
 }
 
+/// Shader resource views with a minimum LOD above 0, the highest one as `f32` bits, and the
+/// views whose field held something no mip chain has.
+static MIN_LOD_CLAMPS: AtomicU64 = AtomicU64::new(0);
+static HIGHEST_MIN_LOD: AtomicU32 = AtomicU32::new(0);
+static IMPLAUSIBLE_MIN_LODS: AtomicU64 = AtomicU64::new(0);
+
+/// The last level of the longest chain D3D12 allows, and the finest step the hardware has.
+const MIN_LOD_RANGE: std::ops::RangeInclusive<f32> = 1.0 / 256.0..=14.0;
+
+/// Count a shader resource view's `ResourceMinLODClamp` and return it, or 0 if it clamps
+/// nothing. It is not applied to the host view, so a title that sets it to its first loaded
+/// level is sampled below that level.
+pub(crate) fn note_srv_min_lod(min_lod: f32) -> f32 {
+    if !MIN_LOD_RANGE.contains(&min_lod) {
+        if min_lod.is_nan() || min_lod > *MIN_LOD_RANGE.end() {
+            IMPLAUSIBLE_MIN_LODS.fetch_add(1, Ordering::Relaxed);
+        }
+        return 0.0;
+    }
+    let count = MIN_LOD_CLAMPS.fetch_add(1, Ordering::Relaxed);
+    // Non-negative floats order as their bits do.
+    let previous = f32::from_bits(HIGHEST_MIN_LOD.fetch_max(min_lod.to_bits(), Ordering::Relaxed));
+    // One line at the first clamp, then one for each further whole level.
+    if count == 0 || min_lod.floor() > previous.floor() {
+        eprintln!(
+            "[nyxia-d3d12] srv_min_lod_clamp: a shader resource view has a minimum LOD of \
+             {min_lod}, which is not applied"
+        );
+    }
+    min_lod
+}
+
+/// The minimum LOD clamps of the shader resource views created in this process.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SrvMinLodClamps {
+    /// Views with a clamp above 0.
+    pub views: u64,
+    /// The highest of their clamps.
+    pub highest: f32,
+    /// Views whose field held no usable level, which would mean it is read from the wrong place.
+    pub implausible: u64,
+}
+
+/// Read the process-wide counters.
+#[must_use]
+pub fn snapshot_srv_min_lod_clamps() -> SrvMinLodClamps {
+    SrvMinLodClamps {
+        views: MIN_LOD_CLAMPS.load(Ordering::Relaxed),
+        highest: f32::from_bits(HIGHEST_MIN_LOD.load(Ordering::Relaxed)),
+        implausible: IMPLAUSIBLE_MIN_LODS.load(Ordering::Relaxed),
+    }
+}
+
 static PRESENT_CLOCK: OnceLock<Instant> = OnceLock::new();
 static LAST_PRESENT_MS: AtomicU64 = AtomicU64::new(0);
 
@@ -2263,4 +2316,23 @@ pub fn trace_slow_upload_flush(buffers: u64, bytes: u64, largest_buf_bytes: u64,
         elapsed_us,
         |line| eprintln!("{line}"),
     );
+}
+
+#[cfg(test)]
+mod min_lod_tests {
+    use super::note_srv_min_lod;
+
+    #[test]
+    fn only_a_level_a_mip_chain_has_is_a_clamp() {
+        for (min_lod, kept) in [
+            (0.0, 0.0),
+            (-1.0, 0.0),
+            (1.0e-40, 0.0),
+            (f32::NAN, 0.0),
+            (99.0, 0.0),
+            (2.5, 2.5),
+        ] {
+            assert_eq!(note_srv_min_lod(min_lod), kept, "{min_lod}");
+        }
+    }
 }

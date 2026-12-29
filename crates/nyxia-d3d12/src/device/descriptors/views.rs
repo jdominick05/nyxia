@@ -21,7 +21,7 @@ use crate::types::{
     D3D12_SRV_DIMENSION_TEXTURE1D, D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
     D3D12_SRV_DIMENSION_TEXTURE3D, D3D12_SRV_DIMENSION_TEXTURECUBE,
     D3D12_SRV_DIMENSION_TEXTURECUBEARRAY, D3D12_UNORDERED_ACCESS_VIEW_DESC, DXGI_FORMAT_UNKNOWN,
-    dxgi_to_format,
+    dxgi_to_format, srv_resource_min_lod,
 };
 use gantry_host_api::descriptor::{BufferView, Descriptor};
 use gantry_host_api::resource::{Format, TextureViewDesc, TextureViewDimension};
@@ -602,6 +602,13 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_shader_resource_view(
             let status = if let Some(err) = sub_err.or(route_err) {
                 err
             } else {
+                let min_lod = if desc.is_null() {
+                    0.0
+                } else {
+                    // SAFETY: non-null, and a guest descriptor has the size D3D12 declares.
+                    unsafe { srv_resource_min_lod(desc.cast(), (*desc).view_dimension) }
+                };
+                crate::trace::note_srv_min_lod(min_lod);
                 let view_desc = TextureViewDesc {
                     texture: target_id,
                     dimension: view_dimension,

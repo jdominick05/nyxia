@@ -87,6 +87,8 @@ pub struct D3D12_UNORDERED_ACCESS_VIEW_DESC {
 pub const D3D12_SRV_DIMENSION_BUFFER: u32 = 1;
 /// `D3D12_SRV_DIMENSION_TEXTURE1D` (`2`).
 pub const D3D12_SRV_DIMENSION_TEXTURE1D: u32 = 2;
+/// `D3D12_SRV_DIMENSION_TEXTURE1DARRAY`.
+pub const D3D12_SRV_DIMENSION_TEXTURE1DARRAY: u32 = 3;
 /// `D3D12_SRV_DIMENSION_TEXTURE2D` (`4`).
 pub const D3D12_SRV_DIMENSION_TEXTURE2D: u32 = 4;
 /// `D3D12_SRV_DIMENSION_TEXTURE2DARRAY` (`5`).
@@ -249,6 +251,54 @@ impl Default for D3D12_SHADER_BYTECODE {
         Self {
             shader_bytecode: std::ptr::null(),
             byte_length: 0,
+        }
+    }
+}
+
+/// `ResourceMinLODClamp` of a texture SRV, or 0 for a dimension without one. The union starts
+/// at byte 16, and the field's place in it depends on the view dimension.
+///
+/// # Safety
+/// `desc` points to a whole `D3D12_SHADER_RESOURCE_VIEW_DESC` or the longer Xbox one: at least
+/// 40 bytes, which is more than the Rust struct of the first name declares.
+pub(crate) unsafe fn srv_resource_min_lod(desc: *const u8, view_dimension: u32) -> f32 {
+    let word = match view_dimension {
+        D3D12_SRV_DIMENSION_TEXTURE1D
+        | D3D12_SRV_DIMENSION_TEXTURE3D
+        | D3D12_SRV_DIMENSION_TEXTURECUBE => 2,
+        D3D12_SRV_DIMENSION_TEXTURE2D => 3,
+        D3D12_SRV_DIMENSION_TEXTURE1DARRAY | D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => 4,
+        D3D12_SRV_DIMENSION_TEXTURE2DARRAY => 5,
+        _ => return 0.0,
+    };
+    // SAFETY: the caller's descriptor covers the 24 bytes of the union.
+    unsafe { desc.add(16 + 4 * word).cast::<f32>().read_unaligned() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_minimum_lod_is_read_where_each_dimension_keeps_it() {
+        // The 40 bytes of a descriptor, with each union word holding its own index.
+        let mut desc = [0u32; 10];
+        for (index, word) in desc[4..].iter_mut().enumerate() {
+            *word = (index as f32).to_bits();
+        }
+        for (dimension, expected) in [
+            (D3D12_SRV_DIMENSION_BUFFER, 0.0),
+            (D3D12_SRV_DIMENSION_TEXTURE1D, 2.0),
+            (D3D12_SRV_DIMENSION_TEXTURE1DARRAY, 4.0),
+            (D3D12_SRV_DIMENSION_TEXTURE2D, 3.0),
+            (D3D12_SRV_DIMENSION_TEXTURE2DARRAY, 5.0),
+            (D3D12_SRV_DIMENSION_TEXTURE3D, 2.0),
+            (D3D12_SRV_DIMENSION_TEXTURECUBE, 2.0),
+            (D3D12_SRV_DIMENSION_TEXTURECUBEARRAY, 4.0),
+        ] {
+            // SAFETY: the array is as long as a whole descriptor.
+            let found = unsafe { srv_resource_min_lod(desc.as_ptr().cast(), dimension) };
+            assert_eq!(found, expected, "dimension {dimension}");
         }
     }
 }
