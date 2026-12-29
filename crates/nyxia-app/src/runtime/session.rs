@@ -261,6 +261,7 @@ pub fn run_homebrew_demo_cli(
     let rebar_allocator_slot = Arc::new(Mutex::new(None));
     let cache_savers = CacheSaverSlots::new();
     let telemetry = Arc::new(Mutex::new(LaunchSessionTelemetry::default()));
+    let presence_title = Arc::new(Mutex::new(None));
     let handle = std::thread::Builder::new()
         .name("nyxia-homebrew-cli".to_string())
         .stack_size(8 * 1024 * 1024)
@@ -288,6 +289,7 @@ pub fn run_homebrew_demo_cli(
                 rebar_allocator_slot,
                 cache_savers,
                 telemetry,
+                presence_title,
             );
         })
         .context("spawn headless homebrew thread")?;
@@ -371,6 +373,7 @@ pub(super) fn run_session_thread(
     rebar_allocator_slot: Arc<Mutex<Option<Weak<super::rebar::RebarGpuHeapAllocator>>>>,
     cache_savers: Arc<CacheSaverSlots>,
     telemetry: Arc<Mutex<LaunchSessionTelemetry>>,
+    presence_title: Arc<Mutex<Option<String>>>,
 ) {
     let _hle_trace_guard = SessionHleTraceGuard::new(trace_hle);
     nyxia_d3d12::init_renderdoc_capture_hook();
@@ -623,6 +626,7 @@ pub(super) fn run_session_thread(
         rebar_allocator_slot,
         cache_savers,
         telemetry,
+        presence_title,
     );
 }
 
@@ -655,6 +659,7 @@ pub(super) fn run_session_with_host(
     let rebar_allocator_slot = Arc::new(Mutex::new(None));
     let cache_savers = CacheSaverSlots::new();
     let telemetry = Arc::new(Mutex::new(LaunchSessionTelemetry::default()));
+    let presence_title = Arc::new(Mutex::new(None));
     run_session_thread_with_init(
         title_path,
         None,
@@ -684,6 +689,7 @@ pub(super) fn run_session_with_host(
         rebar_allocator_slot,
         cache_savers,
         telemetry,
+        presence_title,
     );
 }
 
@@ -706,6 +712,7 @@ fn run_session_thread_with_init<F>(
     rebar_allocator_slot: Arc<Mutex<Option<Weak<super::rebar::RebarGpuHeapAllocator>>>>,
     cache_savers: Arc<CacheSaverSlots>,
     telemetry: Arc<Mutex<LaunchSessionTelemetry>>,
+    presence_title: Arc<Mutex<Option<String>>>,
 ) where
     F: FnOnce() -> Result<SessionHostInit>,
 {
@@ -727,6 +734,7 @@ fn run_session_thread_with_init<F>(
         &rebar_allocator_slot,
         &cache_savers,
         &telemetry,
+        &presence_title,
     );
     let errs = validation_errors().saturating_sub(baseline);
     val_errs.store(errs, Ordering::Release);
@@ -814,6 +822,7 @@ fn run_session_inner<F>(
     rebar_allocator_slot: &Arc<Mutex<Option<Weak<super::rebar::RebarGpuHeapAllocator>>>>,
     cache_savers: &Arc<CacheSaverSlots>,
     telemetry: &Arc<Mutex<LaunchSessionTelemetry>>,
+    presence_title: &Arc<Mutex<Option<String>>>,
 ) -> Result<()>
 where
     F: FnOnce() -> Result<SessionHostInit>,
@@ -854,6 +863,12 @@ where
         _temp_guard = Some(tmp);
         Arc::new(LayeredVfs::new(vec![reader])?)
     };
+
+    if !is_homebrew {
+        let resolved_title = crate::artwork::extract_default_display_name_from_vfs(vfs.as_ref())
+            .and_then(|raw| crate::discord_presence::sanitize_presence_title(Some(&raw)));
+        *presence_title.lock().unwrap_or_else(|p| p.into_inner()) = resolved_title;
+    }
 
     let exe_vfs_path = resolve_guest_executable(&*vfs, entry_override.as_deref())?;
     telemetry

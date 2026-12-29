@@ -161,6 +161,10 @@ pub(super) unsafe extern "win64" fn dev_create_command_list(
         .set_shadow_arena(Arc::clone(&dev.state.shadow_arena));
     cl.state
         .set_bvh_telemetry(Arc::clone(&dev.state.bvh_telemetry));
+    cl.state.set_skip_textures(crate::cmdlist::SkipTextures {
+        views: Arc::downgrade(&dev.state.deferred_texture_reaper),
+        addresses: Arc::clone(&dev.state.texture_addrs),
+    });
     return_com_interface(cl, riid, pp_command_list)
 }
 }

@@ -1,5 +1,9 @@
 <p align="center">
-  <img src="docs/assets/nyxia-banner.svg" alt="Nyxia — Open-Source Xbox Series X|S Emulator" width="100%">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/nyxia-banner-light.svg">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/nyxia-banner.svg">
+    <img src="docs/assets/nyxia-banner.svg" alt="Nyxia — Open-Source Xbox Series X|S Emulator" width="100%">
+  </picture>
 </p>
 
 <p align="center">

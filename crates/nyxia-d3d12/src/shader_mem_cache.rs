@@ -19,6 +19,7 @@ use crate::shader::{
     TranslatorBucket, classify_shader_bucket, compile_shader_blob_with_root_options_meta,
     stage_key,
 };
+use crate::shader_capture::{CapturePipelineKind, Refusal, ShaderCapture};
 use crate::shader_word_store::SpirvWordStore;
 
 /// Cache key `(blake3_digest, stage_tag)` used by [`ShaderCache`] and disk persistence.
@@ -254,6 +255,38 @@ pub struct ShaderCacheStats {
     pub in_memory_compressed_bytes: u64,
     /// Logical uncompressed byte count of cached compiled SPIR-V payloads (`word_count * 4`).
     pub in_memory_uncompressed_bytes: u64,
+}
+
+/// Materialized snapshot of one compiled SPIR-V entry held in [`ShaderCache`].
+#[derive(Clone, Debug)]
+pub struct ShaderCacheCompiledSnapshot {
+    /// BLAKE3 digest component of the [`ShaderCacheKey`].
+    pub digest: [u8; 32],
+    /// Serialized stage tag (`0` = vertex, `1` = fragment, `2` = compute, `3` = task, `4` = mesh).
+    pub stage_tag: u8,
+    /// Effective translator bucket that produced this entry.
+    pub bucket: TranslatorBucket,
+    /// Whether this entry was flagged as BVH-capable in the cache.
+    pub is_bvh: bool,
+    /// Logical SPIR-V word count.
+    pub word_count: usize,
+    /// Optional required subgroup size emitted during translation.
+    pub required_subgroup_size: Option<u32>,
+    /// Materialized SPIR-V words (shares the live `Arc` when resident or uncompressed).
+    pub words: Arc<Vec<u32>>,
+}
+
+/// Deterministic point-in-time snapshot of [`ShaderCache`] entries for offline diagnostics.
+#[derive(Clone, Debug, Default)]
+pub struct ShaderCacheEntriesSnapshot {
+    /// Compiled entries sorted deterministically by `(stage_tag, digest)`.
+    pub compiled: Vec<ShaderCacheCompiledSnapshot>,
+    /// Compiled entries whose in-memory payload failed to materialize.
+    pub materialize_failed: u64,
+    /// Negative `ExceededBudget` entries currently held in memory.
+    pub exceeded_budget: u64,
+    /// Negative `Failed` entries currently held in memory.
+    pub failed: u64,
 }
 
 /// Result of resolving a shader blob through [`ShaderCache`].
@@ -661,6 +694,47 @@ impl Drop for InFlightTranslateGuard<'_> {
     }
 }
 
+/// One translation request, as the capture stores it.
+#[derive(Clone, Copy)]
+struct CapturedRequest<'a> {
+    key: ShaderCacheKey,
+    bytes: &'a [u8],
+    stage: ShaderStage,
+    root_sig: Option<&'a crate::root_sig::NyrsRootSignature>,
+    options: ShaderCompileOptions,
+    max_words: usize,
+}
+
+impl CapturedRequest<'_> {
+    fn refuse(&self, capture: &ShaderCapture, over_budget: bool, words: u64, reason: String) {
+        capture.record_refusal(
+            &self.key,
+            self.bytes,
+            self.stage,
+            self.root_sig,
+            &self.options,
+            self.max_words,
+            Refusal {
+                over_budget,
+                words,
+                reason,
+            },
+        );
+    }
+}
+
+/// Records a translator panic while it unwinds, so the input that caused it is not lost.
+struct PanicRefusal<'a>(&'a ShaderCapture, CapturedRequest<'a>);
+
+impl Drop for PanicRefusal<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.1
+                .refuse(self.0, false, 0, "translator panicked".to_owned());
+        }
+    }
+}
+
 /// In-memory BLAKE3-keyed cache of compiled SPIR-V modules and deterministic rejections.
 ///
 /// Lock ordering invariant: `self.in_flight` -> `self.modules` -> `self.delta_queue`.
@@ -681,6 +755,8 @@ pub struct ShaderCache {
     loaded_failed: u64,
     dirty_gen: AtomicU64,
     saved_gen: AtomicU64,
+    /// Opt-in translation input capture; `None` unless it was requested.
+    capture: Option<Arc<ShaderCapture>>,
 }
 
 impl ShaderCache {
@@ -709,6 +785,14 @@ impl ShaderCache {
     /// Create an empty shader cache.
     pub fn new() -> Self {
         Self {
+            capture: crate::shader_capture::process_shader_capture(),
+            ..Self::new_uncaptured()
+        }
+    }
+
+    /// An empty cache that never captures, for the offline rebuild.
+    pub(crate) fn new_uncaptured() -> Self {
+        Self {
             modules: RwLock::new(HashMap::new()),
             in_flight: Mutex::new(HashMap::new()),
             delta_queue: Mutex::new(Vec::new()),
@@ -723,7 +807,35 @@ impl ShaderCache {
             loaded_failed: 0,
             dirty_gen: AtomicU64::new(0),
             saved_gen: AtomicU64::new(0),
+            capture: None,
         }
+    }
+
+    /// Replace the capture sink (`None` turns capture off for this cache).
+    pub fn set_capture(&mut self, capture: Option<Arc<ShaderCapture>>) {
+        self.capture = capture;
+    }
+
+    /// Record which shaders a guest pipeline is translated from, when capture is on.
+    pub(crate) fn record_pipeline(
+        &self,
+        kind: CapturePipelineKind,
+        root_sig: &crate::root_sig::NyrsRootSignature,
+        stages: &[(ShaderStage, &[u8])],
+    ) {
+        if let Some(capture) = &self.capture {
+            capture.record_pipeline(kind, root_sig, stages);
+        }
+    }
+
+    /// The key a translation request resolves to under this build.
+    pub(crate) fn cache_key(
+        bytes: &[u8],
+        expected_stage: ShaderStage,
+        root_sig: Option<&crate::root_sig::NyrsRootSignature>,
+        options: ShaderCompileOptions,
+    ) -> ShaderCacheKey {
+        Self::make_cache_key_with_bvh(bytes, expected_stage, root_sig, options).0
     }
 
     #[cfg(test)]
@@ -764,6 +876,7 @@ impl ShaderCache {
             loaded_failed,
             dirty_gen: AtomicU64::new(0),
             saved_gen: AtomicU64::new(0),
+            capture: crate::shader_capture::process_shader_capture(),
         }
     }
 
@@ -877,6 +990,76 @@ impl ShaderCache {
     #[must_use]
     pub fn in_flight_compiles(&self) -> u64 {
         self.in_flight_compiles.load(Ordering::Acquire)
+    }
+
+    /// Capture a deterministic sorted snapshot of all compiled entries and summary counts.
+    ///
+    /// Releases the internal `modules` read lock before decompressing zstd-backed payloads so
+    /// concurrent cache readers are never blocked during materialization.
+    #[must_use]
+    pub fn compiled_entries_snapshot(&self) -> ShaderCacheEntriesSnapshot {
+        let mut pending = Vec::new();
+        let mut exceeded_budget = 0u64;
+        let mut failed = 0u64;
+        {
+            let guard = self.modules.read().unwrap_or_else(|p| p.into_inner());
+            for (&(digest, stage_tag), entry) in guard.iter() {
+                match entry {
+                    CachedShaderEntry::Compiled {
+                        bucket,
+                        is_bvh,
+                        words,
+                        required_subgroup_size,
+                        ..
+                    } => {
+                        pending.push((
+                            stage_tag,
+                            digest,
+                            *bucket,
+                            *is_bvh,
+                            words.word_count(),
+                            *required_subgroup_size,
+                            words.clone(),
+                        ));
+                    }
+                    CachedShaderEntry::ExceededBudget { .. } => {
+                        exceeded_budget = exceeded_budget.saturating_add(1);
+                    }
+                    CachedShaderEntry::Failed { .. } => {
+                        failed = failed.saturating_add(1);
+                    }
+                }
+            }
+        }
+        pending.sort_by_key(|(stage_tag, digest, ..)| (*stage_tag, *digest));
+
+        let mut compiled = Vec::with_capacity(pending.len());
+        let mut materialize_failed = 0u64;
+        for (stage_tag, digest, bucket, is_bvh, word_count, required_subgroup_size, store) in
+            pending
+        {
+            match store.materialize() {
+                Ok(words) => compiled.push(ShaderCacheCompiledSnapshot {
+                    digest,
+                    stage_tag,
+                    bucket,
+                    is_bvh,
+                    word_count,
+                    required_subgroup_size,
+                    words,
+                }),
+                Err(_) => {
+                    materialize_failed = materialize_failed.saturating_add(1);
+                }
+            }
+        }
+
+        ShaderCacheEntriesSnapshot {
+            compiled,
+            materialize_failed,
+            exceeded_budget,
+            failed,
+        }
     }
 
     /// Capture a point-in-time snapshot of all cache telemetry counters.
@@ -1266,12 +1449,112 @@ impl ShaderCache {
         F: FnOnce(ShaderCompileOptions) -> Result<CompiledSpirv, ShaderBridgeError>,
     {
         if bytes.len() < 4 {
-            return Err(ShaderBridgeError::Malformed(
-                "shader blob shorter than 4 bytes",
-            ));
+            let err = ShaderBridgeError::Malformed("shader blob shorter than 4 bytes");
+            crate::skip_ledger::note_refusal(bytes, || err.to_string());
+            if let Some(capture) = &self.capture {
+                // Too short to have a cache key; its digest stands in.
+                let key = (*blake3::hash(bytes).as_bytes(), stage_key(expected_stage));
+                capture.record_input(&key, bytes, expected_stage, root_sig, &options, max_words);
+                CapturedRequest {
+                    key,
+                    bytes,
+                    stage: expected_stage,
+                    root_sig,
+                    options,
+                    max_words,
+                }
+                .refuse(capture, false, 0, err.to_string());
+            }
+            return Err(err);
         }
         let (key, norm_options, is_bvh) =
             Self::make_cache_key_with_bvh(bytes, expected_stage, root_sig, options);
+        let Some(capture) = &self.capture else {
+            let result = self.resolve_keyed(key, norm_options, is_bvh, bytes, max_words, translate);
+            self.note_skip_reason(&key, bytes, max_words, &result);
+            return result;
+        };
+        let request = CapturedRequest {
+            key,
+            bytes,
+            stage: expected_stage,
+            root_sig,
+            options,
+            max_words,
+        };
+        // Hits and misses alike, so a warm launch captures everything too.
+        capture.record_input(&key, bytes, expected_stage, root_sig, &options, max_words);
+        let panic_refusal = PanicRefusal(capture, request);
+        let result = self.resolve_keyed(key, norm_options, is_bvh, bytes, max_words, translate);
+        drop(panic_refusal);
+        self.note_skip_reason(&key, bytes, max_words, &result);
+        match &result {
+            Err(err) if !capture.knows_refusal(&key, &options, max_words) => {
+                let reason = self
+                    .failure_message(&key)
+                    .unwrap_or_else(|| err.to_string());
+                request.refuse(capture, false, 0, reason);
+            }
+            Err(_) => {}
+            Ok(res) => {
+                if let Some(words) = res.exceeded_budget_words {
+                    let reason =
+                        format!("{words} SPIR-V words exceed the budget of {max_words} words");
+                    request.refuse(capture, true, words as u64, reason);
+                }
+            }
+        }
+        result
+    }
+
+    /// Tell the skipped-work table why this shader has no usable translation.
+    fn note_skip_reason(
+        &self,
+        key: &ShaderCacheKey,
+        bytes: &[u8],
+        max_words: usize,
+        result: &Result<ShaderCompileResult, ShaderBridgeError>,
+    ) {
+        match result {
+            Err(err) => crate::skip_ledger::note_refusal(bytes, || {
+                self.failure_message(key).unwrap_or_else(|| err.to_string())
+            }),
+            Ok(res) => {
+                if let Some(words) = res.exceeded_budget_words {
+                    crate::skip_ledger::note_refusal(bytes, || {
+                        format!("{words} SPIR-V words exceed the budget of {max_words} words")
+                    });
+                }
+            }
+        }
+    }
+
+    /// The stored failure message of `key`, which keeps the code offset that an entry reloaded
+    /// from disk no longer reconstructs.
+    pub(crate) fn failure_message(&self, key: &ShaderCacheKey) -> Option<String> {
+        match self
+            .modules
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+        {
+            Some(CachedShaderEntry::Failed { message, .. }) => Some(message.clone()),
+            _ => None,
+        }
+    }
+
+    fn resolve_keyed<F>(
+        &self,
+        key: ShaderCacheKey,
+        norm_options: ShaderCompileOptions,
+        is_bvh: bool,
+        bytes: &[u8],
+        max_words: usize,
+        translate: F,
+    ) -> Result<ShaderCompileResult, ShaderBridgeError>
+    where
+        F: FnOnce(ShaderCompileOptions) -> Result<CompiledSpirv, ShaderBridgeError>,
+    {
         let bucket = classify_shader_bucket(bytes);
         let in_flight_key = (key, max_words);
 
@@ -2494,5 +2777,102 @@ mod tests {
             stats_after.in_memory_uncompressed_bytes,
             stats.in_memory_uncompressed_bytes
         );
+    }
+
+    #[test]
+    fn compiled_entries_snapshot_is_sorted_counts_negatives_and_round_trips_v6_disk_cache() {
+        let dir =
+            std::env::temp_dir().join(format!("nyxia-shader-snapshot-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache_path = dir.join("test.spvcache");
+
+        let cache = ShaderCache::new();
+        let vs_words = vec![SPIRV_MAGIC, 0x0001_0600, 10, 1, 0];
+        let ps_words = vec![SPIRV_MAGIC, 0x0001_0600, 20, 1, 0];
+        let cs_words = large_repetitive_spirv_words(2048, 30);
+        let vs_blob = words_to_le_bytes(&vs_words);
+        let ps_blob = words_to_le_bytes(&ps_words);
+        let cs_blob = words_to_le_bytes(&cs_words);
+
+        cache
+            .get_or_compile_with_root_info(&cs_blob, ShaderStage::Compute, None)
+            .expect("compile compute");
+        cache
+            .get_or_compile_with_root_info(&ps_blob, ShaderStage::Fragment, None)
+            .expect("compile fragment");
+        cache
+            .get_or_compile_with_root_info(&vs_blob, ShaderStage::Vertex, None)
+            .expect("compile vertex");
+
+        // Add one ExceededBudget entry and one Failed entry.
+        let mut big_words = vec![SPIRV_MAGIC, 0x0001_0600, 40, 1, 0];
+        big_words.resize(64, 0x0001_0000);
+        let big_blob = words_to_le_bytes(&big_words);
+        let over = cache
+            .get_or_compile_with_root_info_and_budget(&big_blob, ShaderStage::Compute, None, 16)
+            .expect("exceeded budget result");
+        assert!(over.exceeded_budget_words.is_some());
+
+        let bad_blob = vec![0xDE, 0xAD, 0xBE, 0xEF];
+        assert!(
+            cache
+                .get_or_compile_with_root_info(&bad_blob, ShaderStage::Compute, None)
+                .is_err()
+        );
+
+        let save = cache.save_to_path(&cache_path).expect("save v6 cache");
+        assert!(save.saved);
+
+        let (reloaded, outcome) = ShaderCache::load_from_path(&cache_path);
+        assert_eq!(
+            outcome.status,
+            crate::shader_disk_cache::ShaderDiskCacheLoadStatus::Loaded
+        );
+        assert_eq!(outcome.loaded_compiled, 3);
+        assert_eq!(outcome.loaded_exceeded_budget, 1);
+        assert_eq!(outcome.loaded_failed, 1);
+        assert_eq!(
+            outcome.dropped_by_bucket,
+            [0; crate::TRANSLATOR_BUCKET_COUNT]
+        );
+
+        let snap = reloaded.compiled_entries_snapshot();
+        assert_eq!(snap.compiled.len(), 3);
+        assert_eq!(snap.materialize_failed, 0);
+        assert_eq!(snap.exceeded_budget, 1);
+        assert_eq!(snap.failed, 1);
+        // Sorted deterministically by (stage_tag, digest): Vertex(0), Fragment(1), Compute(2).
+        assert_eq!(snap.compiled[0].stage_tag, stage_key(ShaderStage::Vertex));
+        assert_eq!(*snap.compiled[0].words, vs_words);
+        assert_eq!(snap.compiled[1].stage_tag, stage_key(ShaderStage::Fragment));
+        assert_eq!(*snap.compiled[1].words, ps_words);
+        assert_eq!(snap.compiled[2].stage_tag, stage_key(ShaderStage::Compute));
+        assert_eq!(snap.compiled[2].word_count, 2048);
+        assert_eq!(*snap.compiled[2].words, cs_words);
+
+        // Corrupt zstd entry is counted as materialize_failed without panicking.
+        let mut corrupt_map = HashMap::new();
+        corrupt_map.insert(
+            ([0xAA; 32], stage_key(ShaderStage::Compute)),
+            CachedShaderEntry::Compiled {
+                bucket: TranslatorBucket::Raw,
+                is_bvh: false,
+                words: SpirvWordStore::Zstd {
+                    compressed: Arc::from(b"not-valid-zstd".as_slice()),
+                    word_count: 1024,
+                    live: Default::default(),
+                },
+                required_subgroup_size: None,
+                inline_static_samplers: Arc::new(Vec::new()),
+                param_widths: CachedShaderEntry::new_param_widths_slot(None),
+            },
+        );
+        let corrupt_cache = ShaderCache::from_loaded_entries(corrupt_map, 1, 0, 0);
+        let corrupt_snap = corrupt_cache.compiled_entries_snapshot();
+        assert!(corrupt_snap.compiled.is_empty());
+        assert_eq!(corrupt_snap.materialize_failed, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

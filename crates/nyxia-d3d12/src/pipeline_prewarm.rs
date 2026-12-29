@@ -1125,6 +1125,9 @@ struct Queue {
     next_seq: u64,
     in_flight: usize,
     shutdown: bool,
+    /// Number of worker threads currently parked in the empty-queue `work.wait(q)` loop.
+    #[cfg(test)]
+    parked_idle_workers: usize,
 }
 
 struct Shared {
@@ -1159,7 +1162,18 @@ impl Shared {
             {
                 let mut q = self.lock();
                 while !q.shutdown && q.jobs.is_empty() {
+                    #[cfg(test)]
+                    {
+                        q.parked_idle_workers += 1;
+                        if q.in_flight == 0 {
+                            self.idle.notify_all();
+                        }
+                    }
                     q = self.work.wait(q).unwrap_or_else(|p| p.into_inner());
+                    #[cfg(test)]
+                    {
+                        q.parked_idle_workers -= 1;
+                    }
                 }
                 if q.shutdown {
                     return None;
@@ -1415,6 +1429,8 @@ impl PipelinePrewarmPool {
                 next_seq: 0,
                 in_flight: 0,
                 shutdown: false,
+                #[cfg(test)]
+                parked_idle_workers: 0,
             }),
             work: Condvar::new(),
             idle: Condvar::new(),
@@ -1617,12 +1633,23 @@ impl PipelinePrewarmPool {
             .map(|(_, job)| job.target)
     }
 
-    /// Block until the queue is empty and no job is running, or `timeout` elapses.
+    /// Block until the queue is empty, no job is running, and every spawned worker has returned to
+    /// the empty-queue idle wait (guaranteeing no worker retains a stale sampled throttle limit
+    /// across phase transitions), or `timeout` elapses.
     #[cfg(test)]
     pub(crate) fn wait_idle(&self, timeout: std::time::Duration) -> bool {
+        let expected_workers = self.workers.lock().unwrap_or_else(|p| p.into_inner()).len();
         let deadline = std::time::Instant::now() + timeout;
+        let mut woke_throttled = false;
         let mut q = self.shared.lock();
-        while !(q.jobs.is_empty() && q.in_flight == 0) {
+        while !(q.jobs.is_empty()
+            && q.in_flight == 0
+            && (q.shutdown || q.parked_idle_workers >= expected_workers))
+        {
+            if q.jobs.is_empty() && q.in_flight == 0 && !q.shutdown && !woke_throttled {
+                woke_throttled = true;
+                self.shared.work.notify_all();
+            }
             let now = std::time::Instant::now();
             if now >= deadline {
                 return false;
@@ -1972,12 +1999,19 @@ SwapTotal:       4194304 kB
             "no prewarm job may dequeue while paused at limit=0"
         );
         assert_eq!(pool.queue_len(), 2);
-        let snap_paused = crate::trace::snapshot_gpu_execution_milestones().pso;
         assert!(pool.wait_effective_limit(0, TIMEOUT));
-        assert!(
-            snap_paused.prewarm_throttled_waits > waits_before,
-            "throttled_waits must increment while parked at 0"
-        );
+        let wait_deadline = Instant::now() + TIMEOUT;
+        while crate::trace::snapshot_gpu_execution_milestones()
+            .pso
+            .prewarm_throttled_waits
+            <= waits_before
+        {
+            assert!(
+                Instant::now() < wait_deadline,
+                "throttled_waits must increment while parked at 0"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
 
         let demand_tmpl = Arc::new(fx.compute(99, None));
         demand_tmpl

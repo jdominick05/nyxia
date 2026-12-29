@@ -62,9 +62,11 @@ pub mod rt_control;
 pub mod session_host;
 pub mod shader;
 pub mod shader_cache;
+pub mod shader_capture;
 pub mod shader_disk_cache;
 mod shader_mem_cache;
 pub(crate) mod shader_word_store;
+pub mod skip_ledger;
 pub(crate) mod spirv_mesh_compact;
 pub(crate) mod spirv_module;
 pub(crate) mod spirv_rt_adapt;
@@ -105,8 +107,9 @@ pub use frame_inspect::{
     is_capturing as is_frame_inspect_capturing, is_enabled as is_frame_inspect_enabled,
 };
 pub use native_present::{
-    MAX_NATIVE_OVERLAY_LAYERS, NativeOverlayLayer, NativeSwapchainPresenter,
-    compute_letterbox_viewport,
+    MAX_NATIVE_OVERLAY_LAYERS, MAX_OVERLAY_MESH_DRAWS, NativeOverlayLayer,
+    NativeSwapchainPresenter, OverlayAtlasUpdate, OverlayMeshDraw, OverlayMeshFrame,
+    OverlayTextureId, OverlayVertex, compute_letterbox_viewport,
 };
 pub use nobc_fssm::{
     FssmEmitCounters, fssm_bvh_float_mode_requested, fssm_emit_counters,
@@ -170,3 +173,4 @@ pub use shader_disk_cache::{
     inspect_shader_cache_header, load_shader_cache_from_path, save_shader_cache_to_path,
     sibling_shader_cache_path, sibling_shader_cache_wal_path,
 };
+pub use shader_mem_cache::{ShaderCacheCompiledSnapshot, ShaderCacheEntriesSnapshot};

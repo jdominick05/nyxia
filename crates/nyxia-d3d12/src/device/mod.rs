@@ -285,6 +285,15 @@ impl TextureAddressRegistry {
         }
     }
 
+    /// The guest address and entry of a registered texture. A linear search, for diagnostics.
+    pub(crate) fn find(&self, texture_id: TextureId) -> Option<(u64, TextureVaEntry)> {
+        let guard = self.entries.read().unwrap_or_else(|p| p.into_inner());
+        guard.iter().find_map(|(&gpu_va, bucket)| {
+            let entry = bucket.iter().rev().find(|e| e.texture_id == texture_id)?;
+            Some((gpu_va, *entry))
+        })
+    }
+
     /// Look up the most recently registered placed texture at `gpu_va`.
     pub fn resolve(&self, gpu_va: u64) -> Option<TextureVaEntry> {
         let guard = self.entries.read().unwrap_or_else(|p| p.into_inner());

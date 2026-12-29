@@ -19,6 +19,7 @@ use gantry_host_api::command::{
     DrawArgs, DrawIndexedArgs, IndexBufferView, IndirectArgs, RenderPassDesc, RootConstants,
     RootDescriptor, ScissorRect, SubmitDesc, TextureCopy, VertexBufferView, Viewport,
 };
+use gantry_host_api::descriptor::DescriptorKind;
 use gantry_host_api::descriptor::{
     Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange,
 };
@@ -29,6 +30,7 @@ use gantry_host_api::handle::{
     HeapId, RootSignatureId, SwapchainId, TextureId, TextureViewId,
 };
 use gantry_host_api::mock::MockHost;
+use gantry_host_api::pipeline::TableRange;
 use gantry_host_api::pipeline::{
     ComputePipelineDesc, GraphicsPipelineDesc, GraphicsPipelineDescEx, RootSignatureDesc,
 };
@@ -40,41 +42,47 @@ use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, Sw
 use nyxia_d3d12::cmdlist::ID3D12XboxGraphicsCommandListVtbl;
 use nyxia_d3d12::com::{
     E_FAIL, E_INVALIDARG, E_NOTIMPL, E_POINTER, GUID, HRESULT, IID_ID3D12COMMAND_ALLOCATOR,
-    IID_ID3D12COMMAND_SIGNATURE, IID_ID3D12DESCRIPTOR_HEAP, IID_ID3D12DEVICE11,
-    IID_ID3D12GRAPHICS_COMMAND_LIST, IID_ID3D12PIPELINE_STATE, IID_ID3D12RESOURCE,
-    IID_ID3D12ROOT_SIGNATURE, IUnknownVtbl, S_OK,
+    IID_ID3D12COMMAND_QUEUE, IID_ID3D12COMMAND_SIGNATURE, IID_ID3D12DESCRIPTOR_HEAP,
+    IID_ID3D12DEVICE11, IID_ID3D12GRAPHICS_COMMAND_LIST, IID_ID3D12PIPELINE_STATE,
+    IID_ID3D12RESOURCE, IID_ID3D12ROOT_SIGNATURE, IUnknownVtbl, S_OK,
 };
 use nyxia_d3d12::device::{ID3D12Device, ID3D12DeviceVtbl};
 use nyxia_d3d12::heap::ID3D12DescriptorHeap;
 use nyxia_d3d12::pipeline::{
     ID3D12PipelineState, PipelineKind, PipelineState, UnavailablePsoInfo, new_unavailable_pipeline,
 };
+use nyxia_d3d12::queue::ID3D12CommandQueue;
+use nyxia_d3d12::resource::ID3D12Resource;
 use nyxia_d3d12::root_sig::{NyrsRootSignature, RootParamMeta};
 use nyxia_d3d12::trace::{PsoTraceStage, guid_to_bytes, snapshot_gpu_execution_milestones};
 use nyxia_d3d12::types::{
-    D3D12_BLEND_DESC, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_SIGNATURE_DESC,
-    D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_DEPTH_STENCIL_DESC, D3D12_DESCRIPTOR_HEAP_DESC,
-    D3D12_DESCRIPTOR_HEAP_FLAG_NONE, D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_UPLOAD, D3D12_INDIRECT_ARGUMENT_CONSTANT,
-    D3D12_INDIRECT_ARGUMENT_DESC, D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
-    D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW,
-    D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, D3D12_INDIRECT_ARGUMENT_UNION,
-    D3D12_INPUT_ELEMENT_DESC, D3D12_INPUT_LAYOUT_DESC, D3D12_PIPELINE_STATE_STREAM_DESC,
-    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS,
-    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS,
+    D3D12_BLEND_DESC, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC,
+    D3D12_COMMAND_SIGNATURE_DESC, D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_CPU_DESCRIPTOR_HANDLE,
+    D3D12_DEPTH_STENCIL_DESC, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+    D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_HEAP_FLAG_NONE,
+    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_UPLOAD,
+    D3D12_INDIRECT_ARGUMENT_CONSTANT, D3D12_INDIRECT_ARGUMENT_DESC,
+    D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+    D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
+    D3D12_INDIRECT_ARGUMENT_UNION, D3D12_INPUT_ELEMENT_DESC, D3D12_INPUT_LAYOUT_DESC,
+    D3D12_PIPELINE_STATE_STREAM_DESC, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS,
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS,
     D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, D3D12_RASTERIZER_DESC, D3D12_RESOURCE_DESC,
     D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON,
-    D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RT_FORMAT_ARRAY, D3D12_SHADER_BYTECODE,
-    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN, DXGI_FORMAT_R8G8B8A8_UNORM,
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_GENERIC_READ,
+    D3D12_RT_FORMAT_ARRAY, D3D12_SHADER_BYTECODE, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+    D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_UNORDERED_ACCESS_VIEW_DESC, DXGI_FORMAT_R8G8B8A8_UNORM,
     DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 use nyxia_d3d12::xbox_device::XboxDeviceExtensionFn;
 use nyxia_d3d12::{
-    D3D12RuntimeContext, FrameSink, win64_d3d12_create_device, win64_d3d12_xbox_create_device,
+    D3D12RuntimeContext, FrameSink, GuestVirtualAllocation, VirtualAllocationQueryCallback,
+    win64_d3d12_create_device, win64_d3d12_xbox_create_device,
 };
 
 const FILL_CS_DXIL: &[u8] = include_bytes!("fixtures/fill_cs_6_0.dxil");
@@ -1186,6 +1194,807 @@ fn pipeline_state_layout_invariants_and_strict_windows_vs_xbox_origin_fallback()
         let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
         assert_eq!(delta.unavailable_psos_created, 7);
         assert_eq!(delta.total_successful_psos(), 0);
+    });
+}
+
+#[test]
+fn skipped_work_is_attributed_to_its_pipeline_shader_and_submission() {
+    let _lock = TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    with_device(true, |_host, dev_ptr, cs_rs, _gfx_rs| {
+        // The default path: the shader is translated, and refused, at first bind.
+        unsafe { &*(dev_ptr as *const ID3D12Device) }
+            .state
+            .set_eager_pipelines(false);
+        let dvt = unsafe { &*(*(dev_ptr as *const ID3D12Device)).vtbl };
+        let junk = *b"skip attribution: not a shader";
+        let mut pso: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (dvt.create_compute_pipeline_state)(
+                    dev_ptr,
+                    &make_cs_desc(cs_rs, &junk),
+                    &IID_ID3D12PIPELINE_STATE,
+                    &mut pso,
+                )
+            },
+            S_OK
+        );
+        let mut alloc: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (dvt.create_command_allocator)(
+                    dev_ptr,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    &IID_ID3D12COMMAND_ALLOCATOR,
+                    &mut alloc,
+                )
+            },
+            S_OK
+        );
+        let mut cl: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (dvt.create_command_list)(
+                    dev_ptr,
+                    0,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    alloc,
+                    std::ptr::null_mut(),
+                    &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                    &mut cl,
+                )
+            },
+            S_OK
+        );
+        let buffer = create_upload_buffer(dev_ptr, dvt, &[0u8; 256]);
+        let rvt = unsafe { &*(*(buffer as *const ID3D12Resource)).vtbl };
+        let va = unsafe { (rvt.get_gpu_virtual_address)(buffer) };
+        let queue_desc = D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        };
+        let mut queue: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (dvt.create_command_queue)(
+                    dev_ptr,
+                    &queue_desc,
+                    &IID_ID3D12COMMAND_QUEUE,
+                    &mut queue,
+                )
+            },
+            S_OK
+        );
+
+        let cl_vt = unsafe { &**(cl as *const *const ID3D12XboxGraphicsCommandListVtbl) };
+        unsafe {
+            (cl_vt.set_compute_root_signature)(cl, cs_rs);
+            (cl_vt.set_compute_root_unordered_access_view)(cl, 1, va);
+            (cl_vt.set_pipeline_state)(cl, pso);
+            (cl_vt.dispatch)(cl, 1, 1, 1);
+            (cl_vt.dispatch)(cl, 1, 1, 1);
+            assert_eq!((cl_vt.close)(cl), S_OK);
+            let qvt = &*(*(queue as *const ID3D12CommandQueue)).vtbl;
+            (qvt.execute_command_lists)(queue, 1, [cl].as_ptr());
+        }
+
+        let table = nyxia_d3d12::skip_ledger::skipped_work_table().expect("table");
+        let digest: String = blake3::hash(&junk).to_hex().to_string();
+        let row = table
+            .split("[nyxia-skip] row ")
+            .find(|row| row.contains(&digest))
+            .expect("row of the refused shader");
+        assert!(row.contains("stage=compute"), "{row}");
+        assert!(
+            row.contains(&format!("shader compute={digest} refusal=\"")),
+            "{row}"
+        );
+        assert!(
+            row.contains("recorded=2 direct=2 indirect=0 submitted=2 first=[frame:0 submission:"),
+            "{row}"
+        );
+        assert!(row.contains(" after-passes:0 op:"), "{row}");
+        assert!(row.contains("call: direct dispatch groups=1x1x1"), "{row}");
+        assert!(
+            row.contains("uav: param1 root-uav u0,space0 guest-address="),
+            "{row}"
+        );
+        assert!(row.contains("size=256 buffer#"), "{row}");
+
+        unsafe {
+            com_release(queue);
+            com_release(cl);
+            com_release(alloc);
+            com_release(buffer);
+            com_release(pso);
+        }
+    });
+}
+
+/// A device in the default deferred mode with a command list, a queue and a way to build the
+/// objects a skipped call binds.
+struct SkipFixture<'a> {
+    dev: *mut c_void,
+    dvt: &'a ID3D12DeviceVtbl,
+}
+
+impl SkipFixture<'_> {
+    fn root_signature(&self, parameters: Vec<RootParamMeta>) -> *mut c_void {
+        let blob = NyrsRootSignature {
+            parameters,
+            static_samplers: Vec::new(),
+        }
+        .encode();
+        let mut out = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (self.dvt.create_root_signature)(
+                    self.dev,
+                    0,
+                    blob.as_ptr().cast(),
+                    blob.len(),
+                    &IID_ID3D12ROOT_SIGNATURE,
+                    &mut out,
+                )
+            },
+            S_OK
+        );
+        out
+    }
+
+    fn compute_pso(&self, root: *mut c_void, shader: &[u8]) -> *mut c_void {
+        let mut out = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (self.dvt.create_compute_pipeline_state)(
+                    self.dev,
+                    &make_cs_desc(root, shader),
+                    &IID_ID3D12PIPELINE_STATE,
+                    &mut out,
+                )
+            },
+            S_OK
+        );
+        out
+    }
+
+    fn list(&self) -> (*mut c_void, *mut c_void) {
+        let mut alloc = std::ptr::null_mut();
+        let mut cl = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                (self.dvt.create_command_allocator)(
+                    self.dev,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    &IID_ID3D12COMMAND_ALLOCATOR,
+                    &mut alloc,
+                ),
+                S_OK
+            );
+            assert_eq!(
+                (self.dvt.create_command_list)(
+                    self.dev,
+                    0,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    alloc,
+                    std::ptr::null_mut(),
+                    &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                    &mut cl,
+                ),
+                S_OK
+            );
+        }
+        (alloc, cl)
+    }
+
+    fn submit(&self, cl: *mut c_void) {
+        let desc = D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        };
+        let mut queue = std::ptr::null_mut();
+        unsafe {
+            let cl_vt = &**(cl as *const *const ID3D12XboxGraphicsCommandListVtbl);
+            assert_eq!((cl_vt.close)(cl), S_OK);
+            assert_eq!(
+                (self.dvt.create_command_queue)(
+                    self.dev,
+                    &desc,
+                    &IID_ID3D12COMMAND_QUEUE,
+                    &mut queue,
+                ),
+                S_OK
+            );
+            let qvt = &*(*(queue as *const ID3D12CommandQueue)).vtbl;
+            (qvt.execute_command_lists)(queue, 1, [cl].as_ptr());
+            com_release(queue);
+        }
+    }
+
+    /// A default-heap resource that unordered-access views can be made of.
+    fn uav_resource(&self, dimension: u32) -> *mut c_void {
+        let heap = D3D12_HEAP_PROPERTIES {
+            ty: D3D12_HEAP_TYPE_DEFAULT,
+            cpu_page_property: 0,
+            memory_pool_preference: 0,
+            creation_node_mask: 1,
+            visible_node_mask: 1,
+        };
+        let buffer = dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+        let desc = D3D12_RESOURCE_DESC {
+            dimension,
+            alignment: 0,
+            width: if buffer { 4096 } else { 16 },
+            height: if buffer { 1 } else { 16 },
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: if buffer {
+                DXGI_FORMAT_UNKNOWN
+            } else {
+                DXGI_FORMAT_R8G8B8A8_UNORM
+            },
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: if buffer {
+                D3D12_TEXTURE_LAYOUT_ROW_MAJOR
+            } else {
+                D3D12_TEXTURE_LAYOUT_UNKNOWN
+            },
+            flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        };
+        let mut out = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (self.dvt.create_committed_resource)(
+                    self.dev,
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    std::ptr::null(),
+                    &IID_ID3D12RESOURCE,
+                    &mut out,
+                )
+            },
+            S_OK
+        );
+        out
+    }
+}
+
+fn with_skip_fixture(f: impl FnOnce(&SkipFixture<'_>)) {
+    with_device(true, |_host, dev, _cs_rs, _gfx_rs| {
+        // The default path: the shader is translated, and refused, at first bind.
+        unsafe { &*(dev as *const ID3D12Device) }
+            .state
+            .set_eager_pipelines(false);
+        let dvt = unsafe { &*(*(dev as *const ID3D12Device)).vtbl };
+        f(&SkipFixture { dev, dvt });
+    });
+}
+
+fn skipped_row(digest: &[u8]) -> String {
+    let digest = blake3::hash(digest).to_hex().to_string();
+    nyxia_d3d12::skip_ledger::skipped_work_table()
+        .expect("table")
+        .split("[nyxia-skip] row ")
+        .find(|row| row.contains(&digest))
+        .expect("row of the refused shader")
+        .to_owned()
+}
+
+#[test]
+fn skipped_dispatches_name_table_uavs_root_parameters_and_counts() {
+    let _lock = TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    with_skip_fixture(|fx| {
+        let dvt = fx.dvt;
+        let range = |kind, count| TableRange::new(kind, count);
+        let root = fx.root_signature(vec![
+            RootParamMeta::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 2,
+            },
+            // Two SRVs, then two UAVs.
+            RootParamMeta::Table {
+                shader_register: 0,
+                register_space: 0,
+                ranges: vec![
+                    range(DescriptorKind::ShaderResourceView, 2),
+                    range(DescriptorKind::UnorderedAccessView, 2),
+                ],
+            },
+            RootParamMeta::Uav {
+                shader_register: 5,
+                register_space: 0,
+            },
+            RootParamMeta::Srv {
+                shader_register: 7,
+                register_space: 0,
+            },
+            // Unbounded: the host binds nothing, but the slots are still there to read.
+            RootParamMeta::Table {
+                shader_register: 60,
+                register_space: 1,
+                ranges: vec![range(DescriptorKind::UnorderedAccessView, u32::MAX)],
+            },
+            // More UAVs than one row lists.
+            RootParamMeta::Table {
+                shader_register: 10,
+                register_space: 0,
+                ranges: vec![range(DescriptorKind::UnorderedAccessView, 40)],
+            },
+            // Declared and never set.
+            RootParamMeta::Table {
+                shader_register: 90,
+                register_space: 2,
+                ranges: vec![range(DescriptorKind::UnorderedAccessView, 1)],
+            },
+        ]);
+        let junk = b"skip attribution: table shader";
+        let pso = fx.compute_pso(root, junk);
+
+        let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            num_descriptors: 64,
+            flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            node_mask: 0,
+        };
+        let mut heap = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (dvt.create_descriptor_heap)(
+                    fx.dev,
+                    &heap_desc,
+                    &IID_ID3D12DESCRIPTOR_HEAP,
+                    &mut heap,
+                )
+            },
+            S_OK
+        );
+        let hvt = unsafe { &*(*(heap as *const ID3D12DescriptorHeap)).vtbl };
+        let increment = unsafe { (dvt.get_descriptor_handle_increment_size)(fx.dev, 0) };
+        let cpu = unsafe { (hvt.get_cpu_handle)(heap) };
+        let gpu = unsafe { (hvt.get_gpu_handle)(heap) };
+        let buffer = fx.uav_resource(D3D12_RESOURCE_DIMENSION_BUFFER);
+        let texture = fx.uav_resource(D3D12_RESOURCE_DIMENSION_TEXTURE2D);
+        let buffer_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            format: DXGI_FORMAT_UNKNOWN,
+            view_dimension: 1,
+            first_element_or_mip: 0,
+            num_elements_or_plane: 64,
+            structure_byte_stride: 16,
+        };
+        // A staging heap, for a descriptor that arrives by copy after the dispatch is recorded.
+        let staging_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            flags: 0,
+            ..heap_desc
+        };
+        let mut staging = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (dvt.create_descriptor_heap)(
+                    fx.dev,
+                    &staging_desc,
+                    &IID_ID3D12DESCRIPTOR_HEAP,
+                    &mut staging,
+                )
+            },
+            S_OK
+        );
+        let staging_cpu = unsafe { (hvt.get_cpu_handle)(staging) };
+        let uav_at = |base: D3D12_CPU_DESCRIPTOR_HANDLE, slot: u32, resource: *mut c_void| {
+            let mut handle = base;
+            handle.ptr += (slot * increment) as usize;
+            let desc = if resource == buffer {
+                &buffer_uav as *const _
+            } else {
+                std::ptr::null()
+            };
+            unsafe {
+                (dvt.create_unordered_access_view)(
+                    fx.dev,
+                    resource,
+                    std::ptr::null_mut(),
+                    desc,
+                    handle,
+                );
+            }
+        };
+        let uav = |slot, resource| uav_at(cpu, slot, resource);
+        uav_at(staging_cpu, 0, buffer);
+        // Table at slot 1: the SRV slots hold views too, and must not be listed as written.
+        // Slot 3 is filled by copy, after recording.
+        for slot in [1, 2] {
+            uav(slot, buffer);
+        }
+        uav(4, texture);
+        for slot in 5..45 {
+            uav(slot, buffer);
+        }
+        let table_at = |slot: u32| {
+            let mut handle = gpu;
+            handle.ptr += u64::from(slot * increment);
+            handle
+        };
+
+        let dispatch_arg = D3D12_INDIRECT_ARGUMENT_DESC {
+            ty: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+            data: D3D12_INDIRECT_ARGUMENT_UNION::default(),
+        };
+        let signature_desc = D3D12_COMMAND_SIGNATURE_DESC {
+            byte_stride: 12,
+            num_argument_descs: 1,
+            p_argument_descs: &dispatch_arg,
+            node_mask: 0,
+        };
+        let mut signature = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (dvt.create_command_signature)(
+                    fx.dev,
+                    &signature_desc,
+                    std::ptr::null_mut(),
+                    &IID_ID3D12COMMAND_SIGNATURE,
+                    &mut signature,
+                )
+            },
+            S_OK
+        );
+        let args: Vec<u8> = [7u32, 8, 9].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let arg_buffer = create_upload_buffer(fx.dev, dvt, &args);
+        let rvt = unsafe { &*(*(buffer as *const ID3D12Resource)).vtbl };
+        let va = unsafe { (rvt.get_gpu_virtual_address)(buffer) };
+
+        let (alloc, cl) = fx.list();
+        let cl_vt = unsafe { &**(cl as *const *const ID3D12XboxGraphicsCommandListVtbl) };
+        let constants = [0x11u32, 0x22];
+        unsafe {
+            (cl_vt.set_descriptor_heaps)(cl, 1, [heap].as_ptr());
+            (cl_vt.set_compute_root_signature)(cl, root);
+            (cl_vt.set_compute_root_32bit_constants)(cl, 0, 2, constants.as_ptr().cast(), 0);
+            (cl_vt.set_compute_root_descriptor_table)(cl, 1, table_at(1));
+            (cl_vt.set_compute_root_unordered_access_view)(cl, 2, va);
+            (cl_vt.set_compute_root_shader_resource_view)(cl, 3, va + 256);
+            (cl_vt.set_compute_root_descriptor_table)(cl, 4, table_at(40));
+            (cl_vt.set_compute_root_descriptor_table)(cl, 5, table_at(5));
+            (cl_vt.set_pipeline_state)(cl, pso);
+            (cl_vt.dispatch)(cl, 3, 2, 1);
+            (cl_vt.execute_indirect)(cl, signature, 1, arg_buffer, 0, std::ptr::null_mut(), 0);
+        }
+        let mut destination = cpu;
+        destination.ptr += (3 * increment) as usize;
+        unsafe {
+            (dvt.copy_descriptors_simple)(
+                fx.dev,
+                1,
+                destination,
+                staging_cpu,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            );
+        }
+        // The guest allocator, which classifies the root view addresses.
+        let query: VirtualAllocationQueryCallback = Arc::new(move |address| {
+            Some(GuestVirtualAllocation {
+                allocation_base: va as usize,
+                allocation_size: 0x2_0000,
+                region_base: va as usize,
+                region_size: 0x1_0000,
+                committed: true,
+                protection: 4,
+                is_physical: false,
+            })
+            .filter(|_| address >= va as usize)
+        });
+        let ctx = D3D12RuntimeContext::new(
+            Arc::new(RecordingTestHost::new()) as Arc<dyn HostGpu>,
+            Arc::new(FrameSink::new()),
+            None,
+        )
+        .with_virtual_allocation_query(query);
+        {
+            let _guard = ctx.enter();
+            fx.submit(cl);
+        }
+
+        let row = skipped_row(junk);
+        for expected in [
+            "call: direct dispatch groups=3x2x1",
+            "call: indirect max_commands=1 args=buffer#",
+            "first-command-when-recorded=[0x7,0x8,0x9]",
+            "uav: param1 table range1 from heap slot 3: declared=2 scanned=2 written=2 listed=2",
+            "uav: param1 table range1 uav slot 2: buffer address=0x",
+            "size=1024 stride=16",
+            "uav: param1 table range1 uav slot 3: texture#",
+            "uav: param2 root-uav u5,space0 guest-address=0x",
+            "uav: param4 table range0 from heap slot 40: declared=unbounded scanned=24 written=5 \
+             listed=5 unsynced",
+            "uav: param4 table range0 uav slot 0: buffer address=0x",
+            "uav: param5 table range0 from heap slot 5: declared=40 scanned=40 written=40 \
+             listed=16 (cut)",
+            "uav: param5 table range0 uav slot 0: buffer address=0x",
+            "root: param0 root-constants b0,space0 values=[0x11,0x22]",
+            "root: param1 table from register 0,space0, heap slot 1",
+            "root: param4 table from register 60,space1, heap slot 40, not bound on the host",
+            "root: param5 table from register 10,space0, heap slot 5",
+            "root: param6 table: nothing bound",
+            "root: param3 root-srv t7,space0 guest-address=0x",
+            "binding=buffer",
+            "class=virtual_region remaining=65536",
+            "class=virtual_region remaining=65280",
+            "recorded=2 direct=1 indirect=1 submitted=2 first=[frame:0 submission:",
+        ] {
+            assert!(row.contains(expected), "missing {expected:?} in {row}");
+        }
+        assert!(!row.contains("param1 table range0"), "{row}");
+
+        unsafe {
+            for object in [
+                cl, alloc, signature, arg_buffer, texture, buffer, staging, heap, pso, root,
+            ] {
+                com_release(object);
+            }
+        }
+    });
+}
+
+#[test]
+fn skipped_tables_follow_the_latest_bind_and_keep_room_for_every_row() {
+    let _lock = TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    with_skip_fixture(|fx| {
+        let dvt = fx.dvt;
+        let table_of = |ranges| RootParamMeta::Table {
+            shader_register: 0,
+            register_space: 0,
+            ranges,
+        };
+        let range = |kind, count| TableRange::new(kind, count);
+        let uav = DescriptorKind::UnorderedAccessView;
+        let srv = DescriptorKind::ShaderResourceView;
+        let root_uav = || RootParamMeta::Uav {
+            shader_register: 9,
+            register_space: 0,
+        };
+        let four = fx.root_signature(vec![table_of(vec![range(uav, 4)])]);
+        let one = fx.root_signature(vec![table_of(vec![range(uav, 1)]), root_uav()]);
+        let mixed = fx.root_signature(vec![table_of(vec![range(srv, 1), range(uav, 1)])]);
+        let reads = fx.root_signature(vec![table_of(vec![range(srv, 1)])]);
+        let reads_two = fx.root_signature(vec![table_of(vec![range(srv, 2)])]);
+
+        let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            num_descriptors: 128,
+            flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            node_mask: 0,
+        };
+        let mut heap = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (dvt.create_descriptor_heap)(
+                    fx.dev,
+                    &heap_desc,
+                    &IID_ID3D12DESCRIPTOR_HEAP,
+                    &mut heap,
+                )
+            },
+            S_OK
+        );
+        let hvt = unsafe { &*(*(heap as *const ID3D12DescriptorHeap)).vtbl };
+        let increment = unsafe { (dvt.get_descriptor_handle_increment_size)(fx.dev, 0) };
+        let cpu = unsafe { (hvt.get_cpu_handle)(heap) };
+        let gpu = unsafe { (hvt.get_gpu_handle)(heap) };
+        let buffer = fx.uav_resource(D3D12_RESOURCE_DIMENSION_BUFFER);
+        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            format: DXGI_FORMAT_UNKNOWN,
+            view_dimension: 1,
+            first_element_or_mip: 0,
+            num_elements_or_plane: 64,
+            structure_byte_stride: 16,
+        };
+        for slot in 0..128u32 {
+            let mut handle = cpu;
+            handle.ptr += (slot * increment) as usize;
+            unsafe {
+                (dvt.create_unordered_access_view)(
+                    fx.dev,
+                    buffer,
+                    std::ptr::null_mut(),
+                    &desc,
+                    handle,
+                );
+            }
+        }
+        let at = |slot: u32| {
+            let mut handle = gpu;
+            handle.ptr += u64::from(slot * increment);
+            handle
+        };
+        let rvt = unsafe { &*(*(buffer as *const ID3D12Resource)).vtbl };
+        let va = unsafe { (rvt.get_gpu_virtual_address)(buffer) };
+
+        let shaders: [&[u8]; 8] = [
+            b"skip tables: bound then unbound.",
+            b"skip tables: unbound then bound.",
+            b"skip tables: two signatures.....",
+            b"skip tables: signature change...",
+            b"skip tables: first of three.....",
+            b"skip tables: second of three....",
+            b"skip tables: third of three.....",
+            b"skip tables: more than one row..",
+        ];
+        let psos = shaders.map(|shader| fx.compute_pso(one, shader));
+        let (alloc, cl) = fx.list();
+        let cl_vt = unsafe { &**(cl as *const *const ID3D12XboxGraphicsCommandListVtbl) };
+        unsafe {
+            let signature = |root| (cl_vt.set_compute_root_signature)(cl, root);
+            let table = |slot| (cl_vt.set_compute_root_descriptor_table)(cl, 0, at(slot));
+            let dispatch = |pso: usize| {
+                (cl_vt.set_pipeline_state)(cl, psos[pso]);
+                (cl_vt.dispatch)(cl, 1, 1, 1);
+            };
+            (cl_vt.set_descriptor_heaps)(cl, 1, [heap].as_ptr());
+
+            // Four UAVs from slot 126 do not fit 128 descriptors: the host binds nothing.
+            signature(four);
+            table(10);
+            table(126);
+            dispatch(0);
+            table(126);
+            table(10);
+            dispatch(1);
+
+            // The same parameter, heap and slot under two signatures.
+            signature(one);
+            table(20);
+            dispatch(2);
+            signature(mixed);
+            table(20);
+            dispatch(2);
+
+            // A signature change drops both a bound and an unbound table.
+            signature(four);
+            table(10);
+            table(126);
+            signature(one);
+            dispatch(3);
+
+            // Twelve tables and addresses in each of three rows: more than one row's limit
+            // between them.
+            for row in 0..3u32 {
+                for n in 0..12u32 {
+                    table(row * 12 + n);
+                    (cl_vt.set_compute_root_unordered_access_view)(
+                        cl,
+                        1,
+                        va + u64::from((row * 12 + n) * 16),
+                    );
+                    dispatch(4 + row as usize);
+                }
+            }
+
+            // Forty tables in one row, none with a UAV. Only twenty distinct root lines, so
+            // nothing but the table limit cuts this row.
+            for root in [reads, reads_two] {
+                signature(root);
+                for slot in 0..20 {
+                    table(slot);
+                    dispatch(7);
+                }
+            }
+        }
+        fx.submit(cl);
+
+        let rows = shaders.map(skipped_row);
+        let has = |row: usize, text: &str| {
+            assert!(
+                rows[row].contains(text),
+                "missing {text:?} in {}",
+                rows[row]
+            );
+        };
+        let lacks = |row: usize, text: &str| {
+            assert!(!rows[row].contains(text), "{text:?} in {}", rows[row]);
+        };
+        has(0, "heap slot 126, not bound on the host");
+        has(0, "range0 from heap slot 126: declared=4 scanned=2");
+        lacks(0, "from heap slot 10:");
+        has(1, "range0 from heap slot 10: declared=4 scanned=4");
+        lacks(1, "not bound on the host");
+        lacks(1, "from heap slot 126:");
+
+        has(2, "range0 from heap slot 20: declared=1");
+        has(2, "range1 from heap slot 21: declared=1");
+
+        has(3, "param0 table: nothing bound");
+        lacks(3, "from heap slot");
+
+        for row in 0..3 {
+            let last = row * 12 + 11;
+            has(
+                4 + row,
+                &format!("range0 from heap slot {last}: declared=1"),
+            );
+            let address = va + (last * 16) as u64;
+            has(4 + row, &format!("origin: guest-address={address:#x} "));
+            lacks(4 + row, "lists cut");
+        }
+
+        has(7, "lists cut");
+        has(7, "uav: none listed, but not every binding was read");
+        lacks(7, "none known on the CPU");
+
+        unsafe {
+            for object in [cl, alloc, buffer, heap, four, one, mixed, reads, reads_two] {
+                com_release(object);
+            }
+            for pso in psos {
+                com_release(pso);
+            }
+        }
+    });
+}
+
+#[test]
+fn skipped_work_with_nothing_bound_and_skipped_draws_say_so() {
+    let _lock = TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    with_skip_fixture(|fx| {
+        let dvt = fx.dvt;
+        let root = fx.root_signature(Vec::new());
+        let junk_cs = b"skip attribution: unbound shader";
+        let junk_ps = b"skip attribution: pixel shader..";
+        let compute = fx.compute_pso(root, junk_cs);
+        let mut graphics = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (dvt.create_graphics_pipeline_state)(
+                    fx.dev,
+                    &make_gfx_desc(root, TRI_VS_DXIL, junk_ps),
+                    &IID_ID3D12PIPELINE_STATE,
+                    &mut graphics,
+                )
+            },
+            S_OK
+        );
+        let (alloc, cl) = fx.list();
+        let cl_vt = unsafe { &**(cl as *const *const ID3D12XboxGraphicsCommandListVtbl) };
+        unsafe {
+            (cl_vt.set_compute_root_signature)(cl, root);
+            (cl_vt.set_pipeline_state)(cl, compute);
+            (cl_vt.dispatch)(cl, 4, 5, 6);
+            (cl_vt.set_pipeline_state)(cl, graphics);
+            (cl_vt.draw_instanced)(cl, 3, 2, 0, 0);
+            (cl_vt.draw_indexed_instanced)(cl, 6, 1, 0, 0, 0);
+        }
+        fx.submit(cl);
+
+        let row = skipped_row(junk_cs);
+        for expected in [
+            "call: direct dispatch groups=4x5x6",
+            "uav: none known on the CPU",
+            "root: nothing bound",
+        ] {
+            assert!(row.contains(expected), "missing {expected:?} in {row}");
+        }
+        let row = skipped_row(junk_ps);
+        let vertex = blake3::hash(TRI_VS_DXIL).to_hex().to_string();
+        for expected in [
+            format!("shader vertex={vertex} refusal=none"),
+            "shader pixel=".to_owned(),
+            "call: direct draw vertices=3 instances=2".to_owned(),
+            "call: direct indexed-draw indices=6 instances=1".to_owned(),
+            "recorded=2 direct=2 indirect=0 submitted=2".to_owned(),
+        ] {
+            assert!(row.contains(&expected), "missing {expected:?} in {row}");
+        }
+
+        unsafe {
+            for object in [cl, alloc, graphics, compute, root] {
+                com_release(object);
+            }
+        }
     });
 }
 

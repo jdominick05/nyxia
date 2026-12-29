@@ -368,6 +368,7 @@ fn host_mutex_recursion_ownership_and_timeout() {
     // Recursive acquisition on owning thread succeeds.
     assert_eq!(mtx.wait_timeout(Duration::ZERO), WaitResult::Signaled);
 
+    let (tx, rx) = std::sync::mpsc::channel();
     let mtx_worker = Arc::clone(&mtx);
     let threads = default_thread();
     let t = threads
@@ -380,6 +381,7 @@ fn host_mutex_recursion_ownership_and_timeout() {
                     WaitResult::TimedOut
                 );
                 assert!(mtx_worker.release().is_err());
+                tx.send(()).unwrap();
                 // Now wait for main thread to release both recursive holds.
                 assert_eq!(
                     mtx_worker.wait_timeout(Duration::from_secs(2)),
@@ -390,7 +392,8 @@ fn host_mutex_recursion_ownership_and_timeout() {
         )
         .unwrap();
 
-    std::thread::sleep(Duration::from_millis(25));
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("worker finished timeout and non-owner release checks");
     mtx.release().unwrap();
     assert!(mtx.is_owned());
     mtx.release().unwrap();

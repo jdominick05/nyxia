@@ -103,9 +103,11 @@ pub struct LaunchSession {
     pub(super) native_presenter_attached: Arc<AtomicBool>,
     pub(super) native_present_fallback: Arc<Mutex<Option<NativePresentStatus>>>,
     pub(super) native_teardown_done: Arc<AtomicBool>,
+    pub(super) presence_title: Arc<Mutex<Option<String>>>,
     pub(super) capture_first_nonblack: bool,
     pub(super) stop_initiated: AtomicBool,
     pub(super) session_started_at: Instant,
+    pub(super) session_started_at_unix: u64,
     pub(super) timeline: Arc<TimeToFirst3dTracker>,
     pub(super) startup_barrier_recorded: AtomicBool,
     pub(super) baseline_dstorage_phase_timers: nyxia_hle::dstorage::DStoragePhaseTimersSnapshot,
@@ -152,6 +154,7 @@ impl LaunchSession {
         settings: Arc<Mutex<Demo3dSettings>>,
     ) -> Self {
         let session_started_at = Instant::now();
+        let session_started_at_unix = crate::discord_presence::current_unix_timestamp();
         let baseline_dstorage_phase_timers =
             nyxia_hle::dstorage::begin_dstorage_phase_timers_session();
         let baseline_d3d12_phase_timers = nyxia_d3d12::trace::begin_d3d12_phase_timers_session();
@@ -220,9 +223,11 @@ impl LaunchSession {
                 NativePresentStatus::FallbackNoWindowTarget,
             ))),
             native_teardown_done: Arc::new(AtomicBool::new(false)),
+            presence_title: Arc::new(Mutex::new(Some("Nyxia 3D Temporal Demo".to_string()))),
             capture_first_nonblack: true,
             stop_initiated: AtomicBool::new(false),
             session_started_at,
+            session_started_at_unix,
             timeline,
             startup_barrier_recorded: AtomicBool::new(false),
             baseline_dstorage_phase_timers,
@@ -241,6 +246,7 @@ impl LaunchSession {
         settings: Arc<Mutex<BenchSessionSettings>>,
     ) -> Self {
         let session_started_at = Instant::now();
+        let session_started_at_unix = crate::discord_presence::current_unix_timestamp();
         let baseline_dstorage_phase_timers =
             nyxia_hle::dstorage::begin_dstorage_phase_timers_session();
         let baseline_d3d12_phase_timers = nyxia_d3d12::trace::begin_d3d12_phase_timers_session();
@@ -323,9 +329,11 @@ impl LaunchSession {
                 NativePresentStatus::FallbackNoWindowTarget,
             ))),
             native_teardown_done: Arc::new(AtomicBool::new(false)),
+            presence_title: Arc::new(Mutex::new(Some(BENCH_DISPLAY_TITLE.to_string()))),
             capture_first_nonblack: true,
             stop_initiated: AtomicBool::new(false),
             session_started_at,
+            session_started_at_unix,
             timeline,
             startup_barrier_recorded: AtomicBool::new(false),
             baseline_dstorage_phase_timers,
@@ -734,6 +742,22 @@ impl LaunchSession {
         Arc::clone(&self.native_teardown_done)
     }
 
+    /// Return the sanitized Rich Presence title resolved from `MicrosoftGame.config` (or built-in
+    /// clean-room demo title), or `None` when absent/unresolved. Never returns folder-derived names.
+    #[must_use]
+    pub fn presence_title(&self) -> Option<String> {
+        self.presence_title
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Unix timestamp (seconds) recorded when this session was launched.
+    #[must_use]
+    pub const fn session_started_at_unix(&self) -> u64 {
+        self.session_started_at_unix
+    }
+
     /// Snapshot privacy-safe runtime telemetry retained for `--launch` summary reporting.
     #[must_use]
     pub(crate) fn telemetry_snapshot(&self) -> LaunchSessionTelemetry {
@@ -857,6 +881,7 @@ impl LaunchSession {
             shader_cache_override,
         );
         let session_started_at = Instant::now();
+        let session_started_at_unix = crate::discord_presence::current_unix_timestamp();
         let baseline_dstorage_phase_timers =
             nyxia_hle::dstorage::begin_dstorage_phase_timers_session();
         let baseline_d3d12_phase_timers = nyxia_d3d12::trace::begin_d3d12_phase_timers_session();
@@ -910,6 +935,13 @@ impl LaunchSession {
         let rebar_allocator_bg = Arc::clone(&rebar_allocator_slot);
         let cache_savers_bg = Arc::clone(&cache_savers);
         cache_savers.set_mem_ledger(crate::mem_ledger::MemLedger::from_env(session_started_at));
+        let initial_presence_title = if title_path.is_none() {
+            Some("Nyxia D3D12 Homebrew Demo".to_string())
+        } else {
+            None
+        };
+        let presence_title = Arc::new(Mutex::new(initial_presence_title));
+        let presence_title_bg = Arc::clone(&presence_title);
         let telemetry_bg = Arc::clone(&telemetry);
 
         let handle = std::thread::Builder::new()
@@ -939,6 +971,7 @@ impl LaunchSession {
                     rebar_allocator_bg,
                     cache_savers_bg,
                     telemetry_bg,
+                    presence_title_bg,
                 );
             })
             .expect("spawn guest runtime thread");
@@ -968,9 +1001,11 @@ impl LaunchSession {
             native_presenter_attached,
             native_present_fallback,
             native_teardown_done,
+            presence_title,
             capture_first_nonblack,
             stop_initiated: AtomicBool::new(false),
             session_started_at,
+            session_started_at_unix,
             timeline,
             startup_barrier_recorded: AtomicBool::new(false),
             baseline_dstorage_phase_timers,

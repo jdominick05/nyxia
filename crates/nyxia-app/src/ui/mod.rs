@@ -133,7 +133,7 @@ impl SettingsSection {
                 "Select keyboard controller presets and customize per-button bindings."
             }
             Self::ProfileUpdates => {
-                "Configure your offline user profile and check for portable Nyxia releases."
+                "Configure your offline user profile, Discord status, and portable Nyxia updates."
             }
         }
     }
@@ -385,4 +385,6 @@ pub struct NyxiaApp {
     controls_feedback: Option<Result<String, String>>,
     gamepad_poller: HostGamepadPoller,
     window_chrome: chrome::WindowChromeState,
+    discord_presence: Option<crate::discord_presence::DiscordPresenceHandle>,
+    launcher_started_at_unix: u64,
 }

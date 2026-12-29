@@ -736,6 +736,14 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             })
             .collect();
 
+        let submission = crate::skip_ledger::next_submission();
+        if crate::skip_ledger::any_skip() {
+            let frame = obj.state.presented_frame_count();
+            for cl in &validated_lists {
+                cl.state.stamp_skips(frame, submission);
+            }
+        }
+
         let any_split_compute = validated_lists
             .iter()
             .any(|cl| cl.state.has_split_compute_segments());
