@@ -16473,13 +16473,8 @@ fn shadow_arena_a_promotion_beside_a_page_that_keeps_changing_ends() {
     impl GuestMemoryPinner for WritingPinner {
         fn pin_readable(&self, addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
             let byte = self.slab.load(Ordering::SeqCst) + 5;
-            let take = |left: usize| left.checked_sub(1);
-            if addr <= byte
-                && self
-                    .writes_left
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, take)
-                    .is_ok()
-            {
+            if addr <= byte && self.writes_left.load(Ordering::SeqCst) > 0 {
+                self.writes_left.fetch_sub(1, Ordering::SeqCst);
                 // SAFETY: inside the slab, which outlives the arena's use of it.
                 unsafe {
                     let byte = byte as *mut u8;
