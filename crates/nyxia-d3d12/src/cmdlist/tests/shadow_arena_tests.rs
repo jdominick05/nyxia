@@ -889,8 +889,7 @@ fn shadow_arena_fail_closed_invariants_and_refresh() {
     assert!(shadow_arena.generation() > gen_after_first);
     assert!(buf_reaper.pending_count() >= pending_before);
 
-    let delta_refresh =
-        crate::trace::snapshot_thread_milestones().saturating_sub(before_refresh);
+    let delta_refresh = crate::trace::snapshot_thread_milestones().saturating_sub(before_refresh);
     assert_eq!(delta_refresh.diag_shadow_slabs_created, 2);
     assert_eq!(delta_refresh.diag_shadow_refreshes, 1);
     // `#1066`: lazy allocation performs ZERO blocking initial-fill submits at shadow creation.

@@ -42,6 +42,8 @@ pub(crate) use bvh_validate::{
     validate_and_record_traversal_roots_with_overlap,
 };
 pub(crate) use config::DIAG_READBACK_TIMEOUT_NS;
+#[cfg(test)]
+pub(crate) use config::thread_rt_bvh_traversal_dispatches;
 pub use config::{
     DIAG_PSB_UMA_MODE_ENV, DIAG_SHADOW_ANCHORS_ENV, DIAG_SHADOW_LOOP3_ENV,
     DIAG_SHADOW_ORDINARY_UAV_ENV, DiagPsbUmaMode, RT_ALLOW_PSO_ENV, RT_BVH_TELEMETRY_ENV,
@@ -57,8 +59,6 @@ pub use config::{
     reset_observed_rt_bvh_traversal_dispatches, rt_bvh_telemetry_env_enabled,
     rt_diag_validate_env_enabled, rt_timestamps_env_enabled,
 };
-#[cfg(test)]
-pub(crate) use config::thread_rt_bvh_traversal_dispatches;
 pub(crate) use timestamps::{
     AcquiredRtTimestampSlot, RecordedRtTimestamp, RtTimestampCaptureGuard,
 };

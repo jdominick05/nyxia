@@ -1118,14 +1118,8 @@ pub fn record_diag_shadow_submit_scan(counts: &ShadowSubmitScanCounts) {
             |m| &m.diag_shadow_submit_scan_lists_replayed,
             counts.lists_replayed,
         ),
-        (
-            |m| &m.diag_shadow_submit_scan_still_zero,
-            counts.still_zero,
-        ),
-        (
-            |m| &m.diag_shadow_submit_scan_refusals,
-            counts.refusals,
-        ),
+        (|m| &m.diag_shadow_submit_scan_still_zero, counts.still_zero),
+        (|m| &m.diag_shadow_submit_scan_refusals, counts.refusals),
         (
             |m| &m.diag_shadow_submit_scan_memory_refusals,
             counts.memory_refusals,
@@ -1138,18 +1132,12 @@ pub fn record_diag_shadow_submit_scan(counts: &ShadowSubmitScanCounts) {
             |m| &m.diag_shadow_submit_scan_records_dropped,
             counts.records_dropped,
         ),
-        (
-            |m| &m.diag_shadow_submit_scan_failures,
-            counts.failures,
-        ),
+        (|m| &m.diag_shadow_submit_scan_failures, counts.failures),
         (
             |m| &m.diag_shadow_submit_scan_bytes_allocated,
             counts.bytes_allocated,
         ),
-        (
-            |m| &m.diag_shadow_submit_scan_cpu_us,
-            counts.cpu_us,
-        ),
+        (|m| &m.diag_shadow_submit_scan_cpu_us, counts.cpu_us),
     ];
     for (counter, value) in totals {
         count(counter, value);
