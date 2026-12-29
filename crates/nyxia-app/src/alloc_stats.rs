@@ -5,8 +5,7 @@
 //! the driver and other C code. `std` only, so that a bench can include this file alone.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 
 /// Class `c` holds the sizes from `2^(c-1)` up to but not including `2^c`; the last one holds
 /// everything from `2^30` up.
@@ -23,7 +22,6 @@ struct Shard {
 
 pub(crate) struct Counters {
     shards: [Shard; SHARDS],
-    next_shard: AtomicUsize,
 }
 
 /// The live totals of each class at one moment.
@@ -33,12 +31,16 @@ pub(crate) struct Snapshot {
     pub(crate) blocks: [u64; CLASSES],
 }
 
-thread_local! {
-    static SHARD: Cell<usize> = const { Cell::new(usize::MAX) };
-}
-
 fn class(size: usize) -> usize {
     ((usize::BITS - size.leading_zeros()) as usize).min(CLASSES - 1)
+}
+
+/// Spread stacks over the shards. One multiplication is not enough: stacks lie at even distances,
+/// and some distances then fall on a few shards only.
+fn shard_of(stack: usize) -> usize {
+    let hash = (stack as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let hash = (hash ^ (hash >> 32)).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    (hash >> (u64::BITS - SHARDS.ilog2())) as usize
 }
 
 impl Counters {
@@ -50,20 +52,16 @@ impl Counters {
                     blocks: [const { AtomicI64::new(0) }; CLASSES],
                 }
             }; SHARDS],
-            next_shard: AtomicUsize::new(0),
         }
     }
 
+    /// Threads are told apart by their stacks. A thread local would be wrong here: the host also
+    /// allocates on guest threads while the guest's own TLS block is active, and would then read
+    /// and write guest memory.
     fn shard(&self) -> &Shard {
-        let index = SHARD.with(|cell| {
-            let mut index = cell.get();
-            if index == usize::MAX {
-                index = self.next_shard.fetch_add(1, Ordering::Relaxed) % SHARDS;
-                cell.set(index);
-            }
-            index
-        });
-        &self.shards[index]
+        let here = 0u8;
+        let stack = std::ptr::from_ref(&here).addr() >> 16;
+        &self.shards[shard_of(stack)]
     }
 
     /// Count a block of `size` bytes as made (`blocks` is 1) or freed (-1).
@@ -149,6 +147,21 @@ mod tests {
         }
         assert_eq!(class(1 << 30), 31);
         assert_eq!(class(usize::MAX), 31);
+    }
+
+    #[test]
+    fn neighbouring_stacks_use_different_shards_and_every_address_has_one() {
+        // 64 threads whose stacks lie at even distances, in units of 64 KiB.
+        for distance in [1, 2, 4, 16, 17, 32, 64, 128] {
+            let used: std::collections::HashSet<usize> = (0..64)
+                .map(|thread| shard_of(0x10_0000 + thread * distance))
+                .collect();
+            let used = used.len();
+            assert!(used >= SHARDS / 2, "distance {distance}: {used} shards");
+        }
+        for stack in [0, 1, usize::MAX >> 16, usize::MAX] {
+            assert!(shard_of(stack) < SHARDS);
+        }
     }
 
     #[test]

@@ -124,16 +124,19 @@ fn unexplained(i: &LedgerInputs) -> Option<i64> {
 }
 
 /// Live Rust allocations: the totals and, for each size class in use, its own. Class `NN` holds
-/// the blocks smaller than `2^NN` bytes and at least half that.
+/// the blocks smaller than `2^NN` bytes and at least half that; class 31 holds everything from
+/// `2^30` bytes up. Bytes and blocks are read one after the other while threads allocate, so a
+/// class can show one without the other.
 fn put_rust_heap(heap: &crate::alloc_stats::Snapshot, put: &mut impl FnMut(&str, u64)) {
     let count: u64 = heap.blocks.iter().sum();
-    if count == 0 {
+    let bytes: u64 = heap.bytes.iter().sum();
+    if count == 0 && bytes == 0 {
         return;
     }
-    put("rust_live_bytes", heap.bytes.iter().sum());
+    put("rust_live_bytes", bytes);
     put("rust_live_count", count);
     for (class, (&bytes, &blocks)) in heap.bytes.iter().zip(&heap.blocks).enumerate() {
-        if blocks != 0 {
+        if blocks != 0 || bytes != 0 {
             put(&format!("rust_c{class:02}_bytes"), bytes);
             put(&format!("rust_c{class:02}_count"), blocks);
         }
