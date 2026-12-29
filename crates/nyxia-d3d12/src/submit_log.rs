@@ -15,10 +15,9 @@ use gantry_host_api::FenceId;
 
 use crate::skip_ledger::{PipelineIdentity, hex, stage_name};
 
-/// Submissions kept.
-const KEPT: usize = 32;
-/// Unfinished submissions printed, newest first; older ones are only counted.
-const MAX_PRINTED_UNFINISHED: usize = 16;
+/// Submissions kept. A loss is noticed some submissions after the one that caused it, so this
+/// is far more than are ever in flight.
+const KEPT: usize = 128;
 /// Distinct pipelines kept per submission.
 pub(crate) const MAX_PIPELINES: usize = 24;
 
@@ -96,50 +95,35 @@ impl SubmitLog {
             .map(|(fence, ticket)| ticket <= self.finished_value(fence))
     }
 
-    /// The report: a summary line, then the newest unfinished submissions and the newest
-    /// finished one of each queue. Only fence values read before a submission decide what had
-    /// finished: a lost device may answer anything.
+    /// The report: a summary line, the newest finished submission of each queue, then every
+    /// submission not seen finished, oldest first: the GPU stopped at one of the first of those.
+    /// Only fence values read before a submission decide what had finished (a lost device may
+    /// answer anything), so "unfinished" is at most what was in flight.
     pub(crate) fn report(&self) -> String {
         let number = |v: Option<u64>| v.map_or_else(|| "unknown".to_owned(), |v| v.to_string());
-        let last_finished = self
-            .entries
-            .iter()
-            .rev()
-            .find(|s| self.finished(s) == Some(true))
-            .map(|s| s.submission);
-        let unfinished = self
+        let mut finished: Vec<&Submission> = Vec::new();
+        for s in self.entries.iter().rev() {
+            if self.finished(s) == Some(true) && !finished.iter().any(|f| f.queue == s.queue) {
+                finished.push(s);
+            }
+        }
+        let unfinished: Vec<&Submission> = self
             .entries
             .iter()
             .filter(|s| self.finished(s) != Some(true))
-            .count();
+            .collect();
         let mut out = format!(
-            "[nyxia-d3d12] device_lost_submissions kept={} newest={} last_finished={} unfinished={unfinished}\n",
+            "[nyxia-d3d12] device_lost_submissions kept={} newest={} last_finished={} unfinished={}\n",
             self.entries.len(),
             number(self.entries.back().map(|s| s.submission)),
-            number(last_finished),
+            number(finished.first().map(|s| s.submission)),
+            unfinished.len(),
         );
-        let mut printed_unfinished = 0;
-        let mut finished_queues: Vec<&str> = Vec::new();
-        for s in self.entries.iter().rev() {
+        for s in finished.iter().rev().chain(&unfinished) {
             let state = match self.finished(s) {
-                Some(true) => {
-                    if finished_queues.contains(&s.queue) {
-                        continue;
-                    }
-                    finished_queues.push(s.queue);
-                    "finished"
-                }
-                state => {
-                    if printed_unfinished == MAX_PRINTED_UNFINISHED {
-                        continue;
-                    }
-                    printed_unfinished += 1;
-                    if state.is_some() {
-                        "unfinished"
-                    } else {
-                        "untracked"
-                    }
-                }
+                Some(true) => "finished",
+                Some(false) => "unfinished",
+                None => "untracked",
             };
             let _ = writeln!(
                 out,
@@ -280,21 +264,21 @@ mod tests {
             lines[0],
             "[nyxia-d3d12] device_lost_submissions kept=3 newest=3 last_finished=1 unfinished=2"
         );
-        assert!(lines[1].starts_with(
+        assert!(lines[1].contains("submission=1 queue=direct"));
+        assert!(lines[1].contains("state=finished"));
+        assert!(lines[3].contains("submission=2 queue=compute"));
+        assert!(lines[3].contains("state=unfinished"));
+        assert!(lines[5].starts_with(
             "[nyxia-d3d12]   submission=3 queue=direct frame=3 lists=1 state=unfinished ticket=2 finished_before=1"
         ));
-        assert!(lines[1].ends_with("pipelines=2 cut=false"));
-        assert!(lines[2].contains(&format!("pipeline={}", "33".repeat(32))));
-        assert!(lines[2].ends_with(&format!("={}", "34".repeat(32))));
-        assert!(lines[4].contains("submission=2 queue=compute"));
-        assert!(lines[4].contains("state=unfinished"));
-        assert!(lines[6].contains("submission=1 queue=direct"));
-        assert!(lines[6].contains("state=finished"));
+        assert!(lines[5].ends_with("pipelines=2 cut=false"));
+        assert!(lines[6].contains(&format!("pipeline={}", "33".repeat(32))));
+        assert!(lines[6].ends_with(&format!("={}", "34".repeat(32))));
         assert_eq!(lines.len(), 8);
     }
 
     #[test]
-    fn report_keeps_a_bounded_history_and_counts_what_it_does_not_print() {
+    fn report_keeps_a_bounded_history_and_lists_the_oldest_unfinished_first() {
         let mut log = SubmitLog::default();
         let many = KEPT as u64 + 8;
         for n in 1..=many {
@@ -304,7 +288,9 @@ mod tests {
         assert!(report.starts_with(&format!(
             "[nyxia-d3d12] device_lost_submissions kept={KEPT} newest={many} last_finished=unknown unfinished={KEPT}\n"
         )));
-        assert_eq!(report.lines().count(), 1 + MAX_PRINTED_UNFINISHED);
+        assert_eq!(report.lines().count(), 1 + KEPT);
+        let first = report.lines().nth(1).unwrap_or_default();
+        assert!(first.contains(&format!("submission={} ", many - KEPT as u64 + 1)));
     }
 
     #[test]
