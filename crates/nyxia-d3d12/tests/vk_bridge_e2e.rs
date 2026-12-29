@@ -4463,6 +4463,220 @@ fn real_dxc_sm6_branch_loop_compute_e2e() {
 
 #[test]
 #[ignore = "requires Vulkan 1.3 ICD (run via ci linux-lavapipe or local GPU with --ignored)"]
+fn real_dxc_sm6_coherent_spin_wait_cs_e2e() {
+    let baseline = validation_errors();
+    let ctx = Context::new(true, None, None).expect("Vulkan context with validation");
+    let host: Arc<dyn HostGpu> = Arc::new(VkHost::new(ctx).expect("VkHost"));
+    let adapter_name = host.adapter_info().name.clone();
+    let dev = create_device(Arc::clone(&host));
+
+    // Flag, then the payload group 0 wrote, then what group 1 read of it.
+    const LANES: usize = 17;
+    const BYTES: u64 = (LANES as u64) * 4;
+
+    unsafe {
+        let dvt = &*dev.vtbl;
+        let dp = dev.as_void_ptr();
+
+        let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+        let qdesc = D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            ..Default::default()
+        };
+        assert_eq!(
+            (dvt.create_command_queue)(dp, &qdesc, &IID_ID3D12COMMAND_QUEUE, &mut queue_ptr),
+            S_OK
+        );
+        let mut alloc_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_allocator)(
+                dp,
+                D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                &IID_ID3D12COMMAND_ALLOCATOR,
+                &mut alloc_ptr
+            ),
+            S_OK
+        );
+        let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_list)(
+                dp,
+                0,
+                D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                alloc_ptr,
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr
+            ),
+            S_OK
+        );
+        let mut fence_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_fence)(
+                dp,
+                0,
+                D3D12_FENCE_FLAG_NONE,
+                &IID_ID3D12FENCE,
+                &mut fence_ptr
+            ),
+            S_OK
+        );
+
+        let default_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT);
+        let readback_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_READBACK);
+        let mut uav_ptr: *mut c_void = std::ptr::null_mut();
+        let mut readback_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &default_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(BYTES, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                D3D12_RESOURCE_STATE_COMMON,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut uav_ptr
+            ),
+            S_OK
+        );
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &readback_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(BYTES, 0),
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut readback_ptr
+            ),
+            S_OK
+        );
+
+        let nyrs = NyrsRootSignature {
+            parameters: vec![RootParamMeta::Uav {
+                shader_register: 0,
+                register_space: 0,
+            }],
+            static_samplers: Vec::new(),
+        }
+        .encode();
+        let mut rs_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_root_signature)(
+                dp,
+                0,
+                nyrs.as_ptr() as *const c_void,
+                nyrs.len(),
+                &IID_ID3D12ROOT_SIGNATURE,
+                &mut rs_ptr
+            ),
+            S_OK
+        );
+
+        let cs_dxbc = include_bytes!("fixtures/spin_wait_cs_6_0.dxil");
+        let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            root_signature: rs_ptr,
+            cs: D3D12_SHADER_BYTECODE {
+                shader_bytecode: cs_dxbc.as_ptr() as *const c_void,
+                byte_length: cs_dxbc.len(),
+            },
+            node_mask: 0,
+            cached_pso: std::ptr::null(),
+            cached_pso_size: 0,
+            flags: 0,
+        };
+        let mut pso_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_compute_pipeline_state)(
+                dp,
+                &pso_desc,
+                &IID_ID3D12PIPELINE_STATE,
+                &mut pso_ptr
+            ),
+            S_OK
+        );
+
+        let cl_vt = &*(*(cl_ptr as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList)).vtbl;
+        let b_init = [D3D12_RESOURCE_BARRIER::transition(
+            uav_ptr,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        )];
+        (cl_vt.resource_barrier)(cl_ptr, 1, b_init.as_ptr());
+
+        let uav_vt = &*(*(uav_ptr as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let uav_va = (uav_vt.get_gpu_virtual_address)(uav_ptr);
+        (cl_vt.set_pipeline_state)(cl_ptr, pso_ptr);
+        (cl_vt.set_compute_root_signature)(cl_ptr, rs_ptr);
+        (cl_vt.set_compute_root_unordered_access_view)(cl_ptr, 0, uav_va);
+        (cl_vt.dispatch)(cl_ptr, 2, 1, 1);
+
+        let b_readback = [D3D12_RESOURCE_BARRIER::transition(
+            uav_ptr,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )];
+        (cl_vt.resource_barrier)(cl_ptr, 1, b_readback.as_ptr());
+        (cl_vt.copy_buffer_region)(cl_ptr, readback_ptr, 0, uav_ptr, 0, BYTES);
+        assert_eq!((cl_vt.close)(cl_ptr), S_OK);
+
+        let q_vt = &*(*(queue_ptr as *const nyxia_d3d12::queue::ID3D12CommandQueue)).vtbl;
+        let lists = [cl_ptr];
+        (q_vt.execute_command_lists)(queue_ptr, 1, lists.as_ptr());
+        assert_eq!((q_vt.signal)(queue_ptr, fence_ptr, 1), S_OK);
+        let f_vt = &*(*(fence_ptr as *const nyxia_d3d12::fence::ID3D12Fence)).vtbl;
+        assert_eq!(
+            (f_vt.set_event_on_completion)(fence_ptr, 1, std::ptr::null_mut()),
+            S_OK
+        );
+
+        let rb_vt = &*(*(readback_ptr as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let mut rb_map: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (rb_vt.map)(readback_ptr, 0, std::ptr::null(), &mut rb_map),
+            S_OK
+        );
+        let mut got = [0u32; LANES];
+        std::ptr::copy_nonoverlapping(
+            rb_map as *const u8,
+            got.as_mut_ptr() as *mut u8,
+            BYTES as usize,
+        );
+        (rb_vt.unmap)(readback_ptr, 0, std::ptr::null());
+
+        let want: [u32; LANES] = std::array::from_fn(|x| match x as u32 {
+            0 => 1,
+            x => 0x1000 + (x - 1) % 8,
+        });
+        assert_eq!(
+            got, want,
+            "workgroup-to-workgroup spin wait readback mismatch"
+        );
+
+        com_release(pso_ptr);
+        com_release(rs_ptr);
+        com_release(readback_ptr);
+        com_release(uav_ptr);
+        com_release(fence_ptr);
+        com_release(cl_ptr);
+        com_release(alloc_ptr);
+        com_release(queue_ptr);
+    }
+
+    drop(dev);
+    drop(host);
+    let errs = validation_errors().saturating_sub(baseline);
+    println!(
+        "real_dxc_sm6_coherent_spin_wait_cs_e2e PASS: adapter={adapter_name} | validation_errors={errs}"
+    );
+    assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
+}
+
+#[test]
+#[ignore = "requires Vulkan 1.3 ICD (run via ci linux-lavapipe or local GPU with --ignored)"]
 fn real_dxc_sm6_branch_ps_e2e() {
     use nyxia_d3d12::blob::ID3DBlob;
     use nyxia_d3d12::com::{IID_IDXGI_FACTORY4, IID_IDXGI_SWAP_CHAIN3};

@@ -2843,3 +2843,26 @@ fn globally_coherent_texture_uav_marks_the_image_array_once() {
         assert_eq!(marked, usize::from(coherent));
     }
 }
+
+/// The program the lavapipe spin-wait test runs: every access to its coherent
+/// flag buffer is volatile, so the loop reloads the flag, and the fence without
+/// a thread group sync is not a control barrier.
+#[test]
+fn spin_wait_fixture_reloads_the_flag_and_fences_without_a_control_barrier() {
+    let spv = compile_ok(
+        include_bytes!("fixtures/spin_wait_cs_6_0.dxil"),
+        Some(&NyrsRootSignature {
+            parameters: vec![RootParamMeta::Uav {
+                shader_register: 0,
+                register_space: 0,
+            }],
+            static_samplers: Vec::new(),
+        }),
+    );
+    let (loads, stores) = access_masks(&spv);
+    assert!(!loads.is_empty() && !stores.is_empty());
+    assert!(loads.iter().chain(&stores).all(|&mask| mask == 3));
+    let insts = iter_spv(&spv);
+    assert_eq!(count_op(&insts, 224), 1, "only the group sync");
+    assert_eq!(count_op(&insts, 225), 1, "the fence without sync");
+}
