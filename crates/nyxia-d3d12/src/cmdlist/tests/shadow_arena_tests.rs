@@ -3020,7 +3020,11 @@ struct ShadowHookHost {
     size_overrides: Mutex<HashMap<BufferId, u64>>,
     /// Fail the next `end_command_list` of a non-copy list.
     fail_next_direct_end: AtomicBool,
+    /// Run once, inside `submit` and before it takes effect, for the batch holding this list.
+    pause_submit: Mutex<Option<SubmitPause>>,
 }
+
+type SubmitPause = (CommandListId, Box<dyn FnOnce() + Send>);
 
 /// Host calls in order, for submit-time scan tests.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3053,6 +3057,7 @@ impl ShadowHookHost {
             create_buffer_error: Mutex::new(None),
             copy_buffer_error: Mutex::new(None),
             events: Mutex::new(Vec::new()),
+            pause_submit: Mutex::new(None),
             size_overrides: Mutex::new(HashMap::new()),
             fail_next_direct_end: AtomicBool::new(false),
         }
@@ -3382,6 +3387,15 @@ impl HostGpu for ShadowHookHost {
     fn submit(&self, desc: &gantry_host_api::command::SubmitDesc<'_>) -> GpuResult<()> {
         if let Some(err) = self.submit_error.lock().unwrap().take() {
             return Err(err);
+        }
+        let pause = {
+            let mut pause = self.pause_submit.lock().unwrap();
+            pause
+                .take_if(|(list, _)| desc.command_lists.contains(list))
+                .map(|(_, run)| run)
+        };
+        if let Some(run) = pause {
+            run();
         }
         self.push_event(HookEvent::Submit(desc.command_lists.to_vec()));
         self.inner.submit(desc)
@@ -14819,6 +14833,19 @@ impl SubmitScanFixture {
             .rt_control
             .set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
         let (ring, _, ring_va, mapped) = fx.mapped_upload();
+        let queue = Self::new_queue(&fx);
+        Self {
+            hook,
+            fx,
+            queue,
+            ring,
+            ring_va,
+            mapped,
+        }
+    }
+
+    /// A direct queue on the fixture's device.
+    fn new_queue(fx: &CommittedUploadFixture) -> ComPtr<crate::queue::ID3D12CommandQueue> {
         let desc = crate::types::D3D12_COMMAND_QUEUE_DESC {
             ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
             priority: 0,
@@ -14835,16 +14862,7 @@ impl SubmitScanFixture {
             )
         };
         assert_eq!(hr, S_OK);
-        let queue =
-            unsafe { ComPtr::from_raw_owned(queue_ptr as *mut crate::queue::ID3D12CommandQueue) };
-        Self {
-            hook,
-            fx,
-            queue,
-            ring,
-            ring_va,
-            mapped,
-        }
+        unsafe { ComPtr::from_raw_owned(queue_ptr as *mut crate::queue::ID3D12CommandQueue) }
     }
 
     /// Store a destination VA in task `task` of the bound task buffer.
@@ -15525,6 +15543,319 @@ fn shadow_arena_submit_scan_replay_failure_restores_guest_ownership() {
     // The queue still works, and the next submission promotes.
     fx.execute(&[&cl]);
     assert!(fx.shadowed_ranges(dst) > 0);
+}
+
+/// `ExecuteCommandLists` of one list, by address, so a test can call it from another thread.
+fn execute_on(queue: usize, list: usize) {
+    let queue = queue as *mut c_void;
+    let raw = [list as *mut c_void];
+    let vtbl = unsafe { &*(*(queue as *mut crate::queue::ID3D12CommandQueue)).vtbl };
+    unsafe { (vtbl.execute_command_lists)(queue, 1, raw.as_ptr()) };
+}
+
+#[test]
+fn shadow_arena_submit_of_a_second_queue_waits_until_the_first_is_on_the_host_queue() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let fx = SubmitScanFixture::new();
+    let other_queue = SubmitScanFixture::new_queue(&fx.fx);
+    let host: Arc<dyn gantry_host_api::HostGpu> = fx.fx.host.clone();
+    let fence_id = host.create_fence(0).unwrap();
+    let fence = crate::fence::new_fence(host, fence_id, 0, None);
+    let fence_addr = fence.as_void_ptr() as usize;
+    let dst_va = 0x3_D900_0000u64;
+    let dst = fx.fx.uma_slab(dst_va);
+
+    // Holds a VA table from before any promotion and nothing to scan.
+    let reader = fx.list();
+    reader
+        .state
+        .recording
+        .lock()
+        .unwrap()
+        .compute_pso_mutating_indirect_va_descs = Arc::from([]);
+    unsafe { cmd_dispatch_inner(reader.as_void_ptr(), 1, 1, 1, None) };
+    SubmitScanFixture::close(&reader);
+    let writer = fx.dispatched_list();
+    fx.fill(0, dst_va + 0x100);
+
+    let reader_segments = SubmitScanFixture::segments(&reader);
+    let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+    *fx.hook.pause_submit.lock().unwrap() = Some((
+        reader_segments[0],
+        Box::new(move || {
+            paused_tx.send(()).unwrap();
+            let _ = resume_rx.recv_timeout(std::time::Duration::from_secs(10));
+        }),
+    ));
+    fx.hook.events.lock().unwrap().clear();
+    let reader_call = (
+        other_queue.as_void_ptr() as usize,
+        reader.as_void_ptr() as usize,
+    );
+    let writer_call = (
+        fx.queue.as_void_ptr() as usize,
+        writer.as_void_ptr() as usize,
+    );
+    let overtook = std::thread::scope(|scope| {
+        // The reader is past its staleness check and about to reach the host queue.
+        scope.spawn(move || execute_on(reader_call.0, reader_call.1));
+        paused_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the reader reaches host submit");
+        let second = scope.spawn(move || execute_on(writer_call.0, writer_call.1));
+        let started = std::time::Instant::now();
+        while fx.fx.arena().submit_gate_waiters() == 0 && !second.is_finished() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+            std::thread::yield_now();
+        }
+        let overtook = second.is_finished();
+        // Guest fence operations take no part in the gate, so a queue can still use them while
+        // one submission holds it and another waits for it.
+        let (fenced_tx, fenced_rx) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            let queue = writer_call.0 as *mut c_void;
+            let fence = fence_addr as *mut c_void;
+            let vtbl = unsafe { &*(*(queue as *mut crate::queue::ID3D12CommandQueue)).vtbl };
+            let signalled = unsafe { (vtbl.signal)(queue, fence, 1) };
+            let waited = unsafe { (vtbl.wait)(queue, fence, 1) };
+            fenced_tx.send((signalled, waited)).unwrap();
+        });
+        let fenced = fenced_rx.recv_timeout(std::time::Duration::from_secs(5));
+        // Leave only what reaches the host queue after the paused reader resumes.
+        fx.hook.events.lock().unwrap().clear();
+        resume_tx.send(()).unwrap();
+        assert_eq!(fenced, Ok((S_OK, S_OK)));
+        overtook
+    });
+
+    assert!(
+        !overtook,
+        "the promoting submission must wait for the reader's"
+    );
+    let first_submit = fx.hook.events.lock().unwrap().iter().find_map(|e| match e {
+        HookEvent::Submit(ids) => Some(ids.clone()),
+        _ => None,
+    });
+    assert_eq!(first_submit, Some(reader_segments));
+    assert!(fx.shadowed_ranges(dst) > 0);
+}
+
+#[test]
+fn shadow_arena_submit_scan_revert_leaves_a_rebuilt_shadow_alone() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let fx = SubmitScanFixture::new();
+    let dst_va = 0x3_DA00_0000u64;
+    let dst = fx.fx.uma_slab(dst_va);
+    let cl = fx.dispatched_list();
+    fx.fill(0, dst_va + 0x100);
+
+    // While the replay runs, something else rebuilds the shadow and owns the same range.
+    let arena = Arc::clone(&fx.fx.dev.state.shadow_arena);
+    let host = Arc::clone(&fx.fx.host);
+    *fx.hook.set_root_descriptor_hook.lock().unwrap() = Some(Box::new(move |_, _| {
+        assert!(arena.evict_shadow(dst));
+        arena.ensure_shadow(dst).unwrap();
+        let cmd = host.create_command_list(CommandListKind::Copy).unwrap();
+        host.begin_command_list(cmd).unwrap();
+        let promoted = arena
+            .promote_range_to_shadow_immediate(
+                &*host,
+                cmd,
+                CommandListKind::Copy,
+                dst,
+                0x100,
+                16,
+                crate::cmdlist::shadow_arena::PromoteMode::ReadModifyWrite,
+            )
+            .unwrap();
+        assert!(promoted);
+        host.end_command_list(cmd).unwrap();
+    }));
+    fx.hook.fail_next_direct_end.store(true, Ordering::Release);
+    fx.execute(&[&cl]);
+
+    assert!(!fx.hook.fail_next_direct_end.load(Ordering::Acquire));
+    assert!(fx.shadowed_ranges(dst) > 0);
+}
+
+/// Guest RAM for one UMA slab, readable through the arena's guest-memory hooks.
+struct GuestSlab {
+    _backing: Vec<u8>,
+    base: *mut u8,
+}
+
+impl GuestSlab {
+    fn attach(fx: &SubmitScanFixture) -> Self {
+        use crate::exports::{GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation};
+
+        struct Pin;
+        impl GuestMemoryPin for Pin {}
+        struct Pinner;
+        impl GuestMemoryPinner for Pinner {
+            fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+                Some(Box::new(Pin))
+            }
+        }
+
+        let size = UPLOAD_SLAB_BYTES as usize;
+        let mut backing = vec![0u8; 2 * size];
+        let start = backing.as_mut_ptr();
+        // SAFETY: the padding to the next multiple of `size` is inside the allocation.
+        let aligned = unsafe { start.add(start.align_offset(size)) };
+        let base = aligned as usize;
+        let query: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr| {
+            (base..base + size)
+                .contains(&addr)
+                .then_some(GuestVirtualAllocation {
+                    allocation_base: base,
+                    allocation_size: size,
+                    region_base: base,
+                    region_size: size,
+                    committed: true,
+                    // PAGE_READWRITE.
+                    protection: 0x04,
+                    is_physical: true,
+                })
+        });
+        fx.fx
+            .arena()
+            .set_guest_memory_hooks_for_test(query, Arc::new(Pinner));
+        Self {
+            _backing: backing,
+            base: aligned,
+        }
+    }
+
+    fn va(&self) -> u64 {
+        self.base as u64
+    }
+
+    /// A CPU write to the byte at `offset` of the slab.
+    fn write(&self, offset: usize) {
+        // SAFETY: inside the slab; only the arena's hashing reads it at the same time.
+        unsafe { self.base.add(offset).write_volatile(0xA5) }
+    }
+}
+
+/// A list that binds a VA table and has nothing to scan.
+fn plain_list(fx: &SubmitScanFixture) -> TestList {
+    let list = fx.list();
+    list.state
+        .recording
+        .lock()
+        .unwrap()
+        .compute_pso_mutating_indirect_va_descs = Arc::from([]);
+    unsafe { cmd_dispatch_inner(list.as_void_ptr(), 1, 1, 1, None) };
+    SubmitScanFixture::close(&list);
+    list
+}
+
+/// A CPU write lands in an owned page while one submission sits between its reconcile and
+/// `host.submit`, then a second queue submits. Ownership must not move under the first one.
+fn second_queue_leaves_ownership_alone_while_the_gate_is_held(second_in_shadow_mode: bool) {
+    use crate::cmdlist::shadow_arena::{PromoteMode, RangeClassification};
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let fx = SubmitScanFixture::new();
+    let other_queue = SubmitScanFixture::new_queue(&fx.fx);
+    let guest = GuestSlab::attach(&fx);
+    let dst = fx.fx.uma_slab(guest.va());
+    let arena = Arc::clone(&fx.fx.dev.state.shadow_arena);
+    arena.ensure_shadow(dst).unwrap();
+    let host = Arc::clone(&fx.fx.host);
+    let cmd = host.create_command_list(CommandListKind::Copy).unwrap();
+    host.begin_command_list(cmd).unwrap();
+    assert!(
+        arena
+            .promote_range_to_shadow_immediate(
+                &*host,
+                cmd,
+                CommandListKind::Copy,
+                dst,
+                0,
+                4096,
+                PromoteMode::ReadModifyWrite,
+            )
+            .unwrap()
+    );
+    host.end_command_list(cmd).unwrap();
+    let owner = || arena.get(dst).unwrap().classify_range(0, 4096);
+
+    let first = plain_list(&fx);
+    let second = plain_list(&fx);
+    let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+    *fx.hook.pause_submit.lock().unwrap() = Some((
+        SubmitScanFixture::segments(&first)[0],
+        Box::new(move || {
+            paused_tx.send(()).unwrap();
+            let _ = resume_rx.recv_timeout(std::time::Duration::from_secs(10));
+        }),
+    ));
+    let first_call = (
+        other_queue.as_void_ptr() as usize,
+        first.as_void_ptr() as usize,
+    );
+    let second_call = (
+        fx.queue.as_void_ptr() as usize,
+        second.as_void_ptr() as usize,
+    );
+    let held = std::thread::scope(|scope| {
+        scope.spawn(move || execute_on(first_call.0, first_call.1));
+        paused_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the first submission reaches host submit");
+        guest.write(16);
+        if !second_in_shadow_mode {
+            fx.fx
+                .dev
+                .state
+                .rt_control
+                .set_diag_psb_uma_mode(DiagPsbUmaMode::Off);
+        }
+        let waiting = scope.spawn(move || execute_on(second_call.0, second_call.1));
+        let started = std::time::Instant::now();
+        while arena.submit_gate_waiters() == 0
+            && !waiting.is_finished()
+            && started.elapsed() < std::time::Duration::from_secs(5)
+        {
+            std::thread::yield_now();
+        }
+        let held = (owner(), arena.submit_gate_waiters());
+        resume_tx.send(()).unwrap();
+        held
+    });
+
+    assert_eq!(held.0, RangeClassification::AllShadow);
+    assert_eq!(held.1, usize::from(second_in_shadow_mode));
+    assert_eq!(arena.submit_gate_waiters(), 0);
+    if !second_in_shadow_mode {
+        // The walk it left out is made by the next submission that may make it.
+        fx.fx
+            .dev
+            .state
+            .rt_control
+            .set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
+        fx.execute(&[&plain_list(&fx)]);
+    }
+    assert_eq!(owner(), RangeClassification::AllGuest);
+}
+
+#[test]
+fn shadow_arena_submit_of_a_second_queue_reconciles_only_after_the_first_is_submitted() {
+    second_queue_leaves_ownership_alone_while_the_gate_is_held(true);
+}
+
+#[test]
+fn shadow_arena_submit_outside_shadow_mode_defers_the_reconcile_instead_of_waiting() {
+    second_queue_leaves_ownership_alone_while_the_gate_is_held(false);
 }
 
 #[test]
