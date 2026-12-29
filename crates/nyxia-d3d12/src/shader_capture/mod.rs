@@ -11,6 +11,7 @@
 //!
 //! This module is deliberately outside `TRANSLATOR_FILES` in `build.rs`.
 
+mod pipeline_replay;
 mod rebuild;
 mod record;
 #[cfg(test)]
@@ -20,6 +21,9 @@ mod writer;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
+pub use pipeline_replay::{
+    PipelineReplayDevice, PipelineReplayOptions, PipelineReplayReport, PipelineRequest,
+};
 pub use rebuild::{
     RebuildCacheWritten, RebuildCaptureInfo, RebuildEntry, RebuildError, RebuildGate,
     RebuildOptions, RebuildReport, RebuildStatus, RebuildVariants, SpirvValidator,

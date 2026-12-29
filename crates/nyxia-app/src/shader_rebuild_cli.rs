@@ -10,10 +10,12 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
+mod pipelines;
+
 use anyhow::{Context, Result, bail};
 use nyxia_d3d12::shader_capture::{
-    RebuildEntry, RebuildOptions, RebuildReport, RebuildStatus, RebuildVariants,
-    rebuild_shader_cache,
+    PipelineReplayOptions, RebuildEntry, RebuildOptions, RebuildReport, RebuildStatus,
+    RebuildVariants, rebuild_shader_cache,
 };
 use serde::{Deserialize, Serialize};
 
@@ -47,6 +49,7 @@ pub(crate) struct RebuildCliOptions<'a> {
     pub(crate) baseline_json: Option<&'a Path>,
     pub(crate) only: &'a [String],
     pub(crate) max_words: Option<u64>,
+    pub(crate) pipelines: Option<PipelineReplayOptions>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -61,14 +64,18 @@ struct CountsJson {
 
 impl CountsJson {
     fn add(&mut self, entry: &RebuildEntry) {
+        self.add_outcome(entry.status, entry.invalid.is_some());
+    }
+
+    fn add_outcome(&mut self, status: RebuildStatus, invalid: bool) {
         self.total += 1;
-        match entry.status {
+        match status {
             RebuildStatus::Compiled => self.compiled += 1,
             RebuildStatus::OverBudget => self.over_budget += 1,
             RebuildStatus::Failed => self.failed += 1,
             RebuildStatus::Panicked => self.panicked += 1,
         }
-        self.invalid += u64::from(entry.invalid.is_some());
+        self.invalid += u64::from(invalid);
     }
 }
 
@@ -165,6 +172,9 @@ struct ReportJson {
     slowest: Vec<TopJson>,
     largest: Vec<TopJson>,
     entries: Vec<EntryJson>,
+    /// Only with `--pipeline-shaders`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pipeline_shaders: Option<pipelines::PipelineShadersJson>,
 }
 
 /// Difference between an earlier report and this one, by input identity.
@@ -327,6 +337,7 @@ fn to_json(report: &RebuildReport, spirv_val: &str) -> ReportJson {
         slowest: top(&entries, |e| e.micros),
         largest: top(&entries, |e| e.words),
         entries,
+        pipeline_shaders: report.pipelines.as_ref().map(pipelines::to_json),
     }
 }
 
@@ -557,6 +568,9 @@ fn render_text(report: &ReportJson) -> String {
     list(&mut out, &report.slowest, top_line);
     out.push_str("Largest:\n");
     list(&mut out, &report.largest, top_line);
+    if let Some(section) = &report.pipeline_shaders {
+        pipelines::render(&mut out, section);
+    }
     let _ = writeln!(out, "spirv-val: {}", report.spirv_val);
     match &report.cache {
         Some(cache) => {
@@ -723,12 +737,16 @@ pub(crate) fn run_shader_rebuild_cli(dir: &Path, cli: &RebuildCliOptions<'_>) ->
         only: cli.only,
         max_words: cli.max_words,
         accept: Some(&nothing_lost),
+        pipelines: cli.pipelines,
     };
     let report = rebuild_shader_cache(dir, &options)?;
     let json = to_json(&report, spirv_val);
     let mut text = render_text(&json);
     if !cli.only.is_empty() {
         text.push_str(&render_selected(&report));
+        if let Some(replayed) = &report.pipelines {
+            pipelines::render_selected(&mut text, replayed);
+        }
     }
     let comparison = baseline.as_ref().map(|base| compare(base, &json));
     if let Some(comparison) = &comparison {
@@ -856,6 +874,23 @@ mod tests {
             )
         };
         against(&first).expect("unchanged");
+        // The pipeline section is there only when asked for, and the gate does not read it.
+        assert!(!json.contains("\"pipeline_shaders\""), "{json}");
+        let with_pipelines = dir.join("pipelines.json");
+        run_shader_rebuild_cli(
+            &captured,
+            &RebuildCliOptions {
+                json_report: Some(&with_pipelines),
+                baseline_json: Some(&first),
+                pipelines: Some(PipelineReplayOptions::default()),
+                ..RebuildCliOptions::default()
+            },
+        )
+        .expect("with pipelines");
+        let section = load_report(&with_pipelines).expect("report");
+        assert_eq!(section.totals, report.totals);
+        assert!(render_text(&section).contains("replayed=0 of 0"));
+        assert!(!render_text(&report).contains("Pipeline shaders"));
 
         // The same report, claiming the failing input used to compile.
         let mut doctored = report.clone();

@@ -13,6 +13,7 @@ use std::time::Instant;
 use gantry_host_api::pipeline::ShaderStage;
 use gfx10_spv::spirv::BvhFloatMode;
 
+use super::pipeline_replay::{PipelineReplayOptions, PipelineReplayReport, replay_pipelines};
 use super::record::{Capture, CaptureInput, InputRecord};
 use super::writer::MAX_LISTED_DROPS;
 use crate::dxbc::parse_dxbc_container;
@@ -26,7 +27,7 @@ use crate::shader_disk_cache::{
 };
 
 /// Live translation threads have 8 MiB; offline workers get at least as much.
-const WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
 
 /// SPIR-V validator: `None` when the module is valid, otherwise a short failure category.
 pub type SpirvValidator = dyn Fn(&[u32]) -> Option<&'static str> + Sync;
@@ -65,6 +66,9 @@ pub struct RebuildOptions<'a> {
     /// Asked with the finished report (its `cache` still `None`) before `output` is written; `false`
     /// leaves an existing cache as it is.
     pub accept: Option<&'a RebuildGate<'a>>,
+    /// Also translate the shaders of captured pipelines, after and apart from the inputs; neither
+    /// the written cache nor the entries depend on it.
+    pub pipelines: Option<PipelineReplayOptions>,
 }
 
 /// Why a rebuild could not run or could not write its cache.
@@ -196,8 +200,8 @@ pub struct RebuildCaptureInfo {
     pub unverified_drops: u64,
     /// Pipeline records the capturing processes dropped with a full queue.
     pub dropped_pipelines: u64,
-    /// Shaders of captured pipelines that no launch asked to translate: their options are not
-    /// known, so they are not rebuilt.
+    /// Shaders of captured pipelines that no launch asked to translate: they are not inputs, and
+    /// only replaying the pipelines translates them.
     pub untranslated_pipeline_shaders: u64,
 }
 
@@ -275,11 +279,13 @@ pub struct RebuildReport {
     pub cache: Option<RebuildCacheWritten>,
     /// The cache exceeded its size limit and was not installed.
     pub cache_over_size_limit: bool,
+    /// The replayed pipelines, when asked for.
+    pub pipelines: Option<PipelineReplayReport>,
     /// Wall time.
     pub elapsed_ms: u64,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|p| p.into_inner())
 }
 
@@ -506,7 +512,7 @@ const WINDOW_RADIUS: usize = 6;
 const END_PROGRAM: [u8; 4] = 0xbf81_0000u32.to_le_bytes();
 
 /// The code offset of a `GFX10 code at 0x..` reason.
-fn code_offset(reason: &str) -> Option<usize> {
+pub(super) fn code_offset(reason: &str) -> Option<usize> {
     let rest = reason.split_once("GFX10 code at 0x")?.1;
     let end = rest
         .find(|c: char| !c.is_ascii_hexdigit())
@@ -526,7 +532,7 @@ fn gfx10_code(bytes: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Offset, encoding and name of the operations around `offset`; no operands or words.
-fn operation_window(bytes: &[u8], offset: usize) -> Vec<String> {
+pub(super) fn operation_window(bytes: &[u8], offset: usize) -> Vec<String> {
     let Some(code) = gfx10_code(bytes) else {
         return Vec::new();
     };
@@ -561,7 +567,7 @@ fn operation_window(bytes: &[u8], offset: usize) -> Vec<String> {
     }
 }
 
-fn hex_starts_with(digest: &[u8; 32], prefix: &str) -> bool {
+pub(super) fn hex_starts_with(digest: &[u8; 32], prefix: &str) -> bool {
     let mut hex = String::with_capacity(64);
     for byte in digest {
         let _ = write!(hex, "{byte:02x}");
@@ -681,14 +687,15 @@ pub fn rebuild_shader_cache(
         })
         .map(|(_, input)| input)
         .collect();
-    if inputs.is_empty() {
+    // A selected shader may be one that only pipelines name.
+    if inputs.is_empty() && options.pipelines.is_none() {
         return Err(RebuildError::NoMatch);
     }
-    let jobs = match options.jobs {
+    let max_jobs = match options.jobs {
         0 => std::thread::available_parallelism().map_or(1, |n| n.get().min(8)),
         n => n,
-    }
-    .min(inputs.len());
+    };
+    let jobs = max_jobs.min(inputs.len());
 
     let cache = ShaderCache::new_uncaptured();
     let worker = Worker {
@@ -819,6 +826,7 @@ pub fn rebuild_shader_cache(
         key_mismatches,
         cache: None,
         cache_over_size_limit: false,
+        pipelines: None,
         elapsed_ms: 0,
     };
     // A cache that lacks inputs, or that the caller rejects, must not replace a good one.
@@ -829,6 +837,15 @@ pub fn rebuild_shader_cache(
     {
         (report.cache, report.cache_over_size_limit) =
             write_cache(&cache, output, options.overwrite)?;
+    }
+    // The translated inputs are not needed any more, and replaying takes memory of its own.
+    drop(cache);
+    if let Some(replay) = options.pipelines {
+        let replayed = replay_pipelines(&capture, options, replay, max_jobs)?;
+        if inputs.is_empty() && replayed.replayed == 0 {
+            return Err(RebuildError::NoMatch);
+        }
+        report.pipelines = Some(replayed);
     }
     report.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     Ok(report)
