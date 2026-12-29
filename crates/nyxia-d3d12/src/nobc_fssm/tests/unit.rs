@@ -1711,32 +1711,6 @@ fn build_synthetic_sig_chunk(elements: &[(&str, u32, u32, u32, u8, u8)]) -> Vec<
     chunk
 }
 
-/// The pixel input table of a shader whose attribute `n` is parameter `n`.
-fn identity_pixel_table(isa_words: &[u32]) -> Vec<u8> {
-    let decoded = gfx10::decode(&words_to_bytes(isa_words)).unwrap_or_default();
-    let mut attributes = std::collections::BTreeSet::new();
-    for inst in &decoded {
-        match inst.fields(false) {
-            gfx10_spv::gfx10::Fields::Vintrp {
-                attr: gfx10_spv::gfx10::Operand::Attr { index, .. },
-                ..
-            } => {
-                attributes.insert(index);
-            }
-            gfx10_spv::gfx10::Fields::Valu(v) => {
-                if let Some(&gfx10_spv::gfx10::Operand::Attr { index, .. }) = v.src.first() {
-                    attributes.insert(index);
-                }
-            }
-            _ => {}
-        }
-    }
-    attributes
-        .into_iter()
-        .flat_map(|a| [6, 0, 0xF, a, 0, 0, a, 2])
-        .collect()
-}
-
 fn build_synthetic_nobc_dxbc(
     stage: ShaderStage,
     isa_words: &[u32],
@@ -1754,17 +1728,18 @@ fn build_synthetic_nobc_dxbc_with_ps_ena(
     osg1_elems: &[(&str, u32, u32, u32, u8, u8)],
     ps_input_ena: Option<u32>,
 ) -> (Vec<u8>, Vec<u8>) {
-    let table = if stage == ShaderStage::Fragment {
-        identity_pixel_table(isa_words)
+    // Only a pixel shader is compiled from its own table.
+    let (table_at, table) = if stage == ShaderStage::Fragment {
+        super::param_map_tests::identity_linkage_table(isa_words)
     } else {
-        Vec::new()
+        (0, Vec::new())
     };
     build_synthetic_nobc_dxbc_with_table(
         stage,
         isa_words,
         isg1_elems,
         osg1_elems,
-        (super::param_map::PIXEL_TABLE_OFFSET, &table),
+        (table_at, &table),
         ps_input_ena,
     )
 }
@@ -3590,7 +3565,12 @@ fn build_synthetic_nobc_table1_dxbc(
     use flate2::write::ZlibEncoder;
 
     let isa = words_to_bytes(isa_words);
-    let code_off = FSSM_USER_DATA_HEADER_BYTES;
+    let (table_at, table) = super::param_map_tests::identity_linkage_table(isa_words);
+    let code_off = if table.is_empty() {
+        FSSM_USER_DATA_HEADER_BYTES
+    } else {
+        0x2c0
+    };
     let code_size = isa.len();
     let code_end = code_off + code_size;
     let t1_bytes = t1_records.len() * FSSM_USER_DATA_ENTRY_BYTES;
@@ -3612,6 +3592,9 @@ fn build_synthetic_nobc_table1_dxbc(
     fssm[FSSM_T1_COUNT_OFFSET..FSSM_T1_COUNT_OFFSET + 4]
         .copy_from_slice(&(t1_records.len() as u32).to_le_bytes());
     fssm[code_off..code_end].copy_from_slice(&isa);
+    if !table.is_empty() {
+        fssm[table_at..table_at + table.len()].copy_from_slice(&table);
+    }
     for i in 0..4 {
         let off = code_end + i * 4;
         fssm[off..off + 4].copy_from_slice(&S_CODE_END.to_le_bytes());

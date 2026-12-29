@@ -844,4 +844,4 @@ mod tests;
 
 #[cfg(test)]
 #[path = "tests/param_map.rs"]
-mod param_map_tests;
+pub(crate) mod param_map_tests;

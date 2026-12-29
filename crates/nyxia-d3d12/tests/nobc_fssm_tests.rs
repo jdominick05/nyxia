@@ -1181,7 +1181,12 @@ fn build_fssm_image_with_user_data(
     user_data: &[FssmUserDataEntry],
 ) -> Vec<u8> {
     let isa = words_to_bytes(isa_words);
-    let code_off = 0x100usize;
+    let table = identity_pixel_table(isa_words);
+    let code_off = if table.is_empty() {
+        0x100usize
+    } else {
+        CODE_OFF_WITH_TABLES
+    };
     let code_size = isa.len();
     let code_end = code_off + code_size;
     let table_off = code_end;
@@ -1204,6 +1209,9 @@ fn build_fssm_image_with_user_data(
     raw[0xF0..0xF4].copy_from_slice(&off_val.to_le_bytes());
     raw[0xFC..0x100].copy_from_slice(&cnt_val.to_le_bytes());
     raw[code_off..code_end].copy_from_slice(&isa);
+    if !table.is_empty() {
+        raw[PIXEL_TABLE_OFFSET..PIXEL_TABLE_OFFSET + table.len()].copy_from_slice(&table);
+    }
     for (i, entry) in user_data.iter().enumerate() {
         let base = table_off + i * 20;
         raw[base..base + 4].copy_from_slice(&entry.param_index.to_le_bytes());
@@ -4320,7 +4328,12 @@ fn build_fssm_image_with_table1(
     ud_count_override: Option<u32>,
 ) -> Vec<u8> {
     let isa = words_to_bytes(isa_words);
-    let code_off = 0x130usize;
+    let table = identity_pixel_table(isa_words);
+    let code_off = if table.is_empty() {
+        0x130usize
+    } else {
+        CODE_OFF_WITH_TABLES
+    };
     let code_size = isa.len();
     let code_end = code_off + code_size;
     let t1_base = code_end + 16; // 4 x S_CODE_END separator
@@ -4351,6 +4364,9 @@ fn build_fssm_image_with_table1(
     raw[0xFC..0x100].copy_from_slice(&ud_cnt.to_le_bytes());
 
     raw[code_off..code_end].copy_from_slice(&isa);
+    if !table.is_empty() {
+        raw[PIXEL_TABLE_OFFSET..PIXEL_TABLE_OFFSET + table.len()].copy_from_slice(&table);
+    }
     for i in 0..4usize {
         let off = code_end + i * 4;
         raw[off..off + 4].copy_from_slice(&S_CODE_END.to_le_bytes());

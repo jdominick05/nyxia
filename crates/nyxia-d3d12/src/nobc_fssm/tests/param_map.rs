@@ -1,4 +1,7 @@
+use std::collections::BTreeSet;
+
 use gantry_host_api::pipeline::ShaderStage;
+use gfx10_spv::gfx10::{self, Fields, Operand};
 
 use super::param_map::{
     PIXEL_TABLE_OFFSET, PRODUCER_TABLE_OFFSET, check_producer, pixel_inputs,
@@ -9,6 +12,47 @@ use crate::dxbc::DxbcSignatureElement;
 use crate::shader::ShaderBridgeError;
 
 const CODE_OFF: usize = 0x2c0;
+
+/// The linkage table that leaves a synthetic shader's numbering as it is, with its offset in
+/// the header: a pixel shader's attribute `n` is parameter `n`, and a producer lists every
+/// parameter it exports. The bytes are empty for code that has neither.
+pub(crate) fn identity_linkage_table(isa_words: &[u32]) -> (usize, Vec<u8>) {
+    let bytes: Vec<u8> = isa_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let decoded = gfx10::decode(&bytes).unwrap_or_default();
+    let mut attributes = BTreeSet::new();
+    let mut parameters = BTreeSet::new();
+    for inst in &decoded {
+        match inst.fields(false) {
+            Fields::Vintrp {
+                attr: Operand::Attr { index, .. },
+                ..
+            } => {
+                attributes.insert(index);
+            }
+            Fields::Valu(v) => {
+                if let Some(&Operand::Attr { index, .. }) = v.src.first() {
+                    attributes.insert(index);
+                }
+            }
+            Fields::Exp {
+                target: target @ 32..=63,
+                ..
+            } => {
+                parameters.insert(target - 32);
+            }
+            _ => {}
+        }
+    }
+    if attributes.is_empty() {
+        let table = parameters.into_iter().flat_map(|p| [6, 0, p, 0, 0, 0]);
+        (PRODUCER_TABLE_OFFSET, table.collect())
+    } else {
+        let table = attributes
+            .into_iter()
+            .flat_map(|a| [6, 0, 0xF, a, 0, 0, a, 2]);
+        (PIXEL_TABLE_OFFSET, table.collect())
+    }
+}
 const S_ENDPGM: u32 = 0xBF81_0000;
 
 const fn vintrp(op: u32, vdst: u32, attr: u32, chan: u32, vsrc: u32) -> u32 {

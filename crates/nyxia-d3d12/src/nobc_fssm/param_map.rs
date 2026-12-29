@@ -184,9 +184,11 @@ fn producer_outputs(unpacked: &UnpackedFssm) -> Result<BTreeSet<(u8, u8)>, Shade
 }
 
 /// [`check_producer`] over the two containers of a pipeline. A pixel shader that is not NOBC
-/// FSSM has no table to check.
+/// FSSM, or bytes that are no container at all, have no table to check.
 pub(crate) fn check_stage_link(producer: &[u8], pixel: &[u8]) -> Result<(), ShaderBridgeError> {
-    let pixel = parse_dxbc_container(pixel)?;
+    let Ok(pixel) = parse_dxbc_container(pixel) else {
+        return Ok(());
+    };
     let Some(pixel_dxil) = pixel.dxil_bytes.filter(|&d| is_nobc_dxil(d)) else {
         return Ok(());
     };
@@ -194,8 +196,11 @@ pub(crate) fn check_stage_link(producer: &[u8], pixel: &[u8]) -> Result<(), Shad
     if pixel_inputs(&pixel_image, &pixel.inputs)?.is_empty() {
         return Ok(());
     }
-    let producer = parse_dxbc_container(producer)?;
-    let Some(producer_dxil) = producer.dxil_bytes.filter(|&d| is_nobc_dxil(d)) else {
+    let producer_dxil = parse_dxbc_container(producer)
+        .ok()
+        .and_then(|c| c.dxil_bytes)
+        .filter(|&d| is_nobc_dxil(d));
+    let Some(producer_dxil) = producer_dxil else {
         return Err(ShaderBridgeError::Unsupported(FOREIGN_PRODUCER));
     };
     check_producer(
@@ -232,15 +237,23 @@ pub(super) fn renumber_pixel_attributes(
     if unpacked.stage != Some(ShaderStage::Fragment) {
         return Ok(());
     }
-    let decoded = gfx10::decode(&unpacked.isa).map_err(ShaderBridgeError::Gfx10Spv)?;
+    // Code that does not decode or build is left as it is: translation fails on the same bytes
+    // and reports them.
+    let Ok(decoded) = gfx10::decode(&unpacked.isa) else {
+        return Ok(());
+    };
     if !decoded
         .iter()
         .any(|inst| inst.name().is_some_and(|n| n.starts_with("v_interp_")))
     {
         return Ok(());
     }
-    let wave64 = super::detect_wave64(&decoded)?;
-    let program = ir::build(&unpacked.isa, wave64, 256).map_err(ShaderBridgeError::Gfx10Spv)?;
+    let Ok(wave64) = super::detect_wave64(&decoded) else {
+        return Ok(());
+    };
+    let Ok(program) = ir::build(&unpacked.isa, wave64, 256) else {
+        return Ok(());
+    };
     // A block copied to give a loop one entry repeats its instructions, so patch by offset.
     let mut patches: BTreeMap<usize, (u32, u8)> = BTreeMap::new();
     for inst in program.blocks.iter().flat_map(|b| b.insts.iter()) {
