@@ -29,7 +29,7 @@ pub use pipeline_replay::{
 pub use rebuild::{
     RebuildCacheWritten, RebuildCaptureInfo, RebuildEntry, RebuildError, RebuildGate,
     RebuildLaunchKeys, RebuildOptions, RebuildReport, RebuildStatus, RebuildVariants,
-    SpirvValidator, rebuild_shader_cache,
+    SpirvValidator, UNTRANSLATED_VA, leaves_guest_address, rebuild_shader_cache,
 };
 pub use record::SHADER_CAPTURE_FORMAT_VERSION;
 pub(crate) use record::{CapturePipelineKind, pipeline_record_id};

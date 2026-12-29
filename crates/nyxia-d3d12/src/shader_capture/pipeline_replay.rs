@@ -25,7 +25,7 @@ use gfx10_spv::spirv::{BvhFloatMode, F32DenormMode};
 
 use super::rebuild::{
     RebuildOptions, RebuildStatus, WORKER_STACK_BYTES, code_offset, hex_starts_with, lock,
-    operation_window,
+    operation_window, verdict,
 };
 use super::record::{Capture, CapturePipelineKind, InputRecord, PipelineRecord};
 use crate::root_sig::NyrsRootSignature;
@@ -298,7 +298,8 @@ impl Replay<'_> {
                 } else {
                     out.status = RebuildStatus::Compiled;
                     out.words = result.words.len() as u64;
-                    out.invalid = self.options.validator.and_then(|v| v(&result.words));
+                    out.invalid =
+                        verdict(self.options, shader.stage, &result.words, Some(root_sig));
                 }
             }
             Ok(Err(err)) => {

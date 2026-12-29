@@ -682,11 +682,19 @@ fn sha256_known_answers() {
 }
 
 #[test]
-fn build_script_uses_compiler_epoch_and_drops_lockfile_and_version_deps() {
+fn build_script_uses_compiler_epoch_and_keeps_lockfile_and_version_out_of_fingerprints() {
     let build_rs = fs::read_to_string(manifest_dir().join("build.rs")).expect("read build.rs");
     let code = strip_comments_and_strings(&build_rs);
     assert!(!build_rs.contains("CARGO_PKG_VERSION"));
-    assert!(!build_rs.contains("rerun-if-changed=../../Cargo.lock"));
+    // The lock file is read for one thing: the name of the build whose refusals the disk cache
+    // believes. Its text is bound once and handed to that function alone.
+    let before_the_helper = code.split("fn gantry_source").next().unwrap_or(&code);
+    let uses_of_lock = before_the_helper
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|word| *word == "lock")
+        .count();
+    assert_eq!(uses_of_lock, 2, "the lock file text is used more than once");
+    assert!(code.contains("gantry_source(&lock)"));
     assert!(code.contains("gfx10_spv::SPIRV_COMPILER_EPOCH"));
     assert!(
         !code.contains("SPIRV_BVH_EPOCH"),

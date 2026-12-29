@@ -16,7 +16,7 @@ mod pipelines;
 use anyhow::{Context, Result, bail};
 use nyxia_d3d12::shader_capture::{
     PipelineReplayOptions, RebuildEntry, RebuildOptions, RebuildReport, RebuildStatus,
-    RebuildVariants, rebuild_shader_cache,
+    RebuildVariants, UNTRANSLATED_VA, rebuild_shader_cache,
 };
 use serde::{Deserialize, Serialize};
 
@@ -46,6 +46,7 @@ pub(crate) struct RebuildCliOptions<'a> {
     pub(crate) jobs: usize,
     pub(crate) variants: &'a [VariantArg],
     pub(crate) spirv_val: bool,
+    pub(crate) require_va_translated: bool,
     pub(crate) json_report: Option<&'a Path>,
     pub(crate) baseline_json: Option<&'a Path>,
     pub(crate) only: &'a [String],
@@ -761,6 +762,14 @@ fn counted_spirv_val(words: &[u32]) -> Option<&'static str> {
     run_spirv_val_on_words(words)
 }
 
+/// Compiled modules, of inputs and of pipeline requests, that keep a guest address.
+fn untranslated(json: &ReportJson) -> usize {
+    let marked = |invalid: &Option<String>| invalid.as_deref() == Some(UNTRANSLATED_VA);
+    let requests = json.pipeline_shaders.iter().flat_map(|p| &p.requests);
+    json.entries.iter().filter(|e| marked(&e.invalid)).count()
+        + requests.filter(|r| marked(&r.invalid)).count()
+}
+
 /// Translate every input captured in `dir`, report, and optionally write the shader cache.
 pub(crate) fn run_shader_rebuild_cli(dir: &Path, cli: &RebuildCliOptions<'_>) -> Result<()> {
     // Load the baseline first so a bad path or schema fails before the translation.
@@ -772,9 +781,11 @@ pub(crate) fn run_shader_rebuild_cli(dir: &Path, cli: &RebuildCliOptions<'_>) ->
         (true, true) => "ran",
     };
     let nothing_lost = |report: &RebuildReport| {
-        baseline
-            .as_ref()
-            .is_none_or(|base| compare(base, &to_json(report, spirv_val)).lost() == 0)
+        let json = to_json(report, spirv_val);
+        untranslated(&json) == 0
+            && baseline
+                .as_ref()
+                .is_none_or(|base| compare(base, &json).lost() == 0)
     };
     let checked_before = SPIRV_VAL_MODULES.load(Ordering::Relaxed);
     let options = RebuildOptions {
@@ -790,6 +801,7 @@ pub(crate) fn run_shader_rebuild_cli(dir: &Path, cli: &RebuildCliOptions<'_>) ->
         } else {
             None
         },
+        require_va_translated: cli.require_va_translated,
         only: cli.only,
         max_words: cli.max_words,
         accept: Some(&nothing_lost),
@@ -839,6 +851,13 @@ pub(crate) fn run_shader_rebuild_cli(dir: &Path, cli: &RebuildCliOptions<'_>) ->
         bail!(
             "shader rebuild: compute pipelines were skipped; match the capture's \
              NYXIA_FORCE_BVH_STUB"
+        );
+    }
+    let untranslated = untranslated(&json);
+    if untranslated > 0 {
+        bail!(
+            "shader rebuild: {untranslated} modules leave a guest address untranslated; no cache \
+             was written"
         );
     }
     if json.cache_over_size_limit {

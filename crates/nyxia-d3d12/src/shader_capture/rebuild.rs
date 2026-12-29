@@ -20,6 +20,10 @@ use super::pipeline_replay::{
 use super::record::{Capture, CaptureInput, InputRecord};
 use super::writer::MAX_LISTED_DROPS;
 use crate::dxbc::parse_dxbc_container;
+use crate::pipeline::{
+    FssmVaRewriteOutcome, parse_compute_spirv_meta_with_roots,
+    parse_graphics_spirv_meta_with_roots, rewrite_fssm_mesh_va_table,
+};
 use crate::root_sig::NyrsRootSignature;
 use crate::shader::{
     NyxsShaderPackage, ShaderCache, ShaderCacheKey, ShaderCompileOptions, ShaderCompileResult,
@@ -60,6 +64,9 @@ pub struct RebuildOptions<'a> {
     pub overwrite: bool,
     /// Validator run once on every compiled module.
     pub validator: Option<&'a SpirvValidator>,
+    /// Also mark invalid a module in which a guest address is left untranslated: the launch
+    /// skips its draws and dispatches.
+    pub require_va_translated: bool,
     /// Translate only the inputs whose shader digest, input identity or captured cache key starts
     /// with one of these lowercase hex prefixes, and describe each in detail. Empty: everything.
     pub only: &'a [String],
@@ -597,7 +604,7 @@ impl Worker<'_> {
                     entry.spirv_digest = Some(spirv_digest(&result.words));
                     entry.interface_digest = Some(interface_digest(&result));
                     if !result.cache_hit {
-                        invalid = self.options.validator.and_then(|v| v(&result.words));
+                        invalid = verdict(&self.options, record.stage, &result.words, root_sig);
                     }
                 }
                 if !result.cache_hit {
@@ -639,6 +646,44 @@ impl Worker<'_> {
 const WINDOW_RADIUS: usize = 6;
 /// `s_endpgm`.
 const END_PROGRAM: [u8; 4] = 0xbf81_0000u32.to_le_bytes();
+
+/// What is wrong with a compiled module, if anything.
+pub(super) fn verdict(
+    options: &RebuildOptions<'_>,
+    stage: ShaderStage,
+    words: &[u32],
+    root_sig: Option<&NyrsRootSignature>,
+) -> Option<&'static str> {
+    options.validator.and_then(|v| v(words)).or_else(|| {
+        (options.require_va_translated && leaves_guest_address(stage, words, root_sig))
+            .then_some(UNTRANSLATED_VA)
+    })
+}
+
+/// The category of a module that [`leaves_guest_address`].
+pub const UNTRANSLATED_VA: &str = "untranslated_va";
+
+/// Whether the launch would still find a guest address in the module, after the rewrite that it
+/// applies to a mesh shader at pipeline creation. The same analysis as the rewrites use.
+pub fn leaves_guest_address(
+    stage: ShaderStage,
+    words: &[u32],
+    root_sig: Option<&NyrsRootSignature>,
+) -> bool {
+    let params = root_sig.map(|r| r.parameters.as_slice());
+    if stage == ShaderStage::Compute {
+        return parse_compute_spirv_meta_with_roots(words, params).uses_unrooted_bda;
+    }
+    let rewritten = match (stage, params) {
+        (ShaderStage::Mesh, Some(params)) => match rewrite_fssm_mesh_va_table(words, params) {
+            FssmVaRewriteOutcome::Rewritten { words, .. } => Some(words),
+            _ => None,
+        },
+        _ => None,
+    };
+    let words = rewritten.as_deref().unwrap_or(words);
+    parse_graphics_spirv_meta_with_roots(&[words], params).uses_unrooted_bda
+}
 
 /// The code offset of a `GFX10 code at 0x..` reason.
 pub(super) fn code_offset(reason: &str) -> Option<usize> {

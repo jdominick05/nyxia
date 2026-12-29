@@ -1028,14 +1028,15 @@ fn v6_cross_build_retention_bvh_only_bump_and_compiler_epoch_invalidation() {
 }
 
 /// With equal bucket fingerprints a BVH epoch mismatch drops only BVH entries. Upgrading from the
-/// previous pin also moved the compiler epoch (3 to 4), which changes every fingerprint and drops
+/// previous pin also moved the compiler epoch (4 to 11), which changes every fingerprint and drops
 /// the rest too.
 #[test]
-fn v6_pinned_gantry_epochs_invalidate_only_bvh_entries_from_epoch_5_to_6() {
-    assert_eq!(gfx10_spv::SPIRV_COMPILER_EPOCH, 4);
-    assert_eq!(gfx10_spv::SPIRV_BVH_EPOCH, 6);
+fn v6_pinned_gantry_epochs_invalidate_only_bvh_entries_on_a_bvh_epoch_change() {
+    assert_eq!(gfx10_spv::SPIRV_COMPILER_EPOCH, 11);
+    assert_eq!(gfx10_spv::SPIRV_BVH_EPOCH, 11);
+    let previous = gfx10_spv::SPIRV_BVH_EPOCH - 1;
 
-    let dir = unique_temp_dir("bvh-epoch-5-to-6");
+    let dir = unique_temp_dir("bvh-epoch-change");
     let path = dir.join("upgrade.spvcache");
     let entries = vec![
         (
@@ -1050,11 +1051,11 @@ fn v6_pinned_gantry_epochs_invalidate_only_bvh_entries_from_epoch_5_to_6() {
     let (encoded, _) = encode_shader_cache_entries_with_bvh_epoch(
         &entries,
         SHADER_CACHE_BUCKET_FINGERPRINTS,
-        5,
+        previous,
         MAX_SHADER_CACHE_BYTES,
     )
-    .expect("encode epoch-5 v6 cache");
-    fs::write(&path, &encoded).expect("write epoch-5 v6 cache");
+    .expect("encode v6 cache of the previous BVH epoch");
+    fs::write(&path, &encoded).expect("write v6 cache of the previous BVH epoch");
 
     let (cache, outcome) = load_shader_cache_from_path_with_caps_and_fps_and_bvh_epoch(
         &path,

@@ -300,6 +300,182 @@ fn build_fssm_compute_dxbc(
     (dxbc, dxil)
 }
 
+/// The translate helper: `DontInline` with the three parameters address, size and `is_write`.
+fn translate_helper_id(words: &[u32]) -> u32 {
+    let (start, _) = find_func_span(words, |_, _, control, params| {
+        (control & 2) != 0 && params.len() == 3
+    })
+    .expect("locate the translate helper");
+    words[start + 2]
+}
+
+/// Where the value of an address comes from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    /// Constants only.
+    Constant,
+    /// The translate helper, or the root view in push member `root_member`.
+    Sound,
+    /// Anything else: a guest address that reaches memory as it is.
+    Guest,
+}
+
+/// Physical loads, stores and atomics outside the translate helper `va_fn`: how many there are,
+/// and the pointers among them whose address does not come from the helper or the root view.
+fn accesses_bypassing_translation(
+    words: &[u32],
+    va_fn: u32,
+    root_member: u32,
+) -> (usize, Vec<u32>) {
+    use std::collections::{HashMap, HashSet};
+    #[derive(Default)]
+    struct Module<'a> {
+        defs: HashMap<u32, (u32, u32, &'a [u32])>,
+        constants: HashMap<u32, u32>,
+        push_vars: HashSet<u32>,
+        params: HashMap<u32, (u32, usize)>,
+        calls: HashMap<u32, Vec<&'a [u32]>>,
+    }
+    fn origin(m: &Module<'_>, id: u32, va_fn: u32, member: u32, seen: &mut HashSet<u32>) -> Origin {
+        if !seen.insert(id) {
+            return Origin::Constant;
+        }
+        let Some(&(op, _, operands)) = m.defs.get(&id) else {
+            return Origin::Constant;
+        };
+        let mut of = |v: u32| origin(m, v, va_fn, member, seen);
+        // `every`: each source must be sound. Otherwise one sound operand (the base of a sum)
+        // makes the value sound.
+        let join = |found: Vec<Origin>, every: bool| {
+            let has = |o| found.contains(&o);
+            match (has(Origin::Guest), has(Origin::Sound)) {
+                (true, sound) if every || !sound => Origin::Guest,
+                (_, true) => Origin::Sound,
+                _ => Origin::Constant,
+            }
+        };
+        match op {
+            // OpFunctionCall
+            57 if operands[0] == va_fn => Origin::Sound,
+            // OpLoad of the root view's push member
+            61 => match m.defs.get(&operands[0]) {
+                Some(&(65, _, chain))
+                    if m.push_vars.contains(&chain[0])
+                        && m.constants.get(&chain[1]) == Some(&member) =>
+                {
+                    Origin::Sound
+                }
+                _ => Origin::Guest,
+            },
+            57 => Origin::Guest,
+            // OpFunctionParameter
+            55 => {
+                let (function, at) = m.params[&id];
+                let calls = m
+                    .calls
+                    .get(&function)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                if calls.is_empty() {
+                    return Origin::Guest;
+                }
+                join(calls.iter().map(|args| of(args[at])).collect(), true)
+            }
+            // OpPhi, OpSelect
+            245 => join(operands.iter().step_by(2).map(|&v| of(v)).collect(), true),
+            169 => join(vec![of(operands[1]), of(operands[2])], true),
+            // OpAccessChain, OpCompositeExtract, conversions, OpBitcast, OpCopyObject
+            65 | 81 | 83 | 113 | 114 | 120 | 124 => of(operands[0]),
+            // OpCompositeConstruct, integer arithmetic, shifts, bit operations
+            80 | 126..=199 => join(operands.iter().map(|&v| of(v)).collect(), false),
+            _ => Origin::Constant,
+        }
+    }
+
+    let mut m = Module::default();
+    let mut physical_types = HashSet::new();
+    let mut accesses = Vec::new();
+    let mut callees: HashMap<u32, Vec<u32>> = HashMap::new();
+    let (mut function, mut at, mut params) = (0, 5, 0);
+    while at < words.len() {
+        let (count, op) = ((words[at] >> 16) as usize, words[at] & 0xFFFF);
+        let ops = &words[at + 1..at + count];
+        at += count;
+        match op {
+            // OpTypePointer of PhysicalStorageBuffer
+            32 if ops[1] == 5349 => {
+                physical_types.insert(ops[0]);
+            }
+            // OpConstant
+            43 => {
+                m.constants.insert(ops[1], ops[2]);
+                m.defs.insert(ops[1], (op, ops[0], &ops[2..]));
+            }
+            // OpVariable in PushConstant
+            59 if ops[2] == 9 => {
+                m.push_vars.insert(ops[1]);
+            }
+            54 => (function, params) = (ops[1], 0),
+            55 => {
+                m.params.insert(ops[1], (function, params));
+                params += 1;
+                m.defs.insert(ops[1], (op, ops[0], &ops[2..]));
+            }
+            62 => accesses.push((ops[0], function)),
+            228 => accesses.push((ops[0], function)),
+            61
+            | 65
+            | 80
+            | 81
+            | 83
+            | 113
+            | 114
+            | 120
+            | 124
+            | 126..=199
+            | 245
+            | 57
+            | 227
+            | 229..=242
+                if ops.len() >= 2 =>
+            {
+                m.defs.insert(ops[1], (op, ops[0], &ops[2..]));
+                match op {
+                    61 => accesses.push((ops[2], function)),
+                    227 | 229..=242 => accesses.push((ops[2], function)),
+                    57 => {
+                        m.calls.entry(ops[2]).or_default().push(&ops[3..]);
+                        callees.entry(function).or_default().push(ops[2]);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut helper = HashSet::from([va_fn]);
+    let mut todo = vec![va_fn];
+    while let Some(f) = todo.pop() {
+        for &callee in callees.get(&f).into_iter().flatten() {
+            if helper.insert(callee) {
+                todo.push(callee);
+            }
+        }
+    }
+    accesses.retain(|(pointer, f)| {
+        !helper.contains(f)
+            && m.defs
+                .get(pointer)
+                .is_some_and(|&(_, ty, _)| physical_types.contains(&ty))
+    });
+    let bypassing = accesses
+        .iter()
+        .map(|&(pointer, _)| pointer)
+        .filter(|&p| origin(&m, p, va_fn, root_member, &mut HashSet::new()) != Origin::Sound)
+        .collect();
+    (accesses.len(), bypassing)
+}
+
 fn validate_spirv_if_available(label: &str, words: &[u32]) {
     let mut cmd = Command::new("spirv-val");
     cmd.args(["--target-env", "vulkan1.3", "-"])
@@ -508,7 +684,29 @@ fn unrooted_fssm_global_load_store_atomic_and_sload_rewrite_and_validate() {
         stats.helper_words,
         MAX_FSSM_VA_HELPER_WORDS
     );
-    assert!(stats.rewritten_load_sites >= 6); // 1 + 4 + 1 s_load
+    // Wherever an access sits, in `main` or in a helper's clone, only the root UAV's address may
+    // reach memory without the translation.
+    let va_fn = translate_helper_id(&words);
+    let (checked, bypassing) = accesses_bypassing_translation(&words, va_fn, 0);
+    assert!(checked >= 5, "{checked} physical accesses");
+    assert_eq!(bypassing, Vec::<u32>::new(), "guest addresses reach memory");
+    // The same walk sees them in the module before the rewrite, which has no translation.
+    assert!(
+        !accesses_bypassing_translation(&raw_mod.words, 0, 0)
+            .1
+            .is_empty()
+    );
+    assert!(nyxia_d3d12::shader_capture::leaves_guest_address(
+        ShaderStage::Compute,
+        &raw_mod.words,
+        Some(&rs)
+    ));
+    assert!(!nyxia_d3d12::shader_capture::leaves_guest_address(
+        ShaderStage::Compute,
+        &words,
+        Some(&rs)
+    ));
+    assert!(stats.rewritten_load_sites >= 1);
     assert!(stats.rewritten_store_sites >= 1);
     assert!(stats.rewritten_atomic_sites >= 2);
     assert!(!stats.bvh_hook_replaced);
@@ -1283,19 +1481,23 @@ fn negative_tamper_matrix_all_rejected_fail_closed() {
         assert_refused("load_call_wrong_is_write_true", &t);
     }
 
-    // Tamper 8: Wrong `is_write` on unconditional store call (`true` -> `false`) inside `main`.
+    // Tamper 8: Wrong `is_write` on a store call (`true` -> `false`). Stores sit in `main` or in
+    // the guarded store helper, both `void`; the atomic helpers return the old value.
     {
-        let (main_start, main_end) = find_func_span(&compiled.words, |_, _, ctrl, params| {
-            ctrl == 0 && params.is_empty()
-        })
-        .expect("locate main");
         let mut t = compiled.words.clone();
         let mut patched = false;
-        let mut pos = main_start;
-        while pos < main_end {
+        let mut void_ty = 0;
+        let mut in_void_fn = false;
+        let mut pos = 5usize;
+        while pos < t.len() {
             let wc = (t[pos] >> 16) as usize;
             let op = t[pos] & 0xFFFF;
-            if op == OP_FUNCTION_CALL
+            if op == OP_TYPE_VOID {
+                void_ty = t[pos + 1];
+            } else if op == OP_FUNCTION {
+                in_void_fn = t[pos + 1] == void_ty;
+            } else if in_void_fn
+                && op == OP_FUNCTION_CALL
                 && wc == 7
                 && t[pos + 3] == va_fn_id
                 && t[pos + 6] == const_true
@@ -2965,9 +3167,9 @@ fn unrooted_builder_isa() -> Vec<u32> {
     isa
 }
 
-/// Digests of the VA rewrite's output with telemetry off, taken when the translate helper started
-/// counting misses. A change here means shaders compiled without telemetry are no longer what they
-/// were: miss samples add nothing to them.
+/// Digests of the VA rewrite's output with telemetry off. A change here means shaders compiled
+/// without telemetry are no longer what they were: miss samples add nothing to them. The fixtures
+/// that Gantry emits also move with the pin.
 #[test]
 fn fssm_telemetry_off_spirv_is_unchanged_by_miss_samples() {
     let digest = |words: &[u32]| blake3::hash(&words_to_bytes(words)).to_hex().to_string();
@@ -3027,15 +3229,15 @@ fn fssm_telemetry_off_spirv_is_unchanged_by_miss_samples() {
         ),
         (
             "split_clone",
-            "dc60a79dc11ff9a432a36e2d4a10a288fb91d2c43bf5f675070fa0ef4f22031c",
+            "cff427f65526aebf07cb7fb3447a308ae236082d83392771c69482e4f636f2d7",
         ),
         (
             "builder",
-            "7920c13ab0c3b558d8d7145826aa14f8dec49451470c0fdefbbe57573e7f5ac5",
+            "75d2fec6f76bbd07984e4890a16fbe67767aa9f47f8dc89372f1ac2de0e162ce",
         ),
         (
             "bvh64",
-            "718038db8d08c68db4e5fa8b7a0eaa4de15623f3dbb6c1f29898ae9c91d47800",
+            "beb0e6a227ef25e473e63b187e6b4d5fbc64cf28d443e1a61614bd4a0e43fb35",
         ),
     ];
     let got: Vec<(&str, &str)> = got.iter().map(|(n, d)| (*n, d.as_str())).collect();

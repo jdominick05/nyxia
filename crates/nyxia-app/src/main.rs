@@ -203,6 +203,11 @@ struct Cli {
     #[arg(long = "spirv-val")]
     spirv_val: bool,
 
+    /// Fail --rebuild-shader-cache, and write no cache, when a translated module keeps a guest
+    /// address that the launch could not use.
+    #[arg(long = "require-va-translated")]
+    require_va_translated: bool,
+
     /// Stop --scan-dxil after scanning at most N validated containers (including duplicates).
     #[arg(long = "max-containers", value_name = "N")]
     max_containers: Option<usize>,
@@ -470,6 +475,7 @@ fn main() -> Result<()> {
                 jobs: cli.jobs.unwrap_or(0),
                 variants: &cli.variants,
                 spirv_val: cli.spirv_val,
+                require_va_translated: cli.require_va_translated,
                 json_report: cli.json_report.as_deref(),
                 baseline_json: cli.baseline_json.as_deref(),
                 only: &cli.only,
@@ -655,6 +661,10 @@ fn validate_cli(cli: &Cli) -> Result<()> {
 
     if cli.destroy_pipelines_at_end && cli.pipeline_mem_diag.is_none() {
         bail!("--destroy-pipelines-at-end requires --pipeline-mem-diag");
+    }
+
+    if cli.require_va_translated && !rebuild {
+        bail!("--require-va-translated requires --rebuild-shader-cache");
     }
 
     if cli.spirv_val && cli.scan_dxil.is_none() && !rebuild {
