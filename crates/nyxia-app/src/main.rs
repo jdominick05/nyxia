@@ -260,6 +260,28 @@ struct Cli {
     /// to measure oversized modules. Writes no cache.
     #[arg(long, value_name = "WORDS")]
     spirv_word_budget: Option<u64>,
+
+    /// Also translate the shaders of captured pipelines during --rebuild-shader-cache, including
+    /// those no launch asked for, and report them in a section of their own.
+    #[arg(long, requires = "rebuild_shader_cache")]
+    pipeline_shaders: bool,
+
+    /// Replay only pipelines START to END (END excluded) in identity order, which is a random
+    /// sample; implies --pipeline-shaders.
+    #[arg(
+        long,
+        value_name = "START..END",
+        value_parser = parse_pipeline_range,
+        requires = "rebuild_shader_cache"
+    )]
+    pipeline_shaders_range: Option<(usize, usize)>,
+}
+
+fn parse_pipeline_range(raw: &str) -> Result<(usize, usize), String> {
+    raw.split_once("..")
+        .and_then(|(start, end)| Some((start.parse().ok()?, end.parse().ok()?)))
+        .filter(|(start, end)| start < end)
+        .ok_or_else(|| "expected START..END with START below END".to_owned())
 }
 
 const BCPACK_TABLES_DIR_ENV: &str = "NYXIA_BCPACK_TABLES_DIR";
@@ -452,6 +474,10 @@ fn main() -> Result<()> {
                 baseline_json: cli.baseline_json.as_deref(),
                 only: &cli.only,
                 max_words: cli.spirv_word_budget,
+                pipelines: (cli.pipeline_shaders || cli.pipeline_shaders_range.is_some())
+                    .then_some(nyxia_d3d12::shader_capture::PipelineReplayOptions {
+                        range: cli.pipeline_shaders_range,
+                    }),
             },
         );
     }
