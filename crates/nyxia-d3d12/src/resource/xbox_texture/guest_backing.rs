@@ -41,6 +41,8 @@ use crate::types::{
 /// not a number of scans: one frame can hold hundreds of submissions, and each one scans.
 pub(crate) const SPARE_IDLE: Duration = Duration::from_secs(2);
 
+mod dirty_check;
+
 const FIRST_UPLOAD_NONE: u8 = 0;
 /// On the list; the guest content has not been read yet.
 const FIRST_UPLOAD_QUEUED: u8 = 1;
@@ -255,16 +257,8 @@ impl XboxTextureGuestBacking {
         queue
     }
 
-    /// Upload what changed, for a caller that goes on either way. The texture then keeps its old
-    /// content, so a failure is counted, and the first of each kind is reported.
-    pub(crate) fn upload_dirty_or_count(&self, host: &Arc<dyn HostGpu>) -> u64 {
-        self.upload_dirty_subresources(host)
-            .unwrap_or_else(|error| {
-                self.count_upload_failure(&error);
-                0
-            })
-    }
-
+    /// An upload failed for a caller that goes on either way. The texture keeps its old content,
+    /// so the failure is counted, and the first of each kind is reported.
     pub(crate) fn count_upload_failure(&self, error: &GpuError) {
         if let Some(telemetry) = self.telemetry.as_ref() {
             telemetry.record_reupload_failed();
@@ -311,8 +305,8 @@ impl XboxTextureGuestBacking {
         );
     }
 
-    /// Never uploaded, or with subresources still to come. Such an upload at a descriptor
-    /// reference joins the list: there can be thousands of them between two submissions.
+    /// Never uploaded, or with subresources still to come. A descriptor reference lists such a
+    /// texture without comparing it first.
     pub(crate) fn awaits_content(&self) -> bool {
         self.upload_count.load(Ordering::Acquire) == 0 || self.has_pending_unpopulated()
     }

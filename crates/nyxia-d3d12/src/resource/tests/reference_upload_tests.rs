@@ -1,0 +1,403 @@
+//! Descriptors that refer again to textures already uploaded: what changed goes up with the list,
+//! and before the title's next submission.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use gantry_host_api::mock::MockHost;
+use gantry_host_api::resource::{Format, ResourceState, TextureDesc, TextureUsage};
+use gantry_host_api::{CommandListId, HostGpu, TextureId};
+
+use super::{RecordingHost, RecordingState};
+use crate::cmdlist::{BufferAddressRegistry, new_command_list};
+use crate::exports::{GuestVirtualAllocation, VirtualAllocationQueryCallback};
+use crate::heap::DescriptorRegistry;
+use crate::queue::new_command_queue;
+use crate::resource::{
+    FIRST_UPLOAD_BATCH_TEXTURES, UploadTracker, XboxTextureGuestBacking, XboxTextureStagingReaper,
+    compute_xbox_texture_layout,
+};
+use crate::trace::InlineTextureResidencyTelemetry;
+use crate::types::{
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT,
+    D3D12_COMMAND_QUEUE_DESC, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_RESOURCE_FLAG_NONE, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+};
+
+/// How a change of the texture's guest bytes is found.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    /// Tiled and never mapped: by hash.
+    Hashed,
+    /// Tiled and mapped by the title: against a copy of the tiled bytes.
+    Mapped,
+    /// Linear: against a copy of the bytes.
+    Linear,
+}
+
+const KINDS: [Kind; 3] = [Kind::Hashed, Kind::Mapped, Kind::Linear];
+
+struct Texture {
+    guest: Vec<u8>,
+    backing: Arc<XboxTextureGuestBacking>,
+    id: TextureId,
+}
+
+struct Scene {
+    state: Arc<Mutex<RecordingState>>,
+    host: Arc<dyn HostGpu>,
+    tracker: Arc<UploadTracker>,
+    telemetry: Arc<InlineTextureResidencyTelemetry>,
+    textures: Vec<Texture>,
+}
+
+fn texture(
+    host: &Arc<dyn HostGpu>,
+    reaper: &Arc<XboxTextureStagingReaper>,
+    telemetry: &Arc<InlineTextureResidencyTelemetry>,
+    kind: Kind,
+    size: u32,
+) -> Texture {
+    let layout = compute_xbox_texture_layout(&D3D12_RESOURCE_DESC {
+        dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        alignment: 0,
+        width: u64::from(size),
+        height: size,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        sample_desc: DXGI_SAMPLE_DESC {
+            count: 1,
+            quality: 0,
+        },
+        layout: if kind == Kind::Linear { 0x100 } else { 0x109 },
+        flags: D3D12_RESOURCE_FLAG_NONE,
+    })
+    .expect("layout");
+    let guest = vec![1u8; layout.total_size];
+    let (base, len) = (guest.as_ptr() as usize, guest.len());
+    let query: VirtualAllocationQueryCallback = Arc::new(move |addr| {
+        (addr >= base && addr < base + len).then_some(GuestVirtualAllocation {
+            allocation_base: base,
+            allocation_size: len,
+            region_base: base,
+            region_size: len,
+            committed: true,
+            protection: 0x04, // PAGE_READWRITE
+            is_physical: false,
+        })
+    });
+    let id = host
+        .create_texture(&TextureDesc::texture_2d(
+            size,
+            size,
+            Format::R8G8B8A8Unorm,
+            TextureUsage {
+                copy_dest: true,
+                sampled: true,
+                ..TextureUsage::NONE
+            },
+        ))
+        .expect("texture");
+    let backing = Arc::new(
+        XboxTextureGuestBacking::new_with_reaper(
+            base,
+            layout,
+            query,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            Format::R8G8B8A8Unorm,
+            id,
+            ResourceState::Common,
+            Arc::clone(reaper),
+        )
+        .with_telemetry(Arc::clone(telemetry)),
+    );
+    if kind == Kind::Mapped {
+        backing.ever_mapped.store(true, Ordering::Release);
+    }
+    Texture { guest, backing, id }
+}
+
+/// `count` textures of `kind` that have their first content, in a new submission window.
+fn scene(kind: Kind, count: usize) -> Scene {
+    let state = Arc::new(Mutex::new(RecordingState::default()));
+    let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+    let tracker = Arc::new(UploadTracker::with_host_and_dirty_page_tracker(&host, None));
+    let telemetry = Arc::new(InlineTextureResidencyTelemetry::new());
+    let textures: Vec<Texture> = (0..count)
+        .map(|_| texture(&host, tracker.staging_reaper(), &telemetry, kind, 64))
+        .collect();
+    for t in &textures {
+        assert!(t.backing.upload_dirty_subresources(&host).unwrap() > 0);
+    }
+    tracker.flush_all_mapped().unwrap();
+    Scene {
+        state,
+        host,
+        tracker,
+        telemetry,
+        textures,
+    }
+}
+
+impl Scene {
+    fn submissions(&self) -> usize {
+        self.state.lock().unwrap().submit_log.len()
+    }
+
+    /// Write to every texture and refer to it again.
+    fn change_and_refer(&mut self, value: u8) {
+        for t in &mut self.textures {
+            t.guest[0] = value;
+            assert!(self.tracker.upload_on_reference(&self.host, &t.backing) > 0);
+        }
+    }
+
+    /// The submissions from `start` on are one that copies into every texture, then `titles`
+    /// that copy into none of them.
+    fn assert_upload_then_titles(&self, start: usize, titles: usize) {
+        let st = self.state.lock().unwrap();
+        let copies_into = |lists: &[CommandListId]| {
+            st.texture_copies
+                .iter()
+                .filter(|(list, _)| lists.contains(list))
+                .map(|&(_, texture)| texture)
+                .collect::<Vec<_>>()
+        };
+        let log = &st.submit_log[start..];
+        assert_eq!(log.len(), 1 + titles);
+        let uploaded = copies_into(&log[0].0);
+        for t in &self.textures {
+            assert!(uploaded.contains(&t.id));
+        }
+        for (lists, _) in &log[1..] {
+            assert!(
+                copies_into(lists)
+                    .iter()
+                    .all(|id| self.textures.iter().all(|t| t.id != *id))
+            );
+        }
+    }
+
+    fn assert_nothing_left(&self) {
+        for t in &self.textures {
+            assert_eq!(t.backing.upload_dirty_subresources(&self.host).unwrap(), 0);
+        }
+    }
+}
+
+/// Submit one empty title list on a new queue of `ty`.
+fn execute_title_list(
+    host: &Arc<dyn HostGpu>,
+    tracker: &Arc<UploadTracker>,
+    ty: D3D12_COMMAND_LIST_TYPE,
+) {
+    let queue = new_command_queue(
+        Arc::clone(host),
+        Arc::clone(tracker),
+        D3D12_COMMAND_QUEUE_DESC {
+            ty,
+            priority: 0,
+            flags: 0,
+            node_mask: 0,
+        },
+    );
+    let list = new_command_list(
+        Arc::clone(host),
+        Arc::new(DescriptorRegistry::new()),
+        Arc::new(BufferAddressRegistry::default()),
+        ty,
+        std::ptr::null_mut(),
+    )
+    .expect("list");
+    // SAFETY: both objects are live, and the list is closed before it is executed.
+    unsafe {
+        assert_eq!(((*list.vtbl).close)(list.as_void_ptr()), 0);
+        let lists = [list.as_void_ptr()];
+        ((*queue.vtbl).execute_command_lists)(queue.as_void_ptr(), 1, lists.as_ptr());
+    }
+}
+
+/// Wait up to five seconds for `done`.
+fn wait_until(done: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < Duration::from_secs(5), "timed out");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn changed_textures_share_one_submission_at_the_next_submission_of_the_title() {
+    for kind in KINDS {
+        let mut scene = scene(kind, 5);
+        let start = scene.submissions();
+        scene.change_and_refer(2);
+        assert_eq!(scene.submissions(), start, "{kind:?}");
+
+        scene.tracker.flush_all_mapped().unwrap();
+        scene.assert_upload_then_titles(start, 0);
+        scene.assert_nothing_left();
+        assert_eq!(scene.submissions(), start + 1, "{kind:?}");
+    }
+}
+
+#[test]
+fn unchanged_textures_are_not_listed() {
+    for kind in KINDS {
+        let scene = scene(kind, 3);
+        let start = scene.submissions();
+        for t in &scene.textures {
+            assert_eq!(
+                scene.tracker.upload_on_reference(&scene.host, &t.backing),
+                0,
+                "{kind:?}"
+            );
+            assert!(!t.backing.first_upload_queued(), "{kind:?}");
+        }
+        scene.tracker.flush_all_mapped().unwrap();
+        assert_eq!(scene.submissions(), start, "{kind:?}");
+        let checked = scene.telemetry.snapshot().reupload_skipped;
+        assert_eq!(checked, if kind == Kind::Hashed { 3 } else { 0 });
+    }
+}
+
+#[test]
+fn a_listed_texture_is_read_when_the_list_is_sent() {
+    for kind in KINDS {
+        let mut scene = scene(kind, 1);
+        let start = scene.submissions();
+        scene.change_and_refer(2);
+        scene.textures[0].guest[0] = 3;
+        let t = &scene.textures[0];
+        assert_eq!(
+            scene.tracker.upload_on_reference(&scene.host, &t.backing),
+            0
+        );
+        scene.tracker.flush_all_mapped().unwrap();
+        scene.assert_upload_then_titles(start, 0);
+        // Nothing differs from what went up, so the later write is in it.
+        scene.assert_nothing_left();
+        assert_eq!(scene.submissions(), start + 1, "{kind:?}");
+    }
+}
+
+#[test]
+fn a_full_list_of_changed_textures_does_not_wait_for_the_title() {
+    let mut scene = scene(Kind::Mapped, FIRST_UPLOAD_BATCH_TEXTURES);
+    let start = scene.submissions();
+    scene.change_and_refer(2);
+    scene.assert_upload_then_titles(start, 0);
+}
+
+#[test]
+fn a_title_submission_on_any_queue_follows_the_upload() {
+    for kind in KINDS {
+        let mut scene = scene(kind, 2);
+        for (value, ty) in [
+            (2, D3D12_COMMAND_LIST_TYPE_DIRECT),
+            (3, D3D12_COMMAND_LIST_TYPE_COMPUTE),
+        ] {
+            let start = scene.submissions();
+            scene.change_and_refer(value);
+            execute_title_list(&scene.host, &scene.tracker, ty);
+            scene.assert_upload_then_titles(start, 1);
+        }
+    }
+}
+
+#[test]
+fn a_descriptor_of_one_thread_is_seen_by_a_submission_of_another() {
+    for kind in KINDS {
+        let mut scene = scene(kind, 2);
+        let start = scene.submissions();
+        std::thread::scope(|scope| {
+            scope.spawn(|| scene.change_and_refer(2)).join().unwrap();
+        });
+        let (host, tracker) = (&scene.host, &scene.tracker);
+        std::thread::scope(|scope| {
+            scope.spawn(|| execute_title_list(host, tracker, D3D12_COMMAND_LIST_TYPE_DIRECT));
+        });
+        scene.assert_upload_then_titles(start, 1);
+    }
+}
+
+#[test]
+fn a_submission_waits_for_the_list_that_another_thread_is_sending() {
+    let mut scene = scene(Kind::Mapped, 2);
+    let start = scene.submissions();
+    scene.change_and_refer(2);
+    let hold = Arc::new(Mutex::new(()));
+    scene.state.lock().unwrap().submit_hold = Some(Arc::clone(&hold));
+    let titled = AtomicBool::new(false);
+    let (host, tracker) = (&scene.host, &scene.tracker);
+    std::thread::scope(|scope| {
+        let held = hold.lock().unwrap();
+        scope.spawn(|| tracker.flush_first_uploads(host));
+        // The other thread has taken the list and is inside the submission.
+        wait_until(|| scene.submissions() == start + 1);
+        scope.spawn(|| {
+            execute_title_list(host, tracker, D3D12_COMMAND_LIST_TYPE_DIRECT);
+            titled.store(true, Ordering::SeqCst);
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(scene.submissions(), start + 1);
+        assert!(!titled.load(Ordering::SeqCst));
+        drop(held);
+    });
+    scene.assert_upload_then_titles(start, 1);
+}
+
+/// The CPU side of 14 changed textures, one at a time against through the list. The mock's
+/// submissions cost next to nothing, so what a driver saves by fewer of them is not here.
+#[test]
+#[ignore = "a benchmark"]
+fn bench_changed_textures_one_at_a_time_and_through_the_list() {
+    const TEXTURES: usize = 14;
+    for (kind, size, rounds) in KINDS
+        .into_iter()
+        .flat_map(|kind| [(kind, 256, 200u32), (kind, 1024, 30)])
+    {
+        let mock = Arc::new(MockHost::new());
+        let host: Arc<dyn HostGpu> = mock.clone();
+        let tracker = UploadTracker::with_host_and_dirty_page_tracker(&host, None);
+        let telemetry = Arc::new(InlineTextureResidencyTelemetry::new());
+        let mut textures: Vec<Texture> = (0..TEXTURES)
+            .map(|_| texture(&host, tracker.staging_reaper(), &telemetry, kind, size))
+            .collect();
+        for t in &textures {
+            assert!(t.backing.upload_dirty_subresources(&host).unwrap() > 0);
+        }
+        let mut times = [Duration::ZERO; 2];
+        let mut submissions = [0u64; 2];
+        for round in 0..rounds * 2 {
+            let listed = round % 2;
+            textures.iter_mut().for_each(|t| {
+                t.guest.fill((round % 251) as u8 + 2);
+            });
+            tracker.flush_first_uploads(&host);
+            let before = mock.submissions();
+            // A new window, so that a hashed texture is compared at the reference.
+            tracker.flush_all_mapped().unwrap();
+            let start = Instant::now();
+            for t in &textures {
+                if listed == 0 {
+                    assert!(t.backing.upload_dirty_subresources(&host).unwrap() > 0);
+                } else {
+                    assert!(tracker.upload_on_reference(&host, &t.backing) > 0);
+                }
+            }
+            tracker.flush_first_uploads(&host);
+            times[listed as usize] += start.elapsed();
+            submissions[listed as usize] += mock.submissions() - before;
+        }
+        println!(
+            "{kind:?} {size}: one at a time {:?} and {} submissions, listed {:?} and {}",
+            times[0] / rounds,
+            submissions[0] / u64::from(rounds),
+            times[1] / rounds,
+            submissions[1] / u64::from(rounds),
+        );
+    }
+}

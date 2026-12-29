@@ -1520,11 +1520,12 @@ impl UploadTracker {
         }
     }
 
-    /// A descriptor refers to `backing` again: upload what the title wrote since. A texture that
-    /// still awaits content goes on the first-upload list instead. A texture that
-    /// finds its changes by hash is compared once per submission window; a further reference in
-    /// the same window is compared once more at the next submission, so that a write between the
-    /// two is still seen by it. Returns the guest bytes uploaded now.
+    /// A descriptor refers to `backing` again. What the title wrote since goes on the
+    /// first-upload list, so that it shares a submission with the other textures on it; the list
+    /// is sent before the title's next submission on any queue, and reads guest memory then. A
+    /// texture that finds its changes by hash is compared once per submission window; a further
+    /// reference in the same window is compared once more at the next submission, so that a write
+    /// between the two is still seen by it. Returns the guest bytes of a texture listed now.
     pub(crate) fn upload_on_reference(
         &self,
         host: &Arc<dyn HostGpu>,
@@ -1549,13 +1550,20 @@ impl UploadTracker {
                 return 0;
             }
         }
-        if backing.awaits_content() {
-            if self.list_upload(Self::late_upload(backing)) {
-                self.flush_first_uploads(host);
-            }
+        // An unchanged texture is not listed: it would take up room, and there is nothing to send.
+        let awaits_content = backing.awaits_content();
+        if !awaits_content && !backing.has_changes_to_upload() {
             return 0;
         }
-        backing.upload_dirty_or_count(host)
+        let bytes = if awaits_content {
+            0
+        } else {
+            backing.estimated_prepare_bytes()
+        };
+        if self.list_upload(Self::late_upload(backing)) {
+            self.flush_first_uploads(host);
+        }
+        bytes
     }
 
     #[cfg(test)]
@@ -1571,20 +1579,15 @@ impl UploadTracker {
         }
     }
 
-    /// Compare the textures that [`Self::upload_on_reference`] put off. A failed upload does not
-    /// fail the submission, as a failed upload at a reference does not fail the descriptor.
-    fn run_rechecks(&self, tracker_host: Option<&Arc<dyn HostGpu>>) {
+    /// List the textures that [`Self::upload_on_reference`] put off, to be compared with the rest
+    /// of the list.
+    fn run_rechecks(&self) {
         let _order = self.recheck_order.lock().unwrap_or_else(|p| p.into_inner());
         self.submission_window.fetch_add(1, Ordering::AcqRel);
         let queued = std::mem::take(&mut *self.rechecks.lock().unwrap_or_else(|p| p.into_inner()));
-        let Some(host) = tracker_host else {
-            return;
-        };
         for backing in queued.iter().filter_map(Weak::upgrade) {
             backing.recheck_taken();
-            if !backing.awaits_content() {
-                backing.upload_dirty_or_count(host);
-            } else if !backing.first_upload_queued() {
+            if !backing.first_upload_queued() {
                 // The caller flushes the list next.
                 let _ = self.list_upload(Self::late_upload(&backing));
             }
@@ -1646,7 +1649,7 @@ impl UploadTracker {
             self.reap_deferred(host.as_ref());
         }
         // First the comparisons put off, which may add to the list.
-        self.run_rechecks(tracker_host.as_ref());
+        self.run_rechecks();
         if let Some(host) = tracker_host.as_ref() {
             self.flush_first_uploads(host);
         }

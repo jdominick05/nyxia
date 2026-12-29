@@ -54,7 +54,11 @@ pub(super) enum SegmentOutcome {
 // buffer accesses have completed and pins have been released.
 unsafe impl Send for SegmentOutcome {}
 
-fn execute_segment_request(req: SegmentRequest, scratch: &mut DStorageScratch) -> SegmentOutcome {
+pub(super) fn execute_segment_request(
+    req: SegmentRequest,
+    scratch: &mut DStorageScratch,
+) -> SegmentOutcome {
+    let _work = super::observe::observe_work();
     match req {
         SegmentRequest::Windows { req, _file_ref } => {
             let hr = execute_request(&req);

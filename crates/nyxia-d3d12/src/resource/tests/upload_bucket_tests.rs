@@ -442,7 +442,8 @@ fn bucket_transitions_ordering_and_visibility_for_placed_and_inline_textures() {
     assert_eq!(tracker.bucket_counts().cold_textures, 33);
     assert_eq!(tracker.bucket_counts().hot_textures, 0);
 
-    // Write + descriptor reference uploads immediately and promotes back to HotTextures.
+    // Write + descriptor reference uploads at the next submission and promotes back to
+    // HotTextures.
     ref_guest[0..4].copy_from_slice(&[0xDE, 0xAD, 0xC0, 0xDE]);
     assert!(tracker.upload_on_reference(&host, &ref_backing) > 0);
     tracker.flush_all_mapped().unwrap();

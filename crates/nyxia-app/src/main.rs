@@ -337,6 +337,12 @@ fn install_frame_cost_accounting() {
         nyxia_hle::kernel::set_guest_wait_observer(|handles| {
             Box::new(nyxia_d3d12::frame_cost::guest_wait(handles))
         });
+        // The title may be waiting for its own loading, which these threads do.
+        nyxia_hle::dstorage::set_dstorage_work_observer(|| {
+            Box::new(nyxia_d3d12::frame_cost::scope(
+                nyxia_d3d12::frame_cost::Category::DStorage,
+            ))
+        });
     }
 }
 
