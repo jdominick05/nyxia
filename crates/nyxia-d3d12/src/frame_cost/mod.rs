@@ -19,7 +19,7 @@ mod tests;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -190,6 +190,7 @@ static DEVICE_LOST: AtomicBool = AtomicBool::new(false);
 static OTHER_NS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
 static SHADOW_BYTES_HASHED: AtomicU64 = AtomicU64::new(0);
 static DESCRIPTOR: DescriptorCounters = DescriptorCounters::new();
+static UPLOAD: UploadCounters = UploadCounters::new();
 static SUBMITS: AtomicU64 = AtomicU64::new(0);
 static LISTS_CREATED: AtomicU64 = AtomicU64::new(0);
 static LISTS_REBEGUN: AtomicU64 = AtomicU64::new(0);
@@ -642,6 +643,66 @@ impl DescriptorCounters {
     }
 }
 
+/// What texture uploads copied and how long they took.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct UploadCopies {
+    /// Guest bytes of linear textures copied out of guest memory.
+    pub snapshot_bytes: u64,
+    /// Bytes written to staging buffers by texture uploads.
+    pub staged_bytes: u64,
+    /// Snapshot bytes copied again into a baseline instead of being swapped in.
+    pub baseline_bytes: u64,
+    /// Snapshot buffers that had to be allocated.
+    pub fresh_buffers: u64,
+    /// Time of flushes that found nothing changed.
+    pub scan_ms: f64,
+    /// Time comparing and copying changed textures.
+    pub prepare_ms: f64,
+    /// Time writing staging buffers and submitting them.
+    pub stage_ms: f64,
+}
+
+struct UploadCounters {
+    snapshot_bytes: AtomicU64,
+    staged_bytes: AtomicU64,
+    baseline_bytes: AtomicU64,
+    fresh_buffers: AtomicU64,
+    scan_us: AtomicU64,
+    prepare_us: AtomicU64,
+    stage_us: AtomicU64,
+    /// Spare buffer bytes held now, on every device; kept while accounting is off too.
+    spare_bytes: AtomicI64,
+}
+
+impl UploadCounters {
+    const fn new() -> Self {
+        Self {
+            snapshot_bytes: AtomicU64::new(0),
+            staged_bytes: AtomicU64::new(0),
+            baseline_bytes: AtomicU64::new(0),
+            fresh_buffers: AtomicU64::new(0),
+            scan_us: AtomicU64::new(0),
+            prepare_us: AtomicU64::new(0),
+            stage_us: AtomicU64::new(0),
+            spare_bytes: AtomicI64::new(0),
+        }
+    }
+
+    /// The counters since the process began, unconverted.
+    fn read(&self) -> [u64; 7] {
+        [
+            &self.snapshot_bytes,
+            &self.staged_bytes,
+            &self.baseline_bytes,
+            &self.fresh_buffers,
+            &self.scan_us,
+            &self.prepare_us,
+            &self.stage_us,
+        ]
+        .map(|counter| counter.load(Ordering::Relaxed))
+    }
+}
+
 /// `now - seen` in reported units.
 fn descriptor_scans(now: [u64; 9], seen: [u64; 9]) -> DescriptorScans {
     let [
@@ -717,6 +778,60 @@ pub(crate) fn add_descriptor_changed_blocks(blocks: u64) {
     DESCRIPTOR
         .changed_blocks
         .fetch_add(blocks, Ordering::Relaxed);
+}
+
+fn upload_copies(now: [u64; 7], seen: [u64; 7]) -> UploadCopies {
+    let [
+        snapshot_bytes,
+        staged_bytes,
+        baseline_bytes,
+        fresh_buffers,
+        scan,
+        prepare,
+        stage,
+    ] = std::array::from_fn(|i| now[i].saturating_sub(seen[i]));
+    UploadCopies {
+        snapshot_bytes,
+        staged_bytes,
+        baseline_bytes,
+        fresh_buffers,
+        scan_ms: scan as f64 / 1e3,
+        prepare_ms: prepare as f64 / 1e3,
+        stage_ms: stage as f64 / 1e3,
+    }
+}
+
+fn add_when_enabled(counter: &AtomicU64, amount: u64) {
+    if enabled() {
+        counter.fetch_add(amount, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn add_upload_snapshot_bytes(bytes: u64) {
+    add_when_enabled(&UPLOAD.snapshot_bytes, bytes);
+}
+
+pub(crate) fn add_upload_staged_bytes(bytes: u64) {
+    add_when_enabled(&UPLOAD.staged_bytes, bytes);
+}
+
+pub(crate) fn add_upload_baseline_bytes(bytes: u64) {
+    add_when_enabled(&UPLOAD.baseline_bytes, bytes);
+}
+
+pub(crate) fn add_upload_fresh_buffer() {
+    add_when_enabled(&UPLOAD.fresh_buffers, 1);
+}
+
+/// One flush's time by phase, in microseconds.
+pub(crate) fn add_upload_time(scan_us: u64, prepare_us: u64, stage_us: u64) {
+    add_when_enabled(&UPLOAD.scan_us, scan_us);
+    add_when_enabled(&UPLOAD.prepare_us, prepare_us);
+    add_when_enabled(&UPLOAD.stage_us, stage_us);
+}
+
+pub(crate) fn add_upload_spare_bytes(change: i64) {
+    UPLOAD.spare_bytes.fetch_add(change, Ordering::Relaxed);
 }
 
 /// Count guest RAM re-hashed to find CPU writes under shadow copies.
@@ -802,6 +917,10 @@ pub struct SlowFrame {
     pub submits: u64,
     /// Descriptor slot scans during the frame.
     pub descriptors: DescriptorScans,
+    /// Texture upload copies during the frame.
+    pub uploads: UploadCopies,
+    /// Spare snapshot buffer bytes held when the frame ended.
+    pub upload_spare_bytes: u64,
     /// The frame's presents came from different threads, so the split is not reliable.
     pub thread_moved: bool,
     /// Hard page faults of the whole process during the frame.
@@ -837,6 +956,8 @@ pub struct Snapshot {
     pub readback: BTreeMap<&'static str, ReadbackTotal>,
     /// Descriptor slot scans of all frames.
     pub descriptors: DescriptorScans,
+    /// Texture upload copies of all frames.
+    pub uploads: UploadCopies,
     /// Hard page faults of the process since the session began; `None` where the OS does not
     /// give the count.
     pub hard_faults: Option<u64>,
@@ -857,6 +978,8 @@ struct Session {
     submits_seen: u64,
     descriptors_start: [u64; 9],
     descriptors_seen: [u64; 9],
+    uploads_start: [u64; 7],
+    uploads_seen: [u64; 7],
     frames: u64,
     slow_frames: u64,
     total: CategoryMs,
@@ -888,6 +1011,8 @@ impl Session {
             submits_seen: 0,
             descriptors_start: DESCRIPTOR.read(),
             descriptors_seen: DESCRIPTOR.read(),
+            uploads_start: UPLOAD.read(),
+            uploads_seen: UPLOAD.read(),
             frames: 0,
             slow_frames: 0,
             total: CategoryMs::default(),
@@ -952,6 +1077,8 @@ impl Session {
             submits_now.saturating_sub(std::mem::replace(&mut self.submits_seen, submits_now));
         let scans_now = DESCRIPTOR.read();
         let scans_seen = std::mem::replace(&mut self.descriptors_seen, scans_now);
+        let uploads_now = UPLOAD.read();
+        let uploads_seen = std::mem::replace(&mut self.uploads_seen, uploads_now);
 
         let (last, thread_id) = self.last.replace((now, state.id))?;
         let ms = now.saturating_duration_since(last).as_secs_f64() * 1000.0;
@@ -1016,6 +1143,9 @@ impl Session {
             shadow_mb_hashed: hashed as f64 / (1024.0 * 1024.0),
             submits,
             descriptors: descriptor_scans(scans_now, scans_seen),
+            uploads: upload_copies(uploads_now, uploads_seen),
+            upload_spare_bytes: u64::try_from(UPLOAD.spare_bytes.load(Ordering::Relaxed))
+                .unwrap_or(0),
             thread_moved,
             hard_faults,
             context: String::new(),
@@ -1102,6 +1232,24 @@ pub fn format_slow_frame(f: &SlowFrame) -> String {
             d.left_slots
         );
     }
+    if f.uploads.staged_bytes > 0 {
+        let u = f.uploads;
+        let mb = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+        let _ = write!(
+            line,
+            " upload_staged_mb={:.1} upload_snapshot_mb={:.1} upload_baseline_copy_mb={:.1} \
+             upload_fresh_buffers={} upload_spare_mb={:.1} upload_scan_ms={:.1} \
+             upload_prepare_ms={:.1} upload_stage_ms={:.1}",
+            mb(u.staged_bytes),
+            mb(u.snapshot_bytes),
+            mb(u.baseline_bytes),
+            u.fresh_buffers,
+            mb(f.upload_spare_bytes),
+            u.scan_ms,
+            u.prepare_ms,
+            u.stage_ms
+        );
+    }
     let _ = write!(line, " hard_faults={}", f.hard_faults);
     if !f.context.is_empty() {
         let _ = write!(line, " {}", f.context);
@@ -1175,6 +1323,7 @@ pub fn snapshot() -> Snapshot {
         worst: s.worst.clone(),
         readback: s.readback.clone(),
         descriptors: descriptor_scans(DESCRIPTOR.read(), s.descriptors_start),
+        uploads: upload_copies(UPLOAD.read(), s.uploads_start),
         hard_faults: s
             .faults_start
             .and_then(|start| Some(faults::sample()?.saturating_sub(start))),

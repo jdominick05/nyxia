@@ -317,6 +317,22 @@ pub struct InlineTextureResidencyTelemetry {
     pub views_purged_count: AtomicU64,
     pub budget_bytes: AtomicU64,
     pub max_entries: AtomicU64,
+    /// Subresource uploads left out because the guest bytes had not changed.
+    pub reupload_skipped: AtomicU64,
+    pub reupload_skipped_bytes: AtomicU64,
+    /// Guest bytes hashed to find that out.
+    pub reupload_hashed_bytes: AtomicU64,
+    /// Descriptor references whose comparison waited for the next submission.
+    pub reupload_deferred: AtomicU64,
+    /// Uploads for a new reference that failed; the texture kept its old content. A first-upload
+    /// batch that fails counts once.
+    pub reupload_failed: AtomicU64,
+    /// Textures whose guest range was not readable when the descriptor was written.
+    pub unreadable_created: AtomicU64,
+    pub unreadable_created_bytes: AtomicU64,
+    /// Of those, the ones that were read later.
+    pub readable_later: AtomicU64,
+    pub readable_later_bytes: AtomicU64,
 }
 
 /// Plain-data snapshot of [`InlineTextureResidencyTelemetry`].
@@ -343,6 +359,15 @@ pub struct InlineTextureResidencySnapshot {
     pub views_purged_count: u64,
     pub budget_bytes: u64,
     pub max_entries: u64,
+    pub reupload_skipped: u64,
+    pub reupload_skipped_bytes: u64,
+    pub reupload_hashed_bytes: u64,
+    pub reupload_deferred: u64,
+    pub reupload_failed: u64,
+    pub unreadable_created: u64,
+    pub unreadable_created_bytes: u64,
+    pub readable_later: u64,
+    pub readable_later_bytes: u64,
 }
 
 impl InlineTextureResidencySnapshot {
@@ -386,6 +411,31 @@ impl InlineTextureResidencySnapshot {
                 .saturating_sub(baseline.views_purged_count),
             budget_bytes: self.budget_bytes,
             max_entries: self.max_entries,
+            reupload_skipped: self
+                .reupload_skipped
+                .saturating_sub(baseline.reupload_skipped),
+            reupload_skipped_bytes: self
+                .reupload_skipped_bytes
+                .saturating_sub(baseline.reupload_skipped_bytes),
+            reupload_hashed_bytes: self
+                .reupload_hashed_bytes
+                .saturating_sub(baseline.reupload_hashed_bytes),
+            reupload_deferred: self
+                .reupload_deferred
+                .saturating_sub(baseline.reupload_deferred),
+            reupload_failed: self
+                .reupload_failed
+                .saturating_sub(baseline.reupload_failed),
+            unreadable_created: self
+                .unreadable_created
+                .saturating_sub(baseline.unreadable_created),
+            unreadable_created_bytes: self
+                .unreadable_created_bytes
+                .saturating_sub(baseline.unreadable_created_bytes),
+            readable_later: self.readable_later.saturating_sub(baseline.readable_later),
+            readable_later_bytes: self
+                .readable_later_bytes
+                .saturating_sub(baseline.readable_later_bytes),
         }
     }
 }
@@ -434,6 +484,15 @@ impl InlineTextureResidencyTelemetry {
             views_purged_count: AtomicU64::new(0),
             budget_bytes: AtomicU64::new(0),
             max_entries: AtomicU64::new(0),
+            reupload_skipped: AtomicU64::new(0),
+            reupload_skipped_bytes: AtomicU64::new(0),
+            reupload_hashed_bytes: AtomicU64::new(0),
+            reupload_deferred: AtomicU64::new(0),
+            reupload_failed: AtomicU64::new(0),
+            unreadable_created: AtomicU64::new(0),
+            unreadable_created_bytes: AtomicU64::new(0),
+            readable_later: AtomicU64::new(0),
+            readable_later_bytes: AtomicU64::new(0),
         }
     }
 
@@ -446,6 +505,49 @@ impl InlineTextureResidencyTelemetry {
         GLOBAL_INLINE_TEXTURE_TELEMETRY
             .max_entries
             .store(max_entries, Ordering::Relaxed);
+    }
+
+    /// One comparison of a texture that keeps no baseline.
+    pub fn record_reupload_check(&self, hashed_bytes: u64, skipped: u64, skipped_bytes: u64) {
+        for block in [self, &GLOBAL_INLINE_TEXTURE_TELEMETRY] {
+            block
+                .reupload_hashed_bytes
+                .fetch_add(hashed_bytes, Ordering::Relaxed);
+            block.reupload_skipped.fetch_add(skipped, Ordering::Relaxed);
+            block
+                .reupload_skipped_bytes
+                .fetch_add(skipped_bytes, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_reupload_failed(&self) {
+        for block in [self, &GLOBAL_INLINE_TEXTURE_TELEMETRY] {
+            block.reupload_failed.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_unreadable_created(&self, bytes: u64) {
+        for block in [self, &GLOBAL_INLINE_TEXTURE_TELEMETRY] {
+            block.unreadable_created.fetch_add(1, Ordering::Relaxed);
+            block
+                .unreadable_created_bytes
+                .fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_readable_later(&self, bytes: u64) {
+        for block in [self, &GLOBAL_INLINE_TEXTURE_TELEMETRY] {
+            block.readable_later.fetch_add(1, Ordering::Relaxed);
+            block
+                .readable_later_bytes
+                .fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_reupload_deferred(&self) {
+        for block in [self, &GLOBAL_INLINE_TEXTURE_TELEMETRY] {
+            block.reupload_deferred.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub fn record_texture_addr_hit(&self) {
@@ -642,6 +744,15 @@ impl InlineTextureResidencyTelemetry {
             views_purged_count: self.views_purged_count.load(Ordering::Relaxed),
             budget_bytes: self.budget_bytes.load(Ordering::Relaxed),
             max_entries: self.max_entries.load(Ordering::Relaxed),
+            reupload_skipped: self.reupload_skipped.load(Ordering::Relaxed),
+            reupload_skipped_bytes: self.reupload_skipped_bytes.load(Ordering::Relaxed),
+            reupload_hashed_bytes: self.reupload_hashed_bytes.load(Ordering::Relaxed),
+            reupload_deferred: self.reupload_deferred.load(Ordering::Relaxed),
+            reupload_failed: self.reupload_failed.load(Ordering::Relaxed),
+            unreadable_created: self.unreadable_created.load(Ordering::Relaxed),
+            unreadable_created_bytes: self.unreadable_created_bytes.load(Ordering::Relaxed),
+            readable_later: self.readable_later.load(Ordering::Relaxed),
+            readable_later_bytes: self.readable_later_bytes.load(Ordering::Relaxed),
         }
     }
 }
@@ -687,4 +798,38 @@ pub fn snapshot_global_d3d12_telemetry_summary() -> D3D12TelemetrySummary {
         shadow_slabs_by_origin: snapshot_global_shadow_slabs_by_origin(),
         inline_textures: snapshot_global_inline_texture_telemetry(),
     }
+}
+
+/// One line per this many linear inline textures.
+const LINEAR_TEXTURE_REPORT: u64 = 4096;
+
+/// Count a new linear inline texture by DXGI format and size, and print the most frequent ones
+/// now and then: what they are decides whether each needs its own image. Only with the memory
+/// ledger on (`NYXIA_MEM_LEDGER=1`).
+pub(crate) fn note_linear_inline_texture(format: u32, width: u32, height: u32) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("NYXIA_MEM_LEDGER").is_ok_and(|v| v == "1")) {
+        return;
+    }
+    static SEEN: std::sync::Mutex<(u64, std::collections::BTreeMap<(u32, u32, u32), u64>)> =
+        std::sync::Mutex::new((0, std::collections::BTreeMap::new()));
+    let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
+    seen.0 += 1;
+    *seen.1.entry((format, width, height)).or_default() += 1;
+    if !seen.0.is_multiple_of(LINEAR_TEXTURE_REPORT) {
+        return;
+    }
+    let mut top: Vec<_> = seen.1.iter().map(|(&key, &count)| (count, key)).collect();
+    top.sort_unstable_by(|a, b| b.cmp(a));
+    let listed: Vec<String> = top
+        .iter()
+        .take(8)
+        .map(|(count, (format, width, height))| format!("{format}:{width}x{height}={count}"))
+        .collect();
+    eprintln!(
+        "[nyxia-d3d12] linear_inline_textures total={} kinds={} dxgi:size=count {}",
+        seen.0,
+        top.len(),
+        listed.join(" ")
+    );
 }

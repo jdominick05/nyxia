@@ -124,6 +124,7 @@ impl TextureUploadBatch {
                     let is_tiled = entry.backing.layout.is_tiled();
                     for (plan_idx, plan) in entry.plans.iter().enumerate() {
                         let snap = entry.snapshots[plan_idx].detiled.as_slice();
+                        crate::frame_cost::add_upload_staged_bytes(snap.len() as u64);
                         if let Err(e) = entry.backing.write_snapshot_to_mapped(
                             &mut mapped,
                             *base_offset,

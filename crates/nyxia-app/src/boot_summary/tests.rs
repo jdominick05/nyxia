@@ -2586,6 +2586,7 @@ fn vram_residency_summary_serialization_and_legacy_deserialization() {
             views_purged_count: 4,
             budget_bytes: 2 * 1024 * 1024 * 1024,
             max_entries: 8192,
+            ..InlineTextureResidencySummary::default()
         },
         buffer_residency: BufferResidencySummary {
             imported_host_buffers_live_count: 12,

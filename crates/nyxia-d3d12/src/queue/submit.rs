@@ -427,7 +427,11 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             );
         }
     }
-    // Flush any persistently-mapped Upload buffers before submitting GPU work.
+    // Flush any persistently-mapped Upload buffers before submitting GPU work, and send the new
+    // textures still on the first-upload list. A texture queued after this point can be read by
+    // this submission only if its descriptor is written after ExecuteCommandLists began. On
+    // hardware that write races the GPU's read of the slot, unless the title holds the queue with
+    // a Wait and releases it after the write; such a texture goes up at the next submission.
     let flushed = {
         let _cost = frame_cost::scope(Category::Upload);
         obj.state.upload_tracker.flush_all_mapped()
