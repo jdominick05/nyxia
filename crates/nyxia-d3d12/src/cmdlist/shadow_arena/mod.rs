@@ -34,10 +34,12 @@
 mod copy_plan;
 pub(in crate::cmdlist) mod deferred_scan;
 mod diag;
+mod extent_diag;
 mod late_write;
 mod ledger;
 mod owner;
 mod ownership;
+mod page_hashes;
 mod reconcile;
 mod submit_scan;
 mod walk;
@@ -72,10 +74,6 @@ pub const OWNERSHIP_HASH_PAGE_BYTES: u64 = 4096;
 /// stays O(1) bounded.
 pub const MAX_OWNERSHIP_RANGES: usize = 4096;
 
-/// Defensive cap on tracked 4 KiB guest-RAM page hashes stored per single [`ShadowRange`]
-/// (256 MiB per range) so unclamped giant promotions stay bounded in CPU time and memory.
-pub const MAX_HASHED_PAGES_PER_RANGE: usize = 65_536;
-
 /// Compatibility alias for [`MAX_OWNERSHIP_RANGES`].
 pub const MAX_WRITTEN_INTERVALS: usize = MAX_OWNERSHIP_RANGES;
 
@@ -97,6 +95,7 @@ pub(crate) use diag::{
     snapshot_shadow_diag_ring,
 };
 pub use diag::{ShadowOwnershipTelemetry, snapshot_global_shadow_ownership_telemetry};
+pub(in crate::cmdlist) use extent_diag::ExtentSource;
 #[cfg(test)]
 pub(crate) use late_write::{LATE_WRITE_SUBMIT_LIMIT, MAX_LATE_WRITE_PROBES};
 pub(crate) use late_write::{
@@ -116,6 +115,7 @@ pub(crate) use ownership::hash_page_bytes;
 pub use ownership::{
     PromoteMode, PromotePlan, RangeClassification, RangeOwner, ShadowRange, SlabOwnershipMap,
 };
+pub use page_hashes::PageHashes;
 #[cfg(test)]
 pub(crate) use reconcile::reconcile_heap_buffer_views_for_shadow;
 pub(crate) use reconcile::{

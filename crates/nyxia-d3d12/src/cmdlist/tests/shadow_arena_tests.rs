@@ -188,7 +188,7 @@ fn shadow_arena_default_off_allocates_zero_and_matches_923() {
     }
 
     assert_eq!(rt_control.diag_psb_uma_mode(), DiagPsbUmaMode::Off);
-    let before = crate::trace::snapshot_gpu_execution_milestones();
+    let before = crate::trace::snapshot_thread_milestones();
     let copies_before = test_host.captured_buffer_copies.lock().unwrap().len();
     let bufs_before = test_host.created_buffers.load(Ordering::Relaxed);
 
@@ -220,7 +220,7 @@ fn shadow_arena_default_off_allocates_zero_and_matches_923() {
         );
     }
 
-    let delta = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before);
+    let delta = crate::trace::snapshot_thread_milestones().saturating_sub(before);
     assert!(!shadow_arena.has_any());
     assert_eq!(shadow_arena.generation(), 0);
     assert_eq!(
@@ -297,7 +297,7 @@ fn shadow_arena_two_phase_admission_one_way_fill_and_subrange_cap() {
         rec.compute_pso_mutating_unknown_root = false;
     }
 
-    let before = crate::trace::snapshot_gpu_execution_milestones();
+    let before = crate::trace::snapshot_thread_milestones();
     unsafe {
         cmd_set_compute_root_shader_resource_view(cl.as_void_ptr(), 0, slab_va + 256);
         cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 1, slab_va + 1024);
@@ -391,7 +391,7 @@ fn shadow_arena_two_phase_admission_one_way_fill_and_subrange_cap() {
         MAX_RECORDED_MUTATING_SHADOW_SUBRANGES
     );
 
-    let delta = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before);
+    let delta = crate::trace::snapshot_thread_milestones().saturating_sub(before);
     assert_eq!(delta.diag_shadow_slabs_created, 1);
     assert_eq!(delta.diag_shadow_bytes_allocated, slab_size);
     assert_eq!(delta.diag_shadow_admitted, 2);
@@ -608,12 +608,12 @@ fn shadow_arena_chunked_slab_rejects_cross_chunk_rooted_descriptor() {
     }
 
     // First bind crosses chunk 0 -> chunk 1 boundary (unclamped slab remainder = 80K - 1024 > 31K).
-    let before = crate::trace::snapshot_gpu_execution_milestones();
+    let before = crate::trace::snapshot_thread_milestones();
     unsafe {
         cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 0, slab_va + 1024);
         cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None);
     }
-    let delta = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before);
+    let delta = crate::trace::snapshot_thread_milestones().saturating_sub(before);
     let entry = shadow_arena.get(slab_buf).expect("chunked shadow created");
     assert_eq!(entry.chunks.len(), 3);
     assert_eq!(entry.chunks[0].size, 32 * 1024);
@@ -687,12 +687,12 @@ fn shadow_arena_chunked_slab_rejects_cross_chunk_rooted_descriptor() {
 
     // Binding the placed subrange wholly inside chunk 1 succeeds and routes through the shadow
     // arena (`AdmitShadow`) because its backing buffer is a UMA slab (`#1050`).
-    let before_ok = crate::trace::snapshot_gpu_execution_milestones();
+    let before_ok = crate::trace::snapshot_thread_milestones();
     unsafe {
         cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 0, placed_ok_va);
         cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None);
     }
-    let delta_ok = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before_ok);
+    let delta_ok = crate::trace::snapshot_thread_milestones().saturating_sub(before_ok);
     assert_eq!(delta_ok.diag_shadow_admitted, 1);
     assert_eq!(
         test_host
@@ -874,7 +874,7 @@ fn shadow_arena_fail_closed_invariants_and_refresh() {
     assert!(!shadow_arena.has_any());
 
     // 6. Generation/metadata change triggers shadow refresh and retires old chunk via reaper.
-    let before_refresh = crate::trace::snapshot_gpu_execution_milestones();
+    let before_refresh = crate::trace::snapshot_thread_milestones();
     let first = shadow_arena.ensure_shadow(slab_buf).unwrap();
     assert!(first.created_new);
     assert!(!first.refreshed);
@@ -889,8 +889,7 @@ fn shadow_arena_fail_closed_invariants_and_refresh() {
     assert!(shadow_arena.generation() > gen_after_first);
     assert!(buf_reaper.pending_count() >= pending_before);
 
-    let delta_refresh =
-        crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before_refresh);
+    let delta_refresh = crate::trace::snapshot_thread_milestones().saturating_sub(before_refresh);
     assert_eq!(delta_refresh.diag_shadow_slabs_created, 2);
     assert_eq!(delta_refresh.diag_shadow_refreshes, 1);
     // `#1066`: lazy allocation performs ZERO blocking initial-fill submits at shadow creation.
@@ -903,7 +902,7 @@ fn shadow_arena_synthetic_canary_detects_overshoot_only_outside_intended_span() 
     let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let before = crate::trace::snapshot_gpu_execution_milestones();
+    let before = crate::trace::snapshot_thread_milestones();
 
     let pre = vec![0xCCu8; 64];
     let mut in_span = pre.clone();
@@ -912,7 +911,7 @@ fn shadow_arena_synthetic_canary_detects_overshoot_only_outside_intended_span() 
     assert_eq!(clean.overshoot_bytes, 0);
     assert_eq!(clean.first_overshoot_offset, None);
 
-    let after_clean = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before);
+    let after_clean = crate::trace::snapshot_thread_milestones().saturating_sub(before);
     assert_eq!(after_clean.diag_shadow_overshoot_writes, 0);
 
     let mut bad = in_span.clone();
@@ -922,7 +921,7 @@ fn shadow_arena_synthetic_canary_detects_overshoot_only_outside_intended_span() 
     assert_eq!(tripped.overshoot_bytes, 2);
     assert_eq!(tripped.first_overshoot_offset, Some(15));
 
-    let after_bad = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before);
+    let after_bad = crate::trace::snapshot_thread_milestones().saturating_sub(before);
     assert_eq!(after_bad.diag_shadow_overshoot_writes, 1);
 }
 
@@ -1006,12 +1005,12 @@ fn shadow_arena_slot_73_create_command_list_x_attaches_and_admits() {
         rec.compute_pso_mutating_unknown_root = false;
     }
 
-    let before = crate::trace::snapshot_gpu_execution_milestones();
+    let before = crate::trace::snapshot_thread_milestones();
     unsafe {
         cmd_set_compute_root_unordered_access_view(cl_raw, 0, slab_va + 256);
         cmd_dispatch_inner(cl_raw, 1, 1, 1, None);
     }
-    let delta = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before);
+    let delta = crate::trace::snapshot_thread_milestones().saturating_sub(before);
     assert!(dev.state.shadow_arena.get(slab_buf).is_some());
     assert_eq!(delta.diag_shadow_admitted, 1);
     assert_eq!(delta.diag_shadow_refreshes, 0);
@@ -1298,7 +1297,7 @@ fn shadow_arena_cross_submission_coherence_preserves_gpu_writes() {
             },
         ],
     );
-    let before = crate::trace::snapshot_gpu_execution_milestones();
+    let before = crate::trace::snapshot_thread_milestones();
 
     // Submission 1: mutating compute builder creates shadow, fills it once, and writes sentinel
     // BVH node bytes into the shadow buffer.
@@ -1413,7 +1412,7 @@ fn shadow_arena_cross_submission_coherence_preserves_gpu_writes() {
 
     // Pre-submit gap fill ran ONLY on Submission 1 (ZERO extra copies on Submission 2, no overwrite!).
     assert_eq!(test_host.captured_buffer_copies.lock().unwrap().len(), 1);
-    let delta = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before);
+    let delta = crate::trace::snapshot_thread_milestones().saturating_sub(before);
     assert_eq!(delta.diag_shadow_slabs_created, 1);
     assert_eq!(delta.diag_shadow_refreshes, 0);
     assert_eq!(delta.diag_shadow_initial_fill_submits, 0);
@@ -3505,7 +3504,7 @@ fn shadow_arena_immediate_fill_lock_free_wait_and_concurrent_distinct_slabs() {
         inner_b_flag.store(true, Ordering::Release);
     }));
 
-    let before = crate::trace::snapshot_gpu_execution_milestones();
+    let before = crate::trace::snapshot_thread_milestones();
     let out_a = owner.ensure_shadow(slab_a).expect("slab_a ensure_shadow");
     assert!(out_a.created_new);
     assert!(!out_a.refreshed);
@@ -3520,7 +3519,7 @@ fn shadow_arena_immediate_fill_lock_free_wait_and_concurrent_distinct_slabs() {
     assert!(hook_host.created_cmd_kinds.lock().unwrap().is_empty());
     assert!(hook_host.wait_fence_timeouts.lock().unwrap().is_empty());
 
-    let delta = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before);
+    let delta = crate::trace::snapshot_thread_milestones().saturating_sub(before);
     assert_eq!(delta.diag_shadow_slabs_created, 2);
     assert_eq!(delta.diag_shadow_refreshes, 0);
     assert_eq!(delta.diag_shadow_initial_fill_submits, 0);
@@ -6652,7 +6651,7 @@ fn shadow_arena_written_ranges_redirect_copies_and_preserve_disjoint_cpu_uploads
         .create_command_list(CommandListKind::Graphics)
         .unwrap();
     host2.begin_command_list(cmd).unwrap();
-    let m0 = crate::trace::snapshot_gpu_execution_milestones();
+    let m0 = crate::trace::snapshot_thread_milestones();
     // Pure shadow hit: hits += 1, fallbacks += 0, hybrid_splits += 0.
     emit_shadow_aware_buffer_copy(
         &*host2,
@@ -6663,7 +6662,7 @@ fn shadow_arena_written_ranges_redirect_copies_and_preserve_disjoint_cpu_uploads
         true,
     )
     .expect("emit shadow hit");
-    let d1 = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(m0);
+    let d1 = crate::trace::snapshot_thread_milestones().saturating_sub(m0);
     assert_eq!(d1.diag_shadow_copy_src_shadow_hits, 1);
     assert_eq!(d1.diag_shadow_copy_src_guest_fallbacks, 0);
     assert_eq!(d1.diag_shadow_copy_hybrid_splits, 0);
@@ -6678,7 +6677,7 @@ fn shadow_arena_written_ranges_redirect_copies_and_preserve_disjoint_cpu_uploads
         true,
     )
     .expect("emit guest fallback");
-    let d2 = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(m0);
+    let d2 = crate::trace::snapshot_thread_milestones().saturating_sub(m0);
     assert_eq!(d2.diag_shadow_copy_src_shadow_hits, 1);
     assert_eq!(d2.diag_shadow_copy_src_guest_fallbacks, 1);
     assert_eq!(d2.diag_shadow_copy_hybrid_splits, 0);
@@ -6693,7 +6692,7 @@ fn shadow_arena_written_ranges_redirect_copies_and_preserve_disjoint_cpu_uploads
         true,
     )
     .expect("emit hybrid split 1");
-    let d2b = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(m0);
+    let d2b = crate::trace::snapshot_thread_milestones().saturating_sub(m0);
     assert_eq!(d2b.diag_shadow_copy_src_shadow_hits, 2);
     assert_eq!(d2b.diag_shadow_copy_src_guest_fallbacks, 2);
     assert_eq!(d2b.diag_shadow_copy_hybrid_splits, 1);
@@ -6710,7 +6709,7 @@ fn shadow_arena_written_ranges_redirect_copies_and_preserve_disjoint_cpu_uploads
         true,
     )
     .expect("emit bounded hybrid split");
-    let d3 = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(m0);
+    let d3 = crate::trace::snapshot_thread_milestones().saturating_sub(m0);
     assert_eq!(d3.diag_shadow_copy_src_shadow_hits, 3);
     assert_eq!(d3.diag_shadow_copy_src_guest_fallbacks, 3);
     assert_eq!(d3.diag_shadow_copy_hybrid_splits, 2);
@@ -6733,7 +6732,7 @@ fn shadow_arena_written_ranges_redirect_copies_and_preserve_disjoint_cpu_uploads
         Some(shadow_arena2.as_ref()),
         true,
     );
-    let d4 = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(m0);
+    let d4 = crate::trace::snapshot_thread_milestones().saturating_sub(m0);
     assert_eq!(d4.diag_shadow_copy_src_shadow_hits, 3);
     assert_eq!(d4.diag_shadow_copy_src_guest_fallbacks, 3);
     assert_eq!(d4.diag_shadow_copy_hybrid_splits, 2);
@@ -7170,7 +7169,7 @@ fn shadow_arena_ordinary_compute_uav_tracks_already_shadowed_slabs_without_alloc
         rec.compute_pso_mutating_va_translated = false;
     }
 
-    let before = crate::trace::snapshot_gpu_execution_milestones();
+    let before = crate::trace::snapshot_thread_milestones();
     unsafe {
         cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 0, bounded_va + 0x1000);
         cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 1, unclamped_va + 0x3000);
@@ -7178,7 +7177,7 @@ fn shadow_arena_ordinary_compute_uav_tracks_already_shadowed_slabs_without_alloc
         cmd_set_compute_root_shader_resource_view(cl.as_void_ptr(), 3, unclamped_va + 0x18000);
         cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None);
     }
-    let delta = crate::trace::snapshot_gpu_execution_milestones().saturating_sub(before);
+    let delta = crate::trace::snapshot_thread_milestones().saturating_sub(before);
 
     // Must NOT allocate any new shadows or inflate diag shadow admission counters!
     assert!(!shadow_arena.has_current_shadow(unshadowed_slab));
@@ -7896,8 +7895,14 @@ fn shadow_range_ownership_map_promote_coalesce_invalidate_and_cap() {
     assert_eq!(map.ranges().len(), 2);
     assert_eq!((map.ranges()[0].start, map.ranges()[0].end), (4096, 6144));
     assert_eq!((map.ranges()[1].start, map.ranges()[1].end), (10240, 16384));
-    assert_eq!(map.ranges()[0].guest_page_hashes, vec![4096 + 6144 + 900]);
-    assert_eq!(map.ranges()[1].guest_page_hashes[0], 10240 + 12288 + 900);
+    assert_eq!(
+        map.ranges()[0].guest_page_hashes.to_vec(),
+        vec![4096 + 6144 + 900]
+    );
+    assert_eq!(
+        map.ranges()[1].guest_page_hashes.to_vec()[0],
+        10240 + 12288 + 900
+    );
 
     // Cap test: inserting more than `MAX_OWNERSHIP_RANGES` disjoint intervals stays <= cap.
     let mut cap_map = SlabOwnershipMap::new((MAX_OWNERSHIP_RANGES as u64 + 64) * 64);
@@ -15021,7 +15026,7 @@ fn batch_of(events: &[HookEvent]) -> Vec<CommandListId> {
 fn scan_delta(
     before: &crate::trace::GpuExecutionMilestonesSnapshot,
 ) -> crate::trace::GpuExecutionMilestonesSnapshot {
-    crate::trace::snapshot_gpu_execution_milestones().saturating_sub(*before)
+    crate::trace::snapshot_thread_milestones().saturating_sub(*before)
 }
 
 /// The host address the committed shadow-safe VA table translates a write to `va` to.
@@ -15056,7 +15061,7 @@ fn shadow_arena_submit_scan_promotes_task_buffer_filled_after_dispatch() {
     assert_eq!(original_versions.len(), 1);
 
     fx.fill(0, dst_va + 0x100);
-    let before = crate::trace::snapshot_gpu_execution_milestones();
+    let before = crate::trace::snapshot_thread_milestones();
     let events = fx.execute(&[&cl]);
 
     let (chunk, chunk_bda) = fx.shadow_chunk(dst);
@@ -15122,7 +15127,7 @@ fn shadow_arena_submit_scan_promotes_task_buffer_filled_after_dispatch() {
     );
 
     // A stable resubmit replays as every resubmit does, and promotes nothing.
-    let before = crate::trace::snapshot_gpu_execution_milestones();
+    let before = crate::trace::snapshot_thread_milestones();
     fx.execute(&[&cl]);
     let delta = scan_delta(&before);
     assert_eq!(delta.diag_shadow_submit_scan_scans, 1);
@@ -15132,7 +15137,7 @@ fn shadow_arena_submit_scan_promotes_task_buffer_filled_after_dispatch() {
 
     // A list recorded now sees the shadow and runs as recorded.
     let next = fx.dispatched_list();
-    let before = crate::trace::snapshot_gpu_execution_milestones();
+    let before = crate::trace::snapshot_thread_milestones();
     let events = fx.execute(&[&next]);
     assert_eq!(batch_of(&events), SubmitScanFixture::segments(&next));
     let delta = scan_delta(&before);
@@ -15143,7 +15148,7 @@ fn shadow_arena_submit_scan_promotes_task_buffer_filled_after_dispatch() {
     let dst_b_va = 0x3_D140_0000u64;
     let dst_b = fx.fx.uma_slab(dst_b_va);
     fx.fill(1, dst_b_va + 0x200);
-    let before = crate::trace::snapshot_gpu_execution_milestones();
+    let before = crate::trace::snapshot_thread_milestones();
     fx.execute(&[&next]);
     let delta = scan_delta(&before);
     assert_eq!(delta.diag_shadow_submit_scan_ranges_promoted, 1);
@@ -15176,7 +15181,7 @@ fn shadow_arena_submit_scan_replays_only_affected_and_stale_lists() {
     let next_frame = fx.dispatched_list();
 
     fx.fill(0, dst_va + 0x100);
-    let before = crate::trace::snapshot_gpu_execution_milestones();
+    let before = crate::trace::snapshot_thread_milestones();
     let events = fx.execute(&[&reader, &unrelated, &owner]);
     let batch = batch_of(&events);
     let ran = |cl: &TestList| {
@@ -15196,7 +15201,7 @@ fn shadow_arena_submit_scan_replays_only_affected_and_stale_lists() {
         if batch.first() == Some(list) && c.src.buffer == chunk && c.dst_buffer == b)));
 
     // Recorded before the promotion, submitted after it: its VA table is out of date.
-    let before = crate::trace::snapshot_gpu_execution_milestones();
+    let before = crate::trace::snapshot_thread_milestones();
     let events = fx.execute(&[&next_frame]);
     assert_ne!(batch_of(&events), SubmitScanFixture::segments(&next_frame));
     let delta = scan_delta(&before);
@@ -15249,7 +15254,7 @@ fn shadow_arena_submit_scan_replays_later_batch_with_older_va_table_and_no_recor
     drop(owner);
     assert_eq!(fx.fx.arena().lists_with_submit_scans(), 0);
 
-    let before = crate::trace::snapshot_gpu_execution_milestones();
+    let before = crate::trace::snapshot_thread_milestones();
     let events = fx.execute(&[&before_promotion]);
     assert_ne!(
         batch_of(&events),
@@ -15277,7 +15282,7 @@ fn shadow_arena_submit_scan_still_zero_submits_recorded_segments() {
     // Recorded before any table is published, so it carries its own upload.
     let twice = fx.dispatched_list();
 
-    let before = crate::trace::snapshot_gpu_execution_milestones();
+    let before = crate::trace::snapshot_thread_milestones();
     let events = fx.execute(&[&cl]);
     assert_eq!(batch_of(&events), SubmitScanFixture::segments(&cl));
     assert!(!fx.fx.arena().has_current_shadow(dst));
@@ -15422,7 +15427,7 @@ fn shadow_arena_submit_scan_allocation_bound_and_failures_fall_back() {
     let cl = fx.dispatched_list();
     fx.fill(0, dst_va + 0x100);
     *fx.hook.create_buffer_error.lock().unwrap() = Some(GpuError::OutOfMemory);
-    let before = crate::trace::snapshot_gpu_execution_milestones();
+    let before = crate::trace::snapshot_thread_milestones();
     let events = fx.execute(&[&cl]);
     assert_eq!(batch_of(&events), SubmitScanFixture::segments(&cl));
     assert!(!fx.fx.arena().has_current_shadow(dst));
@@ -15435,7 +15440,7 @@ fn shadow_arena_submit_scan_allocation_bound_and_failures_fall_back() {
     fx.fx
         .arena()
         .set_submit_scan_shadow_byte_bound_for_test(UPLOAD_SLAB_BYTES - 1);
-    let before = crate::trace::snapshot_gpu_execution_milestones();
+    let before = crate::trace::snapshot_thread_milestones();
     let events = fx.execute(&[&cl]);
     assert_eq!(batch_of(&events), SubmitScanFixture::segments(&cl));
     let delta = scan_delta(&before);
@@ -15454,7 +15459,7 @@ fn shadow_arena_submit_scan_allocation_bound_and_failures_fall_back() {
     fx.fx
         .arena()
         .set_submit_scan_shadow_byte_bound_for_test(UPLOAD_SLAB_BYTES);
-    let before = crate::trace::snapshot_gpu_execution_milestones();
+    let before = crate::trace::snapshot_thread_milestones();
     fx.execute(&[&cl]);
     let delta = scan_delta(&before);
     assert_eq!(
@@ -15495,7 +15500,7 @@ fn shadow_arena_submit_scan_allocates_the_whole_slab_and_refuses_2_gib() {
     let cl = fx.dispatched_list();
     fx.fill(0, small_va + 0x100);
     fx.fill(1, large_va + 0x100);
-    let before = crate::trace::snapshot_gpu_execution_milestones();
+    let before = crate::trace::snapshot_thread_milestones();
     fx.execute(&[&cl]);
     let delta = scan_delta(&before);
     assert_eq!(delta.diag_shadow_submit_scan_bytes_allocated, MIB_16);
@@ -15517,7 +15522,7 @@ fn shadow_arena_submit_scan_replay_failure_restores_guest_ownership() {
     fx.fill(0, dst_va + 0x100);
 
     fx.hook.fail_next_direct_end.store(true, Ordering::Release);
-    let before = crate::trace::snapshot_gpu_execution_milestones();
+    let before = crate::trace::snapshot_thread_milestones();
     let events = fx.execute(&[&cl]);
     assert!(!fx.hook.fail_next_direct_end.load(Ordering::Acquire));
     assert_eq!(batch_of(&events), SubmitScanFixture::segments(&cl));
@@ -15850,4 +15855,31 @@ fn shadow_arena_submit_of_a_second_queue_reconciles_only_after_the_first_is_subm
 #[test]
 fn shadow_arena_submit_outside_shadow_mode_defers_the_reconcile_instead_of_waiting() {
     second_queue_leaves_ownership_alone_while_the_gate_is_held(false);
+}
+
+#[test]
+fn shadow_arena_extent_diag_reports_a_destination_of_unknown_extent() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let fx = SubmitScanFixture::new();
+    let dst_va = 0x3_DB00_0000u64;
+    fx.fx.uma_slab(dst_va);
+    fx.fx.arena().force_loop3_diag_for_test();
+    let cl = fx.dispatched_list();
+    fx.fill(0, dst_va + 0x100);
+    fx.execute(&[&cl]);
+    // Shadows exist only from the first submission's scan on, so the second one is counted.
+    fx.execute(&[&cl]);
+
+    let line = fx.fx.arena().extent_diag_line();
+    for field in [
+        " slabs=1 unknown_starts=1 known_starts=0 dropped=0 ",
+        " submit_scan_known=0 ",
+        " bounded_reach_submits=0",
+    ] {
+        assert!(line.contains(field), "{field:?} in {line}");
+    }
+    assert!(!line.contains(" submit_scan_unknown=0 "), "{line}");
+    assert!(!line.contains(" table_rows_max=0 "), "{line}");
 }

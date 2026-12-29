@@ -26,9 +26,17 @@ const PARALLEL_PAGES: u64 = 2 * PARALLEL_MIN_SUBPAGES as u64;
 struct Pin;
 impl GuestMemoryPin for Pin {}
 
-struct Pinner;
+/// Refuses any pin longer than `max_len`, and counts the refusals.
+struct Pinner {
+    max_len: Arc<AtomicUsize>,
+    refused: Arc<AtomicUsize>,
+}
 impl GuestMemoryPinner for Pinner {
-    fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+    fn pin_readable(&self, _addr: usize, size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+        if size > self.max_len.load(Ordering::Acquire) {
+            self.refused.fetch_add(1, Ordering::AcqRel);
+            return None;
+        }
         Some(Box::new(Pin))
     }
 }
@@ -37,6 +45,9 @@ struct Slab {
     memory: Arc<Vec<AtomicU8>>,
     /// Page reported as uncommitted, `u64::MAX` for none.
     hole: Arc<std::sync::atomic::AtomicU64>,
+    /// Longest range the pinner accepts.
+    max_pin: Arc<AtomicUsize>,
+    refused_pins: Arc<AtomicUsize>,
     arena: Arc<ShadowArenaOwner>,
     entry: Arc<ShadowArenaEntry>,
 }
@@ -71,6 +82,12 @@ impl Slab {
                 })
             })
         };
+        let max_pin = Arc::new(AtomicUsize::new(usize::MAX));
+        let refused_pins = Arc::new(AtomicUsize::new(0));
+        let pinner = Pinner {
+            max_len: Arc::clone(&max_pin),
+            refused: Arc::clone(&refused_pins),
+        };
         let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
         let addrs = Arc::new(BufferAddressRegistry::default());
         let reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::new(
@@ -78,7 +95,7 @@ impl Slab {
         )));
         let arena = Arc::new(
             ShadowArenaOwner::new(Arc::clone(&host), Arc::clone(&addrs), reaper)
-                .with_guest_memory_hooks(Some(query), Some(Arc::new(Pinner))),
+                .with_guest_memory_hooks(Some(query), Some(Arc::new(pinner))),
         );
         let id: BufferId = host
             .create_buffer(&BufferDesc::new(
@@ -112,6 +129,8 @@ impl Slab {
         Self {
             memory,
             hole,
+            max_pin,
+            refused_pins,
             arena,
             entry,
         }
@@ -203,6 +222,23 @@ fn an_unreadable_page_inside_a_run_hides_only_itself() {
     // The page is checked again once it can be read.
     slab.hole.store(u64::MAX, Ordering::Release);
     assert_eq!(slab.walk(), 1);
+}
+
+#[test]
+fn a_run_the_pinner_refuses_whole_is_checked_page_by_page() {
+    let slab = Slab::new(32, &[(0, 16 * PAGE)]);
+    slab.max_pin.store(PAGE as usize, Ordering::Release);
+    for page in [0, 7, 15] {
+        slab.write(page * PAGE + 9);
+    }
+    assert_eq!(slab.walk(), 3);
+    assert!(
+        slab.refused_pins.load(Ordering::Acquire) > 0,
+        "the walk must have asked for more than one page"
+    );
+    for page in 0..16 {
+        assert_eq!(slab.is_shadow(page * PAGE), ![0, 7, 15].contains(&page));
+    }
 }
 
 #[test]

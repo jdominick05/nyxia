@@ -844,6 +844,26 @@ impl GpuExecutionMilestones {
 
 static GPU_MILESTONES: GpuExecutionMilestones = GpuExecutionMilestones::new();
 
+#[cfg(test)]
+thread_local! {
+    static THREAD_MILESTONES: GpuExecutionMilestones = const { GpuExecutionMilestones::new() };
+}
+
+/// Add `n` to a process-wide counter and, in tests, to the calling thread's own count of it, which
+/// tests running at the same time cannot change.
+fn count(pick: fn(&GpuExecutionMilestones) -> &AtomicU64, n: u64) {
+    pick(&GPU_MILESTONES).fetch_add(n, Ordering::Relaxed);
+    #[cfg(test)]
+    THREAD_MILESTONES.with(|own| pick(own).fetch_add(n, Ordering::Relaxed));
+}
+
+/// What the calling thread has added through [`count`]. Every other field is zero, so a test may
+/// read only counters recorded that way.
+#[cfg(test)]
+pub(crate) fn snapshot_thread_milestones() -> GpuExecutionMilestonesSnapshot {
+    THREAD_MILESTONES.with(GpuExecutionMilestones::snapshot)
+}
+
 static MESH_MS_HASHES: OnceLock<Mutex<HashSet<[u8; 32]>>> = OnceLock::new();
 static MESH_AS_HASHES: OnceLock<Mutex<HashSet<[u8; 32]>>> = OnceLock::new();
 
@@ -1034,6 +1054,7 @@ pub fn record_presented_frame() {
     // Stored plus one so that zero means "nothing presented".
     LAST_PRESENT_MS.store(now.saturating_add(1), Ordering::Relaxed);
     crate::frame_cost::on_present();
+    crate::rt_control::shadow_late_pages::on_present();
 }
 
 static PRESENT_CLOCK: OnceLock<Instant> = OnceLock::new();
@@ -1148,9 +1169,7 @@ pub fn record_inline_va_draw_skipped() {
 
 /// Increment `unbounded_psb_bitcast_dispatches_skipped`.
 pub fn record_unbounded_psb_bitcast_dispatch_skipped() {
-    GPU_MILESTONES
-        .unbounded_psb_bitcast_dispatches_skipped
-        .fetch_add(1, Ordering::Relaxed);
+    count(|m| &m.unbounded_psb_bitcast_dispatches_skipped, 1);
 }
 
 /// Increment `unbounded_psb_bitcast_draws_skipped`.
@@ -1162,16 +1181,12 @@ pub fn record_unbounded_psb_bitcast_draw_skipped() {
 
 /// Increment `diag_psb_uma_admitted` (`#1009`).
 pub fn record_diag_psb_uma_admitted() {
-    GPU_MILESTONES
-        .diag_psb_uma_admitted
-        .fetch_add(1, Ordering::Relaxed);
+    count(|m| &m.diag_psb_uma_admitted, 1);
 }
 
 /// Increment `diag_psb_uma_rejected_unknown` (`#1009`).
 pub fn record_diag_psb_uma_rejected_unknown() {
-    GPU_MILESTONES
-        .diag_psb_uma_rejected_unknown
-        .fetch_add(1, Ordering::Relaxed);
+    count(|m| &m.diag_psb_uma_rejected_unknown, 1);
 }
 
 /// Increment `diag_psb_uma_gpu_faults` (`#1009`).
@@ -1183,78 +1198,59 @@ pub fn record_diag_psb_uma_gpu_fault() {
 
 /// Increment `diag_shadow_admitted` (`#1015`).
 pub fn record_diag_shadow_admitted() {
-    GPU_MILESTONES
-        .diag_shadow_admitted
-        .fetch_add(1, Ordering::Relaxed);
+    count(|m| &m.diag_shadow_admitted, 1);
 }
 
 /// Increment `diag_shadow_slabs_created` and add `bytes` to `diag_shadow_bytes_allocated` (`#1015`).
 pub fn record_diag_shadow_slab_created(bytes: u64) {
-    GPU_MILESTONES
-        .diag_shadow_slabs_created
-        .fetch_add(1, Ordering::Relaxed);
-    GPU_MILESTONES
-        .diag_shadow_bytes_allocated
-        .fetch_add(bytes, Ordering::Relaxed);
+    count(|m| &m.diag_shadow_slabs_created, 1);
+    count(|m| &m.diag_shadow_bytes_allocated, bytes);
 }
 
 /// Increment `diag_shadow_refreshes` (`#1015`).
 pub fn record_diag_shadow_refresh() {
-    GPU_MILESTONES
-        .diag_shadow_refreshes
-        .fetch_add(1, Ordering::Relaxed);
+    count(|m| &m.diag_shadow_refreshes, 1);
 }
 
 /// Add one submit-time Loop 3 scan's totals (`#1157`).
 pub fn record_diag_shadow_submit_scan(counts: &ShadowSubmitScanCounts) {
-    for (counter, value) in [
-        (&GPU_MILESTONES.diag_shadow_submit_scan_scans, counts.scans),
+    let totals: [(fn(&GpuExecutionMilestones) -> &AtomicU64, u64); 12] = [
+        (|m| &m.diag_shadow_submit_scan_scans, counts.scans),
         (
-            &GPU_MILESTONES.diag_shadow_submit_scan_addresses_found,
+            |m| &m.diag_shadow_submit_scan_addresses_found,
             counts.addresses_found,
         ),
         (
-            &GPU_MILESTONES.diag_shadow_submit_scan_ranges_promoted,
+            |m| &m.diag_shadow_submit_scan_ranges_promoted,
             counts.ranges_promoted,
         ),
         (
-            &GPU_MILESTONES.diag_shadow_submit_scan_lists_replayed,
+            |m| &m.diag_shadow_submit_scan_lists_replayed,
             counts.lists_replayed,
         ),
+        (|m| &m.diag_shadow_submit_scan_still_zero, counts.still_zero),
+        (|m| &m.diag_shadow_submit_scan_refusals, counts.refusals),
         (
-            &GPU_MILESTONES.diag_shadow_submit_scan_still_zero,
-            counts.still_zero,
-        ),
-        (
-            &GPU_MILESTONES.diag_shadow_submit_scan_refusals,
-            counts.refusals,
-        ),
-        (
-            &GPU_MILESTONES.diag_shadow_submit_scan_memory_refusals,
+            |m| &m.diag_shadow_submit_scan_memory_refusals,
             counts.memory_refusals,
         ),
         (
-            &GPU_MILESTONES.diag_shadow_submit_scan_stale_lists,
+            |m| &m.diag_shadow_submit_scan_stale_lists,
             counts.stale_lists,
         ),
         (
-            &GPU_MILESTONES.diag_shadow_submit_scan_records_dropped,
+            |m| &m.diag_shadow_submit_scan_records_dropped,
             counts.records_dropped,
         ),
+        (|m| &m.diag_shadow_submit_scan_failures, counts.failures),
         (
-            &GPU_MILESTONES.diag_shadow_submit_scan_failures,
-            counts.failures,
-        ),
-        (
-            &GPU_MILESTONES.diag_shadow_submit_scan_bytes_allocated,
+            |m| &m.diag_shadow_submit_scan_bytes_allocated,
             counts.bytes_allocated,
         ),
-        (
-            &GPU_MILESTONES.diag_shadow_submit_scan_cpu_us,
-            counts.cpu_us,
-        ),
-    ] {
-        counter.fetch_add(value, Ordering::Relaxed);
+        (|m| &m.diag_shadow_submit_scan_cpu_us, counts.cpu_us),
+    ];
+    for (counter, value) in totals {
+        count(counter, value);
     }
 }
 
@@ -1268,17 +1264,13 @@ pub fn record_diag_shadow_submit_scan_dropped() {
 
 /// Increment `diag_shadow_overshoot_writes` (`#1015`, synthetic bounded verification only).
 pub fn record_diag_shadow_overshoot_write() {
-    GPU_MILESTONES
-        .diag_shadow_overshoot_writes
-        .fetch_add(1, Ordering::Relaxed);
+    count(|m| &m.diag_shadow_overshoot_writes, 1);
 }
 
 /// Record one immediate shadow initial-fill GPU submission and its wall-clock duration in
 /// microseconds (`#1046`).
 pub fn record_diag_shadow_initial_fill(elapsed_us: u64) {
-    GPU_MILESTONES
-        .diag_shadow_initial_fill_submits
-        .fetch_add(1, Ordering::Relaxed);
+    count(|m| &m.diag_shadow_initial_fill_submits, 1);
     GPU_MILESTONES
         .diag_shadow_initial_fill_us_total
         .fetch_add(elapsed_us, Ordering::Relaxed);
@@ -1289,23 +1281,17 @@ pub fn record_diag_shadow_initial_fill(elapsed_us: u64) {
 
 /// Increment `diag_shadow_copy_src_shadow_hits` (`#1062`).
 pub fn record_diag_shadow_copy_src_shadow_hit() {
-    GPU_MILESTONES
-        .diag_shadow_copy_src_shadow_hits
-        .fetch_add(1, Ordering::Relaxed);
+    count(|m| &m.diag_shadow_copy_src_shadow_hits, 1);
 }
 
 /// Increment `diag_shadow_copy_src_guest_fallbacks` (`#1062`).
 pub fn record_diag_shadow_copy_src_guest_fallback() {
-    GPU_MILESTONES
-        .diag_shadow_copy_src_guest_fallbacks
-        .fetch_add(1, Ordering::Relaxed);
+    count(|m| &m.diag_shadow_copy_src_guest_fallbacks, 1);
 }
 
 /// Increment `diag_shadow_copy_hybrid_splits` (`#1064`).
 pub fn record_diag_shadow_copy_hybrid_split() {
-    GPU_MILESTONES
-        .diag_shadow_copy_hybrid_splits
-        .fetch_add(1, Ordering::Relaxed);
+    count(|m| &m.diag_shadow_copy_hybrid_splits, 1);
 }
 
 /// Why a `Set*Root32BitConstant(s)` call did not write all of its words.

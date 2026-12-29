@@ -16,12 +16,14 @@ use super::diag::{
     record_global_shadow_cpu_invalidation, record_global_shadow_pre_submit_flush,
     record_global_shadow_promotion,
 };
+use super::extent_diag::{ExtentDiag, ExtentSource};
 use super::late_write::{LateWriteProbe, LateWriteQueue, LateWriteSource};
 use super::ledger::ShadowTileHistory;
 use super::ownership::{
     PromoteMode, RangeClassification, RangeOwner, SlabOwnershipMap, hash_page_bytes,
     merge_into_sorted_spans, normalize_spans, subtract_sorted_spans,
 };
+use super::walk::hashed_subpages;
 use super::{
     DEFAULT_SHADOW_INITIAL_FILL_TIMEOUT, MAX_RECORDED_MUTATING_SHADOW_SUBRANGE_BYTES,
     MAX_RECORDED_MUTATING_SHADOW_SUBRANGES, MAX_RECORDED_RT_BUILDER_SUBRANGES, PAGE_HASH_UNTRACKED,
@@ -1128,6 +1130,7 @@ impl ShadowEvictTarget for ShadowArenaCore {
 pub struct ShadowArenaOwner {
     pub(super) core: Arc<ShadowArenaCore>,
     submit_scan: SubmitScanState,
+    extent_diag: ExtentDiag,
 }
 
 /// Bound on live shadow bytes that submit-time Loop 3 scans may allocate per device (`#1157`).
@@ -1217,7 +1220,11 @@ impl ShadowArenaOwner {
             log_refusals: AtomicBool::new(crate::rt_control::rt_diag_validate_env_enabled()),
             refusals_logged: Mutex::new(Vec::new()),
         };
-        Self { core, submit_scan }
+        Self {
+            core,
+            submit_scan,
+            extent_diag: ExtentDiag::default(),
+        }
     }
 
     /// Acquire a shared read guard preventing Phase D in-place descriptor heap patches while a
@@ -1976,12 +1983,11 @@ impl ShadowArenaOwner {
                         )?;
                         merge_into_sorted_spans(&mut copied_spans, &missing_copies);
                     }
-                    for (sub_s, sub_e) in missing_subpages {
-                        let h = self
-                            .core
-                            .hash_guest_subrange(entry.guest_base, sub_s, sub_e);
-                        precomputed_subpages.insert((sub_s, sub_e), h);
-                    }
+                    precomputed_subpages.extend(
+                        hashed_subpages(&self.core, entry.guest_base, &missing_subpages)
+                            .into_iter()
+                            .map(|(sub_s, sub_e, h)| ((sub_s, sub_e), h)),
+                    );
                 }
             }
         };
@@ -2556,6 +2562,48 @@ impl ShadowArenaOwner {
         self.submit_scan.byte_bound.store(bytes, Ordering::Relaxed);
     }
 
+    /// Whether the unknown-extent diagnostic collects (`NYXIA_RT_DIAG_VALIDATE=1`).
+    #[inline]
+    pub(crate) fn extent_diag_on(&self) -> bool {
+        crate::rt_control::rt_diag_validate_env_enabled() || self.loop3_diag_forced()
+    }
+
+    /// Record a GPU write destination at `offset` of shadowed slab `slab_id` for the diagnostic,
+    /// `known` bytes long when that can be told.
+    pub(in crate::cmdlist) fn note_write_extent(
+        &self,
+        source: ExtentSource,
+        slab_id: BufferId,
+        offset: u64,
+        known: Option<u64>,
+    ) {
+        if !self.extent_diag_on() {
+            return;
+        }
+        if let Some(entry) = self.get(slab_id) {
+            self.extent_diag
+                .note(source, slab_id, entry.total_bytes, offset, known);
+        }
+    }
+
+    pub(crate) fn note_va_table_rows(&self, rows: usize) {
+        if self.extent_diag_on() {
+            self.extent_diag.note_table_rows(rows as u64);
+        }
+    }
+
+    /// One submission made while shadows exist; `bounded_reach` when everything it can reach is
+    /// named by its lists.
+    pub(crate) fn note_submit_reach(&self, bounded_reach: bool) {
+        self.extent_diag.note_submit(bounded_reach);
+    }
+
+    pub(crate) fn report_extent_diag_if_due(&self) {
+        if self.extent_diag_on() {
+            self.extent_diag.report_if_due();
+        }
+    }
+
     /// Serialize one `ExecuteCommandLists` against the others of this arena, from before its
     /// upload flush and coherent reconcile until its lists are on the host queue and their VA
     /// tables are committed (`#1167`). Without it a second queue can promote a range, or give one
@@ -2595,6 +2643,11 @@ impl ShadowArenaOwner {
             Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
             Err(std::sync::TryLockError::WouldBlock) => None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn extent_diag_line(&self) -> String {
+        self.extent_diag.line()
     }
 
     #[cfg(test)]
