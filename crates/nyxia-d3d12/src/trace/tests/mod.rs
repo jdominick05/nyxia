@@ -1146,6 +1146,7 @@ fn gpu_execution_milestones_snapshot_delta_and_reset() {
             inline_va_draws_skipped: 200,
             unbounded_psb_bitcast_dispatches_skipped: 210,
             unbounded_psb_bitcast_draws_skipped: 220,
+            null_root_views_bound: 0,
             diag_psb_uma_admitted: 270,
             diag_psb_uma_rejected_unknown: 280,
             diag_psb_uma_gpu_faults: 290,

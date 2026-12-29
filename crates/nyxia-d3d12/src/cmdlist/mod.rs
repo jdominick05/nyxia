@@ -4,6 +4,7 @@ mod barriers;
 mod copy;
 mod draws;
 mod indirect;
+pub(crate) mod null_view;
 mod queries;
 mod readback;
 mod recording;

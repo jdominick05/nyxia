@@ -319,6 +319,8 @@ pub struct DescriptorRegistry {
     pub(super) tokens: RwLock<DescriptorTokenTable>,
     placed_range_query: RwLock<Option<VirtualAllocationQueryCallback>>,
     memory_pinner: RwLock<Option<Arc<dyn GuestMemoryPinner>>>,
+    /// What the command lists of this device bind for a null root view.
+    pub(crate) null_root_pages: crate::cmdlist::null_view::NullRootPages,
 }
 
 impl Default for DescriptorRegistry {
@@ -421,6 +423,7 @@ impl DescriptorRegistry {
             tokens: RwLock::new(DescriptorTokenTable::new()),
             placed_range_query: RwLock::new(None),
             memory_pinner: RwLock::new(None),
+            null_root_pages: Default::default(),
         }
     }
 

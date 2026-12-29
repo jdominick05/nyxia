@@ -740,10 +740,58 @@ fn resolve_trustworthy_uma_extent(
     None
 }
 
-/// The size a null root view is bound with. D3D12 reads one as 0 and drops writes to it, so the
-/// shader's size check has to refuse every access. The host refuses a view of size 0 and has no
-/// call that clears one it has written; one byte is below every dword access.
+/// The size a null root view is bound with: the host refuses 0, and one byte is below every dword
+/// access.
 const NULL_ROOT_VIEW_SIZE: u64 = 1;
+
+/// Bind a null root view: a page of zeros that the shader's size check keeps it out of.
+fn record_null_root_view(
+    obj: &ID3D12GraphicsCommandList,
+    is_compute: bool,
+    param_index: u32,
+    kind: RootDescriptorKind,
+) {
+    let writable = matches!(kind, RootDescriptorKind::Uav);
+    let page = obj
+        .state
+        .descriptors
+        .null_root_pages
+        .address(&obj.state.host, writable);
+    let mut rec = obj
+        .state
+        .recording
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let phase = if is_compute {
+        &mut rec.compute_root
+    } else {
+        &mut rec.graphics_root
+    };
+    if !phase
+        .params
+        .get(param_index as usize)
+        .is_some_and(|meta| kind.matches(meta))
+    {
+        return;
+    }
+    match page {
+        // No buffer id and no guest address: nothing may treat the page as guest memory.
+        Ok(address) => {
+            phase.set_descriptor(
+                param_index,
+                address,
+                NULL_ROOT_VIEW_SIZE,
+                false,
+                false,
+                None,
+                None,
+            );
+            rec.ensure_recording_epoch();
+            crate::trace::record_null_root_view_bound();
+        }
+        Err(err) => rec.record_err(Err(err)),
+    }
+}
 
 fn record_root_descriptor(
     obj: &ID3D12GraphicsCommandList,
@@ -755,32 +803,7 @@ fn record_root_descriptor(
     const ROOT_DESC_MIN_SPAN: u64 = 256;
     // Address 0 names no buffer on either path, and it is a binding: it replaces the last one.
     if gpu_va == 0 {
-        let mut rec = obj
-            .state
-            .recording
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let phase = if is_compute {
-            &mut rec.compute_root
-        } else {
-            &mut rec.graphics_root
-        };
-        if phase
-            .params
-            .get(param_index as usize)
-            .is_some_and(|meta| kind.matches(meta))
-        {
-            phase.set_descriptor(
-                param_index,
-                0,
-                NULL_ROOT_VIEW_SIZE,
-                false,
-                false,
-                None,
-                None,
-            );
-            rec.ensure_recording_epoch();
-        }
+        record_null_root_view(obj, is_compute, param_index, kind);
         return;
     }
     let placed_rem_src = obj

@@ -1754,6 +1754,7 @@ fn cmdlist_telemetry_counts_attempted_rejected_succeeded_indirect_clear_and_life
             inline_va_draws_skipped: 0,
             unbounded_psb_bitcast_dispatches_skipped: 0,
             unbounded_psb_bitcast_draws_skipped: 0,
+            null_root_views_bound: 0,
             diag_psb_uma_admitted: 0,
             diag_psb_uma_rejected_unknown: 0,
             diag_psb_uma_gpu_faults: 0,

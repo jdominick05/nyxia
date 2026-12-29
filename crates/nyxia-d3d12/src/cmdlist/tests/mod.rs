@@ -3082,7 +3082,9 @@ fn xbox_cmdlist_uma_auto_imports_ib_vb_and_root_descriptors() {
             rec.graphics_root.descriptors.get(&0),
             rec.compute_root.descriptors.get(&1),
         ] {
-            assert_eq!(bound.map(|&(a, s, id, _)| (a, s, id)), Some((0, 1, None)));
+            let (address, size, id, _) = *bound.expect("null view bound");
+            assert_ne!(address, 0);
+            assert_eq!((size, id), (1, None));
         }
     }
 

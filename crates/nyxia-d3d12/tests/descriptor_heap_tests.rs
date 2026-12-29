@@ -8005,13 +8005,16 @@ fn xbox_va_to_bda_all_six_paths_and_fail_closed() {
         (xvt2.set_compute_root_unordered_access_view)(list2, 2, 0);
         (xvt2.dispatch)(list2, 1, 1, 1);
     }
-    let mut nulls: Vec<_> = host
-        .root_descriptor_calls()
-        .iter()
-        .map(|call| (call.parameter, call.address, call.size))
-        .collect();
-    nulls.sort_unstable();
-    assert_eq!(nulls, [(0, 0, 1), (1, 0, 1), (2, 0, 1)]);
+    let mut nulls = host.root_descriptor_calls();
+    nulls.sort_unstable_by_key(|call| call.parameter);
+    assert_eq!(
+        nulls
+            .iter()
+            .map(|call| (call.parameter, call.size))
+            .collect::<Vec<_>>(),
+        [(0, 1), (1, 1), (2, 1)]
+    );
+    assert!(nulls.iter().all(|call| call.address != 0), "{nulls:?}");
 
     // Final sweep: no recorded BufferView anywhere contains GUEST_VA or UNMAPPED_GUEST_VA.
     for (_, _, descs) in host.write_calls() {

@@ -1,4 +1,5 @@
-//! A null root view replaces the binding with one the shader's size check refuses.
+//! A null root view replaces the binding: a zeroed page, bound with a size that the shader's
+//! size check refuses.
 
 use std::sync::Arc;
 
@@ -17,6 +18,10 @@ use crate::cmdlist::roots::{
 };
 
 const GUEST_VA: u64 = 0x4_0000_0000;
+
+fn null_views_counted() -> u64 {
+    crate::trace::snapshot_gpu_execution_milestones().null_root_views_bound
+}
 
 /// Set the CBV, SRV and UAV of a three-parameter signature to `address`, dispatch, and return
 /// what the host was given.
@@ -39,6 +44,10 @@ fn bind_and_dispatch(
 }
 
 fn assert_null_views_replace_bindings(xbox: bool) {
+    // Held because other tests reset the process-wide counters.
+    let _milestones = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     let host = Arc::new(ReplayTestHost::new());
     let host_dyn: Arc<dyn HostGpu> = host.clone();
     let buffer = host_dyn
@@ -124,14 +133,31 @@ fn assert_null_views_replace_bindings(xbox: bool) {
         cmd_set_pipeline_state(list, pso.as_void_ptr());
     }
 
-    let null = |parameter| RootDescriptor {
+    // Set before anything is bound.
+    let count = null_views_counted();
+    let first = bind_and_dispatch(&host, list, 0);
+    assert!(null_views_counted() >= count + 3);
+    let pages = &cl.state.descriptors.null_root_pages;
+    let page = |writable| pages.address(&host_dyn, writable).expect("null page");
+    let (read, write) = (page(false), page(true));
+    assert!(read != 0 && write != 0 && read != write && read != bda && write != bda);
+    for writable in [false, true] {
+        let buffer = pages.buffer(writable).expect("null page buffer");
+        let mut mapped = host_dyn.map_buffer(buffer, 0, 64 * 1024).expect("map");
+        let mut bytes = vec![0xFF; 64 * 1024];
+        mapped.read(0, &mut bytes).expect("read");
+        assert!(bytes.iter().all(|byte| *byte == 0), "writable={writable}");
+        host_dyn.unmap_buffer(mapped);
+    }
+    // CBV and SRV read one page, the UAV has its own.
+    let null = |parameter, address| RootDescriptor {
         parameter,
-        address: 0,
+        address,
         size: 1,
     };
-    let nulls = [null(0), null(1), null(2)];
-    // Set before anything is bound, and again over live bindings.
-    assert_eq!(bind_and_dispatch(&host, list, 0), nulls, "xbox={xbox}");
+    let nulls = [null(0, read), null(1, read), null(2, write)];
+    assert_eq!(first, nulls, "xbox={xbox}");
+    // And again over live bindings.
     let bound = bind_and_dispatch(&host, list, GUEST_VA);
     assert_eq!(bound.len(), 3, "xbox={xbox}");
     assert!(

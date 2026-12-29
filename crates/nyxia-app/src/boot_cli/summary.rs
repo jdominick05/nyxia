@@ -387,6 +387,7 @@ pub(crate) fn milestones_summary_from_snapshot(
         inline_va_draws_skipped: snapshot.inline_va_draws_skipped,
         unbounded_psb_bitcast_dispatches_skipped: snapshot.unbounded_psb_bitcast_dispatches_skipped,
         unbounded_psb_bitcast_draws_skipped: snapshot.unbounded_psb_bitcast_draws_skipped,
+        null_root_views_bound: snapshot.null_root_views_bound,
         diag_psb_uma_admitted: snapshot.diag_psb_uma_admitted,
         diag_psb_uma_rejected_unknown: snapshot.diag_psb_uma_rejected_unknown,
         diag_psb_uma_gpu_faults: snapshot.diag_psb_uma_gpu_faults,
