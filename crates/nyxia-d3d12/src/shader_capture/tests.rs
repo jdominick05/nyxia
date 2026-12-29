@@ -1517,3 +1517,131 @@ fn pipeline_shaders_nothing_asked_for_are_translated_and_reported_apart() {
     let window = selected.requests[0].window.join("\n");
     assert!(window.contains("> 0x0004"), "{window}");
 }
+
+#[test]
+fn pipelines_without_any_translated_input_can_be_replayed_but_make_no_cache() {
+    let dir = TempDir::new("replay-no-inputs");
+    let captured = dir.0.join("captured");
+    let (live, capture) = capturing_cache(&captured);
+    live.record_pipeline(
+        CapturePipelineKind::Compute,
+        &root_sig(),
+        &[(ShaderStage::Compute, &nobc_compute(&NOBC_NOP))],
+    );
+    capture.flush();
+
+    let replay = replayed(&captured, None);
+    assert_eq!((replay.replayed, replay.requests.len()), (1, 1));
+    assert_eq!(replay.requests[0].status, RebuildStatus::Compiled);
+    assert_eq!(replay.device.observed_inputs, 0);
+
+    let out = dir.0.join("out.spvcache");
+    for (output, pipelines) in [
+        (None, None),
+        (Some(out.as_path()), Some(PipelineReplayOptions::default())),
+    ] {
+        let result = rebuild_shader_cache(
+            &captured,
+            &RebuildOptions {
+                output,
+                pipelines,
+                ..RebuildOptions::default()
+            },
+        );
+        assert!(matches!(result, Err(RebuildError::NoInputs)));
+    }
+    assert!(!out.exists());
+}
+
+#[test]
+fn a_shader_whose_check_panics_stays_in_the_replay_report() {
+    let dir = TempDir::new("replay-panic");
+    let captured = dir.0.join("captured");
+    let (live, capture) = capturing_cache(&captured);
+    live.record_pipeline(
+        CapturePipelineKind::Compute,
+        &root_sig(),
+        &[(ShaderStage::Compute, &nobc_compute(&NOBC_NOP))],
+    );
+    capture.flush();
+    let report = rebuild_shader_cache(
+        &captured,
+        &RebuildOptions {
+            pipelines: Some(PipelineReplayOptions::default()),
+            validator: Some(&|_| panic!("validator")),
+            ..RebuildOptions::default()
+        },
+    )
+    .expect("rebuild");
+    let replay = report.pipelines.expect("replay");
+    assert_eq!((replay.panicked, replay.requests.len()), (1, 1));
+    assert_eq!(replay.requests[0].status, RebuildStatus::Panicked);
+    assert!(replay.requests[0].reason.is_some());
+}
+
+#[test]
+fn replay_options_follow_the_capture_and_count_each_dissenter_once() {
+    let dir = TempDir::new("replay-options");
+    let captured = dir.0.join("captured");
+    let (live, capture) = capturing_cache(&captured);
+    let shader = nobc_compute(&NOBC_NOP);
+    drive(
+        &live,
+        &[rooted(
+            shader.clone(),
+            ShaderStage::Compute,
+            ShaderCompileOptions::default(),
+        )],
+    );
+    live.record_pipeline(
+        CapturePipelineKind::Compute,
+        &root_sig(),
+        &[(ShaderStage::Compute, &shader)],
+    );
+    capture.flush();
+    let record = Capture::read(&captured)
+        .expect("read")
+        .inputs
+        .values()
+        .next()
+        .expect("input")
+        .record
+        .clone();
+    // Differs in the budget and in two options, and is still one input.
+    let mut other = record.clone();
+    other.max_words = 7;
+    other.options.bvh_telemetry = !other.options.bvh_telemetry;
+    other.options.f32_denorm_mode = match other.options.f32_denorm_mode {
+        F32DenormMode::HardwareFtz32 => F32DenormMode::default(),
+        _ => F32DenormMode::HardwareFtz32,
+    };
+    let more = |env: bool| -> Vec<(u8, Vec<u8>)> {
+        // Two more inputs that agree with each other, so that the odd one is the minority.
+        (1..=2)
+            .map(|n| {
+                let mut agreeing = record.clone();
+                agreeing.blob[0] ^= n;
+                agreeing.env_force_bvh_stub ^= env;
+                (super::record::KIND_INPUT, agreeing.encode())
+            })
+            .chain([(super::record::KIND_INPUT, other.encode())])
+            .collect()
+    };
+    let path = crafted_segment(&captured, &more(false), &[]);
+    let replay = replayed(&captured, None);
+    assert_eq!(replay.device.observed_inputs, 4);
+    assert_eq!(replay.device.dissenting_inputs, 1);
+    assert_eq!((replay.env_mismatch, replay.requests.len()), (0, 1));
+    fs::remove_file(path).expect("remove segment");
+
+    // Most inputs come from a process with the other override: nothing here would match it.
+    let mut flipped = more(true);
+    flipped.pop();
+    let mut third = record.clone();
+    third.blob[0] ^= 4;
+    third.env_force_bvh_stub = !third.env_force_bvh_stub;
+    flipped.push((super::record::KIND_INPUT, third.encode()));
+    crafted_segment(&captured, &flipped, &[]);
+    let replay = replayed(&captured, None);
+    assert_eq!((replay.env_mismatch, replay.requests.len()), (1, 0));
+}

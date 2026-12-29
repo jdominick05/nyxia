@@ -27,7 +27,7 @@ use super::rebuild::{
     RebuildOptions, RebuildStatus, WORKER_STACK_BYTES, code_offset, hex_starts_with, lock,
     operation_window,
 };
-use super::record::{Capture, CapturePipelineKind, PipelineRecord};
+use super::record::{Capture, CapturePipelineKind, InputRecord, PipelineRecord};
 use crate::root_sig::NyrsRootSignature;
 use crate::shader::{
     ParamWidthsSpec, ShaderCache, ShaderCacheKey, ShaderCompileOptions, TranslatorBucket,
@@ -58,7 +58,11 @@ pub struct PipelineReplayDevice {
     pub force_bvh_stub: bool,
     /// Host SPIR-V word budget (`0` = unlimited).
     pub max_words: u64,
-    /// Captured inputs requested with other values than these.
+    /// State of the process-wide `NYXIA_FORCE_BVH_STUB` override (compute).
+    pub env_force_bvh_stub: bool,
+    /// Captured inputs these were taken from; with none, they are the defaults.
+    pub observed_inputs: u64,
+    /// Captured inputs requested with other values than these, each counted once.
     pub dissenting_inputs: u64,
 }
 
@@ -107,6 +111,9 @@ pub struct PipelineReplayReport {
     pub unreadable: u64,
     /// Pipelines whose replay itself panicked outside a translation.
     pub panicked: u64,
+    /// Compute pipelines skipped because `NYXIA_FORCE_BVH_STUB` differs from the capturing
+    /// process.
+    pub env_mismatch: u64,
     /// Shader stages named by the replayed pipelines, repeats included.
     pub shader_references: u64,
     /// Distinct shaders among them.
@@ -162,56 +169,74 @@ struct Replay<'a> {
     options: &'a RebuildOptions<'a>,
     device: PipelineReplayDevice,
     slots: Mutex<HashMap<ShaderCacheKey, Arc<Slot>>>,
+    /// The process-wide override differs from the capture's, so compute shaders would be
+    /// translated in a way the launch did not.
+    env_differs: bool,
     unreadable: AtomicU64,
     panicked: AtomicU64,
+    env_mismatch: AtomicU64,
     done: AtomicUsize,
 }
 
 /// The most common value, ties going to the smallest encoding.
-fn majority<T: Copy>(values: impl Iterator<Item = (u64, T)>, fallback: T) -> (T, u64) {
+fn majority<T: Copy>(values: impl Iterator<Item = (u64, T)>, fallback: T) -> T {
     let mut counts: BTreeMap<u64, (u64, T)> = BTreeMap::new();
-    let mut total = 0;
     for (code, value) in values {
         counts.entry(code).or_insert((0, value)).0 += 1;
-        total += 1;
     }
     counts
         .values()
         .rev()
         .max_by_key(|(count, _)| *count)
-        .map_or((fallback, 0), |&(count, value)| (value, total - count))
+        .map_or(fallback, |&(_, value)| value)
 }
 
 fn device_of(capture: &Capture) -> PipelineReplayDevice {
     let records = || capture.inputs.values().map(|i| &i.record);
     let rooted = || records().filter(|r| r.root_sig.is_some());
     let compute = || rooted().filter(|r| r.stage == ShaderStage::Compute);
-    let (f32_denorm_mode, other_denorm) = majority(
+    let f32_denorm_mode = majority(
         rooted().map(|r| {
             let mode = r.options.f32_denorm_mode;
             (u64::from(mode == F32DenormMode::HardwareFtz32), mode)
         }),
         F32DenormMode::default(),
     );
-    let (bvh, other_bvh) = majority(
+    let bvh_of = |r: &InputRecord| {
+        let o = r.options;
+        (o.bvh_float_mode, o.bvh_telemetry, o.force_bvh_stub)
+    };
+    let bvh = majority(
         compute().map(|r| {
             let o = r.options;
-            let value = (o.bvh_float_mode, o.bvh_telemetry, o.force_bvh_stub);
             let code = u64::from(o.bvh_float_mode == BvhFloatMode::NativeFloatPreserve)
                 | u64::from(o.bvh_telemetry) << 1
                 | u64::from(o.force_bvh_stub) << 2;
-            (code, value)
+            (code, bvh_of(r))
         }),
         (BvhFloatMode::default(), false, false),
     );
-    let (max_words, other_budget) = majority(records().map(|r| (r.max_words, r.max_words)), 0);
+    let max_words = majority(records().map(|r| (r.max_words, r.max_words)), 0);
+    let env_force_bvh_stub = majority(
+        records().map(|r| (u64::from(r.env_force_bvh_stub), r.env_force_bvh_stub)),
+        crate::nobc_fssm::fssm_force_bvh_stub_enabled(),
+    );
+    let dissents = |r: &InputRecord| {
+        r.max_words != max_words
+            || r.env_force_bvh_stub != env_force_bvh_stub
+            || (r.root_sig.is_some()
+                && (r.options.f32_denorm_mode != f32_denorm_mode
+                    || (r.stage == ShaderStage::Compute && bvh_of(r) != bvh)))
+    };
     PipelineReplayDevice {
         f32_denorm_mode,
         bvh_float_mode: bvh.0,
         bvh_telemetry: bvh.1,
         force_bvh_stub: bvh.2,
         max_words,
-        dissenting_inputs: other_denorm + other_bvh + other_budget,
+        env_force_bvh_stub,
+        observed_inputs: records().count() as u64,
+        dissenting_inputs: records().filter(|r| dissents(r)).count() as u64,
     }
 }
 
@@ -440,6 +465,10 @@ impl Replay<'_> {
         let pixel = shaders.iter().find(|s| s.stage == ShaderStage::Fragment);
         for shader in shaders.iter().filter(|s| s.stage != ShaderStage::Fragment) {
             if shader.stage == ShaderStage::Compute {
+                if self.env_differs {
+                    self.env_mismatch.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
                 let options = ShaderCompileOptions {
                     force_bvh_stub: self.device.force_bvh_stub,
                     bvh_float_mode: self.device.bvh_float_mode,
@@ -487,13 +516,16 @@ pub(super) fn replay_pipelines(
         .take(end - start)
         .filter(|p| p.stages.iter().any(|(_, b)| selected(options.only, b)))
         .collect();
+    let device = device_of(capture);
     let state = Replay {
         capture,
         options,
-        device: device_of(capture),
+        env_differs: device.env_force_bvh_stub != crate::nobc_fssm::fssm_force_bvh_stub_enabled(),
+        device,
         slots: Mutex::new(HashMap::new()),
         unreadable: AtomicU64::new(0),
         panicked: AtomicU64::new(0),
+        env_mismatch: AtomicU64::new(0),
         done: AtomicUsize::new(0),
     };
     let next = AtomicUsize::new(0);
@@ -532,6 +564,7 @@ pub(super) fn replay_pipelines(
         replayed: records.len() as u64,
         unreadable: state.unreadable.into_inner(),
         panicked: state.panicked.into_inner(),
+        env_mismatch: state.env_mismatch.into_inner(),
         shader_references: records.iter().map(|p| p.stages.len() as u64).sum(),
         unique_shaders: shaders.len() as u64,
         new_shaders: shaders
@@ -550,7 +583,16 @@ pub(super) fn replay_pipelines(
         .into_iter()
         .filter_map(|(key, slot)| {
             let slot = Arc::into_inner(slot)?;
-            let outcome = slot.outcome.into_inner()?;
+            // A panic outside the translator leaves no outcome; the shader must not go missing.
+            let outcome = slot.outcome.into_inner().unwrap_or_else(|| Outcome {
+                status: RebuildStatus::Panicked,
+                words: 0,
+                reason: Some("panicked outside the translator".to_owned()),
+                invalid: None,
+                inline_samplers: 0,
+                param_widths: None,
+                micros: 0,
+            });
             if !(selected(options.only, &slot.shader_digest) || selected(options.only, &key.0)) {
                 return None;
             }

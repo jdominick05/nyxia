@@ -281,6 +281,9 @@ pub struct RebuildReport {
     pub cache_over_size_limit: bool,
     /// The replayed pipelines, when asked for.
     pub pipelines: Option<PipelineReplayReport>,
+    /// Why the pipelines could not be replayed. The rest of the report still holds, and a cache
+    /// may have been written.
+    pub pipelines_error: Option<String>,
     /// Wall time.
     pub elapsed_ms: u64,
 }
@@ -671,7 +674,10 @@ pub fn rebuild_shader_cache(
         return Err(RebuildError::OutputExists);
     }
     let capture = Capture::read(dir)?;
-    if capture.inputs.is_empty() {
+    // Pipelines alone can be replayed, but they never make a cache.
+    let replay_only =
+        options.pipelines.is_some() && options.output.is_none() && !capture.pipelines.is_empty();
+    if capture.inputs.is_empty() && !replay_only {
         return Err(RebuildError::NoInputs);
     }
     let inputs: Vec<&CaptureInput> = capture
@@ -827,6 +833,7 @@ pub fn rebuild_shader_cache(
         cache: None,
         cache_over_size_limit: false,
         pipelines: None,
+        pipelines_error: None,
         elapsed_ms: 0,
     };
     // A cache that lacks inputs, or that the caller rejects, must not replace a good one.
@@ -841,11 +848,13 @@ pub fn rebuild_shader_cache(
     // The translated inputs are not needed any more, and replaying takes memory of its own.
     drop(cache);
     if let Some(replay) = options.pipelines {
-        let replayed = replay_pipelines(&capture, options, replay, max_jobs)?;
-        if inputs.is_empty() && replayed.replayed == 0 {
-            return Err(RebuildError::NoMatch);
+        match replay_pipelines(&capture, options, replay, max_jobs) {
+            Ok(replayed) if inputs.is_empty() && replayed.replayed == 0 => {
+                return Err(RebuildError::NoMatch);
+            }
+            Ok(replayed) => report.pipelines = Some(replayed),
+            Err(err) => report.pipelines_error = Some(err.to_string()),
         }
-        report.pipelines = Some(replayed);
     }
     report.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     Ok(report)

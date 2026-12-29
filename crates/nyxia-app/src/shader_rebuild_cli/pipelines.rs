@@ -16,6 +16,7 @@ pub(super) struct DeviceJson {
     pub(super) bvh_telemetry: bool,
     pub(super) force_bvh_stub: bool,
     pub(super) max_words: u64,
+    pub(super) observed_inputs: u64,
     pub(super) dissenting_inputs: u64,
 }
 
@@ -55,6 +56,7 @@ pub(super) struct PipelineShadersJson {
     pub(super) replayed: u64,
     pub(super) unreadable: u64,
     pub(super) panicked: u64,
+    pub(super) env_mismatch: u64,
     pub(super) shader_references: u64,
     pub(super) unique_shaders: u64,
     pub(super) new_shaders: u64,
@@ -211,6 +213,7 @@ pub(super) fn to_json(report: &PipelineReplayReport) -> PipelineShadersJson {
         replayed: report.replayed,
         unreadable: report.unreadable,
         panicked: report.panicked,
+        env_mismatch: report.env_mismatch,
         shader_references: report.shader_references,
         unique_shaders: report.unique_shaders,
         new_shaders: report.new_shaders,
@@ -222,6 +225,7 @@ pub(super) fn to_json(report: &PipelineReplayReport) -> PipelineShadersJson {
             bvh_telemetry: device.bvh_telemetry,
             force_bvh_stub: device.force_bvh_stub,
             max_words: device.max_words,
+            observed_inputs: device.observed_inputs,
             dissenting_inputs: device.dissenting_inputs,
         },
         new_shader_totals,
@@ -238,8 +242,15 @@ pub(super) fn render(out: &mut String, p: &PipelineShadersJson) {
     out.push_str("Pipeline shaders (apart from the totals, the baseline and the cache):\n");
     let _ = writeln!(
         out,
-        "  pipelines: replayed={} of {} (range {}..{}) unreadable={} panicked={}",
-        p.replayed, p.pipelines, p.range_start, p.range_end, p.unreadable, p.panicked
+        "  pipelines: replayed={} of {} (range {}..{}) unreadable={} panicked={} \
+         env_mismatch={}",
+        p.replayed,
+        p.pipelines,
+        p.range_start,
+        p.range_end,
+        p.unreadable,
+        p.panicked,
+        p.env_mismatch
     );
     let _ = writeln!(
         out,
@@ -257,8 +268,14 @@ pub(super) fn render(out: &mut String, p: &PipelineShadersJson) {
     let o = &p.options;
     let _ = writeln!(
         out,
-        "  options from the capture: denorm={} bvh_float={} telemetry={} bvh_stub={} budget={} \
-         dissenting_inputs={}",
+        "  options from {} captured inputs{}: denorm={} bvh_float={} telemetry={} bvh_stub={} \
+         budget={} dissenting_inputs={}",
+        o.observed_inputs,
+        if o.observed_inputs == 0 {
+            " (defaults)"
+        } else {
+            ""
+        },
         o.f32_denorm_mode,
         o.bvh_float_mode,
         o.bvh_telemetry,

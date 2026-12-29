@@ -771,6 +771,19 @@ pub(crate) fn run_shader_rebuild_cli(dir: &Path, cli: &RebuildCliOptions<'_>) ->
              NYXIA_FORCE_BVH_STUB"
         );
     }
+    if let Some(err) = &report.pipelines_error {
+        bail!("shader rebuild: the captured pipelines could not be replayed: {err}");
+    }
+    if report
+        .pipelines
+        .as_ref()
+        .is_some_and(|p| p.env_mismatch > 0)
+    {
+        bail!(
+            "shader rebuild: compute pipelines were skipped; match the capture's \
+             NYXIA_FORCE_BVH_STUB"
+        );
+    }
     if json.cache_over_size_limit {
         bail!("shader rebuild: the cache exceeds its size limit and was not written");
     }
