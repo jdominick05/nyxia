@@ -435,6 +435,9 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
     }
     // SAFETY: Caller passes `num_command_lists` valid `ID3D12GraphicsCommandList` pointers.
     let slice = unsafe { std::slice::from_raw_parts(command_lists, num_command_lists as usize) };
+    if let Some(sa) = submit_arena.as_deref() {
+        sa.report_extent_diag_if_due();
+    }
     // Submit-time Loop 3 scan (`#1157`), before any list is materialized. One atomic load when
     // no list holds a scan record.
     let mut submit_scan = None;
@@ -591,6 +594,15 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             }
         }
         break;
+    }
+    if let Some(sa) = submit_arena.as_deref()
+        && sa.extent_diag_on()
+        && sa.has_any()
+    {
+        sa.note_submit_reach(!validated_lists.iter().any(|cl| {
+            cl.state.binds_va_table()
+                || !cl.state.snapshot_referenced_cbv_srv_uav_heaps().is_empty()
+        }));
     }
     if scan_replays > 0 {
         crate::trace::record_diag_shadow_submit_scan(&crate::trace::ShadowSubmitScanCounts {

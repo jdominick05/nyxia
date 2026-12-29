@@ -7882,8 +7882,14 @@ fn shadow_range_ownership_map_promote_coalesce_invalidate_and_cap() {
     assert_eq!(map.ranges().len(), 2);
     assert_eq!((map.ranges()[0].start, map.ranges()[0].end), (4096, 6144));
     assert_eq!((map.ranges()[1].start, map.ranges()[1].end), (10240, 16384));
-    assert_eq!(map.ranges()[0].guest_page_hashes, vec![4096 + 6144 + 900]);
-    assert_eq!(map.ranges()[1].guest_page_hashes[0], 10240 + 12288 + 900);
+    assert_eq!(
+        map.ranges()[0].guest_page_hashes.to_vec(),
+        vec![4096 + 6144 + 900]
+    );
+    assert_eq!(
+        map.ranges()[1].guest_page_hashes.to_vec()[0],
+        10240 + 12288 + 900
+    );
 
     // Cap test: inserting more than `MAX_OWNERSHIP_RANGES` disjoint intervals stays <= cap.
     let mut cap_map = SlabOwnershipMap::new((MAX_OWNERSHIP_RANGES as u64 + 64) * 64);
@@ -15519,4 +15525,31 @@ fn shadow_arena_submit_scan_replay_failure_restores_guest_ownership() {
     // The queue still works, and the next submission promotes.
     fx.execute(&[&cl]);
     assert!(fx.shadowed_ranges(dst) > 0);
+}
+
+#[test]
+fn shadow_arena_extent_diag_reports_a_destination_of_unknown_extent() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let fx = SubmitScanFixture::new();
+    let dst_va = 0x3_DB00_0000u64;
+    fx.fx.uma_slab(dst_va);
+    fx.fx.arena().force_loop3_diag_for_test();
+    let cl = fx.dispatched_list();
+    fx.fill(0, dst_va + 0x100);
+    fx.execute(&[&cl]);
+    // Shadows exist only from the first submission's scan on, so the second one is counted.
+    fx.execute(&[&cl]);
+
+    let line = fx.fx.arena().extent_diag_line();
+    for field in [
+        " slabs=1 unknown_starts=1 known_starts=0 dropped=0 ",
+        " submit_scan_known=0 ",
+        " bounded_reach_submits=0",
+    ] {
+        assert!(line.contains(field), "{field:?} in {line}");
+    }
+    assert!(!line.contains(" submit_scan_unknown=0 "), "{line}");
+    assert!(!line.contains(" table_rows_max=0 "), "{line}");
 }

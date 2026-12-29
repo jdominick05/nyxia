@@ -1,8 +1,9 @@
-//! The guest-RAM walk of a coherent CPU-write reconcile: which tracked sub-pages changed.
+//! The guest-RAM walk over shadow sub-pages: which tracked ones changed (the coherent CPU-write
+//! reconcile), and what newly promoted ones hash to.
 //!
-//! Every tracked sub-page is read after the walk starts, so a CPU write made before the reconcile
-//! call is always seen. Adjacent sub-pages share one readability check and one pin, and a large
-//! walk is split over a few threads.
+//! Every sub-page is read after the walk starts, so a CPU write made before the call is always
+//! seen. Adjacent sub-pages share one readability check and one pin, and a large walk is split
+//! over a few threads.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -46,28 +47,35 @@ fn runs(tracked: &[Subpage]) -> Vec<&[Subpage]> {
         .collect()
 }
 
-/// Append the sub-pages of `run` whose guest bytes no longer match their stored hash.
-fn check_run(core: &ShadowArenaCore, guest_base: u64, run: &[Subpage], out: &mut Vec<Subpage>) {
+/// Hash every sub-page of `run` and append what `keep(sub_page, hash)` returns. The hash is
+/// [`PAGE_HASH_UNTRACKED`] for a sub-page that cannot be read.
+fn check_run(
+    core: &ShadowArenaCore,
+    guest_base: u64,
+    run: &[Subpage],
+    keep: &impl Fn(Subpage, u64) -> Option<Subpage>,
+    out: &mut Vec<Subpage>,
+) {
     let (Some(&(start, ..)), Some(&(_, end, _))) = (run.first(), run.last()) else {
         return;
     };
     let whole = core.with_guest_range(guest_base, start, end, |bytes| {
-        for &(s, e, old) in run {
+        for &sub in run {
+            let (s, e, _) = sub;
             // In range: the run is contiguous from `start` to `end`.
-            if hash_page_bytes(&bytes[(s - start) as usize..(e - start) as usize]) != old {
-                out.push((s, e, old));
-            }
+            let now = hash_page_bytes(&bytes[(s - start) as usize..(e - start) as usize]);
+            out.extend(keep(sub, now));
         }
     });
     if whole.is_some() {
         return;
     }
-    // Part of the run cannot be read: check each sub-page on its own, skipping only those.
-    for &(s, e, old) in run {
-        let now = core.hash_guest_subrange(guest_base, s, e);
-        if now != PAGE_HASH_UNTRACKED && now != old {
-            out.push((s, e, old));
-        }
+    // Part of the run cannot be read: take each sub-page on its own, losing only those.
+    for &sub in run {
+        out.extend(keep(
+            sub,
+            core.hash_guest_subrange(guest_base, sub.0, sub.1),
+        ));
     }
 }
 
@@ -79,11 +87,39 @@ fn walk_threads(subpages: usize) -> usize {
     (cores / 2).clamp(1, MAX_WALK_THREADS)
 }
 
-/// The sub-pages of `tracked` (ascending) that changed, in ascending order.
+/// The sub-pages of `tracked` (ascending) that changed, in ascending order. One that cannot be
+/// read is not reported.
 pub(super) fn modified_subpages(
     core: &ShadowArenaCore,
     guest_base: u64,
     tracked: &[Subpage],
+) -> Vec<Subpage> {
+    walk(core, guest_base, tracked, |(s, e, old), now| {
+        (now != PAGE_HASH_UNTRACKED && now != old).then_some((s, e, old))
+    })
+}
+
+/// `(start, end, hash)` of every sub-page of `subpages` (ascending), in ascending order, with
+/// [`PAGE_HASH_UNTRACKED`] for one that cannot be read.
+pub(super) fn hashed_subpages(
+    core: &ShadowArenaCore,
+    guest_base: u64,
+    subpages: &[(u64, u64)],
+) -> Vec<Subpage> {
+    let subpages: Vec<Subpage> = subpages
+        .iter()
+        .map(|&(s, e)| (s, e, PAGE_HASH_UNTRACKED))
+        .collect();
+    walk(core, guest_base, &subpages, |(s, e, _), now| {
+        Some((s, e, now))
+    })
+}
+
+fn walk(
+    core: &ShadowArenaCore,
+    guest_base: u64,
+    tracked: &[Subpage],
+    keep: impl Fn(Subpage, u64) -> Option<Subpage> + Sync,
 ) -> Vec<Subpage> {
     let runs = runs(tracked);
     let wanted = walk_threads(tracked.len()).min(runs.len());
@@ -93,14 +129,14 @@ pub(super) fn modified_subpages(
     let work = || {
         let mut out = Vec::new();
         while let Some(run) = runs.get(next.fetch_add(1, Ordering::Relaxed)) {
-            check_run(core, guest_base, run, &mut out);
+            check_run(core, guest_base, run, &keep, &mut out);
         }
         out
     };
     if threads == 1 {
         return work();
     }
-    let mut modified = std::thread::scope(|scope| {
+    let mut found = std::thread::scope(|scope| {
         let spawned: Vec<_> = (1..threads)
             .filter_map(|_| {
                 std::thread::Builder::new()
@@ -110,15 +146,15 @@ pub(super) fn modified_subpages(
             })
             .collect();
         // The caller takes runs too, so a failed spawn costs speed and nothing else.
-        let mut modified = work();
+        let mut found = work();
         for helper in spawned {
             match helper.join() {
-                Ok(found) => modified.extend(found),
+                Ok(more) => found.extend(more),
                 Err(panic) => std::panic::resume_unwind(panic),
             }
         }
-        modified
+        found
     });
-    modified.sort_unstable();
-    modified
+    found.sort_unstable();
+    found
 }

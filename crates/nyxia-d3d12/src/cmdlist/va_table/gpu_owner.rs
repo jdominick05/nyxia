@@ -582,6 +582,9 @@ impl GpuVaTableOwner {
             let version = state.next_version.saturating_add(1);
             snapshot.version = version;
             let entry_count = u32::try_from(snapshot.entries.len()).unwrap_or(u32::MAX);
+            if shadow_safe && let Some((sa, _)) = self.shadow_arena.get() {
+                sa.note_va_table_rows(snapshot.entries.len());
+            }
             let binding = VaTableBinding {
                 header: VaTableHeader {
                     table_bda,
@@ -813,6 +816,9 @@ impl GpuVaTableOwner {
         }
 
         let entry_count = u32::try_from(snapshot.entries.len()).unwrap_or(u32::MAX);
+        if shadow_safe && let Some((sa, _)) = self.shadow_arena.get() {
+            sa.note_va_table_rows(snapshot.entries.len());
+        }
         let binding = VaTableBinding {
             header: VaTableHeader {
                 table_bda,
