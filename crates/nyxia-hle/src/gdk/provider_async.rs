@@ -29,6 +29,7 @@ use super::task_queue::{
     win64_xtask_queue_submit_delayed_callback,
 };
 use crate::dstorage::E_NOTIMPL;
+use crate::tls_bridge::call_guest;
 
 /// COM vtable for the `XAsync` / `XTaskQueue` `QueryApiImpl` provider (31 slots).
 #[repr(C)]
@@ -305,10 +306,9 @@ unsafe extern "win64" fn xasync_schedule_work_trampoline(context: *mut c_void, c
             buffer: std::ptr::null_mut(),
             context: ctx,
         };
-        let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
         // SAFETY: caller supplied a valid `XAsyncProviderCallback` pointer.
         let cb: XAsyncProviderCallback = unsafe { std::mem::transmute(addr) };
-        let hr = unsafe { cb(XASYNC_OP_DO_WORK, &data) };
+        let hr = call_guest(|| unsafe { cb(XASYNC_OP_DO_WORK, &data) });
         if hr != E_PENDING {
             // SAFETY: `block` is valid and initialized.
             unsafe { complete_async_block_with_size(block, hr, Vec::new(), 0) };
@@ -1060,5 +1060,69 @@ mod tests {
         assert!(
             entries[0].contains("IXAsyncProvider::XTaskQueueRegisterWaitHandle() -> E_NOTIMPL")
         );
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64", debug_assertions))]
+    mod host_tls {
+        use super::*;
+        use crate::gdk::task_queue::XTaskQueueDispatchMode;
+        use crate::tls_bridge::GuestFrameForTest;
+
+        nyxia_guest_fn! {
+        /// Returns `S_OK` from `DoWork` instead of `E_PENDING`, which makes the framework
+        /// complete the block, and fails `Begin` when it has a context. Uses no thread local.
+        unsafe extern "win64" fn provider(op: u32, data: *const XAsyncProviderData) -> i32 {
+            // SAFETY: the provider entry points pass a live `XAsyncProviderData`.
+            let fail = !unsafe { (*data).context }.is_null();
+            if op == XASYNC_OP_BEGIN && fail { E_FAIL } else { S_OK }
+        }
+        }
+
+        nyxia_guest_fn! {
+        unsafe extern "win64" fn ignore_completion(_block: *mut XAsyncBlock) {}
+        }
+
+        /// Begins an operation on a block with a manual queue, lets `run` finish it, and
+        /// returns how many of our thread locals ran under the guest table meanwhile.
+        fn misuses_of(ctx: *mut c_void, run: impl FnOnce(*mut XAsyncBlock)) -> usize {
+            let mut queue: XTaskQueueHandle = std::ptr::null_mut();
+            let manual = XTaskQueueDispatchMode::Manual as u32;
+            // SAFETY: `queue` is writable.
+            let hr = unsafe { win64_xtask_queue_create(manual, manual, &mut queue) };
+            assert_eq!(hr, S_OK);
+            let mut block = XAsyncBlock {
+                queue,
+                callback: Some(ignore_completion),
+                ..XAsyncBlock::default()
+            };
+            let guest = GuestFrameForTest::install();
+            let this = std::ptr::dangling_mut::<c_void>();
+            // SAFETY: `block` lives until the queue is closed below, and `this` is only
+            // checked for null.
+            unsafe {
+                let provider = provider as *const c_void;
+                let null = std::ptr::null();
+                let hr = xasync_provider_begin(this, &mut block, ctx, null, null.cast(), provider);
+                assert_eq!(hr, S_OK);
+            }
+            run(&mut block);
+            let misuses = guest.misuses();
+            let completion = XTaskQueuePort::Completion as u32;
+            assert!(
+                win64_xtask_queue_dispatch(queue, completion, 0),
+                "the operation finished and queued its completion"
+            );
+            win64_xtask_queue_close_handle(queue);
+            misuses
+        }
+
+        #[test]
+        fn a_provider_that_finishes_in_do_work_completes_with_the_host_tls() {
+            let misuses = misuses_of(std::ptr::null_mut(), |block| {
+                // SAFETY: the context of this trampoline is the block that was begun.
+                unsafe { xasync_schedule_work_trampoline(block.cast(), false) };
+            });
+            assert_eq!(misuses, 0);
+        }
     }
 }

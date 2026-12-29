@@ -95,6 +95,18 @@ pub(crate) fn debug_check_host_tls(user: &str) {
     let _ = user;
 }
 
+/// Run one call into guest code with the guest's static TLS installed.
+///
+/// `call` holds the guest call and nothing else: whatever it runs sees the title's TLS, so a
+/// thread local of ours used in it reads and writes guest memory. Everything that follows the
+/// guest call belongs after this function has returned. The `Copy` bound keeps owned values,
+/// whose drop would run in there too, out of the closure. A plain call on hosts without the
+/// bridge.
+pub fn call_guest<R>(call: impl FnOnce() -> R + Copy) -> R {
+    let _scope = GuestTlsExecScope::enter();
+    call()
+}
+
 /// RAII scope that activates the calling thread's guest `gs:[0x58]` table
 /// (`guest_tls_ptr`) immediately before jumping from host Rust into guest
 /// x86-64 code, and restores `host_tls_ptr` on drop — including when
