@@ -188,6 +188,16 @@ impl InlineTextureCache {
         inner.idle.max_scan = inner.idle.max_scan.max(took);
     }
 
+    /// What removals from the retired list can do to its order.
+    #[cfg(test)]
+    pub(crate) fn reverse_retired_order(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pending_retired
+            .reverse();
+    }
+
     #[cfg(test)]
     pub(crate) fn make_idle_pass_due(&self) {
         *self
@@ -214,7 +224,8 @@ impl InlineTextureCache {
         if !scanned_lately {
             let _ = self.evict_idle_pass(host, upload_tracker, Instant::now(), Duration::ZERO);
         }
-        let _ = self.reap_completed(host);
+        // Here the memory matters more than the time of the caller.
+        let _ = self.reap_up_to(host, usize::MAX);
     }
 
     /// One pass at time `now`. Returns the number of textures retired, or `None` if a view was

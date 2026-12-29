@@ -239,6 +239,33 @@ fn idle_eviction_destroys_only_after_the_gpu_is_done() {
 }
 
 #[test]
+fn pinned_textures_do_not_hide_ready_ones_from_a_reap() {
+    let f = fixture();
+    let cache = &f.dev.state.xbox_inline_textures;
+    let timeline = &f.dev.state.device_timeline;
+    let (ready, _) = f.bind(0, 0);
+    f.overwrite(0);
+    let first = timeline.pin_recording_epoch();
+    let start = Instant::now();
+    assert_eq!(f.pass(start), Some(0));
+    assert_eq!(f.pass(after(start, 61)), Some(1));
+    // A long command list, opened after the first texture was retired, pins the second.
+    let long = timeline.pin_recording_epoch();
+    let (pinned, _) = f.bind(1, 1);
+    f.overwrite(1);
+    assert_eq!(f.pass(after(start, 62)), Some(0));
+    assert_eq!(f.pass(after(start, 123)), Some(1));
+    timeline.release_recording_epoch(first);
+    cache.reverse_retired_order();
+
+    assert_eq!(cache.reap_up_to(&*f.host, 1), 1);
+    assert_eq!(f.raw.destroyed_textures(), [ready]);
+    timeline.release_recording_epoch(long);
+    assert_eq!(cache.reap_up_to(&*f.host, 1), 1);
+    assert_eq!(f.raw.destroyed_textures(), [ready, pinned]);
+}
+
+#[test]
 fn idle_pass_does_nothing_while_a_view_is_being_created() {
     let f = fixture();
     f.bind(0, 0);

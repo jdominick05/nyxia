@@ -43,6 +43,14 @@ const HOST_CREATE_FAILED: &str = "host-create-failed";
 /// Upper bound on view invalidation / scrub retry passes so sustained concurrent view
 /// creation cannot spin indefinitely (`#1087`).
 const MAX_SCRUB_PASSES: usize = 4;
+/// Whether two snapshots wait for the same tickets of the same queues.
+fn same_tickets(a: &TimelineTicketSnapshot, b: &TimelineTicketSnapshot) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|((queue_a, a), (queue_b, b))| a == b && queue_a.ptr_eq(queue_b))
+}
+
 /// Textures one reap destroys at most; it runs on the submitting thread, and the next one goes on.
 const MAX_REAPED_PER_CALL: usize = 256;
 
@@ -592,11 +600,21 @@ impl InlineTextureCache {
     /// outside `inner`. Entries stay in `pending_retired` marked `reaping = true` until view
     /// scrubbing finishes and no unscrubbed late views remain, preventing concurrent
     /// `register_view` calls from escaping into `unindexed_views`.
+    ///
+    /// Destroys at most [`MAX_REAPED_PER_CALL`] textures; the next call goes on.
     pub(crate) fn reap_completed(&self, host: &dyn HostGpu) -> usize {
+        self.reap_up_to(host, MAX_REAPED_PER_CALL)
+    }
+
+    /// [`Self::reap_completed`] for at most `max` textures. Every armed entry is looked at, so
+    /// entries that an open command list still pins hide none behind them.
+    pub(crate) fn reap_up_to(&self, host: &dyn HostGpu, max: usize) -> usize {
         let Ok(_drain_guard) = self.drain_lock.try_lock() else {
             return 0;
         };
-        let candidates: Vec<(u64, u64, TimelineTicketSnapshot)> = {
+        // Neighbours mostly share their epoch and tickets; each such group is polled once.
+        let mut groups: Vec<(u64, TimelineTicketSnapshot)> = Vec::new();
+        let candidates: Vec<(u64, usize)> = {
             let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             if inner.quiesce_failed || inner.closed || inner.pending_retired.is_empty() {
                 return 0;
@@ -605,30 +623,45 @@ impl InlineTextureCache {
                 .pending_retired
                 .iter()
                 .filter(|p| p.armed && !p.reaping)
-                .take(MAX_REAPED_PER_CALL)
-                .map(|p| (p.retire_id, p.retire_epoch, p.tickets.clone()))
+                .map(|p| {
+                    let same_group = groups.last().is_some_and(|(epoch, tickets)| {
+                        *epoch == p.retire_epoch && same_tickets(tickets, &p.tickets)
+                    });
+                    if !same_group {
+                        groups.push((p.retire_epoch, p.tickets.clone()));
+                    }
+                    (p.retire_id, groups.len() - 1)
+                })
                 .collect()
         };
         if candidates.is_empty() {
             return 0;
         }
+        let mut completed: Vec<Option<bool>> = vec![None; groups.len()];
         let mut ready_ids = HashSet::new();
         let mut timeline_failed = false;
-        for (retire_id, retire_epoch, tickets) in candidates {
-            let tickets_res = self.timeline.tickets_completed(&tickets);
-            let completed_res = match tickets_res {
-                Ok(true) => self.timeline.epoch_completed(retire_epoch),
-                other => other,
+        for (retire_id, group) in candidates {
+            if ready_ids.len() >= max {
+                break;
+            }
+            let ready = match completed[group] {
+                Some(ready) => ready,
+                None => {
+                    let (retire_epoch, tickets) = &groups[group];
+                    let result = match self.timeline.tickets_completed(tickets) {
+                        Ok(true) => self.timeline.epoch_completed(*retire_epoch),
+                        other => other,
+                    };
+                    let Ok(ready) = result else {
+                        timeline_failed = true;
+                        break;
+                    };
+                    completed[group] = Some(ready);
+                    ready
+                }
             };
-            match completed_res {
-                Ok(true) => {
-                    ready_ids.insert(retire_id);
-                }
-                Ok(false) => {}
-                Err(()) => {
-                    timeline_failed = true;
-                    break;
-                }
+            if ready {
+                ready_ids.insert(retire_id);
             }
         }
         let (reaping_ids, failed_entries) = {
