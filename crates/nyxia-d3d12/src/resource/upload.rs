@@ -961,6 +961,8 @@ fn prepare_candidate(entry: &DeferredXboxEntry) -> PreparedCandidateOutcome {
 /// timeline-retired inline Xbox textures without introducing a `resource` -> `device` cycle.
 pub(crate) trait DeferredInlineTextureReaper: Send + Sync {
     fn reap_completed(&self, host: &dyn HostGpu) -> usize;
+    /// Evict textures that no descriptor refers to, if a pass is due.
+    fn evict_idle(self: Arc<Self>, host: &Arc<dyn HostGpu>, upload_tracker: &Arc<UploadTracker>);
 }
 
 /// Device-wide tracker of live Upload resources for persistent-map flushing on submit.
@@ -1164,6 +1166,19 @@ impl UploadTracker {
             .and_then(Weak::upgrade);
         if let Some(reaper) = inline_reaper {
             let _ = reaper.reap_completed(host);
+        }
+    }
+
+    /// Give the inline texture cache the chance to evict unreferenced textures.
+    pub(crate) fn evict_idle_inline_textures(self: &Arc<Self>, host: &Arc<dyn HostGpu>) {
+        let reaper = self
+            .inline_texture_reaper
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(Weak::upgrade);
+        if let Some(reaper) = reaper {
+            reaper.evict_idle(host, self);
         }
     }
 
@@ -1592,7 +1607,6 @@ impl UploadTracker {
     }
 
     /// [`Self::unregister_inline_xbox_texture`] for many at once in O(backings).
-    #[allow(dead_code)]
     pub(crate) fn unregister_inline_xbox_textures(
         &self,
         backings: &[&Arc<XboxTextureGuestBacking>],
@@ -1604,6 +1618,7 @@ impl UploadTracker {
         }
         drop(deferred_drops);
     }
+
     /// Flush all currently-mapped Upload resources and live linear Xbox UMA textures to `HostGpu`.
     ///
     /// Snapshots only hot entries and the bounded cold/pending scan budgets before dropping the
