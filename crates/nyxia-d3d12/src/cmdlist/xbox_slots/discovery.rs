@@ -486,6 +486,8 @@ pub(in crate::cmdlist) enum XboxExtSlotTraceKind {
     DiscoveryStub,
     /// Observed console-origin void/no-op state hint.
     StateHint,
+    /// The slot records a direct mesh draw.
+    DirectMeshDraw,
 }
 
 /// Point-in-time invocation statistics for one Xbox graphics command-list discovery slot
@@ -756,6 +758,9 @@ pub(in crate::cmdlist) fn format_xbox_cmdlist_ext_slot_trace_with_kind(
         )),
         XboxExtSlotTraceKind::StateHint => Some(format!(
             "[nyxia-d3d12] ID3D12GraphicsCommandList.ext_slot[{slot}] (this={this:p}, a1={arg1:#x}, a2={arg2:#x}, a3={arg3:#x}) -> noop (state_hint)"
+        )),
+        XboxExtSlotTraceKind::DirectMeshDraw => Some(format!(
+            "[nyxia-d3d12] ID3D12GraphicsCommandList.ext_slot[{slot}] (this={this:p}, a1={arg1:#x}, a2={arg2:#x}, a3={arg3:#x}) -> dispatch_mesh"
         )),
     }
 }
