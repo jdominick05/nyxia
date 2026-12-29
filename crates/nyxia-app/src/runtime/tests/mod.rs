@@ -804,6 +804,14 @@ impl HostGpu for CountingMockHost {
     ) -> gantry_host_api::GpuResult<()> {
         self.inner.barriers(list, barriers)
     }
+    fn global_barriers(
+        &self,
+        _list: gantry_host_api::CommandListId,
+        _barriers: &[gantry_host_api::execution::GlobalBarrier],
+    ) -> gantry_host_api::GpuResult<()> {
+        self.events.lock().unwrap().push("global_barriers");
+        Ok(())
+    }
     fn copy_buffer(
         &self,
         list: gantry_host_api::CommandListId,
@@ -5034,6 +5042,88 @@ fn tracked_presenter_host_forwards_timestamp_query_methods() {
     assert_eq!(spy.wrote.load(Ordering::Acquire), 2);
     assert_eq!(spy.resolved.load(Ordering::Acquire), 1);
     assert_eq!(spy.destroyed.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn tracked_presenter_host_forwards_global_barriers() {
+    use gantry_host_api::execution::{GlobalBarrier, MemoryAccess, SyncStages};
+
+    let mock = gantry_host_api::mock::MockHost::new();
+    let mut features = *mock.features();
+    features.global_barriers = true;
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let host: Arc<dyn HostGpu> = Arc::new(CountingMockHost {
+        inner: mock,
+        features_override: Some(features),
+        device_memory_budget_override: None,
+        memory_budget_usage_override: None,
+        wait_idle_calls: Arc::new(AtomicUsize::new(0)),
+        events: Arc::clone(&events),
+        dropped: Arc::new(AtomicBool::new(false)),
+    });
+    let tracked = TrackedPresenterHost {
+        inner: Arc::new(SessionHostGpu::new(host)),
+        dropped: Arc::new(AtomicBool::new(false)),
+    };
+    assert!(tracked.features().global_barriers);
+
+    let cmd = tracked
+        .create_command_list(gantry_host_api::command::CommandListKind::Graphics)
+        .expect("cmd list");
+    let barrier = GlobalBarrier::new(
+        SyncStages::COPY,
+        MemoryAccess::COPY_WRITE,
+        SyncStages::COPY,
+        MemoryAccess::COPY_WRITE,
+    );
+    assert_eq!(tracked.global_barriers(cmd, &[barrier]), Ok(()));
+    assert!(events.lock().unwrap().contains(&"global_barriers"));
+    assert!(tracked.inner.shutdown());
+}
+
+/// The presenter only ever sees `TrackedPresenterHost`, which reports the inner host's features.
+/// A `HostGpu` method it does not forward gets the trait's refusing default, so it must forward
+/// every method `SessionHostGpu` implements, used by the presenter today or not.
+#[test]
+fn tracked_presenter_host_forwards_every_method_of_the_session_host() {
+    fn methods(source: &str, implementation: &str) -> std::collections::BTreeSet<String> {
+        let body = source
+            .split_once(implementation)
+            .expect("implementation")
+            .1
+            .replace('\r', "");
+        // The impl block ends at the first closing brace in column one.
+        let body = body.split("\n}\n").next().expect("end of the impl");
+        body.lines()
+            .filter_map(|line| {
+                let line = line.strip_prefix("    ")?;
+                let line = line.strip_prefix("unsafe ").unwrap_or(line);
+                let name = line.strip_prefix("fn ")?;
+                name.split(['(', '<']).next().map(str::to_string)
+            })
+            .collect()
+    }
+    let session = methods(
+        include_str!("../../../../nyxia-d3d12/src/session_host/host_gpu_impl.rs"),
+        "impl HostGpu for SessionHostGpu",
+    );
+    let wrapper = methods(
+        include_str!("../context.rs"),
+        "impl HostGpu for TrackedPresenterHost",
+    );
+    for known in [
+        "features",
+        "global_barriers",
+        "import_host_buffer",
+        "submit",
+    ] {
+        assert!(session.contains(known), "parser lost `{known}`");
+    }
+    let missing: Vec<_> = session.difference(&wrapper).collect();
+    assert!(
+        missing.is_empty(),
+        "TrackedPresenterHost does not forward {missing:?}"
+    );
 }
 
 #[test]

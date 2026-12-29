@@ -215,8 +215,13 @@ impl NativeSwapchainPresenter {
             {
                 match self.get_or_create_swapchain_view(&mut inner, acquired.texture, dst_fmt) {
                     Ok(view) => Some(view),
-                    Err(_) => {
-                        self.mark_overlay_work_failed(&mut inner, prepared_overlays.take());
+                    Err(err) => {
+                        self.mark_overlay_work_failed(
+                            &mut inner,
+                            prepared_overlays.take(),
+                            "swapchain view",
+                            &err,
+                        );
                         None
                     }
                 }
@@ -236,9 +241,14 @@ impl NativeSwapchainPresenter {
                 None,
             ) {
                 Ok(()) => Ok(()),
-                Err(RecordError::Overlay(_)) => {
+                Err(RecordError::Overlay(err)) => {
                     let _ = self.host.reset_command_list(cmd_list);
-                    self.mark_overlay_work_failed(&mut inner, prepared_overlays.take());
+                    self.mark_overlay_work_failed(
+                        &mut inner,
+                        prepared_overlays.take(),
+                        "record",
+                        &err,
+                    );
                     self.record_direct_copy(
                         cmd_list,
                         None,
@@ -273,9 +283,14 @@ impl NativeSwapchainPresenter {
                 prepared_overlays.as_ref(),
             ) {
                 Ok(()) => Ok(()),
-                Err(RecordError::Overlay(_)) => {
+                Err(RecordError::Overlay(err)) => {
                     let _ = self.host.reset_command_list(cmd_list);
-                    self.mark_overlay_work_failed(&mut inner, prepared_overlays.take());
+                    self.mark_overlay_work_failed(
+                        &mut inner,
+                        prepared_overlays.take(),
+                        "record",
+                        &err,
+                    );
                     self.record_clear_and_overlays(cmd_list, acquired.texture, dst_view, None)
                         .map_err(RecordError::into_gpu_error)
                 }
@@ -522,8 +537,13 @@ impl NativeSwapchainPresenter {
             {
                 match self.get_or_create_swapchain_view(&mut inner, acquired.texture, dst_fmt) {
                     Ok(view) => Some(view),
-                    Err(_) => {
-                        self.mark_overlay_work_failed(&mut inner, prepared_overlays.take());
+                    Err(err) => {
+                        self.mark_overlay_work_failed(
+                            &mut inner,
+                            prepared_overlays.take(),
+                            "swapchain view",
+                            &err,
+                        );
                         retained_copied = false;
                         None
                     }
@@ -550,9 +570,14 @@ impl NativeSwapchainPresenter {
                 direct_retained,
             ) {
                 Ok(()) => Ok(()),
-                Err(RecordError::Overlay(_)) => {
+                Err(RecordError::Overlay(err)) => {
                     let _ = self.host.reset_command_list(cmd_list);
-                    self.mark_overlay_work_failed(&mut inner, prepared_overlays.take());
+                    self.mark_overlay_work_failed(
+                        &mut inner,
+                        prepared_overlays.take(),
+                        "record",
+                        &err,
+                    );
                     retained_copied = false;
                     self.record_direct_copy(
                         cmd_list,
@@ -600,9 +625,14 @@ impl NativeSwapchainPresenter {
                 retained_target,
             ) {
                 Ok(()) => Ok(()),
-                Err(RecordError::Overlay(_)) => {
+                Err(RecordError::Overlay(err)) => {
                     let _ = self.host.reset_command_list(cmd_list);
-                    self.mark_overlay_work_failed(&mut inner, prepared_overlays.take());
+                    self.mark_overlay_work_failed(
+                        &mut inner,
+                        prepared_overlays.take(),
+                        "record",
+                        &err,
+                    );
                     retained_copied = false;
                     self.record_blit(cmd_list, ts_slot, &prepared_blit, None, None)
                         .map_err(RecordError::into_gpu_error)
@@ -697,10 +727,11 @@ impl NativeSwapchainPresenter {
         &self,
         inner: &mut PresenterInner,
         prepared: Option<PreparedMeshOverlayFrame>,
+        stage: &str,
+        err: &GpuError,
     ) {
         self.discard_prepared_overlay_work(inner, prepared);
-        self.overlay_mesh_compositor_ready
-            .store(false, Ordering::Release);
+        self.overlay_failed(stage, err);
     }
 
     fn commit_prepared_overlay_work(

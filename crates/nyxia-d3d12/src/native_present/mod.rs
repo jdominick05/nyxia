@@ -25,7 +25,7 @@ use gantry_host_api::resource::{Format, ResourceState};
 use gantry_host_api::swapchain::SwapchainInfo;
 #[cfg(doc)]
 use gantry_host_api::swapchain::{PresentMode, SurfaceTarget, SwapchainDesc};
-use gantry_host_api::{HostGpu, SwapchainId, TextureId, TextureViewId};
+use gantry_host_api::{GpuError, HostGpu, SwapchainId, TextureId, TextureViewId};
 
 mod mesh_overlay;
 mod present;
@@ -46,6 +46,14 @@ pub(crate) use shaders::{overlay_mesh_fragment_spirv, overlay_mesh_vertex_spirv}
 #[allow(unused_imports)]
 pub(crate) use swapchain::timestamp_delta_to_ms;
 use swapchain::{NO_GPU_FRAME_MS_BITS, PresenterCmdRing, TimestampQueryRing};
+
+/// The one line that says why the GPU overlay compositor is off, with the error's kind.
+fn log_overlay_failure(stage: &str, err: &GpuError) {
+    eprintln!(
+        "[nyxia-overlay] GPU overlay compositor off ({stage}): {err:?}; overlays are left out \
+         and no frame is read back for them"
+    );
+}
 
 /// Preferred swapchain image count (falls back to 2 if the surface caps `max_image_count` at 2).
 pub(super) const PREFERRED_IMAGE_COUNT: u32 = 3;
@@ -192,6 +200,7 @@ pub struct NativeSwapchainPresenter {
     overlay_mesh_staging: Mutex<Option<OverlayMeshFrame>>,
     overlay_atlas_queue: Mutex<Vec<OverlayAtlasUpdate>>,
     overlay_mesh_compositor_ready: AtomicBool,
+    overlay_failure_logged: AtomicBool,
     resize_pending: AtomicBool,
     pending_extent: AtomicU64,
     last_gpu_frame_ms_bits: AtomicU32,
@@ -202,10 +211,20 @@ impl NativeSwapchainPresenter {
     /// ready to blend overlays directly onto presented swapchain frames.
     ///
     /// Lock-free and non-blocking; clears automatically to `false` on any overlay pipeline or
-    /// upload error so the UI gate falls back cleanly to egui readback.
+    /// upload error, after which the UI leaves the overlays out. It never reads frames back for
+    /// them.
     #[must_use]
     pub fn overlay_compositor_ready(&self) -> bool {
         self.overlay_mesh_compositor_ready.load(Ordering::Acquire)
+    }
+
+    /// Switch the compositor off and log why, once per presenter.
+    fn overlay_failed(&self, stage: &str, err: &GpuError) {
+        self.overlay_mesh_compositor_ready
+            .store(false, Ordering::Release);
+        if !self.overlay_failure_logged.swap(true, Ordering::AcqRel) {
+            log_overlay_failure(stage, err);
+        }
     }
 
     /// Return the latest asynchronously measured GPU presentation pass duration in milliseconds,
