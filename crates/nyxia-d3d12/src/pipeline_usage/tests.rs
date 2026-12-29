@@ -908,13 +908,14 @@ fn blocked_pool(fx: &UsageFx) -> Blocked {
             queue_capacity: 64,
         },
     );
+    let blocked = Blocked { pool, gate };
     let blocker = Arc::new(fx.compute(BLOCKER));
     assert_eq!(
-        pool.enqueue(0, PrewarmTarget::Compute(blocker)),
+        blocked.pool.enqueue(0, PrewarmTarget::Compute(blocker)),
         EnqueueOutcome::Queued
     );
     entered_rx.recv_timeout(TIMEOUT).expect("worker parked");
-    Blocked { pool, gate }
+    blocked
 }
 
 fn drain_order(pool: &PipelinePrewarmPool) -> Vec<String> {

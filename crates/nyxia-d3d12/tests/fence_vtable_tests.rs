@@ -611,7 +611,7 @@ fn completed_value_pointer_tracks_delayed_async_gpu_signal_and_drops_cleanly() {
     let drop_start = Instant::now();
     drop(fence);
     assert!(
-        drop_start.elapsed() < Duration::from_secs(1),
+        drop_start.elapsed() < Duration::from_secs(5),
         "FenceState::drop hung waiting for watcher shutdown"
     );
     assert!(

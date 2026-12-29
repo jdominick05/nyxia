@@ -15,6 +15,7 @@ pub mod physical;
 pub mod stubs;
 pub mod surface;
 pub mod sync;
+pub mod test_wait;
 pub mod thread;
 pub mod watch;
 

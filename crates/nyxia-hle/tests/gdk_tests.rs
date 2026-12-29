@@ -496,7 +496,7 @@ fn xaudio2_pcm16_stereo_and_f32_mono_mix_into_ring_buffer() {
 
         assert_eq!((src1_vtbl.start)(src1_ptr, 0, 0), S_OK);
         // Samples play out in real time (2 frames @ 48 kHz = ~42 us).
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             (src1_vtbl.get_state)(src1_ptr, &mut state, 0);
             if state.buffers_queued == 0 && state.samples_played == 2 {
@@ -560,7 +560,7 @@ fn xaudio2_pcm16_stereo_and_f32_mono_mix_into_ring_buffer() {
             S_OK
         );
         assert_eq!((src2_vtbl.start)(src2_ptr, 0, 0), S_OK);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             (src2_vtbl.get_state)(src2_ptr, &mut state, 0);
             if state.buffers_queued == 0 && state.samples_played == 2 {

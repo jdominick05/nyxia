@@ -188,6 +188,9 @@ fn cold_compute_prewarm_auto_on_empty_journal_coalesces_with_demand() {
     let rs = new_root_signature(Arc::clone(&dyn_host), rs_id, Vec::new(), Vec::new());
 
     let gate = Gate::new();
+    // Declared after `dev` so a failed assertion unblocks the prewarm worker before
+    // `DeviceState::drop` joins it.
+    let _release_on_unwind = gate.release_guard();
     let (entered_tx, entered_rx) = mpsc::channel::<u32>();
     let entered_tx = Mutex::new(entered_tx);
     let hook_gate = Arc::clone(&gate);

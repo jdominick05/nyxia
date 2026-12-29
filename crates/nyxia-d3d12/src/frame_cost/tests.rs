@@ -1165,9 +1165,11 @@ fn waiting_for_the_presenter_lock_is_charged_to_present_lock() {
             presenter.represent_last_frame().expect("represent");
         })
     };
-    entered_rx
-        .recv()
-        .expect("worker entered present holding presenter lock");
+    nyxia_os::test_wait::recv_timeout(
+        &entered_rx,
+        nyxia_os::test_wait::DEFAULT_TIMEOUT,
+        "worker entered present holding presenter lock",
+    );
     stub.present_delay_ms.store(0, Ordering::Release);
     {
         let _present = scope(Category::Present);

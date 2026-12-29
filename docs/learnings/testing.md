@@ -23,6 +23,7 @@ Verified against `main` (`.github/workflows/`, `tools/`, `crates/nyxia-app/`, `c
   - GDK globals (`RUNTIME_INIT_REFS`, `TASK_QUEUES`, `PROCESS_TASK_QUEUE`, `ERROR_REPORTING`) are process-wide; restore state cleanly in tests that mutate them.
   - `OnceLock` env vars (`NYXIA_TRACE_D3D12`, `NYXIA_MAX_SPIRV_WORDS`, `NYXIA_UPLOAD_FORCE_FULL_FLUSH`) and `nobc_fssm.rs` diagnostic dedupers cannot be reset mid-process; test pure helpers or spawn a child process.
 - **`session_host.rs` mock IDs.** `CountingMockHost` returns the same handle ID on every create; lifecycle-counting tests need sequenced IDs and a failure flag.
+- **Bounded test synchronization (`nyxia_os::test_wait`).** Never park a worker thread or `std::thread::scope` peer on an unbounded `Barrier::wait`, `Condvar::wait`, `recv()`, or spin loop when a pool `Drop` or `thread::scope` will join it on panic unwind; use `BoundedBarrier` (`abort_guard()`), `BoundedGate` (`release_guard()`), `recv_timeout`, or `wait_until` so failures exit within seconds instead of hanging.
 
 ## Visual Regression Gate & `nyxia-app` GUI / Bench
 
