@@ -10,8 +10,9 @@ use std::sync::{Arc, Mutex};
 use gantry_host_api::HostGpu;
 use gantry_host_api::mock::MockHost;
 use nyxia_d3d12::com::{
-    E_INVALIDARG, E_NOTIMPL, E_POINTER, GUID, IID_ID3D12DEVICE11, IID_ID3D12RESOURCE, IUnknownVtbl,
-    S_FALSE, S_OK,
+    E_INVALIDARG, E_NOTIMPL, E_POINTER, GUID, IID_ID3D12DEVICE_CHILD, IID_ID3D12DEVICE11,
+    IID_ID3D12OBJECT, IID_ID3D12PAGEABLE, IID_ID3D12RESOURCE, IID_IUNKNOWN, IUnknownVtbl, S_FALSE,
+    S_OK,
 };
 use nyxia_d3d12::trace::guid_to_bytes;
 use nyxia_d3d12::types::{
@@ -30,8 +31,8 @@ const GPU_FLAGS: u32 =
 /// What a word that the short caller never passed might hold.
 const JUNK: usize = 0x0BAD_0BAD_0BAD_0BA8;
 const SENTINEL: usize = 0x5EED_5EED_5EED_5EED;
-/// Whether the host can say what a pointer may be used for. Without that, a bad pointer is the
-/// guest's own fault, so no test hands one in.
+/// Whether the host can say what a pointer may be used for. Without that, every short call is
+/// refused, and no test hands in a bad pointer that the long shape would read.
 const HOST_PROBES: bool = cfg!(any(windows, target_os = "linux"));
 static READ_ONLY_OUT: [usize; 1] = [SENTINEL];
 
@@ -162,6 +163,9 @@ fn short(device: *mut c_void, riid: &GUID, out: usize, untouched: &mut usize) ->
 
 #[test]
 fn the_short_shape_creates_the_texture() {
+    if !HOST_PROBES {
+        return;
+    }
     with_device(|device, allocator| {
         let mut out: *mut c_void = std::ptr::null_mut();
         let mut untouched = SENTINEL;
@@ -184,6 +188,32 @@ fn the_short_shape_creates_the_texture() {
             release(out);
         }
         assert_eq!(desc, target_desc());
+    });
+}
+
+#[test]
+fn a_short_call_with_any_resource_interface_id_is_short() {
+    if !HOST_PROBES {
+        return;
+    }
+    with_device(|device, allocator| {
+        let riids = [
+            IID_IUNKNOWN,
+            IID_ID3D12OBJECT,
+            IID_ID3D12DEVICE_CHILD,
+            IID_ID3D12PAGEABLE,
+        ];
+        for riid in &riids {
+            let mut out: *mut c_void = std::ptr::null_mut();
+            let mut untouched = SENTINEL;
+            let out_word = std::ptr::from_mut(&mut out) as usize;
+            assert_eq!(short(device, riid, out_word, &mut untouched), S_OK);
+            assert!(!out.is_null());
+            assert_eq!(untouched, SENTINEL, "argument 11 was never passed");
+            // SAFETY: the creation succeeded, so `out` is live.
+            unsafe { release(out) };
+        }
+        assert_eq!(allocator.taken.lock().unwrap().len(), riids.len());
     });
 }
 
@@ -236,15 +266,21 @@ fn the_long_shape_behaves_as_before() {
         assert_eq!(long(0, 1, 0, out_word), E_INVALIDARG);
         assert_eq!(long(0, 1, formats.as_ptr() as usize, out_word), E_NOTIMPL);
 
-        // A protected session: something readable that is not the resource IID, or nothing
-        // readable at all. Neither turns the call into the short shape.
+        // A protected session: something readable that is not a resource IID, or nothing
+        // readable at all. Neither turns the call into the short shape. Where the host cannot
+        // say which it is, the call is refused and nothing is written.
         let session = std::ptr::from_ref(&IID_ID3D12DEVICE11) as usize;
-        let unmapped = if HOST_PROBES { 0x10 } else { session };
-        for session in [session, unmapped] {
+        for session in [session, 0x10] {
             out = std::ptr::dangling_mut();
             let out_word = std::ptr::from_mut(&mut out) as usize;
-            assert_eq!(long(session, 0, 0, out_word), E_NOTIMPL, "{session:#x}");
-            assert!(out.is_null());
+            let hr = long(session, 0, 0, out_word);
+            if HOST_PROBES {
+                assert_eq!(hr, E_NOTIMPL, "{session:#x}");
+                assert!(out.is_null());
+            } else {
+                assert_eq!(hr, E_POINTER, "{session:#x}");
+                assert_eq!(out, std::ptr::dangling_mut());
+            }
         }
         assert_eq!(allocator.taken.lock().unwrap().len(), 1);
     });
