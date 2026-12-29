@@ -29,6 +29,7 @@ pub use discovery::{
     format_xbox_cmdlist_pre_heaps_slot_trace, snapshot_xbox_cmdlist_ext_slot_stats,
 };
 
+pub(crate) use discovery::capture_caller_address;
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(super) use discovery::{
     XboxCmdlistExtThisClass, XboxCmdlistExtTraceArgs, claim_xbox_cmdlist_ext_slot_once,
