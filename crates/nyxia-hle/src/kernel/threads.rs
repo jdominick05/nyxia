@@ -59,36 +59,139 @@ pub(crate) const fn effective_guest_thread_stack_size(requested: usize) -> usize
 
 /// Guest static TLS for a long-lived host worker that calls guest code but must not keep its
 /// [`KernelContext`] alive between jobs. A thread without it has no swap frame, and
-/// [`crate::tls_bridge::call_guest`] then runs the guest on the host's TLS table. Drop
-/// dispatches `DLL_THREAD_DETACH` if the context still exists, before the static TLS goes.
+/// [`crate::tls_bridge::call_guest`] then runs the guest on the host's TLS table.
+///
+/// The worker calls [`Self::follow`] before a job and [`Self::release`] after it. Drop
+/// dispatches `DLL_THREAD_DETACH` if it is still owed and the context still exists, before the
+/// static TLS goes. A context that ended while the worker was idle has already sent
+/// `DLL_PROCESS_DETACH` and unmapped its images, so there is nothing left to tell, as with a
+/// thread that is still running at `ExitProcess`.
 pub(crate) struct DetachedWorkerTls {
     ctx: Weak<KernelContext>,
-    _tls_guard: Option<GuestStaticTlsGuard>,
+    owes_detach: bool,
+    _tls_guard: GuestStaticTlsGuard,
 }
 
 impl DetachedWorkerTls {
-    pub(crate) fn attach(ctx: &Arc<KernelContext>) -> Self {
+    /// `None` if the static TLS cannot be set up. Nothing is sent then.
+    fn attach(ctx: &Arc<KernelContext>) -> Option<Self> {
         let _kernel_guard = KernelContext::enter(ctx);
-        let tls_guard = ctx.modules().enter_guest_static_tls().ok();
+        let tls_guard = worker_static_tls(ctx)?;
         ctx.modules().sync_active_guest_static_tls();
-        // SAFETY: `notify_thread_tls(true)` runs after entering KernelContext and static TLS.
-        unsafe { ctx.modules().notify_thread_tls(true) };
-        Self {
+        notify_worker_thread(ctx, true);
+        Some(Self {
             ctx: Arc::downgrade(ctx),
+            owes_detach: true,
             _tls_guard: tls_guard,
+        })
+    }
+
+    /// The `Weak` pins the allocation, so no later context can have this address.
+    fn is_for(&self, ctx: &Arc<KernelContext>) -> bool {
+        std::ptr::eq(self.ctx.as_ptr(), Arc::as_ptr(ctx))
+    }
+
+    /// Attach the thread in `slot` to `ctx`, leaving any other context first. A failed
+    /// attach leaves `slot` empty, and the next call tries again.
+    pub(crate) fn follow(slot: &mut Option<Self>, ctx: &Arc<KernelContext>) {
+        match slot {
+            // Modules may have been loaded since.
+            Some(current) if current.is_for(ctx) => ctx.modules().sync_active_guest_static_tls(),
+            _ => {
+                // The old static TLS goes before the new one is set up.
+                *slot = None;
+                *slot = Self::attach(ctx);
+            }
         }
+    }
+
+    /// Give up a job's reference to its context. If it is the last one the context ends
+    /// here, so the thread detaches first, and keeps its static TLS while the modules unload.
+    pub(crate) fn release(slot: &mut Option<Self>, ctx: Arc<KernelContext>) {
+        let ending = Arc::strong_count(&ctx) == 1
+            && slot.as_ref().is_some_and(|current| current.is_for(&ctx));
+        if ending && let Some(current) = slot {
+            current.detach(&ctx);
+        }
+        drop(ctx);
+        if ending {
+            *slot = None;
+        }
+    }
+
+    fn detach(&mut self, ctx: &Arc<KernelContext>) {
+        if !std::mem::take(&mut self.owes_detach) {
+            return;
+        }
+        let _kernel_guard = KernelContext::enter(ctx);
+        ctx.modules().sync_active_guest_static_tls();
+        notify_worker_thread(ctx, false);
     }
 }
 
 impl Drop for DetachedWorkerTls {
     fn drop(&mut self) {
-        let Some(ctx) = self.ctx.upgrade() else {
-            return;
-        };
-        let _kernel_guard = KernelContext::enter(&ctx);
-        ctx.modules().sync_active_guest_static_tls();
-        // SAFETY: `notify_thread_tls(false)` runs while KernelContext and static TLS are active.
-        unsafe { ctx.modules().notify_thread_tls(false) };
+        if let Some(ctx) = self.ctx.upgrade() {
+            self.detach(&ctx);
+        }
+    }
+}
+
+fn worker_static_tls(ctx: &Arc<KernelContext>) -> Option<GuestStaticTlsGuard> {
+    #[cfg(test)]
+    if worker_tls_probe::take_failure(Arc::as_ptr(ctx)) {
+        return None;
+    }
+    ctx.modules().enter_guest_static_tls().ok()
+}
+
+/// The caller has entered `ctx` and holds its static TLS.
+fn notify_worker_thread(ctx: &Arc<KernelContext>, attach: bool) {
+    #[cfg(test)]
+    worker_tls_probe::record(Arc::as_ptr(ctx), attach);
+    // SAFETY: the caller entered KernelContext and static TLS.
+    unsafe { ctx.modules().notify_thread_tls(attach) };
+}
+
+/// What detached workers sent to which context, and set-ups that a test makes fail.
+#[cfg(test)]
+pub(crate) mod worker_tls_probe {
+    use super::KernelContext;
+    use std::sync::Mutex;
+
+    static SENT: Mutex<Vec<(usize, bool)>> = Mutex::new(Vec::new());
+    static FAILING: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+    pub(super) fn record(ctx: *const KernelContext, attach: bool) {
+        let mut sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
+        sent.push((ctx as usize, attach));
+    }
+
+    pub(super) fn take_failure(ctx: *const KernelContext) -> bool {
+        let mut failing = FAILING.lock().unwrap_or_else(|e| e.into_inner());
+        let found = failing.iter().position(|&entry| entry == ctx as usize);
+        found.map(|index| failing.remove(index)).is_some()
+    }
+
+    /// Make the next static TLS set-up for `ctx` fail.
+    pub(crate) fn fail_next_set_up(ctx: *const KernelContext) {
+        let mut failing = FAILING.lock().unwrap_or_else(|e| e.into_inner());
+        failing.push(ctx as usize);
+    }
+
+    /// Where the log ends now, for [`sent_to`].
+    pub(crate) fn mark() -> usize {
+        SENT.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// The notifications for `ctx` since `mark`, `true` for an attach. The caller has held
+    /// a `Weak` or an `Arc` since before `mark`, so that no other context has this address.
+    pub(crate) fn sent_to(mark: usize, ctx: *const KernelContext) -> Vec<bool> {
+        let sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
+        let of_ctx = sent[mark..]
+            .iter()
+            .filter(|(entry, _)| *entry == ctx as usize);
+        of_ctx.map(|&(_, attach)| attach).collect()
     }
 }
 

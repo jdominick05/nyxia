@@ -440,8 +440,8 @@ impl DStorageQueueObject {
         }
 
         // Fences and other COM objects are called from this thread, so it needs the guest's
-        // static TLS like every other worker. Attached with the first batch that has a
-        // context and kept for the life of the thread.
+        // static TLS like every other worker. It stays attached to the context of the last
+        // batch that had one.
         let mut guest_tls: Option<DetachedWorkerTls> = None;
 
         loop {
@@ -461,12 +461,9 @@ impl DStorageQueueObject {
             let Some(batch) = batch else {
                 break;
             };
-            if let Some(ctx) = batch.parent_ctx.as_ref() {
-                match guest_tls {
-                    // Modules may have been loaded since.
-                    Some(_) => ctx.modules().sync_active_guest_static_tls(),
-                    None => guest_tls = Some(DetachedWorkerTls::attach(ctx)),
-                }
+            let parent_ctx = batch.parent_ctx.clone();
+            if let Some(ctx) = parent_ctx.as_ref() {
+                DetachedWorkerTls::follow(&mut guest_tls, ctx);
             }
             let op_count = batch.op_count;
             let mut running_guard = BatchRunningGuard {
@@ -475,6 +472,10 @@ impl DStorageQueueObject {
                 active: true,
             };
             execute_submitted_batch(batch, &shared.error_state);
+            // Before the batch counts as done: an idle worker holds no context.
+            if let Some(ctx) = parent_ctx {
+                DetachedWorkerTls::release(&mut guest_tls, ctx);
+            }
             // Explicitly complete before releasing `running_guard` (which also handles unwinds).
             running_guard.active = false;
             shared.inflight_ops.fetch_sub(op_count, Ordering::AcqRel);

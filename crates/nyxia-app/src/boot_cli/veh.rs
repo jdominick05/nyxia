@@ -542,6 +542,7 @@ pub(super) mod veh {
     use std::mem::{offset_of, size_of};
     use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
+    use nyxia_hle::seh::lookup_module_base_for_pc_for_exception;
     use nyxia_hle::{LoadedImage, diag_elapsed_ms, init_diag_clock, lookup_module_base_for_pc};
 
     static VEH_ACTIVE_TIDS: super::veh_sibling::VehActiveTidTable =
@@ -965,7 +966,7 @@ pub(super) mod veh {
     }
 
     #[inline(never)]
-    unsafe fn emit_stack_scan(rsp: usize) {
+    unsafe fn emit_stack_scan(rsp: usize, module_at: fn(usize) -> Option<usize>) {
         let host_base = VEH_HOST_IMAGE_BASE.load(Ordering::Acquire);
         let host_size = VEH_HOST_IMAGE_SIZE.load(Ordering::Acquire);
         let mut scan_buf = [0u8; super::veh_sibling::STACK_SCAN_BUF_LEN];
@@ -976,14 +977,14 @@ pub(super) mod veh {
             host_size,
             // SAFETY: `try_read_u64_safe` validates each 8-byte read with `VirtualQuery`.
             |slot_addr| unsafe { try_read_u64_safe(slot_addr) },
-            lookup_module_base_for_pc,
+            module_at,
         );
         // SAFETY: `scan_buf[..len]` is valid formatted output on the stack.
         unsafe { write_stderr(&scan_buf[..len]) };
     }
 
     #[inline(never)]
-    unsafe fn emit_sibling_thread_snapshots() {
+    unsafe fn emit_sibling_thread_snapshots(module_at: fn(usize) -> Option<usize>) {
         use super::veh_sibling::{
             BoundedSnapshotCounter, MAX_SIBLING_THREADS, SIBLING_LINE_BUF_LEN,
             SIBLING_STACK_SCAN_QWORDS, build_snapshot, format_snapshot,
@@ -1057,12 +1058,8 @@ pub(super) mod veh {
                 // `SuspendedThreadGuard` is already dropped here so the sibling thread has resumed
                 // before module-span resolution or stderr output.
                 if let Some((rip, qwords_read)) = captured
-                    && let Some(snapshot) = build_snapshot(
-                        tid,
-                        rip,
-                        &raw_stack[..qwords_read],
-                        lookup_module_base_for_pc,
-                    )
+                    && let Some(snapshot) =
+                        build_snapshot(tid, rip, &raw_stack[..qwords_read], module_at)
                 {
                     let len = format_snapshot(&snapshot, &mut line_buf);
                     // SAFETY: `line_buf[..len]` is valid formatted output on the stack.
@@ -1091,18 +1088,46 @@ pub(super) mod veh {
         if record_ptr.is_null() || ctx_ptr.is_null() {
             return EXCEPTION_CONTINUE_SEARCH;
         }
-        // SAFETY: Both pointers were verified non-null above.
-        let (record, ctx) = unsafe { (&*record_ptr, &*ctx_ptr) };
+        // SAFETY: `record_ptr` was verified non-null above.
+        if fault_name(unsafe { (*record_ptr).exception_code }).is_none() {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        // Windows may call this with the guest's TLS table installed, where a thread local of
+        // ours would read and write the title's. The guard installs the host's until the
+        // handler returns. It takes no lock and allocates nothing. On a thread without a swap
+        // frame it can switch nothing and only says whether the host's table can be taken to be
+        // installed, which it can once the slot 0 bridge is up.
+        let host_tls = nyxia_hle::tls_bridge::HostTlsEntryGuard::enter_for_host();
+        // SAFETY: the same pointers that Windows passed to this handler.
+        unsafe { report_fault(exception_info, host_tls.host_tls_usable()) }
+    }
+
+    /// The report of [`diagnostic_veh_handler`]. With `host_tls_usable` false the guest's TLS
+    /// table may still be installed, and nothing that needs a thread local is done.
+    ///
+    /// # Safety
+    ///
+    /// `exception_info` points to the `EXCEPTION_POINTERS` of a fault, with both members set.
+    unsafe fn report_fault(exception_info: *mut ExceptionPointers, host_tls_usable: bool) -> i32 {
+        // SAFETY: the caller passes valid pointers.
+        let (record, ctx) = unsafe {
+            (
+                &*(*exception_info).exception_record,
+                &*(*exception_info).context_record,
+            )
+        };
         let code = record.exception_code;
         let Some(name) = fault_name(code) else {
             return EXCEPTION_CONTINUE_SEARCH;
         };
-        // Windows may call this with the guest's TLS table installed, where a thread local of
-        // ours would read and write the title's. The guard installs the host's until the
-        // handler returns. It works without a swap frame and in a stack overflow.
-        let host_tls = nyxia_hle::tls_bridge::HostTlsEntryGuard::enter_for_host();
+        // The full lookup falls back to a lock, and std locks use a thread local.
+        let module_at: fn(usize) -> Option<usize> = if host_tls_usable {
+            lookup_module_base_for_pc
+        } else {
+            lookup_module_base_for_pc_for_exception
+        };
         let rip = ctx.rip as usize;
-        let module_base = lookup_module_base_for_pc(rip);
+        let module_base = module_at(rip);
         if module_base.is_none() && (!is_fatal_host_fault(code) || !try_claim_host_fault_log_slot())
         {
             return EXCEPTION_CONTINUE_SEARCH;
@@ -1221,7 +1246,7 @@ pub(super) mod veh {
             let len = super::veh_sibling::format_fault_context(
                 tid,
                 // A thread local.
-                if host_tls.host_tls_usable() {
+                if host_tls_usable {
                     nyxia_os::current_thread_id()
                 } else {
                     0
@@ -1271,7 +1296,10 @@ pub(super) mod veh {
                 unsafe { write_stderr(&meta_buf[..len]) };
             }
 
-            let shadow_len = {
+            // The query takes std locks.
+            let shadow_len = if !host_tls_usable {
+                0
+            } else {
                 let mut cursor = Cursor::new(&mut meta_buf[..]);
                 if num_params >= 2 {
                     super::veh_sibling::write_shadow_va_status(
@@ -1338,7 +1366,7 @@ pub(super) mod veh {
             if code != EXCEPTION_STACK_OVERFLOW && allow_mem_reads {
                 // SAFETY: `try_read_u64_safe` validates the 8-byte read with `VirtualQuery`.
                 if let Some(ret0) = unsafe { try_read_u64_safe(ctx.rsp as usize) }
-                    && lookup_module_base_for_pc(ret0 as usize).is_none()
+                    && module_at(ret0 as usize).is_none()
                     && super::compute_host_rva(ret0 as usize, host_base, host_size).is_none()
                 {
                     let ret0_mbi = query_mbi(ret0 as usize);
@@ -1357,12 +1385,12 @@ pub(super) mod veh {
 
         if allow_mem_reads {
             // SAFETY: Stack scan validates every qword address via `VirtualQuery` before reading.
-            unsafe { emit_stack_scan(ctx.rsp as usize) };
+            unsafe { emit_stack_scan(ctx.rsp as usize, module_at) };
         }
         if module_base.is_some() && super::veh_sibling::try_claim_dump() {
             // SAFETY: Bounded to `MAX_SIBLING_DUMPS` dumps per session, skips the faulting thread,
             // resumes each sibling before resolving spans or writing stderr, and uses stack buffers only.
-            unsafe { emit_sibling_thread_snapshots() };
+            unsafe { emit_sibling_thread_snapshots(module_at) };
         }
 
         EXCEPTION_CONTINUE_SEARCH
@@ -1558,6 +1586,38 @@ pub(super) mod veh {
                 None,
                 "a thread local of ours was used on the title's static TLS"
             );
+        }
+
+        #[test]
+        fn a_report_without_host_tls_takes_no_lock() {
+            let held = nyxia_hle::seh::hold_module_spans_for_test();
+            let (done, finished) = std::sync::mpsc::channel();
+            let reporter = std::thread::spawn(move || {
+                // The faulting address is in no module, where the full lookup goes on to its
+                // lock. A breakpoint outside the guest ends there, without taking a slot of
+                // the host fault log, which another test counts.
+                let code = [0u8; 16];
+                // SAFETY: both are plain data, for which zero is a valid value.
+                let (mut record, mut context): (ExceptionRecord, Win64Context) =
+                    unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
+                record.exception_code = EXCEPTION_BREAKPOINT;
+                context.rip = code.as_ptr() as u64;
+                let mut pointers = ExceptionPointers {
+                    exception_record: &raw mut record,
+                    context_record: &raw mut context,
+                };
+                // SAFETY: `pointers` and what it points to outlive the call.
+                let verdict = unsafe { report_fault(&raw mut pointers, false) };
+                done.send(verdict).unwrap();
+            });
+
+            let verdict = finished
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .expect("the report waited for a lock");
+
+            assert_eq!(verdict, EXCEPTION_CONTINUE_SEARCH);
+            drop(held);
+            reporter.join().unwrap();
         }
     }
 }
