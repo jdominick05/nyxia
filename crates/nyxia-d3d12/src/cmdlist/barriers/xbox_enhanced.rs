@@ -75,7 +75,23 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_74(
 }
 }
 
-fn trace_xbox_ext_slot_status(slot: u32, this_label: &'static str, detail: &str, hr: HRESULT) {
+/// `detail` runs only when a line is printed: these calls sit on the per-barrier path.
+fn trace_xbox_ext_slot_status(
+    slot: u32,
+    this_label: &'static str,
+    detail: impl FnOnce() -> String,
+    hr: HRESULT,
+) {
+    trace_xbox_ext_slot_status_with(d3d12_trace_enabled(), slot, this_label, detail, hr);
+}
+
+fn trace_xbox_ext_slot_status_with(
+    enabled: bool,
+    slot: u32,
+    this_label: &'static str,
+    detail: impl FnOnce() -> String,
+    hr: HRESULT,
+) {
     static FIRST_HIT_MASK: AtomicU64 = AtomicU64::new(0);
     static REFUSAL_COUNTS: [AtomicU64; 5] = [
         AtomicU64::new(0),
@@ -84,7 +100,7 @@ fn trace_xbox_ext_slot_status(slot: u32, this_label: &'static str, detail: &str,
         AtomicU64::new(0),
         AtomicU64::new(0),
     ];
-    if !d3d12_trace_enabled() {
+    if !enabled {
         return;
     }
     let idx = match slot {
@@ -104,7 +120,8 @@ fn trace_xbox_ext_slot_status(slot: u32, this_label: &'static str, detail: &str,
         return;
     }
     eprintln!(
-        "[nyxia-d3d12] ID3D12GraphicsCommandListX.ext_slot[{slot}] (this={this_label}{detail}) -> hr={}",
+        "[nyxia-d3d12] ID3D12GraphicsCommandListX.ext_slot[{slot}] (this={this_label}{}) -> hr={}",
+        detail(),
         crate::trace::format_hr(hr)
     );
 }
@@ -123,7 +140,7 @@ fn record_xbox_bop_write(
         } else {
             "unregistered"
         };
-        trace_xbox_ext_slot_status(slot, label, "", E_INVALIDARG);
+        trace_xbox_ext_slot_status(slot, label, String::new, E_INVALIDARG);
         return E_INVALIDARG;
     }
     let align = if is_64 { 8u64 } else { 4u64 };
@@ -131,7 +148,7 @@ fn record_xbox_bop_write(
         trace_xbox_ext_slot_status(
             slot,
             "live",
-            &format!(", addr=invalid, flags={flags:#010x}"),
+            || format!(", addr=invalid, flags={flags:#010x}"),
             E_INVALIDARG,
         );
         return E_INVALIDARG;
@@ -158,7 +175,7 @@ fn record_xbox_bop_write(
             trace_xbox_ext_slot_status(
                 slot,
                 "live",
-                &format!(", state=closed, flags={flags:#010x}"),
+                || format!(", state=closed, flags={flags:#010x}"),
                 E_INVALIDARG,
             );
             return E_INVALIDARG;
@@ -168,7 +185,7 @@ fn record_xbox_bop_write(
     trace_xbox_ext_slot_status(
         slot,
         "live",
-        &format!(", width={}, flags={flags:#010x}", align * 8),
+        || format!(", width={}, flags={flags:#010x}", align * 8),
         S_OK,
     );
     S_OK
@@ -187,14 +204,14 @@ fn validate_xbox_value_wait(
         } else {
             "unregistered"
         };
-        trace_xbox_ext_slot_status(slot, label, "", E_INVALIDARG);
+        trace_xbox_ext_slot_status(slot, label, String::new, E_INVALIDARG);
         return E_INVALIDARG;
     }
     if address == 0 || !address.is_multiple_of(align) || usize::try_from(address).is_err() {
         trace_xbox_ext_slot_status(
             slot,
             "live",
-            &format!(", addr=invalid, flags={flags:#010x}"),
+            || format!(", addr=invalid, flags={flags:#010x}"),
             E_INVALIDARG,
         );
         return E_INVALIDARG;
@@ -202,7 +219,7 @@ fn validate_xbox_value_wait(
     trace_xbox_ext_slot_status(
         slot,
         "live",
-        &format!(", width={}, order=fifo, flags={flags:#010x}", align * 8),
+        || format!(", width={}, order=fifo, flags={flags:#010x}", align * 8),
         S_OK,
     );
     S_OK
@@ -227,7 +244,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
         } else {
             "unregistered"
         };
-        trace_xbox_ext_slot_status(146, label, "", E_INVALIDARG);
+        trace_xbox_ext_slot_status(146, label, String::new, E_INVALIDARG);
         return E_INVALIDARG;
     }
     let group_count = num_barrier_groups as u32;
@@ -236,7 +253,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
     }
     // SAFETY: Caller passes `group_count` valid `D3D12_BARRIER_GROUP` entries when accepted.
     let Some(groups) = (unsafe { ffi_array(p_barrier_groups as *const D3D12_BARRIER_GROUP, group_count, u32::MAX) }) else {
-        trace_xbox_ext_slot_status(146, "live", ", groups=invalid", E_INVALIDARG);
+        trace_xbox_ext_slot_status(146, "live", || ", groups=invalid".into(), E_INVALIDARG);
         return E_INVALIDARG;
     };
     // SAFETY: `is_active_cmdlist(this)` confirmed a live registered command list pointer.
@@ -258,7 +275,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
                 if g.num_barriers > 0 {
                     // SAFETY: Caller supplies `g.num_barriers` global barriers.
                     let Some(gs) = (unsafe { ffi_array(ptr, g.num_barriers, u32::MAX) }) else {
-                        trace_xbox_ext_slot_status(146, "live", ", global=invalid", E_INVALIDARG);
+                        trace_xbox_ext_slot_status(146, "live", || ", global=invalid".into(), E_INVALIDARG);
                         return E_INVALIDARG;
                     };
                     global_count = global_count.saturating_add(gs.len() as u32);
@@ -270,7 +287,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
                 if g.num_barriers > 0 {
                     // SAFETY: Caller supplies `g.num_barriers` texture barriers.
                     let Some(ts) = (unsafe { ffi_array(ptr, g.num_barriers, u32::MAX) }) else {
-                        trace_xbox_ext_slot_status(146, "live", ", texture=invalid", E_INVALIDARG);
+                        trace_xbox_ext_slot_status(146, "live", || ", texture=invalid".into(), E_INVALIDARG);
                         return E_INVALIDARG;
                     };
                     if ts.iter().any(|tb| {
@@ -289,7 +306,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
                 if g.num_barriers > 0 {
                     // SAFETY: Caller supplies `g.num_barriers` buffer barriers.
                     let Some(bs) = (unsafe { ffi_array(ptr, g.num_barriers, u32::MAX) }) else {
-                        trace_xbox_ext_slot_status(146, "live", ", buffer=invalid", E_INVALIDARG);
+                        trace_xbox_ext_slot_status(146, "live", || ", buffer=invalid".into(), E_INVALIDARG);
                         return E_INVALIDARG;
                     };
                     buffer_count = buffer_count.saturating_add(bs.len() as u32);
@@ -305,7 +322,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
         trace_xbox_ext_slot_status(
             146,
             "live",
-            &format!(", groups={group_count}, global={global_count}, skipped={skipped_count}"),
+            || format!(", groups={group_count}, global={global_count}, skipped={skipped_count}"),
             S_OK,
         );
         return S_OK;
@@ -473,7 +490,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
         trace_xbox_ext_slot_status(
             146,
             "live",
-            &format!(
+            || format!(
                 ", groups={group_count}, global={global_count}, tex={texture_count}, buf={buffer_count}, skipped={skipped_count}"
             ),
             S_OK,
@@ -764,11 +781,28 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
     trace_xbox_ext_slot_status(
         146,
         "live",
-        &format!(
+        || format!(
             ", groups={group_count}, global={global_count}, tex={texture_count}, buf={buffer_count}, skipped={skipped_count}"
         ),
         S_OK,
     );
     S_OK
 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xbox_ext_slot_trace_builds_text_only_for_a_printed_line() {
+        let unused = || -> String { panic!("detail built for a line that is not printed") };
+        trace_xbox_ext_slot_status_with(false, 146, "live", unused, S_OK);
+        trace_xbox_ext_slot_status_with(false, 71, "live", unused, E_INVALIDARG);
+        // After a slot's first line, later successes print nothing.
+        trace_xbox_ext_slot_status_with(true, 71, "live", String::new, S_OK);
+        trace_xbox_ext_slot_status_with(true, 71, "live", unused, S_OK);
+        // A slot without a line never builds one.
+        trace_xbox_ext_slot_status_with(true, 999, "live", unused, S_OK);
+    }
 }
