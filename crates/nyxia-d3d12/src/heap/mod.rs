@@ -1,5 +1,6 @@
 //! `ID3D12DescriptorHeap` COM object and device CPU/GPU descriptor handle tables.
 
+mod commit;
 mod descriptor_heap;
 mod encoding;
 mod memory_heap;

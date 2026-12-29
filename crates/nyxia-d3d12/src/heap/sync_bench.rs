@@ -355,13 +355,41 @@ impl Bench {
             let view = host
                 .create_texture_view(&TextureViewDesc::level_zero(texture, Format::R8G8B8A8Unorm))
                 .expect("view");
-            for descriptor in [
-                Descriptor::Texture(view),
-                Descriptor::Buffer(BufferView::raw(0x1000 + 256 * i as u64, 256)),
+            let address = 0x1000 + 256 * i as u64;
+            // Every fourth texture is a storage view of one slice.
+            let subresource = (i % 4 == 0).then_some(UavTextureSubresource {
+                base_mip: 0,
+                base_layer: 0,
+                layer_count: 1,
+            });
+            let buffer = BufferViewMeta {
+                slab_id: None,
+                slab_offset: 0,
+                size: 256,
+                stride: 0,
+                format: None,
+                is_uav: false,
+                is_rtas: false,
+                guest_va: address,
+                guest_host_bda: address,
+                currently_shadow: false,
+            };
+            for (descriptor, subresource, buffer) in [
+                (Descriptor::Texture(view), subresource, None),
+                (
+                    Descriptor::Buffer(BufferView::raw(address, 256)),
+                    None,
+                    Some(buffer),
+                ),
             ] {
                 tokens.push(
                     registry
-                        .intern_xbox_token(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, descriptor, None)
+                        .intern_xbox_token_with_meta(
+                            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                            descriptor,
+                            subresource,
+                            buffer,
+                        )
                         .expect("token"),
                 );
             }
