@@ -48,7 +48,7 @@ fn runs(tracked: &[Subpage]) -> Vec<&[Subpage]> {
 }
 
 /// Hash every sub-page of `run` and append what `keep(sub_page, hash)` returns. The hash is
-/// [`PAGE_HASH_UNTRACKED`] for a sub-page that cannot be read.
+/// `PAGE_HASH_UNTRACKED` for a sub-page that cannot be read.
 fn check_run(
     core: &ShadowArenaCore,
     guest_base: u64,
@@ -100,7 +100,7 @@ pub(super) fn modified_subpages(
 }
 
 /// `(start, end, hash)` of every sub-page of `subpages` (ascending), in ascending order, with
-/// [`PAGE_HASH_UNTRACKED`] for one that cannot be read.
+/// `PAGE_HASH_UNTRACKED` for one that cannot be read.
 pub(super) fn hashed_subpages(
     core: &ShadowArenaCore,
     guest_base: u64,

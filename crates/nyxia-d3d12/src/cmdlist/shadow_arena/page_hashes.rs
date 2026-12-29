@@ -14,7 +14,7 @@ fn untracked_block() -> Box<Block> {
     Box::new([PAGE_HASH_UNTRACKED; BLOCK_PAGES as usize])
 }
 
-/// Hashes of the slab pages `[first, end)`, [`PAGE_HASH_UNTRACKED`] where a page has none.
+/// Hashes of the slab pages `[first, end)`, `PAGE_HASH_UNTRACKED` where a page has none.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PageHashes {
     first: u64,
