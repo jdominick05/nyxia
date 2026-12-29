@@ -5,6 +5,7 @@ mod encoding;
 mod memory_heap;
 mod recent_set;
 mod registry;
+mod scan;
 mod storage;
 
 #[cfg(test)]

@@ -14,6 +14,7 @@ use crate::rt_control::tests::TimestampTestHost;
 fn enabled_session(gpu: bool) -> (Disable, MutexGuard<'static, ()>) {
     static TURN: Mutex<()> = Mutex::new(());
     let guard = TURN.lock().unwrap_or_else(|p| p.into_inner());
+    IN_TEST_SESSION.set(true);
     configure(1, gpu);
     // `Disable` drops first, while the turn is still held.
     (Disable, guard)
@@ -24,6 +25,7 @@ struct Disable;
 impl Drop for Disable {
     fn drop(&mut self) {
         configure(0, false);
+        IN_TEST_SESSION.set(false);
     }
 }
 
@@ -48,6 +50,15 @@ fn assert_adds_up(frame: &SlowFrame) {
         "parts {sum} of frame {} ms",
         frame.ms
     );
+}
+
+#[test]
+fn a_present_outside_the_test_session_does_not_move_its_frame() {
+    let _on = enabled_session(false);
+    let frame = current_frame();
+    // What a test of the queue or the swap chain does while this one runs.
+    std::thread::spawn(on_present).join().expect("present");
+    assert_eq!(current_frame(), frame);
 }
 
 #[test]
@@ -83,6 +94,29 @@ fn nested_scopes_are_exclusive_and_the_parts_add_up_to_the_frame() {
         "the nested scope is not counted twice"
     );
     assert!(frame.unexplained_ms >= 3.0, "{}", frame.unexplained_ms);
+}
+
+#[test]
+fn readback_is_counted_per_frame_with_its_reason() {
+    let _on = enabled_session(false);
+    let mut session = Session::new();
+    lock(readback_reason()).take();
+    assert!(close(&mut session).is_none());
+    {
+        let _present = scope(Category::Present);
+        let _readback = readback("screenshot_f12");
+        pause();
+    }
+    let frame = close(&mut session).expect("over the 1 ms limit");
+    assert_eq!(frame.readback, Some("screenshot_f12"));
+    assert!(ms(&frame, Category::Readback) >= 4.0);
+    assert!(format_slow_frame(&frame).contains("readback_reason=screenshot_f12"));
+    pause();
+    let next = close(&mut session).expect("over the 1 ms limit");
+    assert_eq!(next.readback, None, "the reason does not carry over");
+    let total = session.readback["screenshot_f12"];
+    assert_eq!(total.frames, 1);
+    assert!(total.ms >= 4.0);
 }
 
 #[test]
@@ -185,6 +219,29 @@ fn a_shadow_walk_is_charged_to_shadow_reconcile_and_not_left_unexplained() {
 }
 
 #[test]
+fn descriptor_scans_are_reported_for_the_frame_they_ran_in() {
+    let _on = enabled_session(false);
+    let mut session = Session::new();
+    close(&mut session);
+    add_descriptor_submission();
+    add_descriptor_scan(1000, Duration::from_millis(3), None);
+    add_descriptor_slot_results(3, 2, 1);
+    pause();
+    let frame = close(&mut session).expect("slow");
+    // Other tests may scan while accounting is on, so these are lower bounds.
+    let scans = frame.descriptors;
+    assert!(scans.submissions >= 1 && scans.slots >= 1000, "{scans:?}");
+    assert!(scans.ms >= 3.0 && scans.cpu_ms >= 3.0, "{scans:?}");
+    assert!(
+        scans.mirrored_slots >= 3 && scans.cleared_slots >= 2 && scans.left_slots >= 1,
+        "{scans:?}"
+    );
+    let line = format_slow_frame(&frame);
+    assert!(line.contains(" desc_submissions="), "{line}");
+    assert!(line.contains(" desc_scan_cpu_ms="), "{line}");
+}
+
+#[test]
 fn guest_waits_on_fence_events_are_gpu_waits() {
     let _on = enabled_session(false);
     let mut session = Session::new();
@@ -250,7 +307,7 @@ fn gpu_spans_are_reported_per_frame_and_queue_once_the_fence_passes() {
     let ids = [compute, graphics];
     let desc = SubmitDesc::new(&ids);
     timer
-        .submit(&*host, &desc, "compute", || host.submit(&desc))
+        .submit(&*host, &desc, "compute", |desc| host.submit(desc))
         .expect("submit");
 
     let pending = gpu::take_frame(frame, false);
@@ -327,7 +384,7 @@ fn gpu_query_slots_are_read_back_while_frames_are_fast_and_when_none_is_left() {
         let ids = [list];
         let desc = SubmitDesc::new(&ids);
         timer
-            .submit(&*host, &desc, "direct", || host.submit(&desc))
+            .submit(&*host, &desc, "direct", |desc| host.submit(desc))
             .expect("submit");
         timer.list_released(list, true);
         mock.complete_all_fences();
@@ -352,13 +409,14 @@ fn gpu_query_slots_are_read_back_while_frames_are_fast_and_when_none_is_left() {
 }
 
 #[test]
-fn failed_gpu_markers_and_passes_neither_lose_slots_nor_report_old_values() {
+fn failed_submissions_signals_and_passes_neither_lose_slots_nor_report_old_values() {
     let _on = enabled_session(true);
     configure(3_600_000, true);
     let mock = Arc::new(TimestampTestHost::new(true, 1_000_000_000));
     let host: Arc<dyn HostGpu> = Arc::clone(&mock) as Arc<dyn HostGpu>;
     let timer = GpuTimer::new(&host);
-    let run = |failing_markers: usize, pass_fails: bool| {
+    let dropped = gpu::dropped_spans();
+    let run = |submission_fails: bool, pass_fails: bool| {
         let list = host
             .create_command_list(CommandListKind::Graphics)
             .expect("list");
@@ -380,31 +438,35 @@ fn failed_gpu_markers_and_passes_neither_lose_slots_nor_report_old_values() {
         host.end_command_list(list).expect("end");
         let ids = [list];
         let desc = SubmitDesc::new(&ids);
-        // 1 fails the opening marker, 2 fails the closing one as well.
-        mock.fail_submits
-            .store(failing_markers.min(1), Ordering::Release);
-        timer
-            .submit(&*host, &desc, "direct", || {
-                mock.fail_submits
-                    .store(failing_markers.saturating_sub(1), Ordering::Release);
-                Ok(())
-            })
-            .expect("the guest submission itself succeeds");
-        assert_eq!(mock.fail_submits.load(Ordering::Acquire), 0);
+        let result = timer.submit(&*host, &desc, "direct", |desc| {
+            if submission_fails {
+                Err(GpuError::OutOfMemory)
+            } else {
+                host.submit(desc)
+            }
+        });
+        assert_eq!(result.is_err(), submission_fails);
         timer.list_released(list, true);
         mock.complete_all_fences();
     };
-    // Far more slots than the pool has, all through submissions whose markers fail.
-    for round in 0..80 {
-        run(2 - round % 2, false);
+    // Far more slots than the pool has, all through submissions that fail.
+    for _ in 0..80 {
+        run(true, false);
     }
-    run(0, false);
+    run(false, false);
     gpu::harvest_all();
+    assert_eq!(gpu::dropped_spans(), dropped);
     on_present();
     let frame = current_frame();
-    run(0, true);
+    run(false, true);
+    // The signal fails once; the next one covers the same submission.
+    mock.fail_submits.store(1, Ordering::Release);
+    gpu::harvest_all();
+    assert!(gpu::take_frame(frame, false).is_none(), "still unsignalled");
     gpu::harvest_all();
     let report = gpu::take_frame(frame, true).expect("flushed");
+    assert_eq!(report.submits, 1);
+    assert_eq!(report.incomplete, 0);
     // The dispatches are all timed, and the pass that failed to begin is left out.
     assert_eq!(report.spans, 500, "{report:?}");
     assert!(
@@ -412,4 +474,119 @@ fn failed_gpu_markers_and_passes_neither_lose_slots_nor_report_old_values() {
         "{report:?}"
     );
     timer.destroy(&*host);
+}
+
+#[test]
+fn markers_sit_inside_the_submission_and_are_reused_with_one_signal_per_frame() {
+    let _on = enabled_session(true);
+    configure(3_600_000, true);
+    let mock = Arc::new(TimestampTestHost::new(true, 1_000_000_000));
+    let host: Arc<dyn HostGpu> = Arc::clone(&mock) as Arc<dyn HostGpu>;
+    let timer = GpuTimer::new(&host);
+    let guest = host
+        .create_command_list(CommandListKind::Compute)
+        .expect("list");
+    timer.list_created(guest, CommandListKind::Compute);
+    let ids = [guest];
+    let frames = 8;
+    let per_frame = 5;
+    for _ in 0..frames {
+        for _ in 0..per_frame {
+            host.reset_command_list(guest).expect("reset");
+            host.begin_command_list(guest).expect("begin");
+            host.end_command_list(guest).expect("end");
+            let desc = SubmitDesc::new(&ids);
+            timer
+                .submit(&*host, &desc, "direct", |bracketed| {
+                    assert_eq!(bracketed.command_lists.len(), 3);
+                    assert_eq!(bracketed.command_lists[1], guest);
+                    assert_eq!((bracketed.wait, bracketed.signal), (desc.wait, desc.signal));
+                    assert!(timer.marker_state().1, "recording is not locked out");
+                    host.submit(bracketed)
+                })
+                .expect("submit");
+        }
+        gpu::harvest_all();
+        mock.complete_all_fences();
+    }
+    assert_eq!(
+        mock.signal_only_submits.load(Ordering::Relaxed),
+        frames,
+        "one extra submission per frame"
+    );
+    assert!(
+        timer.marker_state().0 <= 2 * per_frame * 2,
+        "lists are reused: {}",
+        timer.marker_state().0
+    );
+    timer.destroy(&*host);
+}
+
+#[test]
+fn translating_and_waiting_for_a_translation_are_kept_apart() {
+    use gantry_host_api::pipeline::ShaderStage;
+
+    use crate::shader::{ShaderBridgeError, ShaderCache, ShaderCompileOptions};
+
+    let _on = enabled_session(false);
+    let cache = Arc::new(ShaderCache::new());
+    const BLOB: &[u8] = b"not a shader";
+    let translate = |started: Option<std::sync::mpsc::Sender<()>>, cache: &ShaderCache| {
+        let _ = cache.get_or_compile_with_translator(
+            BLOB,
+            ShaderStage::Compute,
+            None,
+            ShaderCompileOptions::default(),
+            0,
+            |_| {
+                if let Some(started) = started {
+                    started.send(()).expect("listener");
+                    sleep(Duration::from_millis(60));
+                }
+                Err(ShaderBridgeError::Unsupported("test"))
+            },
+        );
+    };
+    let mut session = Session::new();
+    close(&mut session);
+    let (started, listening) = std::sync::mpsc::channel();
+    let leader = {
+        let cache = Arc::clone(&cache);
+        std::thread::spawn(move || {
+            IN_TEST_SESSION.set(true);
+            translate(Some(started), &cache);
+        })
+    };
+    listening.recv().expect("the leader is translating");
+    translate(None, &cache);
+    leader.join().expect("leader");
+    let frame = close(&mut session).expect("over the limit");
+    assert!(ms(&frame, Category::TranslateWait) >= 20.0);
+    assert_eq!(ms(&frame, Category::Translate), 0.0);
+    assert!(frame.other[Category::Translate as usize] >= 40.0);
+}
+
+#[test]
+fn a_frame_counts_the_lists_it_creates_and_begins_again() {
+    use gantry_host_api::HostGpu;
+    use gantry_host_api::command::{CommandListKind, SubmitDesc};
+
+    let _on = enabled_session(false);
+    let mut session = Session::new();
+    close(&mut session);
+    let host =
+        crate::SessionHostGpu::new(std::sync::Arc::new(gantry_host_api::mock::MockHost::new()));
+    let list = host
+        .create_command_list(CommandListKind::Graphics)
+        .expect("list");
+    host.begin_command_list(list).expect("begin");
+    host.end_command_list(list).expect("end");
+    host.submit(&SubmitDesc::new(&[list])).expect("submit");
+    host.begin_command_list(list).expect("begin again");
+    sleep(Duration::from_millis(5));
+
+    let frame = close(&mut session).expect("slow");
+    // Other tests create lists too while accounting is on.
+    assert!(frame.lists_created >= 1, "{}", frame.lists_created);
+    assert!(frame.lists_rebegun >= 1, "{}", frame.lists_rebegun);
 }

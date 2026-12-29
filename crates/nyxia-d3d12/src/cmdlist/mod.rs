@@ -4,6 +4,7 @@ mod barriers;
 mod copy;
 mod draws;
 mod indirect;
+pub(crate) mod null_view;
 mod queries;
 mod readback;
 mod recording;
@@ -99,15 +100,16 @@ pub(crate) use recording::COMPUTE_SEGMENT_MAX_DISPATCHES;
 pub(crate) use recording::recheck_loop3_late_writes;
 pub(crate) use recording::{Bindings, PendingTable, SkipTextures};
 pub(crate) use recording::{PendingBottomOfPipeWrite, PendingGuestUmaCopy, ReplayOp};
+pub use roots::{SameRootSignatureSets, snapshot_same_root_signature_sets};
 pub(crate) use shadow_arena::walk_shadow_arenas;
 pub use shadow_arena::{
     DEFAULT_SHADOW_INITIAL_FILL_TIMEOUT, MAX_OWNERSHIP_RANGES,
     MAX_RECORDED_MUTATING_SHADOW_SUBRANGE_BYTES, MAX_RECORDED_MUTATING_SHADOW_SUBRANGES,
-    MutatingShadowSubrange, OWNERSHIP_HASH_PAGE_BYTES, PromoteMode, RangeClassification,
-    RangeOwner, ResolvedShadowBuffer, ShadowArenaEnsureOutcome, ShadowArenaEntry, ShadowArenaOwner,
-    ShadowChunk, ShadowOwnershipTelemetry, ShadowRange, ShadowResolveError, ShadowVaOverride,
-    SlabOwnershipMap, SyntheticCanaryCheck, try_query_shadowed_guest_va,
-    verify_synthetic_canary_span,
+    MutatingShadowSubrange, OWNERSHIP_HASH_PAGE_BYTES, PageHashes, PromoteMode,
+    RangeClassification, RangeOwner, ResolvedShadowBuffer, ShadowArenaEnsureOutcome,
+    ShadowArenaEntry, ShadowArenaOwner, ShadowChunk, ShadowOwnershipTelemetry, ShadowRange,
+    ShadowResolveError, ShadowVaOverride, SlabOwnershipMap, SyntheticCanaryCheck,
+    try_query_shadowed_guest_va, verify_synthetic_canary_span,
 };
 pub use shadow_arena::{ShadowArenaWalk, ShadowOriginWalk};
 #[cfg(test)]
@@ -133,6 +135,7 @@ pub use vtable::{
     XBOX_CMDLIST_PRE_HEAPS_SLOT_COUNT, XBOX_CMDLIST_TAIL_BASE_SLOT, XBOX_CMDLIST_TAIL_SLOT_COUNT,
     XboxCmdlistTailVtbl, XboxGraphicsCommandListExtensionFn, XboxGraphicsCommandListVoidHintFn,
 };
+pub use xbox_slots::{DirectMeshDrawStats, snapshot_direct_mesh_draw_stats};
 pub use xbox_slots::{
     XboxExtSlotStat, format_xbox_cmdlist_ext_slot_summary, format_xbox_cmdlist_ext_slot_trace,
     format_xbox_cmdlist_pre_heaps_slot_trace, snapshot_xbox_cmdlist_ext_slot_stats,
@@ -618,9 +621,6 @@ fn replay_ops_timed(
         .then_some(shadow_arena)
         .flatten()
         .filter(|sa| sa.has_any());
-    if let Some(sa) = active_sa {
-        let _ = sa.reconcile_coherent_cpu_writes();
-    }
     let mut in_pass = false;
     let mut indirect_chunks: Vec<BufferId> = Vec::new();
     for (op_idx, op) in ops.iter().enumerate() {
@@ -1533,6 +1533,15 @@ impl CommandListState {
     pub(crate) fn ensure_empty_graphics_segment_for_test(&self) {
         let mut rec = self.recording.lock().unwrap_or_else(|p| p.into_inner());
         let _ = rec.ensure_segment_kind(&*self.host, CommandListKind::Graphics);
+    }
+
+    /// Whether the recorded work binds a VA table, through which it can reach any address.
+    pub(crate) fn binds_va_table(&self) -> bool {
+        self.recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .oldest_va_table_shadow_generation
+            .is_some()
     }
 
     /// Snapshot every unique shader-visible `CBV_SRV_UAV` [`HeapEntry`] referenced by this
@@ -2638,6 +2647,7 @@ unsafe extern "win64" fn cmd_close(this: *mut c_void) -> HRESULT {
         rec.record_err_for("FlushInlineUpload", Err(e));
     }
     rec.closed = true;
+    xbox_slots::probe_slot_args_on_close(this, &rec);
     if let Some(err) = rec.last_error.as_ref() {
         // Nothing is submitted during a quiet exit, so a list the closed session could not
         // close does no harm.

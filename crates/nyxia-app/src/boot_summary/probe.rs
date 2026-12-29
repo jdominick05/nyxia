@@ -35,6 +35,58 @@ pub(crate) struct FrameAtDumpSummary {
     pub(crate) dimensions: Option<[u32; 2]>,
 }
 
+/// Sets of the root signature already set, made over bound root arguments, per phase.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SameRootSignatureSetsSummary {
+    /// `SetComputeRootSignature`.
+    #[serde(default)]
+    pub(crate) compute: u64,
+    /// `SetGraphicsRootSignature`.
+    #[serde(default)]
+    pub(crate) graphics: u64,
+}
+
+impl SameRootSignatureSetsSummary {
+    /// Read the process-wide counters.
+    pub(crate) fn capture() -> Self {
+        let sets = nyxia_d3d12::cmdlist::snapshot_same_root_signature_sets();
+        Self {
+            compute: sets.compute,
+            graphics: sets.graphics,
+        }
+    }
+}
+
+/// What became of the direct `DispatchMesh` calls (Xbox command list slot 129).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DirectMeshDispatchSummary {
+    /// Mesh draws recorded on the host.
+    #[serde(default)]
+    pub(crate) recorded: u64,
+    /// Calls with a zero group count, which draw nothing.
+    #[serde(default)]
+    pub(crate) zero_groups: u64,
+    /// Mesh draws dropped for a pipeline or recording reason.
+    #[serde(default)]
+    pub(crate) skipped: u64,
+    /// Calls that did nothing: they did not look like a mesh draw, or exceeded a limit.
+    #[serde(default)]
+    pub(crate) refused: u64,
+}
+
+impl DirectMeshDispatchSummary {
+    /// Read the process-wide counters.
+    pub(crate) fn capture() -> Self {
+        let stats = nyxia_d3d12::cmdlist::snapshot_direct_mesh_draw_stats();
+        Self {
+            recorded: stats.recorded,
+            zero_groups: stats.zero_groups,
+            skipped: stats.skipped,
+            refused: stats.refused,
+        }
+    }
+}
+
 /// Deterministic, privacy-safe summary written by `--probe-summary-json <PATH>` (schema v1).
 ///
 /// Field declaration order is the JSON serialization order. The summary intentionally contains
@@ -112,10 +164,17 @@ pub(crate) struct BootProbeSummary {
     /// Per-action-kind `ExecuteIndirect` recorded and rejected counts observed during the probe.
     #[serde(default)]
     pub(crate) execute_indirect: ExecuteIndirectSummary,
+    /// Sets of the root signature already set that had root arguments to keep, since the process
+    /// started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) same_root_signature_sets: Option<SameRootSignatureSetsSummary>,
     /// Sanitized (`slot` + `calls` only) Xbox command-list discovery slot counts observed during
     /// the probe, sorted descending by `calls` then ascending by `slot`.
     #[serde(default)]
     pub(crate) xbox_cmdlist_ext_slots: Vec<XboxExtSlotSummary>,
+    /// Outcomes of the direct `DispatchMesh` calls since the process started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) direct_mesh_dispatch: Option<DirectMeshDispatchSummary>,
     /// DirectStorage completion-mechanism and BCPack telemetry observed during the probe.
     #[serde(default)]
     pub(crate) dstorage: DStorageSummary,
@@ -223,7 +282,9 @@ impl BootProbeSummary {
             upload_flush: UploadFlushSummary::default(),
             resource_memory_profile: ResourceMemoryProfileSummary::default(),
             execute_indirect: ExecuteIndirectSummary::default(),
+            same_root_signature_sets: None,
             xbox_cmdlist_ext_slots: Vec::new(),
+            direct_mesh_dispatch: None,
             dstorage: DStorageSummary::default(),
             pipeline_cache: None,
             shader_cache: None,

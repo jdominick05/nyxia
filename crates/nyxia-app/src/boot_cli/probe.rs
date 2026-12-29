@@ -10,8 +10,8 @@ use crate::boot_summary::{
     BootHleSummary, BootProbeStatus, BootProbeSummary, BootVerbosity, FssmShaderCompilationSummary,
     GpuRuntimeKind, HostResourcesSummary, PhaseTimersSummary, PipelineCacheSummary,
     ShaderCacheSummary, TimeToFirst3dSummary, TimeToFirst3dTracker, VkPipelineFeedbackSummary,
-    emit_rebar_telemetry_stderr, emit_wave67_telemetry_stderr, render_boot_probe_stdout,
-    write_summary_json,
+    emit_rebar_telemetry_stderr, emit_wave67_telemetry_stderr, emit_xbox_pre_heaps_slot_calls,
+    render_boot_probe_stdout, write_summary_json,
 };
 #[cfg(windows)]
 use crate::pipeline_cache::current_exe_amd_pipeline_cache_warning;
@@ -490,6 +490,9 @@ fn run_boot_probe_with_facts_and_dump_inner(
     if let Some(host) = &session_host {
         mem_ledger.attach_host(host);
     }
+    let checkpoint_stats = pipeline_cache_saver
+        .as_ref()
+        .and_then(PipelineCacheSaver::checkpoint_stats);
     let mut session_host_guard = SessionHostShutdownGuard {
         host: session_host,
         renderdoc_target_guard,
@@ -1228,6 +1231,9 @@ fn run_boot_probe_with_facts_and_dump_inner(
     {
         *shader_cache_outcome = Some(summary);
     }
+    if let (Some(stats), Some(summary)) = (checkpoint_stats, pipeline_cache_outcome.as_mut()) {
+        summary.checkpoints = Some(*stats.lock().unwrap_or_else(|p| p.into_inner()));
+    }
     let facts = BootProbeFacts {
         status,
         exit_code,
@@ -1385,7 +1391,13 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
                 upload_flush: facts.upload_flush,
                 resource_memory_profile: facts.resource_memory_profile,
                 execute_indirect: facts.execute_indirect,
+                same_root_signature_sets: Some(
+                    crate::boot_summary::SameRootSignatureSetsSummary::capture(),
+                ),
                 xbox_cmdlist_ext_slots: facts.xbox_cmdlist_ext_slots,
+                direct_mesh_dispatch: Some(
+                    crate::boot_summary::DirectMeshDispatchSummary::capture(),
+                ),
                 dstorage: facts.dstorage,
                 pipeline_cache: facts.pipeline_cache,
                 shader_cache: facts.shader_cache,
@@ -1417,6 +1429,7 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
             if let Some(path) = opts.summary_json {
                 write_summary_json(path, &summary)?;
             }
+            emit_xbox_pre_heaps_slot_calls(summary.gpu_milestones.xbox_pre_heaps_slot_calls);
             emit_wave67_telemetry_stderr(
                 &wave67_outcomes.stderr,
                 opts.d3d12_trace_enabled,
@@ -1494,7 +1507,11 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
             summary.upload_flush = wave67_outcomes.upload_flush;
             summary.resource_memory_profile = wave67_outcomes.resource_memory_profile;
             summary.execute_indirect = wave67_outcomes.execute_indirect;
+            summary.same_root_signature_sets =
+                Some(crate::boot_summary::SameRootSignatureSetsSummary::capture());
             summary.xbox_cmdlist_ext_slots = wave67_outcomes.xbox_cmdlist_ext_slots;
+            summary.direct_mesh_dispatch =
+                Some(crate::boot_summary::DirectMeshDispatchSummary::capture());
             summary.dstorage = wave67_outcomes.dstorage;
             summary.pipeline_cache = pipeline_cache_outcome;
             summary.shader_cache = shader_cache_outcome;
@@ -1544,6 +1561,7 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
                     path.display()
                 ));
             }
+            emit_xbox_pre_heaps_slot_calls(summary.gpu_milestones.xbox_pre_heaps_slot_calls);
             emit_wave67_telemetry_stderr(
                 &wave67_outcomes.stderr,
                 opts.d3d12_trace_enabled,
@@ -1803,6 +1821,7 @@ fn init_d3d12_runtime(
                 let mut saver =
                     PipelineCacheSaver::for_vk_host(cache_path.to_path_buf(), Arc::clone(&vk_host));
                 saver.set_init_info(cache_init_info);
+                saver.start_checkpoints(Arc::clone(&vk_host));
                 Ok((
                     Arc::clone(&vk_host) as Arc<dyn HostGpu>,
                     vk_host,

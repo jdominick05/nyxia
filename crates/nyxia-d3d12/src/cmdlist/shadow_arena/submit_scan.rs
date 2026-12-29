@@ -17,6 +17,7 @@ use super::deferred_scan::{
     MAX_INDIRECT_VA_SLABS_PER_DISPATCH, MAX_INDIRECT_WRITTEN_RANGES, read_task_buffer,
     resolve_va_write_logical_extent,
 };
+use super::extent_diag::ExtentSource;
 use super::owner::ShadowArenaOwner;
 use super::ownership::RangeClassification;
 use crate::cmdlist::ID3D12GraphicsCommandList;
@@ -129,8 +130,14 @@ pub(crate) unsafe fn run_submit_scans(
             continue;
         };
         let remaining = entry.chunk_remaining(target.slab_off);
-        let len = resolve_va_write_logical_extent(sa.buffer_addrs(), target.va)
-            .map_or(remaining, |r| r.min(remaining));
+        let known = resolve_va_write_logical_extent(sa.buffer_addrs(), target.va);
+        sa.note_write_extent(
+            ExtentSource::SubmitScan,
+            target.slab_id,
+            target.slab_off,
+            known,
+        );
+        let len = known.map_or(remaining, |r| r.min(remaining));
         let end = target.slab_off.saturating_add(len).min(entry.total_bytes);
         if target.slab_off >= end {
             continue;

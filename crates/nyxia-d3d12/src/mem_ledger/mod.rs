@@ -19,7 +19,7 @@ mod tests;
 
 pub use crate::cmdlist::{ShadowArenaWalk, ShadowOriginWalk};
 
-pub(crate) use self::baselines::{BaselineCounters, TrackedBytes};
+pub(crate) use self::baselines::{BaselineCounters, SpareBytes, TrackedBytes};
 pub use self::blobs::SpirvReleaseStats;
 pub(crate) use self::blobs::{BlobLedger, PendingBlobCharge, PrivateCopyCharge, SpirvCharge};
 pub(crate) use self::live::LiveObject;

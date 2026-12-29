@@ -46,6 +46,25 @@ fn frame_sink_first_frame_capture_is_opt_in_and_immutable() {
 }
 
 #[test]
+fn a_polled_frame_is_copied_only_when_it_is_new() {
+    let sink = Arc::new(FrameSink::new());
+    assert_eq!(sink.latest_frame_index(), None);
+    assert!(sink.latest_frame_if_newer(None).is_none());
+
+    sink.publish(sample_frame(3, [1, 2, 3, 255]));
+    assert_eq!(sink.latest_frame_index(), Some(3));
+    assert!(sink.latest_frame_if_newer(None).is_some());
+    assert!(sink.latest_frame_if_newer(Some(2)).is_some());
+    assert!(sink.latest_frame_if_newer(Some(3)).is_none());
+
+    let guard = sink.acquire_continuous_readback();
+    guard.set_reason("screenshot");
+    assert_eq!(sink.readback_reason(), "screenshot");
+    drop(guard);
+    assert_eq!(sink.readback_reason(), "first_frame_capture");
+}
+
+#[test]
 fn frame_has_nonblack_rgb_ignores_alpha_and_handles_odd_pixel_counts() {
     assert!(!frame_has_nonblack_rgb(&[]));
     assert!(!frame_has_nonblack_rgb(&[0, 0, 0, 0]));

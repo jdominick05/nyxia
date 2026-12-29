@@ -1,11 +1,13 @@
 //! Persistent Vulkan `VkPipelineCache` loading, atomic saving, and teardown guard helper.
 
+mod checkpoint;
 mod disk;
 mod load;
 mod saver;
 mod shader_cache;
 mod usage_journal;
 
+pub(crate) use self::checkpoint::CheckpointSummary;
 pub(crate) use self::disk::{
     DiskCacheSnapshot, clear_disk_caches, format_bytes_human, inspect_disk_caches,
 };

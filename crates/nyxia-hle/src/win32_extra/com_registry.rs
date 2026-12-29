@@ -2,7 +2,8 @@ use std::ffi::c_void;
 use std::sync::atomic::Ordering;
 
 use crate::gdk::{E_INVALIDARG, E_POINTER, S_OK};
-use crate::kernel::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, abi};
+use crate::guest_registry::{self, Answer};
+use crate::kernel::{ERROR_INVALID_PARAMETER, ERROR_SUCCESS, abi};
 
 use super::common::{GUID, NEXT_BCRYPT_ALG, REGDB_E_CLASSNOTREG, fill_random_bytes};
 
@@ -126,54 +127,174 @@ pub(super) unsafe extern "win64" fn win64_string_from_guid2(
 }
 }
 
-// --- advapi32.dll Registry Stubs ---
+// --- advapi32.dll registry ---
+//
+// Answers come from `guest_registry`, which is empty unless the host loaded a file.
+
+/// Shared body of the `RegOpenKey` family.
+///
+/// # Safety
+///
+/// `sub_key` is null or a NUL-terminated string; `result` is null or writable.
+unsafe fn reg_open(key: usize, sub_key: *const u8, wide: bool, result: *mut usize) -> i32 {
+    if result.is_null() {
+        return ERROR_INVALID_PARAMETER as i32;
+    }
+    // SAFETY: the caller's contract.
+    let sub_key = unsafe { guest_registry::guest_string(sub_key, wide) };
+    let (status, handle) = match guest_registry::open_key(key, &sub_key) {
+        Ok(handle) => (ERROR_SUCCESS, handle),
+        Err(status) => (status, 0),
+    };
+    // SAFETY: `result` is non-null and writable.
+    unsafe { result.write_unaligned(handle) };
+    status as i32
+}
 
 nyxia_guest_fn! {
 pub(super) unsafe extern "win64" fn win64_reg_open_key_w(
-    _h_key: usize,
-    _lp_sub_key: *const u16,
+    h_key: usize,
+    lp_sub_key: *const u16,
     phk_result: *mut usize,
 ) -> i32 {
-    if !phk_result.is_null() {
-        // SAFETY: non-null.
-        unsafe { *phk_result = 0 };
-    }
-    ERROR_FILE_NOT_FOUND as i32
+    // SAFETY: guest contract of `RegOpenKeyW`.
+    unsafe { reg_open(h_key, lp_sub_key.cast(), true, phk_result) }
 }
 }
 
 nyxia_guest_fn! {
-pub(super) unsafe extern "win64" fn win64_reg_query_value_ex_w(
-    _h_key: usize,
-    _lp_value_name: *const u16,
-    _lp_reserved: *const u32,
-    _lp_type: *mut u32,
-    _lp_data: *mut u8,
-    _lpcb_data: *mut u32,
+pub(super) unsafe extern "win64" fn win64_reg_open_key_a(
+    h_key: usize,
+    lp_sub_key: *const u8,
+    phk_result: *mut usize,
 ) -> i32 {
-    ERROR_FILE_NOT_FOUND as i32
-}
-}
-
-nyxia_guest_fn! {
-pub(super) unsafe extern "win64" fn win64_reg_close_key(_h_key: usize) -> i32 {
-    ERROR_SUCCESS as i32
+    // SAFETY: guest contract of `RegOpenKeyA`.
+    unsafe { reg_open(h_key, lp_sub_key, false, phk_result) }
 }
 }
 
 nyxia_guest_fn! {
 pub(super) unsafe extern "win64" fn win64_reg_open_key_ex_w(
-    _h_key: usize,
-    _lp_sub_key: *const u16,
+    h_key: usize,
+    lp_sub_key: *const u16,
     _ul_options: u32,
     _sam_desired: u32,
     phk_result: *mut usize,
 ) -> i32 {
-    if !phk_result.is_null() {
-        // SAFETY: non-null.
-        unsafe { *phk_result = 0 };
+    // SAFETY: guest contract of `RegOpenKeyExW`.
+    unsafe { reg_open(h_key, lp_sub_key.cast(), true, phk_result) }
+}
+}
+
+nyxia_guest_fn! {
+pub(super) unsafe extern "win64" fn win64_reg_open_key_ex_a(
+    h_key: usize,
+    lp_sub_key: *const u8,
+    _ul_options: u32,
+    _sam_desired: u32,
+    phk_result: *mut usize,
+) -> i32 {
+    // SAFETY: guest contract of `RegOpenKeyExA`.
+    unsafe { reg_open(h_key, lp_sub_key, false, phk_result) }
+}
+}
+
+/// Shared body of `RegQueryValueEx`.
+///
+/// # Safety
+///
+/// The guest contract of `RegQueryValueEx`.
+unsafe fn reg_query(
+    key: usize,
+    name: *const u8,
+    wide: bool,
+    reserved: *const u32,
+    answer: Answer,
+) -> i32 {
+    if !reserved.is_null() {
+        return ERROR_INVALID_PARAMETER as i32;
     }
-    ERROR_FILE_NOT_FOUND as i32
+    // SAFETY: the caller's contract.
+    unsafe {
+        let name = guest_registry::guest_string(name, wide);
+        guest_registry::query(key, &name, wide, answer) as i32
+    }
+}
+
+nyxia_guest_fn! {
+pub(super) unsafe extern "win64" fn win64_reg_query_value_ex_w(
+    h_key: usize,
+    lp_value_name: *const u16,
+    lp_reserved: *const u32,
+    lp_type: *mut u32,
+    lp_data: *mut u8,
+    lpcb_data: *mut u32,
+) -> i32 {
+    let answer = Answer { kind: lp_type, data: lp_data, size: lpcb_data };
+    // SAFETY: guest contract of `RegQueryValueExW`.
+    unsafe { reg_query(h_key, lp_value_name.cast(), true, lp_reserved, answer) }
+}
+}
+
+nyxia_guest_fn! {
+pub(super) unsafe extern "win64" fn win64_reg_query_value_ex_a(
+    h_key: usize,
+    lp_value_name: *const u8,
+    lp_reserved: *const u32,
+    lp_type: *mut u32,
+    lp_data: *mut u8,
+    lpcb_data: *mut u32,
+) -> i32 {
+    let answer = Answer { kind: lp_type, data: lp_data, size: lpcb_data };
+    // SAFETY: guest contract of `RegQueryValueExA`.
+    unsafe { reg_query(h_key, lp_value_name, false, lp_reserved, answer) }
+}
+}
+
+nyxia_guest_fn! {
+pub(super) unsafe extern "win64" fn win64_reg_get_value_w(
+    h_key: usize,
+    lp_sub_key: *const u16,
+    lp_value: *const u16,
+    dw_flags: u32,
+    pdw_type: *mut u32,
+    pv_data: *mut u8,
+    pcb_data: *mut u32,
+) -> i32 {
+    let answer = Answer { kind: pdw_type, data: pv_data, size: pcb_data };
+    // SAFETY: guest contract of `RegGetValueW`.
+    unsafe {
+        let sub_key = guest_registry::guest_string(lp_sub_key.cast(), true);
+        let name = guest_registry::guest_string(lp_value.cast(), true);
+        guest_registry::get(h_key, &sub_key, &name, dw_flags, true, answer) as i32
+    }
+}
+}
+
+nyxia_guest_fn! {
+pub(super) unsafe extern "win64" fn win64_reg_get_value_a(
+    h_key: usize,
+    lp_sub_key: *const u8,
+    lp_value: *const u8,
+    dw_flags: u32,
+    pdw_type: *mut u32,
+    pv_data: *mut u8,
+    pcb_data: *mut u32,
+) -> i32 {
+    let answer = Answer { kind: pdw_type, data: pv_data, size: pcb_data };
+    // SAFETY: guest contract of `RegGetValueA`.
+    unsafe {
+        let sub_key = guest_registry::guest_string(lp_sub_key, false);
+        let name = guest_registry::guest_string(lp_value, false);
+        guest_registry::get(h_key, &sub_key, &name, dw_flags, false, answer) as i32
+    }
+}
+}
+
+nyxia_guest_fn! {
+pub(super) unsafe extern "win64" fn win64_reg_close_key(h_key: usize) -> i32 {
+    guest_registry::close_key(h_key);
+    ERROR_SUCCESS as i32
 }
 }
 

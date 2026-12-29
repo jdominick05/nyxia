@@ -21,11 +21,12 @@ use super::runtime::{
     win64_xthread_set_time_sensitive,
 };
 use super::task_queue::{
-    XTaskQueuePort, lookup_queue, terminate_queue, win64_xtask_queue_close_handle,
-    win64_xtask_queue_create, win64_xtask_queue_create_composite, win64_xtask_queue_dispatch,
-    win64_xtask_queue_duplicate_handle, win64_xtask_queue_get_current_process_task_queue,
-    win64_xtask_queue_get_port, win64_xtask_queue_set_current_process_task_queue,
-    win64_xtask_queue_submit_callback, win64_xtask_queue_submit_delayed_callback,
+    XTaskQueuePort, host_queue_callback, lookup_queue, terminate_queue,
+    win64_xtask_queue_close_handle, win64_xtask_queue_create, win64_xtask_queue_create_composite,
+    win64_xtask_queue_dispatch, win64_xtask_queue_duplicate_handle,
+    win64_xtask_queue_get_current_process_task_queue, win64_xtask_queue_get_port,
+    win64_xtask_queue_set_current_process_task_queue, win64_xtask_queue_submit_callback,
+    win64_xtask_queue_submit_delayed_callback,
 };
 use crate::dstorage::E_NOTIMPL;
 
@@ -427,7 +428,7 @@ unsafe extern "win64" fn xasync_provider_run(
                 queue,
                 XTaskQueuePort::Work as u32,
                 block as *mut c_void,
-                Some(xasync_run_work_trampoline),
+                Some(host_queue_callback(xasync_run_work_trampoline)),
             )
         };
     }
@@ -525,7 +526,7 @@ unsafe extern "win64" fn xasync_provider_schedule(
                 XTaskQueuePort::Work as u32,
                 delay_ms,
                 block as *mut c_void,
-                Some(xasync_schedule_work_trampoline),
+                Some(host_queue_callback(xasync_schedule_work_trampoline)),
             )
         };
     }

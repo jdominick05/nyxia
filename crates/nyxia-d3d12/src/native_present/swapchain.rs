@@ -12,7 +12,7 @@ use gantry_host_api::{
     TextureId, TextureViewId,
 };
 
-use super::overlay::OverlayCompositorState;
+use super::mesh_overlay::OverlayMeshCompositorState;
 use super::{NativeSwapchainPresenter, PREFERRED_FORMAT, PREFERRED_IMAGE_COUNT, PresenterInner};
 
 pub(super) const PRESENTER_CMD_RING_SLOTS: usize = 3;
@@ -446,8 +446,14 @@ impl NativeSwapchainPresenter {
             }
         };
         let timestamps = TimestampQueryRing::try_new(&host);
-        let overlay = OverlayCompositorState::try_new(&host, info.format).ok();
-        let overlay_ready = overlay.is_some();
+        let mesh_overlay = match OverlayMeshCompositorState::try_new(&host, info.format) {
+            Ok(mesh_overlay) => Some(mesh_overlay),
+            Err(err) => {
+                super::log_overlay_failure("create", &err);
+                None
+            }
+        };
+        let overlay_ready = mesh_overlay.is_some();
 
         Ok(Self {
             host,
@@ -459,17 +465,15 @@ impl NativeSwapchainPresenter {
                 timestamps,
                 swapchain_views: Vec::new(),
                 blit: None,
-                overlay,
-                mesh_overlay: None,
+                mesh_overlay,
                 retained_frame: None,
                 last_retained_refresh: None,
                 needs_resize: false,
             }),
-            overlay_staging: Mutex::new(Vec::new()),
-            overlay_compositor_ready: AtomicBool::new(overlay_ready),
             overlay_mesh_staging: Mutex::new(None),
             overlay_atlas_queue: Mutex::new(Vec::new()),
             overlay_mesh_compositor_ready: AtomicBool::new(overlay_ready),
+            overlay_failure_logged: AtomicBool::new(!overlay_ready),
             resize_pending: AtomicBool::new(false),
             pending_extent: AtomicU64::new(0),
             last_gpu_frame_ms_bits: AtomicU32::new(NO_GPU_FRAME_MS_BITS),
@@ -531,9 +535,6 @@ impl NativeSwapchainPresenter {
     ) -> GpuResult<()> {
         let _ = self.host.wait_idle();
         self.harvest_completed_timestamps(inner);
-        if let Some(ref mut overlay) = inner.overlay {
-            overlay.force_reap_all_after_idle(&self.host);
-        }
         if let Some(ref mut mesh_overlay) = inner.mesh_overlay {
             mesh_overlay.force_reap_all_after_idle(&self.host);
         }
@@ -550,25 +551,21 @@ impl NativeSwapchainPresenter {
             if let Some(blit) = inner.blit.take() {
                 blit.destroy(&self.host);
             }
-            if let Some(old_overlay) = inner.overlay.take() {
-                old_overlay.destroy(&self.host);
-            }
-            let new_overlay = OverlayCompositorState::try_new(&self.host, new_info.format).ok();
-            let ready = new_overlay.is_some();
-            inner.overlay = new_overlay;
-            self.overlay_compositor_ready
-                .store(ready, Ordering::Release);
-            if let Some(ref mut mesh_overlay) = inner.mesh_overlay {
-                if mesh_overlay
-                    .recreate_pipeline_for_format(&self.host, new_info.format)
-                    .is_err()
-                {
-                    self.overlay_mesh_compositor_ready
-                        .store(false, Ordering::Release);
+            let rebuilt = match inner.mesh_overlay {
+                Some(ref mut mesh_overlay) => {
+                    mesh_overlay.recreate_pipeline_for_format(&self.host, new_info.format)
                 }
-            } else {
-                self.overlay_mesh_compositor_ready
-                    .store(ready, Ordering::Release);
+                None => OverlayMeshCompositorState::try_new(&self.host, new_info.format)
+                    .map(|mesh_overlay| inner.mesh_overlay = Some(mesh_overlay)),
+            };
+            match rebuilt {
+                Ok(()) => {
+                    self.overlay_mesh_compositor_ready
+                        .store(true, Ordering::Release);
+                    // A later failure is a new one, and is logged again.
+                    self.overlay_failure_logged.store(false, Ordering::Release);
+                }
+                Err(err) => self.overlay_failed("new swapchain format", &err),
             }
         }
         Ok(())

@@ -6,7 +6,8 @@ use egui::{
     Color32, ColorImage, CursorGrab, Image, Key, Margin, ScrollArea, ViewportBuilder,
     ViewportCommand, WindowLevel,
 };
-use nyxia_d3d12::dxgi::{FrameSink, PresentedFrame};
+use nyxia_d3d12::dxgi::FrameSink;
+use nyxia_d3d12::frame_cost;
 use nyxia_d3d12::fssm_emit_counters;
 use nyxia_d3d12::trace::snapshot_gpu_execution_milestones;
 use nyxia_os::{GamepadState, MAX_GAMEPAD_SLOTS};
@@ -28,6 +29,7 @@ use crate::perf_hud::{
 use crate::runtime::{LaunchSession, RuntimeState};
 use crate::theme::{self, ThemePalette};
 use crate::ui::{TitleWindowSession, open_external_https_url};
+use crate::unified_overlay::UnifiedOverlayInputs;
 use crate::upscale::{FrameCapMode, UpscalerBackend, UpscalerQuality};
 use crate::version;
 
@@ -374,9 +376,14 @@ pub fn show_launch_viewports(
                 win.last_frame_instant = Some(now);
                 win.last_frame_count = Some(frame_count);
             }
-            let latest = win.session.frame_sink.latest_frame();
-            if let Some(frame) = &latest
-                && win.last_frame_index != Some(frame.frame_index)
+            // The pixels are copied only when there is a new frame: an unchanged one is 33 MB at 4K.
+            let latest_index = win.session.frame_sink.latest_frame_index();
+            let copy_cost = (latest_index != win.last_frame_index)
+                .then(|| frame_cost::scope(frame_cost::Category::Readback));
+            if let Some(frame) = win
+                .session
+                .frame_sink
+                .latest_frame_if_newer(win.last_frame_index)
             {
                 win.last_frame_index = Some(frame.frame_index);
                 let img = ColorImage::from_rgba_unmultiplied(
@@ -394,6 +401,7 @@ pub fn show_launch_viewports(
                     }
                 }
             }
+            drop(copy_cost);
 
             let runtime_state = win
                 .session
@@ -565,7 +573,17 @@ pub fn show_launch_viewports(
                     }
                 });
 
-            // Translucent Shift+Tab in-game overlay
+            // Expire any stale corner toast before evaluating the native presentation gate.
+            let now = Instant::now();
+            if win
+                .game_window
+                .toast
+                .as_ref()
+                .is_some_and(|t| !t.is_active(now))
+            {
+                win.game_window.toast = None;
+            }
+
             let adapter_name = match &runtime_state {
                 RuntimeState::Running { adapter_name } => adapter_name.as_str(),
                 RuntimeState::Starting => "Starting...",
@@ -578,75 +596,300 @@ pub fn show_launch_viewports(
                 .bench_settings
                 .as_ref()
                 .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).active_page);
-            let overlay_params = OverlayParams {
-                session_id: win.session_id,
-                title_name: &win.session.title_name,
-                adapter_name,
-                fullscreen: win.game_window.fullscreen,
-                always_on_top: win.game_window.always_on_top,
-                preserve_aspect_ratio: env.game_window_cfg.preserve_aspect_ratio,
-                native_vulkan_present_enabled: env.game_window_cfg.native_vulkan_present,
-                show_compilation_indicator: env.game_window_cfg.show_compilation_indicator,
-                native_present_status: win.native_present_status,
-                mouse_capture_enabled: env.game_window_cfg.mouse_capture,
-                mouse_captured: win.game_window.mouse_captured,
-                mouse_release_shortcut: env.game_window_cfg.mouse_release_shortcut,
-                frame_cap_mode: *env.frame_cap_mode,
-                upscaler_backend: *env.upscaler_backend,
-                upscaler_quality: *env.upscaler_quality,
-                upscaler_sharpness: *env.upscaler_sharpness,
-                perf_level: env.game_window_cfg.perf_overlay,
-                audio_volume: if win.session.has_audio() {
-                    win.session.audio_volume()
-                } else {
-                    env.game_window_cfg.audio_volume
-                },
-                audio_muted: if win.session.has_audio() {
-                    win.session.is_audio_muted()
-                } else {
-                    env.game_window_cfg.audio_muted
-                },
-                has_audio: win.session.has_audio(),
-                can_pause: win.session.can_pause(),
-                is_paused: win.session.is_paused(),
-                hw_slots: env.hw_slots,
-                input_mapping: &env.game_window_cfg.input_mapping,
-                bench_active_page,
-                bench_report_running: win.bench_report_running,
-                bench_report_status: win.bench_report_status.as_ref(),
-                bench_report: win.bench_report.as_ref(),
-                open_issue_status: win.open_issue_status.as_ref(),
-                show_runtime_logs: win.show_runtime_logs,
-                logs_snapshot: &logs_snapshot,
+            let frame_stall = win
+                .startup_pipeline_tracker
+                .time_since_last_frame_advance(tracker_now);
+            let runtime_running_or_starting = matches!(
+                runtime_state,
+                RuntimeState::Starting | RuntimeState::Running { .. }
+            );
+            let make_gate = |win: &TitleWindowSession,
+                             cfg: &GameWindowConfig,
+                             pill_active: bool,
+                             toast_active: bool| {
+                evaluate_native_present_gate(&ReadbackGateInputs {
+                    has_native_presenter: win.session.has_native_presenter(),
+                    native_enabled_in_config: cfg.native_vulkan_present,
+                    capture_first_nonblack: win.session.captures_first_nonblack(),
+                    first_nonblack_seen,
+                    frames_presented: frame_count,
+                    startup_compiling_pipelines,
+                    runtime_is_running_or_starting: runtime_running_or_starting,
+                    overlay_open: win.game_window.overlay.open,
+                    perf_hud_visible: cfg.perf_overlay != crate::perf_hud::PerfOverlayLevel::Off,
+                    toast_active,
+                    compilation_indicator_active: pill_active,
+                    native_overlay_compositor_ready: win.session.overlay_compositor_ready(),
+                    screenshot_pending: win.pending_screenshot.is_some(),
+                    session_uses_cpu_upscaler: win.session.uses_cpu_upscaler(),
+                    fallback_reason: win.session.native_present_fallback(),
+                })
             };
-            let act = render_in_game_overlay(
-                vp_ctx,
-                palette,
-                &mut win.game_window.overlay,
-                &overlay_params,
-            );
-            apply_overlay_actions(
-                win,
-                act,
-                &mut env,
-                &mut outcome,
-                &mut take_screenshot_now,
-                &mut restart_title,
-                &mut return_to_library,
-            );
 
-            // Handle F12 / overlay screenshot action (one-shot readback when in zero-readback native mode)
-            let mut save_frame_now: Option<&PresentedFrame> = None;
-            let now = Instant::now();
+            let compilation_pill_pre = raw_pill.filter(|_| {
+                matches!(runtime_state, RuntimeState::Running { .. })
+                    && compilation_pill_visible(
+                        env.game_window_cfg.show_compilation_indicator,
+                        startup_screen_visible,
+                        raw_pill,
+                    )
+            });
+            let toast_active_pre = win
+                .game_window
+                .toast
+                .as_ref()
+                .is_some_and(|t| t.is_active(now));
+            let pre_gate = make_gate(
+                win,
+                env.game_window_cfg,
+                compilation_pill_pre.is_some(),
+                toast_active_pre,
+            );
+            // The window texture holds whatever was read back last. With the menu open and no
+            // game picture coming, that is an old frame, which must not show behind the menu.
+            if pre_gate.status == crate::native_surface::NativePresentStatus::MenuWithoutGameFrame
+                && win.texture.take().is_some()
+            {
+                vp_ctx.request_repaint();
+            }
+
+            // Attach the Win32 child surface if needed and query its current physical extent so
+            // the unified GPU overlay compositor tessellates in exact swapchain pixels.
+            let mut client_extent_pre: Option<(u32, u32)> = None;
+            if let Some(surface) = &mut win.native_surface {
+                if !surface.is_parent_attached() && !close_requested {
+                    let attach_title = format!("Nyxia — {}", win.session.title_name);
+                    if surface.attach_to_viewport_by_title(&attach_title, &claimed_parents) {
+                        if let Some(parent) = surface.parent_hwnd() {
+                            claimed_parents.push(parent);
+                        }
+                        win.last_surface_extent = None;
+                        win.last_surface_visible = None;
+                    }
+                }
+                let (cw, ch) = surface.parent_client_size();
+                if cw > 0 && ch > 0 {
+                    client_extent_pre = Some((cw, ch));
+                }
+            }
+            let native_overlay_extent =
+                client_extent_pre.or_else(|| win.session.native_swapchain_extent());
+
+            // Build F3 HUD snapshot once with the current presentation status label.
+            let build_perf_snap = |win: &mut TitleWindowSession,
+                                   perf_level: crate::perf_hud::PerfOverlayLevel,
+                                   status: crate::native_surface::NativePresentStatus| {
+                (perf_level != crate::perf_hud::PerfOverlayLevel::Off).then(|| {
+                    let detailed_or_dev = matches!(
+                        perf_level,
+                        crate::perf_hud::PerfOverlayLevel::Detailed
+                            | crate::perf_hud::PerfOverlayLevel::Developer
+                    );
+                    if detailed_or_dev {
+                        win.game_window.vram_cache.refresh_if_due(
+                            tracker_now,
+                            || win.session.memory_budget_usage(),
+                            || win.session.device_memory_budget(),
+                        );
+                    }
+                    let milestones = snapshot_gpu_execution_milestones()
+                        .saturating_sub(win.game_window.baseline_milestones);
+                    let fssm =
+                        fssm_counters_delta(fssm_emit_counters(), win.game_window.baseline_fssm);
+                    PerfHudSnapshot {
+                        fps: if win.game_window.frame_history.is_empty() {
+                            win.fps_ema
+                        } else {
+                            win.game_window.frame_history.fps()
+                        },
+                        frame_time_ms: win.game_window.frame_history.latest_ms(),
+                        one_percent_low_fps: win.game_window.frame_history.one_percent_low_fps(),
+                        cpu_frame_ms: (!win.game_window.frame_history.is_empty())
+                            .then_some(win.game_window.frame_history.mean_ms()),
+                        gpu_frame_ms: detailed_or_dev
+                            .then(|| win.session.gpu_frame_ms())
+                            .flatten(),
+                        gpu_util_pct: None,
+                        dedicated_vram: win.game_window.vram_cache.live_budget_usage(),
+                        device_memory_budget: win.game_window.vram_cache.device_memory_budget(),
+                        system_mem: if detailed_or_dev {
+                            query_memory_snapshot()
+                        } else {
+                            Default::default()
+                        },
+                        milestones,
+                        resources: res_stats,
+                        shader_cache: cache_stats,
+                        fssm_fallbacks: fssm,
+                        validation_errors: val_errs,
+                        guest_faults: if perf_level == crate::perf_hud::PerfOverlayLevel::Developer
+                        {
+                            win.session.guest_faults()
+                        } else {
+                            None
+                        },
+                        present_mode_label: status.label(),
+                        nyxia_sha: version::GIT_SHA,
+                        gantry_sha: version::GANTRY_GIT_SHA,
+                    }
+                })
+            };
+
+            let mut native_overlay_step = None;
+            let use_native_overlay = pre_gate.show_native_surface
+                && native_overlay_extent.is_some()
+                && win.session.overlay_compositor_ready();
+            let overlay_open_before = win.game_window.overlay.open;
+            let perf_level_before = env.game_window_cfg.perf_overlay;
+            let toast_count_before = win.game_window.toast.as_ref().map(|t| t.expires_at);
+
+            if use_native_overlay {
+                let (surf_w, surf_h) = native_overlay_extent.expect("checked Some above");
+                win.native_present_status = pre_gate.status;
+                let perf_snap =
+                    build_perf_snap(win, env.game_window_cfg.perf_overlay, pre_gate.status);
+                let overlay_params = OverlayParams {
+                    session_id: win.session_id,
+                    title_name: &win.session.title_name,
+                    adapter_name,
+                    fullscreen: win.game_window.fullscreen,
+                    always_on_top: win.game_window.always_on_top,
+                    preserve_aspect_ratio: env.game_window_cfg.preserve_aspect_ratio,
+                    native_vulkan_present_enabled: env.game_window_cfg.native_vulkan_present,
+                    show_compilation_indicator: env.game_window_cfg.show_compilation_indicator,
+                    native_present_status: pre_gate.status,
+                    mouse_capture_enabled: env.game_window_cfg.mouse_capture,
+                    mouse_captured: win.game_window.mouse_captured,
+                    mouse_release_shortcut: env.game_window_cfg.mouse_release_shortcut,
+                    frame_cap_mode: *env.frame_cap_mode,
+                    upscaler_backend: *env.upscaler_backend,
+                    upscaler_quality: *env.upscaler_quality,
+                    upscaler_sharpness: *env.upscaler_sharpness,
+                    perf_level: env.game_window_cfg.perf_overlay,
+                    audio_volume: if win.session.has_audio() {
+                        win.session.audio_volume()
+                    } else {
+                        env.game_window_cfg.audio_volume
+                    },
+                    audio_muted: if win.session.has_audio() {
+                        win.session.is_audio_muted()
+                    } else {
+                        env.game_window_cfg.audio_muted
+                    },
+                    has_audio: win.session.has_audio(),
+                    can_pause: win.session.can_pause(),
+                    is_paused: win.session.is_paused(),
+                    hw_slots: env.hw_slots,
+                    input_mapping: &env.game_window_cfg.input_mapping,
+                    bench_active_page,
+                    bench_report_running: win.bench_report_running,
+                    bench_report_status: win.bench_report_status.as_ref(),
+                    bench_report: win.bench_report.as_ref(),
+                    open_issue_status: win.open_issue_status.as_ref(),
+                    show_runtime_logs: win.show_runtime_logs,
+                    logs_snapshot: &logs_snapshot,
+                };
+                let toast_ref = win.game_window.toast.as_ref();
+                let mut step = win.unified_overlay.update(
+                    vp_ctx,
+                    UnifiedOverlayInputs {
+                        now: tracker_now,
+                        session_id: win.session_id,
+                        surface_w: surf_w,
+                        surface_h: surf_h,
+                        palette,
+                        overlay_state: &mut win.game_window.overlay,
+                        overlay_params: &overlay_params,
+                        perf_level: env.game_window_cfg.perf_overlay,
+                        frame_history: &win.game_window.frame_history,
+                        perf_snap: perf_snap.as_ref(),
+                        compilation_pill: compilation_pill_pre.as_ref(),
+                        frame_stall,
+                        toast: toast_ref,
+                    },
+                );
+                let act = std::mem::take(&mut step.action);
+                apply_overlay_actions(
+                    win,
+                    act,
+                    &mut env,
+                    &mut outcome,
+                    &mut take_screenshot_now,
+                    &mut restart_title,
+                    &mut return_to_library,
+                );
+                native_overlay_step = Some(step);
+            } else {
+                let overlay_params = OverlayParams {
+                    session_id: win.session_id,
+                    title_name: &win.session.title_name,
+                    adapter_name,
+                    fullscreen: win.game_window.fullscreen,
+                    always_on_top: win.game_window.always_on_top,
+                    preserve_aspect_ratio: env.game_window_cfg.preserve_aspect_ratio,
+                    native_vulkan_present_enabled: env.game_window_cfg.native_vulkan_present,
+                    show_compilation_indicator: env.game_window_cfg.show_compilation_indicator,
+                    native_present_status: win.native_present_status,
+                    mouse_capture_enabled: env.game_window_cfg.mouse_capture,
+                    mouse_captured: win.game_window.mouse_captured,
+                    mouse_release_shortcut: env.game_window_cfg.mouse_release_shortcut,
+                    frame_cap_mode: *env.frame_cap_mode,
+                    upscaler_backend: *env.upscaler_backend,
+                    upscaler_quality: *env.upscaler_quality,
+                    upscaler_sharpness: *env.upscaler_sharpness,
+                    perf_level: env.game_window_cfg.perf_overlay,
+                    audio_volume: if win.session.has_audio() {
+                        win.session.audio_volume()
+                    } else {
+                        env.game_window_cfg.audio_volume
+                    },
+                    audio_muted: if win.session.has_audio() {
+                        win.session.is_audio_muted()
+                    } else {
+                        env.game_window_cfg.audio_muted
+                    },
+                    has_audio: win.session.has_audio(),
+                    can_pause: win.session.can_pause(),
+                    is_paused: win.session.is_paused(),
+                    hw_slots: env.hw_slots,
+                    input_mapping: &env.game_window_cfg.input_mapping,
+                    bench_active_page,
+                    bench_report_running: win.bench_report_running,
+                    bench_report_status: win.bench_report_status.as_ref(),
+                    bench_report: win.bench_report.as_ref(),
+                    open_issue_status: win.open_issue_status.as_ref(),
+                    show_runtime_logs: win.show_runtime_logs,
+                    logs_snapshot: &logs_snapshot,
+                };
+                let act = render_in_game_overlay(
+                    vp_ctx,
+                    palette,
+                    &mut win.game_window.overlay,
+                    &overlay_params,
+                );
+                apply_overlay_actions(
+                    win,
+                    act,
+                    &mut env,
+                    &mut outcome,
+                    &mut take_screenshot_now,
+                    &mut restart_title,
+                    &mut return_to_library,
+                );
+            }
+
+            // Handle F12 / overlay screenshot action (one-shot readback when in zero-readback
+            // native mode; always captures the clean guest frame prior to overlay compositing).
+            let mut save_requested = false;
             if take_screenshot_now {
                 if win.readback_guard.is_none() {
                     // Continuous readback is currently off: arm temporary readback until a fresh frame arrives.
                     win.pending_screenshot = Some(PendingScreenshot {
-                        baseline_frame_index: latest.as_ref().map(|f| f.frame_index),
+                        baseline_frame_index: latest_index,
                         started_at: now,
                     });
-                } else if let Some(frame) = &latest {
-                    save_frame_now = Some(frame);
+                } else if latest_index.is_some() {
+                    save_requested = true;
                 } else {
                     win.game_window.toast = Some(ToastNotification::new(
                         "No frame available yet to capture",
@@ -655,10 +898,9 @@ pub fn show_launch_viewports(
                     ));
                 }
             } else if let Some(pending) = win.pending_screenshot {
-                let latest_idx = latest.as_ref().map(|f| f.frame_index);
-                if pending.is_ready(latest_idx) {
+                if pending.is_ready(latest_index) {
                     win.pending_screenshot = None;
-                    save_frame_now = latest.as_ref();
+                    save_requested = true;
                 } else if pending.is_timed_out(now) {
                     win.pending_screenshot = None;
                     win.game_window.toast = Some(ToastNotification::new(
@@ -668,7 +910,10 @@ pub fn show_launch_viewports(
                     ));
                 }
             }
-            if let Some(frame) = save_frame_now {
+            let save_frame_now = save_requested
+                .then(|| win.session.frame_sink.latest_frame())
+                .flatten();
+            if let Some(frame) = &save_frame_now {
                 let dir = resolve_screenshots_dir(env.game_window_cfg.screenshots_dir.as_deref());
                 let toast = match save_frame_screenshot_atomic(
                     &dir,
@@ -691,18 +936,8 @@ pub fn show_launch_viewports(
                 win.game_window.toast = Some(toast);
             }
 
-            // Render active corner toast notification
-            if let Some(toast) = &win.game_window.toast {
-                if toast.is_active(now) {
-                    render_toast(vp_ctx, win.session_id, palette, toast, now);
-                } else {
-                    win.game_window.toast = None;
-                }
-            }
-
-            // Re-evaluate compilation pill visibility after overlay actions, then evaluate the
-            // native presentation gate BEFORE rendering the F3 HUD or compilation pill so
-            // duplicate egui overlays are suppressed whenever the native surface will show.
+            // Re-evaluate compilation pill & native presentation gate after overlay actions and
+            // screenshot handling so any setting toggle or toast update takes effect immediately.
             let compilation_pill = raw_pill.filter(|_| {
                 matches!(runtime_state, RuntimeState::Running { .. })
                     && compilation_pill_visible(
@@ -713,50 +948,24 @@ pub fn show_launch_viewports(
             });
             let perf_level = env.game_window_cfg.perf_overlay;
             let toast_active = win.game_window.toast.as_ref().is_some_and(|t| t.is_active(now));
-            let gate = evaluate_native_present_gate(&ReadbackGateInputs {
-                has_native_presenter: win.session.has_native_presenter(),
-                native_enabled_in_config: env.game_window_cfg.native_vulkan_present,
-                capture_first_nonblack: win.session.captures_first_nonblack(),
-                first_nonblack_seen,
-                frames_presented: frame_count,
-                startup_compiling_pipelines,
-                runtime_is_running_or_starting: matches!(
-                    runtime_state,
-                    RuntimeState::Starting | RuntimeState::Running { .. }
-                ),
-                overlay_open: win.game_window.overlay.open,
-                perf_hud_visible: perf_level != crate::perf_hud::PerfOverlayLevel::Off,
+            let gate = make_gate(
+                win,
+                env.game_window_cfg,
+                compilation_pill.is_some(),
                 toast_active,
-                compilation_indicator_active: compilation_pill.is_some(),
-                native_overlay_compositor_ready: win.session.overlay_compositor_ready(),
-                screenshot_pending: win.pending_screenshot.is_some(),
-                session_uses_cpu_upscaler: win.session.uses_cpu_upscaler(),
-                fallback_reason: win.session.native_present_fallback(),
-            });
+            );
             win.native_present_status = gate.status;
-            if gate.hold_readback_guard && win.readback_guard.is_none() {
-                win.readback_guard = Some(win.session.frame_sink.acquire_continuous_readback());
-            } else if !gate.hold_readback_guard && win.readback_guard.is_some() {
+            if gate.hold_readback_guard {
+                let sink = &win.session.frame_sink;
+                win.readback_guard
+                    .get_or_insert_with(|| sink.acquire_continuous_readback())
+                    .set_reason(gate.status.readback_reason());
+            } else {
                 win.readback_guard = None;
             }
 
             // Keep Windows child presentation HWND synchronized in physical pixels.
-            let mut synced_surface_extent: Option<(u32, u32)> = None;
             if let Some(surface) = &mut win.native_surface {
-                if !surface.is_parent_attached()
-                    && !close_requested
-                    && !return_to_library
-                    && !restart_title
-                {
-                    let attach_title = format!("Nyxia — {}", win.session.title_name);
-                    if surface.attach_to_viewport_by_title(&attach_title, &claimed_parents) {
-                        if let Some(parent) = surface.parent_hwnd() {
-                            claimed_parents.push(parent);
-                        }
-                        win.last_surface_extent = None;
-                        win.last_surface_visible = None;
-                    }
-                }
                 let (client_w, client_h) = surface.parent_client_size();
                 let sync_plan = compute_surface_sync_plan(
                     client_w,
@@ -772,94 +981,53 @@ pub fn show_launch_viewports(
                 surface.apply_sync(sync_plan);
                 win.last_surface_extent = Some(sync_plan.resize_extent);
                 win.last_surface_visible = Some(sync_plan.show_window);
-                if sync_plan.resize_extent.0 > 0 && sync_plan.resize_extent.1 > 0 {
-                    synced_surface_extent = Some(sync_plan.resize_extent);
-                }
             }
 
-            // Build F3 HUD snapshot once with the up-to-date presentation status label.
-            let perf_snap = (perf_level != crate::perf_hud::PerfOverlayLevel::Off).then(|| {
-                let detailed_or_dev = matches!(
-                    perf_level,
-                    crate::perf_hud::PerfOverlayLevel::Detailed
-                        | crate::perf_hud::PerfOverlayLevel::Developer
-                );
-                if detailed_or_dev {
-                    win.game_window.vram_cache.refresh_if_due(
-                        tracker_now,
-                        || win.session.memory_budget_usage(),
-                        || win.session.device_memory_budget(),
-                    );
-                }
-                let milestones = snapshot_gpu_execution_milestones()
-                    .saturating_sub(win.game_window.baseline_milestones);
-                let fssm = fssm_counters_delta(fssm_emit_counters(), win.game_window.baseline_fssm);
-                PerfHudSnapshot {
-                    fps: if win.game_window.frame_history.is_empty() {
-                        win.fps_ema
-                    } else {
-                        win.game_window.frame_history.fps()
-                    },
-                    frame_time_ms: win.game_window.frame_history.latest_ms(),
-                    one_percent_low_fps: win.game_window.frame_history.one_percent_low_fps(),
-                    cpu_frame_ms: (!win.game_window.frame_history.is_empty())
-                        .then_some(win.game_window.frame_history.mean_ms()),
-                    gpu_frame_ms: detailed_or_dev
-                        .then(|| win.session.gpu_frame_ms())
-                        .flatten(),
-                    gpu_util_pct: None,
-                    dedicated_vram: win.game_window.vram_cache.live_budget_usage(),
-                    device_memory_budget: win.game_window.vram_cache.device_memory_budget(),
-                    system_mem: if detailed_or_dev {
-                        query_memory_snapshot()
-                    } else {
-                        Default::default()
-                    },
-                    milestones,
-                    resources: res_stats,
-                    shader_cache: cache_stats,
-                    fssm_fallbacks: fssm,
-                    validation_errors: val_errs,
-                    guest_faults: if perf_level == crate::perf_hud::PerfOverlayLevel::Developer {
-                        win.session.guest_faults()
-                    } else {
-                        None
-                    },
-                    present_mode_label: win.native_present_status.label(),
-                    nyxia_sha: version::GIT_SHA,
-                    gantry_sha: version::GANTRY_GIT_SHA,
-                }
-            });
-
             let closing = close_requested || return_to_library || restart_title;
+            let ui_state_mutated = overlay_open_before != win.game_window.overlay.open
+                || perf_level_before != perf_level
+                || toast_count_before != win.game_window.toast.as_ref().map(|t| t.expires_at);
+
             if gate.show_native_surface {
-                let frame_stall = win
-                    .startup_pipeline_tracker
-                    .time_since_last_frame_advance(tracker_now);
-                // Zero-readback GPU overlay compositing: suppress duplicate egui HUD/pill and
-                // push software-rasterized RGBA8 subrects sized in physical swapchain pixels.
-                if let Some((surf_w, surf_h)) =
-                    synced_surface_extent.or_else(|| win.session.native_swapchain_extent())
-                {
-                    let time_secs = vp_ctx.input(|i| i.time);
-                    if let Some(layers) = win.native_overlay_manager.update_layers(
-                        tracker_now,
-                        time_secs,
-                        surf_w,
-                        surf_h,
-                        palette,
-                        perf_level,
-                        &win.game_window.frame_history,
-                        perf_snap.as_ref(),
-                        compilation_pill.as_ref(),
-                        frame_stall,
-                    ) {
-                        win.session.set_overlay_layers(layers);
+                let mut overlay_changed = false;
+                if let Some(step) = native_overlay_step {
+                    overlay_changed = step.changed;
+                    let atlas_delivered = if !step.atlas_updates.is_empty() {
+                        win.session.enqueue_overlay_atlas_updates(step.atlas_updates)
+                    } else {
+                        true
+                    };
+                    if !atlas_delivered {
+                        // Presenter detached concurrently between pre-gate and delivery; reset the
+                        // dedicated egui context so re-entry re-emits fresh SetFull atlas uploads.
+                        let _ = win.unified_overlay.reset_for_gate_flip(Some(vp_ctx));
+                        vp_ctx.request_repaint();
+                    } else {
+                        if let Some(frame_opt) = step.frame_update {
+                            win.session.set_overlay_mesh_frame(frame_opt);
+                        }
+                        if step.needs_repaint || ui_state_mutated {
+                            vp_ctx.request_repaint();
+                        }
                     }
+                } else if win.session.overlay_compositor_ready() {
+                    // Transitioned from readback -> native surface on this frame; repaint
+                    // immediately so the unified GPU overlay populates on the next tick.
+                    vp_ctx.request_repaint();
+                } else if let Some(clear_frame) =
+                    win.unified_overlay.clear_if_active(Some(vp_ctx))
+                {
+                    // The compositor stopped working: drop what was staged for it. A later
+                    // compositor starts from fresh atlases.
+                    win.session.set_overlay_mesh_frame(clear_frame);
+                    let _ = win.unified_overlay.reset_for_gate_flip(Some(vp_ctx));
                 }
                 if should_represent_native_overlay(
                     gate.show_native_surface,
+                    win.game_window.overlay.open,
                     compilation_pill.is_some(),
+                    toast_active,
+                    overlay_changed,
                     closing,
                     frame_stall,
                     win.game_window.last_native_represent_at,
@@ -873,23 +1041,51 @@ pub fn show_launch_viewports(
                 }
             } else {
                 win.game_window.last_native_represent_at = None;
-                // Readback / startup / interactive overlay path: clear GPU overlay layers and
-                // keep the existing egui F3 HUD + compilation pill as the readback fallback.
-                if let Some(empty) = win.native_overlay_manager.clear_if_active() {
-                    win.session.set_overlay_layers(empty);
+                // Readback / startup / fallback path: clear any staged GPU overlay mesh and render
+                // the single-source egui widgets on `vp_ctx`.
+                if native_overlay_step.is_some() {
+                    // Same-frame gate flip (e.g. toggling display mode / native Vulkan off from
+                    // Shift+Tab) happened after the dedicated egui context already consumed its
+                    // `textures_delta`. Reset the host and free old atlas IDs so switching back to
+                    // native presentation re-uploads fresh atlases instead of skipping draws.
+                    let frees = win.unified_overlay.reset_for_gate_flip(Some(vp_ctx));
+                    win.session.set_overlay_mesh_frame(None);
+                    if !frees.is_empty() {
+                        let _ = win.session.enqueue_overlay_atlas_updates(frees);
+                    }
+                } else {
+                    if let Some(clear_frame) = win.unified_overlay.clear_if_active(Some(vp_ctx)) {
+                        win.session.set_overlay_mesh_frame(clear_frame);
+                    }
+                    let frees = win.unified_overlay.take_pending_frees();
+                    if !frees.is_empty() {
+                        let _ = win.session.enqueue_overlay_atlas_updates(frees);
+                    }
                 }
-                if let Some(snap) = &perf_snap {
+                if use_native_overlay {
+                    // Native surface was toggled off mid-frame (e.g. from Shift+Tab); repaint
+                    // immediately so eframe paints the fallback cleanly without a 1-frame gap.
+                    vp_ctx.request_repaint();
+                }
+                if let Some(toast) = &win.game_window.toast {
+                    if toast.is_active(now) {
+                        render_toast(vp_ctx, win.session_id, palette, toast, now);
+                    } else {
+                        win.game_window.toast = None;
+                    }
+                }
+                if let Some(snap) = build_perf_snap(win, perf_level, gate.status) {
                     render_perf_hud(
                         vp_ctx,
                         win.session_id,
                         perf_level,
                         palette,
                         &win.game_window.frame_history,
-                        snap,
+                        &snap,
                     );
                 }
                 if let Some(pill) = compilation_pill {
-                    render_compilation_pill(vp_ctx, win.session_id, palette, &pill);
+                    render_compilation_pill(vp_ctx, win.session_id, palette, &pill, frame_stall);
                     vp_ctx.request_repaint_after(Duration::from_millis(66));
                 }
             }

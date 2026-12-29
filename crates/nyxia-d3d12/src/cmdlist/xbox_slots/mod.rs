@@ -1,7 +1,9 @@
 //! Xbox-origin extended command-list discovery slots and tracing helpers.
 
+mod arg_probe;
 mod discovery;
 mod draw_dispatch;
+mod draw_mesh;
 mod memory_sync;
 mod state;
 
@@ -16,6 +18,11 @@ use super::vtable::{
     XBOX_CMDLIST_EXT_BASE_SLOT, XBOX_CMDLIST_EXT_SLOT_COUNT, XboxCmdlistTailVtbl,
     XboxGraphicsCommandListExtensionFn,
 };
+
+#[cfg(test)]
+pub(super) use arg_probe::argument_shape;
+pub(super) use arg_probe::on_close as probe_slot_args_on_close;
+pub use draw_mesh::{DirectMeshDrawStats, snapshot_direct_mesh_draw_stats};
 
 pub use discovery::{
     XboxExtSlotStat, format_xbox_cmdlist_ext_slot_summary, format_xbox_cmdlist_ext_slot_trace,
@@ -325,7 +332,7 @@ const fn copy_discovery_range<const N: usize>(
 /// Build the Xbox-origin command-list tail for slots `62..=255`.
 ///
 /// Wires typed Xbox handlers at slots `62` (`CopyMemoryToMemoryX`), `70` (`OMSetDepthBounds`),
-/// `80` (`DispatchX`), `85` (`CopyTextureRegionX`), `86` (`CopyResourceX`), `148` (inline
+/// `80` (`DispatchX`), `129` (a direct `DispatchMesh`), `85` (`CopyTextureRegionX`), `86` (`CopyResourceX`), `148` (inline
 /// command-buffer upload allocation), void counting state hints at `75`, `101`, `126`, and `142`,
 /// and overrides Xbox-specific slots `71` (`Write32BitValueBottomOfPipeX`), `72`
 /// (`Write64BitValueBottomOfPipeX`), `73` (`Wait32BitValueX`), `74` (`Wait64BitValueX`), and
@@ -335,6 +342,8 @@ pub(super) const fn xbox_cmdlist_tail_slots() -> XboxCmdlistTailVtbl {
     let full = xbox_discovery_slots();
     let mut slots_143_147 = copy_discovery_range::<5>(&full, 143);
     slots_143_147[146 - 143] = xbox_cmdlist_ext_slot_146;
+    let mut slots_127_141 = copy_discovery_range::<15>(&full, 127);
+    slots_127_141[129 - 127] = draw_mesh::xbox_cmdlist_ext_slot_129;
     XboxCmdlistTailVtbl {
         copy_memory_to_memory_x: xbox_cmdlist_ext_slot_62,
         slots_63_69: copy_discovery_range::<7>(&full, 63),
@@ -355,7 +364,7 @@ pub(super) const fn xbox_cmdlist_tail_slots() -> XboxCmdlistTailVtbl {
         state_hint_101: xbox_cmdlist_ext_slot_101,
         slots_102_125: copy_discovery_range::<24>(&full, 102),
         state_hint_126: xbox_cmdlist_ext_slot_126,
-        slots_127_141: copy_discovery_range::<15>(&full, 127),
+        slots_127_141,
         state_hint_142: xbox_cmdlist_ext_slot_142,
         slots_143_147,
         inline_upload_alloc: xbox_cmdlist_ext_slot_148,

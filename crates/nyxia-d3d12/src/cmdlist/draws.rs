@@ -63,7 +63,6 @@ pub(super) fn prepare_va_table_for_mesh_draw(
     let (Some(va_owner), Some(va_param)) = (va_owner, rec.graphics_pso_va_table_root_param) else {
         return Err("missing_va_table_owner");
     };
-    va_owner.reconcile_shadow_before_sync();
     let current_gen = buffer_addrs.mutation_generation();
     let current_shadow_gen = va_owner.active_shadow_generation();
     let cached = if shadow_safe {
@@ -1008,12 +1007,6 @@ pub(super) unsafe fn cmd_dispatch_inner(
     let active_sa = shadow_mode
         .then(|| obj.state.shadow_arena().map(Arc::as_ref))
         .flatten();
-    // Reconcile any pending coherent CPU writes (e.g. from Unmap/submit) before promoting this
-    // dispatch's destination ranges so the post-promotion VA-table sync does not re-hash and
-    // immediately revert a just-promoted page (#1139).
-    if let Some(sa) = active_sa {
-        let _ = sa.reconcile_coherent_cpu_writes();
-    }
     if let Err(e) =
         pending_written.promote_in_band(&*obj.state.host, cmd, CommandListKind::Compute, active_sa)
     {

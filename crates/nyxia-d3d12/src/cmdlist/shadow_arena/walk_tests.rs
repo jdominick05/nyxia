@@ -26,9 +26,17 @@ const PARALLEL_PAGES: u64 = 2 * PARALLEL_MIN_SUBPAGES as u64;
 struct Pin;
 impl GuestMemoryPin for Pin {}
 
-struct Pinner;
+/// Refuses any pin longer than `max_len`, and counts the refusals.
+struct Pinner {
+    max_len: Arc<AtomicUsize>,
+    refused: Arc<AtomicUsize>,
+}
 impl GuestMemoryPinner for Pinner {
-    fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+    fn pin_readable(&self, _addr: usize, size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+        if size > self.max_len.load(Ordering::Acquire) {
+            self.refused.fetch_add(1, Ordering::AcqRel);
+            return None;
+        }
         Some(Box::new(Pin))
     }
 }
@@ -37,6 +45,9 @@ struct Slab {
     memory: Arc<Vec<AtomicU8>>,
     /// Page reported as uncommitted, `u64::MAX` for none.
     hole: Arc<std::sync::atomic::AtomicU64>,
+    /// Longest range the pinner accepts.
+    max_pin: Arc<AtomicUsize>,
+    refused_pins: Arc<AtomicUsize>,
     arena: Arc<ShadowArenaOwner>,
     entry: Arc<ShadowArenaEntry>,
 }
@@ -71,6 +82,12 @@ impl Slab {
                 })
             })
         };
+        let max_pin = Arc::new(AtomicUsize::new(usize::MAX));
+        let refused_pins = Arc::new(AtomicUsize::new(0));
+        let pinner = Pinner {
+            max_len: Arc::clone(&max_pin),
+            refused: Arc::clone(&refused_pins),
+        };
         let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
         let addrs = Arc::new(BufferAddressRegistry::default());
         let reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::new(
@@ -78,7 +95,7 @@ impl Slab {
         )));
         let arena = Arc::new(
             ShadowArenaOwner::new(Arc::clone(&host), Arc::clone(&addrs), reaper)
-                .with_guest_memory_hooks(Some(query), Some(Arc::new(Pinner))),
+                .with_guest_memory_hooks(Some(query), Some(Arc::new(pinner))),
         );
         let id: BufferId = host
             .create_buffer(&BufferDesc::new(
@@ -112,6 +129,8 @@ impl Slab {
         Self {
             memory,
             hole,
+            max_pin,
+            refused_pins,
             arena,
             entry,
         }
@@ -124,6 +143,11 @@ impl Slab {
 
     fn is_shadow(&self, offset: u64) -> bool {
         self.entry.classify_range(offset, offset + 1) == RangeClassification::AllShadow
+    }
+
+    /// Whether a walk has found the page of `offset` written and queued its copy.
+    fn found(&self, offset: u64) -> bool {
+        self.arena.has_written_copy(self.entry.slab_id, offset)
     }
 
     fn walk(&self) -> u64 {
@@ -183,9 +207,12 @@ fn the_next_walk_finds_a_write_to_any_tracked_page_across_runs_and_threads() {
     slab.write(big + 3 * PAGE + 250);
     assert_eq!(slab.walk(), written.len() as u64);
     for &offset in &written {
-        assert!(!slab.is_shadow(offset), "offset {offset}");
+        assert!(
+            slab.found(offset) && slab.is_shadow(offset),
+            "offset {offset}"
+        );
     }
-    assert!(slab.is_shadow(PAGE));
+    assert!(!slab.found(PAGE));
     assert_eq!(slab.walk(), 0);
 }
 
@@ -197,12 +224,29 @@ fn an_unreadable_page_inside_a_run_hides_only_itself() {
         slab.write(page * PAGE);
     }
     assert_eq!(slab.walk(), 2);
-    assert!(!slab.is_shadow(2 * PAGE));
-    assert!(slab.is_shadow(3 * PAGE));
-    assert!(!slab.is_shadow(4 * PAGE));
+    assert!(slab.found(2 * PAGE));
+    assert!(!slab.found(3 * PAGE));
+    assert!(slab.found(4 * PAGE));
     // The page is checked again once it can be read.
     slab.hole.store(u64::MAX, Ordering::Release);
     assert_eq!(slab.walk(), 1);
+}
+
+#[test]
+fn a_run_the_pinner_refuses_whole_is_checked_page_by_page() {
+    let slab = Slab::new(32, &[(0, 16 * PAGE)]);
+    slab.max_pin.store(PAGE as usize, Ordering::Release);
+    for page in [0, 7, 15] {
+        slab.write(page * PAGE + 9);
+    }
+    assert_eq!(slab.walk(), 3);
+    assert!(
+        slab.refused_pins.load(Ordering::Acquire) > 0,
+        "the walk must have asked for more than one page"
+    );
+    for page in 0..16 {
+        assert_eq!(slab.found(page * PAGE), [0, 7, 15].contains(&page));
+    }
 }
 
 #[test]
@@ -228,7 +272,7 @@ fn a_write_finished_before_a_walk_starts_is_seen_by_that_walk() {
             let before = published.load(Ordering::Acquire);
             slab.walk();
             for &page in &pages[..before] {
-                assert!(!slab.is_shadow(page * PAGE + 123), "page {page}");
+                assert!(slab.found(page * PAGE + 123), "page {page}");
             }
             if finished {
                 break;
@@ -254,7 +298,7 @@ fn walks_at_the_same_time_miss_nothing_and_count_each_write_once() {
                         let n = slab.walk();
                         // Whatever this walk returned, the writes are visible once it has.
                         for &page in &pages {
-                            assert!(!slab.is_shadow(page * PAGE + round), "page {page}");
+                            assert!(slab.found(page * PAGE + round), "page {page}");
                         }
                         n
                     })

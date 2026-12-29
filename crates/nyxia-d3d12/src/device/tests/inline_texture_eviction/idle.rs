@@ -161,9 +161,22 @@ fn idle_pass_evicts_only_unreferenced_textures_and_reloads_from_guest_memory() {
         "eviction writes no live descriptor heap (#1087)"
     );
 
-    let (again, uploaded) = f.resolve(1, false);
+    // First uploads are batched: send what is queued, so that the count below is the reload's.
+    let flush = || {
+        f.dev
+            .state
+            .upload_tracker
+            .flush_first_uploads(&f.dev.state.host);
+    };
+    flush();
+    let (again, _) = f.resolve(1, false);
     assert_ne!(again, unbound);
-    assert!(uploaded > 0, "the guest data is uploaded again");
+    let submitted = f.raw.inner.submissions();
+    flush();
+    assert!(
+        f.raw.inner.submissions() > submitted,
+        "the guest data is uploaded again"
+    );
 }
 
 #[test]

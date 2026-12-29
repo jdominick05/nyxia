@@ -1,8 +1,12 @@
+mod direct_mesh_tests;
 pub(crate) mod indirect_tests;
+mod null_root_view_tests;
 mod pointer_validation_tests;
 mod quiet_exit_tests;
 mod rebar_tests;
 mod root_bounds_tests;
+mod root_constant_tests;
+mod root_keep_tests;
 pub(crate) mod shadow_arena_tests;
 mod uma_sparse_tests;
 mod xbox_slots_tests;
@@ -1124,9 +1128,13 @@ struct ReplayTestHost {
     on_copy_buffer: Mutex<Option<Box<dyn FnMut(&BufferCopy) + Send>>>,
     captured_barriers: Mutex<Vec<Barrier>>,
     fail_wait_idle: AtomicBool,
+    fail_create_buffer: AtomicBool,
     lifecycle_events: Mutex<Vec<&'static str>>,
     root_descriptor_calls: Mutex<Vec<RootDescriptor>>,
     root_constant_calls: Mutex<Vec<(u32, Vec<u32>)>>,
+    captured_mesh_draws: Mutex<Vec<(CommandListId, DispatchArgs)>>,
+    /// Refuse direct mesh draws as a device with lower group limits does.
+    refuse_mesh_groups: AtomicBool,
     features: gantry_host_api::device::Features,
 }
 
@@ -1170,9 +1178,12 @@ impl ReplayTestHost {
             on_copy_buffer: Mutex::new(None),
             captured_barriers: Mutex::new(Vec::new()),
             fail_wait_idle: AtomicBool::new(false),
+            fail_create_buffer: AtomicBool::new(false),
             lifecycle_events: Mutex::new(Vec::new()),
             root_descriptor_calls: Mutex::new(Vec::new()),
             root_constant_calls: Mutex::new(Vec::new()),
+            captured_mesh_draws: Mutex::new(Vec::new()),
+            refuse_mesh_groups: AtomicBool::new(false),
             features,
         }
     }
@@ -1242,6 +1253,9 @@ impl HostGpu for ReplayTestHost {
     }
     fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
         self.created_buffers.fetch_add(1, Ordering::Relaxed);
+        if self.fail_create_buffer.load(Ordering::Acquire) {
+            return Err(GpuError::OutOfMemory);
+        }
         self.inner.create_buffer(desc)
     }
     fn destroy_buffer(&self, buffer: BufferId) {
@@ -1693,6 +1707,14 @@ impl HostGpu for ReplayTestHost {
     fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
         self.inner.draw_indexed(list, args)?;
         self.record(list, "draw_indexed");
+        Ok(())
+    }
+    fn draw_mesh_tasks(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+        if self.refuse_mesh_groups.load(Ordering::Relaxed) {
+            return Err(GpuError::Unsupported("mesh group count"));
+        }
+        self.captured_mesh_draws.lock().unwrap().push((list, args));
+        self.record(list, "draw_mesh_tasks");
         Ok(())
     }
     fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
@@ -2997,7 +3019,8 @@ fn xbox_cmdlist_uma_auto_imports_ib_vb_and_root_descriptors() {
     assert_eq!(unsafe { (xvt.close)(cl_ptr) }, S_OK);
 
     // Failed resolutions (bad format, zero, uncommitted, unreadable, unmapped) fail closed
-    // without mutating existing bindings or triggering additional pins/imports.
+    // without mutating existing bindings or triggering additional pins/imports. A zero root view
+    // is not a failed resolution and is checked after them.
     unsafe {
         let bad_fmt_ib = D3D12_INDEX_BUFFER_VIEW {
             buffer_location: base_va_u64 + 64,
@@ -3018,8 +3041,10 @@ fn xbox_cmdlist_uma_auto_imports_ib_vb_and_root_descriptors() {
             };
             (xvt.ia_set_index_buffer)(cl_ptr, &bad_ib);
             (xvt.ia_set_vertex_buffers)(cl_ptr, 0, 1, &bad_vb);
-            (xvt.set_graphics_root_constant_buffer_view)(cl_ptr, 0, bad_va);
-            (xvt.set_compute_root_shader_resource_view)(cl_ptr, 1, bad_va);
+            if bad_va != 0 {
+                (xvt.set_graphics_root_constant_buffer_view)(cl_ptr, 0, bad_va);
+                (xvt.set_compute_root_shader_resource_view)(cl_ptr, 1, bad_va);
+            }
         }
     }
     assert_eq!(pinner.pin_count.load(Ordering::Relaxed), 1);
@@ -3049,6 +3074,24 @@ fn xbox_cmdlist_uma_auto_imports_ib_vb_and_root_descriptors() {
                 .map(|&(a, s, id, _)| (a, s, id)),
             Some((expected_bda + 512, PAGE as u64 - 512, Some(imported_id)))
         );
+    }
+
+    // A zero root view is a null view: it replaces the binding without a pin or an import.
+    unsafe {
+        (xvt.set_graphics_root_constant_buffer_view)(cl_ptr, 0, 0);
+        (xvt.set_compute_root_shader_resource_view)(cl_ptr, 1, 0);
+    }
+    assert_eq!(pinner.pin_count.load(Ordering::Relaxed), 1);
+    {
+        let rec = cl.state.recording.lock().unwrap();
+        for bound in [
+            rec.graphics_root.descriptors.get(&0),
+            rec.compute_root.descriptors.get(&1),
+        ] {
+            let (address, size, id, _) = *bound.expect("null view bound");
+            assert_ne!(address, 0);
+            assert_eq!((size, id), (1, None));
+        }
     }
 
     // IASetIndexBuffer(NULL) clears rec.index_buffer.

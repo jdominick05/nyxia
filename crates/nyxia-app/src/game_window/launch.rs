@@ -17,8 +17,8 @@ use crate::boot_summary::{
     RebarAllocatorSummary, RebarD3d12Summary, ResourceMemoryProfileSummary,
     ShadowSlabsByOriginSummary, SummarySnapshot, TimeToFirst3dSummary, UploadFlushSummary,
     Wave67StderrTelemetry, XboxExtSlotSummary, dstorage_telemetry_delta,
-    emit_rebar_telemetry_stderr, emit_wave67_telemetry_stderr, write_summary_json,
-    xbox_ext_slot_stats_delta, xbox_ext_slot_summaries_from_stats,
+    emit_rebar_telemetry_stderr, emit_wave67_telemetry_stderr, emit_xbox_pre_heaps_slot_calls,
+    write_summary_json, xbox_ext_slot_stats_delta, xbox_ext_slot_summaries_from_stats,
 };
 use crate::runtime::{LaunchSessionTelemetry, RuntimeState};
 use crate::ui::TitleWindowSession;
@@ -296,6 +296,8 @@ pub(crate) fn build_launch_probe_summary(
         upload_flush,
         resource_memory_profile,
         execute_indirect,
+        same_root_signature_sets: Some(crate::boot_summary::SameRootSignatureSetsSummary::capture()),
+        direct_mesh_dispatch: Some(crate::boot_summary::DirectMeshDispatchSummary::capture()),
         xbox_cmdlist_ext_slots,
         dstorage,
         pipeline_cache: telemetry.pipeline_cache_summary.clone(),
@@ -748,6 +750,7 @@ pub(crate) fn finalize_cli_launch_on_close(win: &mut TitleWindowSession, timed_o
             xbox_ext_slots: pre.delta_xbox_ext_slots,
             dstorage: pre.delta_dstorage,
         };
+        emit_xbox_pre_heaps_slot_calls(pre.milestones.xbox_pre_heaps_slot_calls);
         emit_wave67_telemetry_stderr(&stderr_telemetry, d3d12_trace_enabled, hle_trace_enabled);
         emit_rebar_telemetry_stderr(
             rebar_telemetry.rebar_allocator,

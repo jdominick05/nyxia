@@ -1754,6 +1754,8 @@ fn cmdlist_telemetry_counts_attempted_rejected_succeeded_indirect_clear_and_life
             inline_va_draws_skipped: 0,
             unbounded_psb_bitcast_dispatches_skipped: 0,
             unbounded_psb_bitcast_draws_skipped: 0,
+            null_root_views_bound: 0,
+            null_root_views_dropped: 0,
             diag_psb_uma_admitted: 0,
             diag_psb_uma_rejected_unknown: 0,
             diag_psb_uma_gpu_faults: 0,
@@ -1781,6 +1783,15 @@ fn cmdlist_telemetry_counts_attempted_rejected_succeeded_indirect_clear_and_life
             diag_shadow_submit_scan_bytes_allocated: 0,
             diag_shadow_submit_scan_cpu_us: 0,
             rt_stage_gated_dispatches_skipped: 0,
+            xbox_pre_heaps_slot_calls: [0; 5],
+            root_constants_truncated: 0,
+            root_constants_no_root_signature: 0,
+            root_constants_no_parameter: 0,
+            root_constants_parameter_size: 0,
+            root_constants_empty: 0,
+            root_constants_offset_past_end: 0,
+            root_constants_null_source: 0,
+            windows_execute_bundle_calls: 0,
             pso_stream_rejects: 0,
             pso_stream_rejects_mesh_stage: 0,
             pso_stream_rejects_mesh_only: 0,
@@ -2788,7 +2799,7 @@ fn xbox_and_desktop_vtable_offsets_and_discovery_stubs_match_contract() {
     // 62 (`CopyMemoryToMemoryX`), 70 (`OMSetDepthBounds`),
     // 71 (`Write32BitValueBottomOfPipeX`), 72 (`Write64BitValueBottomOfPipeX`),
     // 73 (`Wait32BitValueX`), 74 (`Wait64BitValueX`), 75/101/126/142 (void state hints),
-    // 80 (`DispatchX`), 85 (`CopyTextureRegionX`), 86 (`CopyResourceX`),
+    // 80 (`DispatchX`), 85 (`CopyTextureRegionX`), 86 (`CopyResourceX`), 129 (`DispatchMesh`),
     // 146 (Enhanced Barriers `Barrier`), and 148 (inline upload allocation).
     let mut xbox_only_ptrs = HashSet::new();
     for slot in 62..=255 {
@@ -2796,7 +2807,7 @@ fn xbox_and_desktop_vtable_offsets_and_discovery_stubs_match_contract() {
         let d_ptr = unsafe { *d_vtbl.add(slot) };
         if matches!(
             slot,
-            62 | 70 | 71 | 72 | 73 | 74 | 75 | 80 | 85 | 86 | 101 | 126 | 142 | 146 | 148
+            62 | 70 | 71 | 72 | 73 | 74 | 75 | 80 | 85 | 86 | 101 | 126 | 129 | 142 | 146 | 148
         ) {
             assert_ne!(x_ptr, 0, "Xbox handler slot {slot} must be non-null");
             assert_ne!(
@@ -2811,7 +2822,7 @@ fn xbox_and_desktop_vtable_offsets_and_discovery_stubs_match_contract() {
             assert_eq!(x_ptr, d_ptr, "tail slot {slot} must match");
         }
     }
-    assert_eq!(xbox_only_ptrs.len(), 15);
+    assert_eq!(xbox_only_ptrs.len(), 16);
 
     // Slots 27..=31 and 60 are distinct non-dereferencing E_NOTIMPL discovery stubs.
     type XboxStubFn =

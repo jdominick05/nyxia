@@ -6,6 +6,8 @@ use std::ffi::c_void;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+use super::arg_probe::argument_shape;
+
 use super::super::vtable::{
     XBOX_CMDLIST_EXT_BASE_SLOT, XBOX_CMDLIST_EXT_SLOT_COUNT, XBOX_CMDLIST_PRE_HEAPS_BASE_SLOT,
     XBOX_CMDLIST_PRE_HEAPS_SLOT_COUNT,
@@ -209,11 +211,24 @@ macro_rules! xbox_cmdlist_pre_heaps_stub {
             arg2: usize,
             arg3: usize,
         ) -> i32 {
+            note_xbox_pre_heaps_call($slot, [arg1, arg2, arg3]);
             trace_xbox_cmdlist_pre_heaps_slot($slot, this, arg1, arg2, arg3);
             E_NOTIMPL
         }
         }
     };
+}
+
+/// Count the call, whatever the trace settings, and describe the first one of each slot by the
+/// shape of its arguments. No address is printed.
+fn note_xbox_pre_heaps_call(slot: u32, args: [usize; 3]) {
+    let index = (slot - XBOX_CMDLIST_PRE_HEAPS_BASE_SLOT) as usize;
+    if crate::trace::record_xbox_pre_heaps_slot_call(index) {
+        let [a1, a2, a3] = args.map(argument_shape);
+        eprintln!(
+            "[nyxia-d3d12] xbox_pre_heaps_slot_first_call slot={slot} a1={a1} a2={a2} a3={a3}"
+        );
+    }
 }
 
 xbox_cmdlist_pre_heaps_stub!(xbox_pre_heaps_slot_27, 27);
@@ -486,6 +501,8 @@ pub(in crate::cmdlist) enum XboxExtSlotTraceKind {
     DiscoveryStub,
     /// Observed console-origin void/no-op state hint.
     StateHint,
+    /// The slot records a direct mesh draw.
+    DirectMeshDraw,
 }
 
 /// Point-in-time invocation statistics for one Xbox graphics command-list discovery slot
@@ -757,6 +774,9 @@ pub(in crate::cmdlist) fn format_xbox_cmdlist_ext_slot_trace_with_kind(
         XboxExtSlotTraceKind::StateHint => Some(format!(
             "[nyxia-d3d12] ID3D12GraphicsCommandList.ext_slot[{slot}] (this={this:p}, a1={arg1:#x}, a2={arg2:#x}, a3={arg3:#x}) -> noop (state_hint)"
         )),
+        XboxExtSlotTraceKind::DirectMeshDraw => Some(format!(
+            "[nyxia-d3d12] ID3D12GraphicsCommandList.ext_slot[{slot}] (this={this:p}, a1={arg1:#x}, a2={arg2:#x}, a3={arg3:#x}) -> dispatch_mesh"
+        )),
     }
 }
 
@@ -1026,6 +1046,7 @@ pub(super) fn trace_xbox_cmdlist_ext_slot_kind(
     kind: XboxExtSlotTraceKind,
 ) {
     let args = [arg1, arg2, arg3];
+    super::arg_probe::on_slot_call(slot, this, args);
     let Some((index, new_count, first_hit)) =
         record_xbox_cmdlist_ext_slot_count_and_claim(slot, args, &XBOX_EXT_SLOT_TABLE)
     else {
