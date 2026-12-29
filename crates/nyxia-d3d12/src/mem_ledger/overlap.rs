@@ -1,7 +1,7 @@
 //! Classification of overlapping inline texture guest ranges, and a page-state check of those
 //! ranges. Works on copies taken out of the cache, in `O(n log n)`, and never reads guest memory.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::exports::VirtualAllocationQueryCallback;
 use crate::resource::is_readable_page_protection;
@@ -49,6 +49,11 @@ pub struct InlineOverlapWalk {
     /// Only holds other ranges: nothing above applies.
     pub container: OverlapClass,
     pub same_address_differs: KeyFieldDiffs,
+    /// Apart from the classes above: entries that could be views of another entry's image, by
+    /// format and layout only, so an upper bound. Here the range lies strictly inside another's.
+    pub shareable_contained: OverlapClass,
+    /// The range equals another's and nothing strictly holds it; one of each such set stays.
+    pub shareable_identical: OverlapClass,
 }
 
 /// Half-open guest range of an entry, when it has a non-empty one.
@@ -133,7 +138,33 @@ pub(super) fn classify(entries: &[InlineLedgerEntry]) -> InlineOverlapWalk {
     for (entry, _) in entries.iter().zip(&same_address).filter(|(_, same)| **same) {
         walk.same_address.add(entry.estimated_bytes);
     }
+    count_shareable(entries, &mut walk);
     walk
+}
+
+/// Count the entries whose guest range another entry of the same format and layout covers.
+fn count_shareable(entries: &[InlineLedgerEntry], walk: &mut InlineOverlapWalk) {
+    let mut ranged: Vec<(u64, std::cmp::Reverse<u64>, usize)> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| range(e).map(|(start, end)| (start, std::cmp::Reverse(end), i)))
+        .collect();
+    ranged.sort_unstable();
+    // Per format and layout: the range that reaches furthest so far.
+    let mut furthest = HashMap::new();
+    for (start, std::cmp::Reverse(end), i) in ranged {
+        let entry = &entries[i];
+        let held = furthest
+            .entry((entry.key.format, entry.key.layout))
+            .or_insert((start, 0));
+        if held.1 < end {
+            *held = (start, end);
+        } else if *held == (start, end) {
+            walk.shareable_identical.add(entry.estimated_bytes);
+        } else {
+            walk.shareable_contained.add(entry.estimated_bytes);
+        }
+    }
 }
 
 /// Set `unreadable` on every entry whose guest range is not committed and CPU-readable right now.

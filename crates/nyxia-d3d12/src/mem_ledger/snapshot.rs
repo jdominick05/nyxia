@@ -19,9 +19,12 @@ use crate::shader_word_store::decompression_totals;
 use super::baselines::BaselineCounters;
 use super::blobs::{BlobLedger, SpirvReleaseStats};
 use super::intervals::union_len;
+use super::live::{LiveObjectWalk, live_objects};
 use super::objects::{PendingFreeWalk, ShaderCacheWalk, ViewWalk, walk_shader_caches};
 use super::overlap::{self, InlineOverlapWalk};
-use super::resource_textures::{self, ResourceTextureLedger, ResourceTextureWalk};
+use super::resource_textures::{
+    self, ResourceTextureLedger, ResourceTextureWalk, TextureClass, TextureRecord,
+};
 
 /// Weak handles to the state of one device.
 pub(crate) struct DeviceProbe {
@@ -133,7 +136,46 @@ pub struct InlineTextureWalk {
     /// Entries whose guest range is not committed and readable (stale or speculative).
     pub unreadable_entries: u64,
     pub unreadable_bytes: u64,
+    /// Entries that are both unbound and unreadable.
+    pub unbound_unreadable_entries: u64,
+    pub unbound_unreadable_bytes: u64,
+    /// Entries whose guest range lies within the range of one live resource texture.
+    pub inside_resource_entries: u64,
+    pub inside_resource_bytes: u64,
     pub overlap: InlineOverlapWalk,
+}
+
+/// Count the inline entries that copy guest memory a resource texture also covers.
+pub(super) fn count_inside_resources(
+    walk: &mut InlineTextureWalk,
+    entries: &[InlineLedgerEntry],
+    textures: &[TextureRecord],
+) {
+    let mut ranges: Vec<(u64, u64)> = textures
+        .iter()
+        .filter(|record| record.class != TextureClass::Reserved)
+        .filter_map(|record| record.guest_range)
+        .map(|(start, len)| (start, start.saturating_add(len)))
+        .collect();
+    ranges.sort_unstable();
+    // `ranges[i].1` becomes the furthest end of any range starting at or before `ranges[i].0`.
+    let mut furthest = 0;
+    for range in &mut ranges {
+        furthest = furthest.max(range.1);
+        range.1 = furthest;
+    }
+    for entry in entries {
+        let Some(len) = entry.guest_len else {
+            continue;
+        };
+        let before = ranges.partition_point(|&(start, _)| start <= entry.guest_va);
+        if before > 0 && ranges[before - 1].1 >= entry.guest_va.saturating_add(len) {
+            walk.inside_resource_entries += 1;
+            walk.inside_resource_bytes = walk
+                .inside_resource_bytes
+                .saturating_add(entry.estimated_bytes);
+        }
+    }
 }
 
 pub(super) fn aggregate_inline(entries: &[InlineLedgerEntry]) -> InlineTextureWalk {
@@ -170,6 +212,10 @@ pub(super) fn aggregate_inline(entries: &[InlineLedgerEntry]) -> InlineTextureWa
         if entry.unreadable {
             walk.unreadable_entries += 1;
             walk.unreadable_bytes = walk.unreadable_bytes.saturating_add(bytes);
+            if !entry.in_descriptor {
+                walk.unbound_unreadable_entries += 1;
+                walk.unbound_unreadable_bytes = walk.unbound_unreadable_bytes.saturating_add(bytes);
+            }
         }
     }
     walk.overlap = overlap::classify(entries);
@@ -206,6 +252,7 @@ pub struct D3d12MemorySnapshot {
     pub shader_cache: ShaderCacheWalk,
     pub views: ViewWalk,
     pub pending_free: PendingFreeWalk,
+    pub live_objects: LiveObjectWalk,
 }
 
 /// Read the counters and walk every live device. Call only when sampling.
@@ -226,6 +273,7 @@ pub fn snapshot_memory_ledger() -> D3d12MemorySnapshot {
         pending_blob_unique_bytes: pending_unique,
         resolved_spirv_bytes: spirv,
         shader_cache: walk_shader_caches(),
+        live_objects: live_objects(),
         ..D3d12MemorySnapshot::default()
     };
     let mut inline = Vec::new();
@@ -258,6 +306,7 @@ pub fn snapshot_memory_ledger() -> D3d12MemorySnapshot {
         add_device_objects(device, &mut out.views, &mut out.pending_free);
     }
     out.inline_textures = aggregate_inline(&inline);
+    count_inside_resources(&mut out.inline_textures, &inline, &textures);
     out.resource_textures = resource_textures::aggregate(&textures);
     out.shadow_arena = walk_shadow_arenas();
     out

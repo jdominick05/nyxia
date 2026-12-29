@@ -11,7 +11,7 @@ use super::intervals::union_len;
 use super::objects::walk_caches;
 use super::overlap::{classify, mark_unreadable};
 use super::resource_textures::aggregate;
-use super::snapshot::aggregate_inline;
+use super::snapshot::{aggregate_inline, count_inside_resources};
 use super::*;
 
 const TILE: u64 = TILE_BYTES;
@@ -196,6 +196,10 @@ fn resource_texture_records_leave_with_their_tickets() {
             depth_stencil_bytes: 2,
             unordered_access_bytes: 4,
             sampled_only_bytes: 8,
+            render_target_count: 1,
+            depth_stencil_count: 1,
+            unordered_access_count: 1,
+            sampled_only_count: 1,
             reserved_bytes: 16,
         }
     );
@@ -228,6 +232,53 @@ fn inline_aggregate_splits_bound_tiling_and_uav() {
     assert_eq!((walk.unbound_entries, walk.unbound_bytes), (2, 20));
     assert_eq!((walk.linear_entries, walk.tiled_entries), (1, 2));
     assert_eq!(walk.unordered_access_bytes, 10);
+}
+
+#[test]
+fn inline_copies_of_resource_textures_and_dead_unbound_entries_are_counted() {
+    let entry = |guest_va, guest_len, in_descriptor, unreadable| InlineLedgerEntry {
+        guest_va,
+        guest_len,
+        estimated_bytes: 10,
+        linear: false,
+        unordered_access: false,
+        in_descriptor,
+        key: key_fields(),
+        unreadable,
+    };
+    let entries = [
+        entry(0x1100, Some(0x100), false, true),
+        // Crosses the end of every resource range.
+        entry(0x1f80, Some(0x100), false, false),
+        entry(0x4000, Some(0x100), true, true),
+        entry(0x1100, None, true, false),
+    ];
+    let record = |class, start, len| TextureRecord {
+        class,
+        guest_range: Some((start, len)),
+        estimated_bytes: 1,
+    };
+    let mut walk = aggregate_inline(&entries);
+    count_inside_resources(
+        &mut walk,
+        &entries,
+        &[
+            record(TextureClass::RenderTarget, 0x1000, 0x1000),
+            record(TextureClass::SampledOnly, 0x1200, 0x10),
+            record(TextureClass::Reserved, 0x4000, 0x1000),
+        ],
+    );
+    assert_eq!(
+        (walk.inside_resource_entries, walk.inside_resource_bytes),
+        (1, 10)
+    );
+    assert_eq!(
+        (
+            walk.unbound_unreadable_entries,
+            walk.unbound_unreadable_bytes
+        ),
+        (1, 10)
+    );
 }
 
 #[test]
@@ -388,6 +439,30 @@ fn overlap_classes_match_a_pairwise_reference() {
             "{entries:?}"
         );
     }
+}
+
+#[test]
+fn shareable_entries_have_a_covering_range_of_the_same_format_and_layout() {
+    let mut other_format = ranged(0x1000, 0x1000, 2);
+    other_format.key.format = gantry_host_api::resource::Format::R8Unorm;
+    let mut other_layout = ranged(0x1800, 0x100, 4);
+    other_layout.key.layout += 1;
+    let entries = [
+        ranged(0x1000, 0x1000, 1),
+        other_format,
+        other_layout,
+        // Equal to the first one, which stays.
+        ranged(0x1000, 0x1000, 8),
+        // Strictly inside it, twice.
+        ranged(0x1800, 0x100, 16),
+        ranged(0x1800, 0x100, 32),
+        // Ends after it.
+        ranged(0x1f00, 0x200, 64),
+    ];
+    let walk = classify(&entries);
+    let class = |c: OverlapClass| (c.count, c.estimated_bytes);
+    assert_eq!(class(walk.shareable_identical), (1, 8));
+    assert_eq!(class(walk.shareable_contained), (2, 16 + 32));
 }
 
 #[test]

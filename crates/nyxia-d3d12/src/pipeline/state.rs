@@ -93,6 +93,8 @@ pub struct PipelineState {
     /// SPIR-V-proven root-descriptor structured task buffers whose 64-bit guest VA fields reach a
     /// mutating `F_va(..., is_write != false)` call (`#1060`). Empty for non-mutating PSOs.
     pub(crate) mutating_indirect_va_descs: Arc<[IndirectVaRootDesc]>,
+    /// Memory ledger count.
+    pub(super) _live: crate::mem_ledger::LiveObject,
 }
 
 /// Normalize caller-supplied PSB bitcast flags so a legacy caller setting only
@@ -343,6 +345,7 @@ pub fn new_compute_pipeline_with_meta(
     ComObject::new(
         &PSO_VTBL,
         PipelineState {
+            _live: crate::mem_ledger::LiveObject::pipeline_state(),
             inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
             identity: OnceLock::new(),
             host,
@@ -482,6 +485,7 @@ pub(crate) fn new_compute_pipeline_with_shared_template(
     ComObject::new(
         &PSO_VTBL,
         PipelineState {
+            _live: crate::mem_ledger::LiveObject::pipeline_state(),
             inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
             identity: OnceLock::new(),
             host,
@@ -536,6 +540,7 @@ pub fn new_graphics_pipeline(
     ComObject::new(
         &PSO_VTBL,
         PipelineState {
+            _live: crate::mem_ledger::LiveObject::pipeline_state(),
             inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
             identity: OnceLock::new(),
             host,
@@ -609,6 +614,7 @@ pub(crate) fn new_graphics_pipeline_with_shared_template(
     ComObject::new(
         &PSO_VTBL,
         PipelineState {
+            _live: crate::mem_ledger::LiveObject::pipeline_state(),
             inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
             identity: OnceLock::new(),
             host,
@@ -725,6 +731,7 @@ fn new_mesh_pipeline_with_flags(
     ComObject::new(
         &PSO_VTBL,
         PipelineState {
+            _live: crate::mem_ledger::LiveObject::pipeline_state(),
             inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
             identity: OnceLock::new(),
             host,
@@ -759,6 +766,7 @@ pub fn new_unavailable_pipeline(
     ComObject::new(
         &PSO_VTBL,
         PipelineState {
+            _live: crate::mem_ledger::LiveObject::pipeline_state(),
             inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
             identity: OnceLock::new(),
             host,
