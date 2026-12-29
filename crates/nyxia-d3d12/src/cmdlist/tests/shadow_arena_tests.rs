@@ -8173,7 +8173,6 @@ fn shadow_range_ownership_coherent_uma_page_hash_detection_and_epoch_dedup() {
     va_table.attach_shadow_arena(Arc::clone(&shadow_arena), Arc::clone(&rt_control));
 
     let slab_buf = make_slab_buf(&*host, 4 * 4096);
-    let slab_bda = host.buffer_address(slab_buf).unwrap();
     buffer_addrs.insert_uma_slab(base_va, 4 * 4096, slab_buf);
     let entry = shadow_arena.ensure_shadow(slab_buf).expect("shadow").entry;
     let shadow_bda = entry.chunks[0].shadow_bda;
@@ -8208,11 +8207,13 @@ fn shadow_range_ownership_coherent_uma_page_hash_detection_and_epoch_dedup() {
                 && (flags & crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
     ));
 
+    // The first walk of this epoch finds nothing written.
+    assert_eq!(shadow_arena.reconcile_coherent_cpu_writes(), 0);
+
     // Coherent zero-copy CPU write: mutate ONE byte in page 1 [4096..8192) directly in guest RAM!
     guest_ram[4096 + 123] ^= 0xFF;
 
-    // `va_table.sync_shadow_safe_snapshot()` already reconciled epoch 0, so calling
-    // `reconcile_coherent_cpu_writes()` without advancing epoch is deduplicated (0 invalidations).
+    // Without advancing the epoch `reconcile_coherent_cpu_writes()` does not walk again.
     let gen_before = shadow_arena.generation();
     assert_eq!(shadow_arena.reconcile_coherent_cpu_writes(), 0);
     assert_eq!(entry.shadow_ranges_snapshot(), vec![(0, 16384)]);
@@ -8221,11 +8222,14 @@ fn shadow_range_ownership_coherent_uma_page_hash_detection_and_epoch_dedup() {
     shadow_arena.advance_reconcile_epoch();
     let inv1 = shadow_arena.reconcile_coherent_cpu_writes();
     assert_eq!(inv1, 1);
-    assert!(shadow_arena.generation() > gen_before);
     assert_eq!(
-        entry.shadow_ranges_snapshot(),
-        vec![(0, 4096), (8192, 16384)]
+        shadow_arena.generation(),
+        gen_before,
+        "no ownership changed"
     );
+    assert_eq!(entry.shadow_ranges_snapshot(), vec![(0, 16384)]);
+    assert!(shadow_arena.has_written_copy(slab_buf, 4096));
+    assert!(!shadow_arena.has_written_copy(slab_buf, 0));
     assert_eq!(
         shadow_arena
             .ownership_telemetry()
@@ -8236,20 +8240,16 @@ fn shadow_range_ownership_coherent_uma_page_hash_detection_and_epoch_dedup() {
     // Mutate page 0 WITHOUT advancing epoch -> deduplicated (0 invalidations until epoch advances).
     guest_ram[17] ^= 0x55;
     assert_eq!(shadow_arena.reconcile_coherent_cpu_writes(), 0);
-    assert_eq!(
-        entry.shadow_ranges_snapshot(),
-        vec![(0, 4096), (8192, 16384)]
-    );
+    assert_eq!(entry.shadow_ranges_snapshot(), vec![(0, 16384)]);
 
-    // VA-table sync before advancing epoch sees page 1 on live guest BDA + WRITE_PROTECTED, while
-    // pages 0 and 2 stay on shadow BDA writable!
+    // The written page 1 stays on the shadow in the VA table, as pages 0 and 2 do.
     va_table.sync_shadow_safe_snapshot().expect("va sync 2");
     let snap2 = va_table.latest_shadow_safe_snapshot().unwrap();
     assert!(matches!(
         snap2.lookup_guest_va(base_va + 4096, 4),
         VaLookupResult::Hit { host_bda, flags, .. }
-            if host_bda == slab_bda + 4096
-                && (flags & crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED != 0)
+            if host_bda == shadow_bda + 4096
+                && (flags & crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
     ));
     assert!(matches!(
         snap2.lookup_guest_va(base_va + 8192, 4),
@@ -8258,17 +8258,22 @@ fn shadow_range_ownership_coherent_uma_page_hash_detection_and_epoch_dedup() {
                 && (flags & crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
     ));
 
-    // Advancing epoch + calling `va_table.sync_shadow_safe_snapshot()` triggers automatic coherent
-    // reconciliation and flips page 0 back to live guest BDA + WRITE_PROTECTED!
+    // The next epoch finds page 0 written; a VA-table sync walks nothing and changes nothing.
     shadow_arena.advance_reconcile_epoch();
+    va_table
+        .sync_shadow_safe_snapshot()
+        .expect("va sync without a walk");
+    assert!(!shadow_arena.has_written_copy(slab_buf, 0));
+    assert_eq!(shadow_arena.reconcile_coherent_cpu_writes(), 1);
+    assert!(shadow_arena.has_written_copy(slab_buf, 0));
     va_table.sync_shadow_safe_snapshot().expect("va sync 3");
     let snap3 = va_table.latest_shadow_safe_snapshot().unwrap();
-    assert_eq!(entry.shadow_ranges_snapshot(), vec![(8192, 16384)]);
+    assert_eq!(entry.shadow_ranges_snapshot(), vec![(0, 16384)]);
     assert!(matches!(
         snap3.lookup_guest_va(base_va, 4),
         VaLookupResult::Hit { host_bda, flags, .. }
-            if host_bda == slab_bda
-                && (flags & crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED != 0)
+            if host_bda == shadow_bda
+                && (flags & crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
     ));
 }
 
@@ -9920,15 +9925,17 @@ fn shadow_arena_mixed_4kib_page_subpage_clamped_hashing_and_pinner_fail_closed()
     );
     assert_eq!(entry.shadow_ranges_snapshot(), vec![(0, 512), (768, 4096)]);
 
-    // 3. Coherent CPU write directly into `[0..512)` MUST invalidate ONLY `[0..512)` while
-    //    preserving `[768..4096)` as `RangeOwner::Shadow`!
+    // 3. Coherent CPU write directly into `[0..512)` queues ONLY `[0..512)` to be copied again;
+    //    both ranges stay `RangeOwner::Shadow`.
     guest_ram[100] ^= 0xFF;
     shadow_arena.advance_reconcile_epoch();
     assert_eq!(shadow_arena.reconcile_coherent_cpu_writes(), 1);
-    assert_eq!(entry.shadow_ranges_snapshot(), vec![(768, 4096)]);
+    assert_eq!(entry.shadow_ranges_snapshot(), vec![(0, 512), (768, 4096)]);
+    assert!(shadow_arena.has_written_copy(slab_buf, 100));
+    assert!(!shadow_arena.has_written_copy(slab_buf, 1000));
 
-    // 4. Mid-page growth re-hashing: promoting `[512..768)` merges with `[768..4096)` into
-    //    `[512..4096)` and refreshes page 0's clamped hash over `[512..4096)` so a subsequent
+    // 4. Mid-page growth re-hashing: promoting `[512..768)` merges both into `[0..4096)` and
+    //    refreshes page 0's clamped hash over `[0..4096)` so a subsequent
     //    coherent CPU write inside `[512..768)` is accurately detected!
     assert!(
         shadow_arena
@@ -9943,11 +9950,12 @@ fn shadow_arena_mixed_4kib_page_subpage_clamped_hashing_and_pinner_fail_closed()
             )
             .expect("promote [512..768)")
     );
-    assert_eq!(entry.shadow_ranges_snapshot(), vec![(512, 4096)]);
+    assert_eq!(entry.shadow_ranges_snapshot(), vec![(0, 4096)]);
     guest_ram[600] ^= 0x77;
     shadow_arena.advance_reconcile_epoch();
     assert_eq!(shadow_arena.reconcile_coherent_cpu_writes(), 1);
-    assert!(entry.shadow_ranges_snapshot().is_empty());
+    assert_eq!(entry.shadow_ranges_snapshot(), vec![(0, 4096)]);
+    assert!(shadow_arena.has_written_copy(slab_buf, 600));
 
     // 5. Fail-closed without `GuestMemoryPinner`: even if `virtual_allocation_query` reports an
     //    unmapped sentinel address as committed+readable, `ShadowArenaOwner` with
@@ -10122,7 +10130,6 @@ fn shadow_arena_boundary_expand_reconciles_prior_coherent_cpu_write_before_rebas
     va_table.attach_shadow_arena(Arc::clone(&shadow_arena), Arc::clone(&rt_control));
 
     let slab_buf = make_slab_buf(&*host, slab_size);
-    let slab_bda = host.buffer_address(slab_buf).unwrap();
     let dst_buf = make_slab_buf(&*host, slab_size);
     buffer_addrs.insert_uma_slab(base_va, slab_size, slab_buf);
     let entry = shadow_arena.ensure_shadow(slab_buf).expect("shadow").entry;
@@ -10133,9 +10140,8 @@ fn shadow_arena_boundary_expand_reconciles_prior_coherent_cpu_write_before_rebas
     host.begin_command_list(cmd).unwrap();
 
     // 2a. Promote `[0..100)`, coherent CPU write to `[0..100)`, then promote adjacent `[100..200)`
-    //     BEFORE submit reconcile -> `[0..100)` MUST be invalidated back to `RangeOwner::Guest`
-    //     (serving fresh CPU bytes via both `CopyBufferRegion` and VA table!) while `[100..200)`
-    //     becomes `RangeOwner::Shadow`.
+    //     BEFORE submit reconcile -> `[0..100)` stays `RangeOwner::Shadow` and MUST be queued to be
+    //     copied again before the next batch, since recorded lists may read it there.
     assert!(
         shadow_arena
             .promote_range_to_shadow(
@@ -10177,31 +10183,29 @@ fn shadow_arena_boundary_expand_reconciles_prior_coherent_cpu_write_before_rebas
             .coherent_page_invalidations,
         inv_before + 1
     );
-    assert_eq!(entry.classify_range(0, 100), RangeClassification::AllGuest);
-    assert_eq!(
-        entry.classify_range(100, 200),
-        RangeClassification::AllShadow
-    );
-    assert_eq!(entry.shadow_ranges_snapshot(), vec![(100, 200)]);
+    assert_eq!(entry.classify_range(0, 100), RangeClassification::AllShadow);
+    assert_eq!(entry.shadow_ranges_snapshot(), vec![(0, 200)]);
+    assert!(shadow_arena.has_written_copy(slab_buf, 0));
 
     let copy_plan = shadow_arena
         .plan_shadow_aware_buffer_copies(slab_buf, 0, dst_buf, 0, 200)
         .expect("plan after plain-expand reconcile");
     assert_eq!(
         copy_plan.copies,
-        vec![
-            BufferCopy::new(BufferRange::new(slab_buf, 0, 100), dst_buf, 0),
-            BufferCopy::new(BufferRange::new(shadow_buf, 100, 100), dst_buf, 100),
-        ],
-        "[0..100) MUST read fresh CPU bytes from live slab_buf, NOT laundered stale shadow_buf!"
+        vec![BufferCopy::new(
+            BufferRange::new(shadow_buf, 0, 200),
+            dst_buf,
+            0
+        )],
+        "[0..200) reads the shadow, which the queued copy brings up to date"
     );
     va_table.sync_shadow_safe_snapshot().expect("va sync");
     let snap = va_table.latest_shadow_safe_snapshot().unwrap();
     assert!(matches!(
         snap.lookup_guest_va(base_va, 100),
         VaLookupResult::Hit { host_bda, flags, .. }
-            if host_bda == slab_bda
-                && (flags & crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED != 0)
+            if host_bda == shadow_bda
+                && (flags & crate::cmdlist::va_table::VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
     ));
     assert!(matches!(
         snap.lookup_guest_va(base_va + 100, 100),
@@ -10241,8 +10245,7 @@ fn shadow_arena_boundary_expand_reconciles_prior_coherent_cpu_write_before_rebas
     assert_eq!(entry.shadow_ranges_snapshot(), vec![(0, 300)]);
 
     // 2c. Adjacent `FullOverwrite` promotion `[300..400)` after coherent CPU write to `[0..300)`:
-    //     `[0..300)` stays `RangeOwner::Guest` (fresh CPU bytes preserved!) and ONLY `[300..400)`
-    //     becomes `RangeOwner::Shadow`.
+    //     `[0..300)` stays `RangeOwner::Shadow` and is queued to be copied again.
     guest_ram[10] = 0xCC;
     test_host.captured_buffer_copies.lock().unwrap().clear();
     assert!(
@@ -10262,12 +10265,9 @@ fn shadow_arena_boundary_expand_reconciles_prior_coherent_cpu_write_before_rebas
         test_host.captured_buffer_copies.lock().unwrap().is_empty(),
         "FullOverwrite [300..400) needs no pre-copy"
     );
-    assert_eq!(entry.classify_range(0, 300), RangeClassification::AllGuest);
-    assert_eq!(
-        entry.classify_range(300, 400),
-        RangeClassification::AllShadow
-    );
-    assert_eq!(entry.shadow_ranges_snapshot(), vec![(300, 400)]);
+    assert_eq!(entry.shadow_ranges_snapshot(), vec![(0, 400)]);
+    assert!(shadow_arena.has_written_copy(slab_buf, 10));
+    assert!(!shadow_arena.has_written_copy(slab_buf, 300));
 
     host.end_command_list(cmd).unwrap();
     host.destroy_command_list(cmd);
@@ -10402,25 +10402,26 @@ fn shadow_arena_cap_merge_reconciles_prior_coherent_cpu_write_before_rebaselinin
             )
             .expect("cap-merge trigger promote")
     );
-    assert_eq!(entry.classify_range(0, 100), RangeClassification::AllGuest);
     assert_eq!(
         entry.shadow_ranges_snapshot(),
-        vec![(200, 300), (8192, 8292), (16384, 16484)]
+        vec![(0, 300), (8192, 8292), (16384, 16484)]
     );
+    assert!(shadow_arena.has_written_copy(slab_buf, 42));
     assert!(
         test_host.captured_buffer_copies.lock().unwrap().is_empty(),
-        "invalidating [0..100) freed a range slot so no cap-merge copy was needed"
+        "the written page and the cap-merge gap are queued for the pre-submit flush"
     );
     let plan_after = shadow_arena
         .plan_shadow_aware_buffer_copies(slab_buf, 0, dst_buf, 0, 300)
         .expect("plan after cap-merge reconcile");
     assert_eq!(
         plan_after.copies,
-        vec![
-            BufferCopy::new(BufferRange::new(slab_buf, 0, 200), dst_buf, 0),
-            BufferCopy::new(BufferRange::new(shadow_buf, 200, 100), dst_buf, 200),
-        ],
-        "[0..100) MUST route to live slab_buf (fresh CPU bytes), NOT stale shadow_buf!"
+        vec![BufferCopy::new(
+            BufferRange::new(shadow_buf, 0, 300),
+            dst_buf,
+            0
+        )],
+        "[0..300) reads the shadow, which the queued copies bring up to date"
     );
 
     // 2b. Multi-page cap-merge where `max_ranges = 2` STILL overflows after boundary invalidation:
@@ -10521,8 +10522,9 @@ fn shadow_arena_cap_merge_reconciles_prior_coherent_cpu_write_before_rebaselinin
     assert_eq!(sa2.reconcile_coherent_cpu_writes(), 1);
     assert_eq!(
         entry2.shadow_ranges_snapshot(),
-        vec![(4096, 4400), (16384, 16484)]
+        vec![(0, 4400), (16384, 16484)]
     );
+    assert!(sa2.has_written_copy(slab2_buf, 10));
 
     host.end_command_list(cmd).unwrap();
     host.destroy_command_list(cmd);
@@ -13323,10 +13325,9 @@ fn shadow_arena_1095_unmap_none_preserves_untouched_shadow_ranges() {
         ((*imported_res.vtbl).unmap)(imported_res.as_void_ptr(), 0, std::ptr::null());
     }
     assert_eq!(shadow_arena_hashed.reconcile_coherent_cpu_writes(), 1);
-    assert_eq!(
-        entry.shadow_ranges_snapshot(),
-        vec![(0, 4096), (8192, slab_size)]
-    );
+    assert_eq!(entry.shadow_ranges_snapshot(), vec![(0, slab_size)]);
+    assert!(shadow_arena_hashed.has_written_copy(slab_buf, 4096));
+    assert!(!shadow_arena_hashed.has_written_copy(slab_buf, 0));
 
     // Explicit `Unmap(Some([0..4096)))` still invalidates immediately.
     unsafe {
@@ -13340,7 +13341,7 @@ fn shadow_arena_1095_unmap_none_preserves_untouched_shadow_ranges() {
         };
         ((*imported_res.vtbl).unmap)(imported_res.as_void_ptr(), 0, &written);
     }
-    assert_eq!(entry.shadow_ranges_snapshot(), vec![(8192, slab_size)]);
+    assert_eq!(entry.shadow_ranges_snapshot(), vec![(4096, slab_size)]);
 
     // 2. Clean `Unmap(None)` on `guest_va_sync` skips invalidating `ShadowArena`.
     let sync_buf = make_slab_buf(&*host, slab_size);
@@ -13763,7 +13764,6 @@ fn shadow_arena_reconcile_before_promote_preserves_promoted_range_writable() {
     va_table.attach_shadow_arena(Arc::clone(&shadow_arena), Arc::clone(&rt_control));
 
     let slab_buf = make_slab_buf(&*host, slab_size);
-    let slab_bda = host.buffer_address(slab_buf).unwrap();
     buffer_addrs.insert_uma_slab(base_va, slab_size, slab_buf);
     let entry = shadow_arena.ensure_shadow(slab_buf).expect("shadow").entry;
     let shadow_bda = entry.chunks[0].shadow_bda;
@@ -13794,7 +13794,7 @@ fn shadow_arena_reconcile_before_promote_preserves_promoted_range_writable() {
 
     // Step 1 (draws.rs / indirect.rs): reconcile coherent CPU writes BEFORE promote_in_band().
     assert_eq!(shadow_arena.reconcile_coherent_cpu_writes(), 1);
-    assert!(entry.shadow_ranges_snapshot().is_empty());
+    assert_eq!(entry.shadow_ranges_snapshot(), vec![(0, 4096)]);
 
     // Step 2: promote this dispatch's destination range on page 1 [4096..8192).
     // Must bump generation (for VA-table rebuild) without bumping reconcile_epoch (#1139).
@@ -13813,17 +13813,16 @@ fn shadow_arena_reconcile_before_promote_preserves_promoted_range_writable() {
             .expect("promote page 1")
     );
     assert!(shadow_arena.generation() > gen_before_promote);
-    assert_eq!(entry.shadow_ranges_snapshot(), vec![(4096, 8192)]);
+    assert_eq!(entry.shadow_ranges_snapshot(), vec![(0, 8192)]);
 
     // Step 3: concurrent guest CPU write touches another byte on the SAME 4 KiB page 1.
     guest_ram[4096 + 3000] ^= 0xAA;
 
-    // Step 4: immediate sync_and_bind_va_table_for_compute path (reconcile_shadow_before_sync +
-    // sync_shadow_safe_snapshot) MUST NOT revert the just-promoted page 1.
-    va_table.reconcile_shadow_before_sync();
+    // Step 4: the VA-table sync that follows keeps the just-promoted page 1 writable.
+    shadow_arena.reconcile_coherent_cpu_writes();
     va_table.sync_shadow_safe_snapshot().expect("va sync 1");
     let snap1 = va_table.latest_shadow_safe_snapshot().unwrap();
-    assert_eq!(entry.shadow_ranges_snapshot(), vec![(4096, 8192)]);
+    assert_eq!(entry.shadow_ranges_snapshot(), vec![(0, 8192)]);
     assert_eq!(
         shadow_arena
             .ownership_telemetry()
@@ -13833,8 +13832,8 @@ fn shadow_arena_reconcile_before_promote_preserves_promoted_range_writable() {
     assert!(matches!(
         snap1.lookup_guest_va(base_va, 4),
         VaLookupResult::Hit { host_bda, flags, .. }
-            if host_bda == slab_bda
-                && (flags & VA_ENTRY_FLAG_WRITE_PROTECTED != 0)
+            if host_bda == shadow_bda
+                && (flags & VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
     ));
     assert!(matches!(
         snap1.lookup_guest_va(base_va + 4096, 4),
@@ -13843,12 +13842,13 @@ fn shadow_arena_reconcile_before_promote_preserves_promoted_range_writable() {
                 && (flags & VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
     ));
 
-    // A later explicit epoch advance (Unmap/submit) DOES detect the write and reverts page 1.
+    // A later epoch (a submission) finds the write. The page stays shadow owned, so the VA table
+    // does not change and the write reaches it by a copy.
     shadow_arena.advance_reconcile_epoch();
-    va_table.reconcile_shadow_before_sync();
+    shadow_arena.reconcile_coherent_cpu_writes();
     va_table.sync_shadow_safe_snapshot().expect("va sync 2");
     let snap2 = va_table.latest_shadow_safe_snapshot().unwrap();
-    assert!(entry.shadow_ranges_snapshot().is_empty());
+    assert_eq!(entry.shadow_ranges_snapshot(), vec![(0, 8192)]);
     assert_eq!(
         shadow_arena
             .ownership_telemetry()
@@ -13858,21 +13858,21 @@ fn shadow_arena_reconcile_before_promote_preserves_promoted_range_writable() {
     assert!(matches!(
         snap2.lookup_guest_va(base_va + 4096, 4),
         VaLookupResult::Hit { host_bda, flags, .. }
-            if host_bda == slab_bda + 4096
-                && (flags & VA_ENTRY_FLAG_WRITE_PROTECTED != 0)
+            if host_bda == shadow_bda + 4096
+                && (flags & VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
     ));
 
     // Same contract for `record_gpu_written_range` on page 2 [8192..12288).
     let gen_before_record = shadow_arena.generation();
     shadow_arena.record_gpu_written_range(slab_buf, 8192, 4096);
     assert!(shadow_arena.generation() > gen_before_record);
-    assert_eq!(entry.shadow_ranges_snapshot(), vec![(8192, 12288)]);
+    assert_eq!(entry.shadow_ranges_snapshot(), vec![(0, 12288)]);
 
     guest_ram[8192 + 512] ^= 0x55;
-    va_table.reconcile_shadow_before_sync();
+    shadow_arena.reconcile_coherent_cpu_writes();
     va_table.sync_shadow_safe_snapshot().expect("va sync 3");
     let snap3 = va_table.latest_shadow_safe_snapshot().unwrap();
-    assert_eq!(entry.shadow_ranges_snapshot(), vec![(8192, 12288)]);
+    assert_eq!(entry.shadow_ranges_snapshot(), vec![(0, 12288)]);
     assert_eq!(
         shadow_arena
             .ownership_telemetry()
@@ -13887,10 +13887,10 @@ fn shadow_arena_reconcile_before_promote_preserves_promoted_range_writable() {
     ));
 
     shadow_arena.advance_reconcile_epoch();
-    va_table.reconcile_shadow_before_sync();
+    shadow_arena.reconcile_coherent_cpu_writes();
     va_table.sync_shadow_safe_snapshot().expect("va sync 4");
     let snap4 = va_table.latest_shadow_safe_snapshot().unwrap();
-    assert!(entry.shadow_ranges_snapshot().is_empty());
+    assert_eq!(entry.shadow_ranges_snapshot(), vec![(0, 12288)]);
     assert_eq!(
         shadow_arena
             .ownership_telemetry()
@@ -13900,8 +13900,8 @@ fn shadow_arena_reconcile_before_promote_preserves_promoted_range_writable() {
     assert!(matches!(
         snap4.lookup_guest_va(base_va + 8192, 4),
         VaLookupResult::Hit { host_bda, flags, .. }
-            if host_bda == slab_bda + 8192
-                && (flags & VA_ENTRY_FLAG_WRITE_PROTECTED != 0)
+            if host_bda == shadow_bda + 8192
+                && (flags & VA_ENTRY_FLAG_WRITE_PROTECTED == 0)
     ));
 
     host.end_command_list(cmd).unwrap();
@@ -15785,7 +15785,7 @@ fn second_queue_leaves_ownership_alone_while_the_gate_is_held(second_in_shadow_m
             .unwrap()
     );
     host.end_command_list(cmd).unwrap();
-    let owner = || arena.get(dst).unwrap().classify_range(0, 4096);
+    let written_pages = || arena.ownership_telemetry().coherent_page_invalidations;
 
     let first = plain_list(&fx);
     let second = plain_list(&fx);
@@ -15827,12 +15827,12 @@ fn second_queue_leaves_ownership_alone_while_the_gate_is_held(second_in_shadow_m
         {
             std::thread::yield_now();
         }
-        let held = (owner(), arena.submit_gate_waiters());
+        let held = (written_pages(), arena.submit_gate_waiters());
         resume_tx.send(()).unwrap();
         held
     });
 
-    assert_eq!(held.0, RangeClassification::AllShadow);
+    assert_eq!(held.0, 0, "no walk while the gate is held");
     assert_eq!(held.1, usize::from(second_in_shadow_mode));
     assert_eq!(arena.submit_gate_waiters(), 0);
     if !second_in_shadow_mode {
@@ -15844,7 +15844,11 @@ fn second_queue_leaves_ownership_alone_while_the_gate_is_held(second_in_shadow_m
             .set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
         fx.execute(&[&plain_list(&fx)]);
     }
-    assert_eq!(owner(), RangeClassification::AllGuest);
+    assert_eq!(written_pages(), 1);
+    assert_eq!(
+        arena.get(dst).unwrap().classify_range(0, 4096),
+        RangeClassification::AllShadow
+    );
 }
 
 #[test]
@@ -15995,4 +15999,424 @@ fn walks_asked_for_at_once_are_one_walk_and_a_later_epoch_gets_its_own() {
 
     host.end_command_list(cmd).unwrap();
     host.destroy_command_list(cmd);
+}
+
+/// A CPU write to a part that is already `Shadow` has to reach the shadow before the next
+/// submission that reads it there: a recorded root descriptor holds the shadow address, and no
+/// later step can point it back at guest memory.
+#[test]
+fn shadow_arena_cpu_write_to_a_shadowed_part_is_copied_before_the_next_submission() {
+    use crate::cmdlist::{cmd_close, new_xbox_command_list_with_uma_allocator_reaper_and_timeline};
+    use crate::exports::{GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation};
+    use crate::queue::new_command_queue;
+    use crate::resource::UploadTracker;
+    use crate::types::D3D12_COMMAND_QUEUE_DESC;
+
+    struct OkPin;
+    impl GuestMemoryPin for OkPin {}
+    struct OkPinner;
+    impl GuestMemoryPinner for OkPinner {
+        fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            Some(Box::new(OkPin))
+        }
+    }
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Case {
+        WriteThenRecord,
+        RecordThenWrite,
+        SameListAgain,
+        OtherQueue,
+    }
+    for case in [
+        Case::WriteThenRecord,
+        Case::RecordThenWrite,
+        Case::SameListAgain,
+        Case::OtherQueue,
+    ] {
+        let spy = Arc::new(ShadowOrderSpyHost::new());
+        let host: Arc<dyn HostGpu> = spy.clone();
+        let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+        let timeline = Arc::new(DeviceTimeline::new());
+        let reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+        let handle_reaper = Arc::new(DeferredHostHandleReaper::new());
+        let rt_control = Arc::new(RtControlState::with_config(RtControlConfig::default()));
+        rt_control.set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
+        let arena = Arc::new(
+            ShadowArenaOwner::new(
+                Arc::clone(&host),
+                Arc::clone(&buffer_addrs),
+                Arc::clone(&reaper),
+            )
+            .with_device_timeline(Arc::clone(&timeline)),
+        );
+        let va_table = Arc::new(GpuVaTableOwner::new(
+            Arc::clone(&host),
+            Arc::clone(&buffer_addrs),
+            Arc::clone(&reaper),
+        ));
+        va_table.attach_shadow_arena(Arc::clone(&arena), Arc::clone(&rt_control));
+        let descriptors = Arc::new(DescriptorRegistry::new());
+        let tracker = Arc::new(UploadTracker::with_device_reapers(
+            &host,
+            None,
+            Arc::clone(&timeline),
+            Arc::clone(&reaper),
+        ));
+        tracker.attach_shadow_arena(&arena);
+
+        let slab_size = 65536u64;
+        let mut guest_ram = vec![0x33u8; slab_size as usize];
+        let ram = guest_ram.as_mut_ptr();
+        let slab_va = ram as u64;
+        let query: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr| {
+            (slab_va..slab_va + slab_size)
+                .contains(&(addr as u64))
+                .then_some(GuestVirtualAllocation {
+                    allocation_base: slab_va as usize,
+                    allocation_size: slab_size as usize,
+                    region_base: slab_va as usize,
+                    region_size: slab_size as usize,
+                    committed: true,
+                    protection: 0x04, // PAGE_READWRITE
+                    is_physical: false,
+                })
+        });
+        arena.set_guest_memory_hooks_for_test(query, Arc::new(OkPinner));
+        let slab_buf = make_slab_buf(&*host, slab_size);
+        buffer_addrs.insert_uma_slab(slab_va, slab_size, slab_buf);
+
+        let (rs, pso) = make_dummy_compute_pipeline(
+            &host,
+            &handle_reaper,
+            &[gantry_host_api::pipeline::RootParameter::Uav {
+                shader_register: 0,
+                register_space: 0,
+            }],
+        );
+        // A list whose one dispatch writes the slab through a root UAV.
+        let record = || {
+            let cl = new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
+                Arc::clone(&host),
+                Arc::clone(&descriptors),
+                Arc::clone(&buffer_addrs),
+                Arc::new(RwLock::new(HashMap::new())),
+                Some(Arc::new(
+                    UmaAutoImporter::new(
+                        Arc::clone(&host),
+                        Arc::clone(&buffer_addrs),
+                        None,
+                        None,
+                        true,
+                    )
+                    .with_device_timeline(Arc::clone(&timeline))
+                    .with_deferred_buffer_reaper(Arc::clone(&reaper)),
+                )),
+                None,
+                Arc::clone(&handle_reaper),
+                Some(Arc::clone(&timeline)),
+                Some(Arc::clone(&va_table)),
+                Arc::clone(&rt_control),
+                None,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                std::ptr::null_mut(),
+            )
+            .expect("list");
+            cl.state.set_shadow_arena(Arc::clone(&arena));
+            {
+                let mut rec = cl.state.recording.lock().unwrap();
+                rec.retain_root_signature(&rs);
+                rec.compute_pso = Some(Arc::clone(&pso));
+                rec.compute_root.params = vec![RootParamMeta::Uav {
+                    shader_register: 0,
+                    register_space: 0,
+                }];
+                rec.compute_pso_uses_unguarded_psb_bitcast = false;
+                rec.compute_pso_uses_guarded_mutating_psb_bitcast = true;
+                rec.compute_pso_mutating_root_param_mask = 1u64 << 0;
+                rec.compute_pso_mutating_unknown_root = false;
+            }
+            unsafe {
+                cmd_set_compute_root_unordered_access_view(cl.as_void_ptr(), 0, slab_va + 1024);
+                cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None);
+                assert_eq!(cmd_close(cl.as_void_ptr()), S_OK);
+            }
+            cl
+        };
+        let new_queue = || {
+            new_command_queue(
+                Arc::clone(&host),
+                Arc::clone(&tracker),
+                D3D12_COMMAND_QUEUE_DESC {
+                    ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    priority: 0,
+                    flags: 0,
+                    node_mask: 0,
+                },
+            )
+        };
+        let (queue, other) = (new_queue(), new_queue());
+        let execute = |queue: &ComPtr<crate::queue::ID3D12CommandQueue>,
+                       cl: &ComPtr<ID3D12GraphicsCommandList>| {
+            let lists = [cl.as_void_ptr()];
+            unsafe {
+                ((*queue.vtbl).execute_command_lists)(queue.as_void_ptr(), 1, lists.as_ptr());
+            }
+        };
+
+        let first = record();
+        let shadow_buf = arena.get(slab_buf).expect("shadow").chunks[0].buffer_id;
+        execute(&queue, &first);
+        spy.take_events();
+        // SAFETY: inside `guest_ram`, which outlives every use of `slab_va`.
+        let write = || unsafe { ram.add(1025).write_volatile(0x77) };
+        if case == Case::WriteThenRecord {
+            write();
+        }
+        let second = (case != Case::SameListAgain).then(&record);
+        if case != Case::WriteThenRecord {
+            write();
+        }
+        spy.take_events();
+        let on = if case == Case::OtherQueue {
+            &other
+        } else {
+            &queue
+        };
+        execute(on, second.as_ref().unwrap_or(&first));
+
+        let events = spy.take_events();
+        let batch = events
+            .iter()
+            .rposition(|e| matches!(e, ShadowOrderEvent::Submit(_)))
+            .expect("the batch is submitted");
+        assert!(
+            events[..batch].iter().any(|e| matches!(
+                e,
+                ShadowOrderEvent::Copy(c)
+                    if c.dst_buffer == shadow_buf
+                        && c.dst_offset <= 1025
+                        && c.dst_offset + c.src.size > 1025
+            )),
+            "{case:?}: no copy of the written byte into the shadow before the batch; got {events:?}"
+        );
+        drop(guest_ram);
+    }
+}
+
+/// What a walk and the pre-submit flush put into a shadow, followed byte by byte: the copies are
+/// applied to a plain vector as the flush submits them.
+#[test]
+fn shadow_arena_cpu_writes_to_shadowed_parts_reach_the_shadow_as_they_were_read() {
+    use crate::exports::{GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation};
+    use std::sync::atomic::AtomicBool;
+
+    struct OkPin;
+    impl GuestMemoryPin for OkPin {}
+    struct OkPinner;
+    impl GuestMemoryPinner for OkPinner {
+        fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            Some(Box::new(OkPin))
+        }
+    }
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let spy = Arc::new(ShadowOrderSpyHost::new());
+    let host: Arc<dyn HostGpu> = spy.clone();
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let timeline = Arc::new(DeviceTimeline::new());
+    let reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+    let slab_size = 4 * 4096u64;
+    let mut guest_ram = vec![0x33u8; slab_size as usize];
+    let ram = guest_ram.as_mut_ptr();
+    let base_va = ram as u64;
+    let committed = Arc::new(AtomicBool::new(true));
+    let query_committed = Arc::clone(&committed);
+    let query: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr| {
+        (base_va..base_va + slab_size)
+            .contains(&(addr as u64))
+            .then_some(GuestVirtualAllocation {
+                allocation_base: base_va as usize,
+                allocation_size: slab_size as usize,
+                region_base: base_va as usize,
+                region_size: slab_size as usize,
+                committed: query_committed.load(Ordering::SeqCst),
+                protection: 0x04, // PAGE_READWRITE
+                is_physical: false,
+            })
+    });
+    let arena = ShadowArenaOwner::new(Arc::clone(&host), Arc::clone(&buffer_addrs), reaper)
+        .with_device_timeline(timeline)
+        .with_guest_memory_hooks(Some(query), Some(Arc::new(OkPinner)));
+    let slab = make_slab_buf(&*host, slab_size);
+    buffer_addrs.insert_uma_slab(base_va, slab_size, slab);
+    let entry = arena.ensure_shadow(slab).expect("shadow").entry;
+    let shadow_buf = entry.chunks[0].buffer_id;
+    let cmd = host.create_command_list(CommandListKind::Compute).unwrap();
+    host.begin_command_list(cmd).unwrap();
+
+    // SAFETY (both): inside `guest_ram`, which outlives the arena's use of `base_va`.
+    let write = |at: usize, value: u8| unsafe { ram.add(at).write_volatile(value) };
+    let guest = |at: usize| unsafe { ram.add(at).read_volatile() };
+    let promote = |start: u64, len: u64| {
+        arena
+            .promote_range_to_shadow(
+                &*host,
+                cmd,
+                CommandListKind::Compute,
+                slab,
+                start,
+                len,
+                PromoteMode::ReadModifyWrite,
+            )
+            .expect("promote")
+    };
+    let shadow = Mutex::new(vec![0u8; slab_size as usize]);
+    // Run the flush as the queue does, with the slab holding what guest memory holds now. Returns
+    // the copies made as `(shadow offset, length)`.
+    let flush = |fail: bool| {
+        {
+            let mut mapped = host.map_buffer(slab, 0, slab_size).expect("map slab");
+            let now: Vec<u8> = (0..slab_size as usize).map(&guest).collect();
+            mapped.write(0, &now).expect("slab");
+            host.unmap_buffer(mapped);
+        }
+        spy.take_events();
+        let mut copies = Vec::new();
+        let result = arena.flush_pending_pre_submit_copies(&*host, |copy_cmd, _| {
+            host.destroy_command_list(copy_cmd);
+            if fail {
+                return Err(GpuError::OutOfMemory);
+            }
+            for event in spy.take_events() {
+                let ShadowOrderEvent::Copy(copy) = event else {
+                    continue;
+                };
+                assert_eq!(copy.dst_buffer, shadow_buf);
+                let mut mapped = host
+                    .map_buffer(copy.src.buffer, copy.src.offset, copy.src.size)
+                    .expect("map source");
+                let mut bytes = vec![0u8; copy.src.size as usize];
+                mapped.read(0, &mut bytes).expect("read source");
+                host.unmap_buffer(mapped);
+                let at = copy.dst_offset as usize;
+                shadow.lock().unwrap()[at..at + bytes.len()].copy_from_slice(&bytes);
+                copies.push((copy.dst_offset, copy.src.size));
+            }
+            Ok(())
+        });
+        assert_eq!(result.is_err(), fail);
+        copies
+    };
+    let in_shadow = |at: usize| shadow.lock().unwrap()[at];
+    let walk = || arena.reconcile_coherent_cpu_writes_force();
+
+    // A promotion is copied once: a walk that finds nothing written adds no copy.
+    assert!(promote(0, 2 * 4096));
+    assert_eq!(walk(), 0);
+    assert_eq!(flush(false), vec![(0, 2 * 4096)]);
+    assert_eq!(walk(), 0);
+    assert!(!arena.has_pending_pre_submit_copies());
+
+    // Written twice, copied twice, the page only, and the range stays `Shadow`.
+    for value in [1, 2] {
+        write(1025, value);
+        assert_eq!(walk(), 1);
+        assert_eq!(flush(false), vec![(0, 4096)]);
+        assert_eq!(in_shadow(1025), value);
+        assert_eq!(
+            entry.classify_range(0, 2 * 4096),
+            RangeClassification::AllShadow
+        );
+    }
+
+    // The shadow gets what the walk read. A write after that, even one undone before the next
+    // walk, cannot leave the shadow with something the tracked hash does not describe.
+    write(1025, 3);
+    assert_eq!(walk(), 1);
+    write(1025, 4);
+    flush(false);
+    assert_eq!(in_shadow(1025), 3);
+    write(1025, 3);
+    assert_eq!(walk(), 0);
+    write(1025, 4);
+    assert_eq!(walk(), 1);
+    flush(false);
+    assert_eq!(in_shadow(1025), 4);
+
+    // A page is copied whole: bytes the GPU wrote beside the CPU's write are lost, as they were
+    // when the page went back to `Guest` and was promoted again. Other pages keep theirs.
+    shadow.lock().unwrap()[2000] = 0xEE;
+    shadow.lock().unwrap()[4096 + 2000] = 0xEE;
+    write(1025, 5);
+    walk();
+    flush(false);
+    assert_eq!(
+        (in_shadow(2000), in_shadow(4096 + 2000)),
+        (guest(2000), 0xEE)
+    );
+
+    // A failed flush keeps the copy for the next one, and a newer write replaces it.
+    write(1025, 6);
+    walk();
+    flush(true);
+    assert!(arena.has_pending_pre_submit_copies());
+    write(1025, 7);
+    walk();
+    assert_eq!(flush(false), vec![(0, 4096)]);
+    assert_eq!(in_shadow(1025), 7);
+    assert!(!arena.has_pending_pre_submit_copies());
+
+    // A promotion made after a walk reads newer bytes and takes the walk's copy off the queue.
+    write(1025, 8);
+    walk();
+    assert!(arena.invalidate_cpu_range(slab, 0, 4096));
+    write(1025, 9);
+    assert!(promote(0, 4096));
+    assert_eq!(flush(false), vec![(0, 4096)]);
+    assert_eq!(in_shadow(1025), 9);
+
+    // Memory decommitted before the walk is not read; the write is found once it is back.
+    write(1025, 10);
+    committed.store(false, Ordering::SeqCst);
+    assert_eq!(walk(), 0);
+    assert!(!arena.has_pending_pre_submit_copies());
+    committed.store(true, Ordering::SeqCst);
+    assert_eq!(walk(), 1);
+    flush(false);
+    assert_eq!(in_shadow(1025), 10);
+
+    // Four pages written at once go through two staging buffers (8 KiB each in tests).
+    assert!(promote(2 * 4096, 2 * 4096));
+    assert_eq!(flush(false), vec![(2 * 4096, 2 * 4096)]);
+    for page in 0..4 {
+        write(page * 4096 + 1, 20 + page as u8);
+    }
+    assert_eq!(walk(), 4);
+    assert_eq!(flush(false), vec![(0, 2 * 4096), (2 * 4096, 2 * 4096)]);
+    for page in 0..4 {
+        assert_eq!(in_shadow(page * 4096 + 1), 20 + page as u8);
+    }
+
+    // A part becomes `Shadow` while a list is open, and is written before its copy has run: that
+    // copy reads guest memory when it runs, and what the walk read goes after it.
+    assert!(arena.invalidate_cpu_range(slab, 3 * 4096, 4096));
+    assert!(promote(3 * 4096, 4096));
+    write(3 * 4096 + 5, 30);
+    assert_eq!(walk(), 1);
+    write(3 * 4096 + 5, 31);
+    assert_eq!(flush(false), vec![(3 * 4096, 4096), (3 * 4096, 4096)]);
+    assert_eq!(in_shadow(3 * 4096 + 5), 30);
+    assert_eq!(walk(), 1);
+    flush(false);
+    assert_eq!(in_shadow(3 * 4096 + 5), 31);
+
+    host.end_command_list(cmd).unwrap();
+    host.destroy_command_list(cmd);
+    drop(guest_ram);
 }

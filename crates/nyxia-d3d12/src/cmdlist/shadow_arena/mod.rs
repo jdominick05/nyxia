@@ -21,10 +21,11 @@
 //!   `write_readback_bytes`, deferred `PendingGuestUmaCopy`) call
 //!   [`ShadowArenaOwner::invalidate_cpu_range`] / [`ShadowArenaOwner::invalidate_cpu_va_range`],
 //!   transitioning `[start, end)` back to [`RangeOwner::Guest`] and bumping `generation`.
-//! - Coherent zero-copy UMA CPU writes are detected at submit / pre-dispatch VA-table sync via
-//!   4 KiB guest-RAM page hashing over active `shadow_ranges` only
-//!   ([`ShadowArenaOwner::reconcile_coherent_cpu_writes`]), splitting only modified 4 KiB pages
-//!   back to [`RangeOwner::Guest`].
+//! - Coherent zero-copy UMA CPU writes are detected at `ExecuteCommandLists` via 4 KiB guest-RAM
+//!   page hashing over active `shadow_ranges` only
+//!   ([`ShadowArenaOwner::reconcile_coherent_cpu_writes`]). A written page stays
+//!   [`RangeOwner::Shadow`]: a copy of it goes into the shadow before the batch, because recorded
+//!   lists already hold shadow addresses.
 //! - Live GPU-visible descriptor heaps are **never** mutated in place via unsynchronized CPU
 //!   `memcpy` (`host.write_descriptors`) during command-list recording (`#1072`).
 //! - Eviction (automatically triggered on `BufferAddressRegistry::remove_by_id`), replacement,
@@ -45,6 +46,7 @@ mod submit_scan;
 mod walk;
 #[cfg(test)]
 mod walk_tests;
+mod written;
 #[cfg(test)]
 pub(crate) use walk_tests::large_slab_walk;
 

@@ -727,8 +727,8 @@ impl ShadowArenaOwner {
     /// submission/fence epoch (`#1066`). One walk runs at a time: a caller that finds one running
     /// waits for it, and walks itself only if that walk began before the caller's epoch.
     ///
-    /// Lock-free `Relaxed` fast path when no shadow entries exist. Returns the number of 4 KiB
-    /// pages invalidated back to `RangeOwner::Guest`.
+    /// Lock-free `Relaxed` fast path when no shadow entries exist. Returns the number of written
+    /// 4 KiB pages queued to be copied into their shadow.
     pub fn reconcile_coherent_cpu_writes(&self) -> u64 {
         if !self.core.query.has_shadows.load(Ordering::Relaxed) {
             return 0;
@@ -758,8 +758,8 @@ impl ShadowArenaOwner {
     }
 
     /// Unconditionally re-hash all tracked clamped guest-RAM sub-pages covering active `Shadow`
-    /// ranges and subtract ONLY each modified `[sub_start, sub_end)` slice back to
-    /// `RangeOwner::Guest`, bumping `generation` if any sub-page changed (`#1066`, `#1070`).
+    /// ranges and queue ONLY each modified `[sub_start, sub_end)` slice to be copied into the
+    /// shadow by the next pre-submit flush. Ownership does not change (`#1066`, `#1070`).
     ///
     /// Fails closed (returning `0` without dereferencing guest RAM) when `virtual_allocation_query`
     /// or `memory_pinner` is not wired.
@@ -781,7 +781,7 @@ impl ShadowArenaOwner {
                 .unwrap_or_else(|p| p.into_inner());
             state.entries.values().cloned().collect()
         };
-        let mut total_invalidated_subpages = 0u64;
+        let mut total_written_pages = 0u64;
         let diag = crate::rt_control::rt_diag_validate_env_enabled();
         let started = diag.then(std::time::Instant::now);
         let mut walk = crate::rt_control::shadow_late_pages::Walk::default();
@@ -804,17 +804,17 @@ impl ShadowArenaOwner {
             if modified.is_empty() && !diag {
                 continue;
             }
-            let inv = {
-                let mut map = entry.ownership.lock().unwrap_or_else(|p| p.into_inner());
-                if diag {
-                    let (late, longest) = map.pages_past(&modified, NEAR_PAGES);
-                    walk.late_pages += late;
-                    walk.longest_range = walk.longest_range.max(longest);
-                    walk.far_cycle = walk.far_cycle.max(far_cycle);
-                }
-                map.apply_modified_subpages(&modified)
-            };
-            total_invalidated_subpages = total_invalidated_subpages.saturating_add(inv);
+            if diag {
+                let map = entry.ownership.lock().unwrap_or_else(|p| p.into_inner());
+                let (late, longest) = map.pages_past(&modified, NEAR_PAGES);
+                walk.late_pages += late;
+                walk.longest_range = walk.longest_range.max(longest);
+                walk.far_cycle = walk.far_cycle.max(far_cycle);
+            }
+            let (pages, bytes) = self.keep_written(&entry, &modified);
+            total_written_pages += pages;
+            walk.recopied_pages += pages;
+            walk.recopied_bytes += bytes;
         }
         crate::frame_cost::add_shadow_bytes_hashed(hashed_bytes);
         walk.read_bytes = hashed_bytes;
@@ -822,15 +822,7 @@ impl ShadowArenaOwner {
             walk.took = started.elapsed();
             crate::rt_control::shadow_late_pages::note_walk(&walk);
         }
-        if total_invalidated_subpages > 0 {
-            self.core
-                .coherent_page_invalidations
-                .fetch_add(total_invalidated_subpages, Ordering::Relaxed);
-            super::diag::record_global_shadow_coherent_page_invalidations(
-                total_invalidated_subpages,
-            );
-            self.core.generation.fetch_add(1, Ordering::AcqRel);
-        }
-        total_invalidated_subpages
+        self.core.note_written_pages(total_written_pages);
+        total_written_pages
     }
 }

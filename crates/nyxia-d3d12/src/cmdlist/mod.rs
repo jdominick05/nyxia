@@ -620,9 +620,6 @@ fn replay_ops_timed(
         .then_some(shadow_arena)
         .flatten()
         .filter(|sa| sa.has_any());
-    if let Some(sa) = active_sa {
-        let _ = sa.reconcile_coherent_cpu_writes();
-    }
     let mut in_pass = false;
     let mut indirect_chunks: Vec<BufferId> = Vec::new();
     for (op_idx, op) in ops.iter().enumerate() {

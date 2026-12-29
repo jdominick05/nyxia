@@ -24,6 +24,7 @@ use super::ownership::{
     merge_into_sorted_spans, normalize_spans, subtract_sorted_spans,
 };
 use super::walk::hashed_subpages;
+use super::written::WrittenCopies;
 use super::{
     DEFAULT_SHADOW_INITIAL_FILL_TIMEOUT, MAX_RECORDED_MUTATING_SHADOW_SUBRANGE_BYTES,
     MAX_RECORDED_MUTATING_SHADOW_SUBRANGES, MAX_RECORDED_RT_BUILDER_SUBRANGES, PAGE_HASH_UNTRACKED,
@@ -645,6 +646,17 @@ struct PendingShadowCopy {
     end: u64,
 }
 
+/// The guest to shadow copies the next pre-submit flush makes.
+#[derive(Default)]
+pub(super) struct PendingCopies {
+    /// Promotion gaps, copied from guest memory as it is when the list runs.
+    live: Vec<PendingShadowCopy>,
+    /// What the CPU wrote into `Shadow` parts, copied aside. They go after `live`.
+    pub(super) written: WrittenCopies,
+    /// Entries of `written` that a flush has taken and not finished.
+    written_in_flight: usize,
+}
+
 pub(super) struct ShadowArenaCore {
     host: Arc<dyn HostGpu>,
     buffer_addrs: Arc<BufferAddressRegistry>,
@@ -683,7 +695,9 @@ pub(super) struct ShadowArenaCore {
     ///
     /// Lock order: strict leaf mutex (may be acquired inside `entry.ownership.lock()` or
     /// `pre_submit_flush_gate`, NEVER acquires any other lock, NEVER held across host calls).
-    pending_pre_submit_copies: Mutex<Vec<PendingShadowCopy>>,
+    pub(super) pending_pre_submit_copies: Mutex<PendingCopies>,
+    /// Written copies queued or in flight, kept with the queue; see [`Self::note_written_pending`].
+    written_pending: AtomicUsize,
     /// Count of queued plus currently in-flight (drained and awaiting GPU fence completion)
     /// pre-submit shadow copies (`#1095`). Incremented on enqueue while holding `entry.ownership`
     /// and decremented strictly after `submit_and_wait` finishes (or retired entries are dropped)
@@ -792,6 +806,23 @@ impl Drop for CopyEpochPinGuard<'_> {
 }
 
 impl ShadowArenaCore {
+    /// Keep the lock-free count of pending written copies with the queue it describes.
+    pub(super) fn note_written_pending(&self, pending: &PendingCopies) {
+        self.written_pending.store(
+            pending.written.len() + pending.written_in_flight,
+            Ordering::Release,
+        );
+    }
+
+    /// Count pages found written by the CPU while `Shadow`.
+    pub(super) fn note_written_pages(&self, pages: u64) {
+        if pages > 0 {
+            self.coherent_page_invalidations
+                .fetch_add(pages, Ordering::Relaxed);
+            record_global_shadow_coherent_page_invalidations(pages);
+        }
+    }
+
     #[inline]
     fn rebar_telemetry_arc(&self) -> &Arc<RebarTelemetry> {
         self.rebar_telemetry
@@ -1200,7 +1231,8 @@ impl ShadowArenaOwner {
             coherent_page_invalidations: AtomicU64::new(0),
             pre_submit_flushes: AtomicU64::new(0),
             pre_submit_copy_bytes: AtomicU64::new(0),
-            pending_pre_submit_copies: Mutex::new(Vec::new()),
+            pending_pre_submit_copies: Mutex::new(PendingCopies::default()),
+            written_pending: AtomicUsize::new(0),
             pending_or_in_flight_pre_submit_copies: AtomicUsize::new(0),
             pre_submit_flush_gate: Mutex::new(()),
             query,
@@ -1343,6 +1375,7 @@ impl ShadowArenaOwner {
             .pending_or_in_flight_pre_submit_copies
             .load(Ordering::Acquire)
             != 0
+            || self.core.written_pending.load(Ordering::Acquire) != 0
     }
 
     /// Number of queued plus in-flight pre-submit `S_guest -> S_shadow` copies (`#1095`).
@@ -1353,6 +1386,18 @@ impl ShadowArenaOwner {
         self.core
             .pending_or_in_flight_pre_submit_copies
             .load(Ordering::Acquire)
+            + self.core.written_pending.load(Ordering::Acquire)
+    }
+
+    /// The written copies a flush took have run, or never will.
+    fn finish_written_copies(&self) {
+        let mut q = self
+            .core
+            .pending_pre_submit_copies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        q.written_in_flight = 0;
+        self.core.note_written_pending(&q);
     }
 
     /// Flush all queued pre-submit `S_guest -> S_shadow` promotion gap copies on a dedicated
@@ -1373,12 +1418,7 @@ impl ShadowArenaOwner {
         // Fast path: safe because `pending_or_in_flight_pre_submit_copies` stays non-zero until
         // after `submit_and_wait` finishes inside `pre_submit_flush_gate`, so Queue 2 cannot
         // bypass Queue 1's in-flight pre-submit copy.
-        if self
-            .core
-            .pending_or_in_flight_pre_submit_copies
-            .load(Ordering::Acquire)
-            == 0
-        {
+        if !self.has_pending_pre_submit_copies() {
             return Ok(0);
         }
         let _flush_gate = self
@@ -1386,15 +1426,17 @@ impl ShadowArenaOwner {
             .pre_submit_flush_gate
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let drained: Vec<PendingShadowCopy> = {
+        let (drained, written): (Vec<PendingShadowCopy>, WrittenCopies) = {
             let mut q = self
                 .core
                 .pending_pre_submit_copies
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            std::mem::take(&mut *q)
+            let written = q.written.take();
+            q.written_in_flight = written.len();
+            (std::mem::take(&mut q.live), written)
         };
-        if drained.is_empty() {
+        if drained.is_empty() && written.is_empty() {
             return Ok(0);
         }
         let drained_count = drained.len();
@@ -1431,7 +1473,7 @@ impl ShadowArenaOwner {
         let live_count = live_items.len();
         let retired_count = drained_count - live_count;
 
-        if grouped.is_empty() {
+        if grouped.is_empty() && written.is_empty() {
             self.core
                 .pending_or_in_flight_pre_submit_copies
                 .fetch_sub(drained_count, Ordering::AcqRel);
@@ -1446,13 +1488,16 @@ impl ShadowArenaOwner {
             }
         }
 
-        let requeue_live = |live: Vec<PendingShadowCopy>| {
+        let requeue_live = |live: Vec<PendingShadowCopy>, written: WrittenCopies| {
             let mut q = self
                 .core
                 .pending_pre_submit_copies
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            q.extend(live);
+            q.live.extend(live);
+            q.written.put_back(written);
+            q.written_in_flight = 0;
+            self.core.note_written_pending(&q);
             drop(q);
             if retired_count > 0 {
                 self.core
@@ -1466,14 +1511,14 @@ impl ShadowArenaOwner {
             Ok(c) => c,
             Err(err) => {
                 drop(epoch_pin);
-                requeue_live(live_items);
+                requeue_live(live_items, written);
                 return Err(err);
             }
         };
         if let Err(err) = host.begin_command_list(cmd) {
             host.destroy_command_list(cmd);
             drop(epoch_pin);
-            requeue_live(live_items);
+            requeue_live(live_items, written);
             return Err(err);
         }
         for (slab_id, entry, spans) in &grouped {
@@ -1488,17 +1533,32 @@ impl ShadowArenaOwner {
                 let _ = host.end_command_list(cmd);
                 host.destroy_command_list(cmd);
                 drop(epoch_pin);
-                requeue_live(live_items);
+                requeue_live(live_items, written);
                 return Err(err);
             }
         }
+        // After the promotion copies, so that what was copied aside is what the shadow ends with.
+        let staging = match self.emit_written_copies(host, cmd, &written) {
+            Ok(staging) => staging,
+            Err(err) => {
+                let _ = host.end_command_list(cmd);
+                host.destroy_command_list(cmd);
+                drop(epoch_pin);
+                requeue_live(live_items, written);
+                return Err(err);
+            }
+        };
         if let Err(err) = host.end_command_list(cmd) {
             host.destroy_command_list(cmd);
+            for (buffer, _) in staging {
+                host.destroy_buffer(buffer);
+            }
             drop(epoch_pin);
-            requeue_live(live_items);
+            requeue_live(live_items, written);
             return Err(err);
         }
         drop(epoch_pin);
+        total_copy_bytes += staging.iter().map(|&(_, size)| size).sum::<u64>();
 
         let timeout = self.configured_initial_fill_timeout();
         match submit_and_wait(cmd, timeout) {
@@ -1511,15 +1571,28 @@ impl ShadowArenaOwner {
                 self.core
                     .pending_or_in_flight_pre_submit_copies
                     .fetch_sub(drained_count, Ordering::AcqRel);
+                self.finish_written_copies();
+                for (buffer, _) in staging {
+                    host.destroy_buffer(buffer);
+                }
+                crate::rt_control::shadow_late_pages::note_copy_flush();
                 Ok(total_copy_bytes)
             }
             Err(err) => {
+                // The list may still run, or the device is lost: the reaper keeps the staging
+                // buffers until their work is done and destroys none on a lost device.
+                for (buffer, size) in staging {
+                    self.core
+                        .deferred_buffer_reaper
+                        .retire_buffer(host, buffer, size);
+                }
                 if matches!(err, GpuError::DeviceLost) {
                     self.core
                         .pending_or_in_flight_pre_submit_copies
                         .fetch_sub(drained_count, Ordering::AcqRel);
+                    self.finish_written_copies();
                 } else {
-                    requeue_live(live_items);
+                    requeue_live(live_items, written);
                 }
                 Err(err)
             }
@@ -1918,7 +1991,9 @@ impl ShadowArenaOwner {
                             let mut added = 0usize;
                             for &(gs, ge) in &needed_copies {
                                 if gs < ge {
-                                    q.push(PendingShadowCopy {
+                                    // This copy reads newer bytes than one a walk queued.
+                                    q.written.trim((slab_id, entry.entry_id), gs, ge);
+                                    q.live.push(PendingShadowCopy {
                                         slab_id,
                                         entry_id: entry.entry_id,
                                         start: gs,
@@ -1932,6 +2007,7 @@ impl ShadowArenaOwner {
                                     .pending_or_in_flight_pre_submit_copies
                                     .fetch_add(added, Ordering::Release);
                             }
+                            self.core.note_written_pending(&q);
                         }
                         break did_change;
                     } else {
@@ -1956,16 +2032,18 @@ impl ShadowArenaOwner {
                             verified_boundaries.insert((old_s, old_e), (old_h, cur_h));
                         }
                     }
-                    if !modified.is_empty() {
+                    if immediate.is_none() {
+                        let (pages, _) = self.keep_written(&entry, &modified);
+                        self.core.note_written_pages(pages);
+                    } else if !modified.is_empty() {
+                        // The queued copies of this call have run: what is copied into `cmd`
+                        // now has to be `Guest` first.
                         let inv = {
                             let mut map = entry.ownership.lock().unwrap_or_else(|p| p.into_inner());
                             map.apply_modified_subpages(&modified)
                         };
                         if inv > 0 {
-                            self.core
-                                .coherent_page_invalidations
-                                .fetch_add(inv, Ordering::Relaxed);
-                            record_global_shadow_coherent_page_invalidations(inv);
+                            self.core.note_written_pages(inv);
                             self.core.generation.fetch_add(1, Ordering::AcqRel);
                         }
                     }
@@ -2225,19 +2303,8 @@ impl ShadowArenaOwner {
                             verified_boundaries.insert((old_s, old_e), (old_h, cur_h));
                         }
                     }
-                    if !modified.is_empty() {
-                        let inv = {
-                            let mut map = entry.ownership.lock().unwrap_or_else(|p| p.into_inner());
-                            map.apply_modified_subpages(&modified)
-                        };
-                        if inv > 0 {
-                            self.core
-                                .coherent_page_invalidations
-                                .fetch_add(inv, Ordering::Relaxed);
-                            record_global_shadow_coherent_page_invalidations(inv);
-                            self.core.generation.fetch_add(1, Ordering::AcqRel);
-                        }
-                    }
+                    let (pages, _) = self.keep_written(&entry, &modified);
+                    self.core.note_written_pages(pages);
                 }
                 RecordWork::HashSubpages(missing_subpages) => {
                     for (sub_s, sub_e) in missing_subpages {
@@ -2613,10 +2680,9 @@ impl ShadowArenaOwner {
     /// tables are committed (`#1167`). Without it a second queue can promote a range, or give one
     /// back to the guest, between another call's staleness check and its `host.submit`.
     ///
-    /// It covers submissions only. These still change ownership while it is held: reconciles at
-    /// record and dispatch time and in VA-table syncs, record-time promotions, guest `Unmap` and
-    /// other CPU-write notifications, the completion worker's copy-back to guest memory, and the
-    /// upload flush of a batch outside shadow mode.
+    /// It covers submissions only. These still change ownership while it is held: record-time
+    /// promotions, guest `Unmap` and other CPU-write notifications, the completion worker's
+    /// copy-back to guest memory, and the upload flush of a batch outside shadow mode.
     ///
     /// Lock order: outermost, before `pre_submit_flush_gate`, `heap_reconcile_gate`,
     /// `queue.timeline` and any recording lock. Under it the caller may wait only for GPU work

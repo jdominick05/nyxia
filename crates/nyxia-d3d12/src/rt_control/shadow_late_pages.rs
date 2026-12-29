@@ -49,6 +49,9 @@ pub(crate) struct Walk {
     pub(crate) took: Duration,
     pub(crate) ranges: RangeSizes,
     pub(crate) read_bytes: u64,
+    /// Written pages queued to be copied into the shadow again.
+    pub(crate) recopied_pages: u64,
+    pub(crate) recopied_bytes: u64,
 }
 
 #[derive(Default)]
@@ -71,6 +74,10 @@ struct Counts {
     window_ranges: RangeSizes,
     /// The window's `ExecuteCommandLists` calls made while a shadow existed.
     window_executes: u64,
+    /// The window's recopied pages and bytes, and the pre-submit copy lists it waited for.
+    window_recopied_pages: u64,
+    window_recopied_bytes: u64,
+    window_copy_flushes: u64,
 }
 
 impl Counts {
@@ -84,6 +91,8 @@ impl Counts {
         self.total += walk.late_pages;
         self.longest_range = self.longest_range.max(walk.longest_range);
         self.far_cycle = self.far_cycle.max(walk.far_cycle);
+        self.window_recopied_pages += walk.recopied_pages;
+        self.window_recopied_bytes += walk.recopied_bytes;
         if walk.read_bytes >= self.window_most_read {
             self.window_most_read = walk.read_bytes;
             self.window_ranges = walk.ranges;
@@ -105,6 +114,9 @@ impl Counts {
         let longest = std::mem::take(&mut self.window_longest_walk);
         let frames = std::mem::take(&mut self.window_frames);
         let executes = std::mem::take(&mut self.window_executes);
+        let recopied_pages = std::mem::take(&mut self.window_recopied_pages);
+        let recopied_mb = std::mem::take(&mut self.window_recopied_bytes) >> 20;
+        let flushes = std::mem::take(&mut self.window_copy_flushes);
         let read = std::mem::take(&mut self.window_most_read);
         let RangeSizes { counts, bytes } = std::mem::take(&mut self.window_ranges);
         self.window_started = Some(now);
@@ -114,7 +126,8 @@ impl Counts {
         self.lines += 1;
         Some(format!(
             "[nyxia-rt-validate] shadow_late_pages past_256mib={pages} total={} frame={} walks={walks} walks_per_frame={:.1} ms_per_walk={:.1} ms_max={:.1} far_cycle_walks={} longest_range_mb={} \
-             most_read_mb={} owned_mb={} ranges_under_1mb={} under_16mb={} under_256mb={} larger={} execute_calls={executes}",
+             most_read_mb={} owned_mb={} ranges_under_1mb={} under_16mb={} under_256mb={} larger={} execute_calls={executes} \
+             recopied_pages={recopied_pages} recopied_mb={recopied_mb} copy_flushes={flushes}",
             self.total,
             self.frames,
             walks as f64 / frames as f64,
@@ -172,6 +185,13 @@ pub(crate) fn note_execute() {
     }
 }
 
+/// Count a pre-submit copy list that was submitted and waited for.
+pub(crate) fn note_copy_flush() {
+    if super::rt_diag_validate_env_enabled() {
+        with_counts(|counts| counts.window_copy_flushes += 1);
+    }
+}
+
 /// Count a presented frame and print the line of the window it ends.
 pub(crate) fn on_present() {
     if !super::rt_diag_validate_env_enabled() {
@@ -216,6 +236,8 @@ mod tests {
                 sizes
             },
             read_bytes: ms << 20,
+            recopied_pages: 2,
+            recopied_bytes: 2 << 20,
         };
         counts.walk(&walk(3, 300 << 20, 4));
         counts.walk(&walk(2, 1 << 20, 8));
@@ -225,7 +247,7 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "[nyxia-rt-validate] shadow_late_pages past_256mib=5 total=5 frame=240 walks=2 walks_per_frame=0.0 ms_per_walk=6.0 ms_max=8.0 far_cycle_walks=6 longest_range_mb=300 most_read_mb=8 owned_mb=300 ranges_under_1mb=1 under_16mb=0 under_256mb=0 larger=1 execute_calls=0"
+                "[nyxia-rt-validate] shadow_late_pages past_256mib=5 total=5 frame=240 walks=2 walks_per_frame=0.0 ms_per_walk=6.0 ms_max=8.0 far_cycle_walks=6 longest_range_mb=300 most_read_mb=8 owned_mb=300 ranges_under_1mb=1 under_16mb=0 under_256mb=0 larger=1 execute_calls=0 recopied_pages=4 recopied_mb=4 copy_flushes=0"
             ]
         );
         // A slow frame with walks ends the window without waiting for its frames.
@@ -234,7 +256,7 @@ mod tests {
         assert_eq!(
             counts.frame(start + WINDOW_TIME).as_deref(),
             Some(
-                "[nyxia-rt-validate] shadow_late_pages past_256mib=0 total=5 frame=241 walks=2 walks_per_frame=2.0 ms_per_walk=10.0 ms_max=10.0 far_cycle_walks=6 longest_range_mb=300 most_read_mb=10 owned_mb=300 ranges_under_1mb=1 under_16mb=0 under_256mb=0 larger=1 execute_calls=0"
+                "[nyxia-rt-validate] shadow_late_pages past_256mib=0 total=5 frame=241 walks=2 walks_per_frame=2.0 ms_per_walk=10.0 ms_max=10.0 far_cycle_walks=6 longest_range_mb=300 most_read_mb=10 owned_mb=300 ranges_under_1mb=1 under_16mb=0 under_256mb=0 larger=1 execute_calls=0 recopied_pages=4 recopied_mb=4 copy_flushes=0"
             )
         );
         assert_eq!(

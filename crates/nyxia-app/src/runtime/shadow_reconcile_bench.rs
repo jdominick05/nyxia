@@ -139,12 +139,22 @@ fn arena(
     pinner: Arc<dyn GuestMemoryPinner>,
 ) -> Arc<ShadowArenaOwner> {
     let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    arena_on(&host, shape, guest, query, pinner)
+}
+
+fn arena_on(
+    host: &Arc<dyn HostGpu>,
+    shape: &Shape,
+    guest: &[usize],
+    query: VirtualAllocationQueryCallback,
+    pinner: Arc<dyn GuestMemoryPinner>,
+) -> Arc<ShadowArenaOwner> {
     let addrs = Arc::new(BufferAddressRegistry::default());
     let reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::new(
         DeviceTimeline::new(),
     )));
     let arena = Arc::new(
-        ShadowArenaOwner::new(Arc::clone(&host), Arc::clone(&addrs), reaper)
+        ShadowArenaOwner::new(Arc::clone(host), Arc::clone(&addrs), reaper)
             .with_guest_memory_hooks(Some(query), Some(pinner)),
     );
     let list = host
@@ -167,7 +177,7 @@ fn arena(
         for &(start, len) in &slab.ranges {
             arena
                 .promote_range_to_shadow(
-                    &*host,
+                    &**host,
                     list,
                     CommandListKind::Compute,
                     id,
@@ -377,6 +387,81 @@ fn shadow_reconcile_frame_cost() {
             shape.ranges(),
             shape.tracked_pages() * PAGE / MIB,
             ms / ASKS as f64
+        );
+    }
+    drop(arena);
+    for base in guest {
+        let _ = kernel.virtual_free(base, 0, MEM_RELEASE);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One walk and its flush when the CPU wrote nothing, 1, 100 and 10,000 pages since the last: the
+/// host's part of the cost. The mock host copies and waits for nothing on a GPU.
+#[test]
+#[ignore = "benchmark: run with --release --ignored --nocapture"]
+fn shadow_written_pages_cost() {
+    let dir = std::env::temp_dir().join(format!("nyxia-shadow-written-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let kernel = new_kernel(&dir);
+    let shape = shape("split", 512 * MIB, 128 * MIB);
+    let guest = guest_memory(&kernel, &shape);
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let arena = arena_on(
+        &host,
+        &shape,
+        &guest,
+        kernel_virtual_allocation_query(&kernel),
+        kernel_guest_memory_pinner(&kernel),
+    );
+    let flush = || {
+        arena
+            .flush_pending_pre_submit_copies(&*host, |list, _| {
+                host.destroy_command_list(list);
+                Ok(())
+            })
+            .expect("flush")
+    };
+    flush();
+    // Every tracked page, as (slab, offset).
+    let pages: Vec<(usize, u64)> = shape
+        .slabs
+        .iter()
+        .enumerate()
+        .flat_map(|(slab, s)| {
+            s.ranges.iter().flat_map(move |&(start, len)| {
+                (0..len / PAGE).map(move |page| (slab, start + page * PAGE))
+            })
+        })
+        .collect();
+    let mut value = 0u8;
+    for written in [0usize, 1, 100, 10_000] {
+        let mut runs: Vec<(f64, f64)> = (0..7)
+            .map(|_| {
+                value = value.wrapping_add(1);
+                for n in 0..written {
+                    let (slab, offset) = pages[n * pages.len() / written];
+                    // SAFETY: inside the committed slab.
+                    unsafe {
+                        (guest[slab] as *mut u8)
+                            .add(offset as usize)
+                            .write_volatile(value)
+                    }
+                }
+                let start = Instant::now();
+                let found = arena.reconcile_coherent_cpu_writes_force();
+                let walk_ms = start.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(found, written as u64);
+                let start = Instant::now();
+                flush();
+                (walk_ms, start.elapsed().as_secs_f64() * 1000.0)
+            })
+            .collect();
+        runs.sort_by(|a, b| (a.0 + a.1).total_cmp(&(b.0 + b.1)));
+        let (walk_ms, flush_ms) = runs[runs.len() / 2];
+        println!(
+            "written_pages={written} tracked_mb={} walk_ms={walk_ms:.2} flush_ms={flush_ms:.2}",
+            shape.tracked_pages() * PAGE / MIB
         );
     }
     drop(arena);
