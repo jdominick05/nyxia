@@ -349,27 +349,29 @@ fn a_submission_waits_for_the_list_that_another_thread_is_sending() {
     scene.assert_upload_then_titles(start, 1);
 }
 
-/// The CPU side of 14 changed textures of 256 KiB, one at a time against through the list. The
-/// mock's submissions cost next to nothing, so what a driver saves by fewer of them is not here.
+/// The CPU side of 14 changed textures, one at a time against through the list. The mock's
+/// submissions cost next to nothing, so what a driver saves by fewer of them is not here.
 #[test]
 #[ignore = "a benchmark"]
 fn bench_changed_textures_one_at_a_time_and_through_the_list() {
     const TEXTURES: usize = 14;
-    const ROUNDS: u32 = 200;
-    for kind in KINDS {
+    for (kind, size, rounds) in KINDS
+        .into_iter()
+        .flat_map(|kind| [(kind, 256, 200u32), (kind, 1024, 30)])
+    {
         let mock = Arc::new(MockHost::new());
         let host: Arc<dyn HostGpu> = mock.clone();
         let tracker = UploadTracker::with_host_and_dirty_page_tracker(&host, None);
         let telemetry = Arc::new(InlineTextureResidencyTelemetry::new());
         let mut textures: Vec<Texture> = (0..TEXTURES)
-            .map(|_| texture(&host, tracker.staging_reaper(), &telemetry, kind, 256))
+            .map(|_| texture(&host, tracker.staging_reaper(), &telemetry, kind, size))
             .collect();
         for t in &textures {
             assert!(t.backing.upload_dirty_subresources(&host).unwrap() > 0);
         }
         let mut times = [Duration::ZERO; 2];
         let mut submissions = [0u64; 2];
-        for round in 0..ROUNDS * 2 {
+        for round in 0..rounds * 2 {
             let listed = round % 2;
             textures.iter_mut().for_each(|t| {
                 t.guest.fill((round % 251) as u8 + 2);
@@ -391,11 +393,11 @@ fn bench_changed_textures_one_at_a_time_and_through_the_list() {
             submissions[listed as usize] += mock.submissions() - before;
         }
         println!(
-            "{kind:?}: one at a time {:?} and {} submissions, listed {:?} and {}",
-            times[0] / ROUNDS,
-            submissions[0] / u64::from(ROUNDS),
-            times[1] / ROUNDS,
-            submissions[1] / u64::from(ROUNDS),
+            "{kind:?} {size}: one at a time {:?} and {} submissions, listed {:?} and {}",
+            times[0] / rounds,
+            submissions[0] / u64::from(rounds),
+            times[1] / rounds,
+            submissions[1] / u64::from(rounds),
         );
     }
 }
