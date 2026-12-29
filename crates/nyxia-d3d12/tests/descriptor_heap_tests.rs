@@ -570,6 +570,13 @@ macro_rules! forward_hostgpu_rest {
 }
 
 impl HostGpu for RecordingHost {
+    fn global_barriers(
+        &self,
+        _list: CommandListId,
+        _barriers: &[gantry_host_api::execution::GlobalBarrier],
+    ) -> GpuResult<()> {
+        Ok(())
+    }
     forward_hostgpu_rest!();
 
     fn features(&self) -> &Features {
@@ -1142,6 +1149,16 @@ fn bind_dummy_cs_pso(dev: &ComPtr<ID3D12Device>, list: *mut c_void) {
     let vt = cmdlist_vtbl(list);
     unsafe {
         (vt.set_pipeline_state)(list, cs_pso.as_void_ptr());
+    }
+}
+
+/// Record one command (a UAV barrier on nothing), so that the list takes its host list.
+fn open_host_list(list: *mut c_void) {
+    let barrier = nyxia_d3d12::types::D3D12_RESOURCE_BARRIER::uav(std::ptr::null_mut());
+    // SAFETY: A live command list and one valid barrier.
+    unsafe {
+        let vtbl = (*list.cast::<ID3D12GraphicsCommandList>()).vtbl;
+        ((*vtbl).resource_barrier)(list, 1, &barrier);
     }
 }
 
@@ -3705,6 +3722,8 @@ fn set_descriptor_heaps_null_misaligned_and_replay_validation() {
     let srv_host = host_heap_id(srv_heap);
     let sampler_host = host_heap_id(sampler_heap);
     let (allocator, list) = create_command_list(&dev);
+    // These tests are about what a list with a host list passes on.
+    open_host_list(list);
     let vt = cmdlist_vtbl(list);
 
     let mut valid = [srv_heap, sampler_heap];
@@ -4902,6 +4921,8 @@ fn rs_set_viewports_invalid_arrays_preserve_state_replay_and_pass_reapplication(
     let dev = make_device(&host);
     let (rtv_heap, rt_tex, rtv_cpu) = create_rtv_fixture(&dev);
     let (allocator, list) = create_command_list(&dev);
+    // These tests are about what a list with a host list passes on.
+    open_host_list(list);
     let vt = cmdlist_vtbl(list);
     let vp = D3D12_VIEWPORT {
         top_left_x: 1.5,
@@ -5014,6 +5035,8 @@ fn rs_set_scissor_rects_invalid_arrays_preserve_state_replay_and_pass_reapplicat
     let dev = make_device(&host);
     let (rtv_heap, rt_tex, rtv_cpu) = create_rtv_fixture(&dev);
     let (allocator, list) = create_command_list(&dev);
+    // These tests are about what a list with a host list passes on.
+    open_host_list(list);
     let vt = cmdlist_vtbl(list);
     let rect = D3D12_RECT {
         left: 4,
@@ -5240,6 +5263,8 @@ fn ia_set_vertex_buffers_invalid_pointer_count_and_state_validation() {
         _ => panic!("expected buffer resource"),
     };
     let (allocator, list) = create_command_list(&dev);
+    // These tests are about what a list with a host list passes on.
+    open_host_list(list);
     let vt = cmdlist_vtbl(list);
     let view = D3D12_VERTEX_BUFFER_VIEW {
         buffer_location: buf_va,
@@ -5359,6 +5384,7 @@ fn ia_set_vertex_buffers_invalid_pointer_count_and_state_validation() {
     // Host content validation (zero stride) still reaches the host and records its error.
     let (allocator2, list2) = create_command_list(&dev);
     let vt2 = cmdlist_vtbl(list2);
+    open_host_list(list2);
     let bad_stride = D3D12_VERTEX_BUFFER_VIEW {
         buffer_location: buf_va,
         size_in_bytes: 64,
@@ -5389,6 +5415,7 @@ fn ia_set_vertex_buffers_invalid_pointer_count_and_state_validation() {
     // Close failure exactly as before local validation was added.
     let (allocator3, list3) = create_command_list(&dev);
     let vt3 = cmdlist_vtbl(list3);
+    open_host_list(list3);
     let above_host_cap = vec![view; host_cap as usize + 1];
     let before_cap = host.vertex_buffer_calls().len();
     unsafe {

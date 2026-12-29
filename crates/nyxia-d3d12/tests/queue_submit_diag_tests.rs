@@ -131,6 +131,13 @@ impl SubmitDiagHost {
 }
 
 impl HostGpu for SubmitDiagHost {
+    fn global_barriers(
+        &self,
+        _list: CommandListId,
+        _barriers: &[gantry_host_api::execution::GlobalBarrier],
+    ) -> GpuResult<()> {
+        Ok(())
+    }
     fn adapter_info(&self) -> &AdapterInfo {
         self.inner.adapter_info()
     }
@@ -561,6 +568,16 @@ fn cpu_fence_value(fence: &ComPtr<ID3D12Fence>) -> u64 {
 }
 
 /// Closed command list built through the device COM path, matching real callers.
+/// Record one command (a UAV barrier on nothing), so that the list takes its host list.
+fn open_host_list(list: *mut c_void) {
+    let barrier = nyxia_d3d12::types::D3D12_RESOURCE_BARRIER::uav(std::ptr::null_mut());
+    // SAFETY: A live command list and one valid barrier.
+    unsafe {
+        let vtbl = (*list.cast::<ID3D12GraphicsCommandList>()).vtbl;
+        ((*vtbl).resource_barrier)(list, 1, &barrier);
+    }
+}
+
 struct DeviceClosedList {
     _dev: ComPtr<ID3D12Device>,
     cl: ComPtr<ID3D12GraphicsCommandList>,
@@ -614,6 +631,7 @@ impl DeviceClosedList {
             )
         };
         let cl_vt = unsafe { &*cl.vtbl };
+        open_host_list(cl.as_void_ptr());
         assert_eq!(unsafe { (cl_vt.close)(cl.as_void_ptr()) }, S_OK);
 
         Self {
@@ -639,6 +657,7 @@ fn create_closed_list_direct(host: Arc<dyn HostGpu>) -> ComPtr<ID3D12GraphicsCom
     )
     .expect("create command list");
     let vt = unsafe { &*cl.vtbl };
+    open_host_list(cl.as_void_ptr());
     assert_eq!(unsafe { (vt.close)(cl.as_void_ptr()) }, S_OK);
     cl
 }
@@ -680,8 +699,7 @@ fn execute_submit_error_is_observed_void_and_not_retried() {
 
 #[test]
 fn duplicate_list_in_batch_replays_and_submits_safely() {
-    let mock = Arc::new(MockHost::new());
-    let host: Arc<dyn HostGpu> = mock.clone();
+    let (diag, host) = host_pair(FaultQueues::default());
     let list = DeviceClosedList::new(Arc::clone(&host));
     let queue = new_test_queue(host);
     let qp = queue.as_void_ptr();
@@ -690,7 +708,7 @@ fn duplicate_list_in_batch_replays_and_submits_safely() {
     let lists = [list.ptr(), list.ptr()];
     call_execute(&queue, &lists);
 
-    assert_eq!(mock.submissions(), 1);
+    assert_eq!(diag.inner.submissions(), 1);
     assert_eq!(queue.ref_count(), 1);
     assert_eq!(unsafe { *(qp as *const usize) }, header_before);
 }
@@ -1325,11 +1343,13 @@ fn queue_submit_diag_child_quiet_exit_command_list() {
     };
     // SAFETY: As above.
     let close = || unsafe { ((*list.vtbl).close)(list.as_void_ptr()) };
+    let record = || open_host_list(list.as_void_ptr());
 
     // Before the revoke the host is live and still gets every call.
     sink.request_exit();
     host.reset_attempts();
     assert_eq!(reset(), S_OK);
+    record();
     assert_eq!(close(), S_OK);
     assert_eq!(host.begin_attempts.load(Ordering::SeqCst), 1);
     assert_eq!(host.end_attempts.load(Ordering::SeqCst), 1);
@@ -1343,9 +1363,12 @@ fn queue_submit_diag_child_quiet_exit_command_list() {
     };
     // A failure of the live host is not the closed session's refusal, so it stays a failure.
     fail_begin(GpuError::Unsupported("synthetic begin"));
-    assert_eq!(reset(), E_FAIL);
+    assert_eq!(reset(), S_OK);
+    record();
+    assert_eq!(close(), E_FAIL);
     assert!(sink.is_quiet_exit());
     assert_eq!(reset(), S_OK);
+    record();
     host.faults
         .lock()
         .expect("fault queues lock")
@@ -1364,7 +1387,10 @@ fn queue_submit_diag_child_quiet_exit_command_list() {
             std::ptr::null_mut(),
         )
     };
-    assert_eq!(hr, E_FAIL);
+    assert_eq!(hr, S_OK);
+    open_host_list(bare.as_void_ptr());
+    // SAFETY: As above.
+    assert_eq!(unsafe { ((*bare.vtbl).close)(bare.as_void_ptr()) }, E_FAIL);
     assert!(sink.is_quiet_exit());
     let queue = new_test_queue(Arc::clone(&dyn_host));
     let (_, signalled) = test_fence(&host, &dyn_host, 0);
@@ -1387,6 +1413,7 @@ fn queue_submit_diag_child_quiet_exit_command_list() {
     closing.shutdown_quiesce(false);
     host.reset_attempts();
     assert_eq!(reset(), S_OK);
+    record();
     // SAFETY: As above.
     unsafe { ((*list.vtbl).dispatch)(list.as_void_ptr(), 1, 1, 1) };
     assert_eq!(close(), S_OK);
@@ -1405,10 +1432,15 @@ fn queue_submit_diag_child_quiet_exit_command_list() {
             std::ptr::null_mut(),
         )
     };
-    assert_eq!(hr, E_FAIL);
+    assert_eq!(hr, S_OK);
+    open_host_list(lost.as_void_ptr());
+    // SAFETY: As above.
+    assert_eq!(unsafe { ((*lost.vtbl).close)(lost.as_void_ptr()) }, E_FAIL);
     assert!(!sink.is_quiet_exit());
     // With the loss latched, even the closed session's refusal is reported.
-    assert_eq!(reset(), E_FAIL);
+    assert_eq!(reset(), S_OK);
+    record();
+    assert_eq!(close(), E_FAIL);
     println!("SUBMIT_DIAG_CHILD_QUIET_LIST_RAN");
 }
 

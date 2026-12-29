@@ -1181,6 +1181,13 @@ struct TelemetryFaultHost {
 }
 
 impl HostGpu for TelemetryFaultHost {
+    fn global_barriers(
+        &self,
+        _list: CommandListId,
+        _barriers: &[gantry_host_api::execution::GlobalBarrier],
+    ) -> GpuResult<()> {
+        Ok(())
+    }
     fn adapter_info(&self) -> &AdapterInfo {
         self.inner.adapter_info()
     }
@@ -1713,13 +1720,16 @@ fn cmdlist_telemetry_counts_attempted_rejected_succeeded_indirect_clear_and_life
         );
     }
 
-    // Close fails due to prior errors, then Reset fails due to begin_command_list failure.
+    // Close fails due to prior errors. Reset begins no host list, so a begin failure reaches the
+    // title at the Close of the first list that needs one.
     assert_eq!(unsafe { (dvt.close)(cl_ptr) }, E_FAIL);
     host.fail_begin_cmdlist.store(true, Ordering::Release);
     assert_eq!(
         unsafe { (dvt.reset)(cl_ptr, alloc, std::ptr::null_mut()) },
-        E_FAIL
+        S_OK
     );
+    open_host_list(cl_ptr);
+    assert_eq!(unsafe { (dvt.close)(cl_ptr) }, E_FAIL);
     host.fail_begin_cmdlist.store(false, Ordering::Release);
 
     let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
@@ -1743,10 +1753,10 @@ fn cmdlist_telemetry_counts_attempted_rejected_succeeded_indirect_clear_and_life
             compute_dispatches_rejected: 4,
             execute_indirect_calls: 2,
             render_target_clears: 1,
-            // null(1) + fail_clear_rt(1) + already_closed(1) + final E_FAIL(1) = 4
-            cmdlist_close_errors: 4,
-            // null(1) + begin_failed(1) = 2
-            cmdlist_reset_errors: 2,
+            // null(1) + fail_clear_rt(1) + already_closed(1) + final E_FAIL(1) + begin_failed(1) = 5
+            cmdlist_close_errors: 5,
+            // null(1)
+            cmdlist_reset_errors: 1,
             unavailable_psos_created: 0,
             unavailable_pso_draws_skipped: 0,
             unavailable_pso_dispatches_skipped: 0,
@@ -1829,10 +1839,27 @@ fn cmdlist_telemetry_counts_attempted_rejected_succeeded_indirect_clear_and_life
     }
 }
 
+/// Record one command (a UAV barrier on nothing), so that the list takes its host list.
+fn open_host_list(list: *mut c_void) {
+    let barrier = nyxia_d3d12::types::D3D12_RESOURCE_BARRIER::uav(std::ptr::null_mut());
+    // SAFETY: A live command list and one valid barrier.
+    unsafe {
+        let vtbl = (*list.cast::<ID3D12GraphicsCommandList>()).vtbl;
+        ((*vtbl).resource_barrier)(list, 1, &barrier);
+    }
+}
+
 #[test]
 fn collect_closed_segments_with_resubmit_tracks_first_repeat_and_reset() {
     let _telemetry_guard = TELEMETRY_LOCK.read().unwrap_or_else(|p| p.into_inner());
-    let cl = new_direct_list();
+    let cl = new_command_list(
+        Arc::new(RoutingCountHost::new()),
+        Arc::new(DescriptorRegistry::new()),
+        Arc::new(BufferAddressRegistry::default()),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("create command list");
     let dvt = unsafe { &*cl.vtbl };
     let list = cl.as_void_ptr();
 
@@ -1840,6 +1867,8 @@ fn collect_closed_segments_with_resubmit_tracks_first_repeat_and_reset() {
     assert!(cl.state.collect_closed_segments().is_none());
     assert!(cl.state.collect_closed_segments_with_resubmit().is_none());
 
+    // A list takes its host list at the first command; one with none has no segment to collect.
+    open_host_list(list);
     assert_eq!(unsafe { (dvt.close)(list) }, S_OK);
 
     // Compatibility helper reads segments without marking submitted.
@@ -1886,6 +1915,7 @@ fn collect_closed_segments_with_resubmit_tracks_first_repeat_and_reset() {
     );
     assert!(cl.state.collect_closed_segments_with_resubmit().is_none());
 
+    open_host_list(list);
     assert_eq!(unsafe { (dvt.close)(list) }, S_OK);
     let (after_reset_ids, after_reset_resubmit) = cl
         .state
@@ -2283,6 +2313,13 @@ impl RoutingCountHost {
 }
 
 impl HostGpu for RoutingCountHost {
+    fn global_barriers(
+        &self,
+        _list: CommandListId,
+        _barriers: &[gantry_host_api::execution::GlobalBarrier],
+    ) -> GpuResult<()> {
+        Ok(())
+    }
     fn adapter_info(&self) -> &AdapterInfo {
         self.inner.adapter_info()
     }
@@ -4051,11 +4088,8 @@ fn lazy_root_flush_switches_graphics_root_signatures_before_pso_without_mismatch
         (v.set_graphics_root_signature)(cl_ptr, rs_a.as_void_ptr());
         (v.set_pipeline_state)(cl_ptr, pso_a.as_void_ptr());
         (v.set_graphics_root_32bit_constants)(cl_ptr, 0, 2, words.as_ptr().cast(), 0);
-        // Must not flush eagerly before draw.
-        assert_eq!(
-            host_impl.take_events(),
-            vec![LazyRootEvent::BindGfx(pipe_a)]
-        );
+        // No host list yet: the first draw takes one, binds the pipeline, then flushes.
+        assert_eq!(host_impl.events_len(), 0);
 
         (v.draw_instanced)(cl_ptr, 3, 1, 0, 0);
         // Switch root signature and stage descriptor table BEFORE binding PSO_B.
@@ -4065,6 +4099,7 @@ fn lazy_root_flush_switches_graphics_root_signatures_before_pso_without_mismatch
         assert_eq!(
             host_impl.take_events(),
             vec![
+                LazyRootEvent::BindGfx(pipe_a),
                 LazyRootEvent::Constants {
                     gfx: Some(pipe_a),
                     cs: None,
@@ -4152,15 +4187,14 @@ fn lazy_root_flush_stages_graphics_constants_before_first_pso_and_draw_indexed()
         assert_eq!(host_impl.events_len(), 0);
 
         (v.set_pipeline_state)(cl.as_void_ptr(), pso_a.as_void_ptr());
-        assert_eq!(
-            host_impl.take_events(),
-            vec![LazyRootEvent::BindGfx(pipe_a)]
-        );
+        // No host list yet: the first draw takes one and applies what was set.
+        assert_eq!(host_impl.events_len(), 0);
 
         (v.draw_indexed_instanced)(cl.as_void_ptr(), 3, 1, 0, 0, 0);
         assert_eq!(
             host_impl.take_events(),
             vec![
+                LazyRootEvent::BindGfx(pipe_a),
                 LazyRootEvent::Constants {
                     gfx: Some(pipe_a),
                     cs: None,
@@ -4237,15 +4271,14 @@ fn lazy_root_flush_stages_compute_roots_before_first_pso_and_dispatch() {
         assert_eq!(host_impl.events_len(), 0);
 
         (v.set_pipeline_state)(cl.as_void_ptr(), pso_cs.as_void_ptr());
-        assert_eq!(
-            host_impl.take_events(),
-            vec![LazyRootEvent::BindCs(cs_pipe)]
-        );
+        // No host list yet: the first dispatch takes one and applies what was set.
+        assert_eq!(host_impl.events_len(), 0);
 
         (v.dispatch)(cl.as_void_ptr(), 1, 1, 1);
         assert_eq!(
             host_impl.take_events(),
             vec![
+                LazyRootEvent::BindCs(cs_pipe),
                 LazyRootEvent::Constants {
                     gfx: None,
                     cs: Some(cs_pipe),
@@ -4314,14 +4347,15 @@ fn lazy_root_flush_failure_fails_closed_retries_and_fails_close() {
         (gv.set_graphics_root_signature)(gfx_cl.as_void_ptr(), rs_const.as_void_ptr());
         (gv.set_graphics_root_32bit_constant)(gfx_cl.as_void_ptr(), 0, 0xCAFE, 0);
         (gv.set_pipeline_state)(gfx_cl.as_void_ptr(), pso_b.as_void_ptr());
+        assert_eq!(host_impl.events_len(), 0);
+
+        // First draw: the host list is taken and the pipeline bound; the flush fails, so the draw
+        // is NOT invoked.
+        (gv.draw_instanced)(gfx_cl.as_void_ptr(), 3, 1, 0, 0);
         assert_eq!(
             host_impl.take_events(),
             vec![LazyRootEvent::BindGfx(pipe_b)]
         );
-
-        // First draw: flush fails -> draw is NOT invoked.
-        (gv.draw_instanced)(gfx_cl.as_void_ptr(), 3, 1, 0, 0);
-        assert_eq!(host_impl.events_len(), 0);
         assert_eq!(host_impl.constants_attempts.load(Ordering::Relaxed), 1);
 
         // Second bare draw (no new root/PSO calls): retries flush and still fails closed.
@@ -4393,13 +4427,13 @@ fn lazy_root_flush_failure_fails_closed_retries_and_fails_close() {
         (cv.set_compute_root_signature)(cs_cl.as_void_ptr(), rs_cs.as_void_ptr());
         (cv.set_compute_root_constant_buffer_view)(cs_cl.as_void_ptr(), 0, 0x4000);
         (cv.set_pipeline_state)(cs_cl.as_void_ptr(), pso_cs_bad.as_void_ptr());
+        assert_eq!(cs_host_impl.events_len(), 0);
+
+        (cv.dispatch)(cs_cl.as_void_ptr(), 1, 1, 1);
         assert_eq!(
             cs_host_impl.take_events(),
             vec![LazyRootEvent::BindCs(cs_pipe_bad)]
         );
-
-        (cv.dispatch)(cs_cl.as_void_ptr(), 1, 1, 1);
-        assert_eq!(cs_host_impl.events_len(), 0);
         assert_eq!(cs_host_impl.descriptor_attempts.load(Ordering::Relaxed), 1);
         (cv.dispatch)(cs_cl.as_void_ptr(), 1, 1, 1);
         assert_eq!(cs_host_impl.events_len(), 0);
