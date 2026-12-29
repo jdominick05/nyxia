@@ -1432,7 +1432,6 @@ impl ComputePipelineTemplate {
 pub(crate) mod tests {
     use super::*;
 
-    use std::sync::Condvar;
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -1522,28 +1521,28 @@ pub(crate) mod tests {
 
     /// Hook that blocks the first host create until `release` is called, announcing entry.
     pub(crate) struct Gate {
-        released: Mutex<bool>,
-        cv: Condvar,
+        inner: Arc<nyxia_os::test_wait::BoundedGate>,
     }
 
     impl Gate {
         pub(crate) fn new() -> Arc<Self> {
             Arc::new(Self {
-                released: Mutex::new(false),
-                cv: Condvar::new(),
+                inner: nyxia_os::test_wait::BoundedGate::new(),
             })
         }
 
         pub(crate) fn wait(&self) {
-            let mut released = self.released.lock().unwrap();
-            while !*released {
-                released = self.cv.wait(released).unwrap();
-            }
+            let _ = self
+                .inner
+                .wait_timeout(nyxia_os::test_wait::DEFAULT_TIMEOUT);
         }
 
         pub(crate) fn release(&self) {
-            *self.released.lock().unwrap() = true;
-            self.cv.notify_all();
+            self.inner.release();
+        }
+
+        pub(crate) fn release_guard(&self) -> nyxia_os::test_wait::GateReleaseGuard {
+            self.inner.release_guard()
         }
     }
 
@@ -1554,6 +1553,7 @@ pub(crate) mod tests {
         let fx = Fixture::new();
         let tmpl = Arc::new(fx.mesh(1));
         let gate = Gate::new();
+        let _release = gate.release_guard();
         let (entered_tx, entered_rx) = mpsc::channel::<()>();
         let entered_tx = Mutex::new(entered_tx);
         let hook_gate = Arc::clone(&gate);
@@ -1614,6 +1614,7 @@ pub(crate) mod tests {
         let fx = Fixture::new();
         let tmpl = Arc::new(fx.compute(1, None));
         let gate = Gate::new();
+        let _release = gate.release_guard();
         let (entered_tx, entered_rx) = mpsc::channel::<()>();
         let entered_tx = Mutex::new(entered_tx);
         let hook_gate = Arc::clone(&gate);
@@ -1923,6 +1924,7 @@ pub(crate) mod tests {
     fn concurrent_host_creates_record_inflight_peak_overlaps_and_leader_only_kind_counts() {
         let fx = Fixture::new();
         let gate = Gate::new();
+        let _release = gate.release_guard();
         let (entered_tx, entered_rx) = mpsc::channel::<u32>();
         let entered_tx = Mutex::new(entered_tx);
         let hook_gate = Arc::clone(&gate);

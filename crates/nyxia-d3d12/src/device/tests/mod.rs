@@ -252,6 +252,7 @@ macro_rules! forward_hostgpu_rest {
 }
 
 mod cold_compute_prewarm;
+mod heapless_submit;
 mod inline_srv_upload;
 mod inline_texture_eviction;
 mod rtas_srv;

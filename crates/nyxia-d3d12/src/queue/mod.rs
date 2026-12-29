@@ -493,7 +493,12 @@ impl Drop for CommandQueueState {
                     && let Ok(frames) = r.drain()
                 {
                     for h in frames.into_iter().flatten() {
-                        sink.publish_with_meta(h.frame, Some(h.tex_id), Some(h.tex_state));
+                        sink.publish_with_meta_at(
+                            h.frame,
+                            Some(h.tex_id),
+                            Some(h.tex_state),
+                            Some(h.presented_at),
+                        );
                     }
                 } else {
                     drop(r);
@@ -675,7 +680,12 @@ impl CommandQueueState {
             Ok(frames) => {
                 if let Some(sink) = sink {
                     for h in frames.into_iter().flatten() {
-                        sink.publish_with_meta(h.frame, Some(h.tex_id), Some(h.tex_state));
+                        sink.publish_with_meta_at(
+                            h.frame,
+                            Some(h.tex_id),
+                            Some(h.tex_state),
+                            Some(h.presented_at),
+                        );
                     }
                 }
                 Ok(())
@@ -873,7 +883,12 @@ impl CommandQueueState {
                 };
                 if let Some(frames) = drained {
                     for h in frames.into_iter().flatten() {
-                        sink.publish_with_meta(h.frame, Some(h.tex_id), Some(h.tex_state));
+                        sink.publish_with_meta_at(
+                            h.frame,
+                            Some(h.tex_id),
+                            Some(h.tex_state),
+                            Some(h.presented_at),
+                        );
                     }
                 }
             }
@@ -906,7 +921,12 @@ impl CommandQueueState {
             };
             if let Some(frames) = drained {
                 for h in frames.into_iter().flatten() {
-                    sink.publish_with_meta(h.frame, Some(h.tex_id), Some(h.tex_state));
+                    sink.publish_with_meta_at(
+                        h.frame,
+                        Some(h.tex_id),
+                        Some(h.tex_state),
+                        Some(h.presented_at),
+                    );
                 }
             }
 
@@ -1026,7 +1046,12 @@ impl CommandQueueState {
         crate::trace::record_presented_frame();
         self.maybe_probe_offscreen_rtv(submitted_frame, tex_id);
         for h in harvested.into_iter().flatten() {
-            sink.publish_with_meta(h.frame, Some(h.tex_id), Some(h.tex_state));
+            sink.publish_with_meta_at(
+                h.frame,
+                Some(h.tex_id),
+                Some(h.tex_state),
+                Some(h.presented_at),
+            );
         }
         crate::renderdoc::notify_frame_presented(self.host.as_ref(), submitted_frame, Some(&sink));
         crate::frame_inspect::notify_frame_presented(

@@ -1866,6 +1866,333 @@ fn viewport_frame_upload_is_skipped_while_native_surface_is_shown_unless_screens
     assert_eq!(uploaded, vec![1, 2]);
 }
 
+fn synthetic_presented_frame(index: u64) -> PresentedFrame {
+    PresentedFrame {
+        width: 2,
+        height: 2,
+        rgba8: vec![0x80; 2 * 2 * 4],
+        frame_index: index,
+        elapsed_ms: index as f64 * 16.0,
+    }
+}
+
+#[test]
+fn hud_source_33_333ms_observed_at_31ms_repaints_gives_flat_graph() {
+    use std::sync::Arc;
+
+    use crate::boot_summary::FrameTimeStatsTracker;
+    use crate::config::GameWindowConfig;
+    use crate::game_window::GameWindowState;
+
+    let t0 = Instant::now();
+    let present_period = Duration::from_micros(33_333);
+    let repaint_period = Duration::from_millis(31);
+
+    let sink_with_summary = Arc::new(nyxia_d3d12::FrameSink::new());
+    let summary_tracker = Arc::new(FrameTimeStatsTracker::new());
+    summary_tracker.attach_to_frame_sink(&sink_with_summary);
+
+    let sink_without_summary = nyxia_d3d12::FrameSink::new();
+
+    let mut state_with = GameWindowState::from_config(&GameWindowConfig::default());
+    let mut state_without = GameWindowState::from_config(&GameWindowConfig::default());
+
+    const TOTAL_INTERVALS: u32 = 90;
+    let mut next_present = 0u32;
+    let mut saw_first_interval = false;
+    let mut empty_repaints_after_first = 0u32;
+
+    for repaint_idx in 0..=100u32 {
+        let repaint_at = t0 + repaint_period * repaint_idx;
+        while next_present <= TOTAL_INTERVALS {
+            let present_at = t0 + present_period * next_present;
+            if present_at > repaint_at {
+                break;
+            }
+            // Alternate zero-readback (native Vulkan) and readback publish paths.
+            if next_present % 2 == 0 {
+                sink_with_summary.advance_without_readback_at(present_at);
+                sink_without_summary.advance_without_readback_at(present_at);
+            } else {
+                sink_with_summary.publish_at(
+                    synthetic_presented_frame(u64::from(next_present)),
+                    present_at,
+                );
+                sink_without_summary.publish_at(
+                    synthetic_presented_frame(u64::from(next_present)),
+                    present_at,
+                );
+            }
+            next_present += 1;
+        }
+
+        let d_with = state_with.drain_present_intervals(&sink_with_summary);
+        let d_without = state_without.drain_present_intervals(&sink_without_summary);
+        assert_eq!(d_with, d_without);
+        if d_with.drained > 0 {
+            saw_first_interval = true;
+        } else if saw_first_interval && next_present <= TOTAL_INTERVALS {
+            empty_repaints_after_first += 1;
+        }
+    }
+
+    assert_eq!(next_present, TOTAL_INTERVALS + 1);
+    assert!(
+        empty_repaints_after_first >= 5,
+        "31 ms repaints against 33.333 ms presents must exercise empty-repaint beats"
+    );
+
+    for st in [&state_with, &state_without] {
+        assert_eq!(st.frame_history.len(), TOTAL_INTERVALS as usize);
+        assert_eq!(st.frame_history.dropped_intervals(), 0);
+        for ms in st.frame_history.samples_vec() {
+            assert!(
+                (ms - 33.333).abs() < 0.002,
+                "expected flat 33.333 ms graph, got {ms}"
+            );
+        }
+        assert!((st.frame_history.latest_ms() - 33.333).abs() < 0.002);
+        assert!((st.frame_history.windowed_fps() - 30.0).abs() < 0.05);
+        assert!((st.frame_history.one_percent_low_fps() - 30.0).abs() < 0.05);
+    }
+
+    // The attached boot_summary tracker shares the same FrameSink timestamps.
+    let summary = summary_tracker.snapshot();
+    assert_eq!(summary.streaming.count, 60);
+    assert_eq!(summary.steady_state.count, 30);
+    assert!((summary.steady_state.p50_ms - 33.333).abs() < 1e-6);
+    assert!((summary.steady_state.p95_ms - 33.333).abs() < 1e-6);
+    assert!((summary.steady_state.p99_ms - 33.333).abs() < 1e-6);
+}
+
+#[test]
+fn hud_source_120fps_observed_at_32hz_gives_every_interval() {
+    use crate::config::GameWindowConfig;
+    use crate::game_window::GameWindowState;
+
+    let t0 = Instant::now();
+    let frame_period = Duration::from_nanos(8_333_333);
+    let repaint_period = Duration::from_micros(31_250);
+
+    let sink = nyxia_d3d12::FrameSink::new();
+    let mut state = GameWindowState::from_config(&GameWindowConfig::default());
+
+    const TOTAL_INTERVALS: u32 = 180;
+    let mut next_present = 0u32;
+    let mut max_drained_in_repaint = 0usize;
+
+    for repaint_idx in 0..=52u32 {
+        let repaint_at = t0 + repaint_period * repaint_idx;
+        while next_present <= TOTAL_INTERVALS {
+            let present_at = t0 + frame_period * next_present;
+            if present_at > repaint_at {
+                break;
+            }
+            sink.advance_without_readback_at(present_at);
+            next_present += 1;
+        }
+        let drain = state.drain_present_intervals(&sink);
+        max_drained_in_repaint = max_drained_in_repaint.max(drain.drained);
+    }
+
+    assert_eq!(next_present, TOTAL_INTERVALS + 1);
+    assert!(
+        max_drained_in_repaint >= 4,
+        "32 Hz repaint should observe multiple 120 FPS frames per repaint"
+    );
+    assert_eq!(state.frame_history.len(), TOTAL_INTERVALS as usize);
+    assert_eq!(state.frame_history.dropped_intervals(), 0);
+    for ms in state.frame_history.samples_vec() {
+        assert!((ms - 8.333_333).abs() < 0.002, "got {ms}");
+    }
+    assert!((state.frame_history.windowed_fps() - 120.0).abs() < 0.1);
+    assert!((state.frame_history.one_percent_low_fps() - 120.0).abs() < 0.1);
+
+    // Multiple distinct intervals within one repaint appear as distinct points, not an average.
+    let sink_var = nyxia_d3d12::FrameSink::new();
+    let mut state_var = GameWindowState::from_config(&GameWindowConfig::default());
+    let mut cur = t0;
+    sink_var.advance_without_readback_at(cur);
+    let expected_ms = [6.0_f32, 12.0, 7.0, 8.0];
+    for &ms in &expected_ms {
+        cur += Duration::from_millis(ms as u64);
+        sink_var.advance_without_readback_at(cur);
+    }
+    let drain_var = state_var.drain_present_intervals(&sink_var);
+    assert_eq!(drain_var.drained, 4);
+    assert_eq!(drain_var.dropped, 0);
+    let samples = state_var.frame_history.samples_vec();
+    assert_eq!(samples.len(), expected_ms.len());
+    for (got, want) in samples.iter().zip(expected_ms.iter()) {
+        assert!((got - want).abs() < 0.01, "got {got}, want {want}");
+    }
+}
+
+#[test]
+fn hud_counts_dropped_intervals_when_ui_does_not_drain() {
+    use crate::config::GameWindowConfig;
+    use crate::game_window::GameWindowState;
+    use crate::perf_hud::FRAME_HISTORY_CAPACITY;
+
+    const OVERFLOW: usize = 75;
+    const TOTAL_INTERVALS: usize = nyxia_d3d12::PRESENT_INTERVAL_RING_CAPACITY + OVERFLOW;
+
+    let sink = nyxia_d3d12::FrameSink::new();
+    let mut state = GameWindowState::from_config(&GameWindowConfig::default());
+
+    let mut cur = Instant::now();
+    sink.advance_without_readback_at(cur);
+    for i in 1..=TOTAL_INTERVALS {
+        cur += Duration::from_micros(10_000 + (i as u64) * 10);
+        sink.advance_without_readback_at(cur);
+    }
+
+    let drain = state.drain_present_intervals(&sink);
+    assert_eq!(drain.drained, nyxia_d3d12::PRESENT_INTERVAL_RING_CAPACITY);
+    assert_eq!(drain.dropped, OVERFLOW as u64);
+    assert_eq!(state.frame_history.dropped_intervals(), OVERFLOW as u64);
+    assert_eq!(state.frame_history.len(), FRAME_HISTORY_CAPACITY);
+
+    let samples = state.frame_history.samples_vec();
+    let expected_oldest_ms = 10.0 + ((TOTAL_INTERVALS - FRAME_HISTORY_CAPACITY + 1) as f32) * 0.01;
+    let expected_newest_ms = 10.0 + (TOTAL_INTERVALS as f32) * 0.01;
+    assert!((samples[0] - expected_oldest_ms).abs() < 0.002);
+    assert!((state.frame_history.latest_ms() - expected_newest_ms).abs() < 0.002);
+
+    cur += Duration::from_millis(16);
+    sink.advance_without_readback_at(cur);
+    let drain2 = state.drain_present_intervals(&sink);
+    assert_eq!(drain2.drained, 1);
+    assert_eq!(drain2.dropped, 0);
+    assert_eq!(state.frame_history.dropped_intervals(), OVERFLOW as u64);
+}
+
+#[test]
+fn hud_restart_clears_history_and_dropped_count() {
+    use crate::config::GameWindowConfig;
+    use crate::game_window::GameWindowState;
+
+    let sink1 = nyxia_d3d12::FrameSink::new();
+    let mut state = GameWindowState::from_config(&GameWindowConfig::default());
+
+    let mut cur = Instant::now();
+    sink1.advance_without_readback_at(cur);
+    for _ in 0..(nyxia_d3d12::PRESENT_INTERVAL_RING_CAPACITY + 20) {
+        cur += Duration::from_micros(33_333);
+        sink1.advance_without_readback_at(cur);
+    }
+    let _ = state.drain_present_intervals(&sink1);
+    assert!(!state.frame_history.is_empty());
+    assert_eq!(state.frame_history.dropped_intervals(), 20);
+    assert!(state.frame_history.windowed_fps() > 0.0);
+
+    // Restarting clears all history, cursor state, and counters before attaching to a new sink.
+    state.reset_frame_timing();
+    assert!(state.frame_history.is_empty());
+    assert_eq!(state.frame_history.latest_ms(), 0.0);
+    assert_eq!(state.frame_history.windowed_fps(), 0.0);
+    assert_eq!(state.frame_history.one_percent_low_fps(), 0.0);
+    assert_eq!(state.frame_history.dropped_intervals(), 0);
+    assert_eq!(state.present_cursor.next_seq(), 0);
+
+    let sink2 = nyxia_d3d12::FrameSink::new();
+    let mut t2 = Instant::now();
+    sink2.advance_without_readback_at(t2);
+    for _ in 0..60 {
+        t2 += Duration::from_micros(16_667);
+        sink2.advance_without_readback_at(t2);
+    }
+    let drain2 = state.drain_present_intervals(&sink2);
+    assert_eq!(drain2.drained, 60);
+    assert_eq!(drain2.dropped, 0);
+    assert_eq!(state.frame_history.len(), 60);
+    assert_eq!(state.frame_history.dropped_intervals(), 0);
+    assert!((state.frame_history.windowed_fps() - 60.0).abs() < 0.1);
+    for ms in state.frame_history.samples_vec() {
+        assert!((ms - 16.667).abs() < 0.002);
+    }
+
+    // A freshly created window state for a restarted session likewise starts empty.
+    let fresh = GameWindowState::from_config(&GameWindowConfig::default());
+    assert!(fresh.frame_history.is_empty());
+    assert_eq!(fresh.frame_history.dropped_intervals(), 0);
+    assert_eq!(fresh.present_cursor.next_seq(), 0);
+}
+
+#[test]
+fn hud_leaves_out_a_pause_and_shows_a_standstill() {
+    use crate::config::GameWindowConfig;
+    use crate::game_window::GameWindowState;
+
+    // 1. Explicit pause/resume via `FrameSink::note_present_pause` (short and long pauses).
+    let sink_explicit = nyxia_d3d12::FrameSink::new();
+    let mut state_explicit = GameWindowState::from_config(&GameWindowConfig::default());
+    let mut cur = Instant::now();
+    sink_explicit.advance_without_readback_at(cur);
+    for _ in 0..30 {
+        cur += Duration::from_micros(33_333);
+        sink_explicit.advance_without_readback_at(cur);
+    }
+    let _ = state_explicit.drain_present_intervals(&sink_explicit);
+
+    sink_explicit.note_present_pause();
+    cur += Duration::from_millis(400);
+    sink_explicit.advance_without_readback_at(cur);
+    for _ in 0..15 {
+        cur += Duration::from_micros(33_333);
+        sink_explicit.advance_without_readback_at(cur);
+    }
+    let _ = state_explicit.drain_present_intervals(&sink_explicit);
+
+    sink_explicit.note_present_pause();
+    cur += Duration::from_secs(10);
+    sink_explicit.advance_without_readback_at(cur);
+    for _ in 0..15 {
+        cur += Duration::from_micros(33_333);
+        sink_explicit.advance_without_readback_at(cur);
+    }
+    let _ = state_explicit.drain_present_intervals(&sink_explicit);
+
+    assert_eq!(state_explicit.frame_history.len(), 60);
+    for ms in state_explicit.frame_history.samples_vec() {
+        assert!((ms - 33.333).abs() < 0.002, "unexpected spike: {ms}");
+    }
+    assert!((state_explicit.frame_history.windowed_fps() - 30.0).abs() < 0.05);
+    assert!((state_explicit.frame_history.one_percent_low_fps() - 30.0).abs() < 0.05);
+
+    // 2. A standstill that nobody asked for is shown, cut at five seconds.
+    let sink_implicit = nyxia_d3d12::FrameSink::new();
+    let mut state_implicit = GameWindowState::from_config(&GameWindowConfig::default());
+    let mut t = Instant::now();
+    sink_implicit.advance_without_readback_at(t);
+    for _ in 0..30 {
+        t += Duration::from_micros(33_333);
+        sink_implicit.advance_without_readback_at(t);
+    }
+    let _ = state_implicit.drain_present_intervals(&sink_implicit);
+
+    t += Duration::from_secs(45);
+    sink_implicit.advance_without_readback_at(t);
+    for _ in 0..29 {
+        t += Duration::from_micros(33_333);
+        sink_implicit.advance_without_readback_at(t);
+    }
+    let _ = state_implicit.drain_present_intervals(&sink_implicit);
+
+    let samples = state_implicit.frame_history.samples_vec();
+    assert_eq!(samples.len(), 60);
+    let long: Vec<f32> = samples.into_iter().filter(|ms| *ms > 34.0).collect();
+    assert_eq!(long, [5000.0]);
+    assert!((state_implicit.frame_history.one_percent_low_fps() - 0.2).abs() < 0.01);
+
+    // 3. A short hitch is one point as well.
+    t += Duration::from_millis(250);
+    sink_implicit.advance_without_readback_at(t);
+    let _ = state_implicit.drain_present_intervals(&sink_implicit);
+    assert_eq!(state_implicit.frame_history.len(), 61);
+    assert!((state_implicit.frame_history.latest_ms() - 250.0).abs() < 0.01);
+}
+
 #[test]
 fn only_a_closed_or_finished_launch_window_ends_the_process() {
     // (cli launch, timed out, capture exit, to library, restart)

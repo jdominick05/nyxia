@@ -1,5 +1,6 @@
 //! `ID3D12DescriptorHeap` COM object and device CPU/GPU descriptor handle tables.
 
+mod commit;
 mod descriptor_heap;
 mod encoding;
 mod memory_heap;
@@ -7,6 +8,8 @@ mod recent_set;
 mod registry;
 mod scan;
 mod storage;
+#[cfg(test)]
+mod sync_bench;
 
 #[cfg(test)]
 mod tests;

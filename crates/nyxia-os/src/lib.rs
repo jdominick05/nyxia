@@ -10,11 +10,13 @@ pub mod clock;
 pub mod error;
 pub mod input;
 mod ledger;
+pub mod library;
 pub mod memory;
 pub mod physical;
 pub mod stubs;
 pub mod surface;
 pub mod sync;
+pub mod test_wait;
 pub mod thread;
 pub mod watch;
 
@@ -32,6 +34,10 @@ pub use input::{
     GamepadState, HostGamepadPoller, MAX_GAMEPAD_SLOTS, VirtualInput, merge_gamepad_with_keyboard,
 };
 pub use ledger::{SectionLedgerSnapshot, section_ledger_snapshot};
+pub use library::{
+    LibraryLoadError, LoadedLibrary, SignedLibraryLoader, UnsupportedSignedLibraryLoader,
+    normalize_signer_name, signer_matches_vendor, validate_library_in_dir,
+};
 pub use memory::{
     ALLOCATION_GRANULARITY, HostMemory, MemoryProtection, PhysicalMapping, VirtualRegion,
 };
@@ -48,11 +54,13 @@ pub use thread::{
 pub use watch::{PageWatch, WatchCallback, WatchHandle};
 
 #[cfg(target_os = "linux")]
-pub use linux::{LinuxClock, LinuxMemory, LinuxPageWatch};
+pub use linux::{LinuxClock, LinuxMemory, LinuxPageWatch, LinuxSignedLibraryLoader};
 #[cfg(target_os = "macos")]
-pub use macos::{DarwinClock, DarwinMemory, DarwinPageWatch};
+pub use macos::{DarwinClock, DarwinMemory, DarwinPageWatch, DarwinSignedLibraryLoader};
 #[cfg(windows)]
-pub use windows::{HighResTimerGuard, WindowsClock, WindowsMemory, WindowsPageWatch};
+pub use windows::{
+    HighResTimerGuard, WindowsClock, WindowsMemory, WindowsPageWatch, WindowsSignedLibraryLoader,
+};
 
 /// No-op high-resolution timer period guard on non-Windows platforms.
 #[cfg(not(windows))]
@@ -129,6 +137,28 @@ pub fn default_clock() -> Box<dyn HostClock> {
 #[must_use]
 pub fn default_thread() -> Box<dyn HostThread> {
     Box::new(StdHostThread::new())
+}
+
+/// Return the default platform [`SignedLibraryLoader`] implementation.
+///
+/// - **Windows:** Verifies Authenticode signature (`WinVerifyTrust`) and vendor
+///   signer before loading by full path via `LoadLibraryExW`.
+/// - **Linux and macOS:** Enforces path checks and returns
+///   [`LibraryLoadError::UnsupportedPlatform`] so callers use their built-in fallback.
+#[must_use]
+pub fn default_signed_library_loader() -> Box<dyn SignedLibraryLoader> {
+    #[cfg(windows)]
+    {
+        Box::new(WindowsSignedLibraryLoader::new())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Box::new(LinuxSignedLibraryLoader::new())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Box::new(DarwinSignedLibraryLoader::new())
+    }
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]

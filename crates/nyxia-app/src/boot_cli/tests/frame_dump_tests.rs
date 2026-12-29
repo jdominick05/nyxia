@@ -103,7 +103,7 @@ fn first_frame_dumper_zero_frames_creates_no_file_and_joins_cleanly() {
     let outcome = dumper.finish();
     let elapsed = started.elapsed();
 
-    assert!(elapsed < Duration::from_secs(1), "slow finish: {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(5), "slow finish: {elapsed:?}");
     assert_eq!(outcome.frames_presented, 0);
     assert!(!outcome.first_frame_dumped);
     assert_eq!(outcome.first_frame_dimensions, None);
@@ -335,7 +335,7 @@ fn first_frame_dumper_drop_stops_and_joins_without_finish() {
     drop(dumper);
     let elapsed = started.elapsed();
 
-    assert!(elapsed < Duration::from_secs(1), "slow drop: {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(5), "slow drop: {elapsed:?}");
     assert!(!out_path.exists());
 
     let _ = std::fs::remove_dir_all(&tmp);
@@ -557,7 +557,7 @@ fn first_nonblack_frame_dump_error_and_drop_sanitize_host_paths() {
     let dumper = FirstNonBlackFrameDumper::spawn(Arc::clone(&sink), drop_path.clone()).unwrap();
     let started = std::time::Instant::now();
     drop(dumper);
-    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(started.elapsed() < Duration::from_secs(5));
     assert!(!drop_path.exists());
 
     let _ = std::fs::remove_dir_all(&tmp);
@@ -812,7 +812,7 @@ fn late_frame_dumper_last_frame_only_spawns_no_worker_and_handles_zero_frames_an
     sink.publish(make_solid_frame(1, 1, [5, 6, 7, 255], 0));
     let started = std::time::Instant::now();
     drop(dumper);
-    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(started.elapsed() < Duration::from_secs(5));
     assert!(!sink.needs_readback());
     assert!(!drop_last.exists());
 

@@ -626,3 +626,88 @@ fn page_watch_poll_dirty_pages_handles_zero_small_exact_and_overflow_with_reset_
     watch.unregister_watch(handle).unwrap();
     mem.free(region).unwrap();
 }
+
+#[test]
+fn page_watch_poll_dirty_pages_in_range_preserves_other_dirty_pages_and_validates_bounds() {
+    let mem = WindowsMemory::new();
+    let watch = WindowsPageWatch::new();
+    let page = mem.page_size();
+    let region_size = (page * 8)
+        .div_ceil(ALLOCATION_GRANULARITY)
+        .saturating_mul(ALLOCATION_GRANULARITY);
+    let region = mem.reserve_watched(region_size, 0).unwrap();
+    mem.commit(&region, 0, region_size, MemoryProtection::ReadWrite)
+        .unwrap();
+
+    let handle = watch.register_watch(&region, None).unwrap();
+    watch.reset_dirty_pages(&handle).unwrap();
+
+    let page1 = region.base() + page;
+    let page6 = region.base() + page * 6;
+    // SAFETY: pages 0..8 are committed ReadWrite inside `region`.
+    unsafe {
+        *(page1 as *mut u8) = 0x11;
+        *(page6 as *mut u8) = 0x66;
+    }
+
+    // Non-reset peek of first half returns only page 1 and leaves both halves dirty.
+    assert_eq!(
+        watch
+            .poll_dirty_pages_in_range(&handle, 0, page * 4, false)
+            .unwrap(),
+        vec![page1]
+    );
+
+    // Atomic take of first half clears only [0..4*page), leaving page 6 dirty.
+    assert_eq!(
+        watch
+            .poll_dirty_pages_in_range(&handle, 0, page * 4, true)
+            .unwrap(),
+        vec![page1]
+    );
+    assert!(
+        watch
+            .poll_dirty_pages_in_range(&handle, 0, page * 4, false)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(watch.poll_dirty_pages(&handle, false).unwrap(), vec![page6]);
+
+    // Atomic take of second half observes page 6 and clears it.
+    assert_eq!(
+        watch
+            .poll_dirty_pages_in_range(&handle, page * 4, page * 4, true)
+            .unwrap(),
+        vec![page6]
+    );
+    assert!(watch.poll_dirty_pages(&handle, false).unwrap().is_empty());
+
+    // Invalid subranges fail with InvalidArgument / InvalidAddress before touching the OS.
+    assert!(matches!(
+        watch.poll_dirty_pages_in_range(&handle, 0, 0, true),
+        Err(OsError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        watch.poll_dirty_pages_in_range(&handle, 1, page, true),
+        Err(OsError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        watch.poll_dirty_pages_in_range(&handle, 0, page + 1, true),
+        Err(OsError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        watch.poll_dirty_pages_in_range(&handle, region_size, page, true),
+        Err(OsError::InvalidAddress)
+    ));
+    assert!(matches!(
+        watch.poll_dirty_pages_in_range(&handle, usize::MAX - page + 1, page, true),
+        Err(OsError::InvalidArgument(_))
+    ));
+
+    watch.unregister_watch(handle).unwrap();
+    assert!(matches!(
+        watch.poll_dirty_pages_in_range(&handle, 0, page, true),
+        Err(OsError::InvalidAddress)
+    ));
+    mem.free(region).unwrap();
+}

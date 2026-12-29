@@ -14,8 +14,8 @@ use super::xg_types::{
     XG_RESOURCE_DIMENSION_TEXTURE3D, XG_ROW_PITCH_ALIGNMENT, XG_STANDARD_TILE_BYTES,
     XG_STENCIL_PLANE_ALIGNMENT, XG_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
     XG_TEXTURE_LAYOUT_ROW_MAJOR, XG_TEXTURE_LAYOUT_XBOX_LINEAR, XG_TEXTURE_LAYOUT_XBOX_SWIZZLE_2D,
-    XGMipLevelLayout, XGPackedMipInfo, XGResourceDesc, XGResourceLayout, XGSubresourceTiling,
-    XGTextureComputerObject, XGTileShape,
+    XGMipLevelLayout, XGPackedMipInfo, XGPlaneLayout, XGResourceDesc, XGResourceLayout,
+    XGSubresourceTiling, XGTextureComputerObject, XGTileShape,
 };
 
 fn xg_trace(render: impl FnOnce() -> String) {
@@ -380,15 +380,30 @@ fn compute_xg_resource_layout(d: &XGResourceDesc) -> XGResourceLayout {
         total_offset = plane_base_offset.saturating_add(plane_layout.size_bytes);
     }
 
-    if let Some(bytes) = xg_console_bytes(d, &norm, plane_count, plane_descs[0]) {
+    if let Some(surface) = xg_console_surface(d, &norm, plane_count, plane_descs[0])
+        && let Some(bytes) = nyxia_os::surface::texture_2d_bytes(&surface)
+    {
         layout.plane[0].size_bytes = bytes;
         total_offset = bytes;
+        let pixels = if plane_descs[0].2 { 4 } else { 1 };
+        xg_console_slices(&mut layout.plane[0], &surface, pixels);
     }
     if let Some((depth, stencil)) = xg_console_depth_stencil(d, &norm) {
         layout.plane[0].size_bytes = depth;
         layout.plane[1].base_offset_bytes = align_up_u64(depth, XG_STENCIL_PLANE_ALIGNMENT);
         layout.plane[1].size_bytes = stencil;
         total_offset = layout.plane[1].base_offset_bytes.saturating_add(stencil);
+        for plane in &mut layout.plane[..2] {
+            let surface = nyxia_os::surface::Texture2d {
+                width: norm.width,
+                height: norm.height,
+                layers: 1,
+                bytes_per_element: u64::from(plane.bytes_per_element),
+                layout: d.tile_mode,
+                gpu_written: true,
+            };
+            xg_console_slices(plane, &surface, 1);
+        }
     }
 
     layout.size_bytes = align_up_u64(total_offset, norm.base_align);
@@ -408,14 +423,38 @@ fn xg_console_depth_stencil(d: &XGResourceDesc, norm: &XgNormalizedDesc) -> Opti
     nyxia_os::surface::depth32_stencil8_bytes(norm.width, norm.height, norm.array_size, d.tile_mode)
 }
 
-/// The size the Direct3D answers state for the same texture ([`nyxia_os::surface`]): 2D colour
-/// with one sample and one mip level.
-fn xg_console_bytes(
+/// Restate the slices of a plane with one mip level and one sample by the padding its size was
+/// counted with, so that texel addresses and subresource copies step through them. `surface`
+/// counts in elements of `pixels` pixels a side.
+fn xg_console_slices(
+    plane: &mut XGPlaneLayout,
+    surface: &nyxia_os::surface::Texture2d,
+    pixels: u64,
+) {
+    let Some((width, height)) = nyxia_os::surface::texture_2d_extent(surface) else {
+        return;
+    };
+    let pitch = width.saturating_mul(surface.bytes_per_element);
+    let slice = pitch.saturating_mul(height);
+    let narrow = |value: u64| value.min(u32::MAX as u64) as u32;
+    plane.array_slice_stride_bytes = slice;
+    let mip = &mut plane.mip_layout[0];
+    mip.size_bytes = slice;
+    mip.slice_2d_size_bytes = slice;
+    mip.pitch_pixels = narrow(width.saturating_mul(pixels));
+    mip.pitch_bytes = narrow(pitch);
+    mip.padded_width_elements = narrow(width);
+    mip.padded_height_elements = narrow(height);
+}
+
+/// The surface whose size the Direct3D answers state for the same texture
+/// ([`nyxia_os::surface`]): 2D colour with one sample and one mip level.
+fn xg_console_surface(
     d: &XGResourceDesc,
     norm: &XgNormalizedDesc,
     planes: u32,
     (_, bytes_per_element, is_bc): (u32, u64, bool),
-) -> Option<u64> {
+) -> Option<nyxia_os::surface::Texture2d> {
     // Public `D3D12_RESOURCE_FLAGS` bits.
     const RENDER_TARGET: u32 = 0x1;
     const DEPTH_STENCIL: u32 = 0x2;
@@ -429,7 +468,7 @@ fn xg_console_bytes(
         return None;
     }
     let block = if is_bc { 4 } else { 1 };
-    nyxia_os::surface::texture_2d_bytes(&nyxia_os::surface::Texture2d {
+    Some(nyxia_os::surface::Texture2d {
         width: norm.width.div_ceil(block),
         height: norm.height.div_ceil(block),
         layers: norm.array_size,
@@ -1274,6 +1313,66 @@ mod tests {
                     || line.contains("IXGTextureAddressComputer::")
             })
             .collect()
+    }
+
+    #[test]
+    fn a_depth_array_steps_through_its_slices_by_the_padded_size() {
+        let desc = XGResourceDesc {
+            dimension: XG_RESOURCE_DIMENSION_TEXTURE2D,
+            width: 1920,
+            height: 1080,
+            depth_or_array_size: 3,
+            mip_levels: 1,
+            format: 20,
+            sample_count: 1,
+            ..XGResourceDesc::default()
+        };
+        let layout = compute_xg_resource_layout(&desc);
+        // 4 and 1 bytes per element in 64 KiB blocks of 128 x 128 and 256 x 256.
+        for (plane, (width, height, bytes)) in layout.plane[..2]
+            .iter()
+            .zip([(1920, 1152, 4), (2048, 1280, 1)])
+        {
+            let slice = width * height * bytes;
+            assert_eq!(plane.array_slice_stride_bytes, slice);
+            assert_eq!(plane.size_bytes, 3 * slice);
+            let mip = plane.mip_layout[0];
+            assert_eq!(mip.slice_2d_size_bytes, slice);
+            assert_eq!(u64::from(mip.pitch_bytes), width * bytes);
+            assert_eq!(u64::from(mip.padded_height_elements), height);
+        }
+    }
+
+    #[test]
+    fn a_colour_array_steps_through_its_slices_by_the_padded_size() {
+        // Render target in 64 KiB blocks of 128 x 128, and a sampled BC1 texture in 4 KiB
+        // blocks of 32 x 16 compressed blocks.
+        for (format, side, flags, padded, bytes, pitch_pixels) in [
+            (28, (1920, 1080), 0x1, (1920, 1152), 4, 1920),
+            (71, (1000, 1000), 0, (256, 256), 8, 1024),
+        ] {
+            let desc = XGResourceDesc {
+                dimension: XG_RESOURCE_DIMENSION_TEXTURE2D,
+                width: side.0,
+                height: side.1,
+                depth_or_array_size: 3,
+                mip_levels: 1,
+                format,
+                sample_count: 1,
+                misc_flags: flags,
+                ..XGResourceDesc::default()
+            };
+            let layout = compute_xg_resource_layout(&desc);
+            let plane = &layout.plane[0];
+            let slice = padded.0 * padded.1 * bytes;
+            assert_eq!(plane.array_slice_stride_bytes, slice, "format {format}");
+            assert_eq!(plane.size_bytes, 3 * slice, "format {format}");
+            let mip = plane.mip_layout[0];
+            assert_eq!(mip.slice_2d_size_bytes, slice);
+            assert_eq!(u64::from(mip.pitch_bytes), padded.0 * bytes);
+            assert_eq!(mip.pitch_pixels, pitch_pixels);
+            assert_eq!(u64::from(mip.padded_height_elements), padded.1);
+        }
     }
 
     #[test]

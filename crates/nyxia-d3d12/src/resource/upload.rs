@@ -983,10 +983,10 @@ pub struct UploadTracker {
     first_uploads: Mutex<FirstUploads>,
     /// Stops the next queueing between the mark and the list until the test lets it go.
     #[cfg(test)]
-    pub(crate) first_upload_gap: Mutex<Option<Arc<std::sync::Barrier>>>,
+    pub(crate) first_upload_gap: Mutex<Option<Arc<nyxia_os::test_wait::BoundedBarrier>>>,
     /// Stops `flush_all_mapped` between scanning and post-scan bucket re-evaluation in tests.
     #[cfg(test)]
-    pub(crate) post_scan_gap: Mutex<Option<Arc<std::sync::Barrier>>>,
+    pub(crate) post_scan_gap: Mutex<Option<Arc<nyxia_os::test_wait::BoundedBarrier>>>,
     host: Weak<dyn HostGpu>,
     device_timeline: Option<Arc<DeviceTimeline>>,
     deferred_buffer_reaper: Arc<DeferredBufferReaper>,
@@ -1435,9 +1435,12 @@ impl UploadTracker {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take();
-        if let Some(gap) = gap {
-            gap.wait();
-            gap.wait();
+        if let Some(gap) = gap
+            && gap
+                .wait_timeout(nyxia_os::test_wait::DEFAULT_TIMEOUT)
+                .is_ok()
+        {
+            let _ = gap.wait_timeout(nyxia_os::test_wait::DEFAULT_TIMEOUT);
         }
     }
 
@@ -1573,9 +1576,12 @@ impl UploadTracker {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take();
-        if let Some(gap) = gap {
-            gap.wait();
-            gap.wait();
+        if let Some(gap) = gap
+            && gap
+                .wait_timeout(nyxia_os::test_wait::DEFAULT_TIMEOUT)
+                .is_ok()
+        {
+            let _ = gap.wait_timeout(nyxia_os::test_wait::DEFAULT_TIMEOUT);
         }
     }
 

@@ -78,10 +78,10 @@ Pure Rust OS trait seam with zero Win32 or POSIX types in public signatures:
 
 | Module | Responsibility |
 |---|---|
-| `memory.rs`, `physical.rs`, `watch.rs` | `HostMemory`, physical backing sections for `XMem` aliasing, and `PageWatch` dirty-page tracking (macOS `PageWatch` stubbed; Linux `userfaultfd` stubbed). |
+| `memory.rs`, `physical.rs`, `watch.rs` | `HostMemory`, physical backing sections for `XMem` aliasing, and `PageWatch` dirty-page tracking (Windows `MEM_WRITE_WATCH`; Linux `>= 6.7` `userfaultfd` `UFFD_FEATURE_WP_ASYNC` + `PAGEMAP_SCAN` with `Unsupported` fallback to hashing; macOS `PageWatch` stubbed). |
 | `clock.rs`, `thread.rs`, `sync.rs` | `HostClock`, `HostThread`, `HostEvent`, `HostSemaphore`, `HostMutex`, and `AddressWaitTable`. |
-| `audio.rs`, `input.rs` | `RingBufferAudio` (+ Windows `winmm` playback) and `VirtualInput` (+ 4-slot Windows XInput polling and keyboard merging). |
-| `windows.rs`, `linux.rs`, `macos.rs`, `stubs.rs`, `error.rs` | Platform backends (`windows-sys`, `libc`) and shared error types. |
+| `audio.rs`, `input.rs`, `library.rs` | `RingBufferAudio` (+ Windows `winmm` playback), `VirtualInput` (+ 4-slot Windows XInput polling and keyboard merging), and `SignedLibraryLoader` / `LoadedLibrary` (Windows `WinVerifyTrust` + `LoadLibraryExW` confined to a fixed directory; Linux/macOS unsupported-platform fallback). |
+| `windows/`, `linux/`, `macos.rs`, `stubs.rs`, `error.rs` | Platform backends (`windows-sys`, `libc`) and shared error types. |
 
 ### `crates/nyxia-hle` — PE32+ Loader & Console / Win64 HLE
 
@@ -125,7 +125,7 @@ Portable `egui`/`eframe` desktop application, live title host, caching, benchmar
 | `game_window.rs`, `native_surface.rs`, `overlay.rs`, `perf_hud.rs`, `input_mapping.rs` | Chrome-free pop-out game window (`--launch`), native Vulkan surface synchronization with readback gating, startup shader/pipeline progress screen, `Shift+Tab` overlay, 3-tier `F3` perf HUD, `F11`/`Alt+Enter` fullscreen, `F12` PNG screenshots, and configurable keyboard-to-gamepad mapping. |
 | `runtime/` (`cache`, `context`, `launch`, `session`, `homebrew`), `pipeline_cache.rs` | Live guest execution session manager, `VkPipelineCache` persistence, `.spvcache` v3 persistence with 30 s background checkpoints, and teardown coordination. |
 | `bench/` (`suite`, `session`, `pages`, `extra_pages`, `runner`, `bvh`, `dxil`, `gfx10`, `szvd`, `diagnostics`, `types`) | Bundled 10-page `nyxia-bench.szvd` showcase with 100-frame warmed-up median/P95 timing and privacy-safe hardware report export. |
-| `upscale.rs`, `gpu_upscale.rs`, `ffx_ffi.rs` | Temporal upscaling seam, `GpuUpscalePipelines` compute shaders (used by `nyxia-bench.szvd`), and FidelityFX SDK 2.x dynamic loader/probe (see [docs/upscaling.md](upscaling.md)). |
+| `upscale.rs`, `gpu_upscale.rs`, `ffx_ffi.rs` | Clean-room temporal upscaling filters, `GpuUpscalePipelines` compute shaders (used by `nyxia-bench.szvd`), and verified FidelityFX SDK 2.4 Vulkan DLL loader/probe via `nyxia-os::SignedLibraryLoader` (no title-session dispatch yet; see [docs/upscaling.md](upscaling.md)). |
 | `boot_cli/` (`probe`, `frames`, `summary`, `veh`, `vfs`), `boot_summary.rs`, `dxil_scan_cli.rs`, `smoke.rs`, `demo3d.rs`, `headless_png.rs` | `--boot-probe`, `--audit-imports`, `--dry-run-boot`, `--scan-dxil`, `--smoke`, `--homebrew-demo`, `--homebrew-3d-demo`, and `--dump-ui-png`. |
 
 ---

@@ -621,6 +621,14 @@ impl CommandListState {
         let _ = rec.ensure_segment_kind(&*self.host, CommandListKind::Graphics);
     }
 
+    /// Whether anything in the recorded work can read a shader-visible descriptor heap.
+    pub(crate) fn uses_descriptor_heaps(&self) -> bool {
+        self.recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .uses_descriptor_heaps
+    }
+
     /// Whether the recorded work binds a VA table, through which it can reach any address.
     pub(crate) fn binds_va_table(&self) -> bool {
         self.recording

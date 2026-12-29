@@ -38,20 +38,30 @@ pub struct Texture2d {
 /// without a known block shape, or overflow.
 #[must_use]
 pub fn texture_2d_bytes(texture: &Texture2d) -> Option<u64> {
+    let (width, height) = texture_2d_extent(texture)?;
+    width
+        .checked_mul(height)?
+        .checked_mul(texture.bytes_per_element)?
+        .checked_mul(texture.layers.max(1))
+}
+
+/// Width and height in elements of one layer of `texture`, padded to its pitch or tile blocks.
+///
+/// `None` where [`texture_2d_bytes`] is.
+#[must_use]
+pub fn texture_2d_extent(texture: &Texture2d) -> Option<(u64, u64)> {
     let element = texture.bytes_per_element;
     if texture.width == 0 || texture.height == 0 || !element.is_power_of_two() || element > 16 {
         return None;
     }
-    let layers = texture.layers.max(1);
     // Log2 of the block size: 256 B, 4 KiB or 64 KiB.
     let block_log2 = match texture.layout {
         LAYOUT_ROW_MAJOR | LAYOUT_CONSOLE_LINEAR => {
-            return texture
+            let row = texture
                 .width
                 .checked_mul(element)?
-                .checked_next_multiple_of(LINEAR_PITCH_ALIGNMENT)?
-                .checked_mul(texture.height)?
-                .checked_mul(layers);
+                .checked_next_multiple_of(LINEAR_PITCH_ALIGNMENT)?;
+            return Some((row / element, texture.height));
         }
         // What the GPU writes is tiled in the large blocks, what is only sampled in small ones.
         LAYOUT_UNKNOWN if texture.gpu_written => 16,
@@ -63,12 +73,10 @@ pub fn texture_2d_bytes(texture: &Texture2d) -> Option<u64> {
     let element_bits = block_log2 - element.ilog2();
     let block_width = 1u64 << element_bits.div_ceil(2);
     let block_height = 1u64 << (element_bits / 2);
-    texture
-        .width
-        .checked_next_multiple_of(block_width)?
-        .checked_mul(texture.height.checked_next_multiple_of(block_height)?)?
-        .checked_mul(element)?
-        .checked_mul(layers)
+    Some((
+        texture.width.checked_next_multiple_of(block_width)?,
+        texture.height.checked_next_multiple_of(block_height)?,
+    ))
 }
 
 /// Whether `format` (`DXGI_FORMAT`) is 32-bit depth with 8-bit stencil: `R32G8X24_TYPELESS`,

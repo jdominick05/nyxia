@@ -13,6 +13,10 @@ pub mod vfs;
 mod chunk_cache;
 mod crc32c;
 mod szvd_pipeline;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../nyxia-os/src/test_wait.rs"]
+mod test_wait;
 
 pub use adapter::{RawImageAdapter, XvdAdapter};
 pub use chunk_cache::{

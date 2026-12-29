@@ -1165,9 +1165,11 @@ mod tests {
 
         // Verify claim captures stall BEFORE this bind's own compile begins.
         let tracker = PsoLeadTimeTracker::new(PsoLeadTimeConfig::default());
+        let before_create_us = tracker.clock().now_us();
         let meta = tracker.register_created(LeadTimeStage::Compute, [0xAB; 32], 1024);
         std::thread::sleep(std::time::Duration::from_millis(2));
         let claimed = meta.try_claim_first_bind(&tracker).expect("first claim");
+        let after_claim_us = tracker.clock().now_us();
         // Now simulate this bind's own demand block.
         let guard = tracker.clock().enter_guest_block();
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1181,9 +1183,12 @@ mod tests {
         let rec = &snap.top_slow_first_binds[0];
         assert_eq!(rec.key_prefix, "abababababababab");
         assert!(rec.stall_adjusted_lead_us <= rec.wall_lead_us);
+        let pre_compile_upper_us = after_claim_us.saturating_sub(before_create_us);
         assert!(
-            rec.wall_lead_us >= 1000 && rec.wall_lead_us < wait_us + 50_000,
-            "own compile time must not inflate wall_lead_us"
+            rec.wall_lead_us >= 1000 && rec.wall_lead_us <= pre_compile_upper_us,
+            "own compile time must not inflate wall_lead_us (wall={}, upper={}, wait={wait_us})",
+            rec.wall_lead_us,
+            pre_compile_upper_us
         );
     }
 

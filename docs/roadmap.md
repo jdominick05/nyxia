@@ -44,7 +44,7 @@ Nyxia targets **Windows x86-64** as the initial shipping host while enforcing st
 |---|---|---|---|
 | **C.1** | **Windows x86-64** | Native x86-64 · Win32 `HostMemory` / physical sections / `PageWatch` / `HostClock` / `HostThread` / sync / `RingBufferAudio` / `VirtualInput` · Gantry `VkHost` (Vulkan 1.3) | ✅ Primary shipping target (verified in CI) |
 | **C.2** | **Windows ARM64EC** *(e.g. Snapdragon X Elite)* | Native ARM64EC Rust HLE + Gantry · Windows Prism guest translation · Vulkan 1.3 | 🔜 Planned |
-| **C.3** | **Linux x86-64 & Steam Deck / SteamOS** | Native x86-64 · `mmap` `HostMemory`, `HostClock`, `HostThread`, sync, `RingBufferAudio`, `VirtualInput` verified (`userfaultfd` `PageWatch` stubbed) · Vulkan 1.3 (`llvmpipe` in CI; RADV Tier-1 target) | ✅ Foundation verified in CI (Ubuntu 24.04 + `llvmpipe`) |
+| **C.3** | **Linux x86-64 & Steam Deck / SteamOS** | Native x86-64 · `mmap` `HostMemory`, `userfaultfd` WP-async + `PAGEMAP_SCAN` `PageWatch` (Linux kernel `>= 6.7`, falls back to hashing on older/restricted kernels), `HostClock`, `HostThread`, sync, `RingBufferAudio`, `VirtualInput` verified · Vulkan 1.3 (`llvmpipe` in CI; RADV Tier-1 target) | ✅ Foundation verified in CI (Ubuntu 24.04 + `llvmpipe`) |
 | **C.4** | **Apple Silicon (macOS & Asahi Linux)** | Rosetta 2 / FEX-Emu · MoltenVK / Honeykrisp initially, optional future `MetalHost` | 🔜 Planned |
 | **C.5** | **Android / iOS (Mobile)** | FEX-Emu / host translation · Vulkan 1.3 (Turnip / vendor) or Metal | 🔜 Planned |
 

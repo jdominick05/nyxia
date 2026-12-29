@@ -52,6 +52,9 @@ use std::time::Duration;
 
 use crate::clock::HostClock;
 use crate::error::{OsError, OsResult};
+use crate::library::{
+    LibraryLoadError, LoadedLibrary, SignedLibraryLoader, UnsupportedSignedLibraryLoader,
+};
 use crate::memory::{
     ALLOCATION_GRANULARITY, HostMemory, MemoryProtection, PhysicalMapping, VirtualRegion,
     uncovered_physical_gaps, validate_physical_runs, validate_reserve_args, validate_subrange,
@@ -712,6 +715,54 @@ impl HostClock for DarwinClock {
     }
 }
 
+/// macOS fallback implementation of [`SignedLibraryLoader`].
+///
+/// AMD FidelityFX SDK 2.4 does not ship macOS runtime libraries, so this loader
+/// validates path containment and returns
+/// [`LibraryLoadError::UnsupportedPlatform`] for files inside the folder.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DarwinSignedLibraryLoader;
+
+impl DarwinSignedLibraryLoader {
+    /// Create a new macOS signed-library loader fallback.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl SignedLibraryLoader for DarwinSignedLibraryLoader {
+    fn unsupported_platform(&self) -> Option<&'static str> {
+        UnsupportedSignedLibraryLoader::new("macOS").unsupported_platform()
+    }
+
+    fn verify_in_dir(
+        &self,
+        allowed_dir: &std::path::Path,
+        library_path: &std::path::Path,
+        expected_signers: &[&str],
+    ) -> Result<std::path::PathBuf, LibraryLoadError> {
+        UnsupportedSignedLibraryLoader::new("macOS").verify_in_dir(
+            allowed_dir,
+            library_path,
+            expected_signers,
+        )
+    }
+
+    fn load_verified_in_dir(
+        &self,
+        allowed_dir: &std::path::Path,
+        library_path: &std::path::Path,
+        expected_signers: &[&str],
+    ) -> Result<Box<dyn LoadedLibrary>, LibraryLoadError> {
+        UnsupportedSignedLibraryLoader::new("macOS").load_verified_in_dir(
+            allowed_dir,
+            library_path,
+            expected_signers,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::error::OsError;
@@ -739,6 +790,10 @@ mod tests {
         ));
         assert!(matches!(
             watch.poll_dirty_pages(&handle, false),
+            Err(OsError::Unsupported(_))
+        ));
+        assert!(matches!(
+            watch.poll_dirty_pages_in_range(&handle, 0, ALLOCATION_GRANULARITY, true),
             Err(OsError::Unsupported(_))
         ));
         assert!(matches!(

@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use egui::{Key, Pos2, Rect, Vec2};
-use nyxia_d3d12::dxgi::PresentedFrame;
+use nyxia_d3d12::dxgi::{FrameSink, PresentIntervalCursor, PresentIntervalDrain, PresentedFrame};
 use nyxia_d3d12::trace::{GpuExecutionMilestonesSnapshot, snapshot_gpu_execution_milestones};
 use nyxia_d3d12::{FssmEmitCounters, fssm_emit_counters};
 use nyxia_os::{GamepadState, merge_gamepad_with_keyboard};
@@ -30,6 +30,7 @@ pub enum LaunchTarget {
 pub struct GameWindowState {
     pub overlay: OverlayState,
     pub frame_history: FrameTimeHistory,
+    pub present_cursor: PresentIntervalCursor,
     pub vram_cache: VramSampleCache,
     pub baseline_milestones: GpuExecutionMilestonesSnapshot,
     pub baseline_fssm: FssmEmitCounters,
@@ -58,6 +59,7 @@ impl GameWindowState {
         Self {
             overlay: OverlayState::default(),
             frame_history: FrameTimeHistory::default(),
+            present_cursor: PresentIntervalCursor::new(),
             vram_cache: VramSampleCache::default(),
             baseline_milestones: snapshot_gpu_execution_milestones(),
             baseline_fssm: fssm_emit_counters(),
@@ -79,6 +81,21 @@ impl GameWindowState {
             last_native_represent_at: None,
             diag_auto_press_a: DiagAutoPressA::from_env(),
         }
+    }
+
+    /// Drain newly recorded present intervals from `frame_sink` into [`Self::frame_history`]
+    /// without blocking the presenting thread.
+    pub fn drain_present_intervals(&mut self, frame_sink: &FrameSink) -> PresentIntervalDrain {
+        self.frame_history
+            .drain_from_frame_sink(frame_sink, &mut self.present_cursor)
+    }
+
+    /// Clear accumulated frame-time history and reset the present-interval reader cursor (for
+    /// example when restarting a session).
+    #[allow(dead_code)]
+    pub fn reset_frame_timing(&mut self) {
+        self.frame_history.clear();
+        self.present_cursor.reset();
     }
 }
 

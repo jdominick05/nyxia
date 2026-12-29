@@ -2089,6 +2089,7 @@ dependencies = [
  "gfx10-spv",
  "nyxia-hle",
  "nyxia-os",
+ "rustc-hash 2.1.5",
  "thiserror 2.0.21",
  "zstd",
 ]

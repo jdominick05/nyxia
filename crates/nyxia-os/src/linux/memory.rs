@@ -1,17 +1,12 @@
-//! Linux (`libc`) implementations of [`HostMemory`], [`PageWatch`], and [`HostClock`].
-
 use std::ffi::c_void;
 #[cfg(target_pointer_width = "64")]
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
-use crate::clock::HostClock;
 use crate::error::{OsError, OsResult};
 use crate::memory::{
     ALLOCATION_GRANULARITY, HostMemory, MemoryProtection, PhysicalMapping, VirtualRegion,
     uncovered_physical_gaps, validate_physical_runs, validate_reserve_args, validate_subrange,
 };
-use crate::watch::{PageWatch, WatchCallback, WatchHandle};
 
 /// Exclusive 40-bit GPU virtual address ceiling (`1 TiB`) on 64-bit Linux.
 ///
@@ -19,7 +14,7 @@ use crate::watch::{PageWatch, WatchCallback, WatchHandle};
 /// guest byte address has bits `[63:40] == 0`, matching the Windows backend and preserving
 /// Gantry's 48-bit BDA invariant even on LA57 Linux kernels.
 #[cfg(target_pointer_width = "64")]
-const GUEST_GPU_VA_CEILING: usize = 1usize << 40;
+pub(super) const GUEST_GPU_VA_CEILING: usize = 1usize << 40;
 
 /// Lower wrap-around floor (`4 GiB`) for downward Linux guest VA hint stepping, staying well
 /// above typical low-memory PIE/heap mappings and `vm.mmap_min_addr`.
@@ -35,7 +30,7 @@ const _: () = {
 #[cfg(target_pointer_width = "64")]
 static NEXT_LINUX_VA_HINT: AtomicUsize = AtomicUsize::new(GUEST_GPU_VA_CEILING);
 
-fn is_within_guest_va_limit(base: usize, size: usize) -> bool {
+pub(super) fn is_within_guest_va_limit(base: usize, size: usize) -> bool {
     #[cfg(target_pointer_width = "64")]
     {
         base.checked_add(size)
@@ -48,7 +43,11 @@ fn is_within_guest_va_limit(base: usize, size: usize) -> bool {
 }
 
 #[cfg(target_pointer_width = "64")]
-fn compute_below_ceiling_hint(cursor: usize, total: usize, align: usize) -> Option<usize> {
+pub(super) fn compute_below_ceiling_hint(
+    cursor: usize,
+    total: usize,
+    align: usize,
+) -> Option<usize> {
     if align == 0 || !align.is_power_of_two() || align >= GUEST_GPU_VA_CEILING {
         return None;
     }
@@ -220,10 +219,31 @@ impl Drop for LinuxPhysicalSection {
     }
 }
 
-fn query_page_size() -> usize {
-    // SAFETY: `sysconf(_SC_PAGESIZE)` is always safe to call.
+/// Query the runtime Linux system page size via `sysconf(_SC_PAGESIZE)`.
+///
+/// Supports 4 KiB, 16 KiB, 64 KiB, and any larger power-of-two page sizes without
+/// x86-specific page-size assumptions.
+pub(super) fn query_page_size() -> usize {
+    // SAFETY: `sysconf(_SC_PAGESIZE)` takes no pointers and is always safe to call.
     let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if ps <= 0 { 4096 } else { ps as usize }
+    if ps <= 0 {
+        return 4096;
+    }
+    let ps = ps as usize;
+    if ps < 4096 || !ps.is_power_of_two() {
+        return 4096;
+    }
+    ps
+}
+
+fn validate_linux_reserve(size: usize, alignment: usize, page_size: usize) -> OsResult<usize> {
+    let align = validate_reserve_args(size, alignment)?;
+    if !size.is_multiple_of(page_size) || !align.is_multiple_of(page_size) {
+        return Err(OsError::InvalidArgument(
+            "reserve size and alignment must be multiples of the host page size",
+        ));
+    }
+    Ok(align)
 }
 
 fn to_posix_prot(prot: MemoryProtection) -> i32 {
@@ -258,7 +278,7 @@ impl LinuxMemory {
         alignment: usize,
         write_watch: bool,
     ) -> OsResult<VirtualRegion> {
-        let align = validate_reserve_args(size, alignment)?;
+        let align = validate_linux_reserve(size, alignment, self.page_size)?;
         let total = size
             .checked_add(align)
             .ok_or(OsError::InvalidArgument("size + alignment overflow"))?;
@@ -328,7 +348,7 @@ impl HostMemory for LinuxMemory {
         size: usize,
         alignment: usize,
     ) -> OsResult<VirtualRegion> {
-        let align = validate_reserve_args(size, alignment)?;
+        let align = validate_linux_reserve(size, alignment, self.page_size)?;
         if let Some(hint) = preferred_base
             && hint != 0
             && hint.is_multiple_of(align)
@@ -358,8 +378,25 @@ impl HostMemory for LinuxMemory {
         self.reserve(size, alignment)
     }
 
+    /// Reserve an anonymous private virtual address range eligible for [`super::LinuxPageWatch`].
+    ///
+    /// No `userfaultfd` descriptor is created here: the descriptor belongs to the watch entry
+    /// created by `LinuxPageWatch::register_watch`, which serves as the kernel capability gate.
+    /// Issues a best-effort `madvise(MADV_NOHUGEPAGE)` hint so `khugepaged` does not collapse
+    /// watched regions into 2 MiB transparent huge pages and inflate dirty granularity.
     fn reserve_watched(&self, size: usize, alignment: usize) -> OsResult<VirtualRegion> {
-        self.reserve_internal(size, alignment, false)
+        let region = self.reserve_internal(size, alignment, true)?;
+        // SAFETY: `[region.base(), region.base() + region.size())` is our fresh private
+        // anonymous mapping on page boundaries. `MADV_NOHUGEPAGE` is advisory only; ignore
+        // `EINVAL` on kernels built without `CONFIG_TRANSPARENT_HUGEPAGE`.
+        unsafe {
+            libc::madvise(
+                region.base() as *mut c_void,
+                region.size(),
+                libc::MADV_NOHUGEPAGE,
+            );
+        }
+        Ok(region)
     }
 
     fn commit(
@@ -492,223 +529,5 @@ impl HostMemory for LinuxMemory {
             return Err(OsError::Io(std::io::Error::last_os_error()));
         }
         Ok(())
-    }
-}
-
-/// Linux [`PageWatch`] stub (`userfaultfd` design target for Slice 2+).
-///
-/// ## `userfaultfd` Design Notes (Slice 2+)
-///
-/// On Linux kernels `>= 5.7`, write-protection page tracking mirrors Windows
-/// `MEM_WRITE_WATCH` without `SIGSEGV` signal-handler overhead via
-/// `userfaultfd(O_CLOEXEC | O_NONBLOCK)` + `UFFDIO_REGISTER_MODE_WP`:
-/// 1. Register `[base, base + size)` with `UFFDIO_REGISTER` in `MODE_WP`.
-/// 2. Arm dirty tracking via `UFFDIO_WRITEPROTECT` (`UFFDIO_WRITEPROTECT_MODE_WP`).
-/// 3. On write fault, a dedicated fault-handler thread or `poll_dirty_pages`
-///    records the faulting page base address, invokes the optional `WatchCallback`,
-///    and unprotects the page (`mode = 0`).
-/// 4. Fallback for restricted `vm.unprivileged_userfaultfd = 0` environments:
-///    `mprotect(PROT_READ)` + thread-safe `SA_SIGINFO` `SIGSEGV` trap handler.
-#[derive(Debug, Default)]
-pub struct LinuxPageWatch;
-
-impl LinuxPageWatch {
-    /// Construct a [`LinuxPageWatch`] stub.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self
-    }
-}
-
-impl PageWatch for LinuxPageWatch {
-    fn register_watch(
-        &self,
-        _region: &VirtualRegion,
-        _callback: Option<WatchCallback>,
-    ) -> OsResult<WatchHandle> {
-        Err(OsError::Unsupported(
-            "userfaultfd page watch is planned for Slice 2+",
-        ))
-    }
-
-    fn poll_dirty_pages(&self, _handle: &WatchHandle, _reset: bool) -> OsResult<Vec<usize>> {
-        Err(OsError::Unsupported(
-            "userfaultfd page watch is planned for Slice 2+",
-        ))
-    }
-
-    fn reset_dirty_pages(&self, _handle: &WatchHandle) -> OsResult<()> {
-        Err(OsError::Unsupported(
-            "userfaultfd page watch is planned for Slice 2+",
-        ))
-    }
-
-    fn unregister_watch(&self, _handle: WatchHandle) -> OsResult<()> {
-        Err(OsError::Unsupported(
-            "userfaultfd page watch is planned for Slice 2+",
-        ))
-    }
-}
-
-/// Linux `clock_gettime(CLOCK_MONOTONIC)` [`HostClock`] backend.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct LinuxClock;
-
-impl LinuxClock {
-    /// Construct a [`LinuxClock`] instance.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self
-    }
-}
-
-impl HostClock for LinuxClock {
-    fn now_ticks(&self) -> u64 {
-        let mut ts = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: `ts` is valid stack storage for `CLOCK_MONOTONIC`.
-        let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-        if rc != 0 {
-            return 0;
-        }
-        (ts.tv_sec.max(0) as u64)
-            .saturating_mul(1_000_000_000)
-            .saturating_add(ts.tv_nsec.max(0) as u64)
-    }
-
-    fn frequency_hz(&self) -> u64 {
-        1_000_000_000
-    }
-
-    fn sleep(&self, duration: Duration) {
-        std::thread::sleep(duration);
-    }
-}
-
-#[cfg(all(test, target_pointer_width = "64"))]
-mod tests {
-    use crate::error::OsError;
-    use crate::memory::{ALLOCATION_GRANULARITY, HostMemory, MemoryProtection, VirtualRegion};
-
-    use super::{
-        GUEST_GPU_VA_CEILING, LinuxMemory, compute_below_ceiling_hint, is_within_guest_va_limit,
-    };
-
-    fn assert_region_within_40bit_va(region: &VirtualRegion, expected_size: usize, align: usize) {
-        let eff_align = if align == 0 {
-            ALLOCATION_GRANULARITY
-        } else {
-            align
-        };
-        assert_ne!(region.base(), 0, "reservation base must be non-zero");
-        assert_eq!(region.size(), expected_size);
-        assert_eq!(
-            region.base() % eff_align,
-            0,
-            "base {:#x} is not aligned to {eff_align:#x}",
-            region.base()
-        );
-        let end = region
-            .base()
-            .checked_add(region.size())
-            .expect("region base + size must not overflow");
-        assert!(
-            end <= GUEST_GPU_VA_CEILING,
-            "reservation [{:#x}, {end:#x}) exceeds 40-bit GPU VA ceiling ({:#x})",
-            region.base(),
-            GUEST_GPU_VA_CEILING
-        );
-    }
-
-    #[test]
-    fn guest_va_limit_helper_checks_exact_40bit_boundaries() {
-        let g = ALLOCATION_GRANULARITY;
-        assert!(is_within_guest_va_limit(g, g));
-        assert!(is_within_guest_va_limit(GUEST_GPU_VA_CEILING - g, g));
-        assert!(!is_within_guest_va_limit(GUEST_GPU_VA_CEILING - g, 2 * g));
-        assert!(!is_within_guest_va_limit(GUEST_GPU_VA_CEILING, g));
-        assert!(!is_within_guest_va_limit(GUEST_GPU_VA_CEILING + g, g));
-        assert!(!is_within_guest_va_limit(usize::MAX - (g - 1), 2 * g));
-    }
-
-    #[test]
-    fn below_ceiling_hint_respects_alignment_and_bounds() {
-        let g = ALLOCATION_GRANULARITY;
-        let align_2m = 2 * 1024 * 1024;
-
-        let h1 = compute_below_ceiling_hint(GUEST_GPU_VA_CEILING, 2 * g, g).unwrap();
-        assert_eq!(h1 % g, 0);
-        assert!(h1 + 2 * g <= GUEST_GPU_VA_CEILING);
-
-        let h2 = compute_below_ceiling_hint(GUEST_GPU_VA_CEILING, 3 * align_2m, align_2m).unwrap();
-        assert_eq!(h2 % align_2m, 0);
-        assert!(h2 + 3 * align_2m <= GUEST_GPU_VA_CEILING);
-
-        assert_eq!(
-            compute_below_ceiling_hint(GUEST_GPU_VA_CEILING, GUEST_GPU_VA_CEILING, g),
-            None
-        );
-        assert_eq!(
-            compute_below_ceiling_hint(GUEST_GPU_VA_CEILING, g, GUEST_GPU_VA_CEILING),
-            None
-        );
-    }
-
-    #[test]
-    fn linux_reservations_and_hints_enforce_40bit_va_ceiling() {
-        let mem = LinuxMemory::new();
-        let g = ALLOCATION_GRANULARITY;
-        let align_2m = 2 * 1024 * 1024;
-        let align_4m = 4 * 1024 * 1024;
-
-        // Hold multiple concurrent reservations across alignments to exercise cursor stepping.
-        let mut live = Vec::new();
-        for &(size, align) in &[
-            (g, 0),
-            (4 * g, g),
-            (g, align_2m),
-            (align_2m, align_2m),
-            (g, align_4m),
-            (align_4m, align_4m),
-        ] {
-            let r = mem.reserve(size, align).unwrap();
-            assert_region_within_40bit_va(&r, size, align);
-            mem.commit(&r, 0, mem.page_size(), MemoryProtection::ReadWrite)
-                .unwrap();
-            // SAFETY: first page of `r` was just committed ReadWrite.
-            unsafe {
-                *r.as_mut_ptr() = 0x5A;
-                assert_eq!(*r.as_ptr(), 0x5A);
-            }
-            live.push(r);
-        }
-
-        // Above-ceiling or straddling hints must fall through to bounded below-40-bit reserve.
-        for &hint in &[
-            GUEST_GPU_VA_CEILING,
-            GUEST_GPU_VA_CEILING + 0x0000_00C7_0000_0000,
-            GUEST_GPU_VA_CEILING - g,
-        ] {
-            let r = mem.reserve_at(Some(hint), 2 * g, g).unwrap();
-            assert_region_within_40bit_va(&r, 2 * g, g);
-            assert_ne!(r.base(), hint);
-            mem.free(r).unwrap();
-        }
-
-        // Impossible below-40-bit requests must fail closed with OutOfMemory.
-        assert!(matches!(
-            mem.reserve(g, GUEST_GPU_VA_CEILING),
-            Err(OsError::OutOfMemory)
-        ));
-        assert!(matches!(
-            mem.reserve(GUEST_GPU_VA_CEILING, g),
-            Err(OsError::OutOfMemory)
-        ));
-
-        for r in live {
-            mem.free(r).unwrap();
-        }
     }
 }
