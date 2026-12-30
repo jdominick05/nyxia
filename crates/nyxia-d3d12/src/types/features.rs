@@ -71,6 +71,8 @@ pub const D3D12_FEATURE_FEATURE_LEVELS: D3D12_FEATURE = 2;
 pub const D3D12_FEATURE_FORMAT_SUPPORT: D3D12_FEATURE = 3;
 /// Query `D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS`.
 pub const D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS: D3D12_FEATURE = 4;
+/// Query `D3D12_FEATURE_DATA_FORMAT_INFO`.
+pub const D3D12_FEATURE_FORMAT_INFO: D3D12_FEATURE = 5;
 /// Query `D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT`.
 pub const D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT: D3D12_FEATURE = 6;
 /// Query `D3D12_FEATURE_DATA_SHADER_MODEL`.
@@ -81,16 +83,36 @@ pub const D3D12_FEATURE_D3D12_OPTIONS1: D3D12_FEATURE = 8;
 pub const D3D12_FEATURE_ROOT_SIGNATURE: D3D12_FEATURE = 12;
 /// Query `D3D12_FEATURE_DATA_ARCHITECTURE1`.
 pub const D3D12_FEATURE_ARCHITECTURE1: D3D12_FEATURE = 16;
+/// Query `D3D12_FEATURE_DATA_D3D12_OPTIONS2`.
+pub const D3D12_FEATURE_D3D12_OPTIONS2: D3D12_FEATURE = 18;
 /// Query `D3D12_FEATURE_DATA_SHADER_CACHE` (`19`).
 pub const D3D12_FEATURE_SHADER_CACHE: D3D12_FEATURE = 19;
+/// Query `D3D12_FEATURE_DATA_COMMAND_QUEUE_PRIORITY` (`20`).
+pub const D3D12_FEATURE_COMMAND_QUEUE_PRIORITY: D3D12_FEATURE = 20;
+/// Query `D3D12_FEATURE_DATA_D3D12_OPTIONS3` (`21`).
+pub const D3D12_FEATURE_D3D12_OPTIONS3: D3D12_FEATURE = 21;
 /// Query `D3D12_FEATURE_DATA_EXISTING_HEAPS`.
 pub const D3D12_FEATURE_EXISTING_HEAPS: D3D12_FEATURE = 22;
+/// Query `D3D12_FEATURE_DATA_D3D12_OPTIONS4` (`23`).
+pub const D3D12_FEATURE_D3D12_OPTIONS4: D3D12_FEATURE = 23;
+/// Query `D3D12_FEATURE_DATA_CROSS_NODE` (`25`).
+pub const D3D12_FEATURE_CROSS_NODE: D3D12_FEATURE = 25;
 /// Query `D3D12_FEATURE_DATA_D3D12_OPTIONS5`.
 pub const D3D12_FEATURE_D3D12_OPTIONS5: D3D12_FEATURE = 27;
+/// Query `D3D12_FEATURE_DATA_D3D12_OPTIONS6` (`30`).
+pub const D3D12_FEATURE_D3D12_OPTIONS6: D3D12_FEATURE = 30;
 /// Query `D3D12_FEATURE_DATA_D3D12_OPTIONS7`.
 pub const D3D12_FEATURE_D3D12_OPTIONS7: D3D12_FEATURE = 32;
+/// Query `D3D12_FEATURE_DATA_D3D12_OPTIONS8` (`36`).
+pub const D3D12_FEATURE_D3D12_OPTIONS8: D3D12_FEATURE = 36;
+/// Query `D3D12_FEATURE_DATA_D3D12_OPTIONS9` (`37`).
+pub const D3D12_FEATURE_D3D12_OPTIONS9: D3D12_FEATURE = 37;
 /// Query `D3D12_FEATURE_DATA_D3D12_OPTIONS12`.
 pub const D3D12_FEATURE_D3D12_OPTIONS12: D3D12_FEATURE = 41;
+/// Query `D3D12_FEATURE_DATA_D3D12_OPTIONS13` (`42`).
+pub const D3D12_FEATURE_D3D12_OPTIONS13: D3D12_FEATURE = 42;
+/// Query `D3D12_FEATURE_DATA_D3D12_OPTIONS16` (`45`).
+pub const D3D12_FEATURE_D3D12_OPTIONS16: D3D12_FEATURE = 45;
 
 /// `D3D_FEATURE_LEVEL_11_0`.
 pub const D3D_FEATURE_LEVEL_11_0: u32 = 0xb000;
@@ -386,3 +408,159 @@ pub struct D3D12_FEATURE_DATA_SHADER_CACHE {
     /// Supported shader-caching feature bits.
     pub support_flags: D3D12_SHADER_CACHE_SUPPORT_FLAGS,
 }
+
+/// `D3D12_FEATURE_DATA_FORMAT_INFO`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12_FEATURE_DATA_FORMAT_INFO {
+    /// `DXGI_FORMAT` (input).
+    pub format: DXGI_FORMAT,
+    /// Number of planes for `format` (output).
+    pub plane_count: u8,
+}
+
+/// `D3D12_FEATURE_DATA_D3D12_OPTIONS2`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12_FEATURE_DATA_D3D12_OPTIONS2 {
+    /// Depth-bounds test supported (`BOOL`).
+    pub depth_bounds_test_supported: i32,
+    /// Programmable sample positions tier (`0..=2`).
+    pub programmable_sample_positions_tier: u32,
+}
+
+/// `D3D12_FEATURE_DATA_COMMAND_QUEUE_PRIORITY`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12_FEATURE_DATA_COMMAND_QUEUE_PRIORITY {
+    /// Command list type (input).
+    pub command_list_type: u32,
+    /// Queue priority level (input).
+    pub priority: u32,
+    /// Whether `priority` is supported for `command_list_type` (`BOOL`, output).
+    pub priority_for_type_is_supported: i32,
+}
+
+/// `D3D12_FEATURE_DATA_D3D12_OPTIONS3`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12_FEATURE_DATA_D3D12_OPTIONS3 {
+    /// Timestamp queries supported on copy queues (`BOOL`).
+    pub copy_queue_timestamp_queries_supported: i32,
+    /// Casting between fully typed formats supported (`BOOL`).
+    pub casting_fully_typed_format_supported: i32,
+    /// `D3D12_COMMAND_LIST_SUPPORT_FLAGS` for `WriteBufferImmediate`.
+    pub write_buffer_immediate_support_flags: u32,
+    /// View instancing tier (`0..=3`).
+    pub view_instancing_tier: u32,
+    /// Pixel shader barycentrics supported (`BOOL`).
+    pub barycentrics_supported: i32,
+}
+
+/// `D3D12_FEATURE_DATA_D3D12_OPTIONS4`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12_FEATURE_DATA_D3D12_OPTIONS4 {
+    /// 64KB-aligned MSAA textures supported (`BOOL`).
+    pub msaa_64kb_aligned_texture_supported: i32,
+    /// Shared resource compatibility tier (`0..=2`).
+    pub shared_resource_compatibility_tier: u32,
+    /// Native 16-bit shader ops supported (`BOOL`).
+    pub native_16bit_shader_ops_supported: i32,
+}
+
+/// `D3D12_FEATURE_DATA_CROSS_NODE`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12_FEATURE_DATA_CROSS_NODE {
+    /// Cross-node sharing tier (`0..=3`).
+    pub sharing_tier: u32,
+    /// Cross-node atomic shader instructions supported (`BOOL`).
+    pub atomic_shader_instructions: i32,
+}
+
+/// `D3D12_FEATURE_DATA_D3D12_OPTIONS6`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12_FEATURE_DATA_D3D12_OPTIONS6 {
+    /// Additional 2x4, 4x2, and 4x4 shading rates supported (`BOOL`).
+    pub additional_shading_rates_supported: i32,
+    /// Per-primitive shading rate with viewport indexing supported (`BOOL`).
+    pub per_primitive_shading_rate_supported_with_viewport_indexing: i32,
+    /// Variable shading rate tier (`0..=2`).
+    pub variable_shading_rate_tier: u32,
+    /// Shading rate image tile size in pixels.
+    pub shading_rate_image_tile_size: u32,
+    /// Background processing supported (`BOOL`).
+    pub background_processing_supported: i32,
+}
+
+/// `D3D12_FEATURE_DATA_D3D12_OPTIONS8`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12_FEATURE_DATA_D3D12_OPTIONS8 {
+    /// Unaligned block-compressed textures supported (`BOOL`).
+    pub unaligned_block_textures_supported: i32,
+}
+
+/// `D3D12_FEATURE_DATA_D3D12_OPTIONS9`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12_FEATURE_DATA_D3D12_OPTIONS9 {
+    /// Mesh shader pipeline statistics supported (`BOOL`).
+    pub mesh_shader_pipeline_stats_supported: i32,
+    /// Full-range `SV_RenderTargetArrayIndex` supported in mesh shaders (`BOOL`).
+    pub mesh_shader_supports_full_range_render_target_array_index: i32,
+    /// 64-bit integer atomics on typed resources supported (`BOOL`).
+    pub atomic_int64_on_typed_resource_supported: i32,
+    /// 64-bit integer atomics on groupshared memory supported (`BOOL`).
+    pub atomic_int64_on_group_shared_supported: i32,
+    /// Derivatives in mesh and amplification shaders supported (`BOOL`).
+    pub derivatives_in_mesh_and_amplification_shaders_supported: i32,
+    /// WaveMMA tier (`0..=1`).
+    pub wave_mma_tier: u32,
+}
+
+/// `D3D12_FEATURE_DATA_D3D12_OPTIONS13`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12_FEATURE_DATA_D3D12_OPTIONS13 {
+    /// Unrestricted buffer-texture copy pitch supported (`BOOL`).
+    pub unrestricted_buffer_texture_copy_pitch_supported: i32,
+    /// Unrestricted vertex element alignment supported (`BOOL`).
+    pub unrestricted_vertex_element_alignment_supported: i32,
+    /// Inverted viewport height flips Y supported (`BOOL`).
+    pub inverted_viewport_height_flips_y_supported: i32,
+    /// Inverted viewport depth flips Z supported (`BOOL`).
+    pub inverted_viewport_depth_flips_z_supported: i32,
+    /// Texture copy between dimensions supported (`BOOL`).
+    pub texture_copy_between_dimensions_supported: i32,
+    /// Independent alpha blend factor supported (`BOOL`).
+    pub alpha_blend_factor_supported: i32,
+}
+
+/// `D3D12_FEATURE_DATA_D3D12_OPTIONS16`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12_FEATURE_DATA_D3D12_OPTIONS16 {
+    /// Dynamic depth bias supported (`BOOL`).
+    pub dynamic_depth_bias_supported: i32,
+    /// GPU upload heap (`D3D12_HEAP_TYPE_GPU_UPLOAD`) supported (`BOOL`).
+    pub gpu_upload_heap_supported: i32,
+}
+
+const _: () = {
+    use std::mem::{align_of, size_of};
+    assert!(size_of::<D3D12_FEATURE_DATA_FORMAT_INFO>() == 8);
+    assert!(align_of::<D3D12_FEATURE_DATA_FORMAT_INFO>() == 4);
+    assert!(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS2>() == 8);
+    assert!(size_of::<D3D12_FEATURE_DATA_COMMAND_QUEUE_PRIORITY>() == 12);
+    assert!(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS3>() == 20);
+    assert!(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS4>() == 12);
+    assert!(size_of::<D3D12_FEATURE_DATA_CROSS_NODE>() == 8);
+    assert!(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS6>() == 20);
+    assert!(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS8>() == 4);
+    assert!(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS9>() == 24);
+    assert!(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS13>() == 24);
+    assert!(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS16>() == 8);
+};

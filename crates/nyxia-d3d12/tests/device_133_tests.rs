@@ -2005,3 +2005,55 @@ fn xbox_slot_133_texture_subpaths_return_placement_va_and_clean_up_texture_addrs
         });
     }
 }
+
+#[test]
+fn xbox_slot_133_expands_a_zero_mip_count_on_every_texture_path() {
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    with_xbox_device(host, |dev_ptr, f133, _| {
+        let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
+        // 64x32 has seven mip levels.
+        for (va, format, flags) in [
+            (
+                0x0000_0006_3000_0000usize,
+                DXGI_FORMAT_R32_TYPELESS,
+                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+                    | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ),
+            (
+                0x0000_0006_3100_0000usize,
+                DXGI_FORMAT_R32_TYPELESS,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ),
+        ] {
+            let mut desc = D3D12_RESOURCE_DESC::texture_2d(format, 64, 32, flags);
+            desc.mip_levels = 0;
+            let mut out: *mut c_void = std::ptr::null_mut();
+            // SAFETY: Synthetic descriptor and writable out pointer.
+            let hr = unsafe {
+                f133(
+                    dev_ptr,
+                    va,
+                    (&desc as *const D3D12_RESOURCE_DESC) as usize,
+                    D3D12_BARRIER_LAYOUT_COMMON as usize,
+                    0,
+                    (&IID_ID3D12RESOURCE as *const GUID) as usize,
+                    (&mut out as *mut *mut c_void) as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+            };
+            assert_eq!(hr, S_OK);
+            assert_eq!(resource_desc(out).mip_levels, 7);
+            let entry = dev
+                .state
+                .texture_addrs
+                .resolve(va as u64)
+                .expect("the texture is registered at its address");
+            assert_eq!(entry.mip_levels, 7, "the host texture has the full chain");
+            // SAFETY: `out` is a live resource released once.
+            assert_eq!(unsafe { com_release(out) }, 0);
+        }
+    });
+}

@@ -97,14 +97,16 @@ use replay::replay_ops_timed;
 #[cfg(test)]
 use replay::replay_ops_with_boundary_and_va;
 
+pub(crate) use lifecycle::{
+    new_closed_command_list_with_reaper_and_timeline,
+    new_closed_xbox_command_list_with_uma_allocator_reaper_and_timeline,
+    new_command_list_with_reaper_and_timeline,
+    new_xbox_command_list_with_uma_allocator_reaper_and_timeline,
+};
 pub use lifecycle::{
     new_command_list, new_command_list_with_reaper, new_xbox_command_list,
     new_xbox_command_list_with_uma, new_xbox_command_list_with_uma_allocator_and_reaper,
     new_xbox_command_list_with_uma_and_allocator,
-};
-pub(crate) use lifecycle::{
-    new_command_list_with_reaper_and_timeline,
-    new_xbox_command_list_with_uma_allocator_reaper_and_timeline,
 };
 pub(crate) use queries::PendingQueryResolve;
 pub(crate) use readback::{

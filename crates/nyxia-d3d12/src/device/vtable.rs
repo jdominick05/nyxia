@@ -2,16 +2,15 @@
 
 use crate::com::{E_NOTIMPL, GUID, HRESULT, IUnknownVtbl, S_OK, unknown_vtbl};
 use crate::device_stubs::{
-    dev_add_to_state_object, dev_check_driver_matching_identifier, dev_create_command_list1,
-    dev_create_command_queue1, dev_create_committed_resource1, dev_create_lifetime_tracker,
-    dev_create_meta_command, dev_create_pipeline_library, dev_create_protected_resource_session,
+    dev_add_to_state_object, dev_check_driver_matching_identifier, dev_create_command_queue1,
+    dev_create_committed_resource1, dev_create_lifetime_tracker, dev_create_meta_command,
+    dev_create_pipeline_library, dev_create_protected_resource_session,
     dev_create_protected_resource_session1, dev_create_reserved_resource,
     dev_create_reserved_resource1, dev_create_sampler_feedback_unordered_access_view,
     dev_create_shared_handle, dev_create_state_object, dev_enqueue_make_resident,
     dev_enumerate_meta_command_parameters, dev_enumerate_meta_commands, dev_evict,
-    dev_get_adapter_luid, dev_get_copyable_footprints1, dev_get_custom_heap_properties,
-    dev_get_device_removed_reason, dev_get_raytracing_acceleration_structure_prebuild_info,
-    dev_get_resource_allocation_info1, dev_get_resource_allocation_info2, dev_get_resource_tiling,
+    dev_get_adapter_luid, dev_get_custom_heap_properties, dev_get_device_removed_reason,
+    dev_get_raytracing_acceleration_structure_prebuild_info, dev_get_resource_tiling,
     dev_make_resident, dev_open_existing_heap_from_file_mapping, dev_open_shared_handle,
     dev_open_shared_handle_by_name, dev_remove_device, dev_set_background_processing_mode,
     dev_set_event_on_multiple_fence_completion, dev_set_residency_priority,
@@ -49,9 +48,11 @@ use super::resources::{
     dev_open_existing_heap_from_address,
 };
 use super::sync::{
-    dev_create_command_allocator, dev_create_command_list, dev_create_command_queue,
-    dev_create_command_signature, dev_create_fence, dev_create_query_heap,
-    dev_create_shader_cache_session, dev_get_copyable_footprints, dev_get_resource_allocation_info,
+    dev_create_command_allocator, dev_create_command_list, dev_create_command_list1,
+    dev_create_command_queue, dev_create_command_signature, dev_create_fence,
+    dev_create_query_heap, dev_create_shader_cache_session, dev_get_copyable_footprints,
+    dev_get_copyable_footprints1, dev_get_resource_allocation_info,
+    dev_get_resource_allocation_info1, dev_get_resource_allocation_info2,
 };
 use super::xbox_slots::{
     dev_xbox_committed_resource_slot76, dev_xbox_create_command_list_x,
@@ -482,9 +483,17 @@ pub struct ID3D12DeviceVtbl {
     /// `ID3D12Device3::EnqueueMakeResident` (slot 50, `E_NOTIMPL` stub).
     pub enqueue_make_resident:
         nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT),
-    /// `ID3D12Device4::CreateCommandList1` (slot 51, `E_NOTIMPL` stub).
-    pub create_command_list1:
-        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT),
+    /// `ID3D12Device4::CreateCommandList1` (slot 51).
+    pub create_command_list1: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            u32,
+            D3D12_COMMAND_LIST_TYPE,
+            u32,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT
+    ),
     /// `ID3D12Device4::CreateProtectedResourceSession` (slot 52, `E_NOTIMPL` stub).
     pub create_protected_resource_session:
         nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT),
@@ -504,8 +513,7 @@ pub struct ID3D12DeviceVtbl {
     /// `ID3D12Device4::CreateReservedResource1` (slot 55, `E_NOTIMPL` stub).
     pub create_reserved_resource1:
         nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT),
-    /// `ID3D12Device4::GetResourceAllocationInfo1` (slot 56, dual-convention sret sentinel
-    /// `{u64::MAX, 0}`).
+    /// `ID3D12Device4::GetResourceAllocationInfo1` (slot 56, dual-convention sret).
     pub get_resource_allocation_info1: nyxia_guest_fn_ptr!(
         unsafe extern "win64" fn(
             *mut c_void,
@@ -549,8 +557,7 @@ pub struct ID3D12DeviceVtbl {
     /// `ID3D12Device7::CreateProtectedResourceSession1` (slot 67, `E_NOTIMPL` stub).
     pub create_protected_resource_session1:
         nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT),
-    /// `ID3D12Device8::GetResourceAllocationInfo2` (slot 68, dual-convention sret sentinel
-    /// `{u64::MAX, 0}`).
+    /// `ID3D12Device8::GetResourceAllocationInfo2` (slot 68, dual-convention sret).
     pub get_resource_allocation_info2: nyxia_guest_fn_ptr!(
         unsafe extern "win64" fn(
             *mut c_void,
@@ -597,7 +604,7 @@ pub struct ID3D12DeviceVtbl {
             D3D12_CPU_DESCRIPTOR_HANDLE,
         )
     ),
-    /// `ID3D12Device8::GetCopyableFootprints1` (slot 72, void no-op).
+    /// `ID3D12Device8::GetCopyableFootprints1` (slot 72).
     pub get_copyable_footprints1: nyxia_guest_fn_ptr!(
         unsafe extern "win64" fn(
             *mut c_void,

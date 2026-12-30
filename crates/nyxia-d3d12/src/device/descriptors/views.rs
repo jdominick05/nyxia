@@ -18,10 +18,11 @@ use crate::types::{
     D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
     D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
-    D3D12_SRV_DIMENSION_TEXTURE1D, D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
-    D3D12_SRV_DIMENSION_TEXTURE3D, D3D12_SRV_DIMENSION_TEXTURECUBE,
-    D3D12_SRV_DIMENSION_TEXTURECUBEARRAY, D3D12_UNORDERED_ACCESS_VIEW_DESC, DXGI_FORMAT_UNKNOWN,
-    dxgi_to_format,
+    D3D12_SRV_DIMENSION_TEXTURE1D, D3D12_SRV_DIMENSION_TEXTURE1DARRAY,
+    D3D12_SRV_DIMENSION_TEXTURE2DARRAY, D3D12_SRV_DIMENSION_TEXTURE2DMS,
+    D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY, D3D12_SRV_DIMENSION_TEXTURE3D,
+    D3D12_SRV_DIMENSION_TEXTURECUBE, D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+    D3D12_UNORDERED_ACCESS_VIEW_DESC, DXGI_FORMAT_UNKNOWN, dxgi_to_format,
 };
 use gantry_host_api::descriptor::{BufferView, Descriptor};
 use gantry_host_api::resource::{Format, TextureViewDesc, TextureViewDimension};
@@ -435,6 +436,9 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_shader_resource_view(
             let (view_fmt, view_dxgi_fmt, view_dim, view_dimension, base_mip, mip_count, base_layer, layer_count, sub_err) =
                 if desc.is_null() {
                     let vdim = match rd.dimension {
+                        D3D12_RESOURCE_DIMENSION_TEXTURE1D if tex_layers > 1 => {
+                            TextureViewDimension::D1Array
+                        }
                         D3D12_RESOURCE_DIMENSION_TEXTURE1D => TextureViewDimension::D1,
                         D3D12_RESOURCE_DIMENSION_TEXTURE3D => TextureViewDimension::D3,
                         _ if tex_layers > 1 => TextureViewDimension::D2Array,
@@ -446,7 +450,7 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_shader_resource_view(
                         0,
                         vdim,
                         0,
-                        1,
+                        tex_mips,
                         0,
                         if tex_layers > 1 { tex_layers } else { 1 },
                         None,
@@ -461,15 +465,31 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_shader_resource_view(
                             .or_else(|| depth_stencil_plane_srv_format(d.format, format))
                             .unwrap_or(format)
                     };
-                    let base_mip = (d.first_element_or_mip & 0xFFFF_FFFF) as u32;
-                    let raw_mip_hi = (d.first_element_or_mip >> 32) as u32;
+                    let is_ms = matches!(
+                        d.view_dimension,
+                        D3D12_SRV_DIMENSION_TEXTURE2DMS | D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY
+                    );
+                    let (base_mip, raw_mip_hi) = if is_ms {
+                        (0u32, 0u32)
+                    } else {
+                        (
+                            (d.first_element_or_mip & 0xFFFF_FFFF) as u32,
+                            (d.first_element_or_mip >> 32) as u32,
+                        )
+                    };
                     let vdim = match (rd.dimension, d.view_dimension) {
                         (D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_SRV_DIMENSION_TEXTURE1D) => {
                             TextureViewDimension::D1
                         }
-                        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_SRV_DIMENSION_TEXTURE2DARRAY) => {
-                            TextureViewDimension::D2Array
-                        }
+                        (
+                            D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+                            D3D12_SRV_DIMENSION_TEXTURE1DARRAY,
+                        ) => TextureViewDimension::D1Array,
+                        (
+                            D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            D3D12_SRV_DIMENSION_TEXTURE2DARRAY
+                            | D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY,
+                        ) => TextureViewDimension::D2Array,
                         (D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_SRV_DIMENSION_TEXTURE3D) => {
                             TextureViewDimension::D3
                         }
@@ -485,11 +505,14 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_shader_resource_view(
                     let remaining_mips = tex_mips.saturating_sub(base_mip);
                     let is_array_or_cube = matches!(
                         d.view_dimension,
-                        D3D12_SRV_DIMENSION_TEXTURE2DARRAY
+                        D3D12_SRV_DIMENSION_TEXTURE1DARRAY
+                            | D3D12_SRV_DIMENSION_TEXTURE2DARRAY
                             | D3D12_SRV_DIMENSION_TEXTURECUBE
                             | D3D12_SRV_DIMENSION_TEXTURECUBEARRAY
                     );
-                    let mip_count = if raw_mip_hi != 0 {
+                    let mip_count = if is_ms {
+                        1
+                    } else if raw_mip_hi != 0 {
                         if raw_mip_hi == u32::MAX {
                             remaining_mips.max(1)
                         } else {
@@ -508,13 +531,33 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_shader_resource_view(
                         (0, 0, Some("invalid_subresource"))
                     } else {
                         match d.view_dimension {
-                            D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
+                            D3D12_SRV_DIMENSION_TEXTURE1DARRAY
+                            | D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
                                 let first = d.num_elements_or_mips;
                                 if first >= tex_layers {
                                     (first, 0, Some("invalid_subresource"))
                                 } else {
                                     let rem = tex_layers - first;
                                     let raw = d.structure_byte_stride;
+                                    let count = if raw == 0 || raw == u32::MAX {
+                                        rem
+                                    } else {
+                                        raw.min(rem)
+                                    };
+                                    if count == 0 {
+                                        (first, 0, Some("invalid_subresource"))
+                                    } else {
+                                        (first, count, None)
+                                    }
+                                }
+                            }
+                            D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY => {
+                                let first = (d.first_element_or_mip & 0xFFFF_FFFF) as u32;
+                                if first >= tex_layers {
+                                    (first, 0, Some("invalid_subresource"))
+                                } else {
+                                    let rem = tex_layers - first;
+                                    let raw = (d.first_element_or_mip >> 32) as u32;
                                     let count = if raw == 0 || raw == u32::MAX {
                                         rem
                                     } else {

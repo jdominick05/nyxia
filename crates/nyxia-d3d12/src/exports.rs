@@ -954,14 +954,25 @@ pub unsafe extern "win64" fn win64_d3d12_create_device(
             format_iid_bytes(riid_bytes)
         );
     }
-    if pp_device.is_null() {
-        return E_POINTER;
+    if !pp_device.is_null() {
+        // SAFETY: Checked non-null.
+        unsafe { *pp_device = std::ptr::null_mut() };
     }
-    // SAFETY: Checked non-null.
-    unsafe { *pp_device = std::ptr::null_mut() };
     let Some(ctx) = D3D12RuntimeContext::current() else {
         return E_FAIL;
     };
+    if pp_device.is_null() {
+        if riid.is_null() {
+            return S_FALSE;
+        }
+        // SAFETY: `riid` is non-null; copied once with an unaligned read.
+        let iid = unsafe { std::ptr::read_unaligned(riid) };
+        return if iid == IID_IUNKNOWN || DeviceState::IIDS.contains(&iid) {
+            S_FALSE
+        } else {
+            E_NOINTERFACE
+        };
+    }
 
     let dev = create_runtime_device(&ctx, DeviceOrigin::Windows);
     if !riid.is_null() {

@@ -4883,8 +4883,8 @@ fn real_dxc_sm6_tex_sample_ps_e2e() {
         D3D12_RESOURCE_STATE_PRESENT, D3D12_ROOT_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER,
         D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, D3D12_ROOT_SIGNATURE_DESC,
         D3D12_ROOT_SIGNATURE_FLAG_NONE, D3D12_SHADER_RESOURCE_VIEW_DESC,
-        D3D12_SHADER_VISIBILITY_ALL, D3D12_STATIC_SAMPLER_DESC, D3D12_TEXTURE_COPY_LOCATION,
-        D3D12_VIEWPORT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+        D3D12_SHADER_VISIBILITY_ALL, D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_STATIC_SAMPLER_DESC,
+        D3D12_TEXTURE_COPY_LOCATION, D3D12_VIEWPORT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
     };
     use nyxia_d3d12::win64_d3d12_serialize_root_signature;
 
@@ -5260,7 +5260,7 @@ fn real_dxc_sm6_tex_sample_ps_e2e() {
         );
         let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             format: DXGI_FORMAT_R8G8B8A8_UNORM,
-            view_dimension: 3, // TEXTURE2D
+            view_dimension: D3D12_SRV_DIMENSION_TEXTURE2D,
             shader_4_component_mapping: 0x1688,
             first_element_or_mip: 0,
             num_elements_or_mips: 1,
@@ -5391,8 +5391,8 @@ fn real_dxc_sm6_tex_rw_cs_e2e() {
         D3D12_ROOT_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER,
         D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, D3D12_ROOT_SIGNATURE_DESC,
         D3D12_ROOT_SIGNATURE_FLAG_NONE, D3D12_SHADER_RESOURCE_VIEW_DESC,
-        D3D12_SHADER_VISIBILITY_ALL, D3D12_TEXTURE_COPY_LOCATION, D3D12_UNORDERED_ACCESS_VIEW_DESC,
-        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_SHADER_VISIBILITY_ALL, D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_TEXTURE_COPY_LOCATION,
+        D3D12_UNORDERED_ACCESS_VIEW_DESC, DXGI_FORMAT_R8G8B8A8_UNORM,
     };
     use nyxia_d3d12::win64_d3d12_serialize_root_signature;
 
@@ -5653,7 +5653,7 @@ fn real_dxc_sm6_tex_rw_cs_e2e() {
             src_tex,
             &D3D12_SHADER_RESOURCE_VIEW_DESC {
                 format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                view_dimension: 3,
+                view_dimension: D3D12_SRV_DIMENSION_TEXTURE2D,
                 shader_4_component_mapping: 0x1688,
                 first_element_or_mip: 0,
                 num_elements_or_mips: 1,

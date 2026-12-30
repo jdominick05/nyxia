@@ -21,7 +21,7 @@ use super::{
     GantryResourceDesc, InitialResourceSpec, d3d12_resource_desc_to_gantry,
     d3d12_resource_desc_to_gantry_with_state, fail_resource_create, fail_resource_create_host,
     map_resource_host_error, read_and_validate_desc1, validate_committed_resource_shape,
-    validate_resource_barrier_layout,
+    validate_resource_barrier_layout, with_resolved_mip_levels,
 };
 
 nyxia_guest_fn! {
@@ -145,11 +145,12 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_placed_resource(
         }
     };
 
+    let resolved_rd = with_resolved_mip_levels(rd);
     let res = match on_drop {
         Some(hook) => new_resource_with_drop_hook(
             Arc::clone(&dev.state.host),
             handle,
-            rd,
+            resolved_rd,
             heap.state.desc.properties,
             heap.state.desc.flags,
             memory_class,
@@ -161,7 +162,7 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_placed_resource(
         None => new_resource_with_reaper(
             Arc::clone(&dev.state.host),
             handle,
-            rd,
+            resolved_rd,
             heap.state.desc.properties,
             heap.state.desc.flags,
             memory_class,
@@ -445,11 +446,12 @@ unsafe fn create_placed_resource_public_inner(
             )
         }
     };
+    let resolved_rd = with_resolved_mip_levels(rd);
     let res = match on_drop {
         Some(hook) => new_resource_with_drop_hook(
             Arc::clone(&dev.state.host),
             handle,
-            rd,
+            resolved_rd,
             heap.state.desc.properties,
             heap.state.desc.flags,
             heap.state.memory_class,
@@ -461,7 +463,7 @@ unsafe fn create_placed_resource_public_inner(
         None => new_resource_with_reaper(
             Arc::clone(&dev.state.host),
             handle,
-            rd,
+            resolved_rd,
             heap.state.desc.properties,
             heap.state.desc.flags,
             heap.state.memory_class,
