@@ -763,6 +763,8 @@ fn multi_plane_present_does_not_dereference_unreadable_resource_arrays_before_re
 fn host_unsampleable_plane_is_skipped_and_usage_check_is_cached() {
     let direct = window();
     let res = surface(&direct.host, 1920, 1080);
+    // `calls` counts the textures too, so both windows have the plane that is left out.
+    let _left_out = surface_with_sampled(&direct.host, 1920, 1080, false);
     assert_eq!(direct.queue.state.present_resource(&res), S_OK);
 
     // Plane 1 has no D3D12 DENY_SHADER_RESOURCE flag, but its host texture lacks `sampled`.
@@ -831,6 +833,8 @@ fn host_unsampleable_plane_is_skipped_and_usage_check_is_cached() {
 fn output_size_ignores_left_out_planes_and_takes_direct_path_for_one_whole_plane() {
     let direct = window();
     let res = surface(&direct.host, 1920, 1080);
+    // `calls` counts the textures too, so both windows have the plane that is left out.
+    let _left_out = surface(&direct.host, 3840, 2160);
     assert_eq!(direct.queue.state.present_resource(&res), S_OK);
 
     // A larger upper plane that is left out (empty destination) must not inflate the output size
