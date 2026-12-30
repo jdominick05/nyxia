@@ -117,7 +117,7 @@ impl SettingsSection {
                 "Configure persistent XGameSave storage, active save slots, and loose backup management."
             }
             Self::Graphics => {
-                "Select the Gantry Vulkan 1.3 GPU adapter and run validation self-tests."
+                "Select the Gantry Vulkan 1.3 GPU adapter, choose the reported console model, and run validation self-tests."
             }
             Self::Upscaling => {
                 "Configure frame pacing and demo/benchmark upscaling (title sessions do not use the upscaler yet; fallback uses Nyxia's own filter)."

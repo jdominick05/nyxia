@@ -38,7 +38,8 @@ impl NyxiaApp {
         launch_request: Option<LaunchRequest>,
     ) -> Self {
         let config_path = resolve_portable_config_path();
-        let (config, config_status) = config::load_config(&config_path);
+        let (config, config_status, config_warnings) =
+            config::load_config_with_warnings(&config_path);
         Self::sync_user_profile_to_hle(&config.user_profile);
         let palette = config.theme.palette();
         theme::apply_nyxia_theme(&cc.egui_ctx, &palette, false);
@@ -47,6 +48,7 @@ impl NyxiaApp {
             ConfigStorageStatus::InMemoryFallback { reason, .. } => {
                 Some(Err(format!("Using in-memory defaults ({reason})")))
             }
+            _ if !config_warnings.is_empty() => Some(Err(config_warnings.join(" "))),
             _ => None,
         };
 

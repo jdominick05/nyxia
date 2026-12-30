@@ -38,7 +38,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use nyxia_os::{
@@ -340,6 +340,10 @@ pub struct KernelContext {
     shutdown_listeners: Mutex<Vec<std::sync::Weak<dyn KernelShutdownListener>>>,
     /// Affinity masks and ideal processors the guest asked for.
     pub(crate) guest_affinity: crate::guest_cpu::Affinity,
+    /// Console model reported to the title for this session (Release/Acquire).
+    console_model: AtomicU8,
+    /// Monotonic bitmask of console-model sources already logged for this session (Relaxed).
+    console_model_asked: AtomicU8,
 }
 
 /// Snapshot of the active [`KernelContext`]'s top-level unhandled-exception filter state.
@@ -829,7 +833,28 @@ impl KernelContext {
             worker_fault_recovery: AtomicBool::new(false),
             shutdown_listeners: Mutex::new(Vec::new()),
             guest_affinity: crate::guest_cpu::Affinity::default(),
+            console_model: AtomicU8::new(crate::console_model::default_console_model().as_u8()),
+            console_model_asked: AtomicU8::new(0),
         })
+    }
+
+    /// Return the console model reported to the guest in this session.
+    #[must_use]
+    pub fn console_model(&self) -> crate::console_model::ConsoleModel {
+        crate::console_model::ConsoleModel::from_u8(self.console_model.load(Ordering::Acquire))
+    }
+
+    /// Set the console model reported to the guest in this session (call before guest execution).
+    pub fn set_console_model(&self, model: crate::console_model::ConsoleModel) {
+        self.console_model.store(model.as_u8(), Ordering::Release);
+    }
+
+    /// Record that `source_bit` was queried in this session, returning `true` on the first query.
+    pub(crate) fn mark_console_model_asked(&self, source_bit: u8) -> bool {
+        self.console_model_asked
+            .fetch_or(source_bit, Ordering::Relaxed)
+            & source_bit
+            == 0
     }
 
     /// Return the configured sandbox storage root path for writable console drives, if available.
