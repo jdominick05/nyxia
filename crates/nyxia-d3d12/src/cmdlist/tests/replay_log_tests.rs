@@ -1791,7 +1791,8 @@ fn flush_without_replay_log_tracks_bound_descriptors_without_recording_ops() {
         Some(&mut tracked_descriptor_params),
     )
     .expect("flush without replay log must succeed");
-    assert_eq!(bound_tables.len(), 1);
+    // The list notes a table when it is set. The flush adds only ranges that the pipeline changed.
+    assert!(bound_tables.is_empty());
     assert!(
         tracked_descriptor_params.contains(&1),
         "descriptor parameter must be tracked even when replay_ops is None"
