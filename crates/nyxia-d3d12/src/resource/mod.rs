@@ -1615,14 +1615,28 @@ impl Drop for ResourceInner {
                     // after `Drop::drop` finishes so the slab strictly outlives this resource.
                 } else if let Some(evictable) = self.evictable_external_host_import.take() {
                     // Hold `evictable` across taking `backing` so a racing `UpdatePageMappingsX`
-                    // skips teardown cleanly if already evicted (or vice versa).
-                    let taken = {
+                    // skips teardown cleanly if already evicted (or vice versa). The address
+                    // entries go in the same breath: whoever finds the import gone finds them gone
+                    // too, and once lent to another buffer both are the importer's.
+                    let addrs = self
+                        .dynamic_import
+                        .as_ref()
+                        .and_then(DynamicImportedBacking::buffer_addrs);
+                    let (taken, listed) = {
                         let mut slot = evictable.lock().unwrap_or_else(|p| p.into_inner());
-                        slot.take()
+                        let taken = slot.take();
+                        let listed = taken
+                            .as_ref()
+                            .zip(addrs)
+                            .is_some_and(|(b, addrs)| addrs.remove_entries_by_id(b.buf_id));
+                        (taken, listed)
                     };
                     if let Some(backing) = taken {
                         backing.evicted.store(true, Ordering::SeqCst);
                         std::sync::atomic::fence(Ordering::SeqCst);
+                        if let Some(addrs) = addrs.filter(|_| listed) {
+                            addrs.notify_shadow_evict(backing.buf_id);
+                        }
                         let retired = RetiredBuffer {
                             buf_id: backing.buf_id,
                             estimated_bytes: self.tracked_live_bytes,

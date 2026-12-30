@@ -22,7 +22,7 @@ use std::sync::{Arc, RwLock};
 use gantry_host_api::BufferId;
 
 use super::{DeviceTimeline, ResourceHandle, ResourceInner};
-use crate::cmdlist::UmaAutoImporter;
+use crate::cmdlist::{BufferAddressRegistry, UmaAutoImporter};
 
 /// Pins a device recording epoch for the duration of an out-of-command-list `HostGpu` query on a
 /// dynamically-imported placed buffer (such as `CreateShaderResourceView` or
@@ -252,6 +252,11 @@ impl DynamicImportedBacking {
             reacquired: RwLock::new(None),
             refusals: AtomicU64::new(0),
         }
+    }
+
+    /// Where the importer lists the addresses of its buffers.
+    pub(super) fn buffer_addrs(&self) -> Option<&Arc<BufferAddressRegistry>> {
+        self.importer.as_deref().map(UmaAutoImporter::buffer_addrs)
     }
 
     #[inline]

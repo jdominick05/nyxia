@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use gantry_host_api::command::{
     Barrier, BarrierTarget, BufferCopy, BufferTextureCopy, CommandListKind, DescriptorTable,
@@ -38,6 +38,7 @@ use super::{
 use crate::cmdlist::copy::cmd_clear_unordered_access_view_uint;
 use crate::cmdlist::indirect::cmd_execute_indirect;
 use crate::cmdlist::new_xbox_command_list_with_uma_allocator_reaper_and_timeline;
+use crate::cmdlist::uma::{ShadowEvictTarget, UmaAutoImporter};
 use crate::cmdlist::{cmd_close, cmd_reset};
 use crate::com::{ComPtr, E_FAIL, IID_ID3D12DESCRIPTOR_HEAP, S_OK};
 use crate::command_signature::{
@@ -1700,6 +1701,45 @@ fn a_lent_import_outlives_its_owner_under_an_open_list() {
 #[test]
 fn a_lent_import_outlives_its_owner_while_gpu_work_runs() {
     assert_a_lent_import_outlives_its_owner(Busy::GpuWork);
+}
+
+/// Asks for the import again at the moment its shadow entries are told to go.
+struct LendOnEvict {
+    importer: Arc<UmaAutoImporter>,
+    address: u64,
+    /// The buffer that is going, and the one that is lent.
+    seen: Mutex<Vec<(BufferId, Option<BufferId>)>>,
+}
+
+impl ShadowEvictTarget for LendOnEvict {
+    fn evict_slab(&self, going: BufferId) {
+        let lent = self.importer.resolve_or_import_slab_lease(self.address, 64);
+        let lent = lent.ok().map(|lease| lease.buf_id);
+        self.seen.lock().unwrap().push((going, lent));
+    }
+}
+
+#[test]
+fn an_import_that_goes_with_its_owner_is_lent_to_nobody_meanwhile() {
+    let h = EvictHarness::new();
+    let (owner, buf_id, _) = h.create_placed(PlacedKind::EvictableDirectImport);
+    let address = (h.pool_a + 256) as u64;
+    let other = Arc::new(LendOnEvict {
+        importer: Arc::clone(&h.dev.state.uma_importer),
+        address,
+        seen: Mutex::new(Vec::new()),
+    });
+    let hook: Weak<dyn ShadowEvictTarget> = Arc::downgrade(&other) as _;
+    h.dev.state.buffer_addrs.attach_shadow_evict_hook(hook);
+    drop(owner);
+    let seen = other.seen.lock().unwrap();
+    assert!(!seen.is_empty(), "its shadow entries were told to go");
+    for &(going, lent) in seen.iter() {
+        assert_eq!(going, buf_id);
+        assert_ne!(lent, Some(buf_id), "lent while it goes");
+    }
+    let listed = h.dev.state.buffer_addrs.resolve(address);
+    assert_ne!(listed.map(|found| found.0), Some(buf_id));
 }
 
 #[test]
