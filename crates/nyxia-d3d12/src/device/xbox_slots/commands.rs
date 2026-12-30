@@ -7,6 +7,7 @@ use crate::com::{
 };
 use crate::device::return_device_child;
 use crate::queue::new_command_queue_for_device;
+use crate::queue::note_queue_device;
 use crate::trace::{
     trace_device_slot, trace_xbox_create_command_list, trace_xbox_create_command_queue,
 };
@@ -226,5 +227,6 @@ unsafe fn xbox_create_command_queue_x_inner(
     queue
         .state
         .set_frame_pacer(Some(Arc::clone(&dev.state.frame_pacer)));
+    note_queue_device(queue.as_void_ptr(), this);
     return_device_child(this, queue, riid_ptr, ppv_queue)
 }

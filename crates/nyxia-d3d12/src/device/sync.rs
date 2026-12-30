@@ -20,6 +20,7 @@ use crate::device_registry;
 use crate::fence::new_fence_with_flags;
 use crate::query_heap::{new_query_heap, validate_query_heap_desc};
 use crate::queue::new_command_queue_for_device;
+use crate::queue::note_queue_device;
 use crate::resource::gfx10_swizzle::{
     Gfx10SwizzleMode, elem_bytes_log2, max_num_mips_in_tail, mip_tail_dim,
 };
@@ -86,6 +87,7 @@ pub(super) unsafe extern "win64" fn dev_create_command_queue(
     q.state.set_frame_pacer(Some(Arc::clone(&dev.state.frame_pacer)));
     q.state
         .set_rt_timestamps(Some(Arc::clone(&dev.state.rt_timestamps)));
+    note_queue_device(q.as_void_ptr(), this);
     return_device_child(this, q, riid, pp_command_queue)
 }
 }

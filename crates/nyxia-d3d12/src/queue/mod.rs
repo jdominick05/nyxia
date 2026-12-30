@@ -26,7 +26,8 @@ mod vtable;
 mod tests;
 
 use crate::device_child::{DeviceChild, DeviceLink};
-use std::collections::HashSet;
+use crate::device_registry::{DeviceId, identify_device};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::{align_of, offset_of, size_of};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -375,10 +376,27 @@ const _: () = {
 /// Process-wide registry of live `ID3D12CommandQueue` COM object pointers.
 ///
 /// Stores only integer addresses; pointers are never dereferenced while the lock is held.
-static ACTIVE_QUEUES: OnceLock<RwLock<HashSet<usize>>> = OnceLock::new();
+/// Live queues, each with the device that made it.
+static ACTIVE_QUEUES: OnceLock<RwLock<HashMap<usize, Option<DeviceId>>>> = OnceLock::new();
 
-fn active_queues() -> &'static RwLock<HashSet<usize>> {
-    ACTIVE_QUEUES.get_or_init(|| RwLock::new(HashSet::new()))
+fn active_queues() -> &'static RwLock<HashMap<usize, Option<DeviceId>>> {
+    ACTIVE_QUEUES.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Record which device is making the live queue `this`.
+pub(crate) fn note_queue_device(this: *const c_void, device: *const c_void) {
+    let device = identify_device(device);
+    let mut guard = active_queues().write().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = guard.get_mut(&(this as usize)) {
+        *entry = device;
+    }
+}
+
+/// The device of the live queue at `this`. Only the pointer value is looked at, so a queue that
+/// is being released at the same time is never touched.
+pub(crate) fn queue_device(this: *const c_void) -> Option<DeviceId> {
+    let guard = active_queues().read().unwrap_or_else(|e| e.into_inner());
+    guard.get(&(this as usize)).copied().flatten()
 }
 
 fn register_queue(this: *mut c_void) {
@@ -389,7 +407,7 @@ fn register_queue(this: *mut c_void) {
     active_queues()
         .write()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(key);
+        .insert(key, None);
 }
 
 fn unregister_queue(this: *mut c_void) {
@@ -413,7 +431,7 @@ pub fn is_active_queue(this: *const c_void) -> bool {
     active_queues()
         .read()
         .unwrap_or_else(|e| e.into_inner())
-        .contains(&key)
+        .contains_key(&key)
 }
 
 /// Lazily created per-queue timeline fence chaining chunks of an oversized or split-compute

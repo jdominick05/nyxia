@@ -1409,7 +1409,7 @@ fn session_set_delete_on_destroy_and_stub_methods_are_safe() {
             unsafe { (vtbl.get_device)(sess_ptr, &IID_ID3D12DEVICE11, &mut get_dev_out) },
             S_OK
         );
-        assert!(!get_dev_out.is_null());
+        assert_eq!(get_dev_out, dev_ptr, "the device that made the session");
         unsafe { com_release(get_dev_out) };
         assert_eq!(
             unsafe { (vtbl.get_device)(sess_ptr, std::ptr::null(), std::ptr::null_mut()) },

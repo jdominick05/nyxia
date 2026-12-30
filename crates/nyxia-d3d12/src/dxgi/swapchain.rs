@@ -1,6 +1,6 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use gantry_host_api::resource::{Format, MemoryClass, ResourceState, TextureDesc, TextureUsage};
@@ -9,10 +9,10 @@ use gantry_host_api::{GpuError, GpuResult, HostGpu, TextureId};
 use crate::com::{
     ComImpl, ComObject, ComPtr, DXGI_ERROR_DEVICE_REMOVED, E_FAIL, E_INVALIDARG, E_NOTIMPL,
     E_POINTER, GUID, HRESULT, IID_IDXGI_DEVICE_SUB_OBJECT, IID_IDXGI_OBJECT, IID_IDXGI_SWAP_CHAIN,
-    IID_IDXGI_SWAP_CHAIN1, IID_IDXGI_SWAP_CHAIN2, IID_IDXGI_SWAP_CHAIN3, IUnknownVtbl, S_OK,
-    unknown_vtbl,
+    IID_IDXGI_SWAP_CHAIN1, IID_IDXGI_SWAP_CHAIN2, IID_IDXGI_SWAP_CHAIN3, S_OK, unknown_vtbl,
 };
-use crate::queue::{ID3D12CommandQueue, is_active_queue};
+use crate::device_child::{DeviceChild, DeviceLink};
+use crate::queue::queue_device;
 use crate::resource::{ResourceHandle, UploadTracker, new_resource};
 use crate::types::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
@@ -51,21 +51,22 @@ pub struct SwapChainState {
     current_index: AtomicU32,
     frame_counter: AtomicU64,
     created_at: Instant,
-    /// The command queue that asked for the swap chain, which `GetDevice` answers with. Last,
-    /// so that it goes after the back buffers.
-    queue: OnceLock<ComPtr<ID3D12CommandQueue>>,
+    /// The device of the queue that asked for the swap chain, which `GetDevice` answers with.
+    device: DeviceLink,
+}
+
+impl DeviceChild for SwapChainState {
+    fn device_link(&self) -> &DeviceLink {
+        &self.device
+    }
 }
 
 impl SwapChainState {
-    /// Keep the command queue that asked for the swap chain, as DXGI does. A pointer that is no
-    /// live queue is not touched.
-    pub(super) fn keep_queue(&self, queue: *mut c_void) {
-        if !is_active_queue(queue) {
-            return;
-        }
-        // SAFETY: The registry holds live queues only.
-        if let Some(queue) = unsafe { ComPtr::from_raw_addref(queue.cast()) } {
-            let _ = self.queue.set(queue);
+    /// Remember the device of the command queue that asks for the swap chain. A pointer that is
+    /// no live queue of a device is ignored.
+    pub(super) fn note_queue(&self, queue: *const c_void) {
+        if let Some(id) = queue_device(queue) {
+            self.device.set(id);
         }
     }
 
@@ -196,7 +197,7 @@ static SWAP_CHAIN_VTBL: IDXGISwapChain3Vtbl = IDXGISwapChain3Vtbl {
     set_private_data_interface: dxgi_stub_set_private_data_interface,
     get_private_data: dxgi_stub_get_private_data,
     get_parent: dxgi_stub_get_parent,
-    get_device: swap_chain_get_device,
+    get_device: IDXGISwapChain3::get_device,
     present: swap_chain_present,
     get_buffer: swap_chain_get_buffer,
     set_fullscreen_state: swap_chain_set_fullscreen_state,
@@ -309,7 +310,7 @@ pub(super) fn new_swap_chain(
             current_index: AtomicU32::new(0),
             frame_counter: AtomicU64::new(0),
             created_at: Instant::now(),
-            queue: OnceLock::new(),
+            device: DeviceLink::default(),
         },
     ))
 }
@@ -673,10 +674,8 @@ unsafe extern "win64" fn swap_chain_get_buffer(
     let Some(bb) = guard.buffers.get(buffer as usize) else {
         return E_INVALIDARG;
     };
-    // A back buffer belongs to the device of the queue that asked for the swap chain.
-    if let Some(queue) = sc.state.queue.get() {
-        bb.resource.state.device.share(&queue.state.device);
-    }
+    // A back buffer belongs to the same device as its swap chain.
+    bb.resource.state.device.share(&sc.state.device);
     if !riid.is_null() {
         // SAFETY: Valid `ID3D12Resource` COM pointer.
         return unsafe {
@@ -851,36 +850,6 @@ unsafe extern "win64" fn swap_chain_get_desc(
         };
     }
     S_OK
-}
-}
-
-nyxia_guest_fn! {
-unsafe extern "win64" fn swap_chain_get_device(
-    this: *mut c_void,
-    riid: *const GUID,
-    pp_device: *mut *mut c_void,
-) -> HRESULT {
-    if pp_device.is_null() {
-        return E_POINTER;
-    }
-    // SAFETY: Checked non-null.
-    unsafe { *pp_device = std::ptr::null_mut() };
-    // SAFETY: Valid `IDXGISwapChain3`.
-    let Some(sc) = (unsafe { IDXGISwapChain3::from_raw(this) }) else {
-        return E_INVALIDARG;
-    };
-    if riid.is_null() {
-        return E_INVALIDARG;
-    }
-    let Some(queue) = sc.state.queue.get() else {
-        return E_NOTIMPL;
-    };
-    let queue = queue.as_void_ptr();
-    // SAFETY: The swap chain holds a reference on the queue, and the pointers were checked.
-    unsafe {
-        let vtbl = *(queue as *const *const IUnknownVtbl);
-        ((*vtbl).query_interface)(queue, riid, pp_device)
-    }
 }
 }
 

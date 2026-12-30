@@ -612,11 +612,12 @@ impl<V: 'static, S: ComImpl> ComObject<V, S> {
     /// # Safety
     /// The memory of the object at `this` must still be allocated.
     pub(crate) unsafe fn try_add_ref(this: *mut c_void) -> Option<ComPtr<Self>> {
-        // SAFETY: The caller keeps the object allocated; only the header is read.
-        let obj = unsafe { &*(this as *const Self) };
-        obj.refcount
+        // SAFETY: The caller keeps the object allocated. Only the count is borrowed: the state
+        // may be in the middle of being dropped.
+        let count = unsafe { &*(&raw const (*this.cast::<Self>()).refcount) };
+        count
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n != 0).then(|| n + 1)
+                if n == 0 { None } else { n.checked_add(1) }
             })
             .ok()?;
         // SAFETY: The reference just taken is owned by the returned pointer.
@@ -659,14 +660,20 @@ impl<V: 'static, S: ComImpl> ComObject<V, S> {
             if this.is_null() {
                 return 0;
             }
-            // SAFETY: Caller guarantees `this` is a valid live `ComObject<V, S>`.
-            let obj = unsafe { &*(this as *const Self) };
-            let prev = obj.refcount.fetch_sub(1, Ordering::Release);
+            let this = this as *mut Self;
+            // SAFETY: Caller guarantees `this` is a valid live `ComObject<V, S>`. Only the count
+            // is borrowed, which is never borrowed mutably.
+            let prev = unsafe { (*(&raw const (*this).refcount)).fetch_sub(1, Ordering::Release) };
             if prev == 1 {
                 fence(Ordering::Acquire);
-                // SAFETY: Refcount reached 0; this thread has exclusive ownership to free.
+                // The state goes first, on its own: a device unregisters itself while it drops,
+                // and until then another thread may still read its count.
+                //
+                // SAFETY: Refcount reached 0, so this thread owns the state and, after it, the
+                // memory, which is freed without dropping anything again.
                 unsafe {
-                    drop(Box::from_raw(this as *mut Self));
+                    std::ptr::drop_in_place(&raw mut (*this).state);
+                    drop(Box::from_raw(this.cast::<std::mem::ManuallyDrop<Self>>()));
                 }
                 0
             } else {

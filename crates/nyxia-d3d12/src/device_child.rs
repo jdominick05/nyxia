@@ -15,6 +15,11 @@ use crate::device_registry::{DeviceId, identify_device, with_live_device};
 pub struct DeviceLink(OnceLock<DeviceId>);
 
 impl DeviceLink {
+    /// Remember the device `id`. A second call changes nothing.
+    pub(crate) fn set(&self, id: DeviceId) {
+        let _ = self.0.set(id);
+    }
+
     /// Take the device of `other`, if it has one.
     pub(crate) fn share(&self, other: &DeviceLink) {
         if let Some(id) = other.0.get() {
