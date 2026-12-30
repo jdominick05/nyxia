@@ -13,6 +13,7 @@ mod queries;
 mod readback;
 mod recording;
 mod replay;
+mod replay_log;
 #[cfg(test)]
 mod root_lookup_bench;
 #[cfg(test)]
@@ -128,10 +129,13 @@ pub(crate) use readback::{
 pub(crate) use recording::COMPUTE_SEGMENT_MAX_DISPATCHES;
 pub(crate) use recording::recheck_loop3_late_writes;
 pub(crate) use recording::{Bindings, PendingTable, SkipTextures};
-pub(crate) use recording::{PendingBottomOfPipeWrite, PendingGuestUmaCopy, ReplayOp};
+pub(crate) use recording::{PendingBottomOfPipeWrite, PendingGuestUmaCopy};
 pub(crate) use replay::ReplayEpochPinGuard;
 #[cfg(test)]
 pub(crate) use replay::replay_ops_with_boundary;
+#[cfg(test)]
+pub(crate) use replay_log::{ReplayLog, ReplayOp};
+pub(crate) use replay_log::{ReplayOpRef, ReplaySlice, ReplaySnapshot};
 pub use roots::{SameRootSignatureSets, snapshot_same_root_signature_sets};
 pub use shadow_arena::{
     DEFAULT_SHADOW_INITIAL_FILL_TIMEOUT, MAX_OWNERSHIP_RANGES,
@@ -930,42 +934,25 @@ impl CommandListState {
                     .get()
                     .and_then(|sa| sa.device_timeline().cloned())
             });
-            let non_empty: Vec<(CommandListKind, Vec<ReplayOp>)> = guard
+            let default_kind = guard
                 .segments
-                .iter()
-                .filter(|s| !s.replay_ops.is_empty())
-                .map(|s| (s.kind, s.replay_ops.clone()))
-                .collect();
-            let total_ops: usize = non_empty.iter().map(|(_, ops)| ops.len()).sum();
+                .first()
+                .map(|s| s.kind)
+                .unwrap_or_else(|| default_kind_for_type(guard.list_type));
+            let snapshot = guard.replay_log.snapshot_for_replay(default_kind);
+            let total_ops = snapshot.total_ops();
+            let empty = total_ops == 0;
             let boundary_heaps = if inject_boundary_samples
                 && crate::frame_inspect::is_capturing()
                 && crate::frame_inspect::has_watched_textures()
             {
-                Some(self.collect_heaps_for_ops(
-                    non_empty.iter().flat_map(|(_, ops)| ops.iter()),
-                    &guard,
-                ))
+                Some(self.collect_heaps_for_ops(snapshot.iter(), &guard))
             } else {
                 None
             };
-            if non_empty.is_empty() {
-                let kind = guard
-                    .segments
-                    .first()
-                    .map(|s| s.kind)
-                    .unwrap_or_else(|| default_kind_for_type(guard.list_type));
-                (
-                    vec![(kind, Vec::new())],
-                    0,
-                    true,
-                    boundary_heaps,
-                    device_timeline,
-                )
-            } else {
-                (non_empty, total_ops, false, boundary_heaps, device_timeline)
-            }
+            (snapshot, total_ops, empty, boundary_heaps, device_timeline)
         };
-        // Pin a `DeviceTimeline` recording epoch BEFORE `replay_ops_with_boundary_and_va`
+        // Pin a `DeviceTimeline` recording epoch BEFORE `replay_ops_timed`
         // resolves live shadow chunks or `shadow_bda`s so concurrent `evict_shadow` cannot destroy
         // referenced chunks before the replayed submission retires (`#1064`). Automatically
         // releases on any error return before caller transitions it to a submitted queue ticket.
@@ -979,9 +966,9 @@ impl CommandListState {
             Some(heaps) => crate::frame_inspect::begin_boundary_injection(&self.host, heaps),
             None => None,
         };
-        let mut created: Vec<CommandListId> = Vec::with_capacity(snapshot.len());
+        let mut created: Vec<CommandListId> = Vec::with_capacity(snapshot.segment_count());
         let mut va_uploads: Vec<VaTableUpload> = Vec::new();
-        for (kind, ops) in snapshot {
+        for (kind, ops) in snapshot.segments() {
             let id = match host.create_command_list(kind) {
                 Ok(id) => id,
                 Err(e) => {
@@ -1007,7 +994,7 @@ impl CommandListState {
                 host,
                 id,
                 kind,
-                &ops,
+                ops,
                 &mut injector,
                 self.va_table.as_deref(),
                 collect_va_uploads.then_some(&mut va_uploads),
@@ -1086,12 +1073,12 @@ impl CommandListState {
 
     fn collect_heaps_for_ops<'a>(
         &self,
-        ops: impl IntoIterator<Item = &'a ReplayOp>,
+        ops: impl IntoIterator<Item = ReplayOpRef<'a>>,
         guard: &Recording,
     ) -> crate::frame_inspect::HeapLookup {
         let mut wanted: HashSet<gantry_host_api::DescriptorHeapId> = HashSet::new();
         for op in ops {
-            if let ReplayOp::SetDescriptorTable { ranges, .. } = op {
+            if let ReplayOpRef::SetDescriptorTable { ranges, .. } = op {
                 wanted.extend(ranges.iter().map(|r| r.heap));
             }
         }
@@ -1125,16 +1112,12 @@ impl CommandListState {
     pub(crate) fn snapshot_for_frame_inspect(
         &self,
     ) -> (
-        Vec<ReplayOp>,
+        ReplaySnapshot,
         Vec<crate::frame_inspect::LocalSkipEvent>,
         crate::frame_inspect::HeapLookup,
     ) {
         let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
-        let ops: Vec<ReplayOp> = guard
-            .segments
-            .iter()
-            .flat_map(|s| s.replay_ops.iter().cloned())
-            .collect();
+        let ops = guard.replay_log.snapshot_flat();
         let skips = guard.local_skip_events.clone();
         let heaps = self.collect_heaps_for_ops(ops.iter(), &guard);
         (ops, skips, heaps)

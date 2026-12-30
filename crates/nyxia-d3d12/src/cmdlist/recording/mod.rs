@@ -35,20 +35,17 @@ use crate::types::{
     D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_INDEX_BUFFER_VIEW, D3D12_VERTEX_BUFFER_VIEW,
 };
 use gantry_host_api::command::{
-    Barrier, BufferCopy, BufferFill, BufferTextureCopy, ClearColor, ColorAttachment,
-    CommandListKind, DepthAttachment, DescriptorTable, DispatchArgs, DrawArgs, DrawIndexedArgs,
-    IndexBufferView, IndirectArgs, Rect, RenderPassDesc, RootConstants, RootDescriptor,
-    ScissorRect, TextureCopy, TextureResolve, VertexBufferView, Viewport,
+    ColorAttachment, CommandListKind, DescriptorTable, IndexBufferView, RootConstants,
+    RootDescriptor, ScissorRect, VertexBufferView, Viewport,
 };
 use gantry_host_api::descriptor::{
     BufferView, Descriptor, DescriptorKind, DescriptorRange, SamplerDesc,
 };
-use gantry_host_api::execution::GlobalBarrier;
 use gantry_host_api::pipeline::PrimitiveTopology;
-use gantry_host_api::resource::{GpuAddress, ResourceState, SubresourceRange};
+use gantry_host_api::resource::ResourceState;
 use gantry_host_api::{
-    BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, GpuError, GpuResult,
-    GraphicsPipelineId, HostGpu, TextureId, TextureViewId,
+    BufferId, CommandListId, GpuError, GpuResult, GraphicsPipelineId, HostGpu, TextureId,
+    TextureViewId,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -56,220 +53,9 @@ use std::sync::{Arc, Weak};
 
 use super::queries::PendingQueryResolve;
 use super::readback::PendingB4g4r4a4Readback;
-
-/// Owned replay record for one `HostGpu` command-list recording call.
-///
-/// Replayed onto a fresh one-shot [`CommandListId`] only when a closed D3D12 command list is
-/// resubmitted (or appears more than once in the same `ExecuteCommandLists` batch), keeping the
-/// first submit zero-overhead.
-#[derive(Clone, Debug)]
-pub(crate) enum ReplayOp {
-    /// Marks the next dispatch as RT-timed; records nothing itself.
-    RtTimestamp(crate::rt_control::RtTimestampDispatchTag),
-    Barriers(Vec<Barrier>),
-    GlobalBarriers(Vec<GlobalBarrier>),
-    CopyBuffer(BufferCopy),
-    CopyTexture(TextureCopy),
-    CopyBufferToTexture(BufferTextureCopy),
-    CopyTextureToBuffer(BufferTextureCopy),
-    FillBuffer(BufferFill),
-    ClearColorTexture {
-        texture: TextureId,
-        subresource: SubresourceRange,
-        color: ClearColor,
-    },
-    ClearRenderTarget {
-        view: TextureViewId,
-        color: [f32; 4],
-    },
-    ClearDepthStencil {
-        view: TextureViewId,
-        depth: f32,
-        stencil: u8,
-    },
-    ClearDepthStencilPlanes {
-        view: TextureViewId,
-        depth: Option<f32>,
-        stencil: Option<u8>,
-    },
-    ResolveTexture(TextureResolve),
-    BeginRenderPass {
-        colors: Vec<ColorAttachment>,
-        depth: Option<DepthAttachment>,
-        area: Option<Rect>,
-    },
-    EndRenderPass,
-    SetDescriptorHeaps(Vec<DescriptorHeapId>),
-    BindGraphicsPipeline(GraphicsPipelineId),
-    BindComputePipeline(ComputePipelineId),
-    SetRootConstants {
-        parameter: u32,
-        data: Vec<u32>,
-    },
-    SetVaTableRootConstants {
-        parameter: u32,
-        /// When `true` and replaying in `ShadowArena` mode, bind the shadow-safe VA table
-        /// snapshot excluding unshadowed host-imported UMA slabs (`#1036`).
-        shadow_safe: bool,
-    },
-    SetRootDescriptor(RootDescriptor),
-    /// Mutating/UAV root descriptor (always promotes `[slab_off, slab_off + size)` to `S_shadow`
-    /// on replay when its slab is shadowed, even after shadow refresh or CPU invalidation, `#1066`).
-    SetMutatingRootDescriptor(RootDescriptor),
-    SetDescriptorTable {
-        parameter: u32,
-        ranges: Vec<DescriptorRange>,
-    },
-    SetViewports(Vec<Viewport>),
-    SetScissors(Vec<ScissorRect>),
-    SetBlendFactor([f32; 4]),
-    SetStencilReference(u32),
-    SetDepthBounds(f32, f32),
-    SetVertexBuffers {
-        first_slot: u32,
-        views: Vec<VertexBufferView>,
-    },
-    SetIndexBuffer(IndexBufferView),
-    Draw(DrawArgs),
-    DrawIndexed(DrawIndexedArgs),
-    Dispatch(DispatchArgs),
-    DrawIndirect(IndirectArgs),
-    DrawIndexedIndirect(IndirectArgs),
-    DispatchIndirect(GpuAddress),
-    DispatchIndirectEx(IndirectArgs),
-    DrawMeshTasks(DispatchArgs),
-    DrawMeshTasksIndirect(IndirectArgs),
-}
-
-impl ReplayOp {
-    /// Privacy-safe static command-list operation name for first-error attribution.
-    pub(super) const fn op_name(&self) -> &'static str {
-        match self {
-            ReplayOp::RtTimestamp(_) => "Dispatch",
-            ReplayOp::Barriers(_) => "ResourceBarrier",
-            ReplayOp::GlobalBarriers(_) => "GlobalBarrier",
-            ReplayOp::CopyBuffer(_) => "CopyBuffer",
-            ReplayOp::CopyTexture(_) => "CopyTexture",
-            ReplayOp::CopyBufferToTexture(_) => "CopyBufferToTexture",
-            ReplayOp::CopyTextureToBuffer(_) => "CopyTextureToBuffer",
-            ReplayOp::FillBuffer(_) => "FillBuffer",
-            ReplayOp::ClearColorTexture { .. } => "ClearUnorderedAccessView",
-            ReplayOp::ClearRenderTarget { .. } => "ClearRenderTargetView",
-            ReplayOp::ClearDepthStencil { .. } | ReplayOp::ClearDepthStencilPlanes { .. } => {
-                "ClearDepthStencilView"
-            }
-            ReplayOp::ResolveTexture(_) => "ResolveSubresource",
-            ReplayOp::BeginRenderPass { .. } => "BeginRenderPass",
-            ReplayOp::EndRenderPass => "EndRenderPass",
-            ReplayOp::SetDescriptorHeaps(_) => "SetDescriptorHeaps",
-            ReplayOp::BindGraphicsPipeline(_) | ReplayOp::BindComputePipeline(_) => {
-                "SetPipelineState"
-            }
-            ReplayOp::SetRootConstants { .. } | ReplayOp::SetVaTableRootConstants { .. } => {
-                "SetRootConstants"
-            }
-            ReplayOp::SetRootDescriptor(_) => "SetRootDescriptor",
-            ReplayOp::SetMutatingRootDescriptor(_) => "SetMutatingRootDescriptor",
-            ReplayOp::SetDescriptorTable { .. } => "SetDescriptorTable",
-            ReplayOp::SetViewports(_) => "RSSetViewports",
-            ReplayOp::SetScissors(_) => "RSSetScissorRects",
-            ReplayOp::SetBlendFactor(_) => "OMSetBlendFactor",
-            ReplayOp::SetStencilReference(_) => "OMSetStencilRef",
-            ReplayOp::SetDepthBounds(_, _) => "OMSetDepthBounds",
-            ReplayOp::SetVertexBuffers { .. } => "IASetVertexBuffers",
-            ReplayOp::SetIndexBuffer(_) => "IASetIndexBuffer",
-            ReplayOp::Draw(_) => "DrawInstanced",
-            ReplayOp::DrawIndexed(_) => "DrawIndexedInstanced",
-            ReplayOp::Dispatch(_) => "Dispatch",
-            ReplayOp::DrawIndirect(_)
-            | ReplayOp::DrawIndexedIndirect(_)
-            | ReplayOp::DispatchIndirect(_)
-            | ReplayOp::DispatchIndirectEx(_)
-            | ReplayOp::DrawMeshTasksIndirect(_) => "ExecuteIndirect",
-            ReplayOp::DrawMeshTasks(_) => "DrawMeshTasks",
-        }
-    }
-
-    pub(super) fn replay(&self, host: &dyn HostGpu, cmd: CommandListId) -> GpuResult<()> {
-        match self {
-            ReplayOp::RtTimestamp(_) => Ok(()),
-            ReplayOp::Barriers(barriers) => host.barriers(cmd, barriers),
-            ReplayOp::GlobalBarriers(barriers) => host.global_barriers(cmd, barriers),
-            ReplayOp::CopyBuffer(copy) => host.copy_buffer(cmd, copy),
-            ReplayOp::CopyTexture(copy) => host.copy_texture(cmd, copy),
-            ReplayOp::CopyBufferToTexture(copy) => host.copy_buffer_to_texture(cmd, copy),
-            ReplayOp::CopyTextureToBuffer(copy) => host.copy_texture_to_buffer(cmd, copy),
-            ReplayOp::FillBuffer(fill) => host.fill_buffer(cmd, fill),
-            ReplayOp::ClearColorTexture {
-                texture,
-                subresource,
-                color,
-            } => host.clear_color_texture(cmd, *texture, *subresource, *color),
-            ReplayOp::ClearRenderTarget { view, color } => {
-                host.clear_render_target(cmd, *view, *color)
-            }
-            ReplayOp::ClearDepthStencil {
-                view,
-                depth,
-                stencil,
-            } => host.clear_depth_stencil(cmd, *view, *depth, *stencil),
-            ReplayOp::ClearDepthStencilPlanes {
-                view,
-                depth,
-                stencil,
-            } => host.clear_depth_stencil_planes(cmd, *view, *depth, *stencil),
-            ReplayOp::ResolveTexture(resolve) => host.resolve_texture(cmd, resolve),
-            ReplayOp::BeginRenderPass {
-                colors,
-                depth,
-                area,
-            } => {
-                let mut desc = RenderPassDesc::color(colors);
-                if let Some(d) = *depth {
-                    desc = desc.with_depth(d);
-                }
-                if let Some(r) = *area {
-                    desc = desc.in_area(r);
-                }
-                host.begin_render_pass(cmd, &desc)
-            }
-            ReplayOp::EndRenderPass => host.end_render_pass(cmd),
-            ReplayOp::SetDescriptorHeaps(heaps) => host.set_descriptor_heaps(cmd, heaps),
-            ReplayOp::BindGraphicsPipeline(pipe) => host.bind_graphics_pipeline(cmd, *pipe),
-            ReplayOp::BindComputePipeline(pipe) => host.bind_compute_pipeline(cmd, *pipe),
-            ReplayOp::SetRootConstants { parameter, data } => {
-                host.set_root_constants(cmd, RootConstants::new(*parameter, data))
-            }
-            ReplayOp::SetVaTableRootConstants { .. } => Err(GpuError::InvalidHandle),
-            ReplayOp::SetRootDescriptor(desc) | ReplayOp::SetMutatingRootDescriptor(desc) => {
-                host.set_root_descriptor(cmd, *desc)
-            }
-            ReplayOp::SetDescriptorTable { parameter, ranges } => {
-                host.set_descriptor_table(cmd, DescriptorTable::new(*parameter, ranges))
-            }
-            ReplayOp::SetViewports(viewports) => host.set_viewports(cmd, viewports),
-            ReplayOp::SetScissors(scissors) => host.set_scissors(cmd, scissors),
-            ReplayOp::SetBlendFactor(factor) => host.set_blend_factor(cmd, *factor),
-            ReplayOp::SetStencilReference(reference) => host.set_stencil_reference(cmd, *reference),
-            ReplayOp::SetDepthBounds(min_depth, max_depth) => {
-                host.set_depth_bounds(cmd, *min_depth, *max_depth)
-            }
-            ReplayOp::SetVertexBuffers { first_slot, views } => {
-                host.set_vertex_buffers(cmd, *first_slot, views)
-            }
-            ReplayOp::SetIndexBuffer(view) => host.set_index_buffer(cmd, *view),
-            ReplayOp::Draw(args) => host.draw(cmd, *args),
-            ReplayOp::DrawIndexed(args) => host.draw_indexed(cmd, *args),
-            ReplayOp::Dispatch(args) => host.dispatch(cmd, *args),
-            ReplayOp::DrawIndirect(args) => host.draw_indirect(cmd, *args),
-            ReplayOp::DrawIndexedIndirect(args) => host.draw_indexed_indirect(cmd, *args),
-            ReplayOp::DispatchIndirect(address) => host.dispatch_indirect(cmd, *address),
-            ReplayOp::DispatchIndirectEx(args) => host.dispatch_indirect_ex(cmd, *args),
-            ReplayOp::DrawMeshTasks(args) => host.draw_mesh_tasks(cmd, *args),
-            ReplayOp::DrawMeshTasksIndirect(args) => host.draw_mesh_tasks_indirect(cmd, *args),
-        }
-    }
-}
+#[cfg(test)]
+pub(in crate::cmdlist) use super::replay_log::ReplayOp;
+pub(in crate::cmdlist) use super::replay_log::{ReplayLog, ReplayOpRef};
 
 /// Process-wide cap on `NYXIA_TRACE_D3D12`-gated `cmdlist_resubmit` trace lines.
 const CMDLIST_RESUBMIT_TRACE_CAP: usize = 64;
@@ -300,7 +86,6 @@ pub(super) struct Segment {
     pub(super) kind: CommandListKind,
     pub(super) ended: bool,
     pub(super) dispatch_count: u32,
-    pub(super) replay_ops: Vec<ReplayOp>,
 }
 
 const SPARSE_NULL_WRITE_CHUNK: usize = 4096;
@@ -916,7 +701,7 @@ impl PhaseRootState {
         host: &dyn HostGpu,
         cmd: CommandListId,
         phase_name: &'static str,
-        replay_ops: &mut Vec<ReplayOp>,
+        replay_ops: Option<&mut ReplayLog>,
     ) -> GpuResult<()> {
         self.replay_with_bound_tables(
             host,
@@ -940,7 +725,7 @@ impl PhaseRootState {
         cmd: CommandListId,
         cmd_kind: CommandListKind,
         phase_name: &'static str,
-        replay_ops: &mut Vec<ReplayOp>,
+        replay_ops: Option<&mut ReplayLog>,
         bound_table_ranges: Option<&mut Vec<(Arc<HeapEntry>, u32, u32)>>,
         pso_ordinal: Option<u64>,
         shadow_arena: Option<&super::shadow_arena::ShadowArenaOwner>,
@@ -959,6 +744,7 @@ impl PhaseRootState {
             mutating_root_param_mask,
             allow_in_band_promote,
             RootDirtySet::all(),
+            None,
         )
     }
 
@@ -969,13 +755,14 @@ impl PhaseRootState {
         cmd: CommandListId,
         cmd_kind: CommandListKind,
         phase_name: &'static str,
-        replay_ops: &mut Vec<ReplayOp>,
+        mut replay_ops: Option<&mut ReplayLog>,
         mut bound_table_ranges: Option<&mut Vec<(Arc<HeapEntry>, u32, u32)>>,
         pso_ordinal: Option<u64>,
         shadow_arena: Option<&super::shadow_arena::ShadowArenaOwner>,
         mutating_root_param_mask: u64,
         allow_in_band_promote: bool,
         dirty: RootDirtySet,
+        mut bound_descriptor_params: Option<&mut HashSet<u32>>,
     ) -> GpuResult<()> {
         let mut first_err: Option<gantry_host_api::GpuError> = None;
         for (&param, words) in &self.constants {
@@ -983,10 +770,14 @@ impl PhaseRootState {
                 continue;
             }
             match host.set_root_constants(cmd, RootConstants::new(param, words)) {
-                Ok(()) => replay_ops.push(ReplayOp::SetRootConstants {
-                    parameter: param,
-                    data: words.clone(),
-                }),
+                Ok(()) => {
+                    if let Some(log) = replay_ops.as_deref_mut() {
+                        log.push(ReplayOpRef::SetRootConstants {
+                            parameter: param,
+                            data: words,
+                        });
+                    }
+                }
                 Err(e) => {
                     crate::trace::trace_cmdlist_root_flush_err(
                         phase_name,
@@ -1161,11 +952,18 @@ impl PhaseRootState {
                 },
             };
             match host.set_root_descriptor(cmd, live_desc) {
-                Ok(()) => replay_ops.push(if is_mutating_param {
-                    ReplayOp::SetMutatingRootDescriptor(replay_desc)
-                } else {
-                    ReplayOp::SetRootDescriptor(replay_desc)
-                }),
+                Ok(()) => {
+                    if let Some(params) = bound_descriptor_params.as_deref_mut() {
+                        params.insert(param);
+                    }
+                    if let Some(log) = replay_ops.as_deref_mut() {
+                        log.push(if is_mutating_param {
+                            ReplayOpRef::SetMutatingRootDescriptor(replay_desc)
+                        } else {
+                            ReplayOpRef::SetRootDescriptor(replay_desc)
+                        });
+                    }
+                }
                 Err(e) => {
                     crate::trace::trace_cmdlist_root_flush_err(
                         phase_name,
@@ -1239,10 +1037,14 @@ impl PhaseRootState {
                 continue;
             }
             match host.set_descriptor_table(cmd, DescriptorTable::new(param, effective_ranges)) {
-                Ok(()) => replay_ops.push(ReplayOp::SetDescriptorTable {
-                    parameter: param,
-                    ranges: effective_ranges.to_vec(),
-                }),
+                Ok(()) => {
+                    if let Some(log) = replay_ops.as_deref_mut() {
+                        log.push(ReplayOpRef::SetDescriptorTable {
+                            parameter: param,
+                            ranges: effective_ranges,
+                        });
+                    }
+                }
                 Err(e) => {
                     emit_root_table_flush_err(
                         phase_name,
@@ -1513,6 +1315,10 @@ pub(super) struct Recording {
     /// Unavailable PSO the eager path produces instead of latching a Close() error.
     pub(super) is_xbox: bool,
     pub(super) segments: Vec<Segment>,
+    /// Flat per-list replay operation log and payload arena partitioned across `segments`.
+    pub(super) replay_log: ReplayLog,
+    /// Reusable scratch buffer for assembling `ColorAttachment` slices in `ensure_pass_open`.
+    pub(super) pass_colors_scratch: Vec<ColorAttachment>,
     /// `true` when at least one `CommandListKind::Compute` segment was split via
     /// [`Self::split_compute_segment`] since creation or the last `Reset`.
     pub(super) has_split_compute_segments: bool,

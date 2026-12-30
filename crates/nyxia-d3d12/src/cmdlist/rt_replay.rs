@@ -7,7 +7,7 @@
 use gantry_host_api::query::QueryRange;
 use gantry_host_api::{CommandListId, HostGpu};
 
-use super::recording::ReplayOp;
+use super::replay_log::ReplayOpRef;
 use crate::rt_control::{
     AcquiredRtTimestampSlot, RecordedRtTimestamp, RtTimestampCollector, RtTimestampDispatchTag,
 };
@@ -44,20 +44,22 @@ impl<'a> ReplayRtTimer<'a> {
         &mut self,
         host: &dyn HostGpu,
         cmd: CommandListId,
-        op: &ReplayOp,
+        op: ReplayOpRef<'_>,
     ) -> Option<ReplaySpan> {
-        if let ReplayOp::RtTimestamp(tag) = op {
+        if let ReplayOpRef::RtTimestamp(tag) = op {
             self.marked = Some(tag.clone());
             return None;
         }
         // A marker whose dispatch was never recorded must not time another pipeline's.
-        if matches!(op, ReplayOp::BindComputePipeline(..)) {
+        if matches!(op, ReplayOpRef::BindComputePipeline(..)) {
             self.marked = None;
             return None;
         }
         if !matches!(
             op,
-            ReplayOp::Dispatch(_) | ReplayOp::DispatchIndirect(_) | ReplayOp::DispatchIndirectEx(_)
+            ReplayOpRef::Dispatch(_)
+                | ReplayOpRef::DispatchIndirect(_)
+                | ReplayOpRef::DispatchIndirectEx(_)
         ) {
             return None;
         }

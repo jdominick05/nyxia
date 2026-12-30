@@ -14,7 +14,7 @@ use super::super::draws::{
     TopoLowerOutcome, build_quadlist_u32_indices, expand_quadlist_indices,
     expand_rectlist_vertex_data, upload_temp_buffer,
 };
-use super::{BoundGraphicsPso, Recording, ReplayOp};
+use super::{BoundGraphicsPso, Recording, ReplayOpRef};
 
 impl Recording {
     fn vb_slot_mask(&self) -> u32 {
@@ -242,9 +242,9 @@ impl Recording {
             let res = host.set_vertex_buffers(cmd, slot, &[temp_vb]);
             match res {
                 Ok(()) => {
-                    self.push_replay_op(ReplayOp::SetVertexBuffers {
+                    self.push_replay_op(ReplayOpRef::SetVertexBuffers {
                         first_slot: slot,
-                        views: vec![temp_vb],
+                        views: &[temp_vb],
                     });
                     bound_for_restore.push((slot, orig_vb));
                 }
@@ -266,7 +266,7 @@ impl Recording {
             };
             let res = host.draw(cmd, args);
             if res.is_ok() {
-                self.push_replay_op(ReplayOp::Draw(args));
+                self.push_replay_op(ReplayOpRef::Draw(args));
             }
             res
         };
@@ -275,9 +275,9 @@ impl Recording {
         for (slot, orig_vb) in bound_for_restore {
             let restore_res = host.set_vertex_buffers(cmd, slot, &[orig_vb]);
             if restore_res.is_ok() {
-                self.push_replay_op(ReplayOp::SetVertexBuffers {
+                self.push_replay_op(ReplayOpRef::SetVertexBuffers {
                     first_slot: slot,
-                    views: vec![orig_vb],
+                    views: &[orig_vb],
                 });
             } else {
                 self.record_err_for("IASetVertexBuffers", restore_res);
@@ -581,7 +581,7 @@ impl Recording {
         let bind_res = host.set_index_buffer(cmd, temp_ib);
         let draw_res = match bind_res {
             Ok(()) => {
-                self.push_replay_op(ReplayOp::SetIndexBuffer(temp_ib));
+                self.push_replay_op(ReplayOpRef::SetIndexBuffer(temp_ib));
                 let args = DrawIndexedArgs {
                     index_count,
                     instance_count,
@@ -591,12 +591,12 @@ impl Recording {
                 };
                 let res = host.draw_indexed(cmd, args);
                 if res.is_ok() {
-                    self.push_replay_op(ReplayOp::DrawIndexed(args));
+                    self.push_replay_op(ReplayOpRef::DrawIndexed(args));
                 }
                 if let Some(orig_ib) = self.index_buffer {
                     let restore_res = host.set_index_buffer(cmd, orig_ib);
                     if restore_res.is_ok() {
-                        self.push_replay_op(ReplayOp::SetIndexBuffer(orig_ib));
+                        self.push_replay_op(ReplayOpRef::SetIndexBuffer(orig_ib));
                     } else {
                         self.record_err_for("IASetIndexBuffer", restore_res);
                     }

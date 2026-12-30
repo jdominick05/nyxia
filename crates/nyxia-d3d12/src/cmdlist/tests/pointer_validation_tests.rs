@@ -266,8 +266,14 @@ fn om_set_blend_factor_validates_alignment_preserves_state_and_handles_null_cont
     unsafe { cmd_om_set_blend_factor(cl_ptr, &initial) };
     let cmd = open_active_render_pass(&cl, &host_dyn, rt_view);
     let ops_before = host.ops_for(cmd);
-    let replay_len_before = cl.state.recording.lock().unwrap().segments[0]
-        .replay_ops
+    let replay_len_before = cl
+        .state
+        .recording
+        .lock()
+        .unwrap()
+        .replay_log
+        .segment_ops(0)
+        .expect("segment 0")
         .len();
 
     // Unmapped misaligned sentinels and a misaligned readable buffer at byte offset +1 must be
@@ -288,7 +294,10 @@ fn om_set_blend_factor_validates_alignment_preserves_state_and_handles_null_cont
         assert_eq!(rec.blend_factor, Some(initial));
         assert!(rec.in_pass, "active render pass must remain open");
         assert!(rec.last_error.is_none());
-        assert_eq!(rec.segments[0].replay_ops.len(), replay_len_before);
+        assert_eq!(
+            rec.replay_log.segment_ops(0).expect("segment 0").len(),
+            replay_len_before
+        );
     }
     assert_eq!(host.ops_for(cmd), ops_before);
 
@@ -356,8 +365,14 @@ fn ia_set_index_buffer_validates_alignment_size_preserves_state_and_null_unbinds
 
     let cmd = open_active_render_pass(&cl, &host_dyn, rt_view);
     let ops_before = host.ops_for(cmd);
-    let replay_len_before = cl.state.recording.lock().unwrap().segments[0]
-        .replay_ops
+    let replay_len_before = cl
+        .state
+        .recording
+        .lock()
+        .unwrap()
+        .replay_log
+        .segment_ops(0)
+        .expect("segment 0")
         .len();
 
     // Prepare a misaligned readable stack buffer containing a valid view at byte offset +1.
@@ -400,7 +415,10 @@ fn ia_set_index_buffer_validates_alignment_size_preserves_state_and_null_unbinds
         assert_eq!(rec.guest_index_buffer.map(|(_, v)| v), Some(valid_view));
         assert!(rec.in_pass, "active render pass must remain open");
         assert!(rec.last_error.is_none());
-        assert_eq!(rec.segments[0].replay_ops.len(), replay_len_before);
+        assert_eq!(
+            rec.replay_log.segment_ops(0).expect("segment 0").len(),
+            replay_len_before
+        );
     }
     assert_eq!(host.ops_for(cmd), ops_before);
 

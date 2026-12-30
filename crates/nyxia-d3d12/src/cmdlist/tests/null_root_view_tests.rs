@@ -13,7 +13,7 @@ use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass};
 use super::*;
 use crate::cmdlist::draws::cmd_dispatch;
 use crate::cmdlist::null_view::NullRootPages;
-use crate::cmdlist::recording::ReplayOp;
+use crate::cmdlist::recording::ReplayOpRef;
 use crate::cmdlist::roots::{
     cmd_set_compute_root_constant_buffer_view, cmd_set_compute_root_shader_resource_view,
     cmd_set_compute_root_signature, cmd_set_compute_root_unordered_access_view,
@@ -197,16 +197,15 @@ fn assert_null_views_replace_bindings(xbox: bool) {
         assert_eq!(cmd_close(list), S_OK);
     }
     let rec = cl.state.recording.lock().unwrap();
-    let ops = &rec.segments.last().expect("segment").replay_ops;
-    let mut replayed: Vec<RootDescriptor> = ops
-        .iter()
-        .filter_map(|op| match op {
-            ReplayOp::SetRootDescriptor(view) | ReplayOp::SetMutatingRootDescriptor(view) => {
-                Some(*view)
-            }
-            _ => None,
-        })
-        .collect();
+    let ops = rec.replay_log.last_segment_ops().expect("segment");
+    let mut replayed: Vec<RootDescriptor> =
+        ops.iter()
+            .filter_map(|op| match op {
+                ReplayOpRef::SetRootDescriptor(view)
+                | ReplayOpRef::SetMutatingRootDescriptor(view) => Some(view),
+                _ => None,
+            })
+            .collect();
     replayed.sort_by_key(|view| view.parameter);
     assert_eq!(replayed, nulls, "xbox={xbox}");
 }

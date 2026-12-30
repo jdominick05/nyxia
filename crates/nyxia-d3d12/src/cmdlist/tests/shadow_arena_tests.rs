@@ -1078,19 +1078,17 @@ fn shadow_arena_replay_resolves_original_descriptor_across_refresh_evict_and_fir
     {
         let rec = cl.state.recording.lock().unwrap();
         let mut saw_orig_root = false;
-        for seg in &rec.segments {
-            for op in &seg.replay_ops {
-                assert!(
-                    !matches!(op, ReplayOp::CopyBuffer(_)),
-                    "initial fill must not live in command-list replay ops"
-                );
-                if let ReplayOp::SetRootDescriptor(desc)
-                | ReplayOp::SetMutatingRootDescriptor(desc) = op
-                {
-                    assert_eq!(desc.address, slab_bda + 256);
-                    assert_ne!(desc.address, first_shadow_bda + 256);
-                    saw_orig_root = true;
-                }
+        for op in rec.replay_log.iter() {
+            assert!(
+                !matches!(op, ReplayOpRef::CopyBuffer(_)),
+                "initial fill must not live in command-list replay ops"
+            );
+            if let ReplayOpRef::SetRootDescriptor(desc)
+            | ReplayOpRef::SetMutatingRootDescriptor(desc) = op
+            {
+                assert_eq!(desc.address, slab_bda + 256);
+                assert_ne!(desc.address, first_shadow_bda + 256);
+                saw_orig_root = true;
             }
         }
         assert!(
@@ -2854,13 +2852,13 @@ fn replay_equivalence_preserves_split_compute_segments_and_shadow_safe_va_table(
 
     let orig_va_ops: Vec<(usize, u32, bool)> = {
         let rec = cl.state.recording.lock().unwrap();
-        rec.segments
-            .iter()
-            .filter(|s| !s.replay_ops.is_empty())
+        rec.replay_log
+            .segments()
+            .filter(|(_, ops)| !ops.is_empty())
             .enumerate()
-            .flat_map(|(seg_idx, s)| {
-                s.replay_ops.iter().filter_map(move |op| match *op {
-                    ReplayOp::SetVaTableRootConstants {
+            .flat_map(|(seg_idx, (_, ops))| {
+                ops.iter().filter_map(move |op| match op {
+                    ReplayOpRef::SetVaTableRootConstants {
                         parameter,
                         shadow_safe,
                     } => Some((seg_idx, parameter, shadow_safe)),
@@ -2874,9 +2872,9 @@ fn replay_equivalence_preserves_split_compute_segments_and_shadow_safe_va_table(
         .recording
         .lock()
         .unwrap()
-        .segments
-        .iter()
-        .filter(|s| !s.replay_ops.is_empty())
+        .replay_log
+        .segments()
+        .filter(|(_, ops)| !ops.is_empty())
         .count();
     assert_eq!(orig_seg_count, 2);
     assert_eq!(orig_va_ops, vec![(0, 2, true), (1, 2, false)]);
@@ -11337,13 +11335,12 @@ fn shadow_arena_1072_in_pass_and_no_promote_never_bind_unpromoted_shadow_bda() {
     let cmd = host.create_command_list(CommandListKind::Graphics).unwrap();
     host.begin_command_list(cmd).unwrap();
     spy.take_events();
-    let mut out_ops = Vec::new();
     root.replay_with_bound_tables(
         &*host,
         cmd,
         CommandListKind::Graphics,
         "graphics",
-        &mut out_ops,
+        None,
         None,
         None,
         Some(&sa),
@@ -15004,7 +15001,7 @@ impl SubmitScanFixture {
         assert_eq!(result, Ok(()));
         rec.record_op(
             result,
-            crate::cmdlist::recording::ReplayOp::CopyBuffer(copy),
+            crate::cmdlist::recording::ReplayOpRef::CopyBuffer(&copy),
         );
     }
 
@@ -16866,14 +16863,10 @@ fn a_replayed_root_view_keeps_the_recorded_size_under_the_shadow_arena() {
         let live = test_host.root_descriptor_calls.lock().unwrap().clone();
         assert_eq!(live.last().expect("a live bind").size, 48 * 1024);
         let rec = cl.state.recording.lock().unwrap();
-        let replayed = rec
-            .segments
-            .iter()
-            .flat_map(|segment| &segment.replay_ops)
-            .find_map(|op| match op {
-                ReplayOp::SetRootDescriptor(view) => Some(view.size),
-                _ => None,
-            });
+        let replayed = rec.replay_log.iter().find_map(|op| match op {
+            ReplayOpRef::SetRootDescriptor(view) => Some(view.size),
+            _ => None,
+        });
         assert_eq!(replayed, Some(replayed_size), "{mode:?}");
     }
 }
