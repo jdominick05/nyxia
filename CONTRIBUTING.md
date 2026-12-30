@@ -86,3 +86,4 @@ HKLM\Software\Example Vendor\Example App|Level|REG_DWORD|3
 - **Never** name commercial titles, publishers, or external private runtimes in code, tests, commits, or issues.
 - **Never** commit machine paths, credentials, or session IDs (`privacy_scan.py` must return `0 hit(s)`).
 - Record any new dependency in [THIRD_PARTY.md](THIRD_PARTY.md).
+- An undocumented container layout may be worked out from files you own, layout only and never program code. See the exception in [AGENTS.md](AGENTS.md) and record it in [docs/layout-provenance.md](docs/layout-provenance.md).
