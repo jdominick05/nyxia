@@ -66,6 +66,7 @@ pub mod session_host;
 pub mod shader;
 pub mod shader_cache;
 pub mod shader_capture;
+mod shader_cold_blocks;
 pub mod shader_disk_cache;
 mod shader_mem_cache;
 pub(crate) mod shader_word_store;
@@ -168,6 +169,7 @@ pub use shader::{
     ShaderCompileOptions, ShaderCompileResult, TRANSLATOR_BUCKET_COUNT, TranslatorBucket,
     classify_shader_bucket, decode_sq_img_samp,
 };
+pub use shader_cold_blocks::{ShaderCacheColdMove, StagedShaderModules};
 pub use shader_disk_cache::{
     MAX_SHADER_CACHE_BYTES, MAX_SHADER_CACHE_UNCOMPRESSED_BYTES, SHADER_CACHE_FORMAT_VERSION,
     SHADER_CACHE_HEADER_LEN, SHADER_CACHE_MAGIC, SHADER_CACHE_WAL_COMPACT_THRESHOLD_BYTES,

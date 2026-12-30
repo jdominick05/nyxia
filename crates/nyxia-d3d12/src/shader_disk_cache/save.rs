@@ -660,6 +660,11 @@ pub(crate) fn save_shader_cache_to_path_with_caps_fps_and_bvh_epoch(
         wal_valid_len: 0,
         wal_needs_truncate: false,
     });
+    // A file cut short at its cap holds only some of these: none of them counts.
+    crate::shader_cold_blocks::set_saved(
+        snapshot.iter().map(|(_, entry)| entry),
+        !bundle.outcome.truncated_at_cap,
+    );
     cache.drain_deltas_up_to(generation);
     cache.mark_saved(generation);
     Ok(bundle.outcome)
@@ -866,6 +871,7 @@ pub(crate) fn checkpoint_shader_cache_to_path_with_threshold_and_bvh_epoch(
         wal_needs_truncate: false,
     });
     // Drain delta queue ONLY after WAL append + sync_all() succeeded.
+    crate::shader_cold_blocks::set_saved(deltas.iter().map(|(_, entry)| entry), true);
     cache.drain_deltas_up_to(max_gen);
     cache.mark_saved(max_gen);
 

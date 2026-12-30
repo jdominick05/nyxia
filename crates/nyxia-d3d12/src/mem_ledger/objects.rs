@@ -11,8 +11,10 @@ use super::blobs::BlobLedger;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ShaderCacheWalk {
     pub modules: u64,
-    /// Payload of modules stored zstd-compressed.
+    /// Payload of modules stored zstd-compressed and held in memory.
     pub compressed_bytes: u64,
+    /// Payload of modules that left memory for the scratch file.
+    pub cold_bytes: u64,
     /// Words of modules stored uncompressed.
     pub raw_bytes: u64,
     /// The part of `raw_bytes` that is the same allocation a resolved pipeline holds, so already
@@ -90,7 +92,9 @@ pub(super) fn walk_caches(caches: &[Arc<ShaderCache>], blobs: &BlobLedger) -> Sh
                     (words.capacity() * size_of::<u32>()) as u64,
                 )),
                 SpirvWordStore::Zstd { compressed, .. } => {
-                    walk.compressed_bytes += compressed.len() as u64;
+                    let held = compressed.in_memory();
+                    walk.compressed_bytes += held as u64;
+                    walk.cold_bytes += (compressed.len() - held) as u64;
                 }
             }
         });

@@ -423,6 +423,7 @@ pub(super) fn build_sample(t_ms: u64, i: &LedgerInputs) -> Sample {
         ),
         ("shader_cache_module_count", cache.modules),
         ("shader_cache_compressed_bytes", cache.compressed_bytes),
+        ("shader_cache_cold_bytes", cache.cold_bytes),
         ("shader_cache_raw_bytes", cache.raw_bytes),
         (
             "shader_cache_raw_in_resolved_spirv_bytes",

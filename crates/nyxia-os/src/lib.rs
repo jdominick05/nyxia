@@ -13,6 +13,7 @@ mod ledger;
 pub mod library;
 pub mod memory;
 pub mod physical;
+pub mod scratch;
 pub mod stubs;
 pub mod surface;
 pub mod sync;
@@ -43,6 +44,7 @@ pub use memory::{
     ALLOCATION_GRANULARITY, HostMemory, MemoryProtection, PhysicalMapping, VirtualRegion,
 };
 pub use physical::PhysicalSection;
+pub use scratch::{HostScratch, NativeScratch, ScratchFile};
 pub use stubs::{HostAudio, HostInput, InputEvent, ThreadPriority};
 pub use sync::{
     AddressWaitTable, EventResetMode, HostEvent, HostMutex, HostSemaphore, MultiWaitResult,

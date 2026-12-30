@@ -757,9 +757,32 @@ pub struct ShaderCache {
     saved_gen: AtomicU64,
     /// Opt-in translation input capture; `None` unless it was requested.
     capture: Option<Arc<ShaderCapture>>,
+    cold: crate::shader_cold_blocks::ColdSlot,
 }
 
 impl ShaderCache {
+    /// The scratch file this cache's saved modules leave memory for.
+    pub(crate) fn cold(&self) -> &crate::shader_cold_blocks::ColdSlot {
+        &self.cold
+    }
+
+    /// Visit every compiled module with its key.
+    pub(crate) fn for_each_compiled_entry(
+        &self,
+        mut visit: impl FnMut(&ShaderCacheKey, &SpirvWordStore),
+    ) {
+        for (key, entry) in self
+            .modules
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
+            if let CachedShaderEntry::Compiled { words, .. } = entry {
+                visit(key, words);
+            }
+        }
+    }
+
     /// Visit the storage of every compiled module held in memory (memory ledger).
     pub(crate) fn for_each_compiled_store(&self, mut visit: impl FnMut(&SpirvWordStore)) {
         for entry in self
@@ -808,6 +831,7 @@ impl ShaderCache {
             dirty_gen: AtomicU64::new(0),
             saved_gen: AtomicU64::new(0),
             capture: None,
+            cold: Default::default(),
         }
     }
 
@@ -877,6 +901,7 @@ impl ShaderCache {
             dirty_gen: AtomicU64::new(0),
             saved_gen: AtomicU64::new(0),
             capture: crate::shader_capture::process_shader_capture(),
+            cold: Default::default(),
         }
     }
 
@@ -1275,7 +1300,7 @@ impl ShaderCache {
                             Some(CachedShaderEntry::Compiled {
                                 words: SpirvWordStore::Zstd { compressed: cur, .. },
                                 ..
-                            }) if Arc::ptr_eq(cur, compressed)
+                            }) if cur.ptr_eq(compressed)
                         );
                         if still_same_corrupt {
                             guard.remove(key);
@@ -2558,7 +2583,7 @@ mod tests {
                     bucket: TranslatorBucket::Raw,
                     is_bvh: false,
                     words: SpirvWordStore::Zstd {
-                        compressed: Arc::from(b"corrupt-zstd-frame".as_slice()),
+                        compressed: b"corrupt-zstd-frame".as_slice().into(),
                         word_count: 2048,
                         live: Default::default(),
                     },
@@ -2608,7 +2633,7 @@ mod tests {
                     bucket: TranslatorBucket::Raw,
                     is_bvh: false,
                     words: SpirvWordStore::Zstd {
-                        compressed: Arc::from(b"corrupt-zstd-payload".as_slice()),
+                        compressed: b"corrupt-zstd-payload".as_slice().into(),
                         word_count: expected_words.len(),
                         live: Default::default(),
                     },
@@ -2865,7 +2890,7 @@ mod tests {
                 bucket: TranslatorBucket::Raw,
                 is_bvh: false,
                 words: SpirvWordStore::Zstd {
-                    compressed: Arc::from(b"not-valid-zstd".as_slice()),
+                    compressed: b"not-valid-zstd".as_slice().into(),
                     word_count: 1024,
                     live: Default::default(),
                 },
