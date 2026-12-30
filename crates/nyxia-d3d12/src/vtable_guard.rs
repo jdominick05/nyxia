@@ -59,9 +59,17 @@ fn report(this: *mut c_void, index: usize) {
     let copy = if this.is_null() {
         0
     } else {
-        // SAFETY: the caller reached this slot through the vtable pointer at `this`.
+        // SAFETY: `this` is the object whose vtable pointer led here or, for a method that returns
+        // a large value, the caller's buffer for it. Both are readable for a pointer's size.
         unsafe { this.cast::<usize>().read_unaligned() }
     };
+    let known = COPIES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&copy)
+        .copied();
+    // What a return buffer holds is different each time, and is no vtable: all count as one.
+    let copy = if known.is_some() { copy } else { 0 };
     if !REPORTED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -69,12 +77,7 @@ fn report(this: *mut c_void, index: usize) {
     {
         return;
     }
-    let (interface, methods) = COPIES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(&copy)
-        .copied()
-        .unwrap_or(("an unknown interface", 0));
+    let (interface, methods) = known.unwrap_or(("an unknown interface", 0));
     let caller = crate::cmdlist::capture_caller_address();
     eprintln!(
         "[nyxia-d3d12] call past the end of a vtable: {interface} slot {} (it has {methods}) \
