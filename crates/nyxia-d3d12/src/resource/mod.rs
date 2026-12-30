@@ -9,6 +9,7 @@ mod timeline_poll;
 mod upload;
 mod upload_buckets;
 mod upload_pool;
+mod upload_watch;
 pub(crate) use upload_pool::UploadPreparePool;
 mod vtable;
 mod xbox_texture;
@@ -84,6 +85,8 @@ pub(crate) use upload::{
 use upload::{ShadowBacking, ShadowBuffer, merge_spans, union_range};
 pub(crate) use upload_buckets::TrackerBinding;
 pub use upload_buckets::{UploadBucketCounts, UploadWalkStats};
+pub(crate) use upload_watch::on_present as on_frame_presented;
+pub use upload_watch::{ArrivingLevelCounters, snapshot_arriving_levels};
 pub use vtable::{
     ID3D12Resource, ID3D12ResourceVtbl, ResourceState, new_reserved_resource, new_resource,
 };
@@ -311,10 +314,22 @@ impl ResourceInner {
     /// Return the currently tracked subresource-0 layout/state for this texture resource.
     #[inline]
     pub(crate) fn current_texture_state(&self) -> GpuResourceState {
-        *self
+        let mut tracked = self
             .tracked_texture_state
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(|p| p.into_inner());
+        // A resource never transitioned takes over what an upload gave its guest backing: one
+        // made through the backing alone does not say so here.
+        if *tracked == GpuResourceState::Undefined
+            && self
+                .xbox_texture_backing
+                .as_ref()
+                .and_then(|backing| backing.tracked_state(0))
+                == Some(GpuResourceState::Common)
+        {
+            *tracked = GpuResourceState::Common;
+        }
+        *tracked
     }
 
     /// Update the tracked subresource-0 layout/state for this texture resource.
@@ -708,11 +723,7 @@ impl ResourceInner {
         } else {
             return Ok(UploadFlushOutcome::default());
         };
-        if self.current_texture_state() == GpuResourceState::Undefined
-            && backing.tracked_state(0) == Some(GpuResourceState::Common)
-        {
-            self.set_tracked_texture_state(GpuResourceState::Common);
-        }
+        self.current_texture_state(); // takes over what the upload did
         if uploaded_bytes == 0 {
             return Ok(UploadFlushOutcome::skipped_clean());
         }
@@ -1096,6 +1107,7 @@ impl ResourceInner {
                 };
                 backing.map_count.fetch_add(1, Ordering::AcqRel);
                 backing.ever_mapped.store(true, Ordering::Release);
+                backing.leave_watch();
                 let _ = backing.record_dirty_upload();
                 backing.notify_tracker_reclassify();
                 if !pp_data.is_null() {
@@ -1297,11 +1309,7 @@ impl ResourceInner {
                     };
                     if !targets.is_empty() {
                         let _ = backing.upload_subresources(&self.host, &targets);
-                        if self.current_texture_state() == GpuResourceState::Undefined
-                            && backing.tracked_state(0) == Some(GpuResourceState::Common)
-                        {
-                            self.set_tracked_texture_state(GpuResourceState::Common);
-                        }
+                        self.current_texture_state(); // takes over what the upload did
                     }
                 }
                 // Notify unconditionally after `map_count` decrements (and any synchronous upload

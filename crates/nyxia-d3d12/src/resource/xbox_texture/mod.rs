@@ -11,6 +11,7 @@ pub(crate) use guest_backing::SPARE_IDLE;
 pub(crate) use guest_backing::XboxTextureGuestBacking;
 #[allow(unused_imports)]
 pub(super) use guest_backing::XboxTextureUploadState;
+pub(crate) use guest_backing::arriving_counts;
 #[allow(unused_imports)]
 pub(crate) use layout::has_any_nonzero_byte;
 pub(crate) use layout::{
