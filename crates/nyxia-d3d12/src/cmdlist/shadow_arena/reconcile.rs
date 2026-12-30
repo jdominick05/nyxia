@@ -683,6 +683,7 @@ where
                 Ok(()) => {
                     host.descriptors_written(DescriptorRange::new(host_heap, patch.slot, 1));
                     *target_slot = CpuDescriptorSlot::Shader(desc);
+                    heap.mark_slot_written(patch.slot);
                     live_meta.currently_shadow = patch.target_is_shadow;
                 }
                 Err(GpuError::DeviceLost) => {

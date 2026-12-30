@@ -6997,7 +6997,7 @@ fn shadow_arena_1096_graphics_root_uav_without_promotion_restores_indirect_chunk
         rec.graphics_root
             .descriptors
             .insert(0, (slab_host_bda, 256, Some(slab_buf), None));
-        rec.graphics_root.dirty = true;
+        rec.graphics_root.mark_all_dirty();
     }
     unsafe {
         cmd_draw_instanced(cl.as_void_ptr(), 3, 1, 0, 0);
@@ -7034,7 +7034,7 @@ fn shadow_arena_1096_graphics_root_uav_without_promotion_restores_indirect_chunk
     {
         let mut rec = cl.state.recording.lock().unwrap();
         rec.graphics_root.descriptors.clear();
-        rec.graphics_root.dirty = true;
+        rec.graphics_root.mark_all_dirty();
     }
     unsafe {
         cmd_execute_indirect(

@@ -15,6 +15,7 @@ mod sync_bench;
 
 #[cfg(test)]
 mod tests;
+mod written_slots;
 
 #[cfg(test)]
 pub(crate) use descriptor_heap::new_descriptor_heap;
@@ -50,3 +51,4 @@ pub(crate) use storage::{
 pub(crate) use storage::{
     record_test_alloc_event, take_test_alloc_events, try_alloc_descriptor_heap_storage_or_release,
 };
+pub(crate) use written_slots::WrittenSlotTracker;

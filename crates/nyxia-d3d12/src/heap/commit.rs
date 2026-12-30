@@ -193,6 +193,7 @@ fn record(
             let new = CpuDescriptorSlot::Shader(descriptor);
             let (old_view, new_view) = (slot_texture_view_id(*current), slot_texture_view_id(new));
             *current = new;
+            entry.mark_slot_written(slot);
             apply_texture_view_slot_change(&mut views, slot, old_view, new_view);
         }
         if uses_last_synced && let Some(current) = words.get_mut(slot as usize) {

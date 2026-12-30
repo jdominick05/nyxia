@@ -253,7 +253,7 @@ impl Recording {
         }
 
         if sa.generation() != self.last_graphics_shadow_generation {
-            self.graphics_root.dirty = true;
+            self.graphics_root.mark_all_dirty();
         }
         Ok(())
     }
@@ -281,31 +281,49 @@ impl Recording {
         let shadow_gen = active_shadow.map_or(0, |sa| sa.generation());
         let shadow_changed =
             active_shadow.is_some() && shadow_gen != self.last_graphics_shadow_generation;
-        if !self.graphics_root.dirty && !shadow_changed {
+        if shadow_changed {
+            self.graphics_root.mark_all_dirty();
+        }
+        if !self.graphics_root.is_dirty() {
             return Ok(());
         }
+        let dirty = self.graphics_root.dirty;
         let pso_ordinal = if crate::trace::d3d12_trace_enabled() {
             self.bound_graphics_variant
                 .and_then(|id| crate::frame_inspect::lookup_graphics_pso_ordinal(host, id))
         } else {
             None
         };
-        let mut ops = Vec::new();
-        let res = self.graphics_root.replay_with_bound_tables(
-            &**host,
-            cmd,
-            CommandListKind::Graphics,
-            "graphics",
-            &mut ops,
-            Some(&mut self.bound_table_ranges),
-            pso_ordinal,
-            active_shadow,
-            0,
-            false,
-        );
-        if let Some(seg) = self.segments.last_mut() {
-            seg.replay_ops.extend(ops);
-        }
+        let res = if let Some(seg) = self.segments.last_mut() {
+            self.graphics_root.flush_dirty_with_bound_tables(
+                &**host,
+                cmd,
+                CommandListKind::Graphics,
+                "graphics",
+                &mut seg.replay_ops,
+                Some(&mut self.bound_table_ranges),
+                pso_ordinal,
+                active_shadow,
+                0,
+                false,
+                dirty,
+            )
+        } else {
+            let mut scratch = Vec::new();
+            self.graphics_root.flush_dirty_with_bound_tables(
+                &**host,
+                cmd,
+                CommandListKind::Graphics,
+                "graphics",
+                &mut scratch,
+                Some(&mut self.bound_table_ranges),
+                pso_ordinal,
+                active_shadow,
+                0,
+                false,
+                dirty,
+            )
+        };
         match res {
             Ok(()) => {
                 if let Some(sa) = active_shadow {
@@ -365,9 +383,13 @@ impl Recording {
         }
         let shadow_gen = active_shadow.map_or(0, |sa| sa.generation());
         let shadow_changed = active_shadow.is_some() && shadow_gen != self.last_shadow_generation;
-        if !self.compute_root.dirty && !shadow_changed {
+        if shadow_changed {
+            self.compute_root.mark_all_dirty();
+        }
+        if !self.compute_root.is_dirty() {
             return Ok(());
         }
+        let dirty = self.compute_root.dirty;
         // Pre-validate bound root descriptors that will route to `S_shadow` (UAV/mutating or
         // non-`AllGuest` CBV/SRV) so a chunk-crossing descriptor fails closed with zero partial
         // root state flushed.
@@ -379,6 +401,9 @@ impl Recording {
                 .map(Vec::as_slice)
                 .unwrap_or(&self.compute_root.params);
             for (&param, &(address, size, buf_id_opt, _)) in &self.compute_root.descriptors {
+                if !dirty.contains(param) {
+                    continue;
+                }
                 let Some(buf_id) = buf_id_opt else {
                     continue;
                 };
@@ -416,29 +441,53 @@ impl Recording {
         } else {
             None
         };
-        let mut ops = Vec::new();
-        let res = self.compute_root.replay_with_bound_tables(
-            &**host,
-            cmd,
-            CommandListKind::Compute,
-            "compute",
-            &mut ops,
-            Some(&mut self.bound_table_ranges),
-            pso_ordinal,
-            active_shadow,
-            self.compute_pso_mutating_root_param_mask,
-            true,
-        );
-        for op in &ops {
-            if let ReplayOp::SetRootDescriptor(desc) | ReplayOp::SetMutatingRootDescriptor(desc) =
-                op
-            {
-                self.segment_bound_descriptor_params.insert(desc.parameter);
+        let res = if let Some(seg) = self.segments.last_mut() {
+            let ops_start = seg.replay_ops.len();
+            let res = self.compute_root.flush_dirty_with_bound_tables(
+                &**host,
+                cmd,
+                CommandListKind::Compute,
+                "compute",
+                &mut seg.replay_ops,
+                Some(&mut self.bound_table_ranges),
+                pso_ordinal,
+                active_shadow,
+                self.compute_pso_mutating_root_param_mask,
+                true,
+                dirty,
+            );
+            for op in &seg.replay_ops[ops_start..] {
+                if let ReplayOp::SetRootDescriptor(desc)
+                | ReplayOp::SetMutatingRootDescriptor(desc) = op
+                {
+                    self.segment_bound_descriptor_params.insert(desc.parameter);
+                }
             }
-        }
-        if let Some(seg) = self.segments.last_mut() {
-            seg.replay_ops.extend(ops);
-        }
+            res
+        } else {
+            let mut scratch = Vec::new();
+            let res = self.compute_root.flush_dirty_with_bound_tables(
+                &**host,
+                cmd,
+                CommandListKind::Compute,
+                "compute",
+                &mut scratch,
+                Some(&mut self.bound_table_ranges),
+                pso_ordinal,
+                active_shadow,
+                self.compute_pso_mutating_root_param_mask,
+                true,
+                dirty,
+            );
+            for op in &scratch {
+                if let ReplayOp::SetRootDescriptor(desc)
+                | ReplayOp::SetMutatingRootDescriptor(desc) = op
+                {
+                    self.segment_bound_descriptor_params.insert(desc.parameter);
+                }
+            }
+            res
+        };
         match res {
             Ok(()) => {
                 if let Some(sa) = active_shadow {

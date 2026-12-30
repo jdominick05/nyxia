@@ -500,7 +500,7 @@ fn shadow_arena_all_readers_root_va_table_and_replay_redirection() {
         let mut rec = cl.state.recording.lock().unwrap();
         rec.compute_pso_uses_guarded_mutating_psb_bitcast = false;
         rec.compute_pso_mutating_root_param_mask = 0;
-        rec.compute_root.dirty = false;
+        rec.compute_root.clear_dirty();
         rec.last_shadow_generation = 0; // force stale generation detection
     }
     test_host.root_descriptor_calls.lock().unwrap().clear();
@@ -2578,7 +2578,7 @@ fn compute_segment_split_restores_heaps_pso_roots_va_table_and_bvh_telemetry() {
     {
         let mut rec = cl.state.recording.lock().unwrap();
         rec.compute_root.descriptors.remove(&1);
-        rec.compute_root.dirty = true;
+        rec.compute_root.mark_all_dirty();
         rec.compute_pso_mutating_va_translated = false;
     }
 
@@ -2835,7 +2835,7 @@ fn replay_equivalence_preserves_split_compute_segments_and_shadow_safe_va_table(
     {
         let mut rec = cl.state.recording.lock().unwrap();
         rec.compute_root.descriptors.remove(&1);
-        rec.compute_root.dirty = true;
+        rec.compute_root.mark_all_dirty();
         rec.compute_pso_mutating_va_translated = false;
     }
     unsafe {
