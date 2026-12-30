@@ -52,12 +52,19 @@ fn default_reach() -> u64 {
 
 /// One further window as the lists know it. Every list that bound it keeps a clone until its
 /// `Reset`, and each submission of such a list is noted here.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct WindowHold {
     /// The newest submission that named it, 0 before the first.
     used: AtomicU64,
     /// Per queue, the newest ticket of the submissions that named it and are not seen done.
     submitted: Mutex<Vec<(Arc<ScratchBufferReaper>, u64)>>,
+}
+
+impl std::fmt::Debug for WindowHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let used = self.used.load(Relaxed);
+        f.debug_struct("WindowHold").field("used", &used).finish()
+    }
 }
 
 impl WindowHold {
@@ -233,11 +240,7 @@ impl UmaAutoImporter {
         wanted: u64,
         held: &mut Vec<HeldWindow>,
     ) -> Option<(BufferId, u64, u64, BackingProvenance)> {
-        let named = self
-            .further
-            .named
-            .read()
-            .unwrap_or_else(|p| p.into_inner());
+        let named = self.further.named.read().unwrap_or_else(|p| p.into_inner());
         let found = self
             .further
             .registry
@@ -295,11 +298,7 @@ impl UmaAutoImporter {
 
     /// Further windows that a list holds, and those that only wait for the GPU.
     pub(super) fn further_held_and_pending(&self) -> (usize, usize) {
-        let named = self
-            .further
-            .named
-            .read()
-            .unwrap_or_else(|p| p.into_inner());
+        let named = self.further.named.read().unwrap_or_else(|p| p.into_inner());
         let held = named.values().filter(|hold| Arc::strong_count(hold) > 1);
         let pending = named
             .values()

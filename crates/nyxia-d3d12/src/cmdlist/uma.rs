@@ -20,8 +20,8 @@ use super::copy::align_up_u64;
 mod bridge;
 mod evict;
 mod further;
-pub use further::set_host_import_budget;
 pub(crate) use further::HeldWindow;
+pub use further::set_host_import_budget;
 mod reach;
 pub(crate) use reach::{committed_slice, past_window};
 

@@ -122,6 +122,20 @@ fn a_root_uav_with_no_further_window_keeps_its_window() {
     }
 }
 
+/// A view of another kind made a copy over the window's end first: the UAV still writes to
+/// the window.
+#[test]
+fn a_root_uav_is_not_bound_to_the_copy_another_view_made() {
+    let guest = Guest::new();
+    let importer = &guest.dev.state.uma_importer;
+    importer.set_reach_for_test(REACH);
+    importer.set_import_cap_for_test(1);
+    let first = guest.name(0);
+    let copy = guest.name(BORDER - 16);
+    assert_ne!(copy.buffer, first.buffer, "the other view reads a copy");
+    assert_eq!(name_uav(&guest, BORDER - 16), (first.buffer, 16));
+}
+
 #[test]
 fn a_window_over_another_is_let_go_with_it() {
     let guest = Guest::new();
@@ -335,7 +349,11 @@ fn the_further_window_submitted_longest_ago_is_dropped_first() {
         let bound = guest.name(at);
         ticket += 1;
         guest.cl.state.note_windows_submitted(&reaper, ticket);
-        guest.host.inner.signal_fence(fence, ticket).expect("signal");
+        guest
+            .host
+            .inner
+            .signal_fence(fence, ticket)
+            .expect("signal");
         reset(&guest);
         bound
     };

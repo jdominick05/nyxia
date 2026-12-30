@@ -77,19 +77,31 @@ impl UmaAutoImporter {
         self.longer(va, wanted, held)
     }
 
-    /// The entry that holds `va` with any number of bytes behind it, and whether an import is
-    /// reserved over `va`, so that no other first window can be made there.
-    pub(crate) fn short_window(&self, va: u64) -> Option<(Found, bool)> {
+    /// The first window over `va`, if it ends with fewer than `least` bytes behind it. No other
+    /// first window can be made there, so what a lookup finds with more behind it is a copy.
+    pub(crate) fn cut_window(&self, va: u64, least: u64) -> Option<Found> {
         let va = match self.resolve_backing_alias(va, 1) {
             BackingAlias::ContiguousBacking { backing_va } => backing_va,
             BackingAlias::NotAliased => va,
             BackingAlias::NonContiguousOrUnmapped => return None,
         };
-        let found = self
-            .buffer_addrs
-            .resolve_host_address_with_rebar_provenance(&*self.host, va)?;
-        let reserved = self.active_host_imports.end_at_or_below(va);
-        Some((found, reserved.is_some_and(|end| end > va)))
+        let end = self.active_host_imports.end_at_or_below(va)?;
+        if end <= va || end - va >= least {
+            return None;
+        }
+        let state = self
+            .imported_regions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let slab = state.slabs.iter().rev().find(|slab| {
+            !slab.range_guard.is_further() && va >= slab.base && va - slab.base < slab.size
+        })?;
+        let offset = va - slab.base;
+        let address = self.host.buffer_address(slab.buf_id).ok()?;
+        (address != 0).then(|| {
+            let address = address.saturating_add(offset);
+            (slab.buf_id, address, slab.size - offset, true, false)
+        })
     }
 
     /// The window with `wanted` bytes behind `va`: the first windows, then the further ones,

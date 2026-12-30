@@ -977,28 +977,30 @@ fn record_root_descriptor(
         .buffer_addrs
         .resolve_host_address_covering_with_rebar_provenance(&*obj.state.host, gpu_va, min_span);
     // An address near the end of its window: bind it through one that reaches further.
+    let uav = matches!(kind, RootDescriptorKind::Uav);
     let translated_covering = match translated_covering {
-        Some(found) => Some(reach_further(obj, gpu_va, whole_placed, found)),
-        // Fewer bytes than the least span behind it in its window: a further window, before the
-        // importer would fall back to a copy.
-        None => obj
+        Some(found) if !uav => Some(reach_further(obj, gpu_va, whole_placed, found)),
+        // Nothing with the least span behind it, or a UAV: it may be a first window that ends
+        // here, with only a copy behind the address.
+        found => match obj
             .state
             .uma_importer
             .as_ref()
-            .filter(|_| obj.state.is_xbox)
-            .and_then(|importer| importer.short_window(gpu_va))
-            .and_then(|(short, reserved)| {
-                let found = reach_further(obj, gpu_va, whole_placed, short);
+            .filter(|_| obj.state.is_xbox && whole_placed.is_none())
+            .and_then(|importer| importer.cut_window(gpu_va, ROOT_DESC_MIN_SPAN))
+        {
+            Some(short) => {
+                let longer = reach_further(obj, gpu_va, whole_placed, short);
                 // With no further window a UAV keeps its own: a copy would take the GPU's
                 // writes and never give them back.
-                let (_, _, _, imported, rebar) = short;
-                let keeps = matches!(kind, RootDescriptorKind::Uav)
-                    && whole_placed.is_none()
-                    && reserved
-                    && imported
-                    && !rebar;
-                (found.2 > short.2 || keeps).then_some(found)
-            }),
+                if longer.2 > short.2 || uav {
+                    Some(longer)
+                } else {
+                    found
+                }
+            }
+            None => found.map(|found| reach_further(obj, gpu_va, whole_placed, found)),
+        },
     };
     // In default `Off` mode, perform ZERO extra extent lookups or clamps on the bind path.
     let diag_mode = obj.state.rt_control.diag_psb_uma_mode();

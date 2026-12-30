@@ -138,9 +138,9 @@ pub use shadow_arena::{
     try_query_shadowed_guest_va, verify_synthetic_canary_span,
 };
 pub use shadow_arena::{ShadowArenaWalk, ShadowOriginWalk};
+pub(crate) use uma::HeldWindow;
 #[cfg(test)]
 pub(crate) use uma::compute_uma_auto_import_window;
-pub(crate) use uma::HeldWindow;
 pub use uma::set_host_import_budget;
 pub use uma::{
     BufferAddressRegistry, BufferAddressRegistryTelemetry, UmaAutoImporter,
