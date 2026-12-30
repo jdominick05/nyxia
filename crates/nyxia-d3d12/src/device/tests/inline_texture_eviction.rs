@@ -3,9 +3,12 @@
 //! eviction-time view scrubbing, late-view scrubbing during reap, `upload_tracker` unregistration,
 //! and timeline-gated deferred retirement).
 
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex};
 
 use gantry_host_api::descriptor::{BufferView, Descriptor};
+use gantry_host_api::device::{HostMemoryStats, MemoryBudgetUsage};
 use gantry_host_api::resource::{TextureDimension, TextureViewDimension};
 
 use super::super::resources::resolve_or_create_xbox_texture;
@@ -16,6 +19,7 @@ use crate::queue::ScratchBufferReaper;
 use crate::types::{DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM};
 
 mod idle;
+mod reclaim;
 
 type WriteDescriptorsHook = Box<dyn FnOnce(u32, &[Descriptor]) + Send>;
 
@@ -29,6 +33,20 @@ struct DestroyTrackingHost {
     write_hook: Mutex<Option<WriteDescriptorsHook>>,
     /// The next so many `create_texture` calls fail.
     fail_creates: std::sync::atomic::AtomicU32,
+    /// `create_texture` fails for another reason than memory while this is set.
+    invalid_creates: std::sync::atomic::AtomicBool,
+    /// `create_texture` calls, refused ones included.
+    create_calls: AtomicU32,
+    live_textures: AtomicU32,
+    /// Creations are refused while this many textures are alive.
+    texture_limit: AtomicU32,
+    /// The video memory budget and what each live texture counts against it; no budget while the
+    /// budget is 0.
+    budget: AtomicU64,
+    bytes_per_texture: AtomicU64,
+    /// Free space reported inside the host's own blocks.
+    free_in_blocks: AtomicU64,
+    features: Features,
 }
 
 impl DestroyTrackingHost {
@@ -42,6 +60,18 @@ impl DestroyTrackingHost {
             copy_calls: Mutex::new(Vec::new()),
             write_hook: Mutex::new(None),
             fail_creates: std::sync::atomic::AtomicU32::new(0),
+            invalid_creates: std::sync::atomic::AtomicBool::new(false),
+            create_calls: AtomicU32::new(0),
+            live_textures: AtomicU32::new(0),
+            texture_limit: AtomicU32::new(u32::MAX),
+            budget: AtomicU64::new(0),
+            bytes_per_texture: AtomicU64::new(0),
+            free_in_blocks: AtomicU64::new(0),
+            features: {
+                let mut features = *MockHost::new().features();
+                features.placed_resources = true;
+                features
+            },
         }
     }
 
@@ -88,7 +118,7 @@ impl HostGpu for DestroyTrackingHost {
     forward_hostgpu_rest!();
 
     fn features(&self) -> &Features {
-        self.inner.features()
+        &self.features
     }
 
     fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
@@ -100,14 +130,37 @@ impl HostGpu for DestroyTrackingHost {
     }
 
     fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
-        use std::sync::atomic::Ordering::Relaxed;
+        self.create_calls.fetch_add(1, Relaxed);
         // Only the test thread creates textures.
+        if self.invalid_creates.load(Relaxed) {
+            return Err(GpuError::InvalidArgument("refused by the test"));
+        }
         let failures = self.fail_creates.load(Relaxed);
         if failures > 0 {
             self.fail_creates.store(failures - 1, Relaxed);
             return Err(GpuError::OutOfMemory);
         }
-        self.inner.create_texture(desc)
+        if self.live_textures.load(Relaxed) >= self.texture_limit.load(Relaxed) {
+            return Err(GpuError::OutOfMemory);
+        }
+        let texture = self.inner.create_texture(desc)?;
+        self.live_textures.fetch_add(1, Relaxed);
+        Ok(texture)
+    }
+
+    fn memory_budget_usage(&self) -> Option<MemoryBudgetUsage> {
+        let budget = self.budget.load(Relaxed);
+        let each = self.bytes_per_texture.load(Relaxed);
+        (budget > 0).then(|| MemoryBudgetUsage {
+            device_local_usage: u64::from(self.live_textures.load(Relaxed)) * each,
+            device_local_budget: budget,
+        })
+    }
+
+    fn memory_stats(&self) -> Option<HostMemoryStats> {
+        let mut stats = HostMemoryStats::default();
+        stats.device.block_bytes = self.free_in_blocks.load(Relaxed);
+        Some(stats)
     }
 
     fn destroy_texture(&self, texture: TextureId) {
@@ -115,6 +168,7 @@ impl HostGpu for DestroyTrackingHost {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .push(texture);
+        self.live_textures.fetch_sub(1, Relaxed);
         self.inner.destroy_texture(texture);
     }
 

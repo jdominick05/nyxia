@@ -61,6 +61,8 @@ pub(crate) struct TextureUploadBatch {
     chunk_bytes: u64,
     /// Textures of failed chunks that the caller has to see to.
     refused: Vec<Arc<XboxTextureGuestBacking>>,
+    /// Every live texture of a failed chunk.
+    failed: Vec<Arc<XboxTextureGuestBacking>>,
 }
 
 impl XboxTextureGuestBacking {
@@ -85,6 +87,7 @@ impl TextureUploadBatch {
             entries: Vec::new(),
             chunk_bytes: 0,
             refused: Vec::new(),
+            failed: Vec::new(),
         }
     }
 
@@ -93,6 +96,11 @@ impl TextureUploadBatch {
     /// GPU can write whose chunk failed.
     pub(crate) fn take_refused(&mut self) -> Vec<Arc<XboxTextureGuestBacking>> {
         std::mem::take(&mut self.refused)
+    }
+
+    /// Since the last call: every texture of a failed chunk that was not destroyed meanwhile.
+    pub(crate) fn take_failed(&mut self) -> Vec<Arc<XboxTextureGuestBacking>> {
+        std::mem::take(&mut self.failed)
     }
 
     pub(crate) fn push<F>(&mut self, upload: PreparedTextureUpload, mut on_chunk: F)
@@ -140,20 +148,28 @@ impl TextureUploadBatch {
     /// keeps what was sent of it before, and the caller's submission goes on. Only a lost device
     /// is an error here.
     fn flush_chunk(&mut self) -> GpuResult<(u64, u64, u64)> {
-        // Members the stage found gone on the host and counted itself.
-        let mut counted = Vec::new();
+        // Members the stage found gone on the host and counted itself. They failed whatever the
+        // rest of the chunk did.
+        let mut gone = Vec::new();
         let members: Vec<_> = self
             .entries
             .iter()
             .map(|(entry, _)| Arc::clone(&entry.backing))
             .collect();
-        let error = match self.stage_chunk(&mut counted) {
+        let error = match self.stage_chunk(&mut gone) {
             Err(error) if !matches!(error, GpuError::DeviceLost) => error,
-            result => return result,
+            result => {
+                self.failed.append(&mut gone);
+                return result;
+            }
         };
         let shortage = matches!(error, GpuError::OutOfMemory | GpuError::Timeout);
         for backing in members {
-            if backing.is_destroyed() || counted.contains(&Arc::as_ptr(&backing)) {
+            if backing.is_destroyed() {
+                continue;
+            }
+            self.failed.push(Arc::clone(&backing));
+            if gone.iter().any(|counted| Arc::ptr_eq(counted, &backing)) {
                 continue;
             }
             backing.count_upload_failure(&error);
@@ -166,7 +182,7 @@ impl TextureUploadBatch {
 
     fn stage_chunk(
         &mut self,
-        counted: &mut Vec<*const XboxTextureGuestBacking>,
+        counted: &mut Vec<Arc<XboxTextureGuestBacking>>,
     ) -> GpuResult<(u64, u64, u64)> {
         let entries = std::mem::take(&mut self.entries);
         let chunk_total = std::mem::take(&mut self.chunk_bytes);
@@ -243,7 +259,7 @@ impl TextureUploadBatch {
         let mut count_gone = |gone: &Arc<XboxTextureGuestBacking>| {
             if !gone.is_destroyed() {
                 gone.count_upload_failure(&GpuError::InvalidHandle);
-                counted.push(Arc::as_ptr(gone));
+                counted.push(Arc::clone(gone));
             }
         };
         for (entry, base_offset) in live_entries {
