@@ -9,6 +9,7 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 use super::super::copy::{cmd_copy_resource, cmd_copy_texture_region};
+use super::super::epoch_pin::EpochForLookup;
 use super::super::recording::{PendingGuestUmaCopy, ReplayOp};
 use super::super::{ID3D12GraphicsCommandList, is_active_cmdlist};
 
@@ -46,6 +47,8 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_62(
         trace_xbox_copymem("unregistered_this", size, flags, E_INVALIDARG);
         return E_INVALIDARG;
     };
+    // Before the lookups: what is found has to outlast them until it is recorded.
+    let epoch = EpochForLookup::take(obj);
     let mut rec = obj
         .state
         .recording
@@ -75,6 +78,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_62(
             trace_xbox_copymem("no_segment", size, flags, E_FAIL);
             return E_FAIL;
         };
+        epoch.keep();
         let shadow_mode = obj.state.rt_control.diag_psb_uma_mode()
             == crate::rt_control::DiagPsbUmaMode::ShadowArena;
         let active_shadow = shadow_mode
