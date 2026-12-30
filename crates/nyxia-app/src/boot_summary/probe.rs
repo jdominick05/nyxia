@@ -87,6 +87,55 @@ impl DirectMeshDispatchSummary {
     }
 }
 
+/// Privacy-safe console model token emitted in run summaries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ConsoleModelToken {
+    /// Xbox Series X (`"series_x"`).
+    #[default]
+    SeriesX,
+    /// Xbox Series S (`"series_s"`).
+    SeriesS,
+}
+
+impl From<nyxia_hle::console_model::ConsoleModel> for ConsoleModelToken {
+    fn from(model: nyxia_hle::console_model::ConsoleModel) -> Self {
+        match model {
+            nyxia_hle::console_model::ConsoleModel::SeriesX => Self::SeriesX,
+            nyxia_hle::console_model::ConsoleModel::SeriesS => Self::SeriesS,
+        }
+    }
+}
+
+/// Console model reported to the title during the run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ConsoleModelSummary {
+    /// Effective console model token (`"series_x"` or `"series_s"`).
+    #[serde(default)]
+    pub(crate) model: ConsoleModelToken,
+    /// Whether `NYXIA_CONSOLE_MODEL` overrode the configured setting.
+    #[serde(default)]
+    pub(crate) env_override: bool,
+    /// Reported total physical memory in MiB (`16384` or `10240`).
+    #[serde(default)]
+    pub(crate) memory_total_mib: u64,
+    /// Reported available physical memory in MiB (`12288` or `7680`).
+    #[serde(default)]
+    pub(crate) memory_available_mib: u64,
+}
+
+impl ConsoleModelSummary {
+    /// Build a summary from a [`nyxia_hle::console_model::ConsoleModelReport`].
+    pub(crate) fn from_report(r: nyxia_hle::console_model::ConsoleModelReport) -> Self {
+        Self {
+            model: r.model.into(),
+            env_override: r.env_override,
+            memory_total_mib: r.memory_total_mib,
+            memory_available_mib: r.memory_available_mib,
+        }
+    }
+}
+
 /// Guest threads and what was asked about the guest processor.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct GuestCpuSummary {
@@ -212,6 +261,9 @@ pub(crate) struct BootProbeSummary {
     /// Guest thread and processor counters since the process started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) guest_cpu: Option<GuestCpuSummary>,
+    /// Console model reported to the title for the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) console_model: Option<ConsoleModelSummary>,
     /// DirectStorage completion-mechanism and BCPack telemetry observed during the probe.
     #[serde(default)]
     pub(crate) dstorage: DStorageSummary,
@@ -323,6 +375,7 @@ impl BootProbeSummary {
             xbox_cmdlist_ext_slots: Vec::new(),
             direct_mesh_dispatch: None,
             guest_cpu: None,
+            console_model: None,
             dstorage: DStorageSummary::default(),
             pipeline_cache: None,
             shader_cache: None,

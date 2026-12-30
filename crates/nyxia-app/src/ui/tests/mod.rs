@@ -217,3 +217,57 @@ fn finalizing_a_cli_launch_keeps_the_answer_the_teardown_chose() {
         assert_eq!(sink.is_exit_requested(), ends_process);
     }
 }
+
+#[test]
+fn a_click_on_the_settings_page_chooses_the_console_model() {
+    use crate::config::ConsoleModelSetting;
+
+    fn center_of(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| center_of(s, label)),
+            egui::Shape::Text(text) if text.galley.text() == label => {
+                Some(text.visual_bounding_rect().center())
+            }
+            _ => None,
+        }
+    }
+
+    let mut app = NyxiaApp::new_showcase(Tab::Settings, ThemeId::EmeraldDark);
+    app.settings_section = super::SettingsSection::Graphics;
+    assert_eq!(app.config.console_model, ConsoleModelSetting::SeriesX);
+
+    let ctx = egui::Context::default();
+    let mut time = 0.0;
+    let mut pass = |app: &mut NyxiaApp, events: Vec<egui::Event>| {
+        time += 0.1;
+        let raw = egui::RawInput {
+            // High enough for the whole page.
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(1120.0, 4000.0),
+            )),
+            time: Some(time),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_pass(raw, |c| app.render_ui(c));
+        out.textures_delta.clear();
+        out.shapes
+    };
+    pass(&mut app, Vec::new());
+    let at = pass(&mut app, Vec::new())
+        .iter()
+        .find_map(|clipped| center_of(&clipped.shape, "Xbox Series S"))
+        .expect("the choice is on the page");
+    let button = |pressed| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    pass(&mut app, vec![egui::Event::PointerMoved(at)]);
+    pass(&mut app, vec![button(true)]);
+    pass(&mut app, vec![button(false)]);
+    assert_eq!(app.config.console_model, ConsoleModelSetting::SeriesS);
+}

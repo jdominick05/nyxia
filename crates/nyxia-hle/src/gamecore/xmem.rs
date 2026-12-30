@@ -1834,6 +1834,7 @@ pub(super) unsafe extern "win64" fn win64_xmem_get_working_set_statistics(
         });
         return 0;
     }
+    crate::console_model::asked(crate::console_model::Source::WorkingSet);
     let snapshot = {
         let guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
         (
@@ -1847,7 +1848,7 @@ pub(super) unsafe extern "win64" fn win64_xmem_get_working_set_statistics(
     // SAFETY: `stats` is non-null and guest guarantees a writable 0x78-byte buffer.
     unsafe {
         *stats = XMemWorkingSetStatistics {
-            total_physical_bytes: 16u64 * 1024 * 1024 * 1024,
+            total_physical_bytes: crate::console_model::memory_answer().total,
             allocated_physical_bytes: snapshot.0,
             allocated_virtual_bytes: snapshot.1,
             peak_allocated_bytes: snapshot.2,
