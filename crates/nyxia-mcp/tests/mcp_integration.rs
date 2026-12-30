@@ -2361,6 +2361,21 @@ fn verdict_decision_table_covers_all_rows_with_and_without_summary() {
         "[nyxia-veh] guest fault EXCEPTION_BREAKPOINT (0x80000003) rip=0x0000000140009000 base=0x0000000140000000 rva=0x9000 tid=3005 t_ms=32000\n",
         "[nyxia-veh]   context tid=3005 guest_thread=4 ms_since_present=26500\n",
     );
+    const WORKER_AT_ONCE: &str = concat!(
+        "[nyxia-veh] guest fault EXCEPTION_ACCESS_VIOLATION (0xC0000005) rip=0x0000000140004400 base=0x0000000140000000 rva=0x4400 tid=3007 t_ms=32005 av=read fault_addr=0x0000000000000008\n",
+        "[nyxia-veh]   context tid=3007 guest_thread=6 ms_since_present=100\n",
+    );
+    const WD_AT_ONCE: &str = concat!(
+        "[nyxia-veh] guest fault EXCEPTION_ACCESS_VIOLATION (0xC0000005) rip=0x0000000140004400 base=0x0000000140000000 rva=0x4400 tid=3008 t_ms=32005 av=read fault_addr=0x0000000000000008\n",
+        "[nyxia-veh]   context tid=3008 guest_thread=7 ms_since_present=26505\n",
+    );
+    const WD_AT_ONCE_REC: &str =
+        "[nyxia-kernel] worker_fault_recovery t_ms=32006 tid=7 code=0xC0000005 rva=0x4400\n";
+    fn stack_dump() -> String {
+        (0..30u32)
+            .map(|i| format!("  stack[+0x{:x}] 0x0000000000000000\n", i * 8))
+            .collect()
+    }
     const WD1_REC: &str =
         "[nyxia-kernel] worker_fault_recovery t_ms=32001 tid=4 code=0x80000003 rva=0x9000\n";
     const WD2: &str = concat!(
@@ -2652,6 +2667,24 @@ fn verdict_decision_table_covers_all_rows_with_and_without_summary() {
         VerdictCase {
             name: "r5_main_fault_matching_wd_not_superseded_by_post_gf_fault",
             stderr: format!("{WD1}{GUEST_FAULT_BP}{BP_LATER_DIFF_RVA}"),
+            summary: SummarySpec::None,
+            want_verdict: "guest_watchdog",
+            want_remark_t_ms: &[],
+        },
+        // Another thread faults five milliseconds later, below the long dump of the first.
+        VerdictCase {
+            name: "r5_worker_fault_right_after_wd_below_its_dump",
+            stderr: format!("{WD1}{}{WORKER_AT_ONCE}{GUEST_FAULT_BP}", stack_dump()),
+            summary: SummarySpec::None,
+            want_verdict: "guest_watchdog",
+            want_remark_t_ms: &[],
+        },
+        VerdictCase {
+            name: "r5_recovered_wd_right_after_wd_below_its_dump",
+            stderr: format!(
+                "{WD1}{}{WD_AT_ONCE}{WD_AT_ONCE_REC}{GUEST_FAULT_BP}",
+                stack_dump()
+            ),
             summary: SummarySpec::None,
             want_verdict: "guest_watchdog",
             want_remark_t_ms: &[],

@@ -48,8 +48,8 @@
 //!   not matched by `worker_fault_recovery`, not logged after `Guest faulted`,
 //!   not conflicting with `Guest faulted`'s exception code or RVA, and not
 //!   superseded (before `Guest faulted`, when present) by a distinctly later
-//!   (`> 1 s` or `> 20` lines) unrecovered non-watchdog guest fault or later
-//!   watchdog.
+//!   (`> 1 s`, or `> 20` lines where a time is missing) unrecovered
+//!   non-watchdog guest fault or later watchdog.
 //! - **Stop line:** `[nyxia-app] session stop`,
 //!   `[nyxia-d3d12] first Present after exit request`,
 //!   `Guest returned exit code`, or `[nyxia-boot] ... status=EXITED`.
@@ -1007,6 +1007,12 @@ fn find_fatal_watchdog<'a>(
         // occurred (before `Guest faulted`, when present), the run continued past this
         // watchdog.
         let before_gf = |line: u64| first_guest_faulted_line.is_none_or(|g| line < g);
+        // The distance in lines only counts where a time is missing: one fault prints up to
+        // ninety lines of stack and sibling threads, so another a moment later is far below it.
+        let well_after = |t_ms: Option<u64>, line: u64| match (t_ms, w.t_ms) {
+            (Some(later), Some(watchdog)) => later > watchdog.saturating_add(1_000),
+            _ => line > w.context_line.saturating_add(20),
+        };
         let superseded_by_fault = faults.iter().any(|f| {
             f.kind == "guest"
                 && f.line > w.context_line
@@ -1014,20 +1020,12 @@ fn find_fatal_watchdog<'a>(
                 && f.ms_since_present
                     .is_none_or(|m| m < WATCHDOG_MIN_MS_SINCE_PRESENT)
                 && matching_worker_recovery_line(f, faults).is_none()
-                && (f
-                    .t_ms
-                    .zip(w.t_ms)
-                    .is_some_and(|(ft, wt)| ft > wt.saturating_add(1_000))
-                    || f.line > w.context_line.saturating_add(20))
+                && well_after(f.t_ms, f.line)
         });
         let superseded_by_watchdog = watchdogs.iter().any(|other| {
             other.header_line > w.context_line
                 && before_gf(other.header_line)
-                && (other
-                    .t_ms
-                    .zip(w.t_ms)
-                    .is_some_and(|(ot, wt)| ot > wt.saturating_add(1_000))
-                    || other.header_line > w.context_line.saturating_add(20))
+                && well_after(other.t_ms, other.header_line)
         });
         if superseded_by_fault || superseded_by_watchdog {
             return false;
