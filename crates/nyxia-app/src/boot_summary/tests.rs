@@ -73,6 +73,7 @@ fn sample_summary(
         same_root_signature_sets: None,
         direct_mesh_dispatch: None,
         guest_cpu: None,
+        console_model: None,
         pso_lead_time: None,
         memory_ledger: None,
         frame_cost: None,
@@ -2810,4 +2811,45 @@ fn memory_ledger_summary_round_trips_and_old_summaries_still_parse() {
     let partial: MemoryLedgerSummary =
         serde_json::from_str(r#"{"samples":1}"#).expect("partial section");
     assert_eq!(partial.final_sample, MemoryLedgerSample::default());
+}
+
+#[test]
+fn console_model_summary_serializes_tokens_and_round_trips() {
+    use nyxia_hle::console_model::{ConsoleModel, ConsoleModelReport};
+
+    let base = sample_summary(
+        BootStage::Entry,
+        BootProbeStatus::Exited,
+        Some(0),
+        Some("app.exe"),
+    );
+    let base_val = serde_json::to_value(&base).expect("serialize base");
+    assert!(base_val.get("console_model").is_none());
+
+    let mut summary_x = base.clone();
+    summary_x.console_model = Some(ConsoleModelSummary::from_report(
+        ConsoleModelReport::from_model(ConsoleModel::SeriesX, false),
+    ));
+    let val_x = serde_json::to_value(&summary_x).expect("serialize Series X");
+    assert_eq!(val_x["console_model"]["model"], "series_x");
+    assert_eq!(val_x["console_model"]["env_override"], false);
+    assert_eq!(val_x["console_model"]["memory_total_mib"], 16_384);
+    assert_eq!(val_x["console_model"]["memory_available_mib"], 12_288);
+
+    let mut summary_s = base;
+    summary_s.console_model = Some(ConsoleModelSummary::from_report(
+        ConsoleModelReport::from_model(ConsoleModel::SeriesS, true),
+    ));
+    let json_s = render_boot_summary_json(&summary_s).expect("render Series S");
+    let val_s: serde_json::Value = serde_json::from_str(&json_s).expect("parse Series S");
+    assert_eq!(val_s["console_model"]["model"], "series_s");
+    assert_eq!(val_s["console_model"]["env_override"], true);
+    assert_eq!(val_s["console_model"]["memory_total_mib"], 10_240);
+    assert_eq!(val_s["console_model"]["memory_available_mib"], 7_680);
+    let parsed: BootProbeSummary = serde_json::from_str(&json_s).expect("round-trip Series S");
+    assert_eq!(parsed.console_model, summary_s.console_model);
+    assert_eq!(
+        parsed.console_model.unwrap().model,
+        ConsoleModelToken::SeriesS
+    );
 }

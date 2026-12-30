@@ -1229,6 +1229,7 @@ fn build_launch_probe_summary_maps_status_and_preserves_telemetry() {
             ..Default::default()
         }),
         rebar_allocator_summary: None,
+        console_model: None,
     };
     let nonblack = FirstNonBlackFrameDumpOutcome {
         frames_presented: 4,

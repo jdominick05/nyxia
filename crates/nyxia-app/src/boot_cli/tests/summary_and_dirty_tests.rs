@@ -914,6 +914,7 @@ fn wave67_telemetry_json_roundtrip_includes_all_fields_and_seven_execute_indirec
         same_root_signature_sets: None,
         direct_mesh_dispatch: None,
         guest_cpu: None,
+        console_model: None,
         pso_lead_time: None,
         memory_ledger: None,
         frame_cost: None,

@@ -644,3 +644,223 @@ fn stop_returns_within_timeout_while_provider_is_answering_request() {
     release.release();
     drop(client);
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unix_stop_race_tests {
+    use std::io;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use nyxia_os::test_wait::{BoundedGate, DEFAULT_TIMEOUT};
+    use nyxia_os::{
+        LocalIpcListener, LocalIpcStream, OsError, OsResult, bind_local_ipc, connect_local_ipc,
+    };
+    use serde_json::json;
+
+    use super::{
+        BlockingCountersProvider, ContendedCountersProvider, DebugChannelServer,
+        DebugChannelTimings, MAX_RESPONSE_BYTES, PROTOCOL_VERSION, ReservedDebugChannel,
+        ResponseEnvelope, read_framed_payload, unique_channel, write_raw_frame,
+    };
+
+    struct DropNotifyListener {
+        inner: Option<Box<dyn LocalIpcListener>>,
+        endpoint: String,
+        dropped: Arc<BoundedGate>,
+    }
+
+    impl DropNotifyListener {
+        fn new(inner: Box<dyn LocalIpcListener>, dropped: Arc<BoundedGate>) -> Self {
+            let endpoint = inner.endpoint().to_string();
+            Self {
+                inner: Some(inner),
+                endpoint,
+                dropped,
+            }
+        }
+    }
+
+    impl LocalIpcListener for DropNotifyListener {
+        fn endpoint(&self) -> &str {
+            &self.endpoint
+        }
+
+        fn accept(&self, timeout: Option<Duration>) -> OsResult<Option<Box<dyn LocalIpcStream>>> {
+            self.inner
+                .as_ref()
+                .expect("listener stays live until Drop")
+                .accept(timeout)
+        }
+
+        fn close(&self) {
+            if let Some(inner) = self.inner.as_ref() {
+                inner.close();
+            }
+        }
+    }
+
+    impl Drop for DropNotifyListener {
+        fn drop(&mut self) {
+            // Drop the OS listener strictly before releasing `dropped` so tests synchronize on
+            // the detached thread's full cleanup without waiting for real time.
+            drop(self.inner.take());
+            self.dropped.release();
+        }
+    }
+
+    struct LockFileCleanup(PathBuf);
+
+    impl Drop for LockFileCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn assert_ping_ok(channel: &str, id: u64) {
+        let client = connect_local_ipc(channel).expect("connect client to active debug server");
+        let req = serde_json::to_vec(&json!({"id": id, "method": "ping"})).unwrap();
+        write_raw_frame(client.as_ref(), &req, DEFAULT_TIMEOUT).expect("write ping");
+        let raw = read_framed_payload(client.as_ref(), MAX_RESPONSE_BYTES, DEFAULT_TIMEOUT)
+            .expect("read ping response");
+        let env: ResponseEnvelope = serde_json::from_slice(&raw).expect("parse ping envelope");
+        assert!(env.ok, "expected ok ping response, got {env:?}");
+        assert_eq!(env.protocol_version, PROTOCOL_VERSION);
+        assert_eq!(env.id, json!(id));
+    }
+
+    fn start_stuck_server(
+        channel: &str,
+    ) -> (
+        DebugChannelServer,
+        Box<dyn LocalIpcStream>,
+        PathBuf,
+        Arc<BoundedGate>,
+        Arc<BoundedGate>,
+    ) {
+        let listener = bind_local_ipc(channel).expect("bind initial debug listener");
+        let lock_path = PathBuf::from(listener.endpoint()).with_extension("lock");
+        let entered = BoundedGate::new();
+        let release = BoundedGate::new();
+        let listener_dropped = BoundedGate::new();
+        let wrapped = Arc::new(DropNotifyListener::new(
+            listener,
+            Arc::clone(&listener_dropped),
+        ));
+
+        let timings = DebugChannelTimings {
+            // Zero join timeout detaches the stuck worker immediately without waiting for real
+            // time.
+            stop_join_timeout: Duration::ZERO,
+            ..DebugChannelTimings::default()
+        };
+        let server = DebugChannelServer::start_with_listener(
+            channel.to_string(),
+            wrapped as Arc<dyn LocalIpcListener>,
+            Arc::new(BlockingCountersProvider {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            }),
+            timings,
+        )
+        .expect("start stuck debug server");
+
+        let client = connect_local_ipc(channel).expect("connect client to stuck server");
+        let req = serde_json::to_vec(&json!({"id": 1, "method": "counters"})).unwrap();
+        write_raw_frame(client.as_ref(), &req, DEFAULT_TIMEOUT).expect("write counters request");
+        entered.wait("worker thread entered blocking provider");
+
+        (server, client, lock_path, release, listener_dropped)
+    }
+
+    #[test]
+    fn unix_stopped_channel_with_stuck_worker_refuses_clients_and_rebinds_before_worker_exits() {
+        let channel = unique_channel("stop-ord1");
+        let (mut server1, client1, lock_path, release, listener1_dropped) =
+            start_stuck_server(&channel);
+        let _cleanup_lock = LockFileCleanup(lock_path);
+        let _release_guard = release.release_guard();
+
+        server1.stop();
+        drop(server1);
+        assert!(
+            !listener1_dropped.is_released(),
+            "detached worker must still hold the old listener while stuck in the provider"
+        );
+
+        let err = connect_local_ipc(&channel)
+            .err()
+            .expect("new clients must be refused immediately after stop()");
+        assert!(
+            matches!(err, OsError::Io(ref io_err) if io_err.kind() == io::ErrorKind::NotFound),
+            "expected NotFound after stop(), got {err:?}"
+        );
+
+        // Order 1: a new session reserves and starts on the same name BEFORE the detached worker
+        // finishes and drops the old listener.
+        let reserved = ReservedDebugChannel::bind(&channel)
+            .expect("new session must take the channel name while old worker is detached");
+        let mut server2 =
+            DebugChannelServer::start_reserved(reserved, Arc::new(ContendedCountersProvider))
+                .expect("start replacement debug server");
+        assert_ping_ok(&channel, 10);
+
+        // Now let the detached worker exit and drop the old listener; the replacement server must
+        // stay reachable.
+        release.release();
+        drop(client1);
+        listener1_dropped.wait("detached worker dropped old listener");
+
+        assert_ping_ok(&channel, 11);
+        server2.stop();
+    }
+
+    #[test]
+    fn unix_stopped_channel_with_stuck_worker_exits_before_rebind() {
+        let channel = unique_channel("stop-ord2");
+        let (mut server1, client1, lock_path, release, listener1_dropped) =
+            start_stuck_server(&channel);
+        let _cleanup_lock = LockFileCleanup(lock_path);
+        let _release_guard = release.release_guard();
+
+        server1.stop();
+        drop(server1);
+        assert!(
+            !listener1_dropped.is_released(),
+            "detached worker must still hold the old listener while stuck in the provider"
+        );
+
+        let err = connect_local_ipc(&channel)
+            .err()
+            .expect("new clients must be refused immediately after stop()");
+        assert!(
+            matches!(err, OsError::Io(ref io_err) if io_err.kind() == io::ErrorKind::NotFound),
+            "expected NotFound after stop(), got {err:?}"
+        );
+
+        // Order 2: the detached worker finishes and drops the old listener BEFORE the new session
+        // binds the name.
+        release.release();
+        drop(client1);
+        listener1_dropped.wait("detached worker dropped old listener");
+
+        let err_after_drop = connect_local_ipc(&channel)
+            .err()
+            .expect("clients must remain refused after detached worker drops");
+        assert!(
+            matches!(
+                err_after_drop,
+                OsError::Io(ref io_err) if io_err.kind() == io::ErrorKind::NotFound
+            ),
+            "expected NotFound after detached worker dropped, got {err_after_drop:?}"
+        );
+
+        let reserved = ReservedDebugChannel::bind(&channel)
+            .expect("new session must bind cleanly after detached worker exited");
+        let mut server2 =
+            DebugChannelServer::start_reserved(reserved, Arc::new(ContendedCountersProvider))
+                .expect("start replacement debug server");
+        assert_ping_ok(&channel, 20);
+        server2.stop();
+    }
+}

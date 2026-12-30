@@ -23,6 +23,8 @@ pub mod test_wait;
 pub mod thread;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix_ipc;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unix_ipc_lock;
 pub mod watch;
 
 #[cfg(target_os = "linux")]
