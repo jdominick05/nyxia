@@ -35,6 +35,8 @@
 //! - **`bc1.bin` (`mode = 1`)**:
 //!   - `history`: optional section of `255` entries, `6` bytes each (`[r0, g0, b0, r1, g1, b1]`).
 //!   - `quadrant_codes`: fixed `256` bytes (bijection on `0..=255`).
+//!   - Optionally the tag `b"IXH1"` and `index_history`: optional section of `255` entries,
+//!     `4` bytes each (two bits of endpoint-line position per pixel, pixel `0` lowest, LE).
 //! - **`bc3.bin` (`mode = 3`), `bc4.bin` (`mode = 4`), `bc5.bin` (`mode = 5`)**:
 //!   - `pairs`: optional section of `64` entries, `2` bytes each.
 //!   - `quads`: optional section of `256` entries, `4` bytes each.
@@ -72,6 +74,9 @@ pub const BCPACK_TABLE_FORMAT_VERSION: u32 = 1;
 pub const BCPACK_TABLE_HEADER_LEN: usize = 16;
 
 const BC1_HISTORY_ENTRY_BYTES: usize = 6;
+const BC1_INDEX_ENTRY_BYTES: usize = 4;
+/// Starts the part of `bc1.bin` that files written before it lack.
+const BC1_INDEX_TAG: &[u8; 4] = b"IXH1";
 const BCN_PAIR_ENTRY_BYTES: usize = 2;
 const BCN_QUAD_ENTRY_BYTES: usize = 4;
 const BCN_DICT_ENTRY_BYTES: usize = 8 + 32;
@@ -236,7 +241,9 @@ pub const fn max_encoded_bytes(mode: BcPackMode) -> Option<usize> {
         BcPackMode::Bc1 => Some(
             BCPACK_TABLE_HEADER_LEN
                 + max_section_bytes(BC1_HISTORY_LEN, BC1_HISTORY_ENTRY_BYTES)
-                + BC1_QUADRANT_TABLE_LEN,
+                + BC1_QUADRANT_TABLE_LEN
+                + BC1_INDEX_TAG.len()
+                + max_section_bytes(BC1_HISTORY_LEN, BC1_INDEX_ENTRY_BYTES),
         ),
         BcPackMode::Bc2 => None,
         BcPackMode::Bc3 | BcPackMode::Bc4 | BcPackMode::Bc5 => Some(
@@ -429,11 +436,21 @@ pub fn parse_bc1_tables(bytes: &[u8]) -> Result<Bc1Tables, BcPackTableLoadError>
             [raw[0], raw[1], raw[2], raw[3], raw[4], raw[5]]
         })?;
     let quadrant_codes = cur.take_array::<BC1_QUADRANT_TABLE_LEN>()?;
+    let mut index_history = [None; BC1_HISTORY_LEN];
+    if cur.data[cur.pos..].starts_with(BC1_INDEX_TAG) {
+        cur.take(BC1_INDEX_TAG.len())?;
+        index_history = cur.read_optional_section(BC1_INDEX_ENTRY_BYTES, |raw| {
+            u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])
+        })?;
+    }
     cur.finish()?;
-    Bc1Tables::new(history, quadrant_codes).map_err(|source| BcPackTableLoadError::Validation {
-        file: FILE_BC1,
-        source,
-    })
+    let tables = Bc1Tables::new(history, quadrant_codes).map_err(|source| {
+        BcPackTableLoadError::Validation {
+            file: FILE_BC1,
+            source,
+        }
+    })?;
+    Ok(tables.with_index_history(index_history))
 }
 
 /// Parses and validates a versioned `bc3.bin`, `bc4.bin`, or `bc5.bin` blob into [`BcnTables`].
@@ -546,6 +563,15 @@ pub fn encode_bc1_tables(tables: &Bc1Tables) -> Vec<u8> {
         |buf, entry| buf.extend_from_slice(entry),
     );
     out.extend_from_slice(tables.quadrant_codes());
+    if tables.index_history().iter().any(Option::is_some) {
+        out.extend_from_slice(BC1_INDEX_TAG);
+        write_optional_section(
+            &mut out,
+            tables.index_history(),
+            BC1_INDEX_ENTRY_BYTES,
+            |buf, entry| buf.extend_from_slice(&entry.to_le_bytes()),
+        );
+    }
     out
 }
 
