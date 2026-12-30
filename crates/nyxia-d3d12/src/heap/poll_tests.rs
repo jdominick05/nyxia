@@ -1,5 +1,6 @@
 //! Two submissions beside each other over a heap whose guest memory has a write watch.
 
+use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -46,15 +47,8 @@ impl WatchedBufferMemory for Watched {
     }
 }
 
-#[test]
-fn a_second_submission_waits_for_the_slots_the_first_one_polled() {
-    let (begun_tx, begun_rx) = channel();
-    let (go_tx, go_rx) = channel();
-    let host: Arc<dyn HostGpu> = Arc::new(LargeHeapHost {
-        inner: MockHost::new(),
-        hold: Mutex::new(Some((begun_tx, go_rx))),
-    });
-    let registry = DescriptorRegistry::new();
+/// A watched heap in `registry` whose guest memory holds one token in [`SLOT`], reported dirty.
+fn watched_heap(registry: &DescriptorRegistry, host: &Arc<dyn HostGpu>) -> Arc<HeapEntry> {
     let token = registry
         .intern_xbox_token(
             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -68,7 +62,7 @@ fn a_second_submission_waits_for_the_slots_the_first_one_polled() {
         let from = SLOT as usize * DESCRIPTOR_HANDLE_INCREMENT + at * 8;
         page.0[from..from + 8].copy_from_slice(&word.to_ne_bytes());
     }
-    let mut entry = new_test_heap_entry(&host, SLOTS);
+    let mut entry = new_test_heap_entry(host, SLOTS);
     let heap = Arc::get_mut(&mut entry).expect("not shared yet");
     heap.last_synced = vec![0u64; SLOTS as usize].into();
     heap.cpu_backing = HeapCpuBacking::Owned(OwnedHeapBacking::Watched {
@@ -79,6 +73,27 @@ fn a_second_submission_waits_for_the_slots_the_first_one_polled() {
         num_descriptors: SLOTS as usize,
     });
     let _ = registry.insert(Arc::clone(&entry)).expect("insert heap");
+    entry
+}
+
+fn has_descriptor(entry: &HeapEntry) -> bool {
+    matches!(
+        entry.slots.read().expect("slots")[SLOT as usize],
+        CpuDescriptorSlot::Shader(_)
+    )
+}
+
+#[test]
+fn a_second_submission_waits_for_the_slots_the_first_one_polled() {
+    let (begun_tx, begun_rx) = channel();
+    let (go_tx, go_rx) = channel();
+    let host: Arc<dyn HostGpu> = Arc::new(LargeHeapHost {
+        inner: MockHost::new(),
+        hold: Mutex::new(Some((begun_tx, go_rx))),
+        refuse: AtomicUsize::new(0),
+    });
+    let registry = DescriptorRegistry::new();
+    let entry = watched_heap(&registry, &host);
     let key = Arc::as_ptr(&entry) as usize;
 
     std::thread::scope(|scope| {
@@ -96,8 +111,26 @@ fn a_second_submission_waits_for_the_slots_the_first_one_polled() {
         assert!(first.join().expect("first").contains(&key));
         assert!(second.join().expect("second").contains(&key));
     });
-    assert!(matches!(
-        entry.slots.read().expect("slots")[SLOT as usize],
-        CpuDescriptorSlot::Shader(_)
-    ));
+    assert!(has_descriptor(&entry));
+}
+
+#[test]
+fn a_slot_the_host_refused_is_written_by_the_next_submission() {
+    let host: Arc<dyn HostGpu> = Arc::new(LargeHeapHost {
+        inner: MockHost::new(),
+        hold: Mutex::default(),
+        // The run, and the same slot on its own after it.
+        refuse: AtomicUsize::new(2),
+    });
+    let registry = DescriptorRegistry::new();
+    let entry = watched_heap(&registry, &host);
+    let key = Arc::as_ptr(&entry) as usize;
+
+    let first = registry.sync_all_shader_visible_heaps(&*host);
+    assert!(!first.contains(&key), "the host does not have the slot");
+    assert!(!has_descriptor(&entry));
+    // The watch reports nothing any more.
+    let second = registry.sync_all_shader_visible_heaps(&*host);
+    assert!(second.contains(&key));
+    assert!(has_descriptor(&entry));
 }
