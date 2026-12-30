@@ -66,11 +66,14 @@ pub(super) enum GantryResourceDesc {
 }
 
 /// Resolve `MipLevels == 0` on a texture descriptor to the full mip chain count
-/// (`floor(log2(max(width, height, depth))) + 1`), leaving explicit mip counts and buffers
-/// unchanged.
+/// (`floor(log2(max(width, height, depth))) + 1`; one for a multisampled texture), leaving
+/// explicit mip counts and buffers unchanged.
 pub(super) fn resolve_texture_mip_levels(rd: &D3D12_RESOURCE_DESC) -> u16 {
     if rd.dimension == D3D12_RESOURCE_DIMENSION_BUFFER || rd.mip_levels != 0 {
         return rd.mip_levels;
+    }
+    if rd.sample_desc.count > 1 {
+        return 1;
     }
     let w = (rd.width.min(u64::from(u32::MAX)) as u32).max(1);
     let h = if rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D {

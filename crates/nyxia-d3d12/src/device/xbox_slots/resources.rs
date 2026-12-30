@@ -40,9 +40,10 @@ use super::super::resources::{
     classify_committed_heap_flags, create_committed_buffer_with_guest,
     create_committed_texture_with_guest, d3d12_resource_desc_to_gantry_with_state,
     fail_resource_create, fail_resource_create_host, map_resource_host_error,
-    read_resource_desc_prefix, register_committed_xbox_texture_va,
+    read_resource_desc_prefix, register_committed_xbox_texture_va, resolve_texture_mip_levels,
     validate_committed_heap_properties, validate_committed_resource_shape,
-    validate_resource_barrier_layout, xbox_committed_texture_layout_and_footprint,
+    validate_resource_barrier_layout, with_resolved_mip_levels,
+    xbox_committed_texture_layout_and_footprint,
 };
 use super::super::{
     DeviceOrigin, ID3D12Device, TextureVaEntry, is_active_device,
@@ -174,7 +175,7 @@ pub(in crate::device) fn xbox_slot133_dual_depth_uav_desc(
         TextureDesc::texture_2d(rd.width as u32, rd.height, depth_format, usage)
     }
     .with_layers(u32::from(rd.depth_or_array_size).max(1))
-    .with_mips(u32::from(rd.mip_levels).max(1))
+    .with_mips(u32::from(resolve_texture_mip_levels(rd)).max(1))
     .in_memory(MemoryClass::Device)
     .starting_in(clamp_dual_depth_initial_state(initial_state));
     Some(Ok(GantryResourceDesc::Texture(tex_desc, depth_format)))
@@ -905,7 +906,7 @@ unsafe fn xbox_create_placed_resource_x_inner(
                 let res = new_resource_with_dual_depth_uav_and_reaper(
                     Arc::clone(&dev.state.host),
                     ResourceHandle::Texture { id: tex_id, format },
-                    rd,
+                    with_resolved_mip_levels(rd),
                     D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
                     D3D12_HEAP_FLAG_NONE,
                     MemoryClass::Device,
@@ -956,7 +957,7 @@ unsafe fn xbox_create_placed_resource_x_inner(
                 let res = new_resource_with_xbox_texture_backing_and_reaper(
                     Arc::clone(&dev.state.host),
                     ResourceHandle::Texture { id: tex_id, format },
-                    rd,
+                    with_resolved_mip_levels(rd),
                     D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
                     D3D12_HEAP_FLAG_NONE,
                     MemoryClass::Device,
@@ -978,7 +979,7 @@ unsafe fn xbox_create_placed_resource_x_inner(
                 let res = new_resource_with_drop_hook(
                     Arc::clone(&dev.state.host),
                     ResourceHandle::Texture { id: tex_id, format },
-                    rd,
+                    with_resolved_mip_levels(rd),
                     D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
                     D3D12_HEAP_FLAG_NONE,
                     MemoryClass::Device,
@@ -1317,7 +1318,7 @@ unsafe fn xbox_create_committed_resource3_inner(
     let res = new_resource_with_guest_allocation_and_xbox_texture_backing(
         Arc::clone(&dev.state.host),
         handle,
-        rd,
+        with_resolved_mip_levels(rd),
         hp,
         heap_flags,
         memory_class,

@@ -5107,3 +5107,28 @@ fn slot127_trace_enabled_emitters_bounded_and_disabled_silent() {
     );
     assert!(!disabled_text.contains("[nyxia-d3d12]"));
 }
+
+#[test]
+fn slot127_reports_the_full_chain_for_a_zero_mip_count() {
+    with_xbox_device(
+        Arc::new(RecordingHost::new()) as Arc<dyn HostGpu>,
+        |dev_ptr, _, _| {
+            let mut desc = plain_texture_desc();
+            desc.mip_levels = 0;
+            let largest = (desc.width as u32).max(desc.height);
+            let full = (u32::BITS - largest.leading_zeros()) as u16;
+            let (hr, out) = call_default(
+                dev_ptr,
+                &default_heap_props(),
+                0,
+                &desc,
+                D3D12_BARRIER_LAYOUT_COMMON,
+                Some(&IID_ID3D12RESOURCE),
+            );
+            assert_eq!(hr, S_OK);
+            assert_eq!(resource_desc(out).mip_levels, full);
+            // SAFETY: `out` is a live resource released once.
+            assert_eq!(unsafe { com_release(out) }, 0);
+        },
+    );
+}
