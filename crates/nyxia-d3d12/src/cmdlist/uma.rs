@@ -2768,29 +2768,17 @@ impl UmaAutoImporter {
             } else {
                 self.max_window
             };
-            let mut maybe_window = compute_uma_auto_import_window_with_cap(
+            let maybe_window = compute_uma_auto_import_window_with_cap(
                 target_va, min_span, span_base, span_size, align, window_cap,
             );
-            // Memory no placed buffer describes: nothing says how far a shader reads, so leave as
-            // much behind the address as one window holds.
-            if touches_physical
-                && let Some((start, size)) = maybe_window
-                && self
-                    .buffer_addrs
-                    .longest_placed_remaining(target_va)
-                    .is_none()
-                && let Some(further) = self.raw_window(
-                    query,
-                    target_va,
-                    min_span,
-                    span_base,
-                    align,
-                    window_cap,
-                    (start, size),
+            let maybe_window = maybe_window.map(|window| {
+                if !touches_physical {
+                    return window;
+                }
+                self.raw_reach(
+                    query, target_va, min_span, span_base, align, window_cap, window,
                 )
-            {
-                maybe_window = Some(further);
-            }
+            });
             let Some((win_start, win_size)) = maybe_window else {
                 if touches_physical {
                     return self.ensure_guest_va_sync_fallback(

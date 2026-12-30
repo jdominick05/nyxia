@@ -149,12 +149,33 @@ impl UmaAutoImporter {
         )
     }
 
+    /// The window to import for `va` in physical memory instead of `window`. Where no placed
+    /// buffer describes the memory, nothing says how far a shader reads, so as much is left
+    /// behind the address as one window holds.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn raw_reach(
+        &self,
+        query: &VirtualAllocationQueryCallback,
+        va: u64,
+        min_span: u64,
+        span_base: u64,
+        align: u64,
+        cap: u64,
+        window: (u64, u64),
+    ) -> (u64, u64) {
+        if self.buffer_addrs.longest_placed_remaining(va).is_some() {
+            return window;
+        }
+        self.raw_window(query, va, min_span, span_base, align, cap, window)
+            .unwrap_or(window)
+    }
+
     /// The first window over `va` in raw memory, if it does better than `old`, further forward
     /// or as far and lower down: it starts at the named address and goes forward for its full size. It
     /// reaches down instead where memory or another window leaves it shorter than that, so that
     /// names in falling order do not make one small window each.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn raw_window(
+    fn raw_window(
         &self,
         query: &VirtualAllocationQueryCallback,
         va: u64,

@@ -957,9 +957,18 @@ fn record_root_descriptor(
     } else if obj.state.is_xbox {
         drop(rec);
         let fallback = match obj.state.uma_importer.as_ref() {
-            Some(importer) => {
-                importer.resolve_or_auto_import_host_address_with_rebar_provenance(gpu_va, min_span)
-            }
+            Some(importer) => importer
+                .resolve_or_auto_import_host_address_with_rebar_provenance(gpu_va, min_span)
+                .or_else(|reason| {
+                    // Rather a view that reaches less, which is counted, than none.
+                    let short =
+                        placed_rem.map_or(ROOT_DESC_MIN_SPAN, |r| ROOT_DESC_MIN_SPAN.min(r).max(1));
+                    if min_span <= short {
+                        return Err(reason);
+                    }
+                    importer
+                        .resolve_or_auto_import_host_address_with_rebar_provenance(gpu_va, short)
+                }),
             None => obj
                 .state
                 .buffer_addrs
@@ -1027,6 +1036,8 @@ fn record_root_descriptor(
         }
         if is_verified_bounded {
             phase.mark_verified_bounded(param_index);
+        } else {
+            phase.set_descriptor_reach(param_index, rem);
         }
         rec.ensure_recording_epoch();
         return;
@@ -1113,6 +1124,10 @@ fn record_root_descriptor(
     }
     if is_verified_bounded {
         phase.mark_verified_bounded(param_index);
+    } else if let Some((_, _, rem, _, _)) = translated_covering
+        && obj.state.is_xbox
+    {
+        phase.set_descriptor_reach(param_index, rem);
     }
     rec.ensure_recording_epoch();
 }

@@ -3,6 +3,7 @@
 //! placed buffer has to lie behind that address in one host buffer.
 
 use super::*;
+use crate::cmdlist::draws::cmd_dispatch;
 use crate::com::IID_ID3D12RESOURCE;
 use crate::device::{
     DeviceOrigin, create_device_with_callbacks_and_origin, dev_xbox_create_placed_resource_x,
@@ -14,7 +15,10 @@ use crate::types::{
     D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
 };
-use gantry_host_api::pipeline::RootSignatureDesc;
+use gantry_host_api::command::RootDescriptor;
+use gantry_host_api::pipeline::{
+    ComputePipelineDesc, RootParameter, RootSignatureDesc, ShaderCode, ShaderDesc, ShaderStage,
+};
 
 const MIB: u64 = 1024 * 1024;
 const ALIGN: usize = 64 * 1024;
@@ -44,6 +48,7 @@ struct Guest {
     base: u64,
     _rs: ComPtr<crate::root_sig::ID3D12RootSignature>,
     _memory: Vec<u8>,
+    root_signature: gantry_host_api::RootSignatureId,
 }
 
 /// What one root SRV binding lets a shader reach.
@@ -99,7 +104,10 @@ impl Guest {
         )
         .expect("xbox cmdlist");
         let rs_id = host_dyn
-            .create_root_signature(&RootSignatureDesc::new(&[]))
+            .create_root_signature(&RootSignatureDesc::new(&[RootParameter::Srv {
+                shader_register: 0,
+                register_space: 0,
+            }]))
             .expect("root signature");
         let rs = new_root_signature(
             host_dyn,
@@ -121,6 +129,7 @@ impl Guest {
             cl,
             base: base as u64,
             _rs: rs,
+            root_signature: rs_id,
             _memory: memory,
         }
     }
@@ -149,6 +158,32 @@ impl Guest {
             bound,
             room: size - (address - start),
         }
+    }
+
+    /// Dispatch, and report the root SRV the host was given.
+    fn dispatch(&self) -> RootDescriptor {
+        let pipeline = self
+            .host
+            .create_compute_pipeline(&ComputePipelineDesc::new(
+                self.root_signature,
+                ShaderDesc::new(
+                    ShaderStage::Compute,
+                    ShaderCode::Spirv(&[0x0723_0203]),
+                    "main",
+                ),
+            ))
+            .expect("compute pipeline");
+        let host_dyn: Arc<dyn HostGpu> = self.host.clone();
+        let pso = crate::pipeline::new_compute_pipeline(host_dyn, pipeline);
+        self.host.root_descriptor_calls.lock().unwrap().clear();
+        let cl_ptr = self.cl.as_void_ptr();
+        // SAFETY: the list, its root signature and the pipeline are live.
+        unsafe {
+            cmd_set_pipeline_state(cl_ptr, pso.as_void_ptr());
+            cmd_dispatch(cl_ptr, 1, 1, 1);
+        }
+        let calls = self.host.root_descriptor_calls.lock().unwrap();
+        *calls.last().expect("a root view reached the host")
     }
 
     fn place(&self, at: u64, bytes: u64) -> *mut c_void {
@@ -285,6 +320,46 @@ fn a_raw_window_reaches_down_when_another_one_lies_right_above() {
         "the window below reaches down for its full size: {first:?} {below:?} {lower:?}"
     );
     assert_eq!(lower.room, 8 * MIB);
+}
+
+/// A shader may build its own buffer description from a root view's address, so the size the
+/// host gets must not end at a shorter buffer placed later over the same address.
+#[test]
+fn a_root_view_pushes_the_rest_of_its_entry_not_of_the_newest_placed_buffer() {
+    let guest = Guest::new();
+    guest.place(PLACED_AT, PLACED_BYTES);
+    guest.place(PLACED_AT, MIB);
+    let reach = guest.name(PLACED_AT);
+    let pushed = guest.dispatch();
+    assert_eq!(pushed.address, reach.address);
+    assert!(
+        pushed.size >= PLACED_BYTES,
+        "the longer buffer ends at {} MiB, pushed {} MiB",
+        PLACED_BYTES / MIB,
+        pushed.size / MIB
+    );
+    assert!(pushed.size <= reach.room, "never past the host buffer");
+}
+
+#[test]
+fn a_raw_root_view_pushes_the_rest_of_its_window() {
+    let guest = Guest::new();
+    let reach = guest.name(15 * MIB);
+    assert_eq!(guest.dispatch().size, reach.room);
+}
+
+/// No window can hold what the placed buffer claims: the view is bound to what there is.
+#[test]
+fn a_view_that_cannot_reach_the_end_of_its_placed_buffer_is_still_bound() {
+    let guest = Guest::new();
+    guest
+        .dev
+        .state
+        .buffer_addrs
+        .insert_placed_extent(guest.base + REGION - 8 * MIB, PLACED_BYTES)
+        .expect("a placed extent");
+    let reach = guest.name(REGION - 8 * MIB);
+    assert_eq!(reach.room, 8 * MIB);
 }
 
 /// A window that is there already stays as it is: it cannot grow while views use it. Nothing says

@@ -229,15 +229,14 @@ pub(crate) fn note(
     whole_placed: Option<u64>,
 ) {
     let frame = crate::frame_cost::current_frame();
-    let sources = state
-        .uma_importer
-        .as_ref()
-        .map(|importer| importer.reach_sources());
     let lines = with(|views| {
         let lines = views.turn(frame);
-        if let Some((query, imports)) = sources {
-            views.query = views.query.take().or(query);
-            views.imports.get_or_insert(imports);
+        if views.imports.is_none()
+            && let Some(importer) = &state.uma_importer
+        {
+            let (query, imports) = importer.reach_sources();
+            views.query = query;
+            views.imports = Some(imports);
         }
         let end = bound_at.saturating_add(reached);
         if views.windows.len() >= MAX_WINDOWS && !views.windows.contains_key(&end) {

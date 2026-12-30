@@ -538,6 +538,11 @@ pub(super) struct PhaseRootState {
     /// Guest virtual address last bound to each root descriptor parameter index (strictly internal,
     /// never serialized), used for SPIR-V-proven indirect-VA task buffer inspection (`#1060`).
     pub(super) descriptor_guest_vas: HashMap<u32, u64>,
+    /// Root descriptor parameters whose pushed size is not the recorded one: the bytes of the
+    /// bound entry behind the address. A shader may build its own buffer description from a root
+    /// view's address, and a translator that bounds it by this size must not cut it at a shorter
+    /// placed buffer over the same address.
+    pub(super) descriptor_reach: HashMap<u32, u64>,
     /// Bound root descriptor parameter indices whose recorded span came from an unclamped UMA
     /// auto-import / `GuestVaSync` slab (`is_uma_slab && placed_rem.is_none()` at bind time).
     pub(super) unclamped_uma_descriptors: HashSet<u32>,
@@ -587,6 +592,7 @@ impl PhaseRootState {
         self.constants.clear();
         self.descriptors.clear();
         self.descriptor_guest_vas.clear();
+        self.descriptor_reach.clear();
         self.unclamped_uma_descriptors.clear();
         self.uma_slab_descriptors.clear();
         self.verified_bounded_descriptors.clear();
@@ -619,6 +625,7 @@ impl PhaseRootState {
         self.descriptors
             .insert(param, (address, size, buffer_id, extent_meta));
         self.descriptor_guest_vas.remove(&param);
+        self.descriptor_reach.remove(&param);
         if is_unclamped_uma {
             self.unclamped_uma_descriptors.insert(param);
         } else {
@@ -633,6 +640,13 @@ impl PhaseRootState {
         self.verified_bounded_descriptors.remove(&param);
         self.rebar_coherent_descriptors.remove(&param);
         self.dirty = true;
+    }
+
+    /// Push `reach` bytes as the size of the view just recorded for `param`.
+    pub(super) fn set_descriptor_reach(&mut self, param: u32, reach: u64) {
+        // A root field holds its size in 32 bits.
+        self.descriptor_reach
+            .insert(param, reach.min(u64::from(u32::MAX)));
     }
 
     /// Record that `param` resolved to a ReBAR-coherent slab (`#1075`).
@@ -736,6 +750,11 @@ impl PhaseRootState {
             .map(Vec::as_slice)
             .unwrap_or(&self.params);
         for (&param, &(address, size, buffer_id, _)) in &self.descriptors {
+            // The shadow arena copies and redirects by the recorded size, so it keeps that one.
+            let size = match self.descriptor_reach.get(&param) {
+                Some(&reach) if shadow_active.is_none() => reach,
+                _ => size,
+            };
             let is_mutating_param = matches!(
                 active_params.get(param as usize),
                 Some(RootParamMeta::Uav { .. })
