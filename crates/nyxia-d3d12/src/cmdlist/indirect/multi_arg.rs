@@ -237,6 +237,18 @@ pub(super) fn execute_multi_arg_cpu_expanded(
                         u8::try_from(rec.compute_root.descriptors.len()).unwrap_or(u8::MAX),
                         u8::try_from(rec.compute_root.constants.len()).unwrap_or(u8::MAX),
                     );
+                    rec.note_psb_skip(
+                        &obj.state,
+                        SkippedCall::Indirect {
+                            max_commands: max_command_count,
+                            byte_stride,
+                            buffer: arg_buf_id,
+                            offset: arg_host_off,
+                            cpu_visible: true,
+                            count_buffer: false,
+                        },
+                        reason,
+                    );
                     let pending_extents = if crate::frame_inspect::is_capturing() {
                         let ord = rec.compute_pso.as_ref().and_then(|p| {
                             crate::frame_inspect::lookup_compute_pso_ordinal(
