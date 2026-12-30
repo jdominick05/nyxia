@@ -280,7 +280,6 @@ where
     if dirty_heaps.is_empty() {
         return SubmitHeapReconcileOutcome::Ok;
     }
-
     // Snapshot sparse buffer-view metadata + current written BDAs deterministically, preserving
     // `slots` -> `buffer_view_meta` lock order to match Phase D and `device/descriptors/copy.rs`.
     let mut snapshots: Vec<Vec<HeapSlotSnapshot>> = Vec::with_capacity(dirty_heaps.len());
@@ -289,10 +288,13 @@ where
         let mut items: Vec<HeapSlotSnapshot> = Vec::new();
         let mut any_shadow = false;
         let slots = heap.slots.read().unwrap_or_else(|p| p.into_inner());
-        let meta_map = heap
+        let mut meta_map = heap
             .buffer_view_meta
-            .read()
+            .write()
             .unwrap_or_else(|p| p.into_inner());
+        // Views that came out of their tokens have no buffer yet. They get it under the lock
+        // that the snapshot is taken under: none can be synced between the two.
+        crate::heap::fill_slabs(meta_map.values_mut(), host, shadow_arena.buffer_addrs());
         if !meta_map.is_empty() {
             for (&slot, &meta) in meta_map.iter() {
                 if meta.currently_shadow {
@@ -683,6 +685,7 @@ where
                 Ok(()) => {
                     host.descriptors_written(DescriptorRange::new(host_heap, patch.slot, 1));
                     *target_slot = CpuDescriptorSlot::Shader(desc);
+                    heap.mark_slot_written(patch.slot);
                     live_meta.currently_shadow = patch.target_is_shadow;
                 }
                 Err(GpuError::DeviceLost) => {

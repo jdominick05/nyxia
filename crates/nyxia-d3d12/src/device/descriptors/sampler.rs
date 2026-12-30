@@ -161,6 +161,7 @@ unsafe fn sampler2_inner(
             let mut slots = heap.slots.write().unwrap_or_else(|p| p.into_inner());
             if let Some(target) = slots.get_mut(slot as usize) {
                 *target = CpuDescriptorSlot::Shader(descriptor);
+                heap.mark_slot_written(slot);
                 heap.set_uav_subresource(slot, None);
             }
             trace.status = "written";

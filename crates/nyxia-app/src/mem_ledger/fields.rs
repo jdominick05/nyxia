@@ -455,6 +455,8 @@ pub(super) fn build_sample(t_ms: u64, i: &LedgerInputs) -> Sample {
         ("desc_token_live_count", views.tokens_live),
         ("desc_token_texture_view_count", views.tokens_texture_view),
         ("desc_token_slot_count", views.token_slots),
+        ("desc_token_refused_count", views.tokens_refused),
+        ("desc_token_buffer_row_count", views.token_buffer_rows),
         ("pending_free_buffer_count", pending.buffers),
         ("pending_free_buffer_bytes", pending.buffer_bytes),
         ("pending_free_texture_count", pending.textures),

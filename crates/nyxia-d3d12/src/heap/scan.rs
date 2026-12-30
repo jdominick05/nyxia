@@ -13,8 +13,8 @@ use std::time::Instant;
 use crate::frame_cost;
 use crate::resource::UploadPreparePool;
 
-use super::encoding::XBOX_DESC_TOKEN_MAGIC;
 use super::registry::{ChangedTokenCandidate, ClearedTokenCandidate, DescriptorRegistry};
+use super::view_token::is_token_word;
 
 /// Slots the filter folds into one check.
 pub(super) const BLOCK_SLOTS: usize = 64;
@@ -79,15 +79,15 @@ pub(super) fn new_scan_pool() -> UploadPreparePool {
 /// [`DescriptorRegistry::collect_slot_changes`](super::registry::DescriptorRegistry) would
 /// neither clear the slot nor attempt to decode a token from it (when `last_synced` is
 /// non-empty):
-/// - `w0 != XBOX_DESC_TOKEN_MAGIC`: returns `prev` (`0` iff empty/non-token, non-zero iff cleared
-///   or marked retired).
-/// - `w0 == XBOX_DESC_TOKEN_MAGIC`: returns `w1 ^ prev` (`0` iff unchanged token, non-zero iff
-///   new, changed, marked retired, or torn with differing `w1`).
+/// - `w0` not a token's: returns `prev` (`0` iff empty/non-token, non-zero iff cleared or marked
+///   retired).
+/// - `w0` a token's ([`is_token_word`]): returns `w1 ^ prev` (`0` iff unchanged token, non-zero
+///   iff new, changed, marked retired, or torn with differing `w1`).
 #[inline(always)]
 fn slot_diff(cell: &[AtomicU64; 4], prev: u64) -> u64 {
     let magic = cell[0].load(Ordering::Relaxed);
     let w1 = cell[1].load(Ordering::Relaxed);
-    let mask = 0u64.wrapping_sub(u64::from(magic == XBOX_DESC_TOKEN_MAGIC));
+    let mask = 0u64.wrapping_sub(u64::from(is_token_word(magic)));
     (w1 & mask) ^ prev
 }
 
@@ -252,11 +252,15 @@ pub(super) fn scan_slots(
     let blocks_before = found.changed_blocks;
     let large = count >= PARALLEL_MIN_SLOTS;
     let workers = workers_for_slots(count, pool.max_workers());
+    let mut parallel_ok = false;
     let mut cpu_cycles = None;
-    if workers > 1 {
-        cpu_cycles = scan_parallel(pool, whole, workers, found);
+    if workers > 1
+        && let Some(cycles) = scan_parallel(pool, whole, workers, timed.is_some(), found)
+    {
+        parallel_ok = true;
+        cpu_cycles = cycles;
     }
-    if cpu_cycles.is_none() {
+    if !parallel_ok {
         let start = (timed.is_some() && large).then(frame_cost::thread_cycles);
         whole.scan(found);
         cpu_cycles = start.map(|start| frame_cost::thread_cycles().saturating_sub(start));
@@ -267,14 +271,16 @@ pub(super) fn scan_slots(
     }
 }
 
-/// Split `whole` into jobs for the pool. Returns the CPU cycles of all jobs, or `None`, with
-/// `found` untouched, when a job failed and the range has to be read again.
+/// Split `whole` into jobs for the pool. Returns `Some(cpu_cycles)` (with `Some(cycles)` when
+/// `timed` is `true` and `None` when accounting is off), or `None`, with `found` untouched, when a
+/// job failed and the range has to be read again.
 fn scan_parallel(
     pool: &UploadPreparePool,
     whole: Range,
     workers: usize,
+    timed: bool,
     found: &mut Found,
-) -> Option<u64> {
+) -> Option<Option<u64>> {
     let jobs: Vec<Range> = (0..whole.count.div_ceil(CHUNK_SLOTS))
         .map(|chunk| {
             let offset = chunk * CHUNK_SLOTS;
@@ -291,28 +297,31 @@ fn scan_parallel(
         jobs,
         workers,
         frame_cost::Category::Descriptors,
-        |job: &Range| {
-            let start = frame_cost::thread_cycles();
+        move |job: &Range| {
+            let start = timed.then(frame_cost::thread_cycles);
             let mut found = Found::default();
             job.scan(&mut found);
-            Some((found, frame_cost::thread_cycles().saturating_sub(start)))
+            let cycles = start.map(|s| frame_cost::thread_cycles().saturating_sub(s));
+            Some((found, cycles))
         },
         |_| None,
     );
-    let outcomes: Vec<(Found, u64)> = outcomes.into_iter().collect::<Option<_>>()?;
+    let outcomes: Vec<(Found, Option<u64>)> = outcomes.into_iter().collect::<Option<_>>()?;
     let mut cycles = 0u64;
     for (part, part_cycles) in outcomes {
         found.changed.extend(part.changed);
         found.cleared.extend(part.cleared);
         found.changed_blocks += part.changed_blocks;
-        cycles = cycles.saturating_add(part_cycles);
+        if let Some(part_cycles) = part_cycles {
+            cycles = cycles.saturating_add(part_cycles);
+        }
     }
-    Some(cycles)
+    Some(timed.then_some(cycles))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::encoding::encode_xbox_desc_token;
+    use super::super::encoding::{XBOX_DESC_TOKEN_MAGIC, encode_xbox_desc_token};
     use super::super::registry::RETIRED_LAST_SYNCED_SENTINEL;
     use super::*;
 
@@ -594,10 +603,19 @@ mod tests {
         x
     }
 
-    fn random_slot_words(seed: &mut u64) -> ([u64; 4], u32) {
+    /// Random words for a slot, the id they are made from, and the word 1 that a sync of them
+    /// would keep.
+    fn random_slot_words(seed: &mut u64) -> ([u64; 4], u32, u64) {
         let id = 1 + (next_rand(seed) % 17) as u32;
         let mut words = token(id);
-        match next_rand(seed) % 10 {
+        let mut kept = token(id)[1];
+        match next_rand(seed) % 12 {
+            // A view's token: another word 0, and word 1 a hash.
+            10 | 11 => {
+                let view = gantry_host_api::descriptor::BufferView::raw(u64::from(id) << 8, 64);
+                words = crate::heap::view_token::encode(id, 0, &view, None).expect("fits");
+                kept = words[1];
+            }
             0 | 1 => words = [0; 4],
             2 => words = [0xDEAD_BEEF_0000_0000 | u64::from(id), 0xCAFE_BABE, 1, 2],
             // Erased magic leaving stale `w1` behind.
@@ -609,13 +627,13 @@ mod tests {
             7 => words = [XBOX_DESC_TOKEN_MAGIC, RETIRED_LAST_SYNCED_SENTINEL, 0, 0],
             _ => {}
         }
-        (words, id)
+        (words, id, kept)
     }
 
-    fn random_prev_word(seed: &mut u64, id: u32) -> u64 {
+    fn random_prev_word(seed: &mut u64, id: u32, kept: u64) -> u64 {
         match next_rand(seed) % 5 {
             0 => 0,
-            1 => token(id)[1],
+            1 => kept,
             2 => token(1 + (id % 17))[1],
             3 => RETIRED_LAST_SYNCED_SENTINEL,
             _ => 0,
@@ -705,10 +723,10 @@ mod tests {
                 } else {
                     (next_rand(&mut seed) % count as u64) as usize
                 };
-                let (words, id) = random_slot_words(&mut seed);
+                let (words, id, kept) = random_slot_words(&mut seed);
                 write(&slots, at, words);
                 if let Some(prev) = last_synced.get_mut(base as usize + at) {
-                    *prev = random_prev_word(&mut seed, id);
+                    *prev = random_prev_word(&mut seed, id, kept);
                 }
             }
             for owned in [false, true] {
@@ -732,14 +750,14 @@ mod tests {
         let raw: Vec<AtomicU64> = (0..1 + 4 * count).map(|_| AtomicU64::new(0)).collect();
         let mut last_synced = vec![0u64; base as usize + count - 2];
         for at in 0..count {
-            let (words, id) = random_slot_words(&mut seed);
+            let (words, id, kept) = random_slot_words(&mut seed);
             let word_base = 1 + at * 4;
             for k in [3, 2, 1] {
                 raw[word_base + k].store(words[k], Ordering::Relaxed);
             }
             raw[word_base].store(words[0], Ordering::Release);
             if let Some(prev) = last_synced.get_mut(base as usize + at) {
-                *prev = random_prev_word(&mut seed, id);
+                *prev = random_prev_word(&mut seed, id, kept);
             }
         }
         // SAFETY: `raw` holds `1 + 4 * count` elements, so offset 1 covers `count` contiguous,
@@ -1134,5 +1152,40 @@ mod tests {
             }
         }
         measure("0.1pct_changed", &slots, &last_synced);
+    }
+
+    #[test]
+    fn parallel_scan_asks_the_cycle_clock_only_when_timed() {
+        let count = (CHUNK_SLOTS * 2) as usize;
+        let pool = UploadPreparePool::new(1);
+        let slots = zeroed(count);
+        let last_synced = vec![0u64; count];
+        let whole = Range {
+            slots: slots.as_ptr(),
+            base: 0,
+            count: count as u32,
+            last_synced: last_synced.as_ptr(),
+            last_synced_len: last_synced.len(),
+            clear_untracked_owned: false,
+        };
+
+        let mut found = Found::default();
+        let before = frame_cost::thread_cycle_calls();
+        let off = scan_parallel(&pool, whole, 1, false, &mut found);
+        assert_eq!(off, Some(None));
+        assert_eq!(
+            frame_cost::thread_cycle_calls() - before,
+            0,
+            "disabled parallel scan must not query thread cycles"
+        );
+
+        let before = frame_cost::thread_cycle_calls();
+        let on = scan_parallel(&pool, whole, 1, true, &mut found);
+        assert!(matches!(on, Some(Some(_))));
+        assert_eq!(
+            frame_cost::thread_cycle_calls() - before,
+            4,
+            "enabled parallel scan must query thread cycles for each chunk"
+        );
     }
 }

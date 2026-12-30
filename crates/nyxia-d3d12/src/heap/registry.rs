@@ -13,6 +13,7 @@ use gantry_host_api::descriptor::{
     AddressMode, BorderColor, BufferView, CompareOp, Descriptor, DescriptorRange, Filter,
     SamplerBorder, SamplerDesc, SamplerReduction,
 };
+use gantry_host_api::resource::Format;
 use gantry_host_api::{DescriptorHeapId, HostGpu, TextureViewId};
 
 use crate::exports::{GuestMemoryPinner, VirtualAllocationQueryCallback};
@@ -30,8 +31,8 @@ use crate::types::{
 use super::RecentSet;
 use super::commit::commit;
 use super::encoding::{
-    DESCRIPTOR_HANDLE_INCREMENT, MAX_XBOX_DESC_TOKENS, XBOX_DESC_TOKEN_MAGIC,
-    decode_xbox_desc_token, encode_xbox_desc_token,
+    DESCRIPTOR_HANDLE_INCREMENT, MAX_XBOX_DESC_TOKENS, decode_xbox_desc_token,
+    encode_xbox_desc_token,
 };
 use super::scan::{Found, new_scan_pool, scan_slots};
 use super::storage::{
@@ -40,6 +41,8 @@ use super::storage::{
 };
 #[cfg(test)]
 use super::storage::{OwnedHeapBacking, try_alloc_descriptor_heap_storage};
+use super::token_room;
+use super::view_token::{self, is_token_word};
 
 /// Maximum region-walk iterations when scanning a placed guest descriptor heap range.
 const MAX_PLACED_SCAN_STEPS: usize = 1 << 16;
@@ -163,6 +166,11 @@ pub(super) struct DescriptorTokenTable {
     /// Sparse reverse index mapping each live texture view ID to its interned token IDs,
     /// eliminating full-table scans during eviction/reap invalidation (`#1087`).
     view_to_tokens: HashMap<TextureViewId, Vec<u32>>,
+    /// Entries the table may hold, and the views it had no room for.
+    limit: usize,
+    refused: u64,
+    /// Rows that hold a buffer view: one its own token could not.
+    buffer_rows: u64,
 }
 
 /// Sentinel stored in `HeapEntry::last_synced` for a slot whose texture view was retired at
@@ -188,6 +196,9 @@ impl DescriptorTokenTable {
             records: Vec::new(),
             dedup: HashMap::new(),
             view_to_tokens: HashMap::new(),
+            limit: MAX_XBOX_DESC_TOKENS,
+            refused: 0,
+            buffer_rows: 0,
         }
     }
 
@@ -208,7 +219,8 @@ impl DescriptorTokenTable {
         if let Some(&token_id) = self.dedup.get(&key) {
             return Some((token_id, self.generation));
         }
-        if self.records.len() >= MAX_XBOX_DESC_TOKENS {
+        if self.records.len() >= self.limit {
+            token_room::note_refused(&mut self.refused, self.limit);
             return None;
         }
         let token_id = u32::try_from(self.records.len() + 1).ok()?;
@@ -220,6 +232,8 @@ impl DescriptorTokenTable {
             buffer_view_meta: normalized_meta,
         }));
         self.dedup.insert(key, token_id);
+        self.buffer_rows += u64::from(matches!(desc, Descriptor::Buffer(_)));
+        token_room::note_grown(self.records.len(), self.limit);
         if let Some(view) = descriptor_texture_view_id(desc) {
             self.view_to_tokens.entry(view).or_default().push(token_id);
         }
@@ -326,6 +340,9 @@ pub struct DescriptorRegistry {
     idle_retired: Mutex<RecentSet<u32>>,
     idle_token_reuses: AtomicU64,
     pub(super) tokens: RwLock<DescriptorTokenTable>,
+    /// The table's generation, and the formats view tokens number.
+    view_generation: u32,
+    view_formats: RwLock<Vec<Format>>,
     placed_range_query: RwLock<Option<VirtualAllocationQueryCallback>>,
     memory_pinner: RwLock<Option<Arc<dyn GuestMemoryPinner>>>,
     /// What the command lists of this device bind for a null root view.
@@ -346,6 +363,8 @@ pub(super) struct ChangedTokenCandidate {
     pub(super) token_id: u32,
     pub(super) generation: u32,
     pub(super) packed_w1: u64,
+    /// The whole token, when it carries a view itself and names no table entry.
+    pub(super) view: Option<[u64; 4]>,
 }
 
 /// Address, first slot, slot count and pin of one readable run of a placed heap.
@@ -466,8 +485,67 @@ impl DescriptorRegistry {
         )
     }
 
+    /// The number a token carries for `format`, 0 for none. `None` once the numbers run out.
+    fn view_format_number(&self, format: Option<Format>) -> Option<u8> {
+        let Some(format) = format else {
+            return Some(0);
+        };
+        let at = |formats: &[Format]| formats.iter().position(|&known| known == format);
+        let known = at(&self.view_formats.read().unwrap_or_else(|p| p.into_inner()));
+        let index = known.unwrap_or_else(|| {
+            let mut formats = self.view_formats.write().unwrap_or_else(|p| p.into_inner());
+            at(&formats).unwrap_or_else(|| {
+                formats.push(format);
+                formats.len() - 1
+            })
+        });
+        u8::try_from(index + 1).ok()
+    }
+
+    /// The record of a view that travels in its token.
+    fn view_record(&self, words: [u64; 4], heap_type: u32) -> Option<DescriptorTokenRecord> {
+        if heap_type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV {
+            return None;
+        }
+        // Most views have no format: they take no lock here.
+        let formats = view_token::has_format(words)
+            .then(|| self.view_formats.read().unwrap_or_else(|p| p.into_inner()));
+        let formats = formats.as_deref().map_or(&[][..], Vec::as_slice);
+        let (view, buffer_view_meta) = view_token::decode(self.view_generation, words, formats)?;
+        Some(DescriptorTokenRecord {
+            generation: self.view_generation,
+            heap_type,
+            desc: Descriptor::Buffer(view),
+            uav_subresource: None,
+            buffer_view_meta,
+        })
+    }
+
+    /// Table rows that hold a buffer view. A view its token can hold has none.
+    pub(crate) fn token_buffer_rows(&self) -> u64 {
+        self.tokens
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .buffer_rows
+    }
+
+    /// Views that got no token because the table was full.
+    pub(crate) fn token_refusals(&self) -> u64 {
+        self.tokens
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .refused
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_token_limit(&self, limit: usize) {
+        self.tokens.write().unwrap_or_else(|p| p.into_inner()).limit = limit;
+    }
+
     /// Create an empty descriptor registry (heap IDs start at `1`).
     pub fn new() -> Self {
+        let table = DescriptorTokenTable::new();
+        let view_generation = table.generation;
         Self {
             next_id: AtomicU32::new(1),
             scrub_gate: RwLock::new(()),
@@ -476,7 +554,9 @@ impl DescriptorRegistry {
             retired_texture_views: RwLock::new(HashSet::new()),
             idle_retired: Mutex::new(RecentSet::default()),
             idle_token_reuses: AtomicU64::new(0),
-            tokens: RwLock::new(DescriptorTokenTable::new()),
+            tokens: RwLock::new(table),
+            view_generation,
+            view_formats: Default::default(),
             placed_range_query: RwLock::new(None),
             memory_pinner: RwLock::new(None),
             null_root_pages: Default::default(),
@@ -593,6 +673,18 @@ impl DescriptorRegistry {
         uav_subresource: Option<UavTextureSubresource>,
         buffer_view_meta: Option<BufferViewMeta>,
     ) -> Option<[u64; 4]> {
+        if let Descriptor::Buffer(view) = desc
+            && heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+            && uav_subresource.is_none()
+            && let Some(format) = self.view_format_number(view.format)
+        {
+            let meta = buffer_view_meta.map(BufferViewMeta::normalized_for_token);
+            if let Some(words) =
+                view_token::encode(self.view_generation, format, &view, meta.as_ref())
+            {
+                return Some(words);
+            }
+        }
         // Preserve strict lock order: `retired_texture_views` -> `tokens`.
         let retired_guard = descriptor_texture_view_id(desc).map(|view| {
             let guard = self
@@ -766,7 +858,7 @@ impl DescriptorRegistry {
             // committed-readable `[AtomicU64; 4]` elements for the duration of this call.
             let cell = unsafe { &*slots_ptr.add(i as usize) };
             let w0 = cell[0].load(Ordering::Acquire);
-            if w0 != XBOX_DESC_TOKEN_MAGIC {
+            if !is_token_word(w0) {
                 if (use_last_synced && prev != 0) || (!use_last_synced && clear_untracked_owned) {
                     cleared.push(ClearedTokenCandidate {
                         slot,
@@ -782,17 +874,20 @@ impl DescriptorRegistry {
             }
             let w2 = cell[2].load(Ordering::Relaxed);
             let w3 = cell[3].load(Ordering::Relaxed);
-            if let Some((token_id, generation, packed_w1)) =
-                decode_xbox_desc_token([w0, w1, w2, w3])
-            {
-                changed.push(ChangedTokenCandidate {
-                    slot,
-                    prev_w1: prev,
-                    token_id,
-                    generation,
-                    packed_w1,
-                });
-            }
+            let words = [w0, w1, w2, w3];
+            let (token_id, generation, packed_w1, view) = match decode_xbox_desc_token(words) {
+                Some((token_id, generation, packed_w1)) => (token_id, generation, packed_w1, None),
+                None if view_token::is_view_token(words) => (0, 0, w1, Some(words)),
+                None => continue,
+            };
+            changed.push(ChangedTokenCandidate {
+                slot,
+                prev_w1: prev,
+                token_id,
+                generation,
+                packed_w1,
+                view,
+            });
         }
     }
 
@@ -1135,7 +1230,11 @@ impl DescriptorRegistry {
                 // Neither known nor retired: (slot, previous word, token word).
                 let mut unresolved = Vec::new();
                 for c in changed {
-                    if let Some(rec) = table.resolve(c.token_id, c.generation, entry.desc.ty) {
+                    let found = match c.view {
+                        Some(words) => self.view_record(words, entry.desc.ty),
+                        None => table.resolve(c.token_id, c.generation, entry.desc.ty),
+                    };
+                    if let Some(rec) = found {
                         let is_retired = descriptor_texture_view_id(rec.desc)
                             .is_some_and(|v| retired.contains(&v));
                         if is_retired {
@@ -1535,6 +1634,7 @@ impl DescriptorRegistry {
                         let s = run_start + offset;
                         if let Some(target) = slots.get_mut(s as usize) {
                             *target = CpuDescriptorSlot::Shader(null_desc);
+                            entry.mark_slot_written(s);
                         }
                         entry.set_uav_subresource(s, None);
                         if let Some(storage) = owned_storage

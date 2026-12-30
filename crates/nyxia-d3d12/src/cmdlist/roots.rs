@@ -180,7 +180,8 @@ fn set_root_signature(
     }
     phase.clear();
     phase.bound = true;
-    phase.params = parameters.to_vec();
+    phase.params.extend_from_slice(parameters);
+    phase.mark_all_dirty();
 }
 
 nyxia_guest_fn! {
@@ -245,46 +246,62 @@ fn table_range_compatible(heap_ty: u32, kind: DescriptorKind) -> bool {
     }
 }
 
-/// Build host [`DescriptorRange`] entries matching [`crate::root_sig::coalesce_host_table_ranges`]
-/// for a descriptor table bound at `(host_heap, start_slot)`.
+/// Validate and coalesce a D3D12 descriptor table's ranges into the single host
+/// [`DescriptorRange`] matching [`crate::root_sig::coalesce_host_table_ranges`] without
+/// allocating intermediate vectors.
 ///
-/// Validates that every declared range has a non-zero count compatible with `heap_ty`, coalesces
-/// via `coalesce_host_table_ranges` for exact element-for-element parity with host root-signature
-/// creation, computes cumulative slot offsets from `start_slot` without overflow, and bounds-checks
-/// every range against `heap_num_descriptors`. Returns `None` on any violation.
-pub(super) fn build_table_descriptor_ranges(
+/// Validates that every declared range has a non-zero count compatible with `heap_ty` (which also
+/// guarantees all ranges map to one host descriptor kind), sums their counts without `u32`
+/// overflow, and bounds-checks `start_slot + total` against `heap_num_descriptors`. Returns
+/// `None` on any violation.
+pub(super) fn build_coalesced_table_descriptor_range(
     host_heap: DescriptorHeapId,
     heap_ty: u32,
     heap_num_descriptors: u32,
     start_slot: u32,
     ranges: &[TableRange],
-) -> Option<Vec<DescriptorRange>> {
+) -> Option<DescriptorRange> {
     if ranges.is_empty() || start_slot >= heap_num_descriptors {
         return None;
     }
+    let mut total = 0u32;
     for r in ranges {
         if r.count == 0 || !table_range_compatible(heap_ty, r.kind) {
             return None;
         }
+        total = total.checked_add(r.count)?;
     }
-    let host_ranges = crate::root_sig::coalesce_host_table_ranges(ranges);
-    if host_ranges.is_empty() {
+    let end_slot = start_slot.checked_add(total)?;
+    if end_slot > heap_num_descriptors {
         return None;
     }
-    let mut cursor = start_slot;
-    let mut desc_ranges = Vec::with_capacity(host_ranges.len());
-    for hr in &host_ranges {
-        if hr.count == 0 || !table_range_compatible(heap_ty, hr.kind) {
-            return None;
-        }
-        let next_cursor = cursor.checked_add(hr.count)?;
-        if next_cursor > heap_num_descriptors {
-            return None;
-        }
-        desc_ranges.push(DescriptorRange::new(host_heap, cursor, hr.count));
-        cursor = next_cursor;
-    }
-    Some(desc_ranges)
+    Some(DescriptorRange::new(host_heap, start_slot, total))
+}
+
+/// Fill caller-kept `out` with the validated, coalesced host [`DescriptorRange`] matching
+/// [`crate::root_sig::coalesce_host_table_ranges`] without allocating intermediate vectors.
+///
+/// Clears `out` before returning `false` on any violation.
+pub(super) fn fill_table_descriptor_ranges(
+    host_heap: DescriptorHeapId,
+    heap_ty: u32,
+    heap_num_descriptors: u32,
+    start_slot: u32,
+    ranges: &[TableRange],
+    out: &mut Vec<DescriptorRange>,
+) -> bool {
+    out.clear();
+    let Some(range) = build_coalesced_table_descriptor_range(
+        host_heap,
+        heap_ty,
+        heap_num_descriptors,
+        start_slot,
+        ranges,
+    ) else {
+        return false;
+    };
+    out.push(range);
+    true
 }
 
 /// Validate and record a descriptor table binding.
@@ -329,7 +346,7 @@ pub(super) fn record_root_table(
     let Some(RootParamMeta::Table { ranges, .. }) = phase.params.get(param_index as usize) else {
         return;
     };
-    let Some(desc_ranges) = build_table_descriptor_ranges(
+    let Some(range) = build_coalesced_table_descriptor_range(
         host_heap,
         heap.desc.ty,
         heap.desc.num_descriptors,
@@ -347,39 +364,43 @@ pub(super) fn record_root_table(
         return;
     };
     phase.unbound_tables.remove(&param_index);
-    let xbox_ranges = obj.state.is_xbox.then(|| desc_ranges.clone());
-    phase.tables.insert(
-        param_index,
-        BoundTable {
-            heap: Arc::clone(&heap),
-            ranges: desc_ranges,
-        },
-    );
-    phase.dirty = true;
+    match phase.tables.entry(param_index) {
+        std::collections::hash_map::Entry::Occupied(mut occupied) => {
+            let bound = occupied.get_mut();
+            if !Arc::ptr_eq(&bound.heap, &heap) {
+                bound.heap = Arc::clone(&heap);
+            }
+            bound.ranges.clear();
+            bound.ranges.push(range);
+        }
+        std::collections::hash_map::Entry::Vacant(vacant) => {
+            vacant.insert(BoundTable {
+                heap: Arc::clone(&heap),
+                ranges: vec![range],
+            });
+        }
+    }
+    phase.mark_param_dirty(param_index);
     rec.retain_cbv_srv_uav_heap(&heap);
     rec.ensure_recording_epoch();
-    if let Some(sync_ranges) = xbox_ranges {
-        for range in &sync_ranges {
-            if !rec
-                .bound_table_ranges
-                .iter()
-                .any(|(h, s, c)| Arc::ptr_eq(h, &heap) && *s == range.first && *c == range.count)
-            {
-                rec.bound_table_ranges
-                    .push((Arc::clone(&heap), range.first, range.count));
-            }
+    if obj.state.is_xbox {
+        if !rec
+            .bound_table_ranges
+            .iter()
+            .any(|(h, s, c)| Arc::ptr_eq(h, &heap) && *s == range.first && *c == range.count)
+        {
+            rec.bound_table_ranges
+                .push((Arc::clone(&heap), range.first, range.count));
         }
         drop(rec);
         let _apart = crate::frame_cost::off_submit_sync();
-        for range in &sync_ranges {
-            obj.state.descriptors.sync_heap_range(
-                &*obj.state.host,
-                &heap,
-                range.first,
-                range.count,
-                "table",
-            );
-        }
+        obj.state.descriptors.sync_heap_range(
+            &*obj.state.host,
+            &heap,
+            range.first,
+            range.count,
+            "table",
+        );
     }
 }
 
@@ -485,22 +506,40 @@ impl RootConstantSource<'_> {
         }
     }
 
-    /// Copy the first `fit` source words, after the caller has validated the root parameter.
-    /// `fit` is at most [`Self::word_count`].
-    fn read_words(&self, fit: usize) -> Option<Vec<u32>> {
+    /// Whether the source has `fit` readable words (non-null for guest arrays, in-bounds for
+    /// slices). Checked before mutating or inserting a shadow entry.
+    fn is_readable(&self, fit: usize) -> bool {
         match self {
-            RootConstantSource::Words(words) => words.get(..fit).map(<[u32]>::to_vec),
+            RootConstantSource::Words(words) => words.len() >= fit,
+            RootConstantSource::GuestArray { ptr, .. } => !ptr.is_null(),
+        }
+    }
+
+    /// Copy `dst.len()` validated source words directly into `dst` without allocating.
+    /// Returns `true` if any destination word changed value.
+    fn write_into(&self, dst: &mut [u32]) -> bool {
+        match self {
+            RootConstantSource::Words(words) => {
+                let src = &words[..dst.len()];
+                if dst == src {
+                    return false;
+                }
+                dst.copy_from_slice(src);
+                true
+            }
             RootConstantSource::GuestArray { ptr, .. } => {
-                if ptr.is_null() {
-                    return None;
+                let mut changed = false;
+                for (index, slot) in dst.iter_mut().enumerate() {
+                    // SAFETY: Caller checked `is_readable(dst.len())` (non-null) and the guest
+                    // declares `count >= dst.len()` readable words at `ptr`, bounded by the
+                    // validated root-parameter dword count.
+                    let word = unsafe { ptr.add(index).read_unaligned() };
+                    if *slot != word {
+                        *slot = word;
+                        changed = true;
+                    }
                 }
-                let mut words = Vec::with_capacity(fit);
-                for index in 0..fit {
-                    // SAFETY: The guest declares `count >= fit` readable words at `ptr`, and
-                    // `fit` is bounded by the validated root-parameter dword count.
-                    words.push(unsafe { ptr.add(index).read_unaligned() });
-                }
-                Some(words)
+                changed
             }
         }
     }
@@ -610,25 +649,31 @@ fn record_root_constants(
         return short(RootConstantShortfall::OffsetPastEnd, dword_count);
     }
     let fit = count.min(expected - offset);
-    let Some(words) = source.read_words(fit) else {
+    if !source.is_readable(fit) {
         return short(RootConstantShortfall::NullSource, dword_count);
-    };
+    }
     if fit < count {
         short(RootConstantShortfall::Truncated, dword_count);
     }
-    let shadow = phase
-        .constants
-        .entry(param_index)
-        .or_insert_with(|| vec![0u32; expected]);
+    let (newly_inserted, shadow) = match phase.constants.entry(param_index) {
+        std::collections::hash_map::Entry::Occupied(entry) => (false, entry.into_mut()),
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            (true, entry.insert(vec![0u32; expected]))
+        }
+    };
+    let mut resized = false;
     // The shadow is always sized from validated metadata, never from the guest offset/count.
     if shadow.len() != expected {
         shadow.resize(expected, 0);
+        resized = true;
     }
     let Some(target) = shadow.get_mut(offset..offset + fit) else {
         return;
     };
-    target.copy_from_slice(&words);
-    phase.dirty = true;
+    let words_changed = source.write_into(target);
+    if newly_inserted || resized || words_changed {
+        phase.mark_param_dirty(param_index);
+    }
 }
 
 nyxia_guest_fn! {

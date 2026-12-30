@@ -23,9 +23,7 @@ use super::abi::{
     IID_IDSTORAGE_STATUS_ARRAY, IID_IUNKNOWN, MAX_DSTORAGE_REQUEST_BYTES, format_riid,
     query_interface_checked,
 };
-use super::execute::{
-    bcpack_tables, refresh_request_physical_pages_at_submit, snapshot_page_array,
-};
+use super::execute::{bcpack_tables, snapshot_page_array};
 use super::telemetry::{
     TELEMETRY_EVENT_ENQUEUED, TELEMETRY_EVENT_FAILED, TELEMETRY_EVENT_SIGNALED,
     TELEMETRY_SIGNAL_ENQUEUED, TELEMETRY_SIGNAL_FAILED, TELEMETRY_SIGNAL_SIGNALED,
@@ -1858,13 +1856,9 @@ pub(super) unsafe extern "win64" fn queue_submit(this: *mut c_void) {
             }
             return;
         }
-        // Refresh deferred physical-page arrays on the calling thread before returning from async
+        // Settle the physical-page lists on the calling thread before returning from async
         // `Submit()` so background workers never dereference potentially short-lived caller pointers.
-        for op in &mut ops {
-            if let QueuedOp::RequestXbox(req) = op {
-                refresh_request_physical_pages_at_submit(req);
-            }
-        }
+        super::page_lists::take_at_submit(&mut ops);
         let op_count = ops.len();
         let batch = SubmittedBatch {
             this_addr,
