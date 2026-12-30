@@ -61,6 +61,8 @@ pub(crate) struct TextureUploadBatch {
     chunk_bytes: u64,
     /// Textures of failed chunks that the caller has to see to.
     refused: Vec<Arc<XboxTextureGuestBacking>>,
+    /// Every live texture of a failed chunk.
+    failed: Vec<Arc<XboxTextureGuestBacking>>,
 }
 
 impl XboxTextureGuestBacking {
@@ -85,6 +87,7 @@ impl TextureUploadBatch {
             entries: Vec::new(),
             chunk_bytes: 0,
             refused: Vec::new(),
+            failed: Vec::new(),
         }
     }
 
@@ -93,6 +96,11 @@ impl TextureUploadBatch {
     /// GPU can write whose chunk failed.
     pub(crate) fn take_refused(&mut self) -> Vec<Arc<XboxTextureGuestBacking>> {
         std::mem::take(&mut self.refused)
+    }
+
+    /// Since the last call: every texture of a failed chunk that was not destroyed meanwhile.
+    pub(crate) fn take_failed(&mut self) -> Vec<Arc<XboxTextureGuestBacking>> {
+        std::mem::take(&mut self.failed)
     }
 
     pub(crate) fn push<F>(&mut self, upload: PreparedTextureUpload, mut on_chunk: F)
@@ -153,7 +161,11 @@ impl TextureUploadBatch {
         };
         let shortage = matches!(error, GpuError::OutOfMemory | GpuError::Timeout);
         for backing in members {
-            if backing.is_destroyed() || counted.contains(&Arc::as_ptr(&backing)) {
+            if backing.is_destroyed() {
+                continue;
+            }
+            self.failed.push(Arc::clone(&backing));
+            if counted.contains(&Arc::as_ptr(&backing)) {
                 continue;
             }
             backing.count_upload_failure(&error);

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gantry_host_api::mock::MockHost;
-use gantry_host_api::resource::{Format, ResourceState, TextureDesc, TextureUsage};
+use gantry_host_api::resource::{Format, MemoryClass, ResourceState, TextureDesc, TextureUsage};
 use gantry_host_api::{CommandListId, GpuError, HostGpu, TextureId};
 
 use super::{RecordingHost, RecordingState};
@@ -15,14 +15,15 @@ use crate::exports::{GuestVirtualAllocation, VirtualAllocationQueryCallback};
 use crate::heap::DescriptorRegistry;
 use crate::queue::new_command_queue;
 use crate::resource::{
-    FIRST_UPLOAD_BATCH_TEXTURES, UploadTracker, XboxTextureGuestBacking, XboxTextureStagingReaper,
-    compute_xbox_texture_layout,
+    FIRST_UPLOAD_BATCH_TEXTURES, ResourceHandle, UploadTracker, XboxTextureGuestBacking,
+    XboxTextureStagingReaper, compute_xbox_texture_layout, new_resource_with_xbox_texture_backing,
 };
 use crate::trace::InlineTextureResidencyTelemetry;
 use crate::types::{
     D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT,
-    D3D12_COMMAND_QUEUE_DESC, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-    D3D12_RESOURCE_FLAG_NONE, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+    D3D12_COMMAND_QUEUE_DESC, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 
 /// How a change of the texture's guest bytes is found.
@@ -52,14 +53,8 @@ struct Scene {
     textures: Vec<Texture>,
 }
 
-fn texture(
-    host: &Arc<dyn HostGpu>,
-    reaper: &Arc<XboxTextureStagingReaper>,
-    telemetry: &Arc<InlineTextureResidencyTelemetry>,
-    kind: Kind,
-    size: u32,
-) -> Texture {
-    let layout = compute_xbox_texture_layout(&D3D12_RESOURCE_DESC {
+fn description(kind: Kind, size: u32) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
         dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         alignment: 0,
         width: u64::from(size),
@@ -73,9 +68,33 @@ fn texture(
         },
         layout: if kind == Kind::Linear { 0x100 } else { 0x109 },
         flags: D3D12_RESOURCE_FLAG_NONE,
-    })
-    .expect("layout");
+    }
+}
+
+fn texture(
+    host: &Arc<dyn HostGpu>,
+    reaper: &Arc<XboxTextureStagingReaper>,
+    telemetry: &Arc<InlineTextureResidencyTelemetry>,
+    kind: Kind,
+    size: u32,
+) -> Texture {
+    let rd = description(kind, size);
+    let layout = compute_xbox_texture_layout(&rd).expect("layout");
     let guest = vec![1u8; layout.total_size];
+    let texture = texture_of(host, reaper, telemetry, kind, rd, &guest);
+    Texture { guest, ..texture }
+}
+
+/// A texture of `rd` over `guest`, which the caller keeps alive.
+fn texture_of(
+    host: &Arc<dyn HostGpu>,
+    reaper: &Arc<XboxTextureStagingReaper>,
+    telemetry: &Arc<InlineTextureResidencyTelemetry>,
+    kind: Kind,
+    rd: D3D12_RESOURCE_DESC,
+    guest: &[u8],
+) -> Texture {
+    let layout = compute_xbox_texture_layout(&rd).expect("layout");
     let (base, len) = (guest.as_ptr() as usize, guest.len());
     let query: VirtualAllocationQueryCallback = Arc::new(move |addr| {
         (addr >= base && addr < base + len).then_some(GuestVirtualAllocation {
@@ -90,8 +109,8 @@ fn texture(
     });
     let id = host
         .create_texture(&TextureDesc::texture_2d(
-            size,
-            size,
+            rd.width as u32,
+            rd.height,
             Format::R8G8B8A8Unorm,
             TextureUsage {
                 copy_dest: true,
@@ -116,7 +135,11 @@ fn texture(
     if kind == Kind::Mapped {
         backing.ever_mapped.store(true, Ordering::Release);
     }
-    Texture { guest, backing, id }
+    Texture {
+        guest: Vec::new(),
+        backing,
+        id,
+    }
 }
 
 /// `count` textures of `kind` that have their first content, in a new submission window.
@@ -376,6 +399,81 @@ fn a_device_lost_during_a_first_upload_fails_the_flush() {
         st.fail_next_submit = true;
     }
     assert_eq!(scene.tracker.flush_all_mapped(), Err(GpuError::DeviceLost));
+}
+
+#[test]
+fn a_linear_texture_that_fails_for_another_reason_is_tried_once_in_a_submission() {
+    let scene = scene_without_staging(Kind::Linear, 1);
+    // As the cache queues a new read-only linear texture: it is tracked at once.
+    scene
+        .tracker
+        .queue_first_upload(&scene.host, &scene.textures[0].backing, true, true);
+    {
+        let mut st = scene.state.lock().unwrap();
+        st.out_of_memory = false;
+        st.list_error = Some(GpuError::InvalidArgument("not a shortage"));
+    }
+    scene.tracker.flush_all_mapped().unwrap();
+    assert_eq!(scene.telemetry.snapshot().reupload_failed, 1);
+}
+
+#[test]
+fn what_a_failed_first_upload_keeps_back_stays_allocated() {
+    let mut scene = scene_without_staging(Kind::Linear, 1);
+    let texture = scene.textures.remove(0);
+    let weak = Arc::downgrade(&texture.backing);
+    scene
+        .tracker
+        .queue_first_upload(&scene.host, &texture.backing, true, true);
+    let (lost, kept_back) = scene.tracker.send_first_uploads(&scene.host);
+    assert_eq!(lost, None);
+    // Another thread destroys the texture before the submission looks at the list: nothing else
+    // may take its address until then.
+    assert!(texture.backing.destroy_host_resources(scene.host.as_ref()));
+    drop(texture);
+    assert!(weak.upgrade().is_some());
+    drop(kept_back);
+    assert!(weak.upgrade().is_none());
+}
+
+#[test]
+fn a_refused_placed_texture_is_tried_once_in_a_submission() {
+    let scene = scene_without_staging(Kind::Linear, 0);
+    let rd = description(Kind::Linear, 64);
+    let layout = compute_xbox_texture_layout(&rd).expect("layout");
+    let guest = vec![1u8; layout.total_size];
+    let Texture { backing, id, .. } = texture_of(
+        &scene.host,
+        scene.tracker.staging_reaper(),
+        &scene.telemetry,
+        Kind::Linear,
+        rd,
+        &guest,
+    );
+    let resource = new_resource_with_xbox_texture_backing(
+        Arc::clone(&scene.host),
+        ResourceHandle::Texture {
+            id,
+            format: Format::R8G8B8A8Unorm,
+        },
+        rd,
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Device,
+        guest.as_ptr() as u64,
+        &scene.tracker,
+        Arc::clone(&backing),
+        Box::new(|| {}),
+    );
+    // Mapped, so the submission's own walk comes by it too.
+    let mut ptr = std::ptr::null_mut();
+    assert_eq!(resource.state.inner.map(0, &mut ptr), 0);
+    scene
+        .tracker
+        .queue_first_upload(&scene.host, &backing, true, false);
+
+    scene.tracker.flush_all_mapped().unwrap();
+    assert_eq!(scene.telemetry.snapshot().reupload_failed, 1);
 }
 
 /// Wait up to five seconds for `done`.
