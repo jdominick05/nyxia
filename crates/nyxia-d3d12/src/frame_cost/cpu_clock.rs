@@ -4,8 +4,24 @@
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-#[cfg(windows)]
+#[cfg(test)]
+thread_local! {
+    static CYCLE_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn cycle_calls() -> u64 {
+    CYCLE_CALLS.get()
+}
+
 pub(super) fn thread_cycles() -> u64 {
+    #[cfg(test)]
+    CYCLE_CALLS.set(CYCLE_CALLS.get() + 1);
+    raw_thread_cycles()
+}
+
+#[cfg(windows)]
+fn raw_thread_cycles() -> u64 {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentThread() -> *mut std::ffi::c_void;
@@ -18,7 +34,7 @@ pub(super) fn thread_cycles() -> u64 {
 }
 
 #[cfg(not(windows))]
-pub(super) fn thread_cycles() -> u64 {
+fn raw_thread_cycles() -> u64 {
     0
 }
 
@@ -29,11 +45,11 @@ pub(super) fn cycles_per_ms() -> f64 {
         let mut best = 0.0f64;
         for _ in 0..3 {
             let start = Instant::now();
-            let c0 = thread_cycles();
+            let c0 = raw_thread_cycles();
             while start.elapsed() < Duration::from_millis(2) {
                 std::hint::spin_loop();
             }
-            let cycles = thread_cycles().saturating_sub(c0) as f64;
+            let cycles = raw_thread_cycles().saturating_sub(c0) as f64;
             // Preemption only lowers the measured rate, so the highest sample is the best one.
             best = best.max(cycles / (start.elapsed().as_secs_f64() * 1000.0));
         }
