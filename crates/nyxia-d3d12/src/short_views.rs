@@ -10,6 +10,7 @@ use gantry_host_api::BufferId;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// Upper ends of the histogram of missing bytes; the last bucket holds everything longer.
 const BUCKETS: [u64; 6] = [64 << 10, 1 << 20, 4 << 20, 16 << 20, 64 << 20, 256 << 20];
@@ -18,6 +19,8 @@ const LARGEST_KEPT: usize = 10;
 const MAX_FRAME_LINES: u32 = 400;
 /// A run report every so many frames.
 const REPORT_FRAMES: u64 = 200;
+/// The frame counter only moves while frame times are on, so the run is reported by the clock too.
+const REPORT_EVERY: Duration = Duration::from_secs(60);
 /// Windows remembered for a lost device.
 const MAX_WINDOWS: usize = 1024;
 #[derive(Clone, Copy, Debug, Default)]
@@ -62,6 +65,8 @@ struct Gap {
 
 #[derive(Default)]
 struct Views {
+    /// When the run was last reported.
+    reported: Option<Instant>,
     /// Graphics, then compute.
     run: [Tally; 2],
     frame: u64,
@@ -83,6 +88,10 @@ impl Views {
     /// Close the frame before `frame`, and return the lines that are due.
     fn turn(&mut self, frame: u64) -> Vec<String> {
         let mut lines = Vec::new();
+        if self.reported.get_or_insert_with(Instant::now).elapsed() >= REPORT_EVERY {
+            self.reported = Some(Instant::now());
+            lines.extend(self.report());
+        }
         if frame == self.frame {
             return lines;
         }
@@ -98,6 +107,7 @@ impl Views {
         }
         if frame / REPORT_FRAMES != self.frame / REPORT_FRAMES {
             lines.extend(self.report());
+            self.reported = Some(Instant::now());
         }
         self.frame = frame;
         self.frame_tally = Default::default();
