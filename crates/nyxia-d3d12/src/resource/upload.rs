@@ -19,7 +19,7 @@ use super::upload_pool::UploadPreparePool;
 use super::upload_watch::{WatchList, presented_frames};
 use super::xbox_texture::{
     BATCH_STAGING_CHUNK_BYTES, PreparedTextureUpload, TextureUploadBatch, XboxTextureGuestBacking,
-    XboxTextureStagingReaper,
+    XboxTextureStagingReaper, report_upload_failure,
 };
 use super::{DeferredBufferReaper, DeferredTextureReaper, DeviceTimeline, ResourceInner};
 use crate::exports::{
@@ -948,7 +948,8 @@ enum PreparedCandidateOutcome {
     Prepared(PreparedTextureUpload),
     SkippedClean,
     NoOp,
-    Err(GpuError),
+    /// The job itself failed, so there is no texture to count it on.
+    Lost(GpuError),
 }
 
 fn prepare_candidate(entry: &DeferredXboxEntry) -> PreparedCandidateOutcome {
@@ -980,7 +981,12 @@ fn prepare_candidate(entry: &DeferredXboxEntry) -> PreparedCandidateOutcome {
                     PreparedCandidateOutcome::NoOp
                 }
             }
-            Err(err) => PreparedCandidateOutcome::Err(err),
+            Err(err) => {
+                if let Some(backing) = res.xbox_texture_backing.as_ref() {
+                    backing.count_upload_failure(&err);
+                }
+                PreparedCandidateOutcome::NoOp
+            }
         },
         DeferredXboxEntry::Inline(backing, host) => {
             if backing.is_destroyed() {
@@ -989,7 +995,10 @@ fn prepare_candidate(entry: &DeferredXboxEntry) -> PreparedCandidateOutcome {
             match backing.prepare_pending_upload(host, true, None) {
                 Ok(Some(prepared)) => PreparedCandidateOutcome::Prepared(prepared),
                 Ok(None) => PreparedCandidateOutcome::SkippedClean,
-                Err(err) => PreparedCandidateOutcome::Err(err),
+                Err(err) => {
+                    backing.count_upload_failure(&err);
+                    PreparedCandidateOutcome::NoOp
+                }
             }
         }
     }
@@ -1012,7 +1021,8 @@ pub struct UploadTracker {
     staging_reaper: Arc<XboxTextureStagingReaper>,
     /// Advances at every submission; a texture is compared once per value on a new reference.
     submission_window: AtomicU64,
-    /// Textures referenced again within one window, compared at the next submission.
+    /// Textures referenced again within one window, compared at the next submission, and those
+    /// whose upload a shortage refused, listed again then.
     rechecks: Mutex<Vec<Weak<XboxTextureGuestBacking>>>,
     /// Held while the queued comparisons upload, so that no submission passes them, and while a
     /// reference decides between comparing now and queueing.
@@ -1435,6 +1445,9 @@ impl UploadTracker {
         linear: bool,
     ) {
         backing.note_creation_readability();
+        if !non_writable {
+            backing.mark_gpu_writable();
+        }
         if linear {
             let (width, height) = backing.trace_dims();
             crate::trace::note_linear_inline_texture(backing.guest_dxgi_format, width, height);
@@ -1531,9 +1544,21 @@ impl UploadTracker {
     }
 
     /// Read, detile and submit everything on the first-upload list. Returns once it is all on the
-    /// host queue, including what another thread took off the list just before. A failed upload
-    /// is dropped, as a failed one at a descriptor is.
+    /// host queue, including what another thread took off the list just before. A texture that a
+    /// shortage of memory or time kept back is listed again at the next submission, unless the GPU
+    /// can write it: see [`XboxTextureGuestBacking::give_up_first_upload`]. Any other failed
+    /// upload is dropped, as a failed one at a descriptor is.
     pub(crate) fn flush_first_uploads(&self, host: &Arc<dyn HostGpu>) {
+        // A lost device is seen again by the submission that follows.
+        let _ = self.send_first_uploads(host);
+    }
+
+    /// [`Self::flush_first_uploads`] for a submission: whether the device was lost, and the
+    /// textures kept back, which this submission is not to try again.
+    fn send_first_uploads(
+        &self,
+        host: &Arc<dyn HostGpu>,
+    ) -> (Option<GpuError>, HashSet<*const XboxTextureGuestBacking>) {
         let _order = self.staging_reaper.first_upload_order();
         let mut list =
             std::mem::take(&mut *self.first_uploads.lock().unwrap_or_else(|p| p.into_inner()));
@@ -1548,7 +1573,7 @@ impl UploadTracker {
         list.entries
             .retain(|entry| !entry.late || listed.insert(Arc::as_ptr(&entry.backing)));
         if list.entries.is_empty() {
-            return;
+            return (None, HashSet::new());
         }
         let workers = parallel_texture_prepare_workers(
             list.entries.len(),
@@ -1580,22 +1605,29 @@ impl UploadTracker {
             },
             |_| Err(GpuError::InvalidArgument("upload prepare job panicked")),
         );
-        // A chunk that fails counts once, on the first texture of the list.
+        // A chunk fails as a whole only for a lost device; counted once, on the first texture.
         let first = Arc::clone(&list.entries[0].backing);
-        let count_chunk = |chunk: GpuResult<(u64, u64, u64)>| {
+        let mut lost = None;
+        let mut count_chunk = |chunk: GpuResult<(u64, u64, u64)>| {
             if let Err(error) = chunk {
                 first.count_upload_failure(&error);
+                lost = Some(error);
             }
         };
         let mut batch = TextureUploadBatch::new(self.batch_chunk_bytes.load(Ordering::Relaxed));
         for (entry, upload) in list.entries.iter().zip(prepared) {
             match upload {
-                Ok(Some(upload)) => batch.push(upload, count_chunk.clone()),
+                Ok(Some(upload)) => batch.push(upload, &mut count_chunk),
                 Ok(None) => {}
                 Err(error) => entry.backing.count_upload_failure(&error),
             }
         }
-        batch.flush(count_chunk);
+        batch.flush(&mut count_chunk);
+        let refused = batch.take_refused();
+        // Before the marks below come off: this reads guest memory as a first upload does.
+        for backing in refused.iter().filter(|backing| backing.gpu_writable()) {
+            backing.give_up_first_upload(host);
+        }
         for entry in list.entries {
             let backing = &entry.backing;
             backing.first_upload_done();
@@ -1610,6 +1642,22 @@ impl UploadTracker {
             {
                 self.register_inline_xbox_texture(host, backing);
             }
+        }
+        // Only now: the lines above took each off the list's books.
+        for backing in refused.iter().filter(|backing| !backing.gpu_writable()) {
+            self.retry_at_next_submit(backing);
+        }
+        (lost, refused.iter().map(Arc::as_ptr).collect())
+    }
+
+    /// Have the next submission list `backing` again. Not this list: it can be full already, and
+    /// every texture queued after that would try the refused one again.
+    fn retry_at_next_submit(&self, backing: &Arc<XboxTextureGuestBacking>) {
+        if backing.queue_retry() {
+            self.rechecks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(Arc::downgrade(backing));
         }
     }
 
@@ -1721,6 +1769,9 @@ impl UploadTracker {
 
     /// Flush all currently-mapped Upload resources and live linear Xbox UMA textures to `HostGpu`.
     ///
+    /// `Err` is for a buffer that could not be written and for a lost device. A texture that
+    /// cannot be uploaded is counted and left as it was, and fails nothing else.
+    ///
     /// Snapshots only hot entries and the bounded cold/pending scan budgets before dropping the
     /// buckets mutex so host calls never run under a lock, work per submission depends only on
     /// hot entries and scan budgets (not total live textures), and a flush `Err` never discards
@@ -1743,10 +1794,15 @@ impl UploadTracker {
         self.staging_reaper.reap_completed();
         // First the comparisons put off, which may add to the list.
         self.run_rechecks();
+        let mut refused = HashSet::new();
         if let Some(host) = tracker_host.as_ref() {
             // Only with a host to flush the list they add to.
             self.take_turns();
-            self.flush_first_uploads(host);
+            let (lost, kept_back) = self.send_first_uploads(host);
+            if let Some(error) = lost {
+                return (Err(error), 0);
+            }
+            refused = kept_back;
         }
 
         let force_full = self.force_full_flush.load(Ordering::Relaxed);
@@ -1944,6 +2000,14 @@ impl UploadTracker {
             }
         }
 
+        // Once per submission: what the list just failed to send is not tried again here.
+        if !refused.is_empty() {
+            texture_candidates.retain(|entry| match entry {
+                DeferredXboxEntry::Inline(backing, _) => !refused.contains(&Arc::as_ptr(backing)),
+                DeferredXboxEntry::Placed(_) => true,
+            });
+        }
+
         // Pure-CPU Xbox texture preparation across the persistent bounded worker pool when work
         // exceeds the count/byte threshold. Workers perform ZERO host calls; staging, submission,
         // and commit stay strictly on the submit thread in original snapshot order.
@@ -1988,7 +2052,7 @@ impl UploadTracker {
                 crate::frame_cost::Category::TexturePrepare,
                 prepare_candidate,
                 |_| {
-                    PreparedCandidateOutcome::Err(GpuError::InvalidArgument(
+                    PreparedCandidateOutcome::Lost(GpuError::InvalidArgument(
                         "upload prepare job panicked",
                     ))
                 },
@@ -2014,11 +2078,7 @@ impl UploadTracker {
                         accum.skipped_clean = accum.skipped_clean.saturating_add(1);
                     }
                     PreparedCandidateOutcome::NoOp => {}
-                    PreparedCandidateOutcome::Err(err) => {
-                        if accum.first_err.is_none() {
-                            accum.first_err = Some(err);
-                        }
-                    }
+                    PreparedCandidateOutcome::Lost(err) => report_upload_failure(&err),
                 }
             }
             batch.flush(|r| accum.record_chunk(r));
