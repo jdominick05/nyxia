@@ -40,7 +40,7 @@ use super::super::resources::{
     classify_committed_heap_flags, create_committed_buffer_with_guest,
     create_committed_texture_with_guest, d3d12_resource_desc_to_gantry_with_state,
     fail_resource_create, fail_resource_create_host, map_resource_host_error,
-    read_resource_desc_prefix, register_committed_xbox_texture_va, resolve_texture_mip_levels,
+    read_resource_desc_prefix, register_committed_xbox_texture_va,
     validate_committed_heap_properties, validate_committed_resource_shape,
     validate_resource_barrier_layout, with_resolved_mip_levels,
     xbox_committed_texture_layout_and_footprint,
@@ -175,7 +175,7 @@ pub(in crate::device) fn xbox_slot133_dual_depth_uav_desc(
         TextureDesc::texture_2d(rd.width as u32, rd.height, depth_format, usage)
     }
     .with_layers(u32::from(rd.depth_or_array_size).max(1))
-    .with_mips(u32::from(resolve_texture_mip_levels(rd)).max(1))
+    .with_mips(u32::from(rd.resolved_mip_levels()).max(1))
     .in_memory(MemoryClass::Device)
     .starting_in(clamp_dual_depth_initial_state(initial_state));
     Some(Ok(GantryResourceDesc::Texture(tex_desc, depth_format)))

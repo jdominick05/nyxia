@@ -253,11 +253,7 @@ pub(super) fn estimate_d3d12_texture_bytes(desc: &D3D12_RESOURCE_DESC, format: F
     } else {
         u32::from(desc.depth_or_array_size).max(1)
     };
-    let mips = if desc.mip_levels == 0 {
-        32 - width.max(height).max(depth).leading_zeros()
-    } else {
-        u32::from(desc.mip_levels)
-    };
+    let mips = u32::from(desc.resolved_mip_levels());
     let mut tex_desc = match desc.dimension {
         D3D12_RESOURCE_DIMENSION_TEXTURE1D => {
             TextureDesc::texture_1d(width, format, TextureUsage::NONE).with_layers(array_layers)

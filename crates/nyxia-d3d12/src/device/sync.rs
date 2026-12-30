@@ -706,10 +706,7 @@ fn max_valid_mip_count(rd: &D3D12_RESOURCE_DESC) -> u64 {
 }
 
 fn expanded_mip_count(rd: &D3D12_RESOURCE_DESC) -> u64 {
-    if rd.mip_levels != 0 {
-        return u64::from(rd.mip_levels);
-    }
-    max_valid_mip_count(rd)
+    u64::from(rd.resolved_mip_levels())
 }
 
 pub(super) fn estimate_texture_size(rd: &D3D12_RESOURCE_DESC) -> Option<u64> {
@@ -1075,7 +1072,7 @@ pub(super) fn resource_alloc_info_for_desc(
 
     let mut gantry_rd = *rd;
     if gantry_rd.mip_levels == 0 {
-        gantry_rd.mip_levels = expanded_mip_count(rd).min(u64::from(u16::MAX)) as u16;
+        gantry_rd.mip_levels = rd.resolved_mip_levels();
     }
     let host_req = d3d12_resource_desc_to_gantry(&gantry_rd, MemoryClass::Device, 0)
         .ok()
@@ -1324,12 +1321,7 @@ unsafe fn get_copyable_footprints_inner(
     } else {
         1
     };
-    let mip_levels = if rd.mip_levels == 0 {
-        let max_dim = base_w.max(base_h).max(base_d);
-        32 - max_dim.leading_zeros()
-    } else {
-        u32::from(rd.mip_levels)
-    };
+    let mip_levels = u32::from(rd.resolved_mip_levels());
     let array_size = if rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
         1
     } else {

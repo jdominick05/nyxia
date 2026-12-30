@@ -1235,11 +1235,7 @@ pub(super) unsafe extern "win64" fn resource_write_to_subresource(
     } else {
         1
     };
-    let mip_levels = if rd.mip_levels == 0 {
-        32 - base_w.max(base_h).max(base_d).leading_zeros()
-    } else {
-        u32::from(rd.mip_levels)
-    };
+    let mip_levels = u32::from(rd.resolved_mip_levels());
     let array_size = if is_3d {
         1
     } else {

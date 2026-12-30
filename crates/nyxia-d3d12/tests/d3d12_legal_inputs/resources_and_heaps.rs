@@ -8,7 +8,7 @@ use nyxia_d3d12::types::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
     D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_UNKNOWN,
-    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC, d3d12_committed_resource_footprint,
 };
 
 use super::helpers::{GuestDeviceEnv, com_release, resource_get_desc, tex2d_desc1};
@@ -203,4 +203,20 @@ fn create_committed_resource_preserves_heap_flags() {
     }
 
     assert_eq!(env.release_device(), 0);
+}
+
+/// A multisampled texture has one mip level, also when the description says 0, so it takes no
+/// more bytes than with 1.
+#[test]
+fn multisampled_texture_with_zero_mip_levels_counts_one_level() {
+    let mut desc = D3D12_RESOURCE_DESC::texture_2d(DXGI_FORMAT_R8G8B8A8_UNORM, 256, 256, 0);
+    desc.sample_desc.count = 4;
+    let one = d3d12_committed_resource_footprint(&desc).expect("footprint with one level");
+
+    desc.mip_levels = 0;
+    assert_eq!(desc.resolved_mip_levels(), 1);
+    assert_eq!(d3d12_committed_resource_footprint(&desc), Some(one));
+
+    desc.sample_desc.count = 1;
+    assert_eq!(desc.resolved_mip_levels(), 9);
 }

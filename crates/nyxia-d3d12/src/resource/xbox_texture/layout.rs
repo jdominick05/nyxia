@@ -127,11 +127,7 @@ pub(crate) fn compute_xbox_texture_layout(rd: &D3D12_RESOURCE_DESC) -> Option<Xb
     } else {
         u32::from(rd.depth_or_array_size).max(1)
     };
-    let mip_levels = if rd.mip_levels == 0 {
-        32 - base_w.max(base_h).max(base_d).leading_zeros()
-    } else {
-        u32::from(rd.mip_levels)
-    };
+    let mip_levels = u32::from(rd.resolved_mip_levels());
 
     if is_xbox_tiled_layout(rd.layout) {
         let mode = Gfx10SwizzleMode::from_d3d12_layout(rd.layout)?;
