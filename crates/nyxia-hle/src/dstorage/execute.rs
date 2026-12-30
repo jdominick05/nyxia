@@ -6,8 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::bcpack::{BcPackError, BcPackMode, BcPackTableSet, BcPackTables};
 use crate::gamecore::{
-    PhysicalPageIoError, XMEM_PAGE_SIZE_DEFAULT, read_physical_pages, validate_physical_pages,
-    write_physical_pages,
+    PhysicalPageIoError, XMEM_PAGE_SIZE_DEFAULT, read_physical_pages, write_physical_pages,
 };
 use crate::gdk::{E_FAIL, E_INVALIDARG, E_POINTER, S_OK};
 use crate::kernel::{KernelContext, VirtualRangePin};
@@ -372,7 +371,7 @@ fn is_host_range_accessible(addr: usize, len: usize, writable: bool) -> bool {
 ///      (`/proc/self/maps`), failing closed with `Err(E_INVALIDARG)` for unmapped or
 ///      read-only destinations while preserving host-buffer test compatibility.
 /// - When no `KernelContext` is current (host-only unit tests), keeps the untracked fallback.
-fn pin_virtual_buffer(
+pub(super) fn pin_virtual_buffer(
     addr: usize,
     len: usize,
     writable: bool,
@@ -425,108 +424,6 @@ fn pin_virtual_buffer(
         }
     }
     Ok(None)
-}
-
-/// Re-read a live physical-page array at `Submit()` time when the enqueue-time snapshot
-/// contains any PFN touched by `[page_offset .. page_offset + io_len)` that is not currently
-/// live/valid (for example, `0x0` entries populated after `EnqueueRequest()`).
-///
-/// Valid enqueue-time snapshots are never re-read so short-lived stack arrays overwritten or
-/// dropped after `EnqueueRequest()` keep working.
-fn refresh_physical_pages_at_submit(
-    page_array: *const usize,
-    page_offset: usize,
-    byte_len: usize,
-    io_len: usize,
-    pages_slot: &mut Option<Vec<u64>>,
-) {
-    if page_array.is_null() || byte_len == 0 || io_len == 0 {
-        return;
-    }
-    let Some(existing) = pages_slot.as_deref() else {
-        return;
-    };
-    if validate_physical_pages(existing, page_offset, io_len).is_ok() {
-        return;
-    }
-    let Ok(page_offset_u16) = u16::try_from(page_offset) else {
-        return;
-    };
-    let Some(span) = page_offset.checked_add(byte_len) else {
-        return;
-    };
-    let num_pages = span.div_ceil(XMEM_PAGE_SIZE_DEFAULT);
-    let Some(byte_span) = num_pages.checked_mul(std::mem::size_of::<usize>()) else {
-        return;
-    };
-    let addr = page_array as usize;
-    let _pin = if let Some(ctx) = KernelContext::current() {
-        if let Some(pin) = ctx.pin_virtual_range(addr, byte_span) {
-            Some(pin)
-        } else if range_touches_tracked_virtual_allocation(&ctx, addr, byte_span) {
-            // Tracked guest memory that is uncommitted, protected, placeholder, or only
-            // partially tracked: fail closed instead of dereferencing it.
-            return;
-        } else {
-            // Untracked host/test allocation (same trust model as `queue_enqueue_request_xbox`).
-            None
-        }
-    } else {
-        None
-    };
-    if let Ok(refreshed) = snapshot_page_array(page_array, page_offset_u16, byte_len) {
-        *pages_slot = Some(refreshed);
-    }
-}
-
-/// Refresh deferred physical-page arrays for a single Xbox request on the calling thread at
-/// `Submit()` time so asynchronous background workers never dereference potentially short-lived
-/// caller page-array pointers after `Submit()` returns.
-pub(super) fn refresh_request_physical_pages_at_submit(queued: &mut QueuedRequestXbox) {
-    if queued.pages_refreshed || queued.enqueue_error.is_some() {
-        queued.pages_refreshed = true;
-        return;
-    }
-    let opts = queued.req.options;
-    if opts.swizzle_mode() != 0 {
-        queued.pages_refreshed = true;
-        return;
-    }
-    let dst_len = queued.req.destination_size as usize;
-    let src_len = queued.req.source_size as usize;
-    if dst_len > MAX_DSTORAGE_REQUEST_BYTES || src_len > MAX_DSTORAGE_REQUEST_BYTES || dst_len == 0
-    {
-        queued.pages_refreshed = true;
-        return;
-    }
-    let dst_io_len = if opts.zlib_decompress() || opts.bcpack_mode() != 0 {
-        dst_len
-    } else {
-        src_len
-    };
-    if opts.destination_is_physical_pages() {
-        // SAFETY: `destination.pages` is active when `destination_is_physical_pages()` is true.
-        let dst_array = unsafe { queued.req.destination.pages.destination_page_array };
-        refresh_physical_pages_at_submit(
-            dst_array,
-            queued.dst_page_offset,
-            dst_len,
-            dst_io_len,
-            &mut queued.dst_pages,
-        );
-    }
-    if opts.source_is_physical_pages() {
-        // SAFETY: `source.pages` is active when `source_is_physical_pages()` is true.
-        let src_array = unsafe { queued.req.source.pages.source_page_array };
-        refresh_physical_pages_at_submit(
-            src_array,
-            queued.src_page_offset,
-            src_len,
-            src_len,
-            &mut queued.src_pages,
-        );
-    }
-    queued.pages_refreshed = true;
 }
 
 /// Maximum per-buffer capacity retained in thread-local DirectStorage scratch
@@ -821,36 +718,7 @@ pub(super) fn execute_request_xbox(
 
     let dst_is_phys = opts.destination_is_physical_pages();
     let src_is_phys = opts.source_is_physical_pages();
-    if !queued.pages_refreshed {
-        let dst_io_len = if opts.zlib_decompress() || bcpack_mode.is_some() {
-            dst_len
-        } else {
-            src_len
-        };
-        if dst_is_phys {
-            // SAFETY: `destination.pages` is active when `dst_is_phys` is true.
-            let dst_array = unsafe { queued.req.destination.pages.destination_page_array };
-            refresh_physical_pages_at_submit(
-                dst_array,
-                queued.dst_page_offset,
-                dst_len,
-                dst_io_len,
-                &mut queued.dst_pages,
-            );
-        }
-        if src_is_phys {
-            // SAFETY: `source.pages` is active when `src_is_phys` is true.
-            let src_array = unsafe { queued.req.source.pages.source_page_array };
-            refresh_physical_pages_at_submit(
-                src_array,
-                queued.src_page_offset,
-                src_len,
-                src_len,
-                &mut queued.src_pages,
-            );
-        }
-        queued.pages_refreshed = true;
-    }
+    super::page_lists::take_for_request(queued);
 
     if let Some(mode) = bcpack_mode {
         let Some(table_set) = queued.bcpack_tables.as_deref() else {
