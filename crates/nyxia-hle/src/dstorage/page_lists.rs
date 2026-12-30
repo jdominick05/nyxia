@@ -25,8 +25,6 @@ pub struct DStoragePageListCounts {
     pub source_kept_copy: u64,
     /// Lists that a later request of the same `Submit` found holding other numbers.
     pub shared: u64,
-    /// Destination lists that changed between `Submit` and the write.
-    pub changed_after_submit: u64,
 }
 
 impl DStoragePageListCounts {
@@ -45,9 +43,6 @@ impl DStoragePageListCounts {
                 .source_kept_copy
                 .saturating_sub(before.source_kept_copy),
             shared: self.shared.saturating_sub(before.shared),
-            changed_after_submit: self
-                .changed_after_submit
-                .saturating_sub(before.changed_after_submit),
         }
     }
 
@@ -57,13 +52,12 @@ impl DStoragePageListCounts {
             return String::new();
         }
         format!(
-            " page_lists(replaced={}/{}, kept_copy={}/{}, shared={}, changed_after_submit={})",
+            " page_lists(replaced={}/{}, kept_copy={}/{}, shared={})",
             self.destination_replaced,
             self.source_replaced,
             self.destination_kept_copy,
             self.source_kept_copy,
             self.shared,
-            self.changed_after_submit,
         )
     }
 }
@@ -73,7 +67,6 @@ static SOURCE_REPLACED: AtomicU64 = AtomicU64::new(0);
 static DESTINATION_KEPT_COPY: AtomicU64 = AtomicU64::new(0);
 static SOURCE_KEPT_COPY: AtomicU64 = AtomicU64::new(0);
 static SHARED: AtomicU64 = AtomicU64::new(0);
-static CHANGED_AFTER_SUBMIT: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn counts() -> DStoragePageListCounts {
     DStoragePageListCounts {
@@ -82,7 +75,6 @@ pub(super) fn counts() -> DStoragePageListCounts {
         destination_kept_copy: DESTINATION_KEPT_COPY.load(Ordering::Relaxed),
         source_kept_copy: SOURCE_KEPT_COPY.load(Ordering::Relaxed),
         shared: SHARED.load(Ordering::Relaxed),
-        changed_after_submit: CHANGED_AFTER_SUBMIT.load(Ordering::Relaxed),
     }
 }
 
@@ -153,31 +145,37 @@ fn lists(queued: &QueuedRequestXbox) -> (Option<List>, Option<List>) {
     (destination, source)
 }
 
-/// Per list address: the copy of the nearest later request, and whether the list had already been
-/// refilled after that one.
-type LaterCopies<'a> = HashMap<usize, (&'a [u64], bool)>;
+/// Per address of a list entry: the number that the nearest later request copied from it, and
+/// whether the entry had already been refilled after that one. Lists of different lengths, and
+/// lists that start inside one another, meet at the entries they have in common.
+type LaterEntries = HashMap<usize, (u64, bool)>;
 
-/// Whether `list` was refilled after `copy` was taken from it, seen from the later requests.
-fn refilled<'a>(later: &mut LaterCopies<'a>, list: Option<List>, copy: Option<&'a [u64]>) -> bool {
+/// Whether an entry of `list` was refilled after `copy` was taken from it, seen from the later
+/// requests.
+fn refilled(later: &mut LaterEntries, list: Option<List>, copy: Option<&[u64]>) -> bool {
     let (Some(list), Some(copy)) = (list, copy) else {
         return false;
     };
     if list.address.is_null() {
         return false;
     }
-    let address = list.address as usize;
-    let was = later
-        .get(&address)
-        .is_some_and(|&(other, already)| already || copy.iter().zip(other).any(|(a, b)| a != b));
-    later.insert(address, (copy, was));
-    was
+    let mut any = false;
+    for (i, &number) in copy.iter().enumerate() {
+        let entry = list.address.wrapping_add(i) as usize;
+        let was = later
+            .get(&entry)
+            .is_some_and(|&(other, already)| already || other != number);
+        later.insert(entry, (number, was));
+        any |= was;
+    }
+    any
 }
 
-/// Find the lists that the caller refilled for a later request before this `Submit`: the same
-/// address, other numbers at enqueue. What such a list holds now is the later request's.
+/// Find the lists that the caller refilled for a later request before this `Submit`: an entry in
+/// common, with another number at enqueue. What such a list holds now is the later request's.
 fn shared_lists(ops: &[QueuedOp]) -> Vec<Shared> {
     let mut shared = vec![Shared::default(); ops.len()];
-    let mut later = LaterCopies::new();
+    let mut later = LaterEntries::new();
     for (i, op) in ops.iter().enumerate().rev() {
         let QueuedOp::RequestXbox(queued) = op else {
             continue;
@@ -191,15 +189,28 @@ fn shared_lists(ops: &[QueuedOp]) -> Vec<Shared> {
     shared
 }
 
+/// Whether [`pin_virtual_buffer`] asks the operating system about memory that is no tracked guest
+/// allocation. Elsewhere it lets such an address pass unseen.
+const UNTRACKED_IS_CHECKED: bool = cfg!(any(
+    all(windows, target_arch = "x86_64"),
+    target_os = "linux"
+));
+
 /// The numbers at `list` as they stand, or `None` when the memory is gone or cannot be read.
-fn read(list: &List) -> Option<Vec<u64>> {
+///
+/// The caller may have given the list up after enqueue. So with a usable copy at hand, memory that
+/// nothing vouches for is not read.
+fn read(list: &List, copy_usable: bool) -> Option<Vec<u64>> {
     let offset = u16::try_from(list.page_offset).ok()?;
     let pages = list
         .page_offset
         .checked_add(list.byte_len)?
         .div_ceil(XMEM_PAGE_SIZE_DEFAULT);
     let bytes = pages.checked_mul(std::mem::size_of::<usize>())?;
-    let _pin = pin_virtual_buffer(list.address as usize, bytes, false).ok()?;
+    let pin = pin_virtual_buffer(list.address as usize, bytes, false).ok()?;
+    if pin.is_none() && copy_usable && !UNTRACKED_IS_CHECKED && KernelContext::current().is_some() {
+        return None;
+    }
     snapshot_page_array(list.address, offset, list.byte_len).ok()
 }
 
@@ -237,11 +248,11 @@ fn take(list: Option<List>, copy: &mut Option<Vec<u64>>, shared: bool, role: &Ro
     }
     let usable =
         |pages: &[u64]| validate_physical_pages(pages, list.page_offset, list.io_len).is_ok();
-    let now = read(&list);
+    let old_usable = usable(old);
+    let now = read(&list, old_usable);
     if now.as_deref() == Some(old) {
         return;
     }
-    let old_usable = usable(old);
     match now {
         // A copy that cannot be used is never worth keeping: this is the list that the caller
         // fills after enqueue, and a failure then names what the list holds.
@@ -283,33 +294,5 @@ pub(super) fn take_at_submit(ops: &mut [QueuedOp]) {
         if let QueuedOp::RequestXbox(queued) = op {
             take_for(queued, shared);
         }
-    }
-}
-
-/// Count a destination list that no longer says what was written by it. Only tracked guest memory
-/// is read here: the caller may have given up the list once `Submit` returned.
-pub(super) fn note_after_write(queued: &QueuedRequestXbox) {
-    if queued.enqueue_error.is_some() || !queued.req.options.destination_is_physical_pages() {
-        return;
-    }
-    let Some(taken) = queued.dst_pages.as_deref() else {
-        return;
-    };
-    // SAFETY: `destination.pages` is active when `destination_is_physical_pages()` is true.
-    let array = unsafe { queued.req.destination.pages.destination_page_array };
-    let Some(_pin) = KernelContext::current()
-        .and_then(|c| c.pin_virtual_range(array as usize, std::mem::size_of_val(taken)))
-    else {
-        return;
-    };
-    let changed = taken.iter().enumerate().any(|(i, &then)| {
-        // SAFETY: the pin holds `taken.len()` entries from `array` readable.
-        unsafe { std::ptr::read_unaligned(array.add(i)) as u64 != then }
-    });
-    if changed {
-        count(
-            &CHANGED_AFTER_SUBMIT,
-            "changed between Submit and the write",
-        );
     }
 }

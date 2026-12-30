@@ -73,7 +73,6 @@ pub(super) fn execute_segment_request(
         }
         SegmentRequest::Xbox(mut req) => {
             let res = execute_request_xbox(&mut req, scratch);
-            super::page_lists::note_after_write(&req);
             SegmentOutcome::Xbox { req, res }
         }
     }

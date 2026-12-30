@@ -1,7 +1,7 @@
 //! Which page numbers are used when a list changes after `EnqueueRequest`.
 
 use super::*;
-use crate::kernel::{MEM_COMMIT, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE};
+use crate::kernel::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE};
 
 const PAGE: usize = 64 * 1024;
 const LEN: usize = 256;
@@ -180,7 +180,7 @@ fn a_list_refilled_before_submit_gives_each_request_its_own_pages() {
 }
 
 #[test]
-fn a_change_between_submit_and_the_write_is_counted_and_not_followed() {
+fn a_change_between_submit_and_the_write_is_not_followed() {
     let _lock = lock_and_reset_telemetry_for_test();
     let (ctx, temp_dir, file) = make_test_kernel_and_file("page-list-late", b"x");
     let _guard = KernelContext::enter(&ctx);
@@ -197,7 +197,6 @@ fn a_change_between_submit_and_the_write_is_counted_and_not_followed() {
         S_OK,
         Some(Box::new(move |_| set(array as *mut usize, 0, late))),
     );
-    let before = counts();
     // SAFETY: live test objects and request.
     unsafe {
         queue_enqueue_signal(queue, fence, 1);
@@ -206,11 +205,73 @@ fn a_change_between_submit_and_the_write_is_counted_and_not_followed() {
     finish(queue, status, 0);
     assert!(holds(taken, 9));
     assert!(holds(late, 0xCC));
-    assert!(counts().since(&before).changed_after_submit >= 1);
     // SAFETY: the last references to the test objects.
     unsafe {
         assert_eq!(mock_fence_release(fence), 0);
         assert_eq!(file_release(file), 0);
     }
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+/// Enqueue one request per list, each from its own source byte, then submit them together.
+fn write_lists(at: *mut usize, lists: &[(usize, &[usize])]) {
+    let queue = make_test_queue(QueueFlavor::Xbox);
+    let status = make_test_status_array(4);
+    let sources: Vec<Vec<u8>> = (0u8..)
+        .zip(lists)
+        .map(|(i, (_, list))| vec![0x10 + i; (list.len() - 1) * PAGE + LEN])
+        .collect();
+    for ((start, list), source) in lists.iter().zip(&sources) {
+        for (i, &page) in list.iter().enumerate() {
+            set(at, start + i, page);
+        }
+        // SAFETY: live queue and request; `at` holds every list from its start.
+        unsafe { queue_enqueue_request_xbox(queue, &request(at.add(*start), source)) };
+    }
+    finish(queue, status, 0);
+}
+
+#[test]
+fn a_shorter_list_between_two_does_not_hide_the_refill() {
+    let _lock = lock_and_reset_telemetry_for_test();
+    let [same, first, last] = pages();
+    let mut list = [0usize; 2];
+    write_lists(
+        list.as_mut_ptr(),
+        &[(0, &[same, first]), (0, &[same]), (0, &[same, last])],
+    );
+    assert!(holds(first, 0x10));
+    assert!(holds(last, 0x12));
+}
+
+#[test]
+fn a_list_inside_another_counts_as_its_refill() {
+    let _lock = lock_and_reset_telemetry_for_test();
+    let [same, first, last] = pages();
+    let mut list = [0usize; 2];
+    write_lists(list.as_mut_ptr(), &[(0, &[same, first]), (1, &[last])]);
+    assert!(holds(first, 0x10));
+    assert!(holds(last, 0x11));
+}
+
+#[test]
+fn a_list_freed_before_submit_leaves_the_copy() {
+    let _lock = lock_and_reset_telemetry_for_test();
+    let (ctx, temp_dir, file) = make_test_kernel_and_file("page-list-freed", b"x");
+    let _guard = KernelContext::enter(&ctx);
+    let [page] = pages();
+    let source = [3u8; LEN];
+    let array = ctx.virtual_alloc(0, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    assert_ne!(array, 0);
+    set(array as *mut usize, 0, page);
+    let queue = make_test_queue(QueueFlavor::Xbox);
+    let status = make_test_status_array(4);
+    // SAFETY: live queue and request.
+    unsafe { queue_enqueue_request_xbox(queue, &request(array as *const usize, &source)) };
+    assert!(ctx.virtual_free(array, 0, MEM_RELEASE));
+    finish(queue, status, 0);
+    assert!(holds(page, 3));
+    // SAFETY: the last reference to the test file object.
+    assert_eq!(unsafe { file_release(file) }, 0);
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
