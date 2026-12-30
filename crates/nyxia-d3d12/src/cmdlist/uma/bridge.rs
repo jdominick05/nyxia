@@ -77,17 +77,23 @@ impl UmaAutoImporter {
         self.longer(va, wanted, held)
     }
 
-    /// The first window over `va`, if it ends with fewer than `least` bytes behind it, or if it
-    /// does not end `found` bytes behind it, where a lookup found that many in an import. No
-    /// other first window can be made there, so what was found otherwise is a copy.
-    pub(crate) fn cut_window(&self, va: u64, least: u64, found: Option<u64>) -> Option<Found> {
+    /// The first window over `va`, if it ends with fewer than `least` bytes behind it, or if a
+    /// lookup found another import's buffer there. No other first window can be made there, so
+    /// that other one is a copy. `found` is the buffer of the lookup and its bytes behind `va`.
+    pub(crate) fn cut_window(
+        &self,
+        va: u64,
+        least: u64,
+        found: Option<(BufferId, u64)>,
+    ) -> Option<Found> {
         let va = match self.resolve_backing_alias(va, 1) {
             BackingAlias::ContiguousBacking { backing_va } => backing_va,
             BackingAlias::NotAliased => va,
             BackingAlias::NonContiguousOrUnmapped => return None,
         };
         let end = self.active_host_imports.end_at_or_below(va)?;
-        if end <= va || (end - va >= least && found.is_none_or(|rem| rem == end - va)) {
+        // What ends where the window ends is the window, and needs no lock to be told apart.
+        if end <= va || (end - va >= least && found.is_none_or(|(_, rem)| rem == end - va)) {
             return None;
         }
         let state = self
@@ -97,6 +103,10 @@ impl UmaAutoImporter {
         let slab = state.slabs.iter().rev().find(|slab| {
             !slab.range_guard.is_further() && va >= slab.base && va - slab.base < slab.size
         })?;
+        // Through a page mapping, the window's own buffer is found to end with the mapping.
+        if end - va >= least && found.is_some_and(|(buffer, _)| buffer == slab.buf_id) {
+            return None;
+        }
         let offset = va - slab.base;
         let address = self.host.buffer_address(slab.buf_id).ok()?;
         (address != 0).then(|| {

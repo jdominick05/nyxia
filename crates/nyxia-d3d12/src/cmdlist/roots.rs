@@ -990,10 +990,9 @@ fn record_root_descriptor(
             .and_then(|importer| {
                 // What a UAV found in an import, which may be a copy.
                 let imported = found.filter(|&(_, _, _, imported, rebar)| imported && !rebar);
-                let rem = imported.map(|(_, _, rem, _, _)| rem);
-                importer.cut_window(gpu_va, ROOT_DESC_MIN_SPAN, rem)
-            })
-        {
+                let found = imported.map(|(buffer, _, rem, _, _)| (buffer, rem));
+                importer.cut_window(gpu_va, ROOT_DESC_MIN_SPAN, found)
+            }) {
             Some(short) => {
                 let longer = reach_further(obj, gpu_va, whole_placed, short);
                 // With no further window a UAV keeps its own: a copy would take the GPU's
