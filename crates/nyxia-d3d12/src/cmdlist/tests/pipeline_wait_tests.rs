@@ -1564,8 +1564,9 @@ fn topology_override_draw_past_limit_skips_in_ledger_and_opens_no_empty_pass() {
             let rec = list.state.recording.lock().unwrap();
             assert!(!rec.in_pass, "{label}: must not leave a render pass open");
             assert!(
-                !rec.replay_ops
+                !rec.segments
                     .iter()
+                    .flat_map(|segment| &segment.replay_ops)
                     .any(|op| matches!(op, ReplayOp::BeginRenderPass { .. })),
                 "{label}: must not open an empty render pass"
             );
