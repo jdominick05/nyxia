@@ -205,6 +205,8 @@ pub(crate) struct XboxTextureGuestBacking {
     checked_in: AtomicU64,
     /// Another reference came in that window; the next submission compares once more.
     recheck_queued: AtomicBool,
+    /// Shaders or passes can write the host texture.
+    gpu_writable: AtomicBool,
     /// Its guest range was not readable when the descriptor was written, and has not been read
     /// since.
     unreadable_since_creation: AtomicBool,
@@ -275,6 +277,7 @@ impl XboxTextureGuestBacking {
             spare: Mutex::new(None),
             checked_in: AtomicU64::new(u64::MAX),
             recheck_queued: AtomicBool::new(false),
+            gpu_writable: AtomicBool::new(false),
             unreadable_since_creation: AtomicBool::new(false),
             first_upload: AtomicU8::new(FIRST_UPLOAD_NONE),
             telemetry: None,
@@ -318,6 +321,18 @@ impl XboxTextureGuestBacking {
             telemetry.record_reupload_failed();
         }
         report_upload_failure(error);
+    }
+
+    pub(crate) fn mark_gpu_writable(&self) {
+        self.gpu_writable.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn gpu_writable(&self) -> bool {
+        self.gpu_writable.load(Ordering::Acquire)
+    }
+
+    pub(super) fn never_uploaded(&self) -> bool {
+        self.upload_count.load(Ordering::Acquire) == 0
     }
 
     /// Like [`Self::queue_recheck`], for an upload that a shortage refused.

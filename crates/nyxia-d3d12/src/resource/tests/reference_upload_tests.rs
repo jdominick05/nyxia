@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use gantry_host_api::mock::MockHost;
 use gantry_host_api::resource::{Format, ResourceState, TextureDesc, TextureUsage};
-use gantry_host_api::{CommandListId, HostGpu, TextureId};
+use gantry_host_api::{CommandListId, GpuError, HostGpu, TextureId};
 
 use super::{RecordingHost, RecordingState};
 use crate::cmdlist::{BufferAddressRegistry, new_command_list};
@@ -282,6 +282,80 @@ fn a_tracked_texture_that_cannot_be_staged_stays_dirty() {
     scene.tracker.flush_all_mapped().unwrap();
     assert_eq!(scene.submissions(), 1);
     scene.assert_nothing_left();
+}
+
+#[test]
+fn a_refused_linear_texture_is_tried_once_in_each_submission() {
+    let mut scene = scene_without_staging(Kind::Linear, 1);
+    let backing = Arc::clone(&scene.textures[0].backing);
+    // As the cache queues a new read-only linear texture: it is tracked at once.
+    scene
+        .tracker
+        .queue_first_upload(&scene.host, &backing, true, true);
+
+    for submit in 1..=3 {
+        scene.tracker.flush_all_mapped().unwrap();
+        assert_eq!(scene.telemetry.snapshot().reupload_failed, submit);
+    }
+    scene.state.lock().unwrap().out_of_memory = false;
+    scene.tracker.flush_all_mapped().unwrap();
+    assert_eq!(scene.submissions(), 1);
+    scene.assert_nothing_left();
+
+    // A later change of a tracked texture that is referred to again: also once.
+    scene.textures[0].guest[0] = 7;
+    assert!(scene.tracker.upload_on_reference(&scene.host, &backing) > 0);
+    scene.state.lock().unwrap().lists_out_of_memory = true;
+    scene.tracker.flush_all_mapped().unwrap();
+    assert_eq!(scene.telemetry.snapshot().reupload_failed, 4);
+}
+
+#[test]
+fn a_refused_first_upload_of_a_writable_texture_is_never_sent_later() {
+    for kind in KINDS {
+        let mut scene = scene_without_staging(kind, 1);
+        let backing = Arc::clone(&scene.textures[0].backing);
+        scene
+            .tracker
+            .queue_first_upload(&scene.host, &backing, false, kind == Kind::Linear);
+        // The title's submission goes on, and may write the texture.
+        execute_title_list(&scene.host, &scene.tracker, D3D12_COMMAND_LIST_TYPE_DIRECT);
+
+        scene.state.lock().unwrap().out_of_memory = false;
+        execute_title_list(&scene.host, &scene.tracker, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        assert_eq!(scene.tracker.upload_on_reference(&scene.host, &backing), 0);
+        execute_title_list(&scene.host, &scene.tracker, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        assert!(
+            scene.state.lock().unwrap().texture_copies.is_empty(),
+            "{kind:?}"
+        );
+
+        // What the title writes afterwards is still sent.
+        scene.textures[0].guest.fill(2);
+        assert!(
+            scene.tracker.upload_on_reference(&scene.host, &backing) > 0,
+            "{kind:?}"
+        );
+        scene.tracker.flush_all_mapped().unwrap();
+        assert!(
+            !scene.state.lock().unwrap().texture_copies.is_empty(),
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn a_device_lost_during_a_first_upload_fails_the_flush() {
+    let scene = scene_without_staging(Kind::Hashed, 1);
+    scene
+        .tracker
+        .queue_first_upload(&scene.host, &scene.textures[0].backing, true, false);
+    {
+        let mut st = scene.state.lock().unwrap();
+        st.out_of_memory = false;
+        st.fail_next_submit = true;
+    }
+    assert_eq!(scene.tracker.flush_all_mapped(), Err(GpuError::DeviceLost));
 }
 
 /// Wait up to five seconds for `done`.

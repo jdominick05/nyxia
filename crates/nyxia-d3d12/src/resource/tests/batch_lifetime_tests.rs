@@ -415,6 +415,46 @@ fn submit_refused_for_one_gone_texture_retries_surviving_members_once() {
 }
 
 #[test]
+fn a_member_found_gone_is_counted_once_and_not_retried() {
+    let state = Arc::new(Mutex::new(RecordingState::default()));
+    let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+    let reaper = Arc::new(XboxTextureStagingReaper::new_shared(Some(Arc::downgrade(
+        &host,
+    ))));
+    let telemetry = Arc::new(crate::trace::InlineTextureResidencyTelemetry::new());
+    let mut gone = make_linear_texture(&host, &reaper, 0x11);
+    let mut kept = make_linear_texture(&host, &reaper, 0x22);
+    for fixture in [&mut gone, &mut kept] {
+        let backing = Arc::into_inner(std::mem::replace(
+            &mut fixture.backing,
+            make_linear_texture(&host, &reaper, 0).backing,
+        ))
+        .expect("sole owner");
+        fixture.backing = Arc::new(backing.with_telemetry(Arc::clone(&telemetry)));
+    }
+    let uploads = [&gone, &kept].map(|fixture| {
+        fixture
+            .backing
+            .prepare_dirty_upload(&host, true, None)
+            .unwrap()
+            .unwrap()
+    });
+
+    host.destroy_texture(gone.id);
+    state.lock().unwrap().lists_out_of_memory = true;
+    let mut batch = TextureUploadBatch::new(BATCH_STAGING_CHUNK_BYTES);
+    for upload in uploads {
+        batch.push(upload, |_| {});
+    }
+    batch.flush(|r| assert_eq!(r, Ok((0, 0, 0))));
+
+    assert_eq!(telemetry.snapshot().reupload_failed, 2);
+    let refused = batch.take_refused();
+    assert_eq!(refused.len(), 1);
+    assert!(Arc::ptr_eq(&refused[0], &kept.backing));
+}
+
+#[test]
 fn submit_refused_retries_at_most_once_and_destroys_staging_buffer() {
     let state = Arc::new(Mutex::new(RecordingState::default()));
     let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
