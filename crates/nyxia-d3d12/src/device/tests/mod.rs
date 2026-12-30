@@ -1150,6 +1150,11 @@ fn injected_registry_id_exhaustion_and_overlap_cleanup_destroy_host_once() {
 
 #[test]
 fn gpu_execution_milestones_record_all_call_sites_end_to_end() {
+    // The counters are the process's, and any test that submits a list moves them.
+    let name = "gpu_execution_milestones_record_all_call_sites_end_to_end";
+    if ran_alone(&format!("{}::{name}", module_path!())) {
+        return;
+    }
     use std::sync::atomic::AtomicBool;
 
     use crate::com::{IID_ID3D12PIPELINE_STATE, IID_IDXGI_SWAP_CHAIN3};
@@ -1987,6 +1992,31 @@ fn graphics_pso_post_compile_validation_failures_build_diag_events_and_return_in
 }
 
 pub(crate) static GPU_MILESTONE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// Run the test at `path`, its module path and name, alone in a process of its own, and say so; in
+/// that process this returns `false` and the test goes on.
+///
+/// For a test that looks at state of the whole process, which the tests running beside it change.
+pub(crate) fn ran_alone(path: &str) -> bool {
+    const ALONE: &str = "NYXIA_TEST_ALONE";
+    if std::env::var_os(ALONE).is_some() {
+        return false;
+    }
+    // The test binary names tests without the crate.
+    let name = path.split_once("::").map_or(path, |(_, name)| name);
+    let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args(["--exact", name, "--test-threads=1"])
+        .env(ALONE, "1")
+        .output()
+        .expect("run the test alone");
+    let text = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success() && text.contains("1 passed"),
+        "{text}{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    true
+}
 
 #[test]
 fn frame_pipeline_token_skips_zero_on_wrap() {
