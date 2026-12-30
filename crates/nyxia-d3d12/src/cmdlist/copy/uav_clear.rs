@@ -152,33 +152,31 @@ unsafe fn record_clear_uav(
                 Some(Ok(h)) => h,
                 Some(Err(())) => {
                     drop(rec);
-                    let mut out = None;
-                    for _ in 0..3 {
-                        if !matches!(
-                            res.state.inner.resolve_buffer_handle(op),
-                            BufferHandleResolution::Ready(_)
-                        ) {
-                            return;
+                    let (again, found) = 'found: {
+                        for _ in 0..3 {
+                            if !matches!(
+                                res.state.inner.resolve_buffer_handle(op),
+                                BufferHandleResolution::Ready(_)
+                            ) {
+                                return;
+                            }
+                            let mut again = obj
+                                .state
+                                .recording
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner());
+                            if again.closed || again.list_type == D3D12_COMMAND_LIST_TYPE_COPY {
+                                return;
+                            }
+                            again.ensure_recording_epoch();
+                            if let Some(Ok(h)) = res.state.inner.try_buffer_handle_fast() {
+                                break 'found (again, h);
+                            }
                         }
-                        rec = obj
-                            .state
-                            .recording
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner());
-                        if rec.closed || rec.list_type == D3D12_COMMAND_LIST_TYPE_COPY {
-                            return;
-                        }
-                        rec.ensure_recording_epoch();
-                        if let Some(Ok(h)) = res.state.inner.try_buffer_handle_fast() {
-                            out = Some(h);
-                            break;
-                        }
-                        drop(rec);
-                    }
-                    let Some(h) = out else {
                         return;
                     };
-                    h
+                    rec = again;
+                    found
                 }
                 None => return,
             };

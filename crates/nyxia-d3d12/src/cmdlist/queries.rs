@@ -194,50 +194,41 @@ pub(super) unsafe extern "win64" fn cmd_resolve_query_data(
             Some(Ok(h)) => h,
             Some(Err(())) => {
                 drop(rec);
-                let mut out = None;
-                for _ in 0..3 {
-                    match inner.resolve_buffer_handle("ResolveQueryData") {
-                        BufferHandleResolution::Ready(_) => {}
-                        BufferHandleResolution::NotBuffer => {
+                let (again, found) = 'found: {
+                    for _ in 0..3 {
+                        let refused = match inner.resolve_buffer_handle("ResolveQueryData") {
+                            BufferHandleResolution::Ready(_) => None,
+                            BufferHandleResolution::NotBuffer => Some("destination_not_buffer"),
+                            BufferHandleResolution::Refused(reason) => Some(reason.as_str()),
+                        };
+                        if let Some(reason) = refused {
+                            trace_cmdlist_query("ResolveQueryData", ty, num_queries, reason);
+                            return;
+                        }
+                        let mut again = obj
+                            .state
+                            .recording
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        if again.closed {
                             trace_cmdlist_query(
                                 "ResolveQueryData",
                                 ty,
                                 num_queries,
-                                "destination_not_buffer",
+                                "closed_cmdlist",
                             );
                             return;
                         }
-                        BufferHandleResolution::Refused(reason) => {
-                            trace_cmdlist_query(
-                                "ResolveQueryData",
-                                ty,
-                                num_queries,
-                                reason.as_str(),
-                            );
-                            return;
+                        again.ensure_recording_epoch();
+                        if let Some(Ok(h)) = inner.try_buffer_handle_fast() {
+                            break 'found (again, h);
                         }
                     }
-                    rec = obj
-                        .state
-                        .recording
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner());
-                    if rec.closed {
-                        trace_cmdlist_query("ResolveQueryData", ty, num_queries, "closed_cmdlist");
-                        return;
-                    }
-                    rec.ensure_recording_epoch();
-                    if let Some(Ok(h)) = inner.try_buffer_handle_fast() {
-                        out = Some(h);
-                        break;
-                    }
-                    drop(rec);
-                }
-                let Some(h) = out else {
                     trace_cmdlist_query("ResolveQueryData", ty, num_queries, "destination_evicted");
                     return;
                 };
-                h
+                rec = again;
+                found
             }
             None => {
                 trace_cmdlist_query("ResolveQueryData", ty, num_queries, "destination_not_buffer");
