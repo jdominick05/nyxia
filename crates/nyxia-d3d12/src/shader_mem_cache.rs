@@ -1965,7 +1965,6 @@ mod tests {
     fn single_flight_leader_panic_unblocks_waiters_without_poisoning_cache() {
         use std::sync::mpsc;
         use std::thread;
-        use std::time::Duration;
 
         let cache = Arc::new(ShaderCache::new());
         let blob = synthetic_spirv_bytes();
@@ -2003,7 +2002,15 @@ mod tests {
             )
         });
 
-        thread::sleep(Duration::from_millis(25));
+        // The map and the leader hold the slot, and the waiter once it has found it there.
+        nyxia_os::test_wait::wait_until(
+            nyxia_os::test_wait::DEFAULT_TIMEOUT,
+            "the waiter finds the leader's slot",
+            || {
+                let in_flight = cache.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                in_flight.values().any(|slot| Arc::strong_count(slot) >= 3)
+            },
+        );
         go_panic_tx.send(()).unwrap();
 
         assert!(leader.join().is_err());

@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
+use std::sync::Mutex;
 
 #[cfg(doc)]
 use gantry_host_api::HostGpu;
@@ -8,9 +9,14 @@ use gantry_host_api::{
     BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, FenceId, GraphicsPipelineId,
     HeapId, RootSignatureId, TextureId, TextureViewId,
 };
+use rustc_hash::FxBuildHasher;
 
 #[cfg(doc)]
 use super::SessionHostGpu;
+use super::revocable::CachePadded;
+
+pub(super) type FastMap<K, V> = HashMap<K, V, FxBuildHasher>;
+pub(super) type FastSet<K> = HashSet<K, FxBuildHasher>;
 
 /// Live, peak, and cumulative lifecycle counters for a single host resource kind.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -100,34 +106,106 @@ pub(super) enum BufferResidencyKind {
 }
 
 #[derive(Default)]
-pub(super) struct ResourceTracker {
-    pub(super) buffers: HashMap<BufferId, (u64, BufferResidencyKind)>,
-    pub(super) textures: HashMap<TextureId, u64>,
-    pub(super) texture_views: HashSet<TextureViewId>,
-    image_view_textures: HashMap<TextureViewId, TextureId>,
-    image_views_by_texture: HashMap<TextureId, HashSet<TextureViewId>>,
-    pub(super) command_lists: HashSet<CommandListId>,
-    pub(super) graphics_pipelines: HashSet<GraphicsPipelineId>,
-    pub(super) compute_pipelines: HashSet<ComputePipelineId>,
-    pub(super) heaps: HashMap<HeapId, u64>,
-    pub(super) descriptor_heaps: HashMap<DescriptorHeapId, u64>,
-    pub(super) fences: HashSet<FenceId>,
-    pub(super) root_signatures: HashSet<RootSignatureId>,
-    pub(super) stats: SessionHostResourceStats,
+struct BufferTracker {
+    buffers: FastMap<BufferId, (u64, BufferResidencyKind)>,
+    counter: ResourceCounterSnapshot,
+    live_bytes: u64,
+    peak_bytes: u64,
+    imported_live_count: u64,
+    imported_live_bytes: u64,
+    allocated_live_count: u64,
+    allocated_live_bytes: u64,
 }
 
-impl ResourceTracker {
-    pub(super) fn insert_image_view(&mut self, texture: TextureId, view: TextureViewId) {
+impl BufferTracker {
+    fn insert(&mut self, id: BufferId, bytes: u64, kind: BufferResidencyKind) {
+        if let Some((prev_bytes, prev_kind)) = self.buffers.insert(id, (bytes, kind)) {
+            self.live_bytes = self
+                .live_bytes
+                .saturating_sub(prev_bytes)
+                .saturating_add(bytes);
+            match prev_kind {
+                BufferResidencyKind::ImportedHost => {
+                    self.imported_live_count = self.imported_live_count.saturating_sub(1);
+                    self.imported_live_bytes = self.imported_live_bytes.saturating_sub(prev_bytes);
+                }
+                BufferResidencyKind::Allocated => {
+                    self.allocated_live_count = self.allocated_live_count.saturating_sub(1);
+                    self.allocated_live_bytes =
+                        self.allocated_live_bytes.saturating_sub(prev_bytes);
+                }
+                BufferResidencyKind::Placed => {}
+            }
+        } else {
+            self.counter.created = self.counter.created.saturating_add(1);
+            self.live_bytes = self.live_bytes.saturating_add(bytes);
+        }
+        match kind {
+            BufferResidencyKind::ImportedHost => {
+                self.imported_live_count = self.imported_live_count.saturating_add(1);
+                self.imported_live_bytes = self.imported_live_bytes.saturating_add(bytes);
+            }
+            BufferResidencyKind::Allocated => {
+                self.allocated_live_count = self.allocated_live_count.saturating_add(1);
+                self.allocated_live_bytes = self.allocated_live_bytes.saturating_add(bytes);
+            }
+            BufferResidencyKind::Placed => {}
+        }
+        self.counter.live = self.buffers.len() as u64;
+        if self.counter.live > self.counter.peak {
+            self.counter.peak = self.counter.live;
+        }
+        if self.live_bytes > self.peak_bytes {
+            self.peak_bytes = self.live_bytes;
+        }
+    }
+
+    fn remove(&mut self, id: BufferId) {
+        if let Some((prev_bytes, prev_kind)) = self.buffers.remove(&id) {
+            self.counter.destroyed = self.counter.destroyed.saturating_add(1);
+            self.live_bytes = self.live_bytes.saturating_sub(prev_bytes);
+            match prev_kind {
+                BufferResidencyKind::ImportedHost => {
+                    self.imported_live_count = self.imported_live_count.saturating_sub(1);
+                    self.imported_live_bytes = self.imported_live_bytes.saturating_sub(prev_bytes);
+                }
+                BufferResidencyKind::Allocated => {
+                    self.allocated_live_count = self.allocated_live_count.saturating_sub(1);
+                    self.allocated_live_bytes =
+                        self.allocated_live_bytes.saturating_sub(prev_bytes);
+                }
+                BufferResidencyKind::Placed => {}
+            }
+            self.counter.live = self.buffers.len() as u64;
+        }
+    }
+}
+
+#[derive(Default)]
+struct TextureTracker {
+    textures: FastMap<TextureId, u64>,
+    texture_views: FastSet<TextureViewId>,
+    image_view_textures: FastMap<TextureViewId, TextureId>,
+    image_views_by_texture: FastMap<TextureId, FastSet<TextureViewId>>,
+    textures_counter: ResourceCounterSnapshot,
+    live_texture_estimated_bytes: u64,
+    peak_texture_estimated_bytes: u64,
+    texture_views_counter: ResourceCounterSnapshot,
+    live_image_views: u64,
+}
+
+impl TextureTracker {
+    fn insert_image_view(&mut self, texture: TextureId, view: TextureViewId) {
         self.remove_image_view(view);
         self.image_view_textures.insert(view, texture);
         self.image_views_by_texture
             .entry(texture)
             .or_default()
             .insert(view);
-        self.stats.live_image_views = self.image_view_textures.len() as u64;
+        self.live_image_views = self.image_view_textures.len() as u64;
     }
 
-    pub(super) fn remove_image_view(&mut self, view: TextureViewId) {
+    fn remove_image_view(&mut self, view: TextureViewId) {
         let Some(texture) = self.image_view_textures.remove(&view) else {
             return;
         };
@@ -137,11 +215,11 @@ impl ResourceTracker {
                 self.image_views_by_texture.remove(&texture);
             }
         }
-        self.stats.live_image_views = self.image_view_textures.len() as u64;
+        self.live_image_views = self.image_view_textures.len() as u64;
     }
 
     /// Forget the views a host releases together with `texture`.
-    pub(super) fn remove_image_views_of(&mut self, texture: TextureId) {
+    fn remove_image_views_of(&mut self, texture: TextureId) {
         for view in self
             .image_views_by_texture
             .remove(&texture)
@@ -150,196 +228,475 @@ impl ResourceTracker {
         {
             self.image_view_textures.remove(&view);
         }
-        self.stats.live_image_views = self.image_view_textures.len() as u64;
+        self.live_image_views = self.image_view_textures.len() as u64;
     }
+}
 
-    pub(super) fn insert_buffer(&mut self, id: BufferId, bytes: u64, kind: BufferResidencyKind) {
-        if let Some((prev_bytes, prev_kind)) = self.buffers.insert(id, (bytes, kind)) {
-            self.stats.live_buffer_bytes = self
-                .stats
-                .live_buffer_bytes
-                .saturating_sub(prev_bytes)
-                .saturating_add(bytes);
-            match prev_kind {
-                BufferResidencyKind::ImportedHost => {
-                    self.stats.imported_host_buffers_live_count = self
-                        .stats
-                        .imported_host_buffers_live_count
-                        .saturating_sub(1);
-                    self.stats.imported_host_buffers_live_bytes = self
-                        .stats
-                        .imported_host_buffers_live_bytes
-                        .saturating_sub(prev_bytes);
-                }
-                BufferResidencyKind::Allocated => {
-                    self.stats.allocated_buffers_live_count =
-                        self.stats.allocated_buffers_live_count.saturating_sub(1);
-                    self.stats.allocated_buffers_live_bytes = self
-                        .stats
-                        .allocated_buffers_live_bytes
-                        .saturating_sub(prev_bytes);
-                }
-                BufferResidencyKind::Placed => {}
-            }
-        } else {
-            self.stats.buffers.created = self.stats.buffers.created.saturating_add(1);
-            self.stats.live_buffer_bytes = self.stats.live_buffer_bytes.saturating_add(bytes);
-        }
-        match kind {
-            BufferResidencyKind::ImportedHost => {
-                self.stats.imported_host_buffers_live_count = self
-                    .stats
-                    .imported_host_buffers_live_count
-                    .saturating_add(1);
-                self.stats.imported_host_buffers_live_bytes = self
-                    .stats
-                    .imported_host_buffers_live_bytes
-                    .saturating_add(bytes);
-            }
-            BufferResidencyKind::Allocated => {
-                self.stats.allocated_buffers_live_count =
-                    self.stats.allocated_buffers_live_count.saturating_add(1);
-                self.stats.allocated_buffers_live_bytes = self
-                    .stats
-                    .allocated_buffers_live_bytes
-                    .saturating_add(bytes);
-            }
-            BufferResidencyKind::Placed => {}
-        }
-        self.stats.buffers.live = self.buffers.len() as u64;
-        if self.stats.buffers.live > self.stats.buffers.peak {
-            self.stats.buffers.peak = self.stats.buffers.live;
-        }
-        if self.stats.live_buffer_bytes > self.stats.peak_buffer_bytes {
-            self.stats.peak_buffer_bytes = self.stats.live_buffer_bytes;
-        }
-    }
+#[derive(Default)]
+struct PipelineTracker {
+    graphics_pipelines: FastSet<GraphicsPipelineId>,
+    compute_pipelines: FastSet<ComputePipelineId>,
+    graphics_counter: ResourceCounterSnapshot,
+    compute_counter: ResourceCounterSnapshot,
+}
 
-    pub(super) fn remove_buffer(&mut self, id: BufferId) {
-        if let Some((prev_bytes, prev_kind)) = self.buffers.remove(&id) {
-            self.stats.buffers.destroyed = self.stats.buffers.destroyed.saturating_add(1);
-            self.stats.live_buffer_bytes = self.stats.live_buffer_bytes.saturating_sub(prev_bytes);
-            match prev_kind {
-                BufferResidencyKind::ImportedHost => {
-                    self.stats.imported_host_buffers_live_count = self
-                        .stats
-                        .imported_host_buffers_live_count
-                        .saturating_sub(1);
-                    self.stats.imported_host_buffers_live_bytes = self
-                        .stats
-                        .imported_host_buffers_live_bytes
-                        .saturating_sub(prev_bytes);
-                }
-                BufferResidencyKind::Allocated => {
-                    self.stats.allocated_buffers_live_count =
-                        self.stats.allocated_buffers_live_count.saturating_sub(1);
-                    self.stats.allocated_buffers_live_bytes = self
-                        .stats
-                        .allocated_buffers_live_bytes
-                        .saturating_sub(prev_bytes);
-                }
-                BufferResidencyKind::Placed => {}
-            }
-            self.stats.buffers.live = self.buffers.len() as u64;
-        }
-    }
+#[derive(Default)]
+struct OtherTracker {
+    command_lists: FastSet<CommandListId>,
+    heaps: FastMap<HeapId, u64>,
+    descriptor_heaps: FastMap<DescriptorHeapId, u64>,
+    fences: FastSet<FenceId>,
+    root_signatures: FastSet<RootSignatureId>,
+    command_lists_counter: ResourceCounterSnapshot,
+    heaps_counter: ResourceCounterSnapshot,
+    live_heap_bytes: u64,
+    peak_heap_bytes: u64,
+    descriptor_heaps_counter: ResourceCounterSnapshot,
+    descriptor_heaps_live_count: u64,
+    descriptor_heaps_live_bytes: u64,
+    fences_counter: ResourceCounterSnapshot,
+    root_signatures_counter: ResourceCounterSnapshot,
+}
 
-    pub(super) fn insert_descriptor_heap(&mut self, id: DescriptorHeapId, estimated_bytes: u64) {
+impl OtherTracker {
+    fn insert_descriptor_heap(&mut self, id: DescriptorHeapId, estimated_bytes: u64) {
         if let Some(prev_bytes) = self.descriptor_heaps.insert(id, estimated_bytes) {
-            self.stats.descriptor_heaps_live_bytes = self
-                .stats
+            self.descriptor_heaps_live_bytes = self
                 .descriptor_heaps_live_bytes
                 .saturating_sub(prev_bytes)
                 .saturating_add(estimated_bytes);
         } else {
-            self.stats.descriptor_heaps.created =
-                self.stats.descriptor_heaps.created.saturating_add(1);
-            self.stats.descriptor_heaps_live_bytes = self
-                .stats
+            self.descriptor_heaps_counter.created =
+                self.descriptor_heaps_counter.created.saturating_add(1);
+            self.descriptor_heaps_live_bytes = self
                 .descriptor_heaps_live_bytes
                 .saturating_add(estimated_bytes);
         }
         let live = self.descriptor_heaps.len() as u64;
-        self.stats.descriptor_heaps.live = live;
-        self.stats.descriptor_heaps_live_count = live;
-        if live > self.stats.descriptor_heaps.peak {
-            self.stats.descriptor_heaps.peak = live;
+        self.descriptor_heaps_counter.live = live;
+        self.descriptor_heaps_live_count = live;
+        if live > self.descriptor_heaps_counter.peak {
+            self.descriptor_heaps_counter.peak = live;
         }
     }
 
-    pub(super) fn remove_descriptor_heap(&mut self, id: DescriptorHeapId) {
+    fn remove_descriptor_heap(&mut self, id: DescriptorHeapId) {
         if let Some(prev_bytes) = self.descriptor_heaps.remove(&id) {
-            self.stats.descriptor_heaps.destroyed =
-                self.stats.descriptor_heaps.destroyed.saturating_add(1);
-            self.stats.descriptor_heaps_live_bytes = self
-                .stats
-                .descriptor_heaps_live_bytes
-                .saturating_sub(prev_bytes);
+            self.descriptor_heaps_counter.destroyed =
+                self.descriptor_heaps_counter.destroyed.saturating_add(1);
+            self.descriptor_heaps_live_bytes =
+                self.descriptor_heaps_live_bytes.saturating_sub(prev_bytes);
             let live = self.descriptor_heaps.len() as u64;
-            self.stats.descriptor_heaps.live = live;
-            self.stats.descriptor_heaps_live_count = live;
+            self.descriptor_heaps_counter.live = live;
+            self.descriptor_heaps_live_count = live;
+        }
+    }
+}
+
+pub(super) struct ReleasedResources {
+    pub(super) graphics_pipelines: FastSet<GraphicsPipelineId>,
+    pub(super) compute_pipelines: FastSet<ComputePipelineId>,
+    pub(super) texture_views: FastSet<TextureViewId>,
+    pub(super) textures: FastMap<TextureId, u64>,
+}
+
+/// Resource lifecycle tracker partitioned into cache-line-isolated mutex shards by
+/// independent resource family so buffer, texture/view, pipeline, and control-object
+/// tracking do not serialize against one another.
+#[derive(Default)]
+pub(super) struct ResourceTracker {
+    buffers: CachePadded<Mutex<BufferTracker>>,
+    textures: CachePadded<Mutex<TextureTracker>>,
+    pipelines: CachePadded<Mutex<PipelineTracker>>,
+    other: CachePadded<Mutex<OtherTracker>>,
+}
+
+impl ResourceTracker {
+    pub(super) fn snapshot(&self) -> SessionHostResourceStats {
+        let (
+            buffers,
+            live_buffer_bytes,
+            peak_buffer_bytes,
+            imported_host_buffers_live_count,
+            imported_host_buffers_live_bytes,
+            allocated_buffers_live_count,
+            allocated_buffers_live_bytes,
+        ) = {
+            let b = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                b.counter,
+                b.live_bytes,
+                b.peak_bytes,
+                b.imported_live_count,
+                b.imported_live_bytes,
+                b.allocated_live_count,
+                b.allocated_live_bytes,
+            )
+        };
+        let (
+            textures,
+            live_texture_estimated_bytes,
+            peak_texture_estimated_bytes,
+            texture_views,
+            live_image_views,
+        ) = {
+            let t = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                t.textures_counter,
+                t.live_texture_estimated_bytes,
+                t.peak_texture_estimated_bytes,
+                t.texture_views_counter,
+                t.live_image_views,
+            )
+        };
+        let (graphics_pipelines, compute_pipelines) = {
+            let p = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+            (p.graphics_counter, p.compute_counter)
+        };
+        let (
+            command_lists,
+            heaps,
+            live_heap_bytes,
+            peak_heap_bytes,
+            descriptor_heaps,
+            descriptor_heaps_live_count,
+            descriptor_heaps_live_bytes,
+            fences,
+            root_signatures,
+        ) = {
+            let o = self.other.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                o.command_lists_counter,
+                o.heaps_counter,
+                o.live_heap_bytes,
+                o.peak_heap_bytes,
+                o.descriptor_heaps_counter,
+                o.descriptor_heaps_live_count,
+                o.descriptor_heaps_live_bytes,
+                o.fences_counter,
+                o.root_signatures_counter,
+            )
+        };
+        SessionHostResourceStats {
+            buffers,
+            live_buffer_bytes,
+            peak_buffer_bytes,
+            textures,
+            live_texture_estimated_bytes,
+            peak_texture_estimated_bytes,
+            texture_views,
+            command_lists,
+            graphics_pipelines,
+            compute_pipelines,
+            heaps,
+            live_heap_bytes,
+            peak_heap_bytes,
+            descriptor_heaps,
+            fences,
+            root_signatures,
+            imported_host_buffers_live_count,
+            imported_host_buffers_live_bytes,
+            allocated_buffers_live_count,
+            allocated_buffers_live_bytes,
+            descriptor_heaps_live_count,
+            descriptor_heaps_live_bytes,
+            live_image_views,
         }
     }
 
-    pub(super) fn insert_sized<K: Copy + Eq + Hash>(
-        map: &mut HashMap<K, u64>,
-        counter: &mut ResourceCounterSnapshot,
-        live_bytes: &mut u64,
-        peak_bytes: &mut u64,
-        id: K,
-        bytes: u64,
-    ) {
-        if let Some(prev_bytes) = map.insert(id, bytes) {
-            *live_bytes = live_bytes.saturating_sub(prev_bytes).saturating_add(bytes);
-        } else {
-            counter.created = counter.created.saturating_add(1);
-            *live_bytes = live_bytes.saturating_add(bytes);
+    pub(super) fn drain_for_release(&self) -> ReleasedResources {
+        let (graphics_pipelines, compute_pipelines) = {
+            let mut p = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                std::mem::take(&mut p.graphics_pipelines),
+                std::mem::take(&mut p.compute_pipelines),
+            )
+        };
+        let (texture_views, textures) = {
+            let mut t = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                std::mem::take(&mut t.texture_views),
+                std::mem::take(&mut t.textures),
+            )
+        };
+        ReleasedResources {
+            graphics_pipelines,
+            compute_pipelines,
+            texture_views,
+            textures,
         }
+    }
+
+    pub(super) fn insert_buffer(&self, id: BufferId, bytes: u64, kind: BufferResidencyKind) {
+        self.buffers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, bytes, kind);
+    }
+
+    pub(super) fn remove_buffer(&self, id: BufferId) {
+        self.buffers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+    }
+
+    pub(super) fn insert_texture(&self, id: TextureId, estimated_bytes: u64) {
+        let mut t = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        let TextureTracker {
+            textures,
+            textures_counter,
+            live_texture_estimated_bytes,
+            peak_texture_estimated_bytes,
+            ..
+        } = &mut *t;
+        insert_sized(
+            textures,
+            textures_counter,
+            live_texture_estimated_bytes,
+            peak_texture_estimated_bytes,
+            id,
+            estimated_bytes,
+        );
+    }
+
+    pub(super) fn remove_texture(&self, id: TextureId) {
+        let mut t = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        let TextureTracker {
+            textures,
+            textures_counter,
+            live_texture_estimated_bytes,
+            ..
+        } = &mut *t;
+        remove_sized(textures, textures_counter, live_texture_estimated_bytes, id);
+        t.remove_image_views_of(id);
+    }
+
+    pub(super) fn insert_texture_view(&self, texture: TextureId, view: TextureViewId) {
+        let mut t = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        let TextureTracker {
+            texture_views,
+            texture_views_counter,
+            ..
+        } = &mut *t;
+        insert_handle(texture_views, texture_views_counter, view);
+        t.insert_image_view(texture, view);
+    }
+
+    pub(super) fn remove_texture_view(&self, view: TextureViewId) {
+        let mut t = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        let TextureTracker {
+            texture_views,
+            texture_views_counter,
+            ..
+        } = &mut *t;
+        remove_handle(texture_views, texture_views_counter, view);
+        t.remove_image_view(view);
+    }
+
+    pub(super) fn insert_graphics_pipeline(&self, id: GraphicsPipelineId) {
+        let mut p = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+        let PipelineTracker {
+            graphics_pipelines,
+            graphics_counter,
+            ..
+        } = &mut *p;
+        insert_handle(graphics_pipelines, graphics_counter, id);
+    }
+
+    pub(super) fn remove_graphics_pipeline(&self, id: GraphicsPipelineId) {
+        let mut p = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+        let PipelineTracker {
+            graphics_pipelines,
+            graphics_counter,
+            ..
+        } = &mut *p;
+        remove_handle(graphics_pipelines, graphics_counter, id);
+    }
+
+    pub(super) fn insert_compute_pipeline(&self, id: ComputePipelineId) {
+        let mut p = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+        let PipelineTracker {
+            compute_pipelines,
+            compute_counter,
+            ..
+        } = &mut *p;
+        insert_handle(compute_pipelines, compute_counter, id);
+    }
+
+    pub(super) fn remove_compute_pipeline(&self, id: ComputePipelineId) {
+        let mut p = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+        let PipelineTracker {
+            compute_pipelines,
+            compute_counter,
+            ..
+        } = &mut *p;
+        remove_handle(compute_pipelines, compute_counter, id);
+    }
+
+    pub(super) fn insert_command_list(&self, id: CommandListId) {
+        let mut o = self.other.lock().unwrap_or_else(|e| e.into_inner());
+        let OtherTracker {
+            command_lists,
+            command_lists_counter,
+            ..
+        } = &mut *o;
+        insert_handle(command_lists, command_lists_counter, id);
+    }
+
+    pub(super) fn remove_command_list(&self, id: CommandListId) {
+        let mut o = self.other.lock().unwrap_or_else(|e| e.into_inner());
+        let OtherTracker {
+            command_lists,
+            command_lists_counter,
+            ..
+        } = &mut *o;
+        remove_handle(command_lists, command_lists_counter, id);
+    }
+
+    pub(super) fn insert_heap(&self, id: HeapId, bytes: u64) {
+        let mut o = self.other.lock().unwrap_or_else(|e| e.into_inner());
+        let OtherTracker {
+            heaps,
+            heaps_counter,
+            live_heap_bytes,
+            peak_heap_bytes,
+            ..
+        } = &mut *o;
+        insert_sized(
+            heaps,
+            heaps_counter,
+            live_heap_bytes,
+            peak_heap_bytes,
+            id,
+            bytes,
+        );
+    }
+
+    pub(super) fn remove_heap(&self, id: HeapId) {
+        let mut o = self.other.lock().unwrap_or_else(|e| e.into_inner());
+        let OtherTracker {
+            heaps,
+            heaps_counter,
+            live_heap_bytes,
+            ..
+        } = &mut *o;
+        remove_sized(heaps, heaps_counter, live_heap_bytes, id);
+    }
+
+    pub(super) fn insert_descriptor_heap(&self, id: DescriptorHeapId, estimated_bytes: u64) {
+        self.other
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert_descriptor_heap(id, estimated_bytes);
+    }
+
+    pub(super) fn remove_descriptor_heap(&self, id: DescriptorHeapId) {
+        self.other
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove_descriptor_heap(id);
+    }
+
+    pub(super) fn insert_fence(&self, id: FenceId) {
+        let mut o = self.other.lock().unwrap_or_else(|e| e.into_inner());
+        let OtherTracker {
+            fences,
+            fences_counter,
+            ..
+        } = &mut *o;
+        insert_handle(fences, fences_counter, id);
+    }
+
+    pub(super) fn remove_fence(&self, id: FenceId) {
+        let mut o = self.other.lock().unwrap_or_else(|e| e.into_inner());
+        let OtherTracker {
+            fences,
+            fences_counter,
+            ..
+        } = &mut *o;
+        remove_handle(fences, fences_counter, id);
+    }
+
+    pub(super) fn insert_root_signature(&self, id: RootSignatureId) {
+        let mut o = self.other.lock().unwrap_or_else(|e| e.into_inner());
+        let OtherTracker {
+            root_signatures,
+            root_signatures_counter,
+            ..
+        } = &mut *o;
+        insert_handle(root_signatures, root_signatures_counter, id);
+    }
+
+    pub(super) fn remove_root_signature(&self, id: RootSignatureId) {
+        let mut o = self.other.lock().unwrap_or_else(|e| e.into_inner());
+        let OtherTracker {
+            root_signatures,
+            root_signatures_counter,
+            ..
+        } = &mut *o;
+        remove_handle(root_signatures, root_signatures_counter, id);
+    }
+}
+
+fn insert_sized<K: Copy + Eq + Hash>(
+    map: &mut FastMap<K, u64>,
+    counter: &mut ResourceCounterSnapshot,
+    live_bytes: &mut u64,
+    peak_bytes: &mut u64,
+    id: K,
+    bytes: u64,
+) {
+    if let Some(prev_bytes) = map.insert(id, bytes) {
+        *live_bytes = live_bytes.saturating_sub(prev_bytes).saturating_add(bytes);
+    } else {
+        counter.created = counter.created.saturating_add(1);
+        *live_bytes = live_bytes.saturating_add(bytes);
+    }
+    counter.live = map.len() as u64;
+    if counter.live > counter.peak {
+        counter.peak = counter.live;
+    }
+    if *live_bytes > *peak_bytes {
+        *peak_bytes = *live_bytes;
+    }
+}
+
+fn remove_sized<K: Copy + Eq + Hash>(
+    map: &mut FastMap<K, u64>,
+    counter: &mut ResourceCounterSnapshot,
+    live_bytes: &mut u64,
+    id: K,
+) {
+    if let Some(prev_bytes) = map.remove(&id) {
+        counter.destroyed = counter.destroyed.saturating_add(1);
+        *live_bytes = live_bytes.saturating_sub(prev_bytes);
         counter.live = map.len() as u64;
+    }
+}
+
+fn insert_handle<K: Copy + Eq + Hash>(
+    set: &mut FastSet<K>,
+    counter: &mut ResourceCounterSnapshot,
+    id: K,
+) {
+    if set.insert(id) {
+        counter.created = counter.created.saturating_add(1);
+        counter.live = set.len() as u64;
         if counter.live > counter.peak {
             counter.peak = counter.live;
         }
-        if *live_bytes > *peak_bytes {
-            *peak_bytes = *live_bytes;
-        }
     }
+}
 
-    pub(super) fn remove_sized<K: Copy + Eq + Hash>(
-        map: &mut HashMap<K, u64>,
-        counter: &mut ResourceCounterSnapshot,
-        live_bytes: &mut u64,
-        id: K,
-    ) {
-        if let Some(prev_bytes) = map.remove(&id) {
-            counter.destroyed = counter.destroyed.saturating_add(1);
-            *live_bytes = live_bytes.saturating_sub(prev_bytes);
-            counter.live = map.len() as u64;
-        }
-    }
-
-    pub(super) fn insert_handle<K: Copy + Eq + Hash>(
-        set: &mut HashSet<K>,
-        counter: &mut ResourceCounterSnapshot,
-        id: K,
-    ) {
-        if set.insert(id) {
-            counter.created = counter.created.saturating_add(1);
-            counter.live = set.len() as u64;
-            if counter.live > counter.peak {
-                counter.peak = counter.live;
-            }
-        }
-    }
-
-    pub(super) fn remove_handle<K: Copy + Eq + Hash>(
-        set: &mut HashSet<K>,
-        counter: &mut ResourceCounterSnapshot,
-        id: K,
-    ) {
-        if set.remove(&id) {
-            counter.destroyed = counter.destroyed.saturating_add(1);
-            counter.live = set.len() as u64;
-        }
+fn remove_handle<K: Copy + Eq + Hash>(
+    set: &mut FastSet<K>,
+    counter: &mut ResourceCounterSnapshot,
+    id: K,
+) {
+    if set.remove(&id) {
+        counter.destroyed = counter.destroyed.saturating_add(1);
+        counter.live = set.len() as u64;
     }
 }
 
