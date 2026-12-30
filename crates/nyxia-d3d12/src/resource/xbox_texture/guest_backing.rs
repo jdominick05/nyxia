@@ -645,6 +645,7 @@ impl XboxTextureGuestBacking {
             self.destroyed.store(true, Ordering::SeqCst);
             self.has_pending.store(false, Ordering::Release);
         }
+        self.leave_watch();
         self.notify_tracker_remove();
     }
 
@@ -2304,6 +2305,7 @@ impl XboxTextureGuestBacking {
             self.destroyed.store(true, Ordering::SeqCst);
             self.has_pending.store(false, Ordering::Release);
         }
+        self.leave_watch();
         self.notify_tracker_remove();
         // Wait for any batch that already passed the pre-record gate for this backing to finish
         // recording, submitting, and writing `last_submitted_value` before reading that ticket.

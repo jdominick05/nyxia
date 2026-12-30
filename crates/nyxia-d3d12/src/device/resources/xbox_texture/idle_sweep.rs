@@ -176,7 +176,7 @@ impl InlineTextureCache {
         );
     }
 
-    fn inner_scans(&self) -> u64 {
+    pub(crate) fn inner_scans(&self) -> u64 {
         self.inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -312,12 +312,14 @@ impl InlineTextureCache {
         for (key, entry) in &mut inner.entries {
             if !entry.reloadable || entry.cached_views.iter().any(|v| in_slots.contains(v)) {
                 entry.unbound_since = None;
+                entry.token_held = false;
                 if let Some(backing) = &entry.backing {
-                    backing.set_referred(true);
+                    backing.found_referred();
                 }
                 continue;
             }
             quiet |= entry.unbound_since.is_some_and(|since| since < now)
+                && !entry.token_held
                 && entry.backing.as_ref().is_some_and(|b| b.is_referred());
             match entry.unbound_since {
                 None => entry.unbound_since = Some(now),
@@ -336,13 +338,14 @@ impl InlineTextureCache {
     /// After a read of all descriptor memory: what a token names is referred to, and what has
     /// been without a slot since before this pass, and has no token, is not.
     fn note_referred(&self, parked: &HashSet<TextureViewId>, now: Instant) {
-        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        for entry in inner.entries.values() {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        for entry in inner.entries.values_mut() {
             let Some(backing) = &entry.backing else {
                 continue;
             };
             if entry.cached_views.iter().any(|view| parked.contains(view)) {
-                backing.set_referred(true);
+                entry.token_held = true;
+                backing.found_referred();
             } else if entry.unbound_since.is_some_and(|since| since < now) {
                 backing.set_referred(false);
             }

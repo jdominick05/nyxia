@@ -106,6 +106,9 @@ struct InlineTextureCacheEntry {
     /// When an idle pass first found no descriptor referring to the texture; cleared by every
     /// use.
     unbound_since: Option<Instant>,
+    /// A read of descriptor memory found a token naming a view of it, and no slot or lookup
+    /// has been seen since: it is no reason to read that memory again.
+    token_held: bool,
 }
 
 struct PendingRetiredInlineTexture {
@@ -169,6 +172,7 @@ impl InlineTextureCacheInner {
         let old_tick = item.last_used_tick;
         item.last_used_tick = new_tick;
         item.unbound_since = None;
+        item.token_held = false;
         // A descriptor is being made for it: it is compared and sent again from here on.
         if let Some(backing) = &item.backing {
             backing.set_referred(true);
@@ -185,7 +189,9 @@ impl InlineTextureCacheInner {
 ///
 /// Lock-ordering invariant:
 /// - `inner` NEVER calls into `HostGpu`, `DescriptorRegistry`, `UploadTracker`,
-///   `DeviceTimeline`, or `XboxTextureGuestBacking::upload_state`.
+///   `DeviceTimeline`, or `XboxTextureGuestBacking::upload_state`. Saying whether a backing is
+///   referred to takes the watch list's lock and the upload events', under which nothing is
+///   locked in turn.
 /// - `drain_lock` is acquired strictly with `try_lock()` during non-blocking `reap_completed`
 ///   and NEVER held when inserting into or looking up from `inner`.
 pub struct InlineTextureCache {
@@ -499,6 +505,7 @@ impl InlineTextureCache {
                 cached_views: Vec::new(),
                 reloadable,
                 unbound_since: None,
+                token_held: false,
             },
         );
         self.telemetry.record_created(estimated_bytes);
@@ -596,6 +603,7 @@ impl InlineTextureCache {
         {
             entry.cached_views.push(view_id);
             entry.unbound_since = None;
+            entry.token_held = false;
             if let Some(backing) = &entry.backing {
                 backing.set_referred(true);
             }

@@ -13,7 +13,7 @@ use gantry_host_api::resource::{TextureAspect, TextureViewDesc, TextureViewDimen
 use super::super::descriptors::write_shader_descriptor;
 use super::super::resources::{IDLE_AGE, resolve_or_create_xbox_texture};
 use super::*;
-use crate::com::IID_ID3D12RESOURCE;
+use crate::com::{IID_ID3D12RESOURCE, S_OK};
 use crate::exports::{GuestVirtualAllocation, VirtualAllocationQueryCallback};
 use crate::heap::new_test_heap_entry;
 use crate::resource::{
@@ -353,9 +353,15 @@ fn an_inline_texture_no_descriptor_refers_to_is_left_alone_until_it_is_looked_up
         "neither its turn nor the waiting list sends it"
     );
     assert_eq!(backing.pending_subresources(), vec![0, 1]);
+    // Passed over, it ages onto the cold list, out of the way of those that are referred to.
+    for _ in 0..8 {
+        submit();
+    }
+    assert!(backing.clean_submit_streak() >= crate::resource::LINEAR_COLD_STREAK_THRESHOLD);
 
     resolve();
     assert!(backing.is_referred());
+    assert_eq!(backing.clean_submit_streak(), 0);
     assert!(submit() > 0);
     assert!(backing.host_holds_level(0, &guest.bytes));
     assert!(backing.host_holds_level(1, &guest.bytes));
@@ -404,13 +410,37 @@ fn a_slot_that_holds_its_view_again_brings_a_texture_back() {
     assert!(!backing.is_referred() && !watched());
 
     // Written back without any lookup, as a copy of the descriptor would be.
+    let found = crate::resource::snapshot_arriving_levels().found_referred;
     write(Descriptor::Texture(view));
     sweep_twice(&dev, &host);
     assert!(backing.is_referred() && watched());
+    assert!(crate::resource::snapshot_arriving_levels().found_referred > found);
 
     write(Descriptor::Buffer(BufferView::raw(0, 0)));
     sweep_twice(&dev, &host);
     assert!(!backing.is_referred() && !watched());
+}
+
+#[test]
+fn a_destroyed_or_mapped_texture_leaves_the_list_at_once() {
+    let guest = Guest::new(layout().total_size, layout().total_size);
+    let placed = place(&guest);
+    let tracker = &placed.dev.state.upload_tracker;
+    assert_eq!(tracker.turn_queues(), (1, 0));
+    placed.backing.mark_destroyed();
+    assert_eq!(tracker.turn_queues(), (0, 0));
+
+    // A mapped one is compared by what the title writes through the mapping.
+    let guest = Guest::new(layout().total_size, layout().total_size);
+    let placed = place(&guest);
+    let tracker = &placed.dev.state.upload_tracker;
+    let resource = &placed._resource;
+    let mut mapped: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `placed` holds the resource live, and `mapped` is a local.
+    let result =
+        unsafe { ((*resource.vtbl).map)(resource.as_void_ptr(), 0, std::ptr::null(), &mut mapped) };
+    assert_eq!(result, S_OK);
+    assert_eq!(tracker.turn_queues(), (0, 0));
 }
 
 #[test]

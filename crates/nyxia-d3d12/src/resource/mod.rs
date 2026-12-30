@@ -312,21 +312,22 @@ impl ResourceInner {
     /// Return the currently tracked subresource-0 layout/state for this texture resource.
     #[inline]
     pub(crate) fn current_texture_state(&self) -> GpuResourceState {
-        let tracked = *self
+        let mut tracked = self
             .tracked_texture_state
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        // An upload made through the guest backing alone does not reach the resource.
-        if tracked == GpuResourceState::Undefined
+        // A resource never transitioned takes over what an upload gave its guest backing: one
+        // made through the backing alone does not say so here.
+        if *tracked == GpuResourceState::Undefined
             && self
                 .xbox_texture_backing
                 .as_ref()
                 .and_then(|backing| backing.tracked_state(0))
                 == Some(GpuResourceState::Common)
         {
-            return GpuResourceState::Common;
+            *tracked = GpuResourceState::Common;
         }
-        tracked
+        *tracked
     }
 
     /// Update the tracked subresource-0 layout/state for this texture resource.
@@ -720,11 +721,7 @@ impl ResourceInner {
         } else {
             return Ok(UploadFlushOutcome::default());
         };
-        if self.current_texture_state() == GpuResourceState::Undefined
-            && backing.tracked_state(0) == Some(GpuResourceState::Common)
-        {
-            self.set_tracked_texture_state(GpuResourceState::Common);
-        }
+        self.current_texture_state(); // takes over what the upload did
         if uploaded_bytes == 0 {
             return Ok(UploadFlushOutcome::skipped_clean());
         }
@@ -1108,6 +1105,7 @@ impl ResourceInner {
                 };
                 backing.map_count.fetch_add(1, Ordering::AcqRel);
                 backing.ever_mapped.store(true, Ordering::Release);
+                backing.leave_watch();
                 let _ = backing.record_dirty_upload();
                 backing.notify_tracker_reclassify();
                 if !pp_data.is_null() {
@@ -1309,11 +1307,7 @@ impl ResourceInner {
                     };
                     if !targets.is_empty() {
                         let _ = backing.upload_subresources(&self.host, &targets);
-                        if self.current_texture_state() == GpuResourceState::Undefined
-                            && backing.tracked_state(0) == Some(GpuResourceState::Common)
-                        {
-                            self.set_tracked_texture_state(GpuResourceState::Common);
-                        }
+                        self.current_texture_state(); // takes over what the upload did
                     }
                 }
                 // Notify unconditionally after `map_count` decrements (and any synchronous upload

@@ -1091,6 +1091,10 @@ impl UploadBuckets {
             // as one so that a submission does not walk the whole list.
             let entry = match entry {
                 DeferredXboxEntry::Inline(backing, host) if !backing.is_referred() => {
+                    // It ages as after a clean compare, and so moves to the cold list.
+                    if backing.record_clean_scan() == LINEAR_COLD_STREAK_THRESHOLD {
+                        backing.notify_tracker_reclassify();
+                    }
                     deferred_drops.push(DeferredDrop::Backing(backing));
                     deferred_drops.push(DeferredDrop::Host(host));
                     self.rotate_head_to_tail(bucket);

@@ -22,6 +22,7 @@ static SENT_AGAIN: AtomicU64 = AtomicU64::new(0);
 static SENT_AGAIN_GROWN: AtomicU64 = AtomicU64::new(0);
 static TURN_SENDS: AtomicU64 = AtomicU64::new(0);
 static LEFT_UNREFERRED: AtomicU64 = AtomicU64::new(0);
+static FOUND_REFERRED: AtomicU64 = AtomicU64::new(0);
 
 /// What was sent of a level: the hash of the guest bytes and how many they were.
 pub(super) type SentContent = Option<(blake3::Hash, usize)>;
@@ -59,6 +60,7 @@ pub(crate) fn arriving_counts() -> ArrivingLevelCounters {
         sent_again_grown: load(&SENT_AGAIN_GROWN),
         turn_sends: load(&TURN_SENDS),
         left_unreferred: load(&LEFT_UNREFERRED),
+        found_referred: load(&FOUND_REFERRED),
         ..ArrivingLevelCounters::default()
     }
 }
@@ -76,6 +78,13 @@ impl XboxTextureGuestBacking {
             if let Ok(()) = self.watch.set(watch) {
                 self.note_send();
             }
+        }
+    }
+
+    /// Take the texture off the list: it is gone, or compared by other means from now on.
+    pub(crate) fn leave_watch(&self) {
+        if let Some(watch) = self.watch.get() {
+            watch.leave();
         }
     }
 
@@ -104,10 +113,24 @@ impl XboxTextureGuestBacking {
             return;
         }
         if referred {
+            // It aged while it was passed over: what still waits is due on the hot list again.
+            if self.has_pending_unpopulated() {
+                self.record_dirty_upload();
+                self.notify_tracker_reclassify();
+            }
             self.note_send();
-        } else if let Some(watch) = self.watch.get() {
+        } else if self.watch.get().is_some() {
             LEFT_UNREFERRED.fetch_add(1, Ordering::Relaxed);
-            watch.leave();
+            self.leave_watch();
+        }
+    }
+
+    /// A pass of the idle sweep found a descriptor or a token for it. Counted if it had been
+    /// passed over: nothing compared it between the descriptor's return and now.
+    pub(crate) fn found_referred(&self) {
+        if !self.is_referred() {
+            FOUND_REFERRED.fetch_add(1, Ordering::Relaxed);
+            self.set_referred(true);
         }
     }
 

@@ -199,6 +199,12 @@ fn token_copied_in_descriptor_memory_keeps_its_texture() {
     f.overwrite(0);
     let start = Instant::now();
     assert_eq!(f.pass(start), Some(0));
+    assert_eq!(f.pass(after(start, 5)), Some(0));
+    // Once a token is found to name it, later passes read descriptor memory no more for it.
+    let scans = f.dev.state.xbox_inline_textures.inner_scans();
+    assert_eq!(f.pass(after(start, 10)), Some(0));
+    assert_eq!(f.pass(after(start, 15)), Some(0));
+    assert_eq!(f.dev.state.xbox_inline_textures.inner_scans(), scans);
     assert_eq!(f.pass(after(start, 61)), Some(0));
     assert!(!f.raw.destroyed_textures().contains(&texture));
 

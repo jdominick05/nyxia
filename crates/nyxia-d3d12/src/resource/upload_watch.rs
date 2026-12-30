@@ -3,7 +3,8 @@
 //! A level is sent with whatever its guest memory holds; what arrives later gives no notice. So
 //! each tiled texture the title only reads, and a descriptor refers to, stands on one list and is
 //! compared again in turn, at [`BYTES_PER_SECOND`] guest bytes a second. One that was just listed,
-//! sent or found changed is in the short queue for [`FRESH`] and has half of each pass to itself.
+//! sent or found changed is in the short queue for [`FRESH`]. Each queue has its own half of the
+//! rate, and all of it while the other is empty, so neither can hold up the other.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,9 +15,11 @@ use super::xbox_texture::{XboxTextureGuestBacking, arriving_counts};
 
 /// Guest bytes all textures together are hashed at, per second.
 const BYTES_PER_SECOND: u64 = 64 << 20;
-/// Bytes after which one submission starts no further look. A look under way finishes its
-/// texture, so a submission hashes at most this and the largest texture on the list.
+/// Bytes after which one submission starts no further look, half of them for each queue. A look
+/// under way finishes its texture, so a submission hashes at most this and a texture more in each.
 const PASS_BYTES: i64 = 8 << 20;
+/// What a queue can have saved up.
+const QUEUE_BYTES: i64 = PASS_BYTES / 2;
 /// What a look costs at least, for reading the page table.
 const LOOK_BYTES: u64 = 4 << 10;
 /// How long a texture stays in the short queue after it was listed, sent or found changed.
@@ -43,6 +46,8 @@ pub struct ArrivingLevelCounters {
     pub turn_sends: u64,
     /// Times a texture left the list because no descriptor referred to it.
     pub left_unreferred: u64,
+    /// Textures the idle sweep found referred to again, with no lookup in between.
+    pub found_referred: u64,
     /// Textures on the list now.
     pub watched_textures: u64,
     /// Guest bytes hashed for the turns.
@@ -100,13 +105,28 @@ struct Place<T> {
     item: T,
 }
 
-struct Queues<T> {
-    members: HashMap<usize, Member>,
-    short: VecDeque<Place<T>>,
-    long: VecDeque<Place<T>>,
-    last_number: u64,
+struct Queue<T> {
+    places: VecDeque<Place<T>>,
     /// Bytes that may be read now. Negative after a large item: the next passes pay for it.
     allowance: i64,
+}
+
+impl<T> Default for Queue<T> {
+    fn default() -> Self {
+        Self {
+            places: VecDeque::new(),
+            allowance: QUEUE_BYTES,
+        }
+    }
+}
+
+struct Queues<T> {
+    members: HashMap<usize, Member>,
+    /// How many of the members are in the short queue.
+    short_members: usize,
+    short: Queue<T>,
+    long: Queue<T>,
+    last_number: u64,
     refilled: Option<Instant>,
 }
 
@@ -118,8 +138,34 @@ impl<T> Queues<T> {
     }
 
     fn remove(&mut self, key: usize) {
-        if self.members.remove(&key).is_some() {
+        if let Some(member) = self.members.remove(&key) {
+            self.short_members -= usize::from(member.short);
             LISTED.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    fn queue(&mut self, short: bool) -> &mut Queue<T> {
+        if short {
+            &mut self.short
+        } else {
+            &mut self.long
+        }
+    }
+
+    /// Give each queue what it earned since the last pass.
+    fn refill(&mut self, now: Instant) {
+        let Some(before) = self.refilled.replace(now) else {
+            return;
+        };
+        let earned = now.saturating_duration_since(before).as_secs_f64() * BYTES_PER_SECOND as f64;
+        let earned = earned as i64;
+        let (short, long) = match (self.short_members, self.members.len() - self.short_members) {
+            (0, _) => (0, earned),
+            (_, 0) => (earned, 0),
+            _ => (earned / 2, earned - earned / 2),
+        };
+        for (queue, earned) in [(&mut self.short, short), (&mut self.long, long)] {
+            queue.allowance = queue.allowance.saturating_add(earned).min(QUEUE_BYTES);
         }
     }
 }
@@ -137,10 +183,10 @@ impl<T> Default for Turns<T> {
         Self {
             queues: Mutex::new(Queues {
                 members: HashMap::new(),
-                short: VecDeque::new(),
-                long: VecDeque::new(),
+                short_members: 0,
+                short: Queue::default(),
+                long: Queue::default(),
                 last_number: 0,
-                allowance: PASS_BYTES,
                 refilled: None,
             }),
         }
@@ -188,47 +234,36 @@ impl<T> Turns<T> {
             short: true,
             since: now,
         };
+        // One that was in the long queue was not counted as short.
         if queues.members.insert(key, member).is_none() {
             LISTED.fetch_add(1, Ordering::Relaxed);
         }
+        queues.short_members += 1;
         let item = item();
-        queues.short.push_front(Place { key, number, item });
+        queues.short.places.push_front(Place { key, number, item });
     }
 
     fn leave(&self, key: usize) {
         self.lock().remove(key);
     }
 
-    /// Let items look in turn until the allowance is spent, none twice. `look` returns how many
+    /// Let items look in turn until their queue's allowance is spent, none twice. `look` returns how many
     /// bytes it read and whether it found a change, or `None` to drop the item.
     pub(super) fn pass(&self, now: Instant, mut look: impl FnMut(&T) -> Option<(u64, bool)>) {
-        let (short, long, floor) = {
+        let (short, long) = {
             let mut queues = self.lock();
-            if let Some(before) = queues.refilled.replace(now) {
-                let earned =
-                    now.saturating_duration_since(before).as_secs_f64() * BYTES_PER_SECOND as f64;
-                queues.allowance = queues
-                    .allowance
-                    .saturating_add(earned as i64)
-                    .min(PASS_BYTES);
-            }
-            let long = queues.long.len();
-            let floor = if long == 0 { 0 } else { queues.allowance / 2 };
-            (queues.short.len(), long, floor)
+            queues.refill(now);
+            (queues.short.places.len(), queues.long.places.len())
         };
-        for (from_short, count, floor) in [(true, short, floor), (false, long, 0)] {
+        for (from_short, count) in [(true, short), (false, long)] {
             for _ in 0..count {
                 let place = {
                     let mut queues = self.lock();
-                    if queues.allowance <= floor {
+                    let queue = queues.queue(from_short);
+                    if queue.allowance <= 0 {
                         break;
                     }
-                    let queue = if from_short {
-                        &mut queues.short
-                    } else {
-                        &mut queues.long
-                    };
-                    let Some(place) = queue.pop_front() else {
+                    let Some(place) = queue.places.pop_front() else {
                         break;
                     };
                     if !queues.counts(&place) {
@@ -237,17 +272,18 @@ impl<T> Turns<T> {
                     place
                 };
                 let seen = look(&place.item);
-                self.put_back(place, seen, now);
+                self.put_back(place, from_short, seen, now);
             }
         }
     }
 
-    fn put_back(&self, place: Place<T>, seen: Option<(u64, bool)>, now: Instant) {
+    fn put_back(&self, place: Place<T>, from_short: bool, seen: Option<(u64, bool)>, now: Instant) {
         let mut queues = self.lock();
         if let Some((bytes, _)) = seen {
             HASHED_BYTES.fetch_add(bytes, Ordering::Relaxed);
             let cost = i64::try_from(bytes.max(LOOK_BYTES)).unwrap_or(i64::MAX);
-            queues.allowance = queues.allowance.saturating_sub(cost);
+            let queue = queues.queue(from_short);
+            queue.allowance = queue.allowance.saturating_sub(cost);
         }
         // It left, or was given another place, while it looked.
         if !queues.counts(&place) {
@@ -260,31 +296,31 @@ impl<T> Turns<T> {
         let Some(member) = queues.members.get_mut(&place.key) else {
             return;
         };
+        let was_short = member.short;
         if changed {
             member.short = true;
             member.since = now;
         } else if now.saturating_duration_since(member.since) >= FRESH {
             member.short = false;
         }
-        if member.short {
-            queues.short.push_back(place);
-        } else {
-            queues.long.push_back(place);
-        }
+        let short = member.short;
+        queues.short_members = queues.short_members + usize::from(short) - usize::from(was_short);
+        queues.queue(short).places.push_back(place);
     }
 
     /// Move every item of the short queue to the long one, as if its time there were over.
     #[cfg(test)]
     pub(super) fn expire_all(&self) {
         let mut queues = self.lock();
-        while let Some(place) = queues.short.pop_front() {
+        while let Some(place) = queues.short.places.pop_front() {
             if !queues.counts(&place) {
                 continue;
             }
             if let Some(member) = queues.members.get_mut(&place.key) {
                 member.short = false;
+                queues.short_members -= 1;
             }
-            queues.long.push_back(place);
+            queues.long.places.push_back(place);
         }
     }
 
@@ -292,8 +328,10 @@ impl<T> Turns<T> {
     #[cfg(test)]
     pub(super) fn lengths(&self) -> (usize, usize) {
         let queues = self.lock();
-        let count = |queue: &VecDeque<Place<T>>| queue.iter().filter(|p| queues.counts(p)).count();
-        (count(&queues.short), count(&queues.long))
+        let count = |queue: &Queue<T>| queue.places.iter().filter(|p| queues.counts(p)).count();
+        let lengths = (count(&queues.short), count(&queues.long));
+        assert_eq!(queues.short_members, lengths.0);
+        lengths
     }
 }
 
@@ -324,6 +362,31 @@ mod tests {
             turns.pass(start + Duration::from_secs(second), &mut look);
         }
         assert_eq!(seen, ['a', 'b', 'c', 'd']);
+    }
+
+    #[test]
+    fn a_short_queue_that_always_has_work_does_not_hold_up_the_long_one() {
+        let start = Instant::now();
+        let turns = Turns::default();
+        for item in ['w', 'x', 'y', 'z'] {
+            join(&turns, item, start);
+        }
+        turns.expire_all();
+        join(&turns, 'a', start);
+        let mut seen = std::collections::HashSet::new();
+        // A submission every 8 ms for a second. 'a' is large and changes all the time; the
+        // others are 16 MiB together, half a second's worth of the long queue's half.
+        for step in 1..=125 {
+            turns.pass(start + Duration::from_millis(8 * step), |item| {
+                if *item == 'a' {
+                    Some((2 << 20, true))
+                } else {
+                    seen.insert(*item);
+                    Some((4 << 20, false))
+                }
+            });
+        }
+        assert_eq!(seen.len(), 4);
     }
 
     #[test]
