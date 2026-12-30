@@ -46,7 +46,7 @@ pub use self::telemetry::{
     DStoragePhaseTimerSnapshot, DStoragePhaseTimers, DStoragePhaseTimersSnapshot,
     DStorageTelemetrySnapshot, begin_dstorage_phase_timers_session, dstorage_phase_timers,
     dstorage_phase_timers_snapshot, dstorage_telemetry_snapshot, format_dstorage_telemetry_summary,
-    reset_dstorage_phase_timers,
+    reset_dstorage_phase_timers, try_dstorage_telemetry_snapshot,
 };
 
 #[cfg(test)]

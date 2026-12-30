@@ -5,6 +5,7 @@ mod cpu_shadow;
 mod dual_depth_uav;
 pub(crate) mod gfx10_swizzle;
 mod reaper;
+mod reaper_try;
 mod timeline_poll;
 mod upload;
 mod upload_buckets;

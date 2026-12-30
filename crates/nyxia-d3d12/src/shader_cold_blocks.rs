@@ -47,6 +47,9 @@ struct Block {
     len: usize,
     /// The saved shader cache holds these bytes' module.
     saved: AtomicBool,
+    /// Atomic mirror of `matches!(at, At::Memory(_))` updated with `Ordering::Release` under
+    /// `self.at` and read lock-free with `Ordering::Acquire` by [`ColdBytes::in_memory`].
+    in_memory: AtomicBool,
     at: Mutex<At>,
 }
 
@@ -65,6 +68,7 @@ impl From<Arc<[u8]>> for ColdBytes {
         Self(Arc::new(Block {
             len: bytes.len(),
             saved: AtomicBool::new(false),
+            in_memory: AtomicBool::new(true),
             at: Mutex::new(At::Memory(bytes)),
         }))
     }
@@ -81,11 +85,12 @@ impl ColdBytes {
         self.0.len
     }
 
-    /// The bytes held in memory: all of them, or none once the block has left.
+    /// The bytes held in memory: all of them, or none once the block has left (lock-free).
     pub(crate) fn in_memory(&self) -> usize {
-        match &*locked(&self.0.at) {
-            At::Memory(bytes) => bytes.len(),
-            At::File { .. } => 0,
+        if self.0.in_memory.load(Ordering::Acquire) {
+            self.0.len
+        } else {
+            0
         }
     }
 
@@ -257,8 +262,11 @@ impl Scratch {
                 continue;
             };
             match saved.get(&key).and_then(|bytes| bytes.read().ok()) {
-                Some(bytes) if *blake3::hash(&bytes).as_bytes() == *digest => {
+                Some(bytes)
+                    if bytes.len() == block.len && *blake3::hash(&bytes).as_bytes() == *digest =>
+                {
                     *at = At::Memory(bytes);
+                    block.in_memory.store(true, Ordering::Release);
                     restored += 1;
                 }
                 _ => {
@@ -372,6 +380,7 @@ impl StagedShaderModules {
                     offset,
                     digest,
                 };
+                block.0.in_memory.store(false, Ordering::Release);
             }
         }
         done.file_bytes = scratch.size();

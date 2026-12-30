@@ -832,6 +832,14 @@ pub struct DescriptorScans {
     pub off_submit_slots: u64,
     /// Time those syncs took, scan included.
     pub off_submit_ms: f64,
+    /// Exclusive write locks taken on the Xbox descriptor token table.
+    pub token_exclusive_locks: u64,
+    /// Descriptor token lookups satisfied under the shared read lock.
+    pub token_shared_hits: u64,
+    /// Descriptor slots copied by `CopyDescriptors*`.
+    pub copied_slots: u64,
+    /// Contiguous destination runs committed by `CopyDescriptors*`.
+    pub copied_runs: u64,
 }
 
 /// What one sync spent after its scan.
@@ -932,6 +940,10 @@ fn descriptor_scans(
         off_submit_syncs,
         off_submit_slots,
         off_submit_ns,
+        token_exclusive_locks,
+        token_shared_hits,
+        copied_slots,
+        copied_runs,
     ] = std::array::from_fn(|i| now[i].saturating_sub(seen[i]));
     let measured_ms = if cycles == 0 {
         0.0
@@ -956,6 +968,10 @@ fn descriptor_scans(
         off_submit_syncs,
         off_submit_slots,
         off_submit_ms: off_submit_ns as f64 / 1e6,
+        token_exclusive_locks,
+        token_shared_hits,
+        copied_slots,
+        copied_runs,
     }
 }
 
@@ -1095,6 +1111,33 @@ pub(crate) fn add_descriptor_slot_results(mirrored: u64, cleared: u64, left: u64
 /// Count blocks of descriptor slots that had changed.
 pub(crate) fn add_descriptor_changed_blocks(blocks: u64) {
     add_descriptor_entries([(totals::desc::CHANGED_BLOCKS, blocks)]);
+}
+
+/// Count one exclusive write lock taken on the descriptor token table.
+#[inline]
+pub(crate) fn add_descriptor_token_exclusive_lock() {
+    if enabled() {
+        add_descriptor_entries([(totals::desc::TOKEN_EXCLUSIVE_LOCKS, 1)]);
+    }
+}
+
+/// Count descriptor token lookups satisfied under the shared read lock.
+#[inline]
+pub(crate) fn add_descriptor_token_shared_hits(hits: u64) {
+    if enabled() {
+        add_descriptor_entries([(totals::desc::TOKEN_SHARED_HITS, hits)]);
+    }
+}
+
+/// Count `CopyDescriptors*` copied slots and contiguous destination runs.
+#[inline]
+pub(crate) fn add_descriptor_copy(slots: u64, runs: u64) {
+    if enabled() {
+        add_descriptor_entries([
+            (totals::desc::COPIED_SLOTS, slots),
+            (totals::desc::COPIED_RUNS, runs),
+        ]);
+    }
 }
 
 fn upload_copies(
@@ -1581,6 +1624,19 @@ pub fn format_slow_frame(f: &SlowFrame) -> String {
             d.off_submit_ms
         );
     }
+    let d = f.descriptors;
+    if d.token_exclusive_locks > 0
+        || d.token_shared_hits > 0
+        || d.copied_slots > 0
+        || d.copied_runs > 0
+    {
+        let _ = write!(
+            line,
+            " desc_token_exclusive_locks={} desc_token_shared_hits={} \
+             desc_copied_slots={} desc_copied_runs={}",
+            d.token_exclusive_locks, d.token_shared_hits, d.copied_slots, d.copied_runs
+        );
+    }
     if f.uploads.staged_bytes > 0 {
         let u = f.uploads;
         let mb = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
@@ -1685,10 +1741,52 @@ pub fn snapshot() -> Snapshot {
     }
 }
 
+/// Read-only, non-blocking snapshot of session totals so far.
+///
+/// Unlike [`snapshot`], this never harvests GPU timestamps, never submits to the host queue,
+/// never prints to `stderr`, never invokes OS fault queries (reading the background sampler's
+/// cached count instead), and never mutates session or timer state. Returns `None` immediately
+/// when another thread currently holds the session lock (for example during `on_present`) or the
+/// registry of the threads' totals.
+#[must_use]
+pub fn try_snapshot_read_only() -> Option<Snapshot> {
+    let s = match session().try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(poison)) => poison.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    let current = totals::try_read_all()?;
+    Some(Snapshot {
+        limit_ms: CONTROL.limit_ms.load(Ordering::Relaxed),
+        gpu_timing: gpu_timing_enabled(),
+        frames: s.frames,
+        slow_frames: s.slow_frames,
+        total: s.total,
+        slow_total: s.slow_total,
+        other_total: s.other_total,
+        worst: s.worst.clone(),
+        readback: s.readback.clone(),
+        descriptors: descriptor_scans(current.descriptors, s.descriptors_start),
+        uploads: upload_copies(current.uploads, s.uploads_start),
+        hard_faults: s
+            .faults_start
+            .map(|start| faults::latest().saturating_sub(start)),
+        slow_hard_faults: s.slow_hard_faults,
+        in_progress_ms: s
+            .last
+            .map_or(0.0, |(at, _)| at.elapsed().as_secs_f64() * 1000.0),
+        gpu_dropped_spans: gpu::dropped_spans(),
+    })
+}
+
 /// Start a new session's totals.
 pub fn begin_session() {
-    *lock(session()) = Session::new();
-    CONTROL.present_thread.store(0, Ordering::Relaxed);
+    {
+        // Under the lock, or a present in between would be forgotten.
+        let mut session = lock(session());
+        *session = Session::new();
+        CONTROL.present_thread.store(0, Ordering::Relaxed);
+    }
     CONTROL.device_lost.store(false, Ordering::Release);
     lock(fence_events()).clear();
     lock(readback_reason()).take();

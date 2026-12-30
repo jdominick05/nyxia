@@ -22,7 +22,7 @@
 
 use std::ops::Deref;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, TryLockError};
 
 use super::{COUNT, lock};
 
@@ -46,7 +46,7 @@ impl<T> Deref for CachePadded<T> {
     }
 }
 
-pub(super) const DESCRIPTOR_COUNT: usize = 18;
+pub(super) const DESCRIPTOR_COUNT: usize = 22;
 pub(super) const UPLOAD_COUNT: usize = 7;
 pub(super) const MISC_COUNT: usize = 4;
 
@@ -70,6 +70,10 @@ pub(super) mod desc {
     pub(in crate::frame_cost) const OFF_SUBMIT_SYNCS: usize = 15;
     pub(in crate::frame_cost) const OFF_SUBMIT_SLOTS: usize = 16;
     pub(in crate::frame_cost) const OFF_SUBMIT_NS: usize = 17;
+    pub(in crate::frame_cost) const TOKEN_EXCLUSIVE_LOCKS: usize = 18;
+    pub(in crate::frame_cost) const TOKEN_SHARED_HITS: usize = 19;
+    pub(in crate::frame_cost) const COPIED_SLOTS: usize = 20;
+    pub(in crate::frame_cost) const COPIED_RUNS: usize = 21;
 }
 
 /// Indices into [`ThreadTotals::uploads`] and [`TotalsSnapshot::uploads`].
@@ -216,7 +220,19 @@ pub(super) fn retire(slot: Arc<ThreadTotals>) {
 
 /// Read all monotonic totals across exited and live threads.
 pub(super) fn read_all() -> TotalsSnapshot {
-    let reg = lock(&registry().state);
+    sum(&lock(&registry().state))
+}
+
+/// [`read_all`], or `None` while another thread holds the registry.
+pub(super) fn try_read_all() -> Option<TotalsSnapshot> {
+    match registry().state.try_lock() {
+        Ok(reg) => Some(sum(&reg)),
+        Err(TryLockError::Poisoned(reg)) => Some(sum(&reg.into_inner())),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
+fn sum(reg: &RegistryState) -> TotalsSnapshot {
     let mut total = reg.exited;
     for slot in &reg.live {
         add_array(&mut total.other_ns, &slot.other_ns);

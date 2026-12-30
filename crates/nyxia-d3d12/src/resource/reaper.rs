@@ -292,6 +292,19 @@ impl DeferredTextureReaper {
         inner.child_views.values().map(|v| v.len() as u64).sum()
     }
 
+    /// Non-blocking `(pending_count, pending_bytes, child_view_count)` snapshot for live
+    /// inspection. Returns `None` immediately when another thread holds `inner` (for example
+    /// while `reap_completed` polls timeline fences).
+    pub(crate) fn try_ledger_counts(&self) -> Option<(u64, u64, u64)> {
+        let inner = match self.inner.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        let child_views = inner.child_views.values().map(|v| v.len() as u64).sum();
+        Some((inner.retired.len() as u64, inner.retired_bytes, child_views))
+    }
+
     /// Record a shader-visible SRV/UAV child [`TextureViewId`] created over `texture_id` so
     /// live reclamation can scrub it from live descriptor heaps before destroying `texture_id`.
     pub(crate) fn register_child_view(&self, texture_id: TextureId, view_id: TextureViewId) {
@@ -1275,5 +1288,13 @@ mod tests {
         assert_eq!(alloc_oom.reentered_live_reclaimed.load(Ordering::SeqCst), 1);
         assert!(host.texture_desc(tex_c).is_err());
         assert!(host.texture_desc(tex_d).is_err());
+    }
+
+    #[test]
+    fn try_ledger_counts_returns_none_when_reaper_inner_is_held() {
+        let reaper = DeferredTextureReaper::new_detached();
+        assert_eq!(reaper.try_ledger_counts(), Some((0, 0, 0)));
+        let _held = reaper.inner.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(reaper.try_ledger_counts(), None);
     }
 }

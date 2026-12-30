@@ -85,6 +85,7 @@ pub(crate) struct BootProbeCliOptions<'a> {
     pub(crate) pipeline_cache: Option<&'a Path>,
     pub(crate) shader_cache: Option<&'a Path>,
     pub(crate) save_dir: Option<&'a Path>,
+    pub(crate) debug_channel: Option<&'a str>,
 }
 
 /// Run a staged live multi-module Win64 boot probe on a `.szvd` virtual disk.
@@ -194,6 +195,7 @@ fn run_boot_probe_with_facts_and_dump(
         None,
         false,
         std::time::Instant::now(),
+        None,
         dump_outcome,
         nonblack_dump_outcome,
         &mut late_dump_outcome,
@@ -236,6 +238,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
     save_slot_paths: Option<&SaveSlotPaths>,
     enable_frame_time_stats: bool,
     session_started_at: std::time::Instant,
+    debug_state: Option<Arc<crate::debug_channel::BootProbeDebugState>>,
     dump_outcome: &mut FirstFrameDumpOutcome,
     nonblack_dump_outcome: &mut FirstNonBlackFrameDumpOutcome,
     late_dump_outcome: &mut LateFrameDumpOutcome,
@@ -309,6 +312,9 @@ fn run_boot_probe_with_facts_and_dump_inner(
         nyxia_hle::console_model::resolve_report(nyxia_hle::console_model::ConsoleModel::SeriesX);
     ctx.set_console_model(probe_console_report.model);
     mem_ledger.attach_guest(&ctx);
+    if let Some(dbg) = debug_state.as_ref() {
+        dbg.attach_kernel(&ctx);
+    }
     let manager = ctx.modules();
     for &(module, symbol, addr) in d3d12_export_table() {
         manager.register_export(module, symbol, addr);
@@ -493,6 +499,14 @@ fn run_boot_probe_with_facts_and_dump_inner(
     if let Some(host) = &session_host {
         mem_ledger.attach_host(host);
     }
+    if let Some(dbg) = debug_state.as_ref() {
+        if let Some(host) = &session_host {
+            dbg.attach_host(host);
+        }
+        if let Some(cache) = d3d_ctx.as_ref().and_then(|c| c.shader_cache.as_ref()) {
+            dbg.attach_shader_cache(cache);
+        }
+    }
     let checkpoint_stats = pipeline_cache_saver
         .as_ref()
         .and_then(PipelineCacheSaver::checkpoint_stats);
@@ -503,10 +517,22 @@ fn run_boot_probe_with_facts_and_dump_inner(
         shader_cache_saver,
         usage_saver,
         shader_cache_out: Some(Arc::clone(&shader_cache_slot)),
+        debug_state: debug_state.clone(),
         quiesce: true,
     };
     // Declared after the host guard so that error returns sample before the host shuts down.
     let _mem_ledger_stop = mem_ledger.stop_on_drop();
+    struct BootProbeDebugShutdownGuard(Option<Arc<crate::debug_channel::BootProbeDebugState>>);
+    impl Drop for BootProbeDebugShutdownGuard {
+        fn drop(&mut self) {
+            if let Some(dbg) = self.0.as_ref() {
+                dbg.note_shutting_down();
+            }
+        }
+    }
+    // Declared after `_mem_ledger_stop` so `run_state` transitions to `"shutting_down"` before
+    // host teardown and cache flushing begin.
+    let _debug_shutdown_guard = BootProbeDebugShutdownGuard(debug_state.clone());
     let mut host_resources_guard = HostResourcesSnapshotGuard {
         host: session_host_for_stats,
         out: host_resources_outcome,
@@ -638,6 +664,9 @@ fn run_boot_probe_with_facts_and_dump_inner(
 
     let mut out = String::new();
     let mut recent_calls_appended = false;
+    if let Some(dbg) = debug_state.as_ref() {
+        dbg.set_phase(crate::debug_channel::BootProbePhase::Running);
+    }
     match stage {
         BootStage::Map => {
             // `BootStage::Map` never executes guest code (`invoke_tls_callbacks = false`,
@@ -869,6 +898,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
                 let worker_d3d = d3d_ctx.clone();
                 let worker_entry_path = entry_path.clone();
                 let worker_mem_ledger = Arc::clone(&mem_ledger);
+                let worker_debug_state = debug_state.clone();
                 let worker_szvd_display = path.display().to_string();
                 let handle = match std::thread::Builder::new()
                     .name("nyxia-guest-entry".to_string())
@@ -969,6 +999,12 @@ fn run_boot_probe_with_facts_and_dump_inner(
                                 exception_code,
                                 rip,
                             }) => {
+                                if let Some(dbg) = worker_debug_state.as_ref() {
+                                    dbg.note_fault(
+                                        exception_code,
+                                        Some(worker_ctx.worker_fault_count()),
+                                    );
+                                }
                                 let fault_rva = lookup_module_base_for_pc(rip)
                                     .map(|base| rip.saturating_sub(base));
                                 let thread_summary = worker_ctx.handles().try_thread_summary();
@@ -1018,6 +1054,9 @@ fn run_boot_probe_with_facts_and_dump_inner(
                         let _ = writeln!(out, "Status: EXITED");
                         status = BootProbeStatus::Exited;
                         exit_code = Some(code);
+                        if let Some(dbg) = debug_state.as_ref() {
+                            dbg.note_exited(code, Some(ctx.worker_fault_count()));
+                        }
                         if let Some(summary) = thread_summary {
                             let worker_fault_count = ctx.worker_fault_count();
                             if worker_fault_count > 0
@@ -1089,6 +1128,9 @@ fn run_boot_probe_with_facts_and_dump_inner(
                         status = BootProbeStatus::Faulted;
                         exit_code = None;
                         fault_exception_code = Some(exception_code);
+                        if let Some(dbg) = debug_state.as_ref() {
+                            dbg.note_fault(exception_code, Some(worker_fault_count));
+                        }
                         if thread_summary_has_live_threads(&thread_summary) {
                             if let Some(sink) = frame_sink.as_ref() {
                                 sink.request_stop();
@@ -1128,6 +1170,9 @@ fn run_boot_probe_with_facts_and_dump_inner(
                         append_recent_hle_calls(&mut out);
                         recent_calls_appended = true;
                         status = BootProbeStatus::Timeout;
+                        if let Some(dbg) = debug_state.as_ref() {
+                            dbg.set_phase(crate::debug_channel::BootProbePhase::Timeout);
+                        }
                         // Intentionally detach the runaway worker thread, leak `ctx`, and
                         // forget the D3D12 runtime guard so mapped guest code and .pdata spans
                         // are not unmapped under the worker and teardown never blocks on
@@ -1316,6 +1361,19 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
     let resolved_save_slot_paths =
         resolve_active_slot_paths(&effective_save_location, &probe_save_cfg)
             .map_err(|e| anyhow::anyhow!("resolve active save slot: {e}"))?;
+    let (debug_state, _debug_server) = match opts.debug_channel {
+        Some(channel_name) => {
+            let state = crate::debug_channel::BootProbeDebugState::new(started);
+            let view = crate::debug_channel::DebugSessionView::from_boot_probe(Arc::clone(&state));
+            let server = crate::debug_channel::DebugChannelServer::start(
+                channel_name,
+                view as Arc<dyn crate::debug_channel::DebugDataProvider>,
+            )
+            .map_err(|err| anyhow::anyhow!("start --debug-channel '{channel_name}': {err}"))?;
+            (Some(state), Some(server))
+        }
+        None => (None, None),
+    };
     match run_boot_probe_with_facts_and_dump_inner(
         opts.path,
         opts.entry,
@@ -1333,6 +1391,7 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
         resolved_save_slot_paths.as_ref(),
         opts.summary_json.is_some(),
         started,
+        debug_state,
         &mut dump_outcome,
         &mut nonblack_dump_outcome,
         &mut late_dump_outcome,

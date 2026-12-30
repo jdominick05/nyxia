@@ -77,8 +77,8 @@ pub use heap::{HEAP_ALIGNMENT, HEAP_ZERO_MEMORY, HeapManager};
 pub use kernel::{
     GUEST_VA_LIMIT_40BIT, GpuHeapAllocation, GuestEntryOutcome, GuestGpuHeapAllocator,
     KernelContext, KernelGuard, UnhandledExceptionFilterState, VirtualAllocationInfo,
-    VirtualAllocationOrigin, XInputCapabilities, XInputGamepad, XInputState, XInputVibration,
-    active_unhandled_exception_filter_state, register_kernel_exports,
+    VirtualAllocationOrigin, VirtualMemoryBusy, XInputCapabilities, XInputGamepad, XInputState,
+    XInputVibration, active_unhandled_exception_filter_state, register_kernel_exports,
     run_guest_entry_catching_faults, translate_guest_path,
 };
 pub use kernel::{GuestMemoryLedger, GuestMemoryLedgerSnapshot, detached_guest_memory_snapshot};

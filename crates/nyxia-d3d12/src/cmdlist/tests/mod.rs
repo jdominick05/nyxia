@@ -1,3 +1,4 @@
+mod clear_state_tests;
 mod copy_clear_binding_tests;
 mod direct_mesh_tests;
 pub(crate) mod indirect_tests;
@@ -8369,13 +8370,20 @@ fn xbox_copymem_slot_62_validates_and_records_host_and_uma_copies() {
     );
     assert!(cl.state.snapshot_pending_uma_copies().is_empty());
 
-    // ClearState also clears pending UMA copies.
+    // ClearState resets only pipeline and binding state; already-recorded UMA copies stay queued
+    // until Reset so submission runs them as if ClearState had not been called.
     assert_eq!(
         unsafe { xbox_cmdlist_ext_slot_62(cl_ptr, 0x6000_0000, 0x6000_1000, 64, 0) },
         S_OK
     );
     assert_eq!(cl.state.snapshot_pending_uma_copies().len(), 1);
     unsafe { ((*cl.vtbl).clear_state)(cl_ptr, std::ptr::null_mut()) };
+    assert_eq!(cl.state.snapshot_pending_uma_copies().len(), 1);
+    assert_eq!(unsafe { ((*cl.vtbl).close)(cl_ptr) }, S_OK);
+    assert_eq!(
+        unsafe { ((*cl.vtbl).reset)(cl_ptr, std::ptr::null_mut(), std::ptr::null_mut()) },
+        S_OK
+    );
     assert!(cl.state.snapshot_pending_uma_copies().is_empty());
 
     // Privacy-safe trace formatters never include addresses.
@@ -8649,7 +8657,8 @@ fn cmdlist_queries_validate_bounds_types_and_record_pending_resolves() {
     );
     assert!(cl.state.snapshot_pending_query_resolves().is_empty());
 
-    // ClearState also clears pending query resolves.
+    // ClearState resets only pipeline and binding state; already-recorded query resolves stay
+    // queued until Reset so submission materializes them as if ClearState had not been called.
     unsafe {
         ((*cl.vtbl).resolve_query_data)(
             cl_ptr,
@@ -8663,6 +8672,12 @@ fn cmdlist_queries_validate_bounds_types_and_record_pending_resolves() {
     }
     assert_eq!(cl.state.snapshot_pending_query_resolves().len(), 1);
     unsafe { ((*cl.vtbl).clear_state)(cl_ptr, std::ptr::null_mut()) };
+    assert_eq!(cl.state.snapshot_pending_query_resolves().len(), 1);
+    assert_eq!(unsafe { ((*cl.vtbl).close)(cl_ptr) }, S_OK);
+    assert_eq!(
+        unsafe { ((*cl.vtbl).reset)(cl_ptr, std::ptr::null_mut(), std::ptr::null_mut()) },
+        S_OK
+    );
     assert!(cl.state.snapshot_pending_query_resolves().is_empty());
 }
 

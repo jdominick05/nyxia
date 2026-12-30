@@ -205,6 +205,7 @@ fn map_probe_cli_options<'a>(
         pipeline_cache: None,
         shader_cache: None,
         save_dir: None,
+        debug_channel: None,
     }
 }
 
@@ -406,6 +407,7 @@ fn boot_probe_cli_error_path_quiet_emits_line_even_when_json_write_fails() {
         pipeline_cache: None,
         shader_cache: None,
         save_dir: None,
+        debug_channel: None,
     };
     let mut out = Vec::<u8>::new();
     let err = run_boot_probe_cli(&opts, &mut out).unwrap_err();
@@ -473,6 +475,7 @@ fn boot_probe_cli_error_path_preserves_probe_cause_when_quiet_stdout_write_fails
         pipeline_cache: None,
         shader_cache: None,
         save_dir: None,
+        debug_channel: None,
     };
     let mut writer = FailingWriter;
     let err = run_boot_probe_cli(&opts, &mut writer).unwrap_err();
@@ -546,6 +549,7 @@ fn boot_probe_cli_entry_exited_summary_json() {
         pipeline_cache: None,
         shader_cache: None,
         save_dir: None,
+        debug_channel: None,
     };
     let mut out = Vec::<u8>::new();
     run_boot_probe_cli(&opts, &mut out).unwrap();

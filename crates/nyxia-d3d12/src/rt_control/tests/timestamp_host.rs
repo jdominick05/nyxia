@@ -43,6 +43,10 @@ impl TimestampTestHost {
         self.resolve_queries_calls.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn submissions(&self) -> u64 {
+        self.inner.submissions()
+    }
+
     /// Report every fence as passed.
     pub(crate) fn complete_all_fences(&self) {
         for value in self.fence_values.lock().unwrap().values_mut() {

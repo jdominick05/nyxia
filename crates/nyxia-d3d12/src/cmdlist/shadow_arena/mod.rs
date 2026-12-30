@@ -103,8 +103,8 @@ pub(crate) use late_write::{LATE_WRITE_SUBMIT_LIMIT, MAX_LATE_WRITE_PROBES};
 pub(crate) use late_write::{
     LateWriteProbe, LateWriteSource, head16_hex, late_write_probes_pending, nonzero_bytes,
 };
-pub(crate) use ledger::walk_shadow_arenas;
 pub use ledger::{ShadowArenaWalk, ShadowOriginWalk};
+pub(crate) use ledger::{try_walk_shadow_arenas, walk_shadow_arenas};
 pub use owner::MAX_SUBMIT_SCAN_SHADOW_BYTES;
 pub use owner::{
     MutatingShadowSubrange, ShadowArenaEnsureOutcome, ShadowArenaEntry, ShadowArenaOwner,

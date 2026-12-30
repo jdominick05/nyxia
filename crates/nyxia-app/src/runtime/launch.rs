@@ -67,6 +67,7 @@ pub(crate) struct LaunchSessionTelemetry {
     pub(crate) resolved_entry: Option<String>,
     pub(crate) exit_code: Option<i32>,
     pub(crate) faulted: bool,
+    pub(crate) fault_exception_code: Option<u32>,
     pub(crate) gpu_initialized: bool,
     pub(crate) faults: BootFaultSummary,
     pub(crate) worker_fault_count: Option<u64>,
@@ -809,6 +810,26 @@ impl LaunchSession {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    /// Build a weak/`Arc` read-only view for the opt-in local debug channel (`--debug-channel`).
+    #[must_use]
+    pub(crate) fn debug_session_view(&self) -> Arc<crate::debug_channel::DebugSessionView> {
+        crate::debug_channel::DebugSessionView::from_launch(
+            crate::debug_channel::LaunchDebugHandles {
+                session_started_at: self.session_started_at,
+                frame_sink: Arc::clone(&self.frame_sink),
+                state: Arc::clone(&self.state),
+                telemetry: Arc::clone(&self.telemetry),
+                session_host: Arc::clone(&self.session_host),
+                shader_cache: Arc::clone(&self.shader_cache),
+                kernel: Arc::clone(&self.kernel),
+                native_teardown_done: Arc::clone(&self.native_teardown_done),
+                stopping: Arc::new(AtomicBool::new(self.stop_initiated.load(Ordering::Acquire))),
+                baseline_gpu_milestones: snapshot_gpu_execution_milestones(),
+                baseline_dstorage: nyxia_hle::dstorage::dstorage_telemetry_snapshot(),
+            },
+        )
     }
 
     /// Return whether a ReBAR guest graphics slab allocator was installed for this session.
