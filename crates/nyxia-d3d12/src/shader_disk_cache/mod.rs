@@ -92,5 +92,5 @@ pub(crate) use save::{
 pub(crate) use save::{
     checkpoint_shader_cache_to_path_with_threshold_and_bvh_epoch, encode_shader_cache_entries,
     encode_shader_cache_entries_with_bvh_epoch, encode_shader_cache_entries_with_chunk_target,
-    save_shader_cache_to_path_with_cap_and_fps,
+    save_shader_cache_to_path_with_cap_and_fps, save_shader_cache_to_path_with_uncompressed_cap,
 };

@@ -237,6 +237,7 @@ impl ShaderCacheSaver {
         let checkpoint_thread = std::thread::Builder::new()
             .name("nyxia-shader-cache-checkpoint".to_string())
             .spawn(move || {
+                nyxia_d3d12::remove_shader_scratch_leftovers(&bg_path);
                 let (lock, cvar) = &*bg_stop;
                 let mut stopped = lock.lock().unwrap_or_else(|p| p.into_inner());
                 loop {

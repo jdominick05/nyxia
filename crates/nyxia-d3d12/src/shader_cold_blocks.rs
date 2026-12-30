@@ -138,6 +138,11 @@ pub(crate) struct Scratch {
     reads: AtomicU64,
 }
 
+/// Remove scratch files that earlier processes left behind beside the shader cache.
+pub fn remove_shader_scratch_leftovers(cache_path: &Path) {
+    NativeScratch.remove_leftovers(&directory_of(cache_path));
+}
+
 /// The directory of a shader cache file.
 fn directory_of(cache_path: &Path) -> PathBuf {
     cache_path

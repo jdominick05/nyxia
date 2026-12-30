@@ -190,6 +190,32 @@ fn only_saved_modules_leave_and_they_come_back_bit_for_bit() {
 }
 
 #[test]
+fn a_save_cut_at_its_cap_keeps_what_it_holds_eligible() {
+    let dir = Dir::new("cap");
+    let path = dir.0.join("shaders.spvcache");
+    // All four are saved; a fifth module then makes the next save a full one.
+    let cache = saved_cache(&path);
+    lookup(&cache, 9);
+    // Room for two modules and a half.
+    let room = words(0).len() * 4 * 5 / 2;
+    let outcome = crate::shader_disk_cache::save_shader_cache_to_path_with_uncompressed_cap(
+        &cache, &path, room,
+    )
+    .expect("saved");
+    assert!(outcome.truncated_at_cap);
+    assert!((1..5).contains(&outcome.saved_entries), "{outcome:?}");
+
+    assert_eq!(
+        move_out(&cache, &path).moved_modules,
+        outcome.saved_entries,
+        "what the file holds may leave, and only that"
+    );
+    for tag in [0, 1, 2, 3, 9] {
+        assert_eq!(lookup(&cache, tag), words(tag), "module {tag}");
+    }
+}
+
+#[test]
 fn loaded_modules_count_as_saved_and_the_file_goes_with_the_cache() {
     let dir = Dir::new("loaded");
     let path = dir.0.join("shaders.spvcache");
