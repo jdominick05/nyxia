@@ -319,6 +319,17 @@ pub(crate) fn add_origin(row: usize, line: String) {
     }
 }
 
+/// `(reason, recorded, root lines)` of the rows of the pipeline `hash`.
+#[cfg(test)]
+pub(crate) fn rows_for_test(hash: [u8; 32]) -> Vec<(&'static str, u64, Vec<String>)> {
+    ledger()
+        .rows
+        .iter()
+        .filter(|row| row.pipeline.as_ref().is_some_and(|p| p.hash == hash))
+        .map(|row| (row.reason, row.recorded, row.roots.clone()))
+        .collect()
+}
+
 /// Print a row when it is first skipped, before any submission is known.
 pub(crate) fn announce(row: usize) {
     let ledger = ledger();
