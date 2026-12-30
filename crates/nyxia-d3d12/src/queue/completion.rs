@@ -586,14 +586,13 @@ impl ScratchBufferReaper {
         (!self.is_failed()).then(|| self.cpu_work.load(Ordering::Acquire) as u64)
     }
 
-    /// Non-blockingly test whether `ticket` has completed on this queue's timeline fence.
+    /// Non-blockingly query the highest timeline ticket confirmed complete on this queue.
     ///
     /// Holds `drained_clean.read()` so `CommandQueueState::drop` cannot destroy `self.fence`
-    /// while polling. Returns `Err(())` if this queue's fence failed.
-    pub(crate) fn is_ticket_completed(&self, ticket: u64) -> Result<bool, ()> {
-        if ticket == 0 {
-            return Ok(true);
-        }
+    /// while polling. Returns `Ok(u64::MAX)` when the queue already drained cleanly (so every
+    /// ticket compares complete), `Ok(completed)` from a single `HostGpu::fence_value` query,
+    /// or `Err(())` if this queue's fence failed.
+    pub(crate) fn completed_ticket(&self) -> Result<u64, ()> {
         if self.is_failed() {
             return Err(());
         }
@@ -602,18 +601,29 @@ impl ScratchBufferReaper {
             return Err(());
         }
         if *drained_clean {
-            return Ok(true);
+            return Ok(u64::MAX);
         }
         match self.host.fence_value(self.fence) {
             Ok(completed) => {
                 self.retire_diag_psb_uma_tickets_up_to(completed);
-                Ok(completed >= ticket)
+                Ok(completed)
             }
             Err(err) => {
                 self.mark_failed_with_reason_while_fence_live(matches!(err, GpuError::DeviceLost));
                 Err(())
             }
         }
+    }
+
+    /// Non-blockingly test whether `ticket` has completed on this queue's timeline fence.
+    ///
+    /// Holds `drained_clean.read()` so `CommandQueueState::drop` cannot destroy `self.fence`
+    /// while polling. Returns `Err(())` if this queue's fence failed.
+    pub(crate) fn is_ticket_completed(&self, ticket: u64) -> Result<bool, ()> {
+        if ticket == 0 {
+            return Ok(true);
+        }
+        self.completed_ticket().map(|completed| completed >= ticket)
     }
 
     /// Wait with a bounded timeout for `ticket` to complete on this queue's timeline fence.
@@ -888,6 +898,16 @@ impl ScratchBufferReaper {
             );
         }
         self.host.destroy_fence(self.fence);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_failed_for_test(&self) {
+        self.mark_failed_with_reason(false);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drain_clean_for_test(&self, confirmed_ticket: u64) {
+        self.drain_clean_and_destroy_fence(confirmed_ticket);
     }
 }
 

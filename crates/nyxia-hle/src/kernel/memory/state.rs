@@ -1,29 +1,23 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, RwLock};
+#[cfg(test)]
+use std::num::NonZeroUsize;
+use std::sync::Arc;
 
 use nyxia_os::VirtualRegion;
 
 use super::allocation::{GuestAllocation, HostReservation};
 use super::backing::BackingAliasTable;
 use super::ledger::GuestMemoryLedger;
+#[cfg(test)]
+use super::pins::VirtualRangePin;
+use super::pins::{PinOverlap, PinTable};
 use super::types::VirtualAllocationOrigin;
-
-#[derive(Debug, Clone, Copy)]
-pub(in crate::kernel) struct PinnedRange {
-    pub(in crate::kernel) id: u64,
-    pub(in crate::kernel) start: usize,
-    pub(in crate::kernel) end: usize,
-    pub(in crate::kernel) writable: bool,
-    /// Held for the lifetime of a zero-copy import rather than a short read or write.
-    pub(in crate::kernel) import: bool,
-}
 
 #[derive(Debug, Default)]
 pub(in crate::kernel) struct VirtualMemoryState {
     pub(in crate::kernel) allocations: BTreeMap<usize, GuestAllocation>,
     pub(in crate::kernel) reservations: HashMap<usize, HostReservation>,
-    pub(in crate::kernel) pinned_ranges: Vec<PinnedRange>,
-    pub(super) next_pin_id: u64,
+    pub(super) pins: PinTable,
     pub(super) page_mapping_aliases: BackingAliasTable,
     pub(super) ledger: Arc<GuestMemoryLedger>,
 }
@@ -44,9 +38,7 @@ impl VirtualMemoryState {
     }
 
     pub(super) fn has_overlapping_pin(&self, start: usize, end: usize) -> bool {
-        self.pinned_ranges
-            .iter()
-            .any(|pin| start < pin.end && pin.start < end)
+        self.pins.has_overlapping_pin(start, end)
     }
 
     pub(super) fn has_overlapping_allocation(&self, start: usize, end: usize) -> bool {
@@ -60,9 +52,39 @@ impl VirtualMemoryState {
     }
 
     pub(super) fn has_overlapping_writable_pin(&self, start: usize, end: usize) -> bool {
-        self.pinned_ranges
-            .iter()
-            .any(|pin| pin.writable && start < pin.end && pin.start < end)
+        self.pins.has_overlapping_writable_pin(start, end)
+    }
+
+    /// Return `true` and record the rejected-free counters when any live pin overlaps
+    /// `[start, end)`.
+    pub(super) fn reject_free_if_pinned(&self, start: usize, end: usize) -> bool {
+        match self.pins.check_overlap_for_free(start, end) {
+            PinOverlap::None => false,
+            PinOverlap::Other => {
+                self.ledger
+                    .record_rejected_free(false, end.saturating_sub(start));
+                true
+            }
+            PinOverlap::Import => {
+                self.ledger
+                    .record_rejected_free(true, end.saturating_sub(start));
+                true
+            }
+        }
+    }
+
+    /// Insert a synthetic pin directly into the pin table for tests that bypass page-state
+    /// validation (such as verifying decommit rejects a pin before skipping uncommitted pages).
+    #[cfg(test)]
+    pub(in crate::kernel) fn insert_test_pin(
+        &self,
+        start: usize,
+        end: usize,
+        writable: bool,
+        import: bool,
+    ) -> VirtualRangePin {
+        let start = NonZeroUsize::new(start).expect("test pin start must be non-zero");
+        self.pins.insert(start, end, writable, import)
     }
 
     pub(super) fn host_region_for(&self, reservation_base: usize) -> Option<VirtualRegion> {
@@ -97,16 +119,6 @@ impl VirtualMemoryState {
         self.allocations.insert(piece.region.base(), piece);
     }
 
-    /// Count a release or decommit of `[start, end)` that a pin is about to reject.
-    pub(super) fn note_rejected_free(&self, start: usize, end: usize) {
-        let import_pinned = self
-            .pinned_ranges
-            .iter()
-            .any(|pin| pin.import && start < pin.end && pin.start < end);
-        self.ledger
-            .record_rejected_free(import_pinned, end.saturating_sub(start));
-    }
-
     pub(super) fn remove_piece_and_release_if_last(
         &mut self,
         base: usize,
@@ -124,26 +136,6 @@ impl VirtualMemoryState {
             }
         }
         Some((alloc, host_region_to_free))
-    }
-}
-
-/// Lifetime guard pinning a committed, CPU-readable guest virtual-memory range against
-/// `VirtualFree(MEM_DECOMMIT | MEM_RELEASE)` and `VirtualProtect` calls that revoke readability.
-pub struct VirtualRangePin {
-    pub(super) state: Arc<RwLock<VirtualMemoryState>>,
-    pub(super) pin_id: u64,
-}
-
-impl Drop for VirtualRangePin {
-    fn drop(&mut self) {
-        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = guard
-            .pinned_ranges
-            .iter()
-            .position(|pin| pin.id == self.pin_id)
-        {
-            guard.pinned_ranges.swap_remove(pos);
-        }
     }
 }
 
