@@ -482,7 +482,6 @@ fn hot_calls_do_not_touch_inner_arc_strong_count() {
     let fence = FenceId::new(1, 0);
     let barrier = BoundedBarrier::new(8);
     std::thread::scope(|scope| {
-        let _abort = barrier.abort_guard();
         for _ in 0..8 {
             let s = Arc::clone(&session);
             let b = Arc::clone(&barrier);
@@ -564,7 +563,6 @@ fn multi_thread_calls_during_revocation_never_enter_after_revoke_or_use_after_dr
         }
 
         std::thread::scope(|scope| {
-            let _abort = start.abort_guard();
             for _ in 0..CALLERS {
                 let s = Arc::clone(&session);
                 let b = Arc::clone(&start);
@@ -804,6 +802,44 @@ fn same_slot_collision_and_reentrant_leases_drop_cleanly_across_revoke() {
     );
 }
 
+#[test]
+fn threads_sharing_a_slot_keep_the_host_until_the_last_of_them_returns() {
+    const CALLERS: usize = 4;
+    for round in 0..32usize {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let drop_thread = Arc::new(Mutex::new(None));
+        let host = Arc::new(RaceProbeHost::new(
+            Arc::clone(&dropped),
+            Arc::clone(&drop_thread),
+        ));
+        let weak = Arc::downgrade(&host);
+        let revocable = RevocableHost::new(host);
+        let start = BoundedBarrier::new(CALLERS + 1);
+
+        std::thread::scope(|scope| {
+            for _ in 0..CALLERS {
+                scope.spawn(|| {
+                    start.wait("one slot, caller");
+                    // Every caller counts itself in and out of the same slot.
+                    while let Some(lease) = revocable.acquire_in_slot(0) {
+                        assert_eq!(lease.fence_value(FenceId::new(1, 0)).unwrap(), 7);
+                    }
+                });
+            }
+            scope.spawn(|| {
+                start.wait("one slot, closer");
+                for _ in 0..round {
+                    std::thread::yield_now();
+                }
+                drop(revocable.revoke().expect("the only close"));
+            });
+        });
+
+        assert!(dropped.load(Ordering::Acquire), "round {round}");
+        assert_eq!(weak.strong_count(), 0, "round {round}");
+    }
+}
+
 /// Fails on the prior `closed_call_line` implementation, which kept executing
 /// `fetch_add(1)` on every refused call even after the log budget was exhausted.
 #[test]
@@ -882,8 +918,6 @@ fn split_resource_tracker_tracks_concurrent_families_and_release_order() {
 
     let barrier = BoundedBarrier::new(4);
     std::thread::scope(|scope| {
-        let _abort = barrier.abort_guard();
-
         // Thread 1: buffers (leave half live).
         let s1 = Arc::clone(&session);
         let b1 = Arc::clone(&barrier);
