@@ -286,9 +286,14 @@ pub(super) fn is_watched_indirect(
 
 /// Compute remaining readable byte length within a backing `ResourceInner` starting at
 /// `host_offset`, intersected with the live host `BufferDesc::size`.
-fn clamped_remaining_bytes(resource: &ResourceInner, host_offset: u64, live_host_size: u64) -> u64 {
+fn clamped_remaining_bytes(
+    resource: &ResourceInner,
+    host_offset: u64,
+    host_base_offset: u64,
+    live_host_size: u64,
+) -> u64 {
     let host_rem = live_host_size.saturating_sub(host_offset);
-    let logical_off = host_offset.saturating_sub(resource.host_buffer_offset());
+    let logical_off = host_offset.saturating_sub(host_base_offset);
     let logical_rem = resource.desc.width.saturating_sub(logical_off);
     host_rem.min(logical_rem)
 }
@@ -431,6 +436,20 @@ pub(super) fn finalize_indirect_captures(
     }
 
     let _ = host.wait_idle();
+    // The copies below are submitted past the device's queues, so only this keeps a buffer that
+    // is looked up here from being destroyed when the title maps its memory anew.
+    let _epochs: Vec<_> = relevant
+        .iter()
+        .flat_map(|&idx| {
+            let p = &pending[idx];
+            let count = p.count_resource.as_ref();
+            [
+                count.and_then(|resource| resource.pin_dynamic_timeline_epoch()),
+                p.arg_resource.pin_dynamic_timeline_epoch(),
+            ]
+        })
+        .flatten()
+        .collect();
     let mut charged: u64 = 0;
     let mut any_truncated = false;
     let mut count_words: Vec<Option<u32>> = vec![None; pending.len()];
@@ -455,7 +474,15 @@ pub(super) fn finalize_indirect_captures(
             skipped_in_phase1[idx] = true;
             continue;
         };
-        let Ok(live_desc) = host.buffer_desc(cnt_buf_id) else {
+        let Some(live_cnt) = cnt_res
+            .current_live_buffer_no_import()
+            .filter(|live| live.buf_id == cnt_buf_id)
+        else {
+            report.skip_reason = Some("count_buffer_evicted");
+            skipped_in_phase1[idx] = true;
+            continue;
+        };
+        let Ok(live_desc) = host.buffer_desc(live_cnt.buf_id) else {
             report.skip_reason = Some("count_buffer_unresolved");
             skipped_in_phase1[idx] = true;
             continue;
@@ -465,7 +492,8 @@ pub(super) fn finalize_indirect_captures(
             skipped_in_phase1[idx] = true;
             continue;
         }
-        let rem = clamped_remaining_bytes(cnt_res, cnt_host_off, live_desc.size);
+        let rem =
+            clamped_remaining_bytes(cnt_res, cnt_host_off, live_cnt.host_offset, live_desc.size);
         if rem < 4 {
             report.skip_reason = Some("count_buffer_oob");
             skipped_in_phase1[idx] = true;
@@ -566,7 +594,15 @@ pub(super) fn finalize_indirect_captures(
         else {
             continue;
         };
-        let Ok(live_desc) = host.buffer_desc(p.arg_buf_id) else {
+        let Some(live_arg) = p
+            .arg_resource
+            .current_live_buffer_no_import()
+            .filter(|live| live.buf_id == p.arg_buf_id)
+        else {
+            report.skip_reason = Some("buffer_evicted");
+            continue;
+        };
+        let Ok(live_desc) = host.buffer_desc(live_arg.buf_id) else {
             report.skip_reason = Some("buffer_unresolved");
             continue;
         };
@@ -574,7 +610,12 @@ pub(super) fn finalize_indirect_captures(
             report.skip_reason = Some("not_copy_source");
             continue;
         }
-        let available = clamped_remaining_bytes(&p.arg_resource, p.arg_host_offset, live_desc.size);
+        let available = clamped_remaining_bytes(
+            &p.arg_resource,
+            p.arg_host_offset,
+            live_arg.host_offset,
+            live_desc.size,
+        );
         let plan = match plan_indirect_tuples(
             p.kind,
             p.stride,

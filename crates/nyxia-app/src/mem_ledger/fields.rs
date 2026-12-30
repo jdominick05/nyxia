@@ -310,6 +310,10 @@ pub(super) fn build_sample(t_ms: u64, i: &LedgerInputs) -> Sample {
         ("import_pin_rejected_bytes", g.import_pin_rejected_bytes),
         ("other_pin_rejected_frees_count", g.other_pin_rejected_frees),
         ("other_pin_rejected_bytes", g.other_pin_rejected_bytes),
+        ("remap_pinned_calls_count", g.remap_pinned_calls),
+        ("remap_released_imports_count", g.remap_released_imports),
+        ("remap_released_bytes", g.remap_released_bytes),
+        ("remap_pin_refusals_count", g.remap_pin_refusals),
         ("host_buffer_bytes", h.allocated_buffers_live_bytes),
         (
             "host_texture_estimated_bytes",

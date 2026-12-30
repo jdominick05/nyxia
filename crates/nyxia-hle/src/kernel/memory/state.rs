@@ -8,6 +8,7 @@ use nyxia_os::VirtualRegion;
 use super::allocation::{GuestAllocation, HostReservation};
 use super::backing::BackingAliasTable;
 use super::ledger::GuestMemoryLedger;
+use super::pin_release::PinReleaseState;
 #[cfg(test)]
 use super::pins::VirtualRangePin;
 use super::pins::{PinOverlap, PinTable};
@@ -20,6 +21,7 @@ pub(in crate::kernel) struct VirtualMemoryState {
     pub(super) pins: PinTable,
     pub(super) page_mapping_aliases: BackingAliasTable,
     pub(in crate::kernel) ledger: Arc<GuestMemoryLedger>,
+    pub(super) pin_release: PinReleaseState,
 }
 
 impl VirtualMemoryState {

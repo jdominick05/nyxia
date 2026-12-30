@@ -2,6 +2,8 @@
 
 mod draw_dispatch;
 mod pending;
+#[cfg(test)]
+pub(in crate::cmdlist) use pending::BEFORE_WAIT;
 pub(in crate::cmdlist) use pending::HeldPso;
 pub(crate) use pending::PendingCompute;
 pub(in crate::cmdlist) use pending::{IndirectDispatch, before_indirect, wait_for_compute};

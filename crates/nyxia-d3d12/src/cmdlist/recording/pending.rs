@@ -22,6 +22,14 @@ use crate::pipeline_wait::{
 use crate::resource::ResourceInner;
 use crate::root_sig::RootParamMeta;
 
+#[cfg(test)]
+thread_local! {
+    /// Run once, on the thread that is about to wait for a compile: where the title's other
+    /// threads go on while the call stands.
+    pub(in crate::cmdlist) static BEFORE_WAIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// A reference to a pipeline state object, held so that it can be bound later.
 #[derive(Clone)]
 pub(crate) struct HeldPso(pub(crate) ComPtr<ID3D12PipelineState>);
@@ -179,6 +187,10 @@ fn wait_for_compute_inner(
     // A dispatch may be the only one of its kind, and nothing tells that before it has run: each
     // is waited for as long as any wait may hold the title's frames.
     let from = Instant::now();
+    #[cfg(test)]
+    if let Some(meanwhile) = BEFORE_WAIT.with_borrow_mut(Option::take) {
+        meanwhile();
+    }
     let waited = pending
         .job
         .wait_unless_stalled(interval.ceiling, pipeline_wait::since_last_present);

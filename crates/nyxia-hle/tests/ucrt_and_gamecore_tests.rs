@@ -1944,7 +1944,7 @@ fn xmem_working_set_statistics_layout_and_abi_refusals() {
         }
         assert_eq!(xmem_map_scatter(unmap_arr.as_ptr(), 2, std::ptr::null()), 1);
 
-        // Partial scatter failure: earlier successful commit stays tracked/consistent.
+        // A scatter call with a bad page maps nothing, also not the pages before it.
         let pf_va = base.cast::<u8>().add(20 * PAGE_SIZE);
         let partial_commit_arr = [pf_va.cast::<c_void>(), scratch_ptr];
         let partial_commit_ids = [one_id, one_id];
@@ -1961,15 +1961,15 @@ fn xmem_working_set_statistics_layout_and_abi_refusals() {
             ),
             size_of::<TestMemoryBasicInformation>()
         );
-        assert_eq!(pf_mbi.state, MEM_COMMIT);
+        assert_eq!(pf_mbi.state, MEM_RESERVE);
         let mut stats_partial_commit = XMemWorkingSetStatistics::default();
         assert_eq!(xmem_stats(0x2000_000A, &mut stats_partial_commit), 1);
-        assert_eq!(stats_partial_commit.active_mappings, base_mappings + 1);
+        assert_eq!(stats_partial_commit.active_mappings, base_mappings);
 
-        // Partial scatter unmap failure: earlier successful unmap removes its tracked mapping.
+        // And it unmaps nothing.
         let pf_va2 = base.cast::<u8>().add(21 * PAGE_SIZE);
         assert_eq!(xmem_map_phys(pf_va2.cast(), 1, &one_id), pf_va2.cast());
-        let partial_unmap_arr = [pf_va.cast::<c_void>(), scratch_ptr];
+        let partial_unmap_arr = [pf_va2.cast::<c_void>(), scratch_ptr];
         assert_eq!(
             xmem_map_scatter(partial_unmap_arr.as_ptr(), 2, std::ptr::null()),
             0

@@ -51,10 +51,10 @@ const CEILING: Duration = Duration::from_secs(2);
 const LIMIT: Duration = Duration::from_millis(50);
 
 /// The limit switched on for this thread, until the guard drops.
-struct Limited(#[allow(dead_code)] MutexGuard<'static, ()>);
+pub(super) struct Limited(#[allow(dead_code)] MutexGuard<'static, ()>);
 
 impl Limited {
-    fn new(presents: u64) -> Self {
+    pub(super) fn new(presents: u64) -> Self {
         let guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         pipeline_wait::clear_stale_for_test();
         pipeline_wait::reset_budget_for_test();
@@ -144,7 +144,7 @@ fn empty_root_signature(host: &Arc<dyn HostGpu>) -> gantry_host_api::RootSignatu
 }
 
 /// A held compute pipeline: the state, its template and what lets the compile end.
-fn held_compute(
+pub(super) fn held_compute(
     host: &Arc<dyn HostGpu>,
     marker: u32,
 ) -> (

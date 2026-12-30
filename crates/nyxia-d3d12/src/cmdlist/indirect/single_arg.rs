@@ -19,6 +19,7 @@ use crate::trace::{
 
 use super::super::ID3D12GraphicsCommandList;
 use super::super::draws::upload_temp_buffer;
+use super::super::epoch_pin::EpochForLookup;
 use super::super::recording::{BoundGraphicsPso, Recording, ReplayOpRef, SkippedCall};
 use super::{ResolvedIndirectBuffer, read_host_visible_range, record_indirect_ok, reject_indirect};
 
@@ -316,6 +317,7 @@ pub(super) fn execute_single_arg_graphics(
     max_command_count: u32,
     arg: &ResolvedIndirectBuffer<'_>,
     count: Option<&ResolvedIndirectBuffer<'_>>,
+    epoch: EpochForLookup<'_>,
 ) {
     let has_count_buffer = count.is_some();
     let host = &*obj.state.host;
@@ -450,6 +452,9 @@ pub(super) fn execute_single_arg_graphics(
     let shadow_mode =
         obj.state.rt_control.diag_psb_uma_mode() == crate::rt_control::DiagPsbUmaMode::ShadowArena;
     let active_shadow = obj.state.shadow_arena().map(Arc::as_ref);
+    // From here on something goes to the host. Until here the call was free to leave nothing, and
+    // `epoch`, dropped after the lock's guard, is given back then.
+    epoch.keep();
     if let Err(reason) = rec.prepare_graphics_shadow_state(host, active_shadow, shadow_mode) {
         if terminal == IndirectArgumentDesc::DispatchMesh {
             crate::trace::record_mesh_draw_skipped();
@@ -803,6 +808,7 @@ pub(super) fn execute_single_arg_dispatch(
     max_command_count: u32,
     arg: &ResolvedIndirectBuffer<'_>,
     count: Option<&ResolvedIndirectBuffer<'_>>,
+    epoch: EpochForLookup<'_>,
 ) {
     let has_count_buffer = count.is_some();
     let host = &*obj.state.host;
@@ -915,6 +921,9 @@ pub(super) fn execute_single_arg_dispatch(
         }
         return;
     }
+    // From here on something goes to the host. Until here the call was free to leave nothing, and
+    // `epoch`, dropped after the lock's guard, is given back then.
+    epoch.keep();
     rec.end_pass_if_active(host);
     let Some(cmd) =
         rec.ensure_compute_segment_for_dispatch_with_zero_params(host, &zero_unbound_params)

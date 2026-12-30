@@ -614,6 +614,7 @@ fn imported_and_unmapped_shadow_buffers_are_not_visited_per_submission() {
         buf_id: id_evict,
         pin: Box::new(NoopPin),
         range_guard: g3,
+        evicted: Arc::new(AtomicBool::new(false)),
     })));
     let res_evict = new_resource_with_evictable_external_host_import(
         Arc::clone(&host),

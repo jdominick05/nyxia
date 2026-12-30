@@ -16,7 +16,9 @@ use crate::command_signature::{
     ID3D12CommandSignature, IndirectArgumentDesc, XBOX_EXT_105_ARGS_BYTES,
     is_live_command_signature,
 };
-use crate::resource::{ID3D12Resource, ResourceHandle, ResourceInner, is_active_resource};
+use crate::resource::{
+    BufferHandleResolution, ID3D12Resource, ResolvedBufferHandle, ResourceInner, is_active_resource,
+};
 use crate::trace::{
     ExecuteIndirectActionKind, classify_host_pipeline_error, record_execute_indirect_call,
     record_execute_indirect_recorded, record_execute_indirect_rejected,
@@ -25,6 +27,7 @@ use crate::trace::{
 };
 use crate::types::{D3D12_INDIRECT_ARGUMENT_TYPE_XBOX_EXT_105, D3D12_RESOURCE_DIMENSION_BUFFER};
 
+use super::epoch_pin::EpochForLookup;
 use super::{ID3D12GraphicsCommandList, is_active_cmdlist};
 use multi_arg::execute_multi_arg_cpu_expanded;
 use single_arg::{execute_single_arg_dispatch, execute_single_arg_graphics};
@@ -184,6 +187,31 @@ struct ResolvedIndirectBuffer<'a> {
     span_bytes: u64,
 }
 
+/// What `ExecuteIndirect` found behind its buffers.
+struct IndirectBuffers<'a> {
+    arg: ResolvedBufferHandle,
+    count: Option<ResolvedBufferHandle>,
+    arg_host_off: u64,
+    /// The direct bridge's buffers; `None` for a multi-argument signature.
+    single: Option<(
+        ResolvedIndirectBuffer<'a>,
+        Option<ResolvedIndirectBuffer<'a>>,
+    )>,
+}
+
+impl IndirectBuffers<'_> {
+    /// Whether the buffers still lie where they were found: a memory call may have given an
+    /// import up since.
+    fn still_current(&self, arg: &ResourceInner, count: Option<&ResourceInner>) -> bool {
+        let same =
+            |inner: &ResourceInner, found| inner.current_live_buffer_no_import() == Some(found);
+        same(arg, self.arg)
+            && count
+                .zip(self.count)
+                .is_none_or(|(inner, found)| same(inner, found))
+    }
+}
+
 nyxia_guest_fn! {
 /// `ID3D12GraphicsCommandList::ExecuteIndirect` (public slot 59, Xbox slot 61).
 pub(super) unsafe extern "win64" fn cmd_execute_indirect(
@@ -341,7 +369,7 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
         );
         return;
     }
-    let ResourceHandle::Buffer(arg_buf_id) = arg_inner.handle else {
+    if !arg_inner.is_buffer() {
         reject_indirect(
             action_kind,
             "argument_buffer_not_buffer",
@@ -349,7 +377,7 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
             has_count_buffer,
         );
         return;
-    };
+    }
     let arg_buffer_size = arg_inner.desc.width;
 
     // 4. Validate optional live `count_buffer` before any dereference.
@@ -383,7 +411,7 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
             );
             return;
         }
-        let ResourceHandle::Buffer(cnt_buf_id) = cnt_inner.handle else {
+        if !cnt_inner.is_buffer() {
             reject_indirect(
                 action_kind,
                 "count_buffer_not_buffer",
@@ -391,7 +419,7 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
                 true,
             );
             return;
-        };
+        }
         if !count_buffer_offset.is_multiple_of(4) {
             reject_indirect(
                 action_kind,
@@ -414,28 +442,23 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
             reject_indirect(action_kind, "count_buffer_oob", max_command_count, true);
             return;
         }
-        Some((cnt_inner, cnt_buf_id))
+        Some(cnt_inner)
     } else {
         None
     };
 
-    // 5. Reject recording onto a closed command list (even when `max_command_count == 0`).
-    {
-        let rec = obj
-            .state
-            .recording
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if rec.closed {
-            reject_indirect(
-                action_kind,
-                "closed_cmdlist",
-                max_command_count,
-                has_count_buffer,
-            );
-            return;
-        }
-    }
+    // 5. Reject recording onto a closed command list (even when `max_command_count == 0`) and pin
+    // the recording epoch before resolving buffer handles so concurrent import eviction defers
+    // buffer destruction until this command list finishes.
+    let Some(epoch) = EpochForLookup::take_if_open(obj) else {
+        reject_indirect(
+            action_kind,
+            "closed_cmdlist",
+            max_command_count,
+            has_count_buffer,
+        );
+        return;
+    };
 
     // 6. Clean no-op after validation when `max_command_count == 0`.
     if max_command_count == 0 {
@@ -504,19 +527,6 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
         _ => {}
     }
 
-    let Some(arg_host_off) = arg_inner
-        .host_buffer_offset()
-        .checked_add(argument_buffer_offset)
-    else {
-        reject_indirect(
-            action_kind,
-            "host_offset_overflow",
-            max_command_count,
-            has_count_buffer,
-        );
-        return;
-    };
-
     // 9. Everything that refuses a call whatever its pipeline comes before any wait for one.
     // Multi-argument (state-changing) signatures are expanded on the CPU: no count buffer, and a
     // bounded, host-visible argument buffer.
@@ -539,133 +549,189 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
         }
     }
 
-    // 10. Single-argument direct Gantry bridge: validate 4-byte alignment preconditions and
-    // resolve host BDA from `HostGpu::buffer_address(buf_id) + host_buffer_offset() + offset`.
-    let resolve_single = || {
-    if !argument_buffer_offset.is_multiple_of(4) {
-        reject_indirect(
-            action_kind,
-            "unaligned_argument_offset",
-            max_command_count,
-            has_count_buffer,
-        );
-        return None;
-    }
-    if !sig.byte_stride.is_multiple_of(4) {
-        reject_indirect(
-            action_kind,
-            "unaligned_stride",
-            max_command_count,
-            has_count_buffer,
-        );
-        return None;
-    }
-
-    let arg_base = match obj.state.host.buffer_address(arg_buf_id) {
-        Ok(addr) => addr,
-        Err(e) => {
-            reject_indirect(
-                action_kind,
-                classify_host_pipeline_error(&e),
-                max_command_count,
-                has_count_buffer,
-            );
-            obj.state
-                .recording
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .record_err_for("ExecuteIndirect", Err(e));
-            return None;
-        }
-    };
-    let Some(arg_addr) = arg_base.checked_add(arg_host_off) else {
-        reject_indirect(
-            action_kind,
-            "host_address_overflow",
-            max_command_count,
-            has_count_buffer,
-        );
-        return None;
-    };
-    if !arg_addr.is_multiple_of(4) {
-        reject_indirect(
-            action_kind,
-            "unaligned_argument_offset",
-            max_command_count,
-            has_count_buffer,
-        );
-        return None;
-    }
-    let resolved_arg = ResolvedIndirectBuffer {
-        inner: arg_inner,
-        buf_id: arg_buf_id,
-        host_offset: arg_host_off,
-        host_addr: arg_addr,
-        span_bytes: required_span,
-    };
-
-    let resolved_count = if let Some((cnt_inner, cnt_buf_id)) = count_info {
-        let Some(cnt_host_off) = cnt_inner
-            .host_buffer_offset()
-            .checked_add(count_buffer_offset)
-        else {
-            reject_indirect(action_kind, "host_offset_overflow", max_command_count, true);
-            return None;
-        };
-        let cnt_base = match obj.state.host.buffer_address(cnt_buf_id) {
-            Ok(addr) => addr,
-            Err(e) => {
+    // 10. Find the buffers in what is mapped now, with all that can refuse them. Multi-argument
+    // signatures need the argument buffer only. A single argument goes straight to Gantry, at
+    // `HostGpu::buffer_address(buf_id) + host_buffer_offset() + offset`, aligned to 4 bytes.
+    let resolve = || {
+        let arg = match arg_inner.resolve_buffer_handle("ExecuteIndirect") {
+            BufferHandleResolution::Ready(handle) => handle,
+            BufferHandleResolution::Refused(reason) => {
                 reject_indirect(
                     action_kind,
-                    classify_host_pipeline_error(&e),
+                    reason.as_str(),
                     max_command_count,
-                    true,
+                    has_count_buffer,
                 );
-                obj.state
-                    .recording
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .record_err_for("ExecuteIndirect", Err(e));
+                return None;
+            }
+            BufferHandleResolution::NotBuffer => {
+                reject_indirect(
+                    action_kind,
+                    "argument_buffer_not_buffer",
+                    max_command_count,
+                    has_count_buffer,
+                );
                 return None;
             }
         };
-        let Some(cnt_addr) = cnt_base.checked_add(cnt_host_off) else {
+        let arg_buf_id = arg.buf_id;
+        let Some(arg_host_off) = arg.host_offset.checked_add(argument_buffer_offset) else {
             reject_indirect(
                 action_kind,
-                "host_address_overflow",
+                "host_offset_overflow",
                 max_command_count,
-                true,
+                has_count_buffer,
             );
             return None;
         };
-        if !cnt_addr.is_multiple_of(4) {
-            reject_indirect(
-                action_kind,
-                "unaligned_count_offset",
-                max_command_count,
-                true,
-            );
-            return None;
-        }
-        Some(ResolvedIndirectBuffer {
-            inner: cnt_inner,
-            buf_id: cnt_buf_id,
-            host_offset: cnt_host_off,
-            host_addr: cnt_addr,
-            span_bytes: 4,
+        let mut count_handle = None;
+        let single = if multi {
+            None
+        } else {
+            if !argument_buffer_offset.is_multiple_of(4) {
+                reject_indirect(
+                    action_kind,
+                    "unaligned_argument_offset",
+                    max_command_count,
+                    has_count_buffer,
+                );
+                return None;
+            }
+            if !sig.byte_stride.is_multiple_of(4) {
+                reject_indirect(
+                    action_kind,
+                    "unaligned_stride",
+                    max_command_count,
+                    has_count_buffer,
+                );
+                return None;
+            }
+
+            let arg_base = match obj.state.host.buffer_address(arg_buf_id) {
+                Ok(addr) => addr,
+                Err(e) => {
+                    reject_indirect(
+                        action_kind,
+                        classify_host_pipeline_error(&e),
+                        max_command_count,
+                        has_count_buffer,
+                    );
+                    obj.state
+                        .recording
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .record_err_for("ExecuteIndirect", Err(e));
+                    return None;
+                }
+            };
+            let Some(arg_addr) = arg_base.checked_add(arg_host_off) else {
+                reject_indirect(
+                    action_kind,
+                    "host_address_overflow",
+                    max_command_count,
+                    has_count_buffer,
+                );
+                return None;
+            };
+            if !arg_addr.is_multiple_of(4) {
+                reject_indirect(
+                    action_kind,
+                    "unaligned_argument_offset",
+                    max_command_count,
+                    has_count_buffer,
+                );
+                return None;
+            }
+            let resolved_arg = ResolvedIndirectBuffer {
+                inner: arg_inner,
+                buf_id: arg_buf_id,
+                host_offset: arg_host_off,
+                host_addr: arg_addr,
+                span_bytes: required_span,
+            };
+
+            let resolved_count = if let Some(cnt_inner) = count_info {
+                let cnt_resolved = match cnt_inner.resolve_buffer_handle("ExecuteIndirect") {
+                    BufferHandleResolution::Ready(handle) => handle,
+                    BufferHandleResolution::Refused(reason) => {
+                        reject_indirect(action_kind, reason.as_str(), max_command_count, true);
+                        return None;
+                    }
+                    BufferHandleResolution::NotBuffer => {
+                        reject_indirect(
+                            action_kind,
+                            "count_buffer_not_buffer",
+                            max_command_count,
+                            true,
+                        );
+                        return None;
+                    }
+                };
+                count_handle = Some(cnt_resolved);
+                let cnt_buf_id = cnt_resolved.buf_id;
+                let Some(cnt_host_off) = cnt_resolved
+                    .host_offset
+                    .checked_add(count_buffer_offset)
+                else {
+                    reject_indirect(action_kind, "host_offset_overflow", max_command_count, true);
+                    return None;
+                };
+                let cnt_base = match obj.state.host.buffer_address(cnt_buf_id) {
+                    Ok(addr) => addr,
+                    Err(e) => {
+                        reject_indirect(
+                            action_kind,
+                            classify_host_pipeline_error(&e),
+                            max_command_count,
+                            true,
+                        );
+                        obj.state
+                            .recording
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .record_err_for("ExecuteIndirect", Err(e));
+                        return None;
+                    }
+                };
+                let Some(cnt_addr) = cnt_base.checked_add(cnt_host_off) else {
+                    reject_indirect(
+                        action_kind,
+                        "host_address_overflow",
+                        max_command_count,
+                        true,
+                    );
+                    return None;
+                };
+                if !cnt_addr.is_multiple_of(4) {
+                    reject_indirect(
+                        action_kind,
+                        "unaligned_count_offset",
+                        max_command_count,
+                        true,
+                    );
+                    return None;
+                }
+                Some(ResolvedIndirectBuffer {
+                    inner: cnt_inner,
+                    buf_id: cnt_buf_id,
+                    host_offset: cnt_host_off,
+                    host_addr: cnt_addr,
+                    span_bytes: 4,
+                })
+            } else {
+                None
+            };
+            Some((resolved_arg, resolved_count))
+        };
+        Some(IndirectBuffers {
+            arg,
+            count: count_handle,
+            arg_host_off,
+            single,
         })
-    } else {
-        None
     };
-    Some((resolved_arg, resolved_count))
-    };
-    let single = if multi {
-        None
-    } else {
-        let Some(resolved) = resolve_single() else {
-            return;
-        };
-        Some(resolved)
+    let Some(mut found) = resolve() else {
+        return;
     };
 
     // 11. Wait for a compute pipeline that is still compiling, and leave the call out if what it
@@ -685,17 +751,42 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
     } else {
         super::recording::IndirectDispatch::None
     };
+    // A memory call of the title does not wait for a compile. An epoch that only this call holds is
+    // given back for the wait, and what was found above is looked at again after it.
+    drop(epoch);
     if super::recording::before_indirect(
         this,
         obj,
         indirect_dispatch,
         [
             Some((arg_inner, argument_buffer_offset, required_span)),
-            count_info.map(|(count, _)| (&**count, count_buffer_offset, 4)),
+            count_info.map(|count| (&**count, count_buffer_offset, 4)),
         ],
     ) {
         return;
     }
+    let Some(epoch) = EpochForLookup::take_if_open(obj) else {
+        reject_indirect(
+            action_kind,
+            "closed_cmdlist",
+            max_command_count,
+            has_count_buffer,
+        );
+        return;
+    };
+    if !found.still_current(arg_inner, count_info.map(|count| &**count)) {
+        let Some(again) = resolve() else {
+            return;
+        };
+        found = again;
+    }
+    let IndirectBuffers {
+        arg,
+        arg_host_off,
+        single,
+        ..
+    } = found;
+    let arg_buf_id = arg.buf_id;
 
     // 12. Flush pending CPU shadow / `GuestVaSync` writes on argument & count buffers before recording.
     if let Err(e) = arg_inner.flush_upload_if_mapped() {
@@ -712,7 +803,7 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
             .record_err_for("ExecuteIndirect", Err(e));
         return;
     }
-    if let Some((cnt_inner, _)) = count_info
+    if let Some(cnt_inner) = count_info
         && let Err(e) = cnt_inner.flush_upload_if_mapped()
     {
         reject_indirect(
@@ -741,6 +832,7 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
             arg_buf_id,
             arg_host_off,
             required_span,
+            epoch,
         );
         return;
     };
@@ -757,6 +849,7 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
                 max_command_count,
                 &resolved_arg,
                 resolved_count.as_ref(),
+                epoch,
             );
         }
         IndirectArgumentDesc::Dispatch => {
@@ -767,6 +860,7 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
                 max_command_count,
                 &resolved_arg,
                 resolved_count.as_ref(),
+                epoch,
             );
         }
         desc if is_xbox_ext_compute_dispatch(desc) => {
@@ -777,6 +871,7 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
                 max_command_count,
                 &resolved_arg,
                 resolved_count.as_ref(),
+                epoch,
             );
         }
         _ => {

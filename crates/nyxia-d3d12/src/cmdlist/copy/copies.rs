@@ -28,6 +28,7 @@ use super::super::barriers::{
     decode_d3d12_plane, default_subresource_extent, mark_dual_plane_dirty, mark_dual_range_dirty,
     single_texture_subresource, sync_dual_plane_storage_to_depth, sync_dual_range_storage_to_depth,
 };
+use super::super::epoch_pin::{resolve_buffer_for_recording, resolve_two_buffers_for_recording};
 use super::super::readback::PendingB4g4r4a4Readback;
 use super::super::recording::{Recording, ReplayOpRef};
 use super::super::{ID3D12GraphicsCommandList, ffi_read_aligned, ffi_read_opt_aligned};
@@ -115,23 +116,34 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_buffer_region(
     }) else {
         return;
     };
-    let (ResourceHandle::Buffer(dst_buf), ResourceHandle::Buffer(src_buf)) =
-        (dst.state.inner.handle, src.state.inner.handle)
-    else {
+    if !dst.state.inner.is_buffer() || !src.state.inner.is_buffer() {
         return;
-    };
+    }
     let mut rec = obj
         .state
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    rec.end_pass_if_active(&*obj.state.host);
+    let fresh = rec.recording_epoch.is_none();
     let Some(cmd) = rec.active_segment_id_pinned() else {
         return;
     };
+    let Some((mut rec, cmd, dst_h, src_h)) = resolve_two_buffers_for_recording(
+        obj,
+        rec,
+        cmd,
+        fresh,
+        &dst.state.inner,
+        &src.state.inner,
+        "CopyBufferRegion",
+    ) else {
+        return;
+    };
+    rec.end_pass_if_active(&*obj.state.host);
+    let (dst_buf, src_buf) = (dst_h.buf_id, src_h.buf_id);
     let (Some(dst_off), Some(src_off)) = (
-        dst_offset.checked_add(dst.state.inner.host_buffer_offset()),
-        src_offset.checked_add(src.state.inner.host_buffer_offset()),
+        dst_offset.checked_add(dst_h.host_offset),
+        src_offset.checked_add(src_h.host_offset),
     ) else {
         rec.record_err_for("CopyBufferRegion", Err(GpuError::OutOfRange));
         return;
@@ -246,7 +258,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_texture_region(
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    rec.end_pass_if_active(&*obj.state.host);
+    let fresh = rec.recording_epoch.is_none();
     let Some(cmd) = rec.active_segment_id_pinned() else {
         return;
     };
@@ -285,10 +297,23 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_texture_region(
         // Texture -> Buffer
         (
             D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            ResourceHandle::Buffer(buf_id),
+            ResourceHandle::Buffer(_),
             D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             ResourceHandle::Texture { id: tex_id, format },
         ) => {
+            let Some((mut rec, cmd, dst_h)) = resolve_buffer_for_recording(
+                obj,
+                rec,
+                cmd,
+                fresh,
+                &dst_res.state.inner,
+                "CopyTextureRegion",
+            ) else {
+                return;
+            };
+            rec.end_pass_if_active(&*obj.state.host);
+            let buf_id = dst_h.buf_id;
+            let dst_host_base_off = dst_h.host_offset;
             // SAFETY: `src.ty == SUBRESOURCE_INDEX`.
             let src_sub_index = unsafe { src.u.subresource_index };
             let src_sub = single_texture_subresource(
@@ -380,12 +405,10 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_texture_region(
                     rec.record_err_for("CopyTextureRegion", Err(GpuError::OutOfRange));
                     return;
                 }
-                let Some(host_dst_base_off) =
-                    dst_base_off.checked_add(dst_res.state.inner.host_buffer_offset())
-                else {
+                if dst_base_off.checked_add(dst_host_base_off).is_none() {
                     rec.record_err_for("CopyTextureRegion", Err(GpuError::OutOfRange));
                     return;
-                };
+                }
                 let Some(staging_row_bytes) = extent.width.checked_mul(4) else {
                     rec.record_err_for("CopyTextureRegion", Err(GpuError::OutOfRange));
                     return;
@@ -428,7 +451,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_texture_region(
                     staging_slice_pitch,
                     dst_res: Arc::clone(&dst_res.state.inner),
                     dst_buf_id: buf_id,
-                    dst_base_off: host_dst_base_off,
+                    dst_base_off,
                     dst_row_pitch: fp.row_pitch,
                     dst_slice_pitch,
                     extent,
@@ -461,7 +484,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_texture_region(
                 let Some(buffer_offset) = fp
                     .offset
                     .checked_add(dst_origin_off)
-                    .and_then(|v| v.checked_add(dst_res.state.inner.host_buffer_offset()))
+                    .and_then(|v| v.checked_add(dst_host_base_off))
                 else {
                     rec.record_err_for("CopyTextureRegion", Err(GpuError::OutOfRange));
                     return;
@@ -563,8 +586,21 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_texture_region(
             D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             ResourceHandle::Texture { id: tex_id, format },
             D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            ResourceHandle::Buffer(buf_id),
+            ResourceHandle::Buffer(_),
         ) => {
+            let Some((mut rec, cmd, src_h)) = resolve_buffer_for_recording(
+                obj,
+                rec,
+                cmd,
+                fresh,
+                &src_res.state.inner,
+                "CopyTextureRegion",
+            ) else {
+                return;
+            };
+            rec.end_pass_if_active(&*obj.state.host);
+            let buf_id = src_h.buf_id;
+            let src_host_base_off = src_h.host_offset;
             // SAFETY: `dst.ty == SUBRESOURCE_INDEX`.
             let dst_sub_index = unsafe { dst.u.subresource_index };
             let dst_sub = single_texture_subresource(
@@ -652,7 +688,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_texture_region(
                     .and_then(|v| v.checked_add(u64::from(src_offset.x).checked_mul(2)?));
                 let Some(src_base_off) = src_origin_off
                     .and_then(|v| fp.offset.checked_add(v))
-                    .and_then(|v| v.checked_add(src_res.state.inner.host_buffer_offset()))
+                    .and_then(|v| v.checked_add(src_host_base_off))
                 else {
                     rec.record_err_for("CopyTextureRegion", Err(GpuError::OutOfRange));
                     return;
@@ -761,7 +797,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_texture_region(
                 let Some(buffer_offset) = fp
                     .offset
                     .checked_add(src_origin_off)
-                    .and_then(|v| v.checked_add(src_res.state.inner.host_buffer_offset()))
+                    .and_then(|v| v.checked_add(src_host_base_off))
                 else {
                     rec.record_err_for("CopyTextureRegion", Err(GpuError::OutOfRange));
                     return;
@@ -910,6 +946,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_texture_region(
                 format: src_fmt,
             },
         ) => {
+            rec.end_pass_if_active(&*obj.state.host);
             // SAFETY: both `dst.ty` and `src.ty` are `SUBRESOURCE_INDEX`.
             let dst_sub_index = unsafe { dst.u.subresource_index };
             let src_sub_index = unsafe { src.u.subresource_index };
@@ -1035,15 +1072,28 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_resource(
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    rec.end_pass_if_active(&*obj.state.host);
+    let fresh = rec.recording_epoch.is_none();
     let Some(cmd) = rec.active_segment_id_pinned() else {
         return;
     };
     match (dst.state.inner.handle, src.state.inner.handle) {
-        (ResourceHandle::Buffer(dst_buf), ResourceHandle::Buffer(src_buf)) => {
+        (ResourceHandle::Buffer(_), ResourceHandle::Buffer(_)) => {
+            let Some((mut rec, cmd, dst_h, src_h)) = resolve_two_buffers_for_recording(
+                obj,
+                rec,
+                cmd,
+                fresh,
+                &dst.state.inner,
+                &src.state.inner,
+                "CopyResource",
+            ) else {
+                return;
+            };
+            rec.end_pass_if_active(&*obj.state.host);
+            let (dst_buf, src_buf) = (dst_h.buf_id, src_h.buf_id);
             let size = dst.state.inner.desc.width.min(src.state.inner.desc.width);
-            let dst_off = dst.state.inner.host_buffer_offset();
-            let src_off = src.state.inner.host_buffer_offset();
+            let dst_off = dst_h.host_offset;
+            let src_off = src_h.host_offset;
             if dst_off.checked_add(size).is_none() || src_off.checked_add(size).is_none() {
                 rec.record_err_for("CopyResource", Err(GpuError::OutOfRange));
                 return;
@@ -1094,6 +1144,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_resource(
                 format: src_fmt,
             },
         ) => {
+            rec.end_pass_if_active(&*obj.state.host);
             if let Some(dual) = src.state.inner.dual_depth_uav.as_ref() {
                 sync_dual_range_storage_to_depth(
                     &*obj.state.host,

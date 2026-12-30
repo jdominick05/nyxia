@@ -17,11 +17,13 @@ use std::ffi::c_void;
 use std::sync::{Arc, Weak};
 
 use super::super::ID3D12GraphicsCommandList;
+use super::super::epoch_pin::EpochForLookup;
 use super::super::roots::ffi_array;
 use super::dual_plane::{apply_dual_transition, sync_dual_plane_depth_to_storage};
 use super::{
-    PendingBarrierQueue, decode_d3d12_subresource, emit_barriers_op,
+    BarrierBufferStep, PendingBarrierQueue, decode_d3d12_subresource, emit_barriers_op,
     emit_barriers_with_tex_transitions, emit_global_barriers_op, push_buffer_barrier_with_shadow,
+    resolve_evicted_barrier_buffer_slow,
 };
 
 nyxia_guest_fn! {
@@ -41,24 +43,29 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
     let Some(slice) = (unsafe { ffi_array(barriers, num_barriers, u32::MAX) }) else {
         return;
     };
-    let has_dual = slice.iter().any(|b| match b.ty {
+    let needs_locked_path = slice.iter().any(|b| match b.ty {
         D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
             // SAFETY: `b.ty == TRANSITION`.
             let t = unsafe { b.u.transition };
-            unsafe { ID3D12Resource::from_raw(t.resource) }
-                .is_some_and(|r| r.state.inner.dual_depth_uav.is_some())
+            unsafe { ID3D12Resource::from_raw(t.resource) }.is_some_and(|r| {
+                r.state.inner.dual_depth_uav.is_some()
+                    || (r.state.inner.has_dynamic_import()
+                        && d3d12_state_to_gantry(t.state_before)
+                            != d3d12_state_to_gantry(t.state_after))
+            })
         }
         D3D12_RESOURCE_BARRIER_TYPE_UAV => {
             // SAFETY: `b.ty == UAV`.
             let u = unsafe { b.u.uav };
-            unsafe { ID3D12Resource::from_raw(u.resource) }
-                .is_some_and(|r| r.state.inner.dual_depth_uav.is_some())
+            unsafe { ID3D12Resource::from_raw(u.resource) }.is_some_and(|r| {
+                r.state.inner.dual_depth_uav.is_some() || r.state.inner.has_dynamic_import()
+            })
         }
         _ => false,
     });
 
     let shadow_arena = obj.state.shadow_arena().map(Arc::as_ref);
-    if !has_dual {
+    if !needs_locked_path {
         let mut queue = PendingBarrierQueue::default();
         for b in slice {
             match b.ty {
@@ -92,47 +99,53 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
                     if before == after {
                         continue;
                     }
-                    match res.state.inner.handle {
-                        ResourceHandle::Buffer(buf_id) => {
-                            queue.push_buffer_with_shadow(shadow_arena, buf_id, before, after);
+                    if let Some(buf_res) = res.state.inner.try_buffer_handle_fast() {
+                        if let Ok(resolved) = buf_res {
+                            queue.push_buffer_with_shadow(
+                                shadow_arena,
+                                resolved.buf_id,
+                                before,
+                                after,
+                            );
                         }
-                        ResourceHandle::Texture { id: tex_id, format } => {
-                            let mip_levels = u32::from(res.state.inner.desc.mip_levels).max(1);
-                            let array_layers =
-                                u32::from(res.state.inner.desc.depth_or_array_size).max(1);
-                            let range = if t.subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES {
-                                SubresourceRange::whole(format.aspect(), mip_levels, array_layers)
-                            } else {
-                                let (base_mip, base_layer) = decode_d3d12_subresource(
-                                    t.subresource,
-                                    mip_levels,
-                                    array_layers,
-                                );
-                                SubresourceRange {
-                                    aspect: format.aspect(),
-                                    base_mip,
-                                    mip_count: 1,
-                                    base_layer,
-                                    layer_count: 1,
-                                }
-                            };
-                            if let Some(backing) = res.state.inner.xbox_texture_backing.as_ref() {
-                                let sub_opt = (t.subresource
-                                    != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
-                                    .then_some(t.subresource);
-                                queue.push_tex_transition(Arc::clone(backing), sub_opt, after);
+                    } else if let ResourceHandle::Texture { id: tex_id, format } =
+                        res.state.inner.handle
+                    {
+                        let mip_levels = u32::from(res.state.inner.desc.mip_levels).max(1);
+                        let array_layers =
+                            u32::from(res.state.inner.desc.depth_or_array_size).max(1);
+                        let range = if t.subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES {
+                            SubresourceRange::whole(format.aspect(), mip_levels, array_layers)
+                        } else {
+                            let (base_mip, base_layer) = decode_d3d12_subresource(
+                                t.subresource,
+                                mip_levels,
+                                array_layers,
+                            );
+                            SubresourceRange {
+                                aspect: format.aspect(),
+                                base_mip,
+                                mip_count: 1,
+                                base_layer,
+                                layer_count: 1,
                             }
-                            if t.subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
-                                || t.subresource == 0
-                            {
-                                queue.push_state_transition(
-                                    Arc::downgrade(&res.state.inner),
-                                    after,
-                                );
-                            }
-                            trace_cmdlist_barrier_tex("ResourceBarrier", tex_id, before, after);
-                            queue.push_resource(Barrier::texture(tex_id, range, before, after));
+                        };
+                        if let Some(backing) = res.state.inner.xbox_texture_backing.as_ref() {
+                            let sub_opt = (t.subresource
+                                != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
+                                .then_some(t.subresource);
+                            queue.push_tex_transition(Arc::clone(backing), sub_opt, after);
                         }
+                        if t.subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
+                            || t.subresource == 0
+                        {
+                            queue.push_state_transition(
+                                Arc::downgrade(&res.state.inner),
+                                after,
+                            );
+                        }
+                        trace_cmdlist_barrier_tex("ResourceBarrier", tex_id, before, after);
+                        queue.push_resource(Barrier::texture(tex_id, range, before, after));
                     }
                 }
                 D3D12_RESOURCE_BARRIER_TYPE_UAV => {
@@ -157,28 +170,29 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
                                 sync_dir: "uav_barrier",
                             });
                         }
-                        match res.state.inner.handle {
-                            ResourceHandle::Buffer(buf_id) => {
+                        if let Some(buf_res) = res.state.inner.try_buffer_handle_fast() {
+                            if let Ok(resolved) = buf_res {
                                 queue.push_buffer_with_shadow(
                                     shadow_arena,
-                                    buf_id,
+                                    resolved.buf_id,
                                     ResourceState::UnorderedAccess,
                                     ResourceState::UnorderedAccess,
                                 );
                             }
-                            ResourceHandle::Texture { id: tex_id, format } => {
-                                let range = SubresourceRange::whole(
-                                    format.aspect(),
-                                    u32::from(res.state.inner.desc.mip_levels).max(1),
-                                    u32::from(res.state.inner.desc.depth_or_array_size).max(1),
-                                );
-                                queue.push_resource(Barrier::texture(
-                                    tex_id,
-                                    range,
-                                    ResourceState::UnorderedAccess,
-                                    ResourceState::UnorderedAccess,
-                                ));
-                            }
+                        } else if let ResourceHandle::Texture { id: tex_id, format } =
+                            res.state.inner.handle
+                        {
+                            let range = SubresourceRange::whole(
+                                format.aspect(),
+                                u32::from(res.state.inner.desc.mip_levels).max(1),
+                                u32::from(res.state.inner.desc.depth_or_array_size).max(1),
+                            );
+                            queue.push_resource(Barrier::texture(
+                                tex_id,
+                                range,
+                                ResourceState::UnorderedAccess,
+                                ResourceState::UnorderedAccess,
+                            ));
                         }
                     }
                 }
@@ -217,15 +231,21 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
     )> = Vec::new();
     let mut pending_state_transitions: Vec<(Weak<ResourceInner>, ResourceState)> = Vec::new();
 
+    // Kept only when a barrier was recorded.
+    let Some(epoch) = EpochForLookup::take_if_open(obj) else {
+        return;
+    };
+    let mut recorded = false;
     let mut rec = obj
         .state
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     rec.end_pass_if_active(&*obj.state.host);
-    let Some(cmd) = rec.active_segment_id_pinned() else {
+    let Some(mut cmd) = rec.active_segment_id_pinned() else {
         return;
     };
+    let ops_before = rec.replay_op_len();
     let mut pending_globals: Vec<GlobalBarrier> = Vec::new();
 
     for b in slice {
@@ -303,51 +323,93 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
                 }
                 let globals = std::mem::take(&mut pending_globals);
                 emit_global_barriers_op(&*obj.state.host, &mut rec, cmd, globals);
-                match res.state.inner.handle {
-                    ResourceHandle::Buffer(buf_id) => {
-                        push_buffer_barrier_with_shadow(
-                            &mut translated,
-                            shadow_arena,
-                            buf_id,
-                            before,
-                            after,
-                        );
-                    }
-                    ResourceHandle::Texture { id: tex_id, format } => {
-                        let mip_levels = u32::from(res.state.inner.desc.mip_levels).max(1);
-                        let array_layers =
-                            u32::from(res.state.inner.desc.depth_or_array_size).max(1);
-                        let range = if t.subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES {
-                            SubresourceRange::whole(format.aspect(), mip_levels, array_layers)
-                        } else {
-                            let (base_mip, base_layer) =
-                                decode_d3d12_subresource(t.subresource, mip_levels, array_layers);
-                            SubresourceRange {
-                                aspect: format.aspect(),
-                                base_mip,
-                                mip_count: 1,
-                                base_layer,
-                                layer_count: 1,
+                if let Some(buf_res) = res.state.inner.try_buffer_handle_fast() {
+                    let buf_id = match buf_res {
+                        Ok(resolved) => resolved.buf_id,
+                        Err(()) => {
+                            let pending = std::mem::take(&mut translated);
+                            let pending_tx = std::mem::take(&mut pending_tex_transitions);
+                            let pending_st = std::mem::take(&mut pending_state_transitions);
+                            emit_barriers_with_tex_transitions(
+                                &*obj.state.host,
+                                &mut rec,
+                                cmd,
+                                pending,
+                                pending_tx,
+                                pending_st,
+                            );
+                            recorded |= rec.replay_op_len() != ops_before;
+                            match resolve_evicted_barrier_buffer_slow(
+                                obj,
+                                rec,
+                                &res.state.inner,
+                                "ResourceBarrier",
+                            ) {
+                                BarrierBufferStep::Ready {
+                                    rec: next_rec,
+                                    cmd: next_cmd,
+                                    buf_id,
+                                } => {
+                                    rec = next_rec;
+                                    cmd = next_cmd;
+                                    buf_id
+                                }
+                                BarrierBufferStep::Refused {
+                                    rec: next_rec,
+                                    cmd: next_cmd,
+                                } => {
+                                    rec = next_rec;
+                                    cmd = next_cmd;
+                                    continue;
+                                }
+                                BarrierBufferStep::CmdListClosed => {
+                                    if recorded {
+                                        epoch.keep();
+                                    }
+                                    return;
+                                }
                             }
-                        };
-                        if let Some(backing) = res.state.inner.xbox_texture_backing.as_ref() {
-                            let sub_opt = (t.subresource
-                                != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
-                                .then_some(t.subresource);
-                            pending_tex_transitions.push((
-                                Arc::clone(backing),
-                                sub_opt,
-                                after,
-                            ));
                         }
-                        if t.subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
-                            || t.subresource == 0
-                        {
-                            pending_state_transitions.push((Arc::downgrade(&res.state.inner), after));
+                    };
+                    recorded = true;
+                    push_buffer_barrier_with_shadow(
+                        &mut translated,
+                        shadow_arena,
+                        buf_id,
+                        before,
+                        after,
+                    );
+                } else if let ResourceHandle::Texture { id: tex_id, format } =
+                    res.state.inner.handle
+                {
+                    let mip_levels = u32::from(res.state.inner.desc.mip_levels).max(1);
+                    let array_layers =
+                        u32::from(res.state.inner.desc.depth_or_array_size).max(1);
+                    let range = if t.subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES {
+                        SubresourceRange::whole(format.aspect(), mip_levels, array_layers)
+                    } else {
+                        let (base_mip, base_layer) =
+                            decode_d3d12_subresource(t.subresource, mip_levels, array_layers);
+                        SubresourceRange {
+                            aspect: format.aspect(),
+                            base_mip,
+                            mip_count: 1,
+                            base_layer,
+                            layer_count: 1,
                         }
-                        trace_cmdlist_barrier_tex("ResourceBarrier", tex_id, before, after);
-                        translated.push(Barrier::texture(tex_id, range, before, after));
+                    };
+                    if let Some(backing) = res.state.inner.xbox_texture_backing.as_ref() {
+                        let sub_opt = (t.subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
+                            .then_some(t.subresource);
+                        pending_tex_transitions.push((Arc::clone(backing), sub_opt, after));
                     }
+                    if t.subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
+                        || t.subresource == 0
+                    {
+                        pending_state_transitions.push((Arc::downgrade(&res.state.inner), after));
+                    }
+                    trace_cmdlist_barrier_tex("ResourceBarrier", tex_id, before, after);
+                    translated.push(Barrier::texture(tex_id, range, before, after));
                 }
             }
             D3D12_RESOURCE_BARRIER_TYPE_UAV => {
@@ -452,29 +514,76 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
                             sync_dir: "uav_barrier",
                         });
                     }
-                    match res.state.inner.handle {
-                        ResourceHandle::Buffer(buf_id) => {
-                            push_buffer_barrier_with_shadow(
-                                &mut translated,
-                                shadow_arena,
-                                buf_id,
-                                ResourceState::UnorderedAccess,
-                                ResourceState::UnorderedAccess,
-                            );
-                        }
-                        ResourceHandle::Texture { id: tex_id, format } => {
-                            let range = SubresourceRange::whole(
-                                format.aspect(),
-                                u32::from(res.state.inner.desc.mip_levels).max(1),
-                                u32::from(res.state.inner.desc.depth_or_array_size).max(1),
-                            );
-                            translated.push(Barrier::texture(
-                                tex_id,
-                                range,
-                                ResourceState::UnorderedAccess,
-                                ResourceState::UnorderedAccess,
-                            ));
-                        }
+                    if let Some(buf_res) = res.state.inner.try_buffer_handle_fast() {
+                        let buf_id = match buf_res {
+                            Ok(resolved) => resolved.buf_id,
+                            Err(()) => {
+                                let pending = std::mem::take(&mut translated);
+                                let pending_tx = std::mem::take(&mut pending_tex_transitions);
+                                let pending_st = std::mem::take(&mut pending_state_transitions);
+                                emit_barriers_with_tex_transitions(
+                                    &*obj.state.host,
+                                    &mut rec,
+                                    cmd,
+                                    pending,
+                                    pending_tx,
+                                    pending_st,
+                                );
+                                recorded |= rec.replay_op_len() != ops_before;
+                                match resolve_evicted_barrier_buffer_slow(
+                                    obj,
+                                    rec,
+                                    &res.state.inner,
+                                    "ResourceBarrier",
+                                ) {
+                                    BarrierBufferStep::Ready {
+                                        rec: next_rec,
+                                        cmd: next_cmd,
+                                        buf_id,
+                                    } => {
+                                        rec = next_rec;
+                                        cmd = next_cmd;
+                                        buf_id
+                                    }
+                                    BarrierBufferStep::Refused {
+                                        rec: next_rec,
+                                        cmd: next_cmd,
+                                    } => {
+                                        rec = next_rec;
+                                        cmd = next_cmd;
+                                        continue;
+                                    }
+                                    BarrierBufferStep::CmdListClosed => {
+                                        if recorded {
+                                            epoch.keep();
+                                        }
+                                        return;
+                                    }
+                                }
+                            }
+                        };
+                        recorded = true;
+                        push_buffer_barrier_with_shadow(
+                            &mut translated,
+                            shadow_arena,
+                            buf_id,
+                            ResourceState::UnorderedAccess,
+                            ResourceState::UnorderedAccess,
+                        );
+                    } else if let ResourceHandle::Texture { id: tex_id, format } =
+                        res.state.inner.handle
+                    {
+                        let range = SubresourceRange::whole(
+                            format.aspect(),
+                            u32::from(res.state.inner.desc.mip_levels).max(1),
+                            u32::from(res.state.inner.desc.depth_or_array_size).max(1),
+                        );
+                        translated.push(Barrier::texture(
+                            tex_id,
+                            range,
+                            ResourceState::UnorderedAccess,
+                            ResourceState::UnorderedAccess,
+                        ));
                     }
                 }
             }
@@ -508,5 +617,8 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
         pending_state_transitions,
     );
     emit_global_barriers_op(&*obj.state.host, &mut rec, cmd, pending_globals);
+    if recorded || rec.replay_op_len() != ops_before {
+        epoch.keep();
+    }
 }
 }

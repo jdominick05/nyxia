@@ -223,3 +223,31 @@ fn rust_allocations_are_listed_by_size_class() {
     assert_eq!(summary.values["rust_c13_count"], 1);
     assert!(!summary.values.contains_key("rust_c08_count"));
 }
+
+#[test]
+fn remap_pin_counters_report_without_affecting_unexplained() {
+    const MIB: u64 = 1 << 20;
+    let mut inputs = LedgerInputs::default();
+    inputs.process.private_bytes = Some(100 * MIB);
+    inputs.guest.remap_pinned_calls = 3;
+    inputs.guest.remap_released_imports = 5;
+    inputs.guest.remap_released_bytes = 64 * MIB;
+    inputs.guest.remap_pin_refusals = 1;
+
+    let sample = build_sample(0, &inputs);
+    assert_eq!(sample.unexplained_bytes, Some(100 * MIB as i64));
+    let line = sample.line();
+    for field in [
+        " remap_pinned_calls_count=3",
+        " remap_released_imports_count=5",
+        " remap_released_mb=64",
+        " remap_pin_refusals_count=1",
+    ] {
+        assert!(line.contains(field), "{field}: {line}");
+    }
+    let values = sample.to_summary().values;
+    assert_eq!(values["remap_pinned_calls_count"], 3);
+    assert_eq!(values["remap_released_imports_count"], 5);
+    assert_eq!(values["remap_released_bytes"], 64 * MIB);
+    assert_eq!(values["remap_pin_refusals_count"], 1);
+}

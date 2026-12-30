@@ -3,8 +3,9 @@
 use crate::com::{E_INVALIDARG, HRESULT, S_OK};
 use crate::enhanced_barriers::{
     D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_GROUP, D3D12_BARRIER_TYPE_BUFFER,
-    D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE, barrier_access_to_buffer_state,
-    barrier_layout_to_resource_state, decode_barrier_subresource_range, translate_global_barrier,
+    D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE, D3D12_BUFFER_BARRIER,
+    barrier_access_to_buffer_state, barrier_layout_to_resource_state,
+    decode_barrier_subresource_range, translate_global_barrier,
 };
 use crate::resource::{ID3D12Resource, ResourceHandle, ResourceInner, XboxTextureGuestBacking};
 use crate::trace::{
@@ -18,14 +19,27 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
+use super::super::epoch_pin::EpochForLookup;
 use super::super::recording::PendingBottomOfPipeWrite;
 use super::super::roots::ffi_array;
 use super::super::{ID3D12GraphicsCommandList, is_active_cmdlist};
 use super::dual_plane::{apply_dual_transition_range, sync_dual_plane_depth_to_storage};
 use super::{
-    PendingBarrierQueue, emit_barriers_op, emit_barriers_with_tex_transitions,
-    emit_global_barriers_op, push_buffer_barrier_with_shadow,
+    BarrierBufferStep, PendingBarrierQueue, emit_barriers_op, emit_barriers_with_tex_transitions,
+    emit_global_barriers_op, push_buffer_barrier_with_shadow, resolve_evicted_barrier_buffer_slow,
 };
+
+/// The states a buffer barrier goes between, or `None` when it changes nothing and orders no
+/// unordered access writes.
+fn buffer_barrier_states(barrier: &D3D12_BUFFER_BARRIER) -> Option<(ResourceState, ResourceState)> {
+    let before = barrier_access_to_buffer_state(barrier.access_before);
+    let after = barrier_access_to_buffer_state(barrier.access_after);
+    let writes =
+        barrier.access_before & barrier.access_after & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS != 0
+            || (before == ResourceState::UnorderedAccess
+                && after == ResourceState::UnorderedAccess);
+    (before != after || writes).then_some((before, after))
+}
 
 nyxia_guest_fn! {
 /// Xbox-origin `ID3D12GraphicsCommandList::Write32BitValueBottomOfPipeX` handler (slot 71).
@@ -266,6 +280,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
     let mut buffer_count = 0u32;
     let mut skipped_count = 0u32;
     let mut has_dual = false;
+    let mut has_dynamic_buffer = false;
 
     for g in groups {
         match g.ty {
@@ -309,6 +324,17 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
                         trace_xbox_ext_slot_status(146, "live", || ", buffer=invalid".into(), E_INVALIDARG);
                         return E_INVALIDARG;
                     };
+                    if bs.iter().any(|bb| {
+                        // One that changes nothing must not end a pass or pin the list's epoch.
+                        if buffer_barrier_states(bb).is_none() {
+                            return false;
+                        }
+                        // SAFETY: `from_raw` validates live object or returns `None`.
+                        unsafe { ID3D12Resource::from_raw(bb.p_resource) }
+                            .is_some_and(|r| r.state.inner.has_dynamic_import())
+                    }) {
+                        has_dynamic_buffer = true;
+                    }
                     buffer_count = buffer_count.saturating_add(bs.len() as u32);
                 }
             }
@@ -329,7 +355,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
     }
 
     let shadow_arena = obj.state.shadow_arena().map(Arc::as_ref);
-    if !has_dual {
+    if !has_dual && !has_dynamic_buffer {
         let mut queue = PendingBarrierQueue::default();
         for g in groups {
             match g.ty {
@@ -457,20 +483,13 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
                         let Some(res) = (unsafe { ID3D12Resource::from_raw(bb.p_resource) }) else {
                             continue;
                         };
-                        let ResourceHandle::Buffer(buf_id) = res.state.inner.handle else {
+                        let Some(Ok(resolved)) = res.state.inner.try_buffer_handle_fast() else {
                             continue;
                         };
-                        let before = barrier_access_to_buffer_state(bb.access_before);
-                        let after = barrier_access_to_buffer_state(bb.access_after);
-                        let is_uav_barrier = (bb.access_before & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
-                            != 0
-                            && bb.access_after & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS != 0)
-                            || (before == ResourceState::UnorderedAccess
-                                && after == ResourceState::UnorderedAccess);
-                        if before == after && !is_uav_barrier {
+                        let Some((before, after)) = buffer_barrier_states(bb) else {
                             continue;
-                        }
-                        queue.push_buffer_with_shadow(shadow_arena, buf_id, before, after);
+                        };
+                        queue.push_buffer_with_shadow(shadow_arena, resolved.buf_id, before, after);
                     }
                 }
                 _ => {}
@@ -506,15 +525,21 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
     )> = Vec::new();
     let mut pending_state_transitions: Vec<(Weak<ResourceInner>, ResourceState)> = Vec::new();
 
+    // Kept only when a barrier was recorded.
+    let Some(epoch) = EpochForLookup::take_if_open(obj) else {
+        return S_OK;
+    };
+    let mut recorded = false;
     let mut rec = obj
         .state
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     rec.end_pass_if_active(&*obj.state.host);
-    let Some(cmd) = rec.active_segment_id_pinned() else {
+    let Some(mut cmd) = rec.active_segment_id_pinned() else {
         return S_OK;
     };
+    let ops_before = rec.replay_op_len();
 
     for g in groups {
         match g.ty {
@@ -744,19 +769,61 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
                     let Some(res) = (unsafe { ID3D12Resource::from_raw(bb.p_resource) }) else {
                         continue;
                     };
-                    let ResourceHandle::Buffer(buf_id) = res.state.inner.handle else {
+                    let Some(buf_res) = res.state.inner.try_buffer_handle_fast() else {
                         continue;
                     };
-                    let before = barrier_access_to_buffer_state(bb.access_before);
-                    let after = barrier_access_to_buffer_state(bb.access_after);
-                    let is_uav_barrier = (bb.access_before & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
-                        != 0
-                        && bb.access_after & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS != 0)
-                        || (before == ResourceState::UnorderedAccess
-                            && after == ResourceState::UnorderedAccess);
-                    if before == after && !is_uav_barrier {
+                    let Some((before, after)) = buffer_barrier_states(bb) else {
                         continue;
-                    }
+                    };
+                    let buf_id = match buf_res {
+                        Ok(resolved) => resolved.buf_id,
+                        Err(()) => {
+                            let pending = std::mem::take(&mut translated);
+                            let pending_tx = std::mem::take(&mut pending_tex_transitions);
+                            let pending_st = std::mem::take(&mut pending_state_transitions);
+                            emit_barriers_with_tex_transitions(
+                                &*obj.state.host,
+                                &mut rec,
+                                cmd,
+                                pending,
+                                pending_tx,
+                                pending_st,
+                            );
+                            recorded |= rec.replay_op_len() != ops_before;
+                            match resolve_evicted_barrier_buffer_slow(
+                                obj,
+                                rec,
+                                &res.state.inner,
+                                "EnhancedBarrier",
+                            ) {
+                                BarrierBufferStep::Ready {
+                                    rec: next_rec,
+                                    cmd: next_cmd,
+                                    buf_id,
+                                } => {
+                                    rec = next_rec;
+                                    cmd = next_cmd;
+                                    buf_id
+                                }
+                                BarrierBufferStep::Refused {
+                                    rec: next_rec,
+                                    cmd: next_cmd,
+                                } => {
+                                    rec = next_rec;
+                                    cmd = next_cmd;
+                                    skipped_count = skipped_count.saturating_add(1);
+                                    continue;
+                                }
+                                BarrierBufferStep::CmdListClosed => {
+                                    if recorded {
+                                        epoch.keep();
+                                    }
+                                    return S_OK;
+                                }
+                            }
+                        }
+                    };
+                    recorded = true;
                     push_buffer_barrier_with_shadow(
                         &mut translated,
                         shadow_arena,
@@ -778,6 +845,9 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
         pending_tex_transitions,
         pending_state_transitions,
     );
+    if recorded || rec.replay_op_len() != ops_before {
+        epoch.keep();
+    }
     trace_xbox_ext_slot_status(
         146,
         "live",

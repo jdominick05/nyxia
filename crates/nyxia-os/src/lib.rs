@@ -14,6 +14,7 @@ mod ledger;
 pub mod library;
 pub mod memory;
 pub mod physical;
+pub mod pin_retry;
 pub mod scratch;
 pub mod stubs;
 pub mod surface;

@@ -1,7 +1,7 @@
 //! Unordered-access view clear handlers (`ClearUnorderedAccessViewUint`, `ClearUnorderedAccessViewFloat`).
 
 use crate::heap::{CpuDescriptorSlot, UavTextureSubresource, decode_gpu_handle};
-use crate::resource::{DirtyState, ID3D12Resource, ResourceHandle};
+use crate::resource::{BufferHandleResolution, DirtyState, ID3D12Resource, ResourceHandle};
 use crate::trace::{DepthUavSyncDiag, is_depth_uav_sync_target, trace_depth_uav_sync_op};
 use crate::types::{
     D3D12_COMMAND_LIST_TYPE_COPY, D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -26,6 +26,7 @@ use std::sync::Arc;
 use super::super::barriers::{
     mark_dual_plane_dirty, sync_dual_plane_depth_to_storage, transition_dual_backing_range,
 };
+use super::super::epoch_pin::EpochForLookup;
 use super::super::recording::ReplayOpRef;
 use super::super::roots::ffi_array;
 use super::super::{ID3D12GraphicsCommandList, is_active_cmdlist};
@@ -50,6 +51,17 @@ enum UavSlot {
         view_id: TextureViewId,
         subresource: Option<UavTextureSubresource>,
     },
+}
+
+/// Offset and length of a view in its resource, by the guest addresses of both. They stay as they
+/// are when the memory behind the resource is mapped anew, which moves its host address. `None`
+/// when the view has no guest address or starts outside the resource.
+fn guest_view_range(view_va: u64, view_size: u64, base: u64, width: u64) -> Option<(u64, u64)> {
+    if view_va == 0 || base == 0 {
+        return None;
+    }
+    let offset = view_va.checked_sub(base).filter(|offset| *offset < width)?;
+    Some((offset, view_size.min(width - offset)))
 }
 
 /// Shared implementation for `ClearUnorderedAccessViewUint` (slot 49) and
@@ -136,6 +148,16 @@ unsafe fn record_clear_uav(
         return;
     };
 
+    // A buffer is looked up under an epoch, and given back if the clear comes to nothing.
+    let epoch = if matches!(res.state.inner.handle, ResourceHandle::Buffer(_)) {
+        // A closed list: going on, a `Reset` could come in and leave the lookup without one.
+        let Some(epoch) = EpochForLookup::take_if_open(obj) else {
+            return;
+        };
+        Some(epoch)
+    } else {
+        None
+    };
     let mut rec = obj
         .state
         .recording
@@ -146,7 +168,40 @@ unsafe fn record_clear_uav(
     }
 
     match (uav_slot, res.state.inner.handle) {
-        (UavSlot::Buffer(bv), ResourceHandle::Buffer(dst_buf)) => {
+        (UavSlot::Buffer(bv), ResourceHandle::Buffer(_)) => {
+            let resolved = match res.state.inner.try_buffer_handle_fast() {
+                Some(Ok(h)) => h,
+                Some(Err(())) => {
+                    drop(rec);
+                    let (again, found) = 'found: {
+                        for _ in 0..3 {
+                            if !matches!(
+                                res.state.inner.resolve_buffer_handle(op),
+                                BufferHandleResolution::Ready(_)
+                            ) {
+                                break;
+                            }
+                            let mut again = obj
+                                .state
+                                .recording
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner());
+                            if again.closed || again.list_type == D3D12_COMMAND_LIST_TYPE_COPY {
+                                return;
+                            }
+                            again.ensure_recording_epoch();
+                            if let Some(Ok(h)) = res.state.inner.try_buffer_handle_fast() {
+                                break 'found (again, h);
+                            }
+                        }
+                        return;
+                    };
+                    rec = again;
+                    found
+                }
+                None => return,
+            };
+            let dst_buf = resolved.buf_id;
             let shadow_mode = obj.state.rt_control.diag_psb_uma_mode()
                 == crate::rt_control::DiagPsbUmaMode::ShadowArena;
             let active_shadow = shadow_mode
@@ -158,13 +213,22 @@ unsafe fn record_clear_uav(
                 return;
             }
             let buf_size = res.state.inner.desc.width;
-            let host_base_off = res.state.inner.host_buffer_offset();
-            // A view that came out of its token has no buffer yet: here it is the cleared one.
-            let buffer_view_meta = buffer_view_meta
-                .map(|meta| crate::heap::with_slab(meta, &*obj.state.host, |_| Some(dst_buf)));
-            let (view_off, view_len) = if let Some(meta) = buffer_view_meta
-                && meta.slab_id == Some(dst_buf)
-                && meta.slab_offset >= host_base_off
+            let host_base_off = resolved.host_offset;
+            let named = buffer_view_meta.and_then(|meta| {
+                guest_view_range(
+                    meta.guest_va,
+                    meta.size,
+                    res.state.inner.gpu_address,
+                    buf_size,
+                )
+            });
+            let (view_off, view_len) = if let Some(range) = named {
+                range
+            } else if let Some(meta) = buffer_view_meta
+                // A view that came out of its token has no buffer yet: here it is the cleared
+                // one. Asked only now, as the buffer a view names may be destroyed.
+                .map(|meta| crate::heap::with_slab(meta, &*obj.state.host, |_| Some(dst_buf)))
+                .filter(|meta| meta.slab_id == Some(dst_buf) && meta.slab_offset >= host_base_off)
             {
                 let off = meta.slab_offset - host_base_off;
                 (off, meta.size.min(buf_size.saturating_sub(off)))
@@ -225,6 +289,9 @@ unsafe fn record_clear_uav(
             };
             if max_span_len == 0 {
                 return;
+            }
+            if let Some(epoch) = epoch {
+                epoch.keep();
             }
             // Zero-staging fast path via RFC 0025 `fill_buffer` when the host supports it and
             // every span is a non-empty 4-byte-aligned slice of a 4-byte-repeating pattern.
@@ -1009,4 +1076,28 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_clear_unordered_access_view_
         );
     }
 }
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::guest_view_range;
+
+    #[test]
+    fn a_view_keeps_its_offset_when_the_memory_behind_the_buffer_moves() {
+        let base = 0x1_0000_0000;
+        assert_eq!(
+            guest_view_range(base + 1024, 1024, base, 4096),
+            Some((1024, 1024))
+        );
+        // Cut at the end of the resource.
+        assert_eq!(
+            guest_view_range(base + 4000, 1024, base, 4096),
+            Some((4000, 96))
+        );
+        // Outside the resource, or without a guest address, the host address decides.
+        assert_eq!(guest_view_range(base + 4096, 16, base, 4096), None);
+        assert_eq!(guest_view_range(base - 1, 16, base, 4096), None);
+        assert_eq!(guest_view_range(0, 16, base, 4096), None);
+        assert_eq!(guest_view_range(base, 16, 0, 4096), None);
+    }
 }

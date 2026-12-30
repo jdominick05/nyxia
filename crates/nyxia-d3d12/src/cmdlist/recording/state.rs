@@ -268,6 +268,10 @@ impl Recording {
             && let Some(ref timeline) = self.device_timeline
         {
             self.recording_epoch = Some(timeline.pin_recording_epoch());
+            // Pair with the `SeqCst` fence in `evict_overlapping_slabs_detailed` and
+            // `ResourceInner::drop` so a following `SeqCst` load of a slab's eviction flag cannot
+            // miss an eviction that failed to observe this active epoch (x86-64 and ARM64).
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         }
     }
 

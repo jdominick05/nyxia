@@ -19,10 +19,11 @@ pub use self::memory::{
     PhysicalPageMappingOp, PhysicalPageMappingOutcome, VirtualAllocationInfo,
     VirtualAllocationOrigin, VirtualMemoryBusy, VirtualRangePin,
 };
-pub(crate) use self::memory::{GuestCharge, PhysicalMapTargetOutcome, detached_ledger};
+pub(crate) use self::memory::{Check, GuestCharge, PhysicalChange, detached_ledger};
 pub use self::memory::{
     GuestMemoryLedger, GuestMemoryLedgerSnapshot, detached_guest_memory_snapshot,
 };
+pub use self::memory::{GuestPinReleaser, WeakGuestPinReleaser};
 pub(crate) use self::sync::observe_guest_wait;
 pub use self::sync::{GuestWaitObserver, set_guest_wait_observer};
 #[cfg(test)]

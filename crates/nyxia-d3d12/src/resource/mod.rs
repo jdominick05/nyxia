@@ -4,6 +4,7 @@ mod buffer_reaper;
 mod cpu_shadow;
 mod dual_depth_uav;
 pub(crate) mod gfx10_swizzle;
+mod imported_backing;
 mod reaper;
 mod reaper_try;
 mod timeline_poll;
@@ -56,6 +57,12 @@ pub use dual_depth_uav::{
     DirtyState, DualDepthUavRegistry, DualDepthUavState, DualPlaneCompanions, PlaneSync,
     SubresourceSync,
 };
+pub(crate) use imported_backing::{
+    BufferHandleResolution, DynamicImportedBacking, ResolvedBufferHandle, ScopedTimelineEpoch,
+};
+pub use imported_backing::{
+    EvictedBufferRefusalSnapshot, ImportedBackingRefusal, snapshot_evicted_buffer_refusals,
+};
 pub use reaper::{
     DEFAULT_LIVE_RECLAIM_BYTES_WATERMARK, DEFAULT_LIVE_RECLAIM_COUNT_WATERMARK,
     DeferredTextureReaper,
@@ -95,7 +102,9 @@ pub(crate) use vtable::{
     new_guest_va_sync_buffer_inner, new_guest_va_sync_buffer_inner_with_drop_hook,
     new_reserved_resource_with_reaper_and_drop_hook,
     new_resource_with_aliased_host_import_and_drop_hook, new_resource_with_drop_hook,
-    new_resource_with_dual_depth_uav_and_reaper, new_resource_with_evictable_external_host_import,
+    new_resource_with_dual_depth_uav_and_reaper,
+    new_resource_with_dynamic_aliased_host_import_and_drop_hook,
+    new_resource_with_evictable_external_host_import_and_importer,
     new_resource_with_external_host_import_and_drop_hook,
     new_resource_with_guest_allocation_and_xbox_texture_backing,
     new_resource_with_guest_va_sync_and_drop_hook, new_resource_with_reaper,
@@ -104,7 +113,8 @@ pub(crate) use vtable::{
 #[cfg(test)]
 pub(crate) use vtable::{
     new_resource_with_aliased_host_import, new_resource_with_dual_depth_uav,
-    new_resource_with_guest_va_sync, new_resource_with_xbox_texture_backing,
+    new_resource_with_evictable_external_host_import, new_resource_with_guest_va_sync,
+    new_resource_with_xbox_texture_backing,
 };
 #[allow(unused_imports)]
 pub(crate) use xbox_texture::{
@@ -137,6 +147,8 @@ pub(crate) struct ExternalHostImportBacking {
     pub(crate) buf_id: BufferId,
     pub(crate) pin: Box<dyn GuestMemoryPin>,
     pub(crate) range_guard: HostImportRangeGuard,
+    /// Monotonic eviction flag flipped (`SeqCst`) before quiesce/destroy.
+    pub(crate) evicted: Arc<AtomicBool>,
 }
 
 /// Shared exact-once teardown slot for an evictable external host-imported placed buffer.
@@ -205,6 +217,9 @@ pub struct ResourceInner {
     /// Retained shared owner keeping an aliased host-imported slab alive strictly longer than
     /// this resource.
     aliased_host_import_owner: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    /// Eviction tracker and on-demand re-acquisition state for placed buffers backed by evictable
+    /// `MEM_PHYSICAL` imports (UMA slab aliases and evictable direct placed imports).
+    dynamic_import: Option<DynamicImportedBacking>,
     /// Optional guest-VA sync source for unaligned console placed upload buffers.
     pub(super) guest_va_sync: Option<GuestVaSync>,
     /// Optional guest UMA backing metadata for Xbox placed or committed color textures.
@@ -310,9 +325,15 @@ fn texture_ledger_record(
 
 impl ResourceInner {
     /// Byte offset inside the underlying host `BufferId` (zero for non-aliased resources).
-    #[inline]
+    #[cfg(test)]
     pub(crate) fn host_buffer_offset(&self) -> u64 {
         self.host_buffer_offset
+    }
+
+    /// Whether it was imported on its own when it was placed, not through a shared window.
+    #[cfg(test)]
+    pub(crate) fn has_evictable_import(&self) -> bool {
+        self.evictable_external_host_import.is_some()
     }
 
     /// Return the currently tracked subresource-0 layout/state for this texture resource.
@@ -389,6 +410,7 @@ impl ResourceInner {
         if self.memory_class != MemoryClass::Upload
             || self.is_imported()
             || self.evictable_external_host_import.is_some()
+            || self.dynamic_import.is_some()
             || self.guest_va_sync.is_some()
             || !self.owns_host_buffer
             || self.host_buffer_offset != 0
@@ -435,6 +457,7 @@ impl ResourceInner {
     pub(super) fn is_imported(&self) -> bool {
         self.external_host_import_addr.is_some()
             || self.aliased_host_import_owner.is_some()
+            || self.dynamic_import.is_some()
             || self
                 .guest_allocation
                 .as_ref()
@@ -662,7 +685,11 @@ impl ResourceInner {
         let write_res = mapped.write(0, data);
         self.host.unmap_buffer(mapped);
         write_res?;
-        let guest_off = offset.checked_sub(self.host_buffer_offset);
+        let base_off = self
+            .current_live_buffer_no_import()
+            .filter(|live| live.buf_id == buf_id)
+            .map_or(self.host_buffer_offset, |live| live.host_offset);
+        let guest_off = offset.checked_sub(base_off);
         self.notify_shadow_cpu_write(buf_id, offset, data.len() as u64, guest_off);
         let mut guard = self.shadow.lock().unwrap_or_else(|p| p.into_inner());
         if self.memory_class == MemoryClass::Upload {
@@ -1152,28 +1179,17 @@ impl ResourceInner {
             return E_INVALIDARG;
         }
         if self.is_imported() {
-            if let Some(evictable) = self.evictable_external_host_import.as_ref()
-                && evictable
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .is_none()
-            {
-                // External physical import was evicted by `UpdatePageMappingsX`; fail closed so
-                // callers never receive a pointer into potentially unmapped guest pages.
+            let Ok(resolved) = self.resolve_imported_for_map() else {
                 return E_FAIL;
-            }
-            let addr = self
-                .external_host_import_addr
-                .or_else(|| self.guest_allocation.as_ref().map(|a| a.address))
-                .unwrap_or(0);
-            if addr == 0 {
+            };
+            if resolved.map_addr == 0 {
                 return E_FAIL;
             }
             self.imported_map_count.fetch_add(1, Ordering::AcqRel);
             if !pp_data.is_null() {
                 // SAFETY: the guest allocation range is pinned/committed and CPU-accessible for
                 // its lifetime; caller receives a writable pointer into that imported range.
-                unsafe { *pp_data = addr as *mut c_void };
+                unsafe { *pp_data = resolved.map_addr as *mut c_void };
             }
             return S_OK;
         }
@@ -1358,6 +1374,7 @@ impl ResourceInner {
                         count.checked_sub(1)
                     });
             let sa_opt = self.shadow_arena.as_ref().and_then(Weak::upgrade);
+            let live = self.current_live_buffer_no_import();
             let size = usize::try_from(self.desc.width).unwrap_or(usize::MAX);
             match written_range {
                 Some(r) => {
@@ -1365,13 +1382,21 @@ impl ResourceInner {
                     if let Some(span) = normalize_written_range(Some(r), size) {
                         let start_u64 = span.start as u64;
                         let len_u64 = (span.end - span.start) as u64;
-                        if let Some(host_off) = self.host_buffer_offset.checked_add(start_u64) {
-                            self.notify_shadow_cpu_write(
-                                buf_id,
-                                host_off,
-                                len_u64,
-                                Some(start_u64),
-                            );
+                        if let Some(live) = live {
+                            if let Some(host_off) = live.host_offset.checked_add(start_u64) {
+                                self.notify_shadow_cpu_write(
+                                    live.buf_id,
+                                    host_off,
+                                    len_u64,
+                                    Some(start_u64),
+                                );
+                            }
+                        } else if let Some(sa) = sa_opt.as_deref()
+                            && sa.has_any()
+                            && self.gpu_address != 0
+                            && let Some(g_va) = self.gpu_address.checked_add(start_u64)
+                        {
+                            let _ = sa.invalidate_cpu_va_range(g_va, len_u64);
                         }
                     }
                 }
@@ -1387,13 +1412,20 @@ impl ResourceInner {
                     {
                         let start_u64 = span.start as u64;
                         let len_u64 = (span.end - span.start) as u64;
-                        if let Some(host_off) = self.host_buffer_offset.checked_add(start_u64) {
-                            self.notify_shadow_cpu_write(
-                                buf_id,
-                                host_off,
-                                len_u64,
-                                Some(start_u64),
-                            );
+                        if let Some(live) = live {
+                            if let Some(host_off) = live.host_offset.checked_add(start_u64) {
+                                self.notify_shadow_cpu_write(
+                                    live.buf_id,
+                                    host_off,
+                                    len_u64,
+                                    Some(start_u64),
+                                );
+                            }
+                        } else if sa.has_any()
+                            && self.gpu_address != 0
+                            && let Some(g_va) = self.gpu_address.checked_add(start_u64)
+                        {
+                            let _ = sa.invalidate_cpu_va_range(g_va, len_u64);
                         }
                     }
                 }
@@ -1611,12 +1643,28 @@ impl Drop for ResourceInner {
                     // after `Drop::drop` finishes so the slab strictly outlives this resource.
                 } else if let Some(evictable) = self.evictable_external_host_import.take() {
                     // Hold `evictable` across taking `backing` so a racing `UpdatePageMappingsX`
-                    // skips teardown cleanly if already evicted (or vice versa).
-                    let taken = {
+                    // skips teardown cleanly if already evicted (or vice versa). The address
+                    // entries go in the same breath: whoever finds the import gone finds them gone
+                    // too, and once lent to another buffer both are the importer's.
+                    let addrs = self
+                        .dynamic_import
+                        .as_ref()
+                        .and_then(DynamicImportedBacking::buffer_addrs);
+                    let (taken, listed) = {
                         let mut slot = evictable.lock().unwrap_or_else(|p| p.into_inner());
-                        slot.take()
+                        let taken = slot.take();
+                        let listed = taken
+                            .as_ref()
+                            .zip(addrs)
+                            .is_some_and(|(b, addrs)| addrs.remove_entries_by_id(b.buf_id));
+                        (taken, listed)
                     };
                     if let Some(backing) = taken {
+                        backing.evicted.store(true, Ordering::SeqCst);
+                        std::sync::atomic::fence(Ordering::SeqCst);
+                        if let Some(addrs) = addrs.filter(|_| listed) {
+                            addrs.notify_shadow_evict(backing.buf_id);
+                        }
                         let retired = RetiredBuffer {
                             buf_id: backing.buf_id,
                             estimated_bytes: self.tracked_live_bytes,
