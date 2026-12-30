@@ -873,6 +873,11 @@ impl GraphicsPipelineTemplate {
                     );
                 }
                 self.variants.register_materialized(owner_host, created.id);
+                // A prewarmed pipeline is marked before it is published, so that a bind that
+                // finds it ready counts it as prewarmed.
+                if kind == MaterializeKind::Prewarm {
+                    self.note_usage(topology, kind, FlightRole::Led);
+                }
                 Ok(Arc::new(OwnedGraphicsPipeline::new(
                     Arc::clone(owner_host),
                     created.id,
@@ -897,7 +902,9 @@ impl GraphicsPipelineTemplate {
                         guest_wait_us.get(),
                     );
                 }
-                self.note_usage(topology, kind, *role);
+                if kind != MaterializeKind::Prewarm {
+                    self.note_usage(topology, kind, *role);
+                }
                 if kind == MaterializeKind::Demand
                     && *role != FlightRole::Hit
                     && let Some(t) = self.telemetry.as_ref()
