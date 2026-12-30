@@ -801,6 +801,12 @@ pub(in crate::device) unsafe fn create_pipeline_state_inner(
             return E_INVALIDARG;
         }
         let gfx_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            ds: Default::default(),
+            hs: Default::default(),
+            gs: Default::default(),
+            stream_output: Default::default(),
+            ib_strip_cut_value: 0,
+            cached_pso: Default::default(),
             root_signature: parsed.root_signature.unwrap_or(std::ptr::null_mut()),
             vs,
             ps,

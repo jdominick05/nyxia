@@ -714,6 +714,12 @@ fn mock_bridge_descriptors_graphics_pso_and_draw() {
             instance_data_step_rate: 0,
         }];
         let mut pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            ds: Default::default(),
+            hs: Default::default(),
+            gs: Default::default(),
+            stream_output: Default::default(),
+            ib_strip_cut_value: 0,
+            cached_pso: Default::default(),
             root_signature: rs_ptr,
             vs: D3D12_SHADER_BYTECODE {
                 shader_bytecode: spv.as_ptr() as *const c_void,
@@ -986,6 +992,12 @@ fn direct_list_preserves_root_state_across_segment_switches_and_topology() {
 
         let spv = minimal_spirv_words();
         let mut gfx_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            ds: Default::default(),
+            hs: Default::default(),
+            gs: Default::default(),
+            stream_output: Default::default(),
+            ib_strip_cut_value: 0,
+            cached_pso: Default::default(),
             root_signature: rs_ptr,
             vs: D3D12_SHADER_BYTECODE {
                 shader_bytecode: spv.as_ptr() as *const c_void,

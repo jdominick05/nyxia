@@ -1,7 +1,7 @@
 //! Graphics and mesh pipeline-state validation, input-layout resolution, and creation.
 
 use crate::bytecode_intern::SharedBytecode;
-use crate::com::{ComPtr, E_INVALIDARG, E_POINTER, GUID, HRESULT};
+use crate::com::{ComPtr, E_INVALIDARG, E_NOTIMPL, E_POINTER, GUID, HRESULT};
 use crate::compute_translation::raw_bytecode_digest;
 use crate::graphics_pso_registry::GraphicsPsoCanonicalKey;
 use crate::graphics_translation::{GraphicsMaterializerContext, PendingGraphicsTranslation};
@@ -27,10 +27,13 @@ use crate::trace::{
 use crate::types::{
     D3D12_APPEND_ALIGNED_ELEMENT, D3D12_BLEND_DESC, D3D12_DEPTH_STENCIL_DESC,
     D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_INPUT_ELEMENT_DESC,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE,
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS,
-    D3D12_RASTERIZER_DESC, D3D12_RT_FORMAT_ARRAY, D3D12_SHADER_BYTECODE, DXGI_FORMAT,
-    DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC, d3d12_depth_to_gantry, d3d12_raster_to_gantry,
-    d3d12_topology_type_to_gantry, dxgi_to_format, dxgi_to_vertex_format, vertex_format_byte_size,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT, D3D12_RASTERIZER_DESC,
+    D3D12_RT_FORMAT_ARRAY, D3D12_SHADER_BYTECODE, DXGI_FORMAT, DXGI_FORMAT_UNKNOWN,
+    DXGI_SAMPLE_DESC, d3d12_depth_to_gantry, d3d12_raster_to_gantry, d3d12_topology_type_to_gantry,
+    dxgi_to_format, dxgi_to_vertex_format, vertex_format_byte_size,
 };
 use gantry_host_api::pipeline::{DepthState, RenderTargetState, ShaderStage, VertexElement};
 use gantry_host_api::resource::Format;
@@ -439,6 +442,40 @@ pub(in crate::device) unsafe fn resolve_vertex_input_layout(
     })
 }
 
+/// Why a description asks for something that is not supported, as the reason, the stream
+/// subobject type of the field and the result. A pipeline without it would draw something else,
+/// so it is refused. A stream that asks for any of these is refused while it is parsed.
+fn unsupported_graphics_state(
+    d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+) -> Option<(&'static str, Option<u32>, HRESULT)> {
+    for (stage, subobject_type) in [
+        (&d.ds, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS),
+        (&d.hs, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS),
+        (&d.gs, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS),
+    ] {
+        if stage.byte_length != 0 {
+            if stage.shader_bytecode.is_null() {
+                return Some(("invalid_desc", Some(subobject_type), E_INVALIDARG));
+            }
+            return Some(("unsupported_shader_stage", Some(subobject_type), E_NOTIMPL));
+        }
+    }
+    if d.stream_output.num_entries != 0 || d.stream_output.num_strides != 0 {
+        return Some((
+            "unsupported_stream_output",
+            Some(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT),
+            E_NOTIMPL,
+        ));
+    }
+    let subobject_type = Some(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE);
+    match d.ib_strip_cut_value {
+        0 => None,
+        // Cutting strips needs primitive restart, which the host does not offer.
+        1 | 2 => Some(("unsupported_ib_strip_cut", subobject_type, E_NOTIMPL)),
+        _ => Some(("invalid_desc", subobject_type, E_INVALIDARG)),
+    }
+}
+
 /// Compile and create the shared graphics pipeline object for slots 10 and 47.
 ///
 /// Preserves exact error ordering and paired Vertex/Pixel `NYXIA_TRACE_D3D12` PSO diagnostics.
@@ -481,6 +518,21 @@ pub(super) unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
             hr: E_INVALIDARG,
         });
         return Err(E_INVALIDARG);
+    }
+    if let Some((reason, subobject_type, hr)) = unsupported_graphics_state(d) {
+        trace_pso_stream_reject(&PsoStreamRejectDetail {
+            slot,
+            reason,
+            subobject_type,
+            mask: 0,
+            ds1_bounds: depth_bounds_test,
+            ib_cut: d.ib_strip_cut_value,
+            rts_count: d.num_render_targets,
+            rejected_topo: None,
+            dxil_kind: None,
+            hr,
+        });
+        return Err(hr);
     }
     if d.ps.shader_bytecode.is_null() && d.ps.byte_length != 0 {
         trace_pso_stream_reject(&PsoStreamRejectDetail {
