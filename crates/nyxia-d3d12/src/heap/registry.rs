@@ -1252,15 +1252,15 @@ impl DescriptorRegistry {
         &self,
         host: &dyn HostGpu,
         entry: &HeapEntry,
-        backing: &OwnedHeapBacking,
+        backing: &super::storage::OwnedHeapBacking,
     ) -> bool {
+        let Some(heap) = entry.host_heap.as_ref() else {
+            return false;
+        };
         // A second submission waits here, not counting the heap as covered,
-        // until the slots this poll found are in the host heap.
-        let mut kept = entry.host_heap.as_ref().map(|heap| heap.lock_dirty_poll());
-        let mut owed = kept
-            .as_mut()
-            .map(|kept| std::mem::take(&mut **kept))
-            .unwrap_or_default();
+        // until the slots this poll found are in the host heap. The owed ranges
+        // are changed where they are, so that an unwind loses none.
+        let mut owed = heap.lock_dirty_poll();
         let total = entry.desc.num_descriptors;
         let source = match backing.poll_dirty_slot_ranges(total) {
             Some(ranges) => {
@@ -1269,16 +1269,13 @@ impl DescriptorRegistry {
                 "dirty_page"
             }
             None => {
-                owed = vec![(0, total)];
+                owed.clear();
+                owed.push((0, total));
                 "heap_scan"
             }
         };
         owed.retain(|&(start, count)| !self.sync_heap_range(host, entry, start, count, source));
-        let reached = owed.is_empty();
-        if let Some(kept) = kept.as_mut() {
-            **kept = owed;
-        }
-        reached
+        owed.is_empty()
     }
 
     /// Scan all live shader-visible `CBV_SRV_UAV` and `SAMPLER` heaps for raw-copied Xbox CPU
@@ -1289,8 +1286,9 @@ impl DescriptorRegistry {
     /// heaps always perform a full scan.
     ///
     /// Returns the `HeapEntry` pointers this call brought up to date, so callers can skip the
-    /// bound-table sync of those heaps: every watched heap, and every other heap whose full scan
-    /// ran undisturbed. A descriptor written before the submission is seen by that scan.
+    /// bound-table sync of those heaps: every watched heap with no range still owed to the host,
+    /// and every other heap whose full scan ran undisturbed. A descriptor written before the
+    /// submission is seen by that scan.
     ///
     /// Snapshots heap entries and drops the `heaps` lock before scanning or invoking `host`.
     pub(crate) fn sync_all_shader_visible_heaps(&self, host: &dyn HostGpu) -> HashSet<usize> {
