@@ -11,6 +11,8 @@ use crate::com::{
     E_POINTER, GUID, HRESULT, IID_IDXGI_DEVICE_SUB_OBJECT, IID_IDXGI_OBJECT, IID_IDXGI_SWAP_CHAIN,
     IID_IDXGI_SWAP_CHAIN1, IID_IDXGI_SWAP_CHAIN2, IID_IDXGI_SWAP_CHAIN3, S_OK, unknown_vtbl,
 };
+use crate::device_child::{DeviceChild, DeviceLink};
+use crate::queue::queue_device;
 use crate::resource::{ResourceHandle, UploadTracker, new_resource};
 use crate::types::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
@@ -49,9 +51,25 @@ pub struct SwapChainState {
     current_index: AtomicU32,
     frame_counter: AtomicU64,
     created_at: Instant,
+    /// The device of the queue that asked for the swap chain, which `GetDevice` answers with.
+    device: DeviceLink,
+}
+
+impl DeviceChild for SwapChainState {
+    fn device_link(&self) -> &DeviceLink {
+        &self.device
+    }
 }
 
 impl SwapChainState {
+    /// Remember the device of the command queue that asks for the swap chain. A pointer that is
+    /// no live queue of a device is ignored.
+    pub(super) fn note_queue(&self, queue: *const c_void) {
+        if let Some(id) = queue_device(queue) {
+            self.device.set(id);
+        }
+    }
+
     /// `Present` for a quiet exit: no GPU work and no frame counted, but the back buffer index
     /// still moves so the guest's buffer rotation stays consistent.
     fn skip_present(&self) {
@@ -179,7 +197,7 @@ static SWAP_CHAIN_VTBL: IDXGISwapChain3Vtbl = IDXGISwapChain3Vtbl {
     set_private_data_interface: dxgi_stub_set_private_data_interface,
     get_private_data: dxgi_stub_get_private_data,
     get_parent: dxgi_stub_get_parent,
-    get_device: swap_chain_get_device,
+    get_device: IDXGISwapChain3::get_device,
     present: swap_chain_present,
     get_buffer: swap_chain_get_buffer,
     set_fullscreen_state: swap_chain_set_fullscreen_state,
@@ -292,6 +310,7 @@ pub(super) fn new_swap_chain(
             current_index: AtomicU32::new(0),
             frame_counter: AtomicU64::new(0),
             created_at: Instant::now(),
+            device: DeviceLink::default(),
         },
     ))
 }
@@ -655,6 +674,8 @@ unsafe extern "win64" fn swap_chain_get_buffer(
     let Some(bb) = guard.buffers.get(buffer as usize) else {
         return E_INVALIDARG;
     };
+    // A back buffer belongs to the same device as its swap chain.
+    bb.resource.state.device.share(&sc.state.device);
     if !riid.is_null() {
         // SAFETY: Valid `ID3D12Resource` COM pointer.
         return unsafe {
@@ -829,20 +850,6 @@ unsafe extern "win64" fn swap_chain_get_desc(
         };
     }
     S_OK
-}
-}
-
-nyxia_guest_fn! {
-unsafe extern "win64" fn swap_chain_get_device(
-    _this: *mut c_void,
-    _riid: *const GUID,
-    pp_device: *mut *mut c_void,
-) -> HRESULT {
-    if !pp_device.is_null() {
-        // SAFETY: Checked non-null.
-        unsafe { *pp_device = std::ptr::null_mut() };
-    }
-    E_NOTIMPL
 }
 }
 

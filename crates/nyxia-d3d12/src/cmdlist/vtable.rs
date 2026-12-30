@@ -753,7 +753,7 @@ pub(super) static CMDLIST_VTBL: ID3D12GraphicsCommandListVtbl = ID3D12GraphicsCo
     set_private_data: stub_set_private_data,
     set_private_data_interface: stub_set_private_data_interface,
     set_name: stub_set_name,
-    get_device: stub_get_device,
+    get_device: ID3D12GraphicsCommandList::get_device,
     get_type: cmd_get_type,
     close: cmd_close,
     reset: cmd_reset,
@@ -816,7 +816,7 @@ pub(super) static XBOX_CMDLIST_VTBL: ID3D12XboxGraphicsCommandListVtbl =
         set_private_data: stub_set_private_data,
         set_private_data_interface: stub_set_private_data_interface,
         set_name: stub_set_name,
-        get_device: stub_get_device,
+        get_device: ID3D12GraphicsCommandList::get_device,
         get_type: cmd_get_type,
         close: cmd_close,
         reset: cmd_reset,
@@ -913,19 +913,6 @@ unsafe extern "win64" fn stub_set_name(_this: *mut c_void, _name: *const u16) ->
 }
 }
 
-nyxia_guest_fn! {
-unsafe extern "win64" fn stub_get_device(
-    _this: *mut c_void,
-    _riid: *const GUID,
-    ppv: *mut *mut c_void,
-) -> HRESULT {
-    if !ppv.is_null() {
-        // SAFETY: Checked non-null.
-        unsafe { *ppv = std::ptr::null_mut() };
-    }
-    E_NOTIMPL
-}
-}
 nyxia_guest_fn! {
 unsafe extern "win64" fn stub_copy_tiles(
     _this: *mut c_void,

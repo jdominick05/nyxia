@@ -1,6 +1,7 @@
 //! Descriptor heap validation, allocation, creation, and handle increment size.
 
 use crate::com::{E_FAIL, E_INVALIDARG, E_OUTOFMEMORY, GUID, HRESULT, S_FALSE, S_OK};
+use crate::device::return_device_child;
 use crate::heap::{
     CpuDescriptorSlot, DESCRIPTOR_HANDLE_INCREMENT, HeapCpuBacking,
     MAX_DESCRIPTOR_HEAP_DESCRIPTORS, OwnedHeapBacking, RegistryInsertError,
@@ -25,9 +26,7 @@ use std::ffi::c_void;
 use std::mem::align_of;
 use std::sync::Arc;
 
-use super::super::{
-    DEVICE_NODE_COUNT, DeviceOrigin, ID3D12Device, is_active_device, return_com_interface,
-};
+use super::super::{DEVICE_NODE_COUNT, DeviceOrigin, ID3D12Device, is_active_device};
 
 const DESCRIPTOR_HEAP_BACKING_NONE: &str = "none";
 
@@ -346,8 +345,8 @@ where
         }
     };
     let hr = match riid_copy {
-        Some(guid) => return_com_interface(heap, &guid as *const GUID, pp_heap),
-        None => return_com_interface(heap, std::ptr::null(), pp_heap),
+        Some(guid) => return_device_child(this, heap, &guid as *const GUID, pp_heap),
+        None => return_device_child(this, heap, std::ptr::null(), pp_heap),
     };
     (hr, backing_label)
 }

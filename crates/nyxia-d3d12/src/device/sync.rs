@@ -15,10 +15,12 @@ use crate::command_signature::{
     new_command_signature, parse_and_validate_desc as parse_command_signature_desc,
     sample_trace_info as sample_command_signature_trace_info,
 };
+use crate::device::return_device_child;
 use crate::device_registry;
 use crate::fence::new_fence_with_flags;
 use crate::query_heap::{new_query_heap, validate_query_heap_desc};
 use crate::queue::new_command_queue_for_device;
+use crate::queue::note_queue_device;
 use crate::resource::gfx10_swizzle::{
     Gfx10SwizzleMode, elem_bytes_log2, max_num_mips_in_tail, mip_tail_dim,
 };
@@ -85,7 +87,8 @@ pub(super) unsafe extern "win64" fn dev_create_command_queue(
     q.state.set_frame_pacer(Some(Arc::clone(&dev.state.frame_pacer)));
     q.state
         .set_rt_timestamps(Some(Arc::clone(&dev.state.rt_timestamps)));
-    return_com_interface(q, riid, pp_command_queue)
+    note_queue_device(q.as_void_ptr(), this);
+    return_device_child(this, q, riid, pp_command_queue)
 }
 }
 
@@ -107,7 +110,7 @@ pub(super) unsafe extern "win64" fn dev_create_command_allocator(
         return E_INVALIDARG;
     };
     let alloc = new_command_allocator_for_origin(ty, dev.state.device_origin);
-    return_com_interface(alloc, riid, pp_allocator)
+    return_device_child(this, alloc, riid, pp_allocator)
 }
 }
 
@@ -173,7 +176,7 @@ pub(super) unsafe extern "win64" fn dev_create_command_list(
         views: Arc::downgrade(&dev.state.deferred_texture_reaper),
         addresses: Arc::clone(&dev.state.texture_addrs),
     });
-    return_com_interface(cl, riid, pp_command_list)
+    return_device_child(this, cl, riid, pp_command_list)
 }
 }
 
@@ -264,7 +267,7 @@ pub(super) unsafe extern "win64" fn dev_create_command_list1(
         views: Arc::downgrade(&dev.state.deferred_texture_reaper),
         addresses: Arc::clone(&dev.state.texture_addrs),
     });
-    return_com_interface(cl, &iid, pp_command_list)
+    return_device_child(this, cl, &iid, pp_command_list)
 }
 }
 
@@ -296,7 +299,7 @@ pub(super) unsafe extern "win64" fn dev_create_fence(
         flags,
         dev.state.event_signaler.clone(),
     );
-    return_com_interface(fence, riid, pp_fence)
+    return_device_child(this, fence, riid, pp_fence)
 }
 }
 
@@ -549,7 +552,7 @@ unsafe fn create_shader_cache_session_inner(
         None => std::ptr::null(),
     };
     let session = new_shader_cache_session(desc_val);
-    return_com_interface(session, riid_ptr, ppv_session)
+    return_device_child(this, session, riid_ptr, ppv_session)
 }
 
 nyxia_guest_fn! {

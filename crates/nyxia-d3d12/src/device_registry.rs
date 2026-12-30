@@ -10,11 +10,23 @@
 //!
 //! Resolution is pointer-value-only: addresses are cast to `usize` for set membership tests and no
 //! pointer is ever dereferenced, traced, or used to fabricate another pointer. The registry lock is
-//! a leaf lock and is never held across tracing, device dereferences, host calls, or writes.
+//! a leaf lock and is never held across tracing, host calls, or writes. The one dereference under it
+//! is [`with_live_device`], which keeps a device from being freed while a reference is taken.
+//!
+//! Each registration has a serial number, so that a [`DeviceId`] held by an object of a device never
+//! matches a later device at the same address.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
+
+/// One registration of a device: its address and the serial number it was registered under.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DeviceId {
+    this: usize,
+    serial: u64,
+}
 
 /// Resolution of a two-leading-pointer struct-return call.
 #[derive(Clone, Copy, Debug)]
@@ -29,15 +41,15 @@ pub(crate) struct ResolvedSret {
     pub result_refused_device: bool,
 }
 
-/// A poison-tolerant set of live device COM pointers.
+/// A poison-tolerant set of live device COM pointers, each with its serial number.
 struct ActiveDevices {
-    inner: RwLock<HashSet<usize>>,
+    inner: RwLock<HashMap<usize, u64>>,
 }
 
 impl ActiveDevices {
     fn new() -> Self {
         Self {
-            inner: RwLock::new(HashSet::new()),
+            inner: RwLock::new(HashMap::new()),
         }
     }
 
@@ -47,7 +59,10 @@ impl ActiveDevices {
             return;
         }
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        guard.insert(this);
+        static NEXT_SERIAL: AtomicU64 = AtomicU64::new(1);
+        guard
+            .entry(this)
+            .or_insert_with(|| NEXT_SERIAL.fetch_add(1, Ordering::Relaxed));
     }
 
     /// Remove `this` (null and absent keys are ignored).
@@ -65,7 +80,21 @@ impl ActiveDevices {
             return false;
         }
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        guard.contains(&this)
+        guard.contains_key(&this)
+    }
+
+    /// The registration of `this`, if it is a live device.
+    fn identify(&self, this: usize) -> Option<DeviceId> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let serial = *guard.get(&this)?;
+        Some(DeviceId { this, serial })
+    }
+
+    /// Run `f` on the address of `id` if that registration is still there. It cannot be
+    /// unregistered while `f` runs.
+    fn with_live<R>(&self, id: DeviceId, f: impl FnOnce(*mut c_void) -> R) -> Option<R> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        (guard.get(&id.this) == Some(&id.serial)).then(|| f(id.this as *mut c_void))
     }
 
     /// Classify a struct-return call using only pointer-value membership.
@@ -75,8 +104,8 @@ impl ActiveDevices {
         let (a1_is_device, a2_is_device) = {
             let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
             (
-                a1 != 0 && guard.contains(&a1),
-                a2 != 0 && guard.contains(&a2),
+                a1 != 0 && guard.contains_key(&a1),
+                a2 != 0 && guard.contains_key(&a2),
             )
         };
         if a1_is_device {
@@ -125,6 +154,18 @@ pub(crate) fn unregister_device(this: *mut c_void) {
 /// Return whether `this` is a currently live registered device pointer.
 pub(crate) fn is_active_device(this: *const c_void) -> bool {
     active_devices().contains(this as usize)
+}
+
+/// The registration of the live device at `this`.
+pub(crate) fn identify_device(this: *const c_void) -> Option<DeviceId> {
+    active_devices().identify(this as usize)
+}
+
+/// Run `f` on a device that is still registered, keeping it from being freed until `f` returns.
+/// The device may be on its way out: `f` may read its reference count and must not release a
+/// reference, which could free it under the lock.
+pub(crate) fn with_live_device<R>(id: DeviceId, f: impl FnOnce(*mut c_void) -> R) -> Option<R> {
+    active_devices().with_live(id, f)
 }
 
 /// Resolve the `(this, result)` roles of a two-leading-pointer struct-return call.
@@ -248,6 +289,21 @@ mod tests {
         devices.unregister(0x2222);
         assert!(!devices.contains(0x2222));
         assert!(devices.contains(0x1111));
+    }
+
+    #[test]
+    fn a_new_device_at_an_old_address_is_not_the_old_one() {
+        let devices = ActiveDevices::new();
+        devices.register(0x1111);
+        let first = devices.identify(0x1111).expect("registered");
+        assert_eq!(devices.with_live(first, |p| p), Some(ptr(0x1111)));
+
+        devices.unregister(0x1111);
+        assert_eq!(devices.with_live(first, |p| p), None);
+        assert!(devices.identify(0x1111).is_none());
+
+        devices.register(0x1111);
+        assert_eq!(devices.with_live(first, |p| p), None);
     }
 
     #[test]

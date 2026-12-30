@@ -28,6 +28,7 @@ use crate::com::{
 };
 #[cfg(test)]
 use crate::com::{ComPtr, E_FAIL, E_INVALIDARG, S_OK};
+use crate::device_child::{DeviceChild, DeviceLink};
 #[cfg(test)]
 use crate::enhanced_barriers::D3D12_BARRIER_TYPE_TEXTURE;
 #[cfg(test)]
@@ -310,6 +311,14 @@ pub struct CommandListState {
     com_this: AtomicUsize,
     /// Memory ledger count.
     _live: crate::mem_ledger::LiveObject,
+    /// The device that made the object, for `GetDevice`.
+    pub(crate) device: DeviceLink,
+}
+
+impl DeviceChild for CommandListState {
+    fn device_link(&self) -> &DeviceLink {
+        &self.device
+    }
 }
 
 impl CommandListState {

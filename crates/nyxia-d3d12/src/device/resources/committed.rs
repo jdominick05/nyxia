@@ -582,7 +582,7 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_committed_resource(
     res.state
         .inner
         .set_tracked_texture_state(initial_tex_state);
-    let hr = return_com_resource(res, riid, pp_resource);
+    let hr = return_com_resource(this, res, riid, pp_resource);
     if hr == S_OK
         && let Some((addr, width, buf_id)) = buffer_registration
     {
@@ -904,7 +904,7 @@ unsafe fn create_committed_resource_public_inner(
         Arc::clone(&dev.state.deferred_texture_reaper),
     );
     res.state.inner.set_tracked_texture_state(initial_tex_state);
-    let hr = return_com_resource(res, riid_ptr, ppv_resource);
+    let hr = return_com_resource(this, res, riid_ptr, ppv_resource);
     if hr == S_OK
         && let Some((addr, size, buf_id)) = buffer_registration
     {

@@ -1,5 +1,6 @@
 //! `ID3D12Heap` COM object, active-heap registry, and vtable.
 
+use crate::device_child::{DeviceChild, DeviceLink};
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::mem::align_of;
@@ -16,8 +17,7 @@ use crate::com::{
 use crate::types::D3D12_HEAP_DESC;
 
 use super::descriptor_heap::{
-    stub_get_device, stub_get_private_data, stub_set_name, stub_set_private_data,
-    stub_set_private_data_interface,
+    stub_get_private_data, stub_set_name, stub_set_private_data, stub_set_private_data_interface,
 };
 
 /// Process-wide registry of live `ID3D12Heap` COM object pointers.
@@ -108,6 +108,14 @@ pub struct MemoryHeapState {
     pub memory_class: MemoryClass,
     /// Registered COM object pointer cleared from `ACTIVE_MEMORY_HEAPS` on drop.
     com_this: AtomicUsize,
+    /// The device that made the object, for `GetDevice`.
+    pub(crate) device: DeviceLink,
+}
+
+impl DeviceChild for MemoryHeapState {
+    fn device_link(&self) -> &DeviceLink {
+        &self.device
+    }
 }
 
 impl Drop for MemoryHeapState {
@@ -138,7 +146,7 @@ static MEMORY_HEAP_VTBL: ID3D12HeapVtbl = ID3D12HeapVtbl {
     set_private_data: stub_set_private_data,
     set_private_data_interface: stub_set_private_data_interface,
     set_name: stub_set_name,
-    get_device: stub_get_device,
+    get_device: ID3D12Heap::get_device,
     get_desc: memory_heap_get_desc,
 };
 
@@ -157,6 +165,7 @@ pub fn new_memory_heap(
             desc,
             memory_class,
             com_this: AtomicUsize::new(0),
+            device: Default::default(),
         },
     );
     let this = ptr.as_void_ptr();

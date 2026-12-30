@@ -175,6 +175,16 @@ pub struct GpuExecutionMilestones {
     pub pso_stream_rejects_amp_mesh: AtomicU64,
     pub pso_stream_rejects_depth_bounds: AtomicU64,
     pub pso_stream_rejects_missing_ps: AtomicU64,
+    /// Calls of CreateGraphicsPipelineState (slot 10), whatever their result.
+    pub pso_calls_graphics_desc: AtomicU64,
+    /// Calls of CreateComputePipelineState (slot 11), whatever their result.
+    pub pso_calls_compute_desc: AtomicU64,
+    /// Calls of CreatePipelineState (slot 47), whatever their result.
+    pub pso_calls_stream: AtomicU64,
+    /// Calls of CreateComputePipelineStateX (slot 62), whatever their result.
+    pub pso_calls_compute_x: AtomicU64,
+    /// Calls of the console stream entry (slot 86), whatever their result.
+    pub pso_calls_stream_x: AtomicU64,
     /// Distinct MS bytecode digests seen at `CreatePipelineState` (capped at `MAX_MESH_PSO_HASH_SET_LEN`; count only).
     pub mesh_pso_unique_ms_hashes: AtomicU64,
     /// Distinct AS bytecode digests seen at `CreatePipelineState` (capped at `MAX_MESH_PSO_HASH_SET_LEN`; count only).
@@ -281,6 +291,16 @@ pub struct GpuExecutionMilestonesSnapshot {
     pub pso_stream_rejects_amp_mesh: u64,
     pub pso_stream_rejects_depth_bounds: u64,
     pub pso_stream_rejects_missing_ps: u64,
+    /// Calls of CreateGraphicsPipelineState (slot 10), whatever their result.
+    pub pso_calls_graphics_desc: u64,
+    /// Calls of CreateComputePipelineState (slot 11), whatever their result.
+    pub pso_calls_compute_desc: u64,
+    /// Calls of CreatePipelineState (slot 47), whatever their result.
+    pub pso_calls_stream: u64,
+    /// Calls of CreateComputePipelineStateX (slot 62), whatever their result.
+    pub pso_calls_compute_x: u64,
+    /// Calls of the console stream entry (slot 86), whatever their result.
+    pub pso_calls_stream_x: u64,
     pub mesh_pso_unique_ms_hashes: u64,
     pub mesh_pso_unique_as_hashes: u64,
     pub mesh_pso_binds: u64,
@@ -529,6 +549,21 @@ impl GpuExecutionMilestonesSnapshot {
             pso_stream_rejects_missing_ps: self
                 .pso_stream_rejects_missing_ps
                 .saturating_sub(baseline.pso_stream_rejects_missing_ps),
+            pso_calls_graphics_desc: self
+                .pso_calls_graphics_desc
+                .saturating_sub(baseline.pso_calls_graphics_desc),
+            pso_calls_compute_desc: self
+                .pso_calls_compute_desc
+                .saturating_sub(baseline.pso_calls_compute_desc),
+            pso_calls_stream: self
+                .pso_calls_stream
+                .saturating_sub(baseline.pso_calls_stream),
+            pso_calls_compute_x: self
+                .pso_calls_compute_x
+                .saturating_sub(baseline.pso_calls_compute_x),
+            pso_calls_stream_x: self
+                .pso_calls_stream_x
+                .saturating_sub(baseline.pso_calls_stream_x),
             mesh_pso_unique_ms_hashes: self
                 .mesh_pso_unique_ms_hashes
                 .saturating_sub(baseline.mesh_pso_unique_ms_hashes),
@@ -624,6 +659,11 @@ impl GpuExecutionMilestones {
             pso_stream_rejects_amp_mesh: AtomicU64::new(0),
             pso_stream_rejects_depth_bounds: AtomicU64::new(0),
             pso_stream_rejects_missing_ps: AtomicU64::new(0),
+            pso_calls_graphics_desc: AtomicU64::new(0),
+            pso_calls_compute_desc: AtomicU64::new(0),
+            pso_calls_stream: AtomicU64::new(0),
+            pso_calls_compute_x: AtomicU64::new(0),
+            pso_calls_stream_x: AtomicU64::new(0),
             mesh_pso_unique_ms_hashes: AtomicU64::new(0),
             mesh_pso_unique_as_hashes: AtomicU64::new(0),
             mesh_pso_binds: AtomicU64::new(0),
@@ -774,6 +814,11 @@ impl GpuExecutionMilestones {
             pso_stream_rejects_missing_ps: self
                 .pso_stream_rejects_missing_ps
                 .load(Ordering::Acquire),
+            pso_calls_graphics_desc: self.pso_calls_graphics_desc.load(Ordering::Acquire),
+            pso_calls_compute_desc: self.pso_calls_compute_desc.load(Ordering::Acquire),
+            pso_calls_stream: self.pso_calls_stream.load(Ordering::Acquire),
+            pso_calls_compute_x: self.pso_calls_compute_x.load(Ordering::Acquire),
+            pso_calls_stream_x: self.pso_calls_stream_x.load(Ordering::Acquire),
             mesh_pso_unique_ms_hashes: self.mesh_pso_unique_ms_hashes.load(Ordering::Acquire),
             mesh_pso_unique_as_hashes: self.mesh_pso_unique_as_hashes.load(Ordering::Acquire),
             mesh_pso_binds: self.mesh_pso_binds.load(Ordering::Acquire),
@@ -896,6 +941,11 @@ impl GpuExecutionMilestones {
             .store(0, Ordering::Release);
         self.pso_stream_rejects_missing_ps
             .store(0, Ordering::Release);
+        self.pso_calls_graphics_desc.store(0, Ordering::Release);
+        self.pso_calls_compute_desc.store(0, Ordering::Release);
+        self.pso_calls_stream.store(0, Ordering::Release);
+        self.pso_calls_compute_x.store(0, Ordering::Release);
+        self.pso_calls_stream_x.store(0, Ordering::Release);
         self.mesh_pso_unique_ms_hashes.store(0, Ordering::Release);
         self.mesh_pso_unique_as_hashes.store(0, Ordering::Release);
         self.mesh_pso_binds.store(0, Ordering::Release);
@@ -1506,6 +1556,20 @@ pub(crate) fn record_pso_stream_reject_into(
         }
         _ => {}
     }
+}
+
+/// Count a call of a pipeline creation method by its device slot, so that a run says which
+/// ways of making a pipeline the program used.
+pub(crate) fn record_pso_create_call(slot: u32) {
+    let counter = match slot {
+        10 => &GPU_MILESTONES.pso_calls_graphics_desc,
+        11 => &GPU_MILESTONES.pso_calls_compute_desc,
+        47 => &GPU_MILESTONES.pso_calls_stream,
+        62 => &GPU_MILESTONES.pso_calls_compute_x,
+        86 => &GPU_MILESTONES.pso_calls_stream_x,
+        _ => return,
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Increment always-on `CreatePipelineState` stream rejection counters.

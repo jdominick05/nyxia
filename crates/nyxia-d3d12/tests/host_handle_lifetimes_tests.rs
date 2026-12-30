@@ -32,11 +32,11 @@ use nyxia_d3d12::ID3D12Device;
 use nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList;
 use nyxia_d3d12::com::{
     ComPtr, IID_ID3D12COMMAND_ALLOCATOR, IID_ID3D12COMMAND_QUEUE, IID_ID3D12DESCRIPTOR_HEAP,
-    IID_ID3D12GRAPHICS_COMMAND_LIST, IID_ID3D12HEAP, IID_ID3D12PIPELINE_STATE, IID_ID3D12RESOURCE,
-    IID_ID3D12ROOT_SIGNATURE, IUnknownVtbl, S_OK,
+    IID_ID3D12DEVICE, IID_ID3D12GRAPHICS_COMMAND_LIST, IID_ID3D12HEAP, IID_ID3D12PIPELINE_STATE,
+    IID_ID3D12RESOURCE, IID_ID3D12ROOT_SIGNATURE, IUnknownVtbl, S_OK,
 };
 use nyxia_d3d12::device::create_device;
-use nyxia_d3d12::heap::ID3D12DescriptorHeap;
+use nyxia_d3d12::heap::{ID3D12DescriptorHeap, ID3D12Heap};
 use nyxia_d3d12::pipeline::ID3D12PipelineState;
 use nyxia_d3d12::queue::ID3D12CommandQueue;
 use nyxia_d3d12::resource::{ID3D12Resource, ResourceHandle};
@@ -1632,4 +1632,33 @@ fn test8_descriptor_heap_buffer_released_after_set_descriptor_heaps_before_first
     }
     drop(dev);
     assert_eq!(host.invalid_handles(), 0);
+}
+
+#[test]
+fn a_memory_heap_answers_get_device() {
+    let host = Arc::new(LifetimeTrackingHost::new());
+    let dev = create_device(host as Arc<dyn HostGpu>);
+    let heap_desc = D3D12_HEAP_DESC {
+        size_in_bytes: 64 * 1024,
+        properties: D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+        alignment: 0,
+        flags: D3D12_HEAP_FLAG_NONE,
+    };
+    let mut heap = std::ptr::null_mut();
+    let held = dev.ref_count();
+    // SAFETY: A live device and heap with matching vtable calls and writable outputs.
+    unsafe {
+        assert_eq!(
+            ((*dev.vtbl).create_heap)(dev.as_void_ptr(), &heap_desc, &IID_ID3D12HEAP, &mut heap),
+            S_OK
+        );
+        let get_device = (*(*(heap as *const ID3D12Heap)).vtbl).get_device;
+        let mut out = std::ptr::null_mut();
+        assert_eq!(get_device(heap, &IID_ID3D12DEVICE, &mut out), S_OK);
+        assert_eq!(out, dev.as_void_ptr());
+        assert_eq!(dev.ref_count(), held + 1);
+        com_release(out);
+        com_release(heap);
+    }
+    assert_eq!(dev.ref_count(), held);
 }
