@@ -1263,6 +1263,9 @@ impl DescriptorRegistry {
             if let HeapCpuBacking::Owned(ref backing) = entry.cpu_backing
                 && backing.is_watched()
             {
+                // A second submission waits here, not counting the heap as covered,
+                // until the slots this poll found are in the host heap.
+                let _polled = entry.host_heap.as_ref().map(|heap| heap.lock_dirty_poll());
                 if let Some(ranges) = backing.poll_dirty_slot_ranges(entry.desc.num_descriptors) {
                     for (start_slot, count) in ranges {
                         self.sync_heap_range(host, &entry, start_slot, count, "dirty_page");

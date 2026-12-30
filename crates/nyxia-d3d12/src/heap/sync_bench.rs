@@ -5,8 +5,9 @@
 //! --nocapture`.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gantry_host_api::HostGpu;
 use gantry_host_api::command::{
@@ -39,8 +40,11 @@ use super::*;
 
 /// The mock host, but it accepts a heap as large as a title's and throws the writes away: the
 /// time of the host's own write path is not part of the figures.
-struct LargeHeapHost {
-    inner: MockHost,
+pub(super) struct LargeHeapHost {
+    pub(super) inner: MockHost,
+    /// For a test that holds a write: the first one says that it has begun, and
+    /// waits to be let go.
+    pub(super) hold: Mutex<Option<(Sender<()>, Receiver<()>)>>,
 }
 
 impl HostGpu for LargeHeapHost {
@@ -100,6 +104,11 @@ impl HostGpu for LargeHeapHost {
         _first_slot: u32,
         _descriptors: &[Descriptor],
     ) -> GpuResult<()> {
+        let held = self.hold.lock().expect("hold").take();
+        if let Some((begun, go)) = held {
+            let _ = begun.send(());
+            let _ = go.recv_timeout(Duration::from_secs(10));
+        }
         Ok(())
     }
     fn descriptors_written(&self, _range: DescriptorRange) {}
@@ -315,6 +324,7 @@ impl Bench {
     fn new() -> Self {
         let host: Arc<dyn HostGpu> = Arc::new(LargeHeapHost {
             inner: MockHost::new(),
+            hold: Mutex::default(),
         });
         let registry = DescriptorRegistry::new();
         let mut desc = DescriptorHeapDesc::new(DescriptorKind::ShaderResourceView, SLOTS);
