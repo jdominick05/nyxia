@@ -190,6 +190,7 @@ fn run(shared: &Shared, started: Instant, interval: Duration, emit: &dyn Fn(&str
 /// Take one on-demand memory ledger sample without walking OS heaps (`walk_heaps = false`).
 ///
 /// Works even when `NYXIA_MEM_LEDGER=1` is not set.
+#[allow(dead_code)]
 pub(crate) fn snapshot_once(
     session_started_at: Instant,
     host: Option<&Weak<SessionHostGpu>>,
@@ -200,6 +201,77 @@ pub(crate) fn snapshot_once(
     let mut inputs = gather(host, guest, false);
     inputs.sample_us = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
     build_sample(t_ms, &inputs).to_summary()
+}
+
+/// Non-blocking on-demand memory ledger sample without walking OS heaps (`walk_heaps = false`).
+///
+/// Uses `try_lock`/`try_read` on every D3D12, host-resource, and kernel virtual-memory lock,
+/// returning `Err(reason)` immediately instead of waiting when a lock is held.
+pub(crate) fn try_snapshot_once(
+    session_started_at: Instant,
+    host: Option<&Weak<SessionHostGpu>>,
+    guest: Option<&GuestMemoryLedger>,
+    kernel: Option<&KernelContext>,
+) -> Result<crate::boot_summary::MemoryLedgerSample, &'static str> {
+    let t_ms = u64::try_from(session_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let began = Instant::now();
+    let mut inputs = try_gather(host, guest, kernel)?;
+    inputs.sample_us = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
+    Ok(build_sample(t_ms, &inputs).to_summary())
+}
+
+fn try_gather(
+    host: Option<&Weak<SessionHostGpu>>,
+    guest: Option<&GuestMemoryLedger>,
+    kernel: Option<&KernelContext>,
+) -> Result<LedgerInputs, &'static str> {
+    let host = host.and_then(Weak::upgrade);
+    let host_resources = match host.as_ref() {
+        Some(h) => h
+            .try_resource_stats()
+            .ok_or("session_host resources lock held")?,
+        None => Default::default(),
+    };
+    let try_query_fn = kernel.map(|k| {
+        move |addr: usize| {
+            k.try_query_virtual_allocation(addr)
+                .map(|opt| {
+                    opt.map(|info| nyxia_d3d12::GuestVirtualAllocation {
+                        allocation_base: info.allocation_base,
+                        allocation_size: info.allocation_size,
+                        region_base: info.region_base,
+                        region_size: info.region_size,
+                        committed: info.committed,
+                        protection: info.protection,
+                        is_physical: info.is_physical,
+                    })
+                })
+                .map_err(|_| nyxia_d3d12::mem_ledger::MemoryLedgerBusy {
+                    reason: "kernel virtual_memory lock held",
+                })
+        }
+    });
+    let try_query_ref: Option<&nyxia_d3d12::mem_ledger::TryVirtualAllocationQuery<'_>> =
+        try_query_fn
+            .as_ref()
+            .map(|f| f as &nyxia_d3d12::mem_ledger::TryVirtualAllocationQuery<'_>);
+    let d3d12 = nyxia_d3d12::mem_ledger::try_snapshot_memory_ledger(try_query_ref)
+        .map_err(|busy| busy.reason)?;
+    let detached = nyxia_hle::detached_guest_memory_snapshot();
+    Ok(LedgerInputs {
+        process: crate::perf_hud::query_process_memory_detail(),
+        extras: crate::perf_hud::query_process_extras(false),
+        sample_us: 0,
+        vram: host.as_ref().and_then(|h| h.memory_budget_usage()),
+        gpu: host.as_ref().and_then(|h| h.memory_stats()),
+        host: host_resources,
+        d3d12,
+        guest: guest.map_or(detached, |g| g.snapshot().saturating_add(detached)),
+        sections: nyxia_os::section_ledger_snapshot(),
+        buffer_cpu_shadow_bytes: nyxia_d3d12::trace::resource_memory_profile_snapshot()
+            .buffer_cpu_shadow_bytes,
+        rust_heap: crate::alloc_stats::PROCESS.snapshot(),
+    })
 }
 
 /// Read every source. No lock of this module is held, and the host is only upgraded here.

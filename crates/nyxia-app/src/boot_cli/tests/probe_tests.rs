@@ -1352,6 +1352,7 @@ fn boot_probe_entry_guest_int3_recovers_tears_down_host_writes_summary_and_dumps
             shader_cache_saver: None,
             usage_saver: None,
             shader_cache_out: None,
+            debug_state: None,
             quiesce: true,
         };
         guard.shutdown_now(true);
@@ -1400,6 +1401,7 @@ fn boot_probe_entry_guest_int3_recovers_tears_down_host_writes_summary_and_dumps
                 shader_cache_saver: None,
                 usage_saver: None,
                 shader_cache_out: None,
+                debug_state: None,
                 quiesce: false,
             };
         }

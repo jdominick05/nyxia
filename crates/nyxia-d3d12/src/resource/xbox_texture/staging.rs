@@ -183,6 +183,21 @@ impl XboxTextureStagingReaper {
         )
     }
 
+    /// Non-blocking variant of [`Self::ledger_counts`]. Returns `None` when `state` is held.
+    pub(crate) fn try_ledger_counts(&self) -> Option<(u64, u64, u64, u64)> {
+        let st = match self.state.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        Some((
+            st.pending_staging.len() as u64,
+            st.pending_bytes,
+            st.pooled_staging.len() as u64,
+            st.pooled_bytes,
+        ))
+    }
+
     #[inline]
     pub(crate) const fn is_shared(&self) -> bool {
         self.shared

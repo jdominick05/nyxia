@@ -25,8 +25,9 @@ use super::protocol::{
 };
 use super::server::{DebugChannelServer, DebugChannelTimings};
 use super::session::{
-    BootProbeDebugState, BootProbePhase, CounterSections, CountersResult, DebugDataProvider,
-    DebugSessionView, FaultCountersSummary, PingResult, RunStateResult, ShaderCacheCounters,
+    BootProbeDebugState, BootProbePhase, CounterSections, CounterValue, CountersResult,
+    DebugDataProvider, DebugSessionView, FaultCountersSummary, PingResult, RunStateResult,
+    ShaderCacheCounters,
 };
 use super::{default_channel_name, resolve_channel_name};
 
@@ -46,6 +47,7 @@ fn fast_timings() -> DebugChannelTimings {
         busy_write_timeout: Duration::from_millis(200),
         error_close_linger: Duration::from_millis(20),
         busy_close_linger: Duration::from_millis(10),
+        stop_join_timeout: Duration::from_millis(250),
         max_response_bytes: MAX_RESPONSE_BYTES,
     }
 }
@@ -376,40 +378,45 @@ impl DebugDataProvider for FakeProvider {
         CountersResult {
             sampled_at_ms: 1_234,
             frame_count: 42,
-            gpu: sections.gpu.then_some(BootGpuMilestonesSummary {
+            gpu: CounterValue::from_option(sections.gpu.then_some(BootGpuMilestonesSummary {
                 draw_calls: 120,
                 presented_frames: 42,
                 ..BootGpuMilestonesSummary::default()
-            }),
-            shader_cache: sections.shader_cache.then_some(ShaderCacheCounters {
-                hits: 15,
-                misses: 3,
-                entries: 18,
-                in_flight_compiles: 1,
-                ..ShaderCacheCounters::default()
-            }),
-            host_resources: sections.host_resources.then_some(HostResourcesSummary {
-                live_buffer_bytes: 4096,
-                ..HostResourcesSummary::default()
-            }),
-            frame_cost: None,
-            dstorage: sections.dstorage.then_some(DStorageSummary {
+            })),
+            shader_cache: CounterValue::from_option(sections.shader_cache.then_some(
+                ShaderCacheCounters {
+                    hits: 15,
+                    misses: 3,
+                    entries: 18,
+                    in_flight_compiles: 1,
+                    ..ShaderCacheCounters::default()
+                },
+            )),
+            host_resources: CounterValue::from_option(sections.host_resources.then_some(
+                HostResourcesSummary {
+                    live_buffer_bytes: 4096,
+                    ..HostResourcesSummary::default()
+                },
+            )),
+            frame_cost: CounterValue::Omitted,
+            dstorage: CounterValue::from_option(sections.dstorage.then_some(DStorageSummary {
                 status_enqueued: 7,
                 status_completed_ok: 7,
                 ..DStorageSummary::default()
-            }),
-            faults: sections.faults.then_some(FaultCountersSummary {
+            })),
+            faults: CounterValue::from_option(sections.faults.then_some(FaultCountersSummary {
                 host_fault_logs: 0,
                 guest_faults: 0,
                 guest_breakpoints: 0,
                 worker_fault_count: Some(0),
                 device_lost: false,
-            }),
-            memory: sections.memory.then_some(MemoryLedgerSample {
+            })),
+            memory: CounterValue::from_option(sections.memory.then_some(MemoryLedgerSample {
                 t_ms: 1_234,
                 unexplained_bytes: Some(0),
                 values: memory_values,
-            }),
+            })),
+            unavailable_reasons: BTreeMap::new(),
         }
     }
 }

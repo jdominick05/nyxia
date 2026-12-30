@@ -126,7 +126,6 @@ pub(crate) use replay::ReplayEpochPinGuard;
 #[cfg(test)]
 pub(crate) use replay::replay_ops_with_boundary;
 pub use roots::{SameRootSignatureSets, snapshot_same_root_signature_sets};
-pub(crate) use shadow_arena::walk_shadow_arenas;
 pub use shadow_arena::{
     DEFAULT_SHADOW_INITIAL_FILL_TIMEOUT, MAX_OWNERSHIP_RANGES,
     MAX_RECORDED_MUTATING_SHADOW_SUBRANGE_BYTES, MAX_RECORDED_MUTATING_SHADOW_SUBRANGES,
@@ -137,6 +136,7 @@ pub use shadow_arena::{
     try_query_shadowed_guest_va, verify_synthetic_canary_span,
 };
 pub use shadow_arena::{ShadowArenaWalk, ShadowOriginWalk};
+pub(crate) use shadow_arena::{try_walk_shadow_arenas, walk_shadow_arenas};
 #[cfg(test)]
 pub(crate) use uma::compute_uma_auto_import_window;
 pub use uma::{

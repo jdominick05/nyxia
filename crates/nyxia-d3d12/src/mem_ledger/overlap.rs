@@ -210,3 +210,55 @@ pub(super) fn mark_unreadable(
         }
     }
 }
+
+/// Non-blocking variant of [`mark_unreadable`]. Returns `Err(busy)` immediately if `query`
+/// reports that the underlying guest virtual-memory lock is busy.
+pub(super) fn try_mark_unreadable(
+    entries: &mut [InlineLedgerEntry],
+    query: &super::nonblocking::TryVirtualAllocationQuery<'_>,
+) -> Result<(), super::nonblocking::MemoryLedgerBusy> {
+    let mut runs: BTreeMap<u64, (u64, bool)> = BTreeMap::new();
+    let mut run_at =
+        |addr: u64| -> Result<Option<(u64, bool)>, super::nonblocking::MemoryLedgerBusy> {
+            if let Some((_, &run)) = runs.range(..=addr).next_back()
+                && addr < run.0
+            {
+                return Ok(Some(run));
+            }
+            let Ok(addr_usize) = usize::try_from(addr) else {
+                return Ok(None);
+            };
+            let Some(info) = query(addr_usize)? else {
+                return Ok(None);
+            };
+            let start = info.region_base as u64;
+            let Some(end) = start.checked_add(info.region_size as u64) else {
+                return Ok(None);
+            };
+            if addr < start || addr >= end {
+                return Ok(None);
+            }
+            let run = (
+                end,
+                info.committed && is_readable_page_protection(info.protection),
+            );
+            runs.insert(start, run);
+            Ok(Some(run))
+        };
+    for entry in entries {
+        let Some((start, end)) = range(entry) else {
+            continue;
+        };
+        let mut cursor = start;
+        while cursor < end {
+            match run_at(cursor)? {
+                Some((run_end, true)) => cursor = run_end,
+                _ => {
+                    entry.unreadable = true;
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}

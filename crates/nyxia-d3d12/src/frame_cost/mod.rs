@@ -1562,6 +1562,42 @@ pub fn snapshot() -> Snapshot {
     }
 }
 
+/// Read-only, non-blocking snapshot of session totals so far.
+///
+/// Unlike [`snapshot`], this never harvests GPU timestamps, never submits to the host queue,
+/// never prints to `stderr`, never invokes OS fault queries (reading the background sampler's
+/// cached count instead), and never mutates session or timer state. Returns `None` immediately
+/// when another thread currently holds the session lock (for example during `on_present`).
+#[must_use]
+pub fn try_snapshot_read_only() -> Option<Snapshot> {
+    let s = match session().try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(poison)) => poison.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    Some(Snapshot {
+        limit_ms: LIMIT_MS.load(Ordering::Relaxed),
+        gpu_timing: gpu_timing_enabled(),
+        frames: s.frames,
+        slow_frames: s.slow_frames,
+        total: s.total,
+        slow_total: s.slow_total,
+        other_total: s.other_total,
+        worst: s.worst.clone(),
+        readback: s.readback.clone(),
+        descriptors: descriptor_scans(DESCRIPTOR.read(), s.descriptors_start),
+        uploads: upload_copies(UPLOAD.read(), s.uploads_start),
+        hard_faults: s
+            .faults_start
+            .map(|start| faults::latest().saturating_sub(start)),
+        slow_hard_faults: s.slow_hard_faults,
+        in_progress_ms: s
+            .last
+            .map_or(0.0, |(at, _)| at.elapsed().as_secs_f64() * 1000.0),
+        gpu_dropped_spans: gpu::dropped_spans(),
+    })
+}
+
 /// Start a new session's totals.
 pub fn begin_session() {
     *lock(session()) = Session::new();

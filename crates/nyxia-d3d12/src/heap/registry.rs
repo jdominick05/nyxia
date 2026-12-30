@@ -454,6 +454,54 @@ impl DescriptorRegistry {
         heaps
     }
 
+    /// Non-blocking variant of [`Self::texture_views_in_slots`]. Returns `Err(reason)` immediately
+    /// if any heap registry or slot-map lock is contended.
+    pub(crate) fn try_texture_views_in_slots(
+        &self,
+    ) -> Result<HashSet<TextureViewId>, &'static str> {
+        let heaps = self.try_all_heap_entries()?;
+        let mut views = HashSet::new();
+        for heap in &heaps {
+            let slots = match heap.texture_view_slots.try_read() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    return Err("descriptor_heap texture_view_slots lock held");
+                }
+            };
+            views.reserve(slots.len());
+            views.extend(
+                slots
+                    .iter()
+                    .filter(|(_, slots)| !slots.is_empty())
+                    .map(|(&view, _)| view),
+            );
+        }
+        Ok(views)
+    }
+
+    fn try_all_heap_entries(&self) -> Result<Vec<Arc<HeapEntry>>, &'static str> {
+        let mut heaps: Vec<Arc<HeapEntry>> = match self.heaps.try_read() {
+            Ok(guard) => guard.values().cloned().collect(),
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().values().cloned().collect(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err("descriptor_registry heaps lock held");
+            }
+        };
+        let all_cbv = match self.all_cbv_srv_uav_heaps.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err("descriptor_registry cbv_srv_uav heaps lock held");
+            }
+        };
+        heaps.extend(all_cbv.iter().filter_map(Weak::upgrade));
+        drop(all_cbv);
+        heaps.sort_unstable_by_key(Arc::as_ptr);
+        heaps.dedup_by(|a, b| Arc::ptr_eq(a, b));
+        Ok(heaps)
+    }
+
     /// `(live tokens, live tokens referring to a texture view, token table length)` for the
     /// memory ledger.
     pub(crate) fn token_counts(&self) -> (u64, u64, u64) {
@@ -464,6 +512,20 @@ impl DescriptorRegistry {
             table.view_to_tokens.values().map(|t| t.len() as u64).sum(),
             table.records.len() as u64,
         )
+    }
+
+    /// Non-blocking variant of [`Self::token_counts`]. Returns `None` if a writer holds `tokens`.
+    pub(crate) fn try_token_counts(&self) -> Option<(u64, u64, u64)> {
+        let table = match self.tokens.try_read() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some((
+            table.dedup.len() as u64,
+            table.view_to_tokens.values().map(|t| t.len() as u64).sum(),
+            table.records.len() as u64,
+        ))
     }
 
     /// Create an empty descriptor registry (heap IDs start at `1`).
@@ -1850,6 +1912,16 @@ impl DeferredTextureViewReaper {
             .unwrap_or_else(|p| p.into_inner())
             .retired
             .len()
+    }
+
+    /// Non-blocking variant of [`Self::pending_count`]. Returns `None` when `inner` is held.
+    pub(crate) fn try_pending_count(&self) -> Option<usize> {
+        let inner = match self.inner.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some(inner.retired.len())
     }
 
     /// Record a previously-exposed [`TextureViewId`] for deferred destruction without

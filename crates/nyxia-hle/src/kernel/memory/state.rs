@@ -139,6 +139,11 @@ impl VirtualMemoryState {
     }
 }
 
+/// Returned by [`crate::kernel::KernelContext::try_query_virtual_allocation`] when a writer
+/// currently holds the guest virtual-memory lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VirtualMemoryBusy;
+
 /// Full geometry of the tracked guest `VirtualAlloc` allocation containing an address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VirtualAllocationInfo {

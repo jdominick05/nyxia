@@ -57,7 +57,7 @@ Platform endpoint locations:
 - **Never executes code:** no calling guest code, loading libraries, spawning shells or subprocesses, or evaluating scripts.
 - **Never opens a network port:** no TCP or UDP listeners (including loopback `127.0.0.1`) and no HTTP or WebSocket servers.
 - **Never sends data away:** no outbound sockets or uploads, and no local host paths, title names, or raw guest instruction addresses in protocol replies.
-- **Never blocks hot paths or walks OS heaps:** live queries read lock-free atomics or short leaf locks one at a time, and on-demand `memory` snapshots always run with `walk_heaps = false`.
+- **Never blocks hot paths, submits, prints, or walks OS heaps:** live queries never submit to any GPU queue, never harvest GPU timestamps, never print diagnostics, never mutate runtime state, and never wait on command-recording, submission, presentation, or guest virtual-memory locks. Sections whose state lives behind a mutable lock use `try_lock`/`try_read` and answer `null` with a reason when busy; `frame_cost` reads cached totals and the background hard-fault sampler's cached count; and on-demand `memory` snapshots always run with `walk_heaps = false`.
 
 ---
 
@@ -80,7 +80,7 @@ Each message in either direction is length-prefixed UTF-8 JSON:
   - **Idle timeout (5 s):** a client that connects and sends nothing is disconnected after 5 seconds so it cannot block the next client.
   - **Frame read timeout (5 s):** once the first byte of a 4-byte header arrives, the rest of the frame must arrive within 5 seconds or the connection is dropped.
   - **Write timeout (2 s):** a stalled client that stops reading is disconnected after 2 seconds.
-  - **Shutdown:** stopping the server closes both the listener and any active stream immediately, waking pending `accept`, `read`, or `write` operations so the worker thread joins promptly without hanging.
+  - **Shutdown:** stopping the server closes both the listener and any active stream immediately, waking pending `accept`, `read`, or `write` operations so the worker thread joins promptly. If an in-flight request is still running (for example inside an OS or driver query), `stop()` waits up to 2 seconds and then detaches the worker so shutdown never hangs indefinitely.
 
 ### Envelopes and Versioning
 
@@ -246,9 +246,39 @@ Example during shutdown:
 
 Returns session-scoped counter sections. By default (when `params` or `params.sections` is omitted), returns `gpu`, `shader_cache` (when attached), `host_resources` (when attached), `frame_cost` (when enabled), `dstorage`, and `faults`.
 
-The `memory` section is opt-in via `params.sections` and runs one on-demand memory ledger snapshot with `walk_heaps = false` (works even when `NYXIA_MEM_LEDGER=1` is not set).
+The `memory` section is opt-in via `params.sections` and runs one non-blocking on-demand memory ledger snapshot with `walk_heaps = false` (works even when `NYXIA_MEM_LEDGER=1` is not set).
+
+`frame_cost` always reads cached session totals and the background fault sampler's cached hard-fault count without harvesting GPU timestamps, submitting to the GPU queue, printing, or calling OS fault queries.
 
 Valid section names: `"gpu"`, `"shader_cache"`, `"host_resources"`, `"frame_cost"`, `"dstorage"`, `"faults"`, `"memory"`.
+
+**Omitted vs. `null` sections:**
+- Sections that are **not requested**, **disabled** (`frame_cost` when `NYXIA_SLOW_FRAME_MS=0`), or **not yet attached** (`shader_cache` / `host_resources` during early startup or CPU-only mode) are **omitted** from `result`.
+- Requested live sections that read behind a mutable lock use non-blocking `try_lock`/`try_read` instead of waiting. Any of the following sections can therefore be returned as JSON **`null`** when its lock is busy:
+  - `shader_cache` (`ShaderCache::modules` write lock held)
+  - `host_resources` (`SessionHostGpu::resources` lock held)
+  - `frame_cost` (`frame_cost::session` lock held, e.g. by presentation closing a frame)
+  - `dstorage` (DirectStorage telemetry `TELEMETRY_BCPACK_DISTINCT_DST` or failure-counts lock held)
+  - `memory` (any D3D12 memory-ledger walk lock — device registry, shader cache, blob ledger, resource textures, descriptor heaps/slots/tokens, inline texture cache, deferred buffer/texture/view/staging reapers, shadow arenas — or `SessionHostGpu::resources`, or `KernelContext::virtual_memory` write lock held)
+- Whenever one or more sections are answered as `null`, `result` also includes `"unavailable_reasons": { "<section>": "busy: <lock description>" }` explaining why each `null` section was skipped. When no section is `null`, `unavailable_reasons` is omitted.
+- `gpu` and `faults` (except short session-lifecycle metadata copies) read lock-free atomics and are never `null` when requested.
+
+Example when a lock is busy:
+```json
+{
+  "protocol_version": 1,
+  "id": 9,
+  "ok": true,
+  "result": {
+    "sampled_at_ms": 12600,
+    "frame_count": 312,
+    "frame_cost": null,
+    "unavailable_reasons": {
+      "frame_cost": "busy: frame_cost session lock held"
+    }
+  }
+}
+```
 
 Request (default sections):
 ```json

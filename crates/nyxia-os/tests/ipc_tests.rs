@@ -310,6 +310,46 @@ fn local_ipc_close_wakes_pending_read() {
 }
 
 #[test]
+fn local_ipc_close_concurrent_with_read_never_returns_clean_eof() {
+    for iter in 0..32u32 {
+        let name = unique_channel_name(&format!("closeread{iter}"));
+        let listener = bind_local_ipc(&name).expect("bind_local_ipc should succeed");
+        let _client = connect_local_ipc(&name).expect("client should connect");
+        let server_stream: Arc<dyn LocalIpcStream> = Arc::from(
+            listener
+                .accept(Some(DEFAULT_TIMEOUT))
+                .expect("accept should succeed")
+                .expect("client should connect"),
+        );
+
+        let go = BoundedGate::new();
+        let (tx, rx) = mpsc::channel();
+        let reader_stream = Arc::clone(&server_stream);
+        let reader_go = Arc::clone(&go);
+        let handle = thread::spawn(move || {
+            let mut buf = [0u8; 32];
+            reader_go.wait("start concurrent read");
+            let res = reader_stream.read(&mut buf, Some(Duration::from_secs(5)));
+            let _ = tx.send(res);
+        });
+
+        go.release();
+        server_stream.close();
+
+        let res = recv_timeout(
+            &rx,
+            Duration::from_secs(2),
+            "concurrent close must wake read",
+        );
+        assert!(
+            matches!(res, Err(OsError::Io(ref io_err)) if io_err.kind() == io::ErrorKind::Interrupted),
+            "iteration {iter}: local close must return Interrupted, never clean EOF, got {res:?}"
+        );
+        handle.join().expect("read thread should join");
+    }
+}
+
+#[test]
 fn local_ipc_peer_disconnect_cleanup_leaves_no_stale_state() {
     let name = unique_channel_name("cleanup");
     let listener: Arc<dyn LocalIpcListener> =

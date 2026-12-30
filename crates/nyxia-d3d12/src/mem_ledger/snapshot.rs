@@ -40,7 +40,7 @@ pub(crate) struct DeviceProbe {
 }
 
 impl DeviceProbe {
-    fn is_dead(&self) -> bool {
+    pub(super) fn is_dead(&self) -> bool {
         self.descriptors.strong_count() == 0
             && self.inline_textures.strong_count() == 0
             && self.resource_textures.strong_count() == 0
@@ -48,7 +48,7 @@ impl DeviceProbe {
             && self.imported_guest_bytes.strong_count() == 0
     }
 
-    fn clone_weak(&self) -> Self {
+    pub(super) fn clone_weak(&self) -> Self {
         Self {
             descriptors: Weak::clone(&self.descriptors),
             inline_textures: Weak::clone(&self.inline_textures),
@@ -63,7 +63,7 @@ impl DeviceProbe {
     }
 }
 
-static DEVICES: Mutex<Vec<DeviceProbe>> = Mutex::new(Vec::new());
+pub(super) static DEVICES: Mutex<Vec<DeviceProbe>> = Mutex::new(Vec::new());
 
 /// Make a device's state visible to later snapshots.
 pub(crate) fn register_device(probe: DeviceProbe) {
@@ -312,7 +312,7 @@ pub fn snapshot_memory_ledger() -> D3d12MemorySnapshot {
     out
 }
 
-fn add_inline_cache(
+pub(super) fn add_inline_cache(
     cache: &InlineCacheLedger,
     views: &mut ViewWalk,
     pending: &mut PendingFreeWalk,

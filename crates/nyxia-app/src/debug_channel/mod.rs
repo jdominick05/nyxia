@@ -2,6 +2,8 @@
 //!
 //! Disabled by default: when `--debug-channel` is omitted, no listener, thread, or hooks exist.
 
+#[cfg(test)]
+mod nonblocking_tests;
 mod protocol;
 mod server;
 mod session;

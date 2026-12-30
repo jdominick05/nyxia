@@ -236,6 +236,17 @@ fn slow_frame(f: &SlowFrame) -> SlowFrameSummary {
     }
 }
 
+/// Result of a non-blocking, read-only [`FrameCostSummary::try_capture_read_only`] call.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum FrameCostReadOnly {
+    /// Slow-frame accounting (`NYXIA_SLOW_FRAME_MS`) is disabled.
+    Disabled,
+    /// Slow-frame accounting is enabled, but the session lock is currently held.
+    Busy,
+    /// Snapshot captured without harvesting GPU timestamps, submitting, printing, or mutating state.
+    Ready(Box<FrameCostSummary>),
+}
+
 impl FrameCostSummary {
     pub(crate) fn from_snapshot(s: &Snapshot, snapshot: SummarySnapshot) -> Self {
         let diagnostics = CategoryMs(std::array::from_fn(|i| {
@@ -282,6 +293,20 @@ impl FrameCostSummary {
     pub(crate) fn capture(snapshot: SummarySnapshot) -> Option<Self> {
         nyxia_d3d12::frame_cost::enabled()
             .then(|| Self::from_snapshot(&nyxia_d3d12::frame_cost::snapshot(), snapshot))
+    }
+
+    /// Non-blocking, read-only capture for live diagnostics (such as the debug channel).
+    ///
+    /// Skips GPU timestamp harvesting and OS fault sampling so the caller never submits,
+    /// prints, mutates state, or waits on presentation/submission locks.
+    pub(crate) fn try_capture_read_only(snapshot: SummarySnapshot) -> FrameCostReadOnly {
+        if !nyxia_d3d12::frame_cost::enabled() {
+            return FrameCostReadOnly::Disabled;
+        }
+        match nyxia_d3d12::frame_cost::try_snapshot_read_only() {
+            Some(s) => FrameCostReadOnly::Ready(Box::new(Self::from_snapshot(&s, snapshot))),
+            None => FrameCostReadOnly::Busy,
+        }
     }
 }
 

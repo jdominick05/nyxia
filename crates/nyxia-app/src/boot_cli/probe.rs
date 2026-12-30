@@ -514,6 +514,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
         shader_cache_saver,
         usage_saver,
         shader_cache_out: Some(Arc::clone(&shader_cache_slot)),
+        debug_state: debug_state.clone(),
         quiesce: true,
     };
     // Declared after the host guard so that error returns sample before the host shuts down.

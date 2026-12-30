@@ -158,6 +158,18 @@ impl SessionHostGpu {
             .stats
     }
 
+    /// Non-blocking variant of [`Self::resource_stats`]. Returns `None` immediately when another
+    /// thread currently holds the session resource tracker lock.
+    #[must_use]
+    pub fn try_resource_stats(&self) -> Option<SessionHostResourceStats> {
+        let guard = match self.resources.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some(guard.stats)
+    }
+
     fn gpu_timer(&self, inner: &Arc<dyn HostGpu>) -> Option<&Arc<GpuTimer>> {
         frame_cost::gpu_timing_enabled()
             .then(|| self.gpu_timer.get_or_init(|| GpuTimer::new(inner)))

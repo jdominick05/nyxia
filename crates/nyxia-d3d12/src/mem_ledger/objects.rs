@@ -80,6 +80,55 @@ pub(super) fn walk_shader_caches() -> ShaderCacheWalk {
     walk_caches(&caches, BlobLedger::process())
 }
 
+/// Non-blocking variant of [`walk_shader_caches`]. Returns `Err(reason)` immediately when any
+/// shader-cache or blob-ledger lock is contended.
+pub(super) fn try_walk_shader_caches() -> Result<ShaderCacheWalk, &'static str> {
+    let caches: Vec<Arc<ShaderCache>> = match SHADER_CACHES.try_lock() {
+        Ok(guard) => guard.iter().filter_map(Weak::upgrade).collect(),
+        Err(std::sync::TryLockError::Poisoned(p)) => {
+            p.into_inner().iter().filter_map(Weak::upgrade).collect()
+        }
+        Err(std::sync::TryLockError::WouldBlock) => {
+            return Err("shader_cache registry lock held");
+        }
+    };
+    try_walk_caches(&caches, BlobLedger::process())
+}
+
+pub(super) fn try_walk_caches(
+    caches: &[Arc<ShaderCache>],
+    blobs: &BlobLedger,
+) -> Result<ShaderCacheWalk, &'static str> {
+    let mut walk = ShaderCacheWalk::default();
+    let mut raw: Vec<(usize, u64)> = Vec::new();
+    for cache in caches {
+        let visited = cache.try_for_each_compiled_store(|store| {
+            walk.modules += 1;
+            match store {
+                SpirvWordStore::Raw(words) => raw.push((
+                    Arc::as_ptr(words) as usize,
+                    (words.capacity() * size_of::<u32>()) as u64,
+                )),
+                SpirvWordStore::Zstd { compressed, .. } => {
+                    let held = compressed.in_memory();
+                    walk.compressed_bytes += held as u64;
+                    walk.cold_bytes += (compressed.len() - held) as u64;
+                }
+            }
+        });
+        if !visited {
+            return Err("shader_cache modules lock held");
+        }
+    }
+    raw.sort_unstable();
+    raw.dedup();
+    walk.raw_bytes = raw.iter().map(|&(_, bytes)| bytes).sum();
+    walk.raw_in_resolved_spirv_bytes = blobs
+        .try_resolved_bytes_of(&raw)
+        .ok_or("blob_ledger spirv_sets lock held")?;
+    Ok(walk)
+}
+
 pub(super) fn walk_caches(caches: &[Arc<ShaderCache>], blobs: &BlobLedger) -> ShaderCacheWalk {
     let mut walk = ShaderCacheWalk::default();
     let mut raw: Vec<(usize, u64)> = Vec::new();

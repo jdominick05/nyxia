@@ -2,7 +2,7 @@
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -34,6 +34,9 @@ pub(crate) struct DebugChannelTimings {
     pub(crate) error_close_linger: Duration,
     /// Brief bounded drain after sending a `"busy"` rejection.
     pub(crate) busy_close_linger: Duration,
+    /// Maximum time [`DebugChannelServer::stop`] waits for the worker thread to finish an
+    /// in-flight request before detaching it so shutdown can never hang indefinitely.
+    pub(crate) stop_join_timeout: Duration,
     /// Maximum serialized response payload bytes before replying `response_too_large`.
     pub(crate) max_response_bytes: usize,
 }
@@ -48,17 +51,20 @@ impl Default for DebugChannelTimings {
             busy_write_timeout: Duration::from_millis(100),
             error_close_linger: Duration::from_millis(50),
             busy_close_linger: Duration::from_millis(15),
+            stop_join_timeout: Duration::from_secs(2),
             max_response_bytes: MAX_RESPONSE_BYTES,
         }
     }
 }
 
 /// Shared shutdown state ensuring `stop()` wakes both `accept()` and any active client `read()` /
-/// `write()` with zero lost-wakeup race.
+/// `write()` with zero lost-wakeup race, and bounds the join wait if a provider call stalls.
 struct ServerShared {
     listener: Arc<dyn LocalIpcListener>,
     stop: AtomicBool,
     active_stream: Mutex<Option<Arc<dyn LocalIpcStream>>>,
+    worker_done: Mutex<bool>,
+    worker_done_cv: Condvar,
 }
 
 impl ServerShared {
@@ -73,6 +79,36 @@ impl ServerShared {
         if let Some(stream) = active {
             stream.close();
         }
+    }
+
+    fn wait_worker_done(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut done = self.worker_done.lock().unwrap_or_else(|p| p.into_inner());
+        while !*done {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next, res) = self
+                .worker_done_cv
+                .wait_timeout(done, remaining)
+                .unwrap_or_else(|p| p.into_inner());
+            done = next;
+            if res.timed_out() && !*done {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+struct WorkerDoneGuard<'a>(&'a ServerShared);
+
+impl Drop for WorkerDoneGuard<'_> {
+    fn drop(&mut self) {
+        let mut done = self.0.worker_done.lock().unwrap_or_else(|p| p.into_inner());
+        *done = true;
+        self.0.worker_done_cv.notify_all();
     }
 }
 
@@ -98,6 +134,7 @@ impl Drop for ActiveStreamGuard<'_> {
 pub(crate) struct DebugChannelServer {
     channel_name: String,
     shared: Arc<ServerShared>,
+    stop_join_timeout: Duration,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -131,25 +168,37 @@ impl DebugChannelServer {
             listener,
             stop: AtomicBool::new(false),
             active_stream: Mutex::new(None),
+            worker_done: Mutex::new(false),
+            worker_done_cv: Condvar::new(),
         });
+        let stop_join_timeout = timings.stop_join_timeout;
         let worker_shared = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
             .name("nyxia-debug-ipc".to_string())
             .spawn(move || {
+                let _done_guard = WorkerDoneGuard(&worker_shared);
                 run_server_loop(&worker_shared, provider.as_ref(), &timings);
             })
             .map_err(OsError::Io)?;
         Ok(Self {
             channel_name,
             shared,
+            stop_join_timeout,
             thread: Some(thread),
         })
     }
 
-    /// Signal the server to stop, wake any blocked `accept`/`read`/`write`, and join the worker.
+    /// Signal the server to stop, wake any blocked `accept`/`read`/`write`, and wait up to
+    /// [`DebugChannelTimings::stop_join_timeout`] for the worker to exit.
+    ///
+    /// If the worker is still blocked inside a provider call when the timeout elapses, the thread
+    /// is detached rather than joined so shutdown never waits forever.
     pub(crate) fn stop(&mut self) {
         self.shared.request_stop();
-        if let Some(handle) = self.thread.take() {
+        let Some(handle) = self.thread.take() else {
+            return;
+        };
+        if self.shared.wait_worker_done(self.stop_join_timeout) || handle.is_finished() {
             let _ = handle.join();
         }
     }
@@ -431,6 +480,9 @@ fn handle_client(
             }
         };
 
+        if shared.stop.load(Ordering::Acquire) {
+            return;
+        }
         if write_response_frame_with_limit(
             stream,
             &response,

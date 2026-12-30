@@ -3,6 +3,7 @@
 //! All live reads use lock-free atomics or short leaf-lock snapshots and never acquire hot-path
 //! command-recording, submission, or presentation locks.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
@@ -16,8 +17,9 @@ use crate::boot_cli::{
     fault_exception_name, host_resources_summary_from_stats, milestones_summary_from_snapshot,
 };
 use crate::boot_summary::{
-    BootFaultSummary, BootGpuMilestonesSummary, DStorageSummary, FrameCostSummary,
-    HostResourcesSummary, MemoryLedgerSample, SummarySnapshot, dstorage_telemetry_delta,
+    BootFaultSummary, BootGpuMilestonesSummary, DStorageSummary, FrameCostReadOnly,
+    FrameCostSummary, HostResourcesSummary, MemoryLedgerSample, SummarySnapshot,
+    dstorage_telemetry_delta,
 };
 use crate::runtime::{LaunchSession, LaunchSessionTelemetry, RuntimeState};
 
@@ -84,9 +86,9 @@ pub(crate) struct ShaderCacheCounters {
 }
 
 impl ShaderCacheCounters {
-    fn from_cache(cache: &ShaderCache) -> Self {
-        let stats = cache.stats();
-        Self {
+    fn try_from_cache(cache: &ShaderCache) -> Option<Self> {
+        let stats = cache.try_stats()?;
+        Some(Self {
             loaded_compiled: stats.loaded_compiled,
             loaded_exceeded_budget: stats.loaded_exceeded_budget,
             loaded_failed: stats.loaded_failed,
@@ -99,6 +101,53 @@ impl ShaderCacheCounters {
             in_memory_compressed_bytes: stats.in_memory_compressed_bytes,
             in_memory_uncompressed_bytes: stats.in_memory_uncompressed_bytes,
             in_flight_compiles: cache.in_flight_compiles(),
+        })
+    }
+}
+
+/// State of one optional section in [`CountersResult`].
+///
+/// - [`Self::Omitted`]: section was not requested (or is disabled/unattached) and is omitted from
+///   the serialized JSON object.
+/// - [`Self::Null`]: section was requested and live, but a required lock was held (`try_lock`
+///   returned `WouldBlock`); serialized as JSON `null` alongside an entry in
+///   [`CountersResult::unavailable_reasons`].
+/// - [`Self::Present`]: section payload.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum CounterValue<T> {
+    #[default]
+    Omitted,
+    Null,
+    Present(T),
+}
+
+impl<T> CounterValue<T> {
+    pub(crate) const fn is_omitted(&self) -> bool {
+        matches!(self, Self::Omitted)
+    }
+
+    pub(crate) fn from_option(opt: Option<T>) -> Self {
+        match opt {
+            Some(v) => Self::Present(v),
+            None => Self::Omitted,
+        }
+    }
+}
+
+impl<T: Serialize> Serialize for CounterValue<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Omitted | Self::Null => serializer.serialize_none(),
+            Self::Present(v) => serializer.serialize_some(v),
+        }
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for CounterValue<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match Option::<T>::deserialize(deserializer)? {
+            Some(v) => Ok(Self::Present(v)),
+            None => Ok(Self::Null),
         }
     }
 }
@@ -188,20 +237,23 @@ impl CounterSections {
 pub(crate) struct CountersResult {
     pub(crate) sampled_at_ms: u64,
     pub(crate) frame_count: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) gpu: Option<BootGpuMilestonesSummary>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) shader_cache: Option<ShaderCacheCounters>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) host_resources: Option<HostResourcesSummary>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) frame_cost: Option<FrameCostSummary>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) dstorage: Option<DStorageSummary>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) faults: Option<FaultCountersSummary>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) memory: Option<MemoryLedgerSample>,
+    #[serde(default, skip_serializing_if = "CounterValue::is_omitted")]
+    pub(crate) gpu: CounterValue<BootGpuMilestonesSummary>,
+    #[serde(default, skip_serializing_if = "CounterValue::is_omitted")]
+    pub(crate) shader_cache: CounterValue<ShaderCacheCounters>,
+    #[serde(default, skip_serializing_if = "CounterValue::is_omitted")]
+    pub(crate) host_resources: CounterValue<HostResourcesSummary>,
+    #[serde(default, skip_serializing_if = "CounterValue::is_omitted")]
+    pub(crate) frame_cost: CounterValue<FrameCostSummary>,
+    #[serde(default, skip_serializing_if = "CounterValue::is_omitted")]
+    pub(crate) dstorage: CounterValue<DStorageSummary>,
+    #[serde(default, skip_serializing_if = "CounterValue::is_omitted")]
+    pub(crate) faults: CounterValue<FaultCountersSummary>,
+    #[serde(default, skip_serializing_if = "CounterValue::is_omitted")]
+    pub(crate) memory: CounterValue<MemoryLedgerSample>,
+    /// Why any requested section was returned as `null` instead of blocking on a held lock.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) unavailable_reasons: BTreeMap<String, String>,
 }
 
 /// Read-only data provider queried by [`super::DebugChannelServer`].
@@ -457,6 +509,24 @@ impl DebugSessionView {
         }
     }
 
+    fn upgrade_kernel(&self) -> Option<Arc<KernelContext>> {
+        match &self.kind {
+            ViewKind::Launch(h) => h
+                .kernel
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .and_then(Weak::upgrade),
+            ViewKind::BootProbe(bp) => bp
+                .inner
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .kernel
+                .as_ref()
+                .and_then(Weak::upgrade),
+        }
+    }
+
     fn guest_memory_ledger(&self) -> Option<Arc<GuestMemoryLedger>> {
         match &self.kind {
             ViewKind::Launch(h) => h
@@ -646,49 +716,104 @@ impl DebugDataProvider for DebugSessionView {
         let sampled_at_ms = self.elapsed_ms();
         let gpu_delta = self.snapshot_gpu_delta();
         let frame_count = self.snapshot_frame_count(&gpu_delta);
+        let mut unavailable_reasons = BTreeMap::new();
 
-        let gpu = sections
-            .gpu
-            .then(|| milestones_summary_from_snapshot(gpu_delta));
+        let gpu = CounterValue::from_option(
+            sections
+                .gpu
+                .then(|| milestones_summary_from_snapshot(gpu_delta)),
+        );
         let shader_cache = if sections.shader_cache {
-            self.upgrade_shader_cache()
-                .map(|sc| ShaderCacheCounters::from_cache(&sc))
+            match self.upgrade_shader_cache() {
+                Some(sc) => match ShaderCacheCounters::try_from_cache(&sc) {
+                    Some(counters) => CounterValue::Present(counters),
+                    None => {
+                        unavailable_reasons.insert(
+                            "shader_cache".to_string(),
+                            "busy: shader_cache modules lock held".to_string(),
+                        );
+                        CounterValue::Null
+                    }
+                },
+                None => CounterValue::Omitted,
+            }
         } else {
-            None
+            CounterValue::Omitted
         };
         let host_resources = if sections.host_resources {
-            self.upgrade_host()
-                .map(|h| host_resources_summary_from_stats(h.resource_stats()))
+            match self.upgrade_host() {
+                Some(h) => match h.try_resource_stats() {
+                    Some(stats) => CounterValue::Present(host_resources_summary_from_stats(stats)),
+                    None => {
+                        unavailable_reasons.insert(
+                            "host_resources".to_string(),
+                            "busy: session_host resources lock held".to_string(),
+                        );
+                        CounterValue::Null
+                    }
+                },
+                None => CounterValue::Omitted,
+            }
         } else {
-            None
+            CounterValue::Omitted
         };
         let frame_cost = if sections.frame_cost {
-            FrameCostSummary::capture(SummarySnapshot::Periodic)
+            match FrameCostSummary::try_capture_read_only(SummarySnapshot::Periodic) {
+                FrameCostReadOnly::Ready(summary) => CounterValue::Present(*summary),
+                FrameCostReadOnly::Disabled => CounterValue::Omitted,
+                FrameCostReadOnly::Busy => {
+                    unavailable_reasons.insert(
+                        "frame_cost".to_string(),
+                        "busy: frame_cost session lock held".to_string(),
+                    );
+                    CounterValue::Null
+                }
+            }
         } else {
-            None
+            CounterValue::Omitted
         };
         let dstorage = if sections.dstorage {
             let baseline = match &self.kind {
                 ViewKind::Launch(h) => &h.baseline_dstorage,
                 ViewKind::BootProbe(bp) => &bp.baseline_dstorage,
             };
-            let current = nyxia_hle::dstorage::dstorage_telemetry_snapshot();
-            let delta = dstorage_telemetry_delta(&current, baseline);
-            Some(DStorageSummary::from_snapshot(&delta))
+            match nyxia_hle::dstorage::try_dstorage_telemetry_snapshot() {
+                Some(current) => {
+                    let delta = dstorage_telemetry_delta(&current, baseline);
+                    CounterValue::Present(DStorageSummary::from_snapshot(&delta))
+                }
+                None => {
+                    unavailable_reasons.insert(
+                        "dstorage".to_string(),
+                        "busy: dstorage telemetry lock held".to_string(),
+                    );
+                    CounterValue::Null
+                }
+            }
         } else {
-            None
+            CounterValue::Omitted
         };
-        let faults = sections.faults.then(|| self.snapshot_fault_counters());
+        let faults =
+            CounterValue::from_option(sections.faults.then(|| self.snapshot_fault_counters()));
         let memory = if sections.memory {
-            let host_weak = self.upgrade_host().map(|h| Arc::downgrade(&h));
+            let host_arc = self.upgrade_host();
+            let host_weak = host_arc.as_ref().map(Arc::downgrade);
             let guest_ledger = self.guest_memory_ledger();
-            Some(crate::mem_ledger::snapshot_once(
+            let kernel = self.upgrade_kernel();
+            match crate::mem_ledger::try_snapshot_once(
                 self.session_started_at(),
                 host_weak.as_ref(),
                 guest_ledger.as_deref(),
-            ))
+                kernel.as_deref(),
+            ) {
+                Ok(sample) => CounterValue::Present(sample),
+                Err(reason) => {
+                    unavailable_reasons.insert("memory".to_string(), format!("busy: {reason}"));
+                    CounterValue::Null
+                }
+            }
         } else {
-            None
+            CounterValue::Omitted
         };
 
         CountersResult {
@@ -701,6 +826,7 @@ impl DebugDataProvider for DebugSessionView {
             dstorage,
             faults,
             memory,
+            unavailable_reasons,
         }
     }
 }

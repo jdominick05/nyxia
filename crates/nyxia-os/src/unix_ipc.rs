@@ -499,6 +499,13 @@ pub struct UnixIpcStream {
     wake: WakePipe,
 }
 
+#[derive(Debug)]
+enum NonBlockingIoStep {
+    Done(OsResult<usize>),
+    Retry,
+    Wait,
+}
+
 impl UnixIpcStream {
     fn from_stream(stream: UnixStream) -> OsResult<Self> {
         stream.set_nonblocking(true)?;
@@ -506,6 +513,85 @@ impl UnixIpcStream {
         disable_sigpipe(&stream)?;
         let wake = WakePipe::new()?;
         Ok(Self { stream, wake })
+    }
+
+    fn closed_err() -> OsError {
+        OsError::Io(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "local IPC stream closed",
+        ))
+    }
+
+    fn recv_once(&self, buf: &mut [u8]) -> NonBlockingIoStep {
+        // SAFETY: `self.stream.as_raw_fd()` is a live non-blocking socket fd and `buf` is
+        // writable for `buf.len()` bytes.
+        let n = unsafe {
+            libc::recv(
+                self.stream.as_raw_fd(),
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                buf.len(),
+                0,
+            )
+        };
+        if n >= 0 {
+            // `close()` calls `wake.wake()` (`AcqRel`) strictly before `shutdown(Shutdown::Both)`.
+            // If `close()` ran after the loop's initial `is_woken()` check and before `recv()`,
+            // local `SHUT_RDWR` makes `recv()` return `0`; map that to `Interrupted` rather than
+            // clean peer EOF (`Ok(0)`).
+            if n == 0 && self.wake.is_woken() {
+                return NonBlockingIoStep::Done(Err(Self::closed_err()));
+            }
+            return NonBlockingIoStep::Done(Ok(n as usize));
+        }
+        let err = io::Error::last_os_error();
+        let raw = err.raw_os_error().unwrap_or(0);
+        if raw == libc::EINTR {
+            return NonBlockingIoStep::Retry;
+        }
+        if raw == libc::EAGAIN || raw == libc::EWOULDBLOCK {
+            return NonBlockingIoStep::Wait;
+        }
+        if self.wake.is_woken() {
+            return NonBlockingIoStep::Done(Err(Self::closed_err()));
+        }
+        NonBlockingIoStep::Done(Err(OsError::Io(err)))
+    }
+
+    fn send_once(&self, buf: &[u8], flags: libc::c_int) -> NonBlockingIoStep {
+        // SAFETY: `self.stream.as_raw_fd()` is a live non-blocking socket fd and `buf` is
+        // readable for `buf.len()` bytes.
+        let n = unsafe {
+            libc::send(
+                self.stream.as_raw_fd(),
+                buf.as_ptr().cast::<libc::c_void>(),
+                buf.len(),
+                flags,
+            )
+        };
+        if n >= 0 {
+            return NonBlockingIoStep::Done(Ok(n as usize));
+        }
+        let err = io::Error::last_os_error();
+        let raw = err.raw_os_error().unwrap_or(0);
+        if raw == libc::EINTR {
+            return NonBlockingIoStep::Retry;
+        }
+        if raw == libc::EAGAIN || raw == libc::EWOULDBLOCK {
+            return NonBlockingIoStep::Wait;
+        }
+        // `close()` calls `wake.wake()` (`AcqRel`) strictly before `shutdown(Shutdown::Both)`.
+        // If `close()` ran right before `send()`, local `SHUT_RDWR` causes `EPIPE` (or `ESHUTDOWN`
+        // / `ECONNRESET`); map that to `Interrupted` rather than `BrokenPipe`.
+        if self.wake.is_woken() {
+            return NonBlockingIoStep::Done(Err(Self::closed_err()));
+        }
+        if raw == libc::EPIPE || raw == libc::ECONNRESET {
+            return NonBlockingIoStep::Done(Err(OsError::Io(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "local IPC peer disconnected",
+            ))));
+        }
+        NonBlockingIoStep::Done(Err(OsError::Io(err)))
     }
 }
 
@@ -523,48 +609,29 @@ impl LocalIpcStream for UnixIpcStream {
         let deadline = timeout.map(|d| Instant::now() + d);
         loop {
             if self.wake.is_woken() {
-                return Err(OsError::Io(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "local IPC stream closed",
-                )));
+                return Err(Self::closed_err());
             }
-            // SAFETY: `self.stream.as_raw_fd()` is a live non-blocking socket fd and `buf` is
-            // writable for `buf.len()` bytes.
-            let n = unsafe {
-                libc::recv(
-                    self.stream.as_raw_fd(),
-                    buf.as_mut_ptr().cast::<libc::c_void>(),
-                    buf.len(),
-                    0,
-                )
-            };
-            if n >= 0 {
-                return Ok(n as usize);
-            }
-            let err = io::Error::last_os_error();
-            let raw = err.raw_os_error().unwrap_or(0);
-            if raw == libc::EINTR {
-                continue;
-            }
-            if raw == libc::EAGAIN || raw == libc::EWOULDBLOCK {
-                match poll_fd_or_wake(self.stream.as_raw_fd(), libc::POLLIN, &self.wake, deadline)?
-                {
-                    PollOutcome::Ready => continue,
-                    PollOutcome::TimedOut => {
-                        return Err(OsError::Io(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "local IPC read timed out",
-                        )));
-                    }
-                    PollOutcome::Closed => {
-                        return Err(OsError::Io(io::Error::new(
-                            io::ErrorKind::Interrupted,
-                            "local IPC stream closed",
-                        )));
+            match self.recv_once(buf) {
+                NonBlockingIoStep::Done(res) => return res,
+                NonBlockingIoStep::Retry => continue,
+                NonBlockingIoStep::Wait => {
+                    match poll_fd_or_wake(
+                        self.stream.as_raw_fd(),
+                        libc::POLLIN,
+                        &self.wake,
+                        deadline,
+                    )? {
+                        PollOutcome::Ready => continue,
+                        PollOutcome::TimedOut => {
+                            return Err(OsError::Io(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "local IPC read timed out",
+                            )));
+                        }
+                        PollOutcome::Closed => return Err(Self::closed_err()),
                     }
                 }
             }
-            return Err(OsError::Io(err));
         }
     }
 
@@ -580,54 +647,29 @@ impl LocalIpcStream for UnixIpcStream {
 
         loop {
             if self.wake.is_woken() {
-                return Err(OsError::Io(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "local IPC stream closed",
-                )));
+                return Err(Self::closed_err());
             }
-            // SAFETY: `self.stream.as_raw_fd()` is a live non-blocking socket fd and `buf` is
-            // readable for `buf.len()` bytes.
-            let n = unsafe {
-                libc::send(
-                    self.stream.as_raw_fd(),
-                    buf.as_ptr().cast::<libc::c_void>(),
-                    buf.len(),
-                    flags,
-                )
-            };
-            if n >= 0 {
-                return Ok(n as usize);
-            }
-            let err = io::Error::last_os_error();
-            let raw = err.raw_os_error().unwrap_or(0);
-            if raw == libc::EINTR {
-                continue;
-            }
-            if raw == libc::EAGAIN || raw == libc::EWOULDBLOCK {
-                match poll_fd_or_wake(self.stream.as_raw_fd(), libc::POLLOUT, &self.wake, deadline)?
-                {
-                    PollOutcome::Ready => continue,
-                    PollOutcome::TimedOut => {
-                        return Err(OsError::Io(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "local IPC write timed out",
-                        )));
-                    }
-                    PollOutcome::Closed => {
-                        return Err(OsError::Io(io::Error::new(
-                            io::ErrorKind::Interrupted,
-                            "local IPC stream closed",
-                        )));
+            match self.send_once(buf, flags) {
+                NonBlockingIoStep::Done(res) => return res,
+                NonBlockingIoStep::Retry => continue,
+                NonBlockingIoStep::Wait => {
+                    match poll_fd_or_wake(
+                        self.stream.as_raw_fd(),
+                        libc::POLLOUT,
+                        &self.wake,
+                        deadline,
+                    )? {
+                        PollOutcome::Ready => continue,
+                        PollOutcome::TimedOut => {
+                            return Err(OsError::Io(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "local IPC write timed out",
+                            )));
+                        }
+                        PollOutcome::Closed => return Err(Self::closed_err()),
                     }
                 }
             }
-            if raw == libc::EPIPE || raw == libc::ECONNRESET {
-                return Err(OsError::Io(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "local IPC peer disconnected",
-                )));
-            }
-            return Err(OsError::Io(err));
         }
     }
 
@@ -652,4 +694,66 @@ pub fn connect_unix_local_ipc(name: &str) -> OsResult<UnixIpcStream> {
     }
     let stream = UnixStream::connect(&sock_path)?;
     UnixIpcStream::from_stream(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_close_race_before_recv_and_send_returns_interrupted() {
+        let (a, _peer) = UnixStream::pair().expect("UnixStream::pair");
+        let stream = UnixIpcStream::from_stream(a).expect("UnixIpcStream::from_stream");
+        #[cfg(target_os = "linux")]
+        let send_flags = libc::MSG_NOSIGNAL;
+        #[cfg(not(target_os = "linux"))]
+        let send_flags = 0;
+
+        // Reproduce the race window where thread B calls `close()` (wake + SHUT_RDWR) after
+        // thread A passed the loop's initial `is_woken()` check and right before `recv`/`send`.
+        stream.close();
+
+        let mut buf = [0u8; 16];
+        match stream.recv_once(&mut buf) {
+            NonBlockingIoStep::Done(Err(OsError::Io(err))) => {
+                assert_eq!(
+                    err.kind(),
+                    io::ErrorKind::Interrupted,
+                    "local SHUT_RDWR must map to Interrupted, not {err:?}"
+                );
+            }
+            other => panic!("expected Interrupted on recv after local close, got {other:?}"),
+        }
+
+        match stream.send_once(b"ping", send_flags) {
+            NonBlockingIoStep::Done(Err(OsError::Io(err))) => {
+                assert_eq!(
+                    err.kind(),
+                    io::ErrorKind::Interrupted,
+                    "local SHUT_RDWR send must map to Interrupted, not {err:?}"
+                );
+            }
+            other => panic!("expected Interrupted on send after local close, got {other:?}"),
+        }
+
+        // Genuine peer close without local `close()` must still report Ok(0) / BrokenPipe.
+        let (c, peer_c) = UnixStream::pair().expect("UnixStream::pair");
+        let stream_c = UnixIpcStream::from_stream(c).expect("UnixIpcStream::from_stream");
+        drop(peer_c);
+
+        match stream_c.recv_once(&mut buf) {
+            NonBlockingIoStep::Done(Ok(0)) => {}
+            other => panic!("expected clean EOF Ok(0) after peer close, got {other:?}"),
+        }
+        match stream_c.send_once(b"ping", send_flags) {
+            NonBlockingIoStep::Done(Err(OsError::Io(err))) => {
+                assert_eq!(
+                    err.kind(),
+                    io::ErrorKind::BrokenPipe,
+                    "peer close send must remain BrokenPipe, got {err:?}"
+                );
+            }
+            other => panic!("expected BrokenPipe on send after peer close, got {other:?}"),
+        }
+    }
 }
