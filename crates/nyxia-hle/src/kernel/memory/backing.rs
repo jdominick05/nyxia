@@ -1,16 +1,5 @@
 use std::collections::BTreeMap;
 
-/// Result of attempting a physical-page map or unmap against a guest virtual range.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PhysicalMapTargetOutcome {
-    /// Range belongs to a `MEM_PHYSICAL` reservation and the operation succeeded.
-    Mapped,
-    /// Range belongs to a non-`MEM_PHYSICAL` reservation (caller may use fallback).
-    NotPhysical,
-    /// Range is unmapped, pinned, misaligned, or the host OS call failed.
-    Failed,
-}
-
 /// Single validated, coalesced Xbox GPU virtual-memory page mapping operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PhysicalPageMappingOp {

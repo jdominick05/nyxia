@@ -214,9 +214,16 @@ pub enum XboxPageMappingOutcome {
     Failed,
 }
 
+/// Lets go of the device's imports over `[start, end)` guest ranges and returns those it found,
+/// as `(base, bytes)`. An import that work in flight still reads is let go once that work is done.
+pub type PinReleaser = Arc<dyn Fn(&[(u64, u64)]) -> Vec<(u64, u64)> + Send + Sync>;
+
 /// Host/HLE callback applying validated Xbox virtual-memory page mapping batches without
 /// coupling `nyxia-d3d12` to `nyxia-hle` or `nyxia-os`.
 pub trait XboxVirtualMemoryMapper: Send + Sync {
+    /// Take `releaser`, which the guest's other memory calls ask when they meet an import.
+    fn register_pin_releaser(&self, _releaser: PinReleaser) {}
+
     /// Apply a pre-validated, coalesced batch of map/unmap operations.
     ///
     /// Returns `true` if every operation succeeded, or `false` if any destination or
@@ -911,6 +918,9 @@ pub(crate) fn create_runtime_device(
         device_origin,
     );
     ctx.register_live_rebar_target(&dev.state);
+    if let Some(mapper) = &ctx.xbox_vm_mapper {
+        mapper.register_pin_releaser(dev.state.uma_importer.pin_releaser());
+    }
     if let Some(journal) = &ctx.usage_journal {
         // Attach before the device is handed to the guest so no pipeline predates the journal.
         dev.state.attach_usage_journal(Arc::clone(journal));

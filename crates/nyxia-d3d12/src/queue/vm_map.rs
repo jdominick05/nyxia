@@ -4,7 +4,9 @@
 use std::ffi::c_void;
 use std::mem::{align_of, size_of};
 use std::sync::atomic::AtomicU32;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use nyxia_os::pin_retry::{PinRetry, retry_over_pins};
 
 use crate::com::{E_FAIL, E_INVALIDARG, E_NOTIMPL, HRESULT, S_OK};
 use crate::device::DeviceOrigin;
@@ -311,12 +313,12 @@ pub(super) unsafe extern "win64" fn xbox_queue_update_page_mappings_x(
         trace_update_page_mappings_x(num_regions, ops.len(), backing_page_count, flags, E_NOTIMPL);
         return E_NOTIMPL;
     };
-    let mut hr = E_FAIL;
-    let mut retry_start: Option<Instant> = None;
-    for attempt in 0..UPDATE_PAGE_MAPPINGS_MAX_ATTEMPTS {
-        let time_exhausted = retry_start
-            .is_some_and(|start| start.elapsed() >= UPDATE_PAGE_MAPPINGS_MAX_RETRY_WAIT);
-        let is_final_attempt = attempt + 1 == UPDATE_PAGE_MAPPINGS_MAX_ATTEMPTS || time_exhausted;
+    let retry = PinRetry {
+        max_attempts: UPDATE_PAGE_MAPPINGS_MAX_ATTEMPTS,
+        yield_attempts: UPDATE_PAGE_MAPPINGS_YIELD_ATTEMPTS,
+        max_wait: UPDATE_PAGE_MAPPINGS_MAX_RETRY_WAIT,
+    };
+    let hr = retry_over_pins(retry, |is_final_attempt| {
         // Re-run preparation on every attempt so any slab imported onto a non-aliased range
         // during a retry window is evicted before re-applying.
         prepare_page_mapping_ops(&obj.state, &ops);
@@ -325,27 +327,12 @@ pub(super) unsafe extern "win64" fn xbox_queue_update_page_mappings_x(
                 if let Some(buffer_addrs) = obj.state.buffer_addrs() {
                     buffer_addrs.apply_page_mapping_ops(&ops);
                 }
-                hr = S_OK;
-                break;
+                (S_OK, false)
             }
-            XboxPageMappingOutcome::Failed => {
-                hr = E_FAIL;
-                break;
-            }
-            XboxPageMappingOutcome::OverlappingPin => {
-                if is_final_attempt {
-                    hr = E_FAIL;
-                    break;
-                }
-                if attempt < UPDATE_PAGE_MAPPINGS_YIELD_ATTEMPTS {
-                    std::thread::yield_now();
-                } else {
-                    retry_start.get_or_insert_with(Instant::now);
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-            }
+            XboxPageMappingOutcome::Failed => (E_FAIL, false),
+            XboxPageMappingOutcome::OverlappingPin => (E_FAIL, true),
         }
-    }
+    });
     trace_update_page_mappings_x(num_regions, ops.len(), backing_page_count, flags, hr);
     hr
 }

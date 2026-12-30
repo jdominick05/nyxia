@@ -14,12 +14,13 @@ pub(crate) use self::fs::{
     GuestPathRoute, StorageRoot, io_err_to_win32, is_symlink_or_reparse, missing_path_win32_error,
     parse_guest_path_route,
 };
+pub use self::memory::GuestPinReleaser;
 pub use self::memory::{
     BackingAlias, GUEST_VA_LIMIT_40BIT, GpuHeapAllocation, GuestGpuHeapAllocator,
     PhysicalPageMappingOp, PhysicalPageMappingOutcome, VirtualAllocationInfo,
     VirtualAllocationOrigin, VirtualRangePin,
 };
-pub(crate) use self::memory::{GuestCharge, PhysicalMapTargetOutcome, detached_ledger};
+pub(crate) use self::memory::{Check, GuestCharge, PhysicalChange, detached_ledger};
 pub use self::memory::{
     GuestMemoryLedger, GuestMemoryLedgerSnapshot, detached_guest_memory_snapshot,
 };

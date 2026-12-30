@@ -32,6 +32,10 @@ pub struct GuestMemoryLedger {
     import_pin_rejected_bytes: AtomicU64,
     other_pin_rejected_frees: AtomicU64,
     other_pin_rejected_bytes: AtomicU64,
+    remap_pinned_calls: AtomicU64,
+    remap_released_imports: AtomicU64,
+    remap_released_bytes: AtomicU64,
+    remap_pin_refusals: AtomicU64,
 }
 
 /// Point-in-time copy of a [`GuestMemoryLedger`].
@@ -58,6 +62,14 @@ pub struct GuestMemoryLedgerSnapshot {
     pub other_pin_rejected_frees: u64,
     /// Bytes those calls tried to release or decommit (cumulative).
     pub other_pin_rejected_bytes: u64,
+    /// Map and unmap calls that met a pin (cumulative).
+    pub remap_pinned_calls: u64,
+    /// GPU imports let go for those calls (cumulative).
+    pub remap_released_imports: u64,
+    /// Bytes of those imports (cumulative).
+    pub remap_released_bytes: u64,
+    /// Those calls that still failed (cumulative).
+    pub remap_pin_refusals: u64,
 }
 
 impl GuestMemoryLedgerSnapshot {
@@ -95,6 +107,14 @@ impl GuestMemoryLedgerSnapshot {
             other_pin_rejected_bytes: self
                 .other_pin_rejected_bytes
                 .saturating_add(o.other_pin_rejected_bytes),
+            remap_pinned_calls: self.remap_pinned_calls.saturating_add(o.remap_pinned_calls),
+            remap_released_imports: self
+                .remap_released_imports
+                .saturating_add(o.remap_released_imports),
+            remap_released_bytes: self
+                .remap_released_bytes
+                .saturating_add(o.remap_released_bytes),
+            remap_pin_refusals: self.remap_pin_refusals.saturating_add(o.remap_pin_refusals),
         }
     }
 }
@@ -115,7 +135,23 @@ impl GuestMemoryLedger {
             import_pin_rejected_bytes: self.import_pin_rejected_bytes.load(Ordering::Relaxed),
             other_pin_rejected_frees: self.other_pin_rejected_frees.load(Ordering::Relaxed),
             other_pin_rejected_bytes: self.other_pin_rejected_bytes.load(Ordering::Relaxed),
+            remap_pinned_calls: self.remap_pinned_calls.load(Ordering::Relaxed),
+            remap_released_imports: self.remap_released_imports.load(Ordering::Relaxed),
+            remap_released_bytes: self.remap_released_bytes.load(Ordering::Relaxed),
+            remap_pin_refusals: self.remap_pin_refusals.load(Ordering::Relaxed),
         }
+    }
+
+    /// Count a map or unmap call that met a pin, and return how many there have been.
+    pub(super) fn record_pinned_change(&self, imports: usize, bytes: u64, refused: bool) -> u64 {
+        self.remap_released_imports
+            .fetch_add(imports as u64, Ordering::Relaxed);
+        self.remap_released_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
+        if refused {
+            self.remap_pin_refusals.fetch_add(1, Ordering::Relaxed);
+        }
+        self.remap_pinned_calls.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     pub(super) fn record_rejected_free(&self, import_pinned: bool, bytes: usize) {

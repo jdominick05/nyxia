@@ -14,10 +14,10 @@ use nyxia_os::{
 };
 
 use crate::kernel::{
-    ERROR_INVALID_PARAMETER, ERROR_SUCCESS, KernelContext, MEM_COMMIT, MEM_DECOMMIT, MEM_PHYSICAL,
-    MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_EXECUTE, PAGE_EXECUTE_READ,
-    PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PhysicalMapTargetOutcome,
-    set_last_error,
+    Check, ERROR_INVALID_PARAMETER, ERROR_SUCCESS, KernelContext, MEM_COMMIT, MEM_DECOMMIT,
+    MEM_PHYSICAL, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_EXECUTE,
+    PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+    PhysicalChange, set_last_error,
 };
 use crate::kernel::{GuestCharge, VirtualAllocationOrigin, detached_ledger};
 
@@ -1121,13 +1121,18 @@ pub(super) unsafe extern "win64" fn win64_xmem_map_physical_pages(
     if page_numbers.is_null() {
         // Public contract: a NULL PageArray unmaps/decommits the range while
         // preserving the underlying reservation.
-        match ctx.unmap_physical_range(va, total_size) {
-            PhysicalMapTargetOutcome::Mapped => {
+        let unmap = PhysicalChange {
+            addr: va,
+            len: total_size,
+            runs: Vec::new(),
+        };
+        match ctx.change_physical("XMemMapPhysicalPages", &[unmap]) {
+            Ok(()) => {
                 xmem_apply_mapping_ops(&[XMemMappingOp::Unmap { start: va, end }]);
                 trace_result(va);
                 return va as *mut c_void;
             }
-            PhysicalMapTargetOutcome::NotPhysical => {
+            Err(refused) if refused.check == Check::NotPhysical && refused.addr == va => {
                 if !ctx.virtual_free(va, total_size, MEM_DECOMMIT) {
                     emit_xmem_diag_warn(|t_ms| {
                         format!(
@@ -1141,10 +1146,11 @@ pub(super) unsafe extern "win64" fn win64_xmem_map_physical_pages(
                 trace_result(va);
                 return va as *mut c_void;
             }
-            PhysicalMapTargetOutcome::Failed => {
+            Err(refused) => {
                 emit_xmem_diag_warn(|t_ms| {
                     format!(
-                        "[nyxia-xmem] warn t_ms={t_ms} op=XMemMapPhysicalPages reason=unmap_physical_failed va=0x{va:x} pages={num_pages} size=0x{total_size:x}"
+                        "[nyxia-xmem] warn t_ms={t_ms} op=XMemMapPhysicalPages reason=unmap_physical_failed va=0x{va:x} pages={num_pages} size=0x{total_size:x} {}",
+                        refused.report()
                     )
                 });
                 trace_result(0);
@@ -1152,7 +1158,11 @@ pub(super) unsafe extern "win64" fn win64_xmem_map_physical_pages(
             }
         }
     }
-    let Some(is_physical) = ctx.is_physical_range(va, total_size) else {
+    // A range that runs over two physical reservations is split where they meet.
+    let kind = ctx.is_physical_range(va, total_size).or_else(|| {
+        (ctx.is_physical_range(va, ALLOCATION_GRANULARITY) == Some(true)).then_some(true)
+    });
+    let Some(is_physical) = kind else {
         emit_xmem_diag_warn(|t_ms| {
             format!(
                 "[nyxia-xmem] warn t_ms={t_ms} op=XMemMapPhysicalPages reason=unknown_va_range va=0x{va:x} pages={num_pages} size=0x{total_size:x}"
@@ -1186,12 +1196,16 @@ pub(super) unsafe extern "win64" fn win64_xmem_map_physical_pages(
             trace_result(0);
             return std::ptr::null_mut();
         };
-        let runs = coalesce_physical_runs(resolved);
-        match ctx.map_physical_runs(va, total_size, &runs) {
-            PhysicalMapTargetOutcome::Mapped => {
-                let mut ops = Vec::with_capacity(runs.len() + 1);
+        let map = PhysicalChange {
+            addr: va,
+            len: total_size,
+            runs: coalesce_physical_runs(resolved),
+        };
+        match ctx.change_physical("XMemMapPhysicalPages", std::slice::from_ref(&map)) {
+            Ok(()) => {
+                let mut ops = Vec::with_capacity(map.runs.len() + 1);
                 ops.push(XMemMappingOp::Unmap { start: va, end });
-                for run in &runs {
+                for run in &map.runs {
                     ops.push(XMemMappingOp::Map {
                         start: va + run.va_offset,
                         len: run.len,
@@ -1201,10 +1215,11 @@ pub(super) unsafe extern "win64" fn win64_xmem_map_physical_pages(
                 trace_result(va);
                 return va as *mut c_void;
             }
-            PhysicalMapTargetOutcome::NotPhysical | PhysicalMapTargetOutcome::Failed => {
+            Err(refused) => {
                 emit_xmem_diag_warn(|t_ms| {
                     format!(
-                        "[nyxia-xmem] warn t_ms={t_ms} op=XMemMapPhysicalPages reason=map_physical_runs_failed va=0x{va:x} pages={num_pages} size=0x{total_size:x}"
+                        "[nyxia-xmem] warn t_ms={t_ms} op=XMemMapPhysicalPages reason=map_physical_runs_failed va=0x{va:x} pages={num_pages} size=0x{total_size:x} {}",
+                        refused.report()
                     )
                 });
                 trace_result(0);
@@ -1280,19 +1295,23 @@ pub(super) unsafe extern "win64" fn win64_xmem_map_physical_pages_scatter(
                 .collect(),
         )
     };
-    // Pre-resolve physical-page entries so invalid/freed PFNs or misaligned physical VAs fail
-    // before mutating physical mappings, while preserving per-entry partial-failure semantics
-    // for non-physical fallback targets.
+    // Pre-resolve every entry, so that an unknown address, an invalid page number or a misaligned
+    // address fails the call before anything is changed.
     let mut resolved_sections: Vec<Option<(Arc<PhysicalSection>, usize)>> = vec![None; num_pages];
     let mut target_kinds: Vec<Option<bool>> = Vec::with_capacity(num_pages);
     let mut failed = false;
     let mut fail_diag: Option<(&'static str, usize, usize)> = None;
     for (index, &va) in vas.iter().enumerate() {
-        if va == 0 || va.checked_add(XMEM_PAGE_SIZE_DEFAULT).is_none() {
-            target_kinds.push(None);
-            continue;
+        let kind = if va == 0 || va.checked_add(XMEM_PAGE_SIZE_DEFAULT).is_none() {
+            None
+        } else {
+            ctx.is_physical_range(va, XMEM_PAGE_SIZE_DEFAULT)
+        };
+        if kind.is_none() {
+            fail_diag = Some(("unknown_va_range", index, va));
+            failed = true;
+            break;
         }
-        let kind = ctx.is_physical_range(va, XMEM_PAGE_SIZE_DEFAULT);
         target_kinds.push(kind);
         if kind != Some(true) {
             continue;
@@ -1336,98 +1355,118 @@ pub(super) unsafe extern "win64" fn win64_xmem_map_physical_pages_scatter(
         return 0;
     }
 
+    // The pages of physical reservations are changed in one step, all or none. The other pages,
+    // which the console has no such call for, follow in order.
+    let mut changes: Vec<PhysicalChange> = Vec::new();
     let mut ops: Vec<XMemMappingOp> = Vec::with_capacity(num_pages);
+    let mut others: Vec<usize> = Vec::new();
     let mut i = 0usize;
     while i < num_pages {
         let va = vas[i];
-        let is_phys = target_kinds[i].unwrap_or(false);
+        if target_kinds[i] != Some(true) {
+            others.push(i);
+            i += 1;
+            continue;
+        }
         let pfn = pfns.as_ref().map_or(0, |entries| entries[i]);
-
-        if is_phys {
-            if pfn == 0 {
-                let mut run_len = XMEM_PAGE_SIZE_DEFAULT;
-                let mut j = i + 1;
-                while j < num_pages
-                    && target_kinds[j] == Some(true)
-                    && pfns.as_ref().map_or(0, |entries| entries[j]) == 0
-                    && vas[j] == va.saturating_add(run_len)
-                {
-                    run_len += XMEM_PAGE_SIZE_DEFAULT;
-                    j += 1;
-                }
-                match ctx.unmap_physical_range(va, run_len) {
-                    PhysicalMapTargetOutcome::Mapped => {
-                        ops.push(XMemMappingOp::Unmap {
-                            start: va,
-                            end: va + run_len,
-                        });
-                    }
-                    _ => {
-                        fail_diag = Some(("unmap_physical_failed", i, va));
-                        failed = true;
-                        break;
-                    }
-                }
-                i = j;
-                continue;
+        let mut run_len = XMEM_PAGE_SIZE_DEFAULT;
+        let mut j = i + 1;
+        if pfn == 0 {
+            while j < num_pages
+                && target_kinds[j] == Some(true)
+                && pfns.as_ref().map_or(0, |entries| entries[j]) == 0
+                && vas[j] == va.saturating_add(run_len)
+            {
+                run_len += XMEM_PAGE_SIZE_DEFAULT;
+                j += 1;
             }
-            let Some((sec, page_idx)) = resolved_sections[i].take() else {
-                fail_diag = Some(("missing_resolved_section", i, va));
-                failed = true;
+            changes.push(PhysicalChange {
+                addr: va,
+                len: run_len,
+                runs: Vec::new(),
+            });
+            ops.push(XMemMappingOp::Unmap {
+                start: va,
+                end: va + run_len,
+            });
+            i = j;
+            continue;
+        }
+        let Some((sec, page_idx)) = resolved_sections[i].take() else {
+            fail_diag = Some(("missing_resolved_section", i, va));
+            failed = true;
+            break;
+        };
+        let sec_offset = (page_idx as u64) * (XMEM_PAGE_SIZE_DEFAULT as u64);
+        while j < num_pages && target_kinds[j] == Some(true) {
+            if vas[j] != va.saturating_add(run_len) {
+                break;
+            }
+            let Some((next_sec, next_idx)) = resolved_sections[j].as_ref() else {
                 break;
             };
-            let sec_offset = (page_idx as u64) * (XMEM_PAGE_SIZE_DEFAULT as u64);
-            let mut run_len = XMEM_PAGE_SIZE_DEFAULT;
-            let mut j = i + 1;
-            while j < num_pages && target_kinds[j] == Some(true) {
-                if vas[j] != va.saturating_add(run_len) {
-                    break;
-                }
-                let Some((next_sec, next_idx)) = resolved_sections[j].as_ref() else {
-                    break;
-                };
-                let next_off = (*next_idx as u64) * (XMEM_PAGE_SIZE_DEFAULT as u64);
-                if Arc::ptr_eq(&sec, next_sec) && next_off == sec_offset + run_len as u64 {
-                    run_len += XMEM_PAGE_SIZE_DEFAULT;
-                    resolved_sections[j] = None;
-                    j += 1;
-                } else {
-                    break;
-                }
+            let next_off = (*next_idx as u64) * (XMEM_PAGE_SIZE_DEFAULT as u64);
+            if Arc::ptr_eq(&sec, next_sec) && next_off == sec_offset + run_len as u64 {
+                run_len += XMEM_PAGE_SIZE_DEFAULT;
+                resolved_sections[j] = None;
+                j += 1;
+            } else {
+                break;
             }
-            let run = PhysicalMapping {
+        }
+        changes.push(PhysicalChange {
+            addr: va,
+            len: run_len,
+            runs: vec![PhysicalMapping {
                 va_offset: 0,
                 len: run_len,
                 section: sec,
                 section_offset: sec_offset,
-            };
-            match ctx.map_physical_runs(va, run_len, &[run]) {
-                PhysicalMapTargetOutcome::Mapped => {
-                    ops.push(XMemMappingOp::Map {
-                        start: va,
-                        len: run_len,
-                    });
-                }
-                _ => {
-                    fail_diag = Some(("map_physical_runs_failed", i, va));
-                    failed = true;
-                    break;
-                }
-            }
-            i = j;
-            continue;
-        }
+            }],
+        });
+        ops.push(XMemMappingOp::Map {
+            start: va,
+            len: run_len,
+        });
+        i = j;
+    }
+    if !failed
+        && !changes.is_empty()
+        && let Err(refused) = ctx.change_physical("XMemMapPhysicalPagesScatter", &changes)
+    {
+        let index = vas
+            .iter()
+            .position(|&va| va <= refused.addr && refused.addr - va < XMEM_PAGE_SIZE_DEFAULT)
+            .unwrap_or(0);
+        let unmaps = pfns.as_ref().map_or(0, |entries| entries[index]) == 0;
+        let reason = if unmaps {
+            "unmap_physical_failed"
+        } else {
+            "map_physical_runs_failed"
+        };
+        emit_xmem_diag_warn(|t_ms| {
+            format!(
+                "[nyxia-xmem] warn t_ms={t_ms} op=XMemMapPhysicalPagesScatter reason={reason} page_idx={index} pages={num_pages} va=0x{:x} {}",
+                vas[index],
+                refused.report()
+            )
+        });
+        trace_result(0);
+        return 0;
+    }
+    if failed {
+        ops.clear();
+        others.clear();
+    }
 
+    for i in others {
+        let va = vas[i];
+        let pfn = pfns.as_ref().map_or(0, |entries| entries[i]);
         let Some(end) = va.checked_add(XMEM_PAGE_SIZE_DEFAULT) else {
             fail_diag = Some(("va_overflow", i, va));
             failed = true;
             break;
         };
-        if target_kinds[i].is_none() {
-            fail_diag = Some(("unknown_va_range", i, va));
-            failed = true;
-            break;
-        }
         if pfn == 0 {
             if !ctx.virtual_free(va, XMEM_PAGE_SIZE_DEFAULT, MEM_DECOMMIT) {
                 fail_diag = Some(("unmap_decommit_failed", i, va));
@@ -1454,11 +1493,9 @@ pub(super) unsafe extern "win64" fn win64_xmem_map_physical_pages_scatter(
                 len: XMEM_PAGE_SIZE_DEFAULT,
             });
         }
-        i += 1;
     }
-    // Commit operations recorded before any mid-loop failure (non-physical fallback entries or
-    // host OS errors) so tracked mappings stay consistent with kernel state. Physical targets
-    // with invalid/freed PFNs or misaligned VAs were rejected during pre-validation above.
+    // Record what was carried out, also when a page outside physical reservations failed after
+    // other pages, so that the tracked mappings stay consistent with the kernel's state.
     xmem_apply_mapping_ops(&ops);
     if failed {
         if let Some((reason, index, va)) = fail_diag {
