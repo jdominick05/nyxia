@@ -913,11 +913,12 @@ thread_local! {
 }
 
 /// Add `n` to a process-wide counter and, in tests, to the calling thread's own count of it, which
-/// tests running at the same time cannot change.
-fn count(pick: fn(&GpuExecutionMilestones) -> &AtomicU64, n: u64) {
-    pick(&GPU_MILESTONES).fetch_add(n, Ordering::Relaxed);
+/// tests running at the same time cannot change. Returns the process-wide count before.
+fn count(pick: fn(&GpuExecutionMilestones) -> &AtomicU64, n: u64) -> u64 {
+    let before = pick(&GPU_MILESTONES).fetch_add(n, Ordering::AcqRel);
     #[cfg(test)]
     THREAD_MILESTONES.with(|own| pick(own).fetch_add(n, Ordering::Relaxed));
+    before
 }
 
 /// What the calling thread has added through [`count`]. Every other field is zero, so a test may
@@ -1012,9 +1013,7 @@ pub fn reset_gpu_execution_milestones() {
 
 /// Increment `successful_compute_psos` and return the combined cumulative successful PSO count.
 pub fn record_successful_compute_pso() -> u64 {
-    let prev = GPU_MILESTONES
-        .successful_compute_psos
-        .fetch_add(1, Ordering::AcqRel);
+    let prev = count(|m| &m.successful_compute_psos, 1);
     let gfx = GPU_MILESTONES
         .successful_graphics_psos
         .load(Ordering::Acquire);
@@ -1023,9 +1022,7 @@ pub fn record_successful_compute_pso() -> u64 {
 
 /// Increment `successful_graphics_psos` and return the combined cumulative successful PSO count.
 pub fn record_successful_graphics_pso() -> u64 {
-    let prev = GPU_MILESTONES
-        .successful_graphics_psos
-        .fetch_add(1, Ordering::AcqRel);
+    let prev = count(|m| &m.successful_graphics_psos, 1);
     let comp = GPU_MILESTONES
         .successful_compute_psos
         .load(Ordering::Acquire);
@@ -1064,27 +1061,22 @@ pub fn record_mesh_draw_skipped() {
 
 /// Increment `compute_dispatches`.
 pub fn record_compute_dispatch() {
-    GPU_MILESTONES
-        .compute_dispatches
-        .fetch_add(1, Ordering::Relaxed);
+    count(|m| &m.compute_dispatches, 1);
 }
 
 /// Increment `compute_dispatches` and return the 1-based ordinal for this accepted dispatch.
 pub(crate) fn record_compute_dispatch_with_ordinal() -> u64 {
-    GPU_MILESTONES
-        .compute_dispatches
-        .fetch_add(1, Ordering::Relaxed)
-        + 1
+    count(|m| &m.compute_dispatches, 1) + 1
 }
 
 /// Increment `draw_calls`.
 pub fn record_draw_call() {
-    GPU_MILESTONES.draw_calls.fetch_add(1, Ordering::Relaxed);
+    count(|m| &m.draw_calls, 1);
 }
 
 /// Increment `draw_calls` and return the 1-based ordinal for this accepted draw.
 pub(crate) fn record_draw_call_with_ordinal() -> u64 {
-    GPU_MILESTONES.draw_calls.fetch_add(1, Ordering::Relaxed) + 1
+    count(|m| &m.draw_calls, 1) + 1
 }
 
 /// Increment `command_list_submissions`.
@@ -1098,16 +1090,12 @@ pub fn record_command_list_submission() {
 /// not fence-retired GPU executions. Fence signal/wait submits and staging-readback submits are
 /// deliberately excluded so `completed_gpu_submissions <= command_list_submissions` holds.
 pub fn record_completed_gpu_submission() {
-    GPU_MILESTONES
-        .completed_gpu_submissions
-        .fetch_add(1, Ordering::Relaxed);
+    count(|m| &m.completed_gpu_submissions, 1);
 }
 
 /// Increment `presented_frames`.
 pub fn record_presented_frame() {
-    GPU_MILESTONES
-        .presented_frames
-        .fetch_add(1, Ordering::Relaxed);
+    count(|m| &m.presented_frames, 1);
     let now = PRESENT_CLOCK
         .get_or_init(Instant::now)
         .elapsed()

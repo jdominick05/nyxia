@@ -1494,8 +1494,8 @@ fn gpu_execution_milestones_record_all_call_sites_end_to_end() {
     let _milestone_guard = GPU_MILESTONE_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let before = snapshot_gpu_execution_milestones();
-    // Other tests submit command lists at the same time, so this one is counted on this thread.
+    // Other tests add to the process's counters at the same time, so this one is counted on
+    // this thread, where each of its calls is recorded.
     let own_before = crate::trace::snapshot_thread_milestones();
 
     // 1. Compute PSO: 1 success, 1 malformed failure.
@@ -1820,15 +1820,14 @@ fn gpu_execution_milestones_record_all_call_sites_end_to_end() {
     }
     assert_eq!(sc_sink.frame_count(), 1);
 
-    let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
-    assert_eq!(delta.successful_compute_psos, 1);
-    assert_eq!(delta.successful_graphics_psos, 1);
-    assert_eq!(delta.draw_calls, 2);
-    assert_eq!(delta.compute_dispatches, 2);
     let own = crate::trace::snapshot_thread_milestones().saturating_sub(own_before);
+    assert_eq!(own.successful_compute_psos, 1);
+    assert_eq!(own.successful_graphics_psos, 1);
+    assert_eq!(own.draw_calls, 2);
+    assert_eq!(own.compute_dispatches, 2);
     assert_eq!(own.command_list_submissions, 2);
-    assert_eq!(delta.completed_gpu_submissions, 1);
-    assert_eq!(delta.presented_frames, 3);
+    assert_eq!(own.completed_gpu_submissions, 1);
+    assert_eq!(own.presented_frames, 3);
 }
 
 #[test]
