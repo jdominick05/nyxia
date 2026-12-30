@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nyxia_os::pin_retry::{PinRetry, retry_over_pins};
-use nyxia_os::{ALLOCATION_GRANULARITY, PhysicalMapping, VirtualRegion};
+use nyxia_os::{ALLOCATION_GRANULARITY, MemoryProtection, PhysicalMapping, VirtualRegion};
 
 use crate::kernel::{
     ERROR_INVALID_ADDRESS, ERROR_INVALID_PARAMETER, ERROR_SUCCESS, KernelContext, PAGE_READWRITE,
@@ -12,7 +12,8 @@ use crate::kernel::{
 };
 
 use super::allocation::{GuestAllocation, PageState};
-use super::helpers::win32_to_memory_protection;
+use super::backing::BackingAliasTable;
+use super::helpers::{align_down_usize, align_up_usize, win32_to_memory_protection};
 use super::pins::PinOverlap;
 use super::state::VirtualMemoryState;
 
@@ -225,6 +226,41 @@ fn pinned(state: &VirtualMemoryState, pieces: &[Piece]) -> Option<(Check, usize)
     found
 }
 
+/// What one page run inside a rolled-back piece needs so the host and `GuestAllocation` agree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RollbackRunAction {
+    /// Host and `GuestAllocation` already match.
+    Keep,
+    /// Host pages are unmapped (or lost private contents); mark them `PageState::UNCOMMITTED`.
+    Uncommit,
+    /// Host mapped the restored physical view as `PAGE_READWRITE`; re-apply `MemoryProtection`.
+    Protect(MemoryProtection),
+    /// Stored protection cannot be re-applied; tear down the containing 64 KiB slot(s).
+    TearDown,
+}
+
+/// Decide what a page run with `state` needs after rollback `set_views` either restored a physical
+/// view over it (`covered_by_view == true`) or left it unmapped (`false`).
+pub(super) fn rollback_run_action(state: PageState, covered_by_view: bool) -> RollbackRunAction {
+    if !covered_by_view {
+        return if state == PageState::UNCOMMITTED {
+            RollbackRunAction::Keep
+        } else {
+            RollbackRunAction::Uncommit
+        };
+    }
+    if !state.committed {
+        // Sub-64 KiB `MEM_DECOMMIT` leaves a physical view mapped with `PAGE_NOACCESS` on the
+        // decommitted host pages; `set_views` remapped the 64 KiB view as `PAGE_READWRITE`.
+        return RollbackRunAction::Protect(MemoryProtection::NoAccess);
+    }
+    match win32_to_memory_protection(state.protection) {
+        Some(MemoryProtection::ReadWrite) => RollbackRunAction::Keep,
+        Some(prot) => RollbackRunAction::Protect(prot),
+        None => RollbackRunAction::TearDown,
+    }
+}
+
 impl KernelContext {
     fn set_views(&self, piece: &Piece, views: &[PhysicalMapping]) -> nyxia_os::OsResult<()> {
         if views.is_empty() {
@@ -245,29 +281,138 @@ impl KernelContext {
             .map_physical_runs(&piece.host, piece.host_offset, piece.len, &host_views)
     }
 
-    fn restore_protections(&self, alloc: &GuestAllocation, piece: &Piece) {
-        let rel = piece.addr - piece.alloc_base;
+    fn tear_down_rollback_range(
+        &self,
+        alloc: &mut GuestAllocation,
+        aliases: &mut BackingAliasTable,
+        done: &Piece,
+        range: std::ops::Range<usize>,
+        unmap_host: bool,
+    ) {
+        if range.start >= range.end {
+            return;
+        }
+        if unmap_host
+            && let Err(err) = self.memory.unmap_physical(
+                &done.host,
+                done.host_offset + range.start,
+                range.end - range.start,
+            )
+        {
+            eprintln!(
+                "[nyxia-xmem] warn could not unmap 0x{:x} during rollback teardown: {err}",
+                done.addr + range.start
+            );
+        }
+        let rel = done.addr - done.alloc_base;
         let page = alloc.page_size;
-        let first_page = rel / page;
-        let end_page = (rel + piece.len) / page;
-        let mut cursor = first_page;
+        alloc.set_range_state(
+            (rel + range.start) / page..(rel + range.end) / page,
+            PageState::UNCOMMITTED,
+        );
+        alloc.clear_physical_range(rel + range.start, rel + range.end);
+        aliases.clear_range(
+            (done.addr + range.start) as u64,
+            (done.addr + range.end) as u64,
+        );
+    }
+
+    fn reconcile_rollback_segment(
+        &self,
+        alloc: &mut GuestAllocation,
+        aliases: &mut BackingAliasTable,
+        done: &Piece,
+        seg: std::ops::Range<usize>,
+        covered_by_view: bool,
+    ) {
+        if seg.start >= seg.end {
+            return;
+        }
+        let rel = done.addr - done.alloc_base;
+        let page = alloc.page_size;
+        let piece_first_page = rel / page;
+        let end_page = (rel + seg.end) / page;
+        let mut cursor = (rel + seg.start) / page;
+        let mut uncommitted_any = false;
         while cursor < end_page {
             let (_, run_end, state) = alloc.run_at(cursor);
             let upto = run_end.min(end_page);
-            if state.committed
-                && state.protection != PAGE_READWRITE
-                && let Some(prot) = win32_to_memory_protection(state.protection)
-            {
-                let host_off = piece.host_offset + (cursor - first_page) * page;
-                let byte_len = (upto - cursor) * page;
-                if let Err(err) = self.memory.protect(&piece.host, host_off, byte_len, prot) {
-                    eprintln!(
-                        "[nyxia-xmem] warn could not restore protection at 0x{:x} after a refused change: {err}",
-                        piece.addr + (cursor - first_page) * page
-                    );
+            let teardown_run = match rollback_run_action(state, covered_by_view) {
+                RollbackRunAction::Keep => false,
+                RollbackRunAction::Uncommit => {
+                    alloc.set_range_state(cursor..upto, PageState::UNCOMMITTED);
+                    uncommitted_any = true;
+                    false
                 }
+                RollbackRunAction::Protect(prot) => {
+                    let run_rel_start = (cursor - piece_first_page) * page;
+                    let byte_len = (upto - cursor) * page;
+                    let host_off = done.host_offset + run_rel_start;
+                    match self.memory.protect(&done.host, host_off, byte_len, prot) {
+                        Ok(()) => false,
+                        Err(err) => {
+                            eprintln!(
+                                "[nyxia-xmem] warn could not restore protection at 0x{:x} after a refused change: {err}",
+                                done.addr + run_rel_start
+                            );
+                            true
+                        }
+                    }
+                }
+                RollbackRunAction::TearDown => true,
+            };
+            if teardown_run {
+                let run_rel_start = (cursor - piece_first_page) * page;
+                let byte_len = (upto - cursor) * page;
+                let slot_start = align_down_usize(run_rel_start, ALLOCATION_GRANULARITY);
+                let slot_end = align_up_usize(run_rel_start + byte_len, ALLOCATION_GRANULARITY)
+                    .unwrap_or(seg.end)
+                    .min(seg.end);
+                self.tear_down_rollback_range(alloc, aliases, done, slot_start..slot_end, true);
+                cursor = ((rel + slot_end) / page).min(end_page);
+            } else {
+                cursor = upto;
             }
-            cursor = upto;
+        }
+        if uncommitted_any {
+            aliases.clear_range((done.addr + seg.start) as u64, (done.addr + seg.end) as u64);
+        }
+    }
+
+    fn rollback_piece(&self, state: &mut VirtualMemoryState, done: &Piece) {
+        let Some(alloc) = state.allocations.get_mut(&done.alloc_base) else {
+            return;
+        };
+        let aliases = &mut state.page_mapping_aliases;
+        let views = mapped_now(alloc, done.addr - done.alloc_base, done.len);
+        if let Err(again) = self.set_views(done, &views) {
+            eprintln!(
+                "[nyxia-xmem] warn could not restore 0x{:x} after a refused change: {again}",
+                done.addr
+            );
+            // If `views` was non-empty, `set_views` called `map_physical_runs`, which may have
+            // left partial views on the host; tear the piece down best-effort so host and records
+            // stay fail-closed and consistent.
+            self.tear_down_rollback_range(alloc, aliases, done, 0..done.len, !views.is_empty());
+            return;
+        }
+        let mut cursor = 0usize;
+        for view in &views {
+            if cursor < view.va_offset {
+                self.reconcile_rollback_segment(
+                    alloc,
+                    aliases,
+                    done,
+                    cursor..view.va_offset,
+                    false,
+                );
+            }
+            let view_end = view.va_offset + view.len;
+            self.reconcile_rollback_segment(alloc, aliases, done, view.va_offset..view_end, true);
+            cursor = view_end;
+        }
+        if cursor < done.len {
+            self.reconcile_rollback_segment(alloc, aliases, done, cursor..done.len, false);
         }
     }
 
@@ -281,23 +426,13 @@ impl KernelContext {
             return Err(refusal);
         }
         // `guard.allocations` stays untouched until every host call succeeds, so rollback reads
-        // each piece's prior views and protections lazily only on failure.
+        // each piece's prior views and protections lazily only on failure and updates records for
+        // any pages that could not be restored or lost private contents.
         for (i, piece) in pieces.iter().enumerate() {
             if let Err(error) = self.set_views(piece, &piece.runs) {
                 // The failing piece may be partly changed, so it goes back too.
                 for done in pieces[..=i].iter().rev() {
-                    let Some(alloc) = guard.allocations.get(&done.alloc_base) else {
-                        continue;
-                    };
-                    let views = mapped_now(alloc, done.addr - done.alloc_base, done.len);
-                    if let Err(again) = self.set_views(done, &views) {
-                        eprintln!(
-                            "[nyxia-xmem] warn could not restore 0x{:x} after a refused change: {again}",
-                            done.addr
-                        );
-                    } else if !views.is_empty() {
-                        self.restore_protections(alloc, done);
-                    }
+                    self.rollback_piece(&mut guard, done);
                 }
                 let code = match error {
                     nyxia_os::OsError::Io(io) => io.raw_os_error().unwrap_or(0),

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use nyxia_hle::kernel::{KernelContext, VirtualRangePin};
+use nyxia_hle::kernel::{KernelContext, MEM_RELEASE, VirtualRangePin};
 use nyxia_hle::{KernelGuard, nyxia_guest_fn_ptr, register_gamecore_exports};
 use nyxia_os::{default_clock, default_memory};
 use nyxia_vfs::{LooseDirVfs, TitleVfs};
@@ -146,6 +146,42 @@ impl Title {
     fn is_mapped(&self, va: usize) -> bool {
         self.ctx.pin_virtual_range(va, PAGE).is_some()
     }
+
+    /// Reserve two adjacent 2-page reservations (`[low, low + 2*PAGE)` physical, followed by
+    /// `[low + 2*PAGE, low + 4*PAGE)` physical or regular), freeing any probe that does not land
+    /// side by side.
+    ///
+    /// First reserving and releasing a 4-page block carves a verified 4-page hole strictly below
+    /// the 40-bit guest VA ceiling so the second half cannot collide with the ceiling or a live
+    /// preceding reservation on downward-stepping allocators (64-bit Linux).
+    fn reserve_pair(&self, second_physical: bool, expect_msg: &str) -> usize {
+        (0..64)
+            .find_map(|_| {
+                let whole = self.reserve(0, 4);
+                assert!(
+                    self.ctx.virtual_free(whole, 0, MEM_RELEASE),
+                    "release 4-page probe reservation at {whole:#x}"
+                );
+                let low = self.reserve(whole, 2);
+                if low != whole {
+                    assert!(self.ctx.virtual_free(low, 0, MEM_RELEASE));
+                    return None;
+                }
+                let high = if second_physical {
+                    self.reserve(low + 2 * PAGE, 2)
+                } else {
+                    self.reserve_regular(low + 2 * PAGE, 2)
+                };
+                if high == low + 2 * PAGE {
+                    Some(low)
+                } else {
+                    assert!(self.ctx.virtual_free(high, 0, MEM_RELEASE));
+                    assert!(self.ctx.virtual_free(low, 0, MEM_RELEASE));
+                    None
+                }
+            })
+            .expect(expect_msg)
+    }
 }
 
 /// An owner of one import that lets it go when asked for the `on_call`th time.
@@ -241,13 +277,23 @@ fn a_short_host_pin_is_waited_for() {
 #[test]
 fn a_run_over_two_reservations_is_split_where_they_meet() {
     let title = title();
-    // Two reservations side by side. The address is only a wish, so ask until it is granted.
-    let low = (0..64)
-        .find_map(|_| {
-            let low = title.reserve(0, 2);
-            (title.reserve(low + 2 * PAGE, 2) == low + 2 * PAGE).then_some(low)
-        })
-        .expect("two reservations in a row");
+    let low = title.reserve_pair(true, "two reservations in a row");
+    assert_eq!(
+        title
+            .ctx
+            .query_virtual_allocation(low)
+            .expect("first reservation")
+            .allocation_base,
+        low
+    );
+    assert_eq!(
+        title
+            .ctx
+            .query_virtual_allocation(low + 2 * PAGE)
+            .expect("second reservation")
+            .allocation_base,
+        low + 2 * PAGE
+    );
     // SAFETY: four reserved pages in a row and four page numbers.
     let got = unsafe { (title.map)(low as *mut c_void, 4, title.pfns.as_ptr()) };
     assert_eq!(got as usize, low);
@@ -367,12 +413,26 @@ fn two_threads_mapping_overlapping_ranges_concurrently_stay_consistent() {
 #[test]
 fn a_range_spanning_physical_and_non_physical_reservations_changes_nothing() {
     let title = title();
-    let low = (0..64)
-        .find_map(|_| {
-            let low = title.reserve(0, 2);
-            (title.reserve_regular(low + 2 * PAGE, 2) == low + 2 * PAGE).then_some(low)
-        })
-        .expect("physical reservation followed by a regular reservation");
+    let low = title.reserve_pair(
+        false,
+        "physical reservation followed by a regular reservation",
+    );
+    assert_eq!(
+        title
+            .ctx
+            .query_virtual_allocation(low)
+            .expect("physical reservation")
+            .allocation_base,
+        low
+    );
+    assert_eq!(
+        title
+            .ctx
+            .query_virtual_allocation(low + 2 * PAGE)
+            .expect("regular reservation")
+            .allocation_base,
+        low + 2 * PAGE
+    );
     // SAFETY: two physical pages at `low` and two PFNs.
     let got = unsafe { (title.map)(low as *mut c_void, 2, title.pfns.as_ptr()) };
     assert_eq!(got as usize, low);

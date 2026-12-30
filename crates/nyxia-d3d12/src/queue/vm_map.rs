@@ -30,7 +30,7 @@ const UPDATE_PAGE_MAPPINGS_MAX_ATTEMPTS: usize = 100;
 /// Fast spin-yield attempts before falling back to short sleeps under scheduler contention.
 const UPDATE_PAGE_MAPPINGS_YIELD_ATTEMPTS: usize = 64;
 
-/// Wall-clock cap for the sleep backoff phase so a genuinely retained permanent pin still fails
+/// Wall-clock cap after the first pinned attempt so a genuinely retained permanent pin still fails
 /// closed promptly even on platforms with coarse sleep timer ticks.
 const UPDATE_PAGE_MAPPINGS_MAX_RETRY_WAIT: Duration = Duration::from_millis(50);
 
