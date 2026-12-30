@@ -943,7 +943,6 @@ impl LaunchSession {
         }
         let console_report = nyxia_hle::console_model::resolve_report(console_model);
         if title_path.is_some() {
-            nyxia_hle::console_model::set_configured_console_model(console_model);
             eprintln!(
                 "[nyxia-console] {}",
                 nyxia_hle::console_model::describe_model(console_report.model)

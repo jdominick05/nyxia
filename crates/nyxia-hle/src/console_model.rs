@@ -196,13 +196,6 @@ impl ConsoleModel {
     }
 }
 
-/// Process-wide configured model used for newly created sessions and detached calls when
-/// [`CONSOLE_MODEL_ENV`] is unset.
-///
-/// Written with `Ordering::Release` and read with `Ordering::Acquire` so configuration applied
-/// before launching a session thread is visible across weakly ordered architectures (ARM64).
-static CONFIGURED_MODEL: AtomicU8 = AtomicU8::new(ConsoleModel::SeriesX as u8);
-
 fn parse_env_value(raw: Option<&str>) -> (Option<ConsoleModel>, bool) {
     let Some(text) = raw else {
         return (None, false);
@@ -245,23 +238,10 @@ pub const fn resolve_console_model(
     }
 }
 
-/// Set the process-wide configured console model for subsequent title starts.
-///
-/// Running sessions keep the model snapshotted on their own [`KernelContext`].
-pub fn set_configured_console_model(model: ConsoleModel) {
-    CONFIGURED_MODEL.store(model.as_u8(), Ordering::Release);
-}
-
-/// Return the currently configured process-wide console model (ignoring [`CONSOLE_MODEL_ENV`]).
+/// Console model of a session that nobody has told another, and of calls outside any session.
 #[must_use]
-pub fn configured_console_model() -> ConsoleModel {
-    ConsoleModel::from_u8(CONFIGURED_MODEL.load(Ordering::Acquire))
-}
-
-/// Effective console model for new sessions and detached calls (`NYXIA_CONSOLE_MODEL` > config).
-#[must_use]
-pub fn effective_console_model() -> ConsoleModel {
-    resolve_console_model(configured_console_model(), env_override())
+pub fn default_console_model() -> ConsoleModel {
+    resolve_console_model(ConsoleModel::default(), env_override())
 }
 
 /// Resolve a [`ConsoleModelReport`] for `configured` with [`CONSOLE_MODEL_ENV`] precedence.
@@ -272,13 +252,13 @@ pub fn resolve_report(configured: ConsoleModel) -> ConsoleModelReport {
 }
 
 /// Console model active on the calling thread: the active [`KernelContext`]'s snapshotted model
-/// when inside a guest session, or [`effective_console_model`] for detached calls.
+/// when inside a guest session, or [`default_console_model`] for detached calls.
 #[must_use]
 pub fn active_console_model() -> ConsoleModel {
     if let Some(ctx) = KernelContext::current() {
         return ctx.console_model();
     }
-    effective_console_model()
+    default_console_model()
 }
 
 /// Memory answers for the calling thread's active console model.
@@ -315,7 +295,7 @@ pub(crate) fn asked(source: Source) {
         // Relaxed RMW on an independent monotonic dedup bitmask: atomic uniqueness of the
         // 0 -> 1 transition does not synchronize any other memory.
         let first = DETACHED_ASKED.fetch_or(bit, Ordering::Relaxed) & bit == 0;
-        (effective_console_model(), first)
+        (default_console_model(), first)
     };
     if first_time {
         let what = match source {

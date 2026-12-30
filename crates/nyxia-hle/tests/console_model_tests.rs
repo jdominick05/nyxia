@@ -106,7 +106,7 @@ fn default_console_model_matches_prior_fixed_answers_byte_for_byte() {
 
     let (_dir, ctx) = new_kernel("default-x");
     ctx.set_console_model(ConsoleModel::default());
-    let _guard = ctx.enter();
+    let _guard = KernelContext::enter(&ctx);
 
     let mut reg = ExportRegistry::new();
     register_kernel_exports(&mut reg);
@@ -188,7 +188,7 @@ fn series_s_changes_all_covered_calls_together_and_keeps_sessions_isolated() {
     };
 
     {
-        let _guard_s = ctx_s.enter();
+        let _guard_s = KernelContext::enter(&ctx_s);
 
         // Covered device type and analytics info calls all report Series S.
         assert_eq!(
@@ -235,7 +235,7 @@ fn series_s_changes_all_covered_calls_together_and_keeps_sessions_isolated() {
 
     // Sibling Series X session stays unaffected by the Series S session.
     {
-        let _guard_x = ctx_x.enter();
+        let _guard_x = KernelContext::enter(&ctx_x);
         assert_eq!(console_registry_value(&reg), Err(ERROR_FILE_NOT_FOUND));
         assert_eq!(win64_xsystem_get_device_type(), 7);
         assert_eq!(

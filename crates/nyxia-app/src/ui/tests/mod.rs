@@ -219,46 +219,55 @@ fn finalizing_a_cli_launch_keeps_the_answer_the_teardown_chose() {
 }
 
 #[test]
-fn changing_console_model_setting_renders_and_leaves_running_session_unchanged() {
+fn a_click_on_the_settings_page_chooses_the_console_model() {
     use crate::config::ConsoleModelSetting;
-    use nyxia_hle::console_model::ConsoleModel;
-    use nyxia_os::{default_clock, default_memory};
-    use nyxia_vfs::LooseDirVfs;
 
-    let base = std::env::temp_dir().join(format!(
-        "nyxia-ui-console-model-test-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(&base).expect("create temp vfs dir");
-    let vfs = std::sync::Arc::new(LooseDirVfs::open(&base).expect("open loose vfs"));
-    let running_kernel = nyxia_hle::KernelContext::new(
-        vfs,
-        std::sync::Arc::from(default_memory()),
-        std::sync::Arc::from(default_clock()),
-    );
-    running_kernel.set_console_model(ConsoleModel::SeriesX);
+    fn center_of(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| center_of(s, label)),
+            egui::Shape::Text(text) if text.galley.text() == label => {
+                Some(text.visual_bounding_rect().center())
+            }
+            _ => None,
+        }
+    }
 
     let mut app = NyxiaApp::new_showcase(Tab::Settings, ThemeId::EmeraldDark);
-    assert_eq!(app.config.console_model, ConsoleModelSetting::SeriesX);
     app.settings_section = super::SettingsSection::Graphics;
-    app.config.console_model = ConsoleModelSetting::SeriesS;
+    assert_eq!(app.config.console_model, ConsoleModelSetting::SeriesX);
 
     let ctx = egui::Context::default();
-    let raw = egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(
-            egui::Pos2::ZERO,
-            egui::Vec2::new(1120.0, 680.0),
-        )),
-        time: Some(0.0),
-        focused: true,
-        ..Default::default()
+    let mut time = 0.0;
+    let mut pass = |app: &mut NyxiaApp, events: Vec<egui::Event>| {
+        time += 0.1;
+        let raw = egui::RawInput {
+            // High enough for the whole page.
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(1120.0, 4000.0),
+            )),
+            time: Some(time),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_pass(raw, |c| app.render_ui(c));
+        out.textures_delta.clear();
+        out.shapes
     };
-    let mut out = ctx.run_pass(raw, |c| app.render_ui(c));
-    out.textures_delta.clear();
-    assert!(!out.shapes.is_empty());
-
-    // An already-running session retains the model it started with until the next launch.
-    assert_eq!(running_kernel.console_model(), ConsoleModel::SeriesX);
-    let _ = std::fs::remove_dir_all(&base);
+    pass(&mut app, Vec::new());
+    let at = pass(&mut app, Vec::new())
+        .iter()
+        .find_map(|clipped| center_of(&clipped.shape, "Xbox Series S"))
+        .expect("the choice is on the page");
+    let button = |pressed| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    pass(&mut app, vec![egui::Event::PointerMoved(at)]);
+    pass(&mut app, vec![button(true)]);
+    pass(&mut app, vec![button(false)]);
+    assert_eq!(app.config.console_model, ConsoleModelSetting::SeriesS);
 }

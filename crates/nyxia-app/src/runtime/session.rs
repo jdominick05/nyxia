@@ -1118,9 +1118,7 @@ where
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .console_model
-        .map_or_else(nyxia_hle::console_model::effective_console_model, |r| {
-            r.model
-        });
+        .map_or_else(nyxia_hle::console_model::default_console_model, |r| r.model);
     kernel.set_console_model(session_console_model);
     if !is_homebrew {
         push_log(

@@ -833,7 +833,7 @@ impl KernelContext {
             worker_fault_recovery: AtomicBool::new(false),
             shutdown_listeners: Mutex::new(Vec::new()),
             guest_affinity: crate::guest_cpu::Affinity::default(),
-            console_model: AtomicU8::new(crate::console_model::effective_console_model().as_u8()),
+            console_model: AtomicU8::new(crate::console_model::default_console_model().as_u8()),
             console_model_asked: AtomicU8::new(0),
         })
     }
