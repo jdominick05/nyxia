@@ -69,11 +69,42 @@ fn a_late_first_wait_ends_at_the_ceiling_after_the_present() {
     };
     let mut budget = Budget::default();
     assert_eq!(budget.until(&after(12), now), now + Duration::from_secs(3));
-    // Past the ceiling only the reserve is left.
+    // Past the ceiling nothing is waited for.
+    assert_eq!(budget.until(&after(20), now), now);
+}
+
+#[test]
+fn the_reserve_stays_within_the_ceiling_and_within_a_smaller_limit() {
+    let now = Instant::now();
+    let ms = Duration::from_millis;
+    let at = |presents, since_ms| Interval {
+        since_present: ms(since_ms),
+        ..interval(presents)
+    };
+    let mut budget = Budget::default();
+    // A first wait 14 s after the present has one second left, and nothing after it.
+    assert_eq!(budget.until(&at(1, 14_000), now), now + ms(1_000));
+    let then = now + ms(1_000);
+    assert_eq!(budget.until(&at(1, 15_000), then), then);
+    // A slice of the reserve ends at the ceiling.
+    assert_eq!(budget.until(&at(2, 6_000), now), now + ms(8_000));
     assert_eq!(
-        budget.until(&after(20), now),
-        now + Duration::from_millis(100)
+        budget.until(&at(2, 14_950), now + ms(8_950)),
+        now + ms(9_000)
     );
+    // A limit set below the default is the whole of the waiting.
+    let small = Interval {
+        limit: ms(250),
+        ..interval(3)
+    };
+    assert_eq!(budget.until(&small, now), now + ms(250));
+    assert_eq!(budget.until(&small, now + ms(250)), now + ms(250));
+    // A limit too large to add to a time ends at the ceiling.
+    let huge = Interval {
+        limit: ms(u64::MAX),
+        ..interval(4)
+    };
+    assert_eq!(budget.until(&huge, now), now + ms(15_000));
 }
 
 #[test]
@@ -409,7 +440,7 @@ fn session_revoke_cancels_queued_heavy_job_without_running_compile() {
             ran_clone.fetch_add(1, Ordering::SeqCst);
             Ok(())
         },
-        Some(Box::new(move || check_revoked.load(Ordering::Acquire))),
+        Some(Arc::new(move || check_revoked.load(Ordering::Acquire))),
     )
     .expect("queued thread");
 
@@ -475,7 +506,7 @@ fn session_revoked_before_worker_starts_cancels_queued_heavy_and_light_jobs() {
                 ran_bg.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             },
-            Some(Box::new(move || check.load(Ordering::Acquire))),
+            Some(Arc::new(move || check.load(Ordering::Acquire))),
         )
         .expect("compile thread");
         (job, ran, dropped)
@@ -672,6 +703,138 @@ fn finish_and_mark_left_out_serialize_under_job_state_without_stranding_compilin
     job_err_b.finish_for_test(0x4104, Err(GpuError::DeviceLost));
     job_err_b.mark_left_out_stale(0x4104, 43, None, &unknown);
     assert!(!stale::any());
+}
+
+#[test]
+fn a_failed_compile_has_had_its_last_say_before_the_pipeline_is_tried_again() {
+    const PIPELINE: u64 = 0x4301;
+    let _guard = lock();
+    stale::clear_all();
+    let failing = Arc::new(jobs::Job::new_for_test(45));
+    jobs::list_for_test((PIPELINE, None), &failing);
+    let (marked_tx, marked) = channel();
+    let retry = Arc::new(Mutex::new(None));
+    {
+        let retry_in_hook = Arc::clone(&retry);
+        let _hook = stale::install_handoff_hook(move || {
+            // The pipeline is tried again, and a dispatch of it left out, while the failed
+            // compile is still ending.
+            let marked_tx = marked_tx.clone();
+            let thread = std::thread::spawn(move || {
+                let (job, held) = held_job(PIPELINE, 45, false);
+                let unknown = Writes {
+                    ranges: Vec::new(),
+                    unknown: true,
+                };
+                job.mark_left_out_stale(PIPELINE, 45, None, &unknown);
+                marked_tx.send(()).ok();
+                (job, held)
+            });
+            // Long enough to get as far as it can.
+            marked.recv_timeout(Duration::from_millis(300)).ok();
+            *retry_in_hook.lock().unwrap() = Some(thread);
+        });
+        failing.finish_for_test(PIPELINE, Err(GpuError::DeviceLost));
+    }
+    let thread = retry.lock().unwrap().take().expect("the hook ran");
+    let (job, held) = thread.join().expect("retried");
+    assert!(!Arc::ptr_eq(&job, &failing), "a new compile");
+    assert!(
+        stale::is_compiling(PIPELINE),
+        "what the retry left out is still noted"
+    );
+    held.release.send(()).unwrap();
+    drain(45);
+    stale::clear_all();
+}
+
+/// Held compiles on every thread there is for small ones, all of them running.
+fn all_small_threads_busy(key: u64, device: u64) -> Vec<(Arc<jobs::Job>, Held)> {
+    let (threads, _) = admission::compile_threads();
+    let held: Vec<_> = (0..threads as u64)
+        .map(|i| held_job(key + i, device, false))
+        .collect();
+    for (_, held) in &held {
+        held.entered.recv_timeout(SOON).expect("running");
+    }
+    held
+}
+
+#[test]
+fn a_compile_without_a_thread_waits_in_the_queue_and_is_not_compiling() {
+    let _guard = lock();
+    let busy = all_small_threads_busy(0x4400, 46);
+    let compiles = || super::pipeline_wait_snapshot().background_compiles;
+    let before = compiles();
+    let (queued, next) = held_job(0x44F0, 46, false);
+    let (other, gone) = held_job(0x44F1, 47, false);
+    assert!(
+        next.entered
+            .recv_timeout(Duration::from_millis(300))
+            .is_err(),
+        "no thread for it yet"
+    );
+    assert_eq!(queued.age(), Duration::ZERO);
+    assert_eq!(compiles(), before);
+    // Closing a device does not wait for a thread for what it has queued.
+    drain(47);
+    assert_eq!(other.result(), Some(Err(super::COMPILING)));
+    assert_eq!(gone.ran.load(Ordering::SeqCst), 0);
+
+    busy[0].1.release.send(()).unwrap();
+    next.entered.recv_timeout(SOON).expect("the free thread");
+    assert_eq!(compiles(), before + 1);
+    for (_, held) in &busy[1..] {
+        held.release.send(()).unwrap();
+    }
+    next.release.send(()).unwrap();
+    drain(46);
+}
+
+#[test]
+fn a_compile_that_is_waited_for_goes_ahead_of_those_nobody_waits_for() {
+    let _guard = lock();
+    let busy = all_small_threads_busy(0x4500, 48);
+    let (_unawaited, first) = held_job(0x45F0, 48, false);
+    let (awaited, second) = held_job(0x45F1, 48, false);
+    std::thread::scope(|scope| {
+        // Bounded, so that a failure ends the test.
+        let from = Instant::now();
+        let awaited_here = &awaited;
+        let waiter =
+            scope.spawn(move || awaited_here.wait_unless_stalled(SOON * 2, move || from.elapsed()));
+        let started = Instant::now();
+        while !awaited.is_wanted() {
+            assert!(started.elapsed() < SOON);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        busy[0].1.release.send(()).unwrap();
+        second
+            .entered
+            .recv_timeout(SOON)
+            .expect("the one waited for");
+        assert!(first.entered.try_recv().is_err(), "queued before it");
+        second.release.send(()).unwrap();
+        assert_eq!(waiter.join().unwrap(), Waited::Ready(Ok(())));
+    });
+    first.release.send(()).unwrap();
+    for (_, held) in &busy[1..] {
+        held.release.send(()).unwrap();
+    }
+    drain(48);
+}
+
+#[test]
+fn compile_threads_are_bounded_by_cores_and_memory() {
+    let gib = |g: u64| g << 30;
+    let threads = admission::compile_threads_for;
+    assert_eq!(threads(16, Some(gib(64))), (24, 8));
+    assert_eq!(threads(64, Some(gib(128))), (24, 8));
+    assert_eq!(threads(16, Some(gib(32))), (12, 4));
+    assert_eq!(threads(16, Some(gib(16))), (6, 2));
+    assert_eq!(threads(16, None), (14, 2));
+    assert_eq!(threads(4, Some(gib(64))), (7, 1));
+    assert_eq!(threads(1, None), (3, 1));
 }
 
 #[test]

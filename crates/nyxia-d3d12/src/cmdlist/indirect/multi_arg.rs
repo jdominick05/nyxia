@@ -63,6 +63,34 @@ fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
     ]))
 }
 
+/// Why a multi-argument signature cannot be expanded, whatever pipeline is bound.
+pub(super) fn refusal(
+    terminal: IndirectArgumentDesc,
+    arg_inner: &ResourceInner,
+    max_command_count: u32,
+    required_span: u64,
+) -> Option<&'static str> {
+    if !matches!(
+        terminal,
+        IndirectArgumentDesc::Draw
+            | IndirectArgumentDesc::DrawIndexed
+            | IndirectArgumentDesc::Dispatch
+            | IndirectArgumentDesc::DispatchMesh
+    ) && !is_xbox_ext_compute_dispatch(terminal)
+    {
+        return Some("unsupported_terminal");
+    }
+    if !arg_inner.memory_class.is_host_visible() {
+        return Some("multi_arg_gpu_only_buffer");
+    }
+    if max_command_count > MAX_MULTI_ARG_EXPAND_COMMANDS
+        || required_span > MAX_MULTI_ARG_SNAPSHOT_BYTES
+    {
+        return Some("multi_arg_too_large");
+    }
+    None
+}
+
 /// CPU-side expansion for multi-argument (state-changing) command signatures when no count buffer
 /// is present and the argument buffer has host-visible CPU-readable backing.
 #[allow(clippy::too_many_arguments)]
@@ -74,47 +102,12 @@ pub(super) fn execute_multi_arg_cpu_expanded(
     action_kind: ExecuteIndirectActionKind,
     byte_stride: u32,
     max_command_count: u32,
-    arg_inner: &Arc<ResourceInner>,
     arg_buf_id: BufferId,
     arg_host_off: u64,
     required_span: u64,
 ) {
     let is_compute = matches!(terminal, IndirectArgumentDesc::Dispatch)
         || is_xbox_ext_compute_dispatch(terminal);
-    if !matches!(
-        terminal,
-        IndirectArgumentDesc::Draw
-            | IndirectArgumentDesc::DrawIndexed
-            | IndirectArgumentDesc::Dispatch
-            | IndirectArgumentDesc::DispatchMesh
-    ) && !is_xbox_ext_compute_dispatch(terminal)
-    {
-        reject_indirect(
-            action_kind,
-            "unsupported_terminal",
-            max_command_count,
-            false,
-        );
-        return;
-    }
-
-    if !arg_inner.memory_class.is_host_visible() {
-        reject_indirect(
-            action_kind,
-            "multi_arg_gpu_only_buffer",
-            max_command_count,
-            false,
-        );
-        return;
-    }
-
-    if max_command_count > MAX_MULTI_ARG_EXPAND_COMMANDS
-        || required_span > MAX_MULTI_ARG_SNAPSHOT_BYTES
-    {
-        reject_indirect(action_kind, "multi_arg_too_large", max_command_count, false);
-        return;
-    }
-
     // When a multi-arg signature updates root descriptors per command, guarded-mutating PSB
     // pipelines defer the unclamped-UMA check to each expanded command (after its indirect root
     // descriptors are bound via `cmd_set_*_root_*_view`). Unguarded PSB bitcasts and signatures

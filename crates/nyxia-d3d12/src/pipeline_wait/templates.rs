@@ -8,6 +8,7 @@ use gantry_host_api::pipeline::PrimitiveTopology;
 use gantry_host_api::{GpuError, GpuResult, GraphicsPipelineId, HostGpu};
 
 use super::jobs::{self, Job, Key, Request, Waited};
+use super::queue::HostRevoked;
 use super::{COMPILING, Interval, interval, note_left_out};
 use crate::host_handle::{DeferredHostHandleReaper, OwnedComputePipeline, OwnedGraphicsPipeline};
 use crate::mesh_compute_templates::{ComputePipelineTemplate, MeshPipelineTemplate};
@@ -30,9 +31,9 @@ fn request(
     }
 }
 
-fn revoke_check(host: &Arc<dyn HostGpu>) -> Option<Box<dyn Fn() -> bool + Send>> {
+fn revoke_check(host: &Arc<dyn HostGpu>) -> Option<HostRevoked> {
     let host = Arc::clone(host);
-    Some(Box::new(move || {
+    Some(Arc::new(move || {
         crate::session_host::refused_by_closed_session(&*host, &GpuError::DeviceLost)
     }))
 }

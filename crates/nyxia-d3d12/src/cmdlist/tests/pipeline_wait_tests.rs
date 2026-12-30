@@ -970,13 +970,13 @@ fn two_lists_waiting_on_the_same_compute_pipeline_share_one_compile() {
         cmd_set_pipeline_state(list1.as_void_ptr(), pso.as_void_ptr());
         cmd_set_pipeline_state(list2.as_void_ptr(), pso.as_void_ptr());
     }
+    release.send(()).unwrap();
+    until(|| template.is_materialized());
     assert_eq!(
         pipeline_wait::pipeline_wait_snapshot().background_compiles,
         bg_before + 1,
         "both lists must coalesce onto the single compile job"
     );
-    release.send(()).unwrap();
-    until(|| template.is_materialized());
     // SAFETY: live command lists.
     unsafe {
         super::draws::cmd_dispatch(list1.as_void_ptr(), 1, 1, 1);
@@ -2210,4 +2210,146 @@ fn revoking_session_host_cancels_queued_compile_and_clears_stale_without_waiting
     pipeline_wait::drain(list.state.deferred_host_handle_reaper.id());
     assert!(other_session.shutdown_quiesce(false));
     assert!(!pipeline_wait::anything_stale());
+}
+
+#[test]
+fn a_bind_waits_for_nothing_of_the_pipeline_it_replaces() {
+    let _limited = Limited::instant(5_800_000);
+    let host: Arc<dyn HostGpu> = Arc::new(ReplayTestHost::new());
+    let rs = empty_root_signature(&host);
+    let outgoing = deferred_graphics_pso(&host, rs, 187);
+    let incoming = deferred_graphics_pso(&host, rs, 188);
+    let compute = deferred_compute_pso(&host, rs, 189);
+    let (
+        PipelineKind::Graphics(outgoing_template),
+        PipelineKind::Graphics(incoming_template),
+        PipelineKind::Compute(compute_template),
+    ) = (
+        &outgoing.state.kind,
+        &incoming.state.kind,
+        &compute.state.kind,
+    )
+    else {
+        panic!("two graphics pipelines and a compute one");
+    };
+    let reaper = Arc::new(DeferredHostHandleReaper::new_detached());
+    let ready = |template: &Arc<crate::pipeline::GraphicsPipelineTemplate>, topology| {
+        template
+            .get_or_create_owned(&host, &reaper, topology)
+            .expect("compiles");
+    };
+    ready(outgoing_template, PrimitiveTopology::TriangleList);
+    ready(incoming_template, PrimitiveTopology::TriangleList);
+    ready(incoming_template, PrimitiveTopology::TriangleStrip);
+    compute_template
+        .get_or_create_owned(&host, &reaper)
+        .expect("compiles");
+    // Only the outgoing pipeline's strip variant is still compiling.
+    let release = hold(
+        (
+            outgoing_template.id(),
+            Some(PrimitiveTopology::TriangleStrip),
+        ),
+        || {},
+    );
+
+    let list = new_origin_test_list(&host, D3D12_COMMAND_LIST_TYPE_DIRECT, true);
+    let cp = list.as_void_ptr();
+    // SAFETY: a live list and pipelines.
+    unsafe {
+        cmd_set_pipeline_state(cp, outgoing.as_void_ptr());
+        // The dispatch ends the graphics segment; the bind below starts the next one.
+        cmd_set_pipeline_state(cp, compute.as_void_ptr());
+        super::draws::cmd_dispatch(cp, 1, 1, 1);
+        cmd_ia_set_primitive_topology(cp, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    }
+    // The held job is counted by the stage it was started with, so both counts.
+    let left_out = || {
+        let snapshot = pipeline_wait::pipeline_wait_snapshot();
+        snapshot.left_out_graphics + snapshot.left_out_compute
+    };
+    let before = left_out();
+    // SAFETY: as above.
+    unsafe { cmd_set_pipeline_state(cp, incoming.as_void_ptr()) };
+    assert_eq!(
+        left_out(),
+        before,
+        "the replaced pipeline was not waited for"
+    );
+    {
+        let rec = list.state.recording.lock().unwrap();
+        assert!(rec.unavailable_graphics_pso.is_none());
+        assert!(rec.last_error.is_none());
+    }
+    // SAFETY: as above.
+    assert_eq!(unsafe { cmd_close(cp) }, S_OK);
+    release.send(()).unwrap();
+}
+
+#[test]
+fn an_indirect_call_that_is_refused_anyway_waits_for_no_pipeline() {
+    let _limited = Limited::instant(5_900_000);
+    let host: Arc<dyn HostGpu> = Arc::new(IndirectRecordingHost::new());
+    let device = create_device(Arc::clone(&host));
+    let tracker = UploadTracker::default();
+    let (args, _) = make_buffer_res(&host, 64, MemoryClass::Device, true, 0x7300_0000, &tracker);
+    let single = make_cmdsig(
+        &device,
+        12,
+        &[arg_simple(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH)],
+        std::ptr::null_mut(),
+    );
+    let params = vec![RootParamMeta::Uav {
+        shader_register: 0,
+        register_space: 0,
+    }];
+    let rs_id = host
+        .create_root_signature(&RootSignatureDesc::new(&[RootParameter::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }]))
+        .expect("uav rs");
+    let rs = new_root_signature(Arc::clone(&host), rs_id, params, Vec::new());
+    // Expanded on the CPU, which cannot read this buffer.
+    let multi = make_cmdsig(
+        &device,
+        20,
+        &[
+            D3D12_INDIRECT_ARGUMENT_DESC {
+                ty: D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW,
+                data: D3D12_INDIRECT_ARGUMENT_UNION {
+                    unordered_access_view: D3D12_INDIRECT_ARGUMENT_ROOT_DESCRIPTOR {
+                        root_parameter_index: 0,
+                    },
+                },
+            },
+            arg_simple(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH),
+        ],
+        rs.as_void_ptr(),
+    );
+
+    for (marker, signature, offset) in [(190, single, 2), (191, multi, 0)] {
+        let (pso, _template, release) = held_compute(&host, marker);
+        let list = new_origin_test_list(&host, D3D12_COMMAND_LIST_TYPE_COMPUTE, true);
+        let cp = list.as_void_ptr();
+        // SAFETY: a live list, pipeline, signature and buffer.
+        unsafe {
+            cmd_set_pipeline_state(cp, pso.as_void_ptr());
+            ((*list.vtbl).execute_indirect)(
+                cp,
+                signature,
+                1,
+                args.as_void_ptr(),
+                offset,
+                std::ptr::null_mut(),
+                0,
+            );
+        }
+        assert_eq!(compute_reason(&list), Some("compiling"), "not waited for");
+        assert!(
+            !pipeline_wait::anything_stale(),
+            "nothing it would have written is noted"
+        );
+        release.send(()).unwrap();
+    }
 }

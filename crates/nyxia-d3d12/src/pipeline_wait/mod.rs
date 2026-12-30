@@ -5,16 +5,18 @@
 //! it waits with a limit. Past the limit the work of that pipeline is left out, counted and named
 //! in the skip log, the compile goes on, and the pipeline is used from the next time it is bound
 //! after it is ready. Large compiles run side by side ([`admission`]).
+//! No more than so many compile threads exist; what has none yet waits in a queue ([`queue`]).
 //!
 //! - Every bind's wait after the last present shares one limit, [`DEFAULT_LIMIT`] from the first
-//!   of them; past it each further pipeline gets [`GRACE`], at most [`RESERVE`] in all. A
-//!   pipeline once given up on is not waited for again.
+//!   of them; past it each further pipeline gets [`GRACE`], at most [`RESERVE`] in all. A limit
+//!   set below the default has no such reserve. A pipeline once given up on is not waited for
+//!   again.
 //! - A compute dispatch is waited for until the title has gone [`CEILING`] without a present,
 //!   whatever it writes. It may be the only one of its kind, a buffer filled once and read for
 //!   minutes; nothing tells that before it has run, and it cannot be run later, when its
 //!   constants, descriptors and resources have moved on. While other threads present, the wait
-//!   goes on; only a compile that long on the presenting thread loses the dispatch. No wait
-//!   holds presents for longer, so the longest interval is [`CEILING`] and [`RESERVE`], 17 s.
+//!   goes on; only a compile that long on the presenting thread loses the dispatch. No wait,
+//!   of either kind, goes past [`CEILING`] after the last present.
 //! - What a left-out dispatch would have written is stale, so an `ExecuteIndirect` that reads
 //!   there is left out as well ([`stale`]).
 //! - Everything before the first present, and a run with the limit off, is compiled where it is
@@ -27,6 +29,7 @@
 mod admission;
 mod budget;
 mod jobs;
+mod queue;
 mod stale;
 mod templates;
 
@@ -99,15 +102,15 @@ pub const PIPELINE_WAIT_ENV: &str = "NYXIA_PIPELINE_WAIT_MS";
 /// Default shared bind-wait budget per present interval from its first wait: long enough for
 /// ordinary compiles to finish in-frame while leaving headroom below [`CEILING`].
 const DEFAULT_LIMIT: Duration = Duration::from_secs(8);
-/// Half of a ~30 s frame watchdog with headroom for the rest of the frame and [`RESERVE`]; no
-/// bind or compute dispatch wait holds presents longer than `CEILING + RESERVE` (17 s).
+/// Half of a ~30 s frame watchdog with headroom for the rest of the frame: no bind or compute
+/// dispatch wait goes past it.
 #[cfg_attr(test, allow(dead_code))]
 const CEILING: Duration = Duration::from_secs(15);
 /// Per-pipeline wait slice once the interval limit is spent, so fast late-arriving compiles can
 /// still finish in the same interval without stalling it.
 const GRACE: Duration = Duration::from_millis(100);
-/// Total cap across all [`GRACE`] slices in one present interval, keeping the worst interval
-/// bounded at `CEILING + RESERVE` (17 s).
+/// Total cap across all [`GRACE`] slices in one present interval; the slices end at [`CEILING`]
+/// like every wait.
 const RESERVE: Duration = Duration::from_secs(2);
 
 /// Free physical RAM (and on Windows, free commit) that no additional concurrent large compile
@@ -137,6 +140,17 @@ const RAM_CAP_16_GIB: usize = 2;
 const RAM_CAP_36_GIB: usize = 4;
 const RAM_CAP_64_GIB: usize = 8;
 const UNKNOWN_RAM_CAP: usize = 2;
+
+/// Most compile threads, small and large compiles together: each may hold a whole translation,
+/// and a title can ask for hundreds of pipelines in one frame.
+const MAX_COMPILE_THREADS: usize = 32;
+/// Fewest on a machine with one or two cores, so that a waited-for compile has a thread beside
+/// long ones.
+const MIN_COMPILE_THREADS: usize = 4;
+/// Caps for small machines and for one whose memory cannot be probed.
+const THREADS_16_GIB: usize = 8;
+const THREADS_36_GIB: usize = 16;
+const THREADS_UNKNOWN_RAM: usize = 16;
 
 /// Per-thread stack size for `nyxia-pso-compile` workers: the translator recurses as deeply as
 /// the offline warm workers allow for.
@@ -250,10 +264,6 @@ static COUNTERS: Counters = Counters {
 /// list only skipped stale `ExecuteIndirect` calls and has no skip-ledger rows.
 static ANY_GAP: AtomicBool = AtomicBool::new(false);
 
-/// Bumped (`AcqRel`) when any `SessionHostGpu` is revoked so queued compile workers wake up,
-/// check whether their own host is revoked, and cancel without blocking shutdown.
-static SESSION_REVOKES: AtomicU64 = AtomicU64::new(0);
-
 /// Whether any work in this process was left out because a pipeline was compiling or stale.
 pub(crate) fn any_gap() -> bool {
     ANY_GAP.load(Ordering::Acquire)
@@ -264,12 +274,11 @@ pub(crate) fn mark_any_gap() {
     ANY_GAP.store(true, Ordering::Release);
 }
 
-/// A `SessionHostGpu` was revoked: wake queued large compiles so any belonging to the revoked
-/// session cancel promptly and release their template/host/reaper references, and remove stale
-/// entries belonging to the revoked session without waiting for running compiles.
+/// A `SessionHostGpu` was revoked: end the queued compiles that belong to it, which releases
+/// their template/host/reaper references, and remove its stale entries, without waiting for
+/// running compiles.
 pub(crate) fn note_session_revoked() {
-    SESSION_REVOKES.fetch_add(1, Ordering::AcqRel);
-    admission::wake();
+    jobs::cancel_revoked();
     // Full `SeqCst` fence between `RevocableHost::revoke` (already published before this call)
     // and `stale::clear_revoked_sessions`'s read of `ENTRIES`/`STALE`. Paired with the `SeqCst`
     // fence in `wait_for_compute` between `mark_left_out_stale` and `refused_by_closed_session`:
@@ -277,10 +286,6 @@ pub(crate) fn note_session_revoked() {
     // ARM64 so a revoked session cannot strand a stale entry.
     fence(Ordering::SeqCst);
     stale::clear_revoked_sessions();
-}
-
-pub(super) fn session_revokes() -> u64 {
-    SESSION_REVOKES.load(Ordering::Acquire)
 }
 
 /// Cancel queued compiles for `device`, wait for its running compiles to finish and release

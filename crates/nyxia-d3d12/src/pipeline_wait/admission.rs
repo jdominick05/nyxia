@@ -1,15 +1,18 @@
-//! Which large compiles run side by side: as many as cores and free memory allow, in the order
-//! they were asked for. One that runs alone always starts.
+//! Which large compiles run side by side: as many as cores and free memory allow. One that runs
+//! alone always starts. Which of the queued ones takes a free turn is [`super::queue`]'s choice.
 
 use std::collections::{HashMap, VecDeque};
+#[cfg(not(test))]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Instant;
 
 use super::{
-    FLOOR_BYTES, MAX_PARALLEL_HEAVY, MIN_PARALLEL_HEAVY, PER_COMPILE_BYTES, RAM_CAP_16_GIB,
-    RAM_CAP_36_GIB, RAM_CAP_64_GIB, RAM_TIER_16_GIB, RAM_TIER_36_GIB, RAM_TIER_64_GIB,
-    RESERVED_TITLE_CORES, SAMPLE_INTERVAL, UNKNOWN_RAM_CAP,
+    FLOOR_BYTES, MAX_COMPILE_THREADS, MAX_PARALLEL_HEAVY, MIN_COMPILE_THREADS, MIN_PARALLEL_HEAVY,
+    PER_COMPILE_BYTES, RAM_CAP_16_GIB, RAM_CAP_36_GIB, RAM_CAP_64_GIB, RAM_TIER_16_GIB,
+    RAM_TIER_36_GIB, RAM_TIER_64_GIB, RESERVED_TITLE_CORES, SAMPLE_INTERVAL, THREADS_16_GIB,
+    THREADS_36_GIB, THREADS_UNKNOWN_RAM, UNKNOWN_RAM_CAP,
 };
 
 /// Concurrency cap for large compiles given `cores` logical CPUs and optional total RAM.
@@ -30,6 +33,40 @@ pub(super) fn compile_cap_for(cores: usize, total_ram_bytes: Option<u64>) -> usi
         None => UNKNOWN_RAM_CAP,
     };
     by_cores.min(by_ram).max(MIN_PARALLEL_HEAVY)
+}
+
+/// Compile threads for `cores` logical CPUs and optional total RAM, as
+/// `(for small compiles, for large ones)`: together at most [`MAX_COMPILE_THREADS`], and as many
+/// for large ones as may run at once.
+pub(super) fn compile_threads_for(cores: usize, total_ram_bytes: Option<u64>) -> (usize, usize) {
+    let by_ram = match total_ram_bytes {
+        Some(bytes) if bytes <= RAM_TIER_16_GIB => THREADS_16_GIB,
+        Some(bytes) if bytes <= RAM_TIER_36_GIB => THREADS_36_GIB,
+        Some(_) => MAX_COMPILE_THREADS,
+        None => THREADS_UNKNOWN_RAM,
+    };
+    let all = cores
+        .saturating_mul(2)
+        .clamp(MIN_COMPILE_THREADS, MAX_COMPILE_THREADS)
+        .min(by_ram);
+    let large = compile_cap_for(cores, total_ram_bytes).min(all - 1);
+    (all - large, large)
+}
+
+#[cfg(not(test))]
+pub(super) fn compile_threads() -> (usize, usize) {
+    static THREADS: OnceLock<(usize, usize)> = OnceLock::new();
+    *THREADS.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        let total_ram = crate::pipeline_prewarm::probe_system_memory().map(|m| m.total_phys_bytes);
+        compile_threads_for(cores, total_ram)
+    })
+}
+
+/// Tests do not depend on the CI runner's core count or installed RAM.
+#[cfg(test)]
+pub(super) fn compile_threads() -> (usize, usize) {
+    compile_threads_for(8, Some(RAM_TIER_64_GIB))
 }
 
 #[cfg(not(test))]

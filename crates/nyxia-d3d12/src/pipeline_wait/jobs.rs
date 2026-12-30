@@ -1,19 +1,16 @@
 //! Compiles that run on their own threads, so that the thread that needs one can stop waiting.
 
-use std::cell::Cell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use gantry_host_api::pipeline::PrimitiveTopology;
 use gantry_host_api::{GpuError, GpuResult, HostGpu};
 
 use super::budget::BUDGET;
-use super::{
-    COMPILE_STACK_BYTES, COMPILING, COUNTERS, Interval, REPORTED_SLOW_COMPILE, admission,
-    session_revokes, stale,
-};
+use super::queue::{self, HostRevoked, Queued};
+use super::{COMPILING, COUNTERS, Interval, REPORTED_SLOW_COMPILE, admission, stale};
 
 /// A template's monotonic identity, and the variant of it where it has several.
 pub(crate) type Key = (u64, Option<PrimitiveTopology>);
@@ -37,7 +34,10 @@ struct State {
 pub(crate) struct Job {
     state: Mutex<State>,
     done: Condvar,
-    started: Instant,
+    /// When the compile began; unset while it waits for a thread.
+    began: OnceLock<Instant>,
+    /// Threads waiting for it now.
+    waiters: AtomicUsize,
     stage: &'static str,
     digest: [u8; 32],
     device: u64,
@@ -55,10 +55,12 @@ pub(crate) struct Request {
     pub(crate) heavy: bool,
 }
 
-/// Whether any background compile has been started in this process (`Acquire` paired with
-/// `Release` in [`start_with_revoke_check`]). Lets `Dispatch` skip locking when none ever ran.
+static ANY_JOB: AtomicBool = AtomicBool::new(false);
+
+/// Whether any background compile has been asked for in this process (`Acquire` paired with
+/// `Release` in [`start_with_revoke_check`]). Lets `Dispatch` skip locking when none ever was.
 pub(crate) fn any_background_compile() -> bool {
-    COUNTERS.background_compiles.load(Ordering::Acquire) != 0
+    ANY_JOB.load(Ordering::Acquire)
 }
 
 impl Job {
@@ -86,8 +88,9 @@ impl Job {
             .result
     }
 
+    /// How long the compile has run; nothing while it waits for a thread.
     pub(crate) fn age(&self) -> Duration {
-        self.started.elapsed()
+        self.began.get().map_or(Duration::ZERO, Instant::elapsed)
     }
 
     fn wait_until<'a>(
@@ -116,6 +119,7 @@ impl Job {
             return state.result;
         }
         drop(state);
+        let _wanted = self.wanted();
         let from = Instant::now();
         let until = BUDGET
             .lock()
@@ -170,6 +174,7 @@ impl Job {
         if state.given_up {
             return Waited::Left { first: false };
         }
+        let _wanted = self.wanted();
         let _cost = crate::frame_cost::scope(crate::frame_cost::Category::PipelineWait);
         while state.result.is_none() {
             let left = ceiling.saturating_sub(since_present());
@@ -233,15 +238,7 @@ impl Job {
 
     #[cfg(test)]
     pub(super) fn new_for_test(device: u64) -> Self {
-        Self {
-            state: Mutex::new(State::default()),
-            done: Condvar::new(),
-            started: Instant::now(),
-            stage: "compute",
-            digest: [0; 32],
-            device,
-            cancelled: AtomicBool::new(false),
-        }
+        Self::new("compute", [0; 32], device)
     }
 
     #[cfg(test)]
@@ -254,12 +251,7 @@ impl Job {
         self.state.try_lock().is_err()
     }
 
-    fn finish(&self, key: Key, result: GpuResult<()>, free_drop_mib: Option<u64>) {
-        // Remove from `JOBS` before locking `self.state`, keeping `JOBS` unnested with
-        // `self.state` and `STALE`.
-        if let Some(all) = jobs().as_mut() {
-            all.remove(&key);
-        }
+    pub(super) fn finish(&self, key: Key, result: GpuResult<()>, free_drop_mib: Option<u64>) {
         // Publish `state.result` and transition `STALE` under the same `self.state` mutex as
         // `begin_wait_stale` and `mark_left_out_stale` (see `mark_left_out_stale` for the proof).
         let given_up = {
@@ -268,6 +260,16 @@ impl Job {
             stale::compiled(key.0, result.is_ok());
             state.given_up
         };
+        // Only now may `start` see another compile of the same pipeline: `STALE` knows the
+        // pipeline, not the compile, so this one must have said its last there before. `JOBS` is
+        // not taken under `self.state`, which `start` takes under `JOBS`.
+        if let Some(all) = jobs().as_mut()
+            && all
+                .get(&key)
+                .is_some_and(|job| std::ptr::eq(Arc::as_ptr(job), self))
+        {
+            all.remove(&key);
+        }
         self.done.notify_all();
         let slow = free_drop_mib.is_some() && self.age() >= REPORTED_SLOW_COMPILE;
         if given_up || slow {
@@ -282,71 +284,66 @@ impl Job {
         }
     }
 
-    fn run(
-        &self,
-        key: Key,
-        heavy: bool,
-        compile: impl FnOnce() -> GpuResult<()>,
-        host_revoked: Option<Box<dyn Fn() -> bool + Send>>,
-    ) {
-        let admitted = {
-            // Start with `None` so the first check always snapshots `session_revokes()` and
-            // consults `host_revoked`, catching revocations that happened before this worker
-            // thread started executing `run`.
-            let last_revoke = Cell::new(None::<u64>);
-            let revoked = Cell::new(false);
-            let cancelled = || {
-                if self.cancelled.load(Ordering::Acquire) || revoked.get() {
-                    return true;
-                }
-                let Some(check) = host_revoked.as_deref() else {
-                    return false;
-                };
-                let current = session_revokes();
-                if last_revoke.get() != Some(current) {
-                    last_revoke.set(Some(current));
-                    if check() {
-                        revoked.set(true);
-                        return true;
-                    }
-                }
-                false
-            };
-            if heavy {
-                match admission::enter(cancelled) {
-                    Some(slot) => Ok(Some(slot)),
-                    None => Err(if revoked.get() {
-                        GpuError::DeviceLost
-                    } else {
-                        COMPILING
-                    }),
-                }
-            } else if cancelled() {
-                Err(if revoked.get() {
-                    GpuError::DeviceLost
-                } else {
-                    COMPILING
-                })
-            } else {
-                Ok(None)
-            }
-        };
+    /// Compile `queued` on this thread, unless its device or its host has gone meanwhile.
+    pub(super) fn run(queued: Queued, slot: Option<admission::Slot>) {
+        let job = Arc::clone(&queued.job);
+        if queued.host_revoked.as_ref().is_some_and(|check| check()) {
+            drop(slot);
+            return queued.refuse(GpuError::DeviceLost);
+        }
+        if job.cancelled.load(Ordering::Acquire) {
+            drop(slot);
+            return queued.refuse(COMPILING);
+        }
+        let Queued {
+            key,
+            compile,
+            host_revoked,
+            ..
+        } = queued;
         drop(host_revoked);
-        let slot = match admitted {
-            Ok(slot) => slot,
-            Err(err) => {
-                // Drop template/host/reaper captures before waking `drain`.
-                drop(compile);
-                return self.finish(key, Err(err), None);
-            }
-        };
+        // Set once: a job leaves the queue once.
+        let _ = job.began.set(Instant::now());
+        COUNTERS.background_compiles.fetch_add(1, Ordering::Relaxed);
         let result =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(compile)).unwrap_or(Err(
                 GpuError::InvalidArgument("pipeline materialization panicked"),
             ));
         let drop_mib = slot.as_ref().map(admission::Slot::free_drop_mib);
         drop(slot);
-        self.finish(key, result, drop_mib);
+        job.finish(key, result, drop_mib);
+    }
+
+    fn new(stage: &'static str, digest: [u8; 32], device: u64) -> Self {
+        Self {
+            state: Mutex::new(State::default()),
+            done: Condvar::new(),
+            began: OnceLock::new(),
+            waiters: AtomicUsize::new(0),
+            stage,
+            digest,
+            device,
+            cancelled: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether a thread waits for this compile now.
+    pub(super) fn is_wanted(&self) -> bool {
+        self.waiters.load(Ordering::Acquire) != 0
+    }
+
+    fn wanted(&self) -> Wanted<'_> {
+        self.waiters.fetch_add(1, Ordering::Release);
+        Wanted(&self.waiters)
+    }
+}
+
+/// A thread waits for the job until this is dropped.
+struct Wanted<'a>(&'a AtomicUsize);
+
+impl Drop for Wanted<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -356,7 +353,7 @@ fn jobs() -> MutexGuard<'static, Option<HashMap<Key, Arc<Job>>>> {
     JOBS.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// The compile under the request's key, started now if none is under way. `None` when no thread
+/// The compile under the request's key, queued now if none is under way. `None` when no thread
 /// could be started: the caller then compiles itself.
 #[cfg(test)]
 pub(crate) fn start(
@@ -366,12 +363,12 @@ pub(crate) fn start(
     start_with_revoke_check(request, compile, None)
 }
 
-/// Start (or join) a compile under the request's key, with an optional host-revocation
-/// predicate consulted only after a session revoke bumps `SESSION_REVOKES`.
+/// Queue (or join) a compile under the request's key, with an optional host-revocation
+/// predicate: a compile whose host has been closed does not run.
 pub(super) fn start_with_revoke_check(
     request: Request,
     compile: impl FnOnce() -> GpuResult<()> + Send + 'static,
-    host_revoked: Option<Box<dyn Fn() -> bool + Send>>,
+    host_revoked: Option<HostRevoked>,
 ) -> Option<Arc<Job>> {
     let Request {
         key,
@@ -380,30 +377,51 @@ pub(super) fn start_with_revoke_check(
         digest,
         heavy,
     } = request;
-    let mut all = jobs();
-    let all = all.get_or_insert_with(HashMap::new);
-    if let Some(job) = all.get(&key) {
-        return Some(Arc::clone(job));
+    let job = {
+        let mut all = jobs();
+        let all = all.get_or_insert_with(HashMap::new);
+        // One that has failed is on its way out: the pipeline may be tried again.
+        if let Some(job) = all.get(&key)
+            && job.result().is_none_or(|result| result.is_ok())
+        {
+            return Some(Arc::clone(job));
+        }
+        let job = Arc::new(Job::new(stage, digest, device));
+        // A thread ends the job after this insertion: `jobs` is still locked.
+        let queued = Queued {
+            key,
+            job: Arc::clone(&job),
+            compile: Box::new(compile),
+            host_revoked: host_revoked.clone(),
+        };
+        if !queue::push(heavy, queued) {
+            return None;
+        }
+        ANY_JOB.store(true, Ordering::Release);
+        all.insert(key, Arc::clone(&job));
+        job
+    };
+    // A host closed before the push is seen here; one closed after it, by `cancel_revoked`,
+    // which takes the queue's lock that the push released.
+    if host_revoked.is_some_and(|check| check()) {
+        for queued in queue::take(|queued| Arc::ptr_eq(&queued.job, &job)) {
+            queued.refuse(GpuError::DeviceLost);
+        }
     }
-    let job = Arc::new(Job {
-        state: Mutex::new(State::default()),
-        done: Condvar::new(),
-        started: Instant::now(),
-        stage,
-        digest,
-        device,
-        cancelled: AtomicBool::new(false),
-    });
-    let running = Arc::clone(&job);
-    // The thread removes the job when it ends, after this insertion: `jobs` is still locked.
-    std::thread::Builder::new()
-        .name("nyxia-pso-compile".into())
-        .stack_size(COMPILE_STACK_BYTES)
-        .spawn(move || running.run(key, heavy, compile, host_revoked))
-        .ok()?;
-    COUNTERS.background_compiles.fetch_add(1, Ordering::Release);
-    all.insert(key, Arc::clone(&job));
     Some(job)
+}
+
+/// A host was closed: the queued compiles that are for it end without waiting for a thread.
+pub(super) fn cancel_revoked() {
+    for (job, check) in queue::revocable() {
+        if check() {
+            drop(check);
+            for queued in queue::take(|queued| Arc::ptr_eq(&queued.job, &job)) {
+                queued.refuse(GpuError::DeviceLost);
+            }
+        }
+    }
+    admission::wake();
 }
 
 /// The device is going away: compiles that have not started are dropped, and those that run are
@@ -418,6 +436,9 @@ pub(super) fn drain(device: u64) {
     for job in &own {
         job.cancelled.store(true, Ordering::Release);
     }
+    for queued in queue::take(|queued| queued.job.device == device) {
+        queued.refuse(COMPILING);
+    }
     admission::wake();
     for job in own {
         let mut state = job.lock();
@@ -425,4 +446,12 @@ pub(super) fn drain(device: u64) {
             state = job.done.wait(state).unwrap_or_else(|p| p.into_inner());
         }
     }
+}
+
+/// Put a job under `key` as `start` would, without a compile.
+#[cfg(test)]
+pub(super) fn list_for_test(key: Key, job: &Arc<Job>) {
+    jobs()
+        .get_or_insert_with(HashMap::new)
+        .insert(key, Arc::clone(job));
 }

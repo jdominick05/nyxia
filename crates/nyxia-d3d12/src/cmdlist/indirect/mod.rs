@@ -504,6 +504,172 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
         _ => {}
     }
 
+    let Some(arg_host_off) = arg_inner
+        .host_buffer_offset()
+        .checked_add(argument_buffer_offset)
+    else {
+        reject_indirect(
+            action_kind,
+            "host_offset_overflow",
+            max_command_count,
+            has_count_buffer,
+        );
+        return;
+    };
+
+    // 9. Everything that refuses a call whatever its pipeline comes before any wait for one.
+    // Multi-argument (state-changing) signatures are expanded on the CPU: no count buffer, and a
+    // bounded, host-visible argument buffer.
+    let multi = sig.arguments.len() > 1;
+    if multi {
+        if has_count_buffer {
+            reject_indirect(
+                action_kind,
+                "multi_arg_count_buffer_unsupported",
+                max_command_count,
+                true,
+            );
+            return;
+        }
+        if let Some(reason) =
+            multi_arg::refusal(terminal, arg_inner, max_command_count, required_span)
+        {
+            reject_indirect(action_kind, reason, max_command_count, false);
+            return;
+        }
+    }
+
+    // 10. Single-argument direct Gantry bridge: validate 4-byte alignment preconditions and
+    // resolve host BDA from `HostGpu::buffer_address(buf_id) + host_buffer_offset() + offset`.
+    let resolve_single = || {
+    if !argument_buffer_offset.is_multiple_of(4) {
+        reject_indirect(
+            action_kind,
+            "unaligned_argument_offset",
+            max_command_count,
+            has_count_buffer,
+        );
+        return None;
+    }
+    if !sig.byte_stride.is_multiple_of(4) {
+        reject_indirect(
+            action_kind,
+            "unaligned_stride",
+            max_command_count,
+            has_count_buffer,
+        );
+        return None;
+    }
+
+    let arg_base = match obj.state.host.buffer_address(arg_buf_id) {
+        Ok(addr) => addr,
+        Err(e) => {
+            reject_indirect(
+                action_kind,
+                classify_host_pipeline_error(&e),
+                max_command_count,
+                has_count_buffer,
+            );
+            obj.state
+                .recording
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .record_err_for("ExecuteIndirect", Err(e));
+            return None;
+        }
+    };
+    let Some(arg_addr) = arg_base.checked_add(arg_host_off) else {
+        reject_indirect(
+            action_kind,
+            "host_address_overflow",
+            max_command_count,
+            has_count_buffer,
+        );
+        return None;
+    };
+    if !arg_addr.is_multiple_of(4) {
+        reject_indirect(
+            action_kind,
+            "unaligned_argument_offset",
+            max_command_count,
+            has_count_buffer,
+        );
+        return None;
+    }
+    let resolved_arg = ResolvedIndirectBuffer {
+        inner: arg_inner,
+        buf_id: arg_buf_id,
+        host_offset: arg_host_off,
+        host_addr: arg_addr,
+        span_bytes: required_span,
+    };
+
+    let resolved_count = if let Some((cnt_inner, cnt_buf_id)) = count_info {
+        let Some(cnt_host_off) = cnt_inner
+            .host_buffer_offset()
+            .checked_add(count_buffer_offset)
+        else {
+            reject_indirect(action_kind, "host_offset_overflow", max_command_count, true);
+            return None;
+        };
+        let cnt_base = match obj.state.host.buffer_address(cnt_buf_id) {
+            Ok(addr) => addr,
+            Err(e) => {
+                reject_indirect(
+                    action_kind,
+                    classify_host_pipeline_error(&e),
+                    max_command_count,
+                    true,
+                );
+                obj.state
+                    .recording
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .record_err_for("ExecuteIndirect", Err(e));
+                return None;
+            }
+        };
+        let Some(cnt_addr) = cnt_base.checked_add(cnt_host_off) else {
+            reject_indirect(
+                action_kind,
+                "host_address_overflow",
+                max_command_count,
+                true,
+            );
+            return None;
+        };
+        if !cnt_addr.is_multiple_of(4) {
+            reject_indirect(
+                action_kind,
+                "unaligned_count_offset",
+                max_command_count,
+                true,
+            );
+            return None;
+        }
+        Some(ResolvedIndirectBuffer {
+            inner: cnt_inner,
+            buf_id: cnt_buf_id,
+            host_offset: cnt_host_off,
+            host_addr: cnt_addr,
+            span_bytes: 4,
+        })
+    } else {
+        None
+    };
+    Some((resolved_arg, resolved_count))
+    };
+    let single = if multi {
+        None
+    } else {
+        let Some(resolved) = resolve_single() else {
+            return;
+        };
+        Some(resolved)
+    };
+
+    // 11. Wait for a compute pipeline that is still compiling, and leave the call out if what it
+    // reads may be stale.
     let indirect_dispatch = if matches!(terminal, IndirectArgumentDesc::Dispatch)
         || is_xbox_ext_compute_dispatch(terminal)
     {
@@ -531,7 +697,7 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
         return;
     }
 
-    // 9. Flush pending CPU shadow / `GuestVaSync` writes on argument & count buffers before recording.
+    // 12. Flush pending CPU shadow / `GuestVaSync` writes on argument & count buffers before recording.
     if let Err(e) = arg_inner.flush_upload_if_mapped() {
         reject_indirect(
             action_kind,
@@ -563,30 +729,7 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
         return;
     }
 
-    let Some(arg_host_off) = arg_inner
-        .host_buffer_offset()
-        .checked_add(argument_buffer_offset)
-    else {
-        reject_indirect(
-            action_kind,
-            "host_offset_overflow",
-            max_command_count,
-            has_count_buffer,
-        );
-        return;
-    };
-
-    // 10. Multi-argument (state-changing) signatures: bounded CPU expansion when uncounted & host-visible.
-    if sig.arguments.len() > 1 {
-        if has_count_buffer {
-            reject_indirect(
-                action_kind,
-                "multi_arg_count_buffer_unsupported",
-                max_command_count,
-                true,
-            );
-            return;
-        }
+    let Some((resolved_arg, resolved_count)) = single else {
         execute_multi_arg_cpu_expanded(
             this,
             obj,
@@ -595,130 +738,11 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
             action_kind,
             sig.byte_stride,
             max_command_count,
-            arg_inner,
             arg_buf_id,
             arg_host_off,
             required_span,
         );
         return;
-    }
-
-    // 11. Single-argument direct Gantry bridge: validate 4-byte alignment preconditions and resolve
-    // host BDA from `HostGpu::buffer_address(buf_id) + host_buffer_offset() + offset`.
-    if !argument_buffer_offset.is_multiple_of(4) {
-        reject_indirect(
-            action_kind,
-            "unaligned_argument_offset",
-            max_command_count,
-            has_count_buffer,
-        );
-        return;
-    }
-    if !sig.byte_stride.is_multiple_of(4) {
-        reject_indirect(
-            action_kind,
-            "unaligned_stride",
-            max_command_count,
-            has_count_buffer,
-        );
-        return;
-    }
-
-    let arg_base = match obj.state.host.buffer_address(arg_buf_id) {
-        Ok(addr) => addr,
-        Err(e) => {
-            reject_indirect(
-                action_kind,
-                classify_host_pipeline_error(&e),
-                max_command_count,
-                has_count_buffer,
-            );
-            obj.state
-                .recording
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .record_err_for("ExecuteIndirect", Err(e));
-            return;
-        }
-    };
-    let Some(arg_addr) = arg_base.checked_add(arg_host_off) else {
-        reject_indirect(
-            action_kind,
-            "host_address_overflow",
-            max_command_count,
-            has_count_buffer,
-        );
-        return;
-    };
-    if !arg_addr.is_multiple_of(4) {
-        reject_indirect(
-            action_kind,
-            "unaligned_argument_offset",
-            max_command_count,
-            has_count_buffer,
-        );
-        return;
-    }
-    let resolved_arg = ResolvedIndirectBuffer {
-        inner: arg_inner,
-        buf_id: arg_buf_id,
-        host_offset: arg_host_off,
-        host_addr: arg_addr,
-        span_bytes: required_span,
-    };
-
-    let resolved_count = if let Some((cnt_inner, cnt_buf_id)) = count_info {
-        let Some(cnt_host_off) = cnt_inner
-            .host_buffer_offset()
-            .checked_add(count_buffer_offset)
-        else {
-            reject_indirect(action_kind, "host_offset_overflow", max_command_count, true);
-            return;
-        };
-        let cnt_base = match obj.state.host.buffer_address(cnt_buf_id) {
-            Ok(addr) => addr,
-            Err(e) => {
-                reject_indirect(
-                    action_kind,
-                    classify_host_pipeline_error(&e),
-                    max_command_count,
-                    true,
-                );
-                obj.state
-                    .recording
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .record_err_for("ExecuteIndirect", Err(e));
-                return;
-            }
-        };
-        let Some(cnt_addr) = cnt_base.checked_add(cnt_host_off) else {
-            reject_indirect(
-                action_kind,
-                "host_address_overflow",
-                max_command_count,
-                true,
-            );
-            return;
-        };
-        if !cnt_addr.is_multiple_of(4) {
-            reject_indirect(
-                action_kind,
-                "unaligned_count_offset",
-                max_command_count,
-                true,
-            );
-            return;
-        }
-        Some(ResolvedIndirectBuffer {
-            inner: cnt_inner,
-            buf_id: cnt_buf_id,
-            host_offset: cnt_host_off,
-            host_addr: cnt_addr,
-            span_bytes: 4,
-        })
-    } else {
-        None
     };
 
     match terminal {

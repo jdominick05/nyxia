@@ -3,7 +3,7 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use super::{GRACE, Interval, RESERVE};
+use super::{DEFAULT_LIMIT, GRACE, Interval, RESERVE};
 
 /// The waiting of one present interval.
 #[derive(Debug, Default)]
@@ -26,7 +26,8 @@ impl Budget {
         }
     }
 
-    /// Until when a wait that starts `now` may last.
+    /// Until when a wait that starts `now` may last: never past the ceiling after the last
+    /// present.
     ///
     /// A waiter from an older present interval gets `now` immediately without touching the active
     /// interval's state.
@@ -36,14 +37,21 @@ impl Budget {
         }
         self.enter(interval);
         let ceiling = now + interval.ceiling.saturating_sub(interval.since_present);
-        let deadline = *self
-            .deadline
-            .get_or_insert_with(|| ceiling.min(now + interval.limit));
+        // A limit too large to add to a time is past the ceiling.
+        let deadline = *self.deadline.get_or_insert_with(|| {
+            now.checked_add(interval.limit)
+                .map_or(ceiling, |limit| limit.min(ceiling))
+        });
         if now < deadline {
-            deadline
-        } else {
-            now + GRACE.min(RESERVE.saturating_sub(self.past))
+            return deadline;
         }
+        // A limit set below the default is the whole of the waiting.
+        let reserve = if interval.limit < DEFAULT_LIMIT {
+            Duration::ZERO
+        } else {
+            RESERVE
+        };
+        ceiling.min(now + GRACE.min(reserve.saturating_sub(self.past)))
     }
 
     /// Account a wait from `from` to `to`, charging only the interval it belongs to.

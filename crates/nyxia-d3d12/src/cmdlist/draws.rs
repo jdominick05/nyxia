@@ -1592,6 +1592,11 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
                 }
                 None => return,
             };
+            // A new segment binds what is bound. The outgoing pipeline is not bound to it: a
+            // variant of it that is not compiled yet would be waited for, for nothing.
+            if pso_changed {
+                rec.graphics_pso = None;
+            }
             if let Some(cmd) = rec.ensure_segment_kind(&*obj.state.host, CommandListKind::Graphics)
             {
                 tmpl.note_bound();
@@ -1673,6 +1678,10 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
                 rec.graphics_pso.as_ref(),
                 Some(BoundGraphicsPso::Mesh(cur)) if Arc::ptr_eq(cur, mesh)
             );
+            // As above: the outgoing pipeline is not bound to a new segment.
+            if pso_changed {
+                rec.graphics_pso = None;
+            }
             if let Some(cmd) = rec.ensure_segment_kind(&*obj.state.host, CommandListKind::Graphics)
             {
                 let variant_changed = rec.bound_graphics_variant != Some(pipe_id);
