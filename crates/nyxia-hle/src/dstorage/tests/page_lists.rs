@@ -22,8 +22,12 @@ fn pages<const N: usize>() -> [usize; N] {
 }
 
 fn holds(pfn: usize, byte: u8) -> bool {
+    holds_at(pfn, 0, byte)
+}
+
+fn holds_at(pfn: usize, offset: usize, byte: u8) -> bool {
     let mut got = [0u8; LEN];
-    read_physical_pages(&[pfn as u64], 0, &mut got).unwrap();
+    read_physical_pages(&[pfn as u64], offset, &mut got).unwrap();
     got == [byte; LEN]
 }
 
@@ -164,7 +168,7 @@ fn a_list_refilled_before_submit_gives_each_request_its_own_pages() {
     let queue = make_test_queue(QueueFlavor::Xbox);
     let status = make_test_status_array(4);
     let before = counts();
-    // A, B and A again: the last holds the first's number, but the list was refilled between.
+    // One list, filled three times: only the last request may use what it holds at Submit.
     for (page, source) in [a, b, c].into_iter().zip(&sources) {
         set(at, 0, page);
         // SAFETY: live queue and request.
@@ -242,6 +246,44 @@ fn a_shorter_list_between_two_does_not_hide_the_refill() {
     );
     assert!(holds(first, 0x10));
     assert!(holds(last, 0x12));
+}
+
+#[test]
+fn a_refill_after_an_equal_list_counts_for_both() {
+    let _lock = lock_and_reset_telemetry_for_test();
+    let [same, first, last] = pages();
+    let mut list = [0usize; 2];
+    write_lists(
+        list.as_mut_ptr(),
+        &[(0, &[same, first]), (0, &[same]), (0, &[last])],
+    );
+    // The second request wrote only the start of the page that the first one filled.
+    assert!(holds(same, 0x11));
+    assert!(holds_at(same, LEN, 0x10));
+    assert!(holds(first, 0x10));
+    assert!(holds(last, 0x12));
+}
+
+#[test]
+fn a_refilled_list_does_not_replace_a_copy_that_cannot_be_used() {
+    let _lock = lock_and_reset_telemetry_for_test();
+    let [page] = pages();
+    let (first, second) = ([1u8; 2 * LEN], [2u8; LEN]);
+    let mut list = [0usize];
+    let at = list.as_mut_ptr();
+    let queue = make_test_queue(QueueFlavor::Xbox);
+    let status = make_test_status_array(4);
+    // SAFETY: live queue, status array and requests.
+    unsafe {
+        queue_enqueue_request_xbox(queue, &request(at, &first));
+        set(at, 0, page);
+        queue_enqueue_request_xbox(queue, &request(at, &second));
+        queue_enqueue_status(queue, status, 0);
+        queue_submit(queue);
+        wait_status_complete(status, 0);
+        assert_ne!(status_get_hresult(status, 0), S_OK);
+    }
+    assert!(!holds_at(page, LEN, 1), "the first request wrote the page");
 }
 
 #[test]

@@ -117,8 +117,11 @@ fn lists(queued: &QueuedRequestXbox) -> (Option<List>, Option<List>) {
     }
     let dst_io_len = if opts.zlib_decompress() || opts.bcpack_mode() != 0 {
         dst_len
-    } else {
+    } else if src_len <= dst_len {
         src_len
+    } else {
+        // Refused before a page is touched.
+        return (None, None);
     };
     let destination = if opts.destination_is_physical_pages() {
         Some(List {
@@ -244,7 +247,10 @@ fn take(list: Option<List>, copy: &mut Option<Vec<u64>>, shared: bool, role: &Ro
         return;
     }
     if shared {
+        // What the list holds now is the later request's, also when this copy cannot be used.
         count(&SHARED, "refilled for a later request before Submit");
+        count(role.kept_copy, role.kept_text);
+        return;
     }
     let usable =
         |pages: &[u64]| validate_physical_pages(pages, list.page_offset, list.io_len).is_ok();
@@ -257,7 +263,7 @@ fn take(list: Option<List>, copy: &mut Option<Vec<u64>>, shared: bool, role: &Ro
         // A copy that cannot be used is never worth keeping: this is the list that the caller
         // fills after enqueue, and a failure then names what the list holds.
         Some(now) if !old_usable => *copy = Some(now),
-        Some(now) if !shared && usable(&now) => {
+        Some(now) if usable(&now) => {
             *copy = Some(now);
             count(role.replaced, role.replaced_text);
         }
