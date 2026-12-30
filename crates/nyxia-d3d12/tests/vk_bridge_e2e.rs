@@ -860,6 +860,12 @@ fn vk_bridge_dxbc_triangle_placed_resources_e2e_zero_validation_errors() {
             },
         ];
         let mut pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            ds: Default::default(),
+            hs: Default::default(),
+            gs: Default::default(),
+            stream_output: Default::default(),
+            ib_strip_cut_value: 0,
+            cached_pso: Default::default(),
             root_signature: rs_ptr,
             vs: D3D12_SHADER_BYTECODE {
                 shader_bytecode: vs_dxbc.as_ptr() as *const c_void,
@@ -1495,6 +1501,12 @@ fn d3d12_hello_const_buffers_e2e() {
             },
         ];
         let mut pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            ds: Default::default(),
+            hs: Default::default(),
+            gs: Default::default(),
+            stream_output: Default::default(),
+            ib_strip_cut_value: 0,
+            cached_pso: Default::default(),
             root_signature: rs_ptr,
             vs: D3D12_SHADER_BYTECODE {
                 shader_bytecode: vs_dxbc.as_ptr() as *const c_void,
@@ -2080,6 +2092,12 @@ fn d3d12_hello_texture_e2e() {
             },
         ];
         let mut pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            ds: Default::default(),
+            hs: Default::default(),
+            gs: Default::default(),
+            stream_output: Default::default(),
+            ib_strip_cut_value: 0,
+            cached_pso: Default::default(),
             root_signature: rs_ptr,
             vs: D3D12_SHADER_BYTECODE {
                 shader_bytecode: vs_dxbc.as_ptr() as *const c_void,
@@ -3145,6 +3163,12 @@ fn dxil_sm6_triangle_cbv_e2e() {
             },
         ];
         let mut pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            ds: Default::default(),
+            hs: Default::default(),
+            gs: Default::default(),
+            stream_output: Default::default(),
+            ib_strip_cut_value: 0,
+            cached_pso: Default::default(),
             root_signature: rs_ptr,
             vs: D3D12_SHADER_BYTECODE {
                 shader_bytecode: vs_dxbc.as_ptr() as *const c_void,
@@ -3811,6 +3835,12 @@ fn real_dxc_sm6_triangle_cbv_e2e() {
         com_release(rs_blob);
 
         let mut pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            ds: Default::default(),
+            hs: Default::default(),
+            gs: Default::default(),
+            stream_output: Default::default(),
+            ib_strip_cut_value: 0,
+            cached_pso: Default::default(),
             root_signature: rs_ptr,
             vs: D3D12_SHADER_BYTECODE {
                 shader_bytecode: vs_dxbc.as_ptr() as *const c_void,
@@ -4655,6 +4685,12 @@ fn real_dxc_sm6_branch_ps_e2e() {
         com_release(rs_blob);
 
         let mut pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            ds: Default::default(),
+            hs: Default::default(),
+            gs: Default::default(),
+            stream_output: Default::default(),
+            ib_strip_cut_value: 0,
+            cached_pso: Default::default(),
             root_signature: rs_ptr,
             vs: D3D12_SHADER_BYTECODE {
                 shader_bytecode: vs_dxbc.as_ptr() as *const c_void,
@@ -4979,6 +5015,12 @@ fn real_dxc_sm6_tex_sample_ps_e2e() {
         com_release(rs_blob);
 
         let mut pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            ds: Default::default(),
+            hs: Default::default(),
+            gs: Default::default(),
+            stream_output: Default::default(),
+            ib_strip_cut_value: 0,
+            cached_pso: Default::default(),
             root_signature: rs_ptr,
             vs: D3D12_SHADER_BYTECODE {
                 shader_bytecode: vs_dxil.as_ptr() as *const c_void,
@@ -9665,6 +9707,12 @@ fn vk_bridge_integer_rt_fragment_output_adapt_e2e_zero_validation_errors() {
                 rtv_formats[i] = fmt;
             }
             let mut pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                ds: Default::default(),
+                hs: Default::default(),
+                gs: Default::default(),
+                stream_output: Default::default(),
+                ib_strip_cut_value: 0,
+                cached_pso: Default::default(),
                 root_signature: rs_ptr,
                 vs: D3D12_SHADER_BYTECODE {
                     shader_bytecode: vs_spv.as_ptr() as *const c_void,
@@ -10562,6 +10610,12 @@ fn vk_bridge_attachmentless_uav_draw_e2e_zero_validation_errors() {
         com_release(rs_blob);
 
         let mut pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            ds: Default::default(),
+            hs: Default::default(),
+            gs: Default::default(),
+            stream_output: Default::default(),
+            ib_strip_cut_value: 0,
+            cached_pso: Default::default(),
             root_signature: rs_ptr,
             vs: D3D12_SHADER_BYTECODE {
                 shader_bytecode: vs_spv.as_ptr() as *const c_void,

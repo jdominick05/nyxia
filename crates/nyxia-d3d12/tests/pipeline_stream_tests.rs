@@ -45,8 +45,8 @@ use nyxia_d3d12::root_sig::{NyrsRootSignature, RootParamMeta};
 use nyxia_d3d12::trace::{guid_to_bytes, snapshot_gpu_execution_milestones};
 use nyxia_d3d12::types::{
     D3D12_BLEND_DESC, D3D12_CACHED_PIPELINE_STATE, D3D12_DEPTH_STENCIL_DESC,
-    D3D12_DEPTH_STENCIL_DESC1, D3D12_INPUT_ELEMENT_DESC, D3D12_INPUT_LAYOUT_DESC,
-    D3D12_PIPELINE_STATE_STREAM_DESC, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE,
+    D3D12_DEPTH_STENCIL_DESC1, D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_INPUT_ELEMENT_DESC,
+    D3D12_INPUT_LAYOUT_DESC, D3D12_PIPELINE_STATE_STREAM_DESC, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE,
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND,
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS,
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL,
@@ -70,9 +70,9 @@ use nyxia_d3d12::types::{
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS,
     D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE, D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH, D3D12_RASTERIZER_DESC,
     D3D12_RENDER_TARGET_BLEND_DESC, D3D12_RT_FORMAT_ARRAY, D3D12_SHADER_BYTECODE,
-    DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
-    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_UNKNOWN,
-    DXGI_SAMPLE_DESC,
+    D3D12_STREAM_OUTPUT_DESC, DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32_FLOAT,
+    DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 use nyxia_d3d12::{
     D3D12RuntimeContext, FrameSink, win64_d3d12_create_device, win64_d3d12_xbox_create_device,
@@ -2133,4 +2133,147 @@ fn vk_slot47_depth_only_and_depth_bounds_pass_validation() {
         baseline_errors,
         "Vulkan validation errors emitted for synthesized depth-only / depth-bounds PSO"
     );
+}
+
+/// The layout of `D3D12_GRAPHICS_PIPELINE_STATE_DESC` in the public headers on 64-bit.
+#[test]
+fn graphics_pipeline_desc_has_the_public_layout() {
+    macro_rules! at {
+        ($field:ident, $offset:expr) => {
+            assert_eq!(
+                offset_of!(D3D12_GRAPHICS_PIPELINE_STATE_DESC, $field),
+                $offset,
+                stringify!($field)
+            );
+        };
+    }
+    at!(root_signature, 0);
+    at!(vs, 8);
+    at!(ps, 24);
+    at!(ds, 40);
+    at!(hs, 56);
+    at!(gs, 72);
+    at!(stream_output, 88);
+    at!(blend_state, 120);
+    at!(sample_mask, 448);
+    at!(rasterizer_state, 452);
+    at!(depth_stencil_state, 496);
+    at!(input_layout, 552);
+    at!(ib_strip_cut_value, 568);
+    at!(primitive_topology_type, 572);
+    at!(num_render_targets, 576);
+    at!(rtv_formats, 580);
+    at!(dsv_format, 612);
+    at!(sample_desc, 616);
+    at!(node_mask, 624);
+    at!(cached_pso, 632);
+    at!(flags, 648);
+    assert_eq!(size_of::<D3D12_GRAPHICS_PIPELINE_STATE_DESC>(), 656);
+    assert_eq!(align_of::<D3D12_GRAPHICS_PIPELINE_STATE_DESC>(), 8);
+    assert_eq!(size_of::<D3D12_STREAM_OUTPUT_DESC>(), 32);
+    assert_eq!(offset_of!(D3D12_STREAM_OUTPUT_DESC, num_entries), 8);
+    assert_eq!(offset_of!(D3D12_STREAM_OUTPUT_DESC, num_strides), 24);
+}
+
+/// A description written byte by byte at the public offsets, as a guest program hands it over,
+/// is read field for field, and what is not supported is refused.
+#[test]
+fn a_hand_laid_graphics_description_creates_a_pipeline() {
+    let _lock = MILESTONE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    with_device(false, |host, dev_ptr, _, _, root_signature| {
+        // SAFETY: A live device; the vtable matches it.
+        let create = unsafe {
+            let dev = &*(dev_ptr as *const ID3D12Device);
+            (*dev.vtbl).create_graphics_pipeline_state
+        };
+
+        let mut words = [0u64; 82];
+        let base = words.as_mut_ptr().cast::<u8>();
+        // SAFETY: Every offset written below lies inside the 656 bytes of `words`.
+        let put = |offset: usize, value: u32| unsafe {
+            base.add(offset).cast::<u32>().write_unaligned(value);
+        };
+        let put_pointer = |offset: usize, value: usize| unsafe {
+            base.add(offset).cast::<usize>().write_unaligned(value);
+        };
+        put_pointer(0, root_signature as usize);
+        put_pointer(8, TRI_VS_DXIL.as_ptr() as usize);
+        put_pointer(16, TRI_VS_DXIL.len());
+        put_pointer(24, TRI_PS_DXIL.as_ptr() as usize);
+        put_pointer(32, TRI_PS_DXIL.len());
+        // `RenderTarget[0].RenderTargetWriteMask`: red and blue.
+        put(120 + 8 + 36, 5);
+        put(448, u32::MAX);
+        put(452, 3); // solid
+        put(456, 1); // no culling
+        put(572, D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE);
+        put(576, 1);
+        put(580, DXGI_FORMAT_R8G8B8A8_UNORM);
+        put(616, 1);
+
+        let try_create = |words: &[u64; 82]| {
+            let mut out: *mut c_void = std::ptr::null_mut();
+            // SAFETY: `words` holds a whole description and `out` is writable.
+            let hr = unsafe {
+                create(
+                    dev_ptr,
+                    words.as_ptr().cast::<D3D12_GRAPHICS_PIPELINE_STATE_DESC>(),
+                    &IID_ID3D12PIPELINE_STATE,
+                    &mut out,
+                )
+            };
+            (hr, out)
+        };
+
+        let (hr, pso) = try_create(&words);
+        assert_eq!(hr, S_OK);
+        {
+            let graphics = host.graphics.lock().unwrap();
+            let recorded = graphics.last().expect("one host pipeline");
+            assert_eq!(recorded.topology, PrimitiveTopology::LineList);
+            assert_eq!(recorded.raster.cull, CullMode::None);
+            assert_eq!(recorded.render_targets.len(), 1);
+            assert_eq!(recorded.render_targets[0].0, Format::R8G8B8A8Unorm);
+            assert_eq!(
+                recorded.render_targets[0].5,
+                ColorWriteMask::RED | ColorWriteMask::BLUE
+            );
+        }
+        // SAFETY: `pso` is a live pipeline released once.
+        unsafe { com_release(pso) };
+
+        let before = snapshot_gpu_execution_milestones();
+        // A domain, hull or geometry shader; a stream output entry; a strip cut value.
+        for (offset, value, expected) in [
+            (48, 4, E_INVALIDARG),
+            (96, 1, E_NOTIMPL),
+            (568, 1, E_NOTIMPL),
+            (568, 3, E_INVALIDARG),
+        ] {
+            let mut bad = words;
+            // SAFETY: The offset lies inside the description.
+            unsafe {
+                bad.as_mut_ptr()
+                    .cast::<u8>()
+                    .add(offset)
+                    .cast::<u32>()
+                    .write_unaligned(value);
+            }
+            let (hr, out) = try_create(&bad);
+            assert_eq!(hr, expected, "offset {offset}");
+            assert!(out.is_null());
+        }
+        for stage in [40usize, 56, 72] {
+            let mut bad = words;
+            bad[stage / 8] = TRI_VS_DXIL.as_ptr() as u64;
+            bad[stage / 8 + 1] = TRI_VS_DXIL.len() as u64;
+            let (hr, out) = try_create(&bad);
+            assert_eq!(hr, E_NOTIMPL, "stage at {stage}");
+            assert!(out.is_null());
+        }
+        let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
+        assert!(delta.pso_stream_rejects >= 7, "every refusal is counted");
+    });
 }

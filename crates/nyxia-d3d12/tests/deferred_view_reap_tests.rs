@@ -696,6 +696,12 @@ fn create_graphics_pso(
         S_OK
     );
     let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        ds: Default::default(),
+        hs: Default::default(),
+        gs: Default::default(),
+        stream_output: Default::default(),
+        ib_strip_cut_value: 0,
+        cached_pso: Default::default(),
         root_signature: rs,
         vs: bytecode(TRI_VS_DXIL),
         ps: bytecode(TRI_PS_DXIL),

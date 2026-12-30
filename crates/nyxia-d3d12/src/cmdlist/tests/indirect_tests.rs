@@ -2980,6 +2980,12 @@ unsafe fn create_pos_color_pso(dev: &ComPtr<ID3D12Device>) -> (*mut c_void, *mut
         },
     ];
     let mut pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        ds: Default::default(),
+        hs: Default::default(),
+        gs: Default::default(),
+        stream_output: Default::default(),
+        ib_strip_cut_value: 0,
+        cached_pso: Default::default(),
         root_signature: rs_ptr,
         vs: D3D12_SHADER_BYTECODE {
             shader_bytecode: vs_dxbc.as_ptr().cast(),

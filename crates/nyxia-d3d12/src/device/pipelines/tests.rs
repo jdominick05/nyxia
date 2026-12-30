@@ -615,6 +615,12 @@ fn create_graphics_pso_adapts_int_rt_and_persists_vs_subgroup_fallback_on_templa
     .encode();
 
     let pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        ds: Default::default(),
+        hs: Default::default(),
+        gs: Default::default(),
+        stream_output: Default::default(),
+        ib_strip_cut_value: 0,
+        cached_pso: Default::default(),
         root_signature: rs_ptr,
         vs: D3D12_SHADER_BYTECODE {
             shader_bytecode: vs_nyxs.as_ptr() as *const c_void,
@@ -811,6 +817,12 @@ fn spirv_word_budget_exceeded_returns_unavailable_only_on_xbox_origin() {
         };
 
         let gfx_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            ds: Default::default(),
+            hs: Default::default(),
+            gs: Default::default(),
+            stream_output: Default::default(),
+            ib_strip_cut_value: 0,
+            cached_pso: Default::default(),
             root_signature: rs_ptr,
             vs: D3D12_SHADER_BYTECODE {
                 shader_bytecode: spirv_bytes.as_ptr() as *const c_void,
@@ -1165,6 +1177,12 @@ fn param_widths_pipeline_pairing_via_mock_host_and_depth_only() {
     );
     let make_gfx_desc = |rs: *mut c_void, vs: &[u8], ps: Option<&[u8]>, depth_only: bool| {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            ds: Default::default(),
+            hs: Default::default(),
+            gs: Default::default(),
+            stream_output: Default::default(),
+            ib_strip_cut_value: 0,
+            cached_pso: Default::default(),
             root_signature: rs,
             vs: D3D12_SHADER_BYTECODE {
                 shader_bytecode: vs.as_ptr() as *const c_void,
@@ -1610,6 +1628,12 @@ fn cold_half_width_paired_ps_peek_avoids_duplicate_ps_compile_and_dead_entry() {
     );
 
     let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        ds: Default::default(),
+        hs: Default::default(),
+        gs: Default::default(),
+        stream_output: Default::default(),
+        ib_strip_cut_value: 0,
+        cached_pso: Default::default(),
         root_signature: rs_ptr,
         vs: D3D12_SHADER_BYTECODE {
             shader_bytecode: vs_compr_dxbc.as_ptr() as *const c_void,
