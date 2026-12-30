@@ -5,6 +5,7 @@ mod backing;
 mod helpers;
 mod ledger;
 mod physical_ops;
+mod pins;
 mod state;
 mod types;
 mod virtual_ops;
@@ -23,10 +24,9 @@ pub(crate) use self::ledger::{GuestCharge, detached_ledger};
 pub use self::ledger::{
     GuestMemoryLedger, GuestMemoryLedgerSnapshot, detached_guest_memory_snapshot,
 };
-#[cfg(test)]
-pub(super) use self::state::PinnedRange;
+pub use self::pins::VirtualRangePin;
+pub use self::state::VirtualAllocationInfo;
 pub(super) use self::state::VirtualMemoryState;
-pub use self::state::{VirtualAllocationInfo, VirtualRangePin};
 pub use self::types::{
     GUEST_VA_LIMIT_40BIT, GpuHeapAllocation, GuestGpuHeapAllocator, VirtualAllocationOrigin,
 };

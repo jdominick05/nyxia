@@ -36,10 +36,10 @@ pub(crate) const DEFAULT_TIMELINE_RECLAIM_TIMEOUT: Duration = Duration::from_sec
 pub(crate) type TimelineTicketSnapshot = Vec<(Weak<ScratchBufferReaper>, u64)>;
 
 #[derive(Default)]
-struct RecordingEpochs {
-    current: u64,
-    active: BTreeMap<u64, usize>,
-    in_flight: Vec<(u64, Weak<ScratchBufferReaper>, u64)>,
+pub(super) struct RecordingEpochs {
+    pub(super) current: u64,
+    pub(super) active: BTreeMap<u64, usize>,
+    pub(super) in_flight: Vec<(u64, Weak<ScratchBufferReaper>, u64)>,
 }
 
 /// A non-blocking read of the device's queues, for the late-write diagnostic (`#1157`).
@@ -57,7 +57,7 @@ pub(crate) struct InflightSample {
 #[derive(Default)]
 pub struct DeviceTimeline {
     queues: Mutex<Vec<Weak<ScratchBufferReaper>>>,
-    epochs: Mutex<RecordingEpochs>,
+    pub(super) epochs: Mutex<RecordingEpochs>,
     any_queue_failed: AtomicBool,
 }
 
@@ -170,44 +170,7 @@ impl DeviceTimeline {
         reaper: &Arc<ScratchBufferReaper>,
         ticket: u64,
     ) {
-        let to_prune: Vec<(u64, Weak<ScratchBufferReaper>, u64)> = {
-            let mut epochs = self.epochs.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(count) = epochs.active.get_mut(&epoch) {
-                if *count <= 1 {
-                    epochs.active.remove(&epoch);
-                } else {
-                    *count -= 1;
-                }
-            }
-            epochs
-                .in_flight
-                .retain(|(_, weak, _)| weak.strong_count() > 0);
-            let snapshot = epochs.in_flight.clone();
-            if ticket > 0 {
-                epochs
-                    .in_flight
-                    .push((epoch, Arc::downgrade(reaper), ticket));
-            }
-            snapshot
-        };
-        if to_prune.is_empty() {
-            return;
-        }
-        let mut completed: Vec<(u64, u64)> = Vec::new();
-        for (e, weak, t) in to_prune {
-            let Some(r) = weak.upgrade() else {
-                continue;
-            };
-            if matches!(r.is_ticket_completed(t), Ok(true)) {
-                completed.push((e, t));
-            }
-        }
-        if !completed.is_empty() {
-            let mut epochs = self.epochs.lock().unwrap_or_else(|p| p.into_inner());
-            epochs.in_flight.retain(|(e, weak, t)| {
-                weak.strong_count() > 0 && !completed.iter().any(|(ce, ct)| *ce == *e && *ct == *t)
-            });
-        }
+        super::timeline_poll::transition_epoch_to_submitted(self, epoch, reaper, ticket);
     }
 
     /// Return the current monotonic recording epoch counter.
@@ -238,51 +201,7 @@ impl DeviceTimeline {
     /// Non-blockingly check whether every command list active at or before `retire_epoch` has
     /// been reset/dropped or submitted with a completed GPU ticket.
     pub(crate) fn epoch_completed(&self, retire_epoch: u64) -> Result<bool, ()> {
-        if self.any_queue_failed() {
-            return Err(());
-        }
-        if retire_epoch == 0 {
-            return Ok(true);
-        }
-        let to_check: Vec<(u64, Weak<ScratchBufferReaper>, u64)> = {
-            let mut epochs = self.epochs.lock().unwrap_or_else(|p| p.into_inner());
-            if epochs
-                .active
-                .first_key_value()
-                .is_some_and(|(&min_active, _)| min_active <= retire_epoch)
-            {
-                return Ok(false);
-            }
-            epochs
-                .in_flight
-                .retain(|(_, weak, _)| weak.strong_count() > 0);
-            epochs
-                .in_flight
-                .iter()
-                .filter(|(epoch, _, _)| *epoch <= retire_epoch)
-                .cloned()
-                .collect()
-        };
-        let mut completed: Vec<(u64, u64)> = Vec::new();
-        for (epoch, weak, ticket) in to_check {
-            let Some(reaper) = weak.upgrade() else {
-                if self.any_queue_failed() {
-                    return Err(());
-                }
-                continue;
-            };
-            if !reaper.is_ticket_completed(ticket)? {
-                return Ok(false);
-            }
-            completed.push((epoch, ticket));
-        }
-        if !completed.is_empty() {
-            let mut epochs = self.epochs.lock().unwrap_or_else(|p| p.into_inner());
-            epochs.in_flight.retain(|(e, weak, t)| {
-                weak.strong_count() > 0 && !completed.iter().any(|(ce, ct)| *ce == *e && *ct == *t)
-            });
-        }
-        Ok(true)
+        super::timeline_poll::epoch_completed(self, retire_epoch)
     }
 
     /// Wait with a bounded timeout for any already-submitted epochs at or before `retire_epoch`

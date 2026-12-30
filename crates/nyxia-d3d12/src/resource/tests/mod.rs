@@ -4,6 +4,7 @@ mod batch_lifetime_tests;
 mod reference_upload_tests;
 mod staging_submit_tests;
 mod subresource_and_depth_tests;
+mod timeline_poll_tests;
 mod upload_bucket_tests;
 mod upload_tests;
 mod xbox_texture_tests;
@@ -80,6 +81,14 @@ struct RecordingState {
     on_next_copy_buffer_to_texture: Option<Arc<dyn Fn(CommandListId, TextureId) + Send + Sync>>,
     /// One-shot hook fired outside locks at the start of `submit`, before handle liveness checks.
     on_next_submit: Option<Arc<dyn Fn(&[CommandListId]) + Send + Sync>>,
+    /// Every `FenceId` passed to `HostGpu::fence_value` in call order.
+    fence_value_calls: Vec<FenceId>,
+    /// Per-fence `fence_value` overrides (taking precedence over `override_fence_value`).
+    fence_overrides: HashMap<FenceId, u64>,
+    /// Fences for which `fence_value` returns `Err(GpuError::DeviceLost)`.
+    fail_fence_value: HashSet<FenceId>,
+    /// Optional hook invoked inside `fence_value` outside `RecordingState`'s lock.
+    on_fence_value: Option<Arc<dyn Fn(FenceId) + Send + Sync>>,
 }
 
 struct RecordingHost {
@@ -411,7 +420,25 @@ impl HostGpu for RecordingHost {
         self.inner.destroy_fence(fence);
     }
     fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
-        if let Some(val) = self.state.lock().unwrap().override_fence_value {
+        let (override_val, fail, hook) = {
+            let mut st = self.state.lock().unwrap();
+            st.fence_value_calls.push(fence);
+            let fail = st.fail_fence_value.contains(&fence);
+            let val = st
+                .fence_overrides
+                .get(&fence)
+                .copied()
+                .or(st.override_fence_value);
+            let hook = st.on_fence_value.clone();
+            (val, fail, hook)
+        };
+        if let Some(hook) = hook {
+            hook(fence);
+        }
+        if fail {
+            return Err(GpuError::DeviceLost);
+        }
+        if let Some(val) = override_val {
             return Ok(val);
         }
         self.inner.fence_value(fence)
