@@ -15,7 +15,8 @@ use crate::types::{
     D3D12_BLEND_DESC, D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_DEPTH_STENCIL_DESC,
     D3D12_DEPTH_STENCIL_DESC1, D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_INPUT_ELEMENT_DESC,
     D3D12_INPUT_LAYOUT_DESC, D3D12_PIPELINE_STATE_STREAM_DESC,
-    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS,
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS,
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS,
@@ -2861,6 +2862,17 @@ fn try_create_mesh_pso_stream_with(
     ms_dxbc: &[u8],
     ps_bytes: &[u8],
 ) -> (HRESULT, *mut c_void) {
+    try_create_mesh_pso_stream_blended(dev, rs_ptr, &[rtv_format], ms_dxbc, ps_bytes, None)
+}
+
+fn try_create_mesh_pso_stream_blended(
+    dev: &ComPtr<ID3D12Device>,
+    rs_ptr: *mut c_void,
+    rtv_formats: &[DXGI_FORMAT],
+    ms_dxbc: &[u8],
+    ps_bytes: &[u8],
+    blend: Option<D3D12_BLEND_DESC>,
+) -> (HRESULT, *mut c_void) {
     let ms_bc = D3D12_SHADER_BYTECODE {
         shader_bytecode: ms_dxbc.as_ptr().cast(),
         byte_length: ms_dxbc.len(),
@@ -2871,9 +2883,9 @@ fn try_create_mesh_pso_stream_with(
     };
     let mut rts = D3D12_RT_FORMAT_ARRAY {
         rt_formats: [DXGI_FORMAT_UNKNOWN; 8],
-        num_render_targets: 1,
+        num_render_targets: rtv_formats.len() as u32,
     };
-    rts.rt_formats[0] = rtv_format;
+    rts.rt_formats[..rtv_formats.len()].copy_from_slice(rtv_formats);
     let mut stream = Vec::new();
     push_stream_subobj(
         &mut stream,
@@ -2887,6 +2899,13 @@ fn try_create_mesh_pso_stream_with(
         D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
         rts,
     );
+    if let Some(blend) = blend {
+        push_stream_subobj(
+            &mut stream,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND,
+            blend,
+        );
+    }
     let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
         size_in_bytes: stream.len(),
         p_pipeline_state_subobject_stream: stream.as_mut_ptr().cast(),
@@ -2915,6 +2934,52 @@ fn create_mesh_pso_stream(
     assert_eq!(hr, S_OK);
     assert!(!out.is_null());
     out
+}
+
+#[test]
+fn a_blending_mesh_stream_leaves_its_integer_target_unblended() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let host = Arc::new(PipelineRecordingHost::with_mesh_features(true, true));
+    let dyn_host: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+    let dev = create_device(dyn_host);
+    let rs_ptr = create_empty_rs(dev.as_void_ptr(), unsafe { &*dev.vtbl });
+    let ms_dxbc = build_mesh_dxbc_for_pso(true);
+    let ps_bytes: Vec<u8> = synthesize_empty_fragment_spirv(
+        &NyrsRootSignature {
+            parameters: Vec::new(),
+            static_samplers: Vec::new(),
+        },
+        false,
+    )
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect();
+    // One state for every target, as when independent blending is off.
+    let mut blend = D3D12_BLEND_DESC::default();
+    blend.render_target[0].blend_enable = 1;
+    blend.render_target[0].render_target_write_mask = 1;
+    let (hr, pso) = try_create_mesh_pso_stream_blended(
+        &dev,
+        rs_ptr,
+        &[
+            crate::types::DXGI_FORMAT_R32_FLOAT,
+            crate::types::DXGI_FORMAT_R8_UINT,
+        ],
+        &ms_dxbc,
+        &ps_bytes,
+        Some(blend),
+    );
+    assert_eq!(hr, S_OK);
+    let targets = mesh_template_of(pso).render_targets.clone();
+    let got: Vec<_> = targets
+        .iter()
+        .map(|t| (t.blend.enabled, t.write_mask.bits()))
+        .collect();
+    assert_eq!(got, [(true, 1), (false, 1)]);
+    release_com(pso);
+    release_rs(rs_ptr);
 }
 
 #[test]

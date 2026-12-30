@@ -5,6 +5,7 @@ mod config;
 mod graphics;
 mod root_signature;
 mod stream;
+mod target_blend;
 
 #[cfg(test)]
 mod tests;

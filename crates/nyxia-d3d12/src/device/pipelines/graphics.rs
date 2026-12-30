@@ -30,8 +30,7 @@ use crate::types::{
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS,
     D3D12_RASTERIZER_DESC, D3D12_RT_FORMAT_ARRAY, D3D12_SHADER_BYTECODE, DXGI_FORMAT,
     DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC, d3d12_depth_to_gantry, d3d12_raster_to_gantry,
-    d3d12_rt_blend_to_gantry, d3d12_topology_type_to_gantry, dxgi_to_format, dxgi_to_vertex_format,
-    vertex_format_byte_size,
+    d3d12_topology_type_to_gantry, dxgi_to_format, dxgi_to_vertex_format, vertex_format_byte_size,
 };
 use gantry_host_api::pipeline::{DepthState, RenderTargetState, ShaderStage, VertexElement};
 use gantry_host_api::resource::Format;
@@ -44,6 +43,7 @@ use super::super::descriptors::format_name;
 use super::super::{ID3D12Device, return_com_interface};
 use super::config::max_host_spirv_words;
 use super::root_signature::{lookup_root_signature_owner, xbox_unavailable_or_fail};
+use super::target_blend::target_blend;
 
 /// Build the paired Vertex/Pixel diagnostic events emitted when graphics PSO descriptor
 /// validation rejects a pipeline after both shaders have already compiled.
@@ -591,7 +591,7 @@ pub(super) unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
         } else {
             0
         };
-        let (blend, write_mask) = d3d12_rt_blend_to_gantry(&d.blend_state.render_target[blend_idx]);
+        let (blend, write_mask) = target_blend(&d.blend_state.render_target[blend_idx], fmt);
         render_targets.push(
             RenderTargetState::new(fmt)
                 .with_blend(blend)
@@ -1028,7 +1028,7 @@ pub(super) unsafe fn create_mesh_pipeline_state_object_with_budget_slot(
         } else {
             0
         };
-        let (blend, write_mask) = d3d12_rt_blend_to_gantry(&blend_state.render_target[blend_idx]);
+        let (blend, write_mask) = target_blend(&blend_state.render_target[blend_idx], fmt);
         render_targets.push(
             RenderTargetState::new(fmt)
                 .with_blend(blend)
