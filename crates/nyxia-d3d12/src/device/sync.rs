@@ -2,10 +2,15 @@
 
 use crate::allocator::new_command_allocator_for_origin;
 use crate::cmdlist::{
+    CommandListState, new_closed_command_list_with_reaper_and_timeline,
+    new_closed_xbox_command_list_with_uma_allocator_reaper_and_timeline,
     new_command_list_with_reaper_and_timeline,
     new_xbox_command_list_with_uma_allocator_reaper_and_timeline,
 };
-use crate::com::{ComPtr, E_FAIL, E_INVALIDARG, E_POINTER, GUID, HRESULT, S_OK};
+use crate::com::{
+    ComImpl, ComPtr, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_POINTER, GUID, HRESULT,
+    IID_ID3D12_XBOX_GRAPHICS_COMMAND_LIST, IID_IUNKNOWN, S_FALSE, S_OK,
+};
 use crate::command_signature::{
     new_command_signature, parse_and_validate_desc as parse_command_signature_desc,
     sample_trace_info as sample_command_signature_trace_info,
@@ -23,10 +28,12 @@ use crate::trace::{
     trace_create_shader_cache_session, trace_device_slot, trace_xbox_get_resource_allocation_info1,
 };
 use crate::types::{
-    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_SIGNATURE_DESC,
-    D3D12_FENCE_FLAGS, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_QUERY_HEAP_DESC,
-    D3D12_RESOURCE_ALLOCATION_INFO, D3D12_RESOURCE_ALLOCATION_INFO1, D3D12_RESOURCE_DESC,
-    D3D12_RESOURCE_DIMENSION, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_BUNDLE, D3D12_COMMAND_LIST_TYPE_COMPUTE,
+    D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC,
+    D3D12_COMMAND_SIGNATURE_DESC, D3D12_FENCE_FLAGS, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    D3D12_QUERY_HEAP_DESC, D3D12_RESOURCE_ALLOCATION_INFO, D3D12_RESOURCE_ALLOCATION_INFO1,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1, D3D12_RESOURCE_DIMENSION,
+    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_SHADER_CACHE_FLAG_DRIVER_VERSIONED,
@@ -167,6 +174,97 @@ pub(super) unsafe extern "win64" fn dev_create_command_list(
         addresses: Arc::clone(&dev.state.texture_addrs),
     });
     return_com_interface(cl, riid, pp_command_list)
+}
+}
+
+nyxia_guest_fn! {
+/// `ID3D12Device4::CreateCommandList1` (slot 51): create a command list in the closed state.
+pub(super) unsafe extern "win64" fn dev_create_command_list1(
+    this: *mut c_void,
+    _node_mask: u32,
+    ty: D3D12_COMMAND_LIST_TYPE,
+    flags: u32,
+    riid: *const GUID,
+    pp_command_list: *mut *mut c_void,
+) -> HRESULT {
+    trace_device_slot(51, "CreateCommandList1", this);
+    if !pp_command_list.is_null() {
+        if !(pp_command_list as usize).is_multiple_of(align_of::<*mut c_void>()) {
+            return E_INVALIDARG;
+        }
+        // SAFETY: Non-null, aligned out pointer.
+        unsafe { *pp_command_list = std::ptr::null_mut() };
+    }
+    if !is_active_device(this) {
+        return E_INVALIDARG;
+    }
+    // SAFETY: `is_active_device(this)` confirmed a live registered `ID3D12Device`.
+    let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+    if flags != 0
+        || !matches!(
+            ty,
+            D3D12_COMMAND_LIST_TYPE_DIRECT
+                | D3D12_COMMAND_LIST_TYPE_BUNDLE
+                | D3D12_COMMAND_LIST_TYPE_COMPUTE
+                | D3D12_COMMAND_LIST_TYPE_COPY
+        )
+    {
+        return E_INVALIDARG;
+    }
+    if riid.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: `riid` was checked non-null; copied once with an unaligned read.
+    let iid = unsafe { std::ptr::read_unaligned(riid) };
+    if pp_command_list.is_null() {
+        let supported = iid == IID_IUNKNOWN
+            || CommandListState::IIDS.contains(&iid)
+            || iid == IID_ID3D12_XBOX_GRAPHICS_COMMAND_LIST;
+        return if supported { S_FALSE } else { E_NOINTERFACE };
+    }
+    let cl_res = match dev.state.device_origin {
+        DeviceOrigin::Windows => new_closed_command_list_with_reaper_and_timeline(
+            Arc::clone(&dev.state.host),
+            Arc::clone(&dev.state.descriptors),
+            Arc::clone(&dev.state.buffer_addrs),
+            Arc::clone(&dev.state.deferred_host_handle_reaper),
+            Some(Arc::clone(&dev.state.device_timeline)),
+            Some(Arc::clone(&dev.state.va_table)),
+            Arc::clone(&dev.state.rt_control),
+            Some(Arc::clone(&dev.state.rt_timestamps)),
+            ty,
+        ),
+        DeviceOrigin::Xbox => new_closed_xbox_command_list_with_uma_allocator_reaper_and_timeline(
+            Arc::clone(&dev.state.host),
+            Arc::clone(&dev.state.descriptors),
+            Arc::clone(&dev.state.buffer_addrs),
+            Arc::clone(&dev.state.dual_depth_uav_textures),
+            Some(Arc::clone(&dev.state.uma_importer)),
+            dev.state.resource_allocator.clone(),
+            Arc::clone(&dev.state.deferred_host_handle_reaper),
+            Some(Arc::clone(&dev.state.device_timeline)),
+            Some(Arc::clone(&dev.state.va_table)),
+            Arc::clone(&dev.state.rt_control),
+            Some(Arc::clone(&dev.state.rt_timestamps)),
+            ty,
+        ),
+    };
+    let Ok(cl) = cl_res else {
+        return E_FAIL;
+    };
+    cl.state
+        .set_guest_logical_extent_query(dev.state.guest_logical_extent_query.clone());
+    cl.state
+        .set_shadow_arena(Arc::clone(&dev.state.shadow_arena));
+    cl.state
+        .set_bvh_telemetry(Arc::clone(&dev.state.bvh_telemetry));
+    cl.state.set_skip_textures(crate::cmdlist::SkipTextures {
+        views: Arc::downgrade(&dev.state.deferred_texture_reaper),
+        addresses: Arc::clone(&dev.state.texture_addrs),
+    });
+    return_com_interface(cl, &iid, pp_command_list)
 }
 }
 
@@ -1152,9 +1250,7 @@ pub(crate) unsafe extern "win64" fn dev_xbox_get_resource_allocation_info1(
 }
 }
 
-nyxia_guest_fn! {
-pub(super) unsafe extern "win64" fn dev_get_copyable_footprints(
-    this: *mut c_void,
+unsafe fn get_copyable_footprints_inner(
     resource_desc: *const D3D12_RESOURCE_DESC,
     first_subresource: u32,
     num_subresources: u32,
@@ -1164,7 +1260,6 @@ pub(super) unsafe extern "win64" fn dev_get_copyable_footprints(
     row_size_in_bytes: *mut u64,
     total_bytes: *mut u64,
 ) {
-    trace_device_slot(38, "GetCopyableFootprints", this);
     if resource_desc.is_null() {
         if !total_bytes.is_null() {
             // SAFETY: Checked non-null.
@@ -1303,6 +1398,264 @@ pub(super) unsafe extern "win64" fn dev_get_copyable_footprints(
     if !total_bytes.is_null() {
         // SAFETY: Checked non-null.
         unsafe { *total_bytes = computed_total };
+    }
+}
+
+nyxia_guest_fn! {
+pub(super) unsafe extern "win64" fn dev_get_copyable_footprints(
+    this: *mut c_void,
+    resource_desc: *const D3D12_RESOURCE_DESC,
+    first_subresource: u32,
+    num_subresources: u32,
+    base_offset: u64,
+    layouts: *mut D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    num_rows: *mut u32,
+    row_size_in_bytes: *mut u64,
+    total_bytes: *mut u64,
+) {
+    trace_device_slot(38, "GetCopyableFootprints", this);
+    // SAFETY: Caller passes Win64 `GetCopyableFootprints` arguments.
+    unsafe {
+        get_copyable_footprints_inner(
+            resource_desc,
+            first_subresource,
+            num_subresources,
+            base_offset,
+            layouts,
+            num_rows,
+            row_size_in_bytes,
+            total_bytes,
+        );
+    }
+}
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn get_resource_allocation_info_array(
+    slot: u32,
+    method: &'static str,
+    arg1: *mut c_void,
+    arg2: *mut c_void,
+    num_resource_descs: u32,
+    p_resource_descs: *const c_void,
+    is_desc1: bool,
+    p_resource_allocation_info1: *mut D3D12_RESOURCE_ALLOCATION_INFO1,
+) -> *mut D3D12_RESOURCE_ALLOCATION_INFO {
+    let call = device_registry::resolve_sret_call(arg1, arg2);
+    trace_device_slot(slot, method, call.this);
+    if call.result.is_null()
+        || call.result_refused_device
+        || !(call.result as usize).is_multiple_of(align_of::<D3D12_RESOURCE_ALLOCATION_INFO>())
+    {
+        return std::ptr::null_mut();
+    }
+    let result = call.result.cast::<D3D12_RESOURCE_ALLOCATION_INFO>();
+    let write_pair = |size: u64, align: u64| {
+        // SAFETY: `result` was verified non-null, non-device, and aligned above.
+        unsafe {
+            *result = D3D12_RESOURCE_ALLOCATION_INFO {
+                size_in_bytes: size,
+                alignment: align,
+            };
+        }
+        result
+    };
+    if !call.this_is_device {
+        return write_pair(u64::MAX, 0);
+    }
+    // SAFETY: `call.this_is_device` confirmed a live registered `ID3D12Device`.
+    let Some(dev) = (unsafe { ID3D12Device::from_raw(call.this) }) else {
+        return write_pair(u64::MAX, 0);
+    };
+    if num_resource_descs == 0 {
+        return write_pair(0, 0);
+    }
+    if p_resource_descs.is_null() {
+        return write_pair(u64::MAX, 0);
+    }
+    let info1_present = !p_resource_allocation_info1.is_null();
+    if info1_present
+        && !(p_resource_allocation_info1 as usize)
+            .is_multiple_of(align_of::<D3D12_RESOURCE_ALLOCATION_INFO1>())
+    {
+        return write_pair(u64::MAX, 0);
+    }
+    let count = num_resource_descs as usize;
+    let desc_stride = if is_desc1 {
+        std::mem::size_of::<D3D12_RESOURCE_DESC1>()
+    } else {
+        std::mem::size_of::<D3D12_RESOURCE_DESC>()
+    };
+    let Some(desc_bytes) = count.checked_mul(desc_stride) else {
+        return write_pair(u64::MAX, 0);
+    };
+    let info1_bytes = if info1_present {
+        count.checked_mul(std::mem::size_of::<D3D12_RESOURCE_ALLOCATION_INFO1>())
+    } else {
+        Some(0)
+    };
+    if desc_bytes > isize::MAX as usize || info1_bytes.is_none_or(|b| b > isize::MAX as usize) {
+        return write_pair(u64::MAX, 0);
+    }
+
+    let mut staged = if info1_present {
+        Vec::with_capacity(count)
+    } else {
+        Vec::new()
+    };
+    let mut total_size = 0u64;
+    let mut max_align = 1u64;
+    for i in 0..count {
+        let rd = if is_desc1 {
+            // SAFETY: Caller supplies `num_resource_descs` readable `D3D12_RESOURCE_DESC1` entries.
+            let d1 = unsafe {
+                std::ptr::read_unaligned(p_resource_descs.cast::<D3D12_RESOURCE_DESC1>().add(i))
+            };
+            let region = d1.sampler_feedback_mip_region;
+            if region.width != 0 || region.height != 0 || region.depth != 0 {
+                return write_pair(u64::MAX, 0);
+            }
+            d1.prefix()
+        } else {
+            // SAFETY: Caller supplies `num_resource_descs` readable `D3D12_RESOURCE_DESC` entries.
+            unsafe {
+                std::ptr::read_unaligned(p_resource_descs.cast::<D3D12_RESOURCE_DESC>().add(i))
+            }
+        };
+        let answer =
+            resource_alloc_info_for_desc(dev.state.host.as_ref(), dev.state.device_origin, &rd);
+        trace_allocation_info_desc(slot, i, count, &rd, answer);
+        let Some((size, align)) = answer else {
+            return write_pair(u64::MAX, 0);
+        };
+        let Some(aligned_offset) = align_up_checked(total_size, align) else {
+            return write_pair(u64::MAX, 0);
+        };
+        let Some(next_total) = aligned_offset.checked_add(size) else {
+            return write_pair(u64::MAX, 0);
+        };
+        if info1_present {
+            staged.push(D3D12_RESOURCE_ALLOCATION_INFO1 {
+                offset: aligned_offset,
+                alignment: align,
+                size_in_bytes: size,
+            });
+        }
+        total_size = next_total;
+        max_align = max_align.max(align);
+    }
+
+    if info1_present {
+        for (i, entry) in staged.into_iter().enumerate() {
+            // SAFETY: `p_resource_allocation_info1` was checked non-null, aligned, and within
+            // `isize` bounds for `count` writable entries.
+            unsafe { std::ptr::write(p_resource_allocation_info1.add(i), entry) };
+        }
+    }
+    write_pair(total_size, max_align)
+}
+
+nyxia_guest_fn! {
+/// `ID3D12Device4::GetResourceAllocationInfo1` (slot 56) with dual-convention `sret` support.
+pub(super) unsafe extern "win64" fn dev_get_resource_allocation_info1(
+    arg1: *mut c_void,
+    arg2: *mut c_void,
+    _visible_mask: u32,
+    num_resource_descs: u32,
+    resource_descs: *const D3D12_RESOURCE_DESC,
+    resource_allocation_info1: *mut c_void,
+) -> *mut D3D12_RESOURCE_ALLOCATION_INFO {
+    // SAFETY: Caller passes Win64 `GetResourceAllocationInfo1` arguments.
+    unsafe {
+        get_resource_allocation_info_array(
+            56,
+            "GetResourceAllocationInfo1",
+            arg1,
+            arg2,
+            num_resource_descs,
+            resource_descs.cast::<c_void>(),
+            false,
+            resource_allocation_info1.cast::<D3D12_RESOURCE_ALLOCATION_INFO1>(),
+        )
+    }
+}
+}
+
+nyxia_guest_fn! {
+/// `ID3D12Device8::GetResourceAllocationInfo2` (slot 68) with dual-convention `sret` support.
+pub(super) unsafe extern "win64" fn dev_get_resource_allocation_info2(
+    arg1: *mut c_void,
+    arg2: *mut c_void,
+    _visible_mask: u32,
+    num_resource_descs: u32,
+    resource_descs: *const c_void,
+    resource_allocation_info1: *mut c_void,
+) -> *mut D3D12_RESOURCE_ALLOCATION_INFO {
+    // SAFETY: Caller passes Win64 `GetResourceAllocationInfo2` arguments.
+    unsafe {
+        get_resource_allocation_info_array(
+            68,
+            "GetResourceAllocationInfo2",
+            arg1,
+            arg2,
+            num_resource_descs,
+            resource_descs,
+            true,
+            resource_allocation_info1.cast::<D3D12_RESOURCE_ALLOCATION_INFO1>(),
+        )
+    }
+}
+}
+
+nyxia_guest_fn! {
+/// `ID3D12Device8::GetCopyableFootprints1` (slot 72): lower `D3D12_RESOURCE_DESC1` prefix to
+/// `GetCopyableFootprints`.
+pub(super) unsafe extern "win64" fn dev_get_copyable_footprints1(
+    this: *mut c_void,
+    resource_desc: *const c_void,
+    first_subresource: u32,
+    num_subresources: u32,
+    base_offset: u64,
+    layouts: *mut c_void,
+    num_rows: *mut u32,
+    row_size_in_bytes: *mut u64,
+    total_bytes: *mut u64,
+) {
+    trace_device_slot(72, "GetCopyableFootprints1", this);
+    if !is_active_device(this) {
+        return;
+    }
+    if resource_desc.is_null() {
+        if !total_bytes.is_null() {
+            // SAFETY: Checked non-null.
+            unsafe { *total_bytes = u64::MAX };
+        }
+        return;
+    }
+    // SAFETY: Non-null guest `D3D12_RESOURCE_DESC1` pointer; copied once with an unaligned read.
+    let desc1 = unsafe { std::ptr::read_unaligned(resource_desc.cast::<D3D12_RESOURCE_DESC1>()) };
+    let region = desc1.sampler_feedback_mip_region;
+    if region.width != 0 || region.height != 0 || region.depth != 0 {
+        if !total_bytes.is_null() {
+            // SAFETY: Checked non-null.
+            unsafe { *total_bytes = u64::MAX };
+        }
+        return;
+    }
+    let prefix = desc1.prefix();
+    // SAFETY: `prefix` is a valid stack `D3D12_RESOURCE_DESC`; output pointers match the Win64
+    // `GetCopyableFootprints` contract.
+    unsafe {
+        get_copyable_footprints_inner(
+            &prefix,
+            first_subresource,
+            num_subresources,
+            base_offset,
+            layouts.cast::<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>(),
+            num_rows,
+            row_size_in_bytes,
+            total_bytes,
+        );
     }
 }
 }

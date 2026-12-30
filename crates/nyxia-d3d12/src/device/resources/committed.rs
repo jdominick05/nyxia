@@ -17,8 +17,8 @@ use crate::trace::{
     ResourceInitialSpecDiag, trace_device_slot,
 };
 use crate::types::{
-    D3D12_BARRIER_LAYOUT, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_HEAP_FLAG_NONE,
-    D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1,
+    D3D12_BARRIER_LAYOUT, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_HEAP_FLAGS,
+    D3D12_HEAP_PROPERTIES, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1,
     D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_NONE,
     D3D12_RESOURCE_STATES, DXGI_FORMAT, d3d12_committed_resource_footprint,
     d3d12_guest_committed_resource_attributes, d3d12_state_to_gantry,
@@ -38,7 +38,7 @@ use super::{
     d3d12_resource_desc_to_gantry, d3d12_resource_desc_to_gantry_with_state, fail_resource_create,
     fail_resource_create_host, map_resource_host_error, read_and_validate_desc1,
     validate_committed_heap_properties, validate_committed_resource_shape,
-    validate_resource_barrier_layout,
+    validate_resource_barrier_layout, with_resolved_mip_levels,
 };
 
 /// Failure of committed-resource host/guest backing before any `ResourceInner` exists.
@@ -567,9 +567,9 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_committed_resource(
     let res = new_resource_with_guest_allocation_and_xbox_texture_backing(
         Arc::clone(&dev.state.host),
         handle,
-        rd,
+        with_resolved_mip_levels(rd),
         hp,
-        D3D12_HEAP_FLAG_NONE,
+        heap_flags,
         memory_class,
         gpu_address,
         &dev.state.upload_tracker,
@@ -891,7 +891,7 @@ unsafe fn create_committed_resource_public_inner(
     let res = new_resource_with_guest_allocation_and_xbox_texture_backing(
         Arc::clone(&dev.state.host),
         handle,
-        rd,
+        with_resolved_mip_levels(rd),
         hp,
         heap_flags,
         memory_class,

@@ -18,8 +18,7 @@ use crate::dxgi::LUID;
 use crate::trace::{CreateResourceFailureDiag, trace_create_resource_failure, trace_device_slot};
 use crate::types::{
     D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_DEFAULT,
-    D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_ALLOCATION_INFO,
-    D3D12_RESOURCE_DESC,
+    D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD,
 };
 
 macro_rules! hresult_notimpl_stub {
@@ -234,7 +233,6 @@ hresult_notimpl_stub!(
     "OpenExistingHeapFromFileMapping"
 );
 hresult_notimpl_stub!(dev_enqueue_make_resident, 50, "EnqueueMakeResident");
-hresult_notimpl_stub!(dev_create_command_list1, 51, "CreateCommandList1");
 hresult_notimpl_stub!(
     dev_create_protected_resource_session,
     52,
@@ -246,43 +244,6 @@ create_resource_notimpl_stub!(
     "CreateCommittedResource1"
 );
 create_resource_notimpl_stub!(dev_create_reserved_resource1, 55, "CreateReservedResource1");
-
-nyxia_guest_fn! {
-/// `ID3D12Device4::GetResourceAllocationInfo1` (slot 56): invalid-desc sentinel, no out writes.
-///
-/// Dual-convention sret: `arg1` is either the registered device `this` with `result` in `arg2`
-/// (MSVC member order), or the guest sret buffer with `this` in `arg2`; `r8d = visible_mask`,
-/// `r9d = num_resource_descs`, then stack `resource_descs` and `resource_allocation_info1`.
-/// `this`, `resource_descs`, and `resource_allocation_info1` are never read or written; the
-/// sentinel goes only through a non-null, aligned, non-device `result`, also returned in `rax`.
-pub(crate) unsafe extern "win64" fn dev_get_resource_allocation_info1(
-    arg1: *mut c_void,
-    arg2: *mut c_void,
-    _visible_mask: u32,
-    _num_resource_descs: u32,
-    _resource_descs: *const D3D12_RESOURCE_DESC,
-    _resource_allocation_info1: *mut c_void,
-) -> *mut D3D12_RESOURCE_ALLOCATION_INFO {
-    let call = resolve_sret_call(arg1, arg2);
-    trace_device_slot(56, "GetResourceAllocationInfo1", call.this);
-    if call.result.is_null()
-        || call.result_refused_device
-        || (call.result as usize) % align_of::<D3D12_RESOURCE_ALLOCATION_INFO>() != 0
-    {
-        return std::ptr::null_mut();
-    }
-    let result = call.result as *mut D3D12_RESOURCE_ALLOCATION_INFO;
-    // SAFETY: `result` was resolved as non-device, checked non-null and aligned, and is
-    // caller-provided writable out storage.
-    unsafe {
-        *result = D3D12_RESOURCE_ALLOCATION_INFO {
-            size_in_bytes: u64::MAX,
-            alignment: 0,
-        };
-    }
-    result
-}
-}
 
 hresult_notimpl_stub!(dev_create_lifetime_tracker, 57, "CreateLifetimeTracker");
 
@@ -353,43 +314,6 @@ hresult_notimpl_stub!(
 );
 
 nyxia_guest_fn! {
-/// `ID3D12Device8::GetResourceAllocationInfo2` (slot 68): invalid-desc sentinel, no out writes.
-///
-/// Dual-convention sret: `arg1` is either the registered device `this` with `result` in `arg2`
-/// (MSVC member order), or the guest sret buffer with `this` in `arg2`; `r8d = visible_mask`,
-/// `r9d = num_resource_descs`, then stack `resource_descs` and `resource_allocation_info1`.
-/// `this`, `resource_descs`, and `resource_allocation_info1` are never read or written; the
-/// sentinel goes only through a non-null, aligned, non-device `result`, also returned in `rax`.
-pub(crate) unsafe extern "win64" fn dev_get_resource_allocation_info2(
-    arg1: *mut c_void,
-    arg2: *mut c_void,
-    _visible_mask: u32,
-    _num_resource_descs: u32,
-    _resource_descs: *const c_void,
-    _resource_allocation_info1: *mut c_void,
-) -> *mut D3D12_RESOURCE_ALLOCATION_INFO {
-    let call = resolve_sret_call(arg1, arg2);
-    trace_device_slot(68, "GetResourceAllocationInfo2", call.this);
-    if call.result.is_null()
-        || call.result_refused_device
-        || (call.result as usize) % align_of::<D3D12_RESOURCE_ALLOCATION_INFO>() != 0
-    {
-        return std::ptr::null_mut();
-    }
-    let result = call.result as *mut D3D12_RESOURCE_ALLOCATION_INFO;
-    // SAFETY: `result` was resolved as non-device, checked non-null and aligned, and is
-    // caller-provided writable out storage.
-    unsafe {
-        *result = D3D12_RESOURCE_ALLOCATION_INFO {
-            size_in_bytes: u64::MAX,
-            alignment: 0,
-        };
-    }
-    result
-}
-}
-
-nyxia_guest_fn! {
 pub(crate) unsafe extern "win64" fn dev_create_sampler_feedback_unordered_access_view(
     this: *mut c_void,
     _targeted_resource: *mut c_void,
@@ -397,22 +321,6 @@ pub(crate) unsafe extern "win64" fn dev_create_sampler_feedback_unordered_access
     _dest_descriptor: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) {
     trace_device_slot(71, "CreateSamplerFeedbackUnorderedAccessView", this);
-}
-}
-
-nyxia_guest_fn! {
-pub(crate) unsafe extern "win64" fn dev_get_copyable_footprints1(
-    this: *mut c_void,
-    _resource_desc: *const c_void,
-    _first_subresource: u32,
-    _num_subresources: u32,
-    _base_offset: u64,
-    _layouts: *mut c_void,
-    _num_rows: *mut u32,
-    _row_size_in_bytes: *mut u64,
-    _total_bytes: *mut u64,
-) {
-    trace_device_slot(72, "GetCopyableFootprints1", this);
 }
 }
 

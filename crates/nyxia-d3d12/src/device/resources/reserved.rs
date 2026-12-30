@@ -29,7 +29,7 @@ use super::super::{ID3D12Device, is_active_device, return_com_interface, return_
 use super::{
     GantryResourceDesc, PUBLIC_RESOURCE_FLAGS_MASK, UNSUPPORTED_RESOURCE_FLAGS_MASK,
     d3d12_resource_desc_to_gantry_with_state, fail_resource_create, fail_resource_create_host,
-    map_resource_host_error, validate_resource_barrier_layout,
+    map_resource_host_error, validate_resource_barrier_layout, with_resolved_mip_levels,
 };
 
 struct CreateReservedResource2Trace {
@@ -296,7 +296,7 @@ unsafe fn create_reserved_resource2_inner(
     let res = new_reserved_resource_with_reaper_and_drop_hook(
         Arc::clone(&dev.state.host),
         handle,
-        rd,
+        with_resolved_mip_levels(rd),
         D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
         D3D12_HEAP_FLAG_NONE,
         MemoryClass::Device,
