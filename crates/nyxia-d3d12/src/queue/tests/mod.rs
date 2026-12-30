@@ -8219,13 +8219,15 @@ fn completion_worker_reports_cpu_work_until_it_is_done() {
     let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
     let fence = host.create_fence(0).expect("fence");
     let reaper = Arc::new(ScratchBufferReaper::new(Arc::clone(&host), fence));
-    let mut worker = QueueCompletionWorker::new(&reaper).expect("worker");
+    let writes = Arc::default();
+    let mut worker = QueueCompletionWorker::new(&reaper, &writes).expect("worker");
     let item = |fence_value, has_shared_readbacks| CompletionWorkItem {
         fence_value,
         uma_copies: Vec::new(),
         query_resolves: Vec::new(),
         bop_writes: Vec::new(),
         has_shared_readbacks,
+        after: Vec::new(),
     };
     worker.enqueue(item(1, true));
     // Nothing to write on the CPU: not counted.

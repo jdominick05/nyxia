@@ -11,7 +11,7 @@
 use std::ffi::c_void;
 use std::mem::{align_of, offset_of, size_of};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -23,6 +23,10 @@ use crate::com::{
     S_OK, unknown_vtbl,
 };
 use crate::exports::refused_by_quiet_exit;
+use crate::queue::WritesAhead;
+use holds::Holds;
+
+mod holds;
 
 /// `IID_ID3D12Fence1` (`{433685fe-e22b-4ca0-a8db-b5b4f4dd0e4a}`).
 const IID_ID3D12FENCE1: GUID = GUID::new(
@@ -390,6 +394,8 @@ struct FenceLiveMirror {
     shutdown: AtomicBool,
     wake_lock: Mutex<()>,
     wake_cv: Condvar,
+    /// Signalled values that wait for CPU writes; every read of the host value goes through it.
+    holds: Holds,
 }
 
 const _: () = {
@@ -535,7 +541,11 @@ fn fence_waiter_loop(state: Arc<Mutex<FenceWaiterState>>, cv: Arc<Condvar>) {
                 continue;
             }
             match entry.host.fence_value(entry.id) {
-                Ok(gpu) => {
+                Ok(reached) => {
+                    let gpu = entry
+                        .mirror
+                        .as_ref()
+                        .map_or(reached, |m| m.holds.visible(reached));
                     if let Some(m) = &entry.mirror {
                         m.completed.0.fetch_max(gpu, Ordering::Release);
                     }
@@ -623,7 +633,8 @@ impl FenceState {
             "notify_gpu_signal",
             mirror_exposed,
         ) {
-            self.mirror.completed.0.fetch_max(gpu, Ordering::Release);
+            let seen = self.mirror.holds.visible(gpu);
+            self.mirror.completed.0.fetch_max(seen, Ordering::Release);
         }
         if mirror_exposed {
             let _guard = self
@@ -634,6 +645,28 @@ impl FenceState {
             self.mirror.wake_cv.notify_all();
         }
         default_fence_waiter().notify();
+    }
+
+    /// A queue is about to signal `value` while `writes` of its earlier work are outstanding:
+    /// the guest must not see the value before they are done.
+    pub(crate) fn hold_until(&self, value: u64, writes: Vec<WritesAhead>) {
+        let signalled = self
+            .cpu_value
+            .load(Ordering::Acquire)
+            .max(self.mirror.completed.0.load(Ordering::Acquire))
+            .max(self.mirror.pending_gpu_target.load(Ordering::Acquire));
+        self.mirror.holds.add(value, writes.clone(), signalled);
+        for ahead in writes {
+            let mirror = Arc::downgrade(&self.mirror);
+            let host = Arc::clone(&self.host);
+            let id = self.id;
+            ahead.when_done(move || publish_released(host.as_ref(), id, &mirror));
+        }
+    }
+
+    /// The outstanding CPU writes that stand between the guest and `value`.
+    pub(crate) fn writes_before(&self, value: u64) -> Vec<WritesAhead> {
+        self.mirror.holds.writes_before(value)
     }
 
     fn ensure_watcher_started(&self) {
@@ -662,6 +695,25 @@ impl FenceState {
     }
 }
 
+/// The writes a held value waited for are done: show it now to whoever is waiting.
+fn publish_released(host: &dyn HostGpu, id: FenceId, mirror: &Weak<FenceLiveMirror>) {
+    let Some(mirror) = mirror.upgrade() else {
+        return;
+    };
+    if mirror.shutdown.load(Ordering::Acquire) {
+        return;
+    }
+    if let Ok(reached) = host.fence_value(id) {
+        let seen = mirror.holds.visible(reached);
+        mirror.completed.0.fetch_max(seen, Ordering::Release);
+    }
+    {
+        let _guard = mirror.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+        mirror.wake_cv.notify_all();
+    }
+    default_fence_waiter().notify();
+}
+
 fn fence_watcher_loop(host: Arc<dyn HostGpu>, id: FenceId, mirror: Arc<FenceLiveMirror>) {
     crate::frame_cost::mark_background_thread();
     const WAIT_TIMEOUT_NS: u64 = 2_000_000;
@@ -687,11 +739,23 @@ fn fence_watcher_loop(host: Arc<dyn HostGpu>, id: FenceId, mirror: Arc<FenceLive
         if let Ok(gpu) =
             poll_host_fence_value(host.as_ref(), id, "fence_watcher_loop", mirror_exposed)
         {
-            mirror.completed.0.fetch_max(gpu, Ordering::Release);
+            let seen = mirror.holds.visible(gpu);
+            mirror.completed.0.fetch_max(seen, Ordering::Release);
         }
         match wait_res {
             Ok(()) => {
-                mirror.completed.0.fetch_max(target, Ordering::Release);
+                let seen = mirror.holds.visible(target);
+                mirror.completed.0.fetch_max(seen, Ordering::Release);
+                if seen < target {
+                    // Reached by the GPU and held: the wait above no longer blocks.
+                    let guard = mirror.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if !mirror.shutdown.load(Ordering::Acquire) {
+                        let _ = mirror
+                            .wake_cv
+                            .wait_timeout(guard, Duration::from_millis(1))
+                            .unwrap_or_else(|e| e.into_inner());
+                    }
+                }
             }
             Err(GpuError::Timeout) => {}
             Err(_) => {
@@ -791,6 +855,7 @@ pub fn new_fence_with_flags(
         shutdown: AtomicBool::new(false),
         wake_lock: Mutex::new(()),
         wake_cv: Condvar::new(),
+        holds: Holds::default(),
     });
     ComObject::new(
         &FENCE_VTBL,
@@ -838,7 +903,7 @@ unsafe extern "win64" fn fence_get_completed_value(this: *mut c_void) -> u64 {
         }
     });
     let cpu = obj.state.cpu_value.load(Ordering::Acquire);
-    let v = gpu.max(cpu);
+    let v = obj.state.mirror.holds.visible(gpu).max(cpu);
     crate::cmdlist::flush_ready_b4g4r4a4_readbacks(&obj.state.host);
     obj.state.mirror.completed.0.fetch_max(v, Ordering::Release);
     v
@@ -863,7 +928,7 @@ unsafe extern "win64" fn fence_set_event_on_completion(
         obj.state.is_mirror_exposed(),
     )
     .unwrap_or(0);
-    if cpu.max(gpu) >= value {
+    if cpu.max(obj.state.mirror.holds.visible(gpu)) >= value {
         crate::cmdlist::flush_ready_b4g4r4a4_readbacks(&obj.state.host);
         if let Some(signaler) = &obj.state.event_signaler {
             signaler(h_event);
@@ -892,6 +957,10 @@ unsafe extern "win64" fn fence_set_event_on_completion(
         .is_err()
     {
         return E_FAIL;
+    }
+    // Reached by the GPU; the CPU writes ahead of the value may still be running.
+    for writes in obj.state.writes_before(value) {
+        writes.wait(|| false);
     }
     crate::cmdlist::flush_ready_b4g4r4a4_readbacks(&obj.state.host);
     if let Some(signaler) = &obj.state.event_signaler {
@@ -962,7 +1031,7 @@ unsafe extern "win64" fn fence_get_completed_value_pointer(this: *mut c_void) ->
     )
     .unwrap_or(0);
     let cpu = obj.state.cpu_value.load(Ordering::Acquire);
-    let val = gpu.max(cpu);
+    let val = obj.state.mirror.holds.visible(gpu).max(cpu);
     let synced = obj
         .state
         .mirror
@@ -1329,6 +1398,7 @@ mod tests {
             shutdown: AtomicBool::new(false),
             wake_lock: Mutex::new(()),
             wake_cv: Condvar::new(),
+            holds: Holds::default(),
         });
 
         // Enqueue early uncompleted wait first, then fast wait second.

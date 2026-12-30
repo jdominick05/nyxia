@@ -1178,8 +1178,9 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 );
                 return;
             }
-            if needs_worker && tl.worker.is_none() {
-                match QueueCompletionWorker::new(&tl.reaper) {
+            // Readbacks are CPU writes too: a signal waits for what the worker has.
+            if (needs_worker || !pending_rbs.is_empty()) && tl.worker.is_none() {
+                match QueueCompletionWorker::new(&tl.reaper, &obj.state.writes.own) {
                     Ok(w) => tl.worker = Some(w),
                     Err(error) => {
                         drop(tl_guard);
@@ -1312,6 +1313,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                             query_resolves: pending_query_resolves,
                             bop_writes: pending_bop_writes,
                             has_shared_readbacks,
+                            after: obj.state.writes.waited(),
                         });
                         tl.last_worker_ticket = ticket;
                     }
@@ -1650,6 +1652,8 @@ pub(super) unsafe extern "win64" fn queue_signal(
             return E_FAIL;
         }
     };
+    // Before the submit, so that no reader can see the value first.
+    fence.state.hold_until(value, obj.state.writes.ahead());
     let res = (|| {
         obj.state
             .host
@@ -1749,6 +1753,8 @@ pub(super) unsafe extern "win64" fn queue_wait(
     obj.state.release_sync_cmdlist(cmd, res.is_ok());
     match res {
         Ok(()) => {
+            // What this queue signals from here on also follows the writes behind `value`.
+            obj.state.writes.inherit(fence.state.writes_before(value));
             trace_queue_submit_ok(QueueDiagOperation::Wait, obj.state.desc, 1, 1, Some(value));
             S_OK
         }
