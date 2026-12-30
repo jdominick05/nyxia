@@ -3456,8 +3456,40 @@ impl HostGpu for ShadowHookHost {
     }
 }
 
+/// Run the test `name` of this module alone, in a process of its own, and say so; in that process
+/// this returns `false` and the test goes on.
+///
+/// `try_query_shadowed_guest_va` answers `None` while anything holds the process-wide arena list or
+/// an arena, which other tests do whenever they make, drop or walk one. A test that expects an
+/// answer can only expect it when nothing else runs.
+fn ran_alone(name: &str) -> bool {
+    const ALONE: &str = "NYXIA_SHADOW_QUERY_TEST_ALONE";
+    if std::env::var_os(ALONE).is_some() {
+        return false;
+    }
+    let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            &format!("cmdlist::tests::shadow_arena_tests::{name}"),
+            "--test-threads=1",
+        ])
+        .env(ALONE, "1")
+        .output()
+        .expect("run the test alone");
+    let text = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success() && text.contains("1 passed"),
+        "{text}{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    true
+}
+
 #[test]
 fn shadow_arena_immediate_fill_lock_free_wait_and_concurrent_distinct_slabs() {
+    if ran_alone("shadow_arena_immediate_fill_lock_free_wait_and_concurrent_distinct_slabs") {
+        return;
+    }
     let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
@@ -4222,6 +4254,9 @@ fn bvh_validate_evicted_or_refreshed_shadow_counts_unchecked_and_dedups_batch() 
 
 #[test]
 fn try_query_shadowed_guest_va_membership_and_eviction() {
+    if ran_alone("try_query_shadowed_guest_va_membership_and_eviction") {
+        return;
+    }
     let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
@@ -4755,6 +4790,9 @@ fn shadow_arena_loop2_readonly_uma_not_recorded_in_mutating_subranges() {
 
 #[test]
 fn try_query_shadowed_guest_va_resolves_sparse_aliases_eviction_and_contention() {
+    if ran_alone("try_query_shadowed_guest_va_resolves_sparse_aliases_eviction_and_contention") {
+        return;
+    }
     let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
