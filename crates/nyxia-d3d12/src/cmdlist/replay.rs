@@ -110,7 +110,7 @@ pub(crate) fn replay_ops_with_boundary(
     )
 }
 
-fn restore_replay_indirect_chunk(
+pub(super) fn restore_replay_indirect_chunk(
     host: &dyn HostGpu,
     cmd: CommandListId,
     indirect_chunks: &mut Vec<BufferId>,
@@ -395,6 +395,61 @@ pub(super) fn replay_ops_with_boundary_and_va(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn resolve_replay_indirect_with_shadow_roots(
+    host: &dyn HostGpu,
+    id: CommandListId,
+    kind: CommandListKind,
+    sa: &ShadowArenaOwner,
+    arg_address: u64,
+    arg_span: u64,
+    count_address: Option<u64>,
+    in_pass: bool,
+    indirect_chunks: &mut Vec<BufferId>,
+    shadow_roots: &mut Option<super::replay_shadow_roots::ReplayShadowRoots>,
+) -> GpuResult<(u64, Option<u64>)> {
+    if let Some(sr) = shadow_roots.as_mut() {
+        sr.sync_before_use(host, id, kind, sa, in_pass, indirect_chunks)?;
+    }
+    let (mut eff_arg, mut eff_cnt) = resolve_indirect_args_for_replay(
+        host,
+        id,
+        kind,
+        sa,
+        arg_address,
+        arg_span,
+        count_address,
+        !in_pass,
+        indirect_chunks,
+    )?;
+    if !in_pass
+        && let Some(sr) = shadow_roots.as_mut()
+        && sa.generation() != sr.last_gen()
+    {
+        // `resolve_indirect_args_for_replay` promoted a `Mixed` indirect-arg/count range (or a
+        // concurrent thread advanced `sa.generation()`): re-synchronize live root descriptors
+        // outside the render pass, then re-establish indirect-argument barriers if any chunk was
+        // restored for a root promotion.
+        sr.sync_before_use(host, id, kind, sa, false, indirect_chunks)?;
+        (eff_arg, eff_cnt) = resolve_indirect_args_for_replay(
+            host,
+            id,
+            kind,
+            sa,
+            arg_address,
+            arg_span,
+            count_address,
+            true,
+            indirect_chunks,
+        )?;
+        if sa.generation() != sr.last_gen() {
+            // Rebind-only fallback without emitting barriers that would undo `IndirectArgument`.
+            sr.sync_before_use(host, id, kind, sa, true, indirect_chunks)?;
+        }
+    }
+    Ok((eff_arg, eff_cnt))
+}
+
 /// [`replay_ops_with_boundary_and_va`], also timing marked RT dispatches.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn replay_ops_timed(
@@ -415,6 +470,8 @@ pub(super) fn replay_ops_timed(
         .then_some(shadow_arena)
         .flatten()
         .filter(|sa| sa.has_any());
+    let mut shadow_roots =
+        active_sa.map(|sa| super::replay_shadow_roots::ReplayShadowRoots::new(sa.generation()));
     let mut in_pass = false;
     let mut indirect_chunks: Vec<BufferId> = Vec::new();
     for (op_idx, op) in ops.iter().enumerate() {
@@ -425,6 +482,9 @@ pub(super) fn replay_ops_timed(
         match op {
             ReplayOp::BeginRenderPass { .. } => {
                 if let Some(sa) = active_sa {
+                    if let Some(sr) = shadow_roots.as_mut() {
+                        sr.sync_before_use(host, id, kind, sa, false, &mut indirect_chunks)?;
+                    }
                     let to_transition = collect_pass_indirect_shadow_chunks(
                         sa,
                         &ops[op_idx + 1..],
@@ -452,6 +512,18 @@ pub(super) fn replay_ops_timed(
                 in_pass = false;
                 op.replay(host, id)?;
             }
+            ReplayOp::BindGraphicsPipeline(pipe) => {
+                if let Some(sr) = shadow_roots.as_mut() {
+                    sr.on_bind_graphics_pipeline(*pipe);
+                }
+                op.replay(host, id)?;
+            }
+            ReplayOp::BindComputePipeline(pipe) => {
+                if let Some(sr) = shadow_roots.as_mut() {
+                    sr.on_bind_compute_pipeline(*pipe);
+                }
+                op.replay(host, id)?;
+            }
             ReplayOp::Barriers(barriers) => {
                 if !in_pass
                     && !indirect_chunks.is_empty()
@@ -476,6 +548,17 @@ pub(super) fn replay_ops_timed(
             ReplayOp::Dispatch(_) => {
                 if !in_pass && !indirect_chunks.is_empty() {
                     restore_all_replay_indirect_chunks(host, id, &mut indirect_chunks)?;
+                }
+                if let (Some(sa), Some(sr)) = (active_sa, shadow_roots.as_mut()) {
+                    sr.sync_before_use(host, id, kind, sa, in_pass, &mut indirect_chunks)?;
+                }
+                op.replay(host, id)?;
+            }
+            ReplayOp::Draw(_) | ReplayOp::DrawIndexed(_) | ReplayOp::DrawMeshTasks(_)
+                if let Some(sa) = active_sa =>
+            {
+                if let Some(sr) = shadow_roots.as_mut() {
+                    sr.sync_before_use(host, id, kind, sa, in_pass, &mut indirect_chunks)?;
                 }
                 op.replay(host, id)?;
             }
@@ -694,6 +777,8 @@ pub(super) fn replay_ops_timed(
                 }
             }
             ReplayOp::SetMutatingRootDescriptor(desc) if let Some(sa) = active_sa => {
+                let mut eff_addr = desc.address;
+                let mut deferred_in_pass = false;
                 if let Some((slab_id, slab_off, entry)) = sa.find_by_slab_bda(desc.address) {
                     let end = slab_off.saturating_add(desc.size);
                     let mut class = entry.classify_range(slab_off, end);
@@ -735,6 +820,7 @@ pub(super) fn replay_ops_timed(
                     if class == RangeClassification::AllShadow {
                         match entry.resolve_range(slab_off, desc.size) {
                             Ok((shadow_bda, _, _)) => {
+                                eff_addr = shadow_bda;
                                 host.set_root_descriptor(
                                     id,
                                     gantry_host_api::command::RootDescriptor {
@@ -750,6 +836,9 @@ pub(super) fn replay_ops_timed(
                             Err(_) => return Err(GpuError::InvalidHandle),
                         }
                     } else {
+                        if in_pass {
+                            deferred_in_pass = true;
+                        }
                         // Unpromoted / Mixed while `in_pass == true` (or raced invalidation):
                         // NEVER bind uninitialized `S_shadow` VRAM (`#1072`).
                         op.replay(host, id)?;
@@ -757,8 +846,13 @@ pub(super) fn replay_ops_timed(
                 } else {
                     op.replay(host, id)?;
                 }
+                if let Some(sr) = shadow_roots.as_mut() {
+                    sr.record_bound(*desc, true, eff_addr, desc.size, deferred_in_pass);
+                }
             }
             ReplayOp::SetRootDescriptor(desc) if let Some(sa) = active_sa => {
+                let mut eff_addr = desc.address;
+                let mut deferred_in_pass = false;
                 if let Some((slab_id, slab_off, entry)) = sa.find_by_slab_bda(desc.address) {
                     let end = slab_off.saturating_add(desc.size);
                     let class = entry.classify_range(slab_off, end);
@@ -767,6 +861,7 @@ pub(super) fn replay_ops_timed(
                         RangeClassification::AllShadow => {
                             match entry.resolve_range(slab_off, desc.size) {
                                 Ok((shadow_bda, _, _)) => {
+                                    eff_addr = shadow_bda;
                                     host.set_root_descriptor(
                                         id,
                                         gantry_host_api::command::RootDescriptor {
@@ -811,6 +906,7 @@ pub(super) fn replay_ops_timed(
                                 {
                                     match entry.resolve_range(slab_off, desc.size) {
                                         Ok((shadow_bda, _, _)) => {
+                                            eff_addr = shadow_bda;
                                             host.set_root_descriptor(
                                                 id,
                                                 gantry_host_api::command::RootDescriptor {
@@ -829,6 +925,7 @@ pub(super) fn replay_ops_timed(
                                     op.replay(host, id)?;
                                 }
                             } else {
+                                deferred_in_pass = true;
                                 // `in_pass == true`: NEVER bind `shadow_bda` over unpromoted
                                 // `Guest` gaps (`#1072`).
                                 op.replay(host, id)?;
@@ -838,12 +935,15 @@ pub(super) fn replay_ops_timed(
                 } else {
                     op.replay(host, id)?;
                 }
+                if let Some(sr) = shadow_roots.as_mut() {
+                    sr.record_bound(*desc, false, eff_addr, desc.size, deferred_in_pass);
+                }
             }
             ReplayOp::DispatchIndirect(address) if !in_pass && let Some(sa) = active_sa => {
                 if !indirect_chunks.is_empty() {
                     restore_all_replay_indirect_chunks(host, id, &mut indirect_chunks)?;
                 }
-                let (eff_addr, _) = resolve_indirect_args_for_replay(
+                let (eff_addr, _) = resolve_replay_indirect_with_shadow_roots(
                     host,
                     id,
                     kind,
@@ -851,8 +951,9 @@ pub(super) fn replay_ops_timed(
                     *address,
                     12,
                     None,
-                    true,
+                    false,
                     &mut indirect_chunks,
+                    &mut shadow_roots,
                 )?;
                 host.dispatch_indirect(id, eff_addr)?;
             }
@@ -862,7 +963,7 @@ pub(super) fn replay_ops_timed(
                 }
                 let arg_span =
                     u64::from(args.count.max(1)).saturating_mul(u64::from(args.stride.max(12)));
-                let (eff_arg, eff_cnt) = resolve_indirect_args_for_replay(
+                let (eff_arg, eff_cnt) = resolve_replay_indirect_with_shadow_roots(
                     host,
                     id,
                     kind,
@@ -870,8 +971,9 @@ pub(super) fn replay_ops_timed(
                     args.address,
                     arg_span,
                     args.count_address,
-                    true,
+                    false,
                     &mut indirect_chunks,
+                    &mut shadow_roots,
                 )?;
                 let mut eff_args = *args;
                 eff_args.address = eff_arg;
@@ -890,7 +992,7 @@ pub(super) fn replay_ops_timed(
                 };
                 let arg_span = u64::from(args.count.max(1))
                     .saturating_mul(u64::from(args.stride.max(default_stride)));
-                let (eff_arg, eff_cnt) = resolve_indirect_args_for_replay(
+                let (eff_arg, eff_cnt) = resolve_replay_indirect_with_shadow_roots(
                     host,
                     id,
                     kind,
@@ -898,8 +1000,9 @@ pub(super) fn replay_ops_timed(
                     args.address,
                     arg_span,
                     args.count_address,
-                    !in_pass,
+                    in_pass,
                     &mut indirect_chunks,
+                    &mut shadow_roots,
                 )?;
                 let mut eff_args = *args;
                 eff_args.address = eff_arg;

@@ -23,6 +23,21 @@ const fn word_bit_mask(lo_bit: u32, hi_bit: u32) -> u64 {
     ones << lo_bit
 }
 
+#[repr(align(128))]
+struct CacheAlignedAtomicU64(AtomicU64);
+
+/// Process-wide monotonic counter bumped whenever a previously written host descriptor slot is
+/// overwritten back to [`crate::heap::CpuDescriptorSlot::Empty`] (for example via
+/// `CopyDescriptors` from an unwritten staging slot).
+///
+/// Cache-line aligned (`128` bytes to cover both x86-64 64 B and ARM64 128 B lines) so it never
+/// false-shares with neighboring `.bss` statics. Read-mostly outside the rare re-empty path:
+/// command-list flushes compare a per-phase cached epoch against one `Acquire` load of this
+/// counter to detect whether any unchanged bound descriptor table needs
+/// `ensure_table_ranges_written` re-run without walking bound tables on steady-state
+/// draws/dispatches.
+static EMPTY_SLOT_EPOCH: CacheAlignedAtomicU64 = CacheAlignedAtomicU64(AtomicU64::new(0));
+
 /// Lock-free bitmap and unwritten-slot counter for one host-backed descriptor heap.
 ///
 /// Bit `i` in `words[i / 64]` is `1` only after slot `i` has been written to the host (with
@@ -38,7 +53,7 @@ const fn word_bit_mask(lo_bit: u32, hi_bit: u32) -> u64 {
 ///     completed. Multiple threads may call them concurrently under `slots.read()`.
 ///   - `mark_empty_slot` MUST hold `HeapEntry::slots.write()`, which is mutually exclusive with
 ///     all `mark_written_*` and `mark_empty_slot` calls.
-/// - **Order between `words` and `unwritten_count`**:
+/// - **Order between `words`, `unwritten_count`, and `EMPTY_SLOT_EPOCH`**:
 ///   - On `0 -> 1` (`mark_written_*`): set bit(s) in `words` via `fetch_or(..., Ordering::AcqRel)`
 ///     FIRST, then subtract `(mask & !prev).count_ones()` from `unwritten_count` via
 ///     `fetch_sub(..., Ordering::AcqRel)`. Each `0 -> 1` transition is counted once even under
@@ -46,16 +61,21 @@ const fn word_bit_mask(lo_bit: u32, hi_bit: u32) -> u64 {
 ///     bit in `0..tracked_slots` is `1`.
 ///   - On `1 -> 0` (`mark_empty_slot`, exclusive under `slots.write()`): test whether the bit is
 ///     currently `1`; if so, increment `unwritten_count` via `fetch_add(1, Ordering::AcqRel)`
-///     FIRST, then clear the bit via `fetch_and(!bit, Ordering::AcqRel)`. Because `slots.write()`
-///     excludes concurrent bit mutations, no lock-free reader can observe `unwritten_count == 0`
-///     after a bit has been cleared.
-/// - **Lock-free readers** (`all_written`, `range_all_written`):
+///     FIRST, clear the bit via `fetch_and(!bit, Ordering::AcqRel)`, and FINALLY bump
+///     `EMPTY_SLOT_EPOCH` via `fetch_add(1, Ordering::AcqRel)`. Because `slots.write()` excludes
+///     concurrent bit mutations, no lock-free reader can observe `unwritten_count == 0` after a
+///     bit has been cleared, and any reader observing the bumped `EMPTY_SLOT_EPOCH` with
+///     `Ordering::Acquire` happens-after both the bitmap clear and `slots[slot] = Empty`.
+/// - **Lock-free readers** (`all_written`, `range_all_written`, `empty_slot_epoch`):
 ///   - Load `unwritten_count` with `Ordering::Acquire`. Seeing `0` synchronizes with the `AcqRel`
 ///     RMW chain on `unwritten_count` and thus transitively happens-after every preceding
 ///     `words[w].fetch_or(..., Ordering::AcqRel)` and every host descriptor write.
 ///   - Otherwise load each covering word in `words` with `Ordering::Acquire`; seeing all range
 ///     bits set synchronizes with the `AcqRel` RMW chain on each word and happens-after every
 ///     slot write in that range.
+///   - Load `EMPTY_SLOT_EPOCH` with `Ordering::Acquire` before checking bound tables, and store
+///     only that pre-check snapshot so concurrent re-empties during a check remain visible to the
+///     next draw/dispatch.
 #[derive(Debug)]
 pub(crate) struct WrittenSlotTracker {
     tracked_slots: u32,
@@ -91,6 +111,13 @@ impl WrittenSlotTracker {
             unwritten_count: AtomicU32::new(total_slots),
             words: words.into_boxed_slice(),
         }
+    }
+
+    /// Monotonic epoch bumped whenever a written host descriptor slot is overwritten back to
+    /// `Empty`.
+    #[inline]
+    pub(crate) fn empty_slot_epoch() -> u64 {
+        EMPTY_SLOT_EPOCH.0.load(Ordering::Acquire)
     }
 
     /// Single-load fast check: `true` when every slot in the heap is proven written.
@@ -192,6 +219,15 @@ impl WrittenSlotTracker {
     /// Caller MUST hold `HeapEntry::slots.write()`.
     #[inline]
     pub(crate) fn mark_empty_slot(&self, slot: u32) {
+        if self.tracked_slots == 0 {
+            // Tracking is disabled for oversized synthetic heaps (`> MAX_DESCRIPTOR_HEAP_DESCRIPTORS`,
+            // distinguished from 0-slot heaps by `unwritten_count != 0`): notify readers so
+            // unchanged bound tables re-scan `HeapEntry::slots`.
+            if self.unwritten_count.load(Ordering::Relaxed) != 0 {
+                EMPTY_SLOT_EPOCH.0.fetch_add(1, Ordering::AcqRel);
+            }
+            return;
+        }
         if slot >= self.tracked_slots {
             return;
         }
@@ -199,10 +235,12 @@ impl WrittenSlotTracker {
         let bit = 1u64 << (slot % 64);
         // Under exclusive `slots.write()`, no other thread can mutate `self.words[w]`.
         // Increment `unwritten_count` BEFORE clearing the bit so lock-free readers never see
-        // `all_written() == true` after a bit becomes `0`.
+        // `all_written() == true` after a bit becomes `0`, then bump `EMPTY_SLOT_EPOCH` AFTER
+        // the bit is cleared so `Acquire` readers observing the new epoch happen-after the clear.
         if (self.words[w].load(Ordering::Relaxed) & bit) != 0 {
             self.unwritten_count.fetch_add(1, Ordering::AcqRel);
             self.words[w].fetch_and(!bit, Ordering::AcqRel);
+            EMPTY_SLOT_EPOCH.0.fetch_add(1, Ordering::AcqRel);
         }
     }
 
@@ -247,8 +285,12 @@ mod tests {
         assert!(tracker.all_written());
         assert!(tracker.range_all_written(0, 130));
 
-        // Re-emptying one slot clears `all_written` and invalidates covering ranges only.
+        // Re-emptying one slot clears `all_written`, invalidates covering ranges, and bumps
+        // `empty_slot_epoch`.
+        let epoch_before = WrittenSlotTracker::empty_slot_epoch();
         tracker.mark_empty_slot(64);
+        let epoch_after = WrittenSlotTracker::empty_slot_epoch();
+        assert!(epoch_after > epoch_before);
         assert!(!tracker.all_written());
         assert_eq!(tracker.unwritten_count(), 1);
         assert!(!tracker.range_all_written(63, 2));
@@ -256,9 +298,12 @@ mod tests {
         assert!(tracker.range_all_written(0, 64));
         assert!(tracker.range_all_written(65, 65));
 
-        // Re-emptying an already-empty slot is idempotent.
+        // Re-emptying an already-empty slot is idempotent and does not bump `empty_slot_epoch`
+        // (note another parallel test may still bump the process-global counter, so check that
+        // unwritten_count stays 1; epoch monotonicity is asserted via `>=`).
         tracker.mark_empty_slot(64);
         assert_eq!(tracker.unwritten_count(), 1);
+        assert!(WrittenSlotTracker::empty_slot_epoch() >= epoch_after);
 
         // Re-writing slot 64 restores `all_written`.
         tracker.mark_written_slot(64);
@@ -278,5 +323,8 @@ mod tests {
         oversized.mark_written_range(0, 64);
         assert!(!oversized.all_written());
         assert!(!oversized.range_all_written(0, 1));
+        let epoch_before = WrittenSlotTracker::empty_slot_epoch();
+        oversized.mark_empty_slot(0);
+        assert!(WrittenSlotTracker::empty_slot_epoch() > epoch_before);
     }
 }

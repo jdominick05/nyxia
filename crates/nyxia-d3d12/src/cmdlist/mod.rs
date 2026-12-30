@@ -10,6 +10,7 @@ mod queries;
 mod readback;
 mod recording;
 mod replay;
+mod replay_shadow_roots;
 mod roots;
 mod rt_replay;
 pub mod shadow_arena;
