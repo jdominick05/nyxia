@@ -166,7 +166,10 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_clear_depth_stencil_view(
         }
         if covers { None } else { Some(clipped) }
     } else {
-        None
+        // Without the size the rectangles cannot be clipped, and clearing the whole view would
+        // clear more than was asked.
+        record_copy_path(CopyPath::ClearSizeUnknown);
+        return;
     };
 
     if is_depth_or_typeless_texture(dsv_res_dxgi_fmt, dsv_res_flags) {

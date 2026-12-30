@@ -96,6 +96,8 @@ struct MockCaptureHost {
     resolves: Mutex<Vec<TextureResolve>>,
     /// Destination subresources `(mip, slice)` whose texture copies are refused.
     refused: Mutex<Vec<(u32, u32)>>,
+    /// `texture_desc` answers with an error.
+    no_texture_desc: std::sync::atomic::AtomicBool,
     /// The error those copies fail with, where it is not a refusal.
     failure: Mutex<Option<gantry_host_api::GpuError>>,
 }
@@ -120,6 +122,7 @@ impl MockCaptureHost {
             vb_calls: Mutex::new(Vec::new()),
             resolves: Mutex::new(Vec::new()),
             refused: Mutex::new(Vec::new()),
+            no_texture_desc: std::sync::atomic::AtomicBool::new(false),
             failure: Mutex::new(None),
         }
     }
@@ -185,6 +188,9 @@ impl HostGpu for MockCaptureHost {
         self.inner.destroy_texture(texture);
     }
     fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
+        if self.no_texture_desc.load(Ordering::Relaxed) {
+            return Err(gantry_host_api::GpuError::InvalidHandle);
+        }
         self.inner.texture_desc(texture)
     }
     fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
@@ -2466,6 +2472,66 @@ fn clear_uav_full_covering_rects_use_zero_staging_fast_path_when_enabled() {
     assert_eq!(unsafe { cmd_close(cl) }, S_OK);
     unsafe {
         for p in [cl, alloc, tex, heap] {
+            com_release(p);
+        }
+    }
+}
+
+#[test]
+fn clear_dsv_with_rects_of_a_view_of_unknown_size_clears_nothing() {
+    let host = Arc::new(MockCaptureHost::new());
+    let dev = create_device(Arc::clone(&host) as Arc<dyn HostGpu>);
+    let (alloc, cl) = create_direct_cmdlist(&dev);
+    let depth = create_committed_texture(
+        &dev,
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        16,
+        16,
+        1,
+        1,
+        DXGI_FORMAT_D32_FLOAT,
+        1,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        D3D12_RESOURCE_STATE_DEPTH_WRITE,
+    );
+    let heap = create_heap_com(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+        1,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+    );
+    let dsv = heap_cpu_at(heap, 0);
+    let dsv_desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+        format: DXGI_FORMAT_D32_FLOAT,
+        view_dimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+        flags: 0,
+        mip_slice: 0,
+        ..Default::default()
+    };
+    unsafe {
+        ((*dev.vtbl).create_depth_stencil_view)(dev.as_void_ptr(), depth, &dsv_desc, dsv);
+    }
+    let rect = D3D12_RECT {
+        left: 0,
+        top: 0,
+        right: 4,
+        bottom: 4,
+    };
+    let dropped = copy_path_counts()[CopyPath::ClearSizeUnknown as usize];
+    host.clear_logs();
+    host.no_texture_desc.store(true, Ordering::Relaxed);
+    unsafe {
+        cmd_clear_depth_stencil_view(cl, dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0, 0, 1, &rect);
+    }
+    host.no_texture_desc.store(false, Ordering::Relaxed);
+    assert!(host.ds_clears.lock().unwrap().is_empty());
+    assert!(host.ds_plane_clears.lock().unwrap().is_empty());
+    assert!(host.render_passes.lock().unwrap().is_empty());
+    assert!(copy_path_counts()[CopyPath::ClearSizeUnknown as usize] > dropped);
+    assert_eq!(unsafe { cmd_close(cl) }, S_OK);
+
+    unsafe {
+        for p in [cl, alloc, heap, depth] {
             com_release(p);
         }
     }

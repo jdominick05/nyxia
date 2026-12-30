@@ -25,9 +25,13 @@ pub(crate) enum CopyPath {
     SubresourceLeftOut,
     /// A clear of a texture view whose rectangles do not cover it.
     ClearPartialRects,
+    /// A clear with more rectangles than are honoured.
+    ClearRectsOverBound,
+    /// A clear with rectangles of a view whose size the host did not give: nothing is cleared.
+    ClearSizeUnknown,
 }
 
-const COUNT: usize = CopyPath::ClearPartialRects as usize + 1;
+const COUNT: usize = CopyPath::ClearSizeUnknown as usize + 1;
 
 static COUNTS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
 
@@ -45,12 +49,15 @@ pub(crate) fn format_copy_path_counts(counts: [u64; COUNT]) -> String {
         empty_box,
         left_out,
         partial_clears,
+        over_bound,
+        size_unknown,
     ] = counts;
     format!(
         "[nyxia-d3d12] copy_paths resource={resource} resource_multi={multi} \
          region_to_buffer_offset={to_offset} region_from_buffer_origin={from_origin} \
          region_empty_box={empty_box} subresources_left_out={left_out} \
-         clear_partial_rects={partial_clears}"
+         clear_partial_rects={partial_clears} clear_rects_over_bound={over_bound} \
+         clear_size_unknown={size_unknown}"
     )
 }
 
