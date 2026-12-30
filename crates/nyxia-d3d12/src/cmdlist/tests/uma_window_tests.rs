@@ -20,6 +20,10 @@ use gantry_host_api::pipeline::{
     ComputePipelineDesc, RootParameter, RootSignatureDesc, ShaderCode, ShaderDesc, ShaderStage,
 };
 
+/// The recording epoch a lookup is made under.
+#[path = "uma_epoch_tests.rs"]
+mod epoch_tests;
+
 const MIB: u64 = 1024 * 1024;
 const ALIGN: usize = 64 * 1024;
 /// The guest's one physical reservation.
@@ -34,9 +38,21 @@ const NAMED: [u64; 4] = [0, 11 * MIB, 12 * MIB, 20 * MIB];
 struct NoopPin;
 impl GuestMemoryPin for NoopPin {}
 
+thread_local! {
+    /// What a test on this thread wants to know at each pin, and what it was told.
+    static AT_PIN: std::cell::RefCell<Option<Box<dyn Fn() -> bool>>> =
+        const { std::cell::RefCell::new(None) };
+    static SEEN: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 struct AlwaysPin;
 impl GuestMemoryPinner for AlwaysPin {
     fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+        AT_PIN.with(|probe| {
+            if let Some(probe) = probe.borrow().as_ref() {
+                SEEN.with(|seen| seen.borrow_mut().push(probe()));
+            }
+        });
         Some(Box::new(NoopPin))
     }
 }
