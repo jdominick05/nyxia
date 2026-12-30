@@ -2057,3 +2057,58 @@ pub fn trace_cmdlist_execute_indirect_xbox_ext(
         format_cmdlist_execute_indirect_xbox_ext_trace(ty, max_command_count, has_count_buffer)
     );
 }
+
+/// Emit one process-wide trace line when `IASetVertexBuffers` unbinds a bound slot, which keeps
+/// its binding.
+pub(crate) fn trace_ia_vertex_buffer_unbind_unsupported(start_slot: u32, num_views: u32) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "[nyxia-d3d12] cmdlist_unsupported_op op=IASetVertexBuffers reason=unbind_leaves_binding start_slot={start_slot} num_views={num_views}"
+        );
+    }
+}
+
+/// Emit one process-wide trace line when an `OMSetRenderTargets` call with a null slot before a
+/// bound one is ignored.
+pub(crate) fn trace_sparse_render_target_unsupported(slot_count: usize) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "[nyxia-d3d12] cmdlist_unsupported_op op=OMSetRenderTargets reason=null_slot_before_bound_one slot_count={slot_count}"
+        );
+    }
+}
+
+/// Emit one process-wide trace line when `CopyTiles` is called without host tile-copy support.
+pub(crate) fn trace_copy_tiles_unsupported(flags: u32) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "[nyxia-d3d12] cmdlist_unsupported_op op=CopyTiles reason=no_host_tile_copy flags=0x{flags:x}"
+        );
+    }
+}
+
+/// Emit one process-wide trace line when `DiscardResource` is called without a standalone host
+/// discard operation.
+pub(crate) fn trace_discard_resource_unsupported(has_region: bool) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "[nyxia-d3d12] cmdlist_unsupported_op op=DiscardResource reason=no_host_discard has_region={has_region}"
+        );
+    }
+}

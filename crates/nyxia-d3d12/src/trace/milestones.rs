@@ -159,6 +159,16 @@ pub struct GpuExecutionMilestones {
     /// `ExecuteBundle` calls on Windows-origin lists, which are not executed. Xbox-origin
     /// lists are not covered: which of their slots takes the call is not identified.
     pub windows_execute_bundle_calls: AtomicU64,
+    /// `IASetVertexBuffers` calls that unbound a bound slot, which keeps its binding: the host
+    /// has no unbind operation.
+    pub ia_vertex_buffer_unbind_unsupported: AtomicU64,
+    /// `OMSetRenderTargets` calls with a null slot before a bound one, ignored because a pipeline
+    /// with such a hole cannot be created yet.
+    pub sparse_render_target_unsupported: AtomicU64,
+    /// `CopyTiles` calls kept as no-ops because `HostGpu` has no tile-copy operation.
+    pub copy_tiles_unsupported: AtomicU64,
+    /// `DiscardResource` calls kept as no-ops because `HostGpu` has no standalone discard op.
+    pub discard_resource_unsupported: AtomicU64,
     pub pso_stream_rejects: AtomicU64,
     pub pso_stream_rejects_mesh_stage: AtomicU64,
     pub pso_stream_rejects_mesh_only: AtomicU64,
@@ -261,6 +271,10 @@ pub struct GpuExecutionMilestonesSnapshot {
     pub root_constants_offset_past_end: u64,
     pub root_constants_null_source: u64,
     pub windows_execute_bundle_calls: u64,
+    pub ia_vertex_buffer_unbind_unsupported: u64,
+    pub sparse_render_target_unsupported: u64,
+    pub copy_tiles_unsupported: u64,
+    pub discard_resource_unsupported: u64,
     pub pso_stream_rejects: u64,
     pub pso_stream_rejects_mesh_stage: u64,
     pub pso_stream_rejects_mesh_only: u64,
@@ -485,6 +499,18 @@ impl GpuExecutionMilestonesSnapshot {
             windows_execute_bundle_calls: self
                 .windows_execute_bundle_calls
                 .saturating_sub(baseline.windows_execute_bundle_calls),
+            ia_vertex_buffer_unbind_unsupported: self
+                .ia_vertex_buffer_unbind_unsupported
+                .saturating_sub(baseline.ia_vertex_buffer_unbind_unsupported),
+            sparse_render_target_unsupported: self
+                .sparse_render_target_unsupported
+                .saturating_sub(baseline.sparse_render_target_unsupported),
+            copy_tiles_unsupported: self
+                .copy_tiles_unsupported
+                .saturating_sub(baseline.copy_tiles_unsupported),
+            discard_resource_unsupported: self
+                .discard_resource_unsupported
+                .saturating_sub(baseline.discard_resource_unsupported),
             pso_stream_rejects: self
                 .pso_stream_rejects
                 .saturating_sub(baseline.pso_stream_rejects),
@@ -588,6 +614,10 @@ impl GpuExecutionMilestones {
             root_constants_offset_past_end: AtomicU64::new(0),
             root_constants_null_source: AtomicU64::new(0),
             windows_execute_bundle_calls: AtomicU64::new(0),
+            ia_vertex_buffer_unbind_unsupported: AtomicU64::new(0),
+            sparse_render_target_unsupported: AtomicU64::new(0),
+            copy_tiles_unsupported: AtomicU64::new(0),
+            discard_resource_unsupported: AtomicU64::new(0),
             pso_stream_rejects: AtomicU64::new(0),
             pso_stream_rejects_mesh_stage: AtomicU64::new(0),
             pso_stream_rejects_mesh_only: AtomicU64::new(0),
@@ -721,6 +751,14 @@ impl GpuExecutionMilestones {
                 .load(Ordering::Acquire),
             root_constants_null_source: self.root_constants_null_source.load(Ordering::Acquire),
             windows_execute_bundle_calls: self.windows_execute_bundle_calls.load(Ordering::Acquire),
+            ia_vertex_buffer_unbind_unsupported: self
+                .ia_vertex_buffer_unbind_unsupported
+                .load(Ordering::Acquire),
+            sparse_render_target_unsupported: self
+                .sparse_render_target_unsupported
+                .load(Ordering::Acquire),
+            copy_tiles_unsupported: self.copy_tiles_unsupported.load(Ordering::Acquire),
+            discard_resource_unsupported: self.discard_resource_unsupported.load(Ordering::Acquire),
             xbox_pre_heaps_slot_calls: std::array::from_fn(|i| {
                 self.xbox_pre_heaps_slot_calls[i].load(Ordering::Acquire)
             }),
@@ -837,6 +875,13 @@ impl GpuExecutionMilestones {
             .store(0, Ordering::Release);
         self.root_constants_null_source.store(0, Ordering::Release);
         self.windows_execute_bundle_calls
+            .store(0, Ordering::Release);
+        self.ia_vertex_buffer_unbind_unsupported
+            .store(0, Ordering::Release);
+        self.sparse_render_target_unsupported
+            .store(0, Ordering::Release);
+        self.copy_tiles_unsupported.store(0, Ordering::Release);
+        self.discard_resource_unsupported
             .store(0, Ordering::Release);
         for calls in &self.xbox_pre_heaps_slot_calls {
             calls.store(0, Ordering::Release);
@@ -1385,6 +1430,27 @@ pub fn record_windows_execute_bundle_call() {
     GPU_MILESTONES
         .windows_execute_bundle_calls
         .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Count one `IASetVertexBuffers` call that unbound a bound slot.
+pub fn record_ia_vertex_buffer_unbind_unsupported() {
+    count(|m| &m.ia_vertex_buffer_unbind_unsupported, 1);
+}
+
+/// Count one `OMSetRenderTargets` sparse pass attempted on a host without
+/// `Features::sparse_render_targets`.
+pub fn record_sparse_render_target_unsupported() {
+    count(|m| &m.sparse_render_target_unsupported, 1);
+}
+
+/// Count one `CopyTiles` call kept as a no-op because `HostGpu` has no tile-copy operation.
+pub fn record_copy_tiles_unsupported() {
+    count(|m| &m.copy_tiles_unsupported, 1);
+}
+
+/// Count one `DiscardResource` call kept as a no-op because `HostGpu` has no standalone discard op.
+pub fn record_discard_resource_unsupported() {
+    count(|m| &m.discard_resource_unsupported, 1);
 }
 
 /// Increment `rt_stage_gated_dispatches_skipped`.

@@ -690,6 +690,12 @@ fn copy_cpu_view_descriptor_chunks(
             }
             let replacement = match *slot {
                 CpuDescriptorSlot::Empty => CpuDescriptorSlot::Empty,
+                CpuDescriptorSlot::NullRtv if heaps_type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV => {
+                    CpuDescriptorSlot::NullRtv
+                }
+                CpuDescriptorSlot::NullDsv if heaps_type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV => {
+                    CpuDescriptorSlot::NullDsv
+                }
                 CpuDescriptorSlot::Rtv {
                     texture,
                     format,

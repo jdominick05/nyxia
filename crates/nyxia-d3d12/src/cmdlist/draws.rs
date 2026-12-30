@@ -22,7 +22,9 @@ use gantry_host_api::command::{
 };
 use gantry_host_api::pipeline::{PrimitiveTopology, VertexElement, VertexFormat};
 use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass, ResourceState};
-use gantry_host_api::{BufferId, CommandListId, GpuError, GpuResult, HostGpu, TextureId};
+use gantry_host_api::{
+    BufferId, CommandListId, GpuError, GpuResult, HostGpu, TextureId, TextureViewId,
+};
 use std::ffi::c_void;
 use std::mem::align_of;
 use std::sync::Arc;
@@ -1755,6 +1757,79 @@ pub(super) unsafe extern "win64" fn cmd_ia_set_index_buffer(
 }
 }
 
+/// Replace vertex-buffer slots in a normalized, non-overlapping, sorted list of contiguous
+/// `(first_slot, views)` runs. `updates[i]` is for slot `start_slot + i`; a slot without a view
+/// keeps its binding.
+fn apply_vertex_buffer_slot_updates(
+    runs: &mut Vec<(u32, Vec<VertexBufferView>)>,
+    start_slot: u32,
+    updates: &[Option<VertexBufferView>],
+) {
+    let mut by_slot: std::collections::BTreeMap<u32, VertexBufferView> =
+        std::collections::BTreeMap::new();
+    for (first, views) in runs.drain(..) {
+        for (i, view) in views.into_iter().enumerate() {
+            if let Some(slot) = first.checked_add(i as u32) {
+                by_slot.insert(slot, view);
+            }
+        }
+    }
+    for (i, update) in updates.iter().enumerate() {
+        let Some(slot) = start_slot.checked_add(i as u32) else {
+            break;
+        };
+        if let Some(view) = update {
+            by_slot.insert(slot, *view);
+        }
+    }
+    let mut cur_start: Option<u32> = None;
+    let mut cur_views: Vec<VertexBufferView> = Vec::new();
+    for (slot, view) in by_slot {
+        match cur_start {
+            Some(start) if start.checked_add(cur_views.len() as u32) == Some(slot) => {
+                cur_views.push(view);
+            }
+            Some(start) => {
+                runs.push((start, std::mem::take(&mut cur_views)));
+                cur_start = Some(slot);
+                cur_views.push(view);
+            }
+            None => {
+                cur_start = Some(slot);
+                cur_views.push(view);
+            }
+        }
+    }
+    if let Some(start) = cur_start {
+        runs.push((start, cur_views));
+    }
+}
+
+/// Extract maximal contiguous runs of bound vertex-buffer views from an update slice.
+fn contiguous_bound_vb_runs(
+    start_slot: u32,
+    updates: &[Option<VertexBufferView>],
+) -> Vec<(u32, Vec<VertexBufferView>)> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < updates.len() {
+        if updates[i].is_none() {
+            i += 1;
+            continue;
+        }
+        let run_start = start_slot + i as u32;
+        let mut run = Vec::new();
+        while i < updates.len()
+            && let Some(view) = updates[i]
+        {
+            run.push(view);
+            i += 1;
+        }
+        out.push((run_start, run));
+    }
+    out
+}
+
 nyxia_guest_fn! {
 pub(super) unsafe extern "win64" fn cmd_ia_set_vertex_buffers(
     this: *mut c_void,
@@ -1779,19 +1854,40 @@ pub(super) unsafe extern "win64" fn cmd_ia_set_vertex_buffers(
         crate::trace::trace_cmdlist_ia_set_vertex_buffers(start_slot, num_views, 0);
         return;
     }
-    // Local validity uses the public D3D12 bound (32 slots): positive counts require a non-null,
-    // aligned pointer, checked slot-end arithmetic within the public bound, and a slice-safe
-    // layout; otherwise the call is a whole-call no-op before any typed read, address resolution,
-    // mutation, or host call. A D3D12-valid-shaped request above the host's smaller
-    // `features().max_vertex_buffers` is still forwarded so the host's existing OutOfRange error
-    // is recorded exactly as before.
+    // Public D3D12: `pViews == NULL` unbinds `[StartSlot, StartSlot + NumViews)`, and so does a
+    // view of no size. The host has no unbind, and a draw that reads an unbound slot fails its
+    // whole list, so such slots keep the bindings they have. They are counted.
+    if views.is_null() {
+        let rec = obj
+            .state
+            .recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if (start_slot..end_slot).any(|slot| rec.guest_vertex_buffers.contains_key(&slot)) {
+            crate::trace::record_ia_vertex_buffer_unbind_unsupported();
+            crate::trace::trace_ia_vertex_buffer_unbind_unsupported(start_slot, num_views);
+        }
+        crate::trace::trace_cmdlist_ia_set_vertex_buffers(start_slot, num_views, 0);
+        return;
+    }
+    // Local validity uses the public D3D12 bound (32 slots): non-null pointers require natural
+    // alignment and a slice-safe layout; otherwise the call is a whole-call no-op before any
+    // typed read, address resolution, mutation, or host call. A D3D12-valid-shaped request above
+    // the host's smaller `features().max_vertex_buffers` is still forwarded so the host's
+    // existing OutOfRange error is recorded exactly as before.
     // SAFETY: Caller passes `num_views` valid `D3D12_VERTEX_BUFFER_VIEW` structs when accepted.
     let Some(slice) = (unsafe { ffi_array(views, num_views, MAX_VERTEX_BUFFER_SLOTS) }) else {
         crate::trace::trace_cmdlist_ia_set_vertex_buffers(start_slot, num_views, 0);
         return;
     };
-    let mut mapped = Vec::with_capacity(slice.len());
-    for v in slice {
+    let mut updates: Vec<Option<(VertexBufferView, D3D12_VERTEX_BUFFER_VIEW)>> =
+        Vec::with_capacity(slice.len());
+    let mut resolved_count = 0u32;
+    for &v in slice {
+        if v.size_in_bytes == 0 {
+            updates.push(None);
+            continue;
+        }
         let Some((buffer, offset)) = resolve_cmdlist_buffer(
             &obj.state,
             "IASetVertexBuffers",
@@ -1801,40 +1897,59 @@ pub(super) unsafe extern "win64" fn cmd_ia_set_vertex_buffers(
             crate::trace::trace_cmdlist_ia_set_vertex_buffers(
                 start_slot,
                 num_views,
-                mapped.len() as u32,
+                resolved_count,
             );
             return;
         };
-        mapped.push(VertexBufferView {
-            buffer,
-            offset,
-            stride: v.stride_in_bytes,
-            size: u64::from(v.size_in_bytes),
-        });
+        resolved_count += 1;
+        updates.push(Some((
+            VertexBufferView {
+                buffer,
+                offset,
+                stride: v.stride_in_bytes,
+                size: u64::from(v.size_in_bytes),
+            },
+            v,
+        )));
     }
-    let resolved_count = mapped.len() as u32;
+    let host_updates: Vec<Option<VertexBufferView>> =
+        updates.iter().map(|entry| entry.map(|(h, _)| h)).collect();
+    let bound_runs = contiguous_bound_vb_runs(start_slot, &host_updates);
     let mut rec = obj
         .state
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    rec.vertex_buffers.retain(|(s, _)| *s != start_slot);
-    rec.vertex_buffers.push((start_slot, mapped.clone()));
-    for (idx, (host_vb, guest_vb)) in mapped.iter().zip(slice.iter()).enumerate() {
-        rec.guest_vertex_buffers
-            .insert(start_slot + idx as u32, (*host_vb, *guest_vb));
+    apply_vertex_buffer_slot_updates(&mut rec.vertex_buffers, start_slot, &host_updates);
+    let mut left_bound = false;
+    for (idx, entry) in updates.iter().enumerate() {
+        let slot = start_slot + idx as u32;
+        match entry {
+            Some((host_vb, guest_vb)) => {
+                rec.guest_vertex_buffers.insert(slot, (*host_vb, *guest_vb));
+            }
+            None => left_bound |= rec.guest_vertex_buffers.contains_key(&slot),
+        }
+    }
+    if left_bound {
+        crate::trace::record_ia_vertex_buffer_unbind_unsupported();
+        crate::trace::trace_ia_vertex_buffer_unbind_unsupported(start_slot, num_views);
     }
     rec.last_ia_shadow_generation = 0;
-    rec.ensure_recording_epoch();
-    if let Some(seg) = rec.active_segment() {
-        if seg.kind == CommandListKind::Graphics {
-            let cmd = seg.id;
-            let r = obj.state.host.set_vertex_buffers(cmd, start_slot, &mapped);
+    if !bound_runs.is_empty() {
+        rec.ensure_recording_epoch();
+    }
+    if let Some(seg) = rec.active_segment()
+        && seg.kind == CommandListKind::Graphics
+    {
+        let cmd = seg.id;
+        for (run_start, run_views) in bound_runs {
+            let r = obj.state.host.set_vertex_buffers(cmd, run_start, &run_views);
             rec.record_op(
                 r,
                 ReplayOp::SetVertexBuffers {
-                    first_slot: start_slot,
-                    views: mapped,
+                    first_slot: run_start,
+                    views: run_views,
                 },
             );
         }
@@ -1876,7 +1991,7 @@ pub(super) unsafe extern "win64" fn cmd_om_set_render_targets(
         );
         return;
     }
-    let mut rtvs = Vec::with_capacity(num_rtvs as usize);
+    let mut raw_rtvs: Vec<Option<TextureViewId>> = Vec::with_capacity(num_rtvs as usize);
     let mut rtv0_dims: Option<(u32, u32)> = None;
     let mut rtv0_tex_id: Option<TextureId> = None;
     if num_rtvs > 0 {
@@ -1956,7 +2071,10 @@ pub(super) unsafe extern "win64" fn cmd_om_set_render_targets(
                             rtv0_dims = Some((*width, *height));
                             rtv0_tex_id = Some(*texture);
                         }
-                        rtvs.push(*view);
+                        raw_rtvs.push(Some(*view));
+                    }
+                    Some(CpuDescriptorSlot::NullRtv) => {
+                        raw_rtvs.push(None);
                     }
                     _ => {
                         crate::trace::trace_cmdlist_rt_rejected(
@@ -2029,7 +2147,10 @@ pub(super) unsafe extern "win64" fn cmd_om_set_render_targets(
                             rtv0_dims = Some((*width, *height));
                             rtv0_tex_id = Some(*texture);
                         }
-                        rtvs.push(*view);
+                        raw_rtvs.push(Some(*view));
+                    }
+                    Some(CpuDescriptorSlot::NullRtv) => {
+                        raw_rtvs.push(None);
                     }
                     _ => {
                         crate::trace::trace_cmdlist_rt_rejected(
@@ -2046,6 +2167,18 @@ pub(super) unsafe extern "win64" fn cmd_om_set_render_targets(
         }
     }
 
+    // Trailing null slots bind nothing. A null slot before a bound one needs a pipeline with a
+    // hole, which cannot be created yet: such a call is ignored, and counted, rather than
+    // failing the list at its first draw.
+    while raw_rtvs.last() == Some(&None) {
+        raw_rtvs.pop();
+    }
+    if raw_rtvs.contains(&None) {
+        crate::trace::record_sparse_render_target_unsupported();
+        crate::trace::trace_sparse_render_target_unsupported(raw_rtvs.len());
+        return;
+    }
+    let rtvs: Vec<TextureViewId> = raw_rtvs.into_iter().flatten().collect();
     let dsv_info = if dsv_descriptor.is_null() {
         None
     } else {
@@ -2100,6 +2233,7 @@ pub(super) unsafe extern "win64" fn cmd_om_set_render_targets(
                 *res_dxgi_fmt,
                 *res_flags,
             )),
+            Some(CpuDescriptorSlot::NullDsv) => None,
             _ => {
                 crate::trace::trace_cmdlist_rt_rejected(
                     "OMSetRenderTargets",

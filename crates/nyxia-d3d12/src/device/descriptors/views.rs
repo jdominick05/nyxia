@@ -1059,6 +1059,42 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_render_target_view(
         trace_rtv_dsv_create("RTV", "null_dev", "none", "none", 0, 0);
         return;
     };
+    if resource.is_null() {
+        if desc.is_null() {
+            trace_rtv_dsv_create("RTV", "null_res", "none", "none", 0, 0);
+            return;
+        }
+        let Some(resolved) =
+            resolve_descriptor_destination(dev, dest, D3D12_DESCRIPTOR_HEAP_TYPE_RTV)
+        else {
+            trace_rtv_dsv_create("RTV", "bad_dest", "null", "none", 0, 0);
+            return;
+        };
+        let old_view = {
+            let mut slots = resolved
+                .entry
+                .slots
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            let Some(target) = slots.get_mut(resolved.slot as usize) else {
+                trace_rtv_dsv_create("RTV", "slot_oob", "null", "none", 0, 0);
+                return;
+            };
+            let old = match *target {
+                CpuDescriptorSlot::Rtv { view, .. } => Some(view),
+                _ => None,
+            };
+            *target = CpuDescriptorSlot::NullRtv;
+            old
+        };
+        if let Some(old) = old_view {
+            dev.state.deferred_view_reaper.retire(old);
+        }
+        // SAFETY: Checked non-null above.
+        let d = unsafe { std::ptr::read_unaligned(desc) };
+        trace_rtv_dsv_create("RTV", "null_desc", "null", "none", d.view_dimension, d.mip_slice);
+        return;
+    }
     // SAFETY: Valid `ID3D12Resource`.
     let Some(res) = (unsafe { ID3D12Resource::from_raw(resource) }) else {
         trace_rtv_dsv_create("RTV", "null_res", "none", "none", 0, 0);
@@ -1164,6 +1200,42 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_depth_stencil_view(
         trace_rtv_dsv_create("DSV", "null_dev", "none", "none", 0, 0);
         return;
     };
+    if resource.is_null() {
+        if desc.is_null() {
+            trace_rtv_dsv_create("DSV", "null_res", "none", "none", 0, 0);
+            return;
+        }
+        let Some(resolved) =
+            resolve_descriptor_destination(dev, dest, D3D12_DESCRIPTOR_HEAP_TYPE_DSV)
+        else {
+            trace_rtv_dsv_create("DSV", "bad_dest", "null", "none", 0, 0);
+            return;
+        };
+        let old_view = {
+            let mut slots = resolved
+                .entry
+                .slots
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            let Some(target) = slots.get_mut(resolved.slot as usize) else {
+                trace_rtv_dsv_create("DSV", "slot_oob", "null", "none", 0, 0);
+                return;
+            };
+            let old = match *target {
+                CpuDescriptorSlot::Dsv { view, .. } => Some(view),
+                _ => None,
+            };
+            *target = CpuDescriptorSlot::NullDsv;
+            old
+        };
+        if let Some(old) = old_view {
+            dev.state.deferred_view_reaper.retire(old);
+        }
+        // SAFETY: Checked non-null above.
+        let d = unsafe { std::ptr::read_unaligned(desc) };
+        trace_rtv_dsv_create("DSV", "null_desc", "null", "none", d.view_dimension, d.mip_slice);
+        return;
+    }
     // SAFETY: Valid `ID3D12Resource`.
     let Some(res) = (unsafe { ID3D12Resource::from_raw(resource) }) else {
         trace_rtv_dsv_create("DSV", "null_res", "none", "none", 0, 0);

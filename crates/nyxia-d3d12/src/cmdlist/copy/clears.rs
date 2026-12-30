@@ -130,6 +130,10 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_clear_depth_stencil_view(
                 *res_dxgi_fmt,
                 *res_flags,
             ),
+            Some(CpuDescriptorSlot::NullDsv) => {
+                // Public D3D12: clearing a null DSV descriptor discards writes.
+                return;
+            }
             _ => {
                 crate::trace::trace_cmdlist_rt_rejected(
                     "ClearDepthStencilView",
@@ -483,6 +487,10 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_clear_render_target_view(
                 mip,
                 ..
             }) => (*view, *texture, *mip, *width, *height),
+            Some(CpuDescriptorSlot::NullRtv) => {
+                // Public D3D12: clearing a null RTV descriptor discards writes.
+                return;
+            }
             _ => {
                 crate::trace::trace_cmdlist_rt_rejected(
                     "ClearRenderTargetView",
