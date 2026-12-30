@@ -17,6 +17,7 @@ pub(crate) mod completion;
 mod completion;
 mod cpu_writes;
 mod diag;
+mod planes;
 mod present;
 mod submit;
 mod vm_map;
@@ -467,6 +468,8 @@ pub struct CommandQueueState {
     buffer_addrs: Option<Arc<BufferAddressRegistry>>,
     /// Lazily initialized synchronous texture readback context.
     sync_readback: Mutex<Option<StagingReadback>>,
+    /// Kept for presents of more than one plane.
+    plane_state: planes::PlaneState,
     /// Lazily initialized async 2-slot readback ring shared weakly with the sink flusher.
     ring_readback: Arc<Mutex<Option<AsyncReadbackRing>>>,
     /// Strong handle keeping the active sink's weak readback flusher alive with this queue.
@@ -858,7 +861,20 @@ impl CommandQueueState {
                 Err(hr) => return hr,
             };
         let tex_state = resource.state.inner.current_texture_state();
+        self.present_image(tex_id, width, height, format, tex_state, resource)
+    }
 
+    /// Present the image in `tex_id`: `resource`'s texture, or one composed from planes, which
+    /// is never `Undefined` and leaves `resource` for the frame inspector alone.
+    fn present_image(
+        &self,
+        tex_id: TextureId,
+        width: u32,
+        height: u32,
+        format: Format,
+        tex_state: gantry_host_api::resource::ResourceState,
+        resource: &ID3D12Resource,
+    ) -> HRESULT {
         let Some(sink) = self.resolve_frame_sink() else {
             let frame_index = self.presented_frames.fetch_add(1, Ordering::AcqRel);
             crate::trace::record_presented_frame();
@@ -1328,6 +1344,7 @@ pub(crate) fn new_command_queue_for_device(
             uma_importer,
             buffer_addrs,
             sync_readback: Mutex::new(None),
+            plane_state: Default::default(),
             ring_readback: Arc::new(Mutex::new(None)),
             readback_flusher: Mutex::new(None),
             has_async_readback: AtomicBool::new(false),
