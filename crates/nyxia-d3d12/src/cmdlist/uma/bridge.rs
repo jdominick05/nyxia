@@ -140,13 +140,11 @@ impl UmaAutoImporter {
         })
     }
 
-    /// The window with `wanted` bytes behind `va`: the first windows, then the further ones,
-    /// which nothing else looks at.
+    /// The further window with `wanted` bytes behind `va`. The registry of the other buffers
+    /// is not asked: the copies made where an import would have lain over another one look like
+    /// first windows there, and keep what the GPU writes to them.
     fn longer(&self, va: u64, wanted: u64, held: &mut Vec<HeldWindow>) -> Option<Found> {
-        let (id, address, rem, provenance) = self
-            .buffer_addrs
-            .resolve_host_address_covering_raw_with_full_provenance(&*self.host, va, wanted)
-            .or_else(|| self.find_further(va, wanted, held))?;
+        let (id, address, rem, provenance) = self.find_further(va, wanted, held)?;
         Some((
             id,
             address,

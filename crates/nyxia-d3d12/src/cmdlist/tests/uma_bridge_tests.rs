@@ -135,6 +135,29 @@ fn a_root_uav_is_not_bound_to_the_copy_another_view_made() {
     assert_eq!(name_uav(&guest, BORDER - 2048), Some((first.buffer, 2048)));
 }
 
+/// The copy of a view that crosses the window's end can have more behind it than the reach
+/// asks for, and then looks like a window that reaches that far.
+#[test]
+fn a_root_uav_is_not_bound_to_a_copy_that_holds_the_reach() {
+    let guest = Guest::new();
+    let importer = &guest.dev.state.uma_importer;
+    importer.set_reach_for_test(REACH);
+    let first = guest.name(0);
+    let at = guest.base + BORDER - MIB;
+    importer
+        .resolve_or_auto_import_host_address(at, 2 * REACH)
+        .expect("the view");
+    let copy = guest.dev.state.buffer_addrs.resolve_covering(at, 2 * REACH);
+    let copy = copy.expect("listed").0;
+    assert_ne!(copy, first.buffer);
+    assert_eq!(importer.live_imports().further(), (0, 0), "a copy");
+    let (buffer, bound) = name_uav(&guest, BORDER - MIB).expect("bound");
+    assert_ne!(buffer, copy);
+    assert_ne!(buffer, first.buffer);
+    assert!(bound >= REACH, "{bound}");
+    assert_eq!(importer.live_imports().further().0, 1);
+}
+
 #[test]
 fn a_window_over_another_is_let_go_with_it() {
     let guest = Guest::new();
