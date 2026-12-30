@@ -4,7 +4,7 @@ mod draw_dispatch;
 mod pending;
 pub(in crate::cmdlist) use pending::HeldPso;
 pub(crate) use pending::PendingCompute;
-pub(in crate::cmdlist) use pending::{before_indirect, wait_for_compute};
+pub(in crate::cmdlist) use pending::{IndirectDispatch, before_indirect, wait_for_compute};
 mod psb_admission;
 mod root_dirty;
 mod root_flush;

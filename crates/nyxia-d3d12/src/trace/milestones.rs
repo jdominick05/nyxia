@@ -1145,13 +1145,16 @@ pub fn record_completed_gpu_submission() {
 
 /// Increment `presented_frames`.
 pub fn record_presented_frame() {
-    count(|m| &m.presented_frames, 1);
     let now = PRESENT_CLOCK
         .get_or_init(Instant::now)
         .elapsed()
         .as_millis() as u64;
-    // Stored plus one so that zero means "nothing presented".
-    LAST_PRESENT_MS.store(now.saturating_add(1), Ordering::Relaxed);
+    // Stored plus one so that zero means "nothing presented". Store with `Release` BEFORE
+    // incrementing `presented_frames` (`AcqRel`) so `present_interval_ms()` (`Acquire` on
+    // `presented_frames`, then `Acquire` on `LAST_PRESENT_MS`, then `Acquire` on
+    // `presented_frames`) never pairs a newer present count with the previous interval's age.
+    LAST_PRESENT_MS.store(now.saturating_add(1), Ordering::Release);
+    count(|m| &m.presented_frames, 1);
     crate::frame_cost::on_present();
     crate::resource::on_frame_presented();
     crate::rt_control::shadow_late_pages::on_present();
@@ -1160,10 +1163,14 @@ pub fn record_presented_frame() {
 static PRESENT_CLOCK: OnceLock<Instant> = OnceLock::new();
 static LAST_PRESENT_MS: AtomicU64 = AtomicU64::new(0);
 
+/// Bounded retries when reading `(presented_frames, ms_since_last_present)` across a concurrent
+/// present.
+const PRESENT_READ_MAX_RETRIES: usize = 4;
+
 /// Forget the last presented frame, so a new session reports none until its own first one.
 /// `PRESENT_CLOCK` is only the origin of the stored time and stays.
 pub(crate) fn clear_last_present() {
-    LAST_PRESENT_MS.store(0, Ordering::Relaxed);
+    LAST_PRESENT_MS.store(0, Ordering::Release);
 }
 
 /// Milliseconds since the last presented frame, or `None` if none was presented.
@@ -1171,9 +1178,41 @@ pub(crate) fn clear_last_present() {
 /// Takes no lock and does not allocate, so an exception handler may call it.
 #[must_use]
 pub fn ms_since_last_present() -> Option<u64> {
+    let last = LAST_PRESENT_MS.load(Ordering::Acquire).checked_sub(1)?;
     let clock = PRESENT_CLOCK.get()?;
-    let last = LAST_PRESENT_MS.load(Ordering::Relaxed).checked_sub(1)?;
     Some((clock.elapsed().as_millis() as u64).saturating_sub(last))
+}
+
+/// Read `(presented_frames, ms_since_last_present)` so that the count and age belong together,
+/// loading only `presented_frames` and `LAST_PRESENT_MS` rather than the full milestone snapshot.
+pub(crate) fn present_interval_ms() -> Option<(u64, u64)> {
+    read_present_interval_ms(
+        || GPU_MILESTONES.presented_frames.load(Ordering::Acquire),
+        ms_since_last_present,
+    )
+}
+
+/// Read `(count, age_ms)` by reading `count`, `age_ms`, and `count` again with bounded retries so
+/// a present in between cannot pair the newer present count with the older interval's age.
+pub(crate) fn read_present_interval_ms(
+    mut read_presents: impl FnMut() -> u64,
+    mut read_age_ms: impl FnMut() -> Option<u64>,
+) -> Option<(u64, u64)> {
+    let mut last_count = 0u64;
+    for _ in 0..PRESENT_READ_MAX_RETRIES {
+        let before = read_presents();
+        if before == 0 {
+            return None;
+        }
+        let age_ms = read_age_ms()?;
+        let after = read_presents();
+        if before == after {
+            return Some((before, age_ms));
+        }
+        last_count = after;
+    }
+    // Every retry observed a fresh present, so the newest present happened just now.
+    (last_count > 0).then_some((last_count, 0))
 }
 
 /// Increment `draw_calls_attempted`.

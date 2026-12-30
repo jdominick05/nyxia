@@ -504,11 +504,25 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
         _ => {}
     }
 
+    let indirect_dispatch = if matches!(terminal, IndirectArgumentDesc::Dispatch)
+        || is_xbox_ext_compute_dispatch(terminal)
+    {
+        if sig
+            .arguments
+            .iter()
+            .any(IndirectArgumentDesc::modifies_root_argument)
+        {
+            super::recording::IndirectDispatch::ChangesRoots
+        } else {
+            super::recording::IndirectDispatch::Exact
+        }
+    } else {
+        super::recording::IndirectDispatch::None
+    };
     if super::recording::before_indirect(
         this,
         obj,
-        matches!(terminal, IndirectArgumentDesc::Dispatch)
-            || is_xbox_ext_compute_dispatch(terminal),
+        indirect_dispatch,
         [
             Some((arg_inner, argument_buffer_offset, required_span)),
             count_info.map(|(count, _)| (&**count, count_buffer_offset, 4)),

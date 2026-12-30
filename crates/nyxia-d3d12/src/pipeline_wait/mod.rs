@@ -39,7 +39,7 @@ pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(not(test))]
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::time::Duration;
 #[cfg(test)]
 use std::time::Instant;
@@ -49,12 +49,9 @@ use gantry_host_api::GpuError;
 pub(crate) use jobs::{Job, Waited, any_background_compile};
 #[cfg(test)]
 pub(crate) use jobs::{Request, start};
+pub(crate) use stale::{Writes, any as anything_stale, forget as forget_stale, ran as stale_ran};
 #[cfg(test)]
-pub(crate) use stale::clear_all as clear_stale_for_test;
-pub(crate) use stale::{
-    Writes, any as anything_stale, begin_wait, compiled as stale_compiled, mark as mark_stale,
-    ran as stale_ran,
-};
+pub(crate) use stale::{clear_all as clear_stale_for_test, mark as mark_stale};
 pub(crate) use templates::{compute, mesh, variant, variant_owned};
 
 /// Monotonic template identity counter shared across graphics, mesh, and compute templates so
@@ -74,6 +71,16 @@ pub(crate) fn exhaust_budget_for_test(presents: u64) {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .exhaust_for_test(presents);
+}
+
+/// Reset the shared test wait budget back to its initial state between `TEST_LOCK` tests so
+/// monotonic interval checks never depend on test execution order.
+#[cfg(test)]
+pub(crate) fn reset_budget_for_test() {
+    budget::BUDGET
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .reset_for_test();
 }
 
 /// What a pipeline that is not ready yet is refused with, and named by in the skip log.
@@ -176,7 +183,7 @@ pub(crate) fn interval() -> Option<Interval> {
     static LIMIT: OnceLock<Option<Duration>> = OnceLock::new();
     let limit =
         (*LIMIT.get_or_init(|| parse_limit(std::env::var(PIPELINE_WAIT_ENV).ok().as_deref())))?;
-    let since_present = Duration::from_millis(crate::trace::ms_since_last_present()?);
+    let (presents, since_present_ms) = crate::trace::present_interval_ms()?;
     static HEAVY: OnceLock<u64> = OnceLock::new();
     Some(Interval {
         limit,
@@ -185,8 +192,8 @@ pub(crate) fn interval() -> Option<Interval> {
             crate::pipeline_prewarm::HeavyCompileGateConfig::from_env()
                 .heavy_bytecode_threshold_bytes
         }),
-        presents: crate::trace::snapshot_gpu_execution_milestones().presented_frames,
-        since_present,
+        presents,
+        since_present: Duration::from_millis(since_present_ms),
     })
 }
 
@@ -258,10 +265,18 @@ pub(crate) fn mark_any_gap() {
 }
 
 /// A `SessionHostGpu` was revoked: wake queued large compiles so any belonging to the revoked
-/// session cancel promptly and release their template/host/reaper references.
+/// session cancel promptly and release their template/host/reaper references, and remove stale
+/// entries belonging to the revoked session without waiting for running compiles.
 pub(crate) fn note_session_revoked() {
     SESSION_REVOKES.fetch_add(1, Ordering::AcqRel);
     admission::wake();
+    // Full `SeqCst` fence between `RevocableHost::revoke` (already published before this call)
+    // and `stale::clear_revoked_sessions`'s read of `ENTRIES`/`STALE`. Paired with the `SeqCst`
+    // fence in `wait_for_compute` between `mark_left_out_stale` and `refused_by_closed_session`:
+    // by C++20/Rust fence-fence SC coherence, at least one side sees the other on x86-64 and
+    // ARM64 so a revoked session cannot strand a stale entry.
+    fence(Ordering::SeqCst);
+    stale::clear_revoked_sessions();
 }
 
 pub(super) fn session_revokes() -> u64 {

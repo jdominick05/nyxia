@@ -16,8 +16,9 @@ pub(super) struct Budget {
 }
 
 impl Budget {
+    /// Advance to a strictly newer present interval; older intervals never reset or modify state.
     fn enter(&mut self, interval: &Interval) {
-        if self.presents != interval.presents {
+        if interval.presents > self.presents {
             *self = Self {
                 presents: interval.presents,
                 ..Self::default()
@@ -26,7 +27,13 @@ impl Budget {
     }
 
     /// Until when a wait that starts `now` may last.
+    ///
+    /// A waiter from an older present interval gets `now` immediately without touching the active
+    /// interval's state.
     pub(super) fn until(&mut self, interval: &Interval, now: Instant) -> Instant {
+        if interval.presents < self.presents {
+            return now;
+        }
         self.enter(interval);
         let ceiling = now + interval.ceiling.saturating_sub(interval.since_present);
         let deadline = *self
@@ -39,9 +46,11 @@ impl Budget {
         }
     }
 
-    /// Account a wait from `from` to `to`.
+    /// Account a wait from `from` to `to`, charging only the interval it belongs to.
     pub(super) fn charge(&mut self, interval: &Interval, from: Instant, to: Instant) {
-        self.enter(interval);
+        if interval.presents != self.presents {
+            return;
+        }
         if let Some(deadline) = self.deadline {
             self.past = self
                 .past
@@ -54,6 +63,11 @@ impl Budget {
         self.presents = presents;
         self.deadline = Some(Instant::now());
         self.past = RESERVE;
+    }
+
+    #[cfg(test)]
+    pub(super) fn reset_for_test(&mut self) {
+        *self = Self::default();
     }
 }
 

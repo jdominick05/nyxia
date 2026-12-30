@@ -3,11 +3,11 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use gantry_host_api::pipeline::PrimitiveTopology;
-use gantry_host_api::{GpuError, GpuResult};
+use gantry_host_api::{GpuError, GpuResult, HostGpu};
 
 use super::budget::BUDGET;
 use super::{
@@ -186,22 +186,88 @@ impl Job {
         }
     }
 
+    /// Record that a thread is waiting for `pipeline` only while this job has not yet finished,
+    /// serialized with [`Self::finish`] under `self.state`.
+    pub(crate) fn begin_wait_stale(
+        &self,
+        pipeline: u64,
+        device: u64,
+        host: Option<Weak<dyn HostGpu>>,
+        writes: &stale::Writes,
+    ) -> Option<stale::WaitGuard> {
+        let state = self.lock();
+        if state.result.is_some() {
+            return None;
+        }
+        stale::begin_wait_for_host(pipeline, device, host, writes)
+    }
+
+    /// Record a left-out dispatch's writes, serialized with [`Self::finish`] under `self.state`.
+    ///
+    /// Both `finish` and `mark_left_out_stale` hold `self.state` across reading/writing
+    /// `state.result` and updating `STALE` (lock order: `Recording` -> `Job::state` -> `STALE`,
+    /// where `STALE` is a strict leaf). This eliminates cross-lock Store-Load reordering on
+    /// x86-64 and ARM64:
+    /// - If `mark_left_out_stale` acquires `self.state` first (`state.result == None`), it writes
+    ///   `Phase::Compiling` to `STALE`/`ENTRIES` before releasing `self.state`, which
+    ///   synchronizes-with `finish`'s acquisition of `self.state` so `stale::compiled` observes
+    ///   the entry and transitions or drops it.
+    /// - If `finish` acquires `self.state` first, `state.result` is `Some(result)` before unlock,
+    ///   so `mark_left_out_stale` observes `Some(result)` and either marks directly in
+    ///   `Phase::Compiled` (`Ok`) or drops any prior entry (`Err`) instead of stranding
+    ///   `Phase::Compiling`.
+    pub(crate) fn mark_left_out_stale(
+        &self,
+        pipeline: u64,
+        device: u64,
+        host: Option<Weak<dyn HostGpu>>,
+        writes: &stale::Writes,
+    ) {
+        let state = self.lock();
+        match state.result {
+            None => stale::mark_for_host(pipeline, device, host, writes),
+            Some(Ok(())) => stale::mark_compiled_for_host(pipeline, device, host, writes),
+            Some(Err(_)) => stale::compiled(pipeline, false),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_for_test(device: u64) -> Self {
+        Self {
+            state: Mutex::new(State::default()),
+            done: Condvar::new(),
+            started: Instant::now(),
+            stage: "compute",
+            digest: [0; 32],
+            device,
+            cancelled: AtomicBool::new(false),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn finish_for_test(&self, pipeline: u64, result: GpuResult<()>) {
+        self.finish((pipeline, None), result, None);
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_state_locked_for_test(&self) -> bool {
+        self.state.try_lock().is_err()
+    }
+
     fn finish(&self, key: Key, result: GpuResult<()>, free_drop_mib: Option<u64>) {
-        // Remove from `JOBS` before publishing `state.result`, keeping `JOBS`, `self.state`,
-        // and `STALE` strictly unnested.
+        // Remove from `JOBS` before locking `self.state`, keeping `JOBS` unnested with
+        // `self.state` and `STALE`.
         if let Some(all) = jobs().as_mut() {
             all.remove(&key);
         }
-        // Publish `state.result` BEFORE calling `stale::compiled` so `wait_for_compute` (which
-        // calls `stale::mark` BEFORE reading `job.result()`) forms a Release/Acquire Dekker pair
-        // across `self.state` and `STALE`: at least one side sees the other, so a `Compiling`
-        // entry can never be stranded after its job ends.
+        // Publish `state.result` and transition `STALE` under the same `self.state` mutex as
+        // `begin_wait_stale` and `mark_left_out_stale` (see `mark_left_out_stale` for the proof).
         let given_up = {
             let mut state = self.lock();
             state.result = Some(result);
+            stale::compiled(key.0, result.is_ok());
             state.given_up
         };
-        stale::compiled(key.0, result.is_ok());
         self.done.notify_all();
         let slow = free_drop_mib.is_some() && self.age() >= REPORTED_SLOW_COMPILE;
         if given_up || slow {

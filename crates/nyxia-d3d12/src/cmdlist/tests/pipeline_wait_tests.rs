@@ -40,8 +40,11 @@ use crate::root_sig::{RootParamMeta, new_root_signature};
 use crate::types::{
     D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, D3D12_COMMAND_LIST_TYPE_COMPUTE,
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_DESCRIPTOR_HEAP_DESC,
-    D3D12_DESCRIPTOR_HEAP_FLAG_NONE, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
-    D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, D3D12_INDIRECT_ARGUMENT_TYPE_XBOX_EXT_105, D3D12_VIEWPORT,
+    D3D12_DESCRIPTOR_HEAP_FLAG_NONE, D3D12_INDIRECT_ARGUMENT_CONSTANT,
+    D3D12_INDIRECT_ARGUMENT_DESC, D3D12_INDIRECT_ARGUMENT_ROOT_DESCRIPTOR,
+    D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+    D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW,
+    D3D12_INDIRECT_ARGUMENT_TYPE_XBOX_EXT_105, D3D12_INDIRECT_ARGUMENT_UNION, D3D12_VIEWPORT,
 };
 
 const CEILING: Duration = Duration::from_secs(2);
@@ -54,6 +57,7 @@ impl Limited {
     fn new(presents: u64) -> Self {
         let guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         pipeline_wait::clear_stale_for_test();
+        pipeline_wait::reset_budget_for_test();
         TEST_INTERVAL.set(Some(Interval {
             limit: LIMIT,
             ceiling: CEILING,
@@ -88,6 +92,7 @@ impl Drop for Limited {
         TEST_PRESENTED.set(None);
         TEST_INTERVAL.set(None);
         pipeline_wait::clear_stale_for_test();
+        pipeline_wait::reset_budget_for_test();
     }
 }
 
@@ -1791,4 +1796,419 @@ fn rebinding_compiled_compute_pso_without_dispatching_keeps_stale_until_dispatch
     assert!(!pipeline_wait::anything_stale());
     // SAFETY: live command list.
     assert_eq!(unsafe { cmd_close(cp) }, S_OK);
+}
+
+#[test]
+fn root_changing_indirect_dispatch_marks_writes_unknown_while_dispatch_only_stays_exact() {
+    let _limited = Limited::instant(5_600_000);
+    let host_impl = Arc::new(IndirectRecordingHost::new());
+    let host: Arc<dyn HostGpu> = Arc::clone(&host_impl) as Arc<dyn HostGpu>;
+    let device = create_device(Arc::clone(&host));
+    let tracker = UploadTracker::default();
+
+    let (buf_a, buf_a_id) =
+        make_buffer_res(&host, 256, MemoryClass::Device, true, 0x6D00_0000, &tracker);
+    let (buf_b, buf_b_id) =
+        make_buffer_res(&host, 256, MemoryClass::Device, true, 0x6E00_0000, &tracker);
+    let (upload_args, _) =
+        make_buffer_res(&host, 128, MemoryClass::Upload, true, 0x6F00_0000, &tracker);
+    let _keep = (&buf_a, &buf_b);
+
+    let rs_id = host
+        .create_root_signature(&RootSignatureDesc::new(&[
+            RootParameter::Uav {
+                shader_register: 0,
+                register_space: 0,
+            },
+            RootParameter::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 2,
+            },
+        ]))
+        .expect("rs");
+    let params = vec![
+        RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        },
+        RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 2,
+        },
+    ];
+    let rs = new_root_signature(Arc::clone(&host), rs_id, params.clone(), Vec::new());
+
+    // Writes only through root UAV param 0 so pre-call root state is exact when the signature
+    // does not modify root bindings.
+    let meta = ComputeSpirvMeta {
+        mutating_root_param_mask: 1,
+        mutating_unknown_root: false,
+        ..ComputeSpirvMeta::default()
+    };
+
+    let make_held_writer = |marker: u32| {
+        let template = Arc::new(ComputePipelineTemplate::new_with_meta(
+            rs_id,
+            Arc::new(vec![0x0723_0203, marker]),
+            meta,
+        ));
+        let pso = new_compute_pipeline_with_shared_template(
+            Arc::clone(&host),
+            Arc::clone(&template),
+            params.clone(),
+            meta,
+        );
+        let (job_tmpl, job_host) = (Arc::clone(&template), Arc::clone(&host));
+        let reaper = Arc::new(DeferredHostHandleReaper::new_detached());
+        let release = hold((template.id(), None), move || {
+            job_tmpl
+                .get_or_create_owned(&job_host, &reaper)
+                .map(drop)
+                .expect("compiles");
+        });
+        (pso, template, release)
+    };
+
+    let make_list = || {
+        let list = new_origin_test_list(&host, D3D12_COMMAND_LIST_TYPE_COMPUTE, true);
+        list.state.buffer_addrs.insert(0x6D00_0000, 256, buf_a_id);
+        list.state.buffer_addrs.insert(0x6E00_0000, 256, buf_b_id);
+        list
+    };
+
+    // 1. Dispatch-only command signature keeps exact writes (only pre-bound UAV `0x6D00_0000`).
+    let sig_dispatch_only = make_cmdsig(
+        &device,
+        12,
+        &[arg_simple(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH)],
+        std::ptr::null_mut(),
+    );
+    let (pso_exact, tmpl_exact, rel_exact) = make_held_writer(290);
+    let list_exact = make_list();
+    let cp_exact = list_exact.as_void_ptr();
+    // SAFETY: live command list, root signature, pipeline, command signature, and buffer.
+    unsafe {
+        cmd_set_compute_root_signature(cp_exact, rs.as_void_ptr());
+        cmd_set_compute_root_unordered_access_view(cp_exact, 0, 0x6D00_0000);
+        cmd_set_pipeline_state(cp_exact, pso_exact.as_void_ptr());
+        ((*list_exact.vtbl).execute_indirect)(
+            cp_exact,
+            sig_dispatch_only,
+            1,
+            upload_args.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        assert_eq!(cmd_close(cp_exact), S_OK);
+    }
+    assert_eq!(compute_reason(&list_exact), Some("compiling"));
+    assert!(pipeline_wait::reads_stale(0x6D00_0000, 12));
+    assert!(
+        !pipeline_wait::reads_stale(0x6E00_0000, 12),
+        "dispatch-only indirect signature must keep exact writes"
+    );
+    rel_exact.send(()).unwrap();
+    until(|| tmpl_exact.is_materialized());
+    pipeline_wait::clear_stale_for_test();
+
+    // 2. Signature modifying a root UAV before Dispatch must mark writes unknown when the wait
+    // ends without a pipeline.
+    let sig_uav_dispatch = make_cmdsig(
+        &device,
+        20,
+        &[
+            D3D12_INDIRECT_ARGUMENT_DESC {
+                ty: D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW,
+                data: D3D12_INDIRECT_ARGUMENT_UNION {
+                    unordered_access_view: D3D12_INDIRECT_ARGUMENT_ROOT_DESCRIPTOR {
+                        root_parameter_index: 0,
+                    },
+                },
+            },
+            arg_simple(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH),
+        ],
+        rs.as_void_ptr(),
+    );
+    let (pso_uav, tmpl_uav, rel_uav) = make_held_writer(291);
+    let list_uav = make_list();
+    let cp_uav = list_uav.as_void_ptr();
+    // SAFETY: live command list, root signature, pipeline, command signature, and buffer.
+    unsafe {
+        cmd_set_compute_root_signature(cp_uav, rs.as_void_ptr());
+        cmd_set_compute_root_unordered_access_view(cp_uav, 0, 0x6D00_0000);
+        cmd_set_pipeline_state(cp_uav, pso_uav.as_void_ptr());
+        ((*list_uav.vtbl).execute_indirect)(
+            cp_uav,
+            sig_uav_dispatch,
+            1,
+            upload_args.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        assert_eq!(cmd_close(cp_uav), S_OK);
+    }
+    assert_eq!(compute_reason(&list_uav), Some(WRITES_UNKNOWN));
+    assert!(
+        pipeline_wait::reads_stale(0x6E00_0000, 12),
+        "root-view-modifying indirect dispatch must mark writes unknown"
+    );
+    rel_uav.send(()).unwrap();
+    until(|| tmpl_uav.is_materialized());
+    pipeline_wait::clear_stale_for_test();
+
+    // 3. Signature modifying root constants before Dispatch must also mark writes unknown.
+    let sig_const_dispatch = make_cmdsig(
+        &device,
+        20,
+        &[
+            D3D12_INDIRECT_ARGUMENT_DESC {
+                ty: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+                data: D3D12_INDIRECT_ARGUMENT_UNION {
+                    constant: D3D12_INDIRECT_ARGUMENT_CONSTANT {
+                        root_parameter_index: 1,
+                        dest_offset_in_32bit_values: 0,
+                        num_32bit_values_to_set: 2,
+                    },
+                },
+            },
+            arg_simple(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH),
+        ],
+        rs.as_void_ptr(),
+    );
+    let (pso_const, tmpl_const, rel_const) = make_held_writer(292);
+    let list_const = make_list();
+    let cp_const = list_const.as_void_ptr();
+    // SAFETY: live command list, root signature, pipeline, command signature, and buffer.
+    unsafe {
+        cmd_set_compute_root_signature(cp_const, rs.as_void_ptr());
+        cmd_set_compute_root_unordered_access_view(cp_const, 0, 0x6D00_0000);
+        cmd_set_pipeline_state(cp_const, pso_const.as_void_ptr());
+        ((*list_const.vtbl).execute_indirect)(
+            cp_const,
+            sig_const_dispatch,
+            1,
+            upload_args.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        assert_eq!(cmd_close(cp_const), S_OK);
+    }
+    assert_eq!(compute_reason(&list_const), Some(WRITES_UNKNOWN));
+    assert!(
+        pipeline_wait::reads_stale(0x6E00_0000, 12),
+        "root-constant-modifying indirect dispatch must mark writes unknown"
+    );
+    rel_const.send(()).unwrap();
+    until(|| tmpl_const.is_materialized());
+}
+
+#[test]
+fn revoking_session_host_cancels_queued_compile_and_clears_stale_without_waiting_for_running() {
+    const SOON: Duration = Duration::from_secs(20);
+    let _limited = Limited::instant(5_700_000);
+
+    let inner = Arc::new(ReplayTestHost::new());
+    let session = Arc::new(crate::SessionHostGpu::new(
+        Arc::clone(&inner) as Arc<dyn HostGpu>
+    ));
+    let host: Arc<dyn HostGpu> = Arc::clone(&session) as Arc<dyn HostGpu>;
+    // Keep the device alive across session revocation so `DeviceState::drop` does not run.
+    let _leaked_device = create_device(Arc::clone(&host));
+
+    let other_inner = Arc::new(ReplayTestHost::new());
+    let other_session = Arc::new(crate::SessionHostGpu::new(
+        Arc::clone(&other_inner) as Arc<dyn HostGpu>
+    ));
+    let other_host: Arc<dyn HostGpu> = Arc::clone(&other_session) as Arc<dyn HostGpu>;
+
+    let meta = ComputeSpirvMeta {
+        mutating_root_param_mask: 1,
+        mutating_unknown_root: false,
+        ..ComputeSpirvMeta::default()
+    };
+    let uav_params = vec![RootParamMeta::Uav {
+        shader_register: 0,
+        register_space: 0,
+    }];
+    let tracker = UploadTracker::default();
+    let setup_compiled_stale = |session_host: &Arc<dyn HostGpu>, guest_va: u64, marker: u32| {
+        let (uav_res, uav_buf) = make_buffer_res(
+            session_host,
+            256,
+            MemoryClass::Device,
+            true,
+            guest_va,
+            &tracker,
+        );
+        let rs_id = session_host
+            .create_root_signature(&RootSignatureDesc::new(&[RootParameter::Uav {
+                shader_register: 0,
+                register_space: 0,
+            }]))
+            .expect("uav rs");
+        let rs = new_root_signature(
+            Arc::clone(session_host),
+            rs_id,
+            uav_params.clone(),
+            Vec::new(),
+        );
+        let template = Arc::new(ComputePipelineTemplate::new_with_meta(
+            rs_id,
+            Arc::new(vec![0x0723_0203, marker]),
+            meta,
+        ));
+        let pso = new_compute_pipeline_with_shared_template(
+            Arc::clone(session_host),
+            Arc::clone(&template),
+            uav_params.clone(),
+            meta,
+        );
+        let (job_tmpl, job_host) = (Arc::clone(&template), Arc::clone(session_host));
+        let reaper = Arc::new(DeferredHostHandleReaper::new_detached());
+        let release = hold((template.id(), None), move || {
+            job_tmpl
+                .get_or_create_owned(&job_host, &reaper)
+                .map(drop)
+                .expect("compiles");
+        });
+        let list = new_origin_test_list(session_host, D3D12_COMMAND_LIST_TYPE_COMPUTE, true);
+        list.state.buffer_addrs.insert(guest_va, 256, uav_buf);
+        let cp = list.as_void_ptr();
+        // SAFETY: live command list, root signature, and pipeline.
+        unsafe {
+            cmd_set_compute_root_signature(cp, rs.as_void_ptr());
+            cmd_set_compute_root_unordered_access_view(cp, 0, guest_va);
+            cmd_set_pipeline_state(cp, pso.as_void_ptr());
+            super::draws::cmd_dispatch(cp, 1, 1, 1);
+        }
+        let job = Arc::clone(
+            &list
+                .state
+                .recording
+                .lock()
+                .unwrap()
+                .skips
+                .pending_compute
+                .as_ref()
+                .expect("pending compute")
+                .job,
+        );
+        release.send(()).unwrap();
+        until(|| template.is_materialized() && job.result().is_some());
+        (list, rs, rs_id, pso, uav_res)
+    };
+
+    // 1. Leave an already-compiled (`Phase::Compiled`) stale entry on `session` (so its compile
+    // job has already ended and only session revocation can remove it while `_leaked_device`
+    // stays alive) and another on `other_session`.
+    let (list, _rs, rs_id, _pso_compiled, _uav_res) = setup_compiled_stale(&host, 0x7100_0000, 301);
+    let (_other_list, _other_rs, _other_rs_id, _other_pso, _other_uav_res) =
+        setup_compiled_stale(&other_host, 0x7200_0000, 302);
+    assert!(pipeline_wait::reads_stale(0x7100_0000, 12));
+    assert!(pipeline_wait::reads_stale(0x7200_0000, 12));
+    assert_eq!(inner.compute_create_calls.load(Ordering::Acquire), 1);
+
+    // 2. Fill all 4 test-cap heavy admission slots: 3 external blockers plus 1 already-running
+    // heavy compile on `session`'s device, so the next heavy compile on `session` queues.
+    let spawn_heavy_blocker = |key: u64, device_id: u64| {
+        let (enter_tx, enter_rx) = channel();
+        let (release_tx, release_rx) = channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        let job = pipeline_wait::start(
+            Request {
+                key: (key, None),
+                device: device_id,
+                stage: "compute",
+                digest: [9; 32],
+                heavy: true,
+            },
+            move || {
+                enter_tx.send(()).ok();
+                release_rx.lock().unwrap().recv().ok();
+                Ok(())
+            },
+        )
+        .expect("heavy blocker thread");
+        enter_rx.recv_timeout(SOON).expect("blocker entered");
+        (job, release_tx)
+    };
+    let mut blockers = Vec::new();
+    for i in 0..3u64 {
+        blockers.push(spawn_heavy_blocker(0x5700 + i, 9_001));
+    }
+    let (running_job, running_release) =
+        spawn_heavy_blocker(0x5710, list.state.deferred_host_handle_reaper.id());
+
+    // 3. Bind a new deferred compute PSO on `list`: `heavy_bytes == 0` makes it heavy, so its
+    // compile queues in admission with the real `SessionHostGpu` revoke check.
+    let pso_queued = new_compute_pipeline_with_shared_template(
+        Arc::clone(&host),
+        Arc::new(ComputePipelineTemplate::new_with_meta(
+            rs_id,
+            Arc::new(vec![0x0723_0203, 303]),
+            meta,
+        )),
+        uav_params,
+        meta,
+    );
+    // SAFETY: live command list and pipeline.
+    unsafe { cmd_set_pipeline_state(list.as_void_ptr(), pso_queued.as_void_ptr()) };
+    let queued_job = Arc::clone(
+        &list
+            .state
+            .recording
+            .lock()
+            .unwrap()
+            .skips
+            .pending_compute
+            .as_ref()
+            .expect("queued pending compute")
+            .job,
+    );
+    assert!(queued_job.result().is_none());
+
+    // 4. Revoke `session` while `_leaked_device` stays alive and `running_job` stays blocked:
+    // shutdown must return without waiting for `running_job`, remove `session`'s stale entry
+    // immediately (leaving `other_session`'s intact), and cancel `queued_job` without compiling.
+    assert!(session.shutdown_quiesce(false));
+    assert!(
+        !pipeline_wait::reads_stale(0x7100_0000, 12),
+        "revoking SessionHostGpu must remove its stale entries without waiting for device drop"
+    );
+    assert!(
+        pipeline_wait::reads_stale(0x7200_0000, 12),
+        "revoking one SessionHostGpu must not remove another live session's stale entries"
+    );
+    assert_eq!(
+        queued_job
+            .wait_done_timeout(SOON)
+            .expect("queued compile did not cancel on SessionHostGpu revoke"),
+        Err(GpuError::DeviceLost)
+    );
+    assert_eq!(
+        inner.compute_create_calls.load(Ordering::Acquire),
+        1,
+        "cancelled queued compile must never reach the inner host"
+    );
+    assert!(
+        running_job.result().is_none(),
+        "session revoke must not wait for already-running compiles"
+    );
+
+    // 5. Release the running compile and blockers, then verify revoking `other_session` clears
+    // its stale entry too.
+    running_release.send(()).unwrap();
+    for (_, release) in &blockers {
+        release.send(()).unwrap();
+    }
+    assert_eq!(running_job.wait_done_timeout(SOON), Some(Ok(())));
+    pipeline_wait::drain(9_001);
+    pipeline_wait::drain(list.state.deferred_host_handle_reaper.id());
+    assert!(other_session.shutdown_quiesce(false));
+    assert!(!pipeline_wait::anything_stale());
 }

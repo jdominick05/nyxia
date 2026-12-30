@@ -14,7 +14,9 @@ use super::{
 };
 
 pub(super) fn lock() -> MutexGuard<'static, ()> {
-    TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner())
+    let guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    super::reset_budget_for_test();
+    guard
 }
 
 fn interval(presents: u64) -> Interval {
@@ -597,4 +599,210 @@ fn stale_wait_guard_cleans_up_without_leaving_out_and_preserves_left_out_entries
     assert!(!stale::any());
     drop(g4);
     assert!(!stale::any());
+}
+
+#[test]
+fn finish_and_mark_left_out_serialize_under_job_state_without_stranding_compiling() {
+    let _guard = lock();
+    stale::clear_all();
+    let unknown = Writes {
+        ranges: Vec::new(),
+        unknown: true,
+    };
+
+    // 1. Both sides of the result/STALE handoff must hold `Job::state` while updating `STALE`,
+    // eliminating the cross-lock Store-Load race. Probe from a separate thread so we never depend
+    // on same-thread `Mutex::try_lock` behavior on any OS.
+    let checked_job = Arc::new(jobs::Job::new_for_test(40));
+    let checks = Arc::new(AtomicUsize::new(0));
+    let job_for_hook = Arc::clone(&checked_job);
+    let checks_for_hook = Arc::clone(&checks);
+    {
+        let _hook = stale::install_handoff_hook(move || {
+            let held = std::thread::scope(|s| {
+                s.spawn(|| job_for_hook.is_state_locked_for_test())
+                    .join()
+                    .unwrap()
+            });
+            assert!(
+                held,
+                "Job::state must stay locked across the result/STALE handoff"
+            );
+            checks_for_hook.fetch_add(1, Ordering::Relaxed);
+        });
+        checked_job.mark_left_out_stale(0x4101, 40, None, &unknown);
+        checked_job.finish_for_test(0x4101, Ok(()));
+    }
+    assert_eq!(checks.load(Ordering::Relaxed), 2);
+    assert!(!stale::is_compiling(0x4101));
+    assert!(stale::blocks(0x1000, 4, 100));
+    assert!(!stale::blocks(0x1000, 4, 100 + UNKNOWN_KEPT_PRESENTS));
+    assert!(!stale::any());
+
+    // 2. Bad order: `finish(Ok)` runs before `mark_left_out_stale` (with an active `WaitGuard`).
+    // The entry must enter `Phase::Compiled` directly (never stranded in `Phase::Compiling`),
+    // survive `WaitGuard::drop`, block reads for the skipped dispatch, and expire cleanly.
+    let job_ok = jobs::Job::new_for_test(41);
+    let guard = job_ok
+        .begin_wait_stale(0x4102, 41, None, &unknown)
+        .expect("waiting guard before finish");
+    job_ok.finish_for_test(0x4102, Ok(()));
+    job_ok.mark_left_out_stale(0x4102, 41, None, &unknown);
+    drop(guard);
+    assert!(!stale::is_compiling(0x4102));
+    assert!(stale::blocks(0x1000, 4, 200));
+    assert!(!stale::blocks(0x1000, 4, 200 + UNKNOWN_KEPT_PRESENTS));
+    assert!(!stale::any());
+    assert!(
+        job_ok
+            .begin_wait_stale(0x4102, 41, None, &unknown)
+            .is_none(),
+        "begin_wait_stale after finish must not insert a Waiting entry"
+    );
+    assert!(!stale::any());
+
+    // 3. Both orders on compile error leave no stale entry behind.
+    let job_err_a = jobs::Job::new_for_test(42);
+    job_err_a.mark_left_out_stale(0x4103, 42, None, &unknown);
+    assert!(stale::is_compiling(0x4103));
+    job_err_a.finish_for_test(0x4103, Err(GpuError::DeviceLost));
+    assert!(!stale::any());
+
+    let job_err_b = jobs::Job::new_for_test(43);
+    job_err_b.finish_for_test(0x4104, Err(GpuError::DeviceLost));
+    job_err_b.mark_left_out_stale(0x4104, 43, None, &unknown);
+    assert!(!stale::any());
+}
+
+#[test]
+fn older_present_interval_never_resets_or_charges_newer_budget() {
+    let mut budget = Budget::default();
+    let t0 = Instant::now();
+    let d2 = budget.until(&interval(2), t0);
+    assert_eq!(d2, t0 + Duration::from_secs(8));
+    budget.charge(&interval(2), t0, d2);
+
+    // Spend 100 ms of interval 2's 2 s reserve.
+    let g1 = budget.until(&interval(2), d2);
+    assert_eq!(g1, d2 + Duration::from_millis(100));
+    budget.charge(&interval(2), d2, g1);
+
+    // A late waiter from older interval 1 must get `now` immediately and must not reset or
+    // charge interval 2's state.
+    assert_eq!(budget.until(&interval(1), g1), g1);
+    budget.charge(&interval(1), t0, g1 + Duration::from_secs(5));
+
+    // Interval 2 must still have exactly 1900 ms of reserve left (not reset to 8 s, not drained).
+    let mut now = g1;
+    let mut remaining_reserve = Duration::ZERO;
+    loop {
+        let until = budget.until(&interval(2), now);
+        if until == now {
+            break;
+        }
+        remaining_reserve += until - now;
+        budget.charge(&interval(2), now, until);
+        now = until;
+    }
+    assert_eq!(remaining_reserve, Duration::from_millis(1900));
+
+    // Once interval 2 is exhausted, an older interval still cannot hand out a fresh limit to
+    // itself or to subsequent interval 2 waiters.
+    assert_eq!(budget.until(&interval(1), now), now);
+    budget.charge(&interval(1), t0, now + Duration::from_secs(1));
+    assert_eq!(budget.until(&interval(2), now), now);
+
+    // A strictly newer interval resets normally and gets a fresh 8 s limit.
+    assert_eq!(
+        budget.until(&interval(3), now),
+        now + Duration::from_secs(8)
+    );
+
+    // Exercise the shared `BUDGET` through `Job::wait_quietly` as well.
+    let _guard = lock();
+    super::exhaust_budget_for_test(10);
+    let (job, held) = held_job(0x4201, 44, false);
+    assert_eq!(job.wait_quietly(&interval(9)), None);
+    assert_eq!(job.wait_quietly(&interval(10)), None);
+    held.release.send(()).unwrap();
+    drain(44);
+}
+
+#[test]
+fn present_interval_read_retries_across_concurrent_present_and_bounds_retries() {
+    // Before the first present (`count == 0`): returns `None` without even reading age.
+    let mut age_reads = 0usize;
+    assert_eq!(
+        crate::trace::read_present_interval_ms(
+            || 0,
+            || {
+                age_reads += 1;
+                Some(123)
+            },
+        ),
+        None
+    );
+    assert_eq!(age_reads, 0);
+
+    // Cleared session (`age == None`): returns `None`.
+    assert_eq!(crate::trace::read_present_interval_ms(|| 10, || None), None);
+
+    // Simulate a present occurring right between reading `age_ms` (old 14.9 s age of interval 10)
+    // and the second `read_presents()` (now 11): retry must pick up `(11, 0)`, never `(11, 14_900)`.
+    let current_presents = std::cell::Cell::new(10u64);
+    let mut current_age_ms = 14_900u64;
+    let mut fired_present = false;
+    let (presents, age_ms) = crate::trace::read_present_interval_ms(
+        || current_presents.get(),
+        || {
+            let observed_age = current_age_ms;
+            if !fired_present {
+                fired_present = true;
+                current_age_ms = 0;
+                current_presents.set(11);
+            }
+            Some(observed_age)
+        },
+    )
+    .expect("consistent present interval");
+    assert_eq!((presents, age_ms), (11, 0));
+
+    // Feeding the consistent pair into `Budget::until` grants the full 8 s limit instead of the
+    // 100 ms deadline that the torn `(11, 14_900)` pair would have fixed for all waiters.
+    let now = Instant::now();
+    let mut budget = Budget::default();
+    let consistent = Interval {
+        since_present: Duration::from_millis(age_ms),
+        ..interval(presents)
+    };
+    assert_eq!(budget.until(&consistent, now), now + Duration::from_secs(8));
+
+    // Bounded retry: if presents advance on every single read, the loop terminates promptly and
+    // reports the newest count with age `0 ms` (never the old age and never `None`).
+    let mut step_presents = 20u64;
+    let mut bounded_age_reads = 0usize;
+    let bounded = crate::trace::read_present_interval_ms(
+        || {
+            step_presents += 1;
+            step_presents
+        },
+        || {
+            bounded_age_reads += 1;
+            Some(14_900)
+        },
+    );
+    assert_eq!(bounded_age_reads, 4);
+    assert_eq!(bounded, Some((step_presents, 0)));
+
+    // Live milestone path: `record_presented_frame` + `present_interval_ms` returns a matching
+    // pair after a real present.
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let before = crate::trace::snapshot_gpu_execution_milestones().presented_frames;
+    crate::trace::record_presented_frame();
+    let (live_presents, live_age_ms) =
+        crate::trace::present_interval_ms().expect("live present interval");
+    assert!(live_presents >= before + 1);
+    assert!(live_age_ms < 5_000, "fresh present age was {live_age_ms}ms");
 }

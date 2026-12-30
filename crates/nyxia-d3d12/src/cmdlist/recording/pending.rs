@@ -3,8 +3,10 @@
 
 use std::ffi::c_void;
 use std::sync::Arc;
+use std::sync::atomic::{Ordering, fence};
 use std::time::Instant;
 
+use gantry_host_api::GpuError;
 use gantry_host_api::descriptor::{Descriptor, DescriptorKind};
 use gantry_host_api::pipeline::TableRange;
 use gantry_host_api::resource::MemoryClass;
@@ -88,6 +90,18 @@ fn pending_writes(
     (writes, translated)
 }
 
+/// How an `ExecuteIndirect` call relates to a compiling compute pipeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::cmdlist) enum IndirectDispatch {
+    /// Graphics draw or mesh dispatch (not a compute dispatch).
+    None,
+    /// Single-argument compute dispatch: current root bindings are what the dispatch will see.
+    Exact,
+    /// Multi-argument compute dispatch whose signature modifies root views or constants before
+    /// the dispatch, so pre-call root bindings do not tell what the dispatch would write.
+    ChangesRoots,
+}
+
 /// Before a dispatch: wait for the list's compute pipeline if it is still compiling, and bind it
 /// when it is ready. No lock is held across a wait.
 ///
@@ -97,6 +111,14 @@ fn pending_writes(
 pub(in crate::cmdlist) fn wait_for_compute(
     this: *mut c_void,
     obj: &ID3D12GraphicsCommandList,
+) -> bool {
+    wait_for_compute_inner(this, obj, false)
+}
+
+fn wait_for_compute_inner(
+    this: *mut c_void,
+    obj: &ID3D12GraphicsCommandList,
+    writes_unknown_from_signature: bool,
 ) -> bool {
     // Fast path before the first present, when disabled, or before any background compile ran:
     // one `Acquire` load and zero recording lock.
@@ -124,13 +146,30 @@ pub(in crate::cmdlist) fn wait_for_compute(
     };
     let pipeline = pending.template.id();
     let device = obj.state.deferred_host_handle_reaper.id();
-    // Mark `Waiting` ONLY while the job has not finished yet, so an already-finished compile
-    // never spuriously blocks concurrent `ExecuteIndirect` calls and an early return can never
-    // leak a stale entry (`WaitGuard` cleans up on drop unless promoted by `mark_stale`).
-    let wait_guard = if pending.job.result().is_none()
-        && let (writes, Some(())) = pending_writes(obj, &pending)
-    {
-        pipeline_wait::begin_wait(pipeline, device, &writes)
+    // Mark `Waiting` ONLY while the job has not finished yet (re-checked under `Job::state`
+    // inside `begin_wait_stale`), so an already-finished compile never spuriously blocks
+    // concurrent `ExecuteIndirect` calls and an early return can never leak a stale entry
+    // (`WaitGuard` cleans up on drop unless promoted by `mark_left_out_stale`).
+    let wait_guard = if pending.job.result().is_none() {
+        let writes = if writes_unknown_from_signature {
+            Some(Writes {
+                ranges: Vec::new(),
+                unknown: true,
+            })
+        } else {
+            match pending_writes(obj, &pending) {
+                (writes, Some(())) => Some(writes),
+                (_, None) => None,
+            }
+        };
+        writes.and_then(|writes| {
+            pending.job.begin_wait_stale(
+                pipeline,
+                device,
+                Some(Arc::downgrade(&obj.state.host)),
+                &writes,
+            )
+        })
     } else {
         None
     };
@@ -142,13 +181,30 @@ pub(in crate::cmdlist) fn wait_for_compute(
         .wait_unless_stalled(interval.ceiling, pipeline_wait::since_last_present);
     match waited {
         Waited::Left { first } => {
-            let (writes, _) = pending_writes(obj, &pending);
-            pipeline_wait::mark_stale(pipeline, device, &writes);
+            let writes = if writes_unknown_from_signature {
+                Writes {
+                    ranges: Vec::new(),
+                    unknown: true,
+                }
+            } else {
+                pending_writes(obj, &pending).0
+            };
+            pending.job.mark_left_out_stale(
+                pipeline,
+                device,
+                Some(Arc::downgrade(&obj.state.host)),
+                &writes,
+            );
             drop(wait_guard);
-            // Pairs with `Job::finish` publishing `state.result` before `stale::compiled`: at
-            // least one observes the other, so a `Compiling` entry cannot outlive its job.
-            if let Some(result) = pending.job.result() {
-                pipeline_wait::stale_compiled(pipeline, result.is_ok());
+            // Paired with the `SeqCst` fence in `note_session_revoked`: if this host was revoked
+            // concurrently with `mark_left_out_stale`, either `clear_revoked_sessions` observes
+            // our `STALE`/`ENTRIES` write or we observe revocation here and drop the entry.
+            fence(Ordering::SeqCst);
+            if crate::session_host::refused_by_closed_session(
+                &*obj.state.host,
+                &GpuError::DeviceLost,
+            ) {
+                pipeline_wait::forget_stale(pipeline);
             }
             let reason = if writes.unknown {
                 WRITES_UNKNOWN
@@ -168,9 +224,8 @@ pub(in crate::cmdlist) fn wait_for_compute(
         }
         Waited::Ready(Ok(())) => {
             drop(wait_guard);
-            // Move any earlier left-out `Compiling` entry to `Compiled` immediately even if this
-            // call returns early below or before `Job::finish` reaches `stale::compiled`.
-            pipeline_wait::stale_compiled(pipeline, true);
+            // `Job::finish` already transitioned any prior `Compiling` entry to `Compiled` under
+            // `Job::state` before `wait_unless_stalled` could observe `state.result == Some(Ok)`.
             // Re-check under the recording lock so a concurrent `Reset`, `ClearState`, `Close`,
             // or replacement `SetPipelineState` is never overwritten by the older pending PSO.
             {
@@ -187,8 +242,7 @@ pub(in crate::cmdlist) fn wait_for_compute(
         }
         Waited::Ready(Err(error)) => {
             drop(wait_guard);
-            // Left out for good, as any pipeline that cannot be made.
-            pipeline_wait::stale_compiled(pipeline, false);
+            // `Job::finish` already removed any stale entry under `Job::state` on error.
             let mut rec = lock();
             if !same_pending(&rec, &pending) {
                 return rec.unavailable_compute_pso.is_some();
@@ -209,16 +263,28 @@ pub(in crate::cmdlist) type IndirectRead<'a> = (&'a ResourceInner, u64, u64);
 pub(in crate::cmdlist) fn before_indirect(
     this: *mut c_void,
     obj: &ID3D12GraphicsCommandList,
-    dispatch: bool,
+    dispatch: IndirectDispatch,
     reads: [Option<IndirectRead<'_>>; 2],
 ) -> bool {
-    if dispatch && wait_for_compute(this, obj) {
-        return false;
-    }
+    let is_dispatch = match dispatch {
+        IndirectDispatch::None => false,
+        IndirectDispatch::Exact => {
+            if wait_for_compute_inner(this, obj, false) {
+                return false;
+            }
+            true
+        }
+        IndirectDispatch::ChangesRoots => {
+            if wait_for_compute_inner(this, obj, true) {
+                return false;
+            }
+            true
+        }
+    };
     if !pipeline_wait::anything_stale() {
         return false;
     }
-    if !dispatch
+    if !is_dispatch
         && obj
             .state
             .recording
