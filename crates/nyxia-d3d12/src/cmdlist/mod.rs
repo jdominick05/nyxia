@@ -3,6 +3,7 @@
 mod barriers;
 mod copy;
 mod draws;
+mod epoch_pin;
 mod indirect;
 mod lifecycle;
 pub(crate) mod null_view;

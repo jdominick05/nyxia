@@ -17,6 +17,7 @@ use std::mem::{align_of, size_of};
 use std::sync::{Arc, Mutex};
 
 use super::ID3D12GraphicsCommandList;
+use super::epoch_pin::EpochForLookup;
 use super::recording::{BoundTable, PhaseRootState, ReplayOp};
 
 nyxia_guest_fn! {
@@ -927,6 +928,8 @@ fn record_root_descriptor(
         record_null_root_view(obj, is_compute, param_index, kind);
         return;
     }
+    // Before any lookup: what is found has to outlast it until it is recorded.
+    let epoch = EpochForLookup::take(obj);
     let placed_rem_src = obj
         .state
         .buffer_addrs
@@ -1085,6 +1088,7 @@ fn record_root_descriptor(
         }
         rec.ensure_recording_epoch();
         drop(rec);
+        epoch.keep();
         crate::short_views::note(&obj.state, is_compute, buf_id, host_addr, rem, whole_placed);
         return;
     } else {
@@ -1143,6 +1147,7 @@ fn record_root_descriptor(
             }
             rec.ensure_recording_epoch();
             drop(rec);
+            epoch.keep();
             count_root_view(obj, is_compute, buf_id, host_addr, rem, whole_placed);
             return;
         }
@@ -1180,6 +1185,7 @@ fn record_root_descriptor(
     }
     rec.ensure_recording_epoch();
     drop(rec);
+    epoch.keep();
     count_root_view(obj, is_compute, buffer_id, addr, entry_rem, whole_placed);
 }
 

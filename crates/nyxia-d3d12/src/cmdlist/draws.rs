@@ -1,5 +1,6 @@
 //! Pipeline binds, IA/OM/RS state, `RECTLIST`/`QUADLIST` lowering, and draw/dispatch handlers.
 
+use super::epoch_pin::EpochForLookup;
 use super::recording::BoundGraphicsPso;
 use super::recording::SkippedCall;
 use crate::heap::CpuDescriptorSlot;
@@ -1724,6 +1725,8 @@ pub(super) unsafe extern "win64" fn cmd_ia_set_index_buffer(
         crate::trace::trace_cmdlist_ia_set_index_buffer(true, v.format, false);
         return;
     };
+    // Before the lookup: what is found has to outlast it until it is recorded.
+    let epoch = EpochForLookup::take(obj);
     let Some((buffer, offset)) = resolve_cmdlist_buffer(
         &obj.state,
         "IASetIndexBuffer",
@@ -1748,6 +1751,7 @@ pub(super) unsafe extern "win64" fn cmd_ia_set_index_buffer(
     rec.guest_index_buffer = Some((ib_view, v));
     rec.last_ia_shadow_generation = 0;
     rec.ensure_recording_epoch();
+    epoch.keep();
     if let Some(seg) = rec.active_segment() {
         if seg.kind == CommandListKind::Graphics {
             let cmd = seg.id;
@@ -1885,6 +1889,8 @@ pub(super) unsafe extern "win64" fn cmd_ia_set_vertex_buffers(
     let mut updates: Vec<Option<(VertexBufferView, D3D12_VERTEX_BUFFER_VIEW)>> =
         Vec::with_capacity(slice.len());
     let mut resolved_count = 0u32;
+    // Before the lookups: what is found has to outlast them until it is recorded.
+    let epoch = EpochForLookup::take(obj);
     for &v in slice {
         if v.size_in_bytes == 0 {
             updates.push(None);
@@ -1940,6 +1946,7 @@ pub(super) unsafe extern "win64" fn cmd_ia_set_vertex_buffers(
     rec.last_ia_shadow_generation = 0;
     if !bound_runs.is_empty() {
         rec.ensure_recording_epoch();
+        epoch.keep();
     }
     if let Some(seg) = rec.active_segment()
         && seg.kind == CommandListKind::Graphics
