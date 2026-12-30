@@ -261,6 +261,8 @@ pub(super) fn load_shader_cache_from_path_with_caps_and_fps_and_bvh_epoch_and_re
         );
     }
 
+    // What was just read from the saved cache is in it.
+    crate::shader_cold_blocks::set_saved(map.values(), true);
     let cache = ShaderCache::from_loaded_entries_with_wal(
         map,
         counts.compiled,

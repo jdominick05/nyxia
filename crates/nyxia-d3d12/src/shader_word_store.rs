@@ -10,6 +10,7 @@ use std::time::Instant;
 
 #[cfg(doc)]
 use crate::shader::ShaderCache;
+use crate::shader_cold_blocks::ColdBytes;
 
 /// Minimum payload size (in bytes) eligible for in-memory zstd compression.
 pub(crate) const SPIRV_ZSTD_THRESHOLD_BYTES: usize = 4096;
@@ -66,7 +67,7 @@ impl LiveWords {
 pub(crate) enum SpirvWordStore {
     Raw(Arc<Vec<u32>>),
     Zstd {
-        compressed: Arc<[u8]>,
+        compressed: ColdBytes,
         word_count: usize,
         live: LiveWords,
     },
@@ -93,7 +94,7 @@ impl SpirvWordStore {
 
         match zstd::bulk::compress(&raw_bytes, SPIRV_ZSTD_LEVEL) {
             Ok(compressed) if compressed.len() < byte_len => Self::Zstd {
-                compressed: Arc::from(compressed.into_boxed_slice()),
+                compressed: ColdBytes::from(Arc::from(compressed.into_boxed_slice())),
                 word_count: words.len(),
                 live: LiveWords::seeded(&words),
             },
@@ -118,6 +119,7 @@ impl SpirvWordStore {
                     return Ok(words);
                 }
                 let started = Instant::now();
+                let compressed = compressed.read()?;
                 let expected_bytes = word_count
                     .checked_mul(4)
                     .ok_or("SPIR-V word count overflow")?;
@@ -198,12 +200,13 @@ impl SpirvWordStore {
         }
     }
 
-    /// Resident payload bytes held in memory (compressed bytes for [`Self::Zstd`], raw bytes for [`Self::Raw`]).
+    /// Payload bytes held in memory: compressed bytes for [`Self::Zstd`], none once they have
+    /// left for the scratch file, raw bytes for [`Self::Raw`].
     #[inline]
     pub(crate) fn in_memory_compressed_bytes(&self) -> usize {
         match self {
             Self::Raw(words) => words.len().saturating_mul(4),
-            Self::Zstd { compressed, .. } => compressed.len(),
+            Self::Zstd { compressed, .. } => compressed.in_memory(),
         }
     }
 
@@ -346,7 +349,7 @@ mod tests {
     fn corrupt_or_mismatched_zstd_store_fails_closed() {
         // Garbage frame bytes.
         let garbage = SpirvWordStore::Zstd {
-            compressed: Arc::from(b"not-valid-zstd".as_slice()),
+            compressed: ColdBytes::from(b"not-valid-zstd".as_slice()),
             word_count: 1024,
             live: LiveWords::default(),
         };
@@ -356,15 +359,16 @@ mod tests {
         let raw_bytes = vec![0u8; 4096];
         let compressed: Arc<[u8]> =
             Arc::from(zstd::bulk::compress(&raw_bytes, SPIRV_ZSTD_LEVEL).expect("compress"));
+        let whole = ColdBytes::from(Arc::clone(&compressed));
         let too_many = SpirvWordStore::Zstd {
-            compressed: Arc::clone(&compressed),
+            compressed: whole.clone(),
             word_count: 1025,
             live: LiveWords::default(),
         };
         assert!(too_many.materialize().is_err());
 
         let too_few = SpirvWordStore::Zstd {
-            compressed: Arc::clone(&compressed),
+            compressed: whole.clone(),
             word_count: 1023,
             live: LiveWords::default(),
         };
@@ -374,7 +378,7 @@ mod tests {
         let mut with_trailing = compressed.to_vec();
         with_trailing.push(0xAB);
         let trailing = SpirvWordStore::Zstd {
-            compressed: Arc::from(with_trailing.into_boxed_slice()),
+            compressed: ColdBytes::from(with_trailing.as_slice()),
             word_count: 1024,
             live: LiveWords::default(),
         };

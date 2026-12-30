@@ -113,6 +113,47 @@ pub(crate) fn format_shader_cache_checkpoint_diagnostic(
     )
 }
 
+/// Free memory below which saved modules leave private memory for a scratch file.
+const LOW_MEMORY_BYTES: u64 = 8 << 30;
+
+/// When less than `low` bytes of the host's memory are free, move what the saved cache holds
+/// out of this process.
+fn release_saved_modules(cache: &nyxia_d3d12::ShaderCache, path: &std::path::Path, low: u64) {
+    let available = crate::perf_hud::query_process_memory_detail().system_available_bytes;
+    if available.is_none_or(|available| available >= low) {
+        return;
+    }
+    let staged = match cache.stage_saved_modules_out(path) {
+        Ok(staged) => staged,
+        Err(error) => {
+            eprintln!("[nyxia-shader-cache] warning: modules stay in memory: {error}");
+            return;
+        }
+    };
+    if let Some(error) = staged.stopped() {
+        eprintln!("[nyxia-shader-cache] warning: no more modules are moved out: {error}");
+    }
+    if staged.is_empty() {
+        return;
+    }
+    // Only the freeing lies between the two readings.
+    let private = || crate::perf_hud::query_process_memory_detail().private_bytes;
+    let before = private();
+    let moved = staged.release();
+    let after = private();
+    let mib = |bytes: Option<u64>| bytes.unwrap_or(0) >> 20;
+    eprintln!(
+        "[nyxia-shader-cache] moved_out modules={} mib={} file_mib={} reads={} \
+         private_mib_before={} private_mib_after={}",
+        moved.moved_modules,
+        moved.moved_bytes >> 20,
+        moved.file_bytes >> 20,
+        moved.reads,
+        mib(before),
+        mib(after),
+    );
+}
+
 /// One-shot, idempotent persistent `ShaderCache` saver with periodic background checkpoints.
 pub(crate) struct ShaderCacheSaver {
     path: PathBuf,
@@ -169,6 +210,23 @@ impl ShaderCacheSaver {
     where
         W: FnMut(&str) + Send + 'static,
     {
+        let low = LOW_MEMORY_BYTES;
+        Self::with_release_below(path, cache, load_outcome, interval, low, warn)
+    }
+
+    /// [`Self::with_checkpoint_interval`], moving saved modules out once less than `low` bytes
+    /// of the host's memory are free.
+    fn with_release_below<W>(
+        path: PathBuf,
+        cache: Arc<nyxia_d3d12::ShaderCache>,
+        load_outcome: nyxia_d3d12::ShaderDiskCacheLoadOutcome,
+        interval: Duration,
+        low: u64,
+        warn: W,
+    ) -> Self
+    where
+        W: FnMut(&str) + Send + 'static,
+    {
         let last_saved_outcome = Arc::new(Mutex::new(None));
         let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
 
@@ -179,6 +237,7 @@ impl ShaderCacheSaver {
         let checkpoint_thread = std::thread::Builder::new()
             .name("nyxia-shader-cache-checkpoint".to_string())
             .spawn(move || {
+                nyxia_d3d12::remove_shader_scratch_leftovers(&bg_path);
                 let (lock, cvar) = &*bg_stop;
                 let mut stopped = lock.lock().unwrap_or_else(|p| p.into_inner());
                 loop {
@@ -192,10 +251,15 @@ impl ShaderCacheSaver {
                     if *stopped {
                         break;
                     }
-                    if !wait_res.timed_out() || !bg_cache.is_dirty() {
+                    if !wait_res.timed_out() {
                         continue;
                     }
                     drop(stopped);
+                    if !bg_cache.is_dirty() {
+                        release_saved_modules(&bg_cache, &bg_path, low);
+                        stopped = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        continue;
+                    }
                     let started = std::time::Instant::now();
                     match bg_cache.checkpoint_to_path(&bg_path) {
                         Ok(outcome) => {
@@ -216,6 +280,7 @@ impl ShaderCacheSaver {
                             eprintln!("[nyxia-shader-cache] warning: checkpoint save failed");
                         }
                     }
+                    release_saved_modules(&bg_cache, &bg_path, low);
                     stopped = lock.lock().unwrap_or_else(|p| p.into_inner());
                 }
             })
@@ -435,6 +500,72 @@ mod tests {
         );
         assert_eq!(final_loaded.len(), 2);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tick_moves_saved_modules_out_and_the_last_save_still_succeeds() {
+        // The saver asks the host for its free memory; a host that cannot say keeps everything.
+        if crate::perf_hud::query_process_memory_detail()
+            .system_available_bytes
+            .is_none()
+        {
+            return;
+        }
+        let dir = unique_temp_dir("cold");
+        let sc_path = dir.join("cold.spvcache");
+        // SPIR-V passes through, so these are the module's words: noise, to stay large.
+        let blob = |tag: u32| -> Vec<u8> {
+            let mut words = vec![nyxia_d3d12::SPIRV_MAGIC, 0x0001_0600, 0, 1, 0, tag];
+            let mut state = tag.wrapping_add(0x9E37_79B9);
+            while words.len() < 16 * 1024 {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                words.push(state & 0x00FF_00FF);
+            }
+            words.iter().flat_map(|w| w.to_le_bytes()).collect()
+        };
+        let (cache, outcome) = nyxia_d3d12::ShaderCache::load_from_path(&sc_path);
+        let cache = Arc::new(cache);
+        for tag in 0..3 {
+            cache
+                .get_or_compile_with_root_info(&blob(tag), ShaderStage::Compute, None)
+                .expect("a module");
+        }
+        let mut saver = ShaderCacheSaver::with_release_below(
+            sc_path.clone(),
+            Arc::clone(&cache),
+            outcome,
+            Duration::from_millis(25),
+            u64::MAX,
+            |_| {},
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while cache.modules_in_scratch() < 3 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            cache.modules_in_scratch(),
+            3,
+            "a tick must move the saved modules out of memory"
+        );
+
+        // A fourth module makes the last save rewrite or append with the others out.
+        cache
+            .get_or_compile_with_root_info(&blob(3), ShaderStage::Compute, None)
+            .expect("a module");
+        saver.save_once();
+        for tag in 0..4 {
+            let again = cache
+                .get_or_compile_with_root_info(&blob(tag), ShaderStage::Compute, None)
+                .expect("a module");
+            let bytes: Vec<u8> = again.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            assert!(again.cache_hit && bytes == blob(tag), "module {tag}");
+        }
+        let (loaded, _) = nyxia_d3d12::ShaderCache::load_from_path(&sc_path);
+        assert_eq!(loaded.len(), 4);
+        drop(saver);
         let _ = fs::remove_dir_all(&dir);
     }
 }

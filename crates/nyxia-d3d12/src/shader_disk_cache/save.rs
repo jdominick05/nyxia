@@ -214,7 +214,9 @@ fn partition_into_chunks<'a>(
     chunks
 }
 
-struct EncodedV5Bundle {
+struct EncodedV5Bundle<'a> {
+    /// The entries the file holds: all of them unless a cap cut it short.
+    held: Vec<&'a (ShaderCacheKey, CachedShaderEntry)>,
     header: [u8; SHADER_CACHE_HEADER_LEN],
     dir_bytes: Vec<u8>,
     chunks: Vec<Vec<u8>>,
@@ -317,15 +319,15 @@ fn encode_v5_chunks_bounded(
     )))
 }
 
-fn encode_v5_bundle(
-    entries: &[(ShaderCacheKey, CachedShaderEntry)],
+fn encode_v5_bundle<'a>(
+    entries: &'a [(ShaderCacheKey, CachedShaderEntry)],
     bucket_fps: &[[u8; 32]; TRANSLATOR_BUCKET_COUNT],
     bvh_epoch: u32,
     prev_base_generation: u64,
     max_bytes: usize,
     max_uncompressed_bytes: usize,
     target_chunk_bytes: usize,
-) -> std::io::Result<EncodedV5Bundle> {
+) -> std::io::Result<EncodedV5Bundle<'a>> {
     let mut ordered: Vec<&(ShaderCacheKey, CachedShaderEntry)> = entries.iter().collect();
     ordered.sort_unstable_by_key(|(k, entry)| (entry_priority_tier(entry), *k));
 
@@ -409,7 +411,9 @@ fn encode_v5_bundle(
         uncompressed_len,
     );
     let saved_bytes = (SHADER_CACHE_HEADER_LEN + dir_bytes.len()) as u64 + compressed_len;
+    encodable.truncate(saved_count);
     Ok(EncodedV5Bundle {
+        held: encodable,
         header,
         dir_bytes,
         chunks,
@@ -557,6 +561,23 @@ pub fn save_shader_cache_to_path(
     )
 }
 
+/// A save cut at `max_uncompressed_bytes`, otherwise as the process saves.
+#[cfg(test)]
+pub(crate) fn save_shader_cache_to_path_with_uncompressed_cap(
+    cache: &ShaderCache,
+    path: &Path,
+    max_uncompressed_bytes: usize,
+) -> std::io::Result<ShaderDiskCacheSaveOutcome> {
+    save_shader_cache_to_path_with_caps_and_fps(
+        cache,
+        path,
+        MAX_SHADER_CACHE_BYTES,
+        max_uncompressed_bytes,
+        SHADER_CACHE_BUCKET_FINGERPRINTS,
+        V5_TARGET_CHUNK_UNCOMPRESSED_BYTES,
+    )
+}
+
 #[cfg(test)]
 pub(crate) fn save_shader_cache_to_path_with_cap_and_fps(
     cache: &ShaderCache,
@@ -622,7 +643,7 @@ pub(crate) fn save_shader_cache_to_path_with_caps_fps_and_bvh_epoch(
             "shader cache path is a directory",
         ));
     }
-    let (generation, snapshot) = cache.snapshot_entries_with_gen();
+    let (generation, mut snapshot) = cache.snapshot_entries_with_gen();
     if snapshot.is_empty() {
         cache.drain_deltas_up_to(generation);
         cache.mark_saved(generation);
@@ -635,15 +656,32 @@ pub(crate) fn save_shader_cache_to_path_with_caps_fps_and_bvh_epoch(
     }
 
     let prev_gen = cache.wal_state().base_generation;
-    let bundle = encode_v5_bundle(
-        &snapshot,
-        &bucket_fps,
-        bvh_epoch,
-        prev_gen,
-        max_bytes,
-        max_uncompressed_bytes,
-        target_chunk_bytes,
-    )?;
+    let bundle = loop {
+        let encoded = encode_v5_bundle(
+            &snapshot,
+            &bucket_fps,
+            bvh_epoch,
+            prev_gen,
+            max_bytes,
+            max_uncompressed_bytes,
+            target_chunk_bytes,
+        );
+        match encoded {
+            Ok(bundle) => break bundle,
+            Err(error) => {
+                // Words that left memory can be lost with their scratch file. A module that
+                // lost them must not keep the others from being saved.
+                let lost = cache.drop_unreadable(&mut snapshot);
+                if lost == 0 {
+                    return Err(error);
+                }
+                eprintln!(
+                    "[nyxia-spvcache] warning: {lost} modules could not be read back from the \
+                     scratch file; they are left out of the save and translated again when used"
+                );
+            }
+        }
+    };
     write_v5_bundle_atomic(path, &bundle)?;
 
     // Remove any stale WAL after the new base is safely renamed into place.
@@ -660,6 +698,9 @@ pub(crate) fn save_shader_cache_to_path_with_caps_fps_and_bvh_epoch(
         wal_valid_len: 0,
         wal_needs_truncate: false,
     });
+    // Only what the new file holds counts: a cap may have cut some that the last one held.
+    crate::shader_cold_blocks::set_saved(snapshot.iter().map(|(_, entry)| entry), false);
+    crate::shader_cold_blocks::set_saved(bundle.held.iter().map(|(_, entry)| entry), true);
     cache.drain_deltas_up_to(generation);
     cache.mark_saved(generation);
     Ok(bundle.outcome)
@@ -866,6 +907,7 @@ pub(crate) fn checkpoint_shader_cache_to_path_with_threshold_and_bvh_epoch(
         wal_needs_truncate: false,
     });
     // Drain delta queue ONLY after WAL append + sync_all() succeeded.
+    crate::shader_cold_blocks::set_saved(deltas.iter().map(|(_, entry)| entry), true);
     cache.drain_deltas_up_to(max_gen);
     cache.mark_saved(max_gen);
 
