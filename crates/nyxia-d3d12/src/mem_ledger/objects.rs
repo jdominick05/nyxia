@@ -39,6 +39,10 @@ pub struct ViewWalk {
     pub tokens_texture_view: u64,
     /// Token table length, including invalidated entries.
     pub token_slots: u64,
+    /// Views the full token table gave no token.
+    pub tokens_refused: u64,
+    /// Table rows that hold a buffer view, which should have travelled in its token.
+    pub token_buffer_rows: u64,
 }
 
 /// Objects released by the title but not yet destroyed. All are still counted by the host totals.
