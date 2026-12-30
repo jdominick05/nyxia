@@ -18,9 +18,7 @@ use crate::kernel::{
 
 fn take_refusal(counter: &AtomicUsize) -> OsResult<()> {
     let hit = counter
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-            (n != 0).then_some(n - 1)
-        })
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
         .is_ok_and(|prev| prev == 1);
     if hit {
         return Err(OsError::Io(std::io::Error::from_raw_os_error(487)));
