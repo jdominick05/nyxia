@@ -173,11 +173,13 @@ fn deferred_restart_waits_for_prior_session_teardown_before_launching() {
 }
 
 #[test]
-fn closing_or_timing_out_a_cli_launch_is_not_a_quiet_exit() {
+fn finalizing_a_cli_launch_keeps_the_answer_the_teardown_chose() {
     use crate::game_window::{CliLaunchState, LaunchRequest, LaunchTarget};
 
-    // `timed_out` is false for a closed window and true for `--timeout-ms`.
-    for timed_out in [false, true] {
+    // A close or `--timeout-ms` that ends the process asks for the quiet exit before finalizing
+    // (`closes_the_process`), so that `Present` goes on succeeding. Going back to the library
+    // does not: there `Present` answers `DXGI_ERROR_DEVICE_REMOVED` and the title's loop ends.
+    for (ends_process, timed_out) in [(true, false), (true, true), (false, false)] {
         let session = crate::runtime::tests::empty_test_launch_session();
         let sink = std::sync::Arc::clone(&session.frame_sink);
         let mut win = super::TitleWindowSession::new(
@@ -205,10 +207,13 @@ fn closing_or_timing_out_a_cli_launch_is_not_a_quiet_exit() {
             std::sync::Arc::clone(&sink),
         ));
 
+        if ends_process {
+            sink.request_exit();
+        }
         crate::game_window::finalize_cli_launch_on_close(&mut win, timed_out);
 
         assert!(sink.is_stop_requested());
-        assert!(!sink.is_exit_requested());
-        assert!(!sink.is_quiet_exit());
+        assert_eq!(sink.is_exit_requested(), ends_process);
+        assert_eq!(sink.is_quiet_exit(), ends_process);
     }
 }
