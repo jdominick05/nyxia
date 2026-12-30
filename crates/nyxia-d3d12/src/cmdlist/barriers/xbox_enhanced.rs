@@ -525,11 +525,11 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
     )> = Vec::new();
     let mut pending_state_transitions: Vec<(Weak<ResourceInner>, ResourceState)> = Vec::new();
 
-    // Kept unless every barrier is on a buffer and every one was refused.
+    // Kept only when a barrier was recorded.
     let Some(epoch) = EpochForLookup::take_if_open(obj) else {
         return S_OK;
     };
-    let mut recorded = global_count != 0 || texture_count != 0;
+    let mut recorded = false;
     let mut rec = obj
         .state
         .recording
@@ -539,6 +539,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
     let Some(mut cmd) = rec.active_segment_id_pinned() else {
         return S_OK;
     };
+    let ops_before = rec.replay_op_len();
 
     for g in groups {
         match g.ty {
@@ -788,6 +789,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
                                 pending_tx,
                                 pending_st,
                             );
+                            recorded |= rec.replay_op_len() != ops_before;
                             match resolve_evicted_barrier_buffer_slow(
                                 obj,
                                 rec,
@@ -813,7 +815,9 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
                                     continue;
                                 }
                                 BarrierBufferStep::CmdListClosed => {
-                                    epoch.keep();
+                                    if recorded {
+                                        epoch.keep();
+                                    }
                                     return S_OK;
                                 }
                             }
@@ -841,7 +845,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
         pending_tex_transitions,
         pending_state_transitions,
     );
-    if recorded {
+    if recorded || rec.replay_op_len() != ops_before {
         epoch.keep();
     }
     trace_xbox_ext_slot_status(

@@ -169,8 +169,7 @@ impl UmaAutoImporter {
                 }
             }
             let initial_is_physical = query(target_va_usize).is_some_and(|info| info.is_physical);
-            let min_aligned_size = align_up_u64(size, align).unwrap_or(self.max_window);
-            let phys_cap = MAX_PHYSICAL_UMA_IMPORT_WINDOW.max(min_aligned_size);
+            let phys_cap = physical_window_cap(target_va, size, align).unwrap_or(self.max_window);
             let span_cap = if initial_is_physical {
                 self.max_window.min(phys_cap)
             } else {
@@ -245,5 +244,35 @@ impl UmaAutoImporter {
             }
         }
         Err("alias_changed")
+    }
+}
+
+/// Largest window over physical memory for a buffer at `va`: the usual one, or as much as the
+/// buffer takes with both ends moved out to `align`.
+fn physical_window_cap(va: u64, size: u64, align: u64) -> Option<u64> {
+    let end = align_up_u64(va.checked_add(size)?, align)?;
+    Some(MAX_PHYSICAL_UMA_IMPORT_WINDOW.max(end - align_down_u64(va, align)))
+}
+
+#[cfg(test)]
+mod cap_tests {
+    use super::*;
+
+    #[test]
+    fn a_large_buffer_off_the_alignment_still_fits_its_window() {
+        const ALIGN: u64 = 64 << 10;
+        const SIZE: u64 = 16 << 20;
+        let base = 1 << 32;
+        let va = base + 256;
+        let cap = physical_window_cap(va, SIZE, ALIGN).unwrap();
+        assert_eq!(cap, SIZE + ALIGN);
+        let (start, len) =
+            compute_uma_auto_import_window_with_cap(va, SIZE, base, 32 << 20, ALIGN, cap).unwrap();
+        assert!(
+            start <= va && start + len >= va + SIZE,
+            "{start:#x} {len:#x}"
+        );
+        assert_eq!(physical_window_cap(base, 4096, ALIGN), Some(SIZE));
+        assert_eq!(physical_window_cap(u64::MAX - 1, 4096, ALIGN), None);
     }
 }

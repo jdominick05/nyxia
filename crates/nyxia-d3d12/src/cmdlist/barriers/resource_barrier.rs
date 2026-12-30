@@ -26,20 +26,6 @@ use super::{
     resolve_evicted_barrier_buffer_slow,
 };
 
-/// Whether the barrier is on one buffer that was placed over imported memory.
-fn is_on_imported_buffer(barrier: &D3D12_RESOURCE_BARRIER) -> bool {
-    let resource = match barrier.ty {
-        // SAFETY: `barrier.ty == TRANSITION`.
-        D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => unsafe { barrier.u.transition }.resource,
-        // SAFETY: `barrier.ty == UAV`.
-        D3D12_RESOURCE_BARRIER_TYPE_UAV => unsafe { barrier.u.uav }.resource,
-        _ => return false,
-    };
-    // SAFETY: Valid `ID3D12Resource` pointer or null.
-    unsafe { ID3D12Resource::from_raw(resource) }
-        .is_some_and(|resource| resource.state.inner.has_dynamic_import())
-}
-
 nyxia_guest_fn! {
 pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
     this: *mut c_void,
@@ -245,11 +231,11 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
     )> = Vec::new();
     let mut pending_state_transitions: Vec<(Weak<ResourceInner>, ResourceState)> = Vec::new();
 
-    // Kept unless every barrier is on a buffer and every one was refused.
+    // Kept only when a barrier was recorded.
     let Some(epoch) = EpochForLookup::take_if_open(obj) else {
         return;
     };
-    let mut recorded = !slice.iter().all(is_on_imported_buffer);
+    let mut recorded = false;
     let mut rec = obj
         .state
         .recording
@@ -259,6 +245,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
     let Some(mut cmd) = rec.active_segment_id_pinned() else {
         return;
     };
+    let ops_before = rec.replay_op_len();
     let mut pending_globals: Vec<GlobalBarrier> = Vec::new();
 
     for b in slice {
@@ -351,6 +338,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
                                 pending_tx,
                                 pending_st,
                             );
+                            recorded |= rec.replay_op_len() != ops_before;
                             match resolve_evicted_barrier_buffer_slow(
                                 obj,
                                 rec,
@@ -374,7 +362,12 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
                                     cmd = next_cmd;
                                     continue;
                                 }
-                                BarrierBufferStep::CmdListClosed => return epoch.keep(),
+                                BarrierBufferStep::CmdListClosed => {
+                                    if recorded {
+                                        epoch.keep();
+                                    }
+                                    return;
+                                }
                             }
                         }
                     };
@@ -536,6 +529,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
                                     pending_tx,
                                     pending_st,
                                 );
+                                recorded |= rec.replay_op_len() != ops_before;
                                 match resolve_evicted_barrier_buffer_slow(
                                     obj,
                                     rec,
@@ -559,7 +553,12 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
                                         cmd = next_cmd;
                                         continue;
                                     }
-                                    BarrierBufferStep::CmdListClosed => return epoch.keep(),
+                                    BarrierBufferStep::CmdListClosed => {
+                                        if recorded {
+                                            epoch.keep();
+                                        }
+                                        return;
+                                    }
                                 }
                             }
                         };
@@ -618,7 +617,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
         pending_state_transitions,
     );
     emit_global_barriers_op(&*obj.state.host, &mut rec, cmd, pending_globals);
-    if recorded {
+    if recorded || rec.replay_op_len() != ops_before {
         epoch.keep();
     }
 }

@@ -53,6 +53,17 @@ enum UavSlot {
     },
 }
 
+/// Offset and length of a view in its resource, by the guest addresses of both. They stay as they
+/// are when the memory behind the resource is mapped anew, which moves its host address. `None`
+/// when the view has no guest address or starts outside the resource.
+fn guest_view_range(view_va: u64, view_size: u64, base: u64, width: u64) -> Option<(u64, u64)> {
+    if view_va == 0 || base == 0 {
+        return None;
+    }
+    let offset = view_va.checked_sub(base).filter(|offset| *offset < width)?;
+    Some((offset, view_size.min(width - offset)))
+}
+
 /// Shared implementation for `ClearUnorderedAccessViewUint` (slot 49) and
 /// `ClearUnorderedAccessViewFloat` (slot 50).
 ///
@@ -200,7 +211,17 @@ unsafe fn record_clear_uav(
             // A view that came out of its token has no buffer yet: here it is the cleared one.
             let buffer_view_meta = buffer_view_meta
                 .map(|meta| crate::heap::with_slab(meta, &*obj.state.host, |_| Some(dst_buf)));
-            let (view_off, view_len) = if let Some(meta) = buffer_view_meta
+            let named = buffer_view_meta.and_then(|meta| {
+                guest_view_range(
+                    meta.guest_va,
+                    meta.size,
+                    res.state.inner.gpu_address,
+                    buf_size,
+                )
+            });
+            let (view_off, view_len) = if let Some(range) = named {
+                range
+            } else if let Some(meta) = buffer_view_meta
                 && meta.slab_id == Some(dst_buf)
                 && meta.slab_offset >= host_base_off
             {
@@ -1050,4 +1071,28 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_clear_unordered_access_view_
         );
     }
 }
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::guest_view_range;
+
+    #[test]
+    fn a_view_keeps_its_offset_when_the_memory_behind_the_buffer_moves() {
+        let base = 0x1_0000_0000;
+        assert_eq!(
+            guest_view_range(base + 1024, 1024, base, 4096),
+            Some((1024, 1024))
+        );
+        // Cut at the end of the resource.
+        assert_eq!(
+            guest_view_range(base + 4000, 1024, base, 4096),
+            Some((4000, 96))
+        );
+        // Outside the resource, or without a guest address, the host address decides.
+        assert_eq!(guest_view_range(base + 4096, 16, base, 4096), None);
+        assert_eq!(guest_view_range(base - 1, 16, base, 4096), None);
+        assert_eq!(guest_view_range(0, 16, base, 4096), None);
+        assert_eq!(guest_view_range(base, 16, 0, 4096), None);
+    }
 }

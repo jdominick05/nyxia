@@ -45,8 +45,9 @@ use crate::device::{
     dev_xbox_create_placed_resource_x,
 };
 use crate::enhanced_barriers::{
-    D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_UNION,
-    D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_TYPE_BUFFER, D3D12_BUFFER_BARRIER,
+    D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_GROUP,
+    D3D12_BARRIER_GROUP_UNION, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_TYPE_BUFFER,
+    D3D12_BARRIER_TYPE_TEXTURE, D3D12_BUFFER_BARRIER, D3D12_TEXTURE_BARRIER,
 };
 use crate::exports::{
     BackingAlias, BackingAliasResolver, GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation,
@@ -63,10 +64,11 @@ use crate::types::{
     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_BARRIER,
     D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_BARRIER_FLAG_NONE,
-    D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_UNION, D3D12_RESOURCE_DESC,
-    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE,
-    D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, DXGI_FORMAT_UNKNOWN,
+    D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_TYPE_UAV,
+    D3D12_RESOURCE_BARRIER_UNION, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
+    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_TRANSITION_BARRIER,
+    D3D12_RESOURCE_UAV_BARRIER, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, DXGI_FORMAT_UNKNOWN,
     DXGI_SAMPLE_DESC,
 };
 
@@ -289,6 +291,13 @@ impl HostGpu for EvictionAuditHost {
     }
     fn reset_command_list(&self, id: CommandListId) -> GpuResult<()> {
         self.inner.reset_command_list(id)
+    }
+    fn global_barriers(
+        &self,
+        _: CommandListId,
+        _: &[gantry_host_api::execution::GlobalBarrier],
+    ) -> GpuResult<()> {
+        Ok(())
     }
     fn barriers(&self, id: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
         for b in barriers {
@@ -1310,4 +1319,92 @@ fn open_cmdlist_epoch_defers_evicted_slab_destroy_while_new_uses_refuse_unmapped
     assert_eq!(host.destroyed_uses(), 0);
     drop(res);
     drop(_backing);
+}
+
+#[test]
+fn a_refused_barrier_beside_one_that_records_nothing_pins_no_epoch() {
+    let h = EvictHarness::new();
+    let (res, ..) = h.create_placed(PlacedKind::ExistingPhysicalSlab);
+    h.evict_pool_a();
+    h.unmap_pool_a();
+    let transition = |resource: *mut c_void| D3D12_RESOURCE_BARRIER {
+        ty: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        u: D3D12_RESOURCE_BARRIER_UNION {
+            transition: D3D12_RESOURCE_TRANSITION_BARRIER {
+                resource,
+                subresource: 0,
+                state_before: D3D12_RESOURCE_STATE_COMMON,
+                state_after: D3D12_RESOURCE_STATE_COPY_SOURCE,
+            },
+        },
+    };
+    let barriers = [
+        transition(res.as_void_ptr()),
+        transition(std::ptr::null_mut()),
+    ];
+    let cl = h.new_cmdlist();
+    // SAFETY: Valid live command list and two barriers.
+    unsafe { cmd_resource_barrier(cl.as_void_ptr(), 2, barriers.as_ptr()) };
+    assert!(h.host.take_barriers().is_empty());
+    let holds_epoch = |cl: &ComPtr<crate::cmdlist::ID3D12GraphicsCommandList>| {
+        cl.state.recording.lock().unwrap().recording_epoch.is_some()
+    };
+    assert!(!holds_epoch(&cl));
+
+    // A barrier that is recorded keeps it, also when a refused one follows.
+    let global = D3D12_RESOURCE_BARRIER {
+        ty: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        u: D3D12_RESOURCE_BARRIER_UNION {
+            uav: D3D12_RESOURCE_UAV_BARRIER {
+                resource: std::ptr::null_mut(),
+            },
+        },
+    };
+    let barriers = [global, transition(res.as_void_ptr())];
+    // SAFETY: Valid live command list and two barriers.
+    unsafe { cmd_resource_barrier(cl.as_void_ptr(), 2, barriers.as_ptr()) };
+    assert!(holds_epoch(&cl));
+}
+
+#[test]
+fn a_refused_enhanced_barrier_beside_a_texture_group_of_nothing_pins_no_epoch() {
+    let h = EvictHarness::new();
+    let (res, ..) = h.create_placed(PlacedKind::ExistingPhysicalSlab);
+    h.evict_pool_a();
+    h.unmap_pool_a();
+    // SAFETY: Plain data; all zero names no resource.
+    let texture: D3D12_TEXTURE_BARRIER = unsafe { std::mem::zeroed() };
+    let buffer = D3D12_BUFFER_BARRIER {
+        sync_before: D3D12_BARRIER_SYNC_ALL,
+        sync_after: D3D12_BARRIER_SYNC_ALL,
+        access_before: D3D12_BARRIER_ACCESS_COMMON,
+        access_after: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+        p_resource: res.as_void_ptr(),
+        offset: 0,
+        size: u64::MAX,
+    };
+    let groups = [
+        D3D12_BARRIER_GROUP {
+            ty: D3D12_BARRIER_TYPE_TEXTURE,
+            num_barriers: 1,
+            u: D3D12_BARRIER_GROUP_UNION {
+                p_texture_barriers: &texture,
+            },
+        },
+        D3D12_BARRIER_GROUP {
+            ty: D3D12_BARRIER_TYPE_BUFFER,
+            num_barriers: 1,
+            u: D3D12_BARRIER_GROUP_UNION {
+                p_buffer_barriers: &buffer,
+            },
+        },
+    ];
+    let cl = h.new_cmdlist();
+    // SAFETY: Valid live command list and two groups with one barrier each.
+    let hr = unsafe { xbox_cmdlist_ext_slot_146(cl.as_void_ptr(), 2, groups.as_ptr() as usize, 0) };
+    assert_eq!(hr, S_OK);
+    assert!(h.host.take_barriers().is_empty());
+    assert!(cl.state.recording.lock().unwrap().recording_epoch.is_none());
 }
