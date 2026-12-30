@@ -52,7 +52,9 @@ pub(super) struct IdleTotals {
     evicted_keys: RecentSet<InlineTextureKey>,
     /// Reads of all descriptor memory, and what the last and the longest one took.
     scans: u64,
-    last_scan_at: Option<Instant>,
+    /// The last read made for a failed allocation. Those of the timed passes do not count: they
+    /// pass over what a failed allocation needs.
+    last_forced_scan_at: Option<Instant>,
     last_scan: Duration,
     max_scan: Duration,
     pub(super) evicted: u64,
@@ -88,6 +90,15 @@ struct Due {
     since: Instant,
     bytes: u64,
     views: Vec<TextureViewId>,
+}
+
+/// The one pass that runs or waits on its own thread. Cleared when it ends, or never starts.
+struct SpawnedPass(Arc<InlineTextureCache>);
+
+impl Drop for SpawnedPass {
+    fn drop(&mut self) {
+        self.0.pressure().pass_spawned = false;
+    }
 }
 
 /// Keep the largest of `due` (the longest unreferenced among equals) until their sum reaches
@@ -162,15 +173,22 @@ impl InlineTextureCache {
             *next_pass = now + BUSY_RETRY;
             return None;
         }
+        // Another one would only queue behind it and run right after it.
+        if std::mem::replace(&mut self.pressure().pass_spawned, true) {
+            return None;
+        }
         *next_pass = now + PASS_INTERVAL;
-        let (cache, host, upload_tracker) = (
-            Arc::clone(self),
+        let (pass, host, upload_tracker) = (
+            SpawnedPass(Arc::clone(self)),
             Arc::clone(host),
             Arc::clone(upload_tracker),
         );
         std::thread::Builder::new()
             .name("nyxia-tex-evict".into())
-            .spawn(move || cache.timed_pass(&*host, &upload_tracker))
+            .spawn(move || {
+                let pass = pass;
+                pass.0.timed_pass(&*host, &upload_tracker);
+            })
             .inspect_err(|error| eprintln!("[nyxia-d3d12] Idle eviction thread: {error}"))
             .ok()
     }
@@ -263,7 +281,6 @@ impl InlineTextureCache {
     fn note_scan(&self, took: Duration) {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner.idle.scans += 1;
-        inner.idle.last_scan_at = Some(Instant::now());
         inner.idle.last_scan = took;
         inner.idle.max_scan = inner.idle.max_scan.max(took);
     }
@@ -286,6 +303,14 @@ impl InlineTextureCache {
             .unwrap_or_else(PoisonError::into_inner) = Instant::now();
     }
 
+    /// Keep every pass from running until the guard is dropped.
+    #[cfg(test)]
+    pub(crate) fn hold_passes(&self) -> MutexGuard<'_, ()> {
+        self.pass_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Free what can be freed at once, for an allocation that just failed: the textures already
     /// retired, and those an earlier pass found unreferenced, whatever their age. Must not be
     /// called while holding [`Self::use_guard`].
@@ -299,10 +324,15 @@ impl InlineTextureCache {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .idle
-            .last_scan_at
+            .last_forced_scan_at
             .is_some_and(|at| at.elapsed() < FORCED_SCAN_INTERVAL);
         if !scanned_lately {
+            let scans = self.inner_scans();
             let _ = self.evict_idle_pass(host, upload_tracker, Instant::now(), Duration::ZERO);
+            if self.inner_scans() > scans {
+                let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                inner.idle.last_forced_scan_at = Some(Instant::now());
+            }
         }
         // Here the memory matters more than the time of the caller.
         let _ = self.reap_up_to(host, usize::MAX);

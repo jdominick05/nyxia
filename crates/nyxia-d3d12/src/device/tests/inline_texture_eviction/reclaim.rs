@@ -8,7 +8,7 @@ use gantry_host_api::TextureId;
 use super::idle::{Fixture, fixture};
 use super::*;
 use crate::com::{E_FAIL, E_OUTOFMEMORY, IID_ID3D12HEAP, IID_ID3D12RESOURCE};
-use crate::device::resources::IDLE_AGE;
+use crate::device::resources::{IDLE_AGE, resolve_xbox_texture_for_view};
 use crate::device::tests::REFUSED_HEAPS;
 use crate::types::{
     D3D12_HEAP_DESC, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
@@ -109,7 +109,77 @@ fn over_the_mark_a_pass_starts_at_once_and_takes_only_what_is_above() {
     assert_eq!(destroyed.len(), 1, "30 bytes above: one texture will do");
     assert!(destroyed[0] == first || destroyed[0] == second);
     assert_ne!(destroyed[0], bound);
-    assert!(!f.submitted(), "one pass over the mark a second");
+}
+
+#[test]
+fn a_budget_pass_just_made_leaves_the_forced_pass_of_a_refused_creation() {
+    let f = fixture();
+    let (old, _) = f.bind(0, 0);
+    let (young, _) = f.bind(1, 1);
+    f.bind(2, 2);
+    f.raw.bytes_per_texture.store(EACH, Relaxed);
+    let cache = &f.dev.state.xbox_inline_textures;
+    let tracker = &f.dev.state.upload_tracker;
+    let now = Instant::now();
+    // `old` has been idle for longer than a pass over the mark asks, `young` for less.
+    for (slot, idle) in [(0, 20), (1, 2)] {
+        f.overwrite(slot);
+        let seen = now.checked_sub(Duration::from_secs(idle)).expect("uptime");
+        assert_eq!(
+            cache.evict_idle_pass(&*f.host, tracker, seen, IDLE_AGE),
+            Some(0)
+        );
+    }
+    f.raw.budget.store(TIGHT, Relaxed);
+    assert!(f.submitted());
+    assert_eq!(f.raw.destroyed_textures(), [old]);
+
+    f.raw.texture_limit.store(2, Relaxed);
+    assert_eq!(f.create_committed(), S_OK);
+    assert_eq!(f.raw.destroyed_textures(), [old, young]);
+}
+
+#[test]
+fn no_second_pass_is_started_while_one_waits() {
+    let f = fixture();
+    let cache = &f.dev.state.xbox_inline_textures;
+    let start = || {
+        cache.make_idle_pass_due();
+        cache.evict_idle(&f.host, &f.dev.state.upload_tracker)
+    };
+    let held = cache.hold_passes();
+    let first = start().expect("a pass is due");
+    assert!(start().is_none(), "one waits already");
+    drop(held);
+    first.join().expect("pass");
+    start().expect("due again").join().expect("pass");
+}
+
+#[test]
+fn a_view_refused_for_another_reason_than_memory_is_tried_once() {
+    let f = fixture();
+    f.bind(0, 0);
+    f.overwrite(0);
+    let cache = &f.dev.state.xbox_inline_textures;
+    let tracker = &f.dev.state.upload_tracker;
+    assert_eq!(
+        cache.evict_idle_pass(&*f.host, tracker, Instant::now(), IDLE_AGE),
+        Some(0)
+    );
+    f.raw.invalid_creates.store(true, Relaxed);
+    let calls = f.raw.create_calls.load(Relaxed);
+
+    let (_in_use, result) = resolve_xbox_texture_for_view(
+        &f.dev.state,
+        &make_linear_rgba8_2d_desc(16, 16),
+        f.buffers[1].as_ptr() as u64,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        false,
+    );
+    assert_eq!(result.err(), Some("host-create-failed"));
+    assert_eq!(f.raw.create_calls.load(Relaxed) - calls, 1);
+    assert!(f.raw.destroyed_textures().is_empty());
+    assert_eq!(cache.create_failure_count(), 1);
 }
 
 #[test]

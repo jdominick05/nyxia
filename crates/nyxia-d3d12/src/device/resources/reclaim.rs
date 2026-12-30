@@ -68,6 +68,8 @@ pub(super) struct Pressure {
     next_pass: Option<Instant>,
     /// The last pass over the mark retired less than it was asked to.
     short: bool,
+    /// A pass runs or waits on its own thread; no other one is started meanwhile.
+    pub(super) pass_spawned: bool,
     no_wait_until: Option<Instant>,
     refused: u64,
 }
@@ -219,6 +221,24 @@ mod tests {
             let expected = if unified { AGE_OVER } else { AGE_STILL_OVER };
             assert_eq!(age, expected, "unified={unified}");
         }
+    }
+
+    #[test]
+    fn the_budget_is_asked_at_most_so_often_and_not_right_after_a_pass_over_the_mark() {
+        let now = Instant::now();
+        let short_of = |interval: Duration| interval - Duration::from_millis(1);
+        let mut pressure = Pressure::default();
+        assert!(pressure.take_check(now));
+        assert!(!pressure.take_check(now + short_of(CHECK_INTERVAL)));
+        let next = now + CHECK_INTERVAL;
+        assert!(pressure.take_check(next));
+        // Nothing above the mark: only the check interval holds.
+        assert_eq!(pressure.plan(0, 0, false, next), None);
+        let started = next + CHECK_INTERVAL;
+        assert!(pressure.take_check(started));
+        assert!(pressure.plan(1, 0, false, started).is_some());
+        assert!(!pressure.take_check(started + short_of(PASS_INTERVAL_OVER)));
+        assert!(pressure.take_check(started + PASS_INTERVAL_OVER));
     }
 
     #[test]

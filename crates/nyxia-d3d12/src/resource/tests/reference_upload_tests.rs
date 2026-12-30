@@ -476,6 +476,21 @@ fn a_refused_placed_texture_is_tried_once_in_a_submission() {
     assert_eq!(scene.telemetry.snapshot().reupload_failed, 1);
 }
 
+#[test]
+fn a_texture_gone_on_the_host_is_tried_once_when_the_rest_of_its_chunk_goes_up() {
+    let scene = scene_without_staging(Kind::Linear, 2);
+    scene.state.lock().unwrap().out_of_memory = false;
+    for t in &scene.textures {
+        scene
+            .tracker
+            .queue_first_upload(&scene.host, &t.backing, true, true);
+    }
+    // Gone on the host alone: nothing has marked it destroyed.
+    scene.host.destroy_texture(scene.textures[0].id);
+    scene.tracker.flush_all_mapped().unwrap();
+    assert_eq!(scene.telemetry.snapshot().reupload_failed, 1);
+}
+
 /// Wait up to five seconds for `done`.
 fn wait_until(done: impl Fn() -> bool) {
     let start = Instant::now();

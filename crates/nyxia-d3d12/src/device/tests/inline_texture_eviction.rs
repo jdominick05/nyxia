@@ -33,6 +33,8 @@ struct DestroyTrackingHost {
     write_hook: Mutex<Option<WriteDescriptorsHook>>,
     /// The next so many `create_texture` calls fail.
     fail_creates: std::sync::atomic::AtomicU32,
+    /// `create_texture` fails for another reason than memory while this is set.
+    invalid_creates: std::sync::atomic::AtomicBool,
     /// `create_texture` calls, refused ones included.
     create_calls: AtomicU32,
     live_textures: AtomicU32,
@@ -58,6 +60,7 @@ impl DestroyTrackingHost {
             copy_calls: Mutex::new(Vec::new()),
             write_hook: Mutex::new(None),
             fail_creates: std::sync::atomic::AtomicU32::new(0),
+            invalid_creates: std::sync::atomic::AtomicBool::new(false),
             create_calls: AtomicU32::new(0),
             live_textures: AtomicU32::new(0),
             texture_limit: AtomicU32::new(u32::MAX),
@@ -129,6 +132,9 @@ impl HostGpu for DestroyTrackingHost {
     fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
         self.create_calls.fetch_add(1, Relaxed);
         // Only the test thread creates textures.
+        if self.invalid_creates.load(Relaxed) {
+            return Err(GpuError::InvalidArgument("refused by the test"));
+        }
         let failures = self.fail_creates.load(Relaxed);
         if failures > 0 {
             self.fail_creates.store(failures - 1, Relaxed);
