@@ -542,14 +542,14 @@ mod tests {
             |_| {},
         );
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while cache.scratch_file_bytes() == 0 && std::time::Instant::now() < deadline {
+        while cache.modules_in_scratch() < 3 && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(
-            cache.scratch_file_bytes() > 0,
-            "a tick must write the saved modules out"
+        assert_eq!(
+            cache.modules_in_scratch(),
+            3,
+            "a tick must move the saved modules out of memory"
         );
-        std::thread::sleep(Duration::from_millis(100));
 
         // A fourth module makes the last save rewrite or append with the others out.
         cache

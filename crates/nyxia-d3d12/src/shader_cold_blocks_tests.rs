@@ -104,6 +104,10 @@ struct FakeState {
     /// Writes past this size fail as on a full disk; 0 for no limit.
     room: AtomicUsize,
     gone: AtomicBool,
+    /// Reads give other bytes than were written.
+    garbled: AtomicBool,
+    /// Reads from this offset on fail; 0 for none.
+    blind_from: AtomicUsize,
 }
 
 impl ScratchFile for Fake {
@@ -122,7 +126,9 @@ impl ScratchFile for Fake {
     }
 
     fn read_at(&self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
-        if self.0.gone.load(Ordering::Relaxed) {
+        let blind_from = self.0.blind_from.load(Ordering::Relaxed);
+        if self.0.gone.load(Ordering::Relaxed) || (blind_from != 0 && offset as usize >= blind_from)
+        {
             return Err(io::ErrorKind::NotFound.into());
         }
         let file = self.0.bytes.lock().expect("the file");
@@ -131,6 +137,9 @@ impl ScratchFile for Fake {
             .get(from..from + bytes.len())
             .ok_or(io::ErrorKind::UnexpectedEof)?;
         bytes.copy_from_slice(held);
+        if self.0.garbled.load(Ordering::Relaxed) {
+            bytes[0] ^= 1;
+        }
         Ok(())
     }
 }
@@ -247,6 +256,56 @@ fn a_block_that_a_capped_save_dropped_is_translated_again_after_a_wrong_read() {
         assert_eq!(lookup(&cache, tag), words(tag), "module {tag}");
     }
     assert_eq!(cache.misses() - translated, again, "once each");
+}
+
+#[test]
+fn a_lost_block_does_not_stop_a_save() {
+    let dir = Dir::new("lost");
+    let path = dir.0.join("shaders.spvcache");
+    let cache = saved_cache(&path);
+    let fake = Fake::default();
+    let reloads = own_reloads();
+    // The one reload is spent, so nothing brings the blocks back.
+    reloads.store(MAX_CACHE_RELOADS, Ordering::Relaxed);
+    assert_eq!(move_to(&cache, &fake, reloads, &path), 4);
+    lookup(&cache, 9);
+    fake.0.gone.store(true, Ordering::Relaxed);
+
+    cache
+        .save_to_path(&path)
+        .expect("saved without the lost ones");
+    let (loaded, _) = ShaderCache::load_from_path(&path);
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(lookup(&loaded, 9), words(9));
+    let misses = cache.misses();
+    for tag in 0..4 {
+        assert_eq!(lookup(&cache, tag), words(tag), "module {tag}");
+    }
+    assert_eq!(cache.misses() - misses, 4, "translated again");
+    cache.save_to_path(&path).expect("saved again");
+    assert_eq!(ShaderCache::load_from_path(&path).0.len(), 5);
+}
+
+#[test]
+fn a_bad_read_back_moves_nothing_and_reloads_nothing() {
+    for garbled in [true, false] {
+        let dir = Dir::new(if garbled { "garbled" } else { "blind" });
+        let path = dir.0.join("shaders.spvcache");
+        let cache = saved_cache(&path);
+        let before = in_memory(&cache);
+        let fake = Fake::default();
+        fake.0.garbled.store(garbled, Ordering::Relaxed);
+        // The first block reads back, the second does not.
+        fake.0
+            .blind_from
+            .store(usize::from(!garbled), Ordering::Relaxed);
+        let reloads = own_reloads();
+
+        assert_eq!(move_to(&cache, &fake, reloads, &path), 0, "{garbled}");
+        assert_eq!(in_memory(&cache), before, "{garbled}");
+        assert_eq!(cache.modules_in_scratch(), 0);
+        assert_eq!(reloads.load(Ordering::Relaxed), 0, "nothing was out");
+    }
 }
 
 #[test]

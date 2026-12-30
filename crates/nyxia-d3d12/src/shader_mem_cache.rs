@@ -1264,6 +1264,25 @@ impl ShaderCache {
         }
     }
 
+    /// Remove the entry at `key` if it still holds the block `compressed`.
+    pub(crate) fn evict_if_same(
+        &self,
+        key: &ShaderCacheKey,
+        compressed: &crate::shader_cold_blocks::ColdBytes,
+    ) {
+        let mut guard = self.modules.write().unwrap_or_else(|e| e.into_inner());
+        let same = matches!(
+            guard.get(key),
+            Some(CachedShaderEntry::Compiled {
+                words: SpirvWordStore::Zstd { compressed: cur, .. },
+                ..
+            }) if cur.ptr_eq(compressed)
+        );
+        if same {
+            guard.remove(key);
+        }
+    }
+
     fn resolve_cached_state(
         &self,
         key: &ShaderCacheKey,
@@ -1294,17 +1313,7 @@ impl ShaderCache {
                     // Fail-closed: evict the corrupted entry if it is still the exact same buffer
                     // and let the caller treat this lookup as a cache miss/recompile.
                     if let SpirvWordStore::Zstd { compressed, .. } = &store {
-                        let mut guard = self.modules.write().unwrap_or_else(|e| e.into_inner());
-                        let still_same_corrupt = matches!(
-                            guard.get(key),
-                            Some(CachedShaderEntry::Compiled {
-                                words: SpirvWordStore::Zstd { compressed: cur, .. },
-                                ..
-                            }) if cur.ptr_eq(compressed)
-                        );
-                        if still_same_corrupt {
-                            guard.remove(key);
-                        }
+                        self.evict_if_same(key, compressed);
                     }
                     None
                 }

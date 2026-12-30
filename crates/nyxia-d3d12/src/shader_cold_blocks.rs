@@ -185,7 +185,9 @@ impl Scratch {
             *end = offset + bytes.len() as u64;
             offset
         };
-        Ok((self.read_at(offset, bytes.len())? == bytes).then_some(offset))
+        // A read that fails says as much against the file as one that gives other bytes.
+        let read = self.read_at(offset, bytes.len());
+        Ok(read.is_ok_and(|read| read == bytes).then_some(offset))
     }
 
     fn size(&self) -> u64 {
@@ -198,6 +200,13 @@ impl Scratch {
         let mut list = locked(&self.out);
         self.closed.store(true, Ordering::Release);
         if self.failed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if list.iter().all(|(_, block)| block.strong_count() == 0) {
+            eprintln!(
+                "[nyxia-spvcache] warning: the shader scratch file gave a wrong read; no blocks \
+                 are moved out"
+            );
             return;
         }
         if self.reloads.fetch_add(1, Ordering::AcqRel) >= MAX_CACHE_RELOADS {
@@ -343,6 +352,9 @@ impl ShaderCache {
     /// scratch file beside it and read them back. [`StagedShaderModules::release`] then frees
     /// their memory.
     ///
+    /// A cache has one saved file: `cache_path` must be the path it is saved to and loaded
+    /// from, the same in every call. A module saved anywhere counts as held by it.
+    ///
     /// # Errors
     /// The first time no scratch file can be made; every later pass is empty.
     pub fn stage_saved_modules_out(&self, cache_path: &Path) -> io::Result<StagedShaderModules> {
@@ -418,6 +430,33 @@ impl ShaderCache {
         }
         staged.scratch = Some(scratch);
         Ok(staged)
+    }
+
+    /// Compiled modules whose words are out in the scratch file.
+    #[must_use]
+    pub fn modules_in_scratch(&self) -> usize {
+        let blocks = self.compiled_blocks();
+        blocks.iter().filter(|(_, b)| b.in_memory() == 0).count()
+    }
+
+    /// Drop from `entries`, and from this cache, the modules whose words are lost with the
+    /// scratch file; they are translated again when next used. Returns how many there were.
+    pub(crate) fn drop_unreadable(
+        &self,
+        entries: &mut Vec<(ShaderCacheKey, CachedShaderEntry)>,
+    ) -> usize {
+        let before = entries.len();
+        entries.retain(|(key, entry)| match entry {
+            CachedShaderEntry::Compiled {
+                words: SpirvWordStore::Zstd { compressed, .. },
+                ..
+            } if compressed.read().is_err() => {
+                self.evict_if_same(key, compressed);
+                false
+            }
+            _ => true,
+        });
+        before - entries.len()
     }
 
     /// Bytes written to the scratch file so far.

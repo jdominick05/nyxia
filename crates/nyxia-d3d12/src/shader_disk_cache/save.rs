@@ -643,7 +643,7 @@ pub(crate) fn save_shader_cache_to_path_with_caps_fps_and_bvh_epoch(
             "shader cache path is a directory",
         ));
     }
-    let (generation, snapshot) = cache.snapshot_entries_with_gen();
+    let (generation, mut snapshot) = cache.snapshot_entries_with_gen();
     if snapshot.is_empty() {
         cache.drain_deltas_up_to(generation);
         cache.mark_saved(generation);
@@ -656,15 +656,32 @@ pub(crate) fn save_shader_cache_to_path_with_caps_fps_and_bvh_epoch(
     }
 
     let prev_gen = cache.wal_state().base_generation;
-    let bundle = encode_v5_bundle(
-        &snapshot,
-        &bucket_fps,
-        bvh_epoch,
-        prev_gen,
-        max_bytes,
-        max_uncompressed_bytes,
-        target_chunk_bytes,
-    )?;
+    let bundle = loop {
+        let encoded = encode_v5_bundle(
+            &snapshot,
+            &bucket_fps,
+            bvh_epoch,
+            prev_gen,
+            max_bytes,
+            max_uncompressed_bytes,
+            target_chunk_bytes,
+        );
+        match encoded {
+            Ok(bundle) => break bundle,
+            Err(error) => {
+                // Words that left memory can be lost with their scratch file. A module that
+                // lost them must not keep the others from being saved.
+                let lost = cache.drop_unreadable(&mut snapshot);
+                if lost == 0 {
+                    return Err(error);
+                }
+                eprintln!(
+                    "[nyxia-spvcache] warning: {lost} modules could not be read back from the \
+                     scratch file; they are left out of the save and translated again when used"
+                );
+            }
+        }
+    };
     write_v5_bundle_atomic(path, &bundle)?;
 
     // Remove any stale WAL after the new base is safely renamed into place.
