@@ -6,7 +6,12 @@
 //!   on Linux, `$TMPDIR/nyxia-<euid>` on macOS, falling back to `/tmp/nyxia-<euid>` if unset or too
 //!   long for `sun_path`).
 //! - Socket file permissions are set to and verified as `0600`.
-//! - Stale socket files are unlinked only when a probe `connect` returns `ECONNREFUSED`.
+//! - Stale-socket probe (`ECONNREFUSED`), removal, and `bind()` are serialized by an exclusive
+//!   advisory `flock` on a sibling mode-`0600`, non-symlink `<name>.lock` file in the same
+//!   directory; the kernel releases that lock automatically if a holder is killed.
+//! - Each bound listener records the socket entry's `(st_dev, st_ino)` and removes the path once
+//!   in `close()` (and on `Drop` if not yet closed) only while `(st_dev, st_ino)` still match,
+//!   under the same advisory lock.
 //! - Every accepted peer is authenticated in the kernel before reading a byte (`SO_PEERCRED` on
 //!   Linux, `getpeereid` on macOS); any user mismatch closes immediately without reply.
 //! - Non-blocking descriptors + `poll()` over `(fd, self-pipe)` guarantee bounded timeouts and
@@ -20,11 +25,13 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::error::{OsError, OsResult};
 use crate::ipc::{LocalIpcListener, LocalIpcStream, validate_ipc_name};
+use crate::unix_ipc_lock::{SocketIdentity, SocketLockGuard, remove_socket_if_matches_locked};
 
 /// Conservative maximum socket path length keeping headroom below macOS's 104-byte `sun_path`.
 const MAX_UNIX_SOCK_PATH_BYTES: usize = 99;
@@ -173,9 +180,10 @@ fn current_euid() -> libc::uid_t {
     unsafe { libc::geteuid() }
 }
 
-fn candidate_socket_path(name: &str) -> (PathBuf, PathBuf) {
+fn candidate_socket_paths(name: &str) -> (PathBuf, PathBuf, PathBuf) {
     let euid = current_euid();
-    let filename = format!("{name}.sock");
+    let sock_name = format!("{name}.sock");
+    let lock_name = format!("{name}.lock");
     let fallback_dir = PathBuf::from(format!("/tmp/nyxia-{euid}"));
 
     #[cfg(target_os = "linux")]
@@ -193,14 +201,16 @@ fn candidate_socket_path(name: &str) -> (PathBuf, PathBuf) {
         .map(|p| p.join(format!("nyxia-{euid}")));
 
     if let Some(dir) = preferred_dir {
-        let sock = dir.join(&filename);
+        let sock = dir.join(&sock_name);
         if sock.as_os_str().as_bytes().len() <= MAX_UNIX_SOCK_PATH_BYTES {
-            return (dir, sock);
+            let lock = dir.join(&lock_name);
+            return (dir, sock, lock);
         }
     }
 
-    let sock = fallback_dir.join(&filename);
-    (fallback_dir, sock)
+    let sock = fallback_dir.join(&sock_name);
+    let lock = fallback_dir.join(&lock_name);
+    (fallback_dir, sock, lock)
 }
 
 fn verify_secure_dir(dir: &Path, euid: libc::uid_t) -> OsResult<()> {
@@ -329,27 +339,88 @@ fn disable_sigpipe(stream: &UnixStream) -> OsResult<()> {
     Ok(())
 }
 
+fn configure_bound_listener(
+    listener: &UnixListener,
+    sock_path: &Path,
+    euid: libc::uid_t,
+) -> Result<SocketIdentity, (OsError, Option<SocketIdentity>)> {
+    let initial_meta = fs::symlink_metadata(sock_path).map_err(|err| (OsError::Io(err), None))?;
+    if initial_meta.file_type().is_symlink()
+        || !initial_meta.file_type().is_socket()
+        || initial_meta.uid() != euid
+    {
+        return Err((
+            OsError::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "local IPC socket failed ownership verification",
+            )),
+            None,
+        ));
+    }
+    let socket_id = SocketIdentity::from_metadata(&initial_meta);
+
+    if let Err(err) = fs::set_permissions(sock_path, Permissions::from_mode(0o600)) {
+        return Err((OsError::Io(err), Some(socket_id)));
+    }
+    let meta =
+        fs::symlink_metadata(sock_path).map_err(|err| (OsError::Io(err), Some(socket_id)))?;
+    if meta.file_type().is_symlink()
+        || !meta.file_type().is_socket()
+        || meta.uid() != euid
+        || (meta.mode() & 0o777) != 0o600
+        || SocketIdentity::from_metadata(&meta) != socket_id
+    {
+        return Err((
+            OsError::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "local IPC socket failed 0600 permission verification",
+            )),
+            Some(socket_id),
+        ));
+    }
+    if let Err(err) = listener.set_nonblocking(true) {
+        return Err((OsError::Io(err), Some(socket_id)));
+    }
+    Ok(socket_id)
+}
+
 /// Unix domain socket listener for Linux and macOS.
 pub struct UnixLocalIpcListener {
     listener: UnixListener,
     wake: WakePipe,
     path: PathBuf,
+    lock_path: PathBuf,
+    socket_id: SocketIdentity,
+    euid: libc::uid_t,
+    unlink_once: Once,
     endpoint: String,
 }
 
 impl UnixLocalIpcListener {
     /// Bind a new `0600` Unix domain socket inside a `0700` user-owned directory.
     pub fn bind(name: &str) -> OsResult<Self> {
+        Self::bind_inner(name, || {}, || {})
+    }
+
+    fn bind_inner(
+        name: &str,
+        before_lock: impl FnOnce(),
+        after_stale_probe: impl FnOnce(),
+    ) -> OsResult<Self> {
         validate_ipc_name(name)?;
-        let (dir, sock_path) = candidate_socket_path(name);
+        let (dir, sock_path, lock_path) = candidate_socket_paths(name);
         if sock_path.as_os_str().as_bytes().len() > MAX_UNIX_SOCK_PATH_BYTES {
             return Err(OsError::InvalidArgument(
                 "resolved Unix socket path exceeds sun_path limit",
             ));
         }
         ensure_secure_unix_dir(&dir)?;
+        let wake = WakePipe::new()?;
 
         let euid = current_euid();
+        before_lock();
+        let _lock = SocketLockGuard::acquire(&lock_path, euid)?;
+
         match fs::symlink_metadata(&sock_path) {
             Ok(meta) => {
                 if meta.file_type().is_symlink()
@@ -370,6 +441,7 @@ impl UnixLocalIpcListener {
                         )));
                     }
                     Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {
+                        after_stale_probe();
                         fs::remove_file(&sock_path)?;
                     }
                     Err(err) => return Err(OsError::Io(err)),
@@ -380,49 +452,60 @@ impl UnixLocalIpcListener {
         }
 
         let listener = UnixListener::bind(&sock_path)?;
-        if let Err(err) = (|| -> OsResult<()> {
-            fs::set_permissions(&sock_path, Permissions::from_mode(0o600))?;
-            let meta = fs::symlink_metadata(&sock_path)?;
-            if meta.file_type().is_symlink()
-                || !meta.file_type().is_socket()
-                || meta.uid() != euid
-                || (meta.mode() & 0o777) != 0o600
-            {
-                return Err(OsError::Io(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "local IPC socket failed 0600 permission verification",
-                )));
-            }
-            listener.set_nonblocking(true)?;
-            Ok(())
-        })() {
-            drop(listener);
-            let _ = fs::remove_file(&sock_path);
-            return Err(err);
-        }
-
-        let wake = match WakePipe::new() {
-            Ok(w) => w,
-            Err(err) => {
+        let socket_id = match configure_bound_listener(&listener, &sock_path, euid) {
+            Ok(id) => id,
+            Err((err, maybe_id)) => {
                 drop(listener);
-                let _ = fs::remove_file(&sock_path);
+                if let Some(id) = maybe_id {
+                    remove_socket_if_matches_locked(&sock_path, id);
+                }
                 return Err(err);
             }
         };
+        drop(_lock);
+
         let endpoint = sock_path.to_string_lossy().into_owned();
         Ok(Self {
             listener,
             wake,
             path: sock_path,
+            lock_path,
+            socket_id,
+            euid,
+            unlink_once: Once::new(),
             endpoint,
         })
+    }
+
+    fn unlink_socket_if_owned(&self, after_lock: impl FnOnce()) {
+        let Some(dir) = self.path.parent() else {
+            return;
+        };
+        if verify_secure_dir(dir, self.euid).is_err() {
+            return;
+        }
+        if let Ok(_lock) = SocketLockGuard::acquire(&self.lock_path, self.euid) {
+            after_lock();
+            remove_socket_if_matches_locked(&self.path, self.socket_id);
+        }
+    }
+
+    fn close_inner(&self, after_lock: impl FnOnce()) {
+        self.wake.wake();
+        self.unlink_once.call_once_force(|_| {
+            // SAFETY: `self.listener` remains open until `Drop::drop` finishes; `shutdown` on a
+            // listening AF_UNIX socket stops new handshakes and drops queued backlog peers on
+            // Linux (and returns harmless `ENOTCONN` on macOS). `wake.wake()` ran with `AcqRel`
+            // strictly before this, so `accept()` observing `EINVAL` sees `wake.is_woken()`.
+            let _ = unsafe { libc::shutdown(self.listener.as_raw_fd(), libc::SHUT_RDWR) };
+            self.unlink_socket_if_owned(after_lock);
+        });
     }
 }
 
 impl Drop for UnixLocalIpcListener {
     fn drop(&mut self) {
-        self.wake.wake();
-        let _ = fs::remove_file(&self.path);
+        self.close();
     }
 }
 
@@ -442,6 +525,14 @@ impl LocalIpcListener for UnixLocalIpcListener {
             }
             match self.listener.accept() {
                 Ok((stream, _addr)) => {
+                    if self.wake.is_woken() {
+                        let _ = stream.shutdown(Shutdown::Both);
+                        drop(stream);
+                        return Err(OsError::Io(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "local IPC listener closed",
+                        )));
+                    }
                     if verify_same_user_peer(&stream).is_err() {
                         // Drop mismatched peer silently without sending any reply.
                         let _ = stream.shutdown(Shutdown::Both);
@@ -455,6 +546,12 @@ impl LocalIpcListener for UnixLocalIpcListener {
                     return Ok(Some(Box::new(wrapped)));
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    if self.wake.is_woken() {
+                        return Err(OsError::Io(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "local IPC listener closed",
+                        )));
+                    }
                     if timeout == Some(Duration::ZERO) {
                         return Ok(None);
                     }
@@ -482,13 +579,21 @@ impl LocalIpcListener for UnixLocalIpcListener {
                 {
                     continue;
                 }
-                Err(err) => return Err(OsError::Io(err)),
+                Err(err) => {
+                    if self.wake.is_woken() {
+                        return Err(OsError::Io(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "local IPC listener closed",
+                        )));
+                    }
+                    return Err(OsError::Io(err));
+                }
             }
         }
     }
 
     fn close(&self) {
-        self.wake.wake();
+        self.close_inner(|| {});
     }
 }
 
@@ -682,7 +787,7 @@ impl LocalIpcStream for UnixIpcStream {
 /// Connect as a local client to a Unix domain socket bound by [`UnixLocalIpcListener::bind`].
 pub fn connect_unix_local_ipc(name: &str) -> OsResult<UnixIpcStream> {
     validate_ipc_name(name)?;
-    let (dir, sock_path) = candidate_socket_path(name);
+    let (dir, sock_path, _) = candidate_socket_paths(name);
     let euid = current_euid();
     verify_secure_dir(&dir, euid)?;
     let meta = fs::symlink_metadata(&sock_path)?;
@@ -696,9 +801,105 @@ pub fn connect_unix_local_ipc(name: &str) -> OsResult<UnixIpcStream> {
     UnixIpcStream::from_stream(stream)
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
+    use std::os::unix::fs::symlink;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
+    use std::thread;
+
+    use crate::ipc::{read_exact_timeout, write_all_timeout};
+    use crate::test_wait::{BoundedGate, DEFAULT_TIMEOUT};
+
     use super::*;
+
+    static NEXT_UNIX_TEST_ID: AtomicU64 = AtomicU64::new(1);
+
+    fn unique_unix_test_name(tag: &str) -> String {
+        let seq = NEXT_UNIX_TEST_ID.fetch_add(1, Ordering::Relaxed);
+        format!("nxu-{}-{tag}-{seq}", std::process::id())
+    }
+
+    struct FileCleanup(PathBuf);
+
+    impl Drop for FileCleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    /// Create a real stale `0600` AF_UNIX socket file (returning `ECONNREFUSED` on `connect`)
+    /// simulating a killed process whose socket file stayed on disk.
+    fn create_stale_socket(name: &str) -> (PathBuf, PathBuf) {
+        let (dir, sock_path, lock_path) = candidate_socket_paths(name);
+        ensure_secure_unix_dir(&dir).expect("ensure secure unix dir");
+        let _ = fs::remove_file(&sock_path);
+        let temp_listener = UnixListener::bind(&sock_path).expect("bind stale socket");
+        fs::set_permissions(&sock_path, Permissions::from_mode(0o600)).expect("chmod stale socket");
+        // Dropping `std::os::unix::net::UnixListener` closes the fd without unlinking the file.
+        drop(temp_listener);
+        (sock_path, lock_path)
+    }
+
+    fn assert_listener_serves_client(listener: &UnixLocalIpcListener, name: &str) {
+        let client = connect_unix_local_ipc(name).expect("client should connect to live listener");
+        write_all_timeout(&client, b"ok", DEFAULT_TIMEOUT).expect("client write");
+
+        // Drain any 0-byte liveness probe connections queued by rejected `bind()` calls before
+        // reading the real client payload.
+        let mut buf = [0u8; 2];
+        for _ in 0..8 {
+            let server_stream = listener
+                .accept(Some(DEFAULT_TIMEOUT))
+                .expect("accept on live listener")
+                .expect("client connection must arrive");
+            match read_exact_timeout(server_stream.as_ref(), &mut buf, DEFAULT_TIMEOUT) {
+                Ok(()) => {
+                    assert_eq!(&buf, b"ok");
+                    write_all_timeout(server_stream.as_ref(), b"hi", DEFAULT_TIMEOUT)
+                        .expect("server reply");
+                    let mut reply = [0u8; 2];
+                    read_exact_timeout(&client, &mut reply, DEFAULT_TIMEOUT).expect("client read");
+                    assert_eq!(&reply, b"hi");
+                    return;
+                }
+                Err(OsError::Io(ref err)) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                    continue;
+                }
+                Err(other) => panic!("unexpected server read error: {other:?}"),
+            }
+        }
+        panic!("did not receive client payload after draining liveness probes");
+    }
+
+    fn assert_raw_listener_serves_client(listener: &UnixListener, name: &str) {
+        let client = connect_unix_local_ipc(name).expect("client should connect to raw listener");
+        write_all_timeout(&client, b"ok", DEFAULT_TIMEOUT).expect("client write");
+
+        let mut buf = [0u8; 2];
+        for _ in 0..8 {
+            let (mut accepted, _) = listener.accept().expect("raw listener accept");
+            accepted
+                .set_read_timeout(Some(DEFAULT_TIMEOUT))
+                .expect("set read timeout");
+            accepted
+                .set_write_timeout(Some(DEFAULT_TIMEOUT))
+                .expect("set write timeout");
+            match io::Read::read_exact(&mut accepted, &mut buf) {
+                Ok(()) => {
+                    assert_eq!(&buf, b"ok");
+                    io::Write::write_all(&mut accepted, b"hi").expect("raw listener write");
+                    let mut reply = [0u8; 2];
+                    read_exact_timeout(&client, &mut reply, DEFAULT_TIMEOUT).expect("client read");
+                    assert_eq!(&reply, b"hi");
+                    return;
+                }
+                Err(ref err) if err.kind() == io::ErrorKind::UnexpectedEof => continue,
+                Err(other) => panic!("unexpected raw listener read error: {other:?}"),
+            }
+        }
+        panic!("did not receive client payload on raw listener after draining liveness probes");
+    }
 
     #[test]
     fn local_close_race_before_recv_and_send_returns_interrupted() {
@@ -755,5 +956,373 @@ mod tests {
             }
             other => panic!("expected BrokenPipe on send after peer close, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn stale_socket_race_first_session_holds_lock_and_second_gets_addr_in_use() {
+        let name = unique_unix_test_name("stale-a");
+        let (sock_path, lock_path) = create_stale_socket(&name);
+        let _cleanup_lock = FileCleanup(lock_path.clone());
+        let euid = current_euid();
+
+        let a_after_probe = BoundedGate::new();
+        let a_resume = BoundedGate::new();
+        let _a_resume_guard = a_resume.release_guard();
+        let b_before_lock = BoundedGate::new();
+        let b_saw_stale = Arc::new(AtomicBool::new(false));
+
+        let name_a = name.clone();
+        let a_after_probe_bg = Arc::clone(&a_after_probe);
+        let a_resume_bg = Arc::clone(&a_resume);
+        let handle_a = thread::spawn(move || {
+            let _probe_guard = a_after_probe_bg.release_guard();
+            UnixLocalIpcListener::bind_inner(
+                &name_a,
+                || {},
+                || {
+                    a_after_probe_bg.release();
+                    a_resume_bg.wait("resume session A after stale probe");
+                },
+            )
+        });
+
+        a_after_probe.wait("session A probed stale socket");
+        assert!(
+            SocketLockGuard::try_acquire(&lock_path, euid)
+                .expect("try_acquire while A holds bind lock")
+                .is_none(),
+            "session A must hold the advisory lock across stale probe, unlink, and bind"
+        );
+        let lock_meta = fs::symlink_metadata(&lock_path).expect("stat lock file");
+        assert!(!lock_meta.file_type().is_symlink());
+        assert!(lock_meta.file_type().is_file());
+        assert_eq!(lock_meta.uid(), euid);
+        assert_eq!(lock_meta.mode() & 0o777, 0o600);
+
+        let name_b = name.clone();
+        let b_before_lock_bg = Arc::clone(&b_before_lock);
+        let b_saw_stale_bg = Arc::clone(&b_saw_stale);
+        let handle_b = thread::spawn(move || {
+            let _before_guard = b_before_lock_bg.release_guard();
+            UnixLocalIpcListener::bind_inner(
+                &name_b,
+                || b_before_lock_bg.release(),
+                || b_saw_stale_bg.store(true, Ordering::Release),
+            )
+        });
+
+        b_before_lock.wait("session B reached lock acquisition");
+        a_resume.release();
+
+        let listener_a = handle_a
+            .join()
+            .expect("join session A")
+            .expect("session A must win stale socket replacement");
+        let err_b = handle_b
+            .join()
+            .expect("join session B")
+            .err()
+            .expect("session B must see session A's live socket");
+        assert!(
+            matches!(err_b, OsError::Io(ref err) if err.kind() == io::ErrorKind::AddrInUse),
+            "expected AddrInUse for losing session B, got {err_b:?}"
+        );
+        assert!(
+            !b_saw_stale.load(Ordering::Acquire),
+            "session B must not observe ECONNREFUSED after session A held the lock"
+        );
+
+        let bound_meta = fs::symlink_metadata(&sock_path).expect("session A socket must remain");
+        assert_eq!(
+            SocketIdentity::from_metadata(&bound_meta),
+            listener_a.socket_id
+        );
+        assert_listener_serves_client(&listener_a, &name);
+
+        drop(listener_a);
+        assert!(
+            !sock_path.exists(),
+            "dropping session A must unlink its own socket"
+        );
+    }
+
+    #[test]
+    fn stale_socket_race_second_order_lock_holder_binds_before_waiter_probes() {
+        let name = unique_unix_test_name("stale-b");
+        let (sock_path, lock_path) = create_stale_socket(&name);
+        let _cleanup_lock = FileCleanup(lock_path.clone());
+        let _cleanup_sock = FileCleanup(sock_path.clone());
+        let euid = current_euid();
+
+        // Session B wins the advisory lock while the stale socket is still on disk.
+        let lock_b = SocketLockGuard::acquire(&lock_path, euid).expect("acquire lock as session B");
+
+        let a_before_lock = BoundedGate::new();
+        let a_saw_stale = Arc::new(AtomicBool::new(false));
+
+        let name_a = name.clone();
+        let a_before_lock_bg = Arc::clone(&a_before_lock);
+        let a_saw_stale_bg = Arc::clone(&a_saw_stale);
+        let handle_a = thread::spawn(move || {
+            let _before_guard = a_before_lock_bg.release_guard();
+            UnixLocalIpcListener::bind_inner(
+                &name_a,
+                || a_before_lock_bg.release(),
+                || a_saw_stale_bg.store(true, Ordering::Release),
+            )
+        });
+
+        a_before_lock.wait("session A reached lock acquisition");
+
+        // Still holding the lock, session B removes the stale socket and binds its live socket.
+        fs::remove_file(&sock_path).expect("session B removes stale socket");
+        let live_b = UnixListener::bind(&sock_path).expect("session B binds live socket");
+        fs::set_permissions(&sock_path, Permissions::from_mode(0o600))
+            .expect("session B sets 0600");
+        let id_b = SocketIdentity::from_metadata(
+            &fs::symlink_metadata(&sock_path).expect("stat session B socket"),
+        );
+        drop(lock_b);
+
+        let err_a = handle_a
+            .join()
+            .expect("join session A")
+            .err()
+            .expect("session A must fail once session B bound under lock");
+        assert!(
+            matches!(err_a, OsError::Io(ref err) if err.kind() == io::ErrorKind::AddrInUse),
+            "expected AddrInUse for losing session A, got {err_a:?}"
+        );
+        assert!(
+            !a_saw_stale.load(Ordering::Acquire),
+            "session A must not probe the stale socket before session B releases the lock"
+        );
+
+        let after_meta = fs::symlink_metadata(&sock_path).expect("session B socket must remain");
+        assert_eq!(SocketIdentity::from_metadata(&after_meta), id_b);
+        assert_raw_listener_serves_client(&live_b, &name);
+
+        drop(live_b);
+    }
+
+    #[test]
+    fn close_and_drop_preserve_replaced_socket_with_different_inode_under_lock() {
+        let name = unique_unix_test_name("replace");
+        let (_, sock_path, lock_path) = candidate_socket_paths(&name);
+        let parked_path = sock_path.with_extension("parked");
+        let _cleanup_lock = FileCleanup(lock_path.clone());
+        let _cleanup_parked = FileCleanup(parked_path.clone());
+        let euid = current_euid();
+
+        let listener_a = UnixLocalIpcListener::bind(&name).expect("bind session A");
+        let id_a = listener_a.socket_id;
+
+        // Keep session A's inode allocated at a parked path so session B gets a distinct inode.
+        fs::rename(&sock_path, &parked_path).expect("rename session A socket aside");
+        let listener_b = UnixLocalIpcListener::bind(&name).expect("bind session B");
+        assert_ne!(
+            listener_b.socket_id, id_a,
+            "session B must have a distinct socket identity"
+        );
+
+        let mut close_held_lock = false;
+        listener_a.close_inner(|| {
+            assert!(
+                SocketLockGuard::try_acquire(&lock_path, euid)
+                    .expect("try_acquire during close")
+                    .is_none(),
+                "close() must hold the sibling advisory lock while checking dev/ino"
+            );
+            close_held_lock = true;
+        });
+        assert!(close_held_lock, "close() must run guarded unlink once");
+        drop(listener_a);
+
+        let b_meta = fs::symlink_metadata(&sock_path).expect("session B socket must survive");
+        assert_eq!(SocketIdentity::from_metadata(&b_meta), listener_b.socket_id);
+        assert_listener_serves_client(&listener_b, &name);
+
+        drop(listener_b);
+        assert!(
+            !sock_path.exists(),
+            "dropping session B must unlink its own matching socket"
+        );
+    }
+
+    #[test]
+    fn close_holding_lock_serializes_concurrent_rebind() {
+        let name = unique_unix_test_name("closebind");
+        let (_, sock_path, lock_path) = candidate_socket_paths(&name);
+        let _cleanup_lock = FileCleanup(lock_path.clone());
+        let euid = current_euid();
+
+        let listener_a = Arc::new(UnixLocalIpcListener::bind(&name).expect("bind session A"));
+        let close_locked = BoundedGate::new();
+        let resume_close = BoundedGate::new();
+        let _resume_guard = resume_close.release_guard();
+        let bind_before_lock = BoundedGate::new();
+
+        let listener_a_bg = Arc::clone(&listener_a);
+        let close_locked_bg = Arc::clone(&close_locked);
+        let resume_close_bg = Arc::clone(&resume_close);
+        let handle_close = thread::spawn(move || {
+            let _locked_guard = close_locked_bg.release_guard();
+            listener_a_bg.close_inner(|| {
+                close_locked_bg.release();
+                resume_close_bg.wait("resume listener A close");
+            });
+        });
+
+        close_locked.wait("listener A acquired lock inside close");
+        assert!(
+            SocketLockGuard::try_acquire(&lock_path, euid)
+                .expect("try_acquire while close holds lock")
+                .is_none(),
+            "close() must hold the advisory lock before unlinking"
+        );
+
+        let name_b = name.clone();
+        let bind_before_lock_bg = Arc::clone(&bind_before_lock);
+        let handle_bind = thread::spawn(move || {
+            let _before_guard = bind_before_lock_bg.release_guard();
+            UnixLocalIpcListener::bind_inner(&name_b, || bind_before_lock_bg.release(), || {})
+        });
+
+        bind_before_lock.wait("session B reached lock acquisition");
+        resume_close.release();
+
+        handle_close.join().expect("join close thread");
+        let listener_b = handle_bind
+            .join()
+            .expect("join bind thread")
+            .expect("session B must bind cleanly once session A finishes close()");
+
+        // Dropping the last handle to session A after session B bound must leave B intact.
+        drop(listener_a);
+        let b_meta = fs::symlink_metadata(&sock_path).expect("session B socket must remain");
+        assert_eq!(SocketIdentity::from_metadata(&b_meta), listener_b.socket_id);
+        assert_listener_serves_client(&listener_b, &name);
+
+        drop(listener_b);
+        assert!(
+            !sock_path.exists(),
+            "dropping session B must remove its own socket"
+        );
+    }
+
+    #[test]
+    fn close_unlinks_once_before_drop_in_both_rebind_orders() {
+        // Order 1: close while listener is still alive -> new clients refused immediately ->
+        // new session binds BEFORE old listener drops -> repeated close + drop leave new session
+        // intact.
+        {
+            let name = unique_unix_test_name("close-ord1");
+            let (_, sock_path, lock_path) = candidate_socket_paths(&name);
+            let _cleanup_lock = FileCleanup(lock_path);
+
+            let listener1 = UnixLocalIpcListener::bind(&name).expect("bind listener 1");
+            let unlink_runs = AtomicUsize::new(0);
+
+            listener1.close_inner(|| {
+                unlink_runs.fetch_add(1, Ordering::AcqRel);
+            });
+            assert_eq!(unlink_runs.load(Ordering::Acquire), 1);
+            assert!(
+                !sock_path.exists(),
+                "close() must unlink the socket before Drop"
+            );
+
+            let client_err = connect_unix_local_ipc(&name)
+                .err()
+                .expect("new client must be refused immediately after close()");
+            assert!(
+                matches!(client_err, OsError::Io(ref e) if e.kind() == io::ErrorKind::NotFound),
+                "expected NotFound after close(), got {client_err:?}"
+            );
+            let raw_err = UnixStream::connect(&sock_path)
+                .err()
+                .expect("raw UnixStream::connect must fail immediately after close()");
+            assert_eq!(raw_err.kind(), io::ErrorKind::NotFound);
+
+            let listener2 = UnixLocalIpcListener::bind(&name)
+                .expect("new session must bind while closed listener 1 is still alive");
+
+            listener1.close_inner(|| {
+                unlink_runs.fetch_add(1, Ordering::AcqRel);
+            });
+            assert_eq!(
+                unlink_runs.load(Ordering::Acquire),
+                1,
+                "close() must unlink strictly once"
+            );
+            drop(listener1);
+
+            let l2_meta =
+                fs::symlink_metadata(&sock_path).expect("listener 2 socket must survive drop 1");
+            assert_eq!(SocketIdentity::from_metadata(&l2_meta), listener2.socket_id);
+            assert_listener_serves_client(&listener2, &name);
+
+            drop(listener2);
+            assert!(!sock_path.exists());
+        }
+
+        // Order 2: close -> new clients refused immediately -> old listener drops FIRST ->
+        // new session binds cleanly.
+        {
+            let name = unique_unix_test_name("close-ord2");
+            let (_, sock_path, lock_path) = candidate_socket_paths(&name);
+            let _cleanup_lock = FileCleanup(lock_path);
+
+            let listener1 = UnixLocalIpcListener::bind(&name).expect("bind listener 1");
+            listener1.close();
+            assert!(!sock_path.exists());
+
+            let client_err = connect_unix_local_ipc(&name)
+                .err()
+                .expect("new client must be refused immediately after close()");
+            assert!(
+                matches!(client_err, OsError::Io(ref e) if e.kind() == io::ErrorKind::NotFound),
+                "expected NotFound after close(), got {client_err:?}"
+            );
+
+            drop(listener1);
+            assert!(!sock_path.exists());
+
+            let listener2 = UnixLocalIpcListener::bind(&name)
+                .expect("new session must bind after old listener dropped");
+            assert_listener_serves_client(&listener2, &name);
+
+            drop(listener2);
+            assert!(!sock_path.exists());
+        }
+    }
+
+    #[test]
+    fn bind_refuses_symlink_lock_file_without_removing_socket() {
+        let name = unique_unix_test_name("sym-lock");
+        let (sock_path, lock_path) = create_stale_socket(&name);
+        let target = lock_path.with_extension("target");
+        let _cleanup_sock = FileCleanup(sock_path.clone());
+        let _cleanup_lock = FileCleanup(lock_path.clone());
+        let _cleanup_target = FileCleanup(target.clone());
+
+        let _ = fs::remove_file(&lock_path);
+        symlink(&target, &lock_path).expect("create dangling symlink at lock path");
+
+        let err = UnixLocalIpcListener::bind(&name)
+            .err()
+            .expect("bind must refuse symlink lock file");
+        assert!(
+            matches!(err, OsError::Io(ref e) if e.kind() == io::ErrorKind::PermissionDenied),
+            "expected PermissionDenied for symlink lock file, got {err:?}"
+        );
+        assert!(
+            fs::symlink_metadata(&sock_path).is_ok(),
+            "stale socket must stay untouched when lock acquisition is rejected"
+        );
+        assert!(
+            !target.exists(),
+            "dangling symlink target must not be created"
+        );
     }
 }
