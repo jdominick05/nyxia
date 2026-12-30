@@ -140,6 +140,8 @@ pub use shadow_arena::{
 pub use shadow_arena::{ShadowArenaWalk, ShadowOriginWalk};
 #[cfg(test)]
 pub(crate) use uma::compute_uma_auto_import_window;
+pub(crate) use uma::HeldWindow;
+pub use uma::set_host_import_budget;
 pub use uma::{
     BufferAddressRegistry, BufferAddressRegistryTelemetry, UmaAutoImporter,
     validate_rebar_slab_covers,

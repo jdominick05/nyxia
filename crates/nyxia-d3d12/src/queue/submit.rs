@@ -1100,7 +1100,9 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             || obj.state.upload_tracker.has_device_timeline()
             || pending_replay_epochs
                 .iter()
-                .any(|g| g.is_pinned() || g.has_rt_timestamps());
+                .any(|g| g.is_pinned() || g.has_rt_timestamps())
+            // A further window waits for the tickets of the lists that hold it.
+            || validated_lists.iter().any(|cl| cl.state.holds_further_windows());
 
         if needs_timeline {
             // Hold a shared `heap_reconcile_gate` read guard across `{ host.submit;
@@ -1210,6 +1212,9 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             }
             for cl in &validated_lists {
                 cl.state.mark_submitted();
+                // Before `submit`: if that fails part way, the ticket is not reached and the
+                // windows stay.
+                cl.state.note_windows_submitted(&tl.reaper, ticket);
             }
             crate::trace::record_command_list_submission();
             let submit_res = submit_ids_possibly_chunked(

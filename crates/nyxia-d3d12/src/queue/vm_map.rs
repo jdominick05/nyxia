@@ -221,6 +221,20 @@ pub(super) unsafe fn validate_and_coalesce_page_mappings(
     Ok(ops)
 }
 
+/// The destination pages of `ops`, as half-open ranges.
+fn dest_ranges(ops: &[XboxPageMappingOp]) -> Vec<(u64, u64)> {
+    ops.iter()
+        .map(|op| match *op {
+            XboxPageMappingOp::Map {
+                dest_va, byte_len, ..
+            }
+            | XboxPageMappingOp::Unmap { dest_va, byte_len } => {
+                (dest_va, dest_va.saturating_add(byte_len))
+            }
+        })
+        .collect()
+}
+
 fn prepare_page_mapping_ops(queue: &CommandQueueState, ops: &[XboxPageMappingOp]) {
     if ops.is_empty() {
         return;
@@ -311,6 +325,11 @@ pub(super) unsafe extern "win64" fn xbox_queue_update_page_mappings_x(
         trace_update_page_mappings_x(num_regions, ops.len(), backing_page_count, flags, E_NOTIMPL);
         return E_NOTIMPL;
     };
+    // No further window is laid over these pages meanwhile, so a retry meets no new pin.
+    let _held_off = obj
+        .state
+        .uma_importer()
+        .map(|uma| uma.hold_off_further(dest_ranges(&ops)));
     let mut hr = E_FAIL;
     let mut retry_start: Option<Instant> = None;
     for attempt in 0..UPDATE_PAGE_MAPPINGS_MAX_ATTEMPTS {

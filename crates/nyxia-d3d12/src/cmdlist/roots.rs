@@ -870,6 +870,38 @@ fn record_null_root_view(
     }
 }
 
+/// `found` for an address no placed buffer describes, or a window that reaches further behind
+/// it; see the importer's `reach_behind`.
+fn reach_further(
+    obj: &ID3D12GraphicsCommandList,
+    gpu_va: u64,
+    whole_placed: Option<u64>,
+    found: (gantry_host_api::BufferId, u64, u64, bool, bool),
+) -> (gantry_host_api::BufferId, u64, u64, bool, bool) {
+    let (_, _, rem, imported, rebar) = found;
+    if !obj.state.is_xbox || whole_placed.is_some() || !imported || rebar {
+        return found;
+    }
+    // With enough behind the address, no lock is taken.
+    let Some(importer) = obj.state.uma_importer.as_ref() else {
+        return found;
+    };
+    if rem >= importer.reach_bytes() {
+        return found;
+    }
+    let recording = || {
+        obj.state
+            .recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    };
+    // Taken out while the lookup runs: it may import, which the lock must not wait for.
+    let mut held = std::mem::take(&mut recording().held_windows);
+    let longer = importer.reach_behind(gpu_va, rem, &mut held);
+    recording().held_windows = held;
+    longer.unwrap_or(found)
+}
+
 fn record_root_descriptor(
     obj: &ID3D12GraphicsCommandList,
     is_compute: bool,
@@ -899,6 +931,30 @@ fn record_root_descriptor(
         .state
         .buffer_addrs
         .resolve_host_address_covering_with_rebar_provenance(&*obj.state.host, gpu_va, min_span);
+    // An address near the end of its window: bind it through one that reaches further.
+    let translated_covering = match translated_covering {
+        Some(found) => Some(reach_further(obj, gpu_va, whole_placed, found)),
+        // Fewer bytes than the least span behind it in its window: a further window, before the
+        // importer would fall back to a copy.
+        None => obj
+            .state
+            .uma_importer
+            .as_ref()
+            .filter(|_| obj.state.is_xbox)
+            .and_then(|importer| importer.short_window(gpu_va))
+            .and_then(|(short, reserved)| {
+                let found = reach_further(obj, gpu_va, whole_placed, short);
+                // With no further window a UAV keeps its own: a copy would take the GPU's
+                // writes and never give them back.
+                let (_, _, _, imported, rebar) = short;
+                let keeps = matches!(kind, RootDescriptorKind::Uav)
+                    && whole_placed.is_none()
+                    && reserved
+                    && imported
+                    && !rebar;
+                (found.2 > short.2 || keeps).then_some(found)
+            }),
+    };
     // In default `Off` mode, perform ZERO extra extent lookups or clamps on the bind path.
     let diag_mode = obj.state.rt_control.diag_psb_uma_mode();
     let fast_verified_extent = if diag_mode.uses_verified_extent()
@@ -983,7 +1039,7 @@ fn record_root_descriptor(
                 }),
         };
         let (buf_id, host_addr, rem, is_uma_slab, is_rebar_coherent) = match fallback {
-            Ok(res) => res,
+            Ok(res) => reach_further(obj, gpu_va, whole_placed, res),
             Err(reason) => {
                 crate::short_views::note_unresolved(is_compute, reason);
                 trace_va_translate_miss_with_span("SetRootDescriptor", reason, min_span);

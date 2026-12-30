@@ -20,6 +20,10 @@ use gantry_host_api::pipeline::{
     ComputePipelineDesc, RootParameter, RootSignatureDesc, ShaderCode, ShaderDesc, ShaderStage,
 };
 
+/// Windows over live ones, for addresses near a window's end.
+#[path = "uma_bridge_tests.rs"]
+mod bridge_tests;
+
 /// The recording epoch a lookup is made under.
 #[path = "uma_epoch_tests.rs"]
 mod epoch_tests;
@@ -35,8 +39,14 @@ const PLACED_BYTES: u64 = 24 * MIB;
 /// border, the border itself (the middle of the buffer), and past the border.
 const NAMED: [u64; 4] = [0, 11 * MIB, 12 * MIB, 20 * MIB];
 
-struct NoopPin;
-impl GuestMemoryPin for NoopPin {}
+/// A pin, counted while it is held.
+struct CountedPin(Arc<std::sync::atomic::AtomicUsize>);
+impl GuestMemoryPin for CountedPin {}
+impl Drop for CountedPin {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
 
 thread_local! {
     /// What a test on this thread wants to know at each pin, and what it was told.
@@ -45,19 +55,22 @@ thread_local! {
     static SEEN: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-struct AlwaysPin;
+struct AlwaysPin(Arc<std::sync::atomic::AtomicUsize>);
 impl GuestMemoryPinner for AlwaysPin {
     fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         AT_PIN.with(|probe| {
             if let Some(probe) = probe.borrow().as_ref() {
                 SEEN.with(|seen| seen.borrow_mut().push(probe()));
             }
         });
-        Some(Box::new(NoopPin))
+        Some(Box::new(CountedPin(Arc::clone(&self.0))))
     }
 }
 
 struct Guest {
+    /// Pins of guest memory held now.
+    pins: Arc<std::sync::atomic::AtomicUsize>,
     host: Arc<ReplayTestHost>,
     dev: ComPtr<crate::device::ID3D12Device>,
     cl: ComPtr<crate::cmdlist::ID3D12GraphicsCommandList>,
@@ -100,12 +113,13 @@ impl Guest {
         let host = Arc::new(ReplayTestHost::new());
         *host.import_align.lock().unwrap() = Some(ALIGN as u64);
         let host_dyn: Arc<dyn HostGpu> = host.clone();
+        let pins = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let dev = create_device_with_callbacks_and_origin(
             Arc::clone(&host_dyn),
             None,
             Some(query),
             None,
-            Some(Arc::new(AlwaysPin)),
+            Some(Arc::new(AlwaysPin(Arc::clone(&pins)))),
             None,
             DeviceOrigin::Xbox,
         );
@@ -140,6 +154,7 @@ impl Guest {
         // SAFETY: the list and the root signature are live.
         unsafe { (xvt.set_compute_root_signature)(cl_ptr, rs.as_void_ptr()) };
         Self {
+            pins,
             host,
             dev,
             cl,

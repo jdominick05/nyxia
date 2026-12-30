@@ -376,6 +376,14 @@ impl Views {
         }
     }
 
+    /// The window of `buffer` is gone.
+    fn forget_window(&mut self, buffer: BufferId) {
+        self.pending.remove(&buffer);
+        self.past_end.remove(&buffer);
+        self.listed.remove(&(buffer, false));
+        self.listed.remove(&(buffer, true));
+    }
+
     /// A window that ends at `end` was imported into `buffer`.
     fn add_window(&mut self, buffer: BufferId, end: u64, query: VirtualAllocationQueryCallback) {
         self.past_end.remove(&buffer);
@@ -466,6 +474,11 @@ thread_local! {
     /// Locks of [`VIEWS`] this thread took.
     #[cfg(test)]
     pub(crate) static LOCKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The window of `buffer` was destroyed.
+pub(crate) fn forget_window(buffer: BufferId) {
+    with(|views| views.forget_window(buffer));
 }
 
 fn with<T>(f: impl FnOnce(&mut Views) -> T) -> T {

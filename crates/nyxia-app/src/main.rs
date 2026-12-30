@@ -365,6 +365,9 @@ fn main() -> Result<()> {
     install_guest_registry(cli.guest_registry.as_deref())?;
     nyxia_d3d12::init_renderdoc_capture_hook();
     install_frame_cost_accounting();
+    // The driver counts every host import in full; half of physical memory may go to them.
+    let ram = perf_hud::query_memory_snapshot().system_ram_total_bytes;
+    nyxia_d3d12::set_host_import_budget(ram.map_or(0, |total| total / 2));
     let d3d12_trace_enabled = boot_summary::apply_d3d12_trace_env(cli.trace_d3d12);
     install_bcpack_tables_from_env();
     // Skipped work and the shader input capture are reported once on the way out.

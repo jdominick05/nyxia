@@ -84,6 +84,7 @@ pub use blob::{ID3DBlob, create_blob};
 pub use cmdlist::shadow_arena::{
     ShadowOwnershipTelemetry, snapshot_global_shadow_ownership_telemetry,
 };
+pub use cmdlist::set_host_import_budget;
 pub use cmdlist::try_query_shadowed_guest_va;
 pub use com::{ComVtable, ComVtableSlotWrapper, set_com_vtable_slot_wrapper};
 pub use device::{
