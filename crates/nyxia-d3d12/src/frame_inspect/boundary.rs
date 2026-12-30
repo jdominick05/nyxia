@@ -37,7 +37,7 @@ use super::{
     ACTIVE_CAPTURE, ActiveCapture, TextureViewMeta, host_key, inspect_config, is_capturing,
     registries,
 };
-use crate::cmdlist::ReplayOp;
+use crate::cmdlist::ReplayOpRef;
 use crate::dxgi::compute_readback_layout;
 use crate::resource::ResourceHandle;
 use crate::trace::opaque_texture_id;
@@ -369,36 +369,40 @@ impl BoundaryInjector {
     /// `BeginRenderPass` (so the copy lands outside the render pass) or a compute dispatch writing
     /// a watched UAV, tracks compute descriptor tables outside render passes, and tracks
     /// watched-texture state across `Barriers`.
-    pub(crate) fn before_replay(&mut self, cmd: CommandListId, op: &ReplayOp) -> GpuResult<()> {
+    pub(crate) fn before_replay(
+        &mut self,
+        cmd: CommandListId,
+        op: ReplayOpRef<'_>,
+    ) -> GpuResult<()> {
         match op {
-            ReplayOp::Barriers(barriers) => self.observe_barriers(barriers),
-            ReplayOp::SetDescriptorTable { parameter, ranges } => {
+            ReplayOpRef::Barriers(barriers) => self.observe_barriers(barriers),
+            ReplayOpRef::SetDescriptorTable { parameter, ranges } => {
                 if !self.in_render_pass {
                     let changed = self
                         .compute_tables
-                        .get(parameter)
-                        .is_none_or(|old| old.as_slice() != ranges.as_slice());
+                        .get(&parameter)
+                        .is_none_or(|old| old.as_slice() != ranges);
                     if changed {
-                        self.compute_tables.insert(*parameter, ranges.clone());
+                        self.compute_tables.insert(parameter, ranges.to_vec());
                         self.watched_compute_uavs = None;
                     }
                 }
             }
-            ReplayOp::BeginRenderPass { colors, .. } => {
+            ReplayOpRef::BeginRenderPass { colors, .. } => {
                 self.in_render_pass = true;
                 self.begin_pass(cmd, colors)?;
             }
-            ReplayOp::Dispatch(_)
-            | ReplayOp::DispatchIndirect(_)
-            | ReplayOp::DispatchIndirectEx(_) => {
+            ReplayOpRef::Dispatch(_)
+            | ReplayOpRef::DispatchIndirect(_)
+            | ReplayOpRef::DispatchIndirectEx(_) => {
                 self.in_render_pass = false;
                 self.begin_compute_dispatch(cmd)?;
             }
-            ReplayOp::ClearColorTexture { .. }
-            | ReplayOp::CopyTexture(_)
-            | ReplayOp::ResolveTexture(_)
-            | ReplayOp::CopyBufferToTexture(_)
-            | ReplayOp::CopyTextureToBuffer(_) => {
+            ReplayOpRef::ClearColorTexture { .. }
+            | ReplayOpRef::CopyTexture(_)
+            | ReplayOpRef::ResolveTexture(_)
+            | ReplayOpRef::CopyBufferToTexture(_)
+            | ReplayOpRef::CopyTextureToBuffer(_) => {
                 self.abandon_open_pass();
                 self.in_render_pass = false;
             }
@@ -409,15 +413,19 @@ impl BoundaryInjector {
 
     /// Observe `op` immediately after it is replayed. Emits the `after` samples when `op` is an
     /// `EndRenderPass` or a compute dispatch with watched UAVs.
-    pub(crate) fn after_replay(&mut self, cmd: CommandListId, op: &ReplayOp) -> GpuResult<()> {
+    pub(crate) fn after_replay(
+        &mut self,
+        cmd: CommandListId,
+        op: ReplayOpRef<'_>,
+    ) -> GpuResult<()> {
         match op {
-            ReplayOp::EndRenderPass => {
+            ReplayOpRef::EndRenderPass => {
                 self.in_render_pass = false;
                 self.end_pass(cmd)?;
             }
-            ReplayOp::Dispatch(_)
-            | ReplayOp::DispatchIndirect(_)
-            | ReplayOp::DispatchIndirectEx(_) => {
+            ReplayOpRef::Dispatch(_)
+            | ReplayOpRef::DispatchIndirect(_)
+            | ReplayOpRef::DispatchIndirectEx(_) => {
                 self.end_compute_dispatch(cmd)?;
             }
             _ => {}

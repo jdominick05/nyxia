@@ -20,7 +20,7 @@ use crate::types::{
 
 use super::draws::cmd_set_pipeline_state;
 use super::readback::flush_b4g4r4a4_readbacks_for_staging;
-use super::recording::{InlineUploadBlock, PhaseRootState, Recording, Segment};
+use super::recording::{InlineUploadBlock, PhaseRootState, Recording, ReplayLog, Segment};
 use super::uma::{BufferAddressRegistry, UmaAutoImporter};
 use super::va_table::GpuVaTableOwner;
 use super::vtable::{
@@ -398,8 +398,8 @@ fn new_command_list_with_vtbl_and_allocator(
     is_xbox: bool,
     start_closed: bool,
 ) -> GpuResult<ComPtr<ID3D12GraphicsCommandList>> {
-    let segments = if start_closed {
-        Vec::new()
+    let (segments, replay_log) = if start_closed {
+        (Vec::new(), ReplayLog::new())
     } else {
         let kind = default_kind_for_type(list_type);
         let id = host.create_command_list(kind)?;
@@ -407,18 +407,24 @@ fn new_command_list_with_vtbl_and_allocator(
             host.destroy_command_list(id);
             return Err(e);
         }
-        vec![Segment {
-            id,
-            kind,
-            ended: false,
-            dispatch_count: 0,
-            replay_ops: Vec::new(),
-        }]
+        let mut replay_log = ReplayLog::new();
+        replay_log.begin_segment(kind);
+        (
+            vec![Segment {
+                id,
+                kind,
+                ended: false,
+                dispatch_count: 0,
+            }],
+            replay_log,
+        )
     };
     let rec = Recording {
         list_type,
         is_xbox,
         segments,
+        replay_log,
+        pass_colors_scratch: Vec::new(),
         has_split_compute_segments: false,
         scratch_buffers: Vec::new(),
         inline_upload_blocks: Vec::new(),
@@ -753,12 +759,11 @@ pub(super) unsafe fn cmd_reset_inner(
             obj.state.host.destroy_command_list(seg.id);
         }
         let wanted = default_kind_for_type(rec.list_type);
-        let seg_id = if let Some(seg) = rec.segments.first_mut() {
+        let (seg_id, seg_kind) = if let Some(seg) = rec.segments.first_mut() {
             let _ = obj.state.host.reset_command_list(seg.id);
             seg.ended = false;
             seg.dispatch_count = 0;
-            seg.replay_ops.clear();
-            seg.id
+            (seg.id, seg.kind)
         } else {
             let Ok(id) = obj.state.host.create_command_list(wanted) else {
                 crate::trace::record_cmdlist_reset_error();
@@ -770,10 +775,11 @@ pub(super) unsafe fn cmd_reset_inner(
                 kind: wanted,
                 ended: false,
                 dispatch_count: 0,
-                replay_ops: Vec::new(),
             });
-            id
+            (id, wanted)
         };
+        rec.replay_log.reset_and_begin(seg_kind);
+        rec.pass_colors_scratch.clear();
         let drained: Vec<BufferId> = rec.scratch_buffers.drain(..).collect();
         let drained_inline: Vec<InlineUploadBlock> = std::mem::take(&mut rec.inline_upload_blocks);
         let retire_tickets = std::mem::take(&mut rec.scratch_retire_tickets);

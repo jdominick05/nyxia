@@ -4,7 +4,7 @@ use gantry_host_api::command::{Extent3, Offset3, TextureCopy, TextureSubresource
 use gantry_host_api::resource::{Format, SubresourceRange, TextureAspect};
 use gantry_host_api::{CommandListId, GpuError, HostGpu, TextureId};
 
-use super::super::recording::{Recording, ReplayOp};
+use super::super::recording::{Recording, ReplayOpRef};
 use crate::trace::record_left_out_subresource;
 
 /// What one `CopyResource` copies: the mips and slices that both textures have.
@@ -53,7 +53,7 @@ pub(super) fn record_mip_chain(
         let whole = copy_of(mip, 0, chain.slices);
         match host.copy_texture(cmd, &whole) {
             Ok(()) => {
-                rec.record_op_for("CopyResource", Ok(()), ReplayOp::CopyTexture(whole));
+                rec.record_op_for("CopyResource", Ok(()), ReplayOpRef::CopyTexture(&whole));
                 copied = true;
                 continue;
             }
@@ -63,7 +63,11 @@ pub(super) fn record_mip_chain(
                 continue;
             }
             Err(reason) => {
-                rec.record_op_for("CopyResource", Err(reason), ReplayOp::CopyTexture(whole));
+                rec.record_op_for(
+                    "CopyResource",
+                    Err(reason),
+                    ReplayOpRef::CopyTexture(&whole),
+                );
                 return copied;
             }
         }
@@ -71,14 +75,14 @@ pub(super) fn record_mip_chain(
             let one = copy_of(mip, slice, 1);
             match host.copy_texture(cmd, &one) {
                 Ok(()) => {
-                    rec.record_op_for("CopyResource", Ok(()), ReplayOp::CopyTexture(one));
+                    rec.record_op_for("CopyResource", Ok(()), ReplayOpRef::CopyTexture(&one));
                     copied = true;
                 }
                 Err(reason) if (mip, slice) != (0, 0) && is_refusal(reason) => {
                     record_left_out_subresource(chain.format, mip, slice, &reason);
                 }
                 Err(reason) => {
-                    rec.record_op_for("CopyResource", Err(reason), ReplayOp::CopyTexture(one));
+                    rec.record_op_for("CopyResource", Err(reason), ReplayOpRef::CopyTexture(&one));
                     return copied;
                 }
             }

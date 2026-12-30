@@ -457,10 +457,9 @@ fn clear_state_preserves_recorded_work_and_resubmission_through_queue() {
         assert!(rec.graphics_pso.is_none());
         assert!(rec.descriptor_heaps.is_empty());
         let end_pass_ops = rec
-            .segments
+            .replay_log
             .iter()
-            .flat_map(|s| s.replay_ops.iter())
-            .filter(|op| matches!(op, ReplayOp::EndRenderPass))
+            .filter(|op| matches!(op, ReplayOpRef::EndRenderPass))
             .count();
         assert_eq!(
             end_pass_ops, 1,
@@ -486,25 +485,24 @@ fn clear_state_preserves_recorded_work_and_resubmission_through_queue() {
     }
     {
         let rec = cl.state.recording.lock().unwrap();
-        let all_ops: Vec<&ReplayOp> = rec.segments.iter().flat_map(|s| &s.replay_ops).collect();
         assert_eq!(
-            all_ops
+            rec.replay_log
                 .iter()
-                .filter(|op| matches!(op, ReplayOp::BeginRenderPass { .. }))
+                .filter(|op| matches!(op, ReplayOpRef::BeginRenderPass { .. }))
                 .count(),
             2
         );
         assert_eq!(
-            all_ops
+            rec.replay_log
                 .iter()
-                .filter(|op| matches!(op, ReplayOp::EndRenderPass))
+                .filter(|op| matches!(op, ReplayOpRef::EndRenderPass))
                 .count(),
             2
         );
         assert_eq!(
-            all_ops
+            rec.replay_log
                 .iter()
-                .filter(|op| matches!(op, ReplayOp::Draw(_)))
+                .filter(|op| matches!(op, ReplayOpRef::Draw(_)))
                 .count(),
             2
         );

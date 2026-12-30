@@ -356,16 +356,14 @@ impl Recording {
         else {
             return;
         };
-        let (segments, in_pass) = (&self.segments, self.in_pass);
-        self.skips.add(recorded.row, || {
-            let ops = || segments.iter().flat_map(|s| s.replay_ops.iter());
-            ListPosition {
-                passes: ops()
-                    .filter(|op| matches!(op, super::ReplayOp::BeginRenderPass { .. }))
-                    .count() as u32,
-                in_pass,
-                op: ops().count(),
-            }
+        let (replay_log, in_pass) = (&self.replay_log, self.in_pass);
+        self.skips.add(recorded.row, || ListPosition {
+            passes: replay_log
+                .iter()
+                .filter(|op| matches!(op, super::ReplayOpRef::BeginRenderPass { .. }))
+                .count() as u32,
+            in_pass,
+            op: replay_log.len(),
         });
         if recorded.wants_details {
             let call = call.describe(&*list.host);

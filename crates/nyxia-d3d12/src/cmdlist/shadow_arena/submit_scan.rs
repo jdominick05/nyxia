@@ -21,7 +21,7 @@ use super::extent_diag::ExtentSource;
 use super::owner::ShadowArenaOwner;
 use super::ownership::RangeClassification;
 use crate::cmdlist::ID3D12GraphicsCommandList;
-use crate::cmdlist::recording::ReplayOp;
+use crate::cmdlist::ReplayOpRef;
 use crate::rt_control::DiagPsbUmaMode;
 use crate::trace::ShadowSubmitScanCounts;
 
@@ -416,35 +416,31 @@ fn list_touches(list: &ID3D12GraphicsCommandList, spans: &[PromotedSpan]) -> boo
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    rec.segments
-        .iter()
-        .flat_map(|segment| &segment.replay_ops)
-        .any(|op| match op {
-            ReplayOp::SetVaTableRootConstants { .. } => true,
-            ReplayOp::SetRootDescriptor(d) | ReplayOp::SetMutatingRootDescriptor(d) => {
-                address(d.address, d.size)
-            }
-            ReplayOp::CopyBuffer(c) => {
-                buffer(c.src.buffer, c.src.offset, c.src.size)
-                    || buffer(c.dst_buffer, c.dst_offset, c.src.size)
-            }
-            ReplayOp::CopyBufferToTexture(c) | ReplayOp::CopyTextureToBuffer(c) => {
-                buffer(c.buffer, c.buffer_offset, texel_span(c))
-            }
-            ReplayOp::FillBuffer(f) => buffer(f.buffer, f.offset, f.size),
-            ReplayOp::SetVertexBuffers { views, .. } => {
-                views.iter().any(|v| buffer(v.buffer, v.offset, v.size))
-            }
-            ReplayOp::SetIndexBuffer(v) => buffer(v.buffer, v.offset, v.size),
-            ReplayOp::DispatchIndirect(a) => address(*a, 12),
-            ReplayOp::DispatchIndirectEx(args)
-            | ReplayOp::DrawIndirect(args)
-            | ReplayOp::DrawIndexedIndirect(args)
-            | ReplayOp::DrawMeshTasksIndirect(args) => {
-                let span =
-                    u64::from(args.count.max(1)).saturating_mul(u64::from(args.stride.max(20)));
-                address(args.address, span) || args.count_address.is_some_and(|a| address(a, 4))
-            }
-            _ => false,
-        })
+    rec.replay_log.iter().any(|op| match op {
+        ReplayOpRef::SetVaTableRootConstants { .. } => true,
+        ReplayOpRef::SetRootDescriptor(d) | ReplayOpRef::SetMutatingRootDescriptor(d) => {
+            address(d.address, d.size)
+        }
+        ReplayOpRef::CopyBuffer(c) => {
+            buffer(c.src.buffer, c.src.offset, c.src.size)
+                || buffer(c.dst_buffer, c.dst_offset, c.src.size)
+        }
+        ReplayOpRef::CopyBufferToTexture(c) | ReplayOpRef::CopyTextureToBuffer(c) => {
+            buffer(c.buffer, c.buffer_offset, texel_span(c))
+        }
+        ReplayOpRef::FillBuffer(f) => buffer(f.buffer, f.offset, f.size),
+        ReplayOpRef::SetVertexBuffers { views, .. } => {
+            views.iter().any(|v| buffer(v.buffer, v.offset, v.size))
+        }
+        ReplayOpRef::SetIndexBuffer(v) => buffer(v.buffer, v.offset, v.size),
+        ReplayOpRef::DispatchIndirect(a) => address(a, 12),
+        ReplayOpRef::DispatchIndirectEx(args)
+        | ReplayOpRef::DrawIndirect(args)
+        | ReplayOpRef::DrawIndexedIndirect(args)
+        | ReplayOpRef::DrawMeshTasksIndirect(args) => {
+            let span = u64::from(args.count.max(1)).saturating_mul(u64::from(args.stride.max(20)));
+            address(args.address, span) || args.count_address.is_some_and(|a| address(a, 4))
+        }
+        _ => false,
+    })
 }

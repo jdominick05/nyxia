@@ -19,7 +19,7 @@ use super::super::barriers::{
     mark_dual_plane_dirty, mark_dual_range_dirty, sync_dual_plane_storage_to_depth,
     sync_dual_range_storage_to_depth,
 };
-use super::super::recording::ReplayOp;
+use super::super::recording::ReplayOpRef;
 use super::super::roots::ffi_array;
 use super::rects::{clip_d3d12_rects, rects_cover_whole_view};
 use crate::trace::{CopyPath, record_copy_path};
@@ -301,14 +301,14 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_clear_depth_stencil_view(
             }
             let r = obj.state.host.begin_render_pass(cmd, &desc);
             if r.is_ok() {
-                rec.push_replay_op(ReplayOp::BeginRenderPass {
-                    colors: Vec::new(),
+                rec.push_replay_op(ReplayOpRef::BeginRenderPass {
+                    colors: &[],
                     depth: Some(depth_att),
                     area,
                 });
                 let end_r = obj.state.host.end_render_pass(cmd);
                 if end_r.is_ok() {
-                    rec.push_replay_op(ReplayOp::EndRenderPass);
+                    rec.push_replay_op(ReplayOpRef::EndRenderPass);
                     any_ok = true;
                 } else {
                     if let Err(e) = &end_r {
@@ -343,7 +343,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_clear_depth_stencil_view(
             let s = clear_s_req.then_some(stencil);
             (
                 obj.state.host.clear_depth_stencil_planes(cmd, view, d, s),
-                ReplayOp::ClearDepthStencilPlanes {
+                ReplayOpRef::ClearDepthStencilPlanes {
                     view,
                     depth: d,
                     stencil: s,
@@ -354,7 +354,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_clear_depth_stencil_view(
                 obj.state
                     .host
                     .clear_depth_stencil(cmd, view, depth, stencil),
-                ReplayOp::ClearDepthStencil {
+                ReplayOpRef::ClearDepthStencil {
                     view,
                     depth,
                     stencil,
@@ -557,14 +557,14 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_clear_render_target_view(
             let desc = RenderPassDesc::color(&colors).in_area(area);
             let r = obj.state.host.begin_render_pass(cmd, &desc);
             if r.is_ok() {
-                rec.push_replay_op(ReplayOp::BeginRenderPass {
-                    colors: vec![att],
+                rec.push_replay_op(ReplayOpRef::BeginRenderPass {
+                    colors: &colors,
                     depth: None,
                     area: Some(area),
                 });
                 let end_r = obj.state.host.end_render_pass(cmd);
                 if end_r.is_ok() {
-                    rec.push_replay_op(ReplayOp::EndRenderPass);
+                    rec.push_replay_op(ReplayOpRef::EndRenderPass);
                 } else {
                     if let Err(e) = &end_r {
                         crate::trace::trace_cmdlist_rt_rejected(
@@ -623,7 +623,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_clear_render_target_view(
     let r = obj.state.host.clear_render_target(cmd, view, color);
     match &r {
         Ok(()) => {
-            rec.push_replay_op(ReplayOp::ClearRenderTarget { view, color });
+            rec.push_replay_op(ReplayOpRef::ClearRenderTarget { view, color });
             crate::trace::record_render_target_clear();
             crate::trace::trace_cmdlist_rt_event(
                 "ClearRenderTargetView",
