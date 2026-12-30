@@ -691,7 +691,7 @@ pub(super) fn current_host_module_bounds() -> (usize, usize) {
 /// `2..N` never walk the stack. Returns `0` on non-Windows targets or when capture fails.
 #[cfg(windows)]
 #[inline(never)]
-pub(super) fn capture_caller_address() -> usize {
+pub(crate) fn capture_caller_address() -> usize {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn RtlCaptureStackBackTrace(
@@ -726,7 +726,7 @@ pub(super) fn capture_caller_address() -> usize {
 /// Cross-platform fallback returning `0` on non-Windows targets.
 #[cfg(not(windows))]
 #[inline(never)]
-pub(super) fn capture_caller_address() -> usize {
+pub(crate) fn capture_caller_address() -> usize {
     0
 }
 
