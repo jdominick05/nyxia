@@ -33,6 +33,7 @@ use super::{
     refused_by_closed_session,
 };
 
+mod concurrency;
 mod mocks;
 use mocks::{CountingMockHost, TrackingHostEvent, TrackingMockHost};
 
