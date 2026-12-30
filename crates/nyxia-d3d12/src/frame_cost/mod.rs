@@ -15,13 +15,16 @@ mod faults;
 pub mod gpu;
 #[cfg(test)]
 mod tests;
+mod totals;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
+
+use totals::CachePadded;
 
 /// Environment variable setting the slow-frame limit in milliseconds (`0` turns accounting off).
 pub const SLOW_FRAME_MS_ENV: &str = "NYXIA_SLOW_FRAME_MS";
@@ -123,13 +126,25 @@ impl Category {
         )
     }
 
-    /// Querying a thread's cycle count costs a few hundred nanoseconds, too much for every draw
-    /// and every guest sleep. Recording is all CPU, so its wall time stands in for its cycles;
-    /// guest waits and sleeps are all off the CPU.
+    /// How a scope's CPU cycles are accounted on the presenting thread (for `guest_cpu_ms`).
+    ///
+    /// Querying a thread's cycle count costs a few hundred nanoseconds, and non-presenting
+    /// threads never compute `guest_cpu_ms`, so only the presenting thread asks the cycle clock
+    /// and only for [`Clock::Measured`] categories whose own time can block or mix CPU and
+    /// waiting, as uploads, resets and driver calls do. Pure-CPU categories use
+    /// [`Clock::AllCpu`] (own wall time stands in for cycles); pure sleep, condvar, and mutex
+    /// waits use [`Clock::OffCpu`] (zero own cycles, preserving any nested child cycles).
     const fn clock(self) -> Clock {
         match self {
-            Category::Record => Clock::AllCpu,
-            Category::GuestWaitGpu | Category::GuestWait | Category::GuestSleep => Clock::OffCpu,
+            Category::Record | Category::TexturePinScan | Category::TextureDetile => Clock::AllCpu,
+            Category::GuestWaitGpu
+            | Category::GuestWait
+            | Category::GuestSleep
+            | Category::Pacing
+            | Category::PipelineWait
+            | Category::TranslateWait
+            | Category::PresentLock
+            | Category::TextureSubmitWait => Clock::OffCpu,
             _ => Clock::Measured,
         }
     }
@@ -177,43 +192,79 @@ enum Clock {
     OffCpu,
 }
 
-/// The cycle count a scope of `category` starts or ends at (`0` when it is not measured).
-fn cycles_at(category: Category) -> u64 {
-    if category.clock() == Clock::Measured {
-        cpu_clock::thread_cycles()
-    } else {
-        0
-    }
-}
-
 /// CPU cycles `open` used up to `now`, nested scopes included: they were `child_ns` long and
-/// used `child_cycles`. An estimate covers only the scope's own time, so a wait nested in
-/// recording is not counted as CPU.
+/// used `child_cycles`. An estimate covers only the scope's own time, so a wait nested in CPU
+/// work is not counted as CPU.
 fn cycles_used(open: &Open, end: u64, elapsed_ns: u64, child_ns: u64, child_cycles: u64) -> u64 {
     match open.category.clock() {
-        Clock::Measured => end.saturating_sub(open.cycles),
+        Clock::Measured => {
+            if open.measured {
+                end.saturating_sub(open.cycles)
+            } else {
+                child_cycles
+            }
+        }
         Clock::AllCpu => {
             let own = elapsed_ns.saturating_sub(child_ns) as f64;
             child_cycles.saturating_add((own * cpu_clock::cycles_per_ms() / 1e6) as u64)
         }
-        Clock::OffCpu => 0,
+        Clock::OffCpu => child_cycles,
     }
 }
 
-static ENABLED: AtomicBool = AtomicBool::new(false);
-static LIMIT_MS: AtomicU64 = AtomicU64::new(DEFAULT_SLOW_FRAME_MS);
-static GPU_TIMING: AtomicBool = AtomicBool::new(false);
-static BREAKDOWN: AtomicU8 = AtomicU8::new(Breakdown::Off as u8);
-static DEVICE_LOST: AtomicBool = AtomicBool::new(false);
-static OTHER_NS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
-static SHADOW_BYTES_HASHED: AtomicU64 = AtomicU64::new(0);
-static DESCRIPTOR: DescriptorCounters = DescriptorCounters::new();
-static UPLOAD: UploadCounters = UploadCounters::new();
-static SUBMITS: AtomicU64 = AtomicU64::new(0);
-static LISTS_CREATED: AtomicU64 = AtomicU64::new(0);
-static LISTS_REBEGUN: AtomicU64 = AtomicU64::new(0);
-static FRAME_INDEX: AtomicU64 = AtomicU64::new(0);
-static THREAD_IDS: AtomicU64 = AtomicU64::new(1);
+/// Read-mostly control flags kept on their own 128-byte cache line so counter writes on other
+/// threads never invalidate the line loaded on every [`scope`] entry.
+#[repr(align(128))]
+struct Control {
+    enabled: AtomicBool,
+    limit_ms: AtomicU64,
+    gpu_timing: AtomicBool,
+    breakdown: AtomicU8,
+    device_lost: AtomicBool,
+    /// [`ThreadState::id`] of the presenting thread (`0` until the first present). Only this
+    /// thread computes `guest_cpu_ms`, so only it queries the thread cycle clock inside scopes.
+    present_thread: AtomicU64,
+}
+
+static CONTROL: Control = Control {
+    enabled: AtomicBool::new(false),
+    limit_ms: AtomicU64::new(DEFAULT_SLOW_FRAME_MS),
+    gpu_timing: AtomicBool::new(false),
+    breakdown: AtomicU8::new(Breakdown::Off as u8),
+    device_lost: AtomicBool::new(false),
+    present_thread: AtomicU64::new(0),
+};
+
+static FRAME_INDEX: CachePadded<AtomicU64> = CachePadded::new(AtomicU64::new(0));
+static THREAD_IDS: CachePadded<AtomicU64> = CachePadded::new(AtomicU64::new(1));
+
+#[inline]
+fn is_presenting_thread(thread_id: u64) -> bool {
+    CONTROL.present_thread.load(Ordering::Relaxed) == thread_id
+}
+
+#[cfg(test)]
+thread_local! {
+    static WALL_CLOCK_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static THREAD_INITIALIZED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn wall_clock_calls() -> u64 {
+    WALL_CLOCK_CALLS.get()
+}
+
+#[cfg(test)]
+fn thread_state_initialized() -> bool {
+    THREAD_INITIALIZED.get()
+}
+
+#[inline]
+fn wall_clock_now() -> Instant {
+    #[cfg(test)]
+    WALL_CLOCK_CALLS.set(WALL_CLOCK_CALLS.get() + 1);
+    Instant::now()
+}
 
 type ContextProbe = Box<dyn Fn() -> String + Send + Sync>;
 
@@ -231,6 +282,7 @@ struct Open {
     category: Category,
     start: Instant,
     cycles: u64,
+    measured: bool,
     child_ns: u64,
     child_cycles: u64,
 }
@@ -240,47 +292,131 @@ struct ThreadState {
     background: bool,
     stack: Vec<Open>,
     ns: [u64; COUNT],
-    cycles: [u64; COUNT],
+    scoped_cycles: u64,
     /// GPU wait time by the category that waited.
     waits_ns: HashMap<&'static str, u64>,
     longest_wait: Option<(u64, &'static str, &'static str, u64)>,
     queue: &'static str,
     /// Cycle count at the last frame this thread closed.
     frame_cycles: u64,
-    /// What this thread had added to `OTHER_NS` at its last closed frame.
+    /// What this thread had published to its [`totals::ThreadTotals`] at its last closed frame.
     published_ns: [u64; COUNT],
-    total_published_ns: [u64; COUNT],
+    /// Per-thread 128-byte-aligned monotonic totals shared with frame readers.
+    totals: Option<Arc<totals::ThreadTotals>>,
+}
+
+impl Drop for ThreadState {
+    fn drop(&mut self) {
+        if let Some(slot) = self.totals.take() {
+            totals::retire(slot);
+        }
+    }
 }
 
 impl ThreadState {
     fn new() -> Self {
+        #[cfg(test)]
+        THREAD_INITIALIZED.set(true);
         Self {
             id: THREAD_IDS.fetch_add(1, Ordering::Relaxed),
             background: false,
             stack: Vec::with_capacity(8),
             ns: [0; COUNT],
-            cycles: [0; COUNT],
+            scoped_cycles: 0,
             waits_ns: HashMap::new(),
             longest_wait: None,
             queue: "-",
-            frame_cycles: cpu_clock::thread_cycles(),
+            frame_cycles: 0,
             published_ns: [0; COUNT],
-            total_published_ns: [0; COUNT],
+            totals: None,
         }
     }
 
+    #[inline]
+    fn ensure_totals(&mut self) -> &totals::ThreadTotals {
+        &**self.totals.get_or_insert_with(totals::register)
+    }
+
+    fn published_other_ns(&self) -> [u64; COUNT] {
+        self.totals
+            .as_deref()
+            .map_or([0; COUNT], totals::ThreadTotals::other_ns_snapshot)
+    }
+
     fn credit(&mut self, category: Category, ns: u64, cycles: u64) {
-        let i = category as usize;
-        self.ns[i] = self.ns[i].saturating_add(ns);
-        self.cycles[i] = self.cycles[i].saturating_add(cycles);
-        if !self.background && !category.is_idle() {
-            OTHER_NS[i].fetch_add(ns, Ordering::Relaxed);
-            self.total_published_ns[i] = self.total_published_ns[i].saturating_add(ns);
+        if ns > 0 {
+            let i = category as usize;
+            self.ns[i] = self.ns[i].saturating_add(ns);
+            if !self.background && !category.is_idle() {
+                self.ensure_totals().add_other_ns(i, ns);
+            }
+        }
+        if cycles > 0 {
+            self.scoped_cycles = self.scoped_cycles.saturating_add(cycles);
+        }
+    }
+
+    fn push_scope(&mut self, category: Category, now: Instant) {
+        // A wait or submit a diagnostic causes is the diagnostic's cost.
+        let parent = self.stack.last().map(|o| o.category);
+        let category = match parent {
+            Some(p)
+                if p.is_diagnostic()
+                    && matches!(category, Category::GpuWait | Category::VkSubmit) =>
+            {
+                p
+            }
+            _ => category,
+        };
+        let measured = category.clock() == Clock::Measured && is_presenting_thread(self.id);
+        let cycles = if measured {
+            cpu_clock::thread_cycles()
+        } else {
+            0
+        };
+        self.stack.push(Open {
+            category,
+            start: now,
+            cycles,
+            measured,
+            child_ns: 0,
+            child_cycles: 0,
+        });
+    }
+
+    fn pop_scope(&mut self, now: Instant) {
+        let Some(open) = self.stack.pop() else {
+            return;
+        };
+        let elapsed = nanos(now.saturating_duration_since(open.start));
+        let own_ns = elapsed.saturating_sub(open.child_ns);
+        if is_presenting_thread(self.id) {
+            let end = if open.measured {
+                cpu_clock::thread_cycles()
+            } else {
+                0
+            };
+            let used = cycles_used(&open, end, elapsed, open.child_ns, open.child_cycles);
+            self.credit(
+                open.category,
+                own_ns,
+                used.saturating_sub(open.child_cycles),
+            );
+            if let Some(parent) = self.stack.last_mut() {
+                parent.child_ns = parent.child_ns.saturating_add(elapsed);
+                parent.child_cycles = parent.child_cycles.saturating_add(used);
+            }
+        } else {
+            self.credit(open.category, own_ns, 0);
+            if let Some(parent) = self.stack.last_mut() {
+                parent.child_ns = parent.child_ns.saturating_add(elapsed);
+            }
         }
     }
 
     /// Credit the time of every open scope so far and restart them, so a frame boundary inside a
-    /// scope splits its time correctly.
+    /// scope splits its time correctly. Always called from [`Session::close`] on the presenting
+    /// thread.
     fn checkpoint(&mut self, now: Instant, cycles: u64) {
         let mut inner_ns = 0u64;
         let mut inner_cycles = 0u64;
@@ -297,14 +433,12 @@ impl ThreadState {
             );
             inner_ns = elapsed;
             inner_cycles = used;
+            let measured = open.category.clock() == Clock::Measured;
             self.stack[i] = Open {
                 category: open.category,
                 start: now,
-                cycles: if open.category.clock() == Clock::Measured {
-                    cycles
-                } else {
-                    0
-                },
+                cycles: if measured { cycles } else { 0 },
+                measured,
                 child_ns: 0,
                 child_cycles: 0,
             };
@@ -333,11 +467,17 @@ pub fn configure(limit_ms: u64, gpu_timing: bool) {
         // Calibrate now rather than inside the first slow frame.
         let _ = cpu_clock::cycles_per_ms();
         faults::start();
-        LIMIT_MS.store(limit_ms, Ordering::Release);
+        CONTROL.limit_ms.store(limit_ms, Ordering::Release);
+    } else {
+        CONTROL.present_thread.store(0, Ordering::Relaxed);
     }
-    GPU_TIMING.store(gpu_timing && limit_ms != 0, Ordering::Release);
-    BREAKDOWN.store(Breakdown::Off as u8, Ordering::Release);
-    ENABLED.store(limit_ms != 0, Ordering::Release);
+    CONTROL
+        .gpu_timing
+        .store(gpu_timing && limit_ms != 0, Ordering::Release);
+    CONTROL
+        .breakdown
+        .store(Breakdown::Off as u8, Ordering::Release);
+    CONTROL.enabled.store(limit_ms != 0, Ordering::Release);
 }
 
 /// What the GPU lines hold beyond dispatches and passes.
@@ -353,11 +493,13 @@ pub enum Breakdown {
 
 /// Set the breakdown; [`configure`] turns it off. Needs accounting on.
 pub fn set_gpu_breakdown(breakdown: Breakdown) {
-    if breakdown != Breakdown::Off && ENABLED.load(Ordering::Acquire) {
-        GPU_TIMING.store(true, Ordering::Release);
-        BREAKDOWN.store(breakdown as u8, Ordering::Release);
+    if breakdown != Breakdown::Off && CONTROL.enabled.load(Ordering::Acquire) {
+        CONTROL.gpu_timing.store(true, Ordering::Release);
+        CONTROL.breakdown.store(breakdown as u8, Ordering::Release);
     } else {
-        BREAKDOWN.store(Breakdown::Off as u8, Ordering::Release);
+        CONTROL
+            .breakdown
+            .store(Breakdown::Off as u8, Ordering::Release);
     }
 }
 
@@ -367,7 +509,7 @@ pub fn gpu_breakdown() -> Breakdown {
     if !gpu_timing_enabled() {
         return Breakdown::Off;
     }
-    match BREAKDOWN.load(Ordering::Relaxed) {
+    match CONTROL.breakdown.load(Ordering::Relaxed) {
         x if x == Breakdown::Alternate as u8 => Breakdown::Alternate,
         x if x == Breakdown::All as u8 => Breakdown::All,
         _ => Breakdown::Off,
@@ -409,14 +551,14 @@ fn parse_config(limit: Option<&str>, gpu: Option<&str>) -> (u64, bool) {
 #[inline]
 #[must_use]
 pub fn enabled() -> bool {
-    ENABLED.load(Ordering::Relaxed) && counts_this_thread()
+    CONTROL.enabled.load(Ordering::Relaxed) && counts_this_thread()
 }
 
 /// Whether GPU timing is on.
 #[inline]
 #[must_use]
 pub fn gpu_timing_enabled() -> bool {
-    GPU_TIMING.load(Ordering::Relaxed) && counts_this_thread()
+    CONTROL.gpu_timing.load(Ordering::Relaxed) && counts_this_thread()
 }
 
 #[cfg(not(test))]
@@ -455,53 +597,26 @@ pub fn scope(category: Category) -> Scope {
     if !enabled() {
         return Scope { active: false };
     }
-    let active = with_thread(|state| {
-        // A wait or submit a diagnostic causes is the diagnostic's cost.
-        let parent = state.stack.last().map(|o| o.category);
-        let category = match parent {
-            Some(p)
-                if p.is_diagnostic()
-                    && matches!(category, Category::GpuWait | Category::VkSubmit) =>
-            {
-                p
-            }
-            _ => category,
-        };
-        state.stack.push(Open {
-            category,
-            start: Instant::now(),
-            cycles: cycles_at(category),
-            child_ns: 0,
-            child_cycles: 0,
-        });
-    })
-    .is_some();
+    enter_scope(category)
+}
+
+fn enter_scope(category: Category) -> Scope {
+    let now = wall_clock_now();
+    let active = with_thread(|state| state.push_scope(category, now)).is_some();
     Scope { active }
 }
 
+fn exit_scope() {
+    let now = wall_clock_now();
+    with_thread(|state| state.pop_scope(now));
+}
+
 impl Drop for Scope {
+    #[inline]
     fn drop(&mut self) {
-        if !self.active {
-            return;
+        if self.active {
+            exit_scope();
         }
-        let now = Instant::now();
-        with_thread(|state| {
-            let Some(open) = state.stack.pop() else {
-                return;
-            };
-            let elapsed = nanos(now.saturating_duration_since(open.start));
-            let end = cycles_at(open.category);
-            let used = cycles_used(&open, end, elapsed, open.child_ns, open.child_cycles);
-            state.credit(
-                open.category,
-                elapsed.saturating_sub(open.child_ns),
-                used.saturating_sub(open.child_cycles),
-            );
-            if let Some(parent) = state.stack.last_mut() {
-                parent.child_ns = parent.child_ns.saturating_add(elapsed);
-                parent.child_cycles = parent.child_cycles.saturating_add(used);
-            }
-        });
     }
 }
 
@@ -511,41 +626,60 @@ pub struct WaitScope {
     start: Option<Instant>,
     waiter: &'static str,
     value: u64,
-    _scope: Scope,
 }
 
 /// Charge a blocking host wait for timeline `value` (`0` for a full idle).
+#[inline]
 pub fn gpu_wait(value: u64) -> WaitScope {
     if !enabled() {
         return WaitScope {
             start: None,
             waiter: "",
-            value,
-            _scope: Scope { active: false },
+            value: 0,
         };
     }
-    let waiter = with_thread(|s| s.stack.last().map_or("unscoped", |o| o.category.name()))
-        .unwrap_or("unscoped");
-    WaitScope {
-        start: Some(Instant::now()),
-        waiter,
-        value,
-        _scope: scope(Category::GpuWait),
+    enter_gpu_wait(value)
+}
+
+fn enter_gpu_wait(value: u64) -> WaitScope {
+    let now = wall_clock_now();
+    let waiter = with_thread(|state| {
+        let waiter = state.stack.last().map_or("unscoped", |o| o.category.name());
+        state.push_scope(Category::GpuWait, now);
+        waiter
+    });
+    match waiter {
+        Some(waiter) => WaitScope {
+            start: Some(now),
+            waiter,
+            value,
+        },
+        None => WaitScope {
+            start: None,
+            waiter: "",
+            value: 0,
+        },
     }
 }
 
+fn exit_gpu_wait(start: Instant, waiter: &'static str, value: u64) {
+    let now = wall_clock_now();
+    with_thread(|state| {
+        let ns = nanos(now.saturating_duration_since(start));
+        *state.waits_ns.entry(waiter).or_default() += ns;
+        if state.longest_wait.is_none_or(|(max, ..)| ns > max) {
+            state.longest_wait = Some((ns, waiter, state.queue, value));
+        }
+        state.pop_scope(now);
+    });
+}
+
 impl Drop for WaitScope {
+    #[inline]
     fn drop(&mut self) {
-        let Some(start) = self.start else {
-            return;
-        };
-        let ns = nanos(start.elapsed());
-        with_thread(|state| {
-            *state.waits_ns.entry(self.waiter).or_default() += ns;
-            if state.longest_wait.is_none_or(|(max, ..)| ns > max) {
-                state.longest_wait = Some((ns, self.waiter, state.queue, self.value));
-            }
-        });
+        if let Some(start) = self.start {
+            exit_gpu_wait(start, self.waiter, self.value);
+        }
     }
 }
 
@@ -558,11 +692,17 @@ fn readback_reason() -> &'static Mutex<Option<&'static str>> {
 ///
 /// The reason is kept per process, not per presenter: with several title windows a frame line can
 /// name the reason another window had.
+#[inline]
 pub(crate) fn readback(reason: &'static str) -> Scope {
-    if enabled() {
-        *lock(readback_reason()) = Some(reason);
+    if !enabled() {
+        return Scope { active: false };
     }
-    scope(Category::Readback)
+    enter_readback(reason)
+}
+
+fn enter_readback(reason: &'static str) -> Scope {
+    *lock(readback_reason()) = Some(reason);
+    enter_scope(Category::Readback)
 }
 
 /// Frames read back for one reason.
@@ -579,17 +719,27 @@ pub struct ReadbackTotal {
 pub struct QueueLabel(Option<&'static str>);
 
 /// Label this thread's submissions with `queue`.
+#[inline]
 pub fn queue_label(queue: &'static str) -> QueueLabel {
     if !enabled() {
         return QueueLabel(None);
     }
+    enter_queue_label(queue)
+}
+
+fn enter_queue_label(queue: &'static str) -> QueueLabel {
     QueueLabel(with_thread(|s| std::mem::replace(&mut s.queue, queue)))
 }
 
+fn exit_queue_label(previous: &'static str) {
+    with_thread(|s| s.queue = previous);
+}
+
 impl Drop for QueueLabel {
+    #[inline]
     fn drop(&mut self) {
         if let Some(previous) = self.0 {
-            with_thread(|s| s.queue = previous);
+            exit_queue_label(previous);
         }
     }
 }
@@ -619,10 +769,15 @@ pub fn note_fence_event(handle: u64) {
 }
 
 /// A guest thread is about to block on `handles` (none for a sleep).
+#[inline]
 pub fn guest_wait(handles: &[u64]) -> Scope {
     if !enabled() {
         return Scope { active: false };
     }
+    enter_guest_wait(handles)
+}
+
+fn enter_guest_wait(handles: &[u64]) -> Scope {
     let category = if handles.is_empty() {
         Category::GuestSleep
     } else {
@@ -633,7 +788,7 @@ pub fn guest_wait(handles: &[u64]) -> Scope {
             Category::GuestWait
         }
     };
-    scope(category)
+    enter_scope(category)
 }
 
 /// What descriptor slot scans did, on every thread.
@@ -689,79 +844,6 @@ pub(crate) struct DescriptorMirrorCost {
     pub(crate) host: Duration,
 }
 
-struct DescriptorCounters {
-    submissions: AtomicU64,
-    slots: AtomicU64,
-    changed_blocks: AtomicU64,
-    mirrored_slots: AtomicU64,
-    cleared_slots: AtomicU64,
-    left_slots: AtomicU64,
-    wall_ns: AtomicU64,
-    /// CPU time of the measured scans, in cycles.
-    cycles: AtomicU64,
-    /// Wall time of the scans whose CPU time was not measured.
-    unmeasured_ns: AtomicU64,
-    host_writes: AtomicU64,
-    lock_ns: AtomicU64,
-    resolve_ns: AtomicU64,
-    commit_ns: AtomicU64,
-    host_ns: AtomicU64,
-    heapless_submissions: AtomicU64,
-    off_submit_syncs: AtomicU64,
-    off_submit_slots: AtomicU64,
-    off_submit_ns: AtomicU64,
-}
-
-impl DescriptorCounters {
-    const fn new() -> Self {
-        Self {
-            submissions: AtomicU64::new(0),
-            slots: AtomicU64::new(0),
-            changed_blocks: AtomicU64::new(0),
-            mirrored_slots: AtomicU64::new(0),
-            cleared_slots: AtomicU64::new(0),
-            left_slots: AtomicU64::new(0),
-            wall_ns: AtomicU64::new(0),
-            cycles: AtomicU64::new(0),
-            unmeasured_ns: AtomicU64::new(0),
-            host_writes: AtomicU64::new(0),
-            lock_ns: AtomicU64::new(0),
-            resolve_ns: AtomicU64::new(0),
-            commit_ns: AtomicU64::new(0),
-            host_ns: AtomicU64::new(0),
-            heapless_submissions: AtomicU64::new(0),
-            off_submit_syncs: AtomicU64::new(0),
-            off_submit_slots: AtomicU64::new(0),
-            off_submit_ns: AtomicU64::new(0),
-        }
-    }
-
-    /// The counters since the session began, unconverted.
-    fn read(&self) -> [u64; 18] {
-        [
-            &self.submissions,
-            &self.slots,
-            &self.changed_blocks,
-            &self.mirrored_slots,
-            &self.cleared_slots,
-            &self.left_slots,
-            &self.wall_ns,
-            &self.cycles,
-            &self.unmeasured_ns,
-            &self.host_writes,
-            &self.lock_ns,
-            &self.resolve_ns,
-            &self.commit_ns,
-            &self.host_ns,
-            &self.heapless_submissions,
-            &self.off_submit_syncs,
-            &self.off_submit_slots,
-            &self.off_submit_ns,
-        ]
-        .map(|counter| counter.load(Ordering::Relaxed))
-    }
-}
-
 /// What texture uploads copied and how long they took.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct UploadCopies {
@@ -781,49 +863,56 @@ pub struct UploadCopies {
     pub stage_ms: f64,
 }
 
-struct UploadCounters {
-    snapshot_bytes: AtomicU64,
-    staged_bytes: AtomicU64,
-    baseline_bytes: AtomicU64,
-    fresh_buffers: AtomicU64,
-    scan_us: AtomicU64,
-    prepare_us: AtomicU64,
-    stage_us: AtomicU64,
-    /// Spare buffer bytes held now, on every device; kept while accounting is off too.
-    spare_bytes: AtomicI64,
-}
-
-impl UploadCounters {
-    const fn new() -> Self {
-        Self {
-            snapshot_bytes: AtomicU64::new(0),
-            staged_bytes: AtomicU64::new(0),
-            baseline_bytes: AtomicU64::new(0),
-            fresh_buffers: AtomicU64::new(0),
-            scan_us: AtomicU64::new(0),
-            prepare_us: AtomicU64::new(0),
-            stage_us: AtomicU64::new(0),
-            spare_bytes: AtomicI64::new(0),
+fn add_descriptor_entries<const N: usize>(entries: [(usize, u64); N]) {
+    if entries.iter().all(|&(_, delta)| delta == 0) {
+        return;
+    }
+    if with_thread(|state| {
+        let slot = state.ensure_totals();
+        for (index, delta) in entries {
+            slot.add_descriptor(index, delta);
+        }
+    })
+    .is_none()
+    {
+        for (index, delta) in entries {
+            totals::add_descriptor_fallback(index, delta);
         }
     }
+}
 
-    /// The counters since the process began, unconverted.
-    fn read(&self) -> [u64; 7] {
-        [
-            &self.snapshot_bytes,
-            &self.staged_bytes,
-            &self.baseline_bytes,
-            &self.fresh_buffers,
-            &self.scan_us,
-            &self.prepare_us,
-            &self.stage_us,
-        ]
-        .map(|counter| counter.load(Ordering::Relaxed))
+fn add_upload_entries<const N: usize>(entries: [(usize, u64); N]) {
+    if entries.iter().all(|&(_, delta)| delta == 0) {
+        return;
+    }
+    if with_thread(|state| {
+        let slot = state.ensure_totals();
+        for (index, delta) in entries {
+            slot.add_upload(index, delta);
+        }
+    })
+    .is_none()
+    {
+        for (index, delta) in entries {
+            totals::add_upload_fallback(index, delta);
+        }
+    }
+}
+
+fn add_misc_entry(index: usize, delta: u64) {
+    if delta == 0 {
+        return;
+    }
+    if with_thread(|state| state.ensure_totals().add_misc(index, delta)).is_none() {
+        totals::add_misc_fallback(index, delta);
     }
 }
 
 /// `now - seen` in reported units.
-fn descriptor_scans(now: [u64; 18], seen: [u64; 18]) -> DescriptorScans {
+fn descriptor_scans(
+    now: [u64; totals::DESCRIPTOR_COUNT],
+    seen: [u64; totals::DESCRIPTOR_COUNT],
+) -> DescriptorScans {
     let [
         submissions,
         slots,
@@ -872,8 +961,7 @@ fn descriptor_scans(now: [u64; 18], seen: [u64; 18]) -> DescriptorScans {
 
 /// Count time a scan waited for a heap's `last_synced`.
 pub(crate) fn add_descriptor_lock_wait(waited: Duration) {
-    let ns = u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX);
-    DESCRIPTOR.lock_ns.fetch_add(ns, Ordering::Relaxed);
+    add_descriptor_entries([(totals::desc::LOCK_NS, nanos(waited))]);
 }
 
 thread_local! {
@@ -882,21 +970,36 @@ thread_local! {
 
 /// A descriptor sync that no submission asked for, counted apart until this drops.
 #[must_use]
-pub(crate) struct OffSubmitSync(Option<std::time::Instant>);
+pub(crate) struct OffSubmitSync(Option<Instant>);
 
+#[inline]
 pub(crate) fn off_submit_sync() -> OffSubmitSync {
-    let started = enabled().then(std::time::Instant::now);
-    OFF_SUBMIT.set(started.is_some());
-    OffSubmitSync(started)
+    if !enabled() {
+        return OffSubmitSync(None);
+    }
+    enter_off_submit_sync()
+}
+
+fn enter_off_submit_sync() -> OffSubmitSync {
+    let started = wall_clock_now();
+    OFF_SUBMIT.set(true);
+    OffSubmitSync(Some(started))
+}
+
+fn exit_off_submit_sync(started: Instant) {
+    OFF_SUBMIT.set(false);
+    let ns = nanos(wall_clock_now().saturating_duration_since(started));
+    add_descriptor_entries([
+        (totals::desc::OFF_SUBMIT_SYNCS, 1),
+        (totals::desc::OFF_SUBMIT_NS, ns),
+    ]);
 }
 
 impl Drop for OffSubmitSync {
+    #[inline]
     fn drop(&mut self) {
         if let Some(started) = self.0 {
-            OFF_SUBMIT.set(false);
-            let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            DESCRIPTOR.off_submit_syncs.fetch_add(1, Ordering::Relaxed);
-            DESCRIPTOR.off_submit_ns.fetch_add(ns, Ordering::Relaxed);
+            exit_off_submit_sync(started);
         }
     }
 }
@@ -906,16 +1009,13 @@ pub(crate) fn add_descriptor_mirror_cost(cost: &DescriptorMirrorCost) {
     if !enabled() {
         return;
     }
-    let ns = |spent: Duration| u64::try_from(spent.as_nanos()).unwrap_or(u64::MAX);
-    for (counter, add) in [
-        (&DESCRIPTOR.host_writes, cost.host_writes),
-        (&DESCRIPTOR.lock_ns, ns(cost.lock)),
-        (&DESCRIPTOR.resolve_ns, ns(cost.resolve)),
-        (&DESCRIPTOR.commit_ns, ns(cost.commit)),
-        (&DESCRIPTOR.host_ns, ns(cost.host)),
-    ] {
-        counter.fetch_add(add, Ordering::Relaxed);
-    }
+    add_descriptor_entries([
+        (totals::desc::HOST_WRITES, cost.host_writes),
+        (totals::desc::LOCK_NS, nanos(cost.lock)),
+        (totals::desc::RESOLVE_NS, nanos(cost.resolve)),
+        (totals::desc::COMMIT_NS, nanos(cost.commit)),
+        (totals::desc::HOST_NS, nanos(cost.host)),
+    ]);
 }
 
 /// Have accounting count the calling test thread.
@@ -927,7 +1027,16 @@ pub(crate) fn count_this_test_thread() {
 /// The descriptor counters since the process started.
 #[cfg(test)]
 pub(crate) fn descriptor_totals() -> DescriptorScans {
-    descriptor_scans(DESCRIPTOR.read(), [0; 18])
+    descriptor_scans(
+        totals::read_all().descriptors,
+        [0; totals::DESCRIPTOR_COUNT],
+    )
+}
+
+/// Number of thread-cycle clock reads made by the calling thread.
+#[cfg(test)]
+pub(crate) fn thread_cycle_calls() -> u64 {
+    cpu_clock::cycle_calls()
 }
 
 /// CPU cycles the calling thread has used.
@@ -939,59 +1048,59 @@ pub(crate) fn thread_cycles() -> u64 {
 #[inline]
 pub(crate) fn add_descriptor_submission() {
     if enabled() {
-        DESCRIPTOR.submissions.fetch_add(1, Ordering::Relaxed);
+        add_descriptor_entries([(totals::desc::SUBMISSIONS, 1)]);
     }
 }
 
 /// Count one of those submissions whose lists set no descriptor heap.
 pub(crate) fn add_descriptor_heapless_submission() {
     if enabled() {
-        DESCRIPTOR
-            .heapless_submissions
-            .fetch_add(1, Ordering::Relaxed);
+        add_descriptor_entries([(totals::desc::HEAPLESS_SUBMISSIONS, 1)]);
     }
 }
 
 /// Count one scan of `slots` descriptor slots that took `wall`; `cycles` is its CPU time where
 /// it was measured.
 pub(crate) fn add_descriptor_scan(slots: u64, wall: Duration, cycles: Option<u64>) {
-    let wall_ns = u64::try_from(wall.as_nanos()).unwrap_or(u64::MAX);
-    DESCRIPTOR.slots.fetch_add(slots, Ordering::Relaxed);
-    DESCRIPTOR.wall_ns.fetch_add(wall_ns, Ordering::Relaxed);
-    match cycles {
-        Some(cycles) => DESCRIPTOR.cycles.fetch_add(cycles, Ordering::Relaxed),
-        None => DESCRIPTOR
-            .unmeasured_ns
-            .fetch_add(wall_ns, Ordering::Relaxed),
+    let wall_ns = nanos(wall);
+    let (cycles_idx, cycles_val) = match cycles {
+        Some(cycles) => (totals::desc::CYCLES, cycles),
+        None => (totals::desc::UNMEASURED_NS, wall_ns),
     };
+    add_descriptor_entries([
+        (totals::desc::SLOTS, slots),
+        (totals::desc::WALL_NS, wall_ns),
+        (cycles_idx, cycles_val),
+    ]);
 }
 
 /// Count what a sync did with the slots its scan found different.
 pub(crate) fn add_descriptor_slot_results(mirrored: u64, cleared: u64, left: u64) {
-    if enabled() {
-        DESCRIPTOR
-            .mirrored_slots
-            .fetch_add(mirrored, Ordering::Relaxed);
-        DESCRIPTOR
-            .cleared_slots
-            .fetch_add(cleared, Ordering::Relaxed);
-        DESCRIPTOR.left_slots.fetch_add(left, Ordering::Relaxed);
-        if OFF_SUBMIT.get() {
-            DESCRIPTOR
-                .off_submit_slots
-                .fetch_add(mirrored + cleared, Ordering::Relaxed);
-        }
+    if !enabled() {
+        return;
     }
+    let off_submit = if OFF_SUBMIT.get() {
+        mirrored.saturating_add(cleared)
+    } else {
+        0
+    };
+    add_descriptor_entries([
+        (totals::desc::MIRRORED_SLOTS, mirrored),
+        (totals::desc::CLEARED_SLOTS, cleared),
+        (totals::desc::LEFT_SLOTS, left),
+        (totals::desc::OFF_SUBMIT_SLOTS, off_submit),
+    ]);
 }
 
 /// Count blocks of descriptor slots that had changed.
 pub(crate) fn add_descriptor_changed_blocks(blocks: u64) {
-    DESCRIPTOR
-        .changed_blocks
-        .fetch_add(blocks, Ordering::Relaxed);
+    add_descriptor_entries([(totals::desc::CHANGED_BLOCKS, blocks)]);
 }
 
-fn upload_copies(now: [u64; 7], seen: [u64; 7]) -> UploadCopies {
+fn upload_copies(
+    now: [u64; totals::UPLOAD_COUNT],
+    seen: [u64; totals::UPLOAD_COUNT],
+) -> UploadCopies {
     let [
         snapshot_bytes,
         staged_bytes,
@@ -1012,44 +1121,50 @@ fn upload_copies(now: [u64; 7], seen: [u64; 7]) -> UploadCopies {
     }
 }
 
-fn add_when_enabled(counter: &AtomicU64, amount: u64) {
+pub(crate) fn add_upload_snapshot_bytes(bytes: u64) {
     if enabled() {
-        counter.fetch_add(amount, Ordering::Relaxed);
+        add_upload_entries([(totals::upload::SNAPSHOT_BYTES, bytes)]);
     }
 }
 
-pub(crate) fn add_upload_snapshot_bytes(bytes: u64) {
-    add_when_enabled(&UPLOAD.snapshot_bytes, bytes);
-}
-
 pub(crate) fn add_upload_staged_bytes(bytes: u64) {
-    add_when_enabled(&UPLOAD.staged_bytes, bytes);
+    if enabled() {
+        add_upload_entries([(totals::upload::STAGED_BYTES, bytes)]);
+    }
 }
 
 pub(crate) fn add_upload_baseline_bytes(bytes: u64) {
-    add_when_enabled(&UPLOAD.baseline_bytes, bytes);
+    if enabled() {
+        add_upload_entries([(totals::upload::BASELINE_BYTES, bytes)]);
+    }
 }
 
 pub(crate) fn add_upload_fresh_buffer() {
-    add_when_enabled(&UPLOAD.fresh_buffers, 1);
+    if enabled() {
+        add_upload_entries([(totals::upload::FRESH_BUFFERS, 1)]);
+    }
 }
 
 /// One flush's time by phase, in microseconds.
 pub(crate) fn add_upload_time(scan_us: u64, prepare_us: u64, stage_us: u64) {
-    add_when_enabled(&UPLOAD.scan_us, scan_us);
-    add_when_enabled(&UPLOAD.prepare_us, prepare_us);
-    add_when_enabled(&UPLOAD.stage_us, stage_us);
+    if enabled() {
+        add_upload_entries([
+            (totals::upload::SCAN_US, scan_us),
+            (totals::upload::PREPARE_US, prepare_us),
+            (totals::upload::STAGE_US, stage_us),
+        ]);
+    }
 }
 
 pub(crate) fn add_upload_spare_bytes(change: i64) {
-    UPLOAD.spare_bytes.fetch_add(change, Ordering::Relaxed);
+    totals::UPLOAD_SPARE_BYTES.fetch_add(change, Ordering::Relaxed);
 }
 
 /// Count guest RAM re-hashed to find CPU writes under shadow copies.
 #[inline]
 pub fn add_shadow_bytes_hashed(bytes: u64) {
     if enabled() {
-        SHADOW_BYTES_HASHED.fetch_add(bytes, Ordering::Relaxed);
+        add_misc_entry(totals::misc::SHADOW_BYTES_HASHED, bytes);
     }
 }
 
@@ -1057,7 +1172,7 @@ pub fn add_shadow_bytes_hashed(bytes: u64) {
 #[inline]
 pub(crate) fn add_submit() {
     if enabled() {
-        SUBMITS.fetch_add(1, Ordering::Relaxed);
+        add_misc_entry(totals::misc::SUBMITS, 1);
     }
 }
 
@@ -1065,7 +1180,7 @@ pub(crate) fn add_submit() {
 #[inline]
 pub(crate) fn add_list_created() {
     if enabled() {
-        LISTS_CREATED.fetch_add(1, Ordering::Relaxed);
+        add_misc_entry(totals::misc::LISTS_CREATED, 1);
     }
 }
 
@@ -1074,7 +1189,7 @@ pub(crate) fn add_list_created() {
 #[inline]
 pub(crate) fn add_list_rebegun() {
     if enabled() {
-        LISTS_REBEGUN.fetch_add(1, Ordering::Relaxed);
+        add_misc_entry(totals::misc::LISTS_REBEGUN, 1);
     }
 }
 
@@ -1085,7 +1200,7 @@ pub(crate) fn current_frame() -> u64 {
 
 /// The GPU reported a fault or was lost.
 pub fn note_device_lost() {
-    if DEVICE_LOST.swap(true, Ordering::AcqRel) {
+    if CONTROL.device_lost.swap(true, Ordering::AcqRel) {
         return;
     }
     if enabled() {
@@ -1101,7 +1216,7 @@ pub fn note_device_lost() {
 /// Whether [`note_device_lost`] has been called this session.
 #[must_use]
 pub fn device_lost() -> bool {
-    DEVICE_LOST.load(Ordering::Acquire)
+    CONTROL.device_lost.load(Ordering::Acquire)
 }
 
 /// One frame over the limit.
@@ -1113,7 +1228,11 @@ pub struct SlowFrame {
     pub ms: f64,
     /// Presenting thread, exclusive milliseconds per category.
     pub thread: CategoryMs,
-    /// Presenting thread CPU time outside every category.
+    /// Presenting thread CPU time outside every category. Pure-CPU categories (`record`,
+    /// `texture_pin_scan`, `texture_detile`) estimate their own cycles from wall time, and pure
+    /// waits (`guest_wait*`, `guest_sleep`, `pacing`,
+    /// `pipeline_wait`, `translate_wait`, `present_lock`, `texture_submit_wait`) count as zero
+    /// own cycles; the other categories measure thread cycles directly on the presenting thread.
     pub guest_cpu_ms: f64,
     /// Time the presenting thread was off the CPU outside every category.
     pub unexplained_ms: f64,
@@ -1192,10 +1311,10 @@ struct Session {
     lists_rebegun_seen: u64,
     hashed_seen: u64,
     submits_seen: u64,
-    descriptors_start: [u64; 18],
-    descriptors_seen: [u64; 18],
-    uploads_start: [u64; 7],
-    uploads_seen: [u64; 7],
+    descriptors_start: [u64; totals::DESCRIPTOR_COUNT],
+    descriptors_seen: [u64; totals::DESCRIPTOR_COUNT],
+    uploads_start: [u64; totals::UPLOAD_COUNT],
+    uploads_seen: [u64; totals::UPLOAD_COUNT],
     frames: u64,
     slow_frames: u64,
     total: CategoryMs,
@@ -1215,20 +1334,21 @@ struct Session {
 impl Session {
     fn new() -> Self {
         let faults_start = faults::sample();
+        let start = totals::read_all();
         Self {
             faults_start,
             faults_seen: faults_start.unwrap_or(0),
             slow_hard_faults: 0,
             last: None,
-            other_seen: [0; COUNT],
-            lists_created_seen: 0,
-            lists_rebegun_seen: 0,
-            hashed_seen: 0,
-            submits_seen: 0,
-            descriptors_start: DESCRIPTOR.read(),
-            descriptors_seen: DESCRIPTOR.read(),
-            uploads_start: UPLOAD.read(),
-            uploads_seen: UPLOAD.read(),
+            other_seen: start.other_ns,
+            lists_created_seen: start.misc[totals::misc::LISTS_CREATED],
+            lists_rebegun_seen: start.misc[totals::misc::LISTS_REBEGUN],
+            hashed_seen: start.misc[totals::misc::SHADOW_BYTES_HASHED],
+            submits_seen: start.misc[totals::misc::SUBMITS],
+            descriptors_start: start.descriptors,
+            descriptors_seen: start.descriptors,
+            uploads_start: start.uploads,
+            uploads_seen: start.uploads,
             frames: 0,
             slow_frames: 0,
             total: CategoryMs::default(),
@@ -1242,6 +1362,7 @@ impl Session {
 
     fn in_progress_line(&self, reason: &str) -> Option<String> {
         let (at, _) = self.last?;
+        let other_now = totals::read_other_ns();
         let mut line = format!(
             "[nyxia-frame] {reason} frame={} unfinished_ms={:.0} all_threads:",
             current_frame(),
@@ -1249,9 +1370,7 @@ impl Session {
         );
         for &c in Category::ALL {
             let i = c as usize;
-            let ns = OTHER_NS[i]
-                .load(Ordering::Relaxed)
-                .saturating_sub(self.other_seen[i]);
+            let ns = other_now[i].saturating_sub(self.other_seen[i]);
             push_ms(&mut line, c.name(), ns as f64 / 1e6);
         }
         Some(line)
@@ -1259,41 +1378,45 @@ impl Session {
 
     /// Close the frame on the presenting thread and return it if it was over the limit.
     fn close(&mut self, state: &mut ThreadState, now: Instant, cycles: u64) -> Option<SlowFrame> {
+        if CONTROL.present_thread.load(Ordering::Relaxed) != state.id {
+            CONTROL.present_thread.store(state.id, Ordering::Relaxed);
+        }
         state.checkpoint(now, cycles);
         let frame = FRAME_INDEX.fetch_add(1, Ordering::Relaxed);
         let ns = std::mem::replace(&mut state.ns, [0; COUNT]);
-        let used = std::mem::replace(&mut state.cycles, [0; COUNT]);
+        let scoped_cycles = std::mem::replace(&mut state.scoped_cycles, 0);
         let waits_ns = std::mem::take(&mut state.waits_ns);
         let longest_wait = state.longest_wait.take();
         let frame_cycles =
             cycles.saturating_sub(std::mem::replace(&mut state.frame_cycles, cycles));
+        let total_published_ns = state.published_other_ns();
         let published: [u64; COUNT] =
-            std::array::from_fn(|i| state.total_published_ns[i] - state.published_ns[i]);
-        state.published_ns = state.total_published_ns;
+            std::array::from_fn(|i| total_published_ns[i].saturating_sub(state.published_ns[i]));
+        state.published_ns = total_published_ns;
 
-        let other_now: [u64; COUNT] = std::array::from_fn(|i| OTHER_NS[i].load(Ordering::Relaxed));
+        let snapshot = totals::read_all();
         let other: [f64; COUNT] = std::array::from_fn(|i| {
-            other_now[i]
+            snapshot.other_ns[i]
                 .saturating_sub(self.other_seen[i])
                 .saturating_sub(published[i]) as f64
                 / 1e6
         });
-        self.other_seen = other_now;
-        let created_now = LISTS_CREATED.load(Ordering::Relaxed);
+        self.other_seen = snapshot.other_ns;
+        let created_now = snapshot.misc[totals::misc::LISTS_CREATED];
         let lists_created = created_now
             .saturating_sub(std::mem::replace(&mut self.lists_created_seen, created_now));
-        let rebegun_now = LISTS_REBEGUN.load(Ordering::Relaxed);
+        let rebegun_now = snapshot.misc[totals::misc::LISTS_REBEGUN];
         let lists_rebegun = rebegun_now
             .saturating_sub(std::mem::replace(&mut self.lists_rebegun_seen, rebegun_now));
-        let hashed_now = SHADOW_BYTES_HASHED.load(Ordering::Relaxed);
+        let hashed_now = snapshot.misc[totals::misc::SHADOW_BYTES_HASHED];
         let hashed =
             hashed_now.saturating_sub(std::mem::replace(&mut self.hashed_seen, hashed_now));
-        let submits_now = SUBMITS.load(Ordering::Relaxed);
+        let submits_now = snapshot.misc[totals::misc::SUBMITS];
         let submits =
             submits_now.saturating_sub(std::mem::replace(&mut self.submits_seen, submits_now));
-        let scans_now = DESCRIPTOR.read();
+        let scans_now = snapshot.descriptors;
         let scans_seen = std::mem::replace(&mut self.descriptors_seen, scans_now);
-        let uploads_now = UPLOAD.read();
+        let uploads_now = snapshot.uploads;
         let uploads_seen = std::mem::replace(&mut self.uploads_seen, uploads_now);
 
         let (last, thread_id) = self.last.replace((now, state.id))?;
@@ -1305,7 +1428,6 @@ impl Session {
             std::array::from_fn(|i| ns[i] as f64 / 1e6)
         };
         let rate = cpu_clock::cycles_per_ms();
-        let scoped_cycles: u64 = used.iter().sum();
         let scoped_ms: f64 = thread.iter().sum();
         let guest_cpu_ms = if thread_moved || rate <= 0.0 {
             0.0
@@ -1326,7 +1448,7 @@ impl Session {
             self.total[i] += thread[i];
             self.other_total[i] += other[i];
         }
-        let slow = ms >= LIMIT_MS.load(Ordering::Relaxed) as f64;
+        let slow = ms >= CONTROL.limit_ms.load(Ordering::Relaxed) as f64;
         // A slow frame can afford asking the OS again; the others take the sampler's value.
         let faults_now = if slow { faults::sample() } else { None }.unwrap_or_else(faults::latest);
         let hard_faults =
@@ -1360,7 +1482,7 @@ impl Session {
             submits,
             descriptors: descriptor_scans(scans_now, scans_seen),
             uploads: upload_copies(uploads_now, uploads_seen),
-            upload_spare_bytes: u64::try_from(UPLOAD.spare_bytes.load(Ordering::Relaxed))
+            upload_spare_bytes: u64::try_from(totals::UPLOAD_SPARE_BYTES.load(Ordering::Relaxed))
                 .unwrap_or(0),
             thread_moved,
             hard_faults,
@@ -1489,7 +1611,7 @@ pub(crate) fn on_present() {
     if !enabled() {
         return;
     }
-    let now = Instant::now();
+    let now = wall_clock_now();
     let cycles = cpu_clock::thread_cycles();
     let slow = with_thread(|state| lock(session()).close(state, now, cycles)).flatten();
     if let Some(mut slow) = slow {
@@ -1539,8 +1661,9 @@ pub fn snapshot() -> Snapshot {
         report_gpu_frames(false);
     }
     let s = lock(session());
+    let current = totals::read_all();
     Snapshot {
-        limit_ms: LIMIT_MS.load(Ordering::Relaxed),
+        limit_ms: CONTROL.limit_ms.load(Ordering::Relaxed),
         gpu_timing: gpu_timing_enabled(),
         frames: s.frames,
         slow_frames: s.slow_frames,
@@ -1549,8 +1672,8 @@ pub fn snapshot() -> Snapshot {
         other_total: s.other_total,
         worst: s.worst.clone(),
         readback: s.readback.clone(),
-        descriptors: descriptor_scans(DESCRIPTOR.read(), s.descriptors_start),
-        uploads: upload_copies(UPLOAD.read(), s.uploads_start),
+        descriptors: descriptor_scans(current.descriptors, s.descriptors_start),
+        uploads: upload_copies(current.uploads, s.uploads_start),
         hard_faults: s
             .faults_start
             .and_then(|start| Some(faults::sample()?.saturating_sub(start))),
@@ -1565,7 +1688,8 @@ pub fn snapshot() -> Snapshot {
 /// Start a new session's totals.
 pub fn begin_session() {
     *lock(session()) = Session::new();
-    DEVICE_LOST.store(false, Ordering::Release);
+    CONTROL.present_thread.store(0, Ordering::Relaxed);
+    CONTROL.device_lost.store(false, Ordering::Release);
     lock(fence_events()).clear();
     lock(readback_reason()).take();
     crate::trace::clear_last_present();
