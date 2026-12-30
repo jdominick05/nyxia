@@ -6,13 +6,14 @@
 //! the saved cache by key; a write that fails only ends the moving. A process reloads the saved
 //! cache for this at most [`MAX_CACHE_RELOADS`] times.
 //!
-//! The scratch file sits beside the shader cache. Its system removes it with the process.
+//! The scratch file sits beside the shader cache. It is closed once no block is in it and none
+//! may join, and its system removes it with the process at the latest.
 
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 
 use nyxia_os::scratch::{HostScratch, NativeScratch, ScratchFile};
 
@@ -125,7 +126,8 @@ impl ColdBytes {
 pub(crate) struct Scratch {
     /// The saved cache, the second source of every block that left.
     cache_path: PathBuf,
-    file: Box<dyn ScratchFile>,
+    /// `None` once no block is in it and none may join.
+    file: RwLock<Option<Box<dyn ScratchFile>>>,
     /// Where the next block goes.
     end: Mutex<u64>,
     /// Counts the reloads of saved caches.
@@ -159,7 +161,7 @@ impl Scratch {
     ) -> io::Result<Self> {
         Ok(Self {
             cache_path: cache_path.to_path_buf(),
-            file: host.create(&directory_of(cache_path))?,
+            file: RwLock::new(Some(host.create(&directory_of(cache_path))?)),
             end: Mutex::new(0),
             reloads,
             failed: AtomicBool::new(false),
@@ -171,8 +173,32 @@ impl Scratch {
 
     fn read_at(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
         let mut bytes = vec![0; len];
-        self.file.read_at(offset, &mut bytes)?;
+        self.with_file(|file| file.read_at(offset, &mut bytes))?;
         Ok(bytes)
+    }
+
+    fn with_file<T>(&self, io: impl FnOnce(&dyn ScratchFile) -> io::Result<T>) -> io::Result<T> {
+        match &*self.file.read().unwrap_or_else(PoisonError::into_inner) {
+            Some(file) => io(file.as_ref()),
+            None => Err(io::Error::other("the scratch file is closed")),
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        let file = self.file.read().unwrap_or_else(PoisonError::into_inner);
+        file.is_some()
+    }
+
+    /// Close the file when `out`, the blocks that have left, has none in it any more. That
+    /// gives its disk space back. Only once nothing may join.
+    fn close_if_unused(&self, out: &[(ShaderCacheKey, Weak<Block>)]) {
+        let used = out
+            .iter()
+            .filter_map(|(_, block)| block.upgrade())
+            .any(|block| matches!(*locked(&block.at), At::File { .. }));
+        if !used {
+            *self.file.write().unwrap_or_else(PoisonError::into_inner) = None;
+        }
     }
 
     /// Append `bytes` and read them back, returning where they are, or `None` when the file
@@ -181,7 +207,7 @@ impl Scratch {
         let offset = {
             let mut end = locked(&self.end);
             let offset = *end;
-            self.file.write_at(offset, bytes)?;
+            self.with_file(|file| file.write_at(offset, bytes))?;
             *end = offset + bytes.len() as u64;
             offset
         };
@@ -207,6 +233,7 @@ impl Scratch {
                 "[nyxia-spvcache] warning: the shader scratch file gave a wrong read; no blocks \
                  are moved out"
             );
+            self.close_if_unused(&list);
             return;
         }
         if self.reloads.fetch_add(1, Ordering::AcqRel) >= MAX_CACHE_RELOADS {
@@ -246,6 +273,7 @@ impl Scratch {
             kept.len()
         );
         *list = kept;
+        self.close_if_unused(&list);
     }
 }
 
@@ -329,12 +357,17 @@ impl StagedShaderModules {
             return done;
         };
         let mut out = locked(&scratch.out);
-        if !scratch.failed.load(Ordering::Acquire) {
+        if !scratch.failed.load(Ordering::Acquire) && scratch.is_open() {
             for (key, block, offset, digest) in self.blocks {
+                let mut at = locked(&block.0.at);
+                // Another pass may have staged the same block and released it first.
+                if !matches!(*at, At::Memory(_)) {
+                    continue;
+                }
                 out.push((key, Arc::downgrade(&block.0)));
                 done.moved_modules += 1;
                 done.moved_bytes += block.len() as u64;
-                *locked(&block.0.at) = At::File {
+                *at = At::File {
                     scratch: Arc::clone(&scratch),
                     offset,
                     digest,
@@ -372,6 +405,13 @@ impl ShaderCache {
             stopped: None,
         };
         let mut slot = locked(&self.cold().0);
+        if let Some(scratch) = &slot.scratch
+            && scratch.closed.load(Ordering::Acquire)
+        {
+            // Blocks that left may have gone since.
+            scratch.close_if_unused(&locked(&scratch.out));
+            return Ok(staged);
+        }
         if slot.refused
             || host
                 .scratch
@@ -417,6 +457,7 @@ impl ShaderCache {
                     staged.blocks.push((key, block, offset, digest));
                 }
                 Ok(None) => {
+                    staged.blocks.clear();
                     scratch.give_up();
                     break;
                 }
