@@ -330,6 +330,17 @@ pub(crate) fn rows_for_test(hash: [u8; 32]) -> Vec<(&'static str, u64, Vec<Strin
         .collect()
 }
 
+/// Skips, how many of them were indirect, and the calls of the rows of a pipeline.
+#[cfg(test)]
+pub(crate) fn calls_for_test(hash: [u8; 32]) -> Vec<(u64, u64, Vec<String>)> {
+    ledger()
+        .rows
+        .iter()
+        .filter(|row| row.pipeline.as_ref().is_some_and(|p| p.hash == hash))
+        .map(|row| (row.recorded, row.indirect, row.calls.clone()))
+        .collect()
+}
+
 /// Print a row when it is first skipped, before any submission is known.
 pub(crate) fn announce(row: usize) {
     let ledger = ledger();

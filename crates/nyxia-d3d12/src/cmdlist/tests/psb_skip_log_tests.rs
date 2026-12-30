@@ -57,7 +57,10 @@ fn refused_dispatch_names_its_reason_and_the_written_imported_view() {
         8,
         1,
         1,
-        false,
+        crate::cmdlist::recording::SkippedCall::Dispatch {
+            groups: [8, 1, 1],
+            flags: None,
+        },
     );
     assert!(admitted.is_none());
 

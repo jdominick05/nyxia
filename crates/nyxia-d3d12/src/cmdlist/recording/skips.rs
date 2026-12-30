@@ -56,7 +56,7 @@ pub(in crate::cmdlist) enum SkippedCall {
 }
 
 impl SkippedCall {
-    fn indirect(&self) -> bool {
+    pub(in crate::cmdlist) fn indirect(&self) -> bool {
         matches!(self, Self::Indirect { .. })
     }
 
