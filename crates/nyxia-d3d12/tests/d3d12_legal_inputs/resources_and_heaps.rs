@@ -5,7 +5,8 @@ use std::ffi::c_void;
 
 use nyxia_d3d12::types::{
     D3D12_BARRIER_LAYOUT_COMMON, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
-    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
+    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_ALLOCATION_INFO, D3D12_RESOURCE_DESC,
     D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_UNKNOWN,
     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC, d3d12_committed_resource_footprint,
@@ -219,4 +220,71 @@ fn multisampled_texture_with_zero_mip_levels_counts_one_level() {
 
     desc.sample_desc.count = 1;
     assert_eq!(desc.resolved_mip_levels(), 9);
+
+    // The device's own size queries give the same for 0 as for 1.
+    desc.sample_desc.count = 4;
+    let env = GuestDeviceEnv::new();
+    // SAFETY: A live device, and every output holds what its call writes.
+    unsafe {
+        let vt = env.vtbl();
+        let answers = [1u16, 0].map(|mip_levels| {
+            desc.mip_levels = mip_levels;
+            let mut info = D3D12_RESOURCE_ALLOCATION_INFO::default();
+            (vt.get_resource_allocation_info)(env.dev_ptr, &mut info as *mut _ as _, 0, 1, &desc);
+            let mut layout = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let mut total = 0u64;
+            (vt.get_copyable_footprints)(
+                env.dev_ptr,
+                &desc,
+                0,
+                1,
+                0,
+                &mut layout,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut total,
+            );
+            let mut past_end = 0u64;
+            (vt.get_copyable_footprints)(
+                env.dev_ptr,
+                &desc,
+                1,
+                1,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut past_end,
+            );
+            assert_eq!(past_end, u64::MAX, "one subresource, mips {mip_levels}");
+            (info.size_in_bytes, layout.width, layout.row_pitch, total)
+        });
+        assert_ne!(answers[0].0, 0);
+        assert_ne!(answers[0].3, u64::MAX);
+        assert_eq!(answers[0], answers[1]);
+
+        // A width past 32 bits has no footprint, and a level past 31 is one texel.
+        let mut wide = desc;
+        wide.sample_desc.count = 1;
+        wide.width = 1 << 32;
+        wide.mip_levels = 0;
+        let mut deep = D3D12_RESOURCE_DESC::texture_2d(DXGI_FORMAT_R8G8B8A8_UNORM, 4, 4, 0);
+        deep.mip_levels = 40;
+        for (desc, expected) in [(wide, u64::MAX), (deep, 4)] {
+            let mut total = 0u64;
+            (vt.get_copyable_footprints)(
+                env.dev_ptr,
+                &desc,
+                32,
+                1,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut total,
+            );
+            assert_eq!(total, expected);
+        }
+    }
+    assert_eq!(env.release_device(), 0);
 }

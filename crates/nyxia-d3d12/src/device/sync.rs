@@ -1310,7 +1310,15 @@ unsafe fn get_copyable_footprints_inner(
         return;
     };
 
-    let base_w = (rd.width as u32).max(1);
+    // Footprint sizes are 32 bit: a wider texture has none.
+    let Ok(width) = u32::try_from(rd.width) else {
+        if !total_bytes.is_null() {
+            // SAFETY: Checked non-null.
+            unsafe { *total_bytes = u64::MAX };
+        }
+        return;
+    };
+    let base_w = width.max(1);
     let base_h = if rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D {
         1
     } else {
@@ -1341,9 +1349,11 @@ unsafe fn get_copyable_footprints_inner(
             return;
         }
         let mip = sub % mip_levels;
-        let w = (base_w >> mip).max(1);
-        let h = (base_h >> mip).max(1);
-        let d = (base_d >> mip).max(1);
+        // A described mip count can pass 32, where a side is down to one.
+        let side = |base: u32| base.checked_shr(mip).unwrap_or(0).max(1);
+        let w = side(base_w);
+        let h = side(base_h);
+        let d = side(base_d);
 
         let blocks_w = w.div_ceil(block_dim);
         let rows = h.div_ceil(block_dim);

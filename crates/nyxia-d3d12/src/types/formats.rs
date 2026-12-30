@@ -585,7 +585,7 @@ fn footprint_align_up(value: u64, align: u64) -> Option<u64> {
 ///
 /// Buffers use `align_up(width.max(1), 64 KiB)`. Textures use public block-compression,
 /// 256-byte row-pitch, and 64 KiB placement alignment with per-subresource footprint rounding;
-/// `mip_levels == 0` expands to the full mip chain. Returns `None` for unsupported dimensions
+/// `mip_levels == 0` is resolved by [`D3D12_RESOURCE_DESC::resolved_mip_levels`]. Returns `None` for unsupported dimensions
 /// or formats and on arithmetic overflow. This helper is used only for guest allocation
 /// accounting and does not change `GetResourceAllocationInfo` or `GetCopyableFootprints`.
 #[must_use]
