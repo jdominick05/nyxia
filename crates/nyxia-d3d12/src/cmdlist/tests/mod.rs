@@ -1137,7 +1137,6 @@ struct ReplayTestHost {
     lifecycle_events: Mutex<Vec<&'static str>>,
     root_descriptor_calls: Mutex<Vec<RootDescriptor>>,
     root_constant_calls: Mutex<Vec<(u32, Vec<u32>)>>,
-    on_set_root_constants: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     write_descriptor_calls: Mutex<Vec<(DescriptorHeapId, u32, Vec<Descriptor>)>>,
     captured_mesh_draws: Mutex<Vec<(CommandListId, DispatchArgs)>>,
     /// Refuse direct mesh draws as a device with lower group limits does.
@@ -1189,7 +1188,6 @@ impl ReplayTestHost {
             lifecycle_events: Mutex::new(Vec::new()),
             root_descriptor_calls: Mutex::new(Vec::new()),
             root_constant_calls: Mutex::new(Vec::new()),
-            on_set_root_constants: Mutex::new(None),
             write_descriptor_calls: Mutex::new(Vec::new()),
             captured_mesh_draws: Mutex::new(Vec::new()),
             refuse_mesh_groups: AtomicBool::new(false),
@@ -1665,10 +1663,6 @@ impl HostGpu for ReplayTestHost {
             .lock()
             .unwrap()
             .push((constants.parameter, constants.data.to_vec()));
-        let cb = self.on_set_root_constants.lock().unwrap().take();
-        if let Some(cb) = cb {
-            cb();
-        }
         self.record(list, "set_root_constants");
         Ok(())
     }

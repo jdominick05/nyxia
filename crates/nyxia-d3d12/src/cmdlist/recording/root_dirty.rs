@@ -2,8 +2,9 @@
 //!
 //! Parameters `0..64` are tracked individually in a 64-bit bitmask. Any change to a parameter at
 //! index `>= 64`, or any state transition that invalidates host bindings (root-signature change,
-//! pipeline/layout/variant change, new host segment, or shadow-arena generation advance), sets
-//! `all = true` so the next flush replays every live binding in the phase.
+//! pipeline/layout/variant change, new host segment, `ShadowArena` mode, or switching
+//! `ShadowArena` off), sets `all = true` so the next flush replays every live binding in the
+//! phase.
 
 /// Set of dirty root parameters awaiting flush to the host command list.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -49,7 +50,6 @@ impl RootDirtySet {
     }
 
     /// Whether a full replay of all live parameters is required.
-    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(in crate::cmdlist) const fn is_all(self) -> bool {
         self.all

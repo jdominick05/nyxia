@@ -618,6 +618,11 @@ pub(super) struct PhaseRootState {
     /// Last [`crate::heap::WrittenSlotTracker::empty_slot_epoch`] snapshot verified across all
     /// bound descriptor tables in this phase.
     pub(super) last_empty_slot_epoch: u64,
+    /// Whether the last successful flush of this phase ran with `ShadowArena` mode active.
+    ///
+    /// Forces a full replay of all live bindings when `ShadowArena` is switched off mid-list so
+    /// previously redirected descriptors revert to guest addresses and full reach.
+    pub(super) last_flush_shadow_mode: bool,
     /// Kept reusable range buffer for adapting bound descriptor tables against `pso_params`
     /// without per-draw heap allocation.
     range_scratch: Vec<DescriptorRange>,
@@ -738,6 +743,7 @@ impl PhaseRootState {
         self.unbound_tables.clear();
         self.dirty.clear();
         self.last_empty_slot_epoch = 0;
+        self.last_flush_shadow_mode = false;
     }
 
     pub(super) fn clear_all(&mut self) {
@@ -964,44 +970,12 @@ impl PhaseRootState {
         cmd_kind: CommandListKind,
         phase_name: &'static str,
         replay_ops: &mut Vec<ReplayOp>,
-        bound_table_ranges: Option<&mut Vec<(Arc<HeapEntry>, u32, u32)>>,
-        pso_ordinal: Option<u64>,
-        shadow_arena: Option<&super::shadow_arena::ShadowArenaOwner>,
-        mutating_root_param_mask: u64,
-        allow_in_band_promote: bool,
-        dirty: RootDirtySet,
-    ) -> GpuResult<()> {
-        self.flush_dirty_with_bound_tables_inner(
-            host,
-            cmd,
-            cmd_kind,
-            phase_name,
-            replay_ops,
-            bound_table_ranges,
-            pso_ordinal,
-            shadow_arena,
-            mutating_root_param_mask,
-            allow_in_band_promote,
-            dirty,
-            None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn flush_dirty_with_bound_tables_inner(
-        &mut self,
-        host: &dyn HostGpu,
-        cmd: CommandListId,
-        cmd_kind: CommandListKind,
-        phase_name: &'static str,
-        replay_ops: &mut Vec<ReplayOp>,
         mut bound_table_ranges: Option<&mut Vec<(Arc<HeapEntry>, u32, u32)>>,
         pso_ordinal: Option<u64>,
         shadow_arena: Option<&super::shadow_arena::ShadowArenaOwner>,
         mutating_root_param_mask: u64,
         allow_in_band_promote: bool,
         dirty: RootDirtySet,
-        mut promoted_out: Option<&mut bool>,
     ) -> GpuResult<()> {
         let mut first_err: Option<gantry_host_api::GpuError> = None;
         for (&param, words) in &self.constants {
@@ -1087,7 +1061,7 @@ impl PhaseRootState {
                                     ));
                                 }
                             };
-                            let promoted = sa.promote_range_to_shadow(
+                            let _ = sa.promote_range_to_shadow(
                                 host,
                                 cmd,
                                 cmd_kind,
@@ -1096,9 +1070,6 @@ impl PhaseRootState {
                                 size,
                                 super::shadow_arena::PromoteMode::ReadModifyWrite,
                             )?;
-                            if promoted && let Some(out) = promoted_out.as_deref_mut() {
-                                *out = true;
-                            }
                             // Re-check ownership after promotion in case a concurrent CPU
                             // invalidation raced before returning to the bind (`#1072`).
                             if entry.classify_range(slab_off, end)
@@ -1143,7 +1114,7 @@ impl PhaseRootState {
                                             ));
                                         }
                                     };
-                                let promoted = sa.promote_range_to_shadow(
+                                let _ = sa.promote_range_to_shadow(
                                     host,
                                     cmd,
                                     cmd_kind,
@@ -1152,9 +1123,6 @@ impl PhaseRootState {
                                     size,
                                     super::shadow_arena::PromoteMode::ReadModifyWrite,
                                 )?;
-                                if promoted && let Some(out) = promoted_out.as_deref_mut() {
-                                    *out = true;
-                                }
                                 if entry.classify_range(slab_off, end)
                                     == super::shadow_arena::RangeClassification::AllShadow
                                 {

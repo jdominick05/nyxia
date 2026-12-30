@@ -26,12 +26,11 @@ use crate::cmdlist::recording::{ReplayOp, RootDirtySet, ensure_table_ranges_writ
 use crate::cmdlist::roots::{
     cmd_set_compute_root_32bit_constant, cmd_set_compute_root_32bit_constants,
     cmd_set_compute_root_constant_buffer_view, cmd_set_compute_root_descriptor_table,
-    cmd_set_compute_root_shader_resource_view, cmd_set_compute_root_signature,
-    cmd_set_compute_root_unordered_access_view, cmd_set_descriptor_heaps,
-    cmd_set_graphics_root_32bit_constant, cmd_set_graphics_root_32bit_constants,
-    cmd_set_graphics_root_constant_buffer_view, cmd_set_graphics_root_descriptor_table,
-    cmd_set_graphics_root_shader_resource_view, cmd_set_graphics_root_signature,
-    cmd_set_graphics_root_unordered_access_view, fill_table_descriptor_ranges,
+    cmd_set_compute_root_signature, cmd_set_compute_root_unordered_access_view,
+    cmd_set_descriptor_heaps, cmd_set_graphics_root_32bit_constant,
+    cmd_set_graphics_root_32bit_constants, cmd_set_graphics_root_constant_buffer_view,
+    cmd_set_graphics_root_descriptor_table, cmd_set_graphics_root_shader_resource_view,
+    cmd_set_graphics_root_signature, fill_table_descriptor_ranges,
 };
 use crate::com::{IID_ID3D12COMMAND_SIGNATURE, IUnknownVtbl, S_OK};
 use crate::device::create_device;
@@ -728,186 +727,6 @@ fn full_replay_after_segment_pipeline_topology_root_sig_resubmit_and_inspect() {
 }
 
 #[test]
-fn full_replay_after_shadow_generation_change() {
-    let mut host = ReplayTestHost::new();
-    host.features.descriptor_heap_roots = true;
-    let host = Arc::new(host);
-    let host_dyn: Arc<dyn HostGpu> = host.clone();
-
-    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
-    let timeline = Arc::new(DeviceTimeline::new());
-    let buf_reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
-    let handle_reaper = Arc::new(DeferredHostHandleReaper::new());
-    let rt_control = Arc::new(RtControlState::with_config(RtControlConfig::default()));
-    rt_control.set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
-    let shadow_arena = Arc::new(
-        ShadowArenaOwner::new(
-            Arc::clone(&host_dyn),
-            Arc::clone(&buffer_addrs),
-            Arc::clone(&buf_reaper),
-        )
-        .with_device_timeline(Arc::clone(&timeline)),
-    );
-    let descriptors = Arc::new(DescriptorRegistry::new());
-    let host_heap = host_dyn
-        .create_descriptor_heap(&DescriptorHeapDesc::new(
-            DescriptorKind::ShaderResourceView,
-            8,
-        ))
-        .expect("heap");
-    let (storage, _) = try_alloc_descriptor_heap_storage(8).expect("storage");
-    let heap = new_descriptor_heap(
-        Arc::clone(&host_dyn),
-        Arc::clone(&descriptors),
-        D3D12_DESCRIPTOR_HEAP_DESC {
-            ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            num_descriptors: 8,
-            flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-            node_mask: 0,
-        },
-        Some(host_heap),
-        HeapCpuBacking::Owned(OwnedHeapBacking::Heap(storage)),
-        vec![CpuDescriptorSlot::Empty; 8],
-    )
-    .expect("shader-visible heap");
-    let table_handle = encode_gpu_handle(heap.state.heap_id, 0);
-
-    let slab_va = 0x7200_0000u64;
-    let slab_size = 65536u64;
-    let slab_buf = host_dyn
-        .create_buffer(
-            &BufferDesc::new(
-                slab_size,
-                BufferUsage {
-                    copy_source: true,
-                    copy_dest: true,
-                    constant: true,
-                    shader_read: true,
-                    unordered_access: true,
-                    ..Default::default()
-                },
-            )
-            .in_memory(MemoryClass::Upload),
-        )
-        .expect("slab buf");
-    buffer_addrs.insert_uma_slab(slab_va, slab_size, slab_buf);
-    let _ = shadow_arena.ensure_shadow(slab_buf).expect("ensure shadow");
-
-    let ranges = [TableRange::new(DescriptorKind::ShaderResourceView, 2)];
-    let rs_id = host_dyn
-        .create_root_signature(&RootSignatureDesc::new(&[
-            RootParameter::Uav {
-                shader_register: 0,
-                register_space: 0,
-            },
-            RootParameter::Constants {
-                shader_register: 0,
-                register_space: 0,
-                dword_count: 2,
-            },
-            RootParameter::Table {
-                shader_register: 0,
-                register_space: 0,
-                ranges: &ranges,
-            },
-        ]))
-        .expect("rs");
-    let params = vec![
-        RootParamMeta::Uav {
-            shader_register: 0,
-            register_space: 0,
-        },
-        RootParamMeta::Constants {
-            shader_register: 0,
-            register_space: 0,
-            dword_count: 2,
-        },
-        RootParamMeta::Table {
-            shader_register: 0,
-            register_space: 0,
-            ranges: ranges.to_vec(),
-        },
-    ];
-    let rs = new_root_signature(Arc::clone(&host_dyn), rs_id, params.clone(), Vec::new());
-    let pso = build_compute_pso(&host_dyn, rs_id, params);
-
-    let cl = new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
-        Arc::clone(&host_dyn),
-        descriptors,
-        Arc::clone(&buffer_addrs),
-        Arc::new(RwLock::new(HashMap::new())),
-        None,
-        None,
-        handle_reaper,
-        Some(timeline),
-        None,
-        rt_control,
-        None,
-        D3D12_COMMAND_LIST_TYPE_DIRECT,
-        std::ptr::null_mut(),
-    )
-    .expect("cl");
-    cl.state.set_shadow_arena(Arc::clone(&shadow_arena));
-
-    let list = cl.as_void_ptr();
-    let heaps = [heap.as_void_ptr()];
-    // SAFETY: Live command list and D3D12 COM objects.
-    unsafe {
-        cmd_set_descriptor_heaps(list, 1, heaps.as_ptr());
-        cmd_set_compute_root_signature(list, rs.as_void_ptr());
-        cmd_set_pipeline_state(list, pso.as_void_ptr());
-        cmd_set_compute_root_unordered_access_view(list, 0, slab_va + 256);
-        cmd_set_compute_root_32bit_constants(list, 1, 2, CONST1.as_ptr().cast(), 0);
-        cmd_set_compute_root_descriptor_table(list, 2, table_handle);
-        cmd_dispatch(list, 1, 1, 1);
-    }
-    assert_eq!(host.root_descriptor_calls.lock().unwrap().len(), 1);
-    assert_eq!(host.root_constant_calls.lock().unwrap().len(), 1);
-    assert_eq!(host.table_calls.lock().unwrap().len(), 1);
-
-    // Changing only constant param 1 at the same shadow generation sends ONLY param 1.
-    host.root_descriptor_calls.lock().unwrap().clear();
-    host.root_constant_calls.lock().unwrap().clear();
-    host.table_calls.lock().unwrap().clear();
-    // SAFETY: Live command list.
-    unsafe {
-        cmd_set_compute_root_32bit_constant(list, 1, 888, 0);
-        cmd_dispatch(list, 1, 1, 1);
-    }
-    assert!(host.root_descriptor_calls.lock().unwrap().is_empty());
-    assert_eq!(
-        *host.root_constant_calls.lock().unwrap(),
-        vec![(1, vec![888, 66])]
-    );
-    assert!(host.table_calls.lock().unwrap().is_empty());
-
-    // Advancing shadow generation forces a full replay of all 3 bindings even with no root edits.
-    let gen_before = shadow_arena.generation();
-    assert!(shadow_arena.invalidate_cpu_range(slab_buf, 0, 4096));
-    assert!(shadow_arena.generation() > gen_before);
-    host.root_descriptor_calls.lock().unwrap().clear();
-    host.root_constant_calls.lock().unwrap().clear();
-    host.table_calls.lock().unwrap().clear();
-    // SAFETY: Live command list.
-    unsafe { cmd_dispatch(list, 1, 1, 1) };
-    assert_eq!(
-        host.root_descriptor_calls.lock().unwrap().len(),
-        1,
-        "shadow generation advance must replay root descriptor"
-    );
-    assert_eq!(
-        host.root_constant_calls.lock().unwrap().len(),
-        1,
-        "shadow generation advance must replay root constants"
-    );
-    assert_eq!(
-        host.table_calls.lock().unwrap().len(),
-        1,
-        "shadow generation advance must replay descriptor table"
-    );
-}
-
-#[test]
 fn execute_indirect_multi_arg_sends_only_changed_root_constants() {
     let env = new_env();
     let list = env.cl.as_void_ptr();
@@ -1269,6 +1088,8 @@ struct ShadowReplayEnv {
     shadow_arena: Arc<ShadowArenaOwner>,
     rt_control: Arc<RtControlState>,
     cl: crate::com::ComPtr<ID3D12GraphicsCommandList>,
+    heap: crate::com::ComPtr<crate::heap::ID3D12DescriptorHeap>,
+    table_handle: D3D12_GPU_DESCRIPTOR_HANDLE,
     slab_va: u64,
     slab_buf: BufferId,
     slab_bda: u64,
@@ -1277,12 +1098,9 @@ struct ShadowReplayEnv {
     _rtv_heap: crate::com::ComPtr<crate::heap::ID3D12DescriptorHeap>,
 }
 
-fn new_shadow_replay_env(chunk_cap: Option<u64>, slab_size: u64) -> ShadowReplayEnv {
+fn new_shadow_replay_env(slab_size: u64) -> ShadowReplayEnv {
     let mut host = ReplayTestHost::new();
     host.features.descriptor_heap_roots = true;
-    if let Some(cap) = chunk_cap {
-        host = host.with_max_buffer_bytes(cap);
-    }
     let host = Arc::new(host);
     let host_dyn: Arc<dyn HostGpu> = host.clone();
 
@@ -1301,6 +1119,29 @@ fn new_shadow_replay_env(chunk_cap: Option<u64>, slab_size: u64) -> ShadowReplay
         .with_device_timeline(Arc::clone(&timeline)),
     );
     let descriptors = Arc::new(DescriptorRegistry::new());
+
+    let host_heap = host_dyn
+        .create_descriptor_heap(&DescriptorHeapDesc::new(
+            DescriptorKind::ShaderResourceView,
+            8,
+        ))
+        .expect("shadow host heap");
+    let (heap_storage, _) = try_alloc_descriptor_heap_storage(8).expect("heap storage");
+    let heap = new_descriptor_heap(
+        Arc::clone(&host_dyn),
+        Arc::clone(&descriptors),
+        D3D12_DESCRIPTOR_HEAP_DESC {
+            ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            num_descriptors: 8,
+            flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            node_mask: 0,
+        },
+        Some(host_heap),
+        HeapCpuBacking::Owned(OwnedHeapBacking::Heap(heap_storage)),
+        vec![CpuDescriptorSlot::Empty; 8],
+    )
+    .expect("shader-visible heap");
+    let table_handle = encode_gpu_handle(heap.state.heap_id, 0);
 
     let slab_va = 0x7300_0000u64;
     let slab_buf = host_dyn
@@ -1397,6 +1238,8 @@ fn new_shadow_replay_env(chunk_cap: Option<u64>, slab_size: u64) -> ShadowReplay
         shadow_arena,
         rt_control,
         cl,
+        heap,
+        table_handle,
         slab_va,
         slab_buf,
         slab_bda,
@@ -1406,12 +1249,84 @@ fn new_shadow_replay_env(chunk_cap: Option<u64>, slab_size: u64) -> ShadowReplay
     }
 }
 
+fn build_shadow_signature(
+    host: &Arc<dyn HostGpu>,
+    descriptor_is_uav: bool,
+) -> (
+    RootSignatureId,
+    Vec<RootParamMeta>,
+    crate::com::ComPtr<crate::root_sig::ID3D12RootSignature>,
+) {
+    let ranges = [TableRange::new(DescriptorKind::ShaderResourceView, 2)];
+    let desc_param = if descriptor_is_uav {
+        RootParameter::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }
+    } else {
+        RootParameter::Srv {
+            shader_register: 0,
+            register_space: 0,
+        }
+    };
+    let desc_meta = if descriptor_is_uav {
+        RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }
+    } else {
+        RootParamMeta::Srv {
+            shader_register: 0,
+            register_space: 0,
+        }
+    };
+    let rs_id = host
+        .create_root_signature(&RootSignatureDesc::new(&[
+            desc_param,
+            RootParameter::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 2,
+            },
+            RootParameter::Constants {
+                shader_register: 1,
+                register_space: 0,
+                dword_count: 4,
+            },
+            RootParameter::Table {
+                shader_register: 0,
+                register_space: 0,
+                ranges: &ranges,
+            },
+        ]))
+        .expect("shadow rs");
+    let params = vec![
+        desc_meta,
+        RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 2,
+        },
+        RootParamMeta::Constants {
+            shader_register: 1,
+            register_space: 0,
+            dword_count: 4,
+        },
+        RootParamMeta::Table {
+            shader_register: 0,
+            register_space: 0,
+            ranges: ranges.to_vec(),
+        },
+    ];
+    let rs = new_root_signature(Arc::clone(host), rs_id, params.clone(), Vec::new());
+    (rs_id, params, rs)
+}
+
 impl ShadowReplayEnv {
     fn clear_host_calls(&self) {
         self.host.root_descriptor_calls.lock().unwrap().clear();
         self.host.root_constant_calls.lock().unwrap().clear();
         self.host.table_calls.lock().unwrap().clear();
-        self.host.captured_dispatches.lock().unwrap().clear();
     }
 
     fn root_descriptor_tuples(&self) -> Vec<(u32, u64, u64)> {
@@ -1470,394 +1385,243 @@ impl ShadowReplayEnv {
 }
 
 #[test]
-fn partial_compute_flush_in_band_promotion_rebinds_unchanged_root_srv() {
-    let env = new_shadow_replay_env(None, 65536);
-    // Pre-promote [4096..8192) while leaving [0..4096) Guest.
-    env.promote_range(4096, 4096);
-    let gen_after_pre = env.shadow_arena.generation();
-
-    let rs_id = env
-        .host_dyn
-        .create_root_signature(&RootSignatureDesc::new(&[
-            RootParameter::Srv {
-                shader_register: 0,
-                register_space: 0,
-            },
-            RootParameter::Srv {
-                shader_register: 1,
-                register_space: 0,
-            },
-        ]))
-        .expect("rs");
-    let params = vec![
-        RootParamMeta::Srv {
-            shader_register: 0,
-            register_space: 0,
-        },
-        RootParamMeta::Srv {
-            shader_register: 1,
-            register_space: 0,
-        },
-    ];
-    let rs = new_root_signature(Arc::clone(&env.host_dyn), rs_id, params.clone(), Vec::new());
-    let pso = build_compute_pso(&env.host_dyn, rs_id, params);
-
-    let tok0 = env
+fn shadow_arena_single_changed_constant_sends_all_root_arguments_graphics_and_compute() {
+    let env = new_shadow_replay_env(65536);
+    let _tok = env
         .buffer_addrs
         .insert_placed_extent(env.slab_va, 4096)
-        .expect("tok0");
-    let _tok1 = env
-        .buffer_addrs
-        .insert_placed_extent(env.slab_va + 4096, 4096)
-        .expect("tok1");
+        .expect("tok");
+
+    let (cs_rs_id, cs_params, cs_rs) = build_shadow_signature(&env.host_dyn, true);
+    let cs_pso = build_compute_pso(&env.host_dyn, cs_rs_id, cs_params);
+    let (gfx_rs_id, gfx_params, gfx_rs) = build_shadow_signature(&env.host_dyn, false);
+    let gfx_pso = build_graphics_pso(&env.host_dyn, gfx_rs_id, gfx_params);
 
     let list = env.cl.as_void_ptr();
-    // Dispatch 1: param 0 = [0..4096) (AllGuest -> slab_bda), param 1 = [4096..8192) (AllShadow).
+    let heaps = [env.heap.as_void_ptr()];
+
+    // --- Part A: Compute with ShadowArena ON ---
     // SAFETY: Live command list and D3D12 COM objects.
     unsafe {
-        cmd_set_compute_root_signature(list, rs.as_void_ptr());
-        cmd_set_pipeline_state(list, pso.as_void_ptr());
-        cmd_set_compute_root_shader_resource_view(list, 0, env.slab_va);
-        cmd_set_compute_root_shader_resource_view(list, 1, env.slab_va + 4096);
-        cmd_dispatch(list, 1, 1, 1);
-    }
-    let d1_calls = env.host.root_descriptor_calls.lock().unwrap().clone();
-    assert_eq!(d1_calls.len(), 2);
-    assert!(
-        d1_calls
-            .iter()
-            .any(|d| d.parameter == 0 && d.address == env.slab_bda && d.size == 4096),
-        "dispatch 1 must bind param 0 to guest slab BDA: {d1_calls:?}"
-    );
-    assert!(
-        d1_calls
-            .iter()
-            .any(|d| d.parameter == 1 && d.address == env.shadow_bda + 4096 && d.size == 4096),
-        "dispatch 1 must bind param 1 to shadow BDA + 4096: {d1_calls:?}"
-    );
-    assert_eq!(env.shadow_arena.generation(), gen_after_pre);
-
-    // Rebind ONLY param 1 to [0..8192) (Mixed), leaving param 0 untouched (`dirty = {1}`).
-    env.buffer_addrs.remove_placed_extent(tok0);
-    let _tok_mix = env
-        .buffer_addrs
-        .insert_placed_extent(env.slab_va, 8192)
-        .expect("tok_mix");
-    env.clear_host_calls();
-    // SAFETY: Live command list.
-    unsafe {
-        cmd_set_compute_root_shader_resource_view(list, 1, env.slab_va);
-        cmd_dispatch(list, 1, 1, 1);
-    }
-    assert!(
-        env.shadow_arena.generation() > gen_after_pre,
-        "Mixed param 1 must promote [0..4096) and bump shadow generation"
-    );
-    let d2_calls = env.host.root_descriptor_calls.lock().unwrap().clone();
-    assert_eq!(
-        d2_calls.len(),
-        2,
-        "dispatch 2 must bind both param 0 and param 1 once with no duplicate binds: {d2_calls:?}"
-    );
-    assert!(
-        d2_calls
-            .iter()
-            .any(|d| d.parameter == 0 && d.address == env.shadow_bda && d.size == 4096),
-        "unchanged param 0 must be rebound to shadow_bda before dispatch 2: {d2_calls:?}"
-    );
-    assert!(
-        d2_calls
-            .iter()
-            .any(|d| d.parameter == 1 && d.address == env.shadow_bda && d.size == 8192),
-        "param 1 must bind shadow_bda for [0..8192): {d2_calls:?}"
-    );
-
-    // Dispatch 3 with no root edits must emit zero root descriptor calls.
-    env.clear_host_calls();
-    // SAFETY: Live command list.
-    unsafe { cmd_dispatch(list, 1, 1, 1) };
-    assert!(
-        env.host.root_descriptor_calls.lock().unwrap().is_empty(),
-        "steady-state dispatch 3 must not re-send unchanged root descriptors"
-    );
-}
-
-#[test]
-fn partial_compute_flush_promotion_catches_chunk_crossing_on_skipped_srv() {
-    let chunk_cap = 32 * 1024u64;
-    let env = new_shadow_replay_env(Some(chunk_cap), 64 * 1024);
-    // Pre-promote [12K..16K) strictly inside chunk 0.
-    env.promote_range(12 * 1024, 4096);
-
-    let rs_id = env
-        .host_dyn
-        .create_root_signature(&RootSignatureDesc::new(&[
-            RootParameter::Srv {
-                shader_register: 0,
-                register_space: 0,
-            },
-            RootParameter::Srv {
-                shader_register: 1,
-                register_space: 0,
-            },
-        ]))
-        .expect("rs");
-    let params = vec![
-        RootParamMeta::Srv {
-            shader_register: 0,
-            register_space: 0,
-        },
-        RootParamMeta::Srv {
-            shader_register: 1,
-            register_space: 0,
-        },
-    ];
-    let rs = new_root_signature(Arc::clone(&env.host_dyn), rs_id, params.clone(), Vec::new());
-    let pso = build_compute_pso(&env.host_dyn, rs_id, params);
-
-    // Param 0 covers [16K..48K) (crosses the 32K chunk boundary, but is AllGuest on Dispatch 1).
-    let _tok0 = env
-        .buffer_addrs
-        .insert_placed_extent(env.slab_va + 16 * 1024, 32 * 1024)
-        .expect("tok0");
-    // Param 1 covers [12K..16K) (AllShadow inside chunk 0 on Dispatch 1).
-    let tok1 = env
-        .buffer_addrs
-        .insert_placed_extent(env.slab_va + 12 * 1024, 4096)
-        .expect("tok1");
-
-    let list = env.cl.as_void_ptr();
-    // SAFETY: Live command list and D3D12 COM objects.
-    unsafe {
-        cmd_set_compute_root_signature(list, rs.as_void_ptr());
-        cmd_set_pipeline_state(list, pso.as_void_ptr());
-        cmd_set_compute_root_shader_resource_view(list, 0, env.slab_va + 16 * 1024);
-        cmd_set_compute_root_shader_resource_view(list, 1, env.slab_va + 12 * 1024);
-        cmd_dispatch(list, 1, 1, 1);
-    }
-    assert_eq!(env.host.captured_dispatches.lock().unwrap().len(), 1);
-
-    // Rebind ONLY param 1 to [12K..20K) (Mixed inside chunk 0, overlapping param 0's [16K..48K)).
-    env.buffer_addrs.remove_placed_extent(tok1);
-    let _tok1_mix = env
-        .buffer_addrs
-        .insert_placed_extent(env.slab_va + 12 * 1024, 8192)
-        .expect("tok1_mix");
-    env.clear_host_calls();
-    // SAFETY: Live command list.
-    unsafe {
-        cmd_set_compute_root_shader_resource_view(list, 1, env.slab_va + 12 * 1024);
-        cmd_dispatch(list, 1, 1, 1);
-    }
-    assert!(
-        env.host.captured_dispatches.lock().unwrap().is_empty(),
-        "dispatch 2 must fail closed when in-band promotion turns skipped param 0 into a chunk crossing"
-    );
-    assert!(
-        env.host.root_descriptor_calls.lock().unwrap().is_empty(),
-        "rejected dispatch 2 must not emit partial root descriptor binds"
-    );
-}
-
-#[test]
-fn concurrent_shadow_generation_bump_during_partial_flush_is_not_swallowed_graphics_and_compute() {
-    let env = new_shadow_replay_env(None, 65536);
-    env.promote_range(0, 4096);
-    let _tok0 = env
-        .buffer_addrs
-        .insert_placed_extent(env.slab_va, 4096)
-        .expect("tok0");
-
-    let rs_id = env
-        .host_dyn
-        .create_root_signature(&RootSignatureDesc::new(&[
-            RootParameter::Srv {
-                shader_register: 0,
-                register_space: 0,
-            },
-            RootParameter::Constants {
-                shader_register: 0,
-                register_space: 0,
-                dword_count: 2,
-            },
-        ]))
-        .expect("rs");
-    let params = vec![
-        RootParamMeta::Srv {
-            shader_register: 0,
-            register_space: 0,
-        },
-        RootParamMeta::Constants {
-            shader_register: 0,
-            register_space: 0,
-            dword_count: 2,
-        },
-    ];
-    let rs = new_root_signature(Arc::clone(&env.host_dyn), rs_id, params.clone(), Vec::new());
-    let cs_pso = build_compute_pso(&env.host_dyn, rs_id, params.clone());
-    let gfx_pso = build_graphics_pso(&env.host_dyn, rs_id, params);
-
-    let list = env.cl.as_void_ptr();
-
-    // --- Part A: Compute ---
-    // SAFETY: Live command list and D3D12 COM objects.
-    unsafe {
-        cmd_set_compute_root_signature(list, rs.as_void_ptr());
+        cmd_set_descriptor_heaps(list, 1, heaps.as_ptr());
+        cmd_set_compute_root_signature(list, cs_rs.as_void_ptr());
         cmd_set_pipeline_state(list, cs_pso.as_void_ptr());
-        cmd_set_compute_root_shader_resource_view(list, 0, env.slab_va);
+        cmd_set_compute_root_unordered_access_view(list, 0, env.slab_va);
         cmd_set_compute_root_32bit_constants(list, 1, 2, CONST1.as_ptr().cast(), 0);
+        cmd_set_compute_root_32bit_constants(list, 2, 4, CONST0.as_ptr().cast(), 0);
+        cmd_set_compute_root_descriptor_table(list, 3, env.table_handle);
         cmd_dispatch(list, 1, 1, 1);
     }
-    assert!(
-        env.host
-            .root_descriptor_calls
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|d| d.parameter == 0 && d.address == env.shadow_bda),
-        "compute dispatch 1 must bind param 0 to shadow_bda"
+    assert_eq!(
+        env.root_descriptor_tuples(),
+        vec![(0, env.shadow_bda, 4096)]
     );
+    assert_eq!(env.host.root_constant_calls.lock().unwrap().len(), 2);
+    assert_eq!(env.host.table_calls.lock().unwrap().len(), 1);
+    let gen_after_d1 = env.shadow_arena.generation();
 
-    // Simulate another thread invalidating [0..4096) mid-way through a partial constant flush.
-    let sa_for_cs = Arc::clone(&env.shadow_arena);
-    let slab_for_cs = env.slab_buf;
-    *env.host.on_set_root_constants.lock().unwrap() = Some(Box::new(move || {
-        assert!(sa_for_cs.invalidate_cpu_range(slab_for_cs, 0, 4096));
-    }));
+    // Changing only constant param 1 at the same shadow generation must still send ALL 4 root
+    // arguments (matching `main`) and record all 4 in `replay_ops`.
     env.clear_host_calls();
     // SAFETY: Live command list.
     unsafe {
-        cmd_set_compute_root_32bit_constant(list, 1, 999, 0);
+        cmd_set_compute_root_32bit_constant(list, 1, 888, 0);
         cmd_dispatch(list, 1, 1, 1);
     }
-    assert!(env.host.on_set_root_constants.lock().unwrap().is_none());
+    assert_eq!(env.shadow_arena.generation(), gen_after_d1);
+    assert_eq!(
+        env.root_descriptor_tuples(),
+        vec![(0, env.shadow_bda, 4096)],
+        "ShadowArena compute flush must re-send unchanged root descriptor"
+    );
+    {
+        let rcs = env.host.root_constant_calls.lock().unwrap();
+        assert_eq!(
+            rcs.len(),
+            2,
+            "ShadowArena compute flush must send both constant params: {rcs:?}"
+        );
+        assert!(rcs.contains(&(1, vec![888, 66])));
+        assert!(rcs.contains(&(2, CONST0.to_vec())));
+    }
+    {
+        let tbls = env.host.table_calls.lock().unwrap();
+        assert_eq!(
+            tbls.len(),
+            1,
+            "ShadowArena compute flush must re-send unchanged descriptor table"
+        );
+        assert_eq!(tbls[0].1, 3);
+    }
+    {
+        let rec = env.cl.state.recording.lock().unwrap();
+        let seg = rec.segments.last().expect("compute segment");
+        let dispatches: Vec<usize> = seg
+            .replay_ops
+            .iter()
+            .enumerate()
+            .filter_map(|(i, op)| matches!(op, ReplayOp::Dispatch(_)).then_some(i))
+            .collect();
+        assert_eq!(dispatches.len(), 2);
+        let between = &seg.replay_ops[dispatches[0] + 1..dispatches[1]];
+        assert_eq!(
+            between
+                .iter()
+                .filter(
+                    |op| matches!(op, ReplayOp::SetMutatingRootDescriptor(d) if d.parameter == 0)
+                )
+                .count(),
+            1,
+            "compute replay_ops must record full descriptor set before dispatch 2"
+        );
+        assert_eq!(
+            between
+                .iter()
+                .filter(|op| matches!(op, ReplayOp::SetRootConstants { .. }))
+                .count(),
+            2,
+            "compute replay_ops must record all constants before dispatch 2"
+        );
+        assert_eq!(
+            between
+                .iter()
+                .filter(|op| matches!(op, ReplayOp::SetDescriptorTable { parameter: 3, .. }))
+                .count(),
+            1,
+            "compute replay_ops must record descriptor table before dispatch 2"
+        );
+    }
 
-    // Dispatch 3 with ZERO root edits must observe the mid-flush generation bump and rebind
-    // param 0 back to guest `slab_bda`.
+    // Dispatch 3 with zero root edits at the same shadow generation emits zero root calls.
     env.clear_host_calls();
     // SAFETY: Live command list.
     unsafe { cmd_dispatch(list, 1, 1, 1) };
-    let cs_d3 = env.host.root_descriptor_calls.lock().unwrap().clone();
-    assert_eq!(
-        cs_d3.len(),
-        1,
-        "compute dispatch 3 must observe mid-flush generation bump: {cs_d3:?}"
-    );
-    assert_eq!(cs_d3[0].parameter, 0);
-    assert_eq!(cs_d3[0].address, env.slab_bda);
+    assert!(env.host.root_descriptor_calls.lock().unwrap().is_empty());
+    assert!(env.host.root_constant_calls.lock().unwrap().is_empty());
+    assert!(env.host.table_calls.lock().unwrap().is_empty());
 
-    // --- Part B: Graphics ---
+    // Advancing shadow generation with zero root edits replays all 4 bindings.
+    assert!(env.shadow_arena.invalidate_cpu_range(env.slab_buf, 0, 4096));
+    assert!(env.shadow_arena.generation() > gen_after_d1);
+    env.clear_host_calls();
+    // SAFETY: Live command list.
+    unsafe { cmd_dispatch(list, 1, 1, 1) };
+    assert_eq!(
+        env.root_descriptor_tuples(),
+        vec![(0, env.shadow_bda, 4096)]
+    );
+    assert_eq!(env.host.root_constant_calls.lock().unwrap().len(), 2);
+    assert_eq!(env.host.table_calls.lock().unwrap().len(), 1);
+
+    // --- Part B: Graphics with ShadowArena ON ---
     env.promote_range(0, 4096);
     env.setup_graphics_om_rs();
     env.clear_host_calls();
     // SAFETY: Live command list and D3D12 COM objects.
     unsafe {
-        cmd_set_graphics_root_signature(list, rs.as_void_ptr());
+        cmd_set_graphics_root_signature(list, gfx_rs.as_void_ptr());
         cmd_set_pipeline_state(list, gfx_pso.as_void_ptr());
         cmd_set_graphics_root_shader_resource_view(list, 0, env.slab_va);
         cmd_set_graphics_root_32bit_constants(list, 1, 2, CONST1.as_ptr().cast(), 0);
+        cmd_set_graphics_root_32bit_constants(list, 2, 4, CONST0.as_ptr().cast(), 0);
+        cmd_set_graphics_root_descriptor_table(list, 3, env.table_handle);
         cmd_draw_instanced(list, 3, 1, 0, 0);
     }
-    assert!(
-        env.host
-            .root_descriptor_calls
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|d| d.parameter == 0 && d.address == env.shadow_bda),
-        "graphics draw 1 must bind param 0 to shadow_bda"
+    assert_eq!(
+        env.root_descriptor_tuples(),
+        vec![(0, env.shadow_bda, 4096)]
     );
+    assert_eq!(env.host.root_constant_calls.lock().unwrap().len(), 2);
+    assert_eq!(env.host.table_calls.lock().unwrap().len(), 1);
+    let gen_after_g1 = env.shadow_arena.generation();
 
-    let sa_for_gfx = Arc::clone(&env.shadow_arena);
-    let slab_for_gfx = env.slab_buf;
-    *env.host.on_set_root_constants.lock().unwrap() = Some(Box::new(move || {
-        assert!(sa_for_gfx.invalidate_cpu_range(slab_for_gfx, 0, 4096));
-    }));
+    // Changing only constant param 1 at the same shadow generation must still send ALL 4 root
+    // arguments (matching `main`) and record all 4 in `replay_ops`.
     env.clear_host_calls();
     // SAFETY: Live command list.
     unsafe {
-        cmd_set_graphics_root_32bit_constant(list, 1, 777, 0);
+        cmd_set_graphics_root_32bit_constant(list, 1, 999, 0);
         cmd_draw_instanced(list, 3, 1, 0, 0);
     }
-    assert!(env.host.on_set_root_constants.lock().unwrap().is_none());
+    assert_eq!(env.shadow_arena.generation(), gen_after_g1);
+    assert_eq!(
+        env.root_descriptor_tuples(),
+        vec![(0, env.shadow_bda, 4096)],
+        "ShadowArena graphics flush must re-send unchanged root descriptor"
+    );
+    {
+        let rcs = env.host.root_constant_calls.lock().unwrap();
+        assert_eq!(
+            rcs.len(),
+            2,
+            "ShadowArena graphics flush must send both constant params: {rcs:?}"
+        );
+        assert!(rcs.contains(&(1, vec![999, 66])));
+        assert!(rcs.contains(&(2, CONST0.to_vec())));
+    }
+    {
+        let tbls = env.host.table_calls.lock().unwrap();
+        assert_eq!(
+            tbls.len(),
+            1,
+            "ShadowArena graphics flush must re-send unchanged descriptor table"
+        );
+        assert_eq!(tbls[0].1, 3);
+    }
+    {
+        let rec = env.cl.state.recording.lock().unwrap();
+        let seg = rec.segments.last().expect("graphics segment");
+        let draws: Vec<usize> = seg
+            .replay_ops
+            .iter()
+            .enumerate()
+            .filter_map(|(i, op)| matches!(op, ReplayOp::Draw(_)).then_some(i))
+            .collect();
+        assert_eq!(draws.len(), 2);
+        let between = &seg.replay_ops[draws[0] + 1..draws[1]];
+        assert_eq!(
+            between
+                .iter()
+                .filter(|op| matches!(op, ReplayOp::SetRootDescriptor(d) if d.parameter == 0))
+                .count(),
+            1,
+            "graphics replay_ops must record full descriptor set before draw 2"
+        );
+        assert_eq!(
+            between
+                .iter()
+                .filter(|op| matches!(op, ReplayOp::SetRootConstants { .. }))
+                .count(),
+            2,
+            "graphics replay_ops must record all constants before draw 2"
+        );
+        assert_eq!(
+            between
+                .iter()
+                .filter(|op| matches!(op, ReplayOp::SetDescriptorTable { parameter: 3, .. }))
+                .count(),
+            1,
+            "graphics replay_ops must record descriptor table before draw 2"
+        );
+    }
 
-    // Draw 3 with ZERO root edits must observe the mid-flush generation bump and rebind param 0
-    // back to guest `slab_bda`.
+    // Draw 3 with zero root edits at the same shadow generation emits zero root calls.
     env.clear_host_calls();
     // SAFETY: Live command list.
     unsafe { cmd_draw_instanced(list, 3, 1, 0, 0) };
-    let gfx_d3 = env.host.root_descriptor_calls.lock().unwrap().clone();
-    assert_eq!(
-        gfx_d3.len(),
-        1,
-        "graphics draw 3 must observe mid-flush generation bump: {gfx_d3:?}"
-    );
-    assert_eq!(gfx_d3[0].parameter, 0);
-    assert_eq!(gfx_d3[0].address, env.slab_bda);
-}
+    assert!(env.host.root_descriptor_calls.lock().unwrap().is_empty());
+    assert!(env.host.root_constant_calls.lock().unwrap().is_empty());
+    assert!(env.host.table_calls.lock().unwrap().is_empty());
 
-#[test]
-fn full_compute_flush_promotion_reaches_overlapping_srv_regardless_of_param_order() {
-    let env = new_shadow_replay_env(None, 65536);
-    // Pre-promote only the tail page [32K..36K); an 8-element overlapping SRV chain
-    // [0..8K), [4K..12K), ..., [28K..36K) has a single reverse topological order (1 / 40320).
-    env.promote_range(32 * 1024, 4096);
-
-    const CHAIN_LEN: u32 = 8;
-    let host_params: Vec<RootParameter<'_>> = (0..CHAIN_LEN)
-        .map(|i| RootParameter::Srv {
-            shader_register: i,
-            register_space: 0,
-        })
-        .collect();
-    let rs_id = env
-        .host_dyn
-        .create_root_signature(&RootSignatureDesc::new(&host_params))
-        .expect("rs");
-    let params: Vec<RootParamMeta> = (0..CHAIN_LEN)
-        .map(|i| RootParamMeta::Srv {
-            shader_register: i,
-            register_space: 0,
-        })
-        .collect();
-    let rs = new_root_signature(Arc::clone(&env.host_dyn), rs_id, params.clone(), Vec::new());
-    let pso = build_compute_pso(&env.host_dyn, rs_id, params);
-
-    let list = env.cl.as_void_ptr();
-    // SAFETY: Live command list and D3D12 COM objects.
-    unsafe {
-        cmd_set_compute_root_signature(list, rs.as_void_ptr());
-        cmd_set_pipeline_state(list, pso.as_void_ptr());
-    }
-    let mut prev_tok: Option<u64> = None;
-    for i in 0..CHAIN_LEN {
-        if let Some(tok) = prev_tok.take() {
-            env.buffer_addrs.remove_placed_extent(tok);
-        }
-        let va = env.slab_va + u64::from(i) * 4096;
-        prev_tok = env.buffer_addrs.insert_placed_extent(va, 8192);
-        // SAFETY: Live command list.
-        unsafe { cmd_set_compute_root_shader_resource_view(list, i, va) };
-    }
+    // Advancing shadow generation with zero root edits replays all 4 bindings back to guest BDA.
+    assert!(env.shadow_arena.invalidate_cpu_range(env.slab_buf, 0, 4096));
+    assert!(env.shadow_arena.generation() > gen_after_g1);
+    env.clear_host_calls();
     // SAFETY: Live command list.
-    unsafe { cmd_dispatch(list, 1, 1, 1) };
-
-    let calls = env.host.root_descriptor_calls.lock().unwrap().clone();
-    assert_eq!(
-        calls.len(),
-        CHAIN_LEN as usize,
-        "fixpoint pre-promotion must bind each descriptor once on dispatch 1: {calls:?}"
-    );
-    for i in 0..CHAIN_LEN {
-        let expected_addr = env.shadow_bda + u64::from(i) * 4096;
-        assert!(
-            calls
-                .iter()
-                .any(|d| d.parameter == i && d.address == expected_addr && d.size == 8192),
-            "param {i} must bind shadow_bda + {} on dispatch 1: {calls:?}",
-            u64::from(i) * 4096
-        );
-    }
+    unsafe { cmd_draw_instanced(list, 3, 1, 0, 0) };
+    assert_eq!(env.root_descriptor_tuples(), vec![(0, env.slab_bda, 4096)]);
+    assert_eq!(env.host.root_constant_calls.lock().unwrap().len(), 2);
+    assert_eq!(env.host.table_calls.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -1996,35 +1760,33 @@ fn re_emptied_slot_in_unchanged_bound_table_is_refilled_before_next_draw_and_dis
 }
 
 #[test]
-fn shadow_mode_toggle_off_replays_root_descriptors_back_to_guest_reach() {
-    let env = new_shadow_replay_env(None, 65536);
+fn shadow_mode_switch_off_mid_list_flushes_all_then_resumes_partial_graphics_and_compute() {
+    let env = new_shadow_replay_env(65536);
     // Placed extent [0..8192) on a 64 KiB slab: recorded size is 8192, descriptor_reach is 65536.
     let _tok = env
         .buffer_addrs
         .insert_placed_extent(env.slab_va, 8192)
         .expect("tok");
 
-    let rs_id = env
-        .host_dyn
-        .create_root_signature(&RootSignatureDesc::new(&[RootParameter::Uav {
-            shader_register: 0,
-            register_space: 0,
-        }]))
-        .expect("rs");
-    let params = vec![RootParamMeta::Uav {
-        shader_register: 0,
-        register_space: 0,
-    }];
-    let rs = new_root_signature(Arc::clone(&env.host_dyn), rs_id, params.clone(), Vec::new());
-    let pso = build_compute_pso(&env.host_dyn, rs_id, params);
+    let (cs_rs_id, cs_params, cs_rs) = build_shadow_signature(&env.host_dyn, true);
+    let cs_pso = build_compute_pso(&env.host_dyn, cs_rs_id, cs_params);
+    let (gfx_rs_id, gfx_params, gfx_rs) = build_shadow_signature(&env.host_dyn, false);
+    let gfx_pso = build_graphics_pso(&env.host_dyn, gfx_rs_id, gfx_params);
 
     let list = env.cl.as_void_ptr();
-    // Dispatch 1 with ShadowArena ON binds (shadow_bda, 8192).
+    let heaps = [env.heap.as_void_ptr()];
+
+    // --- Part A: Compute ---
+    // Dispatch 1 with ShadowArena ON binds (shadow_bda, 8192) plus both constants and table.
     // SAFETY: Live command list and D3D12 COM objects.
     unsafe {
-        cmd_set_compute_root_signature(list, rs.as_void_ptr());
-        cmd_set_pipeline_state(list, pso.as_void_ptr());
+        cmd_set_descriptor_heaps(list, 1, heaps.as_ptr());
+        cmd_set_compute_root_signature(list, cs_rs.as_void_ptr());
+        cmd_set_pipeline_state(list, cs_pso.as_void_ptr());
         cmd_set_compute_root_unordered_access_view(list, 0, env.slab_va);
+        cmd_set_compute_root_32bit_constants(list, 1, 2, CONST1.as_ptr().cast(), 0);
+        cmd_set_compute_root_32bit_constants(list, 2, 4, CONST0.as_ptr().cast(), 0);
+        cmd_set_compute_root_descriptor_table(list, 3, env.table_handle);
         cmd_dispatch(list, 1, 1, 1);
     }
     assert_eq!(
@@ -2032,232 +1794,155 @@ fn shadow_mode_toggle_off_replays_root_descriptors_back_to_guest_reach() {
         vec![(0, env.shadow_bda, 8192)]
     );
 
-    // Toggle shadow mode OFF with zero root edits -> Dispatch 2 must replay back to
-    // (slab_bda, 65536) using the full descriptor_reach.
+    // Switch ShadowArena OFF mid-list and change ONLY constant param 1 -> Dispatch 2 must treat
+    // every argument as changed and flush ALL 4, reverting param 0 to guest (slab_bda, 65536).
+    env.rt_control.set_diag_psb_uma_mode(DiagPsbUmaMode::Off);
+    env.clear_host_calls();
+    // SAFETY: Live command list.
+    unsafe {
+        cmd_set_compute_root_32bit_constant(list, 1, 321, 0);
+        cmd_dispatch(list, 1, 1, 1);
+    }
+    assert_eq!(
+        env.root_descriptor_tuples(),
+        vec![(0, env.slab_bda, 65536)],
+        "switching ShadowArena off mid-list must revert unchanged compute descriptor to guest reach"
+    );
+    {
+        let rcs = env.host.root_constant_calls.lock().unwrap();
+        assert_eq!(rcs.len(), 2);
+        assert!(rcs.contains(&(1, vec![321, 66])));
+        assert!(rcs.contains(&(2, CONST0.to_vec())));
+    }
+    assert_eq!(env.host.table_calls.lock().unwrap().len(), 1);
+
+    // Subsequent change of constant param 1 with ShadowArena still OFF sends ONLY param 1.
+    env.clear_host_calls();
+    // SAFETY: Live command list.
+    unsafe {
+        cmd_set_compute_root_32bit_constant(list, 1, 654, 0);
+        cmd_dispatch(list, 1, 1, 1);
+    }
+    assert!(env.host.root_descriptor_calls.lock().unwrap().is_empty());
+    assert_eq!(
+        *env.host.root_constant_calls.lock().unwrap(),
+        vec![(1, vec![654, 66])]
+    );
+    assert!(env.host.table_calls.lock().unwrap().is_empty());
+
+    // Switching ShadowArena back ON at the same shadow generation (zero root edits) replays all
+    // bindings back to shadow, and switching OFF with zero root edits replays back to guest reach.
+    env.rt_control
+        .set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
+    env.clear_host_calls();
+    // SAFETY: Live command list.
+    unsafe { cmd_dispatch(list, 1, 1, 1) };
+    assert_eq!(
+        env.root_descriptor_tuples(),
+        vec![(0, env.shadow_bda, 8192)]
+    );
+    assert_eq!(env.host.root_constant_calls.lock().unwrap().len(), 2);
+    assert_eq!(env.host.table_calls.lock().unwrap().len(), 1);
+
     env.rt_control.set_diag_psb_uma_mode(DiagPsbUmaMode::Off);
     env.clear_host_calls();
     // SAFETY: Live command list.
     unsafe { cmd_dispatch(list, 1, 1, 1) };
     assert_eq!(env.root_descriptor_tuples(), vec![(0, env.slab_bda, 65536)]);
+    assert_eq!(env.host.root_constant_calls.lock().unwrap().len(), 2);
+    assert_eq!(env.host.table_calls.lock().unwrap().len(), 1);
 
-    // Steady-state Dispatch 3 with shadow mode OFF emits zero calls.
+    // Steady-state dispatch with ShadowArena OFF emits zero calls.
     env.clear_host_calls();
     // SAFETY: Live command list.
     unsafe { cmd_dispatch(list, 1, 1, 1) };
     assert!(env.host.root_descriptor_calls.lock().unwrap().is_empty());
-}
+    assert!(env.host.root_constant_calls.lock().unwrap().is_empty());
+    assert!(env.host.table_calls.lock().unwrap().is_empty());
 
-#[test]
-fn resubmit_replay_in_band_promotion_rebinds_unchanged_root_srv_before_second_dispatch() {
-    let env = new_shadow_replay_env(None, 65536);
-    // Pre-promote all of [0..8192) before recording so Dispatch 2's partial flush does NOT
-    // observe a generation change at record time and omits param 0 from `replay_ops`.
+    // --- Part B: Graphics ---
+    env.rt_control
+        .set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
     env.promote_range(0, 8192);
-
-    let rs_id = env
-        .host_dyn
-        .create_root_signature(&RootSignatureDesc::new(&[
-            RootParameter::Srv {
-                shader_register: 0,
-                register_space: 0,
-            },
-            RootParameter::Uav {
-                shader_register: 0,
-                register_space: 0,
-            },
-        ]))
-        .expect("rs");
-    let params = vec![
-        RootParamMeta::Srv {
-            shader_register: 0,
-            register_space: 0,
-        },
-        RootParamMeta::Uav {
-            shader_register: 0,
-            register_space: 0,
-        },
-    ];
-    let rs = new_root_signature(Arc::clone(&env.host_dyn), rs_id, params.clone(), Vec::new());
-    let pso = build_compute_pso(&env.host_dyn, rs_id, params);
-
-    let tok0 = env
-        .buffer_addrs
-        .insert_placed_extent(env.slab_va, 4096)
-        .expect("tok0");
-    let _tok1 = env
-        .buffer_addrs
-        .insert_placed_extent(env.slab_va + 4096, 4096)
-        .expect("tok1");
-
-    let list = env.cl.as_void_ptr();
-    // SAFETY: Live command list and D3D12 COM objects.
-    unsafe {
-        cmd_set_compute_root_signature(list, rs.as_void_ptr());
-        cmd_set_pipeline_state(list, pso.as_void_ptr());
-        cmd_set_compute_root_shader_resource_view(list, 0, env.slab_va);
-        cmd_set_compute_root_unordered_access_view(list, 1, env.slab_va + 4096);
-        cmd_dispatch(list, 1, 1, 1);
-    }
-
-    // Rebind ONLY param 1 UAV to [0..8192) (already AllShadow at record time).
-    env.buffer_addrs.remove_placed_extent(tok0);
-    let _tok_all = env
-        .buffer_addrs
-        .insert_placed_extent(env.slab_va, 8192)
-        .expect("tok_all");
-    // SAFETY: Live command list.
-    unsafe {
-        cmd_set_compute_root_unordered_access_view(list, 1, env.slab_va);
-        cmd_dispatch(list, 1, 1, 1);
-        assert_eq!(cmd_close(list), S_OK);
-    }
-
-    // Confirm recorded replay_ops emitted SetRootDescriptor(param 0) only once (before Dispatch 1).
-    {
-        let rec = env.cl.state.recording.lock().unwrap();
-        let seg = rec.segments.last().expect("compute segment");
-        let param0_ops = seg
-            .replay_ops
-            .iter()
-            .filter(|op| matches!(op, ReplayOp::SetRootDescriptor(d) if d.parameter == 0))
-            .count();
-        assert_eq!(
-            param0_ops, 1,
-            "recorded replay_ops must omit unchanged param 0 before dispatch 2"
-        );
-    }
-
-    // Return [0..8192) to Guest before resubmission replay.
-    assert!(env.shadow_arena.invalidate_cpu_range(env.slab_buf, 0, 8192));
-    env.clear_host_calls();
-
-    let replayed = env.cl.state.materialize_replay_segments().expect("replay");
-    let replayed_cmd = *replayed.last().expect("replayed compute segment");
-    let ops = env.host.ops_for(replayed_cmd);
-    let dispatch_positions: Vec<usize> = ops
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &op)| (op == "dispatch").then_some(i))
-        .collect();
-    assert_eq!(
-        dispatch_positions.len(),
-        2,
-        "expected 2 replayed dispatches: {ops:?}"
-    );
-    let between_desc_count = ops[dispatch_positions[0] + 1..dispatch_positions[1]]
-        .iter()
-        .filter(|&&op| op == "set_root_descriptor")
-        .count();
-    assert_eq!(
-        between_desc_count, 2,
-        "replay must emit param 1 AND rebind unchanged param 0 before dispatch 2: {ops:?}"
-    );
-
-    let replayed_descs = env.root_descriptor_tuples();
-    assert_eq!(
-        replayed_descs.len(),
-        4,
-        "expected 4 total descriptor binds across both replayed dispatches: {replayed_descs:?}"
-    );
-    assert!(
-        replayed_descs[..2].contains(&(0, env.slab_bda, 4096)),
-        "replayed dispatch 1 must initially bind param 0 to guest slab_bda: {replayed_descs:?}"
-    );
-    assert!(
-        replayed_descs[..2].contains(&(1, env.shadow_bda + 4096, 4096)),
-        "replayed dispatch 1 must promote and bind param 1 to shadow_bda + 4096: {replayed_descs:?}"
-    );
-    assert_eq!(
-        replayed_descs[2],
-        (1, env.shadow_bda, 8192),
-        "replayed dispatch 2 must promote and bind param 1 to shadow_bda"
-    );
-    assert_eq!(
-        replayed_descs[3],
-        (0, env.shadow_bda, 4096),
-        "unchanged param 0 must be rebound to shadow_bda before replayed dispatch 2"
-    );
-
-    for id in replayed {
-        env.host_dyn.destroy_command_list(id);
-    }
-}
-
-#[test]
-fn partial_graphics_flush_overlapping_uav_promotion_rebinds_unchanged_srv() {
-    let env = new_shadow_replay_env(None, 65536);
-    let rs_id = env
-        .host_dyn
-        .create_root_signature(&RootSignatureDesc::new(&[
-            RootParameter::Srv {
-                shader_register: 0,
-                register_space: 0,
-            },
-            RootParameter::Uav {
-                shader_register: 0,
-                register_space: 0,
-            },
-        ]))
-        .expect("rs");
-    let params = vec![
-        RootParamMeta::Srv {
-            shader_register: 0,
-            register_space: 0,
-        },
-        RootParamMeta::Uav {
-            shader_register: 0,
-            register_space: 0,
-        },
-    ];
-    let rs = new_root_signature(Arc::clone(&env.host_dyn), rs_id, params.clone(), Vec::new());
-    let gfx_pso = build_graphics_pso(&env.host_dyn, rs_id, params);
-
-    let _tok0 = env
-        .buffer_addrs
-        .insert_placed_extent(env.slab_va, 8192)
-        .expect("tok0");
-    let _tok1 = env
-        .buffer_addrs
-        .insert_placed_extent(env.slab_va + 4096, 4096)
-        .expect("tok1");
-
     env.setup_graphics_om_rs();
-    let list = env.cl.as_void_ptr();
-    // Draw 1: bind ONLY param 0 SRV [0..8192) (AllGuest -> slab_bda).
+    env.clear_host_calls();
     // SAFETY: Live command list and D3D12 COM objects.
     unsafe {
-        cmd_set_graphics_root_signature(list, rs.as_void_ptr());
+        cmd_set_graphics_root_signature(list, gfx_rs.as_void_ptr());
         cmd_set_pipeline_state(list, gfx_pso.as_void_ptr());
         cmd_set_graphics_root_shader_resource_view(list, 0, env.slab_va);
+        cmd_set_graphics_root_32bit_constants(list, 1, 2, CONST1.as_ptr().cast(), 0);
+        cmd_set_graphics_root_32bit_constants(list, 2, 4, CONST0.as_ptr().cast(), 0);
+        cmd_set_graphics_root_descriptor_table(list, 3, env.table_handle);
         cmd_draw_instanced(list, 3, 1, 0, 0);
     }
-    assert_eq!(env.root_descriptor_tuples(), vec![(0, env.slab_bda, 8192)]);
+    assert_eq!(
+        env.root_descriptor_tuples(),
+        vec![(0, env.shadow_bda, 8192)]
+    );
 
-    // Draw 2: bind ONLY param 1 UAV [4096..8192), leaving param 0 SRV untouched.
-    // `prepare_graphics_shadow_state` must promote [4096..8192) AND loop to promote
-    // overlapping param 0 [0..8192) outside the render pass before Draw 2 flushes.
+    // Switch ShadowArena OFF mid-list and change ONLY constant param 1 -> Draw 2 must flush ALL 4,
+    // reverting unchanged graphics SRV param 0 back to guest (slab_bda, 65536).
+    env.rt_control.set_diag_psb_uma_mode(DiagPsbUmaMode::Off);
     env.clear_host_calls();
     // SAFETY: Live command list.
     unsafe {
-        cmd_set_graphics_root_unordered_access_view(list, 1, env.slab_va + 4096);
+        cmd_set_graphics_root_32bit_constant(list, 1, 111, 0);
         cmd_draw_instanced(list, 3, 1, 0, 0);
     }
-    let d2_calls = env.host.root_descriptor_calls.lock().unwrap().clone();
     assert_eq!(
-        d2_calls.len(),
-        2,
-        "draw 2 must bind both param 0 and 1: {d2_calls:?}"
+        env.root_descriptor_tuples(),
+        vec![(0, env.slab_bda, 65536)],
+        "switching ShadowArena off mid-list must revert unchanged graphics descriptor to guest reach"
     );
-    assert!(
-        d2_calls
-            .iter()
-            .any(|d| d.parameter == 0 && d.address == env.shadow_bda && d.size == 8192),
-        "unchanged graphics SRV param 0 must be promoted and rebound to shadow_bda: {d2_calls:?}"
+    {
+        let rcs = env.host.root_constant_calls.lock().unwrap();
+        assert_eq!(rcs.len(), 2);
+        assert!(rcs.contains(&(1, vec![111, 66])));
+        assert!(rcs.contains(&(2, CONST0.to_vec())));
+    }
+    assert_eq!(env.host.table_calls.lock().unwrap().len(), 1);
+
+    // Subsequent change of constant param 1 with ShadowArena still OFF sends ONLY param 1.
+    env.clear_host_calls();
+    // SAFETY: Live command list.
+    unsafe {
+        cmd_set_graphics_root_32bit_constant(list, 1, 222, 0);
+        cmd_draw_instanced(list, 3, 1, 0, 0);
+    }
+    assert!(env.host.root_descriptor_calls.lock().unwrap().is_empty());
+    assert_eq!(
+        *env.host.root_constant_calls.lock().unwrap(),
+        vec![(1, vec![222, 66])]
     );
-    assert!(
-        d2_calls
-            .iter()
-            .any(|d| d.parameter == 1 && d.address == env.shadow_bda + 4096 && d.size == 4096),
-        "graphics UAV param 1 must bind shadow_bda + 4096: {d2_calls:?}"
+    assert!(env.host.table_calls.lock().unwrap().is_empty());
+
+    // Switching ShadowArena back ON then OFF with zero root edits replays both transitions cleanly.
+    env.rt_control
+        .set_diag_psb_uma_mode(DiagPsbUmaMode::ShadowArena);
+    env.clear_host_calls();
+    // SAFETY: Live command list.
+    unsafe { cmd_draw_instanced(list, 3, 1, 0, 0) };
+    assert_eq!(
+        env.root_descriptor_tuples(),
+        vec![(0, env.shadow_bda, 8192)]
     );
+    assert_eq!(env.host.root_constant_calls.lock().unwrap().len(), 2);
+    assert_eq!(env.host.table_calls.lock().unwrap().len(), 1);
+
+    env.rt_control.set_diag_psb_uma_mode(DiagPsbUmaMode::Off);
+    env.clear_host_calls();
+    // SAFETY: Live command list.
+    unsafe { cmd_draw_instanced(list, 3, 1, 0, 0) };
+    assert_eq!(env.root_descriptor_tuples(), vec![(0, env.slab_bda, 65536)]);
+    assert_eq!(env.host.root_constant_calls.lock().unwrap().len(), 2);
+    assert_eq!(env.host.table_calls.lock().unwrap().len(), 1);
+
+    // Steady-state draw with ShadowArena OFF emits zero calls.
+    env.clear_host_calls();
+    // SAFETY: Live command list.
+    unsafe { cmd_draw_instanced(list, 3, 1, 0, 0) };
+    assert!(env.host.root_descriptor_calls.lock().unwrap().is_empty());
+    assert!(env.host.root_constant_calls.lock().unwrap().is_empty());
+    assert!(env.host.table_calls.lock().unwrap().is_empty());
 }

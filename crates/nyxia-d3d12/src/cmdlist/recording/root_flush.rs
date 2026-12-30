@@ -9,158 +9,6 @@ use std::sync::Arc;
 use super::{Recording, ReplayOp};
 
 impl Recording {
-    /// Promote shadowed graphics root UAVs and `Mixed` CBV/SRVs outside any render pass to a
-    /// bounded fixpoint (`descriptors.len() + 1` passes) so a promotion by one root descriptor
-    /// also validates and promotes overlapping graphics root descriptors before
-    /// `flush_graphics_root_with_shadow` runs inside the render pass (`allow_in_band_promote = false`).
-    fn promote_graphics_shadow_root_descriptors(
-        &mut self,
-        host: &dyn HostGpu,
-        sa: &super::super::shadow_arena::ShadowArenaOwner,
-        record_write_extents: bool,
-    ) -> Result<(), &'static str> {
-        let max_passes = self.graphics_root.descriptors.len().saturating_add(1);
-        let mut root_promotions: Vec<(BufferId, u64, u64)> = Vec::new();
-        let mut restore_indirect_chunks: Vec<BufferId> = Vec::new();
-        for pass in 0..max_passes {
-            root_promotions.clear();
-            restore_indirect_chunks.clear();
-            {
-                let active_params = self
-                    .graphics_root
-                    .pso_params
-                    .as_deref()
-                    .map(Vec::as_slice)
-                    .unwrap_or(&self.graphics_root.params);
-                for (&param, &(address, size, buf_id_opt, _)) in &self.graphics_root.descriptors {
-                    let Some(buf_id) = buf_id_opt else {
-                        continue;
-                    };
-                    let Some(entry) = sa.get(buf_id) else {
-                        continue;
-                    };
-                    let Some(slab_off) = address.checked_sub(entry.slab_host_bda) else {
-                        return Err("invalid_shadow_offset");
-                    };
-                    let is_uav = matches!(
-                        active_params.get(param as usize),
-                        Some(crate::root_sig::RootParamMeta::Uav { .. })
-                    ) || (param < 64
-                        && (self.graphics_pso_mutating_root_param_mask & (1u64 << param)) != 0);
-                    let end = slab_off.saturating_add(size);
-                    let class = entry.classify_range(slab_off, end);
-                    let needs_shadow = is_uav
-                        || class != super::super::shadow_arena::RangeClassification::AllGuest;
-                    if needs_shadow {
-                        let chunk_buf = match entry.resolve_range(slab_off, size) {
-                            Ok((_, _, chunk_buf)) => chunk_buf,
-                            Err(
-                                super::super::shadow_arena::ShadowResolveError::CrossesChunkBoundary,
-                            ) => {
-                                return Err("shadow_chunk_crossing");
-                            }
-                            Err(_) => return Err("invalid_shadow_offset"),
-                        };
-                        if is_uav
-                            && self.is_shadow_chunk_in_indirect_state(chunk_buf)
-                            && !restore_indirect_chunks.contains(&chunk_buf)
-                        {
-                            restore_indirect_chunks.push(chunk_buf);
-                        }
-                        if is_uav && pass == 0 && record_write_extents {
-                            let unclamped = self
-                                .graphics_root
-                                .unclamped_uma_descriptors
-                                .contains(&param);
-                            sa.note_write_extent(
-                                ExtentSource::GraphicsRoot,
-                                buf_id,
-                                slab_off,
-                                (!unclamped).then_some(size),
-                            );
-                        }
-                        if class != super::super::shadow_arena::RangeClassification::AllShadow {
-                            root_promotions.push((buf_id, slab_off, size));
-                        }
-                    }
-                }
-            }
-
-            if root_promotions.is_empty() && restore_indirect_chunks.is_empty() {
-                break;
-            }
-            let has_promotions = !root_promotions.is_empty();
-            if has_promotions && pass + 1 == max_passes {
-                // Only reached under sustained concurrent CPU invalidations; restore any indirect
-                // chunk required by UAVs and exit bounded.
-                if !restore_indirect_chunks.is_empty() {
-                    self.end_pass_if_active(host);
-                    let Some(cmd) = self.ensure_segment_kind(host, CommandListKind::Graphics)
-                    else {
-                        return Err("ensure_segment_failed");
-                    };
-                    for &chunk_buf in &restore_indirect_chunks {
-                        if let Err(e) =
-                            self.restore_shadow_chunk_indirect_to_uav(host, cmd, chunk_buf)
-                        {
-                            let reason = crate::trace::classify_host_pipeline_error(&e);
-                            self.record_err_for("ShadowRestoreIndirectChunks", Err(e));
-                            return Err(reason);
-                        }
-                    }
-                }
-                break;
-            }
-
-            self.end_pass_if_active(host);
-            let Some(cmd) = self.ensure_segment_kind(host, CommandListKind::Graphics) else {
-                return Err("ensure_segment_failed");
-            };
-            if has_promotions {
-                if let Err(e) = self.restore_shadow_indirect_chunks_to_uav(host, cmd) {
-                    let reason = crate::trace::classify_host_pipeline_error(&e);
-                    self.record_err_for("ShadowRestoreIndirectChunks", Err(e));
-                    return Err(reason);
-                }
-            } else {
-                for &chunk_buf in &restore_indirect_chunks {
-                    if let Err(e) = self.restore_shadow_chunk_indirect_to_uav(host, cmd, chunk_buf)
-                    {
-                        let reason = crate::trace::classify_host_pipeline_error(&e);
-                        self.record_err_for("ShadowRestoreIndirectChunks", Err(e));
-                        return Err(reason);
-                    }
-                }
-                break;
-            }
-
-            let pre_promote_gen = sa.generation();
-            let mut any_promoted = false;
-            for &(buf_id, slab_off, size) in &root_promotions {
-                match sa.promote_range_to_shadow(
-                    host,
-                    cmd,
-                    CommandListKind::Graphics,
-                    buf_id,
-                    slab_off,
-                    size,
-                    super::super::shadow_arena::PromoteMode::ReadModifyWrite,
-                ) {
-                    Ok(promoted) => any_promoted |= promoted,
-                    Err(e) => {
-                        let reason = crate::trace::classify_host_pipeline_error(&e);
-                        self.record_err_for("ShadowPromoteGraphicsRoot", Err(e));
-                        return Err(reason);
-                    }
-                }
-            }
-            if !any_promoted && sa.generation() == pre_promote_gen {
-                break;
-            }
-        }
-        Ok(())
-    }
-
     /// Prepare `ShadowArena` state for a graphics/mesh draw strictly BEFORE opening a render pass
     /// (`#1066`):
     /// - Reconciles coherent zero-copy UMA CPU writes over active `Shadow` 4 KiB pages.
@@ -185,13 +33,69 @@ impl Recording {
             return Ok(());
         }
 
-        self.promote_graphics_shadow_root_descriptors(host, sa, true)?;
+        // Check whether any bound graphics root descriptor needs in-band ReadModifyWrite promotion.
+        let active_params = self
+            .graphics_root
+            .pso_params
+            .as_deref()
+            .map(Vec::as_slice)
+            .unwrap_or(&self.graphics_root.params);
+        let mut root_promotions: Vec<(gantry_host_api::BufferId, u64, u64)> = Vec::new();
+        let mut restore_indirect_chunks: Vec<BufferId> = Vec::new();
+        for (&param, &(address, size, buf_id_opt, _)) in &self.graphics_root.descriptors {
+            let Some(buf_id) = buf_id_opt else {
+                continue;
+            };
+            let Some(entry) = sa.get(buf_id) else {
+                continue;
+            };
+            let Some(slab_off) = address.checked_sub(entry.slab_host_bda) else {
+                return Err("invalid_shadow_offset");
+            };
+            let is_uav = matches!(
+                active_params.get(param as usize),
+                Some(crate::root_sig::RootParamMeta::Uav { .. })
+            ) || (param < 64
+                && (self.graphics_pso_mutating_root_param_mask & (1u64 << param)) != 0);
+            let end = slab_off.saturating_add(size);
+            let class = entry.classify_range(slab_off, end);
+            let needs_shadow =
+                is_uav || class != super::super::shadow_arena::RangeClassification::AllGuest;
+            if needs_shadow {
+                let chunk_buf = match entry.resolve_range(slab_off, size) {
+                    Ok((_, _, chunk_buf)) => chunk_buf,
+                    Err(super::super::shadow_arena::ShadowResolveError::CrossesChunkBoundary) => {
+                        return Err("shadow_chunk_crossing");
+                    }
+                    Err(_) => return Err("invalid_shadow_offset"),
+                };
+                if is_uav
+                    && self.is_shadow_chunk_in_indirect_state(chunk_buf)
+                    && !restore_indirect_chunks.contains(&chunk_buf)
+                {
+                    restore_indirect_chunks.push(chunk_buf);
+                }
+                if is_uav {
+                    let unclamped = self
+                        .graphics_root
+                        .unclamped_uma_descriptors
+                        .contains(&param);
+                    sa.note_write_extent(
+                        ExtentSource::GraphicsRoot,
+                        buf_id,
+                        slab_off,
+                        (!unclamped).then_some(size),
+                    );
+                }
+                if class != super::super::shadow_arena::RangeClassification::AllShadow {
+                    root_promotions.push((buf_id, slab_off, size));
+                }
+            }
+        }
 
-        // Check whether bound IA vertex/index buffers need shadow routing/re-binding using a
-        // post-root-promotion, pre-IA-resolve `Acquire` snapshot so both root promotions and
-        // concurrent generation bumps are never swallowed.
-        let ia_gen = sa.generation();
-        let ia_needs_check = self.last_ia_shadow_generation != ia_gen
+        // Check whether bound IA vertex/index buffers need shadow routing/re-binding.
+        let cur_gen = sa.generation();
+        let ia_needs_check = self.last_ia_shadow_generation != cur_gen
             && (!self.vertex_buffers.is_empty() || self.index_buffer.is_some());
         let mut ia_needs_copy_outside_pass = false;
         if ia_needs_check {
@@ -214,20 +118,47 @@ impl Recording {
             }
         }
 
-        let needs_restore_all = ia_needs_copy_outside_pass
+        let needs_restore_all = !root_promotions.is_empty()
+            || ia_needs_copy_outside_pass
             || (!self.in_pass
                 && !self.shadow_chunks_in_indirect_state.is_empty()
                 && (!self.graphics_root.tables.is_empty()
                     || self.bound_cbv_srv_uav_heap.is_some()));
-        if needs_restore_all {
+        if needs_restore_all || !restore_indirect_chunks.is_empty() {
             self.end_pass_if_active(host);
             let Some(cmd) = self.ensure_segment_kind(host, CommandListKind::Graphics) else {
                 return Err("ensure_segment_failed");
             };
-            if let Err(e) = self.restore_shadow_indirect_chunks_to_uav(host, cmd) {
-                let reason = crate::trace::classify_host_pipeline_error(&e);
-                self.record_err_for("ShadowRestoreIndirectChunks", Err(e));
-                return Err(reason);
+            if needs_restore_all {
+                if let Err(e) = self.restore_shadow_indirect_chunks_to_uav(host, cmd) {
+                    let reason = crate::trace::classify_host_pipeline_error(&e);
+                    self.record_err_for("ShadowRestoreIndirectChunks", Err(e));
+                    return Err(reason);
+                }
+            } else {
+                for chunk_buf in restore_indirect_chunks {
+                    if let Err(e) = self.restore_shadow_chunk_indirect_to_uav(host, cmd, chunk_buf)
+                    {
+                        let reason = crate::trace::classify_host_pipeline_error(&e);
+                        self.record_err_for("ShadowRestoreIndirectChunks", Err(e));
+                        return Err(reason);
+                    }
+                }
+            }
+            for (buf_id, slab_off, size) in root_promotions {
+                if let Err(e) = sa.promote_range_to_shadow(
+                    host,
+                    cmd,
+                    CommandListKind::Graphics,
+                    buf_id,
+                    slab_off,
+                    size,
+                    super::super::shadow_arena::PromoteMode::ReadModifyWrite,
+                ) {
+                    let reason = crate::trace::classify_host_pipeline_error(&e);
+                    self.record_err_for("ShadowPromoteGraphicsRoot", Err(e));
+                    return Err(reason);
+                }
             }
         }
         // Descriptor-table and bindless `CBV_SRV_UAV` heap reconciliation for graphics is deferred
@@ -318,13 +249,7 @@ impl Recording {
                 }
             }
             self.ia_shadow_redirected = any_ia_shadow;
-            self.last_ia_shadow_generation = ia_gen;
-
-            // If resolving a `Mixed` VB/IB promoted shadow pages overlapping a graphics root SRV,
-            // promote the newly-`Mixed` root SRV outside the render pass before `ensure_pass_open`.
-            if sa.generation() != ia_gen && !self.graphics_root.descriptors.is_empty() {
-                self.promote_graphics_shadow_root_descriptors(host, sa, false)?;
-            }
+            self.last_ia_shadow_generation = sa.generation();
         }
 
         if sa.generation() != self.last_graphics_shadow_generation {
@@ -354,7 +279,10 @@ impl Recording {
         }
         let active_shadow = if shadow_mode { shadow_arena } else { None };
         let shadow_gen = active_shadow.map_or(0, |sa| sa.generation());
-        if shadow_gen != self.last_graphics_shadow_generation {
+        let shadow_changed =
+            active_shadow.is_some() && shadow_gen != self.last_graphics_shadow_generation;
+        let shadow_switched_off = self.graphics_root.last_flush_shadow_mode && !shadow_mode;
+        if shadow_changed || shadow_switched_off || (shadow_mode && self.graphics_root.is_dirty()) {
             self.graphics_root.mark_all_dirty();
         }
         let needs_empty_check = self.graphics_root.has_emptied_slots_since_last_check();
@@ -424,11 +352,11 @@ impl Recording {
                 if let Some(epoch) = empty_epoch {
                     self.graphics_root.last_empty_slot_epoch = epoch;
                 }
-                // Record the pre-flush `Acquire` snapshot (never a post-flush load) so any
-                // concurrent `ShadowArena` generation advance during the flush stays visible to
-                // the next draw.
-                if self.last_graphics_shadow_generation != shadow_gen {
-                    self.last_graphics_shadow_generation = shadow_gen;
+                self.graphics_root.last_flush_shadow_mode = shadow_mode;
+                if let Some(sa) = active_shadow {
+                    self.last_graphics_shadow_generation = sa.generation();
+                } else {
+                    self.last_graphics_shadow_generation = 0;
                 }
                 Ok(())
             }
@@ -437,171 +365,6 @@ impl Recording {
                 self.record_err_for("FlushGraphicsRoot", Err(e));
                 Err(reason)
             }
-        }
-    }
-
-    /// Pre-validate and pre-promote shadowed compute root descriptors to a bounded fixpoint
-    /// before emitting any host root-argument calls.
-    ///
-    /// - Any chunk-crossing descriptor in `dirty` fails closed (`Err("shadow_chunk_crossing")`)
-    ///   before any promotion or host call runs.
-    /// - Any promotion triggered by a dirty mutating/UAV or `Mixed` descriptor (or any concurrent
-    ///   generation advance during promotion) expands `dirty` to all parameters and re-validates
-    ///   and pre-promotes every live descriptor—including unchanged descriptors skipped by a
-    ///   partial flush and descriptors that would have been visited earlier in `HashMap` order—
-    ///   until ownership stabilizes (bounded at `descriptors.len() + 1` passes).
-    /// - `*shadow_gen` is updated to the `Acquire` snapshot taken strictly BEFORE the final
-    ///   host-binding pass so concurrent generation advances during host binding are never
-    ///   swallowed.
-    fn prepare_compute_shadow_root_descriptors(
-        &mut self,
-        host: &dyn HostGpu,
-        cmd: CommandListId,
-        sa: &super::super::shadow_arena::ShadowArenaOwner,
-        dirty: &mut super::RootDirtySet,
-        shadow_gen: &mut u64,
-    ) -> Result<(), &'static str> {
-        let max_passes = self.compute_root.descriptors.len().saturating_add(1);
-        let mut to_promote: Vec<(BufferId, u64, u64)> = Vec::new();
-        for pass in 0..max_passes {
-            to_promote.clear();
-            {
-                let active_params = self
-                    .compute_root
-                    .pso_params
-                    .as_deref()
-                    .map(Vec::as_slice)
-                    .unwrap_or(&self.compute_root.params);
-                for (&param, &(address, size, buf_id_opt, _)) in &self.compute_root.descriptors {
-                    if !dirty.contains(param) {
-                        continue;
-                    }
-                    let Some(buf_id) = buf_id_opt else {
-                        continue;
-                    };
-                    let Some(entry) = sa.get(buf_id) else {
-                        continue;
-                    };
-                    let Some(slab_off) = address.checked_sub(entry.slab_host_bda) else {
-                        return Err("invalid_shadow_offset");
-                    };
-                    let is_uav = matches!(
-                        active_params.get(param as usize),
-                        Some(crate::root_sig::RootParamMeta::Uav { .. })
-                    ) || (param < 64
-                        && (self.compute_pso_mutating_root_param_mask & (1u64 << param)) != 0);
-                    let end = slab_off.saturating_add(size);
-                    let class = entry.classify_range(slab_off, end);
-                    let needs_shadow = is_uav
-                        || class != super::super::shadow_arena::RangeClassification::AllGuest;
-                    if needs_shadow {
-                        match entry.resolve_range(slab_off, size) {
-                            Ok(_) => {}
-                            Err(
-                                super::super::shadow_arena::ShadowResolveError::CrossesChunkBoundary,
-                            ) => {
-                                return Err("shadow_chunk_crossing");
-                            }
-                            Err(_) => return Err("invalid_shadow_offset"),
-                        }
-                        if class != super::super::shadow_arena::RangeClassification::AllShadow {
-                            to_promote.push((buf_id, slab_off, size));
-                        }
-                    }
-                }
-            }
-            if to_promote.is_empty() || pass + 1 == max_passes {
-                break;
-            }
-            let mut any_promoted = false;
-            for &(buf_id, slab_off, size) in &to_promote {
-                match sa.promote_range_to_shadow(
-                    host,
-                    cmd,
-                    CommandListKind::Compute,
-                    buf_id,
-                    slab_off,
-                    size,
-                    super::super::shadow_arena::PromoteMode::ReadModifyWrite,
-                ) {
-                    Ok(promoted) => any_promoted |= promoted,
-                    Err(e) => {
-                        let reason = crate::trace::classify_host_pipeline_error(&e);
-                        self.record_err_for("FlushComputeRoot", Err(e));
-                        return Err(reason);
-                    }
-                }
-            }
-            let post_gen = sa.generation();
-            if any_promoted || post_gen != *shadow_gen {
-                self.compute_root.mark_all_dirty();
-                *dirty = self.compute_root.dirty;
-                *shadow_gen = post_gen;
-            } else {
-                break;
-            }
-        }
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn flush_compute_root_pass(
-        &mut self,
-        host: &dyn HostGpu,
-        cmd: CommandListId,
-        pso_ordinal: Option<u64>,
-        active_shadow: Option<&super::super::shadow_arena::ShadowArenaOwner>,
-        dirty: super::RootDirtySet,
-        promoted_out: Option<&mut bool>,
-    ) -> gantry_host_api::GpuResult<()> {
-        if let Some(seg) = self.segments.last_mut() {
-            let ops_start = seg.replay_ops.len();
-            let res = self.compute_root.flush_dirty_with_bound_tables_inner(
-                host,
-                cmd,
-                CommandListKind::Compute,
-                "compute",
-                &mut seg.replay_ops,
-                Some(&mut self.bound_table_ranges),
-                pso_ordinal,
-                active_shadow,
-                self.compute_pso_mutating_root_param_mask,
-                true,
-                dirty,
-                promoted_out,
-            );
-            for op in &seg.replay_ops[ops_start..] {
-                if let ReplayOp::SetRootDescriptor(desc)
-                | ReplayOp::SetMutatingRootDescriptor(desc) = op
-                {
-                    self.segment_bound_descriptor_params.insert(desc.parameter);
-                }
-            }
-            res
-        } else {
-            let mut scratch = Vec::new();
-            let res = self.compute_root.flush_dirty_with_bound_tables_inner(
-                host,
-                cmd,
-                CommandListKind::Compute,
-                "compute",
-                &mut scratch,
-                Some(&mut self.bound_table_ranges),
-                pso_ordinal,
-                active_shadow,
-                self.compute_pso_mutating_root_param_mask,
-                true,
-                dirty,
-                promoted_out,
-            );
-            for op in &scratch {
-                if let ReplayOp::SetRootDescriptor(desc)
-                | ReplayOp::SetMutatingRootDescriptor(desc) = op
-                {
-                    self.segment_bound_descriptor_params.insert(desc.parameter);
-                }
-            }
-            res
         }
     }
 
@@ -647,8 +410,10 @@ impl Recording {
                 return Err(reason);
             }
         }
-        let mut shadow_gen = active_shadow.map_or(0, |sa| sa.generation());
-        if shadow_gen != self.last_shadow_generation {
+        let shadow_gen = active_shadow.map_or(0, |sa| sa.generation());
+        let shadow_changed = active_shadow.is_some() && shadow_gen != self.last_shadow_generation;
+        let shadow_switched_off = self.compute_root.last_flush_shadow_mode && !shadow_mode;
+        if shadow_changed || shadow_switched_off || (shadow_mode && self.compute_root.is_dirty()) {
             self.compute_root.mark_all_dirty();
         }
         let needs_empty_check = self.compute_root.has_emptied_slots_since_last_check();
@@ -681,82 +446,127 @@ impl Recording {
             self.compute_root.last_empty_slot_epoch = empty_epoch;
             return Ok(());
         }
-
-        let mut dirty = self.compute_root.dirty;
-        let mut empty_epoch: Option<u64> = None;
-        let mut retried = false;
-        loop {
-            if let Some(sa) = active_shadow.filter(|sa| sa.has_any()) {
-                self.prepare_compute_shadow_root_descriptors(
-                    &**host,
-                    cmd,
-                    sa,
-                    &mut dirty,
-                    &mut shadow_gen,
-                )?;
-            }
-            if !retried && needs_empty_check {
-                empty_epoch = match self
-                    .compute_root
-                    .ensure_unchanged_tables_written_if_emptied(
-                        &**host,
-                        "compute",
-                        pso_ordinal,
-                        dirty,
-                    ) {
-                    Ok(epoch) => Some(epoch),
-                    Err(e) => {
-                        let reason = crate::trace::classify_host_pipeline_error(&e);
-                        self.record_err_for("FlushComputeRoot", Err(e));
-                        return Err(reason);
-                    }
+        // Pre-validate bound root descriptors that will route to `S_shadow` (UAV/mutating or
+        // non-`AllGuest` CBV/SRV) so a chunk-crossing descriptor fails closed with zero partial
+        // root state flushed.
+        if let Some(sa) = active_shadow.filter(|sa| sa.has_any()) {
+            let active_params = self
+                .compute_root
+                .pso_params
+                .as_deref()
+                .map(Vec::as_slice)
+                .unwrap_or(&self.compute_root.params);
+            for (&param, &(address, size, buf_id_opt, _)) in &self.compute_root.descriptors {
+                let Some(buf_id) = buf_id_opt else {
+                    continue;
                 };
-            }
-            let mut promoted_in_flush = false;
-            let res = self.flush_compute_root_pass(
-                &**host,
-                cmd,
-                pso_ordinal,
-                active_shadow,
-                dirty,
-                active_shadow.map(|_| &mut promoted_in_flush),
-            );
-            match res {
-                Ok(()) => {
-                    if promoted_in_flush {
-                        // Only reachable if another thread invalidated a pre-promoted range
-                        // between `prepare_compute_shadow_root_descriptors` and binding, forcing
-                        // an in-band re-promotion inside `flush_dirty_with_bound_tables_inner`.
-                        self.compute_root.mark_all_dirty();
-                        if !retried {
-                            retried = true;
-                            dirty = self.compute_root.dirty;
-                            shadow_gen = active_shadow.map_or(0, |sa| sa.generation());
-                            continue;
+                let Some(entry) = sa.get(buf_id) else {
+                    continue;
+                };
+                let Some(slab_off) = address.checked_sub(entry.slab_host_bda) else {
+                    return Err("invalid_shadow_offset");
+                };
+                let is_uav = matches!(
+                    active_params.get(param as usize),
+                    Some(crate::root_sig::RootParamMeta::Uav { .. })
+                ) || (param < 64
+                    && (self.compute_pso_mutating_root_param_mask & (1u64 << param)) != 0);
+                let needs_shadow = is_uav
+                    || entry.classify_range(slab_off, slab_off.saturating_add(size))
+                        != super::super::shadow_arena::RangeClassification::AllGuest;
+                if needs_shadow {
+                    match entry.resolve_range(slab_off, size) {
+                        Ok(_) => {}
+                        Err(
+                            super::super::shadow_arena::ShadowResolveError::CrossesChunkBoundary,
+                        ) => {
+                            return Err("shadow_chunk_crossing");
                         }
-                        // Bounded retry exhausted under sustained contention: leave `dirty = all`
-                        // and keep `last_shadow_generation` at the pre-flush `shadow_gen`
-                        // (`< sa.generation()`) so the next dispatch re-flushes.
+                        Err(_) => return Err("invalid_shadow_offset"),
                     }
-                    if let Some(epoch) = empty_epoch {
-                        self.compute_root.last_empty_slot_epoch = epoch;
-                    }
-                    // Record the pre-flush `Acquire` snapshot (never a post-flush load) so any
-                    // concurrent `ShadowArena` generation advance during the flush stays visible
-                    // to the next dispatch.
-                    if self.last_shadow_generation != shadow_gen {
-                        self.last_shadow_generation = shadow_gen;
-                    }
-                    return Ok(());
                 }
+            }
+        }
+        let dirty = self.compute_root.dirty;
+        let empty_epoch = if needs_empty_check {
+            match self
+                .compute_root
+                .ensure_unchanged_tables_written_if_emptied(&**host, "compute", pso_ordinal, dirty)
+            {
+                Ok(epoch) => Some(epoch),
                 Err(e) => {
-                    if promoted_in_flush {
-                        self.compute_root.mark_all_dirty();
-                    }
                     let reason = crate::trace::classify_host_pipeline_error(&e);
                     self.record_err_for("FlushComputeRoot", Err(e));
                     return Err(reason);
                 }
+            }
+        } else {
+            None
+        };
+        let res = if let Some(seg) = self.segments.last_mut() {
+            let ops_start = seg.replay_ops.len();
+            let res = self.compute_root.flush_dirty_with_bound_tables(
+                &**host,
+                cmd,
+                CommandListKind::Compute,
+                "compute",
+                &mut seg.replay_ops,
+                Some(&mut self.bound_table_ranges),
+                pso_ordinal,
+                active_shadow,
+                self.compute_pso_mutating_root_param_mask,
+                true,
+                dirty,
+            );
+            for op in &seg.replay_ops[ops_start..] {
+                if let ReplayOp::SetRootDescriptor(desc)
+                | ReplayOp::SetMutatingRootDescriptor(desc) = op
+                {
+                    self.segment_bound_descriptor_params.insert(desc.parameter);
+                }
+            }
+            res
+        } else {
+            let mut scratch = Vec::new();
+            let res = self.compute_root.flush_dirty_with_bound_tables(
+                &**host,
+                cmd,
+                CommandListKind::Compute,
+                "compute",
+                &mut scratch,
+                Some(&mut self.bound_table_ranges),
+                pso_ordinal,
+                active_shadow,
+                self.compute_pso_mutating_root_param_mask,
+                true,
+                dirty,
+            );
+            for op in &scratch {
+                if let ReplayOp::SetRootDescriptor(desc)
+                | ReplayOp::SetMutatingRootDescriptor(desc) = op
+                {
+                    self.segment_bound_descriptor_params.insert(desc.parameter);
+                }
+            }
+            res
+        };
+        match res {
+            Ok(()) => {
+                if let Some(epoch) = empty_epoch {
+                    self.compute_root.last_empty_slot_epoch = epoch;
+                }
+                self.compute_root.last_flush_shadow_mode = shadow_mode;
+                if let Some(sa) = active_shadow {
+                    self.last_shadow_generation = sa.generation();
+                } else {
+                    self.last_shadow_generation = 0;
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let reason = crate::trace::classify_host_pipeline_error(&e);
+                self.record_err_for("FlushComputeRoot", Err(e));
+                Err(reason)
             }
         }
     }
