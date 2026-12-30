@@ -751,6 +751,7 @@ impl PhaseRootState {
             .unwrap_or(&self.params);
         for (&param, &(address, size, buffer_id, _)) in &self.descriptors {
             // The shadow arena copies and redirects by the recorded size, so it keeps that one.
+            let recorded = size;
             let size = match self.descriptor_reach.get(&param) {
                 Some(&reach) if shadow_active.is_none() => reach,
                 _ => size,
@@ -888,10 +889,16 @@ impl PhaseRootState {
             // Always retain the original (pre-redirect) descriptor in `replay_ops` so replaying
             // after shadow refresh/eviction resolves against the live shadow state instead of a
             // baked-in retired chunk BDA (`#1015`).
+            // A replay under the shadow arena classifies and promotes by its size, and a shadow may
+            // exist by then; without the arena the replay pushes what the live bind did.
             let replay_desc = RootDescriptor {
                 parameter: param,
                 address,
-                size,
+                size: if shadow_arena.is_some() {
+                    recorded
+                } else {
+                    size
+                },
             };
             match host.set_root_descriptor(cmd, live_desc) {
                 Ok(()) => replay_ops.push(if is_mutating_param {

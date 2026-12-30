@@ -896,9 +896,6 @@ fn record_root_descriptor(
         .state
         .buffer_addrs
         .resolve_host_address_covering_with_rebar_provenance(&*obj.state.host, gpu_va, min_span);
-    if let Some((buf_id, host_addr, rem, _, _)) = translated_covering {
-        crate::short_views::note(&obj.state, is_compute, buf_id, host_addr, rem, whole_placed);
-    }
     // In default `Off` mode, perform ZERO extra extent lookups or clamps on the bind path.
     let diag_mode = obj.state.rt_control.diag_psb_uma_mode();
     let fast_verified_extent = if diag_mode.uses_verified_extent()
@@ -926,6 +923,8 @@ fn record_root_descriptor(
     if !kind.matches(meta) {
         return;
     }
+    // Bytes behind the address in the entry it was found in, for the counts.
+    let entry_rem;
     let (
         addr,
         size,
@@ -937,6 +936,7 @@ fn record_root_descriptor(
         is_verified_bounded,
     ) = if let Some((buf_id, host_addr, rem, is_uma_slab, is_rebar_coherent)) = translated_covering
     {
+        entry_rem = rem;
         let base_bounded = placed_rem.map_or(rem, |logical_rem| rem.min(logical_rem));
         let is_unclamped_uma = is_uma_slab && !is_rebar_coherent && placed_rem.is_none();
         let (bounded, is_verified_bounded) = match fast_verified_extent {
@@ -987,7 +987,6 @@ fn record_root_descriptor(
                 return;
             }
         };
-        crate::short_views::note(&obj.state, is_compute, buf_id, host_addr, rem, whole_placed);
         let placed_rem_after_src = obj
             .state
             .buffer_addrs
@@ -1040,6 +1039,8 @@ fn record_root_descriptor(
             phase.set_descriptor_reach(param_index, rem);
         }
         rec.ensure_recording_epoch();
+        drop(rec);
+        crate::short_views::note(&obj.state, is_compute, buf_id, host_addr, rem, whole_placed);
         return;
     } else {
         let (buf_id, host_addr, rem, is_uma_slab, is_rebar_coherent) = match obj
@@ -1052,6 +1053,7 @@ fn record_root_descriptor(
             }
             None => (None, gpu_va, ROOT_DESC_MIN_SPAN, false, false),
         };
+        entry_rem = rem;
         let base_bounded = placed_rem.map_or(rem, |logical_rem| rem.min(logical_rem));
         let is_unclamped_uma = is_uma_slab && !is_rebar_coherent && placed_rem.is_none();
         if diag_mode.uses_verified_extent() && is_unclamped_uma {
@@ -1095,6 +1097,8 @@ fn record_root_descriptor(
                 phase.mark_verified_bounded(param_index);
             }
             rec.ensure_recording_epoch();
+            drop(rec);
+            count_root_view(obj, is_compute, buf_id, host_addr, rem, whole_placed);
             return;
         }
         let extent_meta = capture_guest_extent_meta(gpu_va, placed_rem_src, is_unclamped_uma);
@@ -1130,6 +1134,26 @@ fn record_root_descriptor(
         phase.set_descriptor_reach(param_index, rem);
     }
     rec.ensure_recording_epoch();
+    drop(rec);
+    count_root_view(obj, is_compute, buffer_id, addr, entry_rem, whole_placed);
+}
+
+/// Count a view that was recorded. A list of another origin keeps an address that names no
+/// buffer as it is.
+fn count_root_view(
+    obj: &ID3D12GraphicsCommandList,
+    compute: bool,
+    buffer: Option<gantry_host_api::BufferId>,
+    bound_at: u64,
+    reached: u64,
+    whole_placed: Option<u64>,
+) {
+    match buffer {
+        Some(buffer) => {
+            crate::short_views::note(&obj.state, compute, buffer, bound_at, reached, whole_placed);
+        }
+        None => crate::short_views::note_unresolved(compute, "unmapped_va"),
+    }
 }
 
 nyxia_guest_fn! {
