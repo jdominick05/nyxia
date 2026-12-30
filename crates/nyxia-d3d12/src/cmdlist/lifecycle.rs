@@ -112,6 +112,41 @@ pub(crate) fn new_command_list_with_reaper_and_timeline(
     )
 }
 
+/// Create a new desktop `ID3D12GraphicsCommandList` sharing the device's
+/// [`DeferredHostHandleReaper`] and [`crate::resource::DeviceTimeline`], initially in the closed
+/// state (`ID3D12Device4::CreateCommandList1`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn new_closed_command_list_with_reaper_and_timeline(
+    host: Arc<dyn HostGpu>,
+    descriptors: Arc<DescriptorRegistry>,
+    buffer_addrs: Arc<BufferAddressRegistry>,
+    deferred_host_handle_reaper: Arc<DeferredHostHandleReaper>,
+    device_timeline: Option<Arc<crate::resource::DeviceTimeline>>,
+    va_table: Option<Arc<GpuVaTableOwner>>,
+    rt_control: Arc<crate::rt_control::RtControlState>,
+    rt_timestamps: Option<Arc<crate::rt_control::RtTimestampCollector>>,
+    list_type: D3D12_COMMAND_LIST_TYPE,
+) -> GpuResult<ComPtr<ID3D12GraphicsCommandList>> {
+    new_command_list_with_vtbl_and_allocator(
+        &CMDLIST_VTBL,
+        host,
+        descriptors,
+        buffer_addrs,
+        Arc::new(RwLock::new(HashMap::new())),
+        None,
+        None,
+        deferred_host_handle_reaper,
+        device_timeline,
+        va_table,
+        rt_control,
+        rt_timestamps,
+        list_type,
+        std::ptr::null_mut(),
+        false,
+        true,
+    )
+}
+
 /// Create a new Xbox-origin `ID3D12GraphicsCommandList` COM object using
 /// [`ID3D12XboxGraphicsCommandListVtbl`] (`XBOX_CMDLIST_VTBL`) in the recording state.
 pub fn new_xbox_command_list(
@@ -259,6 +294,50 @@ pub(crate) fn new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
         list_type,
         initial_pso,
         true,
+        false,
+    )
+}
+
+/// Create a new Xbox-origin `ID3D12GraphicsCommandList` sharing the device's
+/// [`DeferredHostHandleReaper`] and [`crate::resource::DeviceTimeline`], initially in the closed
+/// state (`ID3D12Device4::CreateCommandList1`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn new_closed_xbox_command_list_with_uma_allocator_reaper_and_timeline(
+    host: Arc<dyn HostGpu>,
+    descriptors: Arc<DescriptorRegistry>,
+    buffer_addrs: Arc<BufferAddressRegistry>,
+    dual_depth_uav_textures: Arc<DualDepthUavRegistry>,
+    uma_importer: Option<Arc<UmaAutoImporter>>,
+    resource_allocator: Option<Arc<dyn crate::exports::GuestResourceAllocator>>,
+    deferred_host_handle_reaper: Arc<DeferredHostHandleReaper>,
+    device_timeline: Option<Arc<crate::resource::DeviceTimeline>>,
+    va_table: Option<Arc<GpuVaTableOwner>>,
+    rt_control: Arc<crate::rt_control::RtControlState>,
+    rt_timestamps: Option<Arc<crate::rt_control::RtTimestampCollector>>,
+    list_type: D3D12_COMMAND_LIST_TYPE,
+) -> GpuResult<ComPtr<ID3D12GraphicsCommandList>> {
+    // SAFETY: Identical layout guarantee to `new_xbox_command_list_with_uma_allocator_reaper_and_timeline`.
+    let vtbl: &'static ID3D12GraphicsCommandListVtbl = unsafe {
+        &*(&XBOX_CMDLIST_VTBL as *const ID3D12XboxGraphicsCommandListVtbl
+            as *const ID3D12GraphicsCommandListVtbl)
+    };
+    new_command_list_with_vtbl_and_allocator(
+        vtbl,
+        host,
+        descriptors,
+        buffer_addrs,
+        dual_depth_uav_textures,
+        uma_importer,
+        resource_allocator,
+        deferred_host_handle_reaper,
+        device_timeline,
+        va_table,
+        rt_control,
+        rt_timestamps,
+        list_type,
+        std::ptr::null_mut(),
+        true,
+        true,
     )
 }
 
@@ -295,6 +374,7 @@ pub(super) fn new_command_list_with_vtbl(
         list_type,
         initial_pso,
         is_xbox,
+        false,
     )
 }
 
@@ -315,23 +395,29 @@ fn new_command_list_with_vtbl_and_allocator(
     list_type: D3D12_COMMAND_LIST_TYPE,
     initial_pso: *mut c_void,
     is_xbox: bool,
+    start_closed: bool,
 ) -> GpuResult<ComPtr<ID3D12GraphicsCommandList>> {
-    let kind = default_kind_for_type(list_type);
-    let id = host.create_command_list(kind)?;
-    if let Err(e) = host.begin_command_list(id) {
-        host.destroy_command_list(id);
-        return Err(e);
-    }
-    let rec = Recording {
-        list_type,
-        is_xbox,
-        segments: vec![Segment {
+    let segments = if start_closed {
+        Vec::new()
+    } else {
+        let kind = default_kind_for_type(list_type);
+        let id = host.create_command_list(kind)?;
+        if let Err(e) = host.begin_command_list(id) {
+            host.destroy_command_list(id);
+            return Err(e);
+        }
+        vec![Segment {
             id,
             kind,
             ended: false,
             dispatch_count: 0,
             replay_ops: Vec::new(),
-        }],
+        }]
+    };
+    let rec = Recording {
+        list_type,
+        is_xbox,
+        segments,
         has_split_compute_segments: false,
         scratch_buffers: Vec::new(),
         inline_upload_blocks: Vec::new(),
@@ -343,7 +429,7 @@ fn new_command_list_with_vtbl_and_allocator(
         pending_uma_copies: Vec::new(),
         pending_query_resolves: Vec::new(),
         bound_table_ranges: Vec::new(),
-        closed: false,
+        closed: start_closed,
         submitted_since_reset: false,
         in_pass: false,
         device_timeline,
@@ -659,7 +745,9 @@ pub(super) unsafe fn cmd_reset_inner(
             crate::trace::trace_cmdlist_lifecycle_error("Reset", "concurrent_submit_during_reset");
             return E_FAIL;
         }
-        for seg in rec.segments.drain(1..) {
+        // A list from `CreateCommandList1` has no segment before its first `Reset`.
+        let kept = rec.segments.len().min(1);
+        for seg in rec.segments.drain(kept..) {
             obj.state.host.destroy_command_list(seg.id);
         }
         let wanted = default_kind_for_type(rec.list_type);

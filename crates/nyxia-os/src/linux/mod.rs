@@ -9,6 +9,7 @@
 mod clock;
 mod library;
 mod memory;
+mod system_memory;
 #[cfg(test)]
 mod tests;
 mod uapi;
@@ -18,4 +19,5 @@ pub use clock::LinuxClock;
 pub use library::LinuxSignedLibraryLoader;
 pub use memory::LinuxMemory;
 pub(crate) use memory::LinuxPhysicalSection;
+pub use system_memory::LinuxSystemMemory;
 pub use watch::LinuxPageWatch;

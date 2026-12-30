@@ -827,8 +827,8 @@ fn device_vtable_raw_slot_dispatch() {
     type HrSlotFn =
         nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT);
     let notimpl_slots = [
-        30usize, 31, 32, 33, 40, 44, 45, 46, 49, 50, 51, 52, 53, 55, 57, 59, 60, 61, 62, 65, 66,
-        67, 74, 75,
+        30usize, 31, 32, 33, 40, 44, 45, 46, 49, 50, 52, 53, 55, 57, 59, 60, 61, 62, 65, 66, 67,
+        74, 75,
     ];
     for slot in notimpl_slots {
         let f = slot_fn!(vtbl, slot, HrSlotFn);
@@ -854,6 +854,8 @@ fn device_vtable_raw_slot_dispatch() {
     for implemented_slot in [34usize, 35, 54, 69, 70, 76, 77] {
         assert!(!notimpl_slots.contains(&implemented_slot));
     }
+    // Slot 51 (`CreateCommandList1`) is implemented and covered by `d3d12_legal_inputs`.
+    assert!(!notimpl_slots.contains(&51));
     // Slot 73 (`CreateShaderCacheSession`) has dedicated tests in `shader_cache_tests.rs`.
     assert!(!notimpl_slots.contains(&73));
     // Slots 78/79 have dedicated origin-aware handler tests in `device_78_79_tests.rs`.
@@ -1176,7 +1178,8 @@ fn new_public_stubs_dispatch_and_values() {
         );
     }
 
-    // Slot 72: GetCopyableFootprints1 void no-op, sentinel outputs untouched.
+    // Slot 72: GetCopyableFootprints1 ignores invalid/null `this` without touching outputs and
+    // reports `u64::MAX` for a null descriptor on a live device.
     type GetCopyableFootprints1Fn = nyxia_guest_fn_ptr!(
         unsafe extern "win64" fn(
             *mut c_void,
@@ -1198,7 +1201,7 @@ fn new_public_stubs_dispatch_and_values() {
     let mut total = 0x99AA_BBCC_DDEE_FF00u64;
     unsafe {
         footprints1(
-            dp,
+            std::ptr::null_mut(),
             0xDEAD_BEEFusize as *const c_void,
             0xFFFF_FFFF,
             0xFFFF_FFFF,
@@ -1208,22 +1211,26 @@ fn new_public_stubs_dispatch_and_values() {
             &mut row_size,
             &mut total,
         );
-        footprints1(
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            0,
-            0,
-            0,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        );
     }
     assert_eq!(layouts, layouts_before);
     assert_eq!(num_rows, 0xABCD);
     assert_eq!(row_size, 0x1122_3344_5566_7788);
     assert_eq!(total, 0x99AA_BBCC_DDEE_FF00);
+    unsafe {
+        footprints1(
+            dp,
+            std::ptr::null(),
+            0,
+            1,
+            0,
+            layouts.as_mut_ptr().cast(),
+            &mut num_rows,
+            &mut row_size,
+            &mut total,
+        );
+    }
+    assert_eq!(layouts, layouts_before);
+    assert_eq!(total, u64::MAX);
 }
 
 #[test]
@@ -1523,8 +1530,9 @@ fn struct_returning_slots_dual_convention_and_preserve_device_header() {
         assert!(unsafe { slot26(a1, a2, 0x5A, D3D12_HEAP_TYPE_UPLOAD) }.is_null());
     }
 
-    // Slots 56 and 68: both conventions write the sentinel, preserve trailing guard bytes, never
-    // read resource_descs, and leave pResourceAllocationInfo1 byte-identical.
+    // Slots 56 and 68: both conventions write valid totals and per-resource entries for valid
+    // descriptors, return the sentinel on null descriptors without touching pResourceAllocationInfo1,
+    // and preserve trailing guard bytes.
     let slot56 = slot_fn!(vtbl, 56usize, Slot56Fn);
     for sret_first in [false, true] {
         let mut out = GuardedAllocInfo {
@@ -1535,7 +1543,6 @@ fn struct_returning_slots_dual_convention_and_preserve_device_header() {
             trailing: [0xBC; 16],
         };
         let mut info1 = [0xA5u8; 64];
-        let unreadable_desc = 0xDEAD_BEEFusize as *const D3D12_RESOURCE_DESC;
         let ret = unsafe {
             if sret_first {
                 slot56(
@@ -1543,7 +1550,7 @@ fn struct_returning_slots_dual_convention_and_preserve_device_header() {
                     dp,
                     1,
                     1,
-                    unreadable_desc,
+                    std::ptr::null(),
                     info1.as_mut_ptr().cast(),
                 )
             } else {
@@ -1552,7 +1559,7 @@ fn struct_returning_slots_dual_convention_and_preserve_device_header() {
                     mut_ptr(&mut out.value),
                     1,
                     1,
-                    unreadable_desc,
+                    std::ptr::null(),
                     info1.as_mut_ptr().cast(),
                 )
             }
@@ -1561,6 +1568,36 @@ fn struct_returning_slots_dual_convention_and_preserve_device_header() {
         assert_eq!(out.value, sentinel);
         assert_eq!(out.trailing, [0xBC; 16]);
         assert!(info1.iter().all(|&b| b == 0xA5));
+
+        let mut ok_out = GuardedAllocInfo {
+            value: D3D12_RESOURCE_ALLOCATION_INFO::default(),
+            trailing: [0xBC; 16],
+        };
+        let ret_ok = unsafe {
+            if sret_first {
+                slot56(
+                    mut_ptr(&mut ok_out.value),
+                    dp,
+                    1,
+                    1,
+                    &desc,
+                    std::ptr::null_mut(),
+                )
+            } else {
+                slot56(
+                    dp,
+                    mut_ptr(&mut ok_out.value),
+                    1,
+                    1,
+                    &desc,
+                    std::ptr::null_mut(),
+                )
+            }
+        };
+        assert_eq!(ret_ok, &raw mut ok_out.value);
+        assert!(ok_out.value.size_in_bytes >= 256);
+        assert_ne!(ok_out.value.size_in_bytes, u64::MAX);
+        assert_eq!(ok_out.trailing, [0xBC; 16]);
     }
     for (a1, a2) in [
         (dp, null_result),
@@ -1581,7 +1618,6 @@ fn struct_returning_slots_dual_convention_and_preserve_device_header() {
             trailing: [0xDE; 16],
         };
         let mut info1 = [0x5Au8; 64];
-        let unreadable_desc = 0xDEAD_BEEFusize as *const c_void;
         let ret = unsafe {
             if sret_first {
                 slot68(
@@ -1589,7 +1625,7 @@ fn struct_returning_slots_dual_convention_and_preserve_device_header() {
                     dp,
                     1,
                     1,
-                    unreadable_desc,
+                    std::ptr::null(),
                     info1.as_mut_ptr().cast(),
                 )
             } else {
@@ -1598,7 +1634,7 @@ fn struct_returning_slots_dual_convention_and_preserve_device_header() {
                     mut_ptr(&mut out.value),
                     1,
                     1,
-                    unreadable_desc,
+                    std::ptr::null(),
                     info1.as_mut_ptr().cast(),
                 )
             }
@@ -1804,7 +1840,8 @@ fn device_registry_multiple_live_devices_and_sret_calls_on_remaining_device() {
         unsafe { slot56(mut_ptr(&mut out56), dp_b, 1, 1, &desc, std::ptr::null_mut()) },
         &raw mut out56
     );
-    assert_eq!(out56, sentinel);
+    // Slot 56 answers for a valid descriptor, as slot 25 does.
+    assert_eq!(out56, out25);
 
     let slot68 = slot_fn!(vtbl_b, 68usize, Slot68Fn);
     let mut out68 = D3D12_RESOURCE_ALLOCATION_INFO {

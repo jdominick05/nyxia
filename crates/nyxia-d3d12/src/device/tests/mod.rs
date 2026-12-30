@@ -1495,6 +1495,8 @@ fn gpu_execution_milestones_record_all_call_sites_end_to_end() {
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let before = snapshot_gpu_execution_milestones();
+    // Other tests submit command lists at the same time, so this one is counted on this thread.
+    let own_before = crate::trace::snapshot_thread_milestones();
 
     // 1. Compute PSO: 1 success, 1 malformed failure.
     let cs_ok = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -1823,7 +1825,8 @@ fn gpu_execution_milestones_record_all_call_sites_end_to_end() {
     assert_eq!(delta.successful_graphics_psos, 1);
     assert_eq!(delta.draw_calls, 2);
     assert_eq!(delta.compute_dispatches, 2);
-    assert_eq!(delta.command_list_submissions, 2);
+    let own = crate::trace::snapshot_thread_milestones().saturating_sub(own_before);
+    assert_eq!(own.command_list_submissions, 2);
     assert_eq!(delta.completed_gpu_submissions, 1);
     assert_eq!(delta.presented_frames, 3);
 }

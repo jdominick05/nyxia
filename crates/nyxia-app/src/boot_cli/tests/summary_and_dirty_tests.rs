@@ -1407,3 +1407,20 @@ fn milestones_summary_from_snapshot_propagates_ignored_command_list_calls() {
     assert_eq!(summary.copy_tiles_unsupported, 3);
     assert_eq!(summary.discard_resource_unsupported, 4);
 }
+
+#[test]
+fn a_dstorage_difference_names_only_the_requests_that_failed_since() {
+    use nyxia_hle::dstorage::{DStorageTelemetrySnapshot, format_dstorage_telemetry_summary};
+
+    let mut before = DStorageTelemetrySnapshot::default();
+    before.failed_requests.note("src_eof", "none", 0, 8);
+    let mut after = before.clone();
+    after.failed_requests.note("dst_unpinned", "none", 0, 16);
+
+    let delta = dstorage_telemetry_delta(&after, &before);
+    let line = format_dstorage_telemetry_summary(&delta);
+    assert!(
+        line.contains("failed_requests=[dst_unpinned format=none mode=0 size=16 x1]"),
+        "{line}"
+    );
+}

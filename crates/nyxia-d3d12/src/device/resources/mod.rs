@@ -65,6 +65,38 @@ pub(super) enum GantryResourceDesc {
     Texture(TextureDesc, Format),
 }
 
+/// Resolve `MipLevels == 0` on a texture descriptor to the full mip chain count
+/// (`floor(log2(max(width, height, depth))) + 1`; one for a multisampled texture), leaving
+/// explicit mip counts and buffers unchanged.
+pub(super) fn resolve_texture_mip_levels(rd: &D3D12_RESOURCE_DESC) -> u16 {
+    if rd.dimension == D3D12_RESOURCE_DIMENSION_BUFFER || rd.mip_levels != 0 {
+        return rd.mip_levels;
+    }
+    if rd.sample_desc.count > 1 {
+        return 1;
+    }
+    let w = (rd.width.min(u64::from(u32::MAX)) as u32).max(1);
+    let h = if rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D {
+        1
+    } else {
+        rd.height.max(1)
+    };
+    let d = if rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        u32::from(rd.depth_or_array_size).max(1)
+    } else {
+        1
+    };
+    let max_dim = w.max(h).max(d);
+    (32 - max_dim.leading_zeros()) as u16
+}
+
+/// Return a copy of `rd` with `MipLevels == 0` expanded to the resolved full mip chain count for
+/// texture resources so `ID3D12Resource::GetDesc` and view creation observe the actual mip count.
+pub(super) fn with_resolved_mip_levels(mut rd: D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_DESC {
+    rd.mip_levels = resolve_texture_mip_levels(&rd);
+    rd
+}
+
 pub(super) fn d3d12_resource_desc_to_gantry(
     rd: &D3D12_RESOURCE_DESC,
     memory_class: MemoryClass,
@@ -152,7 +184,7 @@ pub(super) fn d3d12_resource_desc_to_gantry_with_state(
                 _ => TextureDesc::texture_2d(rd.width as u32, rd.height, format, usage)
                     .with_layers(u32::from(rd.depth_or_array_size).max(1)),
             }
-            .with_mips(u32::from(rd.mip_levels).max(1))
+            .with_mips(u32::from(resolve_texture_mip_levels(rd)).max(1))
             .in_memory(memory_class)
             .starting_in(initial_state);
             tex_desc.sample_count = rd.sample_desc.count.max(1);

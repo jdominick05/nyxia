@@ -15,6 +15,7 @@
 pub(crate) mod completion;
 #[cfg(not(test))]
 mod completion;
+mod cpu_writes;
 mod diag;
 mod present;
 mod submit;
@@ -61,6 +62,8 @@ use crate::types::{
 };
 
 use completion::{COMPLETION_DROP_TIMEOUT, QueueTimeline, wait_fence_for_shutdown};
+use cpu_writes::QueueWrites;
+pub(crate) use cpu_writes::WritesAhead;
 use diag::{compute_rgba8_pixel_stats, emit_queue_diag_line};
 use vtable::{QUEUE_VTBL, QUEUE_VTBL_XBOX};
 
@@ -465,6 +468,8 @@ pub struct CommandQueueState {
     timeline: Mutex<Option<QueueTimeline>>,
     /// Lock-free indicator that `timeline` has been initialized.
     has_timeline: AtomicBool,
+    /// CPU writes that a fence signalled by this queue has to wait for.
+    writes: QueueWrites,
     /// Lazily created timeline fence chaining chunked `ExecuteCommandLists` submissions.
     ///
     /// Lock ordering: always acquired after `timeline` (never before).
@@ -1305,6 +1310,7 @@ pub(crate) fn new_command_queue_for_device(
             sync_cmd_pool: Mutex::new(Vec::new()),
             timeline: Mutex::new(None),
             has_timeline: AtomicBool::new(false),
+            writes: QueueWrites::default(),
             chunk_chain_fence: Mutex::new(None),
             frame_pacer: Mutex::new(None),
             rt_timestamps: Mutex::new(None),

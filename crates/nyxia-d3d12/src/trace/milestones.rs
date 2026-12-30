@@ -1089,9 +1089,7 @@ pub(crate) fn record_draw_call_with_ordinal() -> u64 {
 
 /// Increment `command_list_submissions`.
 pub fn record_command_list_submission() {
-    GPU_MILESTONES
-        .command_list_submissions
-        .fetch_add(1, Ordering::Relaxed);
+    count(|m| &m.command_list_submissions, 1);
 }
 
 /// Increment `completed_gpu_submissions`.

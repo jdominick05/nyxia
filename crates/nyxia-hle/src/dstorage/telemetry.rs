@@ -33,6 +33,8 @@ pub struct DStorageTelemetrySnapshot {
     pub status_completed_ok: u64,
     /// Total status array completions recorded with a failure `HRESULT` (`< 0`) or invalid slot.
     pub status_completed_err: u64,
+    /// The failed requests by kind.
+    pub failed_requests: super::failures::DStorageFailedRequests,
     /// Total `EnqueueSetEvent` operations accepted into queues.
     pub event_enqueued: u64,
     /// Total queued event notifications successfully signaled during `Submit`.
@@ -246,6 +248,7 @@ pub fn dstorage_telemetry_snapshot() -> DStorageTelemetrySnapshot {
         status_enqueued: TELEMETRY_STATUS_ENQUEUED.load(Ordering::Relaxed),
         status_completed_ok: TELEMETRY_STATUS_COMPLETED_OK.load(Ordering::Relaxed),
         status_completed_err: TELEMETRY_STATUS_COMPLETED_ERR.load(Ordering::Relaxed),
+        failed_requests: super::failures::failed_requests(),
         event_enqueued: TELEMETRY_EVENT_ENQUEUED.load(Ordering::Relaxed),
         event_signaled: TELEMETRY_EVENT_SIGNALED.load(Ordering::Relaxed),
         event_failed: TELEMETRY_EVENT_FAILED.load(Ordering::Relaxed),
@@ -280,10 +283,11 @@ pub fn format_dstorage_telemetry_summary(snap: &DStorageTelemetrySnapshot) -> St
     }
 
     let mut out = format!(
-        "dstorage: status(enq={}, ok={}, err={}) event(enq={}, ok={}, fail={}) signal(enq={}, ok={}, fail={}) bcpack(reqs={total_bcpack_reqs}, bytes={total_bcpack_bytes}, phys={total_bcpack_phys}, distinct_dst={}, saturated={}, modes=[",
+        "dstorage: status(enq={}, ok={}, err={}){} event(enq={}, ok={}, fail={}) signal(enq={}, ok={}, fail={}) bcpack(reqs={total_bcpack_reqs}, bytes={total_bcpack_bytes}, phys={total_bcpack_phys}, distinct_dst={}, saturated={}, modes=[",
         snap.status_enqueued,
         snap.status_completed_ok,
         snap.status_completed_err,
+        snap.failed_requests.status_text(),
         snap.event_enqueued,
         snap.event_signaled,
         snap.event_failed,

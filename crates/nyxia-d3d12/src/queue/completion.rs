@@ -20,6 +20,7 @@ use crate::resource::{is_committed_readable_guest_range, is_committed_writable_g
 use crate::trace::trace_xbox_copymem_skipped;
 
 use super::QUEUE_TIMESTAMP_FREQUENCY_HZ;
+use super::cpu_writes::{CpuWrites, ReleaseOnExit, WritesAhead};
 use super::submit::virtual_clock_tick_nanos;
 
 /// Bounded poll interval for `wait_fence` on the completion worker and queue drop so shutdown
@@ -280,6 +281,8 @@ pub(super) struct CompletionWorkItem {
     pub(super) query_resolves: Vec<QueuedQueryResolve>,
     pub(super) bop_writes: Vec<QueuedBopWrite>,
     pub(super) has_shared_readbacks: bool,
+    /// Writes of other queues that this work waited for; they go first.
+    pub(super) after: Vec<WritesAhead>,
 }
 
 impl CompletionWorkItem {
@@ -890,6 +893,7 @@ impl ScratchBufferReaper {
 
 pub(super) struct QueueCompletionWorker {
     reaper: Arc<ScratchBufferReaper>,
+    writes: Arc<CpuWrites>,
     shared: Arc<(Mutex<QueueCompletionInner>, Condvar)>,
     thread: Option<JoinHandle<()>>,
 }
@@ -961,7 +965,10 @@ pub(super) fn execute_bop_writes(writes: &[QueuedBopWrite]) {
 }
 
 impl QueueCompletionWorker {
-    pub(super) fn new(reaper: &Arc<ScratchBufferReaper>) -> Result<Self, GpuError> {
+    pub(super) fn new(
+        reaper: &Arc<ScratchBufferReaper>,
+        writes: &Arc<CpuWrites>,
+    ) -> Result<Self, GpuError> {
         let host = Arc::clone(&reaper.host);
         let fence = reaper.fence();
         let shared = Arc::new((
@@ -974,10 +981,12 @@ impl QueueCompletionWorker {
         let worker_host = host;
         let worker_reaper = Arc::clone(reaper);
         let worker_shared = Arc::clone(&shared);
+        let worker_writes = Arc::clone(writes);
         let thread = std::thread::Builder::new()
             .name("nyxia-queue-completion".to_string())
             .spawn(move || {
                 crate::frame_cost::mark_background_thread();
+                let release = ReleaseOnExit(worker_writes);
                 loop {
                     let item = {
                         let (lock, cvar) = &*worker_shared;
@@ -1015,6 +1024,19 @@ impl QueueCompletionWorker {
                             }
                         }
                     }
+                    // Bounded once the queue shuts down, as the wait for the fence above is.
+                    let mut shut_down_at = None;
+                    for writes in &item.after {
+                        if aborted {
+                            break;
+                        }
+                        aborted = !writes.wait(|| {
+                            let (lock, _) = &*worker_shared;
+                            lock.lock().unwrap_or_else(|p| p.into_inner()).shutdown
+                                && shut_down_at.get_or_insert_with(Instant::now).elapsed()
+                                    > COMPLETION_DROP_TIMEOUT
+                        });
+                    }
                     if aborted {
                         // Abort remaining queued work without writing guest memory or destroying
                         // buffers on an unconfirmed fence (e.g. DeviceLost or shutdown with a
@@ -1048,11 +1070,13 @@ impl QueueCompletionWorker {
                     if writes_cpu {
                         worker_reaper.cpu_work.fetch_sub(1, Ordering::AcqRel);
                     }
+                    release.0.finish(item.fence_value);
                 }
             })
             .map_err(|_| GpuError::InvalidArgument("failed to spawn queue completion thread"))?;
         Ok(Self {
             reaper: Arc::clone(reaper),
+            writes: Arc::clone(writes),
             shared,
             thread: Some(thread),
         })
@@ -1061,6 +1085,7 @@ impl QueueCompletionWorker {
     pub(super) fn enqueue(&self, item: CompletionWorkItem) {
         if item.writes_cpu() {
             self.reaper.cpu_work.fetch_add(1, Ordering::AcqRel);
+            self.writes.queue(item.fence_value);
         }
         let (lock, cvar) = &*self.shared;
         let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
