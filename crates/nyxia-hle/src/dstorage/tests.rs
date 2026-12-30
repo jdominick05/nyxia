@@ -413,6 +413,7 @@ pub(crate) fn lock_and_reset_telemetry_for_test() -> std::sync::MutexGuard<'stat
     // interleave with tests asserting exact global HLE trace ring contents, and so global
     // DirectStorage telemetry deltas are serialized cleanly across parallel tests.
     let guard = crate::trace::lock_trace_for_test();
+    super::failures::reset_for_test();
     TELEMETRY_STATUS_ENQUEUED.store(0, Ordering::Relaxed);
     TELEMETRY_STATUS_COMPLETED_OK.store(0, Ordering::Relaxed);
     TELEMETRY_STATUS_COMPLETED_ERR.store(0, Ordering::Relaxed);
@@ -4265,4 +4266,85 @@ fn xbox_async_concurrent_submit_and_close_never_drops_or_hangs() {
             assert_eq!(status_release(status_ptr), 0);
         }
     }
+}
+
+/// A status entry and a fence signal come after every request before them: many in flight at
+/// once, one of which fails.
+#[test]
+fn status_and_signal_follow_a_wave_with_a_failed_request() {
+    const REQUESTS: usize = 24;
+    const BAD: usize = 11;
+    let _tlock = lock_and_reset_telemetry_for_test();
+    let (ctx, temp_dir, file_ptr) = make_test_kernel_and_file("wave", b"unused");
+    let _kguard = KernelContext::enter(&ctx);
+    let queue_ptr = make_test_queue(QueueFlavor::Xbox);
+    let status_ptr = make_test_status_array(1);
+    let sources: Vec<Vec<u8>> = (0..REQUESTS).map(|i| vec![i as u8 + 1; 1 << 16]).collect();
+    let mut targets = vec![vec![0u8; 1 << 16]; REQUESTS];
+    let addresses: Vec<usize> = targets
+        .iter_mut()
+        .map(|t| t.as_mut_ptr() as usize)
+        .collect();
+    let status_addr = status_ptr as usize;
+    let seen = Arc::new(Mutex::new(None));
+    let seen_at_signal = Arc::clone(&seen);
+    let (fence_ptr, fence_log) = make_mock_fence(
+        &MOCK_FENCE_VTBL,
+        S_OK,
+        Some(Box::new(move |_| {
+            let filled = addresses
+                .iter()
+                .enumerate()
+                .filter(|&(i, &at)| {
+                    // SAFETY: each address is one of the live 64 KiB targets above.
+                    let target = unsafe { std::slice::from_raw_parts(at as *const u8, 1 << 16) };
+                    target.iter().all(|&b| b == i as u8 + 1)
+                })
+                .count();
+            // SAFETY: the status array outlives the queue.
+            let status = unsafe { status_is_complete(status_addr as *mut c_void, 0) };
+            *seen_at_signal.lock().unwrap_or_else(|e| e.into_inner()) = Some((filled, status));
+        })),
+    );
+
+    // SAFETY: all pointers are live test objects, and sources and targets outlive the drain.
+    unsafe {
+        let vtbl = &*(*(queue_ptr as *const *const IDStorageQueueX2Vtbl));
+        for (i, (source, target)) in sources.iter().zip(&mut targets).enumerate() {
+            let swizzle = u16::from(i == BAD);
+            let request = DStorageRequestXbox {
+                options: DStorageRequestOptionsXbox::new(1, false, 0, swizzle, false, false),
+                destination: DStorageRequestDestinationXbox {
+                    destination: target.as_mut_ptr() as *mut c_void,
+                },
+                destination_size: target.len() as u32,
+                source: DStorageRequestSourceXbox {
+                    source: source.as_ptr() as *const c_void,
+                },
+                source_size: source.len() as u32,
+                intermediate_size: 0,
+                cancellation_tag: i as u64,
+                name: std::ptr::null(),
+            };
+            (vtbl.enqueue_request)(queue_ptr, &request);
+        }
+        (vtbl.enqueue_status)(queue_ptr, status_ptr, 0);
+        (vtbl.enqueue_signal)(queue_ptr, fence_ptr, 1);
+        (vtbl.submit)(queue_ptr);
+        wait_status_complete(status_ptr, 0);
+        wait_queue_idle(queue_ptr);
+
+        assert_eq!(status_get_hresult(status_ptr, 0), E_NOTIMPL);
+        assert_eq!(fence_log.signals(), vec![1]);
+        assert_eq!(
+            *seen.lock().unwrap_or_else(|e| e.into_inner()),
+            Some((REQUESTS - 1, true)),
+            "every other target was written and the status complete when the fence was signalled"
+        );
+        assert_eq!(queue_release(queue_ptr), 0);
+        assert_eq!(status_release(status_ptr), 0);
+        assert_eq!(mock_fence_release(fence_ptr), 0);
+        assert_eq!(file_release(file_ptr), 0);
+    }
+    let _ = std::fs::remove_dir_all(&temp_dir);
 }
