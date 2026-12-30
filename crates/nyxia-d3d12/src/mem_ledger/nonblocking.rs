@@ -115,12 +115,14 @@ fn try_add_device_objects(
 ) -> Result<(), MemoryLedgerBusy> {
     let busy = |reason: &'static str| MemoryLedgerBusy { reason };
     if let Some(descriptors) = device.descriptors.upgrade() {
-        let (live, texture_view, slots) = descriptors
+        let counts = descriptors
             .try_token_counts()
             .ok_or_else(|| busy("descriptor_registry tokens lock held"))?;
-        views.tokens_live += live;
-        views.tokens_texture_view += texture_view;
-        views.token_slots += slots;
+        views.tokens_live += counts.live;
+        views.tokens_texture_view += counts.texture_view;
+        views.token_slots += counts.slots;
+        views.tokens_refused += counts.refused;
+        views.token_buffer_rows += counts.buffer_rows;
     }
     if let Some(reaper) = device.buffer_reaper.upgrade() {
         let (count, bytes) = reaper

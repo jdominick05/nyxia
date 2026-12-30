@@ -12,6 +12,8 @@ mod scan;
 mod storage;
 #[cfg(test)]
 mod sync_bench;
+mod token_room;
+mod view_token;
 
 #[cfg(test)]
 mod tests;
@@ -50,3 +52,6 @@ pub(crate) use storage::{
 pub(crate) use storage::{
     record_test_alloc_event, take_test_alloc_events, try_alloc_descriptor_heap_storage_or_release,
 };
+#[cfg(test)]
+pub(crate) use view_token::is_token_word;
+pub(crate) use view_token::{fill_slabs, with_slab};

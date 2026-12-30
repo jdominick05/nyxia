@@ -331,6 +331,8 @@ fn add_device_objects(device: &DeviceProbe, views: &mut ViewWalk, pending: &mut 
         views.tokens_live += live;
         views.tokens_texture_view += texture_view;
         views.token_slots += slots;
+        views.tokens_refused += descriptors.token_refusals();
+        views.token_buffer_rows += descriptors.token_buffer_rows();
     }
     if let Some(reaper) = device.buffer_reaper.upgrade() {
         pending.buffers += reaper.pending_count() as u64;
