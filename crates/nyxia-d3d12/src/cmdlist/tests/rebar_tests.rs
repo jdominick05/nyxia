@@ -1063,7 +1063,10 @@ fn compute_loop1_fails_closed_without_shadow_arena_and_two_phase_counts_bypass_o
         1,
         1,
         1,
-        false,
+        crate::cmdlist::recording::SkippedCall::Dispatch {
+            groups: [1, 1, 1],
+            flags: None,
+        },
     );
     assert!(admitted.is_some());
     assert!(shadow_arena.has_current_shadow(uma_buf));
@@ -1080,7 +1083,10 @@ fn compute_loop1_fails_closed_without_shadow_arena_and_two_phase_counts_bypass_o
         1,
         1,
         1,
-        false,
+        crate::cmdlist::recording::SkippedCall::Dispatch {
+            groups: [1, 1, 1],
+            flags: None,
+        },
     );
     assert!(admitted2.is_some());
     assert_eq!(telemetry.snapshot().rebar_shadow_bypasses, 2);
