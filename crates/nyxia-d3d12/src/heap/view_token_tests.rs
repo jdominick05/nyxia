@@ -10,7 +10,8 @@ use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass};
 use super::*;
 use crate::heap::DescriptorRegistry;
 use crate::heap::storage::{
-    CpuDescriptorSlot, HeapCpuBacking, OwnedHeapBacking, try_alloc_descriptor_heap_storage,
+    CpuDescriptorSlot, HeapCpuBacking, HeapEntry, OwnedHeapBacking,
+    try_alloc_descriptor_heap_storage,
 };
 use crate::types::{
     D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
@@ -326,7 +327,7 @@ fn a_newer_buffer_over_the_same_guest_range_does_not_hide_the_views_own() {
     let meta = created(desc, buffer, 0x100, GUEST + 0x100, false);
     // A placed buffer with memory of its own, over part of the same guest range.
     let other = host
-        .create_buffer(&BufferDesc::new(SIZE, BufferUsage::STORAGE).in_memory(MemoryClass::Upload))
+        .create_buffer(&BufferDesc::new(SIZE, BufferUsage::NONE).in_memory(MemoryClass::Upload))
         .expect("buffer");
     addresses.insert(GUEST + 0x80, SIZE, other);
 

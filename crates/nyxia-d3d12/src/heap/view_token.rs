@@ -31,7 +31,7 @@ use gantry_host_api::resource::Format;
 use gantry_host_api::{BufferId, HostGpu};
 
 use super::encoding::XBOX_DESC_TOKEN_MAGIC;
-use super::storage::{BufferViewMeta, HeapEntry};
+use super::storage::BufferViewMeta;
 use crate::cmdlist::BufferAddressRegistry;
 
 /// Top 16 bits of word 0 of a view's token. A table token's word 0 is
