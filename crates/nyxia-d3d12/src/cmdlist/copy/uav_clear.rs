@@ -149,9 +149,15 @@ unsafe fn record_clear_uav(
     };
 
     // A buffer is looked up under an epoch, and given back if the clear comes to nothing.
-    let epoch = matches!(res.state.inner.handle, ResourceHandle::Buffer(_))
-        .then(|| EpochForLookup::take_if_open(obj))
-        .flatten();
+    let epoch = if matches!(res.state.inner.handle, ResourceHandle::Buffer(_)) {
+        // A closed list: going on, a `Reset` could come in and leave the lookup without one.
+        let Some(epoch) = EpochForLookup::take_if_open(obj) else {
+            return;
+        };
+        Some(epoch)
+    } else {
+        None
+    };
     let mut rec = obj
         .state
         .recording
@@ -208,9 +214,6 @@ unsafe fn record_clear_uav(
             }
             let buf_size = res.state.inner.desc.width;
             let host_base_off = resolved.host_offset;
-            // A view that came out of its token has no buffer yet: here it is the cleared one.
-            let buffer_view_meta = buffer_view_meta
-                .map(|meta| crate::heap::with_slab(meta, &*obj.state.host, |_| Some(dst_buf)));
             let named = buffer_view_meta.and_then(|meta| {
                 guest_view_range(
                     meta.guest_va,
@@ -222,8 +225,10 @@ unsafe fn record_clear_uav(
             let (view_off, view_len) = if let Some(range) = named {
                 range
             } else if let Some(meta) = buffer_view_meta
-                && meta.slab_id == Some(dst_buf)
-                && meta.slab_offset >= host_base_off
+                // A view that came out of its token has no buffer yet: here it is the cleared
+                // one. Asked only now, as the buffer a view names may be destroyed.
+                .map(|meta| crate::heap::with_slab(meta, &*obj.state.host, |_| Some(dst_buf)))
+                .filter(|meta| meta.slab_id == Some(dst_buf) && meta.slab_offset >= host_base_off)
             {
                 let off = meta.slab_offset - host_base_off;
                 (off, meta.size.min(buf_size.saturating_sub(off)))

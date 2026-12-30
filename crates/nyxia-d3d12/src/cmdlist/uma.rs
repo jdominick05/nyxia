@@ -356,7 +356,7 @@ impl BufferAddressRegistry {
         }
     }
 
-    fn notify_shadow_evict(&self, id: BufferId) {
+    pub(crate) fn notify_shadow_evict(&self, id: BufferId) {
         let live: Vec<Arc<dyn ShadowEvictTarget>> = {
             let hooks = self
                 .shadow_evict_hooks
@@ -530,7 +530,7 @@ impl BufferAddressRegistry {
     ///
     /// Callers holding an outer lock (such as `UmaAutoImporter::imported_regions`) call this under
     /// the lock and invoke [`Self::notify_shadow_evict`] strictly after dropping it.
-    fn remove_entries_by_id(&self, id: BufferId) -> bool {
+    pub(crate) fn remove_entries_by_id(&self, id: BufferId) -> bool {
         let mut inner = self.entries.write().unwrap_or_else(|p| p.into_inner());
         if let Some(locations) = inner.by_id.remove(&id) {
             let removed_count = locations.len() as u64;

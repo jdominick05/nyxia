@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// Resolved host buffer backing over a UMA slab (or ReBAR slab / evictable placed import),
+/// Resolved host buffer backing over a UMA slab (or ReBAR slab),
 /// paired with its monotonic eviction flag (`None` for non-evictable backings).
 #[derive(Clone)]
 pub(crate) struct SlabLease {
@@ -61,38 +61,51 @@ impl UmaAutoImporter {
         None
     }
 
-    fn find_covering_evictable_placed_locked(
-        placed: &[Weak<Mutex<Option<ExternalHostImportBacking>>>],
+    /// Lend the import that a live placed buffer made over `[va .. va + size)`. Other buffers
+    /// use it from now on, so it becomes one of the importer's slabs: it no longer goes when
+    /// the buffer that made it is released, only when its memory is taken back.
+    fn adopt_covering_placed_locked(
+        &self,
+        state: &mut UmaImporterState,
         va: u64,
         size: u64,
     ) -> Option<SlabLease> {
         let req_end = va.checked_add(size)?;
-        let map_addr = usize::try_from(va).ok()?;
-        for weak in placed.iter().rev() {
-            let Some(slot_arc) = weak.upgrade() else {
-                continue;
-            };
-            let slot = slot_arc.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(backing) = slot.as_ref() {
-                let backing_end = backing.base.saturating_add(backing.size);
-                if va >= backing.base
-                    && req_end <= backing_end
-                    && !backing.evicted.load(Ordering::SeqCst)
-                {
-                    return Some(SlabLease {
-                        buf_id: backing.buf_id,
-                        host_offset: va - backing.base,
-                        map_addr,
-                        evicted: Some(Arc::clone(&backing.evicted)),
-                    });
+        let covers = |backing: &ExternalHostImportBacking| {
+            va >= backing.base
+                && req_end <= backing.base.saturating_add(backing.size)
+                && !backing.evicted.load(Ordering::SeqCst)
+        };
+        let backing = state
+            .evictable_placed_imports
+            .iter()
+            .rev()
+            .find_map(|weak| {
+                let slot_arc = weak.upgrade()?;
+                let mut slot = slot_arc.lock().unwrap_or_else(|p| p.into_inner());
+                if slot.as_ref().is_some_and(covers) {
+                    slot.take()
+                } else {
+                    None
                 }
-            }
-        }
-        None
+            })?;
+        let (base, bytes, buf_id) = (backing.base, backing.size, backing.buf_id);
+        state.slabs.push(ImportedUmaSlab {
+            base,
+            size: bytes,
+            buf_id,
+            pin: backing.pin,
+            range_guard: backing.range_guard,
+            touches_physical: true,
+            evicted: backing.evicted,
+        });
+        self.buffer_addrs.insert_uma_slab(base, bytes, buf_id);
+        self.note_reach(buf_id, base.saturating_add(bytes));
+        Self::find_covering_slab_lease(&state.slabs, va, size)
     }
 
-    /// Resolve a covering live host slab (or ReBAR slab / evictable placed import) for
-    /// `[va .. va + size)`, or import a fresh committed readable Xbox UMA slab covering it.
+    /// Resolve a covering live host slab (or ReBAR slab) for `[va .. va + size)`, lend a placed
+    /// buffer's import as a new slab, or import a fresh committed readable Xbox UMA slab.
     ///
     /// Returns a [`SlabLease`] carrying the host handle, offset, CPU-accessible VA, and monotonic
     /// eviction flag (for `MEM_PHYSICAL` imports), or a static reason string on refusal.
@@ -231,11 +244,9 @@ impl UmaAutoImporter {
                 }
                 Err("alias_changed") if attempt + 1 < 3 => continue,
                 Err("import_overlap") => {
-                    if let Some(lease) = Self::find_covering_evictable_placed_locked(
-                        &state.evictable_placed_imports,
-                        target_va,
-                        size,
-                    ) {
+                    if let Some(lease) =
+                        self.adopt_covering_placed_locked(&mut state, target_va, size)
+                    {
                         return Ok(lease);
                     }
                     return Err("import_overlap");

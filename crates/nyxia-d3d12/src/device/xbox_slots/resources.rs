@@ -35,7 +35,7 @@ use gantry_host_api::resource::{
 };
 use std::ffi::c_void;
 use std::mem::align_of;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use super::super::resources::{
@@ -620,11 +620,21 @@ unsafe fn xbox_create_placed_resource_x_inner(
                                         .buffer_addrs
                                         .insert_placed_extent(resource_location, rd.width);
                                     let buffer_addrs = Arc::clone(&dev.state.buffer_addrs);
-                                    let evicted_for_drop = Arc::clone(&evicted);
+                                    let slot = Arc::clone(&evictable);
                                     let on_drop: Box<dyn FnOnce() + Send + Sync> =
                                         Box::new(move || {
-                                            if !evicted_for_drop.load(Ordering::Acquire) {
-                                                buffer_addrs.remove_by_id(buf_id);
+                                            // The entries go with the import only while this
+                                            // buffer owns it: lent to another one it is the
+                                            // importer's, and an evicted one's are gone already.
+                                            // Under the slot's lock, so no lending comes between.
+                                            let removed = {
+                                                let slot =
+                                                    slot.lock().unwrap_or_else(|p| p.into_inner());
+                                                slot.is_some()
+                                                    && buffer_addrs.remove_entries_by_id(buf_id)
+                                            };
+                                            if removed {
+                                                buffer_addrs.notify_shadow_evict(buf_id);
                                             }
                                             if let Some(token) = token {
                                                 buffer_addrs.remove_placed_extent(token);

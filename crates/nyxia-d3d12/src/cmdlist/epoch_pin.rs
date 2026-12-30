@@ -11,6 +11,14 @@ use crate::resource::{BufferHandleResolution, ResolvedBufferHandle, ResourceInne
 use super::ID3D12GraphicsCommandList;
 use super::recording::Recording;
 
+#[cfg(test)]
+thread_local! {
+    /// Run once, when `take_if_open` has found its list closed and let go of it: where another
+    /// thread's `Reset` can come in.
+    pub(super) static AFTER_CLOSED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// A list's recording epoch, held from before a lookup. Dropped without [`Self::keep`], an epoch
 /// that this took is given back, as nothing was recorded under it.
 ///
@@ -43,6 +51,11 @@ impl<'a> EpochForLookup<'a> {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         if rec.closed {
+            drop(rec);
+            #[cfg(test)]
+            if let Some(after) = AFTER_CLOSED.with_borrow_mut(Option::take) {
+                after();
+            }
             return None;
         }
         let had = rec.recording_epoch.is_some();

@@ -3,7 +3,8 @@
 //! # Lock Order
 //!
 //! 1. `UmaAutoImporter::imported_regions` -> `EvictableExternalHostImport` ->
-//!    `BufferAddressRegistry::entries` (via `remove_entries_by_id` only).
+//!    `BufferAddressRegistry::entries` (via `remove_entries_by_id`, and `insert_uma_slab` where
+//!    a placed buffer's import is lent on).
 //! 2. `imported_regions` is always dropped before notifying `ShadowEvictTarget`
 //!    (`ShadowArenaCore::evict_shadow` -> `DeferredBufferReaper`), before calling
 //!    `DeviceTimeline` / `DeferredBufferReaper`, and before waiting on GPU work or destroying

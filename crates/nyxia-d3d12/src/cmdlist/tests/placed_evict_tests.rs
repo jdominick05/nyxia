@@ -22,7 +22,8 @@ use gantry_host_api::pipeline::{
     ShaderStage,
 };
 use gantry_host_api::resource::{
-    BufferDesc, BufferUsage, GpuAddress, MappedRange, MemoryClass, TextureDesc, TextureViewDesc,
+    BufferDesc, BufferUsage, Format, GpuAddress, MappedRange, MemoryClass, ResourceState,
+    TextureDesc, TextureDimension, TextureUsage, TextureViewDesc,
 };
 use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
 use gantry_host_api::{
@@ -31,11 +32,13 @@ use gantry_host_api::{
 };
 
 use super::{
-    cmd_copy_buffer_region, cmd_resource_barrier, cmd_set_compute_root_signature,
-    cmd_set_pipeline_state, xbox_cmdlist_ext_slot_146,
+    cmd_copy_buffer_region, cmd_copy_resource, cmd_copy_texture_region, cmd_resource_barrier,
+    cmd_set_compute_root_signature, cmd_set_pipeline_state, xbox_cmdlist_ext_slot_146,
 };
+use crate::cmdlist::copy::cmd_clear_unordered_access_view_uint;
 use crate::cmdlist::indirect::cmd_execute_indirect;
 use crate::cmdlist::new_xbox_command_list_with_uma_allocator_reaper_and_timeline;
+use crate::cmdlist::{cmd_close, cmd_reset};
 use crate::com::{ComPtr, E_FAIL, IID_ID3D12DESCRIPTOR_HEAP, S_OK};
 use crate::command_signature::{
     IndirectArgumentDesc, ValidatedCommandSignature, new_command_signature,
@@ -55,6 +58,7 @@ use crate::exports::{
 };
 use crate::heap::ID3D12DescriptorHeap;
 use crate::pipeline::new_compute_pipeline;
+use crate::queue::ScratchBufferReaper;
 use crate::resource::{
     ID3D12Resource, ResourceHandle, new_resource, snapshot_evicted_buffer_refusals,
 };
@@ -70,6 +74,13 @@ use crate::types::{
     D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_TRANSITION_BARRIER,
     D3D12_RESOURCE_UAV_BARRIER, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, DXGI_FORMAT_UNKNOWN,
     DXGI_SAMPLE_DESC,
+};
+use crate::types::{
+    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_TEXTURE_COPY_LOCATION,
+    D3D12_TEXTURE_COPY_LOCATION_UNION, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32_UINT,
 };
 
 const ALIGN: usize = 64 * 1024;
@@ -89,6 +100,7 @@ struct EvictionAuditHost {
     barriers: Mutex<Vec<Barrier>>,
     indirect_dispatches: Mutex<Vec<GpuAddress>>,
     descriptor_writes: Mutex<Vec<Descriptor>>,
+    texture_copy_sources: Mutex<Vec<BufferId>>,
 }
 
 impl EvictionAuditHost {
@@ -108,6 +120,7 @@ impl EvictionAuditHost {
             barriers: Mutex::new(Vec::new()),
             indirect_dispatches: Mutex::new(Vec::new()),
             descriptor_writes: Mutex::new(Vec::new()),
+            texture_copy_sources: Mutex::new(Vec::new()),
         }
     }
 
@@ -325,6 +338,10 @@ impl HostGpu for EvictionAuditHost {
     }
     fn copy_buffer_to_texture(&self, id: CommandListId, copy: &BufferTextureCopy) -> GpuResult<()> {
         self.note_buf_use(copy.buffer);
+        self.texture_copy_sources
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(copy.buffer);
         self.inner.copy_buffer_to_texture(id, copy)
     }
     fn copy_texture_to_buffer(&self, id: CommandListId, copy: &BufferTextureCopy) -> GpuResult<()> {
@@ -1407,4 +1424,343 @@ fn a_refused_enhanced_barrier_beside_a_texture_group_of_nothing_pins_no_epoch() 
     assert_eq!(hr, S_OK);
     assert!(h.host.take_barriers().is_empty());
     assert!(cl.state.recording.lock().unwrap().recording_epoch.is_none());
+}
+
+/// A buffer in device memory, as `new_resource` makes one.
+fn device_buffer(h: &EvictHarness, size: u64) -> (ComPtr<ID3D12Resource>, BufferId) {
+    let host_dyn: Arc<dyn HostGpu> = Arc::clone(&h.host) as Arc<dyn HostGpu>;
+    let usage = BufferUsage {
+        copy_dest: true,
+        copy_source: true,
+        unordered_access: true,
+        ..BufferUsage::NONE
+    };
+    let id = host_dyn
+        .create_buffer(&BufferDesc::new(size, usage).in_memory(MemoryClass::Device))
+        .expect("device buffer");
+    let address = host_dyn.buffer_address(id).expect("device address");
+    let resource = new_resource(
+        host_dyn,
+        ResourceHandle::Buffer(id),
+        make_buf_desc(size),
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Device,
+        address,
+        &h.dev.state.upload_tracker,
+    );
+    (resource, id)
+}
+
+/// The CPU and GPU handles of the harness heap's first slot.
+fn first_slot(h: &EvictHarness) -> (D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_GPU_DESCRIPTOR_HANDLE) {
+    // SAFETY: Valid live descriptor heap.
+    let cpu = unsafe { ((*h.heap.vtbl).get_cpu_handle)(h.heap.as_void_ptr()) };
+    (cpu, crate::heap::encode_gpu_handle(h.heap.state.heap_id, 0))
+}
+
+/// A UAV of 16 words from byte 128 of `res`, in the harness heap's first slot.
+fn create_uav(h: &EvictHarness, res: &ComPtr<ID3D12Resource>) {
+    let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        format: DXGI_FORMAT_R32_UINT,
+        view_dimension: 1,
+        first_element_or_mip: 32,
+        num_elements_or_plane: 16,
+        structure_byte_stride: 0,
+    };
+    // SAFETY: Valid live device, resource, description and descriptor handle.
+    unsafe {
+        ((*h.dev.vtbl).create_unordered_access_view)(
+            h.dev.as_void_ptr(),
+            res.as_void_ptr(),
+            std::ptr::null_mut(),
+            &desc,
+            first_slot(h).0,
+        );
+    }
+}
+
+fn clear_uav(h: &EvictHarness, res: &ComPtr<ID3D12Resource>) {
+    let (cpu, gpu) = first_slot(h);
+    let values = [7u32; 4];
+    // SAFETY: Valid live list and resource, and handles of the harness heap.
+    unsafe {
+        cmd_clear_unordered_access_view_uint(
+            h.cl.as_void_ptr(),
+            gpu,
+            cpu,
+            res.as_void_ptr(),
+            &values,
+            0,
+            std::ptr::null(),
+        );
+    }
+}
+
+fn close_list(h: &EvictHarness) {
+    // SAFETY: Valid live command list.
+    assert_eq!(unsafe { cmd_close(h.cl.as_void_ptr()) }, S_OK);
+}
+
+fn reset_list(list: *mut c_void) {
+    let none = std::ptr::null_mut();
+    // SAFETY: A live command list, reset without an allocator or a pipeline of its own.
+    assert_eq!(unsafe { cmd_reset(list, none, none) }, S_OK);
+}
+
+/// What holds a released owner's import in use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Busy {
+    OpenList,
+    GpuWork,
+}
+
+/// The second buffer lies inside the first, which has an import of its own, and is lent it. The
+/// first is released while the import is in use, so no other import can be made there: the
+/// second has to keep this one, for every kind of use.
+fn assert_a_lent_import_outlives_its_owner(busy: Busy) {
+    let h = EvictHarness::new();
+    let (owner, buf_id, _) = h.create_placed(PlacedKind::EvictableDirectImport);
+    let (lent, lent_buf, offset) = h.create_placed(PlacedKind::UnalignedStaticPhysical);
+    assert_eq!((lent_buf, offset), (buf_id, 256), "{busy:?}: lent");
+    // The first one is live and goes on using the import it no longer owns.
+    let (hr, mapped) = h.map_resource(&owner);
+    assert_eq!(
+        (hr, mapped as usize),
+        (S_OK, h.pool_a),
+        "{busy:?}: owner's Map"
+    );
+    h.unmap_resource(&owner);
+    h.copy_from_placed(&owner);
+    let copies = h.host.take_copies();
+    assert_eq!(copies.len(), 1, "{busy:?}: owner's copy");
+    assert_eq!((copies[0].src.buffer, copies[0].src.offset), (buf_id, 0));
+    close_list(&h);
+    reset_list(h.cl.as_void_ptr());
+    let fence = match busy {
+        Busy::OpenList => {
+            h.copy_from_placed(&owner);
+            assert_eq!(h.host.take_copies().len(), 1);
+            assert!(
+                h.cl.state
+                    .recording
+                    .lock()
+                    .unwrap()
+                    .recording_epoch
+                    .is_some()
+            );
+            None
+        }
+        Busy::GpuWork => {
+            let gpu: Arc<dyn HostGpu> = h.host.clone();
+            let fence = gpu.create_fence(0).expect("fence");
+            let queue = Arc::new(ScratchBufferReaper::new(gpu, fence));
+            h.dev.state.device_timeline.register_queue(&queue);
+            queue.record_submitted(1);
+            let running = h.dev.state.device_timeline.inflight_sample().tickets;
+            assert_eq!(running, Some(1));
+            Some((queue, fence))
+        }
+    };
+    drop(owner);
+    assert!(!h.host.was_destroyed(buf_id), "{busy:?}: in use");
+    let address = (h.pool_a + 256) as u64;
+    let listed = h.dev.state.buffer_addrs.resolve(address);
+    assert_eq!(listed.map(|found| found.0), Some(buf_id), "{busy:?}");
+
+    let (hr, mapped) = h.map_resource(&lent);
+    assert_eq!((hr, mapped as u64), (S_OK, address), "{busy:?}: Map");
+    h.unmap_resource(&lent);
+
+    h.copy_from_placed(&lent);
+    let copies = h.host.take_copies();
+    assert_eq!(copies.len(), 1, "{busy:?}: CopyBufferRegion");
+    assert_eq!((copies[0].src.buffer, copies[0].src.offset), (buf_id, 256));
+
+    let (whole, _) = device_buffer(&h, 4096);
+    // SAFETY: Valid live list and two buffers of one size.
+    unsafe { cmd_copy_resource(h.cl.as_void_ptr(), whole.as_void_ptr(), lent.as_void_ptr()) };
+    let copies = h.host.take_copies();
+    assert_eq!(copies.len(), 1, "{busy:?}: CopyResource");
+    assert_eq!(copies[0].src.buffer, buf_id);
+
+    let texture_desc = TextureDesc {
+        dimension: TextureDimension::D2,
+        format: Format::R8G8B8A8Unorm,
+        width: 4,
+        height: 4,
+        depth: 1,
+        mip_levels: 1,
+        array_layers: 1,
+        sample_count: 1,
+        usage: TextureUsage {
+            copy_dest: true,
+            sampled: true,
+            ..TextureUsage::NONE
+        },
+        memory: MemoryClass::Device,
+        initial_state: ResourceState::Common,
+    };
+    let texture_id = h.host.create_texture(&texture_desc).expect("texture");
+    let mut texture_rd = make_buf_desc(4);
+    texture_rd.dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    texture_rd.height = 4;
+    texture_rd.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let texture = new_resource(
+        Arc::clone(&h.host) as Arc<dyn HostGpu>,
+        ResourceHandle::Texture {
+            id: texture_id,
+            format: Format::R8G8B8A8Unorm,
+        },
+        texture_rd,
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Device,
+        0,
+        &h.dev.state.upload_tracker,
+    );
+    let into = D3D12_TEXTURE_COPY_LOCATION {
+        resource: texture.as_void_ptr(),
+        ty: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        u: D3D12_TEXTURE_COPY_LOCATION_UNION {
+            subresource_index: 0,
+        },
+    };
+    let from = D3D12_TEXTURE_COPY_LOCATION {
+        resource: lent.as_void_ptr(),
+        ty: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        u: D3D12_TEXTURE_COPY_LOCATION_UNION {
+            placed_footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                offset: 0,
+                format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                width: 4,
+                height: 4,
+                depth: 1,
+                row_pitch: 256,
+            },
+        },
+    };
+    // SAFETY: Valid live list, and two locations that outlive the call.
+    unsafe {
+        cmd_copy_texture_region(h.cl.as_void_ptr(), &into, 0, 0, 0, &from, std::ptr::null());
+    }
+    assert_eq!(
+        *h.host.texture_copy_sources.lock().unwrap(),
+        vec![buf_id],
+        "{busy:?}: CopyTextureRegion"
+    );
+
+    create_uav(&h, &lent);
+    let writes = h.host.take_descriptor_writes();
+    let bda = h.host.buffer_address(buf_id).expect("live") + 256;
+    let [Descriptor::Buffer(view)] = writes[..] else {
+        panic!("{busy:?}: CreateUnorderedAccessView wrote {writes:?}");
+    };
+    assert_eq!(view.address, bda + 128);
+    // Upload memory has nothing to clear; it must still count as there.
+    clear_uav(&h, &lent);
+
+    h.transition_barrier_for_placed(&lent);
+    let barriers = h.host.take_barriers();
+    assert_eq!(barriers.len(), 1, "{busy:?}: ResourceBarrier");
+    assert_eq!(barriers[0].target, BarrierTarget::Buffer(buf_id));
+
+    h.indirect_dispatch_from_placed(&lent);
+    assert_eq!(h.host.take_indirect_dispatches(), vec![bda], "{busy:?}");
+
+    h.create_srv_for_placed(&lent);
+    let writes = h.host.take_descriptor_writes();
+    let [Descriptor::Buffer(view)] = writes[..] else {
+        panic!("{busy:?}: CreateShaderResourceView wrote {writes:?}");
+    };
+    assert_eq!(view.address, bda);
+
+    assert_eq!(lent.state.inner.evicted_refusal_count(), 0, "{busy:?}");
+    assert_eq!(h.host.destroyed_uses(), 0);
+    assert!(!h.host.was_destroyed(buf_id));
+    assert_eq!(h.live_pins.load(Ordering::Acquire), 1);
+
+    // The title takes the memory back: the import goes once, when its users are done.
+    close_list(&h);
+    reset_list(h.cl.as_void_ptr());
+    if let Some((_, fence)) = &fence {
+        h.host.inner.signal_fence(*fence, 1).expect("signal");
+    }
+    assert_eq!(h.evict_pool_a(), vec![(h.pool_a as u64, ALIGN as u64)]);
+    assert!(h.host.was_destroyed(buf_id), "{busy:?}: released");
+    assert_eq!(h.live_pins.load(Ordering::Acquire), 0);
+    assert!(h.dev.state.buffer_addrs.resolve(address).is_none());
+}
+
+#[test]
+fn a_lent_import_outlives_its_owner_under_an_open_list() {
+    assert_a_lent_import_outlives_its_owner(Busy::OpenList);
+}
+
+#[test]
+fn a_lent_import_outlives_its_owner_while_gpu_work_runs() {
+    assert_a_lent_import_outlives_its_owner(Busy::GpuWork);
+}
+
+#[test]
+fn a_uav_clear_on_a_closed_list_records_nothing_after_a_reset() {
+    let h = EvictHarness::new();
+    let (res, _) = device_buffer(&h, ALIGN as u64);
+    create_uav(&h, &res);
+    let holds_epoch = || {
+        h.cl.state
+            .recording
+            .lock()
+            .unwrap()
+            .recording_epoch
+            .is_some()
+    };
+    close_list(&h);
+    // Another thread's `Reset`, right after the clear has found the list closed.
+    let list = h.cl.as_void_ptr();
+    crate::cmdlist::epoch_pin::AFTER_CLOSED.set(Some(Box::new(move || reset_list(list))));
+    clear_uav(&h, &res);
+    assert!(
+        crate::cmdlist::epoch_pin::AFTER_CLOSED.take().is_none(),
+        "the reset came in"
+    );
+    assert!(!holds_epoch(), "nothing was recorded");
+    clear_uav(&h, &res);
+    assert!(holds_epoch(), "an open list takes the clear");
+}
+
+#[test]
+fn a_uav_clear_asks_the_host_about_no_destroyed_buffer() {
+    let h = EvictHarness::new();
+    let (res, _) = device_buffer(&h, ALIGN as u64);
+    create_uav(&h, &res);
+    // As after an eviction: the view still names the buffer that was destroyed.
+    let (_, gone) = device_buffer(&h, 4096);
+    h.host.destroy_buffer(gone);
+    let cpu = first_slot(&h).0;
+    let resolved = h
+        .dev
+        .state
+        .descriptors
+        .resolve_cpu_handle(cpu)
+        .expect("slot");
+    let mut meta = resolved
+        .entry
+        .get_buffer_view_meta(resolved.slot)
+        .expect("view");
+    meta.slab_id = Some(gone);
+    resolved
+        .entry
+        .set_buffer_view_meta(resolved.slot, Some(meta));
+    clear_uav(&h, &res);
+    assert!(
+        h.cl.state
+            .recording
+            .lock()
+            .unwrap()
+            .recording_epoch
+            .is_some(),
+        "the clear was recorded"
+    );
+    assert_eq!(h.host.destroyed_uses(), 0);
 }
