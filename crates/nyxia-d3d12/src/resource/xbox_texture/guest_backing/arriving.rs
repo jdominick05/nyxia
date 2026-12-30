@@ -2,10 +2,11 @@
 //!
 //! A title gives a level its memory and fills it in its own time, by CPU or storage writes that
 //! tell nobody. A level of a texture the title only reads therefore stays on the waiting list
-//! until all of its guest memory has been sent, and is compared again while a descriptor refers
-//! to the texture, in turn and at a bounded rate (see `upload_watch`). One that no descriptor
-//! refers to is left alone: its memory may hold something else by now. A reference made through
-//! a new descriptor compares it first.
+//! until all of its guest memory has been sent, and is compared again in turn and at a bounded
+//! rate (see `upload_watch`). An inline texture that no descriptor refers to is left alone: its
+//! memory may hold something else by now, and a reference made through a new descriptor compares
+//! it first. Nothing says so of a placed texture, which is compared until it is destroyed or
+//! mapped.
 //!
 //! The levels of a mip tail lie in one block of guest memory, which is hashed and counted once.
 
@@ -173,11 +174,13 @@ impl XboxTextureGuestBacking {
         }
     }
 
-    /// A pass of the idle sweep found a descriptor or a token for it. Counted if it had been
-    /// passed over: nothing compared it between the descriptor's return and now.
+    /// A pass of the idle sweep found a descriptor or a token for it. A watched texture that had
+    /// been passed over is counted: nothing compared it between the descriptor's return and now.
     pub(crate) fn found_referred(&self) {
         if !self.is_referred() {
-            FOUND_REFERRED.fetch_add(1, Ordering::Relaxed);
+            if self.watch.get().is_some() {
+                FOUND_REFERRED.fetch_add(1, Ordering::Relaxed);
+            }
             self.set_referred(true);
         }
     }

@@ -204,6 +204,13 @@ fn the_waiting_levels_are_asked_only_whether_more_is_there() {
 
 #[test]
 fn a_tail_sent_again_counts_although_its_first_level_was_never_sent() {
+    // It reads a counter of the whole process.
+    if ran_alone(concat!(
+        module_path!(),
+        "::a_tail_sent_again_counts_although_its_first_level_was_never_sent"
+    )) {
+        return;
+    }
     let mut guest = Guest::new(layout().total_size, layout().total_size);
     // The tail is the first 64 KiB, its largest level in the upper half of it.
     guest.bytes[32 << 10..64 << 10].fill(0);
@@ -403,6 +410,13 @@ fn an_inline_texture_no_descriptor_refers_to_is_left_alone_until_it_is_looked_up
 
 #[test]
 fn a_slot_that_holds_its_view_again_brings_a_texture_back() {
+    // It reads a counter of the whole process.
+    if ran_alone(concat!(
+        module_path!(),
+        "::a_slot_that_holds_its_view_again_brings_a_texture_back"
+    )) {
+        return;
+    }
     let guest = Guest::new(layout().total_size, layout().total_size);
     let mock = Arc::new(MockHost::new());
     let host = Arc::clone(&mock) as Arc<dyn HostGpu>;

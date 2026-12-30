@@ -1,8 +1,9 @@
 //! The textures whose levels may still be arriving, compared again in turn.
 //!
 //! A level is sent with whatever its guest memory holds; what arrives later gives no notice. So
-//! each tiled texture the title only reads, and a descriptor refers to, stands on one list and is
-//! compared again in turn, at [`BYTES_PER_SECOND`] guest bytes a second. One that was just listed,
+//! each tiled texture the title only reads stands on one list and is compared again in turn, at
+//! [`BYTES_PER_SECOND`] guest bytes a second. An inline texture leaves it while no descriptor
+//! refers to it; a placed one stays until it is destroyed or mapped. One that was just listed,
 //! sent or found changed is in the short queue for [`FRESH`]. Each queue has its own half of the
 //! rate, and all of it while the other is empty, so neither can hold up the other.
 
