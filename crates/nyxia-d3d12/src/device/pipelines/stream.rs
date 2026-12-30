@@ -432,9 +432,25 @@ pub(in crate::device) unsafe fn parse_pipeline_state_stream(
                         out.ms = Some(bc);
                     }
                 }
-                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT
-                | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING
-                | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2
+                // An empty description switches the feature off, which is what the SDK's
+                // default stream holds.
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT => {
+                    // `D3D12_STREAM_OUTPUT_DESC`: `NumEntries` at 8, `NumStrides` at 24.
+                    let entries = std::ptr::read_unaligned(ptr.add(8).cast::<u32>());
+                    let strides = std::ptr::read_unaligned(ptr.add(24).cast::<u32>());
+                    if entries != 0 || strides != 0 {
+                        trace.note_first_unsupported("unsupported_subobject", subobject_type);
+                        out.saw_unsupported = true;
+                    }
+                }
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING => {
+                    // `D3D12_VIEW_INSTANCING_DESC` starts with `ViewInstanceCount`.
+                    if std::ptr::read_unaligned(ptr.cast::<u32>()) != 0 {
+                        trace.note_first_unsupported("unsupported_subobject", subobject_type);
+                        out.saw_unsupported = true;
+                    }
+                }
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2
                 | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1
                 | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2
                 | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SERIALIZED_ROOT_SIGNATURE => {

@@ -1429,6 +1429,12 @@ fn validation_and_error_matrix() {
             .push_subobject(
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
                 empty_rts,
+            )
+            // No stream output and no view instances, as the SDK's default stream states.
+            .push_subobject(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT, [0u64; 4])
+            .push_subobject(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING,
+                [0u64; 3],
             );
         let d_empty_stages = gfx_with_empty_stages.desc();
         let mut pso_empty_stages: *mut c_void = std::ptr::null_mut();
@@ -1453,12 +1459,16 @@ fn validation_and_error_matrix() {
         );
         expect_hr(ser_rs, E_NOTIMPL, "SERIALIZED_ROOT_SIGNATURE");
         let mut so = StreamBuilder::new();
-        so.push_subobject(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT, [0u64; 4]);
+        // One stream output entry.
+        so.push_subobject(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT,
+            [0u64, 1, 0, 0],
+        );
         expect_hr(so, E_NOTIMPL, "STREAM_OUTPUT");
         let mut vi = StreamBuilder::new();
         vi.push_subobject(
             D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING,
-            [0u64; 3],
+            [1u64, 0, 0],
         );
         expect_hr(vi, E_NOTIMPL, "VIEW_INSTANCING");
         let mut ds2 = StreamBuilder::new();
