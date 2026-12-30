@@ -6,7 +6,9 @@ use std::sync::Arc;
 use gantry_host_api::command::{CommandListKind, RootConstants};
 use gantry_host_api::{BufferId, CommandListId, GpuError, GpuResult, HostGpu};
 
-use super::recording::ReplayOp;
+#[cfg(test)]
+use super::replay_log::{ReplayLog, ReplayOp};
+use super::replay_log::{ReplayOpRef, ReplaySlice};
 use super::rt_replay;
 use super::shadow_arena::{
     self, PromoteMode, RangeClassification, ShadowArenaOwner, ShadowResolveError,
@@ -154,7 +156,7 @@ fn restore_all_replay_indirect_chunks(
 
 fn collect_pass_indirect_shadow_chunks(
     sa: &ShadowArenaOwner,
-    ops_in_pass: &[ReplayOp],
+    ops_in_pass: ReplaySlice<'_>,
     already_indirect: &[BufferId],
 ) -> Vec<BufferId> {
     let mut to_transition = Vec::new();
@@ -175,13 +177,13 @@ fn collect_pass_indirect_shadow_chunks(
     };
     for op in ops_in_pass {
         match op {
-            ReplayOp::EndRenderPass => break,
-            ReplayOp::DrawIndirect(args)
-            | ReplayOp::DrawIndexedIndirect(args)
-            | ReplayOp::DrawMeshTasksIndirect(args) => {
+            ReplayOpRef::EndRenderPass => break,
+            ReplayOpRef::DrawIndirect(args)
+            | ReplayOpRef::DrawIndexedIndirect(args)
+            | ReplayOpRef::DrawMeshTasksIndirect(args) => {
                 let default_stride = match op {
-                    ReplayOp::DrawIndexedIndirect(_) => 20u32,
-                    ReplayOp::DrawIndirect(_) => 16u32,
+                    ReplayOpRef::DrawIndexedIndirect(_) => 20u32,
+                    ReplayOpRef::DrawIndirect(_) => 16u32,
                     _ => 12u32,
                 };
                 let arg_span = u64::from(args.count.max(1))
@@ -380,11 +382,12 @@ pub(super) fn replay_ops_with_boundary_and_va(
     shadow_mode: bool,
     anchors_enabled: bool,
 ) -> GpuResult<()> {
+    let log = ReplayLog::from_test_ops(ops);
     replay_ops_timed(
         host,
         id,
         kind,
-        ops,
+        log.as_slice(),
         injector,
         va_owner,
         pending_va_uploads,
@@ -395,13 +398,14 @@ pub(super) fn replay_ops_with_boundary_and_va(
     )
 }
 
-/// [`replay_ops_with_boundary_and_va`], also timing marked RT dispatches.
+/// Replay `ops` onto `id` with optional boundary injection, VA-table re-sync, shadow redirection,
+/// and RT dispatch timestamps.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn replay_ops_timed(
     host: &dyn HostGpu,
     id: CommandListId,
     kind: CommandListKind,
-    ops: &[ReplayOp],
+    ops: ReplaySlice<'_>,
     injector: &mut Option<crate::frame_inspect::BoundaryInjector>,
     va_owner: Option<&GpuVaTableOwner>,
     mut pending_va_uploads: Option<&mut Vec<VaTableUpload>>,
@@ -423,11 +427,11 @@ pub(super) fn replay_ops_timed(
         }
         let rt_span = rt_timer.as_mut().and_then(|t| t.before(host, id, op));
         match op {
-            ReplayOp::BeginRenderPass { .. } => {
+            ReplayOpRef::BeginRenderPass { .. } => {
                 if let Some(sa) = active_sa {
                     let to_transition = collect_pass_indirect_shadow_chunks(
                         sa,
-                        &ops[op_idx + 1..],
+                        ops.slice_from(op_idx + 1),
                         &indirect_chunks,
                     );
                     if !to_transition.is_empty() {
@@ -448,11 +452,11 @@ pub(super) fn replay_ops_timed(
                 in_pass = true;
                 op.replay(host, id)?;
             }
-            ReplayOp::EndRenderPass => {
+            ReplayOpRef::EndRenderPass => {
                 in_pass = false;
                 op.replay(host, id)?;
             }
-            ReplayOp::Barriers(barriers) => {
+            ReplayOpRef::Barriers(barriers) => {
                 if !in_pass
                     && !indirect_chunks.is_empty()
                     && barriers.iter().any(|b| {
@@ -467,19 +471,19 @@ pub(super) fn replay_ops_timed(
                 }
                 op.replay(host, id)?;
             }
-            ReplayOp::GlobalBarriers(_) => {
+            ReplayOpRef::GlobalBarriers(_) => {
                 if !in_pass && !indirect_chunks.is_empty() {
                     restore_all_replay_indirect_chunks(host, id, &mut indirect_chunks)?;
                 }
                 op.replay(host, id)?;
             }
-            ReplayOp::Dispatch(_) => {
+            ReplayOpRef::Dispatch(_) => {
                 if !in_pass && !indirect_chunks.is_empty() {
                     restore_all_replay_indirect_chunks(host, id, &mut indirect_chunks)?;
                 }
                 op.replay(host, id)?;
             }
-            ReplayOp::CopyBuffer(copy) if let Some(sa) = active_sa => {
+            ReplayOpRef::CopyBuffer(copy) if let Some(sa) = active_sa => {
                 if !in_pass && kind != CommandListKind::Copy && !indirect_chunks.is_empty() {
                     restore_all_replay_indirect_chunks(host, id, &mut indirect_chunks)?;
                 }
@@ -492,7 +496,7 @@ pub(super) fn replay_ops_timed(
                     anchors_enabled,
                 )?;
             }
-            ReplayOp::CopyBufferToTexture(copy) if !in_pass && let Some(sa) = active_sa => {
+            ReplayOpRef::CopyBufferToTexture(copy) if !in_pass && let Some(sa) = active_sa => {
                 let bh = host
                     .texture_desc(copy.texture.texture)
                     .ok()
@@ -547,7 +551,7 @@ pub(super) fn replay_ops_timed(
                 }
                 copy_res?;
             }
-            ReplayOp::CopyTextureToBuffer(copy) if !in_pass && let Some(sa) = active_sa => {
+            ReplayOpRef::CopyTextureToBuffer(copy) if !in_pass && let Some(sa) = active_sa => {
                 let bh = host
                     .texture_desc(copy.texture.texture)
                     .ok()
@@ -596,7 +600,7 @@ pub(super) fn replay_ops_timed(
                     host.barriers(id, &[to_uav])?;
                 }
             }
-            ReplayOp::FillBuffer(fill) if !in_pass && let Some(sa) = active_sa => {
+            ReplayOpRef::FillBuffer(fill) if !in_pass && let Some(sa) = active_sa => {
                 if let Some(entry) = sa.get(fill.buffer) {
                     if kind != CommandListKind::Copy && !indirect_chunks.is_empty() {
                         restore_all_replay_indirect_chunks(host, id, &mut indirect_chunks)?;
@@ -640,7 +644,7 @@ pub(super) fn replay_ops_timed(
                     op.replay(host, id)?;
                 }
             }
-            ReplayOp::SetVertexBuffers { first_slot, views }
+            ReplayOpRef::SetVertexBuffers { first_slot, views }
                 if !in_pass && let Some(sa) = active_sa =>
             {
                 let mut resolved_views = Vec::with_capacity(views.len());
@@ -667,9 +671,9 @@ pub(super) fn replay_ops_timed(
                         resolved_views.push(*vb);
                     }
                 }
-                host.set_vertex_buffers(id, *first_slot, &resolved_views)?;
+                host.set_vertex_buffers(id, first_slot, &resolved_views)?;
             }
-            ReplayOp::SetIndexBuffer(ib) if !in_pass && let Some(sa) = active_sa => {
+            ReplayOpRef::SetIndexBuffer(ib) if !in_pass && let Some(sa) = active_sa => {
                 if !indirect_chunks.is_empty()
                     && let Some(entry) = sa.get(ib.buffer)
                     && let Some(end) = ib.offset.checked_add(ib.size)
@@ -693,7 +697,7 @@ pub(super) fn replay_ops_timed(
                     op.replay(host, id)?;
                 }
             }
-            ReplayOp::SetMutatingRootDescriptor(desc) if let Some(sa) = active_sa => {
+            ReplayOpRef::SetMutatingRootDescriptor(desc) if let Some(sa) = active_sa => {
                 if let Some((slab_id, slab_off, entry)) = sa.find_by_slab_bda(desc.address) {
                     let end = slab_off.saturating_add(desc.size);
                     let mut class = entry.classify_range(slab_off, end);
@@ -758,7 +762,7 @@ pub(super) fn replay_ops_timed(
                     op.replay(host, id)?;
                 }
             }
-            ReplayOp::SetRootDescriptor(desc) if let Some(sa) = active_sa => {
+            ReplayOpRef::SetRootDescriptor(desc) if let Some(sa) = active_sa => {
                 if let Some((slab_id, slab_off, entry)) = sa.find_by_slab_bda(desc.address) {
                     let end = slab_off.saturating_add(desc.size);
                     let class = entry.classify_range(slab_off, end);
@@ -839,7 +843,7 @@ pub(super) fn replay_ops_timed(
                     op.replay(host, id)?;
                 }
             }
-            ReplayOp::DispatchIndirect(address) if !in_pass && let Some(sa) = active_sa => {
+            ReplayOpRef::DispatchIndirect(address) if !in_pass && let Some(sa) = active_sa => {
                 if !indirect_chunks.is_empty() {
                     restore_all_replay_indirect_chunks(host, id, &mut indirect_chunks)?;
                 }
@@ -848,7 +852,7 @@ pub(super) fn replay_ops_timed(
                     id,
                     kind,
                     sa,
-                    *address,
+                    address,
                     12,
                     None,
                     true,
@@ -856,7 +860,7 @@ pub(super) fn replay_ops_timed(
                 )?;
                 host.dispatch_indirect(id, eff_addr)?;
             }
-            ReplayOp::DispatchIndirectEx(args) if !in_pass && let Some(sa) = active_sa => {
+            ReplayOpRef::DispatchIndirectEx(args) if !in_pass && let Some(sa) = active_sa => {
                 if !indirect_chunks.is_empty() {
                     restore_all_replay_indirect_chunks(host, id, &mut indirect_chunks)?;
                 }
@@ -873,19 +877,19 @@ pub(super) fn replay_ops_timed(
                     true,
                     &mut indirect_chunks,
                 )?;
-                let mut eff_args = *args;
+                let mut eff_args = args;
                 eff_args.address = eff_arg;
                 eff_args.count_address = eff_cnt;
                 host.dispatch_indirect_ex(id, eff_args)?;
             }
-            ReplayOp::DrawIndirect(args)
-            | ReplayOp::DrawIndexedIndirect(args)
-            | ReplayOp::DrawMeshTasksIndirect(args)
+            ReplayOpRef::DrawIndirect(args)
+            | ReplayOpRef::DrawIndexedIndirect(args)
+            | ReplayOpRef::DrawMeshTasksIndirect(args)
                 if let Some(sa) = active_sa =>
             {
                 let default_stride = match op {
-                    ReplayOp::DrawIndexedIndirect(_) => 20u32,
-                    ReplayOp::DrawIndirect(_) => 16u32,
+                    ReplayOpRef::DrawIndexedIndirect(_) => 20u32,
+                    ReplayOpRef::DrawIndirect(_) => 16u32,
                     _ => 12u32,
                 };
                 let arg_span = u64::from(args.count.max(1))
@@ -901,26 +905,28 @@ pub(super) fn replay_ops_timed(
                     !in_pass,
                     &mut indirect_chunks,
                 )?;
-                let mut eff_args = *args;
+                let mut eff_args = args;
                 eff_args.address = eff_arg;
                 eff_args.count_address = eff_cnt;
                 match op {
-                    ReplayOp::DrawIndirect(_) => host.draw_indirect(id, eff_args)?,
-                    ReplayOp::DrawIndexedIndirect(_) => host.draw_indexed_indirect(id, eff_args)?,
-                    ReplayOp::DrawMeshTasksIndirect(_) => {
+                    ReplayOpRef::DrawIndirect(_) => host.draw_indirect(id, eff_args)?,
+                    ReplayOpRef::DrawIndexedIndirect(_) => {
+                        host.draw_indexed_indirect(id, eff_args)?
+                    }
+                    ReplayOpRef::DrawMeshTasksIndirect(_) => {
                         host.draw_mesh_tasks_indirect(id, eff_args)?
                     }
                     _ => unreachable!(),
                 }
             }
-            ReplayOp::SetVaTableRootConstants {
+            ReplayOpRef::SetVaTableRootConstants {
                 parameter,
                 shadow_safe,
             } => {
                 let Some(owner) = va_owner else {
                     return Err(GpuError::InvalidHandle);
                 };
-                let use_shadow_safe = *shadow_safe && shadow_mode;
+                let use_shadow_safe = shadow_safe && shadow_mode;
                 let binding = if !in_pass && let Some(uploads) = pending_va_uploads.as_deref_mut() {
                     let upload = if use_shadow_safe {
                         owner.sync_shadow_safe_snapshot_with_copy(id, kind)?
@@ -938,7 +944,7 @@ pub(super) fn replay_ops_timed(
                     owner.sync_snapshot()?
                 };
                 let dwords = binding.header.to_shader_dwords();
-                host.set_root_constants(id, RootConstants::new(*parameter, &dwords))?;
+                host.set_root_constants(id, RootConstants::new(parameter, &dwords))?;
             }
             _ => op.replay(host, id)?,
         }

@@ -7,7 +7,7 @@ use gantry_host_api::pipeline::{RootParameter, RootSignatureDesc};
 use gantry_host_api::resource::{Format, TextureDesc, TextureUsage, TextureViewDesc};
 
 use super::*;
-use crate::cmdlist::recording::ReplayOp;
+use crate::cmdlist::recording::ReplayOpRef;
 use crate::cmdlist::roots::cmd_set_graphics_root_32bit_constants;
 use crate::cmdlist::{DirectMeshDrawStats, snapshot_direct_mesh_draw_stats};
 use crate::pipeline::{MeshPipelineTemplate, UnavailablePsoInfo};
@@ -258,11 +258,11 @@ fn direct_dispatch_mesh_flushes_the_root_bindings_and_is_replayed() {
     assert_eq!(env.close(), S_OK);
     {
         let rec = env.cl.state.recording.lock().unwrap();
-        assert!(rec.segments.iter().any(|s| {
-            s.kind == CommandListKind::Graphics
-            && s.replay_ops.iter().any(
-                |op| matches!(op, ReplayOp::DrawMeshTasks(a) if *a == DispatchArgs::new(3, 2, 1))
-            )
+        assert!(rec.replay_log.segments().any(|(kind, ops)| {
+            kind == CommandListKind::Graphics
+                && ops.iter().any(
+                    |op| matches!(op, ReplayOpRef::DrawMeshTasks(a) if a == DispatchArgs::new(3, 2, 1)),
+                )
         }));
     }
     let recorded = env.drawn()[0].0;

@@ -13,8 +13,8 @@ use gantry_host_api::resource::{Format, ResourceState, SubresourceRange, Texture
 use gantry_host_api::{BufferId, CommandListId, HostGpu, TextureId};
 use std::sync::atomic::Ordering;
 
-use super::super::recording::{Recording, ReplayOp};
-use super::{decode_d3d12_subresource, emit_barriers_op};
+use super::super::recording::{Recording, ReplayOpRef};
+use super::{decode_d3d12_subresource, emit_barriers_op, emit_barriers_slice};
 
 struct StagedSubresourceCopy {
     to_buf: BufferTextureCopy,
@@ -29,35 +29,35 @@ fn emit_staged_dual_copies(
     copies: Vec<StagedSubresourceCopy>,
 ) {
     for copy in copies {
-        emit_barriers_op(
+        emit_barriers_slice(
             host,
             rec,
             cmd,
-            vec![Barrier::buffer(
+            &[Barrier::buffer(
                 staging_id,
                 ResourceState::Common,
                 ResourceState::CopyDest,
             )],
         );
         let r = host.copy_texture_to_buffer(cmd, &copy.to_buf);
-        rec.record_op(r, ReplayOp::CopyTextureToBuffer(copy.to_buf));
-        emit_barriers_op(
+        rec.record_op(r, ReplayOpRef::CopyTextureToBuffer(&copy.to_buf));
+        emit_barriers_slice(
             host,
             rec,
             cmd,
-            vec![Barrier::buffer(
+            &[Barrier::buffer(
                 staging_id,
                 ResourceState::CopyDest,
                 ResourceState::CopySource,
             )],
         );
         let r = host.copy_buffer_to_texture(cmd, &copy.to_tex);
-        rec.record_op(r, ReplayOp::CopyBufferToTexture(copy.to_tex));
-        emit_barriers_op(
+        rec.record_op(r, ReplayOpRef::CopyBufferToTexture(&copy.to_tex));
+        emit_barriers_slice(
             host,
             rec,
             cmd,
-            vec![Barrier::buffer(
+            &[Barrier::buffer(
                 staging_id,
                 ResourceState::CopySource,
                 ResourceState::Common,
@@ -270,7 +270,7 @@ pub(in crate::cmdlist) fn sync_dual_plane_depth_to_storage(
     } else {
         for copy in copies {
             let r = host.copy_texture(cmd, &copy);
-            rec.record_op(r, ReplayOp::CopyTexture(copy));
+            rec.record_op(r, ReplayOpRef::CopyTexture(&copy));
         }
     }
     emit_barriers_op(host, rec, cmd, post);
@@ -462,7 +462,7 @@ pub(in crate::cmdlist) fn sync_dual_plane_storage_to_depth(
     } else {
         for copy in copies {
             let r = host.copy_texture(cmd, &copy);
-            rec.record_op(r, ReplayOp::CopyTexture(copy));
+            rec.record_op(r, ReplayOpRef::CopyTexture(&copy));
         }
     }
     emit_barriers_op(host, rec, cmd, post);
