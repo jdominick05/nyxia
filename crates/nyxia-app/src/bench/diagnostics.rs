@@ -11,11 +11,11 @@ use nyxia_hle::dstorage::{
     IDStorageFileVtbl, IDStorageQueueVtbl, IDStorageStatusArrayVtbl,
 };
 use nyxia_hle::gdk::{
-    S_OK, XAsyncBlock, XSYSTEM_DEVICE_TYPE_XBOX_SERIES_X, XTaskQueueDispatchMode, XTaskQueueHandle,
-    XTaskQueuePort, XUserHandle, win64_xasync_wait, win64_xgame_runtime_initialize,
-    win64_xsystem_get_device_type, win64_xtask_queue_close_handle, win64_xtask_queue_create,
-    win64_xtask_queue_dispatch, win64_xuser_add_async, win64_xuser_add_result,
-    win64_xuser_close_handle, win64_xuser_get_gamertag,
+    S_OK, XAsyncBlock, XTaskQueueDispatchMode, XTaskQueueHandle, XTaskQueuePort, XUserHandle,
+    win64_xasync_wait, win64_xgame_runtime_initialize, win64_xsystem_get_device_type,
+    win64_xtask_queue_close_handle, win64_xtask_queue_create, win64_xtask_queue_dispatch,
+    win64_xuser_add_async, win64_xuser_add_result, win64_xuser_close_handle,
+    win64_xuser_get_gamertag,
 };
 use nyxia_hle::pe::ImportSymbol;
 use nyxia_hle::xaudio2::{
@@ -169,7 +169,7 @@ pub(super) fn exercise_xbox_gdk_diagnostics(vfs: &Arc<LayeredVfs>) -> XboxGdkDia
     let mut user_ok = false;
     let mut task_ok = false;
     if win64_xgame_runtime_initialize() == S_OK {
-        let dev_ok = win64_xsystem_get_device_type() == XSYSTEM_DEVICE_TYPE_XBOX_SERIES_X;
+        let dev_ok = win64_xsystem_get_device_type() == ctx.console_model().device_type();
 
         let mut queue: XTaskQueueHandle = std::ptr::null_mut();
         let q_ok = unsafe {

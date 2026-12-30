@@ -1,18 +1,18 @@
 use super::common::{
     E_POINTER, GdkGuid, S_OK, SYNTHETIC_APP_DEVICE_ID, SYNTHETIC_CONSOLE_ID, SYNTHETIC_SANDBOX_ID,
-    SYNTHETIC_XBOX_TITLE_ID, XSYSTEM_DEVICE_TYPE_XBOX_SERIES_X, XSystemAnalyticsInfo, XVersion,
-    copy_fixed_cstr, write_utf8_z_field,
+    SYNTHETIC_XBOX_TITLE_ID, XSystemAnalyticsInfo, XVersion, copy_fixed_cstr, write_utf8_z_field,
 };
+use crate::console_model::{Source, active_console_model, asked};
 
 nyxia_guest_fn! {
 /// `XSystemGetDeviceType() -> u32`.
 pub extern "win64" fn win64_xsystem_get_device_type() -> u32 {
+    let answer = active_console_model().device_type();
+    asked(Source::DeviceType);
     if crate::trace::hle_trace_stderr_enabled() {
-        crate::trace::record_hle_call(format!(
-            "XSystemGetDeviceType() -> {XSYSTEM_DEVICE_TYPE_XBOX_SERIES_X}"
-        ));
+        crate::trace::record_hle_call(format!("XSystemGetDeviceType() -> {answer}"));
     }
-    XSYSTEM_DEVICE_TYPE_XBOX_SERIES_X
+    answer
 }
 }
 
@@ -113,6 +113,7 @@ pub unsafe extern "win64" fn win64_xsystem_get_xbox_live_sandbox_id(
 nyxia_guest_fn! {
 /// `XSystemGetAnalyticsInfo() -> XSystemAnalyticsInfo`.
 pub extern "win64" fn win64_xsystem_get_analytics_info() -> XSystemAnalyticsInfo {
+    asked(Source::AnalyticsInfo);
     if crate::trace::hle_trace_stderr_enabled() {
         crate::trace::record_hle_call("XSystemGetAnalyticsInfo()".to_string());
     }
@@ -126,7 +127,7 @@ pub extern "win64" fn win64_xsystem_get_analytics_info() -> XSystemAnalyticsInfo
         os_version: ver,
         hosting_os_version: ver,
         family: copy_fixed_cstr(b"Xbox"),
-        form: copy_fixed_cstr(b"Xbox Series X"),
+        form: copy_fixed_cstr(active_console_model().form()),
     }
 }
 }

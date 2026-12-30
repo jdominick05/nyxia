@@ -365,7 +365,7 @@ pub struct DescriptorRegistry {
     idle_token_reuses: AtomicU64,
     pub(super) tokens: RwLock<DescriptorTokenTable>,
     /// The table's generation, and the formats view tokens number.
-    view_generation: u32,
+    pub(super) view_generation: u32,
     view_formats: RwLock<Vec<Format>>,
     pub(super) placed_range_query: RwLock<Option<VirtualAllocationQueryCallback>>,
     pub(super) memory_pinner: RwLock<Option<Arc<dyn GuestMemoryPinner>>>,
@@ -488,7 +488,7 @@ impl DescriptorRegistry {
     }
 
     /// Every registered or detached heap, once.
-    fn all_heap_entries(&self) -> Vec<Arc<HeapEntry>> {
+    pub(super) fn all_heap_entries(&self) -> Vec<Arc<HeapEntry>> {
         let mut heaps: Vec<Arc<HeapEntry>> = self
             .heaps
             .read()
@@ -1038,7 +1038,7 @@ impl DescriptorRegistry {
 
     /// Readable, 32-byte-slot-aligned runs of a placed heap inside `[range_start, range_end)`,
     /// each with the pin that keeps it readable. `start_slot` is the slot at `range_start`.
-    fn readable_placed_runs(
+    pub(super) fn readable_placed_runs(
         &self,
         base: usize,
         range_start: usize,
@@ -1109,75 +1109,6 @@ impl DescriptorRegistry {
             readable_runs.push((range_start, start_slot, count, Some(pin)));
         }
         readable_runs
-    }
-
-    /// Every texture view that a descriptor token in the CPU memory of a `CBV_SRV_UAV` heap
-    /// refers to, mirrored into the host heap or not: a guest `memcpy` can leave a token that no
-    /// slot mirror knows about until a later submit or `CopyDescriptors*`.
-    pub(crate) fn texture_views_held_by_tokens(&self) -> HashSet<TextureViewId> {
-        let mut changed: Vec<ChangedTokenCandidate> = Vec::new();
-        let mut cleared: Vec<ClearedTokenCandidate> = Vec::new();
-        for entry in self.all_heap_entries() {
-            if entry.desc.ty != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV {
-                continue;
-            }
-            let count = entry.desc.num_descriptors;
-            match &entry.cpu_backing {
-                HeapCpuBacking::Owned(storage) => {
-                    if let Some(slice) = storage.get_range(0..count as usize) {
-                        // SAFETY: `CpuDescriptorSlotStorage` is `#[repr(C, align(32))]` wrapping
-                        // `[AtomicU64; 4]` with identical size and alignment.
-                        let ptr = slice.as_ptr().cast::<[AtomicU64; 4]>();
-                        Self::collect_slot_changes(
-                            ptr,
-                            0,
-                            count,
-                            &[],
-                            false,
-                            &mut changed,
-                            &mut cleared,
-                        );
-                    }
-                }
-                HeapCpuBacking::Placed(backing) => {
-                    let Some(range_end) =
-                        backing.address.checked_add(backing.byte_len).filter(|_| {
-                            backing.address != 0
-                                && backing.address.is_multiple_of(DESCRIPTOR_HANDLE_INCREMENT)
-                        })
-                    else {
-                        continue;
-                    };
-                    let len = (count as usize).saturating_mul(DESCRIPTOR_HANDLE_INCREMENT);
-                    let range_end = range_end.min(backing.address.saturating_add(len));
-                    for (addr, slot, run, _pin) in
-                        self.readable_placed_runs(backing.address, backing.address, range_end, 0)
-                    {
-                        Self::collect_slot_changes(
-                            addr as *const [AtomicU64; 4],
-                            slot,
-                            run,
-                            &[],
-                            false,
-                            &mut changed,
-                            &mut cleared,
-                        );
-                    }
-                }
-            }
-        }
-        let table = self.tokens.read().unwrap_or_else(|p| p.into_inner());
-        changed
-            .iter()
-            .filter_map(|c| {
-                table.resolve(
-                    c.token_id,
-                    c.generation,
-                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                )
-            })
-            .filter_map(|record| descriptor_texture_view_id(record.desc))
-            .collect()
     }
 
     /// Retire the views of every `candidates` entry that no descriptor slot holds, and return for

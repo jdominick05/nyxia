@@ -11,7 +11,7 @@ The channel is **off by default**. When `--debug-channel` is omitted, no IPC end
 1. **Cross-platform local IPC (`crates/nyxia-os/src/ipc.rs`):**
    - Neutral `LocalIpcListener` and `LocalIpcStream` traits exposing zero OS types in public signatures, paired with `bind_local_ipc`, `connect_local_ipc`, `validate_ipc_name`, and an `UnsupportedLocalIpc` fallback that reports `"local IPC is not supported on this platform"`.
    - **Windows:** Single-instance local named pipe (`\\.\pipe\<name>`) created with `PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS`, `nMaxInstances = 1`, and an explicit DACL granting `GENERIC_READ | GENERIC_WRITE` solely to the current process token's user SID. Blocking waits use overlapped I/O with a shutdown/cancellation event and `CancelIoEx` + `GetOverlappedResult(..., TRUE)` before returning.
-   - **Linux and macOS:** Non-blocking `AF_UNIX` stream socket with mode `0600` inside a user-owned, non-symlink mode-`0700` directory (`$XDG_RUNTIME_DIR/nyxia` on Linux, `$TMPDIR/nyxia-<euid>` on macOS, falling back to `/tmp/nyxia-<euid>` when unset or too long for `sun_path`). Stale socket files are unlinked only when a probe `connect` returns `ECONNREFUSED`. Every accepted connection is authenticated in the kernel before reading a byte (`SO_PEERCRED` on Linux, `getpeereid` on macOS). Pending `accept`, `read`, and `write` calls poll `(fd, wake_pipe)` so timeouts and `close()` from another thread always wake promptly.
+   - **Linux and macOS:** Non-blocking `AF_UNIX` stream socket with mode `0600` inside a user-owned, non-symlink mode-`0700` directory (`$XDG_RUNTIME_DIR/nyxia` on Linux, `$TMPDIR/nyxia-<euid>` on macOS, falling back to `/tmp/nyxia-<euid>` when unset or too long for `sun_path`). Stale-socket probing (`ECONNREFUSED`), unlinking, and binding are serialized by an exclusive advisory `flock` on a sibling mode-`0600`, non-symlink `<name>.lock` file in the same directory (the kernel releases the lock automatically if a holder is killed, and the lock file itself stays in place so concurrent openers synchronize on the same inode). Each bound listener records its socket entry's `(dev, ino)` and removes the socket file once in `close()` (and on `Drop` if not yet closed) only while `(dev, ino)` still match, under the same lock. Every accepted connection is authenticated in the kernel before reading a byte (`SO_PEERCRED` on Linux, `getpeereid` on macOS). Pending `accept`, `read`, and `write` calls poll `(fd, wake_pipe)` so timeouts and `close()` from another thread always wake promptly.
 2. **Framed single-client server (`crates/nyxia-app/src/debug_channel/`):**
    - Runs on one background thread (`nyxia-debug-ipc`) holding weak/`Arc` session handles. Guest threads, command submission, and presentation never perform IPC I/O or JSON formatting.
    - Serves one client at a time with bounded idle, read, and write timeouts so a silent or stalled client never blocks the next client longer than the timeout and shutdown never hangs.
@@ -47,8 +47,8 @@ When the listener binds, `nyxia-app` writes one discovery line to `stderr` conta
 
 Platform endpoint locations:
 - **Windows:** `\\.\pipe\<name>`
-- **Linux:** `$XDG_RUNTIME_DIR/nyxia/<name>.sock` (or `/tmp/nyxia-<euid>/<name>.sock` if `XDG_RUNTIME_DIR` is unset or produces a path longer than 99 bytes)
-- **macOS:** `$TMPDIR/nyxia-<euid>/<name>.sock` (or `/tmp/nyxia-<euid>/<name>.sock` if `TMPDIR` is unset or produces a path longer than 99 bytes)
+- **Linux:** `$XDG_RUNTIME_DIR/nyxia/<name>.sock` with sibling advisory lock file `<name>.lock` (or `/tmp/nyxia-<euid>/<name>.sock` if `XDG_RUNTIME_DIR` is unset or produces a path longer than 99 bytes)
+- **macOS:** `$TMPDIR/nyxia-<euid>/<name>.sock` with sibling advisory lock file `<name>.lock` (or `/tmp/nyxia-<euid>/<name>.sock` if `TMPDIR` is unset or produces a path longer than 99 bytes)
 
 ---
 
@@ -81,7 +81,7 @@ Each message in either direction is length-prefixed UTF-8 JSON:
   - **Idle timeout (5 s):** a client that connects and sends nothing is disconnected after 5 seconds so it cannot block the next client.
   - **Frame read timeout (5 s):** once the first byte of a 4-byte header arrives, the rest of the frame must arrive within 5 seconds or the connection is dropped.
   - **Write timeout (2 s):** a stalled client that stops reading is disconnected after 2 seconds.
-  - **Shutdown:** stopping the server closes both the listener and any active stream immediately, waking pending `accept`, `read`, or `write` operations so the worker thread joins promptly. If an in-flight request is still running (for example inside an OS or driver query), `stop()` waits up to 2 seconds and then detaches the worker so shutdown never hangs indefinitely.
+  - **Shutdown:** stopping the server closes both the listener and any active stream immediately, waking pending `accept`, `read`, or `write` operations so the worker thread joins promptly. If an in-flight request is still running (for example inside an OS or driver query), `stop()` waits up to 2 seconds and then detaches the worker so shutdown never hangs indefinitely. On Linux and macOS, closing the listener unlinks the socket file once (verifying its device and inode under the sibling advisory lock), so new clients are refused immediately and a new session can take the name right away even while a detached worker is still running; when the detached worker eventually drops the old listener, it leaves any newer session's socket untouched.
 
 ### Envelopes and Versioning
 
