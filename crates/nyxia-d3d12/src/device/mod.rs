@@ -20,6 +20,7 @@ use crate::com::{
     IID_ID3D12DEVICE6, IID_ID3D12DEVICE7, IID_ID3D12DEVICE8, IID_ID3D12DEVICE9, IID_ID3D12DEVICE10,
     IID_ID3D12DEVICE11, IID_ID3D12OBJECT, S_OK,
 };
+use crate::device_child::{DeviceChild, adopt};
 use crate::device_registry;
 use crate::exports::{GuestMemoryPinner, GuestResourceAllocator};
 use crate::fence::FenceEventSignaler;
@@ -1973,13 +1974,26 @@ pub(super) fn return_com_interface<V: 'static, S: ComImpl>(
     }
 }
 
+/// Return an object that the device `device` made, which it then answers from `GetDevice`.
+pub(super) fn return_device_child<V: 'static, S: DeviceChild>(
+    device: *mut c_void,
+    child: ComPtr<ComObject<V, S>>,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    adopt(&child.state, device);
+    return_com_interface(child, riid, ppv)
+}
+
 /// Return a freshly created `ID3D12Resource` COM interface, destroying unexposed texture
 /// resources immediately if `QueryInterface` fails before the handle is ever exposed.
 pub(super) fn return_com_resource(
+    device: *mut c_void,
     res: ComPtr<ID3D12Resource>,
     riid: *const GUID,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
+    adopt(&res.state, device);
     if !riid.is_null() {
         // SAFETY: `res` is a valid `ID3D12Resource` COM object.
         let hr = unsafe {

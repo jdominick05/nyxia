@@ -12,6 +12,7 @@
 //! reservations before guest copies, and recover from poisoned locks so no handler panics across
 //! the `extern "win64"` boundary.
 
+use crate::device_child::{DeviceChild, DeviceLink};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::align_of;
@@ -97,6 +98,14 @@ pub struct ShaderCacheSessionState {
     pub delete_on_destroy: AtomicBool,
     /// Exact heap address of this COM object as registered in the live-session registry.
     com_this: AtomicUsize,
+    /// The device that made the object, for `GetDevice`.
+    pub(crate) device: DeviceLink,
+}
+
+impl DeviceChild for ShaderCacheSessionState {
+    fn device_link(&self) -> &DeviceLink {
+        &self.device
+    }
 }
 
 impl Drop for ShaderCacheSessionState {
@@ -165,7 +174,7 @@ static SHADER_CACHE_SESSION_VTBL: ID3D12ShaderCacheSessionVtbl = ID3D12ShaderCac
     set_private_data: stub_set_private_data,
     set_private_data_interface: stub_set_private_data_interface,
     set_name: stub_set_name,
-    get_device: stub_get_device,
+    get_device: ID3D12ShaderCacheSession::get_device,
     find_value: session_find_value,
     store_value: session_store_value,
     set_delete_on_destroy: session_set_delete_on_destroy,
@@ -187,6 +196,7 @@ pub fn new_shader_cache_session(
             entries: Mutex::new(CacheEntries::default()),
             delete_on_destroy: AtomicBool::new(false),
             com_this: AtomicUsize::new(0),
+            device: Default::default(),
         },
     );
     let this = session.as_void_ptr();
@@ -499,19 +509,5 @@ unsafe extern "win64" fn stub_set_private_data_interface(
 nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_name(_this: *mut c_void, _name: *const u16) -> HRESULT {
     S_OK
-}
-}
-
-nyxia_guest_fn! {
-unsafe extern "win64" fn stub_get_device(
-    _this: *mut c_void,
-    _riid: *const GUID,
-    ppv: *mut *mut c_void,
-) -> HRESULT {
-    if !ppv.is_null() {
-        // SAFETY: Checked non-null.
-        unsafe { *ppv = std::ptr::null_mut() };
-    }
-    E_NOTIMPL
 }
 }

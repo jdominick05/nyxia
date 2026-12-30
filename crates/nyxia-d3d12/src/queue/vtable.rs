@@ -1,9 +1,8 @@
 //! `ID3D12CommandQueue` COM vtable layouts, static tables, discovery tail, and stub slots.
 
 use std::ffi::c_void;
-use std::mem::align_of;
 
-use crate::com::{E_INVALIDARG, E_NOTIMPL, GUID, HRESULT, IUnknownVtbl, S_OK, unknown_vtbl};
+use crate::com::{E_NOTIMPL, GUID, HRESULT, IUnknownVtbl, S_OK, unknown_vtbl};
 use crate::types::D3D12_COMMAND_QUEUE_DESC;
 
 use super::diag::trace_queue_ext_slot;
@@ -15,7 +14,7 @@ use super::submit::{
 };
 use super::vm_map::xbox_queue_update_page_mappings_x;
 use super::{
-    CommandQueueState, D3D12XboxPageMappingRegion,
+    CommandQueueState, D3D12XboxPageMappingRegion, ID3D12CommandQueue,
     XBOX_QUEUE_EXECUTE_COMMAND_LISTS_X_DISCOVERY_INDEX, XBOX_QUEUE_EXT_SLOT_COUNT,
     XBOX_QUEUE_GET_CLOCK_CALIBRATION_DISCOVERY_INDEX, XBOX_QUEUE_GET_DESC_DISCOVERY_INDEX,
     XBOX_QUEUE_RESUME_X_DISCOVERY_INDEX, XBOX_QUEUE_SUSPEND_X_DISCOVERY_INDEX,
@@ -254,7 +253,7 @@ pub(super) static QUEUE_VTBL: ID3D12CommandQueueVtbl = ID3D12CommandQueueVtbl {
     set_private_data: stub_set_private_data,
     set_private_data_interface: stub_set_private_data_interface,
     set_name: stub_set_name,
-    get_device: stub_get_device,
+    get_device: ID3D12CommandQueue::get_device,
     update_tile_mappings: stub_update_tile_mappings,
     copy_tile_mappings: stub_copy_tile_mappings,
     execute_command_lists: queue_execute_command_lists,
@@ -281,7 +280,7 @@ pub(super) static QUEUE_VTBL_XBOX: ID3D12CommandQueueVtbl = ID3D12CommandQueueVt
     set_private_data: stub_set_private_data,
     set_private_data_interface: stub_set_private_data_interface,
     set_name: stub_set_name,
-    get_device: stub_get_device,
+    get_device: ID3D12CommandQueue::get_device,
     update_tile_mappings: stub_update_tile_mappings,
     copy_tile_mappings: stub_copy_tile_mappings,
     execute_command_lists: queue_execute_command_lists,
@@ -575,23 +574,5 @@ unsafe extern "win64" fn stub_set_private_data_interface(
 nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_name(_this: *mut c_void, _name: *const u16) -> HRESULT {
     S_OK
-}
-}
-
-nyxia_guest_fn! {
-unsafe extern "win64" fn stub_get_device(
-    _this: *mut c_void,
-    _riid: *const GUID,
-    ppv: *mut *mut c_void,
-) -> HRESULT {
-    if ppv.is_null() {
-        return E_NOTIMPL;
-    }
-    if (ppv as usize) % align_of::<*mut c_void>() != 0 {
-        return E_INVALIDARG;
-    }
-    // SAFETY: Checked non-null and pointer-aligned.
-    unsafe { *ppv = std::ptr::null_mut() };
-    E_NOTIMPL
 }
 }

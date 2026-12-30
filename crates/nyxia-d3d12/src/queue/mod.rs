@@ -25,6 +25,7 @@ mod vtable;
 #[cfg(test)]
 mod tests;
 
+use crate::device_child::{DeviceChild, DeviceLink};
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::mem::{align_of, offset_of, size_of};
@@ -480,6 +481,14 @@ pub struct CommandQueueState {
     rt_timestamps: Mutex<Option<Arc<crate::rt_control::RtTimestampCollector>>>,
     /// Registered COM object pointer cleared from `ACTIVE_QUEUES` on drop.
     com_this: AtomicUsize,
+    /// The device that made the object, for `GetDevice`.
+    pub(crate) device: DeviceLink,
+}
+
+impl DeviceChild for CommandQueueState {
+    fn device_link(&self) -> &DeviceLink {
+        &self.device
+    }
 }
 
 impl Drop for CommandQueueState {
@@ -1315,6 +1324,7 @@ pub(crate) fn new_command_queue_for_device(
             frame_pacer: Mutex::new(None),
             rt_timestamps: Mutex::new(None),
             com_this: AtomicUsize::new(0),
+            device: Default::default(),
         },
     );
     let this = ptr.as_void_ptr();

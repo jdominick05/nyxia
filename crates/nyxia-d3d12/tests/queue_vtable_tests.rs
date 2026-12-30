@@ -620,7 +620,7 @@ fn queue_object_stubs_do_not_dereference_or_write() {
 }
 
 #[test]
-fn queue_get_device_stub_validates_out_pointer() {
+fn queue_get_device_validates_its_pointers() {
     let _queue_lock = lock_queue_test();
     let queue = create_test_queue();
     let qp = queue.as_void_ptr();
@@ -633,7 +633,7 @@ fn queue_get_device_stub_validates_out_pointer() {
 
     assert_eq!(
         unsafe { get_device(qp, 0xDEAD_BEEFusize as *const GUID, std::ptr::null_mut(),) },
-        E_NOTIMPL
+        E_POINTER
     );
 
     let mut out: *mut c_void = 0x1234usize as *mut c_void;
@@ -645,7 +645,7 @@ fn queue_get_device_stub_validates_out_pointer() {
                 &mut out,
             )
         },
-        E_NOTIMPL
+        E_INVALIDARG
     );
     assert!(out.is_null());
 

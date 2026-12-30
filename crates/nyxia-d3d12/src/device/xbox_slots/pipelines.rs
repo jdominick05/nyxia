@@ -1,8 +1,10 @@
 //! Xbox-origin pipeline-state device slots (`CreatePipelineState` slot 86 and `CreateComputePipelineStateX` slot 62).
 
 use crate::com::{E_INVALIDARG, E_NOTIMPL, E_POINTER, GUID, HRESULT};
+use crate::device::return_device_child;
 use crate::trace::{
-    trace_create_pipeline_state_slot, trace_device_slot, trace_xbox_create_compute_pipeline_state_x,
+    record_pso_create_call, trace_create_pipeline_state_slot, trace_device_slot,
+    trace_xbox_create_compute_pipeline_state_x,
 };
 use crate::types::{D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_PIPELINE_STATE_STREAM_DESC};
 use std::ffi::c_void;
@@ -12,7 +14,7 @@ use super::super::pipelines::{
     CreatePipelineStateTrace, create_compute_pipeline_state_object, create_pipeline_state_inner,
     validate_compute_pipeline_state,
 };
-use super::super::{DeviceOrigin, ID3D12Device, is_active_device, return_com_interface};
+use super::super::{DeviceOrigin, ID3D12Device, is_active_device};
 
 nyxia_guest_fn! {
 /// Xbox-origin device discovery slot 86 (`CreatePipelineState` stream handler).
@@ -133,6 +135,7 @@ unsafe fn xbox_create_compute_pipeline_state_x_inner(
     trace: &mut XboxCreateComputePipelineStateXTrace,
 ) -> HRESULT {
     trace_device_slot(62, "CreateComputePipelineStateX", this);
+    record_pso_create_call(62);
     if pp_pipeline_state.is_null() {
         return E_POINTER;
     }
@@ -183,5 +186,5 @@ unsafe fn xbox_create_compute_pipeline_state_x_inner(
         Some(guid) => guid as *const GUID,
         None => std::ptr::null(),
     };
-    return_com_interface(pso, riid_ptr, pp_pipeline_state)
+    return_device_child(this, pso, riid_ptr, pp_pipeline_state)
 }

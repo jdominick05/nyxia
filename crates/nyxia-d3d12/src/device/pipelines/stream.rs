@@ -1,10 +1,11 @@
 //! Pipeline-state stream parsing and `CreatePipelineState` dispatch.
 
 use crate::com::{E_INVALIDARG, E_NOTIMPL, E_POINTER, GUID, HRESULT};
+use crate::device::return_device_child;
 use crate::root_sig::is_live_root_signature;
 use crate::trace::{
-    PsoStreamRejectDetail, record_mesh_as_hash, record_mesh_ms_hash, trace_create_pipeline_state,
-    trace_device_slot, trace_pso_stream_reject,
+    PsoStreamRejectDetail, record_mesh_as_hash, record_mesh_ms_hash, record_pso_create_call,
+    trace_create_pipeline_state, trace_device_slot, trace_pso_stream_reject,
 };
 use crate::types::{
     D3D12_BLEND_DESC, D3D12_CACHED_PIPELINE_STATE, D3D12_COMPUTE_PIPELINE_STATE_DESC,
@@ -43,7 +44,7 @@ use gantry_host_api::pipeline::ShaderStage;
 use std::ffi::c_void;
 use std::mem::align_of;
 
-use super::super::{DeviceOrigin, ID3D12Device, is_active_device, return_com_interface};
+use super::super::{DeviceOrigin, ID3D12Device, is_active_device};
 use super::compute::{create_compute_pipeline_state_object, validate_compute_pipeline_state};
 use super::config::max_host_spirv_words;
 use super::graphics::{
@@ -491,6 +492,7 @@ pub(in crate::device) unsafe fn create_pipeline_state_inner(
     trace: &mut CreatePipelineStateTrace,
     slot: u32,
 ) -> HRESULT {
+    record_pso_create_call(slot);
     const GFX_SHADER_MASK: u32 = (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS)
         | (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS)
         | (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS)
@@ -864,7 +866,7 @@ pub(in crate::device) unsafe fn create_pipeline_state_inner(
         Some(guid) => guid as *const GUID,
         None => std::ptr::null(),
     };
-    return_com_interface(pso, riid_ptr, pp_pipeline_state)
+    return_device_child(this, pso, riid_ptr, pp_pipeline_state)
 }
 
 nyxia_guest_fn! {

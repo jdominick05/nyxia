@@ -607,6 +607,22 @@ impl<V: 'static, S: ComImpl> ComObject<V, S> {
         self.refcount.load(Ordering::Acquire)
     }
 
+    /// Take a reference unless the last one is already gone.
+    ///
+    /// # Safety
+    /// The memory of the object at `this` must still be allocated.
+    pub(crate) unsafe fn try_add_ref(this: *mut c_void) -> Option<ComPtr<Self>> {
+        // SAFETY: The caller keeps the object allocated; only the header is read.
+        let obj = unsafe { &*(this as *const Self) };
+        obj.refcount
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n != 0).then(|| n + 1)
+            })
+            .ok()?;
+        // SAFETY: The reference just taken is owned by the returned pointer.
+        Some(unsafe { ComPtr::from_raw_owned(this as *mut Self) })
+    }
+
     /// Recover a shared reference to the inner [`ComObject`] from a raw COM pointer.
     ///
     /// # Safety

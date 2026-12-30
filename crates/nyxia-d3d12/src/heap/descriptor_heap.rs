@@ -1,5 +1,6 @@
 //! `ID3D12DescriptorHeap` COM object, live-heap registry, and vtable.
 
+use crate::device_child::{DeviceChild, DeviceLink};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::align_of;
@@ -75,6 +76,14 @@ pub struct DescriptorHeapState {
     pub entry: Arc<HeapEntry>,
     /// Exact COM object address of this live heap (zero before registration).
     com_this: AtomicUsize,
+    /// The device that made the object, for `GetDevice`.
+    pub(crate) device: DeviceLink,
+}
+
+impl DeviceChild for DescriptorHeapState {
+    fn device_link(&self) -> &DeviceLink {
+        &self.device
+    }
 }
 
 impl Drop for DescriptorHeapState {
@@ -185,7 +194,7 @@ static HEAP_VTBL: ID3D12DescriptorHeapVtbl = ID3D12DescriptorHeapVtbl {
     set_private_data: stub_set_private_data,
     set_private_data_interface: stub_set_private_data_interface,
     set_name: stub_set_name,
-    get_device: stub_get_device,
+    get_device: ID3D12DescriptorHeap::get_device,
     get_desc: heap_get_desc,
     get_cpu_handle: heap_get_cpu_handle,
     get_gpu_handle: heap_get_gpu_handle,
@@ -311,6 +320,7 @@ pub(crate) fn new_descriptor_heap_with_last_synced(
             heap_id,
             entry: Arc::clone(&entry),
             com_this: AtomicUsize::new(0),
+            device: Default::default(),
         },
     );
     let this = heap.as_void_ptr() as usize;
@@ -471,19 +481,5 @@ pub(super) unsafe extern "win64" fn stub_set_private_data_interface(
 nyxia_guest_fn! {
 pub(super) unsafe extern "win64" fn stub_set_name(_this: *mut c_void, _name: *const u16) -> HRESULT {
     S_OK
-}
-}
-
-nyxia_guest_fn! {
-pub(super) unsafe extern "win64" fn stub_get_device(
-    _this: *mut c_void,
-    _riid: *const GUID,
-    ppv: *mut *mut c_void,
-) -> HRESULT {
-    if !ppv.is_null() {
-        // SAFETY: Checked non-null.
-        unsafe { *ppv = std::ptr::null_mut() };
-    }
-    E_NOTIMPL
 }
 }

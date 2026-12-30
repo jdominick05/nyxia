@@ -1403,16 +1403,17 @@ fn session_set_delete_on_destroy_and_stub_methods_are_safe() {
         assert_eq!(store(sess_ptr, store_fn, b"k", b"v"), S_OK);
         assert_eq!(find(sess_ptr, find_fn, b"k").unwrap(), b"v".to_vec());
 
-        // GetDevice zeroes non-null ppv and returns E_NOTIMPL; null out is safe.
+        // GetDevice answers with the device; a null out pointer is refused.
         let mut get_dev_out = 0x4321usize as *mut c_void;
         assert_eq!(
             unsafe { (vtbl.get_device)(sess_ptr, &IID_ID3D12DEVICE11, &mut get_dev_out) },
-            E_NOTIMPL
+            S_OK
         );
-        assert!(get_dev_out.is_null());
+        assert!(!get_dev_out.is_null());
+        unsafe { com_release(get_dev_out) };
         assert_eq!(
             unsafe { (vtbl.get_device)(sess_ptr, std::ptr::null(), std::ptr::null_mut()) },
-            E_NOTIMPL
+            E_POINTER
         );
 
         // Object stubs never touch guest pointers.
@@ -1484,7 +1485,7 @@ fn session_set_delete_on_destroy_and_stub_methods_are_safe() {
             unsafe {
                 (vtbl.get_device)(std::ptr::null_mut(), std::ptr::null(), std::ptr::null_mut())
             },
-            E_NOTIMPL
+            E_POINTER
         );
 
         // Final release unregisters the session; stale pointer is a safe no-op.
