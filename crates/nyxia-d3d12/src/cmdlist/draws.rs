@@ -1427,7 +1427,7 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             // translation, which completed before `prepared_compute` could succeed, never from
             // construction-time placeholders.
             let meta = pso.state.compute_meta();
-            rec.compute_root.pso_params = pso.state.root_params.clone();
+            rec.compute_root.sync_pso_params(&pso.state.root_params);
             rec.compute_workgroup_size = meta.workgroup_size;
             rec.compute_pso_uses_unrooted_bda = meta.uses_unrooted_bda;
             rec.compute_pso_uses_va_translated_bda = meta.uses_va_translated_bda;
@@ -1449,16 +1449,16 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             rec.compute_pso_mutating_root_param_mask = meta.mutating_root_param_mask;
             rec.compute_pso_mutating_unknown_root = meta.mutating_unknown_root;
             rec.compute_pso_mutating_va_translated = meta.mutating_va_translated;
-            rec.compute_pso_mutating_root_const_va_pairs =
-                pso.state.compute_mutating_root_const_va_pairs();
-            rec.compute_pso_mutating_root_const_shifted_vas =
-                pso.state.compute_mutating_root_const_shifted_vas();
-            rec.compute_pso_mutating_indirect_va_descs =
-                pso.state.compute_mutating_indirect_va_descs();
             let changed = rec.compute_pso.as_ref().map(|p| p.id()) != Some(id);
             if changed {
+                rec.compute_pso_mutating_root_const_va_pairs =
+                    pso.state.compute_mutating_root_const_va_pairs();
+                rec.compute_pso_mutating_root_const_shifted_vas =
+                    pso.state.compute_mutating_root_const_shifted_vas();
+                rec.compute_pso_mutating_indirect_va_descs =
+                    pso.state.compute_mutating_indirect_va_descs();
                 rec.compute_pso = Some(Arc::clone(&owned));
-                rec.compute_root.dirty = true;
+                rec.compute_root.mark_all_dirty();
                 rec.bound_va_table_state = None;
             }
             rec.retain_compute_pipeline(&owned);
@@ -1512,15 +1512,16 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
                     }
                     rec.push_replay_op(ReplayOp::BindGraphicsPipeline(pipe_id));
                     rec.bound_graphics_variant = Some(pipe_id);
-                    rec.graphics_root.dirty = true;
+                    rec.graphics_root.mark_all_dirty();
                 }
             } else if pso_changed {
                 // Deferred bind (no active segment yet, e.g. segment creation failed):
                 // clear cached variant so the next segment rebinds this template.
                 rec.bound_graphics_variant = None;
+                rec.graphics_root.mark_all_dirty();
             }
             rec.unavailable_graphics_pso = None;
-            rec.graphics_root.pso_params = pso.state.root_params.clone();
+            rec.graphics_root.sync_pso_params(&pso.state.root_params);
             // Resolved (translated) guard flags are bound together with the host pipeline: a
             // deferred graphics PSO's flags come from its single-flight translation, which
             // completed before `prepared_gfx` could succeed, never from construction-time
@@ -1591,13 +1592,14 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
                     }
                     rec.push_replay_op(ReplayOp::BindGraphicsPipeline(pipe_id));
                     rec.bound_graphics_variant = Some(pipe_id);
-                    rec.graphics_root.dirty = true;
+                    rec.graphics_root.mark_all_dirty();
                 }
             } else if pso_changed {
                 rec.bound_graphics_variant = None;
+                rec.graphics_root.mark_all_dirty();
             }
             rec.unavailable_graphics_pso = None;
-            rec.graphics_root.pso_params = pso.state.root_params.clone();
+            rec.graphics_root.sync_pso_params(&pso.state.root_params);
             // Resolved (translated) guard flags are bound together with the host pipeline: a
             // deferred mesh PSO's flags come from its single-flight translation, which completed
             // before `prepared_mesh` could succeed, never from construction-time placeholders.

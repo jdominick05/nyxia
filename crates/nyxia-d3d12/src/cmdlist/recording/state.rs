@@ -788,7 +788,7 @@ impl Recording {
                             if r.is_ok() {
                                 self.push_replay_op(ReplayOp::BindGraphicsPipeline(pipe_id));
                                 self.bound_graphics_variant = Some(pipe_id);
-                                self.graphics_root.dirty = true;
+                                self.graphics_root.mark_all_dirty();
                             } else {
                                 self.record_err_for("SetPipelineState", r);
                             }
@@ -825,7 +825,7 @@ impl Recording {
                             if r.is_ok() {
                                 self.push_replay_op(ReplayOp::BindGraphicsPipeline(pipe_id));
                                 self.bound_graphics_variant = Some(pipe_id);
-                                self.graphics_root.dirty = true;
+                                self.graphics_root.mark_all_dirty();
                             } else {
                                 self.record_err_for("SetPipelineState", r);
                             }
@@ -1040,12 +1040,12 @@ impl Recording {
                             let r = host.bind_compute_pipeline(id, pso_id);
                             self.record_op(r, ReplayOp::BindComputePipeline(pso_id));
                         }
-                        self.compute_root.dirty = true;
+                        self.compute_root.mark_all_dirty();
                     }
                     CommandListKind::Graphics => {
                         self.bound_graphics_variant = None;
                         self.ensure_graphics_variant(host, id);
-                        self.graphics_root.dirty = true;
+                        self.graphics_root.mark_all_dirty();
                         if !self.viewports.is_empty() {
                             let r = host.set_viewports(id, &self.viewports);
                             if r.is_ok() {
@@ -1102,7 +1102,7 @@ impl Recording {
     }
 
     /// End the active open `CommandListKind::Compute` segment and open a fresh `Compute` segment,
-    /// replaying descriptor heaps and the bound compute PSO and marking `compute_root.dirty = true`
+    /// replaying descriptor heaps and the bound compute PSO and marking `compute_root` all dirty
     /// so the next dispatch flushes root bindings onto the new segment.
     pub(in crate::cmdlist) fn split_compute_segment(
         &mut self,

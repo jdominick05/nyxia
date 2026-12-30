@@ -559,6 +559,9 @@ pub struct OwnedDescriptorHeap {
     /// Orders the polls of the write watch of this heap's guest memory, and keeps the slot
     /// ranges a poll found that did not reach the host ([`Self::lock_dirty_poll`]).
     dirty_poll: std::sync::Mutex<Vec<(u32, u32)>>,
+    /// Lock-free written-slot bitmap/counter initialized on first access with the heap's
+    /// descriptor capacity (`Self::written_slots`).
+    written_slots: std::sync::OnceLock<crate::heap::WrittenSlotTracker>,
 }
 
 impl OwnedDescriptorHeap {
@@ -575,6 +578,7 @@ impl OwnedDescriptorHeap {
             reaper,
             destroy_immediately_on_drop: std::sync::atomic::AtomicBool::new(false),
             dirty_poll: std::sync::Mutex::new(Vec::new()),
+            written_slots: std::sync::OnceLock::new(),
         }
     }
 
@@ -600,6 +604,14 @@ impl OwnedDescriptorHeap {
     /// next sync has to take them from here.
     pub(crate) fn lock_dirty_poll(&self) -> std::sync::MutexGuard<'_, Vec<(u32, u32)>> {
         self.dirty_poll.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Return the lock-free written-slot tracker for this host descriptor heap, initializing it
+    /// once with `num_descriptors`.
+    #[inline]
+    pub(crate) fn written_slots(&self, num_descriptors: u32) -> &crate::heap::WrittenSlotTracker {
+        self.written_slots
+            .get_or_init(|| crate::heap::WrittenSlotTracker::new(num_descriptors))
     }
 
     /// Mark an unexposed heap (whose creation failed before returning to the

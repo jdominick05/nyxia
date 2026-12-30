@@ -105,6 +105,7 @@ fn write_shader_descriptor_full(
         .descriptors_written(DescriptorRange::new(host_heap, slot, 1));
     let new_slot = CpuDescriptorSlot::Shader(effective_desc);
     slots[slot as usize] = new_slot;
+    heap.mark_slot_written(slot);
     heap.track_texture_view_slot_change(slot, old_slot, new_slot);
     heap.set_uav_subresource(slot, effective_uav_sub);
     heap.set_buffer_view_meta(slot, effective_buf_meta);
@@ -658,6 +659,12 @@ fn copy_host_descriptor_chunks_inner(
                 };
                 let old = *dst;
                 *dst = effective;
+                let dst_slot = dst_start + i as u32;
+                if matches!(effective, CpuDescriptorSlot::Empty) {
+                    dst_entry.mark_slot_empty(dst_slot);
+                } else {
+                    dst_entry.mark_slot_written(dst_slot);
+                }
                 let old_view = crate::heap::slot_texture_view_id(old);
                 let new_view = crate::heap::slot_texture_view_id(effective);
                 if old_view != new_view {
@@ -668,10 +675,7 @@ fn copy_host_descriptor_chunks_inner(
                             .unwrap_or_else(|p| p.into_inner())
                     });
                     crate::heap::apply_texture_view_slot_change(
-                        index,
-                        dst_start + i as u32,
-                        old_view,
-                        new_view,
+                        index, dst_slot, old_view, new_view,
                     );
                 }
             }

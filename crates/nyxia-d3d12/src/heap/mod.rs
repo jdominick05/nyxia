@@ -21,6 +21,7 @@ mod view_token;
 mod tests;
 #[cfg(test)]
 mod write_perf_tests;
+mod written_slots;
 
 pub(crate) use batch::{XboxCopyTokenSlot, apply_slot_map_run, snapshot_slot_map_range};
 
@@ -61,3 +62,4 @@ pub(crate) use storage::{
 #[cfg(test)]
 pub(crate) use view_token::is_token_word;
 pub(crate) use view_token::{fill_slabs, with_slab};
+pub(crate) use written_slots::WrittenSlotTracker;

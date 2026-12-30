@@ -253,7 +253,7 @@ impl Recording {
         }
 
         if sa.generation() != self.last_graphics_shadow_generation {
-            self.graphics_root.dirty = true;
+            self.graphics_root.mark_all_dirty();
         }
         Ok(())
     }
@@ -281,35 +281,82 @@ impl Recording {
         let shadow_gen = active_shadow.map_or(0, |sa| sa.generation());
         let shadow_changed =
             active_shadow.is_some() && shadow_gen != self.last_graphics_shadow_generation;
-        if !self.graphics_root.dirty && !shadow_changed {
+        let shadow_switched_off = self.graphics_root.last_flush_shadow_mode && !shadow_mode;
+        if shadow_changed || shadow_switched_off || (shadow_mode && self.graphics_root.is_dirty()) {
+            self.graphics_root.mark_all_dirty();
+        }
+        let needs_empty_check = self.graphics_root.has_emptied_slots_since_last_check();
+        if !self.graphics_root.is_dirty() && !needs_empty_check {
             return Ok(());
         }
+        let dirty = self.graphics_root.dirty;
         let pso_ordinal = if crate::trace::d3d12_trace_enabled() {
             self.bound_graphics_variant
                 .and_then(|id| crate::frame_inspect::lookup_graphics_pso_ordinal(host, id))
         } else {
             None
         };
-        let mut ops = Vec::new();
-        let res = self.graphics_root.replay_with_bound_tables(
-            &**host,
-            cmd,
-            CommandListKind::Graphics,
-            "graphics",
-            &mut ops,
-            Some(&mut self.bound_table_ranges),
-            pso_ordinal,
-            active_shadow,
-            0,
-            false,
-        );
-        if let Some(seg) = self.segments.last_mut() {
-            seg.replay_ops.extend(ops);
+        let empty_epoch = if needs_empty_check {
+            match self
+                .graphics_root
+                .ensure_unchanged_tables_written_if_emptied(&**host, "graphics", pso_ordinal, dirty)
+            {
+                Ok(epoch) => Some(epoch),
+                Err(e) => {
+                    let reason = crate::trace::classify_host_pipeline_error(&e);
+                    self.record_err_for("FlushGraphicsRoot", Err(e));
+                    return Err(reason);
+                }
+            }
+        } else {
+            None
+        };
+        if !self.graphics_root.is_dirty() {
+            if let Some(epoch) = empty_epoch {
+                self.graphics_root.last_empty_slot_epoch = epoch;
+            }
+            return Ok(());
         }
+        let res = if let Some(seg) = self.segments.last_mut() {
+            self.graphics_root.flush_dirty_with_bound_tables(
+                &**host,
+                cmd,
+                CommandListKind::Graphics,
+                "graphics",
+                &mut seg.replay_ops,
+                Some(&mut self.bound_table_ranges),
+                pso_ordinal,
+                active_shadow,
+                0,
+                false,
+                dirty,
+            )
+        } else {
+            let mut scratch = Vec::new();
+            self.graphics_root.flush_dirty_with_bound_tables(
+                &**host,
+                cmd,
+                CommandListKind::Graphics,
+                "graphics",
+                &mut scratch,
+                Some(&mut self.bound_table_ranges),
+                pso_ordinal,
+                active_shadow,
+                0,
+                false,
+                dirty,
+            )
+        };
         match res {
             Ok(()) => {
+                if let Some(epoch) = empty_epoch {
+                    self.graphics_root.last_empty_slot_epoch = epoch;
+                }
+                self.graphics_root.last_flush_shadow_mode = shadow_mode;
                 if let Some(sa) = active_shadow {
                     self.last_graphics_shadow_generation = sa.generation();
+                } else {
+                    self.last_graphics_shadow_generation = 0;
                 }
                 Ok(())
             }
@@ -365,7 +412,38 @@ impl Recording {
         }
         let shadow_gen = active_shadow.map_or(0, |sa| sa.generation());
         let shadow_changed = active_shadow.is_some() && shadow_gen != self.last_shadow_generation;
-        if !self.compute_root.dirty && !shadow_changed {
+        let shadow_switched_off = self.compute_root.last_flush_shadow_mode && !shadow_mode;
+        if shadow_changed || shadow_switched_off || (shadow_mode && self.compute_root.is_dirty()) {
+            self.compute_root.mark_all_dirty();
+        }
+        let needs_empty_check = self.compute_root.has_emptied_slots_since_last_check();
+        if !self.compute_root.is_dirty() && !needs_empty_check {
+            return Ok(());
+        }
+        let pso_ordinal = if crate::trace::d3d12_trace_enabled() {
+            self.compute_pso
+                .as_ref()
+                .and_then(|p| crate::frame_inspect::lookup_compute_pso_ordinal(host, p.id()))
+        } else {
+            None
+        };
+        if !self.compute_root.is_dirty() {
+            let empty_epoch = match self
+                .compute_root
+                .ensure_unchanged_tables_written_if_emptied(
+                    &**host,
+                    "compute",
+                    pso_ordinal,
+                    super::RootDirtySet::default(),
+                ) {
+                Ok(epoch) => epoch,
+                Err(e) => {
+                    let reason = crate::trace::classify_host_pipeline_error(&e);
+                    self.record_err_for("FlushComputeRoot", Err(e));
+                    return Err(reason);
+                }
+            };
+            self.compute_root.last_empty_slot_epoch = empty_epoch;
             return Ok(());
         }
         // Pre-validate bound root descriptors that will route to `S_shadow` (UAV/mutating or
@@ -409,40 +487,79 @@ impl Recording {
                 }
             }
         }
-        let pso_ordinal = if crate::trace::d3d12_trace_enabled() {
-            self.compute_pso
-                .as_ref()
-                .and_then(|p| crate::frame_inspect::lookup_compute_pso_ordinal(host, p.id()))
+        let dirty = self.compute_root.dirty;
+        let empty_epoch = if needs_empty_check {
+            match self
+                .compute_root
+                .ensure_unchanged_tables_written_if_emptied(&**host, "compute", pso_ordinal, dirty)
+            {
+                Ok(epoch) => Some(epoch),
+                Err(e) => {
+                    let reason = crate::trace::classify_host_pipeline_error(&e);
+                    self.record_err_for("FlushComputeRoot", Err(e));
+                    return Err(reason);
+                }
+            }
         } else {
             None
         };
-        let mut ops = Vec::new();
-        let res = self.compute_root.replay_with_bound_tables(
-            &**host,
-            cmd,
-            CommandListKind::Compute,
-            "compute",
-            &mut ops,
-            Some(&mut self.bound_table_ranges),
-            pso_ordinal,
-            active_shadow,
-            self.compute_pso_mutating_root_param_mask,
-            true,
-        );
-        for op in &ops {
-            if let ReplayOp::SetRootDescriptor(desc) | ReplayOp::SetMutatingRootDescriptor(desc) =
-                op
-            {
-                self.segment_bound_descriptor_params.insert(desc.parameter);
+        let res = if let Some(seg) = self.segments.last_mut() {
+            let ops_start = seg.replay_ops.len();
+            let res = self.compute_root.flush_dirty_with_bound_tables(
+                &**host,
+                cmd,
+                CommandListKind::Compute,
+                "compute",
+                &mut seg.replay_ops,
+                Some(&mut self.bound_table_ranges),
+                pso_ordinal,
+                active_shadow,
+                self.compute_pso_mutating_root_param_mask,
+                true,
+                dirty,
+            );
+            for op in &seg.replay_ops[ops_start..] {
+                if let ReplayOp::SetRootDescriptor(desc)
+                | ReplayOp::SetMutatingRootDescriptor(desc) = op
+                {
+                    self.segment_bound_descriptor_params.insert(desc.parameter);
+                }
             }
-        }
-        if let Some(seg) = self.segments.last_mut() {
-            seg.replay_ops.extend(ops);
-        }
+            res
+        } else {
+            let mut scratch = Vec::new();
+            let res = self.compute_root.flush_dirty_with_bound_tables(
+                &**host,
+                cmd,
+                CommandListKind::Compute,
+                "compute",
+                &mut scratch,
+                Some(&mut self.bound_table_ranges),
+                pso_ordinal,
+                active_shadow,
+                self.compute_pso_mutating_root_param_mask,
+                true,
+                dirty,
+            );
+            for op in &scratch {
+                if let ReplayOp::SetRootDescriptor(desc)
+                | ReplayOp::SetMutatingRootDescriptor(desc) = op
+                {
+                    self.segment_bound_descriptor_params.insert(desc.parameter);
+                }
+            }
+            res
+        };
         match res {
             Ok(()) => {
+                if let Some(epoch) = empty_epoch {
+                    self.compute_root.last_empty_slot_epoch = epoch;
+                }
+                self.compute_root.last_flush_shadow_mode = shadow_mode;
                 if let Some(sa) = active_shadow {
                     self.last_shadow_generation = sa.generation();
+                } else {
+                    self.last_shadow_generation = 0;
                 }
                 Ok(())
             }
