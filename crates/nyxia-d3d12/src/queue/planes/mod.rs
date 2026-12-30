@@ -1,6 +1,7 @@
 //! The planes of a `PresentX` call with more than one: composing them into one image.
 //!
-//! The layout of a plane's parameters is the one in [`D3D12XBOX_PRESENT_PLANE_PARAMETERS`]. No
+//! The layout of a plane's parameters is the one in [`crate::queue`]'s
+//! `D3D12XBOX_PRESENT_PLANE_PARAMETERS`. No
 //! public document found describes how the console puts the planes together, so the rules here
 //! come from Microsoft's public documentation of Windows multiplane overlays, from what a title
 //! was seen to pass, and from inference where neither says anything.
@@ -30,12 +31,16 @@
 //! in a black frame: a plane is not left out for its destination unless that is empty, and when
 //! every plane would be left out they are all drawn over the whole output.
 //!
+//! A rectangle pointer is followed only when the title's memory or the host's mappings vouch for
+//! it. One that is not vouched for counts as not given: the whole resource, or the whole output.
+//!
 //! A call with one plane does not come here.
 
 mod place;
 mod read;
 
-#[cfg(test)]
+// The tests pass rectangles on the stack, which only a host with a mapping query vouches for.
+#[cfg(all(test, any(windows, target_os = "linux")))]
 mod tests;
 
 use std::ffi::c_void;
@@ -53,14 +58,14 @@ use crate::types::D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
 
 use super::diag::emit_queue_diag_line;
 use super::present::live_resource_texture_id;
-use super::{CommandQueueState, D3D12XBOX_PRESENT_PLANE_PARAMETERS, validate_presentable_resource};
+use super::{CommandQueueState, validate_presentable_resource};
 
 use place::{
     Draw, WHOLE_OUTPUT, composed_size, destination_of, is_whole, output_size, placement,
     source_rect,
 };
 pub(in crate::queue) use read::read_planes;
-use read::{Plane, area_text, destination_text, reserved_text};
+use read::{Plane, PlaneArea, area_text, destination_text, reserved_text};
 
 /// What a queue keeps for calls with more than one plane.
 #[derive(Default)]
@@ -280,6 +285,12 @@ impl CommandQueueState {
                     continue;
                 }
             };
+            if given.source == PlaneArea::Unreadable {
+                strange.push(format!(
+                    "plane{} source is unreadable: the whole resource",
+                    plane.index
+                ));
+            }
             let Some((destination, odd)) = destination_of(given.destination, output) else {
                 self.skip_plane(plane.index, "destination is empty", notes);
                 continue;

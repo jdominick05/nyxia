@@ -1,7 +1,7 @@
 //! Xbox-origin extended device slots and `ID3D12DeviceX` handlers.
 
 mod commands;
-mod committed;
+pub(crate) mod committed;
 mod frame_events;
 mod pipelines;
 mod resources;

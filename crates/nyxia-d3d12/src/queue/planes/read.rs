@@ -2,6 +2,8 @@
 
 use std::ffi::c_void;
 
+use crate::device::xbox_slots::committed::may_access;
+use crate::exports::D3D12RuntimeContext;
 use crate::queue::D3D12XBOX_PRESENT_PLANE_PARAMETERS;
 
 use super::place::MAX_EXTENT;
@@ -84,16 +86,18 @@ fn in_user_space(address: usize, len: usize) -> bool {
     address >= 0x1_0000 && (last as u64) < 0x0000_8000_0000_0000
 }
 
-/// Whether there is something to read at a user-space range. A host with no query for that
-/// cannot say, and then the pointer is taken at its word, as the resource pointer is.
-fn looks_readable(address: usize, len: usize) -> bool {
-    nyxia_os::access::range_access(address, len, false).unwrap_or(true)
+/// Whether the title's memory, or else the host's mappings, vouch for reading a range. Where
+/// neither can say, it is not read.
+fn vouched_readable(address: usize, len: usize) -> bool {
+    let query =
+        D3D12RuntimeContext::current().and_then(|context| context.virtual_allocation_query.clone());
+    may_access(query.as_ref(), address, len, false) == Some(true)
 }
 
 /// Read a rectangle if `pointer` looks like readable memory.
 ///
 /// The meaning of the pointer is inferred, so a wrong inference must not end in an access
-/// violation: the address has to be an aligned user-space one with something to read at it.
+/// violation: the address has to be an aligned user-space one that is vouched for as readable.
 fn read_area(pointer: *const c_void) -> PlaneArea {
     if pointer.is_null() {
         return PlaneArea::Null;
@@ -101,12 +105,12 @@ fn read_area(pointer: *const c_void) -> PlaneArea {
     let len = size_of::<[i32; 4]>();
     if !pointer.addr().is_multiple_of(align_of::<i32>())
         || !in_user_space(pointer.addr(), len)
-        || !looks_readable(pointer.addr(), len)
+        || !vouched_readable(pointer.addr(), len)
     {
         return PlaneArea::Unreadable;
     }
-    // SAFETY: An aligned user-space address the host says is readable, or one the caller of
-    // `read_planes` guarantees on a host that cannot say.
+    // SAFETY: An aligned user-space address that is vouched for as readable over `len` bytes,
+    // in memory the title keeps mapped for its own call.
     let [left, top, right, bottom] = unsafe { std::ptr::read(pointer.cast::<[i32; 4]>()) };
     PlaneArea::Rect(PlaneRect {
         left,

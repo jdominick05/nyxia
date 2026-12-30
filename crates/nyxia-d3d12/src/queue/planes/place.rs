@@ -16,9 +16,6 @@ pub(super) fn source_rect(
     source: PlaneArea,
     size: (u32, u32),
 ) -> Result<Option<PlaneRect>, String> {
-    if source == PlaneArea::Unreadable {
-        return Err("source rectangle is unreadable".to_string());
-    }
     let clipped = source.rect().map(|r| r.within(PlaneRect::of(size)));
     if clipped.is_some_and(|r| given(Some(r)).is_none()) {
         return Err(format!(

@@ -1,4 +1,4 @@
-use super::read::{PlaneArea, PlaneRect};
+use super::read::PlaneRect;
 use super::*;
 
 use std::sync::Arc;
@@ -19,7 +19,9 @@ use crate::types::{
     D3D12_RESOURCE_DESC, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, DXGI_FORMAT_R8G8B8A8_UNORM,
 };
 
-use super::super::{ID3D12CommandQueue, new_command_queue, present};
+use super::super::{
+    D3D12XBOX_PRESENT_PLANE_PARAMETERS, ID3D12CommandQueue, new_command_queue, present,
+};
 
 fn queue_on(host: &Arc<dyn HostGpu>) -> ComPtr<ID3D12CommandQueue> {
     new_command_queue(
@@ -254,6 +256,7 @@ fn two_planes_are_drawn_bottom_first_into_one_image_made_once() {
         window
             .queue
             .state
+            .plane_state
             .composer
             .lock()
             .unwrap()
@@ -392,7 +395,7 @@ fn a_plane_without_a_usable_rectangle_is_left_out_alone() {
         source_rect(rect(-4, 12), (8, 8)).unwrap(),
         rect(0, 8).rect()
     );
-    assert!(source_rect(PlaneArea::Unreadable, (8, 8)).is_err());
+    assert_eq!(source_rect(PlaneArea::Unreadable, (8, 8)), Ok(None));
 }
 
 #[test]
@@ -589,9 +592,52 @@ fn the_words_of_a_plane_are_copied_and_no_pointer_is_printed() {
         "3f800000 pointer pointer 00000005 00000000 00000000 00000000"
     );
     assert_eq!(planes[1].source, PlaneArea::Unreadable);
-    if nyxia_os::access::range_access(0x5_0000, 16, false).is_some() {
-        assert_eq!(planes[1].destination, PlaneArea::Unreadable);
-    }
+    assert_eq!(planes[1].destination, PlaneArea::Unreadable);
+}
+
+#[test]
+fn a_rectangle_that_is_not_vouched_for_is_not_followed() {
+    let window = window();
+    let scene = surface(&window.host, 1920, 1080);
+    let overlay = surface(&window.host, 1920, 1080);
+    let resources = [[scene.as_void_ptr()], [overlay.as_void_ptr()]];
+    // Aligned, in user space, and nothing is mapped there.
+    let nowhere: *const c_void = std::ptr::without_provenance(0x5_0000);
+    let parameters = resources
+        .each_ref()
+        .map(|r| D3D12XBOX_PRESENT_PLANE_PARAMETERS {
+            resource_count: 1,
+            pp_resources: r.as_ptr(),
+            p_source_rects: nowhere,
+            p_destination_rects: nowhere,
+            ..Default::default()
+        });
+    // SAFETY: A live queue and two parameters that outlive the call.
+    let hr = unsafe {
+        present::xbox_queue_present_x(
+            window.queue.as_void_ptr(),
+            parameters.len(),
+            parameters.as_ptr() as usize,
+            0,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    assert!(window.stub.draw_calls.load(Ordering::Acquire) >= 2);
+    assert_eq!(
+        window
+            .queue
+            .state
+            .plane_state
+            .skipped
+            .load(Ordering::Relaxed),
+        0
+    );
+    let (said, _) = window.queue.state.plane_state.note.lock().unwrap().clone();
+    assert!(
+        said.contains("composed plane0 plane1")
+            && said.contains("plane1 source is unreadable: the whole resource"),
+        "{said}"
+    );
 }
 
 /// Pictures on a real Vulkan device: lavapipe in CI. Without a device there is nothing to
