@@ -635,7 +635,7 @@ impl EvictHarness {
                         ..BufferUsage::NONE
                     },
                 )
-                .in_memory(MemoryClass::DeviceLocal),
+                .in_memory(MemoryClass::Device),
             )
             .expect("dst buffer");
         let dst_res = new_resource(
@@ -644,7 +644,7 @@ impl EvictHarness {
             make_buf_desc(ALIGN as u64),
             D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
             D3D12_HEAP_FLAG_NONE,
-            MemoryClass::DeviceLocal,
+            MemoryClass::Device,
             0,
             &dev.state.upload_tracker,
         );
@@ -680,13 +680,6 @@ impl EvictHarness {
                 root_signature: None,
             },
         );
-
-        // Bind compute root signature and compute pipeline once on the command list.
-        // SAFETY: Valid live command list, root signature, and compute pipeline pointers.
-        unsafe {
-            cmd_set_compute_root_signature(cl.as_void_ptr(), rs.as_void_ptr());
-            cmd_set_pipeline_state(cl.as_void_ptr(), cs_pso.as_void_ptr());
-        }
 
         let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
             ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -728,7 +721,7 @@ impl EvictHarness {
 
     fn new_cmdlist(&self) -> ComPtr<crate::cmdlist::ID3D12GraphicsCommandList> {
         let host_dyn: Arc<dyn HostGpu> = Arc::clone(&self.host) as Arc<dyn HostGpu>;
-        let cl = new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
+        new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
             host_dyn,
             Arc::clone(&self.dev.state.descriptors),
             Arc::clone(&self.dev.state.buffer_addrs),
@@ -743,13 +736,7 @@ impl EvictHarness {
             D3D12_COMMAND_LIST_TYPE_DIRECT,
             std::ptr::null_mut(),
         )
-        .expect("fresh xbox command list");
-        // SAFETY: Valid live command list, root signature, and compute pipeline pointers.
-        unsafe {
-            cmd_set_compute_root_signature(cl.as_void_ptr(), self.rs.as_void_ptr());
-            cmd_set_pipeline_state(cl.as_void_ptr(), self.cs_pso.as_void_ptr());
-        }
-        cl
+        .expect("fresh xbox command list")
     }
 
     fn create_placed(&self, kind: PlacedKind) -> (ComPtr<ID3D12Resource>, BufferId, u64) {
@@ -795,12 +782,12 @@ impl EvictHarness {
         );
         match kind {
             PlacedKind::EvictableDirectImport => {
-                assert!(res.state.inner.evictable_external_host_import.is_some());
+                assert!(res.state.inner.has_evictable_import());
             }
             PlacedKind::ContiguousAlias
             | PlacedKind::ExistingPhysicalSlab
             | PlacedKind::UnalignedStaticPhysical => {
-                assert!(res.state.inner.evictable_external_host_import.is_none());
+                assert!(!res.state.inner.has_evictable_import());
             }
         }
         let initial = res
@@ -888,8 +875,12 @@ impl EvictHarness {
         cl: &ComPtr<crate::cmdlist::ID3D12GraphicsCommandList>,
         res: &ComPtr<ID3D12Resource>,
     ) {
-        // SAFETY: Valid live command list, dispatch command signature, and buffer resource.
+        // Bound here, not when the list is made: a recorded call pins the list's epoch, and an
+        // import that an open list may use is not destroyed at once.
+        // SAFETY: Valid live command list, pipeline, dispatch command signature, and buffer.
         unsafe {
+            cmd_set_compute_root_signature(cl.as_void_ptr(), self.rs.as_void_ptr());
+            cmd_set_pipeline_state(cl.as_void_ptr(), self.cs_pso.as_void_ptr());
             cmd_execute_indirect(
                 cl.as_void_ptr(),
                 self.sig_dispatch.as_void_ptr(),

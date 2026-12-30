@@ -58,8 +58,7 @@ pub use dual_depth_uav::{
     SubresourceSync,
 };
 pub(crate) use imported_backing::{
-    BufferHandleResolution, DynamicImportedBacking, OwnedTimelineEpoch, ResolvedBufferHandle,
-    ScopedTimelineEpoch,
+    BufferHandleResolution, DynamicImportedBacking, ResolvedBufferHandle, ScopedTimelineEpoch,
 };
 pub use imported_backing::{
     EvictedBufferRefusalSnapshot, ImportedBackingRefusal, snapshot_evicted_buffer_refusals,
@@ -323,9 +322,15 @@ fn texture_ledger_record(
 
 impl ResourceInner {
     /// Byte offset inside the underlying host `BufferId` (zero for non-aliased resources).
-    #[inline]
+    #[cfg(test)]
     pub(crate) fn host_buffer_offset(&self) -> u64 {
         self.host_buffer_offset
+    }
+
+    /// Whether it was imported on its own when it was placed, not through a shared window.
+    #[cfg(test)]
+    pub(crate) fn has_evictable_import(&self) -> bool {
+        self.evictable_external_host_import.is_some()
     }
 
     /// Return the currently tracked subresource-0 layout/state for this texture resource.

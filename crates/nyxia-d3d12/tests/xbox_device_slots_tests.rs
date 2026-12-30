@@ -4736,8 +4736,21 @@ mod uma_placed_sync_tests {
         let addr1 = phys_base + ALIGN_64K;
         let pool_va = phys_base + 2 * ALIGN_64K;
 
+        let addr0_mapped = Arc::new(AtomicBool::new(true));
+        let addr0_mapped_r = Arc::clone(&addr0_mapped);
         let query: VirtualAllocationQueryCallback = Arc::new(move |addr: usize| {
-            if (phys_base..phys_base + 2 * ALIGN_64K).contains(&addr) {
+            if (addr0..addr0 + ALIGN_64K).contains(&addr) && !addr0_mapped_r.load(Ordering::Acquire)
+            {
+                Some(GuestVirtualAllocation {
+                    allocation_base: phys_base,
+                    allocation_size: 2 * ALIGN_64K,
+                    region_base: addr0,
+                    region_size: ALIGN_64K,
+                    committed: false,
+                    protection: 0,
+                    is_physical: true,
+                })
+            } else if (phys_base..phys_base + 2 * ALIGN_64K).contains(&addr) {
                 Some(GuestVirtualAllocation {
                     allocation_base: phys_base,
                     allocation_size: 2 * ALIGN_64K,
@@ -4934,7 +4947,8 @@ mod uma_placed_sync_tests {
             host.events(),
             vec![format!("destroy:{}", placed_buf_id.index())]
         );
-        // Evicted resource fails closed on `Map()`.
+        // With nothing mapped at its address any more, the resource fails closed on `Map()`.
+        addr0_mapped.store(false, Ordering::Release);
         let mut evicted_map_ptr: *mut c_void = std::ptr::null_mut();
         assert_eq!(
             unsafe {
@@ -4962,6 +4976,7 @@ mod uma_placed_sync_tests {
         //    contiguous alias (`ContiguousBacking { backing_va: pool_va }`) imports/pins `pool_va`
         //    zero-copy (never pinning `addr0`) and an untouched `NotAliased` page `addr1` STILL
         //    receives zero-copy evictable `import_host_buffer`!
+        addr0_mapped.store(true, Ordering::Release);
         alias_mode.store(1, Ordering::Release);
         let placed_sparse_ptr = unsafe { call_slot133(dev_ptr, addr0 as u64, &rd_uav) };
         assert_eq!(host.import_calls.lock().unwrap().len(), 1);
