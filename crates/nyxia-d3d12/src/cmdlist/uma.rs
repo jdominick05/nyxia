@@ -16,6 +16,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use super::copy::align_up_u64;
+use super::cover_list::{CoverList, Covered};
+use super::placed_extents::PlacedBufferExtentInner;
 
 mod reach;
 pub(crate) use reach::{committed_slice, past_window};
@@ -74,6 +76,13 @@ pub fn validate_rebar_slab_covers(slab: RebarSlabBacking, va: u64, size: u64) ->
     Some(va - slab_base)
 }
 
+/// `(seq, base, size, id, prov)` of a large entry.
+impl Covered for (u64, u64, u64, BufferId, BackingProvenance) {
+    fn span(&self) -> (u64, u64) {
+        (self.1, self.2)
+    }
+}
+
 #[derive(Default)]
 struct BufferAddressRegistryInner {
     /// Small/normal ranges (`size <= BUFFER_ADDR_LARGE_THRESHOLD`) keyed by base VA.
@@ -83,7 +92,7 @@ struct BufferAddressRegistryInner {
     /// `BUFFER_ADDR_LARGE_THRESHOLD` unless empty).
     small_max_size: u64,
     /// Large ranges (`size > BUFFER_ADDR_LARGE_THRESHOLD`): `(seq, base, size, id, prov)`.
-    large: Vec<(u64, u64, u64, BufferId, BackingProvenance)>,
+    large: CoverList<(u64, u64, u64, BufferId, BackingProvenance)>,
     /// Reverse index from `BufferId` to `(base, is_large)` for O(log N) drop removal.
     by_id: HashMap<BufferId, Vec<(u64, bool)>>,
     /// Monotonic sequence counter preserving LIFO newest-covering-entry resolution.
@@ -105,57 +114,12 @@ impl BufferAddressRegistryInner {
                 }
             }
         }
-        for &(seq, base, size, id, prov) in self.large.iter().rev() {
-            if address >= base && address < base.saturating_add(size) {
-                f(seq, base, size, id, prov);
-            }
-        }
-    }
-}
-
-#[derive(Default)]
-struct PlacedBufferExtentInner {
-    /// Small/normal placed-buffer logical ranges (`size <= BUFFER_ADDR_LARGE_THRESHOLD`) keyed by
-    /// base guest GPU VA. Each bucket stores `(token, logical_size)` in ascending insertion order.
-    by_base: BTreeMap<u64, Vec<(u64, u64)>>,
-    /// Global maximum logical size of any entry currently in `by_base` (bounded by
-    /// `BUFFER_ADDR_LARGE_THRESHOLD` unless empty).
-    small_max_size: u64,
-    /// Large placed-buffer logical ranges (`size > BUFFER_ADDR_LARGE_THRESHOLD`):
-    /// `(token, base, logical_size)`.
-    large: Vec<(u64, u64, u64)>,
-    /// Reverse index from unique registration token to `(base, is_large)` for O(log N) removal.
-    by_token: HashMap<u64, (u64, bool)>,
-    /// Monotonic token counter preserving LIFO newest-covering-entry resolution.
-    next_token: u64,
-}
-
-impl PlacedBufferExtentInner {
-    fn resolve_remaining(&self, address: u64) -> Option<u64> {
-        if address == 0 {
-            return None;
-        }
-        let mut best: Option<(u64, u64)> = None;
-        if self.small_max_size > 0 {
-            let min_base = address.saturating_sub(self.small_max_size.saturating_sub(1));
-            for (&base, bucket) in self.by_base.range(min_base..=address).rev() {
-                let offset = address - base;
-                for &(token, size) in bucket.iter().rev() {
-                    if offset < size && best.is_none_or(|(best_tok, _)| token > best_tok) {
-                        best = Some((token, size.saturating_sub(offset)));
-                    }
+        self.large
+            .covering(address, |&(seq, base, size, id, prov)| {
+                if address < base.saturating_add(size) {
+                    f(seq, base, size, id, prov);
                 }
-            }
-        }
-        for &(token, base, size) in self.large.iter().rev() {
-            if address >= base {
-                let offset = address - base;
-                if offset < size && best.is_none_or(|(best_tok, _)| token > best_tok) {
-                    best = Some((token, size.saturating_sub(offset)));
-                }
-            }
-        }
-        best.map(|(_, rem)| rem)
+            });
     }
 }
 
@@ -1212,27 +1176,7 @@ impl BufferAddressRegistry {
     /// buffer covering `gpu_va`, along with whether it matched via the `UpdatePageMappingsX`
     /// backing-alias leg (`true`) rather than directly on `gpu_va` (`false`).
     pub(crate) fn resolve_placed_remaining_with_source(&self, gpu_va: u64) -> Option<(u64, bool)> {
-        if gpu_va == 0 {
-            return None;
-        }
-        if let Some(rem) = self
-            .placed_extents
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .resolve_remaining(gpu_va)
-        {
-            return Some((rem, false));
-        }
-        let effective = self.translate_lookup_va(gpu_va, 1);
-        if effective != gpu_va {
-            self.placed_extents
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
-                .resolve_remaining(effective)
-                .map(|rem| (rem, true))
-        } else {
-            None
-        }
+        self.placed_remaining(gpu_va).0
     }
 
     /// Return the remaining logical byte span (`logical_size - offset`) of the newest live placed
