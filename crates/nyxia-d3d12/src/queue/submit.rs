@@ -753,6 +753,12 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 }
             }
             if !collected.is_empty() && (sa_has_any || any_patched) {
+                // Views that came out of their tokens have no buffer yet.
+                if let Some(addresses) = &obj.state.buffer_addrs {
+                    for heap in &collected {
+                        crate::heap::fill_slabs(heap, &*obj.state.host, addresses);
+                    }
+                }
                 let outcome = crate::cmdlist::shadow_arena::reconcile_heaps_for_submit(
                     &*obj.state.host,
                     &collected,

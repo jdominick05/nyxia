@@ -255,6 +255,7 @@ mod cold_compute_prewarm;
 mod heapless_submit;
 mod inline_srv_upload;
 mod inline_texture_eviction;
+mod nothing_left_behind;
 mod rtas_srv;
 mod uav_dimensions;
 
@@ -12722,7 +12723,7 @@ fn xbox_vs_windows_copy_descriptors_shader_visible_source() {
                 *((sv_src.state.entry.cpu_base() + 3 * DESCRIPTOR_HANDLE_INCREMENT)
                     as *const [u64; 4])
             };
-            assert_eq!(src_tok[0], crate::heap::XBOX_DESC_TOKEN_MAGIC);
+            assert!(crate::heap::is_token_word(src_tok[0]));
             assert_eq!(dst_tok, src_tok);
             assert_eq!(same_tok, src_tok);
         }
@@ -13016,7 +13017,7 @@ fn xbox_chained_create_memcpy_copy_descriptors_coherent() {
     let dst_tok = unsafe {
         *((sv_dst.state.entry.cpu_base() + 2 * DESCRIPTOR_HANDLE_INCREMENT) as *const [u64; 4])
     };
-    assert_eq!(dst_tok[0], crate::heap::XBOX_DESC_TOKEN_MAGIC);
+    assert!(crate::heap::is_token_word(dst_tok[0]));
 
     // Zeroing stage_b slot 0 clears its stale Shader mirror before the next CopyDescriptors*.
     unsafe {

@@ -159,6 +159,9 @@ unsafe fn record_clear_uav(
             }
             let buf_size = res.state.inner.desc.width;
             let host_base_off = res.state.inner.host_buffer_offset();
+            // A view that came out of its token has no buffer yet: here it is the cleared one.
+            let buffer_view_meta = buffer_view_meta
+                .map(|meta| crate::heap::with_slab(meta, &*obj.state.host, |_| Some(dst_buf)));
             let (view_off, view_len) = if let Some(meta) = buffer_view_meta
                 && meta.slab_id == Some(dst_buf)
                 && meta.slab_offset >= host_base_off
