@@ -6,4 +6,4 @@ mod sampler;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use self::sampler::MemLedger;
+pub(crate) use self::sampler::{MemLedger, snapshot_once};

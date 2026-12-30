@@ -1,0 +1,408 @@
+//! Background framed single-client IPC server for the local debug channel.
+
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use nyxia_os::{LocalIpcListener, LocalIpcStream, OsError, OsResult, read_exact_timeout};
+use serde_json::Value;
+
+use super::protocol::{
+    MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, ParsedRequest, RequestParseError, ResponseEnvelope,
+    finish_request_header, parse_request_bytes, write_response_frame_with_limit,
+};
+use super::session::{CounterSections, DebugDataProvider};
+
+/// Configurable timeouts and limits for [`DebugChannelServer`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DebugChannelTimings {
+    /// Poll slice while waiting in `accept()` or waiting for the first byte of a client frame.
+    pub(crate) idle_poll_slice: Duration,
+    /// Maximum time a connected client may remain completely silent before being disconnected so
+    /// the next client is never blocked indefinitely.
+    pub(crate) idle_timeout: Duration,
+    /// Maximum time to receive the rest of a request once its first header byte arrives.
+    pub(crate) frame_read_timeout: Duration,
+    /// Maximum time to write one response frame to the active client.
+    pub(crate) write_timeout: Duration,
+    /// Maximum time to write a `"busy"` rejection to a waiting second client on Unix sockets.
+    pub(crate) busy_write_timeout: Duration,
+    /// Brief bounded drain before disconnecting after a fatal protocol error so the client can
+    /// read the error frame on Windows named pipes before `DisconnectNamedPipe`.
+    pub(crate) error_close_linger: Duration,
+    /// Brief bounded drain after sending a `"busy"` rejection.
+    pub(crate) busy_close_linger: Duration,
+    /// Maximum serialized response payload bytes before replying `response_too_large`.
+    pub(crate) max_response_bytes: usize,
+}
+
+impl Default for DebugChannelTimings {
+    fn default() -> Self {
+        Self {
+            idle_poll_slice: Duration::from_millis(50),
+            idle_timeout: Duration::from_secs(5),
+            frame_read_timeout: Duration::from_secs(5),
+            write_timeout: Duration::from_secs(2),
+            busy_write_timeout: Duration::from_millis(100),
+            error_close_linger: Duration::from_millis(50),
+            busy_close_linger: Duration::from_millis(15),
+            max_response_bytes: MAX_RESPONSE_BYTES,
+        }
+    }
+}
+
+/// Shared shutdown state ensuring `stop()` wakes both `accept()` and any active client `read()` /
+/// `write()` with zero lost-wakeup race.
+struct ServerShared {
+    listener: Arc<dyn LocalIpcListener>,
+    stop: AtomicBool,
+    active_stream: Mutex<Option<Arc<dyn LocalIpcStream>>>,
+}
+
+impl ServerShared {
+    fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.listener.close();
+        let active = self
+            .active_stream
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(stream) = active {
+            stream.close();
+        }
+    }
+}
+
+struct ActiveStreamGuard<'a> {
+    shared: &'a ServerShared,
+}
+
+impl Drop for ActiveStreamGuard<'_> {
+    fn drop(&mut self) {
+        let prev = self
+            .shared
+            .active_stream
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(stream) = prev {
+            stream.close();
+        }
+    }
+}
+
+/// Background server handling one local debug client at a time.
+pub(crate) struct DebugChannelServer {
+    channel_name: String,
+    shared: Arc<ServerShared>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl DebugChannelServer {
+    /// Bind the platform local IPC endpoint for `channel_name` and start the `nyxia-debug-ipc`
+    /// worker thread.
+    pub(crate) fn start(
+        channel_name: &str,
+        provider: Arc<dyn DebugDataProvider>,
+    ) -> OsResult<Self> {
+        let listener = nyxia_os::bind_local_ipc(channel_name)?;
+        let server = Self::start_with_listener(
+            channel_name.to_string(),
+            Arc::from(listener),
+            provider,
+            DebugChannelTimings::default(),
+        )?;
+        // Print only the channel name (never a host directory path) so callers can discover the
+        // default `nyxia-debug-<pid>` name without leaking user environment paths.
+        eprintln!("[nyxia-debug] listening channel={}", server.channel_name);
+        Ok(server)
+    }
+
+    pub(crate) fn start_with_listener(
+        channel_name: String,
+        listener: Arc<dyn LocalIpcListener>,
+        provider: Arc<dyn DebugDataProvider>,
+        timings: DebugChannelTimings,
+    ) -> OsResult<Self> {
+        let shared = Arc::new(ServerShared {
+            listener,
+            stop: AtomicBool::new(false),
+            active_stream: Mutex::new(None),
+        });
+        let worker_shared = Arc::clone(&shared);
+        let thread = std::thread::Builder::new()
+            .name("nyxia-debug-ipc".to_string())
+            .spawn(move || {
+                run_server_loop(&worker_shared, provider.as_ref(), &timings);
+            })
+            .map_err(OsError::Io)?;
+        Ok(Self {
+            channel_name,
+            shared,
+            thread: Some(thread),
+        })
+    }
+
+    /// Signal the server to stop, wake any blocked `accept`/`read`/`write`, and join the worker.
+    pub(crate) fn stop(&mut self) {
+        self.shared.request_stop();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for DebugChannelServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn run_server_loop(
+    shared: &ServerShared,
+    provider: &dyn DebugDataProvider,
+    timings: &DebugChannelTimings,
+) {
+    while !shared.stop.load(Ordering::Acquire) {
+        let accepted = match shared.listener.accept(Some(timings.idle_poll_slice)) {
+            Ok(Some(stream)) => stream,
+            Ok(None) => continue,
+            Err(OsError::Io(ref err)) if err.kind() == io::ErrorKind::Interrupted => break,
+            Err(_) => {
+                if shared.stop.load(Ordering::Acquire) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+        };
+
+        let stream: Arc<dyn LocalIpcStream> = Arc::from(accepted);
+        {
+            let mut slot = shared
+                .active_stream
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if shared.stop.load(Ordering::Acquire) {
+                stream.close();
+                break;
+            }
+            *slot = Some(Arc::clone(&stream));
+        }
+        let _active_guard = ActiveStreamGuard { shared };
+        handle_client(shared, stream.as_ref(), provider, timings);
+    }
+}
+
+fn reject_waiting_clients_as_busy(shared: &ServerShared, timings: &DebugChannelTimings) {
+    for _ in 0..8 {
+        if shared.stop.load(Ordering::Acquire) {
+            break;
+        }
+        match shared.listener.try_accept() {
+            Ok(Some(extra)) => {
+                let reply = ResponseEnvelope::err(
+                    Value::Null,
+                    "busy",
+                    "another client is already connected",
+                );
+                let _ = write_response_frame_with_limit(
+                    extra.as_ref(),
+                    &reply,
+                    timings.max_response_bytes,
+                    timings.busy_write_timeout,
+                );
+                linger_before_close(extra.as_ref(), &shared.stop, timings.busy_close_linger);
+                extra.close();
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+}
+
+fn linger_before_close(stream: &dyn LocalIpcStream, stop: &AtomicBool, linger: Duration) {
+    if linger.is_zero() || stop.load(Ordering::Acquire) {
+        return;
+    }
+    let deadline = Instant::now() + linger;
+    let mut drain = [0u8; 64];
+    while !stop.load(Ordering::Acquire) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match stream.read(&mut drain, Some(remaining)) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+}
+
+fn send_fatal_error(
+    stream: &dyn LocalIpcStream,
+    stop: &AtomicBool,
+    timings: &DebugChannelTimings,
+    error: &str,
+    detail: &'static str,
+) {
+    let reply = ResponseEnvelope::err(Value::Null, error, detail);
+    let _ = write_response_frame_with_limit(
+        stream,
+        &reply,
+        timings.max_response_bytes,
+        timings.write_timeout,
+    );
+    linger_before_close(stream, stop, timings.error_close_linger);
+}
+
+fn handle_client(
+    shared: &ServerShared,
+    stream: &dyn LocalIpcStream,
+    provider: &dyn DebugDataProvider,
+    timings: &DebugChannelTimings,
+) {
+    reject_waiting_clients_as_busy(shared, timings);
+    loop {
+        let mut header = [0u8; 4];
+        let mut have = 0usize;
+        let last_activity = Instant::now();
+
+        while have == 0 {
+            if shared.stop.load(Ordering::Acquire) {
+                return;
+            }
+            reject_waiting_clients_as_busy(shared, timings);
+            let remaining_idle = timings.idle_timeout.saturating_sub(last_activity.elapsed());
+            if remaining_idle.is_zero() {
+                return;
+            }
+            let slice = timings.idle_poll_slice.min(remaining_idle);
+            match stream.read(&mut header[..], Some(slice)) {
+                Ok(0) => return,
+                Ok(n) => have = n,
+                Err(OsError::Io(ref err)) if err.kind() == io::ErrorKind::TimedOut => continue,
+                Err(_) => return,
+            }
+        }
+
+        let frame_deadline = Instant::now() + timings.frame_read_timeout;
+        let payload_len =
+            match finish_request_header(stream, &mut header, have, timings.frame_read_timeout) {
+                Ok(len) => len,
+                Err(_) => return,
+            };
+
+        if payload_len == 0 {
+            send_fatal_error(
+                stream,
+                &shared.stop,
+                timings,
+                "invalid_frame",
+                "request frame length must be non-zero",
+            );
+            return;
+        }
+        if payload_len > MAX_REQUEST_BYTES {
+            send_fatal_error(
+                stream,
+                &shared.stop,
+                timings,
+                "request_too_large",
+                "request frame exceeds 65536-byte limit",
+            );
+            return;
+        }
+
+        let remaining_frame = frame_deadline.saturating_duration_since(Instant::now());
+        if remaining_frame.is_zero() {
+            return;
+        }
+        let mut payload = vec![0u8; payload_len];
+        if read_exact_timeout(stream, &mut payload, remaining_frame).is_err() {
+            return;
+        }
+
+        let response = match parse_request_bytes(&payload) {
+            Ok(req) => dispatch_request(req, provider),
+            Err(RequestParseError::InvalidJson(detail)) => {
+                send_fatal_error(stream, &shared.stop, timings, "invalid_json", detail);
+                return;
+            }
+            Err(RequestParseError::InvalidRequest { id, detail }) => {
+                ResponseEnvelope::err(id, "invalid_request", detail)
+            }
+        };
+
+        if write_response_frame_with_limit(
+            stream,
+            &response,
+            timings.max_response_bytes,
+            timings.write_timeout,
+        )
+        .is_err()
+        {
+            return;
+        }
+        reject_waiting_clients_as_busy(shared, timings);
+    }
+}
+
+fn dispatch_request(req: ParsedRequest, provider: &dyn DebugDataProvider) -> ResponseEnvelope {
+    match req.method.as_str() {
+        "ping" => {
+            if !req.params.is_null() && !req.params.is_object() {
+                return ResponseEnvelope::err(
+                    req.id,
+                    "invalid_params",
+                    "ping params must be an object or null",
+                );
+            }
+            let result = provider.ping();
+            match serde_json::to_value(result) {
+                Ok(val) => ResponseEnvelope::ok(req.id, val),
+                Err(_) => {
+                    ResponseEnvelope::err(req.id, "internal_error", "failed to encode ping result")
+                }
+            }
+        }
+        "run_state" => {
+            if !req.params.is_null() && !req.params.is_object() {
+                return ResponseEnvelope::err(
+                    req.id,
+                    "invalid_params",
+                    "run_state params must be an object or null",
+                );
+            }
+            let result = provider.run_state();
+            match serde_json::to_value(result) {
+                Ok(val) => ResponseEnvelope::ok(req.id, val),
+                Err(_) => ResponseEnvelope::err(
+                    req.id,
+                    "internal_error",
+                    "failed to encode run_state result",
+                ),
+            }
+        }
+        "counters" => {
+            let sections = match CounterSections::from_params(&req.params) {
+                Ok(s) => s,
+                Err(detail) => {
+                    return ResponseEnvelope::err(req.id, "invalid_params", detail);
+                }
+            };
+            let result = provider.counters(sections);
+            match serde_json::to_value(result) {
+                Ok(val) => ResponseEnvelope::ok(req.id, val),
+                Err(_) => ResponseEnvelope::err(
+                    req.id,
+                    "internal_error",
+                    "failed to encode counters result",
+                ),
+            }
+        }
+        _ => ResponseEnvelope::err(req.id, "unknown_method", "unknown request method"),
+    }
+}

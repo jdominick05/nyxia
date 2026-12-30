@@ -1211,6 +1211,7 @@ fn build_launch_probe_summary_maps_status_and_preserves_telemetry() {
         resolved_entry: Some("bin/app.exe".to_string()),
         exit_code: Some(0),
         faulted: false,
+        fault_exception_code: None,
         gpu_initialized: true,
         faults: BootFaultSummary {
             host_fault_logs: 1,

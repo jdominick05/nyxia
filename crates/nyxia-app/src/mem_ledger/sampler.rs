@@ -187,6 +187,21 @@ fn run(shared: &Shared, started: Instant, interval: Duration, emit: &dyn Fn(&str
     }
 }
 
+/// Take one on-demand memory ledger sample without walking OS heaps (`walk_heaps = false`).
+///
+/// Works even when `NYXIA_MEM_LEDGER=1` is not set.
+pub(crate) fn snapshot_once(
+    session_started_at: Instant,
+    host: Option<&Weak<SessionHostGpu>>,
+    guest: Option<&GuestMemoryLedger>,
+) -> crate::boot_summary::MemoryLedgerSample {
+    let t_ms = u64::try_from(session_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let began = Instant::now();
+    let mut inputs = gather(host, guest, false);
+    inputs.sample_us = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
+    build_sample(t_ms, &inputs).to_summary()
+}
+
 /// Read every source. No lock of this module is held, and the host is only upgraded here.
 fn gather(
     host: Option<&Weak<SessionHostGpu>>,

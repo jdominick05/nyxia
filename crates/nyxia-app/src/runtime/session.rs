@@ -1319,6 +1319,7 @@ where
             {
                 let mut tel = telemetry.lock().unwrap_or_else(|p| p.into_inner());
                 tel.faulted = true;
+                tel.fault_exception_code = Some(exception_code);
                 tel.faults = merge_boot_fault_summaries(tel.faults, faults);
             }
             let fault_rva = lookup_module_base_for_pc(rip).map(|base| rip.saturating_sub(base));
