@@ -13,7 +13,6 @@ use nyxia_hle::pe::{
     IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE,
 };
 
-#[cfg(target_arch = "x86_64")]
 static TRACE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Build a clean-room synthetic PE32+ image with optional exports, eager imports,

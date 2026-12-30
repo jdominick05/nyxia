@@ -192,6 +192,23 @@ fn lookup_restarts_the_idle_age() {
 }
 
 #[test]
+fn a_scan_while_a_texture_is_in_a_slot_leaves_no_note_on_it() {
+    let f = fixture();
+    f.bind(0, 0);
+    let first = f.dev.state.xbox_inline_textures.only_backing();
+    f.bind(1, 1);
+    let start = Instant::now();
+    f.overwrite(1);
+    assert_eq!(f.pass(start), Some(0));
+    // The scan for the second texture runs while the first is in its slot.
+    assert_eq!(f.pass(after(start, 5)), Some(0));
+    f.overwrite(0);
+    assert_eq!(f.pass(after(start, 10)), Some(0));
+    assert_eq!(f.pass(after(start, 15)), Some(0));
+    assert!(!first.is_referred());
+}
+
+#[test]
 fn token_copied_in_descriptor_memory_keeps_its_texture() {
     let f = fixture();
     let (texture, _) = f.bind(0, 0);
@@ -199,6 +216,12 @@ fn token_copied_in_descriptor_memory_keeps_its_texture() {
     f.overwrite(0);
     let start = Instant::now();
     assert_eq!(f.pass(start), Some(0));
+    assert_eq!(f.pass(after(start, 5)), Some(0));
+    // Once a token is found to name it, later passes read descriptor memory no more for it.
+    let scans = f.dev.state.xbox_inline_textures.inner_scans();
+    assert_eq!(f.pass(after(start, 10)), Some(0));
+    assert_eq!(f.pass(after(start, 15)), Some(0));
+    assert_eq!(f.dev.state.xbox_inline_textures.inner_scans(), scans);
     assert_eq!(f.pass(after(start, 61)), Some(0));
     assert!(!f.raw.destroyed_textures().contains(&texture));
 

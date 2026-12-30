@@ -255,6 +255,20 @@ pub(super) fn build_sample(t_ms: u64, i: &LedgerInputs) -> Sample {
         }
     }
     put_rust_heap(&i.rust_heap, &mut put);
+    let arriving = nyxia_d3d12::resource::snapshot_arriving_levels();
+    put("partial_levels_sent", arriving.sent_in_part);
+    put("partial_levels_completed", arriving.completed);
+    put("levels_sent_again", arriving.sent_again);
+    put("levels_sent_again_grown", arriving.sent_again_grown);
+    put("watch_turn_sends", arriving.turn_sends);
+    put("watch_left_unreferred", arriving.left_unreferred);
+    put("watch_found_referred", arriving.found_referred);
+    put("watched_textures", arriving.watched_textures);
+    put("watched_hashed_bytes", arriving.watched_hashed_bytes);
+    put(
+        "hashed_outside_turns_bytes",
+        arriving.hashed_outside_turns_bytes,
+    );
 
     let g = &i.guest;
     let d = &i.d3d12;
