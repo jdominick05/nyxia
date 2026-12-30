@@ -1,6 +1,6 @@
-//! Texture/buffer copy footprint arithmetic and block-compressed edge clamping.
+//! Texture/buffer copy footprint arithmetic, block-compressed edge clamping, and staging pitches.
 
-use crate::types::D3D12_PLACED_SUBRESOURCE_FOOTPRINT;
+use crate::types::{D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT};
 use gantry_host_api::GpuError;
 use gantry_host_api::command::{Extent3, Offset3};
 use gantry_host_api::resource::{Format, TextureAspect};
@@ -116,4 +116,31 @@ pub(super) fn buffer_texture_copy_byte_span(
     let block_rows = u64::from(extent.height.max(1).div_ceil(bh));
     let slice = u64::from(slice_pitch).max(u64::from(row_pitch).saturating_mul(block_rows));
     slice.saturating_mul(depth)
+}
+
+const fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+/// Compute a staging `row_pitch` satisfying both D3D12's 256-byte pitch alignment and `HostGpu`'s
+/// requirement that `row_pitch` be a multiple of `bpp` (matters for 12-byte `R32G32B32Float`).
+pub(super) fn uav_staging_row_pitch(row_bytes: u64, bpp: u32) -> Option<u32> {
+    let align_base = u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+    let bpp_u64 = u64::from(bpp);
+    if bpp_u64 == 0 {
+        return None;
+    }
+    let align = (align_base / gcd_u64(align_base, bpp_u64)).checked_mul(bpp_u64)?;
+    let rem = row_bytes % align;
+    let pitch = if rem == 0 {
+        row_bytes
+    } else {
+        row_bytes.checked_add(align - rem)?
+    };
+    u32::try_from(pitch).ok()
 }

@@ -2098,13 +2098,23 @@ fn clear_uav_typed_and_structured_buffers_and_subresource_targeting() {
         }
     }
 
-    // Multi-layer texture array view fails closed.
+    // Multi-layer texture array view clears every layer via one shared staging buffer.
     host.clear_logs();
     unsafe {
         (cvt.clear_unordered_access_view_uint)(cl, gpu, cpu(3), arr_tex, &val, 0, std::ptr::null());
     }
-    assert!(host.buffer_to_texture_copies.lock().unwrap().is_empty());
-    assert!(host.barriers.lock().unwrap().is_empty());
+    let multi_copies = host.buffer_to_texture_copies.lock().unwrap().clone();
+    assert_eq!(multi_copies.len(), 2);
+    assert_eq!(multi_copies[0].buffer, multi_copies[1].buffer);
+    assert_eq!(multi_copies[0].texture.subresource.base_mip, 0);
+    assert_eq!(multi_copies[0].texture.subresource.base_layer, 0);
+    assert_eq!(multi_copies[0].texture.subresource.layer_count, 1);
+    assert_eq!(multi_copies[0].extent, Extent3::texture_2d(16, 16));
+    assert_eq!(multi_copies[1].texture.subresource.base_mip, 0);
+    assert_eq!(multi_copies[1].texture.subresource.base_layer, 1);
+    assert_eq!(multi_copies[1].texture.subresource.layer_count, 1);
+    assert_eq!(multi_copies[1].extent, Extent3::texture_2d(16, 16));
+    assert_eq!(host.barriers.lock().unwrap().len(), 2);
 
     // CopyDescriptorsSimple from a CPU-only heap preserves UAV subresource metadata.
     let cpu_heap = create_desc_heap(&dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, 0);
