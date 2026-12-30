@@ -1,5 +1,5 @@
-//! Always-on counts of the copy calls whose handling depends on mips, slices or offsets, and of
-//! the subresources a `CopyResource` had to leave out.
+//! Always-on counts of the copy and clear calls whose handling depends on mips, slices, offsets
+//! or rectangles, and of the subresources a `CopyResource` had to leave out.
 //!
 //! A line with every count is printed when one of them reaches 1, 2, 4, 8 and so on, so a run
 //! that is killed still shows which of the calls a program makes.
@@ -8,7 +8,7 @@ use gantry_host_api::GpuError;
 use gantry_host_api::resource::Format;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-/// One counted kind of copy call.
+/// One counted kind of copy or clear call.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum CopyPath {
     /// `CopyResource` between two textures.
@@ -23,9 +23,11 @@ pub(crate) enum CopyPath {
     RegionEmptyBox,
     /// A later mip or slice of a `CopyResource` that the host refused.
     SubresourceLeftOut,
+    /// A clear of a texture view whose rectangles do not cover it.
+    ClearPartialRects,
 }
 
-const COUNT: usize = CopyPath::SubresourceLeftOut as usize + 1;
+const COUNT: usize = CopyPath::ClearPartialRects as usize + 1;
 
 static COUNTS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
 
@@ -35,11 +37,20 @@ pub(crate) fn copy_path_counts() -> [u64; COUNT] {
 }
 
 pub(crate) fn format_copy_path_counts(counts: [u64; COUNT]) -> String {
-    let [resource, multi, to_offset, from_origin, empty_box, left_out] = counts;
+    let [
+        resource,
+        multi,
+        to_offset,
+        from_origin,
+        empty_box,
+        left_out,
+        partial_clears,
+    ] = counts;
     format!(
         "[nyxia-d3d12] copy_paths resource={resource} resource_multi={multi} \
          region_to_buffer_offset={to_offset} region_from_buffer_origin={from_origin} \
-         region_empty_box={empty_box} subresources_left_out={left_out}"
+         region_empty_box={empty_box} subresources_left_out={left_out} \
+         clear_partial_rects={partial_clears}"
     )
 }
 

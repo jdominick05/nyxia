@@ -1757,6 +1757,7 @@ fn resolve_subresource_nonzero_mip_slice_and_dual_depth_uav_coherence() {
 
 #[test]
 fn clear_rtv_handles_partial_clipped_outside_empty_full_covering_and_mip_rects() {
+    let partial_clears = copy_path_counts()[CopyPath::ClearPartialRects as usize];
     let host = Arc::new(MockCaptureHost::new());
     let dev = create_device(Arc::clone(&host) as Arc<dyn HostGpu>);
     let (alloc, cl) = create_direct_cmdlist(&dev);
@@ -1936,6 +1937,8 @@ fn clear_rtv_handles_partial_clipped_outside_empty_full_covering_and_mip_rects()
         com_release(rtv_heap);
         com_release(rt_tex);
     }
+    // Other tests clear too, so the count is at least what this one added.
+    assert!(copy_path_counts()[CopyPath::ClearPartialRects as usize] > partial_clears);
 }
 
 #[test]

@@ -35,6 +35,7 @@ use super::texel::{
     MAX_UAV_CLEAR_STAGING_BYTES, UAV_BUFFER_CLEAR_CHUNK_BYTES, pack_uav_clear_texel_float,
     pack_uav_clear_texel_uint,
 };
+use crate::trace::{CopyPath, record_copy_path};
 
 #[derive(Clone, Copy)]
 enum UavClearValue {
@@ -567,15 +568,17 @@ unsafe fn record_clear_uav(
             let clipped_rects = if rects.is_empty() {
                 Vec::new()
             } else {
-                let clipped = clip_d3d12_rects(&rects, tex_w, tex_h);
-                if clipped.is_empty() {
-                    // Every rectangle is empty or outside the mip view: clean no-op.
-                    return;
-                }
-                clipped
+                clip_d3d12_rects(&rects, tex_w, tex_h)
             };
             let covers_whole =
                 rects.is_empty() || rects_cover_whole_view(&clipped_rects, tex_w, tex_h);
+            if !covers_whole {
+                record_copy_path(CopyPath::ClearPartialRects);
+                if clipped_rects.is_empty() {
+                    // Every rectangle is empty or outside the mip view: clean no-op.
+                    return;
+                }
+            }
             if is_depth_uav_sync_target(res.state.inner.desc.format, res.state.inner.desc.flags) {
                 trace_depth_uav_sync_op(&DepthUavSyncDiag {
                     op,

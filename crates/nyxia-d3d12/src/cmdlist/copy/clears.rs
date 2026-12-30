@@ -22,6 +22,7 @@ use super::super::barriers::{
 use super::super::recording::ReplayOp;
 use super::super::roots::ffi_array;
 use super::rects::{clip_d3d12_rects, rects_cover_whole_view};
+use crate::trace::{CopyPath, record_copy_path};
 
 /// Validate and read optional clear-rectangle array arguments (`NumRects`, `pRects`) before
 /// handle resolution, recording lock, render-pass ending, or host calls.
@@ -155,15 +156,15 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_clear_depth_stencil_view(
     } else if let Ok(td) = obj.state.host.texture_desc(dsv_tex_id) {
         let (view_w, view_h, _) = td.mip_extent(dsv_mip);
         let clipped = clip_d3d12_rects(rect_slice, view_w, view_h);
+        let covers = rects_cover_whole_view(&clipped, view_w, view_h);
+        if !covers {
+            record_copy_path(CopyPath::ClearPartialRects);
+        }
         if clipped.is_empty() {
             // Every rectangle is empty or outside the view: clean no-op.
             return;
         }
-        if rects_cover_whole_view(&clipped, view_w, view_h) {
-            None
-        } else {
-            Some(clipped)
-        }
+        if covers { None } else { Some(clipped) }
     } else {
         None
     };
@@ -509,15 +510,15 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_clear_render_target_view(
             ),
         };
         let clipped = clip_d3d12_rects(rect_slice, view_w, view_h);
+        let covers = rects_cover_whole_view(&clipped, view_w, view_h);
+        if !covers {
+            record_copy_path(CopyPath::ClearPartialRects);
+        }
         if clipped.is_empty() {
             // Every rectangle is empty or outside the view: clean no-op.
             return;
         }
-        if rects_cover_whole_view(&clipped, view_w, view_h) {
-            None
-        } else {
-            Some(clipped)
-        }
+        if covers { None } else { Some(clipped) }
     };
 
     let mut rec = obj
