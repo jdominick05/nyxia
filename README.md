@@ -39,7 +39,7 @@
 
 Nyxia is an emulator. It recreates the console's software environment and runs your own, unmodified game dump inside it. It is not a PC port or a recompilation of a particular game: it contains no game code, and there is no per-game build or conversion step.
 
-- **Built for the console, not for one game:** Fixes target how the console behaves, so they can help every title that relies on the same feature.
+- **Built for the console, not for one game:** Fixes target how the console behaves, so they can help every title that relies on the same feature. Broad compatibility is a goal, not yet a tested fact: the [Compatibility Matrix](docs/compatibility.md) lists what has actually run.
 - **CPU code runs as it is:** Xbox Series X|S consoles and PCs share the x86-64 instruction set, so game code runs directly on an x86-64 processor. Nyxia answers the console's system calls with its own implementation.
 - **Shaders are translated while you play:** [Gantry](https://github.com/jdominick05/gantry) turns the console's GPU programs into Vulkan shaders when a game first needs them, and Nyxia caches the results for later launches.
 
