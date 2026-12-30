@@ -59,6 +59,23 @@ pub(crate) struct TextureUploadBatch {
     chunk_limit: u64,
     entries: Vec<(PreparedTextureUpload, u64)>,
     chunk_bytes: u64,
+    /// Textures of failed chunks that the caller has to see to.
+    refused: Vec<Arc<XboxTextureGuestBacking>>,
+}
+
+impl XboxTextureGuestBacking {
+    /// For a texture the GPU can write whose first upload was refused: the submission that goes on
+    /// without it may write it, so what guest memory holds now is taken as sent. Neither a retry
+    /// nor a later descriptor then puts it over what the GPU wrote; what the title writes from
+    /// here on is sent as usual.
+    pub(crate) fn give_up_first_upload(self: &Arc<Self>, host: &Arc<dyn HostGpu>) {
+        if !self.never_uploaded() {
+            return;
+        }
+        if let Ok(Some(upload)) = self.prepare_first_upload(host, false) {
+            let _ = self.commit_uploaded_snapshots(0, &[], &upload.valid_subs, upload.snapshots);
+        }
+    }
 }
 
 impl TextureUploadBatch {
@@ -67,7 +84,15 @@ impl TextureUploadBatch {
             chunk_limit: chunk_limit.max(1),
             entries: Vec::new(),
             chunk_bytes: 0,
+            refused: Vec::new(),
         }
+    }
+
+    /// Since the last call: the textures that no memory or no time could be found for, which are
+    /// still dirty and need another look where nothing else gives them one, and every texture the
+    /// GPU can write whose chunk failed.
+    pub(crate) fn take_refused(&mut self) -> Vec<Arc<XboxTextureGuestBacking>> {
+        std::mem::take(&mut self.refused)
     }
 
     pub(crate) fn push<F>(&mut self, upload: PreparedTextureUpload, mut on_chunk: F)
@@ -110,7 +135,39 @@ impl TextureUploadBatch {
     }
 
     /// Returns `Ok((textures_uploaded, total_guest_bytes, largest_single_bytes))`.
+    ///
+    /// A chunk that cannot go up costs its own textures and nothing else: each is counted and
+    /// keeps what was sent of it before, and the caller's submission goes on. Only a lost device
+    /// is an error here.
     fn flush_chunk(&mut self) -> GpuResult<(u64, u64, u64)> {
+        // Members the stage found gone on the host and counted itself.
+        let mut counted = Vec::new();
+        let members: Vec<_> = self
+            .entries
+            .iter()
+            .map(|(entry, _)| Arc::clone(&entry.backing))
+            .collect();
+        let error = match self.stage_chunk(&mut counted) {
+            Err(error) if !matches!(error, GpuError::DeviceLost) => error,
+            result => return result,
+        };
+        let shortage = matches!(error, GpuError::OutOfMemory | GpuError::Timeout);
+        for backing in members {
+            if backing.is_destroyed() || counted.contains(&Arc::as_ptr(&backing)) {
+                continue;
+            }
+            backing.count_upload_failure(&error);
+            if shortage || backing.gpu_writable() {
+                self.refused.push(backing);
+            }
+        }
+        Ok((0, 0, 0))
+    }
+
+    fn stage_chunk(
+        &mut self,
+        counted: &mut Vec<*const XboxTextureGuestBacking>,
+    ) -> GpuResult<(u64, u64, u64)> {
         let entries = std::mem::take(&mut self.entries);
         let chunk_total = std::mem::take(&mut self.chunk_bytes);
         let live_entries: Vec<(PreparedTextureUpload, u64)> = entries
@@ -183,7 +240,12 @@ impl TextureUploadBatch {
             .collect();
         let mut guarded_entries: Vec<GuardedBatchEntry> = Vec::with_capacity(live_entries.len());
         let mut had_host_gone = false;
-        let mut host_gone_backings: Vec<Arc<XboxTextureGuestBacking>> = Vec::new();
+        let mut count_gone = |gone: &Arc<XboxTextureGuestBacking>| {
+            if !gone.is_destroyed() {
+                gone.count_upload_failure(&GpuError::InvalidHandle);
+                counted.push(Arc::as_ptr(gone));
+            }
+        };
         for (entry, base_offset) in live_entries {
             let Some(guard) = entry.backing.try_enter_batch() else {
                 continue;
@@ -197,7 +259,7 @@ impl TextureUploadBatch {
                 Err(GpuError::InvalidHandle) => {
                     drop(guard);
                     had_host_gone = true;
-                    host_gone_backings.push(entry.backing);
+                    count_gone(&entry.backing);
                 }
                 Err(err) => {
                     drop(guard);
@@ -215,12 +277,6 @@ impl TextureUploadBatch {
                 Ok((0, 0, 0))
             };
         }
-        for gone in host_gone_backings {
-            if !gone.is_destroyed() {
-                gone.count_upload_failure(&GpuError::InvalidHandle);
-            }
-        }
-
         let mut submitted_ticket: Option<u64> = None;
         let mut undefined_per_entry: Vec<Vec<usize>> = Vec::new();
         for attempt in 0..2 {
@@ -307,7 +363,6 @@ impl TextureUploadBatch {
             {
                 let before_len = guarded_entries.len();
                 let mut surviving = Vec::with_capacity(before_len);
-                let mut dropped_gone = Vec::new();
                 for guarded in std::mem::take(&mut guarded_entries) {
                     if guarded.entry.backing.is_destroyed() {
                         drop(guarded);
@@ -318,7 +373,7 @@ impl TextureUploadBatch {
                         Err(GpuError::InvalidHandle) => {
                             let GuardedBatchEntry { guard, entry, .. } = guarded;
                             drop(guard);
-                            dropped_gone.push(entry.backing);
+                            count_gone(&entry.backing);
                         }
                         Err(other) => {
                             drop(guarded);
@@ -329,11 +384,6 @@ impl TextureUploadBatch {
                     }
                 }
                 if !surviving.is_empty() && surviving.len() < before_len {
-                    for gone in dropped_gone {
-                        if !gone.is_destroyed() {
-                            gone.count_upload_failure(&GpuError::InvalidHandle);
-                        }
-                    }
                     guarded_entries = surviving;
                     continue;
                 }

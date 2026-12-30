@@ -88,47 +88,35 @@ pub(crate) fn committed_slice(
     (committed, (at < end).then_some(at))
 }
 
-impl PlacedBufferExtentInner {
-    fn longest_remaining(&self, address: u64) -> Option<u64> {
-        let left = |base: u64, size: u64| {
-            let offset = address.checked_sub(base)?;
-            (offset < size).then(|| size - offset)
-        };
-        let small = (self.small_max_size > 0).then(|| {
-            let from = address.saturating_sub(self.small_max_size - 1);
-            self.by_base
-                .range(from..=address)
-                .flat_map(|(&base, bucket)| {
-                    bucket.iter().filter_map(move |&(_, size)| left(base, size))
-                })
-                .max()
-        });
-        let large = self
-            .large
-            .iter()
-            .filter_map(|&(_, base, size)| left(base, size))
-            .max();
-        small.flatten().max(large)
-    }
-}
-
 impl BufferAddressRegistry {
     /// The longest rest of any placed buffer that covers `gpu_va`. Placed buffers may lie over
     /// one another, and a shader may mean any of them.
     pub(crate) fn longest_placed_remaining(&self, gpu_va: u64) -> Option<u64> {
+        self.placed_remaining(gpu_va).1
+    }
+
+    /// The rest of the newest and of the longest placed buffer that covers `gpu_va`, found in one
+    /// search, and whether the newest was found through the backing address. An address that no
+    /// placed buffer covers as it stands is looked for through its backing address.
+    pub(crate) fn placed_remaining(&self, gpu_va: u64) -> (Option<(u64, bool)>, Option<u64>) {
         if gpu_va == 0 {
-            return None;
+            return (None, None);
         }
-        let longest = |address| {
+        let find = |address| {
             self.placed_extents
                 .read()
                 .unwrap_or_else(|p| p.into_inner())
-                .longest_remaining(address)
+                .newest_and_longest(address)
         };
-        longest(gpu_va).or_else(|| {
+        let found = find(gpu_va).map(|found| (found, false)).or_else(|| {
             let effective = self.translate_lookup_va(gpu_va, 1);
-            (effective != gpu_va).then(|| longest(effective))?
-        })
+            let aliased = (effective != gpu_va).then(|| find(effective))?;
+            aliased.map(|found| (found, true))
+        });
+        match found {
+            Some(((newest, longest), aliased)) => (Some((newest, aliased)), Some(longest)),
+            None => (None, None),
+        }
     }
 }
 
