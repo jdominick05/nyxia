@@ -26,6 +26,7 @@ use super::super::draws::{
     cmd_dispatch, cmd_draw_indexed_instanced, cmd_draw_instanced, cmd_ia_set_index_buffer,
     cmd_ia_set_vertex_buffers,
 };
+use super::super::epoch_pin::EpochForLookup;
 use super::super::recording::{BoundGraphicsPso, ReplayOpRef, SkippedCall};
 use super::super::roots::{
     cmd_set_compute_root_32bit_constant, cmd_set_compute_root_32bit_constants,
@@ -105,6 +106,7 @@ pub(super) fn execute_multi_arg_cpu_expanded(
     arg_buf_id: BufferId,
     arg_host_off: u64,
     required_span: u64,
+    epoch: EpochForLookup<'_>,
 ) {
     let is_compute = matches!(terminal, IndirectArgumentDesc::Dispatch)
         || is_xbox_ext_compute_dispatch(terminal);
@@ -416,6 +418,9 @@ pub(super) fn execute_multi_arg_cpu_expanded(
                 return;
             }
         };
+    // Not only once something is recorded: the commands bind what they name, and a promotion or a
+    // copy to a shadow goes to the host before a draw and may be all that comes of the call.
+    epoch.keep();
 
     let capture_multi_arg_kind = if crate::frame_inspect::should_record_indirect_capture() {
         match terminal {

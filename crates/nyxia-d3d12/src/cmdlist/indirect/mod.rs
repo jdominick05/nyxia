@@ -821,9 +821,6 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
     }
 
     let Some((resolved_arg, resolved_count)) = single else {
-        // Not only once something is recorded: a promotion or a copy to a shadow goes to the host
-        // before it, and may be all that comes of the call.
-        epoch.keep();
         execute_multi_arg_cpu_expanded(
             this,
             obj,
@@ -835,6 +832,7 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
             arg_buf_id,
             arg_host_off,
             required_span,
+            epoch,
         );
         return;
     };
@@ -843,7 +841,6 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
         IndirectArgumentDesc::Draw
         | IndirectArgumentDesc::DrawIndexed
         | IndirectArgumentDesc::DispatchMesh => {
-            epoch.keep();
             execute_single_arg_graphics(
                 obj,
                 terminal,
@@ -852,10 +849,10 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
                 max_command_count,
                 &resolved_arg,
                 resolved_count.as_ref(),
+                epoch,
             );
         }
         IndirectArgumentDesc::Dispatch => {
-            epoch.keep();
             execute_single_arg_dispatch(
                 obj,
                 ExecuteIndirectActionKind::Dispatch,
@@ -863,10 +860,10 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
                 max_command_count,
                 &resolved_arg,
                 resolved_count.as_ref(),
+                epoch,
             );
         }
         desc if is_xbox_ext_compute_dispatch(desc) => {
-            epoch.keep();
             execute_single_arg_dispatch(
                 obj,
                 ExecuteIndirectActionKind::XboxExt,
@@ -874,6 +871,7 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
                 max_command_count,
                 &resolved_arg,
                 resolved_count.as_ref(),
+                epoch,
             );
         }
         _ => {

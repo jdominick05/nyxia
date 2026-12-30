@@ -1880,3 +1880,73 @@ fn an_indirect_dispatch_uses_the_memory_mapped_after_its_wait() {
 fn an_indirect_dispatch_is_refused_when_its_arguments_went_away_during_its_wait() {
     assert_an_indirect_dispatch_looks_again_after_its_wait(false);
 }
+
+/// An `ExecuteIndirect` of `arguments`, read from a placed buffer, that leaves nothing in the
+/// list: the memory can be taken back at once and not only when the list is done.
+fn assert_a_skipped_indirect_call_holds_no_memory(
+    arguments: Vec<IndirectArgumentDesc>,
+    byte_stride: u32,
+    compiling: bool,
+) {
+    let case = format!("{arguments:?}, compiling: {compiling}");
+    let _limited = Limited::new(4_010_000);
+    let h = EvictHarness::new();
+    let (res, buf_id, _) = h.create_placed(PlacedKind::ContiguousAlias);
+    let host_dyn: Arc<dyn HostGpu> = Arc::clone(&h.host) as Arc<dyn HostGpu>;
+    let list = h.cl.as_void_ptr();
+    let held = compiling.then(|| held_compute(&host_dyn, 4_200));
+    if let Some((pso, ..)) = &held {
+        // SAFETY: Valid live command list, root signature and pipeline.
+        unsafe {
+            cmd_set_compute_root_signature(list, h.rs.as_void_ptr());
+            cmd_set_pipeline_state(list, pso.as_void_ptr());
+        }
+    }
+    let signature = new_command_signature(
+        h.dev.clone(),
+        ValidatedCommandSignature {
+            byte_stride,
+            node_mask: 0,
+            arguments,
+            root_signature: None,
+        },
+    );
+    let recorded = || {
+        let rec = h.cl.state.recording.lock().unwrap();
+        (rec.segments.len(), rec.replay_op_len())
+    };
+    let before = recorded();
+    // SAFETY: Valid live command list, command signature and argument buffer.
+    unsafe {
+        cmd_execute_indirect(
+            list,
+            signature.as_void_ptr(),
+            1,
+            res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+    }
+    assert_eq!(recorded(), before, "{case}: nothing recorded");
+    let epoch = h.cl.state.recording.lock().unwrap().recording_epoch;
+    assert_eq!(epoch, None, "{case}");
+    let releaser = h.dev.state.uma_importer.pin_releaser();
+    releaser(&[(h.pool_a as u64, (h.pool_a + ALIGN) as u64)]);
+    assert!(h.host.was_destroyed(buf_id), "{case}: given up at once");
+    if let Some((_, _, release)) = held {
+        release.send(()).expect("compile thread");
+    }
+}
+
+#[test]
+fn an_indirect_call_that_is_skipped_or_refused_holds_no_memory() {
+    use IndirectArgumentDesc::{Dispatch, Draw, VertexBufferView};
+    let check = assert_a_skipped_indirect_call_holds_no_memory;
+    // Its pipeline is still compiling when the wait ends.
+    check(vec![Dispatch], 12, true);
+    // No pipeline at all.
+    check(vec![Dispatch], 12, false);
+    check(vec![Draw], 16, false);
+    check(vec![VertexBufferView { slot: 0 }, Draw], 32, false);
+}
