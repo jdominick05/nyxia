@@ -1228,9 +1228,9 @@ pub struct SlowFrame {
     pub ms: f64,
     /// Presenting thread, exclusive milliseconds per category.
     pub thread: CategoryMs,
-    /// Presenting thread CPU time outside every category. Pure-CPU categories (`record`, `reset`,
-    /// `texture_upload`, `texture_pin_scan`, `texture_detile`, `texture_image_view`) estimate
-    /// their own cycles from wall time, and pure waits (`guest_wait*`, `guest_sleep`, `pacing`,
+    /// Presenting thread CPU time outside every category. Pure-CPU categories (`record`,
+    /// `texture_pin_scan`, `texture_detile`) estimate their own cycles from wall time, and pure
+    /// waits (`guest_wait*`, `guest_sleep`, `pacing`,
     /// `pipeline_wait`, `translate_wait`, `present_lock`, `texture_submit_wait`) count as zero
     /// own cycles; the other categories measure thread cycles directly on the presenting thread.
     pub guest_cpu_ms: f64,

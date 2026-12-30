@@ -1432,7 +1432,6 @@ fn a_thread_that_ends_with_a_rest_keeps_its_time_and_counters_and_retires_its_sl
     let mut session = Session::new();
     close(&mut session);
 
-    let live_before = totals::live_thread_count();
     let worker = std::thread::spawn(move || {
         IN_TEST_SESSION.set(true);
         {
@@ -1446,18 +1445,18 @@ fn a_thread_that_ends_with_a_rest_keeps_its_time_and_counters_and_retires_its_sl
         add_list_created();
         add_list_rebegun();
         add_shadow_bytes_hashed(2 * 1024 * 1024);
-        totals::live_thread_count()
+        // Its own slot, as other tests' threads may end meanwhile.
+        let slot = with_thread(|state| Arc::downgrade(state.totals.as_ref().expect("a slot")))
+            .expect("thread state");
+        assert_eq!(
+            slot.strong_count(),
+            2,
+            "held by the thread and the registry"
+        );
+        slot
     });
-    let live_during = worker.join().expect("worker");
-    assert!(
-        live_during > live_before,
-        "worker should register its own totals slot while live"
-    );
-    assert_eq!(
-        totals::live_thread_count(),
-        live_before,
-        "exiting worker must retire its totals slot"
-    );
+    let slot = worker.join().expect("worker");
+    assert_eq!(slot.strong_count(), 0, "an ended thread's slot is let go");
 
     pause();
     let frame = close(&mut session).expect("slow");
@@ -1675,7 +1674,7 @@ fn an_off_cpu_wait_inside_all_cpu_work_keeps_guest_cpu_accurate() {
 
     let before = cpu_clock::cycle_calls();
     {
-        let _reset = scope(Category::Reset);
+        let _all_cpu = scope(Category::TexturePinScan);
         let _lock = scope(Category::PresentLock);
         sleep(Duration::from_millis(40));
     }

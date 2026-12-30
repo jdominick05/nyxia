@@ -261,8 +261,3 @@ pub(super) fn add_misc_fallback(index: usize, delta: u64) {
     let mut reg = lock(&registry().state);
     reg.exited.misc[index] = reg.exited.misc[index].saturating_add(delta);
 }
-
-#[cfg(test)]
-pub(super) fn live_thread_count() -> usize {
-    lock(&registry().state).live.len()
-}
