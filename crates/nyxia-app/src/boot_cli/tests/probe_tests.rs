@@ -548,6 +548,7 @@ fn boot_probe_entry_timeout_reports_bounded_status_thread_summary_and_recent_cal
         pipeline_cache: None,
         shader_cache: None,
         save_dir: None,
+        debug_channel: None,
     };
     LAST_TIMEOUT_PHASE_MS.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
     let started = std::time::Instant::now();
@@ -1092,6 +1093,7 @@ fn boot_probe_entry_guest_int3_recovers_tears_down_host_writes_summary_and_dumps
         pipeline_cache: None,
         shader_cache: None,
         save_dir: None,
+        debug_channel: None,
     };
     let mut captured = Vec::<u8>::new();
     let err = run_boot_probe_cli_inner(
@@ -1254,6 +1256,7 @@ fn boot_probe_entry_guest_int3_recovers_tears_down_host_writes_summary_and_dumps
         pipeline_cache: Some(&tmp.join("probe_cache_path_must_not_leak.bin")),
         shader_cache: Some(&tmp.join("probe_shader_cache_path_must_not_leak.spvcache")),
         save_dir: Some(&tmp.join("probe_save_dir_path_must_not_leak")),
+        debug_channel: None,
     };
     let mut captured_both = Vec::<u8>::new();
     let err_both = run_boot_probe_cli_inner(
@@ -1349,6 +1352,7 @@ fn boot_probe_entry_guest_int3_recovers_tears_down_host_writes_summary_and_dumps
             shader_cache_saver: None,
             usage_saver: None,
             shader_cache_out: None,
+            debug_state: None,
             quiesce: true,
         };
         guard.shutdown_now(true);
@@ -1397,6 +1401,7 @@ fn boot_probe_entry_guest_int3_recovers_tears_down_host_writes_summary_and_dumps
                 shader_cache_saver: None,
                 usage_saver: None,
                 shader_cache_out: None,
+                debug_state: None,
                 quiesce: false,
             };
         }

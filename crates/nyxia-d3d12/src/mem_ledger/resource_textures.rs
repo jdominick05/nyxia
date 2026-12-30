@@ -53,6 +53,18 @@ impl ResourceTextureLedger {
         let records = self.records.lock().unwrap_or_else(|p| p.into_inner());
         out.extend(records.values().copied());
     }
+
+    /// Non-blocking variant of [`Self::collect`]. Returns `false` if `records` is currently held.
+    pub(super) fn try_collect(&self, out: &mut Vec<TextureRecord>) -> bool {
+        let records = match self.records.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        };
+        out.reserve(records.len());
+        out.extend(records.values().copied());
+        true
+    }
 }
 
 #[derive(Debug)]

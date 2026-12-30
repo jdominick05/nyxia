@@ -6,7 +6,10 @@ use std::sync::Arc;
 use crate::exports::GuestAllocationOrigin;
 use crate::mem_ledger::TileBitmap;
 
-use super::owner::{ShadowArenaEntry, ShadowArenaQueryState, live_shadow_arena_queries};
+use super::owner::{
+    ShadowArenaEntry, ShadowArenaQueryState, live_shadow_arena_queries,
+    try_live_shadow_arena_queries,
+};
 
 const TILE_BYTES: u64 = crate::mem_ledger::TILE_BYTES;
 const BLOCK_BYTES: u64 = crate::mem_ledger::TILE_BYTES * crate::mem_ledger::TILES_PER_BLOCK;
@@ -130,6 +133,58 @@ impl WalkAccumulator {
         }
     }
 
+    /// Non-blocking variant of [`Self::add`]. Returns `Err(reason)` immediately if any arena
+    /// state, entry ownership, or tile-history lock is contended.
+    pub(super) fn try_add(&mut self, query: &ShadowArenaQueryState) -> Result<(), &'static str> {
+        let entries: Vec<Arc<ShadowArenaEntry>> = {
+            let state = match query.state.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    return Err("shadow_arena state lock held");
+                }
+            };
+            state.entries.values().cloned().collect()
+        };
+        for entry in &entries {
+            let origin = entry
+                .origin
+                .get()
+                .copied()
+                .unwrap_or(GuestAllocationOrigin::Unknown);
+            let owned = match entry.ownership.try_lock() {
+                Ok(guard) => guard.shadow_owned_bytes(),
+                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().shadow_owned_bytes(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    return Err("shadow_arena ownership lock held");
+                }
+            };
+            let total = &mut self.totals[origin_index(origin)];
+            total.slabs += 1;
+            total.allocated_bytes = total.allocated_bytes.saturating_add(entry.total_bytes);
+            total.shadow_owned_bytes = total.shadow_owned_bytes.saturating_add(owned);
+        }
+        let live = {
+            let history = match query.tile_history.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    return Err("shadow_arena tile_history lock held");
+                }
+            };
+            for (blocks, retired) in self.blocks.iter_mut().zip(&history.retired) {
+                for (block, mask) in retired {
+                    *blocks.entry(*block).or_insert(0) |= mask;
+                }
+            }
+            history.live.clone()
+        };
+        for (origin, bitmap) in live {
+            bitmap.union_into(&mut self.blocks[origin_index(origin)]);
+        }
+        Ok(())
+    }
+
     pub(super) fn finish(mut self) -> ShadowArenaWalk {
         for (total, blocks) in self.totals.iter_mut().zip(&self.blocks) {
             let tiles: u64 = blocks.values().map(|m| u64::from(m.count_ones())).sum();
@@ -162,6 +217,19 @@ pub(crate) fn walk_shadow_arenas() -> ShadowArenaWalk {
         acc.add(&query);
     }
     acc.finish()
+}
+
+/// Non-blocking variant of [`walk_shadow_arenas`]. Returns `Err(reason)` immediately if any
+/// shadow-arena lock is held.
+pub(crate) fn try_walk_shadow_arenas() -> Result<ShadowArenaWalk, &'static str> {
+    let Some(queries) = try_live_shadow_arena_queries() else {
+        return Err("shadow_arena registry lock held");
+    };
+    let mut acc = WalkAccumulator::default();
+    for query in queries {
+        acc.try_add(&query)?;
+    }
+    Ok(acc.finish())
 }
 
 #[cfg(test)]
