@@ -1,4 +1,3 @@
-#[cfg(target_arch = "x86_64")]
 use super::TRACE_TEST_LOCK;
 use super::build_synthetic_pe;
 use crate::boot_cli::vfs::{
@@ -212,6 +211,8 @@ fn map_probe_cli_options<'a>(
 
 #[test]
 fn boot_probe_cli_map_summary_and_verbosity() {
+    // One of the probes here traces HLE calls, which empties the process's ring of them.
+    let _trace_lock = TRACE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = std::env::temp_dir().join(format!(
         "nyxia-boot-probe-cli-map-test-{}",
         std::process::id()

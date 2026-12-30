@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use nyxia_os::{ALLOCATION_GRANULARITY, MemoryProtection, VirtualRegion};
@@ -16,7 +17,8 @@ use super::helpers::{
     win32_to_memory_protection,
 };
 use super::ledger::GuestCharge;
-use super::state::{PinnedRange, VirtualAllocationInfo, VirtualMemoryState, VirtualRangePin};
+use super::pins::VirtualRangePin;
+use super::state::{VirtualAllocationInfo, VirtualMemoryState};
 use super::types::{
     ExternalGpuHeapBacking, GUEST_VA_LIMIT_40BIT, GuestGpuHeapAllocator, HostBackingKind,
     VirtualAllocationOrigin,
@@ -685,7 +687,7 @@ impl KernelContext {
             .virtual_memory
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        guard.next_pin_id
+        guard.pins.pins_taken()
     }
 
     fn pin_virtual_range_inner(
@@ -695,33 +697,19 @@ impl KernelContext {
         writable: bool,
         import: bool,
     ) -> Option<VirtualRangePin> {
-        if addr == 0 || size == 0 {
+        let start = NonZeroUsize::new(addr)?;
+        if size == 0 {
             return None;
         }
         let end = addr.checked_add(size)?;
-        let mut guard = self
+        let guard = self
             .virtual_memory
-            .write()
+            .read()
             .unwrap_or_else(|e| e.into_inner());
         if !range_allows(&guard, addr, end, writable) {
             return None;
         }
-        guard.next_pin_id = guard.next_pin_id.wrapping_add(1);
-        if guard.next_pin_id == 0 {
-            guard.next_pin_id = 1;
-        }
-        let pin_id = guard.next_pin_id;
-        guard.pinned_ranges.push(PinnedRange {
-            id: pin_id,
-            start: addr,
-            end,
-            writable,
-            import,
-        });
-        Some(VirtualRangePin {
-            state: Arc::clone(&self.virtual_memory),
-            pin_id,
-        })
+        Some(guard.pins.insert(start, end, writable, import))
     }
 
     /// Guest `VirtualProtect` implementation returning the previous Win32 protection bits.
@@ -855,8 +843,7 @@ impl KernelContext {
                 return false;
             };
             let alloc_end = alloc_base + alloc_size;
-            if guard.has_overlapping_pin(alloc_base, alloc_end) {
-                guard.note_rejected_free(alloc_base, alloc_end);
+            if guard.reject_free_if_pinned(alloc_base, alloc_end) {
                 set_last_error(ERROR_INVALID_ADDRESS);
                 return false;
             }
@@ -974,8 +961,7 @@ impl KernelContext {
                 let reservation_base = alloc.reservation_base;
                 let is_physical = alloc.is_physical;
                 let needs_decommit = alloc.has_committed_pages();
-                if guard.has_overlapping_pin(addr, addr + total_size) {
-                    guard.note_rejected_free(addr, addr + total_size);
+                if guard.reject_free_if_pinned(addr, addr + total_size) {
                     set_last_error(ERROR_INVALID_ADDRESS);
                     return false;
                 }
@@ -1120,8 +1106,7 @@ impl KernelContext {
                 set_last_error(ERROR_SUCCESS);
                 return true;
             }
-            if guard.has_overlapping_pin(base + page_start, base + page_end) {
-                guard.note_rejected_free(base + page_start, base + page_end);
+            if guard.reject_free_if_pinned(base + page_start, base + page_end) {
                 set_last_error(ERROR_INVALID_ADDRESS);
                 return false;
             }

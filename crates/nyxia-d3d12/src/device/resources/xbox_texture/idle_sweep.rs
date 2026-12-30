@@ -9,6 +9,10 @@
 //! A token the guest keeps outside every descriptor heap is invisible to a pass. Using it after
 //! the eviction yields a null descriptor, which `DescriptorRegistry` counts.
 //!
+//! Long before it is old enough to go, a texture that two passes found without a slot, and no
+//! token names, is told so: nothing more is sent to it (see `upload_watch`). A lookup, or a pass
+//! that finds it referred to, takes that back.
+//!
 //! A pass reads all descriptor memory, which takes milliseconds, so it runs on its own thread.
 
 use std::cmp::Reverse;
@@ -172,7 +176,7 @@ impl InlineTextureCache {
         );
     }
 
-    fn inner_scans(&self) -> u64 {
+    pub(crate) fn inner_scans(&self) -> u64 {
         self.inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -241,8 +245,8 @@ impl InlineTextureCache {
             return Some(0);
         };
         let in_slots = descriptors.texture_views_in_slots();
-        let mut due = self.note_unbound(&in_slots, now, min_age);
-        if due.is_empty() {
+        let (mut due, quiet) = self.note_unbound(&in_slots, now, min_age);
+        if due.is_empty() && !quiet {
             return Some(0);
         }
         // Reads all descriptor memory, so it runs outside the gate; a raw copy made during it
@@ -250,7 +254,11 @@ impl InlineTextureCache {
         let scan_started = Instant::now();
         let parked = descriptors.texture_views_held_by_tokens();
         self.note_scan(scan_started.elapsed());
+        self.note_referred(&parked, now);
         self.keep_referenced(&mut due, &parked);
+        if due.is_empty() {
+            return Some(0);
+        }
         keep_largest(&mut due, MAX_IDLE_BYTES_PER_PASS);
 
         let gate = self.use_gate.try_write().ok()?;
@@ -287,23 +295,32 @@ impl InlineTextureCache {
         Some(count)
     }
 
-    /// Start or continue the age of every unreferenced entry and list the ones old enough.
+    /// Start or continue the age of every unreferenced entry and list the ones old enough. Also
+    /// says whether any has been without a slot since an earlier pass and is not yet told so.
     fn note_unbound(
         &self,
         in_slots: &HashSet<TextureViewId>,
         now: Instant,
         min_age: Duration,
-    ) -> Vec<Due> {
+    ) -> (Vec<Due>, bool) {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if inner.closed || inner.quiesce_failed {
-            return Vec::new();
+            return (Vec::new(), false);
         }
         let mut due = Vec::new();
+        let mut quiet = false;
         for (key, entry) in &mut inner.entries {
             if !entry.reloadable || entry.cached_views.iter().any(|v| in_slots.contains(v)) {
                 entry.unbound_since = None;
+                entry.token_held = false;
+                if let Some(backing) = &entry.backing {
+                    backing.found_referred();
+                }
                 continue;
             }
+            quiet |= entry.unbound_since.is_some_and(|since| since < now)
+                && !entry.token_held
+                && entry.backing.as_ref().is_some_and(|b| b.is_referred());
             match entry.unbound_since {
                 None => entry.unbound_since = Some(now),
                 Some(since) if now.saturating_duration_since(since) >= min_age => due.push(Due {
@@ -315,7 +332,28 @@ impl InlineTextureCache {
                 Some(_) => {}
             }
         }
-        due
+        (due, quiet)
+    }
+
+    /// After a read of all descriptor memory: what a token names is referred to, and what has
+    /// been without a slot since before this pass, and has no token, is not.
+    fn note_referred(&self, parked: &HashSet<TextureViewId>, now: Instant) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        for entry in inner.entries.values_mut() {
+            let Some(backing) = &entry.backing else {
+                continue;
+            };
+            if entry.cached_views.iter().any(|view| parked.contains(view)) {
+                // One in a slot needs no note: the next pass sees the slot, and a note would
+                // outlast it.
+                if entry.unbound_since.is_some() {
+                    entry.token_held = true;
+                }
+                backing.found_referred();
+            } else if entry.unbound_since.is_some_and(|since| since < now) {
+                backing.set_referred(false);
+            }
+        }
     }
 
     fn keep_referenced(&self, due: &mut Vec<Due>, referenced: &HashSet<TextureViewId>) {
