@@ -13,7 +13,7 @@ use gantry_host_api::command::{CommandListKind, DispatchArgs};
 
 use crate::trace::PsoTraceStage;
 
-use super::super::recording::{BoundGraphicsPso, ReplayOp, SkippedCall};
+use super::super::recording::{BoundGraphicsPso, ReplayOpRef, SkippedCall};
 use super::super::{ID3D12GraphicsCommandList, default_kind_for_type, is_active_cmdlist};
 use super::discovery::{XboxExtSlotTraceKind, trace_xbox_cmdlist_ext_slot_kind};
 
@@ -292,7 +292,7 @@ fn dispatch_mesh(this: *mut c_void, args: [usize; 3]) {
         Ok(()) => {
             RECORDED.fetch_add(1, Ordering::Relaxed);
             crate::trace::record_mesh_draw_recorded();
-            rec.push_replay_op(ReplayOp::DrawMeshTasks(dispatch));
+            rec.push_replay_op(ReplayOpRef::DrawMeshTasks(dispatch));
             if crate::trace::d3d12_trace_enabled()
                 && let Some(tex_id) = rec.bound_rtv0_tex_id
             {

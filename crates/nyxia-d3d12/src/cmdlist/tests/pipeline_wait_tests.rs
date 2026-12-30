@@ -14,7 +14,7 @@ use gantry_host_api::pipeline::{RootParameter, RootSignatureDesc, TableRange};
 use super::indirect_tests::{
     IndirectRecordingHost, RecordedIndirectCall, arg_simple, make_buffer_res, make_cmdsig,
 };
-use super::recording::{GuestExtentBindMeta, ReplayOp};
+use super::recording::{GuestExtentBindMeta, ReplayOpRef};
 use crate::cmdlist::draws::{
     cmd_draw_indexed_instanced, cmd_ia_set_primitive_topology, cmd_rs_set_viewports,
 };
@@ -1569,10 +1569,9 @@ fn topology_override_draw_past_limit_skips_in_ledger_and_opens_no_empty_pass() {
             let rec = list.state.recording.lock().unwrap();
             assert!(!rec.in_pass, "{label}: must not leave a render pass open");
             assert!(
-                !rec.segments
+                !rec.replay_log
                     .iter()
-                    .flat_map(|segment| &segment.replay_ops)
-                    .any(|op| matches!(op, ReplayOp::BeginRenderPass { .. })),
+                    .any(|op| matches!(op, ReplayOpRef::BeginRenderPass { .. })),
                 "{label}: must not open an empty render pass"
             );
             assert_eq!(

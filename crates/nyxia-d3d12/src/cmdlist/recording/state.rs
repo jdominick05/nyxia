@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use super::psb_admission::{diag_xbox_psb_bitcast_skip_reason, xbox_psb_bitcast_skip_reason};
 use super::{
-    BoundGraphicsPso, BoundTable, COMPUTE_SEGMENT_MAX_DISPATCHES, Recording, ReplayOp, Segment,
+    BoundGraphicsPso, BoundTable, COMPUTE_SEGMENT_MAX_DISPATCHES, Recording, ReplayOpRef, Segment,
 };
 
 /// Derive a non-empty [`Rect`] render area for an attachment-less render pass from
@@ -317,14 +317,37 @@ impl Recording {
         }
     }
 
-    pub(in crate::cmdlist) fn push_replay_op(&mut self, op: ReplayOp) {
-        if let Some(seg) = self.segments.last_mut() {
-            seg.replay_ops.push(op);
+    pub(in crate::cmdlist) fn push_replay_op(&mut self, op: ReplayOpRef<'_>) {
+        if !self.segments.is_empty() {
+            self.replay_log.push(op);
+        }
+    }
+
+    pub(in crate::cmdlist) fn push_rt_timestamp_op(
+        &mut self,
+        tag: crate::rt_control::RtTimestampDispatchTag,
+    ) {
+        if !self.segments.is_empty() {
+            self.replay_log.push_rt_timestamp(tag);
+        }
+    }
+
+    pub(in crate::cmdlist) fn push_current_viewports(&mut self) {
+        if !self.segments.is_empty() {
+            self.replay_log
+                .push(ReplayOpRef::SetViewports(&self.viewports));
+        }
+    }
+
+    pub(in crate::cmdlist) fn push_current_scissors(&mut self) {
+        if !self.segments.is_empty() {
+            self.replay_log
+                .push(ReplayOpRef::SetScissors(&self.scissors));
         }
     }
 
     pub(in crate::cmdlist) fn replay_op_len(&self) -> usize {
-        self.segments.iter().map(|s| s.replay_ops.len()).sum()
+        self.replay_log.len()
     }
 
     pub(in crate::cmdlist) fn last_replay_op_index(&self) -> Option<u32> {
@@ -334,11 +357,9 @@ impl Recording {
     }
 
     pub(in crate::cmdlist) fn last_replay_op_is_dispatch(&self) -> bool {
-        self.segments
-            .iter()
-            .rev()
-            .find_map(|s| s.replay_ops.last())
-            .is_some_and(|op| matches!(op, ReplayOp::Dispatch(_)))
+        self.replay_log
+            .last()
+            .is_some_and(|op| matches!(op, ReplayOpRef::Dispatch(_)))
     }
 
     pub(in crate::cmdlist) fn current_local_pass_index(&self) -> Option<u32> {
@@ -346,10 +367,9 @@ impl Recording {
             return None;
         }
         let pass_count = self
-            .segments
+            .replay_log
             .iter()
-            .flat_map(|s| s.replay_ops.iter())
-            .filter(|op| matches!(op, ReplayOp::BeginRenderPass { .. }))
+            .filter(|op| matches!(op, ReplayOpRef::BeginRenderPass { .. }))
             .count();
         pass_count
             .checked_sub(1)
@@ -430,13 +450,7 @@ impl Recording {
 
         let local_pass_index = self.current_local_pass_index();
         if self.local_skip_events.len() < 4096 {
-            let replay_op_index = u32::try_from(
-                self.segments
-                    .iter()
-                    .map(|s| s.replay_ops.len())
-                    .sum::<usize>(),
-            )
-            .unwrap_or(u32::MAX);
+            let replay_op_index = u32::try_from(self.replay_log.len()).unwrap_or(u32::MAX);
             let phase_root = if class.ends_with("_dispatches") {
                 Some(&self.compute_root)
             } else if class.ends_with("_draws") {
@@ -651,7 +665,7 @@ impl Recording {
             dispatch_dims: None,
         };
         // A replay of this list times the dispatch again with a slot of its own.
-        self.push_replay_op(ReplayOp::RtTimestamp(tag));
+        self.push_rt_timestamp_op(tag);
         let slot = collector.try_acquire_slot()?;
         let range = gantry_host_api::query::QueryRange::new(slot.heap, slot.begin_query, 2);
         if host.reset_queries(cmd, range).is_err() {
@@ -733,7 +747,7 @@ impl Recording {
         &mut self,
         op_name: &'static str,
         res: GpuResult<()>,
-        op: ReplayOp,
+        op: ReplayOpRef<'_>,
     ) {
         if res.is_ok() {
             self.push_replay_op(op);
@@ -742,7 +756,7 @@ impl Recording {
         }
     }
 
-    pub(in crate::cmdlist) fn record_op(&mut self, res: GpuResult<()>, op: ReplayOp) {
+    pub(in crate::cmdlist) fn record_op(&mut self, res: GpuResult<()>, op: ReplayOpRef<'_>) {
         let op_name = op.op_name();
         self.record_op_for(op_name, res, op);
     }
@@ -786,7 +800,7 @@ impl Recording {
                         if self.bound_graphics_variant != Some(pipe_id) {
                             let r = host.bind_graphics_pipeline(cmd, pipe_id);
                             if r.is_ok() {
-                                self.push_replay_op(ReplayOp::BindGraphicsPipeline(pipe_id));
+                                self.push_replay_op(ReplayOpRef::BindGraphicsPipeline(pipe_id));
                                 self.bound_graphics_variant = Some(pipe_id);
                                 self.graphics_root.mark_all_dirty();
                             } else {
@@ -823,7 +837,7 @@ impl Recording {
                         if self.bound_graphics_variant != Some(pipe_id) {
                             let r = host.bind_graphics_pipeline(cmd, pipe_id);
                             if r.is_ok() {
-                                self.push_replay_op(ReplayOp::BindGraphicsPipeline(pipe_id));
+                                self.push_replay_op(ReplayOpRef::BindGraphicsPipeline(pipe_id));
                                 self.bound_graphics_variant = Some(pipe_id);
                                 self.graphics_root.mark_all_dirty();
                             } else {
@@ -956,19 +970,19 @@ impl Recording {
             && features.blend_factor
         {
             let r = host.set_blend_factor(cmd, f);
-            self.record_op(r, ReplayOp::SetBlendFactor(f));
+            self.record_op(r, ReplayOpRef::SetBlendFactor(f));
         }
         if let Some(s) = self.stencil_ref
             && features.stencil_reference
         {
             let r = host.set_stencil_reference(cmd, s);
-            self.record_op(r, ReplayOp::SetStencilReference(s));
+            self.record_op(r, ReplayOpRef::SetStencilReference(s));
         }
         if let Some((min_depth, max_depth)) = self.depth_bounds
             && features.depth_bounds
         {
             let r = host.set_depth_bounds(cmd, min_depth, max_depth);
-            self.record_op(r, ReplayOp::SetDepthBounds(min_depth, max_depth));
+            self.record_op(r, ReplayOpRef::SetDepthBounds(min_depth, max_depth));
         }
     }
 
@@ -990,7 +1004,7 @@ impl Recording {
         if self.in_pass {
             if let Some(seg) = self.segments.last() {
                 let r = host.end_render_pass(seg.id);
-                self.record_op(r, ReplayOp::EndRenderPass);
+                self.record_op(r, ReplayOpRef::EndRenderPass);
             }
             self.in_pass = false;
         }
@@ -1021,17 +1035,29 @@ impl Recording {
                     kind: wanted,
                     ended: false,
                     dispatch_count: 0,
-                    replay_ops: Vec::new(),
                 });
+                self.replay_log.begin_segment(wanted);
                 // Replay retained state onto the newly created segment.
                 if !self.descriptor_heaps.is_empty() && host.features().descriptor_heap_roots {
-                    let heaps = self.descriptor_heap_ids();
-                    let r = host.set_descriptor_heaps(id, &heaps);
-                    if r.is_ok() {
-                        self.push_replay_op(ReplayOp::SetDescriptorHeaps(heaps));
-                    } else {
-                        self.record_err_for("SetDescriptorHeaps", r);
-                    }
+                    let inline = match self.descriptor_heaps.as_slice() {
+                        [h0] => Some(([h0.id(), h0.id()], 1usize)),
+                        [h0, h1] => Some(([h0.id(), h1.id()], 2usize)),
+                        _ => None,
+                    };
+                    let overflow;
+                    let heaps: &[gantry_host_api::DescriptorHeapId] = match inline {
+                        Some((ref arr, len)) => &arr[..len],
+                        None => {
+                            overflow = self.descriptor_heap_ids();
+                            &overflow
+                        }
+                    };
+                    let r = host.set_descriptor_heaps(id, heaps);
+                    self.record_op_for(
+                        "SetDescriptorHeaps",
+                        r,
+                        ReplayOpRef::SetDescriptorHeaps(heaps),
+                    );
                 }
                 match wanted {
                     CommandListKind::Compute => {
@@ -1040,7 +1066,7 @@ impl Recording {
                             let pso_id = pso.id();
                             self.label_compute_pipeline_for_timing(pso_id);
                             let r = host.bind_compute_pipeline(id, pso_id);
-                            self.record_op(r, ReplayOp::BindComputePipeline(pso_id));
+                            self.record_op(r, ReplayOpRef::BindComputePipeline(pso_id));
                         }
                         self.compute_root.mark_all_dirty();
                     }
@@ -1051,8 +1077,7 @@ impl Recording {
                         if !self.viewports.is_empty() {
                             let r = host.set_viewports(id, &self.viewports);
                             if r.is_ok() {
-                                let vps = self.viewports.clone();
-                                self.push_replay_op(ReplayOp::SetViewports(vps));
+                                self.push_current_viewports();
                             } else {
                                 self.record_err_for("RSSetViewports", r);
                             }
@@ -1060,36 +1085,35 @@ impl Recording {
                         if !self.scissors.is_empty() {
                             let r = host.set_scissors(id, &self.scissors);
                             if r.is_ok() {
-                                let scs = self.scissors.clone();
-                                self.push_replay_op(ReplayOp::SetScissors(scs));
+                                self.push_current_scissors();
                             } else {
                                 self.record_err_for("RSSetScissorRects", r);
                             }
                         }
                         self.replay_dynamic_om_state(host, id);
                         let mut vb_err = None;
-                        let mut ok_vbs = Vec::new();
                         for (slot, views) in &self.vertex_buffers {
                             match host.set_vertex_buffers(id, *slot, views) {
-                                Ok(()) => ok_vbs.push(ReplayOp::SetVertexBuffers {
-                                    first_slot: *slot,
-                                    views: views.clone(),
-                                }),
+                                Ok(()) => {
+                                    if !self.segments.is_empty() {
+                                        self.replay_log.push(ReplayOpRef::SetVertexBuffers {
+                                            first_slot: *slot,
+                                            views,
+                                        });
+                                    }
+                                }
                                 Err(e) => {
                                     vb_err = Some(e);
                                     break;
                                 }
                             }
                         }
-                        if let Some(seg) = self.segments.last_mut() {
-                            seg.replay_ops.extend(ok_vbs);
-                        }
                         if let Some(e) = vb_err {
                             self.record_err_for("IASetVertexBuffers", Err(e));
                         }
                         if let Some(ib) = self.index_buffer {
                             let r = host.set_index_buffer(id, ib);
-                            self.record_op(r, ReplayOp::SetIndexBuffer(ib));
+                            self.record_op(r, ReplayOpRef::SetIndexBuffer(ib));
                         }
                     }
                     CommandListKind::Copy => {}
@@ -1306,7 +1330,7 @@ impl Recording {
         if self.in_pass {
             if let Some(seg) = self.active_segment() {
                 let r = host.end_render_pass(seg.id);
-                self.record_op(r, ReplayOp::EndRenderPass);
+                self.record_op(r, ReplayOpRef::EndRenderPass);
             }
             self.in_pass = false;
         }
@@ -1343,17 +1367,15 @@ impl Recording {
                     self.record_err_for("BeginRenderPass", Err(e));
                     return None;
                 }
-                self.push_replay_op(ReplayOp::BeginRenderPass {
-                    colors: Vec::new(),
+                self.push_replay_op(ReplayOpRef::BeginRenderPass {
+                    colors: &[],
                     depth: None,
                     area: Some(area),
                 });
             } else {
-                let colors: Vec<ColorAttachment> = self
-                    .bound_rtvs
-                    .iter()
-                    .map(|&v| ColorAttachment::load(v))
-                    .collect();
+                self.pass_colors_scratch.clear();
+                self.pass_colors_scratch
+                    .extend(self.bound_rtvs.iter().map(|&v| ColorAttachment::load(v)));
                 let depth = self.bound_dsv.map(|v| DepthAttachment {
                     view: v,
                     depth_load: LoadOp::Load,
@@ -1365,7 +1387,7 @@ impl Recording {
                     read_only: false,
                     stencil_read_only: None,
                 });
-                let mut desc = RenderPassDesc::color(&colors);
+                let mut desc = RenderPassDesc::color(&self.pass_colors_scratch);
                 if let Some(d) = depth {
                     desc = desc.with_depth(d);
                 }
@@ -1373,19 +1395,20 @@ impl Recording {
                     self.record_err_for("BeginRenderPass", Err(e));
                     return None;
                 }
-                self.push_replay_op(ReplayOp::BeginRenderPass {
-                    colors,
-                    depth,
-                    area: None,
-                });
+                if !self.segments.is_empty() {
+                    self.replay_log.push(ReplayOpRef::BeginRenderPass {
+                        colors: &self.pass_colors_scratch,
+                        depth,
+                        area: None,
+                    });
+                }
             }
             self.in_pass = true;
             // Re-apply dynamic viewport/scissor state inside the newly opened render pass.
             if !self.viewports.is_empty() {
                 let r = host.set_viewports(cmd, &self.viewports);
                 if r.is_ok() {
-                    let vps = self.viewports.clone();
-                    self.push_replay_op(ReplayOp::SetViewports(vps));
+                    self.push_current_viewports();
                 } else {
                     self.record_err_for("RSSetViewports", r);
                 }
@@ -1393,8 +1416,7 @@ impl Recording {
             if !self.scissors.is_empty() {
                 let r = host.set_scissors(cmd, &self.scissors);
                 if r.is_ok() {
-                    let scs = self.scissors.clone();
-                    self.push_replay_op(ReplayOp::SetScissors(scs));
+                    self.push_current_scissors();
                 } else {
                     self.record_err_for("RSSetScissorRects", r);
                 }

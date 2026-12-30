@@ -22,7 +22,7 @@ use crate::cmdlist::draws::{
     cmd_rs_set_scissor_rects, cmd_rs_set_viewports, cmd_set_pipeline_state,
 };
 use crate::cmdlist::indirect::cmd_execute_indirect;
-use crate::cmdlist::recording::{ReplayOp, RootDirtySet, ensure_table_ranges_written};
+use crate::cmdlist::recording::{ReplayOpRef, RootDirtySet, ensure_table_ranges_written};
 use crate::cmdlist::roots::{
     cmd_set_compute_root_32bit_constant, cmd_set_compute_root_32bit_constants,
     cmd_set_compute_root_constant_buffer_view, cmd_set_compute_root_descriptor_table,
@@ -524,7 +524,6 @@ fn param_index_64_or_above_replays_all_bindings() {
     phase.constants.insert(64, vec![3]);
     phase.mark_all_dirty();
 
-    let mut ops = Vec::new();
     let first_dirty = phase.dirty;
     phase
         .flush_dirty_with_bound_tables(
@@ -532,13 +531,14 @@ fn param_index_64_or_above_replays_all_bindings() {
             cmd,
             CommandListKind::Compute,
             "compute",
-            &mut ops,
+            None,
             None,
             None,
             None,
             0,
             false,
             first_dirty,
+            None,
         )
         .expect("first flush");
     assert_eq!(host.root_constant_calls.lock().unwrap().len(), 3);
@@ -554,13 +554,14 @@ fn param_index_64_or_above_replays_all_bindings() {
             cmd,
             CommandListKind::Compute,
             "compute",
-            &mut ops,
+            None,
             None,
             None,
             None,
             0,
             false,
             d63,
+            None,
         )
         .expect("flush 63");
     assert_eq!(
@@ -580,13 +581,14 @@ fn param_index_64_or_above_replays_all_bindings() {
             cmd,
             CommandListKind::Compute,
             "compute",
-            &mut ops,
+            None,
             None,
             None,
             None,
             0,
             false,
             d64,
+            None,
         )
         .expect("flush 64");
     assert_eq!(host.root_constant_calls.lock().unwrap().len(), 3);
@@ -675,19 +677,18 @@ fn full_replay_after_segment_pipeline_topology_root_sig_resubmit_and_inspect() {
     // though the second draw omitted the unchanged `SetDescriptorTable` op.
     {
         let rec = env.cl.state.recording.lock().unwrap();
-        let last_seg = rec.segments.last().expect("final graphics segment");
-        let heaps = env
-            .cl
-            .state
-            .collect_heaps_for_ops(&last_seg.replay_ops, &rec);
+        let last_ops = rec
+            .replay_log
+            .last_segment_ops()
+            .expect("final graphics segment");
+        let heaps = env.cl.state.collect_heaps_for_ops(last_ops, &rec);
         assert!(
             heaps.contains_key(&env.host_heap),
             "frame inspection must still resolve heap for persistent table bindings"
         );
-        let table_ops = last_seg
-            .replay_ops
+        let table_ops = last_ops
             .iter()
-            .filter(|op| matches!(op, ReplayOp::SetDescriptorTable { parameter: 3, .. }))
+            .filter(|op| matches!(op, ReplayOpRef::SetDescriptorTable { parameter: 3, .. }))
             .count();
         assert_eq!(
             table_ops, 1,
@@ -1455,20 +1456,19 @@ fn shadow_arena_single_changed_constant_sends_all_root_arguments_graphics_and_co
     }
     {
         let rec = env.cl.state.recording.lock().unwrap();
-        let seg = rec.segments.last().expect("compute segment");
-        let dispatches: Vec<usize> = seg
-            .replay_ops
+        let seg_ops = rec.replay_log.last_segment_ops().expect("compute segment");
+        let dispatches: Vec<usize> = seg_ops
             .iter()
             .enumerate()
-            .filter_map(|(i, op)| matches!(op, ReplayOp::Dispatch(_)).then_some(i))
+            .filter_map(|(i, op)| matches!(op, ReplayOpRef::Dispatch(_)).then_some(i))
             .collect();
         assert_eq!(dispatches.len(), 2);
-        let between = &seg.replay_ops[dispatches[0] + 1..dispatches[1]];
+        let between = seg_ops.slice_range(dispatches[0] + 1, dispatches[1]);
         assert_eq!(
             between
                 .iter()
                 .filter(
-                    |op| matches!(op, ReplayOp::SetMutatingRootDescriptor(d) if d.parameter == 0)
+                    |op| matches!(op, ReplayOpRef::SetMutatingRootDescriptor(d) if d.parameter == 0)
                 )
                 .count(),
             1,
@@ -1477,7 +1477,7 @@ fn shadow_arena_single_changed_constant_sends_all_root_arguments_graphics_and_co
         assert_eq!(
             between
                 .iter()
-                .filter(|op| matches!(op, ReplayOp::SetRootConstants { .. }))
+                .filter(|op| matches!(op, ReplayOpRef::SetRootConstants { .. }))
                 .count(),
             2,
             "compute replay_ops must record all constants before dispatch 2"
@@ -1485,7 +1485,7 @@ fn shadow_arena_single_changed_constant_sends_all_root_arguments_graphics_and_co
         assert_eq!(
             between
                 .iter()
-                .filter(|op| matches!(op, ReplayOp::SetDescriptorTable { parameter: 3, .. }))
+                .filter(|op| matches!(op, ReplayOpRef::SetDescriptorTable { parameter: 3, .. }))
                 .count(),
             1,
             "compute replay_ops must record descriptor table before dispatch 2"
@@ -1570,19 +1570,18 @@ fn shadow_arena_single_changed_constant_sends_all_root_arguments_graphics_and_co
     }
     {
         let rec = env.cl.state.recording.lock().unwrap();
-        let seg = rec.segments.last().expect("graphics segment");
-        let draws: Vec<usize> = seg
-            .replay_ops
+        let seg_ops = rec.replay_log.last_segment_ops().expect("graphics segment");
+        let draws: Vec<usize> = seg_ops
             .iter()
             .enumerate()
-            .filter_map(|(i, op)| matches!(op, ReplayOp::Draw(_)).then_some(i))
+            .filter_map(|(i, op)| matches!(op, ReplayOpRef::Draw(_)).then_some(i))
             .collect();
         assert_eq!(draws.len(), 2);
-        let between = &seg.replay_ops[draws[0] + 1..draws[1]];
+        let between = seg_ops.slice_range(draws[0] + 1, draws[1]);
         assert_eq!(
             between
                 .iter()
-                .filter(|op| matches!(op, ReplayOp::SetRootDescriptor(d) if d.parameter == 0))
+                .filter(|op| matches!(op, ReplayOpRef::SetRootDescriptor(d) if d.parameter == 0))
                 .count(),
             1,
             "graphics replay_ops must record full descriptor set before draw 2"
@@ -1590,7 +1589,7 @@ fn shadow_arena_single_changed_constant_sends_all_root_arguments_graphics_and_co
         assert_eq!(
             between
                 .iter()
-                .filter(|op| matches!(op, ReplayOp::SetRootConstants { .. }))
+                .filter(|op| matches!(op, ReplayOpRef::SetRootConstants { .. }))
                 .count(),
             2,
             "graphics replay_ops must record all constants before draw 2"
@@ -1598,7 +1597,7 @@ fn shadow_arena_single_changed_constant_sends_all_root_arguments_graphics_and_co
         assert_eq!(
             between
                 .iter()
-                .filter(|op| matches!(op, ReplayOp::SetDescriptorTable { parameter: 3, .. }))
+                .filter(|op| matches!(op, ReplayOpRef::SetDescriptorTable { parameter: 3, .. }))
                 .count(),
             1,
             "graphics replay_ops must record descriptor table before draw 2"

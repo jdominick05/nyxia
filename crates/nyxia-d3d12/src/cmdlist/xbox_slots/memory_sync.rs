@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use super::super::copy::{cmd_copy_resource, cmd_copy_texture_region};
 use super::super::epoch_pin::EpochForLookup;
-use super::super::recording::{PendingGuestUmaCopy, ReplayOp};
+use super::super::recording::{PendingGuestUmaCopy, ReplayOpRef};
 use super::super::{ID3D12GraphicsCommandList, is_active_cmdlist};
 
 nyxia_guest_fn! {
@@ -124,19 +124,19 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_62(
                 anchors_enabled,
             );
             let ok_in = r_in.is_ok();
-            rec.record_op(r_in, ReplayOp::CopyBuffer(copy_in));
+            rec.record_op(r_in, ReplayOpRef::CopyBuffer(&copy_in));
             if !ok_in {
                 trace_xbox_copymem("host_bounce_err", size, flags, E_FAIL);
                 return E_FAIL;
             }
-            let barrier = vec![Barrier::buffer(
+            let barrier = [Barrier::buffer(
                 scratch,
                 ResourceState::CopyDest,
                 ResourceState::CopySource,
             )];
             let r_bar = obj.state.host.barriers(cmd, &barrier);
             let ok_bar = r_bar.is_ok();
-            rec.record_op(r_bar, ReplayOp::Barriers(barrier));
+            rec.record_op(r_bar, ReplayOpRef::Barriers(&barrier));
             if !ok_bar {
                 trace_xbox_copymem("host_bounce_err", size, flags, E_FAIL);
                 return E_FAIL;
@@ -151,7 +151,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_62(
                 anchors_enabled,
             );
             let hr = if r_out.is_ok() { S_OK } else { E_FAIL };
-            rec.record_op(r_out, ReplayOp::CopyBuffer(copy_out));
+            rec.record_op(r_out, ReplayOpRef::CopyBuffer(&copy_out));
             trace_xbox_copymem("host_bounce_copy", size, flags, hr);
             return hr;
         }
@@ -165,7 +165,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_62(
             anchors_enabled,
         );
         let hr = if r.is_ok() { S_OK } else { E_FAIL };
-        rec.record_op(r, ReplayOp::CopyBuffer(copy));
+        rec.record_op(r, ReplayOpRef::CopyBuffer(&copy));
         trace_xbox_copymem("host_copy", size, flags, hr);
         return hr;
     }

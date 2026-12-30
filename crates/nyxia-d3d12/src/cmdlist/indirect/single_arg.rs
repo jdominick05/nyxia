@@ -19,7 +19,7 @@ use crate::trace::{
 
 use super::super::ID3D12GraphicsCommandList;
 use super::super::draws::upload_temp_buffer;
-use super::super::recording::{BoundGraphicsPso, Recording, ReplayOp, SkippedCall};
+use super::super::recording::{BoundGraphicsPso, Recording, ReplayOpRef, SkippedCall};
 use super::{ResolvedIndirectBuffer, read_host_visible_range, record_indirect_ok, reject_indirect};
 
 /// Defensive upper bound on uncounted multi-dispatch `dispatch_indirect` fallback loop entries
@@ -677,11 +677,11 @@ pub(super) fn execute_single_arg_graphics(
     match res {
         Ok(()) => {
             let op = match terminal {
-                IndirectArgumentDesc::Draw => ReplayOp::DrawIndirect(replay_args),
-                IndirectArgumentDesc::DrawIndexed => ReplayOp::DrawIndexedIndirect(replay_args),
+                IndirectArgumentDesc::Draw => ReplayOpRef::DrawIndirect(replay_args),
+                IndirectArgumentDesc::DrawIndexed => ReplayOpRef::DrawIndexedIndirect(replay_args),
                 IndirectArgumentDesc::DispatchMesh => {
                     crate::trace::record_mesh_draw_recorded();
-                    ReplayOp::DrawMeshTasksIndirect(replay_args)
+                    ReplayOpRef::DrawMeshTasksIndirect(replay_args)
                 }
                 _ => unreachable!("non-graphics terminal passed to execute_single_arg_graphics"),
             };
@@ -1092,7 +1092,7 @@ pub(super) fn execute_single_arg_dispatch(
                 } else {
                     final_addr
                 };
-                rec.push_replay_op(ReplayOp::DispatchIndirect(replay_addr));
+                rec.push_replay_op(ReplayOpRef::DispatchIndirect(replay_addr));
                 rec.increment_active_segment_dispatch_count();
                 record_compute_indirect_capture(
                     &obj.state.host,
@@ -1203,7 +1203,7 @@ pub(super) fn execute_single_arg_dispatch(
                     final_args.count_address
                 },
             );
-            rec.push_replay_op(ReplayOp::DispatchIndirectEx(replay_args));
+            rec.push_replay_op(ReplayOpRef::DispatchIndirectEx(replay_args));
             rec.increment_active_segment_dispatch_count();
             record_compute_indirect_capture(
                 &obj.state.host,
@@ -1332,7 +1332,7 @@ pub(super) fn execute_single_arg_dispatch(
                         } else {
                             actual_addr
                         };
-                        rec.push_replay_op(ReplayOp::DispatchIndirect(replay_actual_addr));
+                        rec.push_replay_op(ReplayOpRef::DispatchIndirect(replay_actual_addr));
                         rec.increment_active_segment_dispatch_count();
                         record_compute_indirect_capture(
                             &obj.state.host,
