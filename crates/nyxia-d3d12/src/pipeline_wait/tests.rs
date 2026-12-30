@@ -1,0 +1,470 @@
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use gantry_host_api::{GpuError, GpuResult};
+
+use super::budget::Budget;
+use super::jobs::{Request, Waited};
+use super::stale::{self, Writes};
+use super::{
+    Interval, TEST_LOCK, UNKNOWN_KEPT_PRESENTS, admission, drain, jobs, note_session_revoked,
+    parse_limit,
+};
+
+pub(super) fn lock() -> MutexGuard<'static, ()> {
+    TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn interval(presents: u64) -> Interval {
+    Interval {
+        limit: Duration::from_secs(8),
+        ceiling: Duration::from_secs(15),
+        heavy_bytes: 0,
+        presents,
+        since_present: Duration::ZERO,
+    }
+}
+
+#[test]
+fn an_interval_shares_one_limit_and_then_a_small_reserve() {
+    let mut budget = Budget::default();
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(8);
+    assert_eq!(budget.until(&interval(1), start), deadline);
+    // A later wait of the same interval ends with the first one's.
+    let later = start + Duration::from_secs(5);
+    assert_eq!(budget.until(&interval(1), later), deadline);
+    budget.charge(&interval(1), start, deadline);
+    // Past it: a grace each, until the reserve is spent.
+    let mut now = deadline;
+    let mut waited = Duration::ZERO;
+    loop {
+        let until = budget.until(&interval(1), now);
+        if until == now {
+            break;
+        }
+        assert!(until - now <= Duration::from_millis(100));
+        waited += until - now;
+        budget.charge(&interval(1), now, until);
+        now = until;
+    }
+    assert_eq!(waited, Duration::from_secs(2));
+    // A present starts over.
+    assert_eq!(
+        budget.until(&interval(2), now),
+        now + Duration::from_secs(8)
+    );
+}
+
+#[test]
+fn a_late_first_wait_ends_at_the_ceiling_after_the_present() {
+    let now = Instant::now();
+    let after = |seconds| Interval {
+        since_present: Duration::from_secs(seconds),
+        ..interval(seconds)
+    };
+    let mut budget = Budget::default();
+    assert_eq!(budget.until(&after(12), now), now + Duration::from_secs(3));
+    // Past the ceiling only the reserve is left.
+    assert_eq!(
+        budget.until(&after(20), now),
+        now + Duration::from_millis(100)
+    );
+}
+
+#[test]
+fn the_limit_is_on_unless_switched_off() {
+    assert_eq!(parse_limit(None), Some(Duration::from_secs(8)));
+    assert_eq!(parse_limit(Some("250")), Some(Duration::from_millis(250)));
+    assert_eq!(
+        parse_limit(Some("not a number")),
+        Some(Duration::from_secs(8))
+    );
+    assert_eq!(parse_limit(Some("0")), None);
+    assert_eq!(parse_limit(Some("off")), None);
+    assert_eq!(parse_limit(Some("OFF")), None);
+}
+
+#[test]
+fn large_compiles_run_side_by_side_as_far_as_cores_and_memory_allow() {
+    let mib = |mib: u64| mib << 20;
+    let beside = |running, before, free: u64| {
+        admission::may_start(running, mib(before), 4, Some((mib(free), None)))
+    };
+    // One that runs alone always starts.
+    assert!(beside(0, 0, 0));
+    // One that has taken nothing yet keeps its need reserved, however long it has run.
+    assert!(beside(1, 1664, 1664));
+    assert!(!beside(1, 1663, 1663));
+    // What it has taken is in the free memory already and is not reserved twice.
+    assert!(beside(1, 1664, 1152));
+    assert!(!beside(1, 1663, 1151));
+    // One fall is counted once for all that run: two have 1024 to show and 300 are gone.
+    assert!(!beside(2, 2175, 1875));
+    assert!(beside(2, 2176, 1876));
+    // The cores limit, and commit counts like physical memory.
+    assert!(!beside(4, 1 << 20, 1 << 20));
+    assert!(!admission::may_start(
+        1,
+        0,
+        4,
+        Some((mib(8192), Some(mib(1024))))
+    ));
+}
+
+#[test]
+fn core_and_ram_tiers_cap_small_hosts_and_16gb_machines() {
+    let gib = |g: u64| g << 30;
+    // 1-, 2-, and 4-core hosts always serialize large compiles so the title keeps cores.
+    assert_eq!(admission::compile_cap_for(1, Some(gib(64))), 1);
+    assert_eq!(admission::compile_cap_for(2, Some(gib(64))), 1);
+    assert_eq!(admission::compile_cap_for(4, Some(gib(64))), 1);
+    // 16 GiB hosts cap at 2 concurrent large compiles even with many cores.
+    assert_eq!(admission::compile_cap_for(16, Some(gib(16))), 2);
+    assert_eq!(admission::compile_cap_for(8, Some(gib(16))), 2);
+    // 32 GiB caps at 4; 64 GiB caps at 8; unknown RAM (e.g. macOS) caps at 2.
+    assert_eq!(admission::compile_cap_for(16, Some(gib(32))), 4);
+    assert_eq!(admission::compile_cap_for(16, Some(gib(64))), 8);
+    assert_eq!(admission::compile_cap_for(16, None), 2);
+    assert_eq!(admission::compile_cap_for(2, None), 1);
+}
+
+#[test]
+fn a_cancelled_compile_gets_no_turn() {
+    assert!(admission::enter(|| true).is_none());
+}
+
+/// A compile that does not end until the test lets it go, and says when it is entered.
+struct Held {
+    entered: Receiver<()>,
+    release: Sender<()>,
+    ran: Arc<AtomicUsize>,
+}
+
+fn held_job(key: usize, device: usize, heavy: bool) -> (Arc<jobs::Job>, Held) {
+    let (enter, entered) = channel();
+    let (release, gate) = channel::<()>();
+    let ran = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&ran);
+    let gate = Mutex::new(gate);
+    let job = jobs::start(
+        Request {
+            key: (key, None),
+            device,
+            stage: "compute",
+            digest: [1; 32],
+            heavy,
+        },
+        move || -> GpuResult<()> {
+            enter.send(()).ok();
+            gate.lock().unwrap().recv().ok();
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        },
+    )
+    .expect("a compile thread");
+    (
+        job,
+        Held {
+            entered,
+            release,
+            ran,
+        },
+    )
+}
+
+const SOON: Duration = Duration::from_secs(20);
+
+#[test]
+fn two_large_compiles_are_both_under_way_before_either_ends() {
+    let _guard = lock();
+    let (first, a) = held_job(0x1001, 1, true);
+    let (second, b) = held_job(0x1002, 1, true);
+    a.entered.recv_timeout(SOON).expect("the first");
+    // The second follows once the first counts as settled at the latest.
+    b.entered.recv_timeout(SOON).expect("the second beside it");
+    // A small one takes no turn.
+    let (third, c) = held_job(0x1003, 1, false);
+    c.entered.recv_timeout(SOON).expect("the small one");
+    for held in [&a, &b, &c] {
+        held.release.send(()).unwrap();
+    }
+    drain(1);
+    assert_eq!(
+        [a.ran, b.ran, c.ran].map(|ran| ran.load(Ordering::SeqCst)),
+        [1, 1, 1]
+    );
+    drop((first, second, third));
+}
+
+#[test]
+fn threads_that_wait_at_once_share_one_deadline() {
+    let _guard = lock();
+    let (first, a) = held_job(0x2001, 2, false);
+    let (second, b) = held_job(0x2002, 2, false);
+    let interval = Interval {
+        limit: Duration::from_secs(2),
+        ceiling: Duration::from_secs(10),
+        ..interval(2_000_001)
+    };
+    let started = Instant::now();
+    std::thread::scope(|scope| {
+        let wait = |job: Arc<jobs::Job>| {
+            scope.spawn(move || assert_eq!(job.wait(&interval), Waited::Left { first: true }))
+        };
+        wait(Arc::clone(&first));
+        std::thread::sleep(Duration::from_secs(1));
+        wait(Arc::clone(&second));
+    });
+    let took = started.elapsed();
+    assert!(took >= Duration::from_millis(1980), "{took:?}");
+    // Two deadlines would be three seconds.
+    assert!(took < Duration::from_millis(2900), "one deadline: {took:?}");
+    assert_eq!(first.wait(&interval), Waited::Left { first: false });
+    a.release.send(()).unwrap();
+    b.release.send(()).unwrap();
+    drain(2);
+    assert_eq!(first.wait(&interval), Waited::Ready(Ok(())));
+}
+
+#[test]
+fn a_dispatch_is_waited_for_as_long_as_the_title_presents() {
+    let _guard = lock();
+    const CEILING: Duration = Duration::from_millis(500);
+    let (job, held) = held_job(0x2101, 4, false);
+    let presented = Mutex::new(Instant::now());
+    let since = || presented.lock().unwrap().elapsed();
+    // Presents go on for three ceilings and then stop: the wait ends one ceiling later.
+    let started = Instant::now();
+    let waited = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while started.elapsed() < CEILING * 3 {
+                *presented.lock().unwrap() = Instant::now();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        job.wait_unless_stalled(CEILING, since)
+    });
+    assert_eq!(waited, Waited::Left { first: true });
+    assert!(started.elapsed() >= CEILING * 4 - Duration::from_millis(40));
+    // Given up on once: not waited for again, though presents are there.
+    *presented.lock().unwrap() = Instant::now();
+    assert_eq!(
+        job.wait_unless_stalled(CEILING, since),
+        Waited::Left { first: false }
+    );
+    held.release.send(()).unwrap();
+    drain(4);
+    assert_eq!(
+        job.wait_unless_stalled(CEILING, since),
+        Waited::Ready(Ok(()))
+    );
+}
+
+#[test]
+fn a_compile_that_ends_while_the_title_presents_is_used() {
+    let _guard = lock();
+    let (job, held) = held_job(0x2102, 5, false);
+    let waited = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(600));
+            held.release.send(()).unwrap();
+        });
+        // Longer than the ceiling, but a present was never far off.
+        job.wait_unless_stalled(Duration::from_millis(300), || Duration::from_millis(10))
+    });
+    assert_eq!(waited, Waited::Ready(Ok(())));
+    drain(5);
+}
+
+#[test]
+fn closing_a_device_waits_for_its_running_compiles_and_clears_its_stale_entries() {
+    let _guard = lock();
+    stale::clear_all();
+    let (job, held) = held_job(0x3001, 3, true);
+    held.entered.recv_timeout(SOON).expect("running");
+    stale::mark(0x3001, 3, &writes(&[(0x8000, 0x100)]));
+    stale::mark(0x3002, 99, &writes(&[(0x9000, 0x100)]));
+    let (done, finished) = channel();
+    let drain_thread = std::thread::spawn(move || {
+        drain(3);
+        done.send(()).unwrap();
+    });
+    assert!(finished.recv_timeout(Duration::from_millis(200)).is_err());
+    held.release.send(()).unwrap();
+    finished.recv_timeout(SOON).expect("drained");
+    drain_thread.join().unwrap();
+    assert_eq!(held.ran.load(Ordering::SeqCst), 1);
+    // Device 3's stale entries were cleared; device 99's remain intact.
+    assert!(!stale::blocks(0x8000, 4, 0));
+    assert!(stale::blocks(0x9000, 4, 0));
+    stale::clear_all();
+    drop(job);
+}
+
+#[test]
+fn panicking_heavy_compile_unblocks_waiters_and_releases_admission_slot() {
+    let _guard = lock();
+    let panicking = jobs::start(
+        Request {
+            key: (0x3101, None),
+            device: 6,
+            stage: "graphics",
+            digest: [2; 32],
+            heavy: true,
+        },
+        || -> GpuResult<()> {
+            panic!("synthetic compile panic");
+        },
+    )
+    .expect("compile thread");
+    let res = panicking.wait(&interval(3_100_000));
+    assert_eq!(
+        res,
+        Waited::Ready(Err(GpuError::InvalidArgument(
+            "pipeline materialization panicked"
+        )))
+    );
+    // Admission slot was released on unwind: a follow-up heavy compile runs immediately.
+    let (next, held) = held_job(0x3102, 6, true);
+    held.entered.recv_timeout(SOON).expect("next heavy ran");
+    held.release.send(()).unwrap();
+    drain(6);
+    assert_eq!(next.result(), Some(Ok(())));
+}
+
+#[test]
+fn two_waiters_on_one_job_report_first_left_only_once() {
+    let _guard = lock();
+    let (job, held) = held_job(0x3201, 7, false);
+    let short = Interval {
+        limit: Duration::from_millis(80),
+        ceiling: Duration::from_secs(2),
+        ..interval(3_200_000)
+    };
+    let (first_a, first_b) = std::thread::scope(|scope| {
+        let j1 = Arc::clone(&job);
+        let j2 = Arc::clone(&job);
+        let a = scope.spawn(move || j1.wait(&short));
+        let b = scope.spawn(move || j2.wait(&short));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    let firsts = usize::from(first_a == Waited::Left { first: true })
+        + usize::from(first_b == Waited::Left { first: true });
+    assert_eq!(firsts, 1, "a={first_a:?} b={first_b:?}");
+    held.release.send(()).unwrap();
+    drain(7);
+    assert_eq!(job.wait(&short), Waited::Ready(Ok(())));
+}
+
+#[test]
+fn session_revoke_cancels_queued_heavy_job_without_running_compile() {
+    let _guard = lock();
+    // Fill all 4 test-cap heavy slots so the 5th job queues in `admission::enter`.
+    let mut blockers = Vec::new();
+    for i in 0..4 {
+        let (job, held) = held_job(0x3300 + i, 8, true);
+        held.entered.recv_timeout(SOON).expect("blocker entered");
+        blockers.push((job, held));
+    }
+    let revoked = Arc::new(AtomicBool::new(false));
+    let check_revoked = Arc::clone(&revoked);
+    let ran = Arc::new(AtomicUsize::new(0));
+    let ran_clone = Arc::clone(&ran);
+    let dropped_capture = Arc::new(AtomicBool::new(false));
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let capture = DropFlag(Arc::clone(&dropped_capture));
+    let queued = jobs::start_with_revoke_check(
+        Request {
+            key: (0x3310, None),
+            device: 9,
+            stage: "compute",
+            digest: [3; 32],
+            heavy: true,
+        },
+        move || -> GpuResult<()> {
+            let _keep = capture;
+            ran_clone.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        },
+        Some(Box::new(move || check_revoked.load(Ordering::Acquire))),
+    )
+    .expect("queued thread");
+
+    // Revoke session 9 while device 8's blockers still hold every heavy slot.
+    revoked.store(true, Ordering::Release);
+    note_session_revoked();
+    let deadline = Instant::now() + SOON;
+    while queued.result().is_none() {
+        assert!(Instant::now() < deadline, "queued job did not cancel");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(queued.result(), Some(Err(GpuError::DeviceLost)));
+    assert_eq!(ran.load(Ordering::SeqCst), 0, "compile must not have run");
+    assert!(
+        dropped_capture.load(Ordering::Acquire),
+        "compile captures must drop before waiters wake"
+    );
+
+    for (_, held) in &blockers {
+        held.release.send(()).unwrap();
+    }
+    drain(8);
+    drain(9);
+}
+
+fn writes(ranges: &[(u64, u64)]) -> Writes {
+    Writes {
+        ranges: ranges.to_vec(),
+        unknown: false,
+    }
+}
+
+#[test]
+fn what_a_left_out_dispatch_may_have_written_blocks_reads_until_it_runs() {
+    let _guard = lock();
+    stale::clear_all();
+    stale::mark(0x11, 10, &writes(&[(0x1000, 0x100)]));
+    stale::mark(0x11, 10, &writes(&[(0x4000, 0x10)]));
+    assert!(stale::blocks(0x10f0, 4, 0) && stale::blocks(0x4000, 4, 0));
+    assert!(!stale::blocks(0x1100, 0x100, 0) && !stale::blocks(0x3ff0, 0x10, 0));
+    assert!(
+        stale::blocks(0, 4, 0),
+        "no address, so it may be any of them"
+    );
+    // A known range stays stale after the compile, until the dispatch runs.
+    stale::compiled(0x11, true);
+    assert!(stale::blocks(0x1000, 4, 100));
+    stale::ran(0x11);
+    assert!(!stale::any());
+}
+
+#[test]
+fn unknown_writes_block_every_read_and_are_forgotten_in_time() {
+    let _guard = lock();
+    stale::clear_all();
+    let unknown = Writes {
+        ranges: Vec::new(),
+        unknown: true,
+    };
+    stale::mark(0x12, 11, &unknown);
+    assert!(stale::blocks(0x9999, 4, 0));
+    // However many presents pass while it compiles.
+    assert!(stale::blocks(0x9999, 4, 1000));
+    stale::compiled(0x12, true);
+    assert!(stale::blocks(0x9999, 4, 1000));
+    assert!(stale::blocks(0x9999, 4, 1000 + UNKNOWN_KEPT_PRESENTS - 1));
+    assert!(!stale::blocks(0x9999, 4, 1000 + UNKNOWN_KEPT_PRESENTS));
+    assert!(!stale::any());
+    // A pipeline that cannot be made is left out for good and blocks nothing, as ever.
+    stale::mark(0x13, 11, &unknown);
+    stale::compiled(0x13, false);
+    assert!(!stale::any());
+}

@@ -255,6 +255,18 @@ pub struct MeshPipelineTemplate {
 }
 
 impl MeshPipelineTemplate {
+    /// Whether the pipeline is there or cannot be made: asking for it then compiles nothing.
+    pub(crate) fn is_settled(&self) -> bool {
+        self.flight.get(&()).is_some()
+            || self.flight.failed(&()).is_some()
+            || self.resolve_flight.failed(&()).is_some()
+    }
+
+    /// Bytes of guest bytecode, and the digest that names the pipeline in the log.
+    pub(crate) fn size_and_digest(&self) -> (u32, [u8; 32]) {
+        (self.raw_bytecode_bytes, self.ms_raw_digest)
+    }
+
     /// Create an unmaterialized, born-resolved template from post-translation host-creation
     /// inputs (synthetic callers and tests; the guest `Create*` path uses `Self::new_pending`).
     #[must_use]
@@ -938,6 +950,18 @@ pub struct ComputePipelineTemplate {
 }
 
 impl ComputePipelineTemplate {
+    /// Whether the pipeline is there or cannot be made: asking for it then compiles nothing.
+    pub(crate) fn is_settled(&self) -> bool {
+        self.flight.get(&()).is_some()
+            || self.flight.failed(&()).is_some()
+            || self.resolve_flight.failed(&()).is_some()
+    }
+
+    /// Bytes of guest bytecode, and the digest that names the pipeline in the log.
+    pub(crate) fn size_and_digest(&self) -> (u32, [u8; 32]) {
+        (self.raw_bytecode_bytes, self.cs_raw_digest)
+    }
+
     /// Create an unmaterialized, born-resolved template from post-translation host-creation
     /// inputs (synthetic callers and tests; the guest `Create*` path uses
     /// `Self::new_pending`).

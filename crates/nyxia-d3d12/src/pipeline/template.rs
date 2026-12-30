@@ -430,6 +430,18 @@ const FAILED_STAGE_VERTEX: u8 = 1;
 const FAILED_STAGE_PIXEL: u8 = 2;
 
 impl GraphicsPipelineTemplate {
+    /// Whether the `topology` variant is there or cannot be made: asking then compiles nothing.
+    pub(crate) fn is_settled(&self, topology: PrimitiveTopology) -> bool {
+        self.variants.flights.get(&topology).is_some()
+            || self.variants.flights.failed(&topology).is_some()
+            || self.resolve_flight.failed(&()).is_some()
+    }
+
+    /// Bytes of guest bytecode, and the digest that names the pipeline in the log.
+    pub(crate) fn size_and_digest(&self) -> (u32, [u8; 32]) {
+        (self.raw_bytecode_bytes, self.vs_raw_digest)
+    }
+
     /// Create an unmaterialized, born-resolved template from post-translation host-creation
     /// inputs (synthetic callers and tests; the guest `Create*` path uses `Self::new_pending`).
     #[must_use]

@@ -3,6 +3,8 @@
 use super::epoch_pin::EpochForLookup;
 use super::recording::BoundGraphicsPso;
 use super::recording::SkippedCall;
+use super::recording::{HeldPso, PendingCompute};
+use crate::com::ComPtr;
 use crate::heap::CpuDescriptorSlot;
 use crate::pipeline::{ID3D12PipelineState, PipelineKind};
 use crate::resource::DirtyState;
@@ -879,6 +881,7 @@ pub(super) unsafe fn cmd_dispatch_inner(
         crate::trace::trace_cmdlist_dispatch_rejected("null_this");
         return;
     };
+    super::recording::wait_for_compute(this, obj);
     let mut rec = obj
         .state
         .recording
@@ -1347,6 +1350,7 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
     let mut prepared_gfx = None;
     let mut prepared_mesh = None;
     let mut prepared_compute = None;
+    let mut compiling = None;
     match &pso.state.kind {
         PipelineKind::Graphics(tmpl) => {
             let wanted_topo = {
@@ -1360,7 +1364,8 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
                 }
                 rec.topology.unwrap_or(tmpl.base_topology)
             };
-            prepared_gfx = Some(tmpl.get_or_create_owned(
+            prepared_gfx = Some(crate::pipeline_wait::variant_owned(
+                tmpl,
                 &obj.state.host,
                 &obj.state.deferred_host_handle_reaper,
                 wanted_topo,
@@ -1370,17 +1375,31 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             if is_recording_closed(obj) {
                 return;
             }
-            prepared_mesh = Some(
-                mesh.get_or_create_owned(&obj.state.host, &obj.state.deferred_host_handle_reaper),
-            );
+            prepared_mesh = Some(crate::pipeline_wait::mesh(
+                mesh,
+                &obj.state.host,
+                &obj.state.deferred_host_handle_reaper,
+            ));
         }
         PipelineKind::Compute(tmpl) => {
             if is_recording_closed(obj) {
                 return;
             }
-            prepared_compute = Some(
-                tmpl.get_or_create_owned(&obj.state.host, &obj.state.deferred_host_handle_reaper),
+            let (prepared, job) = crate::pipeline_wait::compute(
+                tmpl,
+                &obj.state.host,
+                &obj.state.deferred_host_handle_reaper,
             );
+            prepared_compute = Some(prepared);
+            compiling = job.and_then(|job| {
+                // SAFETY: `pso_ptr` is the live pipeline state of this call.
+                let pso = unsafe { ComPtr::from_raw_addref(pso_ptr.cast()) }?;
+                Some(PendingCompute {
+                    pso: HeldPso(pso),
+                    template: Arc::clone(tmpl),
+                    job,
+                })
+            });
         }
         PipelineKind::Unavailable(_) => {}
     }
@@ -1391,6 +1410,15 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
         .unwrap_or_else(|p| p.into_inner());
     if !rec.closed {
         rec.note_bound_identity(&pso.state);
+        let compute = matches!(
+            &pso.state.kind,
+            PipelineKind::Compute(_)
+                | PipelineKind::Unavailable(crate::pipeline::UnavailablePsoInfo {
+                    stage: PsoTraceStage::Compute,
+                    ..
+                })
+        );
+        rec.note_compiling(compute, compiling);
     }
     match &pso.state.kind {
         PipelineKind::Compute(tmpl) => {

@@ -3,6 +3,7 @@ mod copy_clear_binding_tests;
 mod direct_mesh_tests;
 pub(crate) mod indirect_tests;
 mod null_root_view_tests;
+mod pipeline_wait_tests;
 mod pointer_validation_tests;
 mod quiet_exit_tests;
 mod rebar_tests;

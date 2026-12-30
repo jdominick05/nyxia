@@ -767,7 +767,7 @@ impl Recording {
                 // materializing leader never takes any recording lock, so this wait cannot
                 // deadlock. Base variants are already materialized at `SetPipelineState` (outside
                 // the recording lock); only topology-override variants can compile here.
-                match tmpl.get_or_create(host, wanted_topo) {
+                match crate::pipeline_wait::variant(tmpl, host, wanted_topo) {
                     Ok(pipe_id) => {
                         tmpl.note_bound();
                         if let Some(meta) = tmpl.resolved_meta() {
@@ -853,7 +853,7 @@ impl Recording {
         stage: PsoTraceStage,
         err: GpuError,
     ) {
-        if self.is_xbox {
+        if self.is_xbox || err == crate::pipeline_wait::COMPILING {
             self.apply_unavailable_pso(UnavailablePsoInfo {
                 stage,
                 ordinal: None,
@@ -876,7 +876,7 @@ impl Recording {
 
     /// Xbox-origin counterpart of [Self::fail_deferred_graphics_bind] for compute.
     pub(in crate::cmdlist) fn fail_deferred_compute_bind(&mut self, err: GpuError) {
-        if self.is_xbox {
+        if self.is_xbox || err == crate::pipeline_wait::COMPILING {
             self.apply_unavailable_pso(UnavailablePsoInfo {
                 stage: PsoTraceStage::Compute,
                 ordinal: None,
@@ -1278,6 +1278,7 @@ impl Recording {
         self.unavailable_graphics_pso = None;
         self.skips.compute = None;
         self.skips.graphics = None;
+        self.skips.pending_compute = None;
         self.bound_graphics_variant = None;
         self.topology = None;
         self.raw_topology = 0;

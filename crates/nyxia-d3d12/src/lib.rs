@@ -54,6 +54,8 @@ pub(crate) mod pipeline_flight;
 pub mod pipeline_lead_time;
 pub(crate) mod pipeline_prewarm;
 pub mod pipeline_usage;
+mod pipeline_wait;
+pub use pipeline_wait::{PIPELINE_WAIT_ENV, PipelineWaitSnapshot, pipeline_wait_snapshot};
 mod placement;
 pub mod query_heap;
 pub mod queue;

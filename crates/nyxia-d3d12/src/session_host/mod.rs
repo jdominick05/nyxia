@@ -214,6 +214,7 @@ impl SessionHostGpu {
         let Some(inner) = self.host.revoke() else {
             return false;
         };
+        crate::pipeline_wait::note_session_revoked();
         if quiesce {
             let _ = inner.wait_idle();
             if let Some(timer) = self.gpu_timer.get() {
@@ -253,6 +254,7 @@ impl SessionHostGpu {
         let Some(inner) = self.host.revoke() else {
             return false;
         };
+        crate::pipeline_wait::note_session_revoked();
         if quiesce {
             let _ = inner.wait_idle();
             if let Some(timer) = self.gpu_timer.get() {

@@ -504,6 +504,19 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
         _ => {}
     }
 
+    if super::recording::before_indirect(
+        this,
+        obj,
+        matches!(terminal, IndirectArgumentDesc::Dispatch)
+            || is_xbox_ext_compute_dispatch(terminal),
+        [
+            Some((arg_inner, argument_buffer_offset, required_span)),
+            count_info.map(|(count, _)| (&**count, count_buffer_offset, 4)),
+        ],
+    ) {
+        return;
+    }
+
     // 9. Flush pending CPU shadow / `GuestVaSync` writes on argument & count buffers before recording.
     if let Err(e) = arg_inner.flush_upload_if_mapped() {
         reject_indirect(

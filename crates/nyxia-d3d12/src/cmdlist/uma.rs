@@ -414,7 +414,7 @@ impl BufferAddressRegistry {
     /// - `NotAliased` / `NonContiguousOrUnmapped`: resolve against `address` directly (matching
     ///   static entries or transient-pinned `GuestVaSync` fallback buffers).
     #[inline]
-    fn translate_lookup_va(&self, address: u64, min_span: u64) -> u64 {
+    pub(crate) fn translate_lookup_va(&self, address: u64, min_span: u64) -> u64 {
         if address == 0 {
             return 0;
         }
