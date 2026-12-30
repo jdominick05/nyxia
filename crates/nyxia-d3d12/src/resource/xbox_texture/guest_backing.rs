@@ -41,7 +41,10 @@ use crate::types::{
 /// not a number of scans: one frame can hold hundreds of submissions, and each one scans.
 pub(crate) const SPARE_IDLE: Duration = Duration::from_secs(2);
 
+mod arriving;
 mod dirty_check;
+
+pub(crate) use arriving::arriving_counts;
 
 const FIRST_UPLOAD_NONE: u8 = 0;
 /// On the list; the guest content has not been read yet.
@@ -99,8 +102,9 @@ pub(in super::super) struct PreparedSubresourceSnapshot {
     pub(super) sub_idx: usize,
     pub(super) detiled: Vec<u8>,
     pub(super) raw_tiled: RawTiledCapture,
-    /// Hash of the guest bytes this snapshot was detiled from, when the texture keeps no baseline.
-    pub(super) content_hash: Option<blake3::Hash>,
+    /// Hash of the guest bytes this snapshot was detiled from, and how many they were, when the
+    /// texture keeps no baseline.
+    pub(super) content_hash: arriving::SentContent,
 }
 
 pub(in super::super) struct XboxTextureUploadState {
@@ -112,7 +116,7 @@ pub(in super::super) struct XboxTextureUploadState {
     pub(in super::super) pending_unpopulated: Vec<usize>,
     /// Per subresource, the hash of the guest bytes last uploaded. Only for a tiled texture that
     /// keeps no baseline; empty otherwise.
-    uploaded_hashes: Vec<Option<blake3::Hash>>,
+    uploaded_hashes: Vec<arriving::SentContent>,
 }
 
 impl Default for XboxTextureUploadState {
@@ -171,6 +175,8 @@ pub(crate) struct XboxTextureGuestBacking {
     upload_count: AtomicU32,
     clean_submit_streak: AtomicU32,
     has_pending: AtomicBool,
+    may_wait: AtomicBool,
+    watch: OnceLock<super::super::upload_watch::Watch>,
     tracker_binding: OnceLock<Arc<TrackerBinding>>,
     destroyed: AtomicBool,
     /// Coordinates [`super::TextureUploadBatch`] recording/submission against
@@ -250,6 +256,8 @@ impl XboxTextureGuestBacking {
             upload_count: AtomicU32::new(0),
             clean_submit_streak: AtomicU32::new(0),
             has_pending: AtomicBool::new(false),
+            may_wait: AtomicBool::new(false),
+            watch: OnceLock::new(),
             tracker_binding: OnceLock::new(),
             destroyed: AtomicBool::new(false),
             batch_gate: (Mutex::new(BatchGateState::default()), Condvar::new()),
@@ -923,7 +931,9 @@ impl XboxTextureGuestBacking {
                 .map(|range| guest_bytes[range].to_vec());
             return PreparedSubresourceSnapshot {
                 sub_idx,
-                content_hash: copy.as_deref().map(blake3::hash),
+                content_hash: copy
+                    .as_deref()
+                    .map(|bytes| (blake3::hash(bytes), bytes.len())),
                 detiled: match copy.as_deref() {
                     Some(bytes) => self.detile_tiled_subresource(bytes, sub_idx, true),
                     None => self.detile_tiled_subresource(guest_bytes, sub_idx, false),
@@ -1030,6 +1040,9 @@ impl XboxTextureGuestBacking {
             return has_nonzero.then(|| ((0..sub_count).collect(), None));
         }
 
+        if track_pending_if_zero {
+            self.may_wait.store(true, Ordering::Release);
+        }
         let Some((readable_len, pin)) = self.pin_readable_guest_len() else {
             if track_pending_if_zero && sub_count > 0 {
                 let marked = {
@@ -1445,17 +1458,14 @@ impl XboxTextureGuestBacking {
                 }
             }
         }
+        let sent: Vec<_> = snapshots
+            .iter()
+            .map(|snap| (snap.sub_idx, snap.content_hash))
+            .collect();
+        let look_again = self.note_sent(&mut st, valid_subs, &sent);
         let total_guest_bytes = self.commit_baselines_locked(&mut st, valid_subs, snapshots);
         if overtaken {
             st.uploaded_hashes = Vec::new();
-        }
-        let mut pending_emptied = false;
-        if !st.pending_unpopulated.is_empty() {
-            st.pending_unpopulated
-                .retain(|idx| valid_subs.binary_search(idx).is_err());
-            let still_pending = !is_destroyed && !st.pending_unpopulated.is_empty();
-            self.has_pending.store(still_pending, Ordering::Release);
-            pending_emptied = !is_destroyed && !still_pending;
         }
         let mut promoted_from_cold = false;
         if total_guest_bytes > 0 {
@@ -1464,7 +1474,7 @@ impl XboxTextureGuestBacking {
             self.record_completed_upload();
         }
         drop(st);
-        if !is_destroyed && (pending_emptied || promoted_from_cold) {
+        if look_again || (!is_destroyed && promoted_from_cold) {
             self.notify_tracker_reclassify();
         }
         total_guest_bytes
@@ -1736,6 +1746,11 @@ impl XboxTextureGuestBacking {
             }
         }
 
+        let sent: Vec<_> = snapshots
+            .iter()
+            .map(|snap| (snap.sub_idx, snap.content_hash))
+            .collect();
+        let look_again = self.note_sent(&mut st, &valid_subs, &sent);
         let total_guest_bytes = if in_place_linear {
             let mut sum = 0u64;
             for plan in &plans {
@@ -1746,14 +1761,6 @@ impl XboxTextureGuestBacking {
         } else {
             self.commit_baselines_locked(&mut st, &valid_subs, snapshots)
         };
-        let mut pending_emptied = false;
-        if !st.pending_unpopulated.is_empty() {
-            st.pending_unpopulated
-                .retain(|idx| valid_subs.binary_search(idx).is_err());
-            let still_pending = !st.pending_unpopulated.is_empty();
-            self.has_pending.store(still_pending, Ordering::Release);
-            pending_emptied = !still_pending;
-        }
         let mut promoted_from_cold = false;
         if total_guest_bytes > 0 {
             let prev_streak = self.record_dirty_upload();
@@ -1761,7 +1768,7 @@ impl XboxTextureGuestBacking {
             self.record_completed_upload();
         }
         drop(st);
-        if pending_emptied || promoted_from_cold {
+        if look_again || promoted_from_cold {
             self.notify_tracker_reclassify();
         }
 
@@ -1810,6 +1817,7 @@ impl XboxTextureGuestBacking {
                 .filter(|&idx| {
                     idx < self.layout.subresources.len()
                         && self.subresource_has_nonzero(guest_bytes, idx)
+                        && self.holds_unsent(&st, idx, guest_bytes)
                 })
                 .collect()
         };
@@ -2015,12 +2023,15 @@ impl XboxTextureGuestBacking {
         let (mut hashed, mut skipped, mut skipped_bytes) = (0u64, 0u64, 0u64);
         let subs: Vec<usize> = (0..self.layout.subresources.len())
             .filter(|&idx| {
+                if self.given_back(&st, idx, readable_len) {
+                    return false;
+                }
                 if !capture_raw
                     && let Some(Some(uploaded)) = st.uploaded_hashes.get(idx)
                     && let Some(range) = self.tiled_covering_byte_range(idx, readable_len)
                 {
                     hashed += range.len() as u64;
-                    if blake3::hash(&guest_bytes[range]) == *uploaded {
+                    if blake3::hash(&guest_bytes[range]) == uploaded.0 {
                         skipped += 1;
                         skipped_bytes += self.layout.subresources[idx].logical_size as u64;
                         return false;
@@ -2193,6 +2204,7 @@ impl XboxTextureGuestBacking {
                 .filter(|&idx| {
                     idx < self.layout.subresources.len()
                         && self.subresource_has_nonzero(guest_bytes, idx)
+                        && self.holds_unsent(&st, idx, guest_bytes)
                 })
                 .collect()
         };

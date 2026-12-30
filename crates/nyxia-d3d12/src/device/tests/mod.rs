@@ -251,6 +251,7 @@ macro_rules! forward_hostgpu_rest {
     };
 }
 
+mod arriving_levels;
 mod cold_compute_prewarm;
 mod heapless_submit;
 mod inline_srv_upload;

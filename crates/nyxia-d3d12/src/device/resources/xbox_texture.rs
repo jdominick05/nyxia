@@ -341,6 +341,18 @@ impl InlineTextureCache {
     /// its views and of the retired textures, which are not listed.
     /// `views_in_slots` must have been gathered before the call, so only the cache lock is held
     /// here; `out` is reserved outside it.
+    /// The backing of the one texture of the cache.
+    #[cfg(test)]
+    pub(crate) fn only_backing(&self) -> Arc<XboxTextureGuestBacking> {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(inner.entries.len(), 1);
+        let backing = inner
+            .entries
+            .values()
+            .find_map(|cached| cached.backing.clone());
+        backing.expect("backed")
+    }
+
     pub(crate) fn collect_ledger_entries(
         &self,
         views_in_slots: &HashSet<TextureViewId>,

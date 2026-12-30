@@ -81,13 +81,15 @@ impl XboxTextureGuestBacking {
                 && let Some(range) = self.tiled_covering_byte_range(i, readable_len)
             {
                 hashed += range.len() as u64;
-                if blake3::hash(&guest_bytes[range]) == *uploaded {
+                if blake3::hash(&guest_bytes[range]) == uploaded.0 {
                     skipped += 1;
                     skipped_bytes += sub.logical_size as u64;
                     continue;
                 }
             }
-            if self.subresource_has_nonzero(guest_bytes, i) {
+            if !self.given_back(&st, i, readable_len)
+                && self.subresource_has_nonzero(guest_bytes, i)
+            {
                 // The upload hashes again and counts it.
                 return true;
             }

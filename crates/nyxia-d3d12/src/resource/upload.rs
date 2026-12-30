@@ -16,6 +16,7 @@ use super::upload_buckets::{
     UploadBuckets, UploadWalkStats, classify_inline, classify_placed,
 };
 use super::upload_pool::UploadPreparePool;
+use super::upload_watch::{Sends, Turns};
 use super::xbox_texture::{
     BATCH_STAGING_CHUNK_BYTES, PreparedTextureUpload, TextureUploadBatch, XboxTextureGuestBacking,
     XboxTextureStagingReaper,
@@ -1016,6 +1017,10 @@ pub struct UploadTracker {
     /// Held while the queued comparisons upload, so that no submission passes them, and while a
     /// reference decides between comparing now and queueing.
     recheck_order: Mutex<()>,
+    /// The textures compared with what was sent of them, turn by turn.
+    watched: Mutex<Turns<Weak<XboxTextureGuestBacking>>>,
+    /// Those of them that joined or were sent since the last pass.
+    sends: Sends,
     /// New inline textures whose content the next batch reads and uploads.
     first_uploads: Mutex<FirstUploads>,
     /// Stops the next queueing between the mark and the list until the test lets it go.
@@ -1056,6 +1061,8 @@ impl UploadTracker {
             submission_window: AtomicU64::new(0),
             rechecks: Mutex::default(),
             recheck_order: Mutex::default(),
+            watched: Mutex::default(),
+            sends: Sends::default(),
             first_uploads: Mutex::default(),
             #[cfg(test)]
             first_upload_gap: Mutex::default(),
@@ -1107,6 +1114,8 @@ impl UploadTracker {
             submission_window: AtomicU64::new(0),
             rechecks: Mutex::default(),
             recheck_order: Mutex::default(),
+            watched: Mutex::default(),
+            sends: Sends::default(),
             first_uploads: Mutex::default(),
             #[cfg(test)]
             first_upload_gap: Mutex::default(),
@@ -1338,6 +1347,9 @@ impl UploadTracker {
     /// unmapped shadow Upload buffers and static non-pending placed textures enter the dormant
     /// bucket until woken by an event (`Map`, new pending content, or destroy).
     pub fn register(&self, res: &Arc<ResourceInner>) {
+        if let Some(backing) = res.xbox_texture_backing.as_ref() {
+            self.watch(backing);
+        }
         let Some(initial_bucket) = classify_placed(res) else {
             return;
         };
@@ -1383,6 +1395,7 @@ impl UploadTracker {
         host: &Arc<dyn HostGpu>,
         backing: &Arc<XboxTextureGuestBacking>,
     ) {
+        self.watch(backing);
         let Some(initial_bucket) = classify_inline(backing) else {
             return;
         };
@@ -1454,6 +1467,61 @@ impl UploadTracker {
             .saturating_add(upload.backing.estimated_prepare_bytes());
         list.entries.push(upload);
         list.entries.len() >= FIRST_UPLOAD_BATCH_TEXTURES || list.bytes >= BATCH_STAGING_CHUNK_BYTES
+    }
+
+    /// Have `backing` compared again in turn from now on, if it is one that waits for levels.
+    fn watch(&self, backing: &Arc<XboxTextureGuestBacking>) {
+        backing.start_watch(&self.sends);
+    }
+
+    /// Move every watched texture to the long queue, as if its last send were long ago.
+    #[cfg(test)]
+    pub(crate) fn expire_turns(&self) {
+        self.watched
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .expire_all();
+    }
+
+    /// How many textures wait in the short queue and in the long one.
+    #[cfg(test)]
+    pub(crate) fn turn_queues(&self) -> (usize, usize) {
+        self.watched
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .lengths()
+    }
+
+    /// List the watched textures whose turn finds something new.
+    fn take_turns(&self) {
+        // A pass another queue is making does for this one.
+        let Ok(mut watched) = self.watched.try_lock() else {
+            return;
+        };
+        let _cost = crate::frame_cost::scope(crate::frame_cost::Category::TexturePinScan);
+        let now = Instant::now();
+        let sent = std::mem::take(&mut *self.sends.lock().unwrap_or_else(|p| p.into_inner()));
+        for (texture, state) in sent {
+            watched.add(texture, state, now);
+        }
+        let mut changed = Vec::new();
+        watched.pass(now, |weak| {
+            let backing = weak.upgrade()?;
+            if backing.first_upload_queued() || backing.first_upload_running() {
+                return Some((0, false));
+            }
+            let sent = backing.take_send();
+            let (bytes, found) = backing.compare_with_sent()?;
+            if found {
+                changed.push(backing);
+            }
+            Some((bytes, found || sent))
+        });
+        drop(watched);
+        for backing in changed {
+            // The caller flushes the list next.
+            let _ = self.list_upload(Self::late_upload(&backing));
+        }
     }
 
     fn late_upload(backing: &Arc<XboxTextureGuestBacking>) -> FirstUpload {
@@ -1550,6 +1618,10 @@ impl UploadTracker {
         for entry in list.entries {
             let backing = &entry.backing;
             backing.first_upload_done();
+            self.watch(backing);
+            if entry.late && backing.may_wait() && backing.has_pending_unpopulated() {
+                self.register_inline_xbox_texture(host, backing);
+            }
             if entry.non_writable
                 && !backing.is_destroyed()
                 && (entry.linear
@@ -1693,6 +1765,7 @@ impl UploadTracker {
         }
         // First the comparisons put off, which may add to the list.
         self.run_rechecks();
+        self.take_turns();
         if let Some(host) = tracker_host.as_ref() {
             self.flush_first_uploads(host);
         }

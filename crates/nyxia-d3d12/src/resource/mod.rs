@@ -8,6 +8,7 @@ mod reaper;
 mod upload;
 mod upload_buckets;
 mod upload_pool;
+mod upload_watch;
 pub(crate) use upload_pool::UploadPreparePool;
 mod vtable;
 mod xbox_texture;
@@ -83,6 +84,7 @@ pub(crate) use upload::{
 use upload::{ShadowBacking, ShadowBuffer, merge_spans, union_range};
 pub(crate) use upload_buckets::TrackerBinding;
 pub use upload_buckets::{UploadBucketCounts, UploadWalkStats};
+pub use upload_watch::{ArrivingLevelCounters, snapshot_arriving_levels};
 pub use vtable::{
     ID3D12Resource, ID3D12ResourceVtbl, ResourceState, new_reserved_resource, new_resource,
 };
