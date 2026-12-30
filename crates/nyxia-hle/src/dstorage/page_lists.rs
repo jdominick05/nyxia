@@ -102,6 +102,26 @@ struct List {
     io_len: usize,
 }
 
+impl List {
+    /// Entry indices in a copy of this list that the request reads or writes.
+    fn touched(&self, copy_len: usize) -> std::ops::Range<usize> {
+        if self.io_len == 0 {
+            return 0..0;
+        }
+        let start = self.page_offset / XMEM_PAGE_SIZE_DEFAULT;
+        let end = self
+            .page_offset
+            .saturating_add(self.io_len)
+            .div_ceil(XMEM_PAGE_SIZE_DEFAULT);
+        start.min(copy_len)..end.min(copy_len)
+    }
+
+    /// The slice of `copy` that the request reads or writes.
+    fn touched_slice<'a>(&self, copy: &'a [u64]) -> &'a [u64] {
+        &copy[self.touched(copy.len())]
+    }
+}
+
 /// The lists of a request that can still take other numbers, destination then source.
 fn lists(queued: &QueuedRequestXbox) -> (Option<List>, Option<List>) {
     let opts = queued.req.options;
@@ -153,8 +173,8 @@ fn lists(queued: &QueuedRequestXbox) -> (Option<List>, Option<List>) {
 /// lists that start inside one another, meet at the entries they have in common.
 type LaterEntries = HashMap<usize, (u64, bool)>;
 
-/// Whether an entry of `list` was refilled after `copy` was taken from it, seen from the later
-/// requests.
+/// Whether an entry that `list` touches was refilled after `copy` was taken from it, seen from
+/// the later requests.
 fn refilled(later: &mut LaterEntries, list: Option<List>, copy: Option<&[u64]>) -> bool {
     let (Some(list), Some(copy)) = (list, copy) else {
         return false;
@@ -162,8 +182,9 @@ fn refilled(later: &mut LaterEntries, list: Option<List>, copy: Option<&[u64]>) 
     if list.address.is_null() {
         return false;
     }
+    let touched = list.touched(copy.len());
     let mut any = false;
-    for (i, &number) in copy.iter().enumerate() {
+    for (i, &number) in (touched.start..).zip(&copy[touched]) {
         let entry = list.address.wrapping_add(i) as usize;
         let was = later
             .get(&entry)
@@ -199,22 +220,42 @@ const UNTRACKED_IS_CHECKED: bool = cfg!(any(
     target_os = "linux"
 ));
 
-/// The numbers at `list` as they stand, or `None` when the memory is gone or cannot be read.
+/// What reading a request's page list at `Submit` found.
+enum ReadOutcome {
+    /// The list was read as it stands now, keeping its full `byte_len` length.
+    Read(Vec<u64>),
+    /// The list's memory was gone, inaccessible, or had an invalid span.
+    Unreadable,
+    /// The list was not read because untracked memory is not checked on this target.
+    Skipped,
+}
+
+/// Read the numbers at `list` as they stand, keeping the copy's full `byte_len` length.
 ///
 /// The caller may have given the list up after enqueue. So with a usable copy at hand, memory that
 /// nothing vouches for is not read.
-fn read(list: &List, copy_usable: bool) -> Option<Vec<u64>> {
-    let offset = u16::try_from(list.page_offset).ok()?;
-    let pages = list
+fn read(list: &List, copy_usable: bool, untracked_is_checked: bool) -> ReadOutcome {
+    let Ok(offset) = u16::try_from(list.page_offset) else {
+        return ReadOutcome::Unreadable;
+    };
+    let Some(bytes) = list
         .page_offset
-        .checked_add(list.byte_len)?
-        .div_ceil(XMEM_PAGE_SIZE_DEFAULT);
-    let bytes = pages.checked_mul(std::mem::size_of::<usize>())?;
-    let pin = pin_virtual_buffer(list.address as usize, bytes, false).ok()?;
-    if pin.is_none() && copy_usable && !UNTRACKED_IS_CHECKED && KernelContext::current().is_some() {
-        return None;
+        .checked_add(list.byte_len)
+        .map(|span| span.div_ceil(XMEM_PAGE_SIZE_DEFAULT))
+        .and_then(|pages| pages.checked_mul(std::mem::size_of::<usize>()))
+    else {
+        return ReadOutcome::Unreadable;
+    };
+    let Ok(pin) = pin_virtual_buffer(list.address as usize, bytes, false) else {
+        return ReadOutcome::Unreadable;
+    };
+    if pin.is_none() && copy_usable && !untracked_is_checked && KernelContext::current().is_some() {
+        return ReadOutcome::Skipped;
     }
-    snapshot_page_array(list.address, offset, list.byte_len).ok()
+    match snapshot_page_array(list.address, offset, list.byte_len) {
+        Ok(pages) => ReadOutcome::Read(pages),
+        Err(_) => ReadOutcome::Unreadable,
+    }
 }
 
 /// Which counters a list's role uses.
@@ -239,7 +280,13 @@ const SOURCE: Role = Role {
     kept_text: "for sources where the enqueue copy was kept",
 };
 
-fn take(list: Option<List>, copy: &mut Option<Vec<u64>>, shared: bool, role: &Role) {
+fn take(
+    list: Option<List>,
+    copy: &mut Option<Vec<u64>>,
+    shared: bool,
+    role: &Role,
+    untracked_is_checked: bool,
+) {
     let (Some(list), Some(old)) = (list, copy.as_deref()) else {
         return;
     };
@@ -255,24 +302,31 @@ fn take(list: Option<List>, copy: &mut Option<Vec<u64>>, shared: bool, role: &Ro
     let usable =
         |pages: &[u64]| validate_physical_pages(pages, list.page_offset, list.io_len).is_ok();
     let old_usable = usable(old);
-    let now = read(&list, old_usable);
-    if now.as_deref() == Some(old) {
+    let now = match read(&list, old_usable, untracked_is_checked) {
+        ReadOutcome::Read(now) => now,
+        ReadOutcome::Skipped => return,
+        ReadOutcome::Unreadable => {
+            count(role.kept_copy, role.kept_text);
+            return;
+        }
+    };
+    if list.touched_slice(&now) == list.touched_slice(old) {
         return;
     }
-    match now {
-        // A copy that cannot be used is never worth keeping: this is the list that the caller
-        // fills after enqueue, and a failure then names what the list holds.
-        Some(now) if !old_usable => *copy = Some(now),
-        Some(now) if usable(&now) => {
-            *copy = Some(now);
-            count(role.replaced, role.replaced_text);
-        }
-        _ => count(role.kept_copy, role.kept_text),
+    // A copy that cannot be used is never worth keeping: this is the list that the caller fills
+    // after enqueue, and a failure then names what the list holds.
+    if !old_usable {
+        *copy = Some(now);
+    } else if usable(&now) {
+        *copy = Some(now);
+        count(role.replaced, role.replaced_text);
+    } else {
+        count(role.kept_copy, role.kept_text);
     }
 }
 
 /// Settle the numbers of one request. After this, nothing reads the caller's lists for it.
-fn take_for(queued: &mut QueuedRequestXbox, shared: Shared) {
+fn take_for(queued: &mut QueuedRequestXbox, shared: Shared, untracked_is_checked: bool) {
     if queued.pages_refreshed {
         return;
     }
@@ -282,14 +336,26 @@ fn take_for(queued: &mut QueuedRequestXbox, shared: Shared) {
         &mut queued.dst_pages,
         shared.destination,
         &DESTINATION,
+        untracked_is_checked,
     );
-    take(source, &mut queued.src_pages, shared.source, &SOURCE);
+    take(
+        source,
+        &mut queued.src_pages,
+        shared.source,
+        &SOURCE,
+        untracked_is_checked,
+    );
     queued.pages_refreshed = true;
 }
 
 /// For a request that is carried out without having gone through `Submit`.
 pub(super) fn take_for_request(queued: &mut QueuedRequestXbox) {
-    take_for(queued, Shared::default());
+    take_for(queued, Shared::default(), UNTRACKED_IS_CHECKED);
+}
+
+#[cfg(test)]
+pub(super) fn take_for_request_without_untracked_check(queued: &mut QueuedRequestXbox) {
+    take_for(queued, Shared::default(), false);
 }
 
 /// Settle every request of a batch on the calling thread, before `Submit` returns, so that the
@@ -298,7 +364,7 @@ pub(super) fn take_at_submit(ops: &mut [QueuedOp]) {
     let shared = shared_lists(ops);
     for (op, shared) in ops.iter_mut().zip(shared) {
         if let QueuedOp::RequestXbox(queued) = op {
-            take_for(queued, shared);
+            take_for(queued, shared, UNTRACKED_IS_CHECKED);
         }
     }
 }
