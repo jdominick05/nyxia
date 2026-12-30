@@ -318,29 +318,17 @@ fn virtual_free_decommit_skips_uncommitted_and_preserves_guards() {
     assert_eq!(mem.decommit_calls(), 0);
 
     // Pinned-but-uncommitted range (injected pin entry) still fails before the fast path.
-    {
-        let mut guard = kernel
+    let synthetic_pin = {
+        let guard = kernel
             .virtual_memory
-            .write()
+            .read()
             .unwrap_or_else(|e| e.into_inner());
-        guard.pinned_ranges.push(PinnedRange {
-            id: u64::MAX,
-            start: base,
-            end: base + page,
-            writable: false,
-            import: false,
-        });
-    }
+        guard.insert_test_pin(base, base + page, false, false)
+    };
     assert!(!kernel.virtual_free(base, page, MEM_DECOMMIT));
     assert_eq!(get_last_error(), ERROR_INVALID_ADDRESS);
     assert_eq!(mem.decommit_calls(), 0);
-    {
-        let mut guard = kernel
-            .virtual_memory
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.pinned_ranges.retain(|pin| pin.id != u64::MAX);
-    }
+    drop(synthetic_pin);
 
     // Committed range still invokes host decommit and zeroes pages upon recommit.
     let p = base + page;
