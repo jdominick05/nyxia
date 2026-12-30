@@ -432,9 +432,30 @@ pub(in crate::device) unsafe fn parse_pipeline_state_stream(
                         out.ms = Some(bc);
                     }
                 }
-                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT
-                | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING
-                | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2
+                // An empty description switches the feature off, which is what the SDK's
+                // default stream holds.
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT => {
+                    // `D3D12_STREAM_OUTPUT_DESC`: `NumEntries` at 8, `NumStrides` at 24,
+                    // `RasterizedStream` at 28. A stream other than 0, or none, changes what
+                    // is rasterized also without any entry.
+                    let entries = std::ptr::read_unaligned(ptr.add(8).cast::<u32>());
+                    let strides = std::ptr::read_unaligned(ptr.add(24).cast::<u32>());
+                    let rasterized = std::ptr::read_unaligned(ptr.add(28).cast::<u32>());
+                    if entries != 0 || strides != 0 || rasterized != 0 {
+                        trace.note_first_unsupported("unsupported_subobject", subobject_type);
+                        out.saw_unsupported = true;
+                    }
+                }
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING => {
+                    // `D3D12_VIEW_INSTANCING_DESC`: `ViewInstanceCount` at 0, `Flags` at 16.
+                    let views = std::ptr::read_unaligned(ptr.cast::<u32>());
+                    let flags = std::ptr::read_unaligned(ptr.add(16).cast::<u32>());
+                    if views != 0 || flags != 0 {
+                        trace.note_first_unsupported("unsupported_subobject", subobject_type);
+                        out.saw_unsupported = true;
+                    }
+                }
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2
                 | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1
                 | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2
                 | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SERIALIZED_ROOT_SIGNATURE => {

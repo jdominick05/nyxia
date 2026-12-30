@@ -1429,6 +1429,12 @@ fn validation_and_error_matrix() {
             .push_subobject(
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
                 empty_rts,
+            )
+            // No stream output and no view instances, as the SDK's default stream states.
+            .push_subobject(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT, [0u64; 4])
+            .push_subobject(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING,
+                [0u64; 3],
             );
         let d_empty_stages = gfx_with_empty_stages.desc();
         let mut pso_empty_stages: *mut c_void = std::ptr::null_mut();
@@ -1453,14 +1459,32 @@ fn validation_and_error_matrix() {
         );
         expect_hr(ser_rs, E_NOTIMPL, "SERIALIZED_ROOT_SIGNATURE");
         let mut so = StreamBuilder::new();
-        so.push_subobject(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT, [0u64; 4]);
-        expect_hr(so, E_NOTIMPL, "STREAM_OUTPUT");
-        let mut vi = StreamBuilder::new();
-        vi.push_subobject(
-            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING,
-            [0u64; 3],
+        // One stream output entry.
+        so.push_subobject(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT,
+            [0u64, 1, 0, 0],
         );
-        expect_hr(vi, E_NOTIMPL, "VIEW_INSTANCING");
+        expect_hr(so, E_NOTIMPL, "STREAM_OUTPUT");
+        // One buffer stride; no rasterized stream (`D3D12_SO_NO_RASTERIZED_STREAM`).
+        for (name, payload) in [
+            ("STREAM_OUTPUT strides", [0u64, 0, 0, 1]),
+            (
+                "STREAM_OUTPUT rasterized",
+                [0, 0, 0, u64::from(u32::MAX) << 32],
+            ),
+        ] {
+            let mut so = StreamBuilder::new();
+            so.push_subobject(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT, payload);
+            expect_hr(so, E_NOTIMPL, name);
+        }
+        for (name, payload) in [
+            ("VIEW_INSTANCING", [1u64, 0, 0]),
+            ("VIEW_INSTANCING flags", [0, 0, 1]),
+        ] {
+            let mut vi = StreamBuilder::new();
+            vi.push_subobject(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING, payload);
+            expect_hr(vi, E_NOTIMPL, name);
+        }
         let mut ds2 = StreamBuilder::new();
         ds2.push_subobject(
             D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2,
@@ -2245,10 +2269,13 @@ fn a_hand_laid_graphics_description_creates_a_pipeline() {
         unsafe { com_release(pso) };
 
         let before = snapshot_gpu_execution_milestones();
-        // A domain, hull or geometry shader; a stream output entry; a strip cut value.
+        // A domain, hull or geometry shader; a stream output entry, stride or rasterized
+        // stream; a strip cut value.
         for (offset, value, expected) in [
             (48, 4, E_INVALIDARG),
             (96, 1, E_NOTIMPL),
+            (112, 1, E_NOTIMPL),
+            (116, u32::MAX, E_NOTIMPL),
             (568, 1, E_NOTIMPL),
             (568, 3, E_INVALIDARG),
         ] {
@@ -2274,6 +2301,6 @@ fn a_hand_laid_graphics_description_creates_a_pipeline() {
             assert!(out.is_null());
         }
         let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
-        assert!(delta.pso_stream_rejects >= 7, "every refusal is counted");
+        assert!(delta.pso_stream_rejects >= 9, "every refusal is counted");
     });
 }

@@ -460,7 +460,9 @@ fn unsupported_graphics_state(
             return Some(("unsupported_shader_stage", Some(subobject_type), E_NOTIMPL));
         }
     }
-    if d.stream_output.num_entries != 0 || d.stream_output.num_strides != 0 {
+    // A rasterized stream other than 0, or none, changes what is drawn also without entries.
+    let so = &d.stream_output;
+    if so.num_entries != 0 || so.num_strides != 0 || so.rasterized_stream != 0 {
         return Some((
             "unsupported_stream_output",
             Some(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT),
