@@ -527,10 +527,43 @@ fn clear_render_target_view_validates_rects_before_pass_end_and_preserves_null_z
         2
     );
 
-    // Valid regression 3: `NumRects > 0` with aligned valid rect performs full clear (documented
-    // divergence while host clear APIs take no rect list).
+    // Valid regression 3: `NumRects > 0` with an aligned partial rect clears only that rectangle
+    // via a render pass (`LoadOp::Clear`, `area: Some(...)`) without calling full-view
+    // `clear_render_target`.
     let _ = open_active_render_pass(&cl, &host_dyn, rt_view);
+    let passes_before = host
+        .ops_for(cmd)
+        .iter()
+        .filter(|&&op| op == "begin_render_pass")
+        .count();
     unsafe { cmd_clear_render_target_view(cl_ptr, rtv_cpu, &color, 1, &valid_rect) };
+    assert_eq!(
+        host.ops_for(cmd)
+            .iter()
+            .filter(|&&op| op == "clear_render_target")
+            .count(),
+        2
+    );
+    assert_eq!(
+        host.ops_for(cmd)
+            .iter()
+            .filter(|&&op| op == "begin_render_pass")
+            .count(),
+        passes_before + 1
+    );
+    assert!(
+        !cl.state.recording.lock().unwrap().in_pass,
+        "partial rect clear must close its temporary clear pass"
+    );
+
+    // Full-covering rect collapses back to direct `clear_render_target`.
+    let full_rect = D3D12_RECT {
+        left: 0,
+        top: 0,
+        right: 8,
+        bottom: 8,
+    };
+    unsafe { cmd_clear_render_target_view(cl_ptr, rtv_cpu, &color, 1, &full_rect) };
     assert_eq!(
         host.ops_for(cmd)
             .iter()
@@ -667,8 +700,15 @@ fn clear_depth_stencil_view_validates_rects_before_pass_end_and_preserves_null_z
         2
     );
 
-    // Valid regression 3: `NumRects > 0` with valid aligned rect performs full clear.
+    // Valid regression 3: `NumRects > 0` with an aligned partial rect clears only that rectangle
+    // via a render pass (`LoadOp::Clear`, `area: Some(...)`) instead of full-view
+    // `clear_depth_stencil`.
     let _ = open_active_render_pass(&cl, &host_dyn, rt_view);
+    let passes_before = host
+        .ops_for(cmd)
+        .iter()
+        .filter(|&&op| op == "begin_render_pass")
+        .count();
     unsafe {
         cmd_clear_depth_stencil_view(
             cl_ptr,
@@ -678,6 +718,43 @@ fn clear_depth_stencil_view_validates_rects_before_pass_end_and_preserves_null_z
             0,
             1,
             &valid_rect,
+        );
+    }
+    assert_eq!(
+        host.ops_for(cmd)
+            .iter()
+            .filter(|&&op| op == "clear_depth_stencil")
+            .count(),
+        2
+    );
+    assert_eq!(
+        host.ops_for(cmd)
+            .iter()
+            .filter(|&&op| op == "begin_render_pass")
+            .count(),
+        passes_before + 1
+    );
+    assert!(
+        !cl.state.recording.lock().unwrap().in_pass,
+        "partial rect DSV clear must close its temporary clear pass"
+    );
+
+    // Full-covering rect collapses back to direct `clear_depth_stencil`.
+    let full_rect = D3D12_RECT {
+        left: 0,
+        top: 0,
+        right: 8,
+        bottom: 8,
+    };
+    unsafe {
+        cmd_clear_depth_stencil_view(
+            cl_ptr,
+            dsv_cpu,
+            D3D12_CLEAR_FLAG_DEPTH,
+            0.25,
+            0,
+            1,
+            &full_rect,
         );
     }
     assert_eq!(

@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use gantry_host_api::command::{
     Barrier, BufferCopy, BufferFill, BufferTextureCopy, ClearColor, ColorAttachment,
     CommandListKind, DepthAttachment, DescriptorTable, DispatchArgs, DrawArgs, DrawIndexedArgs,
-    Extent3, IndexBufferView, Offset3, Rect, RenderPassDesc, RenderPassDescEx, RootConstants,
-    RootDescriptor, ScissorRect, SubmitDesc, TextureCopy, TextureResolve, VertexBufferView,
-    Viewport,
+    Extent3, IndexBufferView, LoadOp, Offset3, Rect, RenderPassDesc, RenderPassDescEx,
+    RootConstants, RootDescriptor, ScissorRect, StoreOp, SubmitDesc, TextureCopy, TextureResolve,
+    VertexBufferView, Viewport,
 };
 use gantry_host_api::descriptor::{
     Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange,
@@ -29,32 +29,47 @@ use gantry_host_api::{
     GraphicsPipelineId, HostGpu, RootSignatureId, SwapchainId, TextureId, TextureViewId,
 };
 
-use super::super::copy::{cmd_copy_resource, cmd_copy_texture_region, cmd_resolve_subresource};
+use super::super::copy::{
+    cmd_clear_depth_stencil_view, cmd_clear_render_target_view, cmd_copy_resource,
+    cmd_copy_texture_region, cmd_resolve_subresource,
+};
 use super::super::{
     BufferAddressRegistry, DescriptorRegistry, ID3D12GraphicsCommandList, cmd_close,
     new_xbox_command_list,
 };
 use crate::com::{
-    ComPtr, IID_ID3D12COMMAND_ALLOCATOR, IID_ID3D12GRAPHICS_COMMAND_LIST, IID_ID3D12RESOURCE,
-    IUnknownVtbl, S_OK,
+    ComPtr, IID_ID3D12COMMAND_ALLOCATOR, IID_ID3D12DESCRIPTOR_HEAP,
+    IID_ID3D12GRAPHICS_COMMAND_LIST, IID_ID3D12RESOURCE, IUnknownVtbl, S_OK,
 };
 use crate::device::{ID3D12Device, create_device};
+use crate::heap::ID3D12DescriptorHeap;
 use crate::resource::{
     DirtyState, DualDepthUavRegistry, DualDepthUavState, ID3D12Resource, ResourceHandle,
     UploadTracker, new_resource_with_dual_depth_uav,
 };
 use crate::trace::{CopyPath, copy_path_counts};
 use crate::types::{
-    D3D12_BOX, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD,
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_BOX, D3D12_CLEAR_FLAG_DEPTH, D3D12_CLEAR_FLAG_STENCIL, D3D12_COMMAND_LIST_TYPE_DIRECT,
+    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DEPTH_STENCIL_VIEW_DESC, D3D12_DESCRIPTOR_HEAP_DESC,
+    D3D12_DESCRIPTOR_HEAP_FLAG_NONE, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+    D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_DSV_DIMENSION_TEXTURE2D, D3D12_GPU_DESCRIPTOR_HANDLE,
+    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK,
+    D3D12_HEAP_TYPE_UPLOAD, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RECT,
+    D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
     D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
     D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
-    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-    D3D12_TEXTURE_LAYOUT_UNKNOWN, DXGI_FORMAT, DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC7_UNORM,
-    DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R8G8B8A8_UNORM,
-    DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+    D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+    D3D12_UAV_DIMENSION_TEXTURE1DARRAY, D3D12_UAV_DIMENSION_TEXTURE2D,
+    D3D12_UAV_DIMENSION_TEXTURE2DARRAY, D3D12_UAV_DIMENSION_TEXTURE3D,
+    D3D12_UNORDERED_ACCESS_VIEW_DESC, DXGI_FORMAT, DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC7_UNORM,
+    DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32_FLOAT,
+    DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 
 type CapturedPass = (Vec<ColorAttachment>, Option<DepthAttachment>, Option<Rect>);
@@ -81,6 +96,8 @@ struct MockCaptureHost {
     resolves: Mutex<Vec<TextureResolve>>,
     /// Destination subresources `(mip, slice)` whose texture copies are refused.
     refused: Mutex<Vec<(u32, u32)>>,
+    /// `texture_desc` answers with an error.
+    no_texture_desc: std::sync::atomic::AtomicBool,
     /// The error those copies fail with, where it is not a refusal.
     failure: Mutex<Option<gantry_host_api::GpuError>>,
 }
@@ -105,8 +122,14 @@ impl MockCaptureHost {
             vb_calls: Mutex::new(Vec::new()),
             resolves: Mutex::new(Vec::new()),
             refused: Mutex::new(Vec::new()),
+            no_texture_desc: std::sync::atomic::AtomicBool::new(false),
             failure: Mutex::new(None),
         }
+    }
+
+    fn with_selective_depth_stencil_clears(mut self) -> Self {
+        self.features.selective_depth_stencil_clears = true;
+        self
     }
 
     fn with_transfer_clears_and_resolve(mut self) -> Self {
@@ -165,6 +188,9 @@ impl HostGpu for MockCaptureHost {
         self.inner.destroy_texture(texture);
     }
     fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
+        if self.no_texture_desc.load(Ordering::Relaxed) {
+            return Err(gantry_host_api::GpuError::InvalidHandle);
+        }
         self.inner.texture_desc(texture)
     }
     fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
@@ -580,6 +606,43 @@ fn create_committed_buffer(
     };
     assert_eq!(hr, S_OK, "create_committed_resource(buffer) failed");
     out
+}
+
+fn create_heap_com(
+    dev: &ComPtr<ID3D12Device>,
+    ty: u32,
+    num_descriptors: u32,
+    flags: u32,
+) -> *mut c_void {
+    let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+        ty,
+        num_descriptors,
+        flags,
+        node_mask: 0,
+    };
+    let mut out = std::ptr::null_mut();
+    let hr = unsafe {
+        ((*dev.vtbl).create_descriptor_heap)(
+            dev.as_void_ptr(),
+            &desc,
+            &IID_ID3D12DESCRIPTOR_HEAP,
+            &mut out,
+        )
+    };
+    assert_eq!(hr, S_OK, "create_descriptor_heap failed");
+    out
+}
+
+fn heap_cpu_at(heap_ptr: *mut c_void, slot: usize) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+    let heap = unsafe { ID3D12DescriptorHeap::from_raw(heap_ptr) }.expect("valid heap");
+    D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: heap.state.entry.cpu_base() + slot * crate::heap::DESCRIPTOR_HANDLE_INCREMENT,
+    }
+}
+
+fn heap_gpu_at(heap_ptr: *mut c_void, slot: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+    let heap = unsafe { ID3D12DescriptorHeap::from_raw(heap_ptr) }.expect("valid heap");
+    crate::heap::encode_gpu_handle(heap.state.heap_id, slot)
 }
 
 fn create_direct_cmdlist(dev: &ComPtr<ID3D12Device>) -> (*mut c_void, *mut c_void) {
@@ -1696,4 +1759,780 @@ fn resolve_subresource_nonzero_mip_slice_and_dual_depth_uav_coherence() {
     assert_eq!(copies[0].src.subresource.base_mip, 1);
     assert_eq!(copies[0].src.subresource.base_layer, 1);
     assert_eq!(copies[0].extent, Extent3::new(8, 8, 1));
+}
+
+#[test]
+fn clear_rtv_handles_partial_clipped_outside_empty_full_covering_and_mip_rects() {
+    let partial_clears = copy_path_counts()[CopyPath::ClearPartialRects as usize];
+    let host = Arc::new(MockCaptureHost::new());
+    let dev = create_device(Arc::clone(&host) as Arc<dyn HostGpu>);
+    let (alloc, cl) = create_direct_cmdlist(&dev);
+
+    // 16x16 with 3 mips -> mip 0 is 16x16, mip 2 is 4x4.
+    let rt_tex = create_committed_texture(
+        &dev,
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        16,
+        16,
+        1,
+        3,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        1,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+    );
+    let rtv_heap = create_heap_com(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+        2,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+    );
+    let rtv_mip0 = heap_cpu_at(rtv_heap, 0);
+    let rtv_mip2 = heap_cpu_at(rtv_heap, 1);
+    let desc_mip0 = D3D12_RENDER_TARGET_VIEW_DESC {
+        format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        view_dimension: 4,
+        mip_slice: 0,
+        plane_slice: 0,
+    };
+    let desc_mip2 = D3D12_RENDER_TARGET_VIEW_DESC {
+        format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        view_dimension: 4,
+        mip_slice: 2,
+        plane_slice: 0,
+    };
+    unsafe {
+        ((*dev.vtbl).create_render_target_view)(dev.as_void_ptr(), rt_tex, &desc_mip0, rtv_mip0);
+        ((*dev.vtbl).create_render_target_view)(dev.as_void_ptr(), rt_tex, &desc_mip2, rtv_mip2);
+    }
+
+    let color = [0.1f32, 0.2, 0.3, 1.0];
+
+    // 1. Rectangles completely outside view and empty/inverted rectangles -> complete no-op.
+    let empty_and_outside = [
+        D3D12_RECT {
+            left: 16,
+            top: 0,
+            right: 24,
+            bottom: 8,
+        },
+        D3D12_RECT {
+            left: -8,
+            top: -4,
+            right: 0,
+            bottom: 4,
+        },
+        D3D12_RECT {
+            left: 4,
+            top: 4,
+            right: 4,
+            bottom: 8,
+        },
+        D3D12_RECT {
+            left: 6,
+            top: 2,
+            right: 2,
+            bottom: 8,
+        },
+    ];
+    host.clear_logs();
+    unsafe {
+        cmd_clear_render_target_view(
+            cl,
+            rtv_mip0,
+            &color,
+            empty_and_outside.len() as u32,
+            empty_and_outside.as_ptr(),
+        );
+    }
+    assert!(host.rt_clears.lock().unwrap().is_empty());
+    assert!(host.render_passes.lock().unwrap().is_empty());
+
+    // 2. Partial rects (one extending outside left/top, one inside) -> clipped render passes.
+    let partial = [
+        D3D12_RECT {
+            left: -4,
+            top: -2,
+            right: 6,
+            bottom: 5,
+        },
+        D3D12_RECT {
+            left: 10,
+            top: 10,
+            right: 20,
+            bottom: 18,
+        },
+    ];
+    host.clear_logs();
+    unsafe {
+        cmd_clear_render_target_view(cl, rtv_mip0, &color, partial.len() as u32, partial.as_ptr());
+    }
+    assert!(host.rt_clears.lock().unwrap().is_empty());
+    let passes = host.render_passes.lock().unwrap().clone();
+    assert_eq!(passes.len(), 2);
+    assert_eq!(passes[0].2, Some(Rect::new(0, 0, 6, 5)));
+    assert_eq!(passes[0].0[0].load, LoadOp::Clear);
+    assert_eq!(passes[0].0[0].store, StoreOp::Store);
+    assert_eq!(passes[0].0[0].clear, color);
+    assert_eq!(passes[1].2, Some(Rect::new(10, 10, 6, 6)));
+    assert_eq!(host.end_passes.load(Ordering::Relaxed), 2);
+
+    // 3. Multi-rect tiling covering the full 16x16 view collapses to 1 full clear_render_target.
+    let full_tiling = [
+        D3D12_RECT {
+            left: 0,
+            top: 0,
+            right: 8,
+            bottom: 16,
+        },
+        D3D12_RECT {
+            left: 8,
+            top: 0,
+            right: 16,
+            bottom: 8,
+        },
+        D3D12_RECT {
+            left: 8,
+            top: 8,
+            right: 16,
+            bottom: 16,
+        },
+    ];
+    host.clear_logs();
+    unsafe {
+        cmd_clear_render_target_view(
+            cl,
+            rtv_mip0,
+            &color,
+            full_tiling.len() as u32,
+            full_tiling.as_ptr(),
+        );
+    }
+    assert_eq!(host.rt_clears.lock().unwrap().len(), 1);
+    assert!(host.render_passes.lock().unwrap().is_empty());
+
+    // 4. Mip 2 (4x4): rect (2, 2, 12, 12) clips to (2, 2, 2, 2), and (0, 0, 4, 4) covers mip 2.
+    let mip2_partial = D3D12_RECT {
+        left: 2,
+        top: 2,
+        right: 12,
+        bottom: 12,
+    };
+    host.clear_logs();
+    unsafe { cmd_clear_render_target_view(cl, rtv_mip2, &color, 1, &mip2_partial) };
+    assert!(host.rt_clears.lock().unwrap().is_empty());
+    let mip2_passes = host.render_passes.lock().unwrap().clone();
+    assert_eq!(mip2_passes.len(), 1);
+    assert_eq!(mip2_passes[0].2, Some(Rect::new(2, 2, 2, 2)));
+
+    let mip2_full = D3D12_RECT {
+        left: 0,
+        top: 0,
+        right: 4,
+        bottom: 4,
+    };
+    host.clear_logs();
+    unsafe { cmd_clear_render_target_view(cl, rtv_mip2, &color, 1, &mip2_full) };
+    assert_eq!(host.rt_clears.lock().unwrap().len(), 1);
+    assert!(host.render_passes.lock().unwrap().is_empty());
+
+    assert_eq!(unsafe { cmd_close(cl) }, S_OK);
+    unsafe {
+        com_release(cl);
+        com_release(alloc);
+        com_release(rtv_heap);
+        com_release(rt_tex);
+    }
+    // Other tests clear too, so the count is at least what this one added.
+    assert!(copy_path_counts()[CopyPath::ClearPartialRects as usize] > partial_clears);
+}
+
+#[test]
+fn clear_dsv_handles_depth_stencil_planes_rects_empty_and_full_coverage() {
+    let host = Arc::new(MockCaptureHost::new());
+    let dev = create_device(Arc::clone(&host) as Arc<dyn HostGpu>);
+    let (alloc, cl) = create_direct_cmdlist(&dev);
+
+    let ds_tex = create_committed_texture(
+        &dev,
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        8,
+        8,
+        1,
+        1,
+        DXGI_FORMAT_D24_UNORM_S8_UINT,
+        1,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        D3D12_RESOURCE_STATE_DEPTH_WRITE,
+    );
+    let d32_tex = create_committed_texture(
+        &dev,
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        8,
+        8,
+        1,
+        1,
+        DXGI_FORMAT_D32_FLOAT,
+        1,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        D3D12_RESOURCE_STATE_DEPTH_WRITE,
+    );
+    let dsv_heap = create_heap_com(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+        2,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+    );
+    let dsv_ds = heap_cpu_at(dsv_heap, 0);
+    let dsv_d32 = heap_cpu_at(dsv_heap, 1);
+    let ds_desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+        format: DXGI_FORMAT_D24_UNORM_S8_UINT,
+        view_dimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+        flags: 0,
+        mip_slice: 0,
+        ..Default::default()
+    };
+    let d32_desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+        format: DXGI_FORMAT_D32_FLOAT,
+        view_dimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+        flags: 0,
+        mip_slice: 0,
+        ..Default::default()
+    };
+    unsafe {
+        ((*dev.vtbl).create_depth_stencil_view)(dev.as_void_ptr(), ds_tex, &ds_desc, dsv_ds);
+        ((*dev.vtbl).create_depth_stencil_view)(dev.as_void_ptr(), d32_tex, &d32_desc, dsv_d32);
+    }
+
+    // 1. Neither plane requested (flags == 0), or STENCIL only on D32_FLOAT -> no-op.
+    host.clear_logs();
+    unsafe {
+        cmd_clear_depth_stencil_view(cl, dsv_ds, 0, 1.0, 0, 0, std::ptr::null());
+        cmd_clear_depth_stencil_view(
+            cl,
+            dsv_d32,
+            D3D12_CLEAR_FLAG_STENCIL,
+            1.0,
+            7,
+            0,
+            std::ptr::null(),
+        );
+    }
+    assert!(host.ds_clears.lock().unwrap().is_empty());
+    assert!(host.render_passes.lock().unwrap().is_empty());
+
+    // 2. Partial rect with STENCIL only on D24S8 -> depth_load=Load, stencil_load=Clear.
+    let rect = D3D12_RECT {
+        left: 1,
+        top: 2,
+        right: 5,
+        bottom: 6,
+    };
+    host.clear_logs();
+    unsafe {
+        cmd_clear_depth_stencil_view(cl, dsv_ds, D3D12_CLEAR_FLAG_STENCIL, 0.5, 0xAB, 1, &rect);
+    }
+    let passes = host.render_passes.lock().unwrap().clone();
+    assert_eq!(passes.len(), 1);
+    assert_eq!(passes[0].2, Some(Rect::new(1, 2, 4, 4)));
+    let d_att = passes[0].1.expect("depth attachment");
+    assert_eq!(d_att.depth_load, LoadOp::Load);
+    assert_eq!(d_att.stencil_load, LoadOp::Clear);
+    assert_eq!(d_att.clear_stencil, 0xAB);
+
+    // 3. Full-view selective DEPTH-only clear on D24S8 when !selective_depth_stencil_clears ->
+    //    uses render pass with depth_load=Clear, stencil_load=Load, area=None.
+    host.clear_logs();
+    unsafe {
+        cmd_clear_depth_stencil_view(
+            cl,
+            dsv_ds,
+            D3D12_CLEAR_FLAG_DEPTH,
+            0.75,
+            0,
+            0,
+            std::ptr::null(),
+        );
+    }
+    assert!(host.ds_clears.lock().unwrap().is_empty());
+    let sel_passes = host.render_passes.lock().unwrap().clone();
+    assert_eq!(sel_passes.len(), 1);
+    assert_eq!(sel_passes[0].2, None);
+    let sel_att = sel_passes[0].1.expect("depth attachment");
+    assert_eq!(sel_att.depth_load, LoadOp::Clear);
+    assert_eq!(sel_att.stencil_load, LoadOp::Load);
+    assert_eq!(sel_att.clear_depth, 0.75);
+
+    // 4. Oversized full-covering rect with DEPTH|STENCIL -> collapses to clear_depth_stencil.
+    let oversized = D3D12_RECT {
+        left: -2,
+        top: -2,
+        right: 16,
+        bottom: 16,
+    };
+    host.clear_logs();
+    unsafe {
+        cmd_clear_depth_stencil_view(
+            cl,
+            dsv_ds,
+            D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL,
+            1.0,
+            3,
+            1,
+            &oversized,
+        );
+    }
+    assert_eq!(host.ds_clears.lock().unwrap().len(), 1);
+    assert!(host.render_passes.lock().unwrap().is_empty());
+
+    assert_eq!(unsafe { cmd_close(cl) }, S_OK);
+    unsafe {
+        com_release(cl);
+        com_release(alloc);
+        com_release(dsv_heap);
+        com_release(d32_tex);
+        com_release(ds_tex);
+    }
+}
+
+#[test]
+fn clear_dsv_selective_feature_uses_clear_depth_stencil_planes_for_full_cover() {
+    let host = Arc::new(MockCaptureHost::new().with_selective_depth_stencil_clears());
+    let dev = create_device(Arc::clone(&host) as Arc<dyn HostGpu>);
+    let (alloc, cl) = create_direct_cmdlist(&dev);
+    let ds_tex = create_committed_texture(
+        &dev,
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        8,
+        8,
+        1,
+        1,
+        DXGI_FORMAT_D24_UNORM_S8_UINT,
+        1,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        D3D12_RESOURCE_STATE_DEPTH_WRITE,
+    );
+    let dsv_heap = create_heap_com(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+        1,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+    );
+    let dsv_cpu = heap_cpu_at(dsv_heap, 0);
+    let ds_desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+        format: DXGI_FORMAT_D24_UNORM_S8_UINT,
+        view_dimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+        ..Default::default()
+    };
+    unsafe {
+        ((*dev.vtbl).create_depth_stencil_view)(dev.as_void_ptr(), ds_tex, &ds_desc, dsv_cpu);
+    }
+
+    let full = D3D12_RECT {
+        left: 0,
+        top: 0,
+        right: 8,
+        bottom: 8,
+    };
+    unsafe {
+        cmd_clear_depth_stencil_view(cl, dsv_cpu, D3D12_CLEAR_FLAG_STENCIL, 1.0, 9, 1, &full);
+    }
+    assert_eq!(host.ds_plane_clears.lock().unwrap().len(), 1);
+    assert_eq!(host.ds_plane_clears.lock().unwrap()[0].1, None);
+    assert_eq!(host.ds_plane_clears.lock().unwrap()[0].2, Some(9));
+    assert!(host.render_passes.lock().unwrap().is_empty());
+
+    assert_eq!(unsafe { cmd_close(cl) }, S_OK);
+    unsafe {
+        com_release(cl);
+        com_release(alloc);
+        com_release(dsv_heap);
+        com_release(ds_tex);
+    }
+}
+
+#[test]
+fn clear_uav_textures_support_mips_rects_arrays_3d_and_12b_texel_pitch() {
+    let host = Arc::new(MockCaptureHost::new());
+    let dev = create_device(Arc::clone(&host) as Arc<dyn HostGpu>);
+    let dp = dev.as_void_ptr();
+    let dvt = unsafe { &*dev.vtbl };
+    let (alloc, cl) = create_direct_cmdlist(&dev);
+    let cl_vt = unsafe { &*(*(cl as *const ID3D12GraphicsCommandList)).vtbl };
+
+    let heap = create_heap_com(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        4,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+    );
+    let gpu = heap_gpu_at(heap, 0);
+
+    // 0: 2D array 16x16, 2 mips, 3 layers -> UAV at mip 1 (8x8), layers 1..3 (count=2).
+    let tex2d_arr = create_committed_texture(
+        &dev,
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        16,
+        16,
+        3,
+        2,
+        DXGI_FORMAT_R32_UINT,
+        1,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    );
+    let uav_2d_arr = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        format: DXGI_FORMAT_R32_UINT,
+        view_dimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+        first_element_or_mip: 1u64 | (1u64 << 32),
+        num_elements_or_plane: 2,
+        structure_byte_stride: 0,
+    };
+
+    // 1: 1D array 16, 2 mips, 2 layers -> UAV at mip 1 (8x1), layers 0..2.
+    let tex1d_arr = create_committed_texture(
+        &dev,
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+        16,
+        1,
+        2,
+        2,
+        DXGI_FORMAT_R32_UINT,
+        1,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    );
+    let uav_1d_arr = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        format: DXGI_FORMAT_R32_UINT,
+        view_dimension: D3D12_UAV_DIMENSION_TEXTURE1DARRAY,
+        first_element_or_mip: 1u64,
+        num_elements_or_plane: 2,
+        structure_byte_stride: 0,
+    };
+
+    // 2: 3D texture 8x8x4, 2 mips -> UAV at mip 1 (4x4x2), full W.
+    let tex3d = create_committed_texture(
+        &dev,
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+        8,
+        8,
+        4,
+        2,
+        DXGI_FORMAT_R32G32B32A32_FLOAT,
+        1,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    );
+    let uav_3d = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+        view_dimension: D3D12_UAV_DIMENSION_TEXTURE3D,
+        first_element_or_mip: 1u64,
+        num_elements_or_plane: u32::MAX,
+        structure_byte_stride: 0,
+    };
+
+    // 3: 2D R32G32B32_FLOAT (12 bytes/pixel -> row_pitch must be multiple of lcm(256, 12) = 768).
+    let tex_rgb32f = create_committed_texture(
+        &dev,
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        4,
+        4,
+        1,
+        1,
+        DXGI_FORMAT_R32G32B32_FLOAT,
+        1,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    );
+    let uav_rgb32f = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        format: DXGI_FORMAT_R32G32B32_FLOAT,
+        view_dimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        first_element_or_mip: 0,
+        num_elements_or_plane: 0,
+        structure_byte_stride: 0,
+    };
+
+    unsafe {
+        (dvt.create_unordered_access_view)(
+            dp,
+            tex2d_arr,
+            std::ptr::null_mut(),
+            &uav_2d_arr,
+            heap_cpu_at(heap, 0),
+        );
+        (dvt.create_unordered_access_view)(
+            dp,
+            tex1d_arr,
+            std::ptr::null_mut(),
+            &uav_1d_arr,
+            heap_cpu_at(heap, 1),
+        );
+        (dvt.create_unordered_access_view)(
+            dp,
+            tex3d,
+            std::ptr::null_mut(),
+            &uav_3d,
+            heap_cpu_at(heap, 2),
+        );
+        (dvt.create_unordered_access_view)(
+            dp,
+            tex_rgb32f,
+            std::ptr::null_mut(),
+            &uav_rgb32f,
+            heap_cpu_at(heap, 3),
+        );
+    }
+
+    let uval = [42u32, 0, 0, 0];
+    let fval = [1.0f32, 2.0, 3.0, 4.0];
+
+    // 2D array mip 1 with rect (2, 1, 6, 5) -> 2 copies (layers 1 and 2), shared staging buffer.
+    let rect = D3D12_RECT {
+        left: 2,
+        top: 1,
+        right: 6,
+        bottom: 5,
+    };
+    host.clear_logs();
+    unsafe {
+        (cl_vt.clear_unordered_access_view_uint)(
+            cl,
+            gpu,
+            heap_cpu_at(heap, 0),
+            tex2d_arr,
+            &uval,
+            1,
+            &rect,
+        );
+    }
+    let arr_copies = host.buf_to_tex.lock().unwrap().clone();
+    assert_eq!(arr_copies.len(), 2);
+    assert_eq!(arr_copies[0].buffer, arr_copies[1].buffer);
+    assert_eq!(arr_copies[0].texture.subresource.base_mip, 1);
+    assert_eq!(arr_copies[0].texture.subresource.base_layer, 1);
+    assert_eq!(arr_copies[1].texture.subresource.base_layer, 2);
+    assert_eq!(arr_copies[0].texture.offset, Offset3::new(2, 1, 0));
+    assert_eq!(arr_copies[0].extent, Extent3::new(4, 4, 1));
+
+    // 1D array mip 1 with rect (1, 0, 5, 1) -> 2 copies (layers 0 and 1), extent (4, 1, 1).
+    let rect_1d = D3D12_RECT {
+        left: 1,
+        top: 0,
+        right: 5,
+        bottom: 1,
+    };
+    host.clear_logs();
+    unsafe {
+        (cl_vt.clear_unordered_access_view_uint)(
+            cl,
+            gpu,
+            heap_cpu_at(heap, 1),
+            tex1d_arr,
+            &uval,
+            1,
+            &rect_1d,
+        );
+    }
+    let copies_1d = host.buf_to_tex.lock().unwrap().clone();
+    assert_eq!(copies_1d.len(), 2);
+    assert_eq!(copies_1d[0].texture.subresource.base_mip, 1);
+    assert_eq!(copies_1d[0].texture.subresource.base_layer, 0);
+    assert_eq!(copies_1d[1].texture.subresource.base_layer, 1);
+    assert_eq!(copies_1d[0].texture.offset, Offset3::new(1, 0, 0));
+    assert_eq!(copies_1d[0].extent, Extent3::new(4, 1, 1));
+
+    // 3D mip 1 (4x4x2) with rect (1, 1, 3, 4) -> 2 copies (z=0 and z=1), shared staging buffer.
+    let rect_3d = D3D12_RECT {
+        left: 1,
+        top: 1,
+        right: 3,
+        bottom: 4,
+    };
+    host.clear_logs();
+    unsafe {
+        (cl_vt.clear_unordered_access_view_float)(
+            cl,
+            gpu,
+            heap_cpu_at(heap, 2),
+            tex3d,
+            &fval,
+            1,
+            &rect_3d,
+        );
+    }
+    let copies_3d = host.buf_to_tex.lock().unwrap().clone();
+    assert_eq!(copies_3d.len(), 2);
+    assert_eq!(copies_3d[0].buffer, copies_3d[1].buffer);
+    assert_eq!(copies_3d[0].texture.subresource.base_mip, 1);
+    assert_eq!(copies_3d[0].texture.offset, Offset3::new(1, 1, 0));
+    assert_eq!(copies_3d[1].texture.offset, Offset3::new(1, 1, 1));
+    assert_eq!(copies_3d[0].extent, Extent3::new(2, 3, 1));
+
+    // R32G32B32_FLOAT (12B/texel) passes MockHost with row_pitch == 768 (multiple of 256 and 12).
+    host.clear_logs();
+    unsafe {
+        (cl_vt.clear_unordered_access_view_float)(
+            cl,
+            gpu,
+            heap_cpu_at(heap, 3),
+            tex_rgb32f,
+            &fval,
+            0,
+            std::ptr::null(),
+        );
+    }
+    let rgb_copies = host.buf_to_tex.lock().unwrap().clone();
+    assert_eq!(rgb_copies.len(), 1);
+    assert_eq!(rgb_copies[0].row_pitch, 768);
+
+    assert_eq!(unsafe { cmd_close(cl) }, S_OK);
+    unsafe {
+        for p in [cl, alloc, tex_rgb32f, tex3d, tex1d_arr, tex2d_arr, heap] {
+            com_release(p);
+        }
+    }
+}
+
+#[test]
+fn clear_uav_full_covering_rects_use_zero_staging_fast_path_when_enabled() {
+    let host = Arc::new(MockCaptureHost::new().with_transfer_clears_and_resolve());
+    let dev = create_device(Arc::clone(&host) as Arc<dyn HostGpu>);
+    let dp = dev.as_void_ptr();
+    let dvt = unsafe { &*dev.vtbl };
+    let (alloc, cl) = create_direct_cmdlist(&dev);
+    let cl_vt = unsafe { &*(*(cl as *const ID3D12GraphicsCommandList)).vtbl };
+
+    let heap = create_heap_com(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        1,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+    );
+    let tex = create_committed_texture(
+        &dev,
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        8,
+        8,
+        1,
+        2,
+        DXGI_FORMAT_R32_UINT,
+        1,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    );
+    let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        format: DXGI_FORMAT_R32_UINT,
+        view_dimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        first_element_or_mip: 1,
+        num_elements_or_plane: 0,
+        structure_byte_stride: 0,
+    };
+    unsafe {
+        (dvt.create_unordered_access_view)(
+            dp,
+            tex,
+            std::ptr::null_mut(),
+            &uav,
+            heap_cpu_at(heap, 0),
+        );
+    }
+
+    // Mip 1 is 4x4; two halves cover everything -> zero-staging `clear_color_texture` fast path!
+    let halves = [
+        D3D12_RECT {
+            left: 0,
+            top: 0,
+            right: 2,
+            bottom: 4,
+        },
+        D3D12_RECT {
+            left: 2,
+            top: 0,
+            right: 4,
+            bottom: 4,
+        },
+    ];
+    let val = [7u32, 0, 0, 0];
+    host.clear_logs();
+    unsafe {
+        (cl_vt.clear_unordered_access_view_uint)(
+            cl,
+            heap_gpu_at(heap, 0),
+            heap_cpu_at(heap, 0),
+            tex,
+            &val,
+            halves.len() as u32,
+            halves.as_ptr(),
+        );
+    }
+    assert_eq!(host.color_tex_clears.lock().unwrap().len(), 1);
+    assert_eq!(host.color_tex_clears.lock().unwrap()[0].1.base_mip, 1);
+    assert!(host.buf_to_tex.lock().unwrap().is_empty());
+
+    assert_eq!(unsafe { cmd_close(cl) }, S_OK);
+    unsafe {
+        for p in [cl, alloc, tex, heap] {
+            com_release(p);
+        }
+    }
+}
+
+#[test]
+fn clear_dsv_with_rects_of_a_view_of_unknown_size_clears_nothing() {
+    let host = Arc::new(MockCaptureHost::new());
+    let dev = create_device(Arc::clone(&host) as Arc<dyn HostGpu>);
+    let (alloc, cl) = create_direct_cmdlist(&dev);
+    let depth = create_committed_texture(
+        &dev,
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        16,
+        16,
+        1,
+        1,
+        DXGI_FORMAT_D32_FLOAT,
+        1,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        D3D12_RESOURCE_STATE_DEPTH_WRITE,
+    );
+    let heap = create_heap_com(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+        1,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+    );
+    let dsv = heap_cpu_at(heap, 0);
+    let dsv_desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+        format: DXGI_FORMAT_D32_FLOAT,
+        view_dimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+        flags: 0,
+        mip_slice: 0,
+        ..Default::default()
+    };
+    unsafe {
+        ((*dev.vtbl).create_depth_stencil_view)(dev.as_void_ptr(), depth, &dsv_desc, dsv);
+    }
+    let rect = D3D12_RECT {
+        left: 0,
+        top: 0,
+        right: 4,
+        bottom: 4,
+    };
+    let dropped = copy_path_counts()[CopyPath::ClearSizeUnknown as usize];
+    host.clear_logs();
+    host.no_texture_desc.store(true, Ordering::Relaxed);
+    unsafe {
+        cmd_clear_depth_stencil_view(cl, dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0, 0, 1, &rect);
+    }
+    host.no_texture_desc.store(false, Ordering::Relaxed);
+    assert!(host.ds_clears.lock().unwrap().is_empty());
+    assert!(host.ds_plane_clears.lock().unwrap().is_empty());
+    assert!(host.render_passes.lock().unwrap().is_empty());
+    assert!(copy_path_counts()[CopyPath::ClearSizeUnknown as usize] > dropped);
+    assert_eq!(unsafe { cmd_close(cl) }, S_OK);
+
+    unsafe {
+        for p in [cl, alloc, heap, depth] {
+            com_release(p);
+        }
+    }
 }
