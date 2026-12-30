@@ -306,6 +306,20 @@ impl DeferredTextureReaper {
             .push(view_id);
     }
 
+    /// Whether one of the shader views made over `texture_id` is among `views`; `None` when no
+    /// view was made over it.
+    pub(crate) fn child_view_in(
+        &self,
+        texture_id: TextureId,
+        views: &HashSet<TextureViewId>,
+    ) -> Option<bool> {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner
+            .child_views
+            .get(&texture_id)
+            .map(|made| made.iter().any(|view| views.contains(view)))
+    }
+
     /// The texture a tracked child view was created over. A linear search, for diagnostics.
     pub(crate) fn texture_of_view(&self, view_id: TextureViewId) -> Option<TextureId> {
         let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());

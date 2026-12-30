@@ -263,6 +263,10 @@ pub(super) fn build_sample(t_ms: u64, i: &LedgerInputs) -> Sample {
     put("watch_turn_sends", arriving.turn_sends);
     put("watch_left_unreferred", arriving.left_unreferred);
     put("watch_found_referred", arriving.found_referred);
+    put(
+        "watch_left_unreferred_placed",
+        arriving.left_unreferred_placed,
+    );
     put("watched_textures", arriving.watched_textures);
     put("watched_hashed_bytes", arriving.watched_hashed_bytes);
     put(

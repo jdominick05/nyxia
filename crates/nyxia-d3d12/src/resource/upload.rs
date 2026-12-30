@@ -9,8 +9,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 
-use gantry_host_api::{GpuError, GpuResult, HostGpu};
+use gantry_host_api::{GpuError, GpuResult, HostGpu, TextureId, TextureViewId};
 
+use super::placed_refs::PlacedRefs;
 use super::upload_buckets::{
     Bucket, DeferredDrop, SlotHandle, TrackerBinding, TrackerWakeState, UploadBucketCounts,
     UploadBuckets, UploadWalkStats, classify_inline, classify_placed,
@@ -21,7 +22,9 @@ use super::xbox_texture::{
     BATCH_STAGING_CHUNK_BYTES, PreparedTextureUpload, TextureUploadBatch, XboxTextureGuestBacking,
     XboxTextureStagingReaper,
 };
-use super::{DeferredBufferReaper, DeferredTextureReaper, DeviceTimeline, ResourceInner};
+use super::{
+    DeferredBufferReaper, DeferredTextureReaper, DeviceTimeline, ResourceHandle, ResourceInner,
+};
 use crate::exports::{
     DirtyPageTracker, GuestMemoryPin, GuestMemoryPinner, GuestResourceAllocator,
     VirtualAllocationQueryCallback, WatchedBufferMemory,
@@ -1019,6 +1022,8 @@ pub struct UploadTracker {
     recheck_order: Mutex<()>,
     /// The textures compared with what was sent of them, turn by turn.
     watched: WatchList,
+    /// The placed ones among them, for the idle sweep to say which no descriptor refers to.
+    placed: PlacedRefs,
     /// New inline textures whose content the next batch reads and uploads.
     first_uploads: Mutex<FirstUploads>,
     /// Stops the next queueing between the mark and the list until the test lets it go.
@@ -1060,6 +1065,7 @@ impl UploadTracker {
             rechecks: Mutex::default(),
             recheck_order: Mutex::default(),
             watched: WatchList::default(),
+            placed: PlacedRefs::default(),
             first_uploads: Mutex::default(),
             #[cfg(test)]
             first_upload_gap: Mutex::default(),
@@ -1112,6 +1118,7 @@ impl UploadTracker {
             rechecks: Mutex::default(),
             recheck_order: Mutex::default(),
             watched: WatchList::default(),
+            placed: PlacedRefs::default(),
             first_uploads: Mutex::default(),
             #[cfg(test)]
             first_upload_gap: Mutex::default(),
@@ -1345,6 +1352,11 @@ impl UploadTracker {
     pub fn register(&self, res: &Arc<ResourceInner>) {
         if let Some(backing) = res.xbox_texture_backing.as_ref() {
             self.watch(backing);
+            if backing.may_wait()
+                && let ResourceHandle::Texture { id, .. } = res.handle
+            {
+                self.placed.add(id, backing);
+            }
         }
         let Some(initial_bucket) = classify_placed(res) else {
             return;
@@ -1466,6 +1478,35 @@ impl UploadTracker {
     }
 
     /// Have `backing` compared again in turn from now on, if it is one that waits for levels.
+    fn texture_reaper(&self) -> Option<Arc<DeferredTextureReaper>> {
+        self.deferred_texture_reaper
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(Weak::upgrade)
+    }
+
+    /// The descriptor slots as a pass of the idle sweep found them. Returns whether the tokens
+    /// have to be read for a placed texture.
+    pub(crate) fn note_placed_slots(&self, in_slots: &HashSet<TextureViewId>) -> bool {
+        self.texture_reaper()
+            .is_some_and(|views| self.placed.note_slots(in_slots, &views))
+    }
+
+    /// The views that tokens name, after [`Self::note_placed_slots`].
+    pub(crate) fn note_placed_tokens(&self, parked: &HashSet<TextureViewId>) {
+        if let Some(views) = self.texture_reaper() {
+            self.placed.note_tokens(parked, &views);
+        }
+    }
+
+    /// A shader view was made over `texture`.
+    pub(crate) fn note_view_of(&self, host: &Arc<dyn HostGpu>, texture: TextureId) {
+        if let Some(backing) = self.placed.viewed(texture) {
+            self.upload_on_reference(host, &backing);
+        }
+    }
+
     fn watch(&self, backing: &Arc<XboxTextureGuestBacking>) {
         backing.start_watch(&self.watched);
     }

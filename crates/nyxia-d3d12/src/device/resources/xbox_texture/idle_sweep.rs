@@ -11,7 +11,8 @@
 //!
 //! Long before it is old enough to go, a texture that two passes found without a slot, and no
 //! token names, is told so: nothing more is sent to it (see `upload_watch`). A lookup, or a pass
-//! that finds it referred to, takes that back.
+//! that finds it referred to, takes that back. The same passes tell the placed textures, which are
+//! never evicted (see `placed_refs`).
 //!
 //! A pass reads all descriptor memory, which takes milliseconds, so it runs on its own thread.
 
@@ -246,7 +247,8 @@ impl InlineTextureCache {
         };
         let in_slots = descriptors.texture_views_in_slots();
         let (mut due, quiet) = self.note_unbound(&in_slots, now, min_age);
-        if due.is_empty() && !quiet {
+        let quiet_placed = upload_tracker.note_placed_slots(&in_slots);
+        if due.is_empty() && !quiet && !quiet_placed {
             return Some(0);
         }
         // Reads all descriptor memory, so it runs outside the gate; a raw copy made during it
@@ -255,6 +257,7 @@ impl InlineTextureCache {
         let parked = descriptors.texture_views_held_by_tokens();
         self.note_scan(scan_started.elapsed());
         self.note_referred(&parked, now);
+        upload_tracker.note_placed_tokens(&parked);
         self.keep_referenced(&mut due, &parked);
         if due.is_empty() {
             return Some(0);

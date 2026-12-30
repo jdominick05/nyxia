@@ -660,6 +660,9 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_shader_resource_view(
                         dev.state
                             .deferred_texture_reaper
                             .register_child_view(target_id, view_id);
+                        dev.state
+                            .upload_tracker
+                            .note_view_of(&dev.state.host, target_id);
                         if !write_shader_descriptor(
                             &dev.state,
                             &resolved.entry,
@@ -1028,6 +1031,9 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_unordered_access_view(
                         dev.state
                             .deferred_texture_reaper
                             .register_child_view(target_id, view_id);
+                        dev.state
+                            .upload_tracker
+                            .note_view_of(&dev.state.host, target_id);
                         if write_shader_descriptor_with_uav_subresource(
                             &dev.state,
                             &resolved.entry,

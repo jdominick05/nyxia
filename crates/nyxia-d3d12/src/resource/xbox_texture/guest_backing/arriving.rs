@@ -3,10 +3,10 @@
 //! A title gives a level its memory and fills it in its own time, by CPU or storage writes that
 //! tell nobody. A level of a texture the title only reads therefore stays on the waiting list
 //! until all of its guest memory has been sent, and is compared again in turn and at a bounded
-//! rate (see `upload_watch`). An inline texture that no descriptor refers to is left alone: its
-//! memory may hold something else by now, and a reference made through a new descriptor compares
-//! it first. Nothing says so of a placed texture, which is compared until it is destroyed or
-//! mapped.
+//! rate (see `upload_watch`). A texture that no descriptor refers to is left alone: its memory
+//! may hold something else by now, and a reference made through a new descriptor compares it
+//! first. A placed texture that never had a view, or that a command list copies from, is compared
+//! all the same, for a copy takes no descriptor.
 //!
 //! The levels of a mip tail lie in one block of guest memory, which is hashed and counted once.
 
@@ -144,6 +144,15 @@ impl XboxTextureGuestBacking {
                     && !self.ever_mapped.load(Ordering::Acquire)
             });
         }
+    }
+
+    /// A command list copies from the texture, now or whenever it runs again.
+    pub(crate) fn note_copy_source(&self) {
+        self.copied_from.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn copied_from(&self) -> bool {
+        self.copied_from.load(Ordering::Acquire)
     }
 
     /// Whether a descriptor refers to the texture, as far as the last look told.

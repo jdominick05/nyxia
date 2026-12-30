@@ -179,6 +179,8 @@ pub(crate) struct XboxTextureGuestBacking {
     watch: OnceLock<super::super::upload_watch::Watch>,
     /// No descriptor refers to the texture.
     unreferred: AtomicBool,
+    /// A command list copies from it, which takes no descriptor.
+    copied_from: AtomicBool,
     tracker_binding: OnceLock<Arc<TrackerBinding>>,
     destroyed: AtomicBool,
     /// Coordinates [`super::TextureUploadBatch`] recording/submission against
@@ -261,6 +263,7 @@ impl XboxTextureGuestBacking {
             may_wait: AtomicBool::new(false),
             watch: OnceLock::new(),
             unreferred: AtomicBool::new(false),
+            copied_from: AtomicBool::new(false),
             tracker_binding: OnceLock::new(),
             destroyed: AtomicBool::new(false),
             batch_gate: (Mutex::new(BatchGateState::default()), Condvar::new()),

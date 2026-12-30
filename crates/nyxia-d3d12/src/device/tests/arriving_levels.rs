@@ -468,6 +468,159 @@ fn a_slot_that_holds_its_view_again_brings_a_texture_back() {
     assert!(!backing.is_referred() && !watched());
 }
 
+/// A CPU heap of the title and its first slot.
+fn title_heap(
+    dev: &ComPtr<ID3D12Device>,
+) -> (
+    ComPtr<crate::heap::ID3D12DescriptorHeap>,
+    D3D12_CPU_DESCRIPTOR_HANDLE,
+) {
+    let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+        ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        num_descriptors: 4,
+        flags: crate::types::D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        node_mask: 0,
+    };
+    let mut raw: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe {
+        ((*dev.vtbl).create_descriptor_heap)(
+            dev.as_void_ptr(),
+            &desc,
+            &crate::com::IID_ID3D12DESCRIPTOR_HEAP,
+            &mut raw,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    let heap = unsafe { ComPtr::from_raw_owned(raw.cast::<crate::heap::ID3D12DescriptorHeap>()) };
+    let first = unsafe { ((*heap.vtbl).get_cpu_handle)(raw) };
+    (heap, first)
+}
+
+impl Placed {
+    /// The title's view of the texture, or a null descriptor, at `slot`.
+    fn view(&self, slot: D3D12_CPU_DESCRIPTOR_HANDLE, of_the_texture: bool) {
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            view_dimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            shader_4_component_mapping: 0x1688,
+            first_element_or_mip: 0,
+            num_elements_or_mips: 10,
+            structure_byte_stride: 0,
+        };
+        let resource = if of_the_texture {
+            self._resource.as_void_ptr()
+        } else {
+            std::ptr::null_mut()
+        };
+        unsafe {
+            ((*self.dev.vtbl).create_shader_resource_view)(
+                self.dev.as_void_ptr(),
+                resource,
+                &desc,
+                slot,
+            );
+        }
+    }
+
+    fn watched(&self) -> bool {
+        self.dev.state.upload_tracker.turn_queues() != (0, 0)
+    }
+}
+
+#[test]
+fn a_placed_texture_with_no_descriptor_left_is_left_alone_until_it_has_a_view_again() {
+    let mut guest = Guest::new(layout().total_size, layout().total_size);
+    let placed = place(&guest);
+    let host = Arc::clone(&placed.dev.state.host);
+    let (_heap, slot) = title_heap(&placed.dev);
+    placed.view(slot, true);
+    placed.submit();
+    sweep_twice(&placed.dev, &host);
+    assert!(placed.backing.is_referred() && placed.watched());
+
+    placed.view(slot, false);
+    sweep_twice(&placed.dev, &host);
+    assert!(!placed.backing.is_referred() && !placed.watched());
+    guest.bytes[half_of_level_1()].fill(7);
+    assert_eq!(placed.submit(), 0);
+
+    placed.view(slot, true);
+    assert!(placed.backing.is_referred() && placed.watched());
+    // Compared and listed by the view, not left to its turn.
+    assert!(placed.backing.first_upload_queued());
+    assert!(placed.submit() > 0);
+    assert!(placed.holds(1, &guest));
+}
+
+impl Placed {
+    /// Record a copy from the texture into a list of the title.
+    fn copy_from_it(&self) {
+        let dev = &self.dev;
+        let mut allocator: *mut c_void = std::ptr::null_mut();
+        let mut list: *mut c_void = std::ptr::null_mut();
+        let created = unsafe {
+            ((*dev.vtbl).create_command_allocator)(
+                dev.as_void_ptr(),
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                &crate::com::IID_ID3D12COMMAND_ALLOCATOR,
+                &mut allocator,
+            )
+        };
+        assert_eq!(created, S_OK);
+        let created = unsafe {
+            ((*dev.vtbl).create_command_list)(
+                dev.as_void_ptr(),
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                allocator,
+                std::ptr::null_mut(),
+                &crate::com::IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut list,
+            )
+        };
+        assert_eq!(created, S_OK);
+        let allocator = unsafe {
+            ComPtr::from_raw_owned(allocator.cast::<crate::allocator::ID3D12CommandAllocator>())
+        };
+        let list = unsafe {
+            ComPtr::from_raw_owned(list.cast::<crate::cmdlist::ID3D12GraphicsCommandList>())
+        };
+        let texture = self._resource.as_void_ptr();
+        unsafe { ((*list.vtbl).copy_resource)(list.as_void_ptr(), texture, texture) };
+        drop(list);
+        drop(allocator);
+    }
+}
+
+#[test]
+fn a_placed_texture_that_a_list_copies_from_comes_back_and_stays() {
+    let guest = Guest::new(layout().total_size, layout().total_size);
+    let placed = place(&guest);
+    let host = Arc::clone(&placed.dev.state.host);
+    let (_heap, slot) = title_heap(&placed.dev);
+    placed.view(slot, true);
+    placed.submit();
+    placed.view(slot, false);
+    sweep_twice(&placed.dev, &host);
+    assert!(!placed.watched());
+
+    placed.copy_from_it();
+    sweep_twice(&placed.dev, &host);
+    sweep_twice(&placed.dev, &host);
+    assert!(placed.backing.is_referred() && placed.watched());
+}
+
+#[test]
+fn a_placed_texture_that_never_had_a_view_stays_on_the_list() {
+    let guest = Guest::new(layout().total_size, layout().total_size);
+    let placed = place(&guest);
+    let host = Arc::clone(&placed.dev.state.host);
+    placed.submit();
+    sweep_twice(&placed.dev, &host);
+    sweep_twice(&placed.dev, &host);
+    assert!(placed.backing.is_referred() && placed.watched());
+}
+
 #[test]
 fn a_destroyed_or_mapped_texture_leaves_the_list_at_once() {
     let guest = Guest::new(layout().total_size, layout().total_size);

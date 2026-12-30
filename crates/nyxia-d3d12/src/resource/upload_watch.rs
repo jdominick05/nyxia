@@ -2,8 +2,8 @@
 //!
 //! A level is sent with whatever its guest memory holds; what arrives later gives no notice. So
 //! each tiled texture the title only reads stands on one list and is compared again in turn, at
-//! [`BYTES_PER_SECOND`] guest bytes a second. An inline texture leaves it while no descriptor
-//! refers to it; a placed one stays until it is destroyed or mapped. One that was just listed,
+//! [`BYTES_PER_SECOND`] guest bytes a second. A texture leaves it while no descriptor refers to it
+//! (see the idle sweep, and `placed_refs` for the placed ones). One that was just listed,
 //! sent or found changed is in the short queue for [`FRESH`]. Each queue has its own half of the
 //! rate, and all of it while the other is empty, so neither can hold up the other.
 
@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
+use super::placed_refs::left_placed;
 use super::xbox_texture::{XboxTextureGuestBacking, arriving_counts};
 
 /// Guest bytes all textures together are hashed at, per second.
@@ -55,6 +56,8 @@ pub struct ArrivingLevelCounters {
     pub left_unreferred: u64,
     /// Textures the idle sweep found referred to again, with no lookup in between.
     pub found_referred: u64,
+    /// Times a placed texture was left alone because no descriptor referred to it.
+    pub left_unreferred_placed: u64,
     /// Textures on the list now.
     pub watched_textures: u64,
     /// Guest bytes hashed for the turns.
@@ -76,6 +79,7 @@ pub(super) fn presented_frames() -> u64 {
 
 pub fn snapshot_arriving_levels() -> ArrivingLevelCounters {
     ArrivingLevelCounters {
+        left_unreferred_placed: left_placed(),
         watched_textures: LISTED.load(Ordering::Relaxed),
         watched_hashed_bytes: HASHED_BYTES.load(Ordering::Relaxed),
         ..arriving_counts()

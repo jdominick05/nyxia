@@ -222,6 +222,9 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_texture_region(
     else {
         return;
     };
+    if let Some(backing) = src_res.state.inner.xbox_texture_backing.as_ref() {
+        backing.note_copy_source();
+    }
     let (box_extent, src_offset) = match src_box_val {
         None => (None, Offset3::ZERO),
         Some(b) => {
@@ -1030,6 +1033,9 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_resource(
     }) else {
         return;
     };
+    if let Some(backing) = src.state.inner.xbox_texture_backing.as_ref() {
+        backing.note_copy_source();
+    }
     let mut rec = obj
         .state
         .recording
