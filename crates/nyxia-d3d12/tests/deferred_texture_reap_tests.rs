@@ -1777,6 +1777,13 @@ fn live_threshold_drain_scrubs_bindless_descriptors_and_xbox_tokens_without_inva
     // A brand-new command list `cl2` binding the same bindless range (including stale raw token in
     // slot 3) must ALSO record, close, and submit cleanly with zero `InvalidHandle`.
     let cvt2 = console_vtbl(cl2);
+    // `cl1`'s entry is still in the map, so only a new one shows that `cl2`'s table arrived.
+    let lists_with_ranges = || -> HashSet<CommandListId> {
+        let used = host.used_ranges_by_list.lock().unwrap();
+        let non_empty = used.iter().filter(|(_, ranges)| !ranges.is_empty());
+        non_empty.map(|(list, _)| *list).collect()
+    };
+    let before_cl2 = lists_with_ranges();
     unsafe {
         (cvt2.set_descriptor_heaps)(cl2, 1, heaps.as_ptr());
         (cvt2.set_compute_root_signature)(cl2, rs);
@@ -1786,6 +1793,10 @@ fn live_threshold_drain_scrubs_bindless_descriptors_and_xbox_tokens_without_inva
         assert_eq!((cvt2.close)(cl2), S_OK);
     }
     assert_eq!(cmdlist_obj(cl2).state.last_recorded_error_op(), None);
+    assert!(
+        lists_with_ranges().difference(&before_cl2).next().is_some(),
+        "the second list's table did not reach the host"
+    );
 
     let lists2 = [cl2];
     unsafe {
