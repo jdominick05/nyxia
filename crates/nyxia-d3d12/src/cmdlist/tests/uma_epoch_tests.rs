@@ -3,6 +3,9 @@
 
 use super::*;
 use crate::cmdlist::draws::cmd_ia_set_index_buffer;
+use crate::cmdlist::xbox_slots::xbox_cmdlist_ext_slot_62 as copy_memory;
+use crate::exports::BackingAlias;
+use gantry_host_api::{BufferDesc, BufferUsage, MemoryClass};
 
 /// Attach the device's timeline to the list, which the harness makes without, and give back any
 /// epoch it holds. What it then holds is what the next call took.
@@ -82,4 +85,76 @@ fn an_address_that_resolves_to_nothing_leaves_no_epoch_behind() {
     // SAFETY: as above.
     unsafe { (xvt.set_compute_root_shader_resource_view)(cl_ptr, 7, guest.base) };
     assert!(!holds_an_epoch(&guest), "undeclared parameter");
+}
+
+#[test]
+fn a_memory_copy_looks_both_ends_up_under_the_lists_epoch() {
+    let raw_host = Arc::new(ReplayTestHost::new());
+    let host: Arc<dyn HostGpu> = raw_host.clone();
+    let timeline = Arc::new(DeviceTimeline::default());
+    let seen: Arc<Mutex<Vec<bool>>> = Arc::default();
+    // Asked once for each address that is looked up.
+    let (asked, pins) = (Arc::clone(&seen), Arc::clone(&timeline));
+    let addrs = Arc::new(BufferAddressRegistry::with_backing_alias_resolver(Some(
+        Arc::new(move |_, _| {
+            asked
+                .lock()
+                .unwrap()
+                .push(pins.is_epoch_active_pinned(u64::MAX));
+            BackingAlias::NotAliased
+        }),
+    )));
+    let list = new_xbox_command_list(
+        Arc::clone(&host),
+        Arc::new(DescriptorRegistry::default()),
+        Arc::clone(&addrs),
+        Arc::new(RwLock::new(HashMap::new())),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("command list");
+    let (from, to, unknown) = (0x5000_0000_u64, 0x5000_1000_u64, 0x6000_0000_u64);
+    let usage = BufferUsage {
+        copy_source: true,
+        copy_dest: true,
+        ..BufferUsage::default()
+    };
+    for address in [from, to] {
+        let buffer = host
+            .create_buffer(&BufferDesc::new(64, usage).in_memory(MemoryClass::Upload))
+            .expect("buffer");
+        addrs.insert(address, 64, buffer);
+    }
+    // Each copy starts from a list without an epoch: what it then holds is what the copy kept.
+    let copy = |to: u64, from: u64, size: u64| {
+        {
+            let mut rec = list.state.recording.lock().unwrap();
+            rec.device_timeline = Some(Arc::clone(&timeline));
+            rec.release_recording_epoch();
+        }
+        seen.lock().unwrap().clear();
+        // SAFETY: the list is live, and the addresses are only looked up.
+        let result = unsafe { copy_memory(list.as_void_ptr(), to, from, size, 0) };
+        let held = list
+            .state
+            .recording
+            .lock()
+            .unwrap()
+            .recording_epoch
+            .is_some();
+        (result, std::mem::take(&mut *seen.lock().unwrap()), held)
+    };
+
+    assert_eq!(copy(to, from, 32), (S_OK, vec![true, true], true));
+    assert_eq!(raw_host.captured_buffer_copies.lock().unwrap().len(), 1);
+
+    // What records no copy between two host buffers gives the epoch back.
+    let (result, looked_up, held) = copy(from, from, 32);
+    assert_eq!((result, held), (S_OK, false), "onto itself");
+    assert!(!looked_up.is_empty() && looked_up.iter().all(|pinned| *pinned));
+    let (_, looked_up, held) = copy(to, unknown, 32);
+    assert!(!held, "an address without a buffer");
+    assert!(!looked_up.is_empty() && looked_up.iter().all(|pinned| *pinned));
+    assert!(!copy(to, from, 0).2, "no bytes");
+    assert!(!timeline.is_epoch_active_pinned(u64::MAX));
 }
