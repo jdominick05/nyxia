@@ -8,6 +8,7 @@ use crate::com::{E_INVALIDARG, HRESULT};
 use crate::resource::{ID3D12Resource, ResourceHandle};
 
 use super::diag::emit_queue_diag_line;
+use super::planes::read_planes;
 use super::{
     D3D12XBOX_PRESENT_PLANE_PARAMETERS, ID3D12CommandQueue, QUEUE_PRESENT_X_INITIAL_CAP,
     QUEUE_PRESENT_X_MULTIPLANE_CAP, QUEUE_PRESENT_X_SAMPLE_WINDOWS,
@@ -18,8 +19,9 @@ nyxia_guest_fn! {
 /// Xbox `ID3D12CommandQueue::PresentX` handler (vtable slot `32`, discovery index `13`,
 /// byte offset `0x100`).
 ///
-/// Validates the active queue pointer, plane count (`1..=4`), and plane 0 resource pointer,
-/// then delegates direct presentation to [`CommandQueueState::present_resource_ptr`].
+/// Validates the active queue pointer and plane count (`1..=4`). One plane is presented by
+/// [`CommandQueueState::present_resource_ptr`], and needs a resource; several are composed by
+/// `CommandQueueState::present_planes`, which leaves out what it cannot show.
 pub(super) unsafe extern "win64" fn xbox_queue_present_x(
     this: *mut c_void,
     plane_count: usize,
@@ -40,13 +42,18 @@ pub(super) unsafe extern "win64" fn xbox_queue_present_x(
     let plane0 = unsafe {
         std::ptr::read_unaligned(p_plane_params as *const D3D12XBOX_PRESENT_PLANE_PARAMETERS)
     };
-    if plane0.resource_count == 0 || plane0.pp_resources.is_null() {
+    let missing = plane0.resource_count == 0 || plane0.pp_resources.is_null();
+    if planes == 1 && missing {
         trace_present_x(planes, plane0.token, plane0.resource_count, None, None, E_INVALIDARG);
         return E_INVALIDARG;
     }
     // SAFETY: `plane0.pp_resources` was checked non-null and `plane0.resource_count > 0`;
     // `read_unaligned` tolerates arbitrary alignment.
-    let res_ptr = unsafe { std::ptr::read_unaligned(plane0.pp_resources) };
+    let res_ptr = if missing {
+        std::ptr::null_mut()
+    } else {
+        unsafe { std::ptr::read_unaligned(plane0.pp_resources) }
+    };
     // SAFETY: `this` is registered in `ACTIVE_QUEUES`, so it refers to a live
     // `ID3D12CommandQueue` COM object for the duration of this call.
     let Some(queue) = (unsafe { ID3D12CommandQueue::from_raw(this) }) else {
@@ -84,8 +91,14 @@ pub(super) unsafe extern "win64" fn xbox_queue_present_x(
     } else {
         (None, None, None)
     };
-    // SAFETY: `present_resource_ptr` rejects null and misaligned resource pointers.
-    let hr = unsafe { queue.state.present_resource_ptr(res_ptr) };
+    let hr = if planes == 1 {
+        // SAFETY: `present_resource_ptr` rejects null and misaligned resource pointers.
+        unsafe { queue.state.present_resource_ptr(res_ptr) }
+    } else {
+        // SAFETY: The caller supplies `planes` plane parameters, checked to be at most four.
+        let all = unsafe { read_planes(p_plane_params, planes) };
+        queue.state.present_planes(&all)
+    };
     if hr == crate::com::S_OK {
         queue.state.notify_present_x_completed(plane0.token);
     }
