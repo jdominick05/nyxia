@@ -13,7 +13,7 @@ use gantry_host_api::command::CommandListKind;
 use gantry_host_api::{CommandListId, GpuResult, HostGpu};
 use std::sync::Arc;
 
-use super::{InlineUploadBacking, InlineUploadBlock, PhaseRootState, Recording};
+use super::{InlineUploadBacking, InlineUploadBlock, PhaseRootState, Recording, SkippedCall};
 
 /// Shared Xbox-only PSB-bitcast gate predicate (#730, #923).
 ///
@@ -1455,6 +1455,14 @@ fn record_compute_psb_skip(
         gz,
         u8::try_from(rec.compute_root.descriptors.len()).unwrap_or(u8::MAX),
         u8::try_from(rec.compute_root.constants.len()).unwrap_or(u8::MAX),
+    );
+    rec.note_psb_skip(
+        &obj.state,
+        SkippedCall::Dispatch {
+            groups: [gx, gy, gz],
+            flags: None,
+        },
+        reason,
     );
     let pending_extents = if crate::frame_inspect::is_capturing() {
         let ord = rec.compute_pso.as_ref().and_then(|p| {
