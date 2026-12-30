@@ -4,6 +4,8 @@ mod commit;
 mod descriptor_heap;
 mod encoding;
 mod memory_heap;
+#[cfg(test)]
+mod poll_tests;
 mod recent_set;
 mod registry;
 mod scan;

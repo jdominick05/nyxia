@@ -4,9 +4,10 @@
 //! Run with `cargo test --release -p nyxia-d3d12 --lib descriptor_sync_cost -- --ignored
 //! --nocapture`.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gantry_host_api::HostGpu;
 use gantry_host_api::command::{
@@ -25,7 +26,7 @@ use gantry_host_api::resource::{BufferDesc, GpuAddress, MappedRange};
 use gantry_host_api::resource::{Format, TextureDesc, TextureUsage, TextureViewDesc};
 use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
 use gantry_host_api::{
-    BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, FenceId, GpuResult,
+    BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, FenceId, GpuError, GpuResult,
     GraphicsPipelineId, RootSignatureId, SwapchainId, TextureId, TextureViewId,
 };
 
@@ -39,8 +40,13 @@ use super::*;
 
 /// The mock host, but it accepts a heap as large as a title's and throws the writes away: the
 /// time of the host's own write path is not part of the figures.
-struct LargeHeapHost {
-    inner: MockHost,
+pub(super) struct LargeHeapHost {
+    pub(super) inner: MockHost,
+    /// For a test that holds a write: the first one says that it has begun, and
+    /// waits to be let go.
+    pub(super) hold: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    /// For a test of a host that fails a write: how many more to refuse.
+    pub(super) refuse: AtomicUsize,
 }
 
 impl HostGpu for LargeHeapHost {
@@ -100,6 +106,19 @@ impl HostGpu for LargeHeapHost {
         _first_slot: u32,
         _descriptors: &[Descriptor],
     ) -> GpuResult<()> {
+        let held = self.hold.lock().expect("hold").take();
+        if let Some((begun, go)) = held {
+            let _ = begun.send(());
+            let _ = go.recv_timeout(Duration::from_secs(10));
+        }
+        let refused = self
+            .refuse
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(1)
+            });
+        if refused.is_ok() {
+            return Err(GpuError::InvalidHandle);
+        }
         Ok(())
     }
     fn descriptors_written(&self, _range: DescriptorRange) {}
@@ -315,6 +334,8 @@ impl Bench {
     fn new() -> Self {
         let host: Arc<dyn HostGpu> = Arc::new(LargeHeapHost {
             inner: MockHost::new(),
+            hold: Mutex::default(),
+            refuse: AtomicUsize::new(0),
         });
         let registry = DescriptorRegistry::new();
         let mut desc = DescriptorHeapDesc::new(DescriptorKind::ShaderResourceView, SLOTS);

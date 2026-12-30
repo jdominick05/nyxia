@@ -393,6 +393,20 @@ fn lock_last_synced_for_scan(entry: &HeapEntry) -> std::sync::MutexGuard<'_, Vec
     words
 }
 
+/// Sort `(first slot, count)` ranges and join those that touch, so that what a sync keeps for the
+/// next one does not grow while the host goes on refusing a slot.
+fn merge_slot_ranges(ranges: &mut Vec<(u32, u32)>) {
+    ranges.sort_unstable();
+    ranges.dedup_by(|next, into| {
+        let end = into.0.saturating_add(into.1);
+        let joins = next.0 <= end;
+        if joins {
+            into.1 = end.max(next.0.saturating_add(next.1)) - into.0;
+        }
+        joins
+    });
+}
+
 impl DescriptorRegistry {
     /// Every texture view currently referenced by a CBV/SRV/UAV descriptor slot, for the memory
     /// ledger. Read-only: unlike [`Self::snapshot_cbv_srv_uav_heaps`] it prunes nothing, and it
@@ -1231,6 +1245,39 @@ impl DescriptorRegistry {
         }
     }
 
+    /// Bring the host heap of a write-watched heap up to date: what the guest wrote since the
+    /// last poll, and what an earlier sync could not get there. `false` when a range is still
+    /// not there, so that the caller does not count the heap as covered.
+    fn sync_watched_heap(
+        &self,
+        host: &dyn HostGpu,
+        entry: &HeapEntry,
+        backing: &super::storage::OwnedHeapBacking,
+    ) -> bool {
+        let Some(heap) = entry.host_heap.as_ref() else {
+            return false;
+        };
+        // A second submission waits here, not counting the heap as covered,
+        // until the slots this poll found are in the host heap. The owed ranges
+        // are changed where they are, so that an unwind loses none.
+        let mut owed = heap.lock_dirty_poll();
+        let total = entry.desc.num_descriptors;
+        let source = match backing.poll_dirty_slot_ranges(total) {
+            Some(ranges) => {
+                owed.extend(ranges);
+                merge_slot_ranges(&mut owed);
+                "dirty_page"
+            }
+            None => {
+                owed.clear();
+                owed.push((0, total));
+                "heap_scan"
+            }
+        };
+        owed.retain(|&(start, count)| !self.sync_heap_range(host, entry, start, count, source));
+        owed.is_empty()
+    }
+
     /// Scan all live shader-visible `CBV_SRV_UAV` and `SAMPLER` heaps for raw-copied Xbox CPU
     /// descriptor tokens and mirror changed/cleared slots into `host`.
     ///
@@ -1239,8 +1286,9 @@ impl DescriptorRegistry {
     /// heaps always perform a full scan.
     ///
     /// Returns the `HeapEntry` pointers this call brought up to date, so callers can skip the
-    /// bound-table sync of those heaps: every watched heap, and every other heap whose full scan
-    /// ran undisturbed. A descriptor written before the submission is seen by that scan.
+    /// bound-table sync of those heaps: every watched heap with no range still owed to the host,
+    /// and every other heap whose full scan ran undisturbed. A descriptor written before the
+    /// submission is seen by that scan.
     ///
     /// Snapshots heap entries and drops the `heaps` lock before scanning or invoking `host`.
     pub(crate) fn sync_all_shader_visible_heaps(&self, host: &dyn HostGpu) -> HashSet<usize> {
@@ -1263,14 +1311,9 @@ impl DescriptorRegistry {
             if let HeapCpuBacking::Owned(ref backing) = entry.cpu_backing
                 && backing.is_watched()
             {
-                if let Some(ranges) = backing.poll_dirty_slot_ranges(entry.desc.num_descriptors) {
-                    for (start_slot, count) in ranges {
-                        self.sync_heap_range(host, &entry, start_slot, count, "dirty_page");
-                    }
-                } else {
-                    self.sync_heap_range(host, &entry, 0, entry.desc.num_descriptors, "heap_scan");
+                if self.sync_watched_heap(host, &entry, backing) {
+                    covered.insert(Arc::as_ptr(&entry) as usize);
                 }
-                covered.insert(Arc::as_ptr(&entry) as usize);
             } else if self.sync_heap_range(host, &entry, 0, entry.desc.num_descriptors, "heap_scan")
             {
                 covered.insert(Arc::as_ptr(&entry) as usize);

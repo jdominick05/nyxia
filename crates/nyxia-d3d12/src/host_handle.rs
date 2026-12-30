@@ -556,6 +556,9 @@ pub struct OwnedDescriptorHeap {
     /// error) so an unexposed host heap is destroyed synchronously instead of
     /// lingering in the device reaper.
     destroy_immediately_on_drop: std::sync::atomic::AtomicBool,
+    /// Orders the polls of the write watch of this heap's guest memory, and keeps the slot
+    /// ranges a poll found that did not reach the host ([`Self::lock_dirty_poll`]).
+    dirty_poll: std::sync::Mutex<Vec<(u32, u32)>>,
 }
 
 impl OwnedDescriptorHeap {
@@ -571,6 +574,7 @@ impl OwnedDescriptorHeap {
             id,
             reaper,
             destroy_immediately_on_drop: std::sync::atomic::AtomicBool::new(false),
+            dirty_poll: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -584,6 +588,18 @@ impl OwnedDescriptorHeap {
     #[must_use]
     pub const fn id(&self) -> DescriptorHeapId {
         self.id
+    }
+
+    /// Held from a poll of the heap's write watch until what the poll found is
+    /// in this host heap. The poll resets the watch, so a second submission that
+    /// ran beside the first would find nothing and reach the host before the
+    /// slots did.
+    ///
+    /// The `(first slot, count)` ranges under the lock are those a poll found
+    /// that did not reach the host. The watch no longer reports them, so the
+    /// next sync has to take them from here.
+    pub(crate) fn lock_dirty_poll(&self) -> std::sync::MutexGuard<'_, Vec<(u32, u32)>> {
+        self.dirty_poll.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Mark an unexposed heap (whose creation failed before returning to the
