@@ -4,7 +4,7 @@ Engineering and workflow guidance for Nyxia (`AGPL-3.0-or-later`).
 
 ## Clean-Room & License Wall
 
-Nyxia is strictly **clean-room `AGPL-3.0-or-later`**. It consumes the public MIT-licensed Gantry crates (`gfx10-spv`, `gantry-host-api`, `gantry-host`) at the pinned git revision in `Cargo.toml`/`Cargo.lock` (currently `af840949b69e0e730ed4ad0874affe050855827f`) and public hardware/OS specifications only.
+Nyxia is strictly **clean-room `AGPL-3.0-or-later`**. It consumes the public MIT-licensed Gantry crates (`gfx10-spv`, `gantry-host-api`, `gantry-host`) at the pinned git revision in `Cargo.toml`/`Cargo.lock` (currently `af840949b69e0e730ed4ad0874affe050855827f`) and public hardware/OS specifications only, with the one exception for file layouts below.
 
 - **Never** copy source files, structs, shaders, captures, or keys from external emulators, private runtimes, or commercial titles, and never take layouts from external emulators or private runtimes.
 - **File layouts for interoperability (the one exception).** Where no public description exists, the layout of a data container that a title hands to the runtime may be worked out by looking at files the contributor owns, so that Nyxia can read it. This covers the layout only: offsets, sizes, and the meaning of fields. Program code is never disassembled for it or copied. Record each such layout in [docs/layout-provenance.md](docs/layout-provenance.md): what was observed, how, and what is inference. Nothing from the files (bytes, digests, names) enters the repository, and fixtures stay synthetic.

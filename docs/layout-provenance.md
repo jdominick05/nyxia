@@ -7,6 +7,7 @@ Each entry says what was observed, how it was checked, and what is inference. A 
 ## Console shader container (`NOBC` / `XBCH` / `FSSM`)
 
 - **Read by:** `crates/nyxia-d3d12/src/nobc_fssm/`.
-- **Source:** mostly the behavior of titles that the project owner ran: the runtime logged header words of the shaders that a title handed over, and the fields were worked out from them. The first offsets came in with #256 without a note on their source; this entry was added later from the owner's account.
+- **Source:** the behavior of titles that the project owner ran, apart from the public parts below: the runtime logged header words of the shaders that a title handed over, and the fields were worked out from them. The first offsets came in with #256 without a note on their source; this entry was added later from the owner's account.
 - **Public parts:** the outer `DXBC` container follows the public DirectX container description. Register fields such as `COMPUTE_PGM_RSRC2` follow the public Linux and LLVM sources named in [learnings/shaders.md](learnings/shaders.md).
 - **Checked by:** made-up containers in the unit tests. An unknown container version is refused.
+- **Still open:** this entry does not yet say field by field what was observed and what is inference. Three fallbacks are older than the rule above and guess where they should refuse: a compute shader without a preamble gets a thread group of 1 in Y and Z, a binding table that does not fit is read in an older form, and a binding without a usable parameter hint takes the only heap parameter that matches.
