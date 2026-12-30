@@ -581,7 +581,10 @@ fn fake_stream_oversize_and_zero_length_frames_rejected_and_server_recovers() {
     // Client 3 still gets a normal answer.
     let client3 = listener.connect();
     let ping = send_json_and_read(&client3, &json!({"id": 1, "method": "ping"}));
-    assert!(ping.ok);
+    assert!(
+        ping.ok,
+        "expected ok ping after oversize/zero-length clients, got {ping:?}"
+    );
     drop(client3);
 
     server.stop();
@@ -614,7 +617,10 @@ fn fake_stream_cutoff_header_and_cutoff_body_recover_for_next_client() {
     // Next client succeeds cleanly.
     let client3 = listener.connect();
     let ping = send_json_and_read(&client3, &json!({"id": 1, "method": "ping"}));
-    assert!(ping.ok);
+    assert!(
+        ping.ok,
+        "expected ok ping after cut-off header/body clients, got {ping:?}"
+    );
     drop(client3);
 
     server.stop();
@@ -651,7 +657,10 @@ fn fake_stream_wrong_json_returns_invalid_json_and_recovers() {
     // Next client succeeds cleanly.
     let client3 = listener.connect();
     let ping = send_json_and_read(&client3, &json!({"id": 7, "method": "ping"}));
-    assert!(ping.ok);
+    assert!(
+        ping.ok,
+        "expected ok ping after invalid JSON clients, got {ping:?}"
+    );
     drop(client3);
 
     server.stop();
@@ -708,10 +717,200 @@ fn fake_stream_client_leaves_in_the_middle_and_next_client_succeeds() {
     // Client 2 still succeeds cleanly.
     let client2 = listener.connect();
     let ping = send_json_and_read(&client2, &json!({"id": 2, "method": "ping"}));
-    assert!(ping.ok);
+    assert!(
+        ping.ok,
+        "expected ok ping after first client left before reading reply, got {ping:?}"
+    );
     drop(client2);
 
     server.stop();
+}
+
+#[test]
+fn fake_stream_zero_byte_sequential_fatal_error_and_mid_write_leaves_recover() {
+    let listener = FakeListener::new();
+    let mut server = DebugChannelServer::start_with_listener(
+        "fake-leaves".to_string(),
+        Arc::clone(&listener) as Arc<dyn LocalIpcListener>,
+        FakeProvider::new(),
+        fast_timings(),
+    )
+    .expect("start fake server");
+
+    // 1. Client connects and leaves immediately with zero bytes sent.
+    let zero_byte = listener.connect();
+    drop(zero_byte);
+    let client1 = listener.connect();
+    let ping1 = send_json_and_read(&client1, &json!({"id": 1, "method": "ping"}));
+    assert!(
+        ping1.ok,
+        "expected ok ping after zero-byte client left, got {ping1:?}"
+    );
+    assert_eq!(ping1.id, json!(1));
+    drop(client1);
+
+    // 2. Back-to-back sequential clients that each read their reply and drop must not get "busy".
+    for seq in 2..=11u64 {
+        let client = listener.connect();
+        let ping = send_json_and_read(&client, &json!({"id": seq, "method": "ping"}));
+        assert!(
+            ping.ok,
+            "expected ok ping on sequential client {seq}, got {ping:?}"
+        );
+        assert_eq!(ping.id, json!(seq));
+        drop(client);
+    }
+
+    // 3. Fatal-error clients that leave without reading the error reply (including unread trailing
+    //    bytes after an oversize header) must not block or poison the next client.
+    let bad_oversize = listener.connect();
+    let mut oversize_with_garbage = Vec::from(((MAX_REQUEST_BYTES as u32) + 1).to_le_bytes());
+    oversize_with_garbage.extend_from_slice(&[b'X'; 256]);
+    write_all_timeout(&bad_oversize, &oversize_with_garbage, DEFAULT_TIMEOUT)
+        .expect("write oversize frame with trailing bytes");
+    drop(bad_oversize);
+
+    let bad_json = listener.connect();
+    write_raw_frame(&bad_json, b"{broken", DEFAULT_TIMEOUT).expect("write broken json");
+    drop(bad_json);
+
+    let after_bad = listener.connect();
+    let ping_after_bad = send_json_and_read(&after_bad, &json!({"id": 20, "method": "ping"}));
+    assert!(
+        ping_after_bad.ok,
+        "expected ok ping after unread fatal-error clients left, got {ping_after_bad:?}"
+    );
+    assert_eq!(ping_after_bad.id, json!(20));
+    drop(after_bad);
+
+    // 4. Client leaves while the server is blocked mid-write on a full output buffer.
+    let mid_write = listener.connect_with_server_tx_cap(Some(8));
+    let req = serde_json::to_vec(&json!({"id": 21, "method": "ping"})).unwrap();
+    write_raw_frame(&mid_write, &req, DEFAULT_TIMEOUT).expect("write ping");
+    assert!(
+        mid_write.wait_until_rx_len(8, DEFAULT_TIMEOUT),
+        "server should fill the 8-byte buffer and block mid-write"
+    );
+    drop(mid_write);
+
+    let after_mid_write = listener.connect();
+    let ping_after_write =
+        send_json_and_read(&after_mid_write, &json!({"id": 22, "method": "ping"}));
+    assert!(
+        ping_after_write.ok,
+        "expected ok ping after client left mid-write, got {ping_after_write:?}"
+    );
+    assert_eq!(ping_after_write.id, json!(22));
+    drop(after_mid_write);
+
+    server.stop();
+}
+
+#[test]
+fn fake_stream_stalled_mid_frame_and_continuous_traffic_still_return_busy() {
+    // Part A: a live client stalled mid-header still causes a concurrent second client to get
+    // "busy" promptly, and once `frame_read_timeout` expires the next client succeeds.
+    {
+        let listener = FakeListener::new();
+        let mut timings = fast_timings();
+        timings.idle_poll_slice = Duration::from_millis(15);
+        timings.frame_read_timeout = Duration::from_millis(250);
+        let mut server = DebugChannelServer::start_with_listener(
+            "fake-stalled-mid-frame".to_string(),
+            Arc::clone(&listener) as Arc<dyn LocalIpcListener>,
+            FakeProvider::new(),
+            timings,
+        )
+        .expect("start fake server");
+
+        let stalled = listener.connect();
+        write_all_timeout(&stalled, &[0x20, 0x00], DEFAULT_TIMEOUT).expect("write partial header");
+
+        let extra = listener.connect();
+        let busy = read_response(&extra);
+        assert!(
+            !busy.ok,
+            "expected busy error while first client is stalled mid-frame, got {busy:?}"
+        );
+        assert_eq!(busy.protocol_version, PROTOCOL_VERSION);
+        assert_eq!(busy.error.as_deref(), Some("busy"));
+        drop(extra);
+
+        let deadline = Instant::now() + DEFAULT_TIMEOUT;
+        loop {
+            let next = listener.connect();
+            let resp = send_json_and_read(&next, &json!({"id": 2, "method": "ping"}));
+            if resp.ok {
+                assert_eq!(resp.id, json!(2));
+                drop(next);
+                break;
+            }
+            assert_eq!(
+                resp.error.as_deref(),
+                Some("busy"),
+                "expected only busy while waiting for stalled client eviction, got {resp:?}"
+            );
+            drop(next);
+            assert!(
+                Instant::now() < deadline,
+                "stalled mid-frame client blocked next client past frame_read_timeout"
+            );
+            thread::sleep(Duration::from_millis(15));
+        }
+        drop(stalled);
+
+        server.stop();
+    }
+
+    // Part B: a live client sending continuous back-to-back requests still causes a concurrent
+    // second client to get "busy" without disrupting the active client.
+    {
+        let listener = FakeListener::new();
+        let mut timings = fast_timings();
+        timings.idle_poll_slice = Duration::from_millis(15);
+        let mut server = DebugChannelServer::start_with_listener(
+            "fake-continuous-busy".to_string(),
+            Arc::clone(&listener) as Arc<dyn LocalIpcListener>,
+            FakeProvider::new(),
+            timings,
+        )
+        .expect("start fake server");
+
+        let client1 = listener.connect();
+        let first = send_json_and_read(&client1, &json!({"id": 1, "method": "ping"}));
+        assert!(first.ok, "expected initial ping ok, got {first:?}");
+
+        let stop_c1 = Arc::new(AtomicBool::new(false));
+        let c1_stop = Arc::clone(&stop_c1);
+        let c1_thread = thread::spawn(move || {
+            let deadline = Instant::now() + DEFAULT_TIMEOUT;
+            let mut seq = 2u64;
+            while !c1_stop.load(Ordering::Acquire) && Instant::now() < deadline {
+                let resp = send_json_and_read(&client1, &json!({"id": seq, "method": "ping"}));
+                assert!(
+                    resp.ok,
+                    "active client ping {seq} must not be disrupted, got {resp:?}"
+                );
+                seq += 1;
+            }
+            drop(client1);
+        });
+
+        let client2 = listener.connect();
+        let busy = read_response(&client2);
+        stop_c1.store(true, Ordering::Release);
+        drop(client2);
+        c1_thread.join().expect("client 1 thread should join");
+
+        assert!(
+            !busy.ok,
+            "expected busy error while first client streams requests, got {busy:?}"
+        );
+        assert_eq!(busy.protocol_version, PROTOCOL_VERSION);
+        assert_eq!(busy.error.as_deref(), Some("busy"));
+
+        server.stop();
+    }
 }
 
 #[test]
@@ -963,4 +1162,99 @@ fn real_os_ipc_silent_client_timeout_second_client_and_shutdown() {
     stop_thread.join().expect("stop thread should join");
     drop(client2);
     drop(silent_client);
+}
+
+fn connect_real_after_peer_left(channel: &str) -> Box<dyn LocalIpcStream> {
+    #[cfg(not(windows))]
+    {
+        connect_local_ipc(channel).expect("Unix client should connect immediately")
+    }
+    #[cfg(windows)]
+    {
+        // On Windows (`nMaxInstances = 1`), the single pipe instance can transiently report
+        // `ERROR_PIPE_BUSY` (`WouldBlock`) while the server finishes `DisconnectNamedPipe` and
+        // re-arms `ConnectNamedPipe` after the previous client dropped.
+        let deadline = Instant::now() + DEFAULT_TIMEOUT;
+        loop {
+            match connect_local_ipc(channel) {
+                Ok(stream) => return stream,
+                Err(OsError::Io(ref err)) if err.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for Windows pipe instance to reset after peer left"
+                    );
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(other) => {
+                    panic!("unexpected Windows connect error after previous client left: {other:?}")
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn real_os_ipc_client_leaves_at_every_stage_and_next_client_succeeds() {
+    let channel = unique_test_channel("leave");
+    let listener = bind_local_ipc(&channel).expect("bind real OS local IPC listener");
+    let mut timings = fast_timings();
+    timings.idle_poll_slice = Duration::from_millis(50);
+    let mut server = DebugChannelServer::start_with_listener(
+        channel.clone(),
+        Arc::from(listener),
+        FakeProvider::new(),
+        timings,
+    )
+    .expect("start debug server over real OS IPC");
+
+    let assert_next_ping_ok = |id: u64, stage: &str| {
+        let client = connect_real_after_peer_left(&channel);
+        let ping = send_json_and_read(client.as_ref(), &json!({"id": id, "method": "ping"}));
+        assert!(ping.ok, "expected ok ping after {stage}, got {ping:?}");
+        assert_eq!(ping.protocol_version, PROTOCOL_VERSION);
+        assert_eq!(ping.id, json!(id));
+        drop(client);
+    };
+
+    // 1. Client connects and leaves immediately (0 bytes).
+    let c_zero = connect_real_after_peer_left(&channel);
+    drop(c_zero);
+    assert_next_ping_ok(1, "zero-byte disconnect");
+
+    // 2. Client writes cut-off 2-byte header and leaves.
+    let c_hdr = connect_real_after_peer_left(&channel);
+    write_all_timeout(c_hdr.as_ref(), &[0x10, 0x00], DEFAULT_TIMEOUT)
+        .expect("write partial header");
+    drop(c_hdr);
+    assert_next_ping_ok(2, "cut-off header disconnect");
+
+    // 3. Client writes cut-off body (declares 40 bytes, writes 8) and leaves.
+    let c_body = connect_real_after_peer_left(&channel);
+    let mut partial_body = Vec::new();
+    partial_body.extend_from_slice(&40u32.to_le_bytes());
+    partial_body.extend_from_slice(b"{\"id\":1,");
+    write_all_timeout(c_body.as_ref(), &partial_body, DEFAULT_TIMEOUT).expect("write partial body");
+    drop(c_body);
+    assert_next_ping_ok(3, "cut-off body disconnect");
+
+    // 4. Client writes oversize header plus unread trailing garbage and leaves without reading.
+    let c_oversize = connect_real_after_peer_left(&channel);
+    let mut oversize = Vec::from(((MAX_REQUEST_BYTES as u32) + 1).to_le_bytes());
+    oversize.extend_from_slice(&[b'Z'; 512]);
+    write_all_timeout(c_oversize.as_ref(), &oversize, DEFAULT_TIMEOUT)
+        .expect("write oversize frame with trailing bytes");
+    drop(c_oversize);
+    assert_next_ping_ok(4, "oversize frame without reading reply");
+
+    // 5. Client writes a complete valid request and leaves immediately without reading the reply.
+    let c_noreply = connect_real_after_peer_left(&channel);
+    let req = serde_json::to_vec(&json!({"id": 99, "method": "ping"})).unwrap();
+    write_raw_frame(c_noreply.as_ref(), &req, DEFAULT_TIMEOUT).expect("write ping");
+    drop(c_noreply);
+    assert_next_ping_ok(5, "leaving before reading reply");
+
+    // 6. Clean sequential handoff right after the previous client read its reply and dropped.
+    assert_next_ping_ok(6, "clean sequential disconnect");
+
+    server.stop();
 }

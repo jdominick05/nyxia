@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use nyxia_os::{LocalIpcStream, OsResult, read_exact_timeout, write_all_timeout};
+use nyxia_os::{LocalIpcStream, OsResult, write_all_timeout};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -172,7 +172,7 @@ pub(crate) fn read_framed_payload(
 ) -> OsResult<Vec<u8>> {
     let deadline = std::time::Instant::now() + timeout;
     let mut header = [0u8; 4];
-    read_exact_timeout(stream, &mut header, timeout)?;
+    nyxia_os::read_exact_timeout(stream, &mut header, timeout)?;
     let len = u32::from_le_bytes(header) as usize;
     if len == 0 || len > max_bytes {
         return Err(nyxia_os::OsError::InvalidArgument(
@@ -181,19 +181,6 @@ pub(crate) fn read_framed_payload(
     }
     let remaining = deadline.saturating_duration_since(std::time::Instant::now());
     let mut payload = vec![0u8; len];
-    read_exact_timeout(stream, &mut payload, remaining)?;
+    nyxia_os::read_exact_timeout(stream, &mut payload, remaining)?;
     Ok(payload)
-}
-
-/// Read the remaining bytes of a partially-read 4-byte length header and validate the frame length.
-pub(crate) fn finish_request_header(
-    stream: &dyn LocalIpcStream,
-    header: &mut [u8; 4],
-    have: usize,
-    timeout: Duration,
-) -> OsResult<usize> {
-    if have < 4 {
-        read_exact_timeout(stream, &mut header[have..], timeout)?;
-    }
-    Ok(u32::from_le_bytes(*header) as usize)
 }

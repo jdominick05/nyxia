@@ -18,7 +18,7 @@ use std::mem::size_of;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_BROKEN_PIPE, ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING, ERROR_NO_DATA,
@@ -286,6 +286,13 @@ impl Drop for AcceptActiveGuard<'_> {
     }
 }
 
+/// Outcome of waiting on an overlapped `ConnectNamedPipe`.
+enum ConnectWait {
+    Connected,
+    TimedOut,
+    PeerClosedBeforeAccept,
+}
+
 /// Single-instance Windows named pipe listener (`\\.\pipe\<name>`).
 pub struct WindowsLocalIpcListener {
     endpoint: String,
@@ -352,7 +359,7 @@ impl WindowsLocalIpcListener {
         io_event: HANDLE,
         overlapped: &mut OVERLAPPED,
         timeout: Option<Duration>,
-    ) -> OsResult<bool> {
+    ) -> OsResult<ConnectWait> {
         let handles = [io_event, self.inner.shutdown_event];
         let wait_ms = duration_to_wait_ms(timeout);
         // SAFETY: Both event handles remain valid for the duration of this wait.
@@ -364,10 +371,18 @@ impl WindowsLocalIpcListener {
             let ok =
                 unsafe { GetOverlappedResult(self.inner.pipe, overlapped, &mut transferred, 1) };
             if ok != 0 {
-                return Ok(true);
+                return Ok(ConnectWait::Connected);
             }
             // SAFETY: Reading thread's last Win32 error.
             let err = unsafe { GetLastError() };
+            if err == ERROR_NO_DATA {
+                // Client connected and left before `ConnectNamedPipe` completed; reset the pipe.
+                // SAFETY: `pipe` is a valid server named pipe handle.
+                unsafe {
+                    let _ = DisconnectNamedPipe(self.inner.pipe);
+                }
+                return Ok(ConnectWait::PeerClosedBeforeAccept);
+            }
             if err == ERROR_OPERATION_ABORTED || self.inner.closed.load(Ordering::Acquire) {
                 return Err(OsError::Io(io::Error::new(
                     io::ErrorKind::Interrupted,
@@ -377,6 +392,9 @@ impl WindowsLocalIpcListener {
             return Err(OsError::Io(io::Error::from_raw_os_error(err as i32)));
         }
 
+        let wait_err = (wait_res != WAIT_TIMEOUT && wait_res != WAIT_OBJECT_0 + 1)
+            .then(io::Error::last_os_error);
+
         // Timeout, shutdown, or wait failure: cancel this overlapped connect and wait for kernel
         // completion BEFORE popping stack `overlapped`.
         // SAFETY: `pipe` and `overlapped` stay valid until `GetOverlappedResult(..., 1)` returns.
@@ -384,10 +402,17 @@ impl WindowsLocalIpcListener {
             let _ = CancelIoEx(self.inner.pipe, overlapped);
             GetOverlappedResult(self.inner.pipe, overlapped, &mut transferred, 1)
         };
+        let cancel_err = if completed == 0 {
+            // SAFETY: Reading thread's last Win32 error from `GetOverlappedResult`.
+            unsafe { GetLastError() }
+        } else {
+            0
+        };
 
         if wait_res == WAIT_OBJECT_0 + 1 || self.inner.closed.load(Ordering::Acquire) {
-            if completed != 0 {
-                // Client connected during shutdown; disconnect immediately before reporting closed.
+            if completed != 0 || cancel_err == ERROR_NO_DATA {
+                // Client connected (and possibly disconnected) during shutdown; disconnect before
+                // reporting closed.
                 // SAFETY: `pipe` is a valid server named pipe handle.
                 unsafe {
                     let _ = DisconnectNamedPipe(self.inner.pipe);
@@ -402,12 +427,28 @@ impl WindowsLocalIpcListener {
         if wait_res == WAIT_TIMEOUT {
             if completed != 0 {
                 // Client connected in the race window before `CancelIoEx` took effect.
-                return Ok(true);
+                return Ok(ConnectWait::Connected);
             }
-            return Ok(false);
+            if cancel_err == ERROR_NO_DATA {
+                // Client connected and left in the race window before `CancelIoEx`; reset pipe.
+                // SAFETY: `pipe` is a valid server named pipe handle.
+                unsafe {
+                    let _ = DisconnectNamedPipe(self.inner.pipe);
+                }
+                return Ok(ConnectWait::PeerClosedBeforeAccept);
+            }
+            return Ok(ConnectWait::TimedOut);
         }
 
-        Err(OsError::Io(io::Error::last_os_error()))
+        if completed != 0 || cancel_err == ERROR_NO_DATA {
+            // SAFETY: `pipe` is a valid server named pipe handle.
+            unsafe {
+                let _ = DisconnectNamedPipe(self.inner.pipe);
+            }
+        }
+        Err(OsError::Io(
+            wait_err.unwrap_or_else(io::Error::last_os_error),
+        ))
     }
 }
 
@@ -463,13 +504,16 @@ impl LocalIpcListener for WindowsLocalIpcListener {
         let event_guard = self.accept_event.lock().unwrap_or_else(|e| e.into_inner());
         let io_event = *event_guard;
 
-        for _ in 0..2 {
+        let deadline = timeout.map(|d| Instant::now() + d);
+
+        for _ in 0..8 {
             if self.inner.closed.load(Ordering::Acquire) {
                 return Err(OsError::Io(io::Error::new(
                     io::ErrorKind::Interrupted,
                     "local IPC listener closed",
                 )));
             }
+            let remaining = deadline.map(|limit| limit.saturating_duration_since(Instant::now()));
             // SAFETY: `io_event` is a valid manual-reset event serialized by `event_guard`.
             unsafe {
                 let _ = ResetEvent(io_event);
@@ -478,34 +522,53 @@ impl LocalIpcListener for WindowsLocalIpcListener {
             // SAFETY: `self.inner.pipe` is a valid overlapped server named pipe and `overlapped`
             // stays live until completion or `GetOverlappedResult(..., 1)` returns.
             let ok = unsafe { ConnectNamedPipe(self.inner.pipe, &mut overlapped) };
-            let connected = if ok != 0 {
-                true
+            let outcome = if ok != 0 {
+                ConnectWait::Connected
             } else {
                 // SAFETY: Reading calling thread's last Win32 error.
                 let err = unsafe { GetLastError() };
                 match err {
-                    ERROR_PIPE_CONNECTED => true,
-                    ERROR_IO_PENDING => self.wait_connect(io_event, &mut overlapped, timeout)?,
+                    ERROR_PIPE_CONNECTED => ConnectWait::Connected,
+                    ERROR_IO_PENDING => self.wait_connect(io_event, &mut overlapped, remaining)?,
                     ERROR_NO_DATA => {
                         // A client connected and disconnected before `ConnectNamedPipe`; reset and
-                        // retry once.
+                        // retry within the remaining deadline.
                         // SAFETY: `self.inner.pipe` is a valid server named pipe handle.
                         unsafe {
                             let _ = DisconnectNamedPipe(self.inner.pipe);
                         }
-                        continue;
+                        ConnectWait::PeerClosedBeforeAccept
                     }
                     _ => return Err(OsError::Io(io::Error::from_raw_os_error(err as i32))),
                 }
             };
 
-            if !connected {
-                return Ok(None);
+            match outcome {
+                ConnectWait::Connected => {
+                    let stream = match WindowsPipeStream::new(Arc::clone(&self.inner), true) {
+                        Ok(stream) => stream,
+                        Err(err) => {
+                            // SAFETY: `self.inner.pipe` was just connected and must not remain
+                            // attached when returning an error.
+                            unsafe {
+                                let _ = DisconnectNamedPipe(self.inner.pipe);
+                            }
+                            return Err(err);
+                        }
+                    };
+                    active_guard.armed = false;
+                    return Ok(Some(Box::new(stream)));
+                }
+                ConnectWait::TimedOut => return Ok(None),
+                ConnectWait::PeerClosedBeforeAccept => {
+                    if let Some(limit) = deadline
+                        && Instant::now() >= limit
+                    {
+                        return Ok(None);
+                    }
+                    continue;
+                }
             }
-
-            let stream = WindowsPipeStream::new(Arc::clone(&self.inner), true)?;
-            active_guard.armed = false;
-            return Ok(Some(Box::new(stream)));
         }
 
         Ok(None)
@@ -581,12 +644,23 @@ impl WindowsPipeStream {
             return map_pipe_io_error(err, is_read, self.is_closed());
         }
 
+        let wait_err = (wait_res != WAIT_TIMEOUT
+            && wait_res != WAIT_OBJECT_0 + 1
+            && wait_res != WAIT_OBJECT_0 + 2)
+            .then(io::Error::last_os_error);
+
         // Timeout, cancellation, or wait error: cancel this overlapped request and wait for kernel
         // completion BEFORE returning so stack `overlapped` and caller's buffer stay valid.
         // SAFETY: `pipe` and `overlapped` remain live until `GetOverlappedResult(..., 1)` returns.
         let completed = unsafe {
             let _ = CancelIoEx(self.inner.pipe, overlapped);
             GetOverlappedResult(self.inner.pipe, overlapped, &mut transferred, 1)
+        };
+        let cancel_err = if completed == 0 {
+            // SAFETY: Reading calling thread's last Win32 error from `GetOverlappedResult`.
+            unsafe { GetLastError() }
+        } else {
+            0
         };
 
         if wait_res == WAIT_OBJECT_0 + 1 || wait_res == WAIT_OBJECT_0 + 2 || self.is_closed() {
@@ -601,13 +675,18 @@ impl WindowsPipeStream {
                 // Operation finished just before cancellation took effect; preserve byte integrity.
                 return Ok(transferred as usize);
             }
+            if cancel_err != 0 && cancel_err != ERROR_OPERATION_ABORTED {
+                return map_pipe_io_error(cancel_err, is_read, self.is_closed());
+            }
             return Err(OsError::Io(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "local IPC operation timed out",
             )));
         }
 
-        Err(OsError::Io(io::Error::last_os_error()))
+        Err(OsError::Io(
+            wait_err.unwrap_or_else(io::Error::last_os_error),
+        ))
     }
 }
 

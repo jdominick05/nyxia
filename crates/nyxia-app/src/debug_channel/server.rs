@@ -6,12 +6,12 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use nyxia_os::{LocalIpcListener, LocalIpcStream, OsError, OsResult, read_exact_timeout};
+use nyxia_os::{LocalIpcListener, LocalIpcStream, OsError, OsResult};
 use serde_json::Value;
 
 use super::protocol::{
     MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, ParsedRequest, RequestParseError, ResponseEnvelope,
-    finish_request_header, parse_request_bytes, write_response_frame_with_limit,
+    parse_request_bytes, write_response_frame_with_limit,
 };
 use super::session::{CounterSections, DebugDataProvider};
 
@@ -209,13 +209,16 @@ fn reject_waiting_clients_as_busy(shared: &ServerShared, timings: &DebugChannelT
                     "busy",
                     "another client is already connected",
                 );
-                let _ = write_response_frame_with_limit(
+                if write_response_frame_with_limit(
                     extra.as_ref(),
                     &reply,
                     timings.max_response_bytes,
                     timings.busy_write_timeout,
-                );
-                linger_before_close(extra.as_ref(), &shared.stop, timings.busy_close_linger);
+                )
+                .is_ok()
+                {
+                    linger_before_close(extra.as_ref(), &shared.stop, timings.busy_close_linger);
+                }
                 extra.close();
             }
             Ok(None) | Err(_) => break,
@@ -228,7 +231,7 @@ fn linger_before_close(stream: &dyn LocalIpcStream, stop: &AtomicBool, linger: D
         return;
     }
     let deadline = Instant::now() + linger;
-    let mut drain = [0u8; 64];
+    let mut drain = [0u8; 256];
     while !stop.load(Ordering::Acquire) {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -249,13 +252,69 @@ fn send_fatal_error(
     detail: &'static str,
 ) {
     let reply = ResponseEnvelope::err(Value::Null, error, detail);
-    let _ = write_response_frame_with_limit(
+    if write_response_frame_with_limit(
         stream,
         &reply,
         timings.max_response_bytes,
         timings.write_timeout,
-    );
-    linger_before_close(stream, stop, timings.error_close_linger);
+    )
+    .is_ok()
+    {
+        linger_before_close(stream, stop, timings.error_close_linger);
+    }
+}
+
+fn read_exact_for_active_client(
+    shared: &ServerShared,
+    stream: &dyn LocalIpcStream,
+    buf: &mut [u8],
+    deadline: Instant,
+    timings: &DebugChannelTimings,
+    last_busy_sweep: &mut Instant,
+) -> OsResult<()> {
+    let mut offset = 0usize;
+    while offset < buf.len() {
+        if shared.stop.load(Ordering::Acquire) {
+            return Err(OsError::Io(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "debug channel server stopping",
+            )));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(OsError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "debug channel frame read timed out",
+            )));
+        }
+        let slice = timings
+            .idle_poll_slice
+            .max(Duration::from_millis(1))
+            .min(remaining);
+        match stream.read(&mut buf[offset..], Some(slice)) {
+            Ok(0) => {
+                return Err(OsError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "debug channel peer closed mid-frame",
+                )));
+            }
+            Ok(n) => offset += n,
+            Err(OsError::Io(ref err)) if err.kind() == io::ErrorKind::TimedOut => {
+                if shared.stop.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    return Err(OsError::Io(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "debug channel frame read timed out",
+                    )));
+                }
+                // Peer has not closed and is still stalling mid-frame; reject waiting Unix clients
+                // promptly instead of making them wait for `frame_read_timeout`.
+                reject_waiting_clients_as_busy(shared, timings);
+                *last_busy_sweep = Instant::now();
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 fn handle_client(
@@ -264,7 +323,9 @@ fn handle_client(
     provider: &dyn DebugDataProvider,
     timings: &DebugChannelTimings,
 ) {
-    reject_waiting_clients_as_busy(shared, timings);
+    let mut completed_requests: u64 = 0;
+    let mut last_busy_sweep = Instant::now();
+
     loop {
         let mut header = [0u8; 4];
         let mut have = 0usize;
@@ -274,26 +335,46 @@ fn handle_client(
             if shared.stop.load(Ordering::Acquire) {
                 return;
             }
-            reject_waiting_clients_as_busy(shared, timings);
             let remaining_idle = timings.idle_timeout.saturating_sub(last_activity.elapsed());
             if remaining_idle.is_zero() {
                 return;
             }
-            let slice = timings.idle_poll_slice.min(remaining_idle);
+            let slice = timings
+                .idle_poll_slice
+                .max(Duration::from_millis(1))
+                .min(remaining_idle);
             match stream.read(&mut header[..], Some(slice)) {
                 Ok(0) => return,
                 Ok(n) => have = n,
-                Err(OsError::Io(ref err)) if err.kind() == io::ErrorKind::TimedOut => continue,
+                Err(OsError::Io(ref err)) if err.kind() == io::ErrorKind::TimedOut => {
+                    if shared.stop.load(Ordering::Acquire)
+                        || last_activity.elapsed() >= timings.idle_timeout
+                    {
+                        return;
+                    }
+                    // The active client did not send EOF and still has idle budget left; reject
+                    // any waiting Unix clients as busy without disturbing this session.
+                    reject_waiting_clients_as_busy(shared, timings);
+                    last_busy_sweep = Instant::now();
+                }
                 Err(_) => return,
             }
         }
 
         let frame_deadline = Instant::now() + timings.frame_read_timeout;
-        let payload_len =
-            match finish_request_header(stream, &mut header, have, timings.frame_read_timeout) {
-                Ok(len) => len,
-                Err(_) => return,
-            };
+        if read_exact_for_active_client(
+            shared,
+            stream,
+            &mut header[have..],
+            frame_deadline,
+            timings,
+            &mut last_busy_sweep,
+        )
+        .is_err()
+        {
+            return;
+        }
+        let payload_len = u32::from_le_bytes(header) as usize;
 
         if payload_len == 0 {
             send_fatal_error(
@@ -316,17 +397,31 @@ fn handle_client(
             return;
         }
 
-        let remaining_frame = frame_deadline.saturating_duration_since(Instant::now());
-        if remaining_frame.is_zero() {
+        if Instant::now() >= frame_deadline {
             return;
         }
         let mut payload = vec![0u8; payload_len];
-        if read_exact_timeout(stream, &mut payload, remaining_frame).is_err() {
+        if read_exact_for_active_client(
+            shared,
+            stream,
+            &mut payload,
+            frame_deadline,
+            timings,
+            &mut last_busy_sweep,
+        )
+        .is_err()
+        {
             return;
         }
 
         let response = match parse_request_bytes(&payload) {
-            Ok(req) => dispatch_request(req, provider),
+            Ok(req) => {
+                if completed_requests > 0 && last_busy_sweep.elapsed() >= timings.idle_poll_slice {
+                    reject_waiting_clients_as_busy(shared, timings);
+                    last_busy_sweep = Instant::now();
+                }
+                dispatch_request(req, provider)
+            }
             Err(RequestParseError::InvalidJson(detail)) => {
                 send_fatal_error(stream, &shared.stop, timings, "invalid_json", detail);
                 return;
@@ -346,7 +441,7 @@ fn handle_client(
         {
             return;
         }
-        reject_waiting_clients_as_busy(shared, timings);
+        completed_requests = completed_requests.saturating_add(1);
     }
 }
 

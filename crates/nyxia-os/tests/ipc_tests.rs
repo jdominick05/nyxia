@@ -309,6 +309,160 @@ fn local_ipc_close_wakes_pending_read() {
     handle.join().expect("read thread should join");
 }
 
+#[test]
+fn local_ipc_peer_disconnect_cleanup_leaves_no_stale_state() {
+    let name = unique_channel_name("cleanup");
+    let listener: Arc<dyn LocalIpcListener> =
+        Arc::from(bind_local_ipc(&name).expect("bind_local_ipc should succeed"));
+
+    // 1. Client 1 connects and disconnects immediately before `accept()` runs.
+    let c1 = connect_local_ipc(&name).expect("client 1 should connect");
+    drop(c1);
+
+    let (tx, rx) = mpsc::channel();
+    let c3_prefix_read = BoundedGate::new();
+    let c5_accepted = BoundedGate::new();
+    let c5_dropped = BoundedGate::new();
+    let _c5_drop_guard = c5_dropped.release_guard();
+
+    let server_listener = Arc::clone(&listener);
+    let server_c3_prefix_read = Arc::clone(&c3_prefix_read);
+    let server_c5_accepted = Arc::clone(&c5_accepted);
+    let server_c5_dropped = Arc::clone(&c5_dropped);
+    let server_thread = thread::spawn(move || {
+        let _c3_guard = server_c3_prefix_read.release_guard();
+        let _c5_acc_guard = server_c5_accepted.release_guard();
+
+        // Recover from client 1's pre-accept disconnect (Windows resets via `ERROR_NO_DATA` +
+        // `DisconnectNamedPipe`; Unix returns client 1 and immediately sees EOF) and serve
+        // client 2.
+        let mut msg = [0u8; 4];
+        loop {
+            let s = server_listener
+                .accept(Some(DEFAULT_TIMEOUT))
+                .expect("accept should recover from pre-accept disconnect")
+                .expect("client 2 should connect");
+            match read_exact_timeout(s.as_ref(), &mut msg, DEFAULT_TIMEOUT) {
+                Ok(()) => {
+                    assert_eq!(&msg, b"next");
+                    write_all_timeout(s.as_ref(), b"ok!!", DEFAULT_TIMEOUT)
+                        .expect("reply to client 2");
+                    drop(s);
+                    break;
+                }
+                Err(OsError::Io(ref err)) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                    drop(s);
+                }
+                Err(other) => {
+                    panic!("unexpected read error after pre-accept disconnect: {other:?}")
+                }
+            }
+        }
+
+        // 2. Read only 2 bytes of client 3's payload and drop the stream; client 4 must not see
+        //    any leftover unread bytes.
+        let s3 = server_listener
+            .accept(Some(DEFAULT_TIMEOUT))
+            .expect("accept client 3")
+            .expect("client 3 should connect");
+        let mut head = [0u8; 2];
+        read_exact_timeout(s3.as_ref(), &mut head, DEFAULT_TIMEOUT)
+            .expect("read prefix from client 3");
+        assert_eq!(&head, b"st");
+        server_c3_prefix_read.release();
+        drop(s3);
+
+        let s4 = server_listener
+            .accept(Some(DEFAULT_TIMEOUT))
+            .expect("accept client 4")
+            .expect("client 4 should connect");
+        let mut clean = [0u8; 4];
+        read_exact_timeout(s4.as_ref(), &mut clean, DEFAULT_TIMEOUT).expect("read from client 4");
+        assert_eq!(&clean, b"good");
+        write_all_timeout(s4.as_ref(), b"good", DEFAULT_TIMEOUT).expect("echo to client 4");
+        drop(s4);
+
+        // 3. Client 5 closes after accept and before the server writes; write must report
+        //    BrokenPipe and client 6 must still round-trip cleanly.
+        let s5 = server_listener
+            .accept(Some(DEFAULT_TIMEOUT))
+            .expect("accept client 5")
+            .expect("client 5 should connect");
+        server_c5_accepted.release();
+        server_c5_dropped.wait("wait for client 5 to close before writing");
+        let write_err = s5
+            .write(b"late", Some(DEFAULT_TIMEOUT))
+            .expect_err("write to closed peer must fail");
+        assert!(
+            matches!(write_err, OsError::Io(ref e) if e.kind() == io::ErrorKind::BrokenPipe),
+            "expected BrokenPipe when writing after peer closed, got {write_err:?}"
+        );
+        drop(s5);
+
+        let s6 = server_listener
+            .accept(Some(DEFAULT_TIMEOUT))
+            .expect("accept client 6")
+            .expect("client 6 should connect after BrokenPipe");
+        let mut final_msg = [0u8; 4];
+        read_exact_timeout(s6.as_ref(), &mut final_msg, DEFAULT_TIMEOUT)
+            .expect("read from client 6");
+        write_all_timeout(s6.as_ref(), &final_msg, DEFAULT_TIMEOUT).expect("echo to client 6");
+        let _ = tx.send(final_msg);
+    });
+
+    let connect_retry = |chan: &str| {
+        let deadline = std::time::Instant::now() + DEFAULT_TIMEOUT;
+        loop {
+            match connect_local_ipc(chan) {
+                Ok(stream) => return stream,
+                Err(OsError::Io(ref err)) if err.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "timed out waiting for local IPC slot"
+                    );
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(other) => panic!("unexpected connect error: {other:?}"),
+            }
+        }
+    };
+
+    let c2 = connect_retry(&name);
+    write_all_timeout(c2.as_ref(), b"next", DEFAULT_TIMEOUT).expect("client 2 write");
+    let mut c2_reply = [0u8; 4];
+    read_exact_timeout(c2.as_ref(), &mut c2_reply, DEFAULT_TIMEOUT).expect("client 2 read");
+    assert_eq!(&c2_reply, b"ok!!");
+    drop(c2);
+
+    let c3 = connect_retry(&name);
+    write_all_timeout(c3.as_ref(), b"stale-garbage", DEFAULT_TIMEOUT).expect("client 3 write");
+    c3_prefix_read.wait("wait for server to read prefix from client 3");
+    drop(c3);
+
+    let c4 = connect_retry(&name);
+    write_all_timeout(c4.as_ref(), b"good", DEFAULT_TIMEOUT).expect("client 4 write");
+    let mut c4_reply = [0u8; 4];
+    read_exact_timeout(c4.as_ref(), &mut c4_reply, DEFAULT_TIMEOUT).expect("client 4 read");
+    assert_eq!(&c4_reply, b"good");
+    drop(c4);
+
+    let c5 = connect_retry(&name);
+    c5_accepted.wait("wait for server to accept client 5");
+    drop(c5);
+    c5_dropped.release();
+
+    let c6 = connect_retry(&name);
+    write_all_timeout(c6.as_ref(), b"done", DEFAULT_TIMEOUT).expect("client 6 write");
+    let mut c6_reply = [0u8; 4];
+    read_exact_timeout(c6.as_ref(), &mut c6_reply, DEFAULT_TIMEOUT).expect("client 6 read");
+    assert_eq!(&c6_reply, b"done");
+    drop(c6);
+
+    let echoed = recv_timeout(&rx, DEFAULT_TIMEOUT, "wait for client 6 server echo");
+    assert_eq!(&echoed, b"done");
+    server_thread.join().expect("server thread should join");
+}
+
 #[cfg(unix)]
 #[test]
 fn unix_ipc_enforces_0700_dir_and_0600_socket_and_removes_on_drop() {

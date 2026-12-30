@@ -474,7 +474,14 @@ impl LocalIpcListener for UnixLocalIpcListener {
                         }
                     }
                 }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    continue;
+                }
                 Err(err) => return Err(OsError::Io(err)),
             }
         }
@@ -614,7 +621,7 @@ impl LocalIpcStream for UnixIpcStream {
                     }
                 }
             }
-            if raw == libc::EPIPE {
+            if raw == libc::EPIPE || raw == libc::ECONNRESET {
                 return Err(OsError::Io(io::Error::new(
                     io::ErrorKind::BrokenPipe,
                     "local IPC peer disconnected",
