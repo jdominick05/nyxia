@@ -492,7 +492,7 @@ impl UnixLocalIpcListener {
 
     fn close_inner(&self, after_lock: impl FnOnce()) {
         self.wake.wake();
-        self.unlink_once.call_once(|| {
+        self.unlink_once.call_once_force(|_| {
             // SAFETY: `self.listener` remains open until `Drop::drop` finishes; `shutdown` on a
             // listening AF_UNIX socket stops new handshakes and drops queued backlog peers on
             // Linux (and returns harmless `ENOTCONN` on macOS). `wake.wake()` ran with `AcqRel`
