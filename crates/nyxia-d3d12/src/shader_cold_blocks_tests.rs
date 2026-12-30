@@ -216,6 +216,40 @@ fn a_save_cut_at_its_cap_keeps_what_it_holds_eligible() {
 }
 
 #[test]
+fn a_block_that_a_capped_save_dropped_is_translated_again_after_a_wrong_read() {
+    let dir = Dir::new("dropped");
+    let path = dir.0.join("shaders.spvcache");
+    let cache = saved_cache(&path);
+    let fake = Fake::default();
+    let reloads = own_reloads();
+    assert_eq!(move_to(&cache, &fake, reloads, &path), 4);
+
+    // The blocks are out; the next full save has room for only some of them.
+    lookup(&cache, 9);
+    let room = words(0).len() * 4 * 5 / 2;
+    let outcome = crate::shader_disk_cache::save_shader_cache_to_path_with_uncompressed_cap(
+        &cache, &path, room,
+    )
+    .expect("saved");
+    assert!(outcome.truncated_at_cap);
+
+    fake.0.gone.store(true, Ordering::Relaxed);
+    let translated = cache.misses();
+    for tag in [0, 1, 2, 3, 9] {
+        assert_eq!(lookup(&cache, tag), words(tag), "module {tag}");
+    }
+    let again = cache.misses() - translated;
+    assert!(
+        (1..4).contains(&again),
+        "only what the file lacked: {again}"
+    );
+    for tag in [0, 1, 2, 3, 9] {
+        assert_eq!(lookup(&cache, tag), words(tag), "module {tag}");
+    }
+    assert_eq!(cache.misses() - translated, again, "once each");
+}
+
+#[test]
 fn loaded_modules_count_as_saved_and_the_file_goes_with_the_cache() {
     let dir = Dir::new("loaded");
     let path = dir.0.join("shaders.spvcache");
