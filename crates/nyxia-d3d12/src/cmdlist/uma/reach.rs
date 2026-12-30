@@ -329,3 +329,42 @@ mod tests {
         );
     }
 }
+
+impl BufferAddressRegistry {
+    /// The entry over `address` whose host memory there is at `host_address`, as `(buffer,
+    /// offset, bytes left)`. Several entries can cover one address, and the newest need not be
+    /// the one a view was made from. One with `min_span` bytes left wins over a shorter one,
+    /// then the newest.
+    pub(crate) fn resolve_at_host_address(
+        &self,
+        host: &dyn HostGpu,
+        address: u64,
+        min_span: u64,
+        host_address: u64,
+    ) -> Option<(BufferId, u64, u64)> {
+        // An aliased address translates by the span: a view cut short by its buffer only does
+        // so for its first byte.
+        let whole = self.translate_lookup_va(address, min_span);
+        let first = self.translate_lookup_va(address, 1);
+        let entries = self.entries.read().unwrap_or_else(|p| p.into_inner());
+        let mut best: Option<((bool, u64), BufferId, u64, u64)> = None;
+        for at in [Some(whole), (first != whole).then_some(first)]
+            .into_iter()
+            .flatten()
+        {
+            entries.for_each_covering(at, |seq, base, size, id, _| {
+                let offset = at - base;
+                let left = size - offset;
+                let rank = (left >= min_span, seq);
+                if best.is_some_and(|(held, ..)| rank <= held) {
+                    return;
+                }
+                let found = host.buffer_address(id).ok().filter(|&b| b != 0);
+                if found.and_then(|b| b.checked_add(offset)) == Some(host_address) {
+                    best = Some((rank, id, offset, left));
+                }
+            });
+        }
+        best.map(|(_, id, offset, left)| (id, offset, left))
+    }
+}
