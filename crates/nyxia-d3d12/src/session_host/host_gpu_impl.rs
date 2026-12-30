@@ -29,7 +29,7 @@ use gantry_host_api::{
     TextureId, TextureViewId, TilePoolId,
 };
 
-use super::counters::{BufferResidencyKind, ResourceTracker, estimate_texture_bytes};
+use super::counters::{BufferResidencyKind, estimate_texture_bytes};
 use super::{ActiveMapping, CLOSED_PROBE_FENCE, MappingKey, SessionHostGpu};
 use crate::frame_cost::{self, Breakdown, Category, gpu::SpanKind};
 
@@ -72,7 +72,7 @@ impl HostGpu for SessionHostGpu {
     }
 
     fn device_info(&self) -> DeviceInfo {
-        self.inner_arc()
+        self.acquire_inner()
             .map_or(self.cached_device_info, |h| h.device_info())
     }
 
@@ -85,19 +85,16 @@ impl HostGpu for SessionHostGpu {
     fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
         let _cost = frame_cost::scope(Category::HostAlloc);
         let id = self.require_inner("create_buffer")?.create_buffer(desc)?;
-        self.track_resources(|t| {
-            t.insert_buffer(id, desc.size, BufferResidencyKind::Allocated);
-        });
+        self.resources
+            .insert_buffer(id, desc.size, BufferResidencyKind::Allocated);
         Ok(id)
     }
 
     fn destroy_buffer(&self, buffer: BufferId) {
         let _cost = frame_cost::scope(Category::HostAlloc);
-        if let Some(inner) = self.inner_arc() {
+        if let Some(inner) = self.acquire_inner() {
             inner.destroy_buffer(buffer);
-            self.track_resources(|t| {
-                t.remove_buffer(buffer);
-            });
+            self.resources.remove_buffer(buffer);
         }
     }
 
@@ -125,6 +122,8 @@ impl HostGpu for SessionHostGpu {
         };
         let inner_token = inner_range.host();
         let _ = inner_range;
+        let inner_arc = inner.clone_arc();
+        drop(inner);
         let inserted = {
             let mut mappings = self
                 .active_mappings
@@ -132,10 +131,13 @@ impl HostGpu for SessionHostGpu {
                 .unwrap_or_else(|e| e.into_inner());
             match mappings.entry(key) {
                 Entry::Vacant(slot) => {
-                    slot.insert(ActiveMapping { inner, inner_token });
+                    slot.insert(ActiveMapping {
+                        inner: inner_arc,
+                        inner_token,
+                    });
                     None
                 }
-                Entry::Occupied(_) => Some(inner),
+                Entry::Occupied(_) => Some(inner_arc),
             }
         };
         if let Some(dup_inner) = inserted {
@@ -201,32 +203,15 @@ impl HostGpu for SessionHostGpu {
         let _cost = frame_cost::scope(Category::HostAlloc);
         let id = self.require_inner("create_texture")?.create_texture(desc)?;
         let estimated_bytes = estimate_texture_bytes(desc);
-        self.track_resources(|t| {
-            ResourceTracker::insert_sized(
-                &mut t.textures,
-                &mut t.stats.textures,
-                &mut t.stats.live_texture_estimated_bytes,
-                &mut t.stats.peak_texture_estimated_bytes,
-                id,
-                estimated_bytes,
-            );
-        });
+        self.resources.insert_texture(id, estimated_bytes);
         Ok(id)
     }
 
     fn destroy_texture(&self, texture: TextureId) {
         let _cost = frame_cost::scope(Category::HostAlloc);
-        if let Some(inner) = self.inner_arc() {
+        if let Some(inner) = self.acquire_inner() {
             inner.destroy_texture(texture);
-            self.track_resources(|t| {
-                ResourceTracker::remove_sized(
-                    &mut t.textures,
-                    &mut t.stats.textures,
-                    &mut t.stats.live_texture_estimated_bytes,
-                    texture,
-                );
-                t.remove_image_views_of(texture);
-            });
+            self.resources.remove_texture(texture);
         }
     }
 
@@ -238,24 +223,14 @@ impl HostGpu for SessionHostGpu {
         let id = self
             .require_inner("create_texture_view")?
             .create_texture_view(desc)?;
-        self.track_resources(|t| {
-            ResourceTracker::insert_handle(&mut t.texture_views, &mut t.stats.texture_views, id);
-            t.insert_image_view(desc.texture, id);
-        });
+        self.resources.insert_texture_view(desc.texture, id);
         Ok(id)
     }
 
     fn destroy_texture_view(&self, view: TextureViewId) {
-        if let Some(inner) = self.inner_arc() {
+        if let Some(inner) = self.acquire_inner() {
             inner.destroy_texture_view(view);
-            self.track_resources(|t| {
-                ResourceTracker::remove_handle(
-                    &mut t.texture_views,
-                    &mut t.stats.texture_views,
-                    view,
-                );
-                t.remove_image_view(view);
-            });
+            self.resources.remove_texture_view(view);
         }
     }
 
@@ -267,18 +242,14 @@ impl HostGpu for SessionHostGpu {
             .create_descriptor_heap(desc)?;
         let stride = if desc.kind.is_sampler() { 16u64 } else { 32u64 };
         let estimated_bytes = u64::from(desc.count).saturating_mul(stride);
-        self.track_resources(|t| {
-            t.insert_descriptor_heap(id, estimated_bytes);
-        });
+        self.resources.insert_descriptor_heap(id, estimated_bytes);
         Ok(id)
     }
 
     fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
-        if let Some(inner) = self.inner_arc() {
+        if let Some(inner) = self.acquire_inner() {
             inner.destroy_descriptor_heap(heap);
-            self.track_resources(|t| {
-                t.remove_descriptor_heap(heap);
-            });
+            self.resources.remove_descriptor_heap(heap);
         }
     }
 
@@ -298,7 +269,7 @@ impl HostGpu for SessionHostGpu {
     }
 
     fn descriptors_written(&self, range: DescriptorRange) {
-        if let Some(inner) = self.inner_arc() {
+        if let Some(inner) = self.acquire_inner() {
             inner.descriptors_written(range);
         }
     }
@@ -309,26 +280,14 @@ impl HostGpu for SessionHostGpu {
         let id = self
             .require_inner("create_root_signature")?
             .create_root_signature(desc)?;
-        self.track_resources(|t| {
-            ResourceTracker::insert_handle(
-                &mut t.root_signatures,
-                &mut t.stats.root_signatures,
-                id,
-            );
-        });
+        self.resources.insert_root_signature(id);
         Ok(id)
     }
 
     fn destroy_root_signature(&self, signature: RootSignatureId) {
-        if let Some(inner) = self.inner_arc() {
+        if let Some(inner) = self.acquire_inner() {
             inner.destroy_root_signature(signature);
-            self.track_resources(|t| {
-                ResourceTracker::remove_handle(
-                    &mut t.root_signatures,
-                    &mut t.stats.root_signatures,
-                    signature,
-                );
-            });
+            self.resources.remove_root_signature(signature);
         }
     }
 
@@ -347,26 +306,14 @@ impl HostGpu for SessionHostGpu {
             );
         }
         self.pipeline_creations.fetch_add(1, Ordering::Release);
-        self.track_resources(|t| {
-            ResourceTracker::insert_handle(
-                &mut t.graphics_pipelines,
-                &mut t.stats.graphics_pipelines,
-                id,
-            );
-        });
+        self.resources.insert_graphics_pipeline(id);
         Ok(id)
     }
 
     fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
-        if let Some(inner) = self.inner_arc() {
+        if let Some(inner) = self.acquire_inner() {
             inner.destroy_graphics_pipeline(pipeline);
-            self.track_resources(|t| {
-                ResourceTracker::remove_handle(
-                    &mut t.graphics_pipelines,
-                    &mut t.stats.graphics_pipelines,
-                    pipeline,
-                );
-            });
+            self.resources.remove_graphics_pipeline(pipeline);
         }
     }
 
@@ -382,26 +329,14 @@ impl HostGpu for SessionHostGpu {
             frame_cost::gpu::describe_compute_pipeline(id, &[spirv(&desc.shader)]);
         }
         self.pipeline_creations.fetch_add(1, Ordering::Release);
-        self.track_resources(|t| {
-            ResourceTracker::insert_handle(
-                &mut t.compute_pipelines,
-                &mut t.stats.compute_pipelines,
-                id,
-            );
-        });
+        self.resources.insert_compute_pipeline(id);
         Ok(id)
     }
 
     fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
-        if let Some(inner) = self.inner_arc() {
+        if let Some(inner) = self.acquire_inner() {
             inner.destroy_compute_pipeline(pipeline);
-            self.track_resources(|t| {
-                ResourceTracker::remove_handle(
-                    &mut t.compute_pipelines,
-                    &mut t.stats.compute_pipelines,
-                    pipeline,
-                );
-            });
+            self.resources.remove_compute_pipeline(pipeline);
         }
     }
 
@@ -414,32 +349,24 @@ impl HostGpu for SessionHostGpu {
         if let Some(timer) = self.gpu_timer(&inner) {
             timer.list_created(id, kind);
         }
-        self.track_resources(|t| {
-            ResourceTracker::insert_handle(&mut t.command_lists, &mut t.stats.command_lists, id);
-        });
+        self.resources.insert_command_list(id);
         Ok(id)
     }
 
     fn destroy_command_list(&self, list: CommandListId) {
-        if let Some(inner) = self.inner_arc() {
+        if let Some(inner) = self.acquire_inner() {
             if let Some(timer) = self.gpu_timer(&inner) {
                 timer.list_released(list, true);
             }
             inner.destroy_command_list(list);
-            self.submitted_lists().remove(&list);
-            self.track_resources(|t| {
-                ResourceTracker::remove_handle(
-                    &mut t.command_lists,
-                    &mut t.stats.command_lists,
-                    list,
-                );
-            });
+            self.remove_submitted_list(list);
+            self.resources.remove_command_list(list);
         }
     }
 
     fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
         let inner = self.require_inner("begin_command_list")?;
-        if frame_cost::enabled() && self.submitted_lists().remove(&list) {
+        if frame_cost::enabled() && self.remove_submitted_list(list) {
             frame_cost::add_list_rebegun();
         }
         // Whatever was recorded and not submitted is gone, so are its spans.
@@ -713,33 +640,31 @@ impl HostGpu for SessionHostGpu {
         let id = self
             .require_inner("create_fence")?
             .create_fence(initial_value)?;
-        self.track_resources(|t| {
-            ResourceTracker::insert_handle(&mut t.fences, &mut t.stats.fences, id);
-        });
+        self.resources.insert_fence(id);
         Ok(id)
     }
 
     fn destroy_fence(&self, fence: FenceId) {
-        if let Some(inner) = self.inner_arc() {
+        if let Some(inner) = self.acquire_inner() {
             inner.destroy_fence(fence);
-            self.track_resources(|t| {
-                ResourceTracker::remove_handle(&mut t.fences, &mut t.stats.fences, fence);
-            });
+            self.resources.remove_fence(fence);
         }
     }
 
     fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
-        if fence == CLOSED_PROBE_FENCE && self.inner_arc().is_none() {
-            return Err(GpuError::DeviceLost);
-        }
-        noting_device_loss(self.require_inner("fence_value")?.fence_value(fence))
+        let inner = if fence == CLOSED_PROBE_FENCE {
+            self.acquire_inner().ok_or(GpuError::DeviceLost)?
+        } else {
+            self.require_inner("fence_value")?
+        };
+        noting_device_loss(inner.fence_value(fence))
     }
 
     fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
         let inner = self.require_inner("submit")?;
         frame_cost::add_submit();
         if frame_cost::enabled() {
-            self.submitted_lists().extend(desc.command_lists);
+            self.note_submitted_lists(desc.command_lists);
         }
         let _cost = frame_cost::scope(Category::VkSubmit);
         noting_device_loss(match self.gpu_timer(&inner) {
@@ -777,7 +702,7 @@ impl HostGpu for SessionHostGpu {
     }
 
     fn destroy_swapchain(&self, swapchain: SwapchainId) {
-        if let Some(inner) = self.inner_arc() {
+        if let Some(inner) = self.acquire_inner() {
             inner.destroy_swapchain(swapchain);
         }
     }
@@ -851,7 +776,7 @@ impl HostGpu for SessionHostGpu {
     }
 
     fn destroy_query_heap(&self, heap: QueryHeapId) {
-        if let Some(inner) = self.inner_arc() {
+        if let Some(inner) = self.acquire_inner() {
             inner.destroy_query_heap(heap);
         }
     }
@@ -904,13 +829,7 @@ impl HostGpu for SessionHostGpu {
             );
         }
         self.pipeline_creations.fetch_add(1, Ordering::Release);
-        self.track_resources(|t| {
-            ResourceTracker::insert_handle(
-                &mut t.graphics_pipelines,
-                &mut t.stats.graphics_pipelines,
-                id,
-            );
-        });
+        self.resources.insert_graphics_pipeline(id);
         Ok(id)
     }
 
@@ -941,13 +860,7 @@ impl HostGpu for SessionHostGpu {
             );
         }
         self.pipeline_creations.fetch_add(1, Ordering::Release);
-        self.track_resources(|t| {
-            ResourceTracker::insert_handle(
-                &mut t.graphics_pipelines,
-                &mut t.stats.graphics_pipelines,
-                id,
-            );
-        });
+        self.resources.insert_graphics_pipeline(id);
         Ok(id)
     }
 
@@ -965,9 +878,8 @@ impl HostGpu for SessionHostGpu {
         let id = self
             .require_inner("create_reserved_buffer")?
             .create_reserved_buffer(desc)?;
-        self.track_resources(|t| {
-            t.insert_buffer(id, desc.size, BufferResidencyKind::Allocated);
-        });
+        self.resources
+            .insert_buffer(id, desc.size, BufferResidencyKind::Allocated);
         Ok(id)
     }
 
@@ -976,16 +888,7 @@ impl HostGpu for SessionHostGpu {
             .require_inner("create_reserved_texture")?
             .create_reserved_texture(desc)?;
         let estimated_bytes = estimate_texture_bytes(desc);
-        self.track_resources(|t| {
-            ResourceTracker::insert_sized(
-                &mut t.textures,
-                &mut t.stats.textures,
-                &mut t.stats.live_texture_estimated_bytes,
-                &mut t.stats.peak_texture_estimated_bytes,
-                id,
-                estimated_bytes,
-            );
-        });
+        self.resources.insert_texture(id, estimated_bytes);
         Ok(id)
     }
 
@@ -995,7 +898,7 @@ impl HostGpu for SessionHostGpu {
     }
 
     fn destroy_tile_pool(&self, pool: TilePoolId) {
-        if let Some(inner) = self.inner_arc() {
+        if let Some(inner) = self.acquire_inner() {
             inner.destroy_tile_pool(pool);
         }
     }
@@ -1094,13 +997,7 @@ impl HostGpu for SessionHostGpu {
         let id = self
             .require_inner("create_root_signature_ex")?
             .create_root_signature_ex(desc)?;
-        self.track_resources(|t| {
-            ResourceTracker::insert_handle(
-                &mut t.root_signatures,
-                &mut t.stats.root_signatures,
-                id,
-            );
-        });
+        self.resources.insert_root_signature(id);
         Ok(id)
     }
 
@@ -1151,13 +1048,7 @@ impl HostGpu for SessionHostGpu {
             );
         }
         self.pipeline_creations.fetch_add(1, Ordering::Release);
-        self.track_resources(|t| {
-            ResourceTracker::insert_handle(
-                &mut t.graphics_pipelines,
-                &mut t.stats.graphics_pipelines,
-                id,
-            );
-        });
+        self.resources.insert_graphics_pipeline(id);
         Ok(id)
     }
 
@@ -1195,7 +1086,7 @@ impl HostGpu for SessionHostGpu {
     // ── host memory import ───────────────────────────────────────────────────
 
     fn host_memory_import_alignment(&self) -> Option<u64> {
-        self.inner_arc()
+        self.acquire_inner()
             .and_then(|h| h.host_memory_import_alignment())
     }
 
@@ -1203,9 +1094,8 @@ impl HostGpu for SessionHostGpu {
         let inner = self.require_inner("import_host_buffer")?;
         // SAFETY: caller upholds `HostGpu::import_host_buffer` preconditions.
         let id = unsafe { inner.import_host_buffer(desc, host_ptr)? };
-        self.track_resources(|t| {
-            t.insert_buffer(id, desc.size, BufferResidencyKind::ImportedHost);
-        });
+        self.resources
+            .insert_buffer(id, desc.size, BufferResidencyKind::ImportedHost);
         Ok(id)
     }
 
@@ -1224,31 +1114,15 @@ impl HostGpu for SessionHostGpu {
     fn create_heap(&self, desc: &MemoryHeapDesc) -> GpuResult<HeapId> {
         let _cost = frame_cost::scope(Category::HostAlloc);
         let id = self.require_inner("create_heap")?.create_heap(desc)?;
-        self.track_resources(|t| {
-            ResourceTracker::insert_sized(
-                &mut t.heaps,
-                &mut t.stats.heaps,
-                &mut t.stats.live_heap_bytes,
-                &mut t.stats.peak_heap_bytes,
-                id,
-                desc.size,
-            );
-        });
+        self.resources.insert_heap(id, desc.size);
         Ok(id)
     }
 
     fn destroy_heap(&self, heap: HeapId) {
         let _cost = frame_cost::scope(Category::HostAlloc);
-        if let Some(inner) = self.inner_arc() {
+        if let Some(inner) = self.acquire_inner() {
             inner.destroy_heap(heap);
-            self.track_resources(|t| {
-                ResourceTracker::remove_sized(
-                    &mut t.heaps,
-                    &mut t.stats.heaps,
-                    &mut t.stats.live_heap_bytes,
-                    heap,
-                );
-            });
+            self.resources.remove_heap(heap);
         }
     }
 
@@ -1262,9 +1136,8 @@ impl HostGpu for SessionHostGpu {
             .require_inner("create_placed_buffer")?
             .create_placed_buffer(heap, offset, desc)?;
         // Placed buffers share backing memory with `heap` (already counted in `live_heap_bytes`).
-        self.track_resources(|t| {
-            t.insert_buffer(id, 0, BufferResidencyKind::Placed);
-        });
+        self.resources
+            .insert_buffer(id, 0, BufferResidencyKind::Placed);
         Ok(id)
     }
 
@@ -1278,16 +1151,7 @@ impl HostGpu for SessionHostGpu {
             .require_inner("create_placed_texture")?
             .create_placed_texture(heap, offset, desc)?;
         // Placed textures share backing memory with `heap` (already counted in `live_heap_bytes`).
-        self.track_resources(|t| {
-            ResourceTracker::insert_sized(
-                &mut t.textures,
-                &mut t.stats.textures,
-                &mut t.stats.live_texture_estimated_bytes,
-                &mut t.stats.peak_texture_estimated_bytes,
-                id,
-                0,
-            );
-        });
+        self.resources.insert_texture(id, 0);
         Ok(id)
     }
 
@@ -1338,10 +1202,10 @@ impl HostGpu for SessionHostGpu {
     // ── live memory budget & usage ───────────────────────────────────────────
 
     fn memory_budget_usage(&self) -> Option<MemoryBudgetUsage> {
-        self.inner_arc().and_then(|h| h.memory_budget_usage())
+        self.acquire_inner().and_then(|h| h.memory_budget_usage())
     }
 
     fn memory_stats(&self) -> Option<gantry_host_api::HostMemoryStats> {
-        self.inner_arc().and_then(|h| h.memory_stats())
+        self.acquire_inner().and_then(|h| h.memory_stats())
     }
 }
