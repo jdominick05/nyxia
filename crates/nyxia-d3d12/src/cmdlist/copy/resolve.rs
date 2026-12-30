@@ -15,7 +15,7 @@ use std::mem::align_of;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::super::barriers::{mark_dual_range_dirty, sync_dual_range_storage_to_depth};
-use super::super::recording::ReplayOp;
+use super::super::recording::ReplayOpRef;
 use super::super::{ID3D12GraphicsCommandList, default_kind_for_type, is_active_cmdlist};
 
 nyxia_guest_fn! {
@@ -209,7 +209,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resolve_subresource(
         };
         let r = obj.state.host.copy_texture(cmd, &copy);
         let ok = r.is_ok();
-        rec.record_op_for("ResolveSubresource", r, ReplayOp::CopyTexture(copy));
+        rec.record_op_for("ResolveSubresource", r, ReplayOpRef::CopyTexture(&copy));
         trace_cmdlist_copy(
             "ResolveSubresource",
             "copy",
@@ -274,7 +274,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resolve_subresource(
                 src_ext,
             );
             let r = obj.state.host.resolve_texture(cmd, &resolve);
-            rec.record_op_for("ResolveSubresource", r, ReplayOp::ResolveTexture(resolve));
+            rec.record_op_for("ResolveSubresource", r, ReplayOpRef::ResolveTexture(&resolve));
             trace_cmdlist_copy(
                 "ResolveSubresource",
                 "resolve",

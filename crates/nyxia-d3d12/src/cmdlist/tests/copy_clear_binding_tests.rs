@@ -35,7 +35,7 @@ use super::super::copy::{
 };
 use super::super::draws::{cmd_ia_set_vertex_buffers, cmd_om_set_render_targets};
 use super::super::{
-    BufferAddressRegistry, DescriptorRegistry, ID3D12GraphicsCommandList, ReplayOp, cmd_close,
+    BufferAddressRegistry, DescriptorRegistry, ID3D12GraphicsCommandList, ReplayOpRef, cmd_close,
     new_command_list, new_xbox_command_list,
 };
 use crate::com::{
@@ -2691,7 +2691,7 @@ fn copy_tiles_and_discard_resource_record_unsupported_counters_and_remain_noops(
 
     let cl_obj = unsafe { ID3D12GraphicsCommandList::from_raw(cl) }.unwrap();
     let (ops, _, _) = cl_obj.state.snapshot_for_frame_inspect();
-    assert!(!ops.iter().any(|op| matches!(op, ReplayOp::Draw(_))));
+    assert!(!ops.iter().any(|op| matches!(op, ReplayOpRef::Draw(_))));
 
     unsafe {
         com_release(cl);

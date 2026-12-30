@@ -6,7 +6,7 @@ use gantry_host_api::command::{CommandListKind, RootConstants};
 use gantry_host_api::{BufferId, CommandListId, HostGpu};
 use std::sync::Arc;
 
-use super::{Recording, ReplayOp};
+use super::{Recording, ReplayOpRef};
 
 impl Recording {
     /// Prepare `ShadowArena` state for a graphics/mesh draw strictly BEFORE opening a render pass
@@ -317,36 +317,21 @@ impl Recording {
             }
             return Ok(());
         }
-        let res = if let Some(seg) = self.segments.last_mut() {
-            self.graphics_root.flush_dirty_with_bound_tables(
-                &**host,
-                cmd,
-                CommandListKind::Graphics,
-                "graphics",
-                &mut seg.replay_ops,
-                Some(&mut self.bound_table_ranges),
-                pso_ordinal,
-                active_shadow,
-                0,
-                false,
-                dirty,
-            )
-        } else {
-            let mut scratch = Vec::new();
-            self.graphics_root.flush_dirty_with_bound_tables(
-                &**host,
-                cmd,
-                CommandListKind::Graphics,
-                "graphics",
-                &mut scratch,
-                Some(&mut self.bound_table_ranges),
-                pso_ordinal,
-                active_shadow,
-                0,
-                false,
-                dirty,
-            )
-        };
+        let replay_log = (!self.segments.is_empty()).then_some(&mut self.replay_log);
+        let res = self.graphics_root.flush_dirty_with_bound_tables(
+            &**host,
+            cmd,
+            CommandListKind::Graphics,
+            "graphics",
+            replay_log,
+            Some(&mut self.bound_table_ranges),
+            pso_ordinal,
+            active_shadow,
+            0,
+            false,
+            dirty,
+            None,
+        );
         match res {
             Ok(()) => {
                 if let Some(epoch) = empty_epoch {
@@ -503,53 +488,21 @@ impl Recording {
         } else {
             None
         };
-        let res = if let Some(seg) = self.segments.last_mut() {
-            let ops_start = seg.replay_ops.len();
-            let res = self.compute_root.flush_dirty_with_bound_tables(
-                &**host,
-                cmd,
-                CommandListKind::Compute,
-                "compute",
-                &mut seg.replay_ops,
-                Some(&mut self.bound_table_ranges),
-                pso_ordinal,
-                active_shadow,
-                self.compute_pso_mutating_root_param_mask,
-                true,
-                dirty,
-            );
-            for op in &seg.replay_ops[ops_start..] {
-                if let ReplayOp::SetRootDescriptor(desc)
-                | ReplayOp::SetMutatingRootDescriptor(desc) = op
-                {
-                    self.segment_bound_descriptor_params.insert(desc.parameter);
-                }
-            }
-            res
-        } else {
-            let mut scratch = Vec::new();
-            let res = self.compute_root.flush_dirty_with_bound_tables(
-                &**host,
-                cmd,
-                CommandListKind::Compute,
-                "compute",
-                &mut scratch,
-                Some(&mut self.bound_table_ranges),
-                pso_ordinal,
-                active_shadow,
-                self.compute_pso_mutating_root_param_mask,
-                true,
-                dirty,
-            );
-            for op in &scratch {
-                if let ReplayOp::SetRootDescriptor(desc)
-                | ReplayOp::SetMutatingRootDescriptor(desc) = op
-                {
-                    self.segment_bound_descriptor_params.insert(desc.parameter);
-                }
-            }
-            res
-        };
+        let replay_log = (!self.segments.is_empty()).then_some(&mut self.replay_log);
+        let res = self.compute_root.flush_dirty_with_bound_tables(
+            &**host,
+            cmd,
+            CommandListKind::Compute,
+            "compute",
+            replay_log,
+            Some(&mut self.bound_table_ranges),
+            pso_ordinal,
+            active_shadow,
+            self.compute_pso_mutating_root_param_mask,
+            true,
+            dirty,
+            Some(&mut self.segment_bound_descriptor_params),
+        );
         match res {
             Ok(()) => {
                 if let Some(epoch) = empty_epoch {
@@ -646,7 +599,7 @@ impl Recording {
             let dwords = binding.header.to_shader_dwords();
             match host.set_root_constants(cmd, RootConstants::new(va_param, &dwords)) {
                 Ok(()) => {
-                    self.push_replay_op(ReplayOp::SetVaTableRootConstants {
+                    self.push_replay_op(ReplayOpRef::SetVaTableRootConstants {
                         parameter: va_param,
                         shadow_safe,
                     });
@@ -866,9 +819,9 @@ impl Recording {
         let dwords = [bda as u32, (bda >> 32) as u32];
         match host.set_root_constants(cmd, RootConstants::new(telem_param, &dwords)) {
             Ok(()) => {
-                self.push_replay_op(ReplayOp::SetRootConstants {
+                self.push_replay_op(ReplayOpRef::SetRootConstants {
                     parameter: telem_param,
-                    data: dwords.to_vec(),
+                    data: &dwords,
                 });
             }
             Err(e) => {

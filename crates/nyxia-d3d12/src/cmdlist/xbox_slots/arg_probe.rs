@@ -156,12 +156,7 @@ pub(in crate::cmdlist) fn on_close(this: *mut c_void, rec: &Recording) {
     if !enabled() {
         return;
     }
-    let ops: Vec<&str> = rec
-        .segments
-        .iter()
-        .flat_map(|segment| segment.replay_ops.iter())
-        .map(|op| op.op_name())
-        .collect();
+    let ops: Vec<&str> = rec.replay_log.iter().map(|op| op.op_name()).collect();
     let lines = PROBE
         .lock()
         .unwrap_or_else(|p| p.into_inner())
