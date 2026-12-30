@@ -1296,3 +1296,395 @@ fn a_burst_of_submissions_keeps_a_bounded_number_of_marker_lists() {
     assert_eq!(timer.marker_state().0, gpu::MAX_MARKER_LISTS);
     timer.destroy(&*host);
 }
+
+#[test]
+fn cache_line_alignment_separates_shared_control_and_thread_totals() {
+    assert!(std::mem::align_of::<Control>() >= 128);
+    assert!(std::mem::align_of::<totals::ThreadTotals>() >= 128);
+    assert!(std::mem::align_of::<totals::CachePadded<AtomicU64>>() >= 128);
+    assert!(std::mem::align_of::<totals::CachePadded<std::sync::atomic::AtomicI64>>() >= 128);
+}
+
+#[test]
+fn nested_scopes_mix_clock_modes_exclusively_without_extra_cycle_reads() {
+    let _on = enabled_session(false);
+    let mut session = Session::new();
+    close(&mut session);
+
+    let cycles_before = cpu_clock::cycle_calls();
+    let wall_before = wall_clock_calls();
+    {
+        let _outer = scope(Category::TextureUpload);
+        pause();
+        {
+            let _lock = scope(Category::PresentLock);
+            pause();
+            {
+                let _upload = scope(Category::Upload);
+                pause();
+                {
+                    let _scan = scope(Category::TexturePinScan);
+                    pause();
+                }
+            }
+        }
+    }
+    let cycle_delta = cpu_clock::cycle_calls() - cycles_before;
+    let wall_delta = wall_clock_calls() - wall_before;
+
+    let frame = close(&mut session).expect("slow");
+    assert_adds_up(&frame);
+    // `TextureUpload` and `Upload` are `Clock::Measured` (start + drop); the other two skip cycles.
+    assert_eq!(cycle_delta, 4);
+    // Four scopes, each reading the wall clock once on entry and once on drop.
+    assert_eq!(wall_delta, 8);
+    for cat in [
+        Category::TextureUpload,
+        Category::PresentLock,
+        Category::Upload,
+        Category::TexturePinScan,
+    ] {
+        assert!(ms(&frame, cat) >= 4.0, "{}", cat.name());
+    }
+    assert!(
+        ms(&frame, Category::TextureUpload) < frame.ms - 12.0,
+        "nested scopes must be excluded from their parent"
+    );
+}
+
+#[test]
+fn a_scope_on_another_thread_ending_during_present_is_counted_once() {
+    use nyxia_os::test_wait::{BoundedBarrier, BoundedGate};
+
+    let _on = enabled_session(false);
+    let mut session = Session::new();
+    close(&mut session);
+
+    let step1_done = BoundedGate::new();
+    let _step1_guard = step1_done.release_guard();
+    let start_race = BoundedBarrier::new(2);
+    let _race_guard = start_race.abort_guard();
+    let worker_done = BoundedGate::new();
+    let _done_guard = worker_done.release_guard();
+    let allow_exit = BoundedGate::new();
+    let _exit_guard = allow_exit.release_guard();
+
+    let worker = {
+        let step1_done = Arc::clone(&step1_done);
+        let start_race = Arc::clone(&start_race);
+        let worker_done = Arc::clone(&worker_done);
+        let allow_exit = Arc::clone(&allow_exit);
+        std::thread::spawn(move || {
+            IN_TEST_SESSION.set(true);
+            // Part 1: one completed scope on a thread that stays alive.
+            {
+                let _s = scope(Category::TextureUpload);
+                sleep(Duration::from_millis(10));
+            }
+            step1_done.release();
+
+            // Part 2: end a scope concurrently with `close` on the presenting thread.
+            let started = Instant::now();
+            let racing = scope(Category::TextureDetile);
+            sleep(Duration::from_millis(15));
+            start_race.wait("worker ready to drop scope during present");
+            drop(racing);
+            let racing_wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+            worker_done.release();
+
+            allow_exit.wait("presenter finished reading both frames");
+            racing_wall_ms
+        })
+    };
+
+    step1_done.wait("worker completed single scope");
+    let frame1 = close(&mut session).expect("slow");
+    assert!(
+        frame1.other[Category::TextureUpload as usize] >= 8.0,
+        "live worker scope must be visible immediately: {}",
+        frame1.other[Category::TextureUpload as usize]
+    );
+
+    let detile_before = session.other_total[Category::TextureDetile as usize];
+    start_race.wait("presenter ready to close during worker drop");
+    let _during = close(&mut session);
+    worker_done.wait("worker finished dropping racing scope");
+    pause();
+    let _after = close(&mut session).expect("slow");
+
+    allow_exit.release();
+    let racing_wall_ms = worker.join().expect("worker");
+
+    let reported_ms = session.other_total[Category::TextureDetile as usize] - detile_before;
+    assert!(
+        reported_ms >= 12.0,
+        "scope ending during present must not be lost (reported={reported_ms}, wall={racing_wall_ms})"
+    );
+    assert!(
+        reported_ms <= racing_wall_ms + 2.0,
+        "scope ending during present must not be counted twice (reported={reported_ms}, wall={racing_wall_ms})"
+    );
+}
+
+#[test]
+fn a_thread_that_ends_with_a_rest_keeps_its_time_and_counters_and_retires_its_slot() {
+    let _on = enabled_session(false);
+    let mut session = Session::new();
+    close(&mut session);
+
+    let worker = std::thread::spawn(move || {
+        IN_TEST_SESSION.set(true);
+        {
+            let _s = scope(Category::TextureDetile);
+            sleep(Duration::from_millis(10));
+        }
+        add_descriptor_submission();
+        add_descriptor_scan(128, Duration::from_millis(2), None);
+        add_upload_staged_bytes(4096);
+        add_submit();
+        add_list_created();
+        add_list_rebegun();
+        add_shadow_bytes_hashed(2 * 1024 * 1024);
+        // Its own slot, as other tests' threads may end meanwhile.
+        let slot = with_thread(|state| Arc::downgrade(state.totals.as_ref().expect("a slot")))
+            .expect("thread state");
+        assert_eq!(
+            slot.strong_count(),
+            2,
+            "held by the thread and the registry"
+        );
+        slot
+    });
+    let slot = worker.join().expect("worker");
+    assert_eq!(slot.strong_count(), 0, "an ended thread's slot is let go");
+
+    pause();
+    let frame = close(&mut session).expect("slow");
+    assert!(
+        frame.other[Category::TextureDetile as usize] >= 8.0,
+        "exited worker time must survive thread exit: {}",
+        frame.other[Category::TextureDetile as usize]
+    );
+    assert!(frame.descriptors.submissions >= 1);
+    assert!(frame.descriptors.slots >= 128);
+    assert!(frame.uploads.staged_bytes >= 4096);
+    assert!(frame.submits >= 1);
+    assert!(frame.lists_created >= 1);
+    assert!(frame.lists_rebegun >= 1);
+    assert!(frame.shadow_mb_hashed >= 2.0);
+}
+
+#[test]
+fn non_presenting_threads_and_non_measured_categories_skip_the_cycle_clock() {
+    let _on = enabled_session(false);
+    let mut session = Session::new();
+    close(&mut session);
+
+    // Non-presenting worker threads never compute `guest_cpu_ms`, so even `Measured` scopes
+    // must not query the thread cycle clock there.
+    let worker_cycles = std::thread::spawn(|| {
+        IN_TEST_SESSION.set(true);
+        let before = cpu_clock::cycle_calls();
+        for cat in [
+            Category::Submit,
+            Category::Upload,
+            Category::VkSubmit,
+            Category::HostAlloc,
+            Category::Descriptors,
+            Category::Present,
+        ] {
+            let _s = scope(cat);
+        }
+        {
+            let _w = gpu_wait(42);
+        }
+        cpu_clock::cycle_calls() - before
+    })
+    .join()
+    .expect("worker");
+    assert_eq!(
+        worker_cycles, 0,
+        "non-presenting thread must never query thread cycles"
+    );
+
+    // On the presenting thread, `AllCpu` and `OffCpu` categories do not query thread cycles.
+    let before = cpu_clock::cycle_calls();
+    for cat in [
+        Category::Record,
+        Category::TexturePinScan,
+        Category::TextureDetile,
+        Category::GuestWaitGpu,
+        Category::GuestWait,
+        Category::GuestSleep,
+        Category::Pacing,
+        Category::PipelineWait,
+        Category::TranslateWait,
+        Category::PresentLock,
+        Category::TextureSubmitWait,
+    ] {
+        let _s = scope(cat);
+    }
+    assert_eq!(
+        cpu_clock::cycle_calls() - before,
+        0,
+        "AllCpu and OffCpu scopes must not query thread cycles"
+    );
+
+    // `Measured` categories on the presenting thread keep querying thread cycles (start + drop).
+    for cat in [
+        Category::Submit,
+        Category::Upload,
+        Category::VkSubmit,
+        Category::Descriptors,
+        Category::HostAlloc,
+        Category::Present,
+    ] {
+        let before = cpu_clock::cycle_calls();
+        {
+            let _s = scope(cat);
+        }
+        assert_eq!(
+            cpu_clock::cycle_calls() - before,
+            2,
+            "presenting thread must measure {}",
+            cat.name()
+        );
+    }
+    let before = cpu_clock::cycle_calls();
+    {
+        let _w = gpu_wait(9);
+    }
+    assert_eq!(cpu_clock::cycle_calls() - before, 2);
+
+    // When another thread takes over presenting while inside an open `Measured` scope,
+    // `checkpoint` re-arms it so its drop measures the post-present portion for the new frame.
+    let handoff = std::thread::spawn(|| {
+        IN_TEST_SESSION.set(true);
+        let mut moved = Session::new();
+        let before_enter = cpu_clock::cycle_calls();
+        let outer = scope(Category::Present);
+        let enter_calls = cpu_clock::cycle_calls() - before_enter;
+        let _ = close(&mut moved);
+        let before_drop = cpu_clock::cycle_calls();
+        drop(outer);
+        let drop_calls = cpu_clock::cycle_calls() - before_drop;
+        (enter_calls, drop_calls)
+    })
+    .join()
+    .expect("handoff thread");
+    assert_eq!(handoff, (0, 1));
+}
+
+#[test]
+fn scopes_and_gpu_wait_read_the_wall_clock_once_at_start_and_once_at_end() {
+    let _on = enabled_session(false);
+    let mut session = Session::new();
+    close(&mut session);
+
+    for cat in [Category::Record, Category::Upload] {
+        let c0 = wall_clock_calls();
+        let guard = scope(cat);
+        let c1 = wall_clock_calls();
+        drop(guard);
+        let c2 = wall_clock_calls();
+        assert_eq!((c1 - c0, c2 - c1), (1, 1), "scope {}", cat.name());
+    }
+
+    {
+        let _reset = scope(Category::Reset);
+        let c0 = wall_clock_calls();
+        let wait = gpu_wait(99);
+        let c1 = wall_clock_calls();
+        pause();
+        drop(wait);
+        let c2 = wall_clock_calls();
+        assert_eq!((c1 - c0, c2 - c1), (1, 1), "gpu_wait");
+    }
+
+    {
+        let c0 = wall_clock_calls();
+        let sync = off_submit_sync();
+        let c1 = wall_clock_calls();
+        drop(sync);
+        let c2 = wall_clock_calls();
+        assert_eq!((c1 - c0, c2 - c1), (1, 1), "off_submit_sync");
+    }
+
+    let frame = close(&mut session).expect("slow");
+    assert_adds_up(&frame);
+    assert!(ms(&frame, Category::GpuWait) >= 4.0);
+    let longest = frame.longest_wait.expect("longest wait");
+    assert_eq!((longest.1, longest.3), ("reset", 99));
+}
+
+#[test]
+fn disabled_timers_do_not_touch_clocks_or_initialize_thread_state() {
+    let (on, _turn) = enabled_session(false);
+    drop(on);
+
+    let result = std::thread::spawn(|| {
+        // Even if a thread were marked active, `CONTROL.enabled == false` short-circuits first.
+        IN_TEST_SESSION.set(true);
+        let wall_before = wall_clock_calls();
+        let cycles_before = cpu_clock::cycle_calls();
+        {
+            let _record = scope(Category::Record);
+            let _upload = scope(Category::Upload);
+            let _wait = gpu_wait(1);
+            let _guest = guest_wait(&[1]);
+            let _readback = readback("disabled");
+            let _queue = queue_label("direct");
+            let _sync = off_submit_sync();
+            add_descriptor_submission();
+            add_descriptor_heapless_submission();
+            add_descriptor_slot_results(1, 2, 3);
+            add_descriptor_mirror_cost(&DescriptorMirrorCost {
+                host_writes: 1,
+                ..DescriptorMirrorCost::default()
+            });
+            add_upload_snapshot_bytes(64);
+            add_upload_staged_bytes(64);
+            add_upload_baseline_bytes(64);
+            add_upload_fresh_buffer();
+            add_upload_time(1, 2, 3);
+            add_shadow_bytes_hashed(64);
+            add_submit();
+            add_list_created();
+            add_list_rebegun();
+        }
+        (
+            wall_clock_calls() - wall_before,
+            cpu_clock::cycle_calls() - cycles_before,
+            thread_state_initialized(),
+            OFF_SUBMIT.get(),
+        )
+    })
+    .join()
+    .expect("disabled worker");
+
+    assert_eq!(result, (0, 0, false, false));
+}
+
+#[cfg(windows)]
+#[test]
+fn an_off_cpu_wait_inside_all_cpu_work_keeps_guest_cpu_accurate() {
+    let _on = enabled_session(false);
+    let mut session = Session::new();
+    close(&mut session);
+
+    let before = cpu_clock::cycle_calls();
+    {
+        let _all_cpu = scope(Category::TexturePinScan);
+        let _lock = scope(Category::PresentLock);
+        sleep(Duration::from_millis(40));
+    }
+    assert_eq!(cpu_clock::cycle_calls() - before, 0);
+
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(40) {
+        std::hint::black_box(start);
+    }
+    let frame = close(&mut session).expect("slow");
+    assert_adds_up(&frame);
+    assert!(frame.guest_cpu_ms > 20.0, "{}", frame.guest_cpu_ms);
+}
