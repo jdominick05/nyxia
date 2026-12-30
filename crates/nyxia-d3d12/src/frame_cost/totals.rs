@@ -52,43 +52,43 @@ pub(super) const MISC_COUNT: usize = 4;
 
 /// Indices into [`ThreadTotals::descriptors`] and [`TotalsSnapshot::descriptors`].
 pub(super) mod desc {
-    pub(super) const SUBMISSIONS: usize = 0;
-    pub(super) const SLOTS: usize = 1;
-    pub(super) const CHANGED_BLOCKS: usize = 2;
-    pub(super) const MIRRORED_SLOTS: usize = 3;
-    pub(super) const CLEARED_SLOTS: usize = 4;
-    pub(super) const LEFT_SLOTS: usize = 5;
-    pub(super) const WALL_NS: usize = 6;
-    pub(super) const CYCLES: usize = 7;
-    pub(super) const UNMEASURED_NS: usize = 8;
-    pub(super) const HOST_WRITES: usize = 9;
-    pub(super) const LOCK_NS: usize = 10;
-    pub(super) const RESOLVE_NS: usize = 11;
-    pub(super) const COMMIT_NS: usize = 12;
-    pub(super) const HOST_NS: usize = 13;
-    pub(super) const HEAPLESS_SUBMISSIONS: usize = 14;
-    pub(super) const OFF_SUBMIT_SYNCS: usize = 15;
-    pub(super) const OFF_SUBMIT_SLOTS: usize = 16;
-    pub(super) const OFF_SUBMIT_NS: usize = 17;
+    pub(in crate::frame_cost) const SUBMISSIONS: usize = 0;
+    pub(in crate::frame_cost) const SLOTS: usize = 1;
+    pub(in crate::frame_cost) const CHANGED_BLOCKS: usize = 2;
+    pub(in crate::frame_cost) const MIRRORED_SLOTS: usize = 3;
+    pub(in crate::frame_cost) const CLEARED_SLOTS: usize = 4;
+    pub(in crate::frame_cost) const LEFT_SLOTS: usize = 5;
+    pub(in crate::frame_cost) const WALL_NS: usize = 6;
+    pub(in crate::frame_cost) const CYCLES: usize = 7;
+    pub(in crate::frame_cost) const UNMEASURED_NS: usize = 8;
+    pub(in crate::frame_cost) const HOST_WRITES: usize = 9;
+    pub(in crate::frame_cost) const LOCK_NS: usize = 10;
+    pub(in crate::frame_cost) const RESOLVE_NS: usize = 11;
+    pub(in crate::frame_cost) const COMMIT_NS: usize = 12;
+    pub(in crate::frame_cost) const HOST_NS: usize = 13;
+    pub(in crate::frame_cost) const HEAPLESS_SUBMISSIONS: usize = 14;
+    pub(in crate::frame_cost) const OFF_SUBMIT_SYNCS: usize = 15;
+    pub(in crate::frame_cost) const OFF_SUBMIT_SLOTS: usize = 16;
+    pub(in crate::frame_cost) const OFF_SUBMIT_NS: usize = 17;
 }
 
 /// Indices into [`ThreadTotals::uploads`] and [`TotalsSnapshot::uploads`].
 pub(super) mod upload {
-    pub(super) const SNAPSHOT_BYTES: usize = 0;
-    pub(super) const STAGED_BYTES: usize = 1;
-    pub(super) const BASELINE_BYTES: usize = 2;
-    pub(super) const FRESH_BUFFERS: usize = 3;
-    pub(super) const SCAN_US: usize = 4;
-    pub(super) const PREPARE_US: usize = 5;
-    pub(super) const STAGE_US: usize = 6;
+    pub(in crate::frame_cost) const SNAPSHOT_BYTES: usize = 0;
+    pub(in crate::frame_cost) const STAGED_BYTES: usize = 1;
+    pub(in crate::frame_cost) const BASELINE_BYTES: usize = 2;
+    pub(in crate::frame_cost) const FRESH_BUFFERS: usize = 3;
+    pub(in crate::frame_cost) const SCAN_US: usize = 4;
+    pub(in crate::frame_cost) const PREPARE_US: usize = 5;
+    pub(in crate::frame_cost) const STAGE_US: usize = 6;
 }
 
 /// Indices into [`ThreadTotals::misc`] and [`TotalsSnapshot::misc`].
 pub(super) mod misc {
-    pub(super) const SHADOW_BYTES_HASHED: usize = 0;
-    pub(super) const SUBMITS: usize = 1;
-    pub(super) const LISTS_CREATED: usize = 2;
-    pub(super) const LISTS_REBEGUN: usize = 3;
+    pub(in crate::frame_cost) const SHADOW_BYTES_HASHED: usize = 0;
+    pub(in crate::frame_cost) const SUBMITS: usize = 1;
+    pub(in crate::frame_cost) const LISTS_CREATED: usize = 2;
+    pub(in crate::frame_cost) const LISTS_REBEGUN: usize = 3;
 }
 
 /// Spare snapshot buffer bytes held across all devices; tracked even while accounting is off.
