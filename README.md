@@ -35,6 +35,14 @@
 > [!NOTE]
 > **Pre-Alpha Status (`v0.1.0-alpha.7+`):** Nyxia is in active early development. It can boot an unmodified commercial Xbox Series X|S title on real Vulkan 1.3 GPUs through sign-in, 4K video playback, menus, and live controller or keyboard input with full 2D rendering; **3D world rendering** is the active next milestone. See the [Compatibility Matrix](docs/compatibility.md) and [Roadmap](docs/roadmap.md) for current progress and upcoming milestones.
 
+## Emulation, Not Recompilation
+
+Nyxia is an emulator. It recreates the console's software environment and runs your own, unmodified game dump inside it. It is not a PC port or a recompilation of a particular game: it contains no game code, and there is no per-game build or conversion step.
+
+- **Built for the console, not for one game:** Fixes target how the console behaves, so they can help every title that relies on the same feature. Broad compatibility is a goal, not yet a tested fact: the [Compatibility Matrix](docs/compatibility.md) lists what has actually run.
+- **CPU code runs as it is:** Xbox Series X|S consoles and PCs share the x86-64 instruction set, so game code runs directly on an x86-64 processor. Nyxia answers the console's system calls with its own implementation.
+- **Shaders are translated while you play:** [Gantry](https://github.com/jdominick05/gantry) turns the console's GPU programs into Vulkan shaders when a game first needs them, and Nyxia caches the results for later launches.
+
 ## Highlights
 
 - **Desktop Shell:** Poster Grid and List library views with 2:3 cover artwork, 8 Dark & Light themes, a 2-pane **Settings** workspace with **Game Saves** management and save slots, and a built-in **Archive Packer** (`.szvd` compression, delta overlays, and BLAKE3 Merkle verification).
