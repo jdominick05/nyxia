@@ -91,30 +91,39 @@ fn drain_reapers_for_oom(
     drained_buffers || drained_textures
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The guest allocation comes first and is kept while a refused host creation is tried again, so
+/// that nothing else can take its place in between.
 pub(in crate::device) fn create_committed_buffer_with_guest(
-    host: &Arc<dyn HostGpu>,
+    state: &DeviceState,
     allocator: Option<&Arc<dyn GuestResourceAllocator>>,
-    deferred_texture_reaper: &DeferredTextureReaper,
-    deferred_buffer_reaper: &DeferredBufferReaper,
-    active_host_imports: &crate::resource::ActiveHostImportRegistry,
-    virtual_allocation_query: Option<&VirtualAllocationQueryCallback>,
     buf_desc: &BufferDesc,
     footprint: u64,
     attributes: u64,
 ) -> Result<(BufferId, Option<GuestAllocation>), CommittedBackingError> {
-    let create_host_buf = || match host.create_buffer(buf_desc) {
-        Ok(id) => Ok(id),
-        Err(GpuError::OutOfMemory)
-            if drain_reapers_for_oom(
-                host.as_ref(),
-                deferred_texture_reaper,
-                deferred_buffer_reaper,
-            ) =>
-        {
-            host.create_buffer(buf_desc)
-        }
-        Err(err) => Err(err),
+    let host = &state.host;
+    let deferred_texture_reaper = &state.deferred_texture_reaper;
+    let deferred_buffer_reaper = &state.deferred_buffer_reaper;
+    let active_host_imports = &state.active_host_imports;
+    let virtual_allocation_query = state.virtual_allocation_query.as_ref();
+    let create_host_buf = || {
+        retry_after_reclaim(
+            state,
+            buf_desc.memory,
+            |error| matches!(error, GpuError::OutOfMemory),
+            || match host.create_buffer(buf_desc) {
+                Ok(id) => Ok(id),
+                Err(GpuError::OutOfMemory)
+                    if drain_reapers_for_oom(
+                        host.as_ref(),
+                        deferred_texture_reaper,
+                        deferred_buffer_reaper,
+                    ) =>
+                {
+                    host.create_buffer(buf_desc)
+                }
+                Err(err) => Err(err),
+            },
+        )
     };
     let Some(allocator) = allocator else {
         return create_host_buf()
@@ -471,22 +480,13 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_committed_resource(
         initial_tex_state,
     ) = match gantry_desc {
         GantryResourceDesc::Buffer(buf_desc) => {
-            match retry_after_reclaim(
-&dev.state,
-buf_desc.memory,
-CommittedBackingError::host_out_of_memory,
-|| create_committed_buffer_with_guest(
-                &dev.state.host,
+            match create_committed_buffer_with_guest(
+                &dev.state,
                 allocator,
-                &dev.state.deferred_texture_reaper,
-                &dev.state.deferred_buffer_reaper,
-                &dev.state.active_host_imports,
-                dev.state.virtual_allocation_query.as_ref(),
                 &buf_desc,
                 footprint,
                 attributes,
-            ),
-) {
+            ) {
                 Ok((buf_id, guest)) => {
                     let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
                     let buffer_addrs = Arc::clone(&dev.state.buffer_addrs);
@@ -523,19 +523,21 @@ CommittedBackingError::host_out_of_memory,
                 tex_desc.mip_levels = layout.mip_levels;
             }
             match retry_after_reclaim(
-&dev.state,
-MemoryClass::Device,
-CommittedBackingError::host_out_of_memory,
-|| create_committed_texture_with_guest(
-                &dev.state.host,
-                allocator,
-                &dev.state.deferred_texture_reaper,
-                &dev.state.deferred_buffer_reaper,
-                &tex_desc,
-                footprint,
-                attributes,
-            ),
-) {
+                &dev.state,
+                MemoryClass::Device,
+                CommittedBackingError::host_out_of_memory,
+                || {
+                    create_committed_texture_with_guest(
+                        &dev.state.host,
+                        allocator,
+                        &dev.state.deferred_texture_reaper,
+                        &dev.state.deferred_buffer_reaper,
+                        &tex_desc,
+                        footprint,
+                        attributes,
+                    )
+                },
+            ) {
                 Ok((tex_id, guest)) => {
                     let xbox_backing = build_committed_xbox_texture_backing(
                         guest.as_ref(),
@@ -807,23 +809,8 @@ unsafe fn create_committed_resource_public_inner(
         on_drop,
         initial_tex_state,
     ) = match gantry_desc {
-        GantryResourceDesc::Buffer(buf_desc) => match retry_after_reclaim(
-            &dev.state,
-            buf_desc.memory,
-            CommittedBackingError::host_out_of_memory,
-            || {
-                create_committed_buffer_with_guest(
-                    &dev.state.host,
-                    allocator,
-                    &dev.state.deferred_texture_reaper,
-                    &dev.state.deferred_buffer_reaper,
-                    &dev.state.active_host_imports,
-                    dev.state.virtual_allocation_query.as_ref(),
-                    &buf_desc,
-                    footprint,
-                    attributes,
-                )
-            },
+        GantryResourceDesc::Buffer(buf_desc) => match create_committed_buffer_with_guest(
+            &dev.state, allocator, &buf_desc, footprint, attributes,
         ) {
             Ok((buf_id, guest)) => {
                 let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);

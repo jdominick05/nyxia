@@ -1226,23 +1226,8 @@ unsafe fn xbox_create_committed_resource3_inner(
         on_drop,
         initial_tex_state,
     ) = match gantry_desc {
-        GantryResourceDesc::Buffer(buf_desc) => match retry_after_reclaim(
-            &dev.state,
-            buf_desc.memory,
-            CommittedBackingError::host_out_of_memory,
-            || {
-                create_committed_buffer_with_guest(
-                    &dev.state.host,
-                    allocator,
-                    &dev.state.deferred_texture_reaper,
-                    &dev.state.deferred_buffer_reaper,
-                    &dev.state.active_host_imports,
-                    dev.state.virtual_allocation_query.as_ref(),
-                    &buf_desc,
-                    footprint,
-                    attributes,
-                )
-            },
+        GantryResourceDesc::Buffer(buf_desc) => match create_committed_buffer_with_guest(
+            &dev.state, allocator, &buf_desc, footprint, attributes,
         ) {
             Ok((buf_id, guest)) => {
                 let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
