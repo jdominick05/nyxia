@@ -835,6 +835,8 @@ fn recording_draw_diag_info_snapshots_bound_state() {
         list_type: 0,
         is_xbox: false,
         segments: Vec::new(),
+        replay_log: ReplayLog::default(),
+        pass_colors_scratch: Vec::new(),
         has_split_compute_segments: false,
         scratch_buffers: Vec::new(),
         inline_upload_blocks: Vec::new(),
