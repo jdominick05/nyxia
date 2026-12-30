@@ -1129,7 +1129,7 @@ impl UploadTracker {
         }
     }
 
-    /// Link the device's [`DeferredTextureReaper`] weakly so flush/submit boundaries reap
+    /// Link the device's [`DeferredTextureReaper`] weakly so submit boundaries reap
     /// completed textures non-blockingly.
     pub(crate) fn attach_deferred_texture_reaper(&self, reaper: &Arc<DeferredTextureReaper>) {
         *self
@@ -1138,7 +1138,7 @@ impl UploadTracker {
             .unwrap_or_else(|p| p.into_inner()) = Some(Arc::downgrade(reaper));
     }
 
-    /// Link the device's inline Xbox texture reaper weakly so flush/submit boundaries reap
+    /// Link the device's inline Xbox texture reaper weakly so submit boundaries reap
     /// completed evicted inline textures non-blockingly (`#1083`).
     pub(crate) fn attach_inline_texture_reaper(
         &self,
@@ -1688,9 +1688,6 @@ impl UploadTracker {
         // Reap completed staging buffers from prior one-shot static uploads even when no new
         // textures upload during this submission.
         self.staging_reaper.reap_completed();
-        if let Some(host) = tracker_host.as_ref() {
-            self.reap_deferred(host.as_ref());
-        }
         // First the comparisons put off, which may add to the list.
         self.run_rechecks();
         if let Some(host) = tracker_host.as_ref() {
