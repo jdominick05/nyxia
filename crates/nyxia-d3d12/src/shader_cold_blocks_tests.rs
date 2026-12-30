@@ -284,6 +284,10 @@ fn a_lost_block_does_not_stop_a_save() {
     assert_eq!(cache.misses() - misses, 4, "translated again");
     cache.save_to_path(&path).expect("saved again");
     assert_eq!(ShaderCache::load_from_path(&path).0.len(), 5);
+    // The lost blocks are gone, so the next pass closes the file.
+    assert_eq!(Arc::strong_count(&fake.0), 2, "open");
+    assert_eq!(move_to(&cache, &fake, reloads, &path), 0);
+    assert_eq!(Arc::strong_count(&fake.0), 1, "closed");
 }
 
 #[test]
@@ -300,9 +304,16 @@ fn a_bad_read_back_moves_nothing_and_reloads_nothing() {
             .blind_from
             .store(usize::from(!garbled), Ordering::Relaxed);
         let reloads = own_reloads();
+        let host = ColdHost {
+            scratch: &fake,
+            reloads,
+        };
 
-        assert_eq!(move_to(&cache, &fake, reloads, &path), 0, "{garbled}");
+        let staged = cache.stage_on(host, &path).expect("staged");
+        assert!(staged.is_empty(), "{garbled}");
+        assert_eq!(staged.release().moved_modules, 0, "{garbled}");
         assert_eq!(in_memory(&cache), before, "{garbled}");
+        assert_eq!(Arc::strong_count(&fake.0), 1, "the file is closed");
         assert_eq!(cache.modules_in_scratch(), 0);
         assert_eq!(reloads.load(Ordering::Relaxed), 0, "nothing was out");
     }
@@ -369,29 +380,57 @@ fn a_full_disk_ends_the_moving_and_keeps_what_was_written() {
     );
 }
 
+/// A file that no longer reads, or that reads other bytes than the ones written.
 #[test]
-fn a_scratch_file_that_vanished_is_made_up_from_the_saved_cache() {
-    let dir = Dir::new("gone");
+fn a_scratch_file_that_reads_wrong_is_made_up_from_the_saved_cache() {
+    for garbled in [false, true] {
+        let dir = Dir::new(if garbled { "altered" } else { "gone" });
+        let path = dir.0.join("shaders.spvcache");
+        let cache = saved_cache(&path);
+        let before = in_memory(&cache);
+        let fake = Fake::default();
+        let reloads = own_reloads();
+        assert_eq!(move_to(&cache, &fake, reloads, &path), 4);
+
+        if garbled {
+            fake.0.garbled.store(true, Ordering::Relaxed);
+        } else {
+            fake.0.gone.store(true, Ordering::Relaxed);
+        }
+        assert_eq!(lookup(&cache, 2), words(2), "{garbled}");
+        assert_eq!(in_memory(&cache), before, "every block is back");
+        assert_eq!(Arc::strong_count(&fake.0), 1, "the file is closed");
+        for tag in 0..4 {
+            assert_eq!(lookup(&cache, tag), words(tag), "{garbled}");
+        }
+        assert_eq!(
+            move_to(&cache, &fake, reloads, &path),
+            0,
+            "nothing more leaves"
+        );
+        assert_eq!(cache.misses(), 4, "nothing was translated again");
+        assert_eq!(reloads.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[test]
+fn a_block_staged_twice_leaves_once() {
+    let dir = Dir::new("twice");
     let path = dir.0.join("shaders.spvcache");
     let cache = saved_cache(&path);
-    let before = in_memory(&cache);
     let fake = Fake::default();
-    let reloads = own_reloads();
-    assert_eq!(move_to(&cache, &fake, reloads, &path), 4);
+    let host = ColdHost {
+        scratch: &fake,
+        reloads: own_reloads(),
+    };
+    let first = cache.stage_on(host, &path).expect("staged");
+    let second = cache.stage_on(host, &path).expect("staged");
 
-    fake.0.gone.store(true, Ordering::Relaxed);
-    assert_eq!(lookup(&cache, 2), words(2));
-    assert_eq!(in_memory(&cache), before, "every block is back");
+    assert_eq!(first.release().moved_modules, 4);
+    assert_eq!(second.release().moved_modules, 0);
     for tag in 0..4 {
-        assert_eq!(lookup(&cache, tag), words(tag));
+        assert_eq!(lookup(&cache, tag), words(tag), "module {tag}");
     }
-    assert_eq!(
-        move_to(&cache, &fake, reloads, &path),
-        0,
-        "nothing more leaves"
-    );
-    assert_eq!(cache.misses(), 4, "nothing was translated again");
-    assert_eq!(reloads.load(Ordering::Relaxed), 1);
 }
 
 #[test]
