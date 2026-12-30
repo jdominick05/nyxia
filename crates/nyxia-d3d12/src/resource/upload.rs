@@ -327,12 +327,17 @@ impl UploadFlushOutcome {
 /// Device-wide registry tracking live host-imported virtual address ranges `[base, end)`.
 ///
 /// Enforces Gantry's `import_host_buffer` non-overlap precondition across committed buffer
-/// imports, Xbox placed page-rounded buffer imports, and `UmaAutoImporter` windows.
+/// imports, Xbox placed page-rounded buffer imports, and `UmaAutoImporter` windows. The
+/// further windows of root views lie over these on purpose, outside that precondition;
+/// `uma::bridge` says what that rests on.
 #[derive(Clone, Default)]
 pub struct ActiveHostImportRegistry {
     ranges: Arc<Mutex<BTreeMap<usize, usize>>>,
     /// Bytes of live reservations marked as importing guest memory (diagnostics only).
     guest_bytes: Arc<AtomicU64>,
+    /// Imports over reserved ranges, and their bytes.
+    further: Arc<std::sync::atomic::AtomicUsize>,
+    further_bytes: Arc<AtomicU64>,
 }
 
 impl ActiveHostImportRegistry {
@@ -356,7 +361,43 @@ impl ActiveHostImportRegistry {
             base,
             guest_bytes: Arc::clone(&self.guest_bytes),
             marked_guest_bytes: 0,
+            further: None,
         })
+    }
+
+    /// Live reservations.
+    pub(crate) fn live(&self) -> usize {
+        self.ranges.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+
+    /// A guard for an import of `bytes` that lies over reserved ones and reserves nothing
+    /// itself. It is not counted again as imported guest memory, only as a further import.
+    pub(crate) fn unreserved(&self, bytes: u64) -> HostImportRangeGuard {
+        self.further.fetch_add(1, Ordering::Relaxed);
+        self.further_bytes.fetch_add(bytes, Ordering::Relaxed);
+        HostImportRangeGuard {
+            ranges: Arc::clone(&self.ranges),
+            // No import is ever reserved at 0, so dropping the guard removes nothing.
+            base: 0,
+            guest_bytes: Arc::clone(&self.further_bytes),
+            marked_guest_bytes: bytes,
+            further: Some(Arc::clone(&self.further)),
+        }
+    }
+
+    /// Bytes all live imports take: the reserved ones and the further ones.
+    pub(crate) fn imported_bytes(&self) -> u64 {
+        self.guest_bytes
+            .load(Ordering::Relaxed)
+            .saturating_add(self.further_bytes.load(Ordering::Relaxed))
+    }
+
+    /// Live further imports and their bytes.
+    pub(crate) fn further(&self) -> (usize, u64) {
+        (
+            self.further.load(Ordering::Relaxed),
+            self.further_bytes.load(Ordering::Relaxed),
+        )
     }
 
     /// Atomically reserve the maximal `align`-rounded free interval `[clamped_start, clamped_end)`
@@ -420,6 +461,7 @@ impl ActiveHostImportRegistry {
                 base: start,
                 guest_bytes: Arc::clone(&self.guest_bytes),
                 marked_guest_bytes: 0,
+                further: None,
             },
         ))
     }
@@ -476,9 +518,16 @@ pub struct HostImportRangeGuard {
     base: usize,
     guest_bytes: Arc<AtomicU64>,
     marked_guest_bytes: u64,
+    /// The count of further imports, for a guard that holds one of them.
+    further: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl HostImportRangeGuard {
+    /// Whether this holds a further import, which reserves no range.
+    pub(crate) fn is_further(&self) -> bool {
+        self.further.is_some()
+    }
+
     /// Count this reservation as imported guest memory until the guard is released. Reservations
     /// that import emulator-owned memory are left unmarked.
     pub(crate) fn mark_guest_import(&mut self) {
@@ -500,6 +549,9 @@ impl HostImportRangeGuard {
 
 impl Drop for HostImportRangeGuard {
     fn drop(&mut self) {
+        if let Some(further) = &self.further {
+            further.fetch_sub(1, Ordering::Relaxed);
+        }
         self.guest_bytes
             .fetch_sub(self.marked_guest_bytes, Ordering::Relaxed);
         let mut ranges = self.ranges.lock().unwrap_or_else(|p| p.into_inner());

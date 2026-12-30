@@ -8,7 +8,7 @@ use crate::exports::VirtualAllocationQueryCallback;
 use crate::resource::ActiveHostImportRegistry;
 
 /// Regions the walk that places a window visits at most; the window bounds it too.
-const MAX_WALK_STEPS: usize = 65_536;
+pub(super) const MAX_WALK_STEPS: usize = 65_536;
 /// Regions one slice of a walk made for the counts visits at most: it runs on the bind path.
 const WALK_SLICE: usize = 256;
 /// How far past a window's end the guest memory is followed.
@@ -16,7 +16,7 @@ const MAX_CONNECTED: u64 = 4 << 30;
 
 /// Bytes from `address` on that are committed, readable, without a gap and of the guest
 /// allocation at `allocation_base`, up to `limit`; and whether `steps` regions did not end it.
-fn connected_bytes(
+pub(super) fn connected_bytes(
     query: &VirtualAllocationQueryCallback,
     address: u64,
     allocation_base: usize,

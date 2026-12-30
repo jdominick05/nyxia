@@ -82,6 +82,7 @@ mod vtable_guard;
 pub mod xbox_device;
 
 pub use blob::{ID3DBlob, create_blob};
+pub use cmdlist::set_host_import_budget;
 pub use cmdlist::shadow_arena::{
     ShadowOwnershipTelemetry, snapshot_global_shadow_ownership_telemetry,
 };

@@ -1535,6 +1535,8 @@ pub(super) struct Recording {
     pub(super) unavailable_graphics_pso: Option<UnavailablePsoInfo>,
     /// Bound pipeline identities and the skips waiting for submission.
     pub(super) skips: crate::skip_ledger::ListSkips,
+    /// The further windows that root views were bound through since `Reset`.
+    pub(super) held_windows: Vec<crate::cmdlist::HeldWindow>,
     pub(super) bound_graphics_variant: Option<GraphicsPipelineId>,
     pub(super) topology: Option<PrimitiveTopology>,
     pub(super) raw_topology: D3D_PRIMITIVE_TOPOLOGY,

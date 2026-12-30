@@ -496,6 +496,7 @@ fn new_command_list_with_vtbl_and_allocator(
         unavailable_compute_pso: None,
         unavailable_graphics_pso: None,
         skips: Default::default(),
+        held_windows: Vec::new(),
         bound_graphics_variant: None,
         topology: None,
         raw_topology: 0,
@@ -831,6 +832,7 @@ pub(super) unsafe fn cmd_reset_inner(
             rec.last_error_op = None;
             rec.local_skip_events.clear();
             rec.skips = Default::default();
+            rec.held_windows.clear();
             rec.local_indirect_captures.clear();
             obj.state.zero_inline_header_scratch();
         }

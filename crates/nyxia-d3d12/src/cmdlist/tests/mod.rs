@@ -910,6 +910,7 @@ fn recording_draw_diag_info_snapshots_bound_state() {
         unavailable_compute_pso: None,
         unavailable_graphics_pso: None,
         skips: Default::default(),
+        held_windows: Vec::new(),
         bound_graphics_variant: None,
         topology: None,
         raw_topology: 0,
