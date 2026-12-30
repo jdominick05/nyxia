@@ -208,6 +208,8 @@ pub struct InlineTextureCache {
     next_idle_pass: Mutex<Instant>,
     /// Held for the length of an idle pass.
     pass_lock: Mutex<()>,
+    /// When the video memory budget asks for passes, and what refused allocations did.
+    pressure: Mutex<super::reclaim::Pressure>,
     /// Textures that could not be allocated even after evicting idle ones.
     create_failures: AtomicU64,
     inner: Mutex<InlineTextureCacheInner>,
@@ -235,6 +237,7 @@ impl InlineTextureCache {
             use_gate: RwLock::new(()),
             next_idle_pass: Mutex::new(Instant::now() + idle_sweep::PASS_INTERVAL),
             pass_lock: Mutex::new(()),
+            pressure: Mutex::default(),
             create_failures: AtomicU64::new(0),
             inner: Mutex::new(InlineTextureCacheInner {
                 next_tick: 1,
@@ -1154,8 +1157,7 @@ pub(in crate::device) fn resolve_or_create_xbox_texture(
 
 /// [`resolve_or_create_xbox_texture`] for a new shader view. The guard keeps idle eviction off
 /// the texture: hold it until the view is in its slot and registered. A failed allocation is
-/// retried once after evicting what is already known to be unreferenced; memory of textures the
-/// GPU may still use comes back only later.
+/// retried once after a reclaim (`reclaim.rs`); what an open command list pins stays.
 pub(in crate::device) fn resolve_xbox_texture_for_view<'a>(
     state: &'a DeviceState,
     res_desc: &D3D12_RESOURCE_DESC,
@@ -1169,17 +1171,19 @@ pub(in crate::device) fn resolve_xbox_texture_for_view<'a>(
     let cache = &state.xbox_inline_textures;
     let resolve =
         || resolve_or_create_xbox_texture(state, res_desc, guest_va, desc_format, require_uav);
+    cache.evict_for_budget(&state.host, &state.upload_tracker);
     let in_use = cache.use_guard();
     let first = resolve();
     if first.as_ref().err() != Some(&HOST_CREATE_FAILED) {
         return (in_use, first);
     }
     drop(in_use);
-    cache.evict_idle_now(&*state.host, &state.upload_tracker);
+    super::reclaim::reclaim(state);
     let in_use = cache.use_guard();
     let second = resolve();
     if second.as_ref().err() == Some(&HOST_CREATE_FAILED) {
         cache.note_create_failure(res_desc);
+        super::reclaim::note_refused_again(state);
     }
     (in_use, second)
 }

@@ -2,6 +2,7 @@
 
 mod committed;
 mod placed;
+mod reclaim;
 mod reserved;
 mod xbox_texture;
 
@@ -16,11 +17,11 @@ pub(super) use committed::{
 pub(super) use placed::{
     dev_create_placed_resource, dev_create_placed_resource1, dev_create_placed_resource2,
 };
+pub(super) use reclaim::retry_after_reclaim;
 pub(super) use reserved::{
     dev_create_heap, dev_create_heap1, dev_create_reserved_resource2,
     dev_open_existing_heap_from_address,
 };
-#[cfg(test)]
 pub(super) use xbox_texture::resolve_or_create_xbox_texture;
 pub(super) use xbox_texture::resolve_xbox_texture_for_view;
 pub use xbox_texture::{

@@ -17,7 +17,7 @@
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
-use std::sync::{Arc, PoisonError, RwLockReadGuard};
+use std::sync::{Arc, MutexGuard, PoisonError, RwLockReadGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -25,6 +25,7 @@ use gantry_host_api::device::MemoryBudgetUsage;
 use gantry_host_api::{HostGpu, TextureViewId};
 
 use super::super::super::InlineTextureKey;
+use super::super::reclaim::{self, Pressure};
 use super::{EvictedInlineVictim, InlineTextureCache};
 use crate::heap::RecentSet;
 use crate::resource::UploadTracker;
@@ -117,9 +118,45 @@ impl InlineTextureCache {
     ) -> Option<JoinHandle<()>> {
         let mut next_pass = self.next_idle_pass.try_lock().ok()?;
         let now = Instant::now();
-        if now < *next_pass {
+        if now < *next_pass && !self.budget_asks(&**host, now) {
             return None;
         }
+        self.start_pass(&mut next_pass, now, host, upload_tracker)
+    }
+
+    /// Start a pass if the budget asks for one now; nothing where the host reports none. For
+    /// creations, which come without submissions while a title loads.
+    pub(in crate::device::resources) fn evict_for_budget(
+        self: &Arc<Self>,
+        host: &Arc<dyn HostGpu>,
+        upload_tracker: &Arc<UploadTracker>,
+    ) {
+        let Ok(mut next_pass) = self.next_idle_pass.try_lock() else {
+            return;
+        };
+        let now = Instant::now();
+        if self.budget_asks(&**host, now) {
+            drop(self.start_pass(&mut next_pass, now, host, upload_tracker));
+        }
+    }
+
+    pub(in crate::device::resources) fn pressure(&self) -> MutexGuard<'_, Pressure> {
+        self.pressure.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the budget asks for a pass at `now`; the host is asked at most so often.
+    fn budget_asks(&self, host: &dyn HostGpu, now: Instant) -> bool {
+        let check = self.pressure().take_check(now);
+        check && reclaim::overshoot(host) > 0
+    }
+
+    fn start_pass(
+        self: &Arc<Self>,
+        next_pass: &mut Instant,
+        now: Instant,
+        host: &Arc<dyn HostGpu>,
+        upload_tracker: &Arc<UploadTracker>,
+    ) -> Option<JoinHandle<()>> {
         // Do not read descriptor memory for a pass that could not retire anything.
         if self.use_gate.try_write().is_err() {
             *next_pass = now + BUSY_RETRY;
@@ -138,18 +175,40 @@ impl InlineTextureCache {
             .ok()
     }
 
-    fn timed_pass(&self, host: &dyn HostGpu, upload_tracker: &UploadTracker) {
+    pub(crate) fn timed_pass(&self, host: &dyn HostGpu, upload_tracker: &UploadTracker) {
         let _running = self
             .pass_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let started = Instant::now();
         let scans_before = self.inner_scans();
-        let age = idle_age(host.memory_budget_usage());
+        let mut over = reclaim::overshoot(host);
+        if over > 0 {
+            // What the GPU has let go of since the last pass no longer counts.
+            let _ = self.reap_completed(host);
+            over = reclaim::overshoot(host);
+        }
+        let (leaving, evicted_before) = self.retired_and_evicted_bytes();
+        let unified = over > 0 && host.device_info().unified_memory;
+        let asked = self.pressure().plan(over, leaving, unified, started);
+        let (age, max_bytes) = asked.map_or_else(
+            || {
+                (
+                    idle_age(host.memory_budget_usage()),
+                    MAX_IDLE_BYTES_PER_PASS,
+                )
+            },
+            |asked| (asked.min_age, asked.max_bytes),
+        );
         // `None`: a view was being created; the next regular pass tries again.
-        let Some(count) = self.evict_idle_pass(host, upload_tracker, started, age) else {
+        let Some(count) = self.evict_idle_pass_up_to(host, upload_tracker, started, age, max_bytes)
+        else {
             return;
         };
+        if let Some(asked) = asked {
+            let retired = self.retired_and_evicted_bytes().1 - evicted_before;
+            self.pressure().note_retired(asked, retired);
+        }
         let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let totals = &inner.idle;
         // Also without evictions now and then, so that the log shows what a scan costs.
@@ -182,6 +241,23 @@ impl InlineTextureCache {
             .unwrap_or_else(PoisonError::into_inner)
             .idle
             .scans
+    }
+
+    /// Whether any retired texture is still to be destroyed.
+    pub(in crate::device::resources) fn has_retired(&self) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        !inner.pending_retired.is_empty()
+    }
+
+    /// Bytes retired and not destroyed yet, and bytes evicted by idle passes so far.
+    fn retired_and_evicted_bytes(&self) -> (u64, u64) {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let retired = inner
+            .pending_retired
+            .iter()
+            .map(|p| p.estimated_bytes)
+            .sum();
+        (retired, inner.idle.evicted_bytes)
     }
 
     fn note_scan(&self, took: Duration) {
@@ -241,12 +317,25 @@ impl InlineTextureCache {
         now: Instant,
         min_age: Duration,
     ) -> Option<usize> {
+        self.evict_idle_pass_up_to(host, upload_tracker, now, min_age, MAX_IDLE_BYTES_PER_PASS)
+    }
+
+    /// [`Self::evict_idle_pass`] that stops once it has taken `max_bytes`.
+    fn evict_idle_pass_up_to(
+        &self,
+        host: &dyn HostGpu,
+        upload_tracker: &UploadTracker,
+        now: Instant,
+        min_age: Duration,
+        max_bytes: u64,
+    ) -> Option<usize> {
         let Some(descriptors) = self.descriptors.upgrade() else {
             return Some(0);
         };
         let in_slots = descriptors.texture_views_in_slots();
         let (mut due, quiet) = self.note_unbound(&in_slots, now, min_age);
-        if due.is_empty() && !quiet {
+        // Nothing is asked for while what is already retired covers the overshoot.
+        if (due.is_empty() && !quiet) || max_bytes == 0 {
             return Some(0);
         }
         // Reads all descriptor memory, so it runs outside the gate; a raw copy made during it
@@ -259,7 +348,10 @@ impl InlineTextureCache {
         if due.is_empty() {
             return Some(0);
         }
-        keep_largest(&mut due, MAX_IDLE_BYTES_PER_PASS);
+        keep_largest(&mut due, max_bytes);
+        if due.is_empty() {
+            return Some(0);
+        }
 
         let gate = self.use_gate.try_write().ok()?;
         // No lookup or view registration runs now; drop what was used since the scan.
