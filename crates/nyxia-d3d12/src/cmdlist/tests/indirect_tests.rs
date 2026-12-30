@@ -110,7 +110,7 @@ unsafe fn com_release(ptr: *mut c_void) {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum RecordedIndirectCall {
+pub(super) enum RecordedIndirectCall {
     DrawIndirect(CommandListId, IndirectArgs),
     DrawIndexedIndirect(CommandListId, IndirectArgs),
     DispatchIndirect(CommandListId, GpuAddress),
@@ -126,10 +126,10 @@ enum RecordedIndirectCall {
     SetRootDescriptor(CommandListId, RootDescriptor),
 }
 
-struct IndirectRecordingHost {
+pub(super) struct IndirectRecordingHost {
     inner: MockHost,
     features: Features,
-    calls: Mutex<Vec<RecordedIndirectCall>>,
+    pub(super) calls: Mutex<Vec<RecordedIndirectCall>>,
     created_topologies: Mutex<std::collections::HashMap<GraphicsPipelineId, PrimitiveTopology>>,
     bound_topologies: Mutex<Vec<PrimitiveTopology>>,
     dispatch_indirect_ex_unsupported: AtomicBool,
@@ -142,7 +142,7 @@ struct IndirectRecordingHost {
 }
 
 impl IndirectRecordingHost {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let inner = MockHost::new();
         let mut features = *inner.features();
         features.indirect_draws = true;
@@ -690,7 +690,7 @@ fn make_mock_compute_pso(
     new_compute_pipeline(Arc::clone(host), id)
 }
 
-fn make_cmdsig(
+pub(super) fn make_cmdsig(
     dev: &ComPtr<ID3D12Device>,
     byte_stride: u32,
     args: &[D3D12_INDIRECT_ARGUMENT_DESC],
@@ -738,7 +738,7 @@ fn make_root_sig(dev: &ComPtr<ID3D12Device>, params: Vec<RootParamMeta>) -> *mut
     out
 }
 
-fn make_buffer_res(
+pub(super) fn make_buffer_res(
     host: &Arc<dyn HostGpu>,
     size: u64,
     memory: MemoryClass,
@@ -776,7 +776,7 @@ fn make_buffer_res(
     (res, buf_id)
 }
 
-fn arg_simple(ty: u32) -> D3D12_INDIRECT_ARGUMENT_DESC {
+pub(super) fn arg_simple(ty: u32) -> D3D12_INDIRECT_ARGUMENT_DESC {
     D3D12_INDIRECT_ARGUMENT_DESC {
         ty,
         data: D3D12_INDIRECT_ARGUMENT_UNION::default(),

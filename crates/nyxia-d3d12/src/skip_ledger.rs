@@ -12,7 +12,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use gantry_host_api::pipeline::ShaderStage;
 
-use crate::cmdlist::{Bindings, PendingTable};
+use crate::cmdlist::{Bindings, PendingCompute, PendingTable};
 use crate::root_sig::NyrsRootSignature;
 use crate::shader_capture::{CapturePipelineKind, pipeline_record_id};
 
@@ -107,6 +107,12 @@ pub(crate) struct ListSkips {
     /// Identity of the pipeline last bound per phase.
     pub(crate) compute: Option<Arc<PipelineIdentity>>,
     pub(crate) graphics: Option<Arc<PipelineIdentity>>,
+    /// The compute pipeline bound last, while it is still compiling.
+    pub(crate) pending_compute: Option<PendingCompute>,
+    /// Whether work was left out because its pipeline was compiling or stale.
+    pub(crate) gap: bool,
+    /// Submissions of the list since its `Reset`.
+    pub(crate) submissions: u32,
     /// `(row, count, first position)`, one element per row.
     pub(crate) pending: Vec<(usize, u64, ListPosition)>,
     /// `(row, guest address)` of root views, classified when the list is submitted.
@@ -191,9 +197,9 @@ pub(crate) fn next_submission() -> u64 {
     SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-/// Whether anything was ever skipped.
+/// Whether anything was ever skipped or left out for a compiling/stale pipeline.
 pub(crate) fn any_skip() -> bool {
-    ANY_SKIP.load(Ordering::Acquire)
+    ANY_SKIP.load(Ordering::Acquire) || crate::pipeline_wait::any_gap()
 }
 
 /// What [`record`] wants done with a skip.
