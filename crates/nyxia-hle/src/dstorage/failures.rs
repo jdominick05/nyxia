@@ -136,6 +136,16 @@ pub(super) fn failed_requests() -> DStorageFailedRequests {
     counts.requests.clone()
 }
 
+/// Non-blocking variant of [`failed_requests`]. Returns `None` if `COUNTS` is currently locked.
+pub(super) fn try_failed_requests() -> Option<DStorageFailedRequests> {
+    let counts = match COUNTS.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    Some(counts.requests.clone())
+}
+
 /// Forget every count, so that a test sees only its own failures.
 #[cfg(test)]
 pub(super) fn reset_for_test() {

@@ -370,9 +370,9 @@ pub(crate) fn fail_closed_retired_buffer(mut entry: RetiredBuffer) {
     }
 }
 
-struct DeferredBufferReaperInner {
-    retired: Vec<RetiredBuffer>,
-    retired_bytes: u64,
+pub(super) struct DeferredBufferReaperInner {
+    pub(super) retired: Vec<RetiredBuffer>,
+    pub(super) retired_bytes: u64,
     max_retired_bytes: u64,
     max_retired_count: usize,
     closed: bool,
@@ -398,7 +398,7 @@ pub struct DeferredBufferReaper {
     drain_lock: Mutex<()>,
     reclaim_epoch: AtomicU64,
     timeline: Option<Arc<DeviceTimeline>>,
-    inner: Mutex<DeferredBufferReaperInner>,
+    pub(super) inner: Mutex<DeferredBufferReaperInner>,
 }
 
 impl fmt::Debug for DeferredBufferReaper {

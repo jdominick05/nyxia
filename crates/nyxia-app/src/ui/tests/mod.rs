@@ -201,6 +201,7 @@ fn finalizing_a_cli_launch_keeps_the_answer_the_teardown_chose() {
             dump_first_nonblack_frame: None,
             dump_last_frame: None,
             dump_frame_at: Vec::new(),
+            debug_channel: None,
         };
         win.launch_cli = Some(CliLaunchState::from_request(
             &request,

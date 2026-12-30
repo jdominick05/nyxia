@@ -23,7 +23,7 @@ nyxia_guest_fn! {
 ///   `copy_buffer` operation (plus `ReplayOp::CopyBuffer`) in command-list order, bouncing through
 ///   a timeline-retired scratch buffer if both ranges overlap inside the same `BufferId`.
 /// - Otherwise records a deferred guest-UMA memory copy in `Recording` (preserved across
-///   resubmissions, cleared on `Reset`/`ClearState`/`Drop`), which executes on submission only
+///   `ClearState` and resubmissions, cleared on `Reset`/`Drop`), which executes on submission only
 ///   after verifying and pinning `[src..src+size)` (committed readable) and `[dst..dst+size)`
 ///   (committed writable) using overlap-safe `std::ptr::copy`.
 pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_62(

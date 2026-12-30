@@ -127,7 +127,6 @@ pub(crate) use replay::ReplayEpochPinGuard;
 #[cfg(test)]
 pub(crate) use replay::replay_ops_with_boundary;
 pub use roots::{SameRootSignatureSets, snapshot_same_root_signature_sets};
-pub(crate) use shadow_arena::walk_shadow_arenas;
 pub use shadow_arena::{
     DEFAULT_SHADOW_INITIAL_FILL_TIMEOUT, MAX_OWNERSHIP_RANGES,
     MAX_RECORDED_MUTATING_SHADOW_SUBRANGE_BYTES, MAX_RECORDED_MUTATING_SHADOW_SUBRANGES,
@@ -138,6 +137,7 @@ pub use shadow_arena::{
     try_query_shadowed_guest_va, verify_synthetic_canary_span,
 };
 pub use shadow_arena::{ShadowArenaWalk, ShadowOriginWalk};
+pub(crate) use shadow_arena::{try_walk_shadow_arenas, walk_shadow_arenas};
 #[cfg(test)]
 pub(crate) use uma::compute_uma_auto_import_window;
 pub use uma::{
@@ -776,7 +776,8 @@ impl CommandListState {
     }
 
     /// Snapshot the per-command-list bounded mutating shadow subranges recorded since the last
-    /// `Reset` / `ClearState` while `NYXIA_RT_DIAG_VALIDATE` was enabled (`#1016`).
+    /// `Reset` (`ClearState` keeps already-recorded dispatches) while `NYXIA_RT_DIAG_VALIDATE`
+    /// was enabled (`#1016`).
     pub(crate) fn snapshot_recorded_mutating_shadow_subranges(
         &self,
     ) -> Vec<MutatingShadowSubrange> {
@@ -797,7 +798,8 @@ impl CommandListState {
     }
 
     /// Snapshot candidate TLAS root guest VAs harvested from active BVH software traversal
-    /// dispatches on this command list since creation or last `Reset`/`ClearState` (`#1067`).
+    /// dispatches on this command list since creation or last `Reset` (`ClearState` keeps
+    /// already-recorded dispatches) (`#1067`).
     pub(crate) fn snapshot_recorded_traversal_roots(&self) -> Vec<u64> {
         self.recording
             .lock()
@@ -1094,7 +1096,8 @@ impl CommandListState {
                 .values()
                 .chain(guard.graphics_root.tables.values())
                 .map(|t| &t.heap)
-                .chain(guard.bound_table_ranges.iter().map(|(h, _, _)| h));
+                .chain(guard.bound_table_ranges.iter().map(|(h, _, _)| h))
+                .chain(guard.retained_cbv_srv_uav_heaps.iter());
             for heap in bound {
                 if let Some(id) = heap.host_heap_id()
                     && wanted.contains(&id)

@@ -19,7 +19,7 @@ pub(in crate::kernel) struct VirtualMemoryState {
     pub(in crate::kernel) reservations: HashMap<usize, HostReservation>,
     pub(super) pins: PinTable,
     pub(super) page_mapping_aliases: BackingAliasTable,
-    pub(super) ledger: Arc<GuestMemoryLedger>,
+    pub(in crate::kernel) ledger: Arc<GuestMemoryLedger>,
 }
 
 impl VirtualMemoryState {
@@ -138,6 +138,11 @@ impl VirtualMemoryState {
         Some((alloc, host_region_to_free))
     }
 }
+
+/// Returned by [`crate::kernel::KernelContext::try_query_virtual_allocation`] when a writer
+/// currently holds the guest virtual-memory lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VirtualMemoryBusy;
 
 /// Full geometry of the tracked guest `VirtualAlloc` allocation containing an address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

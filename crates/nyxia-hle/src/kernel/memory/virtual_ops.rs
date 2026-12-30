@@ -594,15 +594,10 @@ impl KernelContext {
         ))
     }
 
-    /// Query the full tracked `VirtualAlloc` allocation containing `addr`.
-    ///
-    /// Returns `None` when `addr` is outside every live guest allocation.
-    #[must_use]
-    pub fn query_virtual_allocation(&self, addr: usize) -> Option<VirtualAllocationInfo> {
-        let guard = self
-            .virtual_memory
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+    fn query_virtual_allocation_in_state(
+        guard: &super::state::VirtualMemoryState,
+        addr: usize,
+    ) -> Option<VirtualAllocationInfo> {
         let alloc = guard.find_containing(addr, 1)?;
         let base = alloc.region.base();
         let page_idx = (addr - base) / alloc.page_size;
@@ -620,6 +615,37 @@ impl KernelContext {
             is_gpu_coherent: alloc.is_gpu_coherent,
             origin: alloc.origin,
         })
+    }
+
+    /// Query the full tracked `VirtualAlloc` allocation containing `addr`.
+    ///
+    /// Returns `None` when `addr` is outside every live guest allocation.
+    #[must_use]
+    pub fn query_virtual_allocation(&self, addr: usize) -> Option<VirtualAllocationInfo> {
+        let guard = self
+            .virtual_memory
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        Self::query_virtual_allocation_in_state(&guard, addr)
+    }
+
+    /// Non-blocking variant of [`Self::query_virtual_allocation`].
+    ///
+    /// Returns `Ok(info)` when the `virtual_memory` read lock is immediately available, or
+    /// `Err(VirtualMemoryBusy)` when a writer currently holds it (for example during an OS VM
+    /// syscall).
+    pub fn try_query_virtual_allocation(
+        &self,
+        addr: usize,
+    ) -> Result<Option<VirtualAllocationInfo>, super::state::VirtualMemoryBusy> {
+        let guard = match self.virtual_memory.try_read() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err(super::state::VirtualMemoryBusy);
+            }
+        };
+        Ok(Self::query_virtual_allocation_in_state(&guard, addr))
     }
 
     /// Query the read-only logical XMem extent (`XMemAlloc` `requested_size` or `XMemMapping`

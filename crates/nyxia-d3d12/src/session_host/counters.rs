@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, TryLockError};
 
 #[cfg(doc)]
 use gantry_host_api::HostGpu;
@@ -311,8 +311,29 @@ pub(super) struct ResourceTracker {
     other: CachePadded<Mutex<OtherTracker>>,
 }
 
+/// Lock `mutex`, or without `wait` only if nobody holds it.
+fn guard<T>(mutex: &Mutex<T>, wait: bool) -> Option<MutexGuard<'_, T>> {
+    if wait {
+        return Some(mutex.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
 impl ResourceTracker {
     pub(super) fn snapshot(&self) -> SessionHostResourceStats {
+        self.read(true).expect("every lock was waited for")
+    }
+
+    /// `None` when another thread holds one of the locks.
+    pub(super) fn try_snapshot(&self) -> Option<SessionHostResourceStats> {
+        self.read(false)
+    }
+
+    fn read(&self, wait: bool) -> Option<SessionHostResourceStats> {
         let (
             buffers,
             live_buffer_bytes,
@@ -322,7 +343,7 @@ impl ResourceTracker {
             allocated_buffers_live_count,
             allocated_buffers_live_bytes,
         ) = {
-            let b = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+            let b = guard(&self.buffers, wait)?;
             (
                 b.counter,
                 b.live_bytes,
@@ -340,7 +361,7 @@ impl ResourceTracker {
             texture_views,
             live_image_views,
         ) = {
-            let t = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            let t = guard(&self.textures, wait)?;
             (
                 t.textures_counter,
                 t.live_texture_estimated_bytes,
@@ -350,7 +371,7 @@ impl ResourceTracker {
             )
         };
         let (graphics_pipelines, compute_pipelines) = {
-            let p = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+            let p = guard(&self.pipelines, wait)?;
             (p.graphics_counter, p.compute_counter)
         };
         let (
@@ -364,7 +385,7 @@ impl ResourceTracker {
             fences,
             root_signatures,
         ) = {
-            let o = self.other.lock().unwrap_or_else(|e| e.into_inner());
+            let o = guard(&self.other, wait)?;
             (
                 o.command_lists_counter,
                 o.heaps_counter,
@@ -377,7 +398,7 @@ impl ResourceTracker {
                 o.root_signatures_counter,
             )
         };
-        SessionHostResourceStats {
+        Some(SessionHostResourceStats {
             buffers,
             live_buffer_bytes,
             peak_buffer_bytes,
@@ -401,7 +422,7 @@ impl ResourceTracker {
             descriptor_heaps_live_count,
             descriptor_heaps_live_bytes,
             live_image_views,
-        }
+        })
     }
 
     pub(super) fn drain_for_release(&self) -> ReleasedResources {
@@ -730,4 +751,32 @@ pub(crate) fn estimate_texture_bytes(desc: &TextureDesc) -> u64 {
     per_layer_bytes
         .saturating_mul(layers)
         .saturating_mul(samples)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ResourceTracker;
+
+    #[test]
+    fn a_tried_snapshot_waits_for_none_of_the_locks() {
+        let tracker = ResourceTracker::default();
+        assert!(tracker.try_snapshot().is_some());
+        {
+            let _held = tracker.buffers.lock().unwrap();
+            assert!(tracker.try_snapshot().is_none(), "buffers");
+        }
+        {
+            let _held = tracker.textures.lock().unwrap();
+            assert!(tracker.try_snapshot().is_none(), "textures");
+        }
+        {
+            let _held = tracker.pipelines.lock().unwrap();
+            assert!(tracker.try_snapshot().is_none(), "pipelines");
+        }
+        {
+            let _held = tracker.other.lock().unwrap();
+            assert!(tracker.try_snapshot().is_none(), "the others");
+        }
+        assert!(tracker.try_snapshot().is_some());
+    }
 }

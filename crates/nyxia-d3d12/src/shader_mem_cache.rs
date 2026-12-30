@@ -796,6 +796,25 @@ impl ShaderCache {
             }
         }
     }
+
+    /// Non-blocking variant of [`Self::for_each_compiled_store`]. Returns `false` if a writer
+    /// holds `modules`.
+    pub(crate) fn try_for_each_compiled_store(
+        &self,
+        mut visit: impl FnMut(&SpirvWordStore),
+    ) -> bool {
+        let guard = match self.modules.try_read() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        };
+        for entry in guard.values() {
+            if let CachedShaderEntry::Compiled { words, .. } = entry {
+                visit(words);
+            }
+        }
+        true
+    }
 }
 
 impl Default for ShaderCache {
@@ -1087,23 +1106,19 @@ impl ShaderCache {
         }
     }
 
-    /// Capture a point-in-time snapshot of all cache telemetry counters.
-    #[must_use]
-    pub fn stats(&self) -> ShaderCacheStats {
-        let (entries, in_memory_compressed_bytes, in_memory_uncompressed_bytes) = {
-            let guard = self.modules.read().unwrap_or_else(|p| p.into_inner());
-            let mut compressed = 0u64;
-            let mut uncompressed = 0u64;
-            for entry in guard.values() {
-                if let CachedShaderEntry::Compiled { words, .. } = entry {
-                    compressed =
-                        compressed.saturating_add(words.in_memory_compressed_bytes() as u64);
-                    uncompressed =
-                        uncompressed.saturating_add(words.in_memory_uncompressed_bytes() as u64);
-                }
+    fn stats_from_modules(
+        &self,
+        guard: &HashMap<ShaderCacheKey, CachedShaderEntry>,
+    ) -> ShaderCacheStats {
+        let mut compressed = 0u64;
+        let mut uncompressed = 0u64;
+        for entry in guard.values() {
+            if let CachedShaderEntry::Compiled { words, .. } = entry {
+                compressed = compressed.saturating_add(words.in_memory_compressed_bytes() as u64);
+                uncompressed =
+                    uncompressed.saturating_add(words.in_memory_uncompressed_bytes() as u64);
             }
-            (guard.len(), compressed, uncompressed)
-        };
+        }
         ShaderCacheStats {
             loaded_compiled: self.loaded_compiled,
             loaded_exceeded_budget: self.loaded_exceeded_budget,
@@ -1112,11 +1127,30 @@ impl ShaderCache {
             misses: self.misses(),
             negative_hits: self.negative_hits(),
             budget_hits: self.budget_hits(),
-            entries,
+            entries: guard.len(),
             dirty: self.is_dirty(),
-            in_memory_compressed_bytes,
-            in_memory_uncompressed_bytes,
+            in_memory_compressed_bytes: compressed,
+            in_memory_uncompressed_bytes: uncompressed,
         }
+    }
+
+    /// Capture a point-in-time snapshot of all cache telemetry counters.
+    #[must_use]
+    pub fn stats(&self) -> ShaderCacheStats {
+        let guard = self.modules.read().unwrap_or_else(|p| p.into_inner());
+        self.stats_from_modules(&guard)
+    }
+
+    /// Non-blocking variant of [`Self::stats`]. Returns `None` immediately when a writer holds
+    /// the cache's `modules` lock.
+    #[must_use]
+    pub fn try_stats(&self) -> Option<ShaderCacheStats> {
+        let guard = match self.modules.try_read() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some(self.stats_from_modules(&guard))
     }
 
     /// Resolve a shader blob (raw SPIR-V or `NYXS` package) into SPIR-V words,

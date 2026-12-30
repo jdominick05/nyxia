@@ -37,6 +37,7 @@ pub struct LaunchRequest {
     pub dump_first_nonblack_frame: Option<PathBuf>,
     pub dump_last_frame: Option<PathBuf>,
     pub dump_frame_at: Vec<(u64, PathBuf)>,
+    pub(crate) debug_channel: Option<crate::debug_channel::ReservedDebugChannel>,
 }
 
 /// Per-window capture, timeout, and summary state attached only to `--launch` sessions.
@@ -58,6 +59,8 @@ pub struct CliLaunchState {
     baseline_d3d12_telemetry: nyxia_d3d12::trace::D3D12TelemetrySummary,
     baseline_shadow_ownership: nyxia_d3d12::ShadowOwnershipTelemetry,
     frame_time_tracker: Option<Arc<crate::boot_summary::FrameTimeStatsTracker>>,
+    debug_view: Option<Arc<crate::debug_channel::DebugSessionView>>,
+    debug_server: Option<crate::debug_channel::DebugChannelServer>,
     finalized: bool,
     /// When the running summary was last written.
     running_summary_at: Instant,
@@ -131,10 +134,41 @@ impl CliLaunchState {
             baseline_d3d12_telemetry: nyxia_d3d12::trace::snapshot_global_d3d12_telemetry_summary(),
             baseline_shadow_ownership: nyxia_d3d12::snapshot_global_shadow_ownership_telemetry(),
             frame_time_tracker,
+            debug_view: None,
+            debug_server: None,
             finalized: false,
             running_summary_at: Instant::now(),
             fault_summary_written: false,
         }
+    }
+
+    /// Construct launch capture state for `session`, additionally starting the opt-in local
+    /// debug channel server when `--debug-channel` was requested.
+    #[must_use]
+    pub fn from_request_for_session(
+        req: &LaunchRequest,
+        session: &crate::runtime::LaunchSession,
+    ) -> Self {
+        let mut state = Self::from_request(req, Arc::clone(&session.frame_sink));
+        if let Some(channel) = &req.debug_channel {
+            let view = session.debug_session_view();
+            match crate::debug_channel::DebugChannelServer::start_reserved(
+                channel.clone(),
+                Arc::clone(&view) as Arc<dyn crate::debug_channel::DebugDataProvider>,
+            ) {
+                Ok(server) => {
+                    state.debug_view = Some(view);
+                    state.debug_server = Some(server);
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[nyxia-debug] warning: failed to start debug channel '{}': {err}",
+                        channel.name()
+                    );
+                }
+            }
+        }
+        state
     }
 }
 
@@ -649,6 +683,9 @@ pub(crate) fn finalize_cli_launch_on_close(win: &mut TitleWindowSession, timed_o
         return;
     }
     cli_state.finalized = true;
+    if let Some(view) = cli_state.debug_view.as_ref() {
+        view.mark_shutting_down();
+    }
 
     let runtime_state = win
         .session
@@ -778,6 +815,10 @@ pub(crate) fn finalize_cli_launch_on_close(win: &mut TitleWindowSession, timed_o
             d3d12_trace_enabled,
         );
     }
+
+    if let Some(mut server) = cli_state.debug_server.take() {
+        server.stop();
+    }
 }
 
 #[cfg(test)]
@@ -810,6 +851,7 @@ mod tests {
             dump_first_nonblack_frame: None,
             dump_last_frame: None,
             dump_frame_at: Vec::new(),
+            debug_channel: None,
         };
         let cli_state = CliLaunchState::from_request(&req, Arc::clone(&frame_sink));
         let started_at = std::time::Instant::now() - Duration::from_millis(25);
@@ -913,6 +955,7 @@ mod tests {
             dump_first_nonblack_frame: None,
             dump_last_frame: None,
             dump_frame_at: Vec::new(),
+            debug_channel: None,
         };
         let cli_state = CliLaunchState::from_request(&req, Arc::clone(&frame_sink));
 
@@ -1044,6 +1087,7 @@ mod tests {
             dump_first_nonblack_frame: None,
             dump_last_frame: None,
             dump_frame_at: Vec::new(),
+            debug_channel: None,
         };
         let mut cli = CliLaunchState::from_request(&req, Arc::clone(&session.frame_sink));
 
@@ -1169,6 +1213,7 @@ mod tests {
             dump_first_nonblack_frame: None,
             dump_last_frame: None,
             dump_frame_at: Vec::new(),
+            debug_channel: None,
         };
         let cli_state = CliLaunchState::from_request(&req, Arc::clone(&frame_sink));
 
