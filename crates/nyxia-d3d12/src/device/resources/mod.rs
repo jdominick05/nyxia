@@ -22,6 +22,7 @@ pub(super) use reserved::{
     dev_create_heap, dev_create_heap1, dev_create_reserved_resource2,
     dev_open_existing_heap_from_address,
 };
+#[cfg(test)]
 pub(super) use xbox_texture::resolve_or_create_xbox_texture;
 pub(super) use xbox_texture::resolve_xbox_texture_for_view;
 pub use xbox_texture::{

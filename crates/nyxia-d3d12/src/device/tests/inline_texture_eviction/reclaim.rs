@@ -7,7 +7,7 @@ use gantry_host_api::TextureId;
 
 use super::idle::{Fixture, fixture};
 use super::*;
-use crate::com::{E_OUTOFMEMORY, IID_ID3D12HEAP, IID_ID3D12RESOURCE};
+use crate::com::{E_FAIL, E_OUTOFMEMORY, IID_ID3D12HEAP, IID_ID3D12RESOURCE};
 use crate::device::resources::IDLE_AGE;
 use crate::device::tests::REFUSED_HEAPS;
 use crate::types::{
@@ -161,7 +161,8 @@ fn a_refusal_that_a_reclaim_cannot_help_is_tried_twice_and_reported() {
     f.raw.texture_limit.store(2, Relaxed);
     let calls = f.raw.create_calls.load(Relaxed);
 
-    assert_eq!(f.create_committed(), E_OUTOFMEMORY);
+    // This entry point answers `E_FAIL` for any refusal of the host.
+    assert_eq!(f.create_committed(), E_FAIL);
     assert_eq!(f.raw.create_calls.load(Relaxed) - calls, 2);
     assert!(f.raw.destroyed_textures().is_empty());
 }

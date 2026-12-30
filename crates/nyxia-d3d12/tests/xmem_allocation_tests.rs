@@ -1528,13 +1528,17 @@ fn slots_27_127_allocator_outcomes_and_rollback_symmetry() {
             assert_eq!(unsafe { com_release(dev_ptr) }, 0);
         }
 
-        // --- Buffer fallback host create failure rolls back guest free once.
+        // --- Buffer fallback host create failure rolls back the guest allocation of each of the
+        // two tries: a refusal for memory is tried once more.
         {
             let events = Arc::new(Mutex::new(Vec::new()));
             let host = Arc::new(RecordingHost::new(events.clone()));
             host.set_fail_create_buffer(Some(GpuError::OutOfMemory));
             let allocator = RecordingAllocator::new(
-                [GuestAllocationOutcome::Allocated(0x4400_0000)],
+                [
+                    GuestAllocationOutcome::Allocated(0x4400_0000),
+                    GuestAllocationOutcome::Allocated(0x4400_0000),
+                ],
                 events.clone(),
             );
             let dev_ptr = create_device_ptr(host.clone(), Some(allocator.clone()), xbox);
@@ -1545,9 +1549,12 @@ fn slots_27_127_allocator_outcomes_and_rollback_symmetry() {
             let expected_hr = if xbox { E_OUTOFMEMORY } else { E_FAIL };
             assert_eq!(hr, expected_hr);
             assert!(res.is_null());
-            assert_eq!(host.created_buffers.lock().unwrap().len(), 1);
-            assert_eq!(allocator.allocations(), vec![(footprint as usize, attrs)]);
-            assert_eq!(allocator.frees(), vec![(0x4400_0000, attrs)]);
+            assert_eq!(host.created_buffers.lock().unwrap().len(), 2);
+            assert_eq!(
+                allocator.allocations(),
+                vec![(footprint as usize, attrs); 2]
+            );
+            assert_eq!(allocator.frees(), vec![(0x4400_0000, attrs); 2]);
             assert!(host.destroyed_buffers.lock().unwrap().is_empty());
             assert_eq!(unsafe { com_release(dev_ptr) }, 0);
         }
@@ -1572,7 +1579,7 @@ fn slots_27_127_allocator_outcomes_and_rollback_symmetry() {
             assert!(res.is_null());
             assert!(allocator.allocations().is_empty());
             assert!(allocator.frees().is_empty());
-            assert!(host.created_textures.lock().unwrap().len() == 1);
+            assert!(host.created_textures.lock().unwrap().len() == 2);
             assert!(host.destroyed_textures.lock().unwrap().is_empty());
             assert_eq!(unsafe { com_release(dev_ptr) }, 0);
         }
