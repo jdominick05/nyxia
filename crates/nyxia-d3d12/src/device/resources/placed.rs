@@ -174,7 +174,7 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_placed_resource(
     res.state
         .inner
         .set_tracked_texture_state(initial_tex_state);
-    let hr = return_com_resource(res, riid, ppv_resource);
+    let hr = return_com_resource(this, res, riid, ppv_resource);
     if hr < 0 {
         return fail_resource_create(&mut diag, "com_qi_failed", hr);
     }
@@ -473,7 +473,7 @@ unsafe fn create_placed_resource_public_inner(
         ),
     };
     res.state.inner.set_tracked_texture_state(initial_tex_state);
-    let hr = return_com_resource(res, riid_ptr, ppv_resource);
+    let hr = return_com_resource(this, res, riid_ptr, ppv_resource);
     if hr == S_OK
         && let Some((addr, size, buf_id)) = buffer_registration
     {

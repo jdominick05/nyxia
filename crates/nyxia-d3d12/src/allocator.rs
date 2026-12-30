@@ -1,5 +1,6 @@
 //! `ID3D12CommandAllocator` COM object.
 
+use crate::device_child::{DeviceChild, DeviceLink};
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -124,6 +125,14 @@ pub struct CommandAllocatorState {
     com_this: AtomicUsize,
     /// Opaque `(callback, context)` pair registered via Xbox-origin slot 9.
     allocation_callback: Mutex<Option<(usize, usize)>>,
+    /// The device that made the object, for `GetDevice`.
+    pub(crate) device: DeviceLink,
+}
+
+impl DeviceChild for CommandAllocatorState {
+    fn device_link(&self) -> &DeviceLink {
+        &self.device
+    }
 }
 
 impl CommandAllocatorState {
@@ -164,7 +173,7 @@ static ALLOCATOR_VTBL: ID3D12CommandAllocatorVtbl = ID3D12CommandAllocatorVtbl {
     set_private_data: stub_set_private_data,
     set_private_data_interface: stub_set_private_data_interface,
     set_name: stub_set_name,
-    get_device: stub_get_device,
+    get_device: ID3D12CommandAllocator::get_device,
     reset: allocator_reset,
     xbox_ext: [win_allocator_ext_notimpl; XBOX_ALLOCATOR_EXT_SLOT_COUNT],
 };
@@ -175,7 +184,7 @@ static ALLOCATOR_VTBL_XBOX: ID3D12CommandAllocatorVtbl = ID3D12CommandAllocatorV
     set_private_data: stub_set_private_data,
     set_private_data_interface: stub_set_private_data_interface,
     set_name: stub_set_name,
-    get_device: stub_get_device,
+    get_device: ID3D12CommandAllocator::get_device,
     reset: allocator_reset,
     xbox_ext: [
         xbox_allocator_set_allocation_callbacks,
@@ -205,6 +214,7 @@ pub fn new_command_allocator_for_origin(
             device_origin: origin,
             com_this: AtomicUsize::new(0),
             allocation_callback: Mutex::new(None),
+            device: Default::default(),
         },
     );
     let this = ptr.as_void_ptr();
@@ -375,19 +385,5 @@ unsafe extern "win64" fn stub_set_private_data_interface(
 nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_name(_this: *mut c_void, _name: *const u16) -> HRESULT {
     S_OK
-}
-}
-
-nyxia_guest_fn! {
-unsafe extern "win64" fn stub_get_device(
-    _this: *mut c_void,
-    _riid: *const GUID,
-    ppv: *mut *mut c_void,
-) -> HRESULT {
-    if !ppv.is_null() {
-        // SAFETY: Checked non-null.
-        unsafe { *ppv = std::ptr::null_mut() };
-    }
-    E_NOTIMPL
 }
 }

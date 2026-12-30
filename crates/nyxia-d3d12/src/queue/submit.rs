@@ -1792,8 +1792,8 @@ fn resolve_queue_sret(arg1: *mut c_void, arg2: *mut c_void) -> ResolvedQueueSret
     let (a1_is_queue, a2_is_queue) = {
         let guard = active_queues().read().unwrap_or_else(|p| p.into_inner());
         (
-            a1 != 0 && guard.contains(&a1),
-            a2 != 0 && guard.contains(&a2),
+            a1 != 0 && guard.contains_key(&a1),
+            a2 != 0 && guard.contains_key(&a2),
         )
     };
     if a1_is_queue {

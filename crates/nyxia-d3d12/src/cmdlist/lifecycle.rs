@@ -541,6 +541,7 @@ fn new_command_list_with_vtbl_and_allocator(
             is_xbox,
             recording: Mutex::new(rec),
             com_this: AtomicUsize::new(0),
+            device: Default::default(),
         },
     );
     let this = ptr.as_void_ptr();

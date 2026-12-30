@@ -5,6 +5,7 @@ use crate::com::{ComPtr, E_INVALIDARG, E_POINTER, GUID, HRESULT};
 use crate::compute_translation::{
     ComputeMaterializerContext, PendingComputeTranslation, raw_bytecode_digest,
 };
+use crate::device::return_device_child;
 use crate::mem_ledger::{BlobLedger, PendingBlobCharge};
 use crate::mesh_compute_templates::ComputePsoCanonicalKey;
 use crate::pipeline::{
@@ -16,9 +17,9 @@ use crate::shader_capture::CapturePipelineKind;
 use crate::skip_ledger::PipelineIdentity;
 use crate::trace::{
     GuestPsoCreateTimer, PsoDiagEvent, PsoFailureCategory, PsoStageKind, PsoTraceStage,
-    classify_host_pipeline_error, d3d12_trace_enabled, next_pso_ordinal, record_pso_created,
-    record_pso_unique_canonical, record_successful_compute_pso, snapshot_gpu_execution_milestones,
-    trace_device_slot, trace_pso_diag,
+    classify_host_pipeline_error, d3d12_trace_enabled, next_pso_ordinal, record_pso_create_call,
+    record_pso_created, record_pso_unique_canonical, record_successful_compute_pso,
+    snapshot_gpu_execution_milestones, trace_device_slot, trace_pso_diag,
 };
 use crate::types::D3D12_COMPUTE_PIPELINE_STATE_DESC;
 use gantry_host_api::RootSignatureId;
@@ -27,7 +28,7 @@ use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use super::super::{ID3D12Device, return_com_interface};
+use super::super::ID3D12Device;
 use super::config::max_host_spirv_words;
 use super::root_signature::{lookup_root_signature_owner, xbox_unavailable_or_fail};
 
@@ -265,6 +266,7 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_compute_pipeline_state
     pp_pipeline_state: *mut *mut c_void,
 ) -> HRESULT {
     trace_device_slot(11, "CreateComputePipelineState", this);
+    record_pso_create_call(11);
     if pp_pipeline_state.is_null() {
         return E_POINTER;
     }
@@ -287,6 +289,6 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_compute_pipeline_state
         Ok(pso) => pso,
         Err(hr) => return hr,
     };
-    return_com_interface(pso, riid, pp_pipeline_state)
+    return_device_child(this, pso, riid, pp_pipeline_state)
 }
 }

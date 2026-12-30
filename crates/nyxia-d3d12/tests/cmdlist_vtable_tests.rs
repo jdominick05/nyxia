@@ -326,17 +326,20 @@ fn base_object_and_device_child_slots_have_expected_safe_results() {
         assert_eq!(unsafe { f(this_sentinel, std::ptr::null()) }, S_OK);
     }
 
+    // `GetDevice` reads the list: it is no stub. This list was made without a device.
     let get_device = slot_fn!(vtbl, 7usize, GetDeviceFn);
     for f in [dvt.get_device, get_device] {
         let mut ppv = 0x1234usize as *mut c_void;
-        assert_eq!(
-            unsafe { f(this_sentinel, std::ptr::null(), &mut ppv) },
-            E_NOTIMPL
-        );
+        assert_eq!(unsafe { f(list, &IID_IUNKNOWN, &mut ppv) }, E_NOTIMPL);
         assert!(ppv.is_null());
+        assert_eq!(unsafe { f(list, std::ptr::null(), &mut ppv) }, E_INVALIDARG);
         assert_eq!(
-            unsafe { f(this_sentinel, std::ptr::null(), std::ptr::null_mut()) },
-            E_NOTIMPL
+            unsafe { f(std::ptr::null_mut(), &IID_IUNKNOWN, &mut ppv) },
+            E_INVALIDARG
+        );
+        assert_eq!(
+            unsafe { f(list, &IID_IUNKNOWN, std::ptr::null_mut()) },
+            E_POINTER
         );
     }
 }
@@ -1802,6 +1805,11 @@ fn cmdlist_telemetry_counts_attempted_rejected_succeeded_indirect_clear_and_life
             pso_stream_rejects_amp_mesh: 0,
             pso_stream_rejects_depth_bounds: 0,
             pso_stream_rejects_missing_ps: 0,
+            pso_calls_graphics_desc: 0,
+            pso_calls_compute_desc: 0,
+            pso_calls_stream: 0,
+            pso_calls_compute_x: 0,
+            pso_calls_stream_x: 0,
             successful_mesh_psos: 0,
             mesh_pso_unique_ms_hashes: 0,
             mesh_pso_unique_as_hashes: 0,

@@ -3,6 +3,7 @@
 use crate::bytecode_intern::SharedBytecode;
 use crate::com::{ComPtr, E_INVALIDARG, E_NOTIMPL, E_POINTER, GUID, HRESULT};
 use crate::compute_translation::raw_bytecode_digest;
+use crate::device::return_device_child;
 use crate::graphics_pso_registry::GraphicsPsoCanonicalKey;
 use crate::graphics_translation::{GraphicsMaterializerContext, PendingGraphicsTranslation};
 use crate::mem_ledger::{BlobLedger, PendingBlobCharge};
@@ -20,7 +21,7 @@ use crate::skip_ledger::PipelineIdentity;
 use crate::trace::{
     GuestPsoCreateTimer, PsoDiagEvent, PsoFailureCategory, PsoHostErrDetail, PsoStageKind,
     PsoStreamRejectDetail, PsoTraceStage, classify_host_pipeline_error, d3d12_trace_enabled,
-    next_pso_ordinal, record_pso_created, record_pso_unique_canonical,
+    next_pso_ordinal, record_pso_create_call, record_pso_created, record_pso_unique_canonical,
     record_successful_graphics_pso, record_successful_mesh_pso, snapshot_gpu_execution_milestones,
     trace_device_slot, trace_pso_diag, trace_pso_host_err_detail, trace_pso_stream_reject,
 };
@@ -42,8 +43,8 @@ use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use super::super::ID3D12Device;
 use super::super::descriptors::format_name;
-use super::super::{ID3D12Device, return_com_interface};
 use super::config::max_host_spirv_words;
 use super::root_signature::{lookup_root_signature_owner, xbox_unavailable_or_fail};
 use super::target_blend::target_blend;
@@ -460,7 +461,9 @@ fn unsupported_graphics_state(
             return Some(("unsupported_shader_stage", Some(subobject_type), E_NOTIMPL));
         }
     }
-    if d.stream_output.num_entries != 0 || d.stream_output.num_strides != 0 {
+    // A rasterized stream other than 0, or none, changes what is drawn also without entries.
+    let so = &d.stream_output;
+    if so.num_entries != 0 || so.num_strides != 0 || so.rasterized_stream != 0 {
         return Some((
             "unsupported_stream_output",
             Some(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT),
@@ -1354,6 +1357,7 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_graphics_pipeline_stat
     pp_pipeline_state: *mut *mut c_void,
 ) -> HRESULT {
     trace_device_slot(10, "CreateGraphicsPipelineState", this);
+    record_pso_create_call(10);
     if pp_pipeline_state.is_null() {
         return E_POINTER;
     }
@@ -1372,6 +1376,6 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_graphics_pipeline_stat
         Ok(pso) => pso,
         Err(hr) => return hr,
     };
-    return_com_interface(pso, riid, pp_pipeline_state)
+    return_device_child(this, pso, riid, pp_pipeline_state)
 }
 }

@@ -140,6 +140,10 @@ fn release_saved_modules(cache: &nyxia_d3d12::ShaderCache, path: &std::path::Pat
     let private = || crate::perf_hud::query_process_memory_detail().private_bytes;
     let before = private();
     let moved = staged.release();
+    // A wrong read in between brings everything back and leaves nothing to tell.
+    if moved.moved_modules == 0 {
+        return;
+    }
     let after = private();
     let mib = |bytes: Option<u64>| bytes.unwrap_or(0) >> 20;
     eprintln!(

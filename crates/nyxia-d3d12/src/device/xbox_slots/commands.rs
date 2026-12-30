@@ -5,7 +5,9 @@ use crate::com::{
     E_FAIL, E_INVALIDARG, E_POINTER, GUID, HRESULT, IID_ID3D12_XBOX_GRAPHICS_COMMAND_LIST,
     IID_ID3D12GRAPHICS_COMMAND_LIST,
 };
+use crate::device::return_device_child;
 use crate::queue::new_command_queue_for_device;
+use crate::queue::note_queue_device;
 use crate::trace::{
     trace_device_slot, trace_xbox_create_command_list, trace_xbox_create_command_queue,
 };
@@ -14,7 +16,7 @@ use std::ffi::c_void;
 use std::mem::align_of;
 use std::sync::Arc;
 
-use super::super::{DeviceOrigin, ID3D12Device, is_active_device, return_com_interface};
+use super::super::{DeviceOrigin, ID3D12Device, is_active_device};
 
 struct XboxCreateCommandListTrace {
     ty: Option<D3D12_COMMAND_LIST_TYPE>,
@@ -138,7 +140,7 @@ unsafe fn xbox_create_command_list_x_inner(
         Some(guid) => guid as *const GUID,
         None => std::ptr::null(),
     };
-    return_com_interface(command_list, riid_ptr, pp_command_list)
+    return_device_child(this, command_list, riid_ptr, pp_command_list)
 }
 
 struct XboxCommandQueueTrace {
@@ -225,5 +227,6 @@ unsafe fn xbox_create_command_queue_x_inner(
     queue
         .state
         .set_frame_pacer(Some(Arc::clone(&dev.state.frame_pacer)));
-    return_com_interface(queue, riid_ptr, ppv_queue)
+    note_queue_device(queue.as_void_ptr(), this);
+    return_device_child(this, queue, riid_ptr, ppv_queue)
 }

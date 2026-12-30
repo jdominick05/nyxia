@@ -1,5 +1,6 @@
 //! `ID3D12Resource` Win64 COM vtable, constructors, and COM method thunks.
 
+use crate::device_child::{DeviceChild, DeviceLink};
 use std::ffi::c_void;
 use std::mem::align_of;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -97,6 +98,14 @@ pub struct ResourceState {
     pub inner: Arc<ResourceInner>,
     /// Registered COM object pointer cleared from `ACTIVE_RESOURCES` on drop.
     com_this: AtomicUsize,
+    /// The device that made the object, for `GetDevice`.
+    pub(crate) device: DeviceLink,
+}
+
+impl DeviceChild for ResourceState {
+    fn device_link(&self) -> &DeviceLink {
+        &self.device
+    }
 }
 
 impl Drop for ResourceState {
@@ -126,7 +135,7 @@ static RESOURCE_VTBL: ID3D12ResourceVtbl = ID3D12ResourceVtbl {
     set_private_data: stub_set_private_data,
     set_private_data_interface: stub_set_private_data_interface,
     set_name: stub_set_name,
-    get_device: stub_get_device,
+    get_device: ID3D12Resource::get_device,
     map: resource_map,
     unmap: resource_unmap,
     get_desc: resource_get_desc,
@@ -994,6 +1003,7 @@ fn new_resource_inner(
         ResourceState {
             inner,
             com_this: AtomicUsize::new(0),
+            device: Default::default(),
         },
     );
     let this = ptr.as_void_ptr();
@@ -1185,20 +1195,6 @@ unsafe extern "win64" fn stub_set_private_data_interface(
 nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_name(_this: *mut c_void, _name: *const u16) -> HRESULT {
     S_OK
-}
-}
-
-nyxia_guest_fn! {
-unsafe extern "win64" fn stub_get_device(
-    _this: *mut c_void,
-    _riid: *const GUID,
-    ppv: *mut *mut c_void,
-) -> HRESULT {
-    if !ppv.is_null() {
-        // SAFETY: Checked non-null.
-        unsafe { *ppv = std::ptr::null_mut() };
-    }
-    E_NOTIMPL
 }
 }
 

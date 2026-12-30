@@ -1,10 +1,11 @@
 //! Pipeline-state stream parsing and `CreatePipelineState` dispatch.
 
 use crate::com::{E_INVALIDARG, E_NOTIMPL, E_POINTER, GUID, HRESULT};
+use crate::device::return_device_child;
 use crate::root_sig::is_live_root_signature;
 use crate::trace::{
-    PsoStreamRejectDetail, record_mesh_as_hash, record_mesh_ms_hash, trace_create_pipeline_state,
-    trace_device_slot, trace_pso_stream_reject,
+    PsoStreamRejectDetail, record_mesh_as_hash, record_mesh_ms_hash, record_pso_create_call,
+    trace_create_pipeline_state, trace_device_slot, trace_pso_stream_reject,
 };
 use crate::types::{
     D3D12_BLEND_DESC, D3D12_CACHED_PIPELINE_STATE, D3D12_COMPUTE_PIPELINE_STATE_DESC,
@@ -43,7 +44,7 @@ use gantry_host_api::pipeline::ShaderStage;
 use std::ffi::c_void;
 use std::mem::align_of;
 
-use super::super::{DeviceOrigin, ID3D12Device, is_active_device, return_com_interface};
+use super::super::{DeviceOrigin, ID3D12Device, is_active_device};
 use super::compute::{create_compute_pipeline_state_object, validate_compute_pipeline_state};
 use super::config::max_host_spirv_words;
 use super::graphics::{
@@ -432,9 +433,30 @@ pub(in crate::device) unsafe fn parse_pipeline_state_stream(
                         out.ms = Some(bc);
                     }
                 }
-                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT
-                | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING
-                | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2
+                // An empty description switches the feature off, which is what the SDK's
+                // default stream holds.
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT => {
+                    // `D3D12_STREAM_OUTPUT_DESC`: `NumEntries` at 8, `NumStrides` at 24,
+                    // `RasterizedStream` at 28. A stream other than 0, or none, changes what
+                    // is rasterized also without any entry.
+                    let entries = std::ptr::read_unaligned(ptr.add(8).cast::<u32>());
+                    let strides = std::ptr::read_unaligned(ptr.add(24).cast::<u32>());
+                    let rasterized = std::ptr::read_unaligned(ptr.add(28).cast::<u32>());
+                    if entries != 0 || strides != 0 || rasterized != 0 {
+                        trace.note_first_unsupported("unsupported_subobject", subobject_type);
+                        out.saw_unsupported = true;
+                    }
+                }
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING => {
+                    // `D3D12_VIEW_INSTANCING_DESC`: `ViewInstanceCount` at 0, `Flags` at 16.
+                    let views = std::ptr::read_unaligned(ptr.cast::<u32>());
+                    let flags = std::ptr::read_unaligned(ptr.add(16).cast::<u32>());
+                    if views != 0 || flags != 0 {
+                        trace.note_first_unsupported("unsupported_subobject", subobject_type);
+                        out.saw_unsupported = true;
+                    }
+                }
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2
                 | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1
                 | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2
                 | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SERIALIZED_ROOT_SIGNATURE => {
@@ -470,6 +492,7 @@ pub(in crate::device) unsafe fn create_pipeline_state_inner(
     trace: &mut CreatePipelineStateTrace,
     slot: u32,
 ) -> HRESULT {
+    record_pso_create_call(slot);
     const GFX_SHADER_MASK: u32 = (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS)
         | (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS)
         | (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS)
@@ -843,7 +866,7 @@ pub(in crate::device) unsafe fn create_pipeline_state_inner(
         Some(guid) => guid as *const GUID,
         None => std::ptr::null(),
     };
-    return_com_interface(pso, riid_ptr, pp_pipeline_state)
+    return_device_child(this, pso, riid_ptr, pp_pipeline_state)
 }
 
 nyxia_guest_fn! {

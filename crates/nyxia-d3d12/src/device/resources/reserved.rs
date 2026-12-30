@@ -3,6 +3,7 @@
 use crate::com::{
     E_FAIL, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, GUID, HRESULT, S_FALSE, S_OK,
 };
+use crate::device::return_device_child;
 use crate::heap::new_memory_heap;
 use crate::resource::{ResourceHandle, new_reserved_resource_with_reaper_and_drop_hook};
 use crate::trace::{
@@ -25,7 +26,7 @@ use std::ffi::c_void;
 use std::mem::align_of;
 use std::sync::Arc;
 
-use super::super::{ID3D12Device, is_active_device, return_com_interface, return_com_resource};
+use super::super::{ID3D12Device, is_active_device, return_com_resource};
 use super::{
     GantryResourceDesc, PUBLIC_RESOURCE_FLAGS_MASK, UNSUPPORTED_RESOURCE_FLAGS_MASK,
     d3d12_resource_desc_to_gantry_with_state, fail_resource_create, fail_resource_create_host,
@@ -310,7 +311,7 @@ unsafe fn create_reserved_resource2_inner(
         Some(guid) => guid as *const GUID,
         None => std::ptr::null(),
     };
-    let hr = return_com_resource(res, riid_ptr, ppv_resource);
+    let hr = return_com_resource(this, res, riid_ptr, ppv_resource);
     if hr < 0 {
         return fail_resource_create(&mut diag, "com_qi_failed", hr);
     }
@@ -355,7 +356,7 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_heap(
         Err(_) => return E_FAIL,
     };
     let heap = new_memory_heap(Arc::clone(&dev.state.host), heap_id, hd, memory_class);
-    return_com_interface(heap, riid, ppv_heap)
+    return_device_child(this, heap, riid, ppv_heap)
 }
 }
 
@@ -534,5 +535,5 @@ unsafe fn open_existing_heap_inner(
         Some(guid) => guid as *const GUID,
         None => std::ptr::null(),
     };
-    return_com_interface(heap, riid_ptr, ppv_heap)
+    return_device_child(this, heap, riid_ptr, ppv_heap)
 }

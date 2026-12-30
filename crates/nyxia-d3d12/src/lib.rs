@@ -21,6 +21,7 @@ pub mod com;
 pub mod command_signature;
 pub(crate) mod compute_translation;
 pub mod device;
+mod device_child;
 mod device_registry;
 mod device_stubs;
 pub mod dxbc;

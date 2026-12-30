@@ -995,7 +995,7 @@ unsafe fn xbox_create_placed_resource_x_inner(
             }
         }
     };
-    let hr = return_com_resource(res, riid_ptr, ppv_resource);
+    let hr = return_com_resource(this, res, riid_ptr, ppv_resource);
     if hr < 0 {
         return fail_resource_create(&mut diag, "com_qi_failed", hr);
     }
@@ -1331,7 +1331,7 @@ unsafe fn xbox_create_committed_resource3_inner(
         Arc::clone(&dev.state.deferred_texture_reaper),
     );
     res.state.inner.set_tracked_texture_state(initial_tex_state);
-    let hr = return_com_resource(res, riid_ptr, ppv_resource);
+    let hr = return_com_resource(this, res, riid_ptr, ppv_resource);
     if hr == S_OK {
         if let Some((addr, size, buf_id)) = buffer_registration {
             dev.state.buffer_addrs.insert(addr, size, buf_id);

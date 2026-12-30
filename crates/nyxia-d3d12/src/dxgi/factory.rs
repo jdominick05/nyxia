@@ -376,6 +376,7 @@ unsafe extern "win64" fn factory_create_swap_chain_for_hwnd(
     ) else {
         return E_FAIL;
     };
+    sc.state.note_queue(p_device);
     // SAFETY: Checked non-null.
     unsafe { *pp_swap_chain = sc.into_raw() as *mut c_void };
     S_OK

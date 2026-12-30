@@ -327,6 +327,21 @@ pub(crate) struct BootGpuMilestonesSummary {
     /// `CreatePipelineState` / graphics PSO rejections for `missing_ps`.
     #[serde(default)]
     pub(crate) pso_stream_rejects_missing_ps: u64,
+    /// Calls of CreateGraphicsPipelineState (slot 10), whatever their result.
+    #[serde(default)]
+    pub(crate) pso_calls_graphics_desc: u64,
+    /// Calls of CreateComputePipelineState (slot 11), whatever their result.
+    #[serde(default)]
+    pub(crate) pso_calls_compute_desc: u64,
+    /// Calls of CreatePipelineState (slot 47), whatever their result.
+    #[serde(default)]
+    pub(crate) pso_calls_stream: u64,
+    /// Calls of CreateComputePipelineStateX (slot 62), whatever their result.
+    #[serde(default)]
+    pub(crate) pso_calls_compute_x: u64,
+    /// Calls of the console stream entry (slot 86), whatever their result.
+    #[serde(default)]
+    pub(crate) pso_calls_stream_x: u64,
     /// Count of distinct MS bytecode digests seen at `CreatePipelineState` (bounded; count only).
     #[serde(default)]
     pub(crate) mesh_pso_unique_ms_hashes: u64,

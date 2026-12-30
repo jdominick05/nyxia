@@ -740,6 +740,11 @@ impl MeshPipelineTemplate {
                 if let Some(meta) = meta {
                     crate::frame_inspect::register_graphics_pso_if_enabled(owner_host, id, meta);
                 }
+                // A prewarmed pipeline is marked before it is published, so that a bind that
+                // finds it ready counts it as prewarmed.
+                if kind == MaterializeKind::Prewarm {
+                    self.note_usage(kind, FlightRole::Led);
+                }
                 Ok(Arc::new(OwnedGraphicsPipeline::new(
                     Arc::clone(owner_host),
                     id,
@@ -758,7 +763,9 @@ impl MeshPipelineTemplate {
                         guest_wait_us.get(),
                     );
                 }
-                self.note_usage(kind, *role);
+                if kind != MaterializeKind::Prewarm {
+                    self.note_usage(kind, *role);
+                }
                 if kind == MaterializeKind::Demand
                     && *role != FlightRole::Hit
                     && let Some(t) = self.telemetry.as_ref()
@@ -1341,6 +1348,11 @@ impl ComputePipelineTemplate {
                     id,
                     self.inspect_ordinal,
                 );
+                // A prewarmed pipeline is marked before it is published, so that a bind that
+                // finds it ready counts it as prewarmed.
+                if kind == MaterializeKind::Prewarm {
+                    self.note_usage(kind, FlightRole::Led);
+                }
                 Ok(Arc::new(OwnedComputePipeline::new(
                     Arc::clone(owner_host),
                     id,
@@ -1359,7 +1371,9 @@ impl ComputePipelineTemplate {
                         guest_wait_us.get(),
                     );
                 }
-                self.note_usage(kind, *role);
+                if kind != MaterializeKind::Prewarm {
+                    self.note_usage(kind, *role);
+                }
                 if kind == MaterializeKind::Demand
                     && *role != FlightRole::Hit
                     && let Some(t) = self.telemetry.as_ref()

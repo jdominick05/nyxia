@@ -102,7 +102,7 @@ Want to run the benchmark from the CLI or with an AI coding agent? See [Reportin
 
 ## Legal & Licensing
 
-Built from scratch under [AGPL-3.0-or-later](LICENSE) using only public hardware and OS specifications, on top of the MIT-licensed [Gantry](https://github.com/jdominick05/gantry) GPU core.
+Built from scratch under [AGPL-3.0-or-later](LICENSE) from public hardware and OS specifications, on top of the MIT-licensed [Gantry](https://github.com/jdominick05/gantry) GPU core. The few container layouts that nobody has described publicly were worked out from the behavior of titles and files we own, never from program code or other projects; [docs/layout-provenance.md](docs/layout-provenance.md) records them.
 
 **Bring your own legally dumped games.** Nyxia ships no games, firmware, BIOS, encryption keys, or DRM-bypass tools. Piracy is strictly unsupported.
 

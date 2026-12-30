@@ -1,5 +1,6 @@
 //! `ID3D12PipelineState` COM object state, vtable wiring, and constructors.
 
+use crate::device_child::{DeviceChild, DeviceLink};
 use crate::skip_ledger::PipelineIdentity;
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -95,6 +96,14 @@ pub struct PipelineState {
     pub(crate) mutating_indirect_va_descs: Arc<[IndirectVaRootDesc]>,
     /// Memory ledger count.
     pub(super) _live: crate::mem_ledger::LiveObject,
+    /// The device that made the object, for `GetDevice`.
+    pub(crate) device: DeviceLink,
+}
+
+impl DeviceChild for PipelineState {
+    fn device_link(&self) -> &DeviceLink {
+        &self.device
+    }
 }
 
 /// Normalize caller-supplied PSB bitcast flags so a legacy caller setting only
@@ -309,7 +318,7 @@ static PSO_VTBL: ID3D12PipelineStateVtbl = ID3D12PipelineStateVtbl {
     set_private_data: stub_set_private_data,
     set_private_data_interface: stub_set_private_data_interface,
     set_name: stub_set_name,
-    get_device: stub_get_device,
+    get_device: ID3D12PipelineState::get_device,
     get_cached_blob: stub_get_cached_blob,
 };
 
@@ -372,6 +381,7 @@ pub fn new_compute_pipeline_with_meta(
             mutating_root_const_va_pairs: Arc::from([]),
             mutating_root_const_shifted_vas: Arc::from([]),
             mutating_indirect_va_descs: Arc::from([]),
+            device: Default::default(),
         },
     )
 }
@@ -509,6 +519,7 @@ pub(crate) fn new_compute_pipeline_with_shared_template(
             mutating_root_const_va_pairs,
             mutating_root_const_shifted_vas,
             mutating_indirect_va_descs,
+            device: Default::default(),
         },
     )
 }
@@ -563,6 +574,7 @@ pub fn new_graphics_pipeline(
             mutating_root_const_va_pairs: Arc::from([]),
             mutating_root_const_shifted_vas: Arc::from([]),
             mutating_indirect_va_descs: Arc::from([]),
+            device: Default::default(),
         },
     )
 }
@@ -637,6 +649,7 @@ pub(crate) fn new_graphics_pipeline_with_shared_template(
             mutating_root_const_va_pairs: Arc::from([]),
             mutating_root_const_shifted_vas: Arc::from([]),
             mutating_indirect_va_descs: Arc::from([]),
+            device: Default::default(),
         },
     )
 }
@@ -754,6 +767,7 @@ fn new_mesh_pipeline_with_flags(
             mutating_root_const_va_pairs: Arc::from([]),
             mutating_root_const_shifted_vas: Arc::from([]),
             mutating_indirect_va_descs: Arc::from([]),
+            device: Default::default(),
         },
     )
 }
@@ -789,6 +803,7 @@ pub fn new_unavailable_pipeline(
             mutating_root_const_va_pairs: Arc::from([]),
             mutating_root_const_shifted_vas: Arc::from([]),
             mutating_indirect_va_descs: Arc::from([]),
+            device: Default::default(),
         },
     )
 }
@@ -828,20 +843,6 @@ unsafe extern "win64" fn stub_set_private_data_interface(
 nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_name(_this: *mut c_void, _name: *const u16) -> HRESULT {
     S_OK
-}
-}
-
-nyxia_guest_fn! {
-unsafe extern "win64" fn stub_get_device(
-    _this: *mut c_void,
-    _riid: *const GUID,
-    ppv: *mut *mut c_void,
-) -> HRESULT {
-    if !ppv.is_null() {
-        // SAFETY: Checked non-null.
-        unsafe { *ppv = std::ptr::null_mut() };
-    }
-    E_NOTIMPL
 }
 }
 

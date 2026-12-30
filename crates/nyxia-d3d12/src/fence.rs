@@ -8,6 +8,7 @@
 //!   `*const u64` live mirror kept in sync across CPU signals and GPU timeline completions.
 //! - Slots `13..=15` (`+0x68..+0x78`): bounded Xbox discovery stubs returning `E_NOTIMPL`.
 
+use crate::device_child::{DeviceChild, DeviceLink};
 use std::ffi::c_void;
 use std::mem::{align_of, offset_of, size_of};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -605,6 +606,14 @@ pub struct FenceState {
     mirror: Arc<FenceLiveMirror>,
     /// Lazily spawned per-fence GPU completion watcher thread handle.
     watcher_handle: Mutex<Option<JoinHandle<()>>>,
+    /// The device that made the object, for `GetDevice`.
+    pub(crate) device: DeviceLink,
+}
+
+impl DeviceChild for FenceState {
+    fn device_link(&self) -> &DeviceLink {
+        &self.device
+    }
 }
 
 impl FenceState {
@@ -826,7 +835,7 @@ static FENCE_VTBL: ID3D12FenceVtbl = ID3D12FenceVtbl {
     set_private_data: stub_set_private_data,
     set_private_data_interface: stub_set_private_data_interface,
     set_name: stub_set_name,
-    get_device: stub_get_device,
+    get_device: ID3D12Fence::get_device,
     get_completed_value: fence_get_completed_value,
     set_event_on_completion: fence_set_event_on_completion,
     signal: fence_signal,
@@ -867,6 +876,7 @@ pub fn new_fence_with_flags(
             event_signaler,
             mirror,
             watcher_handle: Mutex::new(None),
+            device: Default::default(),
         },
     )
 }
@@ -1139,20 +1149,6 @@ unsafe extern "win64" fn stub_set_private_data_interface(
 nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_name(_this: *mut c_void, _name: *const u16) -> HRESULT {
     S_OK
-}
-}
-
-nyxia_guest_fn! {
-unsafe extern "win64" fn stub_get_device(
-    _this: *mut c_void,
-    _riid: *const GUID,
-    ppv: *mut *mut c_void,
-) -> HRESULT {
-    if !ppv.is_null() {
-        // SAFETY: Checked non-null.
-        unsafe { *ppv = std::ptr::null_mut() };
-    }
-    E_NOTIMPL
 }
 }
 
