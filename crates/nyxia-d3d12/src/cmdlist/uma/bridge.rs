@@ -77,16 +77,17 @@ impl UmaAutoImporter {
         self.longer(va, wanted, held)
     }
 
-    /// The first window over `va`, if it ends with fewer than `least` bytes behind it. No other
-    /// first window can be made there, so what a lookup finds with more behind it is a copy.
-    pub(crate) fn cut_window(&self, va: u64, least: u64) -> Option<Found> {
+    /// The first window over `va`, if it ends with fewer than `least` bytes behind it, or if it
+    /// does not end `found` bytes behind it, where a lookup found that many in an import. No
+    /// other first window can be made there, so what was found otherwise is a copy.
+    pub(crate) fn cut_window(&self, va: u64, least: u64, found: Option<u64>) -> Option<Found> {
         let va = match self.resolve_backing_alias(va, 1) {
             BackingAlias::ContiguousBacking { backing_va } => backing_va,
             BackingAlias::NotAliased => va,
             BackingAlias::NonContiguousOrUnmapped => return None,
         };
         let end = self.active_host_imports.end_at_or_below(va)?;
-        if end <= va || end - va >= least {
+        if end <= va || (end - va >= least && found.is_none_or(|rem| rem == end - va)) {
             return None;
         }
         let state = self

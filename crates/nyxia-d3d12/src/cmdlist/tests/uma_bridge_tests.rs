@@ -134,6 +134,8 @@ fn a_root_uav_is_not_bound_to_the_copy_another_view_made() {
     let copy = guest.name(BORDER - 16);
     assert_ne!(copy.buffer, first.buffer, "the other view reads a copy");
     assert_eq!(name_uav(&guest, BORDER - 16), (first.buffer, 16));
+    // The copy covers its whole page, also where the window still has the least span.
+    assert_eq!(name_uav(&guest, BORDER - 2048), (first.buffer, 2048));
 }
 
 #[test]

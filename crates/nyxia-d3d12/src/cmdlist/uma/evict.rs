@@ -52,11 +52,7 @@ impl UmaAutoImporter {
                 let mut kept = Vec::with_capacity(state.slabs.len());
                 for slab in state.slabs.drain(..) {
                     if slab_overlaps_any(&slab) {
-                        if slab.range_guard.is_further() {
-                            self.further.remove(slab.buf_id);
-                        } else {
-                            self.buffer_addrs.remove_by_id(slab.buf_id);
-                        }
+                        self.unlist(&slab);
                         crate::short_views::forget_window(slab.buf_id);
                         removed_slabs.push(slab);
                     } else {

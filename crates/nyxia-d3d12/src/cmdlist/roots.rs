@@ -987,7 +987,12 @@ fn record_root_descriptor(
             .uma_importer
             .as_ref()
             .filter(|_| obj.state.is_xbox && whole_placed.is_none())
-            .and_then(|importer| importer.cut_window(gpu_va, ROOT_DESC_MIN_SPAN))
+            .and_then(|importer| {
+                // What a UAV found in an import, which may be a copy.
+                let imported = found.filter(|&(_, _, _, imported, rebar)| imported && !rebar);
+                let rem = imported.map(|(_, _, rem, _, _)| rem);
+                importer.cut_window(gpu_va, ROOT_DESC_MIN_SPAN, rem)
+            })
         {
             Some(short) => {
                 let longer = reach_further(obj, gpu_va, whole_placed, short);

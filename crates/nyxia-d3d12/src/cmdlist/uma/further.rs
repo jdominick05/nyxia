@@ -190,6 +190,15 @@ impl Drop for Unmapping<'_> {
 }
 
 impl UmaAutoImporter {
+    /// Take `slab` out of the registry that lists it. The caller destroys the buffer.
+    pub(super) fn unlist(&self, slab: &ImportedUmaSlab) {
+        if slab.range_guard.is_further() {
+            self.further.remove(slab.buf_id);
+        } else {
+            self.buffer_addrs.remove_by_id(slab.buf_id);
+        }
+    }
+
     /// The bytes an address has behind it at least, as far as its guest allocation goes.
     pub(crate) fn reach_bytes(&self) -> u64 {
         self.further.reach_bytes.load(Relaxed)

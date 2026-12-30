@@ -2930,7 +2930,7 @@ impl UmaAutoImporter {
             drop(fb.resource_inner);
         }
         for slab in slabs {
-            self.buffer_addrs.remove_by_id(slab.buf_id);
+            self.unlist(&slab);
             self.host.destroy_buffer(slab.buf_id);
             drop(slab.pin);
             drop(slab.range_guard);
