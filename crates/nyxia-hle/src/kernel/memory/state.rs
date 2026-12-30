@@ -19,7 +19,7 @@ pub(in crate::kernel) struct VirtualMemoryState {
     pub(in crate::kernel) reservations: HashMap<usize, HostReservation>,
     pub(super) pins: PinTable,
     pub(super) page_mapping_aliases: BackingAliasTable,
-    pub(super) ledger: Arc<GuestMemoryLedger>,
+    pub(in crate::kernel) ledger: Arc<GuestMemoryLedger>,
 }
 
 impl VirtualMemoryState {
