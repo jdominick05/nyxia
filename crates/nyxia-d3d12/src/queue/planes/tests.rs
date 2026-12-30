@@ -31,11 +31,65 @@ fn queue_on(host: &Arc<dyn HostGpu>) -> ComPtr<ID3D12CommandQueue> {
     )
 }
 
+/// A reserved virtual range with no read or write access, freed on drop.
+struct NoAccessRegion {
+    memory: Box<dyn nyxia_os::HostMemory>,
+    region: Option<nyxia_os::VirtualRegion>,
+}
+
+impl NoAccessRegion {
+    fn new() -> Self {
+        let memory = nyxia_os::default_memory();
+        let region = memory
+            .reserve(nyxia_os::ALLOCATION_GRANULARITY, 0)
+            .expect("reserve no-access page");
+        Self {
+            memory,
+            region: Some(region),
+        }
+    }
+
+    fn as_ptr(&self) -> *const c_void {
+        self.region
+            .as_ref()
+            .expect("region alive")
+            .as_ptr()
+            .cast::<c_void>()
+    }
+
+    fn as_mut_ptr(&self) -> *mut c_void {
+        self.region
+            .as_ref()
+            .expect("region alive")
+            .as_mut_ptr()
+            .cast::<c_void>()
+    }
+}
+
+impl Drop for NoAccessRegion {
+    fn drop(&mut self) {
+        if let Some(region) = self.region.take() {
+            let _ = self.memory.free(region);
+        }
+    }
+}
+
 /// A render target a title would name as a plane, already written once.
 fn surface(host: &Arc<dyn HostGpu>, width: u32, height: u32) -> ComPtr<ID3D12Resource> {
+    surface_with_sampled(host, width, height, true)
+}
+
+/// A render target with explicit host `TextureUsage::sampled` and no D3D12
+/// `DENY_SHADER_RESOURCE` flag (matching swapchain backbuffers when `sampled == false`).
+fn surface_with_sampled(
+    host: &Arc<dyn HostGpu>,
+    width: u32,
+    height: u32,
+    sampled: bool,
+) -> ComPtr<ID3D12Resource> {
     let format = Format::R8G8B8A8Unorm;
     let usage = TextureUsage {
-        sampled: true,
+        sampled,
         render_target: true,
         copy_source: true,
         copy_dest: true,
@@ -311,7 +365,8 @@ fn a_plane_that_cannot_be_shown_is_counted_and_the_frame_still_goes_out() {
     );
 
     // A null or dead bottom plane leaves the one above it.
-    let dead = std::ptr::without_provenance_mut::<c_void>(0x5_0000);
+    let no_access = NoAccessRegion::new();
+    let dead = no_access.as_mut_ptr();
     let planes = [given_plane(dead), given_plane(res.as_void_ptr())];
     assert_eq!(present_x(&left_out.queue, &planes), S_OK);
     assert_eq!(left_out.queue.presented_frame_count(), 2);
@@ -568,6 +623,7 @@ fn a_plane_is_placed_by_its_rectangles() {
 
 #[test]
 fn the_words_of_a_plane_are_copied_and_no_pointer_is_printed() {
+    let no_access = NoAccessRegion::new();
     let source = [0i32, 0, 960, 540];
     let parameters = [
         D3D12XBOX_PRESENT_PLANE_PARAMETERS {
@@ -576,10 +632,10 @@ fn the_words_of_a_plane_are_copied_and_no_pointer_is_printed() {
             _reserved: [0x3f80_0000, 0x1234_5678, 0x0000_7ff6, 5, 0, 0, 0],
             ..Default::default()
         },
-        // Not aligned, and not mapped.
+        // Not aligned, and reserved without read access.
         D3D12XBOX_PRESENT_PLANE_PARAMETERS {
             p_source_rects: std::ptr::without_provenance(3),
-            p_destination_rects: std::ptr::without_provenance(0x5_0000),
+            p_destination_rects: no_access.as_ptr(),
             ..Default::default()
         },
     ];
@@ -597,12 +653,13 @@ fn the_words_of_a_plane_are_copied_and_no_pointer_is_printed() {
 
 #[test]
 fn a_rectangle_that_is_not_vouched_for_is_not_followed() {
+    let no_access = NoAccessRegion::new();
     let window = window();
     let scene = surface(&window.host, 1920, 1080);
     let overlay = surface(&window.host, 1920, 1080);
     let resources = [[scene.as_void_ptr()], [overlay.as_void_ptr()]];
-    // Aligned, in user space, and nothing is mapped there.
-    let nowhere: *const c_void = std::ptr::without_provenance(0x5_0000);
+    // Aligned, in user space, and reserved without read access.
+    let nowhere = no_access.as_ptr();
     let parameters = resources
         .each_ref()
         .map(|r| D3D12XBOX_PRESENT_PLANE_PARAMETERS {
@@ -637,6 +694,237 @@ fn a_rectangle_that_is_not_vouched_for_is_not_followed() {
         said.contains("composed plane0 plane1")
             && said.contains("plane1 source is unreadable: the whole resource"),
         "{said}"
+    );
+}
+
+#[test]
+fn multi_plane_present_does_not_dereference_unreadable_resource_arrays_before_read_planes() {
+    let no_access = NoAccessRegion::new();
+    let window = window();
+    let upper = surface(&window.host, 1920, 1080);
+    let upper_resources = [upper.as_void_ptr()];
+    let bad_pp = no_access.as_ptr().cast::<*mut c_void>();
+    let parameters = [
+        D3D12XBOX_PRESENT_PLANE_PARAMETERS {
+            resource_count: 1,
+            pp_resources: bad_pp,
+            ..Default::default()
+        },
+        D3D12XBOX_PRESENT_PLANE_PARAMETERS {
+            resource_count: 1,
+            pp_resources: upper_resources.as_ptr(),
+            ..Default::default()
+        },
+    ];
+    // SAFETY: Two parameters; plane 0's `pp_resources` points to a `NoAccess` page that must not
+    // be dereferenced by `xbox_queue_present_x` or `read_planes`.
+    let hr = unsafe {
+        present::xbox_queue_present_x(
+            window.queue.as_void_ptr(),
+            parameters.len(),
+            parameters.as_ptr() as usize,
+            0,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    assert_eq!(window.queue.presented_frame_count(), 1);
+    assert_eq!(
+        window
+            .queue
+            .state
+            .plane_state
+            .skipped
+            .load(Ordering::Relaxed),
+        1
+    );
+    let (said, _) = window.queue.state.plane_state.note.lock().unwrap().clone();
+    assert!(
+        said.contains("plane0 skipped: resource pointer is unreadable")
+            && said.ends_with("-> plane1 alone, as it is"),
+        "{said}"
+    );
+
+    // Trace texture IDs come strictly from `read_planes`'s validated output, even when plane 1's
+    // `pp_resources` is unreadable.
+    let reversed = [parameters[1], parameters[0]];
+    // SAFETY: Two readable parameter structs; `read_planes` guards `pp_resources`.
+    let read = unsafe { read_planes(parameters.as_ptr() as usize, 2) };
+    let read_reversed = unsafe { read_planes(reversed.as_ptr() as usize, 2) };
+    let expected = live_resource_texture_id(upper.as_void_ptr());
+    assert!(expected.is_some());
+    assert_eq!(present::trace_plane_texture_ids(&read), (None, expected));
+    assert_eq!(
+        present::trace_plane_texture_ids(&read_reversed),
+        (expected, None)
+    );
+}
+
+#[test]
+fn host_unsampleable_plane_is_skipped_and_usage_check_is_cached() {
+    let direct = window();
+    let res = surface(&direct.host, 1920, 1080);
+    assert_eq!(direct.queue.state.present_resource(&res), S_OK);
+
+    // Plane 1 has no D3D12 DENY_SHADER_RESOURCE flag, but its host texture lacks `sampled`.
+    let left_out = window();
+    let scene = surface(&left_out.host, 1920, 1080);
+    let unsampleable = surface_with_sampled(&left_out.host, 1920, 1080, false);
+    let planes = [
+        given_plane(scene.as_void_ptr()),
+        given_plane(unsampleable.as_void_ptr()),
+    ];
+    assert_eq!(present_x(&left_out.queue, &planes), S_OK);
+    assert_eq!(calls(&left_out), calls(&direct));
+    assert!(
+        left_out
+            .queue
+            .state
+            .plane_state
+            .composer
+            .lock()
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        left_out
+            .queue
+            .state
+            .plane_state
+            .skipped
+            .load(Ordering::Relaxed),
+        1
+    );
+    let (said, _) = left_out
+        .queue
+        .state
+        .plane_state
+        .note
+        .lock()
+        .unwrap()
+        .clone();
+    assert!(
+        said.contains("plane1 skipped: host texture cannot be sampled")
+            && said.ends_with("-> plane0 alone, as it is"),
+        "{said}"
+    );
+
+    // Steady-state multi-plane presents query `host.texture_desc` at most once per texture.
+    let stub = StubSwapchainHost::new(true);
+    let host: Arc<dyn HostGpu> = stub.clone();
+    let queue = queue_on(&host);
+    let sink = Arc::new(FrameSink::new());
+    let _readback = sink.acquire_continuous_readback();
+    queue.set_frame_sink(Some(sink));
+    let bottom = surface(&host, 960, 540);
+    let top = surface(&host, 1920, 1080);
+    let pair = [
+        given_plane(bottom.as_void_ptr()),
+        given_plane(top.as_void_ptr()),
+    ];
+    for _ in 0..5 {
+        assert_eq!(present_x(&queue, &pair), S_OK);
+    }
+    assert_eq!(stub.texture_desc_calls.load(Ordering::Acquire), 2);
+}
+
+#[test]
+fn output_size_ignores_left_out_planes_and_takes_direct_path_for_one_whole_plane() {
+    let direct = window();
+    let res = surface(&direct.host, 1920, 1080);
+    assert_eq!(direct.queue.state.present_resource(&res), S_OK);
+
+    // A larger upper plane that is left out (empty destination) must not inflate the output size
+    // or force the smaller remaining whole plane through composition.
+    let left_out = window();
+    let scene = surface(&left_out.host, 1920, 1080);
+    let skipped_big = surface(&left_out.host, 3840, 2160);
+    let mut empty_top = given_plane(skipped_big.as_void_ptr());
+    empty_top.destination = Some([0; 4]);
+    let planes = [given_plane(scene.as_void_ptr()), empty_top];
+    assert_eq!(present_x(&left_out.queue, &planes), S_OK);
+    assert_eq!(calls(&left_out), calls(&direct));
+    assert!(
+        left_out
+            .queue
+            .state
+            .plane_state
+            .composer
+            .lock()
+            .unwrap()
+            .is_none()
+    );
+    let (said, _) = left_out
+        .queue
+        .state
+        .plane_state
+        .note
+        .lock()
+        .unwrap()
+        .clone();
+    assert!(said.ends_with("-> plane0 alone, as it is"), "{said}");
+
+    // Same when the larger plane is left out because it is never written (`Undefined`).
+    let unwritten = window();
+    let scene2 = surface(&unwritten.host, 1920, 1080);
+    let big_undefined = surface(&unwritten.host, 3840, 2160);
+    big_undefined
+        .state
+        .inner
+        .set_tracked_texture_state(ResourceState::Undefined);
+    assert_eq!(
+        present_x(
+            &unwritten.queue,
+            &[
+                given_plane(scene2.as_void_ptr()),
+                given_plane(big_undefined.as_void_ptr()),
+            ],
+        ),
+        S_OK
+    );
+    assert_eq!(calls(&unwritten), calls(&direct));
+    assert!(
+        unwritten
+            .queue
+            .state
+            .plane_state
+            .composer
+            .lock()
+            .unwrap()
+            .is_none()
+    );
+
+    // With two drawn planes plus a larger skipped third plane, the composed output uses only the
+    // drawn planes' size (1920x1080, not 3840x2160).
+    let stub = StubSwapchainHost::new(true);
+    let host: Arc<dyn HostGpu> = stub.clone();
+    let queue = queue_on(&host);
+    let sink = Arc::new(FrameSink::new());
+    let _readback = sink.acquire_continuous_readback();
+    queue.set_frame_sink(Some(sink));
+    let p0 = surface(&host, 960, 540);
+    let p1 = surface(&host, 1920, 1080);
+    let p2 = surface_with_sampled(&host, 3840, 2160, false);
+    assert_eq!(
+        present_x(
+            &queue,
+            &[
+                given_plane(p0.as_void_ptr()),
+                given_plane(p1.as_void_ptr()),
+                given_plane(p2.as_void_ptr()),
+            ],
+        ),
+        S_OK
+    );
+    assert_eq!(
+        queue
+            .state
+            .plane_state
+            .composer
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(PlaneComposer::output),
+        Some((1920, 1080, Format::R8G8B8A8Unorm))
     );
 }
 

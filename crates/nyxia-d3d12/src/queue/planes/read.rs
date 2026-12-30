@@ -2,6 +2,8 @@
 
 use std::ffi::c_void;
 
+use nyxia_os::access::{USER_SPACE_END, in_user_space};
+
 use crate::device::xbox_slots::committed::may_access;
 use crate::exports::D3D12RuntimeContext;
 use crate::queue::D3D12XBOX_PRESENT_PLANE_PARAMETERS;
@@ -80,18 +82,25 @@ pub(in crate::queue) struct Plane {
     pub(super) reserved: [u32; 7],
 }
 
-/// Whether `len` bytes at `address` are user-space addresses.
-fn in_user_space(address: usize, len: usize) -> bool {
-    let last = address.saturating_add(len - 1);
-    address >= 0x1_0000 && (last as u64) < 0x0000_8000_0000_0000
+impl Plane {
+    /// The first resource pointer, when the resource array was safely read.
+    pub(in crate::queue) fn readable_resource(&self) -> Option<*mut c_void> {
+        (!self.unreadable).then_some(self.resource)
+    }
+}
+
+/// Ask tracked guest memory, or else host mappings, whether `[address, address + len)` may be
+/// read. `None` means this host has no mapping query and the range is not tracked guest memory.
+fn access_of(address: usize, len: usize) -> Option<bool> {
+    let query =
+        D3D12RuntimeContext::current().and_then(|context| context.virtual_allocation_query.clone());
+    may_access(query.as_ref(), address, len, false)
 }
 
 /// Whether the title's memory, or else the host's mappings, vouch for reading a range. Where
 /// neither can say, it is not read.
 fn vouched_readable(address: usize, len: usize) -> bool {
-    let query =
-        D3D12RuntimeContext::current().and_then(|context| context.virtual_allocation_query.clone());
-    may_access(query.as_ref(), address, len, false) == Some(true)
+    access_of(address, len) == Some(true)
 }
 
 /// Read a rectangle if `pointer` looks like readable memory.
@@ -132,14 +141,15 @@ pub(in crate::queue) unsafe fn read_planes(parameters: usize, count: u32) -> Vec
             // SAFETY: `index < count`; `read_unaligned` tolerates any alignment.
             let raw = unsafe { std::ptr::read_unaligned(first.wrapping_add(index)) };
             let named = raw.resource_count != 0 && !raw.pp_resources.is_null();
-            // Read as a present of one plane reads it: only an address that cannot be one is
-            // refused.
-            let unreadable =
-                named && !in_user_space(raw.pp_resources.addr(), size_of::<*mut c_void>());
+            // Refuse addresses outside user space or known not to be readable.
+            let unreadable = named
+                && (!in_user_space(raw.pp_resources.addr(), size_of::<*mut c_void>())
+                    || access_of(raw.pp_resources.addr(), size_of::<*mut c_void>()) == Some(false));
             let resource = if !named || unreadable {
                 std::ptr::null_mut()
             } else {
-                // SAFETY: Non-null with at least one element.
+                // SAFETY: Non-null, in user space, not known unreadable, with at least one
+                // element.
                 unsafe { std::ptr::read_unaligned(raw.pp_resources) }
             };
             Plane {
@@ -179,17 +189,73 @@ pub(super) fn destination_text(area: PlaneArea) -> String {
     }
 }
 
+/// Lower bound for redacting an 8-byte pair in `_reserved` as a 64-bit user-space pointer:
+/// keeps 32-bit scalars paired with a zero high word legible while hiding 64-bit pointers up to
+/// [`USER_SPACE_END`].
+const RESERVED_POINTER_START: u64 = 0x1_0000_0000;
+
 /// The words after the colour space, as hex. A pair that reads as a user-space pointer is not
 /// printed.
 pub(super) fn reserved_text(words: &[u32; 7]) -> String {
+    reserved_text_within(words, USER_SPACE_END)
+}
+
+fn reserved_text_within(words: &[u32; 7], user_space_end: u64) -> String {
     let mut text: Vec<String> = words.iter().map(|w| format!("{w:08x}")).collect();
     // The pairs start at byte 0x30, the first 8-byte boundary after the colour space.
     for low in [1, 3, 5] {
         let value = u64::from(words[low]) | (u64::from(words[low + 1]) << 32);
-        if (0x1_0000_0000..0x8000_0000_0000).contains(&value) {
+        if (RESERVED_POINTER_START..user_space_end).contains(&value) {
             text[low] = "pointer".to_string();
             text[low + 1] = "pointer".to_string();
         }
     }
     text.join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reserved_text_within;
+
+    #[test]
+    fn reserved_text_redacts_pointers_up_to_the_user_space_limit() {
+        let pack = |value: u64| [0, value as u32, (value >> 32) as u32, 0, 0, 0, 0];
+
+        // 48-bit Linux ARM64 pointer (above 0x0000_8000_0000_0000) is redacted under 48/52-bit
+        // limits and preserved past the limit.
+        let arm64_ptr = 0x0000_ffff_1234_5678u64;
+        assert_eq!(
+            reserved_text_within(&pack(arm64_ptr), 1u64 << 48),
+            "00000000 pointer pointer 00000000 00000000 00000000 00000000"
+        );
+        assert_eq!(
+            reserved_text_within(&pack(1u64 << 48), 1u64 << 48),
+            "00000000 00000000 00010000 00000000 00000000 00000000 00000000"
+        );
+
+        // 5-level paging (LA57) x86-64 pointer is redacted under 1 << 56 and preserved at 1 << 56.
+        let la57_ptr = 0x00ff_ffff_1234_5678u64;
+        assert_eq!(
+            reserved_text_within(&pack(la57_ptr), 1u64 << 56),
+            "00000000 pointer pointer 00000000 00000000 00000000 00000000"
+        );
+        assert_eq!(
+            reserved_text_within(&pack(1u64 << 56), 1u64 << 56),
+            "00000000 00000000 01000000 00000000 00000000 00000000 00000000"
+        );
+
+        // Live target limit matches `nyxia_os::access::USER_SPACE_END`.
+        #[cfg(target_pointer_width = "64")]
+        {
+            let near_end = super::USER_SPACE_END - 0x1000;
+            assert_eq!(
+                super::reserved_text(&pack(near_end)),
+                "00000000 pointer pointer 00000000 00000000 00000000 00000000"
+            );
+            assert!(
+                !super::reserved_text(&pack(super::USER_SPACE_END)).contains("pointer"),
+                "exact USER_SPACE_END is outside user space"
+            );
+        }
+    }
 }

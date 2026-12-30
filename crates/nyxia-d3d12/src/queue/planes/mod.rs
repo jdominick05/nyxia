@@ -60,12 +60,14 @@ use super::diag::emit_queue_diag_line;
 use super::present::live_resource_texture_id;
 use super::{CommandQueueState, validate_presentable_resource};
 
+#[cfg(all(test, any(windows, target_os = "linux")))]
+use place::destination_of;
 use place::{
-    Draw, WHOLE_OUTPUT, composed_size, destination_of, is_whole, output_size, placement,
-    source_rect,
+    Destination, Draw, WHOLE_OUTPUT, composed_size, is_whole, output_size, parse_destination,
+    placement, source_rect,
 };
-pub(in crate::queue) use read::read_planes;
-use read::{Plane, PlaneArea, area_text, destination_text, reserved_text};
+pub(in crate::queue) use read::{Plane, read_planes};
+use read::{PlaneArea, area_text, destination_text, reserved_text};
 
 /// What a queue keeps for calls with more than one plane.
 #[derive(Default)]
@@ -253,16 +255,16 @@ impl CommandQueueState {
             .map_or(E_INVALIDARG, |resource| self.present_resource(resource))
     }
 
-    /// The planes to draw, by the rules for their rectangles. If those leave out every plane
-    /// that has something to sample, all of those are drawn over the whole output instead.
+    /// The planes to draw, by the rules for their host usage and rectangles. If rectangle rules
+    /// leave out every plane that can be sampled, all of those are drawn over the whole output
+    /// instead.
     fn planes_to_draw(
         &self,
         planes: &[Plane],
         shown: &[Shown<'_>],
-        output: (u32, u32),
         notes: &mut Vec<String>,
         strange: &mut Vec<String>,
-    ) -> Vec<Draw> {
+    ) -> Result<Vec<Draw>, HRESULT> {
         let mut draws = Vec::with_capacity(shown.len());
         let mut sampled = Vec::with_capacity(shown.len());
         for (at, plane) in shown.iter().enumerate() {
@@ -275,6 +277,22 @@ impl CommandQueueState {
             {
                 self.skip_plane(plane.index, "denies shader access", notes);
                 continue;
+            }
+            match plane.resource.state.inner.is_host_texture_sampled() {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.skip_plane(plane.index, "host texture cannot be sampled", notes);
+                    continue;
+                }
+                Err(GpuError::DeviceLost) => return Err(DXGI_ERROR_DEVICE_REMOVED),
+                Err(err) => {
+                    self.skip_plane(
+                        plane.index,
+                        &format!("host texture cannot be queried: {err}"),
+                        notes,
+                    );
+                    continue;
+                }
             }
             sampled.push(at);
             let given = &planes[plane.index];
@@ -291,7 +309,7 @@ impl CommandQueueState {
                     plane.index
                 ));
             }
-            let Some((destination, odd)) = destination_of(given.destination, output) else {
+            let Some((destination, odd)) = parse_destination(given.destination) else {
                 self.skip_plane(plane.index, "destination is empty", notes);
                 continue;
             };
@@ -309,10 +327,10 @@ impl CommandQueueState {
             draws.extend(sampled.into_iter().map(|at| Draw {
                 at,
                 source: None,
-                destination: WHOLE_OUTPUT,
+                destination: Destination::Fractions(WHOLE_OUTPUT),
             }));
         }
-        draws
+        Ok(draws)
     }
 
     /// Present the planes of one call as one image. A plane that cannot be shown is left out and
@@ -364,69 +382,93 @@ impl CommandQueueState {
             ));
         }
 
-        let output = output_size(shown.iter().map(|p| {
-            let source = source_rect(planes[p.index].source, (p.width, p.height));
-            ((p.width, p.height), source.ok().flatten())
-        }));
-        let draws = self.planes_to_draw(planes, &shown, output, &mut notes, &mut strange);
-        if let [only] = draws.as_slice() {
-            let plane = &shown[only.at];
-            let size = (plane.width, plane.height);
-            if is_whole(size, only.source, only.destination, output) {
-                let shown_as = format!("plane{} alone, as it is", plane.index);
-                self.note_shown(&notes, &strange, &shown_as);
-                return alone(plane);
-            }
-        }
-
+        let mut draws = match self.planes_to_draw(planes, &shown, &mut notes, &mut strange) {
+            Ok(draws) => draws,
+            Err(hr) => return hr,
+        };
         // A frame that is read back keeps the output's size; one only shown in a window need not.
-        let window = sink
-            .native_presenter()
-            .filter(|_| !sink.needs_readback())
-            .map(|presenter| {
-                // The answer can wait for a present on another thread.
-                let _lock = frame_cost::scope(Category::PresentLock);
-                let info = presenter.info();
-                (info.width, info.height)
-            });
-        let size = composed_size(output, window);
-        let mut layers = Vec::with_capacity(draws.len());
-        let mut layer_planes = Vec::with_capacity(draws.len());
-        for draw in &draws {
-            let plane = &shown[draw.at];
-            let of = (plane.width, plane.height);
-            let mut placed = placement(of, draw.source, draw.destination, size);
-            if placed.is_none() {
-                placed = placement(of, draw.source, WHOLE_OUTPUT, size);
-                if placed.is_some() {
-                    strange.push(format!(
-                        "plane{} destination cannot be drawn: the whole output",
-                        plane.index
-                    ));
+        // Queried lazily at most once if composition is actually needed.
+        let mut window: Option<Option<(u32, u32)>> = None;
+        let (output, size, layers, layer_planes, format) = loop {
+            if draws.is_empty() {
+                let shown_as = format!("no plane can be drawn: plane{} alone", bottom.index);
+                self.note_shown(&notes, &strange, &shown_as);
+                return alone(bottom);
+            }
+            let output = output_size(draws.iter().map(|draw| {
+                let plane = &shown[draw.at];
+                ((plane.width, plane.height), draw.source)
+            }));
+            if let [only] = draws.as_slice() {
+                let plane = &shown[only.at];
+                let size = (plane.width, plane.height);
+                if is_whole(
+                    size,
+                    only.source,
+                    only.destination.fractions(output),
+                    output,
+                ) {
+                    let shown_as = format!("plane{} alone, as it is", plane.index);
+                    self.note_shown(&notes, &strange, &shown_as);
+                    return alone(plane);
                 }
             }
-            let Some((viewport, scissor)) = placed else {
-                self.skip_plane(plane.index, "scale is beyond the device", &mut notes);
-                continue;
-            };
-            layer_planes.push(plane.index);
-            layers.push(Layer {
-                texture: plane.texture,
-                sample_format: crate::native_present::linear_partner_format(plane.format),
-                state: plane.state,
-                viewport,
-                scissor,
+            let win = *window.get_or_insert_with(|| {
+                sink.native_presenter()
+                    .filter(|_| !sink.needs_readback())
+                    .map(|presenter| {
+                        // The answer can wait for a present on another thread.
+                        let _lock = frame_cost::scope(Category::PresentLock);
+                        let info = presenter.info();
+                        (info.width, info.height)
+                    })
             });
-        }
-        if layers.is_empty() {
-            let shown_as = format!("no plane can be drawn: plane{} alone", bottom.index);
-            self.note_shown(&notes, &strange, &shown_as);
-            return alone(bottom);
-        }
-        let format = if shown.iter().any(|p| p.format == Format::R10G10B10A2Unorm) {
-            Format::R10G10B10A2Unorm
-        } else {
-            Format::R8G8B8A8Unorm
+            let size = composed_size(output, win);
+            let mut layers = Vec::with_capacity(draws.len());
+            let mut layer_planes = Vec::with_capacity(draws.len());
+            let mut kept = Vec::with_capacity(draws.len());
+            let mut placement_strange = Vec::new();
+            for &draw in &draws {
+                let plane = &shown[draw.at];
+                let of = (plane.width, plane.height);
+                let destination = draw.destination.fractions(output);
+                let mut placed = placement(of, draw.source, destination, size);
+                if placed.is_none() {
+                    placed = placement(of, draw.source, WHOLE_OUTPUT, size);
+                    if placed.is_some() {
+                        placement_strange.push(format!(
+                            "plane{} destination cannot be drawn: the whole output",
+                            plane.index
+                        ));
+                    }
+                }
+                let Some((viewport, scissor)) = placed else {
+                    self.skip_plane(plane.index, "scale is beyond the device", &mut notes);
+                    continue;
+                };
+                kept.push(draw);
+                layer_planes.push(plane.index);
+                layers.push(Layer {
+                    texture: plane.texture,
+                    sample_format: crate::native_present::linear_partner_format(plane.format),
+                    state: plane.state,
+                    viewport,
+                    scissor,
+                });
+            }
+            if kept.len() == draws.len() {
+                strange.extend(placement_strange);
+                let format = if kept
+                    .iter()
+                    .any(|draw| shown[draw.at].format == Format::R10G10B10A2Unorm)
+                {
+                    Format::R10G10B10A2Unorm
+                } else {
+                    Format::R8G8B8A8Unorm
+                };
+                break (output, size, layers, layer_planes, format);
+            }
+            draws = kept;
         };
 
         let composed = {

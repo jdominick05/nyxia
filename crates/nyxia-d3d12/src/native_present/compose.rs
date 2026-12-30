@@ -36,12 +36,17 @@ use super::shaders::{blit_fragment_spirv, blit_vertex_spirv};
 
 /// Compositions that may be on the GPU at once before the next one waits.
 const SLOTS: usize = 3;
-/// Source views kept from one frame to the next: a title's planes take turns among a few
-/// textures. Destroying a view makes the host check every later submission again, so none is
-/// destroyed per frame.
-const VIEWS: usize = 8;
 /// The most planes one call can name.
 pub(crate) const MAX_LAYERS: usize = 4;
+/// Source views kept from one frame to the next: one per layer of every slot that may be in
+/// flight plus the picture being recorded, so an eviction never touches a view still in use.
+const VIEWS: usize = SLOTS * MAX_LAYERS;
+
+const _: () = {
+    assert!(SLOTS > 0);
+    assert!(MAX_LAYERS > 0);
+    assert!(VIEWS == SLOTS * MAX_LAYERS);
+};
 
 /// One plane, ready to draw.
 #[derive(Clone, Copy, Debug)]
@@ -60,7 +65,11 @@ struct Slot {
     list: CommandListId,
     fence: FenceId,
     value: u64,
+    /// Whether the last submission on this slot has not been waited on yet.
+    in_flight: bool,
     heap: DescriptorHeapId,
+    /// Views written into `heap` for the current recording or in-flight submission.
+    views: Vec<TextureViewId>,
 }
 
 struct Pipeline {
@@ -82,8 +91,9 @@ pub(crate) struct PlaneComposer {
     host: Arc<dyn HostGpu>,
     slots: Vec<Slot>,
     next: usize,
-    /// Views of the planes' textures, oldest first. A texture that has been destroyed took its
-    /// view with it, and its id is not used again.
+    /// Views of the planes' textures, least recently used first. A hit moves the entry to the
+    /// back; eviction skips any view still referenced by the current or an in-flight slot. A
+    /// texture that has been destroyed took its view with it, and its id is not used again.
     views: Vec<(TextureId, Format, TextureViewId)>,
     pipeline: Option<Pipeline>,
     target: Option<Target>,
@@ -120,47 +130,118 @@ impl PlaneComposer {
         self.ensure_pipeline(format)?;
         self.ensure_target(width, height, format)?;
         let index = self.take_slot()?;
-        let host = Arc::clone(&self.host);
-        let (Some(target), Some(pipeline)) = (&self.target, &self.pipeline) else {
-            unreachable!("both were just made");
-        };
-        let slot = &self.slots[index];
+        let heap = self.slots[index].heap;
         let mut drawn = Vec::with_capacity(layers.len());
         let mut failed = Vec::new();
         for (number, layer) in layers.iter().enumerate() {
             let at = drawn.len() as u32;
-            let described = source_view(&*host, &mut self.views, layer).and_then(|view| {
-                host.write_descriptors(slot.heap, at, &[Descriptor::Texture(view)])
-            });
-            match described {
+            let view = match self.source_view(layer) {
+                Ok(view) => view,
+                Err(err @ GpuError::DeviceLost) => {
+                    self.slots[index].views.clear();
+                    return Err(err);
+                }
+                Err(err) => {
+                    failed.push((number, err));
+                    continue;
+                }
+            };
+            match self
+                .host
+                .write_descriptors(heap, at, &[Descriptor::Texture(view)])
+            {
                 Ok(()) => {
-                    host.descriptors_written(DescriptorRange {
-                        heap: slot.heap,
+                    self.host.descriptors_written(DescriptorRange {
+                        heap,
                         first: at,
                         count: 1,
                     });
+                    let used = &mut self.slots[index].views;
+                    if !used.contains(&view) {
+                        used.push(view);
+                    }
                     drawn.push(*layer);
                 }
-                Err(err @ GpuError::DeviceLost) => return Err(err),
+                Err(err @ GpuError::DeviceLost) => {
+                    self.slots[index].views.clear();
+                    return Err(err);
+                }
                 Err(err) => failed.push((number, err)),
             }
         }
         if drawn.is_empty()
             && let Some((_, err)) = failed.pop()
         {
+            self.slots[index].views.clear();
             return Err(err);
         }
 
-        if let Err(err) = record(&*host, slot, target, pipeline.pipeline, &drawn) {
-            if host.reset_command_list(slot.list).is_err() {
-                let _ = host.end_command_list(slot.list);
+        let (target_texture, list, fence, value) = {
+            let (Some(target), Some(pipeline)) = (&self.target, &self.pipeline) else {
+                unreachable!("both were just made");
+            };
+            let slot = &self.slots[index];
+            if let Err(err) = record(&*self.host, slot, target, pipeline.pipeline, &drawn) {
+                let list = slot.list;
+                if self.host.reset_command_list(list).is_err() {
+                    let _ = self.host.end_command_list(list);
+                }
+                self.slots[index].views.clear();
+                return Err(err);
             }
+            (target.texture, slot.list, slot.fence, slot.value + 1)
+        };
+        if let Err(err) = self
+            .host
+            .submit(&SubmitDesc::new(&[list]).signalling(fence, value))
+        {
+            self.slots[index].views.clear();
             return Err(err);
         }
-        let value = slot.value + 1;
-        host.submit(&SubmitDesc::new(&[slot.list]).signalling(slot.fence, value))?;
         self.slots[index].value = value;
-        Ok((target.texture, failed))
+        self.slots[index].in_flight = true;
+        self.next = (index + 1) % SLOTS;
+        Ok((target_texture, failed))
+    }
+
+    /// Wait for the GPU to finish all work and drop in-flight view pins on success.
+    fn wait_idle_and_clear_slots(&mut self) {
+        if self.host.wait_idle().is_ok() {
+            for slot in &mut self.slots {
+                slot.in_flight = false;
+                slot.views.clear();
+            }
+        }
+    }
+
+    /// The view a plane is sampled through, kept in LRU order (oldest first, newest last).
+    ///
+    /// A hit moves the entry to the newest end. On a miss once the cache reaches [`VIEWS`],
+    /// eviction destroys only the oldest entry not referenced by the current picture or any
+    /// in-flight slot, so even a host that destroys views immediately never loses a live view.
+    fn source_view(&mut self, layer: &Layer) -> GpuResult<TextureViewId> {
+        let key = (layer.texture, layer.sample_format);
+        if let Some(pos) = self.views.iter().position(|&(t, f, _)| (t, f) == key) {
+            let view = self.views[pos].2;
+            self.views[pos..].rotate_left(1);
+            return Ok(view);
+        }
+        let view = self
+            .host
+            .create_texture_view(&TextureViewDesc::level_zero(key.0, key.1))?;
+        while self.views.len() >= VIEWS {
+            let Some(evict) = self
+                .views
+                .iter()
+                .position(|&(_, _, id)| !self.slots.iter().any(|slot| slot.views.contains(&id)))
+            else {
+                break;
+            };
+            let (_, _, old) = self.views.remove(evict);
+            self.host.destroy_texture_view(old);
+        }
+        self.views.push((key.0, key.1, view));
+        Ok(view)
     }
 
     /// The next slot, once the GPU has finished what it last drew with it.
@@ -189,15 +270,18 @@ impl PlaneComposer {
                 list,
                 fence,
                 value: 0,
+                in_flight: false,
                 heap,
+                views: Vec::with_capacity(MAX_LAYERS),
             });
         }
         let index = self.next;
-        let slot = &self.slots[index];
-        if slot.value != 0 {
-            self.host.wait_fence(slot.fence, slot.value, None)?;
+        if self.slots[index].in_flight {
+            self.host
+                .wait_fence(self.slots[index].fence, self.slots[index].value, None)?;
+            self.slots[index].in_flight = false;
+            self.slots[index].views.clear();
         }
-        self.next = (index + 1) % SLOTS;
         Ok(index)
     }
 
@@ -207,7 +291,7 @@ impl PlaneComposer {
         }
         if let Some(old) = self.target.take() {
             // A present or a readback of the old image may still be on the GPU.
-            let _ = self.host.wait_idle();
+            self.wait_idle_and_clear_slots();
             self.host.destroy_texture_view(old.view);
             self.host.destroy_texture(old.texture);
         }
@@ -246,7 +330,7 @@ impl PlaneComposer {
             return Ok(());
         }
         if let Some(old) = self.pipeline.take() {
-            let _ = self.host.wait_idle();
+            self.wait_idle_and_clear_slots();
             self.host.destroy_graphics_pipeline(old.pipeline);
             self.host.destroy_root_signature(old.root_signature);
         }
@@ -334,25 +418,6 @@ impl PlaneComposer {
             }
         }
     }
-}
-
-/// The view a plane is sampled through, kept for the next frames.
-fn source_view(
-    host: &dyn HostGpu,
-    views: &mut Vec<(TextureId, Format, TextureViewId)>,
-    layer: &Layer,
-) -> GpuResult<TextureViewId> {
-    let key = (layer.texture, layer.sample_format);
-    if let Some(&(_, _, view)) = views.iter().find(|v| (v.0, v.1) == key) {
-        return Ok(view);
-    }
-    let view = host.create_texture_view(&TextureViewDesc::level_zero(key.0, key.1))?;
-    if views.len() == VIEWS {
-        // The host keeps it until the work already submitted has run.
-        host.destroy_texture_view(views.remove(0).2);
-    }
-    views.push((key.0, key.1, view));
-    Ok(view)
 }
 
 fn record(
@@ -448,5 +513,248 @@ impl Drop for PlaneComposer {
             self.host.destroy_graphics_pipeline(pipeline.pipeline);
             self.host.destroy_root_signature(pipeline.root_signature);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::atomic::Ordering;
+
+    use gantry_host_api::resource::MemoryClass;
+
+    use super::*;
+    use crate::native_present::tests::harness::{RecordedViewEvent, StubSwapchainHost};
+
+    fn make_layer(host: &dyn HostGpu) -> Layer {
+        let texture = host
+            .create_texture(
+                &TextureDesc::texture_2d(
+                    16,
+                    16,
+                    Format::R8G8B8A8Unorm,
+                    TextureUsage {
+                        sampled: true,
+                        render_target: true,
+                        copy_source: true,
+                        ..TextureUsage::NONE
+                    },
+                )
+                .in_memory(MemoryClass::Device)
+                .starting_in(ResourceState::Common),
+            )
+            .expect("layer texture");
+        Layer {
+            texture,
+            sample_format: Format::R8G8B8A8Unorm,
+            state: ResourceState::Common,
+            viewport: Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: 16.0,
+                height: 16.0,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            },
+            scissor: ScissorRect {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 16,
+            },
+        }
+    }
+
+    /// Model a host that destroys `TextureViewId` immediately inside `destroy_texture_view`
+    /// without deferring destruction on its own timeline: every view bound by a submission must
+    /// still be alive at submit time and must stay alive until that submission's fence is waited
+    /// or the host goes idle.
+    fn assert_strict_view_lifetimes(events: &[RecordedViewEvent]) {
+        let mut heap_slots: HashMap<(DescriptorHeapId, u32), TextureViewId> = HashMap::new();
+        let mut list_bindings: HashMap<CommandListId, Vec<(DescriptorHeapId, u32)>> =
+            HashMap::new();
+        let mut destroyed: HashSet<TextureViewId> = HashSet::new();
+        let mut in_flight: Vec<(Option<(FenceId, u64)>, Vec<TextureViewId>)> = Vec::new();
+
+        for (step, &event) in events.iter().enumerate() {
+            match event {
+                RecordedViewEvent::BeginList(list) => {
+                    list_bindings.insert(list, Vec::new());
+                }
+                RecordedViewEvent::Write { heap, slot, view } => {
+                    assert!(
+                        !destroyed.contains(&view),
+                        "step {step}: wrote already-destroyed view {view:?}"
+                    );
+                    heap_slots.insert((heap, slot), view);
+                }
+                RecordedViewEvent::Bind {
+                    list,
+                    heap,
+                    first,
+                    count,
+                } => {
+                    let entry = list_bindings.entry(list).or_default();
+                    for offset in 0..count {
+                        entry.push((heap, first + offset));
+                    }
+                }
+                RecordedViewEvent::Submit { list, fence } => {
+                    let mut used = Vec::new();
+                    if let Some(bindings) = list_bindings.get(&list) {
+                        for key in bindings {
+                            let view = *heap_slots
+                                .get(key)
+                                .expect("bound descriptor slot was written");
+                            assert!(
+                                !destroyed.contains(&view),
+                                "step {step}: submitted list {list:?} referencing destroyed view {view:?}"
+                            );
+                            used.push(view);
+                        }
+                    }
+                    in_flight.push((fence, used));
+                }
+                RecordedViewEvent::Destroy(view) => {
+                    for (fence, views) in &in_flight {
+                        assert!(
+                            !views.contains(&view),
+                            "step {step}: destroyed view {view:?} while still in flight ({fence:?})"
+                        );
+                    }
+                    destroyed.insert(view);
+                }
+                RecordedViewEvent::WaitFence { fence, value } => {
+                    in_flight.retain(
+                        |(sig, _)| !matches!(*sig, Some((f, v)) if f == fence && v <= value),
+                    );
+                }
+                RecordedViewEvent::WaitIdle => {
+                    in_flight.clear();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hit_on_oldest_entry_followed_by_miss_in_same_picture_keeps_view_alive() {
+        let stub = StubSwapchainHost::new(true);
+        stub.record_view_events.store(true, Ordering::Release);
+        let host: Arc<dyn HostGpu> = stub.clone();
+        let mut composer = PlaneComposer::new(Arc::clone(&host));
+
+        // Fill the view cache to capacity (`VIEWS = SLOTS * MAX_LAYERS`).
+        let initial: Vec<Layer> = (0..VIEWS).map(|_| make_layer(&*host)).collect();
+        for chunk in initial.chunks(MAX_LAYERS) {
+            let (_, failed) = composer
+                .compose(chunk, 16, 16, Format::R8G8B8A8Unorm)
+                .expect("fill compose");
+            assert!(failed.is_empty());
+        }
+        assert_eq!(composer.views.len(), VIEWS);
+        let oldest_tex = initial[0].texture;
+        let oldest_view = composer.views[0].2;
+
+        // Next picture: layer 0 hits the oldest entry, layer 1 misses with a brand-new texture.
+        let fresh = make_layer(&*host);
+        let (_, failed) = composer
+            .compose(&[initial[0], fresh], 16, 16, Format::R8G8B8A8Unorm)
+            .expect("hit-then-miss compose");
+        assert!(failed.is_empty());
+
+        // The hit entry was promoted to newest before eviction, so it survived and is still cached.
+        assert!(
+            composer
+                .views
+                .iter()
+                .any(|&(tex, _, view)| tex == oldest_tex && view == oldest_view),
+            "hit on oldest entry must stay alive and cached"
+        );
+        assert_eq!(composer.views[composer.views.len() - 2].2, oldest_view);
+        assert_eq!(composer.views[composer.views.len() - 1].0, fresh.texture);
+
+        drop(composer);
+        let events = stub.recorded_view_events.lock().unwrap();
+        assert_strict_view_lifetimes(&events);
+    }
+
+    #[test]
+    fn views_used_by_in_flight_slots_survive_until_their_fence_completes() {
+        let stub = StubSwapchainHost::new(true);
+        stub.record_view_events.store(true, Ordering::Release);
+        let host: Arc<dyn HostGpu> = stub.clone();
+        let mut composer = PlaneComposer::new(Arc::clone(&host));
+
+        // Submit `SLOTS` full `MAX_LAYERS` pictures with distinct textures: zero views may be
+        // destroyed while all `SLOTS` pictures are still in flight.
+        let all: Vec<Layer> = (0..VIEWS + MAX_LAYERS)
+            .map(|_| make_layer(&*host))
+            .collect();
+        for slot in 0..SLOTS {
+            let slice = &all[slot * MAX_LAYERS..(slot + 1) * MAX_LAYERS];
+            let (_, failed) = composer
+                .compose(slice, 16, 16, Format::R8G8B8A8Unorm)
+                .expect("in-flight compose");
+            assert!(failed.is_empty());
+        }
+        assert_eq!(VIEWS, SLOTS * MAX_LAYERS);
+        assert_eq!(composer.views.len(), VIEWS);
+        {
+            let events = stub.recorded_view_events.lock().unwrap();
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, RecordedViewEvent::Destroy(_))),
+                "no view may be destroyed while all {SLOTS} slots of {MAX_LAYERS} layers are in flight"
+            );
+        }
+
+        // One more full picture waits on slot 0 first and may only evict slot 0's views; slots 1
+        // and 2 remain in flight and their views must stay intact.
+        let (_, failed) = composer
+            .compose(
+                &all[VIEWS..VIEWS + MAX_LAYERS],
+                16,
+                16,
+                Format::R8G8B8A8Unorm,
+            )
+            .expect("rollover compose");
+        assert!(failed.is_empty());
+        assert_eq!(composer.views.len(), VIEWS);
+
+        // Reuse the oldest view from slot 1 in a later picture while still keeping slot 2 in
+        // flight, then roll over slot 1: the reused view must stay alive.
+        let reused_from_slot1 = all[MAX_LAYERS];
+        let reused_view = composer
+            .views
+            .iter()
+            .find(|&&(tex, _, _)| tex == reused_from_slot1.texture)
+            .expect("slot 1 view still cached")
+            .2;
+        let fresh_batch: Vec<Layer> = (0..MAX_LAYERS).map(|_| make_layer(&*host)).collect();
+        composer
+            .compose(
+                &[
+                    reused_from_slot1,
+                    fresh_batch[0],
+                    fresh_batch[1],
+                    fresh_batch[2],
+                ],
+                16,
+                16,
+                Format::R8G8B8A8Unorm,
+            )
+            .expect("reuse compose");
+        composer
+            .compose(&fresh_batch, 16, 16, Format::R8G8B8A8Unorm)
+            .expect("post-reuse compose");
+        assert!(
+            composer.views.iter().any(|&(_, _, v)| v == reused_view),
+            "reused view still pinned by an in-flight slot must not be evicted"
+        );
+
+        drop(composer);
+        let events = stub.recorded_view_events.lock().unwrap();
+        assert_strict_view_lifetimes(&events);
     }
 }

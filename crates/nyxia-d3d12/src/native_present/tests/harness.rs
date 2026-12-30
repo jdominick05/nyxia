@@ -52,12 +52,39 @@ pub(crate) enum RecordedCmdEvent {
     DrawIndexed(u32),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecordedViewEvent {
+    BeginList(CommandListId),
+    Write {
+        heap: DescriptorHeapId,
+        slot: u32,
+        view: TextureViewId,
+    },
+    Bind {
+        list: CommandListId,
+        heap: DescriptorHeapId,
+        first: u32,
+        count: u32,
+    },
+    Destroy(TextureViewId),
+    Submit {
+        list: CommandListId,
+        fence: Option<(FenceId, u64)>,
+    },
+    WaitFence {
+        fence: FenceId,
+        value: u64,
+    },
+    WaitIdle,
+}
+
 /// Test stub wrapping [`MockHost`] with a working single-plane swapchain and call counters.
 pub(crate) struct StubSwapchainHost {
     mock: MockHost,
     features: Features,
     pub(super) state: Mutex<StubState>,
     pub(super) map_calls: AtomicU32,
+    pub(crate) texture_desc_calls: AtomicU32,
     pub(super) wait_fence_calls: AtomicU32,
     pub(super) wait_idle_calls: AtomicU32,
     pub(crate) copy_texture_calls: AtomicU32,
@@ -106,6 +133,8 @@ pub(crate) struct StubSwapchainHost {
     pub(crate) recorded_blend_states: Mutex<Vec<BlendState>>,
     pub(crate) recorded_viewports: Mutex<Vec<Viewport>>,
     pub(crate) recorded_scissors: Mutex<Vec<ScissorRect>>,
+    pub(crate) record_view_events: AtomicBool,
+    pub(crate) recorded_view_events: Mutex<Vec<RecordedViewEvent>>,
     pub(crate) present_delay_ms: AtomicU64,
     pub(crate) resize_delay_ms: AtomicU64,
     pub(crate) acquire_delay_ms: AtomicU64,
@@ -165,6 +194,7 @@ impl StubSwapchainHost {
                 submitted_signals: Vec::new(),
             }),
             map_calls: AtomicU32::new(0),
+            texture_desc_calls: AtomicU32::new(0),
             wait_fence_calls: AtomicU32::new(0),
             wait_idle_calls: AtomicU32::new(0),
             copy_texture_calls: AtomicU32::new(0),
@@ -212,6 +242,8 @@ impl StubSwapchainHost {
             recorded_blend_states: Mutex::new(Vec::new()),
             recorded_viewports: Mutex::new(Vec::new()),
             recorded_scissors: Mutex::new(Vec::new()),
+            record_view_events: AtomicBool::new(false),
+            recorded_view_events: Mutex::new(Vec::new()),
             present_delay_ms: AtomicU64::new(0),
             resize_delay_ms: AtomicU64::new(0),
             acquire_delay_ms: AtomicU64::new(0),
@@ -342,6 +374,7 @@ impl HostGpu for StubSwapchainHost {
         self.mock.destroy_texture(texture);
     }
     fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
+        self.texture_desc_calls.fetch_add(1, Ordering::AcqRel);
         self.mock.texture_desc(texture)
     }
     fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
@@ -363,6 +396,12 @@ impl HostGpu for StubSwapchainHost {
         Ok(id)
     }
     fn destroy_texture_view(&self, view: TextureViewId) {
+        if self.record_view_events.load(Ordering::Acquire) {
+            self.recorded_view_events
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(RecordedViewEvent::Destroy(view));
+        }
         self.live_views.fetch_sub(1, Ordering::AcqRel);
         self.mock.destroy_texture_view(view);
     }
@@ -381,7 +420,23 @@ impl HostGpu for StubSwapchainHost {
         first: u32,
         descriptors: &[Descriptor],
     ) -> GpuResult<()> {
-        self.mock.write_descriptors(heap, first, descriptors)
+        self.mock.write_descriptors(heap, first, descriptors)?;
+        if self.record_view_events.load(Ordering::Acquire) {
+            let mut events = self
+                .recorded_view_events
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            for (offset, descriptor) in descriptors.iter().enumerate() {
+                if let Descriptor::Texture(view) = *descriptor {
+                    events.push(RecordedViewEvent::Write {
+                        heap,
+                        slot: first + offset as u32,
+                        view,
+                    });
+                }
+            }
+        }
+        Ok(())
     }
     fn copy_descriptors(
         &self,
@@ -446,7 +501,14 @@ impl HostGpu for StubSwapchainHost {
             .unwrap_or_else(|p| p.into_inner())
             .in_render_pass
             .insert(list, false);
-        self.mock.begin_command_list(list)
+        let res = self.mock.begin_command_list(list);
+        if res.is_ok() && self.record_view_events.load(Ordering::Acquire) {
+            self.recorded_view_events
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(RecordedViewEvent::BeginList(list));
+        }
+        res
     }
     fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
         self.mock.end_command_list(list)
@@ -620,7 +682,22 @@ impl HostGpu for StubSwapchainHost {
         list: CommandListId,
         table: DescriptorTable<'_>,
     ) -> GpuResult<()> {
-        self.mock.set_descriptor_table(list, table)
+        self.mock.set_descriptor_table(list, table)?;
+        if self.record_view_events.load(Ordering::Acquire) {
+            let mut events = self
+                .recorded_view_events
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            for range in table.ranges {
+                events.push(RecordedViewEvent::Bind {
+                    list,
+                    heap: range.heap,
+                    first: range.first,
+                    count: range.count,
+                });
+            }
+        }
+        Ok(())
     }
     fn set_vertex_buffers(
         &self,
@@ -709,15 +786,39 @@ impl HostGpu for StubSwapchainHost {
                 .submitted_signals
                 .push((signal.fence, signal.value));
         }
+        if self.record_view_events.load(Ordering::Acquire) {
+            let fence = desc.signal.map(|s| (s.fence, s.value));
+            let mut events = self
+                .recorded_view_events
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            for &list in desc.command_lists {
+                events.push(RecordedViewEvent::Submit { list, fence });
+            }
+        }
         Ok(())
     }
     fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
         self.wait_fence_calls.fetch_add(1, Ordering::AcqRel);
-        self.mock.wait_fence(fence, value, timeout_ns)
+        self.mock.wait_fence(fence, value, timeout_ns)?;
+        if self.record_view_events.load(Ordering::Acquire) {
+            self.recorded_view_events
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(RecordedViewEvent::WaitFence { fence, value });
+        }
+        Ok(())
     }
     fn wait_idle(&self) -> GpuResult<()> {
         self.wait_idle_calls.fetch_add(1, Ordering::AcqRel);
-        self.mock.wait_idle()
+        self.mock.wait_idle()?;
+        if self.record_view_events.load(Ordering::Acquire) {
+            self.recorded_view_events
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(RecordedViewEvent::WaitIdle);
+        }
+        Ok(())
     }
     fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
         if !self.features.single_plane_swapchain {

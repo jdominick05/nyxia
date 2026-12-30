@@ -33,17 +33,39 @@ pub(super) const WHOLE_OUTPUT: Fractions = [0.0, 0.0, 1.0, 1.0];
 /// Fractions further from zero than this are taken to be something else.
 const MAX_FRACTION: f32 = 16.0;
 
-/// Where a plane goes in an output of `size`, and what was not understood about it. `None` for a
-/// destination that is empty, the only one that shows nothing.
-pub(super) fn destination_of(
-    area: PlaneArea,
-    size: (u32, u32),
-) -> Option<(Fractions, Option<&'static str>)> {
+/// A plane's destination before converting pixel coordinates into fractions of the output.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Destination {
+    Fractions(Fractions),
+    Pixels(PlaneRect),
+}
+
+impl Destination {
+    /// Express this destination as fractions of `output`.
+    pub(super) fn fractions(self, output: (u32, u32)) -> Fractions {
+        match self {
+            Self::Fractions(fractions) => fractions,
+            Self::Pixels(rect) => {
+                let (width, height) = (f64::from(output.0), f64::from(output.1));
+                [
+                    f64::from(rect.left) / width,
+                    f64::from(rect.top) / height,
+                    f64::from(rect.right) / width,
+                    f64::from(rect.bottom) / height,
+                ]
+            }
+        }
+    }
+}
+
+/// Parse a plane's destination without needing the output size. `None` for a destination that is
+/// empty, the only one that shows nothing.
+pub(super) fn parse_destination(area: PlaneArea) -> Option<(Destination, Option<&'static str>)> {
     let rect = match area {
-        PlaneArea::Null => return Some((WHOLE_OUTPUT, None)),
+        PlaneArea::Null => return Some((Destination::Fractions(WHOLE_OUTPUT), None)),
         PlaneArea::Unreadable => {
             return Some((
-                WHOLE_OUTPUT,
+                Destination::Fractions(WHOLE_OUTPUT),
                 Some("destination is unreadable: the whole output"),
             ));
         }
@@ -56,23 +78,30 @@ pub(super) fn destination_of(
         .all(|f| (*f == 0.0 || f.is_normal()) && f.abs() <= MAX_FRACTION)
     {
         let [left, top, right, bottom] = floats;
-        return (right > left && bottom > top).then(|| (floats.map(f64::from), None));
+        return (right > left && bottom > top)
+            .then(|| (Destination::Fractions(floats.map(f64::from)), None));
     }
     let pixels = [rect.left, rect.top, rect.right, rect.bottom];
     if given(Some(rect)).is_some() && pixels.iter().all(|v| v.unsigned_abs() <= MAX_EXTENT) {
-        let (width, height) = (f64::from(size.0), f64::from(size.1));
-        let fractions = [
-            f64::from(rect.left) / width,
-            f64::from(rect.top) / height,
-            f64::from(rect.right) / width,
-            f64::from(rect.bottom) / height,
-        ];
-        return Some((fractions, Some("destination is taken as pixels")));
+        return Some((
+            Destination::Pixels(rect),
+            Some("destination is taken as pixels"),
+        ));
     }
     Some((
-        WHOLE_OUTPUT,
+        Destination::Fractions(WHOLE_OUTPUT),
         Some("destination is neither fractions nor pixels: the whole output"),
     ))
+}
+
+/// Where a plane goes in an output of `size`, and what was not understood about it. `None` for a
+/// destination that is empty, the only one that shows nothing.
+#[cfg(all(test, any(windows, target_os = "linux")))]
+pub(super) fn destination_of(
+    area: PlaneArea,
+    size: (u32, u32),
+) -> Option<(Fractions, Option<&'static str>)> {
+    parse_destination(area).map(|(destination, odd)| (destination.fractions(size), odd))
 }
 
 /// The pixels of an image of `size` that `fractions` of it cover, rounded.
@@ -170,11 +199,12 @@ pub(super) fn is_whole(
 }
 
 /// One plane that is to be drawn.
+#[derive(Clone, Copy)]
 pub(super) struct Draw {
     /// Its place among the planes that can be shown.
     pub(super) at: usize,
     pub(super) source: Option<PlaneRect>,
-    pub(super) destination: Fractions,
+    pub(super) destination: Destination,
 }
 
 /// The size to compose at: the output's, or, when only a window takes the frame, the size the
