@@ -17,8 +17,27 @@ const LINES_PER_STEP: u64 = 10;
 /// The totals are printed at this many failures and at every doubling after it.
 const FIRST_TOTALS_AT: u64 = 64;
 
+/// Kinds named in the status line; the rest are only counted.
+const KINDS_IN_STATUS: usize = 6;
+
+/// What tells one failing request from another, without addresses or names. Every field has
+/// few values, so the number of kinds stays small.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Kind {
+    reason: &'static str,
+    format: &'static str,
+    mode: u32,
+}
+
+struct Seen {
+    count: u64,
+    smallest: u64,
+    largest: u64,
+}
+
 #[derive(Default)]
 pub(super) struct FailureCounts {
+    by_kind: BTreeMap<Kind, Seen>,
     by_step: BTreeMap<&'static str, u64>,
     total: u64,
     lines: u64,
@@ -41,9 +60,54 @@ impl FailureCounts {
         });
         (line, totals)
     }
+
+    fn note_kind(&mut self, kind: Kind, size: u64) {
+        let seen = self.by_kind.entry(kind).or_insert(Seen {
+            count: 0,
+            smallest: size,
+            largest: size,
+        });
+        seen.count += 1;
+        seen.smallest = seen.smallest.min(size);
+        seen.largest = seen.largest.max(size);
+    }
+
+    /// The failed requests for the status line; empty while none has failed.
+    fn kinds(&self) -> String {
+        if self.by_kind.is_empty() {
+            return String::new();
+        }
+        let mut out = String::from(" failed_requests=[");
+        for (at, (kind, seen)) in self.by_kind.iter().take(KINDS_IN_STATUS).enumerate() {
+            let _ = write!(
+                out,
+                "{}{} format={} mode={} size={}",
+                if at > 0 { "; " } else { "" },
+                kind.reason,
+                kind.format,
+                kind.mode,
+                seen.smallest
+            );
+            if seen.largest != seen.smallest {
+                let _ = write!(out, "..{}", seen.largest);
+            }
+            let _ = write!(out, " x{}", seen.count);
+        }
+        if self.by_kind.len() > KINDS_IN_STATUS {
+            let _ = write!(out, "; {} more kinds", self.by_kind.len() - KINDS_IN_STATUS);
+        }
+        out.push(']');
+        out
+    }
+}
+
+/// [`FailureCounts::kinds`] of this run.
+pub(super) fn failed_kinds() -> String {
+    COUNTS.lock().unwrap_or_else(|e| e.into_inner()).kinds()
 }
 
 static COUNTS: Mutex<FailureCounts> = Mutex::new(FailureCounts {
+    by_kind: BTreeMap::new(),
     by_step: BTreeMap::new(),
     total: 0,
     lines: 0,
@@ -118,6 +182,27 @@ fn written(step: &str, dst_is_pages: bool, src_is_pages: bool, zlib: bool) -> &'
 
 /// Report an Xbox request that failed.
 pub(super) fn xbox(queued: &QueuedRequestXbox, res: &DStorageRequestResult) {
+    let opts = queued.req.options;
+    let (format, mode) = match (
+        opts.zlib_decompress(),
+        opts.bcpack_mode(),
+        opts.swizzle_mode(),
+    ) {
+        (false, 0, 0) => ("none", 0),
+        (true, 0, 0) => ("zlib", 0),
+        (false, mode, 0) => ("bcpack", mode),
+        (false, 0, swizzle) => ("swizzle", u32::from(swizzle)),
+        (_, mode, _) => ("combined", mode),
+    };
+    let kind = Kind {
+        reason: res.reason,
+        format,
+        mode,
+    };
+    COUNTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .note_kind(kind, u64::from(queued.req.destination_size));
     emit(res.reason, || {
         let req = &queued.req;
         let opts = req.options;
@@ -166,6 +251,15 @@ pub(super) fn xbox(queued: &QueuedRequestXbox, res: &DStorageRequestResult) {
 
 /// Report a request of the Windows-style queue that failed.
 pub(super) fn windows(req: &DStorageRequest, hr: i32) {
+    let kind = Kind {
+        reason: "windows_request",
+        format: "windows",
+        mode: req.options.compression_format(),
+    };
+    COUNTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .note_kind(kind, u64::from(req.uncompressed_size));
     emit("windows_request", || {
         format!(
             "hr={hr:#010x} source_type={} destination_type={} compression_format={} \
@@ -208,6 +302,23 @@ mod tests {
         assert!(
             counts.note("dst_unpinned").0,
             "a new step still gets its line"
+        );
+    }
+
+    #[test]
+    fn the_status_line_names_each_kind_once_with_its_sizes() {
+        let mut counts = FailureCounts::default();
+        assert_eq!(counts.kinds(), "");
+        let kind = Kind {
+            reason: "bcpack_missing_tables",
+            format: "bcpack",
+            mode: 7,
+        };
+        counts.note_kind(kind, 65536);
+        counts.note_kind(kind, 4096);
+        assert_eq!(
+            counts.kinds(),
+            " failed_requests=[bcpack_missing_tables format=bcpack mode=7 size=4096..65536 x2]"
         );
     }
 

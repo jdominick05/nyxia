@@ -280,10 +280,11 @@ pub fn format_dstorage_telemetry_summary(snap: &DStorageTelemetrySnapshot) -> St
     }
 
     let mut out = format!(
-        "dstorage: status(enq={}, ok={}, err={}) event(enq={}, ok={}, fail={}) signal(enq={}, ok={}, fail={}) bcpack(reqs={total_bcpack_reqs}, bytes={total_bcpack_bytes}, phys={total_bcpack_phys}, distinct_dst={}, saturated={}, modes=[",
+        "dstorage: status(enq={}, ok={}, err={}){} event(enq={}, ok={}, fail={}) signal(enq={}, ok={}, fail={}) bcpack(reqs={total_bcpack_reqs}, bytes={total_bcpack_bytes}, phys={total_bcpack_phys}, distinct_dst={}, saturated={}, modes=[",
         snap.status_enqueued,
         snap.status_completed_ok,
         snap.status_completed_err,
+        super::failures::failed_kinds(),
         snap.event_enqueued,
         snap.event_signaled,
         snap.event_failed,
