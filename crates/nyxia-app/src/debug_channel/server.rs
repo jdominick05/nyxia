@@ -57,6 +57,45 @@ impl Default for DebugChannelTimings {
     }
 }
 
+/// A channel name that this process holds, before the session that answers on it exists.
+///
+/// A client that connects early waits for its first answer until the server starts.
+#[derive(Clone)]
+pub struct ReservedDebugChannel {
+    name: String,
+    listener: Arc<dyn LocalIpcListener>,
+}
+
+impl ReservedDebugChannel {
+    /// Takes the name, or says why it cannot be had, for example because another session has it.
+    pub(crate) fn bind(name: &str) -> OsResult<Self> {
+        Ok(Self {
+            name: name.to_string(),
+            listener: Arc::from(nyxia_os::bind_local_ipc(name)?),
+        })
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl std::fmt::Debug for ReservedDebugChannel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("ReservedDebugChannel")
+            .field(&self.name)
+            .finish()
+    }
+}
+
+impl PartialEq for ReservedDebugChannel {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.listener, &other.listener)
+    }
+}
+
+impl Eq for ReservedDebugChannel {}
+
 /// Shared shutdown state ensuring `stop()` wakes both `accept()` and any active client `read()` /
 /// `write()` with zero lost-wakeup race, and bounds the join wait if a provider call stalls.
 struct ServerShared {
@@ -145,10 +184,16 @@ impl DebugChannelServer {
         channel_name: &str,
         provider: Arc<dyn DebugDataProvider>,
     ) -> OsResult<Self> {
-        let listener = nyxia_os::bind_local_ipc(channel_name)?;
+        Self::start_reserved(ReservedDebugChannel::bind(channel_name)?, provider)
+    }
+
+    pub(crate) fn start_reserved(
+        channel: ReservedDebugChannel,
+        provider: Arc<dyn DebugDataProvider>,
+    ) -> OsResult<Self> {
         let server = Self::start_with_listener(
-            channel_name.to_string(),
-            Arc::from(listener),
+            channel.name,
+            channel.listener,
             provider,
             DebugChannelTimings::default(),
         )?;

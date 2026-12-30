@@ -37,7 +37,7 @@ pub struct LaunchRequest {
     pub dump_first_nonblack_frame: Option<PathBuf>,
     pub dump_last_frame: Option<PathBuf>,
     pub dump_frame_at: Vec<(u64, PathBuf)>,
-    pub debug_channel: Option<String>,
+    pub(crate) debug_channel: Option<crate::debug_channel::ReservedDebugChannel>,
 }
 
 /// Per-window capture, timeout, and summary state attached only to `--launch` sessions.
@@ -150,10 +150,10 @@ impl CliLaunchState {
         session: &crate::runtime::LaunchSession,
     ) -> Self {
         let mut state = Self::from_request(req, Arc::clone(&session.frame_sink));
-        if let Some(channel_name) = req.debug_channel.as_deref() {
+        if let Some(channel) = &req.debug_channel {
             let view = session.debug_session_view();
-            match crate::debug_channel::DebugChannelServer::start(
-                channel_name,
+            match crate::debug_channel::DebugChannelServer::start_reserved(
+                channel.clone(),
                 Arc::clone(&view) as Arc<dyn crate::debug_channel::DebugDataProvider>,
             ) {
                 Ok(server) => {
@@ -162,7 +162,8 @@ impl CliLaunchState {
                 }
                 Err(err) => {
                     eprintln!(
-                        "[nyxia-debug] warning: failed to start debug channel '{channel_name}': {err}"
+                        "[nyxia-debug] warning: failed to start debug channel '{}': {err}",
+                        channel.name()
                     );
                 }
             }

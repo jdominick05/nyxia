@@ -10,7 +10,7 @@ mod session;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use self::server::DebugChannelServer;
+pub(crate) use self::server::{DebugChannelServer, ReservedDebugChannel};
 #[allow(unused_imports)]
 pub(crate) use self::session::{
     BootProbeDebugState, BootProbePhase, DebugDataProvider, DebugSessionView, LaunchDebugHandles,

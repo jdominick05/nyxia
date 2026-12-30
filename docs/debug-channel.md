@@ -37,6 +37,7 @@ Rules for `<NAME>`:
 - `1..=64` ASCII bytes from `[A-Za-z0-9._-]`.
 - Must not be `.` or `..`, and must not contain path separators or whitespace.
 - Rejected without `--launch` or `--boot-probe`.
+- The program stops with an error before it starts a title when another session holds the name.
 
 When the listener binds, `nyxia-app` writes one discovery line to `stderr` containing only the channel name (never a host directory path):
 

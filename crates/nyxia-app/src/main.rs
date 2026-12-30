@@ -526,6 +526,14 @@ fn main() -> Result<()> {
         let resolved_debug_channel =
             debug_channel::resolve_channel_name(cli.debug_channel.as_ref().map(|o| o.as_deref()))
                 .map_err(|msg| anyhow::anyhow!("{msg}"))?;
+        // Taken before a window opens: with the name in another session's hands, a client would
+        // ask that session without noticing.
+        let debug_channel = resolved_debug_channel
+            .map(|name| {
+                debug_channel::ReservedDebugChannel::bind(&name)
+                    .map_err(|err| anyhow::anyhow!("start --debug-channel '{name}': {err}"))
+            })
+            .transpose()?;
         let launch_request = game_window::LaunchRequest {
             path,
             entry: cli.entry,
@@ -538,7 +546,7 @@ fn main() -> Result<()> {
             dump_first_nonblack_frame: cli.dump_first_nonblack_frame,
             dump_last_frame: cli.dump_last_frame,
             dump_frame_at,
-            debug_channel: resolved_debug_channel,
+            debug_channel,
         };
         return run_gui(
             cli.pipeline_cache,

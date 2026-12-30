@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -34,7 +34,7 @@ use serde_json::json;
 use super::protocol::{
     MAX_RESPONSE_BYTES, PROTOCOL_VERSION, ResponseEnvelope, read_framed_payload, write_raw_frame,
 };
-use super::server::{DebugChannelServer, DebugChannelTimings};
+use super::server::{DebugChannelServer, DebugChannelTimings, ReservedDebugChannel};
 use super::session::{
     BootProbeDebugState, CounterSections, CounterValue, CountersResult, DebugDataProvider,
     DebugSessionView, PingResult, RunStateResult,
@@ -368,12 +368,31 @@ impl Drop for FrameCostDisableGuard {
     }
 }
 
+/// Set in the test process that runs the body of the test below.
+const OWN_PROCESS: &str = "NYXIA_TEST_FRAME_COST_OWN_PROCESS";
+
+/// Frame costs and their GPU timers belong to the whole process, and any other test here that
+/// takes a snapshot would signal the timers of this one. So it runs in a process of its own.
 #[test]
 fn debug_session_view_counters_never_submits_or_maps_when_gpu_frame_times_enabled() {
-    static FRAME_COST_TEST_LOCK: Mutex<()> = Mutex::new(());
-    let _turn = FRAME_COST_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    if std::env::var_os(OWN_PROCESS).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().expect("test program"))
+            .args([
+                "--exact",
+                "debug_channel::nonblocking_tests::debug_session_view_counters_never_submits_or_maps_when_gpu_frame_times_enabled",
+                "--nocapture",
+            ])
+            .env(OWN_PROCESS, "1")
+            .output()
+            .expect("start the test program");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
     nyxia_d3d12::frame_cost::configure(1_000, true);
     let _disable = FrameCostDisableGuard;
 
@@ -428,6 +447,16 @@ fn debug_session_view_counters_never_submits_or_maps_when_gpu_frame_times_enable
 
     session_host.destroy_command_list(list);
     session_host.shutdown();
+}
+
+#[test]
+fn a_name_that_another_session_holds_is_refused_before_a_launch() {
+    let name = format!("nyxia-test-held-{}", std::process::id());
+    let held = ReservedDebugChannel::bind(&name).expect("free name");
+    assert_eq!(held.name(), name);
+    assert!(ReservedDebugChannel::bind(&name).is_err());
+    drop(held);
+    ReservedDebugChannel::bind(&name).expect("free again");
 }
 
 struct ContendedCountersProvider;
