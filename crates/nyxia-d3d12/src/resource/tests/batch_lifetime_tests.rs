@@ -463,8 +463,12 @@ fn submit_refused_retries_at_most_once_and_destroys_staging_buffer() {
     batch.push(p3, |r| chunk_results.push(r));
     batch.flush(|r| chunk_results.push(r));
 
-    assert_eq!(chunk_results.len(), 1);
-    assert!(matches!(chunk_results[0], Err(GpuError::InvalidHandle)));
+    // The chunk is given up, which is no error of the caller's submission.
+    assert!(matches!(chunk_results[..], [Ok((0, 0, 0))]));
+    assert!(
+        batch.take_refused().is_empty(),
+        "a lost handle is no shortage"
+    );
     let st = state.lock().unwrap();
     assert_eq!(st.submit_count, 2, "must retry at most once");
     assert_eq!(st.created_buffers.len(), 1);

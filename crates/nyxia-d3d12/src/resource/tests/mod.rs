@@ -61,6 +61,8 @@ struct RecordingState {
     override_fence_value: Option<u64>,
     fail_wait_fence: bool,
     fail_next_create_buffer: bool,
+    /// No buffer can be made until this is cleared.
+    out_of_memory: bool,
     fail_next_map: bool,
     fail_next_submit: bool,
     /// The lists and the signal value of every submission, in the order they arrived.
@@ -128,6 +130,9 @@ impl HostGpu for RecordingHost {
     fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
         {
             let mut st = self.state.lock().unwrap();
+            if st.out_of_memory {
+                return Err(GpuError::OutOfMemory);
+            }
             if st.fail_next_create_buffer {
                 st.fail_next_create_buffer = false;
                 return Err(GpuError::OutOfMemory);

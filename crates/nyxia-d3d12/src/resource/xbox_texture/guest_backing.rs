@@ -53,13 +53,16 @@ const FIRST_UPLOAD_QUEUED: u8 = 1;
 const FIRST_UPLOAD_RUNNING: u8 = 2;
 
 /// Print `error` once per kind in this process.
-fn report_upload_failure(error: &GpuError) {
+pub(crate) fn report_upload_failure(error: &GpuError) {
     static SEEN: Mutex<Vec<std::mem::Discriminant<GpuError>>> = Mutex::new(Vec::new());
     let kind = std::mem::discriminant(error);
     let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
     if !seen.contains(&kind) {
         seen.push(kind);
-        eprintln!("[nyxia-d3d12] texture upload failed, keeping the old content: {error}");
+        eprintln!(
+            "[nyxia-d3d12] texture upload failed, the texture keeps what was sent before \
+             (undefined if nothing was): {error}"
+        );
     }
 }
 
@@ -315,6 +318,11 @@ impl XboxTextureGuestBacking {
             telemetry.record_reupload_failed();
         }
         report_upload_failure(error);
+    }
+
+    /// Like [`Self::queue_recheck`], for an upload that a shortage refused.
+    pub(crate) fn queue_retry(&self) -> bool {
+        !self.recheck_queued.swap(true, Ordering::AcqRel)
     }
 
     pub(crate) fn recheck_taken(&self) {

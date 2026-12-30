@@ -219,6 +219,71 @@ fn execute_title_list(
     }
 }
 
+/// `count` new textures of `kind` with nothing uploaded yet, on a host that has no memory for
+/// a staging buffer.
+fn scene_without_staging(kind: Kind, count: usize) -> Scene {
+    let state = Arc::new(Mutex::new(RecordingState::default()));
+    let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+    let tracker = Arc::new(UploadTracker::with_host_and_dirty_page_tracker(&host, None));
+    let telemetry = Arc::new(InlineTextureResidencyTelemetry::new());
+    let textures: Vec<Texture> = (0..count)
+        .map(|_| texture(&host, tracker.staging_reaper(), &telemetry, kind, 64))
+        .collect();
+    state.lock().unwrap().out_of_memory = true;
+    Scene {
+        state,
+        host,
+        tracker,
+        telemetry,
+        textures,
+    }
+}
+
+#[test]
+fn a_texture_that_cannot_be_staged_holds_back_no_title_list() {
+    let scene = scene_without_staging(Kind::Hashed, 3);
+    for t in &scene.textures {
+        scene
+            .tracker
+            .queue_first_upload(&scene.host, &t.backing, true, false);
+    }
+
+    for submit in 1..=2 {
+        execute_title_list(&scene.host, &scene.tracker, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        assert_eq!(scene.submissions(), submit, "the title's list went");
+        // Each of them was tried once per submission, and counted.
+        assert_eq!(
+            scene.telemetry.snapshot().reupload_failed,
+            3 * submit as u64
+        );
+    }
+    assert!(scene.state.lock().unwrap().texture_copies.is_empty());
+
+    scene.state.lock().unwrap().out_of_memory = false;
+    execute_title_list(&scene.host, &scene.tracker, D3D12_COMMAND_LIST_TYPE_DIRECT);
+    scene.assert_upload_then_titles(2, 1);
+    scene.assert_nothing_left();
+    assert_eq!(scene.telemetry.snapshot().reupload_failed, 6);
+}
+
+#[test]
+fn a_tracked_texture_that_cannot_be_staged_stays_dirty() {
+    let scene = scene_without_staging(Kind::Linear, 1);
+    let t = &scene.textures[0];
+    scene
+        .tracker
+        .register_inline_xbox_texture(&scene.host, &t.backing);
+
+    scene.tracker.flush_all_mapped().unwrap();
+    assert_eq!(scene.telemetry.snapshot().reupload_failed, 1);
+    assert_eq!(scene.submissions(), 0);
+
+    scene.state.lock().unwrap().out_of_memory = false;
+    scene.tracker.flush_all_mapped().unwrap();
+    assert_eq!(scene.submissions(), 1);
+    scene.assert_nothing_left();
+}
+
 /// Wait up to five seconds for `done`.
 fn wait_until(done: impl Fn() -> bool) {
     let start = Instant::now();

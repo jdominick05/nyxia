@@ -59,6 +59,8 @@ pub(crate) struct TextureUploadBatch {
     chunk_limit: u64,
     entries: Vec<(PreparedTextureUpload, u64)>,
     chunk_bytes: u64,
+    /// Textures of chunks that a shortage kept from going up.
+    refused: Vec<Arc<XboxTextureGuestBacking>>,
 }
 
 impl TextureUploadBatch {
@@ -67,7 +69,14 @@ impl TextureUploadBatch {
             chunk_limit: chunk_limit.max(1),
             entries: Vec::new(),
             chunk_bytes: 0,
+            refused: Vec::new(),
         }
+    }
+
+    /// The textures that no memory or no time could be found for since the last call. They are
+    /// still dirty; where nothing else would look at them again, the caller has to.
+    pub(crate) fn take_refused(&mut self) -> Vec<Arc<XboxTextureGuestBacking>> {
+        std::mem::take(&mut self.refused)
     }
 
     pub(crate) fn push<F>(&mut self, upload: PreparedTextureUpload, mut on_chunk: F)
@@ -110,7 +119,34 @@ impl TextureUploadBatch {
     }
 
     /// Returns `Ok((textures_uploaded, total_guest_bytes, largest_single_bytes))`.
+    ///
+    /// A chunk that cannot go up costs its own textures and nothing else: each is counted and
+    /// keeps what was sent of it before, and the caller's submission goes on. Only a lost device
+    /// is an error here.
     fn flush_chunk(&mut self) -> GpuResult<(u64, u64, u64)> {
+        let members: Vec<_> = self
+            .entries
+            .iter()
+            .map(|(entry, _)| Arc::clone(&entry.backing))
+            .collect();
+        let error = match self.stage_chunk() {
+            Err(error) if !matches!(error, GpuError::DeviceLost) => error,
+            result => return result,
+        };
+        let shortage = matches!(error, GpuError::OutOfMemory | GpuError::Timeout);
+        for backing in members {
+            if backing.is_destroyed() {
+                continue;
+            }
+            backing.count_upload_failure(&error);
+            if shortage {
+                self.refused.push(backing);
+            }
+        }
+        Ok((0, 0, 0))
+    }
+
+    fn stage_chunk(&mut self) -> GpuResult<(u64, u64, u64)> {
         let entries = std::mem::take(&mut self.entries);
         let chunk_total = std::mem::take(&mut self.chunk_bytes);
         let live_entries: Vec<(PreparedTextureUpload, u64)> = entries
