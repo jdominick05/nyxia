@@ -1588,6 +1588,9 @@ pub(super) struct Recording {
     pub(super) compute_root: PhaseRootState,
     pub(super) graphics_root: PhaseRootState,
     pub(super) compute_pso: Option<Arc<OwnedComputePipeline>>,
+    /// Monotonic template identity of `compute_pso`, used to clear `pipeline_wait::stale` once a
+    /// dispatch of this pipeline actually records on the host.
+    pub(super) compute_pso_template_id: Option<u64>,
     /// Workgroup dimensions (`LocalSize` / resolved `LocalSizeId`) of `compute_pso`, or `[1, 1, 1]`.
     pub(super) compute_workgroup_size: [u32; 3],
     /// Whether `compute_pso`'s `"main"` entry converts unrooted addresses to `PhysicalStorageBuffer`.

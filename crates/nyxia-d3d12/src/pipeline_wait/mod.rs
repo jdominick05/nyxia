@@ -52,9 +52,29 @@ pub(crate) use jobs::{Request, start};
 #[cfg(test)]
 pub(crate) use stale::clear_all as clear_stale_for_test;
 pub(crate) use stale::{
-    Writes, any as anything_stale, compiled as stale_compiled, mark as mark_stale,
+    Writes, any as anything_stale, begin_wait, compiled as stale_compiled, mark as mark_stale,
+    ran as stale_ran,
 };
 pub(crate) use templates::{compute, mesh, variant, variant_owned};
+
+/// Monotonic template identity counter shared across graphics, mesh, and compute templates so
+/// `JOBS` and `STALE` keys are never reused after a template is dropped.
+static NEXT_TEMPLATE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Allocate a unique non-zero template identity (`Relaxed`: single atomic modification order).
+pub(crate) fn next_template_id() -> u64 {
+    NEXT_TEMPLATE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Exhaust the current test present interval's wait budget so bounded waits time out immediately
+/// without sleeping for real time.
+#[cfg(test)]
+pub(crate) fn exhaust_budget_for_test(presents: u64) {
+    budget::BUDGET
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .exhaust_for_test(presents);
+}
 
 /// What a pipeline that is not ready yet is refused with, and named by in the skip log.
 pub(crate) const COMPILING: GpuError = GpuError::Unsupported("compiling");
@@ -223,8 +243,8 @@ static COUNTERS: Counters = Counters {
 /// list only skipped stale `ExecuteIndirect` calls and has no skip-ledger rows.
 static ANY_GAP: AtomicBool = AtomicBool::new(false);
 
-/// Bumped (`Release`) when any `SessionHostGpu` is revoked so queued heavy compile workers wake
-/// up, check whether their own host is revoked, and cancel without blocking shutdown.
+/// Bumped (`AcqRel`) when any `SessionHostGpu` is revoked so queued compile workers wake up,
+/// check whether their own host is revoked, and cancel without blocking shutdown.
 static SESSION_REVOKES: AtomicU64 = AtomicU64::new(0);
 
 /// Whether any work in this process was left out because a pipeline was compiling or stale.
@@ -240,7 +260,7 @@ pub(crate) fn mark_any_gap() {
 /// A `SessionHostGpu` was revoked: wake queued large compiles so any belonging to the revoked
 /// session cancel promptly and release their template/host/reaper references.
 pub(crate) fn note_session_revoked() {
-    SESSION_REVOKES.fetch_add(1, Ordering::Release);
+    SESSION_REVOKES.fetch_add(1, Ordering::AcqRel);
     admission::wake();
 }
 
@@ -250,7 +270,7 @@ pub(super) fn session_revokes() -> u64 {
 
 /// Cancel queued compiles for `device`, wait for its running compiles to finish and release
 /// their handles, and drop any stale-output entries recorded for `device`.
-pub(crate) fn drain(device: usize) {
+pub(crate) fn drain(device: u64) {
     jobs::drain(device);
     stale::clear_device(device);
 }

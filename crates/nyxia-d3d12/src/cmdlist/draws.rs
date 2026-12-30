@@ -425,6 +425,21 @@ pub(super) fn expand_quadlist_indices(
     }
     Some(out)
 }
+fn skip_unavailable_graphics_draw(
+    rec: &mut super::recording::Recording,
+    state: &CommandListState,
+    op: &'static str,
+    call: SkippedCall,
+    info: crate::pipeline::UnavailablePsoInfo,
+) {
+    crate::trace::record_unavailable_pso_draw_skipped();
+    crate::trace::trace_unavailable_pso_skipped(op, info.ordinal, info.stage, info.reason);
+    rec.note_skip(state, false, call, info);
+    if crate::frame_inspect::is_capturing() {
+        rec.record_frame_inspect_skip("unavailable_pso_draws", info.ordinal, info.reason);
+    }
+}
+
 nyxia_guest_fn! {
 pub(super) unsafe extern "win64" fn cmd_draw_instanced(
     this: *mut c_void,
@@ -452,15 +467,16 @@ pub(super) unsafe extern "win64" fn cmd_draw_instanced(
         return;
     }
     if let Some(info) = rec.unavailable_graphics_pso {
-        crate::trace::record_unavailable_pso_draw_skipped();
-        crate::trace::trace_unavailable_pso_skipped("draw", info.ordinal, info.stage, info.reason);
-        rec.note_skip(&obj.state, false, SkippedCall::Draw {
- vertices: vertex_count_per_instance,
- instances: instance_count,
- }, info);
-        if crate::frame_inspect::is_capturing() {
-            rec.record_frame_inspect_skip("unavailable_pso_draws", info.ordinal, info.reason);
-        }
+        skip_unavailable_graphics_draw(
+            &mut rec,
+            &obj.state,
+            "draw",
+            SkippedCall::Draw {
+                vertices: vertex_count_per_instance,
+                instances: instance_count,
+            },
+            info,
+        );
         return;
     }
     if rec.graphics_pso.is_none() {
@@ -527,8 +543,21 @@ pub(super) unsafe extern "win64" fn cmd_draw_instanced(
         return;
     }
     let Some(cmd) = rec.ensure_pass_open(&*obj.state.host) else {
-        crate::trace::record_draw_call_rejected();
-        crate::trace::trace_cmdlist_draw_rejected("DrawInstanced", "ensure_pass_open_failed");
+        if let Some(info) = rec.unavailable_graphics_pso {
+            skip_unavailable_graphics_draw(
+                &mut rec,
+                &obj.state,
+                "draw",
+                SkippedCall::Draw {
+                    vertices: vertex_count_per_instance,
+                    instances: instance_count,
+                },
+                info,
+            );
+        } else {
+            crate::trace::record_draw_call_rejected();
+            crate::trace::trace_cmdlist_draw_rejected("DrawInstanced", "ensure_pass_open_failed");
+        }
         return;
     };
     if let Err(reason) =
@@ -649,20 +678,16 @@ pub(super) unsafe extern "win64" fn cmd_draw_indexed_instanced(
         return;
     }
     if let Some(info) = rec.unavailable_graphics_pso {
-        crate::trace::record_unavailable_pso_draw_skipped();
-        crate::trace::trace_unavailable_pso_skipped(
+        skip_unavailable_graphics_draw(
+            &mut rec,
+            &obj.state,
             "draw_indexed",
-            info.ordinal,
-            info.stage,
-            info.reason,
+            SkippedCall::DrawIndexed {
+                indices: index_count_per_instance,
+                instances: instance_count,
+            },
+            info,
         );
-        rec.note_skip(&obj.state, false, SkippedCall::DrawIndexed {
- indices: index_count_per_instance,
- instances: instance_count,
- }, info);
-        if crate::frame_inspect::is_capturing() {
-            rec.record_frame_inspect_skip("unavailable_pso_draws", info.ordinal, info.reason);
-        }
         return;
     }
     if rec.graphics_pso.is_none() {
@@ -729,11 +754,24 @@ pub(super) unsafe extern "win64" fn cmd_draw_indexed_instanced(
         return;
     }
     let Some(cmd) = rec.ensure_pass_open(&*obj.state.host) else {
-        crate::trace::record_draw_call_rejected();
-        crate::trace::trace_cmdlist_draw_rejected(
-            "DrawIndexedInstanced",
-            "ensure_pass_open_failed",
-        );
+        if let Some(info) = rec.unavailable_graphics_pso {
+            skip_unavailable_graphics_draw(
+                &mut rec,
+                &obj.state,
+                "draw_indexed",
+                SkippedCall::DrawIndexed {
+                    indices: index_count_per_instance,
+                    instances: instance_count,
+                },
+                info,
+            );
+        } else {
+            crate::trace::record_draw_call_rejected();
+            crate::trace::trace_cmdlist_draw_rejected(
+                "DrawIndexedInstanced",
+                "ensure_pass_open_failed",
+            );
+        }
         return;
     };
     if let Err(reason) =
@@ -881,7 +919,7 @@ pub(super) unsafe fn cmd_dispatch_inner(
         crate::trace::trace_cmdlist_dispatch_rejected("null_this");
         return;
     };
-    super::recording::wait_for_compute(this, obj);
+    let _ = super::recording::wait_for_compute(this, obj);
     let mut rec = obj
         .state
         .recording
@@ -1076,6 +1114,9 @@ pub(super) unsafe fn cmd_dispatch_inner(
     }
     match &r {
         Ok(()) => {
+            if let Some(id) = rec.compute_pso_template_id {
+                crate::pipeline_wait::stale_ran(id);
+            }
             let active_sa = obj.state.shadow_arena().map(Arc::as_ref);
             pending_written.commit(&mut rec, active_sa);
             if shadow_mode && (rec.compute_pso_uses_va_translated_bda || admitted_via_shadow) {
@@ -1454,6 +1495,7 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             }
             tmpl.note_bound();
             rec.unavailable_compute_pso = None;
+            rec.compute_pso_template_id = Some(tmpl.id());
             // Resolved (translated) metadata is bound together with the host pipeline: a deferred
             // compute PSO's workgroup size and BDA/PSB guard flags come from its single-flight
             // translation, which completed before `prepared_compute` could succeed, never from

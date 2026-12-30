@@ -143,7 +143,7 @@ struct Held {
     ran: Arc<AtomicUsize>,
 }
 
-fn held_job(key: usize, device: usize, heavy: bool) -> (Arc<jobs::Job>, Held) {
+fn held_job(key: u64, device: u64, heavy: bool) -> (Arc<jobs::Job>, Held) {
     let (enter, entered) = channel();
     let (release, gate) = channel::<()>();
     let ran = Arc::new(AtomicUsize::new(0));
@@ -307,9 +307,16 @@ fn closing_a_device_waits_for_its_running_compiles_and_clears_its_stale_entries(
 #[test]
 fn panicking_heavy_compile_unblocks_waiters_and_releases_admission_slot() {
     let _guard = lock();
+    // Fill 3 of the 4 test-cap heavy slots so a leaked slot on unwind blocks the 5th job.
+    let mut blockers = Vec::new();
+    for i in 0..3 {
+        let (job, held) = held_job(0x3100 + i, 6, true);
+        held.entered.recv_timeout(SOON).expect("blocker entered");
+        blockers.push((job, held));
+    }
     let panicking = jobs::start(
         Request {
-            key: (0x3101, None),
+            key: (0x3104, None),
             device: 6,
             stage: "graphics",
             digest: [2; 32],
@@ -327,10 +334,16 @@ fn panicking_heavy_compile_unblocks_waiters_and_releases_admission_slot() {
             "pipeline materialization panicked"
         )))
     );
-    // Admission slot was released on unwind: a follow-up heavy compile runs immediately.
-    let (next, held) = held_job(0x3102, 6, true);
-    held.entered.recv_timeout(SOON).expect("next heavy ran");
+    // Admission slot was released on unwind: the 5th heavy compile enters while all 3 blockers
+    // still hold their slots.
+    let (next, held) = held_job(0x3105, 6, true);
+    held.entered
+        .recv_timeout(SOON)
+        .expect("next heavy ran while 3 slots were still held");
     held.release.send(()).unwrap();
+    for (_, blocker) in &blockers {
+        blocker.release.send(()).unwrap();
+    }
     drain(6);
     assert_eq!(next.result(), Some(Ok(())));
 }
@@ -401,12 +414,10 @@ fn session_revoke_cancels_queued_heavy_job_without_running_compile() {
     // Revoke session 9 while device 8's blockers still hold every heavy slot.
     revoked.store(true, Ordering::Release);
     note_session_revoked();
-    let deadline = Instant::now() + SOON;
-    while queued.result().is_none() {
-        assert!(Instant::now() < deadline, "queued job did not cancel");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert_eq!(queued.result(), Some(Err(GpuError::DeviceLost)));
+    let result = queued
+        .wait_done_timeout(SOON)
+        .expect("queued job did not cancel");
+    assert_eq!(result, Err(GpuError::DeviceLost));
     assert_eq!(ran.load(Ordering::SeqCst), 0, "compile must not have run");
     assert!(
         dropped_capture.load(Ordering::Acquire),
@@ -418,6 +429,81 @@ fn session_revoke_cancels_queued_heavy_job_without_running_compile() {
     }
     drain(8);
     drain(9);
+}
+
+#[test]
+fn session_revoked_before_worker_starts_cancels_queued_heavy_and_light_jobs() {
+    let _guard = lock();
+    // Fill all 4 test-cap heavy slots so the heavy job queues in `admission::enter`.
+    let mut blockers = Vec::new();
+    for i in 0..4 {
+        let (job, held) = held_job(0x3400 + i, 12, true);
+        held.entered.recv_timeout(SOON).expect("blocker entered");
+        blockers.push((job, held));
+    }
+
+    // Revoke BEFORE spawning the workers, reproducing the race where `note_session_revoked()`
+    // runs before `Job::run` starts executing on its worker thread.
+    let revoked = Arc::new(AtomicBool::new(true));
+    note_session_revoked();
+
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let spawn = |key: u64, heavy: bool| {
+        let check = Arc::clone(&revoked);
+        let ran = Arc::new(AtomicUsize::new(0));
+        let ran_bg = Arc::clone(&ran);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let capture = DropFlag(Arc::clone(&dropped));
+        let job = jobs::start_with_revoke_check(
+            Request {
+                key: (key, None),
+                device: 13,
+                stage: "compute",
+                digest: [4; 32],
+                heavy,
+            },
+            move || -> GpuResult<()> {
+                let _keep = capture;
+                ran_bg.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            Some(Box::new(move || check.load(Ordering::Acquire))),
+        )
+        .expect("compile thread");
+        (job, ran, dropped)
+    };
+
+    let (heavy_job, heavy_ran, heavy_dropped) = spawn(0x3410, true);
+    let (light_job, light_ran, light_dropped) = spawn(0x3411, false);
+
+    assert_eq!(
+        heavy_job
+            .wait_done_timeout(SOON)
+            .expect("pre-revoked heavy job did not cancel"),
+        Err(GpuError::DeviceLost)
+    );
+    assert_eq!(
+        light_job
+            .wait_done_timeout(SOON)
+            .expect("pre-revoked light job did not cancel"),
+        Err(GpuError::DeviceLost)
+    );
+    assert_eq!(heavy_ran.load(Ordering::SeqCst), 0);
+    assert_eq!(light_ran.load(Ordering::SeqCst), 0);
+    assert!(heavy_dropped.load(Ordering::Acquire));
+    assert!(light_dropped.load(Ordering::Acquire));
+
+    for (_, held) in &blockers {
+        held.release.send(()).unwrap();
+    }
+    drain(12);
+    drain(13);
 }
 
 fn writes(ranges: &[(u64, u64)]) -> Writes {
@@ -466,5 +552,49 @@ fn unknown_writes_block_every_read_and_are_forgotten_in_time() {
     // A pipeline that cannot be made is left out for good and blocks nothing, as ever.
     stale::mark(0x13, 11, &unknown);
     stale::compiled(0x13, false);
+    assert!(!stale::any());
+}
+
+#[test]
+fn stale_wait_guard_cleans_up_without_leaving_out_and_preserves_left_out_entries() {
+    let _guard = lock();
+    stale::clear_all();
+    let unknown = Writes {
+        ranges: Vec::new(),
+        unknown: true,
+    };
+
+    // Empty writes take no entry.
+    assert!(stale::begin_wait(0x20, 20, &Writes::default()).is_none());
+    assert!(!stale::any());
+
+    // Two waiters in `Waiting`: `compiled(true)` while waiting leaves cleanup to `WaitGuard::drop`,
+    // and the entry is removed once the last waiter leaves without leaving out work.
+    let g1 = stale::begin_wait(0x21, 20, &unknown).expect("first wait guard");
+    let g2 = stale::begin_wait(0x21, 20, &unknown).expect("second wait guard");
+    assert!(stale::blocks(0x1000, 4, 0));
+    stale::compiled(0x21, true);
+    drop(g1);
+    assert!(stale::any(), "second waiter is still active");
+    drop(g2);
+    assert!(!stale::any(), "no dispatch was left out");
+
+    // Promoting `Waiting -> Compiling` via `mark` survives `WaitGuard::drop`, then `compiled(true)`
+    // moves to `Compiled` and expires after `UNKNOWN_KEPT_PRESENTS`.
+    let g3 = stale::begin_wait(0x22, 20, &unknown).expect("wait guard");
+    stale::mark(0x22, 20, &unknown);
+    drop(g3);
+    assert!(stale::blocks(0x1000, 4, 100));
+    stale::compiled(0x22, true);
+    assert!(stale::blocks(0x1000, 4, 100));
+    assert!(stale::blocks(0x1000, 4, 100 + UNKNOWN_KEPT_PRESENTS - 1));
+    assert!(!stale::blocks(0x1000, 4, 100 + UNKNOWN_KEPT_PRESENTS));
+    assert!(!stale::any());
+
+    // A failed compile removes a `Waiting` entry immediately; dropping the guard afterwards is safe.
+    let g4 = stale::begin_wait(0x23, 20, &writes(&[(0x2000, 0x40)])).expect("wait guard");
+    stale::compiled(0x23, false);
+    assert!(!stale::any());
+    drop(g4);
     assert!(!stale::any());
 }

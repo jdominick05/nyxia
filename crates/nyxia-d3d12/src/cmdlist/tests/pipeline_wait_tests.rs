@@ -2,6 +2,7 @@
 
 use super::*;
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Mutex, MutexGuard};
@@ -10,15 +11,21 @@ use std::time::{Duration, Instant};
 use gantry_host_api::descriptor::{BufferView, DescriptorHeapDesc};
 use gantry_host_api::pipeline::{RootParameter, RootSignatureDesc, TableRange};
 
-use super::indirect_tests::{IndirectRecordingHost, arg_simple, make_buffer_res, make_cmdsig};
+use super::indirect_tests::{
+    IndirectRecordingHost, RecordedIndirectCall, arg_simple, make_buffer_res, make_cmdsig,
+};
+use super::recording::{GuestExtentBindMeta, ReplayOp};
+use crate::cmdlist::draws::{
+    cmd_draw_indexed_instanced, cmd_ia_set_primitive_topology, cmd_rs_set_viewports,
+};
 use crate::cmdlist::roots::{
     cmd_set_compute_root_32bit_constants, cmd_set_compute_root_constant_buffer_view,
-    cmd_set_descriptor_heaps,
+    cmd_set_compute_root_unordered_access_view, cmd_set_descriptor_heaps,
 };
 use crate::device::{DeviceOrigin, create_device, create_device_with_callbacks_and_origin};
 use crate::heap::{
-    DESCRIPTOR_HANDLE_INCREMENT, HeapCpuBacking, OwnedHeapBacking, encode_gpu_handle,
-    new_descriptor_heap, try_alloc_descriptor_heap_storage,
+    BufferViewMeta, DESCRIPTOR_HANDLE_INCREMENT, HeapCpuBacking, OwnedHeapBacking,
+    encode_gpu_handle, new_descriptor_heap, try_alloc_descriptor_heap_storage,
 };
 use crate::pipeline::{
     ComputePipelineTemplate, ComputeSpirvMeta, PipelineKind,
@@ -31,9 +38,10 @@ use crate::queue::new_command_queue_for_origin_with_descriptors;
 use crate::resource::{ID3D12Resource, UploadTracker};
 use crate::root_sig::{RootParamMeta, new_root_signature};
 use crate::types::{
-    D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC,
-    D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
-    D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, D3D12_INDIRECT_ARGUMENT_TYPE_XBOX_EXT_105,
+    D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, D3D12_COMMAND_LIST_TYPE_COMPUTE,
+    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_DESCRIPTOR_HEAP_DESC,
+    D3D12_DESCRIPTOR_HEAP_FLAG_NONE, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+    D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, D3D12_INDIRECT_ARGUMENT_TYPE_XBOX_EXT_105, D3D12_VIEWPORT,
 };
 
 const CEILING: Duration = Duration::from_secs(2);
@@ -57,6 +65,22 @@ impl Limited {
         TEST_PRESENTED.set(Some(Instant::now()));
         Self(guard)
     }
+
+    /// Bounded waits time out immediately (zero real-time wait).
+    fn instant(presents: u64) -> Self {
+        let guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        pipeline_wait::clear_stale_for_test();
+        pipeline_wait::exhaust_budget_for_test(presents);
+        TEST_INTERVAL.set(Some(Interval {
+            limit: Duration::ZERO,
+            ceiling: Duration::ZERO,
+            heavy_bytes: 0,
+            presents,
+            since_present: Duration::ZERO,
+        }));
+        TEST_PRESENTED.set(Some(Instant::now()));
+        Self(guard)
+    }
 }
 
 impl Drop for Limited {
@@ -69,7 +93,7 @@ impl Drop for Limited {
 
 /// Start the compile the template's bind will find, held until the sender is used.
 fn hold(
-    key: (usize, Option<PrimitiveTopology>),
+    key: (u64, Option<PrimitiveTopology>),
     compile: impl FnOnce() + Send + 'static,
 ) -> Sender<()> {
     hold_result(key, move || {
@@ -79,7 +103,7 @@ fn hold(
 }
 
 fn hold_result(
-    key: (usize, Option<PrimitiveTopology>),
+    key: (u64, Option<PrimitiveTopology>),
     compile: impl FnOnce() -> GpuResult<()> + Send + 'static,
 ) -> Sender<()> {
     let (release, held) = channel::<()>();
@@ -130,7 +154,7 @@ fn held_compute(
     let template = Arc::clone(template);
     let (job_template, job_host) = (Arc::clone(&template), Arc::clone(host));
     let reaper = Arc::new(DeferredHostHandleReaper::new_detached());
-    let release = hold((Arc::as_ptr(&template) as usize, None), move || {
+    let release = hold((template.id(), None), move || {
         job_template
             .get_or_create_owned(&job_host, &reaper)
             .map(drop)
@@ -327,6 +351,7 @@ fn an_xbox_ext_indirect_dispatch_waits_for_its_pipeline_too() {
     );
     let (pso, template, release) = held_compute(&host, 80);
     let list = new_origin_test_list(&host, D3D12_COMMAND_LIST_TYPE_COMPUTE, true);
+    let left_out_before = pipeline_wait::pipeline_wait_snapshot().indirect_left_out;
     // SAFETY: a live list, pipeline, signature and buffer.
     unsafe {
         cmd_set_pipeline_state(list.as_void_ptr(), pso.as_void_ptr());
@@ -342,12 +367,30 @@ fn an_xbox_ext_indirect_dispatch_waits_for_its_pipeline_too() {
     }
     assert_eq!(compute_reason(&list), Some(WRITES_UNKNOWN), "waited for");
     assert!(pipeline_wait::anything_stale(), "and its outputs noted");
+    assert_eq!(
+        pipeline_wait::pipeline_wait_snapshot().indirect_left_out,
+        left_out_before,
+        "compiling indirect dispatch skips via skip_ledger, not stale_arguments"
+    );
+    {
+        let rec = list.state.recording.lock().unwrap();
+        assert!(rec.skips.gap);
+        assert_eq!(rec.skips.pending.iter().map(|&(_, c, _)| c).sum::<u64>(), 1);
+    }
 
     release.send(()).unwrap();
     until(|| template.is_materialized());
     // SAFETY: as above.
     unsafe {
         cmd_set_pipeline_state(list.as_void_ptr(), pso.as_void_ptr());
+    }
+    assert!(
+        pipeline_wait::anything_stale(),
+        "rebinding without dispatching keeps outputs stale"
+    );
+    // SAFETY: as above.
+    unsafe {
+        super::draws::cmd_dispatch(list.as_void_ptr(), 1, 1, 1);
         assert_eq!(cmd_close(list.as_void_ptr()), S_OK);
     }
     assert!(!pipeline_wait::anything_stale());
@@ -366,10 +409,7 @@ fn a_draw_is_left_out_while_its_graphics_pipeline_compiles() {
     let (job_template, job_host) = (Arc::clone(&template), Arc::clone(&host_dyn));
     let reaper = Arc::new(DeferredHostHandleReaper::new_detached());
     let release = hold(
-        (
-            Arc::as_ptr(&template) as usize,
-            Some(PrimitiveTopology::TriangleList),
-        ),
+        (template.id(), Some(PrimitiveTopology::TriangleList)),
         move || {
             job_template
                 .get_or_create_owned(&job_host, &reaper, PrimitiveTopology::TriangleList)
@@ -429,7 +469,7 @@ fn a_mesh_draw_is_left_out_while_its_pipeline_compiles() {
     let template = Arc::clone(template);
     let (job_template, job_host) = (Arc::clone(&template), Arc::clone(&host_dyn));
     let reaper = Arc::new(DeferredHostHandleReaper::new_detached());
-    let release = hold((Arc::as_ptr(&template) as usize, None), move || {
+    let release = hold((template.id(), None), move || {
         job_template
             .get_or_create_owned(&job_host, &reaper)
             .map(drop)
@@ -492,6 +532,18 @@ fn pending_compute_dispatch_flushes_all_roots_tables_and_copied_slots_under_part
     let cbv_a = host_dyn.buffer_address(buf_a).expect("addr a");
     let cbv_b = host_dyn.buffer_address(buf_b).expect("addr b");
 
+    let mut src_heap_desc = DescriptorHeapDesc::new(DescriptorKind::ShaderResourceView, 4);
+    src_heap_desc.shader_visible = false;
+    let src_host_heap = host_dyn
+        .create_descriptor_heap(&src_heap_desc)
+        .expect("src host descriptor heap");
+    host_dyn
+        .write_descriptors(
+            src_host_heap,
+            0,
+            &[Descriptor::Buffer(BufferView::raw(cbv_b, 256))],
+        )
+        .expect("write src slot 0");
     let (src_storage, _) = try_alloc_descriptor_heap_storage(4).expect("src storage");
     let src_heap = new_descriptor_heap(
         Arc::clone(&host_dyn),
@@ -502,7 +554,7 @@ fn pending_compute_dispatch_flushes_all_roots_tables_and_copied_slots_under_part
             flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
             node_mask: 0,
         },
-        None,
+        Some(src_host_heap),
         HeapCpuBacking::Owned(OwnedHeapBacking::Heap(src_storage)),
         vec![
             CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(cbv_b, 256))),
@@ -578,7 +630,7 @@ fn pending_compute_dispatch_flushes_all_roots_tables_and_copied_slots_under_part
 
     let (job_tmpl, job_host) = (Arc::clone(&pending_template), Arc::clone(&host_dyn));
     let reaper = Arc::new(DeferredHostHandleReaper::new_detached());
-    let release = hold((Arc::as_ptr(&pending_template) as usize, None), move || {
+    let release = hold((pending_template.id(), None), move || {
         job_tmpl
             .get_or_create_owned(&job_host, &reaper)
             .map(drop)
@@ -848,7 +900,7 @@ fn failed_pending_compute_compile_degrades_on_xbox_and_fails_close_on_windows() 
         };
         let done = Arc::new(AtomicBool::new(false));
         let done_bg = Arc::clone(&done);
-        let release = hold_result((Arc::as_ptr(template) as usize, None), move || {
+        let release = hold_result((template.id(), None), move || {
             done_bg.store(true, Ordering::Release);
             Err(GpuError::InvalidArgument("synthetic_compute_fail"))
         });
@@ -955,10 +1007,7 @@ fn submitted_list_with_gap_counts_first_and_replayed_submissions() {
     let (job_template, job_host) = (Arc::clone(&template), Arc::clone(&host_dyn));
     let reaper = Arc::new(DeferredHostHandleReaper::new_detached());
     let release = hold(
-        (
-            Arc::as_ptr(&template) as usize,
-            Some(PrimitiveTopology::TriangleList),
-        ),
+        (template.id(), Some(PrimitiveTopology::TriangleList)),
         move || {
             job_template
                 .get_or_create_owned(&job_host, &reaper, PrimitiveTopology::TriangleList)
@@ -1002,4 +1051,737 @@ fn submitted_list_with_gap_counts_first_and_replayed_submissions() {
 
     release.send(()).unwrap();
     until(|| template.is_settled(PrimitiveTopology::TriangleList));
+}
+
+#[test]
+fn table_writes_uses_guest_va_from_buffer_view_meta_not_host_bda() {
+    let _limited = Limited::instant(5_000_000);
+    let host: Arc<dyn HostGpu> = Arc::new(ReplayTestHost::new());
+    let dev = create_device(Arc::clone(&host));
+    let list = new_origin_test_list(&host, D3D12_COMMAND_LIST_TYPE_COMPUTE, true);
+    let uav_buf = BufferId::new(77_101, 0);
+    let unrelated_buf = BufferId::new(77_102, 0);
+    list.state.buffer_addrs.insert(0x7700_0000, 0x1000, uav_buf);
+    // An unrelated guest VA that happens to equal the descriptor's host BDA.
+    list.state
+        .buffer_addrs
+        .insert(0x8800_0000, 0x1000, unrelated_buf);
+
+    let host_heap = host
+        .create_descriptor_heap(&DescriptorHeapDesc::new(
+            DescriptorKind::ShaderResourceView,
+            8,
+        ))
+        .expect("host heap");
+    let (storage, _) = try_alloc_descriptor_heap_storage(8).expect("storage");
+    let mut slots = vec![CpuDescriptorSlot::Empty; 8];
+    slots[2] = CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(0x8800_0200, 0x100)));
+    let heap = new_descriptor_heap(
+        Arc::clone(&host),
+        Arc::clone(&dev.state.descriptors),
+        D3D12_DESCRIPTOR_HEAP_DESC {
+            ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            num_descriptors: 8,
+            flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            node_mask: 0,
+        },
+        Some(host_heap),
+        HeapCpuBacking::Owned(OwnedHeapBacking::Heap(storage)),
+        slots,
+    )
+    .expect("heap");
+    let make_meta = |guest_va: u64, guest_host_bda: u64, size: u64| BufferViewMeta {
+        slab_id: None,
+        slab_offset: 0,
+        size,
+        stride: 0,
+        format: None,
+        is_uav: true,
+        is_rtas: false,
+        guest_va,
+        guest_host_bda,
+        currently_shadow: false,
+    };
+    heap.state
+        .entry
+        .set_buffer_view_meta(2, Some(make_meta(0x7700_0200, 0x8800_0200, 0x100)));
+
+    let meta = ComputeSpirvMeta {
+        mutating_unknown_root: false,
+        ..ComputeSpirvMeta::default()
+    };
+    let mut rec = list.state.recording.lock().unwrap();
+    rec.compute_root.params = vec![RootParamMeta::Table {
+        shader_register: 0,
+        register_space: 0,
+        ranges: vec![TableRange::new(DescriptorKind::UnorderedAccessView, 2)],
+    }];
+    rec.compute_root
+        .unbound_tables
+        .insert(0, (Arc::clone(&heap.state.entry), 2));
+
+    // Must resolve `meta.guest_va` (0x7700_0200), not `view.address` (0x8800_0200).
+    assert_eq!(
+        rec.dispatch_writes(&list.state, Some(meta)),
+        Writes {
+            ranges: vec![(0x7700_0200, 0x100)],
+            unknown: false,
+        }
+    );
+
+    // Real VkHost case: host BDA is not in `buffer_addrs`, only `meta.guest_va` is.
+    heap.state.entry.slots.write().unwrap()[2] =
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(0x9999_0000, 0x80)));
+    heap.state
+        .entry
+        .set_buffer_view_meta(2, Some(make_meta(0x7700_0400, 0x9999_0000, 0x80)));
+    assert_eq!(
+        rec.dispatch_writes(&list.state, Some(meta)),
+        Writes {
+            ranges: vec![(0x7700_0400, 0x80)],
+            unknown: false,
+        }
+    );
+
+    // Missing `BufferViewMeta` or zero `guest_va` must mark writes unknown even when the host BDA
+    // happens to match a registered guest address.
+    heap.state.entry.slots.write().unwrap()[2] =
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(0x8800_0200, 0x100)));
+    heap.state.entry.set_buffer_view_meta(2, None);
+    assert!(rec.dispatch_writes(&list.state, Some(meta)).unknown);
+
+    heap.state
+        .entry
+        .set_buffer_view_meta(2, Some(make_meta(0, 0x8800_0200, 0x100)));
+    assert!(rec.dispatch_writes(&list.state, Some(meta)).unknown);
+
+    // Placed-buffer root UAV (`GuestExtentBindMeta { guest_va: 0, placed_rem_src: Some(..) }`)
+    // must fall through to `descriptor_guest_vas` instead of returning `0`.
+    rec.compute_root.unbound_tables.clear();
+    rec.compute_root.params = vec![RootParamMeta::Uav {
+        shader_register: 0,
+        register_space: 0,
+    }];
+    rec.compute_root.descriptors.insert(
+        0,
+        (
+            0x9999_0000,
+            0x200,
+            Some(uav_buf),
+            Some(GuestExtentBindMeta {
+                guest_va: 0,
+                placed_rem_src: Some((0x200, true)),
+            }),
+        ),
+    );
+    rec.compute_root.descriptor_guest_vas.insert(0, 0x7700_0500);
+    assert_eq!(
+        rec.dispatch_writes(&list.state, Some(meta)),
+        Writes {
+            ranges: vec![(0x7700_0500, 0x200)],
+            unknown: false,
+        }
+    );
+}
+
+#[test]
+fn compiling_compute_execute_indirect_records_skip_ledger_not_stale_arguments() {
+    let _limited = Limited::instant(5_100_000);
+    let host_impl = Arc::new(IndirectRecordingHost::new());
+    let host: Arc<dyn HostGpu> = Arc::clone(&host_impl) as Arc<dyn HostGpu>;
+    let device = create_device(Arc::clone(&host));
+    let tracker = UploadTracker::default();
+    let (gpu_args, _) =
+        make_buffer_res(&host, 64, MemoryClass::Device, true, 0x6900_0000, &tracker);
+    let dispatch_sig = make_cmdsig(
+        &device,
+        12,
+        &[arg_simple(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH)],
+        std::ptr::null_mut(),
+    );
+    let draw_sig = make_cmdsig(
+        &device,
+        16,
+        &[arg_simple(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW)],
+        std::ptr::null_mut(),
+    );
+
+    let (cs_pso, cs_template, cs_release) = held_compute(&host, 180);
+    let cs_list = new_origin_test_list(&host, D3D12_COMMAND_LIST_TYPE_COMPUTE, true);
+    let left_out_before = pipeline_wait::pipeline_wait_snapshot().indirect_left_out;
+    // SAFETY: live command list, pipeline, signature, and buffer.
+    unsafe {
+        cmd_set_pipeline_state(cs_list.as_void_ptr(), cs_pso.as_void_ptr());
+        ((*cs_list.vtbl).execute_indirect)(
+            cs_list.as_void_ptr(),
+            dispatch_sig,
+            1,
+            gpu_args.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        assert_eq!(cmd_close(cs_list.as_void_ptr()), S_OK);
+    }
+    assert_eq!(compute_reason(&cs_list), Some(WRITES_UNKNOWN));
+    assert!(pipeline_wait::anything_stale());
+    assert_eq!(
+        pipeline_wait::pipeline_wait_snapshot().indirect_left_out,
+        left_out_before,
+        "compiling compute ExecuteIndirect must not be dropped as stale_arguments"
+    );
+    {
+        let rec = cs_list.state.recording.lock().unwrap();
+        assert!(rec.skips.gap);
+        assert_eq!(
+            rec.skips.pending.iter().map(|&(_, c, _)| c).sum::<u64>(),
+            1,
+            "compiling compute ExecuteIndirect must record in skip_ledger"
+        );
+    }
+
+    // While compute outputs are stale, a compiling graphics ExecuteIndirect must also route
+    // through skip_ledger rather than stale_arguments.
+    let gfx_pso = deferred_graphics_pso(&host, empty_root_signature(&host), 181);
+    let PipelineKind::Graphics(gfx_template) = &gfx_pso.state.kind else {
+        panic!("graphics");
+    };
+    let gfx_template = Arc::clone(gfx_template);
+    let (job_gfx, job_host) = (Arc::clone(&gfx_template), Arc::clone(&host));
+    let reaper = Arc::new(DeferredHostHandleReaper::new_detached());
+    let gfx_release = hold(
+        (gfx_template.id(), Some(PrimitiveTopology::TriangleList)),
+        move || {
+            job_gfx
+                .get_or_create_owned(&job_host, &reaper, PrimitiveTopology::TriangleList)
+                .map(drop)
+                .expect("compiles");
+        },
+    );
+    let gfx_list = new_origin_test_list(&host, D3D12_COMMAND_LIST_TYPE_DIRECT, true);
+    // SAFETY: live command list, pipeline, signature, and buffer.
+    unsafe {
+        cmd_set_pipeline_state(gfx_list.as_void_ptr(), gfx_pso.as_void_ptr());
+        ((*gfx_list.vtbl).execute_indirect)(
+            gfx_list.as_void_ptr(),
+            draw_sig,
+            1,
+            gpu_args.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        assert_eq!(cmd_close(gfx_list.as_void_ptr()), S_OK);
+    }
+    assert_eq!(
+        pipeline_wait::pipeline_wait_snapshot().indirect_left_out,
+        left_out_before,
+        "compiling graphics ExecuteIndirect must not be dropped as stale_arguments"
+    );
+    {
+        let rec = gfx_list.state.recording.lock().unwrap();
+        assert!(rec.skips.gap);
+        assert_eq!(
+            rec.skips.pending.iter().map(|&(_, c, _)| c).sum::<u64>(),
+            1,
+            "compiling graphics ExecuteIndirect must record in skip_ledger"
+        );
+    }
+    assert!(
+        !host_impl.calls.lock().unwrap().iter().any(|c| matches!(
+            c,
+            RecordedIndirectCall::Draw(..)
+                | RecordedIndirectCall::DrawIndirect(..)
+                | RecordedIndirectCall::Dispatch(..)
+                | RecordedIndirectCall::DispatchIndirect(..)
+                | RecordedIndirectCall::DispatchIndirectEx(..)
+        )),
+        "no host draw or dispatch should have been recorded"
+    );
+
+    cs_release.send(()).unwrap();
+    gfx_release.send(()).unwrap();
+    until(|| cs_template.is_materialized());
+    until(|| gfx_template.is_settled(PrimitiveTopology::TriangleList));
+}
+
+#[test]
+fn templates_and_reapers_get_distinct_monotonic_ids_across_drops() {
+    let _limited = Limited::instant(5_200_000);
+    let host: Arc<dyn HostGpu> = Arc::new(ReplayTestHost::new());
+    let rs = empty_root_signature(&host);
+
+    let mut template_ids = HashSet::new();
+    let mut prev_template_id = 0u64;
+    let mut reaper_ids = HashSet::new();
+    let mut prev_reaper_id = 0u64;
+    for i in 0..64u32 {
+        let gfx = deferred_graphics_pso(&host, rs, i);
+        let PipelineKind::Graphics(g) = &gfx.state.kind else {
+            panic!("graphics");
+        };
+        assert!(g.id() > prev_template_id);
+        prev_template_id = g.id();
+        assert!(template_ids.insert(g.id()));
+        drop(gfx);
+
+        let mesh = deferred_mesh_pso(&host, rs, i);
+        let PipelineKind::Mesh(m) = &mesh.state.kind else {
+            panic!("mesh");
+        };
+        assert!(m.id() > prev_template_id);
+        prev_template_id = m.id();
+        assert!(template_ids.insert(m.id()));
+        drop(mesh);
+
+        let cs = deferred_compute_pso(&host, rs, i);
+        let PipelineKind::Compute(c) = &cs.state.kind else {
+            panic!("compute");
+        };
+        assert!(c.id() > prev_template_id);
+        prev_template_id = c.id();
+        assert!(template_ids.insert(c.id()));
+        drop(cs);
+
+        let reaper = DeferredHostHandleReaper::new_detached();
+        assert!(reaper.id() > prev_reaper_id);
+        prev_reaper_id = reaper.id();
+        assert!(reaper_ids.insert(reaper.id()));
+        drop(reaper);
+    }
+
+    // A newly allocated compute template after drop gets a new ID and cannot clear the dropped
+    // template's stale entry; draining the owning device reaper clears it.
+    let reaper = DeferredHostHandleReaper::new_detached();
+    let t1 = ComputePipelineTemplate::new(rs, Arc::new(vec![0x0723_0203, 901]), None, None, None);
+    let id1 = t1.id();
+    pipeline_wait::mark_stale(
+        id1,
+        reaper.id(),
+        &Writes {
+            ranges: vec![(0x5500_0000, 0x100)],
+            unknown: false,
+        },
+    );
+    drop(t1);
+
+    let t2 = ComputePipelineTemplate::new(rs, Arc::new(vec![0x0723_0203, 902]), None, None, None);
+    assert_ne!(t2.id(), id1);
+    pipeline_wait::stale_ran(t2.id());
+    assert!(pipeline_wait::reads_stale(0x5500_0000, 4));
+
+    pipeline_wait::drain(reaper.id());
+    assert!(!pipeline_wait::anything_stale());
+}
+
+#[test]
+fn wait_for_compute_on_finished_job_or_early_return_does_not_leak_stale_entry() {
+    let _limited = Limited::instant(5_300_000);
+    let host: Arc<dyn HostGpu> = Arc::new(ReplayTestHost::new());
+    let meta = ComputeSpirvMeta {
+        mutating_unknown_root: true,
+        ..ComputeSpirvMeta::default()
+    };
+    let held_with_meta = |marker: u32| {
+        let rs = empty_root_signature(&host);
+        let template = Arc::new(ComputePipelineTemplate::new_with_meta(
+            rs,
+            Arc::new(vec![0x0723_0203, marker]),
+            meta,
+        ));
+        let pso = new_compute_pipeline_with_shared_template(
+            Arc::clone(&host),
+            Arc::clone(&template),
+            Vec::new(),
+            meta,
+        );
+        let (job_tmpl, job_host) = (Arc::clone(&template), Arc::clone(&host));
+        let reaper = Arc::new(DeferredHostHandleReaper::new_detached());
+        let release = hold((template.id(), None), move || {
+            job_tmpl
+                .get_or_create_owned(&job_host, &reaper)
+                .map(drop)
+                .expect("compiles");
+        });
+        (pso, template, release)
+    };
+
+    // Case A: compile finishes `Ok(())` (so `Job::finish` already ran `stale::compiled`) before
+    // `wait_for_compute` runs. Calling `wait_for_compute` without dispatching must never insert a
+    // leaked `compiled: false` stale entry.
+    let (pso1, tmpl1, rel1) = held_with_meta(182);
+    let list1 = new_origin_test_list(&host, D3D12_COMMAND_LIST_TYPE_COMPUTE, true);
+    // SAFETY: live command list and pipeline.
+    unsafe { cmd_set_pipeline_state(list1.as_void_ptr(), pso1.as_void_ptr()) };
+    let job1 = Arc::clone(
+        &list1
+            .state
+            .recording
+            .lock()
+            .unwrap()
+            .skips
+            .pending_compute
+            .as_ref()
+            .expect("pending compute")
+            .job,
+    );
+    rel1.send(()).unwrap();
+    until(|| job1.result().is_some());
+    assert!(!pipeline_wait::anything_stale());
+    assert!(!super::recording::wait_for_compute(
+        list1.as_void_ptr(),
+        &list1
+    ));
+    assert!(
+        !pipeline_wait::anything_stale(),
+        "already-finished job must not leave a stale entry"
+    );
+    // SAFETY: live command list.
+    unsafe {
+        cmd_clear_state(list1.as_void_ptr(), std::ptr::null_mut());
+        assert_eq!(cmd_close(list1.as_void_ptr()), S_OK);
+    }
+    assert!(tmpl1.is_materialized());
+
+    // Case B: `wait_for_compute` starts while compiling (`Phase::Waiting`), `ClearState` runs
+    // concurrently so `same_pending` is false when the compile finishes `Ok(())`; `WaitGuard`
+    // must remove the `Waiting` entry on exit.
+    let (pso2, tmpl2, rel2) = held_with_meta(183);
+    let list2 = new_origin_test_list(&host, D3D12_COMMAND_LIST_TYPE_COMPUTE, true);
+    // SAFETY: live command list and pipeline.
+    unsafe { cmd_set_pipeline_state(list2.as_void_ptr(), pso2.as_void_ptr()) };
+    assert!(!pipeline_wait::anything_stale());
+    let list2_addr = list2.as_void_ptr() as usize;
+    let waiter_result = std::thread::scope(|scope| {
+        let waiter = scope.spawn(move || {
+            struct ResetThreadLocal;
+            impl Drop for ResetThreadLocal {
+                fn drop(&mut self) {
+                    TEST_PRESENTED.set(None);
+                    TEST_INTERVAL.set(None);
+                }
+            }
+            let _reset = ResetThreadLocal;
+            TEST_INTERVAL.set(Some(Interval {
+                limit: Duration::ZERO,
+                ceiling: Duration::from_secs(20),
+                heavy_bytes: 0,
+                presents: 5_300_000,
+                since_present: Duration::ZERO,
+            }));
+            TEST_PRESENTED.set(Some(Instant::now()));
+            let ptr = list2_addr as *mut c_void;
+            // SAFETY: `list2` stays alive for the full duration of this scope.
+            let obj = unsafe { ID3D12GraphicsCommandList::from_raw(ptr) }.expect("live list");
+            super::recording::wait_for_compute(ptr, obj)
+        });
+        until(pipeline_wait::anything_stale);
+        // SAFETY: live command list.
+        unsafe { cmd_clear_state(list2.as_void_ptr(), std::ptr::null_mut()) };
+        rel2.send(()).unwrap();
+        waiter.join().unwrap()
+    });
+    assert!(!waiter_result);
+    assert!(
+        !pipeline_wait::anything_stale(),
+        "WaitGuard must clear Waiting entry when wait ends without leaving out work"
+    );
+    until(|| tmpl2.is_materialized());
+    // SAFETY: live command list.
+    unsafe { assert_eq!(cmd_close(list2.as_void_ptr()), S_OK) };
+}
+
+#[test]
+fn topology_override_draw_past_limit_skips_in_ledger_and_opens_no_empty_pass() {
+    let _limited = Limited::instant(5_400_000);
+    let host_impl = Arc::new(IndirectRecordingHost::new());
+    let host: Arc<dyn HostGpu> = Arc::clone(&host_impl) as Arc<dyn HostGpu>;
+    let device = create_device(Arc::clone(&host));
+    let tracker = UploadTracker::default();
+    let (upload_args, _) =
+        make_buffer_res(&host, 64, MemoryClass::Upload, true, 0x6A00_0000, &tracker);
+    let draw_sig = make_cmdsig(
+        &device,
+        16,
+        &[arg_simple(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW)],
+        std::ptr::null_mut(),
+    );
+    let rs = empty_root_signature(&host);
+    let pso = deferred_graphics_pso(&host, rs, 185);
+    let PipelineKind::Graphics(gfx_template) = &pso.state.kind else {
+        panic!("graphics");
+    };
+    let gfx_template = Arc::clone(gfx_template);
+    let cs_pso = deferred_compute_pso(&host, rs, 186);
+    let PipelineKind::Compute(cs_template) = &cs_pso.state.kind else {
+        panic!("compute");
+    };
+    let cs_template = Arc::clone(cs_template);
+
+    // Pre-compile base `TriangleList` and the compute pipeline so only the `TriangleStrip`
+    // topology-override variant is compiling.
+    let precompile_reaper = Arc::new(DeferredHostHandleReaper::new_detached());
+    gfx_template
+        .get_or_create_owned(&host, &precompile_reaper, PrimitiveTopology::TriangleList)
+        .expect("base graphics variant");
+    cs_template
+        .get_or_create_owned(&host, &precompile_reaper)
+        .expect("compute pipeline");
+
+    let (job_tmpl, job_host) = (Arc::clone(&gfx_template), Arc::clone(&host));
+    let job_reaper = Arc::new(DeferredHostHandleReaper::new_detached());
+    let release = hold(
+        (gfx_template.id(), Some(PrimitiveTopology::TriangleStrip)),
+        move || {
+            job_tmpl
+                .get_or_create_owned(&job_host, &job_reaper, PrimitiveTopology::TriangleStrip)
+                .map(drop)
+                .expect("override variant compiles");
+        },
+    );
+
+    let vp = D3D12_VIEWPORT {
+        top_left_x: 0.0,
+        top_left_y: 0.0,
+        width: 64.0,
+        height: 64.0,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    };
+    let setup_list = || {
+        let list = new_origin_test_list(&host, D3D12_COMMAND_LIST_TYPE_DIRECT, true);
+        let cp = list.as_void_ptr();
+        // SAFETY: live command list, viewport, and pipeline.
+        unsafe {
+            cmd_rs_set_viewports(cp, 1, &vp);
+            cmd_set_pipeline_state(cp, pso.as_void_ptr());
+            cmd_ia_set_primitive_topology(cp, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        }
+        list
+    };
+    let assert_skipped = |list: &ComPtr<ID3D12GraphicsCommandList>, label: &str| {
+        {
+            let rec = list.state.recording.lock().unwrap();
+            assert!(!rec.in_pass, "{label}: must not leave a render pass open");
+            assert!(
+                !rec.replay_ops
+                    .iter()
+                    .any(|op| matches!(op, ReplayOp::BeginRenderPass { .. })),
+                "{label}: must not open an empty render pass"
+            );
+            assert_eq!(
+                rec.unavailable_graphics_pso.map(|i| i.reason),
+                Some("compiling"),
+                "{label}: unavailable compiling reason"
+            );
+            assert!(rec.skips.gap, "{label}: gap flag");
+            assert_eq!(
+                rec.skips.pending.iter().map(|&(_, c, _)| c).sum::<u64>(),
+                1,
+                "{label}: skip_ledger must record the skipped draw"
+            );
+            assert!(rec.last_error.is_none(), "{label}: no Close error");
+        }
+        // SAFETY: live command list.
+        assert_eq!(unsafe { cmd_close(list.as_void_ptr()) }, S_OK, "{label}");
+    };
+
+    // 1. Open Graphics segment: DrawInstanced.
+    let list_draw = setup_list();
+    // SAFETY: live command list.
+    unsafe { super::draws::cmd_draw_instanced(list_draw.as_void_ptr(), 3, 1, 0, 0) };
+    assert_skipped(&list_draw, "open_seg_draw");
+
+    // 2. Open Graphics segment: DrawIndexedInstanced.
+    let list_indexed = setup_list();
+    // SAFETY: live command list.
+    unsafe { cmd_draw_indexed_instanced(list_indexed.as_void_ptr(), 3, 1, 0, 0, 0) };
+    assert_skipped(&list_indexed, "open_seg_draw_indexed");
+
+    // 3. Open Graphics segment: single-arg ExecuteIndirect(Draw).
+    let list_indirect = setup_list();
+    // SAFETY: live command list, signature, and buffer.
+    unsafe {
+        ((*list_indirect.vtbl).execute_indirect)(
+            list_indirect.as_void_ptr(),
+            draw_sig,
+            1,
+            upload_args.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+    }
+    assert_skipped(&list_indirect, "open_seg_indirect_draw");
+
+    // 4. Fresh Graphics segment after a Compute dispatch: ensure_segment_kind fails variant
+    // materialization and must not fall through to begin_render_pass with no pipeline bound.
+    let list_after_compute = setup_list();
+    let cp = list_after_compute.as_void_ptr();
+    // SAFETY: live command list and pipelines.
+    unsafe {
+        cmd_set_pipeline_state(cp, cs_pso.as_void_ptr());
+        super::draws::cmd_dispatch(cp, 1, 1, 1);
+        super::draws::cmd_draw_instanced(cp, 3, 1, 0, 0);
+    }
+    assert_skipped(&list_after_compute, "fresh_seg_after_compute_draw");
+
+    assert!(
+        !host_impl.calls.lock().unwrap().iter().any(|c| matches!(
+            c,
+            RecordedIndirectCall::Draw(..)
+                | RecordedIndirectCall::DrawIndexed(..)
+                | RecordedIndirectCall::DrawIndirect(..)
+        )),
+        "no host draw should have been emitted"
+    );
+
+    release.send(()).unwrap();
+    until(|| gfx_template.is_settled(PrimitiveTopology::TriangleStrip));
+}
+
+#[test]
+fn rebinding_compiled_compute_pso_without_dispatching_keeps_stale_until_dispatch() {
+    let _limited = Limited::instant(5_500_000);
+    let host_impl = Arc::new(IndirectRecordingHost::new());
+    let host: Arc<dyn HostGpu> = Arc::clone(&host_impl) as Arc<dyn HostGpu>;
+    let device = create_device(Arc::clone(&host));
+    let tracker = UploadTracker::default();
+    let (gpu_args, gpu_args_buf) =
+        make_buffer_res(&host, 256, MemoryClass::Device, true, 0x6B00_0000, &tracker);
+    let (cpu_args, _) =
+        make_buffer_res(&host, 64, MemoryClass::Upload, true, 0x6C00_0000, &tracker);
+    let sig = make_cmdsig(
+        &device,
+        12,
+        &[arg_simple(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH)],
+        std::ptr::null_mut(),
+    );
+
+    let rs_id = host
+        .create_root_signature(&RootSignatureDesc::new(&[RootParameter::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }]))
+        .expect("uav rs");
+    let params = vec![RootParamMeta::Uav {
+        shader_register: 0,
+        register_space: 0,
+    }];
+    let rs = new_root_signature(Arc::clone(&host), rs_id, params.clone(), Vec::new());
+    let writer_template = Arc::new(ComputePipelineTemplate::new_with_meta(
+        rs_id,
+        Arc::new(vec![0x0723_0203, 187]),
+        ComputeSpirvMeta::default(),
+    ));
+    let writer = new_compute_pipeline_with_shared_template(
+        Arc::clone(&host),
+        Arc::clone(&writer_template),
+        params,
+        ComputeSpirvMeta::default(),
+    );
+    let (job_tmpl, job_host) = (Arc::clone(&writer_template), Arc::clone(&host));
+    let reaper = Arc::new(DeferredHostHandleReaper::new_detached());
+    let release = hold((writer_template.id(), None), move || {
+        job_tmpl
+            .get_or_create_owned(&job_host, &reaper)
+            .map(drop)
+            .expect("compiles");
+    });
+
+    let list = new_origin_test_list(&host, D3D12_COMMAND_LIST_TYPE_COMPUTE, true);
+    list.state
+        .buffer_addrs
+        .insert(0x6B00_0000, 256, gpu_args_buf);
+    let cp = list.as_void_ptr();
+    let indirect_dispatches = || {
+        host_impl
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    RecordedIndirectCall::DispatchIndirect(..)
+                        | RecordedIndirectCall::DispatchIndirectEx(..)
+                )
+            })
+            .count()
+    };
+    let left_out = || pipeline_wait::pipeline_wait_snapshot().indirect_left_out;
+    let indirect = |args: &ComPtr<ID3D12Resource>| {
+        // SAFETY: live command list, signature, and buffer.
+        unsafe {
+            ((*list.vtbl).execute_indirect)(
+                cp,
+                sig,
+                1,
+                args.as_void_ptr(),
+                0,
+                std::ptr::null_mut(),
+                0,
+            );
+        }
+    };
+
+    // Left-out dispatch marks the known UAV range stale.
+    // SAFETY: live command list, root signature, and pipeline.
+    unsafe {
+        cmd_set_compute_root_signature(cp, rs.as_void_ptr());
+        cmd_set_compute_root_unordered_access_view(cp, 0, 0x6B00_0000);
+        cmd_set_pipeline_state(cp, writer.as_void_ptr());
+        super::draws::cmd_dispatch(cp, 1, 1, 1);
+    }
+    assert_eq!(compute_reason(&list), Some("compiling"));
+    assert!(pipeline_wait::reads_stale(0x6B00_0000, 12));
+
+    let job = Arc::clone(
+        &list
+            .state
+            .recording
+            .lock()
+            .unwrap()
+            .skips
+            .pending_compute
+            .as_ref()
+            .expect("pending compute")
+            .job,
+    );
+    release.send(()).unwrap();
+    until(|| writer_template.is_materialized() && job.result().is_some());
+
+    // Rebinding the compiled PSO WITHOUT dispatching must NOT clear its stale outputs.
+    // SAFETY: live command list and pipeline.
+    unsafe { cmd_set_pipeline_state(cp, writer.as_void_ptr()) };
+    assert!(pipeline_wait::anything_stale());
+    assert!(pipeline_wait::reads_stale(0x6B00_0000, 12));
+    let (before_calls, before_left) = (indirect_dispatches(), left_out());
+    indirect(&gpu_args);
+    assert_eq!(indirect_dispatches(), before_calls);
+    assert_eq!(left_out(), before_left + 1);
+
+    // Recording an actual Dispatch clears stale outputs and unblocks ExecuteIndirect.
+    // SAFETY: live command list.
+    unsafe { super::draws::cmd_dispatch(cp, 1, 1, 1) };
+    assert!(!pipeline_wait::anything_stale());
+    indirect(&gpu_args);
+    assert_eq!(indirect_dispatches(), before_calls + 1);
+    assert_eq!(left_out(), before_left + 1);
+
+    // Recording a single-arg ExecuteIndirect dispatch also clears stale outputs.
+    pipeline_wait::mark_stale(
+        writer_template.id(),
+        list.state.deferred_host_handle_reaper.id(),
+        &Writes {
+            ranges: vec![(0x6B00_0000, 256)],
+            unknown: false,
+        },
+    );
+    assert!(pipeline_wait::anything_stale());
+    indirect(&cpu_args);
+    assert_eq!(indirect_dispatches(), before_calls + 2);
+    assert!(!pipeline_wait::anything_stale());
+    // SAFETY: live command list.
+    assert_eq!(unsafe { cmd_close(cp) }, S_OK);
 }

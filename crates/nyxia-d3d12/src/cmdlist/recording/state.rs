@@ -885,6 +885,7 @@ impl Recording {
         } else {
             self.record_err_for("SetPipelineState", Err(err));
             self.compute_pso = None;
+            self.compute_pso_template_id = None;
             self.compute_workgroup_size = [1, 1, 1];
             self.compute_pso_uses_unrooted_bda = false;
             self.compute_pso_uses_va_translated_bda = false;
@@ -913,6 +914,7 @@ impl Recording {
             PsoTraceStage::Compute => {
                 self.unavailable_compute_pso = Some(info);
                 self.compute_pso = None;
+                self.compute_pso_template_id = None;
                 self.compute_workgroup_size = [1, 1, 1];
                 self.compute_pso_uses_unrooted_bda = false;
                 self.compute_pso_uses_va_translated_bda = false;
@@ -1243,6 +1245,7 @@ impl Recording {
         self.compute_root.clear_all();
         self.graphics_root.clear_all();
         self.compute_pso = None;
+        self.compute_pso_template_id = None;
         self.compute_workgroup_size = [1, 1, 1];
         self.compute_pso_uses_unrooted_bda = false;
         self.compute_pso_uses_va_translated_bda = false;
@@ -1313,9 +1316,14 @@ impl Recording {
         &mut self,
         host: &dyn HostGpu,
     ) -> Option<CommandListId> {
+        let had_graphics_pso = self.graphics_pso.is_some();
         let cmd = self.ensure_segment_kind(host, CommandListKind::Graphics)?;
-        if !self.ensure_graphics_variant(host, cmd) {
-            // Deferred materialization failed: fail closed, never draw with a stale pipeline.
+        if !self.ensure_graphics_variant(host, cmd)
+            || self.unavailable_graphics_pso.is_some()
+            || (had_graphics_pso && self.graphics_pso.is_none())
+        {
+            // Deferred materialization failed (inside `ensure_segment_kind` or above): fail
+            // closed before opening a render pass, never draw without or with a stale pipeline.
             return None;
         }
         if !self.in_pass {

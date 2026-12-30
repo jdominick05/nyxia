@@ -8,7 +8,7 @@ use gantry_host_api::pipeline::PrimitiveTopology;
 use gantry_host_api::{GpuError, GpuResult, GraphicsPipelineId, HostGpu};
 
 use super::jobs::{self, Job, Key, Request, Waited};
-use super::{COMPILING, Interval, interval, note_left_out, stale};
+use super::{COMPILING, Interval, interval, note_left_out};
 use crate::host_handle::{DeferredHostHandleReaper, OwnedComputePipeline, OwnedGraphicsPipeline};
 use crate::mesh_compute_templates::{ComputePipelineTemplate, MeshPipelineTemplate};
 use crate::pipeline::GraphicsPipelineTemplate;
@@ -22,8 +22,8 @@ fn request(
 ) -> Request {
     Request {
         key,
-        // One reaper a device.
-        device: Arc::as_ptr(reaper) as usize,
+        // One reaper a device; monotonic id is never reused after drop.
+        device: reaper.id(),
         stage,
         digest,
         heavy: u64::from(bytes) >= interval.heavy_bytes,
@@ -73,7 +73,7 @@ fn prepare_variant(
     let Some(interval) = interval() else {
         return Ok(());
     };
-    let key = (Arc::as_ptr(tmpl) as usize, Some(topology));
+    let key = (tmpl.id(), Some(topology));
     let request = request(&interval, key, "graphics", tmpl.size_and_digest(), reaper);
     let (tmpl, job_host, reaper) = (Arc::clone(tmpl), Arc::clone(host), Arc::clone(reaper));
     bounded(&interval, request, host, move || {
@@ -114,7 +114,7 @@ pub(crate) fn mesh(
     if !tmpl.is_settled()
         && let Some(interval) = interval()
     {
-        let key = (Arc::as_ptr(tmpl) as usize, None);
+        let key = (tmpl.id(), None);
         let request = request(&interval, key, "mesh", tmpl.size_and_digest(), reaper);
         let (job_tmpl, job_host, job_reaper) =
             (Arc::clone(tmpl), Arc::clone(host), Arc::clone(reaper));
@@ -134,7 +134,7 @@ pub(crate) fn compute(
     host: &Arc<dyn HostGpu>,
     reaper: &Arc<DeferredHostHandleReaper>,
 ) -> (GpuResult<Arc<OwnedComputePipeline>>, Option<Arc<Job>>) {
-    let pipeline = Arc::as_ptr(tmpl) as usize;
+    let pipeline = tmpl.id();
     if !tmpl.is_settled()
         && let Some(interval) = interval()
     {
@@ -164,9 +164,6 @@ pub(crate) fn compute(
             }
         }
     }
-    let prepared = tmpl.get_or_create_owned(host, reaper);
-    if prepared.is_ok() {
-        stale::ran(pipeline);
-    }
-    (prepared, None)
+    // Stale outputs clear only when a dispatch actually records on the host, not at bind.
+    (tmpl.get_or_create_owned(host, reaper), None)
 }

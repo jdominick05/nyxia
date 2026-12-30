@@ -274,6 +274,40 @@ fn apply_indirect_shadow_plans(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn skip_unavailable_graphics_indirect(
+    rec: &mut Recording,
+    obj: &ID3D12GraphicsCommandList,
+    terminal: IndirectArgumentDesc,
+    max_command_count: u32,
+    byte_stride: u32,
+    arg: &ResolvedIndirectBuffer<'_>,
+    has_count_buffer: bool,
+    info: crate::pipeline::UnavailablePsoInfo,
+) {
+    record_unavailable_pso_draw_skipped();
+    if terminal == IndirectArgumentDesc::DispatchMesh {
+        crate::trace::record_mesh_draw_skipped();
+    }
+    trace_unavailable_pso_skipped("indirect_draw", info.ordinal, info.stage, info.reason);
+    rec.note_skip(
+        &obj.state,
+        false,
+        SkippedCall::Indirect {
+            max_commands: max_command_count,
+            byte_stride,
+            buffer: arg.buf_id,
+            offset: arg.host_offset,
+            cpu_visible: arg.inner.memory_class.is_host_visible(),
+            count_buffer: has_count_buffer,
+        },
+        info,
+    );
+    if crate::frame_inspect::is_capturing() {
+        rec.record_frame_inspect_skip("unavailable_pso_draws", info.ordinal, info.reason);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn execute_single_arg_graphics(
     obj: &ID3D12GraphicsCommandList,
     terminal: IndirectArgumentDesc,
@@ -300,27 +334,16 @@ pub(super) fn execute_single_arg_graphics(
         return;
     }
     if let Some(info) = rec.unavailable_graphics_pso {
-        record_unavailable_pso_draw_skipped();
-        if terminal == IndirectArgumentDesc::DispatchMesh {
-            crate::trace::record_mesh_draw_skipped();
-        }
-        trace_unavailable_pso_skipped("indirect_draw", info.ordinal, info.stage, info.reason);
-        rec.note_skip(
-            &obj.state,
-            false,
-            SkippedCall::Indirect {
-                max_commands: max_command_count,
-                byte_stride,
-                buffer: arg.buf_id,
-                offset: arg.host_offset,
-                cpu_visible: arg.inner.memory_class.is_host_visible(),
-                count_buffer: count.is_some(),
-            },
+        skip_unavailable_graphics_indirect(
+            &mut rec,
+            obj,
+            terminal,
+            max_command_count,
+            byte_stride,
+            arg,
+            has_count_buffer,
             info,
         );
-        if crate::frame_inspect::is_capturing() {
-            rec.record_frame_inspect_skip("unavailable_pso_draws", info.ordinal, info.reason);
-        }
         return;
     }
     if rec.graphics_pso.is_none() {
@@ -550,15 +573,28 @@ pub(super) fn execute_single_arg_graphics(
         None
     };
     let Some(cmd) = rec.ensure_pass_open(host) else {
-        if terminal == IndirectArgumentDesc::DispatchMesh {
-            crate::trace::record_mesh_draw_skipped();
+        if let Some(info) = rec.unavailable_graphics_pso {
+            skip_unavailable_graphics_indirect(
+                &mut rec,
+                obj,
+                terminal,
+                max_command_count,
+                byte_stride,
+                arg,
+                has_count_buffer,
+                info,
+            );
+        } else {
+            if terminal == IndirectArgumentDesc::DispatchMesh {
+                crate::trace::record_mesh_draw_skipped();
+            }
+            reject_indirect(
+                action_kind,
+                "ensure_pass_open_failed",
+                max_command_count,
+                has_count_buffer,
+            );
         }
-        reject_indirect(
-            action_kind,
-            "ensure_pass_open_failed",
-            max_command_count,
-            has_count_buffer,
-        );
         return;
     };
     if let Err(reason) =
@@ -1020,6 +1056,9 @@ pub(super) fn execute_single_arg_dispatch(
         }
         match res {
             Ok(()) => {
+                if let Some(id) = rec.compute_pso_template_id {
+                    crate::pipeline_wait::stale_ran(id);
+                }
                 if let Some(pw) = pending_written.take() {
                     let active_sa = obj.state.shadow_arena().map(Arc::as_ref);
                     pw.commit(&mut rec, active_sa);
@@ -1113,6 +1152,9 @@ pub(super) fn execute_single_arg_dispatch(
 
     match res {
         Ok(()) => {
+            if let Some(id) = rec.compute_pso_template_id {
+                crate::pipeline_wait::stale_ran(id);
+            }
             if let Some(pw) = pending_written.take() {
                 let active_sa = obj.state.shadow_arena().map(Arc::as_ref);
                 pw.commit(&mut rec, active_sa);
@@ -1253,6 +1295,9 @@ pub(super) fn execute_single_arg_dispatch(
                 }
                 match entry_res {
                     Ok(()) => {
+                        if let Some(id) = rec.compute_pso_template_id {
+                            crate::pipeline_wait::stale_ran(id);
+                        }
                         if let Some(pw) = pending_written.take() {
                             let active_sa = obj.state.shadow_arena().map(Arc::as_ref);
                             pw.commit(&mut rec, active_sa);

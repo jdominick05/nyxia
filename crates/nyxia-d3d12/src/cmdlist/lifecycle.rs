@@ -443,6 +443,7 @@ fn new_command_list_with_vtbl_and_allocator(
         compute_root: PhaseRootState::default(),
         graphics_root: PhaseRootState::default(),
         compute_pso: None,
+        compute_pso_template_id: None,
         compute_workgroup_size: [1, 1, 1],
         compute_pso_uses_unrooted_bda: false,
         compute_pso_uses_va_translated_bda: false,

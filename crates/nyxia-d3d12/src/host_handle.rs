@@ -150,6 +150,12 @@ impl DrainedHostHandles {
     }
 }
 
+static NEXT_REAPER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_reaper_id() -> u64 {
+    NEXT_REAPER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Device-scoped deferral queue for host root signatures, compute/graphics
 /// pipelines, and descriptor heaps.
 ///
@@ -162,6 +168,7 @@ impl DrainedHostHandles {
 /// previously failed.
 #[derive(Debug)]
 pub struct DeferredHostHandleReaper {
+    id: u64,
     inner: Mutex<DeferredHostHandleReaperInner>,
 }
 
@@ -176,6 +183,7 @@ impl DeferredHostHandleReaper {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            id: next_reaper_id(),
             inner: Mutex::new(DeferredHostHandleReaperInner::default()),
         }
     }
@@ -185,11 +193,18 @@ impl DeferredHostHandleReaper {
     #[must_use]
     pub(crate) fn new_detached() -> Self {
         Self {
+            id: next_reaper_id(),
             inner: Mutex::new(DeferredHostHandleReaperInner {
                 closed: true,
                 ..DeferredHostHandleReaperInner::default()
             }),
         }
+    }
+
+    /// Unique monotonic identity for this reaper (never reused after drop).
+    #[must_use]
+    pub(crate) const fn id(&self) -> u64 {
+        self.id
     }
 
     /// Total number of retired handles awaiting quiescent destruction.

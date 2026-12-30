@@ -209,6 +209,8 @@ pub(crate) struct MeshPipelineState {
 /// before `resolve_flight` (retiring an augmented effective host `RootSignatureId`) and before
 /// the base `owned_root_signature`.
 pub struct MeshPipelineTemplate {
+    /// Unique monotonic identity for `pipeline_wait` job/stale keying (never reused after drop).
+    id: u64,
     /// Per-template single-flight cache holding the materialized host pipeline (key `()`).
     flight: SingleFlightMap<(), Arc<OwnedGraphicsPipeline>>,
     /// Single-flight translation result: effective root signature, SPIR-V words and metadata.
@@ -255,6 +257,12 @@ pub struct MeshPipelineTemplate {
 }
 
 impl MeshPipelineTemplate {
+    /// Unique monotonic identity for this template (never reused after drop).
+    #[must_use]
+    pub(crate) const fn id(&self) -> u64 {
+        self.id
+    }
+
     /// Whether the pipeline is there or cannot be made: asking for it then compiles nothing.
     pub(crate) fn is_settled(&self) -> bool {
         self.flight.get(&()).is_some()
@@ -303,6 +311,7 @@ impl MeshPipelineTemplate {
             translate_us: 0,
         });
         Self {
+            id: crate::pipeline_wait::next_template_id(),
             flight: SingleFlightMap::new(),
             resolve_flight: SingleFlightMap::from_ready(std::iter::once(((), resolved)).collect()),
             pending: Mutex::new(None),
@@ -355,6 +364,7 @@ impl MeshPipelineTemplate {
         )
         .unwrap_or(u32::MAX);
         Self {
+            id: crate::pipeline_wait::next_template_id(),
             flight: SingleFlightMap::new(),
             resolve_flight: SingleFlightMap::new(),
             pending: Mutex::new(Some(Arc::new(pending))),
@@ -918,6 +928,8 @@ pub(crate) type ComputePsoRegistryGuard =
 /// before `resolve_flight` (retiring an augmented effective host `RootSignatureId`) and before
 /// the base `owned_root_signature`.
 pub struct ComputePipelineTemplate {
+    /// Unique monotonic identity for `pipeline_wait` job/stale keying (never reused after drop).
+    id: u64,
     /// Per-template single-flight cache holding the materialized host pipeline (key `()`).
     flight: SingleFlightMap<(), Arc<OwnedComputePipeline>>,
     /// Single-flight translation result: effective root signature, SPIR-V words and metadata.
@@ -950,6 +962,12 @@ pub struct ComputePipelineTemplate {
 }
 
 impl ComputePipelineTemplate {
+    /// Unique monotonic identity for this template (never reused after drop).
+    #[must_use]
+    pub(crate) const fn id(&self) -> u64 {
+        self.id
+    }
+
     /// Whether the pipeline is there or cannot be made: asking for it then compiles nothing.
     pub(crate) fn is_settled(&self) -> bool {
         self.flight.get(&()).is_some()
@@ -973,13 +991,42 @@ impl ComputePipelineTemplate {
         inspect_ordinal: Option<u64>,
         owned_root_signature: Option<Arc<OwnedRootSignature>>,
     ) -> Self {
+        Self::new_inner(
+            root_signature,
+            cs_words,
+            cs_subgroup_size,
+            inspect_ordinal,
+            owned_root_signature,
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn new_with_meta(
+        root_signature: RootSignatureId,
+        cs_words: Arc<Vec<u32>>,
+        meta: ComputeSpirvMeta,
+    ) -> Self {
+        Self::new_inner(root_signature, cs_words, None, None, None, Some(meta))
+    }
+
+    #[must_use]
+    fn new_inner(
+        root_signature: RootSignatureId,
+        cs_words: Arc<Vec<u32>>,
+        cs_subgroup_size: Option<u32>,
+        inspect_ordinal: Option<u64>,
+        owned_root_signature: Option<Arc<OwnedRootSignature>>,
+        meta: Option<ComputeSpirvMeta>,
+    ) -> Self {
         let cs_raw_digest = spirv_digest(&cs_words);
         let resolved = Arc::new(ResolvedCompute {
             root_signature,
             owned_root_signature: owned_root_signature.clone(),
             cs_words: SpirvModule::pinned(cs_words),
             cs_subgroup_size,
-            meta: None,
+            meta,
             mutating_root_const_va_pairs: None,
             mutating_root_const_shifted_vas: None,
             mutating_indirect_va_descs: None,
@@ -987,6 +1034,7 @@ impl ComputePipelineTemplate {
             translate_us: 0,
         });
         Self {
+            id: crate::pipeline_wait::next_template_id(),
             flight: SingleFlightMap::new(),
             resolve_flight: SingleFlightMap::from_ready(std::iter::once(((), resolved)).collect()),
             pending: Mutex::new(None),
@@ -1018,6 +1066,7 @@ impl ComputePipelineTemplate {
         debug_assert_eq!(cs_raw_digest, raw_bytecode_digest(&pending.raw_bytecode));
         let raw_bytecode_bytes = u32::try_from(pending.raw_bytecode.len()).unwrap_or(u32::MAX);
         Self {
+            id: crate::pipeline_wait::next_template_id(),
             flight: SingleFlightMap::new(),
             resolve_flight: SingleFlightMap::new(),
             pending: Mutex::new(Some(Arc::new(pending))),

@@ -15,8 +15,8 @@ use super::{
     session_revokes, stale,
 };
 
-/// A template, and the variant of it where it has several.
-pub(crate) type Key = (usize, Option<PrimitiveTopology>);
+/// A template's monotonic identity, and the variant of it where it has several.
+pub(crate) type Key = (u64, Option<PrimitiveTopology>);
 
 /// How a wait ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,7 +40,7 @@ pub(crate) struct Job {
     started: Instant,
     stage: &'static str,
     digest: [u8; 32],
-    device: usize,
+    device: u64,
     cancelled: AtomicBool,
 }
 
@@ -48,7 +48,7 @@ pub(crate) struct Job {
 pub(crate) struct Request {
     pub(crate) key: Key,
     /// The device it compiles on, for [`drain`].
-    pub(crate) device: usize,
+    pub(crate) device: u64,
     pub(crate) stage: &'static str,
     pub(crate) digest: [u8; 32],
     /// A large one takes its turn; a small one starts at once.
@@ -77,6 +77,13 @@ impl Job {
     /// How the compile ended, if it has.
     pub(crate) fn result(&self) -> Option<GpuResult<()>> {
         self.lock().result
+    }
+
+    /// Wait up to `timeout` for the job to publish its result (bounded wakeup for tests).
+    #[cfg(test)]
+    pub(crate) fn wait_done_timeout(&self, timeout: Duration) -> Option<GpuResult<()>> {
+        self.wait_until(self.lock(), Instant::now() + timeout)
+            .result
     }
 
     pub(crate) fn age(&self) -> Duration {
@@ -180,18 +187,21 @@ impl Job {
     }
 
     fn finish(&self, key: Key, result: GpuResult<()>, free_drop_mib: Option<u64>) {
-        // Before the result is seen, so that what it left stale is known to be settling.
-        stale::compiled(key.0, result.is_ok());
-        // Remove from `JOBS` before waking waiters and `drain`, keeping `JOBS` and `self.state`
-        // strictly unnested.
+        // Remove from `JOBS` before publishing `state.result`, keeping `JOBS`, `self.state`,
+        // and `STALE` strictly unnested.
         if let Some(all) = jobs().as_mut() {
             all.remove(&key);
         }
+        // Publish `state.result` BEFORE calling `stale::compiled` so `wait_for_compute` (which
+        // calls `stale::mark` BEFORE reading `job.result()`) forms a Release/Acquire Dekker pair
+        // across `self.state` and `STALE`: at least one side sees the other, so a `Compiling`
+        // entry can never be stranded after its job ends.
         let given_up = {
             let mut state = self.lock();
             state.result = Some(result);
             state.given_up
         };
+        stale::compiled(key.0, result.is_ok());
         self.done.notify_all();
         let slow = free_drop_mib.is_some() && self.age() >= REPORTED_SLOW_COMPILE;
         if given_up || slow {
@@ -214,7 +224,10 @@ impl Job {
         host_revoked: Option<Box<dyn Fn() -> bool + Send>>,
     ) {
         let admitted = {
-            let last_revoke = Cell::new(session_revokes());
+            // Start with `None` so the first check always snapshots `session_revokes()` and
+            // consults `host_revoked`, catching revocations that happened before this worker
+            // thread started executing `run`.
+            let last_revoke = Cell::new(None::<u64>);
             let revoked = Cell::new(false);
             let cancelled = || {
                 if self.cancelled.load(Ordering::Acquire) || revoked.get() {
@@ -224,8 +237,8 @@ impl Job {
                     return false;
                 };
                 let current = session_revokes();
-                if current != last_revoke.get() {
-                    last_revoke.set(current);
+                if last_revoke.get() != Some(current) {
+                    last_revoke.set(Some(current));
                     if check() {
                         revoked.set(true);
                         return true;
@@ -329,7 +342,7 @@ pub(super) fn start_with_revoke_check(
 
 /// The device is going away: compiles that have not started are dropped, and those that run are
 /// waited for, so that their pipelines are stored and nothing uses the device afterwards.
-pub(super) fn drain(device: usize) {
+pub(super) fn drain(device: u64) {
     let own: Vec<Arc<Job>> = jobs()
         .iter()
         .flat_map(HashMap::values)

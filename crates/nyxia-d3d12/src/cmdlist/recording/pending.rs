@@ -90,11 +90,18 @@ fn pending_writes(
 
 /// Before a dispatch: wait for the list's compute pipeline if it is still compiling, and bind it
 /// when it is ready. No lock is held across a wait.
-pub(in crate::cmdlist) fn wait_for_compute(this: *mut c_void, obj: &ID3D12GraphicsCommandList) {
+///
+/// Returns `true` when the list's compute pipeline is unavailable (still compiling or failed) so
+/// `ExecuteIndirect` routes through its normal unavailable-PSO `skip_ledger` path instead of
+/// dropping the call as `stale_arguments`.
+pub(in crate::cmdlist) fn wait_for_compute(
+    this: *mut c_void,
+    obj: &ID3D12GraphicsCommandList,
+) -> bool {
     // Fast path before the first present, when disabled, or before any background compile ran:
     // one `Acquire` load and zero recording lock.
     if !pipeline_wait::any_background_compile() {
-        return;
+        return false;
     }
     let lock = || {
         obj.state
@@ -104,73 +111,93 @@ pub(in crate::cmdlist) fn wait_for_compute(this: *mut c_void, obj: &ID3D12Graphi
     };
     let pending = {
         let rec = lock();
-        if rec.closed || !compiling(rec.unavailable_compute_pso) {
-            return;
+        if rec.closed {
+            return false;
+        }
+        if !compiling(rec.unavailable_compute_pso) {
+            return rec.unavailable_compute_pso.is_some();
         }
         rec.skips.pending_compute.clone()
     };
     let (Some(pending), Some(interval)) = (pending, pipeline_wait::interval()) else {
-        return;
+        return true;
     };
-    let pipeline = Arc::as_ptr(&pending.template) as usize;
-    let device = Arc::as_ptr(&obj.state.deferred_host_handle_reaper) as usize;
-    // Said before the wait, so that other threads' lists do not read what this may leave stale.
-    if let (writes, Some(())) = pending_writes(obj, &pending) {
-        pipeline_wait::mark_stale(pipeline, device, &writes);
-    }
+    let pipeline = pending.template.id();
+    let device = obj.state.deferred_host_handle_reaper.id();
+    // Mark `Waiting` ONLY while the job has not finished yet, so an already-finished compile
+    // never spuriously blocks concurrent `ExecuteIndirect` calls and an early return can never
+    // leak a stale entry (`WaitGuard` cleans up on drop unless promoted by `mark_stale`).
+    let wait_guard = if pending.job.result().is_none()
+        && let (writes, Some(())) = pending_writes(obj, &pending)
+    {
+        pipeline_wait::begin_wait(pipeline, device, &writes)
+    } else {
+        None
+    };
     // A dispatch may be the only one of its kind, and nothing tells that before it has run: each
     // is waited for as long as any wait may hold the title's frames.
     let from = Instant::now();
     let waited = pending
         .job
         .wait_unless_stalled(interval.ceiling, pipeline_wait::since_last_present);
-    if let Waited::Left { first } = waited {
-        let (writes, _) = pending_writes(obj, &pending);
-        pipeline_wait::mark_stale(pipeline, device, &writes);
-        // It may have ended since the wait did.
-        if let Some(result) = pending.job.result() {
-            pipeline_wait::stale_compiled(pipeline, result.is_ok());
-        }
-        let reason = if writes.unknown {
-            WRITES_UNKNOWN
-        } else {
-            "compiling"
-        };
-        if first {
-            note_left_out(&pending.job, reason, from.elapsed());
-        }
-        let mut rec = lock();
-        if same_pending(&rec, &pending)
-            && let Some(info) = rec.unavailable_compute_pso.as_mut()
-        {
-            info.reason = reason;
-        }
-        return;
-    }
     match waited {
+        Waited::Left { first } => {
+            let (writes, _) = pending_writes(obj, &pending);
+            pipeline_wait::mark_stale(pipeline, device, &writes);
+            drop(wait_guard);
+            // Pairs with `Job::finish` publishing `state.result` before `stale::compiled`: at
+            // least one observes the other, so a `Compiling` entry cannot outlive its job.
+            if let Some(result) = pending.job.result() {
+                pipeline_wait::stale_compiled(pipeline, result.is_ok());
+            }
+            let reason = if writes.unknown {
+                WRITES_UNKNOWN
+            } else {
+                "compiling"
+            };
+            if first {
+                note_left_out(&pending.job, reason, from.elapsed());
+            }
+            let mut rec = lock();
+            if same_pending(&rec, &pending)
+                && let Some(info) = rec.unavailable_compute_pso.as_mut()
+            {
+                info.reason = reason;
+            }
+            true
+        }
         Waited::Ready(Ok(())) => {
+            drop(wait_guard);
+            // Move any earlier left-out `Compiling` entry to `Compiled` immediately even if this
+            // call returns early below or before `Job::finish` reaches `stale::compiled`.
+            pipeline_wait::stale_compiled(pipeline, true);
             // Re-check under the recording lock so a concurrent `Reset`, `ClearState`, `Close`,
             // or replacement `SetPipelineState` is never overwritten by the older pending PSO.
-            if !same_pending(&lock(), &pending) {
-                return;
+            {
+                let rec = lock();
+                if !same_pending(&rec, &pending) {
+                    return rec.unavailable_compute_pso.is_some();
+                }
             }
             // SAFETY: `this` is the live list of this call and `pso` holds a reference.
             unsafe {
                 super::super::draws::cmd_set_pipeline_state(this, pending.pso.0.as_void_ptr());
             }
+            lock().unavailable_compute_pso.is_some()
         }
         Waited::Ready(Err(error)) => {
+            drop(wait_guard);
             // Left out for good, as any pipeline that cannot be made.
             pipeline_wait::stale_compiled(pipeline, false);
             let mut rec = lock();
             if !same_pending(&rec, &pending) {
-                return;
+                return rec.unavailable_compute_pso.is_some();
             }
             rec.skips.pending_compute = None;
             rec.unavailable_compute_pso = None;
             rec.fail_deferred_compute_bind(error);
+            true
         }
-        Waited::Left { .. } => {}
     }
 }
 
@@ -185,6 +212,23 @@ pub(in crate::cmdlist) fn before_indirect(
     dispatch: bool,
     reads: [Option<IndirectRead<'_>>; 2],
 ) -> bool {
+    if dispatch && wait_for_compute(this, obj) {
+        return false;
+    }
+    if !pipeline_wait::anything_stale() {
+        return false;
+    }
+    if !dispatch
+        && obj
+            .state
+            .recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .unavailable_graphics_pso
+            .is_some()
+    {
+        return false;
+    }
     let address = |resource: &ResourceInner, offset: u64| match resource.gpu_address {
         0 => 0,
         base => obj
@@ -192,23 +236,19 @@ pub(in crate::cmdlist) fn before_indirect(
             .buffer_addrs
             .translate_lookup_va(base.saturating_add(offset), 1),
     };
-    if dispatch {
-        wait_for_compute(this, obj);
-    }
-    let stale = pipeline_wait::anything_stale()
-        && reads.into_iter().flatten().any(|(resource, offset, len)| {
-            // What the CPU writes is never stale.
-            resource.memory_class != MemoryClass::Upload
-                && pipeline_wait::reads_stale(address(resource, offset), len)
-        });
+    let stale = reads.into_iter().flatten().any(|(resource, offset, len)| {
+        // What the CPU writes is never stale.
+        resource.memory_class != MemoryClass::Upload
+            && pipeline_wait::reads_stale(address(resource, offset), len)
+    });
     if stale {
-        pipeline_wait::note_indirect_left_out();
         obj.state
             .recording
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .skips
             .gap = true;
+        pipeline_wait::note_indirect_left_out();
     }
     stale
 }
@@ -318,11 +358,16 @@ fn table_writes(
             }
             let start = (first as usize).saturating_add(offset).min(slots);
             let present = (range.count as usize).min(slots - start);
-            for (_, descriptor) in super::skips::read_slots(heap, start, present) {
+            for (slot, descriptor) in super::skips::read_slots(heap, start, present) {
                 if let Descriptor::Buffer(view) = descriptor
                     && view.address != 0
                 {
-                    told &= add_write(list, view.address, view.size, writes);
+                    let guest_va = u32::try_from(start.saturating_add(slot))
+                        .ok()
+                        .and_then(|slot_idx| heap.get_buffer_view_meta(slot_idx))
+                        .map(|meta| meta.guest_va)
+                        .filter(|&va| va != 0);
+                    told &= guest_va.is_some_and(|va| add_write(list, va, view.size, writes));
                 }
             }
         }

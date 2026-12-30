@@ -48,6 +48,13 @@ impl Budget {
                 .saturating_add(to.saturating_duration_since(from.max(deadline)));
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn exhaust_for_test(&mut self, presents: u64) {
+        self.presents = presents;
+        self.deadline = Some(Instant::now());
+        self.past = RESERVE;
+    }
 }
 
 pub(super) static BUDGET: Mutex<Budget> = Mutex::new(Budget {

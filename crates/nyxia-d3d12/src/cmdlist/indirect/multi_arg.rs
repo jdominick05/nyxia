@@ -884,13 +884,44 @@ pub(super) fn execute_multi_arg_cpu_expanded(
                         }
                     };
                     let Some(cmd) = rec.ensure_pass_open(host) else {
-                        crate::trace::record_mesh_draw_skipped();
-                        reject_indirect(
-                            action_kind,
-                            "ensure_pass_open_failed",
-                            max_command_count,
-                            false,
-                        );
+                        if let Some(info) = rec.unavailable_graphics_pso {
+                            record_unavailable_pso_draw_skipped();
+                            crate::trace::record_mesh_draw_skipped();
+                            trace_unavailable_pso_skipped(
+                                "indirect_draw",
+                                info.ordinal,
+                                info.stage,
+                                info.reason,
+                            );
+                            rec.note_skip(
+                                &obj.state,
+                                false,
+                                SkippedCall::Indirect {
+                                    max_commands: max_command_count,
+                                    byte_stride,
+                                    buffer: arg_buf_id,
+                                    offset: arg_host_off,
+                                    cpu_visible: true,
+                                    count_buffer: false,
+                                },
+                                info,
+                            );
+                            if crate::frame_inspect::is_capturing() {
+                                rec.record_frame_inspect_skip(
+                                    "unavailable_pso_draws",
+                                    info.ordinal,
+                                    info.reason,
+                                );
+                            }
+                        } else {
+                            crate::trace::record_mesh_draw_skipped();
+                            reject_indirect(
+                                action_kind,
+                                "ensure_pass_open_failed",
+                                max_command_count,
+                                false,
+                            );
+                        }
                         return;
                     };
                     if let Err(reason) = rec.flush_graphics_root_with_shadow(

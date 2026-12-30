@@ -564,6 +564,7 @@ pub(super) fn read_slots(heap: &HeapEntry, start: usize, count: usize) -> Vec<(u
 pub(super) fn root_guest_va(root: &PhaseRootState, index: u32) -> Option<u64> {
     let &(.., meta) = root.descriptors.get(&index)?;
     meta.map(|m| m.guest_va)
+        .filter(|&va| va != 0)
         .or_else(|| root.descriptor_guest_vas.get(&index).copied())
 }
 
