@@ -2660,15 +2660,20 @@ fn copy_texture_region_b4g4r4a4_readback_repacks_with_wide_pitch_and_box() {
     }
     assert_eq!(host.wait_idle_calls.load(Ordering::Relaxed), 0);
 
-    // Signal fence on queue A, then observe completion through GetCompletedValue.
+    // Signal fence on queue A, then observe completion through GetCompletedValue. As on a GPU
+    // the value does not appear with the call: it follows the repacked rows.
     assert_eq!(
         unsafe { ((*queue_a.vtbl).signal)(queue_a.as_void_ptr(), fence.as_void_ptr(), 1) },
         S_OK
     );
-    assert_eq!(
-        unsafe { ((*fence.vtbl).get_completed_value)(fence.as_void_ptr()) },
-        1
-    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while unsafe { ((*fence.vtbl).get_completed_value)(fence.as_void_ptr()) } < 1 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "fence value never appeared"
+        );
+        std::thread::yield_now();
+    }
     assert_eq!(host.wait_idle_calls.load(Ordering::Relaxed), 0);
 
     // Verify repacked 2 B/texel output is visible through BOTH the persistently mapped
