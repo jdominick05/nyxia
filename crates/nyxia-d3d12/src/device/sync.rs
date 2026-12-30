@@ -706,10 +706,7 @@ fn max_valid_mip_count(rd: &D3D12_RESOURCE_DESC) -> u64 {
 }
 
 fn expanded_mip_count(rd: &D3D12_RESOURCE_DESC) -> u64 {
-    if rd.mip_levels != 0 {
-        return u64::from(rd.mip_levels);
-    }
-    max_valid_mip_count(rd)
+    u64::from(rd.resolved_mip_levels())
 }
 
 pub(super) fn estimate_texture_size(rd: &D3D12_RESOURCE_DESC) -> Option<u64> {
@@ -1075,7 +1072,7 @@ pub(super) fn resource_alloc_info_for_desc(
 
     let mut gantry_rd = *rd;
     if gantry_rd.mip_levels == 0 {
-        gantry_rd.mip_levels = expanded_mip_count(rd).min(u64::from(u16::MAX)) as u16;
+        gantry_rd.mip_levels = rd.resolved_mip_levels();
     }
     let host_req = d3d12_resource_desc_to_gantry(&gantry_rd, MemoryClass::Device, 0)
         .ok()
@@ -1313,7 +1310,15 @@ unsafe fn get_copyable_footprints_inner(
         return;
     };
 
-    let base_w = (rd.width as u32).max(1);
+    // Footprint sizes are 32 bit: a wider texture has none.
+    let Ok(width) = u32::try_from(rd.width) else {
+        if !total_bytes.is_null() {
+            // SAFETY: Checked non-null.
+            unsafe { *total_bytes = u64::MAX };
+        }
+        return;
+    };
+    let base_w = width.max(1);
     let base_h = if rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D {
         1
     } else {
@@ -1324,12 +1329,7 @@ unsafe fn get_copyable_footprints_inner(
     } else {
         1
     };
-    let mip_levels = if rd.mip_levels == 0 {
-        let max_dim = base_w.max(base_h).max(base_d);
-        32 - max_dim.leading_zeros()
-    } else {
-        u32::from(rd.mip_levels)
-    };
+    let mip_levels = u32::from(rd.resolved_mip_levels());
     let array_size = if rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
         1
     } else {
@@ -1349,9 +1349,11 @@ unsafe fn get_copyable_footprints_inner(
             return;
         }
         let mip = sub % mip_levels;
-        let w = (base_w >> mip).max(1);
-        let h = (base_h >> mip).max(1);
-        let d = (base_d >> mip).max(1);
+        // A described mip count can pass 32, where a side is down to one.
+        let side = |base: u32| base.checked_shr(mip).unwrap_or(0).max(1);
+        let w = side(base_w);
+        let h = side(base_h);
+        let d = side(base_d);
 
         let blocks_w = w.div_ceil(block_dim);
         let rows = h.div_ceil(block_dim);

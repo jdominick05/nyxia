@@ -186,7 +186,8 @@ fn normalize_xg_desc(d: &XGResourceDesc) -> XgNormalizedDesc {
     } else {
         u64::from(d.sample_count.max(1))
     };
-    let mips = if is_buffer {
+    let mips = if is_buffer || (d.mip_levels == 0 && samples > 1) {
+        // A multisampled texture has one level, also when 0 asks for the full chain.
         1
     } else if d.mip_levels == 0 {
         let max_dim = width.max(height).max(base_depth);
@@ -1313,6 +1314,28 @@ mod tests {
                     || line.contains("IXGTextureAddressComputer::")
             })
             .collect()
+    }
+
+    #[test]
+    fn a_multisampled_texture_with_zero_mip_levels_has_one() {
+        let mut desc = XGResourceDesc {
+            dimension: XG_RESOURCE_DIMENSION_TEXTURE2D,
+            width: 256,
+            height: 256,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 28,
+            sample_count: 4,
+            ..XGResourceDesc::default()
+        };
+        let one = compute_xg_resource_layout(&desc);
+        desc.mip_levels = 0;
+        let zero = compute_xg_resource_layout(&desc);
+        assert_eq!(zero.mip_levels, 1);
+        assert_eq!(zero.size_bytes, one.size_bytes);
+
+        desc.sample_count = 1;
+        assert_eq!(compute_xg_resource_layout(&desc).mip_levels, 9);
     }
 
     #[test]

@@ -282,6 +282,30 @@ pub struct D3D12_RESOURCE_DESC {
 }
 
 impl D3D12_RESOURCE_DESC {
+    /// The mip level count this description stands for: `mip_levels`, or for 0 the full chain
+    /// of the largest side, and one for a multisampled texture. A buffer keeps its count.
+    #[must_use]
+    pub fn resolved_mip_levels(&self) -> u16 {
+        if self.mip_levels != 0 || self.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+            return self.mip_levels;
+        }
+        if self.sample_desc.count > 1 {
+            return 1;
+        }
+        let height = if self.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D {
+            1
+        } else {
+            u64::from(self.height)
+        };
+        let depth = if self.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+            u64::from(self.depth_or_array_size)
+        } else {
+            1
+        };
+        let largest = self.width.max(height).max(depth).max(1);
+        (u64::BITS - largest.leading_zeros()) as u16
+    }
+
     /// Create a buffer description.
     pub const fn buffer(size: u64, flags: D3D12_RESOURCE_FLAGS) -> Self {
         Self {

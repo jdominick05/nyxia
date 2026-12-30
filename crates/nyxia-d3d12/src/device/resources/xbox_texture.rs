@@ -907,29 +907,10 @@ fn expanded_texture_mip_levels(res_desc: &D3D12_RESOURCE_DESC) -> Option<u16> {
     if res_desc.width == 0 || res_desc.width > u64::from(u32::MAX) {
         return None;
     }
-    let width = res_desc.width as u32;
-    let height = match res_desc.dimension {
-        D3D12_RESOURCE_DIMENSION_TEXTURE1D => 1,
-        _ if res_desc.height == 0 => return None,
-        _ => res_desc.height,
-    };
-    let depth = if res_desc.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
-        u32::from(res_desc.depth_or_array_size.max(1))
-    } else {
-        1
-    };
-    let sample_count = res_desc.sample_desc.count.max(1);
-    if res_desc.mip_levels == 0 {
-        if sample_count > 1 {
-            Some(1)
-        } else {
-            let largest = width.max(height).max(depth);
-            let mips = u32::BITS - largest.leading_zeros();
-            u16::try_from(mips).ok()
-        }
-    } else {
-        Some(res_desc.mip_levels)
+    if res_desc.dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D && res_desc.height == 0 {
+        return None;
     }
+    Some(res_desc.resolved_mip_levels())
 }
 
 pub(in crate::device) fn resolve_or_create_xbox_texture(
