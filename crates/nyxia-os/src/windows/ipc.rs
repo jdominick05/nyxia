@@ -506,7 +506,7 @@ impl LocalIpcListener for WindowsLocalIpcListener {
 
         let deadline = timeout.map(|d| Instant::now() + d);
 
-        for _ in 0..8 {
+        loop {
             if self.inner.closed.load(Ordering::Acquire) {
                 return Err(OsError::Io(io::Error::new(
                     io::ErrorKind::Interrupted,
@@ -566,12 +566,9 @@ impl LocalIpcListener for WindowsLocalIpcListener {
                     {
                         return Ok(None);
                     }
-                    continue;
                 }
             }
         }
-
-        Ok(None)
     }
 
     fn close(&self) {
