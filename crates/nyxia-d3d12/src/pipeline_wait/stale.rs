@@ -71,7 +71,7 @@
 //! acquires the `STALE` mutex for the authoritative map state.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, Weak};
 
 use gantry_host_api::{GpuError, HostGpu};
@@ -121,6 +121,8 @@ enum Phase {
 }
 
 struct Entry {
+    /// Which entry of this pipeline it is: a failed compile's is removed, and a retry's follows.
+    generation: u64,
     device: u64,
     /// Weak reference to the command list's backing host (when known), so revoking a
     /// `SessionHostGpu` without dropping its device removes its stale entries without retaining a
@@ -136,6 +138,8 @@ struct Entry {
 static STALE: Mutex<Option<HashMap<u64, Entry>>> = Mutex::new(None);
 /// So that a run with nothing stale takes no lock.
 static ENTRIES: AtomicUsize = AtomicUsize::new(0);
+/// The next entry's [`Entry::generation`].
+static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 fn entries() -> MutexGuard<'static, Option<HashMap<u64, Entry>>> {
     STALE.lock().unwrap_or_else(|p| p.into_inner())
@@ -179,9 +183,10 @@ fn run_handoff_hook() {
 /// RAII guard for a `Waiting` mark held only while a thread blocks in `wait_for_compute`.
 ///
 /// Dropping it decrements `waiters` and removes the entry if no dispatch was left out
-/// (`Phase::Waiting` and `waiters == 0`).
+/// (`Phase::Waiting` and `waiters == 0`). It leaves the entry of a retry alone.
 pub(crate) struct WaitGuard {
     pipeline: u64,
+    generation: u64,
 }
 
 impl Drop for WaitGuard {
@@ -194,11 +199,11 @@ impl Drop for WaitGuard {
             return;
         };
         let remove = match all.get_mut(&self.pipeline) {
-            Some(entry) => {
+            Some(entry) if entry.generation == self.generation => {
                 entry.waiters = entry.waiters.saturating_sub(1);
                 entry.phase == Phase::Waiting && entry.waiters == 0
             }
-            None => false,
+            _ => false,
         };
         if remove {
             all.remove(&self.pipeline);
@@ -223,6 +228,7 @@ pub(super) fn begin_wait_for_host(
     let mut all = entries();
     let all = all.get_or_insert_with(HashMap::new);
     let entry = all.entry(pipeline).or_insert_with(|| Entry {
+        generation: GENERATION.fetch_add(1, Ordering::Relaxed),
         device,
         host: None,
         ranges: Ranges::default(),
@@ -235,12 +241,16 @@ pub(super) fn begin_wait_for_host(
         entry.host = Some(host);
     }
     entry.waiters += 1;
+    let generation = entry.generation;
     entry.unknown |= writes.unknown;
     for &(address, len) in &writes.ranges {
         entry.ranges.add(address, len);
     }
     ENTRIES.store(all.len(), Ordering::Release);
-    Some(WaitGuard { pipeline })
+    Some(WaitGuard {
+        pipeline,
+        generation,
+    })
 }
 
 #[cfg(test)]
@@ -263,6 +273,7 @@ fn mark_with_phase(
     let mut all = entries();
     let all = all.get_or_insert_with(HashMap::new);
     let entry = all.entry(pipeline).or_insert_with(|| Entry {
+        generation: GENERATION.fetch_add(1, Ordering::Relaxed),
         device,
         host: None,
         ranges: Ranges::default(),

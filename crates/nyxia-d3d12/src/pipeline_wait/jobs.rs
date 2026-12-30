@@ -219,7 +219,7 @@ impl Job {
     ///   the entry and transitions or drops it.
     /// - If `finish` acquires `self.state` first, `state.result` is `Some(result)` before unlock,
     ///   so `mark_left_out_stale` observes `Some(result)` and either marks directly in
-    ///   `Phase::Compiled` (`Ok`) or drops any prior entry (`Err`) instead of stranding
+    ///   `Phase::Compiled` (`Ok`) or leaves the map alone (`Err`) instead of stranding
     ///   `Phase::Compiling`.
     pub(crate) fn mark_left_out_stale(
         &self,
@@ -232,7 +232,8 @@ impl Job {
         match state.result {
             None => stale::mark_for_host(pipeline, device, host, writes),
             Some(Ok(())) => stale::mark_compiled_for_host(pipeline, device, host, writes),
-            Some(Err(_)) => stale::compiled(pipeline, false),
+            // `finish` has dropped this job's entry. One that is there now belongs to a retry.
+            Some(Err(_)) => {}
         }
     }
 

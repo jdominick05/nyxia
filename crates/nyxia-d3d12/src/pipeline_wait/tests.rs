@@ -748,6 +748,41 @@ fn a_failed_compile_has_had_its_last_say_before_the_pipeline_is_tried_again() {
     stale::clear_all();
 }
 
+#[test]
+fn a_late_waiter_of_a_failed_compile_leaves_the_entry_of_its_retry() {
+    const PIPELINE: u64 = 0x4302;
+    let _guard = lock();
+    stale::clear_all();
+    let first = writes(&[(0x1000, 0x40)]);
+    let second = writes(&[(0x8000, 0x40)]);
+
+    let failed = jobs::Job::new_for_test(46);
+    let late = failed
+        .begin_wait_stale(PIPELINE, 46, None, &first)
+        .expect("waiting");
+    failed.finish_for_test(PIPELINE, Err(GpuError::DeviceLost));
+    assert!(!stale::any());
+
+    // The retry waits. The first waiter wakes up only now.
+    let retry = jobs::Job::new_for_test(46);
+    let waiting = retry
+        .begin_wait_stale(PIPELINE, 46, None, &second)
+        .expect("waiting again");
+    drop(late);
+    assert!(stale::blocks(0x8000, 4, 0), "the retry still waits");
+
+    // It gave up at the ceiling and notes what it left out only now.
+    failed.mark_left_out_stale(PIPELINE, 46, None, &first);
+    assert!(stale::blocks(0x8000, 4, 0), "the retry still waits");
+    assert!(!stale::blocks(0x1000, 4, 0));
+
+    retry.mark_left_out_stale(PIPELINE, 46, None, &second);
+    drop(waiting);
+    failed.mark_left_out_stale(PIPELINE, 46, None, &first);
+    assert!(stale::is_compiling(PIPELINE));
+    stale::clear_all();
+}
+
 /// Held compiles on every thread there is for small ones, all of them running.
 fn all_small_threads_busy(key: u64, device: u64) -> Vec<(Arc<jobs::Job>, Held)> {
     let (threads, _) = admission::compile_threads();

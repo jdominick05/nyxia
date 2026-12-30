@@ -73,12 +73,15 @@ fn pending_writes(
     obj: &ID3D12GraphicsCommandList,
     pending: &PendingCompute,
 ) -> (Writes, Option<()>) {
+    // Read first: the translation is published once and whole, so with it here, what follows sees
+    // it too. The other way round, a translation that ends in between looks like one that writes
+    // through bindings only.
+    let resolved = pending.template.resolved_meta();
     let pso = &pending.pso.0.state;
     // Written through addresses that are not bindings.
     let through_constants = !pso.compute_mutating_root_const_va_pairs().is_empty()
         || !pso.compute_mutating_root_const_shifted_vas().is_empty()
         || !pso.compute_mutating_indirect_va_descs().is_empty();
-    let resolved = pending.template.resolved_meta();
     let translated = resolved.as_ref().map(drop);
     let meta = resolved.filter(|_| !through_constants);
     let writes = obj
