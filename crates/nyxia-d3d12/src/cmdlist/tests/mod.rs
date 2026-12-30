@@ -5,6 +5,7 @@ pub(crate) mod indirect_tests;
 mod null_root_view_tests;
 mod pipeline_wait_tests;
 mod pointer_validation_tests;
+mod psb_skip_log_tests;
 mod quiet_exit_tests;
 mod rebar_tests;
 mod root_bounds_tests;

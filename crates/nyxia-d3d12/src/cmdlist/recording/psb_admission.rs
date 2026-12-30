@@ -13,7 +13,7 @@ use gantry_host_api::command::CommandListKind;
 use gantry_host_api::{CommandListId, GpuResult, HostGpu};
 use std::sync::Arc;
 
-use super::{InlineUploadBacking, InlineUploadBlock, PhaseRootState, Recording};
+use super::{InlineUploadBacking, InlineUploadBlock, PhaseRootState, Recording, SkippedCall};
 
 /// Shared Xbox-only PSB-bitcast gate predicate (#730, #923).
 ///
@@ -1063,6 +1063,7 @@ pub(crate) unsafe fn recheck_loop3_late_writes(
 ///
 /// Returns `Some(admitted)` when the dispatch is admitted (holding the recording mutex), or `None`
 /// when skipped (counters, trace, and optional `frame_inspect` skip event already recorded).
+/// `call` is what the ledger of skipped work shows then.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
     obj: &'a crate::cmdlist::ID3D12GraphicsCommandList,
@@ -1071,11 +1072,12 @@ pub(in crate::cmdlist) fn admit_compute_psb_two_phase<'a>(
     gx: u32,
     gy: u32,
     gz: u32,
-    is_indirect_dispatch: bool,
+    call: SkippedCall,
 ) -> Option<AdmittedComputePsb<'a>> {
+    let is_indirect_dispatch = call.indirect();
     // Taken before admission so a submit-time promotion after this point marks the list stale.
     let shadow_generation = obj.state.shadow_arena().map_or(0, |sa| sa.generation());
-    let mut admitted = admit_compute_psb_inner(obj, rec, mode, gx, gy, gz, is_indirect_dispatch)?;
+    let mut admitted = admit_compute_psb_inner(obj, rec, mode, gx, gy, gz, call)?;
     let rec = &admitted.rec;
     // The same gate as the record-time Loop 3 scan.
     if mode == crate::rt_control::DiagPsbUmaMode::ShadowArena
@@ -1109,8 +1111,9 @@ fn admit_compute_psb_inner<'a>(
     gx: u32,
     gy: u32,
     gz: u32,
-    is_indirect_dispatch: bool,
+    call: SkippedCall,
 ) -> Option<AdmittedComputePsb<'a>> {
+    let is_indirect_dispatch = call.indirect();
     if mode != crate::rt_control::DiagPsbUmaMode::ShadowArena {
         let Some(reason) = rec.eval_compute_psb_bitcast_skip_reason(mode) else {
             return Some(AdmittedComputePsb {
@@ -1121,7 +1124,7 @@ fn admit_compute_psb_inner<'a>(
                 admitted_via_shadow: false,
             });
         };
-        record_compute_psb_skip(obj, rec, reason, gx, gy, gz);
+        record_compute_psb_skip(obj, rec, reason, [gx, gy, gz], call);
         return None;
     }
 
@@ -1239,13 +1242,19 @@ fn admit_compute_psb_inner<'a>(
             ) {
                 crate::trace::record_diag_psb_uma_rejected_unknown();
             }
-            record_compute_psb_skip(obj, rec, reason, gx, gy, gz);
+            record_compute_psb_skip(obj, rec, reason, [gx, gy, gz], call);
             None
         }
         DiagComputePsbDecision::NeedsShadows(slab_ids) => {
             let Some(sa) = sa else {
                 crate::trace::record_diag_psb_uma_rejected_unknown();
-                record_compute_psb_skip(obj, rec, "guarded_mutating_psb_unclamped_uma", gx, gy, gz);
+                record_compute_psb_skip(
+                    obj,
+                    rec,
+                    "guarded_mutating_psb_unclamped_uma",
+                    [gx, gy, gz],
+                    call,
+                );
                 return None;
             };
             // Drop `rec` strictly before allocating shadow buffers, submitting immediate copy
@@ -1263,9 +1272,8 @@ fn admit_compute_psb_inner<'a>(
                         obj,
                         rec,
                         "guarded_mutating_psb_unclamped_uma",
-                        gx,
-                        gy,
-                        gz,
+                        [gx, gy, gz],
+                        call,
                     );
                     return None;
                 }
@@ -1393,9 +1401,8 @@ fn admit_compute_psb_inner<'a>(
                         obj,
                         rec,
                         "guarded_mutating_psb_unclamped_uma",
-                        gx,
-                        gy,
-                        gz,
+                        [gx, gy, gz],
+                        call,
                     );
                     None
                 }
@@ -1406,7 +1413,7 @@ fn admit_compute_psb_inner<'a>(
                     ) {
                         crate::trace::record_diag_psb_uma_rejected_unknown();
                     }
-                    record_compute_psb_skip(obj, rec, reason, gx, gy, gz);
+                    record_compute_psb_skip(obj, rec, reason, [gx, gy, gz], call);
                     None
                 }
             }
@@ -1444,9 +1451,8 @@ fn record_compute_psb_skip(
     obj: &crate::cmdlist::ID3D12GraphicsCommandList,
     mut rec: std::sync::MutexGuard<'_, Recording>,
     reason: &'static str,
-    gx: u32,
-    gy: u32,
-    gz: u32,
+    [gx, gy, gz]: [u32; 3],
+    call: SkippedCall,
 ) {
     crate::trace::record_unbounded_psb_bitcast_dispatch_skipped();
     crate::trace::trace_unbounded_psb_bitcast_dispatch_skipped(
@@ -1456,6 +1462,7 @@ fn record_compute_psb_skip(
         u8::try_from(rec.compute_root.descriptors.len()).unwrap_or(u8::MAX),
         u8::try_from(rec.compute_root.constants.len()).unwrap_or(u8::MAX),
     );
+    rec.note_psb_skip(&obj.state, call, reason);
     let pending_extents = if crate::frame_inspect::is_capturing() {
         let ord = rec.compute_pso.as_ref().and_then(|p| {
             crate::frame_inspect::lookup_compute_pso_ordinal(&obj.state.host, p.id())

@@ -161,6 +161,7 @@ pub use vtable::{
     XBOX_CMDLIST_PRE_HEAPS_SLOT_COUNT, XBOX_CMDLIST_TAIL_BASE_SLOT, XBOX_CMDLIST_TAIL_SLOT_COUNT,
     XboxCmdlistTailVtbl, XboxGraphicsCommandListExtensionFn, XboxGraphicsCommandListVoidHintFn,
 };
+pub(crate) use xbox_slots::capture_caller_address;
 pub use xbox_slots::{DirectMeshDrawStats, snapshot_direct_mesh_draw_stats};
 pub use xbox_slots::{
     XboxExtSlotStat, format_xbox_cmdlist_ext_slot_summary, format_xbox_cmdlist_ext_slot_trace,

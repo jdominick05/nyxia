@@ -7,7 +7,7 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use gantry_host_api::descriptor::DescriptorHeapDesc;
+use gantry_host_api::descriptor::{BufferView, DescriptorHeapDesc};
 use gantry_host_api::pipeline::{RootParameter, RootSignatureDesc, TableRange};
 
 use super::indirect_tests::{IndirectRecordingHost, arg_simple, make_buffer_res, make_cmdsig};

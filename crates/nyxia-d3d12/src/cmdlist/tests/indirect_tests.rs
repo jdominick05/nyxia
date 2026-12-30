@@ -1017,6 +1017,71 @@ fn execute_indirect_single_arg_draw_draw_indexed_mesh_and_replay() {
 }
 
 #[test]
+fn a_refused_indirect_dispatch_is_listed_with_its_arguments() {
+    let _guard = INDIRECT_TELEMETRY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let host_impl = Arc::new(IndirectRecordingHost::new());
+    let host: Arc<dyn HostGpu> = Arc::clone(&host_impl) as Arc<dyn HostGpu>;
+    let dev = create_device(Arc::clone(&host));
+    let host_rs = host
+        .create_root_signature(&RootSignatureDesc::new(&[]))
+        .expect("root sig");
+    let cs_pso = make_mock_compute_pso(&host, host_rs);
+    let cl = new_command_list(
+        Arc::clone(&host),
+        Arc::new(DescriptorRegistry::new()),
+        Arc::new(BufferAddressRegistry::default()),
+        D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        cs_pso.as_void_ptr(),
+    )
+    .expect("cmdlist");
+    let tracker = UploadTracker::default();
+    let (arg_res, _) = make_buffer_res(&host, 256, MemoryClass::Device, true, 0, &tracker);
+    let sig = make_cmdsig(
+        &dev,
+        16,
+        &[arg_simple(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH)],
+        std::ptr::null_mut(),
+    );
+    // Ledger rows are process-wide, so the pipeline needs a hash no other test uses.
+    let hash = *b"psb-skip-ledger-test-pipeline-02";
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        rec.is_xbox = true;
+        rec.compute_pso_uses_unguarded_psb_bitcast = true;
+        rec.skips.compute = Some(Arc::new(crate::skip_ledger::PipelineIdentity {
+            hash,
+            stages: Vec::new(),
+        }));
+    }
+    // SAFETY: the list, the signature and the buffer live until the end of the test.
+    unsafe {
+        ((*cl.vtbl).execute_indirect)(
+            cl.as_void_ptr(),
+            sig,
+            4,
+            arg_res.as_void_ptr(),
+            0x20,
+            std::ptr::null_mut(),
+            0,
+        );
+    }
+
+    assert!(host_impl.take_calls().is_empty());
+    let rows = crate::skip_ledger::calls_for_test(hash);
+    assert_eq!(rows.len(), 1);
+    let (recorded, indirect, calls) = &rows[0];
+    assert_eq!((*recorded, *indirect), (1, 1));
+    assert_eq!(calls.len(), 1);
+    assert!(
+        calls[0].starts_with("indirect max_commands=4 args=buffer#") && calls[0].contains("+0x20"),
+        "{}",
+        calls[0]
+    );
+}
+
+#[test]
 fn execute_indirect_dispatch_routing_fallback_and_replay() {
     let _guard = INDIRECT_TELEMETRY_TEST_LOCK
         .lock()

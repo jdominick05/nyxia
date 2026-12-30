@@ -949,8 +949,12 @@ pub(super) unsafe fn cmd_dispatch_inner(
         return;
     }
     let diag_mode = obj.state.rt_control.diag_psb_uma_mode();
+    let call = SkippedCall::Dispatch {
+        groups: [gx, gy, gz],
+        flags: None,
+    };
     let Some(admitted) =
-        super::recording::admit_compute_psb_two_phase(obj, rec, diag_mode, gx, gy, gz, false)
+        super::recording::admit_compute_psb_two_phase(obj, rec, diag_mode, gx, gy, gz, call)
     else {
         return;
     };
