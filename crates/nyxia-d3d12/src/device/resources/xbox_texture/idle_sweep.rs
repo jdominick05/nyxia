@@ -344,7 +344,11 @@ impl InlineTextureCache {
                 continue;
             };
             if entry.cached_views.iter().any(|view| parked.contains(view)) {
-                entry.token_held = true;
+                // One in a slot needs no note: the next pass sees the slot, and a note would
+                // outlast it.
+                if entry.unbound_since.is_some() {
+                    entry.token_held = true;
+                }
                 backing.found_referred();
             } else if entry.unbound_since.is_some_and(|since| since < now) {
                 backing.set_referred(false);

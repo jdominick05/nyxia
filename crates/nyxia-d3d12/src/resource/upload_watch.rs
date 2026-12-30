@@ -160,6 +160,8 @@ impl<T> Queues<T> {
         let earned = now.saturating_duration_since(before).as_secs_f64() * BYTES_PER_SECOND as f64;
         let earned = earned as i64;
         let (short, long) = match (self.short_members, self.members.len() - self.short_members) {
+            // With nothing listed, both pay off what they owe.
+            (0, 0) => (earned, earned),
             (0, _) => (0, earned),
             (_, 0) => (earned, 0),
             _ => (earned / 2, earned - earned / 2),
@@ -387,6 +389,24 @@ mod tests {
             });
         }
         assert_eq!(seen.len(), 4);
+    }
+
+    #[test]
+    fn what_a_look_read_too_much_is_paid_off_while_nothing_is_listed() {
+        let start = Instant::now();
+        let turns = Turns::default();
+        join(&turns, 'a', start);
+        turns.pass(start, |_| Some((5 * PASS_BYTES as u64, false)));
+        turns.leave('a' as usize);
+        let later = start + Duration::from_secs(1);
+        turns.pass(later, |_| None);
+        join(&turns, 'b', later);
+        let mut seen = false;
+        turns.pass(later, |_| {
+            seen = true;
+            Some((0, false))
+        });
+        assert!(seen);
     }
 
     #[test]

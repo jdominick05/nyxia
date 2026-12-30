@@ -11,7 +11,7 @@
 
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering, fence};
 
 use super::super::super::upload_watch::{ArrivingLevelCounters, Watch, WatchList};
 use super::{XboxTextureGuestBacking, XboxTextureUploadState};
@@ -76,6 +76,9 @@ impl XboxTextureGuestBacking {
         if self.may_wait() {
             let watch = Watch::new(Arc::downgrade(self), Arc::clone(list));
             if let Ok(()) = self.watch.set(watch) {
+                // With the one in `set_referred`: either this thread sees the texture
+                // unreferred, or the other sees the watch.
+                fence(Ordering::SeqCst);
                 self.note_send();
             }
         }
@@ -119,9 +122,13 @@ impl XboxTextureGuestBacking {
                 self.notify_tracker_reclassify();
             }
             self.note_send();
-        } else if self.watch.get().is_some() {
-            LEFT_UNREFERRED.fetch_add(1, Ordering::Relaxed);
-            self.leave_watch();
+        } else {
+            // With the one in `start_watch`.
+            fence(Ordering::SeqCst);
+            if self.watch.get().is_some() {
+                LEFT_UNREFERRED.fetch_add(1, Ordering::Relaxed);
+                self.leave_watch();
+            }
         }
     }
 
