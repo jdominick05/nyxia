@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use gantry_host_api::command::CommandListKind;
-use gantry_host_api::resource::ResourceState as GpuResourceState;
 use gantry_host_api::{GpuError, GpuResult, HostGpu};
 
 use super::guest_backing::{
@@ -368,11 +367,8 @@ impl TextureUploadBatch {
                 entry.snapshots,
             );
             drop(guard);
-            if let Some(res) = entry.owner_resource
-                && res.current_texture_state() == GpuResourceState::Undefined
-                && entry.backing.tracked_state(0) == Some(GpuResourceState::Common)
-            {
-                res.set_tracked_texture_state(GpuResourceState::Common);
+            if let Some(res) = entry.owner_resource {
+                res.current_texture_state(); // takes over what the upload did
             }
             if bytes > 0 {
                 let (w, h) = entry.backing.trace_dims();

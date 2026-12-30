@@ -106,6 +106,9 @@ struct InlineTextureCacheEntry {
     /// When an idle pass first found no descriptor referring to the texture; cleared by every
     /// use.
     unbound_since: Option<Instant>,
+    /// A read of descriptor memory found a token naming a view of it, and no slot or lookup
+    /// has been seen since: it is no reason to read that memory again.
+    token_held: bool,
 }
 
 struct PendingRetiredInlineTexture {
@@ -169,6 +172,11 @@ impl InlineTextureCacheInner {
         let old_tick = item.last_used_tick;
         item.last_used_tick = new_tick;
         item.unbound_since = None;
+        item.token_held = false;
+        // A descriptor is being made for it: it is compared and sent again from here on.
+        if let Some(backing) = &item.backing {
+            backing.set_referred(true);
+        }
         let out = (item.entry, item.backing.clone());
         self.lru.remove(&old_tick);
         self.lru.insert(new_tick, key);
@@ -181,7 +189,9 @@ impl InlineTextureCacheInner {
 ///
 /// Lock-ordering invariant:
 /// - `inner` NEVER calls into `HostGpu`, `DescriptorRegistry`, `UploadTracker`,
-///   `DeviceTimeline`, or `XboxTextureGuestBacking::upload_state`.
+///   `DeviceTimeline`, or `XboxTextureGuestBacking::upload_state`. Saying whether a backing is
+///   referred to takes the watch list's lock and the upload events', under which nothing is
+///   locked in turn.
 /// - `drain_lock` is acquired strictly with `try_lock()` during non-blocking `reap_completed`
 ///   and NEVER held when inserting into or looking up from `inner`.
 pub struct InlineTextureCache {
@@ -341,6 +351,18 @@ impl InlineTextureCache {
     /// its views and of the retired textures, which are not listed.
     /// `views_in_slots` must have been gathered before the call, so only the cache lock is held
     /// here; `out` is reserved outside it.
+    /// The backing of the one texture of the cache.
+    #[cfg(test)]
+    pub(crate) fn only_backing(&self) -> Arc<XboxTextureGuestBacking> {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(inner.entries.len(), 1);
+        let backing = inner
+            .entries
+            .values()
+            .find_map(|cached| cached.backing.clone());
+        backing.expect("backed")
+    }
+
     pub(crate) fn collect_ledger_entries(
         &self,
         views_in_slots: &HashSet<TextureViewId>,
@@ -483,6 +505,7 @@ impl InlineTextureCache {
                 cached_views: Vec::new(),
                 reloadable,
                 unbound_since: None,
+                token_held: false,
             },
         );
         self.telemetry.record_created(estimated_bytes);
@@ -580,6 +603,10 @@ impl InlineTextureCache {
         {
             entry.cached_views.push(view_id);
             entry.unbound_since = None;
+            entry.token_held = false;
+            if let Some(backing) = &entry.backing {
+                backing.set_referred(true);
+            }
             self.telemetry.record_view_registered_live();
             return;
         }
