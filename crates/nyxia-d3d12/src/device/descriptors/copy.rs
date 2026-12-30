@@ -3,6 +3,7 @@
 use crate::heap::{
     BufferViewMeta, CpuDescriptorSlot, DeferredTextureViewReaper, DescriptorRegistry, HeapEntry,
     MAX_DESCRIPTOR_HEAP_DESCRIPTORS, ResolvedCpuDescriptor, UavTextureSubresource,
+    XboxCopyTokenSlot, apply_slot_map_run, snapshot_slot_map_range,
 };
 use crate::trace::{trace_device_slot, trace_xbox_copy_desc_sv};
 use crate::types::{
@@ -365,20 +366,39 @@ fn copy_host_descriptor_chunks_inner(
     let is_xbox = device_origin == DeviceOrigin::Xbox;
     if is_xbox {
         let mut sv_copied = 0u64;
-        for chunk in chunks {
+        let mut idx = 0usize;
+        while idx < chunks.len() {
+            let src_entry = &chunks[idx].src_entry;
+            let src_start = chunks[idx].src_slot;
+            let mut src_count = chunks[idx].count;
+            idx += 1;
+            while idx < chunks.len() {
+                let next = &chunks[idx];
+                let Some(expected) = src_start.checked_add(src_count) else {
+                    break;
+                };
+                if !Arc::ptr_eq(src_entry, &next.src_entry) || next.src_slot != expected {
+                    break;
+                }
+                let Some(combined) = src_count.checked_add(next.count) else {
+                    break;
+                };
+                if src_start
+                    .checked_add(combined)
+                    .is_none_or(|end| end > src_entry.desc.num_descriptors)
+                {
+                    break;
+                }
+                src_count = combined;
+                idx += 1;
+            }
             // Mirror any raw-copied Xbox tokens in the source range before snapshotting or
             // copying so chained `Create*View -> memcpy -> CopyDescriptors*` stays coherent.
             let apart = crate::frame_cost::off_submit_sync();
-            descriptors.sync_heap_range(
-                host,
-                &chunk.src_entry,
-                chunk.src_slot,
-                chunk.count,
-                "copy_src",
-            );
+            descriptors.sync_heap_range(host, src_entry, src_start, src_count, "copy_src");
             drop(apart);
-            if (chunk.src_entry.desc.flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0 {
-                sv_copied = sv_copied.saturating_add(u64::from(chunk.count));
+            if (src_entry.desc.flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0 {
+                sv_copied = sv_copied.saturating_add(u64::from(src_count));
             }
         }
         if sv_copied > 0 {
@@ -392,25 +412,31 @@ fn copy_host_descriptor_chunks_inner(
         return false;
     };
     let retired_flags = descriptors.filter_retired_slots(&snapshot);
-    let uav_snapshot: Option<Vec<Option<UavTextureSubresource>>> =
-        (is_xbox || retired_flags.is_some()).then(|| {
-            let mut out = Vec::with_capacity(snapshot.len());
-            for chunk in chunks {
-                for i in 0..chunk.count {
-                    out.push(chunk.src_entry.get_uav_subresource(chunk.src_slot + i));
-                }
-            }
-            out
-        });
-    let buf_meta_snapshot: Vec<Option<BufferViewMeta>> = {
-        let mut out = Vec::with_capacity(snapshot.len());
+    let mut uav_snapshot: Option<Vec<Option<UavTextureSubresource>>> = None;
+    let mut buf_meta_snapshot: Option<Vec<Option<BufferViewMeta>>> = None;
+    {
+        let mut prefix = 0usize;
         for chunk in chunks {
-            for i in 0..chunk.count {
-                out.push(chunk.src_entry.get_buffer_view_meta(chunk.src_slot + i));
+            if !snapshot_slot_map_range(
+                &chunk.src_entry.uav_subresources,
+                chunk.src_slot,
+                chunk.count,
+                prefix,
+                snapshot.len(),
+                &mut uav_snapshot,
+            ) || !snapshot_slot_map_range(
+                &chunk.src_entry.buffer_view_meta,
+                chunk.src_slot,
+                chunk.count,
+                prefix,
+                snapshot.len(),
+                &mut buf_meta_snapshot,
+            ) {
+                return false;
             }
+            prefix += chunk.count as usize;
         }
-        out
-    };
+    }
     let mut copies = Vec::new();
     if let Some(ref retired) = retired_flags {
         let mut cursor = 0usize;
@@ -466,170 +492,217 @@ fn copy_host_descriptor_chunks_inner(
     if !copies.is_empty() && host.copy_descriptors(&copies).is_err() {
         return false;
     }
+    let mut chunk_idx = 0usize;
     let mut cursor = 0usize;
-    for chunk in chunks {
-        let count = chunk.count as usize;
-        let Some(slice_end) = cursor.checked_add(count) else {
+    let mut copied_runs = 0u64;
+    let mut copied_slots = 0u64;
+    while chunk_idx < chunks.len() {
+        let run_start_chunk = chunk_idx;
+        let run_cursor = cursor;
+        let dst_entry = &chunks[run_start_chunk].dst_entry;
+        let dst_start = chunks[run_start_chunk].dst_slot;
+        let mut run_count = chunks[run_start_chunk].count;
+        chunk_idx += 1;
+        while chunk_idx < chunks.len() {
+            let next = &chunks[chunk_idx];
+            let Some(expected_dst) = dst_start.checked_add(run_count) else {
+                break;
+            };
+            if !Arc::ptr_eq(dst_entry, &next.dst_entry) || next.dst_slot != expected_dst {
+                break;
+            }
+            let Some(combined) = run_count.checked_add(next.count) else {
+                break;
+            };
+            if dst_start
+                .checked_add(combined)
+                .is_none_or(|end| end > dst_entry.desc.num_descriptors)
+            {
+                break;
+            }
+            run_count = combined;
+            chunk_idx += 1;
+        }
+        let run_chunks = &chunks[run_start_chunk..chunk_idx];
+        let run_count_usize = run_count as usize;
+        let Some(run_end_cursor) = run_cursor.checked_add(run_count_usize) else {
             return false;
         };
-        let Some(src_slice) = snapshot.get(cursor..slice_end) else {
+        let Some(run_src_slice) = snapshot.get(run_cursor..run_end_cursor) else {
             return false;
         };
-        let chunk_retired = retired_flags
+        let Some(dst_end_slot) = dst_start.checked_add(run_count) else {
+            return false;
+        };
+        if dst_end_slot > dst_entry.desc.num_descriptors {
+            return false;
+        }
+        let start = dst_start as usize;
+        let Some(end) = start.checked_add(run_count_usize) else {
+            return false;
+        };
+        let run_retired = retired_flags
             .as_ref()
-            .and_then(|flags| flags.get(cursor..slice_end));
-        let has_retired = chunk_retired.is_some_and(|m| m.iter().any(|&r| r));
+            .and_then(|flags| flags.get(run_cursor..run_end_cursor));
+        let has_retired = run_retired.is_some_and(|m| m.iter().any(|&r| r));
         let null_desc = if has_retired {
-            let Some(null_desc) = crate::heap::null_descriptor_for_heap(chunk.dst_entry.desc.ty)
-            else {
+            let Some(null_desc) = crate::heap::null_descriptor_for_heap(dst_entry.desc.ty) else {
                 return false;
             };
             Some(null_desc)
         } else {
             None
         };
-        if !has_retired {
-            if let Some(dst_heap) = chunk.dst_entry.host_heap_id() {
-                host.descriptors_written(DescriptorRange::new(
-                    dst_heap,
-                    chunk.dst_slot,
-                    chunk.count,
-                ));
-            }
-        } else if let (Some(dst_heap), Some(mask), Some(null_desc)) =
-            (chunk.dst_entry.host_heap_id(), chunk_retired, null_desc)
-        {
-            // Notify host for copied live sub-ranges and overwrite retired sub-ranges with null
-            // so no retired TextureViewId is copied host-to-host or exposed to dst (#1089).
-            let mut i = 0usize;
-            while i < count {
-                let is_ret = mask[i];
-                let run_start = i;
-                while i < count && mask[i] == is_ret {
-                    i += 1;
+        // Emit host notifications and retired null overwrites per chunk in exact chunk order.
+        let mut chunk_off = 0usize;
+        for chunk in run_chunks {
+            let c_len = chunk.count as usize;
+            let chunk_retired = run_retired.and_then(|m| m.get(chunk_off..chunk_off + c_len));
+            let chunk_has_retired = chunk_retired.is_some_and(|m| m.iter().any(|&r| r));
+            if !chunk_has_retired {
+                if let Some(dst_heap) = chunk.dst_entry.host_heap_id() {
+                    host.descriptors_written(DescriptorRange::new(
+                        dst_heap,
+                        chunk.dst_slot,
+                        chunk.count,
+                    ));
                 }
-                let run_len = (i - run_start) as u32;
-                let dst_start = chunk.dst_slot + run_start as u32;
-                if is_ret {
-                    let nulls = vec![null_desc; run_len as usize];
-                    if host.write_descriptors(dst_heap, dst_start, &nulls).is_ok() {
-                        host.descriptors_written(DescriptorRange::new(
-                            dst_heap, dst_start, run_len,
-                        ));
-                    } else {
-                        for off in 0..run_len {
-                            let s = dst_start + off;
-                            if host.write_descriptors(dst_heap, s, &[null_desc]).is_ok() {
-                                host.descriptors_written(DescriptorRange::new(dst_heap, s, 1));
+            } else if let (Some(dst_heap), Some(mask), Some(null_desc)) =
+                (chunk.dst_entry.host_heap_id(), chunk_retired, null_desc)
+            {
+                // Notify host for copied live sub-ranges and overwrite retired sub-ranges with
+                // null so no retired TextureViewId is copied host-to-host or exposed to dst (#1089).
+                let mut i = 0usize;
+                while i < c_len {
+                    let is_ret = mask[i];
+                    let sub_start = i;
+                    while i < c_len && mask[i] == is_ret {
+                        i += 1;
+                    }
+                    let sub_len = (i - sub_start) as u32;
+                    let sub_dst = chunk.dst_slot + sub_start as u32;
+                    if is_ret {
+                        let nulls = vec![null_desc; sub_len as usize];
+                        if host.write_descriptors(dst_heap, sub_dst, &nulls).is_ok() {
+                            host.descriptors_written(DescriptorRange::new(
+                                dst_heap, sub_dst, sub_len,
+                            ));
+                        } else {
+                            for off in 0..sub_len {
+                                let s = sub_dst + off;
+                                if host.write_descriptors(dst_heap, s, &[null_desc]).is_ok() {
+                                    host.descriptors_written(DescriptorRange::new(dst_heap, s, 1));
+                                }
                             }
                         }
+                    } else {
+                        host.descriptors_written(DescriptorRange::new(dst_heap, sub_dst, sub_len));
                     }
-                } else {
-                    host.descriptors_written(DescriptorRange::new(dst_heap, dst_start, run_len));
                 }
             }
+            chunk_off += c_len;
         }
-        let start = chunk.dst_slot as usize;
-        let Some(end) = start.checked_add(count) else {
-            return false;
-        };
-        let mut dst_slots = chunk
-            .dst_entry
-            .slots
-            .write()
-            .unwrap_or_else(|p| p.into_inner());
-        let Some(dst_slice) = dst_slots.get_mut(start..end) else {
-            return false;
-        };
-        let mut index_guard = None;
-        for (i, (dst, &src)) in dst_slice.iter_mut().zip(src_slice.iter()).enumerate() {
-            let effective = if chunk_retired.is_some_and(|m| m[i])
-                && let Some(nd) = null_desc
-            {
-                CpuDescriptorSlot::Shader(nd)
+        if run_count > 0 {
+            let uav_run = uav_snapshot
+                .as_deref()
+                .and_then(|u| u.get(run_cursor..run_end_cursor));
+            let buf_meta_run = buf_meta_snapshot
+                .as_deref()
+                .and_then(|b| b.get(run_cursor..run_end_cursor));
+            // Resolve/intern all Xbox tokens for this contiguous destination run BEFORE locking
+            // `dst_entry.slots` to preserve strict lock order (`tokens` -> `slots`).
+            let token_words = if is_xbox {
+                let mut inputs = Vec::new();
+                if inputs.try_reserve_exact(run_count_usize).is_err() {
+                    return false;
+                }
+                for (i, slot_val) in run_src_slice.iter().enumerate() {
+                    if run_retired.is_some_and(|m| m[i]) {
+                        inputs.push(XboxCopyTokenSlot::Zero);
+                        continue;
+                    }
+                    match *slot_val {
+                        CpuDescriptorSlot::Shader(desc) => {
+                            let uav_sub = uav_run.and_then(|u| u[i]);
+                            let buf_meta = buf_meta_run.and_then(|b| b[i]);
+                            inputs.push(XboxCopyTokenSlot::Descriptor {
+                                desc,
+                                uav_subresource: uav_sub,
+                                buffer_view_meta: buf_meta,
+                            });
+                        }
+                        CpuDescriptorSlot::Empty => inputs.push(XboxCopyTokenSlot::Zero),
+                        _ => inputs.push(XboxCopyTokenSlot::Skip),
+                    }
+                }
+                let Some(words) = descriptors.intern_xbox_token_batch(dst_entry.desc.ty, &inputs)
+                else {
+                    return false;
+                };
+                Some(words)
             } else {
-                src
+                None
             };
-            let old = *dst;
-            *dst = effective;
-            let old_view = crate::heap::slot_texture_view_id(old);
-            let new_view = crate::heap::slot_texture_view_id(effective);
-            if old_view != new_view {
-                let index = index_guard.get_or_insert_with(|| {
-                    chunk
-                        .dst_entry
-                        .texture_view_slots
-                        .write()
-                        .unwrap_or_else(|p| p.into_inner())
-                });
-                crate::heap::apply_texture_view_slot_change(
-                    index,
-                    chunk.dst_slot + i as u32,
-                    old_view,
-                    new_view,
-                );
-            }
-        }
-        drop(index_guard);
-        drop(dst_slots);
-        if has_retired {
-            let mask = chunk_retired.expect("checked has_retired");
-            for (i, &is_ret) in mask.iter().enumerate() {
-                let dst_slot = chunk.dst_slot + i as u32;
-                if is_ret {
-                    chunk.dst_entry.set_uav_subresource(dst_slot, None);
-                    chunk.dst_entry.set_buffer_view_meta(dst_slot, None);
+            let mut dst_slots = dst_entry.slots.write().unwrap_or_else(|p| p.into_inner());
+            let Some(dst_slice) = dst_slots.get_mut(start..end) else {
+                return false;
+            };
+            let mut index_guard = None;
+            for (i, (dst, &src)) in dst_slice.iter_mut().zip(run_src_slice.iter()).enumerate() {
+                let effective = if run_retired.is_some_and(|m| m[i])
+                    && let Some(nd) = null_desc
+                {
+                    CpuDescriptorSlot::Shader(nd)
                 } else {
-                    let uav = uav_snapshot
-                        .as_ref()
-                        .and_then(|u| u.get(cursor + i).copied().flatten());
-                    let buf_meta = buf_meta_snapshot.get(cursor + i).copied().flatten();
-                    chunk.dst_entry.set_uav_subresource(dst_slot, uav);
-                    chunk.dst_entry.set_buffer_view_meta(dst_slot, buf_meta);
+                    src
+                };
+                let old = *dst;
+                *dst = effective;
+                let old_view = crate::heap::slot_texture_view_id(old);
+                let new_view = crate::heap::slot_texture_view_id(effective);
+                if old_view != new_view {
+                    let index = index_guard.get_or_insert_with(|| {
+                        dst_entry
+                            .texture_view_slots
+                            .write()
+                            .unwrap_or_else(|p| p.into_inner())
+                    });
+                    crate::heap::apply_texture_view_slot_change(
+                        index,
+                        dst_start + i as u32,
+                        old_view,
+                        new_view,
+                    );
                 }
             }
-        } else {
-            chunk.dst_entry.copy_uav_subresources_from(
-                &chunk.src_entry,
-                chunk.src_slot,
-                chunk.dst_slot,
-                chunk.count,
+            drop(index_guard);
+            let _ = apply_slot_map_run(
+                &dst_entry.uav_subresources,
+                dst_start,
+                run_count,
+                uav_run,
+                run_retired,
             );
-            chunk.dst_entry.copy_buffer_view_meta_from(
-                &chunk.src_entry,
-                chunk.src_slot,
-                chunk.dst_slot,
-                chunk.count,
-            );
-        }
-        if is_xbox && let Some(ref uavs) = uav_snapshot {
-            for (i, slot_val) in src_slice.iter().enumerate() {
-                let dst_slot = chunk.dst_slot + i as u32;
-                if chunk_retired.is_some_and(|m| m[i]) {
-                    let _ = descriptors.write_xbox_slot_token(&chunk.dst_entry, dst_slot, [0; 4]);
-                    continue;
-                }
-                match *slot_val {
-                    CpuDescriptorSlot::Shader(desc) => {
-                        let uav_sub = uavs.get(cursor + i).copied().flatten();
-                        let buf_meta = buf_meta_snapshot.get(cursor + i).copied().flatten();
-                        descriptors.record_xbox_slot_token_with_meta(
-                            &chunk.dst_entry,
-                            dst_slot,
-                            desc,
-                            uav_sub,
-                            buf_meta,
-                        );
-                    }
-                    CpuDescriptorSlot::Empty => {
-                        let _ =
-                            descriptors.write_xbox_slot_token(&chunk.dst_entry, dst_slot, [0; 4]);
-                    }
-                    _ => {}
-                }
+            if apply_slot_map_run(
+                &dst_entry.buffer_view_meta,
+                dst_start,
+                run_count,
+                buf_meta_run,
+                run_retired,
+            ) {
+                dst_entry.clear_reconciled_shadow_gen_preserving_patched();
             }
+            drop(dst_slots);
+            if let Some(ref words) = token_words {
+                descriptors.write_xbox_slot_tokens_run(dst_entry, dst_start, words);
+            }
+            copied_runs = copied_runs.saturating_add(1);
+            copied_slots = copied_slots.saturating_add(u64::from(run_count));
         }
-        cursor = slice_end;
+        cursor = run_end_cursor;
+    }
+    if copied_slots > 0 || copied_runs > 0 {
+        descriptors.record_copied_run_stats(copied_slots, copied_runs);
     }
     cursor == snapshot.len()
 }
@@ -770,36 +843,51 @@ fn copy_cpu_view_descriptor_chunks(
         destroy_texture_views(host, &prepared_views);
         return false;
     }
-    for write in &writes {
-        let old_view = {
-            let mut dst_slots = write
-                .dst_entry
-                .slots
-                .write()
-                .unwrap_or_else(|p| p.into_inner());
-            let Some(target) = dst_slots.get_mut(write.dst_slot as usize) else {
-                drop(dst_slots);
-                if let CpuDescriptorSlot::Rtv { view, .. } | CpuDescriptorSlot::Dsv { view, .. } =
-                    write.replacement
-                {
-                    host.destroy_texture_view(view);
-                }
-                continue;
+    let mut write_idx = 0usize;
+    let mut copied_runs = 0u64;
+    let mut copied_slots = 0u64;
+    while write_idx < writes.len() {
+        let run_start = write_idx;
+        let dst_entry = &writes[run_start].dst_entry;
+        let mut expected_slot = writes[run_start].dst_slot;
+        write_idx += 1;
+        while write_idx < writes.len() {
+            let Some(next_slot) = expected_slot.checked_add(1) else {
+                break;
             };
-            let old = match *target {
-                CpuDescriptorSlot::Rtv { view, .. } | CpuDescriptorSlot::Dsv { view, .. } => {
-                    Some(view)
-                }
-                _ => None,
-            };
-            *target = write.replacement;
-            old
-        };
-        if let Some(old) = old_view {
-            old_views.push(old);
+            let next = &writes[write_idx];
+            if !Arc::ptr_eq(dst_entry, &next.dst_entry) || next.dst_slot != next_slot {
+                break;
+            }
+            expected_slot = next_slot;
+            write_idx += 1;
         }
+        let mut stale_views = Vec::new();
+        {
+            let mut dst_slots = dst_entry.slots.write().unwrap_or_else(|p| p.into_inner());
+            for write in &writes[run_start..write_idx] {
+                let Some(target) = dst_slots.get_mut(write.dst_slot as usize) else {
+                    if let CpuDescriptorSlot::Rtv { view, .. }
+                    | CpuDescriptorSlot::Dsv { view, .. } = write.replacement
+                    {
+                        stale_views.push(view);
+                    }
+                    continue;
+                };
+                if let CpuDescriptorSlot::Rtv { view, .. } | CpuDescriptorSlot::Dsv { view, .. } =
+                    *target
+                {
+                    old_views.push(view);
+                }
+                *target = write.replacement;
+            }
+        }
+        destroy_texture_views(host, &stale_views);
+        copied_runs = copied_runs.saturating_add(1);
+        copied_slots = copied_slots.saturating_add((write_idx - run_start) as u64);
     }
     reaper.retire_batch(&old_views);
+    crate::frame_cost::add_descriptor_copy(copied_slots, copied_runs);
     true
 }
 

@@ -677,7 +677,17 @@ pub struct DescriptorScans {
     pub off_submit_slots: u64,
     /// Time those syncs took, scan included.
     pub off_submit_ms: f64,
+    /// Exclusive write locks taken on the Xbox descriptor token table.
+    pub token_exclusive_locks: u64,
+    /// Descriptor token lookups satisfied under the shared read lock.
+    pub token_shared_hits: u64,
+    /// Descriptor slots copied by `CopyDescriptors*`.
+    pub copied_slots: u64,
+    /// Contiguous destination runs committed by `CopyDescriptors*`.
+    pub copied_runs: u64,
 }
+
+const DESCRIPTOR_COUNTER_COUNT: usize = 22;
 
 /// What one sync spent after its scan.
 #[derive(Clone, Copy, Debug, Default)]
@@ -710,6 +720,10 @@ struct DescriptorCounters {
     off_submit_syncs: AtomicU64,
     off_submit_slots: AtomicU64,
     off_submit_ns: AtomicU64,
+    token_exclusive_locks: AtomicU64,
+    token_shared_hits: AtomicU64,
+    copied_slots: AtomicU64,
+    copied_runs: AtomicU64,
 }
 
 impl DescriptorCounters {
@@ -733,11 +747,15 @@ impl DescriptorCounters {
             off_submit_syncs: AtomicU64::new(0),
             off_submit_slots: AtomicU64::new(0),
             off_submit_ns: AtomicU64::new(0),
+            token_exclusive_locks: AtomicU64::new(0),
+            token_shared_hits: AtomicU64::new(0),
+            copied_slots: AtomicU64::new(0),
+            copied_runs: AtomicU64::new(0),
         }
     }
 
     /// The counters since the session began, unconverted.
-    fn read(&self) -> [u64; 18] {
+    fn read(&self) -> [u64; DESCRIPTOR_COUNTER_COUNT] {
         [
             &self.submissions,
             &self.slots,
@@ -757,6 +775,10 @@ impl DescriptorCounters {
             &self.off_submit_syncs,
             &self.off_submit_slots,
             &self.off_submit_ns,
+            &self.token_exclusive_locks,
+            &self.token_shared_hits,
+            &self.copied_slots,
+            &self.copied_runs,
         ]
         .map(|counter| counter.load(Ordering::Relaxed))
     }
@@ -823,7 +845,10 @@ impl UploadCounters {
 }
 
 /// `now - seen` in reported units.
-fn descriptor_scans(now: [u64; 18], seen: [u64; 18]) -> DescriptorScans {
+fn descriptor_scans(
+    now: [u64; DESCRIPTOR_COUNTER_COUNT],
+    seen: [u64; DESCRIPTOR_COUNTER_COUNT],
+) -> DescriptorScans {
     let [
         submissions,
         slots,
@@ -843,6 +868,10 @@ fn descriptor_scans(now: [u64; 18], seen: [u64; 18]) -> DescriptorScans {
         off_submit_syncs,
         off_submit_slots,
         off_submit_ns,
+        token_exclusive_locks,
+        token_shared_hits,
+        copied_slots,
+        copied_runs,
     ] = std::array::from_fn(|i| now[i].saturating_sub(seen[i]));
     let measured_ms = if cycles == 0 {
         0.0
@@ -867,6 +896,10 @@ fn descriptor_scans(now: [u64; 18], seen: [u64; 18]) -> DescriptorScans {
         off_submit_syncs,
         off_submit_slots,
         off_submit_ms: off_submit_ns as f64 / 1e6,
+        token_exclusive_locks,
+        token_shared_hits,
+        copied_slots,
+        copied_runs,
     }
 }
 
@@ -927,7 +960,7 @@ pub(crate) fn count_this_test_thread() {
 /// The descriptor counters since the process started.
 #[cfg(test)]
 pub(crate) fn descriptor_totals() -> DescriptorScans {
-    descriptor_scans(DESCRIPTOR.read(), [0; 18])
+    descriptor_scans(DESCRIPTOR.read(), [0; DESCRIPTOR_COUNTER_COUNT])
 }
 
 /// CPU cycles the calling thread has used.
@@ -989,6 +1022,33 @@ pub(crate) fn add_descriptor_changed_blocks(blocks: u64) {
     DESCRIPTOR
         .changed_blocks
         .fetch_add(blocks, Ordering::Relaxed);
+}
+
+/// Count one exclusive write lock taken on the descriptor token table.
+#[inline]
+pub(crate) fn add_descriptor_token_exclusive_lock() {
+    add_when_enabled(&DESCRIPTOR.token_exclusive_locks, 1);
+}
+
+/// Count descriptor token lookups satisfied under the shared read lock.
+#[inline]
+pub(crate) fn add_descriptor_token_shared_hits(hits: u64) {
+    if hits > 0 {
+        add_when_enabled(&DESCRIPTOR.token_shared_hits, hits);
+    }
+}
+
+/// Count `CopyDescriptors*` copied slots and contiguous destination runs.
+#[inline]
+pub(crate) fn add_descriptor_copy(slots: u64, runs: u64) {
+    if enabled() {
+        if slots > 0 {
+            DESCRIPTOR.copied_slots.fetch_add(slots, Ordering::Relaxed);
+        }
+        if runs > 0 {
+            DESCRIPTOR.copied_runs.fetch_add(runs, Ordering::Relaxed);
+        }
+    }
 }
 
 fn upload_copies(now: [u64; 7], seen: [u64; 7]) -> UploadCopies {
@@ -1192,8 +1252,8 @@ struct Session {
     lists_rebegun_seen: u64,
     hashed_seen: u64,
     submits_seen: u64,
-    descriptors_start: [u64; 18],
-    descriptors_seen: [u64; 18],
+    descriptors_start: [u64; DESCRIPTOR_COUNTER_COUNT],
+    descriptors_seen: [u64; DESCRIPTOR_COUNTER_COUNT],
     uploads_start: [u64; 7],
     uploads_seen: [u64; 7],
     frames: u64,
@@ -1457,6 +1517,19 @@ pub fn format_slow_frame(f: &SlowFrame) -> String {
             d.off_submit_syncs,
             d.off_submit_slots,
             d.off_submit_ms
+        );
+    }
+    let d = f.descriptors;
+    if d.token_exclusive_locks > 0
+        || d.token_shared_hits > 0
+        || d.copied_slots > 0
+        || d.copied_runs > 0
+    {
+        let _ = write!(
+            line,
+            " desc_token_exclusive_locks={} desc_token_shared_hits={} \
+             desc_copied_slots={} desc_copied_runs={}",
+            d.token_exclusive_locks, d.token_shared_hits, d.copied_slots, d.copied_runs
         );
     }
     if f.uploads.staged_bytes > 0 {

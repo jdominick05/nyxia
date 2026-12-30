@@ -565,6 +565,15 @@ impl HeapEntry {
 
     /// Record or clear subresource metadata for a UAV descriptor slot.
     pub fn set_uav_subresource(&self, slot: u32, sub: Option<UavTextureSubresource>) {
+        if sub.is_none()
+            && self
+                .uav_subresources
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_empty()
+        {
+            return;
+        }
         let mut map = self
             .uav_subresources
             .write()
@@ -630,6 +639,15 @@ impl HeapEntry {
 
     /// Record or clear sparse buffer-view metadata for a `CBV_SRV_UAV` descriptor slot (`#1066`).
     pub fn set_buffer_view_meta(&self, slot: u32, meta: Option<BufferViewMeta>) {
+        if meta.is_none()
+            && self
+                .buffer_view_meta
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_empty()
+        {
+            return;
+        }
         let mut map = self
             .buffer_view_meta
             .write()
