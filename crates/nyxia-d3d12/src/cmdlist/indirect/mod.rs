@@ -579,6 +579,9 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
 
     // 10. Multi-argument (state-changing) signatures: bounded CPU expansion when uncounted & host-visible.
     if sig.arguments.len() > 1 {
+        // Not only once something is recorded: a promotion or a copy to a shadow goes to the host
+        // before it, and may be all that comes of the call.
+        epoch.keep();
         execute_multi_arg_cpu_expanded(
             this,
             obj,
@@ -592,7 +595,6 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
             arg_host_off,
             required_span,
         );
-        epoch.keep_if_recorded();
         return;
     }
 
@@ -735,6 +737,7 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
         IndirectArgumentDesc::Draw
         | IndirectArgumentDesc::DrawIndexed
         | IndirectArgumentDesc::DispatchMesh => {
+            epoch.keep();
             execute_single_arg_graphics(
                 obj,
                 terminal,
@@ -744,9 +747,9 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
                 &resolved_arg,
                 resolved_count.as_ref(),
             );
-            epoch.keep_if_recorded();
         }
         IndirectArgumentDesc::Dispatch => {
+            epoch.keep();
             execute_single_arg_dispatch(
                 obj,
                 ExecuteIndirectActionKind::Dispatch,
@@ -755,9 +758,9 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
                 &resolved_arg,
                 resolved_count.as_ref(),
             );
-            epoch.keep_if_recorded();
         }
         desc if is_xbox_ext_compute_dispatch(desc) => {
+            epoch.keep();
             execute_single_arg_dispatch(
                 obj,
                 ExecuteIndirectActionKind::XboxExt,
@@ -766,7 +769,6 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
                 &resolved_arg,
                 resolved_count.as_ref(),
             );
-            epoch.keep_if_recorded();
         }
         _ => {
             reject_indirect(

@@ -16,7 +16,7 @@ use gantry_host_api::{BufferId, CommandListId, HostGpu, TextureId};
 use std::sync::{Arc, MutexGuard, Weak};
 
 use super::ID3D12GraphicsCommandList;
-use super::recording::{Recording, ReplayOp};
+use super::recording::{Recording, ReplayOpRef};
 use super::shadow_arena::ShadowArenaOwner;
 
 pub(super) use dual_plane::{
@@ -216,18 +216,27 @@ fn restore_indirect_chunks_for_barriers(
     }
 }
 
+fn emit_barriers_slice(
+    host: &dyn HostGpu,
+    rec: &mut Recording,
+    cmd: CommandListId,
+    barriers: &[Barrier],
+) {
+    if barriers.is_empty() {
+        return;
+    }
+    restore_indirect_chunks_for_barriers(host, rec, cmd, barriers);
+    let r = host.barriers(cmd, barriers);
+    rec.record_op(r, ReplayOpRef::Barriers(barriers));
+}
+
 fn emit_barriers_op(
     host: &dyn HostGpu,
     rec: &mut Recording,
     cmd: CommandListId,
     barriers: Vec<Barrier>,
 ) {
-    if barriers.is_empty() {
-        return;
-    }
-    restore_indirect_chunks_for_barriers(host, rec, cmd, &barriers);
-    let r = host.barriers(cmd, &barriers);
-    rec.record_op(r, ReplayOp::Barriers(barriers));
+    emit_barriers_slice(host, rec, cmd, &barriers);
 }
 
 fn emit_global_barriers_op(
@@ -249,7 +258,7 @@ fn emit_global_barriers_op(
         }
     }
     let r = host.global_barriers(cmd, &barriers);
-    rec.record_op(r, ReplayOp::GlobalBarriers(barriers));
+    rec.record_op(r, ReplayOpRef::GlobalBarriers(&barriers));
 }
 
 fn emit_barriers_with_tex_transitions(
@@ -266,7 +275,7 @@ fn emit_barriers_with_tex_transitions(
     restore_indirect_chunks_for_barriers(host, rec, cmd, &barriers);
     let r = host.barriers(cmd, &barriers);
     let ok = r.is_ok();
-    rec.record_op(r, ReplayOp::Barriers(barriers));
+    rec.record_op(r, ReplayOpRef::Barriers(&barriers));
     if ok {
         rec.pending_xbox_texture_transitions.extend(tex_transitions);
         rec.pending_texture_state_transitions

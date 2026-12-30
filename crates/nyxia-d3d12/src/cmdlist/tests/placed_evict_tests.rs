@@ -983,12 +983,12 @@ fn assert_unmapped_after_eviction_refuses_all_uses(kind: PlacedKind) {
         h.host.take_copies().is_empty(),
         "{kind:?}: CopyBufferRegion must not emit a copy after unmap"
     );
-    let holds_epoch = || {
-        let rec = h.cl.state.recording.lock().unwrap();
+    let holds_epoch = |cl: &ComPtr<crate::cmdlist::ID3D12GraphicsCommandList>| {
+        let rec = cl.state.recording.lock().unwrap();
         rec.recording_epoch.is_some()
     };
     assert!(
-        !holds_epoch(),
+        !holds_epoch(&h.cl),
         "{kind:?}: a refused copy on an empty list must not hold up later mappings"
     );
 
@@ -1005,10 +1005,15 @@ fn assert_unmapped_after_eviction_refuses_all_uses(kind: PlacedKind) {
         h.host.take_descriptor_writes().is_empty(),
         "{kind:?}: CreateShaderResourceView must not write a descriptor after unmap"
     );
-    h.transition_barrier_for_placed(&res);
+    let empty = h.new_cmdlist();
+    h.transition_barrier_for_placed_on(&empty, &res);
     assert!(
         h.host.take_barriers().is_empty(),
         "{kind:?}: ResourceBarrier must not emit a barrier after unmap"
+    );
+    assert!(
+        !holds_epoch(&empty),
+        "{kind:?}: a refused barrier on an empty list must not hold up later mappings"
     );
 
     assert_eq!(

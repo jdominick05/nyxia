@@ -26,8 +26,8 @@ use std::sync::Arc;
 use super::super::barriers::{
     mark_dual_plane_dirty, sync_dual_plane_depth_to_storage, transition_dual_backing_range,
 };
-use super::super::epoch_pin::give_back_fresh_epoch;
-use super::super::recording::ReplayOp;
+use super::super::epoch_pin::EpochForLookup;
+use super::super::recording::ReplayOpRef;
 use super::super::roots::ffi_array;
 use super::super::{ID3D12GraphicsCommandList, is_active_cmdlist};
 use super::footprint::uav_staging_row_pitch;
@@ -137,6 +137,10 @@ unsafe fn record_clear_uav(
         return;
     };
 
+    // A buffer is looked up under an epoch, and given back if the clear comes to nothing.
+    let epoch = matches!(res.state.inner.handle, ResourceHandle::Buffer(_))
+        .then(|| EpochForLookup::take_if_open(obj))
+        .flatten();
     let mut rec = obj
         .state
         .recording
@@ -148,8 +152,6 @@ unsafe fn record_clear_uav(
 
     match (uav_slot, res.state.inner.handle) {
         (UavSlot::Buffer(bv), ResourceHandle::Buffer(_)) => {
-            let fresh = rec.recording_epoch.is_none();
-            rec.ensure_recording_epoch();
             let resolved = match res.state.inner.try_buffer_handle_fast() {
                 Some(Ok(h)) => h,
                 Some(Err(())) => {
@@ -175,7 +177,6 @@ unsafe fn record_clear_uav(
                                 break 'found (again, h);
                             }
                         }
-                        give_back_fresh_epoch(obj, fresh);
                         return;
                     };
                     rec = again;
@@ -263,6 +264,9 @@ unsafe fn record_clear_uav(
             if max_span_len == 0 {
                 return;
             }
+            if let Some(epoch) = epoch {
+                epoch.keep();
+            }
             // Zero-staging fast path via RFC 0025 `fill_buffer` when the host supports it and
             // every span is a non-empty 4-byte-aligned slice of a 4-byte-repeating pattern.
             let can_fill_buffer = obj.state.host.features().transfer_clears_and_resolve
@@ -339,7 +343,7 @@ unsafe fn record_clear_uav(
                             }
                         }
                         let orig_fill = BufferFill::new(dst_buf, dst_off, len, word);
-                        rec.record_op_for(op, span_res, ReplayOp::FillBuffer(orig_fill));
+                        rec.record_op_for(op, span_res, ReplayOpRef::FillBuffer(&orig_fill));
                     }
                     return;
                 }
@@ -349,7 +353,7 @@ unsafe fn record_clear_uav(
                     ResourceState::CopyDest,
                 );
                 let r = obj.state.host.barriers(cmd, &[barrier_to_dst]);
-                rec.record_op_for(op, r, ReplayOp::Barriers(vec![barrier_to_dst]));
+                rec.record_op_for(op, r, ReplayOpRef::Barriers(&[barrier_to_dst]));
                 for (off, len) in spans {
                     let Some(dst_off) = off.checked_add(host_base_off) else {
                         rec.record_err_for(op, Err(GpuError::OutOfRange));
@@ -357,7 +361,7 @@ unsafe fn record_clear_uav(
                     };
                     let fill = BufferFill::new(dst_buf, dst_off, len, word);
                     let r = obj.state.host.fill_buffer(cmd, &fill);
-                    rec.record_op_for(op, r, ReplayOp::FillBuffer(fill));
+                    rec.record_op_for(op, r, ReplayOpRef::FillBuffer(&fill));
                 }
                 let barrier_to_uav = Barrier::buffer(
                     dst_buf,
@@ -365,7 +369,7 @@ unsafe fn record_clear_uav(
                     ResourceState::UnorderedAccess,
                 );
                 let r = obj.state.host.barriers(cmd, &[barrier_to_uav]);
-                rec.record_op_for(op, r, ReplayOp::Barriers(vec![barrier_to_uav]));
+                rec.record_op_for(op, r, ReplayOpRef::Barriers(&[barrier_to_uav]));
                 return;
             }
             // Keep the staging chunk size an exact multiple of `elem_size` when splitting large
@@ -477,7 +481,7 @@ unsafe fn record_clear_uav(
                             dst_buf,
                             dst_cursor,
                         );
-                        rec.record_op_for(op, copy_res, ReplayOp::CopyBuffer(orig_copy));
+                        rec.record_op_for(op, copy_res, ReplayOpRef::CopyBuffer(&orig_copy));
                         cursor += take;
                         remaining -= take;
                     }
@@ -490,7 +494,7 @@ unsafe fn record_clear_uav(
                 ResourceState::CopyDest,
             );
             let r = obj.state.host.barriers(cmd, &[barrier_to_dst]);
-            rec.record_op_for(op, r, ReplayOp::Barriers(vec![barrier_to_dst]));
+            rec.record_op_for(op, r, ReplayOpRef::Barriers(&[barrier_to_dst]));
             for (off, len) in spans {
                 let mut cursor = off;
                 let mut remaining = len;
@@ -503,7 +507,7 @@ unsafe fn record_clear_uav(
                     let copy =
                         BufferCopy::new(BufferRange::new(staging_id, 0, take), dst_buf, dst_cursor);
                     let r = obj.state.host.copy_buffer(cmd, &copy);
-                    rec.record_op_for(op, r, ReplayOp::CopyBuffer(copy));
+                    rec.record_op_for(op, r, ReplayOpRef::CopyBuffer(&copy));
                     cursor += take;
                     remaining -= take;
                 }
@@ -514,7 +518,7 @@ unsafe fn record_clear_uav(
                 ResourceState::UnorderedAccess,
             );
             let r = obj.state.host.barriers(cmd, &[barrier_to_uav]);
-            rec.record_op_for(op, r, ReplayOp::Barriers(vec![barrier_to_uav]));
+            rec.record_op_for(op, r, ReplayOpRef::Barriers(&[barrier_to_uav]));
         }
         (
             UavSlot::StorageTexture {
@@ -710,7 +714,7 @@ unsafe fn record_clear_uav(
                         ResourceState::CopyDest,
                     );
                     let r = obj.state.host.barriers(cmd, &[barrier_to_dst]);
-                    rec.record_op_for(op, r, ReplayOp::Barriers(vec![barrier_to_dst]));
+                    rec.record_op_for(op, r, ReplayOpRef::Barriers(&[barrier_to_dst]));
                     let r = obj
                         .state
                         .host
@@ -718,7 +722,7 @@ unsafe fn record_clear_uav(
                     rec.record_op_for(
                         op,
                         r,
-                        ReplayOp::ClearColorTexture {
+                        ReplayOpRef::ClearColorTexture {
                             texture: tex_id,
                             subresource: range,
                             color,
@@ -731,7 +735,7 @@ unsafe fn record_clear_uav(
                         ResourceState::UnorderedAccess,
                     );
                     let r = obj.state.host.barriers(cmd, &[barrier_to_uav]);
-                    rec.record_op_for(op, r, ReplayOp::Barriers(vec![barrier_to_uav]));
+                    rec.record_op_for(op, r, ReplayOpRef::Barriers(&[barrier_to_uav]));
                     if let (Some(dual), Some(aspect)) = (dual, dual_aspect) {
                         mark_dual_plane_dirty(
                             dual,
@@ -767,12 +771,12 @@ unsafe fn record_clear_uav(
                     ResourceState::RenderTarget,
                 );
                 let r = obj.state.host.barriers(cmd, &[barrier_to_rt]);
-                rec.record_op_for(op, r, ReplayOp::Barriers(vec![barrier_to_rt]));
+                rec.record_op_for(op, r, ReplayOpRef::Barriers(&[barrier_to_rt]));
                 let r = obj.state.host.clear_render_target(cmd, view_id, color);
                 rec.record_op_for(
                     op,
                     r,
-                    ReplayOp::ClearRenderTarget {
+                    ReplayOpRef::ClearRenderTarget {
                         view: view_id,
                         color,
                     },
@@ -784,7 +788,7 @@ unsafe fn record_clear_uav(
                     ResourceState::UnorderedAccess,
                 );
                 let r = obj.state.host.barriers(cmd, &[barrier_to_uav]);
-                rec.record_op_for(op, r, ReplayOp::Barriers(vec![barrier_to_uav]));
+                rec.record_op_for(op, r, ReplayOpRef::Barriers(&[barrier_to_uav]));
                 if let (Some(dual), Some(aspect)) = (dual, dual_aspect) {
                     mark_dual_plane_dirty(
                         dual,
@@ -912,7 +916,7 @@ unsafe fn record_clear_uav(
                 ResourceState::CopyDest,
             );
             let r = obj.state.host.barriers(cmd, &[barrier_to_dst]);
-            rec.record_op_for(op, r, ReplayOp::Barriers(vec![barrier_to_dst]));
+            rec.record_op_for(op, r, ReplayOpRef::Barriers(&[barrier_to_dst]));
             for rect in prepared {
                 if res_dim == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
                     let slice_range = SubresourceRange {
@@ -936,7 +940,7 @@ unsafe fn record_clear_uav(
                             extent: Extent3::new(rect.w, rect.h, 1),
                         };
                         let r = obj.state.host.copy_buffer_to_texture(cmd, &copy);
-                        rec.record_op_for(op, r, ReplayOp::CopyBufferToTexture(copy));
+                        rec.record_op_for(op, r, ReplayOpRef::CopyBufferToTexture(&copy));
                     }
                 } else {
                     for layer in sub.base_layer..sub.base_layer.saturating_add(sub.layer_count) {
@@ -960,7 +964,7 @@ unsafe fn record_clear_uav(
                             extent: Extent3::new(rect.w, rect.h, 1),
                         };
                         let r = obj.state.host.copy_buffer_to_texture(cmd, &copy);
-                        rec.record_op_for(op, r, ReplayOp::CopyBufferToTexture(copy));
+                        rec.record_op_for(op, r, ReplayOpRef::CopyBufferToTexture(&copy));
                     }
                 }
             }
@@ -971,7 +975,7 @@ unsafe fn record_clear_uav(
                 ResourceState::UnorderedAccess,
             );
             let r = obj.state.host.barriers(cmd, &[barrier_to_uav]);
-            rec.record_op_for(op, r, ReplayOp::Barriers(vec![barrier_to_uav]));
+            rec.record_op_for(op, r, ReplayOpRef::Barriers(&[barrier_to_uav]));
             if let (Some(dual), Some(aspect)) = (dual, dual_aspect) {
                 mark_dual_plane_dirty(
                     dual,

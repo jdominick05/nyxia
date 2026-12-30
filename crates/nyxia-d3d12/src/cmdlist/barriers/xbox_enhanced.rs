@@ -19,6 +19,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
+use super::super::epoch_pin::EpochForLookup;
 use super::super::recording::PendingBottomOfPipeWrite;
 use super::super::roots::ffi_array;
 use super::super::{ID3D12GraphicsCommandList, is_active_cmdlist};
@@ -524,6 +525,11 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
     )> = Vec::new();
     let mut pending_state_transitions: Vec<(Weak<ResourceInner>, ResourceState)> = Vec::new();
 
+    // Kept unless every barrier is on a buffer and every one was refused.
+    let Some(epoch) = EpochForLookup::take_if_open(obj) else {
+        return S_OK;
+    };
+    let mut recorded = global_count != 0 || texture_count != 0;
     let mut rec = obj
         .state
         .recording
@@ -806,10 +812,14 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
                                     skipped_count = skipped_count.saturating_add(1);
                                     continue;
                                 }
-                                BarrierBufferStep::CmdListClosed => return S_OK,
+                                BarrierBufferStep::CmdListClosed => {
+                                    epoch.keep();
+                                    return S_OK;
+                                }
                             }
                         }
                     };
+                    recorded = true;
                     push_buffer_barrier_with_shadow(
                         &mut translated,
                         shadow_arena,
@@ -831,6 +841,9 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
         pending_tex_transitions,
         pending_state_transitions,
     );
+    if recorded {
+        epoch.keep();
+    }
     trace_xbox_ext_slot_status(
         146,
         "live",

@@ -30,7 +30,7 @@ use super::super::barriers::{
 };
 use super::super::epoch_pin::{resolve_buffer_for_recording, resolve_two_buffers_for_recording};
 use super::super::readback::PendingB4g4r4a4Readback;
-use super::super::recording::{Recording, ReplayOp};
+use super::super::recording::{Recording, ReplayOpRef};
 use super::super::{ID3D12GraphicsCommandList, ffi_read_aligned, ffi_read_opt_aligned};
 use super::footprint::{
     buffer_texture_copy_byte_span, clamp_bc_edge_extent, footprint_slice_pitch_and_origin_offset,
@@ -177,7 +177,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_buffer_region(
     );
     // Retain the original (pre-redirect) `BufferCopy` in `replay_ops` so replaying after shadow
     // creation, refresh, or eviction resolves against the live `ShadowArenaOwner` state (`#1054`).
-    rec.record_op_for("CopyBufferRegion", r, ReplayOp::CopyBuffer(copy));
+    rec.record_op_for("CopyBufferRegion", r, ReplayOpRef::CopyBuffer(&copy));
 }
 }
 nyxia_guest_fn! {
@@ -569,7 +569,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_texture_region(
             rec.record_op_for(
                 "CopyTextureRegion",
                 r,
-                ReplayOp::CopyTextureToBuffer(copy),
+                ReplayOpRef::CopyTextureToBuffer(&copy),
             );
             trace_cmdlist_copy(
                 "CopyTextureRegion",
@@ -894,7 +894,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_texture_region(
             rec.record_op_for(
                 "CopyTextureRegion",
                 r,
-                ReplayOp::CopyBufferToTexture(copy),
+                ReplayOpRef::CopyBufferToTexture(&copy),
             );
             trace_cmdlist_copy(
                 "CopyTextureRegion",
@@ -1008,7 +1008,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_texture_region(
                 extent,
             };
             let r = obj.state.host.copy_texture(cmd, &copy);
-            rec.record_op_for("CopyTextureRegion", r, ReplayOp::CopyTexture(copy));
+            rec.record_op_for("CopyTextureRegion", r, ReplayOpRef::CopyTexture(&copy));
             trace_cmdlist_copy(
                 "CopyTextureRegion",
                 "tex_to_tex",
@@ -1123,7 +1123,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_resource(
             );
             // Retain the original (pre-redirect) `BufferCopy` in `replay_ops` so replaying after
             // shadow creation, refresh, or eviction resolves against live shadow state (`#1054`).
-            rec.record_op_for("CopyResource", r, ReplayOp::CopyBuffer(copy));
+            rec.record_op_for("CopyResource", r, ReplayOpRef::CopyBuffer(&copy));
             trace_cmdlist_copy(
                 "CopyResource",
                 "buf_to_buf",

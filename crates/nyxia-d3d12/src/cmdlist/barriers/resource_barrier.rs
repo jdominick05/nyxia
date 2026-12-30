@@ -17,6 +17,7 @@ use std::ffi::c_void;
 use std::sync::{Arc, Weak};
 
 use super::super::ID3D12GraphicsCommandList;
+use super::super::epoch_pin::EpochForLookup;
 use super::super::roots::ffi_array;
 use super::dual_plane::{apply_dual_transition, sync_dual_plane_depth_to_storage};
 use super::{
@@ -24,6 +25,20 @@ use super::{
     emit_barriers_with_tex_transitions, emit_global_barriers_op, push_buffer_barrier_with_shadow,
     resolve_evicted_barrier_buffer_slow,
 };
+
+/// Whether the barrier is on one buffer that was placed over imported memory.
+fn is_on_imported_buffer(barrier: &D3D12_RESOURCE_BARRIER) -> bool {
+    let resource = match barrier.ty {
+        // SAFETY: `barrier.ty == TRANSITION`.
+        D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => unsafe { barrier.u.transition }.resource,
+        // SAFETY: `barrier.ty == UAV`.
+        D3D12_RESOURCE_BARRIER_TYPE_UAV => unsafe { barrier.u.uav }.resource,
+        _ => return false,
+    };
+    // SAFETY: Valid `ID3D12Resource` pointer or null.
+    unsafe { ID3D12Resource::from_raw(resource) }
+        .is_some_and(|resource| resource.state.inner.has_dynamic_import())
+}
 
 nyxia_guest_fn! {
 pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
@@ -230,6 +245,11 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
     )> = Vec::new();
     let mut pending_state_transitions: Vec<(Weak<ResourceInner>, ResourceState)> = Vec::new();
 
+    // Kept unless every barrier is on a buffer and every one was refused.
+    let Some(epoch) = EpochForLookup::take_if_open(obj) else {
+        return;
+    };
+    let mut recorded = !slice.iter().all(is_on_imported_buffer);
     let mut rec = obj
         .state
         .recording
@@ -354,10 +374,11 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
                                     cmd = next_cmd;
                                     continue;
                                 }
-                                BarrierBufferStep::CmdListClosed => return,
+                                BarrierBufferStep::CmdListClosed => return epoch.keep(),
                             }
                         }
                     };
+                    recorded = true;
                     push_buffer_barrier_with_shadow(
                         &mut translated,
                         shadow_arena,
@@ -538,10 +559,11 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
                                         cmd = next_cmd;
                                         continue;
                                     }
-                                    BarrierBufferStep::CmdListClosed => return,
+                                    BarrierBufferStep::CmdListClosed => return epoch.keep(),
                                 }
                             }
                         };
+                        recorded = true;
                         push_buffer_barrier_with_shadow(
                             &mut translated,
                             shadow_arena,
@@ -596,5 +618,8 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resource_barrier(
         pending_state_transitions,
     );
     emit_global_barriers_op(&*obj.state.host, &mut rec, cmd, pending_globals);
+    if recorded {
+        epoch.keep();
+    }
 }
 }

@@ -51,36 +51,10 @@ impl<'a> EpochForLookup<'a> {
         Some(Self { list, taken })
     }
 
-    /// The record names what was found: the epoch stays with the list.
+    /// The record names what was found, or is about to: the epoch stays with the list. Takes no
+    /// lock, so it may be called with the recording locked.
     pub(super) fn keep(mut self) {
         self.taken = false;
-    }
-
-    /// Keep the epoch only if this call actually recorded commands or state on an empty list.
-    ///
-    /// When the list already held a recording epoch (`!self.taken`), returns immediately with zero
-    /// locks.
-    pub(super) fn keep_if_recorded(mut self) {
-        if !self.taken {
-            return;
-        }
-        let rec = self
-            .list
-            .state
-            .recording
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let recorded = rec.replay_op_len() > 0
-            || !rec.scratch_buffers.is_empty()
-            || !rec.guest_vertex_buffers.is_empty()
-            || rec.guest_index_buffer.is_some()
-            || !rec.pending_query_resolves.is_empty()
-            || !rec.graphics_root.descriptors.is_empty()
-            || !rec.compute_root.descriptors.is_empty();
-        drop(rec);
-        if recorded {
-            self.taken = false;
-        }
     }
 }
 
