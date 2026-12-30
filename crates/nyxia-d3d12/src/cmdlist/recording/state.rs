@@ -1230,6 +1230,74 @@ impl Recording {
         Ok(())
     }
 
+    /// Reset only the current pipeline and binding state on an open recording.
+    ///
+    /// Called by `ClearState` (keeping already-recorded commands, their submission/replay
+    /// bookkeeping, active host-segment state, and retained handles intact) and as the
+    /// binding-state portion of `Reset`.
+    pub(in crate::cmdlist) fn clear_binding_state(&mut self) {
+        self.bound_rtvs.clear();
+        self.bound_rtv0_dims = None;
+        self.bound_rtv0_tex_id = None;
+        self.bound_dsv = None;
+        self.compute_root.clear_all();
+        self.graphics_root.clear_all();
+        self.compute_pso = None;
+        self.compute_workgroup_size = [1, 1, 1];
+        self.compute_pso_uses_unrooted_bda = false;
+        self.compute_pso_uses_va_translated_bda = false;
+        self.compute_pso_uses_bvh_software_traversal = false;
+        self.compute_pso_shader_digest = None;
+        self.compute_pso_va_table_root_param = None;
+        self.compute_pso_bvh_telemetry_root_param = None;
+        self.bound_va_table_state = None;
+        self.compute_pso_uses_unguarded_psb_bitcast = false;
+        self.compute_pso_uses_guarded_mutating_psb_bitcast = false;
+        self.compute_pso_uses_unbounded_psb_bitcast = false;
+        self.compute_pso_mutating_root_param_mask = 0;
+        self.compute_pso_mutating_unknown_root = true;
+        self.compute_pso_mutating_va_translated = false;
+        self.compute_pso_mutating_root_const_va_pairs = Arc::from([]);
+        self.compute_pso_mutating_root_const_shifted_vas = Arc::from([]);
+        self.compute_pso_mutating_indirect_va_descs = Arc::from([]);
+        self.graphics_pso = None;
+        self.graphics_pso_uses_unrooted_bda = false;
+        self.graphics_pso_uses_va_translated_bda = false;
+        self.graphics_pso_va_table_root_param = None;
+        self.graphics_pso_uses_unguarded_psb_bitcast = false;
+        self.graphics_pso_uses_guarded_mutating_psb_bitcast = false;
+        self.graphics_pso_uses_unbounded_psb_bitcast = false;
+        self.graphics_pso_mutating_root_param_mask = 0;
+        self.graphics_pso_mutating_unknown_root = true;
+        self.graphics_pso_mutating_va_translated = false;
+        self.last_shadow_generation = 0;
+        self.last_graphics_shadow_generation = 0;
+        self.last_ia_shadow_generation = 0;
+        self.ia_shadow_redirected = false;
+        self.unavailable_compute_pso = None;
+        self.unavailable_graphics_pso = None;
+        self.skips.compute = None;
+        self.skips.graphics = None;
+        self.bound_graphics_variant = None;
+        self.topology = None;
+        self.raw_topology = 0;
+        self.descriptor_heaps.clear();
+        self.bound_cbv_srv_uav_heap = None;
+        self.viewports.clear();
+        self.scissors.clear();
+        self.stencil_ref = None;
+        self.blend_factor = None;
+        self.depth_bounds = None;
+        self.vertex_buffers.clear();
+        self.guest_vertex_buffers.clear();
+        self.index_buffer = None;
+        self.guest_index_buffer = None;
+        self.ext_slot_131 = None;
+        self.ext_slot_132 = None;
+        self.ext_slot_131_accepted = 0;
+        self.ext_slot_132_accepted = 0;
+    }
+
     pub(in crate::cmdlist) fn end_pass_if_active(&mut self, host: &dyn HostGpu) {
         if self.in_pass {
             if let Some(seg) = self.active_segment() {

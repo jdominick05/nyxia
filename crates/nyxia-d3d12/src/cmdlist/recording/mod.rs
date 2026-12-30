@@ -1305,23 +1305,25 @@ pub(super) struct Recording {
     pub(super) pending_texture_state_transitions: Vec<(Weak<ResourceInner>, ResourceState)>,
     /// Bottom-of-pipe guest-memory writes recorded via Xbox slots 71 and 72.
     ///
-    /// Snapshotted on submit (so resubmission re-triggers them) and cleared on `Reset`,
-    /// `ClearState`, and `Drop`.
+    /// Snapshotted on submit (so resubmission re-triggers them) and cleared on `Reset` and `Drop`
+    /// (preserved across `ClearState` because already-recorded commands stay recorded).
     pub(super) pending_bop_writes: Vec<PendingBottomOfPipeWrite>,
     /// Deferred guest-UMA memory copies recorded via Xbox slot 62 (`CopyMemoryToMemoryX`).
     ///
-    /// Snapshotted on submit (so resubmission replays them) and cleared on `Reset`,
-    /// `ClearState`, and `Drop`.
+    /// Snapshotted on submit (so resubmission replays them) and cleared on `Reset` and `Drop`
+    /// (preserved across `ClearState` because already-recorded commands stay recorded).
     pub(super) pending_uma_copies: Vec<PendingGuestUmaCopy>,
     /// Deferred query resolutions recorded via `ResolveQueryData`.
     ///
-    /// Snapshotted on submit (so resubmission re-materializes them) and cleared on `Reset`,
-    /// `ClearState`, and `Drop`.
+    /// Snapshotted on submit (so resubmission re-materializes them) and cleared on `Reset` and
+    /// `Drop` (preserved across `ClearState` because already-recorded commands stay recorded).
     pub(super) pending_query_resolves: Vec<PendingQueryResolve>,
     /// Shader-visible descriptor table ranges bound on Xbox-origin command lists.
     ///
-    /// Cleared on `Reset` and `ClearState`; mirrored immediately in `record_root_table` and
-    /// again (alongside full shader-visible heap scans) before `HostGpu::submit`.
+    /// Cleared on `Reset` and `Drop` (preserved across `ClearState` so earlier recorded draws and
+    /// dispatches keep their post-bind submit sync ranges); mirrored immediately in
+    /// `record_root_table` and again (alongside full shader-visible heap scans) before
+    /// `HostGpu::submit`.
     pub(super) bound_table_ranges: Vec<(Arc<HeapEntry>, u32, u32)>,
     pub(super) closed: bool,
     pub(super) submitted_since_reset: bool,
@@ -1444,15 +1446,16 @@ pub(super) struct Recording {
     pub(super) graphics_pso_mutating_va_translated: bool,
     /// `true` when at least one draw/dispatch on this command list was admitted via
     /// `NYXIA_DIAG_PSB_UMA_MODE=verified_extent` or `shadow_arena` (`#1009`, `#1015`).
-    /// Cleared on `Reset` and `ClearState`.
+    /// Cleared on `Reset` only (`ClearState` keeps already-recorded draws and dispatches).
     pub(super) diag_psb_uma_admitted_in_list: bool,
     /// Per-command-list bounded list of admitted mutating shadow subranges recorded while
-    /// `NYXIA_RT_DIAG_VALIDATE` is enabled (`#1016`). Cleared on `Reset` and `ClearState` so
-    /// queue submission validates strictly the subranges touched by this submitted batch.
+    /// `NYXIA_RT_DIAG_VALIDATE` is enabled (`#1016`). Cleared on `Reset` only (`ClearState` keeps
+    /// already-recorded dispatches) so queue submission validates every subrange touched by this
+    /// submitted batch.
     pub(super) recorded_mutating_shadow_subranges: Vec<super::shadow_arena::MutatingShadowSubrange>,
     /// Per-command-list bounded list of candidate TLAS root guest VAs harvested from active BVH
     /// software traversal dispatches while `NYXIA_RT_DIAG_VALIDATE` is enabled (`#1067`).
-    /// Cleared on `Reset` and `ClearState`.
+    /// Cleared on `Reset` only (`ClearState` keeps already-recorded dispatches).
     pub(super) recorded_traversal_roots: Vec<u64>,
     /// Telemetry-instrumented compute shaders this list dispatches, recorded while
     /// `NYXIA_RT_BVH_TELEMETRY` is active. Cleared by `Reset` only, because `ClearState` keeps the
