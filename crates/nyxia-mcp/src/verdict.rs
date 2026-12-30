@@ -4,6 +4,57 @@
 //! `summary.json`, enforcing the causal rule that any `DeviceLost` or
 //! `session_host closed` line appearing after `"Guest faulted"` is a teardown
 //! consequence and NEVER a graphics fault.
+//!
+//! # Decision Table
+//!
+//! Rows are evaluated top to bottom; the first matching row decides `verdict`
+//! and `remarks`.
+//!
+//! | Row | Graphics fault | Fault in log | Watchdog | Stop line | `summary.json` status | Frames after watchdog | Verdict | Remarks |
+//! |---|---|---|---|---|---|---|---|---|
+//! | 1 | yes (pre-fault) | any | any | any | any | any | `graphics_fault` | watchdogs before first graphics-fault line (all if summary-only) |
+//! | 2 | no | none or worker | any | no | `RUNNING` (or periodic) | any | `still_running` | all watchdogs |
+//! | 3 | no | none or worker | any | yes | not `FAULTED` (or none) | any | `asked_to_close` | all watchdogs |
+//! | 4 | no | none or worker | any | no | `EXITED`, `TIMEOUT`, `MAP_OK`, or `INIT_OK` | any | `asked_to_close` | all watchdogs |
+//! | 5 | no | `main` (`Guest faulted`), or none/worker (not matched by rows 2-4) | unrecovered candidate | any if `main`/`FAULTED`, else no | any if `main`, else `FAULTED` / none / other | no | `guest_watchdog` | watchdogs earlier than fatal watchdog |
+//! | 6 | no | `main` (`Guest faulted`) | none, recovered, or unrecovered with frames after | any | any | any (`yes` if matching unrecovered) | `guest_fault_main_thread` | watchdogs before `Guest faulted` |
+//! | 7 | no | none or worker | none, recovered, or unrecovered with frames after | any | `FAULTED` | any (`yes` if unrecovered) | `guest_fault_main_thread` | all watchdogs |
+//! | 8 | no | worker (non-watchdog `worker_fault_recovery`) | none, recovered, or unrecovered with frames after | no | none or other | any (`yes` if unrecovered) | `guest_fault_other_thread` | all watchdogs |
+//! | 9 | no | none | none, recovered, or unrecovered with frames after | no | none or other | any (`yes` if unrecovered) | `unknown` | all watchdogs |
+//!
+//! Input definitions:
+//!
+//! - **Graphics fault (`yes` = pre-fault):** any of:
+//!   1. non-informational `[vk-fault]` before `Guest faulted`;
+//!   2. `device_lost_submissions=<N>` (`N > 0`) in `stderr.log` before `Guest faulted`;
+//!   3. `[nyxia-frame] gpu_fault` or `[nyxia-d3d12] device_lost_shadow_diag` before
+//!      `Guest faulted`, any stop line, and `session_host closed`;
+//!   4. informational `[vk-fault]` (`VK_EXT_device_fault not enabled`) before
+//!      `Guest faulted` paired with queue `DeviceLost` before `Guest faulted`,
+//!      any stop line, and `session_host closed` (an earlier recovered or
+//!      SEH-handled `[nyxia-veh]` fault does not block this);
+//!   5. `summary.json` `device_lost_submissions > 0`,
+//!      `gpu_milestones.diag_psb_uma_gpu_faults > 0`, or
+//!      `frame_cost.snapshot == "gpu_fault"` when no `Guest faulted` line exists.
+//! - **Fault in log:** `main` is `"Guest faulted"` or
+//!   `"guest faulted during boot-probe entry"`; `worker` is a
+//!   `[nyxia-kernel] worker_fault_recovery` line not matching a watchdog (or
+//!   `Worker Faults Recovered:`) with no `main` line.
+//! - **Watchdog:** a `[nyxia-veh] guest fault` whose context line reports
+//!   `ms_since_present >= 25_000`. It is an **unrecovered candidate** only when
+//!   not matched by `worker_fault_recovery`, not logged after `Guest faulted`,
+//!   not conflicting with `Guest faulted`'s exception code or RVA, and (when
+//!   `Guest faulted` is absent) not superseded by a distinctly later (`> 1 s` or
+//!   `> 20` lines) unrecovered non-watchdog guest fault or later watchdog.
+//! - **Stop line:** `[nyxia-app] session stop`,
+//!   `[nyxia-d3d12] first Present after exit request`,
+//!   `Guest returned exit code`, or `[nyxia-boot] ... status=EXITED`.
+//! - **`summary.json` status:** `RUNNING` includes an absent status whose
+//!   `frame_cost.snapshot == "periodic"`. `none or other` covers a missing,
+//!   empty, or truncated `summary.json`, `ERROR`, or an unrecognized status.
+//! - **Frames after watchdog:** a `[nyxia-frame]` or `[nyxia-frame-gpu]` line
+//!   logged after the watchdog's context line (and before `Guest faulted` when
+//!   present).
 
 use std::path::Path;
 
@@ -165,7 +216,6 @@ pub fn classify_run(
     let mut events: Vec<TimelineEvent> = Vec::new();
     let mut fault_parser = FaultParser::default();
     let mut notes: Vec<String> = Vec::new();
-    let mut last_frame_line: Option<u64> = None;
     let mut last_frame_before_guest_fault: Option<u64> = None;
     let mut seen_guest_faulted_main = false;
 
@@ -180,11 +230,11 @@ pub fn classify_run(
             {
                 seen_guest_faulted_main = true;
             }
-            if parse_nyxia_frame(line_no, line).is_some() || parse_nyxia_frame_gpu(line).is_some() {
-                last_frame_line = Some(line_no);
-                if !seen_guest_faulted_main {
-                    last_frame_before_guest_fault = Some(line_no);
-                }
+            if !seen_guest_faulted_main
+                && (parse_nyxia_frame(line_no, line).is_some()
+                    || parse_nyxia_frame_gpu(line).is_some())
+            {
+                last_frame_before_guest_fault = Some(line_no);
             }
             true
         }) {
@@ -256,7 +306,6 @@ pub fn classify_run(
         &events,
         &fault_parser.faults,
         &watchdogs,
-        last_frame_line,
         last_frame_before_guest_fault,
         loaded_summary,
     );
@@ -472,7 +521,6 @@ fn decide_verdict(
     events: &[TimelineEvent],
     faults: &[ParsedFault],
     watchdogs: &[WatchdogCandidate],
-    last_frame_line: Option<u64>,
     last_frame_before_guest_fault: Option<u64>,
     summary: Option<&RunSummary>,
 ) -> VerdictDecision {
@@ -484,16 +532,14 @@ fn decide_verdict(
         Some(EventKind::GuestFaultedMain { code, rva }) => (code, rva),
         _ => (None, None),
     };
-    let first_veh_fault_line = events
-        .iter()
-        .find(|e| e.kind == EventKind::VehGuestFault)
-        .map(|e| e.line);
     let first_session_stop_line = events
         .iter()
         .find(|e| {
             matches!(
                 e.kind,
-                EventKind::SessionStop | EventKind::PresentAfterExitRequest
+                EventKind::SessionStop
+                    | EventKind::PresentAfterExitRequest
+                    | EventKind::GuestExitedClean
             )
         })
         .map(|e| e.line);
@@ -509,6 +555,7 @@ fn decide_verdict(
     let guest_exited_clean = events.iter().any(|e| e.kind == EventKind::GuestExitedClean);
     let summary_status = summary.and_then(|s| s.status.as_deref());
     let summary_faulted = summary_status == Some("FAULTED");
+    let ended_by_fault = first_guest_faulted_line.is_some() || summary_faulted;
     let summary_asked_to_close = matches!(
         summary_status,
         Some("TIMEOUT" | "EXITED" | "MAP_OK" | "INIT_OK")
@@ -529,17 +576,16 @@ fn decide_verdict(
                 .any(|w| w.worker_recovery_line == Some(e.line))
     });
 
-    // Causal cutoff: any "device lost" after `"Guest faulted"` is NEVER a graphics fault.
+    // Causal cutoffs: any "device lost" after `"Guest faulted"` is NEVER a graphics fault,
+    // and queue/frame markers after a stop line or closed-session refusal are teardown noise.
     let before_guest_fault = |line: u64| first_guest_faulted_line.is_none_or(|g| line < g);
+    let before_teardown = |line: u64| {
+        before_guest_fault(line)
+            && first_session_stop_line.is_none_or(|s| line < s)
+            && first_closed_session_line.is_none_or(|c| line < c)
+    };
 
-    // --- 1. Graphics fault ---
-    // Proven by:
-    // - Non-informational `[vk-fault]` before any main-thread `Guest faulted`, OR
-    // - `device_lost_submissions > 0` in log (before `Guest faulted`) or `summary.json`
-    //   (unless `Guest faulted` happened first without an earlier `[vk-fault]`), OR
-    // - `[nyxia-frame] gpu_fault`, `device_lost_shadow_diag`, `summary.frame_cost.snapshot == "gpu_fault"`,
-    //   or `summary.gpu_milestones.diag_psb_uma_gpu_faults > 0` before any `Guest faulted` / stop / closed session, OR
-    // - Informational `[vk-fault]` paired with a pre-fault, pre-stop `QueueDeviceLost`.
+    // --- Row 1: Graphics fault ---
     let has_vk_fault = events
         .iter()
         .any(|e| e.kind == EventKind::VkFault && before_guest_fault(e.line));
@@ -553,17 +599,11 @@ fn decide_verdict(
         matches!(
             e.kind,
             EventKind::FrameCostGpuFault | EventKind::DeviceLostShadowDiag
-        ) && before_guest_fault(e.line)
-            && first_session_stop_line.is_none_or(|s| e.line < s)
-            && first_closed_session_line.is_none_or(|c| e.line < c)
+        ) && before_teardown(e.line)
     });
-    let has_pre_fault_queue_dl = events.iter().any(|e| {
-        e.kind == EventKind::QueueDeviceLost
-            && before_guest_fault(e.line)
-            && first_veh_fault_line.is_none_or(|v| e.line < v)
-            && first_session_stop_line.is_none_or(|s| e.line < s)
-            && first_closed_session_line.is_none_or(|c| e.line < c)
-    });
+    let has_pre_fault_queue_dl = events
+        .iter()
+        .any(|e| e.kind == EventKind::QueueDeviceLost && before_teardown(e.line));
 
     let summary_dl_submits = summary.map_or(0, RunSummary::total_device_lost_submissions);
     let summary_psb_faults = summary.map_or(0, |s| s.gpu_milestones.diag_psb_uma_gpu_faults);
@@ -587,16 +627,16 @@ fn decide_verdict(
     {
         let mut evidence = Vec::new();
         for e in events {
-            if matches!(
-                e.kind,
+            let include = match e.kind {
                 EventKind::VkFault
-                    | EventKind::VkFaultInfo
-                    | EventKind::DeviceLostSubmissions(_)
-                    | EventKind::FrameCostGpuFault
-                    | EventKind::DeviceLostShadowDiag
-                    | EventKind::QueueDeviceLost
-            ) && before_guest_fault(e.line)
-            {
+                | EventKind::VkFaultInfo
+                | EventKind::DeviceLostSubmissions(_) => before_guest_fault(e.line),
+                EventKind::FrameCostGpuFault
+                | EventKind::DeviceLostShadowDiag
+                | EventKind::QueueDeviceLost => before_teardown(e.line),
+                _ => false,
+            };
+            if include {
                 evidence.push(to_evidence(e));
             }
         }
@@ -644,112 +684,8 @@ fn decide_verdict(
         };
     }
 
-    // --- 2. Fatal guest fault (either the guest's hang watchdog itself or another main-thread fault) ---
-    if first_guest_faulted_line.is_some() || summary_faulted {
-        let is_watchdog_fatal = |w: &WatchdogCandidate| -> bool {
-            if w.recovered_by_worker_fault_recovery {
-                return false;
-            }
-            if first_guest_faulted_line.is_some_and(|g| w.header_line > g) {
-                return false;
-            }
-            if last_frame_before_guest_fault.is_some_and(|fl| fl > w.context_line) {
-                return false;
-            }
-            if first_guest_fault_event.is_some() {
-                if let (Some(wc), Some(gc)) = (w.exception_code, gf_code)
-                    && wc != gc
-                {
-                    return false;
-                }
-                if let (Some(wr), Some(gr)) = (w.rva, gf_rva)
-                    && wr != gr
-                {
-                    return false;
-                }
-            } else {
-                // Only `summary.json status="FAULTED"` (no `Guest faulted` line in stderr.log):
-                // if a distinctly later non-watchdog guest fault occurred without worker recovery,
-                // that later fault ended the run rather than the earlier watchdog.
-                let superseded = faults.iter().any(|f| {
-                    f.kind == "guest"
-                        && f.line > w.context_line
-                        && f.ms_since_present
-                            .is_none_or(|m| m < WATCHDOG_MIN_MS_SINCE_PRESENT)
-                        && matching_worker_recovery_line(f, faults).is_none()
-                        && (f
-                            .t_ms
-                            .zip(w.t_ms)
-                            .is_some_and(|(ft, wt)| ft > wt.saturating_add(1_000))
-                            || f.line > w.context_line.saturating_add(20))
-                });
-                if superseded {
-                    return false;
-                }
-            }
-            true
-        };
-
-        if let Some(fatal_wd) = watchdogs.iter().rev().find(|w| is_watchdog_fatal(w)) {
-            return build_watchdog_decision(events, watchdogs, fatal_wd, summary);
-        }
-
-        let recovered_watchdogs: Vec<&WatchdogCandidate> = watchdogs
-            .iter()
-            .filter(|w| first_guest_faulted_line.is_none_or(|g| w.header_line < g))
-            .collect();
-        let mut evidence: Vec<EvidenceItem> = events
-            .iter()
-            .filter(|e| {
-                matches!(
-                    e.kind,
-                    EventKind::VehGuestFault
-                        | EventKind::GuestFaultedMain { .. }
-                        | EventKind::SessionHostClosed
-                        | EventKind::QueueDeviceLost
-                        | EventKind::SessionStop
-                ) && !is_recovered_watchdog_line(e.line, &recovered_watchdogs)
-            })
-            .map(|e| {
-                let mut item = to_evidence(e);
-                if e.kind == EventKind::QueueDeviceLost {
-                    item.role = "post_fault_device_lost";
-                }
-                item
-            })
-            .collect();
-        if summary_faulted {
-            evidence.push(summary_fact(
-                "summary_status",
-                "summary.json status=\"FAULTED\"".to_owned(),
-            ));
-        }
-        let had_closed_or_dl = events.iter().any(|e| {
-            matches!(
-                e.kind,
-                EventKind::SessionHostClosed | EventKind::QueueDeviceLost
-            ) && first_guest_faulted_line.is_none_or(|g| e.line > g)
-        });
-        let reason = if had_closed_or_dl {
-            "Guest faulted on the main thread; subsequent device-lost/refusal lines came from the closed session, not a graphics fault".to_owned()
-        } else {
-            "Guest faulted on the main thread".to_owned()
-        };
-        let remarks: Vec<WatchdogRemark> = recovered_watchdogs
-            .into_iter()
-            .map(make_watchdog_remark)
-            .collect();
-        return VerdictDecision {
-            verdict: VerdictKind::GuestFaultMainThread,
-            reason,
-            detail: had_closed_or_dl.then(|| "followed_by_closed_session".to_owned()),
-            remarks,
-            evidence,
-        };
-    }
-
-    // --- 3. Still running (a recovered worker or watchdog fault does not end the session) ---
-    if summary_running && !has_stop_or_exit {
+    // --- Row 2: Still running (no fatal fault, no stop/exit, summary reports RUNNING/periodic) ---
+    if !ended_by_fault && summary_running && !has_stop_or_exit {
         let recovered_refs: Vec<&WatchdogCandidate> = watchdogs.iter().collect();
         let mut evidence = Vec::new();
         if has_non_watchdog_worker_fault {
@@ -800,8 +736,8 @@ fn decide_verdict(
         };
     }
 
-    // --- 4. Asked to close (user close, launcher time limit, capture exit, or clean exit) ---
-    if has_stop_or_exit {
+    // --- Rows 3-4: Asked to close (stop/exit line or clean summary status, no fatal fault) ---
+    if !ended_by_fault && has_stop_or_exit {
         let recovered_refs: Vec<&WatchdogCandidate> = watchdogs.iter().collect();
         let mut evidence: Vec<EvidenceItem> = events
             .iter()
@@ -860,16 +796,75 @@ fn decide_verdict(
         };
     }
 
-    // --- 5. Unrecovered guest watchdog (no running/stop/exit summary and no frames after it) ---
-    if let Some(fatal_wd) = watchdogs
-        .iter()
-        .rev()
-        .find(|w| last_frame_line.is_none_or(|fl| fl <= w.context_line))
-    {
+    // --- Row 5: Unrecovered guest watchdog (single unified rule) ---
+    if let Some(fatal_wd) = find_fatal_watchdog(
+        watchdogs,
+        faults,
+        first_guest_faulted_line,
+        gf_code,
+        gf_rva,
+        last_frame_before_guest_fault,
+    ) {
         return build_watchdog_decision(events, watchdogs, fatal_wd, summary);
     }
 
-    // --- 6. Guest fault on another (worker) thread ---
+    // --- Rows 6-7: Main-thread guest fault (`Guest faulted` line or `summary.json` `FAULTED`) ---
+    if ended_by_fault {
+        let recovered_watchdogs: Vec<&WatchdogCandidate> = watchdogs
+            .iter()
+            .filter(|w| first_guest_faulted_line.is_none_or(|g| w.header_line < g))
+            .collect();
+        let mut evidence: Vec<EvidenceItem> = events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.kind,
+                    EventKind::VehGuestFault
+                        | EventKind::GuestFaultedMain { .. }
+                        | EventKind::SessionHostClosed
+                        | EventKind::QueueDeviceLost
+                        | EventKind::SessionStop
+                ) && !is_recovered_watchdog_line(e.line, &recovered_watchdogs)
+            })
+            .map(|e| {
+                let mut item = to_evidence(e);
+                if e.kind == EventKind::QueueDeviceLost {
+                    item.role = "post_fault_device_lost";
+                }
+                item
+            })
+            .collect();
+        if summary_faulted {
+            evidence.push(summary_fact(
+                "summary_status",
+                "summary.json status=\"FAULTED\"".to_owned(),
+            ));
+        }
+        let had_closed_or_dl = events.iter().any(|e| {
+            matches!(
+                e.kind,
+                EventKind::SessionHostClosed | EventKind::QueueDeviceLost
+            ) && first_guest_faulted_line.is_none_or(|g| e.line > g)
+        });
+        let reason = if had_closed_or_dl {
+            "Guest faulted on the main thread; subsequent device-lost/refusal lines came from the closed session, not a graphics fault".to_owned()
+        } else {
+            "Guest faulted on the main thread".to_owned()
+        };
+        let remarks: Vec<WatchdogRemark> = recovered_watchdogs
+            .into_iter()
+            .map(make_watchdog_remark)
+            .collect();
+        return VerdictDecision {
+            verdict: VerdictKind::GuestFaultMainThread,
+            reason,
+            detail: had_closed_or_dl.then(|| "followed_by_closed_session".to_owned()),
+            remarks,
+            evidence,
+        };
+    }
+
+    // --- Row 8: Guest fault on another (worker) thread ---
     if has_non_watchdog_worker_fault {
         let recovered_refs: Vec<&WatchdogCandidate> = watchdogs.iter().collect();
         let mut evidence: Vec<EvidenceItem> = events
@@ -904,7 +899,7 @@ fn decide_verdict(
         };
     }
 
-    // --- 7. Unknown ---
+    // --- Row 9: Unknown ---
     // Include any ambiguous lines (such as a lone DeviceLost or VEH header without
     // main/worker confirmation) so the caller sees why the evidence did not decide.
     let recovered_refs: Vec<&WatchdogCandidate> = watchdogs.iter().collect();
@@ -933,6 +928,67 @@ fn decide_verdict(
         remarks,
         evidence,
     }
+}
+
+fn find_fatal_watchdog<'a>(
+    watchdogs: &'a [WatchdogCandidate],
+    faults: &[ParsedFault],
+    first_guest_faulted_line: Option<u64>,
+    gf_code: Option<u32>,
+    gf_rva: Option<u64>,
+    last_frame_before_guest_fault: Option<u64>,
+) -> Option<&'a WatchdogCandidate> {
+    watchdogs.iter().rev().find(|w| {
+        if w.recovered_by_worker_fault_recovery {
+            return false;
+        }
+        if first_guest_faulted_line.is_some_and(|g| w.header_line > g) {
+            return false;
+        }
+        if last_frame_before_guest_fault.is_some_and(|fl| fl > w.context_line) {
+            return false;
+        }
+        if first_guest_faulted_line.is_some() {
+            if let (Some(wc), Some(gc)) = (w.exception_code, gf_code)
+                && wc != gc
+            {
+                return false;
+            }
+            if let (Some(wr), Some(gr)) = (w.rva, gf_rva)
+                && wr != gr
+            {
+                return false;
+            }
+        } else {
+            // No `Guest faulted` line in stderr.log (either summary `FAULTED` or no/other
+            // summary): if a distinctly later unrecovered non-watchdog guest fault or later
+            // watchdog occurred, the run continued past this watchdog.
+            let superseded_by_fault = faults.iter().any(|f| {
+                f.kind == "guest"
+                    && f.line > w.context_line
+                    && f.ms_since_present
+                        .is_none_or(|m| m < WATCHDOG_MIN_MS_SINCE_PRESENT)
+                    && matching_worker_recovery_line(f, faults).is_none()
+                    && (f
+                        .t_ms
+                        .zip(w.t_ms)
+                        .is_some_and(|(ft, wt)| ft > wt.saturating_add(1_000))
+                        || f.line > w.context_line.saturating_add(20))
+            });
+            let superseded_by_watchdog = watchdogs.iter().any(|other| {
+                other.header_line > w.context_line
+                    && (other
+                        .t_ms
+                        .zip(w.t_ms)
+                        .is_some_and(|(ot, wt)| ot > wt.saturating_add(1_000))
+                        || other.header_line > w.context_line.saturating_add(20))
+            });
+            if superseded_by_fault || superseded_by_watchdog {
+                return false;
+            }
+        }
+        true
+    })
 }
 
 fn build_watchdog_decision(

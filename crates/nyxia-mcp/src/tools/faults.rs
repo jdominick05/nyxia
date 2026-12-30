@@ -89,7 +89,7 @@ pub fn definition() -> ToolDefinition {
                     "minimum": 0,
                     "maximum": MAX_MEMORY_WINDOW_LINES,
                     "default": DEFAULT_MEMORY_WINDOW_LINES,
-                    "description": "Line window around each fault to collect [nyxia-mem]/[nyxia-xmem] notes (default 50, max 500)."
+                    "description": "Line window around each fault to collect [nyxia-mem]/[nyxia-xmem] notes (default 50, max 500; 0 disables nearby memory notes)."
                 },
                 "limit": {
                     "type": "integer",
@@ -333,27 +333,36 @@ fn collect_nearby_memory_notes(
     mem_events: &[NearbyMemoryNote],
     window_lines: u64,
 ) -> Vec<NearbyMemoryNote> {
-    let mut out = Vec::new();
+    if window_lines == 0 {
+        return Vec::new();
+    }
     let lo = fault.line.saturating_sub(window_lines);
     let hi = fault.line.saturating_add(window_lines);
-    for ev in mem_events {
-        let in_line_window = ev.line >= lo && ev.line <= hi;
-        let in_time_window = match (fault.t_ms, ev.t_ms) {
-            (Some(ft), Some(et)) => ft.abs_diff(et) <= 5_000,
-            _ => false,
-        };
-        if in_line_window || in_time_window {
-            out.push(ev.clone());
-            if out.len() >= MAX_MEMORY_NOTES_PER_FAULT {
-                return out;
-            }
-        }
+    let mut matches: Vec<&NearbyMemoryNote> = mem_events
+        .iter()
+        .filter(|ev| {
+            let in_line_window = ev.line >= lo && ev.line <= hi;
+            let in_time_window = match (fault.t_ms, ev.t_ms) {
+                (Some(ft), Some(et)) => ft.abs_diff(et) <= 5_000,
+                _ => false,
+            };
+            in_line_window || in_time_window
+        })
+        .collect();
+    if matches.is_empty() {
+        // If no memory note fell within the window, include the closest preceding sample.
+        return mem_events
+            .iter()
+            .rev()
+            .find(|ev| ev.line <= fault.line)
+            .cloned()
+            .into_iter()
+            .collect();
     }
-    // If no memory note fell within the window, include the closest preceding sample.
-    if out.is_empty()
-        && let Some(prev) = mem_events.iter().rev().find(|ev| ev.line <= fault.line)
-    {
-        out.push(prev.clone());
+    if matches.len() > MAX_MEMORY_NOTES_PER_FAULT {
+        matches.sort_by_key(|ev| (ev.line.abs_diff(fault.line), ev.line));
+        matches.truncate(MAX_MEMORY_NOTES_PER_FAULT);
+        matches.sort_by_key(|ev| ev.line);
     }
-    out
+    matches.into_iter().cloned().collect()
 }

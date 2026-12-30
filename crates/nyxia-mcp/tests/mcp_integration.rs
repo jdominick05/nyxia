@@ -2330,3 +2330,592 @@ fn tools_reject_unknown_arguments_matching_additional_properties_false() {
     assert!(valid_frames.get("isError").is_none());
     assert_eq!(valid_frames["structuredContent"]["returned"], 1);
 }
+
+#[test]
+fn verdict_decision_table_covers_all_rows_with_and_without_summary() {
+    enum SummarySpec {
+        None,
+        Truncated,
+        Json(Value),
+    }
+
+    struct VerdictCase {
+        name: &'static str,
+        stderr: String,
+        summary: SummarySpec,
+        want_verdict: &'static str,
+        want_remark_t_ms: &'static [u64],
+    }
+
+    const MEM_LINE: &str = "[nyxia-mem] t_ms=4000 commit_mb=1200 ram_mb=800 vram_mb=512\n";
+    const FRAME_LINE: &str = "[nyxia-frame] frame=40 ms=280.0 thread: guest_cpu=20.0 unexplained=260.0 | other_threads: | diagnostics_ms=0.0 submits=2 lists_created=0 lists_rebegun=0 shadow_mb_hashed=0 hard_faults=0\n";
+    const VK_FAULT: &str =
+        "[vk-fault] site=submit res=VK_ERROR_DEVICE_LOST desc=\"GPU page fault\"\n";
+    const VK_FAULT_INFO: &str = "[vk-fault] site=submit: VK_EXT_device_fault not enabled\n";
+    const QUEUE_DL: &str = "[nyxia-d3d12] ID3D12CommandQueue::ExecuteCommandLists submit failed: queue={type=0, priority=0, flags=0x0, node_mask=0x1}, command_lists=1, segments=1, error=DeviceLost (device lost)\n";
+    const SESSION_CLOSED: &str = "[nyxia-d3d12] session_host closed: call refused call=submit refused=1 (the session was already shut down; this DeviceLost comes from the session wrapper, not from the GPU)\n";
+    const STOP_CLOSE: &str = "[nyxia-app] session stop reason=window_close elapsed_ms=95000\n";
+    const CLEAN_EXIT: &str = "Guest returned exit code 0\n";
+
+    const WD1: &str = concat!(
+        "[nyxia-veh] guest fault EXCEPTION_BREAKPOINT (0x80000003) rip=0x0000000140009000 base=0x0000000140000000 rva=0x9000 tid=3005 t_ms=32000\n",
+        "[nyxia-veh]   context tid=3005 guest_thread=4 ms_since_present=26500\n",
+    );
+    const WD1_REC: &str =
+        "[nyxia-kernel] worker_fault_recovery t_ms=32001 tid=4 code=0x80000003 rva=0x9000\n";
+    const WD2: &str = concat!(
+        "[nyxia-veh] guest fault EXCEPTION_BREAKPOINT (0x80000003) rip=0x0000000140009000 base=0x0000000140000000 rva=0x9000 tid=3006 t_ms=70000\n",
+        "[nyxia-veh]   context tid=3006 guest_thread=5 ms_since_present=30100\n",
+    );
+    const WD2_REC: &str =
+        "[nyxia-kernel] worker_fault_recovery t_ms=70001 tid=5 code=0x80000003 rva=0x9000\n";
+
+    const AV_MAIN: &str = concat!(
+        "[nyxia-veh] guest fault EXCEPTION_ACCESS_VIOLATION (0xC0000005) rip=0x0000000140004400 base=0x0000000140000000 rva=0x4400 tid=1001 t_ms=50000 av=read fault_addr=0x0000000000000008\n",
+        "[nyxia-veh]   context tid=1001 guest_thread=1 ms_since_present=16\n",
+    );
+    const GUEST_FAULT_AV: &str = "[nyxia-launch] Guest faulted (exception=0xC0000005 [EXCEPTION_ACCESS_VIOLATION], rva=0x4400)\n";
+    const GUEST_FAULT_BP: &str =
+        "[nyxia-launch] Guest faulted (exception=0x80000003 [EXCEPTION_BREAKPOINT], rva=0x9000)\n";
+
+    const WORKER_VEH: &str = concat!(
+        "[nyxia-veh] guest fault EXCEPTION_ILLEGAL_INSTRUCTION (0xC000001D) rip=0x0000000140002200 base=0x0000000140000000 rva=0x2200 tid=2044 t_ms=45000\n",
+        "[nyxia-veh]   context tid=2044 guest_thread=9 ms_since_present=33\n",
+    );
+    const WORKER_REC: &str =
+        "[nyxia-kernel] worker_fault_recovery t_ms=45001 tid=2044 code=0xC000001D rva=0x2200\n";
+
+    let sum_running = || {
+        SummarySpec::Json(json!({
+            "schema_version": 1,
+            "status": "RUNNING",
+            "elapsed_ms": 60000,
+            "frames_presented": 120,
+            "frame_cost": { "snapshot": "periodic", "frames": 120, "slow_frames": 0 }
+        }))
+    };
+    let sum_periodic_no_status = || {
+        SummarySpec::Json(json!({
+            "schema_version": 1,
+            "elapsed_ms": 60000,
+            "frames_presented": 120,
+            "frame_cost": { "snapshot": "periodic", "frames": 120, "slow_frames": 0 }
+        }))
+    };
+    let sum_exited = || {
+        SummarySpec::Json(json!({
+            "schema_version": 1,
+            "status": "EXITED",
+            "elapsed_ms": 95000,
+            "frames_presented": 300
+        }))
+    };
+    let sum_timeout = || {
+        SummarySpec::Json(json!({
+            "schema_version": 1,
+            "status": "TIMEOUT",
+            "elapsed_ms": 120000,
+            "frames_presented": 250
+        }))
+    };
+    let sum_faulted = || {
+        SummarySpec::Json(json!({
+            "schema_version": 1,
+            "status": "FAULTED",
+            "elapsed_ms": 70000,
+            "frames_presented": 150
+        }))
+    };
+    let sum_error = || {
+        SummarySpec::Json(json!({
+            "schema_version": 1,
+            "status": "ERROR",
+            "elapsed_ms": 70000
+        }))
+    };
+    let sum_gpu_dl = || {
+        SummarySpec::Json(json!({
+            "schema_version": 1,
+            "status": "ERROR",
+            "gpu_milestones": { "device_lost_submissions": 2 }
+        }))
+    };
+    let sum_faulted_with_gpu_dl = || {
+        SummarySpec::Json(json!({
+            "schema_version": 1,
+            "status": "FAULTED",
+            "gpu_milestones": { "device_lost_submissions": 2 }
+        }))
+    };
+
+    let cases = vec![
+        // --- Row 1: Graphics fault ---
+        VerdictCase {
+            name: "r1_vk_fault_no_summary",
+            stderr: VK_FAULT.to_owned(),
+            summary: SummarySpec::None,
+            want_verdict: "graphics_fault",
+            want_remark_t_ms: &[],
+        },
+        VerdictCase {
+            name: "r1_vk_fault_with_summary_and_wd_before_and_after",
+            stderr: format!("{WD1}{VK_FAULT}{WD2}"),
+            summary: sum_exited(),
+            want_verdict: "graphics_fault",
+            want_remark_t_ms: &[32_000],
+        },
+        VerdictCase {
+            name: "r1_info_vk_dl_after_worker_veh_no_summary",
+            stderr: format!("{WORKER_VEH}{WORKER_REC}{VK_FAULT_INFO}{QUEUE_DL}"),
+            summary: SummarySpec::None,
+            want_verdict: "graphics_fault",
+            want_remark_t_ms: &[],
+        },
+        VerdictCase {
+            name: "r1_info_vk_dl_after_wd_veh_with_summary",
+            stderr: format!("{WD1}{WD1_REC}{VK_FAULT_INFO}{QUEUE_DL}"),
+            summary: sum_exited(),
+            want_verdict: "graphics_fault",
+            want_remark_t_ms: &[32_000],
+        },
+        VerdictCase {
+            name: "r1_info_vk_dl_after_seh_veh_no_summary",
+            stderr: format!("{AV_MAIN}{VK_FAULT_INFO}{QUEUE_DL}"),
+            summary: SummarySpec::None,
+            want_verdict: "graphics_fault",
+            want_remark_t_ms: &[],
+        },
+        VerdictCase {
+            name: "r1_summary_gpu_fault_with_wd",
+            stderr: WD1.to_owned(),
+            summary: sum_gpu_dl(),
+            want_verdict: "graphics_fault",
+            want_remark_t_ms: &[32_000],
+        },
+        // --- Row 2: Still running ---
+        VerdictCase {
+            name: "r2_running_clean",
+            stderr: MEM_LINE.to_owned(),
+            summary: sum_running(),
+            want_verdict: "still_running",
+            want_remark_t_ms: &[],
+        },
+        VerdictCase {
+            name: "r2_running_periodic_no_status_with_unrecovered_wd",
+            stderr: WD1.to_owned(),
+            summary: sum_periodic_no_status(),
+            want_verdict: "still_running",
+            want_remark_t_ms: &[32_000],
+        },
+        VerdictCase {
+            name: "r2_running_with_worker_and_recovered_wd",
+            stderr: format!("{WD1}{WD1_REC}{WORKER_VEH}{WORKER_REC}"),
+            summary: sum_running(),
+            want_verdict: "still_running",
+            want_remark_t_ms: &[32_000],
+        },
+        // --- Row 3: Asked to close (stop line) ---
+        VerdictCase {
+            name: "r3_stop_line_no_summary",
+            stderr: STOP_CLOSE.to_owned(),
+            summary: SummarySpec::None,
+            want_verdict: "asked_to_close",
+            want_remark_t_ms: &[],
+        },
+        VerdictCase {
+            name: "r3_stop_line_with_unrecovered_wd_beats_stale_running",
+            stderr: format!("{WD1}{STOP_CLOSE}"),
+            summary: sum_running(),
+            want_verdict: "asked_to_close",
+            want_remark_t_ms: &[32_000],
+        },
+        VerdictCase {
+            name: "r3_stop_line_before_post_stop_info_vk_dl_no_summary",
+            stderr: format!("{STOP_CLOSE}{VK_FAULT_INFO}{QUEUE_DL}"),
+            summary: SummarySpec::None,
+            want_verdict: "asked_to_close",
+            want_remark_t_ms: &[],
+        },
+        VerdictCase {
+            name: "r3_clean_exit_line_with_worker_and_exited_summary",
+            stderr: format!("{WORKER_VEH}{WORKER_REC}{CLEAN_EXIT}"),
+            summary: sum_exited(),
+            want_verdict: "asked_to_close",
+            want_remark_t_ms: &[],
+        },
+        // --- Row 4: Asked to close (clean summary, no stop line) ---
+        VerdictCase {
+            name: "r4_clean_summary_timeout_no_stop_line",
+            stderr: MEM_LINE.to_owned(),
+            summary: sum_timeout(),
+            want_verdict: "asked_to_close",
+            want_remark_t_ms: &[],
+        },
+        VerdictCase {
+            name: "r4_clean_summary_exited_with_unrecovered_wd_no_frames",
+            stderr: WD1.to_owned(),
+            summary: sum_exited(),
+            want_verdict: "asked_to_close",
+            want_remark_t_ms: &[32_000],
+        },
+        // --- Row 5: Unrecovered guest watchdog (single unified rule) ---
+        VerdictCase {
+            name: "r5_main_fault_matching_wd_no_summary",
+            stderr: format!("{WD1}{GUEST_FAULT_BP}{QUEUE_DL}"),
+            summary: SummarySpec::None,
+            want_verdict: "guest_watchdog",
+            want_remark_t_ms: &[],
+        },
+        VerdictCase {
+            name: "r5_main_fault_matching_wd_with_earlier_wd_and_faulted_summary",
+            stderr: format!("{WD1}{WD1_REC}{WD2}{GUEST_FAULT_BP}{STOP_CLOSE}"),
+            summary: sum_faulted(),
+            want_verdict: "guest_watchdog",
+            want_remark_t_ms: &[32_000],
+        },
+        VerdictCase {
+            name: "r5_main_fault_matching_wd_beats_stale_running",
+            stderr: format!("{WD1}{GUEST_FAULT_BP}"),
+            summary: sum_running(),
+            want_verdict: "guest_watchdog",
+            want_remark_t_ms: &[],
+        },
+        VerdictCase {
+            name: "r5_summary_faulted_unrecovered_wd_no_frames",
+            stderr: WD1.to_owned(),
+            summary: sum_faulted(),
+            want_verdict: "guest_watchdog",
+            want_remark_t_ms: &[],
+        },
+        VerdictCase {
+            name: "r5_no_summary_unrecovered_wd_no_frames",
+            stderr: WD1.to_owned(),
+            summary: SummarySpec::None,
+            want_verdict: "guest_watchdog",
+            want_remark_t_ms: &[],
+        },
+        VerdictCase {
+            name: "r5_error_summary_unrecovered_wd_no_frames",
+            stderr: WD1.to_owned(),
+            summary: sum_error(),
+            want_verdict: "guest_watchdog",
+            want_remark_t_ms: &[],
+        },
+        // --- Row 6: Main-thread guest fault (`Guest faulted` line) ---
+        VerdictCase {
+            name: "r6_main_fault_no_wd_no_summary",
+            stderr: format!("{AV_MAIN}{GUEST_FAULT_AV}{SESSION_CLOSED}{QUEUE_DL}"),
+            summary: SummarySpec::None,
+            want_verdict: "guest_fault_main_thread",
+            want_remark_t_ms: &[],
+        },
+        VerdictCase {
+            name: "r6_main_fault_blocks_summary_gpu_dl",
+            stderr: format!("{AV_MAIN}{GUEST_FAULT_AV}"),
+            summary: sum_faulted_with_gpu_dl(),
+            want_verdict: "guest_fault_main_thread",
+            want_remark_t_ms: &[],
+        },
+        VerdictCase {
+            name: "r6_main_fault_after_recovered_wd_no_summary",
+            stderr: format!("{WD1}{WD1_REC}{GUEST_FAULT_BP}"),
+            summary: SummarySpec::None,
+            want_verdict: "guest_fault_main_thread",
+            want_remark_t_ms: &[32_000],
+        },
+        VerdictCase {
+            name: "r6_main_fault_after_unrecovered_wd_with_frames_and_summary",
+            stderr: format!("{WD1}{FRAME_LINE}{GUEST_FAULT_BP}"),
+            summary: sum_faulted(),
+            want_verdict: "guest_fault_main_thread",
+            want_remark_t_ms: &[32_000],
+        },
+        VerdictCase {
+            name: "r6_main_fault_mismatched_wd_no_summary",
+            stderr: format!("{WD1}{AV_MAIN}{GUEST_FAULT_AV}"),
+            summary: SummarySpec::None,
+            want_verdict: "guest_fault_main_thread",
+            want_remark_t_ms: &[32_000],
+        },
+        VerdictCase {
+            name: "r6_main_fault_with_wd_logged_after_guest_fault",
+            stderr: format!("{AV_MAIN}{GUEST_FAULT_AV}{WD2}"),
+            summary: sum_faulted(),
+            want_verdict: "guest_fault_main_thread",
+            want_remark_t_ms: &[],
+        },
+        // --- Row 7: Main-thread guest fault (`summary.json` `FAULTED`, no `Guest faulted`) ---
+        VerdictCase {
+            name: "r7_summary_faulted_no_wd",
+            stderr: AV_MAIN.to_owned(),
+            summary: sum_faulted(),
+            want_verdict: "guest_fault_main_thread",
+            want_remark_t_ms: &[],
+        },
+        VerdictCase {
+            name: "r7_summary_faulted_recovered_wd_no_frames",
+            stderr: format!("{WD1}{WD1_REC}"),
+            summary: sum_faulted(),
+            want_verdict: "guest_fault_main_thread",
+            want_remark_t_ms: &[32_000],
+        },
+        VerdictCase {
+            name: "r7_summary_faulted_unrecovered_wd_with_frames",
+            stderr: format!("{WD1}{FRAME_LINE}"),
+            summary: sum_faulted(),
+            want_verdict: "guest_fault_main_thread",
+            want_remark_t_ms: &[32_000],
+        },
+        VerdictCase {
+            name: "r7_summary_faulted_wd_superseded_by_later_fault",
+            stderr: format!("{WD1}{AV_MAIN}"),
+            summary: sum_faulted(),
+            want_verdict: "guest_fault_main_thread",
+            want_remark_t_ms: &[32_000],
+        },
+        // --- Row 8: Guest fault on another (worker) thread ---
+        VerdictCase {
+            name: "r8_worker_fault_no_summary",
+            stderr: format!("{WORKER_VEH}{WORKER_REC}"),
+            summary: SummarySpec::None,
+            want_verdict: "guest_fault_other_thread",
+            want_remark_t_ms: &[],
+        },
+        VerdictCase {
+            name: "r8_worker_fault_with_error_summary",
+            stderr: format!("{WORKER_VEH}{WORKER_REC}"),
+            summary: sum_error(),
+            want_verdict: "guest_fault_other_thread",
+            want_remark_t_ms: &[],
+        },
+        VerdictCase {
+            name: "r8_recovered_wd_then_worker_fault_no_summary",
+            stderr: format!("{WD1}{WD1_REC}{WORKER_VEH}{WORKER_REC}"),
+            summary: SummarySpec::None,
+            want_verdict: "guest_fault_other_thread",
+            want_remark_t_ms: &[32_000],
+        },
+        VerdictCase {
+            name: "r8_recovered_wd_then_worker_fault_truncated_summary",
+            stderr: format!("{WD1}{WD1_REC}{WORKER_VEH}{WORKER_REC}"),
+            summary: SummarySpec::Truncated,
+            want_verdict: "guest_fault_other_thread",
+            want_remark_t_ms: &[32_000],
+        },
+        VerdictCase {
+            name: "r8_unrecovered_wd_with_frames_then_worker_fault_no_summary",
+            stderr: format!("{WD1}{FRAME_LINE}{WORKER_VEH}{WORKER_REC}"),
+            summary: SummarySpec::None,
+            want_verdict: "guest_fault_other_thread",
+            want_remark_t_ms: &[32_000],
+        },
+        // --- Row 9: Unknown ---
+        VerdictCase {
+            name: "r9_empty_no_summary",
+            stderr: String::new(),
+            summary: SummarySpec::None,
+            want_verdict: "unknown",
+            want_remark_t_ms: &[],
+        },
+        VerdictCase {
+            name: "r9_error_summary_only",
+            stderr: String::new(),
+            summary: sum_error(),
+            want_verdict: "unknown",
+            want_remark_t_ms: &[],
+        },
+        VerdictCase {
+            name: "r9_recovered_wd_only_no_summary",
+            stderr: format!("{WD1}{WD1_REC}"),
+            summary: SummarySpec::None,
+            want_verdict: "unknown",
+            want_remark_t_ms: &[32_000],
+        },
+        VerdictCase {
+            name: "r9_recovered_wd_only_truncated_summary",
+            stderr: format!("{WD1}{WD1_REC}"),
+            summary: SummarySpec::Truncated,
+            want_verdict: "unknown",
+            want_remark_t_ms: &[32_000],
+        },
+        VerdictCase {
+            name: "r9_unrecovered_wd_with_frames_no_summary",
+            stderr: format!("{WD1}{FRAME_LINE}"),
+            summary: SummarySpec::None,
+            want_verdict: "unknown",
+            want_remark_t_ms: &[32_000],
+        },
+        VerdictCase {
+            name: "r9_unrecovered_wd_with_frames_error_summary",
+            stderr: format!("{WD1}{FRAME_LINE}"),
+            summary: sum_error(),
+            want_verdict: "unknown",
+            want_remark_t_ms: &[32_000],
+        },
+        VerdictCase {
+            name: "r9_unrecovered_wd_superseded_by_later_fault_no_summary",
+            stderr: format!("{WD1}{AV_MAIN}"),
+            summary: SummarySpec::None,
+            want_verdict: "unknown",
+            want_remark_t_ms: &[32_000],
+        },
+        VerdictCase {
+            name: "r9_unrecovered_wd_superseded_by_later_recovered_wd_no_summary",
+            stderr: format!("{WD1}{WD2}{WD2_REC}"),
+            summary: SummarySpec::None,
+            want_verdict: "unknown",
+            want_remark_t_ms: &[32_000, 70_000],
+        },
+    ];
+
+    let tmp = TempDir::new("verdict_table");
+    for case in &cases {
+        let dir = tmp.path().join(case.name);
+        fs::create_dir_all(&dir).unwrap();
+        if !case.stderr.is_empty() {
+            fs::write(dir.join("stderr.log"), &case.stderr).unwrap();
+        }
+        match &case.summary {
+            SummarySpec::None => {}
+            SummarySpec::Truncated => {
+                fs::write(
+                    dir.join("summary.json"),
+                    "{\"schema_version\": 1, \"status\":",
+                )
+                .unwrap();
+            }
+            SummarySpec::Json(val) => {
+                fs::write(
+                    dir.join("summary.json"),
+                    serde_json::to_string(val).unwrap(),
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    let mut server = init_server(tmp.path());
+    for (idx, case) in cases.iter().enumerate() {
+        let res = call_tool(
+            &mut server,
+            (idx + 1) as u64,
+            "verdict",
+            json!({ "run": case.name }),
+        );
+        assert_eq!(
+            res["structuredContent"]["verdict"], case.want_verdict,
+            "case '{}' wrong verdict: {res}",
+            case.name
+        );
+        let got_remark_t_ms: Vec<u64> = res["structuredContent"]
+            .get("remarks")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|item| item["t_ms"].as_u64().expect("remark t_ms"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(
+            got_remark_t_ms, case.want_remark_t_ms,
+            "case '{}' wrong remarks: {res}",
+            case.name
+        );
+        if case.want_remark_t_ms.is_empty() {
+            assert!(
+                res["structuredContent"].get("remarks").is_none(),
+                "case '{}' should omit empty remarks: {res}",
+                case.name
+            );
+        }
+    }
+}
+
+#[test]
+fn faults_nearby_memory_notes_keeps_closest_and_honors_zero_window() {
+    let tmp = TempDir::new("faults_mem_window");
+    let burst_dir = tmp.path().join("burst_run");
+    let fallback_dir = tmp.path().join("fallback_run");
+    fs::create_dir_all(&burst_dir).unwrap();
+    fs::create_dir_all(&fallback_dir).unwrap();
+
+    // Lines 1..=10: 10 distant [nyxia-xmem] warnings 4.8 s before the fault (inside ±5 s).
+    // Lines 11..=110: filler lines so the burst sits outside the 50-line window.
+    // Lines 111..=112 and 115..=116: [nyxia-mem] samples right next to the fault at L113.
+    let mut log = String::new();
+    for i in 1..=10u64 {
+        log.push_str(&format!(
+            "[nyxia-xmem] warn t_ms=5200 op=XMemMapPhysicalPages reason=burst_{i} va=0x100000 pages=1 size=0x10000\n"
+        ));
+    }
+    for i in 1..=100u64 {
+        log.push_str(&format!("[nyxia-app] heartbeat step={i}\n"));
+    }
+    log.push_str("[nyxia-mem] t_ms=9900 commit_mb=1200 ram_mb=700 vram_mb=400\n");
+    log.push_str("[nyxia-mem] t_ms=9950 commit_mb=1250 ram_mb=720 vram_mb=410\n");
+    log.push_str("[nyxia-veh] guest fault EXCEPTION_ACCESS_VIOLATION (0xC0000005) rip=0x0000000140004400 base=0x0000000140000000 rva=0x4400 tid=4100 t_ms=10000 av=read fault_addr=0x0000000000000010\n");
+    log.push_str("[nyxia-veh]   context tid=4100 guest_thread=3 ms_since_present=16\n");
+    log.push_str("[nyxia-mem] t_ms=10050 commit_mb=1300 ram_mb=740 vram_mb=420\n");
+    log.push_str("[nyxia-mem] t_ms=10100 commit_mb=1350 ram_mb=760 vram_mb=430\n");
+    fs::write(burst_dir.join("stderr.log"), &log).unwrap();
+
+    // Separate run where the only memory sample is far earlier (both > 50 lines and > 5 s away),
+    // exercising the preceding-sample fallback vs `memory_window_lines: 0`.
+    let mut fallback_log =
+        String::from("[nyxia-mem] t_ms=1000 commit_mb=900 ram_mb=500 vram_mb=300\n");
+    for i in 1..=80u64 {
+        fallback_log.push_str(&format!("[nyxia-app] heartbeat step={i}\n"));
+    }
+    fallback_log.push_str("[nyxia-veh] guest fault EXCEPTION_ACCESS_VIOLATION (0xC0000005) rip=0x0000000140004400 base=0x0000000140000000 rva=0x4400 tid=4100 t_ms=60000 av=read fault_addr=0x0000000000000010\n");
+    fs::write(fallback_dir.join("stderr.log"), &fallback_log).unwrap();
+
+    let mut server = init_server(tmp.path());
+
+    // Default window must keep the 8 closest notes in ascending log order, preserving all four
+    // adjacent [nyxia-mem] lines instead of stopping at the first 8 distant warnings (L1..=L8).
+    let burst_res = call_tool(&mut server, 1, "faults", json!({ "run": "burst_run" }));
+    let burst_notes = burst_res["structuredContent"]["faults"][0]["nearby_memory_notes"]
+        .as_array()
+        .unwrap();
+    let note_lines: Vec<u64> = burst_notes
+        .iter()
+        .map(|n| n["line"].as_u64().unwrap())
+        .collect();
+    assert_eq!(note_lines, vec![7, 8, 9, 10, 111, 112, 115, 116]);
+
+    // `memory_window_lines: 0` disables nearby memory notes even when events fall within ±5 s.
+    let zero_burst = call_tool(
+        &mut server,
+        2,
+        "faults",
+        json!({ "run": "burst_run", "memory_window_lines": 0 }),
+    );
+    assert!(
+        zero_burst["structuredContent"]["faults"][0]["nearby_memory_notes"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // Default window falls back to the closest preceding sample when nothing is inside the window,
+    // while `memory_window_lines: 0` skips the fallback too.
+    let fallback_default = call_tool(&mut server, 3, "faults", json!({ "run": "fallback_run" }));
+    let fallback_notes = fallback_default["structuredContent"]["faults"][0]["nearby_memory_notes"]
+        .as_array()
+        .unwrap();
+    assert_eq!(fallback_notes.len(), 1);
+    assert_eq!(fallback_notes[0]["line"], 1);
+
+    let fallback_zero = call_tool(
+        &mut server,
+        4,
+        "faults",
+        json!({ "run": "fallback_run", "memory_window_lines": 0 }),
+    );
+    assert!(
+        fallback_zero["structuredContent"]["faults"][0]["nearby_memory_notes"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
