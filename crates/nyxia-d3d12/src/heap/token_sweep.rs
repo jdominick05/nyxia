@@ -16,10 +16,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use gantry_host_api::TextureViewId;
 
 use super::DescriptorRegistry;
-use super::encoding::{DESCRIPTOR_HANDLE_INCREMENT, MAX_XBOX_DESC_TOKENS, decode_xbox_desc_token};
+use super::encoding::{
+    DESCRIPTOR_HANDLE_INCREMENT, MAX_XBOX_DESC_TOKENS, XBOX_DESC_TOKEN_MAGIC,
+    decode_xbox_desc_token,
+};
 use super::registry::descriptor_texture_view_id;
 use super::storage::HeapCpuBacking;
-use super::view_token::is_token_word;
 use crate::types::D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
 
 /// Rows resolved under one hold of the table's lock.
@@ -62,7 +64,8 @@ impl NamedRows {
             // SAFETY: as the caller guarantees.
             let cell = unsafe { &*slots.add(i) };
             let w0 = cell[0].load(Ordering::Acquire);
-            if !is_token_word(w0) {
+            // A view that is its own token is a buffer view: it names no row.
+            if w0 != XBOX_DESC_TOKEN_MAGIC {
                 continue;
             }
             let words = [
@@ -71,7 +74,6 @@ impl NamedRows {
                 cell[2].load(Ordering::Relaxed),
                 cell[3].load(Ordering::Relaxed),
             ];
-            // A view that is its own token is a buffer view: it names no row.
             if let Some((id, of, _)) = decode_xbox_desc_token(words)
                 && of == generation
             {
