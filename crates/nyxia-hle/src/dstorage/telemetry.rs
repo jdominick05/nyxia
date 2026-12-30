@@ -35,6 +35,8 @@ pub struct DStorageTelemetrySnapshot {
     pub status_completed_err: u64,
     /// The failed requests by kind.
     pub failed_requests: super::failures::DStorageFailedRequests,
+    /// Physical-page lists that changed after `EnqueueRequest`.
+    pub page_lists: super::page_lists::DStoragePageListCounts,
     /// Total `EnqueueSetEvent` operations accepted into queues.
     pub event_enqueued: u64,
     /// Total queued event notifications successfully signaled during `Submit`.
@@ -244,6 +246,7 @@ fn build_dstorage_telemetry_snapshot(
         status_completed_ok: TELEMETRY_STATUS_COMPLETED_OK.load(Ordering::Relaxed),
         status_completed_err: TELEMETRY_STATUS_COMPLETED_ERR.load(Ordering::Relaxed),
         failed_requests,
+        page_lists: super::page_lists::counts(),
         event_enqueued: TELEMETRY_EVENT_ENQUEUED.load(Ordering::Relaxed),
         event_signaled: TELEMETRY_EVENT_SIGNALED.load(Ordering::Relaxed),
         event_failed: TELEMETRY_EVENT_FAILED.load(Ordering::Relaxed),
@@ -354,6 +357,7 @@ pub fn format_dstorage_telemetry_summary(snap: &DStorageTelemetrySnapshot) -> St
         );
     }
     out.push_str("])");
+    out.push_str(&snap.page_lists.status_text());
     out
 }
 

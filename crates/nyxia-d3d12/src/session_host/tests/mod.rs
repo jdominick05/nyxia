@@ -33,6 +33,7 @@ use super::{
     refused_by_closed_session,
 };
 
+mod concurrency;
 mod mocks;
 use mocks::{CountingMockHost, TrackingHostEvent, TrackingMockHost};
 
@@ -1969,14 +1970,4 @@ fn closed_session_refusals_are_named_and_bounded() {
         assert!(session.closed_call_line("submit").is_some());
     }
     assert!(session.closed_call_line("submit").is_none());
-}
-
-#[test]
-fn try_resource_stats_returns_none_when_resources_lock_is_held() {
-    use gantry_host_api::mock::MockHost;
-
-    let session = SessionHostGpu::new(Arc::new(MockHost::new()) as Arc<dyn HostGpu>);
-    assert!(session.try_resource_stats().is_some());
-    let _held = session.resources.lock().unwrap_or_else(|p| p.into_inner());
-    assert!(session.try_resource_stats().is_none());
 }

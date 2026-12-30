@@ -7,6 +7,7 @@ mod execute;
 mod exports;
 mod failures;
 mod observe;
+mod page_lists;
 mod queue;
 mod telemetry;
 mod worker;
@@ -39,6 +40,7 @@ pub use self::exports::{
 };
 pub use self::failures::DStorageFailedRequests;
 pub use self::observe::{DStorageWorkObserver, set_dstorage_work_observer};
+pub use self::page_lists::DStoragePageListCounts;
 pub use self::telemetry::{
     DSTORAGE_BCPACK_DISTINCT_DST_CAP, DSTORAGE_BCPACK_MODE_COUNT, DStorageDecompressKind,
     DStoragePhaseTimerSnapshot, DStoragePhaseTimers, DStoragePhaseTimersSnapshot,
