@@ -272,7 +272,7 @@ fn compare(mut random: Random) {
                 .filter(|e| e.rebar != 0)
                 .map(|e| e.seq)
                 .collect();
-            assert_eq!(rebar.len(), walked.len(), "{context}");
+            assert_eq!(rebar, walked, "{context}");
         }
         // A buffer that is gone while its entries are still in gives no host address.
         if round == 200 {
