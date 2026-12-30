@@ -74,8 +74,9 @@ fn a_root_address_with_less_than_the_least_span_behind_it_gets_a_further_window(
     assert!(last.room >= REACH, "{last:?}");
 }
 
-/// Bind a root UAV at `at` bytes into the reservation and give its buffer and size.
-fn name_uav(guest: &Guest, at: u64) -> (BufferId, u64) {
+/// Bind a root UAV at `at` bytes into the reservation and give its buffer and size, or `None`
+/// if it was not bound.
+fn name_uav(guest: &Guest, at: u64) -> Option<(BufferId, u64)> {
     let host: Arc<dyn HostGpu> = guest.host.clone();
     let id = host
         .create_root_signature(&RootSignatureDesc::new(&[RootParameter::Uav {
@@ -101,12 +102,8 @@ fn name_uav(guest: &Guest, at: u64) -> (BufferId, u64) {
         (xvt.set_compute_root_unordered_access_view)(cl, 0, guest.base + at);
     }
     let rec = guest.cl.state.recording.lock().unwrap();
-    let &(_, bound, buffer, _) = rec
-        .compute_root
-        .descriptors
-        .get(&0)
-        .expect("the address resolved");
-    (buffer.expect("a host buffer"), bound)
+    let &(_, bound, buffer, _) = rec.compute_root.descriptors.get(&0)?;
+    Some((buffer?, bound))
 }
 
 /// A copy of the guest's bytes would take the GPU's writes and never give them back.
@@ -118,7 +115,7 @@ fn a_root_uav_with_no_further_window_keeps_its_window() {
         importer.set_reach_for_test(reach);
         importer.set_import_cap_for_test(1);
         let first = guest.name(0);
-        assert_eq!(name_uav(&guest, BORDER - 16), (first.buffer, 16));
+        assert_eq!(name_uav(&guest, BORDER - 16), Some((first.buffer, 16)));
     }
 }
 
@@ -133,9 +130,9 @@ fn a_root_uav_is_not_bound_to_the_copy_another_view_made() {
     let first = guest.name(0);
     let copy = guest.name(BORDER - 16);
     assert_ne!(copy.buffer, first.buffer, "the other view reads a copy");
-    assert_eq!(name_uav(&guest, BORDER - 16), (first.buffer, 16));
+    assert_eq!(name_uav(&guest, BORDER - 16), Some((first.buffer, 16)));
     // The copy covers its whole page, also where the window still has the least span.
-    assert_eq!(name_uav(&guest, BORDER - 2048), (first.buffer, 2048));
+    assert_eq!(name_uav(&guest, BORDER - 2048), Some((first.buffer, 2048)));
 }
 
 #[test]
@@ -413,4 +410,91 @@ fn a_window_let_go_under_a_list_stays_until_the_list_is_done() {
     assert_eq!(guest.pins.load(std::sync::atomic::Ordering::SeqCst), 2);
     assert_eq!(guest.name(0).buffer, first.buffer);
     timeline.release_recording_epoch(list);
+}
+
+/// An address far from the reservation, for the destinations of page mappings.
+const DEST: u64 = REGION + 64 * MIB;
+const PAGE: u64 = ALIGN as u64;
+
+/// What follows in the backing pool is other memory than what is mapped behind the address.
+#[test]
+fn no_window_carries_a_view_past_the_end_of_its_page_mapping() {
+    let guest = Guest::new();
+    guest.dev.state.uma_importer.set_reach_for_test(REACH);
+    let first = guest.name(0);
+    guest.map(DEST, BORDER - PAGE, PAGE);
+    let short = guest.name(DEST);
+    assert_eq!((short.buffer, short.bound), (first.buffer, PAGE));
+    assert_eq!(held(&guest), 0);
+    // A mapping that goes on past the window's end gets a window, as far as the mapping goes.
+    guest.map(DEST + BORDER, BORDER - PAGE, MIB);
+    let longer = guest.name(DEST + BORDER);
+    assert_ne!(longer.buffer, first.buffer);
+    assert_eq!(longer.bound, MIB);
+}
+
+#[test]
+fn a_uav_across_the_end_of_a_page_mapping_is_not_given_the_window() {
+    let guest = Guest::new();
+    guest.dev.state.uma_importer.set_reach_for_test(REACH);
+    let first = guest.name(0);
+    guest.map(DEST, BORDER - PAGE, PAGE);
+    let bound = name_uav(&guest, DEST + PAGE - 128);
+    assert_ne!(bound.map(|(buffer, _)| buffer), Some(first.buffer));
+}
+
+#[test]
+fn the_shadow_arena_mode_is_given_first_windows_only() {
+    let guest = Guest::new();
+    guest.dev.state.uma_importer.set_reach_for_test(REACH);
+    guest
+        .cl
+        .state
+        .rt_control
+        .set_diag_psb_uma_mode(crate::rt_control::DiagPsbUmaMode::ShadowArena);
+    let first = guest.name(0);
+    assert_eq!(guest.name(BORDER - MIB).buffer, first.buffer);
+    assert_eq!(held(&guest), 0);
+}
+
+#[test]
+fn a_first_window_past_the_number_of_imports_takes_a_further_one_away() {
+    let guest = Guest::new();
+    room_for_one_further_window(&guest);
+    let one = guest.name(BORDER - MIB);
+    reset(&guest);
+    let importer = &guest.dev.state.uma_importer;
+    importer.set_host_budget_for_test(u64::MAX);
+    // Three first windows and the further one.
+    importer.set_import_cap_for_test(4);
+    guest.name(3 * BORDER);
+    assert!(guest.host.buffer_desc(one.buffer).is_err(), "gave way");
+}
+
+#[test]
+fn a_first_window_takes_from_the_further_ones_where_no_budget_is_known() {
+    let guest = Guest::new();
+    room_for_one_further_window(&guest);
+    let one = guest.name(BORDER - MIB);
+    reset(&guest);
+    let importer = &guest.dev.state.uma_importer;
+    importer.set_host_budget_for_test(0);
+    importer.set_unknown_cap_for_test(2 * REACH);
+    guest.name(3 * BORDER);
+    assert!(guest.host.buffer_desc(one.buffer).is_err(), "gave way");
+}
+
+/// Nothing gives way for a place that is then refused, and it is not asked for at every bind.
+#[test]
+fn a_refused_place_drops_no_window_and_is_remembered() {
+    let guest = Guest::new();
+    room_for_one_further_window(&guest);
+    let one = guest.name(BORDER - MIB);
+    reset(&guest);
+    PINS_FAIL.set(true);
+    assert_eq!(guest.name(2 * BORDER - MIB).room, MIB);
+    PINS_FAIL.set(false);
+    assert!(guest.host.buffer_desc(one.buffer).is_ok(), "kept");
+    assert_eq!(guest.name(2 * BORDER - MIB).room, MIB);
+    assert!(guest.host.buffer_desc(one.buffer).is_ok(), "kept");
 }

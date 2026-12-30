@@ -927,6 +927,10 @@ fn reach_further(
     if !obj.state.is_xbox || whole_placed.is_some() || !imported || rebar {
         return found;
     }
+    // The shadow arena knows the buffers of the first windows only.
+    if obj.state.rt_control.diag_psb_uma_mode() == crate::rt_control::DiagPsbUmaMode::ShadowArena {
+        return found;
+    }
     // With enough behind the address, no lock is taken.
     let Some(importer) = obj.state.uma_importer.as_ref() else {
         return found;

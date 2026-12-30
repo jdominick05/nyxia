@@ -35,12 +35,37 @@ impl UmaAutoImporter {
         if reach <= have {
             return None;
         }
-        let va = match self.resolve_backing_alias(va, 1) {
-            BackingAlias::ContiguousBacking { backing_va } => backing_va,
-            BackingAlias::NotAliased => va,
-            BackingAlias::NonContiguousOrUnmapped => return None,
-        };
-        if let Some(found) = self.longer(va, reach, held) {
+        match self.resolve_backing_alias(va, 1) {
+            BackingAlias::NotAliased => self.reach_at(va, have, reach, held),
+            // Through a page mapping, what lies behind the address is the rest of the
+            // contiguous piece, not what follows in the backing pool.
+            BackingAlias::ContiguousBacking { backing_va } => {
+                let rest = self
+                    .buffer_addrs
+                    .resolve_sparse_alias_remaining(va)?
+                    .min(reach);
+                let piece = BackingAlias::ContiguousBacking { backing_va };
+                if rest <= have || self.resolve_backing_alias(va, rest) != piece {
+                    return None;
+                }
+                let (id, address, rem, imported, rebar) =
+                    self.reach_at(backing_va, have, rest, held)?;
+                Some((id, address, rem.min(rest), imported, rebar))
+            }
+            BackingAlias::NonContiguousOrUnmapped => None,
+        }
+    }
+
+    /// `reach_behind` for the address `va` of the memory itself, with at most `limit` bytes
+    /// asked for behind it.
+    fn reach_at(
+        &self,
+        va: u64,
+        have: u64,
+        limit: u64,
+        held: &mut Vec<HeldWindow>,
+    ) -> Option<Found> {
+        if let Some(found) = self.longer(va, limit, held) {
             return Some(found);
         }
         // Without host imports there is no window to make, and a copy does not give a root view
@@ -56,7 +81,7 @@ impl UmaAutoImporter {
         // How far the guest's allocation goes on is asked at each such bind: it may commit more
         // at any time.
         let info = query(usize::try_from(va).ok()?)?;
-        let (wanted, _) = connected_bytes(query, va, info.allocation_base, reach, MAX_WALK_STEPS);
+        let (wanted, _) = connected_bytes(query, va, info.allocation_base, limit, MAX_WALK_STEPS);
         // The guest's memory ends here: the address is not short.
         if wanted <= have {
             return None;
@@ -72,7 +97,7 @@ impl UmaAutoImporter {
         if let Some(found) = self.longer(va, wanted, held) {
             return Some(found);
         }
-        self.bridge_locked(&mut state, query, va, wanted, reach, held);
+        self.bridge_locked(&mut state, query, va, wanted, self.reach_bytes(), held);
         drop(state);
         self.longer(va, wanted, held)
     }
@@ -86,7 +111,7 @@ impl UmaAutoImporter {
         least: u64,
         found: Option<(BufferId, u64)>,
     ) -> Option<Found> {
-        let va = match self.resolve_backing_alias(va, 1) {
+        let va = match self.resolve_backing_alias(va, least) {
             BackingAlias::ContiguousBacking { backing_va } => backing_va,
             BackingAlias::NotAliased => va,
             BackingAlias::NonContiguousOrUnmapped => return None,
@@ -177,11 +202,16 @@ impl UmaAutoImporter {
         if refused().contains(&(start, end)) {
             return;
         }
+        // A refusal that costs a pin or a driver call is not asked for again, until a memory
+        // call or a dropped window may have changed the answer.
+        let remember = || {
+            let mut refused = refused();
+            if refused.len() >= MAX_REFUSED {
+                refused.clear();
+            }
+            refused.insert((start, end));
+        };
         let size = end - start;
-        if !self.make_room(state, size) {
-            self.say_no_room(va, wanted);
-            return;
-        }
         let (Ok(start_usize), Ok(size_usize)) = (usize::try_from(start), usize::try_from(size))
         else {
             return;
@@ -193,10 +223,16 @@ impl UmaAutoImporter {
             return;
         }
         let Some(pin) = pinner.pin_import_readable(start_usize, size_usize) else {
+            remember();
             return;
         };
         // A remap may have come in before the pin.
         if self.resolve_backing_alias(start, size) != BackingAlias::NotAliased {
+            remember();
+            return;
+        }
+        if !self.make_room(state, size) {
+            self.say_no_room(va, wanted);
             return;
         }
         let usage = BufferUsage {
@@ -210,15 +246,18 @@ impl UmaAutoImporter {
             indirect: true,
         };
         let desc = BufferDesc::new(size, usage).in_memory(MemoryClass::Upload);
+        // This import lies over one that is live. The description of
+        // `VkImportMemoryHostPointerInfoEXT` lets an application import the same payload more
+        // than once into an instance and lets an implementation refuse it; issue 6 of
+        // `VK_EXT_external_memory_host` says the extension does not guarantee it. No
+        // valid-usage rule forbids it. A refusal is taken below. Gantry's
+        // `import_host_buffer` asks its caller for ranges that do not overlap, and its host
+        // hands the pointer to Vulkan without a check of its own.
         // SAFETY: `bridge_range` found `[start, end)` committed and readable, `pin` keeps it so
         // until the buffer is destroyed, as for the other imports, and both ends are multiples
-        // of the import alignment.
+        // of the import alignment. For the overlap, see above.
         let Ok(buf_id) = (unsafe { self.host.import_host_buffer(&desc, start_usize) }) else {
-            let mut refused = refused();
-            if refused.len() >= MAX_REFUSED {
-                refused.clear();
-            }
-            refused.insert((start, end));
+            remember();
             return;
         };
         state.slabs.push(ImportedUmaSlab {

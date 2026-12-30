@@ -114,6 +114,8 @@ pub(super) struct Further {
     pub(super) reach_bytes: AtomicU64,
     pub(super) import_cap: AtomicUsize,
     pub(super) host_budget: AtomicU64,
+    /// Bytes of further windows at most while the budget is not known.
+    unknown_cap: AtomicU64,
     /// Ranges the driver would not import a second time.
     pub(super) refused: Mutex<HashSet<(u64, u64)>>,
     /// Ranges that memory calls are taking away just now.
@@ -128,6 +130,7 @@ impl Default for Further {
             reach_bytes: AtomicU64::new(default_reach()),
             import_cap: AtomicUsize::new(MAX_IMPORTS),
             host_budget: AtomicU64::new(HOST_BUDGET.load(Relaxed)),
+            unknown_cap: AtomicU64::new(FURTHER_BYTES_UNKNOWN),
             refused: Mutex::default(),
             unmapping: Mutex::default(),
         }
@@ -264,7 +267,7 @@ impl UmaAutoImporter {
             let (_, further) = self.active_host_imports.further();
             further
                 .saturating_add(bytes)
-                .saturating_sub(FURTHER_BYTES_UNKNOWN)
+                .saturating_sub(self.further.unknown_cap.load(Relaxed))
         })
     }
 
@@ -299,9 +302,14 @@ impl UmaAutoImporter {
     /// Before a window of `bytes` that a view needs now: further windows give way to it, as far
     /// as there are any to drop. It is made either way.
     pub(super) fn give_way_to(&self, slabs: &mut Vec<ImportedUmaSlab>, bytes: u64) {
-        let short = self.past_budget(bytes).unwrap_or(0);
-        if short > 0 {
-            self.drop_unused(slabs, 0, short, false);
+        // The new window's reservation is among the live ones already.
+        let reserved = self.active_host_imports.live();
+        let (count, _) = self.active_host_imports.further();
+        let cap = self.further.import_cap.load(Relaxed);
+        let over = (reserved + count).saturating_sub(cap);
+        let short = self.too_much(bytes);
+        if over > 0 || short > 0 {
+            self.drop_unused(slabs, over, short, false);
         }
     }
 
@@ -392,6 +400,10 @@ impl UmaAutoImporter {
 
     pub(crate) fn set_host_budget_for_test(&self, bytes: u64) {
         self.further.host_budget.store(bytes, Relaxed);
+    }
+
+    pub(crate) fn set_unknown_cap_for_test(&self, bytes: u64) {
+        self.further.unknown_cap.store(bytes, Relaxed);
     }
 }
 

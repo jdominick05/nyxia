@@ -47,6 +47,12 @@ impl UmaAutoImporter {
                 .imported_regions
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
+            // A memory call may change the answer to what was refused.
+            self.further
+                .refused
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
             let mut removed_slabs = Vec::new();
             if state.slabs.iter().any(slab_overlaps_any) {
                 let mut kept = Vec::with_capacity(state.slabs.len());
@@ -60,13 +66,6 @@ impl UmaAutoImporter {
                     }
                 }
                 state.slabs = kept;
-                // What the driver refused may be taken now.
-                let mut refused = self
-                    .further
-                    .refused
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
-                refused.clear();
             }
             let mut removed_placed = Vec::new();
             if !state.evictable_placed_imports.is_empty() {

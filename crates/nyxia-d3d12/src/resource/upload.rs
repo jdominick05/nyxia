@@ -327,7 +327,8 @@ impl UploadFlushOutcome {
 /// Device-wide registry tracking live host-imported virtual address ranges `[base, end)`.
 ///
 /// Enforces Gantry's `import_host_buffer` non-overlap precondition across committed buffer
-/// imports, Xbox placed page-rounded buffer imports, and `UmaAutoImporter` windows.
+/// imports, Xbox placed page-rounded buffer imports, and `UmaAutoImporter` windows. The
+/// further windows of root views lie over these on purpose; `uma::bridge` says why that may be.
 #[derive(Clone, Default)]
 pub struct ActiveHostImportRegistry {
     ranges: Arc<Mutex<BTreeMap<usize, usize>>>,

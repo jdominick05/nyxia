@@ -6,9 +6,13 @@ use super::*;
 use crate::cmdlist::draws::cmd_dispatch;
 use crate::com::IID_ID3D12RESOURCE;
 use crate::device::{
-    DeviceOrigin, create_device_with_callbacks_and_origin, dev_xbox_create_placed_resource_x,
+    DeviceOrigin, create_device_with_callbacks_and_origin_and_shader_cache,
+    dev_xbox_create_placed_resource_x,
 };
-use crate::exports::{GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation};
+use crate::exports::{
+    BackingAlias, BackingAliasResolver, GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation,
+    XboxPageMappingOp,
+};
 use crate::root_sig::new_root_signature;
 use crate::types::{
     D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -53,11 +57,16 @@ thread_local! {
     static AT_PIN: std::cell::RefCell<Option<Box<dyn Fn() -> bool>>> =
         const { std::cell::RefCell::new(None) };
     static SEEN: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Set by a test on this thread for a memory that takes no pin.
+    static PINS_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 struct AlwaysPin(Arc<std::sync::atomic::AtomicUsize>);
 impl GuestMemoryPinner for AlwaysPin {
     fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+        if PINS_FAIL.get() {
+            return None;
+        }
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         AT_PIN.with(|probe| {
             if let Some(probe) = probe.borrow().as_ref() {
@@ -68,7 +77,11 @@ impl GuestMemoryPinner for AlwaysPin {
     }
 }
 
+/// Page mappings of the guest as `(destination, bytes, source)`.
+type Mappings = Arc<std::sync::Mutex<Vec<(u64, u64, u64)>>>;
+
 struct Guest {
+    mappings: Mappings,
     /// Pins of guest memory held now.
     pins: Arc<std::sync::atomic::AtomicUsize>,
     host: Arc<ReplayTestHost>,
@@ -93,7 +106,48 @@ struct Reach {
     room: u64,
 }
 
+/// What the page mappings say about `[va, va + size)`.
+fn resolver(mappings: Mappings) -> BackingAliasResolver {
+    Arc::new(move |va: u64, size: u64| {
+        let mappings = mappings.lock().unwrap();
+        let end = va.saturating_add(size.max(1));
+        match mappings
+            .iter()
+            .find(|&&(dest, len, _)| va >= dest && va < dest + len)
+        {
+            Some(&(dest, len, source)) if end <= dest + len => BackingAlias::ContiguousBacking {
+                backing_va: source + (va - dest),
+            },
+            Some(_) => BackingAlias::NonContiguousOrUnmapped,
+            None if mappings
+                .iter()
+                .any(|&(dest, len, _)| va < dest + len && dest < end) =>
+            {
+                BackingAlias::NonContiguousOrUnmapped
+            }
+            None => BackingAlias::NotAliased,
+        }
+    })
+}
+
 impl Guest {
+    /// Map `bytes` of the reservation from `at` on to the address `dest` bytes above its start.
+    fn map(&self, dest: u64, at: u64, bytes: u64) {
+        let (dest_va, backing_va) = (self.base + dest, self.base + at);
+        self.mappings
+            .lock()
+            .unwrap()
+            .push((dest_va, bytes, backing_va));
+        self.dev
+            .state
+            .buffer_addrs
+            .apply_page_mapping_ops(&[XboxPageMappingOp::Map {
+                dest_va,
+                backing_va,
+                byte_len: bytes,
+            }]);
+    }
+
     fn new() -> Self {
         let mut memory = vec![0u8; REGION as usize + ALIGN];
         let base = (memory.as_mut_ptr() as usize + ALIGN - 1) & !(ALIGN - 1);
@@ -114,13 +168,17 @@ impl Guest {
         *host.import_align.lock().unwrap() = Some(ALIGN as u64);
         let host_dyn: Arc<dyn HostGpu> = host.clone();
         let pins = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let dev = create_device_with_callbacks_and_origin(
+        let mappings = Mappings::default();
+        let dev = create_device_with_callbacks_and_origin_and_shader_cache(
             Arc::clone(&host_dyn),
             None,
             Some(query),
             None,
+            None,
             Some(Arc::new(AlwaysPin(Arc::clone(&pins)))),
             None,
+            None,
+            Some(resolver(Arc::clone(&mappings))),
             DeviceOrigin::Xbox,
         );
         let cl = new_xbox_command_list_with_uma(
@@ -154,6 +212,7 @@ impl Guest {
         // SAFETY: the list and the root signature are live.
         unsafe { (xvt.set_compute_root_signature)(cl_ptr, rs.as_void_ptr()) };
         Self {
+            mappings,
             pins,
             host,
             dev,
