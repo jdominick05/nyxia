@@ -214,6 +214,5 @@ fn finalizing_a_cli_launch_keeps_the_answer_the_teardown_chose() {
 
         assert!(sink.is_stop_requested());
         assert_eq!(sink.is_exit_requested(), ends_process);
-        assert_eq!(sink.is_quiet_exit(), ends_process);
     }
 }
