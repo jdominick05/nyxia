@@ -144,15 +144,17 @@ pub(super) unsafe extern "win64" fn win64_global_memory_status_ex(lp_buffer: *mu
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
+    crate::console_model::asked(crate::console_model::Source::MemoryStatus);
+    let memory = crate::console_model::memory_answer();
     // SAFETY: `lp_buffer` is non-null.
     unsafe {
         *lp_buffer = MEMORYSTATUSEX {
             dw_length: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
             dw_memory_load: 25,
-            ull_total_phys: 16 * 1024 * 1024 * 1024,
-            ull_avail_phys: 12 * 1024 * 1024 * 1024,
-            ull_total_page_file: 16 * 1024 * 1024 * 1024,
-            ull_avail_page_file: 12 * 1024 * 1024 * 1024,
+            ull_total_phys: memory.total,
+            ull_avail_phys: memory.available,
+            ull_total_page_file: memory.total,
+            ull_avail_page_file: memory.available,
             ull_total_virtual: 128 * 1024 * 1024 * 1024 * 1024,
             ull_avail_virtual: 127 * 1024 * 1024 * 1024 * 1024,
             ull_avail_extended_virtual: 0,

@@ -56,7 +56,7 @@ pub(in crate::cmdlist) enum SkippedCall {
 }
 
 impl SkippedCall {
-    fn indirect(&self) -> bool {
+    pub(in crate::cmdlist) fn indirect(&self) -> bool {
         matches!(self, Self::Indirect { .. })
     }
 
@@ -319,6 +319,33 @@ impl Recording {
         call: SkippedCall,
         info: UnavailablePsoInfo,
     ) {
+        self.note_row(list, compute, call, info, false);
+    }
+
+    /// Attribute one dispatch that the PSB bitcast gate refused. The row says for every root view
+    /// what backs it, and whether the bound shader writes through it.
+    pub(in crate::cmdlist) fn note_psb_skip(
+        &mut self,
+        list: &CommandListState,
+        call: SkippedCall,
+        reason: &'static str,
+    ) {
+        let info = UnavailablePsoInfo {
+            stage: PsoTraceStage::Compute,
+            ordinal: None,
+            reason,
+        };
+        self.note_row(list, true, call, info, true);
+    }
+
+    fn note_row(
+        &mut self,
+        list: &CommandListState,
+        compute: bool,
+        call: SkippedCall,
+        info: UnavailablePsoInfo,
+        mark_written: bool,
+    ) {
         let identity = if compute {
             self.skips.compute.as_ref()
         } else {
@@ -341,7 +368,7 @@ impl Recording {
         if recorded.wants_details {
             let call = call.describe(&*list.host);
             let mut bindings = if compute {
-                self.bound_compute_bindings()
+                self.bound_compute_bindings(mark_written)
             } else {
                 Bindings::default()
             };
@@ -365,7 +392,7 @@ impl Recording {
     }
 
     /// Where the compute root signature's bindings point.
-    fn bound_compute_bindings(&self) -> Bindings {
+    fn bound_compute_bindings(&self, mark_written: bool) -> Bindings {
         let root = &self.compute_root;
         let mut out = Bindings::default();
         for (index, param) in root.params.iter().enumerate() {
@@ -459,11 +486,26 @@ impl Recording {
             {
                 out.addresses.push(guest_va);
             }
-            if let Some(line) = line {
+            if let Some(mut line) = line {
+                if mark_written && self.compute_shader_writes_root(index) {
+                    line.push_str(" written-by-shader");
+                }
                 out.root(line);
             }
         }
+        if mark_written && self.compute_pso_mutating_unknown_root {
+            out.root("the shader also writes through an address of unknown origin".to_owned());
+        }
+        if mark_written && self.compute_pso_mutating_va_translated {
+            out.root("the shader also writes through translated addresses".to_owned());
+        }
         out
+    }
+
+    /// Whether the bound compute shader may write through root parameter `index`.
+    fn compute_shader_writes_root(&self, index: u32) -> bool {
+        1u64.checked_shl(index)
+            .is_some_and(|bit| self.compute_pso_mutating_root_param_mask & bit != 0)
     }
 
     /// One bound root CBV, SRV or UAV: address, size and what backs it.

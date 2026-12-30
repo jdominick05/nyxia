@@ -107,6 +107,10 @@ pub trait LocalIpcListener: Send + Sync {
 
     /// Close the listener and immediately wake any pending [`Self::accept`].
     ///
+    /// On Linux and macOS this also removes the bound socket file once (after verifying its
+    /// device and inode under the sibling lock) so new clients are refused immediately and a new
+    /// session can take the name even if this listener is still held by a detached thread.
+    ///
     /// Idempotent and safe to call concurrently from another thread.
     fn close(&self);
 }

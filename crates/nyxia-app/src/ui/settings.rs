@@ -24,6 +24,7 @@ use crate::save_slots::{
 };
 use crate::theme::{self, AnimatedButton, ButtonVariant, ThemeId, ThemePalette};
 
+mod console;
 mod upscaling;
 
 impl NyxiaApp {
@@ -1607,6 +1608,8 @@ impl NyxiaApp {
                 }
             }
         }
+
+        self.render_console_model_card(ui, palette);
     }
 
     // -------------------------------------------------------------------------

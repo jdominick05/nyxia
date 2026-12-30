@@ -784,22 +784,18 @@ pub(super) fn execute_single_arg_dispatch(
         );
         return;
     }
+    let call = SkippedCall::Indirect {
+        max_commands: max_command_count,
+        byte_stride,
+        buffer: arg.buf_id,
+        offset: arg.host_offset,
+        cpu_visible: arg.inner.memory_class.is_host_visible(),
+        count_buffer: has_count_buffer,
+    };
     if let Some(info) = rec.unavailable_compute_pso {
         record_unavailable_pso_dispatch_skipped();
         trace_unavailable_pso_skipped("indirect_dispatch", info.ordinal, info.stage, info.reason);
-        rec.note_skip(
-            &obj.state,
-            true,
-            SkippedCall::Indirect {
-                max_commands: max_command_count,
-                byte_stride,
-                buffer: arg.buf_id,
-                offset: arg.host_offset,
-                cpu_visible: arg.inner.memory_class.is_host_visible(),
-                count_buffer: count.is_some(),
-            },
-            info,
-        );
+        rec.note_skip(&obj.state, true, call, info);
         if crate::frame_inspect::is_capturing() {
             rec.record_frame_inspect_skip("unavailable_pso_dispatches", info.ordinal, info.reason);
         }
@@ -840,7 +836,7 @@ pub(super) fn execute_single_arg_dispatch(
         max_command_count,
         0,
         0,
-        true,
+        call,
     ) else {
         return;
     };

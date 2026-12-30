@@ -726,6 +726,7 @@ fn boot_probe_summary_status_mapping_renders_all_terminal_states() {
         same_root_signature_sets: None,
         direct_mesh_dispatch: None,
         guest_cpu: None,
+        console_model: None,
         pso_lead_time: None,
         memory_ledger: None,
         frame_cost: None,
