@@ -265,6 +265,10 @@ pub(super) fn build_sample(t_ms: u64, i: &LedgerInputs) -> Sample {
     put("watch_found_referred", arriving.found_referred);
     put("watched_textures", arriving.watched_textures);
     put("watched_hashed_bytes", arriving.watched_hashed_bytes);
+    put(
+        "hashed_outside_turns_bytes",
+        arriving.hashed_outside_turns_bytes,
+    );
 
     let g = &i.guest;
     let d = &i.d3d12;

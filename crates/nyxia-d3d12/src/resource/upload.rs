@@ -16,7 +16,7 @@ use super::upload_buckets::{
     UploadBuckets, UploadWalkStats, classify_inline, classify_placed,
 };
 use super::upload_pool::UploadPreparePool;
-use super::upload_watch::WatchList;
+use super::upload_watch::{WatchList, presented_frames};
 use super::xbox_texture::{
     BATCH_STAGING_CHUNK_BYTES, PreparedTextureUpload, TextureUploadBatch, XboxTextureGuestBacking,
     XboxTextureStagingReaper,
@@ -1486,17 +1486,18 @@ impl UploadTracker {
     fn take_turns(&self) {
         let _cost = crate::frame_cost::scope(crate::frame_cost::Category::TexturePinScan);
         let mut changed = Vec::new();
-        self.watched.pass(Instant::now(), |weak| {
-            let backing = weak.upgrade()?;
-            if backing.first_upload_queued() || backing.first_upload_running() {
-                return Some((0, false));
-            }
-            let (bytes, found) = backing.compare_with_sent()?;
-            if found {
-                changed.push(backing);
-            }
-            Some((bytes, found))
-        });
+        self.watched
+            .pass(Instant::now(), presented_frames(), |weak| {
+                let backing = weak.upgrade()?;
+                if backing.first_upload_queued() || backing.first_upload_running() {
+                    return Some((0, false));
+                }
+                let (bytes, found) = backing.compare_with_sent()?;
+                if found {
+                    changed.push(backing);
+                }
+                Some((bytes, found))
+            });
         for backing in changed {
             XboxTextureGuestBacking::count_turn_send();
             // The caller flushes the list next.

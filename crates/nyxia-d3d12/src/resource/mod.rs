@@ -84,6 +84,7 @@ pub(crate) use upload::{
 use upload::{ShadowBacking, ShadowBuffer, merge_spans, union_range};
 pub(crate) use upload_buckets::TrackerBinding;
 pub use upload_buckets::{UploadBucketCounts, UploadWalkStats};
+pub(crate) use upload_watch::on_present as on_frame_presented;
 pub use upload_watch::{ArrivingLevelCounters, snapshot_arriving_levels};
 pub use vtable::{
     ID3D12Resource, ID3D12ResourceVtbl, ResourceState, new_reserved_resource, new_resource,

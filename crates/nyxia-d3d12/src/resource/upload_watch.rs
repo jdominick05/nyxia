@@ -22,9 +22,15 @@ const PASS_BYTES: i64 = 8 << 20;
 const QUEUE_BYTES: i64 = PASS_BYTES / 2;
 /// What a look costs at least, for reading the page table.
 const LOOK_BYTES: u64 = 4 << 10;
+/// The most a presented frame earns, however long it takes. The rate is by wall time, so without
+/// this a slow frame reads more and is the slower for it.
+const FRAME_BYTES: i64 = 4 << 20;
+/// Without a new frame for this long nothing is being presented, and the rate alone limits.
+const NO_FRAME: Duration = Duration::from_secs(2);
 /// How long a texture stays in the short queue after it was listed, sent or found changed.
 const FRESH: Duration = Duration::from_secs(60);
 
+static PRESENTED: AtomicU64 = AtomicU64::new(0);
 static LISTED: AtomicU64 = AtomicU64::new(0);
 static HASHED_BYTES: AtomicU64 = AtomicU64::new(0);
 
@@ -52,6 +58,19 @@ pub struct ArrivingLevelCounters {
     pub watched_textures: u64,
     /// Guest bytes hashed for the turns.
     pub watched_hashed_bytes: u64,
+    /// Guest bytes of textures hashed otherwise, under no budget of the list: checks for changes,
+    /// and the hash of what is sent.
+    pub hashed_outside_turns_bytes: u64,
+}
+
+/// A frame of the title was presented.
+pub(crate) fn on_present() {
+    PRESENTED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The frames presented so far, for [`Turns::pass`].
+pub(super) fn presented_frames() -> u64 {
+    PRESENTED.load(Ordering::Relaxed)
 }
 
 pub fn snapshot_arriving_levels() -> ArrivingLevelCounters {
@@ -128,6 +147,10 @@ struct Queues<T> {
     long: Queue<T>,
     last_number: u64,
     refilled: Option<Instant>,
+    /// The last frame seen, when it was first seen, and what it may still earn.
+    frame: u64,
+    frame_began: Option<Instant>,
+    frame_left: i64,
 }
 
 impl<T> Queues<T> {
@@ -152,13 +175,25 @@ impl<T> Queues<T> {
         }
     }
 
-    /// Give each queue what it earned since the last pass.
-    fn refill(&mut self, now: Instant) {
+    /// Give each queue what it earned since the last pass, `frame` frames having been presented.
+    fn refill(&mut self, now: Instant, frame: u64) {
+        if frame != self.frame {
+            self.frame = frame;
+            self.frame_began = Some(now);
+            self.frame_left = FRAME_BYTES;
+        }
         let Some(before) = self.refilled.replace(now) else {
             return;
         };
         let earned = now.saturating_duration_since(before).as_secs_f64() * BYTES_PER_SECOND as f64;
-        let earned = earned as i64;
+        let mut earned = earned as i64;
+        if self
+            .frame_began
+            .is_some_and(|began| now.saturating_duration_since(began) < NO_FRAME)
+        {
+            earned = earned.min(self.frame_left);
+            self.frame_left -= earned;
+        }
         let (short, long) = match (self.short_members, self.members.len() - self.short_members) {
             // With nothing listed, both pay off what they owe.
             (0, 0) => (earned, earned),
@@ -166,8 +201,18 @@ impl<T> Queues<T> {
             (_, 0) => (earned, 0),
             _ => (earned / 2, earned - earned / 2),
         };
-        for (queue, earned) in [(&mut self.short, short), (&mut self.long, long)] {
-            queue.allowance = queue.allowance.saturating_add(earned).min(QUEUE_BYTES);
+        let take = |queue: &mut Queue<T>, earned: i64| {
+            let allowance = queue.allowance.saturating_add(earned);
+            queue.allowance = allowance.min(QUEUE_BYTES);
+            allowance.saturating_sub(queue.allowance)
+        };
+        let over_short = take(&mut self.short, short);
+        let over_long = take(&mut self.long, long);
+        // What a full queue cannot take pays off what the other one owes.
+        for (queue, over) in [(&mut self.short, over_long), (&mut self.long, over_short)] {
+            if queue.allowance < 0 {
+                queue.allowance = queue.allowance.saturating_add(over).min(0);
+            }
         }
     }
 }
@@ -190,6 +235,9 @@ impl<T> Default for Turns<T> {
                 long: Queue::default(),
                 last_number: 0,
                 refilled: None,
+                frame: 0,
+                frame_began: None,
+                frame_left: 0,
             }),
         }
     }
@@ -251,10 +299,15 @@ impl<T> Turns<T> {
 
     /// Let items look in turn until their queue's allowance is spent, none twice. `look` returns how many
     /// bytes it read and whether it found a change, or `None` to drop the item.
-    pub(super) fn pass(&self, now: Instant, mut look: impl FnMut(&T) -> Option<(u64, bool)>) {
+    pub(super) fn pass(
+        &self,
+        now: Instant,
+        frame: u64,
+        mut look: impl FnMut(&T) -> Option<(u64, bool)>,
+    ) {
         let (short, long) = {
             let mut queues = self.lock();
-            queues.refill(now);
+            queues.refill(now, frame);
             (queues.short.places.len(), queues.long.places.len())
         };
         for (from_short, count) in [(true, short), (false, long)] {
@@ -358,10 +411,10 @@ mod tests {
             seen.push(*item);
             Some((PASS_BYTES as u64, false))
         };
-        turns.pass(start, &mut look);
-        turns.pass(start, &mut look);
+        turns.pass(start, 0, &mut look);
+        turns.pass(start, 0, &mut look);
         for second in 1..4 {
-            turns.pass(start + Duration::from_secs(second), &mut look);
+            turns.pass(start + Duration::from_secs(second), 0, &mut look);
         }
         assert_eq!(seen, ['a', 'b', 'c', 'd']);
     }
@@ -379,7 +432,7 @@ mod tests {
         // A submission every 8 ms for a second. 'a' is large and changes all the time; the
         // others are 16 MiB together, half a second's worth of the long queue's half.
         for step in 1..=125 {
-            turns.pass(start + Duration::from_millis(8 * step), |item| {
+            turns.pass(start + Duration::from_millis(8 * step), 0, |item| {
                 if *item == 'a' {
                     Some((2 << 20, true))
                 } else {
@@ -396,17 +449,63 @@ mod tests {
         let start = Instant::now();
         let turns = Turns::default();
         join(&turns, 'a', start);
-        turns.pass(start, |_| Some((5 * PASS_BYTES as u64, false)));
+        turns.pass(start, 0, |_| Some((5 * PASS_BYTES as u64, false)));
         turns.leave('a' as usize);
         let later = start + Duration::from_secs(1);
-        turns.pass(later, |_| None);
+        turns.pass(later, 0, |_| None);
         join(&turns, 'b', later);
         let mut seen = false;
-        turns.pass(later, |_| {
+        turns.pass(later, 0, |_| {
             seen = true;
             Some((0, false))
         });
         assert!(seen);
+    }
+
+    #[test]
+    fn what_a_full_queue_cannot_take_pays_off_the_other() {
+        let start = Instant::now();
+        let turns = Turns::default();
+        join(&turns, 'a', start);
+        turns.expire_all();
+        join(&turns, 'b', start);
+        // 'a' leaves the long queue 48 MiB in debt. A second earns each queue 32 MiB.
+        turns.pass(start, 0, |item| {
+            Some((if *item == 'a' { 52 << 20 } else { 0 }, false))
+        });
+        let second = start + Duration::from_secs(1);
+        let mut seen = Vec::new();
+        let mut look = |item: &char| {
+            seen.push(*item);
+            Some((0, false))
+        };
+        turns.pass(second, 0, &mut look);
+        turns.pass(second + Duration::from_millis(1), 0, &mut look);
+        // What the short queue could not take paid the debt off, and no more than that.
+        assert_eq!(seen, ['b', 'b', 'a']);
+    }
+
+    #[test]
+    fn a_presented_frame_earns_no_more_however_many_passes_it_takes() {
+        let start = Instant::now();
+        let turns = Turns::default();
+        join(&turns, 'a', start);
+        // A pass every 10 ms, each look reading 1 MiB. The rate alone allows 0.64 MiB a pass.
+        let passes = |steps: std::ops::Range<u64>, frame: u64| {
+            let mut looks = 0;
+            for step in steps {
+                turns.pass(start + Duration::from_millis(10 * step), frame, |_| {
+                    looks += 1;
+                    Some((1 << 20, false))
+                });
+            }
+            looks
+        };
+        // What the queue held at the start, and one frame's worth.
+        assert_eq!(passes(0..100, 1), 8);
+        assert_eq!(passes(100..150, 2), 4);
+        // Nothing presented for long: the rate alone limits again.
+        assert!(passes(300..400, 2) > 32);
     }
 
     #[test]
@@ -415,11 +514,11 @@ mod tests {
         let turns = Turns::default();
         join(&turns, 'a', start);
         let later = start + FRESH + Duration::from_secs(1);
-        turns.pass(later, |_| Some((0, false)));
+        turns.pass(later, 0, |_| Some((0, false)));
         assert_eq!(turns.lengths(), (0, 1));
-        turns.pass(later, |_| Some((0, true)));
+        turns.pass(later, 0, |_| Some((0, true)));
         assert_eq!(turns.lengths(), (1, 0));
-        turns.pass(later, |_| None);
+        turns.pass(later, 0, |_| None);
         assert_eq!(turns.lengths(), (0, 0));
     }
 
@@ -434,7 +533,7 @@ mod tests {
         join(&turns, 'a', start);
         let mut seen = Vec::new();
         for second in 0..3 {
-            turns.pass(start + Duration::from_secs(second), |item| {
+            turns.pass(start + Duration::from_secs(second), 0, |item| {
                 seen.push(*item);
                 Some((0, false))
             });
@@ -455,20 +554,20 @@ mod tests {
         join(&turns, 'a', start);
         turns.expire_all();
         // Sent while it looks in the long queue: it moves to the short one, once.
-        turns.pass(start, |_| {
+        turns.pass(start, 0, |_| {
             join(&turns, 'a', start);
             Some((0, false))
         });
         assert_eq!(turns.lengths(), (1, 0));
         // Sent while the look that would end its time in the short queue runs.
         let later = start + FRESH + Duration::from_secs(1);
-        turns.pass(later, |_| {
+        turns.pass(later, 0, |_| {
             join(&turns, 'a', later);
             Some((0, false))
         });
         assert_eq!(turns.lengths(), (1, 0));
         // Taken off while it looks.
-        turns.pass(later, |_| {
+        turns.pass(later, 0, |_| {
             turns.leave('a' as usize);
             Some((0, false))
         });

@@ -23,6 +23,28 @@ static SENT_AGAIN_GROWN: AtomicU64 = AtomicU64::new(0);
 static TURN_SENDS: AtomicU64 = AtomicU64::new(0);
 static LEFT_UNREFERRED: AtomicU64 = AtomicU64::new(0);
 static FOUND_REFERRED: AtomicU64 = AtomicU64::new(0);
+static HASHED_OUTSIDE_TURNS: AtomicU64 = AtomicU64::new(0);
+
+/// One counter over the levels of a send: those of a mip tail share their memory and count
+/// once, at whichever of them it applies to first.
+#[derive(Default)]
+struct Once {
+    counted: Option<Range<usize>>,
+    count: u64,
+}
+
+impl Once {
+    fn count(&mut self, range: &Option<Range<usize>>) {
+        if range.is_none() || self.counted != *range {
+            self.counted.clone_from(range);
+            self.count += 1;
+        }
+    }
+
+    fn add_to(self, total: &AtomicU64) {
+        total.fetch_add(self.count, Ordering::Relaxed);
+    }
+}
 
 /// What was sent of a level: the hash of the guest bytes and how many they were.
 pub(super) type SentContent = Option<(blake3::Hash, usize)>;
@@ -34,9 +56,27 @@ pub(super) struct Hashes {
     last: Option<(Range<usize>, blake3::Hash)>,
     /// Guest bytes read.
     pub(super) bytes: u64,
+    /// Read for a turn, which the list counts. All others are counted here.
+    of_a_turn: bool,
+}
+
+impl Drop for Hashes {
+    fn drop(&mut self) {
+        if !self.of_a_turn {
+            HASHED_OUTSIDE_TURNS.fetch_add(self.bytes, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Hashes {
+    fn for_a_turn() -> Self {
+        Self {
+            last: None,
+            bytes: 0,
+            of_a_turn: true,
+        }
+    }
+
     pub(super) fn of(&mut self, guest: &[u8], range: Range<usize>) -> blake3::Hash {
         if let Some((known, hash)) = &self.last
             && *known == range
@@ -61,6 +101,7 @@ pub(crate) fn arriving_counts() -> ArrivingLevelCounters {
         turn_sends: load(&TURN_SENDS),
         left_unreferred: load(&LEFT_UNREFERRED),
         found_referred: load(&FOUND_REFERRED),
+        hashed_outside_turns_bytes: load(&HASHED_OUTSIDE_TURNS),
         ..ArrivingLevelCounters::default()
     }
 }
@@ -166,14 +207,12 @@ impl XboxTextureGuestBacking {
         }
         let was_empty = st.pending_unpopulated.is_empty();
         let may_wait = self.may_wait();
-        // The range of the level before: those of a mip tail count once.
-        let mut counted = None;
+        let [mut again, mut grown, mut in_part, mut completed] =
+            std::array::from_fn(|_| Once::default());
         for &level in levels {
             let range = may_wait
                 .then(|| self.tiled_covering_byte_range(level, self.layout.total_size))
                 .flatten();
-            let first = range.is_none() || counted != range;
-            counted = range;
             let previous = st.uploaded_hashes.get(level).copied().flatten();
             let content = sent
                 .iter()
@@ -183,30 +222,33 @@ impl XboxTextureGuestBacking {
                 may_wait && content.is_some_and(|(_, len)| len < self.whole_len(level))
             };
             if may_wait
-                && first
                 && let Some(((before, had), (after, has))) = previous.zip(content)
                 && before != after
             {
-                SENT_AGAIN.fetch_add(1, Ordering::Relaxed);
+                again.count(&range);
                 if has > had {
-                    SENT_AGAIN_GROWN.fetch_add(1, Ordering::Relaxed);
+                    grown.count(&range);
                 }
             }
             if part(content) {
-                if first && !part(previous) {
-                    SENT_IN_PART.fetch_add(1, Ordering::Relaxed);
+                if !part(previous) {
+                    in_part.count(&range);
                 }
                 if !st.pending_unpopulated.contains(&level) {
                     st.pending_unpopulated.push(level);
                     st.pending_unpopulated.sort_unstable();
                 }
             } else {
-                if first && part(previous) && content.is_some() {
-                    COMPLETED.fetch_add(1, Ordering::Relaxed);
+                if part(previous) && content.is_some() {
+                    completed.count(&range);
                 }
                 st.pending_unpopulated.retain(|&other| other != level);
             }
         }
+        again.add_to(&SENT_AGAIN);
+        grown.add_to(&SENT_AGAIN_GROWN);
+        in_part.add_to(&SENT_IN_PART);
+        completed.add_to(&COMPLETED);
         let empty = st.pending_unpopulated.is_empty();
         let destroyed = self.destroyed.load(Ordering::Acquire);
         self.has_pending
@@ -229,6 +271,25 @@ impl XboxTextureGuestBacking {
             .is_some_and(|(_, len)| {
                 self.tiled_covering_byte_range(level, readable)
                     .is_none_or(|range| range.len() < len)
+            })
+    }
+
+    /// Whether `level` was never sent, or more of its memory is there than was sent. Nothing is
+    /// read: what changed within the sent part is for a turn to find. For the list of waiting
+    /// levels, which every submission walks.
+    pub(super) fn waits_for_bytes(
+        &self,
+        st: &XboxTextureUploadState,
+        level: usize,
+        readable: usize,
+    ) -> bool {
+        st.uploaded_hashes
+            .get(level)
+            .copied()
+            .flatten()
+            .is_none_or(|(_, len)| {
+                self.tiled_covering_byte_range(level, readable)
+                    .is_none_or(|range| range.len() > len)
             })
     }
 
@@ -267,7 +328,7 @@ impl XboxTextureGuestBacking {
         let guest_bytes =
             unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
         let st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
-        let mut hashes = Hashes::default();
+        let mut hashes = Hashes::for_a_turn();
         for level in 0..self.layout.subresources.len() {
             let sent = st.uploaded_hashes.get(level).copied().flatten();
             // A waiting level that was not sent is the waiting list's business.

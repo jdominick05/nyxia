@@ -935,9 +935,12 @@ impl XboxTextureGuestBacking {
                 .map(|range| guest_bytes[range].to_vec());
             return PreparedSubresourceSnapshot {
                 sub_idx,
-                content_hash: copy
-                    .as_deref()
-                    .map(|bytes| (blake3::hash(bytes), bytes.len())),
+                content_hash: copy.as_deref().map(|bytes| {
+                    (
+                        arriving::Hashes::default().of(bytes, 0..bytes.len()),
+                        bytes.len(),
+                    )
+                }),
                 detiled: match copy.as_deref() {
                     Some(bytes) => self.detile_tiled_subresource(bytes, sub_idx, true),
                     None => self.detile_tiled_subresource(guest_bytes, sub_idx, false),
@@ -1815,14 +1818,13 @@ impl XboxTextureGuestBacking {
                 return Ok(None);
             }
             let _cost = crate::frame_cost::scope(crate::frame_cost::Category::TexturePinScan);
-            let mut hashes = arriving::Hashes::default();
             st.pending_unpopulated
                 .iter()
                 .copied()
                 .filter(|&idx| {
                     idx < self.layout.subresources.len()
+                        && self.waits_for_bytes(&st, idx, guest_bytes.len())
                         && self.subresource_has_nonzero(guest_bytes, idx)
-                        && self.holds_unsent(&st, idx, guest_bytes, &mut hashes)
                 })
                 .collect()
         };
@@ -2025,7 +2027,8 @@ impl XboxTextureGuestBacking {
         // A texture with no baseline at all. Skip what still has the bytes that were uploaded:
         // uploading them again would cost as much as the first time, and would replace whatever
         // the GPU rendered into the texture since.
-        let (mut hashed, mut skipped, mut skipped_bytes) = (0u64, 0u64, 0u64);
+        let mut hashes = arriving::Hashes::default();
+        let (mut skipped, mut skipped_bytes) = (0u64, 0u64);
         let subs: Vec<usize> = (0..self.layout.subresources.len())
             .filter(|&idx| {
                 if self.given_back(&st, idx, readable_len) {
@@ -2035,8 +2038,7 @@ impl XboxTextureGuestBacking {
                     && let Some(Some(uploaded)) = st.uploaded_hashes.get(idx)
                     && let Some(range) = self.tiled_covering_byte_range(idx, readable_len)
                 {
-                    hashed += range.len() as u64;
-                    if blake3::hash(&guest_bytes[range]) == uploaded.0 {
+                    if hashes.of(guest_bytes, range) == uploaded.0 {
                         skipped += 1;
                         skipped_bytes += self.layout.subresources[idx].logical_size as u64;
                         return false;
@@ -2046,9 +2048,9 @@ impl XboxTextureGuestBacking {
             })
             .collect();
         if let Some(telemetry) = self.telemetry.as_ref()
-            && hashed > 0
+            && hashes.bytes > 0
         {
-            telemetry.record_reupload_check(hashed, skipped, skipped_bytes);
+            telemetry.record_reupload_check(hashes.bytes, skipped, skipped_bytes);
         }
         if subs.is_empty() {
             self.record_clean_scan();
@@ -2203,14 +2205,13 @@ impl XboxTextureGuestBacking {
                 return Ok(0);
             }
             let _cost = crate::frame_cost::scope(crate::frame_cost::Category::TexturePinScan);
-            let mut hashes = arriving::Hashes::default();
             st.pending_unpopulated
                 .iter()
                 .copied()
                 .filter(|&idx| {
                     idx < self.layout.subresources.len()
+                        && self.waits_for_bytes(&st, idx, guest_bytes.len())
                         && self.subresource_has_nonzero(guest_bytes, idx)
-                        && self.holds_unsent(&st, idx, guest_bytes, &mut hashes)
                 })
                 .collect()
         };

@@ -184,6 +184,39 @@ fn a_level_sent_in_part_waits_for_the_rest() {
 }
 
 #[test]
+fn the_waiting_levels_are_asked_only_whether_more_is_there() {
+    let level_1 = layout().subresources[1].offset;
+    let mut guest = Guest::new(layout().total_size, level_1 + 1000);
+    let placed = place(&guest);
+    placed.submit();
+    assert_eq!(placed.waiting(), vec![0, 1]);
+    let host = Arc::clone(&placed.dev.state.host);
+    guest.bytes[level_1] = 9;
+    assert_eq!(
+        placed.backing.upload_pending_subresources(&host).unwrap(),
+        0
+    );
+    let prepared = placed.backing.prepare_pending_upload(&host, false, None);
+    assert!(prepared.unwrap().is_none());
+    assert!(placed.submit() > 0, "a turn finds the change");
+    assert_eq!(placed.submit(), 0);
+}
+
+#[test]
+fn a_tail_sent_again_counts_although_its_first_level_was_never_sent() {
+    let mut guest = Guest::new(layout().total_size, layout().total_size);
+    // The tail is the first 64 KiB, its largest level in the upper half of it.
+    guest.bytes[32 << 10..64 << 10].fill(0);
+    let placed = place(&guest);
+    placed.submit();
+    assert_eq!(placed.waiting(), vec![3]);
+    let again = crate::resource::snapshot_arriving_levels().sent_again;
+    guest.bytes[..64 << 10].fill(7);
+    assert!(placed.submit() > 0);
+    assert!(crate::resource::snapshot_arriving_levels().sent_again > again);
+}
+
+#[test]
 fn bytes_written_without_notice_into_a_level_already_sent_follow() {
     let mut guest = Guest::new(layout().total_size, layout().total_size);
     // All committed, and the second half of level 1 not yet written.

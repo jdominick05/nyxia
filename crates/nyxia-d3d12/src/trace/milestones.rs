@@ -1153,6 +1153,7 @@ pub fn record_presented_frame() {
     // Stored plus one so that zero means "nothing presented".
     LAST_PRESENT_MS.store(now.saturating_add(1), Ordering::Relaxed);
     crate::frame_cost::on_present();
+    crate::resource::on_frame_presented();
     crate::rt_control::shadow_late_pages::on_present();
 }
 
