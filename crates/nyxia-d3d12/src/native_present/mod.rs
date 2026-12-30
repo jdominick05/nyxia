@@ -27,6 +27,7 @@ use gantry_host_api::swapchain::SwapchainInfo;
 use gantry_host_api::swapchain::{PresentMode, SurfaceTarget, SwapchainDesc};
 use gantry_host_api::{GpuError, HostGpu, SwapchainId, TextureId, TextureViewId};
 
+pub(crate) mod compose;
 mod mesh_overlay;
 mod present;
 mod shaders;
@@ -82,7 +83,7 @@ pub(super) const RETAINED_FRAME_REFRESH_INTERVAL: Duration = Duration::from_mill
 /// bytes are copied/sampled without hardware sRGB-to-linear decode when presenting into a
 /// non-sRGB swapchain surface.
 #[inline]
-pub(super) const fn linear_partner_format(fmt: Format) -> Format {
+pub(crate) const fn linear_partner_format(fmt: Format) -> Format {
     match fmt {
         Format::R8G8B8A8UnormSrgb => Format::R8G8B8A8Unorm,
         Format::B8G8R8A8UnormSrgb => Format::B8G8R8A8Unorm,

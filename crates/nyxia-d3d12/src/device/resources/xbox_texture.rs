@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, Weak};
 use std::time::Instant;
 
 use gantry_host_api::resource::MemoryClass;
-use gantry_host_api::{HostGpu, TextureId, TextureViewId};
+use gantry_host_api::{GpuError, HostGpu, TextureId, TextureViewId};
 
 use crate::heap::DescriptorRegistry;
 use crate::mem_ledger::{InlineCacheLedger, InlineKeyFields, InlineLedgerEntry};
@@ -39,6 +39,9 @@ pub const DEFAULT_INLINE_TEXTURE_MAX_ENTRIES: usize = 0;
 
 /// The host could not allocate a new inline texture.
 const HOST_CREATE_FAILED: &str = "host-create-failed";
+/// The host had no memory for it. [`resolve_xbox_texture_for_view`] tries only this once more,
+/// and its callers see [`HOST_CREATE_FAILED`].
+const HOST_OUT_OF_MEMORY: &str = "host-create-out-of-memory";
 
 /// Upper bound on view invalidation / scrub retry passes so sustained concurrent view
 /// creation cannot spin indefinitely (`#1087`).
@@ -208,7 +211,9 @@ pub struct InlineTextureCache {
     next_idle_pass: Mutex<Instant>,
     /// Held for the length of an idle pass.
     pass_lock: Mutex<()>,
-    /// Textures that could not be allocated even after evicting idle ones.
+    /// When the video memory budget asks for passes, and what refused allocations did.
+    pressure: Mutex<super::reclaim::Pressure>,
+    /// Textures the host would not create; for memory, also not after evicting idle ones.
     create_failures: AtomicU64,
     inner: Mutex<InlineTextureCacheInner>,
 }
@@ -235,6 +240,7 @@ impl InlineTextureCache {
             use_gate: RwLock::new(()),
             next_idle_pass: Mutex::new(Instant::now() + idle_sweep::PASS_INTERVAL),
             pass_lock: Mutex::new(()),
+            pressure: Mutex::default(),
             create_failures: AtomicU64::new(0),
             inner: Mutex::new(InlineTextureCacheInner {
                 next_tick: 1,
@@ -276,7 +282,7 @@ impl InlineTextureCache {
         let count = self.create_failures.fetch_add(1, Ordering::Relaxed) + 1;
         if count.is_power_of_two() {
             eprintln!(
-                "[nyxia-d3d12] Inline texture not created after evicting idle ones, view skipped: \
+                "[nyxia-d3d12] Inline texture not created, view skipped: \
                  width={} height={} mips={} format={} (failures={count})",
                 res_desc.width, res_desc.height, res_desc.mip_levels, res_desc.format,
             );
@@ -1071,8 +1077,10 @@ pub(in crate::device) fn resolve_or_create_xbox_texture(
     }
     let estimated_bytes = estimate_texture_bytes(&tex_desc);
     let image_cost = crate::frame_cost::scope(crate::frame_cost::Category::TextureImageView);
-    let Ok(tex_id) = state.host.create_texture(&tex_desc) else {
-        return Err(HOST_CREATE_FAILED);
+    let tex_id = match state.host.create_texture(&tex_desc) {
+        Ok(tex_id) => tex_id,
+        Err(GpuError::OutOfMemory) => return Err(HOST_OUT_OF_MEMORY),
+        Err(_) => return Err(HOST_CREATE_FAILED),
     };
     drop(image_cost);
     let entry = TextureVaEntry {
@@ -1153,9 +1161,8 @@ pub(in crate::device) fn resolve_or_create_xbox_texture(
 }
 
 /// [`resolve_or_create_xbox_texture`] for a new shader view. The guard keeps idle eviction off
-/// the texture: hold it until the view is in its slot and registered. A failed allocation is
-/// retried once after evicting what is already known to be unreferenced; memory of textures the
-/// GPU may still use comes back only later.
+/// the texture: hold it until the view is in its slot and registered. An allocation refused for
+/// memory is retried once after a reclaim (`reclaim.rs`); what an open command list pins stays.
 pub(in crate::device) fn resolve_xbox_texture_for_view<'a>(
     state: &'a DeviceState,
     res_desc: &D3D12_RESOURCE_DESC,
@@ -1169,15 +1176,23 @@ pub(in crate::device) fn resolve_xbox_texture_for_view<'a>(
     let cache = &state.xbox_inline_textures;
     let resolve =
         || resolve_or_create_xbox_texture(state, res_desc, guest_va, desc_format, require_uav);
+    cache.evict_for_budget(&state.host, &state.upload_tracker);
     let in_use = cache.use_guard();
     let first = resolve();
-    if first.as_ref().err() != Some(&HOST_CREATE_FAILED) {
+    if first.as_ref().err() != Some(&HOST_OUT_OF_MEMORY) {
+        if first.as_ref().err() == Some(&HOST_CREATE_FAILED) {
+            cache.note_create_failure(res_desc);
+        }
         return (in_use, first);
     }
     drop(in_use);
-    cache.evict_idle_now(&*state.host, &state.upload_tracker);
+    super::reclaim::reclaim(state);
     let in_use = cache.use_guard();
-    let second = resolve();
+    let mut second = resolve();
+    if second.as_ref().err() == Some(&HOST_OUT_OF_MEMORY) {
+        super::reclaim::note_refused_again(state);
+        second = Err(HOST_CREATE_FAILED);
+    }
     if second.as_ref().err() == Some(&HOST_CREATE_FAILED) {
         cache.note_create_failure(res_desc);
     }

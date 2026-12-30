@@ -30,7 +30,8 @@ use super::super::{ID3D12Device, is_active_device, return_com_resource};
 use super::{
     GantryResourceDesc, PUBLIC_RESOURCE_FLAGS_MASK, UNSUPPORTED_RESOURCE_FLAGS_MASK,
     d3d12_resource_desc_to_gantry_with_state, fail_resource_create, fail_resource_create_host,
-    map_resource_host_error, validate_resource_barrier_layout, with_resolved_mip_levels,
+    map_resource_host_error, retry_after_reclaim, validate_resource_barrier_layout,
+    with_resolved_mip_levels,
 };
 
 struct CreateReservedResource2Trace {
@@ -350,8 +351,14 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_heap(
     if hd.alignment != 0 {
         heap_desc = heap_desc.with_alignment(hd.alignment);
     }
-    let heap_id = match dev.state.host.create_heap(&heap_desc) {
+    let heap_id = match retry_after_reclaim(
+        &dev.state,
+        memory_class,
+        |error| matches!(error, GpuError::OutOfMemory),
+        || dev.state.host.create_heap(&heap_desc),
+    ) {
         Ok(id) => id,
+        Err(GpuError::OutOfMemory) => return E_OUTOFMEMORY,
         Err(GpuError::Unsupported(_)) => return E_NOTIMPL,
         Err(_) => return E_FAIL,
     };

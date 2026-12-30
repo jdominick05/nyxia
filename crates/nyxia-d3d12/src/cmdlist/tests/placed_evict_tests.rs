@@ -31,6 +31,7 @@ use gantry_host_api::{
     GraphicsPipelineId, HostGpu, RootSignatureId, SwapchainId, TextureId, TextureViewId,
 };
 
+use super::pipeline_wait_tests::{Limited, held_compute};
 use super::{
     cmd_copy_buffer_region, cmd_copy_resource, cmd_copy_texture_region, cmd_resource_barrier,
     cmd_set_compute_root_signature, cmd_set_pipeline_state, xbox_cmdlist_ext_slot_146,
@@ -1803,4 +1804,79 @@ fn a_uav_clear_asks_the_host_about_no_destroyed_buffer() {
         "the clear was recorded"
     );
     assert_eq!(h.host.destroyed_uses(), 0);
+}
+
+/// The argument buffer of an indirect dispatch is given up while the call waits for its
+/// pipeline. `remapped`: other memory takes its place, else nothing does.
+fn assert_an_indirect_dispatch_looks_again_after_its_wait(remapped: bool) {
+    let _limited = Limited::new(4_000_000);
+    let h = EvictHarness::new();
+    let (res, old_buf_id, offset) = h.create_placed(PlacedKind::ContiguousAlias);
+    let host_dyn: Arc<dyn HostGpu> = Arc::clone(&h.host) as Arc<dyn HostGpu>;
+    let (pso, _template, release) = held_compute(&host_dyn, 4_100);
+    let list = h.cl.as_void_ptr();
+    // SAFETY: Valid live command list, root signature and pipeline.
+    unsafe {
+        cmd_set_compute_root_signature(list, h.rs.as_void_ptr());
+        cmd_set_pipeline_state(list, pso.as_void_ptr());
+    }
+    h.host.take_indirect_dispatches();
+
+    let releaser = h.dev.state.uma_importer.pin_releaser();
+    let (host, state) = (Arc::clone(&h.host), Arc::clone(&h.state));
+    let (pool_a, pool_b) = (h.pool_a, h.pool_b);
+    let released_at_once = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&released_at_once);
+    crate::cmdlist::recording::BEFORE_WAIT.set(Some(Box::new(move || {
+        releaser(&[(pool_a as u64, (pool_a + ALIGN) as u64)]);
+        *seen.lock().unwrap() = Some(host.was_destroyed(old_buf_id));
+        {
+            let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+            st.pool_a_mapped = false;
+            st.alias_target = remapped.then_some(pool_b);
+        }
+        release.send(()).expect("compile thread");
+    })));
+    // SAFETY: Valid live command list, command signature and argument buffer.
+    unsafe {
+        cmd_execute_indirect(
+            list,
+            h.sig_dispatch.as_void_ptr(),
+            1,
+            res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+    }
+    // Nothing was recorded that could name the buffer, so no epoch held it through the wait.
+    assert_eq!(*released_at_once.lock().unwrap(), Some(true), "{remapped}");
+
+    let dispatched = h.host.take_indirect_dispatches();
+    if remapped {
+        let now = res
+            .state
+            .inner
+            .current_live_buffer_no_import()
+            .expect("looked again");
+        assert_ne!(now.buf_id, old_buf_id);
+        assert_eq!(h.host.imported_ptr(now.buf_id), Some(pool_b));
+        assert_eq!(now.host_offset, offset);
+        let address = h.host.buffer_address(now.buf_id).expect("live") + offset;
+        assert_eq!(dispatched, vec![address]);
+    } else {
+        assert!(dispatched.is_empty(), "{dispatched:?}");
+        assert_eq!(res.state.inner.evicted_refusal_count(), 1);
+    }
+    assert_eq!(h.host.destroyed_uses(), 0);
+}
+
+#[test]
+fn an_indirect_dispatch_uses_the_memory_mapped_after_its_wait() {
+    assert_an_indirect_dispatch_looks_again_after_its_wait(true);
+}
+
+#[test]
+fn an_indirect_dispatch_is_refused_when_its_arguments_went_away_during_its_wait() {
+    assert_an_indirect_dispatch_looks_again_after_its_wait(false);
 }

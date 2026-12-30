@@ -2928,6 +2928,15 @@ fn slot127_console_flags_origin_and_public_slot_boundaries_unchanged() {
     });
 }
 
+/// Host create calls for one refused creation: a refusal for memory is tried once more.
+fn creates_for(error: GpuError) -> usize {
+    if matches!(error, GpuError::OutOfMemory) {
+        2
+    } else {
+        1
+    }
+}
+
 #[test]
 fn slot127_console_flags_host_error_mapping_and_qi_cleanup() {
     let (host, dyn_host) = recording_host();
@@ -2971,7 +2980,7 @@ fn slot127_console_flags_host_error_mapping_and_qi_cleanup() {
             );
             assert_eq!(hr, expected, "host failure {label}");
             assert!(out.is_null(), "host failure {label}");
-            attempts += 1;
+            attempts += creates_for(error);
             assert_eq!(host.created_textures.lock().unwrap().len(), attempts);
             assert!(host.destroyed_textures.lock().unwrap().is_empty());
             assert!(host.destroyed_buffers.lock().unwrap().is_empty());
@@ -4705,7 +4714,7 @@ fn slot127_host_error_mapping_and_cleanup() {
             );
             assert_eq!(hr, expected, "buffer host failure {label}");
             assert!(out.is_null());
-            buffer_attempts += 1;
+            buffer_attempts += creates_for(error);
             assert_eq!(host.created_buffers.lock().unwrap().len(), buffer_attempts);
             assert!(host.destroyed_buffers.lock().unwrap().is_empty());
             host.set_fail_create_buffer(None);
@@ -4721,7 +4730,7 @@ fn slot127_host_error_mapping_and_cleanup() {
             );
             assert_eq!(hr, expected, "texture host failure {label}");
             assert!(out.is_null());
-            texture_attempts += 1;
+            texture_attempts += creates_for(error);
             assert_eq!(
                 host.created_textures.lock().unwrap().len(),
                 texture_attempts

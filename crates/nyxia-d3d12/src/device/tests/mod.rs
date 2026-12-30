@@ -27,6 +27,21 @@ use crate::heap::ID3D12DescriptorHeap;
 use crate::placement::PlacementBacking;
 use crate::types::D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
 
+thread_local! {
+    /// While set, forwarding hosts refuse every memory heap on this thread and count the calls.
+    static REFUSED_HEAPS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+fn count_refused_heap() -> GpuResult<()> {
+    REFUSED_HEAPS.with(|refused| match refused.get() {
+        Some(calls) => {
+            refused.set(Some(calls + 1));
+            Err(GpuError::OutOfMemory)
+        }
+        None => Ok(()),
+    })
+}
+
 macro_rules! forward_hostgpu_rest {
     () => {
         fn adapter_info(&self) -> &AdapterInfo {
@@ -233,6 +248,7 @@ macro_rules! forward_hostgpu_rest {
         }
 
         fn create_heap(&self, desc: &MemoryHeapDesc) -> GpuResult<HeapId> {
+            count_refused_heap()?;
             self.inner.create_heap(desc)
         }
 

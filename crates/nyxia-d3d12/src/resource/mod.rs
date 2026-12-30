@@ -20,7 +20,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::MaybeUninit;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering, compiler_fence};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering, compiler_fence};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Instant;
 
@@ -247,6 +247,9 @@ pub struct ResourceInner {
     /// Set when resource creation fails COM `QueryInterface` before returning the object to the
     /// caller, allowing unexposed resources to destroy immediately without entering the reaper.
     skip_deferred_reap: AtomicBool,
+    /// Cached `TextureUsage::sampled` queried once from `self.host.texture_desc`:
+    /// `0` = unknown, `1` = not sampleable, `2` = sampleable.
+    host_sampled: AtomicU8,
     /// Optional weak reference to the owning device's [`crate::cmdlist::ShadowArenaOwner`] so
     /// explicit CPU writes invalidate overlapping `Shadow` ranges back to `Guest` (`#1066`).
     shadow_arena: Option<Weak<crate::cmdlist::ShadowArenaOwner>>,
@@ -368,6 +371,31 @@ impl ResourceInner {
     #[inline]
     pub(crate) fn mark_unexposed_for_immediate_drop(&self) {
         self.skip_deferred_reap.store(true, Ordering::Release);
+    }
+
+    /// Whether the underlying host texture was created with `TextureUsage::sampled`.
+    ///
+    /// Queries `self.host.texture_desc` at most once and caches the immutable result in
+    /// `host_sampled` (`Ordering::Relaxed`: the texture description is fixed at creation before
+    /// this `ResourceInner` is published, and no other state depends on this flag).
+    pub(crate) fn is_host_texture_sampled(&self) -> GpuResult<bool> {
+        const UNKNOWN: u8 = 0;
+        const NOT_SAMPLED: u8 = 1;
+        const SAMPLED: u8 = 2;
+        match self.host_sampled.load(Ordering::Relaxed) {
+            SAMPLED => return Ok(true),
+            NOT_SAMPLED => return Ok(false),
+            _ => {}
+        }
+        let ResourceHandle::Texture { id, .. } = self.handle else {
+            self.host_sampled.store(NOT_SAMPLED, Ordering::Relaxed);
+            return Ok(false);
+        };
+        let sampled = self.host.texture_desc(id)?.usage.sampled;
+        let encoded = if sampled { SAMPLED } else { NOT_SAMPLED };
+        debug_assert_ne!(encoded, UNKNOWN);
+        self.host_sampled.store(encoded, Ordering::Relaxed);
+        Ok(sampled)
     }
 
     /// Publish this buffer's `Map` shadow to record-time readers (`#1147`).

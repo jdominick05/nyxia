@@ -30,6 +30,7 @@ use crate::types::{
     DXGI_FORMAT_R32G8X24_TYPELESS, XBOX_CONSOLE_RESOURCE_FLAGS_MASK,
     d3d12_committed_resource_footprint, d3d12_guest_committed_resource_attributes,
 };
+use gantry_host_api::GpuError;
 use gantry_host_api::resource::{
     BufferDesc, Format, MemoryClass, ResourceState, TextureDesc, TextureUsage,
 };
@@ -43,7 +44,7 @@ use super::super::resources::{
     classify_committed_heap_flags, create_committed_buffer_with_guest,
     create_committed_texture_with_guest, d3d12_resource_desc_to_gantry_with_state,
     fail_resource_create, fail_resource_create_host, map_resource_host_error,
-    read_resource_desc_prefix, register_committed_xbox_texture_va,
+    read_resource_desc_prefix, register_committed_xbox_texture_va, retry_after_reclaim,
     validate_committed_heap_properties, validate_committed_resource_shape,
     validate_resource_barrier_layout, with_resolved_mip_levels,
     xbox_committed_texture_layout_and_footprint,
@@ -823,7 +824,12 @@ unsafe fn xbox_create_placed_resource_x_inner(
                         }
                     }
                 } else {
-                    let buf_id = match dev.state.host.create_buffer(&buf_desc) {
+                    let buf_id = match retry_after_reclaim(
+                        &dev.state,
+                        buf_desc.memory,
+                        |error| matches!(error, GpuError::OutOfMemory),
+                        || dev.state.host.create_buffer(&buf_desc),
+                    ) {
                         Ok(id) => id,
                         Err(error) => {
                             trace.backing = "none";
@@ -878,7 +884,12 @@ unsafe fn xbox_create_placed_resource_x_inner(
             {
                 tex_desc.mip_levels = layout.mip_levels;
             }
-            let tex_id = match dev.state.host.create_texture(&tex_desc) {
+            let tex_id = match retry_after_reclaim(
+                &dev.state,
+                MemoryClass::Device,
+                |error| matches!(error, GpuError::OutOfMemory),
+                || dev.state.host.create_texture(&tex_desc),
+            ) {
                 Ok(id) => id,
                 Err(error) => {
                     trace.backing = "none";
@@ -1243,15 +1254,7 @@ unsafe fn xbox_create_committed_resource3_inner(
         initial_tex_state,
     ) = match gantry_desc {
         GantryResourceDesc::Buffer(buf_desc) => match create_committed_buffer_with_guest(
-            &dev.state.host,
-            allocator,
-            &dev.state.deferred_texture_reaper,
-            &dev.state.deferred_buffer_reaper,
-            &dev.state.active_host_imports,
-            dev.state.virtual_allocation_query.as_ref(),
-            &buf_desc,
-            footprint,
-            attributes,
+            &dev.state, allocator, &buf_desc, footprint, attributes,
         ) {
             Ok((buf_id, guest)) => {
                 let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
@@ -1288,14 +1291,21 @@ unsafe fn xbox_create_committed_resource3_inner(
             {
                 tex_desc.mip_levels = layout.mip_levels;
             }
-            match create_committed_texture_with_guest(
-                &dev.state.host,
-                allocator,
-                &dev.state.deferred_texture_reaper,
-                &dev.state.deferred_buffer_reaper,
-                &tex_desc,
-                footprint,
-                attributes,
+            match retry_after_reclaim(
+                &dev.state,
+                MemoryClass::Device,
+                CommittedBackingError::host_out_of_memory,
+                || {
+                    create_committed_texture_with_guest(
+                        &dev.state.host,
+                        allocator,
+                        &dev.state.deferred_texture_reaper,
+                        &dev.state.deferred_buffer_reaper,
+                        &tex_desc,
+                        footprint,
+                        attributes,
+                    )
+                },
             ) {
                 Ok((tex_id, guest)) => {
                     let xbox_backing = build_committed_xbox_texture_backing(

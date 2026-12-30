@@ -1,5 +1,55 @@
 //! Whether the host lets this process read or write a range of its own address space.
 
+/// Lowest address that may belong to user space (above the 64 KiB null guard zone).
+pub const USER_SPACE_START: usize = 0x1_0000;
+
+/// Exclusive upper bound of user-space addresses on this system and architecture.
+///
+/// - Linux `x86_64`: 5-level paging (`LA57`, `1 << 56`); 4-level kernels leave addresses at or
+///   above `1 << 47` unmapped, which [`range_access`] refuses.
+/// - Linux `aarch64`: 52-bit `LVA`/`LPA2` (`1 << 52`); 48-bit kernels leave addresses at or
+///   above `1 << 48` unmapped, which [`range_access`] refuses.
+/// - Windows (`x86_64`, `aarch64`) and macOS `x86_64`: 128 TiB (`1 << 47`).
+/// - macOS `aarch64` (and other 64-bit targets): 48-bit (`1 << 48`).
+pub const USER_SPACE_END: u64 = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    1u64 << 56
+} else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+    1u64 << 52
+} else if cfg!(any(
+    all(
+        windows,
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "macos", target_arch = "x86_64"),
+)) {
+    1u64 << 47
+} else if cfg!(target_pointer_width = "64") {
+    1u64 << 48
+} else {
+    1u64 << 32
+};
+
+/// Whether every byte of `[addr, addr + len)` lies within `[USER_SPACE_START, USER_SPACE_END)`
+/// for this system and architecture.
+///
+/// Returns `false` for empty (`len == 0`) or overflowing ranges.
+#[must_use]
+pub const fn in_user_space(addr: usize, len: usize) -> bool {
+    in_user_space_within(addr, len, USER_SPACE_END)
+}
+
+/// Pure range check against an explicit exclusive upper bound `end`.
+#[must_use]
+const fn in_user_space_within(addr: usize, len: usize, end: u64) -> bool {
+    if len == 0 || addr < USER_SPACE_START {
+        return false;
+    }
+    let Some(range_end) = addr.checked_add(len) else {
+        return false;
+    };
+    (range_end as u64) <= end
+}
+
 /// `Some(true)` when every byte of `[addr, addr + len)` is mapped with the access asked for and
 /// `Some(false)` when it is not. An empty, null or wrapping range is never accessible. `None` on
 /// a host this has no query for (neither Windows nor Linux).
@@ -104,9 +154,60 @@ fn maps_cover(maps: &str, addr: usize, end: usize, writable: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{maps_cover, range_access};
+    use super::{
+        USER_SPACE_END, USER_SPACE_START, in_user_space, in_user_space_within, maps_cover,
+        range_access,
+    };
 
     static READ_ONLY: [u8; 16] = [7; 16];
+
+    #[test]
+    fn user_space_bounds_use_checked_arithmetic_and_follow_target() {
+        assert!(!in_user_space(0, 1));
+        assert!(!in_user_space(USER_SPACE_START, 0));
+        assert!(!in_user_space(USER_SPACE_START - 1, 1));
+        assert!(in_user_space(USER_SPACE_START, 1));
+        assert!(in_user_space_within(USER_SPACE_START, 1, 1u64 << 32));
+        assert!(!in_user_space(usize::MAX, 1));
+        assert!(!in_user_space(usize::MAX - 7, 16));
+        assert!(!in_user_space(USER_SPACE_START, usize::MAX));
+
+        let local = 0u64;
+        let stack_addr = std::ptr::from_ref(&local) as usize;
+        assert!(in_user_space(stack_addr, size_of::<u64>()));
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            let end = USER_SPACE_END as usize;
+            assert!(in_user_space(end - 1, 1));
+            assert!(!in_user_space(end - 1, 2));
+            assert!(!in_user_space(end, 1));
+
+            // 48-bit Linux ARM64 stack/heap range above 1 << 47 and LA57 56-bit range.
+            let arm64_high = 0x0000_ffff_0000_1000usize;
+            assert!(!in_user_space_within(arm64_high, 16, 1u64 << 47));
+            assert!(in_user_space_within(arm64_high, 16, 1u64 << 48));
+            assert!(in_user_space_within(arm64_high, 16, 1u64 << 52));
+            assert!(!in_user_space_within(1usize << 52, 1, 1u64 << 52));
+
+            let la57_high = 0x0080_0000_0000_1000usize;
+            assert!(!in_user_space_within(la57_high, 16, 1u64 << 52));
+            assert!(in_user_space_within(la57_high, 16, 1u64 << 56));
+            assert!(!in_user_space_within((1usize << 56) - 8, 16, 1u64 << 56));
+            assert!(in_user_space_within((1usize << 56) - 16, 16, 1u64 << 56));
+        }
+
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        assert_eq!(USER_SPACE_END, 1u64 << 56);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        assert_eq!(USER_SPACE_END, 1u64 << 52);
+        #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
+        assert_eq!(USER_SPACE_END, 1u64 << 47);
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        assert_eq!(USER_SPACE_END, 1u64 << 47);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        assert_eq!(USER_SPACE_END, 1u64 << 48);
+    }
 
     #[test]
     fn maps_text_is_walked_across_adjacent_ranges() {

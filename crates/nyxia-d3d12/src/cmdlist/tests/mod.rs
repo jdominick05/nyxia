@@ -3,6 +3,7 @@ mod copy_clear_binding_tests;
 mod direct_mesh_tests;
 pub(crate) mod indirect_tests;
 mod null_root_view_tests;
+mod pipeline_wait_tests;
 mod placed_evict_tests;
 mod pointer_validation_tests;
 mod psb_skip_log_tests;
@@ -863,6 +864,7 @@ fn recording_draw_diag_info_snapshots_bound_state() {
         compute_root: PhaseRootState::default(),
         graphics_root: PhaseRootState::default(),
         compute_pso: None,
+        compute_pso_template_id: None,
         compute_workgroup_size: [1, 1, 1],
         compute_pso_uses_unrooted_bda: false,
         compute_pso_uses_va_translated_bda: false,

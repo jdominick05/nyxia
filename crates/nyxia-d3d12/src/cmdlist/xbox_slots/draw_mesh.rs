@@ -252,7 +252,27 @@ fn dispatch_mesh(this: *mut c_void, args: [usize; 3]) {
         }
     };
     let Some(cmd) = rec.ensure_pass_open(host) else {
-        reject("ensure_pass_open_failed");
+        if let Some(info) = rec.unavailable_graphics_pso {
+            count_skipped();
+            crate::trace::record_unavailable_pso_draw_skipped();
+            crate::trace::trace_unavailable_pso_skipped(
+                "dispatch_mesh",
+                info.ordinal,
+                info.stage,
+                info.reason,
+            );
+            rec.note_skip(
+                &obj.state,
+                false,
+                SkippedCall::DispatchMesh { groups },
+                info,
+            );
+            if crate::frame_inspect::is_capturing() {
+                rec.record_frame_inspect_skip("unavailable_pso_draws", info.ordinal, info.reason);
+            }
+        } else {
+            reject("ensure_pass_open_failed");
+        }
         return;
     };
     if let Err(reason) =

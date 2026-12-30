@@ -1528,7 +1528,8 @@ fn slots_27_127_allocator_outcomes_and_rollback_symmetry() {
             assert_eq!(unsafe { com_release(dev_ptr) }, 0);
         }
 
-        // --- Buffer fallback host create failure rolls back guest free once.
+        // --- Buffer fallback host create failure rolls back guest free once. A refusal for memory
+        // is tried once more, on the same guest allocation.
         {
             let events = Arc::new(Mutex::new(Vec::new()));
             let host = Arc::new(RecordingHost::new(events.clone()));
@@ -1545,7 +1546,7 @@ fn slots_27_127_allocator_outcomes_and_rollback_symmetry() {
             let expected_hr = if xbox { E_OUTOFMEMORY } else { E_FAIL };
             assert_eq!(hr, expected_hr);
             assert!(res.is_null());
-            assert_eq!(host.created_buffers.lock().unwrap().len(), 1);
+            assert_eq!(host.created_buffers.lock().unwrap().len(), 2);
             assert_eq!(allocator.allocations(), vec![(footprint as usize, attrs)]);
             assert_eq!(allocator.frees(), vec![(0x4400_0000, attrs)]);
             assert!(host.destroyed_buffers.lock().unwrap().is_empty());
@@ -1572,7 +1573,7 @@ fn slots_27_127_allocator_outcomes_and_rollback_symmetry() {
             assert!(res.is_null());
             assert!(allocator.allocations().is_empty());
             assert!(allocator.frees().is_empty());
-            assert!(host.created_textures.lock().unwrap().len() == 1);
+            assert!(host.created_textures.lock().unwrap().len() == 2);
             assert!(host.destroyed_textures.lock().unwrap().is_empty());
             assert_eq!(unsafe { com_release(dev_ptr) }, 0);
         }

@@ -8,7 +8,7 @@ mod pipelines;
 mod resources;
 mod sync;
 mod vtable;
-mod xbox_slots;
+pub(crate) mod xbox_slots;
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -575,6 +575,7 @@ impl Drop for DeviceState {
         // Then stop and join the prewarm workers: they hold only the host and the reaper, and any
         // template they release must retire into the reaper before it is drained below.
         self.prewarm.shutdown();
+        crate::pipeline_wait::drain(self.deferred_host_handle_reaper.id());
         crate::pipeline_lead_time::retire_global_lead_time_tracker(&self.lead_time);
         let mut inline_root_sigs = self
             .inline_sampler_root_sigs

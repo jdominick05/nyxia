@@ -319,6 +319,10 @@ impl Recording {
         call: SkippedCall,
         info: UnavailablePsoInfo,
     ) {
+        if info.reason.starts_with("compiling") {
+            self.skips.gap = true;
+            crate::pipeline_wait::mark_any_gap();
+        }
         self.note_row(list, compute, call, info, false);
     }
 
@@ -541,7 +545,7 @@ impl Recording {
 
 /// The written slots among `count` from `start`, numbered from `start`. Copied out so that they
 /// are described without the slot lock.
-fn read_slots(heap: &HeapEntry, start: usize, count: usize) -> Vec<(usize, Descriptor)> {
+pub(super) fn read_slots(heap: &HeapEntry, start: usize, count: usize) -> Vec<(usize, Descriptor)> {
     let slots = heap.slots.read().unwrap_or_else(|p| p.into_inner());
     let start = start.min(slots.len());
     let count = count.min(slots.len() - start);
@@ -555,9 +559,10 @@ fn read_slots(heap: &HeapEntry, start: usize, count: usize) -> Vec<(usize, Descr
         .collect()
 }
 
-fn root_guest_va(root: &PhaseRootState, index: u32) -> Option<u64> {
+pub(super) fn root_guest_va(root: &PhaseRootState, index: u32) -> Option<u64> {
     let &(.., meta) = root.descriptors.get(&index)?;
     meta.map(|m| m.guest_va)
+        .filter(|&va| va != 0)
         .or_else(|| root.descriptor_guest_vas.get(&index).copied())
 }
 
@@ -632,7 +637,11 @@ impl CommandListState {
     /// Stamp this list's skips with the submission that runs them.
     pub(crate) fn stamp_skips(&self, frame: u64, submission: u64) {
         let (pending, addresses, tables) = {
-            let rec = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+            let mut rec = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+            if rec.skips.gap {
+                crate::pipeline_wait::note_submitted_gap(rec.skips.submissions);
+            }
+            rec.skips.submissions = rec.skips.submissions.saturating_add(1);
             if rec.skips.pending.is_empty() {
                 return;
             }

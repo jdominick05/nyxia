@@ -16,15 +16,15 @@ use crate::heap::{HeapCpuBacking, HeapEntry};
 const BUFFERS: usize = 4;
 const LEN: usize = 4096;
 
-struct Fixture {
-    raw: Arc<DestroyTrackingHost>,
-    host: Arc<dyn HostGpu>,
-    dev: ComPtr<ID3D12Device>,
-    buffers: Vec<Vec<u8>>,
+pub(super) struct Fixture {
+    pub(super) raw: Arc<DestroyTrackingHost>,
+    pub(super) host: Arc<dyn HostGpu>,
+    pub(super) dev: ComPtr<ID3D12Device>,
+    pub(super) buffers: Vec<Vec<u8>>,
     heap: Arc<HeapEntry>,
 }
 
-fn fixture() -> Fixture {
+pub(super) fn fixture() -> Fixture {
     let raw = Arc::new(DestroyTrackingHost::new());
     let host: Arc<dyn HostGpu> = Arc::clone(&raw) as Arc<dyn HostGpu>;
     let buffers: Vec<Vec<u8>> = (0..BUFFERS).map(|i| vec![0x11 + i as u8; LEN]).collect();
@@ -66,7 +66,7 @@ fn fixture() -> Fixture {
 }
 
 impl Fixture {
-    fn resolve(&self, buffer: usize, uav: bool) -> (TextureId, u64) {
+    pub(super) fn resolve(&self, buffer: usize, uav: bool) -> (TextureId, u64) {
         let (entry, is_inline, uploaded) = resolve_or_create_xbox_texture(
             &self.dev.state,
             &make_linear_rgba8_2d_desc(16, 16),
@@ -80,7 +80,7 @@ impl Fixture {
     }
 
     /// What `CreateShaderResourceViewX` does: resolve, view, slot, registration.
-    fn bind(&self, buffer: usize, slot: u32) -> (TextureId, TextureViewId) {
+    pub(super) fn bind(&self, buffer: usize, slot: u32) -> (TextureId, TextureViewId) {
         let (texture, _) = self.resolve(buffer, false);
         let view = make_view_for_tex(&*self.host, texture);
         assert!(write_shader_descriptor(
@@ -96,7 +96,7 @@ impl Fixture {
         (texture, view)
     }
 
-    fn overwrite(&self, slot: u32) {
+    pub(super) fn overwrite(&self, slot: u32) {
         assert!(write_shader_descriptor(
             &self.dev.state,
             &self.heap,
