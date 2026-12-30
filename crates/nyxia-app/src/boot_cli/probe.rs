@@ -305,6 +305,9 @@ fn run_boot_probe_with_facts_and_dump_inner(
         ),
         None => KernelContext::new(Arc::clone(&vfs), Arc::clone(&memory), clock),
     };
+    let probe_console_report =
+        nyxia_hle::console_model::resolve_report(nyxia_hle::console_model::ConsoleModel::SeriesX);
+    ctx.set_console_model(probe_console_report.model);
     mem_ledger.attach_guest(&ctx);
     let manager = ctx.modules();
     for &(module, symbol, addr) in d3d12_export_table() {
@@ -1399,6 +1402,11 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
                     crate::boot_summary::DirectMeshDispatchSummary::capture(),
                 ),
                 guest_cpu: Some(crate::boot_summary::GuestCpuSummary::capture()),
+                console_model: Some(crate::boot_summary::ConsoleModelSummary::from_report(
+                    nyxia_hle::console_model::resolve_report(
+                        nyxia_hle::console_model::ConsoleModel::SeriesX,
+                    ),
+                )),
                 dstorage: facts.dstorage,
                 pipeline_cache: facts.pipeline_cache,
                 shader_cache: facts.shader_cache,
@@ -1514,6 +1522,11 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
             summary.direct_mesh_dispatch =
                 Some(crate::boot_summary::DirectMeshDispatchSummary::capture());
             summary.guest_cpu = Some(crate::boot_summary::GuestCpuSummary::capture());
+            summary.console_model = Some(crate::boot_summary::ConsoleModelSummary::from_report(
+                nyxia_hle::console_model::resolve_report(
+                    nyxia_hle::console_model::ConsoleModel::SeriesX,
+                ),
+            ));
             summary.dstorage = wave67_outcomes.dstorage;
             summary.pipeline_cache = pipeline_cache_outcome;
             summary.shader_cache = shader_cache_outcome;

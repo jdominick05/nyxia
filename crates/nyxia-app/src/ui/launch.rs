@@ -250,6 +250,7 @@ impl NyxiaApp {
             native_target,
             false,
             false,
+            self.config.console_model.to_hle(),
         );
         self.title_windows.push(TitleWindowSession::new(
             id,
@@ -333,6 +334,7 @@ impl NyxiaApp {
             native_target,
             req.trace_hle,
             capture_first_nonblack,
+            self.config.console_model.to_hle(),
         );
         let mut win = TitleWindowSession::new(
             id,

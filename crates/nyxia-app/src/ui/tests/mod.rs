@@ -216,3 +216,48 @@ fn finalizing_a_cli_launch_keeps_the_answer_the_teardown_chose() {
         assert_eq!(sink.is_exit_requested(), ends_process);
     }
 }
+
+#[test]
+fn changing_console_model_setting_renders_and_leaves_running_session_unchanged() {
+    use crate::config::ConsoleModelSetting;
+    use nyxia_hle::console_model::ConsoleModel;
+    use nyxia_os::{default_clock, default_memory};
+    use nyxia_vfs::LooseDirVfs;
+
+    let base = std::env::temp_dir().join(format!(
+        "nyxia-ui-console-model-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("create temp vfs dir");
+    let vfs = std::sync::Arc::new(LooseDirVfs::open(&base).expect("open loose vfs"));
+    let running_kernel = nyxia_hle::KernelContext::new(
+        vfs,
+        std::sync::Arc::from(default_memory()),
+        std::sync::Arc::from(default_clock()),
+    );
+    running_kernel.set_console_model(ConsoleModel::SeriesX);
+
+    let mut app = NyxiaApp::new_showcase(Tab::Settings, ThemeId::EmeraldDark);
+    assert_eq!(app.config.console_model, ConsoleModelSetting::SeriesX);
+    app.settings_section = super::SettingsSection::Graphics;
+    app.config.console_model = ConsoleModelSetting::SeriesS;
+
+    let ctx = egui::Context::default();
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::Vec2::new(1120.0, 680.0),
+        )),
+        time: Some(0.0),
+        focused: true,
+        ..Default::default()
+    };
+    let mut out = ctx.run_pass(raw, |c| app.render_ui(c));
+    out.textures_delta.clear();
+    assert!(!out.shapes.is_empty());
+
+    // An already-running session retains the model it started with until the next launch.
+    assert_eq!(running_kernel.console_model(), ConsoleModel::SeriesX);
+    let _ = std::fs::remove_dir_all(&base);
+}

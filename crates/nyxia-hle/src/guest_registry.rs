@@ -1,7 +1,8 @@
 //! Registry values that the host gives to the guest from a file.
 //!
 //! Nothing is loaded by default, and every registry query then ends in
-//! `ERROR_FILE_NOT_FOUND`. A file has one value per line, UTF-8:
+//! `ERROR_FILE_NOT_FOUND`, except for the one value that tells a Series S (see
+//! [`crate::console_model`]). A file has one value per line, UTF-8:
 //!
 //! ```text
 //! # comment
@@ -20,6 +21,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
+use crate::console_model::{ConsoleModel, active_console_model};
 use crate::kernel::{ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_SUCCESS};
 
 const ERROR_MORE_DATA: u32 = 234;
@@ -228,7 +230,41 @@ fn parse_line(line: &str) -> Option<((String, String), Value)> {
     Some(((join(root, sub_key), name.to_lowercase()), value))
 }
 
+/// Key path and value name, in lower case.
+type Place = (String, String);
+
+/// The value that tells a Series S, and its place. Series X has nothing there.
+fn series_s_value() -> &'static (Place, Value) {
+    static VALUE: OnceLock<(Place, Value)> = OnceLock::new();
+    VALUE.get_or_init(|| {
+        parse_line(ConsoleModel::SERIES_S_REGISTRY_LINE).expect("a line of the known form")
+    })
+}
+
 impl Registry {
+    /// Every place that has a value for the title that asks: the session's console model decides
+    /// about its own value, whatever a file says.
+    fn places(&self) -> impl Iterator<Item = &Place> {
+        let (console, _) = series_s_value();
+        let told = active_console_model() == ConsoleModel::SeriesS;
+        self.values
+            .keys()
+            .filter(move |place| *place != console)
+            .chain(told.then_some(console))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.places().next().is_none()
+    }
+
+    fn value_at(&self, place: &Place) -> Option<Value> {
+        let (console, value) = series_s_value();
+        if place == console {
+            return (active_console_model() == ConsoleModel::SeriesS).then(|| value.clone());
+        }
+        self.values.get(place).cloned()
+    }
+
     /// Replace the values with those in `text`. Returns the numbers of the lines that were not
     /// understood.
     fn load(&mut self, text: &str) -> Vec<usize> {
@@ -257,7 +293,7 @@ impl Registry {
 
     /// Open `sub_key` below `handle`. A key exists when a value is in it or below it.
     fn open_key(&mut self, handle: usize, sub_key: &str) -> Result<usize, u32> {
-        if self.values.is_empty() {
+        if self.is_empty() {
             return Err(ERROR_FILE_NOT_FOUND);
         }
         if root_of(handle).is_some() && sub_key.is_empty() {
@@ -265,7 +301,7 @@ impl Registry {
         }
         let found = self.path_of(handle).map(|parent| join(&parent, sub_key));
         let found = found.filter(|path| {
-            self.values.keys().any(|(key, _)| {
+            self.places().any(|(key, _)| {
                 key.strip_prefix(path.as_str())
                     .is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
             })
@@ -285,14 +321,12 @@ impl Registry {
     }
 
     fn find(&mut self, handle: usize, sub_key: &str, name: &str) -> Option<Value> {
-        if self.values.is_empty() {
+        if self.is_empty() {
             return None;
         }
-        let value = self.path_of(handle).and_then(|parent| {
-            self.values
-                .get(&(join(&parent, sub_key), name.to_lowercase()))
-                .cloned()
-        });
+        let value = self
+            .path_of(handle)
+            .and_then(|parent| self.value_at(&(join(&parent, sub_key), name.to_lowercase())));
         self.count(value.is_some());
         value
     }
@@ -519,6 +553,20 @@ mod tests {
             ERROR_FILE_NOT_FOUND
         );
         assert_eq!((registry.answered, registry.not_found), (0, 0));
+    }
+
+    #[test]
+    fn a_file_cannot_make_a_series_x_say_that_it_is_a_series_s() {
+        let mut registry = Registry::default();
+        assert!(
+            registry
+                .load(ConsoleModel::SERIES_S_REGISTRY_LINE)
+                .is_empty()
+        );
+        let ((key, name), _) = series_s_value();
+        let key = key.strip_prefix("hklm\\").expect("below HKLM");
+        assert_eq!(registry.open_key(HKLM, key), Err(ERROR_FILE_NOT_FOUND));
+        assert_eq!(registry.find(HKLM, key, name), None);
     }
 
     #[test]

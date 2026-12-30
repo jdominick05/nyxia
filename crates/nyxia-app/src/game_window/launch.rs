@@ -299,6 +299,11 @@ pub(crate) fn build_launch_probe_summary(
         same_root_signature_sets: Some(crate::boot_summary::SameRootSignatureSetsSummary::capture()),
         direct_mesh_dispatch: Some(crate::boot_summary::DirectMeshDispatchSummary::capture()),
         guest_cpu: Some(crate::boot_summary::GuestCpuSummary::capture()),
+        console_model: Some(crate::boot_summary::ConsoleModelSummary::from_report(
+            telemetry
+                .console_model
+                .unwrap_or_else(nyxia_hle::console_model::report),
+        )),
         xbox_cmdlist_ext_slots,
         dstorage,
         pipeline_cache: telemetry.pipeline_cache_summary.clone(),

@@ -1114,6 +1114,20 @@ where
             )
         }
     };
+    let session_console_model = telemetry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .console_model
+        .map_or_else(nyxia_hle::console_model::effective_console_model, |r| {
+            r.model
+        });
+    kernel.set_console_model(session_console_model);
+    if !is_homebrew {
+        push_log(
+            logs,
+            format!("Console model: {}", session_console_model.label()),
+        );
+    }
     *kernel_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::downgrade(&kernel));
     cache_savers.mem_ledger().attach_guest(&kernel);
     let session_host_for_rebar: Arc<dyn HostGpu> = Arc::clone(&session_host) as Arc<dyn HostGpu>;
