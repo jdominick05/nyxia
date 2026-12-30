@@ -320,10 +320,6 @@ fn pin_drop_and_acquire_need_no_exclusive_virtual_memory_lock() {
     let (kernel, page) = pin_test_kernel("no-exclusive-lock");
     let base = kernel.virtual_alloc(0, 2 * page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     assert_ne!(base, 0);
-    let alloc_size = kernel
-        .query_virtual_allocation(base)
-        .expect("tracked allocation")
-        .allocation_size;
 
     // Part 1: dropping a pin must complete while another thread holds `virtual_memory.read()`.
     let pin = kernel
