@@ -16791,3 +16791,66 @@ fn shadow_arena_pre_submit_flush_waited_and_error_paths_pin_then_release_epoch()
     host.end_command_list(cmd).unwrap();
     host.destroy_command_list(cmd);
 }
+
+/// The size pushed for a root view may be the rest of its whole entry. The arena promotes and
+/// resolves a replayed view by its size, which may cross a chunk, so the replay keeps the
+/// recorded one.
+#[test]
+fn a_replayed_root_view_keeps_the_recorded_size_under_the_shadow_arena() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    for (mode, replayed_size) in [
+        (DiagPsbUmaMode::ShadowArena, 8 * 1024),
+        (DiagPsbUmaMode::Off, 48 * 1024),
+    ] {
+        let (test_host, _addrs, _reaper, _arena, _va, rt_control, cl) =
+            setup_shadow_harness(32 * 1024);
+        rt_control.set_diag_psb_uma_mode(mode);
+        let host: Arc<dyn HostGpu> = test_host.clone();
+        let slab_buf = make_slab_buf(&*host, 80 * 1024);
+        let slab_bda = host.buffer_address(slab_buf).expect("slab bda");
+        let (rs, pso) = make_dummy_compute_pipeline(
+            &host,
+            &cl.state.deferred_host_handle_reaper,
+            &[gantry_host_api::pipeline::RootParameter::Srv {
+                shader_register: 0,
+                register_space: 0,
+            }],
+        );
+        {
+            let mut rec = cl.state.recording.lock().unwrap();
+            rec.retain_root_signature(&rs);
+            rec.compute_pso = Some(pso);
+            rec.compute_root.params = vec![RootParamMeta::Srv {
+                shader_register: 0,
+                register_space: 0,
+            }];
+            rec.compute_root.set_descriptor(
+                0,
+                slab_bda,
+                8 * 1024,
+                false,
+                false,
+                Some(slab_buf),
+                None,
+            );
+            rec.compute_root.set_descriptor_reach(0, 48 * 1024);
+        }
+        test_host.root_descriptor_calls.lock().unwrap().clear();
+        // SAFETY: the list is live and has a pipeline and its root signature.
+        unsafe { cmd_dispatch_inner(cl.as_void_ptr(), 1, 1, 1, None) };
+        let live = test_host.root_descriptor_calls.lock().unwrap().clone();
+        assert_eq!(live.last().expect("a live bind").size, 48 * 1024);
+        let rec = cl.state.recording.lock().unwrap();
+        let replayed = rec
+            .segments
+            .iter()
+            .flat_map(|segment| &segment.replay_ops)
+            .find_map(|op| match op {
+                ReplayOp::SetRootDescriptor(view) => Some(view.size),
+                _ => None,
+            });
+        assert_eq!(replayed, Some(replayed_size), "{mode:?}");
+    }
+}
