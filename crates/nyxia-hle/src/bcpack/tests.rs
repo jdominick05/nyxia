@@ -1320,6 +1320,52 @@ fn bc1_index_reference_before_the_chunk_reads_the_index_history() {
     assert_eq!(crate::bcpack::loader::parse_bc1_tables(&blob), Ok(tables));
 }
 
+#[test]
+fn bc1_index_reference_to_a_block_that_used_one_itself() {
+    let quads: [u8; BC1_QUADRANT_TABLE_LEN] = std::array::from_fn(|i| (i as u8) ^ 0x5A);
+    let tables = Bc1Tables::new([None; BC1_HISTORY_LEN], quads).unwrap();
+    // Every block adds position 1 (selector 2); blocks 1 and 2 to the block before them.
+    let mut lanes = vec![vec![0u8; 3]; 12];
+    for block in 1..3 {
+        lanes[1][block] = 1;
+        lanes[0][block] = 1;
+    }
+    for lane in &mut lanes[8..12] {
+        lane.fill(0b1010_1010 ^ 0x5A);
+    }
+    let mut dst = [0u8; 24];
+    reconstruct_bc1(&DecodedLanes::new(lanes).unwrap(), &tables, &mut dst).unwrap();
+    // Positions 1, 2 and 3: the third block reads what the second became, not its residual.
+    for (block, selector) in [2, 3, 1].into_iter().enumerate() {
+        assert!(
+            (0..16).all(|p| selector_of(&dst[block * 8..], p) == selector),
+            "block {block}"
+        );
+    }
+}
+
+#[test]
+fn bc1_endpoint_and_index_references_may_name_different_blocks() {
+    let quads: [u8; BC1_QUADRANT_TABLE_LEN] = std::array::from_fn(|i| (i as u8) ^ 0x5A);
+    let tables = Bc1Tables::new([None; BC1_HISTORY_LEN], quads).unwrap();
+    let mut lanes = vec![vec![0u8; 3]; 12];
+    // Red of the first endpoint: 3 in block 0, 5 in block 1.
+    lanes[2][0] = 6;
+    lanes[2][1] = 10;
+    for lane in &mut lanes[8..12] {
+        lane[0] = 0b1010_1010 ^ 0x5A;
+        lane[1] = 0b1111_1111 ^ 0x5A;
+        lane[2] = 0x5A;
+    }
+    // Block 2: indices from one block back, endpoints from two (1 + unzigzag(2)).
+    lanes[1][2] = 1;
+    lanes[0][2] = 2;
+    let mut dst = [0u8; 24];
+    reconstruct_bc1(&DecodedLanes::new(lanes).unwrap(), &tables, &mut dst).unwrap();
+    assert_eq!(u16::from_le_bytes([dst[16], dst[17]]), 3 << 11);
+    assert!((0..16).all(|p| selector_of(&dst[16..], p) == 3));
+}
+
 // ---------------------------------------------------------------------------
 // 4. Strict error handling, bounds checks, and malformed-input fuzzing
 // ---------------------------------------------------------------------------
