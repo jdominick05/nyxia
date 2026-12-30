@@ -9,6 +9,7 @@
 mod clock;
 mod library;
 mod memory;
+mod system_memory;
 #[cfg(test)]
 mod tests;
 mod watch;
@@ -17,6 +18,7 @@ pub use clock::{HighResTimerGuard, WindowsClock};
 pub use library::WindowsSignedLibraryLoader;
 pub use memory::WindowsMemory;
 pub(crate) use memory::WindowsPhysicalSection;
+pub use system_memory::WindowsSystemMemory;
 pub use watch::WindowsPageWatch;
 
 #[cfg(test)]

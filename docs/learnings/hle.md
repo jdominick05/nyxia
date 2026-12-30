@@ -35,6 +35,7 @@ Verified against `main` (`crates/nyxia-hle`, `crates/nyxia-os`, `crates/nyxia-vf
 
 ## Memory & `nyxia-os`
 
+- **Free commit is not a limit everywhere.** `HostSystemMemory` gives total RAM, free RAM and free commit, each `None` where the system has no answer (macOS: all three, so far). On Linux the commit figure is `CommitLimit - Committed_AS`, which the kernel only enforces with `vm.overcommit_memory = 2`: do not act on it as a limit otherwise.
 - **`HostMemory::page_size()` vs guest allocation granularity.** `nyxia-hle` currently uses `self.memory.page_size()` as `GuestAllocation.page_size`. On a 16 KiB-page host, commit/protect/query coalesce four 4 KiB guest pages unless decoupled.
 - **`GuestAllocation` commit state uses a `BTreeMap` run-length map.** `runs: BTreeMap<usize, PageState>` maintains strict invariants: empty iff `page_count == 0`, key `0` always present when non-empty, all keys `< page_count`, and no adjacent equal `PageState` runs.
 - **Containment scans in `kernel.rs`.** `MEM_DECOMMIT` uses `guard.find_containing(addr, size)` (which uses `allocations.range(..=addr).next_back()`), while other paths index `allocations` directly; search `allocations.` rather than single-line `.values().find`.
