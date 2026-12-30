@@ -316,3 +316,24 @@ fn the_table_sync_writes_the_view_a_token_carries() {
     });
     assert_eq!(filled, meta);
 }
+
+#[test]
+fn a_newer_buffer_over_the_same_guest_range_does_not_hide_the_views_own() {
+    let host = MockHost::new();
+    let addresses = BufferAddressRegistry::default();
+    let (buffer, base) = mapped(&host, &addresses);
+    let desc = view(base + 0x100, 64, 16, None);
+    let meta = created(desc, buffer, 0x100, GUEST + 0x100, false);
+    // A placed buffer with memory of its own, over part of the same guest range.
+    let other = host
+        .create_buffer(&BufferDesc::new(SIZE, BufferUsage::STORAGE).in_memory(MemoryClass::Upload))
+        .expect("buffer");
+    addresses.insert(GUEST + 0x80, SIZE, other);
+
+    let words = encode(7, 0, &desc, Some(&meta)).expect("fits");
+    let from_token = decode(7, words, &[]).expect("decode").1.expect("meta");
+    let found = with_slab(from_token, &host, |meta| {
+        covering_buffer(&addresses, &host, meta)
+    });
+    assert_eq!(found, meta);
+}

@@ -171,35 +171,34 @@ pub(super) fn is_view_token(words: [u64; 4]) -> bool {
 /// Views whose buffer was found only for the start of the window.
 static CUT_VIEWS: AtomicU64 = AtomicU64::new(0);
 
-/// The buffer that holds the memory of a view out of its token, or `None` when nothing covers
-/// the view's guest address now, or what does is not at the view's host address: the memory was
-/// unmapped, or mapped anew.
+/// The buffer that holds the memory of a view out of its token, or `None` when nothing that
+/// covers the view's guest address now is at the view's host address: the memory was unmapped,
+/// or mapped anew.
 pub(crate) fn covering_buffer(
     addresses: &BufferAddressRegistry,
     host: &dyn HostGpu,
     meta: &BufferViewMeta,
 ) -> Option<BufferId> {
-    let (id, offset) = match addresses.resolve_covering(meta.guest_va, meta.size.max(1)) {
-        Some((id, offset, _)) => (id, offset),
-        None => {
-            let (id, offset, _) = addresses.resolve(meta.guest_va)?;
-            if CUT_VIEWS.fetch_add(1, Ordering::Relaxed) == 0 {
-                eprintln!("[nyxia-d3d12] a buffer view reaches past the buffer that holds it");
-            }
-            (id, offset)
-        }
-    };
-    let base = host.buffer_address(id).ok().filter(|&base| base != 0)?;
-    (base.wrapping_add(offset) == meta.guest_host_bda).then_some(id)
+    let (id, _, left) = addresses.resolve_at_host_address(
+        host,
+        meta.guest_va,
+        meta.size.max(1),
+        meta.guest_host_bda,
+    )?;
+    if left < meta.size && CUT_VIEWS.fetch_add(1, Ordering::Relaxed) == 0 {
+        eprintln!("[nyxia-d3d12] a buffer view reaches past the buffer that holds it");
+    }
+    Some(id)
 }
 
-/// Fill in the buffer and offset of every view of `heap` that came out of its token.
-pub(crate) fn fill_slabs(heap: &HeapEntry, host: &dyn HostGpu, addresses: &BufferAddressRegistry) {
-    let mut views = heap
-        .buffer_view_meta
-        .write()
-        .unwrap_or_else(|p| p.into_inner());
-    for meta in views.values_mut() {
+/// Fill in the buffer and offset of the views that came out of their tokens. The caller holds the
+/// lock of the map the views are in.
+pub(crate) fn fill_slabs<'a>(
+    views: impl Iterator<Item = &'a mut BufferViewMeta>,
+    host: &dyn HostGpu,
+    addresses: &BufferAddressRegistry,
+) {
+    for meta in views {
         *meta = with_slab(*meta, host, |meta| covering_buffer(addresses, host, meta));
     }
 }

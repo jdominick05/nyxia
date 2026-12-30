@@ -174,7 +174,12 @@ fn a_thousand_frames_with_views_at_ever_new_addresses_leave_nothing_behind() {
         }
         // What the table sync gave the visible heap is what creation gave the staging heap,
         // once the buffers behind the views are looked up.
-        crate::heap::fill_slabs(&heap.state.entry, &*dev.state.host, &dev.state.buffer_addrs);
+        let entry = &heap.state.entry;
+        crate::heap::fill_slabs(
+            entry.buffer_view_meta.write().unwrap().values_mut(),
+            &*dev.state.host,
+            &dev.state.buffer_addrs,
+        );
         for slot in 0..SLOTS {
             let made = staging.state.entry.get_buffer_view_meta(slot);
             assert!(made.is_some(), "slot {slot}");
