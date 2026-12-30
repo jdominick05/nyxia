@@ -8,9 +8,11 @@
 
 /// The part of the table, in percent, that `len` of `limit` entries has just reached.
 fn reached(len: usize, limit: usize) -> Option<usize> {
-    [75, 90]
-        .into_iter()
-        .find(|&percent| len * 100 == limit * percent)
+    // The view that takes the table to the mark or past it, whatever the limit divides by.
+    [90, 75].into_iter().find(|&percent| {
+        let mark = limit as u128 * percent as u128;
+        len > 0 && len as u128 * 100 >= mark && (len as u128 - 1) * 100 < mark
+    })
 }
 
 /// Say so when the table has just grown to a mark.
@@ -51,6 +53,11 @@ mod tests {
         assert_eq!(reached(1_800_000, 2_000_000), Some(90));
         assert_eq!(reached(74, 100), None);
         assert_eq!(reached(100, 100), None);
+        // Marks that are no whole number of views.
+        assert_eq!(reached(3, 4), Some(75));
+        assert_eq!(reached(4, 4), Some(90));
+        assert_eq!(reached(1_887_437, 1 << 21), Some(90));
+        assert_eq!(reached(1_887_438, 1 << 21), None);
     }
 
     #[test]

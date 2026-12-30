@@ -11708,11 +11708,12 @@ fn shadow_arena_1084_submit_drains_prior_ticket_before_write_descriptors_and_ski
             currently_shadow: false,
         }),
     );
+    // As it comes out of a view token: the submit finds its buffer by the address.
     heap.set_buffer_view_meta(
         1,
         Some(BufferViewMeta {
-            slab_id: Some(slab_buf),
-            slab_offset: 4096,
+            slab_id: None,
+            slab_offset: 0,
             size: 4096,
             stride: 0,
             format: None,

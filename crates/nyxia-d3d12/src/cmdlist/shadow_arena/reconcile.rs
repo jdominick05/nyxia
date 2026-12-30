@@ -280,6 +280,10 @@ where
     if dirty_heaps.is_empty() {
         return SubmitHeapReconcileOutcome::Ok;
     }
+    // Views that came out of their tokens have no buffer yet.
+    for heap in &dirty_heaps {
+        crate::heap::fill_slabs(heap, host, shadow_arena.buffer_addrs());
+    }
 
     // Snapshot sparse buffer-view metadata + current written BDAs deterministically, preserving
     // `slots` -> `buffer_view_meta` lock order to match Phase D and `device/descriptors/copy.rs`.

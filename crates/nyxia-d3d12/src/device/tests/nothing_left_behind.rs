@@ -221,3 +221,56 @@ fn a_thousand_frames_with_views_at_ever_new_addresses_leave_nothing_behind() {
     assert_eq!(warm.tokens, (0, 0, 0), "buffer views need no table row");
     assert_eq!(dev.state.descriptors.token_buffer_rows(), 0);
 }
+
+#[test]
+fn a_view_copied_with_copy_descriptors_takes_no_row_and_keeps_its_view() {
+    let host = Arc::new(MirrorTestHost::new());
+    let dev = create_device_with_callbacks_and_origin(
+        Arc::clone(&host) as Arc<dyn HostGpu>,
+        None,
+        None,
+        None,
+        None,
+        None,
+        DeviceOrigin::Xbox,
+    );
+    let staging = make_owned_heap(&dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, 0);
+    let visible = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    let heap = make_owned_heap(&dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, visible);
+    let buffer = host
+        .create_buffer(&BufferDesc::new(512, BufferUsage::CONSTANT))
+        .unwrap();
+    let address = host.buffer_address(buffer).unwrap();
+    dev.state.buffer_addrs.insert(address, 512, buffer);
+    write_test_cbv(&dev, address + 256, 256, staging.state.entry.cpu_base());
+
+    let second = DESCRIPTOR_HANDLE_INCREMENT;
+    // SAFETY: the device and both heaps live for the test, and each range is one slot.
+    unsafe {
+        dev_copy_descriptors_simple(
+            dev.as_void_ptr(),
+            1,
+            D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: heap.state.entry.cpu_base() + second,
+            },
+            D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: staging.state.entry.cpu_base(),
+            },
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        );
+    }
+
+    let words = |slot: usize| {
+        // SAFETY: a slot of a heap that lives for the test is four words.
+        unsafe { *(slot as *const [u64; 4]) }
+    };
+    let made = words(staging.state.entry.cpu_base());
+    assert!(crate::heap::is_token_word(made[0]));
+    assert_eq!(words(heap.state.entry.cpu_base() + second), made);
+    assert_eq!(
+        heap.state.entry.get_buffer_view_meta(1),
+        staging.state.entry.get_buffer_view_meta(0)
+    );
+    assert_eq!(dev.state.descriptors.token_counts(), (0, 0, 0));
+    assert_eq!(dev.state.descriptors.token_buffer_rows(), 0);
+}
