@@ -697,6 +697,12 @@ fn with_device<R>(
 
 fn make_gfx_desc(rs: *mut c_void, vs: &[u8], ps: &[u8]) -> D3D12_GRAPHICS_PIPELINE_STATE_DESC {
     D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        ds: Default::default(),
+        hs: Default::default(),
+        gs: Default::default(),
+        stream_output: Default::default(),
+        ib_strip_cut_value: 0,
+        cached_pso: Default::default(),
         root_signature: rs,
         vs: bytecode(vs),
         ps: bytecode(ps),

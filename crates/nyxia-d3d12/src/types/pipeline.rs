@@ -6,8 +6,8 @@ use gantry_host_api::pipeline::{
 };
 
 use super::{
-    D3D12_GPU_VIRTUAL_ADDRESS, D3D12_SHADER_BYTECODE, DXGI_FORMAT, DXGI_SAMPLE_DESC,
-    d3d12_compare_op,
+    D3D12_CACHED_PIPELINE_STATE, D3D12_GPU_VIRTUAL_ADDRESS, D3D12_SHADER_BYTECODE, DXGI_FORMAT,
+    DXGI_SAMPLE_DESC, d3d12_compare_op,
 };
 
 /// `D3D12_COMPUTE_PIPELINE_STATE_DESC`.
@@ -269,7 +269,35 @@ pub const D3D_PRIMITIVE_TOPOLOGY_XBOX_RECTLIST: D3D_PRIMITIVE_TOPOLOGY = 17;
 /// Supplies 4 corners `(v0, v1, v2, v3)` per quad, triangulated as `(v0, v1, v2, v0, v2, v3)`.
 pub const D3D_PRIMITIVE_TOPOLOGY_XBOX_QUADLIST: D3D_PRIMITIVE_TOPOLOGY = 19;
 
-/// `D3D12_GRAPHICS_PIPELINE_STATE_DESC`.
+/// `D3D12_STREAM_OUTPUT_DESC` (32 bytes, align 8).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct D3D12_STREAM_OUTPUT_DESC {
+    /// Stream output declaration entries.
+    pub p_so_declaration: *const c_void,
+    /// Number of entries in `p_so_declaration`.
+    pub num_entries: u32,
+    /// Buffer strides.
+    pub p_buffer_strides: *const u32,
+    /// Number of entries in `p_buffer_strides`.
+    pub num_strides: u32,
+    /// Stream sent to the rasterizer.
+    pub rasterized_stream: u32,
+}
+
+impl Default for D3D12_STREAM_OUTPUT_DESC {
+    fn default() -> Self {
+        Self {
+            p_so_declaration: std::ptr::null(),
+            num_entries: 0,
+            p_buffer_strides: std::ptr::null(),
+            num_strides: 0,
+            rasterized_stream: 0,
+        }
+    }
+}
+
+/// `D3D12_GRAPHICS_PIPELINE_STATE_DESC` (656 bytes, align 8).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct D3D12_GRAPHICS_PIPELINE_STATE_DESC {
@@ -279,6 +307,14 @@ pub struct D3D12_GRAPHICS_PIPELINE_STATE_DESC {
     pub vs: D3D12_SHADER_BYTECODE,
     /// Pixel (fragment) shader bytecode.
     pub ps: D3D12_SHADER_BYTECODE,
+    /// Domain shader bytecode. Not supported: a non-empty one is refused.
+    pub ds: D3D12_SHADER_BYTECODE,
+    /// Hull shader bytecode. Not supported: a non-empty one is refused.
+    pub hs: D3D12_SHADER_BYTECODE,
+    /// Geometry shader bytecode. Not supported: a non-empty one is refused.
+    pub gs: D3D12_SHADER_BYTECODE,
+    /// Stream output. Not supported: a description with entries or strides is refused.
+    pub stream_output: D3D12_STREAM_OUTPUT_DESC,
     /// Blend state.
     pub blend_state: D3D12_BLEND_DESC,
     /// Sample mask.
@@ -289,6 +325,8 @@ pub struct D3D12_GRAPHICS_PIPELINE_STATE_DESC {
     pub depth_stencil_state: D3D12_DEPTH_STENCIL_DESC,
     /// Input layout.
     pub input_layout: D3D12_INPUT_LAYOUT_DESC,
+    /// `D3D12_INDEX_BUFFER_STRIP_CUT_VALUE`. Only disabled (0) is supported.
+    pub ib_strip_cut_value: u32,
     /// Primitive topology type.
     pub primitive_topology_type: D3D12_PRIMITIVE_TOPOLOGY_TYPE,
     /// Number of render targets.
@@ -301,6 +339,8 @@ pub struct D3D12_GRAPHICS_PIPELINE_STATE_DESC {
     pub sample_desc: DXGI_SAMPLE_DESC,
     /// Node mask.
     pub node_mask: u32,
+    /// Cached pipeline blob (ignored).
+    pub cached_pso: D3D12_CACHED_PIPELINE_STATE,
     /// Flags.
     pub flags: u32,
 }
