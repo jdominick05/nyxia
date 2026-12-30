@@ -437,10 +437,11 @@ fn no_window_carries_a_view_past_the_end_of_its_page_mapping() {
 fn a_uav_across_the_end_of_a_page_mapping_is_not_given_the_window() {
     let guest = Guest::new();
     guest.dev.state.uma_importer.set_reach_for_test(REACH);
-    let first = guest.name(0);
+    guest.name(0);
     guest.map(DEST, BORDER - PAGE, PAGE);
-    let bound = name_uav(&guest, DEST + PAGE - 128);
-    assert_ne!(bound.map(|(buffer, _)| buffer), Some(first.buffer));
+    // It is left to the importer's copy, which this guest's memory query cannot fill: neither
+    // the window nor a further one is bound.
+    assert_eq!(name_uav(&guest, DEST + PAGE - 128), None);
 }
 
 #[test]
