@@ -363,19 +363,11 @@ impl InlineTextureCache {
         backing.expect("backed")
     }
 
-    pub(crate) fn collect_ledger_entries(
-        &self,
+    fn collect_ledger_entries_locked(
+        inner: &InlineTextureCacheInner,
         views_in_slots: &HashSet<TextureViewId>,
         out: &mut Vec<InlineLedgerEntry>,
     ) -> InlineCacheLedger {
-        let len = self
-            .inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .entries
-            .len();
-        out.reserve(len);
-        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let mut ledger = InlineCacheLedger {
             unindexed_views: inner.unindexed_views.len() as u64,
             retired_textures: inner.pending_retired.len() as u64,
@@ -416,6 +408,42 @@ impl InlineTextureCache {
             }
         }));
         ledger
+    }
+
+    pub(crate) fn collect_ledger_entries(
+        &self,
+        views_in_slots: &HashSet<TextureViewId>,
+        out: &mut Vec<InlineLedgerEntry>,
+    ) -> InlineCacheLedger {
+        let len = self
+            .inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entries
+            .len();
+        out.reserve(len);
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        Self::collect_ledger_entries_locked(&inner, views_in_slots, out)
+    }
+
+    /// Non-blocking variant of [`Self::collect_ledger_entries`]. Returns `None` immediately when
+    /// another thread holds the inline texture cache lock.
+    pub(crate) fn try_collect_ledger_entries(
+        &self,
+        views_in_slots: &HashSet<TextureViewId>,
+        out: &mut Vec<InlineLedgerEntry>,
+    ) -> Option<InlineCacheLedger> {
+        let inner = match self.inner.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        out.reserve(inner.entries.len());
+        Some(Self::collect_ledger_entries_locked(
+            &inner,
+            views_in_slots,
+            out,
+        ))
     }
 
     /// Look up `key` by exact match (keeping `unordered_access` distinct so SRV upload-tracking

@@ -1321,6 +1321,66 @@ fn a_burst_of_submissions_keeps_a_bounded_number_of_marker_lists() {
 }
 
 #[test]
+fn try_snapshot_read_only_never_submits_and_returns_none_when_session_locked() {
+    let _on = enabled_session(true);
+    configure(3_600_000, true);
+    let mock = Arc::new(TimestampTestHost::new(true, 1_000_000_000));
+    let host: Arc<dyn HostGpu> = Arc::clone(&mock) as Arc<dyn HostGpu>;
+    let timer = GpuTimer::new(&host);
+    let guest = host
+        .create_command_list(CommandListKind::Compute)
+        .expect("list");
+    timer.list_created(guest, CommandListKind::Compute);
+    let ids = [guest];
+    host.reset_command_list(guest).expect("reset");
+    host.begin_command_list(guest).expect("begin");
+    host.end_command_list(guest).expect("end");
+    timer
+        .submit(&*host, &SubmitDesc::new(&ids), "direct", |bracketed| {
+            host.submit(bracketed)
+        })
+        .expect("submit");
+
+    let submits_before = mock.submissions();
+    let signal_before = mock.signal_only_submits.load(Ordering::Relaxed);
+
+    // Read-only snapshot must not harvest GPU timestamps or emit signal-only submissions.
+    let ro = try_snapshot_read_only().expect("uncontended read-only snapshot");
+    assert!(ro.gpu_timing);
+    assert_eq!(
+        mock.submissions(),
+        submits_before,
+        "try_snapshot_read_only must not submit to the host queue"
+    );
+    assert_eq!(
+        mock.signal_only_submits.load(Ordering::Relaxed),
+        signal_before,
+        "try_snapshot_read_only must not emit a signal-only GPU timer submission"
+    );
+
+    // When `session()` is held (e.g. by `on_present`), `try_snapshot_read_only` must return None
+    // immediately instead of blocking.
+    {
+        let _held = lock(session());
+        assert!(
+            try_snapshot_read_only().is_none(),
+            "try_snapshot_read_only must return None when session lock is held"
+        );
+    }
+
+    // Contrast: full `snapshot()` DOES harvest and emit the signal-only submission, proving the
+    // setup above genuinely had unsignalled GPU timer work pending.
+    let _full = snapshot();
+    assert_eq!(
+        mock.signal_only_submits.load(Ordering::Relaxed),
+        signal_before + 1,
+        "full snapshot() is expected to signal pending GPU timer work"
+    );
+
+    timer.destroy(&*host);
+}
+
+#[test]
 fn cache_line_alignment_separates_shared_control_and_thread_totals() {
     assert!(std::mem::align_of::<Control>() >= 128);
     assert!(std::mem::align_of::<totals::ThreadTotals>() >= 128);

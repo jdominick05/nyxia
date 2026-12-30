@@ -554,6 +554,20 @@ pub(super) fn live_shadow_arena_queries() -> Vec<Arc<ShadowArenaQueryState>> {
     guard.iter().filter_map(Weak::upgrade).collect()
 }
 
+/// Non-blocking variant of [`live_shadow_arena_queries`]. Returns `None` if a writer holds the
+/// active-arena registry lock.
+pub(super) fn try_live_shadow_arena_queries() -> Option<Vec<Arc<ShadowArenaQueryState>>> {
+    let Some(registry) = ACTIVE_SHADOW_ARENAS.get() else {
+        return Some(Vec::new());
+    };
+    let guard = match registry.try_read() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    Some(guard.iter().filter_map(Weak::upgrade).collect())
+}
+
 fn register_active_shadow_arena(query: &Arc<ShadowArenaQueryState>) {
     let mut guard = active_shadow_arenas()
         .write()

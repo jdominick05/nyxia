@@ -18,7 +18,7 @@ pub use self::memory::GuestPinReleaser;
 pub use self::memory::{
     BackingAlias, GUEST_VA_LIMIT_40BIT, GpuHeapAllocation, GuestGpuHeapAllocator,
     PhysicalPageMappingOp, PhysicalPageMappingOutcome, VirtualAllocationInfo,
-    VirtualAllocationOrigin, VirtualRangePin,
+    VirtualAllocationOrigin, VirtualMemoryBusy, VirtualRangePin,
 };
 pub(crate) use self::memory::{Check, GuestCharge, PhysicalChange, detached_ledger};
 pub use self::memory::{
@@ -313,6 +313,8 @@ pub struct KernelContext {
     audio: Arc<RingBufferAudio>,
     handles: HandleTable,
     virtual_memory: RwLock<VirtualMemoryState>,
+    /// Shared handle to `virtual_memory.ledger` for lock-free [`Self::guest_memory_ledger`].
+    guest_ledger: Arc<GuestMemoryLedger>,
     gpu_heap_allocator: OnceLock<Arc<dyn GuestGpuHeapAllocator>>,
     modules: ModuleManager,
     tls: TlsManager,
@@ -783,6 +785,8 @@ impl KernelContext {
             RingBufferAudio::new(48_000, 2, 32_768).expect("valid 48kHz stereo ring buffer"),
         );
         let modules = ModuleManager::new(Self::default_exports(), LoadOptions::default());
+        let virtual_memory = VirtualMemoryState::default();
+        let guest_ledger = Arc::clone(&virtual_memory.ledger);
         Arc::new(Self {
             vfs,
             storage,
@@ -793,7 +797,8 @@ impl KernelContext {
             input: Arc::new(VirtualInput::new()),
             audio,
             handles: HandleTable::new(),
-            virtual_memory: RwLock::new(VirtualMemoryState::default()),
+            virtual_memory: RwLock::new(virtual_memory),
+            guest_ledger,
             gpu_heap_allocator: OnceLock::new(),
             modules,
             tls: TlsManager::default(),

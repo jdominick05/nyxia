@@ -458,3 +458,38 @@ fn a_saved_cache_is_reloaded_only_so_often() {
         "both asked, one was served"
     );
 }
+
+#[test]
+fn cold_bytes_in_memory_is_lock_free_across_move_and_reload() {
+    let dir = Dir::new("lockfree");
+    let path = dir.0.join("cache.spvcache");
+    let cache = saved_cache(&path);
+    let blocks = cache.compiled_blocks();
+    assert!(!blocks.is_empty());
+    let sample = blocks[0].1.clone();
+    let expected_len = sample.len();
+
+    // While in memory, `in_memory()` must read without locking `Block::at`.
+    {
+        let _held = sample.0.at.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(sample.in_memory(), expected_len);
+    }
+
+    // After moving out to the scratch file, `in_memory()` reports 0 without locking `Block::at`.
+    let fake = Fake::default();
+    let reloads = own_reloads();
+    assert_eq!(move_to(&cache, &fake, reloads, &path), 4);
+    {
+        let _held = sample.0.at.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(sample.in_memory(), 0);
+    }
+
+    // After a wrong read triggers reload from the saved cache, `in_memory()` returns to `len`
+    // without locking `Block::at`.
+    fake.0.gone.store(true, Ordering::Relaxed);
+    assert_eq!(lookup(&cache, 0), words(0));
+    {
+        let _held = sample.0.at.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(sample.in_memory(), expected_len);
+    }
+}

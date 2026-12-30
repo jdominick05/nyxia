@@ -1,12 +1,14 @@
 //! Windows (`windows-sys`) implementations of [`HostMemory`], [`PageWatch`],
-//! [`HostClock`], and [`SignedLibraryLoader`].
+//! [`HostClock`], [`SignedLibraryLoader`], and [`LocalIpcListener`].
 //!
 //! [`HostMemory`]: crate::memory::HostMemory
 //! [`PageWatch`]: crate::watch::PageWatch
 //! [`HostClock`]: crate::clock::HostClock
 //! [`SignedLibraryLoader`]: crate::library::SignedLibraryLoader
+//! [`LocalIpcListener`]: crate::ipc::LocalIpcListener
 
 mod clock;
+mod ipc;
 mod library;
 mod memory;
 mod system_memory;
@@ -15,6 +17,7 @@ mod tests;
 mod watch;
 
 pub use clock::{HighResTimerGuard, WindowsClock};
+pub use ipc::{WindowsLocalIpcListener, WindowsPipeStream, connect_windows_local_ipc};
 pub use library::WindowsSignedLibraryLoader;
 pub use memory::WindowsMemory;
 pub(crate) use memory::WindowsPhysicalSection;

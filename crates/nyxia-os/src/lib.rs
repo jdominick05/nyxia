@@ -9,6 +9,7 @@ pub mod audio;
 pub mod clock;
 pub mod error;
 pub mod input;
+pub mod ipc;
 mod ledger;
 pub mod library;
 pub mod memory;
@@ -21,6 +22,8 @@ pub mod sync;
 pub mod system_memory;
 pub mod test_wait;
 pub mod thread;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unix_ipc;
 pub mod watch;
 
 #[cfg(target_os = "linux")]
@@ -35,6 +38,11 @@ pub use clock::HostClock;
 pub use error::{OsError, OsResult};
 pub use input::{
     GamepadState, HostGamepadPoller, MAX_GAMEPAD_SLOTS, VirtualInput, merge_gamepad_with_keyboard,
+};
+pub use ipc::{
+    LOCAL_IPC_UNSUPPORTED, LocalIpcListener, LocalIpcStream, MAX_IPC_NAME_LEN, UnsupportedLocalIpc,
+    UnsupportedLocalIpcListener, UnsupportedLocalIpcStream, read_exact_timeout, validate_ipc_name,
+    write_all_timeout,
 };
 pub use ledger::{SectionLedgerSnapshot, section_ledger_snapshot};
 pub use library::{
@@ -61,13 +69,17 @@ pub use watch::{PageWatch, WatchCallback, WatchHandle};
 #[cfg(target_os = "linux")]
 pub use linux::{
     LinuxClock, LinuxMemory, LinuxPageWatch, LinuxSignedLibraryLoader, LinuxSystemMemory,
+    UnixIpcStream, UnixLocalIpcListener, connect_unix_local_ipc,
 };
 #[cfg(target_os = "macos")]
-pub use macos::{DarwinClock, DarwinMemory, DarwinPageWatch, DarwinSignedLibraryLoader};
+pub use macos::{
+    DarwinClock, DarwinMemory, DarwinPageWatch, DarwinSignedLibraryLoader, UnixIpcStream,
+    UnixLocalIpcListener, connect_unix_local_ipc,
+};
 #[cfg(windows)]
 pub use windows::{
-    HighResTimerGuard, WindowsClock, WindowsMemory, WindowsPageWatch, WindowsSignedLibraryLoader,
-    WindowsSystemMemory,
+    HighResTimerGuard, WindowsClock, WindowsLocalIpcListener, WindowsMemory, WindowsPageWatch,
+    WindowsPipeStream, WindowsSignedLibraryLoader, WindowsSystemMemory, connect_windows_local_ipc,
 };
 
 /// No-op high-resolution timer period guard on non-Windows platforms.
@@ -185,6 +197,47 @@ pub fn default_signed_library_loader() -> Box<dyn SignedLibraryLoader> {
     #[cfg(target_os = "macos")]
     {
         Box::new(DarwinSignedLibraryLoader::new())
+    }
+}
+
+/// Bind a platform-native local same-user IPC listener for `name`.
+///
+/// - **Windows:** Single-instance local-only named pipe (`\\.\pipe\<name>`) restricted to the
+///   current user SID.
+/// - **Linux and macOS:** Mode-`0600` `AF_UNIX` stream socket inside a mode-`0700` user-owned
+///   directory with kernel peer-UID verification.
+/// - **Other platforms:** Returns [`OsError::Unsupported`].
+pub fn bind_local_ipc(name: &str) -> OsResult<Box<dyn LocalIpcListener>> {
+    #[cfg(windows)]
+    {
+        Ok(Box::new(WindowsLocalIpcListener::bind(name)?))
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        Ok(Box::new(UnixLocalIpcListener::bind(name)?))
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        UnsupportedLocalIpc::bind(name)
+    }
+}
+
+/// Connect as a local client to a listener bound with [`bind_local_ipc`].
+///
+/// On Windows, a busy single-instance pipe maps `ERROR_PIPE_BUSY` to
+/// [`std::io::ErrorKind::WouldBlock`].
+pub fn connect_local_ipc(name: &str) -> OsResult<Box<dyn LocalIpcStream>> {
+    #[cfg(windows)]
+    {
+        Ok(Box::new(connect_windows_local_ipc(name)?))
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        Ok(Box::new(connect_unix_local_ipc(name)?))
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        UnsupportedLocalIpc::connect(name)
     }
 }
 
