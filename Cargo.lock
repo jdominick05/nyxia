@@ -2105,6 +2105,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nyxia-mcp"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "clap",
+ "image",
+ "nyxia-hle",
+ "nyxia-os",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "nyxia-os"
 version = "0.1.0-alpha.1"
 dependencies = [
