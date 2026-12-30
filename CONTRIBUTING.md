@@ -66,9 +66,13 @@ cargo run --release -p nyxia-app -- --dump-ui-png target/visual-actual
 python3 -I tools/visual_check.py --golden-dir tests/golden --actual-dir target/visual-actual --diff-dir target/visual-diffs --max-delta 2 --max-mean-delta 0.25
 ```
 
+### Console Model
+
+By default Nyxia reports an **Xbox Series X** (`"console_model": "SeriesX"` in `nyxia-config.json`, configurable in **Settings -> Graphics & GPU** and applied on the next title start). Switching to **Xbox Series S** (`"SeriesS"`) updates `XSystemGetDeviceType`, `XSystemGetAnalyticsInfo` (`form`), `GlobalMemoryStatusEx` (16 GiB / 12 GiB vs. 10 GiB / 7.5 GiB), and `XMemGetWorkingSetStatistics` (16 GiB vs. 10 GiB) together. Setting `NYXIA_CONSOLE_MODEL=s` or `NYXIA_CONSOLE_MODEL=x` takes precedence over `nyxia-config.json` for CLI and test runs. An unknown `console_model` value in `nyxia-config.json` falls back to `SeriesX` with a warning. A Series S also has one registry value of its own, which a registry file cannot change. Processor counts/affinity masks (8 cores / 16 logical processors on both models) are not changed by this setting.
+
 ### Registry Values for the Guest
 
-Guest registry queries find nothing unless the host names a file with `--guest-registry FILE` or `NYXIA_GUEST_REGISTRY=FILE`. One value per line: `key path|value name|type|data`, where the key path starts with `HKLM`, `HKCU`, `HKCR` or `HKU` and the type is `REG_SZ`, `REG_DWORD`, `REG_QWORD` or `REG_BINARY`. `#` starts a comment line. The log reports how many queries the file answered and how many found nothing.
+Apart from the value above, guest registry queries find nothing unless the host names a file with `--guest-registry FILE` or `NYXIA_GUEST_REGISTRY=FILE`. One value per line: `key path|value name|type|data`, where the key path starts with `HKLM`, `HKCU`, `HKCR` or `HKU` and the type is `REG_SZ`, `REG_DWORD`, `REG_QWORD` or `REG_BINARY`. `#` starts a comment line. The log reports how many queries the file answered and how many found nothing.
 
 ```text
 HKLM\Software\Example Vendor\Example App|Level|REG_DWORD|3

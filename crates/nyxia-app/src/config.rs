@@ -414,6 +414,114 @@ impl DiscordPresenceMode {
     }
 }
 
+thread_local! {
+    static CONFIG_PARSE_WARNINGS: std::cell::RefCell<Option<Vec<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn push_config_warning(message: String) {
+    eprintln!("[nyxia-config] warning: {message}");
+    CONFIG_PARSE_WARNINGS.with(|slot| {
+        if let Some(warnings) = slot.borrow_mut().as_mut() {
+            warnings.push(message);
+        }
+    });
+}
+
+struct WarningCaptureGuard {
+    previous: Option<Vec<String>>,
+    active: bool,
+}
+
+impl WarningCaptureGuard {
+    fn start() -> Self {
+        let previous = CONFIG_PARSE_WARNINGS.with(|slot| slot.borrow_mut().replace(Vec::new()));
+        Self {
+            previous,
+            active: true,
+        }
+    }
+
+    fn finish(mut self) -> Vec<String> {
+        self.active = false;
+        let captured = CONFIG_PARSE_WARNINGS
+            .with(|slot| std::mem::replace(&mut *slot.borrow_mut(), self.previous.take()));
+        captured.unwrap_or_default()
+    }
+}
+
+impl Drop for WarningCaptureGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let prev = self.previous.take();
+            CONFIG_PARSE_WARNINGS.with(|slot| {
+                *slot.borrow_mut() = prev;
+            });
+        }
+    }
+}
+
+/// Console model reported to guest titles on the next launch, persisted in `nyxia-config.json`.
+///
+/// Defaults to [`Self::SeriesX`] to preserve prior fixed answers. Unknown values in a config
+/// file fall back to [`Self::SeriesX`] with a warning instead of discarding the rest of the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub enum ConsoleModelSetting {
+    /// Xbox Series X (default).
+    #[default]
+    SeriesX,
+    /// Xbox Series S.
+    SeriesS,
+}
+
+impl ConsoleModelSetting {
+    /// All supported console models in Settings UI display order.
+    pub const ALL: [Self; 2] = [Self::SeriesX, Self::SeriesS];
+
+    /// Short human-readable label shown in Settings.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        self.to_hle().label()
+    }
+
+    /// Convert to [`nyxia_hle::console_model::ConsoleModel`].
+    #[must_use]
+    pub const fn to_hle(self) -> nyxia_hle::console_model::ConsoleModel {
+        match self {
+            Self::SeriesX => nyxia_hle::console_model::ConsoleModel::SeriesX,
+            Self::SeriesS => nyxia_hle::console_model::ConsoleModel::SeriesS,
+        }
+    }
+
+    /// Parse a persisted config value using the shared `nyxia-hle` parser.
+    #[must_use]
+    pub fn parse_config_str(raw: &str) -> Option<Self> {
+        match nyxia_hle::console_model::ConsoleModel::parse_setting(raw)? {
+            nyxia_hle::console_model::ConsoleModel::SeriesX => Some(Self::SeriesX),
+            nyxia_hle::console_model::ConsoleModel::SeriesS => Some(Self::SeriesS),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ConsoleModelSetting {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        match value.as_str().and_then(Self::parse_config_str) {
+            Some(model) => Ok(model),
+            None => {
+                push_config_warning(
+                    "Unknown console_model in nyxia-config.json; falling back to Xbox Series X."
+                        .to_string(),
+                );
+                Ok(Self::default())
+            }
+        }
+    }
+}
+
 /// Library display layout mode (`List` or `Grid`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum LibraryViewMode {
@@ -499,6 +607,9 @@ pub struct NyxiaConfig {
     /// Discord Rich Presence mode (`ShowTitle`, `NyxiaOnly`, or `Off`).
     #[serde(default)]
     pub discord_presence: DiscordPresenceMode,
+    /// Console model reported to titles on the next launch (`SeriesX` or `SeriesS`).
+    #[serde(default)]
+    pub console_model: ConsoleModelSetting,
 }
 
 impl Default for NyxiaConfig {
@@ -530,6 +641,7 @@ impl Default for NyxiaConfig {
             user_profile: UserProfileConfig::default(),
             game_saves: GameSaveConfig::default(),
             discord_presence: DiscordPresenceMode::default(),
+            console_model: ConsoleModelSetting::default(),
         }
     }
 }
@@ -617,29 +729,45 @@ pub fn resolve_portable_config_path() -> PathBuf {
     )
 }
 
+/// Parse `nyxia-config.json` text and return any non-fatal fallback warnings emitted during load.
+pub fn parse_config_json_with_warnings(
+    raw: &str,
+) -> Result<(NyxiaConfig, Vec<String>), serde_json::Error> {
+    let guard = WarningCaptureGuard::start();
+    let parsed = serde_json::from_str::<NyxiaConfig>(raw);
+    let warnings = guard.finish();
+    parsed.map(|mut cfg| {
+        cfg.normalize();
+        (cfg, warnings)
+    })
+}
+
 /// Load `nyxia-config.json` from `path`, returning normalized defaults if absent
-/// or unreadable.
+/// or unreadable, together with any non-fatal fallback warnings.
 #[must_use]
-pub fn load_config(path: &Path) -> (NyxiaConfig, ConfigStorageStatus) {
+pub fn load_config_with_warnings(path: &Path) -> (NyxiaConfig, ConfigStorageStatus, Vec<String>) {
     if !path.exists() {
         return (
             NyxiaConfig::default(),
             ConfigStorageStatus::PortableNew(path.to_path_buf()),
+            Vec::new(),
         );
     }
 
     match fs::read_to_string(path) {
-        Ok(raw) => match serde_json::from_str::<NyxiaConfig>(&raw) {
-            Ok(mut cfg) => {
-                cfg.normalize();
-                (cfg, ConfigStorageStatus::PortableLoaded(path.to_path_buf()))
-            }
+        Ok(raw) => match parse_config_json_with_warnings(&raw) {
+            Ok((cfg, warnings)) => (
+                cfg,
+                ConfigStorageStatus::PortableLoaded(path.to_path_buf()),
+                warnings,
+            ),
             Err(err) => (
                 NyxiaConfig::default(),
                 ConfigStorageStatus::InMemoryFallback {
                     path: path.to_path_buf(),
                     reason: format!("invalid JSON: {err}"),
                 },
+                Vec::new(),
             ),
         },
         Err(err) => (
@@ -648,8 +776,17 @@ pub fn load_config(path: &Path) -> (NyxiaConfig, ConfigStorageStatus) {
                 path: path.to_path_buf(),
                 reason: format!("read failed: {err}"),
             },
+            Vec::new(),
         ),
     }
+}
+
+/// Load `nyxia-config.json` from `path`, returning normalized defaults if absent
+/// or unreadable.
+#[must_use]
+pub fn load_config(path: &Path) -> (NyxiaConfig, ConfigStorageStatus) {
+    let (cfg, status, _warnings) = load_config_with_warnings(path);
+    (cfg, status)
 }
 
 /// Persist `cfg` to `path` as pretty-printed JSON via a temp file + rename.
@@ -749,6 +886,7 @@ mod tests {
                 active_slot_id: "slot-1".to_string(),
             },
             discord_presence: DiscordPresenceMode::NyxiaOnly,
+            console_model: ConsoleModelSetting::SeriesS,
         };
         save_config(&path, &cfg).expect("save config");
         let (loaded, status) = load_config(&path);
@@ -1007,6 +1145,68 @@ mod tests {
             let json = serde_json::to_string(&cfg).expect("serialize config");
             let parsed: NyxiaConfig = serde_json::from_str(&json).expect("deserialize config");
             assert_eq!(parsed.discord_presence, mode);
+        }
+    }
+
+    #[test]
+    fn console_model_defaults_to_series_x_and_round_trips_save_load() {
+        let (missing, missing_warnings) =
+            parse_config_json_with_warnings(r#"{"version":1}"#).expect("parse legacy config");
+        assert_eq!(missing.console_model, ConsoleModelSetting::SeriesX);
+        assert!(
+            missing_warnings.is_empty(),
+            "missing console_model key must not warn: {missing_warnings:?}"
+        );
+
+        for model in ConsoleModelSetting::ALL {
+            let path = temp_config_path(&format!("console-model-{model:?}"));
+            let cfg = NyxiaConfig {
+                console_model: model,
+                ..NyxiaConfig::default()
+            };
+            save_config(&path, &cfg).expect("save config");
+            let (loaded, status, warnings) = load_config_with_warnings(&path);
+            assert_eq!(status, ConfigStorageStatus::PortableLoaded(path.clone()));
+            assert_eq!(loaded.console_model, model);
+            assert!(
+                warnings.is_empty(),
+                "valid console_model must not warn: {warnings:?}"
+            );
+            let _ = fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn console_model_unknown_value_falls_back_to_default_with_warning() {
+        let path = temp_config_path("console-model-unknown");
+        fs::write(
+            &path,
+            r#"{"console_model":"SeriesZ","selected_device":3,"default_chunk_kib":256}"#,
+        )
+        .expect("write config with unknown console_model");
+        let (loaded, status, warnings) = load_config_with_warnings(&path);
+        assert_eq!(status, ConfigStorageStatus::PortableLoaded(path.clone()));
+        assert_eq!(loaded.console_model, ConsoleModelSetting::SeriesX);
+        assert_eq!(loaded.selected_device, 3);
+        assert_eq!(loaded.default_chunk_kib, 256);
+        assert_eq!(warnings.len(), 1, "expected one warning, got {warnings:?}");
+        assert!(
+            warnings[0].contains("console_model"),
+            "warning must name console_model: {}",
+            warnings[0]
+        );
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+
+        for bad_json in [
+            r#"{"console_model":42,"selected_device":2}"#,
+            r#"{"console_model":null,"selected_device":2}"#,
+            r#"{"console_model":"","selected_device":2}"#,
+        ] {
+            let (cfg, parse_warnings) =
+                parse_config_json_with_warnings(bad_json).expect("parse fallback config");
+            assert_eq!(cfg.console_model, ConsoleModelSetting::SeriesX);
+            assert_eq!(cfg.selected_device, 2);
+            assert_eq!(parse_warnings.len(), 1, "expected warning for {bad_json}");
         }
     }
 }

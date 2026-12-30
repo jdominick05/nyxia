@@ -532,3 +532,72 @@ fn unix_ipc_enforces_0700_dir_and_0600_socket_and_removes_on_drop() {
         "dropping UnixLocalIpcListener must unlink the socket file"
     );
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn unix_ipc_close_removes_socket_before_drop_refuses_clients_and_allows_rebind() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    struct LockCleanup(PathBuf);
+    impl Drop for LockCleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    let name = unique_channel_name("closeunlink");
+    let listener1 = bind_local_ipc(&name).expect("first bind_local_ipc should succeed");
+    let sock_path = PathBuf::from(listener1.endpoint());
+    let lock_path = sock_path.with_extension("lock");
+    let _cleanup_lock = LockCleanup(lock_path.clone());
+
+    let lock_meta = fs::symlink_metadata(&lock_path).expect("stat sibling lock file");
+    assert!(!lock_meta.file_type().is_symlink());
+    assert!(lock_meta.file_type().is_file());
+    assert_eq!(lock_meta.permissions().mode() & 0o777, 0o600);
+
+    // Close without dropping (matching a detached worker still holding `Arc<dyn LocalIpcListener>`).
+    listener1.close();
+    assert!(
+        !sock_path.exists(),
+        "close() must remove the Unix socket file before Drop"
+    );
+    let connect_err = connect_local_ipc(&name)
+        .err()
+        .expect("new client must be refused immediately after close()");
+    assert!(
+        matches!(connect_err, OsError::Io(ref err) if err.kind() == io::ErrorKind::NotFound),
+        "expected NotFound after close(), got {connect_err:?}"
+    );
+
+    // A new session can take the name immediately, and later closing/dropping the old listener
+    // must leave the new socket intact.
+    let listener2 = bind_local_ipc(&name)
+        .expect("new session should bind immediately after previous listener closed");
+    listener1.close();
+    drop(listener1);
+
+    assert!(
+        sock_path.exists(),
+        "dropping the closed first listener must not remove the second listener's socket"
+    );
+    let client = connect_local_ipc(&name).expect("client should connect to replacement listener");
+    let server = listener2
+        .accept(Some(DEFAULT_TIMEOUT))
+        .expect("replacement listener accept")
+        .expect("client should be accepted");
+    write_all_timeout(client.as_ref(), b"ping", DEFAULT_TIMEOUT).expect("client write");
+    let mut buf = [0u8; 4];
+    read_exact_timeout(server.as_ref(), &mut buf, DEFAULT_TIMEOUT).expect("server read");
+    assert_eq!(&buf, b"ping");
+
+    drop(server);
+    drop(client);
+    drop(listener2);
+    assert!(
+        !sock_path.exists(),
+        "dropping the replacement listener must remove its own socket"
+    );
+}

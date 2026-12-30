@@ -6,6 +6,7 @@ mod guest_abi;
 pub mod audio_dsp;
 pub mod audit;
 pub mod bcpack;
+pub mod console_model;
 pub mod dstorage;
 pub mod error;
 pub mod etw_crypt;

@@ -13,8 +13,11 @@ mod registry;
 mod scan;
 mod storage;
 #[cfg(test)]
+mod sweep_bench;
+#[cfg(test)]
 mod sync_bench;
 mod token_room;
+mod token_sweep;
 mod view_token;
 
 #[cfg(test)]

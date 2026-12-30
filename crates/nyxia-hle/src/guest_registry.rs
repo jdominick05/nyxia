@@ -1,7 +1,8 @@
 //! Registry values that the host gives to the guest from a file.
 //!
 //! Nothing is loaded by default, and every registry query then ends in
-//! `ERROR_FILE_NOT_FOUND`. A file has one value per line, UTF-8:
+//! `ERROR_FILE_NOT_FOUND`, except for the one value that tells a Series S (see
+//! [`crate::console_model`]). A file has one value per line, UTF-8:
 //!
 //! ```text
 //! # comment
@@ -20,6 +21,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
+use crate::console_model::{ConsoleModel, active_console_model};
 use crate::kernel::{ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_SUCCESS};
 
 const ERROR_MORE_DATA: u32 = 234;
@@ -228,7 +230,41 @@ fn parse_line(line: &str) -> Option<((String, String), Value)> {
     Some(((join(root, sub_key), name.to_lowercase()), value))
 }
 
+/// Key path and value name, in lower case.
+type Place = (String, String);
+
+/// The value that tells a Series S, and its place. Series X has nothing there.
+fn series_s_value() -> &'static (Place, Value) {
+    static VALUE: OnceLock<(Place, Value)> = OnceLock::new();
+    VALUE.get_or_init(|| {
+        parse_line(ConsoleModel::SERIES_S_REGISTRY_LINE).expect("a line of the known form")
+    })
+}
+
 impl Registry {
+    /// Every place that has a value for the title that asks: the session's console model decides
+    /// about its own value, whatever a file says.
+    fn places(&self, model: ConsoleModel) -> impl Iterator<Item = &Place> {
+        let (console, _) = series_s_value();
+        let told = model == ConsoleModel::SeriesS;
+        self.values
+            .keys()
+            .filter(move |place| *place != console)
+            .chain(told.then_some(console))
+    }
+
+    fn is_empty(&self, model: ConsoleModel) -> bool {
+        self.places(model).next().is_none()
+    }
+
+    fn value_at(&self, place: &Place, model: ConsoleModel) -> Option<Value> {
+        let (console, value) = series_s_value();
+        if place == console {
+            return (model == ConsoleModel::SeriesS).then(|| value.clone());
+        }
+        self.values.get(place).cloned()
+    }
+
     /// Replace the values with those in `text`. Returns the numbers of the lines that were not
     /// understood.
     fn load(&mut self, text: &str) -> Vec<usize> {
@@ -256,8 +292,13 @@ impl Registry {
     }
 
     /// Open `sub_key` below `handle`. A key exists when a value is in it or below it.
-    fn open_key(&mut self, handle: usize, sub_key: &str) -> Result<usize, u32> {
-        if self.values.is_empty() {
+    fn open_key(
+        &mut self,
+        model: ConsoleModel,
+        handle: usize,
+        sub_key: &str,
+    ) -> Result<usize, u32> {
+        if self.is_empty(model) {
             return Err(ERROR_FILE_NOT_FOUND);
         }
         if root_of(handle).is_some() && sub_key.is_empty() {
@@ -265,7 +306,7 @@ impl Registry {
         }
         let found = self.path_of(handle).map(|parent| join(&parent, sub_key));
         let found = found.filter(|path| {
-            self.values.keys().any(|(key, _)| {
+            self.places(model).any(|(key, _)| {
                 key.strip_prefix(path.as_str())
                     .is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
             })
@@ -284,14 +325,18 @@ impl Registry {
         self.open.remove(&handle);
     }
 
-    fn find(&mut self, handle: usize, sub_key: &str, name: &str) -> Option<Value> {
-        if self.values.is_empty() {
+    fn find(
+        &mut self,
+        model: ConsoleModel,
+        handle: usize,
+        sub_key: &str,
+        name: &str,
+    ) -> Option<Value> {
+        if self.is_empty(model) {
             return None;
         }
         let value = self.path_of(handle).and_then(|parent| {
-            self.values
-                .get(&(join(&parent, sub_key), name.to_lowercase()))
-                .cloned()
+            self.value_at(&(join(&parent, sub_key), name.to_lowercase()), model)
         });
         self.count(value.is_some());
         value
@@ -302,8 +347,15 @@ impl Registry {
     /// # Safety
     ///
     /// As for [`Answer::write`].
-    unsafe fn query(&mut self, handle: usize, name: &str, wide: bool, answer: Answer) -> u32 {
-        match self.find(handle, "", name) {
+    unsafe fn query(
+        &mut self,
+        model: ConsoleModel,
+        handle: usize,
+        name: &str,
+        wide: bool,
+        answer: Answer,
+    ) -> u32 {
+        match self.find(model, handle, "", name) {
             // SAFETY: the caller's contract.
             Some(value) => unsafe { answer.write(value.kind, &value.bytes(wide)) },
             None => ERROR_FILE_NOT_FOUND,
@@ -315,8 +367,10 @@ impl Registry {
     /// # Safety
     ///
     /// As for [`Answer::write`].
+    #[allow(clippy::too_many_arguments)]
     unsafe fn get(
         &mut self,
+        model: ConsoleModel,
         handle: usize,
         sub_key: &str,
         name: &str,
@@ -334,7 +388,7 @@ impl Registry {
             // SAFETY: the caller's contract.
             unsafe { answer.size.read_unaligned() as usize }
         };
-        let status = match self.find(handle, sub_key, name) {
+        let status = match self.find(model, handle, sub_key, name) {
             None => ERROR_FILE_NOT_FOUND,
             Some(value) => {
                 let bytes = value.bytes(wide);
@@ -435,7 +489,7 @@ pub(crate) unsafe fn guest_string(text: *const u8, wide: bool) -> String {
 }
 
 pub(crate) fn open_key(handle: usize, sub_key: &str) -> Result<usize, u32> {
-    registry().open_key(handle, sub_key)
+    registry().open_key(active_console_model(), handle, sub_key)
 }
 
 pub(crate) fn close_key(handle: usize) {
@@ -447,7 +501,7 @@ pub(crate) fn close_key(handle: usize) {
 /// As for [`Answer::write`].
 pub(crate) unsafe fn query(handle: usize, name: &str, wide: bool, answer: Answer) -> u32 {
     // SAFETY: the caller's contract.
-    unsafe { registry().query(handle, name, wide, answer) }
+    unsafe { registry().query(active_console_model(), handle, name, wide, answer) }
 }
 
 /// # Safety
@@ -462,7 +516,17 @@ pub(crate) unsafe fn get(
     answer: Answer,
 ) -> u32 {
     // SAFETY: the caller's contract.
-    unsafe { registry().get(handle, sub_key, name, flags, wide, answer) }
+    unsafe {
+        registry().get(
+            active_console_model(),
+            handle,
+            sub_key,
+            name,
+            flags,
+            wide,
+            answer,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -471,6 +535,7 @@ mod tests {
 
     const HKLM: usize = 0xFFFF_FFFF_8000_0002;
     const HKCU: usize = 0x8000_0001;
+    const SERIES_X: ConsoleModel = ConsoleModel::SeriesX;
 
     const FILE: &str = "# invented values\n\
         \n\
@@ -495,23 +560,26 @@ mod tests {
             size: &mut size,
         };
         // SAFETY: the buffer holds `size` bytes.
-        let status = unsafe { registry.query(key, name, false, answer) };
+        let status = unsafe { registry.query(SERIES_X, key, name, false, answer) };
         data.truncate(room.min(size as usize));
         (status, kind, data)
     }
 
     fn sample(registry: &mut Registry) -> usize {
         registry
-            .open_key(HKLM, "software\\NYXIA TEST\\sample")
+            .open_key(SERIES_X, HKLM, "software\\NYXIA TEST\\sample")
             .expect("key")
     }
 
     #[test]
     fn without_a_file_every_call_finds_nothing_and_nothing_is_counted() {
         let mut registry = Registry::default();
-        assert_eq!(registry.open_key(HKLM, ""), Err(ERROR_FILE_NOT_FOUND));
         assert_eq!(
-            registry.open_key(HKLM, "Software"),
+            registry.open_key(SERIES_X, HKLM, ""),
+            Err(ERROR_FILE_NOT_FOUND)
+        );
+        assert_eq!(
+            registry.open_key(SERIES_X, HKLM, "Software"),
             Err(ERROR_FILE_NOT_FOUND)
         );
         assert_eq!(
@@ -519,6 +587,28 @@ mod tests {
             ERROR_FILE_NOT_FOUND
         );
         assert_eq!((registry.answered, registry.not_found), (0, 0));
+    }
+
+    #[test]
+    fn no_file_changes_the_value_that_tells_the_console_model() {
+        let ((key, name), value) = series_s_value();
+        let key = key.strip_prefix("hklm\\").expect("below HKLM");
+        let line = ConsoleModel::SERIES_S_REGISTRY_LINE;
+        for file in [line.to_string(), line.replace("0x60", "0x1")] {
+            let mut registry = Registry::default();
+            assert!(registry.load(&file).is_empty());
+            assert_eq!(
+                registry.open_key(SERIES_X, HKLM, key),
+                Err(ERROR_FILE_NOT_FOUND)
+            );
+            assert_eq!(registry.find(SERIES_X, HKLM, key, name), None);
+            let series_s = ConsoleModel::SeriesS;
+            assert!(registry.open_key(series_s, HKLM, key).is_ok());
+            assert_eq!(
+                registry.find(series_s, HKLM, key, name).as_ref(),
+                Some(value)
+            );
+        }
     }
 
     #[test]
@@ -555,21 +645,23 @@ mod tests {
     #[test]
     fn keys_open_step_by_step_and_close() {
         let mut registry = loaded();
-        let software = registry.open_key(HKLM, "Software").expect("parent key");
+        let software = registry
+            .open_key(SERIES_X, HKLM, "Software")
+            .expect("parent key");
         let key = registry
-            .open_key(software, "Nyxia Test\\Sample")
+            .open_key(SERIES_X, software, "Nyxia Test\\Sample")
             .expect("key");
         assert_eq!(query(&mut registry, key, "Number", 4).0, ERROR_SUCCESS);
         // A part of a name is not a key.
-        assert!(registry.open_key(HKLM, "Soft").is_err());
+        assert!(registry.open_key(SERIES_X, HKLM, "Soft").is_err());
         assert!(
             registry
-                .open_key(HKCU, "Software\\Nyxia Test\\Sample")
+                .open_key(SERIES_X, HKCU, "Software\\Nyxia Test\\Sample")
                 .is_err()
         );
-        assert_eq!(registry.open_key(HKCU, ""), Ok(HKCU));
+        assert_eq!(registry.open_key(SERIES_X, HKCU, ""), Ok(HKCU));
         let user = registry
-            .open_key(HKCU, "Software\\Nyxia Test")
+            .open_key(SERIES_X, HKCU, "Software\\Nyxia Test")
             .expect("key");
         assert_eq!(query(&mut registry, user, "", 16).2, b"default\0");
         registry.close_key(key);
@@ -595,7 +687,7 @@ mod tests {
         };
         // SAFETY: only `size` is written.
         assert_eq!(
-            unsafe { registry.query(key, "Name", true, null) },
+            unsafe { registry.query(SERIES_X, key, "Name", true, null) },
             ERROR_SUCCESS
         );
         assert_eq!(size, 10, "four characters and the terminator, in UTF-16");
@@ -608,7 +700,7 @@ mod tests {
         };
         // SAFETY: nothing is written without a size.
         assert_eq!(
-            unsafe { registry.query(key, "Number", false, no_size) },
+            unsafe { registry.query(SERIES_X, key, "Number", false, no_size) },
             ERROR_INVALID_PARAMETER
         );
     }
@@ -625,7 +717,7 @@ mod tests {
                 size: &mut size,
             };
             // SAFETY: the buffer holds `size` bytes.
-            let status = unsafe { registry.get(HKLM, sub, name, flags, false, answer) };
+            let status = unsafe { registry.get(SERIES_X, HKLM, sub, name, flags, false, answer) };
             (status, data[0])
         };
         let dword = RRF_RT_REG_BINARY | RRF_RT_REG_DWORD;

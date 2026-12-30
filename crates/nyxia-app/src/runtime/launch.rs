@@ -76,6 +76,7 @@ pub(crate) struct LaunchSessionTelemetry {
     pub(crate) shader_cache_summary: Option<ShaderCacheSummary>,
     pub(crate) vk_pipeline_feedback: Option<VkPipelineFeedbackSummary>,
     pub(crate) rebar_allocator_summary: Option<RebarAllocatorSummary>,
+    pub(crate) console_model: Option<nyxia_hle::console_model::ConsoleModelReport>,
 }
 
 /// Handle to a running (or completed) guest emulation session.
@@ -146,6 +147,7 @@ impl LaunchSession {
             native_window,
             false,
             false,
+            nyxia_hle::console_model::ConsoleModel::SeriesX,
         )
     }
 
@@ -368,6 +370,7 @@ impl LaunchSession {
         native_window: Option<NativeWindowTarget>,
         trace_hle: bool,
         capture_first_nonblack: bool,
+        console_model: nyxia_hle::console_model::ConsoleModel,
     ) -> Self {
         Self::spawn_session(
             title_name,
@@ -383,6 +386,7 @@ impl LaunchSession {
             native_window,
             trace_hle,
             capture_first_nonblack,
+            console_model,
         )
     }
 
@@ -917,6 +921,7 @@ impl LaunchSession {
         native_window: Option<NativeWindowTarget>,
         trace_hle: bool,
         capture_first_nonblack: bool,
+        console_model: nyxia_hle::console_model::ConsoleModel,
     ) -> Self {
         let save_slot_paths = if title_path.is_some() {
             save_slot_paths
@@ -935,6 +940,13 @@ impl LaunchSession {
                 xuid: cfg.user_profile.xuid,
                 local_id: nyxia_hle::DEFAULT_USER_LOCAL_ID,
             });
+        }
+        let console_report = nyxia_hle::console_model::resolve_report(console_model);
+        if title_path.is_some() {
+            eprintln!(
+                "[nyxia-console] {}",
+                nyxia_hle::console_model::describe_model(console_report.model)
+            );
         }
         let (pipeline_cache_path, shader_cache_path) = resolve_gui_cache_paths(
             shader_cache_enabled,
@@ -967,7 +979,10 @@ impl LaunchSession {
         let shader_cache_slot = Arc::new(Mutex::new(None));
         let rebar_allocator_slot = Arc::new(Mutex::new(None));
         let cache_savers = CacheSaverSlots::new();
-        let telemetry = Arc::new(Mutex::new(LaunchSessionTelemetry::default()));
+        let telemetry = Arc::new(Mutex::new(LaunchSessionTelemetry {
+            console_model: Some(console_report),
+            ..LaunchSessionTelemetry::default()
+        }));
         let native_presenter = Arc::new(Mutex::new(None));
         let native_presenter_dropped = Arc::new(AtomicBool::new(true));
         let native_presenter_attached = Arc::new(AtomicBool::new(false));
