@@ -92,11 +92,18 @@ pub(super) struct SessionHostShutdownGuard {
     pub(super) shader_cache_saver: Option<ShaderCacheSaver>,
     pub(super) usage_saver: Option<UsageJournalSaver>,
     pub(super) shader_cache_out: Option<Arc<std::sync::Mutex<Option<ShaderCacheSummary>>>>,
+    pub(super) debug_state: Option<Arc<crate::debug_channel::BootProbeDebugState>>,
     pub(super) quiesce: bool,
 }
 
 impl SessionHostShutdownGuard {
     pub(super) fn shutdown_now(&mut self, quiesce: bool) {
+        // Transition the debug channel to `"shutting_down"` before `wait_idle()`, resource
+        // release, or cache saving begins, even when `shutdown_now` is invoked explicitly before
+        // `_debug_shutdown_guard` drops.
+        if let Some(dbg) = self.debug_state.as_ref() {
+            dbg.note_shutting_down();
+        }
         // Clear any registered RenderDoc Vulkan target strictly BEFORE shutting down or dropping
         // `VkHost` so no capture call can dereference a destroyed `VkInstance`.
         drop(self.renderdoc_target_guard.take());
@@ -1098,6 +1105,7 @@ mod tests {
             shader_cache_saver: Some(shader_saver),
             usage_saver: None,
             shader_cache_out: Some(Arc::clone(&shader_out)),
+            debug_state: None,
             quiesce: true,
         };
         guard.shutdown_now(true);
@@ -1142,5 +1150,407 @@ mod tests {
         assert_eq!(tl.session_start_host_commit_bytes, Some(64_000));
         assert_eq!(tl.startup_barrier_end_host_commit_bytes, Some(80_000));
         assert_eq!(tl.host_commit_delta_startup_bytes, Some(16_000));
+    }
+
+    #[test]
+    fn session_host_shutdown_guard_marks_debug_run_state_shutting_down_before_wait_idle_and_save() {
+        use std::fs;
+        use std::sync::Mutex;
+
+        use gantry_host_api::command::{
+            Barrier, BufferCopy, BufferTextureCopy, CommandListKind, DescriptorTable, DispatchArgs,
+            DrawArgs, DrawIndexedArgs, IndexBufferView, RenderPassDesc, RootConstants,
+            RootDescriptor, ScissorRect, SubmitDesc, TextureCopy, VertexBufferView, Viewport,
+        };
+        use gantry_host_api::descriptor::{
+            Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange,
+        };
+        use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features};
+        use gantry_host_api::mock::MockHost;
+        use gantry_host_api::pipeline::{
+            ComputePipelineDesc, GraphicsPipelineDesc, RootSignatureDesc,
+        };
+        use gantry_host_api::resource::{BufferDesc, GpuAddress, TextureDesc, TextureViewDesc};
+        use gantry_host_api::swapchain::{
+            AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo,
+        };
+        use gantry_host_api::{
+            BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, FenceId, GpuResult,
+            GraphicsPipelineId, HostGpu, MappedRange, RootSignatureId, SwapchainId, TextureId,
+            TextureViewId,
+        };
+
+        use crate::debug_channel::{BootProbeDebugState, DebugDataProvider, DebugSessionView};
+
+        struct ObservingWaitIdleHost {
+            inner: MockHost,
+            on_wait_idle: Box<dyn Fn() + Send + Sync>,
+        }
+
+        impl HostGpu for ObservingWaitIdleHost {
+            fn adapter_info(&self) -> &AdapterInfo {
+                self.inner.adapter_info()
+            }
+            fn device_info(&self) -> DeviceInfo {
+                self.inner.device_info()
+            }
+            fn features(&self) -> &Features {
+                self.inner.features()
+            }
+            fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+                self.inner.create_buffer(desc)
+            }
+            fn destroy_buffer(&self, buffer: BufferId) {
+                self.inner.destroy_buffer(buffer);
+            }
+            fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
+                self.inner.buffer_desc(buffer)
+            }
+            fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
+                self.inner.buffer_address(buffer)
+            }
+            fn map_buffer(
+                &self,
+                buffer: BufferId,
+                offset: u64,
+                size: u64,
+            ) -> GpuResult<MappedRange<'_>> {
+                self.inner.map_buffer(buffer, offset, size)
+            }
+            fn unmap_buffer(&self, range: MappedRange<'_>) {
+                self.inner.unmap_buffer(range);
+            }
+            fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+                self.inner.create_texture(desc)
+            }
+            fn destroy_texture(&self, texture: TextureId) {
+                self.inner.destroy_texture(texture);
+            }
+            fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
+                self.inner.texture_desc(texture)
+            }
+            fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+                self.inner.create_texture_view(desc)
+            }
+            fn destroy_texture_view(&self, view: TextureViewId) {
+                self.inner.destroy_texture_view(view);
+            }
+            fn create_descriptor_heap(
+                &self,
+                desc: &DescriptorHeapDesc,
+            ) -> GpuResult<DescriptorHeapId> {
+                self.inner.create_descriptor_heap(desc)
+            }
+            fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+                self.inner.destroy_descriptor_heap(heap);
+            }
+            fn write_descriptors(
+                &self,
+                heap: DescriptorHeapId,
+                first: u32,
+                descriptors: &[Descriptor],
+            ) -> GpuResult<()> {
+                self.inner.write_descriptors(heap, first, descriptors)
+            }
+            fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+                self.inner.copy_descriptors(copies)
+            }
+            fn descriptors_written(&self, range: DescriptorRange) {
+                self.inner.descriptors_written(range);
+            }
+            fn create_root_signature(
+                &self,
+                desc: &RootSignatureDesc<'_>,
+            ) -> GpuResult<RootSignatureId> {
+                self.inner.create_root_signature(desc)
+            }
+            fn destroy_root_signature(&self, signature: RootSignatureId) {
+                self.inner.destroy_root_signature(signature);
+            }
+            fn create_graphics_pipeline(
+                &self,
+                desc: &GraphicsPipelineDesc<'_>,
+            ) -> GpuResult<GraphicsPipelineId> {
+                self.inner.create_graphics_pipeline(desc)
+            }
+            fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
+                self.inner.destroy_graphics_pipeline(pipeline);
+            }
+            fn create_compute_pipeline(
+                &self,
+                desc: &ComputePipelineDesc<'_>,
+            ) -> GpuResult<ComputePipelineId> {
+                self.inner.create_compute_pipeline(desc)
+            }
+            fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
+                self.inner.destroy_compute_pipeline(pipeline);
+            }
+            fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+                self.inner.create_command_list(kind)
+            }
+            fn destroy_command_list(&self, list: CommandListId) {
+                self.inner.destroy_command_list(list);
+            }
+            fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.begin_command_list(list)
+            }
+            fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.end_command_list(list)
+            }
+            fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.reset_command_list(list)
+            }
+            fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+                self.inner.barriers(list, barriers)
+            }
+            fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+                self.inner.copy_buffer(list, copy)
+            }
+            fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+                self.inner.copy_texture(list, copy)
+            }
+            fn copy_buffer_to_texture(
+                &self,
+                list: CommandListId,
+                copy: &BufferTextureCopy,
+            ) -> GpuResult<()> {
+                self.inner.copy_buffer_to_texture(list, copy)
+            }
+            fn copy_texture_to_buffer(
+                &self,
+                list: CommandListId,
+                copy: &BufferTextureCopy,
+            ) -> GpuResult<()> {
+                self.inner.copy_texture_to_buffer(list, copy)
+            }
+            fn clear_render_target(
+                &self,
+                list: CommandListId,
+                view: TextureViewId,
+                color: [f32; 4],
+            ) -> GpuResult<()> {
+                self.inner.clear_render_target(list, view, color)
+            }
+            fn clear_depth_stencil(
+                &self,
+                list: CommandListId,
+                view: TextureViewId,
+                depth: f32,
+                stencil: u8,
+            ) -> GpuResult<()> {
+                self.inner.clear_depth_stencil(list, view, depth, stencil)
+            }
+            fn begin_render_pass(
+                &self,
+                list: CommandListId,
+                desc: &RenderPassDesc<'_>,
+            ) -> GpuResult<()> {
+                self.inner.begin_render_pass(list, desc)
+            }
+            fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.end_render_pass(list)
+            }
+            fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+                self.inner.set_viewports(list, viewports)
+            }
+            fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+                self.inner.set_scissors(list, scissors)
+            }
+            fn bind_graphics_pipeline(
+                &self,
+                list: CommandListId,
+                pipeline: GraphicsPipelineId,
+            ) -> GpuResult<()> {
+                self.inner.bind_graphics_pipeline(list, pipeline)
+            }
+            fn bind_compute_pipeline(
+                &self,
+                list: CommandListId,
+                pipeline: ComputePipelineId,
+            ) -> GpuResult<()> {
+                self.inner.bind_compute_pipeline(list, pipeline)
+            }
+            fn set_root_constants(
+                &self,
+                list: CommandListId,
+                constants: RootConstants<'_>,
+            ) -> GpuResult<()> {
+                self.inner.set_root_constants(list, constants)
+            }
+            fn set_root_descriptor(
+                &self,
+                list: CommandListId,
+                descriptor: RootDescriptor,
+            ) -> GpuResult<()> {
+                self.inner.set_root_descriptor(list, descriptor)
+            }
+            fn set_descriptor_table(
+                &self,
+                list: CommandListId,
+                table: DescriptorTable<'_>,
+            ) -> GpuResult<()> {
+                self.inner.set_descriptor_table(list, table)
+            }
+            fn set_vertex_buffers(
+                &self,
+                list: CommandListId,
+                first_slot: u32,
+                views: &[VertexBufferView],
+            ) -> GpuResult<()> {
+                self.inner.set_vertex_buffers(list, first_slot, views)
+            }
+            fn set_index_buffer(
+                &self,
+                list: CommandListId,
+                view: IndexBufferView,
+            ) -> GpuResult<()> {
+                self.inner.set_index_buffer(list, view)
+            }
+            fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+                self.inner.draw(list, args)
+            }
+            fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+                self.inner.draw_indexed(list, args)
+            }
+            fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+                self.inner.dispatch(list, args)
+            }
+            fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
+                self.inner.create_fence(initial_value)
+            }
+            fn destroy_fence(&self, fence: FenceId) {
+                self.inner.destroy_fence(fence);
+            }
+            fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+                self.inner.fence_value(fence)
+            }
+            fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+                self.inner.submit(desc)
+            }
+            fn wait_fence(
+                &self,
+                fence: FenceId,
+                value: u64,
+                timeout_ns: Option<u64>,
+            ) -> GpuResult<()> {
+                self.inner.wait_fence(fence, value, timeout_ns)
+            }
+            fn wait_idle(&self) -> GpuResult<()> {
+                (self.on_wait_idle)();
+                self.inner.wait_idle()
+            }
+            fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+                self.inner.create_swapchain(desc)
+            }
+            fn destroy_swapchain(&self, swapchain: SwapchainId) {
+                self.inner.destroy_swapchain(swapchain);
+            }
+            fn swapchain_info(&self, swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
+                self.inner.swapchain_info(swapchain)
+            }
+            fn acquire_next_image(
+                &self,
+                swapchain: SwapchainId,
+                timeout_ns: Option<u64>,
+            ) -> GpuResult<AcquiredImage> {
+                self.inner.acquire_next_image(swapchain, timeout_ns)
+            }
+            fn present(
+                &self,
+                swapchain: SwapchainId,
+                image: AcquiredImage,
+            ) -> GpuResult<PresentResult> {
+                self.inner.present(swapchain, image)
+            }
+            fn resize_swapchain(
+                &self,
+                swapchain: SwapchainId,
+                width: u32,
+                height: u32,
+            ) -> GpuResult<SwapchainInfo> {
+                self.inner.resize_swapchain(swapchain, width, height)
+            }
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("nyxia-boot-shutdown-dbg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        for case in ["exited", "faulted"] {
+            let bp = BootProbeDebugState::new(std::time::Instant::now());
+            let view = DebugSessionView::from_boot_probe(Arc::clone(&bp));
+            if case == "exited" {
+                bp.note_exited(7, Some(1));
+                assert_eq!(view.run_state().state, "exited");
+            } else {
+                bp.note_fault(0xC000_0005, Some(2));
+                assert_eq!(view.run_state().state, "faulted");
+            }
+
+            let wait_idle_observed = Arc::new(Mutex::new(None));
+            let save_observed = Arc::new(Mutex::new(None));
+            let view_wait = Arc::clone(&view);
+            let slot_wait = Arc::clone(&wait_idle_observed);
+            let raw: Arc<dyn HostGpu> = Arc::new(ObservingWaitIdleHost {
+                inner: MockHost::new(),
+                on_wait_idle: Box::new(move || {
+                    *slot_wait.lock().unwrap() = Some(view_wait.run_state());
+                }),
+            });
+            let session_host = Arc::new(SessionHostGpu::new(raw));
+
+            let view_save = Arc::clone(&view);
+            let slot_save = Arc::clone(&save_observed);
+            let pipeline_saver = PipelineCacheSaver::with_fetcher(
+                dir.join(format!("{case}_pipeline.bin")),
+                move || {
+                    *slot_save.lock().unwrap() = Some(view_save.run_state());
+                    Ok(b"PIPE".to_vec())
+                },
+                |_| {},
+            );
+
+            let mut guard = SessionHostShutdownGuard {
+                host: Some(session_host),
+                renderdoc_target_guard: None,
+                pipeline_cache_saver: Some(pipeline_saver),
+                shader_cache_saver: None,
+                usage_saver: None,
+                shader_cache_out: None,
+                debug_state: Some(Arc::clone(&bp)),
+                quiesce: true,
+            };
+            // Explicit `shutdown_now(true)` before the guard drops (matching `BootStage::Entry`
+            // `Exited`/`Faulted`/`Timeout` arms).
+            guard.shutdown_now(true);
+
+            let during_wait = wait_idle_observed
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("wait_idle should have run");
+            let during_save = save_observed
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("pipeline cache save should have run");
+            for (phase, rs) in [("wait_idle", during_wait), ("cache_save", during_save)] {
+                assert_eq!(
+                    rs.state, "shutting_down",
+                    "{case} case must report shutting_down during {phase}"
+                );
+                if case == "exited" {
+                    assert_eq!(rs.exit_code, Some(7));
+                    assert_eq!(rs.worker_fault_count, Some(1));
+                } else {
+                    assert!(rs.faulted);
+                    assert_eq!(rs.fault_exception_code, Some(0xC000_0005));
+                    assert_eq!(rs.worker_fault_count, Some(2));
+                }
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

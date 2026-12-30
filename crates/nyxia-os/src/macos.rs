@@ -61,6 +61,8 @@ use crate::memory::{
 };
 use crate::watch::{PageWatch, WatchCallback, WatchHandle};
 
+pub use crate::unix_ipc::{UnixIpcStream, UnixLocalIpcListener, connect_unix_local_ipc};
+
 static NEXT_SHM_ID: AtomicU64 = AtomicU64::new(1);
 
 /// macOS `shm_open` + immediate `shm_unlink` anonymous shared memory section.
