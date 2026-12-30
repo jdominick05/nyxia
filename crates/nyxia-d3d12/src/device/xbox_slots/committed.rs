@@ -150,7 +150,7 @@ fn shape_of(
 /// Whether a pointer argument may be accessed, or `None` when nobody can say. Tracked guest
 /// memory answers from the guest's own page protections, any other range (stacks, loaded
 /// images) from the host's mappings.
-fn may_access(
+pub(crate) fn may_access(
     query: Option<&VirtualAllocationQueryCallback>,
     addr: usize,
     len: usize,

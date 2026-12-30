@@ -8,7 +8,7 @@ mod pipelines;
 mod resources;
 mod sync;
 mod vtable;
-mod xbox_slots;
+pub(crate) mod xbox_slots;
 
 #[cfg(test)]
 pub(crate) mod tests;

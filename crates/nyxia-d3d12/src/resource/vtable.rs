@@ -3,7 +3,7 @@
 use crate::device_child::{DeviceChild, DeviceLink};
 use std::ffi::c_void;
 use std::mem::align_of;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gantry_host_api::command::{
@@ -820,6 +820,7 @@ pub(crate) fn new_guest_va_sync_buffer_inner_with_drop_hook(
         deferred_texture_reaper: Arc::new(DeferredTextureReaper::new_detached()),
         deferred_buffer_reaper: upload_tracker.deferred_buffer_reaper(),
         skip_deferred_reap: AtomicBool::new(false),
+        host_sampled: AtomicU8::new(0),
         shadow_arena: upload_tracker.shadow_arena(),
     });
     crate::trace::resource_memory_profile().record_buffer_created(tracked_live_bytes, false);
@@ -981,6 +982,7 @@ fn new_resource_inner(
         deferred_texture_reaper,
         deferred_buffer_reaper: upload_tracker.deferred_buffer_reaper(),
         skip_deferred_reap: AtomicBool::new(false),
+        host_sampled: AtomicU8::new(0),
         shadow_arena: upload_tracker.shadow_arena(),
     });
     match handle {
