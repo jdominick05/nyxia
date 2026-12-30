@@ -436,6 +436,20 @@ pub(super) fn finalize_indirect_captures(
     }
 
     let _ = host.wait_idle();
+    // The copies below are submitted past the device's queues, so only this keeps a buffer that
+    // is looked up here from being destroyed when the title maps its memory anew.
+    let _epochs: Vec<_> = relevant
+        .iter()
+        .flat_map(|&idx| {
+            let p = &pending[idx];
+            let count = p.count_resource.as_ref();
+            [
+                count.and_then(|resource| resource.pin_dynamic_timeline_epoch()),
+                p.arg_resource.pin_dynamic_timeline_epoch(),
+            ]
+        })
+        .flatten()
+        .collect();
     let mut charged: u64 = 0;
     let mut any_truncated = false;
     let mut count_words: Vec<Option<u32>> = vec![None; pending.len()];

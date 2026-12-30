@@ -61,12 +61,16 @@ impl<'a> EpochForLookup<'a> {
 impl Drop for EpochForLookup<'_> {
     fn drop(&mut self) {
         if self.taken {
-            self.list
+            let mut rec = self
+                .list
                 .state
                 .recording
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .release_recording_epoch();
+                .unwrap_or_else(|p| p.into_inner());
+            // A closed list keeps the epoch until it is submitted or reset.
+            if !rec.closed {
+                rec.release_recording_epoch();
+            }
         }
     }
 }
