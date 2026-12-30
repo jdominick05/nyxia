@@ -164,7 +164,10 @@ fn build_graphics_pso(
         None,
         None,
         GraphicsVariantCache::new(),
-        None,
+        // A variant for another topology is made at the draw, and needs an owner to belong to.
+        Some(Arc::new(
+            crate::host_handle::OwnedRootSignature::new_detached(Arc::clone(host), rs_id),
+        )),
     );
     new_graphics_pipeline_with_root_params(Arc::clone(host), tmpl, params)
 }
@@ -366,6 +369,8 @@ impl RootReplayEnv {
     }
 
     fn assert_full_replay(&self, label: &str) {
+        let refused = format!("{:?}", self.cl.state.recording.lock().unwrap().last_error);
+        assert_eq!(refused, "None", "{label}: the list refused a call");
         let rcs = self.host.root_constant_calls.lock().unwrap();
         let rds = self.host.root_descriptor_calls.lock().unwrap();
         let tbls = self.host.table_calls.lock().unwrap();
