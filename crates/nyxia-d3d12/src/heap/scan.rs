@@ -13,8 +13,8 @@ use std::time::Instant;
 use crate::frame_cost;
 use crate::resource::UploadPreparePool;
 
-use super::encoding::XBOX_DESC_TOKEN_MAGIC;
 use super::registry::{ChangedTokenCandidate, ClearedTokenCandidate, DescriptorRegistry};
+use super::view_token::is_token_word;
 
 /// Slots the filter folds into one check.
 pub(super) const BLOCK_SLOTS: usize = 64;
@@ -79,15 +79,15 @@ pub(super) fn new_scan_pool() -> UploadPreparePool {
 /// [`DescriptorRegistry::collect_slot_changes`](super::registry::DescriptorRegistry) would
 /// neither clear the slot nor attempt to decode a token from it (when `last_synced` is
 /// non-empty):
-/// - `w0 != XBOX_DESC_TOKEN_MAGIC`: returns `prev` (`0` iff empty/non-token, non-zero iff cleared
-///   or marked retired).
-/// - `w0 == XBOX_DESC_TOKEN_MAGIC`: returns `w1 ^ prev` (`0` iff unchanged token, non-zero iff
-///   new, changed, marked retired, or torn with differing `w1`).
+/// - `w0` not a token's: returns `prev` (`0` iff empty/non-token, non-zero iff cleared or marked
+///   retired).
+/// - `w0` a token's ([`is_token_word`]): returns `w1 ^ prev` (`0` iff unchanged token, non-zero
+///   iff new, changed, marked retired, or torn with differing `w1`).
 #[inline(always)]
 fn slot_diff(cell: &[AtomicU64; 4], prev: u64) -> u64 {
     let magic = cell[0].load(Ordering::Relaxed);
     let w1 = cell[1].load(Ordering::Relaxed);
-    let mask = 0u64.wrapping_sub(u64::from(magic == XBOX_DESC_TOKEN_MAGIC));
+    let mask = 0u64.wrapping_sub(u64::from(is_token_word(magic)));
     (w1 & mask) ^ prev
 }
 
@@ -321,7 +321,7 @@ fn scan_parallel(
 
 #[cfg(test)]
 mod tests {
-    use super::super::encoding::encode_xbox_desc_token;
+    use super::super::encoding::{XBOX_DESC_TOKEN_MAGIC, encode_xbox_desc_token};
     use super::super::registry::RETIRED_LAST_SYNCED_SENTINEL;
     use super::*;
 
@@ -603,10 +603,19 @@ mod tests {
         x
     }
 
-    fn random_slot_words(seed: &mut u64) -> ([u64; 4], u32) {
+    /// Random words for a slot, the id they are made from, and the word 1 that a sync of them
+    /// would keep.
+    fn random_slot_words(seed: &mut u64) -> ([u64; 4], u32, u64) {
         let id = 1 + (next_rand(seed) % 17) as u32;
         let mut words = token(id);
-        match next_rand(seed) % 10 {
+        let mut kept = token(id)[1];
+        match next_rand(seed) % 12 {
+            // A view's token: another word 0, and word 1 a hash.
+            10 | 11 => {
+                let view = gantry_host_api::descriptor::BufferView::raw(u64::from(id) << 8, 64);
+                words = crate::heap::view_token::encode(id, 0, &view, None).expect("fits");
+                kept = words[1];
+            }
             0 | 1 => words = [0; 4],
             2 => words = [0xDEAD_BEEF_0000_0000 | u64::from(id), 0xCAFE_BABE, 1, 2],
             // Erased magic leaving stale `w1` behind.
@@ -618,13 +627,13 @@ mod tests {
             7 => words = [XBOX_DESC_TOKEN_MAGIC, RETIRED_LAST_SYNCED_SENTINEL, 0, 0],
             _ => {}
         }
-        (words, id)
+        (words, id, kept)
     }
 
-    fn random_prev_word(seed: &mut u64, id: u32) -> u64 {
+    fn random_prev_word(seed: &mut u64, id: u32, kept: u64) -> u64 {
         match next_rand(seed) % 5 {
             0 => 0,
-            1 => token(id)[1],
+            1 => kept,
             2 => token(1 + (id % 17))[1],
             3 => RETIRED_LAST_SYNCED_SENTINEL,
             _ => 0,
@@ -714,10 +723,10 @@ mod tests {
                 } else {
                     (next_rand(&mut seed) % count as u64) as usize
                 };
-                let (words, id) = random_slot_words(&mut seed);
+                let (words, id, kept) = random_slot_words(&mut seed);
                 write(&slots, at, words);
                 if let Some(prev) = last_synced.get_mut(base as usize + at) {
-                    *prev = random_prev_word(&mut seed, id);
+                    *prev = random_prev_word(&mut seed, id, kept);
                 }
             }
             for owned in [false, true] {
@@ -741,14 +750,14 @@ mod tests {
         let raw: Vec<AtomicU64> = (0..1 + 4 * count).map(|_| AtomicU64::new(0)).collect();
         let mut last_synced = vec![0u64; base as usize + count - 2];
         for at in 0..count {
-            let (words, id) = random_slot_words(&mut seed);
+            let (words, id, kept) = random_slot_words(&mut seed);
             let word_base = 1 + at * 4;
             for k in [3, 2, 1] {
                 raw[word_base + k].store(words[k], Ordering::Relaxed);
             }
             raw[word_base].store(words[0], Ordering::Release);
             if let Some(prev) = last_synced.get_mut(base as usize + at) {
-                *prev = random_prev_word(&mut seed, id);
+                *prev = random_prev_word(&mut seed, id, kept);
             }
         }
         // SAFETY: `raw` holds `1 + 4 * count` elements, so offset 1 covers `count` contiguous,
