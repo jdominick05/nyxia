@@ -348,6 +348,25 @@ fn a_raw_root_view_pushes_the_rest_of_its_window() {
     assert_eq!(guest.dispatch().size, reach.room);
 }
 
+/// There are thousands of binds a frame on several threads: one that reaches its end, or a raw
+/// one into a window this thread has seen, takes no process-wide lock for the counts.
+#[test]
+fn naming_a_view_again_takes_no_lock_for_the_counts() {
+    let guest = Guest::new();
+    guest.place(PLACED_AT, PLACED_BYTES);
+    let raw = 40 * MIB;
+    for at in [PLACED_AT, raw] {
+        guest.name(at);
+        let before = crate::short_views::LOCKS.get();
+        for _ in 0..64 {
+            guest.name(at);
+        }
+        // Other tests move the frame and import windows, which costs a few.
+        let taken = crate::short_views::LOCKS.get() - before;
+        assert!(taken < 32, "{taken} locks for 64 binds at {} MiB", at / MIB);
+    }
+}
+
 /// No window can hold what the placed buffer claims: the view is bound to what there is.
 #[test]
 fn a_view_that_cannot_reach_the_end_of_its_placed_buffer_is_still_bound() {

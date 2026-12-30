@@ -423,6 +423,17 @@ impl ActiveHostImportRegistry {
         ))
     }
 
+    /// Where the live import that starts at or below `address` ends: past `address` if it covers
+    /// it.
+    pub(crate) fn end_at_or_below(&self, address: u64) -> Option<u64> {
+        let address = usize::try_from(address).ok()?;
+        let ranges = self.ranges.lock().unwrap_or_else(|p| p.into_inner());
+        ranges
+            .range(..=address)
+            .next_back()
+            .map(|(_, &end)| end as u64)
+    }
+
     /// Where the next live import above `address` starts.
     pub(crate) fn next_start_above(&self, address: u64) -> Option<u64> {
         let address = usize::try_from(address).ok()?;

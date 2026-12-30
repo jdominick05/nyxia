@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use super::copy::align_up_u64;
 
 mod reach;
-pub(crate) use reach::committed_bytes;
+pub(crate) use reach::{committed_slice, past_window};
 
 /// Entries with `size > BUFFER_ADDR_LARGE_THRESHOLD` are stored in a side list so giant UMA slabs
 /// (e.g. 4 GiB) never widen the `BTreeMap` predecessor search window for small buffers.

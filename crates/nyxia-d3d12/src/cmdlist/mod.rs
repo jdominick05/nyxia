@@ -14,7 +14,7 @@ mod roots;
 mod rt_replay;
 pub mod shadow_arena;
 mod uma;
-pub(crate) use uma::committed_bytes;
+pub(crate) use uma::{committed_slice, past_window};
 pub mod va_table;
 mod vtable;
 mod xbox_slots;
