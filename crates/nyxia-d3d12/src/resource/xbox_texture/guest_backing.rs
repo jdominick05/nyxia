@@ -2037,12 +2037,11 @@ impl XboxTextureGuestBacking {
                 if !capture_raw
                     && let Some(Some(uploaded)) = st.uploaded_hashes.get(idx)
                     && let Some(range) = self.tiled_covering_byte_range(idx, readable_len)
+                    && hashes.of(guest_bytes, range) == uploaded.0
                 {
-                    if hashes.of(guest_bytes, range) == uploaded.0 {
-                        skipped += 1;
-                        skipped_bytes += self.layout.subresources[idx].logical_size as u64;
-                        return false;
-                    }
+                    skipped += 1;
+                    skipped_bytes += self.layout.subresources[idx].logical_size as u64;
+                    return false;
                 }
                 self.subresource_has_nonzero(guest_bytes, idx)
             })

@@ -486,6 +486,13 @@ mod tests {
     }
 
     #[test]
+    fn a_present_of_the_title_is_a_frame_to_the_turns() {
+        let before = presented_frames();
+        crate::trace::record_presented_frame();
+        assert!(presented_frames() > before);
+    }
+
+    #[test]
     fn a_presented_frame_earns_no_more_however_many_passes_it_takes() {
         let start = Instant::now();
         let turns = Turns::default();
