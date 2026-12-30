@@ -63,8 +63,8 @@ struct RecordingState {
     fail_next_create_buffer: bool,
     /// No buffer can be made until this is cleared.
     out_of_memory: bool,
-    /// No command list can be made until this is cleared.
-    lists_out_of_memory: bool,
+    /// Every new command list is refused with this while it is set.
+    list_error: Option<GpuError>,
     fail_next_map: bool,
     fail_next_submit: bool,
     /// The lists and the signal value of every submission, in the order they arrived.
@@ -237,8 +237,8 @@ impl HostGpu for RecordingHost {
         self.inner.destroy_compute_pipeline(pipeline);
     }
     fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
-        if self.state.lock().unwrap().lists_out_of_memory {
-            return Err(GpuError::OutOfMemory);
+        if let Some(error) = self.state.lock().unwrap().list_error {
+            return Err(error);
         }
         self.inner.create_command_list(kind)
     }

@@ -441,7 +441,7 @@ fn a_member_found_gone_is_counted_once_and_not_retried() {
     });
 
     host.destroy_texture(gone.id);
-    state.lock().unwrap().lists_out_of_memory = true;
+    state.lock().unwrap().list_error = Some(GpuError::OutOfMemory);
     let mut batch = TextureUploadBatch::new(BATCH_STAGING_CHUNK_BYTES);
     for upload in uploads {
         batch.push(upload, |_| {});

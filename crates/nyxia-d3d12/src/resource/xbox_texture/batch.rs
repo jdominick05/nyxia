@@ -59,7 +59,7 @@ pub(crate) struct TextureUploadBatch {
     chunk_limit: u64,
     entries: Vec<(PreparedTextureUpload, u64)>,
     chunk_bytes: u64,
-    /// Textures of chunks that a shortage kept from going up.
+    /// Textures of failed chunks that the caller has to see to.
     refused: Vec<Arc<XboxTextureGuestBacking>>,
 }
 
@@ -88,8 +88,9 @@ impl TextureUploadBatch {
         }
     }
 
-    /// The textures that no memory or no time could be found for since the last call. They are
-    /// still dirty; where nothing else would look at them again, the caller has to.
+    /// Since the last call: the textures that no memory or no time could be found for, which are
+    /// still dirty and need another look where nothing else gives them one, and every texture the
+    /// GPU can write whose chunk failed.
     pub(crate) fn take_refused(&mut self) -> Vec<Arc<XboxTextureGuestBacking>> {
         std::mem::take(&mut self.refused)
     }
@@ -156,7 +157,7 @@ impl TextureUploadBatch {
                 continue;
             }
             backing.count_upload_failure(&error);
-            if shortage {
+            if shortage || backing.gpu_writable() {
                 self.refused.push(backing);
             }
         }

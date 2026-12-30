@@ -305,7 +305,7 @@ fn a_refused_linear_texture_is_tried_once_in_each_submission() {
     // A later change of a tracked texture that is referred to again: also once.
     scene.textures[0].guest[0] = 7;
     assert!(scene.tracker.upload_on_reference(&scene.host, &backing) > 0);
-    scene.state.lock().unwrap().lists_out_of_memory = true;
+    scene.state.lock().unwrap().list_error = Some(GpuError::OutOfMemory);
     scene.tracker.flush_all_mapped().unwrap();
     assert_eq!(scene.telemetry.snapshot().reupload_failed, 4);
 }
@@ -342,6 +342,26 @@ fn a_refused_first_upload_of_a_writable_texture_is_never_sent_later() {
             "{kind:?}"
         );
     }
+}
+
+#[test]
+fn a_writable_texture_is_given_up_whatever_refused_its_first_upload() {
+    let scene = scene_without_staging(Kind::Linear, 1);
+    let backing = &scene.textures[0].backing;
+    scene
+        .tracker
+        .queue_first_upload(&scene.host, backing, false, true);
+    {
+        let mut st = scene.state.lock().unwrap();
+        st.out_of_memory = false;
+        st.list_error = Some(GpuError::InvalidArgument("not a shortage"));
+    }
+    scene.tracker.flush_all_mapped().unwrap();
+
+    scene.state.lock().unwrap().list_error = None;
+    assert_eq!(scene.tracker.upload_on_reference(&scene.host, backing), 0);
+    scene.tracker.flush_all_mapped().unwrap();
+    assert!(scene.state.lock().unwrap().texture_copies.is_empty());
 }
 
 #[test]

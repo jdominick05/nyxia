@@ -1554,7 +1554,7 @@ impl UploadTracker {
     }
 
     /// [`Self::flush_first_uploads`] for a submission: whether the device was lost, and the
-    /// textures a shortage kept back, which this submission is not to try again.
+    /// textures kept back, which this submission is not to try again.
     fn send_first_uploads(
         &self,
         host: &Arc<dyn HostGpu>,
