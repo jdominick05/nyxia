@@ -11,6 +11,7 @@ use crate::resource::{BufferHandleResolution, ID3D12Resource, ResourceInner, is_
 use crate::trace::trace_cmdlist_query;
 use crate::types::D3D12_RESOURCE_DIMENSION_BUFFER;
 
+use super::epoch_pin::give_back_fresh_epoch;
 use super::{ID3D12GraphicsCommandList, is_active_cmdlist};
 
 /// Deferred query resolution operation recorded via `ResolveQueryData`.
@@ -189,6 +190,7 @@ pub(super) unsafe extern "win64" fn cmd_resolve_query_data(
             trace_cmdlist_query("ResolveQueryData", ty, 0, "noop");
             return;
         }
+        let fresh = rec.recording_epoch.is_none();
         rec.ensure_recording_epoch();
         let resolved = match inner.try_buffer_handle_fast() {
             Some(Ok(h)) => h,
@@ -203,6 +205,7 @@ pub(super) unsafe extern "win64" fn cmd_resolve_query_data(
                         };
                         if let Some(reason) = refused {
                             trace_cmdlist_query("ResolveQueryData", ty, num_queries, reason);
+                            give_back_fresh_epoch(obj, fresh);
                             return;
                         }
                         let mut again = obj
@@ -225,6 +228,7 @@ pub(super) unsafe extern "win64" fn cmd_resolve_query_data(
                         }
                     }
                     trace_cmdlist_query("ResolveQueryData", ty, num_queries, "destination_evicted");
+                    give_back_fresh_epoch(obj, fresh);
                     return;
                 };
                 rec = again;

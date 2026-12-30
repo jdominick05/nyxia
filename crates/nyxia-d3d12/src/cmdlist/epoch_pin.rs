@@ -97,7 +97,25 @@ impl Drop for EpochForLookup<'_> {
     }
 }
 
+/// Give back the epoch that a call took (`fresh`: the list had none before it) when the call was
+/// refused and recorded nothing. Kept, it would hold up every later change of the title's memory
+/// until the list is submitted. Takes the recording lock.
+pub(super) fn give_back_fresh_epoch(list: &ID3D12GraphicsCommandList, fresh: bool) {
+    if !fresh {
+        return;
+    }
+    let mut rec = list
+        .state
+        .recording
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if !rec.closed {
+        rec.release_recording_epoch();
+    }
+}
+
 /// Resolve one buffer resource for an open command list whose recording epoch is already pinned.
+/// `fresh` says that the caller has just pinned it; a refusal then gives it back.
 ///
 /// Hot path (when nothing was evicted): one `SeqCst` atomic load on `res` with no extra lock,
 /// keeping `rec` locked. Slow path (after import eviction): drops `rec`, re-acquires through
@@ -107,6 +125,7 @@ pub(super) fn resolve_buffer_for_recording<'a>(
     obj: &'a ID3D12GraphicsCommandList,
     mut rec: MutexGuard<'a, Recording>,
     mut cmd: CommandListId,
+    fresh: bool,
     res: &ResourceInner,
     op: &'static str,
 ) -> Option<(
@@ -121,7 +140,7 @@ pub(super) fn resolve_buffer_for_recording<'a>(
     for _ in 0..3 {
         match res.resolve_buffer_handle(op) {
             BufferHandleResolution::Ready(_) => {}
-            BufferHandleResolution::NotBuffer | BufferHandleResolution::Refused(_) => return None,
+            BufferHandleResolution::NotBuffer | BufferHandleResolution::Refused(_) => break,
         }
         rec = obj
             .state
@@ -134,11 +153,12 @@ pub(super) fn resolve_buffer_for_recording<'a>(
         }
         drop(rec);
     }
+    give_back_fresh_epoch(obj, fresh);
     None
 }
 
 /// Resolve a pair of buffer resources (`dst`, `src`) for an open command list whose recording
-/// epoch is already pinned.
+/// epoch is already pinned. `fresh` is as in [`resolve_buffer_for_recording`].
 ///
 /// Hot path (when neither buffer was evicted): one `SeqCst` atomic load per dynamic buffer,
 /// keeping `rec` locked. Slow path: drops `rec`, re-acquires evicted handles outside `rec`, and
@@ -147,6 +167,7 @@ pub(super) fn resolve_two_buffers_for_recording<'a>(
     obj: &'a ID3D12GraphicsCommandList,
     mut rec: MutexGuard<'a, Recording>,
     mut cmd: CommandListId,
+    fresh: bool,
     dst: &ResourceInner,
     src: &ResourceInner,
     op: &'static str,
@@ -165,13 +186,13 @@ pub(super) fn resolve_two_buffers_for_recording<'a>(
             dst.resolve_buffer_handle(op),
             BufferHandleResolution::NotBuffer | BufferHandleResolution::Refused(_)
         ) {
-            return None;
+            break;
         }
         if matches!(
             src.resolve_buffer_handle(op),
             BufferHandleResolution::NotBuffer | BufferHandleResolution::Refused(_)
         ) {
-            return None;
+            break;
         }
         rec = obj
             .state
@@ -186,5 +207,6 @@ pub(super) fn resolve_two_buffers_for_recording<'a>(
         }
         drop(rec);
     }
+    give_back_fresh_epoch(obj, fresh);
     None
 }

@@ -124,6 +124,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_buffer_region(
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
+    let fresh = rec.recording_epoch.is_none();
     let Some(cmd) = rec.active_segment_id_pinned() else {
         return;
     };
@@ -131,6 +132,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_buffer_region(
         obj,
         rec,
         cmd,
+        fresh,
         &dst.state.inner,
         &src.state.inner,
         "CopyBufferRegion",
@@ -256,7 +258,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_texture_region(
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    rec.end_pass_if_active(&*obj.state.host);
+    let fresh = rec.recording_epoch.is_none();
     let Some(cmd) = rec.active_segment_id_pinned() else {
         return;
     };
@@ -303,6 +305,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_texture_region(
                 obj,
                 rec,
                 cmd,
+                fresh,
                 &dst_res.state.inner,
                 "CopyTextureRegion",
             ) else {
@@ -589,6 +592,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_texture_region(
                 obj,
                 rec,
                 cmd,
+                fresh,
                 &src_res.state.inner,
                 "CopyTextureRegion",
             ) else {
@@ -942,6 +946,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_texture_region(
                 format: src_fmt,
             },
         ) => {
+            rec.end_pass_if_active(&*obj.state.host);
             // SAFETY: both `dst.ty` and `src.ty` are `SUBRESOURCE_INDEX`.
             let dst_sub_index = unsafe { dst.u.subresource_index };
             let src_sub_index = unsafe { src.u.subresource_index };
@@ -1067,7 +1072,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_resource(
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    rec.end_pass_if_active(&*obj.state.host);
+    let fresh = rec.recording_epoch.is_none();
     let Some(cmd) = rec.active_segment_id_pinned() else {
         return;
     };
@@ -1077,6 +1082,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_resource(
                 obj,
                 rec,
                 cmd,
+                fresh,
                 &dst.state.inner,
                 &src.state.inner,
                 "CopyResource",
@@ -1138,6 +1144,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_resource(
                 format: src_fmt,
             },
         ) => {
+            rec.end_pass_if_active(&*obj.state.host);
             if let Some(dual) = src.state.inner.dual_depth_uav.as_ref() {
                 sync_dual_range_storage_to_depth(
                     &*obj.state.host,

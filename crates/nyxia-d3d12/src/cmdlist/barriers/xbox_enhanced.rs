@@ -3,8 +3,9 @@
 use crate::com::{E_INVALIDARG, HRESULT, S_OK};
 use crate::enhanced_barriers::{
     D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_GROUP, D3D12_BARRIER_TYPE_BUFFER,
-    D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE, barrier_access_to_buffer_state,
-    barrier_layout_to_resource_state, decode_barrier_subresource_range, translate_global_barrier,
+    D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE, D3D12_BUFFER_BARRIER,
+    barrier_access_to_buffer_state, barrier_layout_to_resource_state,
+    decode_barrier_subresource_range, translate_global_barrier,
 };
 use crate::resource::{ID3D12Resource, ResourceHandle, ResourceInner, XboxTextureGuestBacking};
 use crate::trace::{
@@ -26,6 +27,18 @@ use super::{
     BarrierBufferStep, PendingBarrierQueue, emit_barriers_op, emit_barriers_with_tex_transitions,
     emit_global_barriers_op, push_buffer_barrier_with_shadow, resolve_evicted_barrier_buffer_slow,
 };
+
+/// The states a buffer barrier goes between, or `None` when it changes nothing and orders no
+/// unordered access writes.
+fn buffer_barrier_states(barrier: &D3D12_BUFFER_BARRIER) -> Option<(ResourceState, ResourceState)> {
+    let before = barrier_access_to_buffer_state(barrier.access_before);
+    let after = barrier_access_to_buffer_state(barrier.access_after);
+    let writes =
+        barrier.access_before & barrier.access_after & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS != 0
+            || (before == ResourceState::UnorderedAccess
+                && after == ResourceState::UnorderedAccess);
+    (before != after || writes).then_some((before, after))
+}
 
 nyxia_guest_fn! {
 /// Xbox-origin `ID3D12GraphicsCommandList::Write32BitValueBottomOfPipeX` handler (slot 71).
@@ -311,6 +324,10 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
                         return E_INVALIDARG;
                     };
                     if bs.iter().any(|bb| {
+                        // One that changes nothing must not end a pass or pin the list's epoch.
+                        if buffer_barrier_states(bb).is_none() {
+                            return false;
+                        }
                         // SAFETY: `from_raw` validates live object or returns `None`.
                         unsafe { ID3D12Resource::from_raw(bb.p_resource) }
                             .is_some_and(|r| r.state.inner.has_dynamic_import())
@@ -468,16 +485,9 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
                         let Some(Ok(resolved)) = res.state.inner.try_buffer_handle_fast() else {
                             continue;
                         };
-                        let before = barrier_access_to_buffer_state(bb.access_before);
-                        let after = barrier_access_to_buffer_state(bb.access_after);
-                        let is_uav_barrier = (bb.access_before & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
-                            != 0
-                            && bb.access_after & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS != 0)
-                            || (before == ResourceState::UnorderedAccess
-                                && after == ResourceState::UnorderedAccess);
-                        if before == after && !is_uav_barrier {
+                        let Some((before, after)) = buffer_barrier_states(bb) else {
                             continue;
-                        }
+                        };
                         queue.push_buffer_with_shadow(shadow_arena, resolved.buf_id, before, after);
                     }
                 }
@@ -755,16 +765,9 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
                     let Some(buf_res) = res.state.inner.try_buffer_handle_fast() else {
                         continue;
                     };
-                    let before = barrier_access_to_buffer_state(bb.access_before);
-                    let after = barrier_access_to_buffer_state(bb.access_after);
-                    let is_uav_barrier = (bb.access_before & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
-                        != 0
-                        && bb.access_after & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS != 0)
-                        || (before == ResourceState::UnorderedAccess
-                            && after == ResourceState::UnorderedAccess);
-                    if before == after && !is_uav_barrier {
+                    let Some((before, after)) = buffer_barrier_states(bb) else {
                         continue;
-                    }
+                    };
                     let buf_id = match buf_res {
                         Ok(resolved) => resolved.buf_id,
                         Err(()) => {

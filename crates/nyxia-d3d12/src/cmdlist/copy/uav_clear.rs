@@ -26,6 +26,7 @@ use std::sync::Arc;
 use super::super::barriers::{
     mark_dual_plane_dirty, sync_dual_plane_depth_to_storage, transition_dual_backing_range,
 };
+use super::super::epoch_pin::give_back_fresh_epoch;
 use super::super::recording::ReplayOp;
 use super::super::roots::ffi_array;
 use super::super::{ID3D12GraphicsCommandList, is_active_cmdlist};
@@ -147,6 +148,7 @@ unsafe fn record_clear_uav(
 
     match (uav_slot, res.state.inner.handle) {
         (UavSlot::Buffer(bv), ResourceHandle::Buffer(_)) => {
+            let fresh = rec.recording_epoch.is_none();
             rec.ensure_recording_epoch();
             let resolved = match res.state.inner.try_buffer_handle_fast() {
                 Some(Ok(h)) => h,
@@ -158,7 +160,7 @@ unsafe fn record_clear_uav(
                                 res.state.inner.resolve_buffer_handle(op),
                                 BufferHandleResolution::Ready(_)
                             ) {
-                                return;
+                                break;
                             }
                             let mut again = obj
                                 .state
@@ -173,6 +175,7 @@ unsafe fn record_clear_uav(
                                 break 'found (again, h);
                             }
                         }
+                        give_back_fresh_epoch(obj, fresh);
                         return;
                     };
                     rec = again;

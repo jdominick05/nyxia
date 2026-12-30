@@ -32,7 +32,7 @@ use gantry_host_api::{
 
 use super::{
     cmd_copy_buffer_region, cmd_resource_barrier, cmd_set_compute_root_signature,
-    cmd_set_pipeline_state,
+    cmd_set_pipeline_state, xbox_cmdlist_ext_slot_146,
 };
 use crate::cmdlist::indirect::cmd_execute_indirect;
 use crate::cmdlist::new_xbox_command_list_with_uma_allocator_reaper_and_timeline;
@@ -43,6 +43,10 @@ use crate::command_signature::{
 use crate::device::{
     DeviceOrigin, ID3D12Device, create_device_with_callbacks_and_origin_and_rebar,
     dev_xbox_create_placed_resource_x,
+};
+use crate::enhanced_barriers::{
+    D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_UNION,
+    D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_TYPE_BUFFER, D3D12_BUFFER_BARRIER,
 };
 use crate::exports::{
     BackingAlias, BackingAliasResolver, GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation,
@@ -979,6 +983,14 @@ fn assert_unmapped_after_eviction_refuses_all_uses(kind: PlacedKind) {
         h.host.take_copies().is_empty(),
         "{kind:?}: CopyBufferRegion must not emit a copy after unmap"
     );
+    let holds_epoch = || {
+        let rec = h.cl.state.recording.lock().unwrap();
+        rec.recording_epoch.is_some()
+    };
+    assert!(
+        !holds_epoch(),
+        "{kind:?}: a refused copy on an empty list must not hold up later mappings"
+    );
 
     // 3. ExecuteIndirect (compute dispatch) must refuse without touching destroyed `old_buf_id`.
     h.indirect_dispatch_from_placed(&res);
@@ -1213,6 +1225,41 @@ fn placed_unaligned_static_physical_unmapped_and_remapped_after_eviction() {
 fn placed_evictable_direct_import_unmapped_and_remapped_after_eviction() {
     assert_unmapped_after_eviction_refuses_all_uses(PlacedKind::EvictableDirectImport);
     assert_remapped_after_eviction_reacquires_for_all_uses(PlacedKind::EvictableDirectImport);
+}
+
+#[test]
+fn an_enhanced_barrier_that_changes_nothing_pins_no_epoch() {
+    let h = EvictHarness::new();
+    let (res, ..) = h.create_placed(PlacedKind::ExistingPhysicalSlab);
+    let barrier = D3D12_BUFFER_BARRIER {
+        sync_before: D3D12_BARRIER_SYNC_ALL,
+        sync_after: D3D12_BARRIER_SYNC_ALL,
+        access_before: D3D12_BARRIER_ACCESS_COMMON,
+        access_after: D3D12_BARRIER_ACCESS_COMMON,
+        p_resource: res.as_void_ptr(),
+        offset: 0,
+        size: u64::MAX,
+    };
+    let group = D3D12_BARRIER_GROUP {
+        ty: D3D12_BARRIER_TYPE_BUFFER,
+        num_barriers: 1,
+        u: D3D12_BARRIER_GROUP_UNION {
+            p_buffer_barriers: &barrier,
+        },
+    };
+    // SAFETY: Valid live command list, and one group with one barrier on a live resource.
+    let hr = unsafe {
+        xbox_cmdlist_ext_slot_146(
+            h.cl.as_void_ptr(),
+            1,
+            std::ptr::from_ref(&group) as usize,
+            0,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    assert!(h.host.take_barriers().is_empty());
+    let rec = h.cl.state.recording.lock().unwrap();
+    assert!(rec.recording_epoch.is_none());
 }
 
 #[test]
