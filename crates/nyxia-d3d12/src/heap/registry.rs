@@ -15,6 +15,7 @@ use gantry_host_api::descriptor::{
 };
 use gantry_host_api::resource::Format;
 use gantry_host_api::{DescriptorHeapId, HostGpu, TextureViewId};
+use rustc_hash::FxBuildHasher;
 
 use crate::exports::{GuestMemoryPinner, VirtualAllocationQueryCallback};
 use crate::resource::{
@@ -29,6 +30,7 @@ use crate::types::{
 };
 
 use super::RecentSet;
+use super::address_index::HeapTable;
 use super::commit::commit;
 use super::encoding::{
     DESCRIPTOR_HANDLE_INCREMENT, MAX_XBOX_DESC_TOKENS, decode_xbox_desc_token,
@@ -122,11 +124,27 @@ impl DescriptorKey {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct DescriptorTokenKey {
+pub(super) struct DescriptorTokenKey {
     heap_type: u32,
     desc: DescriptorKey,
     uav_subresource: Option<UavTextureSubresource>,
     buffer_view_meta: Option<BufferViewMeta>,
+}
+
+impl DescriptorTokenKey {
+    pub(super) fn from_parts(
+        heap_type: u32,
+        desc: Descriptor,
+        uav_subresource: Option<UavTextureSubresource>,
+        buffer_view_meta: Option<BufferViewMeta>,
+    ) -> Option<Self> {
+        Some(Self {
+            heap_type,
+            desc: DescriptorKey::from_descriptor(desc)?,
+            uav_subresource,
+            buffer_view_meta: buffer_view_meta.map(BufferViewMeta::normalized_for_token),
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -162,10 +180,12 @@ fn allocate_registry_generation() -> u32 {
 pub(super) struct DescriptorTokenTable {
     generation: u32,
     records: Vec<Option<DescriptorTokenRecord>>,
-    dedup: HashMap<DescriptorTokenKey, u32>,
+    /// Keys are host-assigned view IDs and bounded local descriptor structs (never remote
+    /// untrusted input), so `FxBuildHasher` avoids SipHash overhead on every lookup/insert.
+    dedup: HashMap<DescriptorTokenKey, u32, FxBuildHasher>,
     /// Sparse reverse index mapping each live texture view ID to its interned token IDs,
     /// eliminating full-table scans during eviction/reap invalidation (`#1087`).
-    view_to_tokens: HashMap<TextureViewId, Vec<u32>>,
+    view_to_tokens: HashMap<TextureViewId, Vec<u32>, FxBuildHasher>,
     /// Entries the table may hold, and the views it had no room for.
     limit: usize,
     refused: u64,
@@ -194,28 +214,30 @@ impl DescriptorTokenTable {
         Self {
             generation: allocate_registry_generation(),
             records: Vec::new(),
-            dedup: HashMap::new(),
-            view_to_tokens: HashMap::new(),
+            dedup: HashMap::with_hasher(FxBuildHasher),
+            view_to_tokens: HashMap::with_hasher(FxBuildHasher),
             limit: MAX_XBOX_DESC_TOKENS,
             refused: 0,
             buffer_rows: 0,
         }
     }
 
-    fn intern(
+    /// Look up an already-interned token under the shared read lock.
+    ///
+    /// `dedup` holds only live records (invalidated records are removed from `dedup` under the
+    /// same `tokens.write()` lock that clears `records[id - 1]` to `None`), and `generation` is
+    /// immutable for the lifetime of the table.
+    pub(super) fn lookup(&self, key: &DescriptorTokenKey) -> Option<(u32, u32)> {
+        self.dedup
+            .get(key)
+            .map(|&token_id| (token_id, self.generation))
+    }
+
+    pub(super) fn intern_key(
         &mut self,
-        heap_type: u32,
+        key: DescriptorTokenKey,
         desc: Descriptor,
-        uav_subresource: Option<UavTextureSubresource>,
-        buffer_view_meta: Option<BufferViewMeta>,
     ) -> Option<(u32, u32)> {
-        let normalized_meta = buffer_view_meta.map(BufferViewMeta::normalized_for_token);
-        let key = DescriptorTokenKey {
-            heap_type,
-            desc: DescriptorKey::from_descriptor(desc)?,
-            uav_subresource,
-            buffer_view_meta: normalized_meta,
-        };
         if let Some(&token_id) = self.dedup.get(&key) {
             return Some((token_id, self.generation));
         }
@@ -226,10 +248,10 @@ impl DescriptorTokenTable {
         let token_id = u32::try_from(self.records.len() + 1).ok()?;
         self.records.push(Some(DescriptorTokenRecord {
             generation: self.generation,
-            heap_type,
+            heap_type: key.heap_type,
             desc,
-            uav_subresource,
-            buffer_view_meta: normalized_meta,
+            uav_subresource: key.uav_subresource,
+            buffer_view_meta: key.buffer_view_meta,
         }));
         self.dedup.insert(key, token_id);
         self.buffer_rows += u64::from(matches!(desc, Descriptor::Buffer(_)));
@@ -303,11 +325,13 @@ pub(crate) enum RegistryInsertError {
     IdExhausted,
 }
 
-fn ranges_overlap(a_base: usize, a_len: usize, b_base: usize, b_len: usize) -> bool {
-    let (Some(a_end), Some(b_end)) = (a_base.checked_add(a_len), b_base.checked_add(b_len)) else {
-        return true;
-    };
-    a_base < b_end && b_base < a_end
+#[cfg(test)]
+#[derive(Default)]
+struct DescriptorWriteTestCounters {
+    token_exclusive_locks: AtomicU64,
+    token_shared_hits: AtomicU64,
+    copied_slots: AtomicU64,
+    copied_runs: AtomicU64,
 }
 
 /// A resolved CPU descriptor handle pointing at a live heap slot.
@@ -330,12 +354,12 @@ pub struct ResolvedCpuDescriptor {
 pub struct DescriptorRegistry {
     pub(super) next_id: AtomicU32,
     scrub_gate: RwLock<()>,
-    pub(super) heaps: RwLock<HashMap<u32, Arc<HeapEntry>>>,
+    pub(super) heaps: RwLock<HeapTable>,
     pub(super) all_cbv_srv_uav_heaps: Mutex<Vec<Weak<HeapEntry>>>,
     /// Texture views evicted/retired and awaiting reap-time host destruction (`#1089`).
     /// Prevents post-eviction `CopyDescriptors`, `sync_heap_range`, token interning, and late
     /// descriptor writes from resurrecting retired views before `destroy_texture_view` completes.
-    retired_texture_views: RwLock<HashSet<TextureViewId>>,
+    pub(super) retired_texture_views: RwLock<HashSet<TextureViewId>>,
     /// Token IDs that idle eviction invalidated lately, to count the ones the guest uses again.
     idle_retired: Mutex<RecentSet<u32>>,
     idle_token_reuses: AtomicU64,
@@ -343,12 +367,14 @@ pub struct DescriptorRegistry {
     /// The table's generation, and the formats view tokens number.
     view_generation: u32,
     view_formats: RwLock<Vec<Format>>,
-    placed_range_query: RwLock<Option<VirtualAllocationQueryCallback>>,
-    memory_pinner: RwLock<Option<Arc<dyn GuestMemoryPinner>>>,
+    pub(super) placed_range_query: RwLock<Option<VirtualAllocationQueryCallback>>,
+    pub(super) memory_pinner: RwLock<Option<Arc<dyn GuestMemoryPinner>>>,
     /// What the command lists of this device bind for a null root view.
     pub(crate) null_root_pages: crate::cmdlist::null_view::NullRootPages,
     /// Threads that large slot scans are split over.
     scan_pool: UploadPreparePool,
+    #[cfg(test)]
+    test_counters: DescriptorWriteTestCounters,
 }
 
 impl Default for DescriptorRegistry {
@@ -549,7 +575,7 @@ impl DescriptorRegistry {
         Self {
             next_id: AtomicU32::new(1),
             scrub_gate: RwLock::new(()),
-            heaps: RwLock::new(HashMap::new()),
+            heaps: RwLock::new(HeapTable::new()),
             all_cbv_srv_uav_heaps: Mutex::new(Vec::new()),
             retired_texture_views: RwLock::new(HashSet::new()),
             idle_retired: Mutex::new(RecentSet::default()),
@@ -561,7 +587,84 @@ impl DescriptorRegistry {
             memory_pinner: RwLock::new(None),
             null_root_pages: Default::default(),
             scan_pool: new_scan_pool(),
+            #[cfg(test)]
+            test_counters: DescriptorWriteTestCounters::default(),
         }
+    }
+
+    /// Acquire the exclusive `tokens` write lock and count it in per-frame telemetry.
+    pub(super) fn lock_tokens_write(
+        &self,
+    ) -> std::sync::RwLockWriteGuard<'_, DescriptorTokenTable> {
+        crate::frame_cost::add_descriptor_token_exclusive_lock();
+        #[cfg(test)]
+        self.test_counters
+            .token_exclusive_locks
+            .fetch_add(1, Ordering::Relaxed);
+        self.tokens.write().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Count descriptor token lookups satisfied under the shared read lock.
+    pub(super) fn record_token_shared_hits(&self, hits: u64) {
+        crate::frame_cost::add_descriptor_token_shared_hits(hits);
+        #[cfg(test)]
+        if hits > 0 {
+            self.test_counters
+                .token_shared_hits
+                .fetch_add(hits, Ordering::Relaxed);
+        }
+    }
+
+    /// Count host-backed `CopyDescriptors*` copied slots and contiguous destination runs.
+    pub(crate) fn record_copied_run_stats(&self, slots: u64, runs: u64) {
+        crate::frame_cost::add_descriptor_copy(slots, runs);
+        #[cfg(test)]
+        {
+            if slots > 0 {
+                self.test_counters
+                    .copied_slots
+                    .fetch_add(slots, Ordering::Relaxed);
+            }
+            if runs > 0 {
+                self.test_counters
+                    .copied_runs
+                    .fetch_add(runs, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Per-registry `(token_exclusive_locks, token_shared_hits, copied_slots, copied_runs)` for
+    /// tests that must not depend on process-global `frame_cost` counters.
+    #[cfg(test)]
+    pub(crate) fn write_test_counters(&self) -> (u64, u64, u64, u64) {
+        (
+            self.test_counters
+                .token_exclusive_locks
+                .load(Ordering::Relaxed),
+            self.test_counters.token_shared_hits.load(Ordering::Relaxed),
+            self.test_counters.copied_slots.load(Ordering::Relaxed),
+            self.test_counters.copied_runs.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Encode a `CBV_SRV_UAV` buffer view directly into a 32-byte inline view token when it fits,
+    /// avoiding any `tokens` table lock or row allocation.
+    pub(super) fn try_encode_buffer_view_token(
+        &self,
+        heap_type: u32,
+        desc: Descriptor,
+        uav_subresource: Option<UavTextureSubresource>,
+        buffer_view_meta: Option<BufferViewMeta>,
+    ) -> Option<[u64; 4]> {
+        let Descriptor::Buffer(view) = desc else {
+            return None;
+        };
+        if heap_type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || uav_subresource.is_some() {
+            return None;
+        }
+        let format = self.view_format_number(view.format)?;
+        let meta = buffer_view_meta.map(BufferViewMeta::normalized_for_token);
+        view_token::encode(self.view_generation, format, &view, meta.as_ref())
     }
 
     /// Return `true` if `view` has been retired pending deferred destruction (`#1089`).
@@ -666,6 +769,8 @@ impl DescriptorRegistry {
     /// Intern an immutable Xbox CPU descriptor token carrying optional sparse [`BufferViewMeta`].
     ///
     /// Refuses to intern tokens for any [`TextureViewId`] currently marked retired (`#1089`).
+    /// Looks up existing table tokens under the shared `tokens.read()` lock first and upgrades
+    /// to `tokens.write()` only on a miss (rechecking `dedup` under the write lock).
     pub(crate) fn intern_xbox_token_with_meta(
         &self,
         heap_type: u32,
@@ -673,18 +778,13 @@ impl DescriptorRegistry {
         uav_subresource: Option<UavTextureSubresource>,
         buffer_view_meta: Option<BufferViewMeta>,
     ) -> Option<[u64; 4]> {
-        if let Descriptor::Buffer(view) = desc
-            && heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
-            && uav_subresource.is_none()
-            && let Some(format) = self.view_format_number(view.format)
+        if let Some(words) =
+            self.try_encode_buffer_view_token(heap_type, desc, uav_subresource, buffer_view_meta)
         {
-            let meta = buffer_view_meta.map(BufferViewMeta::normalized_for_token);
-            if let Some(words) =
-                view_token::encode(self.view_generation, format, &view, meta.as_ref())
-            {
-                return Some(words);
-            }
+            return Some(words);
         }
+        let key =
+            DescriptorTokenKey::from_parts(heap_type, desc, uav_subresource, buffer_view_meta)?;
         // Preserve strict lock order: `retired_texture_views` -> `tokens`.
         let retired_guard = descriptor_texture_view_id(desc).map(|view| {
             let guard = self
@@ -698,9 +798,15 @@ impl DescriptorRegistry {
         {
             return None;
         }
-        let mut table = self.tokens.write().unwrap_or_else(|p| p.into_inner());
-        let (token_id, generation) =
-            table.intern(heap_type, desc, uav_subresource, buffer_view_meta)?;
+        {
+            let table = self.tokens.read().unwrap_or_else(|p| p.into_inner());
+            if let Some((token_id, generation)) = table.lookup(&key) {
+                self.record_token_shared_hits(1);
+                return Some(encode_xbox_desc_token(token_id, generation));
+            }
+        }
+        let mut table = self.lock_tokens_write();
+        let (token_id, generation) = table.intern_key(key, desc)?;
         Some(encode_xbox_desc_token(token_id, generation))
     }
 
@@ -788,47 +894,12 @@ impl DescriptorRegistry {
         wrote
     }
 
-    /// Mirror a single descriptor write's opaque 32-byte Xbox token into `entry` slot `slot`.
-    ///
-    /// If token interning fails (e.g., table cap or unsupported variant), zeroes the CPU slot and
-    /// `last_synced` entry wherever the backing is writable so no stale prior token can be copied.
-    #[allow(dead_code)]
-    pub(crate) fn record_xbox_slot_token(
-        &self,
-        entry: &HeapEntry,
-        slot: u32,
-        desc: Descriptor,
-        uav_subresource: Option<UavTextureSubresource>,
-    ) {
-        self.record_xbox_slot_token_with_meta(entry, slot, desc, uav_subresource, None);
-    }
-
-    /// Mirror a single descriptor write's opaque 32-byte Xbox token (carrying optional sparse
-    /// [`BufferViewMeta`]) into `entry` slot `slot`.
-    pub(crate) fn record_xbox_slot_token_with_meta(
-        &self,
-        entry: &HeapEntry,
-        slot: u32,
-        desc: Descriptor,
-        uav_subresource: Option<UavTextureSubresource>,
-        buffer_view_meta: Option<BufferViewMeta>,
-    ) {
-        let words = self
-            .intern_xbox_token_with_meta(entry.desc.ty, desc, uav_subresource, buffer_view_meta)
-            .unwrap_or([0; 4]);
-        let _ = self.write_xbox_slot_token(entry, slot, words);
-    }
-
     /// Return the numeric heap ID of `entry` if registered (pointer-identity check).
     fn find_heap_id(&self, entry: &HeapEntry) -> u32 {
-        let target = entry as *const HeapEntry;
-        let heaps = self.heaps.read().unwrap_or_else(|p| p.into_inner());
-        for (&id, candidate) in heaps.iter() {
-            if Arc::as_ptr(candidate) == target {
-                return id;
-            }
-        }
-        0
+        self.heaps
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .find_heap_id(entry)
     }
 
     /// Scan a slice of readable, 32-byte-aligned `[AtomicU64; 4]` slots in `[start_slot..end_slot)`
@@ -1062,7 +1133,7 @@ impl DescriptorRegistry {
             .write()
             .unwrap_or_else(|p| p.into_inner())
             .extend(dead.iter().copied());
-        let mut table = self.tokens.write().unwrap_or_else(|p| p.into_inner());
+        let mut table = self.lock_tokens_write();
         let ids: Vec<u32> = dead
             .iter()
             .filter_map(|view| table.view_to_tokens.get(view))
@@ -1494,7 +1565,7 @@ impl DescriptorRegistry {
             retired.extend(dead_views.iter().copied());
         }
         let invalidated = {
-            let mut table = self.tokens.write().unwrap_or_else(|p| p.into_inner());
+            let mut table = self.lock_tokens_write();
             table.invalidate_texture_views(dead_views)
         };
         for entry in snapshot {
@@ -1563,7 +1634,7 @@ impl DescriptorRegistry {
         let _scrub_guard = self.scrub_gate.write().unwrap_or_else(|p| p.into_inner());
         let snapshot = self.snapshot_cbv_srv_uav_heaps();
         {
-            let mut table = self.tokens.write().unwrap_or_else(|p| p.into_inner());
+            let mut table = self.lock_tokens_write();
             table.invalidate_texture_views(dead_views);
         }
         let Some(null_desc) = null_descriptor_for_heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
@@ -1680,15 +1751,7 @@ impl DescriptorRegistry {
             return false;
         }
         let heaps = self.heaps.read().unwrap_or_else(|p| p.into_inner());
-        for entry in heaps.values() {
-            let Some((entry_base, entry_len)) = entry.cpu_range() else {
-                return false;
-            };
-            if ranges_overlap(base, byte_len, entry_base, entry_len) {
-                return false;
-            }
-        }
-        true
+        !heaps.overlaps(base, byte_len)
     }
 
     /// Authoritatively register a new heap and return its numeric ID.
@@ -1704,13 +1767,8 @@ impl DescriptorRegistry {
             return Err(RegistryInsertError::RangeConflict);
         }
         let mut heaps = self.heaps.write().unwrap_or_else(|p| p.into_inner());
-        for existing in heaps.values() {
-            let Some((existing_base, existing_len)) = existing.cpu_range() else {
-                return Err(RegistryInsertError::RangeConflict);
-            };
-            if ranges_overlap(base, byte_len, existing_base, existing_len) {
-                return Err(RegistryInsertError::RangeConflict);
-            }
+        if heaps.overlaps(base, byte_len) {
+            return Err(RegistryInsertError::RangeConflict);
         }
         let mut cur = self.next_id.load(Ordering::Relaxed);
         let id = loop {
@@ -1735,7 +1793,7 @@ impl DescriptorRegistry {
             all_heaps.retain(|weak| weak.strong_count() > 0);
             all_heaps.push(Arc::downgrade(&entry));
         }
-        heaps.insert(id, entry);
+        heaps.insert(id, base, byte_len, entry);
         Ok(id)
     }
 
@@ -1777,7 +1835,7 @@ impl DescriptorRegistry {
         self.heaps
             .read()
             .unwrap_or_else(|p| p.into_inner())
-            .get(&id)
+            .get(id)
             .cloned()
     }
 
@@ -1799,28 +1857,10 @@ impl DescriptorRegistry {
         if ptr == 0 {
             return None;
         }
-        let heaps = self.heaps.read().unwrap_or_else(|p| p.into_inner());
-        for (&heap_id, entry) in heaps.iter() {
-            let Some((base, byte_len)) = entry.cpu_range() else {
-                continue;
-            };
-            let Some(offset) = ptr.checked_sub(base) else {
-                continue;
-            };
-            if offset >= byte_len || !offset.is_multiple_of(DESCRIPTOR_HANDLE_INCREMENT) {
-                continue;
-            }
-            let slot = offset / DESCRIPTOR_HANDLE_INCREMENT;
-            if slot >= entry.desc.num_descriptors as usize {
-                continue;
-            }
-            return Some(ResolvedCpuDescriptor {
-                heap_id,
-                slot: slot as u32,
-                entry: Arc::clone(entry),
-            });
-        }
-        None
+        self.heaps
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .resolve_cpu_handle(ptr)
     }
 
     /// Resolve a live `ID3D12DescriptorHeap` COM pointer to its heap entry.
@@ -1844,7 +1884,7 @@ impl DescriptorRegistry {
         self.heaps
             .write()
             .unwrap_or_else(|p| p.into_inner())
-            .remove(&id);
+            .remove(id);
     }
 }
 
