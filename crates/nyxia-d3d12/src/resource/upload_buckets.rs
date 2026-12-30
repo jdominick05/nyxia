@@ -1087,6 +1087,18 @@ impl UploadBuckets {
                 *dead_pruned += 1;
                 continue;
             };
+            // Nothing is sent to a texture no descriptor refers to. It passes its turn, and counts
+            // as one so that a submission does not walk the whole list.
+            let entry = match entry {
+                DeferredXboxEntry::Inline(backing, host) if !backing.is_referred() => {
+                    deferred_drops.push(DeferredDrop::Backing(backing));
+                    deferred_drops.push(DeferredDrop::Host(host));
+                    self.rotate_head_to_tail(bucket);
+                    admitted += 1;
+                    continue;
+                }
+                entry => entry,
+            };
             let entry_bytes = entry.pending_scan_bytes();
             if entry_bytes > *remaining_budget {
                 if *oversized_admitted || *remaining_budget < pending_budget {

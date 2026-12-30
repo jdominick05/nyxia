@@ -16,7 +16,7 @@ use super::upload_buckets::{
     UploadBuckets, UploadWalkStats, classify_inline, classify_placed,
 };
 use super::upload_pool::UploadPreparePool;
-use super::upload_watch::{Sends, Turns};
+use super::upload_watch::WatchList;
 use super::xbox_texture::{
     BATCH_STAGING_CHUNK_BYTES, PreparedTextureUpload, TextureUploadBatch, XboxTextureGuestBacking,
     XboxTextureStagingReaper,
@@ -1018,9 +1018,7 @@ pub struct UploadTracker {
     /// reference decides between comparing now and queueing.
     recheck_order: Mutex<()>,
     /// The textures compared with what was sent of them, turn by turn.
-    watched: Mutex<Turns<Weak<XboxTextureGuestBacking>>>,
-    /// Those of them that joined or were sent since the last pass.
-    sends: Sends,
+    watched: WatchList,
     /// New inline textures whose content the next batch reads and uploads.
     first_uploads: Mutex<FirstUploads>,
     /// Stops the next queueing between the mark and the list until the test lets it go.
@@ -1061,8 +1059,7 @@ impl UploadTracker {
             submission_window: AtomicU64::new(0),
             rechecks: Mutex::default(),
             recheck_order: Mutex::default(),
-            watched: Mutex::default(),
-            sends: Sends::default(),
+            watched: WatchList::default(),
             first_uploads: Mutex::default(),
             #[cfg(test)]
             first_upload_gap: Mutex::default(),
@@ -1114,8 +1111,7 @@ impl UploadTracker {
             submission_window: AtomicU64::new(0),
             rechecks: Mutex::default(),
             recheck_order: Mutex::default(),
-            watched: Mutex::default(),
-            sends: Sends::default(),
+            watched: WatchList::default(),
             first_uploads: Mutex::default(),
             #[cfg(test)]
             first_upload_gap: Mutex::default(),
@@ -1471,54 +1467,38 @@ impl UploadTracker {
 
     /// Have `backing` compared again in turn from now on, if it is one that waits for levels.
     fn watch(&self, backing: &Arc<XboxTextureGuestBacking>) {
-        backing.start_watch(&self.sends);
+        backing.start_watch(&self.watched);
     }
 
     /// Move every watched texture to the long queue, as if its last send were long ago.
     #[cfg(test)]
     pub(crate) fn expire_turns(&self) {
-        self.watched
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .expire_all();
+        self.watched.expire_all();
     }
 
     /// How many textures wait in the short queue and in the long one.
     #[cfg(test)]
     pub(crate) fn turn_queues(&self) -> (usize, usize) {
-        self.watched
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .lengths()
+        self.watched.lengths()
     }
 
     /// List the watched textures whose turn finds something new.
     fn take_turns(&self) {
-        // A pass another queue is making does for this one.
-        let Ok(mut watched) = self.watched.try_lock() else {
-            return;
-        };
         let _cost = crate::frame_cost::scope(crate::frame_cost::Category::TexturePinScan);
-        let now = Instant::now();
-        let sent = std::mem::take(&mut *self.sends.lock().unwrap_or_else(|p| p.into_inner()));
-        for (texture, state) in sent {
-            watched.add(texture, state, now);
-        }
         let mut changed = Vec::new();
-        watched.pass(now, |weak| {
+        self.watched.pass(Instant::now(), |weak| {
             let backing = weak.upgrade()?;
             if backing.first_upload_queued() || backing.first_upload_running() {
                 return Some((0, false));
             }
-            let sent = backing.take_send();
             let (bytes, found) = backing.compare_with_sent()?;
             if found {
                 changed.push(backing);
             }
-            Some((bytes, found || sent))
+            Some((bytes, found))
         });
-        drop(watched);
         for backing in changed {
+            XboxTextureGuestBacking::count_turn_send();
             // The caller flushes the list next.
             let _ = self.list_upload(Self::late_upload(&backing));
         }
@@ -1765,8 +1745,9 @@ impl UploadTracker {
         }
         // First the comparisons put off, which may add to the list.
         self.run_rechecks();
-        self.take_turns();
         if let Some(host) = tracker_host.as_ref() {
+            // Only with a host to flush the list they add to.
+            self.take_turns();
             self.flush_first_uploads(host);
         }
 

@@ -3,14 +3,19 @@
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use gantry_host_api::HostGpu;
+use gantry_host_api::descriptor::BufferView;
 use gantry_host_api::mock::MockHost;
+use gantry_host_api::resource::{TextureAspect, TextureViewDesc, TextureViewDimension};
 
-use super::super::resources::resolve_or_create_xbox_texture;
+use super::super::descriptors::write_shader_descriptor;
+use super::super::resources::{IDLE_AGE, resolve_or_create_xbox_texture};
 use super::*;
 use crate::com::IID_ID3D12RESOURCE;
 use crate::exports::{GuestVirtualAllocation, VirtualAllocationQueryCallback};
+use crate::heap::new_test_heap_entry;
 use crate::resource::{
     ID3D12Resource, XboxTextureGuestBacking, XboxTextureLayout, compute_xbox_texture_layout,
 };
@@ -90,6 +95,8 @@ fn device(host: Arc<dyn HostGpu>, guest: &Guest) -> ComPtr<ID3D12Device> {
 }
 
 struct Placed {
+    // Before the device, which it is released ahead of.
+    _resource: ComPtr<ID3D12Resource>,
     dev: ComPtr<ID3D12Device>,
     mock: Arc<MockHost>,
     backing: Arc<XboxTextureGuestBacking>,
@@ -121,7 +128,7 @@ fn place(guest: &Guest) -> Placed {
         )
     };
     assert_eq!(hr, S_OK);
-    let resource = unsafe { ID3D12Resource::from_raw(out) }.expect("resource");
+    let resource = unsafe { ComPtr::from_raw_owned(out.cast::<ID3D12Resource>()) };
     let backing = Arc::clone(
         resource
             .state
@@ -130,7 +137,12 @@ fn place(guest: &Guest) -> Placed {
             .as_ref()
             .expect("backed"),
     );
-    Placed { dev, mock, backing }
+    Placed {
+        _resource: resource,
+        dev,
+        mock,
+        backing,
+    }
 }
 
 impl Placed {
@@ -288,4 +300,128 @@ fn an_inline_texture_follows_both_ways() {
     guest.bytes[half_of_level_1()].fill(7);
     submit();
     assert!(backing.host_holds_level(1, &guest.bytes));
+}
+
+/// Two passes of the idle sweep, too close together to evict anything.
+fn sweep_twice(dev: &ComPtr<ID3D12Device>, host: &Arc<dyn HostGpu>) {
+    let start = Instant::now();
+    for seconds in [0, 5] {
+        dev.state.xbox_inline_textures.evict_idle_pass(
+            &**host,
+            &dev.state.upload_tracker,
+            start + Duration::from_secs(seconds),
+            IDLE_AGE,
+        );
+    }
+}
+
+#[test]
+fn an_inline_texture_no_descriptor_refers_to_is_left_alone_until_it_is_looked_up() {
+    let level_1 = layout().subresources[1].offset;
+    let guest = Guest::new(layout().total_size, level_1 + 1000);
+    let mock = Arc::new(MockHost::new());
+    let host = Arc::clone(&mock) as Arc<dyn HostGpu>;
+    let dev = device(Arc::clone(&host), &guest);
+    let resolve = || {
+        resolve_or_create_xbox_texture(
+            &dev.state,
+            &streamed_desc(),
+            guest.bytes.as_ptr() as u64,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            false,
+        )
+        .expect("inline texture")
+    };
+    resolve();
+    let backing = dev.state.xbox_inline_textures.only_backing();
+    let submit = || {
+        let before = mock.submissions();
+        dev.state.upload_tracker.flush_all_mapped().unwrap();
+        mock.submissions() - before
+    };
+    submit();
+    assert_eq!(backing.pending_subresources(), vec![0, 1]);
+    assert_eq!(dev.state.upload_tracker.turn_queues(), (1, 0));
+
+    sweep_twice(&dev, &host);
+    assert!(!backing.is_referred());
+    assert_eq!(dev.state.upload_tracker.turn_queues(), (0, 0));
+    guest.committed.store(layout().total_size, Ordering::SeqCst);
+    assert_eq!(
+        submit(),
+        0,
+        "neither its turn nor the waiting list sends it"
+    );
+    assert_eq!(backing.pending_subresources(), vec![0, 1]);
+
+    resolve();
+    assert!(backing.is_referred());
+    assert!(submit() > 0);
+    assert!(backing.host_holds_level(0, &guest.bytes));
+    assert!(backing.host_holds_level(1, &guest.bytes));
+    assert_eq!(dev.state.upload_tracker.turn_queues(), (1, 0));
+}
+
+#[test]
+fn a_slot_that_holds_its_view_again_brings_a_texture_back() {
+    let guest = Guest::new(layout().total_size, layout().total_size);
+    let mock = Arc::new(MockHost::new());
+    let host = Arc::clone(&mock) as Arc<dyn HostGpu>;
+    let dev = device(Arc::clone(&host), &guest);
+    let heap = new_test_heap_entry(&host, 4);
+    let _ = dev.state.descriptors.insert(Arc::clone(&heap)).unwrap();
+    let (entry, _, _) = resolve_or_create_xbox_texture(
+        &dev.state,
+        &streamed_desc(),
+        guest.bytes.as_ptr() as u64,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        false,
+    )
+    .expect("inline texture");
+    let view = host
+        .create_texture_view(&TextureViewDesc {
+            texture: entry.texture_id,
+            dimension: TextureViewDimension::D2,
+            format: gantry_host_api::resource::Format::R8G8B8A8Unorm,
+            aspect: TextureAspect::Color,
+            base_mip: 0,
+            mip_count: 1,
+            base_layer: 0,
+            layer_count: 1,
+        })
+        .unwrap();
+    dev.state
+        .xbox_inline_textures
+        .register_view(entry.texture_id, view);
+    let backing = dev.state.xbox_inline_textures.only_backing();
+    dev.state.upload_tracker.flush_all_mapped().unwrap();
+    let watched = || dev.state.upload_tracker.turn_queues() == (1, 0);
+    let write = |descriptor| {
+        assert!(write_shader_descriptor(&dev.state, &heap, 0, descriptor));
+    };
+
+    sweep_twice(&dev, &host);
+    assert!(!backing.is_referred() && !watched());
+
+    // Written back without any lookup, as a copy of the descriptor would be.
+    write(Descriptor::Texture(view));
+    sweep_twice(&dev, &host);
+    assert!(backing.is_referred() && watched());
+
+    write(Descriptor::Buffer(BufferView::raw(0, 0)));
+    sweep_twice(&dev, &host);
+    assert!(!backing.is_referred() && !watched());
+}
+
+#[test]
+fn a_turn_reads_a_mip_tail_once_and_nothing_of_what_was_given_back() {
+    let guest = Guest::new(layout().total_size, layout().total_size);
+    let placed = place(&guest);
+    placed.submit();
+    let read = || placed.backing.compare_with_sent().expect("watched");
+    assert_eq!(read(), (layout().total_size as u64, false));
+
+    let level_1 = layout().subresources[1].offset;
+    guest.committed.store(level_1, Ordering::SeqCst);
+    assert_eq!(read(), (level_1 as u64, false));
 }

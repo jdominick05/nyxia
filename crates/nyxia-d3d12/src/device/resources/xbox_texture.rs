@@ -169,6 +169,10 @@ impl InlineTextureCacheInner {
         let old_tick = item.last_used_tick;
         item.last_used_tick = new_tick;
         item.unbound_since = None;
+        // A descriptor is being made for it: it is compared and sent again from here on.
+        if let Some(backing) = &item.backing {
+            backing.set_referred(true);
+        }
         let out = (item.entry, item.backing.clone());
         self.lru.remove(&old_tick);
         self.lru.insert(new_tick, key);
@@ -592,6 +596,9 @@ impl InlineTextureCache {
         {
             entry.cached_views.push(view_id);
             entry.unbound_since = None;
+            if let Some(backing) = &entry.backing {
+                backing.set_referred(true);
+            }
             self.telemetry.record_view_registered_live();
             return;
         }

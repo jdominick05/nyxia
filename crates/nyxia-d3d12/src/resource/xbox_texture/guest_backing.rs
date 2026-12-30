@@ -177,6 +177,8 @@ pub(crate) struct XboxTextureGuestBacking {
     has_pending: AtomicBool,
     may_wait: AtomicBool,
     watch: OnceLock<super::super::upload_watch::Watch>,
+    /// No descriptor refers to the texture.
+    unreferred: AtomicBool,
     tracker_binding: OnceLock<Arc<TrackerBinding>>,
     destroyed: AtomicBool,
     /// Coordinates [`super::TextureUploadBatch`] recording/submission against
@@ -258,6 +260,7 @@ impl XboxTextureGuestBacking {
             has_pending: AtomicBool::new(false),
             may_wait: AtomicBool::new(false),
             watch: OnceLock::new(),
+            unreferred: AtomicBool::new(false),
             tracker_binding: OnceLock::new(),
             destroyed: AtomicBool::new(false),
             batch_gate: (Mutex::new(BatchGateState::default()), Condvar::new()),
@@ -1811,13 +1814,14 @@ impl XboxTextureGuestBacking {
                 return Ok(None);
             }
             let _cost = crate::frame_cost::scope(crate::frame_cost::Category::TexturePinScan);
+            let mut hashes = arriving::Hashes::default();
             st.pending_unpopulated
                 .iter()
                 .copied()
                 .filter(|&idx| {
                     idx < self.layout.subresources.len()
                         && self.subresource_has_nonzero(guest_bytes, idx)
-                        && self.holds_unsent(&st, idx, guest_bytes)
+                        && self.holds_unsent(&st, idx, guest_bytes, &mut hashes)
                 })
                 .collect()
         };
@@ -2198,13 +2202,14 @@ impl XboxTextureGuestBacking {
                 return Ok(0);
             }
             let _cost = crate::frame_cost::scope(crate::frame_cost::Category::TexturePinScan);
+            let mut hashes = arriving::Hashes::default();
             st.pending_unpopulated
                 .iter()
                 .copied()
                 .filter(|&idx| {
                     idx < self.layout.subresources.len()
                         && self.subresource_has_nonzero(guest_bytes, idx)
-                        && self.holds_unsent(&st, idx, guest_bytes)
+                        && self.holds_unsent(&st, idx, guest_bytes, &mut hashes)
                 })
                 .collect()
         };

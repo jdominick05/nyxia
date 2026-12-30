@@ -74,30 +74,30 @@ impl XboxTextureGuestBacking {
             return true;
         }
         let capture_raw = self.needs_tiled_raw_baseline();
-        let (mut hashed, mut skipped, mut skipped_bytes) = (0u64, 0u64, 0u64);
+        let mut hashes = super::arriving::Hashes::default();
+        let (mut skipped, mut skipped_bytes) = (0u64, 0u64);
         for (i, sub) in subresources.iter().enumerate() {
+            if self.given_back(&st, i, readable_len) {
+                continue;
+            }
             if !capture_raw
                 && let Some(Some(uploaded)) = st.uploaded_hashes.get(i)
                 && let Some(range) = self.tiled_covering_byte_range(i, readable_len)
+                && hashes.of(guest_bytes, range) == uploaded.0
             {
-                hashed += range.len() as u64;
-                if blake3::hash(&guest_bytes[range]) == uploaded.0 {
-                    skipped += 1;
-                    skipped_bytes += sub.logical_size as u64;
-                    continue;
-                }
+                skipped += 1;
+                skipped_bytes += sub.logical_size as u64;
+                continue;
             }
-            if !self.given_back(&st, i, readable_len)
-                && self.subresource_has_nonzero(guest_bytes, i)
-            {
+            if self.subresource_has_nonzero(guest_bytes, i) {
                 // The upload hashes again and counts it.
                 return true;
             }
         }
         if let Some(telemetry) = self.telemetry.as_ref()
-            && hashed > 0
+            && hashes.bytes > 0
         {
-            telemetry.record_reupload_check(hashed, skipped, skipped_bytes);
+            telemetry.record_reupload_check(hashes.bytes, skipped, skipped_bytes);
         }
         false
     }

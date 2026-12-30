@@ -312,10 +312,21 @@ impl ResourceInner {
     /// Return the currently tracked subresource-0 layout/state for this texture resource.
     #[inline]
     pub(crate) fn current_texture_state(&self) -> GpuResourceState {
-        *self
+        let tracked = *self
             .tracked_texture_state
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(|p| p.into_inner());
+        // An upload made through the guest backing alone does not reach the resource.
+        if tracked == GpuResourceState::Undefined
+            && self
+                .xbox_texture_backing
+                .as_ref()
+                .and_then(|backing| backing.tracked_state(0))
+                == Some(GpuResourceState::Common)
+        {
+            return GpuResourceState::Common;
+        }
+        tracked
     }
 
     /// Update the tracked subresource-0 layout/state for this texture resource.
