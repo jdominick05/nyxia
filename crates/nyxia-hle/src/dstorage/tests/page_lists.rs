@@ -183,9 +183,9 @@ fn counts() -> DStoragePageListCounts {
 #[test]
 fn a_list_that_is_usable_at_submit_replaces_the_copy() {
     let _lock = lock_and_reset_telemetry_for_test();
+    let source = [1u8; LEN];
     let mut own = Cleanup::default();
     let [old, new] = own.pages();
-    let source = [1u8; LEN];
     let mut list = [old];
     let at = list.as_mut_ptr();
     let queue = own.queue();
@@ -228,11 +228,11 @@ fn a_list_that_cannot_be_read_leaves_the_copy() {
     let _lock = lock_and_reset_telemetry_for_test();
     let (ctx, temp_dir, file) = make_test_kernel_and_file("page-list-gone", b"x");
     let _kguard = KernelContext::enter(&ctx);
+    let source = [3u8; LEN];
     let mut own = Cleanup::default();
     own.file(file);
     own.dir(temp_dir);
     let [page] = own.pages();
-    let source = [3u8; LEN];
     let array = ctx.virtual_alloc(0, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     assert_ne!(array, 0);
     let at = array as *mut usize;
@@ -252,9 +252,9 @@ fn a_list_that_cannot_be_read_leaves_the_copy() {
 #[test]
 fn a_list_reused_after_submit_gives_each_request_its_own_pages() {
     let _lock = lock_and_reset_telemetry_for_test();
+    let (first, second) = ([4u8; LEN], [5u8; LEN]);
     let mut own = Cleanup::default();
     let [a, b] = own.pages();
-    let (first, second) = ([4u8; LEN], [5u8; LEN]);
     let mut list = [a];
     let at = list.as_mut_ptr();
     let queue = own.queue();
@@ -273,9 +273,9 @@ fn a_list_reused_after_submit_gives_each_request_its_own_pages() {
 #[test]
 fn a_list_refilled_before_submit_gives_each_request_its_own_pages() {
     let _lock = lock_and_reset_telemetry_for_test();
+    let sources = [[6u8; LEN], [7u8; LEN], [8u8; LEN]];
     let mut own = Cleanup::default();
     let [a, b, c] = own.pages();
-    let sources = [[6u8; LEN], [7u8; LEN], [8u8; LEN]];
     let mut list = [0usize];
     let at = list.as_mut_ptr();
     let queue = own.queue();
@@ -301,11 +301,11 @@ fn a_change_between_submit_and_the_write_is_not_followed() {
     let _lock = lock_and_reset_telemetry_for_test();
     let (ctx, temp_dir, file) = make_test_kernel_and_file("page-list-late", b"x");
     let _kguard = KernelContext::enter(&ctx);
+    let source = [9u8; LEN];
     let mut own = Cleanup::default();
     own.file(file);
     own.dir(temp_dir);
     let [taken, late] = own.pages();
-    let source = [9u8; LEN];
     let array = ctx.virtual_alloc(0, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     assert_ne!(array, 0);
     set(array as *mut usize, 0, taken);
@@ -381,9 +381,9 @@ fn a_refill_after_an_equal_list_counts_for_both() {
 #[test]
 fn a_refilled_list_does_not_replace_a_copy_that_cannot_be_used() {
     let _lock = lock_and_reset_telemetry_for_test();
+    let (first, second) = ([1u8; 2 * LEN], [2u8; LEN]);
     let mut own = Cleanup::default();
     let [page] = own.pages();
-    let (first, second) = ([1u8; 2 * LEN], [2u8; LEN]);
     let mut list = [0usize];
     let at = list.as_mut_ptr();
     let queue = own.queue();
@@ -417,11 +417,11 @@ fn a_list_freed_before_submit_leaves_the_copy() {
     let _lock = lock_and_reset_telemetry_for_test();
     let (ctx, temp_dir, file) = make_test_kernel_and_file("page-list-freed", b"x");
     let _kguard = KernelContext::enter(&ctx);
+    let source = [3u8; LEN];
     let mut own = Cleanup::default();
     own.file(file);
     own.dir(temp_dir);
     let [page] = own.pages();
-    let source = [3u8; LEN];
     let array = ctx.virtual_alloc(0, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     assert_ne!(array, 0);
     set(array as *mut usize, 0, page);
@@ -439,11 +439,11 @@ fn a_skipped_untracked_read_does_not_count_as_kept_copy() {
     let _lock = lock_and_reset_telemetry_for_test();
     let (ctx, temp_dir, file) = make_test_kernel_and_file("page-list-skipped", b"x");
     let _kguard = KernelContext::enter(&ctx);
+    let source = [1u8; LEN];
     let mut own = Cleanup::default();
     own.file(file);
     own.dir(temp_dir);
     let [old, new] = own.pages();
-    let source = [1u8; LEN];
 
     // Untracked list with a usable enqueue copy: skipped when the OS is not asked about untracked
     // memory, so the copy stays without incrementing `kept_copy`.
@@ -480,9 +480,9 @@ fn a_skipped_untracked_read_does_not_count_as_kept_copy() {
 #[test]
 fn a_later_request_on_an_untouched_entry_does_not_mark_a_list_shared() {
     let _lock = lock_and_reset_telemetry_for_test();
+    let (first, second) = ([0x21u8; LEN], [0x22u8; LEN]);
     let mut own = Cleanup::default();
     let [old, tail, later_page, updated] = own.pages();
-    let (first, second) = ([0x21u8; LEN], [0x22u8; LEN]);
     let mut list = [old, tail];
     let at = list.as_mut_ptr();
     let queue = own.queue();
@@ -513,6 +513,7 @@ fn a_later_request_on_an_untouched_entry_does_not_mark_a_list_shared() {
 fn a_change_in_an_untouched_entry_does_not_count_as_replaced() {
     let _lock = lock_and_reset_telemetry_for_test();
     let sources = [[0x31u8; LEN], [0x32u8; LEN]];
+    let source = [0x33u8; LEN];
     let mut own = Cleanup::default();
     let [touched, tail, other, updated] = own.pages();
     let queue = own.queue();
@@ -534,7 +535,6 @@ fn a_change_in_an_untouched_entry_does_not_count_as_replaced() {
     }
 
     // Replacing a touched entry keeps the copy's full `byte_len` length for failure reports.
-    let source = [0x33u8; LEN];
     let list = [updated, 0usize];
     let mut queued = queued_request(
         request_sized(list.as_ptr(), 2 * PAGE, &source),
