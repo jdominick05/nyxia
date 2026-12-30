@@ -17,6 +17,7 @@ mod view_token;
 
 #[cfg(test)]
 mod tests;
+mod written_slots;
 
 #[cfg(test)]
 pub(crate) use descriptor_heap::new_descriptor_heap;
@@ -55,3 +56,4 @@ pub(crate) use storage::{
 #[cfg(test)]
 pub(crate) use view_token::is_token_word;
 pub(crate) use view_token::{fill_slabs, with_slab};
+pub(crate) use written_slots::WrittenSlotTracker;

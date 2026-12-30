@@ -8,6 +8,7 @@ mod rebar_tests;
 mod root_bounds_tests;
 mod root_constant_tests;
 mod root_keep_tests;
+mod root_replay_tests;
 pub(crate) mod shadow_arena_tests;
 mod uma_sparse_tests;
 mod uma_window_tests;
@@ -1136,6 +1137,7 @@ struct ReplayTestHost {
     lifecycle_events: Mutex<Vec<&'static str>>,
     root_descriptor_calls: Mutex<Vec<RootDescriptor>>,
     root_constant_calls: Mutex<Vec<(u32, Vec<u32>)>>,
+    write_descriptor_calls: Mutex<Vec<(DescriptorHeapId, u32, Vec<Descriptor>)>>,
     captured_mesh_draws: Mutex<Vec<(CommandListId, DispatchArgs)>>,
     /// Refuse direct mesh draws as a device with lower group limits does.
     refuse_mesh_groups: AtomicBool,
@@ -1186,6 +1188,7 @@ impl ReplayTestHost {
             lifecycle_events: Mutex::new(Vec::new()),
             root_descriptor_calls: Mutex::new(Vec::new()),
             root_constant_calls: Mutex::new(Vec::new()),
+            write_descriptor_calls: Mutex::new(Vec::new()),
             captured_mesh_draws: Mutex::new(Vec::new()),
             refuse_mesh_groups: AtomicBool::new(false),
             features,
@@ -1355,7 +1358,12 @@ impl HostGpu for ReplayTestHost {
         first: u32,
         descriptors: &[Descriptor],
     ) -> GpuResult<()> {
-        self.inner.write_descriptors(heap, first, descriptors)
+        self.inner.write_descriptors(heap, first, descriptors)?;
+        self.write_descriptor_calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((heap, first, descriptors.to_vec()));
+        Ok(())
     }
     fn copy_descriptors(
         &self,

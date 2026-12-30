@@ -1634,6 +1634,7 @@ impl DescriptorRegistry {
                         let s = run_start + offset;
                         if let Some(target) = slots.get_mut(s as usize) {
                             *target = CpuDescriptorSlot::Shader(null_desc);
+                            entry.mark_slot_written(s);
                         }
                         entry.set_uav_subresource(s, None);
                         if let Some(storage) = owned_storage

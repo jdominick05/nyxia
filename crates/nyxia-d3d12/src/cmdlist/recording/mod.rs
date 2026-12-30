@@ -2,8 +2,10 @@
 
 mod draw_dispatch;
 mod psb_admission;
+mod root_dirty;
 mod root_flush;
 mod skips;
+pub(in crate::cmdlist) use root_dirty::RootDirtySet;
 pub(in crate::cmdlist) use skips::SkippedCall;
 pub(crate) use skips::{Bindings, PendingTable, SkipTextures};
 mod state;
@@ -48,7 +50,6 @@ use gantry_host_api::{
     BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, GpuError, GpuResult,
     GraphicsPipelineId, HostGpu, TextureId, TextureViewId,
 };
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -312,9 +313,11 @@ pub(super) struct BoundTable {
 /// Lazily populate any still-`Empty` slots in `ranges` with a heap-type-appropriate null
 /// descriptor before passing the ranges to `host.set_descriptor_table`.
 ///
-/// The read-locked fast path allocates nothing and issues no host calls when every slot in
-/// `ranges` is already populated. On the slow path the write lock is acquired and each slot is
-/// re-checked so concurrently populated descriptors are never overwritten.
+/// The lock-free fast path checks the heap's [`crate::heap::WrittenSlotTracker`] with `Acquire`
+/// atomic loads only (one load when the whole heap has no unwritten slots left, or one load per
+/// covering 64-slot word for `ranges`). Only when a range still has an untracked/unwritten slot
+/// does it take the `slots` read lock (and write lock if any `Empty` slot remains), re-checking
+/// under the write lock so concurrently populated descriptors are never overwritten.
 pub(super) fn ensure_table_ranges_written(
     host: &dyn HostGpu,
     heap: &HeapEntry,
@@ -328,6 +331,29 @@ pub(super) fn ensure_table_ranges_written(
         D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER => Descriptor::Sampler(SamplerDesc::default()),
         _ => return Ok(()),
     };
+    let written_tracker = heap.written_slots();
+    if let Some(tracker) = written_tracker {
+        if tracker.all_written() {
+            return Ok(());
+        }
+        let mut all_covered = true;
+        for range in ranges {
+            let start = range.first as usize;
+            let Some(end) = start.checked_add(range.count as usize) else {
+                continue;
+            };
+            if end > heap.desc.num_descriptors as usize {
+                continue;
+            }
+            if !tracker.range_all_written(range.first, range.count) {
+                all_covered = false;
+                break;
+            }
+        }
+        if all_covered {
+            return Ok(());
+        }
+    }
     let has_empty = {
         let slots = heap.slots.read().unwrap_or_else(|p| p.into_inner());
         let cap = (heap.desc.num_descriptors as usize).min(slots.len());
@@ -346,6 +372,19 @@ pub(super) fn ensure_table_ranges_written(
             {
                 found = true;
                 break 'scan;
+            }
+        }
+        if !found && let Some(tracker) = written_tracker {
+            // Still holding `slots.read()`, so no `mark_empty_slot` (`slots.write()`) can race.
+            for range in ranges {
+                let start = range.first as usize;
+                let Some(end) = start.checked_add(range.count as usize) else {
+                    continue;
+                };
+                if end > cap {
+                    continue;
+                }
+                tracker.mark_written_range(range.first, range.count);
             }
         }
         found
@@ -368,7 +407,14 @@ pub(super) fn ensure_table_ranges_written(
         let mut idx = start;
         while idx < end {
             if !matches!(slots[idx], CpuDescriptorSlot::Empty) {
-                idx += 1;
+                let non_empty_start = idx;
+                while idx < end && !matches!(slots[idx], CpuDescriptorSlot::Empty) {
+                    idx += 1;
+                }
+                if let Some(tracker) = written_tracker {
+                    tracker
+                        .mark_written_range(non_empty_start as u32, (idx - non_empty_start) as u32);
+                }
                 continue;
             }
             let run_start = idx;
@@ -391,6 +437,9 @@ pub(super) fn ensure_table_ranges_written(
                 ));
                 for slot in &mut slots[cursor..cursor + chunk_len] {
                     *slot = CpuDescriptorSlot::Shader(null_desc);
+                }
+                if let Some(tracker) = written_tracker {
+                    tracker.mark_written_range(chunk_start_u32, chunk_len_u32);
                 }
                 cursor += chunk_len;
             }
@@ -565,10 +614,103 @@ pub(super) struct PhaseRootState {
     /// only so that the skipped-work log can still look at their slots. An entry is the latest
     /// bind of its parameter, so it takes precedence over the one in `tables`.
     pub(super) unbound_tables: HashMap<u32, (Arc<HeapEntry>, u32)>,
-    pub(super) dirty: bool,
+    pub(super) dirty: RootDirtySet,
+    /// Last [`crate::heap::WrittenSlotTracker::empty_slot_epoch`] snapshot verified across all
+    /// bound descriptor tables in this phase.
+    pub(super) last_empty_slot_epoch: u64,
+    /// Whether the last successful flush of this phase ran with `ShadowArena` mode active.
+    ///
+    /// Forces a full replay of all live bindings when `ShadowArena` is switched off mid-list so
+    /// previously redirected descriptors revert to guest addresses and full reach.
+    pub(super) last_flush_shadow_mode: bool,
+    /// Kept reusable range buffer for adapting bound descriptor tables against `pso_params`
+    /// without per-draw heap allocation.
+    range_scratch: Vec<DescriptorRange>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_root_table_flush_err(
+    phase_name: &'static str,
+    param: u32,
+    pso_params: Option<&[RootParamMeta]>,
+    pso_ordinal: Option<u64>,
+    heap: &HeapEntry,
+    effective_ranges: &[DescriptorRange],
+    err: &gantry_host_api::GpuError,
+) {
+    if !crate::trace::d3d12_trace_enabled() {
+        return;
+    }
+    let bound_descs: u64 = effective_ranges
+        .iter()
+        .fold(0u64, |acc, r| acc.saturating_add(u64::from(r.count)));
+    let (pso_kind, pso_ranges, pso_descs) = pso_param_table_diag(pso_params, param);
+    let (empty_slots, buffer_slots, tex_slots, storage_tex_slots, sampler_slots, first_tex_slot) =
+        scan_table_slot_summary(heap, effective_ranges);
+    let diag = crate::trace::RootFlushTableDiag {
+        heap_kind: heap_kind_token(heap.desc.ty),
+        bound_ranges: effective_ranges.len(),
+        bound_descs,
+        pso_kind,
+        pso_ranges,
+        pso_descs,
+        pso_ordinal,
+        empty_slots,
+        buffer_slots,
+        tex_slots,
+        storage_tex_slots,
+        sampler_slots,
+        first_tex_slot,
+    };
+    crate::trace::trace_cmdlist_root_flush_table_err(
+        phase_name,
+        param,
+        crate::trace::classify_host_pipeline_error(err),
+        &diag,
+    );
 }
 
 impl PhaseRootState {
+    #[inline]
+    pub(in crate::cmdlist) fn mark_param_dirty(&mut self, param: u32) {
+        self.dirty.mark_param(param);
+    }
+
+    #[inline]
+    pub(in crate::cmdlist) fn mark_all_dirty(&mut self) {
+        self.dirty.mark_all();
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub(in crate::cmdlist) fn clear_dirty(&mut self) {
+        self.dirty.clear();
+    }
+
+    #[inline]
+    pub(in crate::cmdlist) const fn is_dirty(&self) -> bool {
+        self.dirty.is_dirty()
+    }
+
+    /// Update `pso_params` from a pipeline's shared root-parameter metadata without touching the
+    /// `Arc` refcount when the same `Arc` is already installed.
+    ///
+    /// Marks all parameters dirty if the effective layout content changed.
+    pub(in crate::cmdlist) fn sync_pso_params(&mut self, next: &Option<Arc<Vec<RootParamMeta>>>) {
+        let same_ptr = match (&self.pso_params, next) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        if same_ptr {
+            return;
+        }
+        let content_changed = self.pso_params.as_deref() != next.as_deref();
+        self.pso_params = next.as_ref().map(Arc::clone);
+        if content_changed {
+            self.mark_all_dirty();
+        }
+    }
     /// Whether setting a root signature with `parameters` is D3D12's redundant set, which keeps
     /// every binding: a root signature is set, and it has the same parameters.
     ///
@@ -599,7 +741,9 @@ impl PhaseRootState {
         self.rebar_coherent_descriptors.clear();
         self.tables.clear();
         self.unbound_tables.clear();
-        self.dirty = false;
+        self.dirty.clear();
+        self.last_empty_slot_epoch = 0;
+        self.last_flush_shadow_mode = false;
     }
 
     pub(super) fn clear_all(&mut self) {
@@ -639,7 +783,7 @@ impl PhaseRootState {
         // Any rebind clears prior diagnostic verification until the caller explicitly re-marks it.
         self.verified_bounded_descriptors.remove(&param);
         self.rebar_coherent_descriptors.remove(&param);
-        self.dirty = true;
+        self.mark_param_dirty(param);
     }
 
     /// Push `reach` bytes as the size of the view just recorded for `param`.
@@ -647,6 +791,85 @@ impl PhaseRootState {
         // A root field holds its size in 32 bits.
         self.descriptor_reach
             .insert(param, reach.min(u64::from(u32::MAX)));
+        self.mark_param_dirty(param);
+    }
+
+    /// Whether any descriptor slot in the process was overwritten back to `Empty` since this phase
+    /// last verified its bound descriptor tables.
+    ///
+    /// Zero atomic loads when no descriptor tables are bound; one read-mostly `Acquire` load when
+    /// at least one table is bound.
+    #[inline]
+    pub(super) fn has_emptied_slots_since_last_check(&self) -> bool {
+        !self.tables.is_empty()
+            && crate::heap::WrittenSlotTracker::empty_slot_epoch() != self.last_empty_slot_epoch
+    }
+
+    /// Ensure any slot re-emptied via `CopyDescriptors` on bound descriptor tables skipped by a
+    /// partial (or clean) flush receives a valid null descriptor on the host, without re-sending
+    /// `host.set_descriptor_table`.
+    ///
+    /// Returns the pre-check `Acquire` snapshot of [`crate::heap::WrittenSlotTracker::empty_slot_epoch`]
+    /// so the caller commits that snapshot only after the flush succeeds and never swallows a
+    /// concurrent re-empty.
+    pub(super) fn ensure_unchanged_tables_written_if_emptied(
+        &mut self,
+        host: &dyn HostGpu,
+        phase_name: &'static str,
+        pso_ordinal: Option<u64>,
+        dirty: RootDirtySet,
+    ) -> GpuResult<u64> {
+        let empty_epoch = crate::heap::WrittenSlotTracker::empty_slot_epoch();
+        if dirty.is_all() {
+            return Ok(empty_epoch);
+        }
+        let pso_params = self.pso_params.as_deref().map(Vec::as_slice);
+        let mut first_err: Option<gantry_host_api::GpuError> = None;
+        for (&param, bound) in &self.tables {
+            if dirty.contains(param) {
+                continue;
+            }
+            let use_adapted = if let Some(RootParamMeta::Table {
+                ranges: pso_ranges, ..
+            }) = pso_params.and_then(|ps| ps.get(param as usize))
+                && let (Some(host_heap), Some(first_range)) =
+                    (bound.heap.host_heap_id(), bound.ranges.first())
+                && super::roots::fill_table_descriptor_ranges(
+                    host_heap,
+                    bound.heap.desc.ty,
+                    bound.heap.desc.num_descriptors,
+                    first_range.first,
+                    pso_ranges,
+                    &mut self.range_scratch,
+                ) {
+                self.range_scratch.as_slice() != bound.ranges.as_slice()
+            } else {
+                false
+            };
+            let effective_ranges: &[DescriptorRange] = if use_adapted {
+                self.range_scratch.as_slice()
+            } else {
+                bound.ranges.as_slice()
+            };
+            if let Err(e) = ensure_table_ranges_written(host, &bound.heap, effective_ranges) {
+                emit_root_table_flush_err(
+                    phase_name,
+                    param,
+                    pso_params,
+                    pso_ordinal,
+                    &bound.heap,
+                    effective_ranges,
+                    &e,
+                );
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(empty_epoch),
+        }
     }
 
     /// Record that `param` resolved to a ReBAR-coherent slab (`#1075`).
@@ -709,8 +932,38 @@ impl PhaseRootState {
         )
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn replay_with_bound_tables(
+        &mut self,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+        cmd_kind: CommandListKind,
+        phase_name: &'static str,
+        replay_ops: &mut Vec<ReplayOp>,
+        bound_table_ranges: Option<&mut Vec<(Arc<HeapEntry>, u32, u32)>>,
+        pso_ordinal: Option<u64>,
+        shadow_arena: Option<&super::shadow_arena::ShadowArenaOwner>,
+        mutating_root_param_mask: u64,
+        allow_in_band_promote: bool,
+    ) -> GpuResult<()> {
+        self.flush_dirty_with_bound_tables(
+            host,
+            cmd,
+            cmd_kind,
+            phase_name,
+            replay_ops,
+            bound_table_ranges,
+            pso_ordinal,
+            shadow_arena,
+            mutating_root_param_mask,
+            allow_in_band_promote,
+            RootDirtySet::all(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn flush_dirty_with_bound_tables(
         &mut self,
         host: &dyn HostGpu,
         cmd: CommandListId,
@@ -722,9 +975,13 @@ impl PhaseRootState {
         shadow_arena: Option<&super::shadow_arena::ShadowArenaOwner>,
         mutating_root_param_mask: u64,
         allow_in_band_promote: bool,
+        dirty: RootDirtySet,
     ) -> GpuResult<()> {
         let mut first_err: Option<gantry_host_api::GpuError> = None;
         for (&param, words) in &self.constants {
+            if !dirty.contains(param) {
+                continue;
+            }
             match host.set_root_constants(cmd, RootConstants::new(param, words)) {
                 Ok(()) => replay_ops.push(ReplayOp::SetRootConstants {
                     parameter: param,
@@ -750,6 +1007,9 @@ impl PhaseRootState {
             .map(Vec::as_slice)
             .unwrap_or(&self.params);
         for (&param, &(address, size, buffer_id, _)) in &self.descriptors {
+            if !dirty.contains(param) {
+                continue;
+            }
             // The shadow arena copies and redirects by the recorded size, so it keeps that one.
             let recorded = size;
             let size = match self.descriptor_reach.get(&param) {
@@ -921,27 +1181,29 @@ impl PhaseRootState {
         }
         let pso_params = self.pso_params.as_deref().map(Vec::as_slice);
         for (&param, bound) in &self.tables {
-            let effective_ranges: Cow<'_, [DescriptorRange]> = if let Some(RootParamMeta::Table {
-                ranges: pso_ranges,
-                ..
-            }) =
-                pso_params.and_then(|ps| ps.get(param as usize))
+            if !dirty.contains(param) {
+                continue;
+            }
+            let use_adapted = if let Some(RootParamMeta::Table {
+                ranges: pso_ranges, ..
+            }) = pso_params.and_then(|ps| ps.get(param as usize))
                 && let (Some(host_heap), Some(first_range)) =
                     (bound.heap.host_heap_id(), bound.ranges.first())
-                && let Some(adapted) = super::roots::build_table_descriptor_ranges(
+                && super::roots::fill_table_descriptor_ranges(
                     host_heap,
                     bound.heap.desc.ty,
                     bound.heap.desc.num_descriptors,
                     first_range.first,
                     pso_ranges,
+                    &mut self.range_scratch,
                 ) {
-                if adapted == bound.ranges {
-                    Cow::Borrowed(&bound.ranges)
+                if self.range_scratch.as_slice() == bound.ranges.as_slice() {
+                    false
                 } else {
                     if let Some(tracked) = bound_table_ranges.as_deref_mut()
                         && !tracked.is_empty()
                     {
-                        for range in &adapted {
+                        for range in &self.range_scratch {
                             if !tracked.iter().any(|(h, s, c)| {
                                 Arc::ptr_eq(h, &bound.heap)
                                     && *s == range.first
@@ -951,67 +1213,46 @@ impl PhaseRootState {
                             }
                         }
                     }
-                    Cow::Owned(adapted)
+                    true
                 }
             } else {
-                Cow::Borrowed(&bound.ranges)
+                false
             };
-            let emit_table_err = |e: &gantry_host_api::GpuError| {
-                if !crate::trace::d3d12_trace_enabled() {
-                    return;
-                }
-                let bound_descs: u64 = effective_ranges
-                    .iter()
-                    .fold(0u64, |acc, r| acc.saturating_add(u64::from(r.count)));
-                let (pso_kind, pso_ranges, pso_descs) = pso_param_table_diag(pso_params, param);
-                let (
-                    empty_slots,
-                    buffer_slots,
-                    tex_slots,
-                    storage_tex_slots,
-                    sampler_slots,
-                    first_tex_slot,
-                ) = scan_table_slot_summary(&bound.heap, effective_ranges.as_ref());
-                let diag = crate::trace::RootFlushTableDiag {
-                    heap_kind: heap_kind_token(bound.heap.desc.ty),
-                    bound_ranges: effective_ranges.len(),
-                    bound_descs,
-                    pso_kind,
-                    pso_ranges,
-                    pso_descs,
-                    pso_ordinal,
-                    empty_slots,
-                    buffer_slots,
-                    tex_slots,
-                    storage_tex_slots,
-                    sampler_slots,
-                    first_tex_slot,
-                };
-                crate::trace::trace_cmdlist_root_flush_table_err(
+            let effective_ranges: &[DescriptorRange] = if use_adapted {
+                self.range_scratch.as_slice()
+            } else {
+                bound.ranges.as_slice()
+            };
+            if let Err(e) = ensure_table_ranges_written(host, &bound.heap, effective_ranges) {
+                emit_root_table_flush_err(
                     phase_name,
                     param,
-                    crate::trace::classify_host_pipeline_error(e),
-                    &diag,
+                    pso_params,
+                    pso_ordinal,
+                    &bound.heap,
+                    effective_ranges,
+                    &e,
                 );
-            };
-            if let Err(e) =
-                ensure_table_ranges_written(host, &bound.heap, effective_ranges.as_ref())
-            {
-                emit_table_err(&e);
                 if first_err.is_none() {
                     first_err = Some(e);
                 }
                 continue;
             }
-            match host
-                .set_descriptor_table(cmd, DescriptorTable::new(param, effective_ranges.as_ref()))
-            {
+            match host.set_descriptor_table(cmd, DescriptorTable::new(param, effective_ranges)) {
                 Ok(()) => replay_ops.push(ReplayOp::SetDescriptorTable {
                     parameter: param,
-                    ranges: effective_ranges.into_owned(),
+                    ranges: effective_ranges.to_vec(),
                 }),
                 Err(e) => {
-                    emit_table_err(&e);
+                    emit_root_table_flush_err(
+                        phase_name,
+                        param,
+                        pso_params,
+                        pso_ordinal,
+                        &bound.heap,
+                        effective_ranges,
+                        &e,
+                    );
                     if first_err.is_none() {
                         first_err = Some(e);
                     }
@@ -1021,7 +1262,7 @@ impl PhaseRootState {
         match first_err {
             Some(e) => Err(e),
             None => {
-                self.dirty = false;
+                self.dirty.clear();
                 Ok(())
             }
         }
