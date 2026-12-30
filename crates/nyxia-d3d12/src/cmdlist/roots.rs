@@ -930,15 +930,11 @@ fn record_root_descriptor(
     }
     // Before any lookup: what is found has to outlast it until it is recorded.
     let epoch = EpochForLookup::take(obj);
-    let placed_rem_src = obj
-        .state
-        .buffer_addrs
-        .resolve_placed_remaining_with_source(gpu_va);
-    let placed_rem = placed_rem_src.map(|(r, _)| r);
     // A shader holds this one address and walks on from it with a limit of its own, so a placed
     // buffer has to lie behind it to its end in one host buffer. The newest entry with a few bytes
     // left may be a window that stops inside the buffer.
-    let whole_placed = obj.state.buffer_addrs.longest_placed_remaining(gpu_va);
+    let (placed_rem_src, whole_placed) = obj.state.buffer_addrs.placed_remaining(gpu_va);
+    let placed_rem = placed_rem_src.map(|(r, _)| r);
     let min_span = whole_placed.map_or(ROOT_DESC_MIN_SPAN, |r| r.max(1));
     let translated_covering = obj
         .state

@@ -2,16 +2,22 @@
 
 mod barriers;
 mod copy;
+mod cover_list;
 mod draws;
 mod epoch_pin;
 mod indirect;
 mod lifecycle;
 pub(crate) mod null_view;
+mod placed_extents;
 mod queries;
 mod readback;
 mod recording;
 mod replay;
 mod replay_log;
+#[cfg(test)]
+mod root_lookup_bench;
+#[cfg(test)]
+mod root_lookup_tests;
 mod roots;
 mod rt_replay;
 pub mod shadow_arena;
