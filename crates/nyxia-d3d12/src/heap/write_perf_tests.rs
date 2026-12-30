@@ -303,7 +303,7 @@ fn copy_descriptors_contiguous_run_batches_pin_token_lock_and_last_synced() {
     registry.try_insert(Arc::clone(&src)).expect("insert src");
     registry.try_insert(Arc::clone(&dst)).expect("insert dst");
 
-    let views = make_texture_views(&host, 20);
+    let views = make_texture_views(&*host, 20);
     let buf = host
         .create_buffer(&BufferDesc::new(4096, BufferUsage::CONSTANT))
         .expect("buffer");
@@ -428,7 +428,7 @@ fn copy_descriptors_contiguous_run_batches_pin_token_lock_and_last_synced() {
     registry
         .try_insert(Arc::clone(&fresh_src))
         .expect("insert fresh_src");
-    let fresh_views = make_texture_views(&host, 16);
+    let fresh_views = make_texture_views(&*host, 16);
     for (i, &view) in fresh_views.iter().enumerate() {
         fresh_src.set_slot_tracked(
             i as u32,
@@ -552,7 +552,7 @@ fn copy_descriptors_placed_partial_writability_and_retired_slots() {
     registry.try_insert(Arc::clone(&src)).expect("insert src");
     registry.try_insert(Arc::clone(&dst)).expect("insert dst");
 
-    let views = make_texture_views(&host, 8);
+    let views = make_texture_views(&*host, 8);
     let mut expected = Vec::new();
     for (i, &view) in views.iter().enumerate() {
         let desc = Descriptor::Texture(view);
