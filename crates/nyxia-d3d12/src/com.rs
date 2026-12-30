@@ -549,7 +549,7 @@ fn wrap_vtbl_with<V: ComVtable>(vtbl: &'static V, wrapper: ComVtableSlotWrapper)
     // verified above for non-zero `usize`-multiple size and `usize` alignment.
     let src = unsafe { std::slice::from_raw_parts((vtbl as *const V).cast::<usize>(), count) };
     let mut slots = src.to_vec();
-    let guards = crate::vtable_guard::guard_slots();
+    let guards = crate::vtable_guard::guard_slots::<V>();
     slots.extend_from_slice(&guards);
     wrapper(&mut slots);
     for (slot, &orig) in slots.iter_mut().zip(src.iter().chain(&guards)) {
@@ -566,7 +566,6 @@ fn wrap_vtbl_with<V: ComVtable>(vtbl: &'static V, wrapper: ComVtableSlotWrapper)
         Entry::Vacant(entry) => {
             let leaked = Box::into_raw(slots.into_boxed_slice()) as *const usize as usize;
             entry.insert(leaked);
-            crate::vtable_guard::register(leaked, std::any::type_name::<V>(), count);
             leaked
         }
     };
@@ -981,19 +980,25 @@ mod tests {
 
     #[test]
     fn a_call_past_the_end_of_a_copied_vtable_answers_not_implemented() {
-        let copy = wrap_vtbl_with(&TEST_UNKNOWN_VTBL, leave_as_is).cast::<usize>();
-        let mut object = copy;
-        let this = (&raw mut object).cast::<c_void>();
-        for past in [0, crate::vtable_guard::GUARD_SLOTS - 1] {
-            // SAFETY: the copy holds the three methods and then `GUARD_SLOTS` guards, each
-            // a guest function that reads only `this`.
-            unsafe {
-                let slot = copy.add(3 + past).read();
-                let guard: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u64) =
-                    std::mem::transmute(slot);
-                assert_eq!(guard(this), 0x8000_4001);
+        fn check<V: ComVtable>(copy: *const V) {
+            let copy = copy.cast::<usize>();
+            let methods = size_of::<V>() / size_of::<usize>();
+            for past in [0, crate::vtable_guard::GUARD_SLOTS - 1] {
+                // SAFETY: the copy holds its methods and then `GUARD_SLOTS` guards, each a guest
+                // function that does not read its argument.
+                unsafe {
+                    let slot = copy.add(methods + past).read();
+                    let guard: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u64) =
+                        std::mem::transmute(slot);
+                    // Not an object, as for a method that returns a large value.
+                    assert_eq!(guard(std::ptr::without_provenance_mut(1)), 0x8000_4001);
+                }
+                assert!(crate::vtable_guard::was_reported::<V>(past));
             }
         }
+        check(wrap_vtbl_with(&TEST_UNKNOWN_VTBL, leave_as_is));
+        assert!(!crate::vtable_guard::was_reported::<TestFourSlotVtbl>(0));
+        check(wrap_vtbl_with(&TEST_FOUR_SLOT_VTBL, leave_as_is));
     }
 
     #[test]

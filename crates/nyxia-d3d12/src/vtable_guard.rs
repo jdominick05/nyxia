@@ -2,86 +2,73 @@
 //! the end of an interface reaches a stub that names the interface and the index, not
 //! whatever the heap holds there.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ffi::c_void;
+use std::marker::PhantomData;
 use std::sync::{LazyLock, Mutex, PoisonError};
 
-use crate::com::{E_NOTIMPL, HRESULT};
+use crate::com::{ComVtable, E_NOTIMPL, HRESULT};
 
 /// Slots appended after the last method of a copied vtable.
 pub(crate) const GUARD_SLOTS: usize = 64;
 
-/// Each copy's interface and method count, by the copy's address.
-static COPIES: LazyLock<Mutex<HashMap<usize, (&'static str, usize)>>> =
-    LazyLock::new(Mutex::default);
+/// Calls already reported, by interface and guard index.
+static REPORTED: LazyLock<Mutex<HashSet<(&'static str, usize)>>> = LazyLock::new(Mutex::default);
 
-/// Calls already reported, by copy and guard index.
-static REPORTED: LazyLock<Mutex<HashSet<(usize, usize)>>> = LazyLock::new(Mutex::default);
+/// The guard `INDEX` slots past the end of `V`. It knows the interface by its type: the first
+/// argument need not be the object, since a method that returns a large value gets the caller's
+/// buffer there.
+struct Guard<V, const INDEX: usize>(PhantomData<V>);
 
-/// Remember which interface a copy belongs to.
-pub(crate) fn register(copy: usize, interface: &'static str, methods: usize) {
-    COPIES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(copy, (interface, methods));
-}
-
-struct Guard<const INDEX: usize>;
-
-impl<const INDEX: usize> Guard<INDEX> {
+impl<V: ComVtable, const INDEX: usize> Guard<V, INDEX> {
     nyxia_guest_fn! {
     /// Stands in for a method the interface does not have.
-    unsafe extern "win64" fn call(this: *mut c_void) -> u64 {
-        report(this, INDEX);
+    unsafe extern "win64" fn call(first: *mut c_void) -> u64 {
+        let methods = size_of::<V>() / size_of::<usize>();
+        report(std::any::type_name::<V>(), methods, INDEX, first);
         u64::from(HRESULT::cast_unsigned(E_NOTIMPL))
     }
     }
 }
 
 macro_rules! guard_table {
-    ($($index:literal)*) => {
-        [$(Guard::<$index>::call as *const () as usize),*]
+    ($vtable:ty: $($index:literal)*) => {
+        [$(Guard::<$vtable, $index>::call as *const () as usize),*]
     };
 }
 
-/// The addresses to append to a copied vtable.
-pub(crate) fn guard_slots() -> [usize; GUARD_SLOTS] {
+/// The addresses to append to a copy of a vtable of type `V`.
+pub(crate) fn guard_slots<V: ComVtable>() -> [usize; GUARD_SLOTS] {
     guard_table!(
-        0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31
+        V: 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31
         32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60
         61 62 63
     )
 }
 
-/// Say once which call ran past the end of a vtable.
+/// Say once which call ran past the end of a vtable. `first` is shown, never read.
 #[inline(never)]
-fn report(this: *mut c_void, index: usize) {
-    let copy = if this.is_null() {
-        0
-    } else {
-        // SAFETY: `this` is the object whose vtable pointer led here or, for a method that returns
-        // a large value, the caller's buffer for it. Both are readable for a pointer's size.
-        unsafe { this.cast::<usize>().read_unaligned() }
-    };
-    let known = COPIES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(&copy)
-        .copied();
-    // What a return buffer holds is different each time, and is no vtable: all count as one.
-    let copy = if known.is_some() { copy } else { 0 };
+fn report(interface: &'static str, methods: usize, index: usize, first: *mut c_void) {
     if !REPORTED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .insert((copy, index))
+        .insert((interface, index))
     {
         return;
     }
-    let (interface, methods) = known.unwrap_or(("an unknown interface", 0));
     let caller = crate::cmdlist::capture_caller_address();
     eprintln!(
         "[nyxia-d3d12] call past the end of a vtable: {interface} slot {} (it has {methods}) \
-         this={this:p} caller={caller:#x}; returning E_NOTIMPL",
+         first_argument={first:p} caller={caller:#x}; returning E_NOTIMPL",
         methods + index
     );
+}
+
+/// Whether a call `index` slots past the end of `V` has been reported.
+#[cfg(test)]
+pub(crate) fn was_reported<V: ComVtable>(index: usize) -> bool {
+    REPORTED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&(std::any::type_name::<V>(), index))
 }
