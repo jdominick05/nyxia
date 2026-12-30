@@ -1,7 +1,7 @@
 //! Unordered-access view clear handlers (`ClearUnorderedAccessViewUint`, `ClearUnorderedAccessViewFloat`).
 
 use crate::heap::{CpuDescriptorSlot, UavTextureSubresource, decode_gpu_handle};
-use crate::resource::{DirtyState, ID3D12Resource, ResourceHandle};
+use crate::resource::{BufferHandleResolution, DirtyState, ID3D12Resource, ResourceHandle};
 use crate::trace::{DepthUavSyncDiag, is_depth_uav_sync_target, trace_depth_uav_sync_op};
 use crate::types::{
     D3D12_COMMAND_LIST_TYPE_COPY, D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -146,7 +146,43 @@ unsafe fn record_clear_uav(
     }
 
     match (uav_slot, res.state.inner.handle) {
-        (UavSlot::Buffer(bv), ResourceHandle::Buffer(dst_buf)) => {
+        (UavSlot::Buffer(bv), ResourceHandle::Buffer(_)) => {
+            rec.ensure_recording_epoch();
+            let resolved = match res.state.inner.try_buffer_handle_fast() {
+                Some(Ok(h)) => h,
+                Some(Err(())) => {
+                    drop(rec);
+                    let mut out = None;
+                    for _ in 0..3 {
+                        if !matches!(
+                            res.state.inner.resolve_buffer_handle(op),
+                            BufferHandleResolution::Ready(_)
+                        ) {
+                            return;
+                        }
+                        rec = obj
+                            .state
+                            .recording
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        if rec.closed || rec.list_type == D3D12_COMMAND_LIST_TYPE_COPY {
+                            return;
+                        }
+                        rec.ensure_recording_epoch();
+                        if let Some(Ok(h)) = res.state.inner.try_buffer_handle_fast() {
+                            out = Some(h);
+                            break;
+                        }
+                        drop(rec);
+                    }
+                    let Some(h) = out else {
+                        return;
+                    };
+                    h
+                }
+                None => return,
+            };
+            let dst_buf = resolved.buf_id;
             let shadow_mode = obj.state.rt_control.diag_psb_uma_mode()
                 == crate::rt_control::DiagPsbUmaMode::ShadowArena;
             let active_shadow = shadow_mode
@@ -158,7 +194,7 @@ unsafe fn record_clear_uav(
                 return;
             }
             let buf_size = res.state.inner.desc.width;
-            let host_base_off = res.state.inner.host_buffer_offset();
+            let host_base_off = resolved.host_offset;
             // A view that came out of its token has no buffer yet: here it is the cleared one.
             let buffer_view_meta = buffer_view_meta
                 .map(|meta| crate::heap::with_slab(meta, &*obj.state.host, |_| Some(dst_buf)));

@@ -12,10 +12,11 @@
 //!    `imported_regions`.
 //! 3. `KernelContext::virtual_memory` is never held across `pin_releaser()`.
 
+use std::sync::atomic::{Ordering, fence};
 use std::sync::{Arc, PoisonError};
 
 use super::*;
-use crate::exports::PinReleaser;
+use crate::exports::{PinReleaser, WeakPinReleaser};
 
 impl UmaAutoImporter {
     /// Evict every cached `MEM_PHYSICAL` [`ImportedUmaSlab`] AND every registered live
@@ -39,9 +40,13 @@ impl UmaAutoImporter {
     /// quiescence fails, both the pin and range guard are leaked (`std::mem::forget`) and
     /// `destroy_buffer` is skipped (fail-closed, matching [`Self::drop`]).
     ///
-    /// Non-physical slabs (which may be aliased by placed `ID3D12Resource` instances) and
-    /// `GuestVaSync` fallback buffers (which hold no permanent pin on `MEM_PHYSICAL`) are never
-    /// evicted.
+    /// Physical slabs may be aliased by live placed `ID3D12Resource` instances: eviction sets each
+    /// slab's or evictable placed import's monotonic `evicted` flag (`SeqCst`) and executes a
+    /// `SeqCst` fence before inspecting `DeviceTimeline` so subsequent resource uses re-acquire
+    /// live memory or refuse cleanly, while active recording epochs defer destruction.
+    ///
+    /// Non-physical slabs and `GuestVaSync` fallback buffers (which hold no permanent pin on
+    /// `MEM_PHYSICAL`) are never evicted.
     fn evict_overlapping_slabs_detailed(&self, ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
         if ranges.is_empty() {
             return Vec::new();
@@ -82,6 +87,7 @@ impl UmaAutoImporter {
                 let mut kept = Vec::with_capacity(state.slabs.len());
                 for slab in state.slabs.drain(..) {
                     if slab_overlaps_any(&slab) {
+                        slab.evicted.store(true, Ordering::SeqCst);
                         if self.buffer_addrs.remove_entries_by_id(slab.buf_id) {
                             removed_ids.push(slab.buf_id);
                         }
@@ -112,6 +118,7 @@ impl UmaAutoImporter {
                         }
                     };
                     if let Some(backing) = taken {
+                        backing.evicted.store(true, Ordering::SeqCst);
                         if self.buffer_addrs.remove_entries_by_id(backing.buf_id) {
                             removed_ids.push(backing.buf_id);
                         }
@@ -131,6 +138,10 @@ impl UmaAutoImporter {
         if evicted_spans.is_empty() {
             return evicted_spans;
         }
+        // Pair with the `SeqCst` fence in `Recording::ensure_recording_epoch` so either every
+        // concurrent recorder sees `evicted == true` (`SeqCst` load) or `current_epoch` /
+        // `is_epoch_active_pinned` observes its active epoch and defers `destroy_buffer`.
+        fence(Ordering::SeqCst);
         if let Some(ref timeline) = self.device_timeline {
             // Capture `current_epoch()` strictly BEFORE `snapshot_tickets()` so any open or
             // closed-unsubmitted command list referencing these slabs is either pinned in
@@ -239,5 +250,19 @@ impl UmaAutoImporter {
                 .map(|importer| importer.evict_overlapping_slabs_detailed(ranges))
                 .unwrap_or_default()
         })
+    }
+
+    /// Weak reference to this importer's retained pin releaser. The strong closure lives on
+    /// `self.imported_regions` (capturing only `Weak<UmaAutoImporter>`, so no cycle exists) and
+    /// drops automatically when the last owner of this importer drops.
+    pub(crate) fn weak_pin_releaser(self: &Arc<Self>) -> WeakPinReleaser {
+        let mut state = self
+            .imported_regions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let releaser = state
+            .pin_releaser
+            .get_or_insert_with(|| self.pin_releaser());
+        Arc::downgrade(releaser)
     }
 }

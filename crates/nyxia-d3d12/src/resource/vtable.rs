@@ -16,9 +16,10 @@ use gantry_host_api::resource::{
 use gantry_host_api::{BufferId, HostGpu};
 
 use super::{
-    DeferredTextureReaper, DualDepthUavState, EvictableExternalHostImport, GuestAllocation,
-    GuestVaSync, HostImportRangeGuard, ResourceHandle, ResourceInner, UploadTracker,
-    XboxTextureGuestBacking, active_resources, register_resource, unregister_resource,
+    DeferredTextureReaper, DualDepthUavState, DynamicImportedBacking, EvictableExternalHostImport,
+    GuestAllocation, GuestVaSync, HostImportRangeGuard, ResourceHandle, ResourceInner,
+    UploadTracker, XboxTextureGuestBacking, active_resources, register_resource,
+    unregister_resource,
 };
 use crate::com::{
     ComImpl, ComObject, ComPtr, E_FAIL, E_INVALIDARG, E_NOTIMPL, GUID, HRESULT,
@@ -204,6 +205,7 @@ pub(crate) fn new_resource_with_reaper(
         None,
         None,
         None,
+        None,
         deferred_texture_reaper,
     )
 }
@@ -239,6 +241,7 @@ pub(crate) fn new_resource_with_drop_hook(
         None,
         0,
         true,
+        None,
         None,
         None,
         None,
@@ -311,6 +314,7 @@ pub(crate) fn new_resource_with_xbox_texture_backing_and_reaper(
         None,
         0,
         true,
+        None,
         None,
         None,
         Some(xbox_texture_backing),
@@ -386,6 +390,7 @@ pub(crate) fn new_resource_with_dual_depth_uav_and_reaper(
         None,
         None,
         None,
+        None,
         Some(dual_depth_uav),
         Some(on_drop),
         deferred_texture_reaper,
@@ -451,6 +456,7 @@ pub(crate) fn new_reserved_resource_with_reaper_and_drop_hook(
         None,
         0,
         true,
+        None,
         None,
         None,
         None,
@@ -525,6 +531,7 @@ pub(crate) fn new_resource_with_guest_allocation_and_xbox_texture_backing(
         true,
         None,
         None,
+        None,
         xbox_texture_backing,
         None,
         on_drop,
@@ -573,6 +580,7 @@ pub(crate) fn new_resource_with_external_host_import_and_drop_hook(
         None,
         None,
         None,
+        None,
         on_drop,
         Arc::new(DeferredTextureReaper::new_detached()),
     )
@@ -613,8 +621,9 @@ pub(crate) fn new_resource_with_external_host_import(
 }
 
 /// Create an `ID3D12Resource` COM object backed by an evictable external host-memory import
-/// registered with `UmaAutoImporter` so `UpdatePageMappingsX` can quiesce, destroy, and unpin it
+/// registered with `UmaAutoImporter` so physical remaps/unmaps can quiesce, destroy, and unpin it
 /// while the resource is still live without double-destroy on `Release()`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn new_resource_with_evictable_external_host_import(
     host: Arc<dyn HostGpu>,
@@ -627,6 +636,55 @@ pub(crate) fn new_resource_with_evictable_external_host_import(
     upload_tracker: &UploadTracker,
     host_import_addr: usize,
     evictable_import: EvictableExternalHostImport,
+    on_drop: Box<dyn FnOnce() + Send + Sync>,
+) -> ComPtr<ID3D12Resource> {
+    let dynamic = evictable_import
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .map(|b| DynamicImportedBacking::new(Arc::clone(&b.evicted), None));
+    new_resource_inner(
+        host,
+        handle,
+        desc,
+        heap_props,
+        heap_flags,
+        memory_class,
+        gpu_address,
+        upload_tracker,
+        false,
+        None,
+        Some(host_import_addr),
+        None,
+        None,
+        Some(evictable_import),
+        0,
+        true,
+        None,
+        dynamic,
+        None,
+        None,
+        None,
+        Some(on_drop),
+        Arc::new(DeferredTextureReaper::new_detached()),
+    )
+}
+
+/// Create an `ID3D12Resource` COM object backed by an evictable external host-memory import wired
+/// to its owning `UmaAutoImporter` for post-eviction re-acquisition.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn new_resource_with_evictable_external_host_import_and_importer(
+    host: Arc<dyn HostGpu>,
+    handle: ResourceHandle,
+    desc: D3D12_RESOURCE_DESC,
+    heap_props: D3D12_HEAP_PROPERTIES,
+    heap_flags: D3D12_HEAP_FLAGS,
+    memory_class: MemoryClass,
+    gpu_address: D3D12_GPU_VIRTUAL_ADDRESS,
+    upload_tracker: &UploadTracker,
+    host_import_addr: usize,
+    evictable_import: EvictableExternalHostImport,
+    dynamic_import: DynamicImportedBacking,
     on_drop: Box<dyn FnOnce() + Send + Sync>,
 ) -> ComPtr<ID3D12Resource> {
     new_resource_inner(
@@ -647,6 +705,7 @@ pub(crate) fn new_resource_with_evictable_external_host_import(
         0,
         true,
         None,
+        Some(dynamic_import),
         None,
         None,
         None,
@@ -709,6 +768,41 @@ pub(crate) fn new_resource_with_aliased_host_import_and_drop_hook(
     owner: Arc<dyn std::any::Any + Send + Sync>,
     on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
 ) -> ComPtr<ID3D12Resource> {
+    new_resource_with_dynamic_aliased_host_import_and_drop_hook(
+        host,
+        handle,
+        host_buffer_offset,
+        desc,
+        heap_props,
+        heap_flags,
+        memory_class,
+        gpu_address,
+        upload_tracker,
+        host_import_addr,
+        owner,
+        None,
+        on_drop,
+    )
+}
+
+/// Create an `ID3D12Resource` COM object aliasing a subrange of a shared host-imported buffer,
+/// optionally carrying a [`DynamicImportedBacking`] for evictable `MEM_PHYSICAL` UMA slabs.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn new_resource_with_dynamic_aliased_host_import_and_drop_hook(
+    host: Arc<dyn HostGpu>,
+    handle: ResourceHandle,
+    host_buffer_offset: u64,
+    desc: D3D12_RESOURCE_DESC,
+    heap_props: D3D12_HEAP_PROPERTIES,
+    heap_flags: D3D12_HEAP_FLAGS,
+    memory_class: MemoryClass,
+    gpu_address: D3D12_GPU_VIRTUAL_ADDRESS,
+    upload_tracker: &UploadTracker,
+    host_import_addr: usize,
+    owner: Arc<dyn std::any::Any + Send + Sync>,
+    dynamic_import: Option<DynamicImportedBacking>,
+    on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
+) -> ComPtr<ID3D12Resource> {
     new_resource_inner(
         host,
         handle,
@@ -727,6 +821,7 @@ pub(crate) fn new_resource_with_aliased_host_import_and_drop_hook(
         host_buffer_offset,
         false,
         Some(owner),
+        dynamic_import,
         None,
         None,
         None,
@@ -809,6 +904,7 @@ pub(crate) fn new_guest_va_sync_buffer_inner_with_drop_hook(
         host_buffer_offset: 0,
         owns_host_buffer: true,
         aliased_host_import_owner: None,
+        dynamic_import: None,
         guest_va_sync: Some(guest_va_sync),
         xbox_texture_backing: None,
         _mem_ticket: None,
@@ -890,6 +986,7 @@ pub(crate) fn new_resource_with_guest_va_sync_and_drop_hook(
         0,
         true,
         None,
+        None,
         Some(guest_va_sync),
         None,
         None,
@@ -917,6 +1014,7 @@ fn new_resource_inner(
     host_buffer_offset: u64,
     owns_host_buffer: bool,
     aliased_host_import_owner: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    dynamic_import: Option<DynamicImportedBacking>,
     guest_va_sync: Option<GuestVaSync>,
     xbox_texture_backing: Option<Arc<XboxTextureGuestBacking>>,
     dual_depth_uav: Option<Arc<DualDepthUavState>>,
@@ -970,6 +1068,7 @@ fn new_resource_inner(
         host_buffer_offset,
         owns_host_buffer,
         aliased_host_import_owner,
+        dynamic_import,
         guest_va_sync,
         xbox_texture_backing,
         _mem_ticket: mem_ticket,

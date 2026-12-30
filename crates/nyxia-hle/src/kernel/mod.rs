@@ -14,7 +14,6 @@ pub(crate) use self::fs::{
     GuestPathRoute, StorageRoot, io_err_to_win32, is_symlink_or_reparse, missing_path_win32_error,
     parse_guest_path_route,
 };
-pub use self::memory::GuestPinReleaser;
 pub use self::memory::{
     BackingAlias, GUEST_VA_LIMIT_40BIT, GpuHeapAllocation, GuestGpuHeapAllocator,
     PhysicalPageMappingOp, PhysicalPageMappingOutcome, VirtualAllocationInfo,
@@ -24,6 +23,7 @@ pub(crate) use self::memory::{Check, GuestCharge, PhysicalChange, detached_ledge
 pub use self::memory::{
     GuestMemoryLedger, GuestMemoryLedgerSnapshot, detached_guest_memory_snapshot,
 };
+pub use self::memory::{GuestPinReleaser, WeakGuestPinReleaser};
 pub(crate) use self::sync::observe_guest_wait;
 pub use self::sync::{GuestWaitObserver, set_guest_wait_observer};
 #[cfg(test)]

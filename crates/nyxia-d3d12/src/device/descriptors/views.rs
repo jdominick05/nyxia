@@ -2,7 +2,10 @@
 
 use crate::format_name::format_name;
 use crate::heap::{BufferViewMeta, CpuDescriptorSlot, UavTextureSubresource};
-use crate::resource::{DualDepthUavState, ID3D12Resource, ResourceHandle};
+use crate::resource::{
+    BufferHandleResolution, DualDepthUavState, ID3D12Resource, ResolvedBufferHandle,
+    ResourceHandle, ScopedTimelineEpoch,
+};
 use crate::trace::{
     DepthUavViewDiag, classify_host_pipeline_error, is_depth_or_typeless_texture,
     trace_create_rtas_srv, trace_depth_uav_view, trace_device_slot, trace_rtv_dsv_create,
@@ -136,7 +139,12 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_constant_buffer_view(
 }
 
 enum ResolvedBufferBase {
-    Ready { base: u64, avail: Option<u64> },
+    Ready {
+        buf_id: Option<gantry_host_api::BufferId>,
+        base: u64,
+        avail: Option<u64>,
+        slab_offset_base: u64,
+    },
     Null,
     Unmapped,
 }
@@ -144,30 +152,35 @@ enum ResolvedBufferBase {
 /// Resolve the host base device address and available byte span for a buffer SRV/UAV.
 ///
 /// - When `HostGpu::buffer_address` returns a non-zero address, `base` is
-///   `addr + res.host_buffer_offset()`. `res.desc.width` is already this resource's own byte span
-///   starting at `host_buffer_offset()` (including aliased UMA slab views covering
-///   `(host_buffer_offset .. host_buffer_offset + desc.width)`), intersected with
-///   `host.buffer_desc(buf_id).size - host_buffer_offset()` when available so the view never
-///   overruns the backing host buffer.
+///   `addr + resolved.host_offset`. `res.desc.width` is already this resource's own byte span
+///   starting at `resolved.host_offset` (including aliased UMA slab views covering
+///   `(resolved.host_offset .. resolved.host_offset + desc.width)`), intersected with
+///   `host.buffer_desc(resolved.buf_id).size - resolved.host_offset` when available so the view
+///   never overruns the backing host buffer.
 /// - On Xbox auto-import fallback, `avail` intersects `rem` with `res.desc.width` when non-zero.
 /// - Otherwise (`res.gpu_address`), `avail` is `Some(res.desc.width)` when non-zero.
 fn resolve_buffer_view_base_and_avail(
     dev: &DeviceState,
     res: &crate::resource::ResourceInner,
-    buf_id: gantry_host_api::BufferId,
+    resolved: ResolvedBufferHandle,
     offset: u64,
     requested_size: u64,
     op_name: &'static str,
 ) -> ResolvedBufferBase {
     let res_width = res.desc.width;
-    if let Some(addr) = dev.host.buffer_address(buf_id).ok().filter(|&b| b != 0) {
-        let host_off = res.host_buffer_offset();
+    if let Some(addr) = dev
+        .host
+        .buffer_address(resolved.buf_id)
+        .ok()
+        .filter(|&b| b != 0)
+    {
+        let host_off = resolved.host_offset;
         let Some(base) = addr.checked_add(host_off) else {
             return ResolvedBufferBase::Null;
         };
         let host_rem = dev
             .host
-            .buffer_desc(buf_id)
+            .buffer_desc(resolved.buf_id)
             .ok()
             .map(|bd| bd.size.saturating_sub(host_off));
         let avail = match (res_width > 0, host_rem) {
@@ -176,7 +189,12 @@ fn resolve_buffer_view_base_and_avail(
             (false, Some(rem)) => Some(rem),
             (false, None) => None,
         };
-        ResolvedBufferBase::Ready { base, avail }
+        ResolvedBufferBase::Ready {
+            buf_id: Some(resolved.buf_id),
+            base,
+            avail,
+            slab_offset_base: host_off,
+        }
     } else if dev.device_origin == DeviceOrigin::Xbox {
         let requested_end = offset.saturating_add(requested_size);
         let min_span = if res_width > 0 {
@@ -192,7 +210,17 @@ fn resolve_buffer_view_base_and_avail(
                 } else {
                     rem
                 });
-                ResolvedBufferBase::Ready { base, avail }
+                let live_entry = dev
+                    .buffer_addrs
+                    .resolve_covering(res.gpu_address, min_span)
+                    .or_else(|| dev.buffer_addrs.resolve(res.gpu_address));
+                ResolvedBufferBase::Ready {
+                    buf_id: live_entry.map(|(id, _, _)| id),
+                    base,
+                    avail,
+                    slab_offset_base: live_entry
+                        .map_or(resolved.host_offset, |(_, slab_off, _)| slab_off),
+                }
             }
             Err(reason) => {
                 trace_va_translate_miss_with_span(op_name, reason, min_span);
@@ -201,8 +229,10 @@ fn resolve_buffer_view_base_and_avail(
         }
     } else {
         ResolvedBufferBase::Ready {
+            buf_id: Some(resolved.buf_id),
             base: res.gpu_address,
             avail: (res_width > 0).then_some(res_width),
+            slab_offset_base: resolved.host_offset,
         }
     }
 }
@@ -344,8 +374,17 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_shader_resource_view(
     let Some(res) = (unsafe { ID3D12Resource::from_raw(resource) }) else {
         return;
     };
-    match res.state.inner.handle {
-        ResourceHandle::Buffer(buf_id) => {
+    let _epoch = res
+        .state
+        .inner
+        .has_dynamic_import()
+        .then(|| ScopedTimelineEpoch::pin(&dev.state.device_timeline));
+    match res
+        .state
+        .inner
+        .resolve_buffer_handle("CreateShaderResourceView")
+    {
+        BufferHandleResolution::Ready(resolved_buf) => {
             let (offset, requested_size, stride, buf_fmt) = if desc.is_null() {
                 (0u64, res.state.inner.desc.width, 0u32, None)
             } else {
@@ -371,36 +410,40 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_shader_resource_view(
                     typed_fmt,
                 )
             };
-            let bv = match resolve_buffer_view_base_and_avail(
+            let (bv, view_buf_id, slab_offset_base) = match resolve_buffer_view_base_and_avail(
                 &dev.state,
                 &res.state.inner,
-                buf_id,
+                resolved_buf,
                 offset,
                 requested_size,
                 "CreateShaderResourceView",
             ) {
-                ResolvedBufferBase::Ready { base, avail } => {
-                    build_clamped_buffer_view(base, avail, offset, requested_size, stride, buf_fmt)
-                }
-                ResolvedBufferBase::Null => BufferView::raw(0, 0),
+                ResolvedBufferBase::Ready {
+                    buf_id,
+                    base,
+                    avail,
+                    slab_offset_base,
+                } => (
+                    build_clamped_buffer_view(base, avail, offset, requested_size, stride, buf_fmt),
+                    buf_id,
+                    slab_offset_base,
+                ),
+                ResolvedBufferBase::Null => (BufferView::raw(0, 0), None, 0),
                 ResolvedBufferBase::Unmapped => return,
             };
             let buf_meta = if bv.size > 0 {
-                let slab_offset = dev
-                    .state
-                    .host
-                    .buffer_address(buf_id)
-                    .ok()
+                let slab_offset = view_buf_id
+                    .and_then(|id| dev.state.host.buffer_address(id).ok())
                     .filter(|&b| b != 0)
                     .and_then(|b| bv.address.checked_sub(b))
-                    .unwrap_or_else(|| res.state.inner.host_buffer_offset().saturating_add(offset));
+                    .unwrap_or_else(|| slab_offset_base.saturating_add(offset));
                 let guest_va = if res.state.inner.gpu_address != 0 {
                     res.state.inner.gpu_address.saturating_add(offset)
                 } else {
                     0
                 };
                 Some(BufferViewMeta {
-                    slab_id: Some(buf_id),
+                    slab_id: view_buf_id,
                     slab_offset,
                     size: bv.size,
                     stride: bv.stride,
@@ -422,7 +465,11 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_shader_resource_view(
                 buf_meta,
             );
         }
-        ResourceHandle::Texture { id, format } => {
+        BufferHandleResolution::Refused(_) => {}
+        BufferHandleResolution::NotBuffer => {
+            let ResourceHandle::Texture { id, format } = res.state.inner.handle else {
+                return;
+            };
             let rd = res.state.inner.desc;
             let dual = res.state.inner.dual_depth_uav.as_ref();
             let tex_mips = u32::from(rd.mip_levels).max(1);
@@ -755,8 +802,17 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_unordered_access_view(
     let Some(res) = (unsafe { ID3D12Resource::from_raw(resource) }) else {
         return;
     };
-    match res.state.inner.handle {
-        ResourceHandle::Buffer(buf_id) => {
+    let _epoch = res
+        .state
+        .inner
+        .has_dynamic_import()
+        .then(|| ScopedTimelineEpoch::pin(&dev.state.device_timeline));
+    match res
+        .state
+        .inner
+        .resolve_buffer_handle("CreateUnorderedAccessView")
+    {
+        BufferHandleResolution::Ready(resolved_buf) => {
             let (offset, requested_size, stride, buf_fmt) = if desc.is_null() {
                 (0u64, res.state.inner.desc.width, 0u32, None)
             } else {
@@ -782,36 +838,40 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_unordered_access_view(
                     typed_fmt,
                 )
             };
-            let bv = match resolve_buffer_view_base_and_avail(
+            let (bv, view_buf_id, slab_offset_base) = match resolve_buffer_view_base_and_avail(
                 &dev.state,
                 &res.state.inner,
-                buf_id,
+                resolved_buf,
                 offset,
                 requested_size,
                 "CreateUnorderedAccessView",
             ) {
-                ResolvedBufferBase::Ready { base, avail } => {
-                    build_clamped_buffer_view(base, avail, offset, requested_size, stride, buf_fmt)
-                }
-                ResolvedBufferBase::Null => BufferView::raw(0, 0),
+                ResolvedBufferBase::Ready {
+                    buf_id,
+                    base,
+                    avail,
+                    slab_offset_base,
+                } => (
+                    build_clamped_buffer_view(base, avail, offset, requested_size, stride, buf_fmt),
+                    buf_id,
+                    slab_offset_base,
+                ),
+                ResolvedBufferBase::Null => (BufferView::raw(0, 0), None, 0),
                 ResolvedBufferBase::Unmapped => return,
             };
             let buf_meta = if bv.size > 0 {
-                let slab_offset = dev
-                    .state
-                    .host
-                    .buffer_address(buf_id)
-                    .ok()
+                let slab_offset = view_buf_id
+                    .and_then(|id| dev.state.host.buffer_address(id).ok())
                     .filter(|&b| b != 0)
                     .and_then(|b| bv.address.checked_sub(b))
-                    .unwrap_or_else(|| res.state.inner.host_buffer_offset().saturating_add(offset));
+                    .unwrap_or_else(|| slab_offset_base.saturating_add(offset));
                 let guest_va = if res.state.inner.gpu_address != 0 {
                     res.state.inner.gpu_address.saturating_add(offset)
                 } else {
                     0
                 };
                 Some(BufferViewMeta {
-                    slab_id: Some(buf_id),
+                    slab_id: view_buf_id,
                     slab_offset,
                     size: bv.size,
                     stride: bv.stride,
@@ -833,7 +893,11 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_unordered_access_view(
                 buf_meta,
             );
         }
-        ResourceHandle::Texture { id, format } => {
+        BufferHandleResolution::Refused(_) => {}
+        BufferHandleResolution::NotBuffer => {
+            let ResourceHandle::Texture { id, format } = res.state.inner.handle else {
+                return;
+            };
             let rd = res.state.inner.desc;
             let res_dim = rd.dimension;
             let tex_layers = if res_dim == D3D12_RESOURCE_DIMENSION_TEXTURE3D {

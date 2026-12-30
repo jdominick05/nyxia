@@ -101,7 +101,7 @@ pub use exports::{
     GuestAllocationOutcome, GuestLogicalExtent, GuestLogicalExtentQueryCallback,
     GuestLogicalExtentSource, GuestMemoryPin, GuestMemoryPinner, GuestResourceAllocator,
     GuestVirtualAllocation, PinReleaser, RebarBackingResolver, RebarSlabBacking,
-    VirtualAllocationQueryCallback, XboxPageMappingOp, XboxPageMappingOutcome,
+    VirtualAllocationQueryCallback, WeakPinReleaser, XboxPageMappingOp, XboxPageMappingOutcome,
     XboxVirtualMemoryMapper, d3d12_export_table, win64_create_dxgi_factory1,
     win64_create_dxgi_factory2, win64_d3d12_create_device,
     win64_d3d12_create_root_signature_deserializer,

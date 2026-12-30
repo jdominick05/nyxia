@@ -30,7 +30,7 @@ pub use self::ledger::{
 #[cfg(test)]
 pub(crate) use self::physical_change::PhysicalMapTargetOutcome;
 pub(crate) use self::physical_change::{Check, PhysicalChange};
-pub use self::pin_release::GuestPinReleaser;
+pub use self::pin_release::{GuestPinReleaser, WeakGuestPinReleaser};
 pub use self::pins::VirtualRangePin;
 pub(super) use self::state::VirtualMemoryState;
 pub use self::state::{VirtualAllocationInfo, VirtualMemoryBusy};

@@ -5,7 +5,7 @@ mod resource_barrier;
 mod xbox_enhanced;
 
 use crate::enhanced_barriers::adapt_global_barrier_for_kind;
-use crate::resource::{ResourceInner, XboxTextureGuestBacking};
+use crate::resource::{BufferHandleResolution, ResourceInner, XboxTextureGuestBacking};
 use crate::types::{
     D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
 };
@@ -13,8 +13,9 @@ use gantry_host_api::command::{Barrier, Extent3, Offset3, TextureSubresource};
 use gantry_host_api::execution::GlobalBarrier;
 use gantry_host_api::resource::{Format, ResourceState, SubresourceRange, TextureAspect};
 use gantry_host_api::{BufferId, CommandListId, HostGpu, TextureId};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, MutexGuard, Weak};
 
+use super::ID3D12GraphicsCommandList;
 use super::recording::{Recording, ReplayOp};
 use super::shadow_arena::ShadowArenaOwner;
 
@@ -95,6 +96,80 @@ pub(super) fn default_subresource_extent(rd: &D3D12_RESOURCE_DESC, mip: u32) -> 
         1
     };
     Extent3::new(width, height, depth)
+}
+
+/// Outcome of slow-path re-acquisition for an evicted buffer barrier while keeping the barrier
+/// loop alive for any remaining barriers in the slice.
+enum BarrierBufferStep<'a> {
+    Ready {
+        rec: MutexGuard<'a, Recording>,
+        cmd: CommandListId,
+        buf_id: BufferId,
+    },
+    Refused {
+        rec: MutexGuard<'a, Recording>,
+        cmd: CommandListId,
+    },
+    CmdListClosed,
+}
+
+/// Slow path for a buffer barrier whose underlying host import was evicted.
+///
+/// Callers must flush any already-queued barriers before calling this helper so `rec` can be
+/// dropped across `UmaAutoImporter` without reordering earlier barriers. Re-locks `rec`, ends any
+/// render pass, refreshes `cmd`, and verifies the replacement handle under the pinned epoch.
+fn resolve_evicted_barrier_buffer_slow<'a>(
+    obj: &'a ID3D12GraphicsCommandList,
+    rec: MutexGuard<'a, Recording>,
+    res: &ResourceInner,
+    op: &'static str,
+) -> BarrierBufferStep<'a> {
+    drop(rec);
+    for _ in 0..3 {
+        match res.resolve_buffer_handle(op) {
+            BufferHandleResolution::Ready(_) => {
+                let mut rec = obj
+                    .state
+                    .recording
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                rec.end_pass_if_active(&*obj.state.host);
+                let Some(cmd) = rec.active_segment_id_pinned() else {
+                    return BarrierBufferStep::CmdListClosed;
+                };
+                if let Some(Ok(handle)) = res.try_buffer_handle_fast() {
+                    return BarrierBufferStep::Ready {
+                        rec,
+                        cmd,
+                        buf_id: handle.buf_id,
+                    };
+                }
+                drop(rec);
+            }
+            BufferHandleResolution::NotBuffer | BufferHandleResolution::Refused(_) => {
+                let mut rec = obj
+                    .state
+                    .recording
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                rec.end_pass_if_active(&*obj.state.host);
+                let Some(cmd) = rec.active_segment_id_pinned() else {
+                    return BarrierBufferStep::CmdListClosed;
+                };
+                return BarrierBufferStep::Refused { rec, cmd };
+            }
+        }
+    }
+    let mut rec = obj
+        .state
+        .recording
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    rec.end_pass_if_active(&*obj.state.host);
+    let Some(cmd) = rec.active_segment_id_pinned() else {
+        return BarrierBufferStep::CmdListClosed;
+    };
+    BarrierBufferStep::Refused { rec, cmd }
 }
 
 /// Push a D3D12 buffer barrier and, when `buf_id` has a live [`ShadowArenaEntry`], mirror the

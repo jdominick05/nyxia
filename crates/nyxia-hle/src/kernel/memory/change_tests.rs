@@ -264,14 +264,15 @@ fn a_call_refused_for_non_pin_reason_after_releasing_import_does_not_count_pin_r
             .expect("import pin"),
     ));
     let weak = Arc::downgrade(&ctx);
-    ctx.add_guest_pin_releaser(Arc::new(move |_| {
+    let releaser: super::GuestPinReleaser = Arc::new(move |_| {
         if pin.lock().unwrap().take().is_some() {
             // Simulate a concurrent thread freeing the reservation after the pin drops.
             assert!(weak.upgrade().unwrap().virtual_free(va, 0, MEM_RELEASE));
             return vec![(va as u64, PAGE as u64)];
         }
         Vec::new()
-    }));
+    });
+    ctx.add_guest_pin_releaser(Arc::downgrade(&releaser));
 
     let refused = ctx
         .change_physical(
@@ -736,4 +737,82 @@ fn a_refused_change_restores_subpage_decommit_noaccess_inside_physical_view() {
         unsafe { std::ptr::read_volatile((va + host_page) as *const u8) },
         0x77
     );
+}
+
+#[test]
+fn dead_guest_pin_releasers_are_pruned_on_release_and_insert() {
+    const PAGE: usize = ALLOCATION_GRANULARITY;
+    let ctx = test_context(Refusing::new());
+    let va = ctx.virtual_alloc_physical(0, PAGE, 0);
+    assert_ne!(va, 0);
+    let section = Arc::new(PhysicalSection::allocate(PAGE).unwrap());
+    let view = PhysicalMapping {
+        va_offset: 0,
+        len: PAGE,
+        section,
+        section_offset: 0,
+    };
+    ctx.change_physical(
+        "test",
+        &[PhysicalChange {
+            addr: va,
+            len: PAGE,
+            runs: vec![view],
+        }],
+    )
+    .unwrap();
+
+    let dead_calls = Arc::new(AtomicUsize::new(0));
+    let dead_calls_inner = Arc::clone(&dead_calls);
+    let releaser_dead: super::GuestPinReleaser = Arc::new(move |_| {
+        dead_calls_inner.fetch_add(1, Ordering::AcqRel);
+        Vec::new()
+    });
+    ctx.add_guest_pin_releaser(Arc::downgrade(&releaser_dead));
+
+    let pin = std::sync::Mutex::new(Some(
+        ctx.pin_virtual_range_for_import(va, PAGE)
+            .expect("import pin"),
+    ));
+    let live_calls = Arc::new(AtomicUsize::new(0));
+    let live_calls_inner = Arc::clone(&live_calls);
+    let releaser_live: super::GuestPinReleaser = Arc::new(move |_| {
+        live_calls_inner.fetch_add(1, Ordering::AcqRel);
+        if pin.lock().unwrap().take().is_some() {
+            return vec![(va as u64, PAGE as u64)];
+        }
+        Vec::new()
+    });
+    ctx.add_guest_pin_releaser(Arc::downgrade(&releaser_live));
+    // Re-registering the same weak releaser must not duplicate the slot.
+    ctx.add_guest_pin_releaser(Arc::downgrade(&releaser_live));
+    assert_eq!(ctx.guest_pin_releaser_count(), 2);
+
+    // Dropping the first owner leaves a dead weak entry; the next unmap invokes only the live
+    // releaser and prunes the dead entry.
+    drop(releaser_dead);
+    ctx.change_physical(
+        "test",
+        &[PhysicalChange {
+            addr: va,
+            len: PAGE,
+            runs: Vec::new(),
+        }],
+    )
+    .unwrap();
+    assert_eq!(dead_calls.load(Ordering::Acquire), 0);
+    assert_eq!(live_calls.load(Ordering::Acquire), 1);
+    assert_eq!(ctx.guest_pin_releaser_count(), 1);
+
+    // Dropping the remaining owner and inserting a new one prunes the dead entry on insert.
+    drop(releaser_live);
+    let releaser_next: super::GuestPinReleaser = Arc::new(|_| Vec::new());
+    ctx.add_guest_pin_releaser(Arc::downgrade(&releaser_next));
+    assert_eq!(ctx.guest_pin_releaser_count(), 1);
+
+    // Passing an already-dead weak releaser prunes dead slots without inserting a dead entry.
+    let dead_weak = Arc::downgrade(&releaser_next);
+    drop(releaser_next);
+    ctx.add_guest_pin_releaser(dead_weak);
+    assert_eq!(ctx.guest_pin_releaser_count(), 0);
 }

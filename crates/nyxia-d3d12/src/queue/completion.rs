@@ -16,7 +16,9 @@ use crate::query_heap::{
     D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0, D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3,
     D3D12_QUERY_TYPE_TIMESTAMP,
 };
-use crate::resource::{is_committed_readable_guest_range, is_committed_writable_guest_range};
+use crate::resource::{
+    BufferHandleResolution, is_committed_readable_guest_range, is_committed_writable_guest_range,
+};
 use crate::trace::trace_xbox_copymem_skipped;
 
 use super::QUEUE_TIMESTAMP_FREQUENCY_HZ;
@@ -224,6 +226,11 @@ pub(crate) fn execute_query_resolves(resolves: &[QueuedQueryResolve]) {
         } else {
             0
         };
+        let _epoch = r.dst_res.pin_dynamic_timeline_epoch();
+        let live_dst = match r.dst_res.resolve_buffer_handle("ResolveQueryData") {
+            BufferHandleResolution::Ready(live) => Some(live),
+            _ => None,
+        };
         let mut resolved = 0u32;
         while resolved < r.num_queries {
             let batch = (r.num_queries - resolved).min(entries_per_chunk as u32);
@@ -259,13 +266,21 @@ pub(crate) fn execute_query_resolves(resolves: &[QueuedQueryResolve]) {
                 _ => break,
             }
             let rel_offset = u64::from(resolved).saturating_mul(r.entry_size);
-            let Some(host_off) = r.host_offset.checked_add(rel_offset) else {
-                break;
+            let host_ok = if let Some(live) = live_dst {
+                let base_off = if live.buf_id == r.dst_buf_id {
+                    Some(r.host_offset)
+                } else {
+                    live.host_offset.checked_add(r.dst_offset)
+                };
+                let Some(host_off) = base_off.and_then(|b| b.checked_add(rel_offset)) else {
+                    break;
+                };
+                r.dst_res
+                    .write_readback_bytes(live.buf_id, host_off, &chunk)
+                    .is_ok()
+            } else {
+                false
             };
-            let host_ok = r
-                .dst_res
-                .write_readback_bytes(r.dst_buf_id, host_off, &chunk)
-                .is_ok();
             let mirrored = mirror_query_bytes_to_guest_va(item, rel_offset, &chunk);
             if !host_ok && !mirrored {
                 break;

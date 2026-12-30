@@ -12,11 +12,12 @@ use crate::trace::RebarTelemetry;
 use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass};
 use gantry_host_api::{BufferId, GpuError, HostGpu};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use super::copy::align_up_u64;
 
+mod lease;
 mod reach;
 mod release;
 pub(crate) use reach::{committed_slice, past_window};
@@ -1667,10 +1668,10 @@ pub(super) struct ImportedUmaSlab {
     pub(super) buf_id: BufferId,
     pub(super) pin: Box<dyn crate::exports::GuestMemoryPin>,
     pub(super) range_guard: crate::resource::HostImportRangeGuard,
-    /// `true` when this slab overlaps any `MEM_PHYSICAL` reservation (either a stable backing
-    /// pool or a static `MEM_PHYSICAL` allocation), so rare first-time `UpdatePageMappingsX`
-    /// eviction can quiesce and release it if a previously static physical range is targeted.
+    /// `true` when this slab overlaps any `MEM_PHYSICAL` reservation.
     pub(super) touches_physical: bool,
+    /// Monotonic eviction flag flipped before quiesce/destroy in `release.rs`.
+    pub(super) evicted: Arc<AtomicBool>,
 }
 
 pub(super) struct OverlapFallbackBuffer {
@@ -1690,6 +1691,7 @@ pub(super) struct UmaImporterState {
     /// backings so `evict_overlapping_slabs` can quiesce, destroy, and unpin them on demand if
     /// `UpdatePageMappingsX` later remaps their reservation while the `ID3D12Resource` is live.
     pub(super) evictable_placed_imports: Vec<Weak<Mutex<Option<ExternalHostImportBacking>>>>,
+    pub(super) pin_releaser: Option<crate::exports::PinReleaser>,
     pub(super) fallback_buffers: Vec<OverlapFallbackBuffer>,
     pub(super) overlap_fallback_bytes: u64,
     pub(super) overlap_fallback_count: usize,
@@ -1933,19 +1935,6 @@ impl UmaAutoImporter {
         resolver(va, size.max(1))
     }
 
-    /// Return `Some((buf_id, va - slab_base))` if `self` already owns a slab covering
-    /// `[va .. va + size)` without performing any new host import.
-    pub(crate) fn find_existing_slab(&self, va: u64, size: u64) -> Option<(BufferId, u64)> {
-        if !self.is_xbox || va == 0 || size == 0 {
-            return None;
-        }
-        let state = self
-            .imported_regions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        Self::find_covering_slab(&state.slabs, va, size)
-    }
-
     pub(crate) fn virtual_allocation_query(
         &self,
     ) -> Option<&crate::exports::VirtualAllocationQueryCallback> {
@@ -1989,6 +1978,7 @@ impl UmaAutoImporter {
         self
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn find_covering_slab(
         slabs: &[ImportedUmaSlab],
         va: u64,
@@ -2127,6 +2117,7 @@ impl UmaAutoImporter {
                         pin,
                         range_guard,
                         touches_physical,
+                        evicted: Arc::new(AtomicBool::new(false)),
                     });
                     self.buffer_addrs
                         .insert_uma_slab(clamped_start, clamped_size, buf_id);
@@ -2704,6 +2695,7 @@ impl UmaAutoImporter {
     /// Same as [`Self::resolve_or_import_slab`], also returning the exact resolved `effective_va`
     /// (`backing_va` for `ContiguousBacking`, or `va` for `NotAliased`) so callers pairing the
     /// slab offset with a CPU-mapped address stay consistent even across concurrent remaps.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn resolve_or_import_slab_with_va(
         &self,
         va: u64,

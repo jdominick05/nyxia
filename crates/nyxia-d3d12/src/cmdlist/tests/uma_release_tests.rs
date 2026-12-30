@@ -295,3 +295,66 @@ fn eviction_without_quiescence_leaks_pin_and_skips_destroy() {
     assert_eq!(pins.load(Ordering::Acquire), 1);
     assert_eq!(host.destroyed_buffers.load(Ordering::Relaxed), destroyed);
 }
+
+#[test]
+fn weak_pin_releaser_expires_when_device_and_importer_drop() {
+    use crate::device::DeviceOrigin;
+    use crate::dxgi::FrameSink;
+    use crate::exports::{
+        D3D12RuntimeContext, WeakPinReleaser, XboxPageMappingOp, XboxVirtualMemoryMapper,
+        create_runtime_device,
+    };
+
+    struct RecordingMapper {
+        releasers: Mutex<Vec<WeakPinReleaser>>,
+    }
+
+    impl XboxVirtualMemoryMapper for RecordingMapper {
+        fn register_pin_releaser(&self, releaser: WeakPinReleaser) {
+            self.releasers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(releaser);
+        }
+
+        fn apply_page_mappings(&self, _ops: &[XboxPageMappingOp]) -> bool {
+            true
+        }
+    }
+
+    let host: Arc<dyn HostGpu> = Arc::new(ReplayTestHost::new());
+    let sink = Arc::new(FrameSink::new());
+    let mapper = Arc::new(RecordingMapper {
+        releasers: Mutex::new(Vec::new()),
+    });
+    let ctx = D3D12RuntimeContext::new(host, sink, None)
+        .with_xbox_virtual_memory_mapper(Arc::clone(&mapper) as Arc<dyn XboxVirtualMemoryMapper>);
+
+    let dev1 = create_runtime_device(&ctx, DeviceOrigin::Xbox);
+    let dev2 = create_runtime_device(&ctx, DeviceOrigin::Xbox);
+    {
+        let list = mapper.releasers.lock().unwrap();
+        assert_eq!(list.len(), 2);
+        assert!(list[0].upgrade().is_some());
+        assert!(list[1].upgrade().is_some());
+    }
+
+    // Dropping the first device (for example after a failed QueryInterface) drops its importer
+    // and expires its weak pin releaser immediately (no Arc cycle).
+    drop(dev1);
+    {
+        let list = mapper.releasers.lock().unwrap();
+        assert!(
+            list[0].upgrade().is_none(),
+            "dropped device's weak pin releaser must expire"
+        );
+        assert!(
+            list[1].upgrade().is_some(),
+            "live device's weak pin releaser must stay alive"
+        );
+    }
+
+    drop(dev2);
+    let list = mapper.releasers.lock().unwrap();
+    assert!(list[1].upgrade().is_none());
+}

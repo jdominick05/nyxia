@@ -7,7 +7,7 @@ use std::sync::Arc;
 use gantry_host_api::BufferId;
 
 use crate::query_heap::{query_entry_size_for_heap, query_heap_desc};
-use crate::resource::{ID3D12Resource, ResourceHandle, ResourceInner, is_active_resource};
+use crate::resource::{BufferHandleResolution, ID3D12Resource, ResourceInner, is_active_resource};
 use crate::trace::trace_cmdlist_query;
 use crate::types::D3D12_RESOURCE_DIMENSION_BUFFER;
 
@@ -159,14 +159,10 @@ pub(super) unsafe extern "win64" fn cmd_resolve_query_data(
         return;
     };
     let inner = &dst_obj.state.inner;
-    if inner.desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+    if inner.desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER || !inner.is_buffer() {
         trace_cmdlist_query("ResolveQueryData", ty, num_queries, "destination_not_buffer");
         return;
     }
-    let ResourceHandle::Buffer(dst_buf_id) = inner.handle else {
-        trace_cmdlist_query("ResolveQueryData", ty, num_queries, "destination_not_buffer");
-        return;
-    };
     let Some(byte_len) = u64::from(num_queries).checked_mul(entry_size) else {
         trace_cmdlist_query("ResolveQueryData", ty, num_queries, "size_overflow");
         return;
@@ -179,12 +175,6 @@ pub(super) unsafe extern "win64" fn cmd_resolve_query_data(
         trace_cmdlist_query("ResolveQueryData", ty, num_queries, "destination_too_small");
         return;
     }
-    let Some(host_offset) =
-        aligned_destination_buffer_offset.checked_add(inner.host_buffer_offset())
-    else {
-        trace_cmdlist_query("ResolveQueryData", ty, num_queries, "host_offset_overflow");
-        return;
-    };
     {
         let mut rec = obj
             .state
@@ -199,12 +189,72 @@ pub(super) unsafe extern "win64" fn cmd_resolve_query_data(
             trace_cmdlist_query("ResolveQueryData", ty, 0, "noop");
             return;
         }
+        rec.ensure_recording_epoch();
+        let resolved = match inner.try_buffer_handle_fast() {
+            Some(Ok(h)) => h,
+            Some(Err(())) => {
+                drop(rec);
+                let mut out = None;
+                for _ in 0..3 {
+                    match inner.resolve_buffer_handle("ResolveQueryData") {
+                        BufferHandleResolution::Ready(_) => {}
+                        BufferHandleResolution::NotBuffer => {
+                            trace_cmdlist_query(
+                                "ResolveQueryData",
+                                ty,
+                                num_queries,
+                                "destination_not_buffer",
+                            );
+                            return;
+                        }
+                        BufferHandleResolution::Refused(reason) => {
+                            trace_cmdlist_query(
+                                "ResolveQueryData",
+                                ty,
+                                num_queries,
+                                reason.as_str(),
+                            );
+                            return;
+                        }
+                    }
+                    rec = obj
+                        .state
+                        .recording
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    if rec.closed {
+                        trace_cmdlist_query("ResolveQueryData", ty, num_queries, "closed_cmdlist");
+                        return;
+                    }
+                    rec.ensure_recording_epoch();
+                    if let Some(Ok(h)) = inner.try_buffer_handle_fast() {
+                        out = Some(h);
+                        break;
+                    }
+                    drop(rec);
+                }
+                let Some(h) = out else {
+                    trace_cmdlist_query("ResolveQueryData", ty, num_queries, "destination_evicted");
+                    return;
+                };
+                h
+            }
+            None => {
+                trace_cmdlist_query("ResolveQueryData", ty, num_queries, "destination_not_buffer");
+                return;
+            }
+        };
+        let Some(host_offset) = aligned_destination_buffer_offset.checked_add(resolved.host_offset)
+        else {
+            trace_cmdlist_query("ResolveQueryData", ty, num_queries, "host_offset_overflow");
+            return;
+        };
         rec.pending_query_resolves.push(PendingQueryResolve {
             query_type: ty,
             entry_size,
             num_queries,
             dst_res: Arc::clone(inner),
-            dst_buf_id,
+            dst_buf_id: resolved.buf_id,
             dst_offset: aligned_destination_buffer_offset,
             host_offset,
             is_xbox: obj.state.is_xbox,

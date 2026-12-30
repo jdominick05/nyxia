@@ -573,6 +573,7 @@ fn uma_auto_importer_evict_overlapping_placed_imports_coalesces_wait_idle_and_fa
             buf_id: placed_buf,
             pin: placed_pin,
             range_guard: placed_guard,
+            evicted: Arc::new(AtomicBool::new(false)),
         })));
     uma.register_evictable_placed_import(Arc::downgrade(&placed_slot));
     let (_slab_buf, _, _) = uma
@@ -621,6 +622,7 @@ fn uma_auto_importer_evict_overlapping_placed_imports_coalesces_wait_idle_and_fa
             buf_id: fail_buf,
             pin: fail_pin,
             range_guard: fail_guard,
+            evicted: Arc::new(AtomicBool::new(false)),
         })));
     uma.register_evictable_placed_import(Arc::downgrade(&fail_slot));
     assert_eq!(live.load(Ordering::Acquire), 1);

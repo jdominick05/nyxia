@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use nyxia_hle::kernel::{KernelContext, MEM_RELEASE, VirtualRangePin};
+use nyxia_hle::kernel::{GuestPinReleaser, KernelContext, MEM_RELEASE, VirtualRangePin};
 use nyxia_hle::{KernelGuard, nyxia_guest_fn_ptr, register_gamecore_exports};
 use nyxia_os::{default_clock, default_memory};
 use nyxia_vfs::{LooseDirVfs, TitleVfs};
@@ -185,7 +185,7 @@ impl Title {
 }
 
 /// An owner of one import that lets it go when asked for the `on_call`th time.
-fn owner(title: &Title, va: usize, on_call: usize) -> Arc<AtomicUsize> {
+fn owner(title: &Title, va: usize, on_call: usize) -> (Arc<AtomicUsize>, GuestPinReleaser) {
     let pin = title
         .ctx
         .pin_virtual_range_for_import(va, PAGE)
@@ -194,7 +194,7 @@ fn owner(title: &Title, va: usize, on_call: usize) -> Arc<AtomicUsize> {
     let calls = Arc::new(AtomicUsize::new(0));
     let asked = Arc::clone(&calls);
     let ctx = Arc::downgrade(&title.ctx);
-    title.ctx.add_guest_pin_releaser(Arc::new(move |ranges| {
+    let releaser: GuestPinReleaser = Arc::new(move |ranges| {
         assert!(
             ranges
                 .iter()
@@ -210,15 +210,16 @@ fn owner(title: &Title, va: usize, on_call: usize) -> Arc<AtomicUsize> {
             return vec![(va as u64, PAGE as u64)];
         }
         Vec::new()
-    }));
-    calls
+    });
+    title.ctx.add_guest_pin_releaser(Arc::downgrade(&releaser));
+    (calls, releaser)
 }
 
 #[test]
 fn an_unmap_lets_go_of_an_import_and_then_unmaps() {
     let title = title();
     let va = title.mapped();
-    let calls = owner(&title, va + PAGE, 1);
+    let (calls, _releaser) = owner(&title, va + PAGE, 1);
     assert_eq!(title.unmap(&[va, va + PAGE, va + 2 * PAGE]), 1);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(!title.is_mapped(va + PAGE));
@@ -232,7 +233,7 @@ fn an_unmap_lets_go_of_an_import_and_then_unmaps() {
 fn an_import_that_work_still_reads_is_waited_for() {
     let title = title();
     let va = title.mapped();
-    let calls = owner(&title, va, 5);
+    let (calls, _releaser) = owner(&title, va, 5);
     assert_eq!(title.unmap(&[va]), 1);
     assert_eq!(calls.load(Ordering::SeqCst), 5);
     assert!(!title.is_mapped(va));
@@ -330,7 +331,7 @@ fn a_reimport_between_eviction_and_change_is_caught_and_evicted_again() {
     let calls = Arc::new(AtomicUsize::new(0));
     let asked = Arc::clone(&calls);
     let ctx = Arc::downgrade(&title.ctx);
-    title.ctx.add_guest_pin_releaser(Arc::new(move |_| {
+    let releaser: GuestPinReleaser = Arc::new(move |_| {
         let mut held = pin.lock().unwrap();
         let n = asked.fetch_add(1, Ordering::AcqRel) + 1;
         if held.take().is_none() {
@@ -346,7 +347,8 @@ fn a_reimport_between_eviction_and_change_is_caught_and_evicted_again() {
             *held = Some(fresh);
         }
         vec![(va as u64, PAGE as u64)]
-    }));
+    });
+    title.ctx.add_guest_pin_releaser(Arc::downgrade(&releaser));
 
     assert_eq!(title.unmap(&[va]), 1);
     assert_eq!(calls.load(Ordering::Acquire), 2);
@@ -364,7 +366,7 @@ fn two_threads_mapping_overlapping_ranges_concurrently_stay_consistent() {
         // SAFETY: page `idx` is mapped.
         unsafe { std::ptr::write_volatile((va + idx * PAGE) as *mut u8, marker) };
     }
-    let _calls = owner(&title, va + PAGE, 1);
+    let (_calls, _releaser) = owner(&title, va + PAGE, 1);
     let barrier = nyxia_os::test_wait::BoundedBarrier::new(2);
     let ctx_a = Arc::clone(&title.ctx);
     let ctx_b = Arc::clone(&title.ctx);

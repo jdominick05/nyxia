@@ -15,7 +15,7 @@ use nyxia_d3d12::{
     GuestAllocationOrigin, GuestAllocationOriginQueryCallback, GuestAllocationOutcome,
     GuestLogicalExtent, GuestLogicalExtentQueryCallback, GuestLogicalExtentSource, GuestMemoryPin,
     GuestMemoryPinner, GuestResourceAllocator, GuestVirtualAllocation, NativeSwapchainPresenter,
-    PinReleaser, SessionHostGpu, VirtualAllocationQueryCallback, XboxPageMappingOp,
+    SessionHostGpu, VirtualAllocationQueryCallback, WeakPinReleaser, XboxPageMappingOp,
     XboxPageMappingOutcome, XboxVirtualMemoryMapper,
 };
 use nyxia_hle::kernel::{
@@ -163,7 +163,7 @@ impl KernelXboxVirtualMemoryMapper {
 }
 
 impl XboxVirtualMemoryMapper for KernelXboxVirtualMemoryMapper {
-    fn register_pin_releaser(&self, releaser: PinReleaser) {
+    fn register_pin_releaser(&self, releaser: WeakPinReleaser) {
         self.kernel.add_guest_pin_releaser(releaser);
     }
 

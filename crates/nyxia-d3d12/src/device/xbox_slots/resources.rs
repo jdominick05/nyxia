@@ -3,10 +3,12 @@
 use crate::com::{E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, GUID, HRESULT, S_FALSE, S_OK};
 use crate::exports::BackingAlias;
 use crate::resource::{
-    DualDepthUavState, ExternalHostImportBacking, GuestVaSync, ResourceHandle,
-    XboxTextureGuestBacking, compute_xbox_texture_layout, is_committed_readable_guest_range,
-    new_resource_with_aliased_host_import_and_drop_hook, new_resource_with_drop_hook,
-    new_resource_with_dual_depth_uav_and_reaper, new_resource_with_evictable_external_host_import,
+    DualDepthUavState, DynamicImportedBacking, ExternalHostImportBacking, GuestVaSync,
+    ResourceHandle, XboxTextureGuestBacking, compute_xbox_texture_layout,
+    is_committed_readable_guest_range, new_resource_with_aliased_host_import_and_drop_hook,
+    new_resource_with_drop_hook, new_resource_with_dual_depth_uav_and_reaper,
+    new_resource_with_dynamic_aliased_host_import_and_drop_hook,
+    new_resource_with_evictable_external_host_import_and_importer,
     new_resource_with_external_host_import_and_drop_hook,
     new_resource_with_guest_allocation_and_xbox_texture_backing,
     new_resource_with_guest_va_sync_and_drop_hook,
@@ -33,6 +35,7 @@ use gantry_host_api::resource::{
 };
 use std::ffi::c_void;
 use std::mem::align_of;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::super::resources::{
@@ -391,14 +394,14 @@ unsafe fn xbox_create_placed_resource_x_inner(
                     } else if is_contiguous_alias || !req_touches_physical {
                         dev.state
                             .uma_importer
-                            .resolve_or_import_slab_with_va(resource_location, rd.width)
+                            .resolve_or_import_slab_lease(resource_location, rd.width)
+                            .ok()
                     } else {
                         dev.state
                             .uma_importer
-                            .find_existing_slab(effective_va, rd.width)
-                            .map(|(buf_id, offset)| (buf_id, offset, effective_va))
+                            .find_existing_slab_lease(effective_va, rd.width)
                     };
-                    if let Some((slab_buf_id, slab_offset, slab_va)) = initial_slab {
+                    if let Some(lease) = initial_slab {
                         // Do not insert `(slab_va, rd.width, slab_buf_id)` into `buffer_addrs`:
                         // `UmaAutoImporter` already registered the covering `(slab_base, slab_size,
                         // slab_buf_id)` entry (keyed by `backing_va` for aliased ranges), and
@@ -410,19 +413,26 @@ unsafe fn xbox_create_placed_resource_x_inner(
                             rd.width,
                             None,
                         );
-                        new_resource_with_aliased_host_import_and_drop_hook(
+                        let dynamic_import = lease.evicted.map(|evicted| {
+                            DynamicImportedBacking::new(
+                                evicted,
+                                Some(Arc::clone(&dev.state.uma_importer)),
+                            )
+                        });
+                        new_resource_with_dynamic_aliased_host_import_and_drop_hook(
                             Arc::clone(&dev.state.host),
-                            ResourceHandle::Buffer(slab_buf_id),
-                            slab_offset,
+                            ResourceHandle::Buffer(lease.buf_id),
+                            lease.host_offset,
                             rd,
                             D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
                             D3D12_HEAP_FLAG_NONE,
                             MemoryClass::Upload,
                             resource_location,
                             &dev.state.upload_tracker,
-                            slab_va as usize,
+                            lease.map_addr,
                             Arc::clone(&dev.state.uma_importer)
                                 as Arc<dyn std::any::Any + Send + Sync>,
+                            dynamic_import,
                             Some(on_drop),
                         )
                     } else {
@@ -477,6 +487,7 @@ unsafe fn xbox_create_placed_resource_x_inner(
                             Evictable(
                                 gantry_host_api::BufferId,
                                 crate::resource::EvictableExternalHostImport,
+                                Arc<AtomicBool>,
                             ),
                         }
                         let imported_backing = if let Some(import_size) = import_size {
@@ -534,6 +545,7 @@ unsafe fn xbox_create_placed_resource_x_inner(
                                                     buf_id,
                                                 );
                                                 if import_touches_physical {
+                                                    let evicted = Arc::new(AtomicBool::new(false));
                                                     let evictable = Arc::new(Mutex::new(Some(
                                                         ExternalHostImportBacking {
                                                             base: effective_va,
@@ -541,6 +553,7 @@ unsafe fn xbox_create_placed_resource_x_inner(
                                                             buf_id,
                                                             pin,
                                                             range_guard,
+                                                            evicted: Arc::clone(&evicted),
                                                         },
                                                     )));
                                                     dev.state
@@ -549,7 +562,7 @@ unsafe fn xbox_create_placed_resource_x_inner(
                                                             Arc::downgrade(&evictable),
                                                         );
                                                     Some(PlacedExternalImport::Evictable(
-                                                        buf_id, evictable,
+                                                        buf_id, evictable, evicted,
                                                     ))
                                                 } else {
                                                     Some(PlacedExternalImport::Direct(
@@ -601,14 +614,27 @@ unsafe fn xbox_create_placed_resource_x_inner(
                                         Some(on_drop),
                                     )
                                 }
-                                PlacedExternalImport::Evictable(buf_id, evictable) => {
-                                    let on_drop = register_placed_buffer_drop_hook(
-                                        &dev.state.buffer_addrs,
-                                        resource_location,
-                                        rd.width,
-                                        Some(buf_id),
+                                PlacedExternalImport::Evictable(buf_id, evictable, evicted) => {
+                                    let token = dev
+                                        .state
+                                        .buffer_addrs
+                                        .insert_placed_extent(resource_location, rd.width);
+                                    let buffer_addrs = Arc::clone(&dev.state.buffer_addrs);
+                                    let evicted_for_drop = Arc::clone(&evicted);
+                                    let on_drop: Box<dyn FnOnce() + Send + Sync> =
+                                        Box::new(move || {
+                                            if !evicted_for_drop.load(Ordering::Acquire) {
+                                                buffer_addrs.remove_by_id(buf_id);
+                                            }
+                                            if let Some(token) = token {
+                                                buffer_addrs.remove_placed_extent(token);
+                                            }
+                                        });
+                                    let dynamic_import = DynamicImportedBacking::new(
+                                        evicted,
+                                        Some(Arc::clone(&dev.state.uma_importer)),
                                     );
-                                    new_resource_with_evictable_external_host_import(
+                                    new_resource_with_evictable_external_host_import_and_importer(
                                         Arc::clone(&dev.state.host),
                                         ResourceHandle::Buffer(buf_id),
                                         rd,
@@ -619,6 +645,7 @@ unsafe fn xbox_create_placed_resource_x_inner(
                                         &dev.state.upload_tracker,
                                         effective_va as usize,
                                         evictable,
+                                        dynamic_import,
                                         on_drop,
                                     )
                                 }
@@ -626,10 +653,10 @@ unsafe fn xbox_create_placed_resource_x_inner(
                         } else if !is_non_contiguous_alias
                             && !is_contiguous_alias
                             && req_touches_physical
-                            && let Some((slab_buf_id, slab_offset, slab_va)) = dev
+                            && let Ok(lease) = dev
                                 .state
                                 .uma_importer
-                                .resolve_or_import_slab_with_va(resource_location, rd.width)
+                                .resolve_or_import_slab_lease(resource_location, rd.width)
                         {
                             // Unaligned or overlapping static `MEM_PHYSICAL` placed buffer: coalesce
                             // onto a bounded zero-copy slab instead of falling back to `GuestVaSync`.
@@ -640,19 +667,26 @@ unsafe fn xbox_create_placed_resource_x_inner(
                                 rd.width,
                                 None,
                             );
-                            new_resource_with_aliased_host_import_and_drop_hook(
+                            let dynamic_import = lease.evicted.map(|evicted| {
+                                DynamicImportedBacking::new(
+                                    evicted,
+                                    Some(Arc::clone(&dev.state.uma_importer)),
+                                )
+                            });
+                            new_resource_with_dynamic_aliased_host_import_and_drop_hook(
                                 Arc::clone(&dev.state.host),
-                                ResourceHandle::Buffer(slab_buf_id),
-                                slab_offset,
+                                ResourceHandle::Buffer(lease.buf_id),
+                                lease.host_offset,
                                 rd,
                                 D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
                                 D3D12_HEAP_FLAG_NONE,
                                 MemoryClass::Upload,
                                 resource_location,
                                 &dev.state.upload_tracker,
-                                slab_va as usize,
+                                lease.map_addr,
                                 Arc::clone(&dev.state.uma_importer)
                                     as Arc<dyn std::any::Any + Send + Sync>,
+                                dynamic_import,
                                 Some(on_drop),
                             )
                         } else {

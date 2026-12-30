@@ -1,0 +1,249 @@
+//! Slab leases and on-demand re-acquisition for placed buffers over imported UMA slabs.
+
+use super::*;
+
+/// Resolved host buffer backing over a UMA slab (or ReBAR slab / evictable placed import),
+/// paired with its monotonic eviction flag (`None` for non-evictable backings).
+#[derive(Clone)]
+pub(crate) struct SlabLease {
+    pub(crate) buf_id: BufferId,
+    pub(crate) host_offset: u64,
+    pub(crate) map_addr: usize,
+    pub(crate) evicted: Option<Arc<AtomicBool>>,
+}
+
+impl UmaAutoImporter {
+    /// Return the owning device's timeline tracker, if attached.
+    #[inline]
+    pub(crate) fn device_timeline(&self) -> Option<&Arc<crate::resource::DeviceTimeline>> {
+        self.device_timeline.as_ref()
+    }
+
+    /// Return `Some((buf_id, va - slab_base))` if `self` already owns a slab covering
+    /// `[va .. va + size)` without performing any new host import.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn find_existing_slab(&self, va: u64, size: u64) -> Option<(BufferId, u64)> {
+        self.find_existing_slab_lease(va, size)
+            .map(|lease| (lease.buf_id, lease.host_offset))
+    }
+
+    /// Return a [`SlabLease`] if `self` already owns a live slab covering `[va .. va + size)`
+    /// without performing any new host import.
+    pub(crate) fn find_existing_slab_lease(&self, va: u64, size: u64) -> Option<SlabLease> {
+        if !self.is_xbox || va == 0 || size == 0 {
+            return None;
+        }
+        let state = self
+            .imported_regions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        Self::find_covering_slab_lease(&state.slabs, va, size)
+    }
+
+    pub(super) fn find_covering_slab_lease(
+        slabs: &[ImportedUmaSlab],
+        va: u64,
+        size: u64,
+    ) -> Option<SlabLease> {
+        let req_end = va.checked_add(size)?;
+        let map_addr = usize::try_from(va).ok()?;
+        for slab in slabs.iter().rev() {
+            let slab_end = slab.base.saturating_add(slab.size);
+            if va >= slab.base && req_end <= slab_end && !slab.evicted.load(Ordering::SeqCst) {
+                return Some(SlabLease {
+                    buf_id: slab.buf_id,
+                    host_offset: va - slab.base,
+                    map_addr,
+                    evicted: slab.touches_physical.then(|| Arc::clone(&slab.evicted)),
+                });
+            }
+        }
+        None
+    }
+
+    fn find_covering_evictable_placed_locked(
+        placed: &[Weak<Mutex<Option<ExternalHostImportBacking>>>],
+        va: u64,
+        size: u64,
+    ) -> Option<SlabLease> {
+        let req_end = va.checked_add(size)?;
+        let map_addr = usize::try_from(va).ok()?;
+        for weak in placed.iter().rev() {
+            let Some(slot_arc) = weak.upgrade() else {
+                continue;
+            };
+            let slot = slot_arc.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(backing) = slot.as_ref() {
+                let backing_end = backing.base.saturating_add(backing.size);
+                if va >= backing.base
+                    && req_end <= backing_end
+                    && !backing.evicted.load(Ordering::SeqCst)
+                {
+                    return Some(SlabLease {
+                        buf_id: backing.buf_id,
+                        host_offset: va - backing.base,
+                        map_addr,
+                        evicted: Some(Arc::clone(&backing.evicted)),
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    /// Resolve a covering live host slab (or ReBAR slab / evictable placed import) for
+    /// `[va .. va + size)`, or import a fresh committed readable Xbox UMA slab covering it.
+    ///
+    /// Returns a [`SlabLease`] carrying the host handle, offset, CPU-accessible VA, and monotonic
+    /// eviction flag (for `MEM_PHYSICAL` imports), or a static reason string on refusal.
+    pub(crate) fn resolve_or_import_slab_lease(
+        &self,
+        va: u64,
+        size: u64,
+    ) -> Result<SlabLease, &'static str> {
+        if !self.is_xbox {
+            return Err("not_xbox");
+        }
+        if va == 0 {
+            return Err("zero_va");
+        }
+        if size == 0 {
+            return Err("zero_size");
+        }
+        if size > self.max_window {
+            return Err("exceeds_max_window");
+        }
+        if va.checked_add(size).is_none() {
+            return Err("overflow");
+        }
+        let query = self.virtual_allocation_query.as_ref();
+        let align = self
+            .host
+            .host_memory_import_alignment()
+            .filter(|&a| a != 0 && a.is_power_of_two());
+        for attempt in 0..3usize {
+            let target_va = match self.resolve_backing_alias(va, size) {
+                BackingAlias::ContiguousBacking { backing_va } => {
+                    if backing_va == 0 {
+                        return Err("unmapped");
+                    }
+                    if backing_va.checked_add(size).is_none() {
+                        return Err("overflow");
+                    }
+                    backing_va
+                }
+                BackingAlias::NonContiguousOrUnmapped => return Err("non_contiguous_alias"),
+                BackingAlias::NotAliased => va,
+            };
+            if let Some(slab) = self.try_resolve_and_register_rebar(target_va, size) {
+                self.rebar_telemetry.record_uma_direct_hit();
+                let Ok(map_addr) = usize::try_from(target_va) else {
+                    return Err("overflow");
+                };
+                return Ok(SlabLease {
+                    buf_id: slab.buffer_id,
+                    host_offset: target_va - slab.base_va as u64,
+                    map_addr,
+                    evicted: None,
+                });
+            }
+            let Some(align) = align else {
+                return Err("no_import_align");
+            };
+            let Some(query) = query else {
+                return Err("no_query");
+            };
+            if self.memory_pinner.is_none() {
+                return Err("no_pinner");
+            }
+            let Ok(target_va_usize) = usize::try_from(target_va) else {
+                return Err("overflow");
+            };
+            {
+                let state = self
+                    .imported_regions
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if let Some(lease) = Self::find_covering_slab_lease(&state.slabs, target_va, size) {
+                    return Ok(lease);
+                }
+            }
+            let initial_is_physical = query(target_va_usize).is_some_and(|info| info.is_physical);
+            let min_aligned_size = align_up_u64(size, align).unwrap_or(self.max_window);
+            let phys_cap = MAX_PHYSICAL_UMA_IMPORT_WINDOW.max(min_aligned_size);
+            let span_cap = if initial_is_physical {
+                self.max_window.min(phys_cap)
+            } else {
+                self.max_window
+            };
+            let (span_base, span_size) =
+                contiguous_committed_readable_span(query, target_va, size, span_cap)?;
+            let touches_physical = range_touches_physical_allocation(query, target_va, size);
+            let window_cap = if touches_physical {
+                if self.max_window == 0 {
+                    0
+                } else {
+                    effective_uma_max_window(phys_cap, self.max_window, align)
+                }
+            } else {
+                self.max_window
+            };
+            let Some((win_start, win_size)) = compute_uma_auto_import_window_with_cap(
+                target_va, size, span_base, span_size, align, window_cap,
+            ) else {
+                return Err("unaligned");
+            };
+            let Some(win_end) = win_start.checked_add(win_size) else {
+                return Err("overflow");
+            };
+            if win_end.saturating_sub(target_va) < size {
+                return Err("unaligned");
+            }
+            if !is_committed_readable_guest_range(query, win_start, win_size) {
+                return Err("unreadable");
+            }
+            let mut state = self
+                .imported_regions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(lease) = Self::find_covering_slab_lease(&state.slabs, target_va, size) {
+                return Ok(lease);
+            }
+            match self.try_import_clamped_slab_locked(
+                &mut state.slabs,
+                target_va_usize,
+                size,
+                win_start,
+                win_end,
+                align,
+            ) {
+                Ok((slab_base, _slab_size, buf_id)) => {
+                    let evicted = state
+                        .slabs
+                        .last()
+                        .filter(|s| s.buf_id == buf_id && s.touches_physical)
+                        .map(|s| Arc::clone(&s.evicted));
+                    return Ok(SlabLease {
+                        buf_id,
+                        host_offset: target_va - slab_base,
+                        map_addr: target_va_usize,
+                        evicted,
+                    });
+                }
+                Err("alias_changed") if attempt + 1 < 3 => continue,
+                Err("import_overlap") => {
+                    if let Some(lease) = Self::find_covering_evictable_placed_locked(
+                        &state.evictable_placed_imports,
+                        target_va,
+                        size,
+                    ) {
+                        return Ok(lease);
+                    }
+                    return Err("import_overlap");
+                }
+                Err(reason) => return Err(reason),
+            }
+        }
+        Err("alias_changed")
+    }
+}

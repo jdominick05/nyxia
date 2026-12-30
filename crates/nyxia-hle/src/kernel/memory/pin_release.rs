@@ -6,7 +6,7 @@
 //! away while a pin is held.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use crate::kernel::KernelContext;
 
@@ -15,15 +15,19 @@ use crate::kernel::KernelContext;
 /// its pin stays until then. Must not be called while a lock of the guest memory state is held.
 pub type GuestPinReleaser = Arc<dyn Fn(&[(u64, u64)]) -> Vec<(u64, u64)> + Send + Sync>;
 
+/// Weak handle to a [`GuestPinReleaser`] retained by a live device/importer so dropped devices are
+/// pruned instead of accumulating in [`KernelContext`].
+pub type WeakGuestPinReleaser = Weak<dyn Fn(&[(u64, u64)]) -> Vec<(u64, u64)> + Send + Sync>;
+
 /// Ranges whose releases are counted one by one.
 const TRACKED_RANGES: usize = 4096;
 
 #[derive(Clone)]
-struct Releaser(GuestPinReleaser);
+struct Releaser(WeakGuestPinReleaser);
 
 impl std::fmt::Debug for Releaser {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("GuestPinReleaser")
+        f.write_str("WeakGuestPinReleaser")
     }
 }
 
@@ -35,30 +39,64 @@ pub(in crate::kernel) struct PinReleaseState {
 }
 
 impl KernelContext {
-    /// Add an owner of imports to ask when a memory call meets an import pin.
-    pub fn add_guest_pin_releaser(&self, releaser: GuestPinReleaser) {
-        self.virtual_memory
+    /// Add a weak owner of imports to ask when a memory call meets an import pin.
+    ///
+    /// Dead entries (whose owner has dropped) are pruned on every insert and duplicate
+    /// registrations of the same releaser are ignored.
+    pub fn add_guest_pin_releaser(&self, releaser: WeakGuestPinReleaser) {
+        let mut guard = self
+            .virtual_memory
             .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let releasers = &mut guard.pin_release.releasers;
+        releasers.retain(|entry| entry.0.strong_count() > 0);
+        if releaser.strong_count() == 0 || releasers.iter().any(|entry| entry.0.ptr_eq(&releaser)) {
+            return;
+        }
+        releasers.push(Releaser(releaser));
+    }
+
+    /// Ask every live owner to let go of the imports over `ranges`, without a lock of this context
+    /// held. Dead entries are pruned when encountered.
+    pub(super) fn release_guest_imports(&self, ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
+        let (live, saw_dead) = {
+            let guard = self
+                .virtual_memory
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut live = Vec::with_capacity(guard.pin_release.releasers.len());
+            let mut saw_dead = false;
+            for entry in &guard.pin_release.releasers {
+                if let Some(releaser) = entry.0.upgrade() {
+                    live.push(releaser);
+                } else {
+                    saw_dead = true;
+                }
+            }
+            (live, saw_dead)
+        };
+        if saw_dead {
+            let mut guard = self
+                .virtual_memory
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            guard
+                .pin_release
+                .releasers
+                .retain(|entry| entry.0.strong_count() > 0);
+        }
+        live.iter().flat_map(|releaser| releaser(ranges)).collect()
+    }
+
+    /// Number of stored pin-releaser slots (test helper).
+    #[cfg(test)]
+    pub(crate) fn guest_pin_releaser_count(&self) -> usize {
+        self.virtual_memory
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .pin_release
             .releasers
-            .push(Releaser(releaser));
-    }
-
-    /// Ask every owner to let go of the imports over `ranges`, without a lock of this context held.
-    pub(super) fn release_guest_imports(&self, ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
-        let releasers = {
-            self.virtual_memory
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .pin_release
-                .releasers
-                .clone()
-        };
-        releasers
-            .iter()
-            .flat_map(|releaser| (releaser.0)(ranges))
-            .collect()
+            .len()
     }
 
     /// Count a call that met a pin, and report it at each power of two, as well as a range that
