@@ -157,13 +157,20 @@ impl RunSummary {
             .max(self.gpu_milestones.device_lost_submissions)
     }
 
-    /// Total skips reported by `summary.json` counters (`gpu_milestones` plus
-    /// `direct_mesh_dispatch.skipped`).
+    /// Total skips reported by `summary.json` counters without double- or
+    /// triple-counting overlapping mesh-draw counters (`direct_mesh_dispatch.skipped`
+    /// and `gpu_milestones.mesh_draws_skipped` overlap with the per-reason draw
+    /// skip counters, never with compute dispatch skip counters).
     #[must_use]
     pub fn total_summary_skips(&self) -> u64 {
+        let mesh_skips = self
+            .gpu_milestones
+            .mesh_draws_skipped
+            .max(self.direct_mesh_dispatch.map_or(0, |m| m.skipped));
         self.gpu_milestones
-            .total_skips()
-            .saturating_add(self.direct_mesh_dispatch.map_or(0, |m| m.skipped))
+            .draw_skips_by_reason()
+            .max(mesh_skips)
+            .saturating_add(self.gpu_milestones.dispatch_skips_by_reason())
     }
 
     /// Best known last presented frame index from `summary.json`.
@@ -267,17 +274,30 @@ pub struct GpuMilestonesSummary {
 }
 
 impl GpuMilestonesSummary {
-    /// Sum of tracked draw/dispatch skip counters.
+    /// Sum of mutually exclusive per-reason draw skip counters (`*_draws_skipped`).
     #[must_use]
-    pub fn total_skips(&self) -> u64 {
+    pub fn draw_skips_by_reason(&self) -> u64 {
         self.unavailable_pso_draws_skipped
-            .saturating_add(self.unavailable_pso_dispatches_skipped)
             .saturating_add(self.inline_va_draws_skipped)
-            .saturating_add(self.inline_va_dispatches_skipped)
             .saturating_add(self.unbounded_psb_bitcast_draws_skipped)
+    }
+
+    /// Sum of mutually exclusive per-reason compute dispatch skip counters.
+    #[must_use]
+    pub fn dispatch_skips_by_reason(&self) -> u64 {
+        self.unavailable_pso_dispatches_skipped
+            .saturating_add(self.inline_va_dispatches_skipped)
             .saturating_add(self.unbounded_psb_bitcast_dispatches_skipped)
             .saturating_add(self.rt_stage_gated_dispatches_skipped)
-            .saturating_add(self.mesh_draws_skipped)
+    }
+
+    /// Tracked draw/dispatch skips without double-counting `mesh_draws_skipped`
+    /// against the per-reason draw skip counters.
+    #[must_use]
+    pub fn total_skips(&self) -> u64 {
+        self.draw_skips_by_reason()
+            .max(self.mesh_draws_skipped)
+            .saturating_add(self.dispatch_skips_by_reason())
     }
 }
 

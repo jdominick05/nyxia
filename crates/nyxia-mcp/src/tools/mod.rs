@@ -57,21 +57,62 @@ pub fn dispatch_tool(
     name: &str,
     args: &Map<String, Value>,
 ) -> Option<CallToolResult> {
-    let result = match name {
-        "runs" => runs::call(root, args),
-        "overview" => overview::call(root, args),
-        "verdict" => verdict::call(root, args),
-        "frames" => frames::call(root, args),
-        "skips" => skips::call(root, args),
-        "faults" => faults::call(root, args),
-        "memory" => memory::call(root, args),
-        "log" => log::call(root, args),
-        "compare" => compare::call(root, args),
-        "picture" => picture::call(root, args),
-        "shader" => shader::call(root, args),
+    type DefFn = fn() -> ToolDefinition;
+    type CallFn = fn(&RunsRoot, &Map<String, Value>) -> CallToolResult;
+
+    let (def_fn, call_fn): (DefFn, CallFn) = match name {
+        "runs" => (runs::definition, runs::call),
+        "overview" => (overview::definition, overview::call),
+        "verdict" => (verdict::definition, verdict::call),
+        "frames" => (frames::definition, frames::call),
+        "skips" => (skips::definition, skips::call),
+        "faults" => (faults::definition, faults::call),
+        "memory" => (memory::definition, memory::call),
+        "log" => (log::definition, log::call),
+        "compare" => (compare::definition, compare::call),
+        "picture" => (picture::definition, picture::call),
+        "shader" => (shader::definition, shader::call),
         _ => return None,
     };
-    Some(result)
+    if !args.is_empty()
+        && let Err(err) = reject_unknown_args(name, &def_fn().input_schema, args)
+    {
+        return Some(err);
+    }
+    Some(call_fn(root, args))
+}
+
+fn reject_unknown_args(
+    tool_name: &str,
+    input_schema: &Value,
+    args: &Map<String, Value>,
+) -> Result<(), CallToolResult> {
+    if input_schema
+        .get("additionalProperties")
+        .and_then(Value::as_bool)
+        != Some(false)
+    {
+        return Ok(());
+    }
+    let allowed = input_schema.get("properties").and_then(Value::as_object);
+    let mut unknown: Vec<&str> = args
+        .keys()
+        .filter(|k| allowed.is_none_or(|props| !props.contains_key(k.as_str())))
+        .map(String::as_str)
+        .collect();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    unknown.sort_unstable();
+    let mut allowed_names: Vec<&str> = allowed
+        .map(|props| props.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    allowed_names.sort_unstable();
+    let joined_unknown = unknown.join(", ");
+    let joined_allowed = allowed_names.join(", ");
+    Err(CallToolResult::tool_error(format!(
+        "unknown argument(s) for '{tool_name}': {joined_unknown} (allowed: {joined_allowed})"
+    )))
 }
 
 /// Extract a required non-empty string argument.

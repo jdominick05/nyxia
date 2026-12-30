@@ -157,6 +157,12 @@ pub fn call(root: &RunsRoot, args: &Map<String, Value>) -> CallToolResult {
                         csv.skipped_rows
                     ));
                 }
+                if csv.stats.trailing_partial_line {
+                    notes.push(
+                        "mem.csv ends with an incomplete line (cut off or still growing)"
+                            .to_owned(),
+                    );
+                }
                 if csv.stats.non_utf8_lines > 0 {
                     notes.push(format!(
                         "{} mem.csv line(s) had non-UTF-8 bytes",
@@ -322,21 +328,33 @@ fn ledger_sample_to_point(sample: &MemoryLedgerSample) -> Option<MemoryPoint> {
     let b2mb = |b: u64| round2(b as f64 / (1024.0 * 1024.0));
     let commit_mb = sample.values.get("private_bytes").copied().map(b2mb);
     let ram_mb = sample.values.get("ws_bytes").copied().map(b2mb);
+    let avail_ram_mb = sample.values.get("sys_available_bytes").copied().map(b2mb);
+    let commit_free_mb = sample
+        .values
+        .get("commit_available_bytes")
+        .copied()
+        .map(b2mb);
     let vram_mb = sample.values.get("vram_bytes").copied().map(b2mb);
     let vram_budget_mb = sample.values.get("vram_budget_bytes").copied().map(b2mb);
     let gpu_allocated_mb = sample.values.get("gpu_allocated_bytes").copied().map(b2mb);
     let unexplained_mb = sample
         .unexplained_bytes
         .map(|b| round2(b as f64 / (1024.0 * 1024.0)));
-    if commit_mb.is_none() && ram_mb.is_none() && vram_mb.is_none() && gpu_allocated_mb.is_none() {
+    if commit_mb.is_none()
+        && ram_mb.is_none()
+        && avail_ram_mb.is_none()
+        && commit_free_mb.is_none()
+        && vram_mb.is_none()
+        && gpu_allocated_mb.is_none()
+    {
         return None;
     }
     Some(MemoryPoint {
         t_ms: sample.t_ms,
         commit_mb,
         ram_mb,
-        avail_ram_mb: None,
-        commit_free_mb: None,
+        avail_ram_mb,
+        commit_free_mb,
         vram_mb,
         vram_budget_mb,
         gpu_allocated_mb,

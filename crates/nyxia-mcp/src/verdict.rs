@@ -10,7 +10,8 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::formats::{
-    FaultParser, is_vk_fault_informational, parse_device_lost_submissions, parse_session_stop,
+    FaultParser, ParsedFault, is_vk_fault_informational, parse_device_lost_submissions,
+    parse_nyxia_frame, parse_nyxia_frame_gpu, parse_session_stop,
 };
 use crate::log_stream::{clip_line, contains_ascii_case_insensitive, stream_lines};
 use crate::summary::{RunSummary, SummaryLoad};
@@ -21,6 +22,9 @@ pub const WATCHDOG_MIN_MS_SINCE_PRESENT: u64 = 25_000;
 
 /// Maximum characters kept per evidence line.
 const MAX_EVIDENCE_CHARS: usize = 320;
+
+/// Maximum recovered watchdog remarks retained in one verdict report.
+const MAX_REMARKS: usize = 32;
 
 /// Classification of how a run ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -72,6 +76,22 @@ pub struct EvidenceItem {
     pub text: String,
 }
 
+/// A guest hang-watchdog event from which the run recovered and continued.
+#[derive(Debug, Clone, Serialize)]
+pub struct WatchdogRemark {
+    /// 1-based line number of the `[nyxia-veh]` watchdog context (or header) in `stderr.log`.
+    pub line: u64,
+    /// Elapsed run time in milliseconds (`t_ms` on the `[nyxia-veh]` header), when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub t_ms: Option<u64>,
+    /// Milliseconds since the last present (`ms_since_present` on the `[nyxia-veh]` context line).
+    pub ms_since_present: u64,
+    /// Whether a matching `[nyxia-kernel] worker_fault_recovery` line recovered this fault.
+    pub recovered_by_worker_fault_recovery: bool,
+    /// Human-readable remark naming the recovered watchdog event and its time.
+    pub text: String,
+}
+
 /// Complete verdict output for one run.
 #[derive(Debug, Clone, Serialize)]
 pub struct VerdictReport {
@@ -79,6 +99,8 @@ pub struct VerdictReport {
     pub reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub remarks: Vec<WatchdogRemark>,
     pub evidence: Vec<EvidenceItem>,
     pub omitted_evidence: u64,
     pub truncated: bool,
@@ -95,9 +117,9 @@ enum EventKind {
     DeviceLostShadowDiag,
     QueueDeviceLost,
     SessionHostClosed,
-    GuestFaultedMain,
+    GuestFaultedMain { code: Option<u32>, rva: Option<u64> },
     VehGuestFault,
-    VehGuestContextWatchdog(u64),
+    VehGuestContextWatchdog,
     WorkerFaultRecovery,
     SessionStop,
     PresentAfterExitRequest,
@@ -113,6 +135,26 @@ struct TimelineEvent {
     stop_reason: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+struct WatchdogCandidate {
+    header_line: u64,
+    context_line: u64,
+    t_ms: Option<u64>,
+    ms_since_present: u64,
+    exception_code: Option<u32>,
+    rva: Option<u64>,
+    recovered_by_worker_fault_recovery: bool,
+    worker_recovery_line: Option<u64>,
+}
+
+struct VerdictDecision {
+    verdict: VerdictKind,
+    reason: String,
+    detail: Option<String>,
+    remarks: Vec<WatchdogRemark>,
+    evidence: Vec<EvidenceItem>,
+}
+
 /// Analyze `stderr.log` (streamed) and `summary.json` to determine how a run ended.
 #[must_use]
 pub fn classify_run(
@@ -123,11 +165,27 @@ pub fn classify_run(
     let mut events: Vec<TimelineEvent> = Vec::new();
     let mut fault_parser = FaultParser::default();
     let mut notes: Vec<String> = Vec::new();
+    let mut last_frame_line: Option<u64> = None;
+    let mut last_frame_before_guest_fault: Option<u64> = None;
+    let mut seen_guest_faulted_main = false;
 
     if let Some(path) = stderr_path {
         match stream_lines(path, |line_no, line| {
             fault_parser.feed(line_no, line);
+            let prev_len = events.len();
             collect_event(line_no, line, &mut events);
+            if events[prev_len..]
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::GuestFaultedMain { .. }))
+            {
+                seen_guest_faulted_main = true;
+            }
+            if parse_nyxia_frame(line_no, line).is_some() || parse_nyxia_frame_gpu(line).is_some() {
+                last_frame_line = Some(line_no);
+                if !seen_guest_faulted_main {
+                    last_frame_before_guest_fault = Some(line_no);
+                }
+            }
             true
         }) {
             Ok(stats) => {
@@ -157,7 +215,9 @@ pub fn classify_run(
         notes.push(summary_note);
     }
 
-    // Add watchdog context events from parsed VEH blocks (so line numbers stay exact).
+    // Add watchdog context events from parsed VEH blocks (so line numbers stay exact)
+    // and collect candidate watchdog faults with recovery metadata.
+    let mut watchdogs: Vec<WatchdogCandidate> = Vec::new();
     for fault in &fault_parser.faults {
         if fault.kind == "guest"
             && let Some(ms) = fault.ms_since_present
@@ -170,30 +230,57 @@ pub fn classify_run(
                 .unwrap_or_else(|| format!("ms_since_present={ms}"));
             events.push(TimelineEvent {
                 line: ctx_line,
-                kind: EventKind::VehGuestContextWatchdog(ms),
+                kind: EventKind::VehGuestContextWatchdog,
                 role: "watchdog_context",
                 text: clip_line(&ctx_text, MAX_EVIDENCE_CHARS),
                 stop_reason: None,
             });
+            let worker_recovery_line = matching_worker_recovery_line(fault, &fault_parser.faults);
+            watchdogs.push(WatchdogCandidate {
+                header_line: fault.line,
+                context_line: ctx_line,
+                t_ms: fault.t_ms,
+                ms_since_present: ms,
+                exception_code: fault.exception_code.as_deref().and_then(parse_hex_u32),
+                rva: fault.rva.as_deref().and_then(parse_hex_u64),
+                recovered_by_worker_fault_recovery: worker_recovery_line.is_some(),
+                worker_recovery_line,
+            });
         }
     }
     events.sort_by_key(|e| e.line);
+    watchdogs.sort_by_key(|w| w.header_line);
 
     let loaded_summary = summary.as_loaded();
-    let (verdict, reason, detail, mut all_evidence) = decide_verdict(&events, loaded_summary);
+    let mut decision = decide_verdict(
+        &events,
+        &fault_parser.faults,
+        &watchdogs,
+        last_frame_line,
+        last_frame_before_guest_fault,
+        loaded_summary,
+    );
+
+    if decision.remarks.len() > MAX_REMARKS {
+        let total_remarks = decision.remarks.len();
+        decision.remarks.truncate(MAX_REMARKS);
+        notes.push(format!(
+            "remarks truncated: showing {MAX_REMARKS} of {total_remarks} recovered watchdog event(s)"
+        ));
+    }
 
     // Ensure proving log lines stay strictly in log order, followed by summary facts.
-    all_evidence.sort_by_key(|item| match item.line {
+    decision.evidence.sort_by_key(|item| match item.line {
         Some(n) => (0u8, n),
         None => (1u8, 0),
     });
 
     let cap = max_evidence.max(1);
-    let total = all_evidence.len();
+    let total = decision.evidence.len();
     let truncated = total > cap;
     let omitted_evidence = total.saturating_sub(cap) as u64;
     if truncated {
-        all_evidence.truncate(cap);
+        decision.evidence.truncate(cap);
         notes.push(format!(
             "evidence truncated: showing {cap} of {total} proving item(s)"
         ));
@@ -201,10 +288,11 @@ pub fn classify_run(
 
     let note = (!notes.is_empty()).then(|| notes.join("; "));
     VerdictReport {
-        verdict,
-        reason,
-        detail,
-        evidence: all_evidence,
+        verdict: decision.verdict,
+        reason: decision.reason,
+        detail: decision.detail,
+        remarks: decision.remarks,
+        evidence: decision.evidence,
         omitted_evidence,
         truncated,
         note,
@@ -287,9 +375,10 @@ fn collect_event(line_no: u64, line: &str, out: &mut Vec<TimelineEvent>) {
     // 6. Main-thread guest fault (`crates/nyxia-app/src/runtime/session.rs:1331,1346`,
     //    `crates/nyxia-app/src/boot_cli/probe.rs:1478`).
     if line.contains("Guest faulted") || line.contains("guest faulted during boot-probe entry") {
+        let (code, rva) = parse_guest_faulted_details(line);
         out.push(TimelineEvent {
             line: line_no,
-            kind: EventKind::GuestFaultedMain,
+            kind: EventKind::GuestFaultedMain { code, rva },
             role: "guest_fault_main",
             text: clip_line(line, MAX_EVIDENCE_CHARS),
             stop_reason: None,
@@ -381,12 +470,20 @@ fn collect_event(line_no: u64, line: &str, out: &mut Vec<TimelineEvent>) {
 
 fn decide_verdict(
     events: &[TimelineEvent],
+    faults: &[ParsedFault],
+    watchdogs: &[WatchdogCandidate],
+    last_frame_line: Option<u64>,
+    last_frame_before_guest_fault: Option<u64>,
     summary: Option<&RunSummary>,
-) -> (VerdictKind, String, Option<String>, Vec<EvidenceItem>) {
-    let first_guest_faulted_line = events
+) -> VerdictDecision {
+    let first_guest_fault_event = events
         .iter()
-        .find(|e| e.kind == EventKind::GuestFaultedMain)
-        .map(|e| e.line);
+        .find(|e| matches!(e.kind, EventKind::GuestFaultedMain { .. }));
+    let first_guest_faulted_line = first_guest_fault_event.map(|e| e.line);
+    let (gf_code, gf_rva) = match first_guest_fault_event.map(|e| e.kind) {
+        Some(EventKind::GuestFaultedMain { code, rva }) => (code, rva),
+        _ => (None, None),
+    };
     let first_veh_fault_line = events
         .iter()
         .find(|e| e.kind == EventKind::VehGuestFault)
@@ -404,6 +501,33 @@ fn decide_verdict(
         .iter()
         .find(|e| e.kind == EventKind::SessionHostClosed)
         .map(|e| e.line);
+
+    let stop_event = events.iter().find(|e| e.kind == EventKind::SessionStop);
+    let present_after_exit = events
+        .iter()
+        .any(|e| e.kind == EventKind::PresentAfterExitRequest);
+    let guest_exited_clean = events.iter().any(|e| e.kind == EventKind::GuestExitedClean);
+    let summary_status = summary.and_then(|s| s.status.as_deref());
+    let summary_faulted = summary_status == Some("FAULTED");
+    let summary_asked_to_close = matches!(
+        summary_status,
+        Some("TIMEOUT" | "EXITED" | "MAP_OK" | "INIT_OK")
+    );
+    let has_stop_or_exit =
+        stop_event.is_some() || present_after_exit || guest_exited_clean || summary_asked_to_close;
+    let summary_running = summary_status == Some("RUNNING")
+        || (summary_status.is_none()
+            && summary.is_some_and(|s| {
+                s.frame_cost
+                    .as_ref()
+                    .is_some_and(|fc| fc.snapshot == "periodic")
+            }));
+    let has_non_watchdog_worker_fault = events.iter().any(|e| {
+        e.kind == EventKind::WorkerFaultRecovery
+            && !watchdogs
+                .iter()
+                .any(|w| w.worker_recovery_line == Some(e.line))
+    });
 
     // Causal cutoff: any "device lost" after `"Guest faulted"` is NEVER a graphics fault.
     let before_guest_fault = |line: u64| first_guest_faulted_line.is_none_or(|g| line < g);
@@ -476,6 +600,7 @@ fn decide_verdict(
                 evidence.push(to_evidence(e));
             }
         }
+        let first_gpu_fault_line = evidence.iter().filter_map(|item| item.line).min();
         if summary_dl_submits > 0 {
             evidence.push(summary_fact(
                 "device_lost_submissions",
@@ -503,76 +628,87 @@ fn decide_verdict(
         } else {
             "gpu_fault"
         };
-        return (
-            VerdictKind::GraphicsFault,
-            "Vulkan host reported a graphics fault or device-lost submission before any guest fault"
-                .to_owned(),
-            Some(detail.to_owned()),
-            evidence,
-        );
-    }
-
-    // --- 2. Guest watchdog (~30 s without a present) ---
-    let watchdog_event = events.iter().find_map(|e| match e.kind {
-        EventKind::VehGuestContextWatchdog(ms) => Some((e.line, ms)),
-        _ => None,
-    });
-    if let Some((_wd_line, ms_since_present)) = watchdog_event {
-        let mut evidence: Vec<EvidenceItem> = events
+        let remarks: Vec<WatchdogRemark> = watchdogs
             .iter()
-            .filter(|e| {
-                matches!(
-                    e.kind,
-                    EventKind::VehGuestFault
-                        | EventKind::VehGuestContextWatchdog(_)
-                        | EventKind::GuestFaultedMain
-                        | EventKind::WorkerFaultRecovery
-                        | EventKind::SessionHostClosed
-                        | EventKind::QueueDeviceLost
-                )
-            })
-            .map(|e| {
-                let mut item = to_evidence(e);
-                if e.kind == EventKind::QueueDeviceLost {
-                    item.role = "post_fault_device_lost";
-                }
-                item
-            })
+            .filter(|w| first_gpu_fault_line.is_none_or(|gl| w.header_line < gl))
+            .map(make_watchdog_remark)
             .collect();
-        if let Some(s) = summary
-            && let Some(st) = &s.status
-        {
-            evidence.push(summary_fact(
-                "summary_status",
-                format!("summary.json status=\"{st}\""),
-            ));
-        }
-        return (
-            VerdictKind::GuestWatchdog,
-            format!(
-                "Guest faulted after {ms_since_present} ms without a present (consistent with the guest's ~30 s hang watchdog)"
-            ),
-            Some(format!("ms_since_present={ms_since_present}")),
+        return VerdictDecision {
+            verdict: VerdictKind::GraphicsFault,
+            reason:
+                "Vulkan host reported a graphics fault or device-lost submission before any guest fault"
+                    .to_owned(),
+            detail: Some(detail.to_owned()),
+            remarks,
             evidence,
-        );
+        };
     }
 
-    // --- 3. Guest fault on the main thread (and then closed session) ---
-    let summary_faulted = summary
-        .and_then(|s| s.status.as_deref())
-        .is_some_and(|st| st == "FAULTED");
+    // --- 2. Fatal guest fault (either the guest's hang watchdog itself or another main-thread fault) ---
     if first_guest_faulted_line.is_some() || summary_faulted {
+        let is_watchdog_fatal = |w: &WatchdogCandidate| -> bool {
+            if w.recovered_by_worker_fault_recovery {
+                return false;
+            }
+            if first_guest_faulted_line.is_some_and(|g| w.header_line > g) {
+                return false;
+            }
+            if last_frame_before_guest_fault.is_some_and(|fl| fl > w.context_line) {
+                return false;
+            }
+            if first_guest_fault_event.is_some() {
+                if let (Some(wc), Some(gc)) = (w.exception_code, gf_code)
+                    && wc != gc
+                {
+                    return false;
+                }
+                if let (Some(wr), Some(gr)) = (w.rva, gf_rva)
+                    && wr != gr
+                {
+                    return false;
+                }
+            } else {
+                // Only `summary.json status="FAULTED"` (no `Guest faulted` line in stderr.log):
+                // if a distinctly later non-watchdog guest fault occurred without worker recovery,
+                // that later fault ended the run rather than the earlier watchdog.
+                let superseded = faults.iter().any(|f| {
+                    f.kind == "guest"
+                        && f.line > w.context_line
+                        && f.ms_since_present
+                            .is_none_or(|m| m < WATCHDOG_MIN_MS_SINCE_PRESENT)
+                        && matching_worker_recovery_line(f, faults).is_none()
+                        && (f
+                            .t_ms
+                            .zip(w.t_ms)
+                            .is_some_and(|(ft, wt)| ft > wt.saturating_add(1_000))
+                            || f.line > w.context_line.saturating_add(20))
+                });
+                if superseded {
+                    return false;
+                }
+            }
+            true
+        };
+
+        if let Some(fatal_wd) = watchdogs.iter().rev().find(|w| is_watchdog_fatal(w)) {
+            return build_watchdog_decision(events, watchdogs, fatal_wd, summary);
+        }
+
+        let recovered_watchdogs: Vec<&WatchdogCandidate> = watchdogs
+            .iter()
+            .filter(|w| first_guest_faulted_line.is_none_or(|g| w.header_line < g))
+            .collect();
         let mut evidence: Vec<EvidenceItem> = events
             .iter()
             .filter(|e| {
                 matches!(
                     e.kind,
                     EventKind::VehGuestFault
-                        | EventKind::GuestFaultedMain
+                        | EventKind::GuestFaultedMain { .. }
                         | EventKind::SessionHostClosed
                         | EventKind::QueueDeviceLost
                         | EventKind::SessionStop
-                )
+                ) && !is_recovered_watchdog_line(e.line, &recovered_watchdogs)
             })
             .map(|e| {
                 let mut item = to_evidence(e);
@@ -599,46 +735,30 @@ fn decide_verdict(
         } else {
             "Guest faulted on the main thread".to_owned()
         };
-        return (
-            VerdictKind::GuestFaultMainThread,
+        let remarks: Vec<WatchdogRemark> = recovered_watchdogs
+            .into_iter()
+            .map(make_watchdog_remark)
+            .collect();
+        return VerdictDecision {
+            verdict: VerdictKind::GuestFaultMainThread,
             reason,
-            had_closed_or_dl.then(|| "followed_by_closed_session".to_owned()),
+            detail: had_closed_or_dl.then(|| "followed_by_closed_session".to_owned()),
+            remarks,
             evidence,
-        );
+        };
     }
 
-    let stop_event = events.iter().find(|e| e.kind == EventKind::SessionStop);
-    let present_after_exit = events
-        .iter()
-        .any(|e| e.kind == EventKind::PresentAfterExitRequest);
-    let guest_exited_clean = events.iter().any(|e| e.kind == EventKind::GuestExitedClean);
-    let summary_status = summary.and_then(|s| s.status.as_deref());
-    let summary_asked_to_close = matches!(
-        summary_status,
-        Some("TIMEOUT" | "EXITED" | "MAP_OK" | "INIT_OK")
-    );
-    let has_stop_or_exit =
-        stop_event.is_some() || present_after_exit || guest_exited_clean || summary_asked_to_close;
-    let summary_running = summary_status == Some("RUNNING")
-        || (summary_status.is_none()
-            && summary.is_some_and(|s| {
-                s.frame_cost
-                    .as_ref()
-                    .is_some_and(|fc| fc.snapshot == "periodic")
-            }));
-    let has_worker_fault = events
-        .iter()
-        .any(|e| e.kind == EventKind::WorkerFaultRecovery);
-
-    // --- 4. Still running (a recovered worker-thread fault does not end the session) ---
+    // --- 3. Still running (a recovered worker or watchdog fault does not end the session) ---
     if summary_running && !has_stop_or_exit {
+        let recovered_refs: Vec<&WatchdogCandidate> = watchdogs.iter().collect();
         let mut evidence = Vec::new();
-        if has_worker_fault {
+        if has_non_watchdog_worker_fault {
             for e in events {
                 if matches!(
                     e.kind,
                     EventKind::VehGuestFault | EventKind::WorkerFaultRecovery
-                ) {
+                ) && !is_recovered_watchdog_line(e.line, &recovered_refs)
+                {
                     evidence.push(to_evidence(e));
                 }
             }
@@ -658,7 +778,7 @@ fn decide_verdict(
                 ),
             ));
         }
-        let (reason, detail) = if has_worker_fault {
+        let (reason, detail) = if has_non_watchdog_worker_fault {
             (
                 "Run summary reports RUNNING and stderr.log contains no terminal stop or fault marker (an earlier worker-thread fault was recovered)".to_owned(),
                 Some("periodic_summary_with_worker_recovery".to_owned()),
@@ -670,42 +790,19 @@ fn decide_verdict(
                 Some("periodic_summary".to_owned()),
             )
         };
-        return (VerdictKind::StillRunning, reason, detail, evidence);
-    }
-
-    // --- 5. Guest fault on another (worker) thread ---
-    if has_worker_fault {
-        let mut evidence: Vec<EvidenceItem> = events
-            .iter()
-            .filter(|e| {
-                matches!(
-                    e.kind,
-                    EventKind::VehGuestFault
-                        | EventKind::WorkerFaultRecovery
-                        | EventKind::SessionStop
-                        | EventKind::SessionHostClosed
-                )
-            })
-            .map(to_evidence)
-            .collect();
-        if let Some(s) = summary
-            && let Some(st) = &s.status
-        {
-            evidence.push(summary_fact(
-                "summary_status",
-                format!("summary.json status=\"{st}\""),
-            ));
-        }
-        return (
-            VerdictKind::GuestFaultOtherThread,
-            "Guest fault occurred on a non-main worker thread (worker_fault_recovery)".to_owned(),
-            Some("worker_fault_recovery".to_owned()),
+        let remarks: Vec<WatchdogRemark> = watchdogs.iter().map(make_watchdog_remark).collect();
+        return VerdictDecision {
+            verdict: VerdictKind::StillRunning,
+            reason,
+            detail,
+            remarks,
             evidence,
-        );
+        };
     }
 
-    // --- 6. Asked to close ---
+    // --- 4. Asked to close (user close, launcher time limit, capture exit, or clean exit) ---
     if has_stop_or_exit {
+        let recovered_refs: Vec<&WatchdogCandidate> = watchdogs.iter().collect();
         let mut evidence: Vec<EvidenceItem> = events
             .iter()
             .filter(|e| {
@@ -715,7 +812,9 @@ fn decide_verdict(
                         | EventKind::PresentAfterExitRequest
                         | EventKind::GuestExitedClean
                         | EventKind::SessionHostClosed
-                )
+                ) || (has_non_watchdog_worker_fault
+                    && e.kind == EventKind::WorkerFaultRecovery
+                    && !is_recovered_watchdog_line(e.line, &recovered_refs))
             })
             .map(to_evidence)
             .collect();
@@ -727,19 +826,93 @@ fn decide_verdict(
         }
         let detail = stop_event
             .and_then(|e| e.stop_reason.clone())
+            .or_else(|| (summary_status == Some("TIMEOUT")).then(|| "timeout".to_owned()))
             .or_else(|| present_after_exit.then(|| "exit_requested".to_owned()))
             .or_else(|| summary_status.map(str::to_ascii_lowercase));
-        let reason = match detail.as_deref() {
+        let base_reason = match detail.as_deref() {
+            Some("window_close") => "Run was closed by the user (window_close)".to_owned(),
+            Some("app_exit") => "Run was closed by the user (app_exit)".to_owned(),
+            Some("return_to_library") => {
+                "Run was closed by the user (return_to_library)".to_owned()
+            }
+            Some("restart_title") => {
+                "Run was closed by the user to restart the title (restart_title)".to_owned()
+            }
+            Some("timeout") => "Run was stopped by the launcher's time limit (timeout)".to_owned(),
+            Some("capture_exit") => {
+                "Run ended after completing a requested capture (capture_exit)".to_owned()
+            }
             Some(r) => format!("Run ended because it was asked to close ({r})"),
             None => "Run ended cleanly after a close request".to_owned(),
         };
-        return (VerdictKind::AskedToClose, reason, detail, evidence);
+        let reason = if has_non_watchdog_worker_fault {
+            format!("{base_reason} (an earlier worker-thread fault was recovered)")
+        } else {
+            base_reason
+        };
+        let remarks: Vec<WatchdogRemark> = watchdogs.iter().map(make_watchdog_remark).collect();
+        return VerdictDecision {
+            verdict: VerdictKind::AskedToClose,
+            reason,
+            detail,
+            remarks,
+            evidence,
+        };
+    }
+
+    // --- 5. Unrecovered guest watchdog (no running/stop/exit summary and no frames after it) ---
+    if let Some(fatal_wd) = watchdogs
+        .iter()
+        .rev()
+        .find(|w| last_frame_line.is_none_or(|fl| fl <= w.context_line))
+    {
+        return build_watchdog_decision(events, watchdogs, fatal_wd, summary);
+    }
+
+    // --- 6. Guest fault on another (worker) thread ---
+    if has_non_watchdog_worker_fault {
+        let recovered_refs: Vec<&WatchdogCandidate> = watchdogs.iter().collect();
+        let mut evidence: Vec<EvidenceItem> = events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.kind,
+                    EventKind::VehGuestFault
+                        | EventKind::WorkerFaultRecovery
+                        | EventKind::SessionStop
+                        | EventKind::SessionHostClosed
+                ) && !is_recovered_watchdog_line(e.line, &recovered_refs)
+            })
+            .map(to_evidence)
+            .collect();
+        if let Some(s) = summary
+            && let Some(st) = &s.status
+        {
+            evidence.push(summary_fact(
+                "summary_status",
+                format!("summary.json status=\"{st}\""),
+            ));
+        }
+        let remarks: Vec<WatchdogRemark> = watchdogs.iter().map(make_watchdog_remark).collect();
+        return VerdictDecision {
+            verdict: VerdictKind::GuestFaultOtherThread,
+            reason: "Guest fault occurred on a non-main worker thread (worker_fault_recovery)"
+                .to_owned(),
+            detail: Some("worker_fault_recovery".to_owned()),
+            remarks,
+            evidence,
+        };
     }
 
     // --- 7. Unknown ---
     // Include any ambiguous lines (such as a lone DeviceLost or VEH header without
     // main/worker confirmation) so the caller sees why the evidence did not decide.
-    let mut evidence: Vec<EvidenceItem> = events.iter().map(to_evidence).collect();
+    let recovered_refs: Vec<&WatchdogCandidate> = watchdogs.iter().collect();
+    let mut evidence: Vec<EvidenceItem> = events
+        .iter()
+        .filter(|e| !is_recovered_watchdog_line(e.line, &recovered_refs))
+        .map(to_evidence)
+        .collect();
     if let Some(st) = summary_status {
         evidence.push(summary_fact(
             "summary_status",
@@ -752,7 +925,168 @@ fn decide_verdict(
     } else {
         "Available log and summary lines do not decisively identify how the run ended".to_owned()
     };
-    (VerdictKind::Unknown, reason, None, evidence)
+    let remarks: Vec<WatchdogRemark> = watchdogs.iter().map(make_watchdog_remark).collect();
+    VerdictDecision {
+        verdict: VerdictKind::Unknown,
+        reason,
+        detail: None,
+        remarks,
+        evidence,
+    }
+}
+
+fn build_watchdog_decision(
+    events: &[TimelineEvent],
+    watchdogs: &[WatchdogCandidate],
+    fatal_wd: &WatchdogCandidate,
+    summary: Option<&RunSummary>,
+) -> VerdictDecision {
+    let earlier_recovered: Vec<&WatchdogCandidate> = watchdogs
+        .iter()
+        .filter(|w| w.header_line < fatal_wd.header_line)
+        .collect();
+    let mut evidence: Vec<EvidenceItem> = events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.kind,
+                EventKind::VehGuestFault
+                    | EventKind::VehGuestContextWatchdog
+                    | EventKind::GuestFaultedMain { .. }
+                    | EventKind::WorkerFaultRecovery
+                    | EventKind::SessionHostClosed
+                    | EventKind::QueueDeviceLost
+            ) && !is_recovered_watchdog_line(e.line, &earlier_recovered)
+        })
+        .map(|e| {
+            let mut item = to_evidence(e);
+            if e.kind == EventKind::QueueDeviceLost {
+                item.role = "post_fault_device_lost";
+            }
+            item
+        })
+        .collect();
+    if let Some(s) = summary
+        && let Some(st) = &s.status
+    {
+        evidence.push(summary_fact(
+            "summary_status",
+            format!("summary.json status=\"{st}\""),
+        ));
+    }
+    let remarks: Vec<WatchdogRemark> = earlier_recovered
+        .into_iter()
+        .map(make_watchdog_remark)
+        .collect();
+    VerdictDecision {
+        verdict: VerdictKind::GuestWatchdog,
+        reason: format!(
+            "Guest faulted after {} ms without a present (consistent with the guest's ~30 s hang watchdog)",
+            fatal_wd.ms_since_present
+        ),
+        detail: Some(format!("ms_since_present={}", fatal_wd.ms_since_present)),
+        remarks,
+        evidence,
+    }
+}
+
+fn is_recovered_watchdog_line(line: u64, recovered: &[&WatchdogCandidate]) -> bool {
+    recovered.iter().any(|w| {
+        line == w.header_line || line == w.context_line || w.worker_recovery_line == Some(line)
+    })
+}
+
+fn make_watchdog_remark(w: &WatchdogCandidate) -> WatchdogRemark {
+    let time_part = match w.t_ms {
+        Some(t_ms) => format!("at t_ms={t_ms} "),
+        None => String::new(),
+    };
+    let recovery_part = if w.recovered_by_worker_fault_recovery {
+        ", worker_fault_recovery"
+    } else {
+        ""
+    };
+    let text = format!(
+        "Recovered from guest hang watchdog {time_part}(ms_since_present={}, L{}{recovery_part}); run continued",
+        w.ms_since_present, w.context_line
+    );
+    WatchdogRemark {
+        line: w.context_line,
+        t_ms: w.t_ms,
+        ms_since_present: w.ms_since_present,
+        recovered_by_worker_fault_recovery: w.recovered_by_worker_fault_recovery,
+        text,
+    }
+}
+
+fn matching_worker_recovery_line(guest: &ParsedFault, faults: &[ParsedFault]) -> Option<u64> {
+    let g_code = guest.exception_code.as_deref().and_then(parse_hex_u32);
+    let g_rva = guest.rva.as_deref().and_then(parse_hex_u64);
+    for wf in faults {
+        if wf.kind != "worker_recovery" || wf.line <= guest.line {
+            continue;
+        }
+        if wf.line.saturating_sub(guest.line) > 500 {
+            continue;
+        }
+        if let (Some(gt), Some(wt)) = (guest.t_ms, wf.t_ms)
+            && (wt < gt || wt.saturating_sub(gt) > 5_000)
+        {
+            continue;
+        }
+        let wf_code = wf.exception_code.as_deref().and_then(parse_hex_u32);
+        let wf_rva = wf.rva.as_deref().and_then(parse_hex_u64);
+        if let (Some(gc), Some(wc)) = (g_code, wf_code)
+            && gc != wc
+        {
+            continue;
+        }
+        if let (Some(gr), Some(wr)) = (g_rva, wf_rva)
+            && gr != wr
+        {
+            continue;
+        }
+        let tid_ok = match wf.tid {
+            Some(wtid) if guest.tid.is_some() || guest.guest_thread.is_some() => {
+                guest.tid == Some(wtid) || guest.guest_thread == Some(u64::from(wtid))
+            }
+            _ => true,
+        };
+        if tid_ok {
+            return Some(wf.line);
+        }
+    }
+    None
+}
+
+fn parse_hex_u32(s: &str) -> Option<u32> {
+    let hex = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))?;
+    let len = hex.bytes().take_while(u8::is_ascii_hexdigit).count();
+    let digits = hex.get(..len)?;
+    if digits.is_empty() {
+        return None;
+    }
+    u32::from_str_radix(digits, 16).ok()
+}
+
+fn parse_hex_u64(s: &str) -> Option<u64> {
+    let hex = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))?;
+    let len = hex.bytes().take_while(u8::is_ascii_hexdigit).count();
+    let digits = hex.get(..len)?;
+    if digits.is_empty() {
+        return None;
+    }
+    u64::from_str_radix(digits, 16).ok()
+}
+
+fn parse_guest_faulted_details(line: &str) -> (Option<u32>, Option<u64>) {
+    let code = line
+        .find("exception=")
+        .and_then(|i| parse_hex_u32(&line[i + "exception=".len()..]));
+    let rva = line
+        .find("rva=")
+        .and_then(|i| parse_hex_u64(&line[i + "rva=".len()..]));
+    (code, rva)
 }
 
 fn to_evidence(event: &TimelineEvent) -> EvidenceItem {

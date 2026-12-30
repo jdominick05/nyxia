@@ -592,11 +592,14 @@ fn parse_skip_counts(body: &str, row: &mut ParsedSkipRow) {
     if let Some((_, after_first)) = body.split_once("first=[")
         && let Some((first, after_close)) = after_first.split_once(']')
     {
-        if row.first.is_none() {
+        if row.first.is_none()
+            || (row.first.as_deref() == Some("not submitted yet") && first != "not submitted yet")
+        {
             row.first = Some(first.to_owned());
         }
         if let Some((_, after_last)) = after_close.split_once("last=[")
             && let Some((last, _)) = after_last.split_once(']')
+            && (row.last.is_none() || last != "not submitted yet")
         {
             row.last = Some(last.to_owned());
         }
@@ -997,6 +1000,16 @@ pub fn parse_nyxia_mem(line: &str) -> Option<MemoryPoint> {
                         point.ram_mb = Some(n);
                     }
                 }
+                "sys_available_mb" => {
+                    if let Some(n) = parse_finite_f64(v) {
+                        point.avail_ram_mb = Some(n);
+                    }
+                }
+                "commit_available_mb" => {
+                    if let Some(n) = parse_finite_f64(v) {
+                        point.commit_free_mb = Some(n);
+                    }
+                }
                 "vram_mb" => {
                     if let Some(n) = parse_finite_f64(v) {
                         point.vram_mb = Some(n);
@@ -1230,8 +1243,9 @@ pub fn read_mem_csv(path: &Path) -> std::io::Result<MemCsvLoad> {
     let mut out = MemCsvLoad::default();
     let mut cols: Option<CsvColumnMap> = None;
     let mut row_index: u64 = 0;
+    let mut last_point_line: Option<u64> = None;
 
-    let stats = stream_lines(path, |_line_no, line| {
+    let stats = stream_lines(path, |line_no, line| {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return true;
@@ -1290,6 +1304,7 @@ pub fn read_mem_csv(path: &Path) -> std::io::Result<MemCsvLoad> {
             return true;
         }
         row_index = row_index.saturating_add(1);
+        last_point_line = Some(line_no);
         out.points.push(MemoryPoint {
             t_ms,
             commit_mb,
@@ -1303,6 +1318,10 @@ pub fn read_mem_csv(path: &Path) -> std::io::Result<MemCsvLoad> {
         });
         true
     })?;
+    if stats.trailing_partial_line && last_point_line == Some(stats.lines_read) {
+        out.points.pop();
+        out.skipped_rows = out.skipped_rows.saturating_add(1);
+    }
     out.stats = stats;
     Ok(out)
 }

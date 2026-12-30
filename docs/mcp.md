@@ -64,7 +64,7 @@ and `/path/to/runs` with your local runs directory.
 |---|---|
 | `runs` | List run subfolders with modified time, duration, state (`running` / `ended`), and last frame. |
 | `overview` | One-page summary: frames, longest frames, verdict, warnings by kind, pipeline/shader store counters, memory/VRAM peaks, lowest available system RAM, faults, and skips (including recorded skips without a log row). |
-| `verdict` | Ordered causal classification (`graphics_fault`, `guest_fault_main_thread`, `guest_fault_other_thread`, `guest_watchdog`, `asked_to_close`, `still_running`, `unknown`) with proving log lines. |
+| `verdict` | Ordered causal classification (`graphics_fault`, `guest_fault_main_thread`, `guest_fault_other_thread`, `guest_watchdog`, `asked_to_close`, `still_running`, `unknown`) with proving log lines and separate `remarks` (with time) for any guest hang watchdog from which the run recovered and continued. |
 | `frames` | Filter `[nyxia-frame]` (and `[nyxia-frame-gpu]`) times by frame range or millisecond threshold, sorted by `frame` or `ms_desc` / `longest`, with full cost breakdown. |
 | `skips` | Skipped draws and dispatches from `[nyxia-skip]` and `summary.json`, grouped by reason and shader hash, including how many recorded skips have no reason row in the log. |
 | `faults` | Guest faults from `[nyxia-veh]` and `worker_fault_recovery` with registers, `ms_since_present`, memory inspection, and nearby `[nyxia-mem]` / `[nyxia-xmem]` notes. |

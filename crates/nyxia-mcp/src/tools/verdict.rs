@@ -20,7 +20,7 @@ pub fn definition() -> ToolDefinition {
     ToolDefinition {
         name: "verdict",
         title: "Run Verdict",
-        description: "Determine how a run ended (graphics_fault, guest_fault_main_thread, guest_fault_other_thread, guest_watchdog, asked_to_close, still_running, or unknown) with the proving log lines in exact log order. A device-lost line after 'Guest faulted' is never called a graphics fault.",
+        description: "Determine how a run ended (graphics_fault, guest_fault_main_thread, guest_fault_other_thread, guest_watchdog, asked_to_close, still_running, or unknown) with the proving log lines in exact log order. A device-lost line after 'Guest faulted' is never called a graphics fault, and a guest hang watchdog from which the run recovered and continued is listed separately in `remarks` with its time rather than overriding how the run ended.",
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -57,6 +57,25 @@ pub fn definition() -> ToolDefinition {
                 },
                 "reason": { "type": "string" },
                 "detail": { "type": "string" },
+                "remarks": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "line": { "type": "integer" },
+                            "t_ms": { "type": "integer" },
+                            "ms_since_present": { "type": "integer" },
+                            "recovered_by_worker_fault_recovery": { "type": "boolean" },
+                            "text": { "type": "string" }
+                        },
+                        "required": [
+                            "line",
+                            "ms_since_present",
+                            "recovered_by_worker_fault_recovery",
+                            "text"
+                        ]
+                    }
+                },
                 "evidence": {
                     "type": "array",
                     "items": {
@@ -114,6 +133,12 @@ pub fn call(root: &RunsRoot, args: &Map<String, Value>) -> CallToolResult {
         report.verdict.as_str(),
         report.reason
     );
+    if !report.remarks.is_empty() {
+        text.push_str("Remarks:\n");
+        for remark in &report.remarks {
+            let _ = writeln!(text, "  - {}", remark.text);
+        }
+    }
     if !report.evidence.is_empty() {
         text.push_str("Evidence (in log order):\n");
         for item in &report.evidence {
@@ -142,6 +167,9 @@ pub fn call(root: &RunsRoot, args: &Map<String, Value>) -> CallToolResult {
     if let Some(obj) = structured.as_object_mut() {
         if let Some(d) = report.detail {
             obj.insert("detail".to_owned(), Value::String(d));
+        }
+        if !report.remarks.is_empty() {
+            obj.insert("remarks".to_owned(), json!(report.remarks));
         }
         if let Some(n) = report.note {
             obj.insert("note".to_owned(), Value::String(n));

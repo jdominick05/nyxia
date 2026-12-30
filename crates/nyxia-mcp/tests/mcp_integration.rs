@@ -685,6 +685,13 @@ fn sandbox_blocks_traversal_and_escaping_symlinks() {
             pic_res["isError"], true,
             "must block escaping picture symlink"
         );
+        assert!(
+            pic_res["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("escapes"),
+            "escaping picture symlink must fail with EscapesRoot, not NotFound: {pic_res}"
+        );
 
         let sh_res = call_tool(
             &mut server,
@@ -694,11 +701,36 @@ fn sandbox_blocks_traversal_and_escaping_symlinks() {
         );
         assert_eq!(
             sh_res["isError"], true,
-            "must block escaping shader symlink"
+            "must block escaping shader symlink via run + path"
+        );
+        assert!(
+            sh_res["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("escapes"),
+            "escaping shader symlink via run + path must fail with EscapesRoot, not NotFound: {sh_res}"
+        );
+
+        let sh_root_res = call_tool(
+            &mut server,
+            6,
+            "shader",
+            json!({ "path": "run1/escape.dxbc" }),
+        );
+        assert_eq!(
+            sh_root_res["isError"], true,
+            "must block escaping shader symlink via root-relative path"
+        );
+        assert!(
+            sh_root_res["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("escapes"),
+            "escaping shader symlink via root-relative path must fail with EscapesRoot, not NotFound: {sh_root_res}"
         );
 
         // Escaping symlink must also not appear in `picture` listing.
-        let list_res = call_tool(&mut server, 6, "picture", json!({ "run": "run1" }));
+        let list_res = call_tool(&mut server, 7, "picture", json!({ "run": "run1" }));
         assert_eq!(list_res["structuredContent"]["total"], 0);
     }
 }
@@ -1670,12 +1702,14 @@ fn log_parsers_reject_non_finite_floats() {
     assert_eq!(gpu.covered_ms, 2.0);
 
     let mp = parse_nyxia_mem(
-        "[nyxia-mem] t_ms=1000 commit_mb=NaN ram_mb=inf vram_mb=-inf vram_budget_mb=NaN gpu_allocated_mb=inf unexplained_mb=NaN",
+        "[nyxia-mem] t_ms=1000 commit_mb=NaN ram_mb=inf sys_available_mb=NaN commit_available_mb=inf vram_mb=-inf vram_budget_mb=NaN gpu_allocated_mb=inf unexplained_mb=NaN",
     )
     .expect("mem line keeps t_ms while dropping non-finite metrics");
     assert_eq!(mp.t_ms, 1000);
     assert!(mp.commit_mb.is_none());
     assert!(mp.ram_mb.is_none());
+    assert!(mp.avail_ram_mb.is_none());
+    assert!(mp.commit_free_mb.is_none());
     assert!(mp.vram_mb.is_none());
     assert!(mp.vram_budget_mb.is_none());
     assert!(mp.gpu_allocated_mb.is_none());
@@ -1702,4 +1736,597 @@ fn log_parsers_reject_non_finite_floats() {
     assert_eq!(list.len(), 1);
     assert_eq!(list[0]["frame"], 2);
     assert_eq!(list[0]["ms"], 300.0);
+}
+
+#[test]
+fn mesh_draw_skips_are_not_double_or_triple_counted() {
+    let tmp = TempDir::new("mesh_skip_dedup");
+    let mesh_run = tmp.path().join("mesh_skips");
+    let non_mesh_run = tmp.path().join("vertex_skips");
+    let mixed_run = tmp.path().join("mixed_skips");
+    fs::create_dir_all(&mesh_run).unwrap();
+    fs::create_dir_all(&non_mesh_run).unwrap();
+    fs::create_dir_all(&mixed_run).unwrap();
+
+    let skip_log = "[nyxia-skip] summary rows=1 recorded=1000 unlisted=0\n\
+         [nyxia-skip] row pipeline=aaaa stage=graphics reason=\"unavailable_pso\"\n\
+         [nyxia-skip]   shader mesh=bbbb refusal=\"unsupported\"\n\
+         [nyxia-skip]   recorded=1000 direct=1000 indirect=0 submitted=1000 first=[frame:1 submission:1 in-pass:1 op:1] last=[frame:20 submission:20 in-pass:1 op:1]\n";
+    fs::write(mesh_run.join("stderr.log"), skip_log).unwrap();
+    fs::write(
+        mesh_run.join("summary.json"),
+        serde_json::to_string(&json!({
+            "schema_version": 1,
+            "status": "EXITED",
+            "gpu_milestones": {
+                "unavailable_pso_draws_skipped": 1000,
+                "mesh_draws_skipped": 1000
+            },
+            "direct_mesh_dispatch": {
+                "recorded": 25,
+                "zero_groups": 0,
+                "skipped": 1000,
+                "refused": 0
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    fs::write(non_mesh_run.join("stderr.log"), skip_log).unwrap();
+    fs::write(
+        non_mesh_run.join("summary.json"),
+        serde_json::to_string(&json!({
+            "schema_version": 1,
+            "status": "EXITED",
+            "gpu_milestones": {
+                "unavailable_pso_draws_skipped": 1000
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Mesh skips exceeding per-reason draw skips alongside disjoint compute dispatch skips.
+    fs::write(
+        mixed_run.join("summary.json"),
+        serde_json::to_string(&json!({
+            "schema_version": 1,
+            "status": "EXITED",
+            "gpu_milestones": {
+                "unavailable_pso_draws_skipped": 100,
+                "mesh_draws_skipped": 150,
+                "unavailable_pso_dispatches_skipped": 40
+            },
+            "direct_mesh_dispatch": {
+                "recorded": 0,
+                "zero_groups": 0,
+                "skipped": 150,
+                "refused": 0
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut server = init_server(tmp.path());
+
+    let sk = call_tool(&mut server, 1, "skips", json!({ "run": "mesh_skips" }));
+    let sk_sc = &sk["structuredContent"];
+    assert_eq!(sk_sc["total_recorded"], 1000);
+    assert_eq!(sk_sc["explained_in_log"], 1000);
+    assert_eq!(sk_sc["unexplained_in_log"], 0);
+    assert_eq!(sk_sc["summary_counters"]["summary_milestone_skips"], 1000);
+
+    let ov = call_tool(&mut server, 2, "overview", json!({ "run": "mesh_skips" }));
+    let ov_sk = &ov["structuredContent"]["skips"];
+    assert_eq!(ov_sk["total_recorded"], 1000);
+    assert_eq!(ov_sk["explained_in_log"], 1000);
+    assert_eq!(ov_sk["unexplained_in_log"], 0);
+    assert_eq!(ov_sk["summary_milestone_skips"], 1000);
+
+    // Comparing 1000 mesh skips against 1000 non-mesh skips must not fabricate a diff.
+    let cmp = call_tool(
+        &mut server,
+        3,
+        "compare",
+        json!({ "run_a": "mesh_skips", "run_b": "vertex_skips" }),
+    );
+    let diffs = cmp["structuredContent"]["differences"].as_array().unwrap();
+    assert!(
+        !diffs.iter().any(|d| d["metric"] == "total_recorded"),
+        "equivalent skip totals must not differ in compare: {diffs:?}"
+    );
+
+    let mixed_sk = call_tool(&mut server, 4, "skips", json!({ "run": "mixed_skips" }));
+    assert_eq!(mixed_sk["structuredContent"]["total_recorded"], 190);
+    assert_eq!(
+        mixed_sk["structuredContent"]["summary_counters"]["summary_milestone_skips"],
+        190
+    );
+}
+
+#[test]
+fn recovered_hang_watchdog_does_not_override_verdict_and_is_listed_as_remark() {
+    let tmp = TempDir::new("recovered_watchdog");
+
+    // 1. Still running after recovering from a worker-thread hang watchdog.
+    let d_running = tmp.path().join("wd_running");
+    fs::create_dir_all(&d_running).unwrap();
+    fs::write(
+        d_running.join("stderr.log"),
+        "[nyxia-veh] guest fault EXCEPTION_BREAKPOINT (0x80000003) rip=0x0000000140009000 base=0x0000000140000000 rva=0x9000 tid=3005 t_ms=32000\n\
+         [nyxia-veh]   context tid=3005 guest_thread=4 ms_since_present=26500\n\
+         [nyxia-kernel] worker_fault_recovery t_ms=32001 tid=4 code=0x80000003 rva=0x9000\n",
+    )
+    .unwrap();
+    fs::write(
+        d_running.join("summary.json"),
+        serde_json::to_string(&json!({
+            "schema_version": 1,
+            "status": "RUNNING",
+            "elapsed_ms": 60000,
+            "frames_presented": 150,
+            "frame_cost": { "snapshot": "periodic", "frames": 150, "slow_frames": 0 }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 2. Closed by the user after recovering from a worker-thread hang watchdog.
+    let d_user = tmp.path().join("wd_user_close");
+    fs::create_dir_all(&d_user).unwrap();
+    fs::write(
+        d_user.join("stderr.log"),
+        "[nyxia-veh] guest fault EXCEPTION_BREAKPOINT (0x80000003) rip=0x0000000140009000 base=0x0000000140000000 rva=0x9000 tid=3005 t_ms=34000\n\
+         [nyxia-veh]   context tid=3005 guest_thread=4 ms_since_present=28000\n\
+         [nyxia-kernel] worker_fault_recovery t_ms=34001 tid=4 code=0x80000003 rva=0x9000\n\
+         [nyxia-app] session stop reason=window_close elapsed_ms=95000\n",
+    )
+    .unwrap();
+    fs::write(
+        d_user.join("summary.json"),
+        serde_json::to_string(&json!({
+            "schema_version": 1,
+            "status": "EXITED",
+            "elapsed_ms": 95000,
+            "frames_presented": 400
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 3. Stopped by the launcher's time limit after recovering from a guest-SEH-handled watchdog.
+    let d_timeout = tmp.path().join("wd_timeout");
+    fs::create_dir_all(&d_timeout).unwrap();
+    fs::write(
+        d_timeout.join("stderr.log"),
+        "[nyxia-veh] guest fault EXCEPTION_BREAKPOINT (0x80000003) rip=0x0000000140009000 base=0x0000000140000000 rva=0x9000 tid=3005 t_ms=31000\n\
+         [nyxia-veh]   context tid=3005 guest_thread=4 ms_since_present=26000\n\
+         [nyxia-app] session stop reason=timeout elapsed_ms=120000\n",
+    )
+    .unwrap();
+    fs::write(
+        d_timeout.join("summary.json"),
+        serde_json::to_string(&json!({
+            "schema_version": 1,
+            "status": "TIMEOUT",
+            "elapsed_ms": 120000,
+            "frames_presented": 300
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 4. Later ended by a different fatal main-thread guest fault after recovering from a watchdog.
+    let d_fault = tmp.path().join("wd_then_guest_fault");
+    fs::create_dir_all(&d_fault).unwrap();
+    fs::write(
+        d_fault.join("stderr.log"),
+        "[nyxia-veh] guest fault EXCEPTION_BREAKPOINT (0x80000003) rip=0x0000000140009000 base=0x0000000140000000 rva=0x9000 tid=3005 t_ms=35000\n\
+         [nyxia-veh]   context tid=3005 guest_thread=4 ms_since_present=30100\n\
+         [nyxia-kernel] worker_fault_recovery t_ms=35001 tid=4 code=0x80000003 rva=0x9000\n\
+         [nyxia-frame] frame=80 ms=31000.0 thread: guest_cpu=50.0 unexplained=30950.0 | other_threads: | diagnostics_ms=0.0 submits=2 lists_created=0 lists_rebegun=0 shadow_mb_hashed=0 hard_faults=0\n\
+         [nyxia-veh] guest fault EXCEPTION_ACCESS_VIOLATION (0xC0000005) rip=0x0000000140004400 base=0x0000000140000000 rva=0x4400 tid=1001 t_ms=88000 av=read fault_addr=0x0000000000000008\n\
+         [nyxia-veh]   context tid=1001 guest_thread=1 ms_since_present=16\n\
+         [nyxia-launch] Guest faulted (exception=0xC0000005 [EXCEPTION_ACCESS_VIOLATION], rva=0x4400)\n",
+    )
+    .unwrap();
+    fs::write(
+        d_fault.join("summary.json"),
+        serde_json::to_string(&json!({
+            "schema_version": 1,
+            "status": "FAULTED",
+            "elapsed_ms": 88000,
+            "frames_presented": 220
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 5. Later ended by a graphics fault after recovering from a watchdog.
+    let d_gpu = tmp.path().join("wd_then_graphics_fault");
+    fs::create_dir_all(&d_gpu).unwrap();
+    fs::write(
+        d_gpu.join("stderr.log"),
+        "[nyxia-veh] guest fault EXCEPTION_BREAKPOINT (0x80000003) rip=0x0000000140009000 base=0x0000000140000000 rva=0x9000 tid=3005 t_ms=33000\n\
+         [nyxia-veh]   context tid=3005 guest_thread=4 ms_since_present=27000\n\
+         [nyxia-kernel] worker_fault_recovery t_ms=33001 tid=4 code=0x80000003 rva=0x9000\n\
+         [vk-fault] site=submit res=VK_ERROR_DEVICE_LOST desc=\"GPU page fault detected\"\n",
+    )
+    .unwrap();
+
+    // 6. Fatal watchdog that actually ended the run must remain guest_watchdog with no recovered remark.
+    let d_fatal_wd = tmp.path().join("wd_fatal");
+    fs::create_dir_all(&d_fatal_wd).unwrap();
+    fs::write(
+        d_fatal_wd.join("stderr.log"),
+        "[nyxia-veh] guest fault EXCEPTION_BREAKPOINT (0x80000003) rip=0x0000000140009000 base=0x0000000140000000 rva=0x9000 tid=3005 t_ms=34200\n\
+         [nyxia-veh]   context tid=3005 guest_thread=4 ms_since_present=30140\n\
+         [nyxia-launch] Guest faulted (exception=0x80000003 [EXCEPTION_BREAKPOINT], rva=0x9000)\n",
+    )
+    .unwrap();
+    fs::write(
+        d_fatal_wd.join("summary.json"),
+        serde_json::to_string(&json!({
+            "schema_version": 1,
+            "status": "FAULTED",
+            "elapsed_ms": 34200
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut server = init_server(tmp.path());
+
+    // 1. Still running + recovered watchdog remark + runs state == "running".
+    let v_run = call_tool(&mut server, 1, "verdict", json!({ "run": "wd_running" }));
+    assert_eq!(v_run["structuredContent"]["verdict"], "still_running");
+    let run_remarks = v_run["structuredContent"]["remarks"].as_array().unwrap();
+    assert_eq!(run_remarks.len(), 1);
+    assert_eq!(run_remarks[0]["t_ms"], 32000);
+    assert_eq!(run_remarks[0]["ms_since_present"], 26500);
+    assert_eq!(run_remarks[0]["recovered_by_worker_fault_recovery"], true);
+    let v_run_text = v_run["content"][0]["text"].as_str().unwrap();
+    assert!(v_run_text.contains("Remarks:") && v_run_text.contains("t_ms=32000"));
+
+    let runs = call_tool(&mut server, 2, "runs", json!({ "state": "running" }));
+    let running_list = runs["structuredContent"]["runs"].as_array().unwrap();
+    assert_eq!(running_list.len(), 1);
+    assert_eq!(running_list[0]["run"], "wd_running");
+    assert_eq!(running_list[0]["state"], "running");
+
+    let ov_run = call_tool(&mut server, 3, "overview", json!({ "run": "wd_running" }));
+    assert_eq!(ov_run["structuredContent"]["verdict"], "still_running");
+    assert_eq!(
+        ov_run["structuredContent"]["verdict_remarks"][0]["t_ms"],
+        32000
+    );
+    assert!(
+        ov_run["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Remark:")
+    );
+
+    // 2. Closed by the user.
+    let v_user = call_tool(&mut server, 4, "verdict", json!({ "run": "wd_user_close" }));
+    assert_eq!(v_user["structuredContent"]["verdict"], "asked_to_close");
+    assert_eq!(v_user["structuredContent"]["detail"], "window_close");
+    assert!(
+        v_user["structuredContent"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("closed by the user")
+    );
+    assert_eq!(v_user["structuredContent"]["remarks"][0]["t_ms"], 34000);
+    assert_eq!(
+        v_user["structuredContent"]["remarks"][0]["ms_since_present"],
+        28000
+    );
+
+    // 3. Stopped by the launcher's time limit.
+    let v_to = call_tool(&mut server, 5, "verdict", json!({ "run": "wd_timeout" }));
+    assert_eq!(v_to["structuredContent"]["verdict"], "asked_to_close");
+    assert_eq!(v_to["structuredContent"]["detail"], "timeout");
+    assert!(
+        v_to["structuredContent"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("time limit")
+    );
+    assert_eq!(v_to["structuredContent"]["remarks"][0]["t_ms"], 31000);
+    assert_eq!(
+        v_to["structuredContent"]["remarks"][0]["recovered_by_worker_fault_recovery"],
+        false
+    );
+
+    // 4. Later ended by a separate main-thread guest fault.
+    let v_gf = call_tool(
+        &mut server,
+        6,
+        "verdict",
+        json!({ "run": "wd_then_guest_fault" }),
+    );
+    assert_eq!(
+        v_gf["structuredContent"]["verdict"],
+        "guest_fault_main_thread"
+    );
+    assert_eq!(v_gf["structuredContent"]["remarks"][0]["t_ms"], 35000);
+    assert_eq!(
+        v_gf["structuredContent"]["remarks"][0]["ms_since_present"],
+        30100
+    );
+
+    // 5. Later ended by a graphics fault.
+    let v_gpu = call_tool(
+        &mut server,
+        7,
+        "verdict",
+        json!({ "run": "wd_then_graphics_fault" }),
+    );
+    assert_eq!(v_gpu["structuredContent"]["verdict"], "graphics_fault");
+    assert_eq!(v_gpu["structuredContent"]["remarks"][0]["t_ms"], 33000);
+    assert_eq!(
+        v_gpu["structuredContent"]["remarks"][0]["ms_since_present"],
+        27000
+    );
+
+    // 6. Fatal watchdog stays guest_watchdog with no recovered remark.
+    let v_fatal = call_tool(&mut server, 8, "verdict", json!({ "run": "wd_fatal" }));
+    assert_eq!(v_fatal["structuredContent"]["verdict"], "guest_watchdog");
+    assert!(v_fatal["structuredContent"].get("remarks").is_none());
+}
+
+#[test]
+fn mem_csv_drops_cutoff_numeric_trailing_line() {
+    let tmp = TempDir::new("mem_csv_cutoff_numeric");
+    let run_dir = tmp.path().join("cutoff_num");
+    fs::create_dir_all(&run_dir).unwrap();
+
+    // Final line is cut off mid-number without a trailing `\n` (`214` bytes would falsely look like 0.0 MiB).
+    fs::write(
+        run_dir.join("mem.csv"),
+        "t,private,ws,avail_ram,commit_free\n\
+         0.0,1073741824,536870912,8589934592,10737418240\n\
+         1.5,2147483648,1073741824,214",
+    )
+    .unwrap();
+
+    let mut server = init_server(tmp.path());
+
+    let mem = call_tool(&mut server, 1, "memory", json!({ "run": "cutoff_num" }));
+    let sc = &mem["structuredContent"];
+    assert_eq!(sc["raw_samples"], 1);
+    assert_eq!(sc["peaks"]["commit_mb"], 1024.0);
+    assert_eq!(sc["peaks"]["min_avail_ram_mb"], 8192.0);
+    assert_eq!(sc["peaks"]["min_commit_free_mb"], 10240.0);
+    let mem_note = sc["note"].as_str().unwrap();
+    assert!(
+        mem_note.contains("skipped 1") && mem_note.contains("incomplete line"),
+        "memory note must report dropped cut-off trailing row: {mem_note}"
+    );
+
+    let ov = call_tool(&mut server, 2, "overview", json!({ "run": "cutoff_num" }));
+    let ov_sc = &ov["structuredContent"];
+    assert_eq!(ov_sc["memory_peaks"]["min_avail_ram_mb"], 8192.0);
+    assert_eq!(ov_sc["memory_peaks"]["min_commit_free_mb"], 10240.0);
+    let ov_note = ov_sc["note"].as_str().unwrap();
+    assert!(
+        ov_note.contains("skipped 1") && ov_note.contains("incomplete line"),
+        "overview note must report dropped cut-off trailing row: {ov_note}"
+    );
+}
+
+#[test]
+fn nyxia_mem_and_summary_ledger_populate_available_ram_and_commit_free() {
+    let tmp = TempDir::new("mem_ledger_avail");
+    let stderr_run = tmp.path().join("ledger_stderr");
+    let summary_run = tmp.path().join("ledger_summary");
+    fs::create_dir_all(&stderr_run).unwrap();
+    fs::create_dir_all(&summary_run).unwrap();
+
+    fs::write(
+        stderr_run.join("stderr.log"),
+        "[nyxia-mem] t_ms=1000 commit_mb=1200 ram_mb=800 sys_available_mb=6144 commit_available_mb=8192 vram_mb=500\n\
+         [nyxia-mem] t_ms=2000 commit_mb=1800 ram_mb=1100 sys_available_mb=2048 commit_available_mb=3072 vram_mb=700\n",
+    )
+    .unwrap();
+
+    fs::write(
+        summary_run.join("summary.json"),
+        serde_json::to_string(&json!({
+            "schema_version": 1,
+            "status": "EXITED",
+            "memory_ledger": {
+                "samples": 10,
+                "peak_private": {
+                    "t_ms": 5000,
+                    "values": {
+                        "private_bytes": 2147483648u64,
+                        "ws_bytes": 1073741824u64,
+                        "sys_available_bytes": 3221225472u64,
+                        "commit_available_bytes": 4294967296u64
+                    }
+                },
+                "final_sample": {
+                    "t_ms": 9000,
+                    "values": {
+                        "private_bytes": 1610612736u64,
+                        "ws_bytes": 805306368u64,
+                        "sys_available_bytes": 5368709120u64,
+                        "commit_available_bytes": 6442450944u64
+                    }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut server = init_server(tmp.path());
+
+    // [nyxia-mem] stderr path (no mem.csv).
+    let mem_log = call_tool(&mut server, 1, "memory", json!({ "run": "ledger_stderr" }));
+    assert_eq!(mem_log["structuredContent"]["source_used"], "stderr.log");
+    assert_eq!(
+        mem_log["structuredContent"]["peaks"]["min_avail_ram_mb"],
+        2048.0
+    );
+    assert_eq!(
+        mem_log["structuredContent"]["peaks"]["min_commit_free_mb"],
+        3072.0
+    );
+    assert_eq!(
+        mem_log["structuredContent"]["series"][1]["avail_ram_mb"],
+        2048.0
+    );
+    assert_eq!(
+        mem_log["structuredContent"]["series"][1]["commit_free_mb"],
+        3072.0
+    );
+
+    let ov_log = call_tool(
+        &mut server,
+        2,
+        "overview",
+        json!({ "run": "ledger_stderr" }),
+    );
+    assert_eq!(
+        ov_log["structuredContent"]["memory_peaks"]["min_avail_ram_mb"],
+        2048.0
+    );
+    assert_eq!(
+        ov_log["structuredContent"]["memory_peaks"]["min_commit_free_mb"],
+        3072.0
+    );
+    assert!(
+        ov_log["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Lowest available RAM (MiB):")
+    );
+
+    // summary.json memory_ledger path (no mem.csv, no stderr.log).
+    let mem_sum = call_tool(&mut server, 3, "memory", json!({ "run": "ledger_summary" }));
+    assert_eq!(mem_sum["structuredContent"]["source_used"], "summary.json");
+    assert_eq!(
+        mem_sum["structuredContent"]["peaks"]["min_avail_ram_mb"],
+        3072.0
+    );
+    assert_eq!(
+        mem_sum["structuredContent"]["peaks"]["min_commit_free_mb"],
+        4096.0
+    );
+    assert_eq!(
+        mem_sum["structuredContent"]["series"][0]["avail_ram_mb"],
+        3072.0
+    );
+    assert_eq!(
+        mem_sum["structuredContent"]["series"][0]["commit_free_mb"],
+        4096.0
+    );
+
+    let ov_sum = call_tool(
+        &mut server,
+        4,
+        "overview",
+        json!({ "run": "ledger_summary" }),
+    );
+    assert_eq!(
+        ov_sum["structuredContent"]["memory_peaks"]["min_avail_ram_mb"],
+        3072.0
+    );
+    assert_eq!(
+        ov_sum["structuredContent"]["memory_peaks"]["min_commit_free_mb"],
+        4096.0
+    );
+}
+
+#[test]
+fn skip_counts_replace_not_submitted_yet_when_later_submitted() {
+    let tmp = TempDir::new("skip_not_submitted");
+    let run_dir = tmp.path().join("skip_submit");
+    fs::create_dir_all(&run_dir).unwrap();
+
+    fs::write(
+        run_dir.join("stderr.log"),
+        "[nyxia-skip] summary rows=1 recorded=1 unlisted=0\n\
+         [nyxia-skip] row pipeline=cccc stage=compute reason=\"unavailable_pso\"\n\
+         [nyxia-skip]   shader compute=dddd refusal=\"unsupported\"\n\
+         [nyxia-skip]   recorded=1 direct=1 indirect=0 submitted=0 first=[not submitted yet] last=[not submitted yet]\n\
+         [nyxia-skip] summary rows=1 recorded=3 unlisted=0\n\
+         [nyxia-skip] row pipeline=cccc stage=compute reason=\"unavailable_pso\"\n\
+         [nyxia-skip]   shader compute=dddd refusal=\"unsupported\"\n\
+         [nyxia-skip]   recorded=3 direct=3 indirect=0 submitted=2 first=[frame:10 submission:2 after-passes:0 op:3] last=[frame:12 submission:4 after-passes:0 op:7]\n",
+    )
+    .unwrap();
+
+    let mut server = init_server(tmp.path());
+
+    let sk = call_tool(&mut server, 1, "skips", json!({ "run": "skip_submit" }));
+    let row = &sk["structuredContent"]["rows"][0];
+    assert_eq!(row["recorded"], 3);
+    assert_eq!(row["submitted"], 2);
+    assert_eq!(row["first"], "frame:10 submission:2 after-passes:0 op:3");
+    assert_eq!(row["last"], "frame:12 submission:4 after-passes:0 op:7");
+}
+
+#[test]
+fn tools_reject_unknown_arguments_matching_additional_properties_false() {
+    let tmp = TempDir::new("unknown_args");
+    let run_dir = tmp.path().join("r1");
+    fs::create_dir_all(&run_dir).unwrap();
+    fs::write(
+        run_dir.join("stderr.log"),
+        "[nyxia-frame] frame=15 ms=250.0 thread: guest_cpu=10.0 unexplained=240.0 | other_threads: | diagnostics_ms=0.0 submits=1 lists_created=0 lists_rebegun=0 shadow_mb_hashed=0 hard_faults=0\n",
+    )
+    .unwrap();
+
+    let mut server = init_server(tmp.path());
+
+    let typo_frames = call_tool(
+        &mut server,
+        1,
+        "frames",
+        json!({ "run": "r1", "from": 10, "to": 20 }),
+    );
+    assert_eq!(typo_frames["isError"], true);
+    let err_text = typo_frames["content"][0]["text"].as_str().unwrap();
+    assert!(
+        err_text.contains("from") && err_text.contains("to"),
+        "error message must name unknown keys: {err_text}"
+    );
+
+    let bad_runs = call_tool(&mut server, 2, "runs", json!({ "bogus_key": true }));
+    assert_eq!(bad_runs["isError"], true);
+    assert!(
+        bad_runs["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("bogus_key")
+    );
+
+    let null_extra = call_tool(
+        &mut server,
+        3,
+        "verdict",
+        json!({ "run": "r1", "extra": null }),
+    );
+    assert_eq!(null_extra["isError"], true);
+    assert!(
+        null_extra["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("extra")
+    );
+
+    let valid_frames = call_tool(
+        &mut server,
+        4,
+        "frames",
+        json!({ "run": "r1", "from_frame": 10, "to_frame": 20 }),
+    );
+    assert!(valid_frames.get("isError").is_none());
+    assert_eq!(valid_frames["structuredContent"]["returned"], 1);
 }

@@ -16,7 +16,7 @@ use crate::pictures::discover_png_paths;
 use crate::protocol::{CallToolResult, ToolDefinition};
 use crate::sandbox::RunsRoot;
 use crate::summary::{RunSummary, load_summary};
-use crate::verdict::{VerdictKind, classify_run};
+use crate::verdict::{VerdictKind, WatchdogRemark, classify_run};
 
 use super::{opt_usize_clamped, read_only_annotations, req_str, round2, sandbox_tool_error};
 
@@ -139,6 +139,8 @@ pub struct RunOverview {
     pub elapsed_ms: Option<u64>,
     pub verdict: VerdictKind,
     pub verdict_reason: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub verdict_remarks: Vec<WatchdogRemark>,
     pub frames: OverviewFrames,
     pub longest_frames: Vec<LongestFrameItem>,
     pub warnings_by_kind: BTreeMap<String, u64>,
@@ -184,6 +186,7 @@ pub fn definition() -> ToolDefinition {
                 "elapsed_ms": { "type": "integer" },
                 "verdict": { "type": "string" },
                 "verdict_reason": { "type": "string" },
+                "verdict_remarks": { "type": "array" },
                 "frames": { "type": "object" },
                 "longest_frames": { "type": "array" },
                 "warnings_by_kind": { "type": "object" },
@@ -326,25 +329,46 @@ pub fn collect_run_overview(
         notes.push("stderr.log is missing".to_owned());
     }
 
-    if let Some(csv_path) = mem_csv_path.as_deref()
-        && let Ok(csv) = read_mem_csv(csv_path)
-    {
-        if !csv.points.is_empty() {
-            peaks.mem_csv_format = csv.format;
-        }
-        for mp in &csv.points {
-            elapsed_ms = Some(elapsed_ms.map_or(mp.t_ms, |cur| cur.max(mp.t_ms)));
-            update_peaks(
-                &mut peaks,
-                mp.commit_mb,
-                mp.ram_mb,
-                mp.avail_ram_mb,
-                mp.commit_free_mb,
-                mp.vram_mb,
-                mp.vram_budget_mb,
-                mp.gpu_allocated_mb,
-                mp.unexplained_mb,
-            );
+    if let Some(csv_path) = mem_csv_path.as_deref() {
+        match read_mem_csv(csv_path) {
+            Ok(csv) => {
+                if csv.skipped_rows > 0 {
+                    notes.push(format!(
+                        "skipped {} malformed or partial row(s) in mem.csv",
+                        csv.skipped_rows
+                    ));
+                }
+                if csv.stats.trailing_partial_line {
+                    notes.push(
+                        "mem.csv ends with an incomplete line (cut off or still growing)"
+                            .to_owned(),
+                    );
+                }
+                if csv.stats.non_utf8_lines > 0 {
+                    notes.push(format!(
+                        "{} mem.csv line(s) had non-UTF-8 bytes",
+                        csv.stats.non_utf8_lines
+                    ));
+                }
+                if !csv.points.is_empty() {
+                    peaks.mem_csv_format = csv.format;
+                }
+                for mp in &csv.points {
+                    elapsed_ms = Some(elapsed_ms.map_or(mp.t_ms, |cur| cur.max(mp.t_ms)));
+                    update_peaks(
+                        &mut peaks,
+                        mp.commit_mb,
+                        mp.ram_mb,
+                        mp.avail_ram_mb,
+                        mp.commit_free_mb,
+                        mp.vram_mb,
+                        mp.vram_budget_mb,
+                        mp.gpu_allocated_mb,
+                        mp.unexplained_mb,
+                    );
+                }
+            }
+            Err(_) => notes.push("mem.csv could not be read".to_owned()),
         }
     }
 
@@ -399,6 +423,7 @@ pub fn collect_run_overview(
         elapsed_ms,
         verdict: verdict_report.verdict,
         verdict_reason: verdict_report.reason,
+        verdict_remarks: verdict_report.remarks,
         frames,
         longest_frames: log_slow_frames,
         warnings_by_kind,
@@ -445,6 +470,9 @@ pub fn call(root: &RunsRoot, args: &Map<String, Value>) -> CallToolResult {
         ov.verdict.as_str(),
         ov.verdict_reason
     );
+    for remark in &ov.verdict_remarks {
+        let _ = writeln!(text, "Remark: {}", remark.text);
+    }
     let _ = writeln!(
         text,
         "Frames: presented={} slow={} last_frame={} worst_ms={}",
@@ -620,6 +648,18 @@ fn merge_summary_memory_peaks(s: &RunSummary, peaks: &mut OverviewMemoryPeaks) {
                     .values
                     .get("peak_ws_bytes")
                     .or_else(|| sample.values.get("ws_bytes"))
+                    .copied()
+                    .map(b2mb),
+            );
+            min_opt(
+                &mut peaks.min_avail_ram_mb,
+                sample.values.get("sys_available_bytes").copied().map(b2mb),
+            );
+            min_opt(
+                &mut peaks.min_commit_free_mb,
+                sample
+                    .values
+                    .get("commit_available_bytes")
                     .copied()
                     .map(b2mb),
             );
