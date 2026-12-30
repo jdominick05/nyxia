@@ -1,3 +1,4 @@
+mod copy_clear_binding_tests;
 mod direct_mesh_tests;
 pub(crate) mod indirect_tests;
 mod null_root_view_tests;

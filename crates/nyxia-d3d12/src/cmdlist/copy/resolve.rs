@@ -1,19 +1,20 @@
 //! MSAA subresource resolve handler (`ResolveSubresource`).
 
-use crate::resource::{ID3D12Resource, ResourceHandle};
+use crate::resource::{DirtyState, ID3D12Resource, ResourceHandle};
 use crate::trace::{d3d12_trace_enabled, opaque_texture_id, trace_cmdlist_copy};
 use crate::types::{
-    D3D12_COMMAND_LIST_TYPE_COPY, D3D12_RESOURCE_DIMENSION_TEXTURE3D, DXGI_FORMAT,
-    DXGI_FORMAT_UNKNOWN, dxgi_to_format,
+    D3D12_COMMAND_LIST_TYPE_COPY, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+    D3D12_RESOURCE_DIMENSION_TEXTURE3D, DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, dxgi_to_format,
 };
 use gantry_host_api::command::{
     CommandListKind, Extent3, Offset3, TextureCopy, TextureResolve, TextureSubresource,
 };
-use gantry_host_api::resource::{SubresourceRange, TextureAspect, copy_compatible};
+use gantry_host_api::resource::{ResourceState, SubresourceRange, TextureAspect, copy_compatible};
 use std::ffi::c_void;
 use std::mem::align_of;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use super::super::barriers::{mark_dual_range_dirty, sync_dual_range_storage_to_depth};
 use super::super::recording::ReplayOp;
 use super::super::{ID3D12GraphicsCommandList, default_kind_for_type, is_active_cmdlist};
 
@@ -113,7 +114,11 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resolve_subresource(
     let mip_extent = |desc: &crate::types::D3D12_RESOURCE_DESC, mip: u32| {
         let w = u32::try_from(desc.width).unwrap_or(u32::MAX);
         let sw = w.checked_shr(mip).unwrap_or(0).max(1);
-        let sh = desc.height.checked_shr(mip).unwrap_or(0).max(1);
+        let sh = if desc.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D {
+            1
+        } else {
+            desc.height.checked_shr(mip).unwrap_or(0).max(1)
+        };
         let sd = if desc.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
             u32::from(desc.depth_or_array_size)
                 .checked_shr(mip)
@@ -145,6 +150,38 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resolve_subresource(
         let Some(cmd) = rec.active_segment_id_pinned() else {
             return;
         };
+        if let Some(dual) = src.state.inner.dual_depth_uav.as_ref() {
+            sync_dual_range_storage_to_depth(
+                &*obj.state.host,
+                &mut rec,
+                cmd,
+                dual,
+                "ResolveSubresource",
+                src_desc,
+                src_mip,
+                1,
+                src_layer,
+                1,
+                Some(ResourceState::CopySource),
+                None,
+            );
+        }
+        if let Some(dual) = dst.state.inner.dual_depth_uav.as_ref() {
+            sync_dual_range_storage_to_depth(
+                &*obj.state.host,
+                &mut rec,
+                cmd,
+                dual,
+                "ResolveSubresource",
+                dst_desc,
+                dst_mip,
+                1,
+                dst_layer,
+                1,
+                Some(ResourceState::CopyDest),
+                None,
+            );
+        }
         let copy = TextureCopy {
             src: TextureSubresource {
                 texture: src_tex,
@@ -171,6 +208,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resolve_subresource(
             extent: src_ext,
         };
         let r = obj.state.host.copy_texture(cmd, &copy);
+        let ok = r.is_ok();
         rec.record_op_for("ResolveSubresource", r, ReplayOp::CopyTexture(copy));
         trace_cmdlist_copy(
             "ResolveSubresource",
@@ -181,6 +219,18 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_resolve_subresource(
             src_ext.height,
             src_ext.depth,
         );
+        if ok && let Some(dual) = dst.state.inner.dual_depth_uav.as_ref() {
+            mark_dual_range_dirty(
+                dual,
+                dst_mip,
+                1,
+                dst_layer,
+                1,
+                DirtyState::DepthDirty,
+                Some(ResourceState::CopyDest),
+                None,
+            );
+        }
     } else if src_samples > 1 && dst_samples == 1 {
         if obj.state.host.features().transfer_clears_and_resolve {
             if default_kind_for_type(rec.list_type) != CommandListKind::Graphics {

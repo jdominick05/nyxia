@@ -493,10 +493,14 @@ pub(super) fn replay_ops_timed(
                 )?;
             }
             ReplayOp::CopyBufferToTexture(copy) if !in_pass && let Some(sa) = active_sa => {
-                let height = u64::from(copy.extent.height.max(1));
+                let bh = host
+                    .texture_desc(copy.texture.texture)
+                    .ok()
+                    .map_or(1, |td| td.format.block_extent().1);
+                let block_rows = u64::from(copy.extent.height.max(1).div_ceil(bh));
                 let depth = u64::from(copy.extent.depth.max(1));
                 let slice = u64::from(copy.slice_pitch)
-                    .max(u64::from(copy.row_pitch).saturating_mul(height));
+                    .max(u64::from(copy.row_pitch).saturating_mul(block_rows));
                 let span = slice.saturating_mul(depth);
                 if kind != CommandListKind::Copy
                     && span > 0
@@ -544,10 +548,14 @@ pub(super) fn replay_ops_timed(
                 copy_res?;
             }
             ReplayOp::CopyTextureToBuffer(copy) if !in_pass && let Some(sa) = active_sa => {
-                let height = u64::from(copy.extent.height.max(1));
+                let bh = host
+                    .texture_desc(copy.texture.texture)
+                    .ok()
+                    .map_or(1, |td| td.format.block_extent().1);
+                let block_rows = u64::from(copy.extent.height.max(1).div_ceil(bh));
                 let depth = u64::from(copy.extent.depth.max(1));
                 let slice = u64::from(copy.slice_pitch)
-                    .max(u64::from(copy.row_pitch).saturating_mul(height));
+                    .max(u64::from(copy.row_pitch).saturating_mul(block_rows));
                 let span = slice.saturating_mul(depth);
                 let mut exec_copy = *copy;
                 let mut dst_shadow_chunk = None;
