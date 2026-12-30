@@ -1437,8 +1437,7 @@ pub fn record_ia_vertex_buffer_unbind_unsupported() {
     count(|m| &m.ia_vertex_buffer_unbind_unsupported, 1);
 }
 
-/// Count one `OMSetRenderTargets` sparse pass attempted on a host without
-/// `Features::sparse_render_targets`.
+/// Count one `OMSetRenderTargets` call ignored because a null slot comes before a bound one.
 pub fn record_sparse_render_target_unsupported() {
     count(|m| &m.sparse_render_target_unsupported, 1);
 }
