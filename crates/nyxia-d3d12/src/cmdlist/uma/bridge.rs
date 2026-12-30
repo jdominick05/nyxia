@@ -246,16 +246,18 @@ impl UmaAutoImporter {
             indirect: true,
         };
         let desc = BufferDesc::new(size, usage).in_memory(MemoryClass::Upload);
-        // This import lies over one that is live. The description of
-        // `VkImportMemoryHostPointerInfoEXT` lets an application import the same payload more
-        // than once into an instance and lets an implementation refuse it; issue 6 of
-        // `VK_EXT_external_memory_host` says the extension does not guarantee it. No
-        // valid-usage rule forbids it. A refusal is taken below. Gantry's
-        // `import_host_buffer` asks its caller for ranges that do not overlap, and its host
-        // hands the pointer to Vulkan without a check of its own.
+        // This import lies over one that is live, which Gantry's contract for
+        // `import_host_buffer` does not allow: it asks for ranges that do not overlap. Its
+        // host makes no check of that and hands the pointer to Vulkan. There, the description
+        // of `VkImportMemoryHostPointerInfoEXT` lets an application import the same payload
+        // more than once and lets an implementation fail that, and no valid-usage rule forbids
+        // it. Issue 6 of `VK_EXT_external_memory_host` says the extension does not guarantee
+        // it, that on some platforms it may result in undefined behavior, and that the
+        // application has to avoid that. An offline probe on one AMD card under Windows read
+        // and wrote through both imports, with no validation error. A failure is taken below.
         // SAFETY: `bridge_range` found `[start, end)` committed and readable, `pin` keeps it so
         // until the buffer is destroyed, as for the other imports, and both ends are multiples
-        // of the import alignment. For the overlap, see above.
+        // of the import alignment. The overlap is not covered by the contract; see above.
         let Ok(buf_id) = (unsafe { self.host.import_host_buffer(&desc, start_usize) }) else {
             remember();
             return;

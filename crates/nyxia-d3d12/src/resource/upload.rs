@@ -328,7 +328,8 @@ impl UploadFlushOutcome {
 ///
 /// Enforces Gantry's `import_host_buffer` non-overlap precondition across committed buffer
 /// imports, Xbox placed page-rounded buffer imports, and `UmaAutoImporter` windows. The
-/// further windows of root views lie over these on purpose; `uma::bridge` says why that may be.
+/// further windows of root views lie over these on purpose, outside that precondition;
+/// `uma::bridge` says what that rests on.
 #[derive(Clone, Default)]
 pub struct ActiveHostImportRegistry {
     ranges: Arc<Mutex<BTreeMap<usize, usize>>>,
