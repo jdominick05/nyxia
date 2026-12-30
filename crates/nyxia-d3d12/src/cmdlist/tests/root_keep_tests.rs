@@ -14,7 +14,7 @@ use gantry_host_api::resource::{BufferDesc, BufferUsage, Format, MemoryClass};
 
 use super::*;
 use crate::cmdlist::draws::{cmd_dispatch, cmd_draw_instanced};
-use crate::cmdlist::recording::ReplayOp;
+use crate::cmdlist::recording::ReplayOpRef;
 use crate::cmdlist::roots::{
     cmd_set_compute_root_32bit_constant, cmd_set_compute_root_32bit_constants,
     cmd_set_compute_root_constant_buffer_view, cmd_set_compute_root_descriptor_table,
@@ -298,27 +298,27 @@ impl Env {
         assert_eq!(unsafe { cmd_close(self.cl.as_void_ptr()) }, S_OK);
         {
             let rec = self.cl.state.recording.lock().unwrap();
-            let ops = &rec.segments.last().expect("segment").replay_ops;
+            let ops = rec.replay_log.last_segment_ops().expect("segment");
             assert!(
                 ops.iter().any(|op| matches!(
                     op,
-                    ReplayOp::SetRootConstants { parameter: 0, data } if data[..] == UPDATED
+                    ReplayOpRef::SetRootConstants { parameter: 0, data } if data == UPDATED.as_slice()
                 )),
                 "constants are missing from the new segment"
             );
             assert!(
                 ops.iter().any(|op| matches!(
                     op,
-                    ReplayOp::SetRootDescriptor(RootDescriptor { parameter: 1, address, .. })
-                        if *address == self.cbv
+                    ReplayOpRef::SetRootDescriptor(RootDescriptor { parameter: 1, address, .. })
+                        if address == self.cbv
                 )),
                 "the root view is missing from the new segment"
             );
             assert!(
                 ops.iter().any(|op| matches!(
                     op,
-                    ReplayOp::SetDescriptorTable { parameter: 2, ranges }
-                        if ranges[..] == [self.table_range]
+                    ReplayOpRef::SetDescriptorTable { parameter: 2, ranges }
+                        if ranges == [self.table_range].as_slice()
                 )),
                 "the table is missing from the new segment"
             );

@@ -26,7 +26,7 @@ use super::super::draws::{
     cmd_dispatch, cmd_draw_indexed_instanced, cmd_draw_instanced, cmd_ia_set_index_buffer,
     cmd_ia_set_vertex_buffers,
 };
-use super::super::recording::{BoundGraphicsPso, ReplayOp, SkippedCall};
+use super::super::recording::{BoundGraphicsPso, ReplayOpRef, SkippedCall};
 use super::super::roots::{
     cmd_set_compute_root_32bit_constant, cmd_set_compute_root_32bit_constants,
     cmd_set_compute_root_constant_buffer_view, cmd_set_compute_root_shader_resource_view,
@@ -905,7 +905,7 @@ pub(super) fn execute_multi_arg_cpu_expanded(
                     match host.draw_mesh_tasks(cmd, args) {
                         Ok(()) => {
                             crate::trace::record_mesh_draw_recorded();
-                            rec.push_replay_op(ReplayOp::DrawMeshTasks(args));
+                            rec.push_replay_op(ReplayOpRef::DrawMeshTasks(args));
                             if capture_multi_arg_kind.is_some() {
                                 if captured_tuples.len()
                                     < crate::frame_inspect::MAX_INDIRECT_TUPLES_PER_CAPTURE as usize

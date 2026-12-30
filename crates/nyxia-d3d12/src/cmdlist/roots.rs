@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use super::ID3D12GraphicsCommandList;
 use super::epoch_pin::EpochForLookup;
-use super::recording::{BoundTable, PhaseRootState, ReplayOp};
+use super::recording::{BoundTable, PhaseRootState, ReplayOpRef};
 
 nyxia_guest_fn! {
 pub(super) unsafe extern "win64" fn cmd_set_descriptor_heaps(
@@ -54,7 +54,7 @@ pub(super) unsafe extern "win64" fn cmd_set_descriptor_heaps(
         rec.bound_cbv_srv_uav_heap = None;
         if let Some(seg) = rec.active_segment() {
             if obj.state.host.set_descriptor_heaps(seg.id, &[]).is_ok() {
-                rec.push_replay_op(ReplayOp::SetDescriptorHeaps(Vec::new()));
+                rec.push_replay_op(ReplayOpRef::SetDescriptorHeaps(&[]));
             }
         }
         crate::trace::trace_cmdlist_set_descriptor_heaps(0, 0);
@@ -134,7 +134,7 @@ pub(super) unsafe extern "win64" fn cmd_set_descriptor_heaps(
     rec.ensure_recording_epoch();
     if let Some(cmd) = rec.active_segment_id_pinned() {
         if obj.state.host.set_descriptor_heaps(cmd, &ids).is_ok() {
-            rec.push_replay_op(ReplayOp::SetDescriptorHeaps(ids));
+            rec.push_replay_op(ReplayOpRef::SetDescriptorHeaps(&ids));
         }
     }
     crate::trace::trace_cmdlist_set_descriptor_heaps(num_heaps, resolved_count);

@@ -5,7 +5,7 @@ use gantry_host_api::command::CommandListKind;
 use gantry_host_api::pipeline::check_depth_bounds_range;
 use std::ffi::c_void;
 
-use super::super::recording::ReplayOp;
+use super::super::recording::ReplayOpRef;
 use super::super::{ID3D12GraphicsCommandList, cmd_reset_inner, is_active_cmdlist};
 use super::discovery::{
     XboxCmdlistExtThisClass, XboxCmdlistExtTraceArgs, XboxExtSlotTraceKind,
@@ -329,7 +329,7 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_70(
             .set_depth_bounds(cmd, min_depth, max_depth)
             .is_ok()
         {
-            rec.push_replay_op(ReplayOp::SetDepthBounds(min_depth, max_depth));
+            rec.push_replay_op(ReplayOpRef::SetDepthBounds(min_depth, max_depth));
         }
     }
 }

@@ -31,7 +31,7 @@ use std::mem::align_of;
 use std::sync::Arc;
 
 use super::barriers::{mark_dual_range_dirty, sync_dual_range_storage_to_depth};
-use super::recording::ReplayOp;
+use super::recording::ReplayOpRef;
 use super::roots::{MAX_VERTEX_BUFFER_SLOTS, MAX_VIEWPORTS_PER_PIPELINE, ffi_array};
 use super::{CommandListState, ID3D12GraphicsCommandList, ffi_read_aligned};
 
@@ -132,7 +132,7 @@ pub(super) fn bind_prepared_va_table_for_mesh_draw(
         let dwords = prepared.binding.header.to_shader_dwords();
         match host.set_root_constants(cmd, RootConstants::new(prepared.param, &dwords)) {
             Ok(()) => {
-                rec.push_replay_op(ReplayOp::SetVaTableRootConstants {
+                rec.push_replay_op(ReplayOpRef::SetVaTableRootConstants {
                     parameter: prepared.param,
                     shadow_safe: prepared.shadow_safe,
                 });
@@ -583,7 +583,7 @@ pub(super) unsafe extern "win64" fn cmd_draw_instanced(
             };
             let res = obj.state.host.draw(cmd, args);
             if res.is_ok() {
-                rec.push_replay_op(ReplayOp::Draw(args));
+                rec.push_replay_op(ReplayOpRef::Draw(args));
             }
             res
         }
@@ -799,7 +799,7 @@ pub(super) unsafe extern "win64" fn cmd_draw_indexed_instanced(
             };
             let res = obj.state.host.draw_indexed(cmd, args);
             if res.is_ok() {
-                rec.push_replay_op(ReplayOp::DrawIndexed(args));
+                rec.push_replay_op(ReplayOpRef::DrawIndexed(args));
             }
             res
         }
@@ -1090,7 +1090,7 @@ pub(super) unsafe fn cmd_dispatch_inner(
             if obj.state.rt_control.diag_validate_enabled() {
                 rec.harvest_traversal_roots_for_validate();
             }
-            rec.push_replay_op(ReplayOp::Dispatch(args));
+            rec.push_replay_op(ReplayOpRef::Dispatch(args));
             rec.increment_active_segment_dispatch_count();
             let ordinal = crate::trace::record_compute_dispatch_with_ordinal();
             if crate::trace::d3d12_trace_enabled() {
@@ -1173,31 +1173,41 @@ pub(super) unsafe extern "win64" fn cmd_rs_set_viewports(
     else {
         return;
     };
-    let mapped: Vec<Viewport> = slice
-        .iter()
-        .map(|v| Viewport {
+    let mut stack_vps = [const {
+        Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+            min_depth: 0.0,
+            max_depth: 0.0,
+        }
+    }; MAX_VIEWPORTS_PER_PIPELINE as usize];
+    let count = slice.len();
+    for (dst, v) in stack_vps[..count].iter_mut().zip(slice.iter()) {
+        *dst = Viewport {
             x: v.top_left_x,
             y: v.top_left_y,
             width: v.width,
             height: v.height,
             min_depth: v.min_depth,
             max_depth: v.max_depth,
-        })
-        .collect();
+        };
+    }
     let mut rec = obj
         .state
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    rec.viewports = mapped;
+    rec.viewports.clear();
+    rec.viewports.extend_from_slice(&stack_vps[..count]);
     if let Some(seg) = rec.active_segment() {
         if seg.kind == CommandListKind::Graphics {
             let cmd = seg.id;
             rec.ensure_recording_epoch();
             let r = obj.state.host.set_viewports(cmd, &rec.viewports);
             if r.is_ok() {
-                let vps = rec.viewports.clone();
-                rec.push_replay_op(ReplayOp::SetViewports(vps));
+                rec.push_current_viewports();
             } else {
                 rec.record_err_for("RSSetViewports", r);
             }
@@ -1223,29 +1233,37 @@ pub(super) unsafe extern "win64" fn cmd_rs_set_scissor_rects(
     let Some(slice) = (unsafe { ffi_array(rects, num_rects, MAX_VIEWPORTS_PER_PIPELINE) }) else {
         return;
     };
-    let mapped: Vec<ScissorRect> = slice
-        .iter()
-        .map(|r| ScissorRect {
+    let mut stack_scs = [const {
+        ScissorRect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        }
+    }; MAX_VIEWPORTS_PER_PIPELINE as usize];
+    let count = slice.len();
+    for (dst, r) in stack_scs[..count].iter_mut().zip(slice.iter()) {
+        *dst = ScissorRect {
             x: r.left,
             y: r.top,
             width: r.right.saturating_sub(r.left).max(0) as u32,
             height: r.bottom.saturating_sub(r.top).max(0) as u32,
-        })
-        .collect();
+        };
+    }
     let mut rec = obj
         .state
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    rec.scissors = mapped;
+    rec.scissors.clear();
+    rec.scissors.extend_from_slice(&stack_scs[..count]);
     if let Some(seg) = rec.active_segment() {
         if seg.kind == CommandListKind::Graphics {
             let cmd = seg.id;
             rec.ensure_recording_epoch();
             let r = obj.state.host.set_scissors(cmd, &rec.scissors);
             if r.is_ok() {
-                let scs = rec.scissors.clone();
-                rec.push_replay_op(ReplayOp::SetScissors(scs));
+                rec.push_current_scissors();
             } else {
                 rec.record_err_for("RSSetScissorRects", r);
             }
@@ -1282,7 +1300,7 @@ pub(super) unsafe extern "win64" fn cmd_om_set_blend_factor(this: *mut c_void, f
             let cmd = seg.id;
             rec.ensure_recording_epoch();
             if obj.state.host.set_blend_factor(cmd, f).is_ok() {
-                rec.push_replay_op(ReplayOp::SetBlendFactor(f));
+                rec.push_replay_op(ReplayOpRef::SetBlendFactor(f));
             }
         }
     }
@@ -1311,7 +1329,7 @@ pub(super) unsafe extern "win64" fn cmd_om_set_stencil_ref(this: *mut c_void, st
                 .set_stencil_reference(cmd, stencil_ref)
                 .is_ok()
             {
-                rec.push_replay_op(ReplayOp::SetStencilReference(stencil_ref));
+                rec.push_replay_op(ReplayOpRef::SetStencilReference(stencil_ref));
             }
         }
     }
@@ -1418,7 +1436,7 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
                     rec.record_err_for("SetPipelineState", r);
                     return;
                 }
-                rec.push_replay_op(ReplayOp::BindComputePipeline(id));
+                rec.push_replay_op(ReplayOpRef::BindComputePipeline(id));
             }
             tmpl.note_bound();
             rec.unavailable_compute_pso = None;
@@ -1510,7 +1528,7 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
                         rec.record_err_for("SetPipelineState", r);
                         return;
                     }
-                    rec.push_replay_op(ReplayOp::BindGraphicsPipeline(pipe_id));
+                    rec.push_replay_op(ReplayOpRef::BindGraphicsPipeline(pipe_id));
                     rec.bound_graphics_variant = Some(pipe_id);
                     rec.graphics_root.mark_all_dirty();
                 }
@@ -1590,7 +1608,7 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
                         rec.record_err_for("SetPipelineState", r);
                         return;
                     }
-                    rec.push_replay_op(ReplayOp::BindGraphicsPipeline(pipe_id));
+                    rec.push_replay_op(ReplayOpRef::BindGraphicsPipeline(pipe_id));
                     rec.bound_graphics_variant = Some(pipe_id);
                     rec.graphics_root.mark_all_dirty();
                 }
@@ -1756,7 +1774,7 @@ pub(super) unsafe extern "win64" fn cmd_ia_set_index_buffer(
         if seg.kind == CommandListKind::Graphics {
             let cmd = seg.id;
             let r = obj.state.host.set_index_buffer(cmd, ib_view);
-            rec.record_op(r, ReplayOp::SetIndexBuffer(ib_view));
+            rec.record_op(r, ReplayOpRef::SetIndexBuffer(ib_view));
         }
     }
     crate::trace::trace_cmdlist_ia_set_index_buffer(true, v.format, true);
@@ -1956,9 +1974,9 @@ pub(super) unsafe extern "win64" fn cmd_ia_set_vertex_buffers(
             let r = obj.state.host.set_vertex_buffers(cmd, run_start, &run_views);
             rec.record_op(
                 r,
-                ReplayOp::SetVertexBuffers {
+                ReplayOpRef::SetVertexBuffers {
                     first_slot: run_start,
-                    views: run_views,
+                    views: &run_views,
                 },
             );
         }

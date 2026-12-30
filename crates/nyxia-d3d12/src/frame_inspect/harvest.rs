@@ -7,7 +7,9 @@ use gantry_host_api::descriptor::DescriptorRange;
 use gantry_host_api::resource::{Format, ResourceState};
 use gantry_host_api::{HostGpu, TextureId, TextureViewId};
 
-use crate::cmdlist::ReplayOp;
+#[cfg(test)]
+use crate::cmdlist::{ReplayLog, ReplayOp};
+use crate::cmdlist::{ReplayOpRef, ReplaySlice, ReplaySnapshot};
 use crate::resource::{ResourceHandle, ResourceInner};
 use crate::trace::{GpuExecutionMilestonesSnapshot, opaque_texture_id};
 use crate::types::D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
@@ -292,7 +294,7 @@ fn push_unique_u64(vec: &mut Vec<u64>, val: u64) {
 /// (see [`super::BoundaryInjector::finish`]) to the passes harvested from this command list.
 pub(crate) fn harvest_submitted_command_list_with_boundary(
     host: &Arc<dyn HostGpu>,
-    ops: &[ReplayOp],
+    ops: &ReplaySnapshot,
     local_skips: &[LocalSkipEvent],
     local_indirects: &[LocalIndirectCapture],
     heaps: &HeapLookup,
@@ -305,10 +307,10 @@ pub(crate) fn harvest_submitted_command_list_with_boundary(
     let Some(cap) = cap_guard.as_mut() else {
         return;
     };
-    harvest_into_capture_impl(
+    harvest_slice_into_capture(
         cap,
         host,
-        ops,
+        ops.as_slice(),
         local_skips,
         local_indirects,
         heaps,
@@ -419,10 +421,32 @@ pub(super) fn harvest_into_capture_with_indirect(
     harvest_into_capture_impl(cap, host, ops, local_skips, local_indirects, heaps, None);
 }
 
+#[cfg(test)]
 pub(super) fn harvest_into_capture_impl(
     cap: &mut ActiveCapture,
     host: &Arc<dyn HostGpu>,
     ops: &[ReplayOp],
+    local_skips: &[LocalSkipEvent],
+    local_indirects: &[LocalIndirectCapture],
+    heaps: &HeapLookup,
+    boundary_group: Option<u64>,
+) {
+    let log = ReplayLog::from_test_ops(ops);
+    harvest_slice_into_capture(
+        cap,
+        host,
+        log.as_slice(),
+        local_skips,
+        local_indirects,
+        heaps,
+        boundary_group,
+    );
+}
+
+fn harvest_slice_into_capture<'a>(
+    cap: &mut ActiveCapture,
+    host: &Arc<dyn HostGpu>,
+    ops: ReplaySlice<'a>,
     local_skips: &[LocalSkipEvent],
     local_indirects: &[LocalIndirectCapture],
     heaps: &HeapLookup,
@@ -462,8 +486,8 @@ pub(super) fn harvest_into_capture_impl(
     // bindings in D3D12, so they persist across `BindComputePipeline` and are only replaced when a
     // parameter is rebound with different ranges. Graphics tables are flushed only inside an open
     // render pass, so `SetDescriptorTable` outside a pass belongs to the compute phase.
-    let mut compute_tables: BTreeMap<u32, &[DescriptorRange]> = BTreeMap::new();
-    let mut gfx_tables: BTreeMap<u32, &[DescriptorRange]> = BTreeMap::new();
+    let mut compute_tables: BTreeMap<u32, &'a [DescriptorRange]> = BTreeMap::new();
+    let mut gfx_tables: BTreeMap<u32, &'a [DescriptorRange]> = BTreeMap::new();
     let mut compute_ids: Option<ComputeBindingIds> = None;
     let mut gfx_slot_snapshotted = false;
     let mut compute_slot_snapshotted = false;
@@ -509,29 +533,27 @@ pub(super) fn harvest_into_capture_impl(
             skip_cursor += 1;
         }
         match op {
-            ReplayOp::SetDescriptorTable { parameter, ranges } => {
+            ReplayOpRef::SetDescriptorTable { parameter, ranges } => {
                 if active_pass.is_none() {
                     let changed = compute_tables
-                        .get(parameter)
-                        .is_none_or(|old| *old != ranges.as_slice());
+                        .get(&parameter)
+                        .is_none_or(|old| *old != ranges);
                     if changed {
-                        compute_tables.insert(*parameter, ranges.as_slice());
+                        compute_tables.insert(parameter, ranges);
                         compute_ids = None;
                         active_compute_idx = None;
                         compute_slot_snapshotted = false;
                     }
                 } else {
-                    let changed = gfx_tables
-                        .get(parameter)
-                        .is_none_or(|old| *old != ranges.as_slice());
+                    let changed = gfx_tables.get(&parameter).is_none_or(|old| *old != ranges);
                     if changed {
-                        gfx_tables.insert(*parameter, ranges.as_slice());
+                        gfx_tables.insert(parameter, ranges);
                         gfx_slot_snapshotted = false;
                     }
                 }
             }
-            ReplayOp::BindGraphicsPipeline(id) => {
-                cur_gfx_pso = gfx_psos_guard.get(&(hkey, *id)).copied();
+            ReplayOpRef::BindGraphicsPipeline(id) => {
+                cur_gfx_pso = gfx_psos_guard.get(&(hkey, id)).copied();
                 gfx_slot_snapshotted = false;
                 if let Some(pass) = active_pass.as_mut() {
                     pso_cursor.on_bind(pass, cur_gfx_pso);
@@ -545,16 +567,16 @@ pub(super) fn harvest_into_capture_impl(
                     }
                 }
             }
-            ReplayOp::BindComputePipeline(id) => {
-                cur_compute_pso = compute_psos_guard.get(&(hkey, *id)).copied();
+            ReplayOpRef::BindComputePipeline(id) => {
+                cur_compute_pso = compute_psos_guard.get(&(hkey, id)).copied();
                 cur_compute_pso_hash = compute_pso_digests_guard
-                    .get(&(hkey, *id))
+                    .get(&(hkey, id))
                     .copied()
                     .map(crate::rt_control::format_pso_hash_prefix);
                 active_compute_idx = None;
                 compute_slot_snapshotted = false;
             }
-            ReplayOp::SetViewports(vps) => {
+            ReplayOpRef::SetViewports(vps) => {
                 cur_viewport = vps.first().map(|v| ViewportSummary {
                     x: v.x,
                     y: v.y,
@@ -567,7 +589,7 @@ pub(super) fn harvest_into_capture_impl(
                     pass.viewport = cur_viewport;
                 }
             }
-            ReplayOp::SetScissors(scs) => {
+            ReplayOpRef::SetScissors(scs) => {
                 cur_scissor = scs.first().map(|s| ScissorSummary {
                     x: s.x,
                     y: s.y,
@@ -578,7 +600,7 @@ pub(super) fn harvest_into_capture_impl(
                     pass.scissor = cur_scissor;
                 }
             }
-            ReplayOp::BeginRenderPass { colors, depth, .. } => {
+            ReplayOpRef::BeginRenderPass { colors, depth, .. } => {
                 flush_active_pass(
                     cap,
                     &mut active_pass,
@@ -666,7 +688,7 @@ pub(super) fn harvest_into_capture_impl(
                     indirect_args: Vec::new(),
                 });
             }
-            ReplayOp::EndRenderPass => {
+            ReplayOpRef::EndRenderPass => {
                 flush_active_pass(
                     cap,
                     &mut active_pass,
@@ -676,7 +698,7 @@ pub(super) fn harvest_into_capture_impl(
                     &mut pending_gfx_slot_samples,
                 );
             }
-            ReplayOp::Draw(_) | ReplayOp::DrawIndexed(_) | ReplayOp::DrawMeshTasks(_) => {
+            ReplayOpRef::Draw(_) | ReplayOpRef::DrawIndexed(_) | ReplayOpRef::DrawMeshTasks(_) => {
                 if let Some(pass) = active_pass.as_mut() {
                     pass.draw_count = pass.draw_count.saturating_add(1);
                     pso_cursor.on_draw(pass, cur_gfx_pso, false);
@@ -701,9 +723,9 @@ pub(super) fn harvest_into_capture_impl(
                     }
                 }
             }
-            ReplayOp::DrawIndirect(_)
-            | ReplayOp::DrawIndexedIndirect(_)
-            | ReplayOp::DrawMeshTasksIndirect(_) => {
+            ReplayOpRef::DrawIndirect(_)
+            | ReplayOpRef::DrawIndexedIndirect(_)
+            | ReplayOpRef::DrawMeshTasksIndirect(_) => {
                 if let Some(pass) = active_pass.as_mut() {
                     pass.indirect_count = pass.indirect_count.saturating_add(1);
                     pso_cursor.on_draw(pass, cur_gfx_pso, true);
@@ -728,7 +750,7 @@ pub(super) fn harvest_into_capture_impl(
                     }
                 }
             }
-            ReplayOp::Dispatch(_) => {
+            ReplayOpRef::Dispatch(_) => {
                 flush_active_pass(
                     cap,
                     &mut active_pass,
@@ -824,7 +846,7 @@ pub(super) fn harvest_into_capture_impl(
                     active_compute_idx = vec_idx;
                 }
             }
-            ReplayOp::DispatchIndirect(_) | ReplayOp::DispatchIndirectEx(_) => {
+            ReplayOpRef::DispatchIndirect(_) | ReplayOpRef::DispatchIndirectEx(_) => {
                 flush_active_pass(
                     cap,
                     &mut active_pass,
@@ -889,7 +911,7 @@ pub(super) fn harvest_into_capture_impl(
                 }
                 active_compute_idx = None;
             }
-            ReplayOp::ClearColorTexture { texture, .. } => {
+            ReplayOpRef::ClearColorTexture { texture, .. } => {
                 flush_active_pass(
                     cap,
                     &mut active_pass,
@@ -900,10 +922,10 @@ pub(super) fn harvest_into_capture_impl(
                 );
                 active_compute_idx = None;
                 let mut writes = Vec::new();
-                if let Some(tref) = cap.retain_texture_by_id(host, *texture, false, false) {
+                if let Some(tref) = cap.retain_texture_by_id(host, texture, false, false) {
                     writes.push(tref.tex_id);
                 } else {
-                    writes.push(opaque_texture_id(*texture));
+                    writes.push(opaque_texture_id(texture));
                 }
                 let _ = cap.push_pass(PassRecord {
                     pass_ordinal: 0,
@@ -930,9 +952,9 @@ pub(super) fn harvest_into_capture_impl(
                     indirect_args: Vec::new(),
                 });
             }
-            ReplayOp::ClearRenderTarget { view, .. } => {
+            ReplayOpRef::ClearRenderTarget { view, .. } => {
                 active_compute_idx = None;
-                if let Some(vm) = views_guard.get(&(hkey, *view)) {
+                if let Some(vm) = views_guard.get(&(hkey, view)) {
                     let tref = cap.retain_texture_by_id(host, vm.tex_id, false, false);
                     let oid = tref
                         .as_ref()
@@ -967,10 +989,10 @@ pub(super) fn harvest_into_capture_impl(
                     }
                 }
             }
-            ReplayOp::ClearDepthStencil { view, .. }
-            | ReplayOp::ClearDepthStencilPlanes { view, .. } => {
+            ReplayOpRef::ClearDepthStencil { view, .. }
+            | ReplayOpRef::ClearDepthStencilPlanes { view, .. } => {
                 active_compute_idx = None;
-                if let Some(vm) = views_guard.get(&(hkey, *view)) {
+                if let Some(vm) = views_guard.get(&(hkey, view)) {
                     let tref = cap.retain_texture_by_id(host, vm.tex_id, false, true);
                     let oid = tref
                         .as_ref()
@@ -1005,7 +1027,7 @@ pub(super) fn harvest_into_capture_impl(
                     }
                 }
             }
-            ReplayOp::CopyTexture(copy) => {
+            ReplayOpRef::CopyTexture(copy) => {
                 flush_active_pass(
                     cap,
                     &mut active_pass,
@@ -1046,7 +1068,7 @@ pub(super) fn harvest_into_capture_impl(
                     indirect_args: Vec::new(),
                 });
             }
-            ReplayOp::ResolveTexture(resolve) => {
+            ReplayOpRef::ResolveTexture(resolve) => {
                 flush_active_pass(
                     cap,
                     &mut active_pass,
@@ -1087,7 +1109,7 @@ pub(super) fn harvest_into_capture_impl(
                     indirect_args: Vec::new(),
                 });
             }
-            ReplayOp::CopyBufferToTexture(copy) => {
+            ReplayOpRef::CopyBufferToTexture(copy) => {
                 flush_active_pass(
                     cap,
                     &mut active_pass,
@@ -1125,7 +1147,7 @@ pub(super) fn harvest_into_capture_impl(
                     indirect_args: Vec::new(),
                 });
             }
-            ReplayOp::CopyTextureToBuffer(copy) => {
+            ReplayOpRef::CopyTextureToBuffer(copy) => {
                 flush_active_pass(
                     cap,
                     &mut active_pass,

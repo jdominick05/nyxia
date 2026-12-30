@@ -6,6 +6,7 @@ mod null_root_view_tests;
 mod pointer_validation_tests;
 mod quiet_exit_tests;
 mod rebar_tests;
+mod replay_log_tests;
 mod root_bounds_tests;
 mod root_constant_tests;
 mod root_keep_tests;
@@ -2116,13 +2117,11 @@ fn set_root_descriptor_table_coalesces_multi_range_graphics_and_compute() {
 
         // Flushing graphics and compute root state submits the single coalesced range.
         let cmd = rec.segments[0].id;
-        let mut g_ops = Vec::new();
         rec.graphics_root
-            .replay(&*host_dyn, cmd, "graphics", &mut g_ops)
+            .replay(&*host_dyn, cmd, "graphics", None)
             .expect("flush graphics root");
-        let mut c_ops = Vec::new();
         rec.compute_root
-            .replay(&*host_dyn, cmd, "compute", &mut c_ops)
+            .replay(&*host_dyn, cmd, "compute", None)
             .expect("flush compute root");
     }
     let calls = host.table_calls.lock().unwrap().clone();
@@ -4764,11 +4763,10 @@ fn global_barriers_lower_null_uav_aliasing_enhanced_dual_and_replay() {
     assert_eq!(unsafe { cmd_close(cl_ptr) }, S_OK);
     let expected_all_globals: Vec<GlobalBarrier> = {
         let rec = cl.state.recording.lock().unwrap();
-        rec.segments
+        rec.replay_log
             .iter()
-            .flat_map(|s| s.replay_ops.iter())
             .flat_map(|op| match op {
-                ReplayOp::GlobalBarriers(bs) => bs.clone(),
+                ReplayOpRef::GlobalBarriers(bs) => bs.to_vec(),
                 _ => Vec::new(),
             })
             .collect()
@@ -11126,21 +11124,21 @@ fn attachmentless_render_pass_derives_area_from_scissor_or_viewport_and_clamps_n
         .position(|op| {
             matches!(
                 op,
-                ReplayOp::BeginRenderPass {
+                ReplayOpRef::BeginRenderPass {
                     colors,
                     depth: None,
                     area: Some(area),
-                } if colors.is_empty() && *area == Rect::new(0, 0, 16, 10)
+                } if colors.is_empty() && area == Rect::new(0, 0, 16, 10)
             )
         })
         .expect("expected attachment-less BeginRenderPass with clamped area (0, 0, 16, 10)");
     let draw_idx = ops
         .iter()
-        .position(|op| matches!(op, ReplayOp::Draw(_)))
+        .position(|op| matches!(op, ReplayOpRef::Draw(_)))
         .expect("expected Draw op");
     let end_idx = ops
         .iter()
-        .position(|op| matches!(op, ReplayOp::EndRenderPass))
+        .position(|op| matches!(op, ReplayOpRef::EndRenderPass))
         .expect("expected EndRenderPass op");
     assert!(
         begin_idx < draw_idx && draw_idx < end_idx,
@@ -11174,11 +11172,11 @@ fn attachmentless_render_pass_derives_area_from_scissor_or_viewport_and_clamps_n
     assert!(vp_ops.iter().any(|op| {
         matches!(
             op,
-            ReplayOp::BeginRenderPass {
+            ReplayOpRef::BeginRenderPass {
                 colors,
                 depth: None,
                 area: Some(area),
-            } if colors.is_empty() && *area == Rect::new(0, 4, 16, 12)
+            } if colors.is_empty() && area == Rect::new(0, 4, 16, 12)
         )
     }));
 }
@@ -11234,7 +11232,7 @@ fn attachmentless_render_pass_zero_or_missing_area_fails_closed_without_drawing(
     );
     let (ops_neg, _, _) = cl_neg.state.snapshot_for_frame_inspect();
     assert!(
-        !ops_neg.iter().any(|op| matches!(op, ReplayOp::Draw(_))),
+        !ops_neg.iter().any(|op| matches!(op, ReplayOpRef::Draw(_))),
         "must never draw outside a render pass when clamped scissor is empty"
     );
     assert_eq!(unsafe { cmd_close(cl_neg.as_void_ptr()) }, E_FAIL);
@@ -11268,7 +11266,7 @@ fn attachmentless_render_pass_zero_or_missing_area_fails_closed_without_drawing(
     );
     let (ops_zero, _, _) = cl_zero.state.snapshot_for_frame_inspect();
     assert!(
-        !ops_zero.iter().any(|op| matches!(op, ReplayOp::Draw(_))),
+        !ops_zero.iter().any(|op| matches!(op, ReplayOpRef::Draw(_))),
         "must never draw outside a render pass when zero-area fails closed"
     );
     assert_eq!(unsafe { cmd_close(cl_zero.as_void_ptr()) }, E_FAIL);
@@ -11291,7 +11289,7 @@ fn attachmentless_render_pass_zero_or_missing_area_fails_closed_without_drawing(
         Some("BeginRenderPass")
     );
     let (ops_none, _, _) = cl_none.state.snapshot_for_frame_inspect();
-    assert!(!ops_none.iter().any(|op| matches!(op, ReplayOp::Draw(_))));
+    assert!(!ops_none.iter().any(|op| matches!(op, ReplayOpRef::Draw(_))));
     assert_eq!(unsafe { cmd_close(cl_none.as_void_ptr()) }, E_FAIL);
 }
 
