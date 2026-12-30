@@ -21,6 +21,8 @@
 //! [`Bc1Tables`] at runtime.
 
 use super::BcPackError;
+use super::bcn::{COLOUR_CODE, COLOUR_POSITION};
+use super::common::resolve_references;
 use super::lanes::DecodedLanes;
 
 /// Number of virtual pre-chunk endpoint history entries (`-1 .. -255`).
@@ -37,12 +39,6 @@ pub const BC1_BLOCK_BYTES: usize = 8;
 
 /// Channel moduli `(R0, G0, B0, R1, G1, B1)` for RGB565 endpoints.
 const CHANNEL_MODULI: [u8; 6] = [32, 64, 32, 32, 64, 32];
-
-/// Position of each selector on the line from `c0` to `c1`.
-const POSITION_OF_SELECTOR: [u32; 4] = [0, 3, 1, 2];
-
-/// Selector at each position on that line.
-const SELECTOR_AT_POSITION: [u32; 4] = [0, 2, 3, 1];
 
 /// Caller-supplied runtime tables required to reconstruct `BC1` blocks from decoded lanes.
 ///
@@ -140,31 +136,20 @@ pub const fn unfold_distance(v: u8) -> Option<usize> {
     }
 }
 
-/// The endpoint reference of a block with endpoint symbol `v` and index reference `x`.
-#[inline]
-const fn endpoint_distance(v: u8, x: u8) -> Option<usize> {
-    let distance = (x as i32 + zigzag_decode(v)) & 0xFF;
-    if distance == 0 {
-        None
-    } else {
-        Some(distance as usize)
-    }
-}
-
 /// The selector word of 16 pixels whose selectors are positions along the line.
 fn selectors_at(positions: u32) -> u32 {
     (0..16).fold(0, |word, pixel| {
         let position = (positions >> (2 * pixel)) & 3;
-        word | SELECTOR_AT_POSITION[position as usize] << (2 * pixel)
+        word | u32::from(COLOUR_CODE[position as usize]) << (2 * pixel)
     })
 }
 
 /// Adds the positions of `residual` to those of `reference`, pixel by pixel.
 fn add_positions(residual: u32, reference: u32) -> u32 {
     (0..16).fold(0, |word, pixel| {
-        let at = |selectors: u32| POSITION_OF_SELECTOR[((selectors >> (2 * pixel)) & 3) as usize];
+        let at = |selectors: u32| COLOUR_POSITION[((selectors >> (2 * pixel)) & 3) as usize];
         let position = (at(residual) + at(reference)) & 3;
-        word | SELECTOR_AT_POSITION[position as usize] << (2 * pixel)
+        word | u32::from(COLOUR_CODE[usize::from(position)]) << (2 * pixel)
     })
 }
 
@@ -209,13 +194,10 @@ pub fn reconstruct_bc1(
 
     // Validation pass before touching `dst` so error returns never partially overwrite output.
     for i in 0..num_blocks {
-        if let Some(dist) = endpoint_distance(all[0][i], all[1][i])
-            && dist > i
-            && tables.history[dist - i - 1].is_none()
-        {
+        let (dist, x) = resolve_references(all[0][i], all[1][i]);
+        if dist > i && tables.history[dist - i - 1].is_none() {
             return Err(BcPackError::MissingTables);
         }
-        let x = usize::from(all[1][i]);
         if x > i && tables.index_history[x - i - 1].is_none() {
             return Err(BcPackError::MissingTables);
         }
@@ -230,10 +212,11 @@ pub fn reconstruct_bc1(
     let mut selector_window = [0u32; BC1_HISTORY_LEN];
 
     for i in 0..num_blocks {
-        let pred = match endpoint_distance(all[0][i], all[1][i]) {
-            None => [0u8; 6],
-            Some(dist) if dist <= i => window[(i - dist) % BC1_HISTORY_LEN],
-            Some(dist) => {
+        let (dist, x) = resolve_references(all[0][i], all[1][i]);
+        let pred = match dist {
+            0 => [0u8; 6],
+            dist if dist <= i => window[(i - dist) % BC1_HISTORY_LEN],
+            dist => {
                 let hist_idx = dist - i - 1;
                 tables.history[hist_idx].ok_or(BcPackError::MissingTables)?
             }
@@ -263,7 +246,6 @@ pub fn reconstruct_bc1(
             (bl & 0x0F) | ((br & 0x0F) << 4),
             (bl >> 4) | ((br >> 4) << 4),
         ]);
-        let x = usize::from(all[1][i]);
         if x != 0 {
             let reference = if x <= i {
                 selector_window[(i - x) % BC1_HISTORY_LEN]
