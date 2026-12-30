@@ -180,6 +180,11 @@ pub struct ParsedFrameGpu {
     pub covered_ms: f64,
 }
 
+/// Parse a finite `f64`, rejecting `NaN`, `inf`, and `-inf`.
+fn parse_finite_f64(s: &str) -> Option<f64> {
+    s.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
 /// Parse a `[nyxia-frame] frame=<N> ms=<F> ...` line.
 /// Source: `crates/nyxia-d3d12/src/frame_cost/mod.rs:1392-1486`.
 #[must_use]
@@ -205,7 +210,7 @@ pub fn parse_nyxia_frame(line_no: u64, line: &str) -> Option<ParsedSlowFrame> {
         } else if let Some(v) = tok.strip_prefix("frame=") {
             frame = v.parse::<u64>().ok();
         } else if let Some(v) = tok.strip_prefix("ms=") {
-            ms = v.parse::<f64>().ok();
+            ms = parse_finite_f64(v);
         }
     }
     let frame = frame?;
@@ -222,7 +227,7 @@ pub fn parse_nyxia_frame(line_no: u64, line: &str) -> Option<ParsedSlowFrame> {
     if let Some(tp) = thread_part {
         for tok in tp.split_whitespace() {
             if let Some((k, v)) = tok.split_once('=')
-                && let Ok(num) = v.parse::<f64>()
+                && let Some(num) = parse_finite_f64(v)
             {
                 match k {
                     "guest_cpu" => out.guest_cpu_ms = num,
@@ -240,7 +245,7 @@ pub fn parse_nyxia_frame(line_no: u64, line: &str) -> Option<ParsedSlowFrame> {
         if let Some(body) = trimmed.strip_prefix("other_threads:") {
             for tok in body.split_whitespace() {
                 if let Some((k, v)) = tok.split_once('=')
-                    && let Ok(num) = v.parse::<f64>()
+                    && let Some(num) = parse_finite_f64(v)
                 {
                     out.other_threads_ms.insert(k.to_owned(), num);
                 }
@@ -250,7 +255,7 @@ pub fn parse_nyxia_frame(line_no: u64, line: &str) -> Option<ParsedSlowFrame> {
                 if let Some(lw) = tok.strip_prefix("longest_wait=") {
                     out.longest_wait = Some(lw.to_owned());
                 } else if let Some((k, v)) = tok.split_once('=')
-                    && let Ok(num) = v.parse::<f64>()
+                    && let Some(num) = parse_finite_f64(v)
                 {
                     out.gpu_waits_ms.insert(k.to_owned(), num);
                 }
@@ -260,7 +265,7 @@ pub fn parse_nyxia_frame(line_no: u64, line: &str) -> Option<ParsedSlowFrame> {
                 if let Some((k, v)) = tok.split_once('=') {
                     match k {
                         "diagnostics_ms" => {
-                            if let Ok(n) = v.parse::<f64>() {
+                            if let Some(n) = parse_finite_f64(v) {
                                 out.diagnostics_ms = n;
                             }
                         }
@@ -280,7 +285,7 @@ pub fn parse_nyxia_frame(line_no: u64, line: &str) -> Option<ParsedSlowFrame> {
                             }
                         }
                         "shadow_mb_hashed" => {
-                            if let Ok(n) = v.parse::<f64>() {
+                            if let Some(n) = parse_finite_f64(v) {
                                 out.shadow_mb_hashed = n;
                             }
                         }
@@ -293,12 +298,12 @@ pub fn parse_nyxia_frame(line_no: u64, line: &str) -> Option<ParsedSlowFrame> {
                             out.readback_reason = Some(v.to_owned());
                         }
                         "desc_scan_ms" => {
-                            if let Ok(n) = v.parse::<f64>() {
+                            if let Some(n) = parse_finite_f64(v) {
                                 out.desc_scan_ms = Some(n);
                             }
                         }
                         "upload_staged_mb" => {
-                            if let Ok(n) = v.parse::<f64>() {
+                            if let Some(n) = parse_finite_f64(v) {
                                 out.upload_staged_mb = Some(n);
                             }
                         }
@@ -333,22 +338,22 @@ pub fn parse_nyxia_frame_gpu(line: &str) -> Option<ParsedFrameGpu> {
                     }
                 }
                 "direct" => {
-                    if let Ok(n) = v.parse::<f64>() {
+                    if let Some(n) = parse_finite_f64(v) {
                         out.direct_ms = n;
                     }
                 }
                 "compute" => {
-                    if let Ok(n) = v.parse::<f64>() {
+                    if let Some(n) = parse_finite_f64(v) {
                         out.compute_ms = n;
                     }
                 }
                 "copy" => {
-                    if let Ok(n) = v.parse::<f64>() {
+                    if let Some(n) = parse_finite_f64(v) {
                         out.copy_ms = n;
                     }
                 }
                 "other" => {
-                    if let Ok(n) = v.parse::<f64>() {
+                    if let Some(n) = parse_finite_f64(v) {
                         out.other_ms = n;
                     }
                 }
@@ -363,17 +368,17 @@ pub fn parse_nyxia_frame_gpu(line: &str) -> Option<ParsedFrameGpu> {
                     }
                 }
                 "busy_ms" => {
-                    if let Ok(n) = v.parse::<f64>() {
+                    if let Some(n) = parse_finite_f64(v) {
                         out.busy_ms = n;
                     }
                 }
                 "idle_ms" => {
-                    if let Ok(n) = v.parse::<f64>() {
+                    if let Some(n) = parse_finite_f64(v) {
                         out.idle_ms = n;
                     }
                 }
                 "covered_ms" => {
-                    if let Ok(n) = v.parse::<f64>() {
+                    if let Some(n) = parse_finite_f64(v) {
                         out.covered_ms = n;
                     }
                 }
@@ -457,13 +462,16 @@ impl SkipAccumulator {
             return;
         }
 
+        let is_first_skip = rest.starts_with("first skip ");
         if let Some(header_body) = rest
-            .strip_prefix("first submission ")
+            .strip_prefix("first skip ")
+            .or_else(|| rest.strip_prefix("first submission "))
             .or_else(|| rest.strip_prefix("row "))
         {
             if let Some((pipeline, stage, reason)) = parse_skip_header(header_body) {
                 let key = (pipeline.clone(), stage.clone(), reason.clone());
-                self.rows
+                let entry = self
+                    .rows
                     .entry(key.clone())
                     .or_insert_with(|| ParsedSkipRow {
                         pipeline,
@@ -471,10 +479,19 @@ impl SkipAccumulator {
                         reason,
                         ..ParsedSkipRow::default()
                     });
+                if is_first_skip {
+                    entry.recorded = entry.recorded.max(1);
+                }
                 self.active_key = Some(key);
             } else {
                 self.active_key = None;
             }
+            return;
+        }
+
+        // Only indented (`  ...`) `[nyxia-skip]` lines continue the active row.
+        if !rest.starts_with("  ") {
+            self.active_key = None;
             return;
         }
 
@@ -497,6 +514,7 @@ impl SkipAccumulator {
             }
         } else if trimmed.starts_with("recorded=") {
             parse_skip_counts(trimmed, row);
+            self.active_key = None;
         }
     }
 
@@ -615,10 +633,51 @@ pub struct ParsedFault {
     pub context_text: Option<String>,
 }
 
+/// Maximum line distance from a VEH fault header to attach an interleaved
+/// `[nyxia-veh]   context` or `[nyxia-veh]   sibling` line.
+const MAX_VEH_INTERLEAVE_SPAN: u64 = 200;
+
+/// Maximum line gap from the previous VEH line of a fault to attach an
+/// interleaved indented continuation line (`fault_mbi`, `stack[...]`, etc.).
+const MAX_VEH_CONTINUATION_GAP: u64 = 64;
+
+/// Summary classification of one `[nyxia-veh]` header line for fault counting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VehFaultKind {
+    /// Guest fault (`is_breakpoint` is true for `0x80000003` / `BREAKPOINT`).
+    Guest { is_breakpoint: bool },
+    /// Host/external fault.
+    Host,
+}
+
+/// Classify a `[nyxia-veh]` fault header line as a guest (optionally breakpoint)
+/// or host fault, for tallying faults when `summary.json` is absent or truncated.
+#[must_use]
+pub fn classify_veh_fault_line(line: &str) -> Option<VehFaultKind> {
+    let veh_rest = line.strip_prefix("[nyxia-veh] ")?;
+    let fault = parse_veh_header(0, line, veh_rest)?;
+    match fault.kind.as_str() {
+        "guest" => {
+            let is_breakpoint = fault
+                .exception_code
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case("0x80000003"))
+                || fault
+                    .exception_name
+                    .eq_ignore_ascii_case("EXCEPTION_BREAKPOINT")
+                || fault.exception_name.eq_ignore_ascii_case("BREAKPOINT");
+            Some(VehFaultKind::Guest { is_breakpoint })
+        }
+        "host" => Some(VehFaultKind::Host),
+        _ => None,
+    }
+}
+
 /// Streaming parser for `[nyxia-veh]` blocks and `[nyxia-kernel] worker_fault_recovery`.
 #[derive(Debug, Default)]
 pub struct FaultParser {
-    active: Option<ParsedFault>,
+    active_veh_idx: Option<usize>,
+    active_veh_last_line: u64,
     pub faults: Vec<ParsedFault>,
 }
 
@@ -627,104 +686,163 @@ impl FaultParser {
     pub fn feed(&mut self, line_no: u64, line: &str) {
         if let Some(veh_rest) = line.strip_prefix("[nyxia-veh] ") {
             if let Some(ctx_rest) = veh_rest.strip_prefix("  context ") {
-                if let Some(active) = self.active.as_mut() {
-                    active.context_text = Some(line.to_owned());
-                    active.ms_since_present_line = Some(line_no);
-                    for tok in ctx_rest.split_whitespace() {
-                        if let Some(v) =
-                            tok.strip_prefix("tid=").and_then(|s| s.parse::<u32>().ok())
-                        {
-                            active.tid.get_or_insert(v);
-                        } else if let Some(v) = tok
-                            .strip_prefix("guest_thread=")
-                            .and_then(|s| s.parse::<u64>().ok())
-                        {
-                            active.guest_thread = Some(v);
-                        } else if let Some(v) = tok.strip_prefix("ms_since_present=")
-                            && v != "none"
-                            && let Ok(ms) = v.parse::<u64>()
-                        {
-                            active.ms_since_present = Some(ms);
-                        }
+                let mut ctx_tid: Option<u32> = None;
+                let mut guest_thread: Option<u64> = None;
+                let mut ms_since_present: Option<u64> = None;
+                for tok in ctx_rest.split_whitespace() {
+                    if let Some(v) = tok.strip_prefix("tid=").and_then(|s| s.parse::<u32>().ok()) {
+                        ctx_tid = Some(v);
+                    } else if let Some(v) = tok
+                        .strip_prefix("guest_thread=")
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        guest_thread = Some(v);
+                    } else if let Some(v) = tok.strip_prefix("ms_since_present=")
+                        && v != "none"
+                        && let Ok(ms) = v.parse::<u64>()
+                    {
+                        ms_since_present = Some(ms);
                     }
+                }
+                if let Some(idx) = self.find_context_target(line_no, ctx_tid) {
+                    let target = &mut self.faults[idx];
+                    target.context_text = Some(line.to_owned());
+                    if let Some(tid) = ctx_tid {
+                        target.tid.get_or_insert(tid);
+                    }
+                    if let Some(gt) = guest_thread {
+                        target.guest_thread = Some(gt);
+                    }
+                    if let Some(ms) = ms_since_present {
+                        target.ms_since_present = Some(ms);
+                        target.ms_since_present_line = Some(line_no);
+                    }
+                    self.active_veh_idx = Some(idx);
+                    self.active_veh_last_line = line_no;
                 }
                 return;
             }
             if let Some(sib_rest) = veh_rest.strip_prefix("  sibling ") {
-                if let Some(active) = self.active.as_mut()
-                    && active.siblings.len() < 16
-                {
-                    active.siblings.push(sib_rest.to_owned());
+                if let Some(idx) = self.find_sibling_target(line_no) {
+                    let target = &mut self.faults[idx];
+                    if target.siblings.len() < 16 {
+                        target.siblings.push(sib_rest.to_owned());
+                    }
+                    self.active_veh_idx = Some(idx);
+                    self.active_veh_last_line = line_no;
                 }
                 return;
             }
             if let Some(fault) = parse_veh_header(line_no, line, veh_rest) {
-                self.flush_active();
-                self.active = Some(fault);
+                self.faults.push(fault);
+                self.active_veh_idx = Some(self.faults.len() - 1);
+                self.active_veh_last_line = line_no;
                 return;
             }
         }
 
-        // Indented continuation lines belong to the active `[nyxia-veh]` block.
-        if let Some(active) = self.active.as_mut()
-            && let Some(indented) = line.strip_prefix("  ")
+        // Indented continuation lines belong to the active `[nyxia-veh]` block,
+        // tolerating unrelated interleaved log lines within a bounded gap.
+        if let Some(indented) = line.strip_prefix("  ")
+            && let Some(idx) = self.active_veh_idx
+            && line_no.saturating_sub(self.active_veh_last_line) <= MAX_VEH_CONTINUATION_GAP
+            && line_no.saturating_sub(self.faults[idx].line) <= MAX_VEH_INTERLEAVE_SPAN
         {
+            let active = &mut self.faults[idx];
             if is_register_line(indented) {
                 for tok in indented.split_whitespace() {
                     if let Some((reg, val)) = tok.split_once('=') {
                         active.registers.insert(reg.to_owned(), val.to_owned());
                     }
                 }
+                self.active_veh_last_line = line_no;
                 return;
             }
             if indented.starts_with("tls ") {
                 active.tls = Some(indented.to_owned());
+                self.active_veh_last_line = line_no;
                 return;
             }
             if indented.starts_with("stack[") {
                 if active.stack_frames.len() < 24 {
                     active.stack_frames.push(indented.to_owned());
                 }
+                self.active_veh_last_line = line_no;
                 return;
             }
-            if indented.starts_with("fault_mbi ")
-                || indented.starts_with("rip_mbi ")
-                || indented.starts_with("ret0=")
-                || indented.starts_with("rip_bytes=")
-                || indented.starts_with("rax_mbi ")
-                || indented.starts_with("rcx_mbi ")
-                || indented.starts_with("fault_shadow_va ")
-                || indented.starts_with("rax_shadow_va ")
-                || indented.starts_with("rcx_shadow_va ")
-                || indented.starts_with("rax_mem[")
-                || indented.starts_with("rcx_mem[")
-                || indented.starts_with("rdx_mem[")
-            {
+            if is_veh_memory_inspection_line(indented) {
                 if active.memory_inspection.len() < 24 {
                     active.memory_inspection.push(indented.to_owned());
                 }
+                self.active_veh_last_line = line_no;
                 return;
             }
         }
-
-        // Any other line terminates an active VEH block.
-        self.flush_active();
 
         if let Some(wf) = parse_worker_fault_recovery(line_no, line) {
             self.faults.push(wf);
         }
     }
 
-    /// Finish streaming and flush any in-progress VEH block.
-    pub fn finish(&mut self) {
-        self.flush_active();
+    /// Finish streaming (kept for caller symmetry; faults are recorded in-place).
+    pub fn finish(&mut self) {}
+
+    fn find_context_target(&self, line_no: u64, ctx_tid: Option<u32>) -> Option<usize> {
+        if let Some(tid) = ctx_tid
+            && let Some((idx, _)) = self.faults.iter().enumerate().rev().find(|(_, f)| {
+                f.kind != "worker_recovery"
+                    && f.context_text.is_none()
+                    && f.tid == Some(tid)
+                    && line_no.saturating_sub(f.line) <= MAX_VEH_INTERLEAVE_SPAN
+            })
+        {
+            return Some(idx);
+        }
+        self.faults
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, f)| {
+                f.kind != "worker_recovery"
+                    && f.context_text.is_none()
+                    && (ctx_tid.is_none() || f.tid.is_none())
+                    && line_no.saturating_sub(f.line) <= MAX_VEH_INTERLEAVE_SPAN
+            })
+            .map(|(idx, _)| idx)
     }
 
-    fn flush_active(&mut self) {
-        if let Some(fault) = self.active.take() {
-            self.faults.push(fault);
+    fn find_sibling_target(&self, line_no: u64) -> Option<usize> {
+        if let Some(idx) = self.active_veh_idx
+            && line_no.saturating_sub(self.active_veh_last_line) <= MAX_VEH_CONTINUATION_GAP
+            && line_no.saturating_sub(self.faults[idx].line) <= MAX_VEH_INTERLEAVE_SPAN
+        {
+            return Some(idx);
         }
+        self.faults
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, f)| {
+                f.kind != "worker_recovery"
+                    && line_no.saturating_sub(f.line) <= MAX_VEH_INTERLEAVE_SPAN
+            })
+            .map(|(idx, _)| idx)
     }
+}
+
+fn is_veh_memory_inspection_line(indented: &str) -> bool {
+    indented.starts_with("fault_mbi ")
+        || indented.starts_with("rip_mbi ")
+        || indented.starts_with("ret0=")
+        || indented.starts_with("rip_bytes=")
+        || indented.starts_with("rax_mbi ")
+        || indented.starts_with("rcx_mbi ")
+        || indented.starts_with("fault_shadow_va ")
+        || indented.starts_with("rax_shadow_va ")
+        || indented.starts_with("rcx_shadow_va ")
+        || indented.starts_with("rax_mem[")
+        || indented.starts_with("rcx_mem[")
+        || indented.starts_with("rdx_mem[")
 }
 
 fn is_register_line(indented: &str) -> bool {
@@ -842,6 +960,10 @@ pub struct MemoryPoint {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ram_mb: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub avail_ram_mb: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit_free_mb: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub vram_mb: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vram_budget_mb: Option<f64>,
@@ -866,32 +988,32 @@ pub fn parse_nyxia_mem(line: &str) -> Option<MemoryPoint> {
                     got_t = true;
                 }
                 "commit_mb" | "private_mb" => {
-                    if let Ok(n) = v.parse::<f64>() {
+                    if let Some(n) = parse_finite_f64(v) {
                         point.commit_mb = Some(n);
                     }
                 }
                 "ram_mb" | "ws_mb" => {
-                    if let Ok(n) = v.parse::<f64>() {
+                    if let Some(n) = parse_finite_f64(v) {
                         point.ram_mb = Some(n);
                     }
                 }
                 "vram_mb" => {
-                    if let Ok(n) = v.parse::<f64>() {
+                    if let Some(n) = parse_finite_f64(v) {
                         point.vram_mb = Some(n);
                     }
                 }
                 "vram_budget_mb" => {
-                    if let Ok(n) = v.parse::<f64>() {
+                    if let Some(n) = parse_finite_f64(v) {
                         point.vram_budget_mb = Some(n);
                     }
                 }
                 "gpu_allocated_mb" => {
-                    if let Ok(n) = v.parse::<f64>() {
+                    if let Some(n) = parse_finite_f64(v) {
                         point.gpu_allocated_mb = Some(n);
                     }
                 }
                 "unexplained_mb" => {
-                    if let Ok(n) = v.parse::<f64>() {
+                    if let Some(n) = parse_finite_f64(v) {
                         point.unexplained_mb = Some(n);
                     }
                 }
@@ -902,9 +1024,43 @@ pub fn parse_nyxia_mem(line: &str) -> Option<MemoryPoint> {
     got_t.then_some(point)
 }
 
+/// Column layout detected from the header line of `mem.csv`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemCsvFormat {
+    /// Compact byte-unit header (`t,private,ws,avail_ram,commit_free`): `t` in
+    /// seconds, process and system memory columns in bytes.
+    CompactBytes,
+    /// Explicit unit-suffixed header (e.g. `t_ms,commit_mb,ram_mb,vram_mb`).
+    UnitSuffixed,
+}
+
+impl MemCsvFormat {
+    /// Stable lowercase identifier matching serialized JSON.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CompactBytes => "compact_bytes",
+            Self::UnitSuffixed => "unit_suffixed",
+        }
+    }
+
+    /// Short human-readable label explaining the detected header layout.
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::CompactBytes => {
+                "compact_bytes (t in s; private, ws, avail_ram, commit_free in bytes)"
+            }
+            Self::UnitSuffixed => "unit_suffixed (explicit _ms/_s/_mb/_bytes columns)",
+        }
+    }
+}
+
 /// Result of reading a `mem.csv` file.
 #[derive(Debug, Default)]
 pub struct MemCsvLoad {
+    pub format: Option<MemCsvFormat>,
     pub points: Vec<MemoryPoint>,
     pub skipped_rows: u64,
     pub stats: StreamStats,
@@ -912,12 +1068,17 @@ pub struct MemCsvLoad {
 
 #[derive(Debug, Default)]
 struct CsvColumnMap {
+    format: Option<MemCsvFormat>,
     t_ms: Option<usize>,
     t_s: Option<usize>,
     commit_mb: Option<usize>,
     commit_bytes: Option<usize>,
     ram_mb: Option<usize>,
     ram_bytes: Option<usize>,
+    avail_ram_mb: Option<usize>,
+    avail_ram_bytes: Option<usize>,
+    commit_free_mb: Option<usize>,
+    commit_free_bytes: Option<usize>,
     vram_mb: Option<usize>,
     vram_bytes: Option<usize>,
     vram_budget_mb: Option<usize>,
@@ -931,37 +1092,118 @@ struct CsvColumnMap {
 impl CsvColumnMap {
     fn from_header(header: &str) -> Self {
         let mut map = Self::default();
+        let mut compact_hits = 0usize;
+        let mut unit_hits = 0usize;
         for (idx, raw) in header.split(',').enumerate() {
             let col = raw
                 .trim()
                 .trim_start_matches('\u{feff}')
                 .to_ascii_lowercase();
             match col.as_str() {
-                "t_ms" | "time_ms" | "elapsed_ms" | "ms" => map.t_ms = Some(idx),
-                "t_s" | "time_s" | "elapsed_s" | "seconds" | "sec" => map.t_s = Some(idx),
+                // Compact byte-unit form: `t,private,ws,avail_ram,commit_free`
+                "t" => {
+                    map.t_s = Some(idx);
+                    compact_hits += 1;
+                }
+                "private" => {
+                    map.commit_bytes = Some(idx);
+                    compact_hits += 1;
+                }
+                "ws" => {
+                    map.ram_bytes = Some(idx);
+                    compact_hits += 1;
+                }
+                "avail_ram" => {
+                    map.avail_ram_bytes = Some(idx);
+                    compact_hits += 1;
+                }
+                "commit_free" => {
+                    map.commit_free_bytes = Some(idx);
+                    compact_hits += 1;
+                }
+                // Explicit unit-suffixed form
+                "t_ms" | "time_ms" | "elapsed_ms" | "ms" => {
+                    map.t_ms = Some(idx);
+                    unit_hits += 1;
+                }
+                "t_s" | "time_s" | "elapsed_s" | "seconds" | "sec" => {
+                    map.t_s = Some(idx);
+                    unit_hits += 1;
+                }
                 "commit_mb" | "commit_mib" | "private_mb" | "private_mib" => {
                     map.commit_mb = Some(idx);
+                    unit_hits += 1;
                 }
-                "commit_bytes" | "private_bytes" => map.commit_bytes = Some(idx),
+                "commit_bytes" | "private_bytes" => {
+                    map.commit_bytes = Some(idx);
+                    unit_hits += 1;
+                }
                 "ram_mb" | "ram_mib" | "ws_mb" | "ws_mib" | "working_set_mb"
-                | "working_set_mib" | "rss_mb" | "rss_mib" => map.ram_mb = Some(idx),
+                | "working_set_mib" | "rss_mb" | "rss_mib" => {
+                    map.ram_mb = Some(idx);
+                    unit_hits += 1;
+                }
                 "ram_bytes" | "ws_bytes" | "working_set_bytes" | "rss_bytes" => {
                     map.ram_bytes = Some(idx);
+                    unit_hits += 1;
+                }
+                "avail_ram_mb" | "avail_ram_mib" => {
+                    map.avail_ram_mb = Some(idx);
+                    unit_hits += 1;
+                }
+                "avail_ram_bytes" => {
+                    map.avail_ram_bytes = Some(idx);
+                    unit_hits += 1;
+                }
+                "commit_free_mb" | "commit_free_mib" => {
+                    map.commit_free_mb = Some(idx);
+                    unit_hits += 1;
+                }
+                "commit_free_bytes" => {
+                    map.commit_free_bytes = Some(idx);
+                    unit_hits += 1;
                 }
                 "vram_mb" | "vram_mib" | "vram_usage_mb" | "vram_usage_mib" | "gpu_vram_mb" => {
-                    map.vram_mb = Some(idx)
+                    map.vram_mb = Some(idx);
+                    unit_hits += 1;
                 }
-                "vram_bytes" | "vram_usage_bytes" => map.vram_bytes = Some(idx),
-                "vram_budget_mb" | "vram_budget_mib" => map.vram_budget_mb = Some(idx),
-                "vram_budget_bytes" => map.vram_budget_bytes = Some(idx),
+                "vram_bytes" | "vram_usage_bytes" => {
+                    map.vram_bytes = Some(idx);
+                    unit_hits += 1;
+                }
+                "vram_budget_mb" | "vram_budget_mib" => {
+                    map.vram_budget_mb = Some(idx);
+                    unit_hits += 1;
+                }
+                "vram_budget_bytes" => {
+                    map.vram_budget_bytes = Some(idx);
+                    unit_hits += 1;
+                }
                 "gpu_allocated_mb" | "gpu_allocated_mib" | "gpu_mb" => {
                     map.gpu_allocated_mb = Some(idx);
+                    unit_hits += 1;
                 }
-                "gpu_allocated_bytes" => map.gpu_allocated_bytes = Some(idx),
-                "unexplained_mb" | "unexplained_mib" => map.unexplained_mb = Some(idx),
-                "unexplained_bytes" => map.unexplained_bytes = Some(idx),
+                "gpu_allocated_bytes" => {
+                    map.gpu_allocated_bytes = Some(idx);
+                    unit_hits += 1;
+                }
+                "unexplained_mb" | "unexplained_mib" => {
+                    map.unexplained_mb = Some(idx);
+                    unit_hits += 1;
+                }
+                "unexplained_bytes" => {
+                    map.unexplained_bytes = Some(idx);
+                    unit_hits += 1;
+                }
                 _ => {}
             }
+        }
+        if map.has_any_metric() {
+            map.format = Some(if compact_hits > 0 && unit_hits == 0 {
+                MemCsvFormat::CompactBytes
+            } else {
+                MemCsvFormat::UnitSuffixed
+            });
         }
         map
     }
@@ -971,6 +1213,10 @@ impl CsvColumnMap {
             || self.commit_bytes.is_some()
             || self.ram_mb.is_some()
             || self.ram_bytes.is_some()
+            || self.avail_ram_mb.is_some()
+            || self.avail_ram_bytes.is_some()
+            || self.commit_free_mb.is_some()
+            || self.commit_free_bytes.is_some()
             || self.vram_mb.is_some()
             || self.vram_bytes.is_some()
             || self.gpu_allocated_mb.is_some()
@@ -993,6 +1239,7 @@ pub fn read_mem_csv(path: &Path) -> std::io::Result<MemCsvLoad> {
         if cols.is_none() {
             let parsed = CsvColumnMap::from_header(trimmed);
             if parsed.has_any_metric() {
+                out.format = parsed.format;
                 cols = Some(parsed);
                 return true;
             }
@@ -1007,12 +1254,12 @@ pub fn read_mem_csv(path: &Path) -> std::io::Result<MemCsvLoad> {
             if s.is_empty() {
                 return None;
             }
-            s.parse::<f64>().ok().filter(|v| v.is_finite())
+            parse_finite_f64(s)
         };
         let t_ms = if let Some(v) = get_f64(map.t_ms) {
-            v.max(0.0) as u64
+            v.max(0.0).round() as u64
         } else if let Some(v) = get_f64(map.t_s) {
-            (v.max(0.0) * 1000.0) as u64
+            (v.max(0.0) * 1000.0).round() as u64
         } else {
             row_index.saturating_mul(1000)
         };
@@ -1020,6 +1267,10 @@ pub fn read_mem_csv(path: &Path) -> std::io::Result<MemCsvLoad> {
         let commit_mb =
             get_f64(map.commit_mb).or_else(|| get_f64(map.commit_bytes).map(bytes_to_mb));
         let ram_mb = get_f64(map.ram_mb).or_else(|| get_f64(map.ram_bytes).map(bytes_to_mb));
+        let avail_ram_mb =
+            get_f64(map.avail_ram_mb).or_else(|| get_f64(map.avail_ram_bytes).map(bytes_to_mb));
+        let commit_free_mb =
+            get_f64(map.commit_free_mb).or_else(|| get_f64(map.commit_free_bytes).map(bytes_to_mb));
         let vram_mb = get_f64(map.vram_mb).or_else(|| get_f64(map.vram_bytes).map(bytes_to_mb));
         let vram_budget_mb =
             get_f64(map.vram_budget_mb).or_else(|| get_f64(map.vram_budget_bytes).map(bytes_to_mb));
@@ -1030,6 +1281,8 @@ pub fn read_mem_csv(path: &Path) -> std::io::Result<MemCsvLoad> {
 
         if commit_mb.is_none()
             && ram_mb.is_none()
+            && avail_ram_mb.is_none()
+            && commit_free_mb.is_none()
             && vram_mb.is_none()
             && gpu_allocated_mb.is_none()
         {
@@ -1041,6 +1294,8 @@ pub fn read_mem_csv(path: &Path) -> std::io::Result<MemCsvLoad> {
             t_ms,
             commit_mb,
             ram_mb,
+            avail_ram_mb,
+            commit_free_mb,
             vram_mb,
             vram_budget_mb,
             gpu_allocated_mb,

@@ -8,8 +8,8 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::formats::{
-    PipelineStoreLogCounters, SkipAccumulator, classify_warning_kind, parse_nyxia_frame,
-    parse_nyxia_mem, parse_session_stop, read_mem_csv,
+    MemCsvFormat, PipelineStoreLogCounters, SkipAccumulator, VehFaultKind, classify_veh_fault_line,
+    classify_warning_kind, parse_nyxia_frame, parse_nyxia_mem, parse_session_stop, read_mem_csv,
 };
 use crate::log_stream::stream_lines;
 use crate::pictures::discover_png_paths;
@@ -86,13 +86,17 @@ pub struct OverviewPipelineStore {
     pub vk_feedback_cache_misses: u64,
 }
 
-/// Peak memory and video memory figures (MiB).
+/// Peak memory, system-free lows, and video memory figures (MiB).
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct OverviewMemoryPeaks {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peak_commit_mb: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peak_ram_mb: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_avail_ram_mb: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_commit_free_mb: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peak_vram_mb: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -101,12 +105,16 @@ pub struct OverviewMemoryPeaks {
     pub peak_gpu_allocated_mb: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peak_unexplained_mb: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mem_csv_format: Option<MemCsvFormat>,
 }
 
 /// Skipped draws/dispatches/shaders section of [`RunOverview`].
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct OverviewSkips {
     pub total_recorded: u64,
+    pub explained_in_log: u64,
+    pub unexplained_in_log: u64,
     pub distinct_rows: usize,
     pub summary_milestone_skips: u64,
     pub unavailable_psos_created: u64,
@@ -149,7 +157,7 @@ pub fn definition() -> ToolDefinition {
     ToolDefinition {
         name: "overview",
         title: "Run Overview",
-        description: "One-page summary of a run: frames, longest frames, how it ended (verdict), warnings by kind, pipeline/shader store counters, peaks of memory and video memory, and shaders/work skipped.",
+        description: "One-page summary of a run: frames, longest frames, how it ended (verdict), warnings by kind, pipeline/shader store counters, peaks of memory and video memory, lowest available system RAM, faults, and shaders/work skipped (including recorded skips without a log row).",
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -238,6 +246,9 @@ pub fn collect_run_overview(
     let mut last_frame = summary.and_then(RunSummary::best_last_frame);
     let mut elapsed_ms = summary.and_then(|s| s.elapsed_ms);
     let mut peaks = OverviewMemoryPeaks::default();
+    let mut log_guest_faults: u32 = 0;
+    let mut log_guest_breakpoints: u32 = 0;
+    let mut log_host_fault_logs: u32 = 0;
 
     if let Some(path) = stderr_path.as_deref() {
         match stream_lines(path, |line_no, line| {
@@ -246,6 +257,19 @@ pub fn collect_run_overview(
             }
             skip_acc.feed(line);
             store_logs.feed(line);
+            if let Some(veh_kind) = classify_veh_fault_line(line) {
+                match veh_kind {
+                    VehFaultKind::Guest { is_breakpoint } => {
+                        log_guest_faults = log_guest_faults.saturating_add(1);
+                        if is_breakpoint {
+                            log_guest_breakpoints = log_guest_breakpoints.saturating_add(1);
+                        }
+                    }
+                    VehFaultKind::Host => {
+                        log_host_fault_logs = log_host_fault_logs.saturating_add(1);
+                    }
+                }
+            }
             if let Some(sf) = parse_nyxia_frame(line_no, line) {
                 log_slow_count = log_slow_count.saturating_add(1);
                 last_frame = Some(last_frame.map_or(sf.frame, |cur| cur.max(sf.frame)));
@@ -273,6 +297,8 @@ pub fn collect_run_overview(
                     &mut peaks,
                     mp.commit_mb,
                     mp.ram_mb,
+                    mp.avail_ram_mb,
+                    mp.commit_free_mb,
                     mp.vram_mb,
                     mp.vram_budget_mb,
                     mp.gpu_allocated_mb,
@@ -303,12 +329,17 @@ pub fn collect_run_overview(
     if let Some(csv_path) = mem_csv_path.as_deref()
         && let Ok(csv) = read_mem_csv(csv_path)
     {
+        if !csv.points.is_empty() {
+            peaks.mem_csv_format = csv.format;
+        }
         for mp in &csv.points {
             elapsed_ms = Some(elapsed_ms.map_or(mp.t_ms, |cur| cur.max(mp.t_ms)));
             update_peaks(
                 &mut peaks,
                 mp.commit_mb,
                 mp.ram_mb,
+                mp.avail_ram_mb,
+                mp.commit_free_mb,
                 mp.vram_mb,
                 mp.vram_budget_mb,
                 mp.gpu_allocated_mb,
@@ -348,11 +379,18 @@ pub fn collect_run_overview(
     let frames = build_frames_section(summary, last_frame, log_slow_count, &log_slow_frames);
     let pipeline_store = build_pipeline_store(summary, &store_logs);
     let skips = build_skips_section(summary, skip_acc);
-    let faults = summary.map_or(OverviewFaultCounts::default(), |s| OverviewFaultCounts {
-        guest_faults: s.faults.guest_faults,
-        guest_breakpoints: s.faults.guest_breakpoints,
-        host_fault_logs: s.faults.host_fault_logs,
-    });
+    let faults = match summary {
+        Some(s) => OverviewFaultCounts {
+            guest_faults: s.faults.guest_faults.max(log_guest_faults),
+            guest_breakpoints: s.faults.guest_breakpoints.max(log_guest_breakpoints),
+            host_fault_logs: s.faults.host_fault_logs.max(log_host_fault_logs),
+        },
+        None => OverviewFaultCounts {
+            guest_faults: log_guest_faults,
+            guest_breakpoints: log_guest_breakpoints,
+            host_fault_logs: log_host_fault_logs,
+        },
+    };
     let picture_count = discover_png_paths(root, run_dir).len();
 
     Ok(RunOverview {
@@ -429,14 +467,27 @@ pub fn call(root: &RunsRoot, args: &Map<String, Value>) -> CallToolResult {
             );
         }
     }
+    let csv_fmt_note = ov
+        .memory_peaks
+        .mem_csv_format
+        .map(|f| format!(" (mem.csv: {})", f.as_str()))
+        .unwrap_or_default();
     let _ = writeln!(
         text,
-        "Memory peaks (MiB): commit={} ram={} vram={} vram_budget={}",
+        "Memory peaks (MiB): commit={} ram={} vram={} vram_budget={}{csv_fmt_note}",
         opt_mb_str(ov.memory_peaks.peak_commit_mb),
         opt_mb_str(ov.memory_peaks.peak_ram_mb),
         opt_mb_str(ov.memory_peaks.peak_vram_mb),
         opt_mb_str(ov.memory_peaks.vram_budget_mb)
     );
+    if ov.memory_peaks.min_avail_ram_mb.is_some() || ov.memory_peaks.min_commit_free_mb.is_some() {
+        let _ = writeln!(
+            text,
+            "Lowest available RAM (MiB): avail_ram={} commit_free={}",
+            opt_mb_str(ov.memory_peaks.min_avail_ram_mb),
+            opt_mb_str(ov.memory_peaks.min_commit_free_mb)
+        );
+    }
     let _ = writeln!(
         text,
         "Pipeline store: vk_cache={} shader_cache={} hits={} misses={} demand_compiles={} prewarm_done={}",
@@ -455,12 +506,31 @@ pub fn call(root: &RunsRoot, args: &Map<String, Value>) -> CallToolResult {
     );
     let _ = writeln!(
         text,
-        "Skips: recorded={} rows={} summary_milestones={} unavailable_psos={}",
+        "Skips: recorded={} explained_in_log={} without_log_row={} rows={} summary_milestones={} unavailable_psos={}",
         ov.skips.total_recorded,
+        ov.skips.explained_in_log,
+        ov.skips.unexplained_in_log,
         ov.skips.distinct_rows,
         ov.skips.summary_milestone_skips,
         ov.skips.unavailable_psos_created
     );
+    if ov.skips.unexplained_in_log > 0 {
+        let _ = writeln!(
+            text,
+            "  ({} of {} recorded skip(s) have no [nyxia-skip] row with a reason in stderr.log)",
+            ov.skips.unexplained_in_log, ov.skips.total_recorded
+        );
+    }
+    if ov.faults.guest_faults > 0
+        || ov.faults.guest_breakpoints > 0
+        || ov.faults.host_fault_logs > 0
+    {
+        let _ = writeln!(
+            text,
+            "Faults: guest={} breakpoints={} host={}",
+            ov.faults.guest_faults, ov.faults.guest_breakpoints, ov.faults.host_fault_logs
+        );
+    }
     if !ov.warnings_by_kind.is_empty() {
         text.push_str("Warnings by kind:");
         for (k, v) in &ov.warnings_by_kind {
@@ -495,10 +565,22 @@ fn max_opt(slot: &mut Option<f64>, val: Option<f64>) {
     }
 }
 
+fn min_opt(slot: &mut Option<f64>, val: Option<f64>) {
+    if let Some(v) = val
+        && v.is_finite()
+    {
+        let r = round2(v);
+        *slot = Some(slot.map_or(r, |cur| cur.min(r)));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn update_peaks(
     peaks: &mut OverviewMemoryPeaks,
     commit_mb: Option<f64>,
     ram_mb: Option<f64>,
+    avail_ram_mb: Option<f64>,
+    commit_free_mb: Option<f64>,
     vram_mb: Option<f64>,
     vram_budget_mb: Option<f64>,
     gpu_alloc_mb: Option<f64>,
@@ -506,6 +588,8 @@ fn update_peaks(
 ) {
     max_opt(&mut peaks.peak_commit_mb, commit_mb);
     max_opt(&mut peaks.peak_ram_mb, ram_mb);
+    min_opt(&mut peaks.min_avail_ram_mb, avail_ram_mb);
+    min_opt(&mut peaks.min_commit_free_mb, commit_free_mb);
     max_opt(&mut peaks.peak_vram_mb, vram_mb);
     max_opt(&mut peaks.vram_budget_mb, vram_budget_mb);
     max_opt(&mut peaks.peak_gpu_allocated_mb, gpu_alloc_mb);
@@ -672,22 +756,28 @@ fn build_pipeline_store(
 fn build_skips_section(summary: Option<&RunSummary>, skip_acc: SkipAccumulator) -> OverviewSkips {
     let mut by_reason: BTreeMap<String, u64> = BTreeMap::new();
     let mut row_total: u64 = 0;
+    let mut explained_in_log: u64 = 0;
     let mut distinct_rows = 0usize;
     for row in skip_acc.rows() {
         distinct_rows += 1;
         row_total = row_total.saturating_add(row.recorded);
-        *by_reason.entry(row.reason.clone()).or_insert(0) += row.recorded;
+        if !row.reason.trim().is_empty() {
+            explained_in_log = explained_in_log.saturating_add(row.recorded);
+            *by_reason.entry(row.reason.clone()).or_insert(0) += row.recorded;
+        }
     }
-    let summary_milestone_skips = summary.map_or(0, |s| {
-        s.gpu_milestones
-            .total_skips()
-            .saturating_add(s.direct_mesh_dispatch.map_or(0, |m| m.skipped))
-    });
+    let summary_milestone_skips = summary.map_or(0, RunSummary::total_summary_skips);
+    let log_summary_total = skip_acc
+        .summary_recorded
+        .saturating_add(skip_acc.summary_unlisted);
     let total_recorded = row_total
-        .max(skip_acc.summary_recorded)
+        .max(log_summary_total)
         .max(summary_milestone_skips);
+    let unexplained_in_log = total_recorded.saturating_sub(explained_in_log);
     OverviewSkips {
         total_recorded,
+        explained_in_log,
+        unexplained_in_log,
         distinct_rows,
         summary_milestone_skips,
         unavailable_psos_created: summary.map_or(0, |s| s.gpu_milestones.unavailable_psos_created),

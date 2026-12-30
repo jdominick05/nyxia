@@ -607,10 +607,73 @@ fn decide_verdict(
         );
     }
 
-    // --- 4. Guest fault on another (worker) thread ---
+    let stop_event = events.iter().find(|e| e.kind == EventKind::SessionStop);
+    let present_after_exit = events
+        .iter()
+        .any(|e| e.kind == EventKind::PresentAfterExitRequest);
+    let guest_exited_clean = events.iter().any(|e| e.kind == EventKind::GuestExitedClean);
+    let summary_status = summary.and_then(|s| s.status.as_deref());
+    let summary_asked_to_close = matches!(
+        summary_status,
+        Some("TIMEOUT" | "EXITED" | "MAP_OK" | "INIT_OK")
+    );
+    let has_stop_or_exit =
+        stop_event.is_some() || present_after_exit || guest_exited_clean || summary_asked_to_close;
+    let summary_running = summary_status == Some("RUNNING")
+        || (summary_status.is_none()
+            && summary.is_some_and(|s| {
+                s.frame_cost
+                    .as_ref()
+                    .is_some_and(|fc| fc.snapshot == "periodic")
+            }));
     let has_worker_fault = events
         .iter()
         .any(|e| e.kind == EventKind::WorkerFaultRecovery);
+
+    // --- 4. Still running (a recovered worker-thread fault does not end the session) ---
+    if summary_running && !has_stop_or_exit {
+        let mut evidence = Vec::new();
+        if has_worker_fault {
+            for e in events {
+                if matches!(
+                    e.kind,
+                    EventKind::VehGuestFault | EventKind::WorkerFaultRecovery
+                ) {
+                    evidence.push(to_evidence(e));
+                }
+            }
+        }
+        if let Some(st) = summary_status {
+            evidence.push(summary_fact(
+                "summary_status",
+                format!("summary.json status=\"{st}\""),
+            ));
+        }
+        if let Some(fc) = summary.and_then(|s| s.frame_cost.as_ref()) {
+            evidence.push(summary_fact(
+                "frame_cost_snapshot",
+                format!(
+                    "summary.json frame_cost.snapshot=\"{}\" frames={}",
+                    fc.snapshot, fc.frames
+                ),
+            ));
+        }
+        let (reason, detail) = if has_worker_fault {
+            (
+                "Run summary reports RUNNING and stderr.log contains no terminal stop or fault marker (an earlier worker-thread fault was recovered)".to_owned(),
+                Some("periodic_summary_with_worker_recovery".to_owned()),
+            )
+        } else {
+            (
+                "Run summary reports RUNNING and stderr.log contains no stop or fault marker"
+                    .to_owned(),
+                Some("periodic_summary".to_owned()),
+            )
+        };
+        return (VerdictKind::StillRunning, reason, detail, evidence);
+    }
+
+    // --- 5. Guest fault on another (worker) thread ---
     if has_worker_fault {
         let mut evidence: Vec<EvidenceItem> = events
             .iter()
@@ -641,19 +704,8 @@ fn decide_verdict(
         );
     }
 
-    // --- 5. Asked to close ---
-    let stop_event = events.iter().find(|e| e.kind == EventKind::SessionStop);
-    let present_after_exit = events
-        .iter()
-        .any(|e| e.kind == EventKind::PresentAfterExitRequest);
-    let guest_exited_clean = events.iter().any(|e| e.kind == EventKind::GuestExitedClean);
-    let summary_status = summary.and_then(|s| s.status.as_deref());
-    let summary_asked_to_close = matches!(
-        summary_status,
-        Some("TIMEOUT" | "EXITED" | "MAP_OK" | "INIT_OK")
-    );
-
-    if stop_event.is_some() || present_after_exit || guest_exited_clean || summary_asked_to_close {
+    // --- 6. Asked to close ---
+    if has_stop_or_exit {
         let mut evidence: Vec<EvidenceItem> = events
             .iter()
             .filter(|e| {
@@ -682,39 +734,6 @@ fn decide_verdict(
             None => "Run ended cleanly after a close request".to_owned(),
         };
         return (VerdictKind::AskedToClose, reason, detail, evidence);
-    }
-
-    // --- 6. Still running ---
-    let summary_running = summary_status == Some("RUNNING")
-        || summary.is_some_and(|s| {
-            s.frame_cost
-                .as_ref()
-                .is_some_and(|fc| fc.snapshot == "periodic")
-        });
-    if summary_running {
-        let mut evidence = Vec::new();
-        if let Some(st) = summary_status {
-            evidence.push(summary_fact(
-                "summary_status",
-                format!("summary.json status=\"{st}\""),
-            ));
-        }
-        if let Some(fc) = summary.and_then(|s| s.frame_cost.as_ref()) {
-            evidence.push(summary_fact(
-                "frame_cost_snapshot",
-                format!(
-                    "summary.json frame_cost.snapshot=\"{}\" frames={}",
-                    fc.snapshot, fc.frames
-                ),
-            ));
-        }
-        return (
-            VerdictKind::StillRunning,
-            "Run summary reports RUNNING and stderr.log contains no stop or fault marker"
-                .to_owned(),
-            Some("periodic_summary".to_owned()),
-            evidence,
-        );
     }
 
     // --- 7. Unknown ---

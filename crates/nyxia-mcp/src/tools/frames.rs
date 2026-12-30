@@ -50,9 +50,9 @@ pub fn definition() -> ToolDefinition {
                 },
                 "sort": {
                     "type": "string",
-                    "enum": ["frame", "ms_desc"],
+                    "enum": ["frame", "ms_desc", "longest"],
                     "default": "frame",
-                    "description": "Sort order: ascending by frame number (default) or longest first (ms_desc)."
+                    "description": "Sort order: ascending by frame number ('frame', default) or longest first ('ms_desc' or 'longest')."
                 },
                 "limit": {
                     "type": "integer",
@@ -113,10 +113,10 @@ pub fn call(root: &RunsRoot, args: &Map<String, Value>) -> CallToolResult {
     }
     let sort_ms_desc = match opt_str(args, "sort") {
         Ok(None | Some("frame")) => false,
-        Ok(Some("ms_desc")) => true,
+        Ok(Some("ms_desc" | "longest")) => true,
         Ok(Some(other)) => {
             return CallToolResult::tool_error(format!(
-                "invalid sort '{other}' (expected 'frame' or 'ms_desc')"
+                "invalid sort '{other}' (expected 'frame', 'ms_desc', or 'longest')"
             ));
         }
         Err(err) => return err,

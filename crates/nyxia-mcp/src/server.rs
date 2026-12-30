@@ -90,7 +90,7 @@ impl McpServer {
         loop {
             buf.clear();
             let (eof, oversize) = read_bounded_line(&mut reader, &mut buf, MAX_MESSAGE_BYTES)?;
-            if eof && buf.is_empty() {
+            if eof && buf.is_empty() && !oversize {
                 break;
             }
             if oversize {
@@ -100,6 +100,9 @@ impl McpServer {
                     "Invalid Request: message exceeds 16 MiB transport limit",
                 );
                 write_frame(&mut writer, &err)?;
+                if eof {
+                    break;
+                }
                 continue;
             }
             if buf.last() == Some(&b'\r') {

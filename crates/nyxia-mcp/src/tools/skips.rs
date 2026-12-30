@@ -10,7 +10,7 @@ use crate::formats::{ParsedSkipRow, SkipAccumulator};
 use crate::log_stream::stream_lines;
 use crate::protocol::{CallToolResult, ToolDefinition};
 use crate::sandbox::RunsRoot;
-use crate::summary::load_summary;
+use crate::summary::{RunSummary, load_summary};
 
 use super::{opt_str, opt_usize_clamped, read_only_annotations, req_str, sandbox_tool_error};
 
@@ -45,7 +45,7 @@ pub fn definition() -> ToolDefinition {
     ToolDefinition {
         name: "skips",
         title: "Skipped Draws & Dispatches",
-        description: "Report skipped draws and dispatches from [nyxia-skip] ledger lines and summary.json milestones, grouped by reason and by shader hash with recorded/direct/indirect/submitted counts. Default row limit 50 (max 500).",
+        description: "Report skipped draws and dispatches from [nyxia-skip] ledger lines and summary.json milestones, grouped by reason and by shader hash with recorded/direct/indirect/submitted counts, plus how many recorded skips have no reason row in the log. Default row limit 50 (max 500).",
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -76,6 +76,9 @@ pub fn definition() -> ToolDefinition {
             "type": "object",
             "properties": {
                 "run": { "type": "string" },
+                "total_recorded": { "type": "integer" },
+                "explained_in_log": { "type": "integer" },
+                "unexplained_in_log": { "type": "integer" },
                 "summary_counters": { "type": "object" },
                 "by_reason": { "type": "array" },
                 "by_shader": { "type": "array" },
@@ -87,6 +90,9 @@ pub fn definition() -> ToolDefinition {
             },
             "required": [
                 "run",
+                "total_recorded",
+                "explained_in_log",
+                "unexplained_in_log",
                 "summary_counters",
                 "by_reason",
                 "by_shader",
@@ -155,10 +161,31 @@ pub fn call(root: &RunsRoot, args: &Map<String, Value>) -> CallToolResult {
     }
 
     let summary_load = load_summary(summary_path.as_deref());
-    let summary_counters = build_summary_counters(&acc, summary_load.as_loaded());
+    let summary = summary_load.as_loaded();
+    let summary_counters = build_summary_counters(&acc, summary);
+    let log_summary_total = acc.summary_recorded.saturating_add(acc.summary_unlisted);
+    let summary_milestone_skips = summary.map_or(0, RunSummary::total_summary_skips);
 
-    let mut rows: Vec<ParsedSkipRow> = acc
-        .into_rows()
+    let all_rows = acc.into_rows();
+    let mut all_row_recorded: u64 = 0;
+    let mut explained_in_log: u64 = 0;
+    for row in &all_rows {
+        all_row_recorded = all_row_recorded.saturating_add(row.recorded);
+        if !row.reason.trim().is_empty() {
+            explained_in_log = explained_in_log.saturating_add(row.recorded);
+        }
+    }
+    let total_recorded = all_row_recorded
+        .max(log_summary_total)
+        .max(summary_milestone_skips);
+    let unexplained_in_log = total_recorded.saturating_sub(explained_in_log);
+    if unexplained_in_log > 0 {
+        notes.push(format!(
+            "{unexplained_in_log} of {total_recorded} recorded skip(s) have no [nyxia-skip] row with a reason in stderr.log"
+        ));
+    }
+
+    let mut rows: Vec<ParsedSkipRow> = all_rows
         .into_iter()
         .filter(|row| {
             if let Some(st) = &stage_filter
@@ -256,7 +283,7 @@ pub fn call(root: &RunsRoot, args: &Map<String, Value>) -> CallToolResult {
     let returned_rows = rows.len();
 
     let mut text = format!(
-        "Skips for {run}: {total_rows} row(s), {} reason group(s), {} shader group(s)\n",
+        "Skips for {run}: recorded={total_recorded} (explained_in_log={explained_in_log}, without_log_row={unexplained_in_log}); {total_rows} row(s), {} reason group(s), {} shader group(s)\n",
         by_reason.len(),
         by_shader.len()
     );
@@ -274,6 +301,9 @@ pub fn call(root: &RunsRoot, args: &Map<String, Value>) -> CallToolResult {
 
     let mut structured = json!({
         "run": run,
+        "total_recorded": total_recorded,
+        "explained_in_log": explained_in_log,
+        "unexplained_in_log": unexplained_in_log,
         "summary_counters": summary_counters,
         "by_reason": by_reason,
         "by_shader": by_shader,
@@ -291,15 +321,13 @@ pub fn call(root: &RunsRoot, args: &Map<String, Value>) -> CallToolResult {
     CallToolResult::ok_structured(text, structured)
 }
 
-fn build_summary_counters(
-    acc: &SkipAccumulator,
-    summary: Option<&crate::summary::RunSummary>,
-) -> Value {
+fn build_summary_counters(acc: &SkipAccumulator, summary: Option<&RunSummary>) -> Value {
     let gm = summary.map(|s| &s.gpu_milestones);
     json!({
         "log_summary_rows": acc.summary_rows,
         "log_summary_recorded": acc.summary_recorded,
         "log_summary_unlisted": acc.summary_unlisted,
+        "summary_milestone_skips": summary.map_or(0, RunSummary::total_summary_skips),
         "unavailable_psos_created": gm.map_or(0, |g| g.unavailable_psos_created),
         "unavailable_pso_draws_skipped": gm.map_or(0, |g| g.unavailable_pso_draws_skipped),
         "unavailable_pso_dispatches_skipped": gm.map_or(0, |g| g.unavailable_pso_dispatches_skipped),
@@ -309,5 +337,6 @@ fn build_summary_counters(
         "unbounded_psb_bitcast_dispatches_skipped": gm.map_or(0, |g| g.unbounded_psb_bitcast_dispatches_skipped),
         "rt_stage_gated_dispatches_skipped": gm.map_or(0, |g| g.rt_stage_gated_dispatches_skipped),
         "mesh_draws_skipped": gm.map_or(0, |g| g.mesh_draws_skipped),
+        "direct_mesh_dispatch_skipped": summary.and_then(|s| s.direct_mesh_dispatch).map_or(0, |m| m.skipped),
     })
 }

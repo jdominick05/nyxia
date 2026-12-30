@@ -354,6 +354,20 @@ fn diff_overviews(a: &RunOverview, b: &RunOverview, min_pct: f64) -> (Vec<DiffEn
     );
     d.cmp_opt_f64(
         "memory",
+        "min_avail_ram_mb",
+        a.memory_peaks.min_avail_ram_mb,
+        b.memory_peaks.min_avail_ram_mb,
+        16.0,
+    );
+    d.cmp_opt_f64(
+        "memory",
+        "min_commit_free_mb",
+        a.memory_peaks.min_commit_free_mb,
+        b.memory_peaks.min_commit_free_mb,
+        16.0,
+    );
+    d.cmp_opt_f64(
+        "memory",
         "peak_vram_mb",
         a.memory_peaks.peak_vram_mb,
         b.memory_peaks.peak_vram_mb,
@@ -414,6 +428,13 @@ fn diff_overviews(a: &RunOverview, b: &RunOverview, min_pct: f64) -> (Vec<DiffEn
         "guest_faults",
         u64::from(a.faults.guest_faults),
         u64::from(b.faults.guest_faults),
+        false,
+    );
+    d.cmp_u64(
+        "faults",
+        "guest_breakpoints",
+        u64::from(a.faults.guest_breakpoints),
+        u64::from(b.faults.guest_breakpoints),
         false,
     );
     d.cmp_u64(

@@ -3,13 +3,14 @@
 //! All runs, logs, summaries, CSVs, PNGs, and shader containers are constructed
 //! from scratch in temporary directories.
 
-use std::fs::{self, OpenOptions};
-use std::io::{Cursor, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufReader, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use image::{ImageFormat, Rgba, RgbaImage};
+use nyxia_mcp::formats::{parse_nyxia_frame, parse_nyxia_frame_gpu, parse_nyxia_mem};
 use nyxia_mcp::protocol::{
     ERR_INVALID_PARAMS, ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND, ERR_PARSE_ERROR,
     LATEST_PROTOCOL_VERSION,
@@ -712,6 +713,29 @@ fn create_file_symlink(target: &Path, link: &Path) -> bool {
     std::os::windows::fs::symlink_file(target, link).is_ok()
 }
 
+#[cfg(unix)]
+fn create_dir_symlink(target: &Path, link: &Path) -> bool {
+    std::os::unix::fs::symlink(target, link).is_ok()
+}
+
+#[cfg(windows)]
+fn create_dir_symlink(target: &Path, link: &Path) -> bool {
+    std::os::windows::fs::symlink_dir(target, link).is_ok()
+}
+
+fn make_header_only_corrupt_png(width: u32, height: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    out.extend_from_slice(&13u32.to_be_bytes());
+    out.extend_from_slice(b"IHDR");
+    out.extend_from_slice(&width.to_be_bytes());
+    out.extend_from_slice(&height.to_be_bytes());
+    out.extend_from_slice(&[8, 6, 0, 0, 0]);
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(b"corrupt_idat_payload");
+    out
+}
+
 #[test]
 fn rich_tools_frames_skips_faults_memory_compare_picture_and_shader() {
     let tmp = TempDir::new("rich");
@@ -922,8 +946,13 @@ fn rich_tools_frames_skips_faults_memory_compare_picture_and_shader() {
     assert!(!diffs.iter().any(|d| d["metric"] == "steady_p95_ms"));
     assert!(!diffs.iter().any(|d| d["metric"] == "shader_cache_hits"));
 
-    // `picture` list mode flags black vs bright frames by mean brightness.
-    let pic_list = call_tool(&mut server, 7, "picture", json!({ "run": "run_alpha" }));
+    // `picture` list mode with brightness=true flags black vs bright frames by mean brightness.
+    let pic_list = call_tool(
+        &mut server,
+        7,
+        "picture",
+        json!({ "run": "run_alpha", "brightness": true }),
+    );
     let pics = pic_list["structuredContent"]["pictures"]
         .as_array()
         .unwrap();
@@ -1055,4 +1084,622 @@ fn streams_200000_line_log_within_five_seconds() {
         elapsed,
         budget
     );
+}
+
+#[test]
+fn mem_csv_compact_bytes_and_unit_suffixed_forms_and_overview_lowest_avail_ram() {
+    let tmp = TempDir::new("mem_csv_forms");
+    let compact_run = tmp.path().join("compact_run");
+    let unit_run = tmp.path().join("unit_run");
+    fs::create_dir_all(&compact_run).unwrap();
+    fs::create_dir_all(&unit_run).unwrap();
+
+    // Compact byte-unit header (`t,private,ws,avail_ram,commit_free`) with `t` in seconds
+    // and sizes in bytes, plus a distinct stderr [nyxia-mem] line so fallback is caught.
+    fs::write(
+        compact_run.join("mem.csv"),
+        "t,private,ws,avail_ram,commit_free\n\
+         0.0,1073741824,536870912,8589934592,10737418240\n\
+         1.5,2147483648,1073741824,2147483648,3221225472\n\
+         2.4,1610612736,805306368,4294967296,6442450944\n",
+    )
+    .unwrap();
+    fs::write(
+        compact_run.join("stderr.log"),
+        "[nyxia-mem] t_ms=500 commit_mb=100 ram_mb=50\n",
+    )
+    .unwrap();
+
+    // Existing explicit unit-suffixed form.
+    fs::write(
+        unit_run.join("mem.csv"),
+        "t_ms,commit_mb,ram_mb,vram_mb\n\
+         1000,700,400,250\n\
+         2000,900,500,300\n",
+    )
+    .unwrap();
+
+    let mut server = init_server(tmp.path());
+
+    let mem_compact = call_tool(&mut server, 1, "memory", json!({ "run": "compact_run" }));
+    let sc = &mem_compact["structuredContent"];
+    assert_eq!(sc["source_used"], "mem.csv");
+    assert_eq!(sc["mem_csv_format"], "compact_bytes");
+    assert_eq!(sc["raw_samples"], 3);
+    assert!(
+        sc.get("note").is_none(),
+        "compact mem.csv should not report malformed rows: {sc}"
+    );
+    assert_eq!(sc["peaks"]["commit_mb"], 2048.0);
+    assert_eq!(sc["peaks"]["ram_mb"], 1024.0);
+    assert_eq!(sc["peaks"]["min_avail_ram_mb"], 2048.0);
+    assert_eq!(sc["peaks"]["min_commit_free_mb"], 3072.0);
+    let series = sc["series"].as_array().unwrap();
+    assert_eq!(series[0]["t_ms"], 0);
+    assert_eq!(series[1]["t_ms"], 1500);
+    assert_eq!(series[1]["avail_ram_mb"], 2048.0);
+    assert_eq!(series[1]["commit_free_mb"], 3072.0);
+    assert_eq!(series[2]["t_ms"], 2400);
+    let mem_text = mem_compact["content"][0]["text"].as_str().unwrap();
+    assert!(mem_text.contains("compact_bytes"));
+
+    let ov = call_tool(&mut server, 2, "overview", json!({ "run": "compact_run" }));
+    let ov_sc = &ov["structuredContent"];
+    assert_eq!(ov_sc["memory_peaks"]["peak_commit_mb"], 2048.0);
+    assert_eq!(ov_sc["memory_peaks"]["peak_ram_mb"], 1024.0);
+    assert_eq!(ov_sc["memory_peaks"]["min_avail_ram_mb"], 2048.0);
+    assert_eq!(ov_sc["memory_peaks"]["min_commit_free_mb"], 3072.0);
+    assert_eq!(ov_sc["memory_peaks"]["mem_csv_format"], "compact_bytes");
+    let ov_text = ov["content"][0]["text"].as_str().unwrap();
+    assert!(
+        ov_text
+            .lines()
+            .any(|line| line.starts_with("Lowest available RAM (MiB):") && line.contains("2048.0")),
+        "overview must give lowest avail_ram a line of its own: {ov_text}"
+    );
+
+    let mem_unit = call_tool(&mut server, 3, "memory", json!({ "run": "unit_run" }));
+    assert_eq!(mem_unit["structuredContent"]["source_used"], "mem.csv");
+    assert_eq!(
+        mem_unit["structuredContent"]["mem_csv_format"],
+        "unit_suffixed"
+    );
+    assert_eq!(mem_unit["structuredContent"]["peaks"]["commit_mb"], 900.0);
+    assert!(
+        mem_unit["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("unit_suffixed")
+    );
+}
+
+#[test]
+fn skips_and_overview_report_recorded_skips_without_log_row() {
+    let tmp = TempDir::new("skips_unexplained");
+    let run_dir = tmp.path().join("many_skips");
+    fs::create_dir_all(&run_dir).unwrap();
+
+    fs::write(
+        run_dir.join("stderr.log"),
+        "[nyxia-skip] summary rows=1 recorded=200 unlisted=0\n\
+         [nyxia-skip] row pipeline=1111 stage=graphics reason=\"unavailable_pso\"\n\
+         [nyxia-skip]   shader pixel=2222 refusal=\"unsupported\"\n\
+         [nyxia-skip]   recorded=200 direct=200 indirect=0 submitted=200 first=[frame:1 submission:1 in-pass:1 op:1] last=[frame:5 submission:5 in-pass:1 op:1]\n",
+    )
+    .unwrap();
+    fs::write(
+        run_dir.join("summary.json"),
+        serde_json::to_string(&json!({
+            "schema_version": 1,
+            "status": "EXITED",
+            "gpu_milestones": {
+                "unavailable_pso_draws_skipped": 12000,
+                "inline_va_dispatches_skipped": 345
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut server = init_server(tmp.path());
+
+    let sk = call_tool(&mut server, 1, "skips", json!({ "run": "many_skips" }));
+    let sk_sc = &sk["structuredContent"];
+    assert_eq!(sk_sc["total_recorded"], 12345);
+    assert_eq!(sk_sc["explained_in_log"], 200);
+    assert_eq!(sk_sc["unexplained_in_log"], 12145);
+    let sk_text = sk["content"][0]["text"].as_str().unwrap();
+    assert!(sk_text.contains("without_log_row=12145"));
+    assert!(sk_text.contains("12145 of 12345"));
+
+    let ov = call_tool(&mut server, 2, "overview", json!({ "run": "many_skips" }));
+    let ov_sk = &ov["structuredContent"]["skips"];
+    assert_eq!(ov_sk["total_recorded"], 12345);
+    assert_eq!(ov_sk["explained_in_log"], 200);
+    assert_eq!(ov_sk["unexplained_in_log"], 12145);
+    let ov_text = ov["content"][0]["text"].as_str().unwrap();
+    assert!(ov_text.contains("without_log_row=12145"));
+    assert!(ov_text.contains("12145 of 12345"));
+}
+
+#[test]
+fn frames_accepts_sort_longest_alias_for_ms_desc() {
+    let tmp = TempDir::new("frames_longest");
+    let run_dir = tmp.path().join("sort_run");
+    fs::create_dir_all(&run_dir).unwrap();
+    fs::write(
+        run_dir.join("stderr.log"),
+        "[nyxia-frame] frame=1 ms=120.0 thread: guest_cpu=10.0 unexplained=110.0 | other_threads: | diagnostics_ms=0.0 submits=1 lists_created=0 lists_rebegun=0 shadow_mb_hashed=0 hard_faults=0\n\
+         [nyxia-frame] frame=2 ms=480.0 thread: guest_cpu=20.0 unexplained=460.0 | other_threads: | diagnostics_ms=0.0 submits=2 lists_created=0 lists_rebegun=0 shadow_mb_hashed=0 hard_faults=0\n\
+         [nyxia-frame] frame=3 ms=260.0 thread: guest_cpu=15.0 unexplained=245.0 | other_threads: | diagnostics_ms=0.0 submits=1 lists_created=0 lists_rebegun=0 shadow_mb_hashed=0 hard_faults=0\n",
+    )
+    .unwrap();
+
+    let mut server = init_server(tmp.path());
+
+    let longest = call_tool(
+        &mut server,
+        1,
+        "frames",
+        json!({ "run": "sort_run", "sort": "longest" }),
+    );
+    assert!(longest.get("isError").is_none());
+    let list = longest["structuredContent"]["frames"].as_array().unwrap();
+    assert_eq!(list.len(), 3);
+    assert_eq!(list[0]["frame"], 2);
+    assert_eq!(list[1]["frame"], 3);
+    assert_eq!(list[2]["frame"], 1);
+
+    let bad = call_tool(
+        &mut server,
+        2,
+        "frames",
+        json!({ "run": "sort_run", "sort": "bogus" }),
+    );
+    assert_eq!(bad["isError"], true);
+    assert!(
+        bad["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("longest")
+    );
+}
+
+#[test]
+fn picture_list_defaults_to_12_newest_and_header_only_without_brightness() {
+    let tmp = TempDir::new("pic_fast_list");
+    let run_dir = tmp.path().join("many_pics");
+    fs::create_dir_all(&run_dir).unwrap();
+
+    let valid_png = make_solid_png(16, 16, [180, 180, 180, 255]);
+    let header_only_corrupt = make_header_only_corrupt_png(320, 180);
+    let base_time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+    for i in 1..=15u64 {
+        let name = format!("shot_{i:02}.png");
+        let path = run_dir.join(&name);
+        let bytes: &[u8] = if i == 2 {
+            // Newest file: valid 24-byte PNG header (320x180) with corrupt IDAT body.
+            &header_only_corrupt
+        } else if i == 1 {
+            // Oldest file: completely invalid bytes (must never be touched by default list).
+            b"not a png at all"
+        } else {
+            &valid_png
+        };
+        let mut f = File::create(&path).unwrap();
+        f.write_all(bytes).unwrap();
+        f.flush().unwrap();
+        let mtime = if i == 2 {
+            base_time + Duration::from_secs(200)
+        } else {
+            base_time + Duration::from_secs(i * 10)
+        };
+        f.set_modified(mtime).unwrap();
+    }
+
+    let mut server = init_server(tmp.path());
+
+    // Default listing: 12 newest, header-only dimensions without decoding pixels.
+    let res = call_tool(&mut server, 1, "picture", json!({ "run": "many_pics" }));
+    let sc = &res["structuredContent"];
+    assert_eq!(sc["total"], 15);
+    assert_eq!(sc["returned"], 12);
+    assert_eq!(sc["truncated"], true);
+    assert_eq!(sc["brightness"], false);
+    let pics = sc["pictures"].as_array().unwrap();
+    assert_eq!(pics.len(), 12);
+    assert_eq!(pics[0]["name"], "shot_02.png");
+    assert_eq!(pics[0]["width"], 320);
+    assert_eq!(pics[0]["height"], 180);
+    assert!(
+        pics[0].get("error").is_none(),
+        "header-only mode must not fail on corrupt IDAT: {}",
+        pics[0]
+    );
+    assert!(pics[0].get("mean_brightness").is_none());
+    assert!(pics[0].get("is_black").is_none());
+    assert_eq!(pics[1]["name"], "shot_15.png");
+    assert!(
+        !pics.iter().any(|p| p["name"] == "shot_01.png"),
+        "oldest picture outside the 12 newest must be omitted"
+    );
+
+    // Asking for brightness decodes only the requested limit (2 newest).
+    let with_brightness = call_tool(
+        &mut server,
+        2,
+        "picture",
+        json!({ "run": "many_pics", "brightness": true, "limit": 2 }),
+    );
+    let b_sc = &with_brightness["structuredContent"];
+    assert_eq!(b_sc["returned"], 2);
+    assert_eq!(b_sc["brightness"], true);
+    let b_pics = b_sc["pictures"].as_array().unwrap();
+    assert_eq!(b_pics[0]["name"], "shot_02.png");
+    assert!(
+        b_pics[0].get("error").is_some(),
+        "brightness=true must decode pixels and report corrupt IDAT"
+    );
+    assert_eq!(b_pics[1]["name"], "shot_15.png");
+    assert_eq!(b_pics[1]["is_black"], false);
+    assert!(b_pics[1]["mean_brightness"].as_f64().unwrap() > 170.0);
+}
+
+#[test]
+fn interleaved_stderr_lines_preserve_veh_context_watchdog_and_fault_details() {
+    let tmp = TempDir::new("interleaved_veh");
+    let run_dir = tmp.path().join("veh_interleaved");
+    fs::create_dir_all(&run_dir).unwrap();
+
+    fs::write(
+        run_dir.join("stderr.log"),
+        "[nyxia-veh] guest fault EXCEPTION_BREAKPOINT (0x80000003) rip=0x0000000140009000 base=0x0000000140000000 rva=0x9000 tid=3005 t_ms=34200\n\
+         \x20 rax=0x0000000000000001 rbx=0x0000000000000002 rcx=0x0000000000000003 rdx=0x0000000000000004 rsi=0x0000000000000005 rdi=0x0000000000000006\n\
+         [nyxia-mem] t_ms=34200 commit_mb=1500 ram_mb=900 vram_mb=500\n\
+         [nyxia-veh] guest fault EXCEPTION_ACCESS_VIOLATION (0xC0000005) rip=0x000000014000A000 base=0x0000000140000000 rva=0xA000 tid=3009 t_ms=34201\n\
+         [nyxia-veh]   context tid=3005 guest_thread=4 ms_since_present=30140\n\
+         \x20 fault_mbi base=0x0000000000000000 alloc=0x0000000000000000 size=0x10000 state=0x10000 prot=0x1 type=0x0\n\
+         [nyxia-mem] t_ms=34202 commit_mb=1502 ram_mb=901 vram_mb=500\n\
+         \x20 stack[+0x00]=0x0000000140009100 (base=0x0000000140000000 rva=0x9100)\n\
+         [nyxia-veh]   sibling tid=3006 rip=rva=0x00001234 frames=[0x00005678]\n\
+         [nyxia-veh]   context tid=3009 guest_thread=8 ms_since_present=12\n\
+         [nyxia-launch] Guest faulted (exception=0x80000003 [EXCEPTION_BREAKPOINT], rva=0x9000)\n",
+    )
+    .unwrap();
+
+    let mut server = init_server(tmp.path());
+
+    let verdict = call_tool(
+        &mut server,
+        1,
+        "verdict",
+        json!({ "run": "veh_interleaved" }),
+    );
+    assert_eq!(verdict["structuredContent"]["verdict"], "guest_watchdog");
+
+    let faults = call_tool(
+        &mut server,
+        2,
+        "faults",
+        json!({ "run": "veh_interleaved" }),
+    );
+    let list = faults["structuredContent"]["faults"].as_array().unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0]["tid"], 3005);
+    assert_eq!(list[0]["guest_thread"], 4);
+    assert_eq!(list[0]["ms_since_present"], 30140);
+    assert!(
+        !list[0]["memory_inspection"].as_array().unwrap().is_empty(),
+        "fault_mbi must survive interleaved stderr lines"
+    );
+    assert!(
+        !list[0]["stack_frames"].as_array().unwrap().is_empty(),
+        "stack frames must survive interleaved stderr lines"
+    );
+    assert!(
+        !list[0]["siblings"].as_array().unwrap().is_empty(),
+        "sibling snapshot must survive interleaved stderr lines"
+    );
+    assert_eq!(list[1]["tid"], 3009);
+    assert_eq!(list[1]["ms_since_present"], 12);
+}
+
+#[test]
+fn skip_accumulator_parses_first_skip_without_bleeding_into_previous_row() {
+    let tmp = TempDir::new("first_skip");
+    let run_dir = tmp.path().join("skip_run");
+    fs::create_dir_all(&run_dir).unwrap();
+
+    fs::write(
+        run_dir.join("stderr.log"),
+        "[nyxia-skip] first submission pipeline=aaaa stage=compute reason=\"unavailable_pso\"\n\
+         [nyxia-skip]   shader compute=1111 refusal=\"refusal_a\"\n\
+         [nyxia-skip]   recorded=5 direct=5 indirect=0 submitted=5 first=[frame:1 submission:1 after-passes:0 op:1] last=[frame:5 submission:5 after-passes:0 op:1]\n\
+         [nyxia-skip] first skip pipeline=bbbb stage=graphics reason=\"inline_va\"\n\
+         [nyxia-skip]   shader vertex=2222 refusal=\"refusal_b\"\n\
+         [nyxia-skip]   call: DrawInstanced(3, 1, 0, 0)\n",
+    )
+    .unwrap();
+
+    let mut server = init_server(tmp.path());
+
+    let sk = call_tool(&mut server, 1, "skips", json!({ "run": "skip_run" }));
+    let sc = &sk["structuredContent"];
+    assert_eq!(sc["total_rows"], 2);
+    let rows = sc["rows"].as_array().unwrap();
+    let row_a = rows.iter().find(|r| r["pipeline"] == "aaaa").unwrap();
+    let row_b = rows.iter().find(|r| r["pipeline"] == "bbbb").unwrap();
+    assert_eq!(row_a["recorded"], 5);
+    assert_eq!(row_a["shaders"].as_array().unwrap().len(), 1);
+    assert_eq!(row_a["shaders"][0]["hash"], "1111");
+    assert!(row_a["calls"].as_array().unwrap().is_empty());
+
+    assert_eq!(row_b["stage"], "graphics");
+    assert_eq!(row_b["reason"], "inline_va");
+    assert_eq!(row_b["recorded"], 1);
+    assert_eq!(row_b["shaders"].as_array().unwrap().len(), 1);
+    assert_eq!(row_b["shaders"][0]["hash"], "2222");
+    assert_eq!(row_b["shaders"][0]["refusal"], "refusal_b");
+    assert_eq!(row_b["calls"][0], "DrawInstanced(3, 1, 0, 0)");
+
+    let shader_b = sc["by_shader"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["shader_hash"] == "2222")
+        .unwrap();
+    assert_eq!(shader_b["recorded"], 1);
+    assert_eq!(shader_b["submitted"], 0);
+
+    let ov = call_tool(&mut server, 2, "overview", json!({ "run": "skip_run" }));
+    assert_eq!(ov["structuredContent"]["skips"]["distinct_rows"], 2);
+    assert_eq!(
+        ov["structuredContent"]["skips"]["by_reason"]["inline_va"],
+        1
+    );
+}
+
+#[test]
+fn live_running_session_with_worker_fault_recovery_stays_still_running() {
+    let tmp = TempDir::new("live_worker_recovery");
+    let run_dir = tmp.path().join("live_recovered");
+    fs::create_dir_all(&run_dir).unwrap();
+
+    fs::write(
+        run_dir.join("stderr.log"),
+        "[nyxia-veh] guest fault EXCEPTION_ILLEGAL_INSTRUCTION (0xC000001D) rip=0x0000000140002200 base=0x0000000140000000 rva=0x2200 tid=2044 t_ms=5100\n\
+         [nyxia-veh]   context tid=2044 guest_thread=9 ms_since_present=33\n\
+         [nyxia-kernel] worker_fault_recovery t_ms=5101 tid=2044 code=0xC000001D rva=0x2200\n",
+    )
+    .unwrap();
+    fs::write(
+        run_dir.join("summary.json"),
+        serde_json::to_string(&json!({
+            "schema_version": 1,
+            "status": "RUNNING",
+            "elapsed_ms": 9000,
+            "frames_presented": 120,
+            "frame_cost": { "snapshot": "periodic", "frames": 120, "slow_frames": 0 }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut server = init_server(tmp.path());
+
+    let verdict = call_tool(
+        &mut server,
+        1,
+        "verdict",
+        json!({ "run": "live_recovered" }),
+    );
+    assert_eq!(verdict["structuredContent"]["verdict"], "still_running");
+    let evidence = verdict["structuredContent"]["evidence"].as_array().unwrap();
+    assert!(
+        evidence
+            .iter()
+            .any(|e| e["role"] == "worker_fault_recovery"),
+        "still_running verdict should keep worker_fault_recovery in evidence: {evidence:?}"
+    );
+
+    let runs = call_tool(&mut server, 2, "runs", json!({ "state": "running" }));
+    let list = runs["structuredContent"]["runs"].as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["run"], "live_recovered");
+    assert_eq!(list[0]["state"], "running");
+}
+
+#[test]
+fn overview_and_compare_tally_veh_faults_when_summary_missing_or_truncated() {
+    let tmp = TempDir::new("faults_without_summary");
+    let clean_dir = tmp.path().join("clean_run");
+    let crashed_dir = tmp.path().join("crashed_no_summary");
+    fs::create_dir_all(&clean_dir).unwrap();
+    fs::create_dir_all(&crashed_dir).unwrap();
+
+    fs::write(
+        clean_dir.join("summary.json"),
+        serde_json::to_string(&json!({
+            "schema_version": 1,
+            "status": "EXITED",
+            "frames_presented": 60,
+            "faults": { "guest_faults": 0, "guest_breakpoints": 0, "host_fault_logs": 0 }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    fs::write(
+        crashed_dir.join("stderr.log"),
+        "[nyxia-veh] guest fault ACCESS_VIOLATION (0xC0000005) rip=0x0000000140001020 base=0x0000000140000000 rva=0x1020 tid=1001 t_ms=1000\n\
+         [nyxia-veh] guest fault BREAKPOINT (0x80000003) rip=0x0000000140002020 base=0x0000000140000000 rva=0x2020 tid=1002 t_ms=1100\n\
+         [nyxia-veh] host/external fault ACCESS_VIOLATION (0xC0000005) rip=0x00007FF700001000 tid=1003 t_ms=1200\n\
+         [nyxia-launch] Guest faulted (exception=0xC0000005 [EXCEPTION_ACCESS_VIOLATION], rva=0x1020)\n",
+    )
+    .unwrap();
+    // Truncated summary.json so summary load fails.
+    fs::write(crashed_dir.join("summary.json"), "{\"schema_version\": 1").unwrap();
+
+    let mut server = init_server(tmp.path());
+
+    let ov = call_tool(
+        &mut server,
+        1,
+        "overview",
+        json!({ "run": "crashed_no_summary" }),
+    );
+    let faults = &ov["structuredContent"]["faults"];
+    assert_eq!(faults["guest_faults"], 2);
+    assert_eq!(faults["guest_breakpoints"], 1);
+    assert_eq!(faults["host_fault_logs"], 1);
+
+    let cmp = call_tool(
+        &mut server,
+        2,
+        "compare",
+        json!({ "run_a": "clean_run", "run_b": "crashed_no_summary" }),
+    );
+    let diffs = cmp["structuredContent"]["differences"].as_array().unwrap();
+    assert!(diffs.iter().any(|d| d["metric"] == "guest_faults"));
+    assert!(diffs.iter().any(|d| d["metric"] == "guest_breakpoints"));
+    assert!(diffs.iter().any(|d| d["metric"] == "host_fault_logs"));
+}
+
+#[test]
+fn picture_discovery_deduplicates_in_run_symlinks_and_dir_cycles() {
+    let tmp = TempDir::new("pic_dedup");
+    let run_dir = tmp.path().join("symlink_run");
+    let sub_dir = run_dir.join("sub");
+    fs::create_dir_all(&sub_dir).unwrap();
+
+    let png = make_solid_png(16, 16, [120, 120, 120, 255]);
+    let f1 = run_dir.join("frame_001.png");
+    let f2 = sub_dir.join("frame_002.png");
+    fs::write(&f1, &png).unwrap();
+    fs::write(&f2, &png).unwrap();
+
+    let file_link_ok = create_file_symlink(&f1, &run_dir.join("latest.png"));
+    let dir_link_ok = create_dir_symlink(&run_dir, &sub_dir.join("up"));
+
+    let mut server = init_server(tmp.path());
+    if file_link_ok || dir_link_ok {
+        let pic = call_tool(&mut server, 1, "picture", json!({ "run": "symlink_run" }));
+        assert_eq!(pic["structuredContent"]["total"], 2);
+        assert_eq!(pic["structuredContent"]["returned"], 2);
+
+        let ov = call_tool(&mut server, 2, "overview", json!({ "run": "symlink_run" }));
+        assert_eq!(ov["structuredContent"]["picture_count"], 2);
+
+        let runs = call_tool(&mut server, 3, "runs", json!({}));
+        let entry = runs["structuredContent"]["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["run"] == "symlink_run")
+            .unwrap();
+        assert_eq!(entry["picture_count"], 2);
+    }
+}
+
+#[test]
+fn serve_io_emits_invalid_request_for_oversize_message_at_eof_without_newline() {
+    let tmp = TempDir::new("oversize_eof");
+    let root = RunsRoot::open(tmp.path()).unwrap();
+    let mut server = McpServer::new(root);
+
+    let oversize_len = (16 * 1024 * 1024 + 1) as u64;
+    let reader = BufReader::new(std::io::repeat(b'a').take(oversize_len));
+    let mut out_bytes = Vec::new();
+    server.serve_io(reader, &mut out_bytes).unwrap();
+
+    let out_str = String::from_utf8(out_bytes).unwrap();
+    let lines: Vec<&str> = out_str.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "oversize message ending at EOF must emit a single -32600 error frame"
+    );
+    let resp: Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(resp["error"]["code"], ERR_INVALID_REQUEST);
+}
+
+#[test]
+fn log_parsers_reject_non_finite_floats() {
+    assert!(
+        parse_nyxia_frame(
+            1,
+            "[nyxia-frame] frame=1 ms=NaN thread: guest_cpu=10.0 | other_threads: | submits=1"
+        )
+        .is_none()
+    );
+    assert!(
+        parse_nyxia_frame(
+            2,
+            "[nyxia-frame] frame=2 ms=inf thread: guest_cpu=10.0 | other_threads: | submits=1"
+        )
+        .is_none()
+    );
+
+    let sf = parse_nyxia_frame(
+        3,
+        "[nyxia-frame] frame=3 ms=200.0 thread: guest_cpu=NaN submit=inf unexplained=10.0 | other_threads: bg=NaN | gpu_waits_by_caller: wait=inf | diagnostics_ms=NaN shadow_mb_hashed=inf desc_scan_ms=NaN upload_staged_mb=inf submits=1",
+    )
+    .expect("finite ms frame parses with non-finite subfields ignored");
+    assert_eq!(sf.ms, 200.0);
+    assert_eq!(sf.guest_cpu_ms, 0.0);
+    assert_eq!(sf.unexplained_ms, 10.0);
+    assert!(sf.thread_ms.is_empty());
+    assert!(sf.other_threads_ms.is_empty());
+    assert!(sf.gpu_waits_ms.is_empty());
+    assert_eq!(sf.diagnostics_ms, 0.0);
+    assert_eq!(sf.shadow_mb_hashed, 0.0);
+    assert!(sf.desc_scan_ms.is_none());
+    assert!(sf.upload_staged_mb.is_none());
+
+    let gpu = parse_nyxia_frame_gpu(
+        "[nyxia-frame-gpu] frame=3 submits=2 direct=NaN compute=inf copy=-inf other=1.5 busy_ms=NaN idle_ms=inf covered_ms=2.0",
+    )
+    .expect("frame-gpu parses with non-finite fields ignored");
+    assert_eq!(gpu.direct_ms, 0.0);
+    assert_eq!(gpu.compute_ms, 0.0);
+    assert_eq!(gpu.copy_ms, 0.0);
+    assert_eq!(gpu.other_ms, 1.5);
+    assert_eq!(gpu.busy_ms, 0.0);
+    assert_eq!(gpu.idle_ms, 0.0);
+    assert_eq!(gpu.covered_ms, 2.0);
+
+    let mp = parse_nyxia_mem(
+        "[nyxia-mem] t_ms=1000 commit_mb=NaN ram_mb=inf vram_mb=-inf vram_budget_mb=NaN gpu_allocated_mb=inf unexplained_mb=NaN",
+    )
+    .expect("mem line keeps t_ms while dropping non-finite metrics");
+    assert_eq!(mp.t_ms, 1000);
+    assert!(mp.commit_mb.is_none());
+    assert!(mp.ram_mb.is_none());
+    assert!(mp.vram_mb.is_none());
+    assert!(mp.vram_budget_mb.is_none());
+    assert!(mp.gpu_allocated_mb.is_none());
+    assert!(mp.unexplained_mb.is_none());
+
+    // End-to-end `frames` with ms_desc must not let a NaN frame sort ahead of real frames.
+    let tmp = TempDir::new("non_finite_frames");
+    let run_dir = tmp.path().join("nan_run");
+    fs::create_dir_all(&run_dir).unwrap();
+    fs::write(
+        run_dir.join("stderr.log"),
+        "[nyxia-frame] frame=1 ms=NaN thread: guest_cpu=1.0 | other_threads: | submits=1\n\
+         [nyxia-frame] frame=2 ms=300.0 thread: guest_cpu=20.0 | other_threads: | submits=2\n",
+    )
+    .unwrap();
+    let mut server = init_server(tmp.path());
+    let fr = call_tool(
+        &mut server,
+        1,
+        "frames",
+        json!({ "run": "nan_run", "sort": "ms_desc" }),
+    );
+    let list = fr["structuredContent"]["frames"].as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["frame"], 2);
+    assert_eq!(list[0]["ms"], 300.0);
 }

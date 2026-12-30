@@ -1,9 +1,11 @@
 //! Read-only PNG discovery, mean-brightness calculation, and optional scaling
 //! for MCP `image` content blocks.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{Cursor, Read};
+use std::io::{Cursor, ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageFormat, ImageReader, Limits};
@@ -20,6 +22,10 @@ const MAX_IMAGE_DIM: u32 = 16_384;
 const MAX_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
 /// Maximum directory walk depth inside a run folder (e.g. `frame_inspect/*.png`).
 const MAX_WALK_DEPTH: usize = 4;
+/// Standard 8-byte PNG file signature.
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+/// Signature (8) + IHDR length (4) + `IHDR` type (4) + width (4) + height (4).
+const PNG_HEADER_BYTES: usize = 24;
 
 /// Summary of one PNG picture found inside a run directory.
 #[derive(Debug, Clone, Serialize)]
@@ -65,14 +71,45 @@ pub struct EncodedPicture {
 }
 
 /// Collect all `*.png` files inside `run_dir` (bounded walk depth, never
-/// following symlinks outside `run_dir`), sorted lexicographically by relative
-/// name.
+/// following symlinks outside `run_dir`, deduplicating canonical paths and
+/// tracking visited directories), sorted lexicographically by relative name.
 #[must_use]
 pub fn discover_png_paths(root: &RunsRoot, run_dir: &Path) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
-    walk_pngs(root.root_path(), run_dir, run_dir, 0, &mut out);
+    let mut visited_dirs = HashSet::new();
+    let mut seen_files = HashSet::new();
+    let start_dir = fs::canonicalize(run_dir).unwrap_or_else(|_| run_dir.to_path_buf());
+    visited_dirs.insert(start_dir);
+    walk_pngs(
+        root.root_path(),
+        run_dir,
+        run_dir,
+        0,
+        &mut visited_dirs,
+        &mut seen_files,
+        &mut out,
+    );
     out.sort_by(|a, b| a.0.cmp(&b.0));
+    out.dedup_by(|a, b| a.0 == b.0 || a.1 == b.1);
     out
+}
+
+/// Collect all `*.png` files inside `run_dir` sorted newest modified first,
+/// breaking ties by descending relative path name.
+#[must_use]
+pub fn discover_png_paths_newest_first(root: &RunsRoot, run_dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut entries: Vec<(Option<SystemTime>, String, PathBuf)> = discover_png_paths(root, run_dir)
+        .into_iter()
+        .map(|(rel, path)| {
+            let mtime = fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+            (mtime, rel, path)
+        })
+        .collect();
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    entries
+        .into_iter()
+        .map(|(_, rel, path)| (rel, path))
+        .collect()
 }
 
 fn walk_pngs(
@@ -80,6 +117,8 @@ fn walk_pngs(
     run_dir: &Path,
     cur: &Path,
     depth: usize,
+    visited_dirs: &mut HashSet<PathBuf>,
+    seen_files: &mut HashSet<PathBuf>,
     out: &mut Vec<(String, PathBuf)>,
 ) {
     if depth > MAX_WALK_DEPTH {
@@ -96,19 +135,95 @@ fn walk_pngs(
             continue;
         }
         if canon.is_dir() {
-            if canon != cur {
-                walk_pngs(runs_root, run_dir, &canon, depth + 1, out);
+            if visited_dirs.insert(canon.clone()) {
+                walk_pngs(
+                    runs_root,
+                    run_dir,
+                    &canon,
+                    depth + 1,
+                    visited_dirs,
+                    seen_files,
+                    out,
+                );
             }
         } else if canon.is_file()
             && canon
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+            && seen_files.insert(canon.clone())
             && let Some(rel) = RunsRoot::relative_display(run_dir, &canon)
         {
             out.push((rel, canon));
         }
     }
+}
+
+/// Inspect one PNG file by reading only its 24-byte signature + `IHDR` header
+/// to extract dimensions without decoding pixel data.
+#[must_use]
+pub fn inspect_png_header(name: String, path: &Path) -> PictureInfo {
+    let bytes_len = fs::metadata(path).map_or(0, |m| m.len());
+    match read_png_header_dimensions(path) {
+        Ok((width, height)) => PictureInfo {
+            name,
+            bytes: bytes_len,
+            width: Some(width),
+            height: Some(height),
+            mean_brightness: None,
+            max_rgb: None,
+            is_black: None,
+            error: None,
+        },
+        Err(err) => PictureInfo {
+            name,
+            bytes: bytes_len,
+            width: None,
+            height: None,
+            mean_brightness: None,
+            max_rgb: None,
+            is_black: None,
+            error: Some(err),
+        },
+    }
+}
+
+fn read_png_header_dimensions(path: &Path) -> Result<(u32, u32), String> {
+    let mut file = File::open(path).map_err(|_| "failed to open picture file".to_owned())?;
+    let mut hdr = [0u8; PNG_HEADER_BYTES];
+    let mut filled = 0usize;
+    while filled < PNG_HEADER_BYTES {
+        match file.read(&mut hdr[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return Err("failed to read picture file".to_owned()),
+        }
+    }
+    if filled == 0 {
+        return Err("picture file is empty".to_owned());
+    }
+    if filled < PNG_HEADER_BYTES {
+        return Err("PNG header is truncated".to_owned());
+    }
+    if &hdr[..8] != PNG_SIGNATURE {
+        return Err("file is not a PNG image".to_owned());
+    }
+    let ihdr_len = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+    if ihdr_len != 13 || &hdr[12..16] != b"IHDR" {
+        return Err("PNG missing valid IHDR header".to_owned());
+    }
+    let width = u32::from_be_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
+    let height = u32::from_be_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]);
+    if width == 0 || height == 0 {
+        return Err("PNG has zero dimensions".to_owned());
+    }
+    if width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM {
+        return Err(format!(
+            "PNG dimensions {width}x{height} exceed {MAX_IMAGE_DIM}x{MAX_IMAGE_DIM} safety limit"
+        ));
+    }
+    Ok((width, height))
 }
 
 /// Inspect one PNG file to compute its dimensions, mean brightness, and

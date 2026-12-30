@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use crate::formats::{MemoryPoint, parse_nyxia_mem, read_mem_csv};
+use crate::formats::{MemCsvFormat, MemoryPoint, parse_nyxia_mem, read_mem_csv};
 use crate::log_stream::stream_lines;
 use crate::protocol::{CallToolResult, ToolDefinition};
 use crate::sandbox::RunsRoot;
@@ -27,6 +27,10 @@ struct MemoryPeaks {
     #[serde(skip_serializing_if = "Option::is_none")]
     ram_mb: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    min_avail_ram_mb: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_commit_free_mb: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     vram_mb: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     vram_budget_mb: Option<f64>,
@@ -42,7 +46,7 @@ pub fn definition() -> ToolDefinition {
     ToolDefinition {
         name: "memory",
         title: "Memory & Video Memory Course",
-        description: "Return the time course of process memory (commit, RAM/working set, unexplained) and video memory (VRAM usage, budget, GPU allocated) from mem.csv, [nyxia-mem] stderr lines, or summary.json, reduced to at most `points` samples while preserving start, end, and peak spikes.",
+        description: "Return the time course of process memory (commit/private, RAM/working set, unexplained), available system RAM/commit, and video memory (VRAM usage, budget, GPU allocated) from mem.csv (both compact `t,private,ws,avail_ram,commit_free` byte format and explicit unit-suffixed format), [nyxia-mem] stderr lines, or summary.json, reduced to at most `points` samples while preserving start, end, and peak spikes.",
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -72,6 +76,10 @@ pub fn definition() -> ToolDefinition {
             "properties": {
                 "run": { "type": "string" },
                 "source_used": { "type": "string" },
+                "mem_csv_format": {
+                    "type": "string",
+                    "enum": ["compact_bytes", "unit_suffixed"]
+                },
                 "raw_samples": { "type": "integer" },
                 "returned_points": { "type": "integer" },
                 "downsampled": { "type": "boolean" },
@@ -135,6 +143,7 @@ pub fn call(root: &RunsRoot, args: &Map<String, Value>) -> CallToolResult {
 
     let mut notes = Vec::new();
     let mut source_used = "none";
+    let mut mem_csv_format: Option<MemCsvFormat> = None;
     let mut samples: Vec<MemoryPoint> = Vec::new();
 
     if (source_pref == "auto" || source_pref == "mem_csv")
@@ -157,6 +166,7 @@ pub fn call(root: &RunsRoot, args: &Map<String, Value>) -> CallToolResult {
                 if !csv.points.is_empty() {
                     samples = csv.points;
                     source_used = "mem.csv";
+                    mem_csv_format = csv.format;
                 }
             }
             Err(_) => notes.push("mem.csv could not be read".to_owned()),
@@ -227,8 +237,11 @@ pub fn call(root: &RunsRoot, args: &Map<String, Value>) -> CallToolResult {
         notes.push("no memory samples found in mem.csv, stderr.log, or summary.json".to_owned());
     }
 
+    let fmt_suffix = mem_csv_format
+        .map(|f| format!(", format={}", f.description()))
+        .unwrap_or_default();
     let mut text = format!(
-        "Memory for {run} (source={source_used}): {} point(s) from {raw_samples} sample(s)\n",
+        "Memory for {run} (source={source_used}{fmt_suffix}): {} point(s) from {raw_samples} sample(s)\n",
         series.len()
     );
     let _ = writeln!(
@@ -241,15 +254,36 @@ pub fn call(root: &RunsRoot, args: &Map<String, Value>) -> CallToolResult {
         fmt_opt(peaks.gpu_allocated_mb),
         fmt_opt(peaks.unexplained_mb),
     );
-    for pt in &series {
+    if peaks.min_avail_ram_mb.is_some() || peaks.min_commit_free_mb.is_some() {
         let _ = writeln!(
             text,
-            "  t_ms={} commit={} ram={} vram={}",
-            pt.t_ms,
-            fmt_opt(pt.commit_mb),
-            fmt_opt(pt.ram_mb),
-            fmt_opt(pt.vram_mb),
+            "System lows (MiB): min_avail_ram={} min_commit_free={}",
+            fmt_opt(peaks.min_avail_ram_mb),
+            fmt_opt(peaks.min_commit_free_mb),
         );
+    }
+    for pt in &series {
+        if pt.avail_ram_mb.is_some() || pt.commit_free_mb.is_some() {
+            let _ = writeln!(
+                text,
+                "  t_ms={} commit={} ram={} avail_ram={} commit_free={} vram={}",
+                pt.t_ms,
+                fmt_opt(pt.commit_mb),
+                fmt_opt(pt.ram_mb),
+                fmt_opt(pt.avail_ram_mb),
+                fmt_opt(pt.commit_free_mb),
+                fmt_opt(pt.vram_mb),
+            );
+        } else {
+            let _ = writeln!(
+                text,
+                "  t_ms={} commit={} ram={} vram={}",
+                pt.t_ms,
+                fmt_opt(pt.commit_mb),
+                fmt_opt(pt.ram_mb),
+                fmt_opt(pt.vram_mb),
+            );
+        }
     }
     let note = (!notes.is_empty()).then(|| notes.join("; "));
     if let Some(n) = &note {
@@ -265,10 +299,16 @@ pub fn call(root: &RunsRoot, args: &Map<String, Value>) -> CallToolResult {
         "peaks": peaks,
         "series": series,
     });
-    if let Some(n) = note
-        && let Some(obj) = structured.as_object_mut()
-    {
-        obj.insert("note".to_owned(), Value::String(n));
+    if let Some(obj) = structured.as_object_mut() {
+        if let Some(fmt) = mem_csv_format {
+            obj.insert(
+                "mem_csv_format".to_owned(),
+                Value::String(fmt.as_str().to_owned()),
+            );
+        }
+        if let Some(n) = note {
+            obj.insert("note".to_owned(), Value::String(n));
+        }
     }
 
     CallToolResult::ok_structured(text, structured)
@@ -295,6 +335,8 @@ fn ledger_sample_to_point(sample: &MemoryLedgerSample) -> Option<MemoryPoint> {
         t_ms: sample.t_ms,
         commit_mb,
         ram_mb,
+        avail_ram_mb: None,
+        commit_free_mb: None,
         vram_mb,
         vram_budget_mb,
         gpu_allocated_mb,
@@ -312,9 +354,19 @@ fn compute_peaks(samples: &[MemoryPoint]) -> MemoryPeaks {
             *slot = Some(slot.map_or(r, |cur| cur.max(r)));
         }
     };
+    let min_into = |slot: &mut Option<f64>, val: Option<f64>| {
+        if let Some(v) = val
+            && v.is_finite()
+        {
+            let r = round2(v);
+            *slot = Some(slot.map_or(r, |cur| cur.min(r)));
+        }
+    };
     for s in samples {
         max_into(&mut peaks.commit_mb, s.commit_mb);
         max_into(&mut peaks.ram_mb, s.ram_mb);
+        min_into(&mut peaks.min_avail_ram_mb, s.avail_ram_mb);
+        min_into(&mut peaks.min_commit_free_mb, s.commit_free_mb);
         max_into(&mut peaks.vram_mb, s.vram_mb);
         max_into(&mut peaks.vram_budget_mb, s.vram_budget_mb);
         max_into(&mut peaks.gpu_allocated_mb, s.gpu_allocated_mb);
@@ -326,6 +378,8 @@ fn compute_peaks(samples: &[MemoryPoint]) -> MemoryPeaks {
 fn round_point(mut p: MemoryPoint) -> MemoryPoint {
     p.commit_mb = p.commit_mb.map(round2);
     p.ram_mb = p.ram_mb.map(round2);
+    p.avail_ram_mb = p.avail_ram_mb.map(round2);
+    p.commit_free_mb = p.commit_free_mb.map(round2);
     p.vram_mb = p.vram_mb.map(round2);
     p.vram_budget_mb = p.vram_budget_mb.map(round2);
     p.gpu_allocated_mb = p.gpu_allocated_mb.map(round2);
@@ -367,8 +421,18 @@ fn downsample_peak_preserving(
 }
 
 fn score_point(p: &MemoryPoint) -> f64 {
-    p.commit_mb.unwrap_or(0.0).max(p.ram_mb.unwrap_or(0.0))
-        + p.vram_mb
-            .unwrap_or(0.0)
-            .max(p.gpu_allocated_mb.unwrap_or(0.0))
+    if p.commit_mb.is_some()
+        || p.ram_mb.is_some()
+        || p.vram_mb.is_some()
+        || p.gpu_allocated_mb.is_some()
+    {
+        p.commit_mb.unwrap_or(0.0).max(p.ram_mb.unwrap_or(0.0))
+            + p.vram_mb
+                .unwrap_or(0.0)
+                .max(p.gpu_allocated_mb.unwrap_or(0.0))
+    } else if let Some(avail) = p.avail_ram_mb.or(p.commit_free_mb) {
+        -avail
+    } else {
+        0.0
+    }
 }

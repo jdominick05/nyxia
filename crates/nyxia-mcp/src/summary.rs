@@ -157,6 +157,15 @@ impl RunSummary {
             .max(self.gpu_milestones.device_lost_submissions)
     }
 
+    /// Total skips reported by `summary.json` counters (`gpu_milestones` plus
+    /// `direct_mesh_dispatch.skipped`).
+    #[must_use]
+    pub fn total_summary_skips(&self) -> u64 {
+        self.gpu_milestones
+            .total_skips()
+            .saturating_add(self.direct_mesh_dispatch.map_or(0, |m| m.skipped))
+    }
+
     /// Best known last presented frame index from `summary.json`.
     #[must_use]
     pub fn best_last_frame(&self) -> Option<u64> {

@@ -63,15 +63,15 @@ and `/path/to/runs` with your local runs directory.
 | Tool | Summary |
 |---|---|
 | `runs` | List run subfolders with modified time, duration, state (`running` / `ended`), and last frame. |
-| `overview` | One-page summary: frames, longest frames, verdict, warnings by kind, pipeline/shader store counters, memory/VRAM peaks, and skips. |
+| `overview` | One-page summary: frames, longest frames, verdict, warnings by kind, pipeline/shader store counters, memory/VRAM peaks, lowest available system RAM, faults, and skips (including recorded skips without a log row). |
 | `verdict` | Ordered causal classification (`graphics_fault`, `guest_fault_main_thread`, `guest_fault_other_thread`, `guest_watchdog`, `asked_to_close`, `still_running`, `unknown`) with proving log lines. |
-| `frames` | Filter `[nyxia-frame]` (and `[nyxia-frame-gpu]`) times by frame range or millisecond threshold with full cost breakdown. |
-| `skips` | Skipped draws and dispatches from `[nyxia-skip]` and `summary.json`, grouped by reason and shader hash. |
+| `frames` | Filter `[nyxia-frame]` (and `[nyxia-frame-gpu]`) times by frame range or millisecond threshold, sorted by `frame` or `ms_desc` / `longest`, with full cost breakdown. |
+| `skips` | Skipped draws and dispatches from `[nyxia-skip]` and `summary.json`, grouped by reason and shader hash, including how many recorded skips have no reason row in the log. |
 | `faults` | Guest faults from `[nyxia-veh]` and `worker_fault_recovery` with registers, `ms_since_present`, memory inspection, and nearby `[nyxia-mem]` / `[nyxia-xmem]` notes. |
-| `memory` | Process RAM/commit and VRAM time series from `mem.csv`, `[nyxia-mem]`, or `summary.json`, downsampled to a requested point count while preserving peaks. |
+| `memory` | Process RAM/commit, available system RAM/commit, and VRAM time series from `mem.csv` (both `t,private,ws,avail_ram,commit_free` byte format and explicit unit-suffixed format), `[nyxia-mem]`, or `summary.json`, downsampled to a requested point count while preserving peaks. |
 | `log` | Streaming search over `stderr.log` with plain text or `*`/`?` wildcards, tag filter, 1-based line range, and context lines. |
 | `compare` | Side-by-side diff of two runs reporting only metrics and outcomes that clearly differ. |
-| `picture` | List run PNGs with mean brightness (flagging black frames), or return one PNG as MCP `image` content (scaled down on request). |
+| `picture` | List the newest run PNGs (default 12) reading header dimensions by default (or decoding mean brightness and black-frame flags when `brightness: true`), or return one PNG as MCP `image` content (scaled down on request). |
 | `shader` | Report chunk names and byte sizes of a shader container (`DXBC`, `NYXS`, `XBCH`, `FSSM`, or `NYXCAP`) inside the runs folder without translating it. |
 
 ## What `nyxia-mcp` Never Does

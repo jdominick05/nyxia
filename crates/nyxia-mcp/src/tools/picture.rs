@@ -5,16 +5,18 @@ use std::fmt::Write as _;
 
 use serde_json::{Map, Value, json};
 
-use crate::pictures::{discover_png_paths, inspect_png, load_picture_for_mcp};
+use crate::pictures::{
+    discover_png_paths_newest_first, inspect_png, inspect_png_header, load_picture_for_mcp,
+};
 use crate::protocol::{CallToolResult, ToolDefinition};
 use crate::sandbox::RunsRoot;
 
 use super::{
-    opt_str, opt_u32_positive, opt_usize_clamped, read_only_annotations, req_str,
+    opt_bool, opt_str, opt_u32_positive, opt_usize_clamped, read_only_annotations, req_str,
     sandbox_tool_error,
 };
 
-const DEFAULT_LIST_LIMIT: usize = 50;
+const DEFAULT_LIST_LIMIT: usize = 12;
 const MAX_LIST_LIMIT: usize = 200;
 
 /// MCP tool definition for `picture`.
@@ -23,7 +25,7 @@ pub fn definition() -> ToolDefinition {
     ToolDefinition {
         name: "picture",
         title: "Run Pictures",
-        description: "List PNG pictures in a run with their dimensions and mean brightness (0-255, flagging black frames) when `name` is omitted, or return one picture as MCP image content (scaled down on request via max_width / max_height) when `name` is supplied.",
+        description: "List the newest PNG pictures in a run (default 12, max 200) reading dimensions from the PNG header unless brightness=true is requested (which decodes only the returned pictures for mean brightness and black-frame flags), or return one picture as MCP image content (scaled down on request via max_width / max_height) when `name` is supplied.",
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -33,7 +35,12 @@ pub fn definition() -> ToolDefinition {
                 },
                 "name": {
                     "type": "string",
-                    "description": "Optional relative path of one PNG inside the run to return as MCP image content. Omit to list all PNGs with mean brightness."
+                    "description": "Optional relative path of one PNG inside the run to return as MCP image content. Omit to list the newest PNGs."
+                },
+                "brightness": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "When listing pictures (`name` omitted), decode the returned PNGs to compute mean_brightness, max_rgb, and is_black (default false: read dimensions from the PNG header only)."
                 },
                 "max_width": {
                     "type": "integer",
@@ -50,7 +57,7 @@ pub fn definition() -> ToolDefinition {
                     "minimum": 1,
                     "maximum": MAX_LIST_LIMIT,
                     "default": DEFAULT_LIST_LIMIT,
-                    "description": "Maximum pictures to list when `name` is omitted (default 50, max 200)."
+                    "description": "Maximum newest pictures to list when `name` is omitted (default 12, max 200)."
                 }
             },
             "required": ["run"],
@@ -61,6 +68,7 @@ pub fn definition() -> ToolDefinition {
             "properties": {
                 "mode": { "type": "string", "enum": ["list", "image"] },
                 "run": { "type": "string" },
+                "brightness": { "type": "boolean" },
                 "pictures": { "type": "array" },
                 "total": { "type": "integer" },
                 "returned": { "type": "integer" },
@@ -96,6 +104,10 @@ pub fn call(root: &RunsRoot, args: &Map<String, Value>) -> CallToolResult {
         Ok(_) => None,
         Err(err) => return err,
     };
+    let include_brightness = match opt_bool(args, "brightness", false) {
+        Ok(v) => v,
+        Err(err) => return err,
+    };
     let max_width = match opt_u32_positive(args, "max_width") {
         Ok(v) => v,
         Err(err) => return err,
@@ -115,7 +127,7 @@ pub fn call(root: &RunsRoot, args: &Map<String, Value>) -> CallToolResult {
     };
 
     match name {
-        None => list_pictures(root, run, &run_dir, limit),
+        None => list_pictures(root, run, &run_dir, limit, include_brightness),
         Some(pic_name) => fetch_picture(root, run, &run_dir, pic_name, max_width, max_height),
     }
 }
@@ -125,24 +137,39 @@ fn list_pictures(
     run: &str,
     run_dir: &std::path::Path,
     limit: usize,
+    include_brightness: bool,
 ) -> CallToolResult {
-    let all = discover_png_paths(root, run_dir);
+    let all = discover_png_paths_newest_first(root, run_dir);
     let total = all.len();
     let truncated = total > limit;
     let pictures: Vec<_> = all
         .into_iter()
         .take(limit)
-        .map(|(rel, path)| inspect_png(rel, &path))
+        .map(|(rel, path)| {
+            if include_brightness {
+                inspect_png(rel, &path)
+            } else {
+                inspect_png_header(rel, &path)
+            }
+        })
         .collect();
     let returned = pictures.len();
-    let note = truncated
-        .then(|| format!("picture list truncated: showing {returned} of {total} PNG file(s)"));
+    let note = truncated.then(|| {
+        format!("picture list truncated: showing {returned} newest of {total} PNG file(s)")
+    });
 
-    let mut text = format!("Pictures for {run}: {returned} of {total}\n");
+    let mut text = format!(
+        "Pictures for {run}: {returned} newest of {total} (brightness={})\n",
+        if include_brightness {
+            "decoded"
+        } else {
+            "header_only"
+        }
+    );
     for pic in &pictures {
         if let Some(err) = &pic.error {
             let _ = writeln!(text, "  {} | {} bytes | error: {err}", pic.name, pic.bytes);
-        } else {
+        } else if let Some(mb) = pic.mean_brightness {
             let black_tag = if pic.is_black == Some(true) {
                 " [BLACK]"
             } else {
@@ -150,12 +177,20 @@ fn list_pictures(
             };
             let _ = writeln!(
                 text,
-                "  {} | {}x{} | mean_brightness={:.2} max_rgb={}{black_tag}",
+                "  {} | {}x{} | mean_brightness={mb:.2} max_rgb={}{black_tag}",
                 pic.name,
                 pic.width.unwrap_or(0),
                 pic.height.unwrap_or(0),
-                pic.mean_brightness.unwrap_or(0.0),
                 pic.max_rgb.unwrap_or(0),
+            );
+        } else {
+            let _ = writeln!(
+                text,
+                "  {} | {}x{} | {} bytes",
+                pic.name,
+                pic.width.unwrap_or(0),
+                pic.height.unwrap_or(0),
+                pic.bytes,
             );
         }
     }
@@ -166,6 +201,7 @@ fn list_pictures(
     let mut structured = json!({
         "mode": "list",
         "run": run,
+        "brightness": include_brightness,
         "pictures": pictures,
         "total": total,
         "returned": returned,
