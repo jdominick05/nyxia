@@ -1670,16 +1670,22 @@ fn rebinding_compiled_compute_pso_without_dispatching_keeps_stale_until_dispatch
         register_space: 0,
     }];
     let rs = new_root_signature(Arc::clone(&host), rs_id, params.clone(), Vec::new());
+    // Writes through its root UAV and nowhere else.
+    let meta = ComputeSpirvMeta {
+        mutating_root_param_mask: 1,
+        mutating_unknown_root: false,
+        ..ComputeSpirvMeta::default()
+    };
     let writer_template = Arc::new(ComputePipelineTemplate::new_with_meta(
         rs_id,
         Arc::new(vec![0x0723_0203, 187]),
-        ComputeSpirvMeta::default(),
+        meta,
     ));
     let writer = new_compute_pipeline_with_shared_template(
         Arc::clone(&host),
         Arc::clone(&writer_template),
         params,
-        ComputeSpirvMeta::default(),
+        meta,
     );
     let (job_tmpl, job_host) = (Arc::clone(&writer_template), Arc::clone(&host));
     let reaper = Arc::new(DeferredHostHandleReaper::new_detached());
