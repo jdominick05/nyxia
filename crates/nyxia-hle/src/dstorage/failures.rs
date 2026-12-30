@@ -22,46 +22,34 @@ const KINDS_IN_STATUS: usize = 6;
 
 /// What tells one failing request from another, without addresses or names. Every field has
 /// few values, so the number of kinds stays small.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct Kind {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Kind {
     reason: &'static str,
     format: &'static str,
     mode: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Seen {
     count: u64,
     smallest: u64,
     largest: u64,
 }
 
-#[derive(Default)]
-pub(super) struct FailureCounts {
+/// The failed requests by kind, as a telemetry snapshot holds them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DStorageFailedRequests {
     by_kind: BTreeMap<Kind, Seen>,
-    by_step: BTreeMap<&'static str, u64>,
-    total: u64,
-    lines: u64,
 }
 
-impl FailureCounts {
-    /// Count a failure. Returns whether it gets a line, and the totals when they are due.
-    pub(super) fn note(&mut self, step: &'static str) -> (bool, Option<String>) {
-        self.total += 1;
-        let of_step = self.by_step.entry(step).or_insert(0);
-        *of_step += 1;
-        let line = *of_step <= LINES_PER_STEP && self.lines < LINES_PER_RUN;
-        self.lines += u64::from(line);
-        let totals = (self.total >= FIRST_TOTALS_AT && self.total.is_power_of_two()).then(|| {
-            let mut out = format!("{} failed:", self.total);
-            for (step, count) in &self.by_step {
-                let _ = write!(out, " {step}={count}");
-            }
-            out
-        });
-        (line, totals)
-    }
-
-    fn note_kind(&mut self, kind: Kind, size: u64) {
+impl DStorageFailedRequests {
+    /// Count one failed request of `size` destination bytes.
+    pub fn note(&mut self, reason: &'static str, format: &'static str, mode: u32, size: u64) {
+        let kind = Kind {
+            reason,
+            format,
+            mode,
+        };
         let seen = self.by_kind.entry(kind).or_insert(Seen {
             count: 0,
             smallest: size,
@@ -72,8 +60,22 @@ impl FailureCounts {
         seen.largest = seen.largest.max(size);
     }
 
-    /// The failed requests for the status line; empty while none has failed.
-    fn kinds(&self) -> String {
+    /// The failures that `before` does not hold: a kind with none since then is left out, and the
+    /// others count only the new ones. Their sizes span every failure of the kind, old ones too.
+    #[must_use]
+    pub fn since(&self, before: &Self) -> Self {
+        let by_kind = self.by_kind.iter().filter_map(|(kind, seen)| {
+            let earlier = before.by_kind.get(kind).map_or(0, |seen| seen.count);
+            let count = seen.count.saturating_sub(earlier);
+            (count > 0).then_some((*kind, Seen { count, ..*seen }))
+        });
+        Self {
+            by_kind: by_kind.collect(),
+        }
+    }
+
+    /// The text for the status line; empty while none has failed.
+    pub(super) fn status_text(&self) -> String {
         if self.by_kind.is_empty() {
             return String::new();
         }
@@ -101,13 +103,54 @@ impl FailureCounts {
     }
 }
 
-/// [`FailureCounts::kinds`] of this run.
-pub(super) fn failed_kinds() -> String {
-    COUNTS.lock().unwrap_or_else(|e| e.into_inner()).kinds()
+#[derive(Default)]
+pub(super) struct FailureCounts {
+    requests: DStorageFailedRequests,
+    by_step: BTreeMap<&'static str, u64>,
+    total: u64,
+    lines: u64,
+}
+
+impl FailureCounts {
+    /// Count a failure. Returns whether it gets a line, and the totals when they are due.
+    pub(super) fn note(&mut self, step: &'static str) -> (bool, Option<String>) {
+        self.total += 1;
+        let of_step = self.by_step.entry(step).or_insert(0);
+        *of_step += 1;
+        let line = *of_step <= LINES_PER_STEP && self.lines < LINES_PER_RUN;
+        self.lines += u64::from(line);
+        let totals = (self.total >= FIRST_TOTALS_AT && self.total.is_power_of_two()).then(|| {
+            let mut out = format!("{} failed:", self.total);
+            for (step, count) in &self.by_step {
+                let _ = write!(out, " {step}={count}");
+            }
+            out
+        });
+        (line, totals)
+    }
+}
+
+/// The failed requests of this process so far.
+pub(super) fn failed_requests() -> DStorageFailedRequests {
+    let counts = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    counts.requests.clone()
+}
+
+/// Forget every count, so that a test sees only its own failures.
+#[cfg(test)]
+pub(super) fn reset_for_test() {
+    *COUNTS.lock().unwrap_or_else(|e| e.into_inner()) = FailureCounts::default();
+}
+
+fn count_request(reason: &'static str, format: &'static str, mode: u32, size: u64) {
+    let mut counts = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    counts.requests.note(reason, format, mode, size);
 }
 
 static COUNTS: Mutex<FailureCounts> = Mutex::new(FailureCounts {
-    by_kind: BTreeMap::new(),
+    requests: DStorageFailedRequests {
+        by_kind: BTreeMap::new(),
+    },
     by_step: BTreeMap::new(),
     total: 0,
     lines: 0,
@@ -128,7 +171,7 @@ pub(super) fn describe_virtual(addr: usize, len: usize) -> String {
     let Some(ctx) = KernelContext::current() else {
         return "virtual(no memory manager)".to_owned();
     };
-    let writable = len > 0 && ctx.pin_virtual_range_writable(addr, len).is_some();
+    let writable = ctx.is_virtual_range_writable(addr, len);
     let end = |at: usize| match ctx.query_virtual_allocation(at) {
         None => "untracked".to_owned(),
         Some(info) => format!(
@@ -166,17 +209,19 @@ fn describe_pages(pfns: Option<&[u64]>, offset: usize, len: usize) -> String {
     }
 }
 
-/// Whether the failed step can have written part of the destination.
-fn written(step: &str, dst_is_pages: bool, src_is_pages: bool, zlib: bool) -> &'static str {
-    let in_place = match step {
-        // Inflates straight into a virtual destination, into scratch for pages.
-        "zlib_decompress_failed" => !dst_is_pages,
-        // An uncompressed file read goes straight into a virtual destination.
-        "src_eof" | "src_read_failed" | "src_invalid_pfn" => {
-            !dst_is_pages && !zlib && (!src_is_pages || step == "src_invalid_pfn")
-        }
-        _ => false,
-    };
+/// Whether the failed step can have written part of the destination. `through_scratch`: the source
+/// is read aside first, as for zlib and BCPack. `past_end`: the request reads past the file's end,
+/// which is refused before reading.
+fn written(step: &str, dst_is_pages: bool, through_scratch: bool, past_end: bool) -> &'static str {
+    // Pages are written last, after the source is complete and every page is resolved.
+    let in_place = !dst_is_pages
+        && match step {
+            "zlib_decompress_failed" => true,
+            // A plain file read goes straight into a virtual destination.
+            "src_eof" => !through_scratch && !past_end,
+            "src_read_failed" => !through_scratch,
+            _ => false,
+        };
     if in_place { "possibly_part" } else { "nothing" }
 }
 
@@ -194,15 +239,12 @@ pub(super) fn xbox(queued: &QueuedRequestXbox, res: &DStorageRequestResult) {
         (false, 0, swizzle) => ("swizzle", u32::from(swizzle)),
         (_, mode, _) => ("combined", mode),
     };
-    let kind = Kind {
-        reason: res.reason,
+    count_request(
+        res.reason,
         format,
         mode,
-    };
-    COUNTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .note_kind(kind, u64::from(queued.req.destination_size));
+        u64::from(queued.req.destination_size),
+    );
     emit(res.reason, || {
         let req = &queued.req;
         let opts = req.options;
@@ -217,6 +259,7 @@ pub(super) fn xbox(queued: &QueuedRequestXbox, res: &DStorageRequestResult) {
             (false, 0, 0) => "none".to_owned(),
             (zlib, bcpack, swizzle) => format!("zlib={zlib} bcpack={bcpack} swizzle={swizzle}"),
         };
+        let mut past_end = false;
         let source = if src_pages {
             describe_pages(queued.src_pages.as_deref(), queued.src_page_offset, src_len)
         } else if opts.source_type() == 0 {
@@ -226,6 +269,8 @@ pub(super) fn xbox(queued: &QueuedRequestXbox, res: &DStorageRequestResult) {
             // queued request holds a reference on.
             let size =
                 unsafe { (file.file as *const DStorageFileObject).as_ref() }.map(|f| f.file_size);
+            let end = file.file_offset.checked_add(src_len as u64);
+            past_end = size.is_some_and(|size| end.is_none_or(|end| end > size));
             format!("file(offset={} file_size={size:?})", file.file_offset)
         } else {
             // SAFETY: `source.source` is active for a memory source that is not paged.
@@ -244,22 +289,24 @@ pub(super) fn xbox(queued: &QueuedRequestXbox, res: &DStorageRequestResult) {
              dst_size={dst_len} source={source} destination={destination} written={}",
             res.hr,
             res.detail,
-            written(res.reason, dst_pages, src_pages, opts.zlib_decompress()),
+            written(
+                res.reason,
+                dst_pages,
+                opts.zlib_decompress() || opts.bcpack_mode() != 0,
+                past_end,
+            ),
         )
     });
 }
 
 /// Report a request of the Windows-style queue that failed.
 pub(super) fn windows(req: &DStorageRequest, hr: i32) {
-    let kind = Kind {
-        reason: "windows_request",
-        format: "windows",
-        mode: req.options.compression_format(),
-    };
-    COUNTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .note_kind(kind, u64::from(req.uncompressed_size));
+    count_request(
+        "windows_request",
+        "windows",
+        req.options.compression_format(),
+        u64::from(req.uncompressed_size),
+    );
     emit("windows_request", || {
         format!(
             "hr={hr:#010x} source_type={} destination_type={} compression_format={} \
@@ -307,37 +354,129 @@ mod tests {
 
     #[test]
     fn the_status_line_names_each_kind_once_with_its_sizes() {
-        let mut counts = FailureCounts::default();
-        assert_eq!(counts.kinds(), "");
-        let kind = Kind {
-            reason: "bcpack_missing_tables",
-            format: "bcpack",
-            mode: 7,
-        };
-        counts.note_kind(kind, 65536);
-        counts.note_kind(kind, 4096);
+        let mut requests = DStorageFailedRequests::default();
+        assert_eq!(requests.status_text(), "");
+        requests.note("bcpack_missing_tables", "bcpack", 7, 65536);
+        requests.note("bcpack_missing_tables", "bcpack", 7, 4096);
         assert_eq!(
-            counts.kinds(),
+            requests.status_text(),
             " failed_requests=[bcpack_missing_tables format=bcpack mode=7 size=4096..65536 x2]"
         );
     }
 
     #[test]
+    fn a_difference_names_only_what_failed_since() {
+        let mut requests = DStorageFailedRequests::default();
+        requests.note("src_eof", "none", 0, 100);
+        requests.note("dst_unpinned", "none", 0, 200);
+        let before = requests.clone();
+        assert_eq!(requests.since(&before), DStorageFailedRequests::default());
+
+        requests.note("dst_unpinned", "none", 0, 300);
+        assert_eq!(
+            requests.since(&before).status_text(),
+            " failed_requests=[dst_unpinned format=none mode=0 size=200..300 x1]"
+        );
+        assert_eq!(before.since(&requests), DStorageFailedRequests::default());
+    }
+
+    #[test]
+    fn a_snapshot_keeps_its_failures_and_the_test_reset_clears_the_count() {
+        use super::super::{
+            dstorage_telemetry_snapshot, format_dstorage_telemetry_summary,
+            lock_and_reset_telemetry_for_test,
+        };
+
+        // Looked up by a reason of this test's own: other tests may fail requests meanwhile.
+        let holds = |requests: &DStorageFailedRequests| {
+            requests
+                .by_kind
+                .keys()
+                .any(|kind| kind.reason == "snapshot_test")
+        };
+        let lock = lock_and_reset_telemetry_for_test();
+        count_request("snapshot_test", "none", 0, 8);
+        let snapshot = dstorage_telemetry_snapshot();
+        drop(lock);
+
+        let _lock = lock_and_reset_telemetry_for_test();
+        assert!(!holds(&dstorage_telemetry_snapshot().failed_requests));
+        assert!(holds(&snapshot.failed_requests));
+        assert!(format_dstorage_telemetry_summary(&snapshot).contains("snapshot_test"));
+    }
+
+    #[test]
     fn only_in_place_writes_can_leave_part_of_a_destination() {
+        // (step, destination is pages, source goes to scratch, reads past the end)
+        for (case, expected) in [
+            (("bcpack_missing_tables", false, true, false), "nothing"),
+            (
+                ("zlib_decompress_failed", false, true, false),
+                "possibly_part",
+            ),
+            (("zlib_decompress_failed", true, true, false), "nothing"),
+            // A plain file read: a short or failing read can leave part, a refused one none.
+            (("src_eof", false, false, false), "possibly_part"),
+            (("src_eof", false, false, true), "nothing"),
+            (("src_read_failed", false, false, false), "possibly_part"),
+            (("src_eof", true, false, false), "nothing"),
+            // zlib and BCPack read the source aside first.
+            (("src_eof", false, true, false), "nothing"),
+            (("src_read_failed", false, true, false), "nothing"),
+            // Every page is resolved before the first is copied.
+            (("src_invalid_pfn", false, false, false), "nothing"),
+            (("src_invalid_pfn", false, true, false), "nothing"),
+            (("dst_unpinned", false, false, false), "nothing"),
+        ] {
+            let (step, pages, scratch, past_end) = case;
+            assert_eq!(
+                written(step, pages, scratch, past_end),
+                expected,
+                "{case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn describing_a_destination_takes_no_pin() {
+        use std::sync::Arc;
+
+        use nyxia_os::{default_clock, default_memory};
+        use nyxia_vfs::LooseDirVfs;
+
+        use crate::kernel::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE};
+
+        let dir = std::env::temp_dir().join(format!("nyxia-describe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vfs = Arc::new(LooseDirVfs::open(&dir).unwrap());
+        let ctx = KernelContext::new(vfs, default_memory().into(), default_clock().into());
+        let _guard = KernelContext::enter(&ctx);
+        let (read_write, read_only) = (0x04, 0x02);
+        let base = ctx.virtual_alloc(0, 8192, MEM_RESERVE | MEM_COMMIT, read_write);
+        assert_ne!(base, 0);
+        let second = base + 4096;
         assert_eq!(
-            written("bcpack_missing_tables", false, false, false),
-            "nothing"
+            ctx.virtual_alloc(second, 4096, MEM_COMMIT, read_only),
+            second
         );
-        assert_eq!(
-            written("zlib_decompress_failed", false, false, true),
-            "possibly_part"
-        );
-        assert_eq!(
-            written("zlib_decompress_failed", true, false, true),
-            "nothing"
-        );
-        assert_eq!(written("src_eof", false, false, false), "possibly_part");
-        assert_eq!(written("src_eof", false, false, true), "nothing");
-        assert_eq!(written("dst_unpinned", false, false, false), "nothing");
+
+        let before = ctx.virtual_pins_taken();
+        assert!(describe_virtual(base, 4096).starts_with("virtual(writable=true "));
+        assert!(describe_virtual(base, 8192).starts_with("virtual(writable=false "));
+        assert!(describe_virtual(base, 0).starts_with("virtual(writable=false "));
+        assert_eq!(ctx.virtual_pins_taken(), before, "a pin was taken");
+        // The query and the pin give the same answers.
+        for (addr, len) in [
+            (base, 4096),
+            (base, 8192),
+            (second, 4096),
+            (base, 3 * 4096),
+            (0, 1),
+        ] {
+            let query = ctx.is_virtual_range_writable(addr, len);
+            assert_eq!(query, ctx.pin_virtual_range_writable(addr, len).is_some());
+        }
+        assert!(ctx.virtual_free(base, 0, MEM_RELEASE));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

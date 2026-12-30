@@ -16,11 +16,42 @@ use super::helpers::{
     win32_to_memory_protection,
 };
 use super::ledger::GuestCharge;
-use super::state::{PinnedRange, VirtualAllocationInfo, VirtualRangePin};
+use super::state::{PinnedRange, VirtualAllocationInfo, VirtualMemoryState, VirtualRangePin};
 use super::types::{
     ExternalGpuHeapBacking, GUEST_VA_LIMIT_40BIT, GuestGpuHeapAllocator, HostBackingKind,
     VirtualAllocationOrigin,
 };
+
+/// Whether every page of `[addr, end)` is committed and CPU-readable, or CPU-writable if
+/// `writable`, in allocations that are not placeholders.
+fn range_allows(state: &VirtualMemoryState, addr: usize, end: usize, writable: bool) -> bool {
+    let mut cursor = addr;
+    while cursor < end {
+        let Some(alloc) = state.find_containing(cursor, 1) else {
+            return false;
+        };
+        if alloc.is_placeholder {
+            return false;
+        }
+        let base = alloc.region.base();
+        let Some(alloc_end) = base.checked_add(alloc.region.size()) else {
+            return false;
+        };
+        let chunk_end = end.min(alloc_end);
+        let first_page = (cursor - base) / alloc.page_size;
+        let last_page = (chunk_end - base).div_ceil(alloc.page_size);
+        let valid = if writable {
+            alloc.is_range_committed_and_writable(first_page..last_page)
+        } else {
+            alloc.is_range_committed_and_readable(first_page..last_page)
+        };
+        if !valid || chunk_end <= cursor {
+            return false;
+        }
+        cursor = chunk_end;
+    }
+    true
+}
 
 impl KernelContext {
     /// Install an optional external GPU-coherent heap allocator (for example, ReBAR slabs)
@@ -633,6 +664,30 @@ impl KernelContext {
         self.pin_virtual_range_inner(addr, size, true, false)
     }
 
+    /// Whether [`Self::pin_virtual_range_writable`] would succeed now. Takes no pin and changes
+    /// nothing, so no guest `VirtualFree` or `VirtualProtect` can fail because of the question.
+    #[must_use]
+    pub fn is_virtual_range_writable(&self, addr: usize, size: usize) -> bool {
+        let Some(end) = addr.checked_add(size).filter(|_| addr != 0 && size != 0) else {
+            return false;
+        };
+        let guard = self
+            .virtual_memory
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        range_allows(&guard, addr, end, true)
+    }
+
+    /// Pins handed out so far, so that a test can tell whether a call took one.
+    #[cfg(test)]
+    pub(crate) fn virtual_pins_taken(&self) -> u64 {
+        let guard = self
+            .virtual_memory
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.next_pin_id
+    }
+
     fn pin_virtual_range_inner(
         &self,
         addr: usize,
@@ -648,29 +703,8 @@ impl KernelContext {
             .virtual_memory
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        let mut cursor = addr;
-        while cursor < end {
-            let alloc = guard.find_containing(cursor, 1)?;
-            if alloc.is_placeholder {
-                return None;
-            }
-            let base = alloc.region.base();
-            let alloc_end = base.checked_add(alloc.region.size())?;
-            let chunk_end = end.min(alloc_end);
-            let first_page = (cursor - base) / alloc.page_size;
-            let last_page = (chunk_end - base).div_ceil(alloc.page_size);
-            let valid = if writable {
-                alloc.is_range_committed_and_writable(first_page..last_page)
-            } else {
-                alloc.is_range_committed_and_readable(first_page..last_page)
-            };
-            if !valid {
-                return None;
-            }
-            if chunk_end <= cursor {
-                return None;
-            }
-            cursor = chunk_end;
+        if !range_allows(&guard, addr, end, writable) {
+            return None;
         }
         guard.next_pin_id = guard.next_pin_id.wrapping_add(1);
         if guard.next_pin_id == 0 {

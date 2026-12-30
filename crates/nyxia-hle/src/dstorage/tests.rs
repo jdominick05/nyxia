@@ -413,6 +413,7 @@ pub(crate) fn lock_and_reset_telemetry_for_test() -> std::sync::MutexGuard<'stat
     // interleave with tests asserting exact global HLE trace ring contents, and so global
     // DirectStorage telemetry deltas are serialized cleanly across parallel tests.
     let guard = crate::trace::lock_trace_for_test();
+    super::failures::reset_for_test();
     TELEMETRY_STATUS_ENQUEUED.store(0, Ordering::Relaxed);
     TELEMETRY_STATUS_COMPLETED_OK.store(0, Ordering::Relaxed);
     TELEMETRY_STATUS_COMPLETED_ERR.store(0, Ordering::Relaxed);

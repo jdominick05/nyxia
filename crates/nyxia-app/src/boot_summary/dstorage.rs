@@ -136,6 +136,7 @@ pub(crate) fn dstorage_telemetry_delta(
         status_completed_err: after
             .status_completed_err
             .saturating_sub(before.status_completed_err),
+        failed_requests: after.failed_requests.since(&before.failed_requests),
         event_enqueued: after.event_enqueued.saturating_sub(before.event_enqueued),
         event_signaled: after.event_signaled.saturating_sub(before.event_signaled),
         event_failed: after.event_failed.saturating_sub(before.event_failed),
