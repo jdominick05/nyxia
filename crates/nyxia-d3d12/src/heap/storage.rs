@@ -552,7 +552,41 @@ impl HeapEntry {
         let old = *target;
         *target = new_slot;
         self.track_texture_view_slot_change(slot, old, new_slot);
+        if matches!(new_slot, CpuDescriptorSlot::Empty) {
+            self.mark_slot_empty(slot);
+        } else {
+            self.mark_slot_written(slot);
+        }
         true
+    }
+
+    /// Lock-free written-slot tracker for host-backed descriptor heaps (`None` for CPU-only
+    /// heaps without a host descriptor heap).
+    #[inline]
+    pub(crate) fn written_slots(&self) -> Option<&crate::heap::WrittenSlotTracker> {
+        self.host_heap
+            .as_deref()
+            .map(|h| h.written_slots(self.desc.num_descriptors))
+    }
+
+    /// Mark `slot` as proven written to the host and non-`Empty`.
+    ///
+    /// Caller must hold `self.slots` (read or write lock).
+    #[inline]
+    pub(crate) fn mark_slot_written(&self, slot: u32) {
+        if let Some(tracker) = self.written_slots() {
+            tracker.mark_written_slot(slot);
+        }
+    }
+
+    /// Mark `slot` as unwritten (`CpuDescriptorSlot::Empty`).
+    ///
+    /// Caller must hold `self.slots.write()`.
+    #[inline]
+    pub(crate) fn mark_slot_empty(&self, slot: u32) {
+        if let Some(tracker) = self.written_slots() {
+            tracker.mark_empty_slot(slot);
+        }
     }
 
     /// Convenience helper for tests inserting descriptors directly into a [`HeapEntry`] while
@@ -565,6 +599,15 @@ impl HeapEntry {
 
     /// Record or clear subresource metadata for a UAV descriptor slot.
     pub fn set_uav_subresource(&self, slot: u32, sub: Option<UavTextureSubresource>) {
+        if sub.is_none()
+            && self
+                .uav_subresources
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_empty()
+        {
+            return;
+        }
         let mut map = self
             .uav_subresources
             .write()
@@ -630,6 +673,15 @@ impl HeapEntry {
 
     /// Record or clear sparse buffer-view metadata for a `CBV_SRV_UAV` descriptor slot (`#1066`).
     pub fn set_buffer_view_meta(&self, slot: u32, meta: Option<BufferViewMeta>) {
+        if meta.is_none()
+            && self
+                .buffer_view_meta
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_empty()
+        {
+            return;
+        }
         let mut map = self
             .buffer_view_meta
             .write()

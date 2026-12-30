@@ -244,6 +244,29 @@ fn descriptor_scans_are_reported_for_the_frame_they_ran_in() {
 }
 
 #[test]
+fn descriptor_write_and_copy_counters_appear_in_slow_frames_even_without_scans() {
+    let _on = enabled_session(false);
+    let mut session = Session::new();
+    close(&mut session);
+    add_descriptor_token_exclusive_lock();
+    add_descriptor_token_exclusive_lock();
+    add_descriptor_token_shared_hits(11);
+    add_descriptor_copy(24, 3);
+    pause();
+    let frame = close(&mut session).expect("slow");
+    let d = frame.descriptors;
+    assert!(d.token_exclusive_locks >= 2, "{d:?}");
+    assert!(d.token_shared_hits >= 11, "{d:?}");
+    assert!(d.copied_slots >= 24, "{d:?}");
+    assert!(d.copied_runs >= 3, "{d:?}");
+    let line = format_slow_frame(&frame);
+    assert!(line.contains(" desc_token_exclusive_locks="), "{line}");
+    assert!(line.contains(" desc_token_shared_hits="), "{line}");
+    assert!(line.contains(" desc_copied_slots="), "{line}");
+    assert!(line.contains(" desc_copied_runs="), "{line}");
+}
+
+#[test]
 fn guest_waits_on_fence_events_are_gpu_waits() {
     let _on = enabled_session(false);
     let mut session = Session::new();

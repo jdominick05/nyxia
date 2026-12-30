@@ -501,7 +501,7 @@ fn shadow_arena_all_readers_root_va_table_and_replay_redirection() {
         let mut rec = cl.state.recording.lock().unwrap();
         rec.compute_pso_uses_guarded_mutating_psb_bitcast = false;
         rec.compute_pso_mutating_root_param_mask = 0;
-        rec.compute_root.dirty = false;
+        rec.compute_root.clear_dirty();
         rec.last_shadow_generation = 0; // force stale generation detection
     }
     test_host.root_descriptor_calls.lock().unwrap().clear();
@@ -2579,7 +2579,7 @@ fn compute_segment_split_restores_heaps_pso_roots_va_table_and_bvh_telemetry() {
     {
         let mut rec = cl.state.recording.lock().unwrap();
         rec.compute_root.descriptors.remove(&1);
-        rec.compute_root.dirty = true;
+        rec.compute_root.mark_all_dirty();
         rec.compute_pso_mutating_va_translated = false;
     }
 
@@ -2836,7 +2836,7 @@ fn replay_equivalence_preserves_split_compute_segments_and_shadow_safe_va_table(
     {
         let mut rec = cl.state.recording.lock().unwrap();
         rec.compute_root.descriptors.remove(&1);
-        rec.compute_root.dirty = true;
+        rec.compute_root.mark_all_dirty();
         rec.compute_pso_mutating_va_translated = false;
     }
     unsafe {
@@ -11692,11 +11692,12 @@ fn shadow_arena_1084_submit_drains_prior_ticket_before_write_descriptors_and_ski
             currently_shadow: false,
         }),
     );
+    // As it comes out of a view token: the submit finds its buffer by the address.
     heap.set_buffer_view_meta(
         1,
         Some(BufferViewMeta {
-            slab_id: Some(slab_buf),
-            slab_offset: 4096,
+            slab_id: None,
+            slab_offset: 0,
             size: 4096,
             stride: 0,
             format: None,
@@ -16875,4 +16876,75 @@ fn a_replayed_root_view_keeps_the_recorded_size_under_the_shadow_arena() {
             });
         assert_eq!(replayed, Some(replayed_size), "{mode:?}");
     }
+}
+
+#[test]
+fn a_view_synced_while_the_submit_waits_for_the_slots_gets_its_buffer() {
+    use crate::cmdlist::shadow_arena::{SubmitHeapReconcileOutcome, reconcile_heaps_for_submit};
+    use crate::heap::BufferViewMeta;
+    use gantry_host_api::descriptor::BufferView;
+    use std::time::{Duration, Instant};
+
+    let host: Arc<dyn HostGpu> = Arc::new(ShadowOrderSpyHost::new());
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let handle_reaper = Arc::new(crate::host_handle::DeferredHostHandleReaper::new_detached());
+    let sa = Arc::new(ShadowArenaOwner::new(
+        Arc::clone(&host),
+        Arc::clone(&buffer_addrs),
+        Arc::new(DeferredBufferReaper::new_detached()),
+    ));
+    let slab_buf = make_slab_buf(&*host, 32 * 1024);
+    let slab_bda = host.buffer_address(slab_buf).unwrap();
+    let slab_va = 0x7_6200_0000u64;
+    buffer_addrs.insert_uma_slab(slab_va, 32 * 1024, slab_buf);
+    sa.ensure_shadow(slab_buf).expect("shadow");
+    sa.record_gpu_written_range(slab_buf, 4096, 4096);
+
+    let (_, heap) = make_test_sv_heap(&host, &handle_reaper, 2);
+    {
+        let mut slots = heap.slots.write().unwrap();
+        for (slot, offset) in [(0, 0), (1, 4096)] {
+            slots[slot] = CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(
+                slab_bda + offset,
+                4096,
+            )));
+        }
+    }
+    let from_token = |offset: u64| BufferViewMeta {
+        slab_id: None,
+        slab_offset: 0,
+        size: 4096,
+        stride: 0,
+        format: None,
+        is_uav: false,
+        is_rtas: false,
+        guest_va: slab_va + offset,
+        guest_host_bda: slab_bda + offset,
+        currently_shadow: false,
+    };
+    heap.set_buffer_view_meta(0, Some(from_token(0)));
+    let filled = |slot: u32| {
+        heap.get_buffer_view_meta(slot)
+            .is_some_and(|meta| meta.slab_id == Some(slab_buf))
+    };
+
+    std::thread::scope(|scope| {
+        // The submit cannot take its snapshot while the slots are held.
+        let slots = heap.slots.write().unwrap();
+        let submit = scope.spawn(|| {
+            reconcile_heaps_for_submit(&*host, &[Arc::clone(&heap)], &sa, |_, _| {
+                panic!("no slot needs a gap copy")
+            })
+        });
+        // A pass that fills the buffers before the snapshot has run by now.
+        let waited = Instant::now();
+        while !filled(0) && waited.elapsed() < Duration::from_millis(300) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        heap.set_buffer_view_meta(1, Some(from_token(4096)));
+        drop(slots);
+        assert_eq!(submit.join().unwrap(), SubmitHeapReconcileOutcome::Ok);
+    });
+    assert!(filled(0));
+    assert!(filled(1), "the view synced late was skipped");
 }

@@ -668,8 +668,9 @@ fn xbox_desc_token_roundtrip_dedup_and_corruption_rejected() {
 
     let reg_a = DescriptorRegistry::new();
     let reg_b = DescriptorRegistry::new();
-    let cbv1 = Descriptor::Buffer(BufferView::raw(0x1000, 256));
-    let cbv2 = Descriptor::Buffer(BufferView::raw(0x2000, 512));
+    // Views of textures: buffer views name no table entry.
+    let cbv1 = Descriptor::Texture(TextureViewId::new(1, 1));
+    let cbv2 = Descriptor::Texture(TextureViewId::new(2, 1));
     let uav_a = Some(UavTextureSubresource {
         base_mip: 1,
         base_layer: 2,

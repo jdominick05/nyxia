@@ -832,6 +832,14 @@ pub struct DescriptorScans {
     pub off_submit_slots: u64,
     /// Time those syncs took, scan included.
     pub off_submit_ms: f64,
+    /// Exclusive write locks taken on the Xbox descriptor token table.
+    pub token_exclusive_locks: u64,
+    /// Descriptor token lookups satisfied under the shared read lock.
+    pub token_shared_hits: u64,
+    /// Descriptor slots copied by `CopyDescriptors*`.
+    pub copied_slots: u64,
+    /// Contiguous destination runs committed by `CopyDescriptors*`.
+    pub copied_runs: u64,
 }
 
 /// What one sync spent after its scan.
@@ -932,6 +940,10 @@ fn descriptor_scans(
         off_submit_syncs,
         off_submit_slots,
         off_submit_ns,
+        token_exclusive_locks,
+        token_shared_hits,
+        copied_slots,
+        copied_runs,
     ] = std::array::from_fn(|i| now[i].saturating_sub(seen[i]));
     let measured_ms = if cycles == 0 {
         0.0
@@ -956,6 +968,10 @@ fn descriptor_scans(
         off_submit_syncs,
         off_submit_slots,
         off_submit_ms: off_submit_ns as f64 / 1e6,
+        token_exclusive_locks,
+        token_shared_hits,
+        copied_slots,
+        copied_runs,
     }
 }
 
@@ -1095,6 +1111,33 @@ pub(crate) fn add_descriptor_slot_results(mirrored: u64, cleared: u64, left: u64
 /// Count blocks of descriptor slots that had changed.
 pub(crate) fn add_descriptor_changed_blocks(blocks: u64) {
     add_descriptor_entries([(totals::desc::CHANGED_BLOCKS, blocks)]);
+}
+
+/// Count one exclusive write lock taken on the descriptor token table.
+#[inline]
+pub(crate) fn add_descriptor_token_exclusive_lock() {
+    if enabled() {
+        add_descriptor_entries([(totals::desc::TOKEN_EXCLUSIVE_LOCKS, 1)]);
+    }
+}
+
+/// Count descriptor token lookups satisfied under the shared read lock.
+#[inline]
+pub(crate) fn add_descriptor_token_shared_hits(hits: u64) {
+    if enabled() {
+        add_descriptor_entries([(totals::desc::TOKEN_SHARED_HITS, hits)]);
+    }
+}
+
+/// Count `CopyDescriptors*` copied slots and contiguous destination runs.
+#[inline]
+pub(crate) fn add_descriptor_copy(slots: u64, runs: u64) {
+    if enabled() {
+        add_descriptor_entries([
+            (totals::desc::COPIED_SLOTS, slots),
+            (totals::desc::COPIED_RUNS, runs),
+        ]);
+    }
 }
 
 fn upload_copies(
@@ -1579,6 +1622,19 @@ pub fn format_slow_frame(f: &SlowFrame) -> String {
             d.off_submit_syncs,
             d.off_submit_slots,
             d.off_submit_ms
+        );
+    }
+    let d = f.descriptors;
+    if d.token_exclusive_locks > 0
+        || d.token_shared_hits > 0
+        || d.copied_slots > 0
+        || d.copied_runs > 0
+    {
+        let _ = write!(
+            line,
+            " desc_token_exclusive_locks={} desc_token_shared_hits={} \
+             desc_copied_slots={} desc_copied_runs={}",
+            d.token_exclusive_locks, d.token_shared_hits, d.copied_slots, d.copied_runs
         );
     }
     if f.uploads.staged_bytes > 0 {

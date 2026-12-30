@@ -1,5 +1,7 @@
 //! `ID3D12DescriptorHeap` COM object and device CPU/GPU descriptor handle tables.
 
+mod address_index;
+mod batch;
 mod commit;
 mod descriptor_heap;
 mod encoding;
@@ -12,9 +14,16 @@ mod scan;
 mod storage;
 #[cfg(test)]
 mod sync_bench;
+mod token_room;
+mod view_token;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod write_perf_tests;
+mod written_slots;
+
+pub(crate) use batch::{XboxCopyTokenSlot, apply_slot_map_run, snapshot_slot_map_range};
 
 #[cfg(test)]
 pub(crate) use descriptor_heap::new_descriptor_heap;
@@ -50,3 +59,7 @@ pub(crate) use storage::{
 pub(crate) use storage::{
     record_test_alloc_event, take_test_alloc_events, try_alloc_descriptor_heap_storage_or_release,
 };
+#[cfg(test)]
+pub(crate) use view_token::is_token_word;
+pub(crate) use view_token::{fill_slabs, with_slab};
+pub(crate) use written_slots::WrittenSlotTracker;

@@ -1,3 +1,4 @@
+mod clear_state_tests;
 mod copy_clear_binding_tests;
 mod direct_mesh_tests;
 pub(crate) mod indirect_tests;
@@ -8,6 +9,7 @@ mod rebar_tests;
 mod root_bounds_tests;
 mod root_constant_tests;
 mod root_keep_tests;
+mod root_replay_tests;
 pub(crate) mod shadow_arena_tests;
 mod uma_release_tests;
 mod uma_sparse_tests;
@@ -1137,6 +1139,7 @@ struct ReplayTestHost {
     lifecycle_events: Mutex<Vec<&'static str>>,
     root_descriptor_calls: Mutex<Vec<RootDescriptor>>,
     root_constant_calls: Mutex<Vec<(u32, Vec<u32>)>>,
+    write_descriptor_calls: Mutex<Vec<(DescriptorHeapId, u32, Vec<Descriptor>)>>,
     captured_mesh_draws: Mutex<Vec<(CommandListId, DispatchArgs)>>,
     /// Refuse direct mesh draws as a device with lower group limits does.
     refuse_mesh_groups: AtomicBool,
@@ -1187,6 +1190,7 @@ impl ReplayTestHost {
             lifecycle_events: Mutex::new(Vec::new()),
             root_descriptor_calls: Mutex::new(Vec::new()),
             root_constant_calls: Mutex::new(Vec::new()),
+            write_descriptor_calls: Mutex::new(Vec::new()),
             captured_mesh_draws: Mutex::new(Vec::new()),
             refuse_mesh_groups: AtomicBool::new(false),
             features,
@@ -1356,7 +1360,12 @@ impl HostGpu for ReplayTestHost {
         first: u32,
         descriptors: &[Descriptor],
     ) -> GpuResult<()> {
-        self.inner.write_descriptors(heap, first, descriptors)
+        self.inner.write_descriptors(heap, first, descriptors)?;
+        self.write_descriptor_calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((heap, first, descriptors.to_vec()));
+        Ok(())
     }
     fn copy_descriptors(
         &self,
@@ -8362,13 +8371,20 @@ fn xbox_copymem_slot_62_validates_and_records_host_and_uma_copies() {
     );
     assert!(cl.state.snapshot_pending_uma_copies().is_empty());
 
-    // ClearState also clears pending UMA copies.
+    // ClearState resets only pipeline and binding state; already-recorded UMA copies stay queued
+    // until Reset so submission runs them as if ClearState had not been called.
     assert_eq!(
         unsafe { xbox_cmdlist_ext_slot_62(cl_ptr, 0x6000_0000, 0x6000_1000, 64, 0) },
         S_OK
     );
     assert_eq!(cl.state.snapshot_pending_uma_copies().len(), 1);
     unsafe { ((*cl.vtbl).clear_state)(cl_ptr, std::ptr::null_mut()) };
+    assert_eq!(cl.state.snapshot_pending_uma_copies().len(), 1);
+    assert_eq!(unsafe { ((*cl.vtbl).close)(cl_ptr) }, S_OK);
+    assert_eq!(
+        unsafe { ((*cl.vtbl).reset)(cl_ptr, std::ptr::null_mut(), std::ptr::null_mut()) },
+        S_OK
+    );
     assert!(cl.state.snapshot_pending_uma_copies().is_empty());
 
     // Privacy-safe trace formatters never include addresses.
@@ -8642,7 +8658,8 @@ fn cmdlist_queries_validate_bounds_types_and_record_pending_resolves() {
     );
     assert!(cl.state.snapshot_pending_query_resolves().is_empty());
 
-    // ClearState also clears pending query resolves.
+    // ClearState resets only pipeline and binding state; already-recorded query resolves stay
+    // queued until Reset so submission materializes them as if ClearState had not been called.
     unsafe {
         ((*cl.vtbl).resolve_query_data)(
             cl_ptr,
@@ -8656,6 +8673,12 @@ fn cmdlist_queries_validate_bounds_types_and_record_pending_resolves() {
     }
     assert_eq!(cl.state.snapshot_pending_query_resolves().len(), 1);
     unsafe { ((*cl.vtbl).clear_state)(cl_ptr, std::ptr::null_mut()) };
+    assert_eq!(cl.state.snapshot_pending_query_resolves().len(), 1);
+    assert_eq!(unsafe { ((*cl.vtbl).close)(cl_ptr) }, S_OK);
+    assert_eq!(
+        unsafe { ((*cl.vtbl).reset)(cl_ptr, std::ptr::null_mut(), std::ptr::null_mut()) },
+        S_OK
+    );
     assert!(cl.state.snapshot_pending_query_resolves().is_empty());
 }
 

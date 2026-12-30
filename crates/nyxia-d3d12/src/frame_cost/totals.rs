@@ -46,7 +46,7 @@ impl<T> Deref for CachePadded<T> {
     }
 }
 
-pub(super) const DESCRIPTOR_COUNT: usize = 18;
+pub(super) const DESCRIPTOR_COUNT: usize = 22;
 pub(super) const UPLOAD_COUNT: usize = 7;
 pub(super) const MISC_COUNT: usize = 4;
 
@@ -70,6 +70,10 @@ pub(super) mod desc {
     pub(in crate::frame_cost) const OFF_SUBMIT_SYNCS: usize = 15;
     pub(in crate::frame_cost) const OFF_SUBMIT_SLOTS: usize = 16;
     pub(in crate::frame_cost) const OFF_SUBMIT_NS: usize = 17;
+    pub(in crate::frame_cost) const TOKEN_EXCLUSIVE_LOCKS: usize = 18;
+    pub(in crate::frame_cost) const TOKEN_SHARED_HITS: usize = 19;
+    pub(in crate::frame_cost) const COPIED_SLOTS: usize = 20;
+    pub(in crate::frame_cost) const COPIED_RUNS: usize = 21;
 }
 
 /// Indices into [`ThreadTotals::uploads`] and [`TotalsSnapshot::uploads`].
