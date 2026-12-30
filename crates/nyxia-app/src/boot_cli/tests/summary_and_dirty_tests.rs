@@ -1393,6 +1393,22 @@ fn milestones_summary_from_snapshot_propagates_cold_compute_mode_gauge() {
 }
 
 #[test]
+fn milestones_summary_from_snapshot_propagates_ignored_command_list_calls() {
+    let snap = nyxia_d3d12::trace::GpuExecutionMilestonesSnapshot {
+        ia_vertex_buffer_unbind_unsupported: 1,
+        sparse_render_target_unsupported: 2,
+        copy_tiles_unsupported: 3,
+        discard_resource_unsupported: 4,
+        ..Default::default()
+    };
+    let summary = milestones_summary_from_snapshot(snap);
+    assert_eq!(summary.ia_vertex_buffer_unbind_unsupported, 1);
+    assert_eq!(summary.sparse_render_target_unsupported, 2);
+    assert_eq!(summary.copy_tiles_unsupported, 3);
+    assert_eq!(summary.discard_resource_unsupported, 4);
+}
+
+#[test]
 fn a_dstorage_difference_names_only_the_requests_that_failed_since() {
     use nyxia_hle::dstorage::{DStorageTelemetrySnapshot, format_dstorage_telemetry_summary};
 

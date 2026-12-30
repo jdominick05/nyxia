@@ -192,6 +192,10 @@ where
 pub enum CpuDescriptorSlot {
     /// Empty / unwritten slot.
     Empty,
+    /// Explicitly initialized null render-target view (`CreateRenderTargetView(NULL, desc, dest)`).
+    NullRtv,
+    /// Explicitly initialized null depth-stencil view (`CreateDepthStencilView(NULL, desc, dest)`).
+    NullDsv,
     /// Render target view.
     Rtv {
         /// Gantry texture view ID.

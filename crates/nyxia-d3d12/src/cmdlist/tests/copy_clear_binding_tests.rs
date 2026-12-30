@@ -20,8 +20,8 @@ use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features};
 use gantry_host_api::mock::MockHost;
 use gantry_host_api::pipeline::{ComputePipelineDesc, GraphicsPipelineDesc, RootSignatureDesc};
 use gantry_host_api::resource::{
-    BufferDesc, Format, GpuAddress, MappedRange, MemoryClass, ResourceState, SubresourceRange,
-    TextureAspect, TextureDesc, TextureUsage, TextureViewDesc,
+    BufferDesc, BufferUsage, Format, GpuAddress, MappedRange, MemoryClass, ResourceState,
+    SubresourceRange, TextureAspect, TextureDesc, TextureUsage, TextureViewDesc,
 };
 use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
 use gantry_host_api::{
@@ -33,9 +33,10 @@ use super::super::copy::{
     cmd_clear_depth_stencil_view, cmd_clear_render_target_view, cmd_copy_resource,
     cmd_copy_texture_region, cmd_resolve_subresource,
 };
+use super::super::draws::{cmd_ia_set_vertex_buffers, cmd_om_set_render_targets};
 use super::super::{
-    BufferAddressRegistry, DescriptorRegistry, ID3D12GraphicsCommandList, cmd_close,
-    new_xbox_command_list,
+    BufferAddressRegistry, DescriptorRegistry, ID3D12GraphicsCommandList, ReplayOp, cmd_close,
+    new_command_list, new_xbox_command_list,
 };
 use crate::com::{
     ComPtr, IID_ID3D12COMMAND_ALLOCATOR, IID_ID3D12DESCRIPTOR_HEAP,
@@ -47,7 +48,7 @@ use crate::resource::{
     DirtyState, DualDepthUavRegistry, DualDepthUavState, ID3D12Resource, ResourceHandle,
     UploadTracker, new_resource_with_dual_depth_uav,
 };
-use crate::trace::{CopyPath, copy_path_counts};
+use crate::trace::{CopyPath, copy_path_counts, snapshot_thread_milestones};
 use crate::types::{
     D3D12_BOX, D3D12_CLEAR_FLAG_DEPTH, D3D12_CLEAR_FLAG_STENCIL, D3D12_COMMAND_LIST_TYPE_DIRECT,
     D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DEPTH_STENCIL_VIEW_DESC, D3D12_DESCRIPTOR_HEAP_DESC,
@@ -66,10 +67,11 @@ use crate::types::{
     D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN,
     D3D12_UAV_DIMENSION_TEXTURE1DARRAY, D3D12_UAV_DIMENSION_TEXTURE2D,
     D3D12_UAV_DIMENSION_TEXTURE2DARRAY, D3D12_UAV_DIMENSION_TEXTURE3D,
-    D3D12_UNORDERED_ACCESS_VIEW_DESC, DXGI_FORMAT, DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC7_UNORM,
-    DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
-    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32_FLOAT,
-    DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+    D3D12_UNORDERED_ACCESS_VIEW_DESC, D3D12_VERTEX_BUFFER_VIEW, DXGI_FORMAT, DXGI_FORMAT_BC1_UNORM,
+    DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT,
+    DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32_UINT,
+    DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_UNKNOWN,
+    DXGI_SAMPLE_DESC,
 };
 
 type CapturedPass = (Vec<ColorAttachment>, Option<DepthAttachment>, Option<Rect>);
@@ -2474,6 +2476,226 @@ fn clear_uav_full_covering_rects_use_zero_staging_fast_path_when_enabled() {
         for p in [cl, alloc, tex, heap] {
             com_release(p);
         }
+    }
+}
+
+#[test]
+fn om_set_render_targets_drops_trailing_null_slots_and_ignores_a_hole() {
+    let host = Arc::new(MockCaptureHost::new());
+    let dev = create_device(Arc::clone(&host) as Arc<dyn HostGpu>);
+    let (alloc, cl) = create_direct_cmdlist(&dev);
+    let target = || {
+        create_committed_texture(
+            &dev,
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            8,
+            8,
+            1,
+            1,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            1,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+        )
+    };
+    let rt0 = target();
+    let rt2 = target();
+    let rtv_heap = create_heap_com(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+        3,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+    );
+    let handles = [0, 1, 2].map(|slot| heap_cpu_at(rtv_heap, slot));
+    let rtv_desc = D3D12_RENDER_TARGET_VIEW_DESC {
+        format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        view_dimension: 4,
+        mip_slice: 0,
+        plane_slice: 0,
+    };
+    for (resource, handle) in [rt0, std::ptr::null_mut(), rt2].into_iter().zip(handles) {
+        unsafe {
+            ((*dev.vtbl).create_render_target_view)(dev.as_void_ptr(), resource, &rtv_desc, handle);
+        }
+    }
+    let cl_obj = unsafe { ID3D12GraphicsCommandList::from_raw(cl) }.unwrap();
+    let bound = || cl_obj.state.recording.lock().unwrap().bound_rtvs.len();
+
+    // [rt0, null]: the trailing null binds nothing.
+    unsafe { cmd_om_set_render_targets(cl, 2, handles.as_ptr(), 0, std::ptr::null()) };
+    assert_eq!(bound(), 1);
+
+    // [rt0, null, rt2]: the call is ignored and counted, and the list stays usable.
+    let before = snapshot_thread_milestones();
+    unsafe { cmd_om_set_render_targets(cl, 3, handles.as_ptr(), 0, std::ptr::null()) };
+    assert_eq!(bound(), 1);
+    let delta = snapshot_thread_milestones().saturating_sub(before);
+    assert_eq!(delta.sparse_render_target_unsupported, 1);
+    assert_eq!(unsafe { cmd_close(cl) }, S_OK);
+
+    unsafe {
+        for p in [cl, alloc, rtv_heap, rt2, rt0] {
+            com_release(p);
+        }
+    }
+}
+
+#[test]
+fn ia_set_vertex_buffers_null_and_zero_size_leave_bound_slots_and_count_them() {
+    let host = Arc::new(MockCaptureHost::new());
+    let host_dyn: Arc<dyn HostGpu> = host.clone();
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let vb_buf = host_dyn
+        .create_buffer(&BufferDesc::new(
+            256,
+            BufferUsage {
+                vertex: true,
+                ..BufferUsage::NONE
+            },
+        ))
+        .expect("vb buf");
+    let va = 0x4000_0000u64;
+    buffer_addrs.insert(va, 256, vb_buf);
+
+    let cl = new_command_list(
+        Arc::clone(&host_dyn),
+        Arc::new(DescriptorRegistry::default()),
+        Arc::clone(&buffer_addrs),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("direct cmdlist");
+    let cl_ptr = cl.as_void_ptr();
+
+    let v0 = D3D12_VERTEX_BUFFER_VIEW {
+        buffer_location: va,
+        size_in_bytes: 64,
+        stride_in_bytes: 16,
+    };
+    let v_zero = D3D12_VERTEX_BUFFER_VIEW {
+        buffer_location: 0,
+        size_in_bytes: 0,
+        stride_in_bytes: 0,
+    };
+    let v2 = D3D12_VERTEX_BUFFER_VIEW {
+        buffer_location: va + 128,
+        size_in_bytes: 64,
+        stride_in_bytes: 16,
+    };
+
+    // 1. Mixed [v0, zero, v2] binds slots 0 and 2. Slot 1 held nothing, so nothing is counted.
+    let before = snapshot_thread_milestones();
+    let mixed = [v0, v_zero, v2];
+    unsafe { cmd_ia_set_vertex_buffers(cl_ptr, 0, 3, mixed.as_ptr()) };
+    assert_eq!(
+        snapshot_thread_milestones()
+            .saturating_sub(before)
+            .ia_vertex_buffer_unbind_unsupported,
+        0
+    );
+    let vb_calls = host.vb_calls.lock().unwrap().clone();
+    assert_eq!(vb_calls.len(), 2);
+    assert_eq!(vb_calls[0].1, 0);
+    assert_eq!(vb_calls[0].2.len(), 1);
+    assert_eq!(vb_calls[1].1, 2);
+    assert_eq!(vb_calls[1].2.len(), 1);
+    {
+        let rec = cl.state.recording.lock().unwrap();
+        assert_eq!(rec.vertex_buffers.len(), 2);
+        assert!(rec.guest_vertex_buffers.contains_key(&0));
+        assert!(!rec.guest_vertex_buffers.contains_key(&1));
+        assert!(rec.guest_vertex_buffers.contains_key(&2));
+    }
+
+    // 2. A NULL `pViews` over bound slot 0 is counted, calls no host and changes nothing.
+    host.clear_logs();
+    let before_unbind = snapshot_thread_milestones();
+    unsafe { cmd_ia_set_vertex_buffers(cl_ptr, 0, 1, std::ptr::null()) };
+    // 3. A zero-size view over bound slot 2 is the same, whatever its address.
+    let zero_nonzero_addr = D3D12_VERTEX_BUFFER_VIEW {
+        buffer_location: va,
+        size_in_bytes: 0,
+        stride_in_bytes: 16,
+    };
+    unsafe { cmd_ia_set_vertex_buffers(cl_ptr, 2, 1, &zero_nonzero_addr) };
+    assert_eq!(
+        snapshot_thread_milestones()
+            .saturating_sub(before_unbind)
+            .ia_vertex_buffer_unbind_unsupported,
+        2
+    );
+    assert!(host.vb_calls.lock().unwrap().is_empty());
+    {
+        let rec = cl.state.recording.lock().unwrap();
+        assert_eq!(rec.vertex_buffers.len(), 2);
+        assert!(rec.guest_vertex_buffers.contains_key(&0));
+        assert!(rec.guest_vertex_buffers.contains_key(&2));
+    }
+
+    // 4. All-valid call emits a single host `set_vertex_buffers` call; overlapping rebind at slot 1
+    //    replaces slot 1 cleanly, and neither shorter call drops slot 2 from the replayed state.
+    host.clear_logs();
+    let pair = [v0, v2];
+    unsafe { cmd_ia_set_vertex_buffers(cl_ptr, 0, 2, pair.as_ptr()) };
+    assert_eq!(host.vb_calls.lock().unwrap().len(), 1);
+    assert_eq!(host.vb_calls.lock().unwrap()[0].2.len(), 2);
+    let v1_new = D3D12_VERTEX_BUFFER_VIEW {
+        buffer_location: va + 64,
+        size_in_bytes: 32,
+        stride_in_bytes: 8,
+    };
+    unsafe { cmd_ia_set_vertex_buffers(cl_ptr, 1, 1, &v1_new) };
+    {
+        let rec = cl.state.recording.lock().unwrap();
+        assert_eq!(rec.vertex_buffers.len(), 1);
+        assert_eq!(rec.vertex_buffers[0].0, 0);
+        assert_eq!(rec.vertex_buffers[0].1.len(), 3);
+        assert_eq!(rec.vertex_buffers[0].1[1].offset, 64);
+        assert_eq!(rec.vertex_buffers[0].1[1].stride, 8);
+    }
+
+    assert_eq!(unsafe { cmd_close(cl_ptr) }, S_OK);
+}
+
+#[test]
+fn copy_tiles_and_discard_resource_record_unsupported_counters_and_remain_noops() {
+    let host = Arc::new(MockCaptureHost::new());
+    let dev = create_device(Arc::clone(&host) as Arc<dyn HostGpu>);
+    let (alloc, cl) = create_direct_cmdlist(&dev);
+    let cl_vt = unsafe { &*(*(cl as *const ID3D12GraphicsCommandList)).vtbl };
+
+    let before = snapshot_thread_milestones();
+    let dummy_region = 0u64;
+    unsafe {
+        (cl_vt.copy_tiles)(
+            cl,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            0,
+            1,
+        );
+        (cl_vt.discard_resource)(cl, std::ptr::null_mut(), std::ptr::null());
+        (cl_vt.discard_resource)(
+            cl,
+            std::ptr::null_mut(),
+            &dummy_region as *const u64 as *const c_void,
+        );
+    }
+    let delta = snapshot_thread_milestones().saturating_sub(before);
+    assert_eq!(delta.copy_tiles_unsupported, 1);
+    assert_eq!(delta.discard_resource_unsupported, 2);
+    assert!(host.texture_copies.lock().unwrap().is_empty());
+    assert_eq!(unsafe { cmd_close(cl) }, S_OK);
+
+    let cl_obj = unsafe { ID3D12GraphicsCommandList::from_raw(cl) }.unwrap();
+    let (ops, _, _) = cl_obj.state.snapshot_for_frame_inspect();
+    assert!(!ops.iter().any(|op| matches!(op, ReplayOp::Draw(_))));
+
+    unsafe {
+        com_release(cl);
+        com_release(alloc);
     }
 }
 

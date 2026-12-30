@@ -297,6 +297,18 @@ pub(crate) struct BootGpuMilestonesSummary {
     /// lists are not covered: which of their slots takes the call is not identified.
     #[serde(default)]
     pub(crate) windows_execute_bundle_calls: u64,
+    /// `IASetVertexBuffers` calls that unbound a bound slot, which keeps its binding.
+    #[serde(default)]
+    pub(crate) ia_vertex_buffer_unbind_unsupported: u64,
+    /// `OMSetRenderTargets` calls ignored because a null slot comes before a bound one.
+    #[serde(default)]
+    pub(crate) sparse_render_target_unsupported: u64,
+    /// `CopyTiles` calls that did nothing.
+    #[serde(default)]
+    pub(crate) copy_tiles_unsupported: u64,
+    /// `DiscardResource` calls that did nothing.
+    #[serde(default)]
+    pub(crate) discard_resource_unsupported: u64,
     /// Total `CreatePipelineState` / graphics PSO stream rejections recorded (always-on).
     #[serde(default)]
     pub(crate) pso_stream_rejects: u64,

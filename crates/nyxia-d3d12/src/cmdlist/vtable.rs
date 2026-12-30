@@ -934,8 +934,10 @@ unsafe extern "win64" fn stub_copy_tiles(
     _tile_region_size: *const c_void,
     _buffer: *mut c_void,
     _buffer_start_offset_in_bytes: u64,
-    _flags: u32,
+    flags: u32,
 ) {
+    crate::trace::record_copy_tiles_unsupported();
+    crate::trace::trace_copy_tiles_unsupported(flags);
 }
 }
 
@@ -960,8 +962,10 @@ nyxia_guest_fn! {
 unsafe extern "win64" fn stub_discard_resource(
     _this: *mut c_void,
     _resource: *mut c_void,
-    _region: *const c_void,
+    region: *const c_void,
 ) {
+    crate::trace::record_discard_resource_unsupported();
+    crate::trace::trace_discard_resource_unsupported(!region.is_null());
 }
 }
 
