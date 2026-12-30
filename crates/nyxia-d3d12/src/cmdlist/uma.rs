@@ -17,6 +17,9 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use super::copy::align_up_u64;
 
+mod reach;
+pub(crate) use reach::committed_bytes;
+
 /// Entries with `size > BUFFER_ADDR_LARGE_THRESHOLD` are stored in a side list so giant UMA slabs
 /// (e.g. 4 GiB) never widen the `BTreeMap` predecessor search window for small buffers.
 const BUFFER_ADDR_LARGE_THRESHOLD: u64 = 16 * 1024 * 1024;
@@ -2321,6 +2324,7 @@ impl UmaAutoImporter {
                     });
                     self.buffer_addrs
                         .insert_uma_slab(clamped_start, clamped_size, buf_id);
+                    self.note_reach(buf_id, clamped_end);
                     crate::frame_inspect::register_buffer_if_enabled(&self.host, buf_id);
                     return Ok((clamped_start, clamped_size, buf_id));
                 }
@@ -2536,6 +2540,7 @@ impl UmaAutoImporter {
             state.no_import_fallback_count = cur_count.saturating_add(1);
         }
         self.buffer_addrs.insert_uma_slab(fb_start, fb_size, buf_id);
+        self.note_reach(buf_id, fb_start.saturating_add(fb_size));
         crate::trace::trace_uma_overlap_fallback(fb_size);
         Ok((fb_start, fb_size, buf_id))
     }
@@ -2763,9 +2768,29 @@ impl UmaAutoImporter {
             } else {
                 self.max_window
             };
-            let maybe_window = compute_uma_auto_import_window_with_cap(
+            let mut maybe_window = compute_uma_auto_import_window_with_cap(
                 target_va, min_span, span_base, span_size, align, window_cap,
             );
+            // Memory no placed buffer describes: nothing says how far a shader reads, so leave as
+            // much behind the address as one window holds.
+            if touches_physical
+                && let Some((start, size)) = maybe_window
+                && self
+                    .buffer_addrs
+                    .longest_placed_remaining(target_va)
+                    .is_none()
+                && let Some(further) = self.raw_window(
+                    query,
+                    target_va,
+                    min_span,
+                    span_base,
+                    align,
+                    window_cap,
+                    (start, size),
+                )
+            {
+                maybe_window = Some(further);
+            }
             let Some((win_start, win_size)) = maybe_window else {
                 if touches_physical {
                     return self.ensure_guest_va_sync_fallback(

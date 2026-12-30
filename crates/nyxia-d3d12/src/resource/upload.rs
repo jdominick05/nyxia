@@ -423,6 +423,32 @@ impl ActiveHostImportRegistry {
         ))
     }
 
+    /// Where the next live import above `address` starts.
+    pub(crate) fn next_start_above(&self, address: u64) -> Option<u64> {
+        let address = usize::try_from(address).ok()?;
+        let ranges = self.ranges.lock().unwrap_or_else(|p| p.into_inner());
+        ranges
+            .range((
+                std::ops::Bound::Excluded(address),
+                std::ops::Bound::Unbounded,
+            ))
+            .next()
+            .map(|(&start, _)| start as u64)
+    }
+
+    /// Bytes of `[start, end)` that live imports hold.
+    pub(crate) fn covered_bytes(&self, start: u64, end: u64) -> u64 {
+        let ranges = self.ranges.lock().unwrap_or_else(|p| p.into_inner());
+        ranges
+            .iter()
+            .map(|(&from, &to)| {
+                (to as u64)
+                    .min(end)
+                    .saturating_sub((from as u64).max(start))
+            })
+            .sum()
+    }
+
     /// Weak handle to the live imported guest byte counter for the memory ledger.
     pub(crate) fn guest_import_counter(&self) -> Weak<AtomicU64> {
         Arc::downgrade(&self.guest_bytes)

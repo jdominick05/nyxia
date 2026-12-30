@@ -887,11 +887,18 @@ fn record_root_descriptor(
         .buffer_addrs
         .resolve_placed_remaining_with_source(gpu_va);
     let placed_rem = placed_rem_src.map(|(r, _)| r);
-    let min_span = placed_rem.map_or(ROOT_DESC_MIN_SPAN, |r| ROOT_DESC_MIN_SPAN.min(r).max(1));
+    // A shader holds this one address and walks on from it with a limit of its own, so a placed
+    // buffer has to lie behind it to its end in one host buffer. The newest entry with a few bytes
+    // left may be a window that stops inside the buffer.
+    let whole_placed = obj.state.buffer_addrs.longest_placed_remaining(gpu_va);
+    let min_span = whole_placed.map_or(ROOT_DESC_MIN_SPAN, |r| r.max(1));
     let translated_covering = obj
         .state
         .buffer_addrs
         .resolve_host_address_covering_with_rebar_provenance(&*obj.state.host, gpu_va, min_span);
+    if let Some((buf_id, host_addr, rem, _, _)) = translated_covering {
+        crate::short_views::note(&obj.state, is_compute, buf_id, host_addr, rem, whole_placed);
+    }
     // In default `Off` mode, perform ZERO extra extent lookups or clamps on the bind path.
     let diag_mode = obj.state.rt_control.diag_psb_uma_mode();
     let fast_verified_extent = if diag_mode.uses_verified_extent()
@@ -966,10 +973,12 @@ fn record_root_descriptor(
         let (buf_id, host_addr, rem, is_uma_slab, is_rebar_coherent) = match fallback {
             Ok(res) => res,
             Err(reason) => {
+                crate::short_views::note_unresolved(is_compute, reason);
                 trace_va_translate_miss_with_span("SetRootDescriptor", reason, min_span);
                 return;
             }
         };
+        crate::short_views::note(&obj.state, is_compute, buf_id, host_addr, rem, whole_placed);
         let placed_rem_after_src = obj
             .state
             .buffer_addrs

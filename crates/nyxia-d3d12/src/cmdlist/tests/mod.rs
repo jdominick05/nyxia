@@ -10,6 +10,7 @@ mod root_constant_tests;
 mod root_keep_tests;
 pub(crate) mod shadow_arena_tests;
 mod uma_sparse_tests;
+mod uma_window_tests;
 mod xbox_slots_tests;
 
 use super::barriers::{
