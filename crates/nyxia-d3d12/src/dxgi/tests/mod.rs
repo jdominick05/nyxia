@@ -850,3 +850,15 @@ fn async_readback_ring_records_submit_time_on_harvested_frames() {
     assert!(harvested[1].presented_at >= harvested[0].presented_at);
     assert!(harvested[1].presented_at <= after);
 }
+
+#[test]
+fn frame_count_is_lock_free_while_sink_inner_is_held() {
+    let sink = FrameSink::new();
+    sink.publish(sample_frame(0, [1, 2, 3, 255]));
+    sink.advance_without_readback();
+
+    // Holding `sink.inner` simulates a long publish pixel-scan or frame clone on the present
+    // thread. `frame_count()` must return immediately without re-acquiring `sink.inner`.
+    let _held = sink.inner.lock().unwrap_or_else(|p| p.into_inner());
+    assert_eq!(sink.frame_count(), 2);
+}

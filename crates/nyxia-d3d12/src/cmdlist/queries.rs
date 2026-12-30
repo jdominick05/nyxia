@@ -16,7 +16,8 @@ use super::{ID3D12GraphicsCommandList, is_active_cmdlist};
 /// Deferred query resolution operation recorded via `ResolveQueryData`.
 ///
 /// Snapshotted on `ExecuteCommandLists` so closed command-list resubmission re-materializes
-/// query results, and cleared on `Reset`, `ClearState`, and `Drop`.
+/// query results, and cleared on `Reset` and `Drop` (`ClearState` keeps already-recorded query
+/// resolves).
 #[derive(Clone)]
 pub(crate) struct PendingQueryResolve {
     /// Public `D3D12_QUERY_TYPE` value validated against the query heap.

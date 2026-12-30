@@ -244,6 +244,29 @@ fn descriptor_scans_are_reported_for_the_frame_they_ran_in() {
 }
 
 #[test]
+fn descriptor_write_and_copy_counters_appear_in_slow_frames_even_without_scans() {
+    let _on = enabled_session(false);
+    let mut session = Session::new();
+    close(&mut session);
+    add_descriptor_token_exclusive_lock();
+    add_descriptor_token_exclusive_lock();
+    add_descriptor_token_shared_hits(11);
+    add_descriptor_copy(24, 3);
+    pause();
+    let frame = close(&mut session).expect("slow");
+    let d = frame.descriptors;
+    assert!(d.token_exclusive_locks >= 2, "{d:?}");
+    assert!(d.token_shared_hits >= 11, "{d:?}");
+    assert!(d.copied_slots >= 24, "{d:?}");
+    assert!(d.copied_runs >= 3, "{d:?}");
+    let line = format_slow_frame(&frame);
+    assert!(line.contains(" desc_token_exclusive_locks="), "{line}");
+    assert!(line.contains(" desc_token_shared_hits="), "{line}");
+    assert!(line.contains(" desc_copied_slots="), "{line}");
+    assert!(line.contains(" desc_copied_runs="), "{line}");
+}
+
+#[test]
 fn guest_waits_on_fence_events_are_gpu_waits() {
     let _on = enabled_session(false);
     let mut session = Session::new();
@@ -1294,6 +1317,66 @@ fn a_burst_of_submissions_keeps_a_bounded_number_of_marker_lists() {
     mock.complete_all_fences();
     assert_eq!(submit(1), 1);
     assert_eq!(timer.marker_state().0, gpu::MAX_MARKER_LISTS);
+    timer.destroy(&*host);
+}
+
+#[test]
+fn try_snapshot_read_only_never_submits_and_returns_none_when_session_locked() {
+    let _on = enabled_session(true);
+    configure(3_600_000, true);
+    let mock = Arc::new(TimestampTestHost::new(true, 1_000_000_000));
+    let host: Arc<dyn HostGpu> = Arc::clone(&mock) as Arc<dyn HostGpu>;
+    let timer = GpuTimer::new(&host);
+    let guest = host
+        .create_command_list(CommandListKind::Compute)
+        .expect("list");
+    timer.list_created(guest, CommandListKind::Compute);
+    let ids = [guest];
+    host.reset_command_list(guest).expect("reset");
+    host.begin_command_list(guest).expect("begin");
+    host.end_command_list(guest).expect("end");
+    timer
+        .submit(&*host, &SubmitDesc::new(&ids), "direct", |bracketed| {
+            host.submit(bracketed)
+        })
+        .expect("submit");
+
+    let submits_before = mock.submissions();
+    let signal_before = mock.signal_only_submits.load(Ordering::Relaxed);
+
+    // Read-only snapshot must not harvest GPU timestamps or emit signal-only submissions.
+    let ro = try_snapshot_read_only().expect("uncontended read-only snapshot");
+    assert!(ro.gpu_timing);
+    assert_eq!(
+        mock.submissions(),
+        submits_before,
+        "try_snapshot_read_only must not submit to the host queue"
+    );
+    assert_eq!(
+        mock.signal_only_submits.load(Ordering::Relaxed),
+        signal_before,
+        "try_snapshot_read_only must not emit a signal-only GPU timer submission"
+    );
+
+    // When `session()` is held (e.g. by `on_present`), `try_snapshot_read_only` must return None
+    // immediately instead of blocking.
+    {
+        let _held = lock(session());
+        assert!(
+            try_snapshot_read_only().is_none(),
+            "try_snapshot_read_only must return None when session lock is held"
+        );
+    }
+
+    // Contrast: full `snapshot()` DOES harvest and emit the signal-only submission, proving the
+    // setup above genuinely had unsignalled GPU timer work pending.
+    let _full = snapshot();
+    assert_eq!(
+        mock.signal_only_submits.load(Ordering::Relaxed),
+        signal_before + 1,
+        "full snapshot() is expected to signal pending GPU timer work"
+    );
+
     timer.destroy(&*host);
 }
 

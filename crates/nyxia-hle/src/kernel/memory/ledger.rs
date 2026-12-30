@@ -245,13 +245,46 @@ impl Drop for GuestCharge {
 }
 
 impl KernelContext {
-    /// This context's guest memory counters. Holds no reference back to the context.
+    /// This context's guest memory counters. Holds no reference back to the context and takes no
+    /// lock.
     #[must_use]
     pub fn guest_memory_ledger(&self) -> Arc<GuestMemoryLedger> {
-        let guard = self
+        Arc::clone(&self.guest_ledger)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use nyxia_os::{default_clock, default_memory};
+    use nyxia_vfs::LooseDirVfs;
+
+    use super::*;
+
+    #[test]
+    fn guest_memory_ledger_and_try_query_do_not_block_when_virtual_memory_write_locked() {
+        let dir = std::env::temp_dir().join(format!(
+            "nyxia-guest-ledger-lockfree-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let vfs = Arc::new(LooseDirVfs::open(&dir).expect("open temp vfs"));
+        let ctx = KernelContext::new(vfs, default_memory().into(), default_clock().into());
+        let expected = ctx.guest_memory_ledger();
+
+        // Hold `virtual_memory.write()` on this thread to simulate a concurrent OS VM syscall.
+        let _write_held = ctx
             .virtual_memory
-            .read()
+            .write()
             .unwrap_or_else(|e| e.into_inner());
-        Arc::clone(&guard.ledger)
+        assert!(Arc::ptr_eq(&ctx.guest_memory_ledger(), &expected));
+        assert_eq!(
+            ctx.try_query_virtual_allocation(0x1_0000),
+            Err(super::super::VirtualMemoryBusy)
+        );
+
+        drop(_write_held);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

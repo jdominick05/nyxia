@@ -25,8 +25,8 @@ pub use self::ledger::{
     GuestMemoryLedger, GuestMemoryLedgerSnapshot, detached_guest_memory_snapshot,
 };
 pub use self::pins::VirtualRangePin;
-pub use self::state::VirtualAllocationInfo;
 pub(super) use self::state::VirtualMemoryState;
+pub use self::state::{VirtualAllocationInfo, VirtualMemoryBusy};
 pub use self::types::{
     GUEST_VA_LIMIT_40BIT, GpuHeapAllocation, GuestGpuHeapAllocator, VirtualAllocationOrigin,
 };
