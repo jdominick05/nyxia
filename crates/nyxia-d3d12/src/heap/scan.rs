@@ -252,11 +252,15 @@ pub(super) fn scan_slots(
     let blocks_before = found.changed_blocks;
     let large = count >= PARALLEL_MIN_SLOTS;
     let workers = workers_for_slots(count, pool.max_workers());
+    let mut parallel_ok = false;
     let mut cpu_cycles = None;
-    if workers > 1 {
-        cpu_cycles = scan_parallel(pool, whole, workers, found);
+    if workers > 1
+        && let Some(cycles) = scan_parallel(pool, whole, workers, timed.is_some(), found)
+    {
+        parallel_ok = true;
+        cpu_cycles = cycles;
     }
-    if cpu_cycles.is_none() {
+    if !parallel_ok {
         let start = (timed.is_some() && large).then(frame_cost::thread_cycles);
         whole.scan(found);
         cpu_cycles = start.map(|start| frame_cost::thread_cycles().saturating_sub(start));
@@ -267,14 +271,16 @@ pub(super) fn scan_slots(
     }
 }
 
-/// Split `whole` into jobs for the pool. Returns the CPU cycles of all jobs, or `None`, with
-/// `found` untouched, when a job failed and the range has to be read again.
+/// Split `whole` into jobs for the pool. Returns `Some(cpu_cycles)` (with `Some(cycles)` when
+/// `timed` is `true` and `None` when accounting is off), or `None`, with `found` untouched, when a
+/// job failed and the range has to be read again.
 fn scan_parallel(
     pool: &UploadPreparePool,
     whole: Range,
     workers: usize,
+    timed: bool,
     found: &mut Found,
-) -> Option<u64> {
+) -> Option<Option<u64>> {
     let jobs: Vec<Range> = (0..whole.count.div_ceil(CHUNK_SLOTS))
         .map(|chunk| {
             let offset = chunk * CHUNK_SLOTS;
@@ -291,23 +297,26 @@ fn scan_parallel(
         jobs,
         workers,
         frame_cost::Category::Descriptors,
-        |job: &Range| {
-            let start = frame_cost::thread_cycles();
+        move |job: &Range| {
+            let start = timed.then(frame_cost::thread_cycles);
             let mut found = Found::default();
             job.scan(&mut found);
-            Some((found, frame_cost::thread_cycles().saturating_sub(start)))
+            let cycles = start.map(|s| frame_cost::thread_cycles().saturating_sub(s));
+            Some((found, cycles))
         },
         |_| None,
     );
-    let outcomes: Vec<(Found, u64)> = outcomes.into_iter().collect::<Option<_>>()?;
+    let outcomes: Vec<(Found, Option<u64>)> = outcomes.into_iter().collect::<Option<_>>()?;
     let mut cycles = 0u64;
     for (part, part_cycles) in outcomes {
         found.changed.extend(part.changed);
         found.cleared.extend(part.cleared);
         found.changed_blocks += part.changed_blocks;
-        cycles = cycles.saturating_add(part_cycles);
+        if let Some(part_cycles) = part_cycles {
+            cycles = cycles.saturating_add(part_cycles);
+        }
     }
-    Some(cycles)
+    Some(timed.then_some(cycles))
 }
 
 #[cfg(test)]
@@ -1136,5 +1145,40 @@ mod tests {
             }
         }
         measure("0.1pct_changed", &slots, &last_synced);
+    }
+
+    #[test]
+    fn parallel_scan_asks_the_cycle_clock_only_when_timed() {
+        let count = (CHUNK_SLOTS * 2) as usize;
+        let pool = UploadPreparePool::new(1);
+        let slots = zeroed(count);
+        let last_synced = vec![0u64; count];
+        let whole = Range {
+            slots: slots.as_ptr(),
+            base: 0,
+            count: count as u32,
+            last_synced: last_synced.as_ptr(),
+            last_synced_len: last_synced.len(),
+            clear_untracked_owned: false,
+        };
+
+        let mut found = Found::default();
+        let before = frame_cost::thread_cycle_calls();
+        let off = scan_parallel(&pool, whole, 1, false, &mut found);
+        assert_eq!(off, Some(None));
+        assert_eq!(
+            frame_cost::thread_cycle_calls() - before,
+            0,
+            "disabled parallel scan must not query thread cycles"
+        );
+
+        let before = frame_cost::thread_cycle_calls();
+        let on = scan_parallel(&pool, whole, 1, true, &mut found);
+        assert!(matches!(on, Some(Some(_))));
+        assert_eq!(
+            frame_cost::thread_cycle_calls() - before,
+            4,
+            "enabled parallel scan must query thread cycles for each chunk"
+        );
     }
 }

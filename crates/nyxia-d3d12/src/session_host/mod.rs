@@ -7,20 +7,23 @@
 //! objects that hold `Arc<SessionHostGpu>` references.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(doc)]
 use gantry_host_api::MappedRange;
 use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features};
 use gantry_host_api::{BufferId, CommandListId, FenceId, GpuError, GpuResult, HostGpu, HostToken};
+use rustc_hash::FxBuildHasher;
 
 mod counters;
 mod host_gpu_impl;
+mod revocable;
 #[cfg(test)]
 mod tests;
 
 use counters::ResourceTracker;
+use revocable::{CachePadded, HostLease, RevocableHost};
 
 use crate::frame_cost::{
     self, Breakdown,
@@ -80,19 +83,21 @@ struct ActiveMapping {
 ///   alive until `unmap_buffer` completes, preventing use-after-free across a
 ///   concurrent shutdown.
 pub struct SessionHostGpu {
-    revoked: AtomicBool,
-    inner: Mutex<Option<Arc<dyn HostGpu>>>,
+    host: RevocableHost,
     adapter_info: AdapterInfo,
     features: Features,
     cached_device_info: DeviceInfo,
     session_token: HostToken,
-    active_mappings: Mutex<HashMap<MappingKey, ActiveMapping>>,
-    resources: Mutex<ResourceTracker>,
+    active_mappings: Mutex<HashMap<MappingKey, ActiveMapping, FxBuildHasher>>,
+    resources: ResourceTracker,
+    /// Number of lists currently tracked in `submitted_lists`, letting
+    /// `begin_command_list` and `destroy_command_list` skip the mutex when empty.
+    submitted_list_count: AtomicUsize,
     /// Lists submitted since their last begin, to count the begins that may need a new pool.
-    submitted_lists: Mutex<HashSet<CommandListId>>,
+    submitted_lists: Mutex<HashSet<CommandListId, FxBuildHasher>>,
     pipeline_creations: Arc<AtomicU64>,
     in_flight_compiles: Arc<AtomicU64>,
-    refused_after_close: AtomicU64,
+    refused_after_close: CachePadded<AtomicU64>,
     /// Created on first use when GPU frame timing is on.
     gpu_timer: OnceLock<Arc<GpuTimer>>,
 }
@@ -107,18 +112,18 @@ impl SessionHostGpu {
         let cached_device_info = inner.device_info();
         let session_token = HostToken::new(NEXT_SESSION_HOST_TOKEN.fetch_add(1, Ordering::Relaxed));
         Self {
-            revoked: AtomicBool::new(false),
-            inner: Mutex::new(Some(inner)),
+            host: RevocableHost::new(inner),
             adapter_info,
             features,
             cached_device_info,
             session_token,
-            active_mappings: Mutex::new(HashMap::new()),
-            resources: Mutex::new(ResourceTracker::default()),
-            submitted_lists: Mutex::default(),
+            active_mappings: Mutex::new(HashMap::default()),
+            resources: ResourceTracker::default(),
+            submitted_list_count: AtomicUsize::new(0),
+            submitted_lists: Mutex::new(HashSet::default()),
             pipeline_creations: Arc::new(AtomicU64::new(0)),
             in_flight_compiles: Arc::new(AtomicU64::new(0)),
-            refused_after_close: AtomicU64::new(0),
+            refused_after_close: CachePadded::new(AtomicU64::new(0)),
             gpu_timer: OnceLock::new(),
         }
     }
@@ -152,49 +157,38 @@ impl SessionHostGpu {
     /// [`shutdown_quiesce`](Self::shutdown_quiesce).
     #[must_use]
     pub fn resource_stats(&self) -> SessionHostResourceStats {
-        self.resources
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .stats
+        self.resources.snapshot()
     }
 
-    fn gpu_timer(&self, inner: &Arc<dyn HostGpu>) -> Option<&Arc<GpuTimer>> {
+    fn gpu_timer(&self, inner: &HostLease<'_>) -> Option<&Arc<GpuTimer>> {
         frame_cost::gpu_timing_enabled()
-            .then(|| self.gpu_timer.get_or_init(|| GpuTimer::new(inner)))
+            .then(|| self.gpu_timer.get_or_init(|| GpuTimer::new(inner.as_arc())))
     }
 
     /// Run `record`, a copy, clear or barrier on `list`, through the GPU timer when the
     /// breakdown is on.
     fn gpu_command(
         &self,
-        inner: &Arc<dyn HostGpu>,
+        inner: &HostLease<'_>,
         list: CommandListId,
         kind: SpanKind,
         tag: &'static str,
         count: impl FnOnce(&mut GpuCounts),
         record: impl FnOnce() -> GpuResult<()>,
     ) -> GpuResult<()> {
-        match self.gpu_timer(inner) {
-            Some(timer) if frame_cost::gpu_breakdown() != Breakdown::Off => {
-                timer.command(&**inner, list, kind, tag, count, record)
-            }
-            _ => record(),
+        if frame_cost::gpu_breakdown() != Breakdown::Off
+            && let Some(timer) = self.gpu_timer(inner)
+        {
+            return timer.command(&**inner, list, kind, tag, count, record);
         }
-    }
-
-    fn track_resources<F>(&self, f: F)
-    where
-        F: FnOnce(&mut ResourceTracker),
-    {
-        let mut tracker = self.resources.lock().unwrap_or_else(|e| e.into_inner());
-        f(&mut tracker);
+        record()
     }
 
     /// Returns `true` after [`shutdown`](Self::shutdown) or
     /// [`shutdown_quiesce`](Self::shutdown_quiesce) has revoked the session.
     #[must_use]
     pub fn is_revoked(&self) -> bool {
-        self.revoked.load(Ordering::Acquire)
+        self.host.is_revoked()
     }
 
     /// Revoke future calls, attempt `wait_idle()` (ignoring errors), and drop
@@ -217,15 +211,7 @@ impl SessionHostGpu {
     /// Returns `true` on the first call that revoked the session, `false` on
     /// subsequent calls.
     pub fn shutdown_quiesce(&self, quiesce: bool) -> bool {
-        let taken = {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let inner = guard.take();
-            if inner.is_some() {
-                self.revoked.store(true, Ordering::Release);
-            }
-            inner
-        };
-        let Some(inner) = taken else {
+        let Some(inner) = self.host.revoke() else {
             return false;
         };
         if quiesce {
@@ -264,15 +250,7 @@ impl SessionHostGpu {
     /// Returns `true` on the first call that revoked the session, `false` on
     /// subsequent calls.
     pub fn shutdown_and_release_resources(&self, quiesce: bool) -> bool {
-        let taken = {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let inner = guard.take();
-            if inner.is_some() {
-                self.revoked.store(true, Ordering::Release);
-            }
-            inner
-        };
-        let Some(inner) = taken else {
+        let Some(inner) = self.host.revoke() else {
             return false;
         };
         if quiesce {
@@ -282,25 +260,17 @@ impl SessionHostGpu {
                 timer.destroy(&*inner);
             }
         }
-        let (graphics_pipelines, compute_pipelines, texture_views, textures) = {
-            let mut tracker = self.resources.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                std::mem::take(&mut tracker.graphics_pipelines),
-                std::mem::take(&mut tracker.compute_pipelines),
-                std::mem::take(&mut tracker.texture_views),
-                std::mem::take(&mut tracker.textures),
-            )
-        };
-        for pipeline in graphics_pipelines {
+        let released = self.resources.drain_for_release();
+        for pipeline in released.graphics_pipelines {
             inner.destroy_graphics_pipeline(pipeline);
         }
-        for pipeline in compute_pipelines {
+        for pipeline in released.compute_pipelines {
             inner.destroy_compute_pipeline(pipeline);
         }
-        for view in texture_views {
+        for view in released.texture_views {
             inner.destroy_texture_view(view);
         }
-        for texture in textures.into_keys() {
+        for texture in released.textures.into_keys() {
             inner.destroy_texture(texture);
         }
         drop(inner);
@@ -315,21 +285,43 @@ impl SessionHostGpu {
             .len()
     }
 
-    fn submitted_lists(&self) -> std::sync::MutexGuard<'_, HashSet<CommandListId>> {
-        self.submitted_lists
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-    }
-
-    fn inner_arc(&self) -> Option<Arc<dyn HostGpu>> {
-        if self.revoked.load(Ordering::Acquire) {
-            return None;
+    fn note_submitted_lists(&self, lists: &[CommandListId]) {
+        if lists.is_empty() {
+            return;
         }
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        let mut guard = self
+            .submitted_lists
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.extend(lists);
+        self.submitted_list_count
+            .store(guard.len(), Ordering::Release);
     }
 
-    fn require_inner(&self, call: &'static str) -> GpuResult<Arc<dyn HostGpu>> {
-        self.inner_arc().ok_or_else(|| {
+    fn remove_submitted_list(&self, list: CommandListId) -> bool {
+        if self.submitted_list_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let mut guard = self
+            .submitted_lists
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let removed = guard.remove(&list);
+        if removed {
+            self.submitted_list_count
+                .store(guard.len(), Ordering::Release);
+        }
+        removed
+    }
+
+    #[inline]
+    fn acquire_inner(&self) -> Option<HostLease<'_>> {
+        self.host.acquire()
+    }
+
+    #[inline]
+    fn require_inner(&self, call: &'static str) -> GpuResult<HostLease<'_>> {
+        self.acquire_inner().ok_or_else(|| {
             if let Some(line) = self.closed_call_line(call) {
                 eprintln!("{line}");
             }
@@ -342,6 +334,9 @@ impl SessionHostGpu {
     /// inner host returns itself never produces it. Printed in every run: without it a refusal
     /// reads like a lost GPU.
     fn closed_call_line(&self, call: &'static str) -> Option<String> {
+        if self.refused_after_close.load(Ordering::Relaxed) >= MAX_CLOSED_CALL_LINES {
+            return None;
+        }
         let refused = self.refused_after_close.fetch_add(1, Ordering::Relaxed) + 1;
         (refused <= MAX_CLOSED_CALL_LINES).then(|| {
             format!(
