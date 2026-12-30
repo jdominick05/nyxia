@@ -5,7 +5,8 @@ use super::*;
 use crate::cmdlist::draws::cmd_ia_set_index_buffer;
 use crate::cmdlist::xbox_slots::xbox_cmdlist_ext_slot_62 as copy_memory;
 use crate::exports::BackingAlias;
-use gantry_host_api::{BufferDesc, BufferUsage, MemoryClass};
+use crate::resource::DeviceTimeline;
+use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass};
 
 /// Attach the device's timeline to the list, which the harness makes without, and give back any
 /// epoch it holds. What it then holds is what the next call took.
