@@ -1586,7 +1586,7 @@ fn xbox_inline_upload_raw_va_compute_dispatch_guard_matrix() {
         ],
         static_samplers: Vec::new(),
     };
-    let rs_id = rs_meta.create_on_host(&*dyn_host).expect("root sig");
+    let rs_id = crate::root_sig_host::create_on_host(&rs_meta, &*dyn_host).expect("root sig");
     let rs_com = new_root_signature(
         Arc::clone(&dyn_host),
         rs_id,

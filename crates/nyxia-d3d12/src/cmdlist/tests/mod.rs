@@ -1,3 +1,4 @@
+mod copy_clear_binding_tests;
 mod direct_mesh_tests;
 pub(crate) mod indirect_tests;
 mod null_root_view_tests;
@@ -2047,7 +2048,8 @@ fn set_root_descriptor_table_coalesces_multi_range_graphics_and_compute() {
         }],
         static_samplers: Vec::new(),
     };
-    let rs_id = rs_meta.create_on_host(&*host_dyn).expect("create root sig");
+    let rs_id =
+        crate::root_sig_host::create_on_host(&rs_meta, &*host_dyn).expect("create root sig");
     let rs_obj = crate::root_sig::new_root_signature(
         Arc::clone(&host_dyn),
         rs_id,

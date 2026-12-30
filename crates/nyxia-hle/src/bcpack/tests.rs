@@ -1240,14 +1240,14 @@ fn bc1_missing_referenced_history_entry_and_nonzero_lane1_rejected_atomically() 
     );
     assert_eq!(dst, [0xAAu8; 8], "dst must remain untouched on error");
 
-    // Non-zero lane 1 rejected cleanly without mutating `dst`.
+    // An index reference before the chunk needs a table the caller has not given.
     let full = synthetic_bc1_tables(None);
-    let mut bad_lane1 = vec![vec![0u8]; 12];
-    bad_lane1[1][0] = 1;
-    let lanes_bad = DecodedLanes::new(bad_lane1).unwrap();
+    let mut unknown_index = vec![vec![0u8]; 12];
+    unknown_index[1][0] = 1;
+    let lanes_unknown = DecodedLanes::new(unknown_index).unwrap();
     assert_eq!(
-        reconstruct_bc1(&lanes_bad, &full, &mut dst),
-        Err(BcPackError::CorruptStream)
+        reconstruct_bc1(&lanes_unknown, &full, &mut dst),
+        Err(BcPackError::MissingTables)
     );
     assert_eq!(dst, [0xAAu8; 8]);
 
@@ -1266,6 +1266,104 @@ fn bc1_missing_referenced_history_entry_and_nonzero_lane1_rejected_atomically() 
         Bc1Tables::new([None; BC1_HISTORY_LEN], dup_quads),
         Err(BcPackError::CorruptStream)
     );
+}
+
+/// The selector of pixel `p` in an output block.
+fn selector_of(block: &[u8], p: usize) -> u8 {
+    (block[4 + p / 4] >> (2 * (p % 4))) & 3
+}
+
+#[test]
+fn bc1_index_reference_adds_positions_to_an_earlier_block() {
+    // With the XOR 0x5A quadrant table, symbol `s` stands for the selectors `s ^ 0x5A`.
+    let history = [None; BC1_HISTORY_LEN];
+    let quads: [u8; BC1_QUADRANT_TABLE_LEN] = std::array::from_fn(|i| (i as u8) ^ 0x5A);
+    let tables = Bc1Tables::new(history, quads).unwrap();
+    // Block 0: all selector 2 (position 1). Block 1: all selector 1 (position 3), one block back.
+    let mut lanes = vec![vec![0u8; 2]; 12];
+    lanes[1][1] = 1;
+    // D = (1 + unzigzag(1)) mod 256 = 0, so the endpoints of block 1 predict zero.
+    lanes[0][1] = 1;
+    for lane in &mut lanes[8..12] {
+        lane[0] = 0b1010_1010 ^ 0x5A;
+        lane[1] = 0b0101_0101 ^ 0x5A;
+    }
+    let mut dst = [0u8; 16];
+    reconstruct_bc1(&DecodedLanes::new(lanes).unwrap(), &tables, &mut dst).unwrap();
+    // Position 3 + 1 wraps to position 0, which is selector 0.
+    assert!((0..16).all(|p| selector_of(&dst[..8], p) == 2));
+    assert!((0..16).all(|p| selector_of(&dst[8..], p) == 0));
+}
+
+#[test]
+fn bc1_index_reference_before_the_chunk_reads_the_index_history() {
+    let history = [None; BC1_HISTORY_LEN];
+    let quads: [u8; BC1_QUADRANT_TABLE_LEN] = std::array::from_fn(|i| (i as u8) ^ 0x5A);
+    let mut index_history = [None; BC1_HISTORY_LEN];
+    // Virtual block -3: pixel `p` sits at position `p % 4`.
+    index_history[2] = Some((0..16).fold(0u32, |word, p| word | (p % 4) << (2 * p)));
+    let tables = Bc1Tables::new(history, quads)
+        .unwrap()
+        .with_index_history(index_history);
+    let mut lanes = vec![vec![0u8]; 12];
+    lanes[1][0] = 3;
+    // unzigzag(5) = -3, so D = 0.
+    lanes[0][0] = 5;
+    for lane in &mut lanes[8..12] {
+        lane[0] = 0x5A;
+    }
+    let mut dst = [0u8; 8];
+    reconstruct_bc1(&DecodedLanes::new(lanes).unwrap(), &tables, &mut dst).unwrap();
+    assert!((0..16).all(|p| selector_of(&dst, p) == [0, 2, 3, 1][p % 4]));
+
+    let blob = crate::bcpack::loader::encode_bc1_tables(&tables);
+    assert_eq!(crate::bcpack::loader::parse_bc1_tables(&blob), Ok(tables));
+}
+
+#[test]
+fn bc1_index_reference_to_a_block_that_used_one_itself() {
+    let quads: [u8; BC1_QUADRANT_TABLE_LEN] = std::array::from_fn(|i| (i as u8) ^ 0x5A);
+    let tables = Bc1Tables::new([None; BC1_HISTORY_LEN], quads).unwrap();
+    // Every block adds position 1 (selector 2); blocks 1 and 2 to the block before them.
+    let mut lanes = vec![vec![0u8; 3]; 12];
+    for block in 1..3 {
+        lanes[1][block] = 1;
+        lanes[0][block] = 1;
+    }
+    for lane in &mut lanes[8..12] {
+        lane.fill(0b1010_1010 ^ 0x5A);
+    }
+    let mut dst = [0u8; 24];
+    reconstruct_bc1(&DecodedLanes::new(lanes).unwrap(), &tables, &mut dst).unwrap();
+    // Positions 1, 2 and 3: the third block reads what the second became, not its residual.
+    for (block, selector) in [2, 3, 1].into_iter().enumerate() {
+        assert!(
+            (0..16).all(|p| selector_of(&dst[block * 8..], p) == selector),
+            "block {block}"
+        );
+    }
+}
+
+#[test]
+fn bc1_endpoint_and_index_references_may_name_different_blocks() {
+    let quads: [u8; BC1_QUADRANT_TABLE_LEN] = std::array::from_fn(|i| (i as u8) ^ 0x5A);
+    let tables = Bc1Tables::new([None; BC1_HISTORY_LEN], quads).unwrap();
+    let mut lanes = vec![vec![0u8; 3]; 12];
+    // Red of the first endpoint: 3 in block 0, 5 in block 1.
+    lanes[2][0] = 6;
+    lanes[2][1] = 10;
+    for lane in &mut lanes[8..12] {
+        lane[0] = 0b1010_1010 ^ 0x5A;
+        lane[1] = 0b1111_1111 ^ 0x5A;
+        lane[2] = 0x5A;
+    }
+    // Block 2: indices from one block back, endpoints from two (1 + unzigzag(2)).
+    lanes[1][2] = 1;
+    lanes[0][2] = 2;
+    let mut dst = [0u8; 24];
+    reconstruct_bc1(&DecodedLanes::new(lanes).unwrap(), &tables, &mut dst).unwrap();
+    assert_eq!(u16::from_le_bytes([dst[16], dst[17]]), 3 << 11);
+    assert!((0..16).all(|p| selector_of(&dst[16..], p) == 3));
 }
 
 // ---------------------------------------------------------------------------

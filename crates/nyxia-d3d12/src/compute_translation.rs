@@ -24,8 +24,13 @@ use crate::bytecode_intern::SharedBytecode;
 use crate::host_handle::{DeferredHostHandleReaper, OwnedRootSignature};
 use crate::mem_ledger::PendingBlobCharge;
 use crate::pipeline::{ComputeSpirvMeta, parse_compute_spirv_meta_with_roots};
-use crate::pipeline_usage::root_signature_content_digest;
+use crate::pipeline_usage::root_signature_content_digest_with_visibilities;
 use crate::root_sig::NyrsRootSignature;
+use crate::root_sig_host::{
+    RootSignatureVisibilities, STAGE_ROOT_OVERLAP_REFUSAL_ERROR,
+    create_augmented_on_host_with_visibilities, has_stage_disjoint_duplicate,
+    prepare_root_sig_for_stage,
+};
 use crate::shader::{InlineStaticSampler, ShaderCache, ShaderCompileOptions};
 use crate::spirv_module::SpirvModule;
 use crate::trace::{
@@ -51,10 +56,18 @@ pub(crate) fn raw_bytecode_digest(bytes: &[u8]) -> [u8; 32] {
     *blake3::hash(bytes).as_bytes()
 }
 
-/// Device-owned cache of augmented root signatures keyed by `(base layout encoding, inline
-/// samplers)`.
-pub(crate) type InlineSamplerRootSigCache =
-    Mutex<HashMap<(Vec<u8>, Vec<InlineStaticSampler>), Arc<OwnedRootSignature>>>;
+/// Device-owned cache of augmented root signatures keyed by `(base layout encoding, normalized
+/// visibilities when stage-disjoint duplicates exist, inline samplers)`.
+pub(crate) type InlineSamplerRootSigCache = Mutex<
+    HashMap<
+        (
+            Vec<u8>,
+            Option<RootSignatureVisibilities>,
+            Vec<InlineStaticSampler>,
+        ),
+        Arc<OwnedRootSignature>,
+    >,
+>;
 
 /// Resolve the base `RootSignatureId` or a cached augmented [`OwnedRootSignature`] when a compiled
 /// shader carries inline constant `SQ_IMG_SAMP` descriptors (or requires an appended private
@@ -65,6 +78,7 @@ pub(crate) fn get_or_create_augmented_root_signature_in(
     cache: &InlineSamplerRootSigCache,
     base_id: RootSignatureId,
     rs_meta: &NyrsRootSignature,
+    visibilities: Option<&RootSignatureVisibilities>,
     inline_samplers: &[InlineStaticSampler],
 ) -> GpuResult<(RootSignatureId, Option<Arc<OwnedRootSignature>>)> {
     get_or_create_augmented_root_signature_with_force_in(
@@ -73,6 +87,7 @@ pub(crate) fn get_or_create_augmented_root_signature_in(
         cache,
         base_id,
         rs_meta,
+        visibilities,
         inline_samplers,
         false,
     )
@@ -81,29 +96,46 @@ pub(crate) fn get_or_create_augmented_root_signature_in(
 /// Same as [`get_or_create_augmented_root_signature_in`], with `force_augment = true` when
 /// `rs_meta` has already been augmented (e.g. with the appended `#934` VA-table root parameter)
 /// and therefore differs from `base_id` even when `inline_samplers` is empty.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn get_or_create_augmented_root_signature_with_force_in(
     host: &Arc<dyn HostGpu>,
     reaper: &Arc<DeferredHostHandleReaper>,
     cache: &InlineSamplerRootSigCache,
     base_id: RootSignatureId,
     rs_meta: &NyrsRootSignature,
+    visibilities: Option<&RootSignatureVisibilities>,
     inline_samplers: &[InlineStaticSampler],
     force_augment: bool,
 ) -> GpuResult<(RootSignatureId, Option<Arc<OwnedRootSignature>>)> {
     if inline_samplers.is_empty() && !force_augment {
         return Ok((base_id, None));
     }
-    let key = (rs_meta.encode(), inline_samplers.to_vec());
+    let cache_vis = visibilities
+        .filter(|_| has_stage_disjoint_duplicate(rs_meta, visibilities))
+        .map(|vis| vis.normalized_for(rs_meta.parameters.len(), rs_meta.static_samplers.len()));
+    let key = (rs_meta.encode(), cache_vis, inline_samplers.to_vec());
     let mut cache = cache.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(owned) = cache.get(&key) {
         return Ok((owned.id(), Some(Arc::clone(owned))));
     }
-    let id = rs_meta.create_augmented_on_host(host.as_ref(), inline_samplers)?;
-    let content_digest = root_signature_content_digest(&key.0, inline_samplers);
-    let owned = Arc::new(
-        OwnedRootSignature::new(Arc::clone(host), id, Arc::clone(reaper))
-            .with_content_digest(content_digest),
+    let id = create_augmented_on_host_with_visibilities(
+        rs_meta,
+        visibilities,
+        host.as_ref(),
+        inline_samplers,
+    )?;
+    let content_digest = root_signature_content_digest_with_visibilities(
+        rs_meta,
+        &key.0,
+        inline_samplers,
+        visibilities,
     );
+    let mut owned = OwnedRootSignature::new(Arc::clone(host), id, Arc::clone(reaper))
+        .with_content_digest(content_digest);
+    if let Some(vis) = visibilities.filter(|v| v.has_stage_restriction()) {
+        owned = owned.with_visibilities(vis.clone());
+    }
+    let owned = Arc::new(owned);
     cache.insert(key, Arc::clone(&owned));
     Ok((id, Some(owned)))
 }
@@ -229,12 +261,31 @@ pub(crate) fn translate_compute(
         f32_denorm_mode,
         ..ShaderCompileOptions::default()
     };
+    let visibilities = base_owner.and_then(|owner| owner.visibilities());
+    let cs_rs_meta = match prepare_root_sig_for_stage(
+        &pending.raw_bytecode,
+        ShaderStage::Compute,
+        &pending.rs_meta,
+        visibilities,
+    ) {
+        Ok(rs) => rs,
+        Err(_) => {
+            emit_diag(
+                ordinal,
+                started,
+                false,
+                PsoFailureCategory::UnsupportedShader,
+                STAGE_ROOT_OVERLAP_REFUSAL_ERROR,
+            );
+            return Err(GpuError::InvalidArgument(STAGE_ROOT_OVERLAP_REFUSAL_ERROR));
+        }
+    };
     let compiled = match ctx
         .shader_cache
         .get_or_compile_with_root_options_and_budget(
             &pending.raw_bytecode,
             ShaderStage::Compute,
-            Some(&pending.rs_meta),
+            Some(cs_rs_meta.as_ref()),
             compile_options,
             max_spirv_words,
         ) {
@@ -333,6 +384,7 @@ pub(crate) fn translate_compute(
             &ctx.inline_sampler_root_sigs,
             base_root_signature,
             effective_rs_meta,
+            base_owner.and_then(|owner| owner.visibilities()),
             &compiled.inline_static_samplers,
             force_augment,
         ) {

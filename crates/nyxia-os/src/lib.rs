@@ -16,6 +16,7 @@ pub mod physical;
 pub mod stubs;
 pub mod surface;
 pub mod sync;
+pub mod system_memory;
 pub mod test_wait;
 pub mod thread;
 pub mod watch;
@@ -47,6 +48,7 @@ pub use sync::{
     AddressWaitTable, EventResetMode, HostEvent, HostMutex, HostSemaphore, MultiWaitResult,
     WaitResult, Waitable, wait_multiple,
 };
+pub use system_memory::{HostSystemMemory, SystemMemoryStatus, UnknownSystemMemory};
 pub use thread::{
     HostThread, HostThreadHandle, StdHostThread, ThreadConfig, current_thread_id,
     current_thread_name,
@@ -54,12 +56,15 @@ pub use thread::{
 pub use watch::{PageWatch, WatchCallback, WatchHandle};
 
 #[cfg(target_os = "linux")]
-pub use linux::{LinuxClock, LinuxMemory, LinuxPageWatch, LinuxSignedLibraryLoader};
+pub use linux::{
+    LinuxClock, LinuxMemory, LinuxPageWatch, LinuxSignedLibraryLoader, LinuxSystemMemory,
+};
 #[cfg(target_os = "macos")]
 pub use macos::{DarwinClock, DarwinMemory, DarwinPageWatch, DarwinSignedLibraryLoader};
 #[cfg(windows)]
 pub use windows::{
     HighResTimerGuard, WindowsClock, WindowsMemory, WindowsPageWatch, WindowsSignedLibraryLoader,
+    WindowsSystemMemory,
 };
 
 /// No-op high-resolution timer period guard on non-Windows platforms.
@@ -96,6 +101,25 @@ pub fn default_memory() -> Box<dyn HostMemory> {
     #[cfg(target_os = "macos")]
     {
         Box::new(DarwinMemory::new())
+    }
+}
+
+/// Return the default platform [`HostSystemMemory`] implementation.
+///
+/// macOS has no query yet and answers unknown.
+#[must_use]
+pub fn default_system_memory() -> Box<dyn HostSystemMemory> {
+    #[cfg(windows)]
+    {
+        Box::new(WindowsSystemMemory)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Box::new(LinuxSystemMemory)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Box::new(UnknownSystemMemory)
     }
 }
 

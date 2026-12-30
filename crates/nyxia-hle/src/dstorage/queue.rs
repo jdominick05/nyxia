@@ -1763,6 +1763,7 @@ fn execute_submitted_batch(batch: SubmittedBatch, error_state: &Mutex<QueueError
                                     TELEMETRY_STATUS_COMPLETED_ERR.fetch_add(1, Ordering::Relaxed);
                                 }
                             } else {
+                                super::failures::status_index(index);
                                 TELEMETRY_STATUS_COMPLETED_ERR.fetch_add(1, Ordering::Relaxed);
                             }
                         } else {

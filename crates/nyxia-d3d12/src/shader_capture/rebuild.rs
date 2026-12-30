@@ -447,6 +447,17 @@ impl Worker<'_> {
             micros: 0,
             invalid: None,
         };
+        if let Some(rs) = root_sig
+            && let Err(refusal) =
+                crate::root_sig_host::prepare_root_sig_for_stage(bytes, record.stage, rs, None)
+        {
+            entry.reason = Some(format!(
+                "{}: {}",
+                crate::root_sig_host::STAGE_ROOT_OVERLAP_REFUSAL_ERROR,
+                refusal.as_str()
+            ));
+            return entry;
+        }
         let started = Instant::now();
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             self.cache.get_or_compile_with_root_options_and_budget(

@@ -10,6 +10,7 @@ use egui::{
 use gantry_host_api::device::MemoryBudgetUsage;
 use nyxia_d3d12::trace::GpuExecutionMilestonesSnapshot;
 use nyxia_d3d12::{FssmEmitCounters, SessionHostResourceStats, ShaderCacheStats};
+use nyxia_os::{SystemMemoryStatus, default_system_memory};
 use serde::{Deserialize, Serialize};
 
 use crate::theme::{self, ThemePalette};
@@ -362,27 +363,6 @@ fn windows_process_memory_counters() -> Option<ProcessMemoryCounters> {
     ok.then_some(pmc)
 }
 
-#[cfg(windows)]
-fn windows_memory_status() -> Option<windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX>
-{
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-
-    let mut status = MEMORYSTATUSEX {
-        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
-        dwMemoryLoad: 0,
-        ullTotalPhys: 0,
-        ullAvailPhys: 0,
-        ullTotalPageFile: 0,
-        ullAvailPageFile: 0,
-        ullTotalVirtual: 0,
-        ullAvailVirtual: 0,
-        ullAvailExtendedVirtual: 0,
-    };
-    // SAFETY: `status.dwLength` is initialized to the exact struct size as required by Win32.
-    let ok = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
-    ok.then_some(status)
-}
-
 /// Process and system memory figures; unavailable values are `None`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ProcessMemoryDetail {
@@ -494,20 +474,20 @@ pub fn query_process_memory_detail() -> ProcessMemoryDetail {
     #[cfg(windows)]
     {
         let pmc = windows_process_memory_counters();
-        let status = windows_memory_status();
+        let system = default_system_memory().status();
         ProcessMemoryDetail {
             private_bytes: pmc.as_ref().map(|p| p.pagefile_usage as u64),
             working_set_bytes: pmc.as_ref().map(|p| p.working_set_size as u64),
             peak_private_bytes: pmc.as_ref().map(|p| p.peak_pagefile_usage as u64),
             peak_working_set_bytes: pmc.as_ref().map(|p| p.peak_working_set_size as u64),
-            system_available_bytes: status.as_ref().map(|s| s.ullAvailPhys),
-            commit_available_bytes: status.as_ref().map(|s| s.ullAvailPageFile),
+            system_available_bytes: system.available_physical_bytes,
+            commit_available_bytes: system.available_commit_bytes,
         }
     }
     #[cfg(target_os = "linux")]
     {
         let status = std::fs::read_to_string("/proc/self/status").ok();
-        let meminfo = std::fs::read_to_string("/proc/meminfo").ok();
+        let system = default_system_memory().status();
         let field = |text: &Option<String>, key: &str| {
             text.as_deref()?
                 .lines()
@@ -519,10 +499,8 @@ pub fn query_process_memory_detail() -> ProcessMemoryDetail {
             working_set_bytes: field(&status, "VmRSS:"),
             peak_private_bytes: None,
             peak_working_set_bytes: field(&status, "VmHWM:"),
-            system_available_bytes: field(&meminfo, "MemAvailable:"),
-            commit_available_bytes: field(&meminfo, "CommitLimit:")
-                .zip(field(&meminfo, "Committed_AS:"))
-                .map(|(limit, used)| limit.saturating_sub(used)),
+            system_available_bytes: system.available_physical_bytes,
+            commit_available_bytes: system.available_commit_bytes,
         }
     }
     #[cfg(not(any(windows, target_os = "linux")))]
@@ -534,39 +512,31 @@ pub fn query_process_memory_detail() -> ProcessMemoryDetail {
 /// Query host system and process RAM usage without adding new crates.
 #[must_use]
 pub fn query_memory_snapshot() -> SystemMemorySnapshot {
+    hud_memory_snapshot(default_system_memory().status(), query_process_ram_bytes())
+}
+
+/// The HUD's figures out of the host's answer: RAM in use needs both the total and the free part.
+fn hud_memory_snapshot(
+    system: SystemMemoryStatus,
+    process_ram_bytes: Option<u64>,
+) -> SystemMemorySnapshot {
+    SystemMemorySnapshot {
+        process_ram_bytes,
+        system_ram_used_bytes: system
+            .total_physical_bytes
+            .zip(system.available_physical_bytes)
+            .map(|(total, available)| total.saturating_sub(available)),
+        system_ram_total_bytes: system.total_physical_bytes,
+    }
+}
+
+fn query_process_ram_bytes() -> Option<u64> {
     #[cfg(windows)]
     {
-        let (used, total) = match windows_memory_status() {
-            Some(status) if status.ullTotalPhys > 0 => (
-                Some(status.ullTotalPhys.saturating_sub(status.ullAvailPhys)),
-                Some(status.ullTotalPhys),
-            ),
-            _ => (None, None),
-        };
-        SystemMemorySnapshot {
-            process_ram_bytes: windows_process_memory_counters()
-                .map(|pmc| pmc.working_set_size as u64),
-            system_ram_used_bytes: used,
-            system_ram_total_bytes: total,
-        }
+        windows_process_memory_counters().map(|pmc| pmc.working_set_size as u64)
     }
     #[cfg(target_os = "linux")]
     {
-        let mut total = None;
-        let mut avail = None;
-        if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
-            for line in meminfo.lines() {
-                if let Some(rest) = line.strip_prefix("MemTotal:") {
-                    total = parse_proc_kib_to_bytes(rest);
-                } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
-                    avail = parse_proc_kib_to_bytes(rest);
-                }
-            }
-        }
-        let used = match (total, avail) {
-            (Some(t), Some(a)) => Some(t.saturating_sub(a)),
-            _ => None,
-        };
         // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions and returns the kernel page size.
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         let page_bytes = if page_size > 0 {
@@ -574,18 +544,13 @@ pub fn query_memory_snapshot() -> SystemMemorySnapshot {
         } else {
             4096
         };
-        let rss = std::fs::read_to_string("/proc/self/statm")
+        std::fs::read_to_string("/proc/self/statm")
             .ok()
-            .and_then(|s| parse_proc_statm_rss_bytes(&s, page_bytes));
-        SystemMemorySnapshot {
-            process_ram_bytes: rss,
-            system_ram_used_bytes: used,
-            system_ram_total_bytes: total,
-        }
+            .and_then(|s| parse_proc_statm_rss_bytes(&s, page_bytes))
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        SystemMemorySnapshot::default()
+        None
     }
 }
 
@@ -1437,6 +1402,30 @@ mod tests {
             parse_proc_statm_rss_bytes("100 25 10", 16_384),
             Some(409_600)
         );
+    }
+
+    #[test]
+    fn hud_ram_in_use_needs_both_figures_from_the_host() {
+        let both = SystemMemoryStatus {
+            total_physical_bytes: Some(1000),
+            available_physical_bytes: Some(300),
+            available_commit_bytes: None,
+        };
+        let snap = hud_memory_snapshot(both, Some(7));
+        assert_eq!(snap.process_ram_bytes, Some(7));
+        assert_eq!(snap.system_ram_used_bytes, Some(700));
+        assert_eq!(snap.system_ram_total_bytes, Some(1000));
+
+        let no_available = SystemMemoryStatus {
+            available_physical_bytes: None,
+            ..both
+        };
+        let snap = hud_memory_snapshot(no_available, None);
+        assert_eq!(snap.system_ram_used_bytes, None);
+        assert_eq!(snap.system_ram_total_bytes, Some(1000));
+
+        let unknown = hud_memory_snapshot(SystemMemoryStatus::default(), None);
+        assert_eq!(unknown, SystemMemorySnapshot::default());
     }
 
     #[test]

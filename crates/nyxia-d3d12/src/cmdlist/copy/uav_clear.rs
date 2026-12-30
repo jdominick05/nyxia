@@ -29,10 +29,13 @@ use super::super::barriers::{
 use super::super::recording::ReplayOp;
 use super::super::roots::ffi_array;
 use super::super::{ID3D12GraphicsCommandList, is_active_cmdlist};
+use super::footprint::uav_staging_row_pitch;
+use super::rects::{clip_d3d12_rects, rects_cover_whole_view};
 use super::texel::{
-    MAX_UAV_CLEAR_STAGING_BYTES, UAV_BUFFER_CLEAR_CHUNK_BYTES, align_up_u64,
-    pack_uav_clear_texel_float, pack_uav_clear_texel_uint,
+    MAX_UAV_CLEAR_STAGING_BYTES, UAV_BUFFER_CLEAR_CHUNK_BYTES, pack_uav_clear_texel_float,
+    pack_uav_clear_texel_uint,
 };
+use crate::trace::{CopyPath, record_copy_path};
 
 #[derive(Clone, Copy)]
 enum UavClearValue {
@@ -527,6 +530,55 @@ unsafe fn record_clear_uav(
             let Some(bpp) = format.bytes_per_pixel() else {
                 return;
             };
+            let (tex_w, tex_h, tex_d) = match obj.state.host.texture_desc(tex_id) {
+                Ok(td) => td.mip_extent(sub.base_mip),
+                Err(_) => {
+                    let Ok(base_w) = u32::try_from(res.state.inner.desc.width) else {
+                        return;
+                    };
+                    if base_w == 0
+                        || (res_dim != D3D12_RESOURCE_DIMENSION_TEXTURE1D
+                            && res.state.inner.desc.height == 0)
+                    {
+                        return;
+                    }
+                    let w = base_w.checked_shr(sub.base_mip).unwrap_or(0).max(1);
+                    let h = if res_dim == D3D12_RESOURCE_DIMENSION_TEXTURE1D {
+                        1
+                    } else {
+                        res.state
+                            .inner
+                            .desc
+                            .height
+                            .checked_shr(sub.base_mip)
+                            .unwrap_or(0)
+                            .max(1)
+                    };
+                    let d = if res_dim == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+                        u32::from(res.state.inner.desc.depth_or_array_size)
+                            .checked_shr(sub.base_mip)
+                            .unwrap_or(0)
+                            .max(1)
+                    } else {
+                        1
+                    };
+                    (w, h, d)
+                }
+            };
+            let clipped_rects = if rects.is_empty() {
+                Vec::new()
+            } else {
+                clip_d3d12_rects(&rects, tex_w, tex_h)
+            };
+            let covers_whole =
+                rects.is_empty() || rects_cover_whole_view(&clipped_rects, tex_w, tex_h);
+            if !covers_whole {
+                record_copy_path(CopyPath::ClearPartialRects);
+                if clipped_rects.is_empty() {
+                    // Every rectangle is empty or outside the mip view: clean no-op.
+                    return;
+                }
+            }
             if is_depth_uav_sync_target(res.state.inner.desc.format, res.state.inner.desc.flags) {
                 trace_depth_uav_sync_op(&DepthUavSyncDiag {
                     op,
@@ -558,7 +610,7 @@ unsafe fn record_clear_uav(
                     sub.base_mip,
                     1,
                     sub.base_layer,
-                    1,
+                    sub.layer_count,
                     None,
                     Some(ResourceState::UnorderedAccess),
                 );
@@ -571,7 +623,7 @@ unsafe fn record_clear_uav(
                     sub.base_mip,
                     1,
                     sub.base_layer,
-                    1,
+                    sub.layer_count,
                     ResourceState::UnorderedAccess,
                 );
             }
@@ -585,7 +637,7 @@ unsafe fn record_clear_uav(
             // Zero-staging fast path via RFC 0025 `clear_color_texture` (takes precedence over
             // `clear_render_target` so any uncompressed color UAV texture clears without a render
             // pass and with full 32-bit precision for integer formats).
-            if rects.is_empty()
+            if covers_whole
                 && obj.state.host.features().transfer_clears_and_resolve
                 && format.aspect() == TextureAspect::Color
                 && !format.is_depth()
@@ -647,7 +699,7 @@ unsafe fn record_clear_uav(
                             sub.base_mip,
                             1,
                             sub.base_layer,
-                            1,
+                            sub.layer_count,
                             DirtyState::StorageDirty,
                             None,
                             Some(ResourceState::UnorderedAccess),
@@ -656,13 +708,11 @@ unsafe fn record_clear_uav(
                     return;
                 }
             }
-            // Keep RT-clear and staging-buffer fallbacks scoped strictly to single-layer 2D
-            // textures (the staging path derives row/slice sizes from `desc.height`).
-            if res_dim != D3D12_RESOURCE_DIMENSION_TEXTURE2D || sub.layer_count != 1 {
-                return;
-            }
-            // Fast path: full-view float clear on an RT-capable texture.
-            if rects.is_empty()
+            // Fast path: full-view float clear on an RT-capable single-layer 2D texture.
+            if covers_whole
+                && res_dim == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && sub.layer_count == 1
+                && !format.is_integer()
                 && (res.state.inner.desc.flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0
                 && let UavClearValue::Float(color) = value
             {
@@ -710,28 +760,14 @@ unsafe fn record_clear_uav(
                 }
                 return;
             }
-            // Exact staging path (all Uint clears, non-RT textures, and rect clears).
+            // Exact staging path (all Uint clears, non-RT textures, 1D/2D/array/3D views, and
+            // rect clears on any mip level).
             let Some((texel, texel_len)) = (match value {
                 UavClearValue::Uint(v) => pack_uav_clear_texel_uint(format, v),
                 UavClearValue::Float(v) => pack_uav_clear_texel_float(format, v),
             }) else {
                 return;
             };
-            let Ok(base_w) = u32::try_from(res.state.inner.desc.width) else {
-                return;
-            };
-            let tex_w = base_w.checked_shr(sub.base_mip).unwrap_or(0).max(1);
-            let tex_h = res
-                .state
-                .inner
-                .desc
-                .height
-                .checked_shr(sub.base_mip)
-                .unwrap_or(0)
-                .max(1);
-            if base_w == 0 || res.state.inner.desc.height == 0 {
-                return;
-            }
             struct PreparedRect {
                 x0: u32,
                 y0: u32,
@@ -741,32 +777,23 @@ unsafe fn record_clear_uav(
                 slice_pitch: u32,
                 buffer: BufferId,
             }
-            let raw_rects: Vec<(u32, u32, u32, u32)> = if rects.is_empty() {
+            let raw_rects: Vec<(u32, u32, u32, u32)> = if covers_whole {
                 vec![(0, 0, tex_w, tex_h)]
             } else {
-                let mut out = Vec::with_capacity(rects.len());
-                for r in &rects {
-                    let x0 = i64::from(r.left).clamp(0, i64::from(tex_w)) as u32;
-                    let y0 = i64::from(r.top).clamp(0, i64::from(tex_h)) as u32;
-                    let x1 = i64::from(r.right).clamp(0, i64::from(tex_w)) as u32;
-                    let y1 = i64::from(r.bottom).clamp(0, i64::from(tex_h)) as u32;
-                    if x0 < x1 && y0 < y1 {
-                        out.push((x0, y0, x1 - x0, y1 - y0));
-                    }
-                }
-                out
+                clipped_rects
+                    .iter()
+                    .map(|r| (r.x, r.y, r.width, r.height))
+                    .collect()
             };
             let mut prepared: Vec<PreparedRect> = Vec::with_capacity(raw_rects.len());
             for (x0, y0, w, h) in raw_rects {
                 let Some(row_bytes_u64) = u64::from(w).checked_mul(u64::from(bpp)) else {
                     continue;
                 };
-                let Some(row_pitch_u64) = align_up_u64(row_bytes_u64, 256) else {
+                let Some(row_pitch) = uav_staging_row_pitch(row_bytes_u64, bpp) else {
                     continue;
                 };
-                let Ok(row_pitch) = u32::try_from(row_pitch_u64) else {
-                    continue;
-                };
+                let row_pitch_u64 = u64::from(row_pitch);
                 let Some(staging_size) = row_pitch_u64.checked_mul(u64::from(h)) else {
                     continue;
                 };
@@ -847,20 +874,55 @@ unsafe fn record_clear_uav(
             let r = obj.state.host.barriers(cmd, &[barrier_to_dst]);
             rec.record_op_for(op, r, ReplayOp::Barriers(vec![barrier_to_dst]));
             for rect in prepared {
-                let copy = BufferTextureCopy {
-                    buffer: rect.buffer,
-                    buffer_offset: 0,
-                    row_pitch: rect.row_pitch,
-                    slice_pitch: rect.slice_pitch,
-                    texture: TextureSubresource {
-                        texture: tex_id,
-                        subresource: range,
-                        offset: Offset3::new(rect.x0, rect.y0, 0),
-                    },
-                    extent: Extent3::texture_2d(rect.w, rect.h),
-                };
-                let r = obj.state.host.copy_buffer_to_texture(cmd, &copy);
-                rec.record_op_for(op, r, ReplayOp::CopyBufferToTexture(copy));
+                if res_dim == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+                    let slice_range = SubresourceRange {
+                        aspect: format.aspect(),
+                        base_mip: sub.base_mip,
+                        mip_count: 1,
+                        base_layer: 0,
+                        layer_count: 1,
+                    };
+                    for z in 0..tex_d {
+                        let copy = BufferTextureCopy {
+                            buffer: rect.buffer,
+                            buffer_offset: 0,
+                            row_pitch: rect.row_pitch,
+                            slice_pitch: rect.slice_pitch,
+                            texture: TextureSubresource {
+                                texture: tex_id,
+                                subresource: slice_range,
+                                offset: Offset3::new(rect.x0, rect.y0, z),
+                            },
+                            extent: Extent3::new(rect.w, rect.h, 1),
+                        };
+                        let r = obj.state.host.copy_buffer_to_texture(cmd, &copy);
+                        rec.record_op_for(op, r, ReplayOp::CopyBufferToTexture(copy));
+                    }
+                } else {
+                    for layer in sub.base_layer..sub.base_layer.saturating_add(sub.layer_count) {
+                        let layer_range = SubresourceRange {
+                            aspect: format.aspect(),
+                            base_mip: sub.base_mip,
+                            mip_count: 1,
+                            base_layer: layer,
+                            layer_count: 1,
+                        };
+                        let copy = BufferTextureCopy {
+                            buffer: rect.buffer,
+                            buffer_offset: 0,
+                            row_pitch: rect.row_pitch,
+                            slice_pitch: rect.slice_pitch,
+                            texture: TextureSubresource {
+                                texture: tex_id,
+                                subresource: layer_range,
+                                offset: Offset3::new(rect.x0, rect.y0, 0),
+                            },
+                            extent: Extent3::new(rect.w, rect.h, 1),
+                        };
+                        let r = obj.state.host.copy_buffer_to_texture(cmd, &copy);
+                        rec.record_op_for(op, r, ReplayOp::CopyBufferToTexture(copy));
+                    }
+                }
             }
             let barrier_to_uav = Barrier::texture(
                 tex_id,
@@ -877,7 +939,7 @@ unsafe fn record_clear_uav(
                     sub.base_mip,
                     1,
                     sub.base_layer,
-                    1,
+                    sub.layer_count,
                     DirtyState::StorageDirty,
                     None,
                     Some(ResourceState::UnorderedAccess),

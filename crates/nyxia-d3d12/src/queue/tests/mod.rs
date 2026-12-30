@@ -5167,7 +5167,7 @@ fn chunked_execute_command_lists_chains_fences_handles_errors_and_drops_cleanly(
             parameters: Vec::new(),
             static_samplers: Vec::new(),
         };
-        let rs_id = rs_meta.create_on_host(&*host).expect("rs");
+        let rs_id = crate::root_sig_host::create_on_host(&rs_meta, &*host).expect("rs");
         let rs_com = new_root_signature(Arc::clone(&host), rs_id, Vec::new(), Vec::new());
         let cs_id = host
             .create_compute_pipeline(&ComputePipelineDesc::new(

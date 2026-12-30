@@ -1118,8 +1118,8 @@ fn clear_uav_records_exact_ranges_for_3d_1d_and_arrays_and_skips_partial_3d() {
     drop(ops);
     drop(cl);
 
-    // Without transfer_clears_and_resolve, non-2D and multi-layer 2DArray clears must not fall
-    // back to RT-clear or staging-buffer copy.
+    // Without transfer_clears_and_resolve, 3D and multi-layer 2DArray clears fill every slice and
+    // layer from one staging buffer each, never through an RT clear.
     let no_fast_host = UavDimRecordingHost::new(false);
     let no_fast_dev = create_device_with_callbacks_and_origin(
         Arc::clone(&no_fast_host) as Arc<dyn HostGpu>,
@@ -1206,6 +1206,6 @@ fn clear_uav_records_exact_ranges_for_3d_1d_and_arrays_and_skips_partial_3d() {
     let nf_ops = no_fast_host.ops();
     assert_eq!(nf_ops.clear_colors.len(), 0);
     assert_eq!(nf_ops.clear_rts.len(), 0);
-    assert_eq!(nf_ops.created_buffers, 0);
-    assert_eq!(nf_ops.barriers.len(), 0);
+    assert_eq!(nf_ops.created_buffers, 2);
+    assert_eq!(nf_ops.barriers.len(), 4);
 }

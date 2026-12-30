@@ -13485,7 +13485,7 @@ fn augmented_root_signature_ex_fallback_space_collision_and_drop_cleanup() {
     });
     let session = Arc::new(SessionHostGpu::new(rec_ex.clone() as Arc<dyn HostGpu>));
     let dev = create_device(Arc::clone(&session) as Arc<dyn HostGpu>);
-    let base_id = rs_meta.create_on_host(dev.state.host.as_ref()).unwrap();
+    let base_id = crate::root_sig_host::create_on_host(&rs_meta, dev.state.host.as_ref()).unwrap();
     let inline_min = [InlineStaticSampler {
         words: [1u32 << 29, 0, 0, 0], // Min reduction
         is_compare: false,
@@ -13562,9 +13562,9 @@ fn augmented_root_signature_ex_fallback_space_collision_and_drop_cleanup() {
         words: [0x0000_0092, 0x00F0_0000, 0x0850_0000, 0],
         is_compare: false,
     }];
-    let leg_id = rs_meta
-        .create_augmented_on_host(rec_no.as_ref(), &inline_legacy)
-        .expect("legacy fallback succeeds");
+    let leg_id =
+        crate::root_sig_host::create_augmented_on_host(&rs_meta, rec_no.as_ref(), &inline_legacy)
+            .expect("legacy fallback succeeds");
     {
         let calls = rec_no.calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
