@@ -423,7 +423,7 @@ fn execute_command_lists_runs_reap_deferred_once_and_reaps_newly_submitted_epoch
     let inline_reaper = Arc::new(CountingInlineReaper {
         reap_calls: AtomicUsize::new(0),
     });
-    let inline_reaper_dyn: Arc<dyn DeferredInlineTextureReaper> = Arc::clone(&inline_reaper);
+    let inline_reaper_dyn: Arc<dyn DeferredInlineTextureReaper> = inline_reaper.clone();
     tracker.attach_inline_texture_reaper(&inline_reaper_dyn);
 
     // Register a separate queue fence held at 0 so our fence_value count for `buf1` is isolated
