@@ -13,6 +13,7 @@ mod bench;
 mod boot_cli;
 mod boot_summary;
 mod config;
+mod debug_channel;
 mod demo3d;
 mod discord_presence;
 mod dxil_scan_cli;
@@ -198,6 +199,11 @@ struct Cli {
     /// under DIR across --boot-probe, --launch, or GUI sessions.
     #[arg(long = "save-dir", value_name = "DIR")]
     save_dir: Option<PathBuf>,
+
+    /// Enable the opt-in local same-user IPC debug channel for --boot-probe or --launch
+    /// (defaults to nyxia-debug-PID when NAME is omitted; pass --debug-channel=NAME to name it).
+    #[arg(long = "debug-channel", value_name = "NAME", require_equals = true)]
+    debug_channel: Option<Option<String>>,
 
     /// Give the guest the registry values listed in FILE, one `key path|value name|type|data`
     /// per line (also `NYXIA_GUEST_REGISTRY=FILE`). Without it every registry query finds nothing.
@@ -437,6 +443,9 @@ fn main() -> Result<()> {
             boot_summary::BootVerbosity::Normal
         };
         let dump_frame_at = parse_dump_frame_at_args(&cli.dump_frame_at)?;
+        let resolved_debug_channel =
+            debug_channel::resolve_channel_name(cli.debug_channel.as_ref().map(|o| o.as_deref()))
+                .map_err(|msg| anyhow::anyhow!("{msg}"))?;
         let opts = boot_cli::BootProbeCliOptions {
             path: &path,
             entry: cli.entry.as_deref(),
@@ -455,6 +464,7 @@ fn main() -> Result<()> {
             pipeline_cache: cli.pipeline_cache.as_deref(),
             shader_cache: cli.shader_cache.as_deref(),
             save_dir: cli.save_dir.as_deref(),
+            debug_channel: resolved_debug_channel.as_deref(),
         };
         let stdout = std::io::stdout();
         let mut lock = stdout.lock();
@@ -516,6 +526,17 @@ fn main() -> Result<()> {
 
     if let Some(path) = cli.launch {
         let dump_frame_at = parse_dump_frame_at_args(&cli.dump_frame_at)?;
+        let resolved_debug_channel =
+            debug_channel::resolve_channel_name(cli.debug_channel.as_ref().map(|o| o.as_deref()))
+                .map_err(|msg| anyhow::anyhow!("{msg}"))?;
+        // Taken before a window opens: with the name in another session's hands, a client would
+        // ask that session without noticing.
+        let debug_channel = resolved_debug_channel
+            .map(|name| {
+                debug_channel::ReservedDebugChannel::bind(&name)
+                    .map_err(|err| anyhow::anyhow!("start --debug-channel '{name}': {err}"))
+            })
+            .transpose()?;
         let launch_request = game_window::LaunchRequest {
             path,
             entry: cli.entry,
@@ -528,6 +549,7 @@ fn main() -> Result<()> {
             dump_first_nonblack_frame: cli.dump_first_nonblack_frame,
             dump_last_frame: cli.dump_last_frame,
             dump_frame_at,
+            debug_channel,
         };
         return run_gui(
             cli.pipeline_cache,
@@ -845,6 +867,14 @@ fn validate_cli(cli: &Cli) -> Result<()> {
 
     if let Some(path) = &cli.save_dir {
         validate_dir_path(path, "--save-dir")?;
+    }
+
+    if let Some(channel_opt) = &cli.debug_channel {
+        if cli.boot_probe.is_none() && cli.launch.is_none() {
+            bail!("--debug-channel requires --boot-probe or --launch");
+        }
+        debug_channel::resolve_channel_name(Some(channel_opt.as_deref()))
+            .map_err(|msg| anyhow::anyhow!("{msg}"))?;
     }
 
     Ok(())
@@ -2439,6 +2469,45 @@ mod tests {
         assert!(cli.destroy_pipelines_at_end);
         assert!(cli.validation);
         assert_eq!(cli.device, Some(0));
+    }
+
+    #[test]
+    fn cli_validates_debug_channel_flag_and_names() {
+        // Off by default.
+        let cli = Cli::parse_from(["nyxia-app", "--launch", "title.szvd"]);
+        assert!(validate_cli(&cli).is_ok());
+        assert_eq!(cli.debug_channel, None);
+
+        // Bare --debug-channel uses default per-PID name on --launch and --boot-probe.
+        let cli = Cli::parse_from(["nyxia-app", "--launch", "title.szvd", "--debug-channel"]);
+        assert!(validate_cli(&cli).is_ok());
+        assert_eq!(cli.debug_channel, Some(None));
+
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--boot-probe",
+            "title.szvd",
+            "--debug-channel=custom-chan_1.0",
+        ]);
+        assert!(validate_cli(&cli).is_ok());
+        assert_eq!(cli.debug_channel, Some(Some("custom-chan_1.0".to_string())));
+
+        // Rejected without --boot-probe or --launch (including GUI mode and --smoke).
+        let cli = Cli::parse_from(["nyxia-app", "--debug-channel"]);
+        assert!(validate_cli(&cli).is_err());
+
+        let cli = Cli::parse_from(["nyxia-app", "--smoke", "--debug-channel"]);
+        assert!(validate_cli(&cli).is_err());
+
+        // Invalid channel names are rejected at CLI validation time.
+        for bad in ["../escape", "bad/name", r"bad\name", "has space"] {
+            let arg = format!("--debug-channel={bad}");
+            let cli = Cli::parse_from(["nyxia-app", "--launch", "title.szvd", &arg]);
+            assert!(
+                validate_cli(&cli).is_err(),
+                "expected validate_cli to reject {arg}"
+            );
+        }
     }
 }
 

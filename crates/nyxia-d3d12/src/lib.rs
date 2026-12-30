@@ -78,6 +78,7 @@ pub(crate) mod spirv_module;
 pub(crate) mod spirv_rt_adapt;
 pub mod trace;
 pub mod types;
+mod vtable_guard;
 pub mod xbox_device;
 
 pub use blob::{ID3DBlob, create_blob};

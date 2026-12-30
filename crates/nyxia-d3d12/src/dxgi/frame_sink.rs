@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -139,6 +139,9 @@ pub(super) struct FrameSinkInner {
 /// Thread-safe cross-platform frame sink receiving presented swapchain frames.
 pub struct FrameSink {
     pub(super) inner: Mutex<FrameSinkInner>,
+    /// Atomic mirror of `inner.count` written with `Ordering::Release` under `inner` and read
+    /// lock-free with `Ordering::Acquire` by [`Self::frame_count`].
+    frame_count: AtomicU64,
     present_intervals: PresentIntervalRing<PRESENT_INTERVAL_RING_CAPACITY>,
     native_presenter: Mutex<Option<Arc<NativeSwapchainPresenter>>>,
     has_native_presenter: AtomicBool,
@@ -180,6 +183,7 @@ impl FrameSink {
                 milestone_observer: None,
                 present_observer: None,
             }),
+            frame_count: AtomicU64::new(0),
             present_intervals: PresentIntervalRing::new(),
             native_presenter: Mutex::new(None),
             has_native_presenter: AtomicBool::new(false),
@@ -377,7 +381,9 @@ impl FrameSink {
         let (observer, present_event) = {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             let prev_count = guard.count;
-            guard.count = prev_count.saturating_add(1);
+            let next_count = prev_count.saturating_add(1);
+            guard.count = next_count;
+            self.frame_count.store(next_count, Ordering::Release);
             // If first-frame capture raced after frame 0 started bypassing readback, avoid leaving
             // the one-shot demand bit permanently set.
             if guard.count > 0 || guard.first_frame.is_some() {
@@ -739,7 +745,9 @@ impl FrameSink {
                     .fetch_and(!clear_mask, Ordering::Release);
             }
             guard.latest = Some(frame);
-            guard.count = prev_count.saturating_add(1);
+            let next_count = prev_count.saturating_add(1);
+            guard.count = next_count;
+            self.frame_count.store(next_count, Ordering::Release);
             self.cv.notify_all();
             let milestone_obs = if fired_len > 0 {
                 guard.milestone_observer.clone()
@@ -798,10 +806,10 @@ impl FrameSink {
             .clone()
     }
 
-    /// Total number of frames published to this sink.
+    /// Total number of frames published to this sink (lock-free).
     #[must_use]
     pub fn frame_count(&self) -> u64 {
-        self.inner.lock().unwrap_or_else(|p| p.into_inner()).count
+        self.frame_count.load(Ordering::Acquire)
     }
 
     /// Block until at least `min_frame_count` frames have been published, `request_stop` is

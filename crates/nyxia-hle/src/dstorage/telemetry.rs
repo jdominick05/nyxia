@@ -221,9 +221,11 @@ pub(super) fn record_bcpack_outcome(mode_raw: u8, res: &DStorageRequestResult) {
     }
 }
 
-/// Capture a process-wide snapshot of DirectStorage completion and BCPack telemetry counters.
-#[must_use]
-pub fn dstorage_telemetry_snapshot() -> DStorageTelemetrySnapshot {
+fn build_dstorage_telemetry_snapshot(
+    failed_requests: super::failures::DStorageFailedRequests,
+    bcpack_distinct_dst_count: u64,
+    distinct_dst_saturated: bool,
+) -> DStorageTelemetrySnapshot {
     let mut bcpack_requests = [0u64; DSTORAGE_BCPACK_MODE_COUNT];
     let mut bcpack_dst_bytes = [0u64; DSTORAGE_BCPACK_MODE_COUNT];
     let mut bcpack_dst_phys_requests = [0u64; DSTORAGE_BCPACK_MODE_COUNT];
@@ -239,18 +241,11 @@ pub fn dstorage_telemetry_snapshot() -> DStorageTelemetrySnapshot {
         bcpack_failed[mode] = TELEMETRY_BCPACK_FAILED[mode].load(Ordering::Relaxed);
         bcpack_missing_tables[mode] = TELEMETRY_BCPACK_MISSING_TABLES[mode].load(Ordering::Relaxed);
     }
-    let (bcpack_distinct_dst_count, distinct_dst_saturated) =
-        if let Some(tracker) = TELEMETRY_BCPACK_DISTINCT_DST.get() {
-            let guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
-            guard.count_and_saturated()
-        } else {
-            (0, false)
-        };
     DStorageTelemetrySnapshot {
         status_enqueued: TELEMETRY_STATUS_ENQUEUED.load(Ordering::Relaxed),
         status_completed_ok: TELEMETRY_STATUS_COMPLETED_OK.load(Ordering::Relaxed),
         status_completed_err: TELEMETRY_STATUS_COMPLETED_ERR.load(Ordering::Relaxed),
-        failed_requests: super::failures::failed_requests(),
+        failed_requests,
         page_lists: super::page_lists::counts(),
         event_enqueued: TELEMETRY_EVENT_ENQUEUED.load(Ordering::Relaxed),
         event_signaled: TELEMETRY_EVENT_SIGNALED.load(Ordering::Relaxed),
@@ -267,6 +262,48 @@ pub fn dstorage_telemetry_snapshot() -> DStorageTelemetrySnapshot {
         bcpack_distinct_dst_count,
         distinct_dst_saturated,
     }
+}
+
+/// Capture a process-wide snapshot of DirectStorage completion and BCPack telemetry counters.
+#[must_use]
+pub fn dstorage_telemetry_snapshot() -> DStorageTelemetrySnapshot {
+    let (bcpack_distinct_dst_count, distinct_dst_saturated) =
+        if let Some(tracker) = TELEMETRY_BCPACK_DISTINCT_DST.get() {
+            let guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
+            guard.count_and_saturated()
+        } else {
+            (0, false)
+        };
+    build_dstorage_telemetry_snapshot(
+        super::failures::failed_requests(),
+        bcpack_distinct_dst_count,
+        distinct_dst_saturated,
+    )
+}
+
+/// Non-blocking variant of [`dstorage_telemetry_snapshot`].
+///
+/// Returns `None` immediately when either the BCPack distinct-destination tracker mutex or the
+/// failure-counts mutex is currently held.
+#[must_use]
+pub fn try_dstorage_telemetry_snapshot() -> Option<DStorageTelemetrySnapshot> {
+    let (bcpack_distinct_dst_count, distinct_dst_saturated) =
+        if let Some(tracker) = TELEMETRY_BCPACK_DISTINCT_DST.get() {
+            let guard = match tracker.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return None,
+            };
+            guard.count_and_saturated()
+        } else {
+            (0, false)
+        };
+    let failed_requests = super::failures::try_failed_requests()?;
+    Some(build_dstorage_telemetry_snapshot(
+        failed_requests,
+        bcpack_distinct_dst_count,
+        distinct_dst_saturated,
+    ))
 }
 
 /// Format a sanitized, single-line diagnostic summary of a [`DStorageTelemetrySnapshot`].

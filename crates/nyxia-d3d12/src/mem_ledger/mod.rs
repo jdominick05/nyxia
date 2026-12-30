@@ -8,6 +8,7 @@ mod baselines;
 mod blobs;
 mod intervals;
 mod live;
+mod nonblocking;
 mod objects;
 mod overlap;
 mod resource_textures;
@@ -24,6 +25,9 @@ pub use self::blobs::SpirvReleaseStats;
 pub(crate) use self::blobs::{BlobLedger, PendingBlobCharge, PrivateCopyCharge, SpirvCharge};
 pub(crate) use self::live::LiveObject;
 pub use self::live::LiveObjectWalk;
+pub use self::nonblocking::{
+    MemoryLedgerBusy, TryVirtualAllocationQuery, try_snapshot_memory_ledger,
+};
 pub(crate) use self::objects::register_shader_cache;
 pub use self::objects::{PendingFreeWalk, ShaderCacheWalk, ViewWalk};
 pub use self::overlap::{InlineOverlapWalk, KeyFieldDiffs, OverlapClass};

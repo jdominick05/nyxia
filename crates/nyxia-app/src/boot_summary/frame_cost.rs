@@ -60,6 +60,14 @@ pub(crate) struct DescriptorScanSummary {
     pub(crate) left_slots: u64,
     pub(crate) ms: f64,
     pub(crate) cpu_ms: f64,
+    #[serde(default)]
+    pub(crate) token_exclusive_locks: u64,
+    #[serde(default)]
+    pub(crate) token_shared_hits: u64,
+    #[serde(default)]
+    pub(crate) copied_slots: u64,
+    #[serde(default)]
+    pub(crate) copied_runs: u64,
 }
 
 /// Texture upload copies.
@@ -193,6 +201,10 @@ fn descriptor_scans(d: DescriptorScans) -> DescriptorScanSummary {
         left_slots: d.left_slots,
         ms: d.ms,
         cpu_ms: d.cpu_ms,
+        token_exclusive_locks: d.token_exclusive_locks,
+        token_shared_hits: d.token_shared_hits,
+        copied_slots: d.copied_slots,
+        copied_runs: d.copied_runs,
     }
 }
 
@@ -234,6 +246,17 @@ fn slow_frame(f: &SlowFrame) -> SlowFrameSummary {
         readback_reason: f.readback.map(str::to_string),
         gpu: f.gpu.as_ref().map(frame_gpu),
     }
+}
+
+/// Result of a non-blocking, read-only [`FrameCostSummary::try_capture_read_only`] call.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum FrameCostReadOnly {
+    /// Slow-frame accounting (`NYXIA_SLOW_FRAME_MS`) is disabled.
+    Disabled,
+    /// Slow-frame accounting is enabled, but the session lock is currently held.
+    Busy,
+    /// Snapshot captured without harvesting GPU timestamps, submitting, printing, or mutating state.
+    Ready(Box<FrameCostSummary>),
 }
 
 impl FrameCostSummary {
@@ -283,6 +306,20 @@ impl FrameCostSummary {
         nyxia_d3d12::frame_cost::enabled()
             .then(|| Self::from_snapshot(&nyxia_d3d12::frame_cost::snapshot(), snapshot))
     }
+
+    /// Non-blocking, read-only capture for live diagnostics (such as the debug channel).
+    ///
+    /// Skips GPU timestamp harvesting and OS fault sampling so the caller never submits,
+    /// prints, mutates state, or waits on presentation/submission locks.
+    pub(crate) fn try_capture_read_only(snapshot: SummarySnapshot) -> FrameCostReadOnly {
+        if !nyxia_d3d12::frame_cost::enabled() {
+            return FrameCostReadOnly::Disabled;
+        }
+        match nyxia_d3d12::frame_cost::try_snapshot_read_only() {
+            Some(s) => FrameCostReadOnly::Ready(Box::new(Self::from_snapshot(&s, snapshot))),
+            None => FrameCostReadOnly::Busy,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -312,6 +349,10 @@ mod tests {
         source.other_total[Category::DiagCapture as usize] = 5.0;
         source.total[Category::GpuWait as usize] = 90.0;
         source.descriptors.slots = 4096;
+        source.descriptors.token_exclusive_locks = 3;
+        source.descriptors.token_shared_hits = 42;
+        source.descriptors.copied_slots = 64;
+        source.descriptors.copied_runs = 2;
         source.uploads.staged_bytes = 4096;
 
         let summary = FrameCostSummary::from_snapshot(&source, SummarySnapshot::GpuFault);
@@ -322,6 +363,10 @@ mod tests {
         let parts: f64 = worst.thread_ms.values().sum();
         assert_eq!(parts + worst.guest_cpu_ms + worst.unexplained_ms, worst.ms);
         assert_eq!(summary.descriptors.slots, 4096);
+        assert_eq!(summary.descriptors.token_exclusive_locks, 3);
+        assert_eq!(summary.descriptors.token_shared_hits, 42);
+        assert_eq!(summary.descriptors.copied_slots, 64);
+        assert_eq!(summary.descriptors.copied_runs, 2);
         assert_eq!(summary.uploads.staged_bytes, 4096);
         assert_eq!(summary.diagnostics_total_ms.len(), 2);
         assert_eq!(summary.diagnostics_total_ms["diag_capture"], 5.0);

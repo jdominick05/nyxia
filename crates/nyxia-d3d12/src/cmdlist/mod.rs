@@ -127,7 +127,6 @@ pub(crate) use replay::ReplayEpochPinGuard;
 #[cfg(test)]
 pub(crate) use replay::replay_ops_with_boundary;
 pub use roots::{SameRootSignatureSets, snapshot_same_root_signature_sets};
-pub(crate) use shadow_arena::walk_shadow_arenas;
 pub use shadow_arena::{
     DEFAULT_SHADOW_INITIAL_FILL_TIMEOUT, MAX_OWNERSHIP_RANGES,
     MAX_RECORDED_MUTATING_SHADOW_SUBRANGE_BYTES, MAX_RECORDED_MUTATING_SHADOW_SUBRANGES,
@@ -138,6 +137,7 @@ pub use shadow_arena::{
     try_query_shadowed_guest_va, verify_synthetic_canary_span,
 };
 pub use shadow_arena::{ShadowArenaWalk, ShadowOriginWalk};
+pub(crate) use shadow_arena::{try_walk_shadow_arenas, walk_shadow_arenas};
 pub(crate) use uma::HeldWindow;
 #[cfg(test)]
 pub(crate) use uma::compute_uma_auto_import_window;
@@ -163,6 +163,7 @@ pub use vtable::{
     XBOX_CMDLIST_PRE_HEAPS_SLOT_COUNT, XBOX_CMDLIST_TAIL_BASE_SLOT, XBOX_CMDLIST_TAIL_SLOT_COUNT,
     XboxCmdlistTailVtbl, XboxGraphicsCommandListExtensionFn, XboxGraphicsCommandListVoidHintFn,
 };
+pub(crate) use xbox_slots::capture_caller_address;
 pub use xbox_slots::{DirectMeshDrawStats, snapshot_direct_mesh_draw_stats};
 pub use xbox_slots::{
     XboxExtSlotStat, format_xbox_cmdlist_ext_slot_summary, format_xbox_cmdlist_ext_slot_trace,

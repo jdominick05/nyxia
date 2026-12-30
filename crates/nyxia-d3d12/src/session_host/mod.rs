@@ -160,6 +160,13 @@ impl SessionHostGpu {
         self.resources.snapshot()
     }
 
+    /// Non-blocking variant of [`Self::resource_stats`]. Returns `None` immediately when another
+    /// thread currently holds one of the session resource tracker's locks.
+    #[must_use]
+    pub fn try_resource_stats(&self) -> Option<SessionHostResourceStats> {
+        self.resources.try_snapshot()
+    }
+
     fn gpu_timer(&self, inner: &HostLease<'_>) -> Option<&Arc<GpuTimer>> {
         frame_cost::gpu_timing_enabled()
             .then(|| self.gpu_timer.get_or_init(|| GpuTimer::new(inner.as_arc())))

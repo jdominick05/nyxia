@@ -131,6 +131,23 @@ impl BlobLedger {
             .map(|&(_, bytes)| bytes)
             .sum()
     }
+
+    /// Non-blocking variant of [`Self::resolved_bytes_of`]. Returns `None` if `spirv_sets` is
+    /// currently locked.
+    pub(super) fn try_resolved_bytes_of(&self, words: &[(usize, u64)]) -> Option<u64> {
+        let held = match self.spirv_sets.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some(
+            words
+                .iter()
+                .filter(|(key, _)| held.contains_key(key))
+                .map(|&(_, bytes)| bytes)
+                .sum(),
+        )
+    }
 }
 
 /// Bytecode retained by one pending translation. The default charge counts nothing.
