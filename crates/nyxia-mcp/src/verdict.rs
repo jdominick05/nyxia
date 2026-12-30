@@ -33,19 +33,23 @@
 //!      `Guest faulted` paired with queue `DeviceLost` before `Guest faulted`,
 //!      any stop line, and `session_host closed` (an earlier recovered or
 //!      SEH-handled `[nyxia-veh]` fault does not block this);
-//!   5. `summary.json` `device_lost_submissions > 0`,
-//!      `gpu_milestones.diag_psb_uma_gpu_faults > 0`, or
-//!      `frame_cost.snapshot == "gpu_fault"` when no `Guest faulted` line exists.
+//!   5. `summary.json` `device_lost_submissions > 0` or
+//!      `gpu_milestones.diag_psb_uma_gpu_faults > 0` when neither `Guest faulted`
+//!      nor `session_host closed` exists, or `frame_cost.snapshot == "gpu_fault"`
+//!      when no `Guest faulted` line exists.
 //! - **Fault in log:** `main` is `"Guest faulted"` or
 //!   `"guest faulted during boot-probe entry"`; `worker` is a
-//!   `[nyxia-kernel] worker_fault_recovery` line not matching a watchdog (or
-//!   `Worker Faults Recovered:`) with no `main` line.
+//!   `[nyxia-kernel] worker_fault_recovery` line not matching a watchdog, or a
+//!   `Worker Faults Recovered:` line whose `count` (default 1) exceeds the
+//!   number of watchdogs recovered by `worker_fault_recovery`, with no `main`
+//!   line.
 //! - **Watchdog:** a `[nyxia-veh] guest fault` whose context line reports
 //!   `ms_since_present >= 25_000`. It is an **unrecovered candidate** only when
 //!   not matched by `worker_fault_recovery`, not logged after `Guest faulted`,
-//!   not conflicting with `Guest faulted`'s exception code or RVA, and (when
-//!   `Guest faulted` is absent) not superseded by a distinctly later (`> 1 s` or
-//!   `> 20` lines) unrecovered non-watchdog guest fault or later watchdog.
+//!   not conflicting with `Guest faulted`'s exception code or RVA, and not
+//!   superseded (before `Guest faulted`, when present) by a distinctly later
+//!   (`> 1 s` or `> 20` lines) unrecovered non-watchdog guest fault or later
+//!   watchdog.
 //! - **Stop line:** `[nyxia-app] session stop`,
 //!   `[nyxia-d3d12] first Present after exit request`,
 //!   `Guest returned exit code`, or `[nyxia-boot] ... status=EXITED`.
@@ -172,6 +176,7 @@ enum EventKind {
     VehGuestFault,
     VehGuestContextWatchdog,
     WorkerFaultRecovery,
+    WorkerFaultSummary { count: Option<u64> },
     SessionStop,
     PresentAfterExitRequest,
     GuestExitedClean,
@@ -449,12 +454,22 @@ fn collect_event(line_no: u64, line: &str, out: &mut Vec<TimelineEvent>) {
 
     // 8. Worker-thread fault recovery (`crates/nyxia-hle/src/kernel/threads.rs:39-42`,
     //    `crates/nyxia-app/src/boot_cli/summary.rs:159`).
-    if line.starts_with("[nyxia-kernel] worker_fault_recovery ")
-        || line.starts_with("Worker Faults Recovered:")
-    {
+    if line.starts_with("[nyxia-kernel] worker_fault_recovery ") {
         out.push(TimelineEvent {
             line: line_no,
             kind: EventKind::WorkerFaultRecovery,
+            role: "worker_fault_recovery",
+            text: clip_line(line, MAX_EVIDENCE_CHARS),
+            stop_reason: None,
+        });
+        return;
+    }
+    if line.starts_with("Worker Faults Recovered:") {
+        out.push(TimelineEvent {
+            line: line_no,
+            kind: EventKind::WorkerFaultSummary {
+                count: parse_worker_fault_summary_count(line),
+            },
             role: "worker_fault_recovery",
             text: clip_line(line, MAX_EVIDENCE_CHARS),
             stop_reason: None,
@@ -569,11 +584,18 @@ fn decide_verdict(
                     .as_ref()
                     .is_some_and(|fc| fc.snapshot == "periodic")
             }));
-    let has_non_watchdog_worker_fault = events.iter().any(|e| {
-        e.kind == EventKind::WorkerFaultRecovery
-            && !watchdogs
-                .iter()
-                .any(|w| w.worker_recovery_line == Some(e.line))
+    let recovered_watchdog_count = watchdogs
+        .iter()
+        .filter(|w| w.recovered_by_worker_fault_recovery)
+        .count() as u64;
+    let worker_summary_exceeds_watchdogs =
+        |count: Option<u64>| count.unwrap_or(1) > recovered_watchdog_count;
+    let has_non_watchdog_worker_fault = events.iter().any(|e| match e.kind {
+        EventKind::WorkerFaultRecovery => !watchdogs
+            .iter()
+            .any(|w| w.worker_recovery_line == Some(e.line)),
+        EventKind::WorkerFaultSummary { count } => worker_summary_exceeds_watchdogs(count),
+        _ => false,
     });
 
     // Causal cutoffs: any "device lost" after `"Guest faulted"` is NEVER a graphics fault,
@@ -614,10 +636,15 @@ fn decide_verdict(
     });
 
     // If `Guest faulted` happened in stderr.log and NO graphics-fault marker appeared
-    // before it, summary-only `gpu_fault` snapshot could reflect a closed-session
-    // DeviceLost latched during teardown; never misclassify that as graphics_fault.
+    // before it, summary-only GPU fault fields could reflect teardown after the fault.
+    // Closed-session refusals during teardown (`session_host closed`) can also
+    // increment `device_lost_submissions` or `diag_psb_uma_gpu_faults` on
+    // `SessionHostGpu::DeviceLost`, whereas `frame_cost.snapshot == "gpu_fault"` is
+    // latched only on inner-host `DeviceLost`.
+    let summary_counters_unclosed = first_closed_session_line.is_none();
     let summary_proves_gpu_fault = first_guest_faulted_line.is_none()
-        && (summary_dl_submits > 0 || summary_psb_faults > 0 || summary_gpu_fault_snapshot);
+        && ((summary_counters_unclosed && (summary_dl_submits > 0 || summary_psb_faults > 0))
+            || summary_gpu_fault_snapshot);
 
     if has_vk_fault
         || has_log_dl_submits
@@ -641,13 +668,13 @@ fn decide_verdict(
             }
         }
         let first_gpu_fault_line = evidence.iter().filter_map(|item| item.line).min();
-        if summary_dl_submits > 0 {
+        if summary_counters_unclosed && summary_dl_submits > 0 {
             evidence.push(summary_fact(
                 "device_lost_submissions",
                 format!("summary.json device_lost_submissions={summary_dl_submits}"),
             ));
         }
-        if summary_psb_faults > 0 {
+        if summary_counters_unclosed && summary_psb_faults > 0 {
             evidence.push(summary_fact(
                 "psb_gpu_fault",
                 format!("summary.json gpu_milestones.diag_psb_uma_gpu_faults={summary_psb_faults}"),
@@ -661,9 +688,9 @@ fn decide_verdict(
         }
         let detail = if has_vk_fault {
             "vk_fault"
-        } else if has_log_dl_submits || summary_dl_submits > 0 {
+        } else if has_log_dl_submits || (summary_counters_unclosed && summary_dl_submits > 0) {
             "device_lost_submissions"
-        } else if summary_psb_faults > 0 {
+        } else if summary_counters_unclosed && summary_psb_faults > 0 {
             "psb_uma_gpu_fault"
         } else {
             "gpu_fault"
@@ -690,11 +717,16 @@ fn decide_verdict(
         let mut evidence = Vec::new();
         if has_non_watchdog_worker_fault {
             for e in events {
-                if matches!(
-                    e.kind,
-                    EventKind::VehGuestFault | EventKind::WorkerFaultRecovery
-                ) && !is_recovered_watchdog_line(e.line, &recovered_refs)
-                {
+                let include = match e.kind {
+                    EventKind::VehGuestFault | EventKind::WorkerFaultRecovery => {
+                        !is_recovered_watchdog_line(e.line, &recovered_refs)
+                    }
+                    EventKind::WorkerFaultSummary { count } => {
+                        worker_summary_exceeds_watchdogs(count)
+                    }
+                    _ => false,
+                };
+                if include {
                     evidence.push(to_evidence(e));
                 }
             }
@@ -741,16 +773,19 @@ fn decide_verdict(
         let recovered_refs: Vec<&WatchdogCandidate> = watchdogs.iter().collect();
         let mut evidence: Vec<EvidenceItem> = events
             .iter()
-            .filter(|e| {
-                matches!(
-                    e.kind,
-                    EventKind::SessionStop
-                        | EventKind::PresentAfterExitRequest
-                        | EventKind::GuestExitedClean
-                        | EventKind::SessionHostClosed
-                ) || (has_non_watchdog_worker_fault
-                    && e.kind == EventKind::WorkerFaultRecovery
-                    && !is_recovered_watchdog_line(e.line, &recovered_refs))
+            .filter(|e| match e.kind {
+                EventKind::SessionStop
+                | EventKind::PresentAfterExitRequest
+                | EventKind::GuestExitedClean
+                | EventKind::SessionHostClosed => true,
+                EventKind::WorkerFaultRecovery => {
+                    has_non_watchdog_worker_fault
+                        && !is_recovered_watchdog_line(e.line, &recovered_refs)
+                }
+                EventKind::WorkerFaultSummary { count } => {
+                    has_non_watchdog_worker_fault && worker_summary_exceeds_watchdogs(count)
+                }
+                _ => false,
             })
             .map(to_evidence)
             .collect();
@@ -869,14 +904,15 @@ fn decide_verdict(
         let recovered_refs: Vec<&WatchdogCandidate> = watchdogs.iter().collect();
         let mut evidence: Vec<EvidenceItem> = events
             .iter()
-            .filter(|e| {
-                matches!(
-                    e.kind,
-                    EventKind::VehGuestFault
-                        | EventKind::WorkerFaultRecovery
-                        | EventKind::SessionStop
-                        | EventKind::SessionHostClosed
-                ) && !is_recovered_watchdog_line(e.line, &recovered_refs)
+            .filter(|e| match e.kind {
+                EventKind::VehGuestFault
+                | EventKind::WorkerFaultRecovery
+                | EventKind::SessionStop
+                | EventKind::SessionHostClosed => {
+                    !is_recovered_watchdog_line(e.line, &recovered_refs)
+                }
+                EventKind::WorkerFaultSummary { count } => worker_summary_exceeds_watchdogs(count),
+                _ => false,
             })
             .map(to_evidence)
             .collect();
@@ -905,7 +941,14 @@ fn decide_verdict(
     let recovered_refs: Vec<&WatchdogCandidate> = watchdogs.iter().collect();
     let mut evidence: Vec<EvidenceItem> = events
         .iter()
-        .filter(|e| !is_recovered_watchdog_line(e.line, &recovered_refs))
+        .filter(|e| {
+            !is_recovered_watchdog_line(e.line, &recovered_refs)
+                && !matches!(
+                    e.kind,
+                    EventKind::WorkerFaultSummary { count }
+                        if !worker_summary_exceeds_watchdogs(count)
+                )
+        })
         .map(to_evidence)
         .collect();
     if let Some(st) = summary_status {
@@ -959,33 +1002,35 @@ fn find_fatal_watchdog<'a>(
             {
                 return false;
             }
-        } else {
-            // No `Guest faulted` line in stderr.log (either summary `FAULTED` or no/other
-            // summary): if a distinctly later unrecovered non-watchdog guest fault or later
-            // watchdog occurred, the run continued past this watchdog.
-            let superseded_by_fault = faults.iter().any(|f| {
-                f.kind == "guest"
-                    && f.line > w.context_line
-                    && f.ms_since_present
-                        .is_none_or(|m| m < WATCHDOG_MIN_MS_SINCE_PRESENT)
-                    && matching_worker_recovery_line(f, faults).is_none()
-                    && (f
-                        .t_ms
-                        .zip(w.t_ms)
-                        .is_some_and(|(ft, wt)| ft > wt.saturating_add(1_000))
-                        || f.line > w.context_line.saturating_add(20))
-            });
-            let superseded_by_watchdog = watchdogs.iter().any(|other| {
-                other.header_line > w.context_line
-                    && (other
-                        .t_ms
-                        .zip(w.t_ms)
-                        .is_some_and(|(ot, wt)| ot > wt.saturating_add(1_000))
-                        || other.header_line > w.context_line.saturating_add(20))
-            });
-            if superseded_by_fault || superseded_by_watchdog {
-                return false;
-            }
+        }
+        // If a distinctly later unrecovered non-watchdog guest fault or later watchdog
+        // occurred (before `Guest faulted`, when present), the run continued past this
+        // watchdog.
+        let before_gf = |line: u64| first_guest_faulted_line.is_none_or(|g| line < g);
+        let superseded_by_fault = faults.iter().any(|f| {
+            f.kind == "guest"
+                && f.line > w.context_line
+                && before_gf(f.line)
+                && f.ms_since_present
+                    .is_none_or(|m| m < WATCHDOG_MIN_MS_SINCE_PRESENT)
+                && matching_worker_recovery_line(f, faults).is_none()
+                && (f
+                    .t_ms
+                    .zip(w.t_ms)
+                    .is_some_and(|(ft, wt)| ft > wt.saturating_add(1_000))
+                    || f.line > w.context_line.saturating_add(20))
+        });
+        let superseded_by_watchdog = watchdogs.iter().any(|other| {
+            other.header_line > w.context_line
+                && before_gf(other.header_line)
+                && (other
+                    .t_ms
+                    .zip(w.t_ms)
+                    .is_some_and(|(ot, wt)| ot > wt.saturating_add(1_000))
+                    || other.header_line > w.context_line.saturating_add(20))
+        });
+        if superseded_by_fault || superseded_by_watchdog {
+            return false;
         }
         true
     })
@@ -1001,18 +1046,23 @@ fn build_watchdog_decision(
         .iter()
         .filter(|w| w.header_line < fatal_wd.header_line)
         .collect();
+    let earlier_recovered_worker_count = earlier_recovered
+        .iter()
+        .filter(|w| w.recovered_by_worker_fault_recovery)
+        .count() as u64;
     let mut evidence: Vec<EvidenceItem> = events
         .iter()
-        .filter(|e| {
-            matches!(
-                e.kind,
-                EventKind::VehGuestFault
-                    | EventKind::VehGuestContextWatchdog
-                    | EventKind::GuestFaultedMain { .. }
-                    | EventKind::WorkerFaultRecovery
-                    | EventKind::SessionHostClosed
-                    | EventKind::QueueDeviceLost
-            ) && !is_recovered_watchdog_line(e.line, &earlier_recovered)
+        .filter(|e| match e.kind {
+            EventKind::VehGuestFault
+            | EventKind::VehGuestContextWatchdog
+            | EventKind::GuestFaultedMain { .. }
+            | EventKind::WorkerFaultRecovery
+            | EventKind::SessionHostClosed
+            | EventKind::QueueDeviceLost => !is_recovered_watchdog_line(e.line, &earlier_recovered),
+            EventKind::WorkerFaultSummary { count } => {
+                count.unwrap_or(1) > earlier_recovered_worker_count
+            }
+            _ => false,
         })
         .map(|e| {
             let mut item = to_evidence(e);
@@ -1143,6 +1193,12 @@ fn parse_guest_faulted_details(line: &str) -> (Option<u32>, Option<u64>) {
         .find("rva=")
         .and_then(|i| parse_hex_u64(&line[i + "rva=".len()..]));
     (code, rva)
+}
+
+fn parse_worker_fault_summary_count(line: &str) -> Option<u64> {
+    let rest = line.strip_prefix("Worker Faults Recovered:")?;
+    rest.split_whitespace()
+        .find_map(|tok| tok.strip_prefix("count=")?.parse::<u64>().ok())
 }
 
 fn to_evidence(event: &TimelineEvent) -> EvidenceItem {

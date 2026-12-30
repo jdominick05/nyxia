@@ -2377,6 +2377,17 @@ fn verdict_decision_table_covers_all_rows_with_and_without_summary() {
     const GUEST_FAULT_AV: &str = "[nyxia-launch] Guest faulted (exception=0xC0000005 [EXCEPTION_ACCESS_VIOLATION], rva=0x4400)\n";
     const GUEST_FAULT_BP: &str =
         "[nyxia-launch] Guest faulted (exception=0x80000003 [EXCEPTION_BREAKPOINT], rva=0x9000)\n";
+    const PROBE_FAULT_BP: &str =
+        "Error: guest faulted during boot-probe entry (exception=0x80000003)\n";
+
+    const BP_LATER_DIFF_RVA: &str = concat!(
+        "[nyxia-veh] guest fault EXCEPTION_BREAKPOINT (0x80000003) rip=0x0000000140001234 base=0x0000000140000000 rva=0x1234 tid=1001 t_ms=62000\n",
+        "[nyxia-veh]   context tid=1001 guest_thread=1 ms_since_present=16\n",
+    );
+    const BP_LATER_SAME_RVA: &str = concat!(
+        "[nyxia-veh] guest fault EXCEPTION_BREAKPOINT (0x80000003) rip=0x0000000140009000 base=0x0000000140000000 rva=0x9000 tid=1001 t_ms=62000\n",
+        "[nyxia-veh]   context tid=1001 guest_thread=1 ms_since_present=16\n",
+    );
 
     const WORKER_VEH: &str = concat!(
         "[nyxia-veh] guest fault EXCEPTION_ILLEGAL_INSTRUCTION (0xC000001D) rip=0x0000000140002200 base=0x0000000140000000 rva=0x2200 tid=2044 t_ms=45000\n",
@@ -2384,6 +2395,8 @@ fn verdict_decision_table_covers_all_rows_with_and_without_summary() {
     );
     const WORKER_REC: &str =
         "[nyxia-kernel] worker_fault_recovery t_ms=45001 tid=2044 code=0xC000001D rva=0x2200\n";
+    const WORKER_SUMMARY_1: &str = "Worker Faults Recovered: count=1 first_tid=4 exception=0x80000003 [EXCEPTION_BREAKPOINT] rva=0x9000\n";
+    const WORKER_SUMMARY_2: &str = "Worker Faults Recovered: count=2 first_tid=4 exception=0x80000003 [EXCEPTION_BREAKPOINT] rva=0x9000\n";
 
     let sum_running = || {
         SummarySpec::Json(json!({
@@ -2447,6 +2460,34 @@ fn verdict_decision_table_covers_all_rows_with_and_without_summary() {
             "gpu_milestones": { "device_lost_submissions": 2 }
         }))
     };
+    let sum_exited_with_psb_fault = || {
+        SummarySpec::Json(json!({
+            "schema_version": 1,
+            "status": "EXITED",
+            "elapsed_ms": 95000,
+            "frames_presented": 300,
+            "gpu_milestones": { "diag_psb_uma_gpu_faults": 1 }
+        }))
+    };
+    let sum_faulted_with_psb_fault = || {
+        SummarySpec::Json(json!({
+            "schema_version": 1,
+            "status": "FAULTED",
+            "elapsed_ms": 70000,
+            "frames_presented": 150,
+            "gpu_milestones": { "diag_psb_uma_gpu_faults": 1 }
+        }))
+    };
+    let sum_gpu_fault_snapshot_with_psb_fault = || {
+        SummarySpec::Json(json!({
+            "schema_version": 1,
+            "status": "EXITED",
+            "elapsed_ms": 95000,
+            "frames_presented": 100,
+            "gpu_milestones": { "diag_psb_uma_gpu_faults": 1 },
+            "frame_cost": { "snapshot": "gpu_fault", "frames": 100, "slow_frames": 0 }
+        }))
+    };
 
     let cases = vec![
         // --- Row 1: Graphics fault ---
@@ -2492,6 +2533,13 @@ fn verdict_decision_table_covers_all_rows_with_and_without_summary() {
             want_verdict: "graphics_fault",
             want_remark_t_ms: &[32_000],
         },
+        VerdictCase {
+            name: "r1_summary_gpu_fault_snapshot_survives_closed_session",
+            stderr: format!("{STOP_CLOSE}{SESSION_CLOSED}{QUEUE_DL}"),
+            summary: sum_gpu_fault_snapshot_with_psb_fault(),
+            want_verdict: "graphics_fault",
+            want_remark_t_ms: &[],
+        },
         // --- Row 2: Still running ---
         VerdictCase {
             name: "r2_running_clean",
@@ -2510,6 +2558,13 @@ fn verdict_decision_table_covers_all_rows_with_and_without_summary() {
         VerdictCase {
             name: "r2_running_with_worker_and_recovered_wd",
             stderr: format!("{WD1}{WD1_REC}{WORKER_VEH}{WORKER_REC}"),
+            summary: sum_running(),
+            want_verdict: "still_running",
+            want_remark_t_ms: &[32_000],
+        },
+        VerdictCase {
+            name: "r2_running_with_recovered_wd_and_worker_summary_count_1",
+            stderr: format!("{WD1}{WD1_REC}{WORKER_SUMMARY_1}"),
             summary: sum_running(),
             want_verdict: "still_running",
             want_remark_t_ms: &[32_000],
@@ -2535,6 +2590,20 @@ fn verdict_decision_table_covers_all_rows_with_and_without_summary() {
             summary: SummarySpec::None,
             want_verdict: "asked_to_close",
             want_remark_t_ms: &[],
+        },
+        VerdictCase {
+            name: "r3_stop_line_closed_session_blocks_summary_psb_gpu_fault",
+            stderr: format!("{STOP_CLOSE}{SESSION_CLOSED}{QUEUE_DL}"),
+            summary: sum_exited_with_psb_fault(),
+            want_verdict: "asked_to_close",
+            want_remark_t_ms: &[],
+        },
+        VerdictCase {
+            name: "r3_stop_line_with_recovered_wd_and_worker_summary_count_1",
+            stderr: format!("{WD1}{WD1_REC}{WORKER_SUMMARY_1}{STOP_CLOSE}"),
+            summary: sum_exited(),
+            want_verdict: "asked_to_close",
+            want_remark_t_ms: &[32_000],
         },
         VerdictCase {
             name: "r3_clean_exit_line_with_worker_and_exited_summary",
@@ -2577,6 +2646,13 @@ fn verdict_decision_table_covers_all_rows_with_and_without_summary() {
             name: "r5_main_fault_matching_wd_beats_stale_running",
             stderr: format!("{WD1}{GUEST_FAULT_BP}"),
             summary: sum_running(),
+            want_verdict: "guest_watchdog",
+            want_remark_t_ms: &[],
+        },
+        VerdictCase {
+            name: "r5_main_fault_matching_wd_not_superseded_by_post_gf_fault",
+            stderr: format!("{WD1}{GUEST_FAULT_BP}{BP_LATER_DIFF_RVA}"),
+            summary: SummarySpec::None,
             want_verdict: "guest_watchdog",
             want_remark_t_ms: &[],
         },
@@ -2644,11 +2720,46 @@ fn verdict_decision_table_covers_all_rows_with_and_without_summary() {
             want_verdict: "guest_fault_main_thread",
             want_remark_t_ms: &[],
         },
+        VerdictCase {
+            name: "r6_main_fault_probe_no_rva_after_superseded_seh_wd",
+            stderr: format!("{WD1}{BP_LATER_DIFF_RVA}{PROBE_FAULT_BP}"),
+            summary: SummarySpec::None,
+            want_verdict: "guest_fault_main_thread",
+            want_remark_t_ms: &[32_000],
+        },
+        VerdictCase {
+            name: "r6_main_fault_same_rva_after_superseded_seh_wd",
+            stderr: format!("{WD1}{BP_LATER_SAME_RVA}{GUEST_FAULT_BP}"),
+            summary: sum_faulted(),
+            want_verdict: "guest_fault_main_thread",
+            want_remark_t_ms: &[32_000],
+        },
+        VerdictCase {
+            name: "r6_main_fault_after_wd_superseded_by_later_recovered_wd",
+            stderr: format!("{WD1}{WD2}{WD2_REC}{GUEST_FAULT_BP}"),
+            summary: SummarySpec::None,
+            want_verdict: "guest_fault_main_thread",
+            want_remark_t_ms: &[32_000, 70_000],
+        },
         // --- Row 7: Main-thread guest fault (`summary.json` `FAULTED`, no `Guest faulted`) ---
         VerdictCase {
             name: "r7_summary_faulted_no_wd",
             stderr: AV_MAIN.to_owned(),
             summary: sum_faulted(),
+            want_verdict: "guest_fault_main_thread",
+            want_remark_t_ms: &[],
+        },
+        VerdictCase {
+            name: "r7_summary_faulted_closed_session_blocks_summary_psb_gpu_fault",
+            stderr: format!("{SESSION_CLOSED}{QUEUE_DL}"),
+            summary: sum_faulted_with_psb_fault(),
+            want_verdict: "guest_fault_main_thread",
+            want_remark_t_ms: &[],
+        },
+        VerdictCase {
+            name: "r7_summary_faulted_closed_session_blocks_summary_gpu_dl",
+            stderr: format!("{SESSION_CLOSED}{QUEUE_DL}"),
+            summary: sum_faulted_with_gpu_dl(),
             want_verdict: "guest_fault_main_thread",
             want_remark_t_ms: &[],
         },
@@ -2709,6 +2820,20 @@ fn verdict_decision_table_covers_all_rows_with_and_without_summary() {
             want_verdict: "guest_fault_other_thread",
             want_remark_t_ms: &[32_000],
         },
+        VerdictCase {
+            name: "r8_worker_summary_only_count_1_no_summary",
+            stderr: WORKER_SUMMARY_1.to_owned(),
+            summary: SummarySpec::None,
+            want_verdict: "guest_fault_other_thread",
+            want_remark_t_ms: &[],
+        },
+        VerdictCase {
+            name: "r8_recovered_wd_and_worker_summary_count_2_no_summary",
+            stderr: format!("{WD1}{WD1_REC}{WORKER_SUMMARY_2}"),
+            summary: SummarySpec::None,
+            want_verdict: "guest_fault_other_thread",
+            want_remark_t_ms: &[32_000],
+        },
         // --- Row 9: Unknown ---
         VerdictCase {
             name: "r9_empty_no_summary",
@@ -2727,6 +2852,13 @@ fn verdict_decision_table_covers_all_rows_with_and_without_summary() {
         VerdictCase {
             name: "r9_recovered_wd_only_no_summary",
             stderr: format!("{WD1}{WD1_REC}"),
+            summary: SummarySpec::None,
+            want_verdict: "unknown",
+            want_remark_t_ms: &[32_000],
+        },
+        VerdictCase {
+            name: "r9_recovered_wd_and_worker_summary_count_1_no_summary",
+            stderr: format!("{WD1}{WD1_REC}{WORKER_SUMMARY_1}"),
             summary: SummarySpec::None,
             want_verdict: "unknown",
             want_remark_t_ms: &[32_000],
@@ -2828,6 +2960,51 @@ fn verdict_decision_table_covers_all_rows_with_and_without_summary() {
                 case.name
             );
         }
+        match case.name {
+            "r1_summary_gpu_fault_snapshot_survives_closed_session" => {
+                assert_eq!(res["structuredContent"]["detail"], "gpu_fault");
+            }
+            "r2_running_with_recovered_wd_and_worker_summary_count_1" => {
+                assert_eq!(res["structuredContent"]["detail"], "periodic_summary");
+                assert!(
+                    !res["structuredContent"]["reason"]
+                        .as_str()
+                        .unwrap()
+                        .contains("worker-thread fault"),
+                    "matched watchdog summary must not append worker-recovery note: {res}"
+                );
+            }
+            "r3_stop_line_with_recovered_wd_and_worker_summary_count_1" => {
+                assert!(
+                    !res["structuredContent"]["reason"]
+                        .as_str()
+                        .unwrap()
+                        .contains("worker-thread fault"),
+                    "matched watchdog summary must not append worker-recovery note: {res}"
+                );
+            }
+            "r8_worker_summary_only_count_1_no_summary"
+            | "r8_recovered_wd_and_worker_summary_count_2_no_summary" => {
+                let evidence = res["structuredContent"]["evidence"].as_array().unwrap();
+                assert!(
+                    evidence
+                        .iter()
+                        .any(|ev| ev["role"] == "worker_fault_recovery"),
+                    "case '{}' must include Worker Faults Recovered line in evidence: {res}",
+                    case.name
+                );
+            }
+            "r9_recovered_wd_and_worker_summary_count_1_no_summary" => {
+                assert!(
+                    res["structuredContent"]["evidence"]
+                        .as_array()
+                        .unwrap()
+                        .is_empty(),
+                    "matched watchdog summary must not remain as ambiguous evidence: {res}"
+                );
+            }
+            _ => {}
+        }
     }
 }
 
@@ -2918,4 +3095,109 @@ fn faults_nearby_memory_notes_keeps_closest_and_honors_zero_window() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn compare_reports_one_sided_low_avail_ram_and_commit_free_below_min_abs() {
+    struct CompareMemCase {
+        name: &'static str,
+        run_a: &'static str,
+        run_b: &'static str,
+        want_avail: Option<(Value, Value)>,
+        want_commit_free: Option<(Value, Value)>,
+    }
+
+    let tmp = TempDir::new("compare_low_avail");
+    let low_dir = tmp.path().join("near_oom");
+    let zero_dir = tmp.path().join("zero_free");
+    let near_dir = tmp.path().join("near_oom_close");
+    let missing_dir = tmp.path().join("no_avail_data");
+    for d in [&low_dir, &zero_dir, &near_dir, &missing_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    fs::write(
+        low_dir.join("stderr.log"),
+        "[nyxia-mem] t_ms=2000 commit_mb=1800 ram_mb=1100 sys_available_mb=8.0 commit_available_mb=4.0 vram_mb=700\n",
+    )
+    .unwrap();
+    fs::write(
+        zero_dir.join("stderr.log"),
+        "[nyxia-mem] t_ms=2000 commit_mb=1800 ram_mb=1100 sys_available_mb=0.0 commit_available_mb=0.0 vram_mb=700\n",
+    )
+    .unwrap();
+    fs::write(
+        near_dir.join("stderr.log"),
+        "[nyxia-mem] t_ms=2000 commit_mb=1800 ram_mb=1100 sys_available_mb=12.0 commit_available_mb=10.0 vram_mb=700\n",
+    )
+    .unwrap();
+    fs::write(
+        missing_dir.join("stderr.log"),
+        "[nyxia-mem] t_ms=2000 commit_mb=1800 ram_mb=1100 vram_mb=700\n",
+    )
+    .unwrap();
+
+    let cases = [
+        CompareMemCase {
+            name: "some_low_vs_none",
+            run_a: "near_oom",
+            run_b: "no_avail_data",
+            want_avail: Some((json!(8.0), Value::Null)),
+            want_commit_free: Some((json!(4.0), Value::Null)),
+        },
+        CompareMemCase {
+            name: "none_vs_some_low",
+            run_a: "no_avail_data",
+            run_b: "near_oom",
+            want_avail: Some((Value::Null, json!(8.0))),
+            want_commit_free: Some((Value::Null, json!(4.0))),
+        },
+        CompareMemCase {
+            name: "some_zero_vs_none",
+            run_a: "zero_free",
+            run_b: "no_avail_data",
+            want_avail: Some((json!(0.0), Value::Null)),
+            want_commit_free: Some((json!(0.0), Value::Null)),
+        },
+        CompareMemCase {
+            name: "both_some_within_min_abs_stay_omitted",
+            run_a: "near_oom",
+            run_b: "near_oom_close",
+            want_avail: None,
+            want_commit_free: None,
+        },
+    ];
+
+    let mut server = init_server(tmp.path());
+    for (idx, case) in cases.iter().enumerate() {
+        let cmp = call_tool(
+            &mut server,
+            (idx + 1) as u64,
+            "compare",
+            json!({ "run_a": case.run_a, "run_b": case.run_b }),
+        );
+        let diffs = cmp["structuredContent"]["differences"].as_array().unwrap();
+        for (metric, expected) in [
+            ("min_avail_ram_mb", &case.want_avail),
+            ("min_commit_free_mb", &case.want_commit_free),
+        ] {
+            let entry = diffs.iter().find(|d| d["metric"] == metric);
+            match expected {
+                Some((want_a, want_b)) => {
+                    let entry = entry.unwrap_or_else(|| {
+                        panic!("case '{}' missing diff for {metric}: {diffs:?}", case.name)
+                    });
+                    assert_eq!(&entry["value_a"], want_a, "case '{}' {metric}", case.name);
+                    assert_eq!(&entry["value_b"], want_b, "case '{}' {metric}", case.name);
+                }
+                None => {
+                    assert!(
+                        entry.is_none(),
+                        "case '{}' should omit {metric} within min_abs: {diffs:?}",
+                        case.name
+                    );
+                }
+            }
+        }
+    }
 }

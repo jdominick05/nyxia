@@ -240,7 +240,6 @@ impl DiffBuilder {
     ) {
         match (va, vb) {
             (None, None) => self.unchanged += 1,
-            (Some(x), None) | (None, Some(x)) if x.abs() < min_abs => self.unchanged += 1,
             (Some(x), None) => self.diffs.push(DiffEntry {
                 category: cat,
                 metric: metric.to_owned(),
