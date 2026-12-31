@@ -1,7 +1,8 @@
 //! Unit tests for M8S (#171) command-list scalar pointer and clear rect-array validation.
 
 use super::super::copy::{
-    cmd_clear_depth_stencil_view, cmd_clear_render_target_view, cmd_copy_texture_region,
+    cmd_clear_depth_stencil_view, cmd_clear_render_target_view, cmd_copy_resource,
+    cmd_copy_texture_region,
 };
 use super::super::draws::{
     cmd_ia_set_index_buffer, cmd_om_set_blend_factor, cmd_om_set_render_targets,
@@ -287,6 +288,46 @@ fn make_2d_texture_resource(
         0,
         tracker,
     )
+}
+
+#[test]
+fn a_copy_of_a_resource_onto_itself_does_nothing_and_does_not_fail_the_list() {
+    let host = Arc::new(ReplayTestHost::new());
+    let host_dyn: Arc<dyn HostGpu> = host.clone();
+    let tracker = UploadTracker::default();
+    let usage = TextureUsage {
+        copy_source: true,
+        copy_dest: true,
+        ..TextureUsage::NONE
+    };
+    let texture = make_2d_texture_resource(&host_dyn, &tracker, usage, ResourceState::CopySource);
+    let cl = new_command_list(
+        Arc::clone(&host_dyn),
+        Arc::new(DescriptorRegistry::default()),
+        Arc::new(BufferAddressRegistry::default()),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("command list");
+    let timeline = Arc::new(crate::resource::DeviceTimeline::new());
+    cl.state.recording.lock().unwrap().device_timeline = Some(Arc::clone(&timeline));
+    let (buffer, _) = super::indirect_tests::make_buffer_res(
+        &host_dyn,
+        256,
+        MemoryClass::Device,
+        false,
+        0x5000_0000,
+        &tracker,
+    );
+    for resource in [texture.as_void_ptr(), buffer.as_void_ptr()] {
+        // SAFETY: a live list and a live resource.
+        unsafe { cmd_copy_resource(cl.as_void_ptr(), resource, resource) };
+        let rec = cl.state.recording.lock().unwrap();
+        assert_eq!(rec.replay_op_len(), 0);
+        assert!(rec.recording_epoch.is_none());
+    }
+    // SAFETY: as above.
+    assert_eq!(unsafe { cmd_close(cl.as_void_ptr()) }, S_OK);
 }
 
 #[test]

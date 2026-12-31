@@ -1067,6 +1067,17 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_resource(
     }) else {
         return;
     };
+    // What is copied onto itself holds what it would be given, and the host refuses such a copy.
+    // Two resources can stand for one texture.
+    let onto_itself = match (dst.state.inner.handle, src.state.inner.handle) {
+        (ResourceHandle::Texture { id: dst, .. }, ResourceHandle::Texture { id: src, .. }) => {
+            dst == src
+        }
+        _ => std::ptr::eq(dst, src),
+    };
+    if onto_itself {
+        return;
+    }
     let mut rec = obj
         .state
         .recording
