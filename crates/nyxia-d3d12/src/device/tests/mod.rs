@@ -650,7 +650,8 @@ fn injected_valid_placement_uses_guest_base_host_first_and_no_slot_storage() {
     let created = host.created_heaps();
     assert_eq!(created.len(), 1);
     assert_eq!(created[0].kind, DescriptorKind::ShaderResourceView);
-    assert_eq!(created[0].count, 4);
+    // The guest's four slots and the empty ones behind them.
+    assert_eq!(created[0].count, 4 + 1024);
     assert!(created[0].shader_visible);
     assert!(host.destroyed_heaps().is_empty());
 

@@ -349,7 +349,7 @@ pub(super) fn record_root_table(
     let Some(range) = build_coalesced_table_descriptor_range(
         host_heap,
         heap.desc.ty,
-        heap.desc.num_descriptors,
+        heap.host_slots(),
         start_slot,
         ranges,
     ) else {

@@ -730,6 +730,8 @@ impl EvictHarness {
             )
         };
         assert_eq!(hr, S_OK);
+        // The empty slots behind the guest's last one are not what these tests look for.
+        host.take_descriptor_writes();
         // SAFETY: `create_descriptor_heap` returned a fresh live `ID3D12DescriptorHeap`.
         let heap = unsafe { ComPtr::<ID3D12DescriptorHeap>::from_raw_owned(heap_ptr.cast()) };
 

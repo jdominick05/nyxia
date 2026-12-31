@@ -1945,3 +1945,112 @@ fn shadow_mode_switch_off_mid_list_flushes_all_then_resumes_partial_graphics_and
     assert!(env.host.root_constant_calls.lock().unwrap().is_empty());
     assert!(env.host.table_calls.lock().unwrap().is_empty());
 }
+
+/// A shader-visible view heap of `slots` slots, made the way a guest makes one.
+fn heap_from_device(
+    env: &RootReplayEnv,
+    slots: u32,
+) -> crate::com::ComPtr<crate::heap::ID3D12DescriptorHeap> {
+    let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+        ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        num_descriptors: slots,
+        flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        node_mask: 0,
+    };
+    let mut out: *mut c_void = std::ptr::null_mut();
+    // SAFETY: the device, the description and the out pointer are live.
+    unsafe {
+        let hr = ((*env.dev.vtbl).create_descriptor_heap)(
+            env.dev.as_void_ptr(),
+            &desc,
+            std::ptr::null(),
+            &mut out,
+        );
+        assert_eq!(hr, S_OK);
+        crate::com::ComPtr::from_raw_owned(out.cast())
+    }
+}
+
+#[test]
+fn a_table_that_starts_in_the_heap_and_ends_behind_it_is_bound_whole() {
+    let mut env = new_env();
+    env.bind_graphics_all();
+    // The declared table has four descriptors and the heap ends after two of them.
+    env.heap = heap_from_device(&env, 8);
+    let entry = Arc::clone(&env.heap.state.entry);
+    let host_heap = entry.host_heap_id().expect("host heap");
+    assert_eq!(entry.desc.num_descriptors, 8);
+    assert!(entry.host_slots() >= 12);
+    env.table_a = encode_gpu_handle(env.heap.state.heap_id, 6);
+    env.clear_host_calls();
+    env.bind_graphics_all();
+    let list = env.cl.as_void_ptr();
+    // SAFETY: Live command list with everything a draw needs.
+    unsafe { cmd_draw_instanced(list, 3, 1, 0, 0) };
+
+    let whole = vec![DescriptorRange::new(host_heap, 6, 4)];
+    let tables = env.host.table_calls.lock().unwrap().clone();
+    assert_eq!(
+        tables.last().map(|(_, param, ranges)| (*param, ranges)),
+        Some((3, &whole)),
+    );
+    // The host takes a table only when each of its slots is written.
+    let list_id = tables.last().unwrap().0;
+    assert!(
+        env.host_dyn
+            .set_descriptor_table(
+                list_id,
+                gantry_host_api::command::DescriptorTable::new(3, &whole)
+            )
+            .is_ok()
+    );
+    // Only the guest's two slots are in the guest's mirror, and both were filled.
+    let slots = entry.slots.read().unwrap();
+    assert_eq!(slots.len(), 8);
+    assert!(
+        !slots[6..8]
+            .iter()
+            .any(|s| matches!(s, CpuDescriptorSlot::Empty))
+    );
+    drop(slots);
+    // Taking over what the guest stored in the table's slots works for the part that is there.
+    let descriptors = &env.dev.state.descriptors;
+    let sync =
+        |first, count| descriptors.sync_heap_range(&*env.host_dyn, &entry, first, count, "table");
+    assert!(sync(6, 4));
+    assert!(sync(8, 4));
+    assert!(!sync(6, entry.host_slots()));
+    assert_eq!(entry.guest_part(6, 4), 2);
+    assert_eq!(entry.guest_part(8, 4), 0);
+    assert_eq!(entry.guest_part(0, 4), 4);
+}
+
+#[test]
+fn a_table_that_starts_behind_the_heap_is_still_refused() {
+    let mut env = new_env();
+    env.bind_graphics_all();
+    env.heap = heap_from_device(&env, 8);
+    env.table_a = encode_gpu_handle(env.heap.state.heap_id, 8);
+    env.clear_host_calls();
+    env.bind_graphics_all();
+    let host_heap = env.heap.state.entry.host_heap_id().expect("host heap");
+    // SAFETY: Live command list with everything a draw needs.
+    unsafe { cmd_draw_instanced(env.cl.as_void_ptr(), 3, 1, 0, 0) };
+    let tables = env.host.table_calls.lock().unwrap();
+    assert!(
+        !tables
+            .iter()
+            .any(|(_, _, ranges)| ranges.iter().any(|r| r.heap == host_heap)),
+        "{tables:?}"
+    );
+}
+
+#[test]
+fn a_heap_as_large_as_the_host_allows_gets_no_slots_behind_it() {
+    let env = new_env();
+    let most = env.host_dyn.features().max_descriptor_heap_size;
+    let full = heap_from_device(&env, most);
+    assert_eq!(full.state.entry.host_slots(), most);
+    let nearly = heap_from_device(&env, most - 1);
+    assert_eq!(nearly.state.entry.host_slots(), most);
+}

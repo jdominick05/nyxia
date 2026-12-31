@@ -265,6 +265,7 @@ pub(crate) fn new_descriptor_heap(
         Arc::new(crate::host_handle::DeferredHostHandleReaper::new_detached()),
         desc,
         host_heap,
+        0,
         cpu_backing,
         slots,
         Vec::new(),
@@ -279,16 +280,20 @@ pub(crate) fn new_descriptor_heap_with_last_synced(
     deferred_host_handle_reaper: Arc<crate::host_handle::DeferredHostHandleReaper>,
     desc: D3D12_DESCRIPTOR_HEAP_DESC,
     host_heap: Option<DescriptorHeapId>,
+    host_tail: u32,
     cpu_backing: HeapCpuBacking,
     slots: Vec<CpuDescriptorSlot>,
     last_synced: Vec<u64>,
 ) -> Result<ComPtr<ID3D12DescriptorHeap>, RegistryInsertError> {
     let owned_host_heap = host_heap.map(|id| {
-        Arc::new(crate::host_handle::OwnedDescriptorHeap::new(
-            Arc::clone(&host),
-            id,
-            deferred_host_handle_reaper,
-        ))
+        Arc::new(
+            crate::host_handle::OwnedDescriptorHeap::new(
+                Arc::clone(&host),
+                id,
+                deferred_host_handle_reaper,
+            )
+            .with_tail(host_tail),
+        )
     });
     let entry = Arc::new(HeapEntry {
         desc,

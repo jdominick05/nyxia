@@ -466,6 +466,21 @@ impl HeapEntry {
         self.host_heap.as_ref().map(|h| h.id())
     }
 
+    /// Slots of the host heap: the guest's and the null descriptors behind them.
+    #[inline]
+    #[must_use]
+    pub(crate) fn host_slots(&self) -> u32 {
+        let tail = self.host_heap.as_ref().map_or(0, |h| h.tail());
+        self.desc.num_descriptors.saturating_add(tail)
+    }
+
+    /// How many of the `count` slots from `first` are the guest's.
+    #[inline]
+    #[must_use]
+    pub(crate) fn guest_part(&self, first: u32, count: u32) -> u32 {
+        count.min(self.desc.num_descriptors.saturating_sub(first))
+    }
+
     /// Last `ShadowArenaOwner::generation()` reconciled onto this heap (`0` = never / dirty),
     /// excluding the packed [`SHADOW_RECONCILED_PATCHED_FLAG`] bit (`#1084`).
     #[inline]

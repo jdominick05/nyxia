@@ -5,9 +5,9 @@ use crate::device::return_device_child;
 use crate::heap::{
     CpuDescriptorSlot, DESCRIPTOR_HANDLE_INCREMENT, HeapCpuBacking,
     MAX_DESCRIPTOR_HEAP_DESCRIPTORS, OwnedHeapBacking, RegistryInsertError,
-    new_descriptor_heap_with_last_synced, try_alloc_descriptor_heap_backing_or_release,
-    try_alloc_descriptor_heap_last_synced, try_alloc_descriptor_heap_mirror,
-    try_alloc_descriptor_heap_storage,
+    new_descriptor_heap_with_last_synced, null_descriptor_for_heap,
+    try_alloc_descriptor_heap_backing_or_release, try_alloc_descriptor_heap_last_synced,
+    try_alloc_descriptor_heap_mirror, try_alloc_descriptor_heap_storage,
 };
 use crate::placement::{
     DescriptorPlacementExtension, classify_placement_extension, read_placement_extension,
@@ -20,8 +20,8 @@ use crate::types::{
     D3D12_DESCRIPTOR_HEAP_TYPE_DSV, D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
     D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
 };
-use gantry_host_api::descriptor::{DescriptorHeapDesc, DescriptorKind};
-use gantry_host_api::{DescriptorHeapId, GpuError};
+use gantry_host_api::descriptor::{DescriptorHeapDesc, DescriptorKind, DescriptorRange};
+use gantry_host_api::{DescriptorHeapId, GpuError, GpuResult, HostGpu};
 use std::ffi::c_void;
 use std::mem::align_of;
 use std::sync::Arc;
@@ -82,6 +82,45 @@ pub(in crate::device) fn validate_descriptor_heap_desc(
         }
         _ => E_INVALIDARG,
     }
+}
+
+/// Null descriptors kept behind the guest's last slot of a shader-visible heap.
+///
+/// A root signature declares how many descriptors a table has at most, and a guest that hands out
+/// slots up to the end of its heap sets tables whose declared end lies behind it. Hardware only
+/// takes the table's start, so this works as long as the shader leaves the missing slots alone.
+/// The host checks the whole table: these slots make it fit.
+const VIEW_HEAP_TAIL: u32 = 1024;
+/// As [`VIEW_HEAP_TAIL`], for samplers.
+const SAMPLER_HEAP_TAIL: u32 = 256;
+
+/// Create a host heap for `desc`, with null descriptors behind its last slot when it is shader
+/// visible, as far as the host's limit has room for them. Returns how many.
+fn create_host_heap(
+    host: &dyn HostGpu,
+    mut desc: DescriptorHeapDesc,
+    heap_type: D3D12_DESCRIPTOR_HEAP_TYPE,
+) -> GpuResult<(DescriptorHeapId, u32)> {
+    let guest_slots = desc.count;
+    let wanted = match heap_type {
+        _ if !desc.shader_visible => 0,
+        D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER => SAMPLER_HEAP_TAIL,
+        _ => VIEW_HEAP_TAIL,
+    };
+    let most = host.features().max_descriptor_heap_size;
+    let tail = wanted.min(most.saturating_sub(guest_slots));
+    desc.count += tail;
+    let id = host.create_descriptor_heap(&desc)?;
+    if tail != 0
+        && let Some(null) = null_descriptor_for_heap(heap_type)
+    {
+        if let Err(error) = host.write_descriptors(id, guest_slots, &vec![null; tail as usize]) {
+            host.destroy_descriptor_heap(id);
+            return Err(error);
+        }
+        host.descriptors_written(DescriptorRange::new(id, guest_slots, tail));
+    }
+    Ok((id, tail))
 }
 
 fn map_descriptor_heap_host_error(error: GpuError) -> HRESULT {
@@ -212,14 +251,16 @@ where
     // Create the host heap before allocating local storage/mirror so a host size/memory refusal
     // cannot trigger an eager multi-MiB local allocation first.
     let mut host_heap: Option<DescriptorHeapId> = None;
+    let mut host_tail = 0;
     let backing_label = match d.ty {
         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV => {
             let mut hd =
                 DescriptorHeapDesc::new(DescriptorKind::ShaderResourceView, d.num_descriptors);
             hd.shader_visible = shader_visible;
-            match dev.state.host.create_descriptor_heap(&hd) {
-                Ok(id) => {
+            match create_host_heap(&*dev.state.host, hd, d.ty) {
+                Ok((id, tail)) => {
                     host_heap = Some(id);
+                    host_tail = tail;
                     if placed {
                         DESCRIPTOR_HEAP_BACKING_PLACED_CBV_SRV_UAV
                     } else {
@@ -237,9 +278,10 @@ where
         D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER => {
             let mut hd = DescriptorHeapDesc::new(DescriptorKind::Sampler, d.num_descriptors);
             hd.shader_visible = shader_visible;
-            match dev.state.host.create_descriptor_heap(&hd) {
-                Ok(id) => {
+            match create_host_heap(&*dev.state.host, hd, d.ty) {
+                Ok((id, tail)) => {
                     host_heap = Some(id);
+                    host_tail = tail;
                     if placed {
                         DESCRIPTOR_HEAP_BACKING_PLACED_SAMPLER
                     } else {
@@ -332,6 +374,7 @@ where
         Arc::clone(&dev.state.deferred_host_handle_reaper),
         d,
         host_heap,
+        host_tail,
         cpu_backing,
         slots,
         last_synced,
