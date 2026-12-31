@@ -2,6 +2,7 @@
 
 pub mod compare;
 pub mod faults;
+pub mod frame_inspect;
 pub mod frames;
 pub mod log;
 pub mod memory;
@@ -36,6 +37,7 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
         runs::definition(),
         overview::definition(),
         verdict::definition(),
+        frame_inspect::definition(),
         frames::definition(),
         skips::definition(),
         faults::definition(),
@@ -64,6 +66,7 @@ pub fn dispatch_tool(
         "runs" => (runs::definition, runs::call),
         "overview" => (overview::definition, overview::call),
         "verdict" => (verdict::definition, verdict::call),
+        "frame_inspect" => (frame_inspect::definition, frame_inspect::call),
         "frames" => (frames::definition, frames::call),
         "skips" => (skips::definition, skips::call),
         "faults" => (faults::definition, faults::call),

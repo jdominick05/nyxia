@@ -289,14 +289,15 @@ fn protocol_lifecycle_errors_notifications_ping_and_batch() {
     .unwrap();
     assert_eq!(unknown_method["error"]["code"], ERR_METHOD_NOT_FOUND);
 
-    // 11. tools/list returns all 11 tools with schemas and read-only annotations.
+    // 11. tools/list returns all 12 tools with schemas and read-only annotations.
     let list_resp = send_json(
         &mut server,
         &json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/list" }),
     )
     .unwrap();
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 12);
+    assert!(tools.iter().any(|t| t["name"] == "frame_inspect"));
     for t in tools {
         assert!(t["inputSchema"].is_object());
         assert!(t["outputSchema"].is_object());
@@ -3270,5 +3271,628 @@ fn compare_reports_one_sided_low_avail_ram_and_commit_free_below_min_abs() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn runs_filters_non_run_dirs_and_reports_has_frame_inspect() {
+    let tmp = TempDir::new("runs_filter");
+
+    let run_fi = tmp.path().join("run_with_fi");
+    fs::create_dir_all(run_fi.join("frame_inspect")).unwrap();
+    fs::write(
+        run_fi.join("frame_inspect/frame_inspect.json"),
+        serde_json::to_string(&json!({
+            "schema_version": 1,
+            "start_frame": 42,
+            "end_frame": 42
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let run_log = tmp.path().join("run_with_log");
+    fs::create_dir_all(&run_log).unwrap();
+    fs::write(
+        run_log.join("stderr.log"),
+        "[nyxia-mem] t_ms=1000 commit_mb=100 ram_mb=80 vram_mb=40\n",
+    )
+    .unwrap();
+
+    let run_mem = tmp.path().join("run_with_mem");
+    fs::create_dir_all(&run_mem).unwrap();
+    fs::write(
+        run_mem.join("mem.csv"),
+        "t_ms,commit_mb,ram_mb,vram_mb\n1000,100,80,40\n",
+    )
+    .unwrap();
+
+    let run_png = tmp.path().join("run_with_png");
+    fs::create_dir_all(&run_png).unwrap();
+    fs::write(
+        run_png.join("shot.png"),
+        make_solid_png(4, 4, [1, 2, 3, 255]),
+    )
+    .unwrap();
+
+    // Non-run directories: empty folder and cache/helper directories.
+    let empty_dir = tmp.path().join("empty_notes");
+    let vk_cache = tmp.path().join("vk_pipeline_cache.deadbeef.bin.binaries");
+    let spv_cache = tmp.path().join("spvcache.12345");
+    let tools_dir = tmp.path().join("tools");
+    for d in [&empty_dir, &vk_cache, &spv_cache, &tools_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(vk_cache.join("entry.bin"), b"cache").unwrap();
+    fs::write(spv_cache.join("mod.spv"), b"spv").unwrap();
+    fs::write(
+        tools_dir.join("helper.png"),
+        make_solid_png(2, 2, [9, 9, 9, 255]),
+    )
+    .unwrap();
+
+    let mut server = init_server(tmp.path());
+
+    let default_res = call_tool(&mut server, 1, "runs", json!({}));
+    let default_list = default_res["structuredContent"]["runs"].as_array().unwrap();
+    let default_names: Vec<&str> = default_list
+        .iter()
+        .map(|r| r["run"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        default_list.len(),
+        4,
+        "expected only real runs: {default_names:?}"
+    );
+    for expected in [
+        "run_with_fi",
+        "run_with_log",
+        "run_with_mem",
+        "run_with_png",
+    ] {
+        assert!(
+            default_names.contains(&expected),
+            "missing real run '{expected}' in {default_names:?}"
+        );
+    }
+    let fi_entry = default_list
+        .iter()
+        .find(|r| r["run"] == "run_with_fi")
+        .unwrap();
+    assert_eq!(fi_entry["has_frame_inspect"], true);
+    let log_entry = default_list
+        .iter()
+        .find(|r| r["run"] == "run_with_log")
+        .unwrap();
+    assert_eq!(log_entry["has_frame_inspect"], false);
+    assert!(
+        default_res["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("frame_inspect=yes")
+    );
+
+    let all_res = call_tool(&mut server, 2, "runs", json!({ "include_non_runs": true }));
+    let all_list = all_res["structuredContent"]["runs"].as_array().unwrap();
+    let all_names: Vec<&str> = all_list
+        .iter()
+        .map(|r| r["run"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        all_list.len(),
+        8,
+        "expected all dirs with include_non_runs: {all_names:?}"
+    );
+    for expected in [
+        "empty_notes",
+        "vk_pipeline_cache.deadbeef.bin.binaries",
+        "spvcache.12345",
+        "tools",
+    ] {
+        assert!(
+            all_names.contains(&expected),
+            "missing non-run dir '{expected}' when include_non_runs=true"
+        );
+    }
+}
+
+#[test]
+fn frame_inspect_views_filters_pagination_errors_and_sandbox() {
+    let tmp = TempDir::new("frame_inspect");
+    let runs_dir = tmp.path().join("runs");
+    let run_dir = runs_dir.join("fi_run");
+    let fi_dir = run_dir.join("frame_inspect");
+    let no_fi_dir = runs_dir.join("no_fi_run");
+    let bad_fi_dir = runs_dir.join("bad_fi_run");
+    let empty_fi_dir = runs_dir.join("empty_fi_run");
+    fs::create_dir_all(&fi_dir).unwrap();
+    fs::create_dir_all(&no_fi_dir).unwrap();
+    fs::create_dir_all(bad_fi_dir.join("frame_inspect")).unwrap();
+    fs::create_dir_all(empty_fi_dir.join("frame_inspect")).unwrap();
+
+    fs::write(
+        fi_dir.join("target_00_rtv_tex10_R8G8B8A8Unorm.png"),
+        make_solid_png(4, 4, [200, 100, 50, 255]),
+    )
+    .unwrap();
+    fs::write(
+        fi_dir.join("target_02_integer_tex30_R32Uint.png"),
+        make_solid_png(4, 4, [10, 20, 30, 255]),
+    )
+    .unwrap();
+
+    let skip_events = json!([
+        {
+            "class": "dispatch",
+            "pso_ordinal": 77,
+            "reason": "unbounded_psb_bitcast",
+            "enclosing_pass_ordinal": 1,
+            "submission_index": 0,
+            "preceding_pass_ordinal": 0,
+            "bound_uavs": [30],
+            "unclamped_root_params": [{ "param_index": 2, "kind": "cbv", "bound_size_bytes": 256 }],
+            "bound_root_buffers": [{
+                "param_index": 2,
+                "kind": "cbv",
+                "opaque_buffer_id": 9001,
+                "span": 256,
+                "clamped": false,
+                "guest_extent_source": "placed",
+                "guest_extent_remaining_bytes": 512
+            }],
+            "bound_table_buffers": [],
+            "mutating_root_params": [2],
+            "mutating_unknown_root": false,
+            "dispatch_grid": [8, 8, 1]
+        },
+        {
+            "class": "draw",
+            "pso_ordinal": 88,
+            "reason": "unavailable_pso",
+            "enclosing_pass_ordinal": 0,
+            "submission_index": 0,
+            "preceding_pass_ordinal": null,
+            "bound_uavs": [],
+            "unclamped_root_params": [],
+            "bound_root_buffers": [],
+            "bound_table_buffers": [],
+            "mutating_root_params": [],
+            "mutating_unknown_root": false,
+            "dispatch_grid": null
+        }
+    ]);
+    let passes = json!([
+        {
+            "pass_ordinal": 0,
+            "kind": "graphics",
+            "submission_index": 0,
+            "rtvs": [{
+                "tex_id": 10, "width": 64, "height": 64,
+                "format": "R8G8B8A8Unorm", "state": "RenderTarget",
+                "mip_level": 0, "array_layer": 0
+            }],
+            "dsv": {
+                "tex_id": 20, "width": 64, "height": 64,
+                "format": "D32Float", "state": "DepthWrite",
+                "mip_level": 0, "array_layer": 0
+            },
+            "writes": [10, 20],
+            "reads": [],
+            "viewport": { "x": 0.0, "y": 0.0, "width": 64.0, "height": 64.0, "min_depth": 0.0, "max_depth": 1.0 },
+            "scissor": { "x": 0, "y": 0, "width": 64, "height": 64 },
+            "depth_test": true,
+            "depth_write": true,
+            "blend0_enabled": false,
+            "write_mask0": 15,
+            "pso_ordinal": 11,
+            "pso_stage": "graphics",
+            "draw_count": 5,
+            "indirect_count": 1,
+            "dispatch_count": 0,
+            "pso_draws": [
+                { "pso_ordinal": 11, "pso_stage": "graphics", "draw_count": 3, "indirect_count": 0, "depth_test": true, "depth_write": true, "blend0_enabled": false, "write_mask0": 15 },
+                { "pso_ordinal": 55, "pso_stage": "graphics", "draw_count": 2, "indirect_count": 1, "depth_test": true, "depth_write": false, "blend0_enabled": true, "write_mask0": 15 }
+            ],
+            "pso_draws_truncated": false,
+            "indirect_args": [{ "kind": "draw_indexed" }]
+        },
+        {
+            "pass_ordinal": 1,
+            "kind": "compute",
+            "submission_index": 0,
+            "rtvs": [],
+            "dsv": null,
+            "writes": [30],
+            "reads": [10],
+            "viewport": null,
+            "scissor": null,
+            "depth_test": null,
+            "depth_write": null,
+            "blend0_enabled": null,
+            "write_mask0": null,
+            "pso_ordinal": 77,
+            "pso_hash": "0123456789abcdef",
+            "pso_stage": "compute",
+            "draw_count": 0,
+            "indirect_count": 0,
+            "dispatch_count": 4,
+            "pso_draws": [],
+            "pso_draws_truncated": false,
+            "indirect_args": []
+        },
+        {
+            "pass_ordinal": 2,
+            "kind": "copy",
+            "submission_index": 1,
+            "rtvs": [],
+            "dsv": null,
+            "writes": [40],
+            "reads": [30],
+            "viewport": null,
+            "scissor": null,
+            "depth_test": null,
+            "depth_write": null,
+            "blend0_enabled": null,
+            "write_mask0": null,
+            "pso_ordinal": null,
+            "pso_stage": null,
+            "draw_count": 0,
+            "indirect_count": 0,
+            "dispatch_count": 0,
+            "pso_draws": [],
+            "pso_draws_truncated": false,
+            "indirect_args": []
+        }
+    ]);
+    let targets = json!([
+        {
+            "tex_id": 10,
+            "role": "rtv",
+            "width": 64,
+            "height": 64,
+            "sample_count": 1,
+            "format": "R8G8B8A8Unorm",
+            "tracked_state": "RenderTarget",
+            "skip_reason": null,
+            "patches": [{
+                "name": "center",
+                "offset": [24, 24],
+                "extent": [16, 16],
+                "stats": {
+                    "kind": "color",
+                    "pixel_count": 256,
+                    "min": [0.0, 0.0, 0.0, 1.0],
+                    "max": [1.0, 0.5, 0.25, 1.0],
+                    "mean": [0.5, 0.25, 0.1, 1.0],
+                    "center_px": [0.75, 0.3, 0.15, 1.0],
+                    "nonzero_pct": 92.5,
+                    "nan_count": 2,
+                    "inf_count": 1
+                },
+                "skip_reason": null
+            }],
+            "depth_summary": null,
+            "integer_summary": null,
+            "png_file": "target_00_rtv_tex10_R8G8B8A8Unorm.png",
+            "png_skip_reason": null
+        },
+        {
+            "tex_id": 20,
+            "role": "dsv",
+            "width": 64,
+            "height": 64,
+            "sample_count": 1,
+            "format": "D32Float",
+            "tracked_state": "DepthWrite",
+            "skip_reason": null,
+            "patches": [],
+            "depth_summary": {
+                "kind": "depth",
+                "pixel_count": 4096,
+                "min_depth": null,
+                "max_depth": 1.0,
+                "center_depth": 0.5,
+                "non_clear_vs_0_pct": 80.0,
+                "non_clear_vs_1_pct": 20.0,
+                "nan_count": 0,
+                "inf_count": 3
+            },
+            "integer_summary": null,
+            "png_file": "missing_on_disk.png",
+            "png_skip_reason": null
+        },
+        {
+            "tex_id": 30,
+            "role": "integer",
+            "width": 64,
+            "height": 64,
+            "sample_count": 1,
+            "format": "R32Uint",
+            "tracked_state": "UnorderedAccess",
+            "skip_reason": null,
+            "patches": [],
+            "depth_summary": null,
+            "integer_summary": {
+                "kind": "integer",
+                "pixel_count": 4096,
+                "min": [0, 0, 0, 0],
+                "max": [42, 0, 0, 0],
+                "mean": [12.5, 0.0, 0.0, 0.0],
+                "center_px": [7, 0, 0, 0],
+                "nonzero_count": 100,
+                "nonzero_pct": 2.44
+            },
+            "png_file": null,
+            "png_skip_reason": null
+        }
+    ]);
+    let sample_json = json!({
+        "schema_version": 1,
+        "sample_timing": "end_of_frame",
+        "start_frame": 15,
+        "end_frame": 15,
+        "truncated": false,
+        "bytes_used": 4096,
+        "max_bytes": 1048576,
+        "png_targets_limit": 4,
+        "png_exports_written": 2,
+        "skip_counter_deltas": {
+            "unavailable_pso_draws": 2,
+            "unavailable_pso_dispatches": 1,
+            "inline_va_draws": 0,
+            "inline_va_dispatches": 0,
+            "unbounded_psb_bitcast_draws": 0,
+            "unbounded_psb_bitcast_dispatches": 3,
+            "rt_stage_gated_dispatches": 1
+        },
+        "skip_events": skip_events,
+        "passes": passes,
+        "graph": [
+            { "tex_id": 10, "producers": [0], "consumers": [1] },
+            { "tex_id": 30, "producers": [1], "consumers": [2] }
+        ],
+        "targets": targets,
+        "pass_boundary_samples": [{ "tex_id": 10 }],
+        "descriptor_slot_samples": [{ "param": 0, "slot": 1, "kind": "buffer" }],
+        "buffer_samples": [{ "address": "0x1000", "offset": 0, "byte_len": 16 }],
+        "rt_timestamps": { "builder_dispatches": 1 }
+    });
+    fs::write(
+        fi_dir.join("frame_inspect.json"),
+        serde_json::to_string_pretty(&sample_json).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        bad_fi_dir.join("frame_inspect/frame_inspect.json"),
+        "{bad json",
+    )
+    .unwrap();
+    fs::write(empty_fi_dir.join("frame_inspect/frame_inspect.json"), "").unwrap();
+
+    let mut server = init_server(&runs_dir);
+
+    // 1. Summary view (default).
+    let summary = call_tool(&mut server, 1, "frame_inspect", json!({ "run": "fi_run" }));
+    let sc = &summary["structuredContent"];
+    assert_eq!(sc["view"], "summary");
+    assert_eq!(sc["start_frame"], 15);
+    assert_eq!(sc["end_frame"], 15);
+    assert_eq!(sc["pass_count"], 3);
+    assert_eq!(sc["passes_by_kind"]["graphics"], 1);
+    assert_eq!(sc["passes_by_kind"]["compute"], 1);
+    assert_eq!(sc["passes_by_kind"]["copy"], 1);
+    assert_eq!(sc["target_count"], 3);
+    assert_eq!(sc["targets_with_png_on_disk"], 2);
+    assert_eq!(sc["png_files_on_disk"], 2);
+    assert_eq!(sc["targets_with_nan"], 1);
+    assert_eq!(sc["targets_with_inf"], 2);
+    assert_eq!(sc["graph_node_count"], 2);
+    assert_eq!(sc["skip_event_count"], 2);
+    assert_eq!(sc["pass_boundary_sample_count"], 1);
+    assert_eq!(sc["descriptor_slot_sample_count"], 1);
+    assert_eq!(sc["buffer_sample_count"], 1);
+    assert_eq!(sc["has_rt_timestamps"], true);
+
+    // 2. Targets view: format, tex_id, only_with_png, pagination.
+    let fmt_targets = call_tool(
+        &mut server,
+        2,
+        "frame_inspect",
+        json!({ "run": "fi_run", "view": "targets", "format": "r8g8" }),
+    );
+    let ft = fmt_targets["structuredContent"]["targets"]
+        .as_array()
+        .unwrap();
+    assert_eq!(ft.len(), 1);
+    assert_eq!(ft[0]["tex_id"], 10);
+    assert_eq!(ft[0]["nan_count"], 2);
+    assert_eq!(ft[0]["inf_count"], 1);
+    assert_eq!(ft[0]["png_exists"], true);
+    assert_eq!(
+        ft[0]["png_path"],
+        "frame_inspect/target_00_rtv_tex10_R8G8B8A8Unorm.png"
+    );
+
+    let tid_targets = call_tool(
+        &mut server,
+        3,
+        "frame_inspect",
+        json!({ "run": "fi_run", "view": "targets", "tex_id": 20 }),
+    );
+    let tt = tid_targets["structuredContent"]["targets"]
+        .as_array()
+        .unwrap();
+    assert_eq!(tt.len(), 1);
+    assert_eq!(tt[0]["inf_count"], 3);
+    assert_eq!(tt[0]["png_exists"], false);
+
+    let png_targets = call_tool(
+        &mut server,
+        4,
+        "frame_inspect",
+        json!({ "run": "fi_run", "view": "targets", "only_with_png": true }),
+    );
+    let pt = png_targets["structuredContent"]["targets"]
+        .as_array()
+        .unwrap();
+    assert_eq!(pt.len(), 2);
+    assert_eq!(pt[0]["tex_id"], 10);
+    assert_eq!(pt[1]["tex_id"], 30);
+    assert_eq!(
+        pt[1]["png_path"],
+        "frame_inspect/target_02_integer_tex30_R32Uint.png"
+    );
+
+    // 3. Passes view: kind, tex_id, pso (including pso_draws), offset/limit truncation.
+    let compute_passes = call_tool(
+        &mut server,
+        5,
+        "frame_inspect",
+        json!({ "run": "fi_run", "view": "passes", "kind": "COMP" }),
+    );
+    let cp = compute_passes["structuredContent"]["passes"]
+        .as_array()
+        .unwrap();
+    assert_eq!(cp.len(), 1);
+    assert_eq!(cp[0]["pass_ordinal"], 1);
+
+    let tex10_passes = call_tool(
+        &mut server,
+        6,
+        "frame_inspect",
+        json!({ "run": "fi_run", "view": "passes", "tex_id": 10 }),
+    );
+    assert_eq!(tex10_passes["structuredContent"]["total"], 2);
+
+    let pso55_passes = call_tool(
+        &mut server,
+        7,
+        "frame_inspect",
+        json!({ "run": "fi_run", "view": "passes", "pso": 55 }),
+    );
+    let pp = pso55_passes["structuredContent"]["passes"]
+        .as_array()
+        .unwrap();
+    assert_eq!(pp.len(), 1);
+    assert_eq!(pp[0]["pass_ordinal"], 0);
+    assert_eq!(pp[0]["indirect_args_count"], 1);
+
+    let paged_passes = call_tool(
+        &mut server,
+        8,
+        "frame_inspect",
+        json!({ "run": "fi_run", "view": "passes", "offset": 1, "limit": 1 }),
+    );
+    assert_eq!(paged_passes["structuredContent"]["total"], 3);
+    assert_eq!(paged_passes["structuredContent"]["returned"], 1);
+    assert_eq!(paged_passes["structuredContent"]["truncated"], true);
+    assert_eq!(
+        paged_passes["structuredContent"]["passes"][0]["pass_ordinal"],
+        1
+    );
+    assert!(
+        paged_passes["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("list truncated")
+    );
+
+    // 4. Skips view: unfiltered (verifying bound_root_buffers.span) and pso filter.
+    let skips_all = call_tool(
+        &mut server,
+        9,
+        "frame_inspect",
+        json!({ "run": "fi_run", "view": "skips" }),
+    );
+    assert_eq!(skips_all["structuredContent"]["total"], 2);
+    assert_eq!(
+        skips_all["structuredContent"]["skip_counter_deltas"]["rt_stage_gated_dispatches"],
+        1
+    );
+    assert_eq!(
+        skips_all["structuredContent"]["skips"][0]["bound_root_buffers"][0]["span"],
+        256
+    );
+
+    let skips_pso = call_tool(
+        &mut server,
+        10,
+        "frame_inspect",
+        json!({ "run": "fi_run", "view": "skips", "pso": 88 }),
+    );
+    let sp = skips_pso["structuredContent"]["skips"].as_array().unwrap();
+    assert_eq!(sp.len(), 1);
+    assert_eq!(sp[0]["reason"], "unavailable_pso");
+
+    // 5. Error cases: missing capture, invalid JSON, empty JSON, invalid view, unknown arg.
+    let missing = call_tool(
+        &mut server,
+        11,
+        "frame_inspect",
+        json!({ "run": "no_fi_run" }),
+    );
+    assert_eq!(missing["isError"], true);
+    let corrupt = call_tool(
+        &mut server,
+        12,
+        "frame_inspect",
+        json!({ "run": "bad_fi_run" }),
+    );
+    assert_eq!(corrupt["isError"], true);
+    let empty = call_tool(
+        &mut server,
+        13,
+        "frame_inspect",
+        json!({ "run": "empty_fi_run" }),
+    );
+    assert_eq!(empty["isError"], true);
+    let bad_view = call_tool(
+        &mut server,
+        14,
+        "frame_inspect",
+        json!({ "run": "fi_run", "view": "bogus" }),
+    );
+    assert_eq!(bad_view["isError"], true);
+    let unknown_arg = call_tool(
+        &mut server,
+        15,
+        "frame_inspect",
+        json!({ "run": "fi_run", "extra": 1 }),
+    );
+    assert_eq!(unknown_arg["isError"], true);
+
+    // 6. Sandbox traversal rejection and escaping symlink check.
+    for bad_run in [
+        "..",
+        "../runs",
+        "fi_run/../fi_run",
+        "fi_run\\..\\x",
+        "fi_run:ads",
+    ] {
+        let res = call_tool(&mut server, 16, "frame_inspect", json!({ "run": bad_run }));
+        assert_eq!(res["isError"], true, "must reject traversal '{bad_run}'");
+    }
+
+    let outside_json = tmp.path().join("outside_fi.json");
+    fs::write(&outside_json, "{}").unwrap();
+    let esc_run = runs_dir.join("esc_fi_run");
+    fs::create_dir_all(esc_run.join("frame_inspect")).unwrap();
+    if create_file_symlink(
+        &outside_json,
+        &esc_run.join("frame_inspect/frame_inspect.json"),
+    ) {
+        let res = call_tool(
+            &mut server,
+            17,
+            "frame_inspect",
+            json!({ "run": "esc_fi_run" }),
+        );
+        assert_eq!(res["isError"], true);
+        assert!(
+            res["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("escapes")
+        );
     }
 }
