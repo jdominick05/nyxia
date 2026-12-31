@@ -1002,8 +1002,7 @@ impl DescriptorRegistry {
             // SAFETY: Caller guarantees `slots_ptr` covers `count` valid, 8-byte-aligned,
             // committed-readable `[AtomicU64; 4]` elements for the duration of this call.
             let cell = unsafe { &*slots_ptr.add(i as usize) };
-            let w0 = cell[0].load(Ordering::Acquire);
-            if !is_token_word(w0) {
+            let mut clear = || {
                 if (use_last_synced && prev != 0) || (!use_last_synced && clear_untracked_owned) {
                     cleared.push(ClearedTokenCandidate {
                         slot,
@@ -1011,6 +1010,10 @@ impl DescriptorRegistry {
                         judged_w1: 0,
                     });
                 }
+            };
+            let w0 = cell[0].load(Ordering::Acquire);
+            if !is_token_word(w0) {
+                clear();
                 continue;
             }
             let w1 = cell[1].load(Ordering::Relaxed);
@@ -1023,7 +1026,14 @@ impl DescriptorRegistry {
             let (token_id, generation, packed_w1, view) = match decode_xbox_desc_token(words) {
                 Some((token_id, generation, packed_w1)) => (token_id, generation, packed_w1, None),
                 None if view_token::is_view_token(words) => (0, 0, w1, Some(words)),
-                None => continue,
+                None => {
+                    // The words do not belong together. A title may keep a list of its free
+                    // descriptors in their first bytes and still copy one of them into a table,
+                    // or it is writing this slot right now. What the slot held is replaced
+                    // either way. Nothing is judged, so a token completed later is taken.
+                    clear();
+                    continue;
+                }
             };
             changed.push(ChangedTokenCandidate {
                 slot,

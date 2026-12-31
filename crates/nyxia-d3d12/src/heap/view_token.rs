@@ -5,7 +5,7 @@
 //!
 //! | word | holds |
 //! |---|---|
-//! | 0 | a tag (16 bits) and the view's guest address (48) |
+//! | 0 | a tag (the low 16 bits) and the view's guest address (48) |
 //! | 1 | a hash of the other words: what the table sync compares |
 //! | 2 | the host address (48), the stride (12) and three flags |
 //! | 3 | the window's size (40), its format (8) and the registry (16) |
@@ -13,6 +13,10 @@
 //! A token still means what it meant when it was made, wherever the title copies it, and equal
 //! views still have equal bytes. Zeros are still the null descriptor. The title sees 32 opaque
 //! bytes, as before.
+//!
+//! The tag is in the first two bytes because guest code may keep a list of its free descriptors in
+//! their first four bytes, and still copy one of them into a table. Such a descriptor must not
+//! count as a token, whatever the slot held before.
 //!
 //! Textures and samplers stay in the table, and so does a view the words cannot hold: an address
 //! of more than 48 bits, a size of 2^40, a stride of 4096, or metadata that says more than the
@@ -34,9 +38,11 @@ use super::encoding::XBOX_DESC_TOKEN_MAGIC;
 use super::storage::BufferViewMeta;
 use crate::cmdlist::BufferAddressRegistry;
 
-/// Top 16 bits of word 0 of a view's token. A table token's word 0 is
-/// [`XBOX_DESC_TOKEN_MAGIC`], whose top bits differ.
+/// Low 16 bits of word 0 of a view's token. A table token's word 0 is
+/// [`XBOX_DESC_TOKEN_MAGIC`], whose low bits differ.
 const TAG: u64 = 0x4E56;
+const TAG_BITS: u32 = 16;
+const _: () = assert!(XBOX_DESC_TOKEN_MAGIC & 0xFFFF != TAG);
 const HASH_KEY: u64 = 0xD1B5_4A32_D192_ED03;
 const LOW_48: u64 = (1 << 48) - 1;
 const STRIDE_BITS: u32 = 12;
@@ -50,7 +56,7 @@ const IS_RTAS: u64 = 4;
 /// Whether a slot whose word 0 is `w0` holds a token of either kind.
 #[inline(always)]
 pub(crate) fn is_token_word(w0: u64) -> bool {
-    (w0 == XBOX_DESC_TOKEN_MAGIC) | (w0 >> 48 == TAG)
+    (w0 == XBOX_DESC_TOKEN_MAGIC) | (w0 & 0xFFFF == TAG)
 }
 
 /// An address the 48 bits of a word give back: the upper half of a split address space has all
@@ -109,7 +115,7 @@ pub(super) fn encode(
     {
         return None;
     }
-    let w0 = (TAG << 48) | (guest_va & LOW_48);
+    let w0 = (guest_va << TAG_BITS) | TAG;
     let w2 =
         (view.address & LOW_48) | (u64::from(view.stride) << 48) | (flags << (48 + STRIDE_BITS));
     let w3 = view.size
@@ -155,7 +161,7 @@ pub(super) fn decode(
         format,
         is_uav: flags & IS_UAV != 0,
         is_rtas: flags & IS_RTAS != 0,
-        guest_va: widen(w0 & LOW_48),
+        guest_va: widen(w0 >> TAG_BITS),
         guest_host_bda: address,
         currently_shadow: false,
     });
@@ -165,7 +171,7 @@ pub(super) fn decode(
 /// Whether `words` are a whole view token: a copy caught half written does not match its hash.
 pub(super) fn is_view_token(words: [u64; 4]) -> bool {
     let [w0, w1, w2, w3] = words;
-    w0 >> 48 == TAG && w1 == hash(w0, w2, w3)
+    w0 & 0xFFFF == TAG && w1 == hash(w0, w2, w3)
 }
 
 /// Views whose buffer was found only for the start of the window.
