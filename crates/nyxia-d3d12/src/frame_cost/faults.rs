@@ -11,6 +11,9 @@ use std::time::Duration;
 /// How often the sampler reads the count.
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(200);
 
+/// Whether this platform exposes the process hard-fault count via [`read`].
+const SUPPORTED: bool = cfg!(all(windows, target_pointer_width = "64"));
+
 static LATEST: AtomicU64 = AtomicU64::new(0);
 
 /// The count at the last sample (`0` before the first, and where it cannot be read).
@@ -20,11 +23,13 @@ pub(super) fn latest() -> u64 {
 
 /// Start the sampler thread, once per process.
 pub(super) fn start() {
+    if !SUPPORTED {
+        return;
+    }
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
-        if sample().is_none() {
-            return;
-        }
+        // Seed the count now, but still start the thread if a transient OS query fails.
+        let _ = sample();
         // Without the thread the value stays as it is.
         let _ = std::thread::Builder::new()
             .name("nyxia-fault-sampler".to_string())
