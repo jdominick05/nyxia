@@ -38,6 +38,12 @@ impl Fixture {
         ids
     }
 
+    /// Free commit out of a reserve of 1,000 bytes.
+    fn set_free_commit(&self, free: u64) {
+        let cache = &self.dev.state.xbox_inline_textures;
+        *cache.test_commit.lock().expect("commit") = Some((free, 5_000));
+    }
+
     /// The call after a submission; whether it started a pass, which has then finished.
     fn submitted(&self) -> bool {
         let cache = &self.dev.state.xbox_inline_textures;
@@ -189,6 +195,35 @@ fn free_space_in_the_hosts_blocks_is_not_in_use() {
     f.raw.budget.store(TIGHT, Relaxed);
     f.raw.free_in_blocks.store(30, Relaxed);
     assert!(!f.submitted());
+}
+
+#[test]
+fn short_of_commit_a_pass_starts_without_a_video_memory_budget() {
+    let enough = fixture();
+    enough.two_idle_one_bound();
+    enough.set_free_commit(1_000);
+    assert!(!enough.submitted());
+
+    let f = fixture();
+    let [first, second, bound] = f.two_idle_one_bound();
+    f.set_free_commit(970);
+    assert!(f.submitted(), "30 bytes are missing from the reserve");
+    let destroyed = f.raw.destroyed_textures();
+    assert_eq!(destroyed.len(), 1, "one texture will do");
+    assert!(destroyed[0] == first || destroyed[0] == second);
+    assert_ne!(destroyed[0], bound);
+}
+
+#[test]
+fn free_space_in_the_hosts_blocks_covers_only_half_of_the_commit_reserve() {
+    for (free, evicted) in [(500, 0), (499, 1)] {
+        let f = fixture();
+        f.two_idle_one_bound();
+        f.raw.free_in_blocks.store(1 << 40, Relaxed);
+        f.set_free_commit(free);
+        assert_eq!(f.submitted(), evicted > 0);
+        assert_eq!(f.raw.destroyed_textures().len(), evicted);
+    }
 }
 
 #[test]

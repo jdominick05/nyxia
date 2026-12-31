@@ -1,5 +1,5 @@
-//! Giving video memory back to the driver: when its budget is nearly used up, and once when the
-//! host refuses an allocation.
+//! Giving video memory back to the driver: when its budget is nearly used up, when the system runs
+//! short of memory it can promise, and once when the host refuses an allocation.
 //!
 //! Nothing here widens what may go: every eviction is an idle pass of `#1158`, which keeps what a
 //! descriptor slot or a token in descriptor memory names.
@@ -19,6 +19,12 @@ use crate::resource::DeviceTimeline;
 
 /// Above this share of the budget, passes are sized to what is above it.
 const HIGH_WATER_PERCENT: u64 = 90;
+/// Commit that stays free for the rest of the system and for what the title allocates next: this
+/// part of the installed RAM, at most [`MAX_COMMIT_RESERVE`]. Where the system promises memory
+/// before it is used (Windows), device memory counts too, so a card with much memory can use up
+/// the commit long before its own budget.
+const COMMIT_RESERVE_RAM_PART: u64 = 5;
+const MAX_COMMIT_RESERVE: u64 = 6 << 30;
 /// The host is asked for its budget at most this often.
 const CHECK_INTERVAL: Duration = Duration::from_millis(250);
 /// Time between two passes while over the high water mark.
@@ -33,25 +39,57 @@ pub(super) const WAIT_FOR_GPU: Duration = Duration::from_millis(500);
 /// No further wait this long after one that did not get the allocation through.
 const WAIT_BACKOFF: Duration = Duration::from_secs(1);
 
-/// Bytes in use above the high water mark. Free space inside the host's own blocks is not in use,
-/// since a later allocation takes it. 0 where the host reports no budget.
-pub(super) fn overshoot(host: &dyn HostGpu) -> u64 {
-    let Some(budget) = host.memory_budget_usage() else {
-        return 0;
-    };
-    if budget.device_local_budget == 0 {
-        return 0;
-    }
-    let free = host.memory_stats().map_or(0, |stats| {
+/// Free commit and installed RAM.
+pub(super) type Commit = (u64, u64);
+
+/// Bytes in use above the high water mark, or missing from the system's commit reserve if that is
+/// more. Free space inside the host's own blocks is not in use, since a later allocation takes it.
+/// A host without memory statistics (one that is closed) is asked for nothing on account of the
+/// commit.
+pub(super) fn overshoot(host: &dyn HostGpu, commit: Option<Commit>) -> u64 {
+    let stats = host.memory_stats();
+    let unused = stats.as_ref().map_or(0, |stats| {
         [stats.device, stats.device_host_coherent]
             .iter()
             .map(|kind| kind.block_bytes.saturating_sub(kind.used_bytes))
             .sum()
     });
-    budget
-        .device_local_usage
+    // No budget is reported as none or as zero.
+    let over_budget = host.memory_budget_usage().map_or(0, |budget| {
+        if budget.device_local_budget == 0 {
+            return 0;
+        }
+        budget
+            .device_local_usage
+            .saturating_sub(budget.device_local_budget / 100 * HIGH_WATER_PERCENT)
+    });
+    let short = stats
+        .and(commit)
+        .map_or(0, |commit| commit_shortage(commit, unused));
+    over_budget.saturating_sub(unused).max(short)
+}
+
+/// What is missing from the reserve. `unused` bytes in the host's blocks serve later textures but
+/// nothing else in the system, and stay charged until a whole block is empty: they stand for at
+/// most half of the reserve.
+fn commit_shortage((free, ram): Commit, unused: u64) -> u64 {
+    let reserve = (ram / COMMIT_RESERVE_RAM_PART).min(MAX_COMMIT_RESERVE);
+    reserve
+        .saturating_sub(unused.min(reserve / 2))
         .saturating_sub(free)
-        .saturating_sub(budget.device_local_budget / 100 * HIGH_WATER_PERCENT)
+}
+
+/// Free commit and installed RAM, where the system promises memory before it is used.
+#[cfg(all(windows, not(test)))]
+pub(super) fn system_commit() -> Option<Commit> {
+    let memory = crate::pipeline_prewarm::probe_system_memory()?;
+    Some((memory.avail_commit_bytes?, memory.total_phys_bytes))
+}
+
+/// No commit limit to go by.
+#[cfg(all(not(windows), not(test)))]
+pub(super) fn system_commit() -> Option<Commit> {
+    None
 }
 
 /// What a pass over the high water mark is to do.
@@ -201,6 +239,21 @@ pub(in crate::device) fn retry_after_reclaim<T, E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_commit_reserve_follows_the_installed_ram() {
+        const GIB: u64 = 1 << 30;
+        // A fifth of the RAM, at most 6 GiB.
+        assert_eq!(commit_shortage((6 * GIB, 32 * GIB), 0), 0);
+        assert_eq!(commit_shortage((5 * GIB, 32 * GIB), 0), GIB);
+        assert_eq!(commit_shortage((2 * GIB, 64 * GIB), 0), 4 * GIB);
+        assert_eq!(commit_shortage((3 * GIB, 15 * GIB), 0), 0);
+        assert_eq!(commit_shortage((0, 15 * GIB), 0), 3 * GIB);
+        // Free space in the host's blocks covers at most half of it.
+        assert_eq!(commit_shortage((4 * GIB, 32 * GIB), GIB), GIB);
+        assert_eq!(commit_shortage((3 * GIB, 32 * GIB), 20 * GIB), 0);
+        assert_eq!(commit_shortage((GIB, 32 * GIB), 20 * GIB), 2 * GIB);
+    }
 
     #[test]
     fn a_pass_over_the_mark_is_sized_to_it_and_shortens_the_age_only_when_short() {

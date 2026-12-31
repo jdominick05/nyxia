@@ -1052,6 +1052,8 @@ pub struct UploadTracker {
     dirty_page_tracker: Option<Arc<dyn DirtyPageTracker>>,
     force_full_flush: Arc<AtomicBool>,
     prepare_pool: UploadPreparePool,
+    /// Its one worker flushes beside the thread that submits.
+    flush_pool: UploadPreparePool,
     #[cfg(test)]
     parallel_prepare_worker_override: AtomicUsize,
 }
@@ -1091,6 +1093,7 @@ impl UploadTracker {
             dirty_page_tracker,
             force_full_flush: Arc::new(AtomicBool::new(upload_force_full_flush())),
             prepare_pool: UploadPreparePool::new(PARALLEL_TEXTURE_PREPARE_MAX_WORKERS),
+            flush_pool: UploadPreparePool::new(2),
             #[cfg(test)]
             parallel_prepare_worker_override: AtomicUsize::new(0),
         }
@@ -1143,6 +1146,7 @@ impl UploadTracker {
             dirty_page_tracker,
             force_full_flush: Arc::new(AtomicBool::new(upload_force_full_flush())),
             prepare_pool: UploadPreparePool::new(PARALLEL_TEXTURE_PREPARE_MAX_WORKERS),
+            flush_pool: UploadPreparePool::new(2),
             #[cfg(test)]
             parallel_prepare_worker_override: AtomicUsize::new(0),
         }
@@ -1790,6 +1794,21 @@ impl UploadTracker {
     /// remaining live entries.
     pub fn flush_all_mapped(&self) -> GpuResult<()> {
         self.flush_all_mapped_with_skipped_clean().0
+    }
+
+    /// [`Self::flush_all_mapped`] on another thread while this one runs `here`. Returns when both
+    /// are done.
+    pub(crate) fn flush_all_mapped_beside<T>(
+        self: &Arc<Self>,
+        here: impl FnOnce() -> T,
+    ) -> (GpuResult<()>, T) {
+        let tracker = Arc::clone(self);
+        let flush = move || {
+            let _cost = crate::frame_cost::scope(crate::frame_cost::Category::Upload);
+            tracker.flush_all_mapped()
+        };
+        self.flush_pool
+            .beside(crate::frame_cost::Category::Upload, flush, here)
     }
 
     #[cfg(test)]
