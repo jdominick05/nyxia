@@ -124,7 +124,11 @@ fn the_limit_is_on_unless_switched_off() {
 fn large_compiles_run_side_by_side_as_far_as_cores_and_memory_allow() {
     let mib = |mib: u64| mib << 20;
     let beside = |running, before, free: u64| {
-        admission::may_start(running, mib(before), 4, Some((mib(free), None)))
+        admission::may_start(
+            &vec![Some(mib(before)); running],
+            4,
+            Some((mib(free), None)),
+        )
     };
     // One that runs alone always starts.
     assert!(beside(0, 0, 0));
@@ -140,11 +144,33 @@ fn large_compiles_run_side_by_side_as_far_as_cores_and_memory_allow() {
     // The cores limit, and commit counts like physical memory.
     assert!(!beside(4, 1 << 20, 1 << 20));
     assert!(!admission::may_start(
-        1,
-        0,
+        &[Some(0)],
         4,
         Some((mib(8192), Some(mib(1024))))
     ));
+}
+
+#[test]
+fn a_long_compile_does_not_hide_what_later_ones_still_need() {
+    let mib = |mib: u64| mib << 20;
+    let beside = |started: &[u64], free: u64| {
+        let started: Vec<_> = started.iter().map(|&at| Some(mib(at))).collect();
+        admission::may_start(&started, 8, Some((mib(free), None)))
+    };
+    // One has run since 3500 MiB were free, and the title has taken most of that since.
+    assert!(beside(&[3500], 1237));
+    // The next has just started and has taken nothing yet: a third has to wait for it.
+    assert!(!beside(&[3500, 1237], 1237));
+    assert!(!beside(&[3500, 1663], 1663));
+    assert!(beside(&[3500, 1664], 1664));
+    // Once it has taken its part, that is no longer reserved.
+    assert!(beside(&[3500, 1664], 1152));
+    // Two young ones have 1024 to show between them, whatever the old one saw.
+    assert!(!beside(&[3500, 2175, 2175], 1875));
+    assert!(beside(&[3500, 2176, 2176], 1876));
+    // Without a reading at the start nothing counts as taken.
+    assert!(!admission::may_start(&[None], 8, Some((mib(1663), None))));
+    assert!(admission::may_start(&[None], 8, Some((mib(1664), None))));
 }
 
 #[test]

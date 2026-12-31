@@ -1,7 +1,7 @@
 //! Which large compiles run side by side: as many as cores and free memory allow. One that runs
 //! alone always starts. Which of the queued ones takes a free turn is [`super::queue`]'s choice.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 #[cfg(not(test))]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -97,24 +97,37 @@ fn free() -> Option<Free> {
     Some((64 << 30, None))
 }
 
-/// Whether one more may start beside `running` of them, given the most that was free when any of
-/// those started. What they need and have not yet taken stays reserved for as long as they run.
-pub(super) fn may_start(running: usize, free_before: u64, cap: usize, free: Option<Free>) -> bool {
-    if running == 0 {
+/// What the running compiles need and have not yet taken, given the free memory when each started,
+/// oldest first, and the free memory now.
+///
+/// One fall in free memory is counted once, however many run. It can only stand for compiles that
+/// ran while it happened, so the youngest ones are also looked at without the older: what was
+/// allocated during one long compile says nothing about those that have just started.
+fn not_yet_taken(started_with: &[Option<u64>], now: u64) -> u64 {
+    let mut most_free = 0;
+    let mut unshown = 0;
+    for (younger, start) in started_with.iter().rev().enumerate() {
+        most_free = most_free.max(start.unwrap_or(0));
+        let need = PER_COMPILE_BYTES.saturating_mul(younger as u64 + 1);
+        unshown = unshown.max(need.saturating_sub(most_free.saturating_sub(now)));
+    }
+    unshown
+}
+
+/// Whether one more may start beside those running, given the free memory when each of them
+/// started, oldest first. What they need and have not yet taken stays reserved for as long as
+/// they run.
+pub(super) fn may_start(started_with: &[Option<u64>], cap: usize, free: Option<Free>) -> bool {
+    if started_with.is_empty() {
         return true;
     }
-    if running >= cap {
+    if started_with.len() >= cap {
         return false;
     }
     // Unknown memory still obeys `cap` (which caps unknown-RAM platforms at `UNKNOWN_RAM_CAP`).
     free.is_none_or(|(phys, commit)| {
-        // One fall in free memory is counted once, however many run.
-        let taken = free_before.saturating_sub(phys);
-        let unshown = PER_COMPILE_BYTES
-            .saturating_mul(running as u64)
-            .saturating_sub(taken);
         let need = FLOOR_BYTES
-            .saturating_add(unshown)
+            .saturating_add(not_yet_taken(started_with, phys))
             .saturating_add(PER_COMPILE_BYTES);
         phys >= need && commit.is_none_or(|c| c >= need)
     })
@@ -129,7 +142,8 @@ struct Running {
 struct Gate {
     next: u64,
     waiting: VecDeque<u64>,
-    running: HashMap<u64, Running>,
+    /// By ticket, so oldest first: turns are given in that order.
+    running: BTreeMap<u64, Running>,
     sampling: bool,
 }
 
@@ -248,15 +262,12 @@ pub(super) fn enter(cancelled: impl Fn() -> bool) -> Option<Slot> {
                 CHANGED.notify_all();
                 return None;
             }
-            let before = state
+            let started_with: Vec<Option<u64>> = state
                 .running
                 .values()
-                .filter_map(|run| run.free_at_start)
-                .max()
-                .unwrap_or(0);
-            if state.waiting.front() == Some(&ticket)
-                && may_start(state.running.len(), before, cap, memory)
-            {
+                .map(|run| run.free_at_start)
+                .collect();
+            if state.waiting.front() == Some(&ticket) && may_start(&started_with, cap, memory) {
                 state.waiting.pop_front();
                 let phys = memory.map(|(phys, _)| phys);
                 state.running.insert(
