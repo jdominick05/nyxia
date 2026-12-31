@@ -1144,6 +1144,13 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_resource(
                 format: src_fmt,
             },
         ) => {
+            // Two resources can stand for one texture. It then holds what it would be given, and
+            // the host cannot copy a texture onto itself.
+            if dst_tex == src_tex {
+                drop(rec);
+                crate::cmdlist::epoch_pin::give_back_fresh_epoch(obj, fresh);
+                return;
+            }
             rec.end_pass_if_active(&*obj.state.host);
             if let Some(dual) = src.state.inner.dual_depth_uav.as_ref() {
                 sync_dual_range_storage_to_depth(

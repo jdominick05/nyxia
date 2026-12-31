@@ -632,6 +632,7 @@ pub(super) unsafe extern "win64" fn cmd_close(this: *mut c_void) -> HRESULT {
             return S_OK;
         }
         crate::trace::record_cmdlist_close_error();
+        crate::trace::report_failed_close(err, rec.last_error_op);
         crate::trace::trace_cmdlist_lifecycle_error_with_first_op(
             "Close",
             crate::trace::classify_host_pipeline_error(err),

@@ -1,7 +1,8 @@
 //! Unit tests for M8S (#171) command-list scalar pointer and clear rect-array validation.
 
 use super::super::copy::{
-    cmd_clear_depth_stencil_view, cmd_clear_render_target_view, cmd_copy_texture_region,
+    cmd_clear_depth_stencil_view, cmd_clear_render_target_view, cmd_copy_resource,
+    cmd_copy_texture_region,
 };
 use super::super::draws::{cmd_ia_set_index_buffer, cmd_om_set_blend_factor};
 use super::super::roots::checked_ffi_slice_len;
@@ -199,6 +200,38 @@ fn make_2d_texture_resource(
         0,
         tracker,
     )
+}
+
+#[test]
+fn a_copy_of_a_texture_onto_itself_does_nothing_and_does_not_fail_the_list() {
+    let host = Arc::new(ReplayTestHost::new());
+    let host_dyn: Arc<dyn HostGpu> = host.clone();
+    let tracker = UploadTracker::default();
+    let usage = TextureUsage {
+        copy_source: true,
+        copy_dest: true,
+        ..TextureUsage::NONE
+    };
+    let texture = make_2d_texture_resource(&host_dyn, &tracker, usage, ResourceState::CopySource);
+    let cl = new_command_list(
+        Arc::clone(&host_dyn),
+        Arc::new(DescriptorRegistry::default()),
+        Arc::new(BufferAddressRegistry::default()),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("command list");
+    // SAFETY: a live list and a live resource.
+    unsafe {
+        cmd_copy_resource(
+            cl.as_void_ptr(),
+            texture.as_void_ptr(),
+            texture.as_void_ptr(),
+        );
+    }
+    assert_eq!(cl.state.recording.lock().unwrap().replay_op_len(), 0);
+    // SAFETY: as above.
+    assert_eq!(unsafe { cmd_close(cl.as_void_ptr()) }, S_OK);
 }
 
 #[test]
