@@ -1492,8 +1492,7 @@ impl Session {
             self.other_total[i] += other[i];
         }
         let slow = ms >= CONTROL.limit_ms.load(Ordering::Relaxed) as f64;
-        // A slow frame can afford asking the OS again; the others take the sampler's value.
-        let faults_now = if slow { faults::sample() } else { None }.unwrap_or_else(faults::latest);
+        let faults_now = faults::latest();
         let hard_faults =
             faults_now.saturating_sub(std::mem::replace(&mut self.faults_seen, faults_now));
         if !slow {
