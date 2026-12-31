@@ -163,15 +163,14 @@ fn damaged(words: [u64; 4]) -> [u64; 4] {
 #[test]
 fn a_damaged_buffer_view_empties_the_slot() {
     let heap = Heap::with_buffer_views();
-    let other = Descriptor::Buffer(BufferView::raw(0x5000, 32));
-    let words = heap.token(other);
-    assert!(super::view_token::is_token_word(damaged(words)[0]));
+    let words = heap.token(Descriptor::Buffer(BufferView::raw(0x5000, 32)));
     let before = heap.accepted_writes();
     heap.write(SLOT, damaged(words));
     assert!(heap.sync());
     heap.assert_only_the_slot_is_empty();
+    assert_eq!(heap.synced(SLOT), 0);
     assert_eq!(heap.accepted_writes(), before + 1);
-    // Looked at again by each sync, and written once.
+    // Written once, however often it is scanned.
     assert!(heap.sync());
     assert_eq!(heap.accepted_writes(), before + 1);
     heap.write(SLOT, heap.token(heap.view));
@@ -180,22 +179,51 @@ fn a_damaged_buffer_view_empties_the_slot() {
 }
 
 #[test]
+fn a_buffer_view_damaged_in_place_empties_the_slot() {
+    let heap = Heap::with_buffer_views();
+    let words = damaged(heap.token(heap.view));
+    // The word the scan compares is the one it saw last.
+    assert_eq!(words[1], heap.synced(SLOT));
+    heap.write(SLOT, words);
+    assert!(heap.sync());
+    heap.assert_only_the_slot_is_empty();
+    assert_eq!(heap.synced(SLOT), 0);
+}
+
+#[test]
+fn a_number_that_looks_like_the_tag_does_not_make_a_token() {
+    let heap = Heap::with_buffer_views();
+    let mut words = damaged(heap.token(Descriptor::Buffer(BufferView::raw(0x5000, 32))));
+    // The number 0x1_xxxx whose lower half is the tag.
+    words[0] = words[0] & !0xFFFF_FFFF | 0x1_0000 | heap.token(heap.view)[0] & 0xFFFF;
+    assert!(super::view_token::is_token_word(words[0]));
+    let before = heap.accepted_writes();
+    heap.write(SLOT, words);
+    assert!(heap.sync());
+    heap.assert_only_the_slot_is_empty();
+    assert_eq!(heap.synced(SLOT), 0);
+    assert!(heap.sync());
+    assert_eq!(heap.accepted_writes(), before + 1);
+}
+
+#[test]
 fn a_half_written_token_is_taken_once_it_is_complete() {
     let heap = Heap::with_buffer_views();
     let old = heap.token(heap.view);
-    let new = heap.token(Descriptor::Buffer(BufferView::raw(0, 0)));
+    let Descriptor::Buffer(view) = heap.view else {
+        panic!("a buffer view");
+    };
+    let next = Descriptor::Buffer(BufferView::raw(view.address, 32));
+    let new = heap.token(next);
     assert_ne!(old[1], new[1]);
     heap.write(SLOT, [new[0], new[1], old[2], old[3]]);
     assert!(heap.sync());
     heap.assert_only_the_slot_is_empty();
-    heap.write(SLOT, old);
+    // Not recorded as judged: the word the scan compares stays the same when the rest arrives.
+    assert_eq!(heap.synced(SLOT), 0);
+    heap.write(SLOT, new);
     assert!(heap.sync());
-    // The second word stays the same when the rest arrives.
-    heap.write(SLOT, [old[0], old[1], new[2], new[3]]);
-    heap.sync();
-    heap.write(SLOT, old);
-    assert!(heap.sync());
-    assert_eq!(heap.slot(SLOT), CpuDescriptorSlot::Shader(heap.view));
+    assert_eq!(heap.slot(SLOT), CpuDescriptorSlot::Shader(next));
 }
 
 #[test]

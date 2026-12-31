@@ -236,7 +236,7 @@ fn ever_new_buffer_views_leave_the_table_empty() {
                     Some(meta),
                 )
                 .expect("token");
-            assert_eq!(words[0] >> 48, TAG);
+            assert_eq!(words[0] & 0xFFFF, TAG);
         }
     }
     assert_eq!(registry.token_counts(), (0, 0, 0));
