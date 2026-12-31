@@ -226,9 +226,10 @@ impl InlineTextureCache {
             .ok()
     }
 
-    /// Destroy up to the initial backlog above `leave` retired textures, at most half of the
-    /// time. A batch is not cut short, and textures retired after the drain starts are left for
-    /// a later pass or submission reap.
+    /// Destroy retired textures in batches of `DRAIN_BATCH`, at most half of the time, until the
+    /// initial excess count (`initial - leave`) has been destroyed, no more than `leave` remain,
+    /// or no progress is made for `DRAIN_PATIENCE`. A batch is not cut short, and any remaining
+    /// retired textures are left for submissions or a later pass.
     pub(crate) fn drain_retired(&self, host: &dyn HostGpu, leave: usize) {
         let initial = self.retired_count();
         if initial <= leave {

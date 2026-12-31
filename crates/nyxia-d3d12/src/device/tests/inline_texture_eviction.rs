@@ -177,12 +177,12 @@ impl HostGpu for DestroyTrackingHost {
             .push(texture);
         self.live_textures.fetch_sub(1, Relaxed);
         self.inner.destroy_texture(texture);
-        if let Some(hook) = self
+        let hook = self
             .destroy_hook
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .take()
-        {
+            .take();
+        if let Some(hook) = hook {
             hook();
         }
     }
