@@ -2,7 +2,7 @@
 
 use crate::heap::{
     BufferViewMeta, CpuDescriptorSlot, DeferredTextureViewReaper, DescriptorRegistry, HeapEntry,
-    MAX_DESCRIPTOR_HEAP_DESCRIPTORS, ResolvedCpuDescriptor, UavTextureSubresource,
+    MAX_DESCRIPTOR_HEAP_DESCRIPTORS, ResolvedCpuDescriptor, SomeSlots, UavTextureSubresource,
     XboxCopyTokenSlot, apply_slot_map_run, snapshot_slot_map_range,
 };
 use crate::trace::{trace_device_slot, trace_xbox_copy_desc_sv};
@@ -359,6 +359,35 @@ pub(crate) fn copy_host_descriptor_chunks(
     copy_host_descriptor_chunks_inner(host, descriptors, device_origin, chunks, total)
 }
 
+/// Hold the slots that `chunks` read and write. Until this drops no source changes between the
+/// reading of its mirror and the copy on the host, and no other writer comes between the copy and
+/// the record of it.
+fn hold_copied_slots<'a>(chunks: &'a [DescriptorCopyChunk]) -> Vec<SomeSlots<'a>> {
+    let mut heaps: Vec<&'a Arc<HeapEntry>> = Vec::new();
+    for heap in chunks
+        .iter()
+        .flat_map(|chunk| [&chunk.src_entry, &chunk.dst_entry])
+    {
+        if !heaps.iter().any(|known| Arc::ptr_eq(known, heap)) {
+            heaps.push(heap);
+        }
+    }
+    heaps.sort_unstable_by_key(|heap| Arc::as_ptr(heap));
+    let hold = |heap: &&'a Arc<HeapEntry>| {
+        let heap: &'a Arc<HeapEntry> = heap;
+        let read = chunks
+            .iter()
+            .filter(|chunk| Arc::ptr_eq(heap, &chunk.src_entry))
+            .map(|chunk| (chunk.src_slot, chunk.count));
+        let written = chunks
+            .iter()
+            .filter(|chunk| Arc::ptr_eq(heap, &chunk.dst_entry))
+            .map(|chunk| (chunk.dst_slot, chunk.count));
+        heap.order.ranges(read.chain(written))
+    };
+    heaps.iter().map(hold).collect()
+}
+
 fn copy_host_descriptor_chunks_inner(
     host: &dyn HostGpu,
     descriptors: &DescriptorRegistry,
@@ -414,6 +443,7 @@ fn copy_host_descriptor_chunks_inner(
     // Hold the shared scrub gate AFTER `sync_heap_range` completes (never nesting two read locks
     // on the same thread) across source snapshot, host copy, and destination mirror/token commit.
     let _scrub_guard = descriptors.lock_scrub_read();
+    let _ordered = hold_copied_slots(chunks);
     let Some(snapshot) = snapshot_copy_sources(chunks, total) else {
         return false;
     };
@@ -495,28 +525,6 @@ fn copy_host_descriptor_chunks_inner(
             ));
         }
     }
-    // Held until the mirrors say what the host heaps hold.
-    let mut dst_entries: Vec<&Arc<HeapEntry>> = Vec::new();
-    for chunk in chunks {
-        if !dst_entries
-            .iter()
-            .any(|entry| Arc::ptr_eq(entry, &chunk.dst_entry))
-        {
-            dst_entries.push(&chunk.dst_entry);
-        }
-    }
-    dst_entries.sort_unstable_by_key(|entry| Arc::as_ptr(entry));
-    let _ordered: Vec<_> = dst_entries
-        .iter()
-        .map(|entry| {
-            let into = chunks
-                .iter()
-                .filter(|chunk| Arc::ptr_eq(entry, &chunk.dst_entry));
-            entry
-                .order
-                .ranges(into.map(|chunk| (chunk.dst_slot, chunk.count)))
-        })
-        .collect();
     if !copies.is_empty() && host.copy_descriptors(&copies).is_err() {
         return false;
     }

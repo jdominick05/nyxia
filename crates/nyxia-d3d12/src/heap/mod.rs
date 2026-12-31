@@ -15,6 +15,7 @@ mod replaced_slot_tests;
 mod scan;
 mod slot_order;
 pub use slot_order::SlotOrder;
+pub(crate) use slot_order::SomeSlots;
 mod storage;
 #[cfg(test)]
 mod sweep_bench;

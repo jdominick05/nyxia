@@ -677,6 +677,42 @@ fn copy_descriptors_placed_partial_writability_and_retired_slots() {
 }
 
 #[test]
+fn a_copy_waits_until_its_source_is_written() {
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let registry = DescriptorRegistry::new();
+    let src = new_test_heap_entry(&host, 8);
+    let dst = new_test_heap_entry(&host, 8);
+    let views = make_texture_views(&*host, 2);
+    let [old, new] = [views[0], views[1]].map(Descriptor::Texture);
+    let write = |descriptor| {
+        host.write_descriptors(src.host_heap_id().unwrap(), 0, &[descriptor])
+            .expect("write");
+    };
+    write(old);
+    src.set_slot_tracked(0, CpuDescriptorSlot::Shader(old));
+    let chunks = [DescriptorCopyChunk {
+        dst_entry: Arc::clone(&dst),
+        dst_slot: 0,
+        src_entry: Arc::clone(&src),
+        src_slot: 0,
+        count: 1,
+    }];
+    std::thread::scope(|scope| {
+        // As every writer does: the host first, the mirror after it.
+        let held = src.order.some(std::iter::once(0));
+        write(new);
+        let copy = scope.spawn(|| {
+            copy_host_descriptor_chunks(&*host, &registry, DeviceOrigin::Windows, &chunks, 1)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        src.set_slot_tracked(0, CpuDescriptorSlot::Shader(new));
+        drop(held);
+        assert!(copy.join().expect("copy"));
+    });
+    assert_eq!(dst.slots.read().unwrap()[0], CpuDescriptorSlot::Shader(new));
+}
+
+#[test]
 fn address_index_resolves_many_heaps_rejects_overlaps_and_stays_in_lockstep_on_remove() {
     let registry = DescriptorRegistry::new();
     let mut owned: Vec<(u32, usize, Arc<HeapEntry>)> = Vec::new();
