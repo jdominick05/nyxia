@@ -1518,3 +1518,186 @@ fn va_table_upload_visibility_barrier_covers_all_stages_on_every_command_list_ki
     host.destroy_command_list(compute_cmd);
     host.destroy_command_list(gfx_cmd);
 }
+
+#[test]
+fn va_table_build_counts_track_fresh_cached_repeat_unsubmitted_and_independent_slots() {
+    let host = Arc::new(VaTestHost::new(256 * 1024 * 1024, true));
+    let reg = Arc::new(BufferAddressRegistry::default());
+    let timeline = Arc::new(DeviceTimeline::new());
+    let reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+    let owner = GpuVaTableOwner::new(
+        Arc::clone(&host) as Arc<dyn HostGpu>,
+        Arc::clone(&reg),
+        reaper,
+    );
+
+    assert_eq!(
+        owner.build_counts(),
+        VaTableBuildCounts {
+            total: 0,
+            repeat_generation: 0,
+        }
+    );
+
+    // 1. First build of (gen1, shadow0) on normal slot increments total only; fast-path cache hits
+    //    increment neither counter.
+    let (buf1, _) = host.alloc_real(4096);
+    reg.insert(0x1000_0000, 4096, buf1);
+    let b1 = owner.sync_snapshot().expect("sync v1");
+    assert_eq!(
+        owner.build_counts(),
+        VaTableBuildCounts {
+            total: 1,
+            repeat_generation: 0,
+        }
+    );
+    assert_eq!(owner.sync_snapshot().expect("cached v1"), b1);
+    assert_eq!(
+        owner.build_counts(),
+        VaTableBuildCounts {
+            total: 1,
+            repeat_generation: 0,
+        }
+    );
+
+    // 2. Normal and shadow_safe tables track built generations independently: building
+    //    shadow_safe at the same (gen1, shadow0) is fresh, while repeating it is a repeat.
+    let _safe1 = owner.sync_shadow_safe_snapshot().expect("safe sync v1");
+    assert_eq!(
+        owner.build_counts(),
+        VaTableBuildCounts {
+            total: 2,
+            repeat_generation: 0,
+        }
+    );
+    let _safe1_cached = owner.sync_shadow_safe_snapshot().expect("safe cached v1");
+    assert_eq!(
+        owner.build_counts(),
+        VaTableBuildCounts {
+            total: 2,
+            repeat_generation: 0,
+        }
+    );
+
+    // 3. Cross-path repeat: sync_snapshot followed by sync_snapshot_with_copy at the same
+    //    generation builds a DeviceLocal copy and counts as repeat_generation.
+    let cmd1 = host
+        .create_command_list(CommandListKind::Compute)
+        .expect("cmd1");
+    host.begin_command_list(cmd1).expect("begin cmd1");
+    let unsub1 = owner
+        .sync_snapshot_with_copy(cmd1, CommandListKind::Compute)
+        .expect("copy unsub1");
+    assert!(unsub1.uploaded_new_version);
+    assert_eq!(
+        owner.build_counts(),
+        VaTableBuildCounts {
+            total: 3,
+            repeat_generation: 1,
+        }
+    );
+
+    // 4. Multiple unsubmitted sync_snapshot_with_copy calls at the same generation each rebuild
+    //    and increment both total and repeat_generation.
+    let cmd2 = host
+        .create_command_list(CommandListKind::Compute)
+        .expect("cmd2");
+    host.begin_command_list(cmd2).expect("begin cmd2");
+    let unsub2 = owner
+        .sync_snapshot_with_copy(cmd2, CommandListKind::Compute)
+        .expect("copy unsub2");
+    assert!(unsub2.uploaded_new_version);
+    assert_eq!(
+        owner.build_counts(),
+        VaTableBuildCounts {
+            total: 4,
+            repeat_generation: 2,
+        }
+    );
+    host.end_command_list(cmd1).expect("end cmd1");
+    host.end_command_list(cmd2).expect("end cmd2");
+    unsub1.discard();
+    unsub2.commit_after_submit();
+
+    // Fast-path cache hit on DeviceLocal copy increments neither counter.
+    let cmd_hit = host
+        .create_command_list(CommandListKind::Compute)
+        .expect("cmd_hit");
+    host.begin_command_list(cmd_hit).expect("begin cmd_hit");
+    let hit = owner
+        .sync_snapshot_with_copy(cmd_hit, CommandListKind::Compute)
+        .expect("copy hit");
+    assert!(!hit.uploaded_new_version);
+    hit.commit_after_submit();
+    host.end_command_list(cmd_hit).expect("end cmd_hit");
+    assert_eq!(
+        owner.build_counts(),
+        VaTableBuildCounts {
+            total: 4,
+            repeat_generation: 2,
+        }
+    );
+
+    // 5. force_rebuild_snapshot at the same generation increments both counters.
+    let _forced = owner.force_rebuild_snapshot().expect("force rebuild");
+    assert_eq!(
+        owner.build_counts(),
+        VaTableBuildCounts {
+            total: 5,
+            repeat_generation: 3,
+        }
+    );
+
+    // 6. Advancing mutation_generation counts as a fresh build (repeat_generation unchanged).
+    let (buf2, _) = host.alloc_real(4096);
+    reg.insert(0x2000_0000, 4096, buf2);
+    let _b2 = owner.sync_snapshot().expect("sync v2");
+    assert_eq!(
+        owner.build_counts(),
+        VaTableBuildCounts {
+            total: 6,
+            repeat_generation: 3,
+        }
+    );
+
+    // 7. Advancing shadow_generation (same mutation_generation) counts as a fresh build, and
+    //    repeating it counts as a repeat; slots stay independent.
+    let mut_gen = reg.mutation_generation();
+    assert!(!owner.record_build_for_test(false, mut_gen, 1));
+    assert_eq!(
+        owner.build_counts(),
+        VaTableBuildCounts {
+            total: 7,
+            repeat_generation: 3,
+        }
+    );
+    assert!(!owner.record_build_for_test(true, mut_gen, 1));
+    assert_eq!(
+        owner.build_counts(),
+        VaTableBuildCounts {
+            total: 8,
+            repeat_generation: 3,
+        }
+    );
+    assert!(owner.record_build_for_test(true, mut_gen, 1));
+    assert_eq!(
+        owner.build_counts(),
+        VaTableBuildCounts {
+            total: 9,
+            repeat_generation: 4,
+        }
+    );
+
+    // 8. Bounded history evicts the oldest pair once more than capacity distinct pairs intervene.
+    let base_gen = mut_gen + 100;
+    assert!(!owner.record_build_for_test(false, base_gen, 0));
+    for offset in 1..=gpu_owner::RECENT_BUILD_HISTORY_CAPACITY as u64 {
+        assert!(!owner.record_build_for_test(false, base_gen + offset, 0));
+    }
+    // `base_gen` was evicted when the (capacity + 1)-th unique pair was recorded.
+    assert!(!owner.record_build_for_test(false, base_gen, 0));
+
+    host.destroy_command_list(cmd1);
+    host.destroy_command_list(cmd2);
+    host.destroy_command_list(cmd_hit);
+}

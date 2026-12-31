@@ -916,6 +916,24 @@ fn add_misc_entry(index: usize, delta: u64) {
     }
 }
 
+fn add_misc_entries<const N: usize>(entries: [(usize, u64); N]) {
+    if entries.iter().all(|&(_, delta)| delta == 0) {
+        return;
+    }
+    if with_thread(|state| {
+        let slot = state.ensure_totals();
+        for (index, delta) in entries {
+            slot.add_misc(index, delta);
+        }
+    })
+    .is_none()
+    {
+        for (index, delta) in entries {
+            totals::add_misc_fallback(index, delta);
+        }
+    }
+}
+
 /// `now - seen` in reported units.
 fn descriptor_scans(
     now: [u64; totals::DESCRIPTOR_COUNT],
@@ -1231,6 +1249,23 @@ pub(crate) fn add_list_rebegun() {
     }
 }
 
+/// Count one CPU VA-table snapshot build (`repeat_generation` when the built
+/// `(mutation_generation, shadow_generation)` pair was already built recently for that slot).
+#[inline]
+pub(crate) fn add_va_table_build(repeat_generation: bool) {
+    if !enabled() {
+        return;
+    }
+    if repeat_generation {
+        add_misc_entries([
+            (totals::misc::VA_TABLE_BUILDS, 1),
+            (totals::misc::VA_TABLE_REPEAT_GEN_BUILDS, 1),
+        ]);
+    } else {
+        add_misc_entry(totals::misc::VA_TABLE_BUILDS, 1);
+    }
+}
+
 /// The frame now being built.
 pub(crate) fn current_frame() -> u64 {
     FRAME_INDEX.load(Ordering::Relaxed)
@@ -1284,6 +1319,11 @@ pub struct SlowFrame {
     pub lists_created: u64,
     /// Begins of an already submitted list, which make a pool if its submission still runs.
     pub lists_rebegun: u64,
+    /// CPU VA-table snapshot builds performed during the frame.
+    pub va_table_builds: u64,
+    /// Subset of [`Self::va_table_builds`] that rebuilt a recently built generation for the same
+    /// table slot.
+    pub va_table_repeat_gen_builds: u64,
     /// Guest RAM re-hashed for shadow copies.
     pub shadow_mb_hashed: f64,
     /// Host queue submissions.
@@ -1331,6 +1371,11 @@ pub struct Snapshot {
     pub descriptors: DescriptorScans,
     /// Texture upload copies of all frames.
     pub uploads: UploadCopies,
+    /// CPU VA-table snapshot builds since the session began.
+    pub va_table_builds: u64,
+    /// Subset of [`Self::va_table_builds`] that rebuilt a recently built generation for the same
+    /// table slot.
+    pub va_table_repeat_gen_builds: u64,
     /// Hard page faults of the process since the session began; `None` where the OS does not
     /// give the count.
     pub hard_faults: Option<u64>,
@@ -1347,6 +1392,10 @@ struct Session {
     other_seen: [u64; COUNT],
     lists_created_seen: u64,
     lists_rebegun_seen: u64,
+    va_table_builds_start: u64,
+    va_table_builds_seen: u64,
+    va_table_repeat_gen_builds_start: u64,
+    va_table_repeat_gen_builds_seen: u64,
     hashed_seen: u64,
     submits_seen: u64,
     descriptors_start: [u64; totals::DESCRIPTOR_COUNT],
@@ -1381,6 +1430,10 @@ impl Session {
             other_seen: start.other_ns,
             lists_created_seen: start.misc[totals::misc::LISTS_CREATED],
             lists_rebegun_seen: start.misc[totals::misc::LISTS_REBEGUN],
+            va_table_builds_start: start.misc[totals::misc::VA_TABLE_BUILDS],
+            va_table_builds_seen: start.misc[totals::misc::VA_TABLE_BUILDS],
+            va_table_repeat_gen_builds_start: start.misc[totals::misc::VA_TABLE_REPEAT_GEN_BUILDS],
+            va_table_repeat_gen_builds_seen: start.misc[totals::misc::VA_TABLE_REPEAT_GEN_BUILDS],
             hashed_seen: start.misc[totals::misc::SHADOW_BYTES_HASHED],
             submits_seen: start.misc[totals::misc::SUBMITS],
             descriptors_start: start.descriptors,
@@ -1446,6 +1499,16 @@ impl Session {
         let rebegun_now = snapshot.misc[totals::misc::LISTS_REBEGUN];
         let lists_rebegun = rebegun_now
             .saturating_sub(std::mem::replace(&mut self.lists_rebegun_seen, rebegun_now));
+        let va_builds_now = snapshot.misc[totals::misc::VA_TABLE_BUILDS];
+        let va_table_builds = va_builds_now.saturating_sub(std::mem::replace(
+            &mut self.va_table_builds_seen,
+            va_builds_now,
+        ));
+        let va_repeat_now = snapshot.misc[totals::misc::VA_TABLE_REPEAT_GEN_BUILDS];
+        let va_table_repeat_gen_builds = va_repeat_now.saturating_sub(std::mem::replace(
+            &mut self.va_table_repeat_gen_builds_seen,
+            va_repeat_now,
+        ));
         let hashed_now = snapshot.misc[totals::misc::SHADOW_BYTES_HASHED];
         let hashed =
             hashed_now.saturating_sub(std::mem::replace(&mut self.hashed_seen, hashed_now));
@@ -1515,6 +1578,8 @@ impl Session {
                 .map(|(ns, waiter, queue, value)| (ns as f64 / 1e6, waiter, queue, value)),
             lists_created,
             lists_rebegun,
+            va_table_builds,
+            va_table_repeat_gen_builds,
             shadow_mb_hashed: hashed as f64 / (1024.0 * 1024.0),
             submits,
             descriptors: descriptor_scans(scans_now, scans_seen),
@@ -1649,6 +1714,13 @@ pub fn format_slow_frame(f: &SlowFrame) -> String {
             u.stage_ms
         );
     }
+    if f.va_table_builds > 0 || f.va_table_repeat_gen_builds > 0 {
+        let _ = write!(
+            line,
+            " va_table_builds={} va_table_repeat_gen_builds={}",
+            f.va_table_builds, f.va_table_repeat_gen_builds
+        );
+    }
     let _ = write!(line, " hard_faults={}", f.hard_faults);
     if !f.context.is_empty() {
         let _ = write!(line, " {}", f.context);
@@ -1724,6 +1796,10 @@ pub fn snapshot() -> Snapshot {
         readback: s.readback.clone(),
         descriptors: descriptor_scans(current.descriptors, s.descriptors_start),
         uploads: upload_copies(current.uploads, s.uploads_start),
+        va_table_builds: current.misc[totals::misc::VA_TABLE_BUILDS]
+            .saturating_sub(s.va_table_builds_start),
+        va_table_repeat_gen_builds: current.misc[totals::misc::VA_TABLE_REPEAT_GEN_BUILDS]
+            .saturating_sub(s.va_table_repeat_gen_builds_start),
         hard_faults: s
             .faults_start
             .and_then(|start| Some(faults::sample()?.saturating_sub(start))),
@@ -1762,6 +1838,10 @@ pub fn try_snapshot_read_only() -> Option<Snapshot> {
         readback: s.readback.clone(),
         descriptors: descriptor_scans(current.descriptors, s.descriptors_start),
         uploads: upload_copies(current.uploads, s.uploads_start),
+        va_table_builds: current.misc[totals::misc::VA_TABLE_BUILDS]
+            .saturating_sub(s.va_table_builds_start),
+        va_table_repeat_gen_builds: current.misc[totals::misc::VA_TABLE_REPEAT_GEN_BUILDS]
+            .saturating_sub(s.va_table_repeat_gen_builds_start),
         hard_faults: s
             .faults_start
             .map(|start| faults::latest().saturating_sub(start)),

@@ -100,6 +100,12 @@ pub(crate) struct SlowFrameSummary {
     /// Begins of an already submitted list.
     #[serde(default)]
     pub(crate) lists_rebegun: u64,
+    /// CPU VA-table snapshot builds performed during the frame.
+    #[serde(default)]
+    pub(crate) va_table_builds: u64,
+    /// Subset of `va_table_builds` that rebuilt a recently built generation for the same slot.
+    #[serde(default)]
+    pub(crate) va_table_repeat_gen_builds: u64,
     pub(crate) shadow_mb_hashed: f64,
     #[serde(default)]
     pub(crate) descriptors: DescriptorScanSummary,
@@ -158,6 +164,12 @@ pub(crate) struct FrameCostSummary {
     /// Texture upload copies of all frames.
     #[serde(default)]
     pub(crate) uploads: UploadCopySummary,
+    /// CPU VA-table snapshot builds across the session.
+    #[serde(default)]
+    pub(crate) va_table_builds: u64,
+    /// Subset of `va_table_builds` that rebuilt a recently built generation for the same slot.
+    #[serde(default)]
+    pub(crate) va_table_repeat_gen_builds: u64,
 }
 
 fn categories(ms: &CategoryMs) -> CategoryMap {
@@ -236,6 +248,8 @@ fn slow_frame(f: &SlowFrame) -> SlowFrameSummary {
         submits: f.submits,
         lists_created: f.lists_created,
         lists_rebegun: f.lists_rebegun,
+        va_table_builds: f.va_table_builds,
+        va_table_repeat_gen_builds: f.va_table_repeat_gen_builds,
         shadow_mb_hashed: f.shadow_mb_hashed,
         descriptors: descriptor_scans(f.descriptors),
         uploads: upload_copies(f.uploads),
@@ -298,6 +312,8 @@ impl FrameCostSummary {
             worst: s.worst.iter().map(slow_frame).collect(),
             descriptors: descriptor_scans(s.descriptors),
             uploads: upload_copies(s.uploads),
+            va_table_builds: s.va_table_builds,
+            va_table_repeat_gen_builds: s.va_table_repeat_gen_builds,
         }
     }
 
@@ -429,5 +445,45 @@ mod tests {
         }
         let back: FrameCostSummary = serde_json::from_str(&json).expect("parse");
         assert_eq!(back, summary);
+    }
+
+    #[test]
+    fn va_table_build_counts_round_trip_and_default_when_missing() {
+        let frame = SlowFrame {
+            frame: 4,
+            ms: 120.0,
+            va_table_builds: 5,
+            va_table_repeat_gen_builds: 3,
+            ..SlowFrame::default()
+        };
+        let source = Snapshot {
+            slow_frames: 1,
+            va_table_builds: 9,
+            va_table_repeat_gen_builds: 4,
+            worst: vec![frame],
+            ..Snapshot::default()
+        };
+        let summary = FrameCostSummary::from_snapshot(&source, SummarySnapshot::Final);
+        assert_eq!(summary.va_table_builds, 9);
+        assert_eq!(summary.va_table_repeat_gen_builds, 4);
+        assert_eq!(summary.worst[0].va_table_builds, 5);
+        assert_eq!(summary.worst[0].va_table_repeat_gen_builds, 3);
+
+        let json = serde_json::to_string(&summary).expect("serialize");
+        let back: FrameCostSummary = serde_json::from_str(&json).expect("parse");
+        assert_eq!(back, summary);
+
+        let mut old: serde_json::Value = serde_json::from_str(&json).expect("value");
+        let obj = old.as_object_mut().expect("root object");
+        obj.remove("va_table_builds");
+        obj.remove("va_table_repeat_gen_builds");
+        let worst_obj = old["worst"][0].as_object_mut().expect("worst object");
+        worst_obj.remove("va_table_builds");
+        worst_obj.remove("va_table_repeat_gen_builds");
+        let parsed: FrameCostSummary = serde_json::from_value(old).expect("parse old");
+        assert_eq!(parsed.va_table_builds, 0);
+        assert_eq!(parsed.va_table_repeat_gen_builds, 0);
+        assert_eq!(parsed.worst[0].va_table_builds, 0);
+        assert_eq!(parsed.worst[0].va_table_repeat_gen_builds, 0);
     }
 }

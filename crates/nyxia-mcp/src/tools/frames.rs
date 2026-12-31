@@ -203,6 +203,8 @@ pub fn call(root: &RunsRoot, args: &Map<String, Value>) -> CallToolResult {
                     submits: w.submits,
                     lists_created: w.lists_created,
                     lists_rebegun: w.lists_rebegun,
+                    va_table_builds: w.va_table_builds,
+                    va_table_repeat_gen_builds: w.va_table_repeat_gen_builds,
                     shadow_mb_hashed: round2(w.shadow_mb_hashed),
                     hard_faults: w.hard_faults,
                     readback_reason: w.readback_reason.clone(),

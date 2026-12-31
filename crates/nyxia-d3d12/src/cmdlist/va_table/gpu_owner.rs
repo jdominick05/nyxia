@@ -2,6 +2,7 @@
 //! transfer -> shader-read visibility barrier, and timeline-deferred buffer retirement via
 //! [`DeferredBufferReaper`] (`#932`).
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gantry_host_api::command::{Barrier, BufferCopy, BufferRange, CommandListKind};
@@ -55,6 +56,49 @@ enum TableStorageKind {
     DeviceLocal,
 }
 
+/// Read-only build counters for [`GpuVaTableOwner`], tracking every actual CPU snapshot build
+/// (excluding fast-path cache hits) and how many rebuilt a `(mutation_generation,
+/// shadow_generation)` pair already built recently for the same table slot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VaTableBuildCounts {
+    /// Total CPU VA-table snapshot builds performed across upload and device-local copy paths.
+    pub total: u64,
+    /// Subset of [`Self::total`] whose `(mutation_generation, shadow_generation)` pair was
+    /// already present in that slot's bounded recent-build history.
+    pub repeat_generation: u64,
+}
+
+#[cfg(test)]
+pub(super) const RECENT_BUILD_HISTORY_CAPACITY: usize = 64;
+#[cfg(not(test))]
+const RECENT_BUILD_HISTORY_CAPACITY: usize = 64;
+
+/// Bounded per-slot history of recently built `(mutation_generation, shadow_generation)` pairs.
+///
+/// With monotonic generations, a 64-entry window covers the latest pair plus in-flight
+/// out-of-order completions. A repeat can false-negative only if more than 64 distinct
+/// generations interleave between two builds of the same pair.
+#[derive(Default)]
+struct RecentBuildGenerations {
+    entries: VecDeque<(u64, u64)>,
+}
+
+impl RecentBuildGenerations {
+    /// Return `true` if `(mutation_generation, shadow_generation)` is already in the recent
+    /// window; otherwise record it (evicting the oldest entry when full) and return `false`.
+    fn record(&mut self, mutation_generation: u64, shadow_generation: u64) -> bool {
+        let pair = (mutation_generation, shadow_generation);
+        if self.entries.contains(&pair) {
+            return true;
+        }
+        if self.entries.len() >= RECENT_BUILD_HISTORY_CAPACITY {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(pair);
+        false
+    }
+}
+
 #[derive(Default)]
 struct GpuVaTableOwnerState {
     sentinels: Option<SentinelBuffers>,
@@ -64,11 +108,36 @@ struct GpuVaTableOwnerState {
     shadow_safe_active_binding: Option<VaTableBinding>,
     shadow_safe_active_storage: Option<TableStorageKind>,
     shadow_safe_latest_snapshot: Option<Arc<VaTableSnapshot>>,
+    builds_total: u64,
+    repeat_gen_builds_total: u64,
+    normal_recent_builds: RecentBuildGenerations,
+    shadow_safe_recent_builds: RecentBuildGenerations,
     /// Versions published by `VaTableUpload::commit_after_submit`.
     #[cfg(test)]
     published_versions: Vec<u64>,
     next_version: u64,
     retired_for_drop: bool,
+}
+
+impl GpuVaTableOwnerState {
+    fn record_build(
+        &mut self,
+        shadow_safe: bool,
+        mutation_generation: u64,
+        shadow_generation: u64,
+    ) -> bool {
+        let history = if shadow_safe {
+            &mut self.shadow_safe_recent_builds
+        } else {
+            &mut self.normal_recent_builds
+        };
+        let repeat = history.record(mutation_generation, shadow_generation);
+        self.builds_total = self.builds_total.saturating_add(1);
+        if repeat {
+            self.repeat_gen_builds_total = self.repeat_gen_builds_total.saturating_add(1);
+        }
+        repeat
+    }
 }
 
 struct PendingDeviceLocalTable {
@@ -307,6 +376,27 @@ impl GpuVaTableOwner {
             .clone()
     }
 
+    /// Return owner-level CPU VA-table snapshot build counts (excluding fast-path cache hits).
+    #[must_use]
+    pub fn build_counts(&self) -> VaTableBuildCounts {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        VaTableBuildCounts {
+            total: state.builds_total,
+            repeat_generation: state.repeat_gen_builds_total,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn record_build_for_test(
+        &self,
+        shadow_safe: bool,
+        mutation_generation: u64,
+        shadow_generation: u64,
+    ) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.record_build(shadow_safe, mutation_generation, shadow_generation)
+    }
+
     /// Return the latest committed snapshot build and fragmentation telemetry, if any.
     #[must_use]
     pub fn latest_stats(&self) -> Option<VaTableBuildStats> {
@@ -483,6 +573,14 @@ impl GpuVaTableOwner {
         );
         let payload = snapshot.to_gpu_bytes();
         let byte_size = payload.len() as u64;
+        // Record every actual CPU snapshot build (even if buffer creation, sentinel allocation,
+        // or the post-build recheck fails/returns early), then report to `frame_cost` outside
+        // `self.state` to avoid any lock-order coupling.
+        let repeat_generation = {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.record_build(shadow_safe, snapshot.mutation_generation, shadow_gen)
+        };
+        crate::frame_cost::add_va_table_build(repeat_generation);
 
         let desc = BufferDesc::new(
             byte_size,
@@ -673,23 +771,45 @@ impl GpuVaTableOwner {
         let payload = snapshot.to_gpu_bytes();
         let byte_size = payload.len() as u64;
 
+        enum CopyBuildPrep {
+            AlreadyCommitted(VaTableBinding),
+            Upload {
+                sentinels: SentinelBuffers,
+                version: u64,
+            },
+        }
+
         // Ensure sentinels and re-check whether a committed device-local table already matches.
-        let (sentinels, version) = {
+        // Record the CPU build inside the same lock acquisition (before `ensure_sentinels_locked`
+        // and the post-build recheck), then report to `frame_cost` outside `self.state`.
+        let (prep_res, repeat_generation) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let sentinels = self.ensure_sentinels_locked(&mut state)?;
-            let (slot_storage, slot_binding) = if shadow_safe {
-                (
-                    state.shadow_safe_active_storage,
-                    state.shadow_safe_active_binding,
-                )
-            } else {
-                (state.active_storage, state.active_binding)
-            };
-            if slot_storage == Some(TableStorageKind::DeviceLocal)
-                && let Some(existing) = slot_binding
-                && existing.mutation_generation >= snapshot.mutation_generation
-                && existing.shadow_generation == shadow_gen
-            {
+            let repeat = state.record_build(shadow_safe, snapshot.mutation_generation, shadow_gen);
+            let res = self.ensure_sentinels_locked(&mut state).map(|sentinels| {
+                let (slot_storage, slot_binding) = if shadow_safe {
+                    (
+                        state.shadow_safe_active_storage,
+                        state.shadow_safe_active_binding,
+                    )
+                } else {
+                    (state.active_storage, state.active_binding)
+                };
+                if slot_storage == Some(TableStorageKind::DeviceLocal)
+                    && let Some(existing) = slot_binding
+                    && existing.mutation_generation >= snapshot.mutation_generation
+                    && existing.shadow_generation == shadow_gen
+                {
+                    return CopyBuildPrep::AlreadyCommitted(existing);
+                }
+                let version = state.next_version.saturating_add(1);
+                state.next_version = version;
+                CopyBuildPrep::Upload { sentinels, version }
+            });
+            (res, repeat)
+        };
+        crate::frame_cost::add_va_table_build(repeat_generation);
+        let (sentinels, version) = match prep_res? {
+            CopyBuildPrep::AlreadyCommitted(existing) => {
                 return Ok(VaTableUpload {
                     binding: existing,
                     uploaded_new_version: false,
@@ -698,9 +818,7 @@ impl GpuVaTableOwner {
                     pending: None,
                 });
             }
-            let version = state.next_version.saturating_add(1);
-            state.next_version = version;
-            (sentinels, version)
+            CopyBuildPrep::Upload { sentinels, version } => (sentinels, version),
         };
         snapshot.version = version;
 

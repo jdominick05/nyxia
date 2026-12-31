@@ -507,6 +507,8 @@ pub struct SlowFrameSummary {
     pub submits: u64,
     pub lists_created: u64,
     pub lists_rebegun: u64,
+    pub va_table_builds: u64,
+    pub va_table_repeat_gen_builds: u64,
     pub shadow_mb_hashed: f64,
     pub descriptors: DescriptorScanSummary,
     pub uploads: UploadCopySummary,
@@ -530,5 +532,7 @@ pub struct FrameCostSummary {
     pub in_progress_ms: f64,
     pub hard_faults: Option<u64>,
     pub slow_frames_hard_faults: u64,
+    pub va_table_builds: u64,
+    pub va_table_repeat_gen_builds: u64,
     pub worst: Vec<SlowFrameSummary>,
 }
