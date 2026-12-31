@@ -31,7 +31,7 @@ use crate::types::{
 
 use super::RecentSet;
 use super::address_index::HeapTable;
-use super::commit::commit_in_pieces;
+use super::commit::Target;
 use super::encoding::{
     DESCRIPTOR_HANDLE_INCREMENT, MAX_XBOX_DESC_TOKENS, decode_xbox_desc_token,
     encode_xbox_desc_token,
@@ -1349,17 +1349,15 @@ impl DescriptorRegistry {
                 crate::frame_cost::add_descriptor_mirror_cost(&cost);
                 return read_all;
             }
-            let committed = commit_in_pieces(
+            let target = Target {
                 host,
                 host_heap,
                 entry,
-                null_desc,
+                null: null_desc,
                 uses_last_synced,
-                resolved,
-                cleared,
                 timing,
-                &mut cost,
-            );
+            };
+            let committed = target.commit_all(&self.scan_pool, resolved, cleared, &mut cost);
             mirrored_count = committed.mirrored;
             cleared_count = committed.cleared;
             undisturbed &= committed.undisturbed;

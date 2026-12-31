@@ -12,6 +12,8 @@ use gantry_host_api::descriptor::{Descriptor, DescriptorRange};
 
 use crate::frame_cost::DescriptorMirrorCost;
 
+use crate::resource::UploadPreparePool;
+
 use super::registry::{ClearedTokenCandidate, ResolvedMirrorEntry};
 use super::storage::{
     CpuDescriptorSlot, HeapEntry, apply_texture_view_slot_change, slot_texture_view_id,
@@ -276,64 +278,143 @@ fn empty_refused(
 
 /// Slots a commit holds at once.
 const PIECE_SLOTS: usize = 32;
+/// Slots a thread takes at once.
+const JOB_SLOTS: usize = 4 * PIECE_SLOTS;
 
-/// [`commit`], holding the slots in the heap's `order`. A sync of a whole heap finds thousands of
-/// them all over it. Held together they would keep every thread that records from its few, so they
-/// are committed a piece at a time.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn commit_in_pieces(
-    host: &dyn HostGpu,
-    host_heap: DescriptorHeapId,
-    entry: &HeapEntry,
-    null: Descriptor,
-    uses_last_synced: bool,
-    resolved: Vec<ResolvedMirrorEntry>,
-    cleared: Vec<ClearedTokenCandidate>,
-    timing: bool,
-    cost: &mut DescriptorMirrorCost,
-) -> Committed {
-    let mut all = Committed {
+/// Where the slots of a sync go.
+#[derive(Clone, Copy)]
+pub(super) struct Target<'a> {
+    pub(super) host: &'a dyn HostGpu,
+    pub(super) host_heap: DescriptorHeapId,
+    pub(super) entry: &'a HeapEntry,
+    pub(super) null: Descriptor,
+    pub(super) uses_last_synced: bool,
+    pub(super) timing: bool,
+}
+
+impl Committed {
+    const NOTHING: Self = Self {
         mirrored: 0,
         cleared: 0,
         undisturbed: true,
     };
-    let mut piece = |resolved: Vec<ResolvedMirrorEntry>, cleared: Vec<ClearedTokenCandidate>| {
-        let clock = || timing.then(Instant::now);
+
+    fn add(&mut self, other: &Self) {
+        self.mirrored += other.mirrored;
+        self.cleared += other.cleared;
+        self.undisturbed &= other.undisturbed;
+    }
+}
+
+impl Target<'_> {
+    /// [`commit`], holding the slots in the heap's `order`. A sync of a whole heap finds
+    /// thousands of them all over it. Held together they would keep every thread that records
+    /// from its few, so they are committed a piece at a time, and by several threads of `pool`.
+    pub(super) fn commit_all(
+        self,
+        pool: &UploadPreparePool,
+        resolved: Vec<ResolvedMirrorEntry>,
+        cleared: Vec<ClearedTokenCandidate>,
+        cost: &mut DescriptorMirrorCost,
+    ) -> Committed {
+        if resolved.len() + cleared.len() <= PIECE_SLOTS {
+            return self.commit_piece(resolved, cleared, cost);
+        }
+        let resolved_jobs = resolved.chunks(JOB_SLOTS).map(|some| Job {
+            target: (&raw const self).cast(),
+            resolved: some.to_vec(),
+            cleared: Vec::new(),
+        });
+        let cleared_jobs = cleared.chunks(JOB_SLOTS).map(|some| Job {
+            target: (&raw const self).cast(),
+            resolved: Vec::new(),
+            cleared: some.to_vec(),
+        });
+        let jobs: Vec<Job> = resolved_jobs.chain(cleared_jobs).collect();
+        let done = pool.execute_batch(
+            jobs,
+            pool.max_workers(),
+            crate::frame_cost::Category::Descriptors,
+            |job: &Job| {
+                // SAFETY: `target` points to this call's `self`, and `execute_batch` returns only
+                // when every job is done.
+                let target: &Target<'_> = unsafe { &*job.target };
+                Some(target.commit_job(job))
+            },
+            |_| None,
+        );
+        let mut all = Committed::NOTHING;
+        for one in done {
+            // The slots of a job that did not finish still differ for the next sync.
+            let Some((committed, spent)) = one else {
+                all.undisturbed = false;
+                continue;
+            };
+            all.add(&committed);
+            cost.host_writes += spent.host_writes;
+            cost.lock += spent.lock;
+            cost.commit += spent.commit;
+            cost.host += spent.host;
+        }
+        all
+    }
+
+    fn commit_job(self, job: &Job) -> (Committed, DescriptorMirrorCost) {
+        let mut cost = DescriptorMirrorCost::default();
+        let mut all = Committed::NOTHING;
+        for some in job.resolved.chunks(PIECE_SLOTS) {
+            all.add(&self.commit_piece(some.to_vec(), Vec::new(), &mut cost));
+        }
+        for some in job.cleared.chunks(PIECE_SLOTS) {
+            all.add(&self.commit_piece(Vec::new(), some.to_vec(), &mut cost));
+        }
+        (all, cost)
+    }
+
+    fn commit_piece(
+        self,
+        resolved: Vec<ResolvedMirrorEntry>,
+        cleared: Vec<ClearedTokenCandidate>,
+        cost: &mut DescriptorMirrorCost,
+    ) -> Committed {
+        let clock = || self.timing.then(Instant::now);
         let spent = |start: Option<Instant>| start.map_or(Duration::ZERO, |at| at.elapsed());
         let locking = clock();
         let resolved_slots = resolved.iter().map(|item| item.slot);
         let cleared_slots = cleared.iter().map(|item| item.slot);
-        let _ordered = entry.order.some(resolved_slots.chain(cleared_slots));
+        let _ordered = self.entry.order.some(resolved_slots.chain(cleared_slots));
         cost.lock += spent(locking);
         let committing = clock();
         let done = commit(
-            host,
-            host_heap,
-            entry,
-            null,
-            uses_last_synced,
+            self.host,
+            self.host_heap,
+            self.entry,
+            self.null,
+            self.uses_last_synced,
             resolved,
             cleared,
-            timing,
+            self.timing,
             cost,
         );
         cost.commit += spent(committing);
-        all.mirrored += done.mirrored;
-        all.cleared += done.cleared;
-        all.undisturbed &= done.undisturbed;
-    };
-    if resolved.len() + cleared.len() <= PIECE_SLOTS {
-        piece(resolved, cleared);
-    } else {
-        for some in resolved.chunks(PIECE_SLOTS) {
-            piece(some.to_vec(), Vec::new());
-        }
-        for some in cleared.chunks(PIECE_SLOTS) {
-            piece(Vec::new(), some.to_vec());
-        }
+        done
     }
-    all
 }
+
+/// Some slots of one sync, for one thread.
+struct Job {
+    target: *const Target<'static>,
+    resolved: Vec<ResolvedMirrorEntry>,
+    cleared: Vec<ClearedTokenCandidate>,
+}
+
+// SAFETY: What `target` points to is only read, and everything in it may be shared by threads.
+unsafe impl Send for Job {}
+
+const _: () = {
+    const fn shared<T: Sync>() {}
+    shared::<Target<'static>>();
+};
 
 /// Write `resolved` descriptors and a `null` one for each of `cleared` to the host, and record
 /// what it accepted. The caller holds all their slots in the heap's `order`.
