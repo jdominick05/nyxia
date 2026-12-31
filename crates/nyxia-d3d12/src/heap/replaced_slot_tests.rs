@@ -150,6 +150,64 @@ fn an_unknown_token_empties_the_slot_once() {
     assert_eq!(heap.slot(SLOT), CpuDescriptorSlot::Shader(heap.view));
 }
 
+/// The token of a buffer view after the title stored a number over its first four bytes.
+fn damaged(words: [u64; 4]) -> [u64; 4] {
+    [
+        words[0] & !0xFFFF_FFFF | 0x1234,
+        words[1],
+        words[2],
+        words[3],
+    ]
+}
+
+#[test]
+fn a_damaged_buffer_view_empties_the_slot() {
+    let heap = Heap::with_buffer_views();
+    let other = Descriptor::Buffer(BufferView::raw(0x5000, 32));
+    let words = heap.token(other);
+    assert!(super::view_token::is_token_word(damaged(words)[0]));
+    let before = heap.accepted_writes();
+    heap.write(SLOT, damaged(words));
+    assert!(heap.sync());
+    heap.assert_only_the_slot_is_empty();
+    assert_eq!(heap.accepted_writes(), before + 1);
+    // Looked at again by each sync, and written once.
+    assert!(heap.sync());
+    assert_eq!(heap.accepted_writes(), before + 1);
+    heap.write(SLOT, heap.token(heap.view));
+    assert!(heap.sync());
+    assert_eq!(heap.slot(SLOT), CpuDescriptorSlot::Shader(heap.view));
+}
+
+#[test]
+fn a_half_written_token_is_taken_once_it_is_complete() {
+    let heap = Heap::with_buffer_views();
+    let old = heap.token(heap.view);
+    let new = heap.token(Descriptor::Buffer(BufferView::raw(0, 0)));
+    assert_ne!(old[1], new[1]);
+    heap.write(SLOT, [new[0], new[1], old[2], old[3]]);
+    assert!(heap.sync());
+    heap.assert_only_the_slot_is_empty();
+    heap.write(SLOT, old);
+    assert!(heap.sync());
+    // The second word stays the same when the rest arrives.
+    heap.write(SLOT, [old[0], old[1], new[2], new[3]]);
+    heap.sync();
+    heap.write(SLOT, old);
+    assert!(heap.sync());
+    assert_eq!(heap.slot(SLOT), CpuDescriptorSlot::Shader(heap.view));
+}
+
+#[test]
+fn a_damaged_buffer_view_empties_a_heap_without_synced_words_too() {
+    let heap = Heap::with_buffer_views();
+    heap.entry.last_synced.lock().expect("words").clear();
+    let words = heap.token(Descriptor::Buffer(BufferView::raw(0x5000, 32)));
+    heap.write(SLOT, damaged(words));
+    assert!(heap.sync());
+    heap.assert_only_the_slot_is_empty();
+}
+
 #[test]
 fn a_refused_descriptor_empties_the_slot_and_is_tried_again() {
     let heap = Heap::with_buffer_views();
