@@ -243,7 +243,7 @@ fn record(
 /// the old descriptor must not stay readable: a shader that expects a texture would take the
 /// address in an old buffer view for a texture index. Their last judged words are forgotten: the
 /// next sync offers the new descriptor again, and also takes the old one if the title writes it
-/// back.
+/// back. Returns how many slots it emptied.
 fn empty_refused(
     writes: &mut HostWrites<'_>,
     entry: &HeapEntry,
@@ -251,7 +251,7 @@ fn empty_refused(
     null: Descriptor,
     uses_last_synced: bool,
     mut refused: Vec<u32>,
-) {
+) -> u64 {
     refused.retain(|&slot| {
         slots.get(slot as usize).is_some_and(|current| {
             !matches!(current, CpuDescriptorSlot::Empty)
@@ -259,7 +259,7 @@ fn empty_refused(
         })
     });
     if refused.is_empty() {
-        return;
+        return 0;
     }
     writes.write_runs(&mut refused, |&slot| slot, |_| null);
     let emptied: Vec<ClearedTokenCandidate> = refused
@@ -271,6 +271,7 @@ fn empty_refused(
         })
         .collect();
     record(entry, slots, null, uses_last_synced, &[], &emptied);
+    emptied.len() as u64
 }
 
 /// Write `resolved` descriptors and a `null` one for each of `cleared` to the host, and record
@@ -308,10 +309,10 @@ pub(super) fn commit(
         .write_runs(&mut cleared, |item| item.slot, |_| null)
         .is_empty();
     record(entry, slots, null, uses_last_synced, &resolved, &cleared);
-    empty_refused(&mut writes, entry, slots, null, uses_last_synced, refused);
+    let emptied = empty_refused(&mut writes, entry, slots, null, uses_last_synced, refused);
     Committed {
         mirrored: resolved.len() as u64,
-        cleared: cleared.len() as u64,
+        cleared: cleared.len() as u64 + emptied,
         undisturbed,
     }
 }

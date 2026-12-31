@@ -8,7 +8,8 @@ use gantry_host_api::mock::MockHost;
 use gantry_host_api::resource::{BufferDesc, BufferUsage};
 use gantry_host_api::{DescriptorHeapId, HostGpu, TextureViewId};
 
-use super::registry::{DescriptorRegistry, null_descriptor_for_heap};
+use super::commit::commit;
+use super::registry::{DescriptorRegistry, ResolvedMirrorEntry, null_descriptor_for_heap};
 use super::storage::{
     CpuDescriptorSlot, HeapCpuBacking, HeapEntry, OwnedHeapBacking,
     try_alloc_descriptor_heap_storage,
@@ -180,4 +181,37 @@ fn the_old_descriptor_comes_back_when_the_title_writes_it_back() {
     assert!(heap.sync());
     assert_eq!(heap.slot(SLOT), CpuDescriptorSlot::Shader(heap.view));
     assert_eq!(heap.synced(SLOT), old[1]);
+}
+
+#[test]
+fn a_slot_emptied_after_a_refusal_counts_as_cleared() {
+    let heap = Heap::with_buffer_views();
+    let run = || {
+        commit(
+            &*heap.host,
+            heap.host_heap,
+            &heap.entry,
+            &mut heap.entry.slots.write().expect("slots"),
+            null_descriptor_for_heap(TY).expect("null"),
+            true,
+            vec![ResolvedMirrorEntry {
+                slot: SLOT,
+                prev_w1: heap.synced(SLOT),
+                packed_w1: 1,
+                desc: Descriptor::Texture(TextureViewId::new(9, 1)),
+                uav_subresource: None,
+                buffer_view_meta: None,
+            }],
+            Vec::new(),
+            false,
+            &mut Default::default(),
+        )
+    };
+    let first = run();
+    assert_eq!((first.mirrored, first.cleared), (0, 1));
+    assert!(!first.undisturbed);
+    heap.assert_only_the_slot_is_empty();
+    // Empty by now: refused again, and nothing left to clear.
+    let second = run();
+    assert_eq!((second.mirrored, second.cleared), (0, 0));
 }
