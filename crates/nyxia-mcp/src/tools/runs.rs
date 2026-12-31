@@ -16,7 +16,7 @@ use crate::sandbox::RunsRoot;
 use crate::summary::load_summary;
 use crate::verdict::{VerdictKind, classify_run};
 
-use super::{opt_str, opt_usize_clamped, read_only_annotations, sandbox_tool_error};
+use super::{opt_bool, opt_str, opt_usize_clamped, read_only_annotations, sandbox_tool_error};
 
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 500;
@@ -34,7 +34,24 @@ struct RunSummaryItem {
     has_stderr: bool,
     has_summary: bool,
     has_mem_csv: bool,
+    has_frame_inspect: bool,
     picture_count: usize,
+}
+
+impl RunSummaryItem {
+    fn has_any_artifact(&self) -> bool {
+        self.has_stderr
+            || self.has_summary
+            || self.has_mem_csv
+            || self.has_frame_inspect
+            || self.picture_count > 0
+    }
+}
+
+fn is_non_run_dir_name(name: &str) -> bool {
+    name.starts_with("vk_pipeline_cache.")
+        || name.starts_with("spvcache.")
+        || name.eq_ignore_ascii_case("tools")
 }
 
 /// MCP tool definition for `runs`.
@@ -43,7 +60,7 @@ pub fn definition() -> ToolDefinition {
     ToolDefinition {
         name: "runs",
         title: "List Runs",
-        description: "List run subfolders in the runs directory with last modified time, duration (elapsed_ms), state (running or ended), last observed frame, and present artifacts. Default limit 50 (max 500); includes a note when entries are omitted.",
+        description: "List run subfolders in the runs directory with last modified time, duration (elapsed_ms), state (running or ended), last observed frame, and present artifacts (including has_frame_inspect). Excludes cache/helper directories and empty non-run directories unless include_non_runs=true. Default limit 50 (max 500); includes a note when entries are omitted.",
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -51,6 +68,11 @@ pub fn definition() -> ToolDefinition {
                     "type": "string",
                     "enum": ["running", "ended"],
                     "description": "Optional filter by run state."
+                },
+                "include_non_runs": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Include cache/helper directories (vk_pipeline_cache.*, spvcache.*, tools) and directories with no run artifacts (default false)."
                 },
                 "limit": {
                     "type": "integer",
@@ -78,9 +100,18 @@ pub fn definition() -> ToolDefinition {
                             "has_stderr": { "type": "boolean" },
                             "has_summary": { "type": "boolean" },
                             "has_mem_csv": { "type": "boolean" },
+                            "has_frame_inspect": { "type": "boolean" },
                             "picture_count": { "type": "integer" }
                         },
-                        "required": ["run", "state", "has_stderr", "has_summary", "has_mem_csv", "picture_count"]
+                        "required": [
+                            "run",
+                            "state",
+                            "has_stderr",
+                            "has_summary",
+                            "has_mem_csv",
+                            "has_frame_inspect",
+                            "picture_count"
+                        ]
                     }
                 },
                 "total": { "type": "integer" },
@@ -108,6 +139,10 @@ pub fn call(root: &RunsRoot, args: &Map<String, Value>) -> CallToolResult {
         Ok(None) => None,
         Err(err) => return err,
     };
+    let include_non_runs = match opt_bool(args, "include_non_runs", false) {
+        Ok(v) => v,
+        Err(err) => return err,
+    };
     let limit = match opt_usize_clamped(args, "limit", DEFAULT_LIMIT, 1, MAX_LIMIT) {
         Ok(v) => v,
         Err(err) => return err,
@@ -120,7 +155,13 @@ pub fn call(root: &RunsRoot, args: &Map<String, Value>) -> CallToolResult {
 
     let mut items: Vec<RunSummaryItem> = Vec::with_capacity(entries.len());
     for entry in entries {
+        if !include_non_runs && is_non_run_dir_name(&entry.name) {
+            continue;
+        }
         let item = inspect_run_entry(root, &entry.name, &entry.path);
+        if !include_non_runs && !item.has_any_artifact() {
+            continue;
+        }
         if state_filter.is_some_and(|want| item.state != want) {
             continue;
         }
@@ -157,9 +198,14 @@ pub fn call(root: &RunsRoot, args: &Map<String, Value>) -> CallToolResult {
         let mtime = item
             .modified_unix_s
             .map_or_else(|| "unknown".to_owned(), |t| t.to_string());
+        let fi_tag = if item.has_frame_inspect {
+            " | frame_inspect=yes"
+        } else {
+            ""
+        };
         let _ = writeln!(
             text,
-            "- {} | state={} | elapsed={} | last_frame={} | mtime_s={} | pngs={}",
+            "- {} | state={} | elapsed={} | last_frame={} | mtime_s={} | pngs={}{fi_tag}",
             item.run, item.state, dur, frame, mtime, item.picture_count
         );
     }
@@ -193,6 +239,10 @@ fn inspect_run_entry(root: &RunsRoot, name: &str, run_dir: &Path) -> RunSummaryI
         .flatten();
     let mem_csv_path = root
         .resolve_optional_run_file(run_dir, "mem.csv")
+        .ok()
+        .flatten();
+    let frame_inspect_path = root
+        .resolve_optional_run_file(run_dir, "frame_inspect/frame_inspect.json")
         .ok()
         .flatten();
 
@@ -235,6 +285,7 @@ fn inspect_run_entry(root: &RunsRoot, name: &str, run_dir: &Path) -> RunSummaryI
         stderr_path.as_deref(),
         summary_path.as_deref(),
         mem_csv_path.as_deref(),
+        frame_inspect_path.as_deref(),
     );
     let picture_count = discover_png_paths(root, run_dir).len();
 
@@ -247,6 +298,7 @@ fn inspect_run_entry(root: &RunsRoot, name: &str, run_dir: &Path) -> RunSummaryI
         has_stderr: stderr_path.is_some(),
         has_summary: summary_path.is_some(),
         has_mem_csv: mem_csv_path.is_some(),
+        has_frame_inspect: frame_inspect_path.is_some(),
         picture_count,
     }
 }
@@ -256,9 +308,13 @@ fn newest_mtime_unix_s(
     stderr: Option<&Path>,
     summary: Option<&Path>,
     mem_csv: Option<&Path>,
+    frame_inspect: Option<&Path>,
 ) -> Option<u64> {
     let mut best = path_mtime_s(run_dir);
-    for p in [stderr, summary, mem_csv].into_iter().flatten() {
+    for p in [stderr, summary, mem_csv, frame_inspect]
+        .into_iter()
+        .flatten()
+    {
         if let Some(t) = path_mtime_s(p) {
             best = Some(best.map_or(t, |cur| cur.max(t)));
         }
