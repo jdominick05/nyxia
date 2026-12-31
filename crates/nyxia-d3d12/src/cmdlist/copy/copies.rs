@@ -1067,6 +1067,17 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_resource(
     }) else {
         return;
     };
+    // What is copied onto itself holds what it would be given, and the host refuses such a copy.
+    // Two resources can stand for one texture.
+    let onto_itself = match (dst.state.inner.handle, src.state.inner.handle) {
+        (ResourceHandle::Texture { id: dst, .. }, ResourceHandle::Texture { id: src, .. }) => {
+            dst == src
+        }
+        _ => std::ptr::eq(dst, src),
+    };
+    if onto_itself {
+        return;
+    }
     let mut rec = obj
         .state
         .recording
@@ -1094,10 +1105,6 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_resource(
             let size = dst.state.inner.desc.width.min(src.state.inner.desc.width);
             let dst_off = dst_h.host_offset;
             let src_off = src_h.host_offset;
-            // As for a texture below: the bytes are where they would go.
-            if (dst_buf, dst_off) == (src_buf, src_off) {
-                return;
-            }
             if dst_off.checked_add(size).is_none() || src_off.checked_add(size).is_none() {
                 rec.record_err_for("CopyResource", Err(GpuError::OutOfRange));
                 return;
@@ -1148,14 +1155,6 @@ pub(in crate::cmdlist) unsafe extern "win64" fn cmd_copy_resource(
                 format: src_fmt,
             },
         ) => {
-            // Two resources can stand for one texture. It then holds what it would be given, and
-            // the host cannot copy a texture onto itself.
-            if dst_tex == src_tex {
-                if fresh {
-                    rec.release_recording_epoch();
-                }
-                return;
-            }
             rec.end_pass_if_active(&*obj.state.host);
             if let Some(dual) = src.state.inner.dual_depth_uav.as_ref() {
                 sync_dual_range_storage_to_depth(

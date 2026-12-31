@@ -203,7 +203,7 @@ fn make_2d_texture_resource(
 }
 
 #[test]
-fn a_copy_of_a_texture_onto_itself_does_nothing_and_does_not_fail_the_list() {
+fn a_copy_of_a_resource_onto_itself_does_nothing_and_does_not_fail_the_list() {
     let host = Arc::new(ReplayTestHost::new());
     let host_dyn: Arc<dyn HostGpu> = host.clone();
     let tracker = UploadTracker::default();
@@ -223,22 +223,21 @@ fn a_copy_of_a_texture_onto_itself_does_nothing_and_does_not_fail_the_list() {
     .expect("command list");
     let timeline = Arc::new(crate::resource::DeviceTimeline::new());
     cl.state.recording.lock().unwrap().device_timeline = Some(Arc::clone(&timeline));
-    let copy_onto_itself = || {
+    let (buffer, _) = super::indirect_tests::make_buffer_res(
+        &host_dyn,
+        256,
+        MemoryClass::Device,
+        false,
+        0x5000_0000,
+        &tracker,
+    );
+    for resource in [texture.as_void_ptr(), buffer.as_void_ptr()] {
         // SAFETY: a live list and a live resource.
-        unsafe {
-            cmd_copy_resource(
-                cl.as_void_ptr(),
-                texture.as_void_ptr(),
-                texture.as_void_ptr(),
-            );
-        }
+        unsafe { cmd_copy_resource(cl.as_void_ptr(), resource, resource) };
         let rec = cl.state.recording.lock().unwrap();
-        (rec.replay_op_len(), rec.recording_epoch.is_some())
-    };
-    assert_eq!(copy_onto_itself(), (0, false));
-    // An epoch that the list already had stays with it.
-    cl.state.recording.lock().unwrap().ensure_recording_epoch();
-    assert_eq!(copy_onto_itself(), (0, true));
+        assert_eq!(rec.replay_op_len(), 0);
+        assert!(rec.recording_epoch.is_none());
+    }
     // SAFETY: as above.
     assert_eq!(unsafe { cmd_close(cl.as_void_ptr()) }, S_OK);
 }
