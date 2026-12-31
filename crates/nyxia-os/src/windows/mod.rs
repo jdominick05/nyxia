@@ -27,6 +27,6 @@ pub use watch::WindowsPageWatch;
 #[cfg(test)]
 use clock::{acquire_high_res_timer_with, release_high_res_timer_with};
 #[cfg(all(test, target_pointer_width = "64"))]
-use memory::GUEST_GPU_VA_CEILING;
+use memory::{GUEST_GPU_VA_CEILING, GUEST_GPU_VA_PREFERRED_FLOOR};
 #[cfg(test)]
 use memory::{is_within_guest_va_limit, load_virtual_alloc2};

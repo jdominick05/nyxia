@@ -10,7 +10,7 @@ use crate::watch::PageWatch;
 use super::{WindowsMemory, WindowsPageWatch, is_within_guest_va_limit, load_virtual_alloc2};
 
 #[cfg(target_pointer_width = "64")]
-use super::GUEST_GPU_VA_CEILING;
+use super::{GUEST_GPU_VA_CEILING, GUEST_GPU_VA_PREFERRED_FLOOR};
 
 fn assert_region_within_40bit_va(region: &VirtualRegion, expected_size: usize, align: usize) {
     let eff_align = if align == 0 {
@@ -95,6 +95,28 @@ fn default_and_large_alignment_reservations_stay_within_40bit_va() {
         let r_phys = mem.reserve_physical_at(None, size, align).unwrap();
         assert_region_within_40bit_va(&r_phys, size, align);
         mem.free(r_phys).unwrap();
+    }
+}
+
+/// Device addresses of buffers come from the low end, and the title knows buffers by them.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn reservations_without_a_hint_stay_clear_of_low_device_addresses() {
+    let mem = WindowsMemory::new();
+    let g = ALLOCATION_GRANULARITY;
+    for (size, align) in [(g, 0), (3 * g, g), (64 << 20, 2 << 20), (4 << 30, g)] {
+        let plain = mem.reserve(size, align).unwrap();
+        let watched = mem.reserve_watched(size, align).unwrap();
+        let physical = mem.reserve_physical_at(None, size, align.max(g)).unwrap();
+        for region in [plain, watched, physical] {
+            assert_region_within_40bit_va(&region, size, align);
+            assert!(
+                region.base() >= GUEST_GPU_VA_PREFERRED_FLOOR,
+                "{:#x} is among the low addresses",
+                region.base()
+            );
+            mem.free(region).unwrap();
+        }
     }
 }
 

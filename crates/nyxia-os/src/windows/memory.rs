@@ -40,8 +40,18 @@ pub(super) const GUEST_GPU_VA_CEILING: usize = 1usize << 40;
 #[cfg(target_pointer_width = "64")]
 const GUEST_GPU_VA_HIGHEST_ENDING_ADDRESS: usize = GUEST_GPU_VA_CEILING - 1;
 
+/// Where guest reservations start as long as there is room (`512 GiB`).
+///
+/// A buffer the title creates is known to it by the device address the graphics driver gave it,
+/// and drivers hand those out from the low end. A guest reservation at the same number would make
+/// the two impossible to tell apart, so guest memory stays in the upper half of the range.
+#[cfg(target_pointer_width = "64")]
+pub(super) const GUEST_GPU_VA_PREFERRED_FLOOR: usize = 1usize << 39;
+
 #[cfg(target_pointer_width = "64")]
 const _: () = {
+    assert!((GUEST_GPU_VA_PREFERRED_FLOOR & (ALLOCATION_GRANULARITY - 1)) == 0);
+    assert!(GUEST_GPU_VA_PREFERRED_FLOOR < GUEST_GPU_VA_CEILING);
     assert!(std::mem::size_of::<MEM_ADDRESS_REQUIREMENTS>() == 24);
     assert!(std::mem::align_of::<MEM_ADDRESS_REQUIREMENTS>() == 8);
     assert!(std::mem::size_of::<MEM_EXTENDED_PARAMETER>() == 16);
@@ -177,10 +187,34 @@ pub(super) fn is_within_guest_va_limit(base: usize, size: usize) -> bool {
 /// 40-bit GPU VA ceiling on 64-bit Windows (`base + size <= (1usize << 40)`), with
 /// kernel-enforced power-of-two alignment whenever `align > ALLOCATION_GRANULARITY`.
 ///
+/// Stays at or above [`GUEST_GPU_VA_PREFERRED_FLOOR`] while there is room, and takes any free
+/// address below the ceiling otherwise.
+///
 /// Fails closed with [`OsError::OutOfMemory`] if `VirtualAlloc2` cannot satisfy the
 /// bounded request.
 fn reserve_bounded_virtual_alloc2(
     virtual_alloc2: VirtualAlloc2Fn,
+    size: usize,
+    align: usize,
+    flags: VIRTUAL_ALLOCATION_TYPE,
+) -> OsResult<usize> {
+    #[cfg(target_pointer_width = "64")]
+    if let Ok(base) = reserve_bounded_from(
+        virtual_alloc2,
+        GUEST_GPU_VA_PREFERRED_FLOOR,
+        size,
+        align,
+        flags,
+    ) {
+        return Ok(base);
+    }
+    reserve_bounded_from(virtual_alloc2, 0, size, align, flags)
+}
+
+/// One attempt of [`reserve_bounded_virtual_alloc2`] at or above `lowest` (`0`: anywhere).
+fn reserve_bounded_from(
+    virtual_alloc2: VirtualAlloc2Fn,
+    lowest: usize,
     size: usize,
     align: usize,
     flags: VIRTUAL_ALLOCATION_TYPE,
@@ -197,7 +231,7 @@ fn reserve_bounded_virtual_alloc2(
     let highest_ending = std::ptr::null_mut();
 
     let mut addr_req = MEM_ADDRESS_REQUIREMENTS {
-        LowestStartingAddress: std::ptr::null_mut(),
+        LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: highest_ending,
         Alignment: req_align,
     };
@@ -214,7 +248,8 @@ fn reserve_bounded_virtual_alloc2(
 
     // SAFETY: `BaseAddress` is null so `MEM_ADDRESS_REQUIREMENTS` is permitted;
     // `addr_req` and `ext` stay alive across the synchronous `VirtualAlloc2` call,
-    // `HighestEndingAddress` is `(64 KiB - 1)`-aligned on 64-bit Windows, and
+    // `LowestStartingAddress` is `0` or 64 KiB aligned, `HighestEndingAddress` is
+    // `(64 KiB - 1)`-aligned on 64-bit Windows, and
     // `Alignment` is either `0` or a power-of-two multiple of `ALLOCATION_GRANULARITY`.
     let ptr = unsafe {
         virtual_alloc2(
