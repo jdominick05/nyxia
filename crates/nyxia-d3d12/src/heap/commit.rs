@@ -135,25 +135,22 @@ fn choose(
         return true;
     }
     let mut undisturbed = true;
-    let mut words = entry.last_synced.lock().unwrap_or_else(|p| p.into_inner());
-    let word = |words: &[u64], slot: u32| words.get(slot as usize).copied().unwrap_or(0);
+    let word = |slot: u32| entry.last_synced.get(slot as usize).unwrap_or(0);
     resolved.retain(|item| {
-        let unchanged = word(&words, item.slot) == item.prev_w1;
+        let unchanged = word(item.slot) == item.prev_w1;
         undisturbed &= unchanged;
         unchanged
     });
     cleared.retain(|item| {
-        if word(&words, item.slot) != item.prev_w1 {
+        if word(item.slot) != item.prev_w1 {
             undisturbed = false;
             return false;
         }
         if !already_clear(item.slot) {
             return true;
         }
-        if item.prev_w1 != item.judged_w1
-            && let Some(word) = words.get_mut(item.slot as usize)
-        {
-            *word = item.judged_w1;
+        if item.prev_w1 != item.judged_w1 {
+            entry.set_last_synced_word(item.slot, item.judged_w1);
         }
         false
     });
@@ -171,8 +168,7 @@ fn record(
     if resolved.is_empty() && cleared.is_empty() {
         return;
     }
-    // Lock order: `slots` -> `texture_view_slots` -> `uav_subresources` ->
-    // `buffer_view_meta` -> `last_synced`.
+    // Lock order: `slots` -> `texture_view_slots` -> `uav_subresources` -> `buffer_view_meta`.
     let mut slots = entry.slots.write().unwrap_or_else(|p| p.into_inner());
     let mut views = entry
         .texture_view_slots
@@ -186,7 +182,6 @@ fn record(
         .buffer_view_meta
         .write()
         .unwrap_or_else(|p| p.into_inner());
-    let mut words = entry.last_synced.lock().unwrap_or_else(|p| p.into_inner());
 
     let mut put = |slot: u32, descriptor: Descriptor, word: u64| {
         if let Some(current) = slots.get_mut(slot as usize) {
@@ -196,8 +191,8 @@ fn record(
             entry.mark_slot_written(slot);
             apply_texture_view_slot_change(&mut views, slot, old_view, new_view);
         }
-        if uses_last_synced && let Some(current) = words.get_mut(slot as usize) {
-            *current = word;
+        if uses_last_synced {
+            entry.set_last_synced_word(slot, word);
         }
     };
     let mut new_buffer_view = false;
@@ -277,6 +272,67 @@ fn empty_refused(
         .collect();
     record(entry, null, uses_last_synced, &[], &emptied);
     emptied.len() as u64
+}
+
+/// Slots a commit holds at once.
+const PIECE_SLOTS: usize = 32;
+
+/// [`commit`], holding the slots in the heap's `order`. A sync of a whole heap finds thousands of
+/// them all over it. Held together they would keep every thread that records from its few, so they
+/// are committed a piece at a time.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn commit_in_pieces(
+    host: &dyn HostGpu,
+    host_heap: DescriptorHeapId,
+    entry: &HeapEntry,
+    null: Descriptor,
+    uses_last_synced: bool,
+    resolved: Vec<ResolvedMirrorEntry>,
+    cleared: Vec<ClearedTokenCandidate>,
+    timing: bool,
+    cost: &mut DescriptorMirrorCost,
+) -> Committed {
+    let mut all = Committed {
+        mirrored: 0,
+        cleared: 0,
+        undisturbed: true,
+    };
+    let mut piece = |resolved: Vec<ResolvedMirrorEntry>, cleared: Vec<ClearedTokenCandidate>| {
+        let clock = || timing.then(Instant::now);
+        let spent = |start: Option<Instant>| start.map_or(Duration::ZERO, |at| at.elapsed());
+        let locking = clock();
+        let resolved_slots = resolved.iter().map(|item| item.slot);
+        let cleared_slots = cleared.iter().map(|item| item.slot);
+        let _ordered = entry.order.some(resolved_slots.chain(cleared_slots));
+        cost.lock += spent(locking);
+        let committing = clock();
+        let done = commit(
+            host,
+            host_heap,
+            entry,
+            null,
+            uses_last_synced,
+            resolved,
+            cleared,
+            timing,
+            cost,
+        );
+        cost.commit += spent(committing);
+        all.mirrored += done.mirrored;
+        all.cleared += done.cleared;
+        all.undisturbed &= done.undisturbed;
+    };
+    if resolved.len() + cleared.len() <= PIECE_SLOTS {
+        piece(resolved, cleared);
+    } else {
+        for some in resolved.chunks(PIECE_SLOTS) {
+            piece(some.to_vec(), Vec::new());
+        }
+        for some in cleared.chunks(PIECE_SLOTS) {
+            piece(Vec::new(), some.to_vec());
+        }
+    }
+    all
 }
 
 /// Write `resolved` descriptors and a `null` one for each of `cleared` to the host, and record

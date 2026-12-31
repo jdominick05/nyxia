@@ -975,11 +975,6 @@ fn descriptor_scans(
     }
 }
 
-/// Count time a scan waited for a heap's `last_synced`.
-pub(crate) fn add_descriptor_lock_wait(waited: Duration) {
-    add_descriptor_entries([(totals::desc::LOCK_NS, nanos(waited))]);
-}
-
 thread_local! {
     static OFF_SUBMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }

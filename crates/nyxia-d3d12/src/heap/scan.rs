@@ -14,6 +14,7 @@ use crate::frame_cost;
 use crate::resource::UploadPreparePool;
 
 use super::registry::{ChangedTokenCandidate, ClearedTokenCandidate, DescriptorRegistry};
+use super::synced_words;
 use super::view_token::is_token_word;
 
 /// Slots the filter folds into one check.
@@ -84,7 +85,9 @@ pub(super) fn new_scan_pool() -> UploadPreparePool {
 /// - `w0` a token's ([`is_token_word`]): returns `w1 ^ prev` (`0` iff unchanged token, non-zero
 ///   iff new, changed, marked retired, or torn with differing `w1`).
 #[inline(always)]
-fn slot_diff(cell: &[AtomicU64; 4], prev: u64) -> u64 {
+fn slot_diff(cell: &[AtomicU64; 4], prev: &AtomicU64) -> u64 {
+    // Before the slot, see `SyncedWords`.
+    let prev = synced_words::load(prev);
     let magic = cell[0].load(Ordering::Relaxed);
     let w1 = cell[1].load(Ordering::Relaxed);
     let mask = 0u64.wrapping_sub(u64::from(is_token_word(magic)));
@@ -98,7 +101,10 @@ fn slot_diff(cell: &[AtomicU64; 4], prev: u64) -> u64 {
 /// `slots` must cover `BLOCK_SLOTS` readable, 8-byte-aligned `[AtomicU64; 4]` slots for the
 /// duration of this call.
 #[inline]
-unsafe fn block_differs_full(slots: *const [AtomicU64; 4], words: &[u64; BLOCK_SLOTS]) -> bool {
+unsafe fn block_differs_full(
+    slots: *const [AtomicU64; 4],
+    words: &[AtomicU64; BLOCK_SLOTS],
+) -> bool {
     let mut d0 = 0u64;
     let mut d1 = 0u64;
     let mut d2 = 0u64;
@@ -107,10 +113,10 @@ unsafe fn block_differs_full(slots: *const [AtomicU64; 4], words: &[u64; BLOCK_S
         let offset = g * UNROLL_SLOTS;
         // SAFETY: `offset + 3 < BLOCK_SLOTS`, inside the caller's readable block.
         unsafe {
-            d0 |= slot_diff(&*slots.add(offset), group[0]);
-            d1 |= slot_diff(&*slots.add(offset + 1), group[1]);
-            d2 |= slot_diff(&*slots.add(offset + 2), group[2]);
-            d3 |= slot_diff(&*slots.add(offset + 3), group[3]);
+            d0 |= slot_diff(&*slots.add(offset), &group[0]);
+            d1 |= slot_diff(&*slots.add(offset + 1), &group[1]);
+            d2 |= slot_diff(&*slots.add(offset + 2), &group[2]);
+            d3 |= slot_diff(&*slots.add(offset + 3), &group[3]);
         }
     }
     (d0 | d1 | d2 | d3) != 0
@@ -123,7 +129,7 @@ unsafe fn block_differs_full(slots: *const [AtomicU64; 4], words: &[u64; BLOCK_S
 /// `slots` must cover `words.len()` readable, 8-byte-aligned `[AtomicU64; 4]` slots for the
 /// duration of this call.
 #[inline]
-unsafe fn block_differs_tail(slots: *const [AtomicU64; 4], words: &[u64]) -> bool {
+unsafe fn block_differs_tail(slots: *const [AtomicU64; 4], words: &[AtomicU64]) -> bool {
     let mut d0 = 0u64;
     let mut d1 = 0u64;
     let mut d2 = 0u64;
@@ -134,14 +140,14 @@ unsafe fn block_differs_tail(slots: *const [AtomicU64; 4], words: &[u64]) -> boo
         let offset = g * UNROLL_SLOTS;
         // SAFETY: `offset + 3 < words.len()`, inside the caller's readable range.
         unsafe {
-            d0 |= slot_diff(&*slots.add(offset), group[0]);
-            d1 |= slot_diff(&*slots.add(offset + 1), group[1]);
-            d2 |= slot_diff(&*slots.add(offset + 2), group[2]);
-            d3 |= slot_diff(&*slots.add(offset + 3), group[3]);
+            d0 |= slot_diff(&*slots.add(offset), &group[0]);
+            d1 |= slot_diff(&*slots.add(offset + 1), &group[1]);
+            d2 |= slot_diff(&*slots.add(offset + 2), &group[2]);
+            d3 |= slot_diff(&*slots.add(offset + 3), &group[3]);
         }
     }
     let tail_offset = words.len() - tail.len();
-    for (i, &prev) in tail.iter().enumerate() {
+    for (i, prev) in tail.iter().enumerate() {
         // SAFETY: `tail_offset + i < words.len()`, inside the caller's readable range.
         d0 |= slot_diff(unsafe { &*slots.add(tail_offset + i) }, prev);
     }
@@ -163,7 +169,7 @@ struct Range {
     slots: *const [AtomicU64; 4],
     base: u32,
     count: u32,
-    last_synced: *const u64,
+    last_synced: *const AtomicU64,
     last_synced_len: usize,
     clear_untracked_owned: bool,
 }
@@ -208,7 +214,7 @@ impl Range {
         let rem = chunks.remainder();
         for (block, chunk) in chunks.enumerate() {
             let offset = block * BLOCK_SLOTS;
-            let block_words: &[u64; BLOCK_SLOTS] = chunk.try_into().expect("exact block");
+            let block_words: &[AtomicU64; BLOCK_SLOTS] = chunk.try_into().expect("exact block");
             // SAFETY: `offset + BLOCK_SLOTS <= tracked <= count`, so the block is readable.
             if unsafe { block_differs_full(self.slots.add(offset), block_words) } {
                 found.changed_blocks += 1;
@@ -236,7 +242,7 @@ pub(super) fn scan_slots(
     slots: *const [AtomicU64; 4],
     base: u32,
     count: u32,
-    last_synced: &[u64],
+    last_synced: &[AtomicU64],
     clear_untracked_owned: bool,
     found: &mut Found,
 ) {
@@ -357,6 +363,10 @@ mod tests {
         )
     }
 
+    fn words(of: &[u64]) -> Vec<AtomicU64> {
+        of.iter().copied().map(AtomicU64::new).collect()
+    }
+
     /// What the per-slot rules alone report.
     fn per_slot(slots: &Slots, base: u32, last_synced: &[u64], owned: bool) -> Report {
         let mut found = Found::default();
@@ -364,7 +374,7 @@ mod tests {
             slots.as_ptr(),
             base,
             slots.len() as u32,
-            last_synced,
+            &words(last_synced),
             owned,
             &mut found.changed,
             &mut found.cleared,
@@ -385,7 +395,7 @@ mod tests {
             slots.as_ptr(),
             base,
             slots.len() as u32,
-            last_synced,
+            &words(last_synced),
             owned,
             &mut found,
         );
@@ -440,7 +450,7 @@ mod tests {
                     slots.as_ptr(),
                     base,
                     count as u32,
-                    &last_synced,
+                    &words(&last_synced),
                     false,
                     &mut found,
                 );
@@ -573,7 +583,7 @@ mod tests {
             slots,
             base,
             count,
-            last_synced,
+            &words(last_synced),
             owned,
             &mut found.changed,
             &mut found.cleared,
@@ -590,7 +600,15 @@ mod tests {
         owned: bool,
     ) -> (Report, u64) {
         let mut found = Found::default();
-        scan_slots(pool, slots, base, count, last_synced, owned, &mut found);
+        scan_slots(
+            pool,
+            slots,
+            base,
+            count,
+            &words(last_synced),
+            owned,
+            &mut found,
+        );
         (report(&found), found.changed_blocks)
     }
 
@@ -1091,6 +1109,7 @@ mod tests {
         }
 
         let measure = |label: &str, slots: &Slots, last_synced: &[u64]| {
+            let last_synced = words(last_synced);
             for workers in [1, 2, 4] {
                 let pool = UploadPreparePool::new(workers);
                 let scan = || {
@@ -1101,7 +1120,7 @@ mod tests {
                         slots.as_ptr(),
                         0,
                         count,
-                        last_synced,
+                        &last_synced,
                         false,
                         &mut found,
                     );
@@ -1159,7 +1178,7 @@ mod tests {
         let count = (CHUNK_SLOTS * 2) as usize;
         let pool = UploadPreparePool::new(1);
         let slots = zeroed(count);
-        let last_synced = vec![0u64; count];
+        let last_synced = words(&vec![0u64; count]);
         let whole = Range {
             slots: slots.as_ptr(),
             base: 0,

@@ -7478,7 +7478,7 @@ mod issue_1038_tests {
                 uav_subresources: Default::default(),
                 buffer_view_meta: Default::default(),
                 last_reconciled_shadow_gen: AtomicU64::new(0),
-                last_synced: std::sync::Mutex::new(Vec::new()),
+                last_synced: Default::default(),
                 com_ptr: std::sync::atomic::AtomicUsize::new(0),
             });
             entry.set_buffer_view_meta(

@@ -37,7 +37,7 @@ fn test_entry(count: u32) -> Arc<HeapEntry> {
         uav_subresources: Default::default(),
         buffer_view_meta: Default::default(),
         last_reconciled_shadow_gen: AtomicU64::new(0),
-        last_synced: Mutex::new(Vec::new()),
+        last_synced: Default::default(),
         cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(storage)),
         com_ptr: AtomicUsize::new(0),
     })
@@ -59,7 +59,7 @@ fn placed_entry(count: u32, address: usize) -> Arc<HeapEntry> {
         uav_subresources: Default::default(),
         buffer_view_meta: Default::default(),
         last_reconciled_shadow_gen: AtomicU64::new(0),
-        last_synced: Mutex::new(Vec::new()),
+        last_synced: Default::default(),
         cpu_backing: HeapCpuBacking::Placed(PlacementBacking {
             address,
             byte_len: count as usize * DESCRIPTOR_HANDLE_INCREMENT,
@@ -486,7 +486,7 @@ fn malformed_backing_ranges_fail_closed() {
             uav_subresources: Default::default(),
             buffer_view_meta: Default::default(),
             last_reconciled_shadow_gen: AtomicU64::new(0),
-            last_synced: Mutex::new(Vec::new()),
+            last_synced: Default::default(),
             cpu_backing: HeapCpuBacking::Placed(PlacementBacking { address, byte_len }),
             com_ptr: AtomicUsize::new(0),
         })
@@ -1135,7 +1135,7 @@ fn scrub_texture_views_serializes_with_sync_heap_range_owned_and_placed() {
                 uav_subresources: Default::default(),
                 buffer_view_meta: Default::default(),
                 last_reconciled_shadow_gen: AtomicU64::new(0),
-                last_synced: Mutex::new(vec![0u64; 4]),
+                last_synced: vec![0u64; 4].into(),
                 cpu_backing: HeapCpuBacking::Placed(PlacementBacking {
                     address: *addr,
                     byte_len: *byte_len,
@@ -1164,7 +1164,7 @@ fn scrub_texture_views_serializes_with_sync_heap_range_owned_and_placed() {
                 uav_subresources: Default::default(),
                 buffer_view_meta: Default::default(),
                 last_reconciled_shadow_gen: AtomicU64::new(0),
-                last_synced: Mutex::new(vec![0u64; 4]),
+                last_synced: vec![0u64; 4].into(),
                 cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(storage)),
                 com_ptr: AtomicUsize::new(0),
             })
@@ -1214,11 +1214,7 @@ fn scrub_texture_views_serializes_with_sync_heap_range_owned_and_placed() {
             CpuDescriptorSlot::Shader(null_desc),
             "placed={is_placed}"
         );
-        assert_eq!(
-            entry.last_synced.lock().unwrap()[0],
-            0,
-            "placed={is_placed}"
-        );
+        assert_eq!(entry.last_synced.get(0).unwrap(), 0, "placed={is_placed}");
 
         // Last host write for slot 0 must be null_desc, never the dead view.
         let writes_before = host.writes.lock().unwrap().len();
@@ -1532,7 +1528,7 @@ fn post_eviction_sync_resolves_invalidated_token_and_zeroed_slot_without_resurre
                     uav_subresources: Default::default(),
                     buffer_view_meta: Default::default(),
                     last_reconciled_shadow_gen: AtomicU64::new(0),
-                    last_synced: Mutex::new(vec![packed_w1, 0, 0, 0]),
+                    last_synced: vec![packed_w1, 0, 0, 0].into(),
                     cpu_backing: HeapCpuBacking::Placed(PlacementBacking {
                         address: *addr,
                         byte_len: *byte_len,
@@ -1561,7 +1557,7 @@ fn post_eviction_sync_resolves_invalidated_token_and_zeroed_slot_without_resurre
                     uav_subresources: Default::default(),
                     buffer_view_meta: Default::default(),
                     last_reconciled_shadow_gen: AtomicU64::new(0),
-                    last_synced: Mutex::new(vec![packed_w1, 0, 0, 0]),
+                    last_synced: vec![packed_w1, 0, 0, 0].into(),
                     cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(storage)),
                     com_ptr: AtomicUsize::new(0),
                 })
@@ -1575,7 +1571,7 @@ fn post_eviction_sync_resolves_invalidated_token_and_zeroed_slot_without_resurre
             assert_eq!(registry.invalidate_texture_view_tokens(&dead), 1);
             assert!(registry.is_texture_view_retired(view));
             assert_eq!(
-                entry.last_synced.lock().unwrap()[0],
+                entry.last_synced.get(0).unwrap(),
                 super::registry::RETIRED_LAST_SYNCED_SENTINEL,
                 "placed={is_placed} zero={zero_after_evict}"
             );
@@ -1616,7 +1612,7 @@ fn post_eviction_sync_resolves_invalidated_token_and_zeroed_slot_without_resurre
             );
             let judged = if zero_after_evict { 0 } else { packed_w1 };
             assert_eq!(
-                entry.last_synced.lock().unwrap()[0],
+                entry.last_synced.get(0).unwrap(),
                 judged,
                 "placed={is_placed} zero={zero_after_evict}"
             );
@@ -1654,7 +1650,7 @@ fn a_token_the_registry_does_not_know_is_judged_once_until_the_slot_changes() {
         entry.host_heap = Some(Arc::new(
             crate::host_handle::OwnedDescriptorHeap::new_detached(Arc::clone(&host), host_heap),
         ));
-        entry.last_synced = Mutex::new(vec![0; 4]);
+        entry.last_synced = vec![0; 4].into();
     }
     let registry = DescriptorRegistry::new();
     let address = memory.as_ptr() as usize;
@@ -1682,7 +1678,7 @@ fn a_token_the_registry_does_not_know_is_judged_once_until_the_slot_changes() {
     let foreign = token_of(&DescriptorRegistry::new());
     let own = token_of(&registry);
     assert_ne!(foreign, own);
-    let synced = || entry.last_synced.lock().unwrap()[0];
+    let synced = || entry.last_synced.get(0).unwrap();
     let sync = || registry.sync_heap_range(&*host, &entry, 0, 4, "test");
     let candidates = || {
         let (mut changed, mut cleared) = (Vec::new(), Vec::new());
@@ -1690,7 +1686,7 @@ fn a_token_the_registry_does_not_know_is_judged_once_until_the_slot_changes() {
             memory.as_ptr().cast::<[AtomicU64; 4]>(),
             0,
             4,
-            &entry.last_synced.lock().unwrap(),
+            entry.last_synced.as_slice(),
             false,
             &mut changed,
             &mut cleared,
@@ -2159,7 +2155,7 @@ fn a_full_scan_covers_a_placed_heap_only_when_no_other_sync_moved_under_it() {
         entry.host_heap = Some(Arc::new(
             crate::host_handle::OwnedDescriptorHeap::new_detached(Arc::clone(&host), host_heap),
         ));
-        entry.last_synced = Mutex::new(vec![0; count as usize]);
+        entry.last_synced = vec![0; count as usize].into();
     }
     let registry = DescriptorRegistry::new();
     let hook: Hook = Arc::default();
@@ -2180,7 +2176,7 @@ fn a_full_scan_covers_a_placed_heap_only_when_no_other_sync_moved_under_it() {
         )
         .expect("token");
     let key = Arc::as_ptr(&entry) as usize;
-    let mirrored = |slot: u32| entry.last_synced.lock().unwrap()[slot as usize] == token[1];
+    let mirrored = |slot: u32| entry.last_synced.get(slot as usize).unwrap() == token[1];
 
     // A raw write by another guest thread, then a submission.
     std::thread::scope(|scope| {

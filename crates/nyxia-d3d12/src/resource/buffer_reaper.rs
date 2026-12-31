@@ -2150,7 +2150,7 @@ mod tests {
             uav_subresources: Default::default(),
             buffer_view_meta: Default::default(),
             last_reconciled_shadow_gen: AtomicU64::new(0),
-            last_synced: Mutex::new(vec![0u64; num_slots as usize]),
+            last_synced: vec![0u64; num_slots as usize].into(),
             cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Watched {
                 memory: Box::new(mem),
                 num_descriptors: num_slots as usize,

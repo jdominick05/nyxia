@@ -264,63 +264,68 @@ where
         _ => return (E_INVALIDARG, DESCRIPTOR_HEAP_BACKING_NONE),
     };
     let allocate_last_synced = dev.state.device_origin == DeviceOrigin::Xbox;
-    let allocated: Result<(HeapCpuBacking, Vec<CpuDescriptorSlot>, Vec<u64>), HRESULT> =
-        match placement_backing {
-            Some(placed_backing) => try_alloc_descriptor_heap_backing_or_release(
+    let allocated: Result<
+        (
+            HeapCpuBacking,
+            Vec<CpuDescriptorSlot>,
+            crate::heap::SyncedWords,
+        ),
+        HRESULT,
+    > = match placement_backing {
+        Some(placed_backing) => try_alloc_descriptor_heap_backing_or_release(
+            host_heap,
+            || {
+                let mirror = try_alloc_descriptor_heap_mirror(d.num_descriptors)?;
+                let last_synced = try_alloc_descriptor_heap_last_synced(&d, allocate_last_synced)?;
+                Ok((HeapCpuBacking::Placed(placed_backing), mirror, last_synced))
+            },
+            |id| dev.state.host.destroy_descriptor_heap(id),
+        ),
+        None => {
+            let want_watched = dev.state.device_origin == DeviceOrigin::Xbox
+                && shader_visible
+                && (d.ty == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+                    || d.ty == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
+                && d.num_descriptors > 0;
+            let dirty_tracker = if want_watched {
+                dev.state.upload_tracker.dirty_page_tracker()
+            } else {
+                None
+            };
+            try_alloc_descriptor_heap_backing_or_release(
                 host_heap,
                 || {
-                    let mirror = try_alloc_descriptor_heap_mirror(d.num_descriptors)?;
+                    let byte_len =
+                        (d.num_descriptors as usize).checked_mul(DESCRIPTOR_HANDLE_INCREMENT);
+                    let owned = if let (Some(tracker), Some(len)) = (dirty_tracker, byte_len)
+                        && let Some(memory) = tracker.allocate_watched(len)
+                        && memory.capacity() >= len
+                        && memory.base_addr() != 0
+                        && memory
+                            .base_addr()
+                            .is_multiple_of(DESCRIPTOR_HANDLE_INCREMENT)
+                    {
+                        let mirror = try_alloc_descriptor_heap_mirror(d.num_descriptors)?;
+                        (
+                            OwnedHeapBacking::Watched {
+                                memory,
+                                num_descriptors: d.num_descriptors as usize,
+                            },
+                            mirror,
+                        )
+                    } else {
+                        let (storage, mirror) =
+                            try_alloc_descriptor_heap_storage(d.num_descriptors)?;
+                        (OwnedHeapBacking::Heap(storage), mirror)
+                    };
                     let last_synced =
                         try_alloc_descriptor_heap_last_synced(&d, allocate_last_synced)?;
-                    Ok((HeapCpuBacking::Placed(placed_backing), mirror, last_synced))
+                    Ok((HeapCpuBacking::Owned(owned.0), owned.1, last_synced))
                 },
                 |id| dev.state.host.destroy_descriptor_heap(id),
-            ),
-            None => {
-                let want_watched = dev.state.device_origin == DeviceOrigin::Xbox
-                    && shader_visible
-                    && (d.ty == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
-                        || d.ty == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
-                    && d.num_descriptors > 0;
-                let dirty_tracker = if want_watched {
-                    dev.state.upload_tracker.dirty_page_tracker()
-                } else {
-                    None
-                };
-                try_alloc_descriptor_heap_backing_or_release(
-                    host_heap,
-                    || {
-                        let byte_len =
-                            (d.num_descriptors as usize).checked_mul(DESCRIPTOR_HANDLE_INCREMENT);
-                        let owned = if let (Some(tracker), Some(len)) = (dirty_tracker, byte_len)
-                            && let Some(memory) = tracker.allocate_watched(len)
-                            && memory.capacity() >= len
-                            && memory.base_addr() != 0
-                            && memory
-                                .base_addr()
-                                .is_multiple_of(DESCRIPTOR_HANDLE_INCREMENT)
-                        {
-                            let mirror = try_alloc_descriptor_heap_mirror(d.num_descriptors)?;
-                            (
-                                OwnedHeapBacking::Watched {
-                                    memory,
-                                    num_descriptors: d.num_descriptors as usize,
-                                },
-                                mirror,
-                            )
-                        } else {
-                            let (storage, mirror) =
-                                try_alloc_descriptor_heap_storage(d.num_descriptors)?;
-                            (OwnedHeapBacking::Heap(storage), mirror)
-                        };
-                        let last_synced =
-                            try_alloc_descriptor_heap_last_synced(&d, allocate_last_synced)?;
-                        Ok((HeapCpuBacking::Owned(owned.0), owned.1, last_synced))
-                    },
-                    |id| dev.state.host.destroy_descriptor_heap(id),
-                )
-            }
-        };
+            )
+        }
+    };
     let (cpu_backing, slots, last_synced) = match allocated {
         Ok(allocated) => allocated,
         Err(hr) => return (hr, DESCRIPTOR_HEAP_BACKING_NONE),

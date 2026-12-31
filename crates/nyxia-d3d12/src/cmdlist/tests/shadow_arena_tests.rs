@@ -8439,7 +8439,7 @@ fn shadow_range_ownership_descriptor_table_reconcile_copy_and_rtas_untouched() {
             uav_subresources: Default::default(),
             buffer_view_meta: Default::default(),
             last_reconciled_shadow_gen: AtomicU64::new(0),
-            last_synced: Mutex::new(Vec::new()),
+            last_synced: Default::default(),
             com_ptr: AtomicUsize::new(0),
         });
         dev.state.descriptors.insert(Arc::clone(&entry)).unwrap();
@@ -9430,7 +9430,7 @@ fn shadow_range_ownership_graphics_roots_vb_ib_indirect_copy_tex_and_clear_uav()
         uav_subresources: Default::default(),
         buffer_view_meta: Default::default(),
         last_reconciled_shadow_gen: AtomicU64::new(0),
-        last_synced: Mutex::new(Vec::new()),
+        last_synced: Default::default(),
         com_ptr: AtomicUsize::new(0),
     });
     sv_heap.set_buffer_view_meta(
@@ -11526,7 +11526,7 @@ fn shadow_arena_1072_live_heap_zero_write_descriptors_on_gen_change() {
         uav_subresources: Default::default(),
         buffer_view_meta: Default::default(),
         last_reconciled_shadow_gen: AtomicU64::new(0),
-        last_synced: Mutex::new(Vec::new()),
+        last_synced: Default::default(),
         com_ptr: AtomicUsize::new(0),
     });
     heap.set_buffer_view_meta(
@@ -11632,7 +11632,7 @@ pub(crate) fn make_test_sv_heap(
         uav_subresources: Default::default(),
         buffer_view_meta: Default::default(),
         last_reconciled_shadow_gen: AtomicU64::new(0),
-        last_synced: Mutex::new(Vec::new()),
+        last_synced: Default::default(),
         com_ptr: AtomicUsize::new(0),
     });
     (host_heap, entry)
