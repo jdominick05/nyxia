@@ -1,9 +1,8 @@
 //! Hard page faults of this process: pages the OS had to read from disk.
 //!
-//! Only the system process list carries the count, and reading it costs about a millisecond, so
-//! a sampler thread keeps the latest value and the presenting thread asks again only for a frame
-//! that is already slow. A frame's count is therefore exact to within [`SAMPLE_INTERVAL`] at its
-//! start.
+//! Only the system process list carries the count. Reading it takes from one to ten milliseconds,
+//! by the number of threads in the system, so a sampler thread does that and the presenting thread
+//! takes its latest value. A frame's count is therefore exact to within [`SAMPLE_INTERVAL`].
 
 use std::sync::Once;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,7 +25,7 @@ pub(super) fn start() {
         if sample().is_none() {
             return;
         }
-        // Without the thread only slow frames refresh the value.
+        // Without the thread the value stays as it is.
         let _ = std::thread::Builder::new()
             .name("nyxia-fault-sampler".to_string())
             .spawn(|| {
