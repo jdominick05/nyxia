@@ -13,6 +13,8 @@ mod registry;
 #[cfg(test)]
 mod replaced_slot_tests;
 mod scan;
+mod slot_order;
+pub use slot_order::SlotOrder;
 mod storage;
 #[cfg(test)]
 mod sweep_bench;

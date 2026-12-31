@@ -617,6 +617,7 @@ where
         let Some(host_heap) = heap.host_heap_id() else {
             continue;
         };
+        let _ordered = heap.order.all();
         let mut slots = heap.slots.write().unwrap_or_else(|p| p.into_inner());
         let mut meta_map = heap
             .buffer_view_meta

@@ -287,6 +287,7 @@ fn the_table_sync_writes_the_view_a_token_carries() {
     let (storage, slots) = try_alloc_descriptor_heap_storage(4).expect("storage");
     storage[2].write_words(words);
     let entry = Arc::new(HeapEntry {
+        order: crate::heap::SlotOrder::default(),
         desc: D3D12_DESCRIPTOR_HEAP_DESC {
             ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             num_descriptors: 4,

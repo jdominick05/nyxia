@@ -2,8 +2,8 @@
 //!
 //! In three passes: choose the slots that still need writing, hand them to the host in runs of
 //! neighbours, then record the accepted ones. Each pass locks the heap's side tables once, and
-//! none of them holds a side table across a host call. The caller holds the heap's `slots` write
-//! lock throughout, which is what keeps two commits of one heap apart.
+//! none of them holds the mirror or a side table across a host call. The caller holds the slots in
+//! the heap's `order` throughout, which is what keeps two commits of one slot apart.
 
 use std::time::{Duration, Instant};
 
@@ -275,13 +275,12 @@ fn empty_refused(
 }
 
 /// Write `resolved` descriptors and a `null` one for each of `cleared` to the host, and record
-/// what it accepted. `slots` is the heap's CPU mirror, under its write lock.
+/// what it accepted. The caller holds all their slots in the heap's `order`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn commit(
     host: &dyn HostGpu,
     host_heap: DescriptorHeapId,
     entry: &HeapEntry,
-    slots: &mut [CpuDescriptorSlot],
     null: Descriptor,
     uses_last_synced: bool,
     mut resolved: Vec<ResolvedMirrorEntry>,
@@ -291,7 +290,7 @@ pub(super) fn commit(
 ) -> Committed {
     let mut undisturbed = choose(
         entry,
-        slots,
+        &entry.slots.read().unwrap_or_else(|p| p.into_inner()),
         null,
         uses_last_synced,
         &mut resolved,
@@ -308,8 +307,23 @@ pub(super) fn commit(
     undisturbed &= writes
         .write_runs(&mut cleared, |item| item.slot, |_| null)
         .is_empty();
-    record(entry, slots, null, uses_last_synced, &resolved, &cleared);
-    let emptied = empty_refused(&mut writes, entry, slots, null, uses_last_synced, refused);
+    let mut slots = entry.slots.write().unwrap_or_else(|p| p.into_inner());
+    record(
+        entry,
+        &mut slots,
+        null,
+        uses_last_synced,
+        &resolved,
+        &cleared,
+    );
+    let emptied = empty_refused(
+        &mut writes,
+        entry,
+        &mut slots,
+        null,
+        uses_last_synced,
+        refused,
+    );
     Committed {
         mirrored: resolved.len() as u64,
         cleared: cleared.len() as u64 + emptied,

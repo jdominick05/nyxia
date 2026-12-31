@@ -7460,6 +7460,7 @@ mod issue_1038_tests {
             slots[1] =
                 CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(slab_va + 4096, 0)));
             let entry = Arc::new(HeapEntry {
+                order: crate::heap::SlotOrder::default(),
                 desc: D3D12_DESCRIPTOR_HEAP_DESC {
                     ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                     num_descriptors: 2,

@@ -89,9 +89,13 @@ fn write_shader_descriptor_full(
             )
         })
         .flatten();
-    let mut slots = heap.slots.write().unwrap_or_else(|p| p.into_inner());
-    let Some(&old_slot) = slots.get(slot as usize) else {
-        return false;
+    let _ordered = heap.order.some(std::iter::once(slot));
+    let old_slot = {
+        let slots = heap.slots.read().unwrap_or_else(|p| p.into_inner());
+        let Some(&old_slot) = slots.get(slot as usize) else {
+            return false;
+        };
+        old_slot
     };
     if state
         .host
@@ -104,6 +108,7 @@ fn write_shader_descriptor_full(
         .host
         .descriptors_written(DescriptorRange::new(host_heap, slot, 1));
     let new_slot = CpuDescriptorSlot::Shader(effective_desc);
+    let mut slots = heap.slots.write().unwrap_or_else(|p| p.into_inner());
     slots[slot as usize] = new_slot;
     heap.mark_slot_written(slot);
     heap.track_texture_view_slot_change(slot, old_slot, new_slot);
@@ -490,6 +495,28 @@ fn copy_host_descriptor_chunks_inner(
             ));
         }
     }
+    // Held until the mirrors say what the host heaps hold.
+    let mut dst_entries: Vec<&Arc<HeapEntry>> = Vec::new();
+    for chunk in chunks {
+        if !dst_entries
+            .iter()
+            .any(|entry| Arc::ptr_eq(entry, &chunk.dst_entry))
+        {
+            dst_entries.push(&chunk.dst_entry);
+        }
+    }
+    dst_entries.sort_unstable_by_key(|entry| Arc::as_ptr(entry));
+    let _ordered: Vec<_> = dst_entries
+        .iter()
+        .map(|entry| {
+            let into = chunks
+                .iter()
+                .filter(|chunk| Arc::ptr_eq(entry, &chunk.dst_entry));
+            entry
+                .order
+                .ranges(into.map(|chunk| (chunk.dst_slot, chunk.count)))
+        })
+        .collect();
     if !copies.is_empty() && host.copy_descriptors(&copies).is_err() {
         return false;
     }

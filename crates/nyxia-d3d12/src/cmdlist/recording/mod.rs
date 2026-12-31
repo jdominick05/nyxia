@@ -184,6 +184,7 @@ pub(super) fn ensure_table_ranges_written(
         return Ok(());
     }
 
+    let _ordered = heap.order.all();
     let mut slots = heap.slots.write().unwrap_or_else(|p| p.into_inner());
     let cap = (heap.desc.num_descriptors as usize).min(slots.len());
     let mut nulls: Vec<Descriptor> = Vec::new();

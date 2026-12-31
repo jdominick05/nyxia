@@ -76,6 +76,7 @@ fn make_placed_sv_heap(host: &Arc<dyn HostGpu>, count: u32, address: usize) -> A
         })
         .expect("host heap");
     Arc::new(HeapEntry {
+        order: crate::heap::SlotOrder::default(),
         desc: D3D12_DESCRIPTOR_HEAP_DESC {
             ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             num_descriptors: count,
@@ -102,6 +103,7 @@ fn make_placed_sv_heap(host: &Arc<dyn HostGpu>, count: u32, address: usize) -> A
 fn make_placed_entry_no_host(count: u32, address: usize) -> Arc<HeapEntry> {
     let slots = try_alloc_descriptor_heap_mirror(count).expect("mirror");
     Arc::new(HeapEntry {
+        order: crate::heap::SlotOrder::default(),
         desc: D3D12_DESCRIPTOR_HEAP_DESC {
             ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             num_descriptors: count,
@@ -126,6 +128,7 @@ fn make_placed_entry_no_host(count: u32, address: usize) -> Arc<HeapEntry> {
 fn make_owned_entry_no_host(count: u32) -> Arc<HeapEntry> {
     let (storage, slots) = try_alloc_descriptor_heap_storage(count).expect("storage");
     Arc::new(HeapEntry {
+        order: crate::heap::SlotOrder::default(),
         desc: D3D12_DESCRIPTOR_HEAP_DESC {
             ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             num_descriptors: count,

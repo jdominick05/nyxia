@@ -24,6 +24,7 @@ use super::*;
 fn test_entry(count: u32) -> Arc<HeapEntry> {
     let (storage, slots) = try_alloc_descriptor_heap_storage(count).expect("storage");
     Arc::new(HeapEntry {
+        order: crate::heap::SlotOrder::default(),
         desc: D3D12_DESCRIPTOR_HEAP_DESC {
             ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             num_descriptors: count,
@@ -45,6 +46,7 @@ fn test_entry(count: u32) -> Arc<HeapEntry> {
 fn placed_entry(count: u32, address: usize) -> Arc<HeapEntry> {
     let slots = try_alloc_descriptor_heap_mirror(count).expect("mirror");
     Arc::new(HeapEntry {
+        order: crate::heap::SlotOrder::default(),
         desc: D3D12_DESCRIPTOR_HEAP_DESC {
             ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             num_descriptors: count,
@@ -471,6 +473,7 @@ fn registry_rejects_duplicate_partial_and_owned_overlaps_and_allows_adjacent() {
 fn malformed_backing_ranges_fail_closed() {
     let make = |address: usize, byte_len: usize| {
         Arc::new(HeapEntry {
+            order: crate::heap::SlotOrder::default(),
             desc: D3D12_DESCRIPTOR_HEAP_DESC {
                 ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                 num_descriptors: 4,
@@ -1114,6 +1117,7 @@ fn scrub_texture_views_serializes_with_sync_heap_range_owned_and_placed() {
             .unwrap();
         let entry = if let Some((_, addr, byte_len)) = placed_buf.as_ref() {
             Arc::new(HeapEntry {
+                order: crate::heap::SlotOrder::default(),
                 desc: D3D12_DESCRIPTOR_HEAP_DESC {
                     ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                     num_descriptors: 4,
@@ -1142,6 +1146,7 @@ fn scrub_texture_views_serializes_with_sync_heap_range_owned_and_placed() {
             let (storage, slots) = try_alloc_descriptor_heap_storage(4).unwrap();
             storage.first().unwrap().write_words(token_words);
             Arc::new(HeapEntry {
+                order: crate::heap::SlotOrder::default(),
                 desc: D3D12_DESCRIPTOR_HEAP_DESC {
                     ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                     num_descriptors: 4,
@@ -1509,6 +1514,7 @@ fn post_eviction_sync_resolves_invalidated_token_and_zeroed_slot_without_resurre
                 .unwrap();
             let entry = if let Some((_, addr, byte_len)) = placed_buf.as_ref() {
                 Arc::new(HeapEntry {
+                    order: crate::heap::SlotOrder::default(),
                     desc: D3D12_DESCRIPTOR_HEAP_DESC {
                         ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                         num_descriptors: 4,
@@ -1537,6 +1543,7 @@ fn post_eviction_sync_resolves_invalidated_token_and_zeroed_slot_without_resurre
                 let (storage, slots) = try_alloc_descriptor_heap_storage(4).unwrap();
                 storage[0].write_words(token_words);
                 Arc::new(HeapEntry {
+                    order: crate::heap::SlotOrder::default(),
                     desc: D3D12_DESCRIPTOR_HEAP_DESC {
                         ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                         num_descriptors: 4,

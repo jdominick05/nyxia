@@ -1365,14 +1365,18 @@ impl DescriptorRegistry {
                 return read_all;
             }
             let locking = clock();
-            let mut slots = entry.slots.write().unwrap_or_else(|p| p.into_inner());
+            let _ordered = entry.order.some(
+                resolved
+                    .iter()
+                    .map(|item| item.slot)
+                    .chain(cleared.iter().map(|item| item.slot)),
+            );
             cost.lock += spent(locking);
             let committing = clock();
             let committed = commit(
                 host,
                 host_heap,
                 entry,
-                &mut slots,
                 null_desc,
                 uses_last_synced,
                 resolved,
@@ -1650,6 +1654,7 @@ impl DescriptorRegistry {
         };
         let mut scrubbed_total = 0usize;
         for entry in snapshot {
+            let _ordered = entry.order.all();
             let mut slots = entry.slots.write().unwrap_or_else(|p| p.into_inner());
             let mut matching: Vec<u32> = Vec::new();
             {
@@ -1907,6 +1912,7 @@ pub(crate) fn new_test_heap_entry(host: &Arc<dyn HostGpu>, count: u32) -> Arc<He
         })
         .expect("host heap");
     Arc::new(HeapEntry {
+        order: crate::heap::SlotOrder::default(),
         desc: D3D12_DESCRIPTOR_HEAP_DESC {
             ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             num_descriptors: count,

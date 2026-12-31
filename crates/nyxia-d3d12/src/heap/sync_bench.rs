@@ -343,6 +343,7 @@ impl Bench {
         let heap = host.create_descriptor_heap(&desc).expect("heap");
         let (storage, slots) = try_alloc_descriptor_heap_storage(SLOTS).expect("storage");
         let entry = Arc::new(HeapEntry {
+            order: crate::heap::SlotOrder::default(),
             desc: D3D12_DESCRIPTOR_HEAP_DESC {
                 ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                 num_descriptors: SLOTS,

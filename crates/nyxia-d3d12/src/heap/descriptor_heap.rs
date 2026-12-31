@@ -291,6 +291,7 @@ pub(crate) fn new_descriptor_heap_with_last_synced(
         ))
     });
     let entry = Arc::new(HeapEntry {
+        order: crate::heap::SlotOrder::default(),
         desc,
         host_heap: owned_host_heap.clone(),
         slots: RwLock::new(slots),
