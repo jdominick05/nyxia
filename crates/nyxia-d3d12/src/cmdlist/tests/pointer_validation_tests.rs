@@ -221,15 +221,24 @@ fn a_copy_of_a_texture_onto_itself_does_nothing_and_does_not_fail_the_list() {
         std::ptr::null_mut(),
     )
     .expect("command list");
-    // SAFETY: a live list and a live resource.
-    unsafe {
-        cmd_copy_resource(
-            cl.as_void_ptr(),
-            texture.as_void_ptr(),
-            texture.as_void_ptr(),
-        );
-    }
-    assert_eq!(cl.state.recording.lock().unwrap().replay_op_len(), 0);
+    let timeline = Arc::new(crate::resource::DeviceTimeline::new());
+    cl.state.recording.lock().unwrap().device_timeline = Some(Arc::clone(&timeline));
+    let copy_onto_itself = || {
+        // SAFETY: a live list and a live resource.
+        unsafe {
+            cmd_copy_resource(
+                cl.as_void_ptr(),
+                texture.as_void_ptr(),
+                texture.as_void_ptr(),
+            );
+        }
+        let rec = cl.state.recording.lock().unwrap();
+        (rec.replay_op_len(), rec.recording_epoch.is_some())
+    };
+    assert_eq!(copy_onto_itself(), (0, false));
+    // An epoch that the list already had stays with it.
+    cl.state.recording.lock().unwrap().ensure_recording_epoch();
+    assert_eq!(copy_onto_itself(), (0, true));
     // SAFETY: as above.
     assert_eq!(unsafe { cmd_close(cl.as_void_ptr()) }, S_OK);
 }
