@@ -262,6 +262,35 @@ pub(super) fn decompress_zlib_into(
     }
 }
 
+/// Unpack `compressed` into `staging` and copy the result to `dst_ptr` once it is complete.
+///
+/// The destination is live title memory: other threads may write to it while the request runs.
+/// zlib reads its own output back, for matches and for the checksum, so unpacking in place would
+/// turn such a write into wrong bytes and a failed request.
+///
+/// # Safety
+/// `[dst_ptr, dst_ptr + dst_len)` must be committed, writable and pinned for the call.
+unsafe fn unpack_zlib_to_virtual(
+    compressed: &[u8],
+    dst_ptr: *mut u8,
+    dst_len: usize,
+    staging: &mut Vec<u8>,
+    zlib: &mut Option<flate2::Decompress>,
+) -> DStorageRequestResult {
+    let unpacked = ensure_scratch_len(staging, dst_len);
+    match decompress_zlib_into(compressed, unpacked, zlib) {
+        Ok(written) => {
+            // SAFETY: `written <= dst_len`, the caller vouches for the destination, and `staging`
+            // is host memory of its own.
+            unsafe { std::ptr::copy_nonoverlapping(unpacked.as_ptr(), dst_ptr, written) };
+            DStorageRequestResult::OK
+        }
+        Err(hr) => {
+            DStorageRequestResult::err(hr, "zlib_decompress_failed", compressed.len() as u64)
+        }
+    }
+}
+
 fn read_file_into_xbox(
     src: DStorageRequestSourceFileXbox,
     dst: &mut [u8],
@@ -813,10 +842,12 @@ pub(super) fn execute_request_xbox(
             let Some(src_pfns) = queued.src_pages.as_deref() else {
                 return DStorageRequestResult::err(E_POINTER, "null_src_page_array", 0);
             };
-            // SAFETY: `_dst_pin` guarantees `[dst_ptr, dst_ptr + dst_len)` is committed, writable,
-            // and pinned for this call (physical page storage is disjoint from guest VA).
-            let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut u8, dst_len) };
             if !opts.zlib_decompress() {
+                // SAFETY: `_dst_pin` guarantees `[dst_ptr, dst_ptr + dst_len)` is committed,
+                // writable, and pinned for this call (physical page storage is disjoint from
+                // guest VA).
+                let dst_slice =
+                    unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut u8, dst_len) };
                 return match read_physical_pages(
                     src_pfns,
                     queued.src_page_offset,
@@ -830,9 +861,15 @@ pub(super) fn execute_request_xbox(
             if let Err(err) = read_physical_pages(src_pfns, queued.src_page_offset, compressed) {
                 return map_physical_io_error(err, false);
             }
-            return match decompress_zlib_into(compressed, dst_slice, &mut scratch.zlib) {
-                Ok(_) => DStorageRequestResult::OK,
-                Err(hr) => DStorageRequestResult::err(hr, "zlib_decompress_failed", src_len as u64),
+            // SAFETY: `_dst_pin` keeps the destination committed, writable and pinned.
+            return unsafe {
+                unpack_zlib_to_virtual(
+                    compressed,
+                    dst_ptr as *mut u8,
+                    dst_len,
+                    &mut scratch.dst,
+                    &mut scratch.zlib,
+                )
             };
         }
 
@@ -846,15 +883,15 @@ pub(super) fn execute_request_xbox(
                 if read_res.hr != S_OK {
                     return read_res;
                 }
-                // SAFETY: `_dst_pin` guarantees `[dst_ptr, dst_ptr + dst_len)` is committed,
-                // writable, and pinned for this decompression.
-                let dst_slice =
-                    unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut u8, dst_len) };
-                match decompress_zlib_into(compressed, dst_slice, &mut scratch.zlib) {
-                    Ok(_) => DStorageRequestResult::OK,
-                    Err(hr) => {
-                        DStorageRequestResult::err(hr, "zlib_decompress_failed", src_len as u64)
-                    }
+                // SAFETY: `_dst_pin` keeps the destination committed, writable and pinned.
+                unsafe {
+                    unpack_zlib_to_virtual(
+                        compressed,
+                        dst_ptr as *mut u8,
+                        dst_len,
+                        &mut scratch.dst,
+                        &mut scratch.zlib,
+                    )
                 }
             }
             1 => {
@@ -898,15 +935,15 @@ pub(super) fn execute_request_xbox(
                     // disjoint from `[dst_ptr, dst_ptr + dst_len)`.
                     unsafe { std::slice::from_raw_parts(src_ptr as *const u8, src_len) }
                 };
-                // SAFETY: `_dst_pin` guarantees `[dst_ptr, dst_ptr + dst_len)` is committed,
-                // writable, pinned, and disjoint from `src_slice`.
-                let dst_slice =
-                    unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut u8, dst_len) };
-                match decompress_zlib_into(src_slice, dst_slice, &mut scratch.zlib) {
-                    Ok(_) => DStorageRequestResult::OK,
-                    Err(hr) => {
-                        DStorageRequestResult::err(hr, "zlib_decompress_failed", src_len as u64)
-                    }
+                // SAFETY: `_dst_pin` keeps the destination committed, writable and pinned.
+                unsafe {
+                    unpack_zlib_to_virtual(
+                        src_slice,
+                        dst_ptr as *mut u8,
+                        dst_len,
+                        &mut scratch.dst,
+                        &mut scratch.zlib,
+                    )
                 }
             }
             _ => DStorageRequestResult::err(
