@@ -133,10 +133,11 @@ pub(super) fn ensure_table_ranges_written(
             let Some(end) = start.checked_add(range.count as usize) else {
                 continue;
             };
-            if end > heap.desc.num_descriptors as usize {
+            if end > heap.host_slots() as usize {
                 continue;
             }
-            if !tracker.range_all_written(range.first, range.count) {
+            let count = heap.guest_part(range.first, range.count);
+            if count != 0 && !tracker.range_all_written(range.first, count) {
                 all_covered = false;
                 break;
             }
@@ -145,6 +146,7 @@ pub(super) fn ensure_table_ranges_written(
             return Ok(());
         }
     }
+    let host_slots = heap.host_slots() as usize;
     let has_empty = {
         let slots = heap.slots.read().unwrap_or_else(|p| p.into_inner());
         let cap = (heap.desc.num_descriptors as usize).min(slots.len());
@@ -154,10 +156,10 @@ pub(super) fn ensure_table_ranges_written(
             let Some(end) = start.checked_add(range.count as usize) else {
                 continue;
             };
-            if end > cap {
+            if end > host_slots {
                 continue;
             }
-            if slots[start..end]
+            if slots[start.min(cap)..end.min(cap)]
                 .iter()
                 .any(|slot| matches!(slot, CpuDescriptorSlot::Empty))
             {
@@ -172,10 +174,13 @@ pub(super) fn ensure_table_ranges_written(
                 let Some(end) = start.checked_add(range.count as usize) else {
                     continue;
                 };
-                if end > cap {
+                if end > host_slots {
                     continue;
                 }
-                tracker.mark_written_range(range.first, range.count);
+                let count = heap.guest_part(range.first, range.count);
+                if count != 0 {
+                    tracker.mark_written_range(range.first, count);
+                }
             }
         }
         found
@@ -192,9 +197,10 @@ pub(super) fn ensure_table_ranges_written(
         let Some(end) = start.checked_add(range.count as usize) else {
             continue;
         };
-        if end > cap {
+        if end > host_slots {
             continue;
         }
+        let end = end.min(cap);
         let mut idx = start;
         while idx < end {
             if !matches!(slots[idx], CpuDescriptorSlot::Empty) {
@@ -628,7 +634,7 @@ impl PhaseRootState {
                 && super::roots::fill_table_descriptor_ranges(
                     host_heap,
                     bound.heap.desc.ty,
-                    bound.heap.desc.num_descriptors,
+                    bound.heap.host_slots(),
                     first_range.first,
                     pso_ranges,
                     &mut self.range_scratch,
@@ -996,7 +1002,7 @@ impl PhaseRootState {
                 && super::roots::fill_table_descriptor_ranges(
                     host_heap,
                     bound.heap.desc.ty,
-                    bound.heap.desc.num_descriptors,
+                    bound.heap.host_slots(),
                     first_range.first,
                     pso_ranges,
                     &mut self.range_scratch,

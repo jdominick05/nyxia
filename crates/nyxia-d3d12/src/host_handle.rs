@@ -577,6 +577,8 @@ pub struct OwnedDescriptorHeap {
     /// Lock-free written-slot bitmap/counter initialized on first access with the heap's
     /// descriptor capacity (`Self::written_slots`).
     written_slots: std::sync::OnceLock<crate::heap::WrittenSlotTracker>,
+    /// Slots with a null descriptor behind the guest's last one.
+    tail: u32,
 }
 
 impl OwnedDescriptorHeap {
@@ -594,7 +596,21 @@ impl OwnedDescriptorHeap {
             destroy_immediately_on_drop: std::sync::atomic::AtomicBool::new(false),
             dirty_poll: std::sync::Mutex::new(Vec::new()),
             written_slots: std::sync::OnceLock::new(),
+            tail: 0,
         }
+    }
+
+    /// The host heap has `tail` null descriptors behind the guest's last slot.
+    #[must_use]
+    pub(crate) const fn with_tail(mut self, tail: u32) -> Self {
+        self.tail = tail;
+        self
+    }
+
+    /// Null descriptors behind the guest's last slot.
+    #[must_use]
+    pub(crate) const fn tail(&self) -> u32 {
+        self.tail
     }
 
     /// Wrap a host [`DescriptorHeapId`] with a detached (immediately closed) reaper.

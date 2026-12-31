@@ -1194,9 +1194,15 @@ impl DescriptorRegistry {
         let Some(end_slot) = start_slot.checked_add(count) else {
             return false;
         };
-        if end_slot > entry.desc.num_descriptors {
+        if end_slot > entry.host_slots() {
             return false;
         }
+        // The null descriptors behind the guest's last slot never change.
+        let count = entry.guest_part(start_slot, count);
+        if count == 0 {
+            return true;
+        }
+        let end_slot = start_slot + count;
         let is_owned = matches!(entry.cpu_backing, HeapCpuBacking::Owned(_));
         let mut found = Found::default();
         let (uses_last_synced, read_all) = match &entry.cpu_backing {
