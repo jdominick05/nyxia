@@ -1268,6 +1268,7 @@ impl Recording {
     pub(in crate::cmdlist) fn clear_binding_state(&mut self) {
         self.bound_rtvs.clear();
         self.bound_rtv0_dims = None;
+        self.bound_common_area = None;
         self.bound_rtv0_tex_id = None;
         self.bound_dsv = None;
         self.compute_root.clear_all();
@@ -1395,6 +1396,7 @@ impl Recording {
                 if let Some(d) = depth {
                     desc = desc.with_depth(d);
                 }
+                desc.area = self.bound_common_area;
                 if let Err(e) = host.begin_render_pass(cmd, &desc) {
                     self.record_err_for("BeginRenderPass", Err(e));
                     return None;
@@ -1403,7 +1405,7 @@ impl Recording {
                     self.replay_log.push(ReplayOpRef::BeginRenderPass {
                         colors: &self.pass_colors_scratch,
                         depth,
-                        area: None,
+                        area: self.bound_common_area,
                     });
                 }
             }
@@ -1418,12 +1420,8 @@ impl Recording {
                 }
             }
             if !self.scissors.is_empty() {
-                let r = host.set_scissors(cmd, &self.scissors);
-                if r.is_ok() {
-                    self.push_current_scissors();
-                } else {
-                    self.record_err_for("RSSetScissorRects", r);
-                }
+                let r = self.send_scissors(host, cmd);
+                self.record_err_for("RSSetScissorRects", r);
             }
             self.replay_dynamic_om_state(host, cmd);
         }

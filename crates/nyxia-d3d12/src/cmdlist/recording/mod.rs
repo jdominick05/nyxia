@@ -11,9 +11,11 @@ mod psb_admission;
 mod root_dirty;
 mod root_flush;
 mod skips;
+mod target_area;
 pub(in crate::cmdlist) use root_dirty::RootDirtySet;
 pub(in crate::cmdlist) use skips::SkippedCall;
 pub(crate) use skips::{Bindings, PendingTable, SkipTextures};
+pub(in crate::cmdlist) use target_area::common_area;
 mod state;
 
 pub(crate) use psb_admission::recheck_loop3_late_writes;
@@ -1390,6 +1392,8 @@ pub(super) struct Recording {
     pub(super) recording_epoch: Option<u64>,
     pub(super) bound_rtvs: Vec<TextureViewId>,
     pub(super) bound_rtv0_dims: Option<(u32, u32)>,
+    /// What the bound targets share, when the first is larger than that.
+    pub(super) bound_common_area: Option<gantry_host_api::command::Rect>,
     pub(super) bound_rtv0_tex_id: Option<TextureId>,
     pub(super) last_drawn_rtv0: Option<Weak<ResourceInner>>,
     pub(super) bound_dsv: Option<TextureViewId>,
