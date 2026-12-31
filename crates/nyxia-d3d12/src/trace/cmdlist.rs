@@ -440,7 +440,7 @@ pub fn format_cmdlist_lifecycle_error_with_first_op_trace(
 
 /// Say that a command list could not be closed, and which call broke it. The title drops such a
 /// list, so everything it drew is missing: this is said without tracing too, for the first
-/// [`CMDLIST_TRACE_CAP`] lists and then for every thousandth.
+/// 16 lists and then for every thousandth.
 pub fn report_failed_close(error: &gantry_host_api::GpuError, first_op: Option<&'static str>) {
     static FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nth = FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
