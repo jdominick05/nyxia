@@ -27,10 +27,6 @@ impl SyncedWords {
         Some(Self(words.into_boxed_slice()))
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
     pub(crate) fn get(&self, slot: usize) -> Option<u64> {
         self.0.get(slot).map(load)
     }
