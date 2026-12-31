@@ -189,6 +189,37 @@ where
     }
 }
 
+/// One piece of work that a worker does beside its caller.
+struct Beside<T> {
+    /// Taken by whoever starts it.
+    task: Mutex<Option<Box<dyn FnOnce() -> T + Send>>>,
+    result: Mutex<Option<std::thread::Result<T>>>,
+    done: Condvar,
+}
+
+impl<T> Beside<T> {
+    /// Run the work unless somebody else has started it.
+    fn run(&self) {
+        let task = self.task.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(task) = task {
+            // What the work owns is dropped before the caller can see the result.
+            let result = std::panic::catch_unwind(AssertUnwindSafe(task));
+            *self.result.lock().unwrap_or_else(|p| p.into_inner()) = Some(result);
+            self.done.notify_all();
+        }
+    }
+
+    fn wait(&self) -> std::thread::Result<T> {
+        let mut result = self.result.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            match result.take() {
+                Some(result) => return result,
+                None => result = self.done.wait(result).unwrap_or_else(|p| p.into_inner()),
+            }
+        }
+    }
+}
+
 /// Persistent bounded worker pool owned by `UploadTracker` for pure-CPU upload preparation.
 pub(crate) struct UploadPreparePool {
     shared: Arc<Shared>,
@@ -314,6 +345,44 @@ impl UploadPreparePool {
         batch.wait_and_take_results()
     }
 
+    /// Run `there` on a worker while this thread runs `here`; returns when both are done. Work
+    /// that no worker has started by then runs on this thread, so this never waits for a busy
+    /// pool. A panic of either goes on here, after both have ended. The wait is charged to
+    /// `category`.
+    pub(crate) fn beside<T, H>(
+        &self,
+        category: crate::frame_cost::Category,
+        there: impl FnOnce() -> T + Send + 'static,
+        here: impl FnOnce() -> H,
+    ) -> (T, H)
+    where
+        T: Send + 'static,
+    {
+        let work = Arc::new(Beside {
+            task: Mutex::new(Some(Box::new(there))),
+            result: Mutex::new(None),
+            done: Condvar::new(),
+        });
+        self.ensure_workers(1);
+        if self.spawned_count.load(Ordering::Acquire) > 0 {
+            let queued = Arc::clone(&work);
+            let mut queue = self.shared.lock();
+            if !queue.shutdown {
+                queue.tasks.push_back(Box::new(move || queued.run()));
+                drop(queue);
+                self.shared.work.notify_one();
+            }
+        }
+        let here = std::panic::catch_unwind(AssertUnwindSafe(here));
+        let _cost = crate::frame_cost::scope(category);
+        work.run();
+        let there = work.wait();
+        match (there, here) {
+            (Ok(there), Ok(here)) => (there, here),
+            (Err(payload), _) | (_, Err(payload)) => std::panic::resume_unwind(payload),
+        }
+    }
+
     fn ensure_workers(&self, desired_bg: usize) {
         let capped = desired_bg.min(self.max_background_workers);
         if capped == 0 || self.shutdown.load(Ordering::Acquire) {
@@ -391,6 +460,79 @@ mod tests {
     use std::sync::Barrier;
     use std::thread::ThreadId;
     use std::time::Duration;
+
+    #[test]
+    fn work_beside_the_caller_runs_at_the_same_time() {
+        let pool = UploadPreparePool::new(2);
+        // Each side waits for the other, so neither can run after the other.
+        let both = Arc::new(Barrier::new(2));
+        let there = Arc::clone(&both);
+        for _ in 0..3 {
+            let there = Arc::clone(&there);
+            let (thread, here) = pool.beside(
+                Category::Upload,
+                move || {
+                    there.wait();
+                    std::thread::current().id()
+                },
+                || both.wait().is_leader(),
+            );
+            assert_ne!(thread, std::thread::current().id());
+            let _ = here;
+        }
+        assert_eq!(pool.spawned_workers(), 1);
+    }
+
+    #[test]
+    fn work_that_no_worker_takes_runs_on_the_caller() {
+        let me = std::thread::current().id();
+        let run = |pool: &UploadPreparePool| {
+            pool.beside(Category::Upload, || std::thread::current().id(), || 7)
+        };
+        let alone = UploadPreparePool::new(1);
+        assert_eq!(run(&alone), (me, 7));
+        let closed = UploadPreparePool::new(2);
+        closed.shutdown();
+        assert_eq!(run(&closed), (me, 7));
+
+        // The only worker is held until the caller is done.
+        let busy = UploadPreparePool::new(2);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (started, running) = std::sync::mpsc::channel::<()>();
+        busy.ensure_workers(1);
+        busy.shared.lock().tasks.push_back(Box::new(move || {
+            started.send(()).expect("test waits");
+            let _ = held.recv();
+        }));
+        busy.shared.work.notify_one();
+        running.recv().expect("worker runs");
+        assert_eq!(run(&busy), (me, 7));
+        drop(release);
+    }
+
+    #[test]
+    fn a_panic_on_either_side_goes_on_after_both_have_ended() {
+        let pool = UploadPreparePool::new(2);
+        let ended = Arc::new(AtomicBool::new(false));
+        let there = Arc::clone(&ended);
+        let panicked = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            pool.beside(
+                Category::Upload,
+                move || {
+                    std::thread::sleep(Duration::from_millis(20));
+                    there.store(true, Ordering::SeqCst);
+                },
+                || panic!("here"),
+            )
+        }));
+        assert!(panicked.is_err() && ended.load(Ordering::SeqCst));
+        let panicked = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            pool.beside(Category::Upload, || panic!("there"), || ())
+        }));
+        assert!(panicked.is_err());
+        // The worker goes on.
+        assert_eq!(pool.beside(Category::Upload, || 1, || 2), (1, 2));
+    }
 
     #[test]
     fn no_spawn_when_empty_or_single_worker_then_lazy_bounded_reuse() {

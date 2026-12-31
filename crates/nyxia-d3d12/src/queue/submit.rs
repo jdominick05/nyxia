@@ -288,6 +288,16 @@ fn is_shadow_arena_list(ptr: *mut c_void) -> bool {
     })
 }
 
+/// Whether one of `lists` can read a descriptor heap that the title fills in memory.
+fn reads_descriptor_heaps(obj: &ID3D12CommandQueue, lists: &[*mut c_void]) -> bool {
+    obj.state.device_origin == DeviceOrigin::Xbox
+        && lists.iter().any(|&ptr| {
+            // SAFETY: As in `is_shadow_arena_list`.
+            unsafe { ID3D12GraphicsCommandList::from_raw(ptr) }
+                .is_some_and(|cl| cl.state.uses_descriptor_heaps())
+        })
+}
+
 /// Mark `obj`'s queue timeline reaper and shared device timeline as failed after `DeviceLost`.
 fn mark_queue_device_lost(obj: &ID3D12CommandQueue) {
     let tl_guard = obj.state.timeline.lock().unwrap_or_else(|p| p.into_inner());
@@ -433,9 +443,21 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
     // this submission only if its descriptor is written after ExecuteCommandLists began. On
     // hardware that write races the GPU's read of the slot, unless the title holds the queue with
     // a Wait and releases it after the write; such a texture goes up at the next submission.
-    let flushed = {
+    //
+    // Meanwhile this thread brings the descriptor heaps up to date. Neither needs the other, only
+    // the submission needs both. With a shadow arena the steps in between change what the
+    // descriptors say, so the heaps follow them.
+    let shadows = submit_gate.is_some() || submit_arena.as_deref().is_some_and(|sa| sa.has_any());
+    let (flushed, mut synced_heaps) = if !shadows && reads_descriptor_heaps(obj, slice) {
+        let sync = || {
+            let _cost = frame_cost::scope(Category::Descriptors);
+            let descriptors = &obj.state.descriptors;
+            Some(descriptors.sync_all_shader_visible_heaps(&*obj.state.host))
+        };
+        obj.state.upload_tracker.flush_all_mapped_beside(sync)
+    } else {
         let _cost = frame_cost::scope(Category::Upload);
-        obj.state.upload_tracker.flush_all_mapped()
+        (obj.state.upload_tracker.flush_all_mapped(), None)
     };
     if let Err(error) = flushed {
         report_queue_diag_failure(
@@ -660,10 +682,10 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 .iter()
                 .any(|cl| cl.state.uses_descriptor_heaps())
             {
-                let covered = obj
-                    .state
-                    .descriptors
-                    .sync_all_shader_visible_heaps(&*obj.state.host);
+                let covered = synced_heaps.take().unwrap_or_else(|| {
+                    let descriptors = &obj.state.descriptors;
+                    descriptors.sync_all_shader_visible_heaps(&*obj.state.host)
+                });
                 for cl in &validated_lists {
                     for (heap, start_slot, count) in cl.state.snapshot_bound_table_ranges() {
                         if covered.contains(&(Arc::as_ptr(&heap) as usize)) {
