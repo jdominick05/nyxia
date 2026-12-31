@@ -275,6 +275,68 @@ fn idle_eviction_destroys_only_after_the_gpu_is_done() {
 }
 
 #[test]
+fn the_thread_of_a_pass_destroys_what_it_retired_and_submissions_leave_it_to_it() {
+    let f = fixture();
+    let cache = &f.dev.state.xbox_inline_textures;
+    let mut textures = [f.bind(0, 0).0, f.bind(1, 1).0, f.bind(2, 2).0];
+    for slot in 0..3 {
+        f.overwrite(slot);
+    }
+    let epoch = f.dev.state.device_timeline.pin_recording_epoch();
+    let start = Instant::now();
+    assert_eq!(f.pass(start), Some(0));
+    assert_eq!(f.pass(after(start, 61)), Some(3));
+
+    // The GPU may still use them: the thread gives up, and submissions go on.
+    cache.drain_retired(&*f.host, 0);
+    assert!(f.raw.destroyed_textures().is_empty());
+    assert!(!cache.draining.load(Ordering::Relaxed));
+
+    f.dev.state.device_timeline.release_recording_epoch(epoch);
+    cache.draining.store(true, Ordering::Relaxed);
+    assert_eq!(f.dev.state.reap_retired_inline_textures(), 0);
+    assert!(f.raw.destroyed_textures().is_empty());
+    cache.draining.store(false, Ordering::Relaxed);
+
+    cache.drain_retired(&*f.host, 2);
+    assert_eq!(
+        f.raw.destroyed_textures().len(),
+        3,
+        "a batch is not cut short"
+    );
+    let mut destroyed = f.raw.destroyed_textures();
+    destroyed.sort_unstable_by_key(|id| id.index());
+    textures.sort_unstable_by_key(|id| id.index());
+    assert_eq!(destroyed, textures);
+    assert!(!cache.draining.load(Ordering::Relaxed));
+}
+
+#[test]
+fn who_needs_all_of_them_gone_waits_for_another_threads_batch() {
+    let f = fixture();
+    f.bind(0, 0);
+    f.overwrite(0);
+    let start = Instant::now();
+    assert_eq!(f.pass(start), Some(0));
+    let cache = Arc::clone(&f.dev.state.xbox_inline_textures);
+    let epoch = f.dev.state.device_timeline.pin_recording_epoch();
+    assert_eq!(f.pass(after(start, 61)), Some(1));
+    f.dev.state.device_timeline.release_recording_epoch(epoch);
+
+    let (held, holds) = std::sync::mpsc::channel();
+    let batch = std::thread::spawn(move || {
+        let _batch = cache.drain_guard(false).expect("free");
+        held.send(()).expect("test waits");
+        std::thread::sleep(Duration::from_millis(10));
+    });
+    holds.recv().expect("held");
+    let cache = &f.dev.state.xbox_inline_textures;
+    assert_eq!(cache.reap_up_to(&*f.host, 256), 0);
+    assert_eq!(cache.reap_up_to(&*f.host, usize::MAX), 1);
+    batch.join().expect("batch");
+}
+
+#[test]
 fn pinned_textures_do_not_hide_ready_ones_from_a_reap() {
     let f = fixture();
     let cache = &f.dev.state.xbox_inline_textures;
