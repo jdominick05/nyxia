@@ -312,6 +312,42 @@ fn the_thread_of_a_pass_destroys_what_it_retired_and_submissions_leave_it_to_it(
 }
 
 #[test]
+fn drain_retired_stops_after_initial_backlog_under_churn() {
+    use gantry_host_api::resource::TextureUsage;
+
+    let f = fixture();
+    let cache = Arc::clone(&f.dev.state.xbox_inline_textures);
+    let desc = TextureDesc::texture_2d(
+        1,
+        1,
+        Format::R8G8B8A8Unorm,
+        TextureUsage {
+            sampled: true,
+            ..TextureUsage::default()
+        },
+    );
+    for _ in 0..65 {
+        let texture = f.host.create_texture(&desc).expect("create texture");
+        cache.push_armed_retired_for_test(texture);
+    }
+    let hook_host = Arc::clone(&f.host);
+    let hook_cache = Arc::clone(&cache);
+    f.raw.set_destroy_hook(Box::new(move || {
+        for _ in 0..65 {
+            let texture = hook_host.create_texture(&desc).expect("create churn");
+            hook_cache.push_armed_retired_for_test(texture);
+        }
+    }));
+
+    cache.drain_retired(&*f.host, 0);
+    // Initial backlog is 65: batch 1 destroys 64 (budget 1), batch 2 destroys 64 (budget 0).
+    // The remaining 2 from ongoing churn are left for a later pass or submission reap.
+    assert_eq!(f.raw.destroyed_textures().len(), 128);
+    assert_eq!(cache.pending_retire_count(), 2);
+    assert!(!cache.draining.load(Ordering::Relaxed));
+}
+
+#[test]
 fn who_needs_all_of_them_gone_waits_for_another_threads_batch() {
     let f = fixture();
     f.bind(0, 0);

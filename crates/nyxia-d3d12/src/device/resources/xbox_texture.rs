@@ -473,6 +473,26 @@ impl InlineTextureCache {
         None
     }
 
+    #[cfg(test)]
+    pub(crate) fn push_armed_retired_for_test(&self, texture_id: TextureId) {
+        let retire_epoch = self.timeline.current_epoch();
+        let tickets = self.timeline.snapshot_tickets();
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let retire_id = inner.next_retire_id;
+        inner.next_retire_id = inner.next_retire_id.saturating_add(1);
+        inner.pending_retired.push(PendingRetiredInlineTexture {
+            retire_id,
+            texture_id,
+            backing: None,
+            view_ids: Vec::new(),
+            estimated_bytes: 0,
+            retire_epoch,
+            tickets,
+            armed: true,
+            reaping: false,
+        });
+    }
+
     /// Remove `key` from the live cache and queue it, unarmed, for destruction. Returns it with
     /// its estimated size.
     fn retire_entry(
@@ -678,10 +698,7 @@ impl InlineTextureCache {
     /// Destroys at most [`MAX_REAPED_PER_CALL`] textures; the next call goes on. Destroys none
     /// while the thread of an idle pass does (see `idle_sweep`).
     pub(crate) fn reap_completed(&self, host: &dyn HostGpu) -> usize {
-        if self.draining.load(Ordering::Acquire) {
-            return 0;
-        }
-        self.reap_up_to(host, MAX_REAPED_PER_CALL)
+        self.reap_up_to_inner(host, MAX_REAPED_PER_CALL, true)
     }
 
     /// The right to destroy retired textures. Who needs all of them gone gives another thread's
@@ -704,9 +721,24 @@ impl InlineTextureCache {
     /// [`Self::reap_completed`] for at most `max` textures. Every armed entry is looked at, so
     /// entries that an open command list still pins hide none behind them.
     pub(crate) fn reap_up_to(&self, host: &dyn HostGpu, max: usize) -> usize {
+        self.reap_up_to_inner(host, max, false)
+    }
+
+    fn reap_up_to_inner(
+        &self,
+        host: &dyn HostGpu,
+        max: usize,
+        defer_while_draining: bool,
+    ) -> usize {
+        if defer_while_draining && self.draining.load(Ordering::Acquire) {
+            return 0;
+        }
         let Some(_drain_guard) = self.drain_guard(max == usize::MAX) else {
             return 0;
         };
+        if defer_while_draining && self.draining.load(Ordering::Acquire) {
+            return 0;
+        }
         // Neighbours mostly share their epoch and tickets; each such group is polled once.
         let mut groups: Vec<(u64, TimelineTicketSnapshot)> = Vec::new();
         let candidates: Vec<(u64, usize)> = {

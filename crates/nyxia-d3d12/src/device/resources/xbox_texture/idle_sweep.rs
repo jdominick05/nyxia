@@ -226,17 +226,23 @@ impl InlineTextureCache {
             .ok()
     }
 
-    /// Destroy retired textures until `leave` are left, at most half of the time.
+    /// Destroy up to the initial backlog above `leave` retired textures, at most half of the
+    /// time. A batch is not cut short, and textures retired after the drain starts are left for
+    /// a later pass or submission reap.
     pub(crate) fn drain_retired(&self, host: &dyn HostGpu, leave: usize) {
-        if self.retired_count() <= leave {
+        let initial = self.retired_count();
+        if initial <= leave {
             return;
         }
+        let mut budget = initial - leave;
         self.draining.store(true, Ordering::Release);
         let _draining = Draining(self);
         let mut progress = Instant::now();
-        while self.retired_count() > leave && progress.elapsed() < DRAIN_PATIENCE {
+        while budget > 0 && self.retired_count() > leave && progress.elapsed() < DRAIN_PATIENCE {
             let started = Instant::now();
-            if self.reap_up_to(host, DRAIN_BATCH) > 0 {
+            let destroyed = self.reap_up_to(host, DRAIN_BATCH);
+            if destroyed > 0 {
+                budget = budget.saturating_sub(destroyed);
                 progress = Instant::now();
             }
             std::thread::sleep(started.elapsed().max(Duration::from_millis(1)));
