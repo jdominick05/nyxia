@@ -3896,3 +3896,89 @@ fn frame_inspect_views_filters_pagination_errors_and_sandbox() {
         );
     }
 }
+
+#[test]
+fn frame_inspect_sanitizes_unsafe_png_file_names() {
+    let tmp = TempDir::new("frame_inspect_sanitize_png");
+    let runs_dir = tmp.path().join("runs");
+    let fi_dir = runs_dir.join("fi_unsafe").join("frame_inspect");
+    fs::create_dir_all(&fi_dir).unwrap();
+
+    let unsafe_names = [
+        "../escape.png",
+        "/abs/path.png",
+        "C:\\escape.png",
+        "bad\nname.png",
+        "bad\0name.png",
+        "..",
+        ".",
+    ];
+    let mut targets = Vec::new();
+    for (idx, bad) in unsafe_names.iter().enumerate() {
+        targets.push(json!({
+            "tex_id": (idx + 1) as u64,
+            "role": "rtv",
+            "width": 16,
+            "height": 16,
+            "sample_count": 1,
+            "format": "R8G8B8A8Unorm",
+            "tracked_state": "RenderTarget",
+            "png_file": bad
+        }));
+    }
+    targets.push(json!({
+        "tex_id": 99,
+        "role": "rtv",
+        "width": 16,
+        "height": 16,
+        "sample_count": 1,
+        "format": "R8G8B8A8Unorm",
+        "tracked_state": "RenderTarget",
+        "png_file": "target_99_missing.png"
+    }));
+    let report = json!({
+        "schema_version": 1,
+        "start_frame": 1,
+        "end_frame": 1,
+        "targets": targets
+    });
+    fs::write(
+        fi_dir.join("frame_inspect.json"),
+        serde_json::to_string(&report).unwrap(),
+    )
+    .unwrap();
+
+    let mut server = init_server(&runs_dir);
+    let res = call_tool(
+        &mut server,
+        1,
+        "frame_inspect",
+        json!({ "run": "fi_unsafe", "view": "targets" }),
+    );
+    let items = res["structuredContent"]["targets"].as_array().unwrap();
+    assert_eq!(items.len(), unsafe_names.len() + 1);
+    let text = res["content"][0]["text"].as_str().unwrap();
+
+    for (idx, bad) in unsafe_names.iter().enumerate() {
+        let item = &items[idx];
+        assert!(
+            item.get("png_file").is_none(),
+            "unsafe png_file '{bad}' must be omitted: {item}"
+        );
+        assert_eq!(item["png_exists"], false);
+        assert!(item.get("png_path").is_none());
+        if bad.len() > 2 {
+            assert!(
+                !text.contains(bad),
+                "unsafe png_file '{bad}' must not appear in text output: {text}"
+            );
+        }
+    }
+
+    let safe_missing = items.last().unwrap();
+    assert_eq!(safe_missing["tex_id"], 99);
+    assert_eq!(safe_missing["png_file"], "target_99_missing.png");
+    assert_eq!(safe_missing["png_exists"], false);
+    assert!(safe_missing.get("png_path").is_none());
+    assert!(text.contains("png_missing=target_99_missing.png"));
+}

@@ -642,6 +642,15 @@ fn find_matching_disk_png(disk_pngs: &BTreeSet<String>, tex_id: u64) -> Option<S
         .cloned()
 }
 
+fn is_safe_png_file_name(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name != "."
+        && name != ".."
+        && !name
+            .chars()
+            .any(|c| c == '/' || c == '\\' || c == ':' || c.is_control())
+}
+
 fn build_target_items(
     raw_targets: &[RawTargetReport],
     disk_pngs: &BTreeSet<String>,
@@ -651,7 +660,8 @@ fn build_target_items(
         .map(|t| {
             let (png_file, png_exists) = match t.png_file.as_deref() {
                 Some(name) if disk_pngs.contains(name) => (Some(name.to_owned()), true),
-                Some(name) => (Some(name.to_owned()), false),
+                Some(name) if is_safe_png_file_name(name) => (Some(name.to_owned()), false),
+                Some(_) => (None, false),
                 None => match find_matching_disk_png(disk_pngs, t.tex_id) {
                     Some(name) => (Some(name), true),
                     None => (None, false),
