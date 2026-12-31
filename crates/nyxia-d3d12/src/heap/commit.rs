@@ -26,7 +26,7 @@ pub(super) struct Committed {
     pub(super) mirrored: u64,
     /// Slots the host was given a null descriptor for.
     pub(super) cleared: u64,
-    /// Whether every slot was as the scan left it and the host accepted every write.
+    /// Whether every slot now is what the scan read and the host accepted every write.
     pub(super) undisturbed: bool,
 }
 
@@ -99,8 +99,9 @@ impl HostWrites<'_> {
     }
 }
 
-/// Keep the slots that still need writing. Returns `false` when another sync changed one of them
-/// since the scan read it.
+/// Keep the slots that still need writing. Returns `false` when another sync has brought one of
+/// them to something else than the scan read. Mostly it brought it to the same: threads sync the
+/// tables they bind while a submission scans the whole heap.
 fn choose(
     entry: &HeapEntry,
     slots: &[CpuDescriptorSlot],
@@ -139,13 +140,14 @@ fn choose(
     let mut undisturbed = true;
     let word = |slot: u32| entry.last_synced.get(slot as usize).unwrap_or(0);
     resolved.retain(|item| {
-        let unchanged = word(item.slot) == item.prev_w1;
-        undisturbed &= unchanged;
-        unchanged
+        let now = word(item.slot);
+        undisturbed &= now == item.prev_w1 || now == item.packed_w1;
+        now == item.prev_w1
     });
     cleared.retain(|item| {
-        if word(item.slot) != item.prev_w1 {
-            undisturbed = false;
+        let now = word(item.slot);
+        if now != item.prev_w1 {
+            undisturbed &= now == item.judged_w1;
             return false;
         }
         if !already_clear(item.slot) {

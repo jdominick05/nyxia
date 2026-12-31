@@ -9,7 +9,9 @@ use gantry_host_api::resource::{BufferDesc, BufferUsage};
 use gantry_host_api::{DescriptorHeapId, HostGpu, TextureViewId};
 
 use super::commit::commit;
-use super::registry::{DescriptorRegistry, ResolvedMirrorEntry, null_descriptor_for_heap};
+use super::registry::{
+    ClearedTokenCandidate, DescriptorRegistry, ResolvedMirrorEntry, null_descriptor_for_heap,
+};
 use super::storage::{
     CpuDescriptorSlot, HeapCpuBacking, HeapEntry, OwnedHeapBacking,
     try_alloc_descriptor_heap_storage,
@@ -293,6 +295,48 @@ fn a_refused_descriptor_empties_the_slot_and_is_tried_again() {
     assert!(!heap.sync());
     assert_eq!(heap.accepted_writes(), before + 1);
     heap.assert_only_the_slot_is_empty();
+}
+
+#[test]
+fn a_slot_that_another_sync_has_done_counts_as_done() {
+    let heap = Heap::with_buffer_views();
+    let words = heap.token(Descriptor::Buffer(BufferView::raw(0x5000, 32)));
+    let commit = |prev_w1, packed_w1| {
+        let slot = ResolvedMirrorEntry {
+            slot: SLOT,
+            prev_w1,
+            packed_w1,
+            desc: heap.view,
+            uav_subresource: None,
+            buffer_view_meta: None,
+        };
+        let empty = ClearedTokenCandidate {
+            slot: SLOT,
+            prev_w1,
+            judged_w1: packed_w1,
+        };
+        [(vec![slot], Vec::new()), (Vec::new(), vec![empty])].map(|(resolved, cleared)| {
+            let done = commit(
+                &*heap.host,
+                heap.host_heap,
+                &heap.entry,
+                null_descriptor_for_heap(TY).expect("null"),
+                true,
+                resolved,
+                cleared,
+                false,
+                &mut Default::default(),
+            );
+            (done.mirrored + done.cleared, done.undisturbed)
+        })
+    };
+    let before = heap.accepted_writes();
+    let now = heap.synced(SLOT);
+    // The scan read `now` in the title's table and something older as the last sync's word.
+    assert_eq!(commit(now ^ 1, now), [(0, true); 2]);
+    // It read something that the other sync did not.
+    assert_eq!(commit(now ^ 1, words[1]), [(0, false); 2]);
+    assert_eq!(heap.accepted_writes(), before);
 }
 
 #[test]
