@@ -31,7 +31,7 @@ use crate::types::{
 
 use super::RecentSet;
 use super::address_index::HeapTable;
-use super::commit::commit;
+use super::commit::Target;
 use super::encoding::{
     DESCRIPTOR_HANDLE_INCREMENT, MAX_XBOX_DESC_TOKENS, decode_xbox_desc_token,
     encode_xbox_desc_token,
@@ -426,16 +426,6 @@ pub(crate) fn null_descriptor_for_heap(heap_type: u32) -> Option<Descriptor> {
         D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER => Some(Descriptor::Sampler(SamplerDesc::default())),
         _ => None,
     }
-}
-
-/// Lock a heap's `last_synced` words for a scan, counting the wait.
-fn lock_last_synced_for_scan(entry: &HeapEntry) -> std::sync::MutexGuard<'_, Vec<u64>> {
-    let started = crate::frame_cost::enabled().then(Instant::now);
-    let words = entry.last_synced.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(started) = started {
-        crate::frame_cost::add_descriptor_lock_wait(started.elapsed());
-    }
-    words
 }
 
 /// Sort `(first slot, count)` ranges and join those that touch, so that what a sync keeps for the
@@ -983,7 +973,7 @@ impl DescriptorRegistry {
         slots_ptr: *const [AtomicU64; 4],
         slots_base: u32,
         count: u32,
-        last_synced: &[u64],
+        last_synced: &[AtomicU64],
         clear_untracked_owned: bool,
         changed: &mut Vec<ChangedTokenCandidate>,
         cleared: &mut Vec<ClearedTokenCandidate>,
@@ -992,10 +982,11 @@ impl DescriptorRegistry {
         for i in 0..count {
             let slot = slots_base + i;
             let prev = if use_last_synced {
-                let Some(&p) = last_synced.get(slot as usize) else {
+                // Before the slot, see `SyncedWords`.
+                let Some(word) = last_synced.get(slot as usize) else {
                     break;
                 };
-                p
+                super::synced_words::load(word)
             } else {
                 0
             };
@@ -1175,11 +1166,10 @@ impl DescriptorRegistry {
     /// descriptor tokens and mirror any changed or cleared slots into `host`.
     ///
     /// Lock ordering: `placed_range_query`/`memory_pinner` (discover and pin all readable
-    /// subranges BEFORE locking `last_synced`) -> `last_synced` (pure memory leaf scan) ->
-    /// drop pins -> `scrub_gate` (read) -> `tokens` (resolve) -> `slots` ->
-    /// `uav_subresources` / `last_synced` (commit).
+    /// subranges) -> scan, with no lock -> drop pins -> `scrub_gate` (read) -> `tokens` (resolve)
+    /// -> `order` -> `slots` -> `uav_subresources` (commit).
     /// No `heaps` lock is held across scanning or host calls, and no guest callback runs under
-    /// `last_synced` or `scrub_gate`.
+    /// `scrub_gate`.
     ///
     /// Returns `false` when another sync changed `last_synced` between this one's read and its
     /// write, when any slot of the range was not read, or when the host refused a descriptor: the
@@ -1213,7 +1203,7 @@ impl DescriptorRegistry {
             HeapCpuBacking::Owned(storage) => {
                 let s = start_slot as usize;
                 let e = end_slot as usize;
-                let last_synced = lock_last_synced_for_scan(entry);
+                let last_synced = entry.last_synced.as_slice();
                 let slice = storage.get_range(s..e);
                 let read_all = slice.is_some();
                 if let Some(slice) = slice {
@@ -1225,7 +1215,7 @@ impl DescriptorRegistry {
                         ptr,
                         start_slot,
                         count,
-                        &last_synced,
+                        last_synced,
                         is_owned,
                         &mut found,
                     );
@@ -1260,28 +1250,23 @@ impl DescriptorRegistry {
                 {
                     return false;
                 }
-                // Discover and pin all readable subranges BEFORE locking `last_synced` so no
-                // guest query or pinner callback ever executes under `last_synced`.
                 let readable_runs =
                     self.readable_placed_runs(backing.address, range_start, range_end, start_slot);
-                let uses_last_synced = {
-                    let last_synced = lock_last_synced_for_scan(entry);
-                    for &(sub_addr, sub_slot, sub_count, _) in &readable_runs {
-                        scan_slots(
-                            &self.scan_pool,
-                            sub_addr as *const [AtomicU64; 4],
-                            sub_slot,
-                            sub_count,
-                            &last_synced,
-                            false,
-                            &mut found,
-                        );
-                    }
-                    !last_synced.is_empty()
-                };
+                let last_synced = entry.last_synced.as_slice();
+                for &(sub_addr, sub_slot, sub_count, _) in &readable_runs {
+                    scan_slots(
+                        &self.scan_pool,
+                        sub_addr as *const [AtomicU64; 4],
+                        sub_slot,
+                        sub_count,
+                        last_synced,
+                        false,
+                        &mut found,
+                    );
+                }
                 let slots_read: u64 = readable_runs.iter().map(|run| u64::from(run.2)).sum();
                 drop(readable_runs);
-                (uses_last_synced, slots_read == u64::from(count))
+                (!last_synced.is_empty(), slots_read == u64::from(count))
             }
         };
         let Found {
@@ -1364,30 +1349,18 @@ impl DescriptorRegistry {
                 crate::frame_cost::add_descriptor_mirror_cost(&cost);
                 return read_all;
             }
-            let locking = clock();
-            let _ordered = entry.order.some(
-                resolved
-                    .iter()
-                    .map(|item| item.slot)
-                    .chain(cleared.iter().map(|item| item.slot)),
-            );
-            cost.lock += spent(locking);
-            let committing = clock();
-            let committed = commit(
+            let target = Target {
                 host,
                 host_heap,
                 entry,
-                null_desc,
+                null: null_desc,
                 uses_last_synced,
-                resolved,
-                cleared,
                 timing,
-                &mut cost,
-            );
+            };
+            let committed = target.commit_all(&self.scan_pool, resolved, cleared, &mut cost);
             mirrored_count = committed.mirrored;
             cleared_count = committed.cleared;
             undisturbed &= committed.undisturbed;
-            cost.commit = spent(committing);
         }
         crate::frame_cost::add_descriptor_mirror_cost(&cost);
         crate::frame_cost::add_descriptor_slot_results(
@@ -1608,13 +1581,8 @@ impl DescriptorRegistry {
             if matching.is_empty() {
                 continue;
             }
-            let mut last_synced = entry.last_synced.lock().unwrap_or_else(|p| p.into_inner());
-            if !last_synced.is_empty() {
-                for s in matching {
-                    if let Some(word) = last_synced.get_mut(s as usize) {
-                        *word = RETIRED_LAST_SYNCED_SENTINEL;
-                    }
-                }
+            for s in matching {
+                entry.set_last_synced_word(s, RETIRED_LAST_SYNCED_SENTINEL);
             }
         }
         invalidated
@@ -1927,7 +1895,7 @@ pub(crate) fn new_test_heap_entry(host: &Arc<dyn HostGpu>, count: u32) -> Arc<He
         uav_subresources: Default::default(),
         buffer_view_meta: Default::default(),
         last_reconciled_shadow_gen: AtomicU64::new(0),
-        last_synced: Mutex::new(Vec::new()),
+        last_synced: Default::default(),
         cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(storage)),
         com_ptr: AtomicUsize::new(0),
     })

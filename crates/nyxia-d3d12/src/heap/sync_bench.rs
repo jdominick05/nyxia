@@ -360,7 +360,7 @@ impl Bench {
             uav_subresources: RwLock::default(),
             buffer_view_meta: RwLock::default(),
             last_reconciled_shadow_gen: AtomicU64::new(0),
-            last_synced: Mutex::new(vec![0; SLOTS as usize]),
+            last_synced: vec![0; SLOTS as usize].into(),
             cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(storage)),
             com_ptr: AtomicUsize::new(0),
         });

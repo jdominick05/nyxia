@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::mem::{align_of, size_of};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 
 use gantry_host_api::descriptor::Descriptor;
 use gantry_host_api::resource::Format;
@@ -124,23 +124,17 @@ pub(crate) fn try_alloc_descriptor_heap_storage(
 pub(crate) fn try_alloc_descriptor_heap_last_synced(
     desc: &D3D12_DESCRIPTOR_HEAP_DESC,
     allocate: bool,
-) -> Result<Vec<u64>, HRESULT> {
+) -> Result<super::SyncedWords, HRESULT> {
     let shader_visible = desc.flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE != 0;
     let shader_type = desc.ty == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
         || desc.ty == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
     if !allocate || !shader_visible || !shader_type {
-        return Ok(Vec::new());
+        return Ok(Default::default());
     }
     if desc.num_descriptors > MAX_DESCRIPTOR_HEAP_DESCRIPTORS {
         return Err(E_OUTOFMEMORY);
     }
-    let count = desc.num_descriptors as usize;
-    let mut last_synced = Vec::new();
-    last_synced
-        .try_reserve_exact(count)
-        .map_err(|_| E_OUTOFMEMORY)?;
-    last_synced.resize(count, 0u64);
-    Ok(last_synced)
+    super::SyncedWords::try_new(desc.num_descriptors as usize).ok_or(E_OUTOFMEMORY)
 }
 
 /// Allocate a local descriptor-heap backing while cleaning up a created host heap on failure.
@@ -455,7 +449,7 @@ pub struct HeapEntry {
     pub(crate) last_reconciled_shadow_gen: AtomicU64,
     /// Compact packed `(token_id | (generation << 32))` mirror state for Xbox shader-visible
     /// CBV/SRV/UAV and Sampler heaps; empty (0 bytes) for CPU-only, RTV/DSV, and Windows heaps.
-    pub(crate) last_synced: Mutex<Vec<u64>>,
+    pub(crate) last_synced: super::SyncedWords,
     pub(crate) cpu_backing: HeapCpuBacking,
     pub(crate) com_ptr: AtomicUsize,
 }
@@ -834,21 +828,17 @@ impl HeapEntry {
             uav_subresources: RwLock::default(),
             buffer_view_meta: RwLock::default(),
             last_reconciled_shadow_gen: AtomicU64::new(0),
-            last_synced: Mutex::new(Vec::new()),
+            last_synced: Default::default(),
             cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(Box::new([]))),
             com_ptr: AtomicUsize::new(0),
         }
     }
 
     /// Update the cached `last_synced` token word for `slot` when this heap tracks it.
-    ///
-    /// Lock order: caller may hold `slots`, never reverse (`last_synced` is a leaf lock).
+    /// Call it last, after the slot itself has changed.
     #[inline]
     pub(crate) fn set_last_synced_word(&self, slot: u32, packed_w1: u64) {
-        let mut guard = self.last_synced.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(entry) = guard.get_mut(slot as usize) {
-            *entry = packed_w1;
-        }
+        self.last_synced.set(slot as usize, packed_w1);
     }
 
     /// Static heap kind label for bounded diagnostic tracing.

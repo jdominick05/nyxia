@@ -1,7 +1,7 @@
 //! A slot whose new descriptor cannot be used must not keep the descriptor it held before.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 
 use gantry_host_api::descriptor::{BufferView, Descriptor, DescriptorHeapDesc, DescriptorKind};
 use gantry_host_api::mock::MockHost;
@@ -9,7 +9,9 @@ use gantry_host_api::resource::{BufferDesc, BufferUsage};
 use gantry_host_api::{DescriptorHeapId, HostGpu, TextureViewId};
 
 use super::commit::commit;
-use super::registry::{DescriptorRegistry, ResolvedMirrorEntry, null_descriptor_for_heap};
+use super::registry::{
+    ClearedTokenCandidate, DescriptorRegistry, ResolvedMirrorEntry, null_descriptor_for_heap,
+};
 use super::storage::{
     CpuDescriptorSlot, HeapCpuBacking, HeapEntry, OwnedHeapBacking,
     try_alloc_descriptor_heap_storage,
@@ -34,6 +36,11 @@ struct Heap {
 impl Heap {
     /// A shader-visible heap whose slots 1 to 3 hold a buffer view the host has accepted.
     fn with_buffer_views() -> Self {
+        Self::with_words(vec![0; 4])
+    }
+
+    /// [`Self::with_buffer_views`] with these `last_synced` words.
+    fn with_words(words: Vec<u64>) -> Self {
         let host = Arc::new(MockHost::new());
         let shared: Arc<dyn HostGpu> = host.clone();
         let host_heap = host
@@ -64,7 +71,7 @@ impl Heap {
             uav_subresources: Default::default(),
             buffer_view_meta: Default::default(),
             last_reconciled_shadow_gen: AtomicU64::new(0),
-            last_synced: Mutex::new(vec![0; 4]),
+            last_synced: words.into(),
             cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(storage)),
             com_ptr: AtomicUsize::new(0),
         });
@@ -112,7 +119,7 @@ impl Heap {
     }
 
     fn synced(&self, slot: u32) -> u64 {
-        self.entry.last_synced.lock().expect("words")[slot as usize]
+        self.entry.last_synced.get(slot as usize).unwrap()
     }
 
     /// Accepted writes: the host is told about each run it accepted.
@@ -228,9 +235,45 @@ fn a_half_written_token_is_taken_once_it_is_complete() {
 }
 
 #[test]
-fn a_damaged_buffer_view_empties_a_heap_without_synced_words_too() {
+fn a_sync_that_crosses_a_change_does_not_bring_the_old_descriptor_back() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const ROUNDS: u64 = 60_000;
     let heap = Heap::with_buffer_views();
-    heap.entry.last_synced.lock().expect("words").clear();
+    let buffer = heap
+        .host
+        .create_buffer(&BufferDesc::new(ROUNDS * 16, BufferUsage::CONSTANT))
+        .expect("buffer");
+    let address = heap.host.buffer_address(buffer).expect("address");
+    // Another one each time: a sync cannot tell a descriptor that came back from one that stayed.
+    let views: Vec<_> = (0..ROUNDS)
+        .map(|round| Descriptor::Buffer(BufferView::raw(address + round * 16, 16)))
+        .map(|view| (heap.token(view), CpuDescriptorSlot::Shader(view)))
+        .collect();
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    heap.sync();
+                }
+            });
+        }
+        for (round, (words, view)) in views.iter().enumerate() {
+            heap.write(SLOT, *words);
+            while !heap.sync() {}
+            let held = heap.slot(SLOT);
+            if held != *view {
+                done.store(true, Ordering::Relaxed);
+                panic!("round {round}: {held:?}");
+            }
+        }
+        done.store(true, Ordering::Relaxed);
+    });
+}
+
+#[test]
+fn a_damaged_buffer_view_empties_a_heap_without_synced_words_too() {
+    let heap = Heap::with_words(Vec::new());
     let words = heap.token(Descriptor::Buffer(BufferView::raw(0x5000, 32)));
     heap.write(SLOT, damaged(words));
     assert!(heap.sync());
@@ -252,6 +295,48 @@ fn a_refused_descriptor_empties_the_slot_and_is_tried_again() {
     assert!(!heap.sync());
     assert_eq!(heap.accepted_writes(), before + 1);
     heap.assert_only_the_slot_is_empty();
+}
+
+#[test]
+fn a_slot_that_another_sync_has_done_counts_as_done() {
+    let heap = Heap::with_buffer_views();
+    let words = heap.token(Descriptor::Buffer(BufferView::raw(0x5000, 32)));
+    let commit = |prev_w1, packed_w1| {
+        let slot = ResolvedMirrorEntry {
+            slot: SLOT,
+            prev_w1,
+            packed_w1,
+            desc: heap.view,
+            uav_subresource: None,
+            buffer_view_meta: None,
+        };
+        let empty = ClearedTokenCandidate {
+            slot: SLOT,
+            prev_w1,
+            judged_w1: packed_w1,
+        };
+        [(vec![slot], Vec::new()), (Vec::new(), vec![empty])].map(|(resolved, cleared)| {
+            let done = commit(
+                &*heap.host,
+                heap.host_heap,
+                &heap.entry,
+                null_descriptor_for_heap(TY).expect("null"),
+                true,
+                resolved,
+                cleared,
+                false,
+                &mut Default::default(),
+            );
+            (done.mirrored + done.cleared, done.undisturbed)
+        })
+    };
+    let before = heap.accepted_writes();
+    let now = heap.synced(SLOT);
+    // The scan read `now` in the title's table and something older as the last sync's word.
+    assert_eq!(commit(now ^ 1, now), [(0, true); 2]);
+    // It read something that the other sync did not.
+    assert_eq!(commit(now ^ 1, words[1]), [(0, false); 2]);
+    assert_eq!(heap.accepted_writes(), before);
 }
 
 #[test]

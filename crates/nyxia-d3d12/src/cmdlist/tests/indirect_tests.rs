@@ -7166,7 +7166,7 @@ fn shadow_arena_1096_graphics_root_uav_without_promotion_restores_indirect_chunk
             uav_subresources: Default::default(),
             buffer_view_meta: Default::default(),
             last_reconciled_shadow_gen: AtomicU64::new(0),
-            last_synced: Mutex::new(Vec::new()),
+            last_synced: Default::default(),
             com_ptr: AtomicUsize::new(0),
         });
         let mut rec = cl.state.recording.lock().unwrap();

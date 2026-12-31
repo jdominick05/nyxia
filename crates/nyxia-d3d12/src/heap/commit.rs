@@ -12,6 +12,8 @@ use gantry_host_api::descriptor::{Descriptor, DescriptorRange};
 
 use crate::frame_cost::DescriptorMirrorCost;
 
+use crate::resource::UploadPreparePool;
+
 use super::registry::{ClearedTokenCandidate, ResolvedMirrorEntry};
 use super::storage::{
     CpuDescriptorSlot, HeapEntry, apply_texture_view_slot_change, slot_texture_view_id,
@@ -24,7 +26,7 @@ pub(super) struct Committed {
     pub(super) mirrored: u64,
     /// Slots the host was given a null descriptor for.
     pub(super) cleared: u64,
-    /// Whether every slot was as the scan left it and the host accepted every write.
+    /// Whether every slot now is what the scan read and the host accepted every write.
     pub(super) undisturbed: bool,
 }
 
@@ -97,8 +99,9 @@ impl HostWrites<'_> {
     }
 }
 
-/// Keep the slots that still need writing. Returns `false` when another sync changed one of them
-/// since the scan read it.
+/// Keep the slots that still need writing. Returns `false` when another sync has brought one of
+/// them to something else than the scan read. Mostly it brought it to the same: threads sync the
+/// tables they bind while a submission scans the whole heap.
 fn choose(
     entry: &HeapEntry,
     slots: &[CpuDescriptorSlot],
@@ -135,25 +138,23 @@ fn choose(
         return true;
     }
     let mut undisturbed = true;
-    let mut words = entry.last_synced.lock().unwrap_or_else(|p| p.into_inner());
-    let word = |words: &[u64], slot: u32| words.get(slot as usize).copied().unwrap_or(0);
+    let word = |slot: u32| entry.last_synced.get(slot as usize).unwrap_or(0);
     resolved.retain(|item| {
-        let unchanged = word(&words, item.slot) == item.prev_w1;
-        undisturbed &= unchanged;
-        unchanged
+        let now = word(item.slot);
+        undisturbed &= now == item.prev_w1 || now == item.packed_w1;
+        now == item.prev_w1
     });
     cleared.retain(|item| {
-        if word(&words, item.slot) != item.prev_w1 {
-            undisturbed = false;
+        let now = word(item.slot);
+        if now != item.prev_w1 {
+            undisturbed &= now == item.judged_w1;
             return false;
         }
         if !already_clear(item.slot) {
             return true;
         }
-        if item.prev_w1 != item.judged_w1
-            && let Some(word) = words.get_mut(item.slot as usize)
-        {
-            *word = item.judged_w1;
+        if item.prev_w1 != item.judged_w1 {
+            entry.set_last_synced_word(item.slot, item.judged_w1);
         }
         false
     });
@@ -171,8 +172,7 @@ fn record(
     if resolved.is_empty() && cleared.is_empty() {
         return;
     }
-    // Lock order: `slots` -> `texture_view_slots` -> `uav_subresources` ->
-    // `buffer_view_meta` -> `last_synced`.
+    // Lock order: `slots` -> `texture_view_slots` -> `uav_subresources` -> `buffer_view_meta`.
     let mut slots = entry.slots.write().unwrap_or_else(|p| p.into_inner());
     let mut views = entry
         .texture_view_slots
@@ -186,9 +186,8 @@ fn record(
         .buffer_view_meta
         .write()
         .unwrap_or_else(|p| p.into_inner());
-    let mut words = entry.last_synced.lock().unwrap_or_else(|p| p.into_inner());
 
-    let mut put = |slot: u32, descriptor: Descriptor, word: u64| {
+    let mut put = |slot: u32, descriptor: Descriptor| {
         if let Some(current) = slots.get_mut(slot as usize) {
             let new = CpuDescriptorSlot::Shader(descriptor);
             let (old_view, new_view) = (slot_texture_view_id(*current), slot_texture_view_id(new));
@@ -196,13 +195,10 @@ fn record(
             entry.mark_slot_written(slot);
             apply_texture_view_slot_change(&mut views, slot, old_view, new_view);
         }
-        if uses_last_synced && let Some(current) = words.get_mut(slot as usize) {
-            *current = word;
-        }
     };
     let mut new_buffer_view = false;
     for item in resolved {
-        put(item.slot, item.desc, item.packed_w1);
+        put(item.slot, item.desc);
         // A removal from an empty table is skipped without hashing the slot.
         match item.uav_subresource {
             Some(subresource) => {
@@ -225,7 +221,7 @@ fn record(
         }
     }
     for item in cleared {
-        put(item.slot, null, item.judged_w1);
+        put(item.slot, null);
         if !uavs.is_empty() {
             uavs.remove(&item.slot);
         }
@@ -236,6 +232,15 @@ fn record(
     if new_buffer_view {
         // The next shadow reconciliation has to look at the newly written slots.
         entry.clear_reconciled_shadow_gen_preserving_patched();
+    }
+    // Store `last_synced` words last, after the mirror and every side table (`SyncedWords`).
+    if uses_last_synced {
+        for item in resolved {
+            entry.set_last_synced_word(item.slot, item.packed_w1);
+        }
+        for item in cleared {
+            entry.set_last_synced_word(item.slot, item.judged_w1);
+        }
     }
 }
 
@@ -278,6 +283,149 @@ fn empty_refused(
     record(entry, null, uses_last_synced, &[], &emptied);
     emptied.len() as u64
 }
+
+/// Slots a commit holds at once.
+const PIECE_SLOTS: usize = 32;
+/// Slots a thread takes at once.
+const JOB_SLOTS: usize = 4 * PIECE_SLOTS;
+
+/// Where the slots of a sync go.
+#[derive(Clone, Copy)]
+pub(super) struct Target<'a> {
+    pub(super) host: &'a dyn HostGpu,
+    pub(super) host_heap: DescriptorHeapId,
+    pub(super) entry: &'a HeapEntry,
+    pub(super) null: Descriptor,
+    pub(super) uses_last_synced: bool,
+    pub(super) timing: bool,
+}
+
+impl Committed {
+    const NOTHING: Self = Self {
+        mirrored: 0,
+        cleared: 0,
+        undisturbed: true,
+    };
+
+    fn add(&mut self, other: &Self) {
+        self.mirrored += other.mirrored;
+        self.cleared += other.cleared;
+        self.undisturbed &= other.undisturbed;
+    }
+}
+
+impl Target<'_> {
+    /// [`commit`], holding the slots in the heap's `order`. A sync of a whole heap finds
+    /// thousands of them all over it. Held together they would keep every thread that records
+    /// from its few, so they are committed a piece at a time, and by several threads of `pool`.
+    /// At the pinned Gantry revision, `write_descriptors` serializes inside Gantry's heap write
+    /// lock, so the concurrency gain here is shorter per-piece `SlotOrder` holds and parallel
+    /// Nyxia-side work rather than parallel host writes.
+    pub(super) fn commit_all(
+        self,
+        pool: &UploadPreparePool,
+        resolved: Vec<ResolvedMirrorEntry>,
+        cleared: Vec<ClearedTokenCandidate>,
+        cost: &mut DescriptorMirrorCost,
+    ) -> Committed {
+        if resolved.len() + cleared.len() <= PIECE_SLOTS {
+            return self.commit_piece(resolved, cleared, cost);
+        }
+        let resolved_jobs = resolved.chunks(JOB_SLOTS).map(|some| Job {
+            target: (&raw const self).cast(),
+            resolved: some.to_vec(),
+            cleared: Vec::new(),
+        });
+        let cleared_jobs = cleared.chunks(JOB_SLOTS).map(|some| Job {
+            target: (&raw const self).cast(),
+            resolved: Vec::new(),
+            cleared: some.to_vec(),
+        });
+        let jobs: Vec<Job> = resolved_jobs.chain(cleared_jobs).collect();
+        let done = pool.execute_batch(
+            jobs,
+            pool.max_workers(),
+            crate::frame_cost::Category::Descriptors,
+            |job: &Job| {
+                // SAFETY: `target` points to this call's `self`, and `execute_batch` returns only
+                // when every job is done.
+                let target: &Target<'_> = unsafe { &*job.target };
+                Some(target.commit_job(job))
+            },
+            |_| None,
+        );
+        let mut all = Committed::NOTHING;
+        for one in done {
+            // The slots of a job that did not finish still differ for the next sync.
+            let Some((committed, spent)) = one else {
+                all.undisturbed = false;
+                continue;
+            };
+            all.add(&committed);
+            cost.host_writes += spent.host_writes;
+            cost.lock += spent.lock;
+            cost.commit += spent.commit;
+            cost.host += spent.host;
+        }
+        all
+    }
+
+    fn commit_job(self, job: &Job) -> (Committed, DescriptorMirrorCost) {
+        let mut cost = DescriptorMirrorCost::default();
+        let mut all = Committed::NOTHING;
+        for some in job.resolved.chunks(PIECE_SLOTS) {
+            all.add(&self.commit_piece(some.to_vec(), Vec::new(), &mut cost));
+        }
+        for some in job.cleared.chunks(PIECE_SLOTS) {
+            all.add(&self.commit_piece(Vec::new(), some.to_vec(), &mut cost));
+        }
+        (all, cost)
+    }
+
+    fn commit_piece(
+        self,
+        resolved: Vec<ResolvedMirrorEntry>,
+        cleared: Vec<ClearedTokenCandidate>,
+        cost: &mut DescriptorMirrorCost,
+    ) -> Committed {
+        let clock = || self.timing.then(Instant::now);
+        let spent = |start: Option<Instant>| start.map_or(Duration::ZERO, |at| at.elapsed());
+        let locking = clock();
+        let resolved_slots = resolved.iter().map(|item| item.slot);
+        let cleared_slots = cleared.iter().map(|item| item.slot);
+        let _ordered = self.entry.order.some(resolved_slots.chain(cleared_slots));
+        cost.lock += spent(locking);
+        let committing = clock();
+        let done = commit(
+            self.host,
+            self.host_heap,
+            self.entry,
+            self.null,
+            self.uses_last_synced,
+            resolved,
+            cleared,
+            self.timing,
+            cost,
+        );
+        cost.commit += spent(committing);
+        done
+    }
+}
+
+/// Some slots of one sync, for one thread.
+struct Job {
+    target: *const Target<'static>,
+    resolved: Vec<ResolvedMirrorEntry>,
+    cleared: Vec<ClearedTokenCandidate>,
+}
+
+// SAFETY: What `target` points to is only read, and everything in it may be shared by threads.
+unsafe impl Send for Job {}
+
+const _: () = {
+    const fn shared<T: Sync>() {}
+    shared::<Target<'static>>();
+};
 
 /// Write `resolved` descriptors and a `null` one for each of `cleared` to the host, and record
 /// what it accepted. The caller holds all their slots in the heap's `order`.

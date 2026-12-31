@@ -7,9 +7,8 @@
 //!   `tokens` (read, dropped before any write) -> `tokens` (write, at most once per run). It
 //!   never acquires per-heap locks or runs guest memory callbacks.
 //! - [`DescriptorRegistry::write_xbox_slot_tokens_run`] snapshots `memory_pinner` and
-//!   `placed_range_query` once, acquires any guest writable pin strictly BEFORE locking
-//!   `entry.last_synced`, and unlocks `entry.last_synced` strictly BEFORE dropping the pin, so no
-//!   guest pinner or virtual-memory callback ever executes under `last_synced`.
+//!   `placed_range_query` once and calls them with no lock held. It stores a slot's `last_synced`
+//!   word after the slot, see [`SyncedWords`](super::SyncedWords).
 //! - Each 32-byte CPU descriptor slot publishes words `3`, `2`, `1` with `Ordering::Relaxed` and
 //!   word `0` with `Ordering::Release`, pairing with `Ordering::Acquire` on word `0` in
 //!   [`DescriptorRegistry::collect_slot_changes`] across x86-64 and ARM64.
@@ -163,11 +162,10 @@ impl DescriptorRegistry {
     }
 
     /// Write a contiguous run of encoded 32-byte Xbox CPU descriptor tokens to `entry` starting
-    /// at `start_slot` and commit their `last_synced` words under one lock.
+    /// at `start_slot`, each followed by its `last_synced` word.
     ///
     /// For `Placed` heaps, validates or pins the whole `[start_slot .. start_slot + words.len())`
-    /// byte range once, writes every slot and updates `last_synced` under one mutex acquisition
-    /// (unlocking `last_synced` before releasing the pin), and falls back to per-slot pinning
+    /// byte range once and writes every slot, and falls back to per-slot pinning
     /// only when the whole range cannot be pinned at once (e.g. a partially writable heap).
     pub(crate) fn write_xbox_slot_tokens_run(
         &self,
@@ -194,13 +192,10 @@ impl DescriptorRegistry {
                 let Some(slice) = storage.get_range(start_idx..end_idx) else {
                     return;
                 };
-                let mut last_synced = entry.last_synced.lock().unwrap_or_else(|p| p.into_inner());
                 for (i, maybe_words) in words.iter().enumerate() {
                     if let Some(w) = *maybe_words {
                         slice[i].write_words(w);
-                        if let Some(word) = last_synced.get_mut(start_idx + i) {
-                            *word = w[1];
-                        }
+                        entry.last_synced.set(start_idx + i, w[1]);
                     }
                 }
             }
@@ -239,17 +234,13 @@ impl DescriptorRegistry {
                 if let Some(pinner) = pinner {
                     if let Some(_pin) = pinner.pin_writable(run_addr, byte_len) {
                         {
-                            let mut last_synced =
-                                entry.last_synced.lock().unwrap_or_else(|p| p.into_inner());
                             for (i, maybe_words) in words.iter().enumerate() {
                                 if let Some(w) = *maybe_words {
                                     let slot_addr = run_addr + i * DESCRIPTOR_HANDLE_INCREMENT;
                                     // SAFETY: `slot_addr` is non-null, 8-byte aligned, inside
                                     // `backing`, and covered by the live writable `_pin`.
                                     unsafe { store_placed_slot(slot_addr, w) };
-                                    if let Some(word) = last_synced.get_mut(start_idx + i) {
-                                        *word = w[1];
-                                    }
+                                    entry.last_synced.set(start_idx + i, w[1]);
                                 }
                             }
                         }
@@ -277,29 +268,19 @@ impl DescriptorRegistry {
                         written.push((start_idx + i, w[1]));
                     }
                     if !written.is_empty() {
-                        let mut last_synced =
-                            entry.last_synced.lock().unwrap_or_else(|p| p.into_inner());
-                        if !last_synced.is_empty() {
-                            for (slot_idx, w1) in written {
-                                if let Some(word) = last_synced.get_mut(slot_idx) {
-                                    *word = w1;
-                                }
-                            }
+                        for (slot_idx, w1) in written {
+                            entry.last_synced.set(slot_idx, w1);
                         }
                     }
                 } else if let Some(query) = query {
                     if is_committed_writable_guest_range(&query, run_addr as u64, byte_len as u64) {
-                        let mut last_synced =
-                            entry.last_synced.lock().unwrap_or_else(|p| p.into_inner());
                         for (i, maybe_words) in words.iter().enumerate() {
                             if let Some(w) = *maybe_words {
                                 let slot_addr = run_addr + i * DESCRIPTOR_HANDLE_INCREMENT;
                                 // SAFETY: `slot_addr` is non-null, 8-byte aligned, inside
                                 // `backing`, and verified committed+writable via `query`.
                                 unsafe { store_placed_slot(slot_addr, w) };
-                                if let Some(word) = last_synced.get_mut(start_idx + i) {
-                                    *word = w[1];
-                                }
+                                entry.last_synced.set(start_idx + i, w[1]);
                             }
                         }
                         return;
@@ -326,14 +307,8 @@ impl DescriptorRegistry {
                         written.push((start_idx + i, w[1]));
                     }
                     if !written.is_empty() {
-                        let mut last_synced =
-                            entry.last_synced.lock().unwrap_or_else(|p| p.into_inner());
-                        if !last_synced.is_empty() {
-                            for (slot_idx, w1) in written {
-                                if let Some(word) = last_synced.get_mut(slot_idx) {
-                                    *word = w1;
-                                }
-                            }
+                        for (slot_idx, w1) in written {
+                            entry.last_synced.set(slot_idx, w1);
                         }
                     }
                 }

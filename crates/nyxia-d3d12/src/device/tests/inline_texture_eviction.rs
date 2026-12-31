@@ -1160,8 +1160,8 @@ fn eviction_blocks_post_eviction_sync_copy_and_late_write_then_reap_clears_retir
     dev.state.set_inline_texture_limits(0, 1);
 
     let make_tracked_heap = |count: u32| {
-        let entry = new_test_heap_entry(&host, count);
-        *entry.last_synced.lock().unwrap_or_else(|p| p.into_inner()) = vec![0u64; count as usize];
+        let mut entry = new_test_heap_entry(&host, count);
+        Arc::get_mut(&mut entry).unwrap().last_synced = vec![0u64; count as usize].into();
         let _ = dev
             .state
             .descriptors
@@ -1270,13 +1270,7 @@ fn eviction_blocks_post_eviction_sync_copy_and_late_write_then_reap_clears_retir
         null_slot
     );
     // The retired token is recorded as judged, so the same one does not differ again.
-    assert_eq!(
-        sync_heap
-            .last_synced
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())[0],
-        v1_token[1]
-    );
+    assert_eq!(sync_heap.last_synced.get(0).unwrap(), v1_token[1]);
 
     // 2. Post-eviction `CopyDescriptors` on direct mirror (Windows path) must write null_desc and
     //    NOT invoke `host.copy_descriptors` with the retired view.
@@ -1349,13 +1343,7 @@ fn eviction_blocks_post_eviction_sync_copy_and_late_write_then_reap_clears_retir
         late_dst.slots.read().unwrap_or_else(|p| p.into_inner())[0],
         null_slot
     );
-    assert_eq!(
-        late_dst
-            .last_synced
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())[0],
-        0
-    );
+    assert_eq!(late_dst.last_synced.get(0).unwrap(), 0);
 
     // 5. Reap scrubs untouched `reap_heap`, destroys v1 and e1, and clears retired_texture_views.
     dev.state.device_timeline.release_recording_epoch(epoch);

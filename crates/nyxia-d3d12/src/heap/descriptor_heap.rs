@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::align_of;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use gantry_host_api::{DescriptorHeapId, HostGpu, TextureViewId};
 
@@ -267,7 +267,7 @@ pub(crate) fn new_descriptor_heap(
         host_heap,
         cpu_backing,
         slots,
-        Vec::new(),
+        Default::default(),
     )
 }
 
@@ -281,7 +281,7 @@ pub(crate) fn new_descriptor_heap_with_last_synced(
     host_heap: Option<DescriptorHeapId>,
     cpu_backing: HeapCpuBacking,
     slots: Vec<CpuDescriptorSlot>,
-    last_synced: Vec<u64>,
+    last_synced: super::SyncedWords,
 ) -> Result<ComPtr<ID3D12DescriptorHeap>, RegistryInsertError> {
     let owned_host_heap = host_heap.map(|id| {
         Arc::new(crate::host_handle::OwnedDescriptorHeap::new(
@@ -299,7 +299,7 @@ pub(crate) fn new_descriptor_heap_with_last_synced(
         uav_subresources: Default::default(),
         buffer_view_meta: Default::default(),
         last_reconciled_shadow_gen: AtomicU64::new(0),
-        last_synced: Mutex::new(last_synced),
+        last_synced,
         cpu_backing,
         com_ptr: AtomicUsize::new(0),
     });

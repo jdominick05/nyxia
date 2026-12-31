@@ -16,6 +16,8 @@ mod scan;
 mod slot_order;
 pub use slot_order::SlotOrder;
 pub(crate) use slot_order::SomeSlots;
+mod synced_words;
+pub use synced_words::SyncedWords;
 mod storage;
 #[cfg(test)]
 mod sweep_bench;

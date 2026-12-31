@@ -91,7 +91,7 @@ fn make_placed_sv_heap(host: &Arc<dyn HostGpu>, count: u32, address: usize) -> A
         uav_subresources: Default::default(),
         buffer_view_meta: Default::default(),
         last_reconciled_shadow_gen: AtomicU64::new(0),
-        last_synced: Mutex::new(vec![0u64; count as usize]),
+        last_synced: vec![0u64; count as usize].into(),
         cpu_backing: HeapCpuBacking::Placed(PlacementBacking {
             address,
             byte_len: count as usize * DESCRIPTOR_HANDLE_INCREMENT,
@@ -116,7 +116,7 @@ fn make_placed_entry_no_host(count: u32, address: usize) -> Arc<HeapEntry> {
         uav_subresources: Default::default(),
         buffer_view_meta: Default::default(),
         last_reconciled_shadow_gen: AtomicU64::new(0),
-        last_synced: Mutex::new(Vec::new()),
+        last_synced: Default::default(),
         cpu_backing: HeapCpuBacking::Placed(PlacementBacking {
             address,
             byte_len: count as usize * DESCRIPTOR_HANDLE_INCREMENT,
@@ -141,7 +141,7 @@ fn make_owned_entry_no_host(count: u32) -> Arc<HeapEntry> {
         uav_subresources: Default::default(),
         buffer_view_meta: Default::default(),
         last_reconciled_shadow_gen: AtomicU64::new(0),
-        last_synced: Mutex::new(Vec::new()),
+        last_synced: Default::default(),
         cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(storage)),
         com_ptr: AtomicUsize::new(0),
     })
@@ -407,7 +407,9 @@ fn copy_descriptors_contiguous_run_batches_pin_token_lock_and_last_synced() {
     assert_eq!(after.1 - before.1, 20, "20 table tokens hit shared lock");
     assert_eq!(after.2 - before.2, 32, "32 copied slots");
     assert_eq!(after.3 - before.3, 1, "1 contiguous destination run");
-    let synced = dst.last_synced.lock().unwrap().clone();
+    let synced: Vec<u64> = (0..dst.desc.num_descriptors as usize)
+        .map(|slot| dst.last_synced.get(slot).unwrap())
+        .collect();
     for (i, &expected) in expected_tokens.iter().enumerate() {
         assert_eq!(read_slot_words(&backing, i), expected, "slot {i}");
         assert_eq!(synced[i], expected[1], "last_synced[{i}]");
@@ -427,7 +429,10 @@ fn copy_descriptors_contiguous_run_batches_pin_token_lock_and_last_synced() {
 
     // 2. Scattered 1-slot sources into one 16-slot contiguous destination run with 16 brand-new
     //    un-interned texture views: 1 pin_writable(dst_base, 16 * 32) and 1 exclusive token lock.
-    let fresh_src = new_test_heap_entry(&host, 16);
+    // With `last_synced` words of zero the Xbox `copy_src` sees unwritten backing slots as
+    // unchanged rather than clearing the mirror populated via `set_slot_tracked`.
+    let mut fresh_src = new_test_heap_entry(&host, 16);
+    Arc::get_mut(&mut fresh_src).unwrap().last_synced = vec![0u64; 16].into();
     registry
         .try_insert(Arc::clone(&fresh_src))
         .expect("insert fresh_src");
@@ -438,9 +443,6 @@ fn copy_descriptors_contiguous_run_batches_pin_token_lock_and_last_synced() {
             CpuDescriptorSlot::Shader(Descriptor::Texture(view)),
         );
     }
-    // Give `fresh_src` a zero `last_synced` array so Xbox `copy_src` sees unwritten backing
-    // slots as unchanged rather than clearing the mirror populated via `set_slot_tracked`.
-    *fresh_src.last_synced.lock().unwrap() = vec![0u64; 16];
     let scattered_chunks: Vec<DescriptorCopyChunk> = (0..16u32)
         .map(|i| DescriptorCopyChunk {
             dst_entry: Arc::clone(&dst),
@@ -549,8 +551,8 @@ fn copy_descriptors_placed_partial_writability_and_retired_slots() {
         Some(Arc::clone(&partial_pinner) as Arc<dyn GuestMemoryPinner>),
     );
 
-    let src = new_test_heap_entry(&host, 8);
-    *src.last_synced.lock().unwrap() = vec![0u64; 8];
+    let mut src = new_test_heap_entry(&host, 8);
+    Arc::get_mut(&mut src).unwrap().last_synced = vec![0u64; 8].into();
     let dst = make_placed_sv_heap(&host, 8, dst_base);
     registry.try_insert(Arc::clone(&src)).expect("insert src");
     registry.try_insert(Arc::clone(&dst)).expect("insert dst");
@@ -585,7 +587,9 @@ fn copy_descriptors_placed_partial_writability_and_retired_slots() {
     let calls = partial_pinner.take_writable_calls();
     assert_eq!(calls[0], (dst_base, 8 * DESCRIPTOR_HANDLE_INCREMENT));
     assert_eq!(calls.len(), 1 + 8);
-    let synced = dst.last_synced.lock().unwrap().clone();
+    let synced: Vec<u64> = (0..dst.desc.num_descriptors as usize)
+        .map(|slot| dst.last_synced.get(slot).unwrap())
+        .collect();
     for (i, (&exp, &word)) in expected.iter().zip(synced.iter()).take(4).enumerate() {
         assert_eq!(read_slot_words(&backing, i), exp);
         assert_eq!(word, exp[1]);
@@ -655,7 +659,9 @@ fn copy_descriptors_placed_partial_writability_and_retired_slots() {
     assert_eq!(dst_slots[2], CpuDescriptorSlot::Shader(buf_desc));
     assert_eq!(dst_slots[3], CpuDescriptorSlot::Empty);
     drop(dst_slots);
-    let synced = dst.last_synced.lock().unwrap().clone();
+    let synced: Vec<u64> = (0..dst.desc.num_descriptors as usize)
+        .map(|slot| dst.last_synced.get(slot).unwrap())
+        .collect();
     assert_eq!(read_slot_words(&backing, 0), expected[0]);
     assert_eq!(synced[0], expected[0][1]);
     assert_eq!(read_slot_words(&backing, 1), [0; 4]);

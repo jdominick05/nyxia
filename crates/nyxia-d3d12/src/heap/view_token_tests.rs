@@ -1,7 +1,7 @@
 //! Views in their own tokens: the same view comes back, the table stays empty.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 
 use gantry_host_api::descriptor::{Descriptor, DescriptorHeapDesc, DescriptorKind};
 use gantry_host_api::mock::MockHost;
@@ -302,7 +302,7 @@ fn the_table_sync_writes_the_view_a_token_carries() {
         uav_subresources: Default::default(),
         buffer_view_meta: Default::default(),
         last_reconciled_shadow_gen: AtomicU64::new(0),
-        last_synced: Mutex::new(vec![0; 4]),
+        last_synced: vec![0; 4].into(),
         cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(storage)),
         com_ptr: AtomicUsize::new(0),
     });
