@@ -358,14 +358,22 @@ impl CommandListState {
     /// Does not mutate `submitted_since_reset`; callers must invoke [`Self::mark_submitted`]
     /// only after the entire submission batch has been validated and is being submitted.
     pub fn collect_closed_segments_with_resubmit(&self) -> Option<(Vec<CommandListId>, bool)> {
+        let (segments, resubmitted) = self.collect_closed_segments_for_submit()?;
+        let ids = segments.into_iter().map(|(id, _)| id).collect();
+        Some((ids, resubmitted))
+    }
+
+    /// [`Self::collect_closed_segments_with_resubmit`], each segment with the number of
+    /// dispatches recorded into it.
+    pub(crate) fn collect_closed_segments_for_submit(
+        &self,
+    ) -> Option<(Vec<(CommandListId, u32)>, bool)> {
         let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
         if !guard.closed {
             return None;
         }
-        Some((
-            guard.segments.iter().map(|s| s.id).collect(),
-            guard.submitted_since_reset,
-        ))
+        let segments = guard.segments.iter().map(|s| (s.id, s.dispatch_count));
+        Some((segments.collect(), guard.submitted_since_reset))
     }
 
     /// Record that this command list has been handed to `HostGpu::submit` since creation or
