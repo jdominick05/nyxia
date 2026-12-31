@@ -49,6 +49,7 @@ impl Heap {
         let address = host.buffer_address(buffer).expect("address");
         let (storage, slots) = try_alloc_descriptor_heap_storage(4).expect("storage");
         let entry = Arc::new(HeapEntry {
+            order: crate::heap::SlotOrder::default(),
             desc: D3D12_DESCRIPTOR_HEAP_DESC {
                 ty: TY,
                 num_descriptors: 4,
@@ -277,7 +278,6 @@ fn a_slot_emptied_after_a_refusal_counts_as_cleared() {
             &*heap.host,
             heap.host_heap,
             &heap.entry,
-            &mut heap.entry.slots.write().expect("slots"),
             null_descriptor_for_heap(TY).expect("null"),
             true,
             vec![ResolvedMirrorEntry {

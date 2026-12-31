@@ -149,6 +149,7 @@ unsafe fn sampler2_inner(
         }
         Descriptor::SamplerEx(ex)
     };
+    let _ordered = heap.order.some(std::iter::once(slot));
     match dev
         .state
         .host

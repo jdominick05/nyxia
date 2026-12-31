@@ -7148,6 +7148,7 @@ fn shadow_arena_1096_graphics_root_uav_without_promotion_restores_indirect_chunk
         let (storage, slots) = try_alloc_descriptor_heap_storage(8).expect("storage");
         let handle_reaper = Arc::new(crate::host_handle::DeferredHostHandleReaper::new_detached());
         let heap_entry = Arc::new(crate::heap::HeapEntry {
+            order: crate::heap::SlotOrder::default(),
             desc: D3D12_DESCRIPTOR_HEAP_DESC {
                 ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                 num_descriptors: 8,

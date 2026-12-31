@@ -8425,6 +8425,7 @@ fn shadow_range_ownership_descriptor_table_reconcile_copy_and_rtas_untouched() {
         )));
         let (storage, slots) = try_alloc_descriptor_heap_storage(8).unwrap();
         let entry = Arc::new(HeapEntry {
+            order: crate::heap::SlotOrder::default(),
             desc: D3D12_DESCRIPTOR_HEAP_DESC {
                 ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                 num_descriptors: 8,
@@ -9405,6 +9406,7 @@ fn shadow_range_ownership_graphics_roots_vb_ib_indirect_copy_tex_and_clear_uav()
         4096,
     )));
     let sv_heap = Arc::new(HeapEntry {
+        order: crate::heap::SlotOrder::default(),
         desc: D3D12_DESCRIPTOR_HEAP_DESC {
             ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             num_descriptors: 4,
@@ -11506,6 +11508,7 @@ fn shadow_arena_1072_live_heap_zero_write_descriptors_on_gen_change() {
     let (storage, mut slots) = try_alloc_descriptor_heap_storage(4).unwrap();
     slots[0] = CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(slab_bda, 4096)));
     let heap = Arc::new(crate::heap::HeapEntry {
+        order: crate::heap::SlotOrder::default(),
         desc: D3D12_DESCRIPTOR_HEAP_DESC {
             ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             num_descriptors: 4,
@@ -11611,6 +11614,7 @@ pub(crate) fn make_test_sv_heap(
         .unwrap();
     let (storage, slots) = try_alloc_descriptor_heap_storage(num_slots).unwrap();
     let entry = Arc::new(crate::heap::HeapEntry {
+        order: crate::heap::SlotOrder::default(),
         desc: D3D12_DESCRIPTOR_HEAP_DESC {
             ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             num_descriptors: num_slots,

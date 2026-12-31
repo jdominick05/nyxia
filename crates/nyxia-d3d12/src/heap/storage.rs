@@ -437,6 +437,8 @@ pub struct HeapEntry {
     /// keeps the host heap alive until the last reference drops and retires to the
     /// device-scoped [`crate::host_handle::DeferredHostHandleReaper`].
     pub host_heap: Option<Arc<crate::host_handle::OwnedDescriptorHeap>>,
+    /// Who may write which slot, on the host and in `slots`.
+    pub order: super::SlotOrder,
     /// CPU-side slot mirror (used for RTV/DSV and descriptor validation).
     pub slots: RwLock<Vec<CpuDescriptorSlot>>,
     /// Sparse reverse index mapping each live [`TextureViewId`] stored in `CBV_SRV_UAV` `slots`
@@ -819,6 +821,7 @@ impl HeapEntry {
     #[cfg(test)]
     pub(crate) fn empty_for_test() -> Self {
         Self {
+            order: super::SlotOrder::default(),
             desc: D3D12_DESCRIPTOR_HEAP_DESC {
                 ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                 num_descriptors: 0,
