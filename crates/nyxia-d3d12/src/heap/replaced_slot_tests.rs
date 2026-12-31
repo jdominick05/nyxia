@@ -1,0 +1,183 @@
+//! A slot whose new descriptor cannot be used must not keep the descriptor it held before.
+
+use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::sync::{Arc, Mutex, RwLock};
+
+use gantry_host_api::descriptor::{BufferView, Descriptor, DescriptorHeapDesc, DescriptorKind};
+use gantry_host_api::mock::MockHost;
+use gantry_host_api::resource::{BufferDesc, BufferUsage};
+use gantry_host_api::{DescriptorHeapId, HostGpu, TextureViewId};
+
+use super::registry::{DescriptorRegistry, null_descriptor_for_heap};
+use super::storage::{
+    CpuDescriptorSlot, HeapCpuBacking, HeapEntry, OwnedHeapBacking,
+    try_alloc_descriptor_heap_storage,
+};
+use crate::types::{
+    D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+};
+
+const TY: u32 = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+/// The slot under test, with a live neighbour on each side.
+const SLOT: u32 = 2;
+
+struct Heap {
+    host: Arc<MockHost>,
+    host_heap: DescriptorHeapId,
+    registry: DescriptorRegistry,
+    entry: Arc<HeapEntry>,
+    view: Descriptor,
+}
+
+impl Heap {
+    /// A shader-visible heap whose slots 1 to 3 hold a buffer view the host has accepted.
+    fn with_buffer_views() -> Self {
+        let host = Arc::new(MockHost::new());
+        let shared: Arc<dyn HostGpu> = host.clone();
+        let host_heap = host
+            .create_descriptor_heap(&DescriptorHeapDesc {
+                kind: DescriptorKind::ShaderResourceView,
+                count: 4,
+                shader_visible: true,
+            })
+            .expect("host heap");
+        let buffer = host
+            .create_buffer(&BufferDesc::new(512, BufferUsage::CONSTANT))
+            .expect("buffer");
+        let address = host.buffer_address(buffer).expect("address");
+        let (storage, slots) = try_alloc_descriptor_heap_storage(4).expect("storage");
+        let entry = Arc::new(HeapEntry {
+            desc: D3D12_DESCRIPTOR_HEAP_DESC {
+                ty: TY,
+                num_descriptors: 4,
+                flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                node_mask: 0,
+            },
+            host_heap: Some(Arc::new(
+                crate::host_handle::OwnedDescriptorHeap::new_detached(shared, host_heap),
+            )),
+            slots: RwLock::new(slots),
+            texture_view_slots: Default::default(),
+            uav_subresources: Default::default(),
+            buffer_view_meta: Default::default(),
+            last_reconciled_shadow_gen: AtomicU64::new(0),
+            last_synced: Mutex::new(vec![0; 4]),
+            cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(storage)),
+            com_ptr: AtomicUsize::new(0),
+        });
+        let registry = DescriptorRegistry::new();
+        registry.insert(Arc::clone(&entry)).expect("insert");
+        let heap = Self {
+            host,
+            host_heap,
+            registry,
+            entry,
+            view: Descriptor::Buffer(BufferView::raw(address, 64)),
+        };
+        let words = heap.token(heap.view);
+        for slot in 1..4 {
+            heap.write(slot, words);
+        }
+        assert!(heap.sync());
+        for slot in 1..4 {
+            assert_eq!(heap.slot(slot), CpuDescriptorSlot::Shader(heap.view));
+        }
+        heap
+    }
+
+    fn token(&self, descriptor: Descriptor) -> [u64; 4] {
+        self.registry
+            .intern_xbox_token(TY, descriptor, None)
+            .expect("token")
+    }
+
+    /// What the title does: write the words of a descriptor into its own table.
+    fn write(&self, slot: u32, words: [u64; 4]) {
+        let HeapCpuBacking::Owned(OwnedHeapBacking::Heap(storage)) = &self.entry.cpu_backing else {
+            panic!("the heap owns its table");
+        };
+        storage[slot as usize].write_words(words);
+    }
+
+    fn sync(&self) -> bool {
+        self.registry
+            .sync_heap_range(&*self.host, &self.entry, 0, 4, "test")
+    }
+
+    fn slot(&self, slot: u32) -> CpuDescriptorSlot {
+        self.entry.slots.read().expect("slots")[slot as usize]
+    }
+
+    fn synced(&self, slot: u32) -> u64 {
+        self.entry.last_synced.lock().expect("words")[slot as usize]
+    }
+
+    /// Accepted writes: the host is told about each run it accepted.
+    fn accepted_writes(&self) -> u32 {
+        self.host.descriptor_flushes(self.host_heap).expect("heap")
+    }
+
+    fn assert_only_the_slot_is_empty(&self) {
+        let null = null_descriptor_for_heap(TY).expect("null");
+        assert_eq!(self.slot(SLOT), CpuDescriptorSlot::Shader(null));
+        for slot in [SLOT - 1, SLOT + 1] {
+            assert_eq!(self.slot(slot), CpuDescriptorSlot::Shader(self.view));
+        }
+    }
+}
+
+#[test]
+fn an_unknown_token_empties_the_slot_once() {
+    let heap = Heap::with_buffer_views();
+    // Well formed, and issued by another registry: unknown to this one.
+    let foreign = DescriptorRegistry::new()
+        .intern_xbox_token(TY, Descriptor::Texture(TextureViewId::new(9, 1)), None)
+        .expect("token");
+    let before = heap.accepted_writes();
+    heap.write(SLOT, foreign);
+    heap.sync();
+    heap.assert_only_the_slot_is_empty();
+    assert_eq!(heap.synced(SLOT), foreign[1]);
+    assert_eq!(heap.accepted_writes(), before + 1);
+    // Judged: the same token is not written again.
+    heap.sync();
+    assert_eq!(heap.accepted_writes(), before + 1);
+    // The slot takes the next descriptor the title writes.
+    heap.write(SLOT, heap.token(heap.view));
+    assert!(heap.sync());
+    assert_eq!(heap.slot(SLOT), CpuDescriptorSlot::Shader(heap.view));
+}
+
+#[test]
+fn a_refused_descriptor_empties_the_slot_and_is_tried_again() {
+    let heap = Heap::with_buffer_views();
+    // The host has no such texture view.
+    let refused = heap.token(Descriptor::Texture(TextureViewId::new(9, 1)));
+    let before = heap.accepted_writes();
+    heap.write(SLOT, refused);
+    assert!(!heap.sync());
+    heap.assert_only_the_slot_is_empty();
+    assert_eq!(heap.accepted_writes(), before + 1);
+    // Not recorded as judged, so the next sync offers it again; the slot is empty by then.
+    assert_ne!(heap.synced(SLOT), refused[1]);
+    assert!(!heap.sync());
+    assert_eq!(heap.accepted_writes(), before + 1);
+    heap.assert_only_the_slot_is_empty();
+}
+
+#[test]
+fn the_old_descriptor_comes_back_when_the_title_writes_it_back() {
+    let heap = Heap::with_buffer_views();
+    let old = heap.token(heap.view);
+    heap.write(
+        SLOT,
+        heap.token(Descriptor::Texture(TextureViewId::new(9, 1))),
+    );
+    assert!(!heap.sync());
+    heap.assert_only_the_slot_is_empty();
+    heap.write(SLOT, old);
+    assert!(heap.sync());
+    assert_eq!(heap.slot(SLOT), CpuDescriptorSlot::Shader(heap.view));
+    assert_eq!(heap.synced(SLOT), old[1]);
+}

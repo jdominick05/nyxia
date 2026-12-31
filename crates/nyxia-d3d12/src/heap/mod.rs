@@ -10,6 +10,8 @@ mod memory_heap;
 mod poll_tests;
 mod recent_set;
 mod registry;
+#[cfg(test)]
+mod replaced_slot_tests;
 mod scan;
 mod storage;
 #[cfg(test)]
