@@ -39,10 +39,16 @@ pub(super) const WAIT_FOR_GPU: Duration = Duration::from_millis(500);
 /// No further wait this long after one that did not get the allocation through.
 const WAIT_BACKOFF: Duration = Duration::from_secs(1);
 
+/// Free commit and installed RAM.
+pub(super) type Commit = (u64, u64);
+
 /// Bytes in use above the high water mark, or missing from the system's commit reserve if that is
 /// more. Free space inside the host's own blocks is not in use, since a later allocation takes it.
-pub(super) fn overshoot(host: &dyn HostGpu) -> u64 {
-    let unused = host.memory_stats().map_or(0, |stats| {
+/// A host without memory statistics (one that is closed) is asked for nothing on account of the
+/// commit.
+pub(super) fn overshoot(host: &dyn HostGpu, commit: Option<Commit>) -> u64 {
+    let stats = host.memory_stats();
+    let unused = stats.as_ref().map_or(0, |stats| {
         [stats.device, stats.device_host_coherent]
             .iter()
             .map(|kind| kind.block_bytes.saturating_sub(kind.used_bytes))
@@ -57,27 +63,32 @@ pub(super) fn overshoot(host: &dyn HostGpu) -> u64 {
             .device_local_usage
             .saturating_sub(budget.device_local_budget / 100 * HIGH_WATER_PERCENT)
     });
-    let short = system_commit().map_or(0, |(free, ram)| commit_shortage(free, ram));
-    over_budget.max(short).saturating_sub(unused)
+    let short = stats
+        .and(commit)
+        .map_or(0, |commit| commit_shortage(commit, unused));
+    over_budget.saturating_sub(unused).max(short)
 }
 
-/// What is missing from the reserve with `free` bytes of commit left and `ram` bytes installed.
-fn commit_shortage(free: u64, ram: u64) -> u64 {
-    (ram / COMMIT_RESERVE_RAM_PART)
-        .min(MAX_COMMIT_RESERVE)
+/// What is missing from the reserve. `unused` bytes in the host's blocks serve later textures but
+/// nothing else in the system, and stay charged until a whole block is empty: they stand for at
+/// most half of the reserve.
+fn commit_shortage((free, ram): Commit, unused: u64) -> u64 {
+    let reserve = (ram / COMMIT_RESERVE_RAM_PART).min(MAX_COMMIT_RESERVE);
+    reserve
+        .saturating_sub(unused.min(reserve / 2))
         .saturating_sub(free)
 }
 
-/// Free commit and installed RAM, where the system has a commit limit.
-#[cfg(not(test))]
-fn system_commit() -> Option<(u64, u64)> {
+/// Free commit and installed RAM, where the system promises memory before it is used.
+#[cfg(all(windows, not(test)))]
+pub(super) fn system_commit() -> Option<Commit> {
     let memory = crate::pipeline_prewarm::probe_system_memory()?;
     Some((memory.avail_commit_bytes?, memory.total_phys_bytes))
 }
 
-/// Tests do not depend on how full the machine is.
-#[cfg(test)]
-fn system_commit() -> Option<(u64, u64)> {
+/// No commit limit to go by.
+#[cfg(all(not(windows), not(test)))]
+pub(super) fn system_commit() -> Option<Commit> {
     None
 }
 
@@ -230,14 +241,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn device_memory_goes_back_before_the_commit_runs_out() {
+    fn the_commit_reserve_follows_the_installed_ram() {
         const GIB: u64 = 1 << 30;
-        // A fifth of the RAM stays free, at most 6 GiB.
-        assert_eq!(commit_shortage(6 * GIB, 32 * GIB), 0);
-        assert_eq!(commit_shortage(5 * GIB, 32 * GIB), GIB);
-        assert_eq!(commit_shortage(2 * GIB, 64 * GIB), 4 * GIB);
-        assert_eq!(commit_shortage(3 * GIB, 15 * GIB), 0);
-        assert_eq!(commit_shortage(0, 15 * GIB), 3 * GIB);
+        // A fifth of the RAM, at most 6 GiB.
+        assert_eq!(commit_shortage((6 * GIB, 32 * GIB), 0), 0);
+        assert_eq!(commit_shortage((5 * GIB, 32 * GIB), 0), GIB);
+        assert_eq!(commit_shortage((2 * GIB, 64 * GIB), 0), 4 * GIB);
+        assert_eq!(commit_shortage((3 * GIB, 15 * GIB), 0), 0);
+        assert_eq!(commit_shortage((0, 15 * GIB), 0), 3 * GIB);
+        // Free space in the host's blocks covers at most half of it.
+        assert_eq!(commit_shortage((4 * GIB, 32 * GIB), GIB), GIB);
+        assert_eq!(commit_shortage((3 * GIB, 32 * GIB), 20 * GIB), 0);
+        assert_eq!(commit_shortage((GIB, 32 * GIB), 20 * GIB), 2 * GIB);
     }
 
     #[test]

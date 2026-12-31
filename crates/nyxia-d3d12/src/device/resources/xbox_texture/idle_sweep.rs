@@ -158,7 +158,19 @@ impl InlineTextureCache {
     /// Whether the budget asks for a pass at `now`; the host is asked at most so often.
     fn budget_asks(&self, host: &dyn HostGpu, now: Instant) -> bool {
         let check = self.pressure().take_check(now);
-        check && reclaim::overshoot(host) > 0
+        check && self.overshoot(host) > 0
+    }
+
+    fn overshoot(&self, host: &dyn HostGpu) -> u64 {
+        #[cfg(not(test))]
+        let commit = reclaim::system_commit();
+        // Tests do not depend on how full the machine is.
+        #[cfg(test)]
+        let commit = *self
+            .test_commit
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        reclaim::overshoot(host, commit)
     }
 
     fn start_pass(
@@ -200,11 +212,11 @@ impl InlineTextureCache {
             .unwrap_or_else(PoisonError::into_inner);
         let started = Instant::now();
         let scans_before = self.inner_scans();
-        let mut over = reclaim::overshoot(host);
+        let mut over = self.overshoot(host);
         if over > 0 {
             // What the GPU has let go of since the last pass no longer counts.
             let _ = self.reap_completed(host);
-            over = reclaim::overshoot(host);
+            over = self.overshoot(host);
         }
         let (leaving, evicted_before) = self.retired_and_evicted_bytes();
         let unified = over > 0 && host.device_info().unified_memory;
