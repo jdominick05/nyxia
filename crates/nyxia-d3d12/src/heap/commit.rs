@@ -163,7 +163,6 @@ fn choose(
 /// Record the written slots in the CPU mirror and its side tables.
 fn record(
     entry: &HeapEntry,
-    slots: &mut [CpuDescriptorSlot],
     null: Descriptor,
     uses_last_synced: bool,
     resolved: &[ResolvedMirrorEntry],
@@ -172,8 +171,9 @@ fn record(
     if resolved.is_empty() && cleared.is_empty() {
         return;
     }
-    // Lock order: `slots` (held by the caller) -> `texture_view_slots` -> `uav_subresources` ->
+    // Lock order: `slots` -> `texture_view_slots` -> `uav_subresources` ->
     // `buffer_view_meta` -> `last_synced`.
+    let mut slots = entry.slots.write().unwrap_or_else(|p| p.into_inner());
     let mut views = entry
         .texture_view_slots
         .write()
@@ -247,17 +247,22 @@ fn record(
 fn empty_refused(
     writes: &mut HostWrites<'_>,
     entry: &HeapEntry,
-    slots: &mut [CpuDescriptorSlot],
     null: Descriptor,
     uses_last_synced: bool,
     mut refused: Vec<u32>,
 ) -> u64 {
-    refused.retain(|&slot| {
-        slots.get(slot as usize).is_some_and(|current| {
-            !matches!(current, CpuDescriptorSlot::Empty)
-                && *current != CpuDescriptorSlot::Shader(null)
-        })
-    });
+    if refused.is_empty() {
+        return 0;
+    }
+    {
+        let slots = entry.slots.read().unwrap_or_else(|p| p.into_inner());
+        refused.retain(|&slot| {
+            slots.get(slot as usize).is_some_and(|current| {
+                !matches!(current, CpuDescriptorSlot::Empty)
+                    && *current != CpuDescriptorSlot::Shader(null)
+            })
+        });
+    }
     if refused.is_empty() {
         return 0;
     }
@@ -270,7 +275,7 @@ fn empty_refused(
             judged_w1: 0,
         })
         .collect();
-    record(entry, slots, null, uses_last_synced, &[], &emptied);
+    record(entry, null, uses_last_synced, &[], &emptied);
     emptied.len() as u64
 }
 
@@ -307,23 +312,8 @@ pub(super) fn commit(
     undisturbed &= writes
         .write_runs(&mut cleared, |item| item.slot, |_| null)
         .is_empty();
-    let mut slots = entry.slots.write().unwrap_or_else(|p| p.into_inner());
-    record(
-        entry,
-        &mut slots,
-        null,
-        uses_last_synced,
-        &resolved,
-        &cleared,
-    );
-    let emptied = empty_refused(
-        &mut writes,
-        entry,
-        &mut slots,
-        null,
-        uses_last_synced,
-        refused,
-    );
+    record(entry, null, uses_last_synced, &resolved, &cleared);
+    let emptied = empty_refused(&mut writes, entry, null, uses_last_synced, refused);
     Committed {
         mirrored: resolved.len() as u64,
         cleared: cleared.len() as u64 + emptied,
