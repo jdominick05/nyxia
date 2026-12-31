@@ -2,9 +2,9 @@
 //! timeline-gated deferred retirement (`#1083`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, Weak};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, TryLockError, Weak};
+use std::time::{Duration, Instant};
 
 use gantry_host_api::resource::MemoryClass;
 use gantry_host_api::{GpuError, HostGpu, TextureId, TextureViewId};
@@ -199,6 +199,8 @@ impl InlineTextureCacheInner {
 ///   and NEVER held when inserting into or looking up from `inner`.
 pub struct InlineTextureCache {
     drain_lock: Mutex<()>,
+    /// While the thread of an idle pass destroys what the pass retired.
+    pub(crate) draining: AtomicBool,
     timeline: Arc<DeviceTimeline>,
     descriptors: Weak<DescriptorRegistry>,
     telemetry: Arc<InlineTextureResidencyTelemetry>,
@@ -235,6 +237,7 @@ impl InlineTextureCache {
         telemetry.set_limits(budget_bytes, max_entries as u64);
         Self {
             drain_lock: Mutex::new(()),
+            draining: AtomicBool::new(false),
             timeline,
             descriptors,
             telemetry,
@@ -470,6 +473,26 @@ impl InlineTextureCache {
         None
     }
 
+    #[cfg(test)]
+    pub(crate) fn push_armed_retired_for_test(&self, texture_id: TextureId) {
+        let retire_epoch = self.timeline.current_epoch();
+        let tickets = self.timeline.snapshot_tickets();
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let retire_id = inner.next_retire_id;
+        inner.next_retire_id = inner.next_retire_id.saturating_add(1);
+        inner.pending_retired.push(PendingRetiredInlineTexture {
+            retire_id,
+            texture_id,
+            backing: None,
+            view_ids: Vec::new(),
+            estimated_bytes: 0,
+            retire_epoch,
+            tickets,
+            armed: true,
+            reaping: false,
+        });
+    }
+
     /// Remove `key` from the live cache and queue it, unarmed, for destruction. Returns it with
     /// its estimated size.
     fn retire_entry(
@@ -672,17 +695,50 @@ impl InlineTextureCache {
     /// scrubbing finishes and no unscrubbed late views remain, preventing concurrent
     /// `register_view` calls from escaping into `unindexed_views`.
     ///
-    /// Destroys at most [`MAX_REAPED_PER_CALL`] textures; the next call goes on.
+    /// Destroys at most [`MAX_REAPED_PER_CALL`] textures; the next call goes on. Destroys none
+    /// while the thread of an idle pass does (see `idle_sweep`).
     pub(crate) fn reap_completed(&self, host: &dyn HostGpu) -> usize {
-        self.reap_up_to(host, MAX_REAPED_PER_CALL)
+        self.reap_up_to_inner(host, MAX_REAPED_PER_CALL, true)
+    }
+
+    /// The right to destroy retired textures. Who needs all of them gone gives another thread's
+    /// batch the time to end, but does not wait for ever: it may hold what that thread waits for.
+    pub(crate) fn drain_guard(&self, patient: bool) -> Option<MutexGuard<'_, ()>> {
+        const PATIENCE: Duration = Duration::from_millis(100);
+        let started = Instant::now();
+        loop {
+            match self.drain_lock.try_lock() {
+                Ok(guard) => return Some(guard),
+                Err(TryLockError::Poisoned(guard)) => return Some(guard.into_inner()),
+                Err(TryLockError::WouldBlock) if patient && started.elapsed() < PATIENCE => {
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+                Err(TryLockError::WouldBlock) => return None,
+            }
+        }
     }
 
     /// [`Self::reap_completed`] for at most `max` textures. Every armed entry is looked at, so
     /// entries that an open command list still pins hide none behind them.
     pub(crate) fn reap_up_to(&self, host: &dyn HostGpu, max: usize) -> usize {
-        let Ok(_drain_guard) = self.drain_lock.try_lock() else {
+        self.reap_up_to_inner(host, max, false)
+    }
+
+    fn reap_up_to_inner(
+        &self,
+        host: &dyn HostGpu,
+        max: usize,
+        defer_while_draining: bool,
+    ) -> usize {
+        if defer_while_draining && self.draining.load(Ordering::Acquire) {
+            return 0;
+        }
+        let Some(_drain_guard) = self.drain_guard(max == usize::MAX) else {
             return 0;
         };
+        if defer_while_draining && self.draining.load(Ordering::Acquire) {
+            return 0;
+        }
         // Neighbours mostly share their epoch and tickets; each such group is polled once.
         let mut groups: Vec<(u64, TimelineTicketSnapshot)> = Vec::new();
         let candidates: Vec<(u64, usize)> = {

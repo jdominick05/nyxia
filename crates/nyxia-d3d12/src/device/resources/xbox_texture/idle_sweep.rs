@@ -14,9 +14,14 @@
 //! that finds it referred to, takes that back.
 //!
 //! A pass reads all descriptor memory, which takes milliseconds, so it runs on its own thread.
+//!
+//! Destroying a texture can take a driver a tenth of a millisecond, and after a change of scene a
+//! pass retires tens of thousands. So that thread also destroys them, a few at a time, and the
+//! threads that submit leave it to it meanwhile.
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, MutexGuard, PoisonError, RwLockReadGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -42,6 +47,12 @@ const PRESSURE_PERCENT: u64 = 80;
 /// Estimated bytes that end one pass. The largest textures go first; how many are destroyed at
 /// once is bounded by the reap, not here.
 const MAX_IDLE_BYTES_PER_PASS: u64 = 512 * 1024 * 1024;
+/// Retired textures that the submissions after a pass may destroy.
+const LEFT_TO_SUBMISSIONS: usize = 32;
+/// Textures that the thread of a pass destroys before it lets other threads at the host.
+const DRAIN_BATCH: usize = 64;
+/// How long that thread waits for the GPU to be done with any texture. The submissions go on then.
+const DRAIN_PATIENCE: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 2000 });
 /// A failed allocation reads descriptor memory on its own thread at most this often.
 const FORCED_SCAN_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -98,6 +109,15 @@ struct SpawnedPass(Arc<InlineTextureCache>);
 impl Drop for SpawnedPass {
     fn drop(&mut self) {
         self.0.pressure().pass_spawned = false;
+    }
+}
+
+/// The thread of a pass destroys what is retired. Cleared when it ends.
+struct Draining<'a>(&'a InlineTextureCache);
+
+impl Drop for Draining<'_> {
+    fn drop(&mut self) {
+        self.0.draining.store(false, Ordering::Release);
     }
 }
 
@@ -200,9 +220,43 @@ impl InlineTextureCache {
             .spawn(move || {
                 let pass = pass;
                 pass.0.timed_pass(&*host, &upload_tracker);
+                pass.0.drain_retired(&*host, LEFT_TO_SUBMISSIONS);
             })
             .inspect_err(|error| eprintln!("[nyxia-d3d12] Idle eviction thread: {error}"))
             .ok()
+    }
+
+    /// Destroy retired textures in batches of `DRAIN_BATCH`, at most half of the time, until the
+    /// initial excess count (`initial - leave`) has been destroyed, no more than `leave` remain,
+    /// or no progress is made for `DRAIN_PATIENCE`. A batch is not cut short, and any remaining
+    /// retired textures are left for submissions or a later pass.
+    pub(crate) fn drain_retired(&self, host: &dyn HostGpu, leave: usize) {
+        let initial = self.retired_count();
+        if initial <= leave {
+            return;
+        }
+        let mut budget = initial - leave;
+        self.draining.store(true, Ordering::Release);
+        let _draining = Draining(self);
+        let mut progress = Instant::now();
+        while budget > 0 && self.retired_count() > leave && progress.elapsed() < DRAIN_PATIENCE {
+            let started = Instant::now();
+            let destroyed = self.reap_up_to(host, DRAIN_BATCH);
+            if destroyed > 0 {
+                budget = budget.saturating_sub(destroyed);
+                progress = Instant::now();
+            }
+            std::thread::sleep(started.elapsed().max(Duration::from_millis(1)));
+        }
+    }
+
+    /// Textures still to be destroyed; none once the device is going.
+    fn retired_count(&self) -> usize {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if inner.closed || inner.quiesce_failed {
+            return 0;
+        }
+        inner.pending_retired.len()
     }
 
     pub(crate) fn timed_pass(&self, host: &dyn HostGpu, upload_tracker: &UploadTracker) {

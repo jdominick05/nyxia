@@ -22,6 +22,7 @@ mod idle;
 mod reclaim;
 
 type WriteDescriptorsHook = Box<dyn FnOnce(u32, &[Descriptor]) + Send>;
+type DestroyTextureHook = Box<dyn FnOnce() + Send>;
 
 struct DestroyTrackingHost {
     inner: MockHost,
@@ -31,6 +32,7 @@ struct DestroyTrackingHost {
     write_descs: Mutex<Vec<(DescriptorHeapId, u32, Vec<Descriptor>)>>,
     copy_calls: Mutex<Vec<Vec<DescriptorCopy>>>,
     write_hook: Mutex<Option<WriteDescriptorsHook>>,
+    destroy_hook: Mutex<Option<DestroyTextureHook>>,
     /// The next so many `create_texture` calls fail.
     fail_creates: std::sync::atomic::AtomicU32,
     /// `create_texture` fails for another reason than memory while this is set.
@@ -59,6 +61,7 @@ impl DestroyTrackingHost {
             write_descs: Mutex::new(Vec::new()),
             copy_calls: Mutex::new(Vec::new()),
             write_hook: Mutex::new(None),
+            destroy_hook: Mutex::new(None),
             fail_creates: std::sync::atomic::AtomicU32::new(0),
             invalid_creates: std::sync::atomic::AtomicBool::new(false),
             create_calls: AtomicU32::new(0),
@@ -77,6 +80,10 @@ impl DestroyTrackingHost {
 
     fn set_write_hook(&self, hook: WriteDescriptorsHook) {
         *self.write_hook.lock().unwrap_or_else(|p| p.into_inner()) = Some(hook);
+    }
+
+    fn set_destroy_hook(&self, hook: DestroyTextureHook) {
+        *self.destroy_hook.lock().unwrap_or_else(|p| p.into_inner()) = Some(hook);
     }
 
     fn destroyed_textures(&self) -> Vec<TextureId> {
@@ -170,6 +177,14 @@ impl HostGpu for DestroyTrackingHost {
             .push(texture);
         self.live_textures.fetch_sub(1, Relaxed);
         self.inner.destroy_texture(texture);
+        let hook = self
+            .destroy_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
