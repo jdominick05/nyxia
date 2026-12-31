@@ -187,7 +187,7 @@ fn record(
         .write()
         .unwrap_or_else(|p| p.into_inner());
 
-    let mut put = |slot: u32, descriptor: Descriptor, word: u64| {
+    let mut put = |slot: u32, descriptor: Descriptor| {
         if let Some(current) = slots.get_mut(slot as usize) {
             let new = CpuDescriptorSlot::Shader(descriptor);
             let (old_view, new_view) = (slot_texture_view_id(*current), slot_texture_view_id(new));
@@ -195,13 +195,10 @@ fn record(
             entry.mark_slot_written(slot);
             apply_texture_view_slot_change(&mut views, slot, old_view, new_view);
         }
-        if uses_last_synced {
-            entry.set_last_synced_word(slot, word);
-        }
     };
     let mut new_buffer_view = false;
     for item in resolved {
-        put(item.slot, item.desc, item.packed_w1);
+        put(item.slot, item.desc);
         // A removal from an empty table is skipped without hashing the slot.
         match item.uav_subresource {
             Some(subresource) => {
@@ -224,7 +221,7 @@ fn record(
         }
     }
     for item in cleared {
-        put(item.slot, null, item.judged_w1);
+        put(item.slot, null);
         if !uavs.is_empty() {
             uavs.remove(&item.slot);
         }
@@ -235,6 +232,15 @@ fn record(
     if new_buffer_view {
         // The next shadow reconciliation has to look at the newly written slots.
         entry.clear_reconciled_shadow_gen_preserving_patched();
+    }
+    // Store `last_synced` words last, after the mirror and every side table (`SyncedWords`).
+    if uses_last_synced {
+        for item in resolved {
+            entry.set_last_synced_word(item.slot, item.packed_w1);
+        }
+        for item in cleared {
+            entry.set_last_synced_word(item.slot, item.judged_w1);
+        }
     }
 }
 
@@ -312,6 +318,9 @@ impl Target<'_> {
     /// [`commit`], holding the slots in the heap's `order`. A sync of a whole heap finds
     /// thousands of them all over it. Held together they would keep every thread that records
     /// from its few, so they are committed a piece at a time, and by several threads of `pool`.
+    /// At the pinned Gantry revision, `write_descriptors` serializes inside Gantry's heap write
+    /// lock, so the concurrency gain here is shorter per-piece `SlotOrder` holds and parallel
+    /// Nyxia-side work rather than parallel host writes.
     pub(super) fn commit_all(
         self,
         pool: &UploadPreparePool,
