@@ -277,6 +277,10 @@ unsafe fn unpack_zlib_to_virtual(
     staging: &mut Vec<u8>,
     zlib: &mut Option<flate2::Decompress>,
 ) -> DStorageRequestResult {
+    if compressed.is_empty() {
+        // Nothing to unpack, so no buffer for it either.
+        return DStorageRequestResult::err(E_FAIL, "zlib_decompress_failed", 0);
+    }
     let unpacked = ensure_scratch_len(staging, dst_len);
     match decompress_zlib_into(compressed, unpacked, zlib) {
         Ok(written) => {
