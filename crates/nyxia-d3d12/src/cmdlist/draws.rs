@@ -1309,12 +1309,8 @@ pub(super) unsafe extern "win64" fn cmd_rs_set_scissor_rects(
         if seg.kind == CommandListKind::Graphics {
             let cmd = seg.id;
             rec.ensure_recording_epoch();
-            let r = obj.state.host.set_scissors(cmd, &rec.scissors);
-            if r.is_ok() {
-                rec.push_current_scissors();
-            } else {
-                rec.record_err_for("RSSetScissorRects", r);
-            }
+            let r = rec.send_scissors(&*obj.state.host, cmd);
+            rec.record_err_for("RSSetScissorRects", r);
         }
     }
 }
@@ -2104,6 +2100,7 @@ pub(super) unsafe extern "win64" fn cmd_om_set_render_targets(
     let mut raw_rtvs: Vec<Option<TextureViewId>> = Vec::with_capacity(num_rtvs as usize);
     let mut rtv0_dims: Option<(u32, u32)> = None;
     let mut rtv0_tex_id: Option<TextureId> = None;
+    let mut targets: Vec<(TextureId, u32)> = Vec::with_capacity(num_rtvs as usize + 1);
     if num_rtvs > 0 {
         if rtv_descriptors.is_null() {
             crate::trace::trace_cmdlist_rt_rejected(
@@ -2175,6 +2172,7 @@ pub(super) unsafe extern "win64" fn cmd_om_set_render_targets(
                         texture,
                         width,
                         height,
+                        mip,
                         ..
                     }) => {
                         if rtv0_dims.is_none() {
@@ -2182,6 +2180,7 @@ pub(super) unsafe extern "win64" fn cmd_om_set_render_targets(
                             rtv0_tex_id = Some(*texture);
                         }
                         raw_rtvs.push(Some(*view));
+                        targets.push((*texture, *mip));
                     }
                     Some(CpuDescriptorSlot::NullRtv) => {
                         raw_rtvs.push(None);
@@ -2251,6 +2250,7 @@ pub(super) unsafe extern "win64" fn cmd_om_set_render_targets(
                         texture,
                         width,
                         height,
+                        mip,
                         ..
                     }) => {
                         if rtv0_dims.is_none() {
@@ -2258,6 +2258,7 @@ pub(super) unsafe extern "win64" fn cmd_om_set_render_targets(
                             rtv0_tex_id = Some(*texture);
                         }
                         raw_rtvs.push(Some(*view));
+                        targets.push((*texture, *mip));
                     }
                     Some(CpuDescriptorSlot::NullRtv) => {
                         raw_rtvs.push(None);
@@ -2357,6 +2358,8 @@ pub(super) unsafe extern "win64" fn cmd_om_set_render_targets(
         }
     };
 
+    targets.extend(dsv_info.map(|(_, texture, mip, ..)| (texture, mip)));
+    let common_area = super::recording::common_area(&*obj.state.host, &targets);
     let mut rec = obj
         .state
         .recording
@@ -2407,6 +2410,7 @@ pub(super) unsafe extern "win64" fn cmd_om_set_render_targets(
     }
     rec.bound_rtvs = rtvs;
     rec.bound_rtv0_dims = rtv0_dims;
+    rec.bound_common_area = common_area;
     rec.bound_rtv0_tex_id = rtv0_tex_id;
     rec.bound_dsv = dsv_info.map(|(view, ..)| view);
     crate::trace::trace_cmdlist_rt_event(

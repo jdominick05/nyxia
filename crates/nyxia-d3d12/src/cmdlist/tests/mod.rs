@@ -858,6 +858,7 @@ fn recording_draw_diag_info_snapshots_bound_state() {
         recording_epoch: None,
         bound_rtvs: Vec::new(),
         bound_rtv0_dims: None,
+        bound_common_area: None,
         bound_rtv0_tex_id: None,
         last_drawn_rtv0: None,
         bound_dsv: None,

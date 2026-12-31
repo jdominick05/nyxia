@@ -3,7 +3,11 @@
 use super::super::copy::{
     cmd_clear_depth_stencil_view, cmd_clear_render_target_view, cmd_copy_texture_region,
 };
-use super::super::draws::{cmd_ia_set_index_buffer, cmd_om_set_blend_factor};
+use super::super::draws::{
+    cmd_ia_set_index_buffer, cmd_om_set_blend_factor, cmd_om_set_render_targets,
+    cmd_rs_set_scissor_rects,
+};
+use super::super::replay_log::ReplayOpRef;
 use super::super::roots::checked_ffi_slice_len;
 use super::super::xbox_slots::xbox_cmdlist_ext_slot_85;
 use super::super::{
@@ -23,7 +27,7 @@ use crate::types::{
     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_TEXTURE_LAYOUT_UNKNOWN, DXGI_FORMAT_D32_FLOAT,
     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
-use gantry_host_api::command::{Extent3, Offset3};
+use gantry_host_api::command::{Extent3, Offset3, Rect, ScissorRect};
 use gantry_host_api::resource::{
     BufferDesc, BufferUsage, Format, MemoryClass, ResourceState, TextureAspect, TextureDesc,
     TextureUsage, TextureViewDesc, TextureViewDimension,
@@ -34,16 +38,27 @@ use std::ffi::c_void;
 use std::mem::{align_of, size_of};
 use std::sync::{Arc, RwLock};
 
-fn create_rtv_and_dsv(
-    host_dyn: &Arc<dyn HostGpu>,
-    descriptors: &Arc<DescriptorRegistry>,
-) -> (
+type RtvAndDsv = (
     ComPtr<crate::heap::ID3D12DescriptorHeap>,
     D3D12_CPU_DESCRIPTOR_HANDLE,
     TextureViewId,
     ComPtr<crate::heap::ID3D12DescriptorHeap>,
     D3D12_CPU_DESCRIPTOR_HANDLE,
-) {
+);
+
+fn create_rtv_and_dsv(
+    host_dyn: &Arc<dyn HostGpu>,
+    descriptors: &Arc<DescriptorRegistry>,
+) -> RtvAndDsv {
+    create_rtv_and_dsv_of(host_dyn, descriptors, 8)
+}
+
+/// A colour target of 8 by 8 texels and a square depth buffer of `depth_size`.
+fn create_rtv_and_dsv_of(
+    host_dyn: &Arc<dyn HostGpu>,
+    descriptors: &Arc<DescriptorRegistry>,
+    depth_size: u32,
+) -> RtvAndDsv {
     let rt_tex = host_dyn
         .create_texture(
             &TextureDesc::texture_2d(
@@ -90,8 +105,8 @@ fn create_rtv_and_dsv(
     let ds_tex = host_dyn
         .create_texture(
             &TextureDesc::texture_2d(
-                8,
-                8,
+                depth_size,
+                depth_size,
                 Format::D32Float,
                 TextureUsage {
                     depth_stencil: true,
@@ -141,6 +156,79 @@ fn create_rtv_and_dsv(
         ptr: dsv_heap.state.entry.cpu_base(),
     };
     (rtv_heap, rtv_cpu, rt_view, dsv_heap, dsv_cpu)
+}
+
+#[test]
+fn a_depth_buffer_smaller_than_the_colour_target_does_not_fail_the_list() {
+    let host = Arc::new(ReplayTestHost::new());
+    let host_dyn: Arc<dyn HostGpu> = host.clone();
+    let descriptors = Arc::new(DescriptorRegistry::default());
+    for (depth_size, area) in [
+        (4, Some(Rect::new(0, 0, 4, 4))),
+        (8, None),
+        (16, Some(Rect::new(0, 0, 8, 8))),
+    ] {
+        let (_rtv_heap, rtv, _, _dsv_heap, dsv) =
+            create_rtv_and_dsv_of(&host_dyn, &descriptors, depth_size);
+        let cl = new_command_list(
+            Arc::clone(&host_dyn),
+            Arc::clone(&descriptors),
+            Arc::new(BufferAddressRegistry::default()),
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .expect("command list");
+        let rect = |left, top, right, bottom| D3D12_RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let whole = rect(0, 0, 8, 8);
+        let scissor = |x, y, width, height| ScissorRect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let nothing = scissor(-1, -1, 1, 1);
+        // SAFETY: a live list, live descriptor handles and one rectangle.
+        unsafe {
+            cmd_om_set_render_targets(cl.as_void_ptr(), 1, &rtv, 0, &dsv);
+            cmd_rs_set_scissor_rects(cl.as_void_ptr(), 1, &whole);
+        }
+        {
+            let mut rec = cl.state.recording.lock().unwrap();
+            assert_eq!(rec.bound_common_area, area);
+            rec.ensure_pass_open(&*host_dyn).expect("open render pass");
+        }
+        // One in the corner that only the larger target has, and an empty one.
+        let others = [rect(5, 5, 8, 8), rect(3, 3, 3, 3)];
+        // SAFETY: as above.
+        unsafe {
+            cmd_rs_set_scissor_rects(cl.as_void_ptr(), 2, others.as_ptr());
+        }
+        let sent: Vec<Vec<ScissorRect>> = {
+            let rec = cl.state.recording.lock().unwrap();
+            let ops = rec.replay_log.segment_ops(0).expect("segment");
+            ops.iter()
+                .filter_map(|op| match op {
+                    ReplayOpRef::SetScissors(scissors) => Some(scissors.to_vec()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let small = depth_size == 4;
+        let size = if small { 4 } else { 8 };
+        let corner = if small { nothing } else { scissor(5, 5, 3, 3) };
+        // Before the pass, at its start, and in it.
+        assert_eq!(
+            sent[sent.len() - 2..],
+            [vec![scissor(0, 0, size, size)], vec![corner, nothing]]
+        );
+        // SAFETY: as above.
+        assert_eq!(unsafe { cmd_close(cl.as_void_ptr()) }, S_OK);
+    }
 }
 
 fn open_active_render_pass(
