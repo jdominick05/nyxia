@@ -1303,8 +1303,6 @@ impl DescriptorRegistry {
                     .unwrap_or_else(|p| p.into_inner());
                 let table = self.tokens.read().unwrap_or_else(|p| p.into_inner());
                 let mut out = Vec::new();
-                // Neither known nor retired: (slot, previous word, token word).
-                let mut unresolved = Vec::new();
                 for c in changed {
                     let found = match c.view {
                         Some(words) => self.view_record(words, entry.desc.ty),
@@ -1337,23 +1335,17 @@ impl DescriptorRegistry {
                             judged_w1: c.packed_w1,
                         });
                     } else {
-                        unresolved.push((c.slot, c.prev_w1, c.packed_w1));
+                        // Neither known nor retired. The title replaced what the slot held, so
+                        // the old descriptor must not stay readable.
+                        cleared.push(ClearedTokenCandidate {
+                            slot: c.slot,
+                            prev_w1: c.prev_w1,
+                            judged_w1: c.packed_w1,
+                        });
                     }
                 }
                 drop(table);
                 drop(retired);
-                // The host keeps what it has for these; record them as judged.
-                if uses_last_synced && !unresolved.is_empty() {
-                    let mut last_synced =
-                        entry.last_synced.lock().unwrap_or_else(|p| p.into_inner());
-                    for (slot, prev_w1, w1) in unresolved {
-                        if let Some(word) = last_synced.get_mut(slot as usize)
-                            && *word == prev_w1
-                        {
-                            *word = w1;
-                        }
-                    }
-                }
                 out
             };
             cost.resolve = spent(resolving);

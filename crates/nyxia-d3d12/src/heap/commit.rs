@@ -55,14 +55,14 @@ impl HostWrites<'_> {
 
     /// Write `items` in runs of neighbouring slots and keep, in order, the ones the host
     /// accepted. A refused run is written again slot by slot, so that one stale token (a
-    /// destroyed texture, say) does not abort its neighbours.
+    /// destroyed texture, say) does not abort its neighbours. Returns the refused slots.
     fn write_runs<T: Copy>(
         &mut self,
         items: &mut Vec<T>,
         slot: impl Fn(&T) -> u32,
         descriptor: impl Fn(&T) -> Descriptor,
-    ) -> bool {
-        let mut all_accepted = true;
+    ) -> Vec<u32> {
+        let mut refused = Vec::new();
         let mut run = Vec::new();
         let (mut next, mut kept) = (0, 0);
         while next < items.len() {
@@ -88,12 +88,12 @@ impl HostWrites<'_> {
                     items[kept] = item;
                     kept += 1;
                 } else {
-                    all_accepted = false;
+                    refused.push(slot(&item));
                 }
             }
         }
         items.truncate(kept);
-        all_accepted
+        refused
     }
 }
 
@@ -239,6 +239,41 @@ fn record(
     }
 }
 
+/// Empty the slots whose new descriptor the host refused. The title replaced what they held, so
+/// the old descriptor must not stay readable: a shader that expects a texture would take the
+/// address in an old buffer view for a texture index. Their last judged words are forgotten: the
+/// next sync offers the new descriptor again, and also takes the old one if the title writes it
+/// back. Returns how many slots it emptied.
+fn empty_refused(
+    writes: &mut HostWrites<'_>,
+    entry: &HeapEntry,
+    slots: &mut [CpuDescriptorSlot],
+    null: Descriptor,
+    uses_last_synced: bool,
+    mut refused: Vec<u32>,
+) -> u64 {
+    refused.retain(|&slot| {
+        slots.get(slot as usize).is_some_and(|current| {
+            !matches!(current, CpuDescriptorSlot::Empty)
+                && *current != CpuDescriptorSlot::Shader(null)
+        })
+    });
+    if refused.is_empty() {
+        return 0;
+    }
+    writes.write_runs(&mut refused, |&slot| slot, |_| null);
+    let emptied: Vec<ClearedTokenCandidate> = refused
+        .iter()
+        .map(|&slot| ClearedTokenCandidate {
+            slot,
+            prev_w1: 0,
+            judged_w1: 0,
+        })
+        .collect();
+    record(entry, slots, null, uses_last_synced, &[], &emptied);
+    emptied.len() as u64
+}
+
 /// Write `resolved` descriptors and a `null` one for each of `cleared` to the host, and record
 /// what it accepted. `slots` is the heap's CPU mirror, under its write lock.
 #[allow(clippy::too_many_arguments)]
@@ -268,12 +303,16 @@ pub(super) fn commit(
         timing,
         cost,
     };
-    undisturbed &= writes.write_runs(&mut resolved, |item| item.slot, |item| item.desc);
-    undisturbed &= writes.write_runs(&mut cleared, |item| item.slot, |_| null);
+    let refused = writes.write_runs(&mut resolved, |item| item.slot, |item| item.desc);
+    undisturbed &= refused.is_empty();
+    undisturbed &= writes
+        .write_runs(&mut cleared, |item| item.slot, |_| null)
+        .is_empty();
     record(entry, slots, null, uses_last_synced, &resolved, &cleared);
+    let emptied = empty_refused(&mut writes, entry, slots, null, uses_last_synced, refused);
     Committed {
         mirrored: resolved.len() as u64,
-        cleared: cleared.len() as u64,
+        cleared: cleared.len() as u64 + emptied,
         undisturbed,
     }
 }
@@ -309,7 +348,10 @@ mod tests {
             timing: false,
             cost: &mut cost,
         };
-        assert!(!writes.write_runs(&mut items, |item| item.0, |item| item.1));
+        assert_eq!(
+            writes.write_runs(&mut items, |item| item.0, |item| item.1),
+            [1]
+        );
         let kept: Vec<u32> = items.iter().map(|item| item.0).collect();
         assert_eq!(kept, [0, 2, 4]);
         // The refused run of three, each of its slots alone, and the run of one.
