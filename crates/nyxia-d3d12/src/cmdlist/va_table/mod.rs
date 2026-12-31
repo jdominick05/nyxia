@@ -45,7 +45,7 @@ pub use benchmark::{
     format_benchmark_markdown_table, run_va_table_benchmark, run_va_table_benchmark_suite,
 };
 pub use gpu_owner::{
-    GpuVaTableOwner, VaTableUpload, va_table_upload_visibility_barrier,
+    GpuVaTableOwner, VaTableBuildCounts, VaTableUpload, va_table_upload_visibility_barrier,
     va_table_upload_visibility_barrier_for_kind,
 };
 pub use snapshot::{

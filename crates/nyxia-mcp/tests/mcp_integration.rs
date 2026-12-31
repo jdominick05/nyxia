@@ -1657,6 +1657,44 @@ fn serve_io_emits_invalid_request_for_oversize_message_at_eof_without_newline() 
 }
 
 #[test]
+fn parse_nyxia_frame_handles_va_table_build_counts_and_old_summary_defaults() {
+    let without = parse_nyxia_frame(
+        1,
+        "[nyxia-frame] frame=5 ms=260.0 thread: guest_cpu=10.0 unexplained=250.0 | other_threads: | diagnostics_ms=0.0 submits=2 lists_created=1 lists_rebegun=0 shadow_mb_hashed=0 hard_faults=0",
+    )
+    .expect("frame without va table counts");
+    assert_eq!(without.va_table_builds, 0);
+    assert_eq!(without.va_table_repeat_gen_builds, 0);
+
+    let with_counts = parse_nyxia_frame(
+        2,
+        "[nyxia-frame] frame=6 ms=290.0 thread: guest_cpu=10.0 unexplained=280.0 | other_threads: | diagnostics_ms=0.0 submits=4 lists_created=2 lists_rebegun=1 shadow_mb_hashed=0 va_table_builds=7 va_table_repeat_gen_builds=5 hard_faults=0",
+    )
+    .expect("frame with va table counts");
+    assert_eq!(with_counts.va_table_builds, 7);
+    assert_eq!(with_counts.va_table_repeat_gen_builds, 5);
+
+    let old_summary: nyxia_mcp::summary::RunSummary = serde_json::from_value(json!({
+        "frame_cost": {
+            "snapshot": "final",
+            "limit_ms": 250,
+            "frames": 10,
+            "slow_frames": 1,
+            "worst": [{
+                "frame": 5,
+                "ms": 260.0
+            }]
+        }
+    }))
+    .expect("old summary parses");
+    let fc = old_summary.frame_cost.expect("frame_cost");
+    assert_eq!(fc.va_table_builds, 0);
+    assert_eq!(fc.va_table_repeat_gen_builds, 0);
+    assert_eq!(fc.worst[0].va_table_builds, 0);
+    assert_eq!(fc.worst[0].va_table_repeat_gen_builds, 0);
+}
+
+#[test]
 fn log_parsers_reject_non_finite_floats() {
     assert!(
         parse_nyxia_frame(

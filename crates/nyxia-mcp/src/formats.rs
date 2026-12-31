@@ -151,6 +151,8 @@ pub struct ParsedSlowFrame {
     pub submits: u64,
     pub lists_created: u64,
     pub lists_rebegun: u64,
+    pub va_table_builds: u64,
+    pub va_table_repeat_gen_builds: u64,
     pub shadow_mb_hashed: f64,
     pub hard_faults: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -282,6 +284,16 @@ pub fn parse_nyxia_frame(line_no: u64, line: &str) -> Option<ParsedSlowFrame> {
                         "lists_rebegun" => {
                             if let Ok(n) = v.parse::<u64>() {
                                 out.lists_rebegun = n;
+                            }
+                        }
+                        "va_table_builds" => {
+                            if let Ok(n) = v.parse::<u64>() {
+                                out.va_table_builds = n;
+                            }
+                        }
+                        "va_table_repeat_gen_builds" => {
+                            if let Ok(n) = v.parse::<u64>() {
+                                out.va_table_repeat_gen_builds = n;
                             }
                         }
                         "shadow_mb_hashed" => {

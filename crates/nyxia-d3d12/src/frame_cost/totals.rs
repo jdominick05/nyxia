@@ -48,7 +48,7 @@ impl<T> Deref for CachePadded<T> {
 
 pub(super) const DESCRIPTOR_COUNT: usize = 22;
 pub(super) const UPLOAD_COUNT: usize = 7;
-pub(super) const MISC_COUNT: usize = 4;
+pub(super) const MISC_COUNT: usize = 6;
 
 /// Indices into [`ThreadTotals::descriptors`] and [`TotalsSnapshot::descriptors`].
 pub(super) mod desc {
@@ -93,6 +93,8 @@ pub(super) mod misc {
     pub(in crate::frame_cost) const SUBMITS: usize = 1;
     pub(in crate::frame_cost) const LISTS_CREATED: usize = 2;
     pub(in crate::frame_cost) const LISTS_REBEGUN: usize = 3;
+    pub(in crate::frame_cost) const VA_TABLE_BUILDS: usize = 4;
+    pub(in crate::frame_cost) const VA_TABLE_REPEAT_GEN_BUILDS: usize = 5;
 }
 
 /// Spare snapshot buffer bytes held across all devices; tracked even while accounting is off.

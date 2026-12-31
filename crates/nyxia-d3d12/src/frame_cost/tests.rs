@@ -1734,6 +1734,8 @@ fn disabled_timers_do_not_touch_clocks_or_initialize_thread_state() {
             add_submit();
             add_list_created();
             add_list_rebegun();
+            add_va_table_build(false);
+            add_va_table_build(true);
         }
         (
             wall_clock_calls() - wall_before,
@@ -1770,4 +1772,61 @@ fn an_off_cpu_wait_inside_all_cpu_work_keeps_guest_cpu_accurate() {
     let frame = close(&mut session).expect("slow");
     assert_adds_up(&frame);
     assert!(frame.guest_cpu_ms > 20.0, "{}", frame.guest_cpu_ms);
+}
+
+#[test]
+fn va_table_build_counts_report_frame_deltas_session_totals_and_format_when_nonzero() {
+    let _on = enabled_session(false);
+    let mut session = Session::new();
+    close(&mut session);
+
+    let snap_before = snapshot();
+    add_va_table_build(false);
+    add_va_table_build(true);
+    add_va_table_build(true);
+    pause();
+
+    let frame = close(&mut session).expect("slow");
+    assert!(frame.va_table_builds >= 3, "{frame:?}");
+    assert!(frame.va_table_repeat_gen_builds >= 2, "{frame:?}");
+
+    let snap_after = snapshot();
+    let ro_after = try_snapshot_read_only().expect("read-only snapshot");
+    assert!(snap_after.va_table_builds >= snap_before.va_table_builds + 3);
+    assert!(snap_after.va_table_repeat_gen_builds >= snap_before.va_table_repeat_gen_builds + 2);
+    assert!(ro_after.va_table_builds >= snap_after.va_table_builds);
+    assert!(ro_after.va_table_repeat_gen_builds >= snap_after.va_table_repeat_gen_builds);
+
+    let zero_frame = SlowFrame {
+        frame: 1,
+        ms: 100.0,
+        ..SlowFrame::default()
+    };
+    let zero_line = format_slow_frame(&zero_frame);
+    assert!(!zero_line.contains("va_table_builds="), "{zero_line}");
+    assert!(
+        !zero_line.contains("va_table_repeat_gen_builds="),
+        "{zero_line}"
+    );
+
+    let nonzero_frame = SlowFrame {
+        frame: 2,
+        ms: 120.0,
+        va_table_builds: 4,
+        va_table_repeat_gen_builds: 2,
+        ..SlowFrame::default()
+    };
+    let nonzero_line = format_slow_frame(&nonzero_frame);
+    assert!(
+        nonzero_line.contains(" va_table_builds=4 va_table_repeat_gen_builds=2 "),
+        "{nonzero_line}"
+    );
+
+    // Next frame with no new builds resets the delta back to zero (or only concurrent builds).
+    pause();
+    let next = close(&mut session).expect("slow");
+    let next_line = format_slow_frame(&next);
+    if next.va_table_builds == 0 && next.va_table_repeat_gen_builds == 0 {
+        assert!(!next_line.contains("va_table_builds="), "{next_line}");
+    }
 }
