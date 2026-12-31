@@ -9,12 +9,14 @@ use std::time::Instant;
 use gantry_host_api::command::SubmitDesc;
 use gantry_host_api::{CommandListId, FenceId, GpuError};
 
+use crate::cmdlist::COMPUTE_SEGMENT_MAX_DISPATCHES;
 use crate::cmdlist::ID3D12GraphicsCommandList;
 use crate::com::{E_FAIL, E_INVALIDARG, HRESULT, S_OK};
 use crate::device::DeviceOrigin;
 use crate::fence::ID3D12Fence;
 use crate::types::D3D12_COMMAND_QUEUE_DESC;
 
+use super::chunks::submission_ends;
 use super::completion::{
     COMPLETION_DROP_TIMEOUT, CompletionWorkItem, QueueCompletionWorker, QueueTimeline,
     QueuedBopWrite, QueuedGuestUmaCopy, QueuedQueryResolve, ScratchBufferReaper,
@@ -30,14 +32,6 @@ use super::{
 };
 use crate::frame_cost::{self, Category};
 use crate::types::{D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY};
-
-/// Maximum segment count submitted in a single `HostGpu::submit` call before chunking
-/// asynchronously via the queue's persistent timeline chain fence.
-pub(super) const SUBMIT_CHUNK_MAX_SEGMENTS: usize = 8;
-
-/// Segments per chunk for oversized multi-command-list submissions when no command list split
-/// compute segments.
-pub(super) const SUBMIT_CHUNK_SIZE: usize = 4;
 
 /// Failure details returned by [`submit_ids_possibly_chunked`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,9 +63,9 @@ fn quiesce_submitted_prefix_chunks(
     }
 }
 
-/// Submit `ids` either in a single `HostGpu::submit` call (normal batches with
-/// `ids.len() <= SUBMIT_CHUNK_MAX_SEGMENTS` and no split compute command lists) or in bounded
-/// chunks chained asynchronously via `state.chunk_chain_fence` with zero CPU `wait_fence` stalls.
+/// Submit `ids` either in a single `HostGpu::submit` call or in the bounded chunks of
+/// [`submission_ends`], chained asynchronously via `state.chunk_chain_fence` with zero CPU
+/// `wait_fence` stalls. `dispatches` holds how many each segment recorded.
 ///
 /// When chunking:
 /// - Each chunk with `chunk_idx > 0` waits on `(chain_fence, prev)` where `prev` is the timeline
@@ -86,6 +80,7 @@ fn quiesce_submitted_prefix_chunks(
 fn submit_ids_possibly_chunked(
     state: &CommandQueueState,
     ids: &[CommandListId],
+    dispatches: &[u32],
     any_split_compute: bool,
     final_signal: Option<(FenceId, u64)>,
 ) -> Result<(), ChunkSubmitError> {
@@ -98,8 +93,9 @@ fn submit_ids_possibly_chunked(
     }
     let _submit_cpu_timer = SubmitCpuTimerGuard(Instant::now());
 
-    let use_chunked = ids.len() > 1 && (ids.len() > SUBMIT_CHUNK_MAX_SEGMENTS || any_split_compute);
-    if !use_chunked {
+    debug_assert_eq!(ids.len(), dispatches.len());
+    let ends = submission_ends(dispatches, any_split_compute);
+    if ends.len() <= 1 {
         let mut submit_desc = SubmitDesc::new(ids);
         if let Some((fence, value)) = final_signal {
             submit_desc = submit_desc.signalling(fence, value);
@@ -114,11 +110,6 @@ fn submit_ids_possibly_chunked(
             });
     }
 
-    let chunk_size = if any_split_compute {
-        1
-    } else {
-        SUBMIT_CHUNK_SIZE
-    };
     let mut chain_guard = state
         .chunk_chain_fence
         .lock()
@@ -145,9 +136,11 @@ fn submit_ids_possibly_chunked(
         });
     };
     let chain_fence = chain.fence;
-    let total_chunks = ids.len().div_ceil(chunk_size);
-    for (chunk_idx, chunk) in ids.chunks(chunk_size).enumerate() {
-        let is_last = chunk_idx + 1 == total_chunks;
+    let mut start = 0;
+    for (chunk_idx, &end) in ends.iter().enumerate() {
+        let chunk = &ids[start..end];
+        start = end;
+        let is_last = chunk_idx + 1 == ends.len();
         let chain_wait_target = (chunk_idx > 0).then_some((chain_fence, chain.last_submitted));
         let mut submit_desc = SubmitDesc::new(chunk);
         if chunk_idx > 0 {
@@ -295,6 +288,16 @@ fn is_shadow_arena_list(ptr: *mut c_void) -> bool {
     })
 }
 
+/// Whether one of `lists` can read a descriptor heap that the title fills in memory.
+fn reads_descriptor_heaps(obj: &ID3D12CommandQueue, lists: &[*mut c_void]) -> bool {
+    obj.state.device_origin == DeviceOrigin::Xbox
+        && lists.iter().any(|&ptr| {
+            // SAFETY: As in `is_shadow_arena_list`.
+            unsafe { ID3D12GraphicsCommandList::from_raw(ptr) }
+                .is_some_and(|cl| cl.state.uses_descriptor_heaps())
+        })
+}
+
 /// Mark `obj`'s queue timeline reaper and shared device timeline as failed after `DeviceLost`.
 fn mark_queue_device_lost(obj: &ID3D12CommandQueue) {
     let tl_guard = obj.state.timeline.lock().unwrap_or_else(|p| p.into_inner());
@@ -440,9 +443,21 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
     // this submission only if its descriptor is written after ExecuteCommandLists began. On
     // hardware that write races the GPU's read of the slot, unless the title holds the queue with
     // a Wait and releases it after the write; such a texture goes up at the next submission.
-    let flushed = {
+    //
+    // Meanwhile this thread brings the descriptor heaps up to date. Neither needs the other, only
+    // the submission needs both. With a shadow arena the steps in between change what the
+    // descriptors say, so the heaps follow them.
+    let shadows = submit_gate.is_some() || submit_arena.as_deref().is_some_and(|sa| sa.has_any());
+    let (flushed, mut synced_heaps) = if !shadows && reads_descriptor_heaps(obj, slice) {
+        let sync = || {
+            let _cost = frame_cost::scope(Category::Descriptors);
+            let descriptors = &obj.state.descriptors;
+            Some(descriptors.sync_all_shader_visible_heaps(&*obj.state.host))
+        };
+        obj.state.upload_tracker.flush_all_mapped_beside(sync)
+    } else {
         let _cost = frame_cost::scope(Category::Upload);
-        obj.state.upload_tracker.flush_all_mapped()
+        (obj.state.upload_tracker.flush_all_mapped(), None)
     };
     if let Err(error) = flushed {
         report_queue_diag_failure(
@@ -508,6 +523,8 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
         }
     }
     let mut ids = Vec::new();
+    // How many dispatches each of `ids` recorded.
+    let mut dispatches: Vec<u32> = Vec::new();
     let mut validated_lists: Vec<&ID3D12GraphicsCommandList> = Vec::with_capacity(slice.len());
     // Whether each validated list runs replayed segments instead of its recorded ones.
     let mut replayed: Vec<bool> = Vec::with_capacity(slice.len());
@@ -538,6 +555,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
     // Runs a second time only after a replay failure undid this call's submit-time promotions.
     'materialize: loop {
         ids.clear();
+        dispatches.clear();
         validated_lists.clear();
         replayed.clear();
         pending_replay_va_uploads.clear();
@@ -558,7 +576,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 );
                 return;
             };
-            let Some((segs, resubmitted)) = cl.state.collect_closed_segments_with_resubmit() else {
+            let Some((segs, resubmitted)) = cl.state.collect_closed_segments_for_submit() else {
                 destroy_pending_replays(pending_replays);
                 crate::trace::trace_queue_cmdlist_skipped(
                     "not_closed",
@@ -601,6 +619,8 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                         }
                         if !replay_ids.is_empty() {
                             ids.extend(replay_ids.iter().copied());
+                            // Not counted again, and no segment holds more.
+                            dispatches.resize(ids.len(), COMPUTE_SEGMENT_MAX_DISPATCHES);
                             pending_replays.push((cl, replay_ids));
                         }
                     }
@@ -629,7 +649,10 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 }
             } else {
                 boundary_groups.push(None);
-                ids.extend(segs);
+                for (id, recorded) in segs {
+                    ids.push(id);
+                    dispatches.push(recorded);
+                }
             }
         }
         break;
@@ -659,10 +682,10 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 .iter()
                 .any(|cl| cl.state.uses_descriptor_heaps())
             {
-                let covered = obj
-                    .state
-                    .descriptors
-                    .sync_all_shader_visible_heaps(&*obj.state.host);
+                let covered = synced_heaps.take().unwrap_or_else(|| {
+                    let descriptors = &obj.state.descriptors;
+                    descriptors.sync_all_shader_visible_heaps(&*obj.state.host)
+                });
                 for cl in &validated_lists {
                     for (heap, start_slot, count) in cl.state.snapshot_bound_table_ranges() {
                         if covered.contains(&(Arc::as_ptr(&heap) as usize)) {
@@ -1215,6 +1238,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             let submit_res = submit_ids_possibly_chunked(
                 &obj.state,
                 &ids,
+                &dispatches,
                 any_split_compute,
                 Some((fence, ticket)),
             );
@@ -1488,7 +1512,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             cl.state.mark_submitted();
         }
         crate::trace::record_command_list_submission();
-        let submit_res = submit_ids_possibly_chunked(&obj.state, &ids, any_split_compute, None);
+        let submit_res = submit_ids_possibly_chunked(&obj.state, &ids, &dispatches, any_split_compute, None);
         // Destroy one-shot replay handles immediately after submission returns (Ok or Err);
         // `HostGpu::destroy_command_list` defers Vulkan pool destruction for already-submitted
         // chunks until GPU completion and immediately frees any unsubmitted chunks on error,

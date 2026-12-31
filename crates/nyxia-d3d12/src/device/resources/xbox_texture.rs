@@ -213,6 +213,9 @@ pub struct InlineTextureCache {
     pass_lock: Mutex<()>,
     /// When the video memory budget asks for passes, and what refused allocations did.
     pressure: Mutex<super::reclaim::Pressure>,
+    /// The free commit and installed RAM that a test pretends.
+    #[cfg(test)]
+    pub(crate) test_commit: Mutex<Option<(u64, u64)>>,
     /// Textures the host would not create; for memory, also not after evicting idle ones.
     create_failures: AtomicU64,
     inner: Mutex<InlineTextureCacheInner>,
@@ -241,6 +244,8 @@ impl InlineTextureCache {
             next_idle_pass: Mutex::new(Instant::now() + idle_sweep::PASS_INTERVAL),
             pass_lock: Mutex::new(()),
             pressure: Mutex::default(),
+            #[cfg(test)]
+            test_commit: Mutex::default(),
             create_failures: AtomicU64::new(0),
             inner: Mutex::new(InlineTextureCacheInner {
                 next_tick: 1,

@@ -4653,10 +4653,9 @@ fn execute_query_resolves_mirrors_guest_va_when_host_map_fails() {
 
 #[test]
 fn chunked_execute_command_lists_chains_fences_handles_errors_and_drops_cleanly() {
+    use super::chunks::{SUBMIT_CHUNK_MAX_SEGMENTS, SUBMIT_CHUNK_SIZE};
     use super::new_command_queue;
-    use super::submit::{
-        SUBMIT_CHUNK_MAX_SEGMENTS, SUBMIT_CHUNK_SIZE, queue_execute_command_lists,
-    };
+    use super::submit::queue_execute_command_lists;
     use crate::cmdlist::{BufferAddressRegistry, COMPUTE_SEGMENT_MAX_DISPATCHES, new_command_list};
     use crate::heap::DescriptorRegistry;
     use crate::pipeline::new_compute_pipeline;
@@ -6967,7 +6966,7 @@ mod issue_1038_tests {
             let (queue, cl, _rs, _pso, device_timeline, _buf_reaper) =
                 build_replay_va_fixture(&host);
             // Pass `cl` twice to force replay (producing `pending_replay_va_uploads`) AND split compute
-            // chunking (`chunk_size == 1`).
+            // chunking (a replayed segment counts as a full one).
             let ptrs: [*mut c_void; 2] = [cl.as_void_ptr(), cl.as_void_ptr()];
             unsafe { queue_execute_command_lists(queue.as_void_ptr(), 2, ptrs.as_ptr()) };
 
