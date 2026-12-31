@@ -1,6 +1,7 @@
 use super::*;
 
 mod page_lists;
+mod unpack_aside;
 mod worker_tls;
 
 fn dummy_mem_req(

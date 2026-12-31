@@ -223,10 +223,10 @@ fn describe_pages(pfns: Option<&[u64]>, offset: usize, len: usize) -> String {
 /// is read aside first, as for zlib and BCPack. `past_end`: the request reads past the file's end,
 /// which is refused before reading.
 fn written(step: &str, dst_is_pages: bool, through_scratch: bool, past_end: bool) -> &'static str {
-    // Pages are written last, after the source is complete and every page is resolved.
+    // Pages are written last, after the source is complete and every page is resolved. zlib unpacks
+    // aside too and copies only a complete result.
     let in_place = !dst_is_pages
         && match step {
-            "zlib_decompress_failed" => true,
             // A plain file read goes straight into a virtual destination.
             "src_eof" => !through_scratch && !past_end,
             "src_read_failed" => !through_scratch,
@@ -420,10 +420,7 @@ mod tests {
         // (step, destination is pages, source goes to scratch, reads past the end)
         for (case, expected) in [
             (("bcpack_missing_tables", false, true, false), "nothing"),
-            (
-                ("zlib_decompress_failed", false, true, false),
-                "possibly_part",
-            ),
+            (("zlib_decompress_failed", false, true, false), "nothing"),
             (("zlib_decompress_failed", true, true, false), "nothing"),
             // A plain file read: a short or failing read can leave part, a refused one none.
             (("src_eof", false, false, false), "possibly_part"),
