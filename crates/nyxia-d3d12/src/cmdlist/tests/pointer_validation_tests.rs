@@ -7,6 +7,7 @@ use super::super::draws::{
     cmd_ia_set_index_buffer, cmd_om_set_blend_factor, cmd_om_set_render_targets,
     cmd_rs_set_scissor_rects,
 };
+use super::super::replay_log::ReplayOpRef;
 use super::super::roots::checked_ffi_slice_len;
 use super::super::xbox_slots::xbox_cmdlist_ext_slot_85;
 use super::super::{
@@ -26,7 +27,7 @@ use crate::types::{
     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_TEXTURE_LAYOUT_UNKNOWN, DXGI_FORMAT_D32_FLOAT,
     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
-use gantry_host_api::command::{Extent3, Offset3, Rect};
+use gantry_host_api::command::{Extent3, Offset3, Rect, ScissorRect};
 use gantry_host_api::resource::{
     BufferDesc, BufferUsage, Format, MemoryClass, ResourceState, TextureAspect, TextureDesc,
     TextureUsage, TextureViewDesc, TextureViewDimension,
@@ -162,7 +163,11 @@ fn a_depth_buffer_smaller_than_the_colour_target_does_not_fail_the_list() {
     let host = Arc::new(ReplayTestHost::new());
     let host_dyn: Arc<dyn HostGpu> = host.clone();
     let descriptors = Arc::new(DescriptorRegistry::default());
-    for (depth_size, area) in [(4, Some(Rect::new(0, 0, 4, 4))), (8, None), (16, None)] {
+    for (depth_size, area) in [
+        (4, Some(Rect::new(0, 0, 4, 4))),
+        (8, None),
+        (16, Some(Rect::new(0, 0, 8, 8))),
+    ] {
         let (_rtv_heap, rtv, _, _dsv_heap, dsv) =
             create_rtv_and_dsv_of(&host_dyn, &descriptors, depth_size);
         let cl = new_command_list(
@@ -173,12 +178,20 @@ fn a_depth_buffer_smaller_than_the_colour_target_does_not_fail_the_list() {
             std::ptr::null_mut(),
         )
         .expect("command list");
-        let whole = D3D12_RECT {
-            left: 0,
-            top: 0,
-            right: 8,
-            bottom: 8,
+        let rect = |left, top, right, bottom| D3D12_RECT {
+            left,
+            top,
+            right,
+            bottom,
         };
+        let whole = rect(0, 0, 8, 8);
+        let scissor = |x, y, width, height| ScissorRect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let nothing = scissor(-1, -1, 1, 1);
         // SAFETY: a live list, live descriptor handles and one rectangle.
         unsafe {
             cmd_om_set_render_targets(cl.as_void_ptr(), 1, &rtv, 0, &dsv);
@@ -189,11 +202,32 @@ fn a_depth_buffer_smaller_than_the_colour_target_does_not_fail_the_list() {
             assert_eq!(rec.bound_common_area, area);
             rec.ensure_pass_open(&*host_dyn).expect("open render pass");
         }
+        // One in the corner that only the larger target has, and an empty one.
+        let others = [rect(5, 5, 8, 8), rect(3, 3, 3, 3)];
         // SAFETY: as above.
         unsafe {
-            cmd_rs_set_scissor_rects(cl.as_void_ptr(), 1, &whole);
-            assert_eq!(cmd_close(cl.as_void_ptr()), S_OK);
+            cmd_rs_set_scissor_rects(cl.as_void_ptr(), 2, others.as_ptr());
         }
+        let sent: Vec<Vec<ScissorRect>> = {
+            let rec = cl.state.recording.lock().unwrap();
+            let ops = rec.replay_log.segment_ops(0).expect("segment");
+            ops.iter()
+                .filter_map(|op| match op {
+                    ReplayOpRef::SetScissors(scissors) => Some(scissors.to_vec()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let small = depth_size == 4;
+        let size = if small { 4 } else { 8 };
+        let corner = if small { nothing } else { scissor(5, 5, 3, 3) };
+        // Before the pass, at its start, and in it.
+        assert_eq!(
+            sent[sent.len() - 2..],
+            [vec![scissor(0, 0, size, size)], vec![corner, nothing]]
+        );
+        // SAFETY: as above.
+        assert_eq!(unsafe { cmd_close(cl.as_void_ptr()) }, S_OK);
     }
 }
 

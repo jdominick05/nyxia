@@ -1087,12 +1087,8 @@ impl Recording {
                             }
                         }
                         if !self.scissors.is_empty() {
-                            let r = host.set_scissors(id, &self.scissors);
-                            if r.is_ok() {
-                                self.push_current_scissors();
-                            } else {
-                                self.record_err_for("RSSetScissorRects", r);
-                            }
+                            let r = self.send_scissors(host, id);
+                            self.record_err_for("RSSetScissorRects", r);
                         }
                         self.replay_dynamic_om_state(host, id);
                         let mut vb_err = None;
