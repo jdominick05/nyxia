@@ -1359,6 +1359,7 @@ impl CommandListState {
                 shadow_mode,
                 anchors_enabled,
                 rt_timer,
+                Some(self.buffer_addrs.as_ref()),
             );
             if let Err(e) = replay_res {
                 host.destroy_command_list(id);
@@ -1534,6 +1535,7 @@ impl CommandListState {
                 shadow_mode,
                 anchors_enabled,
                 rt_timer,
+                Some(self.buffer_addrs.as_ref()),
             );
             if let Err(e) = replay_res {
                 host.destroy_command_list(id);

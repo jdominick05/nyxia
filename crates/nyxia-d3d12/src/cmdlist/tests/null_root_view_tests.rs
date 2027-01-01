@@ -198,14 +198,14 @@ fn assert_null_views_replace_bindings(xbox: bool) {
     }
     let rec = cl.state.recording.lock().unwrap();
     let ops = rec.replay_log.last_segment_ops().expect("segment");
-    let mut replayed: Vec<RootDescriptor> =
-        ops.iter()
-            .filter_map(|op| match op {
-                ReplayOpRef::SetRootDescriptor(view)
-                | ReplayOpRef::SetMutatingRootDescriptor(view) => Some(view),
-                _ => None,
-            })
-            .collect();
+    let mut replayed: Vec<RootDescriptor> = ops
+        .iter()
+        .filter_map(|op| match op {
+            ReplayOpRef::SetRootDescriptor { desc: view, .. }
+            | ReplayOpRef::SetMutatingRootDescriptor { desc: view, .. } => Some(view),
+            _ => None,
+        })
+        .collect();
     replayed.sort_by_key(|view| view.parameter);
     assert_eq!(replayed, nulls, "xbox={xbox}");
 }

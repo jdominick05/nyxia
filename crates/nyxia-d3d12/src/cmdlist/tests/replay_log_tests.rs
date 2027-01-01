@@ -918,20 +918,26 @@ fn all_replay_op_variants_submitted_three_times_emit_identical_host_calls() {
         emit(
             &mut rec,
             gfx_cmd,
-            ReplayOpRef::SetRootDescriptor(RootDescriptor {
-                parameter: 1,
-                address: buf_a_bda,
-                size: 256,
-            }),
+            ReplayOpRef::SetRootDescriptor {
+                desc: RootDescriptor {
+                    parameter: 1,
+                    address: buf_a_bda,
+                    size: 256,
+                },
+                guest_va: 0,
+            },
         );
         emit(
             &mut rec,
             gfx_cmd,
-            ReplayOpRef::SetMutatingRootDescriptor(RootDescriptor {
-                parameter: 1,
-                address: buf_b_bda,
-                size: 256,
-            }),
+            ReplayOpRef::SetMutatingRootDescriptor {
+                desc: RootDescriptor {
+                    parameter: 1,
+                    address: buf_b_bda,
+                    size: 256,
+                },
+                guest_va: 0,
+            },
         );
         let desc_ranges = [DescriptorRange::new(srv_heap, 0, 2)];
         emit(

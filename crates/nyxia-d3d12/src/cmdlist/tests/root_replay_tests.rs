@@ -1467,9 +1467,12 @@ fn shadow_arena_single_changed_constant_sends_all_root_arguments_graphics_and_co
         assert_eq!(
             between
                 .iter()
-                .filter(
-                    |op| matches!(op, ReplayOpRef::SetMutatingRootDescriptor(d) if d.parameter == 0)
-                )
+                .filter(|op| {
+                    matches!(
+                        op,
+                        ReplayOpRef::SetMutatingRootDescriptor { desc: d, .. } if d.parameter == 0
+                    )
+                })
                 .count(),
             1,
             "compute replay_ops must record full descriptor set before dispatch 2"
@@ -1581,7 +1584,12 @@ fn shadow_arena_single_changed_constant_sends_all_root_arguments_graphics_and_co
         assert_eq!(
             between
                 .iter()
-                .filter(|op| matches!(op, ReplayOpRef::SetRootDescriptor(d) if d.parameter == 0))
+                .filter(|op| {
+                    matches!(
+                        op,
+                        ReplayOpRef::SetRootDescriptor { desc: d, .. } if d.parameter == 0
+                    )
+                })
                 .count(),
             1,
             "graphics replay_ops must record full descriptor set before draw 2"
@@ -1944,4 +1952,410 @@ fn shadow_mode_switch_off_mid_list_flushes_all_then_resumes_partial_graphics_and
     assert!(env.host.root_descriptor_calls.lock().unwrap().is_empty());
     assert!(env.host.root_constant_calls.lock().unwrap().is_empty());
     assert!(env.host.table_calls.lock().unwrap().is_empty());
+}
+
+fn create_test_rw_buffer(host: &Arc<dyn HostGpu>, size: u64) -> (BufferId, u64) {
+    let id = host
+        .create_buffer(
+            &BufferDesc::new(
+                size,
+                BufferUsage {
+                    copy_source: true,
+                    copy_dest: true,
+                    constant: true,
+                    shader_read: true,
+                    unordered_access: true,
+                    ..Default::default()
+                },
+            )
+            .in_memory(MemoryClass::Upload),
+        )
+        .expect("rw buffer");
+    let bda = host.buffer_address(id).expect("buffer address");
+    (id, bda)
+}
+
+#[test]
+fn resubmit_after_dropped_buffer_reap_fails_closed_without_emitting_freed_bda() {
+    for is_compute in [true, false] {
+        let mut host = ReplayTestHost::new();
+        host.features.descriptor_heap_roots = true;
+        let host = Arc::new(host);
+        let host_dyn: Arc<dyn HostGpu> = host.clone();
+        let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+        let timeline = Arc::new(DeviceTimeline::new());
+        let buf_reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+        let fence = host_dyn.create_fence(0).expect("fence");
+        let scratch_reaper = Arc::new(crate::queue::ScratchBufferReaper::new(
+            Arc::clone(&host_dyn),
+            fence,
+        ));
+        let descriptors = Arc::new(DescriptorRegistry::new());
+        let (rs_id, params, rs) = build_shadow_signature(&host_dyn, is_compute);
+        let pso = if is_compute {
+            build_compute_pso(&host_dyn, rs_id, params)
+        } else {
+            build_graphics_pso(&host_dyn, rs_id, params)
+        };
+        let target = host_dyn
+            .create_texture(&TextureDesc::texture_2d(
+                16,
+                16,
+                Format::R8G8B8A8Unorm,
+                gantry_host_api::resource::TextureUsage {
+                    render_target: true,
+                    ..gantry_host_api::resource::TextureUsage::NONE
+                },
+            ))
+            .expect("rtv texture");
+        let view = host_dyn
+            .create_texture_view(&gantry_host_api::resource::TextureViewDesc::level_zero(
+                target,
+                Format::R8G8B8A8Unorm,
+            ))
+            .expect("rtv view");
+        let (rtv_storage, _) = try_alloc_descriptor_heap_storage(1).expect("rtv storage");
+        let rtv_heap = new_descriptor_heap(
+            Arc::clone(&host_dyn),
+            Arc::clone(&descriptors),
+            D3D12_DESCRIPTOR_HEAP_DESC {
+                ty: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                num_descriptors: 1,
+                flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                node_mask: 0,
+            },
+            None,
+            HeapCpuBacking::Owned(OwnedHeapBacking::Heap(rtv_storage)),
+            vec![CpuDescriptorSlot::Rtv {
+                view,
+                texture: target,
+                format: Format::R8G8B8A8Unorm,
+                width: 16,
+                height: 16,
+                mip: 0,
+            }],
+        )
+        .expect("rtv heap");
+        let rtv = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: rtv_heap.state.entry.cpu_base(),
+        };
+
+        let cl = crate::cmdlist::lifecycle::new_command_list_with_reaper_and_timeline(
+            Arc::clone(&host_dyn),
+            Arc::clone(&descriptors),
+            Arc::clone(&buffer_addrs),
+            Arc::new(DeferredHostHandleReaper::new()),
+            Some(Arc::clone(&timeline)),
+            None,
+            Arc::new(RtControlState::with_config(RtControlConfig::default())),
+            None,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .expect("command list");
+
+        let guest_va = 0x7400_0000u64;
+        let (buf_id, freed_bda) = create_test_rw_buffer(&host_dyn, 4096);
+        buffer_addrs.insert(guest_va, 4096, buf_id);
+
+        let list = cl.as_void_ptr();
+        let viewport = D3D12_VIEWPORT {
+            top_left_x: 0.0,
+            top_left_y: 0.0,
+            width: 16.0,
+            height: 16.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        let scissor = D3D12_RECT {
+            left: 0,
+            top: 0,
+            right: 16,
+            bottom: 16,
+        };
+        // SAFETY: Live command list, signature, pipeline, and view handles.
+        unsafe {
+            if is_compute {
+                cmd_set_compute_root_signature(list, rs.as_void_ptr());
+                cmd_set_pipeline_state(list, pso.as_void_ptr());
+                cmd_set_compute_root_unordered_access_view(list, 0, guest_va);
+                cmd_dispatch(list, 1, 1, 1);
+            } else {
+                cmd_set_graphics_root_signature(list, rs.as_void_ptr());
+                cmd_set_pipeline_state(list, pso.as_void_ptr());
+                cmd_rs_set_viewports(list, 1, &viewport);
+                cmd_rs_set_scissor_rects(list, 1, &scissor);
+                cmd_om_set_render_targets(list, 1, &rtv, 0, std::ptr::null());
+                cmd_set_graphics_root_shader_resource_view(list, 0, guest_va);
+                cmd_draw_instanced(list, 3, 1, 0, 0);
+            }
+            assert_eq!(cmd_close(list), S_OK);
+        }
+
+        // First submission while buffer is alive transitions the pinned epoch to ticket 1.
+        host.root_descriptor_calls.lock().unwrap().clear();
+        let (ids, _, _, epoch_guard) = cl
+            .state
+            .materialize_replay_segments_for_submit_with_va()
+            .expect("first submit materialize");
+        assert!(
+            host.root_descriptor_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|d| d.address == freed_bda),
+            "first submit must emit live buffer BDA (is_compute={is_compute})"
+        );
+        scratch_reaper.record_submitted(1);
+        epoch_guard.transition_to_submitted(&scratch_reaper, 1);
+        for id in ids {
+            host_dyn.destroy_command_list(id);
+        }
+
+        // Complete ticket 1, drop the buffer from `BufferAddressRegistry`, retire through
+        // `DeferredBufferReaper`, and reap so `destroy_buffer` runs on the host.
+        host_dyn
+            .submit(&gantry_host_api::command::SubmitDesc::new(&[]).signalling(fence, 1))
+            .expect("signal ticket 1");
+        scratch_reaper.reap_completed();
+        buffer_addrs.remove_by_id(buf_id);
+        buf_reaper.retire_buffer(&*host_dyn, buf_id, 4096);
+        buf_reaper.reap_completed(&*host_dyn);
+
+        // Resubmit closed list WITHOUT `Reset()` through BOTH materializers: must fail closed
+        // with `InvalidHandle` and never emit the destroyed buffer's BDA.
+        host.root_descriptor_calls.lock().unwrap().clear();
+        let replay_err = cl
+            .state
+            .materialize_replay_segments_for_submit_with_va()
+            .err();
+        assert_eq!(
+            replay_err,
+            Some(gantry_host_api::GpuError::InvalidHandle),
+            "resubmit after drop/reap must fail closed (is_compute={is_compute})"
+        );
+        assert!(
+            host.root_descriptor_calls.lock().unwrap().is_empty(),
+            "destroyed buffer BDA must never be emitted on replay (is_compute={is_compute})"
+        );
+
+        let sync_err = cl.state.materialize_sync_segments_for_submit().err();
+        assert_eq!(
+            sync_err,
+            Some(gantry_host_api::GpuError::InvalidHandle),
+            "sync resubmit after drop/reap must fail closed (is_compute={is_compute})"
+        );
+        assert!(
+            host.root_descriptor_calls.lock().unwrap().is_empty(),
+            "destroyed buffer BDA must never be emitted on sync replay (is_compute={is_compute})"
+        );
+    }
+}
+
+#[test]
+fn resubmit_after_evicted_slab_fails_closed_and_re_registered_va_binds_new_bda() {
+    let env = new_shadow_replay_env(65536);
+    env.rt_control.set_diag_psb_uma_mode(DiagPsbUmaMode::Off);
+    let timeline = env
+        .shadow_arena
+        .device_timeline()
+        .cloned()
+        .expect("timeline");
+    let buf_reaper = DeferredBufferReaper::with_timeline(Arc::clone(&timeline));
+    let fence = env.host_dyn.create_fence(0).expect("fence");
+    let scratch_reaper = Arc::new(crate::queue::ScratchBufferReaper::new(
+        Arc::clone(&env.host_dyn),
+        fence,
+    ));
+
+    let (cs_rs_id, cs_params, cs_rs) = build_shadow_signature(&env.host_dyn, true);
+    let cs_pso = build_compute_pso(&env.host_dyn, cs_rs_id, cs_params);
+
+    let list = env.cl.as_void_ptr();
+    // SAFETY: Live command list, signature, and compute pipeline.
+    unsafe {
+        cmd_set_compute_root_signature(list, cs_rs.as_void_ptr());
+        cmd_set_pipeline_state(list, cs_pso.as_void_ptr());
+        cmd_set_compute_root_unordered_access_view(list, 0, env.slab_va);
+        cmd_dispatch(list, 1, 1, 1);
+        assert_eq!(cmd_close(list), S_OK);
+    }
+
+    // Confirm recorded replay op stores `guest_va == env.slab_va`.
+    {
+        let rec = env.cl.state.recording.lock().unwrap();
+        let seen = rec.replay_log.iter().find_map(|op| match op {
+            ReplayOpRef::SetMutatingRootDescriptor { desc, guest_va } if desc.parameter == 0 => {
+                Some((desc.address, guest_va))
+            }
+            _ => None,
+        });
+        assert_eq!(seen, Some((env.slab_bda, env.slab_va)));
+    }
+
+    // First submit + complete ticket 1.
+    let (ids, _, _, epoch_guard) = env
+        .cl
+        .state
+        .materialize_replay_segments_for_submit_with_va()
+        .expect("first submit");
+    scratch_reaper.record_submitted(1);
+    epoch_guard.transition_to_submitted(&scratch_reaper, 1);
+    for id in ids {
+        env.host_dyn.destroy_command_list(id);
+    }
+    env.host_dyn
+        .submit(&gantry_host_api::command::SubmitDesc::new(&[]).signalling(fence, 1))
+        .expect("signal ticket 1");
+    scratch_reaper.reap_completed();
+
+    // Evict the slab (mirrors `UmaAutoImporter::evict_overlapping_slabs_detailed`) and reap it.
+    assert!(env.buffer_addrs.remove_entries_by_id(env.slab_buf));
+    buf_reaper.retire_buffer(&*env.host_dyn, env.slab_buf, 65536);
+    buf_reaper.reap_completed(&*env.host_dyn);
+
+    // Resubmit while unmapped -> fails closed with `InvalidHandle`, never emits `env.slab_bda`.
+    env.clear_host_calls();
+    assert_eq!(
+        env.cl
+            .state
+            .materialize_replay_segments_for_submit_with_va()
+            .err(),
+        Some(gantry_host_api::GpuError::InvalidHandle)
+    );
+    assert!(env.host.root_descriptor_calls.lock().unwrap().is_empty());
+
+    // Replace the guest VA with a NEW, smaller buffer -> resubmit binds the new BDA clamped to
+    // the replacement buffer's remaining size and never emits the freed slab BDA.
+    let (new_buf, new_bda) = create_test_rw_buffer(&env.host_dyn, 8192);
+    assert_ne!(new_bda, env.slab_bda);
+    env.buffer_addrs.insert_uma_slab(env.slab_va, 8192, new_buf);
+
+    env.clear_host_calls();
+    let (replayed, _, _, epoch_guard2) = env
+        .cl
+        .state
+        .materialize_replay_segments_for_submit_with_va()
+        .expect("resubmit after replacement");
+    assert_eq!(
+        env.root_descriptor_tuples(),
+        vec![(0, new_bda, 8192)],
+        "resubmit must bind replacement buffer BDA clamped to its remaining size"
+    );
+    drop(epoch_guard2);
+    for id in replayed {
+        env.host_dyn.destroy_command_list(id);
+    }
+}
+
+#[test]
+fn resubmit_reresolved_shadowed_slab_keeps_shadow_redirection() {
+    let env = new_shadow_replay_env(65536);
+    let _tok = env
+        .buffer_addrs
+        .insert_placed_extent(env.slab_va, 8192)
+        .expect("placed extent");
+    let timeline = env
+        .shadow_arena
+        .device_timeline()
+        .cloned()
+        .expect("timeline");
+    let buf_reaper = DeferredBufferReaper::with_timeline(Arc::clone(&timeline));
+    let (cs_rs_id, cs_params, cs_rs) = build_shadow_signature(&env.host_dyn, true);
+    let cs_pso = build_compute_pso(&env.host_dyn, cs_rs_id, cs_params);
+
+    let list = env.cl.as_void_ptr();
+    // SAFETY: Live command list, signature, and compute pipeline.
+    unsafe {
+        cmd_set_compute_root_signature(list, cs_rs.as_void_ptr());
+        cmd_set_pipeline_state(list, cs_pso.as_void_ptr());
+        cmd_set_compute_root_unordered_access_view(list, 0, env.slab_va);
+        cmd_dispatch(list, 1, 1, 1);
+        assert_eq!(cmd_close(list), S_OK);
+    }
+
+    // While shadowed, re-resolved slab BDA redirects to `env.shadow_bda` with recorded size 8192.
+    env.clear_host_calls();
+    let (replayed, _, _, epoch_guard) = env
+        .cl
+        .state
+        .materialize_replay_segments_for_submit_with_va()
+        .expect("shadowed replay");
+    assert_eq!(
+        env.root_descriptor_tuples(),
+        vec![(0, env.shadow_bda, 8192)]
+    );
+    drop(epoch_guard);
+    for id in replayed {
+        env.host_dyn.destroy_command_list(id);
+    }
+
+    // After evicting only the shadow, replay resolves the live slab BDA.
+    assert!(env.shadow_arena.evict_shadow(env.slab_buf));
+    env.clear_host_calls();
+    let (replayed, _, _, epoch_guard) = env
+        .cl
+        .state
+        .materialize_replay_segments_for_submit_with_va()
+        .expect("post-shadow-evict replay");
+    assert_eq!(env.root_descriptor_tuples(), vec![(0, env.slab_bda, 8192)]);
+    drop(epoch_guard);
+    for id in replayed {
+        env.host_dyn.destroy_command_list(id);
+    }
+
+    // Once the slab itself is removed and reaped, replay fails closed.
+    assert!(env.buffer_addrs.remove_entries_by_id(env.slab_buf));
+    buf_reaper.retire_buffer(&*env.host_dyn, env.slab_buf, 65536);
+    buf_reaper.reap_completed(&*env.host_dyn);
+
+    env.clear_host_calls();
+    assert_eq!(
+        env.cl
+            .state
+            .materialize_replay_segments_for_submit_with_va()
+            .err(),
+        Some(gantry_host_api::GpuError::InvalidHandle)
+    );
+    assert!(env.host.root_descriptor_calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn resubmit_passthrough_and_null_root_view_replay_unchanged() {
+    let env = new_env();
+    let list = env.cl.as_void_ptr();
+    env.bind_graphics_all();
+    // SAFETY: Live command list.
+    unsafe {
+        cmd_draw_instanced(list, 3, 1, 0, 0);
+        // Replace CBV param 2 with a null root view and draw again.
+        cmd_set_graphics_root_constant_buffer_view(list, 2, 0);
+        cmd_draw_instanced(list, 3, 1, 0, 0);
+        assert_eq!(cmd_close(list), S_OK);
+    }
+
+    {
+        let rec = env.cl.state.recording.lock().unwrap();
+        let guest_vas: Vec<u64> = rec
+            .replay_log
+            .iter()
+            .filter_map(|op| match op {
+                ReplayOpRef::SetRootDescriptor { guest_va, .. }
+                | ReplayOpRef::SetMutatingRootDescriptor { guest_va, .. } => Some(guest_va),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(guest_vas, vec![0, 0]);
+    }
+
+    env.clear_host_calls();
+    let replayed = env
+        .cl
+        .state
+        .materialize_replay_segments()
+        .expect("passthrough and null root view must replay unchanged");
+    assert_eq!(env.host.root_descriptor_calls.lock().unwrap().len(), 2);
+    for id in replayed {
+        env.host_dyn.destroy_command_list(id);
+    }
 }

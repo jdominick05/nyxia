@@ -308,9 +308,17 @@ impl ReplayArena {
                 parameter: *parameter,
                 shadow_safe: *shadow_safe,
             },
-            StoredReplayOp::SetRootDescriptor(desc) => ReplayOpRef::SetRootDescriptor(*desc),
-            StoredReplayOp::SetMutatingRootDescriptor(desc) => {
-                ReplayOpRef::SetMutatingRootDescriptor(*desc)
+            StoredReplayOp::SetRootDescriptor { desc, guest_va } => {
+                ReplayOpRef::SetRootDescriptor {
+                    desc: *desc,
+                    guest_va: *guest_va,
+                }
+            }
+            StoredReplayOp::SetMutatingRootDescriptor { desc, guest_va } => {
+                ReplayOpRef::SetMutatingRootDescriptor {
+                    desc: *desc,
+                    guest_va: *guest_va,
+                }
             }
             StoredReplayOp::SetDescriptorTable { parameter, ranges } => {
                 ReplayOpRef::SetDescriptorTable {
@@ -403,8 +411,14 @@ enum StoredReplayOp {
         parameter: u32,
         shadow_safe: bool,
     },
-    SetRootDescriptor(RootDescriptor),
-    SetMutatingRootDescriptor(RootDescriptor),
+    SetRootDescriptor {
+        desc: RootDescriptor,
+        guest_va: u64,
+    },
+    SetMutatingRootDescriptor {
+        desc: RootDescriptor,
+        guest_va: u64,
+    },
     SetDescriptorTable {
         parameter: u32,
         ranges: ArenaRange<DescriptorRange>,
@@ -485,10 +499,22 @@ pub(crate) enum ReplayOpRef<'a> {
         /// snapshot excluding unshadowed host-imported UMA slabs (`#1036`).
         shadow_safe: bool,
     },
-    SetRootDescriptor(RootDescriptor),
+    SetRootDescriptor {
+        desc: RootDescriptor,
+        /// Non-zero when `desc.address` was translated from `BufferAddressRegistry`; re-resolved
+        /// live on replay (failing closed with `GpuError::InvalidHandle` on a miss). `0` marks a
+        /// passthrough descriptor (null root page or untranslated host address).
+        guest_va: u64,
+    },
     /// Mutating/UAV root descriptor (always promotes `[slab_off, slab_off + size)` to `S_shadow`
     /// on replay when its slab is shadowed, even after shadow refresh or CPU invalidation, `#1066`).
-    SetMutatingRootDescriptor(RootDescriptor),
+    SetMutatingRootDescriptor {
+        desc: RootDescriptor,
+        /// Non-zero when `desc.address` was translated from `BufferAddressRegistry`; re-resolved
+        /// live on replay (failing closed with `GpuError::InvalidHandle` on a miss). `0` marks a
+        /// passthrough descriptor (null root page or untranslated host address).
+        guest_va: u64,
+    },
     SetDescriptorTable {
         parameter: u32,
         ranges: &'a [DescriptorRange],
@@ -525,8 +551,8 @@ impl ReplayOpRef<'_> {
                 | ReplayOpRef::BindComputePipeline(_)
                 | ReplayOpRef::SetRootConstants { .. }
                 | ReplayOpRef::SetVaTableRootConstants { .. }
-                | ReplayOpRef::SetRootDescriptor(_)
-                | ReplayOpRef::SetMutatingRootDescriptor(_)
+                | ReplayOpRef::SetRootDescriptor { .. }
+                | ReplayOpRef::SetMutatingRootDescriptor { .. }
                 | ReplayOpRef::SetDescriptorTable { .. }
                 | ReplayOpRef::SetViewports(_)
                 | ReplayOpRef::SetScissors(_)
@@ -564,8 +590,8 @@ impl ReplayOpRef<'_> {
             ReplayOpRef::SetRootConstants { .. } | ReplayOpRef::SetVaTableRootConstants { .. } => {
                 "SetRootConstants"
             }
-            ReplayOpRef::SetRootDescriptor(_) => "SetRootDescriptor",
-            ReplayOpRef::SetMutatingRootDescriptor(_) => "SetMutatingRootDescriptor",
+            ReplayOpRef::SetRootDescriptor { .. } => "SetRootDescriptor",
+            ReplayOpRef::SetMutatingRootDescriptor { .. } => "SetMutatingRootDescriptor",
             ReplayOpRef::SetDescriptorTable { .. } => "SetDescriptorTable",
             ReplayOpRef::SetViewports(_) => "RSSetViewports",
             ReplayOpRef::SetScissors(_) => "RSSetScissorRects",
@@ -637,8 +663,13 @@ impl ReplayOpRef<'_> {
                 host.set_root_constants(cmd, RootConstants::new(parameter, data))
             }
             ReplayOpRef::SetVaTableRootConstants { .. } => Err(GpuError::InvalidHandle),
-            ReplayOpRef::SetRootDescriptor(desc) | ReplayOpRef::SetMutatingRootDescriptor(desc) => {
-                host.set_root_descriptor(cmd, desc)
+            ReplayOpRef::SetRootDescriptor { desc, guest_va }
+            | ReplayOpRef::SetMutatingRootDescriptor { desc, guest_va } => {
+                if guest_va != 0 {
+                    Err(GpuError::InvalidHandle)
+                } else {
+                    host.set_root_descriptor(cmd, desc)
+                }
             }
             ReplayOpRef::SetDescriptorTable { parameter, ranges } => {
                 host.set_descriptor_table(cmd, DescriptorTable::new(parameter, ranges))
@@ -1063,9 +1094,11 @@ impl ReplayLog {
                 parameter,
                 shadow_safe,
             },
-            ReplayOpRef::SetRootDescriptor(desc) => StoredReplayOp::SetRootDescriptor(desc),
-            ReplayOpRef::SetMutatingRootDescriptor(desc) => {
-                StoredReplayOp::SetMutatingRootDescriptor(desc)
+            ReplayOpRef::SetRootDescriptor { desc, guest_va } => {
+                StoredReplayOp::SetRootDescriptor { desc, guest_va }
+            }
+            ReplayOpRef::SetMutatingRootDescriptor { desc, guest_va } => {
+                StoredReplayOp::SetMutatingRootDescriptor { desc, guest_va }
             }
             ReplayOpRef::SetDescriptorTable { parameter, ranges } => {
                 let range = push_slice(&mut self.arena.descriptor_ranges, ranges, &mut self.allocs);
@@ -1495,10 +1528,14 @@ impl ReplayOp {
                 parameter: *parameter,
                 shadow_safe: *shadow_safe,
             },
-            ReplayOp::SetRootDescriptor(desc) => ReplayOpRef::SetRootDescriptor(*desc),
-            ReplayOp::SetMutatingRootDescriptor(desc) => {
-                ReplayOpRef::SetMutatingRootDescriptor(*desc)
-            }
+            ReplayOp::SetRootDescriptor(desc) => ReplayOpRef::SetRootDescriptor {
+                desc: *desc,
+                guest_va: 0,
+            },
+            ReplayOp::SetMutatingRootDescriptor(desc) => ReplayOpRef::SetMutatingRootDescriptor {
+                desc: *desc,
+                guest_va: 0,
+            },
             ReplayOp::SetDescriptorTable { parameter, ranges } => ReplayOpRef::SetDescriptorTable {
                 parameter: *parameter,
                 ranges,

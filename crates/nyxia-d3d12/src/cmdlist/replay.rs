@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use gantry_host_api::command::{CommandListKind, RootConstants};
+use gantry_host_api::command::{CommandListKind, RootConstants, RootDescriptor};
 use gantry_host_api::{BufferId, CommandListId, GpuError, GpuResult, HostGpu};
 
 #[cfg(test)]
@@ -13,6 +13,7 @@ use super::rt_replay;
 use super::shadow_arena::{
     self, PromoteMode, RangeClassification, ShadowArenaOwner, ShadowResolveError,
 };
+use super::uma::BufferAddressRegistry;
 use super::va_table::{GpuVaTableOwner, VaTableUpload};
 
 /// RAII guard holding a pinned [`crate::resource::DeviceTimeline`] recording epoch across
@@ -409,6 +410,41 @@ fn resolve_indirect_args_for_replay(
     Ok((eff_arg, eff_cnt))
 }
 
+/// Re-resolve a guest-VA-backed root descriptor against live [`BufferAddressRegistry`] state
+/// during command-list replay (`#1349`).
+///
+/// - `guest_va == 0` marks a passthrough descriptor (null root page or untranslated host address)
+///   and replays unchanged.
+/// - Non-zero `guest_va` must still resolve to a live buffer in `buffer_addrs`; otherwise replay
+///   fails closed with [`GpuError::InvalidHandle`] so a freed device BDA never reaches the host.
+fn resolve_root_descriptor_for_replay(
+    host: &dyn HostGpu,
+    buffer_addrs: Option<&BufferAddressRegistry>,
+    desc: RootDescriptor,
+    guest_va: u64,
+) -> GpuResult<RootDescriptor> {
+    const ROOT_DESC_MIN_SPAN: u64 = 256;
+    if guest_va == 0 {
+        return Ok(desc);
+    }
+    let Some(registry) = buffer_addrs else {
+        return Err(GpuError::InvalidHandle);
+    };
+    let (_, whole_placed) = registry.placed_remaining(guest_va);
+    let min_span = whole_placed.map_or(ROOT_DESC_MIN_SPAN, |r| r.max(1));
+    let resolved = registry
+        .resolve_host_address_covering_with_rebar_provenance(host, guest_va, min_span)
+        .or_else(|| registry.resolve_host_address_with_rebar_provenance(host, guest_va));
+    let Some((_buf_id, host_addr, rem, _is_uma_slab, _is_rebar_coherent)) = resolved else {
+        return Err(GpuError::InvalidHandle);
+    };
+    Ok(RootDescriptor {
+        parameter: desc.parameter,
+        address: host_addr,
+        size: desc.size.min(rem),
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn replay_ops_with_boundary_and_va(
@@ -436,11 +472,12 @@ pub(super) fn replay_ops_with_boundary_and_va(
         shadow_mode,
         anchors_enabled,
         None,
+        None,
     )
 }
 
 /// Replay `ops` onto `id` with optional boundary injection, VA-table re-sync, shadow redirection,
-/// and RT dispatch timestamps.
+/// guest-VA root-descriptor re-resolution, and RT dispatch timestamps.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn replay_ops_timed(
     host: &dyn HostGpu,
@@ -454,6 +491,7 @@ pub(super) fn replay_ops_timed(
     shadow_mode: bool,
     anchors_enabled: bool,
     mut rt_timer: Option<rt_replay::ReplayRtTimer<'_>>,
+    buffer_addrs: Option<&BufferAddressRegistry>,
 ) -> GpuResult<()> {
     host.begin_command_list(id)?;
     let active_sa = shadow_mode
@@ -738,8 +776,11 @@ pub(super) fn replay_ops_timed(
                     op.replay(host, id)?;
                 }
             }
-            ReplayOpRef::SetMutatingRootDescriptor(desc) if let Some(sa) = active_sa => {
-                if let Some((slab_id, slab_off, entry)) = sa.find_by_slab_bda(desc.address) {
+            ReplayOpRef::SetMutatingRootDescriptor { desc, guest_va } => {
+                let desc = resolve_root_descriptor_for_replay(host, buffer_addrs, desc, guest_va)?;
+                if let Some(sa) = active_sa
+                    && let Some((slab_id, slab_off, entry)) = sa.find_by_slab_bda(desc.address)
+                {
                     let end = slab_off.saturating_add(desc.size);
                     let mut class = entry.classify_range(slab_off, end);
                     if !in_pass && !indirect_chunks.is_empty() {
@@ -782,7 +823,7 @@ pub(super) fn replay_ops_timed(
                             Ok((shadow_bda, _, _)) => {
                                 host.set_root_descriptor(
                                     id,
-                                    gantry_host_api::command::RootDescriptor {
+                                    RootDescriptor {
                                         parameter: desc.parameter,
                                         address: shadow_bda,
                                         size: desc.size,
@@ -797,24 +838,27 @@ pub(super) fn replay_ops_timed(
                     } else {
                         // Unpromoted / Mixed while `in_pass == true` (or raced invalidation):
                         // NEVER bind uninitialized `S_shadow` VRAM (`#1072`).
-                        op.replay(host, id)?;
+                        host.set_root_descriptor(id, desc)?;
                     }
                 } else {
-                    op.replay(host, id)?;
+                    host.set_root_descriptor(id, desc)?;
                 }
             }
-            ReplayOpRef::SetRootDescriptor(desc) if let Some(sa) = active_sa => {
-                if let Some((slab_id, slab_off, entry)) = sa.find_by_slab_bda(desc.address) {
+            ReplayOpRef::SetRootDescriptor { desc, guest_va } => {
+                let desc = resolve_root_descriptor_for_replay(host, buffer_addrs, desc, guest_va)?;
+                if let Some(sa) = active_sa
+                    && let Some((slab_id, slab_off, entry)) = sa.find_by_slab_bda(desc.address)
+                {
                     let end = slab_off.saturating_add(desc.size);
                     let class = entry.classify_range(slab_off, end);
                     match class {
-                        RangeClassification::AllGuest => op.replay(host, id)?,
+                        RangeClassification::AllGuest => host.set_root_descriptor(id, desc)?,
                         RangeClassification::AllShadow => {
                             match entry.resolve_range(slab_off, desc.size) {
                                 Ok((shadow_bda, _, _)) => {
                                     host.set_root_descriptor(
                                         id,
-                                        gantry_host_api::command::RootDescriptor {
+                                        RootDescriptor {
                                             parameter: desc.parameter,
                                             address: shadow_bda,
                                             size: desc.size,
@@ -858,7 +902,7 @@ pub(super) fn replay_ops_timed(
                                         Ok((shadow_bda, _, _)) => {
                                             host.set_root_descriptor(
                                                 id,
-                                                gantry_host_api::command::RootDescriptor {
+                                                RootDescriptor {
                                                     parameter: desc.parameter,
                                                     address: shadow_bda,
                                                     size: desc.size,
@@ -871,17 +915,17 @@ pub(super) fn replay_ops_timed(
                                         Err(_) => return Err(GpuError::InvalidHandle),
                                     }
                                 } else {
-                                    op.replay(host, id)?;
+                                    host.set_root_descriptor(id, desc)?;
                                 }
                             } else {
                                 // `in_pass == true`: NEVER bind `shadow_bda` over unpromoted
                                 // `Guest` gaps (`#1072`).
-                                op.replay(host, id)?;
+                                host.set_root_descriptor(id, desc)?;
                             }
                         }
                     }
                 } else {
-                    op.replay(host, id)?;
+                    host.set_root_descriptor(id, desc)?;
                 }
             }
             ReplayOpRef::DispatchIndirect(address) if !in_pass && let Some(sa) = active_sa => {
