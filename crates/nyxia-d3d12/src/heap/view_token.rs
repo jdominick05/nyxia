@@ -40,7 +40,7 @@ use crate::cmdlist::BufferAddressRegistry;
 
 /// Low 16 bits of word 0 of a view's token. A table token's word 0 is
 /// [`XBOX_DESC_TOKEN_MAGIC`], whose low bits differ.
-const TAG: u64 = 0x4E56;
+pub(super) const TAG: u64 = 0x4E56;
 const TAG_BITS: u32 = 16;
 const _: () = assert!(XBOX_DESC_TOKEN_MAGIC & 0xFFFF != TAG);
 const HASH_KEY: u64 = 0xD1B5_4A32_D192_ED03;

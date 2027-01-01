@@ -125,6 +125,35 @@ impl GuestMemoryPinner for KernelGuestMemoryPinner {
             .pin_virtual_range_writable(addr, size)
             .map(|pin| Box::new(KernelGuestMemoryPin(pin)) as Box<dyn GuestMemoryPin>)
     }
+
+    fn query_and_pin_readable_runs(
+        &self,
+        range_start: usize,
+        range_end: usize,
+        align_base: usize,
+        align_step: usize,
+        max_steps: usize,
+    ) -> Option<Vec<nyxia_d3d12::exports::PinnedReadableRun>> {
+        Some(
+            self.kernel
+                .query_and_pin_readable_runs(
+                    range_start,
+                    range_end,
+                    align_base,
+                    align_step,
+                    max_steps,
+                )
+                .into_iter()
+                .map(|(addr, len, pin)| {
+                    (
+                        addr,
+                        len,
+                        Box::new(KernelGuestMemoryPin(pin)) as Box<dyn GuestMemoryPin>,
+                    )
+                })
+                .collect(),
+        )
+    }
 }
 
 /// Adapt `KernelContext`'s tracked guest virtual-memory pinning to the `nyxia-d3d12` pinner

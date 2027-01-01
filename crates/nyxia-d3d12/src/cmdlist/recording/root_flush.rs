@@ -277,6 +277,9 @@ impl Recording {
         if self.graphics_pso.is_none() {
             return Err("no_graphics_pipeline");
         }
+        if self.graphics_root.uses_directly_indexed_heap() {
+            self.uses_directly_indexed_heap = true;
+        }
         let active_shadow = if shadow_mode { shadow_arena } else { None };
         let shadow_gen = active_shadow.map_or(0, |sa| sa.generation());
         let shadow_changed =
@@ -362,6 +365,9 @@ impl Recording {
     ) -> Result<(), &'static str> {
         if self.compute_pso.is_none() {
             return Err("no_compute_pipeline");
+        }
+        if self.compute_root.uses_directly_indexed_heap() {
+            self.uses_directly_indexed_heap = true;
         }
         let active_shadow = if shadow_mode { shadow_arena } else { None };
         if let Some(sa) = active_shadow.filter(|sa| sa.has_any()) {

@@ -13,9 +13,10 @@ use std::time::Instant;
 use crate::frame_cost;
 use crate::resource::UploadPreparePool;
 
+use super::encoding::XBOX_DESC_TOKEN_MAGIC;
 use super::registry::{ChangedTokenCandidate, ClearedTokenCandidate, DescriptorRegistry};
 use super::synced_words;
-use super::view_token::is_token_word;
+use super::view_token::{TAG, is_token_word};
 
 /// Slots the filter folds into one check.
 pub(super) const BLOCK_SLOTS: usize = 64;
@@ -36,6 +37,8 @@ const MAX_SCAN_THREADS: usize = 4;
 const _: () = assert!(BLOCK_SLOTS % UNROLL_SLOTS == 0);
 const _: () = assert!((CHUNK_SLOTS as usize) % BLOCK_SLOTS == 0);
 const _: () = assert!(PARALLEL_MIN_SLOTS == 4 * CHUNK_SLOTS);
+const _: () = assert!(BLOCK_SLOTS == 64);
+const _: () = assert!(std::mem::size_of::<AtomicU64>() == std::mem::size_of::<u64>());
 
 /// Pool thread cap for a host with `processors` logical processors: half the logical processors,
 /// clamped to `1..=MAX_SCAN_THREADS` (4), leaving at least half the machine for the title's own
@@ -94,14 +97,21 @@ fn slot_diff(cell: &[AtomicU64; 4], prev: &AtomicU64) -> u64 {
     (w1 & mask) ^ prev
 }
 
-/// Branchless 4-slot-at-a-time scan of a full [`BLOCK_SLOTS`]-slot block.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline]
+fn has_avx2() -> bool {
+    static HAS_AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS_AVX2.get_or_init(|| std::is_x86_feature_detected!("avx2"))
+}
+
+/// Branchless 4-slot-at-a-time scan of a full [`BLOCK_SLOTS`]-slot block (scalar fallback).
 ///
 /// # Safety
 ///
 /// `slots` must cover `BLOCK_SLOTS` readable, 8-byte-aligned `[AtomicU64; 4]` slots for the
 /// duration of this call.
 #[inline]
-unsafe fn block_differs_full(
+unsafe fn block_differs_full_scalar(
     slots: *const [AtomicU64; 4],
     words: &[AtomicU64; BLOCK_SLOTS],
 ) -> bool {
@@ -120,6 +130,99 @@ unsafe fn block_differs_full(
         }
     }
     (d0 | d1 | d2 | d3) != 0
+}
+
+/// AVX2 branchless 4-slot-at-a-time scan of a full [`BLOCK_SLOTS`]-slot block.
+///
+/// Bit-for-bit equivalent to [`block_differs_full_scalar`]: for each slot computes
+/// `((w1 & mask) ^ prev)` where `mask` is `u64::MAX` when `w0 == XBOX_DESC_TOKEN_MAGIC` or
+/// `(w0 & 0xFFFF) == TAG`, and `0` otherwise, OR-accumulating across all 64 slots.
+///
+/// # Memory Ordering (x86-64 TSO / `SyncedWords`)
+///
+/// For each 4-slot group, `v_prev` (the `last_synced` words) is loaded strictly before the
+/// corresponding `(w0, w1)` slot loads, separated by `compiler_fence(Ordering::Acquire)`.
+/// On x86/x86-64 TSO, loads are never reordered past earlier loads, and each naturally
+/// 8-byte-aligned 64-bit element load is hardware-atomic with respect to concurrent 64-bit
+/// stores. Thus every slot read observes memory no older than its paired `last_synced` load,
+/// matching the acquire-before-slot contract of `SyncedWords`.
+///
+/// # Safety
+///
+/// - The caller must verify AVX2 CPU support (`is_x86_feature_detected!("avx2")`).
+/// - `slots` must cover `BLOCK_SLOTS` readable, 8-byte-aligned `[AtomicU64; 4]` slots for the
+///   duration of this call.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn block_differs_full_avx2(
+    slots: *const [AtomicU64; 4],
+    words: &[AtomicU64; BLOCK_SLOTS],
+) -> bool {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    // SAFETY: Caller verified AVX2 support and that `slots` covers `BLOCK_SLOTS` readable,
+    // 8-byte-aligned `[AtomicU64; 4]` entries (`words` is a live `[AtomicU64; 64]` slice).
+    // `_mm256_loadu_si256` and `_mm_loadu_si128` handle arbitrary alignment (including
+    // 8-byte-aligned non-16/32-byte-aligned pointers).
+    unsafe {
+        let v_xbox_magic = _mm256_set1_epi64x(XBOX_DESC_TOKEN_MAGIC as i64);
+        let v_low16_mask = _mm256_set1_epi64x(0xFFFF);
+        let v_view_tag = _mm256_set1_epi64x(TAG as i64);
+        let mut acc = _mm256_setzero_si256();
+
+        let words_ptr = words.as_ptr();
+        let mut offset = 0usize;
+        while offset < BLOCK_SLOTS {
+            // Load `last_synced` BEFORE slot words (see `SyncedWords` ordering proof above).
+            let v_prev = _mm256_loadu_si256(words_ptr.add(offset).cast::<__m256i>());
+            std::sync::atomic::compiler_fence(Ordering::Acquire);
+
+            let s0 = _mm_loadu_si128(slots.add(offset).cast::<__m128i>());
+            let s1 = _mm_loadu_si128(slots.add(offset + 1).cast::<__m128i>());
+            let s2 = _mm_loadu_si128(slots.add(offset + 2).cast::<__m128i>());
+            let s3 = _mm_loadu_si128(slots.add(offset + 3).cast::<__m128i>());
+
+            // Pair slots into [s0.w0, s0.w1, s2.w0, s2.w1] and [s1.w0, s1.w1, s3.w0, s3.w1],
+            // then unpack within each 128-bit lane to get [w0_0..w0_3] and [w1_0..w1_3].
+            let p02 = _mm256_inserti128_si256(_mm256_castsi128_si256(s0), s2, 1);
+            let p13 = _mm256_inserti128_si256(_mm256_castsi128_si256(s1), s3, 1);
+            let v_w0 = _mm256_unpacklo_epi64(p02, p13);
+            let v_w1 = _mm256_unpackhi_epi64(p02, p13);
+
+            let is_magic = _mm256_cmpeq_epi64(v_w0, v_xbox_magic);
+            let is_view = _mm256_cmpeq_epi64(_mm256_and_si256(v_w0, v_low16_mask), v_view_tag);
+            let mask = _mm256_or_si256(is_magic, is_view);
+            let diff = _mm256_xor_si256(_mm256_and_si256(v_w1, mask), v_prev);
+            acc = _mm256_or_si256(acc, diff);
+
+            offset += UNROLL_SLOTS;
+        }
+        _mm256_testz_si256(acc, acc) == 0
+    }
+}
+
+/// Branchless 4-slot-at-a-time scan of a full [`BLOCK_SLOTS`]-slot block, dispatching to AVX2
+/// when supported at runtime.
+///
+/// # Safety
+///
+/// `slots` must cover `BLOCK_SLOTS` readable, 8-byte-aligned `[AtomicU64; 4]` slots for the
+/// duration of this call.
+#[inline]
+unsafe fn block_differs_full(
+    slots: *const [AtomicU64; 4],
+    words: &[AtomicU64; BLOCK_SLOTS],
+) -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if has_avx2() {
+        // SAFETY: `has_avx2()` verified AVX2 support; caller guarantees `slots` validity.
+        return unsafe { block_differs_full_avx2(slots, words) };
+    }
+    // SAFETY: Caller guarantees `slots` validity.
+    unsafe { block_differs_full_scalar(slots, words) }
 }
 
 /// Branchless scan of a partial trailing block (`words.len() < BLOCK_SLOTS`).
@@ -1206,5 +1309,116 @@ mod tests {
             4,
             "enabled parallel scan must query thread cycles for each chunk"
         );
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn avx2_block_differs_full_matches_scalar_exhaustively() {
+        if !has_avx2() {
+            return;
+        }
+        let check = |slots: *const [AtomicU64; 4], prev: &[AtomicU64; BLOCK_SLOTS], label: &str| {
+            // SAFETY: Test provides `BLOCK_SLOTS` readable, 8-byte-aligned slots.
+            let scalar = unsafe { block_differs_full_scalar(slots, prev) };
+            // SAFETY: `has_avx2()` checked above; `slots` is valid for `BLOCK_SLOTS`.
+            let avx2 = unsafe { block_differs_full_avx2(slots, prev) };
+            assert_eq!(avx2, scalar, "mismatch on {label}");
+            scalar
+        };
+
+        // Empty block.
+        let empty = zeroed(BLOCK_SLOTS);
+        let zero_prev: [AtomicU64; BLOCK_SLOTS] = std::array::from_fn(|_| AtomicU64::new(0));
+        assert!(!check(empty.as_ptr(), &zero_prev, "all zero"));
+
+        // Every single slot position 0..64 across token magic, view token tag (with non-zero
+        // upper bits), near-miss non-token words, and prev = 0 / match / differ / retired.
+        let view_w0_cases = [TAG, 0xDEAD_BEEF_1234_0000 | TAG, (u64::MAX << 16) | TAG];
+        let near_miss_w0_cases = [
+            0u64,
+            XBOX_DESC_TOKEN_MAGIC ^ 1,
+            XBOX_DESC_TOKEN_MAGIC ^ (1 << 63),
+            XBOX_DESC_TOKEN_MAGIC & !0xFFFF,
+            TAG + 1,
+            TAG - 1,
+            0xDEAD_BEEF_0000_4E55,
+            0x4E56_0000_0000_0000,
+            u64::MAX,
+        ];
+        for at in 0..BLOCK_SLOTS {
+            let slots = zeroed(BLOCK_SLOTS);
+            let prev: [AtomicU64; BLOCK_SLOTS] = std::array::from_fn(|_| AtomicU64::new(0));
+            let w1 = 0x1234_5678_9ABC_DEF0u64 ^ (at as u64).wrapping_mul(0x9E37);
+
+            // Standard Xbox token magic.
+            write(&slots, at, [XBOX_DESC_TOKEN_MAGIC, w1, 0, 0]);
+            prev[at].store(0, Ordering::Relaxed);
+            assert!(check(slots.as_ptr(), &prev, &format!("magic new at {at}")));
+            prev[at].store(w1, Ordering::Relaxed);
+            assert!(!check(slots.as_ptr(), &prev, &format!("magic eq at {at}")));
+            prev[at].store(w1 ^ 1, Ordering::Relaxed);
+            assert!(check(slots.as_ptr(), &prev, &format!("magic diff at {at}")));
+            prev[at].store(RETIRED_LAST_SYNCED_SENTINEL, Ordering::Relaxed);
+            assert!(check(slots.as_ptr(), &prev, &format!("magic ret at {at}")));
+
+            // View token tag with arbitrary upper bits.
+            for &vw0 in &view_w0_cases {
+                write(&slots, at, [vw0, w1, 0, 0]);
+                prev[at].store(0, Ordering::Relaxed);
+                assert!(check(slots.as_ptr(), &prev, &format!("view new at {at}")));
+                prev[at].store(w1, Ordering::Relaxed);
+                assert!(!check(slots.as_ptr(), &prev, &format!("view eq at {at}")));
+                prev[at].store(w1 ^ (1 << 63), Ordering::Relaxed);
+                assert!(check(slots.as_ptr(), &prev, &format!("view diff at {at}")));
+                prev[at].store(RETIRED_LAST_SYNCED_SENTINEL, Ordering::Relaxed);
+                assert!(check(slots.as_ptr(), &prev, &format!("view ret at {at}")));
+            }
+
+            // Near-miss non-token words: must ignore w1 and only compare prev against 0.
+            for &nw0 in &near_miss_w0_cases {
+                write(&slots, at, [nw0, w1, 0, 0]);
+                prev[at].store(0, Ordering::Relaxed);
+                assert!(!check(slots.as_ptr(), &prev, &format!("miss0 at {at}")));
+                prev[at].store(w1, Ordering::Relaxed);
+                assert!(check(slots.as_ptr(), &prev, &format!("miss_prev at {at}")));
+                prev[at].store(RETIRED_LAST_SYNCED_SENTINEL, Ordering::Relaxed);
+                assert!(check(slots.as_ptr(), &prev, &format!("miss_ret at {at}")));
+            }
+        }
+
+        // Unaligned (8-byte-aligned, non-16/32-byte-aligned) base pointer + randomized stress.
+        let raw: Vec<AtomicU64> = (0..1 + 4 * BLOCK_SLOTS)
+            .map(|_| AtomicU64::new(0))
+            .collect();
+        // SAFETY: `raw` holds `1 + 4 * BLOCK_SLOTS` elements, so offset 1 covers `BLOCK_SLOTS`
+        // contiguous, 8-byte-aligned `[AtomicU64; 4]` slots.
+        let misaligned = unsafe { raw.as_ptr().add(1).cast::<[AtomicU64; 4]>() };
+        let mut seed = 0x517C_C1B7_2722_0A95u64;
+        let mut saw_true = false;
+        let mut saw_false = false;
+        for round in 0..500 {
+            let prev: [AtomicU64; BLOCK_SLOTS] = std::array::from_fn(|_| AtomicU64::new(0));
+            let force_match = round % 2 == 0;
+            for at in 0..BLOCK_SLOTS {
+                let (words, id, kept) = random_slot_words(&mut seed);
+                let word_base = 1 + at * 4;
+                for k in [3, 2, 1] {
+                    raw[word_base + k].store(words[k], Ordering::Relaxed);
+                }
+                raw[word_base].store(words[0], Ordering::Release);
+                let p = if force_match {
+                    if is_token_word(words[0]) { words[1] } else { 0 }
+                } else {
+                    random_prev_word(&mut seed, id, kept)
+                };
+                prev[at].store(p, Ordering::Relaxed);
+            }
+            if check(misaligned, &prev, &format!("stress round {round}")) {
+                saw_true = true;
+            } else {
+                saw_false = true;
+            }
+        }
+        assert!(saw_true && saw_false, "stress must exercise both outcomes");
     }
 }

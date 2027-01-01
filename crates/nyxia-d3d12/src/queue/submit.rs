@@ -288,14 +288,66 @@ fn is_shadow_arena_list(ptr: *mut c_void) -> bool {
     })
 }
 
-/// Whether one of `lists` can read a descriptor heap that the title fills in memory.
-fn reads_descriptor_heaps(obj: &ID3D12CommandQueue, lists: &[*mut c_void]) -> bool {
+/// Whether one of `lists` can read arbitrary slots of a shader-visible descriptor heap
+/// (directly-indexed root signature / PSO, or unknown root-signature metadata on a draw/dispatch).
+fn needs_full_descriptor_heap_scan(obj: &ID3D12CommandQueue, lists: &[*mut c_void]) -> bool {
     obj.state.device_origin == DeviceOrigin::Xbox
         && lists.iter().any(|&ptr| {
             // SAFETY: As in `is_shadow_arena_list`.
             unsafe { ID3D12GraphicsCommandList::from_raw(ptr) }
-                .is_some_and(|cl| cl.state.uses_descriptor_heaps())
+                .is_some_and(|cl| cl.state.uses_directly_indexed_heap())
         })
+}
+
+/// Whether one of `lists` can read a descriptor heap that the title fills in memory (either via
+/// direct heap indexing or via bound descriptor tables).
+fn reads_descriptor_heaps(obj: &ID3D12CommandQueue, lists: &[*mut c_void]) -> bool {
+    obj.state.device_origin == DeviceOrigin::Xbox
+        && lists.iter().any(|&ptr| {
+            // SAFETY: As in `is_shadow_arena_list`.
+            unsafe { ID3D12GraphicsCommandList::from_raw(ptr) }.is_some_and(|cl| {
+                cl.state.uses_directly_indexed_heap() || cl.state.has_bound_table_ranges()
+            })
+        })
+}
+
+/// Mirror descriptor heaps needed by `lists`: run a full shader-visible heap scan only when at
+/// least one list can directly index a heap; otherwise sync only the bound table ranges.
+fn sync_submission_descriptor_heaps(
+    obj: &ID3D12CommandQueue,
+    lists: &[&ID3D12GraphicsCommandList],
+    synced_heaps: &mut Option<std::collections::HashSet<usize>>,
+) {
+    frame_cost::add_descriptor_submission();
+    let needs_full = lists.iter().any(|cl| cl.state.uses_directly_indexed_heap());
+    let needs_tables = lists.iter().any(|cl| cl.state.has_bound_table_ranges());
+    if needs_full || needs_tables {
+        let covered = if needs_full {
+            synced_heaps.take().unwrap_or_else(|| {
+                obj.state
+                    .descriptors
+                    .sync_all_shader_visible_heaps(&*obj.state.host)
+            })
+        } else {
+            std::collections::HashSet::new()
+        };
+        for cl in lists {
+            for (heap, start_slot, count) in cl.state.snapshot_bound_table_ranges() {
+                if covered.contains(&(Arc::as_ptr(&heap) as usize)) {
+                    continue;
+                }
+                obj.state.descriptors.sync_heap_range(
+                    &*obj.state.host,
+                    &heap,
+                    start_slot,
+                    count,
+                    "table",
+                );
+            }
+        }
+    } else {
+        frame_cost::add_descriptor_heapless_submission();
+    }
 }
 
 /// Mark `obj`'s queue timeline reaper and shared device timeline as failed after `DeviceLost`.
@@ -460,7 +512,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
     } else {
         None
     };
-    let (flushed, mut synced_heaps) = if !shadows && reads_descriptor_heaps(obj, slice) {
+    let (flushed, mut synced_heaps) = if !shadows && needs_full_descriptor_heap_scan(obj, slice) {
         let sync = || {
             let _cost = frame_cost::scope(Category::Descriptors);
             let descriptors = &obj.state.descriptors;
@@ -670,33 +722,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
         // error here destroys only materialized replay handles; `Direct` lists remain unmutated.
         if obj.state.device_origin == DeviceOrigin::Xbox {
             let descriptor_cost = frame_cost::scope(Category::Descriptors);
-            frame_cost::add_descriptor_submission();
-            if validated_sync_lists
-                .iter()
-                .any(|cl| cl.state.uses_descriptor_heaps())
-            {
-                let covered = synced_heaps.take().unwrap_or_else(|| {
-                    obj.state
-                        .descriptors
-                        .sync_all_shader_visible_heaps(&*obj.state.host)
-                });
-                for cl in &validated_sync_lists {
-                    for (heap, start_slot, count) in cl.state.snapshot_bound_table_ranges() {
-                        if covered.contains(&(Arc::as_ptr(&heap) as usize)) {
-                            continue;
-                        }
-                        obj.state.descriptors.sync_heap_range(
-                            &*obj.state.host,
-                            &heap,
-                            start_slot,
-                            count,
-                            "table",
-                        );
-                    }
-                }
-            } else {
-                frame_cost::add_descriptor_heapless_submission();
-            }
+            sync_submission_descriptor_heaps(obj, &validated_sync_lists, &mut synced_heaps);
             drop(descriptor_cost);
         }
         let batch_shadow_arena = obj
@@ -1118,34 +1144,9 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
     if !ids.is_empty() {
         let descriptor_cost = frame_cost::scope(Category::Descriptors);
         if obj.state.device_origin == DeviceOrigin::Xbox {
-            frame_cost::add_descriptor_submission();
-            // A list that set no descriptor heap cannot read a descriptor, and the next
-            // submission that can still finds every slot written since the last scan.
-            if validated_lists
-                .iter()
-                .any(|cl| cl.state.uses_descriptor_heaps())
-            {
-                let covered = synced_heaps.take().unwrap_or_else(|| {
-                    let descriptors = &obj.state.descriptors;
-                    descriptors.sync_all_shader_visible_heaps(&*obj.state.host)
-                });
-                for cl in &validated_lists {
-                    for (heap, start_slot, count) in cl.state.snapshot_bound_table_ranges() {
-                        if covered.contains(&(Arc::as_ptr(&heap) as usize)) {
-                            continue;
-                        }
-                        obj.state.descriptors.sync_heap_range(
-                            &*obj.state.host,
-                            &heap,
-                            start_slot,
-                            count,
-                            "table",
-                        );
-                    }
-                }
-            } else {
-                frame_cost::add_descriptor_heapless_submission();
-            }
+            // A list with neither direct heap indexing nor bound tables cannot read a descriptor,
+            // and the next submission that can still finds every slot written since the last scan.
+            sync_submission_descriptor_heaps(obj, &validated_lists, &mut synced_heaps);
         }
         // Submit-safe descriptor-table and bindless `CBV_SRV_UAV` heap reconciliation (`#1084`):
         // - Zero-cost fast path when no `ShadowArena` is active and no referenced heap holds

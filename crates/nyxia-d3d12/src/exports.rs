@@ -93,6 +93,10 @@ pub type GuestLogicalExtentQueryCallback =
 /// guest virtual-memory range from being freed, decommitted, or made unreadable while live.
 pub trait GuestMemoryPin: Send + Sync {}
 
+/// One committed, CPU-readable sub-run `(addr, byte_len, pin)` returned by
+/// [`GuestMemoryPinner::query_and_pin_readable_runs`].
+pub type PinnedReadableRun = (usize, usize, Box<dyn GuestMemoryPin>);
+
 /// Host/HLE callback that pins a committed, CPU-readable (or CPU-writable) guest virtual-memory
 /// range before zero-copy `import_host_buffer` calls or deferred bottom-of-pipe writes.
 pub trait GuestMemoryPinner: Send + Sync {
@@ -110,6 +114,23 @@ pub trait GuestMemoryPinner: Send + Sync {
     /// Pin `[addr .. addr + size)` if it is completely covered by committed, CPU-writable guest
     /// pages, keeping it alive and writable until the returned guard is dropped.
     fn pin_writable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+        None
+    }
+
+    /// Single-lock fast path returning all committed, CPU-readable sub-runs intersecting
+    /// `[range_start, range_end)` aligned inward to `align_step` relative to `align_base`,
+    /// each paired with a live [`GuestMemoryPin`] covering `(sub_addr, sub_bytes)`.
+    ///
+    /// Returns `None` when this pinner does not implement batched query-and-pin, in which case
+    /// callers fall back to per-region query + [`Self::pin_readable`] calls.
+    fn query_and_pin_readable_runs(
+        &self,
+        _range_start: usize,
+        _range_end: usize,
+        _align_base: usize,
+        _align_step: usize,
+        _max_steps: usize,
+    ) -> Option<Vec<PinnedReadableRun>> {
         None
     }
 }

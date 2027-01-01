@@ -1426,6 +1426,27 @@ impl DescriptorRegistry {
         let range_len = range_end - range_start;
         let mut readable_runs: Vec<ReadableSlotRun> = Vec::new();
         if let Some(ref query) = query {
+            if let Some(ref pinner) = pinner
+                && let Some(batched) = pinner.query_and_pin_readable_runs(
+                    range_start,
+                    range_end,
+                    base,
+                    DESCRIPTOR_HANDLE_INCREMENT,
+                    MAX_PLACED_SCAN_STEPS,
+                )
+            {
+                for (sub_addr, sub_bytes, pin) in batched {
+                    if sub_addr < base || sub_bytes == 0 {
+                        continue;
+                    }
+                    let sub_slot = ((sub_addr - base) / DESCRIPTOR_HANDLE_INCREMENT) as u32;
+                    let sub_count = (sub_bytes / DESCRIPTOR_HANDLE_INCREMENT) as u32;
+                    if sub_count > 0 {
+                        readable_runs.push((sub_addr, sub_slot, sub_count, Some(pin)));
+                    }
+                }
+                return readable_runs;
+            }
             let mut cursor = range_start;
             let mut steps = 0usize;
             while cursor < range_end && steps < MAX_PLACED_SCAN_STEPS {
@@ -3022,5 +3043,127 @@ impl DeferredTextureViewReaper {
         } else {
             self.mark_quiesce_failed();
         }
+    }
+}
+
+#[cfg(test)]
+mod readable_placed_runs_tests {
+    use super::*;
+    use crate::exports::{GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation};
+    use std::sync::atomic::AtomicUsize;
+
+    struct DummyPin(Arc<AtomicUsize>);
+
+    impl GuestMemoryPin for DummyPin {}
+
+    impl Drop for DummyPin {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    struct FallbackPinner {
+        pin_calls: Arc<AtomicUsize>,
+        dropped: Arc<AtomicUsize>,
+    }
+
+    impl GuestMemoryPinner for FallbackPinner {
+        fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            self.pin_calls.fetch_add(1, Ordering::Relaxed);
+            Some(Box::new(DummyPin(Arc::clone(&self.dropped))))
+        }
+    }
+
+    struct BatchedPinner {
+        batched_calls: Arc<AtomicUsize>,
+        pin_calls: Arc<AtomicUsize>,
+        dropped: Arc<AtomicUsize>,
+        runs: Vec<(usize, usize)>,
+    }
+
+    impl GuestMemoryPinner for BatchedPinner {
+        fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            self.pin_calls.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+
+        fn query_and_pin_readable_runs(
+            &self,
+            _range_start: usize,
+            _range_end: usize,
+            _align_base: usize,
+            _align_step: usize,
+            _max_steps: usize,
+        ) -> Option<Vec<crate::exports::PinnedReadableRun>> {
+            self.batched_calls.fetch_add(1, Ordering::Relaxed);
+            Some(
+                self.runs
+                    .iter()
+                    .map(|&(addr, len)| {
+                        (
+                            addr,
+                            len,
+                            Box::new(DummyPin(Arc::clone(&self.dropped)))
+                                as Box<dyn GuestMemoryPin>,
+                        )
+                    })
+                    .collect(),
+            )
+        }
+    }
+
+    #[test]
+    fn readable_placed_runs_uses_single_lock_fast_path_and_keeps_fallback() {
+        let base = 0x1_0000usize;
+        let query_calls = Arc::new(AtomicUsize::new(0));
+        let query_calls_cb = Arc::clone(&query_calls);
+        let reg = DescriptorRegistry::new();
+        *reg.placed_range_query.write().unwrap() = Some(Arc::new(move |addr| {
+            query_calls_cb.fetch_add(1, Ordering::Relaxed);
+            (addr == base).then_some(GuestVirtualAllocation {
+                allocation_base: base,
+                allocation_size: 8192,
+                region_base: base,
+                region_size: 8192,
+                committed: true,
+                protection: 0x04, // PAGE_READWRITE
+                is_physical: false,
+            })
+        }));
+
+        // Batched fast path: skips per-region `query` and `pin_readable`, drops pins cleanly.
+        let batched_calls = Arc::new(AtomicUsize::new(0));
+        let pin_calls = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        *reg.memory_pinner.write().unwrap() = Some(Arc::new(BatchedPinner {
+            batched_calls: Arc::clone(&batched_calls),
+            pin_calls: Arc::clone(&pin_calls),
+            dropped: Arc::clone(&dropped),
+            runs: vec![(base + 64, 128), (base + 4096, 64)],
+        }));
+        let runs = reg.readable_placed_runs(base, base, base + 8192, 0);
+        assert_eq!(batched_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(query_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(pin_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(runs.len(), 2);
+        assert_eq!((runs[0].0, runs[0].1, runs[0].2), (base + 64, 2, 4));
+        assert_eq!((runs[1].0, runs[1].1, runs[1].2), (base + 4096, 128, 2));
+        drop(runs);
+        assert_eq!(dropped.load(Ordering::Relaxed), 2);
+
+        // Fallback path when pinner returns `None`.
+        let fb_pins = Arc::new(AtomicUsize::new(0));
+        let fb_dropped = Arc::new(AtomicUsize::new(0));
+        *reg.memory_pinner.write().unwrap() = Some(Arc::new(FallbackPinner {
+            pin_calls: Arc::clone(&fb_pins),
+            dropped: Arc::clone(&fb_dropped),
+        }));
+        let runs = reg.readable_placed_runs(base, base, base + 8192, 0);
+        assert_eq!(query_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(fb_pins.load(Ordering::Relaxed), 1);
+        assert_eq!(runs.len(), 1);
+        assert_eq!((runs[0].0, runs[0].1, runs[0].2), (base, 0, 256));
+        drop(runs);
+        assert_eq!(fb_dropped.load(Ordering::Relaxed), 1);
     }
 }

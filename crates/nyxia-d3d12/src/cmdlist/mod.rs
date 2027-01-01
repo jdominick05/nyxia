@@ -1159,12 +1159,31 @@ impl CommandListState {
         let _ = rec.ensure_segment_kind(&*self.host, CommandListKind::Graphics);
     }
 
-    /// Whether anything in the recorded work can read a shader-visible descriptor heap.
-    pub(crate) fn uses_descriptor_heaps(&self) -> bool {
+    /// Whether any draw or dispatch on this command list can directly index a shader-visible
+    /// descriptor heap (or ran without known root-signature metadata).
+    pub(crate) fn uses_directly_indexed_heap(&self) -> bool {
         self.recording
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .uses_descriptor_heaps
+            .uses_directly_indexed_heap
+    }
+
+    /// Whether this command list recorded any shader-visible descriptor table ranges.
+    pub(crate) fn has_bound_table_ranges(&self) -> bool {
+        !self
+            .recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .bound_table_ranges
+            .is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_uses_directly_indexed_heap_for_test(&self, val: bool) {
+        self.recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .uses_directly_indexed_heap = val;
     }
 
     /// Whether the recorded work binds a VA table, through which it can reach any address.

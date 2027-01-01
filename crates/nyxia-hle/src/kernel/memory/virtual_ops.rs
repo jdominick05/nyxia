@@ -695,6 +695,109 @@ impl KernelContext {
         self.pin_virtual_range_inner(addr, size, false, false)
     }
 
+    /// Query and pin all non-placeholder, committed, CPU-readable sub-runs intersecting
+    /// `[range_start, range_end)` aligned inward to `align_step` relative to `align_base` under
+    /// a single `virtual_memory` read lock, coalescing contiguous readable runs so fewer pins are
+    /// inserted.
+    ///
+    /// Stops at the first unmapped address or after `max_steps` region steps, matching per-region
+    /// `query_virtual_allocation` + `pin_virtual_range` traversal without repeated lock
+    /// acquisitions or per-page re-walks.
+    #[must_use]
+    pub fn query_and_pin_readable_runs(
+        &self,
+        range_start: usize,
+        range_end: usize,
+        align_base: usize,
+        align_step: usize,
+        max_steps: usize,
+    ) -> Vec<(usize, usize, VirtualRangePin)> {
+        if range_start < align_base || range_end <= range_start || align_step == 0 || max_steps == 0
+        {
+            return Vec::new();
+        }
+        let guard = self
+            .virtual_memory
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        let mut pending: Option<(usize, usize)> = None;
+        let flush_pending =
+            |pending: &mut Option<(usize, usize)>,
+             out: &mut Vec<(usize, usize, VirtualRangePin)>| {
+                let Some((raw_start, raw_end)) = pending.take() else {
+                    return;
+                };
+                let (Some(rel_start), Some(rel_end)) = (
+                    raw_start.checked_sub(align_base),
+                    raw_end.checked_sub(align_base),
+                ) else {
+                    return;
+                };
+                let Some(aligned_rel_start) =
+                    rel_start.div_ceil(align_step).checked_mul(align_step)
+                else {
+                    return;
+                };
+                let aligned_rel_end = (rel_end / align_step) * align_step;
+                if aligned_rel_start >= aligned_rel_end {
+                    return;
+                }
+                let (Some(sub_addr), Some(sub_end)) = (
+                    align_base.checked_add(aligned_rel_start),
+                    align_base.checked_add(aligned_rel_end),
+                ) else {
+                    return;
+                };
+                let Some(start) = NonZeroUsize::new(sub_addr) else {
+                    return;
+                };
+                let pin = guard.pins.insert(start, sub_end, false, false);
+                out.push((sub_addr, sub_end - sub_addr, pin));
+            };
+
+        let mut cursor = range_start;
+        let mut steps = 0usize;
+        while cursor < range_end && steps < max_steps {
+            steps += 1;
+            let Some(alloc) = guard.find_containing(cursor, 1) else {
+                break;
+            };
+            let alloc_base = alloc.region.base();
+            let page_idx = (cursor - alloc_base) / alloc.page_size;
+            let (start_idx, end_idx, state) = alloc.run_at(page_idx);
+            let region_base = alloc_base + start_idx * alloc.page_size;
+            let region_size = (end_idx - start_idx) * alloc.page_size;
+            if region_size == 0 {
+                break;
+            }
+            let Some(region_end) = region_base.checked_add(region_size) else {
+                break;
+            };
+            if cursor < region_base || region_end <= cursor {
+                break;
+            }
+            let sub_end = region_end.min(range_end);
+            if !alloc.is_placeholder
+                && state.committed
+                && is_readable_win32_protection(state.protection)
+            {
+                match &mut pending {
+                    Some((_, end)) if *end == cursor => *end = sub_end,
+                    _ => {
+                        flush_pending(&mut pending, &mut out);
+                        pending = Some((cursor, sub_end));
+                    }
+                }
+            } else {
+                flush_pending(&mut pending, &mut out);
+            }
+            cursor = sub_end;
+        }
+        flush_pending(&mut pending, &mut out);
+        out
+    }
+
     /// [`Self::pin_virtual_range`] for a pin held as long as a zero-copy import of the range.
     ///
     /// Pinning behaves identically; only the rejected-free counters tell the two apart.
@@ -1337,4 +1440,84 @@ enum FreeAttemptErr {
         start: usize,
         end: usize,
     },
+}
+
+#[cfg(test)]
+mod query_and_pin_tests {
+    use crate::kernel::{
+        KernelContext, MEM_COMMIT, MEM_DECOMMIT, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY,
+        PAGE_READWRITE,
+    };
+
+    #[test]
+    fn query_and_pin_readable_runs_coalesces_respects_gaps_and_blocks_free() {
+        let dir =
+            std::env::temp_dir().join(format!("nyxia-query-and-pin-runs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let vfs = std::sync::Arc::new(nyxia_vfs::LooseDirVfs::open(&dir).expect("open temp vfs"));
+        let ctx = KernelContext::new(
+            vfs,
+            nyxia_os::default_memory().into(),
+            nyxia_os::default_clock().into(),
+        );
+        let page = ctx.memory.page_size();
+        let total = page * 6;
+        let base = ctx.virtual_alloc(0, total, MEM_RESERVE, PAGE_NOACCESS);
+        assert_ne!(base, 0);
+
+        // Layout: [RW][RO][NOACCESS][RW][UNCOMMITTED][RW]
+        assert_ne!(ctx.virtual_alloc(base, page, MEM_COMMIT, PAGE_READWRITE), 0);
+        assert_ne!(
+            ctx.virtual_alloc(base + page, page, MEM_COMMIT, PAGE_READONLY),
+            0
+        );
+        assert_ne!(
+            ctx.virtual_alloc(base + 2 * page, page, MEM_COMMIT, PAGE_NOACCESS),
+            0
+        );
+        assert_ne!(
+            ctx.virtual_alloc(base + 3 * page, page, MEM_COMMIT, PAGE_READWRITE),
+            0
+        );
+        assert_ne!(
+            ctx.virtual_alloc(base + 5 * page, page, MEM_COMMIT, PAGE_READWRITE),
+            0
+        );
+
+        let before_pins = ctx.virtual_pins_taken();
+        let runs = ctx.query_and_pin_readable_runs(base, base + total, base, 32, 64);
+        assert_eq!(runs.len(), 3, "adjacent RW+RO must coalesce into one pin");
+        assert_eq!(ctx.virtual_pins_taken() - before_pins, 3);
+        assert_eq!((runs[0].0, runs[0].1), (base, 2 * page));
+        assert_eq!((runs[1].0, runs[1].1), (base + 3 * page, page));
+        assert_eq!((runs[2].0, runs[2].1), (base + 5 * page, page));
+
+        // Active pins must block revoking readability and decommit.
+        assert!(ctx.virtual_protect(base, page, PAGE_NOACCESS).is_err());
+        assert!(!ctx.virtual_free(base + 3 * page, page, MEM_DECOMMIT));
+
+        // `max_steps` stops early cleanly.
+        let limited = ctx.query_and_pin_readable_runs(base, base + total, base, 32, 2);
+        assert_eq!(limited.len(), 1);
+        assert_eq!((limited[0].0, limited[0].1), (base, 2 * page));
+        drop(limited);
+
+        // Inward alignment relative to `align_base` and `align_step`.
+        let aligned = ctx.query_and_pin_readable_runs(base + 1, base + 65, base, 32, 64);
+        assert_eq!(aligned.len(), 1);
+        assert_eq!((aligned[0].0, aligned[0].1), (base + 32, 32));
+        drop(aligned);
+
+        // Unmapped address past the end stops traversal cleanly.
+        let past_end =
+            ctx.query_and_pin_readable_runs(base + 5 * page, base + 12 * page, base, 32, 64);
+        assert_eq!(past_end.len(), 1);
+        assert_eq!((past_end[0].0, past_end[0].1), (base + 5 * page, page));
+        drop(past_end);
+
+        // Dropping the pins restores normal protect/decommit.
+        drop(runs);
+        assert!(ctx.virtual_protect(base, page, PAGE_NOACCESS).is_ok());
+        assert!(ctx.virtual_free(base + 3 * page, page, MEM_DECOMMIT));
+    }
 }

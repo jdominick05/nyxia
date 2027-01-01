@@ -930,7 +930,7 @@ fn recording_draw_diag_info_snapshots_bound_state() {
         retained_graphics_pipelines: Vec::new(),
         retained_mesh_pipelines: Vec::new(),
         retained_descriptor_heaps: Vec::new(),
-        uses_descriptor_heaps: false,
+        uses_directly_indexed_heap: false,
         retained_root_signatures: Vec::new(),
         viewports: Vec::new(),
         scissors: Vec::new(),
@@ -11487,4 +11487,75 @@ fn xbox_rectlist_host_rejection_fails_closed_without_triangle_fallback() {
         unavail.reason,
         crate::trace::classify_host_pipeline_error(&GpuError::Unsupported("rect list"))
     );
+}
+
+#[test]
+fn phase_root_uses_directly_indexed_heap_and_reset_clears_flag() {
+    use crate::cmdlist::recording::PhaseRootState;
+    use crate::root_sig::RootParamMeta;
+
+    let mut phase = PhaseRootState::default();
+    // Neither bound root signature nor PSO metadata: fail safe.
+    assert!(phase.uses_directly_indexed_heap());
+
+    // Bound empty or table-only root signature: not directly indexed.
+    phase.bound = true;
+    assert!(!phase.uses_directly_indexed_heap());
+    phase.params = vec![
+        RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 4,
+        },
+        RootParamMeta::Table {
+            shader_register: 0,
+            register_space: 0,
+            ranges: vec![gantry_host_api::pipeline::TableRange::new(
+                gantry_host_api::descriptor::DescriptorKind::ShaderResourceView,
+                4,
+            )],
+        },
+    ];
+    assert!(!phase.uses_directly_indexed_heap());
+
+    // Direct heap roots in either `params` or `pso_params` must trigger full scan.
+    phase.params.push(RootParamMeta::ResourceHeap);
+    assert!(phase.uses_directly_indexed_heap());
+    phase.params.pop();
+    phase.params.push(RootParamMeta::SamplerHeap);
+    assert!(phase.uses_directly_indexed_heap());
+    phase.params.pop();
+    assert!(!phase.uses_directly_indexed_heap());
+    phase.pso_params = Some(Arc::new(vec![RootParamMeta::ResourceHeap]));
+    assert!(phase.uses_directly_indexed_heap());
+    phase.pso_params = Some(Arc::new(vec![RootParamMeta::SamplerHeap]));
+    assert!(phase.uses_directly_indexed_heap());
+    phase.pso_params = Some(Arc::new(vec![]));
+    assert!(!phase.uses_directly_indexed_heap());
+    phase.bound = false;
+    // Known empty PSO metadata still overrides unbound root sig.
+    assert!(!phase.uses_directly_indexed_heap());
+
+    // `Reset` clears `uses_directly_indexed_heap`.
+    let host: Arc<dyn HostGpu> = Arc::new(ReplayTestHost::new());
+    let alloc =
+        crate::allocator::new_command_allocator(crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT);
+    let cl = new_command_list(
+        host,
+        Arc::new(DescriptorRegistry::new()),
+        Arc::new(BufferAddressRegistry::default()),
+        crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .unwrap();
+    cl.state.set_uses_directly_indexed_heap_for_test(true);
+    assert!(cl.state.uses_directly_indexed_heap());
+    unsafe {
+        assert_eq!(((*cl.vtbl).close)(cl.as_void_ptr()), S_OK);
+        assert_eq!(
+            ((*cl.vtbl).reset)(cl.as_void_ptr(), alloc.as_void_ptr(), std::ptr::null_mut()),
+            S_OK
+        );
+    }
+    assert!(!cl.state.uses_directly_indexed_heap());
 }

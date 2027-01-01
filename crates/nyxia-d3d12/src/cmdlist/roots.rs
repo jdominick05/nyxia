@@ -30,14 +30,6 @@ pub(super) unsafe extern "win64" fn cmd_set_descriptor_heaps(
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
         return;
     };
-    // Set for a call that is refused below too: it only costs that list's submission a sync.
-    if num_heaps != 0 {
-        obj.state
-            .recording
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .uses_descriptor_heaps = true;
-    }
     if !obj.state.host.features().descriptor_heap_roots {
         crate::trace::trace_cmdlist_set_descriptor_heaps(num_heaps, 0);
         return;
@@ -345,7 +337,6 @@ pub(super) fn record_root_table(
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    rec.uses_descriptor_heaps = true;
     let phase = if is_compute {
         &mut rec.compute_root
     } else {
@@ -398,8 +389,8 @@ pub(super) fn record_root_table(
             .any(|(h, s, c)| Arc::ptr_eq(h, &heap) && *s == range.first && *c == range.count)
     {
         // Defer descriptor mirroring to `ExecuteCommandLists` (`sync_all_shader_visible_heaps`
-        // plus `snapshot_bound_table_ranges` fallback before `ShadowArena` reconciliation and
-        // `HostGpu::submit`).
+        // for directly-indexed lists, or `snapshot_bound_table_ranges` only for non-bindless
+        // table-only lists, before `ShadowArena` reconciliation and `HostGpu::submit`).
         rec.bound_table_ranges
             .push((Arc::clone(&heap), range.first, range.count));
     }
