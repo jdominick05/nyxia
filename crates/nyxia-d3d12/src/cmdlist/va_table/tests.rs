@@ -1958,3 +1958,78 @@ fn pin_releaser_clears_stale_sparse_aliases_so_new_direct_buffer_wins() {
         VaLookupResult::Miss { .. }
     ));
 }
+
+#[test]
+fn apply_page_mapping_ops_unmap_clears_aliases_whose_backing_overlaps_dest() {
+    const PAGE: u64 = 64 * 1024;
+    let host = VaTestHost::new(256 * 1024 * 1024, true);
+    let reg = BufferAddressRegistry::default();
+
+    let pool = host.alloc_virtual(3 * PAGE, 0x7000_0000);
+    reg.insert_uma_slab(0x1_0000_0000, 3 * PAGE, pool);
+
+    // Alias dest [0x2_0000_0000 .. +3P) -> backing pool [0x1_0000_0000 .. +3P).
+    reg.apply_page_mapping_ops(&[XboxPageMappingOp::Map {
+        dest_va: 0x2_0000_0000,
+        backing_va: 0x1_0000_0000,
+        byte_len: 3 * PAGE,
+    }]);
+    assert_eq!(reg.active_sparse_alias_count(), 1);
+
+    // Unmap the middle backing page (0x1_0001_0000..+1P): MUST split/remove the alias pointing at
+    // it while preserving pages 0 and 2 (matching `BackingAliasTable::clear_range` in HLE).
+    reg.apply_page_mapping_ops(&[XboxPageMappingOp::Unmap {
+        dest_va: 0x1_0001_0000,
+        byte_len: PAGE,
+    }]);
+    assert_eq!(reg.active_sparse_alias_count(), 2);
+
+    let snap = build_va_table_snapshot(&reg, &host, 1);
+    assert!(matches!(
+        snap.lookup_guest_va(0x2_0000_0040, 4),
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == 0x7000_0040 && (flags & VA_ENTRY_FLAG_SPARSE_ALIAS != 0)
+    ));
+    assert!(matches!(
+        snap.lookup_guest_va(0x2_0001_0040, 4),
+        VaLookupResult::Miss { .. }
+    ));
+    assert!(matches!(
+        snap.lookup_guest_va(0x2_0002_0040, 4),
+        VaLookupResult::Hit { host_bda, flags, .. }
+            if host_bda == 0x7002_0040 && (flags & VA_ENTRY_FLAG_SPARSE_ALIAS != 0)
+    ));
+}
+
+#[test]
+fn sparse_alias_clearer_clears_aliases_bumps_generation_and_expires_on_drop() {
+    const PAGE: u64 = 64 * 1024;
+    let host = Arc::new(VaTestHost::new(256 * 1024 * 1024, true));
+    let reg = Arc::new(BufferAddressRegistry::default());
+    let uma = Arc::new(crate::cmdlist::uma::UmaAutoImporter::new(
+        host.clone(),
+        Arc::clone(&reg),
+        None,
+        None,
+        true,
+    ));
+    let weak_clearer = uma.weak_sparse_alias_clearer();
+
+    let backing = host.alloc_virtual(PAGE, 0x7300_0000);
+    reg.insert_uma_slab(0x1_0000_0000, PAGE, backing);
+    reg.apply_page_mapping_ops(&[XboxPageMappingOp::Map {
+        dest_va: 0x2_0000_0000,
+        backing_va: 0x1_0000_0000,
+        byte_len: PAGE,
+    }]);
+    let gen_before = reg.mutation_generation();
+
+    let clearer = weak_clearer.upgrade().expect("live clearer");
+    clearer(&[(0x1_0000_0000, 0x1_0001_0000)]);
+    assert_eq!(reg.active_sparse_alias_count(), 0);
+    assert!(reg.mutation_generation() > gen_before);
+    drop(clearer);
+
+    drop(uma);
+    assert!(weak_clearer.upgrade().is_none());
+}

@@ -17,7 +17,7 @@ use std::sync::atomic::{Ordering, fence};
 use std::sync::{Arc, PoisonError};
 
 use super::*;
-use crate::exports::{PinReleaser, WeakPinReleaser};
+use crate::exports::{PinReleaser, SparseAliasClearer, WeakPinReleaser, WeakSparseAliasClearer};
 
 impl UmaAutoImporter {
     /// Evict every cached `MEM_PHYSICAL` [`ImportedUmaSlab`] AND every registered live
@@ -326,5 +326,31 @@ impl UmaAutoImporter {
             .pin_releaser
             .get_or_insert_with(|| self.pin_releaser());
         Arc::downgrade(releaser)
+    }
+
+    /// Lightweight callback clearing `sparse_aliases` overlapping the cleared guest VA ranges
+    /// without evicting UMA slabs or waiting on GPU work. Does not keep the importer alive.
+    pub(crate) fn sparse_alias_clearer(self: &Arc<Self>) -> SparseAliasClearer {
+        let importer = Arc::downgrade(self);
+        Arc::new(move |ranges| {
+            if let Some(importer) = importer.upgrade() {
+                importer
+                    .buffer_addrs
+                    .clear_sparse_aliases_for_ranges(ranges);
+            }
+        })
+    }
+
+    /// Weak reference to this importer's retained sparse-alias clearer, sharing the lifetime of
+    /// `self.imported_regions` without introducing a reference cycle.
+    pub(crate) fn weak_sparse_alias_clearer(self: &Arc<Self>) -> WeakSparseAliasClearer {
+        let mut state = self
+            .imported_regions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let clearer = state
+            .sparse_alias_clearer
+            .get_or_insert_with(|| self.sparse_alias_clearer());
+        Arc::downgrade(clearer)
     }
 }

@@ -680,6 +680,7 @@ impl BufferAddressRegistry {
                     }
                     if let Some(end) = dest_va.checked_add(byte_len) {
                         erase_sparse_alias_range(&mut aliases, dest_va, end);
+                        erase_sparse_alias_backing_range(&mut aliases, dest_va, end);
                     }
                     unmap_ops = unmap_ops.saturating_add(1);
                     remapped_pages = remapped_pages.saturating_add(byte_len.div_ceil(PAGE_SIZE));
@@ -1744,6 +1745,7 @@ pub(super) struct UmaImporterState {
     /// `UpdatePageMappingsX` later remaps their reservation while the `ID3D12Resource` is live.
     pub(super) evictable_placed_imports: Vec<Weak<Mutex<Option<ExternalHostImportBacking>>>>,
     pub(super) pin_releaser: Option<crate::exports::PinReleaser>,
+    pub(super) sparse_alias_clearer: Option<crate::exports::SparseAliasClearer>,
     pub(super) fallback_buffers: Vec<OverlapFallbackBuffer>,
     pub(super) overlap_fallback_bytes: u64,
     pub(super) overlap_fallback_count: usize,
