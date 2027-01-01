@@ -57,7 +57,7 @@ pub(crate) use recent_set::RecentSet;
 pub(crate) use registry::new_test_heap_entry;
 pub use registry::{DeferredTextureViewReaper, DescriptorRegistry, ResolvedCpuDescriptor};
 pub(crate) use registry::{
-    RegistryInsertError, descriptor_buffer_bda, descriptor_texture_view_id,
+    RebindOutcome, RegistryInsertError, descriptor_buffer_bda, descriptor_texture_view_id,
     null_descriptor_for_heap,
 };
 #[allow(unused_imports)]

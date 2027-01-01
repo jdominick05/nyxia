@@ -618,6 +618,16 @@ impl InlineTextureResidencyTelemetry {
         );
     }
 
+    /// Record replacement texture views whose deferred destruction completed after timeline wait.
+    pub fn record_view_retired_destroyed(&self, count: u64) {
+        if count == 0 {
+            return;
+        }
+        for block in [self, &GLOBAL_INLINE_TEXTURE_TELEMETRY] {
+            block.views_purged_count.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
     pub fn record_evicted(&self, estimated_bytes: u64, purged_views: u64) {
         atomic_sub_saturating(&self.live_count, 1);
         atomic_sub_saturating(&self.live_estimated_bytes, estimated_bytes);
