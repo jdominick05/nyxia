@@ -55,6 +55,10 @@ struct DestroyTrackingHost {
     bytes_per_texture: AtomicU64,
     /// Free space reported inside the host's own blocks.
     free_in_blocks: AtomicU64,
+    /// Baseline live image views added to the host's live created-minus-destroyed view count.
+    base_live_image_views: AtomicU64,
+    /// Live image views created minus destroyed on this mock host.
+    live_image_views: AtomicU64,
     features: Features,
 }
 
@@ -81,6 +85,8 @@ impl DestroyTrackingHost {
             budget: AtomicU64::new(0),
             bytes_per_texture: AtomicU64::new(0),
             free_in_blocks: AtomicU64::new(0),
+            base_live_image_views: AtomicU64::new(0),
+            live_image_views: AtomicU64::new(0),
             features: {
                 let mut features = *MockHost::new().features();
                 features.placed_resources = true;
@@ -202,6 +208,10 @@ impl HostGpu for DestroyTrackingHost {
     fn memory_stats(&self) -> Option<HostMemoryStats> {
         let mut stats = HostMemoryStats::default();
         stats.device.block_bytes = self.free_in_blocks.load(Relaxed);
+        stats.live_image_views = self
+            .base_live_image_views
+            .load(Relaxed)
+            .saturating_add(self.live_image_views.load(Relaxed));
         Some(stats)
     }
 
@@ -225,6 +235,7 @@ impl HostGpu for DestroyTrackingHost {
     fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
         self.create_view_calls.fetch_add(1, Relaxed);
         let view = self.inner.create_texture_view(desc)?;
+        self.live_image_views.fetch_add(1, Relaxed);
         let hook = self
             .create_view_hook
             .lock()
@@ -241,6 +252,15 @@ impl HostGpu for DestroyTrackingHost {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .push(view);
+        let mut current = self.live_image_views.load(Relaxed);
+        while let Err(actual) = self.live_image_views.compare_exchange_weak(
+            current,
+            current.saturating_sub(1),
+            Relaxed,
+            Relaxed,
+        ) {
+            current = actual;
+        }
         self.inner.destroy_texture_view(view);
     }
 

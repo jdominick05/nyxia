@@ -271,3 +271,109 @@ fn a_refusal_that_a_reclaim_cannot_help_is_tried_twice_and_reported() {
     assert_eq!(f.raw.create_calls.load(Relaxed) - calls, 2);
     assert!(f.raw.destroyed_textures().is_empty());
 }
+
+#[test]
+fn view_slot_pressure_boundary_triggers_only_above_high_water() {
+    let f = fixture();
+    let [first, second, bound] = f.two_idle_one_bound();
+    let live = f.raw.live_image_views.load(Relaxed);
+    // At the high-water mark (40,000), byte overshoot is 0 and no pass starts early.
+    f.raw.base_live_image_views.store(40_000 - live, Relaxed);
+    assert!(!f.submitted());
+    assert!(f.raw.destroyed_textures().is_empty());
+
+    // One view over the mark (40,001) triggers a pressured pass even with zero byte overshoot and
+    // reclaims only the single unbound texture needed to return to 40,000.
+    f.raw.base_live_image_views.store(40_001 - live, Relaxed);
+    // Wait out CHECK_INTERVAL (250 ms) set by the previous check so budget_asks runs again without
+    // making the regular idle timer due.
+    std::thread::sleep(Duration::from_millis(260));
+    assert!(f.submitted(), "view overshoot should trigger early pass");
+    let destroyed = f.raw.destroyed_textures();
+    assert_eq!(destroyed.len(), 1, "1 view above: one texture suffices");
+    assert!(destroyed[0] == first || destroyed[0] == second);
+    assert_ne!(destroyed[0], bound);
+    assert_eq!(
+        f.raw.memory_stats().unwrap().live_image_views,
+        40_000,
+        "reaped view drops live_image_views back to the high-water mark"
+    );
+}
+
+#[test]
+fn view_slot_pressure_preserves_two_pass_safety_invariant() {
+    let f = fixture();
+    let (_tex, _view) = f.bind(0, 0);
+    f.overwrite(0);
+    let live = f.raw.live_image_views.load(Relaxed);
+    f.raw.base_live_image_views.store(40_010 - live, Relaxed);
+
+    // Pass 1 sees the newly unbound texture for the first time and must only start unbound_since.
+    assert!(f.submitted());
+    assert!(f.raw.destroyed_textures().is_empty());
+}
+
+#[test]
+fn view_slot_pressure_never_evicts_bound_or_token_held_textures() {
+    let f = fixture();
+    let (bound, _) = f.bind(0, 0);
+    let (token_held, _) = f.bind(1, 1);
+    let (unbound, unbound_view) = f.bind(2, 2);
+    // Raw-copy texture 1's token into slot 3 before overwriting slot 1.
+    f.copy_slot_token(1, 3);
+    f.overwrite(1);
+    f.overwrite(2);
+    let seen = Instant::now()
+        .checked_sub(Duration::from_secs(2))
+        .expect("uptime");
+    let cache = &f.dev.state.xbox_inline_textures;
+    let tracker = &f.dev.state.upload_tracker;
+    assert_eq!(
+        cache.evict_idle_pass(&*f.host, tracker, seen, IDLE_AGE),
+        Some(0)
+    );
+    let live = f.raw.live_image_views.load(Relaxed);
+    f.raw.base_live_image_views.store(40_010 - live, Relaxed);
+
+    assert!(f.submitted());
+    assert_eq!(f.raw.destroyed_textures(), [unbound]);
+    assert_eq!(f.raw.destroyed_views(), [unbound_view]);
+    assert!(!f.raw.destroyed_textures().contains(&bound));
+    assert!(!f.raw.destroyed_textures().contains(&token_held));
+}
+
+#[test]
+fn pending_retired_views_suppress_over_eviction_and_reap_before_replanning() {
+    let f = fixture();
+    let [first, second, bound] = f.two_idle_one_bound();
+    let live = f.raw.live_image_views.load(Relaxed);
+    f.raw.base_live_image_views.store(40_001 - live, Relaxed);
+
+    let cache = &f.dev.state.xbox_inline_textures;
+    let tracker = &f.dev.state.upload_tracker;
+    // Pin an open recording epoch so the first retired texture stays pending (cannot be reaped).
+    let epoch = f.dev.state.device_timeline.pin_recording_epoch();
+    cache.timed_pass(&*f.host, tracker);
+    assert_eq!(cache.pending_retire_count(), 1);
+    assert_eq!(cache.live_entry_count(), 2);
+    assert!(f.raw.destroyed_textures().is_empty());
+
+    // A second pass while the 1 retired view is still pending must not evict the other unbound
+    // texture because leaving_views == 1 covers overshoot.views == 1.
+    cache.timed_pass(&*f.host, tracker);
+    assert_eq!(cache.pending_retire_count(), 1);
+    assert_eq!(cache.live_entry_count(), 2);
+    assert!(f.raw.destroyed_textures().is_empty());
+
+    // Once the GPU epoch finishes, timed_pass reaps the pending texture first, bringing
+    // live_image_views down to 40,000, so the second unbound texture is never evicted.
+    f.dev.state.device_timeline.release_recording_epoch(epoch);
+    cache.timed_pass(&*f.host, tracker);
+    assert_eq!(cache.pending_retire_count(), 0);
+    assert_eq!(cache.live_entry_count(), 2);
+    let destroyed = f.raw.destroyed_textures();
+    assert_eq!(destroyed.len(), 1);
+    assert!(destroyed[0] == first || destroyed[0] == second);
+    assert_ne!(destroyed[0], bound);
+    assert_eq!(f.raw.memory_stats().unwrap().live_image_views, 40_000);
+}
