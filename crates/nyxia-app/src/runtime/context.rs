@@ -302,10 +302,127 @@ pub(crate) fn install_dstorage_write_notifier(
     DStorageWriteNotifierGuard { generation }
 }
 
+struct OsWatchedBufferMemory {
+    memory: Arc<dyn nyxia_os::HostMemory>,
+    page_watch: Arc<dyn nyxia_os::PageWatch>,
+    region: Option<nyxia_os::VirtualRegion>,
+    handle: Option<nyxia_os::WatchHandle>,
+}
+
+impl nyxia_d3d12::exports::WatchedBufferMemory for OsWatchedBufferMemory {
+    fn base_addr(&self) -> usize {
+        self.region
+            .as_ref()
+            .map_or(0, nyxia_os::VirtualRegion::base)
+    }
+
+    fn capacity(&self) -> usize {
+        self.region
+            .as_ref()
+            .map_or(0, nyxia_os::VirtualRegion::size)
+    }
+
+    fn page_size(&self) -> usize {
+        self.memory.page_size()
+    }
+
+    fn poll_dirty_pages(&self, reset: bool) -> nyxia_d3d12::exports::DirtyPagePoll {
+        let Some(handle) = self.handle.as_ref() else {
+            return nyxia_d3d12::exports::DirtyPagePoll::Overflow;
+        };
+        match self.page_watch.poll_dirty_pages(handle, reset) {
+            Ok(pages) => nyxia_d3d12::exports::DirtyPagePoll::Pages(pages),
+            Err(_) => nyxia_d3d12::exports::DirtyPagePoll::Overflow,
+        }
+    }
+
+    fn reset_dirty_pages(&self) {
+        if let Some(handle) = self.handle.as_ref() {
+            let _ = self.page_watch.reset_dirty_pages(handle);
+        }
+    }
+}
+
+impl Drop for OsWatchedBufferMemory {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = self.page_watch.unregister_watch(handle);
+        }
+        if let Some(region) = self.region.take() {
+            let _ = self.memory.free(region);
+        }
+    }
+}
+
+/// OS write-watch dirty-page tracker shared across both CLI probes and interactive sessions.
+pub(crate) struct OsDirtyPageTracker {
+    memory: Arc<dyn nyxia_os::HostMemory>,
+    page_watch: Arc<dyn nyxia_os::PageWatch>,
+}
+
+impl OsDirtyPageTracker {
+    pub(crate) fn default_platform() -> Arc<Self> {
+        Arc::new(Self {
+            memory: Arc::from(nyxia_os::default_memory()),
+            page_watch: Arc::from(nyxia_os::default_page_watch()),
+        })
+    }
+}
+
+impl nyxia_d3d12::exports::DirtyPageTracker for OsDirtyPageTracker {
+    fn allocate_watched(
+        &self,
+        min_size: usize,
+    ) -> Option<Box<dyn nyxia_d3d12::exports::WatchedBufferMemory>> {
+        if min_size == 0 {
+            return None;
+        }
+        let gran = self
+            .memory
+            .allocation_granularity()
+            .max(nyxia_os::ALLOCATION_GRANULARITY);
+        let rem = min_size % gran;
+        let alloc_size = if rem == 0 {
+            min_size
+        } else {
+            min_size.checked_add(gran - rem)?
+        };
+        let region = self.memory.reserve_watched(alloc_size, 0).ok()?;
+        if self
+            .memory
+            .commit(
+                &region,
+                0,
+                alloc_size,
+                nyxia_os::MemoryProtection::ReadWrite,
+            )
+            .is_err()
+        {
+            let _ = self.memory.free(region);
+            return None;
+        }
+        let Ok(handle) = self.page_watch.register_watch(&region, None) else {
+            let _ = self.memory.free(region);
+            return None;
+        };
+        if self.page_watch.reset_dirty_pages(&handle).is_err() {
+            let _ = self.page_watch.unregister_watch(handle);
+            let _ = self.memory.free(region);
+            return None;
+        }
+        Some(Box::new(OsWatchedBufferMemory {
+            memory: Arc::clone(&self.memory),
+            page_watch: Arc::clone(&self.page_watch),
+            region: Some(region),
+            handle: Some(handle),
+        }))
+    }
+}
+
 /// Build a D3D12 runtime context with the guest virtual-allocation query, the HLE-backed
 /// committed-resource guest allocator, the guest virtual-memory pinner, the Xbox
-/// virtual-memory page mapper, the live backing-VA alias resolver, and the allocation-origin
-/// telemetry query installed.
+/// virtual-memory page mapper, the live backing-VA alias resolver, the allocation-origin
+/// telemetry query, and the OS dirty-page write-watch tracker installed.
 pub(crate) fn build_d3d12_runtime_context(
     host: Arc<dyn HostGpu>,
     frame_sink: Arc<FrameSink>,
@@ -320,6 +437,7 @@ pub(crate) fn build_d3d12_runtime_context(
         .with_xbox_virtual_memory_mapper(kernel_xbox_virtual_memory_mapper(kernel))
         .with_backing_alias_resolver(kernel_backing_alias_resolver(kernel))
         .with_allocation_origin_query(kernel_allocation_origin_query(kernel))
+        .with_dirty_page_tracker(OsDirtyPageTracker::default_platform())
 }
 
 pub(super) struct TempDir(PathBuf);
@@ -1068,4 +1186,106 @@ pub(super) fn try_create_native_presenter(
         }
     }
     Err(last_err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gantry_host_api::mock::MockHost;
+    use gantry_host_api::resource::{
+        BufferDesc, BufferUsage, MemoryClass, ResourceState as GpuResourceState,
+    };
+    use nyxia_d3d12::resource::{ResourceHandle, UploadTracker, new_resource};
+    use nyxia_d3d12::types::{
+        D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_DESC,
+        D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, DXGI_FORMAT_UNKNOWN,
+        DXGI_SAMPLE_DESC,
+    };
+
+    #[test]
+    fn build_d3d12_runtime_context_installs_os_dirty_page_tracker_and_skips_clean_submit() {
+        use nyxia_d3d12::exports::DirtyPagePoll;
+
+        let tmp = TempDir::new("dirty-tracker-ctx").expect("temp dir");
+        let vfs: Arc<dyn nyxia_vfs::TitleVfs> =
+            Arc::new(nyxia_vfs::LooseDirVfs::open(tmp.path()).expect("open vfs"));
+        let mem: Arc<dyn nyxia_os::HostMemory> = Arc::from(nyxia_os::default_memory());
+        let clock: Arc<dyn nyxia_os::HostClock> = Arc::from(nyxia_os::default_clock());
+        let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+        let kernel = Arc::new(KernelContext::new(vfs, mem, clock));
+        let ctx = build_d3d12_runtime_context(
+            Arc::clone(&host),
+            Arc::new(FrameSink::new()),
+            None,
+            &kernel,
+        );
+        let dirty_tracker = ctx
+            .dirty_page_tracker()
+            .expect("build_d3d12_runtime_context must install OsDirtyPageTracker");
+
+        const BUF_SIZE: usize = 64 * 1024;
+        let tracker = UploadTracker::with_dirty_page_tracker(Some(Arc::clone(&dirty_tracker)));
+        let buf_id = host
+            .create_buffer(
+                &BufferDesc::new(
+                    BUF_SIZE as u64,
+                    BufferUsage {
+                        constant: true,
+                        ..BufferUsage::default()
+                    },
+                )
+                .in_memory(MemoryClass::Upload)
+                .starting_in(GpuResourceState::Common),
+            )
+            .expect("create upload buffer");
+        let rd = D3D12_RESOURCE_DESC {
+            dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            alignment: 0,
+            width: BUF_SIZE as u64,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: DXGI_FORMAT_UNKNOWN,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            flags: 0,
+        };
+        let res = new_resource(
+            Arc::clone(&host),
+            ResourceHandle::Buffer(buf_id),
+            rd,
+            D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_UPLOAD),
+            D3D12_HEAP_FLAG_NONE,
+            MemoryClass::Upload,
+            0x1000,
+            &tracker,
+        );
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { ((*res.vtbl).map)(res.as_void_ptr(), 0, std::ptr::null(), &mut ptr) },
+            nyxia_d3d12::com::S_OK
+        );
+        if let Some(mem) = dirty_tracker.allocate_watched(BUF_SIZE) {
+            // Confirm the installed tracker tracks single-page writes and resets cleanly.
+            assert_eq!(mem.poll_dirty_pages(true), DirtyPagePoll::Pages(Vec::new()));
+            let base = mem.base_addr();
+            unsafe {
+                *(base as *mut u8) = 0xAB;
+            }
+            match mem.poll_dirty_pages(true) {
+                DirtyPagePoll::Pages(addrs) => assert_eq!(addrs, vec![base]),
+                DirtyPagePoll::Overflow => panic!("unexpected dirty-page overflow"),
+            }
+            assert_eq!(mem.poll_dirty_pages(true), DirtyPagePoll::Pages(Vec::new()));
+            // Confirm clean submit on the >= 16 KiB Upload shadow buffer succeeds without error
+            // and reports the buffer visited.
+            let before = nyxia_d3d12::trace::snapshot_upload_flush_stats();
+            tracker.flush_all_mapped().expect("clean watched flush");
+            let after = nyxia_d3d12::trace::snapshot_upload_flush_stats();
+            assert!(after.upload_flush_skipped_clean > before.upload_flush_skipped_clean);
+        }
+    }
 }

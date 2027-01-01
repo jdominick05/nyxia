@@ -525,18 +525,20 @@ fn pending_count_limits_apply_even_with_large_byte_budget() {
     assert_eq!(tracker.bucket_counts().pending_hot, 0);
     assert_eq!(tracker.bucket_counts().pending_cold, total);
 
-    // Cold pending submit must obey MAX_COLD_PENDING_TILED_SCANS_PER_SUBMIT (16).
+    // Cold pending submit must obey MAX_COLD_PENDING_TILED_SCANS_PER_SUBMIT (16) on a fresh frame.
+    tracker.advance_test_frame();
     tracker.flush_all_mapped().unwrap();
     assert_eq!(
         tracker.last_walk_stats().pending_cold_visited,
         MAX_COLD_PENDING_TILED_SCANS_PER_SUBMIT
     );
 
-    // Populate the last texture and confirm round-robin reaches and uploads it.
+    // Populate the last texture and confirm round-robin reaches and uploads it across frames.
     guests[total - 1][0..4].copy_from_slice(&[1, 2, 3, 4]);
     let max_rr = total.div_ceil(MAX_COLD_PENDING_TILED_SCANS_PER_SUBMIT) + 2;
     let mut caught = false;
     for _ in 0..max_rr {
+        tracker.advance_test_frame();
         tracker.flush_all_mapped().unwrap();
         if !backings[total - 1].has_pending_unpopulated() {
             caught = true;
@@ -1175,7 +1177,9 @@ fn dead_entries_are_removed_without_full_walk_and_walk_counters_stay_bounded() {
     pending_inline.truncate(120);
     linear_inline.truncate(60);
 
-    // One flush removes all 420 dead entries via O(1) events without walking the remaining buckets.
+    // One flush on the next frame removes all 420 dead entries via O(1) events without walking
+    // the remaining buckets.
+    tracker.advance_test_frame();
     tracker.flush_all_mapped().unwrap();
     let after_drop = tracker.last_walk_stats();
     assert_eq!(after_drop.events_drained, 420);
@@ -1405,9 +1409,8 @@ fn bench_upload_tracker_buckets_frame_walk() {
     );
     assert_eq!(
         last.total_visited(),
-        HOT_MAPPED_BUFFERS
-            + MAX_COLD_GUEST_VA_SYNC_SCANS_PER_SUBMIT
-            + MAX_COLD_PENDING_TILED_SCANS_PER_SUBMIT
+        HOT_MAPPED_BUFFERS,
+        "subsequent submits in the same frame skip already-exhausted cold budgets"
     );
 
     drop((
@@ -1420,4 +1423,171 @@ fn bench_upload_tracker_buckets_frame_walk() {
     ));
     host.destroy_buffer(shared_slab);
     let _ = (&shared_tex_zero, &gvs_zero);
+}
+
+#[test]
+fn cold_and_pending_budgets_are_per_frame_with_force_full_and_dstorage_bypass() {
+    let state = Arc::new(Mutex::new(RecordingState::default()));
+    let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+    let tracker = UploadTracker::with_host_and_dirty_page_tracker(&host, None);
+    tracker.set_pending_budget_bytes(512 * 1024 * 1024);
+
+    // Create 24 large GuestVaSync buffers (> 16), 24 tiled pending textures (> 16), and
+    // 24 linear inline textures (> 16).
+    let buf_count = MAX_COLD_GUEST_VA_SYNC_SCANS_PER_SUBMIT + 8;
+    let mut buf_mems: Vec<Vec<u8>> = (0..buf_count)
+        .map(|i| vec![(i + 1) as u8; GUEST_VA_SYNC_COLD_MIN_BYTES])
+        .collect();
+    let mut buf_resources = Vec::with_capacity(buf_count);
+    let mut buf_ids = Vec::with_capacity(buf_count);
+    for mem in &buf_mems {
+        let query = readable_query_for(mem.as_ptr() as usize, mem.len());
+        let sync = GuestVaSync::with_initial(mem.as_ptr() as usize, mem.len(), query, mem.clone());
+        let (res, id) = make_guest_va_sync_buffer(
+            Arc::clone(&host),
+            &tracker,
+            mem.as_ptr() as u64,
+            mem.len(),
+            sync,
+        );
+        buf_resources.push(res);
+        buf_ids.push(id);
+    }
+
+    let rd_tiled = make_tex_desc(
+        32,
+        32,
+        1,
+        1,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_TEXTURE_LAYOUT_XBOX_SW_4KB_S,
+    );
+    let tiled_layout = compute_xbox_texture_layout(&rd_tiled).unwrap();
+    let pending_count = MAX_COLD_PENDING_TILED_SCANS_PER_SUBMIT + 8;
+    let pending_guests: Vec<Vec<u8>> = (0..pending_count)
+        .map(|_| vec![0u8; tiled_layout.total_size])
+        .collect();
+    let mut pending_backings = Vec::with_capacity(pending_count);
+    for g in &pending_guests {
+        let b = make_inline_backing_with_query(
+            &host,
+            &tracker,
+            g.as_ptr() as usize,
+            rd_tiled,
+            tiled_layout.clone(),
+            readable_query_for(g.as_ptr() as usize, g.len()),
+        );
+        assert_eq!(b.upload_initial_or_mark_pending(&host, true, true), 0);
+        tracker.register_inline_xbox_texture(&host, &b);
+        pending_backings.push(b);
+    }
+
+    let rd_lin = make_tex_desc(
+        8,
+        8,
+        1,
+        1,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_TEXTURE_LAYOUT_XBOX_LINEAR,
+    );
+    let lin_layout = compute_xbox_texture_layout(&rd_lin).unwrap();
+    let lin_count = MAX_COLD_LINEAR_SCANS_PER_SUBMIT + 8;
+    let lin_guests: Vec<Vec<u8>> = (0..lin_count)
+        .map(|_| vec![0x33u8; lin_layout.total_size])
+        .collect();
+    let mut lin_backings = Vec::with_capacity(lin_count);
+    for g in &lin_guests {
+        let b = make_inline_backing_with_query(
+            &host,
+            &tracker,
+            g.as_ptr() as usize,
+            rd_lin,
+            lin_layout.clone(),
+            readable_query_for(g.as_ptr() as usize, g.len()),
+        );
+        assert!(b.upload_initial_or_mark_pending(&host, true, false) > 0);
+        tracker.register_inline_xbox_texture(&host, &b);
+        lin_backings.push(b);
+    }
+
+    // Demote everything to its cold bucket.
+    for _ in 0..(GUEST_VA_SYNC_COLD_STREAK_THRESHOLD + 2) {
+        tracker.advance_test_frame();
+        tracker.flush_all_mapped().unwrap();
+    }
+    let counts = tracker.bucket_counts();
+    assert_eq!(counts.cold_buffers, buf_count);
+    assert_eq!(counts.pending_cold, pending_count);
+    assert_eq!(counts.cold_textures, lin_count);
+
+    // Frame 100: 17 submits in a SINGLE presented frame must respect the per-frame cap once!
+    tracker.set_test_frame(100);
+    let before_f100 = tracker.total_walk_stats();
+    for _ in 0..17 {
+        tracker.flush_all_mapped().unwrap();
+    }
+    let after_f100 = tracker.total_walk_stats();
+    assert_eq!(
+        after_f100.cold_buffers_visited - before_f100.cold_buffers_visited,
+        MAX_COLD_GUEST_VA_SYNC_SCANS_PER_SUBMIT
+    );
+    assert_eq!(
+        after_f100.pending_cold_visited - before_f100.pending_cold_visited,
+        MAX_COLD_PENDING_TILED_SCANS_PER_SUBMIT
+    );
+    assert_eq!(
+        after_f100.cold_textures_visited - before_f100.cold_textures_visited,
+        MAX_COLD_LINEAR_SCANS_PER_SUBMIT
+    );
+
+    // Mutate the last cold buffer and notify via DirectStorage: promotes to hot & flushes
+    // immediately even with ZERO cold budget left in frame 100!
+    state.lock().unwrap().map_calls.clear();
+    let target_idx = buf_count - 1;
+    buf_mems[target_idx][0] ^= 0xFF;
+    tracker.notify_guest_write(buf_mems[target_idx].as_ptr() as u64, 64);
+    tracker.flush_all_mapped().unwrap();
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .map_calls
+            .iter()
+            .any(|&(id, _, _)| id == buf_ids[target_idx]),
+        "DirectStorage notify_guest_write must immediately promote and flush cold buffer"
+    );
+    assert_eq!(
+        buf_resources[target_idx]
+            .state
+            .inner
+            .guest_va_sync
+            .as_ref()
+            .unwrap()
+            .clean_submit_streak(),
+        0
+    );
+
+    // Frame 101: budgets reset cleanly on frame increment.
+    tracker.advance_test_frame();
+    tracker.flush_all_mapped().unwrap();
+    let f101 = tracker.last_walk_stats();
+    assert_eq!(
+        f101.cold_buffers_visited,
+        MAX_COLD_GUEST_VA_SYNC_SCANS_PER_SUBMIT
+    );
+    assert_eq!(
+        f101.pending_cold_visited,
+        MAX_COLD_PENDING_TILED_SCANS_PER_SUBMIT
+    );
+    assert_eq!(f101.cold_textures_visited, MAX_COLD_LINEAR_SCANS_PER_SUBMIT);
+
+    // force_full bypasses all per-frame cold budgets even with 0 remaining in frame 101.
+    tracker.set_force_full_flush(true);
+    tracker.flush_all_mapped().unwrap();
+    let forced = tracker.last_walk_stats();
+    assert_eq!(forced.cold_buffers_visited, buf_count - 1);
+    assert_eq!(forced.pending_cold_visited, pending_count);
+    assert_eq!(forced.cold_textures_visited, lin_count);
+
+    drop((buf_resources, pending_backings, lin_backings));
 }

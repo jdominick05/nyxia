@@ -88,6 +88,33 @@ pub const PARALLEL_TEXTURE_PREPARE_MIN_COUNT: usize = 2;
 /// bounded worker threads (`256 KiB`).
 pub const PARALLEL_TEXTURE_PREPARE_MIN_BYTES: u64 = 256 * 1024;
 
+/// Minimum number of hot upload buffers in a single [`UploadTracker::flush_all_mapped`] pass
+/// before fanning out pure-CPU diff/snapshot work across bounded worker threads.
+pub const PARALLEL_BUFFER_PREPARE_MIN_COUNT: usize = 4;
+
+/// Minimum aggregate hot upload buffer bytes in a single [`UploadTracker::flush_all_mapped`] pass
+/// before fanning out pure-CPU diff/snapshot work across bounded worker threads (`256 KiB`).
+pub const PARALLEL_BUFFER_PREPARE_MIN_BYTES: u64 = 256 * 1024;
+
+/// Compute the bounded worker count for pure-CPU hot upload buffer preparation given the buffer
+/// count, aggregate estimated scan bytes, and host parallelism.
+#[inline]
+pub(crate) fn parallel_buffer_prepare_workers(
+    buffer_count: usize,
+    total_scan_bytes: u64,
+    available_parallelism: usize,
+) -> usize {
+    if buffer_count < PARALLEL_BUFFER_PREPARE_MIN_COUNT
+        || total_scan_bytes < PARALLEL_BUFFER_PREPARE_MIN_BYTES
+    {
+        return 1;
+    }
+    available_parallelism
+        .min(PARALLEL_TEXTURE_PREPARE_MAX_WORKERS)
+        .min(buffer_count)
+        .max(1)
+}
+
 /// Upper bound on worker threads used for parallel Xbox texture preparation.
 pub const PARALLEL_TEXTURE_PREPARE_MAX_WORKERS: usize = 8;
 
@@ -958,6 +985,9 @@ pub(crate) struct GuestVaSync {
     pub(super) size: usize,
     pub(super) query: VirtualAllocationQueryCallback,
     pub(super) last_flushed: Mutex<Option<Vec<u8>>>,
+    /// Monotonic generation bumped whenever `last_flushed` is updated or replaced so parallel
+    /// pure-CPU buffer preparation detects concurrent `Unmap` / direct flushes before committing.
+    generation: AtomicU64,
     clean_submit_streak: AtomicU32,
     /// Optional lifetime pin keeping `[addr .. addr + size)` committed and readable until after
     /// `ResourceInner::drop` destroys the host buffer (or leaked on `wait_idle()` failure).
@@ -987,6 +1017,7 @@ impl GuestVaSync {
             size,
             query,
             last_flushed: Mutex::new(None),
+            generation: AtomicU64::new(0),
             clean_submit_streak: AtomicU32::new(0),
             _pin: None,
             transient_pinner,
@@ -1028,6 +1059,7 @@ impl GuestVaSync {
             size,
             query,
             last_flushed: Mutex::new(last_flushed),
+            generation: AtomicU64::new(0),
             clean_submit_streak: AtomicU32::new(0),
             _pin: None,
             transient_pinner,
@@ -1054,6 +1086,7 @@ impl GuestVaSync {
             size,
             query,
             last_flushed: Mutex::new(last_flushed),
+            generation: AtomicU64::new(0),
             clean_submit_streak: AtomicU32::new(0),
             _pin: Some(pin),
             transient_pinner: None,
@@ -1083,6 +1116,18 @@ impl GuestVaSync {
             Ok(prev) => prev.saturating_add(1),
             Err(cur) => cur,
         }
+    }
+
+    /// Return the monotonic snapshot generation for optimistic parallel diff commits.
+    #[inline]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Advance the monotonic snapshot generation after mutating `last_flushed`.
+    #[inline]
+    pub(crate) fn bump_generation(&self) {
+        self.generation.fetch_add(1, Ordering::Release);
     }
 
     /// Reset the clean-scan streak so the buffer returns to the hot every-submit scan path,
@@ -1224,9 +1269,41 @@ pub struct DStorageNotifyStats {
     pub skipped_writable: u64,
 }
 
+/// Per-presented-frame scan budgets for cold buckets (`ColdBuffers`, `PendingCold`,
+/// `ColdTextures`).
+///
+/// Keyed on `presented_frames()` (matching `upload_watch::Turns`'s `FRAME_BYTES` pattern): the
+/// first submit in any frame (including frame `0`) receives the full budget, and subsequent
+/// submits in the same frame consume the remaining allowance until the frame counter advances.
+///
+/// Lock order: strict leaf lock acquired only while holding `UploadTracker::buckets`.
+#[derive(Debug, Default)]
+struct ColdScanBudget {
+    last_frame: Option<u64>,
+    cold_buffers_remaining: usize,
+    cold_textures_remaining: usize,
+    pending_cold_count_remaining: usize,
+    pending_cold_bytes_remaining: u64,
+    pending_cold_oversized_admitted: bool,
+}
+
+impl ColdScanBudget {
+    fn sync_frame(&mut self, frame: u64, pending_budget_bytes: u64) {
+        if self.last_frame != Some(frame) {
+            self.last_frame = Some(frame);
+            self.cold_buffers_remaining = MAX_COLD_GUEST_VA_SYNC_SCANS_PER_SUBMIT;
+            self.cold_textures_remaining = MAX_COLD_LINEAR_SCANS_PER_SUBMIT;
+            self.pending_cold_count_remaining = MAX_COLD_PENDING_TILED_SCANS_PER_SUBMIT;
+            self.pending_cold_bytes_remaining = pending_budget_bytes;
+            self.pending_cold_oversized_admitted = false;
+        }
+    }
+}
+
 /// Device-wide tracker of live Upload resources for persistent-map flushing on submit.
 pub struct UploadTracker {
     buckets: Mutex<UploadBuckets>,
+    cold_budget: Mutex<ColdScanBudget>,
     wake: Arc<TrackerWakeState>,
     /// Data-only records of the live resource textures (memory ledger).
     pub(crate) resource_textures: Arc<crate::mem_ledger::ResourceTextureLedger>,
@@ -1279,6 +1356,12 @@ pub struct UploadTracker {
     flush_pool: UploadPreparePool,
     #[cfg(test)]
     parallel_prepare_worker_override: AtomicUsize,
+    #[cfg(test)]
+    use_test_frame: AtomicBool,
+    #[cfg(test)]
+    test_frame: AtomicU64,
+    #[cfg(test)]
+    last_subphase_us: Mutex<(u64, u64, u64, u64)>,
 }
 
 impl Default for UploadTracker {
@@ -1293,6 +1376,7 @@ impl UploadTracker {
     pub fn with_dirty_page_tracker(dirty_page_tracker: Option<Arc<dyn DirtyPageTracker>>) -> Self {
         Self {
             buckets: Mutex::new(UploadBuckets::default()),
+            cold_budget: Mutex::new(ColdScanBudget::default()),
             wake: Arc::new(TrackerWakeState::default()),
             staging_reaper: Arc::new(XboxTextureStagingReaper::new_shared(None)),
             submission_window: AtomicU64::new(0),
@@ -1327,6 +1411,12 @@ impl UploadTracker {
             flush_pool: UploadPreparePool::new(2),
             #[cfg(test)]
             parallel_prepare_worker_override: AtomicUsize::new(0),
+            #[cfg(test)]
+            use_test_frame: AtomicBool::new(false),
+            #[cfg(test)]
+            test_frame: AtomicU64::new(0),
+            #[cfg(test)]
+            last_subphase_us: Mutex::new((0, 0, 0, 0)),
         }
     }
 
@@ -1352,6 +1442,7 @@ impl UploadTracker {
     ) -> Self {
         Self {
             buckets: Mutex::new(UploadBuckets::default()),
+            cold_budget: Mutex::new(ColdScanBudget::default()),
             wake: Arc::new(TrackerWakeState::default()),
             staging_reaper: Arc::new(XboxTextureStagingReaper::new_shared(Some(Arc::downgrade(
                 host,
@@ -1388,6 +1479,12 @@ impl UploadTracker {
             flush_pool: UploadPreparePool::new(2),
             #[cfg(test)]
             parallel_prepare_worker_override: AtomicUsize::new(0),
+            #[cfg(test)]
+            use_test_frame: AtomicBool::new(false),
+            #[cfg(test)]
+            test_frame: AtomicU64::new(0),
+            #[cfg(test)]
+            last_subphase_us: Mutex::new((0, 0, 0, 0)),
         }
     }
 
@@ -1584,6 +1681,52 @@ impl UploadTracker {
     pub(crate) fn set_parallel_prepare_worker_override(&self, workers: usize) {
         self.parallel_prepare_worker_override
             .store(workers, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn current_frame(&self) -> u64 {
+        #[cfg(test)]
+        if self.use_test_frame.load(Ordering::Acquire) {
+            return self.test_frame.load(Ordering::Acquire);
+        }
+        presented_frames()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_frame(&self, frame: u64) {
+        self.test_frame.store(frame, Ordering::Release);
+        self.use_test_frame.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_test_frame(&self) -> u64 {
+        if !self.use_test_frame.load(Ordering::Acquire) {
+            self.test_frame.store(0, Ordering::Release);
+            self.use_test_frame.store(true, Ordering::Release);
+        }
+        self.test_frame.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    #[inline]
+    fn available_prepare_parallelism(&self) -> usize {
+        #[cfg(test)]
+        {
+            let override_workers = self
+                .parallel_prepare_worker_override
+                .load(Ordering::Relaxed);
+            if override_workers > 0 {
+                return override_workers;
+            }
+        }
+        std::thread::available_parallelism().map_or(1, |n| n.get())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_subphase_us(&self) -> (u64, u64, u64, u64) {
+        *self
+            .last_subphase_us
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
     }
 
     #[cfg(test)]
@@ -1919,12 +2062,23 @@ impl UploadTracker {
         self.watched.lengths()
     }
 
+    #[inline]
+    fn current_watch_now(&self) -> Instant {
+        let now = Instant::now();
+        #[cfg(test)]
+        if self.use_test_frame.load(Ordering::Acquire) {
+            let frame = self.test_frame.load(Ordering::Acquire);
+            return now + std::time::Duration::from_millis(frame.saturating_mul(16));
+        }
+        now
+    }
+
     /// List the watched textures whose turn finds something new.
     fn take_turns(&self) {
         let _cost = crate::frame_cost::scope(crate::frame_cost::Category::TexturePinScan);
         let mut changed = Vec::new();
         self.watched
-            .pass(Instant::now(), presented_frames(), |weak| {
+            .pass(self.current_watch_now(), self.current_frame(), |weak| {
                 let backing = weak.upgrade()?;
                 if backing.first_upload_queued() || backing.first_upload_running() {
                     return Some((0, false));
@@ -2286,6 +2440,7 @@ impl UploadTracker {
         }
 
         let force_full = self.force_full_flush.load(Ordering::Relaxed);
+        let current_frame = self.current_frame();
         let pending_budget = self.pending_budget_bytes.load(Ordering::Relaxed);
         let mut remaining_pending_budget = pending_budget;
         let mut oversized_admitted = false;
@@ -2325,6 +2480,11 @@ impl UploadTracker {
                 &mut hot_buffers,
                 &mut walk_stats.dead_pruned,
             );
+            let mut cold_budget = (!force_full).then(|| {
+                let mut guard = self.cold_budget.lock().unwrap_or_else(|p| p.into_inner());
+                guard.sync_frame(current_frame, pending_budget);
+                guard
+            });
             if force_full {
                 walk_stats.cold_buffers_visited = buckets.collect_all_buffers(
                     Bucket::ColdBuffers,
@@ -2332,12 +2492,16 @@ impl UploadTracker {
                     &mut walk_stats.dead_pruned,
                 );
             } else {
+                let cb = cold_budget.as_mut().expect("non-force_full budget");
                 walk_stats.cold_buffers_visited = buckets.collect_cold_buffers(
                     Bucket::ColdBuffers,
-                    MAX_COLD_GUEST_VA_SYNC_SCANS_PER_SUBMIT,
+                    cb.cold_buffers_remaining,
                     &mut cold_buffers,
                     &mut walk_stats.dead_pruned,
                 );
+                cb.cold_buffers_remaining = cb
+                    .cold_buffers_remaining
+                    .saturating_sub(walk_stats.cold_buffers_visited);
             }
 
             walk_stats.hot_textures_visited = buckets.collect_all_textures(
@@ -2386,28 +2550,45 @@ impl UploadTracker {
                     &mut deferred_drops,
                     &mut walk_stats.dead_pruned,
                 );
+                let cb = cold_budget.as_mut().expect("non-force_full budget");
+                let mut cold_pending_bytes =
+                    remaining_pending_budget.min(cb.pending_cold_bytes_remaining);
+                let cold_bytes_before = cold_pending_bytes;
+                let mut cold_oversized = oversized_admitted || cb.pending_cold_oversized_admitted;
                 walk_stats.pending_cold_visited = buckets.collect_pending_textures(
                     Bucket::PendingCold,
-                    MAX_COLD_PENDING_TILED_SCANS_PER_SUBMIT,
+                    cb.pending_cold_count_remaining,
                     pending_budget,
-                    &mut remaining_pending_budget,
-                    &mut oversized_admitted,
+                    &mut cold_pending_bytes,
+                    &mut cold_oversized,
                     tracker_host.as_ref(),
                     &mut texture_candidates,
                     &mut texture_handles,
                     &mut deferred_drops,
                     &mut walk_stats.dead_pruned,
                 );
+                let cold_spent = cold_bytes_before.saturating_sub(cold_pending_bytes);
+                cb.pending_cold_count_remaining = cb
+                    .pending_cold_count_remaining
+                    .saturating_sub(walk_stats.pending_cold_visited);
+                cb.pending_cold_bytes_remaining =
+                    cb.pending_cold_bytes_remaining.saturating_sub(cold_spent);
+                cb.pending_cold_oversized_admitted |= cold_oversized && !oversized_admitted;
+
                 walk_stats.cold_textures_visited = buckets.collect_cold_textures(
                     Bucket::ColdTextures,
-                    MAX_COLD_LINEAR_SCANS_PER_SUBMIT,
+                    cb.cold_textures_remaining,
                     tracker_host.as_ref(),
                     &mut texture_candidates,
                     &mut texture_handles,
                     &mut deferred_drops,
                     &mut walk_stats.dead_pruned,
                 );
+                cb.cold_textures_remaining = cb
+                    .cold_textures_remaining
+                    .saturating_sub(walk_stats.cold_textures_visited);
             }
+            drop(cold_budget);
             let empty = hot_buffers.is_empty()
                 && cold_buffers.is_empty()
                 && texture_handles.is_empty()
@@ -2482,25 +2663,87 @@ impl UploadTracker {
         let mut texture_staging_submit_us = 0u64;
         let mut buffer_sync_us = 0u64;
 
-        // Flush non-texture Upload/GuestVaSync buffers sequentially.
+        // Flush non-texture Upload/GuestVaSync buffers. When hot-buffer count and aggregate bytes
+        // cross the parallel threshold, fan out pure-CPU guest-RAM diff/snapshot work across
+        // `self.prepare_pool` (zero host calls on workers) and apply host writes sequentially on
+        // the submitting thread in original order.
         if !hot_buffers.is_empty() {
-            for (_, res) in &hot_buffers {
-                let buf_started = Instant::now();
-                let outcome = res.flush_upload_detailed_for_tracker();
-                let buf_us = u64::try_from(buf_started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                match &outcome {
-                    Ok(o) if o.buffers == 0 && o.skipped_clean > 0 => {
-                        clean_scan_us = clean_scan_us.saturating_add(buf_us);
-                    }
-                    Ok(o) if o.buffers > 0 => {
-                        buffer_sync_us = buffer_sync_us.saturating_add(buf_us);
-                    }
-                    Err(_) => {
-                        buffer_sync_us = buffer_sync_us.saturating_add(buf_us);
-                    }
-                    _ => {}
+            let total_buf_bytes: u64 = hot_buffers.iter().fold(0u64, |acc, (_, res)| {
+                let bytes = res
+                    .guest_va_sync
+                    .as_ref()
+                    .map_or(res.desc.width, |sync| sync.size as u64);
+                acc.saturating_add(bytes)
+            });
+            let buf_workers = parallel_buffer_prepare_workers(
+                hot_buffers.len(),
+                total_buf_bytes,
+                self.available_prepare_parallelism(),
+            );
+            if buf_workers > 1 {
+                let jobs: Vec<Arc<ResourceInner>> =
+                    hot_buffers.iter().map(|(_, res)| Arc::clone(res)).collect();
+                let prep_started = Instant::now();
+                let prepared = self.prepare_pool.execute_batch(
+                    jobs,
+                    buf_workers,
+                    crate::frame_cost::Category::Upload,
+                    |res| res.prepare_buffer_upload_for_tracker(),
+                    |_| super::PreparedBufferUpload::FallbackSequential,
+                );
+                let prep_us = u64::try_from(prep_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                let any_dirty = prepared
+                    .iter()
+                    .any(|p| matches!(p, super::PreparedBufferUpload::GuestVaSync { .. }));
+                let any_clean = prepared
+                    .iter()
+                    .any(|p| matches!(p, super::PreparedBufferUpload::SkippedClean));
+                if any_dirty {
+                    buffer_sync_us = buffer_sync_us.saturating_add(prep_us);
+                } else if any_clean {
+                    clean_scan_us = clean_scan_us.saturating_add(prep_us);
                 }
-                accum.record_outcome(outcome);
+                for ((_, res), item) in hot_buffers.iter().zip(prepared) {
+                    let apply_started = Instant::now();
+                    let is_deferred_seq =
+                        matches!(item, super::PreparedBufferUpload::FallbackSequential);
+                    let outcome = res.apply_prepared_buffer_upload(item);
+                    let apply_us =
+                        u64::try_from(apply_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    match &outcome {
+                        Ok(o) if o.buffers == 0 && o.skipped_clean > 0 && is_deferred_seq => {
+                            clean_scan_us = clean_scan_us.saturating_add(apply_us);
+                        }
+                        Ok(o) if o.buffers > 0 => {
+                            buffer_sync_us = buffer_sync_us.saturating_add(apply_us);
+                        }
+                        Err(_) => {
+                            buffer_sync_us = buffer_sync_us.saturating_add(apply_us);
+                        }
+                        _ => {}
+                    }
+                    accum.record_outcome(outcome);
+                }
+            } else {
+                for (_, res) in &hot_buffers {
+                    let buf_started = Instant::now();
+                    let outcome = res.flush_upload_detailed_for_tracker();
+                    let buf_us =
+                        u64::try_from(buf_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    match &outcome {
+                        Ok(o) if o.buffers == 0 && o.skipped_clean > 0 => {
+                            clean_scan_us = clean_scan_us.saturating_add(buf_us);
+                        }
+                        Ok(o) if o.buffers > 0 => {
+                            buffer_sync_us = buffer_sync_us.saturating_add(buf_us);
+                        }
+                        Err(_) => {
+                            buffer_sync_us = buffer_sync_us.saturating_add(buf_us);
+                        }
+                        _ => {}
+                    }
+                    accum.record_outcome(outcome);
+                }
             }
         }
 
@@ -2542,23 +2785,7 @@ impl UploadTracker {
                 };
                 acc.saturating_add(bytes)
             });
-            let available_parallelism = {
-                #[cfg(test)]
-                {
-                    let override_workers = self
-                        .parallel_prepare_worker_override
-                        .load(Ordering::Relaxed);
-                    if override_workers > 0 {
-                        override_workers
-                    } else {
-                        std::thread::available_parallelism().map_or(1, |n| n.get())
-                    }
-                }
-                #[cfg(not(test))]
-                {
-                    std::thread::available_parallelism().map_or(1, |n| n.get())
-                }
-            };
+            let available_parallelism = self.available_prepare_parallelism();
             let worker_count = parallel_texture_prepare_workers(
                 texture_candidates.len(),
                 total_scan_bytes,
@@ -2578,14 +2805,10 @@ impl UploadTracker {
                 },
             );
             let prep_us = u64::try_from(prep_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            texture_prepare_us = texture_prepare_us.saturating_add(prep_us);
             let any_prepared = outcomes
                 .iter()
                 .any(|o| matches!(o, PreparedCandidateOutcome::Prepared(_)));
-            if any_prepared {
-                texture_prepare_us = texture_prepare_us.saturating_add(prep_us);
-            } else {
-                clean_scan_us = clean_scan_us.saturating_add(prep_us);
-            }
 
             let submit_started = Instant::now();
             let mut batch = TextureUploadBatch::new(self.batch_chunk_bytes.load(Ordering::Relaxed));
@@ -2688,6 +2911,18 @@ impl UploadTracker {
                 texture_prepare_us,
                 texture_staging_submit_us,
             );
+            #[cfg(test)]
+            {
+                *self
+                    .last_subphase_us
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = (
+                    clean_scan_us,
+                    texture_prepare_us,
+                    texture_staging_submit_us,
+                    buffer_sync_us,
+                );
+            }
             flush_stats.record_subphase_us(
                 clean_scan_us,
                 texture_prepare_us,

@@ -1,4 +1,3 @@
-use crate::boot_cli::probe::OsDirtyPageTracker;
 use crate::boot_cli::summary::{
     DStorageDeltaGuard, ExecuteIndirectDeltaGuard, HostResourcesSnapshotGuard,
     ResourceMemoryProfileDeltaGuard, UploadFlushDeltaGuard, XboxExtSlotDeltaGuard,
@@ -15,6 +14,7 @@ use crate::boot_summary::{
     format_execute_indirect_summary, format_wave67_telemetry_stderr_lines,
     xbox_ext_slot_stats_delta, xbox_ext_slot_summaries_from_stats,
 };
+use crate::runtime::OsDirtyPageTracker;
 use gantry_host_api::HostGpu;
 use nyxia_d3d12::SessionHostGpu;
 use std::sync::Arc;
