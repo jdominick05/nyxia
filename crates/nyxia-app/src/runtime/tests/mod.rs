@@ -570,6 +570,8 @@ struct CountingMockHost {
     memory_budget_usage_override: Option<gantry_host_api::device::MemoryBudgetUsage>,
     wait_idle_calls: Arc<AtomicUsize>,
     events: Arc<Mutex<Vec<&'static str>>>,
+    write_descriptor_runs_calls:
+        Arc<Mutex<Vec<(gantry_host_api::DescriptorHeapId, Vec<(u32, usize)>)>>>,
     dropped: Arc<AtomicBool>,
 }
 
@@ -584,6 +586,7 @@ impl CountingMockHost {
             memory_budget_usage_override: None,
             wait_idle_calls: Arc::clone(&wait_idle_calls),
             events: Arc::new(Mutex::new(Vec::new())),
+            write_descriptor_runs_calls: Arc::new(Mutex::new(Vec::new())),
             dropped: Arc::clone(&dropped),
         });
         (host, wait_idle_calls, dropped)
@@ -599,6 +602,7 @@ impl CountingMockHost {
             memory_budget_usage_override: None,
             wait_idle_calls: Arc::new(AtomicUsize::new(0)),
             events: Arc::new(Mutex::new(Vec::new())),
+            write_descriptor_runs_calls: Arc::new(Mutex::new(Vec::new())),
             dropped: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -614,6 +618,7 @@ impl CountingMockHost {
             memory_budget_usage_override: None,
             wait_idle_calls: Arc::new(AtomicUsize::new(0)),
             events: Arc::clone(&events),
+            write_descriptor_runs_calls: Arc::new(Mutex::new(Vec::new())),
             dropped: Arc::new(AtomicBool::new(false)),
         });
         (host, events)
@@ -630,6 +635,7 @@ impl CountingMockHost {
             memory_budget_usage_override: memory_budget_usage,
             wait_idle_calls: Arc::new(AtomicUsize::new(0)),
             events: Arc::new(Mutex::new(Vec::new())),
+            write_descriptor_runs_calls: Arc::new(Mutex::new(Vec::new())),
             dropped: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -660,6 +666,22 @@ impl HostGpu for CountingMockHost {
     fn memory_budget_usage(&self) -> Option<gantry_host_api::device::MemoryBudgetUsage> {
         self.memory_budget_usage_override
             .or_else(|| self.inner.memory_budget_usage())
+    }
+    fn write_descriptor_runs(
+        &self,
+        heap: gantry_host_api::DescriptorHeapId,
+        runs: &[(u32, &[gantry_host_api::descriptor::Descriptor])],
+    ) -> gantry_host_api::GpuResult<()> {
+        self.write_descriptor_runs_calls.lock().unwrap().push((
+            heap,
+            runs.iter().map(|&(first, d)| (first, d.len())).collect(),
+        ));
+        for &(first, descriptors) in runs {
+            if !descriptors.is_empty() {
+                self.inner.write_descriptors(heap, first, descriptors)?;
+            }
+        }
+        Ok(())
     }
     fn create_buffer(
         &self,
@@ -5064,6 +5086,7 @@ fn tracked_presenter_host_forwards_global_barriers() {
         memory_budget_usage_override: None,
         wait_idle_calls: Arc::new(AtomicUsize::new(0)),
         events: Arc::clone(&events),
+        write_descriptor_runs_calls: Arc::new(Mutex::new(Vec::new())),
         dropped: Arc::new(AtomicBool::new(false)),
     });
     let tracked = TrackedPresenterHost {
@@ -5151,6 +5174,54 @@ fn tracked_presenter_host_forwards_signal_fence_and_fails_closed_after_shutdown(
         Err(gantry_host_api::GpuError::DeviceLost)
     );
     assert_eq!(mock.fence_value(fence), Ok(17));
+    drop(tracked);
+    assert!(dropped.load(Ordering::Acquire));
+}
+
+#[test]
+fn tracked_presenter_host_forwards_write_descriptor_runs_and_fails_closed_after_shutdown() {
+    use gantry_host_api::descriptor::{BufferView, Descriptor, DescriptorHeapDesc, DescriptorKind};
+    use gantry_host_api::resource::{BufferDesc, BufferUsage};
+
+    let mock = Arc::new(CountingMockHost {
+        inner: gantry_host_api::mock::MockHost::new(),
+        features_override: None,
+        device_memory_budget_override: None,
+        memory_budget_usage_override: None,
+        wait_idle_calls: Arc::new(AtomicUsize::new(0)),
+        events: Arc::new(Mutex::new(Vec::new())),
+        write_descriptor_runs_calls: Arc::new(Mutex::new(Vec::new())),
+        dropped: Arc::new(AtomicBool::new(false)),
+    });
+    let calls = Arc::clone(&mock.write_descriptor_runs_calls);
+    let session_host = Arc::new(SessionHostGpu::new(Arc::clone(&mock) as Arc<dyn HostGpu>));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let tracked = TrackedPresenterHost {
+        inner: session_host,
+        dropped: Arc::clone(&dropped),
+    };
+
+    let heap = tracked
+        .create_descriptor_heap(&DescriptorHeapDesc::new(
+            DescriptorKind::ShaderResourceView,
+            16,
+        ))
+        .expect("heap");
+    let buffer = tracked
+        .create_buffer(&BufferDesc::new(256, BufferUsage::CONSTANT))
+        .expect("buffer");
+    let address = tracked.buffer_address(buffer).expect("address");
+    let d = Descriptor::Buffer(BufferView::raw(address, 16));
+    let runs: [(u32, &[Descriptor]); 2] = [(0, &[d, d]), (7, &[d])];
+    assert_eq!(tracked.write_descriptor_runs(heap, &runs), Ok(()));
+    assert_eq!(*calls.lock().unwrap(), vec![(heap, vec![(0, 2), (7, 1)])]);
+
+    assert!(tracked.inner.shutdown());
+    assert_eq!(
+        tracked.write_descriptor_runs(heap, &runs),
+        Err(gantry_host_api::GpuError::DeviceLost)
+    );
+    assert_eq!(calls.lock().unwrap().len(), 1);
     drop(tracked);
     assert!(dropped.load(Ordering::Acquire));
 }

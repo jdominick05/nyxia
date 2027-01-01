@@ -1971,3 +1971,36 @@ fn closed_session_refusals_are_named_and_bounded() {
     }
     assert!(session.closed_call_line("submit").is_none());
 }
+
+#[test]
+fn session_host_forwards_write_descriptor_runs_and_fails_closed_after_shutdown() {
+    use gantry_host_api::descriptor::{BufferView, Descriptor, DescriptorHeapDesc, DescriptorKind};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let wait_idle_calls = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let mock = Arc::new(CountingMockHost::new(
+        gantry_host_api::HostToken::new(1),
+        wait_idle_calls,
+        dropped,
+    ));
+    let calls = Arc::clone(&mock.write_descriptor_runs_calls);
+    let session = SessionHostGpu::new(Arc::clone(&mock) as Arc<dyn HostGpu>);
+    let heap = session
+        .create_descriptor_heap(&DescriptorHeapDesc::new(
+            DescriptorKind::ShaderResourceView,
+            16,
+        ))
+        .expect("heap");
+    let d = Descriptor::Buffer(BufferView::raw(0, 16));
+    let runs: [(u32, &[Descriptor]); 2] = [(0, &[d, d]), (5, &[d])];
+    assert_eq!(session.write_descriptor_runs(heap, &runs), Ok(()));
+    assert_eq!(*calls.lock().unwrap(), vec![(heap, vec![(0, 2), (5, 1)])]);
+
+    assert!(session.shutdown());
+    assert_eq!(
+        session.write_descriptor_runs(heap, &runs),
+        Err(GpuError::DeviceLost)
+    );
+    assert_eq!(calls.lock().unwrap().len(), 1);
+}

@@ -263,6 +263,15 @@ impl HostGpu for SessionHostGpu {
             .write_descriptors(heap, first, descriptors)
     }
 
+    fn write_descriptor_runs(
+        &self,
+        heap: DescriptorHeapId,
+        runs: &[(u32, &[Descriptor])],
+    ) -> GpuResult<()> {
+        self.require_inner("write_descriptor_runs")?
+            .write_descriptor_runs(heap, runs)
+    }
+
     fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
         self.require_inner("copy_descriptors")?
             .copy_descriptors(copies)

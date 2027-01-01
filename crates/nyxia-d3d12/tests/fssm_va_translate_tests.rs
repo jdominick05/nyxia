@@ -505,7 +505,80 @@ fn unrooted_fssm_global_load_store_atomic_and_sload_rewrite_and_validate() {
         stats.helper_words,
         MAX_FSSM_VA_HELPER_WORDS
     );
-    assert!(stats.rewritten_load_sites >= 6); // 1 + 4 + 1 s_load
+    assert!(
+        stats.rewritten_load_sites >= 2,
+        "expected >= 2 rewritten load sites (outlined load helper + s_load), got {stats:?}"
+    );
+    // At newer gfx10-spv revisions, `global_load_dword` and all 4 lanes of `global_load_dwordx4`
+    // share one outlined 1-dword load helper cloned once by `fssm_va_rewrite`. Verify every load
+    // operation in `main` (5 global_load calls + 1 s_load = 6) routes through `F_va` as a read.
+    let mut const_false = 0u32;
+    let mut va_fn = 0u32;
+    let mut main_start = 0usize;
+    let mut main_end = words.len();
+    let mut va_read_helpers = std::collections::HashSet::new();
+    {
+        let mut p = 5usize;
+        let mut cur_fn = 0u32;
+        let mut cur_fn_is_main = false;
+        while p < words.len() {
+            let wc = (words[p] >> 16) as usize;
+            let op = words[p] & 0xFFFF;
+            if op == OP_CONSTANT_FALSE && wc == 3 {
+                const_false = words[p + 2];
+            } else if op == OP_FUNCTION && wc >= 5 {
+                cur_fn = words[p + 2];
+                let ctrl = words[p + 3];
+                let mut q = p + wc;
+                let mut params = 0usize;
+                while q < words.len() && (words[q] & 0xFFFF) == 55 {
+                    params += 1;
+                    q += (words[q] >> 16) as usize;
+                }
+                if va_fn == 0 && (ctrl & FUNC_CONTROL_DONT_INLINE) != 0 && params == 3 {
+                    va_fn = cur_fn;
+                }
+                cur_fn_is_main = ctrl == 0 && params == 0;
+                if cur_fn_is_main {
+                    main_start = p;
+                }
+            } else if op == 56 && cur_fn_is_main {
+                // OpFunctionEnd
+                main_end = p;
+                cur_fn_is_main = false;
+            } else if op == OP_FUNCTION_CALL
+                && wc == 7
+                && va_fn != 0
+                && words[p + 3] == va_fn
+                && words[p + 6] == const_false
+                && !cur_fn_is_main
+            {
+                va_read_helpers.insert(cur_fn);
+            }
+            p += wc;
+        }
+    }
+    let mut main_va_read_calls = 0usize;
+    {
+        let mut p = main_start;
+        while p < main_end {
+            let wc = (words[p] >> 16) as usize;
+            let op = words[p] & 0xFFFF;
+            if op == OP_FUNCTION_CALL && wc >= 4 {
+                let callee = words[p + 3];
+                if va_read_helpers.contains(&callee)
+                    || (wc == 7 && callee == va_fn && words[p + 6] == const_false)
+                {
+                    main_va_read_calls += 1;
+                }
+            }
+            p += wc;
+        }
+    }
+    assert!(
+        main_va_read_calls >= 6,
+        "expected >= 6 VA-translated load calls in main (1 + 4 + 1 s_load), got {main_va_read_calls} (helpers={va_read_helpers:?}, stats={stats:?})"
+    );
     assert!(stats.rewritten_store_sites >= 1);
     assert!(stats.rewritten_atomic_sites >= 2);
     assert!(!stats.bvh_hook_replaced);
@@ -1273,19 +1346,23 @@ fn negative_tamper_matrix_all_rejected_fail_closed() {
         assert_refused("load_call_wrong_is_write_true", &t);
     }
 
-    // Tamper 8: Wrong `is_write` on unconditional store call (`true` -> `false`) inside `main`.
+    // Tamper 8: Wrong `is_write` on unconditional store call (`true` -> `false`).
+    // Newer gfx10-spv revisions outline `global_store_dword` into a cloned store helper emitted
+    // after `main`, so scan from `main_start` through the end of the module (skipping the BVH
+    // hook span).
     {
-        let (main_start, main_end) = find_func_span(&compiled.words, |_, _, ctrl, params| {
+        let (main_start, _main_end) = find_func_span(&compiled.words, |_, _, ctrl, params| {
             ctrl == 0 && params.is_empty()
         })
         .expect("locate main");
         let mut t = compiled.words.clone();
         let mut patched = false;
         let mut pos = main_start;
-        while pos < main_end {
+        while pos < t.len() {
             let wc = (t[pos] >> 16) as usize;
             let op = t[pos] & 0xFFFF;
-            if op == OP_FUNCTION_CALL
+            if (pos < hook_start || pos >= hook_end)
+                && op == OP_FUNCTION_CALL
                 && wc == 7
                 && t[pos + 3] == va_fn_id
                 && t[pos + 6] == const_true
