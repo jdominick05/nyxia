@@ -402,9 +402,9 @@ fn new_command_list_with_vtbl_and_allocator(
         (Vec::new(), ReplayLog::new())
     } else {
         let kind = default_kind_for_type(list_type);
-        let id = host.create_command_list(kind)?;
+        let id = crate::queue::acquire_pooled_command_list(&*host, kind)?;
         if let Err(e) = host.begin_command_list(id) {
-            host.destroy_command_list(id);
+            crate::queue::destroy_failed_command_list(&*host, id);
             return Err(e);
         }
         let mut replay_log = ReplayLog::new();
@@ -752,7 +752,10 @@ pub(super) unsafe fn cmd_reset_inner(
         retire_tickets,
         submitted_without_tickets,
         unsubmitted_rt_ts,
+        retired_segs,
+        swapped_main_seg,
         begin_err,
+        is_deferred_reset,
     ) = {
         let mut rec = obj
             .state
@@ -782,20 +785,51 @@ pub(super) unsafe fn cmd_reset_inner(
         }
         // A list from `CreateCommandList1` has no segment before its first `Reset`.
         let kept = rec.segments.len().min(1);
-        for seg in rec.segments.drain(kept..) {
-            if let Some(id) = seg.id {
-                obj.state.host.destroy_command_list(id);
-            }
-        }
+        let retired_segs: Vec<(gantry_host_api::CommandListId, CommandListKind)> = rec
+            .segments
+            .drain(kept..)
+            .filter_map(|seg| seg.id.map(|id| (id, seg.kind)))
+            .collect();
         let wanted = default_kind_for_type(rec.list_type);
+        let main_in_flight_ticket = if !wait_refused
+            && !is_deferred
+            && !waited_idle
+            && rec.submitted_since_reset
+            && !rec.scratch_retire_tickets.is_empty()
+        {
+            let ticket =
+                crate::queue::CmdlistTicket::from_retire_tickets(&rec.scratch_retire_tickets);
+            (!ticket.is_ready_variant()).then_some(ticket)
+        } else {
+            None
+        };
+        let mut swapped_main_seg: Option<(
+            gantry_host_api::CommandListId,
+            CommandListKind,
+            crate::queue::CmdlistTicket,
+        )> = None;
         let (seg_id, seg_kind) = if let Some(seg) = rec.segments.first_mut() {
             let (id, kind) = if let Some(existing_id) = seg.id {
-                let _ = obj.state.host.reset_command_list(existing_id);
-                (existing_id, seg.kind)
+                if seg.kind == wanted
+                    && let Some(ticket) = main_in_flight_ticket
+                    && let Some(pool) = crate::queue::lookup_cmdlist_pool(&*obj.state.host)
+                    && !pool.is_ticket_complete_now(&ticket)
+                    && let Some(fresh_id) = pool.try_acquire_recorded_ready(wanted)
+                {
+                    swapped_main_seg = Some((existing_id, seg.kind, ticket));
+                    seg.id = Some(fresh_id);
+                    (fresh_id, wanted)
+                } else {
+                    let _ = obj.state.host.reset_command_list(existing_id);
+                    (existing_id, seg.kind)
+                }
             } else {
                 // Previous segment handle was transferred directly to `ValueSyncScheduler`;
-                // allocate a fresh host command list without touching the in-flight handle.
-                let Ok(new_id) = obj.state.host.create_command_list(wanted) else {
+                // acquire a completed pooled handle (or allocate a fresh host command list)
+                // without touching the in-flight handle.
+                let Ok(new_id) =
+                    crate::queue::acquire_pooled_command_list(&*obj.state.host, wanted)
+                else {
                     crate::trace::record_cmdlist_reset_error();
                     crate::trace::trace_cmdlist_lifecycle_error("Reset", "create_segment_failed");
                     return E_FAIL;
@@ -811,7 +845,7 @@ pub(super) unsafe fn cmd_reset_inner(
             seg.bop_writes.clear();
             (id, kind)
         } else {
-            let Ok(id) = obj.state.host.create_command_list(wanted) else {
+            let Ok(id) = crate::queue::acquire_pooled_command_list(&*obj.state.host, wanted) else {
                 crate::trace::record_cmdlist_reset_error();
                 crate::trace::trace_cmdlist_lifecycle_error("Reset", "create_segment_failed");
                 return E_FAIL;
@@ -858,6 +892,7 @@ pub(super) unsafe fn cmd_reset_inner(
         rec.reset_gen = rec.reset_gen.wrapping_add(1);
         let submitted_without_tickets =
             !is_deferred && rec.submitted_since_reset && retire_tickets.is_empty();
+        let was_submitted_since_reset = rec.submitted_since_reset;
         let unsubmitted_rt_ts = std::mem::take(&mut rec.recorded_rt_timestamps);
         rec.pending_b4g4r4a4_readbacks.clear();
         rec.pending_xbox_texture_transitions.clear();
@@ -914,11 +949,42 @@ pub(super) unsafe fn cmd_reset_inner(
             drained,
             drained_inline,
             retire_tickets,
-            submitted_without_tickets,
+            (submitted_without_tickets, was_submitted_since_reset),
             unsubmitted_rt_ts,
+            retired_segs,
+            swapped_main_seg,
             begin_err,
+            is_deferred,
         )
     };
+    let (submitted_without_tickets, was_submitted_since_reset) = submitted_without_tickets;
+    if let Some((old_id, old_kind, old_ticket)) = swapped_main_seg {
+        crate::queue::retire_pooled_command_list(&*obj.state.host, old_id, old_kind, old_ticket);
+    }
+    if !retired_segs.is_empty() {
+        if wait_refused
+            || is_deferred_reset
+            || (was_submitted_since_reset && !waited_idle && retire_tickets.is_empty())
+        {
+            for (id, _) in retired_segs {
+                crate::queue::destroy_failed_command_list(&*obj.state.host, id);
+            }
+        } else {
+            let seg_ticket = if !was_submitted_since_reset || waited_idle {
+                crate::queue::CmdlistTicket::Ready
+            } else {
+                crate::queue::CmdlistTicket::from_retire_tickets(&retire_tickets)
+            };
+            for (id, kind) in retired_segs {
+                crate::queue::retire_pooled_command_list(
+                    &*obj.state.host,
+                    id,
+                    kind,
+                    seg_ticket.clone(),
+                );
+            }
+        }
+    }
     if !wait_refused
         && !unsubmitted_rt_ts.is_empty()
         && let Some(collector) = obj.state.rt_timestamps.as_ref()
