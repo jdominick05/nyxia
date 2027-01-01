@@ -79,10 +79,10 @@ pub(super) struct BackingAliasTable {
 
 impl BackingAliasTable {
     /// Remove and split any tracked alias intervals whose destination overlaps
-    /// `[range_start .. range_end)`.
-    pub(super) fn remove_dest_range(&mut self, range_start: u64, range_end: u64) {
+    /// `[range_start .. range_end)`. Returns `true` if any interval was modified or removed.
+    pub(super) fn remove_dest_range(&mut self, range_start: u64, range_end: u64) -> bool {
         if range_start >= range_end || self.entries.is_empty() {
-            return;
+            return false;
         }
         let mut overlapping: Vec<(u64, BackingAliasRun)> = Vec::new();
         if let Some((&prev_start, &prev_run)) = self.entries.range(..range_start).next_back()
@@ -93,6 +93,7 @@ impl BackingAliasTable {
         for (&start, &run) in self.entries.range(range_start..range_end) {
             overlapping.push((start, run));
         }
+        let changed = !overlapping.is_empty();
         for (start, run) in overlapping {
             self.entries.remove(&start);
             let end = start.saturating_add(run.len);
@@ -116,17 +117,18 @@ impl BackingAliasTable {
                 );
             }
         }
+        changed
     }
 
     /// Remove and split any tracked alias intervals whose backing range overlaps
-    /// `[range_start .. range_end)`.
+    /// `[range_start .. range_end)`. Returns `true` if any interval was modified or removed.
     ///
     /// Called on backing-side teardown/overwrite (`VirtualFree`, `MEM_DECOMMIT`,
     /// `XMemUnmapPhysicalPages`, `XMemMapPhysicalPages`) so freed-and-reused backing VAs never
     /// silently re-alias stale destinations.
-    pub(super) fn remove_backing_range(&mut self, range_start: u64, range_end: u64) {
+    pub(super) fn remove_backing_range(&mut self, range_start: u64, range_end: u64) -> bool {
         if range_start >= range_end || self.entries.is_empty() {
-            return;
+            return false;
         }
         let affected: Vec<(u64, BackingAliasRun)> = self
             .entries
@@ -137,6 +139,7 @@ impl BackingAliasTable {
                 (b_start < range_end && b_end > range_start).then_some((dest_start, run))
             })
             .collect();
+        let changed = !affected.is_empty();
         for (dest_start, run) in affected {
             self.entries.remove(&dest_start);
             let b_start = run.backing_start;
@@ -163,13 +166,15 @@ impl BackingAliasTable {
                 );
             }
         }
+        changed
     }
 
     /// Drop/split every alias interval whose destination OR backing range overlaps
-    /// `[range_start .. range_end)`.
-    pub(super) fn clear_range(&mut self, range_start: u64, range_end: u64) {
-        self.remove_dest_range(range_start, range_end);
-        self.remove_backing_range(range_start, range_end);
+    /// `[range_start .. range_end)`. Returns `true` if any interval was modified or removed.
+    pub(super) fn clear_range(&mut self, range_start: u64, range_end: u64) -> bool {
+        let dest_changed = self.remove_dest_range(range_start, range_end);
+        let backing_changed = self.remove_backing_range(range_start, range_end);
+        dest_changed || backing_changed
     }
 
     /// Insert `[dest_start .. dest_start + len) -> backing_start`, replacing any overlapping

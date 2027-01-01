@@ -15,8 +15,8 @@ use nyxia_d3d12::{
     GuestAllocationOrigin, GuestAllocationOriginQueryCallback, GuestAllocationOutcome,
     GuestLogicalExtent, GuestLogicalExtentQueryCallback, GuestLogicalExtentSource, GuestMemoryPin,
     GuestMemoryPinner, GuestResourceAllocator, GuestVirtualAllocation, NativeSwapchainPresenter,
-    SessionHostGpu, VirtualAllocationQueryCallback, WeakPinReleaser, XboxPageMappingOp,
-    XboxPageMappingOutcome, XboxVirtualMemoryMapper,
+    SessionHostGpu, VirtualAllocationQueryCallback, WeakPinReleaser, WeakSparseAliasClearer,
+    XboxPageMappingOp, XboxPageMappingOutcome, XboxVirtualMemoryMapper,
 };
 use nyxia_hle::kernel::{
     BackingAlias as HleBackingAlias, PhysicalPageMappingOp, PhysicalPageMappingOutcome,
@@ -165,6 +165,10 @@ impl KernelXboxVirtualMemoryMapper {
 impl XboxVirtualMemoryMapper for KernelXboxVirtualMemoryMapper {
     fn register_pin_releaser(&self, releaser: WeakPinReleaser) {
         self.kernel.add_guest_pin_releaser(releaser);
+    }
+
+    fn register_sparse_alias_clearer(&self, clearer: WeakSparseAliasClearer) {
+        self.kernel.add_guest_sparse_alias_clearer(clearer);
     }
 
     fn apply_page_mappings(&self, ops: &[XboxPageMappingOp]) -> bool {

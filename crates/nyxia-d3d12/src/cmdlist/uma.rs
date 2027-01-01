@@ -220,9 +220,15 @@ struct RegistryTelemetryCounters {
 
 /// Punch out `[cut_start .. cut_end)` from a sorted, strictly non-overlapping `BTreeMap` of
 /// `dest_va -> SparseAliasRun`, trimming or splitting overlapping runs as needed.
-fn erase_sparse_alias_range(map: &mut BTreeMap<u64, SparseAliasRun>, cut_start: u64, cut_end: u64) {
-    if cut_start >= cut_end {
-        return;
+///
+/// Returns the number of overlapping alias runs removed or split.
+fn erase_sparse_alias_range(
+    map: &mut BTreeMap<u64, SparseAliasRun>,
+    cut_start: u64,
+    cut_end: u64,
+) -> usize {
+    if cut_start >= cut_end || map.is_empty() {
+        return 0;
     }
     let mut overlapping = Vec::new();
     // Include at most one predecessor whose interval may straddle `cut_start`.
@@ -234,6 +240,7 @@ fn erase_sparse_alias_range(map: &mut BTreeMap<u64, SparseAliasRun>, cut_start: 
     for (&start, &run) in map.range(cut_start..cut_end) {
         overlapping.push((start, run));
     }
+    let modified = overlapping.len();
     for (start, run) in overlapping {
         map.remove(&start);
         let end = start.saturating_add(run.byte_len);
@@ -259,6 +266,60 @@ fn erase_sparse_alias_range(map: &mut BTreeMap<u64, SparseAliasRun>, cut_start: 
             }
         }
     }
+    modified
+}
+
+/// Remove or split any alias runs whose backing interval `[backing_va .. backing_va + byte_len)`
+/// overlaps `[cut_start .. cut_end)`, matching `BackingAliasTable::remove_backing_range` in
+/// `nyxia-hle`.
+///
+/// Returns the number of overlapping alias runs removed or split.
+fn erase_sparse_alias_backing_range(
+    map: &mut BTreeMap<u64, SparseAliasRun>,
+    cut_start: u64,
+    cut_end: u64,
+) -> usize {
+    if cut_start >= cut_end || map.is_empty() {
+        return 0;
+    }
+    let affected: Vec<(u64, SparseAliasRun)> = map
+        .iter()
+        .filter_map(|(&dest_start, &run)| {
+            let b_start = run.backing_va;
+            let b_end = b_start.saturating_add(run.byte_len);
+            (b_start < cut_end && b_end > cut_start).then_some((dest_start, run))
+        })
+        .collect();
+    let modified = affected.len();
+    for (dest_start, run) in affected {
+        map.remove(&dest_start);
+        let b_start = run.backing_va;
+        let b_end = b_start.saturating_add(run.byte_len);
+        let ov_start = b_start.max(cut_start);
+        let ov_end = b_end.min(cut_end);
+        if ov_start > b_start {
+            map.insert(
+                dest_start,
+                SparseAliasRun {
+                    byte_len: ov_start - b_start,
+                    backing_va: b_start,
+                },
+            );
+        }
+        if ov_end < b_end {
+            let right_off = ov_end - b_start;
+            if let Some(right_dest) = dest_start.checked_add(right_off) {
+                map.insert(
+                    right_dest,
+                    SparseAliasRun {
+                        byte_len: b_end - ov_end,
+                        backing_va: ov_end,
+                    },
+                );
+            }
+        }
+    }
+    modified
 }
 
 /// Insert `[dest_va .. dest_va + byte_len) -> backing_va` into `map`, overwriting any overlapping
@@ -598,7 +659,18 @@ impl BufferAddressRegistry {
                     if byte_len == 0 {
                         continue;
                     }
-                    insert_sparse_alias_run(&mut aliases, dest_va, byte_len, backing_va);
+                    // Clear any existing alias whose backing range overlaps the newly mapped
+                    // destination range, matching `BackingAliasTable::remove_backing_range` in
+                    // `nyxia-hle` so remapping over a former backing range cannot leave stale
+                    // aliases pointing at it.
+                    if dest_va != 0
+                        && backing_va != 0
+                        && backing_va.checked_add(byte_len).is_some()
+                        && let Some(end) = dest_va.checked_add(byte_len)
+                    {
+                        erase_sparse_alias_backing_range(&mut aliases, dest_va, end);
+                        insert_sparse_alias_run(&mut aliases, dest_va, byte_len, backing_va);
+                    }
                     map_ops = map_ops.saturating_add(1);
                     remapped_pages = remapped_pages.saturating_add(byte_len.div_ceil(PAGE_SIZE));
                 }
@@ -608,6 +680,7 @@ impl BufferAddressRegistry {
                     }
                     if let Some(end) = dest_va.checked_add(byte_len) {
                         erase_sparse_alias_range(&mut aliases, dest_va, end);
+                        erase_sparse_alias_backing_range(&mut aliases, dest_va, end);
                     }
                     unmap_ops = unmap_ops.saturating_add(1);
                     remapped_pages = remapped_pages.saturating_add(byte_len.div_ceil(PAGE_SIZE));
@@ -632,6 +705,42 @@ impl BufferAddressRegistry {
             // always observes an exact linearizable generation.
             self.telemetry.mutation_gen.fetch_add(1, Ordering::Release);
         }
+    }
+
+    /// Clear or split any tracked `UpdatePageMappingsX` sparse alias runs whose destination
+    /// interval `[dest_va .. dest_va + byte_len)` OR backing interval
+    /// `[backing_va .. backing_va + byte_len)` overlaps any half-open `[start .. end)` range in
+    /// `ranges`, matching `BackingAliasTable::clear_range` in `nyxia-hle`.
+    ///
+    /// Increments `mutation_gen` while still holding the `sparse_aliases` write lock whenever at
+    /// least one alias run is removed or split. Returns the number of modified alias runs.
+    pub(crate) fn clear_sparse_aliases_for_ranges(&self, ranges: &[(u64, u64)]) -> usize {
+        if !ranges.iter().any(|&(start, end)| start < end) {
+            return 0;
+        }
+        let mut aliases = self
+            .sparse_aliases
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        if aliases.is_empty() {
+            return 0;
+        }
+        let mut modified = 0usize;
+        for &(start, end) in ranges {
+            if start >= end {
+                continue;
+            }
+            modified = modified.saturating_add(erase_sparse_alias_range(&mut aliases, start, end));
+            modified =
+                modified.saturating_add(erase_sparse_alias_backing_range(&mut aliases, start, end));
+        }
+        if modified > 0 {
+            // Bump `mutation_gen` while still holding `sparse_aliases` write lock so
+            // `snapshot_raw_state` (which acquires all three read locks in canonical order)
+            // always observes an exact linearizable generation.
+            self.telemetry.mutation_gen.fetch_add(1, Ordering::Release);
+        }
+        modified
     }
 
     /// Monotonic mutation generation incremented on every backing entry, placed extent, or
@@ -1636,6 +1745,7 @@ pub(super) struct UmaImporterState {
     /// `UpdatePageMappingsX` later remaps their reservation while the `ID3D12Resource` is live.
     pub(super) evictable_placed_imports: Vec<Weak<Mutex<Option<ExternalHostImportBacking>>>>,
     pub(super) pin_releaser: Option<crate::exports::PinReleaser>,
+    pub(super) sparse_alias_clearer: Option<crate::exports::SparseAliasClearer>,
     pub(super) fallback_buffers: Vec<OverlapFallbackBuffer>,
     pub(super) overlap_fallback_bytes: u64,
     pub(super) overlap_fallback_count: usize,

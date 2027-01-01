@@ -816,3 +816,115 @@ fn dead_guest_pin_releasers_are_pruned_on_release_and_insert() {
     ctx.add_guest_pin_releaser(dead_weak);
     assert_eq!(ctx.guest_pin_releaser_count(), 0);
 }
+
+#[test]
+fn sparse_alias_clearer_fires_on_unpinned_free_decommit_and_unmap_only_when_cleared() {
+    const PAGE: usize = ALLOCATION_GRANULARITY;
+    let ctx = test_context(Refusing::new());
+
+    let seen: Arc<Mutex<Vec<(u64, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_cb = Arc::clone(&seen);
+    let weak_ctx = Arc::downgrade(&ctx);
+    let clearer: super::GuestSparseAliasClearer = Arc::new(move |ranges| {
+        // Must never hold `virtual_memory` across alias clearer callbacks.
+        assert!(
+            weak_ctx
+                .upgrade()
+                .unwrap()
+                .virtual_memory
+                .try_write()
+                .is_ok(),
+            "virtual_memory must be unlocked when notifying sparse alias clearer"
+        );
+        seen_cb.lock().unwrap().extend_from_slice(ranges);
+    });
+    ctx.add_guest_sparse_alias_clearer(Arc::downgrade(&clearer));
+    ctx.add_guest_sparse_alias_clearer(Arc::downgrade(&clearer));
+    assert_eq!(ctx.guest_sparse_alias_clearer_count(), 1);
+
+    let section = Arc::new(PhysicalSection::allocate(2 * PAGE).unwrap());
+    let backing = ctx.virtual_alloc_physical(0, 2 * PAGE, 0);
+    let dest_unmap = ctx.virtual_alloc_physical(0, PAGE, 0);
+    let dest_release = ctx.virtual_alloc_physical(0, PAGE, 0);
+    let unrelated = ctx.virtual_alloc(0, PAGE, MEM_COMMIT, PAGE_READWRITE);
+    assert!(backing != 0 && dest_unmap != 0 && dest_release != 0 && unrelated != 0);
+
+    // Map backing pages so `apply_xbox_page_mappings` can alias them.
+    ctx.change_physical(
+        "test",
+        &[PhysicalChange {
+            addr: backing,
+            len: 2 * PAGE,
+            runs: vec![PhysicalMapping {
+                va_offset: 0,
+                len: 2 * PAGE,
+                section,
+                section_offset: 0,
+            }],
+        }],
+    )
+    .unwrap();
+    assert!(seen.lock().unwrap().is_empty());
+
+    // Unrelated unpinned free with no overlapping aliases must NOT invoke the clearer.
+    assert!(ctx.virtual_free(unrelated, 0, MEM_RELEASE));
+    assert!(seen.lock().unwrap().is_empty());
+
+    // Create aliases:
+    // - dest_unmap -> backing page 0
+    // - dest_release -> backing page 1
+    assert!(ctx.apply_xbox_page_mappings(&[
+        PhysicalPageMappingOp::Map {
+            dest_va: dest_unmap as u64,
+            backing_va: backing as u64,
+            byte_len: PAGE as u64,
+        },
+        PhysicalPageMappingOp::Map {
+            dest_va: dest_release as u64,
+            backing_va: (backing + PAGE) as u64,
+            byte_len: PAGE as u64,
+        },
+    ]));
+
+    // 1. Unpinned `unmap_physical_range` on `dest_unmap` clears its alias and notifies callback.
+    assert_eq!(
+        ctx.unmap_physical_range(dest_unmap, PAGE),
+        super::PhysicalMapTargetOutcome::Mapped
+    );
+    assert_eq!(
+        std::mem::take(&mut *seen.lock().unwrap()),
+        vec![(dest_unmap as u64, (dest_unmap + PAGE) as u64)]
+    );
+
+    // 2. Unpinned `MEM_RELEASE` on `dest_release` clears its alias and notifies callback.
+    assert!(ctx.virtual_free(dest_release, 0, MEM_RELEASE));
+    assert_eq!(
+        std::mem::take(&mut *seen.lock().unwrap()),
+        vec![(dest_release as u64, (dest_release + PAGE) as u64)]
+    );
+
+    // 3. Re-alias a committed regular range's sibling physical page, then verify unpinned
+    //    `MEM_DECOMMIT` on a backing page clears the alias and notifies callback.
+    let dest_decommit = ctx.virtual_alloc_physical(0, PAGE, 0);
+    assert_ne!(dest_decommit, 0);
+    assert!(ctx.apply_xbox_page_mappings(&[PhysicalPageMappingOp::Map {
+        dest_va: dest_decommit as u64,
+        backing_va: backing as u64,
+        byte_len: PAGE as u64,
+    }]));
+    assert!(ctx.virtual_free(backing, PAGE, MEM_DECOMMIT));
+    assert_eq!(
+        std::mem::take(&mut *seen.lock().unwrap()),
+        vec![(backing as u64, (backing + PAGE) as u64)]
+    );
+    assert_eq!(
+        ctx.resolve_backing_alias(dest_decommit as u64, PAGE as u64),
+        BackingAlias::NotAliased
+    );
+
+    // 4. Dead weak clearer is pruned on next notification / insert.
+    let dead_weak = Arc::downgrade(&clearer);
+    drop(clearer);
+    ctx.add_guest_sparse_alias_clearer(dead_weak);
+    assert_eq!(ctx.guest_sparse_alias_clearer_count(), 0);
+}

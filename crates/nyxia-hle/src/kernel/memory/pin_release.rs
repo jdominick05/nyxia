@@ -19,6 +19,14 @@ pub type GuestPinReleaser = Arc<dyn Fn(&[(u64, u64)]) -> Vec<(u64, u64)> + Send 
 /// pruned instead of accumulating in [`KernelContext`].
 pub type WeakGuestPinReleaser = Weak<dyn Fn(&[(u64, u64)]) -> Vec<(u64, u64)> + Send + Sync>;
 
+/// Clears tracked sparse GPU VA aliases overlapping `[start, end)` ranges without evicting slabs
+/// or waiting on GPU work. Must not be called while a lock of the guest memory state is held.
+pub type GuestSparseAliasClearer = Arc<dyn Fn(&[(u64, u64)]) + Send + Sync>;
+
+/// Weak handle to a [`GuestSparseAliasClearer`] retained by a live device/importer so dropped
+/// devices are pruned instead of accumulating in [`KernelContext`].
+pub type WeakGuestSparseAliasClearer = Weak<dyn Fn(&[(u64, u64)]) + Send + Sync>;
+
 /// Ranges whose releases are counted one by one.
 const TRACKED_RANGES: usize = 4096;
 
@@ -31,10 +39,20 @@ impl std::fmt::Debug for Releaser {
     }
 }
 
-/// The owners of imports, and how often each range has been let go.
+#[derive(Clone)]
+struct AliasClearer(WeakGuestSparseAliasClearer);
+
+impl std::fmt::Debug for AliasClearer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WeakGuestSparseAliasClearer")
+    }
+}
+
+/// The owners of imports, sparse-alias clearers, and how often each range has been let go.
 #[derive(Debug, Default)]
 pub(in crate::kernel) struct PinReleaseState {
     releasers: Vec<Releaser>,
+    alias_clearers: Vec<AliasClearer>,
     times: HashMap<u64, u32>,
 }
 
@@ -96,6 +114,77 @@ impl KernelContext {
             .unwrap_or_else(|e| e.into_inner())
             .pin_release
             .releasers
+            .len()
+    }
+
+    /// Add a weak listener notified whenever `page_mapping_aliases.clear_range` actually clears or
+    /// splits an alias on `VirtualFree`, `MEM_DECOMMIT`, `XMemUnmapPhysicalPages`, or
+    /// `XMemMapPhysicalPages`.
+    ///
+    /// Dead entries (whose owner has dropped) are pruned on every insert and duplicate
+    /// registrations of the same clearer are ignored.
+    pub fn add_guest_sparse_alias_clearer(&self, clearer: WeakGuestSparseAliasClearer) {
+        let mut guard = self
+            .virtual_memory
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let clearers = &mut guard.pin_release.alias_clearers;
+        clearers.retain(|entry| entry.0.strong_count() > 0);
+        if clearer.strong_count() == 0 || clearers.iter().any(|entry| entry.0.ptr_eq(&clearer)) {
+            return;
+        }
+        clearers.push(AliasClearer(clearer));
+    }
+
+    /// Notify every live sparse-alias clearer that `page_mapping_aliases` removed or split entries
+    /// overlapping `ranges`, without holding any lock of this context. Dead entries are pruned
+    /// when encountered.
+    pub(super) fn notify_guest_sparse_aliases_cleared(&self, ranges: &[(u64, u64)]) {
+        if ranges.is_empty() {
+            return;
+        }
+        let (live, saw_dead) = {
+            let guard = self
+                .virtual_memory
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.pin_release.alias_clearers.is_empty() {
+                return;
+            }
+            let mut live = Vec::with_capacity(guard.pin_release.alias_clearers.len());
+            let mut saw_dead = false;
+            for entry in &guard.pin_release.alias_clearers {
+                if let Some(clearer) = entry.0.upgrade() {
+                    live.push(clearer);
+                } else {
+                    saw_dead = true;
+                }
+            }
+            (live, saw_dead)
+        };
+        if saw_dead {
+            let mut guard = self
+                .virtual_memory
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            guard
+                .pin_release
+                .alias_clearers
+                .retain(|entry| entry.0.strong_count() > 0);
+        }
+        for clearer in live {
+            clearer(ranges);
+        }
+    }
+
+    /// Number of stored sparse-alias clearer slots (test helper).
+    #[cfg(test)]
+    pub(crate) fn guest_sparse_alias_clearer_count(&self) -> usize {
+        self.virtual_memory
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .pin_release
+            .alias_clearers
             .len()
     }
 
