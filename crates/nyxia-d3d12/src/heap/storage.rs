@@ -424,11 +424,192 @@ pub(crate) const SHADOW_RECONCILED_GEN_MASK: u64 = !SHADOW_RECONCILED_PATCHED_FL
 /// hasher is the cheap one, the keys being small integers.
 pub(crate) type SlotMap<V> = HashMap<u32, V, FxBuildHasher>;
 
+/// Inline small set of descriptor slot indices for reverse indexes (`texture_view_slots`,
+/// `buffer_bda_slots`). Avoids a heap-allocated `HashSet` for the common single-slot case.
+#[derive(Clone, Debug, Default)]
+pub(crate) enum SlotSet {
+    #[default]
+    Empty,
+    One(u32),
+    Many(Box<HashSet<u32, FxBuildHasher>>),
+}
+
+impl SlotSet {
+    #[inline]
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(_) => 1,
+            Self::Many(set) => set.len(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    #[inline]
+    #[cfg(test)]
+    pub(crate) fn contains(&self, slot: u32) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::One(only) => *only == slot,
+            Self::Many(set) => set.contains(&slot),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, slot: u32) -> bool {
+        match self {
+            Self::Empty => {
+                *self = Self::One(slot);
+                true
+            }
+            Self::One(existing) => {
+                if *existing == slot {
+                    return false;
+                }
+                let mut set = HashSet::with_capacity_and_hasher(2, FxBuildHasher);
+                set.insert(*existing);
+                set.insert(slot);
+                *self = Self::Many(Box::new(set));
+                true
+            }
+            Self::Many(set) => set.insert(slot),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn remove(&mut self, slot: u32) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::One(existing) => {
+                if *existing == slot {
+                    *self = Self::Empty;
+                    true
+                } else {
+                    false
+                }
+            }
+            Self::Many(set) => {
+                if !set.remove(&slot) {
+                    return false;
+                }
+                match set.len() {
+                    0 => *self = Self::Empty,
+                    1 => {
+                        if let Some(&only) = set.iter().next() {
+                            *self = Self::One(only);
+                        }
+                    }
+                    _ => {}
+                }
+                true
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn iter(&self) -> SlotSetIter<'_> {
+        match self {
+            Self::Empty => SlotSetIter::Empty,
+            Self::One(slot) => SlotSetIter::One(std::iter::once(*slot)),
+            Self::Many(set) => SlotSetIter::Many(set.iter()),
+        }
+    }
+}
+
+pub(crate) enum SlotSetIter<'a> {
+    Empty,
+    One(std::iter::Once<u32>),
+    Many(std::collections::hash_set::Iter<'a, u32>),
+}
+
+impl Iterator for SlotSetIter<'_> {
+    type Item = u32;
+
+    #[inline]
+    fn next(&mut self) -> Option<u32> {
+        match self {
+            Self::Empty => None,
+            Self::One(iter) => iter.next(),
+            Self::Many(iter) => iter.next().copied(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Empty => (0, Some(0)),
+            Self::One(iter) => iter.size_hint(),
+            Self::Many(iter) => iter.size_hint(),
+        }
+    }
+}
+
+impl ExactSizeIterator for SlotSetIter<'_> {}
+
+pub(crate) enum SlotSetIntoIter {
+    Empty,
+    One(std::iter::Once<u32>),
+    Many(std::collections::hash_set::IntoIter<u32>),
+}
+
+impl Iterator for SlotSetIntoIter {
+    type Item = u32;
+
+    #[inline]
+    fn next(&mut self) -> Option<u32> {
+        match self {
+            Self::Empty => None,
+            Self::One(iter) => iter.next(),
+            Self::Many(iter) => iter.next(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Empty => (0, Some(0)),
+            Self::One(iter) => iter.size_hint(),
+            Self::Many(iter) => iter.size_hint(),
+        }
+    }
+}
+
+impl ExactSizeIterator for SlotSetIntoIter {}
+
+impl<'a> IntoIterator for &'a SlotSet {
+    type Item = u32;
+    type IntoIter = SlotSetIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl IntoIterator for SlotSet {
+    type Item = u32;
+    type IntoIter = SlotSetIntoIter;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            Self::Empty => SlotSetIntoIter::Empty,
+            Self::One(slot) => SlotSetIntoIter::One(std::iter::once(slot)),
+            Self::Many(set) => SlotSetIntoIter::Many((*set).into_iter()),
+        }
+    }
+}
+
 /// The slots that name each texture view.
-pub(crate) type ViewSlots = HashMap<TextureViewId, HashSet<u32, FxBuildHasher>, FxBuildHasher>;
+pub(crate) type ViewSlots = HashMap<TextureViewId, SlotSet, FxBuildHasher>;
 
 /// Sparse reverse index mapping each non-zero host buffer device address to the slots naming it.
-pub(crate) type BufferBdaSlots = BTreeMap<u64, HashSet<u32, FxBuildHasher>>;
+pub(crate) type BufferBdaSlots = BTreeMap<u64, SlotSet>;
 
 /// Per-heap backing entry stored in [`DescriptorRegistry`].
 pub struct HeapEntry {
@@ -916,7 +1097,7 @@ pub(crate) fn apply_texture_view_slot_change(
     if let Some(prev) = old_view
         && let Some(slot_set) = index.get_mut(&prev)
     {
-        slot_set.remove(&slot);
+        slot_set.remove(slot);
         if slot_set.is_empty() {
             index.remove(&prev);
         }
@@ -956,12 +1137,92 @@ pub(crate) fn apply_buffer_bda_slot_change(
     if let Some(prev) = old_bda
         && let Some(slot_set) = index.get_mut(&prev)
     {
-        slot_set.remove(&slot);
+        slot_set.remove(slot);
         if slot_set.is_empty() {
             index.remove(&prev);
         }
     }
     if let Some(next) = new_bda {
         index.entry(next).or_default().insert(slot);
+    }
+}
+
+#[cfg(test)]
+mod slot_set_tests {
+    use super::SlotSet;
+
+    #[test]
+    fn slot_set_transitions_and_duplicates() {
+        let mut set = SlotSet::default();
+        assert!(set.is_empty());
+        assert_eq!(set.len(), 0);
+        assert!(!set.contains(10));
+        assert!(!set.remove(10));
+        assert_eq!(set.iter().collect::<Vec<_>>(), Vec::<u32>::new());
+
+        // 0 -> 1
+        assert!(set.insert(10));
+        assert!(matches!(set, SlotSet::One(10)));
+        assert!(!set.is_empty());
+        assert_eq!(set.len(), 1);
+        assert!(set.contains(10));
+        assert!(!set.contains(20));
+
+        // Duplicate insert in One & remove non-member
+        assert!(!set.insert(10));
+        assert!(!set.remove(20));
+        assert!(matches!(set, SlotSet::One(10)));
+        assert_eq!(set.iter().collect::<Vec<_>>(), vec![10]);
+
+        // 1 -> 2 (promote to Many)
+        assert!(set.insert(20));
+        assert!(matches!(set, SlotSet::Many(_)));
+        assert_eq!(set.len(), 2);
+        assert!(set.contains(10) && set.contains(20));
+
+        // Duplicate insert in Many & remove non-member
+        assert!(!set.insert(20));
+        assert!(!set.remove(30));
+        assert_eq!(set.len(), 2);
+
+        // 2 -> 3 -> 2
+        assert!(set.insert(30));
+        assert_eq!(set.len(), 3);
+        let mut items: Vec<u32> = (&set).into_iter().collect();
+        items.sort_unstable();
+        assert_eq!(items, vec![10, 20, 30]);
+        assert!(set.remove(20));
+        assert_eq!(set.len(), 2);
+        assert!(matches!(set, SlotSet::Many(_)));
+
+        // 2 -> 1 (demote back to One)
+        assert!(set.remove(10));
+        assert!(matches!(set, SlotSet::One(30)));
+        assert_eq!(set.len(), 1);
+        assert!(set.contains(30));
+        assert!(!set.contains(10));
+
+        // Duplicate remove of already-removed member
+        assert!(!set.remove(10));
+        assert_eq!(set.len(), 1);
+
+        // 1 -> 0
+        assert!(set.remove(30));
+        assert!(matches!(set, SlotSet::Empty));
+        assert!(set.is_empty());
+        assert_eq!(set.len(), 0);
+        assert_eq!(set.into_iter().collect::<Vec<_>>(), Vec::<u32>::new());
+
+        // IntoIterator for One and Many
+        let mut one = SlotSet::default();
+        one.insert(7);
+        assert_eq!(one.into_iter().collect::<Vec<_>>(), vec![7]);
+
+        let mut many = SlotSet::default();
+        many.insert(3);
+        many.insert(9);
+        let mut out: Vec<u32> = many.into_iter().collect();
+        out.sort_unstable();
+        assert_eq!(out, vec![3, 9]);
     }
 }

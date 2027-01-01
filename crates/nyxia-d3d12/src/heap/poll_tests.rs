@@ -119,8 +119,8 @@ fn a_slot_the_host_refused_is_written_by_the_next_submission() {
     let host: Arc<dyn HostGpu> = Arc::new(LargeHeapHost {
         inner: MockHost::new(),
         hold: Mutex::default(),
-        // The run, and the same slot on its own after it.
-        refuse: AtomicUsize::new(2),
+        // Refuse the single-slot write on the first submission.
+        refuse: AtomicUsize::new(1),
     });
     let registry = DescriptorRegistry::new();
     let entry = watched_heap(&registry, &host);

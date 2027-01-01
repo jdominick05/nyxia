@@ -1,5 +1,6 @@
-//! When noting the writes to a heap costs more than reading all of it: what the tracked syncs
-//! cost, the writers' faults included, is compared with what full reads of the same heap take.
+//! When noting the writes to a heap costs more than reading all of it: what the tracked
+//! take + scan cost (the writers' faults included) is compared with what full scan-only reads of
+//! the same heap take. Resolve, commit, and host descriptor writes are excluded from both sides.
 
 use std::time::Duration;
 
@@ -43,9 +44,10 @@ impl Budget {
         samples.get(samples.len() / 2).copied()
     }
 
-    /// A tracked sync took `took`, and `written_pages` pages had been written since the one
-    /// before. Where tracking costs more than full reads, returns how many syncs to read the
-    /// whole heap for, with its pages left writable.
+    /// A tracked sync's take + scan took `took` (excluding resolve, commit, and host writes), and
+    /// `written_pages` pages had been written since the one before. Where tracking costs more than
+    /// full scan-only reads, returns how many syncs to read the whole heap for, with its pages
+    /// left writable.
     pub(super) fn tracked(&mut self, took: Duration, written_pages: usize) -> Option<u32> {
         let faults = FAULT_COST.saturating_mul(u32::try_from(written_pages).unwrap_or(u32::MAX));
         let cost = took.saturating_add(faults);

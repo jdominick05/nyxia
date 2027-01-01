@@ -1365,7 +1365,7 @@ fn reverse_index_scrub_and_token_invalidation_on_large_heap_with_overwrites_and_
             .read()
             .unwrap()
             .get(&v_copied)
-            .map(HashSet::len),
+            .map(super::storage::SlotSet::len),
         Some(1)
     );
     let overwrite_copy = vec![DescriptorCopyChunk {
