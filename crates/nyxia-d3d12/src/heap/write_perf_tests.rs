@@ -98,6 +98,7 @@ fn make_placed_sv_heap(host: &Arc<dyn HostGpu>, count: u32, address: usize) -> A
             byte_len: count as usize * DESCRIPTOR_HANDLE_INCREMENT,
         }),
         com_ptr: AtomicUsize::new(0),
+        tracking: Default::default(),
     })
 }
 
@@ -124,6 +125,7 @@ fn make_placed_entry_no_host(count: u32, address: usize) -> Arc<HeapEntry> {
             byte_len: count as usize * DESCRIPTOR_HANDLE_INCREMENT,
         }),
         com_ptr: AtomicUsize::new(0),
+        tracking: Default::default(),
     })
 }
 
@@ -147,6 +149,7 @@ fn make_owned_entry_no_host(count: u32) -> Arc<HeapEntry> {
         last_synced: Default::default(),
         cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(storage)),
         com_ptr: AtomicUsize::new(0),
+        tracking: Default::default(),
     })
 }
 

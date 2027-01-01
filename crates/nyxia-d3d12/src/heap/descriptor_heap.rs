@@ -303,6 +303,7 @@ pub(crate) fn new_descriptor_heap_with_last_synced(
         last_synced,
         cpu_backing,
         com_ptr: AtomicUsize::new(0),
+        tracking: Default::default(),
     });
     let heap_id = match registry.try_insert(Arc::clone(&entry)) {
         Ok(id) => id,

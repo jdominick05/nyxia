@@ -313,11 +313,20 @@ mod platform {
         if queried < size_of::<MemoryBasicInformation>() {
             return None;
         }
+        let base = mbi.base_address as usize;
+        let (mut size, mut protect) = (mbi.region_size, mbi.protect);
+        // A page made read only to learn of writes to it is still writable to its owner.
+        if protect == PAGE_READONLY
+            && let Some(end) = nyxia_os::write_track::tracked_until(addr)
+        {
+            size = size.min(end.saturating_sub(base));
+            protect = PAGE_READWRITE;
+        }
         Some(RegionInfo {
-            base: mbi.base_address as usize,
-            size: mbi.region_size,
+            base,
+            size,
             state: mbi.state,
-            protect: mbi.protect,
+            protect,
         })
     }
 

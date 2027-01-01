@@ -380,11 +380,13 @@ impl ActiveHostImportRegistry {
             return None;
         }
         ranges.insert(base, end);
+        drop(ranges);
         Some(HostImportRangeGuard {
             ranges: Arc::clone(&self.ranges),
             base,
             guest_bytes: Arc::clone(&self.guest_bytes),
             marked_guest_bytes: 0,
+            _device: nyxia_os::write_track::device_hold(base, size),
         })
     }
 
@@ -441,6 +443,7 @@ impl ActiveHostImportRegistry {
             return None;
         }
         ranges.insert(start, end);
+        drop(ranges);
         Some((
             start,
             end,
@@ -449,6 +452,7 @@ impl ActiveHostImportRegistry {
                 base: start,
                 guest_bytes: Arc::clone(&self.guest_bytes),
                 marked_guest_bytes: 0,
+                _device: nyxia_os::write_track::device_hold(start, end - start),
             },
         ))
     }
@@ -500,14 +504,22 @@ impl ActiveHostImportRegistry {
 ///
 /// Must be dropped only after `host.destroy_buffer()` completes (or leaked via
 /// `std::mem::forget` if `wait_idle()` fails so the still-live GPU import stays reserved).
+/// While it lives, write tracking reads the memory every time: every import of guest memory has
+/// one from before the host is handed it, as the card's writes raise no fault.
 pub struct HostImportRangeGuard {
     ranges: Arc<Mutex<BTreeMap<usize, usize>>>,
     base: usize,
     guest_bytes: Arc<AtomicU64>,
     marked_guest_bytes: u64,
+    _device: nyxia_os::write_track::DeviceHold,
 }
 
 impl HostImportRangeGuard {
+    /// Name what the device holds this import as, for the write-tracking cover line.
+    pub(crate) fn used_as(&self, used_as: nyxia_os::write_track::DeviceUse) {
+        self._device.used_as(used_as);
+    }
+
     /// Count this reservation as imported guest memory until the guard is released. Reservations
     /// that import emulator-owned memory are left unmarked.
     pub(crate) fn mark_guest_import(&mut self) {

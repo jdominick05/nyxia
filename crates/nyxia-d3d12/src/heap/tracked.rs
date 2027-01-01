@@ -1,0 +1,472 @@
+//! Reading only the written pages of a placed shader-visible heap, or, to earn that trust,
+//! reading all of it and counting what the written pages would have missed.
+//!
+//! Off unless [`WriteTrackingMode::ENV`] asks for it. Where the heap's writes cannot be noted,
+//! every sync reads the whole heap as before. Where noting them costs more than that
+//! ([`Budget`]), the heap is read whole for a while with its pages left writable.
+
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
+
+use gantry_host_api::HostGpu;
+use nyxia_os::write_track::{Cover, TrackedWrites, WriteTracker};
+
+use super::encoding::DESCRIPTOR_HANDLE_INCREMENT;
+use super::registry::{DescriptorRegistry, HeapVisit};
+use super::storage::{HeapCpuBacking, HeapEntry};
+use super::track_budget::{Budget, WARMUP_FULL_READS};
+
+/// What is done with the written pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteTrackingMode {
+    /// Read the whole heap as without tracking, and count the changed slots that the written
+    /// pages did not hold.
+    Check,
+    /// Read only the written pages.
+    On,
+}
+
+impl WriteTrackingMode {
+    /// `check` or `on`; anything else leaves tracking off.
+    pub const ENV: &str = nyxia_os::write_track::ENV;
+
+    pub(crate) fn from_env() -> Option<Self> {
+        match std::env::var(Self::ENV).ok()?.as_str() {
+            "check" => Some(Self::Check),
+            "on" => Some(Self::On),
+            _ => None,
+        }
+    }
+}
+
+/// Syncs a heap waits before it is offered to the tracker again after a refusal or a loss.
+const RETRY_AFTER: u32 = 256;
+/// Stale runs kept before the whole heap is read instead.
+const MAX_STALE_RUNS: usize = 4096;
+/// Unwatched runs named in one line.
+const MAX_COVER_RUNS: usize = 16;
+
+pub(super) struct Tracking {
+    tracker: Arc<dyn WriteTracker>,
+    mode: WriteTrackingMode,
+    /// Full reads timed before a heap is tracked in `On`.
+    warmup: AtomicUsize,
+    stats: Stats,
+}
+
+#[derive(Default)]
+struct Stats {
+    syncs: AtomicU64,
+    started: AtomicU64,
+    refused: AtomicU64,
+    lost: AtomicU64,
+    written_slots: AtomicU64,
+    differing_slots: AtomicU64,
+    missed_slots: AtomicU64,
+    misses_reported: AtomicU64,
+    written_pages: AtomicU64,
+    changed_pages: AtomicU64,
+    gave_up: AtomicU64,
+}
+
+/// What a heap keeps for this.
+#[derive(Default)]
+pub(crate) struct HeapTracking {
+    /// Held across a whole sync, so that what one submission takes is synced before another
+    /// submission finds nothing left to take.
+    state: Mutex<State>,
+    /// Slots whose synced word no longer stands for what their memory holds, which no write
+    /// shows. Noted only while the heap is tracked.
+    stale: Mutex<Vec<Range<u32>>>,
+    tracked: AtomicBool,
+    /// The frame whose changed pages are being collected, and those already counted in it.
+    changed: Mutex<(u64, Vec<u64>)>,
+}
+
+#[derive(Default)]
+struct State {
+    writes: Option<Box<dyn TrackedWrites>>,
+    wait: u32,
+    /// Unwatched pages when their causes were last printed.
+    described: Option<usize>,
+    budget: Budget,
+}
+
+impl State {
+    /// Print what keeps pages of the heap unwatched, at the start and where their number changes.
+    fn describe_cover(&mut self, slots: u32) {
+        let Some(writes) = &self.writes else {
+            return;
+        };
+        let (_, unwatched) = writes.unwatched_pages();
+        if self.described != Some(unwatched) {
+            self.described = Some(unwatched);
+            let watched = writes.pages().saturating_sub(unwatched);
+            eprintln!("{}", cover_line(slots, watched, unwatched, &writes.cover()));
+        }
+    }
+}
+
+fn cover_line(slots: u32, watched: usize, unwatched: usize, cover: &[Cover]) -> String {
+    let mut line = format!(
+        "[nyxia-d3d12] descriptor write tracking heap_slots={slots} watched_pages={watched} \
+         unwatched_pages={unwatched}"
+    );
+    for (index, run) in cover.iter().take(MAX_COVER_RUNS).enumerate() {
+        line.push_str(if index == 0 { ": " } else { ", " });
+        line.push_str(&run.to_string());
+    }
+    if let Some(more) = cover
+        .len()
+        .checked_sub(MAX_COVER_RUNS)
+        .filter(|&more| more > 0)
+    {
+        line.push_str(&format!(", {more} more runs"));
+    }
+    line
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl HeapTracking {
+    /// The next sync must judge these slots again although their memory was not written.
+    pub(super) fn note_stale(&self, slots: Range<u32>) {
+        if !self.tracked.load(Ordering::SeqCst) || slots.is_empty() {
+            return;
+        }
+        let mut stale = lock(&self.stale);
+        if let Some(last) = stale.last_mut()
+            && slots.start >= last.start
+            && slots.start <= last.end
+        {
+            last.end = last.end.max(slots.end);
+        } else if stale.len() >= MAX_STALE_RUNS {
+            stale.clear();
+            stale.push(0..u32::MAX);
+        } else {
+            stale.push(slots);
+        }
+    }
+}
+
+/// What a submission learns of a heap synced here: whether it is covered, and the slots
+/// another sync disturbed.
+fn visit(up_to_date: bool, left: Vec<u32>) -> HeapVisit {
+    HeapVisit {
+        covered: up_to_date,
+        left: left.into_iter().map(|slot| (slot, 1)).collect(),
+    }
+}
+
+/// The pages a placed heap's changed slots lie in, counted from its first page: how many this
+/// sync changed, and how many of those no sync of this frame had yet.
+pub(super) fn changed_pages(
+    entry: &HeapEntry,
+    address: usize,
+    slots: impl Iterator<Item = u32>,
+    frame: u64,
+) -> (u64, u64) {
+    const PAGE: usize = 4096;
+    let mut pages: Vec<usize> = slots
+        .map(|slot| (address + slot as usize * DESCRIPTOR_HANDLE_INCREMENT) / PAGE - address / PAGE)
+        .collect();
+    pages.sort_unstable();
+    pages.dedup();
+    let Some(&last) = pages.last() else {
+        return (0, 0);
+    };
+    let mut seen = lock(&entry.tracking.changed);
+    if seen.0 != frame {
+        seen.0 = frame;
+        seen.1.clear();
+    }
+    if seen.1.len() <= last / 64 {
+        seen.1.resize(last / 64 + 1, 0);
+    }
+    let mut first_in_frame = 0;
+    for &page in &pages {
+        let (word, bit) = (&mut seen.1[page / 64], 1 << (page % 64));
+        first_in_frame += u64::from(*word & bit == 0);
+        *word |= bit;
+    }
+    (pages.len() as u64, first_in_frame)
+}
+
+/// The slots that byte ranges of a heap touch.
+fn slots_of(bytes: &[Range<usize>]) -> impl Iterator<Item = Range<u32>> + '_ {
+    bytes.iter().map(|range| {
+        let first = range.start / DESCRIPTOR_HANDLE_INCREMENT;
+        let end = range.end.div_ceil(DESCRIPTOR_HANDLE_INCREMENT);
+        first as u32..end as u32
+    })
+}
+
+/// Sorted runs without overlap, below `count`.
+fn merged(mut runs: Vec<Range<u32>>, count: u32) -> Vec<Range<u32>> {
+    runs.sort_unstable_by_key(|run| run.start);
+    let mut found: Vec<Range<u32>> = Vec::with_capacity(runs.len());
+    for run in runs {
+        let run = run.start.min(count)..run.end.min(count);
+        if run.is_empty() {
+            continue;
+        }
+        match found.last_mut() {
+            Some(last) if run.start <= last.end => last.end = last.end.max(run.end),
+            _ => found.push(run),
+        }
+    }
+    found
+}
+
+fn covers(runs: &[Range<u32>], slot: u32) -> bool {
+    let after = runs.partition_point(|run| run.start <= slot);
+    after > 0 && slot < runs[after - 1].end
+}
+
+impl DescriptorRegistry {
+    /// Sync placed shader-visible heaps by their written pages, as `mode` says. Set once.
+    pub(crate) fn set_write_tracking(
+        &self,
+        tracker: Arc<dyn WriteTracker>,
+        mode: WriteTrackingMode,
+    ) {
+        let _ = self.write_tracking.set(Tracking {
+            tracker,
+            mode,
+            warmup: AtomicUsize::new(WARMUP_FULL_READS),
+            stats: Stats::default(),
+        });
+    }
+
+    /// Note how long a full read of a heap takes, as a sync without tracking would do it.
+    fn read_whole(&self, host: &dyn HostGpu, entry: &HeapEntry, budget: &mut Budget) -> HeapVisit {
+        let count = entry.desc.num_descriptors;
+        let mut left = Vec::new();
+        let began = Instant::now();
+        let all =
+            self.sync_heap_range_observed(host, entry, 0, count, "heap_scan", &mut left, None);
+        budget.full_read(began.elapsed());
+        visit(all, left)
+    }
+
+    /// Sync a whole placed heap with the help of write tracking. `None` when it takes no part,
+    /// and the caller does with it what it would do without.
+    pub(super) fn sync_written(
+        &self,
+        host: &dyn HostGpu,
+        entry: &HeapEntry,
+        whole: bool,
+    ) -> Option<HeapVisit> {
+        let tracking = self.write_tracking.get()?;
+        let HeapCpuBacking::Placed(backing) = &entry.cpu_backing else {
+            return None;
+        };
+        let count = entry.desc.num_descriptors;
+        let mut state = lock(&entry.tracking.state);
+        if state.writes.is_none() {
+            // Tracking begins with a read of the whole heap, so only where one is due.
+            if !whole {
+                return None;
+            }
+            let warming = tracking.mode == WriteTrackingMode::On
+                && state.budget.full_reads() < tracking.warmup.load(Ordering::Relaxed);
+            if state.wait > 0 || warming {
+                state.wait = state.wait.saturating_sub(1);
+                return Some(self.read_whole(host, entry, &mut state.budget));
+            }
+            entry.tracking.tracked.store(true, Ordering::SeqCst);
+            lock(&entry.tracking.stale).clear();
+            state.writes = tracking.tracker.track(backing.address, backing.byte_len);
+            if state.writes.is_none() {
+                entry.tracking.tracked.store(false, Ordering::SeqCst);
+                state.wait = RETRY_AFTER;
+                tracking.stats.refused.fetch_add(1, Ordering::Relaxed);
+                tracking.report(None);
+                return Some(self.read_whole(host, entry, &mut state.budget));
+            }
+            tracking.stats.started.fetch_add(1, Ordering::Relaxed);
+            // Noting began before this read, so a write made during it is reported later.
+            let mut left = Vec::new();
+            let all =
+                self.sync_heap_range_observed(host, entry, 0, count, "heap_scan", &mut left, None);
+            if !all {
+                entry.tracking.note_stale(0..count);
+            }
+            state.described = None;
+            state.describe_cover(count);
+            return Some(visit(all, left));
+        }
+
+        let began = Instant::now();
+        let writes = state.writes.as_ref()?;
+        let Some(taken) = writes.take() else {
+            state.writes = None;
+            state.wait = RETRY_AFTER;
+            entry.tracking.tracked.store(false, Ordering::SeqCst);
+            tracking.stats.lost.fetch_add(1, Ordering::Relaxed);
+            tracking.report(None);
+            return whole.then(|| self.read_whole(host, entry, &mut state.budget));
+        };
+        let stale = std::mem::take(&mut *lock(&entry.tracking.stale));
+        let written: Vec<Range<u32>> =
+            merged(slots_of(&taken.ranges).chain(stale).collect(), count);
+        tracking.stats.written_slots.fetch_add(
+            written
+                .iter()
+                .map(|run| u64::from(run.end - run.start))
+                .sum(),
+            Ordering::Relaxed,
+        );
+        tracking
+            .stats
+            .written_pages
+            .fetch_add(taken.written_pages as u64, Ordering::Relaxed);
+        crate::frame_cost::add_descriptor_written_pages(taken.written_pages as u64);
+
+        let mut left = Vec::new();
+        let up_to_date = match tracking.mode {
+            WriteTrackingMode::On => {
+                let all = self.sync_heap_runs(host, entry, &written, "dirty_page", &mut left, None);
+                if !all {
+                    for run in &written {
+                        entry.tracking.note_stale(run.clone());
+                    }
+                }
+                all
+            }
+            WriteTrackingMode::Check => {
+                let mut differing = Vec::new();
+                let all = self.sync_heap_range_observed(
+                    host,
+                    entry,
+                    0,
+                    count,
+                    "heap_scan",
+                    &mut left,
+                    Some(&mut differing),
+                );
+                // What was written while the heap was read is noted by now: a write raises its
+                // fault before it lands.
+                if let Some(since) = writes.peek() {
+                    let marked = lock(&entry.tracking.stale).clone();
+                    let covered = written.into_iter().chain(marked).chain(slots_of(&since));
+                    tracking.compare(&differing, &merged(covered.collect(), count));
+                }
+                if !all {
+                    entry.tracking.note_stale(0..count);
+                }
+                all
+            }
+        };
+        tracking.report(Some(&**writes));
+        state.describe_cover(count);
+        if tracking.mode == WriteTrackingMode::On
+            && let Some(wait) = state.budget.tracked(began.elapsed(), taken.written_pages)
+        {
+            // Dropping the tracked range gives every page its protection back.
+            state.writes = None;
+            state.wait = wait;
+            entry.tracking.tracked.store(false, Ordering::SeqCst);
+            tracking.stats.gave_up.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(visit(up_to_date, left))
+    }
+
+    /// How often tracking was started and given up, and the pages the takes found written.
+    #[cfg(test)]
+    pub(super) fn write_tracking_totals(&self) -> (u64, u64, u64) {
+        self.write_tracking.get().map_or((0, 0, 0), |t| {
+            let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+            (
+                load(&t.stats.started),
+                load(&t.stats.gave_up),
+                load(&t.stats.written_pages),
+            )
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_write_tracking_warmup(&self, full_reads: usize) {
+        if let Some(tracking) = self.write_tracking.get() {
+            tracking.warmup.store(full_reads, Ordering::Relaxed);
+        }
+    }
+
+    /// Slots the written pages missed since tracking began, in check mode.
+    #[cfg(test)]
+    pub(crate) fn write_tracking_misses(&self) -> u64 {
+        self.write_tracking
+            .get()
+            .map_or(0, |t| t.stats.missed_slots.load(Ordering::Relaxed))
+    }
+}
+
+impl DescriptorRegistry {
+    /// Add to the totals of the tracking report.
+    pub(super) fn note_changed_pages(&self, pages: u64) {
+        if let Some(tracking) = self.write_tracking.get() {
+            tracking
+                .stats
+                .changed_pages
+                .fetch_add(pages, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn tracks_writes(&self) -> bool {
+        self.write_tracking.get().is_some()
+    }
+}
+
+impl Tracking {
+    fn compare(&self, differing: &[u32], covered: &[Range<u32>]) {
+        self.stats
+            .differing_slots
+            .fetch_add(differing.len() as u64, Ordering::Relaxed);
+        let mut missed = differing.iter().filter(|&&slot| !covers(covered, slot));
+        let Some(&first) = missed.next() else {
+            return;
+        };
+        let count = 1 + missed.count() as u64;
+        self.stats.missed_slots.fetch_add(count, Ordering::Relaxed);
+        if self.stats.misses_reported.fetch_add(1, Ordering::Relaxed) < 16 {
+            eprintln!("[nyxia-d3d12] descriptor write tracking missed slots={count} first={first}");
+        }
+    }
+
+    /// The running totals, often enough that a launch that is stopped has printed them.
+    fn report(&self, writes: Option<&dyn TrackedWrites>) {
+        let stats = &self.stats;
+        let syncs = stats.syncs.fetch_add(1, Ordering::Relaxed) + 1;
+        if !syncs.is_power_of_two() && syncs % 1024 != 0 {
+            return;
+        }
+        let (hot, unwatched) = writes.map_or((0, 0), TrackedWrites::unwatched_pages);
+        let watched = writes.map_or(0, |writes| writes.pages().saturating_sub(unwatched));
+        let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        eprintln!(
+            "[nyxia-d3d12] descriptor write tracking mode={:?} syncs={syncs} written_slots={} \
+             differing_slots={} missed_slots={} faults={} written_pages={} changed_pages={} \
+             hot_pages={hot} watched_pages={watched} unwatched_pages={unwatched} started={} \
+             refused={} lost={} gave_up={}",
+            self.mode,
+            load(&stats.written_slots),
+            load(&stats.differing_slots),
+            load(&stats.missed_slots),
+            nyxia_os::write_track::faults(),
+            load(&stats.written_pages),
+            load(&stats.changed_pages),
+            load(&stats.started),
+            load(&stats.refused),
+            load(&stats.lost),
+            load(&stats.gave_up),
+        );
+    }
+}
+
+#[cfg(test)]
+#[path = "tracked_tests.rs"]
+mod tests;

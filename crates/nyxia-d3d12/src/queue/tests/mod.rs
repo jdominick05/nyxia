@@ -7489,6 +7489,7 @@ mod issue_1038_tests {
                 last_reconciled_shadow_gen: AtomicU64::new(0),
                 last_synced: Default::default(),
                 com_ptr: std::sync::atomic::AtomicUsize::new(0),
+                tracking: Default::default(),
             });
             entry.set_buffer_view_meta(
                 0,

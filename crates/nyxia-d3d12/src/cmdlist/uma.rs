@@ -2079,6 +2079,7 @@ impl UmaAutoImporter {
                     }
                     let mut range_guard = range_guard;
                     range_guard.mark_guest_import();
+                    range_guard.used_as(nyxia_os::write_track::DeviceUse::ClampedSlab);
                     imported.push(ImportedUmaSlab {
                         base: clamped_start,
                         size: clamped_size,

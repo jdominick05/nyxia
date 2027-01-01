@@ -803,6 +803,12 @@ pub struct DescriptorScans {
     /// Blocks of 64 slots whose tokens differed from the ones last synced. A rewrite of the same
     /// token does not count.
     pub changed_blocks: u64,
+    /// 4 KiB pages of placed heaps that held a changed slot, summed over the submissions' syncs.
+    pub changed_pages: u64,
+    /// The same, counting a page once a frame.
+    pub changed_pages_frame: u64,
+    /// Pages a write was noted for by write tracking. Zero without it.
+    pub written_pages: u64,
     /// Slots whose new descriptor was written to the host.
     pub mirrored_slots: u64,
     /// Slots the host was given a null descriptor for.
@@ -962,6 +968,9 @@ fn descriptor_scans(
         token_shared_hits,
         copied_slots,
         copied_runs,
+        changed_pages,
+        changed_pages_frame,
+        written_pages,
     ] = std::array::from_fn(|i| now[i].saturating_sub(seen[i]));
     let measured_ms = if cycles == 0 {
         0.0
@@ -973,6 +982,9 @@ fn descriptor_scans(
         heapless_submissions,
         slots,
         changed_blocks,
+        changed_pages,
+        changed_pages_frame,
+        written_pages,
         mirrored_slots,
         cleared_slots,
         left_slots,
@@ -1124,6 +1136,23 @@ pub(crate) fn add_descriptor_slot_results(mirrored: u64, cleared: u64, left: u64
 /// Count blocks of descriptor slots that had changed.
 pub(crate) fn add_descriptor_changed_blocks(blocks: u64) {
     add_descriptor_entries([(totals::desc::CHANGED_BLOCKS, blocks)]);
+}
+
+/// Count the 4 KiB pages one sync of a placed heap changed, and those new in this frame.
+pub(crate) fn add_descriptor_changed_pages(pages: u64, first_in_frame: u64) {
+    if enabled() {
+        add_descriptor_entries([
+            (totals::desc::CHANGED_PAGES, pages),
+            (totals::desc::CHANGED_PAGES_FRAME, first_in_frame),
+        ]);
+    }
+}
+
+/// Count the pages write tracking noted a write for.
+pub(crate) fn add_descriptor_written_pages(pages: u64) {
+    if enabled() {
+        add_descriptor_entries([(totals::desc::WRITTEN_PAGES, pages)]);
+    }
 }
 
 /// Count one exclusive write lock taken on the descriptor token table.
@@ -1694,6 +1723,13 @@ pub fn format_slow_frame(f: &SlowFrame) -> String {
             " desc_token_exclusive_locks={} desc_token_shared_hits={} \
              desc_copied_slots={} desc_copied_runs={}",
             d.token_exclusive_locks, d.token_shared_hits, d.copied_slots, d.copied_runs
+        );
+    }
+    if d.changed_pages > 0 || d.changed_pages_frame > 0 || d.written_pages > 0 {
+        let _ = write!(
+            line,
+            " desc_changed_pages={} desc_changed_pages_frame={} desc_written_pages={}",
+            d.changed_pages, d.changed_pages_frame, d.written_pages
         );
     }
     if f.uploads.staged_bytes > 0 {

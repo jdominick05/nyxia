@@ -152,6 +152,7 @@ pub(super) fn execute_request(req: &DStorageRequest) -> i32 {
             // writable, and pinned for this call (or verified host memory in untracked tests).
             let dst_slice =
                 unsafe { std::slice::from_raw_parts_mut(dst.buffer as *mut u8, read_len) };
+            let _writing = nyxia_os::write_track::host_write(dst.buffer as usize, read_len);
             match file.vfs.read_at(&file.handle, src.offset, dst_slice) {
                 Ok(n) if n == read_len => {
                     notify_guest_write(dst.buffer as u64, read_len);
@@ -319,6 +320,7 @@ fn read_file_into_xbox(
     if end > file.file_size {
         return DStorageRequestResult::err(E_HANDLE_EOF, "src_eof", file.file_size);
     }
+    let _writing = nyxia_os::write_track::host_write(dst.as_mut_ptr() as usize, dst.len());
     match file.vfs.read_at(&file.handle, src.file_offset, dst) {
         Ok(n) if n == dst.len() => DStorageRequestResult::OK,
         Ok(n) => DStorageRequestResult::err(E_HANDLE_EOF, "src_eof", n as u64),
