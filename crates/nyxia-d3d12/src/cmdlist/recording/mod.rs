@@ -1470,9 +1470,11 @@ pub(crate) fn retire_inline_upload_blocks(
         }
         return;
     }
-    // Pair with `Recording::ensure_recording_epoch`'s `SeqCst` fence so any concurrent recorder
-    // that already resolved a block from `buffer_addrs` has already pinned
-    // `recording_epoch <= current_epoch`.
+    // Pair with `Recording::ensure_recording_epoch`'s `SeqCst` fence: direct setters follow
+    // pin-before-resolve (`EpochForLookup`) discipline so any concurrent recorder that already
+    // resolved a block from `buffer_addrs` has pinned `recording_epoch <= current_epoch` before
+    // `retire_via_reaper` reads `DeviceTimeline`, while descriptor-mediated references are guarded
+    // by `DeferredBufferReaper`'s Phase 1 invalidation and Phase 2 reap-time scrub.
     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     if let Some(reaper) = deferred_reaper.filter(|r| r.has_timeline()) {
         for block in blocks {
