@@ -987,10 +987,18 @@ impl XboxTextureGuestBacking {
             if rel_start >= rel_end {
                 continue;
             }
-            if let Some(last) = runs.last_mut()
-                && last.end == rel_start
-            {
-                last.end = rel_end;
+            if let Some(last) = runs.last_mut() {
+                if rel_start < last.end {
+                    // Reject unsorted or overlapping runs from an untrusted pinner so
+                    // `PinnedGuestBytes` keeps its strictly sorted, disjoint, non-adjacent
+                    // invariant.
+                    return None;
+                }
+                if last.end == rel_start {
+                    last.end = rel_end;
+                } else {
+                    runs.push(rel_start..rel_end);
+                }
             } else {
                 runs.push(rel_start..rel_end);
             }

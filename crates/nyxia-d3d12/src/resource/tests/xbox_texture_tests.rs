@@ -5659,7 +5659,7 @@ fn pin_readable_guest_bytes_uses_single_lock_batched_callback_and_falls_back_cle
     // 4. Batched unsupported (`None`): falls back cleanly to query + pin_readable.
     let backing_fallback = XboxTextureGuestBacking::new(
         base,
-        layout,
+        layout.clone(),
         Arc::clone(&query),
         rd.format,
         Format::R8G8B8A8Unorm,
@@ -5710,5 +5710,66 @@ fn pin_readable_guest_bytes_uses_single_lock_batched_callback_and_falls_back_cle
         result: Some(vec![(lin_base, lin_total / 2)]),
     })));
     assert!(backing_lin.pin_readable_guest_bytes().is_none());
+    assert_eq!(active.load(Ordering::Acquire), 0);
+
+    // 6. Unsorted or overlapping batched runs are rejected and drop all pins immediately, while
+    //    adjacent runs coalesce cleanly into one sorted disjoint run.
+    let backing_unsorted = XboxTextureGuestBacking::new(
+        base,
+        layout.clone(),
+        Arc::clone(&query),
+        rd.format,
+        Format::R8G8B8A8Unorm,
+        TextureId::new(6, 0),
+        GpuResourceState::Common,
+    )
+    .with_memory_pinner(Some(Arc::new(BatchedPinner {
+        active: Arc::clone(&active),
+        batched_calls: Arc::clone(&batched_calls),
+        pin_calls: Arc::clone(&pin_calls),
+        result: Some(vec![(base + 8192, 4096), (base, 4096)]),
+    })));
+    assert!(backing_unsorted.pin_readable_guest_bytes().is_none());
+    assert_eq!(active.load(Ordering::Acquire), 0);
+
+    let backing_overlap = XboxTextureGuestBacking::new(
+        base,
+        layout.clone(),
+        Arc::clone(&query),
+        rd.format,
+        Format::R8G8B8A8Unorm,
+        TextureId::new(7, 0),
+        GpuResourceState::Common,
+    )
+    .with_memory_pinner(Some(Arc::new(BatchedPinner {
+        active: Arc::clone(&active),
+        batched_calls: Arc::clone(&batched_calls),
+        pin_calls: Arc::clone(&pin_calls),
+        result: Some(vec![(base, 8192), (base + 4096, 8192)]),
+    })));
+    assert!(backing_overlap.pin_readable_guest_bytes().is_none());
+    assert_eq!(active.load(Ordering::Acquire), 0);
+
+    let backing_adj = XboxTextureGuestBacking::new(
+        base,
+        layout,
+        Arc::clone(&query),
+        rd.format,
+        Format::R8G8B8A8Unorm,
+        TextureId::new(8, 0),
+        GpuResourceState::Common,
+    )
+    .with_memory_pinner(Some(Arc::new(BatchedPinner {
+        active: Arc::clone(&active),
+        batched_calls: Arc::clone(&batched_calls),
+        pin_calls: Arc::clone(&pin_calls),
+        result: Some(vec![(base, 4096), (base + 4096, 4096)]),
+    })));
+    let pinned_adj = backing_adj
+        .pin_readable_guest_bytes()
+        .expect("adjacent runs should coalesce");
+    assert_eq!(pinned_adj.verified_runs(), vec![0..8192]);
+    assert_eq!(active.load(Ordering::Acquire), 2);
+    drop(pinned_adj);
     assert_eq!(active.load(Ordering::Acquire), 0);
 }

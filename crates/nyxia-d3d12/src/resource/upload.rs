@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use gantry_host_api::resource::MemoryClass;
 use gantry_host_api::{GpuError, GpuResult, HostGpu};
@@ -1323,37 +1323,10 @@ impl ColdScanBudget {
     }
 }
 
-/// Minimum wall-clock interval between consecutive [`UploadTracker::take_turns`] passes within
-/// the same presented frame so back-to-back `ExecuteCommandLists` submissions do not re-scan
-/// watched textures on every submit.
-pub(super) const TAKE_TURNS_MIN_INTERVAL: Duration = Duration::from_millis(8);
-
-#[derive(Debug, Default)]
-struct TurnsThrottle {
-    last_frame: Option<u64>,
-    last_run: Option<Instant>,
-}
-
-impl TurnsThrottle {
-    fn should_run(&mut self, frame: u64, now: Instant, force: bool) -> bool {
-        let due = force
-            || self.last_frame != Some(frame)
-            || self
-                .last_run
-                .is_none_or(|last| now.saturating_duration_since(last) >= TAKE_TURNS_MIN_INTERVAL);
-        if due {
-            self.last_frame = Some(frame);
-            self.last_run = Some(now);
-        }
-        due
-    }
-}
-
 /// Device-wide tracker of live Upload resources for persistent-map flushing on submit.
 pub struct UploadTracker {
     buckets: Mutex<UploadBuckets>,
     cold_budget: Mutex<ColdScanBudget>,
-    turns_throttle: Mutex<TurnsThrottle>,
     wake: Arc<TrackerWakeState>,
     /// Data-only records of the live resource textures (memory ledger).
     pub(crate) resource_textures: Arc<crate::mem_ledger::ResourceTextureLedger>,
@@ -1427,7 +1400,6 @@ impl UploadTracker {
         Self {
             buckets: Mutex::new(UploadBuckets::default()),
             cold_budget: Mutex::new(ColdScanBudget::default()),
-            turns_throttle: Mutex::new(TurnsThrottle::default()),
             wake: Arc::new(TrackerWakeState::default()),
             staging_reaper: Arc::new(XboxTextureStagingReaper::new_shared(None)),
             submission_window: AtomicU64::new(0),
@@ -1494,7 +1466,6 @@ impl UploadTracker {
         Self {
             buckets: Mutex::new(UploadBuckets::default()),
             cold_budget: Mutex::new(ColdScanBudget::default()),
-            turns_throttle: Mutex::new(TurnsThrottle::default()),
             wake: Arc::new(TrackerWakeState::default()),
             staging_reaper: Arc::new(XboxTextureStagingReaper::new_shared(Some(Arc::downgrade(
                 host,
@@ -2125,13 +2096,6 @@ impl UploadTracker {
         now
     }
 
-    fn should_take_turns(&self, frame: u64, now: Instant, force: bool) -> bool {
-        self.turns_throttle
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .should_run(frame, now, force)
-    }
-
     /// List the watched textures whose turn finds something new.
     fn take_turns(&self) {
         let _cost = crate::frame_cost::scope(crate::frame_cost::Category::TexturePinScan);
@@ -2485,16 +2449,12 @@ impl UploadTracker {
         // overlapping textures re-verify immediately and overlapping cold buffers promote to hot.
         let (priority_placed, priority_inline_no_host, prioritized_ptrs) =
             self.drain_guest_write_notifications(tracker_host.as_ref());
-        let force_full = self.force_full_flush.load(Ordering::Relaxed);
-        let current_frame = self.current_frame();
         // First the comparisons put off, which may add to the list.
         self.run_rechecks();
         let mut failed = KeptBack::new();
         if let Some(host) = tracker_host.as_ref() {
             // Only with a host to flush the list they add to.
-            if self.should_take_turns(current_frame, started, force_full) {
-                self.take_turns();
-            }
+            self.take_turns();
             let (lost, kept_back) = self.send_first_uploads(host);
             if let Some(error) = lost {
                 return (Err(error), 0);
@@ -2502,6 +2462,8 @@ impl UploadTracker {
             failed = kept_back;
         }
 
+        let force_full = self.force_full_flush.load(Ordering::Relaxed);
+        let current_frame = self.current_frame();
         let pending_budget = self.pending_budget_bytes.load(Ordering::Relaxed);
         let mut remaining_pending_budget = pending_budget;
         let mut oversized_admitted = false;
@@ -3011,53 +2973,5 @@ impl UploadTracker {
             None => Ok(()),
         };
         (result, skipped_clean)
-    }
-}
-
-#[cfg(test)]
-mod turns_throttle_tests {
-    use super::*;
-
-    #[test]
-    fn throttles_same_frame_within_interval_and_runs_on_new_frame_elapsed_or_force() {
-        let mut throttle = TurnsThrottle::default();
-        let t0 = Instant::now();
-        assert!(throttle.should_run(1, t0, false), "first call runs");
-        assert!(
-            !throttle.should_run(1, t0 + Duration::from_millis(2), false),
-            "same frame within interval is skipped"
-        );
-        assert!(
-            !throttle.should_run(1, t0 + Duration::from_millis(7), false),
-            "still inside 8 ms window"
-        );
-        assert!(
-            throttle.should_run(1, t0 + TAKE_TURNS_MIN_INTERVAL, false),
-            "runs once minimum interval elapses"
-        );
-        assert!(
-            !throttle.should_run(
-                1,
-                t0 + TAKE_TURNS_MIN_INTERVAL + Duration::from_millis(1),
-                false
-            ),
-            "re-arms after running"
-        );
-        assert!(
-            throttle.should_run(
-                2,
-                t0 + TAKE_TURNS_MIN_INTERVAL + Duration::from_millis(1),
-                false
-            ),
-            "new frame runs immediately"
-        );
-        assert!(
-            throttle.should_run(
-                2,
-                t0 + TAKE_TURNS_MIN_INTERVAL + Duration::from_millis(2),
-                true
-            ),
-            "force runs immediately even within same frame and interval"
-        );
     }
 }
