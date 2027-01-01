@@ -128,7 +128,11 @@ impl ShadowArenaCore {
             let chunk_len = (eff_size - offset).min(chunk_cap);
             let desc = BufferDesc::new(chunk_len, shadow_usage).in_memory(MemoryClass::Device);
             let buf_id = match self.host.create_buffer(&desc) {
-                Ok(id) => id,
+                Ok(id) => {
+                    self.deferred_buffer_reaper
+                        .note_live_buffer(&*self.host, id, chunk_len);
+                    id
+                }
                 Err(err) => {
                     for c in chunks {
                         self.host.destroy_buffer(c.buffer_id);

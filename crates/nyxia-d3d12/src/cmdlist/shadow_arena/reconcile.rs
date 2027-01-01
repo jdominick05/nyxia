@@ -685,8 +685,11 @@ where
             match host.write_descriptors(host_heap, patch.slot, &[desc]) {
                 Ok(()) => {
                     host.descriptors_written(DescriptorRange::new(host_heap, patch.slot, 1));
-                    *target_slot = CpuDescriptorSlot::Shader(desc);
+                    let old_slot = *target_slot;
+                    let new_slot = CpuDescriptorSlot::Shader(desc);
+                    *target_slot = new_slot;
                     heap.mark_slot_written(patch.slot);
+                    heap.track_buffer_bda_slot_change(patch.slot, old_slot, new_slot);
                     live_meta.currently_shadow = patch.target_is_shadow;
                 }
                 Err(GpuError::DeviceLost) => {

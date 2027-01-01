@@ -143,6 +143,36 @@ impl UmaAutoImporter {
         // concurrent recorder sees `evicted == true` (`SeqCst` load) or `current_epoch` /
         // `is_epoch_active_pinned` observes its active epoch and defers `destroy_buffer`.
         fence(Ordering::SeqCst);
+        let descriptors = active_reaper.as_ref().and_then(|r| r.descriptors());
+        let slab_host_ranges: Vec<Option<(u64, u64)>> = evicted_slabs
+            .iter()
+            .map(|slab| {
+                descriptors.as_ref().and_then(|_| {
+                    crate::resource::buffer_bda_range(&*self.host, slab.buf_id, slab.size)
+                })
+            })
+            .collect();
+        let placed_host_ranges: Vec<Option<(u64, u64)>> = evicted_placed
+            .iter()
+            .map(|backing| {
+                descriptors.as_ref().and_then(|_| {
+                    crate::resource::buffer_bda_range(&*self.host, backing.buf_id, backing.size)
+                })
+            })
+            .collect();
+        let scrub_ranges: Vec<(u64, u64)> = slab_host_ranges
+            .iter()
+            .chain(placed_host_ranges.iter())
+            .copied()
+            .flatten()
+            .collect();
+        // Phase 1: immediately invalidate tokens and mark dead BDA ranges without mutating live
+        // host descriptor heaps while GPU work may still be in flight.
+        if !scrub_ranges.is_empty()
+            && let Some(ref descriptors) = descriptors
+        {
+            let _ = descriptors.invalidate_buffer_views(&scrub_ranges);
+        }
         if let Some(ref timeline) = self.device_timeline {
             // Capture `current_epoch()` strictly BEFORE `snapshot_tickets()` so any open or
             // closed-unsubmitted command list referencing these slabs is either pinned in
@@ -156,12 +186,15 @@ impl UmaAutoImporter {
                 // until the recording epoch finishes, so callers observe the pin cleanly), or
                 // fail closed if no reaper is attached.
                 if let Some(reaper) = active_reaper {
-                    for slab in evicted_slabs {
+                    for (slab, host_bda_range) in
+                        evicted_slabs.into_iter().zip(slab_host_ranges.into_iter())
+                    {
                         reaper.retire_or_drain_on_resource_drop(
                             &*self.host,
                             crate::resource::RetiredBuffer {
                                 buf_id: slab.buf_id,
                                 estimated_bytes: slab.size,
+                                host_bda_range,
                                 pin: Some(slab.pin),
                                 range_guard: Some(slab.range_guard),
                                 guest_allocation: None,
@@ -170,12 +203,16 @@ impl UmaAutoImporter {
                             },
                         );
                     }
-                    for backing in evicted_placed {
+                    for (backing, host_bda_range) in evicted_placed
+                        .into_iter()
+                        .zip(placed_host_ranges.into_iter())
+                    {
                         reaper.retire_or_drain_on_resource_drop(
                             &*self.host,
                             crate::resource::RetiredBuffer {
                                 buf_id: backing.buf_id,
                                 estimated_bytes: backing.size,
+                                host_bda_range,
                                 pin: Some(backing.pin),
                                 range_guard: Some(backing.range_guard),
                                 guest_allocation: None,
@@ -205,10 +242,23 @@ impl UmaAutoImporter {
                         crate::resource::DEFAULT_TIMELINE_RECLAIM_TIMEOUT,
                     )
                     .is_ok();
+            // Phase 2: scrub host descriptor heap slots strictly before destroying evicted buffers.
+            if quiesced
+                && !scrub_ranges.is_empty()
+                && let Some(ref descriptors) = descriptors
+            {
+                let _ = descriptors.scrub_buffer_views(&*self.host, &scrub_ranges);
+            }
             self.finish_eviction(quiesced, evicted_slabs, evicted_placed);
             return evicted_spans;
         }
         let quiesced = self.host.wait_idle().is_ok();
+        if quiesced
+            && !scrub_ranges.is_empty()
+            && let Some(ref descriptors) = descriptors
+        {
+            let _ = descriptors.scrub_buffer_views(&*self.host, &scrub_ranges);
+        }
         self.finish_eviction(quiesced, evicted_slabs, evicted_placed);
         evicted_spans
     }

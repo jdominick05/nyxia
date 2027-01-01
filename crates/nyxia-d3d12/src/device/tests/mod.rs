@@ -17510,6 +17510,7 @@ fn recording_epoch_pins_open_and_closed_unsubmitted_cmdlists_and_ignores_idle() 
             RetiredBuffer {
                 buf_id: idle_buf,
                 estimated_bytes: 64,
+                host_bda_range: None,
                 pin: None,
                 range_guard: None,
                 guest_allocation: None,
@@ -17567,6 +17568,7 @@ fn recording_epoch_pins_open_and_closed_unsubmitted_cmdlists_and_ignores_idle() 
             RetiredBuffer {
                 buf_id: pinned_buf,
                 estimated_bytes: 64,
+                host_bda_range: None,
                 pin: None,
                 range_guard: None,
                 guest_allocation: None,

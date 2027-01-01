@@ -106,7 +106,7 @@ pub(in crate::device) fn create_committed_buffer_with_guest(
     let active_host_imports = &state.active_host_imports;
     let virtual_allocation_query = state.virtual_allocation_query.as_ref();
     let create_host_buf = || {
-        retry_after_reclaim(
+        let created = retry_after_reclaim(
             state,
             buf_desc.memory,
             |error| matches!(error, GpuError::OutOfMemory),
@@ -123,7 +123,11 @@ pub(in crate::device) fn create_committed_buffer_with_guest(
                 }
                 Err(err) => Err(err),
             },
-        )
+        );
+        if let Ok(id) = created {
+            deferred_buffer_reaper.note_live_buffer(host.as_ref(), id, buf_desc.size);
+        }
+        created
     };
     let Some(allocator) = allocator else {
         return create_host_buf()
@@ -174,6 +178,11 @@ pub(in crate::device) fn create_committed_buffer_with_guest(
                 // import path (DEFAULT stays on device-local host allocations).
                 match unsafe { host.import_host_buffer(&import_desc, address) } {
                     Ok(id) => {
+                        deferred_buffer_reaper.note_live_buffer(
+                            host.as_ref(),
+                            id,
+                            import_desc.size,
+                        );
                         let mut range_guard = range_guard;
                         range_guard.mark_guest_import();
                         (Ok(id), Some(range_guard))

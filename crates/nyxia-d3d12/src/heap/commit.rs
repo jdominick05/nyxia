@@ -16,7 +16,8 @@ use crate::resource::UploadPreparePool;
 
 use super::registry::{ClearedTokenCandidate, ResolvedMirrorEntry};
 use super::storage::{
-    CpuDescriptorSlot, HeapEntry, apply_texture_view_slot_change, slot_texture_view_id,
+    CpuDescriptorSlot, HeapEntry, apply_buffer_bda_slot_change, apply_texture_view_slot_change,
+    slot_buffer_bda, slot_texture_view_id,
 };
 use gantry_host_api::DescriptorHeapId;
 
@@ -172,10 +173,15 @@ fn record(
     if resolved.is_empty() && cleared.is_empty() {
         return;
     }
-    // Lock order: `slots` -> `texture_view_slots` -> `uav_subresources` -> `buffer_view_meta`.
+    // Lock order: `slots` -> `texture_view_slots` -> `buffer_bda_slots` -> `uav_subresources` ->
+    // `buffer_view_meta`.
     let mut slots = entry.slots.write().unwrap_or_else(|p| p.into_inner());
     let mut views = entry
         .texture_view_slots
+        .write()
+        .unwrap_or_else(|p| p.into_inner());
+    let mut buffer_bdas = entry
+        .buffer_bda_slots
         .write()
         .unwrap_or_else(|p| p.into_inner());
     let mut uavs = entry
@@ -191,9 +197,11 @@ fn record(
         if let Some(current) = slots.get_mut(slot as usize) {
             let new = CpuDescriptorSlot::Shader(descriptor);
             let (old_view, new_view) = (slot_texture_view_id(*current), slot_texture_view_id(new));
+            let (old_bda, new_bda) = (slot_buffer_bda(*current), slot_buffer_bda(new));
             *current = new;
             entry.mark_slot_written(slot);
             apply_texture_view_slot_change(&mut views, slot, old_view, new_view);
+            apply_buffer_bda_slot_change(&mut buffer_bdas, slot, old_bda, new_bda);
         }
     };
     let mut new_buffer_view = false;

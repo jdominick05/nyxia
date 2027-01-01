@@ -538,6 +538,11 @@ unsafe fn xbox_create_placed_resource_x_inner(
                                             )
                                         } {
                                             Ok(buf_id) => {
+                                                dev.state.deferred_buffer_reaper.note_live_buffer(
+                                                    &*dev.state.host,
+                                                    buf_id,
+                                                    import_size,
+                                                );
                                                 let mut range_guard = range_guard;
                                                 range_guard.mark_guest_import();
                                                 dev.state.buffer_addrs.insert(
@@ -685,7 +690,14 @@ unsafe fn xbox_create_placed_resource_x_inner(
                             )
                         } else {
                             let buf_id = match dev.state.host.create_buffer(&upload_buf_desc) {
-                                Ok(id) => id,
+                                Ok(id) => {
+                                    dev.state.deferred_buffer_reaper.note_live_buffer(
+                                        &*dev.state.host,
+                                        id,
+                                        upload_buf_desc.size,
+                                    );
+                                    id
+                                }
                                 Err(error) => {
                                     trace.backing = "none";
                                     return fail_resource_create_host(
@@ -830,7 +842,14 @@ unsafe fn xbox_create_placed_resource_x_inner(
                         |error| matches!(error, GpuError::OutOfMemory),
                         || dev.state.host.create_buffer(&buf_desc),
                     ) {
-                        Ok(id) => id,
+                        Ok(id) => {
+                            dev.state.deferred_buffer_reaper.note_live_buffer(
+                                &*dev.state.host,
+                                id,
+                                buf_desc.size,
+                            );
+                            id
+                        }
                         Err(error) => {
                             trace.backing = "none";
                             return fail_resource_create_host(

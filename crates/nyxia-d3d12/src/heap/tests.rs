@@ -34,6 +34,7 @@ fn test_entry(count: u32) -> Arc<HeapEntry> {
         host_heap: None,
         slots: RwLock::new(slots),
         texture_view_slots: Default::default(),
+        buffer_bda_slots: Default::default(),
         uav_subresources: Default::default(),
         buffer_view_meta: Default::default(),
         last_reconciled_shadow_gen: AtomicU64::new(0),
@@ -56,6 +57,7 @@ fn placed_entry(count: u32, address: usize) -> Arc<HeapEntry> {
         host_heap: None,
         slots: RwLock::new(slots),
         texture_view_slots: Default::default(),
+        buffer_bda_slots: Default::default(),
         uav_subresources: Default::default(),
         buffer_view_meta: Default::default(),
         last_reconciled_shadow_gen: AtomicU64::new(0),
@@ -483,6 +485,7 @@ fn malformed_backing_ranges_fail_closed() {
             host_heap: None,
             slots: RwLock::new(vec![CpuDescriptorSlot::Empty; 4]),
             texture_view_slots: Default::default(),
+            buffer_bda_slots: Default::default(),
             uav_subresources: Default::default(),
             buffer_view_meta: Default::default(),
             last_reconciled_shadow_gen: AtomicU64::new(0),
@@ -1132,6 +1135,7 @@ fn scrub_texture_views_serializes_with_sync_heap_range_owned_and_placed() {
                 )),
                 slots: RwLock::new(vec![CpuDescriptorSlot::Empty; 4]),
                 texture_view_slots: Default::default(),
+                buffer_bda_slots: Default::default(),
                 uav_subresources: Default::default(),
                 buffer_view_meta: Default::default(),
                 last_reconciled_shadow_gen: AtomicU64::new(0),
@@ -1161,6 +1165,7 @@ fn scrub_texture_views_serializes_with_sync_heap_range_owned_and_placed() {
                 )),
                 slots: RwLock::new(slots),
                 texture_view_slots: Default::default(),
+                buffer_bda_slots: Default::default(),
                 uav_subresources: Default::default(),
                 buffer_view_meta: Default::default(),
                 last_reconciled_shadow_gen: AtomicU64::new(0),
@@ -1525,6 +1530,7 @@ fn post_eviction_sync_resolves_invalidated_token_and_zeroed_slot_without_resurre
                     )),
                     slots: RwLock::new(vec![CpuDescriptorSlot::Empty; 4]),
                     texture_view_slots: Default::default(),
+                    buffer_bda_slots: Default::default(),
                     uav_subresources: Default::default(),
                     buffer_view_meta: Default::default(),
                     last_reconciled_shadow_gen: AtomicU64::new(0),
@@ -1554,6 +1560,7 @@ fn post_eviction_sync_resolves_invalidated_token_and_zeroed_slot_without_resurre
                     )),
                     slots: RwLock::new(slots),
                     texture_view_slots: Default::default(),
+                    buffer_bda_slots: Default::default(),
                     uav_subresources: Default::default(),
                     buffer_view_meta: Default::default(),
                     last_reconciled_shadow_gen: AtomicU64::new(0),
@@ -2222,4 +2229,734 @@ fn a_full_scan_covers_a_placed_heap_only_when_no_other_sync_moved_under_it() {
     assert!(!mirrored(20));
     assert!(registry.sync_heap_range(&*host, &entry, 20, 1, "table"));
     assert!(mirrored(20));
+}
+
+#[test]
+fn dead_buffer_ranges_merge_split_and_query() {
+    let mut map = super::registry::DeadBufferRanges::default();
+    assert!(map.is_empty());
+    assert!(!map.contains_address(0));
+    assert!(!map.contains_address(0x1000));
+
+    // Zero base/size are ignored.
+    assert!(!map.insert_range(0, 64));
+    assert!(!map.insert_range(0x1000, 0));
+    assert!(map.is_empty());
+
+    // Disjoint + adjacent + overlapping merge.
+    assert!(map.insert_range(0x1000, 0x100));
+    assert!(map.insert_range(0x1200, 0x100));
+    assert_eq!(map.len(), 2);
+    assert!(map.insert_range(0x1100, 0x100));
+    assert_eq!(map.len(), 1);
+    assert!(map.contains_address(0x1000));
+    assert!(map.contains_address(0x12FF));
+    assert!(!map.contains_address(0x0FFF));
+    assert!(!map.contains_address(0x1300));
+
+    // Splitting a live allocation out of the middle preserves head and tail.
+    assert!(map.clear_live_range(0x1100, 0x100));
+    assert_eq!(map.len(), 2);
+    assert!(map.contains_address(0x10FF));
+    assert!(!map.contains_address(0x1100));
+    assert!(!map.contains_address(0x11FF));
+    assert!(map.contains_address(0x1200));
+
+    // Clearing a range covering both remaining intervals empties the map.
+    assert!(map.clear_live_range(0x0F00, 0x500));
+    assert!(map.is_empty());
+    assert!(!map.contains_address(0x1000));
+    assert!(!map.contains_address(0x1200));
+}
+
+#[test]
+fn buffer_view_phase1_invalidates_without_host_write_and_phase2_scrubs_before_destroy() {
+    use gantry_host_api::command::{
+        Barrier, BufferCopy, BufferTextureCopy, CommandListKind, DescriptorTable, DispatchArgs,
+        DrawArgs, DrawIndexedArgs, IndexBufferView, RenderPassDesc, RootConstants, RootDescriptor,
+        ScissorRect, SubmitDesc, TextureCopy, VertexBufferView, Viewport,
+    };
+    use gantry_host_api::descriptor::{DescriptorCopy, DescriptorRange};
+    use gantry_host_api::descriptor::{DescriptorHeapDesc, DescriptorKind};
+    use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features};
+    use gantry_host_api::mock::MockHost;
+    use gantry_host_api::pipeline::{ComputePipelineDesc, GraphicsPipelineDesc, RootSignatureDesc};
+    use gantry_host_api::resource::{BufferDesc, BufferUsage};
+    use gantry_host_api::resource::{GpuAddress, MappedRange, TextureDesc, TextureViewDesc};
+    use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
+    use gantry_host_api::{
+        BufferId, CommandListId, ComputePipelineId, FenceId, GpuResult, GraphicsPipelineId,
+        RootSignatureId, SwapchainId,
+    };
+    use std::sync::atomic::AtomicU64;
+
+    struct OrderAuditHost {
+        inner: MockHost,
+        events: Mutex<Vec<&'static str>>,
+        writes: Mutex<Vec<(DescriptorHeapId, u32, Vec<Descriptor>)>>,
+    }
+
+    impl OrderAuditHost {
+        fn new() -> Self {
+            Self {
+                inner: MockHost::new(),
+                events: Mutex::new(Vec::new()),
+                writes: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl HostGpu for OrderAuditHost {
+        fn adapter_info(&self) -> &AdapterInfo {
+            self.inner.adapter_info()
+        }
+        fn device_info(&self) -> DeviceInfo {
+            self.inner.device_info()
+        }
+        fn features(&self) -> &Features {
+            self.inner.features()
+        }
+        fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+            self.inner.create_buffer(desc)
+        }
+        fn destroy_buffer(&self, buffer: BufferId) {
+            self.events.lock().unwrap().push("destroy_buffer");
+            self.inner.destroy_buffer(buffer);
+        }
+        fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
+            self.inner.buffer_desc(buffer)
+        }
+        fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
+            self.inner.buffer_address(buffer)
+        }
+        fn map_buffer(
+            &self,
+            buffer: BufferId,
+            offset: u64,
+            size: u64,
+        ) -> GpuResult<MappedRange<'_>> {
+            self.inner.map_buffer(buffer, offset, size)
+        }
+        fn unmap_buffer(&self, range: MappedRange<'_>) {
+            self.inner.unmap_buffer(range);
+        }
+        fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+            self.inner.create_texture(desc)
+        }
+        fn destroy_texture(&self, texture: TextureId) {
+            self.inner.destroy_texture(texture);
+        }
+        fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
+            self.inner.texture_desc(texture)
+        }
+        fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+            self.inner.create_texture_view(desc)
+        }
+        fn destroy_texture_view(&self, view: TextureViewId) {
+            self.inner.destroy_texture_view(view);
+        }
+        fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
+            self.inner.create_descriptor_heap(desc)
+        }
+        fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+            self.inner.destroy_descriptor_heap(heap);
+        }
+        fn write_descriptors(
+            &self,
+            heap: DescriptorHeapId,
+            first_slot: u32,
+            descriptors: &[Descriptor],
+        ) -> GpuResult<()> {
+            self.events.lock().unwrap().push("write_descriptors");
+            self.writes
+                .lock()
+                .unwrap()
+                .push((heap, first_slot, descriptors.to_vec()));
+            self.inner.write_descriptors(heap, first_slot, descriptors)
+        }
+        fn descriptors_written(&self, range: DescriptorRange) {
+            self.inner.descriptors_written(range);
+        }
+        fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+            self.inner.copy_descriptors(copies)
+        }
+        fn create_root_signature(
+            &self,
+            desc: &RootSignatureDesc<'_>,
+        ) -> GpuResult<RootSignatureId> {
+            self.inner.create_root_signature(desc)
+        }
+        fn destroy_root_signature(&self, signature: RootSignatureId) {
+            self.inner.destroy_root_signature(signature);
+        }
+        fn create_graphics_pipeline(
+            &self,
+            desc: &GraphicsPipelineDesc<'_>,
+        ) -> GpuResult<GraphicsPipelineId> {
+            self.inner.create_graphics_pipeline(desc)
+        }
+        fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
+            self.inner.destroy_graphics_pipeline(pipeline);
+        }
+        fn create_compute_pipeline(
+            &self,
+            desc: &ComputePipelineDesc<'_>,
+        ) -> GpuResult<ComputePipelineId> {
+            self.inner.create_compute_pipeline(desc)
+        }
+        fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
+            self.inner.destroy_compute_pipeline(pipeline);
+        }
+        fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+            self.inner.create_command_list(kind)
+        }
+        fn destroy_command_list(&self, list: CommandListId) {
+            self.inner.destroy_command_list(list);
+        }
+        fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.begin_command_list(list)
+        }
+        fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.end_command_list(list)
+        }
+        fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.reset_command_list(list)
+        }
+        fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+            self.inner.barriers(list, barriers)
+        }
+        fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+            self.inner.copy_buffer(list, copy)
+        }
+        fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+            self.inner.copy_texture(list, copy)
+        }
+        fn copy_buffer_to_texture(
+            &self,
+            list: CommandListId,
+            copy: &BufferTextureCopy,
+        ) -> GpuResult<()> {
+            self.inner.copy_buffer_to_texture(list, copy)
+        }
+        fn copy_texture_to_buffer(
+            &self,
+            list: CommandListId,
+            copy: &BufferTextureCopy,
+        ) -> GpuResult<()> {
+            self.inner.copy_texture_to_buffer(list, copy)
+        }
+        fn clear_render_target(
+            &self,
+            list: CommandListId,
+            view: TextureViewId,
+            color: [f32; 4],
+        ) -> GpuResult<()> {
+            self.inner.clear_render_target(list, view, color)
+        }
+        fn clear_depth_stencil(
+            &self,
+            list: CommandListId,
+            view: TextureViewId,
+            depth: f32,
+            stencil: u8,
+        ) -> GpuResult<()> {
+            self.inner.clear_depth_stencil(list, view, depth, stencil)
+        }
+        fn begin_render_pass(
+            &self,
+            list: CommandListId,
+            desc: &RenderPassDesc<'_>,
+        ) -> GpuResult<()> {
+            self.inner.begin_render_pass(list, desc)
+        }
+        fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.end_render_pass(list)
+        }
+        fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+            self.inner.set_viewports(list, viewports)
+        }
+        fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+            self.inner.set_scissors(list, scissors)
+        }
+        fn bind_graphics_pipeline(
+            &self,
+            list: CommandListId,
+            pipeline: GraphicsPipelineId,
+        ) -> GpuResult<()> {
+            self.inner.bind_graphics_pipeline(list, pipeline)
+        }
+        fn bind_compute_pipeline(
+            &self,
+            list: CommandListId,
+            pipeline: ComputePipelineId,
+        ) -> GpuResult<()> {
+            self.inner.bind_compute_pipeline(list, pipeline)
+        }
+        fn set_root_constants(&self, list: CommandListId, rc: RootConstants<'_>) -> GpuResult<()> {
+            self.inner.set_root_constants(list, rc)
+        }
+        fn set_root_descriptor(&self, list: CommandListId, rd: RootDescriptor) -> GpuResult<()> {
+            self.inner.set_root_descriptor(list, rd)
+        }
+        fn set_descriptor_table(
+            &self,
+            list: CommandListId,
+            table: DescriptorTable<'_>,
+        ) -> GpuResult<()> {
+            self.inner.set_descriptor_table(list, table)
+        }
+        fn set_vertex_buffers(
+            &self,
+            list: CommandListId,
+            first: u32,
+            views: &[VertexBufferView],
+        ) -> GpuResult<()> {
+            self.inner.set_vertex_buffers(list, first, views)
+        }
+        fn set_index_buffer(&self, list: CommandListId, view: IndexBufferView) -> GpuResult<()> {
+            self.inner.set_index_buffer(list, view)
+        }
+        fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+            self.inner.draw(list, args)
+        }
+        fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+            self.inner.draw_indexed(list, args)
+        }
+        fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+            self.inner.dispatch(list, args)
+        }
+        fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
+            self.inner.create_fence(initial_value)
+        }
+        fn destroy_fence(&self, fence: FenceId) {
+            self.inner.destroy_fence(fence);
+        }
+        fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+            self.inner.fence_value(fence)
+        }
+        fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
+            self.inner.wait_fence(fence, value, timeout_ns)
+        }
+        fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+            self.inner.submit(desc)
+        }
+        fn wait_idle(&self) -> GpuResult<()> {
+            self.inner.wait_idle()
+        }
+        fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+            self.inner.create_swapchain(desc)
+        }
+        fn destroy_swapchain(&self, swapchain: SwapchainId) {
+            self.inner.destroy_swapchain(swapchain);
+        }
+        fn swapchain_info(&self, swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
+            self.inner.swapchain_info(swapchain)
+        }
+        fn acquire_next_image(
+            &self,
+            swapchain: SwapchainId,
+            timeout_ns: Option<u64>,
+        ) -> GpuResult<AcquiredImage> {
+            self.inner.acquire_next_image(swapchain, timeout_ns)
+        }
+        fn present(
+            &self,
+            swapchain: SwapchainId,
+            image: AcquiredImage,
+        ) -> GpuResult<PresentResult> {
+            self.inner.present(swapchain, image)
+        }
+        fn resize_swapchain(
+            &self,
+            swapchain: SwapchainId,
+            width: u32,
+            height: u32,
+        ) -> GpuResult<SwapchainInfo> {
+            self.inner.resize_swapchain(swapchain, width, height)
+        }
+    }
+
+    let audit = Arc::new(OrderAuditHost::new());
+    let host: Arc<dyn HostGpu> = Arc::clone(&audit) as Arc<dyn HostGpu>;
+    let registry = Arc::new(DescriptorRegistry::new());
+    let timeline = Arc::new(crate::resource::DeviceTimeline::new());
+    let reaper = crate::resource::DeferredBufferReaper::with_descriptors_and_timeline(
+        Arc::downgrade(&registry),
+        Arc::clone(&timeline),
+    );
+    reaper.set_live_reclaim_watermarks(0, 0);
+
+    let buf_usage = BufferUsage {
+        shader_read: true,
+        unordered_access: true,
+        constant: true,
+        ..BufferUsage::NONE
+    };
+    let victim = host
+        .create_buffer(&BufferDesc::new(512, buf_usage))
+        .expect("victim");
+    let survivor = host
+        .create_buffer(&BufferDesc::new(256, buf_usage))
+        .expect("survivor");
+    let victim_bda = host.buffer_address(victim).expect("victim bda");
+    let survivor_bda = host.buffer_address(survivor).expect("survivor bda");
+
+    // Live heap (4 slots):
+    // - slot 0: inline-token view at victim_bda
+    // - slot 1: table-token view (meta mismatch forces token table row) at victim_bda + 128
+    // - slot 2: RTAS view stored as Descriptor::Buffer(raw(victim_bda + 256, 0))
+    // - slot 3: live survivor view
+    let heap = new_test_heap_entry(&host, 4);
+    let mut tracked_last_synced = crate::heap::SyncedWords::try_new(4).unwrap();
+    let heap_with_sync = Arc::new(HeapEntry {
+        order: crate::heap::SlotOrder::default(),
+        desc: heap.desc,
+        host_heap: heap.host_heap.clone(),
+        slots: RwLock::new(vec![CpuDescriptorSlot::Empty; 4]),
+        texture_view_slots: Default::default(),
+        buffer_bda_slots: Default::default(),
+        uav_subresources: Default::default(),
+        buffer_view_meta: Default::default(),
+        last_reconciled_shadow_gen: AtomicU64::new(0),
+        last_synced: std::mem::take(&mut tracked_last_synced),
+        cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(
+            try_alloc_descriptor_heap_storage(4).unwrap().0,
+        )),
+        com_ptr: AtomicUsize::new(0),
+    });
+    let detached = new_test_heap_entry(&host, 2);
+    let _live_id = registry.insert(Arc::clone(&heap_with_sync)).unwrap();
+    let detached_id = registry.insert(Arc::clone(&detached)).unwrap();
+    registry.remove(detached_id);
+
+    let inline_view = BufferView::raw(victim_bda, 64);
+    let table_view = BufferView::raw(victim_bda + 128, 64);
+    let table_meta = BufferViewMeta {
+        slab_id: Some(victim),
+        slab_offset: 128,
+        size: 64,
+        stride: 0,
+        format: None,
+        is_uav: false,
+        is_rtas: false,
+        guest_va: 0, // forces token-table row instead of inline view token
+        guest_host_bda: victim_bda + 128,
+        currently_shadow: false,
+    };
+    let rtas_view = BufferView::raw(victim_bda + 256, 0);
+    let survivor_view = BufferView::raw(survivor_bda, 64);
+
+    let inline_tok = registry
+        .intern_xbox_token_with_meta(
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            Descriptor::Buffer(inline_view),
+            None,
+            None,
+        )
+        .expect("inline token");
+    let table_tok = registry
+        .intern_xbox_token_with_meta(
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            Descriptor::Buffer(table_view),
+            None,
+            Some(table_meta),
+        )
+        .expect("table token");
+    let (table_tok_id, table_tok_gen, _) =
+        super::encoding::decode_xbox_desc_token(table_tok).expect("table token decode");
+
+    heap_with_sync.set_slot_tracked(
+        0,
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(inline_view)),
+    );
+    heap_with_sync.set_slot_tracked(1, CpuDescriptorSlot::Shader(Descriptor::Buffer(table_view)));
+    heap_with_sync.set_slot_tracked(2, CpuDescriptorSlot::Shader(Descriptor::Buffer(rtas_view)));
+    heap_with_sync.set_slot_tracked(
+        3,
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(survivor_view)),
+    );
+    assert!(registry.write_xbox_slot_token(&heap_with_sync, 0, inline_tok));
+    assert!(registry.write_xbox_slot_token(&heap_with_sync, 1, table_tok));
+    heap_with_sync.set_last_synced_word(2, 0x1234);
+    heap_with_sync.set_last_synced_word(3, 0x5678);
+    detached.set_slot_tracked(
+        0,
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(inline_view)),
+    );
+
+    // Pin an active recording epoch so retiring `victim` performs Phase 1 only and defers Phase 2.
+    let epoch = timeline.pin_recording_epoch();
+    audit.events.lock().unwrap().clear();
+    audit.writes.lock().unwrap().clear();
+
+    reaper.retire_buffer(&*host, victim, 512);
+    assert_eq!(reaper.pending_count(), 1);
+    assert!(
+        audit.events.lock().unwrap().is_empty(),
+        "Phase 1 must not write host heap or destroy buffer"
+    );
+    assert!(registry.is_buffer_bda_dead(victim_bda));
+    assert!(registry.is_buffer_bda_dead(victim_bda + 256));
+    assert!(!registry.is_buffer_bda_dead(survivor_bda));
+    assert!(!registry.is_token_live(
+        table_tok_id,
+        table_tok_gen,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+    ));
+    assert_eq!(
+        heap_with_sync.last_synced.get(0),
+        Some(super::registry::RETIRED_LAST_SYNCED_SENTINEL)
+    );
+    assert_eq!(
+        heap_with_sync.last_synced.get(1),
+        Some(super::registry::RETIRED_LAST_SYNCED_SENTINEL)
+    );
+    assert_eq!(
+        heap_with_sync.last_synced.get(2),
+        Some(super::registry::RETIRED_LAST_SYNCED_SENTINEL)
+    );
+    assert_eq!(heap_with_sync.last_synced.get(3), Some(0x5678));
+
+    // Phase 2: release epoch and reap -> must scrub both live and detached heaps strictly before
+    // `host.destroy_buffer(victim)`.
+    timeline.release_recording_epoch(epoch);
+    assert_eq!(reaper.reap_completed(&*host), 1);
+    let events = audit.events.lock().unwrap().clone();
+    let first_write = events
+        .iter()
+        .position(|&e| e == "write_descriptors")
+        .expect("scrub writes");
+    let destroy_pos = events
+        .iter()
+        .position(|&e| e == "destroy_buffer")
+        .expect("destroy");
+    assert!(
+        first_write < destroy_pos,
+        "scrub must run strictly before destroy_buffer: {events:?}"
+    );
+
+    let null_desc = Descriptor::Buffer(BufferView::raw(0, 0));
+    let null_slot = CpuDescriptorSlot::Shader(null_desc);
+    {
+        let slots = heap_with_sync.slots.read().unwrap();
+        assert_eq!(slots[0], null_slot);
+        assert_eq!(slots[1], null_slot);
+        assert_eq!(slots[2], null_slot);
+        assert_eq!(
+            slots[3],
+            CpuDescriptorSlot::Shader(Descriptor::Buffer(survivor_view))
+        );
+    }
+    assert_eq!(detached.slots.read().unwrap()[0], null_slot);
+    assert_eq!(
+        heap_with_sync
+            .buffer_bda_slots
+            .read()
+            .unwrap()
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![survivor_bda]
+    );
+    assert!(detached.buffer_bda_slots.read().unwrap().is_empty());
+
+    // Recycled BDA clears the dead interval so a new live buffer view at the exact same address
+    // can be interned and synced again.
+    let dead_start = victim_bda;
+    registry.note_live_buffer_range(dead_start, 512);
+    assert!(!registry.is_buffer_bda_dead(dead_start));
+    assert!(
+        registry
+            .intern_xbox_token_with_meta(
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                Descriptor::Buffer(BufferView::raw(dead_start, 64)),
+                None,
+                None,
+            )
+            .is_some()
+    );
+    let _ = DescriptorHeapDesc::new(DescriptorKind::ShaderResourceView, 1);
+}
+
+#[test]
+fn copy_descriptors_and_placed_sync_mask_dead_buffer_views() {
+    use crate::device::DeviceOrigin;
+    use crate::device::descriptors::{DescriptorCopyChunk, copy_host_descriptor_chunks};
+    use crate::exports::{GuestMemoryPin, GuestMemoryPinner};
+    use gantry_host_api::mock::MockHost;
+
+    struct DummyPin;
+    impl GuestMemoryPin for DummyPin {}
+    struct DummyPinner;
+    impl GuestMemoryPinner for DummyPinner {
+        fn pin_readable(&self, _addr: usize, _len: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            Some(Box::new(DummyPin))
+        }
+        fn pin_writable(&self, _addr: usize, _len: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            Some(Box::new(DummyPin))
+        }
+    }
+
+    let null_desc = Descriptor::Buffer(BufferView::raw(0, 0));
+    let null_slot = CpuDescriptorSlot::Shader(null_desc);
+    let dead_bda = 0x4400_0000u64;
+    let live_bda = 0x4500_0000u64;
+    let dead_desc = Descriptor::Buffer(BufferView::raw(dead_bda, 64));
+    let live_desc = Descriptor::Buffer(BufferView::raw(live_bda, 64));
+
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let registry = DescriptorRegistry::new();
+    let src = new_test_heap_entry(&host, 2);
+    let dst = new_test_heap_entry(&host, 2);
+    registry.insert(Arc::clone(&src)).unwrap();
+    registry.insert(Arc::clone(&dst)).unwrap();
+
+    src.set_slot_tracked(0, CpuDescriptorSlot::Shader(dead_desc));
+    src.set_slot_tracked(1, CpuDescriptorSlot::Shader(live_desc));
+    assert_eq!(registry.invalidate_buffer_views(&[(dead_bda, 128)]), 0);
+
+    // CopyDescriptors must replace the dead buffer slot with null while copying the live slot.
+    let chunk = vec![DescriptorCopyChunk {
+        dst_entry: Arc::clone(&dst),
+        dst_slot: 0,
+        src_entry: Arc::clone(&src),
+        src_slot: 0,
+        count: 2,
+    }];
+    assert!(copy_host_descriptor_chunks(
+        &*host,
+        &registry,
+        DeviceOrigin::Windows,
+        &chunk,
+        2,
+    ));
+    assert_eq!(dst.slots.read().unwrap()[0], null_slot);
+    assert_eq!(
+        dst.slots.read().unwrap()[1],
+        CpuDescriptorSlot::Shader(live_desc)
+    );
+    assert_eq!(
+        dst.buffer_bda_slots
+            .read()
+            .unwrap()
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![live_bda]
+    );
+
+    // Stale inline token sitting in a placed heap's guest memory must sync to null, never
+    // resurrecting the dead BDA.
+    let (storage, _) = try_alloc_descriptor_heap_storage(2).unwrap();
+    let guest_base = storage.as_ptr() as usize;
+    let guest_bytes = storage.len() * DESCRIPTOR_HANDLE_INCREMENT;
+    let placed = Arc::new(HeapEntry {
+        order: crate::heap::SlotOrder::default(),
+        desc: D3D12_DESCRIPTOR_HEAP_DESC {
+            ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            num_descriptors: 2,
+            flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            node_mask: 0,
+        },
+        host_heap: dst.host_heap.clone(),
+        slots: RwLock::new(vec![
+            CpuDescriptorSlot::Shader(dead_desc),
+            CpuDescriptorSlot::Empty,
+        ]),
+        texture_view_slots: Default::default(),
+        buffer_bda_slots: Default::default(),
+        uav_subresources: Default::default(),
+        buffer_view_meta: Default::default(),
+        last_reconciled_shadow_gen: AtomicU64::new(0),
+        last_synced: crate::heap::SyncedWords::try_new(2).unwrap(),
+        cpu_backing: HeapCpuBacking::Placed(crate::placement::PlacementBacking {
+            address: guest_base,
+            byte_len: guest_bytes,
+        }),
+        com_ptr: AtomicUsize::new(0),
+    });
+    registry.set_memory_hooks(None, Some(Arc::new(DummyPinner)));
+    let dead_tok = super::view_token::encode(
+        registry.view_generation,
+        0,
+        &BufferView::raw(dead_bda, 64),
+        None,
+    )
+    .expect("inline token");
+    let live_tok = registry
+        .intern_xbox_token_with_meta(
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            live_desc,
+            None,
+            None,
+        )
+        .expect("live token");
+    storage[0].write_words(dead_tok);
+    storage[1].write_words(live_tok);
+    assert!(registry.sync_heap_range(&*host, &placed, 0, 2, "test"));
+    assert_eq!(placed.slots.read().unwrap()[0], null_slot);
+    assert_eq!(
+        placed.slots.read().unwrap()[1],
+        CpuDescriptorSlot::Shader(live_desc)
+    );
+    assert!(
+        placed
+            .buffer_bda_slots
+            .read()
+            .unwrap()
+            .contains_key(&live_bda)
+    );
+    assert!(
+        !placed
+            .buffer_bda_slots
+            .read()
+            .unwrap()
+            .contains_key(&dead_bda)
+    );
+}
+
+#[test]
+fn submit_sync_epoch_guard_protects_buffer_until_ticket_completes() {
+    use gantry_host_api::mock::MockHost;
+    use gantry_host_api::resource::BufferDesc;
+
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let registry = Arc::new(DescriptorRegistry::new());
+    let timeline = Arc::new(crate::resource::DeviceTimeline::new());
+    let reaper = crate::resource::DeferredBufferReaper::with_descriptors_and_timeline(
+        Arc::downgrade(&registry),
+        Arc::clone(&timeline),
+    );
+    let fence = host.create_fence(0).expect("fence");
+    let queue = Arc::new(crate::queue::ScratchBufferReaper::new(
+        Arc::clone(&host),
+        fence,
+    ));
+    timeline.register_queue(&queue);
+
+    let buf = host
+        .create_buffer(&BufferDesc::new(
+            256,
+            gantry_host_api::resource::BufferUsage {
+                shader_read: true,
+                ..gantry_host_api::resource::BufferUsage::NONE
+            },
+        ))
+        .expect("buf");
+    let sync_guard = crate::cmdlist::ReplayEpochPinGuard::pin(Some(Arc::clone(&timeline)));
+    assert!(sync_guard.is_pinned());
+
+    reaper.retire_buffer(&*host, buf, 256);
+    assert_eq!(reaper.pending_count(), 1);
+    assert_eq!(reaper.reap_completed(&*host), 0);
+    assert!(host.buffer_desc(buf).is_ok());
+
+    queue.record_submitted(1);
+    sync_guard.transition_to_submitted(&queue, 1);
+    assert_eq!(reaper.reap_completed(&*host), 0);
+    assert!(host.buffer_desc(buf).is_ok());
+
+    host.signal_fence(fence, 1).expect("signal");
+    assert_eq!(reaper.reap_completed(&*host), 1);
+    assert!(host.buffer_desc(buf).is_err());
 }

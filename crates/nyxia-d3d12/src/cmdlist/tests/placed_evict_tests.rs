@@ -1677,6 +1677,34 @@ fn assert_a_lent_import_outlives_its_owner(busy: Busy) {
     };
     assert_eq!(view.address, bda);
 
+    // Also place a UAV covering `bda + 128` in slot 1 so both `bda` and `bda + 128` are live in
+    // the shader-visible descriptor heap at eviction time.
+    let slot1 = D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: first_slot(&h).0.ptr + crate::heap::DESCRIPTOR_HANDLE_INCREMENT,
+    };
+    let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        format: DXGI_FORMAT_R32_UINT,
+        view_dimension: 1,
+        first_element_or_mip: 32,
+        num_elements_or_plane: 16,
+        structure_byte_stride: 0,
+    };
+    // SAFETY: Valid live device, resource, description, and slot 1 CPU descriptor handle.
+    unsafe {
+        ((*h.dev.vtbl).create_unordered_access_view)(
+            h.dev.as_void_ptr(),
+            lent.as_void_ptr(),
+            std::ptr::null_mut(),
+            &uav_desc,
+            slot1,
+        );
+    }
+    let writes = h.host.take_descriptor_writes();
+    let [Descriptor::Buffer(view1)] = writes[..] else {
+        panic!("{busy:?}: slot 1 CreateUnorderedAccessView wrote {writes:?}");
+    };
+    assert_eq!(view1.address, bda + 128);
+
     assert_eq!(lent.state.inner.evicted_refusal_count(), 0, "{busy:?}");
     assert_eq!(h.host.destroyed_uses(), 0);
     assert!(!h.host.was_destroyed(buf_id));
@@ -1692,6 +1720,80 @@ fn assert_a_lent_import_outlives_its_owner(busy: Busy) {
     assert!(h.host.was_destroyed(buf_id), "{busy:?}: released");
     assert_eq!(h.live_pins.load(Ordering::Acquire), 0);
     assert!(h.dev.state.buffer_addrs.resolve(address).is_none());
+
+    // Both shader-visible host descriptor heap slots previously holding `bda` and `bda + 128`
+    // must be scrubbed to null and cannot be resurrected by `CopyDescriptors` or dirty re-sync.
+    let null_desc = Descriptor::Buffer(gantry_host_api::descriptor::BufferView::raw(0, 0));
+    let null_slot = crate::heap::CpuDescriptorSlot::Shader(null_desc);
+    let scrub_writes = h.host.take_descriptor_writes();
+    assert!(
+        scrub_writes.contains(&null_desc),
+        "{busy:?}: expected null descriptor scrub write after eviction, got {scrub_writes:?}"
+    );
+    {
+        let slots = h.heap.state.entry.slots.read().unwrap();
+        assert_eq!(slots[0], null_slot, "{busy:?}: slot 0 must be scrubbed");
+        assert_eq!(slots[1], null_slot, "{busy:?}: slot 1 must be scrubbed");
+    }
+    assert!(
+        h.heap
+            .state
+            .entry
+            .buffer_bda_slots
+            .read()
+            .unwrap()
+            .is_empty(),
+        "{busy:?}: buffer_bda_slots must be cleared after eviction"
+    );
+    assert!(h.dev.state.descriptors.is_buffer_bda_dead(bda));
+    assert!(h.dev.state.descriptors.is_buffer_bda_dead(bda + 128));
+    assert!(h.dev.state.descriptors.sync_heap_range(
+        &*h.host,
+        &h.heap.state.entry,
+        0,
+        2,
+        "post_evict_resync",
+    ));
+    {
+        let slots = h.heap.state.entry.slots.read().unwrap();
+        assert_eq!(
+            slots[0], null_slot,
+            "{busy:?}: resync must not resurrect slot 0"
+        );
+        assert_eq!(
+            slots[1], null_slot,
+            "{busy:?}: resync must not resurrect slot 1"
+        );
+    }
+    let dst = crate::heap::new_test_heap_entry(&(Arc::clone(&h.host) as Arc<dyn HostGpu>), 2);
+    h.dev.state.descriptors.insert(Arc::clone(&dst)).unwrap();
+    // Seed a stale slot holding `bda + 128` in `dst` and copy into slot 0 to verify
+    // `CopyDescriptors` masks dead BDAs instead of resurrecting them.
+    dst.set_slot_tracked(
+        1,
+        crate::heap::CpuDescriptorSlot::Shader(Descriptor::Buffer(
+            gantry_host_api::descriptor::BufferView::raw(bda + 128, 64),
+        )),
+    );
+    let copy_chunk = vec![crate::device::descriptors::DescriptorCopyChunk {
+        dst_entry: Arc::clone(&dst),
+        dst_slot: 0,
+        src_entry: Arc::clone(&dst),
+        src_slot: 1,
+        count: 1,
+    }];
+    assert!(crate::device::descriptors::copy_host_descriptor_chunks(
+        &*h.host,
+        &h.dev.state.descriptors,
+        DeviceOrigin::Windows,
+        &copy_chunk,
+        1,
+    ));
+    assert_eq!(
+        dst.slots.read().unwrap()[0],
+        null_slot,
+        "{busy:?}: CopyDescriptors must not resurrect dead BDA"
+    );
 }
 
 #[test]

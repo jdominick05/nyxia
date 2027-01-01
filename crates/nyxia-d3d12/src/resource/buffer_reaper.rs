@@ -12,13 +12,14 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use gantry_host_api::{BufferId, HostGpu};
 
 use super::{GuestAllocation, HostImportRangeGuard};
 use crate::exports::GuestMemoryPin;
+use crate::heap::DescriptorRegistry;
 use crate::queue::ScratchBufferReaper;
 
 /// Default retired-buffer byte watermark triggering bounded `wait_fence` live reclamation
@@ -331,11 +332,35 @@ impl DeviceTimeline {
 pub(crate) struct RetiredBuffer {
     pub(crate) buf_id: BufferId,
     pub(crate) estimated_bytes: u64,
+    /// Host device-address `(base, size)` span to invalidate at Phase 1 and scrub from
+    /// shader-visible `CBV_SRV_UAV` descriptor heaps strictly before `destroy_buffer` at Phase 2.
+    pub(crate) host_bda_range: Option<(u64, u64)>,
     pub(crate) pin: Option<Box<dyn GuestMemoryPin>>,
     pub(crate) range_guard: Option<HostImportRangeGuard>,
     pub(crate) guest_allocation: Option<GuestAllocation>,
     pub(crate) tickets: TimelineTicketSnapshot,
     pub(crate) retire_epoch: u64,
+}
+
+/// Resolve the `(host_bda, host_size)` span of a still-live host buffer for descriptor
+/// invalidation, scrubbing, or reuse clearing. Returns `None` when the buffer has no BDA.
+pub(crate) fn buffer_bda_range(
+    host: &dyn HostGpu,
+    buf_id: BufferId,
+    fallback_size: u64,
+) -> Option<(u64, u64)> {
+    let bda = host.buffer_address(buf_id).ok().filter(|&a| a != 0)?;
+    let size = host
+        .buffer_desc(buf_id)
+        .ok()
+        .map(|d| d.size)
+        .filter(|&s| s > 0)
+        .unwrap_or(fallback_size);
+    (size > 0).then_some((bda, size))
+}
+
+fn collect_scrub_ranges(entries: &[RetiredBuffer]) -> Vec<(u64, u64)> {
+    entries.iter().filter_map(|e| e.host_bda_range).collect()
 }
 
 /// Destroy a single retired buffer and return any owned [`GuestAllocation`] safe to free outside
@@ -397,6 +422,7 @@ impl DeferredBufferReaperInner {
 pub struct DeferredBufferReaper {
     drain_lock: Mutex<()>,
     reclaim_epoch: AtomicU64,
+    descriptors: OnceLock<Weak<DescriptorRegistry>>,
     timeline: Option<Arc<DeviceTimeline>>,
     pub(super) inner: Mutex<DeferredBufferReaperInner>,
 }
@@ -423,6 +449,7 @@ impl DeferredBufferReaper {
         Self {
             drain_lock: Mutex::new(()),
             reclaim_epoch: AtomicU64::new(0),
+            descriptors: OnceLock::new(),
             timeline: Some(timeline),
             inner: Mutex::new(DeferredBufferReaperInner {
                 retired: Vec::new(),
@@ -434,6 +461,65 @@ impl DeferredBufferReaper {
                 quiesce_failed: false,
             }),
         }
+    }
+
+    /// Create a device-scoped deferred buffer reaper linked weakly to `descriptors` and bound to
+    /// `timeline`.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_descriptors_and_timeline(
+        descriptors: Weak<DescriptorRegistry>,
+        timeline: Arc<DeviceTimeline>,
+    ) -> Self {
+        let cell = OnceLock::new();
+        let _ = cell.set(descriptors);
+        Self {
+            drain_lock: Mutex::new(()),
+            reclaim_epoch: AtomicU64::new(0),
+            descriptors: cell,
+            timeline: Some(timeline),
+            inner: Mutex::new(DeferredBufferReaperInner {
+                retired: Vec::new(),
+                retired_bytes: 0,
+                max_retired_bytes: DEFAULT_LIVE_BUFFER_RECLAIM_BYTES_WATERMARK,
+                max_retired_count: DEFAULT_LIVE_BUFFER_RECLAIM_COUNT_WATERMARK,
+                closed: false,
+                detached: false,
+                quiesce_failed: false,
+            }),
+        }
+    }
+
+    /// Attach the owning device's [`DescriptorRegistry`] weakly once after device construction.
+    pub(crate) fn attach_descriptors(&self, descriptors: &Arc<DescriptorRegistry>) {
+        let _ = self.descriptors.set(Arc::downgrade(descriptors));
+    }
+
+    #[inline]
+    pub(crate) fn has_descriptors(&self) -> bool {
+        self.descriptors.get().is_some()
+    }
+
+    #[inline]
+    pub(crate) fn descriptors(&self) -> Option<Arc<DescriptorRegistry>> {
+        self.descriptors.get().and_then(Weak::upgrade)
+    }
+
+    /// Clear any stale dead host BDA interval overlapping a newly created/imported live host
+    /// buffer so recycled Vulkan device addresses are immediately usable in descriptors.
+    ///
+    /// Fast path is a single lock-free `AtomicBool` load when no dead ranges exist.
+    pub(crate) fn note_live_buffer(&self, host: &dyn HostGpu, buf_id: BufferId, size: u64) {
+        let Some(descriptors) = self.descriptors() else {
+            return;
+        };
+        if !descriptors.has_dead_buffer_ranges() {
+            return;
+        }
+        let Some((bda, host_size)) = buffer_bda_range(host, buf_id, size) else {
+            return;
+        };
+        descriptors.note_live_buffer_range(bda, host_size);
     }
 
     /// Create an already-closed detached reaper for standalone resources constructed without a
@@ -448,6 +534,7 @@ impl DeferredBufferReaper {
         Self {
             drain_lock: Mutex::new(()),
             reclaim_epoch: AtomicU64::new(0),
+            descriptors: OnceLock::new(),
             timeline: None,
             inner: Mutex::new(DeferredBufferReaperInner {
                 retired: Vec::new(),
@@ -541,6 +628,15 @@ impl DeferredBufferReaper {
                     fail_closed_retired_buffer(entry);
                 }
                 return 0;
+            }
+            if ready.is_empty() {
+                return 0;
+            }
+            let scrub_ranges = collect_scrub_ranges(&ready);
+            if !scrub_ranges.is_empty()
+                && let Some(descriptors) = self.descriptors()
+            {
+                let _ = descriptors.scrub_buffer_views(host, &scrub_ranges);
             }
             let count = ready.len();
             let mut to_free = Vec::new();
@@ -660,6 +756,12 @@ impl DeferredBufferReaper {
             }
             return (0, Vec::new());
         }
+        let scrub_ranges = collect_scrub_ranges(&entries);
+        if !scrub_ranges.is_empty()
+            && let Some(descriptors) = self.descriptors()
+        {
+            let _ = descriptors.scrub_buffer_views(host, &scrub_ranges);
+        }
         let count = entries.len();
         let mut to_free = Vec::new();
         for entry in entries {
@@ -692,6 +794,13 @@ impl DeferredBufferReaper {
                 abandoned: Vec<RetiredBuffer>,
                 entry: RetiredBuffer,
             },
+        }
+        // Phase 1: invalidate tokens and mark dead BDA ranges BEFORE queuing for retirement and
+        // strictly outside `self.inner` lock so no lock nesting can occur with `scrub_gate`.
+        if let Some(range) = entry.host_bda_range
+            && let Some(descriptors) = self.descriptors()
+        {
+            let _ = descriptors.invalidate_buffer_views(&[range]);
         }
         if let Some(ref timeline) = self.timeline {
             // Read `current_epoch()` BEFORE `snapshot_tickets()` so any command list active during
@@ -764,6 +873,12 @@ impl DeferredBufferReaper {
                     host.wait_idle().is_ok()
                 };
                 if ok {
+                    let scrub_ranges = collect_scrub_ranges(&entries);
+                    if !scrub_ranges.is_empty()
+                        && let Some(descriptors) = self.descriptors()
+                    {
+                        let _ = descriptors.scrub_buffer_views(host, &scrub_ranges);
+                    }
                     for item in entries {
                         destroy_retired_buffer(host, item);
                     }
@@ -784,11 +899,16 @@ impl DeferredBufferReaper {
     /// GPU table buffers and transient upload staging buffers retire cleanly through the shared
     /// `#932` timeline mechanism without mutating or destroying in-flight buffers.
     pub fn retire_buffer(&self, host: &dyn HostGpu, buf_id: BufferId, estimated_bytes: u64) {
+        let host_bda_range = self
+            .has_descriptors()
+            .then(|| buffer_bda_range(host, buf_id, estimated_bytes))
+            .flatten();
         self.retire_or_drain_on_resource_drop(
             host,
             RetiredBuffer {
                 buf_id,
                 estimated_bytes,
+                host_bda_range,
                 pin: None,
                 range_guard: None,
                 guest_allocation: None,
@@ -2147,6 +2267,7 @@ mod tests {
             ))),
             slots: RwLock::new(vec![CpuDescriptorSlot::Empty; num_slots as usize]),
             texture_view_slots: Default::default(),
+            buffer_bda_slots: Default::default(),
             uav_subresources: Default::default(),
             buffer_view_meta: Default::default(),
             last_reconciled_shadow_gen: AtomicU64::new(0),
@@ -2262,6 +2383,7 @@ mod tests {
                     RetiredBuffer {
                         buf_id,
                         estimated_bytes: 64,
+                        host_bda_range: None,
                         pin: Some(Box::new(TrackingPin(Arc::clone(&pins_dropped)))),
                         range_guard: guard,
                         guest_allocation: Some(GuestAllocation::new(
@@ -2283,6 +2405,7 @@ mod tests {
                     RetiredBuffer {
                         buf_id,
                         estimated_bytes: 64,
+                        host_bda_range: None,
                         pin: Some(Box::new(TrackingPin(Arc::clone(&pins_dropped)))),
                         range_guard: guard,
                         guest_allocation: Some(GuestAllocation::new(
@@ -2408,6 +2531,7 @@ mod tests {
             RetiredBuffer {
                 buf_id: buf_ok,
                 estimated_bytes: 64,
+                host_bda_range: None,
                 pin: None,
                 range_guard: None,
                 guest_allocation: Some(GuestAllocation::new(alloc_ok, 0x1000, 0, false)),
@@ -2437,6 +2561,7 @@ mod tests {
             RetiredBuffer {
                 buf_id: buf_fail1,
                 estimated_bytes: 64,
+                host_bda_range: None,
                 pin: None,
                 range_guard: None,
                 guest_allocation: Some(GuestAllocation::new(
@@ -2458,6 +2583,7 @@ mod tests {
             RetiredBuffer {
                 buf_id: buf_fail2,
                 estimated_bytes: 64,
+                host_bda_range: None,
                 pin: None,
                 range_guard: None,
                 guest_allocation: Some(GuestAllocation::new(alloc_fail, 0x3000, 0, false)),
@@ -2497,6 +2623,7 @@ mod tests {
                         RetiredBuffer {
                             buf_id: nested_id,
                             estimated_bytes: 64,
+                            host_bda_range: None,
                             pin: None,
                             range_guard: None,
                             guest_allocation: None,
@@ -2551,6 +2678,7 @@ mod tests {
             RetiredBuffer {
                 buf_id: buf_a,
                 estimated_bytes: 64,
+                host_bda_range: None,
                 pin: None,
                 range_guard: None,
                 guest_allocation: Some(GuestAllocation::new(

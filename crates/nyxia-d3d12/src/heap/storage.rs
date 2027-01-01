@@ -1,6 +1,6 @@
 //! CPU descriptor slot storage, backing allocations, and `HeapEntry`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem::{align_of, size_of};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
@@ -422,6 +422,9 @@ pub(crate) type SlotMap<V> = HashMap<u32, V, FxBuildHasher>;
 /// The slots that name each texture view.
 pub(crate) type ViewSlots = HashMap<TextureViewId, HashSet<u32, FxBuildHasher>, FxBuildHasher>;
 
+/// Sparse reverse index mapping each non-zero host buffer device address to the slots naming it.
+pub(crate) type BufferBdaSlots = BTreeMap<u64, HashSet<u32, FxBuildHasher>>;
+
 /// Per-heap backing entry stored in [`DescriptorRegistry`].
 pub struct HeapEntry {
     /// Heap description.
@@ -441,6 +444,12 @@ pub struct HeapEntry {
     ///
     /// Lock order: acquired strictly AFTER `slots` (never reverse).
     pub(crate) texture_view_slots: RwLock<ViewSlots>,
+    /// Sparse reverse index mapping each non-zero host buffer device address stored in
+    /// `CBV_SRV_UAV` `slots` (`Descriptor::Buffer`) to the slot indices referencing it, enabling
+    /// O(log N + K) range invalidation and reap-time host scrubbing without scanning full heaps.
+    ///
+    /// Lock order: acquired strictly AFTER `slots` and `texture_view_slots` (never reverse).
+    pub(crate) buffer_bda_slots: RwLock<BufferBdaSlots>,
     /// Sparse per-slot subresource metadata for `TEXTURE2D` / `TEXTURE2DARRAY` UAV views.
     pub(crate) uav_subresources: RwLock<SlotMap<UavTextureSubresource>>,
     /// Sparse per-slot buffer-view metadata for `ShadowArena` descriptor reconciliation (`#1066`).
@@ -533,8 +542,29 @@ impl HeapEntry {
         apply_texture_view_slot_change(&mut index, slot, old_view, new_view);
     }
 
-    /// Replace `slots[slot]` with `new_slot` and keep `texture_view_slots` synchronized under the
-    /// caller's `slots` write lock.
+    /// Update `buffer_bda_slots` when `slots[slot]` transitions from `old` to `new`.
+    ///
+    /// Lock order: caller holds `self.slots.write()` (and not `buffer_bda_slots`), never reverse.
+    pub(crate) fn track_buffer_bda_slot_change(
+        &self,
+        slot: u32,
+        old: CpuDescriptorSlot,
+        new: CpuDescriptorSlot,
+    ) {
+        let old_bda = slot_buffer_bda(old);
+        let new_bda = slot_buffer_bda(new);
+        if old_bda == new_bda {
+            return;
+        }
+        let mut index = self
+            .buffer_bda_slots
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        apply_buffer_bda_slot_change(&mut index, slot, old_bda, new_bda);
+    }
+
+    /// Replace `slots[slot]` with `new_slot` and keep `texture_view_slots` and `buffer_bda_slots`
+    /// synchronized under the caller's `slots` write lock.
     #[inline]
     pub(crate) fn replace_slot_tracked(
         &self,
@@ -548,6 +578,7 @@ impl HeapEntry {
         let old = *target;
         *target = new_slot;
         self.track_texture_view_slot_change(slot, old, new_slot);
+        self.track_buffer_bda_slot_change(slot, old, new_slot);
         if matches!(new_slot, CpuDescriptorSlot::Empty) {
             self.mark_slot_empty(slot);
         } else {
@@ -825,6 +856,7 @@ impl HeapEntry {
             host_heap: None,
             slots: RwLock::new(Vec::new()),
             texture_view_slots: RwLock::default(),
+            buffer_bda_slots: RwLock::default(),
             uav_subresources: RwLock::default(),
             buffer_view_meta: RwLock::default(),
             last_reconciled_shadow_gen: AtomicU64::new(0),
@@ -882,6 +914,43 @@ pub(crate) fn apply_texture_view_slot_change(
         }
     }
     if let Some(next) = new_view {
+        index.entry(next).or_default().insert(slot);
+    }
+}
+
+/// Extract the non-zero host buffer device address referenced by a `CBV_SRV_UAV` shader buffer
+/// descriptor slot (covers CBV, SRV, UAV, and RTAS buffer views; ignores null `address == 0`).
+#[inline]
+pub(crate) fn slot_buffer_bda(slot: CpuDescriptorSlot) -> Option<u64> {
+    match slot {
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(view)) if view.address != 0 => {
+            Some(view.address)
+        }
+        _ => None,
+    }
+}
+
+/// Apply one `(old_bda -> new_bda)` transition for `slot` to a heap's buffer-address reverse
+/// index, removing empty address keys so the map stays compact.
+#[inline]
+pub(crate) fn apply_buffer_bda_slot_change(
+    index: &mut BufferBdaSlots,
+    slot: u32,
+    old_bda: Option<u64>,
+    new_bda: Option<u64>,
+) {
+    if old_bda == new_bda {
+        return;
+    }
+    if let Some(prev) = old_bda
+        && let Some(slot_set) = index.get_mut(&prev)
+    {
+        slot_set.remove(&slot);
+        if slot_set.is_empty() {
+            index.remove(&prev);
+        }
+    }
+    if let Some(next) = new_bda {
         index.entry(next).or_default().insert(slot);
     }
 }

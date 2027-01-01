@@ -1,11 +1,11 @@
 //! Device descriptor registry, Xbox CPU descriptor token table, and deferred texture-view reaper.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::align_of;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -39,7 +39,7 @@ use super::encoding::{
 use super::scan::{Found, new_scan_pool, scan_slots};
 use super::storage::{
     BufferViewMeta, CpuDescriptorSlot, HeapCpuBacking, HeapEntry, UavTextureSubresource,
-    slot_texture_view_id,
+    slot_buffer_bda, slot_texture_view_id,
 };
 #[cfg(test)]
 use super::storage::{OwnedHeapBacking, try_alloc_descriptor_heap_storage};
@@ -186,6 +186,9 @@ pub(super) struct DescriptorTokenTable {
     /// Sparse reverse index mapping each live texture view ID to its interned token IDs,
     /// eliminating full-table scans during eviction/reap invalidation (`#1087`).
     view_to_tokens: HashMap<TextureViewId, Vec<u32>, FxBuildHasher>,
+    /// Sparse reverse index mapping each live buffer view host BDA to its interned token IDs,
+    /// enabling O(log N + K) range invalidation without full-table scans.
+    buffer_bda_to_tokens: BTreeMap<u64, Vec<u32>>,
     /// Entries the table may hold, and the views it had no room for.
     limit: usize,
     refused: u64,
@@ -209,6 +212,132 @@ pub(crate) fn descriptor_texture_view_id(desc: Descriptor) -> Option<TextureView
     }
 }
 
+pub(crate) fn descriptor_buffer_bda(desc: Descriptor) -> Option<u64> {
+    match desc {
+        Descriptor::Buffer(view) if view.address != 0 => Some(view.address),
+        _ => None,
+    }
+}
+
+/// Disjoint, merged half-open dead host buffer device-address intervals `[start, end)` keyed by
+/// `start` with value `end`.
+///
+/// Tracks invalidated buffer ranges between Phase 1 (drop/evict) and future address reuse so
+/// neither `sync_heap_range`, `CopyDescriptors`, nor late descriptor writes can resurrect a freed
+/// buffer device address.
+#[derive(Default)]
+pub(super) struct DeadBufferRanges {
+    intervals: BTreeMap<u64, u64>,
+}
+
+impl DeadBufferRanges {
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.intervals.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.intervals.len()
+    }
+
+    #[inline]
+    pub(super) fn contains_address(&self, addr: u64) -> bool {
+        if addr == 0 {
+            return false;
+        }
+        self.intervals
+            .range(..=addr)
+            .next_back()
+            .is_some_and(|(_, &end)| addr < end)
+    }
+
+    /// Insert `[base, base + size)`, merging any overlapping or adjacent intervals.
+    pub(super) fn insert_range(&mut self, base: u64, size: u64) -> bool {
+        if base == 0 || size == 0 {
+            return false;
+        }
+        let end = base.saturating_add(size);
+        if end <= base {
+            return false;
+        }
+        let mut merged_start = base;
+        let mut merged_end = end;
+        if let Some((&prev_start, &prev_end)) = self.intervals.range(..=base).next_back()
+            && prev_end >= merged_start
+        {
+            merged_start = prev_start;
+            merged_end = merged_end.max(prev_end);
+            self.intervals.remove(&prev_start);
+        }
+        let to_remove: Vec<u64> = self
+            .intervals
+            .range(merged_start..=merged_end)
+            .map(|(&s, _)| s)
+            .collect();
+        for s in to_remove {
+            if let Some(e) = self.intervals.remove(&s) {
+                merged_end = merged_end.max(e);
+            }
+        }
+        self.intervals.insert(merged_start, merged_end);
+        true
+    }
+
+    /// Remove or split any dead interval overlapping `[base, base + size)` when a new live host
+    /// buffer is allocated at that recycled address.
+    pub(super) fn clear_live_range(&mut self, base: u64, size: u64) -> bool {
+        if base == 0 || size == 0 || self.intervals.is_empty() {
+            return false;
+        }
+        let end = base.saturating_add(size);
+        if end <= base {
+            return false;
+        }
+        let mut affected: Vec<(u64, u64)> = Vec::new();
+        if let Some((&prev_start, &prev_end)) = self.intervals.range(..base).next_back()
+            && prev_end > base
+        {
+            affected.push((prev_start, prev_end));
+        }
+        for (&s, &e) in self.intervals.range(base..end) {
+            affected.push((s, e));
+        }
+        if affected.is_empty() {
+            return false;
+        }
+        for (s, e) in affected {
+            self.intervals.remove(&s);
+            if s < base {
+                self.intervals.insert(s, base);
+            }
+            if e > end {
+                self.intervals.insert(end, e);
+            }
+        }
+        true
+    }
+}
+
+fn normalize_valid_buffer_ranges(ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out = Vec::with_capacity(ranges.len());
+    for &(base, size) in ranges {
+        if base == 0 || size == 0 {
+            continue;
+        }
+        let end = base.saturating_add(size);
+        if end > base {
+            out.push((base, end));
+        }
+    }
+    out
+}
+
+#[inline]
+fn addr_in_any_range(addr: u64, ranges: &[(u64, u64)]) -> bool {
+    ranges.iter().any(|&(base, end)| addr >= base && addr < end)
+}
+
 impl DescriptorTokenTable {
     fn new() -> Self {
         Self {
@@ -216,6 +345,7 @@ impl DescriptorTokenTable {
             records: Vec::new(),
             dedup: HashMap::with_hasher(FxBuildHasher),
             view_to_tokens: HashMap::with_hasher(FxBuildHasher),
+            buffer_bda_to_tokens: BTreeMap::new(),
             limit: MAX_XBOX_DESC_TOKENS,
             refused: 0,
             buffer_rows: 0,
@@ -258,6 +388,11 @@ impl DescriptorTokenTable {
         token_room::note_grown(self.records.len(), self.limit);
         if let Some(view) = descriptor_texture_view_id(desc) {
             self.view_to_tokens.entry(view).or_default().push(token_id);
+        } else if let Some(bda) = descriptor_buffer_bda(desc) {
+            self.buffer_bda_to_tokens
+                .entry(bda)
+                .or_default()
+                .push(token_id);
         }
         Some((token_id, self.generation))
     }
@@ -292,6 +427,45 @@ impl DescriptorTokenTable {
         let mut invalidated = 0usize;
         for view in dead_views {
             let Some(token_ids) = self.view_to_tokens.remove(view) else {
+                continue;
+            };
+            for token_id in token_ids {
+                let Some(slot) = self.records.get_mut((token_id - 1) as usize) else {
+                    continue;
+                };
+                let Some(rec) = slot.take() else {
+                    continue;
+                };
+                if let Some(desc_key) = DescriptorKey::from_descriptor(rec.desc) {
+                    self.dedup.remove(&DescriptorTokenKey {
+                        heap_type: rec.heap_type,
+                        desc: desc_key,
+                        uav_subresource: rec.uav_subresource,
+                        buffer_view_meta: rec.buffer_view_meta,
+                    });
+                }
+                invalidated += 1;
+            }
+        }
+        invalidated
+    }
+
+    fn invalidate_buffer_ranges(&mut self, ranges: &[(u64, u64)]) -> usize {
+        if ranges.is_empty() || self.buffer_bda_to_tokens.is_empty() {
+            return 0;
+        }
+        let mut keys: Vec<u64> = Vec::new();
+        for &(base, end) in ranges {
+            keys.extend(self.buffer_bda_to_tokens.range(base..end).map(|(&k, _)| k));
+        }
+        if keys.is_empty() {
+            return 0;
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        let mut invalidated = 0usize;
+        for bda in keys {
+            let Some(token_ids) = self.buffer_bda_to_tokens.remove(&bda) else {
                 continue;
             };
             for token_id in token_ids {
@@ -349,8 +523,9 @@ pub struct ResolvedCpuDescriptor {
 /// Xbox-origin immutable CPU descriptor token table.
 ///
 /// Lock ordering: `scrub_gate` -> `heaps` -> `all_cbv_srv_uav_heaps` (leaf) /
-/// `retired_texture_views` -> `tokens` -> per-heap `slots` -> `texture_view_slots` /
-/// `uav_subresources` / `last_synced`.
+/// `retired_texture_views` -> `dead_buffer_ranges` -> `tokens` -> per-heap `slots` ->
+/// `texture_view_slots` -> `buffer_bda_slots` / `uav_subresources` / `buffer_view_meta` /
+/// `last_synced`.
 pub struct DescriptorRegistry {
     pub(super) next_id: AtomicU32,
     scrub_gate: RwLock<()>,
@@ -360,6 +535,10 @@ pub struct DescriptorRegistry {
     /// Prevents post-eviction `CopyDescriptors`, `sync_heap_range`, token interning, and late
     /// descriptor writes from resurrecting retired views before `destroy_texture_view` completes.
     pub(super) retired_texture_views: RwLock<HashSet<TextureViewId>>,
+    /// Dead host buffer device-address ranges awaiting address reuse after drop/eviction.
+    pub(super) dead_buffer_ranges: RwLock<DeadBufferRanges>,
+    /// Lock-free fast-path flag mirroring `!dead_buffer_ranges.is_empty()`.
+    has_dead_buffer_ranges: AtomicBool,
     /// Token IDs that idle eviction invalidated lately, to count the ones the guest uses again.
     idle_retired: Mutex<RecentSet<u32>>,
     idle_token_reuses: AtomicU64,
@@ -642,6 +821,8 @@ impl DescriptorRegistry {
             heaps: RwLock::new(HeapTable::new()),
             all_cbv_srv_uav_heaps: Mutex::new(Vec::new()),
             retired_texture_views: RwLock::new(HashSet::new()),
+            dead_buffer_ranges: RwLock::new(DeadBufferRanges::default()),
+            has_dead_buffer_ranges: AtomicBool::new(false),
             idle_retired: Mutex::new(RecentSet::default()),
             idle_token_reuses: AtomicU64::new(0),
             tokens: RwLock::new(table),
@@ -740,6 +921,39 @@ impl DescriptorRegistry {
             .contains(&view)
     }
 
+    /// Lock-free check whether any dead host buffer BDA range is currently tracked.
+    #[inline]
+    pub(crate) fn has_dead_buffer_ranges(&self) -> bool {
+        self.has_dead_buffer_ranges.load(Ordering::Acquire)
+    }
+
+    /// Return `true` if `addr` falls inside a dead host buffer device-address range.
+    #[inline]
+    pub(crate) fn is_buffer_bda_dead(&self, addr: u64) -> bool {
+        if addr == 0 || !self.has_dead_buffer_ranges.load(Ordering::Acquire) {
+            return false;
+        }
+        self.dead_buffer_ranges
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_address(addr)
+    }
+
+    /// Clear `[base, base + size)` from `dead_buffer_ranges` when a new live host buffer is
+    /// created or imported at a recycled host device address.
+    pub(crate) fn note_live_buffer_range(&self, base: u64, size: u64) {
+        if base == 0 || size == 0 || !self.has_dead_buffer_ranges.load(Ordering::Acquire) {
+            return;
+        }
+        let mut dead = self
+            .dead_buffer_ranges
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        if dead.clear_live_range(base, size) && dead.is_empty() {
+            self.has_dead_buffer_ranges.store(false, Ordering::Release);
+        }
+    }
+
     /// Remove destroyed [`TextureViewId`] handles from `retired_texture_views` after
     /// [`HostGpu::destroy_texture_view`] completes so the set stays bounded (`#1089`).
     pub(crate) fn clear_retired_texture_views(
@@ -759,24 +973,37 @@ impl DescriptorRegistry {
         }
     }
 
-    /// Inspect a `CopyDescriptors` source snapshot once under `retired_texture_views.read()`.
+    /// Inspect a `CopyDescriptors` source snapshot once under `retired_texture_views.read()` and
+    /// (when non-empty) `dead_buffer_ranges.read()`.
     ///
-    /// Returns `None` on the common fast path when no snapshot slot references a retired view;
-    /// otherwise returns a per-slot mask marking retired entries so callers write `null_desc`
-    /// without calling `host.copy_descriptors` or re-interning a token (`#1089`).
+    /// Returns `None` on the common fast path when no snapshot slot references a retired view or
+    /// dead buffer device address; otherwise returns a per-slot mask marking retired entries so
+    /// callers write `null_desc` without calling `host.copy_descriptors` or re-interning a token.
     pub(crate) fn filter_retired_slots(&self, snapshot: &[CpuDescriptorSlot]) -> Option<Vec<bool>> {
         let retired = self
             .retired_texture_views
             .read()
             .unwrap_or_else(|p| p.into_inner());
-        if retired.is_empty() {
+        let has_dead_bufs = self.has_dead_buffer_ranges.load(Ordering::Acquire);
+        let dead_bufs = has_dead_bufs.then(|| {
+            self.dead_buffer_ranges
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+        });
+        let dead_empty = dead_bufs.as_ref().is_none_or(|d| d.is_empty());
+        if retired.is_empty() && dead_empty {
             return None;
         }
         let mut mask: Option<Vec<bool>> = None;
         for (i, &slot) in snapshot.iter().enumerate() {
-            if let Some(view) = slot_texture_view_id(slot)
-                && retired.contains(&view)
-            {
+            let is_retired_tex = !retired.is_empty()
+                && slot_texture_view_id(slot).is_some_and(|view| retired.contains(&view));
+            let is_dead_buf = !dead_empty
+                && dead_bufs
+                    .as_ref()
+                    .zip(slot_buffer_bda(slot))
+                    .is_some_and(|(dead, bda)| dead.contains_address(bda));
+            if is_retired_tex || is_dead_buf {
                 let vec = mask.get_or_insert_with(|| vec![false; snapshot.len()]);
                 vec[i] = true;
             }
@@ -842,6 +1069,11 @@ impl DescriptorRegistry {
         uav_subresource: Option<UavTextureSubresource>,
         buffer_view_meta: Option<BufferViewMeta>,
     ) -> Option<[u64; 4]> {
+        if let Some(bda) = descriptor_buffer_bda(desc)
+            && self.is_buffer_bda_dead(bda)
+        {
+            return None;
+        }
         if let Some(words) =
             self.try_encode_buffer_view_token(heap_type, desc, uav_subresource, buffer_view_meta)
         {
@@ -1291,11 +1523,20 @@ impl DescriptorRegistry {
             cost.lock = spent(locking);
             let resolving = clock();
             let resolved: Vec<ResolvedMirrorEntry> = {
-                // Preserve strict lock order: `retired_texture_views` -> `tokens`.
+                // Preserve strict lock order: `retired_texture_views` -> `dead_buffer_ranges` ->
+                // `tokens`.
                 let retired = self
                     .retired_texture_views
                     .read()
                     .unwrap_or_else(|p| p.into_inner());
+                let dead_bufs = self
+                    .has_dead_buffer_ranges
+                    .load(Ordering::Acquire)
+                    .then(|| {
+                        self.dead_buffer_ranges
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                    });
                 let table = self.tokens.read().unwrap_or_else(|p| p.into_inner());
                 let mut out = Vec::new();
                 for c in changed {
@@ -1304,9 +1545,13 @@ impl DescriptorRegistry {
                         None => table.resolve(c.token_id, c.generation, entry.desc.ty),
                     };
                     if let Some(rec) = found {
-                        let is_retired = descriptor_texture_view_id(rec.desc)
+                        let is_retired_tex = descriptor_texture_view_id(rec.desc)
                             .is_some_and(|v| retired.contains(&v));
-                        if is_retired {
+                        let is_dead_buf = dead_bufs
+                            .as_ref()
+                            .zip(descriptor_buffer_bda(rec.desc))
+                            .is_some_and(|(dead, bda)| dead.contains_address(bda));
+                        if is_retired_tex || is_dead_buf {
                             cleared.push(ClearedTokenCandidate {
                                 slot: c.slot,
                                 prev_w1: c.prev_w1,
@@ -1340,6 +1585,7 @@ impl DescriptorRegistry {
                     }
                 }
                 drop(table);
+                drop(dead_bufs);
                 drop(retired);
                 out
             };
@@ -1717,6 +1963,220 @@ impl DescriptorRegistry {
         scrubbed_total
     }
 
+    /// Phase 1 immediate invalidation on buffer drop/eviction: record `[base, base + size)` in
+    /// `dead_buffer_ranges`, invalidate matching non-inline buffer-view tokens in the token table,
+    /// and poison affected `last_synced` entries without mutating live shader-visible host
+    /// descriptor heaps.
+    ///
+    /// Preserves strict lock ordering (`scrub_gate` write -> `heaps` snapshot+drop ->
+    /// `all_cbv_srv_uav_heaps` upgrade+prune+drop -> `dead_buffer_ranges` write+drop ->
+    /// `tokens` write+drop -> per-heap `slots` read -> `buffer_bda_slots` read -> `last_synced`)
+    /// with zero `host.write_descriptors` calls. `slots` and `buffer_bda_slots` remain intact so
+    /// [`Self::scrub_buffer_views`] scrubs every live host slot at reap time.
+    pub(crate) fn invalidate_buffer_views(&self, ranges: &[(u64, u64)]) -> usize {
+        let valid = normalize_valid_buffer_ranges(ranges);
+        if valid.is_empty() {
+            return 0;
+        }
+        let _scrub_guard = self.scrub_gate.write().unwrap_or_else(|p| p.into_inner());
+        let snapshot = self.snapshot_cbv_srv_uav_heaps();
+        {
+            let mut dead = self
+                .dead_buffer_ranges
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut inserted = false;
+            for &(base, end) in &valid {
+                inserted |= dead.insert_range(base, end - base);
+            }
+            if inserted {
+                self.has_dead_buffer_ranges.store(true, Ordering::Release);
+            }
+        }
+        let invalidated = {
+            let mut table = self.lock_tokens_write();
+            table.invalidate_buffer_ranges(&valid)
+        };
+        for entry in snapshot {
+            let slots = entry.slots.read().unwrap_or_else(|p| p.into_inner());
+            let mut matching: Vec<u32> = Vec::new();
+            {
+                let index = entry
+                    .buffer_bda_slots
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner());
+                if index.is_empty() {
+                    continue;
+                }
+                for &(base, end) in &valid {
+                    for (_, slot_set) in index.range(base..end) {
+                        matching.extend(slot_set);
+                    }
+                }
+            }
+            if matching.is_empty() {
+                continue;
+            }
+            matching.retain(|&s| {
+                slots
+                    .get(s as usize)
+                    .and_then(|slot| slot_buffer_bda(*slot))
+                    .is_some_and(|bda| addr_in_any_range(bda, &valid))
+            });
+            if matching.is_empty() {
+                continue;
+            }
+            matching.sort_unstable();
+            matching.dedup();
+            for s in matching {
+                entry.set_last_synced_word(s, RETIRED_LAST_SYNCED_SENTINEL);
+            }
+        }
+        invalidated
+    }
+
+    /// Phase 2 reap-time host descriptor scrubbing: replace every live `CBV_SRV_UAV` descriptor
+    /// slot (including heaps detached from `heaps`) whose buffer view address lies inside any
+    /// `(base, size)` interval in `ranges` with the null descriptor strictly before the caller
+    /// destroys the underlying host buffer.
+    ///
+    /// Uses each heap's sparse `buffer_bda_slots` reverse index (`BTreeMap::range`) for
+    /// O(log N + K) work without scanning full heaps. Owned CPU backing cells are zeroed under
+    /// `slots`; guest-owned `Placed` RAM is never mutated, while `last_synced` is cleared so a
+    /// subsequent sync sees `already_clear` (for dead tokens) or picks up new live descriptors
+    /// written to that slot.
+    pub(crate) fn scrub_buffer_views(&self, host: &dyn HostGpu, ranges: &[(u64, u64)]) -> usize {
+        let valid = normalize_valid_buffer_ranges(ranges);
+        if valid.is_empty() {
+            return 0;
+        }
+        let _scrub_guard = self.scrub_gate.write().unwrap_or_else(|p| p.into_inner());
+        let snapshot = self.snapshot_cbv_srv_uav_heaps();
+        {
+            let mut dead = self
+                .dead_buffer_ranges
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut inserted = false;
+            for &(base, end) in &valid {
+                inserted |= dead.insert_range(base, end - base);
+            }
+            if inserted {
+                self.has_dead_buffer_ranges.store(true, Ordering::Release);
+            }
+        }
+        {
+            let mut table = self.lock_tokens_write();
+            table.invalidate_buffer_ranges(&valid);
+        }
+        let Some(null_desc) = null_descriptor_for_heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        else {
+            return 0;
+        };
+        let mut scrubbed_total = 0usize;
+        for entry in snapshot {
+            let _ordered = entry.order.all();
+            let mut slots = entry.slots.write().unwrap_or_else(|p| p.into_inner());
+            let mut matching: Vec<u32> = Vec::new();
+            {
+                let mut index = entry
+                    .buffer_bda_slots
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner());
+                if index.is_empty() {
+                    continue;
+                }
+                let mut keys: Vec<u64> = Vec::new();
+                for &(base, end) in &valid {
+                    keys.extend(index.range(base..end).map(|(&k, _)| k));
+                }
+                keys.sort_unstable();
+                keys.dedup();
+                for key in keys {
+                    if let Some(slot_set) = index.remove(&key) {
+                        matching.extend(slot_set);
+                    }
+                }
+            }
+            if matching.is_empty() {
+                continue;
+            }
+            matching.retain(|&s| {
+                slots
+                    .get(s as usize)
+                    .and_then(|slot| slot_buffer_bda(*slot))
+                    .is_some_and(|bda| addr_in_any_range(bda, &valid))
+            });
+            if matching.is_empty() {
+                continue;
+            }
+            matching.sort_unstable();
+            matching.dedup();
+            let owned_storage = match &entry.cpu_backing {
+                HeapCpuBacking::Owned(storage) => Some(storage),
+                HeapCpuBacking::Placed(_) => None,
+            };
+            if let Some(host_heap) = entry.host_heap_id() {
+                let mut i = 0usize;
+                while i < matching.len() {
+                    let run_start = matching[i];
+                    let mut run_len = 1u32;
+                    while i + (run_len as usize) < matching.len()
+                        && matching[i + (run_len as usize)] == run_start + run_len
+                    {
+                        run_len += 1;
+                    }
+                    let nulls = vec![null_desc; run_len as usize];
+                    if host.write_descriptors(host_heap, run_start, &nulls).is_ok() {
+                        host.descriptors_written(DescriptorRange::new(
+                            host_heap, run_start, run_len,
+                        ));
+                    } else {
+                        for offset in 0..run_len {
+                            let s = run_start + offset;
+                            if host.write_descriptors(host_heap, s, &[null_desc]).is_ok() {
+                                host.descriptors_written(DescriptorRange::new(host_heap, s, 1));
+                            }
+                        }
+                    }
+                    for offset in 0..run_len {
+                        let s = run_start + offset;
+                        if let Some(target) = slots.get_mut(s as usize) {
+                            *target = CpuDescriptorSlot::Shader(null_desc);
+                            entry.mark_slot_written(s);
+                        }
+                        entry.set_uav_subresource(s, None);
+                        entry.set_buffer_view_meta(s, None);
+                        if let Some(storage) = owned_storage
+                            && let Some(cell) = storage.get(s as usize)
+                        {
+                            cell.write_words([0; 4]);
+                        }
+                        entry.set_last_synced_word(s, 0);
+                        scrubbed_total += 1;
+                    }
+                    i += run_len as usize;
+                }
+            } else {
+                for s in matching {
+                    if let Some(target) = slots.get_mut(s as usize) {
+                        *target = CpuDescriptorSlot::Empty;
+                    }
+                    entry.set_uav_subresource(s, None);
+                    entry.set_buffer_view_meta(s, None);
+                    if let Some(storage) = owned_storage
+                        && let Some(cell) = storage.get(s as usize)
+                    {
+                        cell.write_words([0; 4]);
+                    }
+                    entry.set_last_synced_word(s, 0);
+                    scrubbed_total += 1;
+                }
+            }
+        }
+        scrubbed_total
+    }
+
     /// Return whether `[base, base + byte_len)` is non-empty and disjoint from every live
     /// heap's CPU range (owned or placed).
     ///
@@ -1892,6 +2352,7 @@ pub(crate) fn new_test_heap_entry(host: &Arc<dyn HostGpu>, count: u32) -> Arc<He
         )),
         slots: RwLock::new(slots),
         texture_view_slots: Default::default(),
+        buffer_bda_slots: Default::default(),
         uav_subresources: Default::default(),
         buffer_view_meta: Default::default(),
         last_reconciled_shadow_gen: AtomicU64::new(0),
