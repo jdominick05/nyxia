@@ -63,6 +63,7 @@ use crate::shader::{CompiledSpirv, InlineStaticSampler, ShaderBridgeError, Shade
 mod diag;
 mod inline_samplers;
 mod isa_patch;
+mod mrt_export_patch;
 mod param_widths;
 mod root_layout;
 mod stage_io;
@@ -277,7 +278,7 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
     root_sig: Option<&NyrsRootSignature>,
     options: ShaderCompileOptions,
 ) -> Result<CompiledSpirv, ShaderBridgeError> {
-    let unpacked =
+    let mut unpacked =
         unpack_nobc_fssm_with_diag_ctx(dxil_bytes, MAX_FSSM_UNCOMPRESSED_BYTES, root_sig)?;
     match unpacked.stage {
         Some(hdr_stage) if hdr_stage == expected_stage => {}
@@ -358,6 +359,8 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
     } else {
         None
     };
+
+    mrt_export_patch::patch_fragment_mrt_exports(&mut unpacked, expected_stage);
 
     // Validate raw decoding upfront and detect Wave64 lane-mask usage.
     let decoded = gfx10::decode(&unpacked.isa).map_err(|e| {
@@ -608,11 +611,14 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
             module
         }
         ShaderStage::Fragment => {
+            let color_output_kinds =
+                mrt_export_patch::derive_fragment_color_output_kinds(&container.outputs)?;
             let has_movrel = program_needs_helper_lane_approx(&program, expected_stage);
             let frag_widths = widths.with_raw_barycentrics(true);
             let base_opts = EmitOptions::default()
                 .with_static_sampler_sites(static_sampler_sites.iter().copied())
-                .with_f32_denorm_mode(options.f32_denorm_mode);
+                .with_f32_denorm_mode(options.f32_denorm_mode)
+                .with_color_output_kinds(color_output_kinds);
             let opts = if has_movrel {
                 // `gfx10-spv` refuses `v_movrel*` in Fragment under `Strict`
                 // because preserved window registers aren't tracked as
@@ -647,7 +653,8 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
                     let approx_opts = EmitOptions::default()
                         .with_helper_lane_policy(HelperLanePolicy::Approximate)
                         .with_static_sampler_sites(static_sampler_sites.iter().copied())
-                        .with_f32_denorm_mode(options.f32_denorm_mode);
+                        .with_f32_denorm_mode(options.f32_denorm_mode)
+                        .with_color_output_kinds(color_output_kinds);
                     let module = emit_fragment_root_with_options(
                         &program,
                         &io,
