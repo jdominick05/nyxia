@@ -13,18 +13,21 @@ mod detile2d;
 mod detile3d;
 mod layout;
 mod mode;
+mod sparse;
 #[cfg(test)]
 mod tests;
 
 #[cfg(test)]
 pub(crate) use detile2d::swizzle_subresource_2d;
 pub(crate) use detile2d::{
-    DetileParams2d, covering_byte_range_2d, detile_subresource_2d, subresource_has_nonzero_2d,
+    DetileParams2d, covering_byte_range_2d, detile_subresource_2d, detile_subresource_2d_sparse,
+    subresource_has_nonzero_2d, subresource_has_nonzero_2d_sparse,
 };
 #[cfg(test)]
 pub(crate) use detile3d::swizzle_subresource_3d;
 pub(crate) use detile3d::{
-    DetileParams3d, covering_byte_range_3d, detile_subresource_3d, subresource_has_nonzero_3d,
+    DetileParams3d, covering_byte_range_3d, detile_subresource_3d, detile_subresource_3d_sparse,
+    subresource_has_nonzero_3d, subresource_has_nonzero_3d_sparse,
 };
 #[allow(unused_imports)]
 pub(crate) use layout::{Gfx10MipLayout, Gfx10SurfaceLayout, is_in_mip_tail, mip_tail_coords};
