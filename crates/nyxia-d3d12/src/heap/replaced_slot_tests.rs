@@ -316,15 +316,15 @@ fn a_slot_that_another_sync_has_done_counts_as_done() {
             prev_w1,
             judged_w1: packed_w1,
         };
-        [(vec![slot], Vec::new()), (Vec::new(), vec![empty])].map(|(resolved, cleared)| {
+        [(vec![slot], Vec::new()), (Vec::new(), vec![empty])].map(|(mut resolved, mut cleared)| {
             let done = commit(
                 &*heap.host,
                 heap.host_heap,
                 &heap.entry,
                 null_descriptor_for_heap(TY).expect("null"),
                 true,
-                resolved,
-                cleared,
+                &mut resolved,
+                &mut cleared,
                 false,
                 &mut Default::default(),
             );
@@ -360,21 +360,23 @@ fn the_old_descriptor_comes_back_when_the_title_writes_it_back() {
 fn a_slot_emptied_after_a_refusal_counts_as_cleared() {
     let heap = Heap::with_buffer_views();
     let run = || {
+        let mut resolved = vec![ResolvedMirrorEntry {
+            slot: SLOT,
+            prev_w1: heap.synced(SLOT),
+            packed_w1: 1,
+            desc: Descriptor::Texture(TextureViewId::new(9, 1)),
+            uav_subresource: None,
+            buffer_view_meta: None,
+        }];
+        let mut cleared = Vec::new();
         commit(
             &*heap.host,
             heap.host_heap,
             &heap.entry,
             null_descriptor_for_heap(TY).expect("null"),
             true,
-            vec![ResolvedMirrorEntry {
-                slot: SLOT,
-                prev_w1: heap.synced(SLOT),
-                packed_w1: 1,
-                desc: Descriptor::Texture(TextureViewId::new(9, 1)),
-                uav_subresource: None,
-                buffer_view_meta: None,
-            }],
-            Vec::new(),
+            &mut resolved,
+            &mut cleared,
             false,
             &mut Default::default(),
         )

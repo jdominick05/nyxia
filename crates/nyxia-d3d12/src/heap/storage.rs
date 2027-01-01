@@ -55,6 +55,11 @@ impl CpuDescriptorSlotStorage {
         self.words[1].store(words[1], Ordering::Relaxed);
         self.words[0].store(words[0], Ordering::Release);
     }
+
+    #[inline]
+    pub(crate) fn load_word0(&self) -> u64 {
+        self.words[0].load(Ordering::Acquire)
+    }
 }
 
 const _: () = assert!(

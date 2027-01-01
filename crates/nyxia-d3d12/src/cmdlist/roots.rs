@@ -391,24 +391,17 @@ pub(super) fn record_root_table(
     phase.mark_param_dirty(param_index);
     rec.retain_cbv_srv_uav_heap(&heap);
     rec.ensure_recording_epoch();
-    if obj.state.is_xbox {
-        if !rec
+    if obj.state.is_xbox
+        && !rec
             .bound_table_ranges
             .iter()
             .any(|(h, s, c)| Arc::ptr_eq(h, &heap) && *s == range.first && *c == range.count)
-        {
-            rec.bound_table_ranges
-                .push((Arc::clone(&heap), range.first, range.count));
-        }
-        drop(rec);
-        let _apart = crate::frame_cost::off_submit_sync();
-        obj.state.descriptors.sync_heap_range(
-            &*obj.state.host,
-            &heap,
-            range.first,
-            range.count,
-            "table",
-        );
+    {
+        // Defer descriptor mirroring to `ExecuteCommandLists` (`sync_all_shader_visible_heaps`
+        // plus `snapshot_bound_table_ranges` fallback before `ShadowArena` reconciliation and
+        // `HostGpu::submit`).
+        rec.bound_table_ranges
+            .push((Arc::clone(&heap), range.first, range.count));
     }
 }
 
