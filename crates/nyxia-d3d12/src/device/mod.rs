@@ -674,6 +674,15 @@ impl Drop for DeviceState {
                 for entry in deferred_textures {
                     destroy_retired_texture(&*self.host, entry);
                 }
+                let dead_buffer_ranges: Vec<(u64, u64)> = deferred_buffers
+                    .iter()
+                    .filter_map(|e| e.host_bda_range)
+                    .collect();
+                if !dead_buffer_ranges.is_empty() {
+                    let _ = self
+                        .descriptors
+                        .scrub_buffer_views(&*self.host, &dead_buffer_ranges);
+                }
                 for entry in deferred_buffers {
                     destroy_retired_buffer(&*self.host, entry);
                 }
@@ -1168,6 +1177,7 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_rebar(
     if device_origin == DeviceOrigin::Xbox {
         descriptors.set_memory_hooks(virtual_allocation_query.clone(), memory_pinner.clone());
     }
+    deferred_buffer_reaper.attach_descriptors(&descriptors);
     let deferred_texture_reaper = Arc::new(DeferredTextureReaper::with_descriptors_and_timeline(
         Arc::downgrade(&descriptors),
         Arc::clone(&device_timeline),

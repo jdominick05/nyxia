@@ -55,15 +55,17 @@ pub(crate) use recent_set::RecentSet;
 pub(crate) use registry::new_test_heap_entry;
 pub use registry::{DeferredTextureViewReaper, DescriptorRegistry, ResolvedCpuDescriptor};
 pub(crate) use registry::{
-    RegistryInsertError, descriptor_texture_view_id, null_descriptor_for_heap,
+    RegistryInsertError, descriptor_buffer_bda, descriptor_texture_view_id,
+    null_descriptor_for_heap,
 };
 #[allow(unused_imports)]
 pub(crate) use storage::CpuDescriptorSlotStorage;
 pub use storage::{BufferViewMeta, CpuDescriptorSlot, HeapEntry, UavTextureSubresource};
 pub(crate) use storage::{
-    HeapCpuBacking, OwnedHeapBacking, apply_texture_view_slot_change, slot_texture_view_id,
-    try_alloc_descriptor_heap_backing_or_release, try_alloc_descriptor_heap_last_synced,
-    try_alloc_descriptor_heap_mirror, try_alloc_descriptor_heap_storage,
+    HeapCpuBacking, OwnedHeapBacking, apply_buffer_bda_slot_change, apply_texture_view_slot_change,
+    slot_buffer_bda, slot_texture_view_id, try_alloc_descriptor_heap_backing_or_release,
+    try_alloc_descriptor_heap_last_synced, try_alloc_descriptor_heap_mirror,
+    try_alloc_descriptor_heap_storage,
 };
 #[cfg(test)]
 pub(crate) use storage::{

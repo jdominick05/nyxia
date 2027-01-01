@@ -67,9 +67,11 @@ fn write_shader_descriptor_full(
     // Hold the shared scrub gate across token interning, host write, and mirror commit so a
     // concurrent `scrub_texture_views` cannot invalidate/scrub a view mid-write.
     let _scrub_guard = state.descriptors.lock_scrub_read();
-    // Never publish or intern a retired texture view (e.g., late write racing eviction, `#1089`).
+    // Never publish or intern a retired texture view or a dead buffer device address.
     let is_retired = crate::heap::descriptor_texture_view_id(desc)
-        .is_some_and(|view| state.descriptors.is_texture_view_retired(view));
+        .is_some_and(|view| state.descriptors.is_texture_view_retired(view))
+        || crate::heap::descriptor_buffer_bda(desc)
+            .is_some_and(|bda| state.descriptors.is_buffer_bda_dead(bda));
     let (effective_desc, effective_uav_sub, effective_buf_meta) = if is_retired {
         let Some(null_desc) = crate::heap::null_descriptor_for_heap(heap.desc.ty) else {
             return false;
@@ -112,6 +114,10 @@ fn write_shader_descriptor_full(
     slots[slot as usize] = new_slot;
     heap.mark_slot_written(slot);
     heap.track_texture_view_slot_change(slot, old_slot, new_slot);
+    if crate::heap::descriptor_buffer_bda(effective_desc).is_some() {
+        state.descriptors.note_buffer_descriptor_present();
+    }
+    heap.track_buffer_bda_slot_change(slot, old_slot, new_slot);
     heap.set_uav_subresource(slot, effective_uav_sub);
     heap.set_buffer_view_meta(slot, effective_buf_meta);
     if is_xbox {
@@ -684,6 +690,8 @@ fn copy_host_descriptor_chunks_inner(
                 return false;
             };
             let mut index_guard = None;
+            let mut bda_changes: Vec<(u32, Option<u64>, Option<u64>)> = Vec::new();
+            let mut saw_buffer_bda = false;
             for (i, (dst, &src)) in dst_slice.iter_mut().zip(run_src_slice.iter()).enumerate() {
                 let effective = if run_retired.is_some_and(|m| m[i])
                     && let Some(nd) = null_desc
@@ -713,8 +721,30 @@ fn copy_host_descriptor_chunks_inner(
                         index, dst_slot, old_view, new_view,
                     );
                 }
+                let old_bda = crate::heap::slot_buffer_bda(old);
+                let new_bda = crate::heap::slot_buffer_bda(effective);
+                if new_bda.is_some() {
+                    saw_buffer_bda = true;
+                }
+                if old_bda != new_bda {
+                    bda_changes.push((dst_slot, old_bda, new_bda));
+                }
             }
             drop(index_guard);
+            if !bda_changes.is_empty() {
+                let mut index = dst_entry
+                    .buffer_bda_slots
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner());
+                for (dst_slot, old_bda, new_bda) in bda_changes {
+                    crate::heap::apply_buffer_bda_slot_change(
+                        &mut index, dst_slot, old_bda, new_bda,
+                    );
+                }
+            }
+            if saw_buffer_bda {
+                descriptors.note_buffer_descriptor_present();
+            }
             let _ = apply_slot_map_run(
                 &dst_entry.uav_subresources,
                 dst_start,

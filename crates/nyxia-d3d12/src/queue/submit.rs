@@ -448,6 +448,18 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
     // the submission needs both. With a shadow arena the steps in between change what the
     // descriptors say, so the heaps follow them.
     let shadows = submit_gate.is_some() || submit_arena.as_deref().is_some_and(|sa| sa.has_any());
+    // Pin a device-timeline epoch strictly BEFORE any submit-time descriptor-heap sync so buffers
+    // observed during `sync_all_shader_visible_heaps` / `sync_heap_range` cannot be destroyed until
+    // this submission completes (even if a list did not pin during recording).
+    let submit_sync_epoch = if obj.state.device_origin == DeviceOrigin::Xbox
+        && reads_descriptor_heaps(obj, slice)
+    {
+        Some(crate::cmdlist::ReplayEpochPinGuard::pin(
+            obj.state.upload_tracker.device_timeline().cloned(),
+        ))
+    } else {
+        None
+    };
     let (flushed, mut synced_heaps) = if !shadows && reads_descriptor_heaps(obj, slice) {
         let sync = || {
             let _cost = frame_cost::scope(Category::Descriptors);
@@ -1121,6 +1133,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             || needs_worker
             || !pending_rbs.is_empty()
             || obj.state.upload_tracker.has_device_timeline()
+            || submit_sync_epoch.as_ref().is_some_and(|g| g.is_pinned())
             || pending_replay_epochs
                 .iter()
                 .any(|g| g.is_pinned() || g.has_rt_timestamps());
@@ -1267,6 +1280,9 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     }
                     for replay_epoch in pending_replay_epochs.drain(..) {
                         replay_epoch.transition_to_submitted(&tl.reaper, ticket);
+                    }
+                    if let Some(sync_epoch) = submit_sync_epoch {
+                        sync_epoch.transition_to_submitted(&tl.reaper, ticket);
                     }
                     // Publish any device-local VA->BDA table uploads strictly AFTER
                     // `HostGpu::submit` succeeds and the submission ticket is recorded (`#933`

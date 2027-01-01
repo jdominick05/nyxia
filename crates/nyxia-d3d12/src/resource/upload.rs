@@ -1248,6 +1248,11 @@ impl UploadTracker {
         Arc::clone(&self.deferred_buffer_reaper)
     }
 
+    #[inline]
+    pub(crate) fn deferred_buffer_reaper_ref(&self) -> &DeferredBufferReaper {
+        &self.deferred_buffer_reaper
+    }
+
     /// Non-blockingly reap any retired owned buffers or textures whose timeline submission
     /// tickets have completed.
     pub(crate) fn reap_deferred(&self, host: &dyn HostGpu) {

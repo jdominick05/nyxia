@@ -1737,6 +1737,17 @@ impl UmaAutoImporter {
         self
     }
 
+    #[inline]
+    pub(crate) fn deferred_buffer_reaper_ref(
+        &self,
+    ) -> Option<&crate::resource::DeferredBufferReaper> {
+        self.deferred_buffer_reaper.as_deref().or_else(|| {
+            self.upload_tracker
+                .as_ref()
+                .map(|u| u.deferred_buffer_reaper_ref())
+        })
+    }
+
     /// Share a device-level [`crate::resource::ActiveHostImportRegistry`] so auto-imported
     /// windows never overlap committed or placed host buffer imports.
     pub(crate) fn with_active_host_imports(
@@ -2052,6 +2063,9 @@ impl UmaAutoImporter {
             // multiples of `host_memory_import_alignment()`.
             match unsafe { self.host.import_host_buffer(&desc, clamped_start_usize) } {
                 Ok(buf_id) => {
+                    if let Some(reaper) = self.deferred_buffer_reaper_ref() {
+                        reaper.note_live_buffer(&*self.host, buf_id, clamped_size);
+                    }
                     let mut range_guard = range_guard;
                     range_guard.mark_guest_import();
                     imported.push(ImportedUmaSlab {
@@ -2226,6 +2240,13 @@ impl UmaAutoImporter {
             drop(retained_pin);
             return Err("import_failed");
         };
+        if let Some(ref reaper) = self.deferred_buffer_reaper {
+            reaper.note_live_buffer(&*self.host, buf_id, fb_size);
+        } else {
+            upload_tracker
+                .deferred_buffer_reaper()
+                .note_live_buffer(&*self.host, buf_id, fb_size);
+        }
         let Ok(mut mapped) = self.host.map_buffer(buf_id, 0, fb_size) else {
             self.host.destroy_buffer(buf_id);
             drop(retained_pin);

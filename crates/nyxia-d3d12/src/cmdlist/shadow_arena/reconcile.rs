@@ -623,6 +623,7 @@ where
             .buffer_view_meta
             .write()
             .unwrap_or_else(|p| p.into_inner());
+        let mut bda_changes: Vec<(u32, CpuDescriptorSlot, CpuDescriptorSlot)> = Vec::new();
         for patch in patches {
             let Some(live_meta) = meta_map.get_mut(&patch.slot) else {
                 heap_had_error[heap_idx] = true;
@@ -685,13 +686,19 @@ where
             match host.write_descriptors(host_heap, patch.slot, &[desc]) {
                 Ok(()) => {
                     host.descriptors_written(DescriptorRange::new(host_heap, patch.slot, 1));
-                    *target_slot = CpuDescriptorSlot::Shader(desc);
+                    let old_slot = *target_slot;
+                    let new_slot = CpuDescriptorSlot::Shader(desc);
+                    *target_slot = new_slot;
                     heap.mark_slot_written(patch.slot);
+                    bda_changes.push((patch.slot, old_slot, new_slot));
                     live_meta.currently_shadow = patch.target_is_shadow;
                 }
                 Err(GpuError::DeviceLost) => {
                     let any_shadow_remaining = meta_map.values().any(|m| m.currently_shadow);
                     drop(meta_map);
+                    for (slot, old_slot, new_slot) in bda_changes {
+                        heap.track_buffer_bda_slot_change(slot, old_slot, new_slot);
+                    }
                     drop(slots);
                     heap.set_shadow_patched_flag(any_shadow_remaining);
                     return SubmitHeapReconcileOutcome::DeviceLost;
@@ -703,6 +710,9 @@ where
         }
         let any_shadow_remaining = meta_map.values().any(|m| m.currently_shadow);
         drop(meta_map);
+        for (slot, old_slot, new_slot) in bda_changes {
+            heap.track_buffer_bda_slot_change(slot, old_slot, new_slot);
+        }
         drop(slots);
         if !heap_had_error[heap_idx] && final_gen != 0 {
             heap.set_reconciled_shadow_state(final_gen, any_shadow_remaining);

@@ -22,7 +22,9 @@ use gantry_host_api::descriptor::Descriptor;
 use crate::resource::is_committed_writable_guest_range;
 
 use super::encoding::{DESCRIPTOR_HANDLE_INCREMENT, encode_xbox_desc_token};
-use super::registry::{DescriptorRegistry, DescriptorTokenKey, descriptor_texture_view_id};
+use super::registry::{
+    DescriptorRegistry, DescriptorTokenKey, descriptor_buffer_bda, descriptor_texture_view_id,
+};
 use super::storage::{BufferViewMeta, HeapCpuBacking, HeapEntry, SlotMap, UavTextureSubresource};
 
 /// Input for one slot in a contiguous Xbox `CopyDescriptors*` destination run.
@@ -74,6 +76,12 @@ impl DescriptorRegistry {
         out.try_reserve_exact(slots.len()).ok()?;
         let mut pending: Vec<(usize, DescriptorTokenKey, Descriptor)> = Vec::new();
         let mut has_texture_view = false;
+        let has_dead_bufs = self.has_dead_buffer_ranges();
+        let dead_bufs = has_dead_bufs.then(|| {
+            self.dead_buffer_ranges
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+        });
 
         for (i, item) in slots.iter().enumerate() {
             match *item {
@@ -84,6 +92,12 @@ impl DescriptorRegistry {
                     uav_subresource,
                     buffer_view_meta,
                 } => {
+                    if let Some(ref dead) = dead_bufs
+                        && descriptor_buffer_bda(desc).is_some_and(|bda| dead.contains_address(bda))
+                    {
+                        out.push(Some([0; 4]));
+                        continue;
+                    }
                     if let Some(words) = self.try_encode_buffer_view_token(
                         heap_type,
                         desc,
@@ -109,6 +123,7 @@ impl DescriptorRegistry {
             }
         }
 
+        drop(dead_bufs);
         if pending.is_empty() {
             return Some(out);
         }
@@ -146,14 +161,22 @@ impl DescriptorRegistry {
         }
 
         if !misses.is_empty() {
+            let mut saw_buffer_bda = false;
             let mut table = self.lock_tokens_write();
             for (i, key, desc) in misses {
                 let words = table
                     .intern_key(key, desc)
                     .map_or([0; 4], |(id, generation)| {
+                        if descriptor_buffer_bda(desc).is_some() {
+                            saw_buffer_bda = true;
+                        }
                         encode_xbox_desc_token(id, generation)
                     });
                 out[i] = Some(words);
+            }
+            drop(table);
+            if saw_buffer_bda {
+                self.note_buffer_descriptor_present();
             }
         }
 

@@ -311,6 +311,14 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_148(
             // `host_memory_import_alignment()`.
             match unsafe { obj.state.host.import_host_buffer(&buf_desc, usable_base) } {
                 Ok(buf_id) => {
+                    if let Some(reaper) = obj
+                        .state
+                        .uma_importer
+                        .as_ref()
+                        .and_then(|u| u.deferred_buffer_reaper_ref())
+                    {
+                        reaper.note_live_buffer(&*obj.state.host, buf_id, buf_desc.size);
+                    }
                     // The aligned-heap fallback is emulator memory, not a guest import.
                     if is_guest_alloc && let Some(guard) = range_guard.as_mut() {
                         guard.mark_guest_import();
@@ -345,6 +353,14 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_148(
             drop(cpu_backing);
             return std::ptr::null_mut();
         };
+        if let Some(reaper) = obj
+            .state
+            .uma_importer
+            .as_ref()
+            .and_then(|u| u.deferred_buffer_reaper_ref())
+        {
+            reaper.note_live_buffer(&*obj.state.host, buf_id, buf_desc.size);
+        }
         let backing = if let Some(upload_tracker) = obj
             .state
             .uma_importer

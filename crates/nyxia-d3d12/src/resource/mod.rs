@@ -50,7 +50,7 @@ pub use buffer_reaper::{
 };
 pub(crate) use buffer_reaper::{
     DEFAULT_TIMELINE_RECLAIM_TIMEOUT, InflightSample, RetiredBuffer, TimelineTicketSnapshot,
-    destroy_retired_buffer, fail_closed_retired_buffer,
+    buffer_bda_range, destroy_retired_buffer, fail_closed_retired_buffer,
 };
 pub(crate) use cpu_shadow::CpuShadowIndex;
 use cpu_shadow::ShadowCell;
@@ -1666,16 +1666,28 @@ impl Drop for ResourceInner {
                         if let Some(addrs) = addrs.filter(|_| listed) {
                             addrs.notify_shadow_evict(backing.buf_id);
                         }
+                        let skip_reap = self.skip_deferred_reap.load(Ordering::Acquire);
+                        let host_bda_range = (!skip_reap
+                            && self.deferred_buffer_reaper.has_buffer_descriptors())
+                        .then(|| {
+                            buffer_reaper::buffer_bda_range(
+                                self.host.as_ref(),
+                                backing.buf_id,
+                                self.tracked_live_bytes,
+                            )
+                        })
+                        .flatten();
                         let retired = RetiredBuffer {
                             buf_id: backing.buf_id,
                             estimated_bytes: self.tracked_live_bytes,
+                            host_bda_range,
                             pin: Some(backing.pin),
                             range_guard: Some(backing.range_guard),
                             guest_allocation: None,
                             tickets: Vec::new(),
                             retire_epoch: 0,
                         };
-                        if self.skip_deferred_reap.load(Ordering::Acquire) {
+                        if skip_reap {
                             destroy_retired_buffer(self.host.as_ref(), retired);
                         } else {
                             self.deferred_buffer_reaper
@@ -1686,16 +1698,28 @@ impl Drop for ResourceInner {
                     // Retire the imported buffer, its pin, its active-import range guard, and any
                     // owned guest allocation against the device timeline fence so steady-state
                     // drops never stall mid-frame with `host.wait_idle()`.
+                    let skip_reap = self.skip_deferred_reap.load(Ordering::Acquire);
+                    let host_bda_range = (!skip_reap
+                        && self.deferred_buffer_reaper.has_buffer_descriptors())
+                    .then(|| {
+                        buffer_reaper::buffer_bda_range(
+                            self.host.as_ref(),
+                            id,
+                            self.tracked_live_bytes,
+                        )
+                    })
+                    .flatten();
                     let retired = RetiredBuffer {
                         buf_id: id,
                         estimated_bytes: self.tracked_live_bytes,
+                        host_bda_range,
                         pin: self.external_host_import_pin.take(),
                         range_guard: self.external_host_import_range.take(),
                         guest_allocation: self.guest_allocation.take(),
                         tickets: Vec::new(),
                         retire_epoch: 0,
                     };
-                    if self.skip_deferred_reap.load(Ordering::Acquire) {
+                    if skip_reap {
                         destroy_retired_buffer(self.host.as_ref(), retired);
                     } else {
                         self.deferred_buffer_reaper
@@ -1706,16 +1730,28 @@ impl Drop for ResourceInner {
                     // shadow/`GuestVaSync` upload, etc.) through `DeferredBufferReaper` so host
                     // handles and guest allocations outlive active recording epochs and in-flight
                     // queue submissions.
+                    let skip_reap = self.skip_deferred_reap.load(Ordering::Acquire);
+                    let host_bda_range = (!skip_reap
+                        && self.deferred_buffer_reaper.has_buffer_descriptors())
+                    .then(|| {
+                        buffer_reaper::buffer_bda_range(
+                            self.host.as_ref(),
+                            id,
+                            self.tracked_live_bytes,
+                        )
+                    })
+                    .flatten();
                     let retired = RetiredBuffer {
                         buf_id: id,
                         estimated_bytes: self.tracked_live_bytes,
+                        host_bda_range,
                         pin: None,
                         range_guard: None,
                         guest_allocation: self.guest_allocation.take(),
                         tickets: Vec::new(),
                         retire_epoch: 0,
                     };
-                    if self.skip_deferred_reap.load(Ordering::Acquire) {
+                    if skip_reap {
                         destroy_retired_buffer(self.host.as_ref(), retired);
                     } else {
                         self.deferred_buffer_reaper

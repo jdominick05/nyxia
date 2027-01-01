@@ -299,6 +299,7 @@ fn the_table_sync_writes_the_view_a_token_carries() {
         )),
         slots: RwLock::new(slots),
         texture_view_slots: Default::default(),
+        buffer_bda_slots: Default::default(),
         uav_subresources: Default::default(),
         buffer_view_meta: Default::default(),
         last_reconciled_shadow_gen: AtomicU64::new(0),

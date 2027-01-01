@@ -88,6 +88,7 @@ fn sweep_wait_cost() {
         ))),
         slots: RwLock::new(slots),
         texture_view_slots: RwLock::default(),
+        buffer_bda_slots: RwLock::default(),
         uav_subresources: RwLock::default(),
         buffer_view_meta: RwLock::default(),
         last_reconciled_shadow_gen: AtomicU64::new(0),

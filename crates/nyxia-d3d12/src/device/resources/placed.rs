@@ -99,6 +99,9 @@ pub(in crate::device) unsafe extern "win64" fn dev_create_placed_resource(
                 }
             };
             let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
+            dev.state
+                .descriptors
+                .note_live_buffer_range(addr, rd.width);
             dev.state.buffer_addrs.insert(addr, rd.width, buf_id);
             let placed_extent_token = dev.state.buffer_addrs.insert_placed_extent(addr, rd.width);
             let buffer_addrs = Arc::clone(&dev.state.buffer_addrs);
@@ -405,6 +408,7 @@ unsafe fn create_placed_resource_public_inner(
                 }
             };
             let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
+            dev.state.descriptors.note_live_buffer_range(addr, rd.width);
             let placed_extent_token = dev.state.buffer_addrs.insert_placed_extent(addr, rd.width);
             let buffer_addrs = Arc::clone(&dev.state.buffer_addrs);
             let on_drop: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
