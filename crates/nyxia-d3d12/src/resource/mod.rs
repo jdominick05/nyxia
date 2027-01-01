@@ -2168,11 +2168,11 @@ unsafe fn copy_snapshot_once(src: *const u8, size: usize) -> Vec<u8> {
 /// Compare `prev.len()` bytes at `src` against `prev` in 4 KiB blocks, copying a block into
 /// `staging` only when it differs.
 ///
-/// Clean blocks perform zero copies, zero scratch writes, and zero allocations. For any dirty
-/// block, the single copy written into `staging` is what gets uploaded to the host buffer and
-/// applied to `prev` after the host write succeeds, keeping the host buffer and `prev`
-/// TOCTOU-consistent under concurrent guest writes (any torn or subsequent write is repaired on
-/// the next flush rather than lost).
+/// Clean blocks perform zero copies, zero scratch writes, and zero allocations. For any block
+/// where `block_differs_raw` observes a mismatch, the block is copied once into `staging`; both
+/// the host write and the `prev` update after a successful host write derive from that single
+/// `staging` copy, keeping host and `prev` TOCTOU-consistent under concurrent guest writes (any
+/// torn or subsequent write is repaired on the next flush rather than lost).
 ///
 /// Allocates nothing when `src` matches `prev`.
 ///

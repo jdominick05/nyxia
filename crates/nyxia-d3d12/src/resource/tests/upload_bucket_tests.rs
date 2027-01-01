@@ -1520,6 +1520,26 @@ fn cold_and_pending_budgets_are_per_frame_with_force_full_and_dstorage_bypass() 
     assert_eq!(counts.pending_cold, pending_count);
     assert_eq!(counts.cold_textures, lin_count);
 
+    // Frame 0 (pre-present): cold budgets refresh every submit so boot/loading never starves.
+    tracker.set_test_frame(0);
+    let before_f0 = tracker.total_walk_stats();
+    for _ in 0..3 {
+        tracker.flush_all_mapped().unwrap();
+    }
+    let after_f0 = tracker.total_walk_stats();
+    assert_eq!(
+        after_f0.cold_buffers_visited - before_f0.cold_buffers_visited,
+        MAX_COLD_GUEST_VA_SYNC_SCANS_PER_SUBMIT * 3
+    );
+    assert_eq!(
+        after_f0.pending_cold_visited - before_f0.pending_cold_visited,
+        MAX_COLD_PENDING_TILED_SCANS_PER_SUBMIT * 3
+    );
+    assert_eq!(
+        after_f0.cold_textures_visited - before_f0.cold_textures_visited,
+        MAX_COLD_LINEAR_SCANS_PER_SUBMIT * 3
+    );
+
     // Frame 100: 17 submits in a SINGLE presented frame must respect the per-frame cap once!
     tracker.set_test_frame(100);
     let before_f100 = tracker.total_walk_stats();

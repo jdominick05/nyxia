@@ -208,6 +208,9 @@ impl XboxTextureGuestBacking {
 
     /// Return `true` when this backing is registered on the rate-limited `WatchList` and referred
     /// to by a descriptor, so late CPU writes to never-sent pending levels are discovered in turn.
+    ///
+    /// Invariant: every production `leave_watch` caller sets `unreferred`, `ever_mapped`, or
+    /// `destroyed` before leaving the watch list.
     #[inline]
     pub(super) fn is_watched_and_referred(&self) -> bool {
         self.watch.get().is_some()

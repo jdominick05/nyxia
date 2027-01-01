@@ -1269,17 +1269,24 @@ pub struct DStorageNotifyStats {
     pub skipped_writable: u64,
 }
 
+/// Without a new presented frame for this long (e.g. a loading screen after frame 1), cold scan
+/// budgets refresh per submit so late CPU writes are never starved (matches `upload_watch.rs`).
+const COLD_SCAN_NO_FRAME: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Per-presented-frame scan budgets for cold buckets (`ColdBuffers`, `PendingCold`,
 /// `ColdTextures`).
 ///
-/// Keyed on `presented_frames()` (matching `upload_watch::Turns`'s `FRAME_BYTES` pattern): the
-/// first submit in any frame (including frame `0`) receives the full budget, and subsequent
-/// submits in the same frame consume the remaining allowance until the frame counter advances.
+/// Keyed on `presented_frames()` (matching `upload_watch::Turns`'s `FRAME_BYTES` pattern):
+/// - Before the first `Present()` (`frame == 0`), budgets refresh on every submit so boot and
+///   pre-present uploads never starve.
+/// - Once presenting (`frame > 0`), budgets reset whenever `presented_frames()` advances (or
+///   after [`COLD_SCAN_NO_FRAME`] without a new frame so stalled loading screens still progress).
 ///
 /// Lock order: strict leaf lock acquired only while holding `UploadTracker::buckets`.
 #[derive(Debug, Default)]
 struct ColdScanBudget {
     last_frame: Option<u64>,
+    frame_began: Option<Instant>,
     cold_buffers_remaining: usize,
     cold_textures_remaining: usize,
     pending_cold_count_remaining: usize,
@@ -1288,9 +1295,13 @@ struct ColdScanBudget {
 }
 
 impl ColdScanBudget {
-    fn sync_frame(&mut self, frame: u64, pending_budget_bytes: u64) {
-        if self.last_frame != Some(frame) {
+    fn sync_frame(&mut self, frame: u64, now: Instant, pending_budget_bytes: u64) {
+        let no_frame_elapsed = self
+            .frame_began
+            .is_some_and(|began| now.saturating_duration_since(began) >= COLD_SCAN_NO_FRAME);
+        if frame == 0 || self.last_frame != Some(frame) || no_frame_elapsed {
             self.last_frame = Some(frame);
+            self.frame_began = (frame > 0).then_some(now);
             self.cold_buffers_remaining = MAX_COLD_GUEST_VA_SYNC_SCANS_PER_SUBMIT;
             self.cold_textures_remaining = MAX_COLD_LINEAR_SCANS_PER_SUBMIT;
             self.pending_cold_count_remaining = MAX_COLD_PENDING_TILED_SCANS_PER_SUBMIT;
@@ -2482,7 +2493,7 @@ impl UploadTracker {
             );
             let mut cold_budget = (!force_full).then(|| {
                 let mut guard = self.cold_budget.lock().unwrap_or_else(|p| p.into_inner());
-                guard.sync_frame(current_frame, pending_budget);
+                guard.sync_frame(current_frame, started, pending_budget);
                 guard
             });
             if force_full {

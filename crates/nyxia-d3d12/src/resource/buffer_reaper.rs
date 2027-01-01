@@ -1623,6 +1623,9 @@ mod tests {
         let host = Arc::new(CountingHost::new());
         let host_dyn: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
         let tracker = UploadTracker::with_host_and_dirty_page_tracker(&host_dyn, None);
+        // Pin to pre-present frame 0 so concurrent tests calling `on_present()` cannot flake this
+        // standalone test's cold-texture assertions.
+        tracker.set_test_frame(0);
         let rd = D3D12_RESOURCE_DESC {
             dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             alignment: 0,
@@ -1762,6 +1765,9 @@ mod tests {
         let host = Arc::new(CountingHost::new());
         let host_dyn: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
         let tracker = UploadTracker::with_host_and_dirty_page_tracker(&host_dyn, None);
+        // Pin to pre-present frame 0 so concurrent tests calling `on_present()` cannot flake this
+        // standalone test's cold-texture assertions.
+        tracker.set_test_frame(0);
         let rd = D3D12_RESOURCE_DESC {
             dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             alignment: 0,
