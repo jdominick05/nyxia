@@ -863,6 +863,7 @@ fn analyze_psb_core(
     }
 
     let mut func_return_origins: Vec<AddrOrigin> = vec![AddrOrigin::UNROOTED; funcs.len()];
+    let mut can_be_rooted_by_fn: Vec<Option<HashSet<u32>>> = vec![None; funcs.len()];
     let mut psb_ptr_vals_by_fn: Vec<std::collections::HashSet<u32>> = (0..funcs.len())
         .map(|_| std::collections::HashSet::new())
         .collect();
@@ -948,7 +949,10 @@ fn analyze_psb_core(
             }
 
             // First scan: classify PushConstant access chains, PSB pointer values, local Function
-            // vars/stores, and initialize tracked SSA values to lattice TOP.
+            // vars/stores, and record SSA IDs whose initial lattice origin is gated on
+            // `can_be_rooted`.
+            let mut init_origin_ids: Vec<u32> = Vec::new();
+            let mut init_psb_ids: Vec<u32> = Vec::new();
             for inst in &func.insts {
                 let ops = inst.ops(words);
                 match inst.opcode {
@@ -979,7 +983,7 @@ fn analyze_psb_core(
                             val_types.insert(res_id, res_ty);
                             if psb_ptr_types.contains(&res_ty) {
                                 psb_ptr_vals.insert(res_id);
-                                psb_ptr_origins.insert(res_id, AddrOrigin::TOP);
+                                init_psb_ids.push(res_id);
                             } else if matches!(
                                 inst.opcode,
                                 OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN
@@ -1067,7 +1071,7 @@ fn analyze_psb_core(
                             val_types.insert(ops[1], ops[0]);
                             if psb_ptr_types.contains(&ops[0]) {
                                 psb_ptr_vals.insert(ops[1]);
-                                psb_ptr_origins.insert(ops[1], AddrOrigin::TOP);
+                                init_psb_ids.push(ops[1]);
                             }
                         }
                     }
@@ -1076,9 +1080,9 @@ fn analyze_psb_core(
                             val_types.insert(ops[1], ops[0]);
                             if psb_ptr_types.contains(&ops[0]) {
                                 psb_ptr_vals.insert(ops[1]);
-                                psb_ptr_origins.insert(ops[1], AddrOrigin::TOP);
+                                init_psb_ids.push(ops[1]);
                             } else {
-                                origins.insert(ops[1], AddrOrigin::TOP);
+                                init_origin_ids.push(ops[1]);
                             }
                         }
                     }
@@ -1136,9 +1140,9 @@ fn analyze_psb_core(
                             }
                             if psb_ptr_types.contains(&res_ty) {
                                 psb_ptr_vals.insert(res_id);
-                                psb_ptr_origins.insert(res_id, AddrOrigin::TOP);
+                                init_psb_ids.push(res_id);
                             } else {
-                                origins.insert(res_id, AddrOrigin::TOP);
+                                init_origin_ids.push(res_id);
                             }
                         }
                         if matches!(inst.opcode, OP_I_ADD_CARRY | OP_I_SUB_BORROW) && ops.len() >= 2
@@ -1354,6 +1358,381 @@ fn analyze_psb_core(
             };
             let is_const_expr =
                 |id: u32| -> bool { const_ids.contains(&id) || fn_const_ids.contains(&id) };
+
+            // Compute a conservative syntactic over-approximation of SSA values that can possibly
+            // derive from rooted sources (`func.params`, PushConstant root pointers, or defined
+            // `OpFunctionCall` returns) once per function. Only those values start at optimistic
+            // `AddrOrigin::TOP`; pure integer loop counters (`i = OpPhi(0, i + 1)`) and offsets
+            // derived solely from constants/counters start at `AddrOrigin::UNROOTED` so they cannot
+            // poison `OpIAdd(BufferRooted, offset)` to `TOP -> UNROOTED`.
+            //
+            // Track `can_be_table` separately from `can_be_rooted` so a 1-hop `OpLoad` from a
+            // `BufferRooted` (non-`TableRooted`) address cannot enter `can_be_rooted` and form a
+            // `TOP` cycle through a data-dependent stride (`i_next = i + load(base + i)`).
+            let can_be_rooted = can_be_rooted_by_fn[idx].get_or_insert_with(|| {
+                let mut can_be_table: HashSet<u32> = HashSet::new();
+                let mut can_be_rooted: HashSet<u32> = HashSet::new();
+                let mut can_be_table_locals: HashSet<u32> = HashSet::new();
+                let mut can_be_rooted_locals: HashSet<u32> = HashSet::new();
+
+                for &(_, p_id) in &func.params {
+                    can_be_table.insert(p_id);
+                    can_be_rooted.insert(p_id);
+                }
+                for inst in &func.insts {
+                    let ops = inst.ops(words);
+                    match inst.opcode {
+                        OP_LOAD if ops.len() >= 3 => {
+                            if let Some(&tier) = pc_ptr_tiers.get(&ops[2]) {
+                                can_be_rooted.insert(ops[1]);
+                                if tier == RootTier::Table {
+                                    can_be_table.insert(ops[1]);
+                                }
+                            }
+                        }
+                        OP_FUNCTION_CALL if ops.len() >= 3 => {
+                            if fn_index.contains_key(&ops[2]) {
+                                can_be_table.insert(ops[1]);
+                                can_be_rooted.insert(ops[1]);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                let prop_from = |src: u32,
+                                 dst: u32,
+                                 table: &mut HashSet<u32>,
+                                 rooted: &mut HashSet<u32>,
+                                 changed: &mut bool| {
+                    if table.contains(&src) && table.insert(dst) {
+                        *changed = true;
+                    }
+                    if rooted.contains(&src) && rooted.insert(dst) {
+                        *changed = true;
+                    }
+                };
+
+                loop {
+                    let mut changed = false;
+                    for (&var_id, &init_opt) in &local_vars {
+                        if let Some(init) = init_opt
+                            && !const_zero_ids.contains(&init)
+                        {
+                            if can_be_table.contains(&init) && can_be_table_locals.insert(var_id) {
+                                changed = true;
+                            }
+                            if can_be_rooted.contains(&init) && can_be_rooted_locals.insert(var_id)
+                            {
+                                changed = true;
+                            }
+                        }
+                        if let Some(vals) = local_stores.get(&var_id) {
+                            for &v in vals {
+                                if const_zero_ids.contains(&v) {
+                                    continue;
+                                }
+                                if can_be_table.contains(&v) && can_be_table_locals.insert(var_id) {
+                                    changed = true;
+                                }
+                                if can_be_rooted.contains(&v) && can_be_rooted_locals.insert(var_id)
+                                {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    for inst in &func.insts {
+                        let ops = inst.ops(words);
+                        match inst.opcode {
+                            OP_LOAD if ops.len() >= 3 => {
+                                let ptr = ops[2];
+                                if local_vars.contains_key(&ptr) {
+                                    if can_be_table_locals.contains(&ptr)
+                                        && can_be_table.insert(ops[1])
+                                    {
+                                        changed = true;
+                                    }
+                                    if can_be_rooted_locals.contains(&ptr)
+                                        && can_be_rooted.insert(ops[1])
+                                    {
+                                        changed = true;
+                                    }
+                                } else if psb_ptr_vals.contains(&ptr)
+                                    && can_be_table.contains(&ptr)
+                                    && can_be_rooted.insert(ops[1])
+                                {
+                                    // `demote_load()` can only produce `BufferRooted` from a
+                                    // `TableRooted` pointer, never `TableRooted`.
+                                    changed = true;
+                                }
+                            }
+                            OP_CONVERT_U_TO_PTR
+                                if ops.len() == 3 && psb_ptr_types.contains(&ops[0]) =>
+                            {
+                                prop_from(
+                                    ops[2],
+                                    ops[1],
+                                    &mut can_be_table,
+                                    &mut can_be_rooted,
+                                    &mut changed,
+                                );
+                            }
+                            OP_CONVERT_PTR_TO_U if ops.len() == 3 => {
+                                prop_from(
+                                    ops[2],
+                                    ops[1],
+                                    &mut can_be_table,
+                                    &mut can_be_rooted,
+                                    &mut changed,
+                                );
+                            }
+                            OP_ACCESS_CHAIN
+                            | OP_IN_BOUNDS_ACCESS_CHAIN
+                            | OP_PTR_ACCESS_CHAIN
+                            | OP_IN_BOUNDS_PTR_ACCESS_CHAIN
+                                if ops.len() >= 3 && psb_ptr_types.contains(&ops[0]) =>
+                            {
+                                prop_from(
+                                    ops[2],
+                                    ops[1],
+                                    &mut can_be_table,
+                                    &mut can_be_rooted,
+                                    &mut changed,
+                                );
+                            }
+                            OP_COPY_OBJECT | OP_U_CONVERT | OP_S_CONVERT if ops.len() == 3 => {
+                                prop_from(
+                                    ops[2],
+                                    ops[1],
+                                    &mut can_be_table,
+                                    &mut can_be_rooted,
+                                    &mut changed,
+                                );
+                            }
+                            OP_GROUP_NON_UNIFORM_BROADCAST
+                            | OP_GROUP_NON_UNIFORM_BROADCAST_FIRST
+                            | OP_GROUP_NON_UNIFORM_SHUFFLE
+                            | OP_GROUP_NON_UNIFORM_SHUFFLE_XOR
+                            | OP_GROUP_NON_UNIFORM_SHUFFLE_UP
+                            | OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN
+                            | OP_GROUP_NON_UNIFORM_QUAD_BROADCAST
+                            | OP_GROUP_NON_UNIFORM_QUAD_SWAP
+                                if ops.len() >= 4 =>
+                            {
+                                prop_from(
+                                    ops[3],
+                                    ops[1],
+                                    &mut can_be_table,
+                                    &mut can_be_rooted,
+                                    &mut changed,
+                                );
+                            }
+                            OP_BITCAST if ops.len() == 3 => {
+                                let src_is_vec4 = val_types
+                                    .get(&ops[2])
+                                    .and_then(|ty| vec_types.get(ty))
+                                    .is_some_and(|&(_, count)| count == 4);
+                                let dst_is_vec4 =
+                                    vec_types.get(&ops[0]).is_some_and(|&(_, count)| count == 4);
+                                if !(src_is_vec4 && !dst_is_vec4) {
+                                    prop_from(
+                                        ops[2],
+                                        ops[1],
+                                        &mut can_be_table,
+                                        &mut can_be_rooted,
+                                        &mut changed,
+                                    );
+                                }
+                            }
+                            OP_SHIFT_LEFT_LOGICAL | OP_SHIFT_RIGHT_LOGICAL if ops.len() == 4 => {
+                                let shift = const_shift_amount(ops[3]);
+                                if shift == Some(0)
+                                    || (shift == Some(32) && int64_types.contains_key(&ops[0]))
+                                {
+                                    prop_from(
+                                        ops[2],
+                                        ops[1],
+                                        &mut can_be_table,
+                                        &mut can_be_rooted,
+                                        &mut changed,
+                                    );
+                                }
+                            }
+                            OP_SHIFT_RIGHT_ARITHMETIC if ops.len() == 4 => {
+                                if const_shift_amount(ops[3]) == Some(0) {
+                                    prop_from(
+                                        ops[2],
+                                        ops[1],
+                                        &mut can_be_table,
+                                        &mut can_be_rooted,
+                                        &mut changed,
+                                    );
+                                } else if int64_types.contains_key(&ops[0])
+                                    && const_shift_amount(ops[3]) == Some(16)
+                                    && let Some(&src) = shl16_u64_src.get(&ops[2])
+                                {
+                                    prop_from(
+                                        src,
+                                        ops[1],
+                                        &mut can_be_table,
+                                        &mut can_be_rooted,
+                                        &mut changed,
+                                    );
+                                }
+                            }
+                            OP_I_ADD | OP_I_SUB | OP_I_ADD_CARRY | OP_I_SUB_BORROW
+                            | OP_BITWISE_OR | OP_BITWISE_AND
+                                if ops.len() == 4 =>
+                            {
+                                prop_from(
+                                    ops[2],
+                                    ops[1],
+                                    &mut can_be_table,
+                                    &mut can_be_rooted,
+                                    &mut changed,
+                                );
+                                prop_from(
+                                    ops[3],
+                                    ops[1],
+                                    &mut can_be_table,
+                                    &mut can_be_rooted,
+                                    &mut changed,
+                                );
+                            }
+                            OP_COMPOSITE_EXTRACT if ops.len() >= 4 => {
+                                let comp = ops[2];
+                                let idx0 = ops[3];
+                                let skip = (carry_struct_vals.contains(&comp) && idx0 != 0)
+                                    || (val_types
+                                        .get(&comp)
+                                        .and_then(|ty| vec_types.get(ty))
+                                        .is_some_and(|&(_, count)| count == 4)
+                                        && idx0 > 1);
+                                if !skip {
+                                    prop_from(
+                                        comp,
+                                        ops[1],
+                                        &mut can_be_table,
+                                        &mut can_be_rooted,
+                                        &mut changed,
+                                    );
+                                }
+                            }
+                            OP_VECTOR_SHUFFLE if ops.len() >= 5 => {
+                                let v1 = ops[2];
+                                let v2 = ops[3];
+                                let v1_len = val_types
+                                    .get(&v1)
+                                    .and_then(|ty| vec_types.get(ty))
+                                    .map(|&(_, n)| n)
+                                    .unwrap_or(0);
+                                let v2_is_vec4 = val_types
+                                    .get(&v2)
+                                    .and_then(|ty| vec_types.get(ty))
+                                    .is_some_and(|&(_, n)| n == 4);
+                                for &sel in &ops[4..] {
+                                    if sel < v1_len {
+                                        if !(v1_len == 4 && sel > 1) {
+                                            prop_from(
+                                                v1,
+                                                ops[1],
+                                                &mut can_be_table,
+                                                &mut can_be_rooted,
+                                                &mut changed,
+                                            );
+                                        }
+                                    } else if v1_len > 0 && sel != u32::MAX {
+                                        let lane = sel - v1_len;
+                                        if !(v2_is_vec4 && lane > 1) {
+                                            prop_from(
+                                                v2,
+                                                ops[1],
+                                                &mut can_be_table,
+                                                &mut can_be_rooted,
+                                                &mut changed,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            OP_COMPOSITE_CONSTRUCT if ops.len() >= 3 => {
+                                let is_vec4_scalars = ops.len() == 6
+                                    && vec_types.get(&ops[0]).is_some_and(|&(_, count)| count == 4);
+                                let elems = if is_vec4_scalars {
+                                    &ops[2..4]
+                                } else {
+                                    &ops[2..]
+                                };
+                                for &elem in elems {
+                                    prop_from(
+                                        elem,
+                                        ops[1],
+                                        &mut can_be_table,
+                                        &mut can_be_rooted,
+                                        &mut changed,
+                                    );
+                                }
+                            }
+                            OP_SELECT if ops.len() == 5 => {
+                                if !is_zero_or_undef(ops[3]) {
+                                    prop_from(
+                                        ops[3],
+                                        ops[1],
+                                        &mut can_be_table,
+                                        &mut can_be_rooted,
+                                        &mut changed,
+                                    );
+                                }
+                                if !is_zero_or_undef(ops[4]) {
+                                    prop_from(
+                                        ops[4],
+                                        ops[1],
+                                        &mut can_be_table,
+                                        &mut can_be_rooted,
+                                        &mut changed,
+                                    );
+                                }
+                            }
+                            OP_PHI if ops.len() >= 4 => {
+                                let mut i = 2;
+                                while i + 1 < ops.len() {
+                                    let val_id = ops[i];
+                                    if !is_zero_or_undef(val_id) {
+                                        prop_from(
+                                            val_id,
+                                            ops[1],
+                                            &mut can_be_table,
+                                            &mut can_be_rooted,
+                                            &mut changed,
+                                        );
+                                    }
+                                    i += 2;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
+                }
+                can_be_rooted
+            });
+
+            let init_origin = |id: u32| -> AddrOrigin {
+                if can_be_rooted.contains(&id) {
+                    AddrOrigin::TOP
+                } else {
+                    AddrOrigin::UNROOTED
+                }
+            };
+            for id in init_origin_ids {
+                origins.entry(id).or_insert_with(|| init_origin(id));
+            }
+            for id in init_psb_ids {
+                psb_ptr_origins.entry(id).or_insert_with(|| init_origin(id));
+            }
 
             // Fixed-point provenance propagation inside the function (bounded iterations).
             for _ in 0..16 {
