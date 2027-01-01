@@ -203,9 +203,8 @@ fn dispatch_mesh(this: *mut c_void, args: [usize; 3]) {
         }
         return;
     }
-    if let Some(reason) =
-        rec.eval_graphics_psb_bitcast_skip_reason(obj.state.rt_control.diag_psb_uma_mode())
-    {
+    let diag_mode = obj.state.rt_control.diag_psb_uma_mode();
+    if let Some(reason) = rec.eval_graphics_psb_bitcast_skip_reason(diag_mode) {
         count_skipped();
         crate::trace::record_unbounded_psb_bitcast_draw_skipped();
         crate::trace::trace_unbounded_psb_bitcast_draw_skipped(
@@ -229,8 +228,7 @@ fn dispatch_mesh(this: *mut c_void, args: [usize; 3]) {
         }
         return;
     }
-    let shadow_mode =
-        obj.state.rt_control.diag_psb_uma_mode() == crate::rt_control::DiagPsbUmaMode::ShadowArena;
+    let shadow_mode = diag_mode == crate::rt_control::DiagPsbUmaMode::ShadowArena;
     let active_shadow = obj.state.shadow_arena().map(Arc::as_ref);
     if let Err(reason) = rec.prepare_graphics_shadow_state(host, active_shadow, shadow_mode) {
         reject(reason);

@@ -3576,12 +3576,12 @@ fn xbox_cmdlist_uma_straddling_capped_window_and_span_enforcement() {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CapturedBarrierEvent {
+pub(in crate::cmdlist) enum CapturedBarrierEvent {
     Resource(Barrier),
     Global(gantry_host_api::execution::GlobalBarrier),
 }
 
-struct CaptureBarriersHost {
+pub(in crate::cmdlist) struct CaptureBarriersHost {
     inner: gantry_host_api::mock::MockHost,
     features: gantry_host_api::device::Features,
     list_kinds: Mutex<HashMap<CommandListId, CommandListKind>>,
@@ -3589,12 +3589,12 @@ struct CaptureBarriersHost {
     recorded_globals: Mutex<Vec<gantry_host_api::execution::GlobalBarrier>>,
     recorded_globals_by_list:
         Mutex<Vec<(CommandListId, gantry_host_api::execution::GlobalBarrier)>>,
-    recorded_events: Mutex<Vec<CapturedBarrierEvent>>,
+    pub(in crate::cmdlist) recorded_events: Mutex<Vec<CapturedBarrierEvent>>,
     fail_global_barriers: AtomicBool,
 }
 
 impl CaptureBarriersHost {
-    fn new() -> Self {
+    pub(in crate::cmdlist) fn new() -> Self {
         let inner = gantry_host_api::mock::MockHost::new();
         let mut features = inner.features().clone();
         features.global_barriers = true;
@@ -4630,9 +4630,11 @@ fn global_barriers_lower_null_uav_aliasing_enhanced_dual_and_replay() {
         .expect("trailing buffer transition recorded");
     assert!(last_dual_idx < first_global_idx);
     assert!(first_global_idx < trailing_buf_idx);
+    // Consecutive identical `GlobalBarrier::FULL` entries (NULL UAV + ALIASING) with zero work
+    // between them coalesce to a single global barrier.
     assert_eq!(
         *host_impl.recorded_globals.lock().unwrap(),
-        vec![GlobalBarrier::FULL, GlobalBarrier::FULL]
+        vec![GlobalBarrier::FULL]
     );
 
     // 5. Enhanced GLOBAL-only call: compute->compute UAV, RT write->read, unmapped sync widening.
@@ -4789,7 +4791,8 @@ fn global_barriers_lower_null_uav_aliasing_enhanced_dual_and_replay() {
             })
             .collect()
     };
-    assert_eq!(expected_all_globals.len(), 9);
+    // 8 total after step 4's consecutive duplicate `GlobalBarrier::FULL` coalesces to 1.
+    assert_eq!(expected_all_globals.len(), 8);
     host_impl.clear_captured();
     let (replayed_ids, _) = cl
         .state

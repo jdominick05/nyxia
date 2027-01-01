@@ -507,9 +507,8 @@ pub(super) unsafe extern "win64" fn cmd_draw_instanced(
         }
         return;
     }
-    if let Some(reason) =
-        rec.eval_graphics_psb_bitcast_skip_reason(obj.state.rt_control.diag_psb_uma_mode())
-    {
+    let diag_mode = obj.state.rt_control.diag_psb_uma_mode();
+    if let Some(reason) = rec.eval_graphics_psb_bitcast_skip_reason(diag_mode) {
         crate::trace::record_unbounded_psb_bitcast_draw_skipped();
         crate::trace::trace_unbounded_psb_bitcast_draw_skipped(
             "draw",
@@ -532,8 +531,7 @@ pub(super) unsafe extern "win64" fn cmd_draw_instanced(
         }
         return;
     }
-    let shadow_mode = obj.state.rt_control.diag_psb_uma_mode()
-        == crate::rt_control::DiagPsbUmaMode::ShadowArena;
+    let shadow_mode = diag_mode == crate::rt_control::DiagPsbUmaMode::ShadowArena;
     let active_shadow = obj.state.shadow_arena().map(Arc::as_ref);
     if let Err(reason) =
         rec.prepare_graphics_shadow_state(&*obj.state.host, active_shadow, shadow_mode)
@@ -718,9 +716,8 @@ pub(super) unsafe extern "win64" fn cmd_draw_indexed_instanced(
         }
         return;
     }
-    if let Some(reason) =
-        rec.eval_graphics_psb_bitcast_skip_reason(obj.state.rt_control.diag_psb_uma_mode())
-    {
+    let diag_mode = obj.state.rt_control.diag_psb_uma_mode();
+    if let Some(reason) = rec.eval_graphics_psb_bitcast_skip_reason(diag_mode) {
         crate::trace::record_unbounded_psb_bitcast_draw_skipped();
         crate::trace::trace_unbounded_psb_bitcast_draw_skipped(
             "draw_indexed",
@@ -743,8 +740,7 @@ pub(super) unsafe extern "win64" fn cmd_draw_indexed_instanced(
         }
         return;
     }
-    let shadow_mode = obj.state.rt_control.diag_psb_uma_mode()
-        == crate::rt_control::DiagPsbUmaMode::ShadowArena;
+    let shadow_mode = diag_mode == crate::rt_control::DiagPsbUmaMode::ShadowArena;
     let active_shadow = obj.state.shadow_arena().map(Arc::as_ref);
     if let Err(reason) =
         rec.prepare_graphics_shadow_state(&*obj.state.host, active_shadow, shadow_mode)
@@ -1990,14 +1986,16 @@ pub(super) unsafe extern "win64" fn cmd_ia_set_vertex_buffers(
         crate::trace::trace_cmdlist_ia_set_vertex_buffers(start_slot, num_views, 0);
         return;
     };
-    let mut updates: Vec<Option<(VertexBufferView, D3D12_VERTEX_BUFFER_VIEW)>> =
-        Vec::with_capacity(slice.len());
+    let mut updates: [Option<(VertexBufferView, D3D12_VERTEX_BUFFER_VIEW)>;
+        MAX_VERTEX_BUFFER_SLOTS as usize] = [None; MAX_VERTEX_BUFFER_SLOTS as usize];
+    let mut host_updates: [Option<VertexBufferView>; MAX_VERTEX_BUFFER_SLOTS as usize] =
+        [None; MAX_VERTEX_BUFFER_SLOTS as usize];
+    let slice_len = slice.len();
     let mut resolved_count = 0u32;
     // Before the lookups: what is found has to outlast them until it is recorded.
     let epoch = EpochForLookup::take(obj);
-    for &v in slice {
+    for (idx, &v) in slice.iter().enumerate() {
         if v.size_in_bytes == 0 {
-            updates.push(None);
             continue;
         }
         let Some((buffer, offset)) = resolve_cmdlist_buffer(
@@ -2014,27 +2012,28 @@ pub(super) unsafe extern "win64" fn cmd_ia_set_vertex_buffers(
             return;
         };
         resolved_count += 1;
-        updates.push(Some((
-            VertexBufferView {
-                buffer,
-                offset,
-                stride: v.stride_in_bytes,
-                size: u64::from(v.size_in_bytes),
-            },
-            v,
-        )));
+        let host_vb = VertexBufferView {
+            buffer,
+            offset,
+            stride: v.stride_in_bytes,
+            size: u64::from(v.size_in_bytes),
+        };
+        updates[idx] = Some((host_vb, v));
+        host_updates[idx] = Some(host_vb);
     }
-    let host_updates: Vec<Option<VertexBufferView>> =
-        updates.iter().map(|entry| entry.map(|(h, _)| h)).collect();
-    let bound_runs = contiguous_bound_vb_runs(start_slot, &host_updates);
+    let bound_runs = contiguous_bound_vb_runs(start_slot, &host_updates[..slice_len]);
     let mut rec = obj
         .state
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    apply_vertex_buffer_slot_updates(&mut rec.vertex_buffers, start_slot, &host_updates);
+    apply_vertex_buffer_slot_updates(
+        &mut rec.vertex_buffers,
+        start_slot,
+        &host_updates[..slice_len],
+    );
     let mut left_bound = false;
-    for (idx, entry) in updates.iter().enumerate() {
+    for (idx, entry) in updates[..slice_len].iter().enumerate() {
         let slot = start_slot + idx as u32;
         match entry {
             Some((host_vb, guest_vb)) => {
@@ -2105,10 +2104,12 @@ pub(super) unsafe extern "win64" fn cmd_om_set_render_targets(
         );
         return;
     }
-    let mut raw_rtvs: Vec<Option<TextureViewId>> = Vec::with_capacity(num_rtvs as usize);
+    let mut raw_rtvs: [Option<TextureViewId>; 8] = [None; 8];
+    let mut raw_rtv_len = 0usize;
     let mut rtv0_dims: Option<(u32, u32)> = None;
     let mut rtv0_tex_id: Option<TextureId> = None;
-    let mut targets: Vec<(TextureId, u32)> = Vec::with_capacity(num_rtvs as usize + 1);
+    let mut targets: [(TextureId, u32); 9] = [(TextureId::new(0, 0), 0); 9];
+    let mut target_len = 0usize;
     if num_rtvs > 0 {
         if rtv_descriptors.is_null() {
             crate::trace::trace_cmdlist_rt_rejected(
@@ -2187,11 +2188,14 @@ pub(super) unsafe extern "win64" fn cmd_om_set_render_targets(
                             rtv0_dims = Some((*width, *height));
                             rtv0_tex_id = Some(*texture);
                         }
-                        raw_rtvs.push(Some(*view));
-                        targets.push((*texture, *mip));
+                        raw_rtvs[raw_rtv_len] = Some(*view);
+                        raw_rtv_len += 1;
+                        targets[target_len] = (*texture, *mip);
+                        target_len += 1;
                     }
                     Some(CpuDescriptorSlot::NullRtv) => {
-                        raw_rtvs.push(None);
+                        raw_rtvs[raw_rtv_len] = None;
+                        raw_rtv_len += 1;
                     }
                     _ => {
                         crate::trace::trace_cmdlist_rt_rejected(
@@ -2265,11 +2269,14 @@ pub(super) unsafe extern "win64" fn cmd_om_set_render_targets(
                             rtv0_dims = Some((*width, *height));
                             rtv0_tex_id = Some(*texture);
                         }
-                        raw_rtvs.push(Some(*view));
-                        targets.push((*texture, *mip));
+                        raw_rtvs[raw_rtv_len] = Some(*view);
+                        raw_rtv_len += 1;
+                        targets[target_len] = (*texture, *mip);
+                        target_len += 1;
                     }
                     Some(CpuDescriptorSlot::NullRtv) => {
-                        raw_rtvs.push(None);
+                        raw_rtvs[raw_rtv_len] = None;
+                        raw_rtv_len += 1;
                     }
                     _ => {
                         crate::trace::trace_cmdlist_rt_rejected(
@@ -2289,15 +2296,14 @@ pub(super) unsafe extern "win64" fn cmd_om_set_render_targets(
     // Trailing null slots bind nothing. A null slot before a bound one needs a pipeline with a
     // hole, which cannot be created yet: such a call is ignored, and counted, rather than
     // failing the list at its first draw.
-    while raw_rtvs.last() == Some(&None) {
-        raw_rtvs.pop();
+    while raw_rtv_len > 0 && raw_rtvs[raw_rtv_len - 1].is_none() {
+        raw_rtv_len -= 1;
     }
-    if raw_rtvs.contains(&None) {
+    if raw_rtvs[..raw_rtv_len].iter().any(Option::is_none) {
         crate::trace::record_sparse_render_target_unsupported();
-        crate::trace::trace_sparse_render_target_unsupported(raw_rtvs.len());
+        crate::trace::trace_sparse_render_target_unsupported(raw_rtv_len);
         return;
     }
-    let rtvs: Vec<TextureViewId> = raw_rtvs.into_iter().flatten().collect();
     let dsv_info = if dsv_descriptor.is_null() {
         None
     } else {
@@ -2366,8 +2372,11 @@ pub(super) unsafe extern "win64" fn cmd_om_set_render_targets(
         }
     };
 
-    targets.extend(dsv_info.map(|(_, texture, mip, ..)| (texture, mip)));
-    let common_area = super::recording::common_area(&*obj.state.host, &targets);
+    if let Some((_, texture, mip, ..)) = dsv_info {
+        targets[target_len] = (texture, mip);
+        target_len += 1;
+    }
+    let common_area = super::recording::common_area(&*obj.state.host, &targets[..target_len]);
     let mut rec = obj
         .state
         .recording
@@ -2416,7 +2425,9 @@ pub(super) unsafe extern "win64" fn cmd_om_set_render_targets(
             }
         }
     }
-    rec.bound_rtvs = rtvs;
+    rec.bound_rtvs.clear();
+    rec.bound_rtvs
+        .extend(raw_rtvs[..raw_rtv_len].iter().copied().flatten());
     rec.bound_rtv0_dims = rtv0_dims;
     rec.bound_common_area = common_area;
     rec.bound_rtv0_tex_id = rtv0_tex_id;
