@@ -18251,3 +18251,430 @@ fn committed_buffer_and_texture_oom_retry_reclaims_deferred_buffer_reaper() {
     drop(queue);
     drop(dev);
 }
+
+#[test]
+fn placed_buffer_recreation_clears_dead_bda_range() {
+    use crate::com::{IID_ID3D12DESCRIPTOR_HEAP, IID_ID3D12HEAP, IID_ID3D12RESOURCE};
+    use crate::types::D3D12_RESOURCE_STATE_COMMON;
+
+    struct RecycledPlacedHost {
+        inner: MockHost,
+        features: Features,
+        next_id: AtomicU32,
+        fixed_bda: u64,
+    }
+
+    impl HostGpu for RecycledPlacedHost {
+        fn adapter_info(&self) -> &AdapterInfo {
+            self.inner.adapter_info()
+        }
+        fn device_info(&self) -> DeviceInfo {
+            self.inner.device_info()
+        }
+        fn features(&self) -> &Features {
+            &self.features
+        }
+        fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+            self.inner.create_buffer(desc)
+        }
+        fn destroy_buffer(&self, _buffer: BufferId) {}
+        fn buffer_desc(&self, _buffer: BufferId) -> GpuResult<BufferDesc> {
+            Ok(BufferDesc::new(
+                4096,
+                BufferUsage {
+                    shader_read: true,
+                    constant: true,
+                    ..BufferUsage::NONE
+                },
+            ))
+        }
+        fn buffer_address(&self, _buffer: BufferId) -> GpuResult<GpuAddress> {
+            Ok(self.fixed_bda)
+        }
+        fn map_buffer(
+            &self,
+            buffer: BufferId,
+            offset: u64,
+            size: u64,
+        ) -> GpuResult<MappedRange<'_>> {
+            self.inner.map_buffer(buffer, offset, size)
+        }
+        fn unmap_buffer(&self, range: MappedRange<'_>) {
+            self.inner.unmap_buffer(range);
+        }
+        fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+            self.inner.create_texture(desc)
+        }
+        fn destroy_texture(&self, texture: TextureId) {
+            self.inner.destroy_texture(texture);
+        }
+        fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
+            self.inner.texture_desc(texture)
+        }
+        fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+            self.inner.create_texture_view(desc)
+        }
+        fn destroy_texture_view(&self, view: TextureViewId) {
+            self.inner.destroy_texture_view(view);
+        }
+        fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
+            self.inner.create_descriptor_heap(desc)
+        }
+        fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+            self.inner.destroy_descriptor_heap(heap);
+        }
+        fn write_descriptors(
+            &self,
+            heap: DescriptorHeapId,
+            first_slot: u32,
+            descriptors: &[Descriptor],
+        ) -> GpuResult<()> {
+            self.inner.write_descriptors(heap, first_slot, descriptors)
+        }
+        fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+            self.inner.copy_descriptors(copies)
+        }
+        fn descriptors_written(&self, range: DescriptorRange) {
+            self.inner.descriptors_written(range);
+        }
+        fn create_root_signature(
+            &self,
+            desc: &RootSignatureDesc<'_>,
+        ) -> GpuResult<RootSignatureId> {
+            self.inner.create_root_signature(desc)
+        }
+        fn destroy_root_signature(&self, signature: RootSignatureId) {
+            self.inner.destroy_root_signature(signature);
+        }
+        fn create_graphics_pipeline(
+            &self,
+            desc: &GraphicsPipelineDesc<'_>,
+        ) -> GpuResult<GraphicsPipelineId> {
+            self.inner.create_graphics_pipeline(desc)
+        }
+        fn create_graphics_pipeline_ex(
+            &self,
+            desc: &GraphicsPipelineDescEx<'_>,
+        ) -> GpuResult<GraphicsPipelineId> {
+            self.inner.create_graphics_pipeline_ex(desc)
+        }
+        fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
+            self.inner.destroy_graphics_pipeline(pipeline);
+        }
+        fn create_compute_pipeline(
+            &self,
+            desc: &ComputePipelineDesc<'_>,
+        ) -> GpuResult<ComputePipelineId> {
+            self.inner.create_compute_pipeline(desc)
+        }
+        fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
+            self.inner.destroy_compute_pipeline(pipeline);
+        }
+        fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+            self.inner.create_command_list(kind)
+        }
+        fn destroy_command_list(&self, list: CommandListId) {
+            self.inner.destroy_command_list(list);
+        }
+        fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.begin_command_list(list)
+        }
+        fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.end_command_list(list)
+        }
+        fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.reset_command_list(list)
+        }
+        fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+            self.inner.barriers(list, barriers)
+        }
+        fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+            self.inner.copy_buffer(list, copy)
+        }
+        fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+            self.inner.copy_texture(list, copy)
+        }
+        fn copy_buffer_to_texture(
+            &self,
+            list: CommandListId,
+            copy: &BufferTextureCopy,
+        ) -> GpuResult<()> {
+            self.inner.copy_buffer_to_texture(list, copy)
+        }
+        fn copy_texture_to_buffer(
+            &self,
+            list: CommandListId,
+            copy: &BufferTextureCopy,
+        ) -> GpuResult<()> {
+            self.inner.copy_texture_to_buffer(list, copy)
+        }
+        fn clear_render_target(
+            &self,
+            list: CommandListId,
+            view: TextureViewId,
+            color: [f32; 4],
+        ) -> GpuResult<()> {
+            self.inner.clear_render_target(list, view, color)
+        }
+        fn clear_depth_stencil(
+            &self,
+            list: CommandListId,
+            view: TextureViewId,
+            depth: f32,
+            stencil: u8,
+        ) -> GpuResult<()> {
+            self.inner.clear_depth_stencil(list, view, depth, stencil)
+        }
+        fn begin_render_pass(
+            &self,
+            list: CommandListId,
+            desc: &RenderPassDesc<'_>,
+        ) -> GpuResult<()> {
+            self.inner.begin_render_pass(list, desc)
+        }
+        fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.end_render_pass(list)
+        }
+        fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+            self.inner.set_viewports(list, viewports)
+        }
+        fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+            self.inner.set_scissors(list, scissors)
+        }
+        fn bind_graphics_pipeline(
+            &self,
+            list: CommandListId,
+            pipeline: GraphicsPipelineId,
+        ) -> GpuResult<()> {
+            self.inner.bind_graphics_pipeline(list, pipeline)
+        }
+        fn bind_compute_pipeline(
+            &self,
+            list: CommandListId,
+            pipeline: ComputePipelineId,
+        ) -> GpuResult<()> {
+            self.inner.bind_compute_pipeline(list, pipeline)
+        }
+        fn set_root_constants(&self, list: CommandListId, rc: RootConstants<'_>) -> GpuResult<()> {
+            self.inner.set_root_constants(list, rc)
+        }
+        fn set_root_descriptor(&self, list: CommandListId, rd: RootDescriptor) -> GpuResult<()> {
+            self.inner.set_root_descriptor(list, rd)
+        }
+        fn set_descriptor_table(
+            &self,
+            list: CommandListId,
+            table: DescriptorTable<'_>,
+        ) -> GpuResult<()> {
+            self.inner.set_descriptor_table(list, table)
+        }
+        fn set_vertex_buffers(
+            &self,
+            list: CommandListId,
+            first: u32,
+            views: &[VertexBufferView],
+        ) -> GpuResult<()> {
+            self.inner.set_vertex_buffers(list, first, views)
+        }
+        fn set_index_buffer(&self, list: CommandListId, view: IndexBufferView) -> GpuResult<()> {
+            self.inner.set_index_buffer(list, view)
+        }
+        fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+            self.inner.draw(list, args)
+        }
+        fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+            self.inner.draw_indexed(list, args)
+        }
+        fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+            self.inner.dispatch(list, args)
+        }
+        fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
+            self.inner.create_fence(initial_value)
+        }
+        fn destroy_fence(&self, fence: FenceId) {
+            self.inner.destroy_fence(fence);
+        }
+        fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+            self.inner.fence_value(fence)
+        }
+        fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
+            self.inner.wait_fence(fence, value, timeout_ns)
+        }
+        fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+            self.inner.submit(desc)
+        }
+        fn wait_idle(&self) -> GpuResult<()> {
+            self.inner.wait_idle()
+        }
+        fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+            self.inner.create_swapchain(desc)
+        }
+        fn destroy_swapchain(&self, swapchain: SwapchainId) {
+            self.inner.destroy_swapchain(swapchain);
+        }
+        fn swapchain_info(&self, swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
+            self.inner.swapchain_info(swapchain)
+        }
+        fn acquire_next_image(
+            &self,
+            swapchain: SwapchainId,
+            timeout_ns: Option<u64>,
+        ) -> GpuResult<AcquiredImage> {
+            self.inner.acquire_next_image(swapchain, timeout_ns)
+        }
+        fn present(
+            &self,
+            swapchain: SwapchainId,
+            image: AcquiredImage,
+        ) -> GpuResult<PresentResult> {
+            self.inner.present(swapchain, image)
+        }
+        fn resize_swapchain(
+            &self,
+            swapchain: SwapchainId,
+            width: u32,
+            height: u32,
+        ) -> GpuResult<SwapchainInfo> {
+            self.inner.resize_swapchain(swapchain, width, height)
+        }
+        fn create_heap(&self, _desc: &MemoryHeapDesc) -> GpuResult<HeapId> {
+            Ok(HeapId::new(1, 0))
+        }
+        fn destroy_heap(&self, _heap: HeapId) {}
+        fn create_placed_buffer(
+            &self,
+            _heap: HeapId,
+            _offset: u64,
+            _desc: &BufferDesc,
+        ) -> GpuResult<BufferId> {
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            Ok(BufferId::new(id, 0))
+        }
+    }
+
+    let inner = MockHost::new();
+    let mut features = *inner.features();
+    features.placed_resources = true;
+    let fixed_bda = 0x7100_0000u64;
+    let host: Arc<dyn HostGpu> = Arc::new(RecycledPlacedHost {
+        inner,
+        features,
+        next_id: AtomicU32::new(1),
+        fixed_bda,
+    });
+    let dev = create_device(Arc::clone(&host));
+    let dev_ptr = dev.as_void_ptr();
+
+    let heap_desc = D3D12_HEAP_DESC {
+        size_in_bytes: 65_536,
+        properties: D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+        alignment: 65_536,
+        flags: D3D12_HEAP_FLAG_NONE,
+    };
+    let mut heap_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { ((*dev.vtbl).create_heap)(dev_ptr, &heap_desc, &IID_ID3D12HEAP, &mut heap_ptr) },
+        S_OK
+    );
+    let d3d_heap = unsafe { ComPtr::from_raw_owned(heap_ptr as *mut crate::heap::ID3D12Heap) };
+
+    let desc_heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+        ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        num_descriptors: 2,
+        flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        node_mask: 0,
+    };
+    let mut desc_heap_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            ((*dev.vtbl).create_descriptor_heap)(
+                dev_ptr,
+                &desc_heap_desc,
+                &IID_ID3D12DESCRIPTOR_HEAP,
+                &mut desc_heap_ptr,
+            )
+        },
+        S_OK
+    );
+    let desc_heap =
+        unsafe { ComPtr::from_raw_owned(desc_heap_ptr as *mut crate::heap::ID3D12DescriptorHeap) };
+    let slot0 = unsafe { ((*desc_heap.vtbl).get_cpu_handle)(desc_heap.as_void_ptr()) };
+
+    let buf_desc = D3D12_RESOURCE_DESC::buffer(4096, D3D12_RESOURCE_FLAG_NONE);
+    let mut res1_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            ((*dev.vtbl).create_placed_resource)(
+                dev_ptr,
+                d3d_heap.as_void_ptr(),
+                0,
+                &buf_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut res1_ptr,
+            )
+        },
+        S_OK
+    );
+    let res1 = unsafe { ComPtr::from_raw_owned(res1_ptr as *mut ID3D12Resource) };
+    unsafe {
+        ((*dev.vtbl).create_shader_resource_view)(
+            dev_ptr,
+            res1.as_void_ptr(),
+            std::ptr::null(),
+            slot0,
+        );
+    }
+    assert_eq!(
+        desc_heap.state.entry.slots.read().unwrap()[0],
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(fixed_bda, 4096)))
+    );
+
+    // Drop the first placed buffer: marks `[fixed_bda, fixed_bda + 4096)` dead and scrubs slot 0.
+    drop(res1);
+    let _ = dev.state.deferred_buffer_reaper.reap_completed(&*host);
+    assert!(dev.state.descriptors.is_buffer_bda_dead(fixed_bda));
+    assert_eq!(
+        desc_heap.state.entry.slots.read().unwrap()[0],
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(0, 0)))
+    );
+
+    // Recreate a placed buffer at the exact same heap+offset returning the recycled BDA:
+    // creation must clear the dead interval so a new SRV writes the live address (not null).
+    let mut res2_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            ((*dev.vtbl).create_placed_resource)(
+                dev_ptr,
+                d3d_heap.as_void_ptr(),
+                0,
+                &buf_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut res2_ptr,
+            )
+        },
+        S_OK
+    );
+    let res2 = unsafe { ComPtr::from_raw_owned(res2_ptr as *mut ID3D12Resource) };
+    assert!(!dev.state.descriptors.is_buffer_bda_dead(fixed_bda));
+    unsafe {
+        ((*dev.vtbl).create_shader_resource_view)(
+            dev_ptr,
+            res2.as_void_ptr(),
+            std::ptr::null(),
+            slot0,
+        );
+    }
+    assert_eq!(
+        desc_heap.state.entry.slots.read().unwrap()[0],
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(fixed_bda, 4096)))
+    );
+
+    drop(res2);
+    drop(desc_heap);
+    drop(d3d_heap);
+    drop(dev);
+}

@@ -496,8 +496,9 @@ impl DeferredBufferReaper {
     }
 
     #[inline]
-    pub(crate) fn has_descriptors(&self) -> bool {
-        self.descriptors.get().is_some()
+    pub(crate) fn has_buffer_descriptors(&self) -> bool {
+        self.descriptors()
+            .is_some_and(|d| d.has_any_buffer_descriptors())
     }
 
     #[inline]
@@ -900,7 +901,7 @@ impl DeferredBufferReaper {
     /// `#932` timeline mechanism without mutating or destroying in-flight buffers.
     pub fn retire_buffer(&self, host: &dyn HostGpu, buf_id: BufferId, estimated_bytes: u64) {
         let host_bda_range = self
-            .has_descriptors()
+            .has_buffer_descriptors()
             .then(|| buffer_bda_range(host, buf_id, estimated_bytes))
             .flatten();
         self.retire_or_drain_on_resource_drop(

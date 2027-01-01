@@ -114,6 +114,9 @@ fn write_shader_descriptor_full(
     slots[slot as usize] = new_slot;
     heap.mark_slot_written(slot);
     heap.track_texture_view_slot_change(slot, old_slot, new_slot);
+    if crate::heap::descriptor_buffer_bda(effective_desc).is_some() {
+        state.descriptors.note_buffer_descriptor_present();
+    }
     heap.track_buffer_bda_slot_change(slot, old_slot, new_slot);
     heap.set_uav_subresource(slot, effective_uav_sub);
     heap.set_buffer_view_meta(slot, effective_buf_meta);
@@ -687,7 +690,8 @@ fn copy_host_descriptor_chunks_inner(
                 return false;
             };
             let mut index_guard = None;
-            let mut buf_bda_guard = None;
+            let mut bda_changes: Vec<(u32, Option<u64>, Option<u64>)> = Vec::new();
+            let mut saw_buffer_bda = false;
             for (i, (dst, &src)) in dst_slice.iter_mut().zip(run_src_slice.iter()).enumerate() {
                 let effective = if run_retired.is_some_and(|m| m[i])
                     && let Some(nd) = null_desc
@@ -719,18 +723,28 @@ fn copy_host_descriptor_chunks_inner(
                 }
                 let old_bda = crate::heap::slot_buffer_bda(old);
                 let new_bda = crate::heap::slot_buffer_bda(effective);
+                if new_bda.is_some() {
+                    saw_buffer_bda = true;
+                }
                 if old_bda != new_bda {
-                    let index = buf_bda_guard.get_or_insert_with(|| {
-                        dst_entry
-                            .buffer_bda_slots
-                            .write()
-                            .unwrap_or_else(|p| p.into_inner())
-                    });
-                    crate::heap::apply_buffer_bda_slot_change(index, dst_slot, old_bda, new_bda);
+                    bda_changes.push((dst_slot, old_bda, new_bda));
                 }
             }
-            drop(buf_bda_guard);
             drop(index_guard);
+            if !bda_changes.is_empty() {
+                let mut index = dst_entry
+                    .buffer_bda_slots
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner());
+                for (dst_slot, old_bda, new_bda) in bda_changes {
+                    crate::heap::apply_buffer_bda_slot_change(
+                        &mut index, dst_slot, old_bda, new_bda,
+                    );
+                }
+            }
+            if saw_buffer_bda {
+                descriptors.note_buffer_descriptor_present();
+            }
             let _ = apply_slot_map_run(
                 &dst_entry.uav_subresources,
                 dst_start,

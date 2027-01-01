@@ -161,14 +161,22 @@ impl DescriptorRegistry {
         }
 
         if !misses.is_empty() {
+            let mut saw_buffer_bda = false;
             let mut table = self.lock_tokens_write();
             for (i, key, desc) in misses {
                 let words = table
                     .intern_key(key, desc)
                     .map_or([0; 4], |(id, generation)| {
+                        if descriptor_buffer_bda(desc).is_some() {
+                            saw_buffer_bda = true;
+                        }
                         encode_xbox_desc_token(id, generation)
                     });
                 out[i] = Some(words);
+            }
+            drop(table);
+            if saw_buffer_bda {
+                self.note_buffer_descriptor_present();
             }
         }
 

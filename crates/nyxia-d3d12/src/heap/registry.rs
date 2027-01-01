@@ -214,7 +214,8 @@ pub(crate) fn descriptor_texture_view_id(desc: Descriptor) -> Option<TextureView
 
 pub(crate) fn descriptor_buffer_bda(desc: Descriptor) -> Option<u64> {
     match desc {
-        Descriptor::Buffer(view) if view.address != 0 => Some(view.address),
+        // Exclude size-0 views (used by RTAS SRVs, which store a guest VA rather than a host BDA).
+        Descriptor::Buffer(view) if view.address != 0 && view.size != 0 => Some(view.address),
         _ => None,
     }
 }
@@ -539,6 +540,10 @@ pub struct DescriptorRegistry {
     pub(super) dead_buffer_ranges: RwLock<DeadBufferRanges>,
     /// Lock-free fast-path flag mirroring `!dead_buffer_ranges.is_empty()`.
     has_dead_buffer_ranges: AtomicBool,
+    /// Lock-free latch set once any non-zero sized buffer descriptor has been encoded, interned,
+    /// or written into a descriptor heap, avoiding unnecessary `host.buffer_address` calls on
+    /// buffer drops when no buffer descriptor exists.
+    has_any_buffer_descriptors: AtomicBool,
     /// Token IDs that idle eviction invalidated lately, to count the ones the guest uses again.
     idle_retired: Mutex<RecentSet<u32>>,
     idle_token_reuses: AtomicU64,
@@ -781,6 +786,9 @@ impl DescriptorRegistry {
             .then(|| self.view_formats.read().unwrap_or_else(|p| p.into_inner()));
         let formats = formats.as_deref().map_or(&[][..], Vec::as_slice);
         let (view, buffer_view_meta) = view_token::decode(self.view_generation, words, formats)?;
+        if view.address != 0 && view.size != 0 {
+            self.note_buffer_descriptor_present();
+        }
         Some(DescriptorTokenRecord {
             generation: self.view_generation,
             heap_type,
@@ -823,6 +831,7 @@ impl DescriptorRegistry {
             retired_texture_views: RwLock::new(HashSet::new()),
             dead_buffer_ranges: RwLock::new(DeadBufferRanges::default()),
             has_dead_buffer_ranges: AtomicBool::new(false),
+            has_any_buffer_descriptors: AtomicBool::new(false),
             idle_retired: Mutex::new(RecentSet::default()),
             idle_token_reuses: AtomicU64::new(0),
             tokens: RwLock::new(table),
@@ -909,7 +918,11 @@ impl DescriptorRegistry {
         }
         let format = self.view_format_number(view.format)?;
         let meta = buffer_view_meta.map(BufferViewMeta::normalized_for_token);
-        view_token::encode(self.view_generation, format, &view, meta.as_ref())
+        let words = view_token::encode(self.view_generation, format, &view, meta.as_ref())?;
+        if view.address != 0 && view.size != 0 {
+            self.note_buffer_descriptor_present();
+        }
+        Some(words)
     }
 
     /// Return `true` if `view` has been retired pending deferred destruction (`#1089`).
@@ -925,6 +938,22 @@ impl DescriptorRegistry {
     #[inline]
     pub(crate) fn has_dead_buffer_ranges(&self) -> bool {
         self.has_dead_buffer_ranges.load(Ordering::Acquire)
+    }
+
+    /// Lock-free check whether any non-zero sized buffer descriptor has been created/written on
+    /// this registry.
+    #[inline]
+    pub(crate) fn has_any_buffer_descriptors(&self) -> bool {
+        self.has_any_buffer_descriptors.load(Ordering::Acquire)
+    }
+
+    /// Record that a non-zero sized buffer descriptor has been encoded, interned, or written.
+    #[inline]
+    pub(crate) fn note_buffer_descriptor_present(&self) {
+        if !self.has_any_buffer_descriptors.load(Ordering::Relaxed) {
+            self.has_any_buffer_descriptors
+                .store(true, Ordering::Release);
+        }
     }
 
     /// Return `true` if `addr` falls inside a dead host buffer device-address range.
@@ -1103,6 +1132,9 @@ impl DescriptorRegistry {
         }
         let mut table = self.lock_tokens_write();
         let (token_id, generation) = table.intern_key(key, desc)?;
+        if descriptor_buffer_bda(desc).is_some() {
+            self.note_buffer_descriptor_present();
+        }
         Some(encode_xbox_desc_token(token_id, generation))
     }
 

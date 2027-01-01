@@ -1668,7 +1668,7 @@ impl Drop for ResourceInner {
                         }
                         let skip_reap = self.skip_deferred_reap.load(Ordering::Acquire);
                         let host_bda_range = (!skip_reap
-                            && self.deferred_buffer_reaper.has_descriptors())
+                            && self.deferred_buffer_reaper.has_buffer_descriptors())
                         .then(|| {
                             buffer_reaper::buffer_bda_range(
                                 self.host.as_ref(),
@@ -1700,7 +1700,7 @@ impl Drop for ResourceInner {
                     // drops never stall mid-frame with `host.wait_idle()`.
                     let skip_reap = self.skip_deferred_reap.load(Ordering::Acquire);
                     let host_bda_range = (!skip_reap
-                        && self.deferred_buffer_reaper.has_descriptors())
+                        && self.deferred_buffer_reaper.has_buffer_descriptors())
                     .then(|| {
                         buffer_reaper::buffer_bda_range(
                             self.host.as_ref(),
@@ -1732,7 +1732,7 @@ impl Drop for ResourceInner {
                     // queue submissions.
                     let skip_reap = self.skip_deferred_reap.load(Ordering::Acquire);
                     let host_bda_range = (!skip_reap
-                        && self.deferred_buffer_reaper.has_descriptors())
+                        && self.deferred_buffer_reaper.has_buffer_descriptors())
                     .then(|| {
                         buffer_reaper::buffer_bda_range(
                             self.host.as_ref(),

@@ -143,7 +143,10 @@ impl UmaAutoImporter {
         // concurrent recorder sees `evicted == true` (`SeqCst` load) or `current_epoch` /
         // `is_epoch_active_pinned` observes its active epoch and defers `destroy_buffer`.
         fence(Ordering::SeqCst);
-        let descriptors = active_reaper.as_ref().and_then(|r| r.descriptors());
+        let descriptors = active_reaper
+            .as_ref()
+            .and_then(|r| r.descriptors())
+            .filter(|d| d.has_any_buffer_descriptors());
         let slab_host_ranges: Vec<Option<(u64, u64)>> = evicted_slabs
             .iter()
             .map(|slab| {

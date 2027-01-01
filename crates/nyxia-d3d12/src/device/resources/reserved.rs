@@ -263,6 +263,7 @@ unsafe fn create_reserved_resource2_inner(
                 }
             };
             let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
+            dev.state.descriptors.note_live_buffer_range(addr, rd.width);
             dev.state.buffer_addrs.insert(addr, rd.width, buf_id);
             let buffer_addrs = Arc::clone(&dev.state.buffer_addrs);
             let on_drop: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {

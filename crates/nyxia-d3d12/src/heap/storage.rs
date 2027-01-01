@@ -919,11 +919,14 @@ pub(crate) fn apply_texture_view_slot_change(
 }
 
 /// Extract the non-zero host buffer device address referenced by a `CBV_SRV_UAV` shader buffer
-/// descriptor slot (covers CBV, SRV, UAV, and RTAS buffer views; ignores null `address == 0`).
+/// descriptor slot (covers CBV, SRV, and UAV buffer views; ignores null `address == 0` and
+/// size-0 RTAS SRVs, which store a guest VA rather than a host BDA).
 #[inline]
 pub(crate) fn slot_buffer_bda(slot: CpuDescriptorSlot) -> Option<u64> {
     match slot {
-        CpuDescriptorSlot::Shader(Descriptor::Buffer(view)) if view.address != 0 => {
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(view))
+            if view.address != 0 && view.size != 0 =>
+        {
             Some(view.address)
         }
         _ => None,

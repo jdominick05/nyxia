@@ -2711,10 +2711,9 @@ fn buffer_view_phase1_invalidates_without_host_write_and_phase2_scrubs_before_de
         heap_with_sync.last_synced.get(1),
         Some(super::registry::RETIRED_LAST_SYNCED_SENTINEL)
     );
-    assert_eq!(
-        heap_with_sync.last_synced.get(2),
-        Some(super::registry::RETIRED_LAST_SYNCED_SENTINEL)
-    );
+    // Size-0 RTAS guest-VA view whose numerical address falls inside `victim`'s dead host BDA
+    // range must NOT be poisoned or scrubbed.
+    assert_eq!(heap_with_sync.last_synced.get(2), Some(0x1234));
     assert_eq!(heap_with_sync.last_synced.get(3), Some(0x5678));
 
     // Phase 2: release epoch and reap -> must scrub both live and detached heaps strictly before
@@ -2741,7 +2740,10 @@ fn buffer_view_phase1_invalidates_without_host_write_and_phase2_scrubs_before_de
         let slots = heap_with_sync.slots.read().unwrap();
         assert_eq!(slots[0], null_slot);
         assert_eq!(slots[1], null_slot);
-        assert_eq!(slots[2], null_slot);
+        assert_eq!(
+            slots[2],
+            CpuDescriptorSlot::Shader(Descriptor::Buffer(rtas_view))
+        );
         assert_eq!(
             slots[3],
             CpuDescriptorSlot::Shader(Descriptor::Buffer(survivor_view))
