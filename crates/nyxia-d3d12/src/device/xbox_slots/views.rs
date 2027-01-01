@@ -521,7 +521,9 @@ pub(in crate::device) unsafe fn xbox_create_shader_resource_view_x_inner(
             .cloned();
         let entry_is_depth = entry.format.is_depth() || dual.is_some();
         let view_fmt = if srv_desc.format == DXGI_FORMAT_UNKNOWN {
-            entry.format
+            dxgi_to_format(res_desc.format)
+                .or_else(|| depth_stencil_plane_srv_format(res_desc.format, entry.format))
+                .unwrap_or(entry.format)
         } else if let Some(fmt) = dxgi_to_format(srv_desc.format)
             .or_else(|| depth_stencil_plane_srv_format(srv_desc.format, entry.format))
         {
@@ -790,11 +792,16 @@ pub(in crate::device) unsafe fn xbox_create_shader_resource_view_x_inner(
             )
         };
         let target_fmt_name = format_name(target_fmt);
+        let aspect_dxgi_fmt = if srv_desc.format == DXGI_FORMAT_UNKNOWN {
+            res_desc.format
+        } else {
+            srv_desc.format
+        };
         let view_desc = TextureViewDesc {
             texture: target_id,
             dimension: view_dimension,
             format: target_fmt,
-            aspect: srv_aspect_for_format(srv_desc.format, target_fmt),
+            aspect: srv_aspect_for_format(aspect_dxgi_fmt, target_fmt),
             base_mip,
             mip_count,
             base_layer,
@@ -1263,7 +1270,7 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
                 }
             }
         } else if uav_desc.format == DXGI_FORMAT_UNKNOWN {
-            entry.format
+            dxgi_to_format(res_desc.format).unwrap_or(entry.format)
         } else if let Some(fmt) = dxgi_to_format(uav_desc.format) {
             fmt
         } else {

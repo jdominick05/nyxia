@@ -275,6 +275,7 @@ mod inline_texture_eviction;
 mod nothing_left_behind;
 mod rtas_srv;
 mod uav_dimensions;
+mod xbox_view_unknown_format;
 
 struct ProxyHost {
     inner: MockHost,
