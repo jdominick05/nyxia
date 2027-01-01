@@ -755,6 +755,50 @@ fn active_host_import_try_reserve_clamped_semantics() {
 }
 
 #[test]
+fn active_host_import_exclude_range_blocks_and_clamps_without_reporting_live_import() {
+    const CHUNK: usize = nyxia_os::ALLOCATION_GRANULARITY;
+    let reg = ActiveHostImportRegistry::default();
+    let base = 0x100_0000usize;
+    let g1 = reg.exclude_range(base + 2 * CHUNK + 16, 64).expect("g1");
+    let g2 = reg.exclude_range(base + 2 * CHUNK + 128, 64).expect("g2");
+    assert_eq!(g1.range(), (base + 2 * CHUNK, base + 3 * CHUNK));
+    assert!(reg.overlaps_excluded(base + 2 * CHUNK, 32));
+    assert!(!reg.overlaps_excluded(base + CHUNK, CHUNK));
+
+    // Excluded range does not inflate live-import coverage queries.
+    assert_eq!(reg.covered_bytes(base as u64, (base + 5 * CHUNK) as u64), 0);
+    assert_eq!(reg.end_at_or_below((base + 2 * CHUNK) as u64), None);
+    assert_eq!(reg.next_start_above(base as u64), None);
+
+    // Direct reservation overlapping excluded chunk fails; disjoint reservation succeeds.
+    assert!(reg.try_reserve(base + 2 * CHUNK, CHUNK).is_none());
+    assert!(reg.try_reserve(base + CHUNK, 2 * CHUNK).is_none());
+
+    // Clamped reservation clamps before/after excluded chunk; overlapping min span fails.
+    assert!(
+        reg.try_reserve_clamped(base + 2 * CHUNK + 64, 64, base, base + 5 * CHUNK, CHUNK)
+            .is_none()
+    );
+    let (ls, le, left) = reg
+        .try_reserve_clamped(base + 128, 256, base, base + 5 * CHUNK, CHUNK)
+        .expect("left wing clamped");
+    assert_eq!((ls, le), (base, base + 2 * CHUNK));
+    let (rs, re, right) = reg
+        .try_reserve_clamped(base + 3 * CHUNK + 128, 256, base, base + 5 * CHUNK, CHUNK)
+        .expect("right wing clamped");
+    assert_eq!((rs, re), (base + 3 * CHUNK, base + 5 * CHUNK));
+    drop((left, right));
+
+    // Dropping one overlapping guard preserves the exclusion until the second drops.
+    drop(g1);
+    assert!(reg.overlaps_excluded(base + 2 * CHUNK, 32));
+    assert!(reg.try_reserve(base + 2 * CHUNK, CHUNK).is_none());
+    drop(g2);
+    assert!(!reg.overlaps_excluded(base + 2 * CHUNK, 32));
+    assert!(reg.try_reserve(base + 2 * CHUNK, CHUNK).is_some());
+}
+
+#[test]
 fn aliased_host_import_resource_is_zero_copy_and_does_not_destroy_shared_buffer() {
     let state = Arc::new(Mutex::new(RecordingState::default()));
     let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));

@@ -85,7 +85,7 @@ pub(super) fn new_scan_pool() -> UploadPreparePool {
 /// - `w0` a token's ([`is_token_word`]): returns `w1 ^ prev` (`0` iff unchanged token, non-zero
 ///   iff new, changed, marked retired, or torn with differing `w1`).
 #[inline(always)]
-fn slot_diff(cell: &[AtomicU64; 4], prev: &AtomicU64) -> u64 {
+pub(super) fn slot_diff(cell: &[AtomicU64; 4], prev: &AtomicU64) -> u64 {
     // Before the slot, see `SyncedWords`.
     let prev = synced_words::load(prev);
     let magic = cell[0].load(Ordering::Relaxed);

@@ -628,6 +628,9 @@ pub struct DescriptorRegistry {
     /// Threads that large slot scans are split over.
     scan_pool: UploadPreparePool,
     pub(super) write_tracking: std::sync::OnceLock<super::tracked::Tracking>,
+    /// No-import exclusion guards keeping live placed shader-visible descriptor heaps off active
+    /// external host imports while write tracking is enabled.
+    no_import_guards: Mutex<HashMap<u32, crate::resource::NoImportRangeGuard>>,
     #[cfg(test)]
     test_counters: DescriptorWriteTestCounters,
 }
@@ -921,6 +924,7 @@ impl DescriptorRegistry {
             null_root_pages: Default::default(),
             scan_pool: new_scan_pool(),
             write_tracking: Default::default(),
+            no_import_guards: Mutex::new(HashMap::new()),
             #[cfg(test)]
             test_counters: DescriptorWriteTestCounters::default(),
         }
@@ -1965,6 +1969,111 @@ impl DescriptorRegistry {
         owed.is_empty()
     }
 
+    /// Maximum slot count handled by the inline `CopyDescriptors*` source-sync fast path.
+    const COPY_SRC_FAST_PATH_MAX_SLOTS: u32 = 64;
+
+    /// Mirror raw-copied Xbox descriptor tokens for a `CopyDescriptors*` source range, avoiding
+    /// unnecessary allocations and kernel pins when slots are unchanged or write-tracked clean.
+    pub(crate) fn sync_copy_source_range(
+        &self,
+        host: &dyn HostGpu,
+        entry: &HeapEntry,
+        start_slot: u32,
+        count: u32,
+    ) -> bool {
+        if count == 0 {
+            return true;
+        }
+        if count <= Self::COPY_SRC_FAST_PATH_MAX_SLOTS
+            && entry.host_heap_id().is_some()
+            && null_descriptor_for_heap(entry.desc.ty).is_some()
+            && let Some(end_slot) = start_slot.checked_add(count)
+            && end_slot <= entry.desc.num_descriptors
+        {
+            let last_synced = entry.last_synced.as_slice();
+            match &entry.cpu_backing {
+                HeapCpuBacking::Owned(storage) => {
+                    if !last_synced.is_empty()
+                        && let Some(words_slice) =
+                            last_synced.get(start_slot as usize..end_slot as usize)
+                        && let Some(slot_slice) =
+                            storage.get_range(start_slot as usize..end_slot as usize)
+                    {
+                        let mut diff = 0u64;
+                        for (cell, prev) in slot_slice.iter().zip(words_slice) {
+                            // SAFETY: `CpuDescriptorSlotStorage` is `#[repr(C, align(32))]`
+                            // wrapping `[AtomicU64; 4]` with identical size and alignment.
+                            let words = unsafe {
+                                &*(cell as *const super::storage::CpuDescriptorSlotStorage)
+                                    .cast::<[AtomicU64; 4]>()
+                            };
+                            diff |= super::scan::slot_diff(words, prev);
+                        }
+                        if diff == 0 {
+                            return true;
+                        }
+                    }
+                }
+                HeapCpuBacking::Placed(backing) => {
+                    if self.is_range_clean_tracked(entry, start_slot, count) {
+                        return true;
+                    }
+                    if count == 1
+                        && !last_synced.is_empty()
+                        && let Some(prev) = last_synced.get(start_slot as usize)
+                        && let Some(off) =
+                            (start_slot as usize).checked_mul(DESCRIPTOR_HANDLE_INCREMENT)
+                        && let Some(end_off) = off.checked_add(DESCRIPTOR_HANDLE_INCREMENT)
+                        && end_off <= backing.byte_len
+                        && let Some(slot_addr) = backing.address.checked_add(off)
+                        && slot_addr != 0
+                        && slot_addr.is_multiple_of(align_of::<AtomicU64>())
+                        && backing.address.is_multiple_of(DESCRIPTOR_HANDLE_INCREMENT)
+                    {
+                        let pinner = self
+                            .memory_pinner
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone();
+                        let query = self
+                            .placed_range_query
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone();
+                        let check_pin = pinner
+                            .as_ref()
+                            .and_then(|p| p.pin_readable(slot_addr, DESCRIPTOR_HANDLE_INCREMENT));
+                        let readable = check_pin.is_some()
+                            || (pinner.is_none()
+                                && query.as_ref().is_some_and(|q| {
+                                    q(slot_addr).is_some_and(|info| {
+                                        info.committed
+                                            && is_readable_page_protection(info.protection)
+                                            && info.region_base <= slot_addr
+                                            && info.region_base.saturating_add(info.region_size)
+                                                >= slot_addr
+                                                    .saturating_add(DESCRIPTOR_HANDLE_INCREMENT)
+                                    })
+                                }));
+                        if readable {
+                            // SAFETY: `slot_addr` is non-null, 8-byte aligned, inside `backing`,
+                            // and verified committed/readable (pinned when a pinner is present).
+                            let cell = unsafe { &*(slot_addr as *const [AtomicU64; 4]) };
+                            let diff = super::scan::slot_diff(cell, prev);
+                            drop(check_pin);
+                            if diff == 0 {
+                                return true;
+                            }
+                        } else {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        self.sync_heap_range(host, entry, start_slot, count, "copy_src")
+    }
+
     /// Scan all live shader-visible `CBV_SRV_UAV` and `SAMPLER` heaps for raw-copied Xbox CPU
     /// descriptor tokens and mirror changed/cleared slots into `host`.
     ///
@@ -1978,7 +2087,18 @@ impl DescriptorRegistry {
     /// submission is seen by that scan.
     ///
     /// Snapshots heap entries and drops the `heaps` lock before scanning or invoking `host`.
+    #[cfg(test)]
     pub(crate) fn sync_all_shader_visible_heaps(&self, host: &dyn HostGpu) -> HashSet<usize> {
+        self.sync_shader_visible_heaps_filtered(host, None)
+    }
+
+    /// Scan live shader-visible `CBV_SRV_UAV` and `SAMPLER` heaps, filtering to `only_ids` when
+    /// `Some`.
+    pub(crate) fn sync_shader_visible_heaps_filtered(
+        &self,
+        host: &dyn HostGpu,
+        only_ids: Option<&HashSet<DescriptorHeapId>>,
+    ) -> HashSet<usize> {
         let snapshot: Vec<Arc<HeapEntry>> = {
             let heaps = self.heaps.read().unwrap_or_else(|p| p.into_inner());
             heaps
@@ -1988,7 +2108,12 @@ impl DescriptorRegistry {
                         entry.desc.flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE != 0;
                     let shader_type = entry.desc.ty == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
                         || entry.desc.ty == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
-                    shader_visible && shader_type && entry.host_heap.is_some()
+                    shader_visible
+                        && shader_type
+                        && entry.host_heap.is_some()
+                        && only_ids.is_none_or(|ids| {
+                            entry.host_heap_id().is_some_and(|id| ids.contains(&id))
+                        })
                 })
                 .cloned()
                 .collect()
@@ -2815,12 +2940,27 @@ impl DescriptorRegistry {
             .cloned()
     }
 
+    /// Attach a [`crate::resource::NoImportRangeGuard`] to live heap `id` so it is released when
+    /// the heap is removed from the registry.
+    pub(crate) fn set_no_import_guard(&self, id: u32, guard: crate::resource::NoImportRangeGuard) {
+        self.no_import_guards
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id, guard);
+    }
+
     /// Remove a heap on drop.
     pub fn remove(&self, id: u32) {
         self.heaps
             .write()
             .unwrap_or_else(|p| p.into_inner())
             .remove(id);
+        let guard = self
+            .no_import_guards
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&id);
+        drop(guard);
     }
 }
 

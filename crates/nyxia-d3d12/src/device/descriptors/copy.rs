@@ -436,7 +436,7 @@ fn copy_host_descriptor_chunks_inner(
             // Mirror any raw-copied Xbox tokens in the source range before snapshotting or
             // copying so chained `Create*View -> memcpy -> CopyDescriptors*` stays coherent.
             let apart = crate::frame_cost::off_submit_sync();
-            descriptors.sync_heap_range(host, src_entry, src_start, src_count, "copy_src");
+            descriptors.sync_copy_source_range(host, src_entry, src_start, src_count);
             drop(apart);
             if (src_entry.desc.flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0 {
                 sv_copied = sv_copied.saturating_add(u64::from(src_count));

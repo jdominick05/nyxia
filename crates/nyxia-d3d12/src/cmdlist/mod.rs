@@ -24,7 +24,7 @@ mod roots;
 mod rt_replay;
 pub mod shadow_arena;
 mod uma;
-pub(crate) use uma::{committed_slice, past_window};
+pub(crate) use uma::{EvictSlabScope, committed_slice, past_window};
 pub mod va_table;
 mod vtable;
 mod xbox_slots;
@@ -1193,6 +1193,47 @@ impl CommandListState {
             .unwrap_or_else(|p| p.into_inner())
             .oldest_va_table_shadow_generation
             .is_some()
+    }
+
+    /// Snapshot every unique shader-visible descriptor heap ID bound by this command list
+    /// (`CBV_SRV_UAV` and `SAMPLER`, via `SetDescriptorHeaps` or bound tables). Returns `None`
+    /// when the host does not track `SetDescriptorHeaps` or when no bound heaps are known so
+    /// submit-time full scans fail safe to all shader-visible heaps.
+    pub(crate) fn snapshot_bound_shader_visible_heap_ids(
+        &self,
+    ) -> Option<std::collections::HashSet<gantry_host_api::DescriptorHeapId>> {
+        if !self.host.features().descriptor_heap_roots {
+            return None;
+        }
+        let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        let mut ids = std::collections::HashSet::new();
+        for heap in &guard.retained_descriptor_heaps {
+            ids.insert(heap.id());
+        }
+        for heap in &guard.descriptor_heaps {
+            ids.insert(heap.id());
+        }
+        for heap in &guard.retained_cbv_srv_uav_heaps {
+            if let Some(id) = heap.host_heap_id() {
+                ids.insert(id);
+            }
+        }
+        if let Some(heap) = guard.bound_cbv_srv_uav_heap.as_ref()
+            && let Some(id) = heap.host_heap_id()
+        {
+            ids.insert(id);
+        }
+        for bound in guard.compute_root.tables.values() {
+            if let Some(id) = bound.heap.host_heap_id() {
+                ids.insert(id);
+            }
+        }
+        for bound in guard.graphics_root.tables.values() {
+            if let Some(id) = bound.heap.host_heap_id() {
+                ids.insert(id);
+            }
+        }
+        (!ids.is_empty()).then_some(ids)
     }
 
     /// Snapshot every unique shader-visible `CBV_SRV_UAV` [`HeapEntry`] referenced by this

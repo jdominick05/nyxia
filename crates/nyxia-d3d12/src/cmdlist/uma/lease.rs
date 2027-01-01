@@ -249,6 +249,40 @@ impl UmaAutoImporter {
                     {
                         return Ok(lease);
                     }
+                    if let Ok(size_usize) = usize::try_from(size)
+                        && self
+                            .active_host_imports
+                            .overlaps_excluded(target_va_usize, size_usize)
+                    {
+                        if let Some(fb) = state.fallback_buffers.iter().rev().find(|fb| {
+                            let fb_end = fb.base.saturating_add(fb.size);
+                            target_va >= fb.base && target_va.saturating_add(size) <= fb_end
+                        }) {
+                            return Ok(SlabLease {
+                                buf_id: fb.buf_id,
+                                host_offset: target_va - fb.base,
+                                map_addr: target_va_usize,
+                                evicted: None,
+                            });
+                        }
+                        if let Ok((fb_base, _fb_size, buf_id)) = self
+                            .try_create_guest_va_sync_fallback_locked(
+                                &mut state,
+                                target_va,
+                                size,
+                                query,
+                                "import_overlap",
+                                true,
+                            )
+                        {
+                            return Ok(SlabLease {
+                                buf_id,
+                                host_offset: target_va - fb_base,
+                                map_addr: target_va_usize,
+                                evicted: None,
+                            });
+                        }
+                    }
                     return Err("import_overlap");
                 }
                 Err(reason) => return Err(reason),
