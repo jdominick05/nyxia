@@ -189,15 +189,107 @@ pub use xbox_slots::{
     format_xbox_cmdlist_pre_heaps_slot_trace, snapshot_xbox_cmdlist_ext_slot_stats,
 };
 
+/// Number of cache-line-padded shards backing [`ACTIVE_CMDLISTS`] (power of two).
+const ACTIVE_CMDLIST_SHARDS: usize = 64;
+/// Number of recently confirmed-live command-list pointers kept per recording thread.
+const ACTIVE_CMDLIST_TLS_SLOTS: usize = 8;
+
+#[repr(align(64))]
+struct ActiveCmdlistShard(RwLock<HashSet<usize>>);
+
+#[repr(align(64))]
+struct CachePaddedAtomicU64(AtomicU64);
+
+/// Monotonic epoch incremented with `AcqRel` ordering strictly **after** removing a pointer from
+/// its shard under the shard write lock. Starts at `1` so fresh TLS caches (`epoch = 0`) miss on
+/// first lookup.
+static ACTIVE_CMDLIST_UNREGISTER_EPOCH: CachePaddedAtomicU64 =
+    CachePaddedAtomicU64(AtomicU64::new(1));
+
+#[derive(Clone, Copy)]
+struct ActiveCmdlistTlsCache {
+    epoch: u64,
+    len: u8,
+    next_evict: u8,
+    slots: [usize; ACTIVE_CMDLIST_TLS_SLOTS],
+}
+
+impl ActiveCmdlistTlsCache {
+    const fn new() -> Self {
+        Self {
+            epoch: 0,
+            len: 0,
+            next_evict: 0,
+            slots: [0; ACTIVE_CMDLIST_TLS_SLOTS],
+        }
+    }
+
+    #[inline]
+    fn contains(&self, key: usize) -> bool {
+        let len = self.len as usize;
+        for &slot in &self.slots[..len] {
+            if slot == key {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn record(&mut self, epoch: u64, key: usize) {
+        // Coherence on `ACTIVE_CMDLIST_UNREGISTER_EPOCH` ensures `self.epoch <= epoch`.
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.len = 0;
+            self.next_evict = 0;
+        }
+        if self.contains(key) {
+            return;
+        }
+        let len = self.len as usize;
+        if len < ACTIVE_CMDLIST_TLS_SLOTS {
+            self.slots[len] = key;
+            self.len += 1;
+        } else {
+            let idx = self.next_evict as usize % ACTIVE_CMDLIST_TLS_SLOTS;
+            self.slots[idx] = key;
+            self.next_evict = ((idx + 1) % ACTIVE_CMDLIST_TLS_SLOTS) as u8;
+        }
+    }
+}
+
+std::thread_local! {
+    static ACTIVE_CMDLIST_TLS: std::cell::Cell<ActiveCmdlistTlsCache> =
+        const { std::cell::Cell::new(ActiveCmdlistTlsCache::new()) };
+}
+
 /// Process-wide pointer-value-only registry of live `ID3D12GraphicsCommandList` COM objects.
 ///
-/// The registry stores only `usize` pointer values. It is a leaf lock: no pointer is
-/// dereferenced, no guest input is allocated from, and no host call or trace formatting happens
-/// while the lock is held. Poisoned locks are recovered with `into_inner`.
-static ACTIVE_CMDLISTS: OnceLock<RwLock<HashSet<usize>>> = OnceLock::new();
+/// The registry stores only `usize` pointer values across cache-line-padded shards paired with a
+/// thread-local cache validated by [`ACTIVE_CMDLIST_UNREGISTER_EPOCH`]. It is a leaf lock: no
+/// pointer is dereferenced, no guest input is allocated from, and no host call or trace formatting
+/// happens while any shard lock is held. Poisoned locks are recovered with `into_inner`.
+static ACTIVE_CMDLISTS: OnceLock<Box<[ActiveCmdlistShard; ACTIVE_CMDLIST_SHARDS]>> =
+    OnceLock::new();
 
-fn active_cmdlists() -> &'static RwLock<HashSet<usize>> {
-    ACTIVE_CMDLISTS.get_or_init(|| RwLock::new(HashSet::new()))
+fn active_cmdlists() -> &'static [ActiveCmdlistShard; ACTIVE_CMDLIST_SHARDS] {
+    ACTIVE_CMDLISTS.get_or_init(|| {
+        Box::new(std::array::from_fn(|_| {
+            ActiveCmdlistShard(RwLock::new(HashSet::new()))
+        }))
+    })
+}
+
+#[inline]
+fn active_cmdlist_shard_index(key: usize) -> usize {
+    // Mix pointer alignment and high bits (SplitMix64 finalizer).
+    let mut x = key as u64;
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    (x as usize) & (ACTIVE_CMDLIST_SHARDS - 1)
 }
 
 fn register_cmdlist(this: *mut c_void) {
@@ -205,7 +297,8 @@ fn register_cmdlist(this: *mut c_void) {
     if key == 0 {
         return;
     }
-    active_cmdlists()
+    active_cmdlists()[active_cmdlist_shard_index(key)]
+        .0
         .write()
         .unwrap_or_else(|p| p.into_inner())
         .insert(key);
@@ -216,10 +309,19 @@ fn unregister_cmdlist(this: *mut c_void) {
     if key == 0 {
         return;
     }
-    active_cmdlists()
+    let removed = active_cmdlists()[active_cmdlist_shard_index(key)]
+        .0
         .write()
         .unwrap_or_else(|p| p.into_inner())
         .remove(&key);
+    if removed {
+        // Ordered strictly after releasing the shard write lock. Any reader whose `Acquire` load
+        // of `ACTIVE_CMDLIST_UNREGISTER_EPOCH` observes this (or a later) epoch happens-after the
+        // shard removal and cannot observe `key` as active or re-cache it under the new epoch.
+        ACTIVE_CMDLIST_UNREGISTER_EPOCH
+            .0
+            .fetch_add(1, Ordering::AcqRel);
+    }
 }
 
 fn is_active_cmdlist(this: *const c_void) -> bool {
@@ -227,10 +329,34 @@ fn is_active_cmdlist(this: *const c_void) -> bool {
     if key == 0 {
         return false;
     }
-    active_cmdlists()
+    let epoch = ACTIVE_CMDLIST_UNREGISTER_EPOCH.0.load(Ordering::Acquire);
+    let tls_hit = ACTIVE_CMDLIST_TLS
+        .try_with(|cell| {
+            let cache = cell.get();
+            cache.epoch == epoch && cache.contains(key)
+        })
+        .unwrap_or(false);
+    if tls_hit {
+        return true;
+    }
+    // Sample `epoch_before` before acquiring the shard read lock: if `found` is `true`, the read
+    // preceded any concurrent `unregister_cmdlist(key)` shard removal, so `epoch_before` is
+    // strictly less than the epoch written by that unregister. Any subsequent call that happens-
+    // after `unregister_cmdlist(key)` returns will observe the bumped epoch and drop this entry.
+    let epoch_before = ACTIVE_CMDLIST_UNREGISTER_EPOCH.0.load(Ordering::Acquire);
+    let found = active_cmdlists()[active_cmdlist_shard_index(key)]
+        .0
         .read()
         .unwrap_or_else(|p| p.into_inner())
-        .contains(&key)
+        .contains(&key);
+    if found {
+        let _ = ACTIVE_CMDLIST_TLS.try_with(|cell| {
+            let mut cache = cell.get();
+            cache.record(epoch_before, key);
+            cell.set(cache);
+        });
+    }
+    found
 }
 
 /// Validate a non-null, naturally aligned guest scalar pointer and copy one `T` value.
@@ -1884,3 +2010,114 @@ impl ComImpl for CommandListState {
 
 /// `ID3D12GraphicsCommandList` COM object type.
 pub type ID3D12GraphicsCommandList = ComObject<ID3D12GraphicsCommandListVtbl, CommandListState>;
+
+#[cfg(test)]
+mod active_cmdlist_tests {
+    use super::*;
+    use std::sync::Barrier as ThreadBarrier;
+
+    #[test]
+    fn active_cmdlist_tls_cache_invalidates_on_unregister_and_evicts_round_robin() {
+        assert!(!is_active_cmdlist(std::ptr::null()));
+        register_cmdlist(std::ptr::null_mut());
+        unregister_cmdlist(std::ptr::null_mut());
+
+        // Distinct non-zero synthetic tokens outside normal heap addresses.
+        const BASE: usize = 0xDEAD_0000_0010_0000;
+        let ptrs: Vec<*mut c_void> = (0..12).map(|i| (BASE + i * 0x100) as *mut c_void).collect();
+
+        for &p in &ptrs {
+            assert!(!is_active_cmdlist(p));
+            register_cmdlist(p);
+            assert!(is_active_cmdlist(p));
+            // Second lookup hits the TLS cache.
+            assert!(is_active_cmdlist(p));
+        }
+
+        // Unregistering one invalidates cached hits across all pointers; remaining stay active.
+        unregister_cmdlist(ptrs[0]);
+        assert!(!is_active_cmdlist(ptrs[0]));
+        for &p in &ptrs[1..] {
+            assert!(is_active_cmdlist(p));
+        }
+
+        // Re-registering the same pointer works cleanly after unregister.
+        register_cmdlist(ptrs[0]);
+        assert!(is_active_cmdlist(ptrs[0]));
+
+        for &p in &ptrs {
+            unregister_cmdlist(p);
+            assert!(!is_active_cmdlist(p));
+        }
+    }
+
+    #[test]
+    fn active_cmdlist_concurrent_register_check_unregister_has_no_stale_hits() {
+        // Test across multiple threads: once an owner thread finishes `unregister_cmdlist(ptr)`
+        // and publishes via Release/Acquire, NO reader thread (even with a hot TLS entry) may ever
+        // observe `is_active_cmdlist(ptr) == true`.
+        const ROUNDS: usize = 200;
+        const READERS: usize = 6;
+        const BASE: usize = 0xBEEF_0000_0020_0000;
+        const ROUND_STRIDE: usize = 0x10000;
+
+        let start = Arc::new(ThreadBarrier::new(READERS + 1));
+        let active_round = Arc::new(AtomicUsize::new(0));
+        let phase = Arc::new(AtomicUsize::new(0));
+        let stale_hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let mut handles = Vec::with_capacity(READERS);
+        for tid in 0..READERS {
+            let start = Arc::clone(&start);
+            let active_round = Arc::clone(&active_round);
+            let phase = Arc::clone(&phase);
+            let stale_hits = Arc::clone(&stale_hits);
+            let stop = Arc::clone(&stop);
+            handles.push(std::thread::spawn(move || {
+                // Also hammer a thread-local dummy entry to force TLS cache churn.
+                let own_ptr = (BASE + (tid + 1) * 0x1000) as *mut c_void;
+                register_cmdlist(own_ptr);
+                let _ = is_active_cmdlist(own_ptr);
+                start.wait();
+                while !stop.load(Ordering::Acquire) {
+                    let p_before = phase.load(Ordering::Acquire);
+                    let r = active_round.load(Ordering::Acquire);
+                    let ptr = (BASE + r * ROUND_STRIDE) as *const c_void;
+                    let active = is_active_cmdlist(ptr);
+                    let p_after = phase.load(Ordering::Acquire);
+                    // Only assert when the owner stayed in the same odd (post-unregister) phase
+                    // across the entire lookup, avoiding false positives from re-registration.
+                    if p_before == p_after && (p_before & 1) == 1 && active {
+                        stale_hits.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let _ = is_active_cmdlist(own_ptr);
+                }
+                unregister_cmdlist(own_ptr);
+            }));
+        }
+
+        start.wait();
+        for round in 1..=ROUNDS {
+            let ptr = (BASE + round * ROUND_STRIDE) as *mut c_void;
+            register_cmdlist(ptr);
+            active_round.store(round, Ordering::Release);
+            phase.store(round * 2, Ordering::Release);
+            // Let readers populate their TLS caches with `ptr`.
+            for _ in 0..32 {
+                assert!(is_active_cmdlist(ptr));
+                std::thread::yield_now();
+            }
+            unregister_cmdlist(ptr);
+            phase.store(round * 2 + 1, Ordering::Release);
+            // Verify immediate invalidation on the unregistering thread too.
+            assert!(!is_active_cmdlist(ptr));
+            std::thread::yield_now();
+        }
+        stop.store(true, Ordering::Release);
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(stale_hits.load(Ordering::Relaxed), 0);
+    }
+}

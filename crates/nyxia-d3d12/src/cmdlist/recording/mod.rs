@@ -1029,10 +1029,10 @@ impl PhaseRootState {
                         && !tracked.is_empty()
                     {
                         for range in &self.range_scratch {
-                            if !tracked.iter().any(|(h, s, c)| {
-                                Arc::ptr_eq(h, &bound.heap)
-                                    && *s == range.first
+                            if !tracked.iter().rev().any(|(h, s, c)| {
+                                *s == range.first
                                     && *c == range.count
+                                    && Arc::ptr_eq(h, &bound.heap)
                             }) {
                                 tracked.push((Arc::clone(&bound.heap), range.first, range.count));
                             }
