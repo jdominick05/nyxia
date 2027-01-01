@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
-use gantry_host_api::command::SubmitDesc;
+use gantry_host_api::command::{CommandListKind, SubmitDesc};
 use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass};
 use gantry_host_api::{BufferId, CommandListId, FenceId, GpuError, GpuResult, HostGpu};
 
@@ -16,6 +16,66 @@ pub(crate) const MAX_POOLED_STAGING_BUFFERS: usize = 16;
 /// Maximum cumulative byte capacity of reusable completed staging buffers retained in
 /// [`XboxTextureStagingReaper`] (128 MiB).
 pub(crate) const MAX_POOLED_STAGING_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Maximum ratio of pooled staging buffer capacity to requested bytes before allocating fresh.
+pub(crate) const STAGING_REUSE_MAX_FACTOR: u64 = 4;
+
+/// Threshold above which fresh staging allocations round up to [`STAGING_LARGE_ROUND_STEP`]
+/// instead of the next power of two, avoiding excessive headroom on multi-16 MiB chunks.
+const STAGING_POW2_ROUND_LIMIT: u64 = 16 * 1024 * 1024;
+
+/// Alignment step for large staging allocations between [`STAGING_POW2_ROUND_LIMIT`] and
+/// [`MAX_POOLED_STAGING_BYTES`].
+const STAGING_LARGE_ROUND_STEP: u64 = 1024 * 1024;
+
+/// Maximum number of completed upload command lists retained per [`CommandListKind`] in
+/// [`XboxTextureStagingReaper`].
+pub(crate) const MAX_POOLED_CMDLISTS_PER_KIND: usize = 16;
+
+/// Maximum number of reusable host `Vec<u8>` snapshot buffers retained for detiled texture uploads.
+pub(crate) const MAX_POOLED_SNAPSHOT_BUFFERS: usize = 8;
+
+/// Maximum cumulative byte capacity of reusable host `Vec<u8>` snapshot buffers (32 MiB).
+pub(crate) const MAX_POOLED_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
+
+/// Minimum buffer size eligible for snapshot buffer pooling so tiny mip tails never evict
+/// multi-MiB upload buffers from the bounded pool.
+pub(crate) const MIN_POOLED_SNAPSHOT_BYTES: usize = 64 * 1024;
+
+/// Number of [`CommandListKind`] buckets (`Graphics`, `Compute`, `Copy`).
+const CMDLIST_KIND_COUNT: usize = 3;
+
+#[inline]
+const fn cmdlist_kind_index(kind: CommandListKind) -> usize {
+    match kind {
+        CommandListKind::Graphics => 0,
+        CommandListKind::Compute => 1,
+        CommandListKind::Copy => 2,
+    }
+}
+
+/// Threshold below which fresh staging allocations keep their exact requested byte size.
+const STAGING_SIZE_CLASS_MIN: u64 = 64 * 1024;
+
+/// Round a fresh staging allocation up to a reusable size class while keeping exact sizes for tiny
+/// (`< STAGING_SIZE_CLASS_MIN`) or oversized (`> MAX_POOLED_STAGING_BYTES`) buffers.
+#[inline]
+fn staging_alloc_size(needed: u64) -> u64 {
+    if needed < STAGING_SIZE_CLASS_MIN || needed > MAX_POOLED_STAGING_BYTES {
+        return needed;
+    }
+    if needed <= STAGING_POW2_ROUND_LIMIT {
+        needed
+            .checked_next_power_of_two()
+            .filter(|&sz| sz <= MAX_POOLED_STAGING_BYTES)
+            .unwrap_or(needed)
+    } else {
+        needed
+            .checked_next_multiple_of(STAGING_LARGE_ROUND_STEP)
+            .filter(|&sz| sz <= MAX_POOLED_STAGING_BYTES)
+            .unwrap_or(needed)
+    }
+}
 
 /// Maximum number of in-flight staging buffers allowed in [`XboxTextureStagingReaper`] before
 /// applying timeline-fence backpressure.
@@ -43,7 +103,9 @@ struct ReaperState {
     max_inflight_bytes: u64,
     pooled_staging: VecDeque<(BufferId, u64)>,
     pooled_bytes: u64,
-    /// When a staging buffer was last taken.
+    pending_cmdlists: Vec<(u64, CommandListKind, CommandListId)>,
+    pooled_cmdlists: [VecDeque<CommandListId>; CMDLIST_KIND_COUNT],
+    /// When a staging buffer or command list was last taken.
     last_taken: Instant,
     closed: bool,
     is_drained: bool,
@@ -64,11 +126,68 @@ impl Default for ReaperState {
             max_inflight_bytes: MAX_INFLIGHT_STAGING_BYTES,
             pooled_staging: VecDeque::new(),
             pooled_bytes: 0,
+            pending_cmdlists: Vec::new(),
+            pooled_cmdlists: std::array::from_fn(|_| VecDeque::new()),
             last_taken: Instant::now(),
             closed: false,
             is_drained: false,
             wait_failed: false,
         }
+    }
+}
+
+#[derive(Default)]
+struct SnapshotBufferPool {
+    buffers: VecDeque<Vec<u8>>,
+    total_bytes: usize,
+    last_used: Option<Instant>,
+}
+
+impl SnapshotBufferPool {
+    fn take(&mut self, len: usize) -> Option<Vec<u8>> {
+        let max_cap = len.saturating_mul(4);
+        let best = self
+            .buffers
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.capacity() >= len && b.capacity() <= max_cap)
+            .min_by_key(|(_, b)| b.capacity())
+            .map(|(idx, _)| idx)?;
+        let buf = self.buffers.remove(best)?;
+        self.total_bytes = self.total_bytes.saturating_sub(buf.capacity());
+        self.last_used = Some(Instant::now());
+        Some(buf)
+    }
+
+    fn recycle(&mut self, mut buf: Vec<u8>) -> Vec<Vec<u8>> {
+        let mut evicted = Vec::new();
+        let cap = buf.capacity();
+        if cap < MIN_POOLED_SNAPSHOT_BYTES || cap > MAX_POOLED_SNAPSHOT_BYTES {
+            evicted.push(buf);
+            return evicted;
+        }
+        buf.clear();
+        while self.buffers.len() >= MAX_POOLED_SNAPSHOT_BUFFERS
+            || self.total_bytes.saturating_add(cap) > MAX_POOLED_SNAPSHOT_BYTES
+        {
+            let Some(old) = self.buffers.pop_front() else {
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(old.capacity());
+            evicted.push(old);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(cap);
+        self.buffers.push_back(buf);
+        self.last_used = Some(Instant::now());
+        evicted
+    }
+
+    fn take_if_idle(&mut self, idle: Duration) -> Vec<Vec<u8>> {
+        if self.buffers.is_empty() || self.last_used.is_none_or(|used| used.elapsed() < idle) {
+            return Vec::new();
+        }
+        self.total_bytes = 0;
+        self.buffers.drain(..).collect()
     }
 }
 
@@ -92,6 +211,8 @@ impl Default for ReaperState {
 pub(crate) struct XboxTextureStagingReaper {
     shared: bool,
     state: Mutex<ReaperState>,
+    /// Bounded leaf pool of reusable host `Vec<u8>` buffers for detiled texture upload snapshots.
+    snapshot_pool: Mutex<SnapshotBufferPool>,
     /// CPU baseline bytes of the backings attached to this reaper (memory ledger).
     baselines: Arc<BaselineCounters>,
     /// Held from reading the next signal value until that submission is retired. The values of a
@@ -127,6 +248,7 @@ impl XboxTextureStagingReaper {
                 host: host.filter(|w| w.strong_count() > 0),
                 ..ReaperState::default()
             }),
+            snapshot_pool: Mutex::new(SnapshotBufferPool::default()),
             baselines: Arc::default(),
             submit_order: Mutex::new(()),
             first_uploads: Mutex::new(()),
@@ -149,6 +271,7 @@ impl XboxTextureStagingReaper {
                 max_inflight_bytes: max_inflight_bytes.max(1),
                 ..ReaperState::default()
             }),
+            snapshot_pool: Mutex::new(SnapshotBufferPool::default()),
             baselines: Arc::default(),
             submit_order: Mutex::new(()),
             first_uploads: Mutex::new(()),
@@ -162,9 +285,92 @@ impl XboxTextureStagingReaper {
         Self {
             shared: false,
             state: Mutex::new(ReaperState::default()),
+            snapshot_pool: Mutex::new(SnapshotBufferPool::default()),
             baselines: Arc::default(),
             submit_order: Mutex::new(()),
             first_uploads: Mutex::new(()),
+        }
+    }
+
+    /// Acquire a zero-filled `Vec<u8>` of exact length `len` for detiled texture upload snapshots,
+    /// reusing a warm pooled buffer when available to avoid OS page faults.
+    pub(in super::super) fn take_snapshot_buffer(&self, len: usize) -> Vec<u8> {
+        if len == 0 {
+            return Vec::new();
+        }
+        if len >= MIN_POOLED_SNAPSHOT_BYTES && len <= MAX_POOLED_SNAPSHOT_BYTES {
+            let pooled = self
+                .snapshot_pool
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take(len);
+            if let Some(mut buf) = pooled {
+                buf.clear();
+                buf.resize(len, 0);
+                return buf;
+            }
+        }
+        vec![0u8; len]
+    }
+
+    /// Acquire an empty `Vec<u8>` with capacity at least `min_cap`, reusing a warm pooled buffer
+    /// without zero-filling when the caller will overwrite it immediately.
+    pub(super) fn take_snapshot_buffer_empty(&self, min_cap: usize) -> Vec<u8> {
+        if min_cap == 0 {
+            return Vec::new();
+        }
+        if min_cap >= MIN_POOLED_SNAPSHOT_BYTES && min_cap <= MAX_POOLED_SNAPSHOT_BYTES {
+            let pooled = self
+                .snapshot_pool
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take(min_cap);
+            if let Some(mut buf) = pooled {
+                buf.clear();
+                return buf;
+            }
+        }
+        Vec::with_capacity(min_cap)
+    }
+
+    /// Return a `Vec<u8>` snapshot buffer to the bounded pool (dropping evicted or out-of-range
+    /// buffers strictly outside the pool lock).
+    pub(in super::super) fn recycle_snapshot_buffer(&self, buf: Vec<u8>) {
+        if buf.capacity() < MIN_POOLED_SNAPSHOT_BYTES || buf.capacity() > MAX_POOLED_SNAPSHOT_BYTES
+        {
+            return;
+        }
+        let evicted = self
+            .snapshot_pool
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .recycle(buf);
+        drop(evicted);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pooled_snapshot_stats(&self) -> (usize, usize) {
+        let pool = self.snapshot_pool.lock().unwrap_or_else(|p| p.into_inner());
+        (pool.buffers.len(), pool.total_bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pooled_cmdlist_counts(&self, kind: CommandListKind) -> (usize, usize) {
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let pending = st
+            .pending_cmdlists
+            .iter()
+            .filter(|(_, k, _)| *k == kind)
+            .count();
+        let pooled = st.pooled_cmdlists[cmdlist_kind_index(kind)].len();
+        (pooled, pending)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn age_snapshot_pool(&self, by: Duration) {
+        let mut pool = self.snapshot_pool.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(used) = pool.last_used.as_mut() {
+            *used = used.checked_sub(by).expect("uptime");
         }
     }
 
@@ -268,7 +474,10 @@ impl XboxTextureStagingReaper {
                 Err(TryLockError::Poisoned(p)) => p.into_inner(),
                 Err(TryLockError::WouldBlock) => return,
             };
-            if st.closed || st.is_drained || st.pending_staging.is_empty() {
+            if st.closed
+                || st.is_drained
+                || (st.pending_staging.is_empty() && st.pending_cmdlists.is_empty())
+            {
                 return;
             }
             let Some(fence) = st.fence else {
@@ -291,34 +500,55 @@ impl XboxTextureStagingReaper {
         st.last_taken = st.last_taken.checked_sub(by).expect("uptime");
     }
 
-    /// Destroy the pooled buffers once none was taken for [`POOL_IDLE`]. Pooled buffers have
-    /// left the GPU.
+    /// Destroy the pooled buffers, pooled command lists, and idle snapshot buffers once none was
+    /// taken for [`POOL_IDLE`]. Pooled GPU handles have already completed on the timeline fence.
     fn release_idle_pool(&self) {
-        let (host, idle) = {
+        let idle_snaps = match self.snapshot_pool.try_lock() {
+            Ok(mut pool) => pool.take_if_idle(POOL_IDLE),
+            Err(TryLockError::Poisoned(p)) => p.into_inner().take_if_idle(POOL_IDLE),
+            Err(TryLockError::WouldBlock) => Vec::new(),
+        };
+        drop(idle_snaps);
+        let (host, idle_bufs, idle_cmds) = {
             let mut st = match self.state.try_lock() {
                 Ok(guard) => guard,
                 Err(TryLockError::Poisoned(p)) => p.into_inner(),
                 Err(TryLockError::WouldBlock) => return,
             };
-            if st.closed || st.pooled_staging.is_empty() || st.last_taken.elapsed() < POOL_IDLE {
+            let has_pooled_cmds = st.pooled_cmdlists.iter().any(|q| !q.is_empty());
+            if st.closed
+                || (st.pooled_staging.is_empty() && !has_pooled_cmds)
+                || st.last_taken.elapsed() < POOL_IDLE
+            {
                 return;
             }
             let Some(host) = st.host.as_ref().and_then(Weak::upgrade) else {
                 return;
             };
             st.pooled_bytes = 0;
-            (host, std::mem::take(&mut st.pooled_staging))
+            let mut cmds = Vec::new();
+            for bucket in &mut st.pooled_cmdlists {
+                cmds.extend(bucket.drain(..));
+            }
+            (host, std::mem::take(&mut st.pooled_staging), cmds)
         };
-        for (buffer, _) in idle {
+        for (buffer, _) in idle_bufs {
             host.destroy_buffer(buffer);
+        }
+        for cmd in idle_cmds {
+            host.destroy_command_list(cmd);
         }
     }
 
-    fn reap_up_to_locked(st: &mut ReaperState, completed: u64) -> Vec<BufferId> {
+    fn reap_up_to_locked(
+        st: &mut ReaperState,
+        completed: u64,
+    ) -> (Vec<BufferId>, Vec<CommandListId>) {
         st.completed_value = st.completed_value.max(completed);
         let done_val = st.completed_value;
         let can_pool = !st.closed && !st.is_drained && !st.wait_failed;
         let mut drained = Vec::new();
+        let mut drained_cmds = Vec::new();
         let pending_bytes = &mut st.pending_bytes;
         let pooled_staging = &mut st.pooled_staging;
         let pooled_bytes = &mut st.pooled_bytes;
@@ -350,21 +580,43 @@ impl XboxTextureStagingReaper {
                 drained.push(evicted_id);
             }
         }
-        drained
+        let pooled_cmdlists = &mut st.pooled_cmdlists;
+        st.pending_cmdlists.retain(|&(ticket, kind, cmd_id)| {
+            if done_val >= ticket {
+                if can_pool {
+                    let bucket = &mut pooled_cmdlists[cmdlist_kind_index(kind)];
+                    bucket.push_back(cmd_id);
+                    while bucket.len() > MAX_POOLED_CMDLISTS_PER_KIND {
+                        if let Some(evicted) = bucket.pop_front() {
+                            drained_cmds.push(evicted);
+                        }
+                    }
+                } else {
+                    drained_cmds.push(cmd_id);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        (drained, drained_cmds)
     }
 
     fn reap_up_to(&self, host: &dyn HostGpu, completed: u64) {
-        let to_destroy = {
+        let (to_destroy, cmds_to_destroy) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             Self::reap_up_to_locked(&mut st, completed)
         };
         for buf_id in to_destroy {
             host.destroy_buffer(buf_id);
         }
+        for cmd_id in cmds_to_destroy {
+            host.destroy_command_list(cmd_id);
+        }
     }
 
     fn try_reap_up_to(&self, host: &dyn HostGpu, completed: u64) {
-        let to_destroy = {
+        let (to_destroy, cmds_to_destroy) = {
             let mut st = match self.state.try_lock() {
                 Ok(guard) => guard,
                 Err(TryLockError::Poisoned(p)) => p.into_inner(),
@@ -374,6 +626,9 @@ impl XboxTextureStagingReaper {
         };
         for buf_id in to_destroy {
             host.destroy_buffer(buf_id);
+        }
+        for cmd_id in cmds_to_destroy {
+            host.destroy_command_list(cmd_id);
         }
     }
 
@@ -412,14 +667,14 @@ impl XboxTextureStagingReaper {
     }
 
     /// Acquire a completed reusable `Upload` staging buffer satisfying `buf_size >= needed` and
-    /// `buf_size <= needed * 2` (best-fit smallest match), or allocate a fresh buffer of size
-    /// `needed`. Returns `(buffer_id, allocated_capacity)`.
+    /// `buf_size <= needed * STAGING_REUSE_MAX_FACTOR` (best-fit smallest match), or allocate a
+    /// fresh size-classed buffer covering `needed`. Returns `(buffer_id, allocated_capacity)`.
     pub(in super::super) fn acquire_staging_buffer(
         &self,
         host: &dyn HostGpu,
         needed: u64,
     ) -> GpuResult<(BufferId, u64)> {
-        let max_size = needed.saturating_mul(2);
+        let max_size = needed.saturating_mul(STAGING_REUSE_MAX_FACTOR);
         let pooled = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             st.last_taken = Instant::now();
@@ -445,8 +700,9 @@ impl XboxTextureStagingReaper {
         if let Some(entry) = pooled {
             return Ok(entry);
         }
+        let alloc_size = staging_alloc_size(needed);
         let staging_desc = BufferDesc::new(
-            needed,
+            alloc_size,
             BufferUsage {
                 copy_source: true,
                 ..BufferUsage::NONE
@@ -454,7 +710,32 @@ impl XboxTextureStagingReaper {
         )
         .in_memory(MemoryClass::Upload);
         let staging_id = host.create_buffer(&staging_desc)?;
-        Ok((staging_id, needed))
+        Ok((staging_id, alloc_size))
+    }
+
+    /// Acquire a completed reusable upload command list of `kind`, resetting it before reuse, or
+    /// create a fresh command list when none is ready.
+    pub(in super::super) fn acquire_command_list(
+        &self,
+        host: &dyn HostGpu,
+        kind: CommandListKind,
+    ) -> GpuResult<CommandListId> {
+        let candidate = {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.last_taken = Instant::now();
+            if st.closed || st.is_drained || st.wait_failed {
+                None
+            } else {
+                st.pooled_cmdlists[cmdlist_kind_index(kind)].pop_front()
+            }
+        };
+        if let Some(cmd_id) = candidate {
+            if host.reset_command_list(cmd_id).is_ok() {
+                return Ok(cmd_id);
+            }
+            host.destroy_command_list(cmd_id);
+        }
+        host.create_command_list(kind)
     }
 
     pub(in super::super) fn ensure_fence_and_reap(
@@ -469,7 +750,10 @@ impl XboxTextureStagingReaper {
             if st.host.is_none() {
                 st.host = Some(Arc::downgrade(host));
             }
-            (st.fence, !st.pending_staging.is_empty())
+            (
+                st.fence,
+                !st.pending_staging.is_empty() || !st.pending_cmdlists.is_empty(),
+            )
         };
         let (fence, needs_initial_reap) = if let Some(fence) = fence_opt {
             (fence, has_pending)
@@ -480,7 +764,10 @@ impl XboxTextureStagingReaper {
                 if st.closed || st.is_drained {
                     Err(None)
                 } else if let Some(existing) = st.fence {
-                    Err(Some((existing, !st.pending_staging.is_empty())))
+                    Err(Some((
+                        existing,
+                        !st.pending_staging.is_empty() || !st.pending_cmdlists.is_empty(),
+                    )))
                 } else {
                     st.fence = Some(created);
                     Ok(created)
@@ -528,12 +815,33 @@ impl XboxTextureStagingReaper {
     /// [`GpuError::InvalidHandle`] the caller retains `Some(staging_id)` so a batch can drop dead
     /// members and retry once against the same staging buffer without copying again.
     ///
-    /// `cmd` is always destroyed before returning. On `Ok(None)` or any error other than
+    /// On successful submission, `cmd` is tracked in `pending_cmdlists` and recycled into the
+    /// bounded per-kind pool once its timeline fence ticket completes. On `Ok(None)` or any error,
+    /// `cmd` is destroyed before returning. On `Ok(None)` or any error other than
     /// [`GpuError::InvalidHandle`], `staging_id` is destroyed before returning.
     pub(in super::super) fn submit_staging_or_retry_buffer(
         &self,
         host: &dyn HostGpu,
         fence: FenceId,
+        cmd: CommandListId,
+        staging_id: BufferId,
+        staging_capacity: u64,
+    ) -> Result<Option<u64>, (GpuError, Option<BufferId>)> {
+        self.submit_staging_kind_or_retry_buffer(
+            host,
+            fence,
+            CommandListKind::Graphics,
+            cmd,
+            staging_id,
+            staging_capacity,
+        )
+    }
+
+    pub(in super::super) fn submit_staging_kind_or_retry_buffer(
+        &self,
+        host: &dyn HostGpu,
+        fence: FenceId,
+        cmd_kind: CommandListKind,
         cmd: CommandListId,
         staging_id: BufferId,
         staging_capacity: u64,
@@ -556,19 +864,23 @@ impl XboxTextureStagingReaper {
                 st.pending_staging
                     .push((ticket, staging_id, staging_capacity));
                 st.pending_bytes = st.pending_bytes.saturating_add(staging_capacity);
+                st.pending_cmdlists.push((ticket, cmd_kind, cmd));
                 Ok::<_, GpuError>(ticket)
             })
         };
-        // VkHost timeline-retires command lists automatically; destroy immediately after submit.
-        host.destroy_command_list(cmd);
         match submit_outcome {
             None => {
+                host.destroy_command_list(cmd);
                 host.destroy_buffer(staging_id);
                 Ok(None)
             }
             Some(Ok(ticket)) => Ok(Some(ticket)),
-            Some(Err(GpuError::InvalidHandle)) => Err((GpuError::InvalidHandle, Some(staging_id))),
+            Some(Err(GpuError::InvalidHandle)) => {
+                host.destroy_command_list(cmd);
+                Err((GpuError::InvalidHandle, Some(staging_id)))
+            }
             Some(Err(err)) => {
+                host.destroy_command_list(cmd);
                 host.destroy_buffer(staging_id);
                 Err((err, None))
             }
@@ -637,7 +949,7 @@ impl XboxTextureStagingReaper {
             st.wait_failed = true;
             return false;
         }
-        let to_destroy: Vec<BufferId> = {
+        let (to_destroy, cmds_to_destroy): (Vec<BufferId>, Vec<CommandListId>) = {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let st = &mut *guard;
             st.completed_value = st.completed_value.max(target);
@@ -658,17 +970,38 @@ impl XboxTextureStagingReaper {
             }
             drained.extend(st.pooled_staging.drain(..).map(|(id, _)| id));
             st.pooled_bytes = 0;
-            drained
+            let mut drained_cmds = Vec::new();
+            st.pending_cmdlists.retain(|&(ticket, _, cmd_id)| {
+                if done_val >= ticket {
+                    drained_cmds.push(cmd_id);
+                    false
+                } else {
+                    true
+                }
+            });
+            for bucket in &mut st.pooled_cmdlists {
+                drained_cmds.extend(bucket.drain(..));
+            }
+            (drained, drained_cmds)
         };
         for buf_id in to_destroy {
             host.destroy_buffer(buf_id);
         }
+        for cmd_id in cmds_to_destroy {
+            host.destroy_command_list(cmd_id);
+        }
+        let drained_snaps: Vec<Vec<u8>> = {
+            let mut pool = self.snapshot_pool.lock().unwrap_or_else(|p| p.into_inner());
+            pool.total_bytes = 0;
+            pool.buffers.drain(..).collect()
+        };
+        drop(drained_snaps);
         true
     }
 
     /// Wait for all submitted staging buffers to complete, destroy them (along with all pooled
-    /// idle buffers), and destroy the single shared fence. Fails closed (leaving in-flight and
-    /// pooled buffers and fence alive) if waiting fails.
+    /// idle buffers and command lists), and destroy the single shared fence. Fails closed (leaving
+    /// in-flight and pooled buffers, command lists, and fence alive) if waiting fails.
     pub(crate) fn drain_and_destroy(&self, host: &dyn HostGpu) -> bool {
         let (fence, target, already_done) = {
             // A submission in progress is retired first; later ones find the reaper closed.
@@ -688,10 +1021,18 @@ impl XboxTextureStagingReaper {
                     st.pending_bytes = 0;
                     to_destroy.extend(st.pooled_staging.drain(..).map(|(id, _)| id));
                     st.pooled_bytes = 0;
+                    let mut cmds_to_destroy: Vec<CommandListId> =
+                        st.pending_cmdlists.drain(..).map(|(_, _, id)| id).collect();
+                    for bucket in &mut st.pooled_cmdlists {
+                        cmds_to_destroy.extend(bucket.drain(..));
+                    }
                     st.is_drained = true;
                     drop(st);
                     for buf_id in to_destroy {
                         host.destroy_buffer(buf_id);
+                    }
+                    for cmd_id in cmds_to_destroy {
+                        host.destroy_command_list(cmd_id);
                     }
                     return true;
                 }
@@ -707,7 +1048,7 @@ impl XboxTextureStagingReaper {
             st.wait_failed = true;
             return false;
         }
-        let (to_destroy, fence_to_destroy) = {
+        let (to_destroy, cmds_to_destroy, fence_to_destroy) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             st.completed_value = st.completed_value.max(target);
             let mut drained: Vec<BufferId> =
@@ -715,16 +1056,30 @@ impl XboxTextureStagingReaper {
             st.pending_bytes = 0;
             drained.extend(st.pooled_staging.drain(..).map(|(id, _)| id));
             st.pooled_bytes = 0;
+            let mut drained_cmds: Vec<CommandListId> =
+                st.pending_cmdlists.drain(..).map(|(_, _, id)| id).collect();
+            for bucket in &mut st.pooled_cmdlists {
+                drained_cmds.extend(bucket.drain(..));
+            }
             let fence_id = st.fence.take();
             st.is_drained = true;
-            (drained, fence_id)
+            (drained, drained_cmds, fence_id)
         };
         for buf_id in to_destroy {
             host.destroy_buffer(buf_id);
         }
+        for cmd_id in cmds_to_destroy {
+            host.destroy_command_list(cmd_id);
+        }
         if let Some(f) = fence_to_destroy {
             host.destroy_fence(f);
         }
+        let drained_snaps: Vec<Vec<u8>> = {
+            let mut pool = self.snapshot_pool.lock().unwrap_or_else(|p| p.into_inner());
+            pool.total_bytes = 0;
+            pool.buffers.drain(..).collect()
+        };
+        drop(drained_snaps);
         true
     }
 }

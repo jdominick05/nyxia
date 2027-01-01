@@ -838,7 +838,7 @@ pub(crate) fn committed_readable_prefix_len(
 
 /// Upper bound on virtual-region steps walked by [`committed_readable_runs`] and
 /// [`collect_committed_readable_runs_in`] so pathological alternating allocations cannot spin.
-const MAX_COMMITTED_RUN_STEPS: usize = 65_536;
+pub(super) const MAX_COMMITTED_RUN_STEPS: usize = 65_536;
 
 /// Committed, CPU-readable byte runs within `[addr .. addr + max_size)`.
 ///

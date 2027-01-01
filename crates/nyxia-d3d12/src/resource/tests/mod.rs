@@ -263,6 +263,9 @@ impl HostGpu for RecordingHost {
         self.inner.end_command_list(list)
     }
     fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        if let Some(error) = self.state.lock().unwrap().list_error {
+            return Err(error);
+        }
         self.inner.reset_command_list(list)?;
         let mut st = self.state.lock().unwrap();
         st.list_textures.remove(&list);

@@ -4078,9 +4078,11 @@ fn staging_pool_reuse_size_matching_caps_and_full_drain() {
     assert_eq!(state.lock().unwrap().created_buffers.len(), created_before);
     assert_eq!(reaper.pooled_staging_count(), 1);
 
-    // Put the buffer back via submit + complete, then verify 2x upper bound:
-    // - needed = 2048 -> 4096 <= 2048 * 2 -> REUSES pooled 4096 buffer!
-    let cmd = host.create_command_list(CommandListKind::Graphics).unwrap();
+    // Put the buffer back via submit + complete, then verify 4x upper bound:
+    // - needed = 2048 -> 4096 <= 2048 * 4 -> REUSES pooled 4096 buffer!
+    let cmd = reaper
+        .acquire_command_list(host.as_ref(), CommandListKind::Graphics)
+        .unwrap();
     host.begin_command_list(cmd).unwrap();
     host.end_command_list(cmd).unwrap();
     let t_re = reaper
@@ -4095,15 +4097,38 @@ fn staging_pool_reuse_size_matching_caps_and_full_drain() {
     assert_eq!(reaper.pooled_staging_count(), 1);
     host.destroy_buffer(reused_2x);
 
-    // - needed = 1024 -> 4096 > 1024 * 2 -> MUST NOT reuse oversized 4096 buffer!
+    // - needed = 1024 -> 4096 <= 1024 * 4 -> REUSES pooled 4096 buffer!
+    let created_before_4x = state.lock().unwrap().created_buffers.len();
+    let (reused_4x, cap_4x) = reaper.acquire_staging_buffer(host.as_ref(), 1024).unwrap();
+    assert_eq!(cap_4x, 4096);
+    assert_eq!(
+        state.lock().unwrap().created_buffers.len(),
+        created_before_4x
+    );
+    assert_eq!(reaper.pooled_staging_count(), 0);
+    // Re-pool the 4096 buffer to verify the > 4x rejection boundary.
+    let cmd = reaper
+        .acquire_command_list(host.as_ref(), CommandListKind::Graphics)
+        .unwrap();
+    host.begin_command_list(cmd).unwrap();
+    host.end_command_list(cmd).unwrap();
+    let t_re = reaper
+        .submit_staging(host.as_ref(), fence, cmd, reused_4x, cap_4x)
+        .unwrap()
+        .unwrap();
+    state.lock().unwrap().override_fence_value = Some(t_re);
+    reaper.reap_completed();
+    assert_eq!(reaper.pooled_staging_count(), 1);
+
+    // - needed = 512 -> 4096 > 512 * 4 -> MUST NOT reuse oversized 4096 buffer!
     let created_before_small = state.lock().unwrap().created_buffers.len();
-    let (fresh_1k, cap_1k) = reaper.acquire_staging_buffer(host.as_ref(), 1024).unwrap();
-    assert_eq!(cap_1k, 1024);
+    let (fresh_512, cap_512) = reaper.acquire_staging_buffer(host.as_ref(), 512).unwrap();
+    assert_eq!(cap_512, 512);
     assert_eq!(
         state.lock().unwrap().created_buffers.len(),
         created_before_small + 1
     );
-    host.destroy_buffer(fresh_1k);
+    host.destroy_buffer(fresh_512);
 
     // Test MAX_POOLED_STAGING_BUFFERS count cap eviction (FIFO oldest evicted).
     let mut last_ticket = t_re;
@@ -5270,4 +5295,481 @@ fn xbox_texture_guest_backing_post_pin_readability_shrink_clamps_safely() {
         0,
         "pin MUST be dropped immediately when post-pin readability shrinks to 0"
     );
+}
+
+#[test]
+fn staging_buffer_size_classes_and_cmdlist_pooling_reuse_completed_handles() {
+    use crate::resource::xbox_texture::{MAX_POOLED_CMDLISTS_PER_KIND, STAGING_REUSE_MAX_FACTOR};
+    assert_eq!(STAGING_REUSE_MAX_FACTOR, 4);
+    let state = Arc::new(Mutex::new(RecordingState {
+        override_fence_value: Some(0),
+        ..Default::default()
+    }));
+    let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+    let reaper = XboxTextureStagingReaper::new_shared(Some(Arc::downgrade(&host)));
+    let fence = reaper.ensure_fence_and_reap(&host).unwrap().unwrap();
+
+    // Size-class rounding: 100 KiB -> 128 KiB, 17 MiB -> 17 MiB, 33 MiB -> 34 MiB, >cap exact.
+    let (b100k, c100k) = reaper
+        .acquire_staging_buffer(host.as_ref(), 100 * 1024)
+        .unwrap();
+    assert_eq!(c100k, 128 * 1024);
+    host.destroy_buffer(b100k);
+
+    let (b17m, c17m) = reaper
+        .acquire_staging_buffer(host.as_ref(), 17 * 1024 * 1024)
+        .unwrap();
+    assert_eq!(c17m, 17 * 1024 * 1024);
+    host.destroy_buffer(b17m);
+
+    let (b33m, c33m) = reaper
+        .acquire_staging_buffer(host.as_ref(), 33 * 1024 * 1024 + 4096)
+        .unwrap();
+    assert_eq!(c33m, 34 * 1024 * 1024);
+    host.destroy_buffer(b33m);
+
+    // Command-list pooling: in-flight lists stay pending, completed lists reuse per kind.
+    let (buf1, cap1) = reaper
+        .acquire_staging_buffer(host.as_ref(), 100 * 1024)
+        .unwrap();
+    let cmd1 = reaper
+        .acquire_command_list(host.as_ref(), CommandListKind::Graphics)
+        .unwrap();
+    host.begin_command_list(cmd1).unwrap();
+    host.end_command_list(cmd1).unwrap();
+    let t1 = reaper
+        .submit_staging_kind_or_retry_buffer(
+            host.as_ref(),
+            fence,
+            CommandListKind::Graphics,
+            cmd1,
+            buf1,
+            cap1,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        reaper.pooled_cmdlist_counts(CommandListKind::Graphics),
+        (0, 1)
+    );
+
+    // While cmd1 is in flight, acquiring another Graphics command list creates a distinct handle.
+    let (buf2, cap2) = reaper
+        .acquire_staging_buffer(host.as_ref(), 120 * 1024)
+        .unwrap();
+    let cmd2 = reaper
+        .acquire_command_list(host.as_ref(), CommandListKind::Graphics)
+        .unwrap();
+    assert_ne!(cmd1, cmd2);
+    host.begin_command_list(cmd2).unwrap();
+    host.end_command_list(cmd2).unwrap();
+    let t2 = reaper
+        .submit_staging_kind_or_retry_buffer(
+            host.as_ref(),
+            fence,
+            CommandListKind::Graphics,
+            cmd2,
+            buf2,
+            cap2,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        reaper.pooled_cmdlist_counts(CommandListKind::Graphics),
+        (0, 2)
+    );
+
+    // Complete both tickets -> both move to the Graphics pool.
+    state.lock().unwrap().override_fence_value = Some(t2.max(t1));
+    reaper.reap_completed();
+    assert_eq!(
+        reaper.pooled_cmdlist_counts(CommandListKind::Graphics),
+        (2, 0)
+    );
+    assert_eq!(reaper.pooled_cmdlist_counts(CommandListKind::Copy), (0, 0));
+
+    // Copy kind MUST NOT steal a pooled Graphics command list.
+    let copy_cmd = reaper
+        .acquire_command_list(host.as_ref(), CommandListKind::Copy)
+        .unwrap();
+    assert_ne!(copy_cmd, cmd1);
+    assert_ne!(copy_cmd, cmd2);
+    host.destroy_command_list(copy_cmd);
+
+    // Graphics acquire MUST reuse cmd1 or cmd2 after reset_command_list.
+    let reused_cmd = reaper
+        .acquire_command_list(host.as_ref(), CommandListKind::Graphics)
+        .unwrap();
+    assert!(reused_cmd == cmd1 || reused_cmd == cmd2);
+    assert_eq!(
+        reaper.pooled_cmdlist_counts(CommandListKind::Graphics),
+        (1, 0)
+    );
+    host.destroy_command_list(reused_cmd);
+
+    // Burst of 120 KiB and 128 KiB requests reuses the pooled 128 KiB buffer with zero creates
+    // (checked before the cmdlist-eviction burst pushes 20 x 1 KiB buffers through the pool).
+    let created_before = state.lock().unwrap().created_buffers.len();
+    let (reused_120k, cap_120k) = reaper
+        .acquire_staging_buffer(host.as_ref(), 120 * 1024)
+        .unwrap();
+    assert_eq!(cap_120k, 128 * 1024);
+    assert_eq!(state.lock().unwrap().created_buffers.len(), created_before);
+    host.destroy_buffer(reused_120k);
+
+    // Burst exceeding MAX_POOLED_CMDLISTS_PER_KIND stays bounded.
+    let mut last_t = t2;
+    for _ in 0..(MAX_POOLED_CMDLISTS_PER_KIND + 4) {
+        let (b, cap) = reaper.acquire_staging_buffer(host.as_ref(), 1024).unwrap();
+        let c = reaper
+            .acquire_command_list(host.as_ref(), CommandListKind::Graphics)
+            .unwrap();
+        host.begin_command_list(c).unwrap();
+        host.end_command_list(c).unwrap();
+        last_t = reaper
+            .submit_staging_kind_or_retry_buffer(
+                host.as_ref(),
+                fence,
+                CommandListKind::Graphics,
+                c,
+                b,
+                cap,
+            )
+            .unwrap()
+            .unwrap();
+    }
+    state.lock().unwrap().override_fence_value = Some(last_t);
+    reaper.reap_completed();
+    assert_eq!(
+        reaper.pooled_cmdlist_counts(CommandListKind::Graphics),
+        (MAX_POOLED_CMDLISTS_PER_KIND, 0)
+    );
+
+    assert!(reaper.drain_and_destroy(host.as_ref()));
+    assert_eq!(
+        reaper.pooled_cmdlist_counts(CommandListKind::Graphics),
+        (0, 0)
+    );
+}
+
+#[test]
+fn snapshot_buffer_pool_reuses_warm_pages_bounds_memory_and_releases_when_idle() {
+    use crate::resource::xbox_texture::{
+        MAX_POOLED_SNAPSHOT_BUFFERS, MAX_POOLED_SNAPSHOT_BYTES, MIN_POOLED_SNAPSHOT_BYTES,
+        POOL_IDLE,
+    };
+    use std::time::Duration;
+    let reaper = XboxTextureStagingReaper::new_standalone();
+
+    // Below MIN_POOLED_SNAPSHOT_BYTES: never pooled.
+    let tiny = vec![0xAAu8; MIN_POOLED_SNAPSHOT_BYTES / 2];
+    reaper.recycle_snapshot_buffer(tiny);
+    assert_eq!(reaper.pooled_snapshot_stats(), (0, 0));
+
+    // Above MIN_POOLED_SNAPSHOT_BYTES: pooled and reused with zero-fill.
+    let size = 128 * 1024;
+    let mut buf = reaper.take_snapshot_buffer(size);
+    let orig_ptr = buf.as_ptr() as usize;
+    buf.fill(0x55);
+    reaper.recycle_snapshot_buffer(buf);
+    assert_eq!(reaper.pooled_snapshot_stats(), (1, size));
+
+    let reused = reaper.take_snapshot_buffer(size);
+    assert_eq!(reused.as_ptr() as usize, orig_ptr);
+    assert!(
+        reused.iter().all(|&b| b == 0),
+        "reused snapshot must be zeroed"
+    );
+    reaper.recycle_snapshot_buffer(reused);
+
+    // Count cap (MAX_POOLED_SNAPSHOT_BUFFERS = 8).
+    for _ in 0..(MAX_POOLED_SNAPSHOT_BUFFERS + 3) {
+        reaper.recycle_snapshot_buffer(vec![0u8; MIN_POOLED_SNAPSHOT_BYTES]);
+    }
+    let (count, bytes) = reaper.pooled_snapshot_stats();
+    assert_eq!(count, MAX_POOLED_SNAPSHOT_BUFFERS);
+    assert!(bytes <= MAX_POOLED_SNAPSHOT_BYTES);
+
+    // Byte cap (MAX_POOLED_SNAPSHOT_BYTES = 32 MiB): 5 x 8 MiB -> retains 4 x 8 MiB.
+    for _ in 0..5 {
+        reaper.recycle_snapshot_buffer(vec![0u8; 8 * 1024 * 1024]);
+    }
+    let (count, bytes) = reaper.pooled_snapshot_stats();
+    assert_eq!(count, 4);
+    assert_eq!(bytes, MAX_POOLED_SNAPSHOT_BYTES);
+
+    // Idle release clears the snapshot pool.
+    reaper.age_snapshot_pool(POOL_IDLE + Duration::from_secs(1));
+    reaper.reap_completed();
+    assert_eq!(reaper.pooled_snapshot_stats(), (0, 0));
+}
+
+#[test]
+fn pin_readable_guest_bytes_uses_single_lock_batched_callback_and_falls_back_cleanly() {
+    use crate::exports::{
+        GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation, PinnedReadableRun,
+    };
+    use crate::types::{
+        D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_XBOX_SW_64KB_D,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    struct NoopPin(Arc<AtomicUsize>);
+    impl GuestMemoryPin for NoopPin {}
+    impl Drop for NoopPin {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    struct BatchedPinner {
+        active: Arc<AtomicUsize>,
+        batched_calls: Arc<AtomicUsize>,
+        pin_calls: Arc<AtomicUsize>,
+        result: Option<Vec<(usize, usize)>>,
+    }
+    impl GuestMemoryPinner for BatchedPinner {
+        fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            self.pin_calls.fetch_add(1, Ordering::AcqRel);
+            self.active.fetch_add(1, Ordering::AcqRel);
+            Some(Box::new(NoopPin(Arc::clone(&self.active))))
+        }
+        fn query_and_pin_readable_runs(
+            &self,
+            _range_start: usize,
+            _range_end: usize,
+            _align_base: usize,
+            _align_step: usize,
+            _max_steps: usize,
+        ) -> Option<Vec<PinnedReadableRun>> {
+            self.batched_calls.fetch_add(1, Ordering::AcqRel);
+            let runs = self.result.as_ref()?;
+            let mut out = Vec::with_capacity(runs.len());
+            for &(addr, len) in runs {
+                self.active.fetch_add(1, Ordering::AcqRel);
+                out.push((
+                    addr,
+                    len,
+                    Box::new(NoopPin(Arc::clone(&self.active))) as Box<dyn GuestMemoryPin>,
+                ));
+            }
+            Some(out)
+        }
+    }
+
+    let rd = make_tex_desc(
+        64,
+        64,
+        1,
+        1,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_TEXTURE_LAYOUT_XBOX_SW_64KB_D,
+    );
+    let layout = compute_xbox_texture_layout(&rd).unwrap();
+    let total = layout.total_size;
+    let guest = vec![0u8; total];
+    let base = guest.as_ptr() as usize;
+    let query_calls = Arc::new(AtomicUsize::new(0));
+    let qc = Arc::clone(&query_calls);
+    let query: VirtualAllocationQueryCallback = Arc::new(move |addr| {
+        qc.fetch_add(1, Ordering::AcqRel);
+        (addr >= base && addr < base + total).then_some(GuestVirtualAllocation {
+            allocation_base: base,
+            allocation_size: total,
+            region_base: base,
+            region_size: total,
+            committed: true,
+            protection: 0x04,
+            is_physical: false,
+        })
+    });
+
+    // 1. Batched contiguous tiled run: 1 batched call, 0 fallback query calls, 0 pin_readable calls.
+    let active = Arc::new(AtomicUsize::new(0));
+    let batched_calls = Arc::new(AtomicUsize::new(0));
+    let pin_calls = Arc::new(AtomicUsize::new(0));
+    let backing = XboxTextureGuestBacking::new(
+        base,
+        layout.clone(),
+        Arc::clone(&query),
+        rd.format,
+        Format::R8G8B8A8Unorm,
+        TextureId::new(1, 0),
+        GpuResourceState::Common,
+    )
+    .with_memory_pinner(Some(Arc::new(BatchedPinner {
+        active: Arc::clone(&active),
+        batched_calls: Arc::clone(&batched_calls),
+        pin_calls: Arc::clone(&pin_calls),
+        result: Some(vec![(base, total)]),
+    })));
+    let pinned = backing.pin_readable_guest_bytes().expect("batched pin");
+    assert_eq!(pinned.verified_runs(), vec![0..total]);
+    assert_eq!(batched_calls.load(Ordering::Acquire), 1);
+    assert_eq!(query_calls.load(Ordering::Acquire), 0);
+    assert_eq!(pin_calls.load(Ordering::Acquire), 0);
+    assert_eq!(active.load(Ordering::Acquire), 1);
+    drop(pinned);
+    assert_eq!(active.load(Ordering::Acquire), 0);
+
+    // 2. Batched sparse tiled runs: preserves holes and releases all pins on drop.
+    let backing_sparse = XboxTextureGuestBacking::new(
+        base,
+        layout.clone(),
+        Arc::clone(&query),
+        rd.format,
+        Format::R8G8B8A8Unorm,
+        TextureId::new(2, 0),
+        GpuResourceState::Common,
+    )
+    .with_memory_pinner(Some(Arc::new(BatchedPinner {
+        active: Arc::clone(&active),
+        batched_calls: Arc::clone(&batched_calls),
+        pin_calls: Arc::clone(&pin_calls),
+        result: Some(vec![(base, 4096), (base + 8192, 4096)]),
+    })));
+    let pinned_sparse = backing_sparse
+        .pin_readable_guest_bytes()
+        .expect("sparse pin");
+    assert_eq!(pinned_sparse.verified_runs(), vec![0..4096, 8192..12288]);
+    assert_eq!(active.load(Ordering::Acquire), 2);
+    drop(pinned_sparse);
+    assert_eq!(active.load(Ordering::Acquire), 0);
+
+    // 3. Batched empty return: fails closed immediately without falling back to double walk.
+    let backing_empty = XboxTextureGuestBacking::new(
+        base,
+        layout.clone(),
+        Arc::clone(&query),
+        rd.format,
+        Format::R8G8B8A8Unorm,
+        TextureId::new(3, 0),
+        GpuResourceState::Common,
+    )
+    .with_memory_pinner(Some(Arc::new(BatchedPinner {
+        active: Arc::clone(&active),
+        batched_calls: Arc::clone(&batched_calls),
+        pin_calls: Arc::clone(&pin_calls),
+        result: Some(Vec::new()),
+    })));
+    assert!(backing_empty.pin_readable_guest_bytes().is_none());
+    assert_eq!(query_calls.load(Ordering::Acquire), 0);
+
+    // 4. Batched unsupported (`None`): falls back cleanly to query + pin_readable.
+    let backing_fallback = XboxTextureGuestBacking::new(
+        base,
+        layout.clone(),
+        Arc::clone(&query),
+        rd.format,
+        Format::R8G8B8A8Unorm,
+        TextureId::new(4, 0),
+        GpuResourceState::Common,
+    )
+    .with_memory_pinner(Some(Arc::new(BatchedPinner {
+        active: Arc::clone(&active),
+        batched_calls: Arc::clone(&batched_calls),
+        pin_calls: Arc::clone(&pin_calls),
+        result: None,
+    })));
+    let pinned_fb = backing_fallback
+        .pin_readable_guest_bytes()
+        .expect("fallback pin");
+    assert_eq!(pinned_fb.verified_runs(), vec![0..total]);
+    assert!(query_calls.load(Ordering::Acquire) > 0);
+    assert_eq!(pin_calls.load(Ordering::Acquire), 1);
+    drop(pinned_fb);
+    assert_eq!(active.load(Ordering::Acquire), 0);
+
+    // 5. Linear texture rejects partial batched run.
+    let lin_rd = make_tex_desc(
+        16,
+        16,
+        1,
+        1,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+    );
+    let lin_layout = compute_xbox_texture_layout(&lin_rd).unwrap();
+    let lin_total = lin_layout.total_size;
+    let lin_guest = vec![0u8; lin_total];
+    let lin_base = lin_guest.as_ptr() as usize;
+    let backing_lin = XboxTextureGuestBacking::new(
+        lin_base,
+        lin_layout,
+        Arc::clone(&query),
+        lin_rd.format,
+        Format::R8G8B8A8Unorm,
+        TextureId::new(5, 0),
+        GpuResourceState::Common,
+    )
+    .with_memory_pinner(Some(Arc::new(BatchedPinner {
+        active: Arc::clone(&active),
+        batched_calls: Arc::clone(&batched_calls),
+        pin_calls: Arc::clone(&pin_calls),
+        result: Some(vec![(lin_base, lin_total / 2)]),
+    })));
+    assert!(backing_lin.pin_readable_guest_bytes().is_none());
+    assert_eq!(active.load(Ordering::Acquire), 0);
+
+    // 6. Unsorted or overlapping batched runs are rejected and drop all pins immediately, while
+    //    adjacent runs coalesce cleanly into one sorted disjoint run.
+    let backing_unsorted = XboxTextureGuestBacking::new(
+        base,
+        layout.clone(),
+        Arc::clone(&query),
+        rd.format,
+        Format::R8G8B8A8Unorm,
+        TextureId::new(6, 0),
+        GpuResourceState::Common,
+    )
+    .with_memory_pinner(Some(Arc::new(BatchedPinner {
+        active: Arc::clone(&active),
+        batched_calls: Arc::clone(&batched_calls),
+        pin_calls: Arc::clone(&pin_calls),
+        result: Some(vec![(base + 8192, 4096), (base, 4096)]),
+    })));
+    assert!(backing_unsorted.pin_readable_guest_bytes().is_none());
+    assert_eq!(active.load(Ordering::Acquire), 0);
+
+    let backing_overlap = XboxTextureGuestBacking::new(
+        base,
+        layout.clone(),
+        Arc::clone(&query),
+        rd.format,
+        Format::R8G8B8A8Unorm,
+        TextureId::new(7, 0),
+        GpuResourceState::Common,
+    )
+    .with_memory_pinner(Some(Arc::new(BatchedPinner {
+        active: Arc::clone(&active),
+        batched_calls: Arc::clone(&batched_calls),
+        pin_calls: Arc::clone(&pin_calls),
+        result: Some(vec![(base, 8192), (base + 4096, 8192)]),
+    })));
+    assert!(backing_overlap.pin_readable_guest_bytes().is_none());
+    assert_eq!(active.load(Ordering::Acquire), 0);
+
+    let backing_adj = XboxTextureGuestBacking::new(
+        base,
+        layout,
+        Arc::clone(&query),
+        rd.format,
+        Format::R8G8B8A8Unorm,
+        TextureId::new(8, 0),
+        GpuResourceState::Common,
+    )
+    .with_memory_pinner(Some(Arc::new(BatchedPinner {
+        active: Arc::clone(&active),
+        batched_calls: Arc::clone(&batched_calls),
+        pin_calls: Arc::clone(&pin_calls),
+        result: Some(vec![(base, 4096), (base + 4096, 4096)]),
+    })));
+    let pinned_adj = backing_adj
+        .pin_readable_guest_bytes()
+        .expect("adjacent runs should coalesce");
+    assert_eq!(pinned_adj.verified_runs(), vec![0..8192]);
+    assert_eq!(active.load(Ordering::Acquire), 2);
+    drop(pinned_adj);
+    assert_eq!(active.load(Ordering::Acquire), 0);
 }
