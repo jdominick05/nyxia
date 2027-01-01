@@ -1738,6 +1738,17 @@ impl UmaAutoImporter {
     }
 
     #[inline]
+    pub(crate) fn deferred_buffer_reaper(
+        &self,
+    ) -> Option<Arc<crate::resource::DeferredBufferReaper>> {
+        self.deferred_buffer_reaper.clone().or_else(|| {
+            self.upload_tracker
+                .as_ref()
+                .map(|u| u.deferred_buffer_reaper())
+        })
+    }
+
+    #[inline]
     pub(crate) fn deferred_buffer_reaper_ref(
         &self,
     ) -> Option<&crate::resource::DeferredBufferReaper> {

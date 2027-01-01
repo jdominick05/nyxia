@@ -370,8 +370,10 @@ fn destroy_retired_buffer_host_resources(
     mut entry: RetiredBuffer,
 ) -> Option<GuestAllocation> {
     host.destroy_buffer(entry.buf_id);
-    drop(entry.pin.take());
+    // Release active-import reservations strictly after `destroy_buffer` and before dropping the
+    // backing pin so allocator reuse cannot race against our own stale range guard.
     drop(entry.range_guard.take());
+    drop(entry.pin.take());
     entry.guest_allocation.take()
 }
 
@@ -493,6 +495,11 @@ impl DeferredBufferReaper {
     /// Attach the owning device's [`DescriptorRegistry`] weakly once after device construction.
     pub(crate) fn attach_descriptors(&self, descriptors: &Arc<DescriptorRegistry>) {
         let _ = self.descriptors.set(Arc::downgrade(descriptors));
+    }
+
+    #[inline]
+    pub(crate) fn has_timeline(&self) -> bool {
+        self.timeline.is_some()
     }
 
     #[inline]

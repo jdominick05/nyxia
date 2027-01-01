@@ -1156,6 +1156,8 @@ impl Drop for AlignedHeapBlock {
     }
 }
 
+impl crate::exports::GuestMemoryPin for AlignedHeapBlock {}
+
 /// CPU-writable backing memory owned by one Xbox slot-148 inline command-buffer upload chunk.
 ///
 /// Implements [`crate::exports::GuestMemoryPin`] so `GuestVaSync` fallback blocks retain the CPU
@@ -1186,6 +1188,55 @@ impl Drop for InlineUploadCpuBacking {
 }
 
 impl crate::exports::GuestMemoryPin for InlineUploadCpuBacking {}
+
+impl InlineUploadCpuBacking {
+    /// Convert this backing into [`crate::resource::RetiredBuffer`] fields so guest allocations
+    /// are freed strictly outside `DeferredBufferReaper`'s `drain_lock` and after
+    /// `host.destroy_buffer` and `drop(import_range)`.
+    fn into_retired_parts(
+        self,
+        import_range: Option<crate::resource::HostImportRangeGuard>,
+        imported: bool,
+    ) -> (
+        Option<Box<dyn crate::exports::GuestMemoryPin>>,
+        Option<crate::resource::HostImportRangeGuard>,
+        Option<crate::resource::GuestAllocation>,
+    ) {
+        let me = std::mem::ManuallyDrop::new(self);
+        match &*me {
+            InlineUploadCpuBacking::Guest {
+                allocator,
+                raw_addr,
+                attributes,
+            } => {
+                // SAFETY: `me` is wrapped in `ManuallyDrop`, so `allocator` is never dropped
+                // through `InlineUploadCpuBacking::drop`; ownership moves into `GuestAllocation`.
+                let allocator = unsafe { std::ptr::read(allocator) };
+                let alloc = match import_range {
+                    Some(guard) => crate::resource::GuestAllocation::new_imported(
+                        allocator,
+                        *raw_addr,
+                        *attributes,
+                        guard,
+                    ),
+                    None => crate::resource::GuestAllocation::new(
+                        allocator,
+                        *raw_addr,
+                        *attributes,
+                        imported,
+                    ),
+                };
+                (None, None, Some(alloc))
+            }
+            InlineUploadCpuBacking::Heap(heap) => {
+                // SAFETY: `me` is wrapped in `ManuallyDrop`, so `heap` is never dropped through
+                // `InlineUploadCpuBacking::drop`; ownership moves into `Box<dyn GuestMemoryPin>`.
+                let heap = unsafe { std::ptr::read(heap) };
+                (Some(Box::new(heap)), import_range, None)
+            }
+        }
+    }
+}
 
 /// Host-GPU synchronization backing for an Xbox slot-148 inline command-buffer upload chunk.
 pub(super) enum InlineUploadBacking {
@@ -1332,6 +1383,104 @@ impl InlineUploadBlock {
             InlineUploadBacking::HostUploadFallback { cpu_backing } => {
                 drop(cpu_backing);
             }
+        }
+    }
+
+    /// Submit this block to a timeline-backed [`crate::resource::DeferredBufferReaper`].
+    ///
+    /// Callers must have already removed `self.buf_id` from `BufferAddressRegistry` and executed
+    /// a `SeqCst` fence pairing with `Recording::ensure_recording_epoch`.
+    fn retire_via_reaper(self, host: &dyn HostGpu, reaper: &crate::resource::DeferredBufferReaper) {
+        match self.backing {
+            InlineUploadBacking::GuestVaSync { resource_inner } => {
+                drop(resource_inner);
+            }
+            InlineUploadBacking::Imported {
+                import_range,
+                cpu_backing,
+            } => {
+                let host_bda_range = reaper
+                    .has_buffer_descriptors()
+                    .then(|| crate::resource::buffer_bda_range(host, self.buf_id, self.usable_size))
+                    .flatten();
+                let (pin, range_guard, guest_allocation) =
+                    cpu_backing.into_retired_parts(import_range, true);
+                reaper.retire_or_drain_on_resource_drop(
+                    host,
+                    crate::resource::RetiredBuffer {
+                        buf_id: self.buf_id,
+                        estimated_bytes: self.usable_size,
+                        host_bda_range,
+                        pin,
+                        range_guard,
+                        guest_allocation,
+                        tickets: Vec::new(),
+                        retire_epoch: 0,
+                    },
+                );
+            }
+            InlineUploadBacking::HostUploadFallback { cpu_backing } => {
+                let host_bda_range = reaper
+                    .has_buffer_descriptors()
+                    .then(|| crate::resource::buffer_bda_range(host, self.buf_id, self.usable_size))
+                    .flatten();
+                let (pin, range_guard, guest_allocation) =
+                    cpu_backing.into_retired_parts(None, false);
+                reaper.retire_or_drain_on_resource_drop(
+                    host,
+                    crate::resource::RetiredBuffer {
+                        buf_id: self.buf_id,
+                        estimated_bytes: self.usable_size,
+                        host_bda_range,
+                        pin,
+                        range_guard,
+                        guest_allocation,
+                        tickets: Vec::new(),
+                        retire_epoch: 0,
+                    },
+                );
+            }
+        }
+    }
+}
+
+/// Retire Xbox slot-148 inline upload blocks after removing them from `buffer_addrs`.
+///
+/// Removes every block from `buffer_addrs` first (bumping `mutation_gen` and notifying shadow
+/// eviction), fails closed on `wait_refused`, issues a `SeqCst` fence pairing with
+/// `Recording::ensure_recording_epoch`, and routes each block through `deferred_reaper` when a
+/// timeline-backed [`crate::resource::DeferredBufferReaper`] is attached (falling back to
+/// `destroy_after_quiesce` only for standalone / detached command lists).
+pub(crate) fn retire_inline_upload_blocks(
+    host: &dyn HostGpu,
+    buffer_addrs: &super::BufferAddressRegistry,
+    deferred_reaper: Option<&crate::resource::DeferredBufferReaper>,
+    blocks: Vec<InlineUploadBlock>,
+    wait_refused: bool,
+) {
+    if blocks.is_empty() {
+        return;
+    }
+    for block in &blocks {
+        buffer_addrs.remove_by_id(block.buf_id);
+    }
+    if wait_refused {
+        for block in blocks {
+            block.leak_on_quiesce_failure();
+        }
+        return;
+    }
+    // Pair with `Recording::ensure_recording_epoch`'s `SeqCst` fence so any concurrent recorder
+    // that already resolved a block from `buffer_addrs` has already pinned
+    // `recording_epoch <= current_epoch`.
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    if let Some(reaper) = deferred_reaper.filter(|r| r.has_timeline()) {
+        for block in blocks {
+            block.retire_via_reaper(host, reaper);
+        }
+    } else {
+        for block in blocks {
+            block.destroy_after_quiesce(host);
         }
     }
 }

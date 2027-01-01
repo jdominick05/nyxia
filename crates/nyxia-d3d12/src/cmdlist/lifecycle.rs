@@ -673,6 +673,8 @@ pub(super) unsafe fn cmd_reset_inner(
         crate::trace::trace_cmdlist_lifecycle_error("Reset", "null_this");
         return E_INVALIDARG;
     };
+    let deferred_reaper = obj.state.deferred_buffer_reaper();
+    let has_timeline_reaper = deferred_reaper.as_ref().is_some_and(|r| r.has_timeline());
     let (needs_retire_wait, was_submitted_without_tickets, tickets_to_wait) = {
         let rec = obj
             .state
@@ -683,12 +685,14 @@ pub(super) unsafe fn cmd_reset_inner(
         let has_scratch = !rec.scratch_buffers.is_empty();
         let has_inline = !rec.inline_upload_blocks.is_empty();
         let has_rt_ts = !rec.recorded_rt_timestamps.is_empty();
+        let submitted_without_tickets =
+            !is_deferred && rec.submitted_since_reset && rec.scratch_retire_tickets.is_empty();
+        let inline_needs_wait = has_inline && (!has_timeline_reaper || submitted_without_tickets);
         let tickets = if is_deferred {
             Vec::new()
-        } else if has_inline {
-            // Inline upload blocks own host-imported or CPU-backed buffers that cannot be pushed
-            // onto `ScratchBufferReaper`'s `Vec<BufferId>`, so confirm completion on all recorded
-            // queue timeline tickets before tearing them down.
+        } else if has_inline && !has_timeline_reaper {
+            // Without a timeline-backed `DeferredBufferReaper`, inline upload blocks must wait on
+            // all recorded queue timeline tickets before `destroy_after_quiesce`.
             rec.scratch_retire_tickets.clone()
         } else if has_scratch && rec.scratch_retire_tickets.len() > 1 {
             rec.scratch_retire_tickets[..rec.scratch_retire_tickets.len() - 1].to_vec()
@@ -696,8 +700,8 @@ pub(super) unsafe fn cmd_reset_inner(
             Vec::new()
         };
         (
-            !is_deferred && (has_scratch || has_inline || has_rt_ts),
-            !is_deferred && rec.submitted_since_reset && rec.scratch_retire_tickets.is_empty(),
+            !is_deferred && (has_scratch || inline_needs_wait || has_rt_ts),
+            submitted_without_tickets,
             tickets,
         )
     };
@@ -761,11 +765,12 @@ pub(super) unsafe fn cmd_reset_inner(
             && ((rec.submitted_since_reset
                 && rec.scratch_retire_tickets.is_empty()
                 && !waited_idle)
-                || rec.scratch_retire_tickets.iter().any(|(r, t)| {
-                    !waited_tickets
-                        .iter()
-                        .any(|(wr, wt)| Arc::ptr_eq(r, wr) && *wt >= *t)
-                }));
+                || (!has_timeline_reaper
+                    && rec.scratch_retire_tickets.iter().any(|(r, t)| {
+                        !waited_tickets
+                            .iter()
+                            .any(|(wr, wt)| Arc::ptr_eq(r, wr) && *wt >= *t)
+                    })));
         let has_unwaited_rt_ts = !rec.recorded_rt_timestamps.is_empty()
             && rec.submitted_since_reset
             && rec.scratch_retire_tickets.is_empty()
@@ -922,14 +927,13 @@ pub(super) unsafe fn cmd_reset_inner(
         // so every drained slot is guaranteed safe to release back into the ring.
         collector.release_unsubmitted_slots(&unsubmitted_rt_ts);
     }
-    for block in drained_inline {
-        obj.state.buffer_addrs.remove_by_id(block.buf_id);
-        if wait_refused {
-            block.leak_on_quiesce_failure();
-        } else {
-            block.destroy_after_quiesce(&*obj.state.host);
-        }
-    }
+    super::retire_inline_upload_blocks(
+        &*obj.state.host,
+        &obj.state.buffer_addrs,
+        deferred_reaper.as_deref(),
+        drained_inline,
+        wait_refused,
+    );
     if !wait_refused && !drained.is_empty() {
         let mut retire_tickets = retire_tickets;
         if let Some((last_reaper, last_ticket)) = retire_tickets.pop() {
