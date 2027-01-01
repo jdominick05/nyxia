@@ -927,7 +927,9 @@ fn guest_va_sync_large_demotes_cold_while_small_stays_hot_and_force_full_bypasse
         (1 + MAX_COLD_GUEST_VA_SYNC_SCANS_PER_SUBMIT) as u64
     );
 
-    // Mutate small buffer: flushes immediately on the very next submit.
+    // Mutate small buffer: flushes immediately on the very next submit (advance frame so the
+    // cold round-robin budget resets for this submit).
+    tracker.advance_test_frame();
     state.lock().unwrap().map_calls.clear();
     small_mem[0] = 0x99;
     let skipped_with_small_dirty = tracker.flush_all_mapped_skipped_clean().unwrap();
@@ -954,11 +956,12 @@ fn guest_va_sync_large_demotes_cold_while_small_stays_hot_and_force_full_bypasse
         0
     );
 
-    // Mutate the last large cold buffer: caught on its RR turn, resetting streak to 0.
+    // Mutate the last large cold buffer: caught on its RR turn across frames, resetting streak to 0.
     large_mems[large_count - 1][0] = 0xAB;
     let mut saw_last = false;
     let max_turns = large_count.div_ceil(MAX_COLD_GUEST_VA_SYNC_SCANS_PER_SUBMIT) + 1;
     for _ in 0..max_turns {
+        tracker.advance_test_frame();
         state.lock().unwrap().map_calls.clear();
         tracker.flush_all_mapped().unwrap();
         if state
@@ -1005,6 +1008,7 @@ fn guest_va_sync_large_demotes_cold_while_small_stays_hot_and_force_full_bypasse
         0
     );
     for _ in 0..(GUEST_VA_SYNC_COLD_STREAK_THRESHOLD + 2) {
+        tracker.advance_test_frame();
         let skipped = tracker.flush_all_mapped_skipped_clean().unwrap();
         assert_eq!(
             skipped,
@@ -2894,4 +2898,208 @@ fn bench_buffer_flush_before_vs_after() {
     drop(gvs_res);
     drop(small_res);
     assert_eq!(gvs_mems.len(), GVS_COUNT);
+}
+
+#[test]
+fn diff_blocks_single_pass_boundary_offsets_and_prev_update_from_staged_bytes() {
+    // All-clean multi-block input with partial tail returns empty spans/staging with zero cap.
+    let size = UPLOAD_DIFF_CHUNK_BYTES * 2 + 137;
+    let mut prev: Vec<u8> = (0..size)
+        .map(|i| (i.wrapping_mul(31) ^ 0x5A) as u8)
+        .collect();
+    let (clean_spans, clean_staging) = unsafe { diff_blocks_single_pass(prev.as_ptr(), &prev) };
+    assert!(clean_spans.is_empty());
+    assert!(clean_staging.is_empty());
+    assert_eq!(clean_spans.capacity(), 0);
+    assert_eq!(clean_staging.capacity(), 0);
+
+    // Single-byte mutations at exact block boundaries and partial tail byte.
+    for (mut_off, expected_span) in [
+        (0usize, 0..4096),
+        (4095usize, 0..4096),
+        (4096usize, 4096..8192),
+        (size - 1, 8192..size),
+    ] {
+        let mut cur = prev.clone();
+        cur[mut_off] ^= 0xFF;
+        let (spans, staging) = unsafe { diff_blocks_single_pass(cur.as_ptr(), &prev) };
+        assert_eq!(spans, vec![expected_span.clone()], "offset={mut_off}");
+        assert_eq!(
+            staging.as_slice(),
+            &cur[expected_span.clone()],
+            "offset={mut_off}"
+        );
+        // Updating prev strictly from staged bytes makes a subsequent compare clean.
+        let mut updated = prev.clone();
+        apply_packed_spans(&mut updated, &spans, &staging);
+        assert_eq!(updated, cur, "offset={mut_off}");
+        let (recheck_spans, recheck_staging) =
+            unsafe { diff_blocks_single_pass(cur.as_ptr(), &updated) };
+        assert!(recheck_spans.is_empty(), "offset={mut_off}");
+        assert!(recheck_staging.is_empty(), "offset={mut_off}");
+    }
+    prev[0] ^= 0x01;
+    let (spans, staging) = unsafe { diff_blocks_single_pass(prev.as_ptr(), &prev) };
+    assert!(spans.is_empty() && staging.is_empty());
+}
+
+#[test]
+fn hot_buffers_parallel_prepare_matches_sequential_parity() {
+    const BUF_COUNT: usize = 6;
+    const BUF_SIZE: usize = 64 * 1024;
+    assert!(BUF_COUNT >= super::upload::PARALLEL_BUFFER_PREPARE_MIN_COUNT);
+    assert!((BUF_COUNT * BUF_SIZE) as u64 >= super::upload::PARALLEL_BUFFER_PREPARE_MIN_BYTES);
+
+    let run_scenario = |worker_override: usize| {
+        let state = Arc::new(Mutex::new(RecordingState::default()));
+        let host = RecordingHost::with_shared_state(Arc::clone(&state));
+        let tracker = UploadTracker::default();
+        tracker.set_parallel_prepare_worker_override(worker_override);
+
+        let mut mems: Vec<Vec<u8>> = (0..BUF_COUNT)
+            .map(|b| {
+                (0..BUF_SIZE)
+                    .map(|i| ((b * 17 + i * 3) & 0xFF) as u8)
+                    .collect()
+            })
+            .collect();
+        let mut resources = Vec::with_capacity(BUF_COUNT);
+        let mut ids = Vec::with_capacity(BUF_COUNT);
+        for mem in &mems {
+            let readable = Arc::new(AtomicBool::new(true));
+            let query = make_guest_va_sync_query(mem.as_ptr() as usize, BUF_SIZE, readable);
+            let sync =
+                GuestVaSync::with_initial(mem.as_ptr() as usize, BUF_SIZE, query, mem.clone());
+            let (res, buf_id) = make_guest_va_sync_buffer(
+                Arc::clone(&host) as Arc<dyn HostGpu>,
+                &tracker,
+                mem.as_ptr() as u64,
+                BUF_SIZE,
+                sync,
+            );
+            {
+                let mut mapped = host.inner.map_buffer(buf_id, 0, BUF_SIZE as u64).unwrap();
+                mapped.write(0, mem).unwrap();
+                host.inner.unmap_buffer(mapped);
+            }
+            resources.push(res);
+            ids.push(buf_id);
+        }
+
+        // Round 1: all clean.
+        let clean_skipped = tracker.flush_all_mapped_skipped_clean().unwrap();
+        assert_eq!(clean_skipped, BUF_COUNT as u64);
+
+        // Round 2: mix of clean + single-span dirty + multi-span dirty buffers.
+        mems[1][4095] ^= 0x5A;
+        mems[3][0] ^= 0xA5;
+        mems[3][16 * 1024 + 7] ^= 0x33;
+        mems[5][BUF_SIZE - 1] ^= 0x77;
+        let mixed_skipped = tracker.flush_all_mapped_skipped_clean().unwrap();
+        assert_eq!(mixed_skipped, (BUF_COUNT - 3) as u64);
+
+        let host_bytes: Vec<Vec<u8>> = ids
+            .iter()
+            .map(|&id| read_host_bytes(&host, id, 0, BUF_SIZE))
+            .collect();
+        let spawned = tracker.prepare_pool_worker_count();
+        let total_hot_visited = tracker.total_walk_stats().hot_buffers_visited;
+        drop(resources);
+        (host_bytes, mixed_skipped, total_hot_visited, spawned)
+    };
+
+    let (seq_bytes, seq_skipped, seq_visited, seq_spawned) = run_scenario(1);
+    let (par_bytes, par_skipped, par_visited, par_spawned) = run_scenario(4);
+    assert_eq!(seq_spawned, 0, "worker_override=1 must remain sequential");
+    assert!(par_spawned >= 1, "worker_override=4 must spawn workers");
+    assert_eq!(par_skipped, seq_skipped);
+    assert_eq!(par_visited, seq_visited);
+    assert_eq!(par_bytes, seq_bytes);
+}
+
+#[test]
+fn clean_texture_prepare_is_not_folded_into_upload_scan_ms() {
+    use super::xbox_texture::compute_xbox_texture_layout;
+    use crate::types::{
+        D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        D3D12_TEXTURE_LAYOUT_XBOX_LINEAR, DXGI_FORMAT_R8G8B8A8_UNORM,
+    };
+
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let tracker = UploadTracker::with_host_and_dirty_page_tracker(&host, None);
+    let rd = D3D12_RESOURCE_DESC {
+        dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        alignment: 0,
+        width: 256,
+        height: 256,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        sample_desc: DXGI_SAMPLE_DESC {
+            count: 1,
+            quality: 0,
+        },
+        layout: D3D12_TEXTURE_LAYOUT_XBOX_LINEAR,
+        flags: 0,
+    };
+    let layout = compute_xbox_texture_layout(&rd).expect("linear layout");
+    let guest = vec![0x42u8; layout.total_size];
+    let tex_id = host
+        .create_texture(
+            &TextureDesc::texture_2d(
+                256,
+                256,
+                Format::R8G8B8A8Unorm,
+                TextureUsage {
+                    sampled: true,
+                    copy_dest: true,
+                    ..TextureUsage::NONE
+                },
+            )
+            .starting_in(GpuResourceState::ShaderResource),
+        )
+        .unwrap();
+    let query = make_guest_va_sync_query(
+        guest.as_ptr() as usize,
+        guest.len(),
+        Arc::new(AtomicBool::new(true)),
+    );
+    let backing = Arc::new(XboxTextureGuestBacking::new_with_reaper(
+        guest.as_ptr() as usize,
+        layout,
+        query,
+        rd.format,
+        Format::R8G8B8A8Unorm,
+        tex_id,
+        GpuResourceState::ShaderResource,
+        Arc::clone(tracker.staging_reaper()),
+    ));
+    let _ = backing.upload_initial_or_mark_pending(&host, false, true);
+    let res = new_resource_with_xbox_texture_backing(
+        Arc::clone(&host),
+        ResourceHandle::Texture {
+            id: tex_id,
+            format: Format::R8G8B8A8Unorm,
+        },
+        rd,
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Device,
+        guest.as_ptr() as u64,
+        &tracker,
+        backing,
+        Box::new(|| {}),
+    );
+    let mut ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(res.state.inner.map(0, &mut ptr), S_OK);
+    // First flush seeds baseline; second flush runs texture prepare with zero dirty outputs.
+    tracker.flush_all_mapped().unwrap();
+    let skipped = tracker.flush_all_mapped_skipped_clean().unwrap();
+    assert_eq!(skipped, 1);
+    let (clean_scan_us, _texture_prepare_us, _stage_us, _buf_sync_us) = tracker.last_subphase_us();
+    assert_eq!(
+        clean_scan_us, 0,
+        "clean texture-prepare wall time must not be folded into clean_scan_us / upload_scan_ms"
+    );
+    drop(res);
 }

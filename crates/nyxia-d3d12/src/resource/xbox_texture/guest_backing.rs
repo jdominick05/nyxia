@@ -125,6 +125,10 @@ pub(in super::super) struct XboxTextureUploadState {
     /// Per subresource, the hash of the guest bytes last uploaded. Only for a tiled texture that
     /// keeps no baseline; empty otherwise.
     uploaded_hashes: Vec<arriving::SentContent>,
+    /// Per subresource, the committed guest byte length observed on the last scan of a never-sent
+    /// pending tiled subresource, so `PendingCold` can skip unchanged levels and rely on
+    /// `WatchList`.
+    pending_scanned_len: Vec<Option<usize>>,
 }
 
 impl Default for XboxTextureUploadState {
@@ -135,6 +139,7 @@ impl Default for XboxTextureUploadState {
             raw_tiled_baseline: None,
             pending_unpopulated: Vec::new(),
             uploaded_hashes: Vec::new(),
+            pending_scanned_len: Vec::new(),
         }
     }
 }
@@ -2215,23 +2220,26 @@ impl XboxTextureGuestBacking {
         // either precedes this read (and is observed below) or follows it (and re-arms the flag).
         self.dstorage_dirty.store(false, Ordering::Release);
         let guest_bytes = pinned.as_guest_bytes();
+        let watched_cold = self.clean_submit_streak() >= LINEAR_COLD_STREAK_THRESHOLD
+            && self.is_watched_and_referred();
         let mut newly_populated: Vec<usize> = {
-            let st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
             if self.destroyed.load(Ordering::Acquire) || st.pending_unpopulated.is_empty() {
                 self.has_pending.store(false, Ordering::Release);
                 drop(pinned);
                 return Ok(None);
             }
             let _cost = crate::frame_cost::scope(crate::frame_cost::Category::TexturePinScan);
-            st.pending_unpopulated
+            let pending = std::mem::take(&mut st.pending_unpopulated);
+            let found = pending
                 .iter()
                 .copied()
                 .filter(|&idx| {
-                    idx < self.layout.subresources.len()
-                        && self.waits_for_bytes(&st, idx, &guest_bytes)
-                        && self.subresource_has_nonzero_guest(&guest_bytes, idx)
+                    self.should_scan_pending_level(&mut st, idx, &guest_bytes, watched_cold)
                 })
-                .collect()
+                .collect();
+            st.pending_unpopulated = pending;
+            found
         };
         if newly_populated.is_empty() {
             drop(pinned);
@@ -2631,23 +2639,26 @@ impl XboxTextureGuestBacking {
             return Ok(0);
         };
         let guest_bytes = pinned.as_guest_bytes();
+        let watched_cold = self.clean_submit_streak() >= LINEAR_COLD_STREAK_THRESHOLD
+            && self.is_watched_and_referred();
         let mut newly_populated: Vec<usize> = {
-            let st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
             if self.destroyed.load(Ordering::Acquire) || st.pending_unpopulated.is_empty() {
                 self.has_pending.store(false, Ordering::Release);
                 drop(pinned);
                 return Ok(0);
             }
             let _cost = crate::frame_cost::scope(crate::frame_cost::Category::TexturePinScan);
-            st.pending_unpopulated
+            let pending = std::mem::take(&mut st.pending_unpopulated);
+            let found = pending
                 .iter()
                 .copied()
                 .filter(|&idx| {
-                    idx < self.layout.subresources.len()
-                        && self.waits_for_bytes(&st, idx, &guest_bytes)
-                        && self.subresource_has_nonzero_guest(&guest_bytes, idx)
+                    self.should_scan_pending_level(&mut st, idx, &guest_bytes, watched_cold)
                 })
-                .collect()
+                .collect();
+            st.pending_unpopulated = pending;
+            found
         };
         if newly_populated.is_empty() {
             drop(pinned);

@@ -1683,122 +1683,6 @@ fn emit_pipeline_cache_zero_hit_warning(
     }
 }
 
-struct OsWatchedBufferMemory {
-    memory: Arc<dyn nyxia_os::HostMemory>,
-    page_watch: Arc<dyn nyxia_os::PageWatch>,
-    region: Option<nyxia_os::VirtualRegion>,
-    handle: Option<nyxia_os::WatchHandle>,
-}
-
-impl nyxia_d3d12::exports::WatchedBufferMemory for OsWatchedBufferMemory {
-    fn base_addr(&self) -> usize {
-        self.region
-            .as_ref()
-            .map_or(0, nyxia_os::VirtualRegion::base)
-    }
-
-    fn capacity(&self) -> usize {
-        self.region
-            .as_ref()
-            .map_or(0, nyxia_os::VirtualRegion::size)
-    }
-
-    fn page_size(&self) -> usize {
-        self.memory.page_size()
-    }
-
-    fn poll_dirty_pages(&self, reset: bool) -> nyxia_d3d12::exports::DirtyPagePoll {
-        let Some(handle) = self.handle.as_ref() else {
-            return nyxia_d3d12::exports::DirtyPagePoll::Overflow;
-        };
-        match self.page_watch.poll_dirty_pages(handle, reset) {
-            Ok(pages) => nyxia_d3d12::exports::DirtyPagePoll::Pages(pages),
-            Err(_) => nyxia_d3d12::exports::DirtyPagePoll::Overflow,
-        }
-    }
-
-    fn reset_dirty_pages(&self) {
-        if let Some(handle) = self.handle.as_ref() {
-            let _ = self.page_watch.reset_dirty_pages(handle);
-        }
-    }
-}
-
-impl Drop for OsWatchedBufferMemory {
-    fn drop(&mut self) {
-        if let Some(handle) = self.handle.take() {
-            let _ = self.page_watch.unregister_watch(handle);
-        }
-        if let Some(region) = self.region.take() {
-            let _ = self.memory.free(region);
-        }
-    }
-}
-
-pub(super) struct OsDirtyPageTracker {
-    memory: Arc<dyn nyxia_os::HostMemory>,
-    page_watch: Arc<dyn nyxia_os::PageWatch>,
-}
-
-impl OsDirtyPageTracker {
-    pub(super) fn default_platform() -> Arc<Self> {
-        Arc::new(Self {
-            memory: Arc::from(nyxia_os::default_memory()),
-            page_watch: Arc::from(nyxia_os::default_page_watch()),
-        })
-    }
-}
-
-impl nyxia_d3d12::exports::DirtyPageTracker for OsDirtyPageTracker {
-    fn allocate_watched(
-        &self,
-        min_size: usize,
-    ) -> Option<Box<dyn nyxia_d3d12::exports::WatchedBufferMemory>> {
-        if min_size == 0 {
-            return None;
-        }
-        let gran = self
-            .memory
-            .allocation_granularity()
-            .max(nyxia_os::ALLOCATION_GRANULARITY);
-        let rem = min_size % gran;
-        let alloc_size = if rem == 0 {
-            min_size
-        } else {
-            min_size.checked_add(gran - rem)?
-        };
-        let region = self.memory.reserve_watched(alloc_size, 0).ok()?;
-        if self
-            .memory
-            .commit(
-                &region,
-                0,
-                alloc_size,
-                nyxia_os::MemoryProtection::ReadWrite,
-            )
-            .is_err()
-        {
-            let _ = self.memory.free(region);
-            return None;
-        }
-        let Ok(handle) = self.page_watch.register_watch(&region, None) else {
-            let _ = self.memory.free(region);
-            return None;
-        };
-        if self.page_watch.reset_dirty_pages(&handle).is_err() {
-            let _ = self.page_watch.unregister_watch(handle);
-            let _ = self.memory.free(region);
-            return None;
-        }
-        Some(Box::new(OsWatchedBufferMemory {
-            memory: Arc::clone(&self.memory),
-            page_watch: Arc::clone(&self.page_watch),
-            region: Some(region),
-            handle: Some(handle),
-        }))
-    }
-}
-
 pub(super) fn build_boot_d3d12_context(
     host: Arc<dyn HostGpu>,
     frame_sink: Arc<FrameSink>,
@@ -1806,7 +1690,6 @@ pub(super) fn build_boot_d3d12_context(
     kernel: &Arc<KernelContext>,
 ) -> Arc<D3D12RuntimeContext> {
     crate::runtime::build_d3d12_runtime_context(host, frame_sink, event_signaler, kernel)
-        .with_dirty_page_tracker(OsDirtyPageTracker::default_platform())
 }
 
 fn build_runtime_with_session_host(

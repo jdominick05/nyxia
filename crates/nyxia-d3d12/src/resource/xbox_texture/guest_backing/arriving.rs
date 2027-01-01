@@ -206,6 +206,55 @@ impl XboxTextureGuestBacking {
         }
     }
 
+    /// Return `true` when this backing is registered on the rate-limited `WatchList` and referred
+    /// to by a descriptor, so late CPU writes to never-sent pending levels are discovered in turn.
+    ///
+    /// Invariant: every production `leave_watch` caller sets `unreferred`, `ever_mapped`, or
+    /// `destroyed` before leaving the watch list.
+    #[inline]
+    pub(super) fn is_watched_and_referred(&self) -> bool {
+        self.watch.get().is_some()
+            && !self.unreferred.load(Ordering::Acquire)
+            && !self.destroyed.load(Ordering::Acquire)
+            && !self.ever_mapped.load(Ordering::Acquire)
+    }
+
+    /// Check whether pending subresource `idx` should be uploaded now.
+    ///
+    /// Already-sent partial levels only re-scan when more bytes are committed (`waits_for_bytes`).
+    /// Never-sent levels in `PendingCold` whose committed byte length is unchanged since the last
+    /// scan skip `subresource_has_nonzero_guest` when registered on `WatchList` (which discovers
+    /// late CPU writes at its bounded rate). Callers must have already handled `dstorage_dirty`.
+    pub(super) fn should_scan_pending_level(
+        &self,
+        st: &mut XboxTextureUploadState,
+        idx: usize,
+        guest_bytes: &GuestBytes<'_>,
+        watched_cold: bool,
+    ) -> bool {
+        if idx >= self.layout.subresources.len() {
+            return false;
+        }
+        if st.uploaded_hashes.get(idx).copied().flatten().is_some() {
+            return self.waits_for_bytes(st, idx, guest_bytes)
+                && self.subresource_has_nonzero_guest(guest_bytes, idx);
+        }
+        let cur_len = self.committed_len_in_level(guest_bytes, idx);
+        if watched_cold
+            && cur_len.is_some()
+            && st.pending_scanned_len.get(idx).copied().flatten() == cur_len
+        {
+            return false;
+        }
+        if let Some(len) = cur_len {
+            if st.pending_scanned_len.len() <= idx {
+                st.pending_scanned_len.resize(idx + 1, None);
+            }
+            st.pending_scanned_len[idx] = Some(len);
+        }
+        self.subresource_has_nonzero_guest(guest_bytes, idx)
+    }
+
     /// Something of the texture was just sent, or it is referred to again: its turn should come
     /// soon.
     pub(crate) fn note_send(&self) {
@@ -320,6 +369,9 @@ impl XboxTextureGuestBacking {
                     completed.count(&range);
                 }
                 st.pending_unpopulated.retain(|&other| other != level);
+                if let Some(slot) = st.pending_scanned_len.get_mut(level) {
+                    *slot = None;
+                }
             }
         }
         again.add_to(&SENT_AGAIN);
@@ -419,8 +471,21 @@ impl XboxTextureGuestBacking {
         let mut hashes = Hashes::for_a_turn();
         for level in 0..self.layout.subresources.len() {
             let sent = st.uploaded_hashes.get(level).copied().flatten();
-            // A waiting level that was not sent is the waiting list's business.
+            // A waiting level that was never sent is checked on the hot pending path while hot;
+            // once in `PendingCold`, the WatchList discovers late CPU writes at its bounded byte
+            // rate so `PendingCold` can skip unchanged committed lengths.
             if sent.is_none() && st.pending_unpopulated.contains(&level) {
+                if self.clean_submit_streak() < super::LINEAR_COLD_STREAK_THRESHOLD {
+                    continue;
+                }
+                let charged = self
+                    .committed_len_in_level(&guest_bytes, level)
+                    .unwrap_or(0) as u64;
+                let nonzero = self.subresource_has_nonzero_guest(&guest_bytes, level);
+                hashes.bytes = hashes.bytes.saturating_add(charged);
+                if nonzero {
+                    return Some((hashes.bytes, true));
+                }
                 continue;
             }
             if !self.given_back(&st, level, &guest_bytes)

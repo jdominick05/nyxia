@@ -684,6 +684,12 @@ impl D3D12RuntimeContext {
         })
     }
 
+    /// Return the installed OS dirty-page tracker, if any.
+    #[must_use]
+    pub fn dirty_page_tracker(&self) -> Option<Arc<dyn DirtyPageTracker>> {
+        self.dirty_page_tracker.clone()
+    }
+
     /// Return a new context sharing this context's host, frame sink, event signaler,
     /// virtual-allocation query, resource allocator, memory pinner, dirty-page tracker, Xbox VM
     /// mapper, and backing-alias resolver with `shader_cache` installed. Call before `enter()`.

@@ -19,7 +19,6 @@ mod xbox_texture;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::mem::MaybeUninit;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering, compiler_fence};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
@@ -859,6 +858,152 @@ impl ResourceInner {
         self.flush_upload_detailed_inner(true)
     }
 
+    /// Perform pure-CPU diff/snapshot preparation for a `GuestVaSync` upload buffer without
+    /// invoking any `HostGpu` method.
+    ///
+    /// Other buffer shapes (`Watched` OS dirty-page polling, small/large heap shadows, non-Upload,
+    /// imported) return [`PreparedBufferUpload::FallbackSequential`] or [`PreparedBufferUpload::NoOp`]
+    /// so they stay on the submitting thread without holding `self.shadow` across threads.
+    pub(super) fn prepare_buffer_upload_for_tracker(&self) -> PreparedBufferUpload {
+        let buf_id = match self.handle {
+            ResourceHandle::Buffer(buf_id) => buf_id,
+            ResourceHandle::Texture { .. } => return PreparedBufferUpload::FallbackSequential,
+        };
+        if self.memory_class != MemoryClass::Upload || self.is_imported() {
+            return PreparedBufferUpload::NoOp;
+        }
+        let Some(sync) = self.guest_va_sync.as_ref() else {
+            return PreparedBufferUpload::FallbackSequential;
+        };
+        if sync.size == 0
+            || !is_committed_readable_guest_range(&sync.query, sync.addr as u64, sync.size as u64)
+        {
+            return PreparedBufferUpload::NoOp;
+        }
+        let transient_pin = if !sync.has_lifetime_pin()
+            && let Some(pinner) = sync.transient_pinner.as_ref()
+        {
+            let Some(pin) = pinner.pin_readable(sync.addr, sync.size) else {
+                return PreparedBufferUpload::NoOp;
+            };
+            if !is_committed_readable_guest_range(&sync.query, sync.addr as u64, sync.size as u64) {
+                drop(pin);
+                return PreparedBufferUpload::NoOp;
+            }
+            Some(pin)
+        } else {
+            None
+        };
+        let force_full = self.force_full_flush.load(Ordering::Relaxed);
+        let guard = sync.last_flushed.lock().unwrap_or_else(|p| p.into_inner());
+        let generation = sync.generation();
+        if !force_full
+            && let Some(prev) = guard.as_ref()
+            && prev.len() == sync.size
+        {
+            let (spans, staging) = {
+                // SAFETY: `is_committed_readable_guest_range` verified readability and either
+                // `sync._pin` or `transient_pin` guards the range for the duration of the scan.
+                unsafe { diff_blocks_single_pass(sync.addr as *const u8, prev.as_slice()) }
+            };
+            drop(transient_pin);
+            if spans.is_empty() {
+                let _ = sync.record_clean_scan();
+                drop(guard);
+                return PreparedBufferUpload::SkippedClean;
+            }
+            drop(guard);
+            return PreparedBufferUpload::GuestVaSync {
+                buf_id,
+                generation,
+                spans: Some(spans),
+                staging,
+            };
+        }
+        // SAFETY: `is_committed_readable_guest_range` verified readability and either `sync._pin`
+        // or `transient_pin` guards the range for the duration of the snapshot copy.
+        let staging = unsafe { copy_snapshot_once(sync.addr as *const u8, sync.size) };
+        drop(transient_pin);
+        drop(guard);
+        PreparedBufferUpload::GuestVaSync {
+            buf_id,
+            generation,
+            spans: None,
+            staging,
+        }
+    }
+
+    /// Commit a [`PreparedBufferUpload`] produced by [`Self::prepare_buffer_upload_for_tracker`]
+    /// on the submitting thread.
+    ///
+    /// Falls back to [`Self::flush_upload_detailed_for_tracker`] if a concurrent `Unmap` or flush
+    /// bumped `sync.generation` between preparation and commit.
+    pub(super) fn apply_prepared_buffer_upload(
+        &self,
+        prepared: PreparedBufferUpload,
+    ) -> GpuResult<UploadFlushOutcome> {
+        match prepared {
+            PreparedBufferUpload::NoOp => Ok(UploadFlushOutcome::default()),
+            PreparedBufferUpload::SkippedClean => Ok(UploadFlushOutcome::skipped_clean()),
+            PreparedBufferUpload::FallbackSequential => self.flush_upload_detailed_for_tracker(),
+            PreparedBufferUpload::GuestVaSync {
+                buf_id,
+                generation,
+                spans,
+                staging,
+            } => {
+                let Some(sync) = self.guest_va_sync.as_ref() else {
+                    return self.flush_upload_detailed_for_tracker();
+                };
+                let mut guard = sync.last_flushed.lock().unwrap_or_else(|p| p.into_inner());
+                if sync.generation() != generation {
+                    drop(guard);
+                    return self.flush_upload_detailed_for_tracker();
+                }
+                match spans {
+                    Some(spans) => {
+                        let Some(prev) = guard.as_mut().filter(|p| p.len() == sync.size) else {
+                            drop(guard);
+                            return self.flush_upload_detailed_for_tracker();
+                        };
+                        let _ = sync.record_dirty_upload();
+                        let total_written = self.flush_packed_spans(buf_id, &spans, &staging)?;
+                        apply_packed_spans(prev, &spans, &staging);
+                        sync.bump_generation();
+                        drop(guard);
+                        Ok(UploadFlushOutcome {
+                            buffers: 1,
+                            shadow_bytes: 0,
+                            guest_va_sync_bytes: total_written,
+                            skipped_clean: 0,
+                        })
+                    }
+                    None => {
+                        let bytes = self.flush_slice(buf_id, 0, &staging)?;
+                        let new_len = staging.len() as u64;
+                        let old_len = guard.replace(staging).map_or(0, |prev| prev.len() as u64);
+                        sync.bump_generation();
+                        if new_len > old_len {
+                            crate::trace::resource_memory_profile()
+                                .record_buffer_cpu_shadow_alloc(new_len - old_len);
+                        } else if old_len > new_len {
+                            crate::trace::resource_memory_profile()
+                                .record_buffer_cpu_shadow_free(old_len - new_len);
+                        }
+                        let _ = sync.record_dirty_upload();
+                        drop(guard);
+                        Ok(UploadFlushOutcome {
+                            buffers: 1,
+                            shadow_bytes: 0,
+                            guest_va_sync_bytes: bytes,
+                            skipped_clean: 0,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
     fn flush_upload_detailed_inner(&self, from_tracker: bool) -> GpuResult<UploadFlushOutcome> {
         let buf_id = match self.handle {
             ResourceHandle::Buffer(buf_id) => buf_id,
@@ -939,6 +1084,7 @@ impl ResourceInner {
                         // (TOCTOU-safe against concurrent guest CPU writes and never hides failed
                         // flushes).
                         apply_packed_spans(prev, &spans, &staging);
+                        sync.bump_generation();
                         drop(guard);
                         if !from_tracker && prev_streak >= GUEST_VA_SYNC_COLD_STREAK_THRESHOLD {
                             self.notify_tracker_reclassify();
@@ -972,6 +1118,7 @@ impl ResourceInner {
             let bytes = self.flush_slice(buf_id, 0, &staging)?;
             let new_len = staging.len() as u64;
             let old_len = guard.replace(staging).map_or(0, |prev| prev.len() as u64);
+            sync.bump_generation();
             if new_len > old_len {
                 crate::trace::resource_memory_profile()
                     .record_buffer_cpu_shadow_alloc(new_len - old_len);
@@ -1924,9 +2071,74 @@ fn unregister_trace_rtv_resource(host: &Arc<dyn HostGpu>, tex_id: TextureId) {
 /// Block size used for single-pass diffing of `GuestVaSync` and small heap shadow buffers.
 const UPLOAD_DIFF_CHUNK_BYTES: usize = 4096;
 
-/// Cache-line-aligned 4 KiB scratch block for single-pass diffing.
-#[repr(align(64))]
-struct DiffBlockBuf(MaybeUninit<[u8; UPLOAD_DIFF_CHUNK_BYTES]>);
+/// Result of pure-CPU upload buffer preparation executed off-thread without touching `HostGpu`.
+pub(super) enum PreparedBufferUpload {
+    /// No upload needed (not Upload, imported, unreadable, or zero-sized).
+    NoOp,
+    /// Verified clean with no bytes modified since the last flush.
+    SkippedClean,
+    /// `GuestVaSync` dirty spans (`Some`) or full snapshot (`None`) ready to write on submit.
+    GuestVaSync {
+        buf_id: BufferId,
+        generation: u64,
+        spans: Option<Vec<Range<usize>>>,
+        staging: Vec<u8>,
+    },
+    /// Handled on the submitting thread (e.g. `Watched` shadow, heap shadow, or non-buffer).
+    FallbackSequential,
+}
+
+/// Return `true` when the `prev.len()` bytes starting at `src` differ from `prev`.
+///
+/// Compares raw memory in unaligned `u64` chunks (4x unrolled) plus trailing bytes without forming
+/// a `&[u8]` reference over concurrently mutable guest memory.
+///
+/// # Safety
+/// `[src .. src + prev.len())` must be committed, CPU-readable memory for the duration of this
+/// call.
+#[inline]
+unsafe fn block_differs_raw(src: *const u8, prev: &[u8]) -> bool {
+    let len = prev.len();
+    let prev_ptr = prev.as_ptr();
+    let mut i = 0usize;
+    while i + 32 <= len {
+        // SAFETY: Caller guarantees `[src .. src + len)` is readable and `i + 32 <= len`.
+        let diff = unsafe {
+            let s0 = src.add(i).cast::<u64>().read_unaligned();
+            let p0 = prev_ptr.add(i).cast::<u64>().read_unaligned();
+            let s1 = src.add(i + 8).cast::<u64>().read_unaligned();
+            let p1 = prev_ptr.add(i + 8).cast::<u64>().read_unaligned();
+            let s2 = src.add(i + 16).cast::<u64>().read_unaligned();
+            let p2 = prev_ptr.add(i + 16).cast::<u64>().read_unaligned();
+            let s3 = src.add(i + 24).cast::<u64>().read_unaligned();
+            let p3 = prev_ptr.add(i + 24).cast::<u64>().read_unaligned();
+            (s0 ^ p0) | (s1 ^ p1) | (s2 ^ p2) | (s3 ^ p3)
+        };
+        if diff != 0 {
+            return true;
+        }
+        i += 32;
+    }
+    while i + 8 <= len {
+        // SAFETY: `i + 8 <= len`.
+        let diff = unsafe {
+            src.add(i).cast::<u64>().read_unaligned()
+                ^ prev_ptr.add(i).cast::<u64>().read_unaligned()
+        };
+        if diff != 0 {
+            return true;
+        }
+        i += 8;
+    }
+    while i < len {
+        // SAFETY: `i < len`.
+        if unsafe { src.add(i).read() != prev_ptr.add(i).read() } {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
 
 /// Return `true` when a diagnostic consumer of per-unmap upload durations is active.
 #[inline]
@@ -1953,13 +2165,14 @@ unsafe fn copy_snapshot_once(src: *const u8, size: usize) -> Vec<u8> {
     out
 }
 
-/// Compare `prev.len()` bytes at `src` against `prev` in a single 4 KiB-blocked pass, copying
-/// each block once into scratch storage before comparing.
+/// Compare `prev.len()` bytes at `src` against `prev` in 4 KiB blocks, copying a block into
+/// `staging` only when it differs.
 ///
-/// Copying each block before comparing guarantees the compared bytes, staged bytes, and baseline
-/// bytes committed after a successful host write are identical even under concurrent guest
-/// writes. Any torn read therefore lands in both the host buffer and `prev`, and is corrected on
-/// the next flush rather than lost.
+/// Clean blocks perform zero copies, zero scratch writes, and zero allocations. For any block
+/// where `block_differs_raw` observes a mismatch, the block is copied once into `staging`; both
+/// the host write and the `prev` update after a successful host write derive from that single
+/// `staging` copy, keeping host and `prev` TOCTOU-consistent under concurrent guest writes (any
+/// torn or subsequent write is repaired on the next flush rather than lost).
 ///
 /// Allocates nothing when `src` matches `prev`.
 ///
@@ -1973,23 +2186,13 @@ unsafe fn diff_blocks_single_pass(src: *const u8, prev: &[u8]) -> (Vec<Range<usi
     }
     let mut spans: Vec<Range<usize>> = Vec::new();
     let mut staging: Vec<u8> = Vec::new();
-    let mut block = DiffBlockBuf(MaybeUninit::uninit());
     let mut offset = 0usize;
     while offset < size {
         let end = offset.saturating_add(UPLOAD_DIFF_CHUNK_BYTES).min(size);
         let len = end - offset;
-        let block_ptr = block.0.as_mut_ptr().cast::<u8>();
-        // SAFETY: Caller guarantees `[src .. src + size)` is readable and `end <= size`;
-        // `block_ptr` points to a disjoint stack buffer of `UPLOAD_DIFF_CHUNK_BYTES >= len`
-        // bytes, and `copy_nonoverlapping` initializes all `len` bytes before creating `&[u8]`.
-        let buf = unsafe {
-            std::ptr::copy_nonoverlapping(src.add(offset), block_ptr, len);
-            // Prevent the compiler from folding `buf` back into re-reads of `src` during
-            // comparison or staging append.
-            compiler_fence(Ordering::Acquire);
-            std::slice::from_raw_parts(block_ptr, len)
-        };
-        if buf != &prev[offset..end] {
+        // SAFETY: Caller guarantees `[src .. src + size)` is readable and `end <= size`.
+        let differs = unsafe { block_differs_raw(src.add(offset), &prev[offset..end]) };
+        if differs {
             if let Some(last) = spans.last_mut()
                 && last.end == offset
             {
@@ -1997,7 +2200,21 @@ unsafe fn diff_blocks_single_pass(src: *const u8, prev: &[u8]) -> (Vec<Range<usi
             } else {
                 spans.push(offset..end);
             }
-            staging.extend_from_slice(buf);
+            let staging_off = staging.len();
+            staging.reserve(len);
+            // SAFETY: `staging` has capacity for `len` more bytes, `src.add(offset)` is disjoint
+            // readable memory of `len` bytes, and `copy_nonoverlapping` initializes all `len`
+            // bytes before `set_len`. The Acquire fence prevents subsequent reads of `staging`
+            // from folding back to re-reads of `src`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src.add(offset),
+                    staging.as_mut_ptr().add(staging_off),
+                    len,
+                );
+                compiler_fence(Ordering::Acquire);
+                staging.set_len(staging_off + len);
+            }
         }
         offset = end;
     }
