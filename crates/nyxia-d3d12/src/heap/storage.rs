@@ -420,9 +420,167 @@ pub(crate) const SHADOW_RECONCILED_PATCHED_FLAG: u64 = 1u64 << 63;
 /// [`HeapEntry::last_reconciled_shadow_gen`] (`#1084`).
 pub(crate) const SHADOW_RECONCILED_GEN_MASK: u64 = !SHADOW_RECONCILED_PATCHED_FLAG;
 
-/// A side table keyed by slot index, written for every descriptor a submission mirrors: the
-/// hasher is the cheap one, the keys being small integers.
-pub(crate) type SlotMap<V> = HashMap<u32, V, FxBuildHasher>;
+/// Number of slot bits covered by one [`SlotMap`] page (`1 << 12` = 4,096 slots).
+const SLOT_MAP_PAGE_SHIFT: u32 = 12;
+const SLOT_MAP_PAGE_LEN: usize = 1 << SLOT_MAP_PAGE_SHIFT;
+const SLOT_MAP_PAGE_MASK: usize = SLOT_MAP_PAGE_LEN - 1;
+/// Upper bound on outer page pointers for a descriptor heap (`MAX_DESCRIPTOR_HEAP_DESCRIPTORS / 4096`).
+const MAX_SLOT_MAP_PAGES: usize =
+    (MAX_DESCRIPTOR_HEAP_DESCRIPTORS as usize).div_ceil(SLOT_MAP_PAGE_LEN);
+
+#[derive(Clone, Debug)]
+struct SlotPage<V> {
+    /// Stores `(slot, value)` per slot so `iter()` can return `(&u32, &V)` matching the previous
+    /// `HashMap` side-table contract without changing external callers.
+    entries: Box<[Option<(u32, V)>]>,
+    count: u16,
+}
+
+impl<V> SlotPage<V> {
+    fn new() -> Self {
+        let mut entries = Vec::with_capacity(SLOT_MAP_PAGE_LEN);
+        entries.resize_with(SLOT_MAP_PAGE_LEN, || None);
+        Self {
+            entries: entries.into_boxed_slice(),
+            count: 0,
+        }
+    }
+}
+
+/// Two-level paged direct-indexed side table keyed by descriptor slot index.
+///
+/// Allocates 4,096-slot pages lazily with zero hashing or probing, frees a page when its last
+/// live entry is removed, and rejects slots at or above [`MAX_DESCRIPTOR_HEAP_DESCRIPTORS`] so the
+/// outer page vector stays bounded (`<= 512` slots, ~4 KiB max on 64-bit targets).
+#[derive(Clone, Debug)]
+pub(crate) struct SlotMap<V> {
+    pages: Vec<Option<SlotPage<V>>>,
+    len: usize,
+}
+
+impl<V> Default for SlotMap<V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<V> SlotMap<V> {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            pages: Vec::new(),
+            len: 0,
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn allocated_pages(&self) -> usize {
+        self.pages.iter().filter(|page| page.is_some()).count()
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, slot: &u32) -> Option<&V> {
+        let s = *slot;
+        let page_idx = (s >> SLOT_MAP_PAGE_SHIFT) as usize;
+        let offset = (s as usize) & SLOT_MAP_PAGE_MASK;
+        self.pages.get(page_idx)?.as_ref()?.entries[offset]
+            .as_ref()
+            .map(|(_, value)| value)
+    }
+
+    #[inline]
+    pub(crate) fn get_mut(&mut self, slot: &u32) -> Option<&mut V> {
+        let s = *slot;
+        let page_idx = (s >> SLOT_MAP_PAGE_SHIFT) as usize;
+        let offset = (s as usize) & SLOT_MAP_PAGE_MASK;
+        self.pages.get_mut(page_idx)?.as_mut()?.entries[offset]
+            .as_mut()
+            .map(|(_, value)| value)
+    }
+
+    #[inline]
+    pub(crate) fn contains_key(&self, slot: &u32) -> bool {
+        self.get(slot).is_some()
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, slot: u32, value: V) -> Option<V> {
+        let page_idx = (slot >> SLOT_MAP_PAGE_SHIFT) as usize;
+        if page_idx >= MAX_SLOT_MAP_PAGES {
+            return None;
+        }
+        let offset = (slot as usize) & SLOT_MAP_PAGE_MASK;
+        if page_idx >= self.pages.len() {
+            self.pages.resize_with(page_idx + 1, || None);
+        }
+        let page = self.pages[page_idx].get_or_insert_with(SlotPage::new);
+        match page.entries[offset].replace((slot, value)) {
+            Some((_, old)) => Some(old),
+            None => {
+                page.count += 1;
+                self.len += 1;
+                None
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn remove(&mut self, slot: &u32) -> Option<V> {
+        let s = *slot;
+        let page_idx = (s >> SLOT_MAP_PAGE_SHIFT) as usize;
+        let offset = (s as usize) & SLOT_MAP_PAGE_MASK;
+        let page = self.pages.get_mut(page_idx)?.as_mut()?;
+        let (_, old) = page.entries[offset].take()?;
+        page.count -= 1;
+        self.len -= 1;
+        if page.count == 0 {
+            self.pages[page_idx] = None;
+        }
+        Some(old)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.pages.clear();
+        self.len = 0;
+    }
+
+    #[inline]
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&u32, &V)> {
+        self.pages.iter().flatten().flat_map(|page| {
+            page.entries
+                .iter()
+                .filter_map(|entry| entry.as_ref().map(|(slot, value)| (slot, value)))
+        })
+    }
+
+    #[inline]
+    pub(crate) fn values(&self) -> impl Iterator<Item = &V> {
+        self.iter().map(|(_, value)| value)
+    }
+
+    #[inline]
+    pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
+        self.pages.iter_mut().flatten().flat_map(|page| {
+            page.entries
+                .iter_mut()
+                .filter_map(|entry| entry.as_mut().map(|(_, value)| value))
+        })
+    }
+}
 
 /// Inline small set of descriptor slot indices for reverse indexes (`texture_view_slots`,
 /// `buffer_bda_slots`). Avoids a heap-allocated `HashSet` for the common single-slot case.
@@ -1003,7 +1161,15 @@ impl HeapEntry {
     }
 
     /// Record or clear subresource metadata for a UAV descriptor slot.
+    ///
+    /// Callers must keep this paired with the matching texture descriptor kind in `slots` (the
+    /// commit path filters removal probes by the previous slot kind under `SlotOrder`).
+    /// Out-of-range slots (`slot >= self.desc.num_descriptors`) are ignored so the paged side
+    /// table stays bounded by heap size.
     pub fn set_uav_subresource(&self, slot: u32, sub: Option<UavTextureSubresource>) {
+        if slot >= self.desc.num_descriptors {
+            return;
+        }
         if sub.is_none()
             && self
                 .uav_subresources
@@ -1065,6 +1231,9 @@ impl HeapEntry {
             .unwrap_or_else(|p| p.into_inner());
         for (i, meta) in snapshot.into_iter().enumerate() {
             let dst_slot = dst_start + i as u32;
+            if dst_slot >= self.desc.num_descriptors {
+                continue;
+            }
             match meta {
                 Some(m) => {
                     dst_map.insert(dst_slot, m);
@@ -1077,7 +1246,15 @@ impl HeapEntry {
     }
 
     /// Record or clear sparse buffer-view metadata for a `CBV_SRV_UAV` descriptor slot (`#1066`).
+    ///
+    /// Callers must keep this paired with the matching buffer descriptor kind in `slots` (the
+    /// commit path filters removal probes by the previous slot kind under `SlotOrder`).
+    /// Out-of-range slots (`slot >= self.desc.num_descriptors`) are ignored so the paged side
+    /// table stays bounded by heap size.
     pub fn set_buffer_view_meta(&self, slot: u32, meta: Option<BufferViewMeta>) {
+        if slot >= self.desc.num_descriptors {
+            return;
+        }
         if meta.is_none()
             && self
                 .buffer_view_meta
@@ -1157,6 +1334,9 @@ impl HeapEntry {
             .unwrap_or_else(|p| p.into_inner());
         for (i, meta) in snapshot.into_iter().enumerate() {
             let dst_slot = dst_start + i as u32;
+            if dst_slot >= self.desc.num_descriptors {
+                continue;
+            }
             match meta {
                 Some(m) => {
                     dst_map.insert(dst_slot, m);
@@ -1604,5 +1784,130 @@ mod buffer_bda_slots_tests {
         apply_texture_view_slot_change(&mut views, 5, Some(v1), None);
         assert!(!views.contains_key(&v1));
         assert_eq!(views.get(&v2).map(|s| s.len()), Some(1));
+    }
+}
+
+#[cfg(test)]
+mod slot_map_tests {
+    use super::{MAX_DESCRIPTOR_HEAP_DESCRIPTORS, SLOT_MAP_PAGE_LEN, SlotMap};
+
+    #[test]
+    fn empty_insert_overwrite_get_remove_and_bounds() {
+        let mut map = SlotMap::<u64>::default();
+        assert!(map.is_empty());
+        assert_eq!(map.len(), 0);
+        assert_eq!(map.allocated_pages(), 0);
+        assert_eq!(map.get(&0), None);
+        assert_eq!(map.get_mut(&0), None);
+        assert!(!map.contains_key(&0));
+        assert_eq!(map.remove(&0), None);
+        assert_eq!(map.iter().count(), 0);
+        assert_eq!(map.values().count(), 0);
+        assert_eq!(map.values_mut().count(), 0);
+
+        // Insert & overwrite: len stays 1 on overwrite.
+        assert_eq!(map.insert(7, 100), None);
+        assert!(!map.is_empty());
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.allocated_pages(), 1);
+        assert_eq!(map.get(&7), Some(&100));
+        assert!(map.contains_key(&7));
+
+        assert_eq!(map.insert(7, 200), Some(100));
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.allocated_pages(), 1);
+        assert_eq!(map.get(&7), Some(&200));
+
+        // get_mut mutates in place.
+        *map.get_mut(&7).expect("present") += 5;
+        assert_eq!(map.get(&7), Some(&205));
+
+        // Remove absent does not touch len or pages.
+        assert_eq!(map.remove(&8), None);
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.allocated_pages(), 1);
+
+        // Removing the last entry frees the page.
+        assert_eq!(map.remove(&7), Some(205));
+        assert!(map.is_empty());
+        assert_eq!(map.len(), 0);
+        assert_eq!(map.allocated_pages(), 0);
+        assert_eq!(map.remove(&7), None);
+
+        // Out-of-range slots are rejected cleanly without growing pages.
+        assert_eq!(map.insert(MAX_DESCRIPTOR_HEAP_DESCRIPTORS, 1), None);
+        assert_eq!(map.insert(u32::MAX, 2), None);
+        assert!(map.is_empty());
+        assert_eq!(map.allocated_pages(), 0);
+        assert_eq!(map.get(&u32::MAX), None);
+        assert_eq!(map.remove(&u32::MAX), None);
+    }
+
+    #[test]
+    fn page_boundaries_multi_page_iteration_deallocation_and_clear() {
+        let mut map = SlotMap::<u32>::new();
+        let last_p0 = (SLOT_MAP_PAGE_LEN - 1) as u32; // 4095
+        let first_p1 = SLOT_MAP_PAGE_LEN as u32; // 4096
+        let p3_slot = (SLOT_MAP_PAGE_LEN * 3 + 17) as u32;
+
+        map.insert(p3_slot, 30);
+        map.insert(first_p1, 20);
+        map.insert(last_p0, 10);
+        map.insert(0, 1);
+
+        // Only touched pages (0, 1, 3) are allocated; page 2 stays None.
+        assert_eq!(map.len(), 4);
+        assert_eq!(map.allocated_pages(), 3);
+
+        // Iteration yields strictly ascending (slot, value) pairs.
+        let collected: Vec<(u32, u32)> = map.iter().map(|(&k, &v)| (k, v)).collect();
+        assert_eq!(
+            collected,
+            vec![(0, 1), (last_p0, 10), (first_p1, 20), (p3_slot, 30)]
+        );
+        assert_eq!(
+            map.values().copied().collect::<Vec<_>>(),
+            vec![1, 10, 20, 30]
+        );
+
+        for value in map.values_mut() {
+            *value *= 2;
+        }
+        assert_eq!(
+            map.values().copied().collect::<Vec<_>>(),
+            vec![2, 20, 40, 60]
+        );
+
+        // Removing one of two entries on page 0 keeps page 0 allocated.
+        assert_eq!(map.remove(&0), Some(2));
+        assert_eq!(map.len(), 3);
+        assert_eq!(map.allocated_pages(), 3);
+
+        // Removing last entry on page 1 frees page 1 only.
+        assert_eq!(map.remove(&first_p1), Some(40));
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.allocated_pages(), 2);
+        assert_eq!(map.get(&last_p0), Some(&20));
+        assert_eq!(map.get(&p3_slot), Some(&60));
+
+        // Clear releases all remaining pages and resets len.
+        map.clear();
+        assert!(map.is_empty());
+        assert_eq!(map.len(), 0);
+        assert_eq!(map.allocated_pages(), 0);
+        assert_eq!(map.iter().count(), 0);
+    }
+
+    #[test]
+    fn non_clone_values_work_without_stack_overflow() {
+        struct NonClone(#[allow(dead_code)] [u64; 8]);
+        let mut map = SlotMap::<NonClone>::default();
+        assert!(map.insert(0, NonClone([42; 8])).is_none());
+        assert!(map.insert(4096, NonClone([99; 8])).is_none());
+        assert_eq!(map.get(&0).map(|v| v.0[0]), Some(42));
+        assert_eq!(map.get(&4096).map(|v| v.0[0]), Some(99));
+        assert_eq!(map.allocated_pages(), 2);
+        assert!(map.remove(&4096).is_some());
+        assert_eq!(map.allocated_pages(), 1);
     }
 }

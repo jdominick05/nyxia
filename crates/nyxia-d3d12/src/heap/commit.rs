@@ -140,20 +140,20 @@ impl HostWrites<'_> {
     /// Single-run pieces call [`HostGpu::write_descriptors`] directly. If a batch or run is
     /// refused, falls back to the per-run loop with binary splitting so valid sub-runs stay
     /// batched and a stale token (a destroyed texture, say) does not abort its neighbours. Returns
-    /// `true` when every slot was accepted; failing singletons are written to `refused` when
-    /// provided.
+    /// `(all_accepted, kept_len)` where `items[..kept_len]` holds the accepted entries in order;
+    /// failing singletons are written to `refused` when provided.
     fn write_runs<T: Copy>(
         &mut self,
-        items: &mut Vec<T>,
+        items: &mut [T],
         slot: impl Fn(&T) -> u32,
         descriptor: impl Fn(&T) -> Descriptor,
         mut refused: Option<&mut Vec<u32>>,
-    ) -> bool {
+    ) -> (bool, usize) {
         if let Some(ref mut out) = refused {
             out.clear();
         }
         if items.is_empty() {
-            return true;
+            return (true, 0);
         }
         self.run_descs.clear();
         self.run_spans.clear();
@@ -183,14 +183,13 @@ impl HostWrites<'_> {
                 first,
                 self.run_descs,
             ) {
-                return true;
+                return (true, items.len());
             }
             if items.len() == 1 {
                 if let Some(ref mut out) = refused {
                     out.push(first);
                 }
-                items.clear();
-                return false;
+                return (false, 0);
             }
             let total_len = items.len();
             let mut kept = 0;
@@ -203,8 +202,7 @@ impl HostWrites<'_> {
                 &descriptor,
                 refused.as_deref_mut(),
             );
-            items.truncate(kept);
-            return false;
+            return (false, kept);
         }
         {
             const STACK_BATCH_RUNS: usize = 32;
@@ -243,7 +241,7 @@ impl HostWrites<'_> {
             self.cost.host += started.map_or(Duration::ZERO, |at| at.elapsed());
             self.cost.host_writes += 1;
             if accepted {
-                return true;
+                return (true, items.len());
             }
         }
         let mut all_accepted = true;
@@ -283,9 +281,23 @@ impl HostWrites<'_> {
                 refused.as_deref_mut(),
             );
         }
-        items.truncate(kept);
-        all_accepted
+        (all_accepted, kept)
     }
+}
+
+/// Zero-allocation in-place compaction for `Copy` slices, returning the kept prefix length.
+#[inline]
+fn retain_in_place<T: Copy>(items: &mut [T], mut keep: impl FnMut(&T) -> bool) -> usize {
+    let mut kept = 0;
+    for i in 0..items.len() {
+        if keep(&items[i]) {
+            if kept != i {
+                items[kept] = items[i];
+            }
+            kept += 1;
+        }
+    }
+    kept
 }
 
 /// Returns whether an existing slot's [`BufferViewMeta`] matches the metadata decoded from an
@@ -326,7 +338,21 @@ pub(super) fn retain_untracked_changes(
     resolved: &mut Vec<ResolvedMirrorEntry>,
     cleared: &mut Vec<ClearedTokenCandidate>,
 ) {
-    resolved.retain(|item| {
+    let (kept_resolved, kept_cleared) =
+        retain_untracked_changes_slices(slots, uavs, buffers, null, resolved, cleared);
+    resolved.truncate(kept_resolved);
+    cleared.truncate(kept_cleared);
+}
+
+fn retain_untracked_changes_slices(
+    slots: &[CpuDescriptorSlot],
+    uavs: &SlotMap<UavTextureSubresource>,
+    buffers: &SlotMap<BufferViewMeta>,
+    null: Descriptor,
+    resolved: &mut [ResolvedMirrorEntry],
+    cleared: &mut [ClearedTokenCandidate],
+) -> (usize, usize) {
+    let kept_resolved = retain_in_place(resolved, |item| {
         let same_descriptor = slots
             .get(item.slot as usize)
             .is_some_and(|current| *current == CpuDescriptorSlot::Shader(item.desc));
@@ -335,7 +361,10 @@ pub(super) fn retain_untracked_changes(
             buffer_view_meta_matches_token(buffers.get(&item.slot).copied(), item.buffer_view_meta);
         !(same_descriptor && same_uav && same_buf)
     });
-    cleared.retain(|item| !slot_already_clear(slots, uavs, buffers, null, item.slot));
+    let kept_cleared = retain_in_place(cleared, |item| {
+        !slot_already_clear(slots, uavs, buffers, null, item.slot)
+    });
+    (kept_resolved, kept_cleared)
 }
 
 #[inline]
@@ -354,16 +383,17 @@ fn slot_already_clear(
     })
 }
 
-/// Keep the slots that still need writing. Returns `false` when another sync has brought one of
-/// them to something else than the scan read. Mostly it brought it to the same: threads sync the
-/// tables they bind while a submission scans the whole heap.
+/// Keep the slots that still need writing. Returns `(undisturbed, kept_resolved, kept_cleared)`
+/// where `undisturbed` is `false` when another sync has brought a slot to something else than the
+/// scan read. Mostly it brought it to the same: threads sync the tables they bind while a
+/// submission scans the whole heap.
 fn choose(
     entry: &HeapEntry,
     null: Descriptor,
     uses_last_synced: bool,
-    resolved: &mut Vec<ResolvedMirrorEntry>,
-    cleared: &mut Vec<ClearedTokenCandidate>,
-) -> bool {
+    resolved: &mut [ResolvedMirrorEntry],
+    cleared: &mut [ClearedTokenCandidate],
+) -> (bool, usize, usize) {
     if !uses_last_synced {
         let slots = entry.slots.read().unwrap_or_else(|p| p.into_inner());
         let uavs = entry
@@ -374,18 +404,19 @@ fn choose(
             .buffer_view_meta
             .read()
             .unwrap_or_else(|p| p.into_inner());
-        retain_untracked_changes(&slots, &uavs, &buffers, null, resolved, cleared);
-        return true;
+        let (kept_resolved, kept_cleared) =
+            retain_untracked_changes_slices(&slots, &uavs, &buffers, null, resolved, cleared);
+        return (true, kept_resolved, kept_cleared);
     }
     let mut undisturbed = true;
     let word = |slot: u32| entry.last_synced.get(slot as usize).unwrap_or(0);
-    resolved.retain(|item| {
+    let kept_resolved = retain_in_place(resolved, |item| {
         let now = word(item.slot);
         undisturbed &= now == item.prev_w1 || now == item.packed_w1;
         now == item.prev_w1
     });
     // Filter `cleared` by `last_synced` before taking any side-table read locks.
-    cleared.retain(|item| {
+    let mut kept_cleared = retain_in_place(cleared, |item| {
         let now = word(item.slot);
         if now != item.prev_w1 {
             undisturbed &= now == item.judged_w1;
@@ -393,12 +424,12 @@ fn choose(
         }
         true
     });
-    if cleared.is_empty() {
-        return undisturbed;
+    if kept_cleared == 0 {
+        return (undisturbed, kept_resolved, 0);
     }
     let slots = entry.slots.read().unwrap_or_else(|p| p.into_inner());
     let null_slot = CpuDescriptorSlot::Shader(null);
-    let any_null_slot = cleared
+    let any_null_slot = cleared[..kept_cleared]
         .iter()
         .any(|item| slots.get(item.slot as usize) == Some(&null_slot));
     let uavs = any_null_slot.then(|| {
@@ -413,7 +444,7 @@ fn choose(
             .read()
             .unwrap_or_else(|p| p.into_inner())
     });
-    cleared.retain(|item| {
+    kept_cleared = retain_in_place(&mut cleared[..kept_cleared], |item| {
         let already_clear = slots.get(item.slot as usize).is_none_or(|current| {
             matches!(current, CpuDescriptorSlot::Empty)
                 || (*current == null_slot
@@ -428,7 +459,7 @@ fn choose(
         }
         false
     });
-    undisturbed
+    (undisturbed, kept_resolved, kept_cleared)
 }
 
 /// Record the written slots in the CPU mirror and its side tables.
@@ -497,6 +528,8 @@ fn record(
         let Some(old) = apply_slot(item.slot, null) else {
             continue;
         };
+        // Invariant: side-table entries are paired with matching slot kinds under `SlotOrder`
+        // (see `HeapEntry::set_uav_subresource` / `HeapEntry::set_buffer_view_meta`).
         if slot_texture_view_id(old).is_some() {
             scratch.uav_remove_slots.push(item.slot);
         } else if matches!(old, CpuDescriptorSlot::Shader(Descriptor::Buffer(_))) {
@@ -636,7 +669,8 @@ fn empty_refused(
     if refused.is_empty() {
         return 0;
     }
-    writes.write_runs(refused, |&slot| slot, |_| null, None);
+    let (_, kept) = writes.write_runs(refused, |&slot| slot, |_| null, None);
+    refused.truncate(kept);
     let emptied: Vec<ClearedTokenCandidate> = refused
         .iter()
         .map(|&slot| {
@@ -688,9 +722,10 @@ impl Target<'_> {
     /// [`commit`], holding the slots in the heap's `order` in [`PIECE_SLOTS`]-slot pieces.
     ///
     /// `slots.write()` is heap-wide and `write_descriptor_runs` takes Gantry's heap write lock
-    /// once per piece, so committing serially with reused scratch buffers batches contiguous runs
-    /// through a single host call per piece without `scan_pool` dispatch overhead or cross-thread
-    /// lock bouncing while still releasing `SlotOrder` between pieces.
+    /// once per piece, so committing serially over mutable chunks with reused scratch buffers
+    /// avoids copying entries between pieces and batches contiguous runs through a single host
+    /// call per piece without `scan_pool` dispatch overhead or cross-thread lock bouncing while
+    /// still releasing `SlotOrder` between pieces.
     pub(super) fn commit_all(
         self,
         mut resolved: Vec<ResolvedMirrorEntry>,
@@ -702,37 +737,19 @@ impl Target<'_> {
             return self.commit_piece(&mut resolved, &mut cleared, &mut scratch, cost);
         }
         let mut all = Committed::NOTHING;
-        let mut piece_resolved = Vec::with_capacity(resolved.len().min(PIECE_SLOTS));
-        let mut piece_cleared = Vec::with_capacity(cleared.len().min(PIECE_SLOTS));
-        for chunk in resolved.chunks(PIECE_SLOTS) {
-            piece_resolved.clear();
-            piece_resolved.extend_from_slice(chunk);
-            piece_cleared.clear();
-            all.add(&self.commit_piece(
-                &mut piece_resolved,
-                &mut piece_cleared,
-                &mut scratch,
-                cost,
-            ));
+        for chunk in resolved.chunks_mut(PIECE_SLOTS) {
+            all.add(&self.commit_piece(chunk, &mut [], &mut scratch, cost));
         }
-        for chunk in cleared.chunks(PIECE_SLOTS) {
-            piece_resolved.clear();
-            piece_cleared.clear();
-            piece_cleared.extend_from_slice(chunk);
-            all.add(&self.commit_piece(
-                &mut piece_resolved,
-                &mut piece_cleared,
-                &mut scratch,
-                cost,
-            ));
+        for chunk in cleared.chunks_mut(PIECE_SLOTS) {
+            all.add(&self.commit_piece(&mut [], chunk, &mut scratch, cost));
         }
         all
     }
 
     fn commit_piece(
         self,
-        resolved: &mut Vec<ResolvedMirrorEntry>,
-        cleared: &mut Vec<ClearedTokenCandidate>,
+        resolved: &mut [ResolvedMirrorEntry],
+        cleared: &mut [ClearedTokenCandidate],
         scratch: &mut HostWriteScratch,
         cost: &mut DescriptorMirrorCost,
     ) -> Committed {
@@ -755,7 +772,8 @@ impl Target<'_> {
             self.timing,
             scratch,
             cost,
-        );
+        )
+        .0;
         cost.commit += spent(committing);
         done
     }
@@ -776,7 +794,7 @@ pub(super) fn commit(
     timing: bool,
     cost: &mut DescriptorMirrorCost,
 ) -> Committed {
-    commit_with_scratch(
+    let (committed, resolved_len, cleared_len) = commit_with_scratch(
         host,
         host_heap,
         entry,
@@ -787,7 +805,10 @@ pub(super) fn commit(
         timing,
         &mut HostWriteScratch::default(),
         cost,
-    )
+    );
+    resolved.truncate(resolved_len);
+    cleared.truncate(cleared_len);
+    committed
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -797,13 +818,16 @@ fn commit_with_scratch(
     entry: &HeapEntry,
     null: Descriptor,
     uses_last_synced: bool,
-    resolved: &mut Vec<ResolvedMirrorEntry>,
-    cleared: &mut Vec<ClearedTokenCandidate>,
+    resolved: &mut [ResolvedMirrorEntry],
+    cleared: &mut [ClearedTokenCandidate],
     timing: bool,
     scratch: &mut HostWriteScratch,
     cost: &mut DescriptorMirrorCost,
-) -> Committed {
-    let mut undisturbed = choose(entry, null, uses_last_synced, resolved, cleared);
+) -> (Committed, usize, usize) {
+    let (mut undisturbed, resolved_len, cleared_len) =
+        choose(entry, null, uses_last_synced, resolved, cleared);
+    let resolved = &mut resolved[..resolved_len];
+    let cleared = &mut cleared[..cleared_len];
     let mut writes = HostWrites {
         host,
         heap: host_heap,
@@ -814,13 +838,17 @@ fn commit_with_scratch(
         run_spans: &mut scratch.run_spans,
         split_stack: &mut scratch.split_stack,
     };
-    undisturbed &= writes.write_runs(
+    let (resolved_ok, resolved_kept) = writes.write_runs(
         resolved,
         |item| item.slot,
         |item| item.desc,
         Some(&mut scratch.refused),
     );
-    undisturbed &= writes.write_runs(cleared, |item| item.slot, |_| null, None);
+    undisturbed &= resolved_ok;
+    let resolved = &resolved[..resolved_kept];
+    let (cleared_ok, cleared_kept) = writes.write_runs(cleared, |item| item.slot, |_| null, None);
+    undisturbed &= cleared_ok;
+    let cleared = &cleared[..cleared_kept];
     record(
         entry,
         null,
@@ -837,11 +865,15 @@ fn commit_with_scratch(
         &mut scratch.refused,
         &mut scratch.record,
     );
-    Committed {
-        mirrored: resolved.len() as u64,
-        cleared: cleared.len() as u64 + emptied,
-        undisturbed,
-    }
+    (
+        Committed {
+            mirrored: resolved.len() as u64,
+            cleared: cleared.len() as u64 + emptied,
+            undisturbed,
+        },
+        resolved_kept,
+        cleared_kept,
+    )
 }
 
 #[cfg(test)]
@@ -880,12 +912,14 @@ mod tests {
             run_spans: &mut scratch.run_spans,
             split_stack: &mut scratch.split_stack,
         };
-        assert!(!writes.write_runs(
+        let (accepted, kept_len) = writes.write_runs(
             &mut items,
             |item| item.0,
             |item| item.1,
             Some(&mut scratch.refused),
-        ));
+        );
+        items.truncate(kept_len);
+        assert!(!accepted);
         assert_eq!(scratch.refused, [1]);
         let kept: Vec<u32> = items.iter().map(|item| item.0).collect();
         assert_eq!(kept, [0, 2, 4]);
@@ -926,12 +960,14 @@ mod tests {
                 run_spans: &mut scratch.run_spans,
                 split_stack: &mut scratch.split_stack,
             };
-            assert!(!writes.write_runs(
+            let (accepted, kept_len) = writes.write_runs(
                 &mut items,
                 |item| item.0,
                 |item| item.1,
                 Some(&mut scratch.refused),
-            ));
+            );
+            items.truncate(kept_len);
+            assert!(!accepted);
             assert_eq!(scratch.refused, [bad_slot]);
             let expected: Vec<u32> = (0u32..32).filter(|&s| s != bad_slot).collect();
             let kept: Vec<u32> = items.iter().map(|item| item.0).collect();
@@ -956,12 +992,14 @@ mod tests {
             run_spans: &mut scratch.run_spans,
             split_stack: &mut scratch.split_stack,
         };
-        assert!(!writes.write_runs(
+        let (accepted, kept_len) = writes.write_runs(
             &mut items,
             |item| item.0,
             |item| item.1,
             Some(&mut scratch.refused),
-        ));
+        );
+        items.truncate(kept_len);
+        assert!(!accepted);
         assert_eq!(scratch.refused, [5, 20]);
         let expected: Vec<u32> = (0u32..32).filter(|&s| s != 5 && s != 20).collect();
         assert_eq!(
@@ -983,12 +1021,14 @@ mod tests {
             run_spans: &mut scratch.run_spans,
             split_stack: &mut scratch.split_stack,
         };
-        assert!(!writes.write_runs(
+        let (accepted, kept_len) = writes.write_runs(
             &mut single,
             |item| item.0,
             |item| item.1,
             Some(&mut scratch.refused),
-        ));
+        );
+        single.truncate(kept_len);
+        assert!(!accepted);
         assert_eq!(scratch.refused, [7]);
         assert!(single.is_empty());
         assert_eq!(cost.host_writes, 1);
@@ -1313,8 +1353,8 @@ mod tests {
             prev_w1: 1,
             judged_w1: 77,
         }];
-        assert!(choose(&entry, null, true, &mut resolved, &mut cleared));
-        assert!(cleared.is_empty());
+        assert!(choose(&entry, null, true, &mut resolved, &mut cleared).0);
+        assert_eq!(choose(&entry, null, true, &mut resolved, &mut cleared).2, 0);
 
         // Case 2: cleared filtered by `last_synced` (disturbed case).
         let mut cleared = vec![ClearedTokenCandidate {
@@ -1322,8 +1362,10 @@ mod tests {
             prev_w1: 2,
             judged_w1: 99,
         }];
-        assert!(!choose(&entry, null, true, &mut resolved, &mut cleared));
-        assert!(cleared.is_empty());
+        let (undisturbed, _, kept_cleared) =
+            choose(&entry, null, true, &mut resolved, &mut cleared);
+        assert!(!undisturbed);
+        assert_eq!(kept_cleared, 0);
 
         // Case 3: slot 2 non-null and slot 3 null-with-meta both remain.
         let mut cleared = vec![
@@ -1338,7 +1380,10 @@ mod tests {
                 judged_w1: 0,
             },
         ];
-        assert!(choose(&entry, null, true, &mut resolved, &mut cleared));
+        let (undisturbed, _, kept_cleared) =
+            choose(&entry, null, true, &mut resolved, &mut cleared);
+        assert!(undisturbed);
+        cleared.truncate(kept_cleared);
         assert_eq!(
             cleared.iter().map(|c| c.slot).collect::<Vec<_>>(),
             vec![2, 3]
@@ -1346,7 +1391,10 @@ mod tests {
 
         // Removing slot 3's meta allows `choose` to drop it and advance `last_synced`.
         entry.set_buffer_view_meta(3, None);
-        assert!(choose(&entry, null, true, &mut resolved, &mut cleared));
+        let (undisturbed, _, kept_cleared) =
+            choose(&entry, null, true, &mut resolved, &mut cleared);
+        assert!(undisturbed);
+        cleared.truncate(kept_cleared);
         assert_eq!(cleared.iter().map(|c| c.slot).collect::<Vec<_>>(), vec![2]);
         assert_eq!(entry.last_synced.get(3), Some(0));
     }
@@ -1523,6 +1571,101 @@ mod tests {
             Some(PIECE_SLOTS + 32)
         );
         for slot in (PIECE_SLOTS + 32) as u32..total {
+            assert_eq!(entry.last_synced.get(slot as usize), Some(0));
+            assert_eq!(entry.get_buffer_view_meta(slot), None);
+        }
+    }
+
+    #[test]
+    fn commit_all_multi_piece_refused_slots_preserve_order_and_empties_old_entries() {
+        let host: std::sync::Arc<dyn HostGpu> = std::sync::Arc::new(MockHost::new());
+        let resolved_count = PIECE_SLOTS * 2 + 16;
+        let cleared_count = 16usize;
+        let total = (resolved_count + cleared_count) as u32;
+        let (entry, host_heap) = make_test_heap(&host, total);
+        let null = Descriptor::Buffer(BufferView::raw(0, 0));
+        let buf = host
+            .create_buffer(&BufferDesc::new(
+                512,
+                BufferUsage {
+                    unordered_access: true,
+                    ..BufferUsage::NONE
+                },
+            ))
+            .expect("buf");
+        let bda = host.buffer_address(buf).expect("bda");
+        let good = Descriptor::Buffer(BufferView::raw(bda, 16));
+        let bad = Descriptor::Buffer(BufferView::raw(bda + 2, 16));
+        let bad_slots = [
+            5u32,
+            (PIECE_SLOTS + 17) as u32,
+            (PIECE_SLOTS * 2 + 3) as u32,
+        ];
+
+        for &slot in &bad_slots {
+            entry.set_slot_tracked(slot, CpuDescriptorSlot::Shader(good));
+            entry.set_buffer_view_meta(slot, Some(make_buf_meta(bda, 16, false)));
+            entry.set_last_synced_word(slot, 55);
+        }
+        let resolved: Vec<ResolvedMirrorEntry> = (0..resolved_count as u32)
+            .map(|slot| {
+                let is_bad = bad_slots.contains(&slot);
+                ResolvedMirrorEntry {
+                    slot,
+                    prev_w1: if is_bad { 55 } else { 0 },
+                    packed_w1: u64::from(slot) + 1000,
+                    desc: if is_bad { bad } else { good },
+                    uav_subresource: None,
+                    buffer_view_meta: Some(make_buf_meta(bda, 16, false)),
+                }
+            })
+            .collect();
+        let cleared: Vec<ClearedTokenCandidate> = (resolved_count as u32..total)
+            .map(|slot| {
+                entry.set_slot_tracked(slot, CpuDescriptorSlot::Shader(good));
+                entry.set_buffer_view_meta(slot, Some(make_buf_meta(bda, 16, false)));
+                entry.set_last_synced_word(slot, 77);
+                ClearedTokenCandidate {
+                    slot,
+                    prev_w1: 77,
+                    judged_w1: 0,
+                }
+            })
+            .collect();
+
+        let target = Target {
+            host: &*host,
+            host_heap,
+            entry: &entry,
+            null,
+            uses_last_synced: true,
+            timing: false,
+        };
+        let mut cost = DescriptorMirrorCost::default();
+        let committed = target.commit_all(resolved, cleared, &mut cost);
+        assert!(!committed.undisturbed);
+        assert_eq!(
+            committed.mirrored,
+            (resolved_count - bad_slots.len()) as u64
+        );
+        assert_eq!(committed.cleared, (cleared_count + bad_slots.len()) as u64);
+        for slot in 0..resolved_count as u32 {
+            if bad_slots.contains(&slot) {
+                assert_eq!(entry.last_synced.get(slot as usize), Some(0));
+                assert_eq!(entry.get_buffer_view_meta(slot), None);
+                assert_eq!(
+                    entry.slots.read().unwrap()[slot as usize],
+                    CpuDescriptorSlot::Shader(null)
+                );
+            } else {
+                assert_eq!(
+                    entry.last_synced.get(slot as usize),
+                    Some(u64::from(slot) + 1000)
+                );
+                assert!(entry.get_buffer_view_meta(slot).is_some());
+            }
+        }
+        for slot in resolved_count as u32..total {
             assert_eq!(entry.last_synced.get(slot as usize), Some(0));
             assert_eq!(entry.get_buffer_view_meta(slot), None);
         }
@@ -1967,12 +2110,14 @@ mod tests {
             run_spans: &mut scratch.run_spans,
             split_stack: &mut scratch.split_stack,
         };
-        assert!(writes.write_runs(
+        let (accepted, kept_len) = writes.write_runs(
             &mut items,
             |item| item.0,
             |item| item.1,
             Some(&mut scratch.refused),
-        ));
+        );
+        items.truncate(kept_len);
+        assert!(accepted);
         assert!(scratch.refused.is_empty());
         assert_eq!(items.len(), 5);
         assert_eq!(cost.host_writes, 1);
@@ -2021,12 +2166,14 @@ mod tests {
             run_spans: &mut scratch.run_spans,
             split_stack: &mut scratch.split_stack,
         };
-        assert!(writes.write_runs(
+        let (accepted, kept_len) = writes.write_runs(
             &mut items,
             |item| item.0,
             |item| item.1,
             Some(&mut scratch.refused),
-        ));
+        );
+        items.truncate(kept_len);
+        assert!(accepted);
         assert!(scratch.refused.is_empty());
         assert_eq!(items.len(), 3);
         assert_eq!(cost.host_writes, 1);
@@ -2082,12 +2229,14 @@ mod tests {
             run_spans: &mut scratch.run_spans,
             split_stack: &mut scratch.split_stack,
         };
-        assert!(!writes.write_runs(
+        let (accepted, kept_len) = writes.write_runs(
             &mut items,
             |item| item.0,
             |item| item.1,
             Some(&mut scratch.refused),
-        ));
+        );
+        items.truncate(kept_len);
+        assert!(!accepted);
         assert_eq!(scratch.refused, [1, 5, 10]);
         let kept: Vec<u32> = items.iter().map(|item| item.0).collect();
         assert_eq!(kept, [0, 2, 8, 9, 11]);
