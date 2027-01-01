@@ -71,7 +71,12 @@ struct OrderRecordingHost {
     inner: MockHost,
     list_events: Mutex<HashMap<CommandListId, Vec<String>>>,
     submitted_events: Mutex<Vec<String>>,
+    submit_calls: Mutex<Vec<Vec<CommandListId>>>,
+    created_cmdlists: Mutex<Vec<CommandListId>>,
+    destroyed_cmdlists: Mutex<Vec<CommandListId>>,
+    reset_cmdlists: Mutex<Vec<CommandListId>>,
     destroyed_buffers: Mutex<Vec<BufferId>>,
+    fail_next_submit: Mutex<Option<gantry_host_api::GpuError>>,
     global_barrier_count: AtomicU64,
 }
 
@@ -81,13 +86,46 @@ impl OrderRecordingHost {
             inner: MockHost::new(),
             list_events: Mutex::new(HashMap::new()),
             submitted_events: Mutex::new(Vec::new()),
+            submit_calls: Mutex::new(Vec::new()),
+            created_cmdlists: Mutex::new(Vec::new()),
+            destroyed_cmdlists: Mutex::new(Vec::new()),
+            reset_cmdlists: Mutex::new(Vec::new()),
             destroyed_buffers: Mutex::new(Vec::new()),
+            fail_next_submit: Mutex::new(None),
             global_barrier_count: AtomicU64::new(0),
         }
     }
 
     fn events(&self) -> Vec<String> {
         self.submitted_events.lock().unwrap().clone()
+    }
+
+    fn submit_calls(&self) -> Vec<Vec<CommandListId>> {
+        self.submit_calls.lock().unwrap().clone()
+    }
+
+    fn clear_tracking(&self) {
+        self.submitted_events.lock().unwrap().clear();
+        self.submit_calls.lock().unwrap().clear();
+        self.created_cmdlists.lock().unwrap().clear();
+        self.destroyed_cmdlists.lock().unwrap().clear();
+        self.reset_cmdlists.lock().unwrap().clear();
+    }
+
+    fn created_cmdlists(&self) -> Vec<CommandListId> {
+        self.created_cmdlists.lock().unwrap().clone()
+    }
+
+    fn destroyed_cmdlists(&self) -> Vec<CommandListId> {
+        self.destroyed_cmdlists.lock().unwrap().clone()
+    }
+
+    fn reset_cmdlists(&self) -> Vec<CommandListId> {
+        self.reset_cmdlists.lock().unwrap().clone()
+    }
+
+    fn set_fail_next_submit(&self, err: Option<gantry_host_api::GpuError>) {
+        *self.fail_next_submit.lock().unwrap() = err;
     }
 
     fn destroyed_buffers(&self) -> Vec<BufferId> {
@@ -198,9 +236,12 @@ impl HostGpu for OrderRecordingHost {
         self.inner.destroy_graphics_pipeline(id)
     }
     fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
-        self.inner.create_command_list(kind)
+        let id = self.inner.create_command_list(kind)?;
+        self.created_cmdlists.lock().unwrap().push(id);
+        Ok(id)
     }
     fn destroy_command_list(&self, list: CommandListId) {
+        self.destroyed_cmdlists.lock().unwrap().push(list);
         self.list_events.lock().unwrap().remove(&list);
         self.inner.destroy_command_list(list)
     }
@@ -212,6 +253,7 @@ impl HostGpu for OrderRecordingHost {
         self.inner.end_command_list(list)
     }
     fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        self.reset_cmdlists.lock().unwrap().push(list);
         self.list_events.lock().unwrap().insert(list, Vec::new());
         self.inner.reset_command_list(list)
     }
@@ -332,6 +374,13 @@ impl HostGpu for OrderRecordingHost {
         self.inner.global_barriers(list, barriers).or(Ok(()))
     }
     fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+        self.submit_calls
+            .lock()
+            .unwrap()
+            .push(desc.command_lists.to_vec());
+        if let Some(err) = self.fail_next_submit.lock().unwrap().take() {
+            return Err(err);
+        }
         let list_map = self.list_events.lock().unwrap();
         let mut out = self.submitted_events.lock().unwrap();
         for &cmd in desc.command_lists {
@@ -1315,5 +1364,881 @@ fn reset_while_deferred_preserves_scratch_and_recording_epoch() {
     assert!(
         raw_host.destroyed_buffers().contains(&scratch_buf),
         "scratch buffer should be destroyed after queue reaper completes"
+    );
+}
+
+#[test]
+fn direct_first_submit_on_value_sync_skips_replay_and_resubmit_replays() {
+    let raw_host = Arc::new(OrderRecordingHost::new());
+    let host: Arc<dyn HostGpu> = raw_host.clone();
+    let scheduler = Arc::new(ValueSyncScheduler::new());
+    let pinner: Arc<dyn GuestMemoryPinner> = Arc::new(SyntheticPinner);
+
+    let cell = AtomicU64::new(1);
+    let addr = (&cell as *const AtomicU64) as usize;
+    let va_query = make_va_query_for_range(addr, 8);
+    let q = make_queue(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        &scheduler,
+        Some(va_query.clone()),
+        Some(Arc::clone(&pinner)),
+    );
+    let buf = make_buf(&host);
+
+    let cl = make_cmdlist(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        Some(va_query),
+        Some(pinner),
+    );
+    cl.state.record_fill_marker_for_test(buf, 0xA1);
+    unsafe {
+        assert_eq!(xbox_cmdlist_ext_slot_74(cl.as_void_ptr(), addr, 7, 1), S_OK);
+    }
+    cl.state.record_fill_marker_for_test(buf, 0xA2);
+    unsafe {
+        assert_eq!(xbox_cmdlist_ext_slot_72(cl.as_void_ptr(), addr, 2, 0), S_OK);
+    }
+    close_cl(&cl);
+
+    let orig_ids: Vec<CommandListId> = cl
+        .state
+        .segment_ids_for_test()
+        .into_iter()
+        .map(|id| id.expect("recorded segment id"))
+        .collect();
+    assert_eq!(orig_ids.len(), 2);
+    raw_host.clear_tracking();
+
+    // First submit: direct-take skips replay and submits the exact recorded segment IDs in one
+    // batched `HostGpu::submit` call, creating only 1 pooled barrier command list for the waited
+    // segment.
+    exec_cl(&q, &cl);
+    assert_eq!(scheduler.queued_len_for_test(), 0);
+    assert_eq!(raw_host.created_cmdlists().len(), 1);
+    let submits = raw_host.submit_calls();
+    assert_eq!(submits.len(), 1);
+    assert_eq!(submits[0].len(), 3);
+    assert_eq!(submits[0][0], orig_ids[0]);
+    assert_ne!(submits[0][1], orig_ids[0]);
+    assert_ne!(submits[0][1], orig_ids[1]);
+    assert_eq!(submits[0][2], orig_ids[1]);
+    assert_eq!(
+        raw_host.events(),
+        vec!["fill:0xa1", "global_barrier:FULL", "fill:0xa2", "signal:1"]
+    );
+    // Recorded segment IDs were moved out, while wait/BOP metadata stays intact.
+    assert_eq!(cl.state.segment_ids_for_test(), vec![None, None]);
+    assert!(cl.state.has_value_waits());
+    assert_eq!(
+        cl.state.sync_segments_summary_for_test().1,
+        vec![(0, 0), (1, 1)]
+    );
+    for id in &orig_ids {
+        assert!(raw_host.destroyed_cmdlists().contains(id));
+    }
+
+    // Second submit WITHOUT Reset: must detect `resubmitted == true` (including missing IDs) and
+    // replay cleanly with brand-new host command lists.
+    let (resub_segs, resubmitted) = cl
+        .state
+        .collect_closed_segments_for_submit()
+        .expect("still closed");
+    assert!(resubmitted);
+    assert!(resub_segs.is_empty());
+
+    raw_host.clear_tracking();
+    exec_cl(&q, &cl);
+    assert_eq!(scheduler.queued_len_for_test(), 0);
+    let resub_calls = raw_host.submit_calls();
+    assert_eq!(resub_calls.len(), 1);
+    assert_eq!(resub_calls[0].len(), 3);
+    for &id in &resub_calls[0] {
+        assert!(
+            !orig_ids.contains(&id),
+            "resubmit must replay onto fresh command lists"
+        );
+    }
+    assert_eq!(
+        raw_host.events(),
+        vec!["fill:0xa1", "global_barrier:FULL", "fill:0xa2", "signal:2"]
+    );
+    // Replay created 2 segment command lists and reused the pooled barrier command list (0 extra
+    // barrier create).
+    assert_eq!(raw_host.created_cmdlists().len(), 2);
+}
+
+#[test]
+fn reset_while_deferred_after_direct_take_allocates_fresh_cmdlist() {
+    let raw_host = Arc::new(OrderRecordingHost::new());
+    let host: Arc<dyn HostGpu> = raw_host.clone();
+    let scheduler = Arc::new(ValueSyncScheduler::new());
+    let pinner: Arc<dyn GuestMemoryPinner> = Arc::new(SyntheticPinner);
+    let device_timeline = Arc::new(crate::resource::DeviceTimeline::new());
+    let upload_tracker = Arc::new(UploadTracker::with_device_reapers(
+        &host,
+        None,
+        Arc::clone(&device_timeline),
+        Arc::new(crate::resource::DeferredBufferReaper::with_timeline(
+            Arc::clone(&device_timeline),
+        )),
+    ));
+
+    let cell = AtomicU64::new(0);
+    let addr = (&cell as *const AtomicU64) as usize;
+    let va_query = make_va_query_for_range(addr, 8);
+
+    let prod_q = make_queue(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        &scheduler,
+        Some(va_query.clone()),
+        Some(Arc::clone(&pinner)),
+    );
+    let cons_q = new_command_queue_for_device(
+        Arc::clone(&host),
+        Arc::clone(&upload_tracker),
+        Arc::new(DescriptorRegistry::new()),
+        D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            priority: 0,
+            flags: 0,
+            node_mask: 0,
+        },
+        DeviceOrigin::Xbox,
+        None,
+        None,
+        Some(va_query.clone()),
+    );
+    cons_q
+        .state
+        .set_guest_memory_access(Some(va_query.clone()), Some(Arc::clone(&pinner)));
+    // SAFETY: Freshly created unique `ComPtr`.
+    unsafe {
+        (*cons_q.as_ptr())
+            .state
+            .set_value_sync_scheduler(Arc::clone(&scheduler));
+    }
+
+    let scratch_buf = make_buf(&host);
+    let marker_buf = make_buf(&host);
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let uma = UmaAutoImporter::new(
+        Arc::clone(&host),
+        Arc::clone(&buffer_addrs),
+        Some(va_query),
+        Some(Arc::clone(&pinner)),
+        true,
+    );
+    let cl_cons = crate::cmdlist::new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
+        Arc::clone(&host),
+        Arc::new(DescriptorRegistry::new()),
+        buffer_addrs,
+        Arc::new(DualDepthUavRegistry::default()),
+        Some(Arc::new(uma)),
+        None,
+        Arc::new(crate::host_handle::DeferredHostHandleReaper::new()),
+        Some(Arc::clone(&device_timeline)),
+        None,
+        Arc::new(crate::rt_control::RtControlState::with_config(
+            crate::rt_control::RtControlConfig::default(),
+        )),
+        None,
+        D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        std::ptr::null_mut(),
+    )
+    .expect("cl_cons");
+
+    let rec_epoch = cl_cons.state.pin_recording_epoch_for_test();
+    cl_cons.state.push_scratch_buffer_for_test(scratch_buf);
+    unsafe {
+        assert_eq!(
+            xbox_cmdlist_ext_slot_74(cl_cons.as_void_ptr(), addr, 7, 42),
+            S_OK
+        );
+    }
+    cl_cons.state.record_fill_marker_for_test(marker_buf, 0xC4);
+    close_cl(&cl_cons);
+
+    let orig_id = cl_cons.state.segment_ids_for_test()[0].expect("orig seg id");
+    raw_host.clear_tracking();
+    exec_cl(&cons_q, &cl_cons);
+
+    // Blocked in scheduler with `orig_id` transferred (not recreated, not destroyed).
+    assert_eq!(scheduler.queued_len_for_test(), 1);
+    assert_eq!(cl_cons.state.segment_ids_for_test(), vec![None]);
+    assert!(raw_host.created_cmdlists().is_empty());
+    assert!(!raw_host.destroyed_cmdlists().contains(&orig_id));
+
+    // Reset while deferred MUST allocate a fresh command list and NEVER touch `orig_id`.
+    let reset_hr = unsafe {
+        let vtbl = (*cl_cons.as_void_ptr().cast::<*const usize>()).cast::<usize>();
+        let reset_fn: unsafe extern "win64" fn(
+            *mut std::ffi::c_void,
+            *mut std::ffi::c_void,
+            *mut std::ffi::c_void,
+        ) -> i32 = std::mem::transmute(*vtbl.add(10));
+        reset_fn(
+            cl_cons.as_void_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(reset_hr, S_OK);
+    let new_id = cl_cons.state.segment_ids_for_test()[0].expect("fresh seg id after Reset");
+    assert_ne!(new_id, orig_id);
+    assert!(!raw_host.reset_cmdlists().contains(&orig_id));
+    assert!(!raw_host.destroyed_cmdlists().contains(&orig_id));
+    assert!(!raw_host.destroyed_buffers().contains(&scratch_buf));
+    assert!(device_timeline.is_epoch_active_pinned(rec_epoch));
+
+    // Unblock via producer BOP write: `orig_id` executes and is then destroyed.
+    let cl_prod = make_cmdlist(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        Some(make_va_query_for_range(addr, 8)),
+        Some(pinner),
+    );
+    unsafe {
+        assert_eq!(
+            xbox_cmdlist_ext_slot_72(cl_prod.as_void_ptr(), addr, 42, 0),
+            S_OK
+        );
+    }
+    close_cl(&cl_prod);
+    exec_cl(&prod_q, &cl_prod);
+
+    assert_eq!(scheduler.queued_len_for_test(), 0);
+    assert!(
+        raw_host
+            .submit_calls()
+            .iter()
+            .any(|ids| ids.contains(&orig_id))
+    );
+    assert!(raw_host.destroyed_cmdlists().contains(&orig_id));
+    assert!(!raw_host.destroyed_cmdlists().contains(&new_id));
+    assert!(!device_timeline.is_epoch_active_pinned(rec_epoch));
+
+    drop(cons_q);
+    assert!(raw_host.destroyed_buffers().contains(&scratch_buf));
+}
+
+#[test]
+fn direct_take_commits_va_table_uploads_and_handles_rt_timestamps() {
+    use crate::cmdlist::va_table::GpuVaTableOwner;
+    use crate::rt_control::tests::TimestampTestHost;
+    use crate::rt_control::{RtControlConfig, RtControlState, RtTimestampCollector};
+
+    // Part A: VA-table upload is committed after direct-take submit (not discarded).
+    let raw_host = Arc::new(OrderRecordingHost::new());
+    let host: Arc<dyn HostGpu> = raw_host.clone();
+    let scheduler = Arc::new(ValueSyncScheduler::new());
+    let pinner: Arc<dyn GuestMemoryPinner> = Arc::new(SyntheticPinner);
+    let device_timeline = Arc::new(crate::resource::DeviceTimeline::new());
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let deferred_buf_reaper = Arc::new(crate::resource::DeferredBufferReaper::with_timeline(
+        Arc::clone(&device_timeline),
+    ));
+    let va_owner = Arc::new(GpuVaTableOwner::new(
+        Arc::clone(&host),
+        Arc::clone(&buffer_addrs),
+        deferred_buf_reaper,
+    ));
+
+    let cell = AtomicU64::new(1);
+    let addr = (&cell as *const AtomicU64) as usize;
+    let va_query = make_va_query_for_range(addr, 8);
+    let q = make_queue(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        &scheduler,
+        Some(va_query.clone()),
+        Some(Arc::clone(&pinner)),
+    );
+    let cl_va = make_cmdlist(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        Some(va_query.clone()),
+        Some(Arc::clone(&pinner)),
+    );
+    let seg_cmd = cl_va.state.segment_ids_for_test()[0].expect("seg cmd");
+    let upload = va_owner
+        .sync_snapshot_with_copy(seg_cmd, CommandListKind::Graphics)
+        .expect("va upload");
+    assert!(upload.uploaded_new_version);
+    let uploaded_version = upload.binding.header.version;
+    cl_va.state.push_pending_va_table_upload_for_test(upload);
+    unsafe {
+        assert_eq!(
+            xbox_cmdlist_ext_slot_74(cl_va.as_void_ptr(), addr, 7, 1),
+            S_OK
+        );
+    }
+    close_cl(&cl_va);
+    assert!(va_owner.published_versions_for_test().is_empty());
+    exec_cl(&q, &cl_va);
+    assert_eq!(
+        va_owner.published_versions_for_test(),
+        vec![uploaded_version]
+    );
+
+    // Part B: RT timestamp slots commit on direct-take submit and release on abort/drop.
+    let ts_raw = Arc::new(TimestampTestHost::new(true, 1_000_000_000));
+    let ts_host: Arc<dyn HostGpu> = ts_raw;
+    let ts_scheduler = Arc::new(ValueSyncScheduler::new());
+    let collector = RtTimestampCollector::with_capacity(Arc::clone(&ts_host), 1, false);
+    let ts_q = make_queue(
+        &ts_host,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        &ts_scheduler,
+        Some(va_query.clone()),
+        Some(Arc::clone(&pinner)),
+    );
+    let rt_control = Arc::new(RtControlState::with_config(RtControlConfig::default()));
+
+    let make_ts_cl = || {
+        crate::cmdlist::new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
+            Arc::clone(&ts_host),
+            Arc::new(DescriptorRegistry::new()),
+            Arc::new(BufferAddressRegistry::default()),
+            Arc::new(DualDepthUavRegistry::default()),
+            Some(Arc::new(UmaAutoImporter::new(
+                Arc::clone(&ts_host),
+                Arc::new(BufferAddressRegistry::default()),
+                Some(va_query.clone()),
+                Some(Arc::clone(&pinner)),
+                true,
+            ))),
+            None,
+            Arc::new(crate::host_handle::DeferredHostHandleReaper::new()),
+            None,
+            None,
+            Arc::clone(&rt_control),
+            Some(Arc::clone(&collector)),
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .expect("ts cl")
+    };
+
+    // Abort case: blocked direct-taken list drops -> slot is released back into the ring!
+    let s_abort = collector.try_acquire_slot().expect("slot for abort");
+    assert!(collector.try_acquire_slot().is_none());
+    let cl_abort = make_ts_cl();
+    cl_abort
+        .state
+        .push_rt_timestamp_slot_for_test(s_abort.slot_index);
+    cell.store(0, Ordering::Release);
+    unsafe {
+        assert_eq!(
+            xbox_cmdlist_ext_slot_74(cl_abort.as_void_ptr(), addr, 7, 5),
+            S_OK
+        );
+    }
+    close_cl(&cl_abort);
+    exec_cl(&ts_q, &cl_abort);
+    assert_eq!(ts_scheduler.queued_len_for_test(), 1);
+    assert_eq!(cl_abort.state.recorded_rt_timestamps_len_for_test(), 0);
+    assert!(collector.try_acquire_slot().is_none());
+    ts_scheduler.abort_queue(ts_q.state.queue_id);
+    let s_commit = collector
+        .try_acquire_slot()
+        .expect("slot released after abort");
+    assert_eq!(s_commit.slot_index, s_abort.slot_index);
+
+    // Commit case: ready direct-taken list submits -> slot transitions to in-flight (not
+    // immediately free while unharvested).
+    let cl_ok = make_ts_cl();
+    cl_ok
+        .state
+        .push_rt_timestamp_slot_for_test(s_commit.slot_index);
+    cell.store(5, Ordering::Release);
+    unsafe {
+        assert_eq!(
+            xbox_cmdlist_ext_slot_74(cl_ok.as_void_ptr(), addr, 7, 5),
+            S_OK
+        );
+    }
+    close_cl(&cl_ok);
+    exec_cl(&ts_q, &cl_ok);
+    assert_eq!(ts_scheduler.queued_len_for_test(), 0);
+    // Mock/TimestampHost completes immediately on submit, so `harvest_completed()` either already
+    // reaped it or holds it until the fence reaches `ticket`. Confirm it never went through
+    // `release_unsubmitted_slots` by checking the command list transferred it cleanly.
+    assert_eq!(cl_ok.state.recorded_rt_timestamps_len_for_test(), 0);
+}
+
+#[test]
+fn same_queue_batches_consecutive_ready_segments_with_distinct_barriers() {
+    let raw_host = Arc::new(OrderRecordingHost::new());
+    let host: Arc<dyn HostGpu> = raw_host.clone();
+    let scheduler = Arc::new(ValueSyncScheduler::new());
+    let pinner: Arc<dyn GuestMemoryPinner> = Arc::new(SyntheticPinner);
+
+    let cell = AtomicU64::new(10);
+    let addr = (&cell as *const AtomicU64) as usize;
+    let va_query = make_va_query_for_range(addr, 8);
+    let q = make_queue(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        &scheduler,
+        Some(va_query.clone()),
+        Some(Arc::clone(&pinner)),
+    );
+    let buf = make_buf(&host);
+
+    // Multi-segment list: [A (unwaited), B (waited), C (unwaited), D (waited)] — all ready.
+    let cl = make_cmdlist(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        Some(va_query),
+        Some(pinner),
+    );
+    cl.state.record_fill_marker_for_test(buf, 0xA1);
+    unsafe {
+        assert_eq!(xbox_cmdlist_ext_slot_74(cl.as_void_ptr(), addr, 7, 1), S_OK);
+    }
+    cl.state.record_fill_marker_for_test(buf, 0xB1);
+    unsafe {
+        assert_eq!(
+            xbox_cmdlist_ext_slot_72(cl.as_void_ptr(), addr, 10, 0),
+            S_OK
+        );
+    }
+    cl.state.record_fill_marker_for_test(buf, 0xC1);
+    unsafe {
+        assert_eq!(xbox_cmdlist_ext_slot_74(cl.as_void_ptr(), addr, 7, 1), S_OK);
+    }
+    cl.state.record_fill_marker_for_test(buf, 0xD1);
+    close_cl(&cl);
+
+    let seg_ids: Vec<CommandListId> = cl
+        .state
+        .segment_ids_for_test()
+        .into_iter()
+        .map(|id| id.expect("seg id"))
+        .collect();
+    assert_eq!(seg_ids.len(), 4);
+    raw_host.clear_tracking();
+
+    exec_cl(&q, &cl);
+    assert_eq!(scheduler.queued_len_for_test(), 0);
+    // Note: B has bop_write on `addr`, and C does NOT wait on `addr`, so [A, b1, B, C] batch
+    // together; D waits on `addr` which B's BOP touched, so D runs in a second submit right after
+    // B's scheduled_word update!
+    let calls = raw_host.submit_calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].len(), 4);
+    assert_eq!(calls[0][0], seg_ids[0]);
+    let b1 = calls[0][1];
+    assert_eq!(calls[0][2], seg_ids[1]);
+    assert_eq!(calls[0][3], seg_ids[2]);
+    assert_eq!(calls[1].len(), 2);
+    let b2 = calls[1][0];
+    assert_eq!(calls[1][1], seg_ids[3]);
+    assert!(!seg_ids.contains(&b1));
+    assert!(!seg_ids.contains(&b2));
+
+    // Also test a pure ready waited+unwaited batch with NO intervening BOP write on the same word:
+    // all 4 segments + 2 distinct barrier command lists MUST submit in ONE `HostGpu::submit`!
+    raw_host.clear_tracking();
+    let cl2 = make_cmdlist(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        Some(make_va_query_for_range(addr, 8)),
+        Some(Arc::new(SyntheticPinner)),
+    );
+    cl2.state.record_fill_marker_for_test(buf, 0x11);
+    unsafe {
+        assert_eq!(
+            xbox_cmdlist_ext_slot_74(cl2.as_void_ptr(), addr, 7, 1),
+            S_OK
+        );
+    }
+    cl2.state.record_fill_marker_for_test(buf, 0x22);
+    let cl3 = make_cmdlist(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        Some(make_va_query_for_range(addr, 8)),
+        Some(Arc::new(SyntheticPinner)),
+    );
+    unsafe {
+        assert_eq!(
+            xbox_cmdlist_ext_slot_74(cl3.as_void_ptr(), addr, 7, 1),
+            S_OK
+        );
+    }
+    cl3.state.record_fill_marker_for_test(buf, 0x33);
+    close_cl(&cl2);
+    close_cl(&cl3);
+    let ptrs = [cl2.as_void_ptr(), cl3.as_void_ptr()];
+    unsafe {
+        crate::queue::submit::queue_execute_command_lists(
+            q.as_void_ptr(),
+            ptrs.len() as u32,
+            ptrs.as_ptr(),
+        );
+    }
+    let calls2 = raw_host.submit_calls();
+    assert_eq!(calls2.len(), 1);
+    // [seg2_0, barrier_a, seg2_1, barrier_b, seg3_0]
+    assert_eq!(calls2[0].len(), 5);
+    assert_ne!(
+        calls2[0][1], calls2[0][3],
+        "waited segments need distinct barrier cmdlists"
+    );
+    assert_eq!(
+        raw_host.events(),
+        vec![
+            "fill:0x11",
+            "global_barrier:FULL",
+            "fill:0x22",
+            "global_barrier:FULL",
+            "fill:0x33",
+            "signal:3",
+        ]
+    );
+}
+
+#[test]
+fn same_queue_batching_stops_at_bop_dep_signal_wait_and_cross_queue_wakeup() {
+    let raw_host = Arc::new(OrderRecordingHost::new());
+    let host: Arc<dyn HostGpu> = raw_host.clone();
+    let scheduler = Arc::new(ValueSyncScheduler::new());
+    let pinner: Arc<dyn GuestMemoryPinner> = Arc::new(SyntheticPinner);
+
+    let cell = AtomicU64::new(1);
+    let addr = (&cell as *const AtomicU64) as usize;
+    let va_query = make_va_query_for_range(addr, 8);
+    let buf = make_buf(&host);
+
+    // (a) Same-queue BOP clearing a flag stops batching so the following wait observes the new
+    //     scheduled value `0` instead of the stale guest RAM value `1`.
+    let q_a = make_queue(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        &scheduler,
+        Some(va_query.clone()),
+        Some(Arc::clone(&pinner)),
+    );
+    let cl_clear_then_wait = make_cmdlist(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        Some(va_query.clone()),
+        Some(Arc::clone(&pinner)),
+    );
+    cl_clear_then_wait
+        .state
+        .record_fill_marker_for_test(buf, 0x01);
+    unsafe {
+        assert_eq!(
+            xbox_cmdlist_ext_slot_72(cl_clear_then_wait.as_void_ptr(), addr, 0, 0),
+            S_OK
+        );
+        assert_eq!(
+            xbox_cmdlist_ext_slot_74(cl_clear_then_wait.as_void_ptr(), addr, 3, 1),
+            S_OK
+        );
+    }
+    cl_clear_then_wait
+        .state
+        .record_fill_marker_for_test(buf, 0x02);
+    close_cl(&cl_clear_then_wait);
+    raw_host.clear_tracking();
+    exec_cl(&q_a, &cl_clear_then_wait);
+    // First segment submitted and set scheduled_word=0; second segment MUST now block!
+    assert_eq!(raw_host.submit_calls().len(), 1);
+    assert_eq!(raw_host.events(), vec!["fill:0x1", "signal:1"]);
+    assert_eq!(scheduler.queued_len_for_test(), 1);
+    // Because MockHost completes immediately, the completion worker may already have materialized
+    // `0` into guest RAM and retired the matching `scheduled_words` entry.
+    assert!(
+        scheduler.scheduled_word_for_test(addr as u64) == Some(0)
+            || cell.load(Ordering::Acquire) == 0
+    );
+    scheduler.abort_queue(q_a.state.queue_id);
+    // Join `q_a`'s completion worker so the deferred BOP write of `0` cannot race with subtest (b).
+    drop(q_a);
+    assert_eq!(cell.load(Ordering::Acquire), 0);
+    assert_eq!(scheduler.scheduled_word_for_test(addr as u64), None);
+
+    // (b) Cross-queue wakeup: Queue B (lower queue_id) is blocked waiting on `addr == 7`; Queue A
+    //     has [A0 (no BOP), A1 (writes addr=7), A2 (no BOP)]. Queue A batches [A0, A1] and stops
+    //     right after A1 so B0 wakes and submits strictly before A2!
+    let q_b = make_queue(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        &scheduler,
+        Some(va_query.clone()),
+        Some(Arc::clone(&pinner)),
+    );
+    let q_a2 = make_queue(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        &scheduler,
+        Some(va_query.clone()),
+        Some(Arc::clone(&pinner)),
+    );
+    let cl_b = make_cmdlist(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        Some(va_query.clone()),
+        Some(Arc::clone(&pinner)),
+    );
+    unsafe {
+        assert_eq!(
+            xbox_cmdlist_ext_slot_74(cl_b.as_void_ptr(), addr, 3, 7),
+            S_OK
+        );
+    }
+    cl_b.state.record_fill_marker_for_test(buf, 0xB0);
+    close_cl(&cl_b);
+    exec_cl(&q_b, &cl_b);
+    assert_eq!(scheduler.queued_len_for_test(), 1);
+
+    let cl_a0_w = make_cmdlist(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        Some(va_query.clone()),
+        Some(Arc::clone(&pinner)),
+    );
+    cell.store(1, Ordering::Release);
+    unsafe {
+        assert_eq!(
+            xbox_cmdlist_ext_slot_74(cl_a0_w.as_void_ptr(), addr, 7, 1),
+            S_OK
+        );
+    }
+    cl_a0_w.state.record_fill_marker_for_test(buf, 0xA0);
+    close_cl(&cl_a0_w);
+    let cl_a1 = make_cmdlist(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        Some(va_query.clone()),
+        Some(Arc::clone(&pinner)),
+    );
+    cl_a1.state.record_fill_marker_for_test(buf, 0xA1);
+    unsafe {
+        assert_eq!(
+            xbox_cmdlist_ext_slot_72(cl_a1.as_void_ptr(), addr, 7, 0),
+            S_OK
+        );
+    }
+    close_cl(&cl_a1);
+    let cl_a2 = make_cmdlist(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        Some(va_query.clone()),
+        Some(Arc::clone(&pinner)),
+    );
+    cl_a2.state.record_fill_marker_for_test(buf, 0xA2);
+    close_cl(&cl_a2);
+
+    raw_host.clear_tracking();
+    let ptrs_w = [
+        cl_a0_w.as_void_ptr(),
+        cl_a1.as_void_ptr(),
+        cl_a2.as_void_ptr(),
+    ];
+    unsafe {
+        crate::queue::submit::queue_execute_command_lists(
+            q_a2.as_void_ptr(),
+            ptrs_w.len() as u32,
+            ptrs_w.as_ptr(),
+        );
+    }
+    let calls = raw_host.submit_calls();
+    assert_eq!(
+        calls.len(),
+        3,
+        "expected [barrier,A0,A1], [barrier,B0], [A2]"
+    );
+    assert_eq!(calls[0].len(), 3, "first submit: [barrier, A0, A1]");
+    assert_eq!(calls[1].len(), 2, "second submit: [barrier, B0]");
+    assert_eq!(calls[2].len(), 1, "third submit: [A2]");
+    assert_eq!(
+        raw_host.events(),
+        vec![
+            "global_barrier:FULL",
+            "fill:0xa0",
+            "fill:0xa1",
+            "signal:1",
+            "global_barrier:FULL",
+            "fill:0xb0",
+            "signal:1",
+            "fill:0xa2",
+            "signal:2",
+        ]
+    );
+    assert_eq!(scheduler.queued_len_for_test(), 0);
+    // Join subtest (b) workers so the deferred BOP write of `7` cannot race with subtest (c).
+    drop(q_a2);
+    drop(q_b);
+
+    // (c) Batching stops cleanly at a `Signal` in the same queue FIFO.
+    let q_c = make_queue(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        &scheduler,
+        Some(va_query.clone()),
+        Some(Arc::clone(&pinner)),
+    );
+    let fence_id = host.create_fence(0).expect("fence id");
+    let fence = new_fence(Arc::clone(&host), fence_id, 0, None);
+    let cl_sig_0 = make_cmdlist(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        Some(va_query.clone()),
+        Some(Arc::clone(&pinner)),
+    );
+    unsafe {
+        assert_eq!(
+            xbox_cmdlist_ext_slot_74(cl_sig_0.as_void_ptr(), addr, 7, 1),
+            S_OK
+        );
+    }
+    cl_sig_0.state.record_fill_marker_for_test(buf, 0x51);
+    close_cl(&cl_sig_0);
+    let cl_sig_1 = make_cmdlist(
+        &host,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        Some(va_query),
+        Some(pinner),
+    );
+    cl_sig_1.state.record_fill_marker_for_test(buf, 0x52);
+    close_cl(&cl_sig_1);
+
+    // Hold `q_c` with a blocked head, enqueue Signal and `cl_sig_1`, then unblock via CPU write.
+    raw_host.clear_tracking();
+    cell.store(0, Ordering::Release);
+    exec_cl(&q_c, &cl_sig_0);
+    unsafe {
+        crate::queue::submit::queue_signal(q_c.as_void_ptr(), fence.as_void_ptr(), 9);
+    }
+    exec_cl(&q_c, &cl_sig_1);
+    assert_eq!(scheduler.queued_len_for_test(), 3);
+    cell.store(1, Ordering::Release);
+    scheduler.drain_ready();
+    assert_eq!(scheduler.queued_len_for_test(), 0);
+    assert_eq!(
+        raw_host.events(),
+        vec![
+            "global_barrier:FULL",
+            "fill:0x51",
+            "signal:1",
+            "signal:9",
+            "fill:0x52",
+            "signal:2",
+        ]
+    );
+}
+
+#[test]
+fn batch_submit_failure_cleans_up_cmdlists_epoch_and_meta() {
+    let raw_host = Arc::new(OrderRecordingHost::new());
+    let host: Arc<dyn HostGpu> = raw_host.clone();
+    let scheduler = Arc::new(ValueSyncScheduler::new());
+    let pinner: Arc<dyn GuestMemoryPinner> = Arc::new(SyntheticPinner);
+    let device_timeline = Arc::new(crate::resource::DeviceTimeline::new());
+    let upload_tracker = Arc::new(UploadTracker::with_device_reapers(
+        &host,
+        None,
+        Arc::clone(&device_timeline),
+        Arc::new(crate::resource::DeferredBufferReaper::with_timeline(
+            Arc::clone(&device_timeline),
+        )),
+    ));
+
+    let cell = AtomicU64::new(1);
+    let addr = (&cell as *const AtomicU64) as usize;
+    let va_query = make_va_query_for_range(addr, 8);
+    let q = new_command_queue_for_device(
+        Arc::clone(&host),
+        upload_tracker,
+        Arc::new(DescriptorRegistry::new()),
+        D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            priority: 0,
+            flags: 0,
+            node_mask: 0,
+        },
+        DeviceOrigin::Xbox,
+        None,
+        None,
+        Some(va_query.clone()),
+    );
+    q.state
+        .set_guest_memory_access(Some(va_query.clone()), Some(Arc::clone(&pinner)));
+    unsafe {
+        (*q.as_ptr())
+            .state
+            .set_value_sync_scheduler(Arc::clone(&scheduler));
+    }
+    let buf = make_buf(&host);
+    let cl = crate::cmdlist::new_xbox_command_list_with_uma_allocator_reaper_and_timeline(
+        Arc::clone(&host),
+        Arc::new(DescriptorRegistry::new()),
+        Arc::new(BufferAddressRegistry::default()),
+        Arc::new(DualDepthUavRegistry::default()),
+        Some(Arc::new(UmaAutoImporter::new(
+            Arc::clone(&host),
+            Arc::new(BufferAddressRegistry::default()),
+            Some(va_query),
+            Some(pinner),
+            true,
+        ))),
+        None,
+        Arc::new(crate::host_handle::DeferredHostHandleReaper::new()),
+        Some(Arc::clone(&device_timeline)),
+        None,
+        Arc::new(crate::rt_control::RtControlState::with_config(
+            crate::rt_control::RtControlConfig::default(),
+        )),
+        None,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("cl");
+
+    let rec_epoch = cl.state.pin_recording_epoch_for_test();
+    assert!(device_timeline.is_epoch_active_pinned(rec_epoch));
+    cl.state.record_fill_marker_for_test(buf, 0xF1);
+    unsafe {
+        assert_eq!(xbox_cmdlist_ext_slot_74(cl.as_void_ptr(), addr, 7, 1), S_OK);
+    }
+    cl.state.record_fill_marker_for_test(buf, 0xF2);
+    close_cl(&cl);
+    let seg_ids: Vec<CommandListId> = cl
+        .state
+        .segment_ids_for_test()
+        .into_iter()
+        .map(|id| id.expect("seg id"))
+        .collect();
+    raw_host.clear_tracking();
+    raw_host.set_fail_next_submit(Some(gantry_host_api::GpuError::DeviceLost));
+
+    exec_cl(&q, &cl);
+    assert_eq!(scheduler.queued_len_for_test(), 0);
+    // Both transferred segment command lists must be destroyed.
+    for id in &seg_ids {
+        assert!(raw_host.destroyed_cmdlists().contains(id));
+    }
+    // The pooled barrier command list must be destroyed (not returned reusable) on submit error.
+    let created = raw_host.created_cmdlists();
+    assert_eq!(created.len(), 1);
+    assert!(raw_host.destroyed_cmdlists().contains(&created[0]));
+    // Epoch pin released, deferred_in_flight back to 0, reaper marked failed.
+    assert!(!device_timeline.is_epoch_active_pinned(rec_epoch));
+    assert_eq!(cl.state.deferred_in_flight_for_test(), 0);
+    assert!(
+        q.state
+            .timeline
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("timeline")
+            .reaper
+            .is_failed()
     );
 }

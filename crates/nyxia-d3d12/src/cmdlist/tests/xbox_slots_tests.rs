@@ -675,7 +675,8 @@ fn xbox_slot_70_om_set_depth_bounds_converts_nan_to_zero_and_clears_inverted_ran
         .unwrap()
         .active_segment()
         .unwrap()
-        .id;
+        .id
+        .expect("segment id");
 
     // 1. D3D12 NaN-to-0 conversion replaces any prior restrictive range, forwards, and replays.
     unsafe {
@@ -944,7 +945,8 @@ fn xbox_slot_80_dispatch_x_routes_dispatch_honors_unavailable_pso_and_ignores_fl
         .unwrap()
         .active_segment()
         .expect("compute segment")
-        .id;
+        .id
+        .expect("segment id");
     let ops = host.ops_for(compute_cmd);
     assert!(ops.contains(&"set_root_descriptor"));
     assert_eq!(ops.iter().filter(|&&op| op == "dispatch").count(), 1);
@@ -1454,7 +1456,8 @@ fn xbox_slot_80_dispatch_x_flag_matrix_div_ceil_zero_axes_no_pso_and_replay() {
         .unwrap()
         .active_segment()
         .expect("compute segment")
-        .id;
+        .id
+        .expect("segment id");
     let recorded: Vec<DispatchArgs> = host
         .captured_dispatches
         .lock()
@@ -2010,7 +2013,8 @@ fn xbox_direct_graphics_unrooted_bda_guard_and_desktop_unaffected() {
         .unwrap()
         .active_segment()
         .unwrap()
-        .id;
+        .id
+        .expect("segment id");
     let ops_after_skip = host
         .ops
         .lock()
@@ -2154,7 +2158,8 @@ fn xbox_direct_graphics_unrooted_bda_guard_and_desktop_unaffected() {
         .unwrap()
         .active_segment()
         .unwrap()
-        .id;
+        .id
+        .expect("segment id");
     let d_ops = host
         .ops
         .lock()
@@ -2516,7 +2521,8 @@ fn xbox_unbounded_psb_bitcast_guard_skips_xbox_and_preserves_desktop() {
         .unwrap()
         .active_segment()
         .unwrap()
-        .id;
+        .id
+        .expect("segment id");
     let desktop_ops = host
         .ops
         .lock()

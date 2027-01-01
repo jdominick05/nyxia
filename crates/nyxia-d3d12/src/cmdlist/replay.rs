@@ -52,6 +52,34 @@ impl ReplayEpochPinGuard {
         }
     }
 
+    /// Wrap recorded RT timestamp slots without pinning a new `DeviceTimeline` epoch so they are
+    /// committed on submit success or released automatically on abort/drop.
+    pub(crate) fn with_rt_timestamps(
+        rt_collector: Option<Arc<crate::rt_control::RtTimestampCollector>>,
+        rt_slots: Vec<crate::rt_control::RecordedRtTimestamp>,
+    ) -> Self {
+        Self {
+            timeline: None,
+            epoch: 0,
+            rt_slots,
+            rt_collector,
+        }
+    }
+
+    /// Attach recorded RT timestamp slots to an existing guard so they share its commit/release
+    /// lifecycle.
+    pub(crate) fn attach_rt_timestamps(
+        &mut self,
+        rt_collector: Option<Arc<crate::rt_control::RtTimestampCollector>>,
+        rt_slots: Vec<crate::rt_control::RecordedRtTimestamp>,
+    ) {
+        if rt_slots.is_empty() {
+            return;
+        }
+        self.rt_collector = rt_collector;
+        self.rt_slots.extend(rt_slots);
+    }
+
     /// Whether the submission needs a ticket so the replay's timestamps can be read.
     pub(crate) fn has_rt_timestamps(&self) -> bool {
         !self.rt_slots.is_empty()

@@ -411,7 +411,7 @@ fn new_command_list_with_vtbl_and_allocator(
         replay_log.begin_segment(kind);
         (
             vec![Segment {
-                id,
+                id: Some(id),
                 kind,
                 ended: false,
                 dispatch_count: 0,
@@ -611,16 +611,20 @@ pub(super) unsafe extern "win64" fn cmd_close(this: *mut c_void) -> HRESULT {
         if !seg.ended {
             let seg_id = seg.id;
             let seg_kind = seg.kind;
-            if seg_kind != gantry_host_api::command::CommandListKind::Copy {
-                let restore_res =
-                    rec.restore_shadow_indirect_chunks_to_uav(&*obj.state.host, seg_id);
-                rec.record_err_for("ShadowRestoreIndirectChunks", restore_res);
-            }
-            let r = obj.state.host.end_command_list(seg_id);
-            if let Some(seg) = rec.segments.last_mut() {
+            if let Some(seg_id) = seg_id {
+                if seg_kind != gantry_host_api::command::CommandListKind::Copy {
+                    let restore_res =
+                        rec.restore_shadow_indirect_chunks_to_uav(&*obj.state.host, seg_id);
+                    rec.record_err_for("ShadowRestoreIndirectChunks", restore_res);
+                }
+                let r = obj.state.host.end_command_list(seg_id);
+                if let Some(seg) = rec.segments.last_mut() {
+                    seg.ended = true;
+                }
+                rec.record_err_for("EndCommandList", r);
+            } else {
                 seg.ended = true;
             }
-            rec.record_err_for("EndCommandList", r);
         }
     }
     let mut inline_flush_err = None;
@@ -774,17 +778,33 @@ pub(super) unsafe fn cmd_reset_inner(
         // A list from `CreateCommandList1` has no segment before its first `Reset`.
         let kept = rec.segments.len().min(1);
         for seg in rec.segments.drain(kept..) {
-            obj.state.host.destroy_command_list(seg.id);
+            if let Some(id) = seg.id {
+                obj.state.host.destroy_command_list(id);
+            }
         }
         let wanted = default_kind_for_type(rec.list_type);
         let (seg_id, seg_kind) = if let Some(seg) = rec.segments.first_mut() {
-            let _ = obj.state.host.reset_command_list(seg.id);
+            let (id, kind) = if let Some(existing_id) = seg.id {
+                let _ = obj.state.host.reset_command_list(existing_id);
+                (existing_id, seg.kind)
+            } else {
+                // Previous segment handle was transferred directly to `ValueSyncScheduler`;
+                // allocate a fresh host command list without touching the in-flight handle.
+                let Ok(new_id) = obj.state.host.create_command_list(wanted) else {
+                    crate::trace::record_cmdlist_reset_error();
+                    crate::trace::trace_cmdlist_lifecycle_error("Reset", "create_segment_failed");
+                    return E_FAIL;
+                };
+                seg.id = Some(new_id);
+                seg.kind = wanted;
+                (new_id, wanted)
+            };
             seg.ended = false;
             seg.dispatch_count = 0;
             seg.has_recorded_work = false;
             seg.value_waits.clear();
             seg.bop_writes.clear();
-            (seg.id, seg.kind)
+            (id, kind)
         } else {
             let Ok(id) = obj.state.host.create_command_list(wanted) else {
                 crate::trace::record_cmdlist_reset_error();
@@ -792,7 +812,7 @@ pub(super) unsafe fn cmd_reset_inner(
                 return E_FAIL;
             };
             rec.segments.push(Segment {
-                id,
+                id: Some(id),
                 kind: wanted,
                 ended: false,
                 dispatch_count: 0,

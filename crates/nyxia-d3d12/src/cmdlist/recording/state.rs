@@ -305,8 +305,8 @@ impl Recording {
         if !self.seal_segment_before_next_work
             && let Some(last) = self.segments.last()
             && !last.ended
+            && let Some(id) = last.id
         {
-            let id = last.id;
             self.ensure_recording_epoch();
             return Some(id);
         }
@@ -1021,14 +1021,17 @@ impl Recording {
             && let Some(seg) = self.segments.last()
             && seg.kind == wanted
             && !seg.ended
+            && let Some(id) = seg.id
         {
-            return Some(seg.id);
+            return Some(id);
         }
         self.seal_segment_before_next_work = false;
         // End current pass and current segment if switching kind or splitting after BOP/wait.
         if self.in_pass {
-            if let Some(seg) = self.segments.last() {
-                let r = host.end_render_pass(seg.id);
+            if let Some(seg) = self.segments.last()
+                && let Some(seg_id) = seg.id
+            {
+                let r = host.end_render_pass(seg_id);
                 self.record_op(r, ReplayOpRef::EndRenderPass);
             }
             self.in_pass = false;
@@ -1037,15 +1040,19 @@ impl Recording {
             if !seg.ended {
                 let seg_id = seg.id;
                 let seg_kind = seg.kind;
-                if seg_kind != CommandListKind::Copy {
-                    let r = self.restore_shadow_indirect_chunks_to_uav(host, seg_id);
-                    self.record_err_for("ShadowRestoreIndirectChunks", r);
-                }
-                if let Some(seg) = self.segments.last_mut() {
+                if let Some(seg_id) = seg_id {
+                    if seg_kind != CommandListKind::Copy {
+                        let r = self.restore_shadow_indirect_chunks_to_uav(host, seg_id);
+                        self.record_err_for("ShadowRestoreIndirectChunks", r);
+                    }
+                    if let Some(seg) = self.segments.last_mut() {
+                        seg.ended = true;
+                    }
+                    let r = host.end_command_list(seg_id);
+                    self.record_err_for("EndCommandList", r);
+                } else {
                     seg.ended = true;
                 }
-                let r = host.end_command_list(seg_id);
-                self.record_err_for("EndCommandList", r);
             }
         }
         match host.create_command_list(wanted) {
@@ -1056,7 +1063,7 @@ impl Recording {
                     return None;
                 }
                 self.segments.push(Segment {
-                    id,
+                    id: Some(id),
                     kind: wanted,
                     ended: false,
                     dispatch_count: 0,
@@ -1165,14 +1172,17 @@ impl Recording {
             && seg.kind == CommandListKind::Compute
             && !seg.ended
         {
-            let seg_id = seg.id;
-            let r = self.restore_shadow_indirect_chunks_to_uav(host, seg_id);
-            self.record_err_for("ShadowRestoreIndirectChunks", r);
-            if let Some(seg) = self.segments.last_mut() {
+            if let Some(seg_id) = seg.id {
+                let r = self.restore_shadow_indirect_chunks_to_uav(host, seg_id);
+                self.record_err_for("ShadowRestoreIndirectChunks", r);
+                if let Some(seg) = self.segments.last_mut() {
+                    seg.ended = true;
+                }
+                let r = host.end_command_list(seg_id);
+                self.record_err_for("EndCommandList", r);
+            } else {
                 seg.ended = true;
             }
-            let r = host.end_command_list(seg_id);
-            self.record_err_for("EndCommandList", r);
         }
         let next_id = self.ensure_segment_kind(host, CommandListKind::Compute)?;
         self.has_split_compute_segments = true;
@@ -1213,15 +1223,19 @@ impl Recording {
             {
                 let seg_id = seg.id;
                 let seg_kind = seg.kind;
-                if seg_kind != CommandListKind::Copy {
-                    let r = self.restore_shadow_indirect_chunks_to_uav(host, seg_id);
-                    self.record_err_for("ShadowRestoreIndirectChunks", r);
-                }
-                if let Some(seg) = self.segments.last_mut() {
+                if let Some(seg_id) = seg_id {
+                    if seg_kind != CommandListKind::Copy {
+                        let r = self.restore_shadow_indirect_chunks_to_uav(host, seg_id);
+                        self.record_err_for("ShadowRestoreIndirectChunks", r);
+                    }
+                    if let Some(seg) = self.segments.last_mut() {
+                        seg.ended = true;
+                    }
+                    let r = host.end_command_list(seg_id);
+                    self.record_err_for("EndCommandList", r);
+                } else if let Some(seg) = self.segments.last_mut() {
                     seg.ended = true;
                 }
-                let r = host.end_command_list(seg_id);
-                self.record_err_for("EndCommandList", r);
             }
             self.seal_segment_before_next_work = false;
             self.ensure_segment_kind(host, kind)?;
@@ -1427,8 +1441,10 @@ impl Recording {
 
     pub(in crate::cmdlist) fn end_pass_if_active(&mut self, host: &dyn HostGpu) {
         if self.in_pass {
-            if let Some(seg) = self.active_segment() {
-                let r = host.end_render_pass(seg.id);
+            if let Some(seg) = self.active_segment()
+                && let Some(seg_id) = seg.id
+            {
+                let r = host.end_render_pass(seg_id);
                 self.record_op(r, ReplayOpRef::EndRenderPass);
             }
             self.in_pass = false;

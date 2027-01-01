@@ -8237,7 +8237,7 @@ fn completion_worker_reports_cpu_work_until_it_is_done() {
         query_resolves: Vec::new(),
         bop_writes: Vec::new(),
         has_shared_readbacks,
-        deferred_retire: None,
+        deferred_retires: Vec::new(),
         after: Vec::new(),
     };
     worker.enqueue(item(1, true));
