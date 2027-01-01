@@ -1650,7 +1650,8 @@ fn shadow_arena_unbound_optional_mutating_root_desc_and_segment_split() {
         .segments
         .last()
         .unwrap()
-        .id;
+        .id
+        .expect("segment id");
     {
         let mut rec = cl.state.recording.lock().unwrap();
         rec.compute_root.clear();
@@ -1677,7 +1678,8 @@ fn shadow_arena_unbound_optional_mutating_root_desc_and_segment_split() {
         .segments
         .last()
         .unwrap()
-        .id;
+        .id
+        .expect("segment id");
     assert_ne!(seg_before_id, seg_after_id);
     // Only bound param 0 was emitted onto segment 1 (stale param 1 never re-emitted).
     let emitted = test_host.root_descriptor_calls.lock().unwrap();
@@ -2260,7 +2262,8 @@ fn shadow_arena_unbound_mutating_param_without_uma_forces_segment_split() {
         .segments
         .last()
         .unwrap()
-        .id;
+        .id
+        .expect("segment id");
 
     // Clear root state leaving param 1 unbound and rebind only device-local param 0.
     // Even with zero unclamped UMA descriptors bound, `zero_unbound_params` must still contain
@@ -2340,7 +2343,8 @@ fn shadow_arena_unbound_mutating_param_without_uma_forces_segment_split() {
         .segments
         .last()
         .unwrap()
-        .id;
+        .id
+        .expect("segment id");
     assert_ne!(seg_before_id, seg_after_id);
     let emitted = test_host.root_descriptor_calls.lock().unwrap();
     assert!(emitted.iter().any(|r| r.parameter == 0));
@@ -2566,7 +2570,8 @@ fn compute_segment_split_restores_heaps_pso_roots_va_table_and_bvh_telemetry() {
         .segments
         .last()
         .unwrap()
-        .id;
+        .id
+        .expect("segment id");
     let segs_after_d1 = cl.state.recording.lock().unwrap().segments.len();
 
     // Clear tracking arrays and switch to normal VA table + unbound optional param 1.
@@ -2587,7 +2592,10 @@ fn compute_segment_split_restores_heaps_pso_roots_va_table_and_bvh_telemetry() {
     assert!(cl.state.has_split_compute_segments());
     let (segs_len, seg1_id) = {
         let rec = cl.state.recording.lock().unwrap();
-        (rec.segments.len(), rec.segments.last().unwrap().id)
+        (
+            rec.segments.len(),
+            rec.segments.last().unwrap().id.expect("segment id"),
+        )
     };
     assert_eq!(segs_len, segs_after_d1 + 1);
     assert_ne!(seg0_id, seg1_id);
@@ -2710,7 +2718,8 @@ fn clear_state_preserves_segment_bound_descriptor_params_and_forces_split() {
         .segments
         .last()
         .unwrap()
-        .id;
+        .id
+        .expect("segment id");
     assert!(
         cl.state
             .recording
@@ -2751,7 +2760,8 @@ fn clear_state_preserves_segment_bound_descriptor_params_and_forces_split() {
         .segments
         .last()
         .unwrap()
-        .id;
+        .id
+        .expect("segment id");
     assert_ne!(seg0_id, seg1_id);
     let rd_calls = test_host.root_descriptor_calls.lock().unwrap();
     assert!(rd_calls.iter().any(|r| r.parameter == 0));
@@ -15004,7 +15014,7 @@ impl SubmitScanFixture {
             dst_off,
         );
         let mut rec = cl.state.recording.lock().unwrap();
-        let id = rec.segments.last().unwrap().id;
+        let id = rec.segments.last().unwrap().id.expect("segment id");
         let result = self.fx.host.copy_buffer(id, &copy);
         assert_eq!(result, Ok(()));
         rec.record_op(

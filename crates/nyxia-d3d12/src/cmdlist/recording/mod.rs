@@ -90,7 +90,7 @@ pub(super) fn trace_cmdlist_resubmit(ops: usize, empty: bool, status: &str) {
 pub(crate) const COMPUTE_SEGMENT_MAX_DISPATCHES: u32 = 128;
 
 pub(super) struct Segment {
-    pub(super) id: CommandListId,
+    pub(super) id: Option<CommandListId>,
     pub(super) kind: CommandListKind,
     pub(super) ended: bool,
     pub(super) dispatch_count: u32,

@@ -352,7 +352,7 @@ pub(super) struct CompletionWorkItem {
     pub(super) has_shared_readbacks: bool,
     /// Deferred `Reset()` buffers to retire after `fence_value` (and any `extra_tickets`)
     /// complete on the GPU.
-    pub(super) deferred_retire: Option<DeferredBufferRetire>,
+    pub(super) deferred_retires: Vec<DeferredBufferRetire>,
     /// Writes of other queues that this work waited for; they go first.
     pub(super) after: Vec<WritesAhead>,
 }
@@ -1141,7 +1141,7 @@ impl QueueCompletionWorker {
                         // Abort remaining queued work without writing guest memory or destroying
                         // buffers on an unconfirmed fence (e.g. DeviceLost or shutdown with a
                         // stuck fence).
-                        if let Some(ret) = item.deferred_retire {
+                        for ret in item.deferred_retires {
                             ret.leak_on_abort();
                         }
                         worker_reaper.mark_failed_with_reason(aborted_gpu_fault);
@@ -1151,7 +1151,7 @@ impl QueueCompletionWorker {
                             guard.queue.drain(..).collect()
                         };
                         for queued in drained_items {
-                            if let Some(ret) = queued.deferred_retire {
+                            for ret in queued.deferred_retires {
                                 ret.leak_on_abort();
                             }
                         }
@@ -1176,7 +1176,7 @@ impl QueueCompletionWorker {
                     if !item.bop_writes.is_empty() {
                         execute_bop_writes(&item.bop_writes);
                     }
-                    if let Some(mut ret) = item.deferred_retire {
+                    for mut ret in item.deferred_retires {
                         for block in &ret.inline_blocks {
                             ret.buffer_addrs.remove_by_id(block.buf_id);
                         }

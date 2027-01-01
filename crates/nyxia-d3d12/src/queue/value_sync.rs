@@ -32,8 +32,9 @@ use gantry_host_api::resource::ResourceState;
 use gantry_host_api::{CommandListId, FenceId, GpuError, HostGpu};
 
 use crate::cmdlist::{
-    ID3D12GraphicsCommandList, PendingB4g4r4a4Readback, PendingBottomOfPipeWrite, PendingValueWait,
-    ReplayEpochPinGuard, RetainedCommandListHandles, ShadowArenaOwner, VaTableUpload,
+    COMPUTE_SEGMENT_MAX_DISPATCHES, ID3D12GraphicsCommandList, PendingB4g4r4a4Readback,
+    PendingBottomOfPipeWrite, PendingValueWait, ReplayEpochPinGuard, RetainedCommandListHandles,
+    ShadowArenaOwner, VaTableUpload,
 };
 use crate::com::ComPtr;
 use crate::dxgi::FrameSink;
@@ -61,6 +62,10 @@ use super::diag::{
 pub(crate) const DEFAULT_SAFETY_VALVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 const MAX_SAFETY_VALVE_WARNINGS: u32 = 8;
+
+/// Maximum number of consecutive ready segments from one queue FIFO coalesced into a single
+/// batched `HostGpu::submit` call.
+const MAX_BATCH_SEGMENTS: usize = 64;
 
 static NEXT_QUEUE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -130,6 +135,56 @@ pub(crate) fn record_scheduled_bop_writes(
 fn wait_watches_any_word(wait: PendingValueWait, touched: &[u64]) -> bool {
     touched.contains(&wait.address)
         || (wait.is_64 && touched.contains(&wait.address.wrapping_add(4)))
+}
+
+fn push_bop_words(out: &mut Vec<u64>, writes: &[PendingBottomOfPipeWrite]) {
+    for &write in writes {
+        match write {
+            PendingBottomOfPipeWrite::U32 { address, .. } => {
+                if address != 0 && address.is_multiple_of(4) {
+                    out.push(address);
+                }
+            }
+            PendingBottomOfPipeWrite::U64 { address, .. } => {
+                if address != 0 && address.is_multiple_of(8) {
+                    out.push(address);
+                    out.push(address.wrapping_add(4));
+                }
+            }
+        }
+    }
+}
+
+fn bop_writes_touch_other_blocked_head(
+    all_queues: &BTreeMap<u64, VecDeque<QueuedWork>>,
+    scheduled_words: &HashMap<u64, (u32, u64)>,
+    exclude_queue: u64,
+    writes: &[PendingBottomOfPipeWrite],
+) -> bool {
+    if writes.is_empty() {
+        return false;
+    }
+    let mut touched = Vec::with_capacity(writes.len().saturating_mul(2));
+    push_bop_words(&mut touched, writes);
+    if touched.is_empty() {
+        return false;
+    }
+    for (&other_qid, other_fifo) in all_queues {
+        if other_qid == exclude_queue {
+            continue;
+        }
+        if let Some(head) = other_fifo.front()
+            && let QueuedWorkKind::Segment(other_seg) = &head.kind
+            && other_seg
+                .value_waits
+                .iter()
+                .any(|&w| wait_watches_any_word(w, &touched))
+            && !head.is_ready(other_qid, all_queues, scheduled_words)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn read_verified_guest_u32(
@@ -413,7 +468,6 @@ impl SharedListSubmissionMeta {
         Vec<QueuedQueryResolve>,
         Option<DeferredBufferRetire>,
     ) {
-        self.commit_va_uploads_if_pending();
         {
             let mut last = self
                 .last_submitted_ticket
@@ -425,6 +479,9 @@ impl SharedListSubmissionMeta {
         if prev != 1 {
             return (Vec::new(), Vec::new(), Vec::new(), None);
         }
+        // Publish recorded/replayed VA-table uploads only once all segments of this list have been
+        // submitted to the host queue so no later deferred segment's copy is exposed early.
+        self.commit_va_uploads_if_pending();
         self.transition_epochs(reaper, ticket);
         let deferred_retire = if let Some(cl) = self.cl_for_epoch_and_scratch.as_ref() {
             self.deferred_released.store(true, Ordering::Release);
@@ -542,6 +599,8 @@ pub(super) struct DeferredSegment {
     pub(super) cmd_id: Option<CommandListId>,
     pub(super) value_waits: Vec<PendingValueWait>,
     pub(super) bop_writes: Vec<PendingBottomOfPipeWrite>,
+    pub(super) dispatch_count: u32,
+    pub(super) split_compute: bool,
     pub(super) pinner: Option<Arc<dyn GuestMemoryPinner>>,
     pub(super) va_query: Option<VirtualAllocationQueryCallback>,
     pub(super) scheduler_weak: Option<Weak<ValueSyncScheduler>>,
@@ -904,6 +963,10 @@ impl ValueSyncScheduler {
     }
 
     fn drain_ready_locked(&self) {
+        enum DrainPick {
+            Single(Box<QueuedWork>),
+            SegmentBatch(Vec<DeferredSegment>),
+        }
         loop {
             let now = Instant::now();
             let candidate = {
@@ -917,20 +980,107 @@ impl ValueSyncScheduler {
                         break;
                     }
                 }
-                let mut found = if let Some(qid) = ready_qid {
-                    st.queues.get_mut(&qid).and_then(VecDeque::pop_front)
-                } else {
-                    None
-                };
-                if found.is_none() && !st.queues.is_empty() {
-                    // Stamp `blocked_since` only on heads that are currently blocked at the front.
-                    for fifo in st.queues.values_mut() {
-                        if let Some(head) = fifo.front_mut() {
-                            head.blocked_since.get_or_insert(now);
+                let pick = if let Some(qid) = ready_qid {
+                    let first = st.queues.get_mut(&qid).and_then(VecDeque::pop_front);
+                    match first {
+                        Some(QueuedWork {
+                            kind: QueuedWorkKind::Segment(first_seg),
+                            ..
+                        }) => {
+                            let first_arena_ptr = first_seg
+                                .shared
+                                .shadow_arena
+                                .as_ref()
+                                .map(|sa| Arc::as_ptr(sa) as usize);
+                            let mut batch_dispatches = first_seg.dispatch_count;
+                            let mut batch_split_compute = first_seg.split_compute;
+                            let mut batch_bop_words: Vec<u64> = Vec::new();
+                            let mut stop_after = bop_writes_touch_other_blocked_head(
+                                &st.queues,
+                                &st.scheduled_words,
+                                qid,
+                                &first_seg.bop_writes,
+                            );
+                            push_bop_words(&mut batch_bop_words, &first_seg.bop_writes);
+                            let mut batch = vec![first_seg];
+                            while !stop_after && batch.len() < MAX_BATCH_SEGMENTS {
+                                let can_take = {
+                                    let st_ref = &st;
+                                    let Some(fifo) = st_ref.queues.get(&qid) else {
+                                        break;
+                                    };
+                                    let Some(next) = fifo.front() else {
+                                        break;
+                                    };
+                                    let QueuedWorkKind::Segment(next_seg) = &next.kind else {
+                                        break;
+                                    };
+                                    let next_arena_ptr = next_seg
+                                        .shared
+                                        .shadow_arena
+                                        .as_ref()
+                                        .map(|sa| Arc::as_ptr(sa) as usize);
+                                    if next_arena_ptr != first_arena_ptr {
+                                        break;
+                                    }
+                                    if !batch_bop_words.is_empty()
+                                        && next_seg
+                                            .value_waits
+                                            .iter()
+                                            .any(|&w| wait_watches_any_word(w, &batch_bop_words))
+                                    {
+                                        break;
+                                    }
+                                    if (batch_split_compute || next_seg.split_compute)
+                                        && batch_dispatches.saturating_add(next_seg.dispatch_count)
+                                            > COMPUTE_SEGMENT_MAX_DISPATCHES
+                                    {
+                                        break;
+                                    }
+                                    next.is_ready(qid, &st_ref.queues, &st_ref.scheduled_words)
+                                };
+                                if !can_take {
+                                    break;
+                                }
+                                let Some(QueuedWork {
+                                    kind: QueuedWorkKind::Segment(next_seg),
+                                    ..
+                                }) = st.queues.get_mut(&qid).and_then(VecDeque::pop_front)
+                                else {
+                                    break;
+                                };
+                                batch_dispatches =
+                                    batch_dispatches.saturating_add(next_seg.dispatch_count);
+                                batch_split_compute |= next_seg.split_compute;
+                                stop_after = bop_writes_touch_other_blocked_head(
+                                    &st.queues,
+                                    &st.scheduled_words,
+                                    qid,
+                                    &next_seg.bop_writes,
+                                );
+                                push_bop_words(&mut batch_bop_words, &next_seg.bop_writes);
+                                batch.push(next_seg);
+                            }
+                            self.queued_count.fetch_sub(batch.len(), Ordering::AcqRel);
+                            Some(DrainPick::SegmentBatch(batch))
                         }
+                        Some(other) => {
+                            self.queued_count.fetch_sub(1, Ordering::AcqRel);
+                            Some(DrainPick::Single(Box::new(other)))
+                        }
+                        None => None,
                     }
-                    let timed_out_qid =
-                        st.queues
+                } else {
+                    let mut forced = None;
+                    if !st.queues.is_empty() {
+                        // Stamp `blocked_since` only on heads that are currently blocked at the front.
+                        for fifo in st.queues.values_mut() {
+                            if let Some(head) = fifo.front_mut() {
+                                head.blocked_since.get_or_insert(now);
+                            }
+                        }
+                        let timed_out_qid = st
+                            .queues
                             .iter()
                             .filter_map(|(&qid, fifo)| {
                                 let head = fifo.front()?;
@@ -940,30 +1090,36 @@ impl ValueSyncScheduler {
                             })
                             .min()
                             .map(|(_, _, qid)| qid);
-                    if let Some(qid) = timed_out_qid
-                        && let Some(fifo) = st.queues.get_mut(&qid)
-                    {
-                        found = fifo.pop_front();
-                        if found.is_some() && st.force_release_warnings < MAX_SAFETY_VALVE_WARNINGS
+                        if let Some(qid) = timed_out_qid
+                            && let Some(fifo) = st.queues.get_mut(&qid)
                         {
-                            st.force_release_warnings += 1;
-                            eprintln!(
-                                "[nyxia-d3d12] value_sync safety valve force-released blocked queue head (timeout_ms={})",
-                                self.safety_valve_timeout.as_millis()
-                            );
+                            forced = fifo.pop_front();
+                            if forced.is_some()
+                                && st.force_release_warnings < MAX_SAFETY_VALVE_WARNINGS
+                            {
+                                st.force_release_warnings += 1;
+                                eprintln!(
+                                    "[nyxia-d3d12] value_sync safety valve force-released blocked queue head (timeout_ms={})",
+                                    self.safety_valve_timeout.as_millis()
+                                );
+                            }
                         }
                     }
-                }
-                if found.is_some() {
-                    self.queued_count.fetch_sub(1, Ordering::AcqRel);
-                }
+                    if forced.is_some() {
+                        self.queued_count.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    forced.map(|w| DrainPick::Single(Box::new(w)))
+                };
                 st.queues.retain(|_, fifo| !fifo.is_empty());
-                found
+                pick
             };
-            let Some(work) = candidate else {
+            let Some(pick) = candidate else {
                 break;
             };
-            execute_queued_work(work, self);
+            match pick {
+                DrainPick::Single(work) => execute_queued_work(*work, self),
+                DrainPick::SegmentBatch(batch) => execute_queued_segment_batch(batch, self),
+            }
         }
     }
 
@@ -1016,7 +1172,7 @@ impl ValueSyncScheduler {
 
 fn execute_queued_work(work: QueuedWork, scheduler: &ValueSyncScheduler) {
     match work.kind {
-        QueuedWorkKind::Segment(seg) => execute_queued_segment(seg, scheduler),
+        QueuedWorkKind::Segment(seg) => execute_queued_segment_batch(vec![seg], scheduler),
         QueuedWorkKind::Signal {
             queue_ctx,
             fence,
@@ -1034,66 +1190,103 @@ fn execute_queued_work(work: QueuedWork, scheduler: &ValueSyncScheduler) {
     }
 }
 
-fn execute_queued_segment(mut seg: DeferredSegment, scheduler: &ValueSyncScheduler) {
-    let Some(seg_cmd) = seg.cmd_id.take() else {
+fn execute_queued_segment_batch(batch: Vec<DeferredSegment>, scheduler: &ValueSyncScheduler) {
+    let mut entries: Vec<(DeferredSegment, CommandListId)> = Vec::with_capacity(batch.len());
+    for mut seg in batch {
+        if let Some(cmd_id) = seg.cmd_id.take() {
+            entries.push((seg, cmd_id));
+        }
+    }
+    let Some(first) = entries.first() else {
         return;
     };
-    let ctx = &seg.queue_ctx;
+    let ctx = first.0.queue_ctx.clone();
     if ctx.quiet_exit() {
-        ctx.host.destroy_command_list(seg_cmd);
+        for (_, seg_cmd) in &entries {
+            ctx.host.destroy_command_list(*seg_cmd);
+        }
         return;
     }
 
-    // Acquire a tiny pooled barrier command list when this segment carried value waits so prior
-    // GPU writes from the producing queue are guaranteed cache-visible on the host queue.
-    let barrier_cmd = if !seg.value_waits.is_empty() {
-        match ctx.acquire_sync_cmdlist() {
-            Ok(cmd) => {
-                let rec = (|| {
-                    ctx.host.begin_command_list(cmd)?;
-                    match ctx.host.global_barriers(cmd, &[GlobalBarrier::FULL]) {
-                        Ok(()) => {}
-                        Err(GpuError::Unsupported(_)) => {
-                            let _ = ctx.host.end_command_list(cmd);
-                            return Err(GpuError::Unsupported("global barriers"));
-                        }
-                        Err(e) => return Err(e),
-                    }
-                    ctx.host.end_command_list(cmd)
-                })();
-                match rec {
-                    Ok(()) => Some(cmd),
+    // Acquire a distinct pooled barrier command list immediately before each segment that carried
+    // value waits so prior GPU writes from producing queues are guaranteed cache-visible on the
+    // host queue (never reusing one `CommandListId` twice inside a single `SubmitDesc`).
+    let mut barrier_cmds: Vec<CommandListId> = Vec::new();
+    let mut ids: Vec<CommandListId> = Vec::with_capacity(entries.len());
+    for (seg, seg_cmd) in &entries {
+        if !seg.value_waits.is_empty()
+            && let Ok(cmd) = ctx.acquire_sync_cmdlist()
+        {
+            let rec = (|| {
+                ctx.host.begin_command_list(cmd)?;
+                match ctx.host.global_barriers(cmd, &[GlobalBarrier::FULL]) {
+                    Ok(()) => {}
                     Err(GpuError::Unsupported(_)) => {
-                        ctx.release_sync_cmdlist(cmd, true);
-                        None
+                        let _ = ctx.host.end_command_list(cmd);
+                        return Err(GpuError::Unsupported("global barriers"));
                     }
-                    Err(_) => {
-                        ctx.release_sync_cmdlist(cmd, false);
-                        None
-                    }
+                    Err(e) => return Err(e),
+                }
+                ctx.host.end_command_list(cmd)
+            })();
+            match rec {
+                Ok(()) => {
+                    barrier_cmds.push(cmd);
+                    ids.push(cmd);
+                }
+                Err(GpuError::Unsupported(_)) => {
+                    ctx.release_sync_cmdlist(cmd, true);
+                }
+                Err(_) => {
+                    ctx.release_sync_cmdlist(cmd, false);
                 }
             }
-            Err(_) => None,
         }
-    } else {
-        None
+        ids.push(*seg_cmd);
+    }
+
+    let cleanup_cmds = |barrier_cmds: &[CommandListId],
+                        entries: &[(DeferredSegment, CommandListId)],
+                        barriers_reusable: bool| {
+        for &bcmd in barrier_cmds {
+            ctx.release_sync_cmdlist(bcmd, barriers_reusable);
+        }
+        for &(_, seg_cmd) in entries {
+            ctx.host.destroy_command_list(seg_cmd);
+        }
     };
 
-    let _submit_gate = seg
-        .shared
-        .shadow_arena
-        .as_deref()
-        .filter(|sa| seg.shared.is_shadow_mode || sa.has_any())
-        .map(|sa| sa.lock_submit_gate());
-
-    let _reconcile_read_guard = if !seg.shared.referenced_shadow_heaps.is_empty() {
+    let submit_gate_arena = entries.iter().find_map(|(seg, _)| {
         seg.shared
             .shadow_arena
-            .as_deref()
-            .map(|sa| sa.read_reconcile_gate())
-    } else {
-        None
-    };
+            .as_ref()
+            .filter(|sa| seg.shared.is_shadow_mode || sa.has_any())
+            .map(Arc::clone)
+    });
+    let _submit_gate = submit_gate_arena.as_deref().map(|sa| sa.lock_submit_gate());
+
+    let reconcile_arena = entries.iter().find_map(|(seg, _)| {
+        (!seg.shared.referenced_shadow_heaps.is_empty())
+            .then_some(seg.shared.shadow_arena.as_ref())
+            .flatten()
+            .map(Arc::clone)
+    });
+    let _reconcile_read_guard = reconcile_arena
+        .as_deref()
+        .map(|sa| sa.read_reconcile_gate());
+
+    // Count unique lists in this batch for diagnostics and to know accurately which lists will
+    // reach `remaining_segments == 0` when this batch submits.
+    let mut shared_counts: Vec<(usize, usize)> = Vec::new();
+    for (seg, _) in &entries {
+        let ptr = Arc::as_ptr(&seg.shared) as usize;
+        if let Some((_, count)) = shared_counts.iter_mut().find(|(p, _)| *p == ptr) {
+            *count += 1;
+        } else {
+            shared_counts.push((ptr, 1));
+        }
+    }
+    let batch_list_count = shared_counts.len() as u32;
 
     let mut tl_guard = ctx.timeline.lock().unwrap_or_else(|p| p.into_inner());
     if tl_guard.is_none() {
@@ -1113,16 +1306,13 @@ fn execute_queued_segment(mut seg: DeferredSegment, scheduler: &ValueSyncSchedul
             }
             Err(error) => {
                 drop(tl_guard);
-                if let Some(bcmd) = barrier_cmd {
-                    ctx.release_sync_cmdlist(bcmd, true);
-                }
-                ctx.host.destroy_command_list(seg_cmd);
+                cleanup_cmds(&barrier_cmds, &entries, true);
                 report_queue_diag_failure(
                     QueueDiagOperation::ExecuteCommandLists,
                     QueueDiagStage::Submit,
                     ctx.desc,
-                    1,
-                    1,
+                    batch_list_count,
+                    ids.len(),
                     None,
                     Some(true),
                     &error,
@@ -1133,46 +1323,55 @@ fn execute_queued_segment(mut seg: DeferredSegment, scheduler: &ValueSyncSchedul
     }
     let Some(tl) = tl_guard.as_mut() else {
         drop(tl_guard);
-        if let Some(bcmd) = barrier_cmd {
-            ctx.release_sync_cmdlist(bcmd, true);
-        }
-        ctx.host.destroy_command_list(seg_cmd);
+        cleanup_cmds(&barrier_cmds, &entries, true);
         return;
     };
     if tl.reaper.is_failed() {
         drop(tl_guard);
-        if let Some(bcmd) = barrier_cmd {
-            ctx.release_sync_cmdlist(bcmd, true);
-        }
-        ctx.host.destroy_command_list(seg_cmd);
+        cleanup_cmds(&barrier_cmds, &entries, true);
         report_queue_diag_failure(
             QueueDiagOperation::ExecuteCommandLists,
             QueueDiagStage::ReaperFailed,
             ctx.desc,
-            1,
-            1,
+            batch_list_count,
+            ids.len(),
             None,
             Some(true),
             &GpuError::DeviceLost,
         );
         return;
     }
-    let is_last = seg.shared.remaining_segments.load(Ordering::Acquire) == 1;
-    let may_need_deferred_retire = is_last
-        && seg
-            .shared
-            .cl_for_epoch_and_scratch
-            .as_ref()
-            .is_some_and(|cl| cl.state.has_deferred_reset_buffers_for_worker());
-    let may_need_worker = !seg.bop_writes.is_empty()
-        || may_need_deferred_retire
-        || (is_last
-            && (!seg
+
+    let mut checked_shared: Vec<usize> = Vec::new();
+    let mut may_need_worker = entries.iter().any(|(seg, _)| !seg.bop_writes.is_empty());
+    if !may_need_worker {
+        for (seg, _) in &entries {
+            let ptr = Arc::as_ptr(&seg.shared) as usize;
+            if checked_shared.contains(&ptr) {
+                continue;
+            }
+            checked_shared.push(ptr);
+            let batch_count = shared_counts
+                .iter()
+                .find(|(p, _)| *p == ptr)
+                .map_or(0, |&(_, c)| c);
+            let completes_list =
+                batch_count >= seg.shared.remaining_segments.load(Ordering::Acquire);
+            if !completes_list {
+                continue;
+            }
+            let may_need_deferred_retire = seg
                 .shared
-                .pending_rbs
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .is_empty()
+                .cl_for_epoch_and_scratch
+                .as_ref()
+                .is_some_and(|cl| cl.state.has_deferred_reset_buffers_for_worker());
+            if may_need_deferred_retire
+                || !seg
+                    .shared
+                    .pending_rbs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .is_empty()
                 || !seg
                     .shared
                     .pending_uma_copies
@@ -1184,22 +1383,25 @@ fn execute_queued_segment(mut seg: DeferredSegment, scheduler: &ValueSyncSchedul
                     .pending_query_resolves
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .is_empty()));
+                    .is_empty()
+            {
+                may_need_worker = true;
+                break;
+            }
+        }
+    }
     if may_need_worker && tl.worker.is_none() {
         match QueueCompletionWorker::new(&tl.reaper, &ctx.writes.own) {
             Ok(w) => tl.worker = Some(w),
             Err(error) => {
                 drop(tl_guard);
-                if let Some(bcmd) = barrier_cmd {
-                    ctx.release_sync_cmdlist(bcmd, true);
-                }
-                ctx.host.destroy_command_list(seg_cmd);
+                cleanup_cmds(&barrier_cmds, &entries, true);
                 report_queue_diag_failure(
                     QueueDiagOperation::ExecuteCommandLists,
                     QueueDiagStage::Submit,
                     ctx.desc,
-                    1,
-                    1,
+                    batch_list_count,
+                    ids.len(),
                     None,
                     Some(true),
                     &error,
@@ -1211,80 +1413,94 @@ fn execute_queued_segment(mut seg: DeferredSegment, scheduler: &ValueSyncSchedul
 
     let ticket = tl.next_ticket;
     let fence = tl.reaper.fence();
-    let mut ids = [seg_cmd; 2];
-    let id_count = if let Some(bcmd) = barrier_cmd {
-        ids[0] = bcmd;
-        ids[1] = seg_cmd;
-        2
-    } else {
-        1
-    };
     crate::trace::record_command_list_submission();
-    let submit_res = ctx
-        .host
-        .submit(&SubmitDesc::new(&ids[..id_count]).signalling(fence, ticket));
-    if let Some(bcmd) = barrier_cmd {
-        ctx.release_sync_cmdlist(bcmd, submit_res.is_ok());
-    }
-    ctx.host.destroy_command_list(seg_cmd);
+    let submit_res = {
+        let _cost = crate::frame_cost::scope(crate::frame_cost::Category::Submit);
+        ctx.host
+            .submit(&SubmitDesc::new(&ids).signalling(fence, ticket))
+    };
+    cleanup_cmds(&barrier_cmds, &entries, submit_res.is_ok());
+    let id_count = ids.len();
     match submit_res {
         Ok(()) => {
             tl.next_ticket = tl.next_ticket.saturating_add(1);
             tl.reaper.record_submitted(ticket);
-            for heap in seg.shared.referenced_shadow_heaps.iter() {
-                crate::cmdlist::shadow_arena::record_heap_submit_ticket(heap, &tl.reaper, ticket);
+            let mut recorded_heaps: Vec<usize> = Vec::new();
+            for (seg, _) in &entries {
+                for heap in seg.shared.referenced_shadow_heaps.iter() {
+                    let key = Arc::as_ptr(heap) as usize;
+                    if !recorded_heaps.contains(&key) {
+                        recorded_heaps.push(key);
+                        crate::cmdlist::shadow_arena::record_heap_submit_ticket(
+                            heap, &tl.reaper, ticket,
+                        );
+                    }
+                }
             }
             drop(_reconcile_read_guard);
-            let (pending_rbs, pending_uma_copies, pending_query_resolves, deferred_retire) = seg
-                .shared
-                .finish_segment_on_submit_ok(&ctx.host, &tl.reaper, ticket);
-            let has_shared_readbacks = !pending_rbs.is_empty();
-            if has_shared_readbacks {
-                crate::cmdlist::enqueue_b4g4r4a4_readbacks_shared(
-                    Arc::clone(&ctx.host),
-                    fence,
-                    ticket,
-                    pending_rbs,
-                );
+
+            let mut all_uma_copies: Vec<QueuedGuestUmaCopy> = Vec::new();
+            let mut all_query_resolves: Vec<QueuedQueryResolve> = Vec::new();
+            let mut all_bops: Vec<QueuedBopWrite> = Vec::new();
+            let mut all_deferred_retires: Vec<DeferredBufferRetire> = Vec::new();
+            let mut any_shared_readbacks = false;
+
+            for (mut seg, _) in entries {
+                let (pending_rbs, pending_uma_copies, pending_query_resolves, deferred_retire) =
+                    seg.shared
+                        .finish_segment_on_submit_ok(&ctx.host, &tl.reaper, ticket);
+                if !pending_rbs.is_empty() {
+                    any_shared_readbacks = true;
+                    crate::cmdlist::enqueue_b4g4r4a4_readbacks_shared(
+                        Arc::clone(&ctx.host),
+                        fence,
+                        ticket,
+                        pending_rbs,
+                    );
+                }
+                all_uma_copies.extend(pending_uma_copies);
+                all_query_resolves.extend(pending_query_resolves);
+                if let Some(ret) = deferred_retire {
+                    all_deferred_retires.push(ret);
+                }
+                let scheduled = std::mem::take(&mut seg.bop_writes);
+                let gens = scheduler.note_bop_writes_scheduled(&scheduled);
+                all_bops.extend(scheduled.into_iter().zip(gens).map(|(write, bop_gen)| {
+                    QueuedBopWrite {
+                        write,
+                        pinner: seg.pinner.clone(),
+                        bop_gen,
+                        scheduler: seg.scheduler_weak.clone(),
+                    }
+                }));
             }
-            let scheduled = std::mem::take(&mut seg.bop_writes);
-            let gens = scheduler.note_bop_writes_scheduled(&scheduled);
-            let queued_bops: Vec<QueuedBopWrite> = scheduled
-                .into_iter()
-                .zip(gens)
-                .map(|(write, bop_gen)| QueuedBopWrite {
-                    write,
-                    pinner: seg.pinner.clone(),
-                    bop_gen,
-                    scheduler: seg.scheduler_weak.clone(),
-                })
-                .collect();
-            let needs_worker = !queued_bops.is_empty()
-                || !pending_uma_copies.is_empty()
-                || !pending_query_resolves.is_empty()
-                || has_shared_readbacks
-                || deferred_retire.is_some();
-            let mut deferred_retire_fallback: Option<DeferredBufferRetire> = None;
+
+            let needs_worker = !all_bops.is_empty()
+                || !all_uma_copies.is_empty()
+                || !all_query_resolves.is_empty()
+                || any_shared_readbacks
+                || !all_deferred_retires.is_empty();
+            let mut deferred_retire_fallback: Vec<DeferredBufferRetire> = Vec::new();
             if needs_worker {
                 if let Some(worker) = tl.worker.as_ref() {
                     worker.enqueue(CompletionWorkItem {
                         fence_value: ticket,
-                        uma_copies: pending_uma_copies,
-                        query_resolves: pending_query_resolves,
-                        bop_writes: queued_bops,
-                        has_shared_readbacks,
-                        deferred_retire,
+                        uma_copies: all_uma_copies,
+                        query_resolves: all_query_resolves,
+                        bop_writes: all_bops,
+                        has_shared_readbacks: any_shared_readbacks,
+                        deferred_retires: all_deferred_retires,
                         after: ctx.writes.waited(),
                     });
                     tl.last_worker_ticket = ticket;
                 } else {
-                    deferred_retire_fallback = deferred_retire;
+                    deferred_retire_fallback = all_deferred_retires;
                 }
             }
             let reaper = Arc::clone(&tl.reaper);
             drop(tl_guard);
             drop(_submit_gate);
-            if let Some(mut ret) = deferred_retire_fallback {
+            for mut ret in deferred_retire_fallback {
                 ret.extra_tickets.push((Arc::clone(&reaper), ticket));
                 ret.wait_and_retire_sync(&ctx.host);
             }
@@ -1296,7 +1512,7 @@ fn execute_queued_segment(mut seg: DeferredSegment, scheduler: &ValueSyncSchedul
             trace_queue_submit_ok(
                 QueueDiagOperation::ExecuteCommandLists,
                 ctx.desc,
-                1,
+                batch_list_count,
                 id_count,
                 None,
             );
@@ -1314,7 +1530,7 @@ fn execute_queued_segment(mut seg: DeferredSegment, scheduler: &ValueSyncSchedul
                 QueueDiagOperation::ExecuteCommandLists,
                 QueueDiagStage::Submit,
                 ctx.desc,
-                1,
+                batch_list_count,
                 id_count,
                 None,
                 Some(true),

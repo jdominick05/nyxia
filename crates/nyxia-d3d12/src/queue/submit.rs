@@ -544,30 +544,44 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             .is_some_and(|cl| cl.state.has_value_waits())
     });
     if queue_has_deferred || any_value_waits {
+        enum SyncListPlan {
+            Direct,
+            Replayed {
+                segs: Vec<crate::cmdlist::MaterializedSyncSegment>,
+                boundary_group: Option<u64>,
+                va_uploads: Vec<crate::cmdlist::VaTableUpload>,
+                replay_epoch: crate::cmdlist::ReplayEpochPinGuard,
+            },
+        }
+        let destroy_replayed_plans = |plans: Vec<SyncListPlan>| {
+            for plan in plans {
+                if let SyncListPlan::Replayed { segs, .. } = plan {
+                    for seg in segs {
+                        obj.state.host.destroy_command_list(seg.id);
+                    }
+                }
+            }
+        };
         let mut validated_sync_lists: Vec<&ID3D12GraphicsCommandList> =
             Vec::with_capacity(slice.len());
-        let mut materialized_lists: Vec<(
-            Vec<crate::cmdlist::MaterializedSyncSegment>,
-            Option<u64>,
-            Vec<crate::cmdlist::VaTableUpload>,
-            crate::cmdlist::ReplayEpochPinGuard,
-        )> = Vec::with_capacity(slice.len());
+        let mut list_plans: Vec<SyncListPlan> = Vec::with_capacity(slice.len());
         let mut boundary_guard;
         let mut scan_replays;
+        // Phase 1: validate all lists and materialize ONLY lists that require replay. Recorded
+        // segments, VA-table uploads, and RT timestamps of `Direct` lists stay untouched until
+        // after all validation and pre-submit copy/reconcile steps succeed.
         'sync_mat: loop {
             validated_sync_lists.clear();
-            materialized_lists.clear();
+            list_plans.clear();
             boundary_guard =
                 crate::frame_inspect::PendingBoundaryGuard::new(Arc::clone(&obj.state.host));
             scan_replays = 0u64;
+            let watched_capture = crate::frame_inspect::is_capturing()
+                && crate::frame_inspect::has_watched_textures();
             for (idx, &ptr) in slice.iter().enumerate() {
                 // SAFETY: Valid `ID3D12GraphicsCommandList` pointer.
                 let Some(cl) = (unsafe { ID3D12GraphicsCommandList::from_raw(ptr) }) else {
-                    for (segs, _, _, _) in materialized_lists.drain(..) {
-                        for seg in segs {
-                            obj.state.host.destroy_command_list(seg.id);
-                        }
-                    }
+                    destroy_replayed_plans(list_plans);
                     crate::trace::trace_queue_cmdlist_skipped(
                         "null_or_invalid_cmdlist",
                         idx as u32,
@@ -575,57 +589,73 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     );
                     return;
                 };
-                if cl.state.collect_closed_segments_for_submit().is_none() {
-                    for (segs, _, _, _) in materialized_lists.drain(..) {
-                        for seg in segs {
-                            obj.state.host.destroy_command_list(seg.id);
-                        }
-                    }
+                let Some((segs, resubmitted)) = cl.state.collect_closed_segments_for_submit()
+                else {
+                    destroy_replayed_plans(list_plans);
                     crate::trace::trace_queue_cmdlist_skipped(
                         "not_closed",
                         idx as u32,
                         num_command_lists,
                     );
                     return;
-                }
-                if submit_scan
+                };
+                let dup_in_batch = validated_sync_lists
+                    .iter()
+                    .any(|prev| std::ptr::eq(*prev, cl));
+                let needs_resubmit_replay = resubmitted || dup_in_batch;
+                let scan_replay = submit_scan
                     .as_ref()
-                    .is_some_and(|scan| scan.forces_replay(idx))
-                {
+                    .is_some_and(|scan| scan.forces_replay(idx));
+                if scan_replay {
                     scan_replays += 1;
                 }
-                match cl.state.materialize_sync_segments_for_submit() {
-                    Ok((segs, boundary_group, va_uploads, replay_epoch)) => {
-                        if let Some(group) = boundary_group {
-                            boundary_guard.push(group);
-                        }
-                        validated_sync_lists.push(cl);
-                        materialized_lists.push((segs, boundary_group, va_uploads, replay_epoch));
-                    }
-                    Err(error) => {
-                        for (segs, _, _, _) in materialized_lists.drain(..) {
-                            for seg in segs {
-                                obj.state.host.destroy_command_list(seg.id);
+                let needs_replay =
+                    needs_resubmit_replay || scan_replay || watched_capture || segs.is_empty();
+                if needs_replay {
+                    let _cost = frame_cost::scope(if crate::frame_inspect::is_capturing() {
+                        Category::DiagCapture
+                    } else if needs_resubmit_replay {
+                        Category::Replay
+                    } else {
+                        Category::DiagSubmitScan
+                    });
+                    match cl.state.materialize_sync_segments_for_submit() {
+                        Ok((segs, boundary_group, va_uploads, replay_epoch)) => {
+                            if let Some(group) = boundary_group {
+                                boundary_guard.push(group);
                             }
+                            validated_sync_lists.push(cl);
+                            list_plans.push(SyncListPlan::Replayed {
+                                segs,
+                                boundary_group,
+                                va_uploads,
+                                replay_epoch,
+                            });
                         }
-                        if let Some(scan) = submit_scan.take()
-                            && let Some(sa) = submit_arena.as_deref()
-                        {
-                            scan.revert(sa);
-                            continue 'sync_mat;
+                        Err(error) => {
+                            destroy_replayed_plans(std::mem::take(&mut list_plans));
+                            if let Some(scan) = submit_scan.take()
+                                && let Some(sa) = submit_arena.as_deref()
+                            {
+                                scan.revert(sa);
+                                continue 'sync_mat;
+                            }
+                            report_queue_diag_failure(
+                                QueueDiagOperation::ExecuteCommandLists,
+                                QueueDiagStage::Replay,
+                                obj.state.desc,
+                                num_command_lists,
+                                0,
+                                None,
+                                Some(true),
+                                &error,
+                            );
+                            return;
                         }
-                        report_queue_diag_failure(
-                            QueueDiagOperation::ExecuteCommandLists,
-                            QueueDiagStage::Replay,
-                            obj.state.desc,
-                            num_command_lists,
-                            0,
-                            None,
-                            Some(true),
-                            &error,
-                        );
-                        return;
                     }
+                } else {
+                    validated_sync_lists.push(cl);
+                    list_plans.push(SyncListPlan::Direct);
                 }
             }
             break;
@@ -636,6 +666,8 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 ..crate::trace::ShadowSubmitScanCounts::default()
             });
         }
+        // Phase 2: descriptor heap sync and shadow-arena pre-submit copies/reconciliation. Any
+        // error here destroys only materialized replay handles; `Direct` lists remain unmutated.
         if obj.state.device_origin == DeviceOrigin::Xbox {
             let descriptor_cost = frame_cost::scope(Category::Descriptors);
             frame_cost::add_descriptor_submission();
@@ -695,11 +727,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 if matches!(error, GpuError::DeviceLost) {
                     mark_queue_device_lost(obj);
                 }
-                for (segs, _, _, _) in materialized_lists.drain(..) {
-                    for seg in segs {
-                        obj.state.host.destroy_command_list(seg.id);
-                    }
-                }
+                destroy_replayed_plans(list_plans);
                 report_queue_diag_failure(
                     QueueDiagOperation::ExecuteCommandLists,
                     QueueDiagStage::ShadowPreSubmitFlush,
@@ -734,16 +762,14 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 );
                 if outcome == crate::cmdlist::shadow_arena::SubmitHeapReconcileOutcome::DeviceLost {
                     mark_queue_device_lost(obj);
-                    for (segs, _, _, _) in materialized_lists.drain(..) {
-                        for seg in segs {
-                            obj.state.host.destroy_command_list(seg.id);
-                        }
-                    }
+                    destroy_replayed_plans(list_plans);
                     return;
                 }
             }
             referenced_shadow_heaps = collected;
         }
+        // Phase 3: point of no return — transfer direct segment handles (with their pending
+        // VA-table uploads and RT timestamps) and enqueue all segments onto `ValueSyncScheduler`.
         let submission = crate::skip_ledger::next_submission();
         if crate::skip_ledger::any_skip() {
             let frame = obj.state.presented_frame_count();
@@ -757,14 +783,83 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
         let mut submit_sync_epoch = submit_sync_epoch;
         let last_list_idx = validated_sync_lists.len().saturating_sub(1);
         let mut deferred_all: Vec<super::value_sync::DeferredSegment> = Vec::new();
-        for (list_idx, (cl, (segs, boundary_group, va_uploads, replay_epoch))) in
-            validated_sync_lists
-                .iter()
-                .zip(materialized_lists.into_iter())
-                .enumerate()
-        {
-            cl.state.mark_submitted();
-            cl.state.discard_recorded_uploads_after_replay();
+        for (list_idx, (cl, plan)) in validated_sync_lists.iter().zip(list_plans).enumerate() {
+            let (segs, boundary_group, va_uploads, replay_epoch, recording_epoch) = match plan {
+                SyncListPlan::Replayed {
+                    segs,
+                    boundary_group,
+                    va_uploads,
+                    replay_epoch,
+                } => {
+                    cl.state.mark_submitted();
+                    cl.state.discard_recorded_uploads_after_replay();
+                    let recording_epoch = cl.state.take_recording_epoch_guard();
+                    (
+                        segs,
+                        boundary_group,
+                        va_uploads,
+                        Some(replay_epoch),
+                        recording_epoch,
+                    )
+                }
+                SyncListPlan::Direct => {
+                    if let Some((segs, va_uploads, rt_timestamps)) =
+                        cl.state.take_recorded_sync_segments_for_submit()
+                    {
+                        cl.state.mark_submitted();
+                        let mut recording_epoch = cl.state.take_recording_epoch_guard();
+                        if !rt_timestamps.is_empty() {
+                            if let Some(guard) = recording_epoch.as_mut() {
+                                guard.attach_rt_timestamps(
+                                    cl.state.rt_timestamps.clone(),
+                                    rt_timestamps,
+                                );
+                            } else {
+                                recording_epoch =
+                                    Some(crate::cmdlist::ReplayEpochPinGuard::with_rt_timestamps(
+                                        cl.state.rt_timestamps.clone(),
+                                        rt_timestamps,
+                                    ));
+                            }
+                        }
+                        (segs, None, va_uploads, None, recording_epoch)
+                    } else {
+                        // Fallback if a concurrent Reset took/changed segment ownership between
+                        // Phase 1 and Phase 3.
+                        let _cost = frame_cost::scope(Category::Replay);
+                        match cl.state.materialize_sync_segments_for_submit() {
+                            Ok((segs, boundary_group, va_uploads, replay_epoch)) => {
+                                if let Some(group) = boundary_group {
+                                    boundary_guard.push(group);
+                                }
+                                cl.state.mark_submitted();
+                                cl.state.discard_recorded_uploads_after_replay();
+                                let recording_epoch = cl.state.take_recording_epoch_guard();
+                                (
+                                    segs,
+                                    boundary_group,
+                                    va_uploads,
+                                    Some(replay_epoch),
+                                    recording_epoch,
+                                )
+                            }
+                            Err(error) => {
+                                report_queue_diag_failure(
+                                    QueueDiagOperation::ExecuteCommandLists,
+                                    QueueDiagStage::Replay,
+                                    obj.state.desc,
+                                    num_command_lists,
+                                    0,
+                                    None,
+                                    Some(true),
+                                    &error,
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                }
+            };
             let query = cl.state.virtual_allocation_query();
             let pinner = cl.state.memory_pinner();
             let cl_shadow_arena = cl.state.shadow_arena().cloned();
@@ -794,8 +889,8 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             let xbox_texture_transitions = cl.state.snapshot_xbox_texture_transitions();
             let texture_state_transitions = cl.state.snapshot_texture_state_transitions();
             let has_scratch = cl.state.has_scratch_buffers();
+            let split_compute = cl.state.has_split_compute_segments();
             let submitted_reset_gen = cl.state.begin_deferred_submission();
-            let recording_epoch = cl.state.take_recording_epoch_guard();
             let retained_handles = cl.state.snapshot_retained_handles();
             // SAFETY: `cl` is a live validated `ID3D12GraphicsCommandList` COM object.
             let cl_for_epoch_and_scratch = unsafe {
@@ -826,7 +921,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             let shared = Arc::new(super::value_sync::SharedListSubmissionMeta {
                 host: Arc::clone(&obj.state.host),
                 va_uploads: std::sync::Mutex::new(va_uploads),
-                replay_epoch: std::sync::Mutex::new(Some(replay_epoch)),
+                replay_epoch: std::sync::Mutex::new(replay_epoch),
                 recording_epoch: std::sync::Mutex::new(recording_epoch),
                 submit_sync_epoch: std::sync::Mutex::new(list_sync_epoch),
                 _retained_handles: retained_handles,
@@ -852,6 +947,8 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     cmd_id: Some(seg.id),
                     value_waits: seg.value_waits,
                     bop_writes: seg.bop_writes,
+                    dispatch_count: seg.dispatch_count,
+                    split_compute,
                     pinner: pinner.clone(),
                     va_query: query.clone(),
                     scheduler_weak: Some(Arc::downgrade(&obj.state.value_sync_scheduler)),
@@ -1703,7 +1800,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                             query_resolves: pending_query_resolves,
                             bop_writes: pending_bop_writes,
                             has_shared_readbacks,
-                            deferred_retire: None,
+                            deferred_retires: Vec::new(),
                             after: obj.state.writes.waited(),
                         });
                         tl.last_worker_ticket = ticket;

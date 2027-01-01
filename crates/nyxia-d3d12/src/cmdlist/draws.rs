@@ -1251,16 +1251,15 @@ pub(super) unsafe extern "win64" fn cmd_rs_set_viewports(
     rec.viewports.extend_from_slice(&stack_vps[..count]);
     if let Some(seg) = rec.active_segment()
         && !seg.ended
+        && seg.kind == CommandListKind::Graphics
+        && let Some(cmd) = seg.id
     {
-        if seg.kind == CommandListKind::Graphics {
-            let cmd = seg.id;
-            rec.ensure_recording_epoch();
-            let r = obj.state.host.set_viewports(cmd, &rec.viewports);
-            if r.is_ok() {
-                rec.push_current_viewports();
-            } else {
-                rec.record_err_for("RSSetViewports", r);
-            }
+        rec.ensure_recording_epoch();
+        let r = obj.state.host.set_viewports(cmd, &rec.viewports);
+        if r.is_ok() {
+            rec.push_current_viewports();
+        } else {
+            rec.record_err_for("RSSetViewports", r);
         }
     }
 }
@@ -1309,13 +1308,12 @@ pub(super) unsafe extern "win64" fn cmd_rs_set_scissor_rects(
     rec.scissors.extend_from_slice(&stack_scs[..count]);
     if let Some(seg) = rec.active_segment()
         && !seg.ended
+        && seg.kind == CommandListKind::Graphics
+        && let Some(cmd) = seg.id
     {
-        if seg.kind == CommandListKind::Graphics {
-            let cmd = seg.id;
-            rec.ensure_recording_epoch();
-            let r = rec.send_scissors(&*obj.state.host, cmd);
-            rec.record_err_for("RSSetScissorRects", r);
-        }
+        rec.ensure_recording_epoch();
+        let r = rec.send_scissors(&*obj.state.host, cmd);
+        rec.record_err_for("RSSetScissorRects", r);
     }
 }
 }
@@ -1345,13 +1343,13 @@ pub(super) unsafe extern "win64" fn cmd_om_set_blend_factor(this: *mut c_void, f
     rec.blend_factor = Some(f);
     if let Some(seg) = rec.active_segment()
         && !seg.ended
+        && seg.kind == CommandListKind::Graphics
+        && obj.state.host.features().blend_factor
+        && let Some(cmd) = seg.id
     {
-        if seg.kind == CommandListKind::Graphics && obj.state.host.features().blend_factor {
-            let cmd = seg.id;
-            rec.ensure_recording_epoch();
-            if obj.state.host.set_blend_factor(cmd, f).is_ok() {
-                rec.push_replay_op(ReplayOpRef::SetBlendFactor(f));
-            }
+        rec.ensure_recording_epoch();
+        if obj.state.host.set_blend_factor(cmd, f).is_ok() {
+            rec.push_replay_op(ReplayOpRef::SetBlendFactor(f));
         }
     }
 }
@@ -1371,18 +1369,18 @@ pub(super) unsafe extern "win64" fn cmd_om_set_stencil_ref(this: *mut c_void, st
     rec.stencil_ref = Some(stencil_ref);
     if let Some(seg) = rec.active_segment()
         && !seg.ended
+        && seg.kind == CommandListKind::Graphics
+        && obj.state.host.features().stencil_reference
+        && let Some(cmd) = seg.id
     {
-        if seg.kind == CommandListKind::Graphics && obj.state.host.features().stencil_reference {
-            let cmd = seg.id;
-            rec.ensure_recording_epoch();
-            if obj
-                .state
-                .host
-                .set_stencil_reference(cmd, stencil_ref)
-                .is_ok()
-            {
-                rec.push_replay_op(ReplayOpRef::SetStencilReference(stencil_ref));
-            }
+        rec.ensure_recording_epoch();
+        if obj
+            .state
+            .host
+            .set_stencil_reference(cmd, stencil_ref)
+            .is_ok()
+        {
+            rec.push_replay_op(ReplayOpRef::SetStencilReference(stencil_ref));
         }
     }
 }
@@ -1859,12 +1857,11 @@ pub(super) unsafe extern "win64" fn cmd_ia_set_index_buffer(
     epoch.keep();
     if let Some(seg) = rec.active_segment()
         && !seg.ended
+        && seg.kind == CommandListKind::Graphics
+        && let Some(cmd) = seg.id
     {
-        if seg.kind == CommandListKind::Graphics {
-            let cmd = seg.id;
-            let r = obj.state.host.set_index_buffer(cmd, ib_view);
-            rec.record_op(r, ReplayOpRef::SetIndexBuffer(ib_view));
-        }
+        let r = obj.state.host.set_index_buffer(cmd, ib_view);
+        rec.record_op(r, ReplayOpRef::SetIndexBuffer(ib_view));
     }
     crate::trace::trace_cmdlist_ia_set_index_buffer(true, v.format, true);
 }
@@ -2058,8 +2055,8 @@ pub(super) unsafe extern "win64" fn cmd_ia_set_vertex_buffers(
     if let Some(seg) = rec.active_segment()
         && !seg.ended
         && seg.kind == CommandListKind::Graphics
+        && let Some(cmd) = seg.id
     {
-        let cmd = seg.id;
         for (run_start, run_views) in bound_runs {
             let r = obj.state.host.set_vertex_buffers(cmd, run_start, &run_views);
             rec.record_op(

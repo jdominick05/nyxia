@@ -54,8 +54,9 @@ pub(super) unsafe extern "win64" fn cmd_set_descriptor_heaps(
         rec.bound_cbv_srv_uav_heap = None;
         if let Some(seg) = rec.active_segment()
             && !seg.ended
+            && let Some(seg_id) = seg.id
         {
-            if obj.state.host.set_descriptor_heaps(seg.id, &[]).is_ok() {
+            if obj.state.host.set_descriptor_heaps(seg_id, &[]).is_ok() {
                 rec.push_replay_op(ReplayOpRef::SetDescriptorHeaps(&[]));
             }
         }
@@ -137,8 +138,8 @@ pub(super) unsafe extern "win64" fn cmd_set_descriptor_heaps(
     if let Some(seg) = rec.active_segment()
         && !seg.ended
         && !rec.seal_segment_before_next_work
+        && let Some(cmd) = seg.id
     {
-        let cmd = seg.id;
         rec.ensure_recording_epoch();
         if obj.state.host.set_descriptor_heaps(cmd, &ids).is_ok() {
             rec.push_replay_op(ReplayOpRef::SetDescriptorHeaps(&ids));

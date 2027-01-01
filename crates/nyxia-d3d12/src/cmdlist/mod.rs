@@ -268,11 +268,13 @@ pub(super) unsafe fn ffi_read_opt_aligned<T: Copy>(ptr: *const T) -> Option<Opti
 ///
 /// Mirrors only decoded, bounded scalar state observed on live console command-list calls. It
 /// contains no guest pointers or raw addresses and has no setter; tracked values and counters
-/// Owned one-shot replay command-list segment paired with its value-sync metadata.
+/// Owned one-shot replay or directly-transferred recorded command-list segment paired with its
+/// value-sync metadata and dispatch count.
 pub(crate) struct MaterializedSyncSegment {
     pub(crate) id: CommandListId,
     pub(crate) value_waits: Vec<PendingValueWait>,
     pub(crate) bop_writes: Vec<PendingBottomOfPipeWrite>,
+    pub(crate) dispatch_count: u32,
 }
 
 /// are cleared on list creation, `Reset`, and `ClearState`.
@@ -397,7 +399,7 @@ impl CommandListState {
         if !guard.closed {
             return None;
         }
-        Some(guard.segments.iter().map(|s| s.id).collect())
+        Some(guard.segments.iter().filter_map(|s| s.id).collect())
     }
 
     /// Collect closed [`CommandListId`] segments for `ExecuteCommandLists` together with
@@ -414,6 +416,10 @@ impl CommandListState {
 
     /// [`Self::collect_closed_segments_with_resubmit`], each segment with the number of
     /// dispatches recorded into it.
+    ///
+    /// If any recorded segment's host [`CommandListId`] was already transferred to the
+    /// `ValueSyncScheduler` on an earlier direct submission, `resubmitted` is forced `true` so
+    /// callers cleanly replay from `ReplayLog`.
     pub(crate) fn collect_closed_segments_for_submit(
         &self,
     ) -> Option<(Vec<(CommandListId, u32)>, bool)> {
@@ -421,8 +427,14 @@ impl CommandListState {
         if !guard.closed {
             return None;
         }
-        let segments = guard.segments.iter().map(|s| (s.id, s.dispatch_count));
-        Some((segments.collect(), guard.submitted_since_reset))
+        let has_missing_id = guard.segments.iter().any(|s| s.id.is_none());
+        let resubmitted = guard.submitted_since_reset || has_missing_id;
+        let segments = guard
+            .segments
+            .iter()
+            .filter_map(|s| s.id.map(|id| (id, s.dispatch_count)))
+            .collect();
+        Some((segments, resubmitted))
     }
 
     /// Record that this command list has been handed to `HostGpu::submit` since creation or
@@ -656,6 +668,46 @@ impl CommandListState {
         };
         self.host.fill_buffer(cmd, &fill).expect("fill_buffer");
         rec.push_replay_op(ReplayOpRef::FillBuffer(&fill));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn segment_ids_for_test(&self) -> Vec<Option<CommandListId>> {
+        self.recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .segments
+            .iter()
+            .map(|s| s.id)
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deferred_in_flight_for_test(&self) -> usize {
+        self.recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .deferred_in_flight
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_pending_va_table_upload_for_test(&self, upload: VaTableUpload) {
+        self.recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pending_va_table_uploads
+            .push(upload);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_rt_timestamp_slot_for_test(&self, slot_index: u32) {
+        self.recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .recorded_rt_timestamps
+            .push(crate::rt_control::RecordedRtTimestamp {
+                slot_index,
+                tag: None,
+            });
     }
 
     #[cfg(test)]
@@ -1331,6 +1383,47 @@ impl CommandListState {
         ))
     }
 
+    /// Transfer ownership of all already-recorded closed host segment [`CommandListId`]s directly
+    /// into [`MaterializedSyncSegment`]s without allocating fresh command lists or replaying
+    /// `ReplayLog`.
+    ///
+    /// Preserves each segment's `kind`, `dispatch_count`, `has_recorded_work`, `value_waits`,
+    /// `bop_writes`, and `has_value_sync` (as well as `ReplayLog`) so `has_value_waits()` and any
+    /// subsequent resubmission without `Reset()` still replay accurately. Also moves out pending
+    /// recorded VA-table uploads and RT timestamp slots so they are committed on submit success
+    /// (never discarded) or released cleanly on abort/drop.
+    ///
+    /// Returns `None` without mutating any state if the list is not closed, is empty, or if any
+    /// segment handle was already taken.
+    pub(crate) fn take_recorded_sync_segments_for_submit(
+        &self,
+    ) -> Option<(
+        Vec<MaterializedSyncSegment>,
+        Vec<VaTableUpload>,
+        Vec<crate::rt_control::RecordedRtTimestamp>,
+    )> {
+        let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        if !guard.closed
+            || guard.segments.is_empty()
+            || guard.segments.iter().any(|s| s.id.is_none())
+        {
+            return None;
+        }
+        let mut out = Vec::with_capacity(guard.segments.len());
+        for seg in &mut guard.segments {
+            let id = seg.id.take()?;
+            out.push(MaterializedSyncSegment {
+                id,
+                value_waits: seg.value_waits.clone(),
+                bop_writes: seg.bop_writes.clone(),
+                dispatch_count: seg.dispatch_count,
+            });
+        }
+        let va_uploads = std::mem::take(&mut guard.pending_va_table_uploads);
+        let rt_timestamps = std::mem::take(&mut guard.recorded_rt_timestamps);
+        Some((out, va_uploads, rt_timestamps))
+    }
+
     /// Materialize every segment of a closed command list into fresh one-shot replay command lists
     /// paired with each segment's `value_waits` and `bop_writes` so the `ValueSyncScheduler` can
     /// defer and execute phases independently across queues without aliasing the command list's
@@ -1366,12 +1459,16 @@ impl CommandListState {
             let (snapshot, orig_indices) = guard
                 .replay_log
                 .snapshot_segments_for_sync_replay(default_kind, &keep_mask);
-            let seg_sync: Vec<(Vec<PendingValueWait>, Vec<PendingBottomOfPipeWrite>)> =
+            let seg_sync: Vec<(Vec<PendingValueWait>, Vec<PendingBottomOfPipeWrite>, u32)> =
                 orig_indices
                     .into_iter()
                     .map(|idx| match guard.segments.get(idx) {
-                        Some(seg) => (seg.value_waits.clone(), seg.bop_writes.clone()),
-                        None => (Vec::new(), Vec::new()),
+                        Some(seg) => (
+                            seg.value_waits.clone(),
+                            seg.bop_writes.clone(),
+                            seg.dispatch_count,
+                        ),
+                        None => (Vec::new(), Vec::new(), 0),
                     })
                     .collect();
             let total_ops = snapshot.total_ops();
@@ -1450,14 +1547,15 @@ impl CommandListState {
                 );
                 return Err(e);
             }
-            let (value_waits, bop_writes) = seg_sync
+            let (value_waits, bop_writes, dispatch_count) = seg_sync
                 .get(pos)
                 .cloned()
-                .unwrap_or_else(|| (Vec::new(), Vec::new()));
+                .unwrap_or_else(|| (Vec::new(), Vec::new(), 0));
             out.push(MaterializedSyncSegment {
                 id,
                 value_waits,
                 bop_writes,
+                dispatch_count,
             });
         }
         trace_cmdlist_resubmit(total_ops, empty, "ok");
@@ -1682,7 +1780,9 @@ impl Drop for CommandListState {
             }
         }
         for seg in segs {
-            self.host.destroy_command_list(seg.id);
+            if let Some(id) = seg.id {
+                self.host.destroy_command_list(id);
+            }
         }
         if !inline_blocks.is_empty() {
             for block in &inline_blocks {

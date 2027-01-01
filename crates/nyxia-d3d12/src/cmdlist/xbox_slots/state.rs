@@ -320,8 +320,8 @@ pub(in crate::cmdlist) unsafe extern "win64" fn xbox_cmdlist_ext_slot_70(
         && !seg.ended
         && seg.kind == CommandListKind::Graphics
         && obj.state.host.features().depth_bounds
+        && let Some(cmd) = seg.id
     {
-        let cmd = seg.id;
         rec.ensure_recording_epoch();
         if obj
             .state

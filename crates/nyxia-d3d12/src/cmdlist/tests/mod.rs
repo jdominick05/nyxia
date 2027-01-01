@@ -2131,7 +2131,7 @@ fn set_root_descriptor_table_coalesces_multi_range_graphics_and_compute() {
         assert_eq!(c_bound.ranges, vec![DescriptorRange::new(host_heap, 3, 6)]);
 
         // Flushing graphics and compute root state submits the single coalesced range.
-        let cmd = rec.segments[0].id;
+        let cmd = rec.segments[0].id.expect("segment id");
         rec.graphics_root
             .replay(&*host_dyn, cmd, "graphics", None)
             .expect("flush graphics root");
@@ -9660,7 +9660,8 @@ fn replay_draw_op_count(host: &ReplayTestHost, cl: &ComPtr<ID3D12GraphicsCommand
     let rec = cl.state.recording.lock().unwrap();
     rec.segments
         .iter()
-        .flat_map(|seg| host.ops_for(seg.id))
+        .filter_map(|seg| seg.id)
+        .flat_map(|id| host.ops_for(id))
         .filter(|op| *op == "draw")
         .count()
 }
