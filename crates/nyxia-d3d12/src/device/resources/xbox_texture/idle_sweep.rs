@@ -315,10 +315,14 @@ impl InlineTextureCache {
         let started = Instant::now();
         let scans_before = self.inner_scans();
         let mut over = self.overshoot(host);
-        if over.any() {
-            // What the GPU has let go of since the last pass no longer counts; reap without the
-            // per-call cap so completed retired views immediately drop `live_image_views`.
+        if over.views > 0 {
+            // Reap without the per-call cap under view pressure so completed retired views
+            // immediately drop `live_image_views`.
             let _ = self.reap_up_to(host, usize::MAX);
+            over = self.overshoot(host);
+        } else if over.bytes > 0 {
+            // What the GPU has let go of since the last pass no longer counts.
+            let _ = self.reap_completed(host);
             over = self.overshoot(host);
         }
         let (leaving_bytes, leaving_views, evicted_bytes_before, evicted_views_before) =

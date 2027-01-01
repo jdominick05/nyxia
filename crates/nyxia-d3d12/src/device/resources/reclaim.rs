@@ -201,7 +201,9 @@ impl Pressure {
         now: Instant,
         idle_interval: Duration,
     ) {
-        self.short = asked.max_bytes > 0 && bytes < asked.max_bytes;
+        if asked.max_bytes > 0 {
+            self.short = bytes < asked.max_bytes;
+        }
         if asked.max_bytes == 0 && asked.max_views > 0 && views == 0 && !reclaimable_views {
             self.next_pass = Some(now + idle_interval);
         }
@@ -417,6 +419,44 @@ mod tests {
                 )
                 .expect("byte pressure");
             assert_eq!(byte_ask.min_age, AGE_OVER);
+
+            // A short byte pass sets `short = true`, and an intervening pure view pass must leave
+            // that state unchanged so the next byte-only pass keeps AGE_STILL_OVER (discrete).
+            pressure.note_retired(byte_ask, 99, 0, false, now + PASS_INTERVAL_OVER, idle);
+            let intervening_view = pressure
+                .plan(
+                    Overshoot {
+                        bytes: 0,
+                        views: 10,
+                    },
+                    0,
+                    0,
+                    unified,
+                    now + PASS_INTERVAL_OVER,
+                )
+                .expect("intervening view");
+            pressure.note_retired(
+                intervening_view,
+                0,
+                10,
+                false,
+                now + PASS_INTERVAL_OVER,
+                idle,
+            );
+            let next_byte = pressure
+                .plan(
+                    Overshoot {
+                        bytes: 100,
+                        views: 0,
+                    },
+                    0,
+                    0,
+                    unified,
+                    now + PASS_INTERVAL_OVER,
+                )
+                .expect("next byte");
+            let expected_after_short = if unified { AGE_OVER } else { AGE_STILL_OVER };
+            assert_eq!(next_byte.min_age, expected_after_short, "unified={unified}");
 
             // When both byte and view pressure are active, take the shorter age so view pressure
             // is not delayed by AGE_OVER.
