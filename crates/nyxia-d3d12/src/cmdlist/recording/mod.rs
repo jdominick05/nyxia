@@ -520,6 +520,23 @@ impl PhaseRootState {
         self.bound && self.params == parameters
     }
 
+    /// Whether this phase's active root signature or bound PSO can directly index a
+    /// shader-visible descriptor heap (`ResourceDescriptorHeap[]` / `SamplerDescriptorHeap[]`),
+    /// or lacks known PSO root-signature metadata so a full heap scan is required for soundness.
+    pub(super) fn uses_directly_indexed_heap(&self) -> bool {
+        let has_heap_root = |params: &[RootParamMeta]| {
+            params
+                .iter()
+                .any(|p| matches!(p, RootParamMeta::ResourceHeap | RootParamMeta::SamplerHeap))
+        };
+        let Some(pso_params) = self.pso_params.as_deref() else {
+            // No PSO root-signature metadata: fail safe even when a table-only root signature is
+            // bound, because the shader's effective root layout is unknown.
+            return true;
+        };
+        has_heap_root(pso_params) || has_heap_root(&self.params)
+    }
+
     /// Whether any root argument is bound.
     pub(super) fn has_bindings(&self) -> bool {
         !self.constants.is_empty()
@@ -1762,9 +1779,11 @@ pub(super) struct Recording {
     pub(super) retained_mesh_pipelines: Vec<Arc<crate::pipeline::MeshPipelineTemplate>>,
     /// Every descriptor heap bound on this command list since creation/`Reset`.
     pub(super) retained_descriptor_heaps: Vec<Arc<OwnedDescriptorHeap>>,
-    /// Whether the list has set a shader-visible descriptor heap, of either kind, or bound a
-    /// table in one, since creation or `Reset`. Without that nothing in it reads a descriptor.
-    pub(super) uses_descriptor_heaps: bool,
+    /// Whether any draw or dispatch recorded since creation or `Reset` can directly index a
+    /// shader-visible descriptor heap (or ran without known root-signature metadata).
+    /// Non-bindless table-only submissions skip full heap scans and sync only
+    /// `bound_table_ranges`.
+    pub(super) uses_directly_indexed_heap: bool,
     /// Every effective root signature referenced by bound PSOs since creation/`Reset`.
     /// Declared after pipeline/heap retention so pipelines drop before root signatures.
     pub(super) retained_root_signatures: Vec<Arc<OwnedRootSignature>>,

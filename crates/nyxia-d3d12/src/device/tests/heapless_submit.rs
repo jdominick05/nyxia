@@ -46,7 +46,7 @@ fn a_slot_overwritten_before_a_list_that_sets_a_heap_reaches_the_host() {
         D3D12_COMMAND_QUEUE_DESC::default(),
         DeviceOrigin::Xbox,
     );
-    let execute = |heaps: &[*mut c_void]| {
+    let execute = |heaps: &[*mut c_void], directly_indexed: bool| {
         let list = crate::cmdlist::new_xbox_command_list(
             Arc::clone(&host) as Arc<dyn HostGpu>,
             Arc::clone(&dev.state.descriptors),
@@ -56,6 +56,9 @@ fn a_slot_overwritten_before_a_list_that_sets_a_heap_reaches_the_host() {
             std::ptr::null_mut(),
         )
         .unwrap();
+        if directly_indexed {
+            list.state.set_uses_directly_indexed_heap_for_test(true);
+        }
         // SAFETY: the list and queue are live, and `heaps` holds live heap objects.
         unsafe {
             if !heaps.is_empty() {
@@ -73,17 +76,23 @@ fn a_slot_overwritten_before_a_list_that_sets_a_heap_reaches_the_host() {
     let written = |size| Descriptor::Buffer(BufferView::structured(address, size, 16));
 
     store(0);
-    execute(&[]);
+    execute(&[], false);
     assert_eq!(host.write_count(host_heap, 0), 0);
     store(1);
-    execute(&[]);
+    execute(&[], false);
     assert_eq!(host.write_count(host_heap, 0), 0);
-    // A list that sets only a sampler heap counts as well.
-    execute(&[samplers.as_void_ptr()]);
+    // Bare `SetDescriptorHeaps` with no bound tables and no directly-indexed draw/dispatch skips
+    // full heap scans as well.
+    execute(&[samplers.as_void_ptr()], false);
+    assert_eq!(host.write_count(host_heap, 0), 0);
+    execute(&[heap.as_void_ptr()], false);
+    assert_eq!(host.write_count(host_heap, 0), 0);
+    // Once a directly-indexed submission runs, the overwritten slot reaches the host.
+    execute(&[samplers.as_void_ptr()], true);
     assert_eq!(host.last_write(host_heap, 0), Some(written(128)));
     assert_eq!(host.write_count(host_heap, 0), 1);
     store(0);
-    execute(&[heap.as_void_ptr()]);
+    execute(&[heap.as_void_ptr()], true);
     assert_eq!(host.last_write(host_heap, 0), Some(written(256)));
     host.destroy_buffer(buffer);
 }

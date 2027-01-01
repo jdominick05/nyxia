@@ -94,7 +94,11 @@ fn slot_diff(cell: &[AtomicU64; 4], prev: &AtomicU64) -> u64 {
     (w1 & mask) ^ prev
 }
 
-/// Branchless 4-slot-at-a-time scan of a full [`BLOCK_SLOTS`]-slot block.
+/// Branchless 4-slot-at-a-time atomic scan of a full [`BLOCK_SLOTS`]-slot block.
+///
+/// Uses `synced_words::load` (`Ordering::Acquire`) strictly before each slot's
+/// `AtomicU64::load(Ordering::Relaxed)` so every load is data-race-free under the Rust memory
+/// model and satisfies the `SyncedWords` acquire-before-slot contract on all architectures.
 ///
 /// # Safety
 ///
@@ -1206,5 +1210,116 @@ mod tests {
             4,
             "enabled parallel scan must query thread cycles for each chunk"
         );
+    }
+
+    #[test]
+    fn block_differs_full_matches_slot_diff_exhaustively() {
+        use super::super::view_token::TAG;
+
+        let check = |slots: *const [AtomicU64; 4], prev: &[AtomicU64; BLOCK_SLOTS], label: &str| {
+            // SAFETY: Test provides `BLOCK_SLOTS` readable, 8-byte-aligned slots.
+            let expected = (0..BLOCK_SLOTS).fold(0u64, |acc, i| {
+                acc | slot_diff(unsafe { &*slots.add(i) }, &prev[i])
+            }) != 0;
+            // SAFETY: `slots` is valid for `BLOCK_SLOTS`.
+            let actual = unsafe { block_differs_full(slots, prev) };
+            assert_eq!(actual, expected, "mismatch on {label}");
+            expected
+        };
+
+        // Empty block.
+        let empty = zeroed(BLOCK_SLOTS);
+        let zero_prev: [AtomicU64; BLOCK_SLOTS] = std::array::from_fn(|_| AtomicU64::new(0));
+        assert!(!check(empty.as_ptr(), &zero_prev, "all zero"));
+
+        // Every single slot position 0..64 across token magic, view token tag (with non-zero
+        // upper bits), near-miss non-token words, and prev = 0 / match / differ / retired.
+        let view_w0_cases = [TAG, 0xDEAD_BEEF_1234_0000 | TAG, (u64::MAX << 16) | TAG];
+        let near_miss_w0_cases = [
+            0u64,
+            XBOX_DESC_TOKEN_MAGIC ^ 1,
+            XBOX_DESC_TOKEN_MAGIC ^ (1 << 63),
+            XBOX_DESC_TOKEN_MAGIC & !0xFFFF,
+            TAG + 1,
+            TAG - 1,
+            0xDEAD_BEEF_0000_4E55,
+            0x4E56_0000_0000_0000,
+            u64::MAX,
+        ];
+        for at in 0..BLOCK_SLOTS {
+            let slots = zeroed(BLOCK_SLOTS);
+            let prev: [AtomicU64; BLOCK_SLOTS] = std::array::from_fn(|_| AtomicU64::new(0));
+            let w1 = 0x1234_5678_9ABC_DEF0u64 ^ (at as u64).wrapping_mul(0x9E37);
+
+            // Standard Xbox token magic.
+            write(&slots, at, [XBOX_DESC_TOKEN_MAGIC, w1, 0, 0]);
+            prev[at].store(0, Ordering::Relaxed);
+            assert!(check(slots.as_ptr(), &prev, &format!("magic new at {at}")));
+            prev[at].store(w1, Ordering::Relaxed);
+            assert!(!check(slots.as_ptr(), &prev, &format!("magic eq at {at}")));
+            prev[at].store(w1 ^ 1, Ordering::Relaxed);
+            assert!(check(slots.as_ptr(), &prev, &format!("magic diff at {at}")));
+            prev[at].store(RETIRED_LAST_SYNCED_SENTINEL, Ordering::Relaxed);
+            assert!(check(slots.as_ptr(), &prev, &format!("magic ret at {at}")));
+
+            // View token tag with arbitrary upper bits.
+            for &vw0 in &view_w0_cases {
+                write(&slots, at, [vw0, w1, 0, 0]);
+                prev[at].store(0, Ordering::Relaxed);
+                assert!(check(slots.as_ptr(), &prev, &format!("view new at {at}")));
+                prev[at].store(w1, Ordering::Relaxed);
+                assert!(!check(slots.as_ptr(), &prev, &format!("view eq at {at}")));
+                prev[at].store(w1 ^ (1 << 63), Ordering::Relaxed);
+                assert!(check(slots.as_ptr(), &prev, &format!("view diff at {at}")));
+                prev[at].store(RETIRED_LAST_SYNCED_SENTINEL, Ordering::Relaxed);
+                assert!(check(slots.as_ptr(), &prev, &format!("view ret at {at}")));
+            }
+
+            // Near-miss non-token words: must ignore w1 and only compare prev against 0.
+            for &nw0 in &near_miss_w0_cases {
+                write(&slots, at, [nw0, w1, 0, 0]);
+                prev[at].store(0, Ordering::Relaxed);
+                assert!(!check(slots.as_ptr(), &prev, &format!("miss0 at {at}")));
+                prev[at].store(w1, Ordering::Relaxed);
+                assert!(check(slots.as_ptr(), &prev, &format!("miss_prev at {at}")));
+                prev[at].store(RETIRED_LAST_SYNCED_SENTINEL, Ordering::Relaxed);
+                assert!(check(slots.as_ptr(), &prev, &format!("miss_ret at {at}")));
+            }
+        }
+
+        // Unaligned (8-byte-aligned, non-16/32-byte-aligned) base pointer + randomized stress.
+        let raw: Vec<AtomicU64> = (0..1 + 4 * BLOCK_SLOTS)
+            .map(|_| AtomicU64::new(0))
+            .collect();
+        // SAFETY: `raw` holds `1 + 4 * BLOCK_SLOTS` elements, so offset 1 covers `BLOCK_SLOTS`
+        // contiguous, 8-byte-aligned `[AtomicU64; 4]` slots.
+        let misaligned = unsafe { raw.as_ptr().add(1).cast::<[AtomicU64; 4]>() };
+        let mut seed = 0x517C_C1B7_2722_0A95u64;
+        let mut saw_true = false;
+        let mut saw_false = false;
+        for round in 0..500 {
+            let prev: [AtomicU64; BLOCK_SLOTS] = std::array::from_fn(|_| AtomicU64::new(0));
+            let force_match = round % 2 == 0;
+            for at in 0..BLOCK_SLOTS {
+                let (words, id, kept) = random_slot_words(&mut seed);
+                let word_base = 1 + at * 4;
+                for k in [3, 2, 1] {
+                    raw[word_base + k].store(words[k], Ordering::Relaxed);
+                }
+                raw[word_base].store(words[0], Ordering::Release);
+                let p = if force_match {
+                    if is_token_word(words[0]) { words[1] } else { 0 }
+                } else {
+                    random_prev_word(&mut seed, id, kept)
+                };
+                prev[at].store(p, Ordering::Relaxed);
+            }
+            if check(misaligned, &prev, &format!("stress round {round}")) {
+                saw_true = true;
+            } else {
+                saw_false = true;
+            }
+        }
+        assert!(saw_true && saw_false, "stress must exercise both outcomes");
     }
 }

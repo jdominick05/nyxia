@@ -12999,7 +12999,8 @@ fn xbox_direct_memcpy_table_bindless_uav_and_clear() {
         let list_arr = [cmd.as_void_ptr()];
         ((*queue.vtbl).execute_command_lists)(queue.as_void_ptr(), 1, list_arr.as_ptr());
     }
-    // Case A and Case B are both mirrored at `ExecuteCommandLists` before `HostGpu::submit`.
+    // Case A and Case B inside the bound table [2..6) are mirrored at `ExecuteCommandLists`;
+    // slot 10 is outside the table so a non-bindless (table-only) submission MUST NOT scan it.
     assert_eq!(host.last_write(placed_host_heap, 2), Some(cbv_desc));
     assert_eq!(
         CpuDescriptorSlot::Shader(host.last_write(placed_host_heap, 3).unwrap()),
@@ -13007,11 +13008,23 @@ fn xbox_direct_memcpy_table_bindless_uav_and_clear() {
     );
     assert_eq!(placed.state.entry.get_uav_subresource(3), expected_uav_sub);
     assert_eq!(host.last_write(placed_host_heap, 5), Some(cbv_desc));
+    assert_eq!(host.last_write(placed_host_heap, 10), None);
+    assert_eq!(placed.state.entry.last_synced.get(10), Some(0));
+    assert_eq!(host.write_count(placed_host_heap, 11), writes_before_11);
+    assert_eq!(host.write_count(placed_host_heap, 12), writes_before_12);
+
+    // Once a directly-indexed draw/dispatch runs on the list, the full heap scan runs and
+    // picks up slot 10 while still rejecting corrupted (11) and wrong-type (12) slots.
+    cmd.state.set_uses_directly_indexed_heap_for_test(true);
+    unsafe {
+        let list_arr = [cmd.as_void_ptr()];
+        ((*queue.vtbl).execute_command_lists)(queue.as_void_ptr(), 1, list_arr.as_ptr());
+    }
     assert_eq!(host.last_write(placed_host_heap, 10), Some(persistent_cbv));
     assert_eq!(host.write_count(placed_host_heap, 11), writes_before_11);
     assert_eq!(host.write_count(placed_host_heap, 12), writes_before_12);
 
-    // Zeroing slot 10 clears it to a null BufferView on next submit.
+    // Zeroing slot 10 clears it to a null BufferView on next directly-indexed submit.
     backing[10].0 = [0; 4];
     unsafe {
         let list_arr = [cmd.as_void_ptr()];
@@ -13023,6 +13036,72 @@ fn xbox_direct_memcpy_table_bindless_uav_and_clear() {
     );
     host.destroy_buffer(buf_id);
     drop(tex_res);
+}
+
+#[test]
+fn xbox_bare_set_descriptor_heaps_without_tables_or_bindless_skips_full_scan() {
+    let host = Arc::new(MirrorTestHost::new());
+    let dev = create_device_with_callbacks_and_origin(
+        Arc::clone(&host) as Arc<dyn HostGpu>,
+        None,
+        None,
+        None,
+        None,
+        None,
+        DeviceOrigin::Xbox,
+    );
+    let staging = make_owned_heap(&dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4, 0);
+    let sv = make_owned_heap(
+        &dev,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        8,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+    );
+    let sv_host_heap = sv.state.entry.host_heap_id().unwrap();
+    let buf_id = host
+        .create_buffer(&BufferDesc::new(256, BufferUsage::CONSTANT))
+        .unwrap();
+    let buf_addr = host.buffer_address(buf_id).unwrap();
+    dev.state.buffer_addrs.insert(buf_addr, 256, buf_id);
+    write_test_cbv(&dev, buf_addr, 128, staging.state.entry.cpu_base());
+    let tok = unsafe { *(staging.state.entry.cpu_base() as *const [u64; 4]) };
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            &tok as *const [u64; 4] as *const u8,
+            sv.state.entry.cpu_base() as *mut u8,
+            DESCRIPTOR_HANDLE_INCREMENT,
+        );
+    }
+
+    let cmd = crate::cmdlist::new_xbox_command_list(
+        Arc::clone(&host) as Arc<dyn HostGpu>,
+        Arc::clone(&dev.state.descriptors),
+        Arc::clone(&dev.state.buffer_addrs),
+        Arc::clone(&dev.state.dual_depth_uav_textures),
+        crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .unwrap();
+    let queue = crate::queue::new_command_queue_for_origin_with_descriptors(
+        Arc::clone(&host) as Arc<dyn HostGpu>,
+        Arc::clone(&dev.state.upload_tracker),
+        Arc::clone(&dev.state.descriptors),
+        D3D12_COMMAND_QUEUE_DESC::default(),
+        DeviceOrigin::Xbox,
+    );
+    unsafe {
+        let heap_arr = [sv.as_void_ptr()];
+        ((*cmd.vtbl).set_descriptor_heaps)(cmd.as_void_ptr(), 1, heap_arr.as_ptr());
+        assert_eq!(((*cmd.vtbl).close)(cmd.as_void_ptr()), S_OK);
+        let list_arr = [cmd.as_void_ptr()];
+        ((*queue.vtbl).execute_command_lists)(queue.as_void_ptr(), 1, list_arr.as_ptr());
+    }
+    assert!(!cmd.state.uses_directly_indexed_heap());
+    assert!(!cmd.state.has_bound_table_ranges());
+    assert_eq!(host.last_write(sv_host_heap, 0), None);
+    assert_eq!(sv.state.entry.last_synced.get(0), Some(0));
+
+    host.destroy_buffer(buf_id);
 }
 
 #[test]
