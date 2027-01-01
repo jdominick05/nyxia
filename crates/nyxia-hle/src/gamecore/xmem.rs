@@ -8,16 +8,13 @@ use std::io::Write as _;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use nyxia_os::{
-    ALLOCATION_GRANULARITY, HostMemory, MemoryProtection, PhysicalMapping, PhysicalSection,
-    VirtualRegion,
-};
+use nyxia_os::{ALLOCATION_GRANULARITY, PhysicalMapping, PhysicalSection};
 
 use crate::kernel::{
     Check, ERROR_INVALID_PARAMETER, ERROR_SUCCESS, KernelContext, MEM_COMMIT, MEM_DECOMMIT,
-    MEM_PHYSICAL, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_EXECUTE,
-    PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
-    PhysicalChange, set_last_error,
+    MEM_PHYSICAL, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER,
+    PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_READONLY,
+    PAGE_READWRITE, PhysicalChange, set_last_error,
 };
 use crate::kernel::{GuestCharge, VirtualAllocationOrigin, detached_ledger};
 
@@ -90,10 +87,10 @@ enum XMemBacking {
         size: usize,
         alignment: usize,
     },
-    Virtual {
-        region: VirtualRegion,
-        memory: Arc<dyn HostMemory>,
-    },
+    /// Non-owning record for a virtual region owned and tracked by
+    /// `KernelContext::virtual_memory`. Release goes through
+    /// `KernelContext::virtual_free(base, 0, MEM_RELEASE)`.
+    Virtual,
 }
 
 /// Provenance of a read-only XMem logical extent covering a guest virtual address.
@@ -840,6 +837,9 @@ fn xmem_align_up(value: usize, align: usize) -> Option<usize> {
 /// # Safety
 /// `address` must have been returned by [`xmem_alloc_default`] together with `backing`
 /// and must not have been released before.
+///
+/// [`XMemBacking::Virtual`] is non-owning (owned by `KernelContext::virtual_memory`) and must be
+/// released via `KernelContext::virtual_free`, never via `HostMemory::free` here.
 unsafe fn xmem_release_backing(address: usize, backing: XMemBacking) {
     match backing {
         XMemBacking::Heap { size, alignment } => {
@@ -848,9 +848,7 @@ unsafe fn xmem_release_backing(address: usize, backing: XMemBacking) {
                 unsafe { dealloc(address as *mut u8, layout) };
             }
         }
-        XMemBacking::Virtual { region, memory } => {
-            let _ = memory.free(region);
-        }
+        XMemBacking::Virtual => {}
     }
 }
 
@@ -863,29 +861,24 @@ fn xmem_alloc_default(size: usize, attributes: u64, kernel: Option<&KernelContex
         let Some(kernel) = kernel else {
             return std::ptr::null_mut();
         };
-        let memory = kernel.host_memory();
         let Some(reserve_size) = xmem_align_up(requested, ALLOCATION_GRANULARITY) else {
             return std::ptr::null_mut();
         };
         if !reserve_size.is_multiple_of(ALLOCATION_GRANULARITY) {
             return std::ptr::null_mut();
         }
-        let Ok(region) = memory.reserve(reserve_size, alignment) else {
-            return std::ptr::null_mut();
-        };
-        if memory
-            .commit(&region, 0, region.size(), MemoryProtection::ReadWrite)
-            .is_err()
-        {
-            let _ = memory.free(region);
-            return std::ptr::null_mut();
-        }
-        let base = region.base();
+        let base = kernel.virtual_alloc_with_origin_and_align(
+            0,
+            reserve_size,
+            MEM_RESERVE | MEM_COMMIT,
+            PAGE_READWRITE,
+            VirtualAllocationOrigin::XMemAllocDefault,
+            alignment,
+        );
         if base == 0 {
-            let _ = memory.free(region);
             return std::ptr::null_mut();
         }
-        (base as *mut c_void, XMemBacking::Virtual { region, memory })
+        (base as *mut c_void, XMemBacking::Virtual)
     } else {
         let Ok(layout) = Layout::from_size_align(requested, alignment) else {
             return std::ptr::null_mut();
@@ -904,33 +897,64 @@ fn xmem_alloc_default(size: usize, attributes: u64, kernel: Option<&KernelContex
         )
     };
 
-    let charged_bytes = match &backing {
-        XMemBacking::Heap { size, .. } => *size,
-        XMemBacking::Virtual { region, .. } => region.size(),
-    };
-    let ledger = kernel.map_or_else(
-        || Arc::clone(detached_ledger()),
-        KernelContext::guest_memory_ledger,
-    );
-    let mut guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.allocs.contains_key(&(ptr as usize)) {
-        drop(guard);
-        // SAFETY: `ptr`/`backing` were just created above and never inserted.
-        unsafe { xmem_release_backing(ptr as usize, backing) };
-        return std::ptr::null_mut();
-    }
-    guard.allocs.insert(
-        ptr as usize,
-        XMemAllocationRecord {
-            requested_size: requested,
-            backing,
-            _charge: GuestCharge::new(
+    let charge = match &backing {
+        XMemBacking::Heap { size, .. } => {
+            let ledger = kernel.map_or_else(
+                || Arc::clone(detached_ledger()),
+                KernelContext::guest_memory_ledger,
+            );
+            GuestCharge::new(
                 ledger,
                 VirtualAllocationOrigin::XMemAllocDefault,
                 false,
-                charged_bytes,
+                *size,
                 0,
-            ),
+            )
+        }
+        // Tracked virtual allocations are charged directly by `KernelContext::virtual_memory`.
+        XMemBacking::Virtual => GuestCharge::default(),
+    };
+    let mut guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let key = ptr as usize;
+    if let Some(existing) = guard.allocs.get(&key) {
+        if matches!(backing, XMemBacking::Virtual)
+            && matches!(existing.backing, XMemBacking::Virtual)
+        {
+            // OS virtual memory guarantees two live reservations cannot share `key`; any prior
+            // `Virtual` entry here was freed externally via `VirtualFree` and is stale.
+            if let Some(stale) = guard.allocs.remove(&key) {
+                guard.allocated_virtual_bytes = guard
+                    .allocated_virtual_bytes
+                    .saturating_sub(stale.requested_size as u64);
+            }
+        } else {
+            drop(guard);
+            match backing {
+                XMemBacking::Virtual => {
+                    if let Some(kernel) = kernel
+                        && !kernel.virtual_free(key, 0, MEM_RELEASE)
+                    {
+                        emit_xmem_diag_warn(|t_ms| {
+                            format!(
+                                "[nyxia-xmem] warn t_ms={t_ms} op=XMemAllocDefault reason=collision_release_failed"
+                            )
+                        });
+                    }
+                }
+                heap => {
+                    // SAFETY: `ptr`/`heap` were just created above and never inserted.
+                    unsafe { xmem_release_backing(key, heap) };
+                }
+            }
+            return std::ptr::null_mut();
+        }
+    }
+    guard.allocs.insert(
+        key,
+        XMemAllocationRecord {
+            requested_size: requested,
+            backing,
+            _charge: charge,
         },
     );
     guard.allocated_virtual_bytes = guard
@@ -941,13 +965,18 @@ fn xmem_alloc_default(size: usize, attributes: u64, kernel: Option<&KernelContex
 }
 
 /// Returns whether `address` removed a tracked default allocation and released its backing.
-fn xmem_free_default(address: *mut c_void, _attributes: u64) -> bool {
+fn xmem_free_default(
+    address: *mut c_void,
+    _attributes: u64,
+    kernel: Option<&KernelContext>,
+) -> bool {
     if address.is_null() {
         return false;
     }
+    let key = address as usize;
     let record = {
         let mut guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(record) = guard.allocs.remove(&(address as usize)) else {
+        let Some(record) = guard.allocs.remove(&key) else {
             return false;
         };
         guard.allocated_virtual_bytes = guard
@@ -955,9 +984,38 @@ fn xmem_free_default(address: *mut c_void, _attributes: u64) -> bool {
             .saturating_sub(record.requested_size as u64);
         record
     };
-    // SAFETY: the removed record proves `address` was allocated with this backing.
-    unsafe { xmem_release_backing(address as usize, record.backing) };
-    true
+    match record.backing {
+        XMemBacking::Virtual => {
+            let still_tracked = match kernel {
+                Some(ctx) => {
+                    if ctx.virtual_free(key, 0, MEM_RELEASE) {
+                        return true;
+                    }
+                    // Do not restore a stale entry if the reservation was already freed externally.
+                    ctx.query_virtual_allocation(key).is_some()
+                }
+                None => true,
+            };
+            if still_tracked {
+                // Fail closed: restore the tracking record if `virtual_free` failed on a live
+                // allocation (e.g. non-evictable pin) or no `KernelContext` is active.
+                let mut guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                if !guard.allocs.contains_key(&key) {
+                    guard.allocated_virtual_bytes = guard
+                        .allocated_virtual_bytes
+                        .saturating_add(record.requested_size as u64);
+                    guard.update_peak();
+                    guard.allocs.insert(key, record);
+                }
+            }
+            false
+        }
+        heap => {
+            // SAFETY: the removed record proves `address` was allocated with this heap layout.
+            unsafe { xmem_release_backing(key, heap) };
+            true
+        }
+    }
 }
 
 /// Allocate guest memory through the current title's `XMemAlloc` hook pair when resolved
@@ -1020,11 +1078,11 @@ pub fn xmem_free_guest(kernel: &KernelContext, address: *mut c_void, attributes:
             xmem_trace_free(attributes, "hook", "ok");
             return;
         }
-        let freed = xmem_free_default(address, attributes);
+        let freed = xmem_free_default(address, attributes, Some(kernel));
         xmem_trace_free(attributes, "nested", if freed { "ok" } else { "ignored" });
         return;
     }
-    let freed = xmem_free_default(address, attributes);
+    let freed = xmem_free_default(address, attributes, Some(kernel));
     xmem_trace_free(attributes, "absent", if freed { "ok" } else { "ignored" });
 }
 
@@ -1122,7 +1180,7 @@ pub(super) unsafe extern "win64" fn win64_xmem_free(address: *mut c_void, attrib
         xmem_trace_free(attributes, "no_context", "ignored");
         return;
     }
-    let freed = xmem_free_default(address, attributes);
+    let freed = xmem_free_default(address, attributes, None);
     xmem_trace_free(
         attributes,
         "no_context",
@@ -1137,7 +1195,8 @@ pub(super) unsafe extern "win64" fn win64_xmem_free_default(address: *mut c_void
         xmem_trace_free(attributes, "default", "ignored");
         return;
     }
-    let freed = xmem_free_default(address, attributes);
+    let kernel = KernelContext::current();
+    let freed = xmem_free_default(address, attributes, kernel.as_deref());
     xmem_trace_free(attributes, "default", if freed { "ok" } else { "ignored" });
 }
 }
@@ -2256,5 +2315,165 @@ mod logical_extent_tests {
             "warning past cap must be suppressed"
         );
         assert_eq!(counter.load(Ordering::Acquire), XMEM_DIAG_WARN_CAP);
+    }
+
+    fn test_kernel() -> Arc<KernelContext> {
+        let dir = std::env::temp_dir().join(format!(
+            "nyxia-xmem-track-{}-{}",
+            std::process::id(),
+            crate::kernel::KernelContext::current().map_or(0, |k| Arc::as_ptr(&k) as usize)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vfs = Arc::new(nyxia_vfs::LooseDirVfs::open(&dir).unwrap());
+        let ctx = KernelContext::new(
+            vfs,
+            Arc::from(nyxia_os::default_memory()),
+            Arc::from(nyxia_os::default_clock()),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        ctx
+    }
+
+    #[test]
+    fn xmem_alloc_default_virtual_tracks_origin_preserves_2m_alignment_and_zero_init() {
+        let ctx = test_kernel();
+
+        // 64 KiB+ default allocation is tracked in `KernelContext` with `XMemAllocDefault`.
+        let req_64k = XMEM_PAGE_SIZE_DEFAULT + 123;
+        let ptr_64k = xmem_alloc_default(req_64k, 0, Some(&ctx));
+        assert!(!ptr_64k.is_null());
+        let addr_64k = ptr_64k as usize;
+        assert_eq!(addr_64k % XMEM_PAGE_SIZE_DEFAULT, 0);
+        let info_64k = ctx
+            .query_virtual_allocation(addr_64k)
+            .expect("64 KiB+ xmem_alloc_default must be queryable");
+        assert_eq!(info_64k.allocation_base, addr_64k);
+        assert_eq!(info_64k.allocation_size, 2 * XMEM_PAGE_SIZE_DEFAULT);
+        assert!(info_64k.committed);
+        assert!(!info_64k.is_physical);
+        assert_eq!(info_64k.origin, VirtualAllocationOrigin::XMemAllocDefault);
+        // SAFETY: `ptr_64k` was just allocated as committed zeroed memory of size `req_64k`.
+        unsafe {
+            assert!(
+                std::slice::from_raw_parts(ptr_64k as *const u8, req_64k)
+                    .iter()
+                    .all(|&b| b == 0)
+            );
+        }
+
+        // 2 MiB page-class request preserves exact 2 MiB alignment.
+        let ptr_2m = xmem_alloc_default(XMEM_PAGE_SIZE_DEFAULT, XMEM_PAGE_CLASS_2M, Some(&ctx));
+        assert!(!ptr_2m.is_null());
+        let addr_2m = ptr_2m as usize;
+        assert_eq!(addr_2m % XMEM_CLASS_2M_ALIGNMENT, 0);
+        let info_2m = ctx
+            .query_virtual_allocation(addr_2m)
+            .expect("2 MiB-aligned xmem_alloc_default must be queryable");
+        assert_eq!(info_2m.allocation_base, addr_2m);
+        assert_eq!(info_2m.origin, VirtualAllocationOrigin::XMemAllocDefault);
+
+        // Frees go through `virtual_free`, and double-free is a no-op.
+        assert!(xmem_free_default(ptr_64k, 0, Some(&ctx)));
+        assert!(ctx.query_virtual_allocation(addr_64k).is_none());
+        assert!(!xmem_free_default(ptr_64k, 0, Some(&ctx)));
+
+        assert!(xmem_free_default(ptr_2m, XMEM_PAGE_CLASS_2M, Some(&ctx)));
+        assert!(ctx.query_virtual_allocation(addr_2m).is_none());
+        assert!(!xmem_free_default(ptr_2m, XMEM_PAGE_CLASS_2M, Some(&ctx)));
+    }
+
+    #[test]
+    fn xmem_alloc_default_evicts_import_pin_on_free_and_restores_state_on_failure() {
+        let ctx = test_kernel();
+        let ptr = xmem_alloc_default(XMEM_PAGE_SIZE_DEFAULT, 0, Some(&ctx));
+        assert!(!ptr.is_null());
+        let base = ptr as usize;
+
+        // 1. Evictable import pin is released via `PinReleaseScope::All`.
+        let import_pin = Arc::new(Mutex::new(Some(
+            ctx.pin_virtual_range_for_import(base, XMEM_PAGE_SIZE_DEFAULT)
+                .expect("import pin"),
+        )));
+        let seen_all = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pin_c = Arc::clone(&import_pin);
+        let seen_c = Arc::clone(&seen_all);
+        let releaser: crate::kernel::GuestPinReleaser = Arc::new(move |ranges, scope| {
+            if scope == crate::kernel::PinReleaseScope::All
+                && ranges
+                    .iter()
+                    .any(|&(s, e)| s <= base as u64 && (base as u64) < e)
+                && pin_c.lock().unwrap().take().is_some()
+            {
+                seen_c.store(true, Ordering::Release);
+                return vec![(base as u64, XMEM_PAGE_SIZE_DEFAULT as u64)];
+            }
+            Vec::new()
+        });
+        ctx.add_guest_pin_releaser(Arc::downgrade(&releaser));
+
+        assert!(xmem_free_default(ptr, 0, Some(&ctx)));
+        assert!(seen_all.load(Ordering::Acquire));
+        assert!(ctx.query_virtual_allocation(base).is_none());
+        assert!(!xmem_free_default(ptr, 0, Some(&ctx)));
+
+        // 2. Non-evictable pin fails closed and restores `XMEM_STATE` metadata.
+        let ptr2 = xmem_alloc_default(XMEM_PAGE_SIZE_DEFAULT, 0, Some(&ctx));
+        assert!(!ptr2.is_null());
+        let base2 = ptr2 as usize;
+        let non_evict = ctx
+            .pin_virtual_range(base2, XMEM_PAGE_SIZE_DEFAULT)
+            .expect("non-evictable pin");
+        assert!(!xmem_free_default(ptr2, 0, Some(&ctx)));
+        {
+            let guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                guard.allocs.contains_key(&base2),
+                "XMEM_STATE record must be restored when virtual_free fails"
+            );
+        }
+        assert!(ctx.query_virtual_allocation(base2).is_some());
+
+        // Freeing without context on a `KernelVirtual` record also fails closed and restores.
+        assert!(!xmem_free_default(ptr2, 0, None));
+        {
+            let guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(guard.allocs.contains_key(&base2));
+        }
+
+        // Dropping the pin allows the retry free to succeed cleanly.
+        drop(non_evict);
+        assert!(xmem_free_default(ptr2, 0, Some(&ctx)));
+        assert!(ctx.query_virtual_allocation(base2).is_none());
+        assert!(!xmem_free_default(ptr2, 0, Some(&ctx)));
+
+        // External `virtual_free` followed by `xmem_free_default` drops the stale record cleanly
+        // instead of restoring it and poisoning the VA.
+        let ptr3 = xmem_alloc_default(XMEM_PAGE_SIZE_DEFAULT, 0, Some(&ctx));
+        assert!(!ptr3.is_null());
+        let base3 = ptr3 as usize;
+        assert!(ctx.virtual_free(base3, 0, MEM_RELEASE));
+        assert!(!xmem_free_default(ptr3, 0, Some(&ctx)));
+        {
+            let guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!guard.allocs.contains_key(&base3));
+        }
+    }
+
+    #[test]
+    fn xmem_alloc_default_without_kernel_stays_heap_backed() {
+        let len = 2 * XMEM_PAGE_SIZE_DEFAULT;
+        let ptr = xmem_alloc_default(len, 0, None);
+        assert!(!ptr.is_null());
+        // SAFETY: heap-backed allocation of `len` zeroed bytes.
+        unsafe {
+            assert!(
+                std::slice::from_raw_parts(ptr as *const u8, len)
+                    .iter()
+                    .all(|&b| b == 0)
+            );
+        }
+        assert!(xmem_free_default(ptr, 0, None));
+        assert!(!xmem_free_default(ptr, 0, None));
     }
 }

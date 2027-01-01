@@ -17,7 +17,23 @@ use std::sync::atomic::{Ordering, fence};
 use std::sync::{Arc, PoisonError};
 
 use super::*;
-use crate::exports::{PinReleaser, SparseAliasClearer, WeakPinReleaser, WeakSparseAliasClearer};
+use crate::exports::{
+    PinReleaseScope, PinReleaser, SparseAliasClearer, WeakPinReleaser, WeakSparseAliasClearer,
+};
+
+/// Scope selecting which cached UMA slabs are eligible for eviction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EvictSlabScope {
+    /// Evict only `MEM_PHYSICAL` slabs (`touches_physical == true`) and evictable placed
+    /// `MEM_PHYSICAL` imports. Used by `UpdatePageMappingsX` and `change_physical` so physical
+    /// remaps never disturb unrelated non-physical slabs.
+    PhysicalOnly,
+    /// Evict all overlapping UMA slabs (both `MEM_PHYSICAL` and non-physical `VirtualAlloc` /
+    /// `XMemAllocDefault` slabs) and evictable placed imports. Used by `VirtualFree`
+    /// (`MEM_RELEASE`, `MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER`, `MEM_DECOMMIT`) so unmapping or
+    /// decommitting pinned non-physical memory cleanly evicts its GPU imports first.
+    All,
+}
 
 impl UmaAutoImporter {
     /// Evict every cached `MEM_PHYSICAL` [`ImportedUmaSlab`] AND every registered live
@@ -26,10 +42,11 @@ impl UmaAutoImporter {
     ///
     /// Returns the number of evicted imports.
     pub(crate) fn evict_overlapping_slabs(&self, ranges: &[(u64, u64)]) -> usize {
-        self.evict_overlapping_slabs_detailed(ranges).len()
+        self.evict_overlapping_slabs_detailed(ranges, EvictSlabScope::PhysicalOnly)
+            .len()
     }
 
-    /// Evict every overlapping `MEM_PHYSICAL` slab and registered evictable placed-buffer import,
+    /// Evict every overlapping slab matching `scope` and registered evictable placed-buffer import,
     /// returning `(base, size)` for each import actually removed by this call.
     ///
     /// Removes evicted handles from [`BufferAddressRegistry`] entries before releasing
@@ -46,9 +63,16 @@ impl UmaAutoImporter {
     /// `SeqCst` fence before inspecting `DeviceTimeline` so subsequent resource uses re-acquire
     /// live memory or refuse cleanly, while active recording epochs defer destruction.
     ///
-    /// Non-physical slabs and `GuestVaSync` fallback buffers (which hold no permanent pin on
-    /// `MEM_PHYSICAL`) are never evicted.
-    fn evict_overlapping_slabs_detailed(&self, ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    /// Under [`EvictSlabScope::PhysicalOnly`], non-physical slabs are left cached so physical
+    /// remaps never disturb unrelated `VirtualAlloc` / `XMemAllocDefault` slabs. Under
+    /// [`EvictSlabScope::All`], overlapping non-physical slabs are also evicted so `VirtualFree`
+    /// can safely unmap or decommit pinned regions without UAF. `GuestVaSync` fallback buffers on
+    /// `MEM_PHYSICAL` hold only transient pins and are untouched.
+    pub(crate) fn evict_overlapping_slabs_detailed(
+        &self,
+        ranges: &[(u64, u64)],
+        scope: EvictSlabScope,
+    ) -> Vec<(u64, u64)> {
         if ranges.is_empty() {
             return Vec::new();
         }
@@ -69,7 +93,8 @@ impl UmaAutoImporter {
                 .any(|&(start, end)| start < end && base < end && start < end_va)
         };
         let slab_overlaps_any = |slab: &ImportedUmaSlab| {
-            slab.touches_physical && range_overlaps_any(slab.base, slab.size)
+            (scope == EvictSlabScope::All || slab.touches_physical)
+                && range_overlaps_any(slab.base, slab.size)
         };
         let (evicted_slabs, evicted_placed, shadow_evict_ids, evicted_spans): (
             Vec<ImportedUmaSlab>,
@@ -298,11 +323,15 @@ impl UmaAutoImporter {
     /// The hook that the guest's memory calls ask. It does not keep the importer alive.
     pub(crate) fn pin_releaser(self: &Arc<Self>) -> PinReleaser {
         let importer = Arc::downgrade(self);
-        Arc::new(move |ranges| {
+        Arc::new(move |ranges, scope| {
             let Some(importer) = importer.upgrade() else {
                 return Vec::new();
             };
-            let evicted = importer.evict_overlapping_slabs_detailed(ranges);
+            let evict_scope = match scope {
+                PinReleaseScope::PhysicalOnly => EvictSlabScope::PhysicalOnly,
+                PinReleaseScope::All => EvictSlabScope::All,
+            };
+            let evicted = importer.evict_overlapping_slabs_detailed(ranges, evict_scope);
             // Keep `sparse_aliases` coherent with `nyxia-hle`'s `BackingAliasTable` across
             // unmap/decommit/remap even when no UMA slab was evicted. Runs outside
             // `evict_overlapping_slabs_detailed` so `UpdatePageMappingsX`'s own pre-apply retry

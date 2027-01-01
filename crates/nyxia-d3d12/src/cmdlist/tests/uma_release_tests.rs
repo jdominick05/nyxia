@@ -5,7 +5,8 @@ use std::time::Duration;
 use super::*;
 use crate::cmdlist::uma::ShadowEvictTarget;
 use crate::exports::{
-    GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation, VirtualAllocationQueryCallback,
+    GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation, PinReleaseScope,
+    VirtualAllocationQueryCallback,
 };
 use crate::resource::{DeferredBufferReaper, DeviceTimeline};
 
@@ -98,12 +99,15 @@ fn an_import_that_an_open_list_may_use_keeps_its_pin() {
     let ranges = [(it.page, it.page + ALIGN as u64)];
     let list = it.timeline.pin_recording_epoch();
     let destroyed = it.host.destroyed_buffers.load(Ordering::Relaxed);
-    assert_eq!(release(&ranges), vec![(it.page, ALIGN as u64)]);
+    assert_eq!(
+        release(&ranges, PinReleaseScope::PhysicalOnly),
+        vec![(it.page, ALIGN as u64)]
+    );
     assert_eq!(it.pins.load(Ordering::Acquire), 1);
     assert_eq!(it.host.destroyed_buffers.load(Ordering::Relaxed), destroyed);
     it.timeline.release_recording_epoch(list);
     // The next attempt of the call frees it.
-    assert!(release(&ranges).is_empty());
+    assert!(release(&ranges, PinReleaseScope::PhysicalOnly).is_empty());
     assert_eq!(it.pins.load(Ordering::Acquire), 0);
     assert_eq!(
         it.host.destroyed_buffers.load(Ordering::Relaxed),
@@ -129,7 +133,10 @@ fn an_import_that_submitted_work_reads_is_waited_for() {
         assert_eq!(host.destroyed_buffers.load(Ordering::Relaxed), destroyed);
         host.inner.signal_fence(fence, 1).expect("signal");
     });
-    let found = release(&[(it.page, it.page + ALIGN as u64)]);
+    let found = release(
+        &[(it.page, it.page + ALIGN as u64)],
+        PinReleaseScope::PhysicalOnly,
+    );
     assert_eq!(found, vec![(it.page, ALIGN as u64)]);
     assert_eq!(it.pins.load(Ordering::Acquire), 0);
     assert_eq!(
@@ -158,7 +165,7 @@ fn shadow_evict_hook_runs_after_importer_lock_is_released() {
                 self.uma.imported_regions.try_lock().is_ok(),
                 "imported_regions must not be held while notifying shadow eviction"
             );
-            assert!((self.releaser)(&[self.range]).is_empty());
+            assert!((self.releaser)(&[self.range], PinReleaseScope::PhysicalOnly).is_empty());
         }
     }
 
@@ -176,7 +183,10 @@ fn shadow_evict_hook_runs_after_importer_lock_is_released() {
     it.uma.buffer_addrs().attach_shadow_evict_hook(weak_hook);
 
     let destroyed = it.host.destroyed_buffers.load(Ordering::Relaxed);
-    assert_eq!(release(&[range]), vec![(it.page, ALIGN as u64)]);
+    assert_eq!(
+        release(&[range], PinReleaseScope::PhysicalOnly),
+        vec![(it.page, ALIGN as u64)]
+    );
     assert_eq!(hook.calls.load(Ordering::Acquire), 1);
     assert_eq!(it.pins.load(Ordering::Acquire), 0);
     assert_eq!(
@@ -199,12 +209,12 @@ fn concurrent_releases_count_the_import_once_and_destroy_once() {
         let b1 = Arc::clone(&barrier);
         let t1 = s.spawn(move || {
             b1.wait("concurrent release A");
-            release_a(&[range])
+            release_a(&[range], PinReleaseScope::PhysicalOnly)
         });
         let b2 = Arc::clone(&barrier);
         let t2 = s.spawn(move || {
             b2.wait("concurrent release B");
-            release_b(&[range])
+            release_b(&[range], PinReleaseScope::PhysicalOnly)
         });
         (t1.join().unwrap(), t2.join().unwrap())
     });
@@ -227,7 +237,10 @@ fn a_reimported_slab_between_eviction_and_change_is_evicted_again() {
     let imports_before = it.host.import_attempts.load(Ordering::Relaxed);
     let destroyed_before = it.host.destroyed_buffers.load(Ordering::Relaxed);
 
-    assert_eq!(release(&[range]), vec![(it.page, ALIGN as u64)]);
+    assert_eq!(
+        release(&[range], PinReleaseScope::PhysicalOnly),
+        vec![(it.page, ALIGN as u64)]
+    );
     assert_eq!(it.pins.load(Ordering::Acquire), 0);
     assert_eq!(
         it.host.destroyed_buffers.load(Ordering::Relaxed),
@@ -245,7 +258,10 @@ fn a_reimported_slab_between_eviction_and_change_is_evicted_again() {
     assert_eq!(it.pins.load(Ordering::Acquire), 1);
 
     // The next retry evicts the fresh import too.
-    assert_eq!(release(&[range]), vec![(it.page, ALIGN as u64)]);
+    assert_eq!(
+        release(&[range], PinReleaseScope::PhysicalOnly),
+        vec![(it.page, ALIGN as u64)]
+    );
     assert_eq!(it.pins.load(Ordering::Acquire), 0);
     assert_eq!(
         it.host.destroyed_buffers.load(Ordering::Relaxed),
@@ -289,7 +305,10 @@ fn eviction_without_quiescence_leaks_pin_and_skips_destroy() {
     host.fail_wait_idle.store(true, Ordering::Release);
     let release = uma.pin_releaser();
     let range = (page as u64, (page + ALIGN) as u64);
-    assert_eq!(release(&[range]), vec![(page as u64, ALIGN as u64)]);
+    assert_eq!(
+        release(&[range], PinReleaseScope::PhysicalOnly),
+        vec![(page as u64, ALIGN as u64)]
+    );
     // Quiescence failed: the host buffer is not destroyed and the pin stays leaked so no page is
     // taken from under GPU work.
     assert_eq!(pins.load(Ordering::Acquire), 1);
@@ -357,4 +376,58 @@ fn weak_pin_releaser_expires_when_device_and_importer_drop() {
     drop(dev2);
     let list = mapper.releasers.lock().unwrap();
     assert!(list[1].upgrade().is_none());
+}
+
+#[test]
+fn pin_releaser_physical_only_keeps_non_physical_slab_and_all_evicts_it() {
+    let backing = vec![0u8; 2 * ALIGN];
+    let page = (backing.as_ptr() as usize).next_multiple_of(ALIGN);
+    let query: VirtualAllocationQueryCallback = Arc::new(move |addr: usize| {
+        (page..page + ALIGN)
+            .contains(&addr)
+            .then_some(GuestVirtualAllocation {
+                allocation_base: page,
+                allocation_size: ALIGN,
+                region_base: page,
+                region_size: ALIGN,
+                committed: true,
+                protection: 0x04,
+                is_physical: false,
+            })
+    });
+    let host = Arc::new(ReplayTestHost::new());
+    *host.import_align.lock().unwrap() = Some(ALIGN as u64);
+    let gpu: Arc<dyn HostGpu> = host.clone();
+    let pins = Arc::new(AtomicUsize::new(0));
+    let uma = Arc::new(UmaAutoImporter::new(
+        gpu,
+        Arc::new(BufferAddressRegistry::default()),
+        Some(query),
+        Some(Arc::new(Pinner(Arc::clone(&pins)))),
+        true,
+    ));
+    uma.resolve_or_auto_import_buffer(page as u64 + 64, 128)
+        .expect("import non-physical page");
+    assert_eq!(pins.load(Ordering::Acquire), 1);
+
+    let release = uma.pin_releaser();
+    let range = (page as u64, (page + ALIGN) as u64);
+    let destroyed = host.destroyed_buffers.load(Ordering::Relaxed);
+
+    // Physical-only eviction (used by `change_physical` / `UpdatePageMappingsX`) keeps it.
+    assert!(release(&[range], PinReleaseScope::PhysicalOnly).is_empty());
+    assert_eq!(uma.evict_overlapping_slabs(&[range]), 0);
+    assert_eq!(pins.load(Ordering::Acquire), 1);
+    assert_eq!(host.destroyed_buffers.load(Ordering::Relaxed), destroyed);
+
+    // All-slabs eviction (used by `VirtualFree`) evicts and destroys it cleanly.
+    assert_eq!(
+        release(&[range], PinReleaseScope::All),
+        vec![(page as u64, ALIGN as u64)]
+    );
+    assert_eq!(pins.load(Ordering::Acquire), 0);
+    assert_eq!(
+        host.destroyed_buffers.load(Ordering::Relaxed),
+        destroyed + 1
+    );
 }

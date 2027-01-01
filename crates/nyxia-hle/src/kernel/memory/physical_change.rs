@@ -14,12 +14,13 @@ use crate::kernel::{
 use super::allocation::{GuestAllocation, PageState};
 use super::backing::BackingAliasTable;
 use super::helpers::{align_down_usize, align_up_usize, win32_to_memory_protection};
+use super::pin_release::PinReleaseScope;
 use super::pins::PinOverlap;
 use super::state::VirtualMemoryState;
 
 /// How long a map or unmap call of the title waits for pins. Failing such a call ends the title,
 /// so it is longer than the wait of a queue's page mapping update.
-const PIN_WAIT: PinRetry = PinRetry {
+pub(super) const PIN_WAIT: PinRetry = PinRetry {
     max_attempts: usize::MAX,
     yield_attempts: 64,
     max_wait: Duration::from_secs(2),
@@ -535,7 +536,8 @@ impl KernelContext {
                                 .map(|c| (c.addr as u64, c.addr.saturating_add(c.len) as u64))
                                 .collect()
                         });
-                        released.extend(self.release_guest_imports(req));
+                        released
+                            .extend(self.release_guest_imports(req, PinReleaseScope::PhysicalOnly));
                     }
                     retries += 1;
                 }

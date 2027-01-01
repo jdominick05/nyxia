@@ -31,7 +31,8 @@ pub use self::ledger::{
 pub(crate) use self::physical_change::PhysicalMapTargetOutcome;
 pub(crate) use self::physical_change::{Check, PhysicalChange};
 pub use self::pin_release::{
-    GuestPinReleaser, GuestSparseAliasClearer, WeakGuestPinReleaser, WeakGuestSparseAliasClearer,
+    GuestPinReleaser, GuestSparseAliasClearer, PinReleaseScope, WeakGuestPinReleaser,
+    WeakGuestSparseAliasClearer,
 };
 pub use self::pins::VirtualRangePin;
 pub(super) use self::state::VirtualMemoryState;

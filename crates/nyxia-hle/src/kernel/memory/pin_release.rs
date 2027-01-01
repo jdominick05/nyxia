@@ -8,16 +8,20 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
+pub use nyxia_os::pin_retry::PinReleaseScope;
+
 use crate::kernel::KernelContext;
 
-/// Lets go of the imports over `[start, end)` ranges and returns those it found, as
-/// `(base, bytes)`. An import that work in flight still reads is let go once that work is done, and
-/// its pin stays until then. Must not be called while a lock of the guest memory state is held.
-pub type GuestPinReleaser = Arc<dyn Fn(&[(u64, u64)]) -> Vec<(u64, u64)> + Send + Sync>;
+/// Lets go of the imports over `[start, end)` ranges matching `scope` and returns those it found,
+/// as `(base, bytes)`. An import that work in flight still reads is let go once that work is done,
+/// and its pin stays until then. Must not be called while a lock of the guest memory state is held.
+pub type GuestPinReleaser =
+    Arc<dyn Fn(&[(u64, u64)], PinReleaseScope) -> Vec<(u64, u64)> + Send + Sync>;
 
 /// Weak handle to a [`GuestPinReleaser`] retained by a live device/importer so dropped devices are
 /// pruned instead of accumulating in [`KernelContext`].
-pub type WeakGuestPinReleaser = Weak<dyn Fn(&[(u64, u64)]) -> Vec<(u64, u64)> + Send + Sync>;
+pub type WeakGuestPinReleaser =
+    Weak<dyn Fn(&[(u64, u64)], PinReleaseScope) -> Vec<(u64, u64)> + Send + Sync>;
 
 /// Clears tracked sparse GPU VA aliases overlapping `[start, end)` ranges without evicting slabs
 /// or waiting on GPU work. Must not be called while a lock of the guest memory state is held.
@@ -74,9 +78,13 @@ impl KernelContext {
         releasers.push(Releaser(releaser));
     }
 
-    /// Ask every live owner to let go of the imports over `ranges`, without a lock of this context
-    /// held. Dead entries are pruned when encountered.
-    pub(super) fn release_guest_imports(&self, ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    /// Ask every live owner to let go of the imports over `ranges` matching `scope`, without a
+    /// lock of this context held. Dead entries are pruned when encountered.
+    pub(super) fn release_guest_imports(
+        &self,
+        ranges: &[(u64, u64)],
+        scope: PinReleaseScope,
+    ) -> Vec<(u64, u64)> {
         let (live, saw_dead) = {
             let guard = self
                 .virtual_memory
@@ -103,7 +111,9 @@ impl KernelContext {
                 .releasers
                 .retain(|entry| entry.0.strong_count() > 0);
         }
-        live.iter().flat_map(|releaser| releaser(ranges)).collect()
+        live.iter()
+            .flat_map(|releaser| releaser(ranges, scope))
+            .collect()
     }
 
     /// Number of stored pin-releaser slots (test helper).
