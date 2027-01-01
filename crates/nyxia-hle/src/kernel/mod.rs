@@ -24,7 +24,8 @@ pub use self::memory::{
     GuestMemoryLedger, GuestMemoryLedgerSnapshot, detached_guest_memory_snapshot,
 };
 pub use self::memory::{
-    GuestPinReleaser, GuestSparseAliasClearer, WeakGuestPinReleaser, WeakGuestSparseAliasClearer,
+    GuestPinReleaser, GuestSparseAliasClearer, PinReleaseScope, WeakGuestPinReleaser,
+    WeakGuestSparseAliasClearer,
 };
 pub(crate) use self::sync::observe_guest_wait;
 pub use self::sync::{GuestWaitObserver, set_guest_wait_observer};
@@ -983,12 +984,6 @@ impl KernelContext {
     #[must_use]
     pub const fn modules(&self) -> &ModuleManager {
         &self.modules
-    }
-
-    /// Access the shared host virtual-memory backend used for large default allocations.
-    #[must_use]
-    pub(crate) fn host_memory(&self) -> Arc<dyn HostMemory> {
-        Arc::clone(&self.memory)
     }
 
     /// Access the dynamic TLS slot manager.

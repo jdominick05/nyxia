@@ -214,13 +214,17 @@ pub enum XboxPageMappingOutcome {
     Failed,
 }
 
-/// Lets go of the device's imports over `[start, end)` guest ranges and returns those it found,
-/// as `(base, bytes)`. An import that work in flight still reads is let go once that work is done.
-pub type PinReleaser = Arc<dyn Fn(&[(u64, u64)]) -> Vec<(u64, u64)> + Send + Sync>;
+pub use nyxia_os::pin_retry::PinReleaseScope;
+
+/// Lets go of the device's imports over `[start, end)` guest ranges matching `scope` and returns
+/// those it found, as `(base, bytes)`. An import that work in flight still reads is let go once
+/// that work is done.
+pub type PinReleaser = Arc<dyn Fn(&[(u64, u64)], PinReleaseScope) -> Vec<(u64, u64)> + Send + Sync>;
 
 /// Weak handle to a [`PinReleaser`] retained on the owning device's importer so dropped devices
 /// are pruned instead of lingering in the guest memory mapper.
-pub type WeakPinReleaser = Weak<dyn Fn(&[(u64, u64)]) -> Vec<(u64, u64)> + Send + Sync>;
+pub type WeakPinReleaser =
+    Weak<dyn Fn(&[(u64, u64)], PinReleaseScope) -> Vec<(u64, u64)> + Send + Sync>;
 
 /// Clears tracked sparse GPU VA aliases overlapping `[start, end)` guest ranges without evicting
 /// slabs or waiting on GPU work.

@@ -194,7 +194,7 @@ fn owner(title: &Title, va: usize, on_call: usize) -> (Arc<AtomicUsize>, GuestPi
     let calls = Arc::new(AtomicUsize::new(0));
     let asked = Arc::clone(&calls);
     let ctx = Arc::downgrade(&title.ctx);
-    let releaser: GuestPinReleaser = Arc::new(move |ranges| {
+    let releaser: GuestPinReleaser = Arc::new(move |ranges, _| {
         assert!(
             ranges
                 .iter()
@@ -331,7 +331,7 @@ fn a_reimport_between_eviction_and_change_is_caught_and_evicted_again() {
     let calls = Arc::new(AtomicUsize::new(0));
     let asked = Arc::clone(&calls);
     let ctx = Arc::downgrade(&title.ctx);
-    let releaser: GuestPinReleaser = Arc::new(move |_| {
+    let releaser: GuestPinReleaser = Arc::new(move |_, _| {
         let mut held = pin.lock().unwrap();
         let n = asked.fetch_add(1, Ordering::AcqRel) + 1;
         if held.take().is_none() {

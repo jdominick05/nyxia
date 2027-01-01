@@ -57,20 +57,27 @@ impl VirtualMemoryState {
         self.pins.has_overlapping_writable_pin(start, end)
     }
 
-    /// Return `true` and record the rejected-free counters when any live pin overlaps
-    /// `[start, end)`.
-    pub(super) fn reject_free_if_pinned(&self, start: usize, end: usize) -> bool {
-        match self.pins.check_overlap_for_free(start, end) {
-            PinOverlap::None => false,
+    /// Check whether any live pin overlaps `[start, end)` without recording a final rejection.
+    pub(super) fn check_free_pin(&self, start: usize, end: usize) -> PinOverlap {
+        self.pins.check_overlap_for_free(start, end)
+    }
+
+    /// Record a final pin-rejected free in the guest memory ledger.
+    pub(super) fn record_rejected_free_for_overlap(
+        &self,
+        overlap: PinOverlap,
+        start: usize,
+        end: usize,
+    ) {
+        match overlap {
+            PinOverlap::None => {}
             PinOverlap::Other => {
                 self.ledger
                     .record_rejected_free(false, end.saturating_sub(start));
-                true
             }
             PinOverlap::Import => {
                 self.ledger
                     .record_rejected_free(true, end.saturating_sub(start));
-                true
             }
         }
     }

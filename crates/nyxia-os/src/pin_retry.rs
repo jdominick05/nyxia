@@ -2,6 +2,19 @@
 
 use std::time::{Duration, Instant};
 
+/// Which guest memory operation is requesting import eviction from a pin releaser.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PinReleaseScope {
+    /// Physical page remap/unmap (`XMemMapPhysicalPages*`, `XMemUnmapPhysicalPages`,
+    /// `UpdatePageMappingsX`). Owners must evict only `MEM_PHYSICAL`-overlapping imports so
+    /// unrelated non-physical slabs remain cached.
+    PhysicalOnly,
+    /// Virtual memory release or decommit (`VirtualFree` with `MEM_RELEASE`,
+    /// `MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER`, or `MEM_DECOMMIT`). Owners must evict all
+    /// overlapping imports (including non-physical slabs).
+    All,
+}
+
 /// How long a call runs again while it keeps meeting a pin.
 #[derive(Clone, Copy, Debug)]
 pub struct PinRetry {

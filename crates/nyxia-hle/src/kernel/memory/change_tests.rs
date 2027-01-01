@@ -12,8 +12,8 @@ use nyxia_vfs::{LooseDirVfs, TitleVfs};
 use super::physical_change::{RollbackRunAction, rollback_run_action};
 use super::{BackingAlias, Check, PageState, PhysicalChange, PhysicalPageMappingOp};
 use crate::kernel::{
-    KernelContext, MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, PAGE_NOACCESS, PAGE_READONLY,
-    PAGE_READWRITE,
+    ERROR_INVALID_ADDRESS, KernelContext, MEM_COMMIT, MEM_DECOMMIT, MEM_PRESERVE_PLACEHOLDER,
+    MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, get_last_error,
 };
 
 fn take_refusal(counter: &AtomicUsize) -> OsResult<()> {
@@ -264,7 +264,7 @@ fn a_call_refused_for_non_pin_reason_after_releasing_import_does_not_count_pin_r
             .expect("import pin"),
     ));
     let weak = Arc::downgrade(&ctx);
-    let releaser: super::GuestPinReleaser = Arc::new(move |_| {
+    let releaser: super::GuestPinReleaser = Arc::new(move |_, _| {
         if pin.lock().unwrap().take().is_some() {
             // Simulate a concurrent thread freeing the reservation after the pin drops.
             assert!(weak.upgrade().unwrap().virtual_free(va, 0, MEM_RELEASE));
@@ -764,7 +764,7 @@ fn dead_guest_pin_releasers_are_pruned_on_release_and_insert() {
 
     let dead_calls = Arc::new(AtomicUsize::new(0));
     let dead_calls_inner = Arc::clone(&dead_calls);
-    let releaser_dead: super::GuestPinReleaser = Arc::new(move |_| {
+    let releaser_dead: super::GuestPinReleaser = Arc::new(move |_, _| {
         dead_calls_inner.fetch_add(1, Ordering::AcqRel);
         Vec::new()
     });
@@ -776,7 +776,7 @@ fn dead_guest_pin_releasers_are_pruned_on_release_and_insert() {
     ));
     let live_calls = Arc::new(AtomicUsize::new(0));
     let live_calls_inner = Arc::clone(&live_calls);
-    let releaser_live: super::GuestPinReleaser = Arc::new(move |_| {
+    let releaser_live: super::GuestPinReleaser = Arc::new(move |_, _| {
         live_calls_inner.fetch_add(1, Ordering::AcqRel);
         if pin.lock().unwrap().take().is_some() {
             return vec![(va as u64, PAGE as u64)];
@@ -806,7 +806,7 @@ fn dead_guest_pin_releasers_are_pruned_on_release_and_insert() {
 
     // Dropping the remaining owner and inserting a new one prunes the dead entry on insert.
     drop(releaser_live);
-    let releaser_next: super::GuestPinReleaser = Arc::new(|_| Vec::new());
+    let releaser_next: super::GuestPinReleaser = Arc::new(|_, _| Vec::new());
     ctx.add_guest_pin_releaser(Arc::downgrade(&releaser_next));
     assert_eq!(ctx.guest_pin_releaser_count(), 1);
 
@@ -927,4 +927,116 @@ fn sparse_alias_clearer_fires_on_unpinned_free_decommit_and_unmap_only_when_clea
     drop(clearer);
     ctx.add_guest_sparse_alias_clearer(dead_weak);
     assert_eq!(ctx.guest_sparse_alias_clearer_count(), 0);
+}
+
+#[test]
+fn virtual_free_variants_evict_import_pins_with_all_scope_without_holding_lock() {
+    const PAGE: usize = ALLOCATION_GRANULARITY;
+    let ctx = test_context(Refusing::new());
+    let base_rel = ctx.virtual_alloc(0, PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    let base_dec = ctx.virtual_alloc(0, PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    let base_ph = ctx.virtual_alloc_placeholder(0, PAGE, 0);
+    assert_ne!(base_rel, 0);
+    assert_ne!(base_dec, 0);
+    assert_ne!(base_ph, 0);
+    assert_eq!(
+        ctx.virtual_replace_placeholder(base_ph, PAGE, MEM_COMMIT, PAGE_READWRITE, 0),
+        base_ph
+    );
+
+    let pins = Arc::new(std::sync::Mutex::new(vec![
+        (
+            base_rel,
+            ctx.pin_virtual_range_for_import(base_rel, PAGE)
+                .expect("release pin"),
+        ),
+        (
+            base_dec,
+            ctx.pin_virtual_range_for_import(base_dec, PAGE)
+                .expect("decommit pin"),
+        ),
+        (
+            base_ph,
+            ctx.pin_virtual_range_for_import(base_ph, PAGE)
+                .expect("placeholder pin"),
+        ),
+    ]));
+    let weak = Arc::downgrade(&ctx);
+    let scopes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pins_c = Arc::clone(&pins);
+    let scopes_c = Arc::clone(&scopes);
+    let releaser: super::GuestPinReleaser = Arc::new(move |ranges, scope| {
+        scopes_c.lock().unwrap().push(scope);
+        let ctx = weak.upgrade().expect("live kernel");
+        let mut guard = pins_c.lock().unwrap();
+        let mut evicted = Vec::new();
+        guard.retain(|(addr, _)| {
+            let hit = ranges
+                .iter()
+                .any(|&(s, e)| s < (*addr + PAGE) as u64 && (*addr as u64) < e);
+            if hit {
+                // Re-entering `virtual_memory.read()` proves the write lock was dropped first.
+                assert!(ctx.query_virtual_allocation(*addr).is_some());
+                evicted.push((*addr as u64, PAGE as u64));
+                false
+            } else {
+                true
+            }
+        });
+        evicted
+    });
+    ctx.add_guest_pin_releaser(Arc::downgrade(&releaser));
+
+    assert!(ctx.virtual_free(base_rel, 0, MEM_RELEASE));
+    assert!(ctx.query_virtual_allocation(base_rel).is_none());
+
+    assert!(ctx.virtual_free(base_dec, PAGE, MEM_DECOMMIT));
+    assert!(
+        ctx.query_virtual_allocation(base_dec)
+            .is_some_and(|i| !i.committed)
+    );
+
+    assert!(ctx.virtual_free(base_ph, 0, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER));
+    // Placeholder is preserved as uncommitted, not removed.
+    assert!(
+        ctx.query_virtual_allocation(base_ph)
+            .is_some_and(|i| !i.committed)
+    );
+
+    let seen = scopes.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    assert!(seen.iter().all(|&s| s == super::PinReleaseScope::All));
+
+    assert!(ctx.virtual_free(base_dec, 0, MEM_RELEASE));
+    assert!(ctx.virtual_free(base_ph, 0, MEM_RELEASE));
+}
+
+#[test]
+fn virtual_free_non_evictable_pin_fails_closed_without_invoking_releaser() {
+    const PAGE: usize = ALLOCATION_GRANULARITY;
+    let ctx = test_context(Refusing::new());
+    let base = ctx.virtual_alloc(0, PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    assert_ne!(base, 0);
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_c = Arc::clone(&calls);
+    let releaser: super::GuestPinReleaser = Arc::new(move |_, _| {
+        calls_c.fetch_add(1, Ordering::AcqRel);
+        Vec::new()
+    });
+    ctx.add_guest_pin_releaser(Arc::downgrade(&releaser));
+
+    let pin = ctx.pin_virtual_range(base, PAGE).expect("host pin");
+    assert!(!ctx.virtual_free(base, 0, MEM_RELEASE));
+    assert_eq!(get_last_error(), ERROR_INVALID_ADDRESS);
+    assert_eq!(calls.load(Ordering::Acquire), 0);
+    assert_eq!(
+        ctx.guest_memory_ledger()
+            .snapshot()
+            .other_pin_rejected_frees,
+        1
+    );
+
+    drop(pin);
+    assert!(ctx.virtual_free(base, 0, MEM_RELEASE));
 }

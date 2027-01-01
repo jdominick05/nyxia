@@ -1235,8 +1235,17 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_rebar(
     ));
     let rt_control = Arc::new(crate::rt_control::RtControlState::from_env());
     va_table.attach_shadow_arena(Arc::clone(&shadow_arena), Arc::clone(&rt_control));
+    va_table.attach_uma_importer(Arc::downgrade(&uma_importer));
     let rt_timestamps = crate::rt_control::RtTimestampCollector::new(Arc::clone(&host));
     let bvh_telemetry = crate::rt_control::BvhTelemetryBuffer::new(Arc::clone(&host));
+    {
+        let va_table_weak = Arc::downgrade(&va_table);
+        bvh_telemetry.set_miss_sample_handler(move |snap| {
+            if let Some(vt) = va_table_weak.upgrade() {
+                let _ = vt.demand_import_miss_samples(snap.fva_miss_samples_slice());
+            }
+        });
+    }
     {
         let rt_control_weak = Arc::downgrade(&rt_control);
         let buffer_addrs_weak = Arc::downgrade(&buffer_addrs);

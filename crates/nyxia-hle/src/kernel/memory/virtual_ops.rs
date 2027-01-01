@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+use nyxia_os::pin_retry::retry_over_pins;
 use nyxia_os::{ALLOCATION_GRANULARITY, MemoryProtection, VirtualRegion};
 
 use crate::error::{HleError, HleResult};
@@ -17,7 +18,9 @@ use super::helpers::{
     win32_to_memory_protection,
 };
 use super::ledger::GuestCharge;
-use super::pins::VirtualRangePin;
+use super::physical_change::PIN_WAIT;
+use super::pin_release::PinReleaseScope;
+use super::pins::{PinOverlap, VirtualRangePin};
 use super::state::{VirtualAllocationInfo, VirtualMemoryState};
 use super::types::{
     ExternalGpuHeapBacking, GUEST_VA_LIMIT_40BIT, GuestGpuHeapAllocator, HostBackingKind,
@@ -179,7 +182,30 @@ impl KernelContext {
         win32_protect: u32,
         origin: VirtualAllocationOrigin,
     ) -> usize {
-        if size == 0 {
+        self.virtual_alloc_with_origin_and_align(
+            addr,
+            size,
+            alloc_type,
+            win32_protect,
+            origin,
+            ALLOCATION_GRANULARITY,
+        )
+    }
+
+    /// Guest `VirtualAlloc` implementation tagging newly created reservations with `origin` and
+    /// enforcing an explicit power-of-two `alignment >= ALLOCATION_GRANULARITY`.
+    ///
+    /// Returns the base virtual address on success, or `0` on failure.
+    pub fn virtual_alloc_with_origin_and_align(
+        &self,
+        addr: usize,
+        size: usize,
+        alloc_type: u32,
+        win32_protect: u32,
+        origin: VirtualAllocationOrigin,
+        alignment: usize,
+    ) -> usize {
+        if size == 0 || alignment < ALLOCATION_GRANULARITY || !alignment.is_power_of_two() {
             set_last_error(ERROR_INVALID_PARAMETER);
             return 0;
         }
@@ -205,10 +231,7 @@ impl KernelContext {
                 }
             };
             let hint = if addr != 0 { Some(addr) } else { None };
-            let region = match self
-                .memory
-                .reserve_at(hint, reserve_size, ALLOCATION_GRANULARITY)
-            {
+            let region = match self.memory.reserve_at(hint, reserve_size, alignment) {
                 Ok(r) => r,
                 Err(_) => {
                     set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -834,51 +857,163 @@ impl KernelContext {
         Ok(old)
     }
 
+    fn run_virtual_free_with_pin_retry(
+        &self,
+        op: &'static str,
+        mut attempt: impl FnMut() -> Result<(), FreeAttemptErr>,
+    ) -> bool {
+        let mut released = Vec::new();
+        let mut retries = 0usize;
+        let mut met_pin = false;
+        let result = retry_over_pins(PIN_WAIT, |is_last| {
+            let res = attempt();
+            let pinned = match res {
+                Err(FreeAttemptErr::Pinned { kind, start, end }) => {
+                    met_pin = true;
+                    if !is_last {
+                        if kind == PinOverlap::Import {
+                            let req = [(start as u64, end as u64)];
+                            released.extend(self.release_guest_imports(&req, PinReleaseScope::All));
+                        }
+                        retries += 1;
+                    }
+                    true
+                }
+                _ => false,
+            };
+            (res, pinned)
+        });
+        if met_pin {
+            let refused_by_pin = matches!(result, Err(FreeAttemptErr::Pinned { .. }));
+            self.note_pinned_change(op, &released, retries, refused_by_pin);
+        }
+        match result {
+            Ok(()) => {
+                set_last_error(ERROR_SUCCESS);
+                true
+            }
+            Err(FreeAttemptErr::BadParam) => {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                false
+            }
+            Err(FreeAttemptErr::InvalidAddress) => {
+                set_last_error(ERROR_INVALID_ADDRESS);
+                false
+            }
+            Err(FreeAttemptErr::Pinned { kind, start, end }) => {
+                let guard = self
+                    .virtual_memory
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.record_rejected_free_for_overlap(kind, start, end);
+                drop(guard);
+                set_last_error(ERROR_INVALID_ADDRESS);
+                false
+            }
+        }
+    }
+
     /// Guest `VirtualFree` implementation (`MEM_RELEASE`, `MEM_DECOMMIT`, and placeholder
     /// split/coalesce/free-back modifiers).
+    ///
+    /// Release and decommit operations that meet an import pin drop the `virtual_memory` lock,
+    /// invoke registered guest pin releasers with [`PinReleaseScope::All`], and retry with full
+    /// re-validation up to the shared pin-wait bound. Non-import pins retry up to the bound
+    /// without invoking import releasers and fail closed.
     pub fn virtual_free(&self, addr: usize, size: usize, free_type: u32) -> bool {
-        let mut guard = self
-            .virtual_memory
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-
         if free_type == MEM_RELEASE {
             if size != 0 {
                 set_last_error(ERROR_INVALID_PARAMETER);
                 return false;
             }
-            let Some((
-                alloc_base,
-                alloc_size,
-                reservation_base,
-                is_physical,
-                is_external_gpu_heap,
-                needs_decommit,
-            )) = guard.allocations.get(&addr).map(|a| {
-                (
-                    a.region.base(),
-                    a.region.size(),
-                    a.reservation_base,
-                    a.is_physical,
-                    a.is_external_gpu_heap(),
-                    a.has_committed_pages(),
-                )
-            })
-            else {
-                set_last_error(ERROR_INVALID_ADDRESS);
-                return false;
-            };
-            let alloc_end = alloc_base + alloc_size;
-            if guard.reject_free_if_pinned(alloc_base, alloc_end) {
-                set_last_error(ERROR_INVALID_ADDRESS);
-                return false;
-            }
-            if is_external_gpu_heap {
-                let Some(mut alloc) = guard.allocations.remove(&addr) else {
-                    set_last_error(ERROR_INVALID_ADDRESS);
-                    return false;
+            return self.run_virtual_free_with_pin_retry("VirtualFree(MEM_RELEASE)", || {
+                let mut guard = self
+                    .virtual_memory
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                let Some((
+                    alloc_base,
+                    alloc_size,
+                    reservation_base,
+                    is_physical,
+                    is_external_gpu_heap,
+                    needs_decommit,
+                )) = guard.allocations.get(&addr).map(|a| {
+                    (
+                        a.region.base(),
+                        a.region.size(),
+                        a.reservation_base,
+                        a.is_physical,
+                        a.is_external_gpu_heap(),
+                        a.has_committed_pages(),
+                    )
+                })
+                else {
+                    return Err(FreeAttemptErr::InvalidAddress);
                 };
-                let external_retire = alloc.take_external_gpu_heap();
+                let alloc_end = alloc_base.saturating_add(alloc_size);
+                match guard.check_free_pin(alloc_base, alloc_end) {
+                    PinOverlap::None => {}
+                    kind => {
+                        return Err(FreeAttemptErr::Pinned {
+                            kind,
+                            start: alloc_base,
+                            end: alloc_end,
+                        });
+                    }
+                }
+                if is_external_gpu_heap {
+                    let Some(mut alloc) = guard.allocations.remove(&addr) else {
+                        return Err(FreeAttemptErr::InvalidAddress);
+                    };
+                    let external_retire = alloc.take_external_gpu_heap();
+                    let cleared = guard
+                        .page_mapping_aliases
+                        .clear_range(alloc_base as u64, alloc_end as u64);
+                    self.purge_sync_primitives_in_range(alloc_base, alloc_end);
+                    drop(guard);
+                    if cleared {
+                        self.notify_guest_sparse_aliases_cleared(&[(
+                            alloc_base as u64,
+                            alloc_end as u64,
+                        )]);
+                    }
+                    if let Some((gpu_alloc, gpu_allocator)) = external_retire {
+                        gpu_allocator.retire(gpu_alloc);
+                    }
+                    return Ok(());
+                }
+                let is_last_piece = guard
+                    .reservations
+                    .get(&reservation_base)
+                    .is_some_and(|r| r.piece_count <= 1);
+                if !is_last_piece {
+                    let Some(host_region) = guard.host_region_for(reservation_base) else {
+                        return Err(FreeAttemptErr::InvalidAddress);
+                    };
+                    let host_offset = alloc_base - reservation_base;
+                    if is_physical {
+                        if self
+                            .memory
+                            .unmap_physical(&host_region, host_offset, alloc_size)
+                            .is_err()
+                        {
+                            return Err(FreeAttemptErr::InvalidAddress);
+                        }
+                    } else if needs_decommit
+                        && self
+                            .memory
+                            .decommit(&host_region, host_offset, alloc_size)
+                            .is_err()
+                    {
+                        return Err(FreeAttemptErr::InvalidAddress);
+                    }
+                }
+                let Some((_alloc, host_region_to_free)) =
+                    guard.remove_piece_and_release_if_last(addr)
+                else {
+                    return Err(FreeAttemptErr::InvalidAddress);
+                };
                 let cleared = guard
                     .page_mapping_aliases
                     .clear_range(alloc_base as u64, alloc_end as u64);
@@ -890,167 +1025,129 @@ impl KernelContext {
                         alloc_end as u64,
                     )]);
                 }
-                if let Some((gpu_alloc, gpu_allocator)) = external_retire {
-                    gpu_allocator.retire(gpu_alloc);
-                }
-                set_last_error(ERROR_SUCCESS);
-                return true;
-            }
-            let is_last_piece = guard
-                .reservations
-                .get(&reservation_base)
-                .is_some_and(|r| r.piece_count <= 1);
-            if !is_last_piece {
-                let Some(host_region) = guard.host_region_for(reservation_base) else {
-                    set_last_error(ERROR_INVALID_ADDRESS);
-                    return false;
-                };
-                let host_offset = alloc_base - reservation_base;
-                if is_physical {
-                    if self
-                        .memory
-                        .unmap_physical(&host_region, host_offset, alloc_size)
-                        .is_err()
-                    {
-                        set_last_error(ERROR_INVALID_ADDRESS);
-                        return false;
-                    }
-                } else if needs_decommit
-                    && self
-                        .memory
-                        .decommit(&host_region, host_offset, alloc_size)
-                        .is_err()
+                if let Some(region) = host_region_to_free
+                    && self.memory.free(region).is_err()
                 {
-                    set_last_error(ERROR_INVALID_ADDRESS);
-                    return false;
+                    return Err(FreeAttemptErr::InvalidAddress);
                 }
-            }
-            let Some((_alloc, host_region_to_free)) = guard.remove_piece_and_release_if_last(addr)
-            else {
-                set_last_error(ERROR_INVALID_ADDRESS);
-                return false;
-            };
-            let cleared = guard
-                .page_mapping_aliases
-                .clear_range(alloc_base as u64, alloc_end as u64);
-            self.purge_sync_primitives_in_range(alloc_base, alloc_end);
-            drop(guard);
-            if cleared {
-                self.notify_guest_sparse_aliases_cleared(&[(alloc_base as u64, alloc_end as u64)]);
-            }
-            if let Some(region) = host_region_to_free
-                && self.memory.free(region).is_err()
-            {
-                set_last_error(ERROR_INVALID_ADDRESS);
-                return false;
-            }
-            set_last_error(ERROR_SUCCESS);
-            return true;
+                Ok(())
+            });
         }
 
         if free_type == (MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) {
-            let Some(alloc) = guard.allocations.get(&addr) else {
-                set_last_error(ERROR_INVALID_ADDRESS);
-                return false;
-            };
-            if alloc.region.base() != addr {
-                set_last_error(ERROR_INVALID_ADDRESS);
-                return false;
-            }
-            if alloc.is_placeholder {
-                if size == 0
-                    || !size.is_multiple_of(ALLOCATION_GRANULARITY)
-                    || size >= alloc.region.size()
-                {
-                    set_last_error(ERROR_INVALID_PARAMETER);
-                    return false;
-                }
-                let total_size = alloc.region.size();
-                let reservation_base = alloc.reservation_base;
-                let page_size = alloc.page_size;
-                let xmem_flags = alloc.xmem_flags;
-                let write_watch = alloc.region.is_write_watched();
-                let upper_base = addr + size;
-
-                guard.allocations.remove(&addr);
-                guard.insert_allocation(GuestAllocation::placeholder(
-                    VirtualRegion::from_raw(addr, size, write_watch),
-                    reservation_base,
-                    page_size,
-                    xmem_flags,
-                ));
-                guard.insert_allocation(GuestAllocation::placeholder(
-                    VirtualRegion::from_raw(upper_base, total_size - size, write_watch),
-                    reservation_base,
-                    page_size,
-                    xmem_flags,
-                ));
-                if let Some(reservation) = guard.reservations.get_mut(&reservation_base) {
-                    reservation.piece_count = reservation.piece_count.saturating_add(1);
-                }
-                set_last_error(ERROR_SUCCESS);
-                return true;
-            }
-            if size == 0 && alloc.was_placeholder {
-                let total_size = alloc.region.size();
-                let reservation_base = alloc.reservation_base;
-                let is_physical = alloc.is_physical;
-                let needs_decommit = alloc.has_committed_pages();
-                if guard.reject_free_if_pinned(addr, addr + total_size) {
-                    set_last_error(ERROR_INVALID_ADDRESS);
-                    return false;
-                }
-                let Some(host_region) = guard.host_region_for(reservation_base) else {
-                    set_last_error(ERROR_INVALID_ADDRESS);
-                    return false;
-                };
-                let host_offset = addr - reservation_base;
-                if is_physical {
-                    if self
-                        .memory
-                        .unmap_physical(&host_region, host_offset, total_size)
-                        .is_err()
-                    {
-                        set_last_error(ERROR_INVALID_ADDRESS);
-                        return false;
+            return self.run_virtual_free_with_pin_retry(
+                "VirtualFree(MEM_PRESERVE_PLACEHOLDER)",
+                || {
+                    let mut guard = self
+                        .virtual_memory
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let Some(alloc) = guard.allocations.get(&addr) else {
+                        return Err(FreeAttemptErr::InvalidAddress);
+                    };
+                    if alloc.region.base() != addr {
+                        return Err(FreeAttemptErr::InvalidAddress);
                     }
-                } else if needs_decommit
-                    && self
-                        .memory
-                        .decommit(&host_region, host_offset, total_size)
-                        .is_err()
-                {
-                    set_last_error(ERROR_INVALID_ADDRESS);
-                    return false;
-                }
-                if let Some(alloc_mut) = guard.allocations.get_mut(&addr) {
-                    alloc_mut.reset_uncommitted();
-                    alloc_mut.is_placeholder = true;
-                    alloc_mut.was_placeholder = false;
-                    alloc_mut.is_physical = false;
-                    // A physical replace relabelled the charge; placeholders start as this origin.
-                    alloc_mut
-                        .charge
-                        .set_origin(VirtualAllocationOrigin::XMemVirtualAlloc);
-                }
-                let cleared = guard
-                    .page_mapping_aliases
-                    .clear_range(addr as u64, (addr + total_size) as u64);
-                drop(guard);
-                if cleared {
-                    self.notify_guest_sparse_aliases_cleared(&[(
-                        addr as u64,
-                        (addr + total_size) as u64,
-                    )]);
-                }
-                set_last_error(ERROR_SUCCESS);
-                return true;
-            }
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return false;
+                    if alloc.is_placeholder {
+                        if size == 0
+                            || !size.is_multiple_of(ALLOCATION_GRANULARITY)
+                            || size >= alloc.region.size()
+                        {
+                            return Err(FreeAttemptErr::BadParam);
+                        }
+                        let total_size = alloc.region.size();
+                        let reservation_base = alloc.reservation_base;
+                        let page_size = alloc.page_size;
+                        let xmem_flags = alloc.xmem_flags;
+                        let write_watch = alloc.region.is_write_watched();
+                        let upper_base = addr + size;
+
+                        guard.allocations.remove(&addr);
+                        guard.insert_allocation(GuestAllocation::placeholder(
+                            VirtualRegion::from_raw(addr, size, write_watch),
+                            reservation_base,
+                            page_size,
+                            xmem_flags,
+                        ));
+                        guard.insert_allocation(GuestAllocation::placeholder(
+                            VirtualRegion::from_raw(upper_base, total_size - size, write_watch),
+                            reservation_base,
+                            page_size,
+                            xmem_flags,
+                        ));
+                        if let Some(reservation) = guard.reservations.get_mut(&reservation_base) {
+                            reservation.piece_count = reservation.piece_count.saturating_add(1);
+                        }
+                        return Ok(());
+                    }
+                    if size == 0 && alloc.was_placeholder {
+                        let total_size = alloc.region.size();
+                        let alloc_end = addr.saturating_add(total_size);
+                        let reservation_base = alloc.reservation_base;
+                        let is_physical = alloc.is_physical;
+                        let needs_decommit = alloc.has_committed_pages();
+                        match guard.check_free_pin(addr, alloc_end) {
+                            PinOverlap::None => {}
+                            kind => {
+                                return Err(FreeAttemptErr::Pinned {
+                                    kind,
+                                    start: addr,
+                                    end: alloc_end,
+                                });
+                            }
+                        }
+                        let Some(host_region) = guard.host_region_for(reservation_base) else {
+                            return Err(FreeAttemptErr::InvalidAddress);
+                        };
+                        let host_offset = addr - reservation_base;
+                        if is_physical {
+                            if self
+                                .memory
+                                .unmap_physical(&host_region, host_offset, total_size)
+                                .is_err()
+                            {
+                                return Err(FreeAttemptErr::InvalidAddress);
+                            }
+                        } else if needs_decommit
+                            && self
+                                .memory
+                                .decommit(&host_region, host_offset, total_size)
+                                .is_err()
+                        {
+                            return Err(FreeAttemptErr::InvalidAddress);
+                        }
+                        if let Some(alloc_mut) = guard.allocations.get_mut(&addr) {
+                            alloc_mut.reset_uncommitted();
+                            alloc_mut.is_placeholder = true;
+                            alloc_mut.was_placeholder = false;
+                            alloc_mut.is_physical = false;
+                            // A physical replace relabelled the charge; placeholders start as this origin.
+                            alloc_mut
+                                .charge
+                                .set_origin(VirtualAllocationOrigin::XMemVirtualAlloc);
+                        }
+                        let cleared = guard
+                            .page_mapping_aliases
+                            .clear_range(addr as u64, alloc_end as u64);
+                        drop(guard);
+                        if cleared {
+                            self.notify_guest_sparse_aliases_cleared(&[(
+                                addr as u64,
+                                alloc_end as u64,
+                            )]);
+                        }
+                        return Ok(());
+                    }
+                    Err(FreeAttemptErr::BadParam)
+                },
+            );
         }
 
         if free_type == (MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) {
+            let mut guard = self
+                .virtual_memory
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             if size == 0 {
                 set_last_error(ERROR_INVALID_PARAMETER);
                 return false;
@@ -1119,94 +1216,111 @@ impl KernelContext {
                 set_last_error(ERROR_INVALID_PARAMETER);
                 return false;
             }
-            let Some((
-                base,
-                reservation_base,
-                page_start,
-                page_end,
-                is_placeholder,
-                is_external_gpu_heap,
-            )) = guard.find_containing(addr, size).and_then(|alloc| {
-                let base = alloc.region.base();
-                let page_start = align_down_usize(addr - base, alloc.page_size);
-                let page_end = align_up_usize((addr - base) + size, alloc.page_size)
-                    .filter(|&e| e <= alloc.region.size())?;
-                Some((
+            return self.run_virtual_free_with_pin_retry("VirtualFree(MEM_DECOMMIT)", || {
+                let mut guard = self
+                    .virtual_memory
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                let Some((
                     base,
-                    alloc.reservation_base,
+                    reservation_base,
                     page_start,
                     page_end,
-                    alloc.is_placeholder,
-                    alloc.is_external_gpu_heap(),
-                ))
-            })
-            else {
-                set_last_error(ERROR_INVALID_ADDRESS);
-                return false;
-            };
-            if is_placeholder {
-                set_last_error(ERROR_SUCCESS);
-                return true;
-            }
-            if guard.reject_free_if_pinned(base + page_start, base + page_end) {
-                set_last_error(ERROR_INVALID_ADDRESS);
-                return false;
-            }
-            if is_external_gpu_heap {
-                // Keep external GPU-coherent slabs mapped until `MEM_RELEASE`; never call OS decommit.
-                set_last_error(ERROR_SUCCESS);
-                return true;
-            }
-            let (first_idx, last_idx) = {
-                let Some(alloc) = guard.allocations.get(&base) else {
-                    set_last_error(ERROR_INVALID_ADDRESS);
-                    return false;
+                    is_placeholder,
+                    is_external_gpu_heap,
+                )) = guard.find_containing(addr, size).and_then(|alloc| {
+                    let base = alloc.region.base();
+                    let page_start = align_down_usize(addr - base, alloc.page_size);
+                    let page_end = align_up_usize((addr - base) + size, alloc.page_size)
+                        .filter(|&e| e <= alloc.region.size())?;
+                    Some((
+                        base,
+                        alloc.reservation_base,
+                        page_start,
+                        page_end,
+                        alloc.is_placeholder,
+                        alloc.is_external_gpu_heap(),
+                    ))
+                })
+                else {
+                    return Err(FreeAttemptErr::InvalidAddress);
                 };
-                let first_idx = page_start / alloc.page_size;
-                let last_idx = page_end / alloc.page_size;
-                if !alloc.has_committed_in_range(first_idx..last_idx) {
-                    set_last_error(ERROR_SUCCESS);
-                    return true;
+                if is_placeholder {
+                    return Ok(());
                 }
-                (first_idx, last_idx)
-            };
-            let Some(host_region) = guard.host_region_for(reservation_base) else {
-                set_last_error(ERROR_INVALID_ADDRESS);
-                return false;
-            };
-            let host_offset = (base - reservation_base) + page_start;
-            if self
-                .memory
-                .decommit(&host_region, host_offset, page_end - page_start)
-                .is_err()
-            {
-                set_last_error(ERROR_INVALID_ADDRESS);
-                return false;
-            }
-            if let Some(alloc) = guard.allocations.get_mut(&base) {
-                alloc.set_range_state(first_idx..last_idx, PageState::UNCOMMITTED);
-                if alloc.is_physical
-                    && page_start.is_multiple_of(ALLOCATION_GRANULARITY)
-                    && page_end.is_multiple_of(ALLOCATION_GRANULARITY)
+                let free_start = base.saturating_add(page_start);
+                let free_end = base.saturating_add(page_end);
+                match guard.check_free_pin(free_start, free_end) {
+                    PinOverlap::None => {}
+                    kind => {
+                        return Err(FreeAttemptErr::Pinned {
+                            kind,
+                            start: free_start,
+                            end: free_end,
+                        });
+                    }
+                }
+                if is_external_gpu_heap {
+                    // Keep external GPU-coherent slabs mapped until `MEM_RELEASE`; never call OS decommit.
+                    return Ok(());
+                }
+                let (first_idx, last_idx) = {
+                    let Some(alloc) = guard.allocations.get(&base) else {
+                        return Err(FreeAttemptErr::InvalidAddress);
+                    };
+                    let first_idx = page_start / alloc.page_size;
+                    let last_idx = page_end / alloc.page_size;
+                    if !alloc.has_committed_in_range(first_idx..last_idx) {
+                        return Ok(());
+                    }
+                    (first_idx, last_idx)
+                };
+                let Some(host_region) = guard.host_region_for(reservation_base) else {
+                    return Err(FreeAttemptErr::InvalidAddress);
+                };
+                let host_offset = (base - reservation_base) + page_start;
+                if self
+                    .memory
+                    .decommit(&host_region, host_offset, page_end - page_start)
+                    .is_err()
                 {
-                    alloc.clear_physical_range(page_start, page_end);
+                    return Err(FreeAttemptErr::InvalidAddress);
                 }
-            }
-            let cleared = guard
-                .page_mapping_aliases
-                .clear_range((base + page_start) as u64, (base + page_end) as u64);
-            drop(guard);
-            if cleared {
-                self.notify_guest_sparse_aliases_cleared(&[(
-                    (base + page_start) as u64,
-                    (base + page_end) as u64,
-                )]);
-            }
-            set_last_error(ERROR_SUCCESS);
-            return true;
+                if let Some(alloc) = guard.allocations.get_mut(&base) {
+                    alloc.set_range_state(first_idx..last_idx, PageState::UNCOMMITTED);
+                    if alloc.is_physical
+                        && page_start.is_multiple_of(ALLOCATION_GRANULARITY)
+                        && page_end.is_multiple_of(ALLOCATION_GRANULARITY)
+                    {
+                        alloc.clear_physical_range(page_start, page_end);
+                    }
+                }
+                let cleared = guard
+                    .page_mapping_aliases
+                    .clear_range(free_start as u64, free_end as u64);
+                drop(guard);
+                if cleared {
+                    self.notify_guest_sparse_aliases_cleared(&[(
+                        free_start as u64,
+                        free_end as u64,
+                    )]);
+                }
+                Ok(())
+            });
         }
 
         set_last_error(ERROR_INVALID_PARAMETER);
         false
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FreeAttemptErr {
+    BadParam,
+    InvalidAddress,
+    Pinned {
+        kind: PinOverlap,
+        start: usize,
+        end: usize,
+    },
 }

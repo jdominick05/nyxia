@@ -1934,6 +1934,16 @@ fn bvh_telemetry_buffer_lazy_alloc_bda_injection_and_readback() {
     assert_eq!(log_calls.load(Ordering::Relaxed), 2);
     assert!(logger_buf.readback().is_some());
     assert_eq!(log_calls.load(Ordering::Relaxed), 2);
+
+    // Reusable miss-sample handler runs on every readback independently of the one-shot logger.
+    let handler_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let handler_calls_c = Arc::clone(&handler_calls);
+    logger_buf.set_miss_sample_handler(move |_snap| {
+        handler_calls_c.fetch_add(1, Ordering::Relaxed);
+    });
+    assert!(logger_buf.readback().is_some());
+    assert!(logger_buf.readback().is_some());
+    assert_eq!(handler_calls.load(Ordering::Relaxed), 2);
     logger_buf.destroy_after_quiesce();
 }
 

@@ -48,6 +48,8 @@ struct VaTestHost {
     fence_overrides: Mutex<HashMap<FenceId, u64>>,
     hold_fences: AtomicBool,
     fail_global_barriers: AtomicBool,
+    import_align: Mutex<Option<u64>>,
+    import_calls: AtomicUsize,
 }
 
 impl VaTestHost {
@@ -68,6 +70,8 @@ impl VaTestHost {
             fence_overrides: Mutex::new(HashMap::new()),
             hold_fences: AtomicBool::new(false),
             fail_global_barriers: AtomicBool::new(false),
+            import_align: Mutex::new(None),
+            import_calls: AtomicUsize::new(0),
         }
     }
 
@@ -130,6 +134,13 @@ impl HostGpu for VaTestHost {
     }
     fn features(&self) -> &Features {
         &self.features
+    }
+    fn host_memory_import_alignment(&self) -> Option<u64> {
+        *self.import_align.lock().unwrap()
+    }
+    unsafe fn import_host_buffer(&self, desc: &BufferDesc, _ptr: usize) -> GpuResult<BufferId> {
+        self.import_calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.create_buffer(desc)
     }
     fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
         self.inner.create_buffer(desc)
@@ -1935,10 +1946,13 @@ fn pin_releaser_clears_stale_sparse_aliases_so_new_direct_buffer_wins() {
     // Even with zero slabs evicted, pin_releaser must clear stale aliases on dest_va and
     // backing_va ranges and bump mutation_generation.
     let gen_before = reg.mutation_generation();
-    let evicted = releaser(&[
-        (0x2_0000_0000, 0x2_0001_0000),
-        (0x1_0001_0000, 0x1_0002_0000),
-    ]);
+    let evicted = releaser(
+        &[
+            (0x2_0000_0000, 0x2_0001_0000),
+            (0x1_0001_0000, 0x1_0002_0000),
+        ],
+        crate::exports::PinReleaseScope::PhysicalOnly,
+    );
     assert!(evicted.is_empty());
     assert_eq!(reg.active_sparse_alias_count(), 0);
     assert!(reg.mutation_generation() > gen_before);
@@ -2032,4 +2046,152 @@ fn sparse_alias_clearer_clears_aliases_bumps_generation_and_expires_on_drop() {
 
     drop(uma);
     assert!(weak_clearer.upgrade().is_none());
+}
+
+#[test]
+fn va_table_owner_demand_imports_readable_miss_and_sparse_backing_with_cap_and_backoff() {
+    use crate::exports::{
+        GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation, VirtualAllocationQueryCallback,
+    };
+    use crate::rt_control::{FVA_MISS_KIND_NONZERO_READ_MISS, FvaMissSample};
+
+    const PAGE: u64 = 64 * 1024;
+
+    struct DummyPin;
+    impl GuestMemoryPin for DummyPin {}
+    struct DummyPinner;
+    impl GuestMemoryPinner for DummyPinner {
+        fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            Some(Box::new(DummyPin))
+        }
+        fn pin_writable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            Some(Box::new(DummyPin))
+        }
+    }
+
+    let backing = vec![0u8; 5 * PAGE as usize];
+    let aligned_base = (backing.as_ptr() as usize).next_multiple_of(PAGE as usize);
+    let direct_va = aligned_base as u64;
+    // Leave an unmapped gap page so `UmaAutoImporter` cannot coalesce the two pages into one slab.
+    let sparse_backing_va = direct_va + 2 * PAGE;
+    let sparse_dest_va = 0x5_0000_0000u64;
+    let unmapped_va = 0x6_0000_0000u64;
+
+    let query_calls = Arc::new(AtomicUsize::new(0));
+    let query_calls_c = Arc::clone(&query_calls);
+    let query: VirtualAllocationQueryCallback = Arc::new(move |addr: usize| {
+        query_calls_c.fetch_add(1, Ordering::Relaxed);
+        if (direct_va as usize..direct_va as usize + PAGE as usize).contains(&addr) {
+            return Some(GuestVirtualAllocation {
+                allocation_base: direct_va as usize,
+                allocation_size: PAGE as usize,
+                region_base: direct_va as usize,
+                region_size: PAGE as usize,
+                committed: true,
+                protection: 0x04,
+                is_physical: false,
+            });
+        }
+        if (sparse_backing_va as usize..sparse_backing_va as usize + PAGE as usize).contains(&addr)
+        {
+            return Some(GuestVirtualAllocation {
+                allocation_base: sparse_backing_va as usize,
+                allocation_size: PAGE as usize,
+                region_base: sparse_backing_va as usize,
+                region_size: PAGE as usize,
+                committed: true,
+                protection: 0x04,
+                is_physical: false,
+            });
+        }
+        None
+    });
+
+    let import_host = Arc::new(VaTestHost::new(256 * 1024 * 1024, true));
+    *import_host.import_align.lock().unwrap() = Some(PAGE);
+    let host_dyn: Arc<dyn HostGpu> = Arc::clone(&import_host) as Arc<dyn HostGpu>;
+    let reg = Arc::new(BufferAddressRegistry::default());
+    let reaper = Arc::new(DeferredBufferReaper::new_detached());
+    let uma = Arc::new(crate::cmdlist::uma::UmaAutoImporter::new(
+        Arc::clone(&host_dyn),
+        Arc::clone(&reg),
+        Some(query),
+        Some(Arc::new(DummyPinner)),
+        true,
+    ));
+    let owner = GpuVaTableOwner::new(Arc::clone(&host_dyn), Arc::clone(&reg), reaper);
+    owner.attach_uma_importer(Arc::downgrade(&uma));
+
+    // Register a sparse alias whose backing VA is not yet imported into `base_map`.
+    reg.apply_page_mapping_ops(&[XboxPageMappingOp::Map {
+        dest_va: sparse_dest_va,
+        backing_va: sparse_backing_va,
+        byte_len: PAGE,
+    }]);
+
+    // Empty / no read-miss samples are zero-overhead no-ops.
+    assert_eq!(owner.demand_import_miss_samples(&[]), 0);
+    assert_eq!(query_calls.load(Ordering::Relaxed), 0);
+
+    // Demand-import a direct readable miss, a sparse alias backing miss, and an unimportable VA.
+    let samples = [
+        FvaMissSample {
+            guest_va: direct_va + 64,
+            kind: FVA_MISS_KIND_NONZERO_READ_MISS,
+            access_bytes: 16,
+        },
+        FvaMissSample {
+            guest_va: sparse_dest_va + 128,
+            kind: FVA_MISS_KIND_NONZERO_READ_MISS,
+            access_bytes: 16,
+        },
+        FvaMissSample {
+            guest_va: unmapped_va + 32,
+            kind: FVA_MISS_KIND_NONZERO_READ_MISS,
+            access_bytes: 16,
+        },
+    ];
+    let imported = owner.demand_import_miss_samples(&samples);
+    assert_eq!(imported, 2);
+    assert_eq!(import_host.import_calls.load(Ordering::Relaxed), 2);
+
+    // Subsequent snapshot sync hits for both the direct region and the sparse alias destination.
+    let _binding = owner.sync_snapshot().expect("sync va table");
+    let snap = owner.latest_snapshot().expect("snapshot");
+    assert!(matches!(
+        snap.lookup_guest_va(direct_va + 64, 16),
+        VaLookupResult::Hit { .. }
+    ));
+    assert!(matches!(
+        snap.lookup_guest_va(sparse_dest_va + 128, 16),
+        VaLookupResult::Hit { .. }
+    ));
+
+    // Immediate retry of the unimportable VA hits negative-cache backoff (zero extra queries).
+    let queries_before = query_calls.load(Ordering::Relaxed);
+    assert_eq!(owner.demand_import_miss_samples(&samples), 0);
+    assert_eq!(query_calls.load(Ordering::Relaxed), queries_before);
+
+    // Per-readback cap limits distinct unimportable probes to at most 8 pages.
+    let many_aliases: Vec<XboxPageMappingOp> = (0..12u64)
+        .map(|i| XboxPageMappingOp::Map {
+            dest_va: 0x7_0000_0000 + i * PAGE,
+            backing_va: 0x8_0000_0000 + i * PAGE,
+            byte_len: PAGE,
+        })
+        .collect();
+    reg.apply_page_mapping_ops(&many_aliases);
+    let q_before_cap = query_calls.load(Ordering::Relaxed);
+    assert_eq!(
+        owner.demand_import_miss_samples(&[FvaMissSample {
+            guest_va: 0x7_0000_0000,
+            kind: FVA_MISS_KIND_NONZERO_READ_MISS,
+            access_bytes: 4,
+        }]),
+        0
+    );
+    assert!(
+        query_calls.load(Ordering::Relaxed) - q_before_cap <= 8,
+        "demand-import must cap per-readback probes to 8 pages"
+    );
 }

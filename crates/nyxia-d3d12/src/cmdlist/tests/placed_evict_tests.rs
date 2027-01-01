@@ -833,7 +833,10 @@ impl EvictHarness {
 
     fn evict_pool(&self, pool: usize) -> Vec<(u64, u64)> {
         let releaser = self.dev.state.uma_importer.pin_releaser();
-        releaser(&[(pool as u64, (pool + ALIGN) as u64)])
+        releaser(
+            &[(pool as u64, (pool + ALIGN) as u64)],
+            crate::exports::PinReleaseScope::PhysicalOnly,
+        )
     }
 
     fn evict_pool_a(&self) -> Vec<(u64, u64)> {
@@ -1332,7 +1335,13 @@ fn open_cmdlist_epoch_defers_evicted_slab_destroy_while_new_uses_refuse_unmapped
     } = h;
     drop(cl);
     let releaser = dev.state.uma_importer.pin_releaser();
-    assert!(releaser(&[(pool_a as u64, (pool_a + ALIGN) as u64)]).is_empty());
+    assert!(
+        releaser(
+            &[(pool_a as u64, (pool_a + ALIGN) as u64)],
+            crate::exports::PinReleaseScope::PhysicalOnly,
+        )
+        .is_empty()
+    );
     assert!(host.was_destroyed(old_buf_id));
     assert_eq!(live_pins.load(Ordering::Acquire), 0);
     assert_eq!(host.destroyed_uses(), 0);
@@ -1930,7 +1939,10 @@ fn assert_an_indirect_dispatch_looks_again_after_its_wait(remapped: bool) {
     let released_at_once = Arc::new(Mutex::new(None));
     let seen = Arc::clone(&released_at_once);
     crate::cmdlist::recording::BEFORE_WAIT.set(Some(Box::new(move || {
-        releaser(&[(pool_a as u64, (pool_a + ALIGN) as u64)]);
+        releaser(
+            &[(pool_a as u64, (pool_a + ALIGN) as u64)],
+            crate::exports::PinReleaseScope::PhysicalOnly,
+        );
         *seen.lock().unwrap() = Some(host.was_destroyed(old_buf_id));
         {
             let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
@@ -2034,7 +2046,10 @@ fn assert_a_skipped_indirect_call_holds_no_memory(
     let epoch = h.cl.state.recording.lock().unwrap().recording_epoch;
     assert_eq!(epoch, None, "{case}");
     let releaser = h.dev.state.uma_importer.pin_releaser();
-    releaser(&[(h.pool_a as u64, (h.pool_a + ALIGN) as u64)]);
+    releaser(
+        &[(h.pool_a as u64, (h.pool_a + ALIGN) as u64)],
+        crate::exports::PinReleaseScope::PhysicalOnly,
+    );
     assert!(h.host.was_destroyed(buf_id), "{case}: given up at once");
     if let Some((_, _, release)) = held {
         release.send(()).expect("compile thread");

@@ -571,6 +571,7 @@ pub fn snapshot_global_bvh_telemetry() -> Option<BvhTelemetrySnapshot> {
 ///
 /// Allocates **zero** host buffers when `bvh_telemetry_enabled` is false (default).
 type MissSampleLogger = Box<dyn Fn(&BvhTelemetrySnapshot) -> bool + Send + Sync>;
+type MissSampleHandler = Box<dyn Fn(&BvhTelemetrySnapshot) + Send + Sync>;
 
 pub struct BvhTelemetryBuffer {
     host: Arc<dyn HostGpu>,
@@ -578,6 +579,7 @@ pub struct BvhTelemetryBuffer {
     cached_bda: AtomicU64,
     miss_samples_logged: AtomicBool,
     miss_sample_logger: OnceLock<MissSampleLogger>,
+    miss_sample_handler: OnceLock<MissSampleHandler>,
     inner: Mutex<BufferInner>,
     /// Position of the per-submit counter deltas.
     pub(super) sampler: Mutex<super::bvh_counter_delta::CounterSampler>,
@@ -605,6 +607,7 @@ impl BvhTelemetryBuffer {
             cached_bda: AtomicU64::new(0),
             miss_samples_logged: AtomicBool::new(false),
             miss_sample_logger: OnceLock::new(),
+            miss_sample_handler: OnceLock::new(),
             sampler: Mutex::default(),
             inner: Mutex::new(BufferInner {
                 buffers: None,
@@ -633,6 +636,26 @@ impl BvhTelemetryBuffer {
         F: Fn(&BvhTelemetrySnapshot) -> bool + Send + Sync + 'static,
     {
         let _ = self.miss_sample_logger.set(Box::new(logger));
+    }
+
+    /// Register a reusable callback invoked on every [`Self::readback`] that observes non-zero
+    /// `F_va` miss samples (independent of diagnostic logging flags).
+    ///
+    /// Invoked strictly outside `self.inner`. Not called during teardown
+    /// ([`Self::destroy_after_quiesce`]).
+    pub fn set_miss_sample_handler<F>(&self, handler: F)
+    where
+        F: Fn(&BvhTelemetrySnapshot) + Send + Sync + 'static,
+    {
+        let _ = self.miss_sample_handler.set(Box::new(handler));
+    }
+
+    fn maybe_handle_miss_samples(&self, snap: &BvhTelemetrySnapshot) {
+        if snap.fva_miss_sample_count > 0
+            && let Some(handler) = self.miss_sample_handler.get()
+        {
+            handler(snap);
+        }
     }
 
     fn maybe_log_miss_samples(&self, snap: &BvhTelemetrySnapshot) {
@@ -729,6 +752,7 @@ impl BvhTelemetryBuffer {
             outcome.snapshot
         };
         if let Some(ref s) = snap {
+            self.maybe_handle_miss_samples(s);
             self.maybe_log_miss_samples(s);
         }
         snap

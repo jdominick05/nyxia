@@ -2,21 +2,89 @@
 //! transfer -> shader-read visibility barrier, and timeline-deferred buffer retirement via
 //! [`DeferredBufferReaper`] (`#932`).
 
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 use gantry_host_api::command::{Barrier, BufferCopy, BufferRange, CommandListKind};
 use gantry_host_api::execution::{GlobalBarrier, MemoryAccess, SyncStages};
 use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass, ResourceState};
 use gantry_host_api::{BufferId, CommandListId, GpuError, GpuResult, HostGpu};
 
-use super::snapshot::{VaTableBuildStats, VaTableSnapshot, build_va_table_snapshot_with_overrides};
+use super::snapshot::{
+    VaLookupResult, VaTableBuildStats, VaTableSnapshot, build_va_table_snapshot_with_overrides,
+};
 use super::{VA_SENTINEL_ALLOC_BYTES, VaTableBinding, VaTableHeader};
 use crate::cmdlist::shadow_arena::{ShadowArenaOwner, ShadowVaOverride};
-use crate::cmdlist::uma::BufferAddressRegistry;
+use crate::cmdlist::uma::{BufferAddressRegistry, RawBackingEntry, UmaAutoImporter};
 use crate::enhanced_barriers::adapt_global_barrier_for_kind;
+use crate::exports::BackingAlias;
 use crate::resource::DeferredBufferReaper;
-use crate::rt_control::{DiagPsbUmaMode, RtControlState};
+use crate::rt_control::{
+    DiagPsbUmaMode, FVA_MISS_KIND_NONZERO_READ_MISS, FvaMissSample, RtControlState,
+};
+
+/// Granularity used when demand-importing readable `F_va` miss pages (64 KiB).
+const FVA_DEMAND_IMPORT_PAGE_BYTES: u64 = 64 * 1024;
+/// Maximum distinct 64 KiB pages demand-imported during one miss-sample readback.
+const MAX_FVA_DEMAND_IMPORTS_PER_READBACK: usize = 8;
+/// Maximum entries kept in the negative cache for unimportable missed pages.
+const MAX_FVA_MISS_BACKOFF_ENTRIES: usize = 256;
+/// Initial retry cooldown (ms) after a failed demand-import attempt.
+const FVA_MISS_BACKOFF_BASE_MS: u64 = 100;
+/// Maximum retry cooldown (ms) for repeated failed demand-import attempts.
+const FVA_MISS_BACKOFF_MAX_MS: u64 = 5_000;
+
+#[derive(Default)]
+struct FvaMissImportBackoff {
+    entries: HashMap<u64, (u32, Instant)>,
+}
+
+impl FvaMissImportBackoff {
+    fn should_try(&mut self, page_va: u64, now: Instant) -> bool {
+        match self.entries.get(&page_va) {
+            Some(&(_, next_retry)) => now >= next_retry,
+            None => true,
+        }
+    }
+
+    fn record_success(&mut self, page_va: u64) {
+        self.entries.remove(&page_va);
+    }
+
+    fn record_failure(&mut self, page_va: u64, now: Instant) {
+        let failures = self
+            .entries
+            .get(&page_va)
+            .map_or(1, |&(prev, _)| prev.saturating_add(1));
+        if !self.entries.contains_key(&page_va)
+            && self.entries.len() >= MAX_FVA_MISS_BACKOFF_ENTRIES
+        {
+            self.entries
+                .retain(|_, &mut (_, next_retry)| now < next_retry);
+            if self.entries.len() >= MAX_FVA_MISS_BACKOFF_ENTRIES
+                && let Some((&oldest_page, _)) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|&(_, &(_, next_retry))| next_retry)
+            {
+                self.entries.remove(&oldest_page);
+            }
+        }
+        let exp = failures.saturating_sub(1).min(6);
+        let delay_ms =
+            (FVA_MISS_BACKOFF_BASE_MS.saturating_mul(1u64 << exp)).min(FVA_MISS_BACKOFF_MAX_MS);
+        self.entries
+            .insert(page_va, (failures, now + Duration::from_millis(delay_ms)));
+    }
+}
+
+fn raw_entries_cover(entries: &[RawBackingEntry], va: u64) -> bool {
+    va != 0
+        && entries.iter().any(|e| {
+            e.base != 0 && e.size != 0 && va >= e.base && va < e.base.saturating_add(e.size)
+        })
+}
 
 /// Canonical transfer -> shader-read [`GlobalBarrier`] making newly uploaded GPU VA->BDA table
 /// bytes visible to all shader stages (including compute, vertex, pixel, and task/mesh stages,
@@ -281,6 +349,8 @@ pub struct GpuVaTableOwner {
     buffer_addrs: Arc<BufferAddressRegistry>,
     deferred_buffer_reaper: Arc<DeferredBufferReaper>,
     shadow_arena: OnceLock<(Arc<ShadowArenaOwner>, Arc<RtControlState>)>,
+    uma_importer: OnceLock<Weak<UmaAutoImporter>>,
+    miss_import_backoff: Mutex<FvaMissImportBackoff>,
     state: Arc<Mutex<GpuVaTableOwnerState>>,
 }
 
@@ -298,8 +368,137 @@ impl GpuVaTableOwner {
             buffer_addrs,
             deferred_buffer_reaper,
             shadow_arena: OnceLock::new(),
+            uma_importer: OnceLock::new(),
+            miss_import_backoff: Mutex::new(FvaMissImportBackoff::default()),
             state: Arc::new(Mutex::new(GpuVaTableOwnerState::default())),
         }
+    }
+
+    /// Attach a weak reference to the device's [`UmaAutoImporter`] so readable `F_va` miss
+    /// samples can demand-import committed guest 64 KiB pages outside `self.state`.
+    pub fn attach_uma_importer(&self, importer: Weak<UmaAutoImporter>) {
+        let _ = self.uma_importer.set(importer);
+    }
+
+    /// Demand-import a bounded batch of committed readable 64 KiB pages referenced by non-zero
+    /// `F_va` read-miss samples (including `sparse_aliases` / `backing_alias_resolver` backing
+    /// VAs missing from `base_map`).
+    ///
+    /// Executes strictly outside `self.state` and `self.miss_import_backoff` locks, returns `0`
+    /// immediately when no readable read-miss samples are present, and applies a bounded
+    /// exponential-backoff negative cache to unimportable pages.
+    ///
+    /// Returns the number of pages that resolved or imported successfully.
+    pub fn demand_import_miss_samples(&self, samples: &[FvaMissSample]) -> usize {
+        if samples.is_empty()
+            || !samples
+                .iter()
+                .any(|s| s.kind == FVA_MISS_KIND_NONZERO_READ_MISS && s.guest_va != 0)
+        {
+            return 0;
+        }
+        let Some(importer) = self.uma_importer.get().and_then(Weak::upgrade) else {
+            return 0;
+        };
+        let vt = self
+            .latest_shadow_safe_snapshot()
+            .or_else(|| self.latest_snapshot());
+        let raw = self.buffer_addrs.snapshot_raw_state();
+        let page_mask = !(FVA_DEMAND_IMPORT_PAGE_BYTES - 1);
+        let mut candidates: Vec<u64> = Vec::with_capacity(MAX_FVA_DEMAND_IMPORTS_PER_READBACK);
+        let push_candidate = |out: &mut Vec<u64>, page: u64| {
+            if page != 0 && out.len() < MAX_FVA_DEMAND_IMPORTS_PER_READBACK && !out.contains(&page)
+            {
+                out.push(page);
+            }
+        };
+
+        for sample in samples {
+            if sample.kind != FVA_MISS_KIND_NONZERO_READ_MISS || sample.guest_va == 0 {
+                continue;
+            }
+            let access = u64::from(sample.access_bytes.max(1));
+            let in_vt = vt.as_ref().is_some_and(|table| {
+                matches!(
+                    table.lookup_guest_va(sample.guest_va, access),
+                    VaLookupResult::Hit { .. }
+                )
+            });
+            if in_vt {
+                continue;
+            }
+            if let Some(alias) = raw.sparse_aliases.iter().find(|a| {
+                a.byte_len != 0
+                    && sample.guest_va >= a.dest_va
+                    && sample.guest_va < a.dest_va.saturating_add(a.byte_len)
+            }) {
+                let backing_va = alias
+                    .backing_va
+                    .saturating_add(sample.guest_va - alias.dest_va);
+                if backing_va != 0 && !raw_entries_cover(&raw.entries, backing_va) {
+                    push_candidate(&mut candidates, backing_va & page_mask);
+                }
+            } else if let Some(resolver) = raw.backing_alias_resolver.as_ref()
+                && let BackingAlias::ContiguousBacking { backing_va } =
+                    resolver(sample.guest_va, access)
+            {
+                if backing_va != 0 && !raw_entries_cover(&raw.entries, backing_va) {
+                    push_candidate(&mut candidates, backing_va & page_mask);
+                }
+            } else if !raw_entries_cover(&raw.entries, sample.guest_va) {
+                push_candidate(&mut candidates, sample.guest_va & page_mask);
+            }
+        }
+
+        if candidates.len() < MAX_FVA_DEMAND_IMPORTS_PER_READBACK {
+            for alias in &raw.sparse_aliases {
+                if candidates.len() >= MAX_FVA_DEMAND_IMPORTS_PER_READBACK {
+                    break;
+                }
+                if alias.backing_va != 0 && !raw_entries_cover(&raw.entries, alias.backing_va) {
+                    push_candidate(&mut candidates, alias.backing_va & page_mask);
+                }
+            }
+        }
+
+        if candidates.is_empty() {
+            return 0;
+        }
+        drop(raw);
+        drop(vt);
+
+        let now = Instant::now();
+        let to_import: Vec<u64> = {
+            let mut backoff = self
+                .miss_import_backoff
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            candidates
+                .into_iter()
+                .filter(|&page| backoff.should_try(page, now))
+                .collect()
+        };
+        if to_import.is_empty() {
+            return 0;
+        }
+
+        let mut imported = 0usize;
+        for page in to_import {
+            let ok = importer
+                .resolve_or_auto_import_host_address(page, FVA_DEMAND_IMPORT_PAGE_BYTES)
+                .is_ok();
+            let mut backoff = self
+                .miss_import_backoff
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if ok {
+                backoff.record_success(page);
+                imported += 1;
+            } else {
+                backoff.record_failure(page, Instant::now());
+            }
+        }
+        imported
     }
 
     /// Attach the device-scoped [`ShadowArenaOwner`] and [`RtControlState`] so `ShadowArena`
