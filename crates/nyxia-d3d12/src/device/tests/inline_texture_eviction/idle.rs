@@ -133,6 +133,11 @@ impl Fixture {
         // SAFETY: as above; no other thread uses the slot in these tests.
         unsafe { self.token_cell(slot).write(words) }
     }
+
+    /// Raw-copy a descriptor token from `src` to `dst` outside the API.
+    pub(super) fn copy_slot_token(&self, src: u32, dst: u32) {
+        self.write_token(dst, self.read_token(src));
+    }
 }
 
 fn after(start: Instant, seconds: u64) -> Instant {
