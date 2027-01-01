@@ -1,6 +1,6 @@
 //! CPU descriptor slot storage, backing allocations, and `HeapEntry`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, btree_map, hash_map};
 use std::mem::{align_of, size_of};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
@@ -608,8 +608,198 @@ impl IntoIterator for SlotSet {
 /// The slots that name each texture view.
 pub(crate) type ViewSlots = HashMap<TextureViewId, SlotSet, FxBuildHasher>;
 
+/// Coarse address-region bucket shift for [`BufferBdaSlots`] (`1 << 22` = 4 MiB per bucket).
+const BDA_BUCKET_SHIFT: u32 = 22;
+
+#[inline]
+const fn bda_bucket(bda: u64) -> u64 {
+    bda >> BDA_BUCKET_SHIFT
+}
+
 /// Sparse reverse index mapping each non-zero host buffer device address to the slots naming it.
-pub(crate) type BufferBdaSlots = BTreeMap<u64, SlotSet>;
+///
+/// Backed by a coarse region-bucketed `BTreeMap` of `FxHashMap` buckets keyed by
+/// `bda >> BDA_BUCKET_SHIFT` (4 MiB regions) so hot-path per-slot commit updates run in O(1)
+/// inside a bucket while keeping the outer tree tiny and cache-resident, and retirement/scrub
+/// range queries stay exact over `[base, end)`.
+///
+/// Invariant: every bucket in `buckets` is non-empty, and every [`SlotSet`] inside a bucket is
+/// non-empty.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BufferBdaSlots {
+    buckets: BTreeMap<u64, HashMap<u64, SlotSet, FxBuildHasher>>,
+}
+
+impl BufferBdaSlots {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.buckets.is_empty()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn bucket_count(&self) -> usize {
+        self.buckets.len()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn get(&self, bda: &u64) -> Option<&SlotSet> {
+        let addr = *bda;
+        if addr == 0 {
+            return None;
+        }
+        self.buckets.get(&bda_bucket(addr))?.get(&addr)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn contains_key(&self, bda: &u64) -> bool {
+        self.get(bda).is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &u64> {
+        self.buckets.values().flat_map(HashMap::keys)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.buckets.clear();
+    }
+
+    /// Record `slot` as referencing non-zero `bda`.
+    #[inline]
+    pub(crate) fn insert_slot(&mut self, bda: u64, slot: u32) {
+        if bda == 0 {
+            return;
+        }
+        self.buckets
+            .entry(bda_bucket(bda))
+            .or_insert_with(|| HashMap::with_hasher(FxBuildHasher))
+            .entry(bda)
+            .or_default()
+            .insert(slot);
+    }
+
+    /// Remove `slot` from non-zero `bda`, pruning the address key and bucket when empty.
+    #[inline]
+    pub(crate) fn remove_slot(&mut self, bda: u64, slot: u32) {
+        if bda == 0 {
+            return;
+        }
+        if let btree_map::Entry::Occupied(mut bucket_entry) = self.buckets.entry(bda_bucket(bda)) {
+            let bucket = bucket_entry.get_mut();
+            if let hash_map::Entry::Occupied(mut slot_entry) = bucket.entry(bda) {
+                slot_entry.get_mut().remove(slot);
+                if slot_entry.get().is_empty() {
+                    slot_entry.remove();
+                }
+            }
+            if bucket.is_empty() {
+                bucket_entry.remove();
+            }
+        }
+    }
+
+    /// Apply one `(old_bda -> new_bda)` transition for `slot`, avoiding a second outer-map lookup
+    /// when both addresses fall inside the same region bucket.
+    #[inline]
+    pub(crate) fn apply_change(&mut self, slot: u32, old_bda: Option<u64>, new_bda: Option<u64>) {
+        if old_bda == new_bda {
+            return;
+        }
+        if let (Some(prev), Some(next)) = (old_bda, new_bda)
+            && prev != 0
+            && next != 0
+            && bda_bucket(prev) == bda_bucket(next)
+        {
+            match self.buckets.entry(bda_bucket(next)) {
+                btree_map::Entry::Occupied(mut bucket_entry) => {
+                    let bucket = bucket_entry.get_mut();
+                    if let hash_map::Entry::Occupied(mut slot_entry) = bucket.entry(prev) {
+                        slot_entry.get_mut().remove(slot);
+                        if slot_entry.get().is_empty() {
+                            slot_entry.remove();
+                        }
+                    }
+                    bucket.entry(next).or_default().insert(slot);
+                }
+                btree_map::Entry::Vacant(vacant) => {
+                    let mut bucket = HashMap::with_hasher(FxBuildHasher);
+                    let mut set = SlotSet::Empty;
+                    set.insert(slot);
+                    bucket.insert(next, set);
+                    vacant.insert(bucket);
+                }
+            }
+            return;
+        }
+        if let Some(prev) = old_bda {
+            self.remove_slot(prev, slot);
+        }
+        if let Some(next) = new_bda {
+            self.insert_slot(next, slot);
+        }
+    }
+
+    /// Visit every `(bda, slot_set)` entry with `base <= bda && bda < end`.
+    pub(crate) fn for_each_in_range<F: FnMut(u64, &SlotSet)>(&self, base: u64, end: u64, mut f: F) {
+        if base >= end || self.buckets.is_empty() {
+            return;
+        }
+        let first_bucket = bda_bucket(base);
+        let last_bucket = bda_bucket(end - 1);
+        for (&bucket_key, bucket) in self.buckets.range(first_bucket..=last_bucket) {
+            if bucket_key > first_bucket && bucket_key < last_bucket {
+                for (&bda, slot_set) in bucket {
+                    f(bda, slot_set);
+                }
+            } else {
+                for (&bda, slot_set) in bucket {
+                    if base <= bda && bda < end {
+                        f(bda, slot_set);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Remove every entry with `base <= bda && bda < end`, appending their slots to `out` and
+    /// pruning any buckets that become empty.
+    pub(crate) fn remove_range(&mut self, base: u64, end: u64, out: &mut Vec<u32>) {
+        if base >= end || self.buckets.is_empty() {
+            return;
+        }
+        let first_bucket = bda_bucket(base);
+        let last_bucket = bda_bucket(end - 1);
+        let mut empty_buckets: Vec<u64> = Vec::new();
+        for (&bucket_key, bucket) in self.buckets.range_mut(first_bucket..=last_bucket) {
+            if bucket_key > first_bucket && bucket_key < last_bucket {
+                for (_, slot_set) in bucket.drain() {
+                    out.extend(slot_set);
+                }
+                empty_buckets.push(bucket_key);
+            } else {
+                bucket.retain(|&bda, slot_set| {
+                    if base <= bda && bda < end {
+                        out.extend(std::mem::take(slot_set));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if bucket.is_empty() {
+                    empty_buckets.push(bucket_key);
+                }
+            }
+        }
+        for key in empty_buckets {
+            self.buckets.remove(&key);
+        }
+    }
+}
 
 /// Per-heap backing entry stored in [`DescriptorRegistry`].
 pub struct HeapEntry {
@@ -1095,11 +1285,11 @@ pub(crate) fn apply_texture_view_slot_change(
         return;
     }
     if let Some(prev) = old_view
-        && let Some(slot_set) = index.get_mut(&prev)
+        && let hash_map::Entry::Occupied(mut entry) = index.entry(prev)
     {
-        slot_set.remove(slot);
-        if slot_set.is_empty() {
-            index.remove(&prev);
+        entry.get_mut().remove(slot);
+        if entry.get().is_empty() {
+            entry.remove();
         }
     }
     if let Some(next) = new_view {
@@ -1123,7 +1313,7 @@ pub(crate) fn slot_buffer_bda(slot: CpuDescriptorSlot) -> Option<u64> {
 }
 
 /// Apply one `(old_bda -> new_bda)` transition for `slot` to a heap's buffer-address reverse
-/// index, removing empty address keys so the map stays compact.
+/// index, removing empty address keys and buckets so the index stays compact.
 #[inline]
 pub(crate) fn apply_buffer_bda_slot_change(
     index: &mut BufferBdaSlots,
@@ -1131,20 +1321,7 @@ pub(crate) fn apply_buffer_bda_slot_change(
     old_bda: Option<u64>,
     new_bda: Option<u64>,
 ) {
-    if old_bda == new_bda {
-        return;
-    }
-    if let Some(prev) = old_bda
-        && let Some(slot_set) = index.get_mut(&prev)
-    {
-        slot_set.remove(slot);
-        if slot_set.is_empty() {
-            index.remove(&prev);
-        }
-    }
-    if let Some(next) = new_bda {
-        index.entry(next).or_default().insert(slot);
-    }
+    index.apply_change(slot, old_bda, new_bda);
 }
 
 #[cfg(test)]
@@ -1224,5 +1401,208 @@ mod slot_set_tests {
         let mut out: Vec<u32> = many.into_iter().collect();
         out.sort_unstable();
         assert_eq!(out, vec![3, 9]);
+    }
+}
+
+#[cfg(test)]
+mod buffer_bda_slots_tests {
+    use super::{
+        BDA_BUCKET_SHIFT, BufferBdaSlots, ViewSlots, apply_buffer_bda_slot_change,
+        apply_texture_view_slot_change,
+    };
+    use gantry_host_api::TextureViewId;
+
+    const BUCKET_SIZE: u64 = 1u64 << BDA_BUCKET_SHIFT;
+
+    fn collect_range(index: &BufferBdaSlots, base: u64, end: u64) -> Vec<u32> {
+        let mut slots = Vec::new();
+        index.for_each_in_range(base, end, |_, set| slots.extend(set));
+        slots.sort_unstable();
+        slots
+    }
+
+    #[test]
+    fn single_bucket_and_multi_slot_same_bda() {
+        let mut index = BufferBdaSlots::default();
+        assert!(index.is_empty());
+        assert_eq!(index.bucket_count(), 0);
+
+        let a = BUCKET_SIZE + 0x100;
+        let b = BUCKET_SIZE + 0x200;
+        // Zero BDA is ignored.
+        index.insert_slot(0, 99);
+        assert!(index.is_empty());
+        assert!(index.get(&0).is_none());
+        assert!(!index.contains_key(&0));
+
+        index.insert_slot(a, 1);
+        index.insert_slot(a, 2);
+        index.insert_slot(b, 3);
+        assert_eq!(index.bucket_count(), 1);
+        assert_eq!(index.get(&a).map(|s| s.len()), Some(2));
+        assert!(index.contains_key(&b));
+
+        // Removing one of two slots at `a` keeps both key and bucket.
+        index.remove_slot(a, 1);
+        assert_eq!(index.get(&a).map(|s| s.len()), Some(1));
+        assert_eq!(index.bucket_count(), 1);
+
+        // Removing last slot at `a` drops key `a` while preserving bucket via `b`.
+        index.remove_slot(a, 2);
+        assert!(!index.contains_key(&a));
+        assert!(index.contains_key(&b));
+        assert_eq!(index.bucket_count(), 1);
+
+        // Removing last slot at `b` prunes the bucket completely.
+        index.remove_slot(b, 3);
+        assert!(index.is_empty());
+        assert_eq!(index.bucket_count(), 0);
+        assert_eq!(index.keys().count(), 0);
+    }
+
+    #[test]
+    fn cross_bucket_range_queries_and_removal_exact_boundaries() {
+        let mut index = BufferBdaSlots::default();
+        let b0_hi = BUCKET_SIZE - 1;
+        let b1_lo = BUCKET_SIZE;
+        let b1_mid = BUCKET_SIZE + 0x400;
+        let b2_lo = BUCKET_SIZE * 2;
+        let b2_mid = BUCKET_SIZE * 2 + 0x800;
+        let b3_lo = BUCKET_SIZE * 3;
+        let b3_hi = BUCKET_SIZE * 4 - 1;
+
+        index.insert_slot(b0_hi, 10);
+        index.insert_slot(b1_lo, 11);
+        index.insert_slot(b1_mid, 12);
+        index.insert_slot(b2_lo, 13);
+        index.insert_slot(b2_mid, 14);
+        index.insert_slot(b3_lo, 15);
+        index.insert_slot(b3_hi, 16);
+        assert_eq!(index.bucket_count(), 4);
+
+        // Empty / inverted ranges.
+        assert_eq!(collect_range(&index, b1_lo, b1_lo), Vec::<u32>::new());
+        assert_eq!(collect_range(&index, b2_lo, b1_lo), Vec::<u32>::new());
+
+        // Exact bucket boundary: `base == bucket_end` and `end == bucket_start`.
+        assert_eq!(collect_range(&index, b1_lo, b2_lo), vec![11, 12]);
+        assert_eq!(collect_range(&index, b0_hi, b1_lo), vec![10]);
+        assert_eq!(collect_range(&index, b1_lo, b1_lo + 1), vec![11]);
+
+        // Cross-bucket range with interior bucket `b2`.
+        assert_eq!(collect_range(&index, b1_mid, b3_lo), vec![12, 13, 14]);
+        // Exclusive `end` does not include `b3_hi`.
+        assert_eq!(collect_range(&index, b1_mid, b3_hi), vec![12, 13, 14, 15]);
+
+        // Remove interior + partial edge buckets; `b1_lo` and `b3_hi` must survive.
+        let mut removed = Vec::new();
+        index.remove_range(b1_mid, b3_hi, &mut removed);
+        removed.sort_unstable();
+        assert_eq!(removed, vec![12, 13, 14, 15]);
+        // Bucket 2 is completely empty and must be pruned.
+        assert_eq!(index.bucket_count(), 3);
+        assert!(index.contains_key(&b0_hi));
+        assert!(index.contains_key(&b1_lo));
+        assert!(!index.contains_key(&b1_mid));
+        assert!(!index.contains_key(&b2_lo));
+        assert!(!index.contains_key(&b2_mid));
+        assert!(!index.contains_key(&b3_lo));
+        assert!(index.contains_key(&b3_hi));
+
+        // Remove remaining with `base >= end` is a no-op.
+        removed.clear();
+        index.remove_range(b3_hi, b3_hi, &mut removed);
+        assert!(removed.is_empty());
+        assert_eq!(index.bucket_count(), 3);
+
+        // Clear all via a full-span range.
+        index.clear();
+        assert!(index.is_empty());
+        assert_eq!(index.bucket_count(), 0);
+    }
+
+    #[test]
+    fn range_end_u64_max_is_overflow_safe_and_exclusive() {
+        let mut index = BufferBdaSlots::default();
+        let before = u64::MAX - 16;
+        let max_minus_1 = u64::MAX - 1;
+        let max_val = u64::MAX;
+
+        index.insert_slot(before, 1);
+        index.insert_slot(max_minus_1, 2);
+        index.insert_slot(max_val, 3);
+
+        assert_eq!(collect_range(&index, before, max_val), vec![1, 2]);
+        let mut removed = Vec::new();
+        index.remove_range(before, max_val, &mut removed);
+        removed.sort_unstable();
+        assert_eq!(removed, vec![1, 2]);
+        assert!(!index.contains_key(&before));
+        assert!(!index.contains_key(&max_minus_1));
+        assert!(index.contains_key(&max_val));
+        assert_eq!(index.bucket_count(), 1);
+    }
+
+    #[test]
+    fn apply_change_noop_same_bucket_and_cross_bucket_moves() {
+        let mut index = BufferBdaSlots::default();
+        let a = BUCKET_SIZE + 0x10;
+        let b = BUCKET_SIZE + 0x20;
+        let c = BUCKET_SIZE * 5 + 0x30;
+
+        // Same-BDA no-op on empty index.
+        apply_buffer_bda_slot_change(&mut index, 0, Some(a), Some(a));
+        assert!(index.is_empty());
+
+        // None -> Some
+        apply_buffer_bda_slot_change(&mut index, 0, None, Some(a));
+        assert_eq!(index.bucket_count(), 1);
+        assert!(index.contains_key(&a));
+
+        // Same-BDA no-op keeps existing entry intact.
+        apply_buffer_bda_slot_change(&mut index, 0, Some(a), Some(a));
+        assert_eq!(index.get(&a).map(|s| s.len()), Some(1));
+
+        // Same-bucket move `a -> b` prunes `a` and keeps 1 bucket.
+        apply_buffer_bda_slot_change(&mut index, 0, Some(a), Some(b));
+        assert!(!index.contains_key(&a));
+        assert!(index.contains_key(&b));
+        assert_eq!(index.bucket_count(), 1);
+
+        // Cross-bucket move `b -> c` prunes `b`'s bucket and creates `c`'s bucket.
+        apply_buffer_bda_slot_change(&mut index, 0, Some(b), Some(c));
+        assert!(!index.contains_key(&b));
+        assert!(index.contains_key(&c));
+        assert_eq!(index.bucket_count(), 1);
+
+        // Some -> None prunes everything.
+        apply_buffer_bda_slot_change(&mut index, 0, Some(c), None);
+        assert!(index.is_empty());
+        assert_eq!(index.bucket_count(), 0);
+    }
+
+    #[test]
+    fn apply_texture_view_slot_change_prunes_empty_entries() {
+        let mut views = ViewSlots::default();
+        let v1 = TextureViewId::new(1, 1);
+        let v2 = TextureViewId::new(2, 1);
+
+        apply_texture_view_slot_change(&mut views, 4, None, Some(v1));
+        apply_texture_view_slot_change(&mut views, 5, None, Some(v1));
+        assert_eq!(views.get(&v1).map(|s| s.len()), Some(2));
+
+        // Same-view no-op.
+        apply_texture_view_slot_change(&mut views, 4, Some(v1), Some(v1));
+        assert_eq!(views.get(&v1).map(|s| s.len()), Some(2));
+
+        // Move slot 4 to v2: v1 keeps slot 5.
+        apply_texture_view_slot_change(&mut views, 4, Some(v1), Some(v2));
+        assert_eq!(views.get(&v1).map(|s| s.len()), Some(1));
+        assert_eq!(views.get(&v2).map(|s| s.len()), Some(1));
+
+        // Remove slot 5 from v1: v1 is pruned.
+        apply_texture_view_slot_change(&mut views, 5, Some(v1), None);
+        assert!(!views.contains_key(&v1));
+        assert_eq!(views.get(&v2).map(|s| s.len()), Some(1));
     }
 }

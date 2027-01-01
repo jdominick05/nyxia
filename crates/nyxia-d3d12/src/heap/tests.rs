@@ -2971,3 +2971,44 @@ fn submit_sync_epoch_guard_protects_buffer_until_ticket_completes() {
     assert_eq!(reaper.reap_completed(&*host), 1);
     assert!(host.buffer_desc(buf).is_err());
 }
+
+#[test]
+fn has_retired_texture_views_tracks_insert_partial_clear_and_full_clear() {
+    let registry = DescriptorRegistry::new();
+    let v1 = TextureViewId::new(101, 1);
+    let v2 = TextureViewId::new(102, 1);
+
+    assert!(!registry.has_retired_texture_views());
+    assert!(!registry.is_texture_view_retired(v1));
+    assert_eq!(registry.retired_texture_view_count(), 0);
+
+    // Clearing while empty is a no-op.
+    registry.clear_retired_texture_views([v1]);
+    assert!(!registry.has_retired_texture_views());
+
+    // Empty invalidation does not flip the flag.
+    let empty: HashSet<TextureViewId> = HashSet::new();
+    assert_eq!(registry.invalidate_texture_view_tokens(&empty), 0);
+    assert!(!registry.has_retired_texture_views());
+
+    // Retiring two views sets the flag to true.
+    let dead: HashSet<TextureViewId> = [v1, v2].into_iter().collect();
+    let _ = registry.invalidate_texture_view_tokens(&dead);
+    assert!(registry.has_retired_texture_views());
+    assert!(registry.is_texture_view_retired(v1));
+    assert!(registry.is_texture_view_retired(v2));
+    assert_eq!(registry.retired_texture_view_count(), 2);
+
+    // Clearing one view leaves the flag true.
+    registry.clear_retired_texture_views([v1]);
+    assert!(registry.has_retired_texture_views());
+    assert!(!registry.is_texture_view_retired(v1));
+    assert!(registry.is_texture_view_retired(v2));
+    assert_eq!(registry.retired_texture_view_count(), 1);
+
+    // Clearing the last view resets the flag to false.
+    registry.clear_retired_texture_views([v2]);
+    assert!(!registry.has_retired_texture_views());
+    assert!(!registry.is_texture_view_retired(v2));
+    assert_eq!(registry.retired_texture_view_count(), 0);
+}
