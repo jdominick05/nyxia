@@ -417,9 +417,16 @@ impl XboxTextureGuestBacking {
         self.first_upload
             .store(FIRST_UPLOAD_RUNNING, Ordering::SeqCst);
         if self.destroyed.load(Ordering::SeqCst) {
+            self.dstorage_dirty.store(false, Ordering::Release);
             return Ok(None);
         }
         self.prepare_dirty_upload(host, true, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_first_upload_running_for_test(&self) {
+        self.first_upload
+            .store(FIRST_UPLOAD_RUNNING, Ordering::SeqCst);
     }
 
     /// The content has not been read yet; the coming upload takes whatever guest memory holds.
@@ -1837,6 +1844,7 @@ impl XboxTextureGuestBacking {
         owner_resource: Option<Arc<super::super::ResourceInner>>,
     ) -> GpuResult<Option<PreparedTextureUpload>> {
         if self.destroyed.load(Ordering::Acquire) {
+            self.dstorage_dirty.store(false, Ordering::Release);
             return Ok(None);
         }
         if !self.layout.is_tiled()
@@ -1850,6 +1858,7 @@ impl XboxTextureGuestBacking {
             return Ok(None);
         }
         let Some((readable_len, pin)) = self.pin_readable_guest_len() else {
+            self.dstorage_dirty.store(false, Ordering::Release);
             self.record_clean_scan();
             return Ok(None);
         };
@@ -2119,9 +2128,11 @@ impl XboxTextureGuestBacking {
         owner_resource: Option<Arc<super::super::ResourceInner>>,
     ) -> GpuResult<Option<PreparedTextureUpload>> {
         if self.destroyed.load(Ordering::Acquire) {
+            self.dstorage_dirty.store(false, Ordering::Release);
             return Ok(None);
         }
         let Some((readable_len, pin)) = self.pin_readable_guest_len() else {
+            self.dstorage_dirty.store(false, Ordering::Release);
             self.record_clean_scan();
             return Ok(None);
         };
@@ -2227,6 +2238,7 @@ impl XboxTextureGuestBacking {
     /// Linear textures and mapped tiled textures delegate to [`Self::upload_dirty_subresources`].
     pub(crate) fn upload_pending_subresources(&self, host: &Arc<dyn HostGpu>) -> GpuResult<u64> {
         if self.destroyed.load(Ordering::Acquire) {
+            self.dstorage_dirty.store(false, Ordering::Release);
             return Ok(0);
         }
         if !self.layout.is_tiled()
@@ -2240,6 +2252,7 @@ impl XboxTextureGuestBacking {
             return Ok(0);
         }
         let Some((readable_len, pin)) = self.pin_readable_guest_len() else {
+            self.dstorage_dirty.store(false, Ordering::Release);
             let streak = self.record_clean_scan();
             if streak == LINEAR_COLD_STREAK_THRESHOLD {
                 self.notify_tracker_reclassify();
@@ -2297,9 +2310,11 @@ impl XboxTextureGuestBacking {
     /// or all subresources are clean.
     pub(crate) fn upload_dirty_subresources(&self, host: &Arc<dyn HostGpu>) -> GpuResult<u64> {
         if self.destroyed.load(Ordering::Acquire) {
+            self.dstorage_dirty.store(false, Ordering::Release);
             return Ok(0);
         }
         let Some((readable_len, pin)) = self.pin_readable_guest_len() else {
+            self.dstorage_dirty.store(false, Ordering::Release);
             let streak = self.record_clean_scan();
             if streak == self.cold_streak_threshold() {
                 self.notify_tracker_reclassify();

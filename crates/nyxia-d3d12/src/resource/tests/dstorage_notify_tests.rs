@@ -416,3 +416,255 @@ fn dstorage_notify_promotes_cold_guest_va_sync_buffer_to_hot_immediately() {
             >= GUEST_VA_SYNC_COLD_STREAK_THRESHOLD
     );
 }
+
+#[test]
+fn placed_and_inline_same_backing_prioritized_once() {
+    let rec_state = Arc::new(Mutex::new(RecordingState::default()));
+    let host: Arc<dyn HostGpu> = Arc::new(RecordingHost {
+        inner: MockHost::new(),
+        state: Arc::clone(&rec_state),
+    });
+    let tracker = UploadTracker::with_host_and_dirty_page_tracker(&host, None);
+
+    let rd = tiled_desc(64, 64);
+    let layout = compute_xbox_texture_layout(&rd).unwrap();
+    let total = layout.total_size;
+    let mut guest = vec![0x11u8; total];
+    let query = committed_query(guest.as_ptr() as usize, total);
+    let (backing, tex_id, _) =
+        make_inline_tiled(&host, &tracker, guest.as_ptr() as usize, 64, 64, query);
+    let placed = crate::resource::new_resource_with_xbox_texture_backing(
+        Arc::clone(&host),
+        ResourceHandle::Texture {
+            id: tex_id,
+            format: Format::R8G8B8A8Unorm,
+        },
+        rd,
+        D3D12_HEAP_PROPERTIES {
+            ty: crate::types::D3D12_HEAP_TYPE_DEFAULT,
+            ..D3D12_HEAP_PROPERTIES::default()
+        },
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Device,
+        guest.as_ptr() as u64,
+        &tracker,
+        Arc::clone(&backing),
+        Box::new(|| {}),
+    );
+    tracker.register(&placed.state.inner);
+    tracker.queue_first_upload(&host, &backing, true, false);
+    tracker.flush_all_mapped().unwrap();
+    assert_eq!(tracker.va_index_len(), 1);
+    let copies_before = copy_count_for(&rec_state, tex_id);
+
+    guest.fill(0xAB);
+    tracker.notify_guest_write(guest.as_ptr() as u64, total);
+    tracker.flush_all_mapped().unwrap();
+
+    assert_eq!(copy_count_for(&rec_state, tex_id), copies_before + 1);
+    let stats = tracker.dstorage_notify_stats();
+    assert_eq!(stats.ranges, 1);
+    assert_eq!(stats.placed_hits, 1);
+    assert_eq!(stats.inline_hits, 0);
+    assert_eq!(stats.buffer_hits, 0);
+    assert_eq!(stats.skipped_writable, 0);
+}
+
+#[test]
+fn gpu_writable_inline_texture_is_not_indexed_or_overwritten() {
+    let rec_state = Arc::new(Mutex::new(RecordingState::default()));
+    let host: Arc<dyn HostGpu> = Arc::new(RecordingHost {
+        inner: MockHost::new(),
+        state: Arc::clone(&rec_state),
+    });
+    let tracker = UploadTracker::with_host_and_dirty_page_tracker(&host, None);
+
+    let rd = tiled_desc(64, 64);
+    let layout = compute_xbox_texture_layout(&rd).unwrap();
+    let total = layout.total_size;
+    let mut guest = vec![0x33u8; total];
+    let query = committed_query(guest.as_ptr() as usize, total);
+    let (backing, tex_id, _) =
+        make_inline_tiled(&host, &tracker, guest.as_ptr() as usize, 64, 64, query);
+
+    // `non_writable = false` marks the backing `gpu_writable()`.
+    tracker.queue_first_upload(&host, &backing, false, false);
+    tracker.flush_all_mapped().unwrap();
+    assert!(backing.gpu_writable());
+    assert_eq!(tracker.va_index_len(), 0);
+    assert_eq!(copy_count_for(&rec_state, tex_id), 1);
+
+    guest.fill(0xEE);
+    tracker.notify_guest_write(guest.as_ptr() as u64, total);
+    tracker.flush_all_mapped().unwrap();
+    assert_eq!(copy_count_for(&rec_state, tex_id), 1);
+    assert!(!backing.is_dstorage_dirty());
+
+    // Even direct registration must keep it out of `va_index`.
+    tracker.register_inline_xbox_texture(&host, &backing);
+    assert_eq!(tracker.va_index_len(), 0);
+}
+
+#[test]
+fn gpu_writable_unmapped_placed_texture_not_overwritten() {
+    let rec_state = Arc::new(Mutex::new(RecordingState::default()));
+    let host: Arc<dyn HostGpu> = Arc::new(RecordingHost {
+        inner: MockHost::new(),
+        state: Arc::clone(&rec_state),
+    });
+    let tracker = UploadTracker::with_host_and_dirty_page_tracker(&host, None);
+
+    let mut rd = tiled_desc(64, 64);
+    rd.flags = crate::types::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    let layout = compute_xbox_texture_layout(&rd).unwrap();
+    let total = layout.total_size;
+    let mut guest = vec![0x44u8; total];
+    let query = committed_query(guest.as_ptr() as usize, total);
+    let (backing, tex_id, _) =
+        make_inline_tiled(&host, &tracker, guest.as_ptr() as usize, 64, 64, query);
+    let placed = crate::resource::new_resource_with_xbox_texture_backing(
+        Arc::clone(&host),
+        ResourceHandle::Texture {
+            id: tex_id,
+            format: Format::R8G8B8A8Unorm,
+        },
+        rd,
+        D3D12_HEAP_PROPERTIES {
+            ty: crate::types::D3D12_HEAP_TYPE_DEFAULT,
+            ..D3D12_HEAP_PROPERTIES::default()
+        },
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Device,
+        guest.as_ptr() as u64,
+        &tracker,
+        Arc::clone(&backing),
+        Box::new(|| {}),
+    );
+    tracker.register(&placed.state.inner);
+    assert_eq!(tracker.va_index_len(), 0);
+
+    guest.fill(0x99);
+    tracker.notify_guest_write(guest.as_ptr() as u64, total);
+    tracker.flush_all_mapped().unwrap();
+    assert_eq!(copy_count_for(&rec_state, tex_id), 0);
+    assert!(!backing.is_dstorage_dirty());
+}
+
+#[test]
+fn first_upload_running_defers_dstorage_notify_without_clobbering_state() {
+    let rec_state = Arc::new(Mutex::new(RecordingState::default()));
+    let host: Arc<dyn HostGpu> = Arc::new(RecordingHost {
+        inner: MockHost::new(),
+        state: Arc::clone(&rec_state),
+    });
+    let tracker = UploadTracker::with_host_and_dirty_page_tracker(&host, None);
+
+    let rd = tiled_desc(64, 64);
+    let layout = compute_xbox_texture_layout(&rd).unwrap();
+    let total = layout.total_size;
+    let mut guest = vec![0x21u8; total];
+    let query = committed_query(guest.as_ptr() as usize, total);
+    let (backing, tex_id, _) =
+        make_inline_tiled(&host, &tracker, guest.as_ptr() as usize, 64, 64, query);
+
+    tracker.queue_first_upload(&host, &backing, true, false);
+    tracker.flush_all_mapped().unwrap();
+    assert_eq!(copy_count_for(&rec_state, tex_id), 1);
+
+    // Simulate an in-flight first/late upload actively running when DS completes.
+    backing.set_first_upload_running_for_test();
+    guest.fill(0x7F);
+    tracker.notify_guest_write(guest.as_ptr() as u64, total);
+    tracker.flush_all_mapped().unwrap();
+
+    // State must remain RUNNING (not clobbered to QUEUED or NONE), and no extra copy fired yet.
+    assert!(backing.first_upload_running());
+    assert!(!backing.first_upload_queued());
+    assert!(backing.is_dstorage_dirty());
+    assert_eq!(copy_count_for(&rec_state, tex_id), 1);
+
+    // Once the running upload finishes, the queued retry picks up the DS write on next submit.
+    backing.first_upload_done();
+    tracker.flush_all_mapped().unwrap();
+    assert_eq!(copy_count_for(&rec_state, tex_id), 2);
+    assert!(!backing.is_dstorage_dirty());
+}
+
+#[test]
+fn unreadable_and_destroyed_clear_dstorage_dirty_on_early_return() {
+    let rec_state = Arc::new(Mutex::new(RecordingState::default()));
+    let host: Arc<dyn HostGpu> = Arc::new(RecordingHost {
+        inner: MockHost::new(),
+        state: Arc::clone(&rec_state),
+    });
+    let tracker = UploadTracker::with_host_and_dirty_page_tracker(&host, None);
+
+    let rd = tiled_desc(64, 64);
+    let layout = compute_xbox_texture_layout(&rd).unwrap();
+    let total = layout.total_size;
+    let guest = vec![0x55u8; total];
+    let unreadable_query: VirtualAllocationQueryCallback = Arc::new(|_| None);
+    let (unreadable, _, _) = make_inline_tiled(
+        &host,
+        &tracker,
+        guest.as_ptr() as usize,
+        64,
+        64,
+        unreadable_query,
+    );
+
+    unreadable.mark_dstorage_dirty();
+    assert!(
+        unreadable
+            .prepare_pending_upload(&host, false, None)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!unreadable.is_dstorage_dirty());
+
+    unreadable.mark_dstorage_dirty();
+    assert!(
+        unreadable
+            .prepare_dirty_upload(&host, false, None)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!unreadable.is_dstorage_dirty());
+
+    unreadable.mark_dstorage_dirty();
+    assert_eq!(unreadable.upload_dirty_subresources(&host).unwrap(), 0);
+    assert!(!unreadable.is_dstorage_dirty());
+
+    let valid_query = committed_query(guest.as_ptr() as usize, total);
+    let (destroyed, _, _) = make_inline_tiled(
+        &host,
+        &tracker,
+        guest.as_ptr() as usize,
+        64,
+        64,
+        valid_query,
+    );
+    destroyed.mark_destroyed();
+
+    destroyed.mark_dstorage_dirty();
+    assert!(
+        destroyed
+            .prepare_pending_upload(&host, false, None)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!destroyed.is_dstorage_dirty());
+
+    destroyed.mark_dstorage_dirty();
+    assert!(
+        destroyed
+            .prepare_dirty_upload(&host, false, None)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!destroyed.is_dstorage_dirty());
+
+    destroyed.mark_dstorage_dirty();
+    assert_eq!(destroyed.upload_dirty_subresources(&host).unwrap(), 0);
+    assert!(!destroyed.is_dstorage_dirty());
+}

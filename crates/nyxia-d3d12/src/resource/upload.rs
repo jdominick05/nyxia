@@ -1018,6 +1018,16 @@ pub(crate) trait DeferredInlineTextureReaper: Send + Sync {
     fn evict_idle(self: Arc<Self>, host: &Arc<dyn HostGpu>, upload_tracker: &Arc<UploadTracker>);
 }
 
+/// Snapshot of cumulative DirectStorage guest-write notification counters on [`UploadTracker`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DStorageNotifyStats {
+    pub ranges: u64,
+    pub inline_hits: u64,
+    pub placed_hits: u64,
+    pub buffer_hits: u64,
+    pub skipped_writable: u64,
+}
+
 /// Device-wide tracker of live Upload resources for persistent-map flushing on submit.
 pub struct UploadTracker {
     buckets: Mutex<UploadBuckets>,
@@ -1045,6 +1055,11 @@ pub struct UploadTracker {
     /// Leaf mutex: never acquired while holding `buckets` or `va_index`, so DirectStorage workers
     /// never block on GPU submission or recording locks.
     pending_guest_writes: Mutex<Vec<(u64, usize)>>,
+    dstorage_notify_ranges: AtomicU64,
+    dstorage_notify_inline_hits: AtomicU64,
+    dstorage_notify_placed_hits: AtomicU64,
+    dstorage_notify_buffer_hits: AtomicU64,
+    dstorage_notify_skipped_writable: AtomicU64,
     /// New inline textures whose content the next batch reads and uploads.
     first_uploads: Mutex<FirstUploads>,
     /// Stops the next queueing between the mark and the list until the test lets it go.
@@ -1091,6 +1106,11 @@ impl UploadTracker {
             va_index: Mutex::default(),
             guest_write_dirty: AtomicBool::new(false),
             pending_guest_writes: Mutex::default(),
+            dstorage_notify_ranges: AtomicU64::new(0),
+            dstorage_notify_inline_hits: AtomicU64::new(0),
+            dstorage_notify_placed_hits: AtomicU64::new(0),
+            dstorage_notify_buffer_hits: AtomicU64::new(0),
+            dstorage_notify_skipped_writable: AtomicU64::new(0),
             first_uploads: Mutex::default(),
             #[cfg(test)]
             first_upload_gap: Mutex::default(),
@@ -1147,6 +1167,11 @@ impl UploadTracker {
             va_index: Mutex::default(),
             guest_write_dirty: AtomicBool::new(false),
             pending_guest_writes: Mutex::default(),
+            dstorage_notify_ranges: AtomicU64::new(0),
+            dstorage_notify_inline_hits: AtomicU64::new(0),
+            dstorage_notify_placed_hits: AtomicU64::new(0),
+            dstorage_notify_buffer_hits: AtomicU64::new(0),
+            dstorage_notify_skipped_writable: AtomicU64::new(0),
             first_uploads: Mutex::default(),
             #[cfg(test)]
             first_upload_gap: Mutex::default(),
@@ -1293,6 +1318,28 @@ impl UploadTracker {
             .counts()
     }
 
+    /// Return cumulative DirectStorage guest-write notification counters for this tracker.
+    #[must_use]
+    pub fn dstorage_notify_stats(&self) -> DStorageNotifyStats {
+        DStorageNotifyStats {
+            ranges: self.dstorage_notify_ranges.load(Ordering::Relaxed),
+            inline_hits: self.dstorage_notify_inline_hits.load(Ordering::Relaxed),
+            placed_hits: self.dstorage_notify_placed_hits.load(Ordering::Relaxed),
+            buffer_hits: self.dstorage_notify_buffer_hits.load(Ordering::Relaxed),
+            skipped_writable: self
+                .dstorage_notify_skipped_writable
+                .load(Ordering::Relaxed),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn va_index_len(&self) -> usize {
+        self.va_index
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
+    }
+
     #[cfg(test)]
     pub(crate) fn tracked_upload_count(&self) -> usize {
         self.buckets
@@ -1431,6 +1478,14 @@ impl UploadTracker {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .collect_overlapping_all(&ranges);
+        self.dstorage_notify_ranges
+            .fetch_add(ranges.len() as u64, Ordering::Relaxed);
+        self.dstorage_notify_inline_hits
+            .fetch_add(overlapping.inline_textures.len() as u64, Ordering::Relaxed);
+        self.dstorage_notify_placed_hits
+            .fetch_add(overlapping.placed_textures.len() as u64, Ordering::Relaxed);
+        self.dstorage_notify_buffer_hits
+            .fetch_add(overlapping.buffers.len() as u64, Ordering::Relaxed);
         for buf in overlapping.buffers {
             if let Some(sync) = buf.guest_va_sync.as_ref() {
                 sync.record_dirty_upload();
@@ -1444,23 +1499,39 @@ impl UploadTracker {
             if backing.is_destroyed() {
                 continue;
             }
+            if backing.gpu_writable() {
+                self.dstorage_notify_skipped_writable
+                    .fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             backing.mark_dstorage_dirty();
             backing.notify_tracker_reclassify();
             if backing.is_referred() {
-                backing.note_send();
-                prioritized_ptrs.insert(Arc::as_ptr(&backing));
                 if tracker_host.is_some() {
-                    if !backing.first_upload_queued() {
+                    if backing.first_upload_running() {
+                        // `dstorage_dirty` is already set with Release; queue a retry without
+                        // clobbering `FIRST_UPLOAD_RUNNING` or pushing a duplicate first upload.
+                        self.retry_at_next_submit(&backing);
+                    } else if !backing.first_upload_queued() {
                         let _ = self.list_upload(Self::late_upload(&backing));
                     }
                 } else {
-                    priority_inline_no_host.push(backing);
+                    priority_inline_no_host.push(Arc::clone(&backing));
                 }
+                backing.note_send();
+                prioritized_ptrs.insert(Arc::as_ptr(&backing));
             }
         }
         for res in overlapping.placed_textures {
             if let Some(backing) = res.xbox_texture_backing.as_ref() {
                 if backing.is_destroyed() {
+                    continue;
+                }
+                if !res.is_non_writable_xbox_texture()
+                    && backing.map_count.load(Ordering::Acquire) == 0
+                {
+                    self.dstorage_notify_skipped_writable
+                        .fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
                 backing.mark_dstorage_dirty();
@@ -1493,7 +1564,10 @@ impl UploadTracker {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .insert_buffer(res, sync.addr, sync.size);
-        } else if res.xbox_texture_backing.is_some() {
+        } else if let Some(backing) = res.xbox_texture_backing.as_ref()
+            && !backing.is_destroyed()
+            && (res.is_non_writable_xbox_texture() || backing.map_count.load(Ordering::Acquire) > 0)
+        {
             self.va_index
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -1545,10 +1619,12 @@ impl UploadTracker {
         backing: &Arc<XboxTextureGuestBacking>,
     ) {
         self.watch(backing);
-        self.va_index
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert_inline_texture(backing);
+        if !backing.is_destroyed() && !backing.gpu_writable() {
+            self.va_index
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert_inline_texture(backing);
+        }
         let Some(initial_bucket) = classify_inline(backing) else {
             return;
         };
@@ -1787,7 +1863,7 @@ impl UploadTracker {
             let backing = &entry.backing;
             backing.first_upload_done();
             self.watch(backing);
-            if !backing.is_destroyed() {
+            if !entry.late && !backing.is_destroyed() && !backing.gpu_writable() {
                 self.va_index
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -1890,12 +1966,25 @@ impl UploadTracker {
         let _order = self.recheck_order.lock().unwrap_or_else(|p| p.into_inner());
         self.submission_window.fetch_add(1, Ordering::AcqRel);
         let queued = std::mem::take(&mut *self.rechecks.lock().unwrap_or_else(|p| p.into_inner()));
+        let mut deferred_running = Vec::new();
         for backing in queued.iter().filter_map(Weak::upgrade) {
+            if backing.first_upload_running() {
+                // Keep `recheck_queued` armed and revisit on the next submission once the active
+                // upload finishes, avoiding duplicate entries while `FIRST_UPLOAD_RUNNING` is set.
+                deferred_running.push(Arc::downgrade(&backing));
+                continue;
+            }
             backing.recheck_taken();
             if !backing.first_upload_queued() {
                 // The caller flushes the list next.
                 let _ = self.list_upload(Self::late_upload(&backing));
             }
+        }
+        if !deferred_running.is_empty() {
+            self.rechecks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .extend(deferred_running);
         }
     }
 
@@ -2011,6 +2100,7 @@ impl UploadTracker {
         let mut texture_handles: Vec<SlotHandle> = Vec::new();
         let mut deferred_drops: Vec<DeferredDrop> = Vec::new();
         let has_priority_inline_no_host = !priority_inline_no_host.is_empty();
+        let mut priority_len = texture_candidates.len();
 
         let nothing_scanned = {
             let mut buckets = self.buckets.lock().unwrap_or_else(|p| p.into_inner());
@@ -2026,6 +2116,7 @@ impl UploadTracker {
                         deferred_drops.push(DeferredDrop::Backing(backing));
                     }
                 }
+                priority_len = texture_candidates.len();
             }
 
             walk_stats.hot_buffers_visited = buckets.collect_all_buffers(
@@ -2127,6 +2218,12 @@ impl UploadTracker {
         };
         drop(deferred_drops);
         if nothing_scanned {
+            if walk_stats.dead_pruned > 0 {
+                self.va_index
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .prune_dead_and_recompute_max_len();
+            }
             return (Ok(()), 0);
         }
 
@@ -2209,9 +2306,6 @@ impl UploadTracker {
         // Once per submission: what the list just failed to send is not tried again here, and
         // entries already prioritized/sent for DirectStorage notifications are not scanned twice.
         if !failed.is_empty() || !prioritized_ptrs.is_empty() {
-            let skip_from = texture_candidates
-                .len()
-                .saturating_sub(texture_handles.len());
             let mut idx = 0usize;
             texture_candidates.retain(|entry| {
                 let current_idx = idx;
@@ -2225,7 +2319,7 @@ impl UploadTracker {
                     if failed.contains_key(&ptr) {
                         return false;
                     }
-                    if current_idx >= skip_from && prioritized_ptrs.contains(&ptr) {
+                    if current_idx >= priority_len && prioritized_ptrs.contains(&ptr) {
                         return false;
                     }
                 }
@@ -2361,6 +2455,12 @@ impl UploadTracker {
         drop(post_drops);
         drop(hot_buffers);
         drop(cold_buffers);
+        if walk_stats.dead_pruned > 0 {
+            self.va_index
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .prune_dead_and_recompute_max_len();
+        }
 
         let FlushAccum {
             buffers,

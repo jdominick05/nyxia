@@ -29,7 +29,8 @@ pub use self::xmem::{
 pub(crate) use self::xmem::{
     PhysicalPageIoError, XMEM_PAGE_SIZE_DEFAULT, mapped_ranges_for_physical_write,
     read_physical_pages, validate_physical_pages, win64_xmem_allocate_physical_pages,
-    win64_xmem_free_physical_pages, write_physical_pages,
+    win64_xmem_free_physical_pages, win64_xmem_map_physical_pages, write_physical_pages,
+    xmem_prune_va_pfn_range,
 };
 #[cfg(test)]
 pub(crate) use self::xmem::{
@@ -44,8 +45,8 @@ use self::xg_xs::{win64_xg_create_texture_computer, win64_xg_suggest_swizzle_mod
 use self::xmem::{
     win64_xmem_alloc, win64_xmem_alloc_default, win64_xmem_free, win64_xmem_free_default,
     win64_xmem_get_working_set_statistics, win64_xmem_is_tools_mem_available,
-    win64_xmem_map_physical_pages, win64_xmem_map_physical_pages_scatter,
-    win64_xmem_transfer_memory, win64_xmem_virtual_alloc, win64_xmem_virtual_query,
+    win64_xmem_map_physical_pages_scatter, win64_xmem_transfer_memory, win64_xmem_virtual_alloc,
+    win64_xmem_virtual_query,
 };
 
 use crate::exports::ExportRegistry;
