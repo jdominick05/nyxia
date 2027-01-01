@@ -3154,3 +3154,312 @@ fn table_rooted_rtas_40bit_mask_clones_shared_helper_and_preserves_vsharp_caller
     assert!(post_meta.uses_va_translated_bda, "{post_meta:?}");
     assert_eq!(post_meta.va_table_root_param, Some(1), "{post_meta:?}");
 }
+
+#[test]
+fn psb_provenance_pure_loop_counter_does_not_top_poison_rooted_bda() {
+    const OP_TYPE_BOOL: u32 = 20;
+    const OP_CONVERT_U_TO_PTR: u32 = 120;
+    const OP_U_LESS_THAN: u32 = 176;
+    const OP_BITWISE_OR: u32 = 197;
+    const OP_BITWISE_AND: u32 = 199;
+    const OP_PHI: u32 = 245;
+    const OP_LOOP_MERGE: u32 = 246;
+    const OP_BRANCH: u32 = 249;
+    const SC_FUNCTION: u32 = 7;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        /// `BufferRooted` base + `i = OpPhi(0, i + 1)` + masked offset `((i + 0x54) & ~3)`.
+        RootedPlusCounterOffset,
+        /// `p = OpPhi(BufferRooted_base, p + 4)`.
+        LoopCarriedRootedPtr,
+        /// Loop-carried `BufferRooted` pointer stored through a `StorageClass::Function` var.
+        LoopCarriedRootedLocalVar,
+        /// `BufferRooted` base + data-dependent stride `i = OpPhi(0, i + load(base + i))`.
+        RootedPlusDataDependentStride,
+        /// Unrooted 2-hop guest VA + `i = OpPhi(0, i + 1)`.
+        UnrootedVaPlusCounter,
+        /// Mixed `OpPhi(BufferRooted_base, unrooted_guest_va)`.
+        MixedPhiRootedAndUnrootedVa,
+        /// Narrowing mask (`hi & 0xFF`) + `i = OpPhi(0, i + 1)` (regression guard for #1329).
+        NarrowingMaskPlusCounter,
+    }
+
+    let params = vec![RootParamMeta::Table {
+        shader_register: 0,
+        register_space: 0,
+        ranges: vec![TableRange {
+            kind: DescriptorKind::ShaderResourceView,
+            count: 2,
+        }],
+    }];
+
+    let build_module = |case: Case| -> Vec<u32> {
+        let mut w = vec![SPIRV_MAGIC, 0x0001_0600, 0, 220, 0];
+        let ty_void = 1u32;
+        let ty_bool = 2u32;
+        let ty_u32 = 3u32;
+        let ty_u64 = 4u32;
+        let ty_v2u32 = 5u32;
+        let ty_v4u32 = 6u32;
+        let ty_pc_struct = 7u32;
+        let ptr_pc_struct = 8u32;
+        let ptr_pc_v2u32 = 9u32;
+        let ptr_psb_v4u32 = 10u32;
+        let ptr_psb_u64 = 11u32;
+        let ptr_psb_u32 = 12u32;
+        let ptr_fn_u64 = 13u32;
+        let ty_fn_void = 14u32;
+        let c0_u32 = 15u32;
+        let c1_u32 = 16u32;
+        let c4_u32 = 17u32;
+        let c32_u32 = 18u32;
+        let c_0x54_u32 = 19u32;
+        let c_align4_u32 = 20u32;
+        let c_hi_rtas = 21u32;
+        let c4_u64 = 22u32;
+        let var_pc = 23u32;
+        let fn_main = 24u32;
+
+        emit_inst(&mut w, OP_CAPABILITY, &[1]); // Shader
+        emit_inst(&mut w, OP_CAPABILITY, &[11]); // Int64
+        emit_inst(&mut w, OP_CAPABILITY, &[5347]); // PhysicalStorageBufferAddresses
+        emit_inst(
+            &mut w,
+            OP_EXTENSION,
+            &emit_str_words("SPV_KHR_physical_storage_buffer"),
+        );
+        emit_inst(&mut w, OP_MEMORY_MODEL, &[5348, 1]);
+        emit_inst(
+            &mut w,
+            OP_ENTRY_POINT,
+            &[5, fn_main, u32::from_le_bytes(*b"main"), 0, var_pc],
+        );
+        emit_inst(&mut w, OP_EXECUTION_MODE, &[fn_main, 17, 1, 1, 1]);
+        emit_inst(&mut w, OP_DECORATE, &[ty_pc_struct, 2]); // Block
+        emit_inst(&mut w, OP_MEMBER_DECORATE, &[ty_pc_struct, 0, 35, 0]); // Offset 0
+
+        emit_inst(&mut w, OP_TYPE_VOID, &[ty_void]);
+        emit_inst(&mut w, OP_TYPE_BOOL, &[ty_bool]);
+        emit_inst(&mut w, OP_TYPE_INT, &[ty_u32, 32, 0]);
+        emit_inst(&mut w, OP_TYPE_INT, &[ty_u64, 64, 0]);
+        emit_inst(&mut w, OP_TYPE_VECTOR, &[ty_v2u32, ty_u32, 2]);
+        emit_inst(&mut w, OP_TYPE_VECTOR, &[ty_v4u32, ty_u32, 4]);
+        emit_inst(&mut w, OP_TYPE_STRUCT, &[ty_pc_struct, ty_v2u32]);
+        emit_inst(
+            &mut w,
+            OP_TYPE_POINTER,
+            &[ptr_pc_struct, SC_PUSH_CONSTANT, ty_pc_struct],
+        );
+        emit_inst(
+            &mut w,
+            OP_TYPE_POINTER,
+            &[ptr_pc_v2u32, SC_PUSH_CONSTANT, ty_v2u32],
+        );
+        emit_inst(&mut w, OP_TYPE_POINTER, &[ptr_psb_v4u32, SC_PSB, ty_v4u32]);
+        emit_inst(&mut w, OP_TYPE_POINTER, &[ptr_psb_u64, SC_PSB, ty_u64]);
+        emit_inst(&mut w, OP_TYPE_POINTER, &[ptr_psb_u32, SC_PSB, ty_u32]);
+        emit_inst(&mut w, OP_TYPE_POINTER, &[ptr_fn_u64, SC_FUNCTION, ty_u64]);
+        emit_inst(&mut w, OP_TYPE_FUNCTION, &[ty_fn_void, ty_void]);
+
+        emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c0_u32, 0]);
+        emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c1_u32, 1]);
+        emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c4_u32, 4]);
+        emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c32_u32, 32]);
+        emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c_0x54_u32, 0x54]);
+        emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c_align4_u32, !3u32]);
+        emit_inst(&mut w, OP_CONSTANT, &[ty_u32, c_hi_rtas, 0x0000_00FF]);
+        emit_inst(&mut w, OP_CONSTANT, &[ty_u64, c4_u64, 4, 0]);
+        emit_inst(
+            &mut w,
+            OP_VARIABLE,
+            &[ptr_pc_struct, var_pc, SC_PUSH_CONSTANT],
+        );
+
+        let bb_entry = 40u32;
+        let bb_hdr = 41u32;
+        let bb_body = 42u32;
+        let bb_cont = 43u32;
+        let bb_merge = 44u32;
+
+        emit_inst(&mut w, OP_FUNCTION, &[ty_void, fn_main, 0, ty_fn_void]);
+        emit_inst(&mut w, OP_LABEL, &[bb_entry]);
+        let var_p = 49u32;
+        if matches!(case, Case::LoopCarriedRootedLocalVar) {
+            emit_inst(&mut w, OP_VARIABLE, &[ptr_fn_u64, var_p, SC_FUNCTION]);
+        }
+
+        // Load TableRooted `uvec2` from PC -> 1-hop `uvec4` descriptor (BufferRooted).
+        emit_inst(&mut w, OP_ACCESS_CHAIN, &[ptr_pc_v2u32, 50, var_pc, c0_u32]);
+        emit_inst(&mut w, OP_LOAD, &[ty_v2u32, 51, 50]);
+        emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, 52, 51, 0]);
+        emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, 53, 51, 1]);
+        emit_inst(&mut w, OP_U_CONVERT, &[ty_u64, 54, 52]);
+        emit_inst(&mut w, OP_U_CONVERT, &[ty_u64, 55, 53]);
+        emit_inst(&mut w, OP_SHIFT_LEFT_LOGICAL, &[ty_u64, 56, 55, c32_u32]);
+        emit_inst(&mut w, OP_BITWISE_OR, &[ty_u64, 57, 56, 54]);
+        emit_inst(&mut w, OP_CONVERT_U_TO_PTR, &[ptr_psb_v4u32, 58, 57]);
+        emit_inst(&mut w, OP_LOAD, &[ty_v4u32, 59, 58, 2, 16]);
+        emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, 60, 59, 0]); // lo (BufferRooted)
+        emit_inst(&mut w, OP_COMPOSITE_EXTRACT, &[ty_u32, 61, 59, 1]); // hi (BufferRooted)
+        emit_inst(&mut w, OP_U_CONVERT, &[ty_u64, 62, 60]);
+        emit_inst(&mut w, OP_U_CONVERT, &[ty_u64, 63, 61]);
+        emit_inst(&mut w, OP_SHIFT_LEFT_LOGICAL, &[ty_u64, 64, 63, c32_u32]);
+        emit_inst(&mut w, OP_BITWISE_OR, &[ty_u64, 65, 64, 62]); // base_bda (BufferRooted)
+
+        // 2-hop unrooted guest VA loaded from `base_bda`.
+        let unrooted_va = 67u32;
+        if matches!(
+            case,
+            Case::UnrootedVaPlusCounter | Case::MixedPhiRootedAndUnrootedVa
+        ) {
+            emit_inst(&mut w, OP_CONVERT_U_TO_PTR, &[ptr_psb_u64, 66, 65]);
+            emit_inst(&mut w, OP_LOAD, &[ty_u64, unrooted_va, 66, 2, 8]);
+        }
+
+        if matches!(case, Case::LoopCarriedRootedLocalVar) {
+            emit_inst(&mut w, OP_STORE, &[var_p, 65]);
+        }
+
+        emit_inst(&mut w, OP_BRANCH, &[bb_hdr]);
+
+        // Loop header
+        emit_inst(&mut w, OP_LABEL, &[bb_hdr]);
+        let phi_i = 70u32;
+        let i_next = 80u32;
+        let phi_p = 71u32;
+        let p_next = 81u32;
+        emit_inst(
+            &mut w,
+            OP_PHI,
+            &[ty_u32, phi_i, c0_u32, bb_entry, i_next, bb_cont],
+        );
+        if matches!(
+            case,
+            Case::LoopCarriedRootedPtr | Case::MixedPhiRootedAndUnrootedVa
+        ) {
+            emit_inst(
+                &mut w,
+                OP_PHI,
+                &[ty_u64, phi_p, 65, bb_entry, p_next, bb_cont],
+            );
+        }
+        emit_inst(&mut w, OP_U_LESS_THAN, &[ty_bool, 72, phi_i, c4_u32]);
+        emit_inst(&mut w, OP_LOOP_MERGE, &[bb_merge, bb_cont, 0]);
+        emit_inst(&mut w, OP_BRANCH_CONDITIONAL, &[72, bb_body, bb_merge]);
+
+        // Loop body
+        emit_inst(&mut w, OP_LABEL, &[bb_body]);
+        let mut loaded_val = c1_u32;
+        match case {
+            Case::RootedPlusCounterOffset => {
+                // `off = (i + 0x54) & ~3` added to `BufferRooted` base.
+                emit_inst(&mut w, OP_I_ADD, &[ty_u32, 90, phi_i, c_0x54_u32]);
+                emit_inst(&mut w, OP_BITWISE_AND, &[ty_u32, 91, 90, c_align4_u32]);
+                emit_inst(&mut w, OP_U_CONVERT, &[ty_u64, 92, 91]);
+                emit_inst(&mut w, OP_I_ADD, &[ty_u64, 93, 65, 92]);
+                emit_inst(&mut w, OP_CONVERT_U_TO_PTR, &[ptr_psb_u32, 94, 93]);
+                emit_inst(&mut w, OP_LOAD, &[ty_u32, 95, 94, 2, 4]);
+            }
+            Case::LoopCarriedRootedPtr => {
+                emit_inst(&mut w, OP_CONVERT_U_TO_PTR, &[ptr_psb_u32, 94, phi_p]);
+                emit_inst(&mut w, OP_LOAD, &[ty_u32, 95, 94, 2, 4]);
+            }
+            Case::LoopCarriedRootedLocalVar => {
+                emit_inst(&mut w, OP_LOAD, &[ty_u64, 93, var_p]);
+                emit_inst(&mut w, OP_CONVERT_U_TO_PTR, &[ptr_psb_u32, 94, 93]);
+                emit_inst(&mut w, OP_LOAD, &[ty_u32, 95, 94, 2, 4]);
+                emit_inst(&mut w, OP_I_ADD, &[ty_u64, p_next, 93, c4_u64]);
+                emit_inst(&mut w, OP_STORE, &[var_p, p_next]);
+            }
+            Case::RootedPlusDataDependentStride => {
+                emit_inst(&mut w, OP_U_CONVERT, &[ty_u64, 92, phi_i]);
+                emit_inst(&mut w, OP_I_ADD, &[ty_u64, 93, 65, 92]);
+                emit_inst(&mut w, OP_CONVERT_U_TO_PTR, &[ptr_psb_u32, 94, 93]);
+                emit_inst(&mut w, OP_LOAD, &[ty_u32, 95, 94, 2, 4]);
+                loaded_val = 95;
+            }
+            Case::UnrootedVaPlusCounter => {
+                emit_inst(&mut w, OP_I_ADD, &[ty_u32, 90, phi_i, c_0x54_u32]);
+                emit_inst(&mut w, OP_BITWISE_AND, &[ty_u32, 91, 90, c_align4_u32]);
+                emit_inst(&mut w, OP_U_CONVERT, &[ty_u64, 92, 91]);
+                emit_inst(&mut w, OP_I_ADD, &[ty_u64, 93, unrooted_va, 92]);
+                emit_inst(&mut w, OP_CONVERT_U_TO_PTR, &[ptr_psb_u32, 94, 93]);
+                emit_inst(&mut w, OP_LOAD, &[ty_u32, 95, 94, 2, 4]);
+            }
+            Case::MixedPhiRootedAndUnrootedVa => {
+                emit_inst(&mut w, OP_CONVERT_U_TO_PTR, &[ptr_psb_u32, 94, phi_p]);
+                emit_inst(&mut w, OP_LOAD, &[ty_u32, 95, 94, 2, 4]);
+            }
+            Case::NarrowingMaskPlusCounter => {
+                emit_inst(&mut w, OP_I_ADD, &[ty_u32, 90, phi_i, c_0x54_u32]);
+                emit_inst(&mut w, OP_I_ADD, &[ty_u32, 91, 60, 90]);
+                emit_inst(&mut w, OP_BITWISE_AND, &[ty_u32, 92, 61, c_hi_rtas]);
+                emit_inst(&mut w, OP_U_CONVERT, &[ty_u64, 93, 91]);
+                emit_inst(&mut w, OP_U_CONVERT, &[ty_u64, 96, 92]);
+                emit_inst(&mut w, OP_SHIFT_LEFT_LOGICAL, &[ty_u64, 97, 96, c32_u32]);
+                emit_inst(&mut w, OP_BITWISE_OR, &[ty_u64, 98, 97, 93]);
+                emit_inst(&mut w, OP_CONVERT_U_TO_PTR, &[ptr_psb_u32, 94, 98]);
+                emit_inst(&mut w, OP_LOAD, &[ty_u32, 95, 94, 2, 4]);
+            }
+        }
+        emit_inst(&mut w, OP_BRANCH, &[bb_cont]);
+
+        // Continue block
+        emit_inst(&mut w, OP_LABEL, &[bb_cont]);
+        emit_inst(&mut w, OP_I_ADD, &[ty_u32, i_next, phi_i, loaded_val]);
+        match case {
+            Case::LoopCarriedRootedPtr => {
+                emit_inst(&mut w, OP_I_ADD, &[ty_u64, p_next, phi_p, c4_u64]);
+            }
+            Case::MixedPhiRootedAndUnrootedVa => {
+                emit_inst(&mut w, OP_I_ADD, &[ty_u64, p_next, unrooted_va, c4_u64]);
+            }
+            _ => {}
+        }
+        emit_inst(&mut w, OP_BRANCH, &[bb_hdr]);
+
+        // Merge block
+        emit_inst(&mut w, OP_LABEL, &[bb_merge]);
+        emit_inst(&mut w, OP_RETURN, &[]);
+        emit_inst(&mut w, OP_FUNCTION_END, &[]);
+        w
+    };
+
+    for (case, expect_unrooted) in [
+        (Case::RootedPlusCounterOffset, false),
+        (Case::LoopCarriedRootedPtr, false),
+        (Case::LoopCarriedRootedLocalVar, false),
+        (Case::RootedPlusDataDependentStride, false),
+        (Case::UnrootedVaPlusCounter, true),
+        (Case::MixedPhiRootedAndUnrootedVa, true),
+        (Case::NarrowingMaskPlusCounter, true),
+    ] {
+        let spirv = build_module(case);
+        validate_spirv_if_available(&format!("psb_loop_pre_{case:?}"), &spirv);
+        let pre_meta = parse_compute_spirv_meta_with_roots(&spirv, Some(&params));
+        assert_eq!(
+            pre_meta.uses_unrooted_bda, expect_unrooted,
+            "case {case:?}: unexpected uses_unrooted_bda in {pre_meta:?}"
+        );
+        let outcome = rewrite_fssm_compute_va_table(&spirv, &params);
+        if expect_unrooted {
+            let FssmVaRewriteOutcome::Rewritten { words, stats } = outcome else {
+                panic!("case {case:?}: expected VA rewrite, got {outcome:?}");
+            };
+            validate_spirv_if_available(&format!("psb_loop_post_{case:?}"), &words);
+            assert!(
+                stats.rewritten_load_sites >= 1,
+                "case {case:?}: expected >= 1 rewritten load site, got {stats:?}"
+            );
+            let post_meta = parse_compute_spirv_meta_with_roots(&words, Some(&params));
+            assert!(!post_meta.uses_unrooted_bda, "{case:?}: {post_meta:?}");
+            assert!(post_meta.uses_va_translated_bda, "{case:?}: {post_meta:?}");
+        } else {
+            assert!(
+                matches!(outcome, FssmVaRewriteOutcome::NoOp),
+                "case {case:?}: expected NoOp (no F_va rewrite), got {outcome:?}"
+            );
+        }
+    }
+}
