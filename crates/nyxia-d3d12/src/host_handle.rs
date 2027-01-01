@@ -725,6 +725,13 @@ impl HostGpu for RetiringRootSignatureHost {
     ) -> GpuResult<()> {
         self.inner.write_descriptors(heap, first, descriptors)
     }
+    fn write_descriptor_runs(
+        &self,
+        heap: DescriptorHeapId,
+        runs: &[(u32, &[Descriptor])],
+    ) -> GpuResult<()> {
+        self.inner.write_descriptor_runs(heap, runs)
+    }
     fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
         self.inner.copy_descriptors(copies)
     }
@@ -1129,6 +1136,7 @@ mod tests {
     struct OrderHost {
         inner: MockHost,
         events: Mutex<Vec<Ev>>,
+        write_descriptor_runs_calls: Mutex<Vec<(DescriptorHeapId, Vec<(u32, usize)>)>>,
     }
 
     impl OrderHost {
@@ -1136,6 +1144,7 @@ mod tests {
             Self {
                 inner: MockHost::new(),
                 events: Mutex::new(Vec::new()),
+                write_descriptor_runs_calls: Mutex::new(Vec::new()),
             }
         }
     }
@@ -1201,6 +1210,22 @@ mod tests {
             descriptors: &[Descriptor],
         ) -> GpuResult<()> {
             self.inner.write_descriptors(heap, first, descriptors)
+        }
+        fn write_descriptor_runs(
+            &self,
+            heap: DescriptorHeapId,
+            runs: &[(u32, &[Descriptor])],
+        ) -> GpuResult<()> {
+            self.write_descriptor_runs_calls.lock().unwrap().push((
+                heap,
+                runs.iter().map(|&(first, d)| (first, d.len())).collect(),
+            ));
+            for &(first, descriptors) in runs {
+                if !descriptors.is_empty() {
+                    self.inner.write_descriptors(heap, first, descriptors)?;
+                }
+            }
+            Ok(())
         }
         fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
             self.inner.copy_descriptors(copies)
@@ -1490,6 +1515,44 @@ mod tests {
         assert_eq!(
             retiring.signal_fence(fence, 43),
             Err(gantry_host_api::GpuError::InvalidHandle)
+        );
+    }
+
+    #[test]
+    fn retiring_root_signature_host_forwards_write_descriptor_runs() {
+        use gantry_host_api::descriptor::BufferView;
+
+        let inner = Arc::new(OrderHost::new());
+        let host: Arc<dyn HostGpu> = Arc::clone(&inner) as Arc<dyn HostGpu>;
+        let rs_id = host
+            .create_root_signature(&RootSignatureDesc {
+                parameters: &[],
+                static_samplers: &[],
+            })
+            .expect("create root signature");
+        let reaper = Arc::new(DeferredHostHandleReaper::new());
+        let owned = Arc::new(OwnedRootSignature::new(Arc::clone(&host), rs_id, reaper));
+        let retiring = RetiringRootSignatureHost::new(host, owned);
+
+        let heap = retiring
+            .create_descriptor_heap(&DescriptorHeapDesc::new(
+                gantry_host_api::descriptor::DescriptorKind::ShaderResourceView,
+                16,
+            ))
+            .expect("heap");
+        let buffer = retiring
+            .create_buffer(&BufferDesc::new(
+                256,
+                gantry_host_api::resource::BufferUsage::CONSTANT,
+            ))
+            .expect("buffer");
+        let address = retiring.buffer_address(buffer).expect("address");
+        let d = Descriptor::Buffer(BufferView::raw(address, 16));
+        let runs: [(u32, &[Descriptor]); 2] = [(1, &[d, d]), (6, &[d])];
+        assert_eq!(retiring.write_descriptor_runs(heap, &runs), Ok(()));
+        assert_eq!(
+            *inner.write_descriptor_runs_calls.lock().unwrap(),
+            vec![(heap, vec![(1, 2), (6, 1)])]
         );
     }
 }

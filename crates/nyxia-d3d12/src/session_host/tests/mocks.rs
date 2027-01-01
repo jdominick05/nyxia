@@ -42,6 +42,7 @@ pub(super) struct CountingMockHost {
     pub(super) destroy_calls: Arc<AtomicUsize>,
     pub(super) unmap_calls: Arc<AtomicUsize>,
     pub(super) signal_fence_calls: Arc<Mutex<Vec<(FenceId, u64)>>>,
+    pub(super) write_descriptor_runs_calls: Arc<Mutex<Vec<(DescriptorHeapId, Vec<(u32, usize)>)>>>,
 }
 
 impl CountingMockHost {
@@ -77,6 +78,7 @@ impl CountingMockHost {
             destroy_calls: Arc::new(AtomicUsize::new(0)),
             unmap_calls: Arc::new(AtomicUsize::new(0)),
             signal_fence_calls: Arc::new(Mutex::new(Vec::new())),
+            write_descriptor_runs_calls: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -166,6 +168,18 @@ impl HostGpu for CountingMockHost {
         _first: u32,
         _descriptors: &[Descriptor],
     ) -> GpuResult<()> {
+        Ok(())
+    }
+
+    fn write_descriptor_runs(
+        &self,
+        heap: DescriptorHeapId,
+        runs: &[(u32, &[Descriptor])],
+    ) -> GpuResult<()> {
+        self.write_descriptor_runs_calls.lock().unwrap().push((
+            heap,
+            runs.iter().map(|&(first, d)| (first, d.len())).collect(),
+        ));
         Ok(())
     }
 

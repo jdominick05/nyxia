@@ -592,6 +592,13 @@ impl HostGpu for TrackedPresenterHost {
     ) -> gantry_host_api::GpuResult<()> {
         self.inner.write_descriptors(heap, first, descriptors)
     }
+    fn write_descriptor_runs(
+        &self,
+        heap: gantry_host_api::DescriptorHeapId,
+        runs: &[(u32, &[gantry_host_api::descriptor::Descriptor])],
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.write_descriptor_runs(heap, runs)
+    }
     fn copy_descriptors(
         &self,
         copies: &[gantry_host_api::descriptor::DescriptorCopy],

@@ -33,6 +33,8 @@ pub(super) struct Committed {
 #[derive(Default)]
 struct HostWriteScratch {
     run: Vec<Descriptor>,
+    run_descs: Vec<Descriptor>,
+    run_spans: Vec<(u32, usize, usize)>,
     split_stack: Vec<(usize, usize)>,
     refused: Vec<u32>,
 }
@@ -44,6 +46,8 @@ struct HostWrites<'a> {
     timing: bool,
     cost: &'a mut DescriptorMirrorCost,
     run: &'a mut Vec<Descriptor>,
+    run_descs: &'a mut Vec<Descriptor>,
+    run_spans: &'a mut Vec<(u32, usize, usize)>,
     split_stack: &'a mut Vec<(usize, usize)>,
 }
 
@@ -121,9 +125,13 @@ impl HostWrites<'_> {
     }
 
     /// Write `items` in runs of neighbouring slots and keep, in order, the ones the host
-    /// accepted. A refused run is binary-split so valid sub-runs stay batched and a stale token
-    /// (a destroyed texture, say) does not abort its neighbours. Returns `true` when every slot
-    /// was accepted; failing singletons are written to `refused` when provided.
+    /// accepted. All contiguous runs for the piece are offered together via a single
+    /// [`HostGpu::write_descriptor_runs`] call so hosts can amortise locking and timeline polling.
+    /// Single-run pieces call [`HostGpu::write_descriptors`] directly. If a batch or run is
+    /// refused, falls back to the per-run loop with binary splitting so valid sub-runs stay
+    /// batched and a stale token (a destroyed texture, say) does not abort its neighbours. Returns
+    /// `true` when every slot was accepted; failing singletons are written to `refused` when
+    /// provided.
     fn write_runs<T: Copy>(
         &mut self,
         items: &mut Vec<T>,
@@ -134,34 +142,108 @@ impl HostWrites<'_> {
         if let Some(ref mut out) = refused {
             out.clear();
         }
-        let mut all_accepted = true;
-        let (mut next, mut kept) = (0, 0);
+        if items.is_empty() {
+            return true;
+        }
+        self.run_descs.clear();
+        self.run_spans.clear();
+        let mut next = 0;
         while next < items.len() {
             let start = next;
             let first = slot(&items[start]);
-            self.run.clear();
-            self.run.push(descriptor(&items[start]));
+            let desc_start = self.run_descs.len();
+            self.run_descs.push(descriptor(&items[start]));
             next += 1;
             while next < items.len()
                 && first.checked_add((next - start) as u32) == Some(slot(&items[next]))
             {
-                self.run.push(descriptor(&items[next]));
+                self.run_descs.push(descriptor(&items[next]));
                 next += 1;
             }
+            self.run_spans
+                .push((first, desc_start, self.run_descs.len()));
+        }
+        if self.run_spans.len() == 1 {
+            let first = self.run_spans[0].0;
             if Self::write_slice(
                 self.host,
                 self.heap,
                 self.timing,
                 self.cost,
                 first,
-                self.run,
+                self.run_descs,
             ) {
-                items.copy_within(start..next, kept);
-                kept += next - start;
+                return true;
+            }
+            if items.len() == 1 {
+                if let Some(ref mut out) = refused {
+                    out.push(first);
+                }
+                items.clear();
+                return false;
+            }
+            let total_len = items.len();
+            let mut kept = 0;
+            self.write_contiguous_split(
+                items,
+                0,
+                total_len,
+                &mut kept,
+                &slot,
+                &descriptor,
+                refused.as_deref_mut(),
+            );
+            items.truncate(kept);
+            return false;
+        }
+        {
+            let batch_runs: Vec<(u32, &[Descriptor])> = self
+                .run_spans
+                .iter()
+                .map(|&(first, desc_start, desc_end)| {
+                    (first, &self.run_descs[desc_start..desc_end])
+                })
+                .collect();
+            let started = self.timing.then(Instant::now);
+            let accepted = self
+                .host
+                .write_descriptor_runs(self.heap, &batch_runs)
+                .is_ok();
+            if accepted {
+                for &(first, desc_start, desc_end) in &*self.run_spans {
+                    let count = (desc_end - desc_start) as u32;
+                    self.host
+                        .descriptors_written(DescriptorRange::new(self.heap, first, count));
+                }
+            }
+            self.cost.host += started.map_or(Duration::ZERO, |at| at.elapsed());
+            self.cost.host_writes += 1;
+            if accepted {
+                return true;
+            }
+        }
+        let mut all_accepted = true;
+        let (mut next, mut kept) = (0, 0);
+        for span_idx in 0..self.run_spans.len() {
+            let (first, desc_start, desc_end) = self.run_spans[span_idx];
+            let len = desc_end - desc_start;
+            let start = next;
+            let end = start + len;
+            next = end;
+            if Self::write_slice(
+                self.host,
+                self.heap,
+                self.timing,
+                self.cost,
+                first,
+                &self.run_descs[desc_start..desc_end],
+            ) {
+                items.copy_within(start..end, kept);
+                kept += len;
                 continue;
             }
             all_accepted = false;
-            if next - start == 1 {
+            if len == 1 {
                 if let Some(ref mut out) = refused {
                     out.push(first);
                 }
@@ -170,7 +252,7 @@ impl HostWrites<'_> {
             self.write_contiguous_split(
                 items,
                 start,
-                next,
+                end,
                 &mut kept,
                 &slot,
                 &descriptor,
@@ -529,7 +611,11 @@ fn empty_refused(
 }
 
 /// Slots a commit holds in `SlotOrder` at once.
-const PIECE_SLOTS: usize = 256;
+///
+/// Sized larger so multi-run pieces batch cleanly through [`HostGpu::write_descriptor_runs`]
+/// (amortising host lock acquisition and timeline polling) while still bounding `SlotOrder`
+/// hold time.
+const PIECE_SLOTS: usize = 1024;
 
 /// Where the slots of a sync go.
 #[derive(Clone, Copy)]
@@ -559,10 +645,10 @@ impl Committed {
 impl Target<'_> {
     /// [`commit`], holding the slots in the heap's `order` in [`PIECE_SLOTS`]-slot pieces.
     ///
-    /// At the pinned Gantry revision, `write_descriptors` serializes inside Gantry's heap write
-    /// lock and `slots.write()` is heap-wide, so committing serially with a single pair of reused
-    /// scratch buffers avoids `scan_pool` dispatch overhead, double `.to_vec()` copies, and
-    /// cross-thread lock bouncing while still releasing `SlotOrder` between pieces.
+    /// `slots.write()` is heap-wide and `write_descriptor_runs` takes Gantry's heap write lock
+    /// once per piece, so committing serially with reused scratch buffers batches contiguous runs
+    /// through a single host call per piece without `scan_pool` dispatch overhead or cross-thread
+    /// lock bouncing while still releasing `SlotOrder` between pieces.
     pub(super) fn commit_all(
         self,
         mut resolved: Vec<ResolvedMirrorEntry>,
@@ -682,6 +768,8 @@ fn commit_with_scratch(
         timing,
         cost,
         run: &mut scratch.run,
+        run_descs: &mut scratch.run_descs,
+        run_spans: &mut scratch.run_spans,
         split_stack: &mut scratch.split_stack,
     };
     undisturbed &= writes.write_runs(
@@ -738,6 +826,8 @@ mod tests {
             timing: false,
             cost: &mut cost,
             run: &mut scratch.run,
+            run_descs: &mut scratch.run_descs,
+            run_spans: &mut scratch.run_spans,
             split_stack: &mut scratch.split_stack,
         };
         assert!(!writes.write_runs(
@@ -749,8 +839,9 @@ mod tests {
         assert_eq!(scratch.refused, [1]);
         let kept: Vec<u32> = items.iter().map(|item| item.0).collect();
         assert_eq!(kept, [0, 2, 4]);
-        // Binary split: [0,1,2] fails, [0] ok, [1,2] fails, [1] fails, [2] ok, then [4] ok.
-        assert_eq!(cost.host_writes, 6);
+        // Batched attempt (1) fails, then per-run + binary-split fallback:
+        // [0,1,2] fails, [0] ok, [1,2] fails, [1] fails, [2] ok, then [4] ok.
+        assert_eq!(cost.host_writes, 7);
     }
 
     #[test]
@@ -781,6 +872,8 @@ mod tests {
                 timing: false,
                 cost: &mut cost,
                 run: &mut scratch.run,
+                run_descs: &mut scratch.run_descs,
+                run_spans: &mut scratch.run_spans,
                 split_stack: &mut scratch.split_stack,
             };
             assert!(!writes.write_runs(
@@ -809,6 +902,8 @@ mod tests {
             timing: false,
             cost: &mut cost,
             run: &mut scratch.run,
+            run_descs: &mut scratch.run_descs,
+            run_spans: &mut scratch.run_spans,
             split_stack: &mut scratch.split_stack,
         };
         assert!(!writes.write_runs(
@@ -834,6 +929,8 @@ mod tests {
             timing: false,
             cost: &mut cost,
             run: &mut scratch.run,
+            run_descs: &mut scratch.run_descs,
+            run_spans: &mut scratch.run_spans,
             split_stack: &mut scratch.split_stack,
         };
         assert!(!writes.write_runs(
@@ -1202,5 +1299,590 @@ mod tests {
             assert_eq!(entry.last_synced.get(slot as usize), Some(0));
             assert_eq!(entry.get_buffer_view_meta(slot), None);
         }
+    }
+
+    /// Minimal spy host wrapping `MockHost` to verify `write_descriptor_runs` batching,
+    /// `write_descriptors` fallback, and `descriptors_written` notifications.
+    struct BatchSpyHost {
+        inner: MockHost,
+        fail_batch: bool,
+        batch_calls: std::sync::Mutex<Vec<(DescriptorHeapId, Vec<(u32, usize)>)>>,
+        single_calls: std::sync::Mutex<Vec<(DescriptorHeapId, u32, usize)>>,
+        notified: std::sync::Mutex<Vec<DescriptorRange>>,
+    }
+
+    impl BatchSpyHost {
+        fn new(fail_batch: bool) -> Self {
+            Self {
+                inner: MockHost::new(),
+                fail_batch,
+                batch_calls: std::sync::Mutex::new(Vec::new()),
+                single_calls: std::sync::Mutex::new(Vec::new()),
+                notified: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl HostGpu for BatchSpyHost {
+        fn adapter_info(&self) -> &gantry_host_api::device::AdapterInfo {
+            self.inner.adapter_info()
+        }
+        fn device_info(&self) -> gantry_host_api::device::DeviceInfo {
+            self.inner.device_info()
+        }
+        fn features(&self) -> &gantry_host_api::device::Features {
+            self.inner.features()
+        }
+        fn create_buffer(
+            &self,
+            desc: &BufferDesc,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::BufferId> {
+            self.inner.create_buffer(desc)
+        }
+        fn destroy_buffer(&self, buffer: gantry_host_api::BufferId) {
+            self.inner.destroy_buffer(buffer);
+        }
+        fn buffer_desc(
+            &self,
+            buffer: gantry_host_api::BufferId,
+        ) -> gantry_host_api::GpuResult<BufferDesc> {
+            self.inner.buffer_desc(buffer)
+        }
+        fn buffer_address(
+            &self,
+            buffer: gantry_host_api::BufferId,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::resource::GpuAddress> {
+            self.inner.buffer_address(buffer)
+        }
+        fn map_buffer(
+            &self,
+            buffer: gantry_host_api::BufferId,
+            offset: u64,
+            size: u64,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::resource::MappedRange<'_>> {
+            self.inner.map_buffer(buffer, offset, size)
+        }
+        fn unmap_buffer(&self, range: gantry_host_api::resource::MappedRange<'_>) {
+            self.inner.unmap_buffer(range);
+        }
+        fn create_texture(
+            &self,
+            desc: &gantry_host_api::resource::TextureDesc,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::TextureId> {
+            self.inner.create_texture(desc)
+        }
+        fn destroy_texture(&self, texture: gantry_host_api::TextureId) {
+            self.inner.destroy_texture(texture);
+        }
+        fn texture_desc(
+            &self,
+            texture: gantry_host_api::TextureId,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::resource::TextureDesc> {
+            self.inner.texture_desc(texture)
+        }
+        fn create_texture_view(
+            &self,
+            desc: &gantry_host_api::resource::TextureViewDesc,
+        ) -> gantry_host_api::GpuResult<TextureViewId> {
+            self.inner.create_texture_view(desc)
+        }
+        fn destroy_texture_view(&self, view: TextureViewId) {
+            self.inner.destroy_texture_view(view);
+        }
+        fn create_descriptor_heap(
+            &self,
+            desc: &DescriptorHeapDesc,
+        ) -> gantry_host_api::GpuResult<DescriptorHeapId> {
+            self.inner.create_descriptor_heap(desc)
+        }
+        fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+            self.inner.destroy_descriptor_heap(heap);
+        }
+        fn write_descriptors(
+            &self,
+            heap: DescriptorHeapId,
+            first: u32,
+            descriptors: &[Descriptor],
+        ) -> gantry_host_api::GpuResult<()> {
+            self.single_calls
+                .lock()
+                .unwrap()
+                .push((heap, first, descriptors.len()));
+            self.inner.write_descriptors(heap, first, descriptors)
+        }
+        fn write_descriptor_runs(
+            &self,
+            heap: DescriptorHeapId,
+            runs: &[(u32, &[Descriptor])],
+        ) -> gantry_host_api::GpuResult<()> {
+            self.batch_calls.lock().unwrap().push((
+                heap,
+                runs.iter().map(|&(first, d)| (first, d.len())).collect(),
+            ));
+            if self.fail_batch {
+                return Err(gantry_host_api::GpuError::InvalidArgument(
+                    "synthetic batch refusal",
+                ));
+            }
+            for &(first, descriptors) in runs {
+                if !descriptors.is_empty() {
+                    self.inner.write_descriptors(heap, first, descriptors)?;
+                }
+            }
+            Ok(())
+        }
+        fn copy_descriptors(
+            &self,
+            copies: &[gantry_host_api::descriptor::DescriptorCopy],
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.copy_descriptors(copies)
+        }
+        fn descriptors_written(&self, range: DescriptorRange) {
+            self.notified.lock().unwrap().push(range);
+            self.inner.descriptors_written(range);
+        }
+        fn create_root_signature(
+            &self,
+            desc: &gantry_host_api::pipeline::RootSignatureDesc<'_>,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::RootSignatureId> {
+            self.inner.create_root_signature(desc)
+        }
+        fn destroy_root_signature(&self, signature: gantry_host_api::RootSignatureId) {
+            self.inner.destroy_root_signature(signature);
+        }
+        fn create_graphics_pipeline(
+            &self,
+            desc: &gantry_host_api::pipeline::GraphicsPipelineDesc<'_>,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::GraphicsPipelineId> {
+            self.inner.create_graphics_pipeline(desc)
+        }
+        fn destroy_graphics_pipeline(&self, pipeline: gantry_host_api::GraphicsPipelineId) {
+            self.inner.destroy_graphics_pipeline(pipeline);
+        }
+        fn create_compute_pipeline(
+            &self,
+            desc: &gantry_host_api::pipeline::ComputePipelineDesc<'_>,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::ComputePipelineId> {
+            self.inner.create_compute_pipeline(desc)
+        }
+        fn destroy_compute_pipeline(&self, pipeline: gantry_host_api::ComputePipelineId) {
+            self.inner.destroy_compute_pipeline(pipeline);
+        }
+        fn create_command_list(
+            &self,
+            kind: gantry_host_api::command::CommandListKind,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::CommandListId> {
+            self.inner.create_command_list(kind)
+        }
+        fn destroy_command_list(&self, list: gantry_host_api::CommandListId) {
+            self.inner.destroy_command_list(list);
+        }
+        fn begin_command_list(
+            &self,
+            list: gantry_host_api::CommandListId,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.begin_command_list(list)
+        }
+        fn end_command_list(
+            &self,
+            list: gantry_host_api::CommandListId,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.end_command_list(list)
+        }
+        fn reset_command_list(
+            &self,
+            list: gantry_host_api::CommandListId,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.reset_command_list(list)
+        }
+        fn barriers(
+            &self,
+            list: gantry_host_api::CommandListId,
+            barriers: &[gantry_host_api::command::Barrier],
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.barriers(list, barriers)
+        }
+        fn copy_buffer(
+            &self,
+            list: gantry_host_api::CommandListId,
+            copy: &gantry_host_api::command::BufferCopy,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.copy_buffer(list, copy)
+        }
+        fn copy_texture(
+            &self,
+            list: gantry_host_api::CommandListId,
+            copy: &gantry_host_api::command::TextureCopy,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.copy_texture(list, copy)
+        }
+        fn copy_buffer_to_texture(
+            &self,
+            list: gantry_host_api::CommandListId,
+            copy: &gantry_host_api::command::BufferTextureCopy,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.copy_buffer_to_texture(list, copy)
+        }
+        fn copy_texture_to_buffer(
+            &self,
+            list: gantry_host_api::CommandListId,
+            copy: &gantry_host_api::command::BufferTextureCopy,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.copy_texture_to_buffer(list, copy)
+        }
+        fn clear_render_target(
+            &self,
+            list: gantry_host_api::CommandListId,
+            view: TextureViewId,
+            color: [f32; 4],
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.clear_render_target(list, view, color)
+        }
+        fn clear_depth_stencil(
+            &self,
+            list: gantry_host_api::CommandListId,
+            view: TextureViewId,
+            depth: f32,
+            stencil: u8,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.clear_depth_stencil(list, view, depth, stencil)
+        }
+        fn begin_render_pass(
+            &self,
+            list: gantry_host_api::CommandListId,
+            desc: &gantry_host_api::command::RenderPassDesc<'_>,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.begin_render_pass(list, desc)
+        }
+        fn end_render_pass(
+            &self,
+            list: gantry_host_api::CommandListId,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.end_render_pass(list)
+        }
+        fn set_viewports(
+            &self,
+            list: gantry_host_api::CommandListId,
+            viewports: &[gantry_host_api::command::Viewport],
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.set_viewports(list, viewports)
+        }
+        fn set_scissors(
+            &self,
+            list: gantry_host_api::CommandListId,
+            scissors: &[gantry_host_api::command::ScissorRect],
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.set_scissors(list, scissors)
+        }
+        fn bind_graphics_pipeline(
+            &self,
+            list: gantry_host_api::CommandListId,
+            pipeline: gantry_host_api::GraphicsPipelineId,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.bind_graphics_pipeline(list, pipeline)
+        }
+        fn bind_compute_pipeline(
+            &self,
+            list: gantry_host_api::CommandListId,
+            pipeline: gantry_host_api::ComputePipelineId,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.bind_compute_pipeline(list, pipeline)
+        }
+        fn set_root_constants(
+            &self,
+            list: gantry_host_api::CommandListId,
+            constants: gantry_host_api::command::RootConstants<'_>,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.set_root_constants(list, constants)
+        }
+        fn set_root_descriptor(
+            &self,
+            list: gantry_host_api::CommandListId,
+            descriptor: gantry_host_api::command::RootDescriptor,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.set_root_descriptor(list, descriptor)
+        }
+        fn set_descriptor_table(
+            &self,
+            list: gantry_host_api::CommandListId,
+            table: gantry_host_api::command::DescriptorTable<'_>,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.set_descriptor_table(list, table)
+        }
+        fn set_vertex_buffers(
+            &self,
+            list: gantry_host_api::CommandListId,
+            first_slot: u32,
+            views: &[gantry_host_api::command::VertexBufferView],
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.set_vertex_buffers(list, first_slot, views)
+        }
+        fn set_index_buffer(
+            &self,
+            list: gantry_host_api::CommandListId,
+            view: gantry_host_api::command::IndexBufferView,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.set_index_buffer(list, view)
+        }
+        fn draw(
+            &self,
+            list: gantry_host_api::CommandListId,
+            args: gantry_host_api::command::DrawArgs,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.draw(list, args)
+        }
+        fn draw_indexed(
+            &self,
+            list: gantry_host_api::CommandListId,
+            args: gantry_host_api::command::DrawIndexedArgs,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.draw_indexed(list, args)
+        }
+        fn dispatch(
+            &self,
+            list: gantry_host_api::CommandListId,
+            args: gantry_host_api::command::DispatchArgs,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.dispatch(list, args)
+        }
+        fn create_fence(
+            &self,
+            initial_value: u64,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::FenceId> {
+            self.inner.create_fence(initial_value)
+        }
+        fn destroy_fence(&self, fence: gantry_host_api::FenceId) {
+            self.inner.destroy_fence(fence);
+        }
+        fn fence_value(&self, fence: gantry_host_api::FenceId) -> gantry_host_api::GpuResult<u64> {
+            self.inner.fence_value(fence)
+        }
+        fn submit(
+            &self,
+            desc: &gantry_host_api::command::SubmitDesc<'_>,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.submit(desc)
+        }
+        fn wait_fence(
+            &self,
+            fence: gantry_host_api::FenceId,
+            value: u64,
+            timeout_ns: Option<u64>,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.wait_fence(fence, value, timeout_ns)
+        }
+        fn wait_idle(&self) -> gantry_host_api::GpuResult<()> {
+            self.inner.wait_idle()
+        }
+        fn create_swapchain(
+            &self,
+            desc: &gantry_host_api::swapchain::SwapchainDesc,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::SwapchainId> {
+            self.inner.create_swapchain(desc)
+        }
+        fn destroy_swapchain(&self, swapchain: gantry_host_api::SwapchainId) {
+            self.inner.destroy_swapchain(swapchain);
+        }
+        fn swapchain_info(
+            &self,
+            swapchain: gantry_host_api::SwapchainId,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+            self.inner.swapchain_info(swapchain)
+        }
+        fn acquire_next_image(
+            &self,
+            swapchain: gantry_host_api::SwapchainId,
+            timeout_ns: Option<u64>,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::swapchain::AcquiredImage> {
+            self.inner.acquire_next_image(swapchain, timeout_ns)
+        }
+        fn present(
+            &self,
+            swapchain: gantry_host_api::SwapchainId,
+            image: gantry_host_api::swapchain::AcquiredImage,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::swapchain::PresentResult> {
+            self.inner.present(swapchain, image)
+        }
+        fn resize_swapchain(
+            &self,
+            swapchain: gantry_host_api::SwapchainId,
+            width: u32,
+            height: u32,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+            self.inner.resize_swapchain(swapchain, width, height)
+        }
+    }
+
+    #[test]
+    fn write_runs_batches_multiple_contiguous_runs_into_one_call() {
+        let host = BatchSpyHost::new(false);
+        let heap = host
+            .create_descriptor_heap(&DescriptorHeapDesc::new(
+                DescriptorKind::ShaderResourceView,
+                16,
+            ))
+            .expect("heap");
+        let buffer = host
+            .create_buffer(&BufferDesc::new(512, BufferUsage::CONSTANT))
+            .expect("buffer");
+        let address = host.buffer_address(buffer).expect("address");
+        let good = Descriptor::Buffer(BufferView::raw(address, 16));
+        let mut items = vec![(0u32, good), (1, good), (5, good), (8, good), (9, good)];
+        let mut cost = DescriptorMirrorCost::default();
+        let mut scratch = HostWriteScratch::default();
+        let mut writes = HostWrites {
+            host: &host,
+            heap,
+            timing: false,
+            cost: &mut cost,
+            run: &mut scratch.run,
+            run_descs: &mut scratch.run_descs,
+            run_spans: &mut scratch.run_spans,
+            split_stack: &mut scratch.split_stack,
+        };
+        assert!(writes.write_runs(
+            &mut items,
+            |item| item.0,
+            |item| item.1,
+            Some(&mut scratch.refused),
+        ));
+        assert!(scratch.refused.is_empty());
+        assert_eq!(items.len(), 5);
+        assert_eq!(cost.host_writes, 1);
+        assert_eq!(
+            *host.batch_calls.lock().unwrap(),
+            vec![(heap, vec![(0, 2), (5, 1), (8, 2)])]
+        );
+        assert!(host.single_calls.lock().unwrap().is_empty());
+        let notified: Vec<(u32, u32)> = host
+            .notified
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                assert_eq!(r.heap, heap);
+                (r.first, r.count)
+            })
+            .collect();
+        assert_eq!(notified, vec![(0, 2), (5, 1), (8, 2)]);
+    }
+
+    #[test]
+    fn write_runs_single_run_uses_write_descriptors_directly() {
+        let host = BatchSpyHost::new(true);
+        let heap = host
+            .create_descriptor_heap(&DescriptorHeapDesc::new(
+                DescriptorKind::ShaderResourceView,
+                8,
+            ))
+            .expect("heap");
+        let buffer = host
+            .create_buffer(&BufferDesc::new(512, BufferUsage::CONSTANT))
+            .expect("buffer");
+        let address = host.buffer_address(buffer).expect("address");
+        let good = Descriptor::Buffer(BufferView::raw(address, 16));
+        let mut items = vec![(2u32, good), (3, good), (4, good)];
+        let mut cost = DescriptorMirrorCost::default();
+        let mut scratch = HostWriteScratch::default();
+        let mut writes = HostWrites {
+            host: &host,
+            heap,
+            timing: false,
+            cost: &mut cost,
+            run: &mut scratch.run,
+            run_descs: &mut scratch.run_descs,
+            run_spans: &mut scratch.run_spans,
+            split_stack: &mut scratch.split_stack,
+        };
+        assert!(writes.write_runs(
+            &mut items,
+            |item| item.0,
+            |item| item.1,
+            Some(&mut scratch.refused),
+        ));
+        assert!(scratch.refused.is_empty());
+        assert_eq!(items.len(), 3);
+        assert_eq!(cost.host_writes, 1);
+        assert!(host.batch_calls.lock().unwrap().is_empty());
+        assert_eq!(*host.single_calls.lock().unwrap(), vec![(heap, 2, 3)]);
+        let notified: Vec<(u32, u32)> = host
+            .notified
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                assert_eq!(r.heap, heap);
+                (r.first, r.count)
+            })
+            .collect();
+        assert_eq!(notified, vec![(2, 3)]);
+    }
+
+    #[test]
+    fn write_runs_refused_batch_falls_back_to_per_run_and_binary_split() {
+        let host = BatchSpyHost::new(true);
+        let heap = host
+            .create_descriptor_heap(&DescriptorHeapDesc::new(
+                DescriptorKind::ShaderResourceView,
+                16,
+            ))
+            .expect("heap");
+        let buffer = host
+            .create_buffer(&BufferDesc::new(512, BufferUsage::CONSTANT))
+            .expect("buffer");
+        let address = host.buffer_address(buffer).expect("address");
+        let good = Descriptor::Buffer(BufferView::raw(address, 16));
+        let bad = Descriptor::Buffer(BufferView::raw(address + 2, 16));
+        let mut items = vec![
+            (0u32, good),
+            (1, bad),
+            (2, good),
+            (5, bad),
+            (8, good),
+            (9, good),
+            (10, bad),
+            (11, good),
+        ];
+        let mut cost = DescriptorMirrorCost::default();
+        let mut scratch = HostWriteScratch::default();
+        let mut writes = HostWrites {
+            host: &host,
+            heap,
+            timing: false,
+            cost: &mut cost,
+            run: &mut scratch.run,
+            run_descs: &mut scratch.run_descs,
+            run_spans: &mut scratch.run_spans,
+            split_stack: &mut scratch.split_stack,
+        };
+        assert!(!writes.write_runs(
+            &mut items,
+            |item| item.0,
+            |item| item.1,
+            Some(&mut scratch.refused),
+        ));
+        assert_eq!(scratch.refused, [1, 5, 10]);
+        let kept: Vec<u32> = items.iter().map(|item| item.0).collect();
+        assert_eq!(kept, [0, 2, 8, 9, 11]);
+        // One failed batch attempt covering all three runs.
+        assert_eq!(
+            *host.batch_calls.lock().unwrap(),
+            vec![(heap, vec![(0, 3), (5, 1), (8, 4)])]
+        );
+        // Only accepted fallback runs/sub-runs notify descriptors_written.
+        let notified: Vec<(u32, u32)> = host
+            .notified
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                assert_eq!(r.heap, heap);
+                (r.first, r.count)
+            })
+            .collect();
+        assert_eq!(notified, vec![(0, 1), (2, 1), (8, 2), (11, 1)]);
+        // 1 batch + [0,1,2](fail),[0](ok),[1,2](fail),[1](fail),[2](ok) + [5](fail)
+        // + [8..11](fail),[8,9](ok),[10,11](fail),[10](fail),[11](ok) = 12.
+        assert_eq!(cost.host_writes, 12);
     }
 }
